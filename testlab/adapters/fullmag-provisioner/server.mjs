@@ -1,16 +1,19 @@
 #!/usr/bin/env node
 /**
- * Fullmag Checkout Provisioner Agent (Host-side outbound-pull agent for TestLab).
+ * Fullmag Checkout Provisioner Agent (Host-side outbound-pull agent for TestLab / FullMagValid v4).
  *
- * Security & Governance Contract:
+ * Security & Governance Contract (`AGENTS.md`, `Spec §2.1–2.3`):
  * - Runs on the WSL/Linux host and connects OUTBOUND to TestLab Portal (`http://127.0.0.1:4180`).
  * - Zero inbound host ports, zero Windows/WSL firewall rules, NEVER mounts /var/run/docker.sock
  *   inside TestLab containers (`portal`, `runner-ui`, `runner-solver`).
- * - Resolves ONLY registered Git checkouts (`master` + existing worktrees from `git worktree list`).
- * - Invokes ONLY Fullmag's sanctioned Docker DEV launcher (`scripts/docker_dev.py up --source-root <checkout>`)
- *   within that checkout's own Docker Compose group (`fullmag-master` / `fullmag-worktree-<id>`).
- * - Connects ONLY `testlab-runner-ui-1` to the target checkout's Docker bridge network (non-destructive,
- *   zero restart of Fullmag containers!) so Playwright accesses `http://<frontend-container>:8080` directly.
+ * - Manages a bounded reusable worktree & Compose pool `valid-slot-1..K` via `SlotPoolManager`
+ *   (`scripts/fullmag_storage.py register`, `scripts/docker_dev.py up`, and
+ *   `scripts/worktree_lifecycle.py close --remove-worktree --allow-unmerged` — zero `--force`!).
+ * - Protects Multi-GPU concurrent runner attachments via `RefcountedNetworkRegistry` (`0 -> 1` connect,
+ *   `1 -> 0` disconnect, persisted atomically across provisioner restarts).
+ * - Runs 3 independent non-blocking concurrency pools (`fast_rpc` = 4, `cleanup,reconcile` = 4,
+ *   `build_up` = K) so `cleanup` and `fast_rpc` (`git_diff_files`, `translate_mx3`) never block behind
+ *   long `docker_dev.py up` builds.
  */
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -19,6 +22,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { applyGpuVisibility, parseNvidiaSmiGpuList } from "../../workers/common/src/gpu-visibility.mjs";
+import { RefcountedNetworkRegistry } from "./network-attachments.mjs";
+import { SlotPoolManager, defaultExecCommand } from "./slot-pool.mjs";
 
 export { parseNvidiaSmiGpuList };
 
@@ -45,15 +50,29 @@ const RUNNER_SOLVER_CONTAINER =
   process.env.TESTLAB_RUNNER_SOLVER_CONTAINER ||
   "testlab-runner-solver-1";
 const SAFE_NETWORK_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/;
+const SAFE_EPHEMERAL_DIR_RE = /^\/tmp\/testlab-ephemeral-[a-zA-Z0-9_-]+$/;
+const SAFE_CONTAINER_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/;
+const ALLOWED_BACKEND_CONTAINER_RE = /^fullmag-(?:master|worktree-[a-z0-9._-]+)-backend(?:-\d+)?$/i;
+const ALLOWED_COMPOSE_NETWORK_RE = /^fullmag-(?:master|worktree-[a-z0-9._-]+)_default$/i;
+const SLOT_FROM_RESOURCE_RE = /^fullmag-worktree-(valid-slot-\d+)(?:-backend(?:-\d+)?|_default)$/i;
+const EXEC_SOLVER_SAFE_ENV_RE =
+  /^(?:FULLMAGVALID_[A-Z0-9_]+|TESTLAB_[A-Z0-9_]+|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|PYTHONUNBUFFERED)$/;
+const EXEC_SOLVER_MAX_STDOUT_CHARS = 512 * 1024;
+const REPO_SUITE_TIMEOUT_MS = 180_000;
+const REPO_SUITE_MAX_OUTPUT_CHARS = 512 * 1024;
+const POLL_MS = Math.max(
+  20,
+  Number(process.env.FULLMAG_PROVISIONER_POLL_MS || process.env.TESTLAB_PROVISIONER_POLL_MS || "1000"),
+);
 
-function resolveRunnerContainerForWorker(workerId) {
-  if (typeof workerId === "string" && workerId.trim().startsWith("runner-solver")) {
-    return RUNNER_SOLVER_CONTAINER;
-  }
-  return RUNNER_UI_CONTAINER;
-}
-const POLL_MS = Math.max(500, Number(process.env.TESTLAB_PROVISIONER_POLL_MS || "1000"));
 let mainRepo;
+
+function resolveRunnerContainerForWorker(workerId, { runnerSolverContainer = RUNNER_SOLVER_CONTAINER, runnerUiContainer = RUNNER_UI_CONTAINER } = {}) {
+  if (typeof workerId === "string" && workerId.trim().startsWith("runner-solver")) {
+    return runnerSolverContainer;
+  }
+  return runnerUiContainer;
+}
 
 function resolveMainRepo(candidate) {
   const abs = path.resolve(candidate);
@@ -70,39 +89,214 @@ function resolveMainRepo(candidate) {
   return abs;
 }
 
+function createSerialMutex() {
+  let chain = Promise.resolve();
+  return function withMutex(fn) {
+    const next = chain.then(fn, fn);
+    chain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+}
+
+function createConcurrencyPool(rawLimit) {
+  const parsed = Number(rawLimit);
+  const limit = Number.isFinite(parsed) && parsed >= 1 ? Math.trunc(parsed) : 1;
+  let active = 0;
+  /** @type {Array<() => void>} */
+  const runQueue = [];
+  /** @type {Set<() => void>} */
+  const capacityListeners = new Set();
+  /** @type {Set<Promise<unknown>>} */
+  const activePromises = new Set();
+
+  function notifyCapacity() {
+    while (active < limit && runQueue.length > 0) {
+      const next = runQueue.shift();
+      if (next) next();
+    }
+    if (active < limit && capacityListeners.size > 0) {
+      for (const listener of Array.from(capacityListeners)) {
+        if (active >= limit) break;
+        capacityListeners.delete(listener);
+        listener();
+      }
+    }
+  }
+
+  return {
+    limit,
+    hasCapacity() {
+      return active < limit;
+    },
+    stats() {
+      return { active, queued: runQueue.length, limit };
+    },
+    waitForCapacity(signal) {
+      if (signal?.aborted || active < limit) {
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        const onWake = () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        const onAbort = () => {
+          capacityListeners.delete(onWake);
+          resolve();
+        };
+        capacityListeners.add(onWake);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    },
+    async run(taskFn) {
+      if (active >= limit) {
+        await new Promise((resolve) => {
+          runQueue.push(resolve);
+        });
+      }
+      active += 1;
+      let taskPromise;
+      taskPromise = (async () => {
+        try {
+          return await taskFn();
+        } finally {
+          active -= 1;
+          activePromises.delete(taskPromise);
+          notifyCapacity();
+        }
+      })();
+      activePromises.add(taskPromise);
+      return taskPromise;
+    },
+    async drain() {
+      while (activePromises.size > 0 || runQueue.length > 0) {
+        await Promise.allSettled(Array.from(activePromises));
+      }
+    },
+  };
+}
+
+function resolveProvisionJobLane(job) {
+  const explicit = typeof job?.lane === "string" ? job.lane.trim() : "";
+  if (
+    explicit === "fast_rpc" ||
+    explicit === "cleanup" ||
+    explicit === "reconcile" ||
+    explicit === "build_up"
+  ) {
+    return explicit;
+  }
+  const mode = typeof (job?.mode ?? job?.payload?.mode) === "string" ? (job.mode ?? job.payload.mode).trim() : "";
+  if (mode === "cleanup") return "cleanup";
+  if (mode === "reconcile") return "reconcile";
+  const rpcKind = job?.rpc_kind ?? job?.payload?.rpc_kind;
+  if (typeof rpcKind === "string" && rpcKind.trim().length > 0) {
+    return "fast_rpc";
+  }
+  return "build_up";
+}
+
+/**
+ * Creates the 3-pool non-blocking provisioner lane dispatcher (`Spec §2.1`):
+ * - `fast_rpc` pool (default concurrency 4)
+ * - `cleanup` + `reconcile` shared pool (default concurrency 4)
+ * - `build_up` pool (default concurrency K)
+ */
+export function createProvisionerDispatcher({
+  fastRpcConcurrency = 4,
+  cleanupConcurrency = 4,
+  buildConcurrency = 2,
+  handlers = {},
+} = {}) {
+  const fastRpcPool = createConcurrencyPool(fastRpcConcurrency);
+  const cleanupPool = createConcurrencyPool(cleanupConcurrency);
+  const buildPool = createConcurrencyPool(buildConcurrency);
+
+  function getPoolForLane(lane) {
+    if (lane === "fast_rpc") return fastRpcPool;
+    if (lane === "cleanup" || lane === "reconcile") return cleanupPool;
+    if (lane === "build_up") return buildPool;
+    throw new Error(`Nieznany pas zadania provisionera: '${String(lane)}'.`);
+  }
+
+  return {
+    resolveLane: resolveProvisionJobLane,
+    hasCapacity(lane) {
+      return getPoolForLane(lane).hasCapacity();
+    },
+    waitForCapacity(lane, signal) {
+      return getPoolForLane(lane).waitForCapacity(signal);
+    },
+    stats() {
+      return {
+        fast_rpc: fastRpcPool.stats(),
+        cleanup: cleanupPool.stats(),
+        build_up: buildPool.stats(),
+      };
+    },
+    async dispatch(job) {
+      const lane = resolveProvisionJobLane(job);
+      const pool = getPoolForLane(lane);
+      const handler = handlers?.[lane];
+      if (typeof handler !== "function") {
+        throw new Error(`Brak zarejestrowanego handlera dla pasa '${lane}'.`);
+      }
+      return pool.run(() => handler(job));
+    },
+    async drain() {
+      await Promise.all([fastRpcPool.drain(), cleanupPool.drain(), buildPool.drain()]);
+    },
+  };
+}
+
+function parseDockerPsOutput(raw) {
+  const out = [];
+  for (const line of String(raw || "").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const [name = "", status = "", ports = "", project = "", networks = ""] = line.split("\t");
+    const portMatch = ports.match(/(?:127\.0\.0\.1|0\.0\.0\.0):(\d+)->8080\/tcp/);
+    out.push({
+      name,
+      status,
+      ports,
+      project,
+      networks: networks
+        .split(",")
+        .map((n) => n.trim())
+        .filter(Boolean),
+      healthy: /\(healthy\)/i.test(status),
+      running: /^Up\b/i.test(status),
+      frontendPort: portMatch ? Number(portMatch[1]) : null,
+    });
+  }
+  return out;
+}
+
+const DOCKER_PS_FORMAT_ARGS = [
+  "ps",
+  "--format",
+  "{{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Networks}}",
+];
+
 function listDockerContainers(requireInventory = false) {
   try {
-    const raw = execFileSync(
-      "docker",
-      [
-        "ps",
-        "--format",
-        "{{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Networks}}",
-      ],
-      { encoding: "utf8", timeout: 8000 },
-    );
-    const out = [];
-    for (const line of raw.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const [name = "", status = "", ports = "", project = "", networks = ""] = line.split("\t");
-      const portMatch = ports.match(/(?:127\.0\.0\.1|0\.0\.0\.0):(\d+)->8080\/tcp/);
-      out.push({
-        name,
-        status,
-        ports,
-        project,
-        networks: networks
-          .split(",")
-          .map((n) => n.trim())
-          .filter(Boolean),
-        healthy: /\(healthy\)/i.test(status),
-        running: /^Up\b/i.test(status),
-        frontendPort: portMatch ? Number(portMatch[1]) : null,
-      });
-    }
-    return out;
+    const raw = execFileSync("docker", DOCKER_PS_FORMAT_ARGS, { encoding: "utf8", timeout: 8000 });
+    return parseDockerPsOutput(raw);
   } catch (error) {
     if (requireInventory) throw error;
+    return [];
+  }
+}
+
+async function listDockerContainersAsync(execCmd) {
+  try {
+    const res = await execCmd("docker", DOCKER_PS_FORMAT_ARGS, { timeoutMs: 8000 });
+    if (res.exitCode !== 0) return [];
+    return parseDockerPsOutput(res.stdout);
+  } catch {
     return [];
   }
 }
@@ -260,79 +454,71 @@ function parseRepoSuiteCases(output, fallbackSuite) {
   return cases;
 }
 
-const ALLOWED_BACKEND_CONTAINER_RE = /^fullmag-(?:master|worktree-[a-z0-9._-]+)-backend(?:-\d+)?$/i;
-const ALLOWED_COMPOSE_NETWORK_RE = /^fullmag-(?:master|worktree-[a-z0-9._-]+)_default$/i;
-const REPO_SUITE_TIMEOUT_MS = 180_000;
-const REPO_SUITE_MAX_OUTPUT_CHARS = 512 * 1024;
-
-function removeDetachedEvalWorktree(evalDir, pushLog) {
-  if (!evalDir || !path.basename(evalDir).startsWith("_valid-")) return;
-  try {
-    execFileSync("git", ["-C", mainRepo, "worktree", "remove", "--force", evalDir], {
-      encoding: "utf8",
-      timeout: 15_000,
-    });
-  } catch {
-    // Ignore best-effort cleanup errors for ephemeral eval worktrees
-  }
-  if (pushLog) {
-    pushLog(`[PROVISIONER] Usunięto tymczasowe worktree ewaluacyjne ${evalDir}.`, "system");
-  }
-}
-
-function ensureDetachedWorktreeForSha(targetSha, pushLog) {
+async function createCleanEvalWorktreeForRepoSuite(targetSha, { repoDir, projectRoot, execCmd, withGitLock, pushLog }) {
   if (!COMMIT_SHA_RE.test(targetSha)) {
     throw new Error(`Nieprawidłowy target_commit SHA: '${targetSha}'`);
   }
-  const shortSha = targetSha.slice(0, 10);
-  const worktreesDir = path.resolve(mainRepo, "..", "worktrees");
-  const evalDir = path.join(worktreesDir, `_valid-${shortSha}`);
-  if (existsSync(evalDir)) {
-    // Verify existing detached worktree matches exact SHA and is strictly clean.
-    let reusable = false;
-    try {
-      const head = execFileSync("git", ["-C", evalDir, "rev-parse", "HEAD"], {
-        encoding: "utf8",
-        timeout: 5000,
-      }).trim().toLowerCase();
-      const dirty = execFileSync("git", ["-C", evalDir, "status", "--porcelain"], {
-        encoding: "utf8",
-        timeout: 5000,
-      }).trim();
-      reusable = head === targetSha.toLowerCase() && dirty.length === 0;
-    } catch {
-      reusable = false;
-    }
-    if (reusable) {
-      return { evalDir, created: false };
-    }
-    removeDetachedEvalWorktree(evalDir, pushLog);
-  }
-  try {
-    execFileSync("git", ["-C", mainRepo, "cat-file", "-e", `${targetSha}^{commit}`], {
-      stdio: "ignore",
-      timeout: 5000,
+  const shortSha = targetSha.slice(0, 10).toLowerCase();
+  const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const evalDir = path.join(projectRoot, "worktrees", `_eval-${shortSha}-${suffix}`);
+
+  await withGitLock(async () => {
+    const catRes = await execCmd("git", ["-C", repoDir, "cat-file", "-e", `${targetSha}^{commit}`], {
+      cwd: repoDir,
+      timeoutMs: 8000,
     });
-  } catch {
-    pushLog(`[PROVISIONER] Pobieranie commita ${shortSha} z origin (git fetch)...`, "build");
-    execFileSync("git", ["-C", mainRepo, "fetch", "origin"], {
-      encoding: "utf8",
-      timeout: 60_000,
+    if (catRes.exitCode !== 0) {
+      pushLog?.(`[PROVISIONER] Pobieranie commita ${shortSha} z origin (git fetch)...`, "build");
+      const fetchRes = await execCmd("git", ["-C", repoDir, "fetch", "origin"], {
+        cwd: repoDir,
+        timeoutMs: 60_000,
+      });
+      if (fetchRes.exitCode !== 0) {
+        throw new Error(`Nie udało się pobrać commita ${shortSha}: ${(fetchRes.stderr || fetchRes.stdout).trim()}`);
+      }
+    }
+    pushLog?.(`[PROVISIONER] Tworzenie czystego worktree tylko-do-odczytu ${evalDir} @ ${shortSha}...`, "build");
+    const addRes = await execCmd("git", ["-C", repoDir, "worktree", "add", "--detach", evalDir, targetSha], {
+      cwd: repoDir,
+      timeoutMs: 30_000,
     });
-  }
-  pushLog(`[PROVISIONER] Tworzenie czystego worktree ewaluacyjnego ${evalDir} @ ${shortSha}...`, "build");
-  execFileSync("git", ["-C", mainRepo, "worktree", "add", "--detach", evalDir, targetSha], {
-    encoding: "utf8",
-    timeout: 30_000,
+    if (addRes.exitCode !== 0) {
+      throw new Error(`Nie udało się utworzyć worktree ${evalDir}: ${(addRes.stderr || addRes.stdout).trim()}`);
+    }
   });
-  return { evalDir, created: true };
+
+  return evalDir;
 }
 
-function discoverRegisteredCheckouts() {
+async function removeCleanEvalWorktree(evalDir, { repoDir, execCmd, withGitLock, pushLog }) {
+  if (!evalDir || !path.basename(evalDir).startsWith("_eval-")) return;
+  await withGitLock(async () => {
+    const statusRes = await execCmd("git", ["-C", evalDir, "status", "--porcelain"], {
+      cwd: repoDir,
+      timeoutMs: 8000,
+    });
+    if (statusRes.exitCode !== 0 || statusRes.stdout.trim().length > 0) {
+      pushLog?.(
+        `[PROVISIONER] Odmowa usunięcia nieczystego worktree ewaluacyjnego ${evalDir} (zakaz używania flagi wymuszenia).`,
+        "stderr",
+      );
+      return;
+    }
+    const rmRes = await execCmd("git", ["-C", repoDir, "worktree", "remove", evalDir], {
+      cwd: repoDir,
+      timeoutMs: 15_000,
+    });
+    if (rmRes.exitCode === 0) {
+      pushLog?.(`[PROVISIONER] Usunięto czyste tymczasowe worktree ewaluacyjne ${evalDir}.`, "system");
+    }
+  });
+}
+
+function discoverRegisteredCheckouts(repoDir = mainRepo, nodeId = NODE_ID) {
   const containers = listDockerContainers();
   let raw = "";
   try {
-    raw = execFileSync("git", ["-C", mainRepo, "worktree", "list", "--porcelain"], {
+    raw = execFileSync("git", ["-C", repoDir, "worktree", "list", "--porcelain"], {
       encoding: "utf8",
       timeout: 8000,
     });
@@ -356,7 +542,7 @@ function discoverRegisteredCheckouts() {
       }
     }
     if (!wtPath || !existsSync(wtPath)) continue;
-    const isMain = path.resolve(wtPath) === path.resolve(mainRepo);
+    const isMain = path.resolve(wtPath) === path.resolve(repoDir);
     const baseName = path.basename(wtPath);
     let checkoutId = isMain ? "master" : baseName;
     if (seenIds.has(checkoutId)) {
@@ -391,7 +577,7 @@ function discoverRegisteredCheckouts() {
       commit_date: gitState.commit_date,
       dirty: gitState.dirty,
       source_snapshot_sha256: gitState.source_snapshot_sha256,
-      node_id: NODE_ID,
+      node_id: nodeId,
       compose_project: matchedFrontend?.project || matchedBackend?.project || expectedPrefix,
       is_main: isMain,
       running: Boolean(matchedFrontend?.running || matchedBackend?.running),
@@ -406,19 +592,23 @@ function discoverRegisteredCheckouts() {
   return checkouts;
 }
 
-async function portalFetch(route, body) {
-  const res = await fetch(`${PORTAL_URL}${route}`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${TOKEN}`,
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
-    body: JSON.stringify(body ?? {}),
-  });
-  if (res.status === 204) return { status: 204, data: null };
-  const text = await res.text();
-  return { status: res.status, data: text ? JSON.parse(text) : null };
+function createPortalClient({ portalUrl = PORTAL_URL, token = TOKEN, fetchImpl = globalThis.fetch } = {}) {
+  const baseUrl = String(portalUrl).replace(/\/+$/, "");
+  return async function portalRequest(route, body, { signal } = {}) {
+    const res = await fetchImpl(`${baseUrl}${route}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(body ?? {}),
+      ...(signal ? { signal } : {}),
+    });
+    if (res.status === 204) return { status: 204, data: null };
+    const text = await res.text();
+    return { status: res.status, data: text ? JSON.parse(text) : null };
+  };
 }
 
 function resolveContainerNetworkIp(containerName, networkName) {
@@ -439,64 +629,34 @@ function resolveContainerNetworkIp(containerName, networkName) {
   return null;
 }
 
-function attachRunnerToNetwork(networkName, runnerContainer = RUNNER_UI_CONTAINER) {
-  if (!networkName) return;
-  if (!SAFE_NETWORK_NAME_RE.test(networkName) || !SAFE_CONTAINER_NAME_RE.test(runnerContainer)) {
-    throw new Error(`Niebezpieczna nazwa sieci lub kontenera: ${networkName} / ${runnerContainer}`);
-  }
+async function resolveContainerNetworkIpAsync(containerName, networkName, execCmd) {
   try {
-    execFileSync("docker", ["network", "connect", networkName, runnerContainer], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: 10_000,
-    });
-  } catch (err) {
-    const stderr = err?.stderr ? String(err.stderr) : String(err?.message || "");
-    if (!stderr.includes("already exists in network")) {
-      throw new Error(`Nie udało się podłączyć ${runnerContainer} do sieci ${networkName}: ${stderr.trim()}`);
+    const res = await execCmd(
+      "docker",
+      ["inspect", "-f", "{{json .NetworkSettings.Networks}}", containerName],
+      { timeoutMs: 8000 },
+    );
+    if (res.exitCode !== 0 || !res.stdout.trim()) return null;
+    const parsed = JSON.parse(res.stdout.trim());
+    const entry = parsed?.[networkName];
+    if (entry && typeof entry.IPAddress === "string" && entry.IPAddress.trim()) {
+      return entry.IPAddress.trim();
     }
+  } catch {
+    // Fallback to container name if inspect fails.
   }
+  return null;
 }
 
-function detachRunnerFromNetwork(networkName, runnerContainer = RUNNER_UI_CONTAINER) {
-  if (!networkName) return false;
-  if (!SAFE_NETWORK_NAME_RE.test(networkName) || !SAFE_CONTAINER_NAME_RE.test(runnerContainer)) {
-    throw new Error(`Niebezpieczna nazwa sieci lub kontenera przy odłączaniu: ${networkName} / ${runnerContainer}`);
-  }
+async function checkLocalFullmagReady(port, fetchImpl = globalThis.fetch) {
   try {
-    execFileSync("docker", ["network", "disconnect", networkName, runnerContainer], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: 10_000,
-    });
-    return true;
-  } catch (err) {
-    const stderr = err?.stderr ? String(err.stderr) : String(err?.message || "");
-    if (
-      stderr.includes("is not connected") ||
-      stderr.includes("No such network") ||
-      stderr.includes("not found")
-    ) {
-      return false;
-    }
-    throw new Error(`Nie udało się odłączyć ${runnerContainer} od sieci ${networkName}: ${stderr.trim()}`);
-  }
-}
-
-async function checkLocalFullmagReady(port) {
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/`, { redirect: "manual" });
+    const res = await fetchImpl(`http://127.0.0.1:${port}/`, { redirect: "manual" });
     return res.status >= 200 && res.status < 400;
   } catch {
     return false;
   }
 }
 
-const SAFE_EPHEMERAL_DIR_RE = /^\/tmp\/testlab-ephemeral-[a-zA-Z0-9_-]+$/;
-const SAFE_CONTAINER_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/;
-const EXEC_SOLVER_SAFE_ENV_RE =
-  /^(?:FULLMAGVALID_[A-Z0-9_]+|TESTLAB_[A-Z0-9_]+|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|PYTHONUNBUFFERED)$/;
-const EXEC_SOLVER_MAX_STDOUT_CHARS = 512 * 1024;
 const EXEC_SOLVER_STAGE_SCRIPT = `
 import base64, json, pathlib, sys
 root = pathlib.Path(sys.argv[1]).resolve()
@@ -516,6 +676,7 @@ for item in payload.get("files", []):
 (root / "output").mkdir(parents=True, exist_ok=True)
 (root / "temp").mkdir(parents=True, exist_ok=True)
 `.trim();
+
 const EXEC_SOLVER_COLLECT_SCRIPT = `
 import base64, json, pathlib, sys
 root = pathlib.Path(sys.argv[1]).resolve()
@@ -583,7 +744,7 @@ async function backendContainerMatchesCommit(containerName, _networkName, expect
         containerName,
         "/usr/local/bin/python3",
         "-c",
-        'import json, urllib.request; d = json.loads(urllib.request.urlopen("http://127.0.0.1:8081/v2/platform/openapi.json", timeout=3).read()); print(d.get("x-fullmag-build-identity", {}).get("git_commit", ""))',
+        'import json, urllib.request; d = json.loads(urllib.request.urlopen("http://127.0.0.1:8081/v2/platform/openapi.json", timeout=3).read()); ident = d.get("x-fullmag-build-identity") or (d.get("info") or {}).get("x-fullmag-build-identity") or {}; print(ident.get("git_commit", ""))',
       ],
       { encoding: "utf8", timeout: 8000, stdio: ["ignore", "pipe", "ignore"] },
     ).trim().toLowerCase();
@@ -623,37 +784,430 @@ function buildEphemeralDir(attemptId) {
   return `/tmp/testlab-ephemeral-${safeId}`;
 }
 
-function createEphemeralWorkspaceInContainer(containerName, ephemeralDir) {
+async function createEphemeralWorkspaceInContainerAsync(containerName, ephemeralDir, execCmd) {
   if (!SAFE_CONTAINER_NAME_RE.test(containerName) || !SAFE_EPHEMERAL_DIR_RE.test(ephemeralDir)) {
     throw new Error(`Niebezpieczna ścieżka katalogu izolowanego: ${ephemeralDir}`);
   }
-  execFileSync(
+  const res = await execCmd(
     "docker",
     ["exec", containerName, "mkdir", "-p", `${ephemeralDir}/results`, `${ephemeralDir}/temp`],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10_000 },
+    { timeoutMs: 10_000 },
   );
+  if (res.exitCode !== 0) {
+    throw new Error(
+      `Nie udało się utworzyć katalogu efemerycznego ${ephemeralDir} w ${containerName}: ${(res.stderr || res.stdout || `exitCode=${res.exitCode}`).trim()}`,
+    );
+  }
 }
 
-function cleanupEphemeralWorkspaceInContainer(containerName, ephemeralDir) {
+async function cleanupEphemeralWorkspaceInContainerAsync(containerName, ephemeralDir, execCmd) {
   if (!SAFE_CONTAINER_NAME_RE.test(containerName) || !SAFE_EPHEMERAL_DIR_RE.test(ephemeralDir)) {
     throw new Error(`Odmowa usunięcia ścieżki spoza prefiksu /tmp/testlab-ephemeral-*: ${ephemeralDir}`);
   }
-  execFileSync("docker", ["exec", containerName, "rm", "-rf", ephemeralDir], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 15_000,
+  const rmRes = await execCmd("docker", ["exec", containerName, "rm", "-rf", ephemeralDir], {
+    timeoutMs: 15_000,
   });
-  execFileSync(
+  if (rmRes.exitCode !== 0) {
+    throw new Error(
+      `Nie udało się usunąć katalogu ${ephemeralDir} w ${containerName}: ${(rmRes.stderr || rmRes.stdout || `exitCode=${rmRes.exitCode}`).trim()}`,
+    );
+  }
+  const verifyRes = await execCmd(
     "docker",
     ["exec", containerName, "sh", "-c", `test ! -e '${ephemeralDir}'`],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10_000 },
+    { timeoutMs: 10_000 },
   );
+  if (verifyRes.exitCode !== 0) {
+    throw new Error(`Potwierdzenie usunięcia katalogu ${ephemeralDir} w ${containerName} nie powiodło się.`);
+  }
 }
 
-async function executeProvisionJob(job) {
-  const isCleanup = job.mode === "cleanup";
-  const isExecSolver = job.mode === "exec_solver";
-  const defaultStage = isCleanup || isExecSolver ? "execution" : "checkout_build";
+function inferSlotIdFromJob(job, slotPool, attemptToSlot, attemptKey) {
+  const direct = String(job?.slot_id || job?.payload?.slot_id || "").trim();
+  if (direct && slotPool?.getSlot(direct)) return direct;
+
+  if (attemptKey && attemptToSlot?.has(attemptKey)) {
+    const mapped = attemptToSlot.get(attemptKey);
+    if (mapped && slotPool?.getSlot(mapped)) return mapped;
+  }
+
+  if (attemptKey && slotPool) {
+    const leased = slotPool.listSlots().find((s) => s.leased_attempt_id === attemptKey);
+    if (leased) return leased.slot_id;
+  }
+
+  const candidates = [
+    String(job?.backend_container || job?.payload?.backend_container || "").trim(),
+    String(job?.attached_network || job?.payload?.attached_network || "").trim(),
+  ];
+  for (const candidate of candidates) {
+    const match = candidate.match(SLOT_FROM_RESOURCE_RE);
+    if (match?.[1] && slotPool?.getSlot(match[1])) {
+      return match[1];
+    }
+  }
+  return null;
+}
+
+function extractAttemptKey(job) {
+  const candidates = [
+    job?.attempt_id,
+    job?.payload?.attempt_id,
+    job?.payload?.ephemeral_attempt_id,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim().length > 0) {
+      return c.trim();
+    }
+  }
+  return null;
+}
+
+async function executeFastRpcJob(job, ctx) {
+  const payload = job?.payload && typeof job.payload === "object" ? job.payload : job;
+  const rpcKind = String(payload?.rpc_kind ?? job?.rpc_kind ?? "").trim();
+  const claimedBy = typeof job?.claimed_by === "string" && job.claimed_by.trim() ? job.claimed_by.trim() : ctx.claimedBy;
+
+  try {
+    let result;
+    if (rpcKind === "git_diff_files") {
+      const baseSha = String(payload?.base_sha ?? payload?.baseSha ?? "").trim().toLowerCase();
+      const headSha = String(payload?.head_sha ?? payload?.headSha ?? "").trim().toLowerCase();
+      if (!COMMIT_SHA_RE.test(baseSha) || !COMMIT_SHA_RE.test(headSha)) {
+        throw new Error(
+          `[INVALID_GIT_DIFF_SHA] Wymagane 40-znakowe skróty SHA base_sha i head_sha (otrzymano '${baseSha}'..'${headSha}').`,
+        );
+      }
+
+      const baseCheck = await ctx.execCmd(
+        "git",
+        ["-C", ctx.repoDir, "cat-file", "-e", `${baseSha}^{commit}`],
+        { cwd: ctx.repoDir, timeoutMs: 8000 },
+      );
+      const headCheck = await ctx.execCmd(
+        "git",
+        ["-C", ctx.repoDir, "cat-file", "-e", `${headSha}^{commit}`],
+        { cwd: ctx.repoDir, timeoutMs: 8000 },
+      );
+      if (baseCheck.exitCode !== 0 || headCheck.exitCode !== 0) {
+        await ctx.withGitLock(() =>
+          ctx.execCmd("git", ["-C", ctx.repoDir, "fetch", "origin"], {
+            cwd: ctx.repoDir,
+            timeoutMs: 60_000,
+          }),
+        );
+      }
+
+      const diffRes = await ctx.execCmd(
+        "git",
+        ["-C", ctx.repoDir, "diff", "--name-only", `${baseSha}..${headSha}`],
+        { cwd: ctx.repoDir, timeoutMs: 15_000 },
+      );
+      if (diffRes.exitCode !== 0) {
+        throw new Error(
+          `[GIT_DIFF_FAILED] git diff --name-only ${baseSha.slice(0, 10)}..${headSha.slice(0, 10)} zakończył się błędem: ${(diffRes.stderr || diffRes.stdout).trim()}`,
+        );
+      }
+      const changedFiles = diffRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      result = {
+        changed_files: changedFiles,
+        files: changedFiles,
+        base_sha: baseSha,
+        head_sha: headSha,
+      };
+    } else if (rpcKind === "translate_mx3") {
+      const mx3Source = String(payload?.mx3_source ?? "");
+      const pyPath = path.join(ctx.repoDir, "packages", "fullmag-py", "src");
+      const existingPyPath = process.env.PYTHONPATH ? `${pyPath}${path.delimiter}${process.env.PYTHONPATH}` : pyPath;
+      const bridgeRes = await new Promise((resolve) => {
+        const child = spawn("python3", ["-B", "-m", "fullmag.importers.mx3.valid_bridge"], {
+          cwd: ctx.repoDir,
+          env: { ...process.env, PYTHONPATH: existingPyPath, PYTHONUNBUFFERED: "1" },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        const timer = setTimeout(() => {
+          child.kill("SIGTERM");
+          setTimeout(() => child.kill("SIGKILL"), 1500).unref?.();
+        }, 14_000);
+        timer.unref?.();
+        child.stdout?.on("data", (c) => {
+          stdout += c.toString("utf8");
+        });
+        child.stderr?.on("data", (c) => {
+          stderr += c.toString("utf8");
+        });
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          resolve({ exitCode: code ?? 1, stdout, stderr });
+        });
+        child.on("error", (err) => {
+          clearTimeout(timer);
+          resolve({ exitCode: 1, stdout, stderr: err.message });
+        });
+        child.stdin?.end(JSON.stringify({ mx3_source: mx3Source, options: payload?.options ?? {} }));
+      });
+      if (bridgeRes.exitCode !== 0) {
+        throw new Error(
+          `[FAST_RPC_TRANSLATE_MX3_FAILED] ${(bridgeRes.stderr || bridgeRes.stdout || `exitCode=${bridgeRes.exitCode}`).trim()}`,
+        );
+      }
+      result = JSON.parse(bridgeRes.stdout);
+    } else {
+      throw new Error(`[UNSUPPORTED_FAST_RPC_KIND] Nieobsługiwany typ fast_rpc: '${rpcKind}'.`);
+    }
+
+    await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+      claimed_by: claimedBy,
+      status: "completed",
+      result,
+    });
+    return result;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const codeMatch = message.match(/^\[([A-Z0-9_]+)\]/);
+    await ctx
+      .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+        claimed_by: claimedBy,
+        status: "failed",
+        error_code: codeMatch?.[1] ?? "FAST_RPC_FAILED",
+        error_detail: message,
+        error: message,
+      })
+      .catch(() => {});
+    throw err;
+  }
+}
+
+async function executeCleanupJob(job, ctx) {
+  const payload = job?.payload && typeof job.payload === "object" ? job.payload : {};
+  const claimedBy = typeof job?.claimed_by === "string" && job.claimed_by.trim() ? job.claimed_by.trim() : ctx.claimedBy;
+  const attemptKey = extractAttemptKey(job);
+  const networkAttemptId = attemptKey || String(job.job_id);
+  const containerName = String(job.backend_container ?? payload.backend_container ?? "").trim();
+  const ephemeralDir = String(job.ephemeral_dir ?? payload.ephemeral_dir ?? "").trim();
+  const attachedNetwork = String(job.attached_network ?? payload.attached_network ?? "").trim();
+  const workerId = job.worker_id ?? payload.worker_id;
+  const attachedContainer =
+    String(job.attached_container ?? payload.attached_container ?? "").trim() ||
+    resolveRunnerContainerForWorker(workerId, ctx);
+  const slotId = inferSlotIdFromJob(job, ctx.slotPool, ctx.attemptToSlot, attemptKey);
+
+  const logQueue = [];
+  const pushLog = (line, stream = "system", stageKey = "execution") => {
+    logQueue.push({ stage_key: stageKey, stream, line, created_at: new Date().toISOString() });
+  };
+  const flushLogs = async () => {
+    if (logQueue.length === 0) return;
+    const batch = logQueue.splice(0, 200);
+    await ctx
+      .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/logs`, { lines: batch })
+      .catch(() => {});
+  };
+
+  try {
+    if (!ephemeralDir && !attachedNetwork && !slotId) {
+      throw new Error("Brak ephemeral_dir, attached_network oraz slot_id w zadaniu czyszczenia.");
+    }
+
+    const allowedRunnerContainers = new Set(
+      [ctx.runnerUiContainer, ctx.runnerSolverContainer, RUNNER_UI_CONTAINER, RUNNER_SOLVER_CONTAINER].filter(Boolean),
+    );
+    const errors = [];
+    let cleanedDir = false;
+    let detachedNetwork = false;
+    let activeNetworkCount = 0;
+
+    if (containerName && ephemeralDir) {
+      if (!ALLOWED_BACKEND_CONTAINER_RE.test(containerName)) {
+        errors.push(`Odrzucono nieautoryzowaną nazwę kontenera backendu: '${containerName}'`);
+      } else {
+        try {
+          await cleanupEphemeralWorkspaceInContainerAsync(containerName, ephemeralDir, ctx.execCmd);
+          cleanedDir = true;
+          pushLog(
+            `[CLEANUP] Usunięto izolowany katalog testowy ${ephemeralDir} z kontenera ${containerName} i potwierdzono brak pozostałości na dysku.`,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(msg);
+          pushLog(`[CLEANUP] Błąd czyszczenia katalogu ${ephemeralDir}: ${msg}`, "stderr");
+        }
+      }
+    }
+
+    if (attachedNetwork) {
+      if (!ALLOWED_COMPOSE_NETWORK_RE.test(attachedNetwork) || !allowedRunnerContainers.has(attachedContainer)) {
+        errors.push(
+          `Odrzucono nieautoryzowane odłączenie kontenera '${attachedContainer}' od sieci '${attachedNetwork}'`,
+        );
+      } else {
+        try {
+          const outcome = await ctx.networkRegistry.detach(attachedContainer, attachedNetwork, networkAttemptId);
+          detachedNetwork = outcome.disconnectedNow;
+          activeNetworkCount = outcome.activeCount;
+          if (outcome.disconnectedNow) {
+            pushLog(`[CLEANUP] Odłączono ${attachedContainer} od sieci ${attachedNetwork} (activeCount=0).`);
+          } else if (outcome.activeCount > 0) {
+            pushLog(
+              `[CLEANUP] Zachowano połączenie ${attachedContainer} z siecią ${attachedNetwork} dla równoległych prób Multi-GPU (activeCount=${outcome.activeCount}).`,
+            );
+          } else {
+            pushLog(`[CLEANUP] Kontener ${attachedContainer} nie był już podłączony do sieci ${attachedNetwork}.`);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(msg);
+          pushLog(`[CLEANUP] Błąd odłączania sieci ${attachedNetwork}: ${msg}`, "stderr");
+        }
+      }
+    }
+
+    let releasedSlotState = null;
+    if (slotId && ctx.slotPool) {
+      if (attemptKey) {
+        ctx.attemptToSlot.delete(attemptKey);
+      }
+      const slotNetwork = `${ctx.slotPool.getSlot(slotId)?.compose_project || `fullmag-worktree-${slotId}`}_default`;
+      const remainingRefs =
+        ctx.networkRegistry.getActiveAttempts(ctx.runnerSolverContainer, slotNetwork).length +
+        ctx.networkRegistry.getActiveAttempts(ctx.runnerUiContainer, slotNetwork).length;
+      const currentSlot = ctx.slotPool.getSlot(slotId);
+      const leasedMatches =
+        currentSlot?.state === "leased" &&
+        (!currentSlot.leased_attempt_id || !attemptKey || currentSlot.leased_attempt_id === attemptKey);
+
+      if (remainingRefs === 0 && leasedMatches) {
+        try {
+          const released = await ctx.slotPool.releaseSlot({
+            slotId,
+            attemptId: currentSlot.leased_attempt_id ?? attemptKey,
+            recorderSessionId: payload.recorder_session_id ?? null,
+            forceEvict: Boolean(payload.force_evict),
+          });
+          releasedSlotState = released.state;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(msg);
+          pushLog(`[CLEANUP] Błąd zwalniania slotu ${slotId}: ${msg}`, "stderr");
+        }
+      } else {
+        releasedSlotState = currentSlot?.state ?? null;
+      }
+    }
+
+    await flushLogs();
+    if (errors.length > 0) {
+      throw new Error(errors.join("; "));
+    }
+
+    const result = {
+      cleaned: cleanedDir,
+      detached_network: detachedNetwork,
+      active_network_refs: activeNetworkCount,
+      slot_id: slotId || null,
+      slot_state: releasedSlotState,
+      ephemeral_dir: ephemeralDir || null,
+      backend_container: containerName || null,
+      attached_network: attachedNetwork || null,
+      attached_container: attachedContainer || null,
+    };
+    await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+      claimed_by: claimedBy,
+      status: "ready",
+      result,
+    });
+    return result;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    pushLog(`[CLEANUP] BŁĄD: ${message}`, "stderr");
+    await flushLogs();
+    await ctx
+      .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+        claimed_by: claimedBy,
+        status: "failed",
+        error_code: "CLEANUP_FAILED",
+        error_detail: message,
+        error: message,
+      })
+      .catch(() => {});
+    throw err;
+  }
+}
+
+async function executeReconcileJob(job, ctx) {
+  const payload = job?.payload && typeof job.payload === "object" ? job.payload : {};
+  const claimedBy = typeof job?.claimed_by === "string" && job.claimed_by.trim() ? job.claimed_by.trim() : ctx.claimedBy;
+  const attemptKey = extractAttemptKey(job);
+  const slotId = inferSlotIdFromJob(job, ctx.slotPool, ctx.attemptToSlot, attemptKey);
+
+  try {
+    const detachedNetworks = attemptKey ? await ctx.networkRegistry.detachAttemptFromAll(attemptKey) : [];
+    if (attemptKey) {
+      ctx.attemptToSlot.delete(attemptKey);
+    }
+
+    let slotState = null;
+    if (slotId && ctx.slotPool) {
+      const slot = ctx.slotPool.getSlot(slotId);
+      if (slot) {
+        if (slot.state === "leased") {
+          const released = await ctx.slotPool.releaseSlot({
+            slotId,
+            attemptId: slot.leased_attempt_id,
+            recorderSessionId: slot.leased_recorder_session_id,
+            forceEvict: true,
+          });
+          slotState = released.state;
+        } else if (slot.state === "warm_idle") {
+          const evicted = await ctx.slotPool.evictSlot(slotId, "lease_expired_reconcile");
+          slotState = evicted.state;
+        } else {
+          slotState = slot.state;
+        }
+      }
+    }
+
+    const result = {
+      reconciled: true,
+      slot_id: slotId || null,
+      slot_state: slotState,
+      detached_networks: detachedNetworks,
+    };
+    await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+      claimed_by: claimedBy,
+      status: "completed",
+      result,
+    });
+    return result;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await ctx
+      .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+        claimed_by: claimedBy,
+        status: "failed",
+        error_code: "RECONCILE_FAILED",
+        error_detail: message,
+        error: message,
+      })
+      .catch(() => {});
+    throw err;
+  }
+}
+
+async function executeBuildUpOrExecJob(job, ctx) {
+  const payload = job?.payload && typeof job.payload === "object" ? job.payload : {};
+  const mode = String(job.mode ?? payload.mode ?? "reuse_or_build").trim();
+  if (mode === "cleanup") return executeCleanupJob(job, ctx);
+  if (mode === "reconcile") return executeReconcileJob(job, ctx);
+
+  const claimedBy = typeof job?.claimed_by === "string" && job.claimed_by.trim() ? job.claimed_by.trim() : ctx.claimedBy;
+  const isExecSolver = mode === "exec_solver";
+  const defaultStage = isExecSolver ? "execution" : "checkout_build";
   const logQueue = [];
   const pushLog = (line, stream = "build", stageKey = defaultStage) => {
     logQueue.push({ stage_key: stageKey, stream, line, created_at: new Date().toISOString() });
@@ -661,108 +1215,46 @@ async function executeProvisionJob(job) {
   const flushLogs = async () => {
     if (logQueue.length === 0) return;
     const batch = logQueue.splice(0, 200);
-    await portalFetch(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/logs`, { lines: batch }).catch(
-      () => {},
-    );
+    await ctx
+      .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/logs`, { lines: batch })
+      .catch(() => {});
   };
   const flushTimer = setInterval(() => {
     void flushLogs();
   }, 250);
-  flushTimer.unref();
+  flushTimer.unref?.();
+
+  // Renew SQLite job lease (`lease_ttl_s = 120`) every 25s during long builds so active builds never expire.
+  const leaseHeartbeatTimer = setInterval(() => {
+    ctx
+      .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/heartbeat`, {
+        claimed_by: claimedBy,
+        lease_ttl_s: 120,
+      })
+      .catch(() => {});
+  }, ctx.jobHeartbeatMs);
+  leaseHeartbeatTimer.unref?.();
 
   try {
-    if (isCleanup) {
-      const containerName = String(job.backend_container || "").trim();
-      const ephemeralDir = String(job.ephemeral_dir || "").trim();
-      const attachedNetwork = String(job.attached_network || "").trim();
-      const attachedContainer =
-        String(job.attached_container || "").trim() || resolveRunnerContainerForWorker(job.worker_id);
-      if (!ephemeralDir && !attachedNetwork) {
-        throw new Error("Brak ephemeral_dir oraz attached_network w zadaniu czyszczenia.");
-      }
-      const allowedRunnerContainers = new Set([RUNNER_UI_CONTAINER, RUNNER_SOLVER_CONTAINER].filter(Boolean));
-      const errors = [];
-      let cleanedDir = false;
-      let detachedNetwork = false;
-      if (containerName && ephemeralDir) {
-        if (!ALLOWED_BACKEND_CONTAINER_RE.test(containerName)) {
-          errors.push(`Odrzucono nieautoryzowaną nazwę kontenera backendu: '${containerName}'`);
-        } else {
-          try {
-            cleanupEphemeralWorkspaceInContainer(containerName, ephemeralDir);
-            cleanedDir = true;
-            pushLog(
-              `[CLEANUP] Usunięto izolowany katalog testowy ${ephemeralDir} z kontenera ${containerName} i potwierdzono brak pozostałości na dysku.`,
-              "system",
-              "execution",
-            );
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            errors.push(msg);
-            pushLog(`[CLEANUP] Błąd czyszczenia katalogu ${ephemeralDir}: ${msg}`, "stderr", "execution");
-          }
-        }
-      }
-      if (attachedNetwork) {
-        if (!ALLOWED_COMPOSE_NETWORK_RE.test(attachedNetwork) || !allowedRunnerContainers.has(attachedContainer)) {
-          errors.push(
-            `Odrzucono nieautoryzowane odłączenie kontenera '${attachedContainer}' od sieci '${attachedNetwork}'`,
-          );
-        } else {
-          try {
-            detachedNetwork = detachRunnerFromNetwork(attachedNetwork, attachedContainer);
-            pushLog(
-              detachedNetwork
-                ? `[CLEANUP] Odłączono ${attachedContainer} od sieci ${attachedNetwork}.`
-                : `[CLEANUP] Kontener ${attachedContainer} nie był już podłączony do sieci ${attachedNetwork}.`,
-              "system",
-              "execution",
-            );
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            errors.push(msg);
-            pushLog(`[CLEANUP] Błąd odłączania sieci ${attachedNetwork}: ${msg}`, "stderr", "execution");
-          }
-        }
-      }
-      await flushLogs();
-      if (errors.length > 0) {
-        throw new Error(errors.join("; "));
-      }
-      await portalFetch(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
-        status: "ready",
-        result: {
-          cleaned: cleanedDir,
-          detached_network: detachedNetwork,
-          ephemeral_dir: ephemeralDir || null,
-          backend_container: containerName || null,
-          attached_network: attachedNetwork || null,
-          attached_container: attachedContainer || null,
-        },
-      });
-      return;
-    }
-
     if (isExecSolver) {
-      const containerName = String(job.backend_container || "").trim();
-      const ephemeralDir = String(job.ephemeral_dir || "").trim();
-      const payload = job.exec_payload;
+      const containerName = String(job.backend_container ?? payload.backend_container ?? "").trim();
+      const ephemeralDir = String(job.ephemeral_dir ?? payload.ephemeral_dir ?? "").trim();
+      const execPayload = job.exec_payload ?? payload.exec_payload;
       if (!ALLOWED_BACKEND_CONTAINER_RE.test(containerName)) {
         throw new Error(`Odrzucono nieautoryzowaną nazwę kontenera backendu: '${containerName}'`);
       }
       if (!SAFE_EPHEMERAL_DIR_RE.test(ephemeralDir)) {
         throw new Error(`Niebezpieczna ścieżka katalogu izolowanego: '${ephemeralDir}'`);
       }
-      const scriptRel = String(payload?.script_rel_path || "").trim();
+      const scriptRel = String(execPayload?.script_rel_path || "").trim();
       if (!isSafeExecRelPath(scriptRel)) {
         throw new Error(`Nieprawidłowa ścieżka skryptu: '${scriptRel}'`);
       }
-      const files = Array.isArray(payload?.files) ? payload.files : [];
+      const files = Array.isArray(execPayload?.files) ? execPayload.files : [];
       if (files.length === 0) {
         throw new Error("Brak plików w exec_payload.");
       }
 
-      // Stage package files, harness, and supervisor wrapper cleanly inside the container's ephemeral workspace.
       execFileSync(
         "docker",
         ["exec", "-i", containerName, "/usr/local/bin/python3", "-c", EXEC_SOLVER_STAGE_SCRIPT, ephemeralDir],
@@ -775,14 +1267,10 @@ async function executeProvisionJob(job) {
       );
 
       const dockerArgs = ["exec", "-w", `${ephemeralDir}/output`];
-      const safeEnv = payload?.env && typeof payload.env === "object" ? payload.env : {};
+      const safeEnv = execPayload?.env && typeof execPayload.env === "object" ? execPayload.env : {};
       for (const [k, v] of Object.entries(safeEnv)) {
         if (!EXEC_SOLVER_SAFE_ENV_RE.test(k) || typeof v !== "string" || v.includes("\0")) continue;
-        if (
-          k === "TESTLAB_OUTPUT_DIR" ||
-          k === "TESTLAB_PACKAGE_DIR" ||
-          k === "TESTLAB_FIXTURES_DIR"
-        ) {
+        if (k === "TESTLAB_OUTPUT_DIR" || k === "TESTLAB_PACKAGE_DIR" || k === "TESTLAB_FIXTURES_DIR") {
           continue;
         }
         dockerArgs.push("-e", `${k}=${v}`);
@@ -807,7 +1295,7 @@ async function executeProvisionJob(job) {
         `${ephemeralDir}/_rusage.json`,
       );
 
-      const timeoutMs = Math.min(7200, Math.max(10, Number(payload?.timeout_s || 600))) * 1000;
+      const timeoutMs = Math.min(7200, Math.max(10, Number(execPayload?.timeout_s || 600))) * 1000;
       const startedAt = Date.now();
       let stdoutAll = "";
       let stderrAll = "";
@@ -821,11 +1309,15 @@ async function executeProvisionJob(job) {
         let errRem = "";
         const timer = setTimeout(() => {
           timedOut = true;
-          pushLog(`[CONTAINER] Przekroczono limit czasu (${Math.round(timeoutMs / 1000)} s) — przerywanie...`, "stderr", "execution");
+          pushLog(
+            `[CONTAINER] Przekroczono limit czasu (${Math.round(timeoutMs / 1000)} s) — przerywanie...`,
+            "stderr",
+            "execution",
+          );
           child.kill("SIGTERM");
-          setTimeout(() => child.kill("SIGKILL"), 3000).unref();
+          setTimeout(() => child.kill("SIGKILL"), 3000).unref?.();
         }, timeoutMs);
-        timer.unref();
+        timer.unref?.();
 
         child.stdout.on("data", (chunk) => {
           const text = chunk.toString("utf8");
@@ -887,53 +1379,73 @@ async function executeProvisionJob(job) {
       }
 
       await flushLogs();
-      await portalFetch(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+      const result = {
+        exit_code: exitCode,
+        duration_ms: durationMs,
+        target_confirmed_stopped: !timedOut,
+        stdout: stdoutAll,
+        stderr: stderrAll,
+        rusage: collected.rusage,
+        output_files: collected.output_files,
+      };
+      await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+        claimed_by: claimedBy,
         status: "ready",
-        result: {
-          exit_code: exitCode,
-          duration_ms: durationMs,
-          target_confirmed_stopped: !timedOut,
-          stdout: stdoutAll,
-          stderr: stderrAll,
-          rusage: collected.rusage,
-          output_files: collected.output_files,
-        },
+        result,
       });
-      return;
+      return result;
     }
 
-    if (job.mode === "repo_suite") {
-      const cmd = Array.isArray(job.repo_suite_command) ? job.repo_suite_command.map(String) : [];
-      const image = String(job.repo_suite_image || "python:3.12-slim").trim();
+    if (mode === "repo_suite") {
+      const rawCmd = job.repo_suite_command ?? payload.repo_suite_command;
+      const cmd = Array.isArray(rawCmd) ? rawCmd.map(String) : [];
+      const image = String(job.repo_suite_image ?? payload.repo_suite_image ?? "python:3.12-slim").trim();
+      const suiteKey = job.repo_suite_key ?? payload.repo_suite_key ?? "repo_suite";
+      const checkoutId = String(job.checkout_id ?? payload.checkout_id ?? "master").trim();
+      const targetCommit = String(job.target_commit ?? job.requested_commit_sha ?? payload.target_commit ?? "")
+        .trim()
+        .toLowerCase();
+
       if (cmd.length === 0 || !SAFE_DOCKER_IMAGE_RE.test(image)) {
         throw new Error(`Nieprawidłowa konfiguracja repo_suite (image='${image}', cmd_len=${cmd.length}).`);
       }
-      const checkouts = discoverRegisteredCheckouts();
-      let target = checkouts.find((c) => c.checkout_id === job.checkout_id);
+
+      const checkouts = discoverRegisteredCheckouts(ctx.repoDir, ctx.nodeId);
+      let target = checkouts.find((c) => c.checkout_id === checkoutId);
       let createdEvalDir = null;
-      // Never execute a clean pinned target_commit against a dirty local checkout!
-      if (
-        job.target_commit &&
-        (!target ||
-          target.dirty ||
-          target.commit_sha.toLowerCase() !== job.target_commit.toLowerCase())
-      ) {
-        const { evalDir, created } = ensureDetachedWorktreeForSha(job.target_commit, pushLog);
-        if (created) createdEvalDir = evalDir;
-        const refreshed = discoverRegisteredCheckouts();
-        target = refreshed.find((c) => path.resolve(c.path) === path.resolve(evalDir)) || {
-          checkout_id: path.basename(evalDir),
-          path: evalDir,
-          branch: "detached",
-          commit_sha: job.target_commit,
-          ...inspectCheckoutGitState(evalDir, job.target_commit),
-        };
+
+      if (targetCommit) {
+        // Reuse any clean registered checkout (including a warm_idle valid-slot-k) matching targetCommit;
+        // otherwise create an ephemeral read-only _eval-* worktree and remove it cleanly without --force.
+        const cleanExisting = checkouts.find(
+          (c) => !c.dirty && c.commit_sha.toLowerCase() === targetCommit,
+        );
+        if (cleanExisting) {
+          target = cleanExisting;
+        } else {
+          createdEvalDir = await createCleanEvalWorktreeForRepoSuite(targetCommit, {
+            repoDir: ctx.repoDir,
+            projectRoot: ctx.projectRoot,
+            execCmd: ctx.execCmd,
+            withGitLock: ctx.withGitLock,
+            pushLog,
+          });
+          target = {
+            checkout_id: path.basename(createdEvalDir),
+            path: createdEvalDir,
+            branch: "detached",
+            commit_sha: targetCommit,
+            ...inspectCheckoutGitState(createdEvalDir, targetCommit),
+          };
+        }
       }
+
       if (!target) {
-        throw new Error(`Checkout '${job.checkout_id}' nie jest zarejestrowanym checkoutem Git.`);
+        throw new Error(`Checkout '${checkoutId}' nie jest zarejestrowanym checkoutem Git.`);
       }
+
       pushLog(
-        `[REPO-SUITE] Uruchamianie '${job.repo_suite_key}' w kontenerze izolowanym (${image}, --network none, RO ${target.path}) @ ${target.commit_sha.slice(0, 10)}`,
+        `[REPO-SUITE] Uruchamianie '${suiteKey}' w kontenerze izolowanym (${image}, --network none, RO ${target.path}) @ ${target.commit_sha.slice(0, 10)}`,
         "system",
         "execution",
       );
@@ -977,6 +1489,7 @@ async function executeProvisionJob(job) {
               child.kill("SIGKILL");
             }
           }, REPO_SUITE_TIMEOUT_MS);
+          killTimer.unref?.();
           const pump = (text, stream) => {
             if (combinedOutput.length < REPO_SUITE_MAX_OUTPUT_CHARS) {
               combinedOutput += text.slice(0, REPO_SUITE_MAX_OUTPUT_CHARS - combinedOutput.length);
@@ -999,45 +1512,151 @@ async function executeProvisionJob(job) {
         });
       } finally {
         if (createdEvalDir) {
-          removeDetachedEvalWorktree(createdEvalDir, pushLog);
+          await removeCleanEvalWorktree(createdEvalDir, {
+            repoDir: ctx.repoDir,
+            execCmd: ctx.execCmd,
+            withGitLock: ctx.withGitLock,
+            pushLog,
+          });
         }
       }
+
       const durationMs = Math.max(1, Date.now() - t0);
-      const cases = parseRepoSuiteCases(combinedOutput, job.repo_suite_key || "repo_suite");
+      const cases = parseRepoSuiteCases(combinedOutput, suiteKey);
       await flushLogs();
-      await portalFetch(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+      const result = {
+        checkout_id: target.checkout_id,
+        branch: target.branch,
+        commit_sha: target.commit_sha,
+        commit_date: target.commit_date ?? null,
+        dirty: Boolean(target.dirty),
+        source_snapshot_sha256: target.source_snapshot_sha256 ?? null,
+        exit_code: exitCode,
+        duration_ms: durationMs,
+        cases,
+      };
+      await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+        claimed_by: claimedBy,
         status: "ready",
-        result: {
-          checkout_id: target.checkout_id,
-          branch: target.branch,
-          commit_sha: target.commit_sha,
-          commit_date: target.commit_date ?? null,
-          dirty: Boolean(target.dirty),
-          source_snapshot_sha256: target.source_snapshot_sha256 ?? null,
-          exit_code: exitCode,
-          duration_ms: durationMs,
-          cases,
-        },
+        result,
       });
-      return;
+      return result;
     }
 
-    const checkouts = discoverRegisteredCheckouts();
-    let target = checkouts.find((c) => c.checkout_id === job.checkout_id);
-    // Never run a pinned clean commit against a dirty local checkout!
-    if (
-      job.target_commit &&
-      (!target ||
-        target.dirty ||
-        target.commit_sha.toLowerCase() !== job.target_commit.toLowerCase())
-    ) {
-      const { evalDir } = ensureDetachedWorktreeForSha(job.target_commit, pushLog);
-      const refreshed = discoverRegisteredCheckouts();
-      target = refreshed.find((c) => path.resolve(c.path) === path.resolve(evalDir)) || target;
+    // Standard `build_up` (`reuse_or_build` | `rebuild`)
+    const checkoutId = String(job.checkout_id ?? payload.checkout_id ?? "master").trim();
+    const targetCommit = String(job.target_commit ?? job.requested_commit_sha ?? payload.target_commit ?? "")
+      .trim()
+      .toLowerCase();
+    const needsFrontend = (job.needs_frontend ?? payload.needs_frontend) !== false;
+    const gpuAccess = String(job.gpu_access ?? payload.gpu_access ?? "auto").trim();
+    const workerId = job.worker_id ?? payload.worker_id;
+    const attemptKey = extractAttemptKey(job) || String(job.job_id);
+    const runnerContainer = resolveRunnerContainerForWorker(workerId, ctx);
+
+    // Pinned commit SHA runs use the bounded `SlotPoolManager` (`valid-slot-1..K`) instead of mutating
+    // `master` or leaking `_valid-*` directories.
+    if (targetCommit && ctx.slotPool) {
+      if (!COMMIT_SHA_RE.test(targetCommit)) {
+        throw new Error(`Nieprawidłowy target_commit SHA: '${targetCommit}'`);
+      }
+      pushLog(
+        `[PROVISIONER] Przydzielanie izolowanego slotu z puli valid-slot-1..${ctx.slotPool.maxSlots} @ ${targetCommit.slice(0, 12)} (needs_ui=${needsFrontend})...`,
+        "build",
+      );
+      const lease = await ctx.slotPool.acquireSlot({
+        attemptId: attemptKey,
+        recorderSessionId: payload.recorder_session_id ?? null,
+        commitSha: targetCommit,
+        needsUi: needsFrontend,
+        forceRebuild: mode === "rebuild",
+      });
+      ctx.attemptToSlot.set(attemptKey, lease.slotId);
+
+      const containers = await listDockerContainersAsync(ctx.execCmd);
+      const matchedFrontend = containers.find(
+        (c) =>
+          c.name.includes("frontend") &&
+          (c.project === lease.composeProject || c.name.startsWith(`${lease.composeProject}-`)),
+      );
+      const matchedBackend = containers.find(
+        (c) =>
+          c.name.includes("backend") &&
+          (c.project === lease.composeProject || c.name.startsWith(`${lease.composeProject}-`)),
+      );
+
+      const backendContainer = matchedBackend?.name || `${lease.composeProject}-backend-1`;
+      const frontendContainer = needsFrontend
+        ? matchedFrontend?.name || `${lease.composeProject}-frontend-1`
+        : (matchedFrontend?.name ?? null);
+      const frontendNetwork =
+        matchedFrontend?.networks?.[0] || matchedBackend?.networks?.[0] || `${lease.composeProject}_default`;
+      const frontendPort = matchedFrontend?.frontendPort ?? null;
+
+      const ephemeralDir = buildEphemeralDir(attemptKey);
+      await createEphemeralWorkspaceInContainerAsync(backendContainer, ephemeralDir, ctx.execCmd);
+      pushLog(
+        `[PROVISIONER] Przygotowano katalog efemeryczny ${ephemeralDir} na slocie ${lease.slotId} (${backendContainer}).`,
+        "system",
+      );
+
+      await ctx.networkRegistry.attach(runnerContainer, frontendNetwork, attemptKey);
+      const backendIp = await resolveContainerNetworkIpAsync(backendContainer, frontendNetwork, ctx.execCmd);
+      const frontendIp = frontendContainer
+        ? await resolveContainerNetworkIpAsync(frontendContainer, frontendNetwork, ctx.execCmd)
+        : null;
+      const backendApiUrl = backendIp ? `http://${backendIp}:8081` : lease.backendApiUrl;
+      const targetUrl = needsFrontend
+        ? frontendIp
+          ? `http://${frontendIp}:8080`
+          : (lease.frontendUrl ?? `http://${frontendContainer}:8080`)
+        : backendApiUrl;
+
+      const gitState = existsSync(lease.worktreePath)
+        ? inspectCheckoutGitState(lease.worktreePath, targetCommit)
+        : {
+            commit_date: null,
+            dirty: false,
+            source_snapshot_sha256: createHash("sha256").update(`clean:${targetCommit}`, "utf8").digest("hex"),
+          };
+
+      await flushLogs();
+      const result = {
+        slot_id: lease.slotId,
+        checkout_id: lease.slotId,
+        branch: "detached",
+        commit_sha: targetCommit,
+        commit_date: gitState.commit_date,
+        dirty: false,
+        source_snapshot_sha256: gitState.source_snapshot_sha256,
+        compose_project: lease.composeProject,
+        host_url: frontendPort ? `http://127.0.0.1:${frontendPort}` : null,
+        target_url: targetUrl,
+        backend_api_url: backendApiUrl,
+        reused_running_group: lease.reusedWarmSlot,
+        promoted_frontend: lease.promotedFrontend,
+        backend_container: backendContainer,
+        ephemeral_dir: ephemeralDir,
+        results_dir: `${ephemeralDir}/results`,
+        temp_dir: `${ephemeralDir}/temp`,
+        attached_network: frontendNetwork,
+        attached_container: runnerContainer,
+      };
+      await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+        claimed_by: claimedBy,
+        status: "ready",
+        result,
+      });
+      await ctx.onBuildSettled?.();
+      return result;
     }
+
+    // Explicit registered developer checkout (`active_worktree` / `master` without pinned `target_commit`)
+    const checkouts = discoverRegisteredCheckouts(ctx.repoDir, ctx.nodeId);
+    const target = checkouts.find((c) => c.checkout_id === checkoutId);
     if (!target) {
       throw new Error(
-        `Checkout '${job.checkout_id}' nie jest zarejestrowanym checkoutem Git. Dostępne: ${checkouts.map((c) => c.checkout_id).join(", ")}`,
+        `Checkout '${checkoutId}' nie jest zarejestrowanym checkoutem Git. Dostępne: ${checkouts.map((c) => c.checkout_id).join(", ")}`,
       );
     }
 
@@ -1056,14 +1675,17 @@ async function executeProvisionJob(job) {
     let backendContainer = target.backend_container;
     let frontendNetwork = target.frontend_network;
 
-    const needsFrontend = job.needs_frontend !== false;
-    if (job.mode === "reuse_or_build" && target.running && (!needsFrontend ? Boolean(backendContainer) : Boolean(frontendPort && frontendContainer))) {
+    if (
+      mode === "reuse_or_build" &&
+      target.running &&
+      (!needsFrontend ? Boolean(backendContainer) : Boolean(frontendPort && frontendContainer))
+    ) {
       if (!needsFrontend && backendContainer) {
         const reuseCheck = await canReuseBackendContainer({
           target,
           backendContainer,
           frontendNetwork,
-          gpuAccess: job.gpu_access || "auto",
+          gpuAccess,
         });
         if (reuseCheck.reusable) {
           reused = true;
@@ -1077,7 +1699,7 @@ async function executeProvisionJob(job) {
             "build",
           );
         }
-      } else if (frontendPort && (await checkLocalFullmagReady(frontendPort))) {
+      } else if (frontendPort && (await checkLocalFullmagReady(frontendPort, ctx.fetchImpl))) {
         reused = true;
         pushLog(
           `[PROVISIONER] Grupa ${target.compose_project} jest zdrowa i gotowa — ponowne użycie bez zbędnej przebudowy.`,
@@ -1087,25 +1709,25 @@ async function executeProvisionJob(job) {
     }
 
     if (!reused) {
-      const launcherPath = path.join(mainRepo, "scripts", "docker_dev.py");
+      const launcherPath = path.join(ctx.repoDir, "scripts", "docker_dev.py");
       const args = [
         "-u",
         launcherPath,
         "--repo-root",
-        mainRepo,
+        ctx.repoDir,
         "up",
         ...(needsFrontend ? [] : ["--headless"]),
         "--source-root",
         target.path,
         "--gpu-access",
-        job.gpu_access || "auto",
+        gpuAccess,
       ];
       pushLog(`[PROVISIONER] Uruchamianie autoryzowanego launchera Fullmag: python3 ${args.join(" ")}`, "build");
       await flushLogs();
 
       const exitCode = await new Promise((resolve) => {
         const child = spawn("python3", args, {
-          cwd: mainRepo,
+          cwd: ctx.repoDir,
           env: { ...process.env, PYTHONUNBUFFERED: "1" },
           stdio: ["ignore", "pipe", "pipe"],
         });
@@ -1140,7 +1762,9 @@ async function executeProvisionJob(job) {
         throw new Error(`Launcher Fullmag docker_dev.py zakończył się kodem ${exitCode}.`);
       }
 
-      const refreshed = discoverRegisteredCheckouts().find((c) => c.checkout_id === target.checkout_id);
+      const refreshed = discoverRegisteredCheckouts(ctx.repoDir, ctx.nodeId).find(
+        (c) => c.checkout_id === target.checkout_id,
+      );
       frontendPort = refreshed?.frontend_port ?? frontendPort;
       frontendContainer = refreshed?.frontend_container ?? frontendContainer;
       backendContainer = refreshed?.backend_container ?? backendContainer;
@@ -1160,15 +1784,14 @@ async function executeProvisionJob(job) {
 
     let ephemeralDir = null;
     if (backendContainer) {
-      ephemeralDir = buildEphemeralDir(job.attempt_id);
-      createEphemeralWorkspaceInContainer(backendContainer, ephemeralDir);
+      ephemeralDir = buildEphemeralDir(attemptKey);
+      await createEphemeralWorkspaceInContainerAsync(backendContainer, ephemeralDir, ctx.execCmd);
       pushLog(
         `[PROVISIONER] Utworzono izolowany katalog testowy ${ephemeralDir} w kontenerze ${backendContainer} (zostanie usunięty po teście niezależnie od wyniku).`,
         "system",
       );
     }
 
-    const runnerContainer = resolveRunnerContainerForWorker(job.worker_id);
     const containerIp = frontendContainer
       ? resolveContainerNetworkIp(frontendContainer, frontendNetwork)
       : null;
@@ -1183,7 +1806,7 @@ async function executeProvisionJob(job) {
       `[PROVISIONER] Podłączanie ${runnerContainer} do sieci ${frontendNetwork} (API: ${backendApiUrl})...`,
       "system",
     );
-    attachRunnerToNetwork(frontendNetwork, runnerContainer);
+    await ctx.networkRegistry.attach(runnerContainer, frontendNetwork, attemptKey);
 
     const targetUrl = frontendContainer ? `http://${targetHost}:8080` : backendApiUrl;
     pushLog(
@@ -1192,46 +1815,266 @@ async function executeProvisionJob(job) {
     );
     await flushLogs();
 
-    await portalFetch(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+    const result = {
+      checkout_id: target.checkout_id,
+      branch: target.branch,
+      commit_sha: target.commit_sha,
+      commit_date: target.commit_date ?? null,
+      dirty: Boolean(target.dirty),
+      source_snapshot_sha256: target.source_snapshot_sha256 ?? null,
+      compose_project: target.compose_project,
+      host_url: frontendPort ? `http://127.0.0.1:${frontendPort}` : null,
+      target_url: targetUrl,
+      backend_api_url: backendApiUrl,
+      reused_running_group: reused,
+      backend_container: backendContainer ?? null,
+      ephemeral_dir: ephemeralDir,
+      results_dir: ephemeralDir ? `${ephemeralDir}/results` : null,
+      temp_dir: ephemeralDir ? `${ephemeralDir}/temp` : null,
+      attached_network: frontendNetwork,
+      attached_container: runnerContainer,
+    };
+    await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+      claimed_by: claimedBy,
       status: "ready",
-      result: {
-        checkout_id: target.checkout_id,
-        branch: target.branch,
-        commit_sha: target.commit_sha,
-        commit_date: target.commit_date ?? null,
-        dirty: Boolean(target.dirty),
-        source_snapshot_sha256: target.source_snapshot_sha256 ?? null,
-        compose_project: target.compose_project,
-        host_url: frontendPort ? `http://127.0.0.1:${frontendPort}` : null,
-        target_url: targetUrl,
-        backend_api_url: backendApiUrl,
-        reused_running_group: reused,
-        backend_container: backendContainer ?? null,
-        ephemeral_dir: ephemeralDir,
-        results_dir: ephemeralDir ? `${ephemeralDir}/results` : null,
-        temp_dir: ephemeralDir ? `${ephemeralDir}/temp` : null,
-        attached_network: frontendNetwork,
-        attached_container: runnerContainer,
-      },
+      result,
     });
+    await ctx.onBuildSettled?.();
+    return result;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    const code = typeof err?.code === "string" ? err.code : "PROVISIONER_BUILD_FAILED";
     pushLog(`[PROVISIONER] BŁĄD: ${message}`, "stderr");
     await flushLogs();
-    await portalFetch(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
-      status: "failed",
-      error: message,
-    }).catch(() => {});
+    await ctx
+      .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+        claimed_by: claimedBy,
+        status: "failed",
+        error_code: code,
+        error_detail: message,
+        error: message,
+      })
+      .catch(() => {});
+    throw err;
   } finally {
     clearInterval(flushTimer);
+    clearInterval(leaseHeartbeatTimer);
+  }
+}
+
+/**
+ * Starts the 3 concurrent outbound-pull claim loops (`fast_rpc` = 4, `cleanup,reconcile` = 4,
+ * `build_up` = K) backed by `createProvisionerDispatcher`, `SlotPoolManager`, and
+ * `RefcountedNetworkRegistry` (`Spec §2.1–2.3`).
+ */
+export async function runConcurrentProvisionerLoops(config = {}) {
+  const portalUrl = String(config.portalUrl || PORTAL_URL).replace(/\/+$/, "");
+  const token = String(config.token || TOKEN).trim();
+  const nodeId = String(config.nodeId || NODE_ID).trim();
+  const claimedBy = String(config.claimedBy || `prov-${nodeId}`).trim();
+  const repoDir = resolveMainRepo(config.mainRepo || mainRepo || process.env.FULLMAG_MAIN_REPO || "/home/kkingstoun/git/fullmag");
+  const projectRoot = config.projectRoot ? path.resolve(config.projectRoot) : path.resolve(repoDir, "..");
+  const fetchImpl = typeof config.fetchImpl === "function" ? config.fetchImpl : globalThis.fetch;
+  const execCmd = typeof config.execCommand === "function" ? config.execCommand : defaultExecCommand;
+  const signal = config.signal ?? null;
+  const withGitLock = createSerialMutex();
+  const withSlotSyncLock = createSerialMutex();
+
+  const portalRequest = createPortalClient({ portalUrl, token, fetchImpl });
+
+  const syncSlotsToHub = (slots) =>
+    withSlotSyncLock(async () => {
+      if (!Array.isArray(slots) || slots.length === 0) return;
+      await portalRequest("/api/provisioner/slots/sync", {
+        node_id: nodeId,
+        slots,
+      }).catch(() => {});
+    });
+
+  const configuredMaxSlots = Number(config.maxSlots ?? process.env.FULLMAG_PROVISIONER_MAX_SLOTS ?? 2);
+  const slotPool =
+    config.slotPool ??
+    new SlotPoolManager({
+      mainRepo: repoDir,
+      projectRoot,
+      nodeId,
+      maxSlots: Number.isFinite(configuredMaxSlots) ? configuredMaxSlots : 2,
+      execCommand: execCmd,
+      gitLock: withGitLock,
+    });
+
+  const previousOnSlotChange = slotPool.onSlotChange;
+  slotPool.onSlotChange = async (slotRecord) => {
+    if (typeof previousOnSlotChange === "function") {
+      await previousOnSlotChange(slotRecord);
+    }
+    await syncSlotsToHub([slotRecord]);
+  };
+
+  const networkRegistry =
+    config.networkRegistry ??
+    new RefcountedNetworkRegistry({
+      ...(config.networkStateFile ? { stateFile: config.networkStateFile } : {}),
+    });
+
+  await networkRegistry.reconcileOnStartup();
+  await slotPool.reconcileOnStartup();
+  await syncSlotsToHub(slotPool.listSlots());
+
+  const fastRpcConcurrency = Number(config.fastRpcConcurrency ?? 4);
+  const cleanupConcurrency = Number(config.cleanupConcurrency ?? 4);
+  const buildConcurrency = Number(config.buildConcurrency ?? slotPool.maxSlots);
+  const waitMs = Math.min(15_000, Math.max(0, Math.trunc(Number(config.waitMs ?? 15_000))));
+  const pollIdleMs = Math.max(10, Math.trunc(Number(config.pollIdleMs ?? POLL_MS)));
+  const jobHeartbeatMs = Math.max(200, Math.trunc(Number(config.jobHeartbeatMs ?? 25_000)));
+  const reapIdleIntervalMs = Math.max(1000, Math.trunc(Number(config.reapIdleIntervalMs ?? 60_000)));
+
+  const ctx = {
+    portalUrl,
+    nodeId,
+    claimedBy,
+    repoDir,
+    projectRoot,
+    portalRequest,
+    fetchImpl,
+    execCmd,
+    withGitLock,
+    slotPool,
+    networkRegistry,
+    attemptToSlot: new Map(),
+    jobHeartbeatMs,
+    runnerUiContainer: config.runnerUiContainer || RUNNER_UI_CONTAINER,
+    runnerSolverContainer: config.runnerSolverContainer || RUNNER_SOLVER_CONTAINER,
+    onBuildSettled: typeof config.onBuildSettled === "function" ? config.onBuildSettled : null,
+  };
+
+  const dispatcher = createProvisionerDispatcher({
+    fastRpcConcurrency,
+    cleanupConcurrency,
+    buildConcurrency,
+    handlers: {
+      fast_rpc: (job) => executeFastRpcJob(job, ctx),
+      cleanup: (job) => executeCleanupJob(job, ctx),
+      reconcile: (job) => executeReconcileJob(job, ctx),
+      build_up: (job) => executeBuildUpOrExecJob(job, ctx),
+    },
+  });
+
+  const sleepAbortable = (ms) => {
+    if (signal?.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      timer.unref?.();
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  };
+
+  const reapTimer = setInterval(() => {
+    slotPool.reapExpiredIdleSlots().catch(() => {});
+  }, reapIdleIntervalMs);
+  reapTimer.unref?.();
+
+  async function runLaneClaimLoop({ poolLane, lanes, leaseTtlS, loopWaitMs }) {
+    while (!signal?.aborted) {
+      await dispatcher.waitForCapacity(poolLane, signal);
+      if (signal?.aborted) break;
+
+      try {
+        const claimStartedAt = Date.now();
+        const claimed = await portalRequest(
+          "/api/provisioner/claim",
+          {
+            node_id: nodeId,
+            claimed_by: claimedBy,
+            lanes,
+            wait_ms: loopWaitMs,
+            lease_ttl_s: leaseTtlS,
+          },
+          { signal },
+        );
+
+        if (signal?.aborted) break;
+
+        if (claimed.status === 200 && claimed.data?.job) {
+          const job = claimed.data.job;
+          dispatcher.dispatch(job).catch((err) => {
+            if (signal?.aborted) return;
+            console.error(
+              JSON.stringify({
+                event: "testlab.fullmag_provisioner.job_error",
+                job_id: job?.job_id ?? null,
+                lane: dispatcher.resolveLane(job),
+                error: err instanceof Error ? err.message : String(err),
+              }),
+            );
+          });
+          // Yield microtask so capacity counter reflects the newly dispatched job before next iteration.
+          await Promise.resolve();
+          continue;
+        }
+
+        if (claimed.status === 204) {
+          const claimElapsedMs = Date.now() - claimStartedAt;
+          if (loopWaitMs <= 0 || claimElapsedMs < Math.min(loopWaitMs, pollIdleMs)) {
+            await sleepAbortable(pollIdleMs);
+          }
+          continue;
+        }
+      } catch (err) {
+        if (signal?.aborted) break;
+        console.error(
+          JSON.stringify({
+            event: "testlab.fullmag_provisioner.poll_error",
+            lanes,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
+
+      await sleepAbortable(pollIdleMs);
+    }
+  }
+
+  try {
+    await Promise.all([
+      runLaneClaimLoop({
+        poolLane: "fast_rpc",
+        lanes: ["fast_rpc"],
+        leaseTtlS: 30,
+        loopWaitMs: waitMs,
+      }),
+      runLaneClaimLoop({
+        poolLane: "cleanup",
+        lanes: ["cleanup", "reconcile"],
+        leaseTtlS: 60,
+        loopWaitMs: waitMs,
+      }),
+      runLaneClaimLoop({
+        poolLane: "build_up",
+        lanes: ["build_up"],
+        leaseTtlS: 120,
+        loopWaitMs: waitMs,
+      }),
+    ]);
+    await dispatcher.drain();
+  } finally {
+    clearInterval(reapTimer);
+    slotPool.onSlotChange = previousOnSlotChange;
   }
 }
 
 let lastPublishedRefsHash = null;
 
-async function publishLocalRemoteSnapshot() {
+async function publishLocalRemoteSnapshot(portalRequest, repoDir = mainRepo) {
   try {
-    const lsRaw = execFileSync("git", ["-C", mainRepo, "ls-remote", "--heads", "origin"], {
+    const lsRaw = execFileSync("git", ["-C", repoDir, "ls-remote", "--heads", "origin"], {
       encoding: "utf8",
       timeout: 15_000,
     });
@@ -1245,7 +2088,7 @@ async function publishLocalRemoteSnapshot() {
     if (refs.length === 0) return;
     const refsHash = createHash("sha256").update(lsRaw, "utf8").digest("hex");
     const refsToSend = refsHash === lastPublishedRefsHash ? [] : refs;
-    const res = await portalFetch("/api/provisioner/remote-snapshot", { refs: refsToSend });
+    const res = await portalRequest("/api/provisioner/remote-snapshot", { refs: refsToSend });
     if (res.status >= 200 && res.status < 300) {
       lastPublishedRefsHash = refsHash;
     }
@@ -1265,7 +2108,7 @@ async function publishLocalRemoteSnapshot() {
       try {
         const counts = execFileSync(
           "git",
-          ["-C", mainRepo, "rev-list", "--left-right", "--count", `${pair.base_sha}...${pair.head_sha}`],
+          ["-C", repoDir, "rev-list", "--left-right", "--count", `${pair.base_sha}...${pair.head_sha}`],
           { encoding: "utf8", timeout: 8000 },
         ).trim();
         const [behindRaw, aheadRaw] = counts.split(/\s+/);
@@ -1273,7 +2116,7 @@ async function publishLocalRemoteSnapshot() {
         const aheadBy = Number(aheadRaw || 0);
         const filesRaw = execFileSync(
           "git",
-          ["-C", mainRepo, "diff", "--name-only", `${pair.base_sha}...${pair.head_sha}`],
+          ["-C", repoDir, "diff", "--name-only", `${pair.base_sha}...${pair.head_sha}`],
           { encoding: "utf8", timeout: 8000 },
         );
         const changedFiles = filesRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -1298,7 +2141,7 @@ async function publishLocalRemoteSnapshot() {
       }
     }
     if (diffs.length > 0) {
-      await portalFetch("/api/provisioner/remote-snapshot", { diffs });
+      await portalRequest("/api/provisioner/remote-snapshot", { diffs });
     }
   } catch {
     // Non-fatal offline git fallback
@@ -1307,25 +2150,32 @@ async function publishLocalRemoteSnapshot() {
 
 export async function runProvisioner() {
   mainRepo = resolveMainRepo(process.env.FULLMAG_MAIN_REPO || "/home/kkingstoun/git/fullmag");
+  const portalRequest = createPortalClient({ portalUrl: PORTAL_URL, token: TOKEN });
   let gpuInfo = detectHostGpus();
+  const rawMaxSlots = Number(process.env.FULLMAG_PROVISIONER_MAX_SLOTS);
+  const maxSlots =
+    Number.isFinite(rawMaxSlots) && rawMaxSlots > 0
+      ? Math.min(6, Math.max(2, Math.trunc(rawMaxSlots)))
+      : Math.min(6, Math.max(2, gpuInfo.gpu_devices.length));
+
   console.log(
     JSON.stringify({
       event: "testlab.fullmag_provisioner.started",
       node_id: NODE_ID,
       portal_url: PORTAL_URL,
       main_repo: mainRepo,
+      max_slots: maxSlots,
       runner_ui_container: RUNNER_UI_CONTAINER,
       runner_solver_container: RUNNER_SOLVER_CONTAINER,
       gpu_available: gpuInfo.gpu_available,
       gpu_label: gpuInfo.gpu_label,
       gpu_count: gpuInfo.gpu_devices.length,
       gpu_devices: gpuInfo.gpu_devices,
-      checkouts_found: discoverRegisteredCheckouts().length,
+      checkouts_found: discoverRegisteredCheckouts(mainRepo, NODE_ID).length,
     }),
   );
 
   let lastGpuProbe = Date.now();
-  let lastRemoteSync = 0;
   let heartbeatPromise = null;
 
   async function sendHeartbeat({ force = false } = {}) {
@@ -1339,7 +2189,7 @@ export async function runProvisioner() {
         gpuInfo = detectHostGpus();
         lastGpuProbe = now;
       }
-      const checkouts = discoverRegisteredCheckouts().map(
+      const checkouts = discoverRegisteredCheckouts(mainRepo, NODE_ID).map(
         ({
           frontend_container: _fc,
           backend_container: _bc,
@@ -1348,7 +2198,7 @@ export async function runProvisioner() {
           ...pub
         }) => pub,
       );
-      await portalFetch("/api/provisioner/heartbeat", {
+      await portalRequest("/api/provisioner/heartbeat", {
         node_id: NODE_ID,
         hostname: os.hostname(),
         display_name: NODE_DISPLAY_NAME,
@@ -1357,6 +2207,8 @@ export async function runProvisioner() {
           "fullmag-checkout-provision",
           "repo-suite",
           "docker-isolated",
+          "slot-pool-v4",
+          "fast-rpc",
           ...(gpuInfo.gpu_available ? ["gpu", "nvidia-telemetry"] : []),
         ],
         gpu_available: gpuInfo.gpu_available,
@@ -1391,89 +2243,35 @@ export async function runProvisioner() {
   }, heartbeatIntervalMs);
   heartbeatTimer.unref?.();
 
-  // Send initial heartbeat immediately before claiming jobs.
-  let initialHeartbeatDone = false;
-  const activeBackgroundJobs = new Set();
-  const checkoutProvisionQueues = new Map();
-  const MAX_CONCURRENT_BACKGROUND_JOBS = 8;
+  // Send initial heartbeat immediately before reconciling slots or claiming jobs.
+  await sendHeartbeat({ force: true }).catch((err) => {
+    console.error(
+      JSON.stringify({
+        event: "testlab.fullmag_provisioner.initial_heartbeat_error",
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  });
 
-  const scheduleProvisionJob = (job) => {
-    const mode = job.mode || "reuse_or_build";
-    const isBuildJob = mode === "reuse_or_build" || mode === "rebuild";
-    const runTask = async () => {
-      try {
-        await executeProvisionJob(job);
-        if (isBuildJob) {
-          await sendHeartbeat({ force: true });
-        }
-      } catch (err) {
-        console.error(
-          JSON.stringify({
-            event: "testlab.fullmag_provisioner.job_error",
-            job_id: job.job_id,
-            mode,
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
-      }
-    };
-
-    let taskPromise;
-    if (isBuildJob) {
-      // Serialize builds for the same checkout/commit so concurrent campaign nodes build once and reuse cleanly.
-      const queueKey = String(job.target_commit || job.checkout_id || "master");
-      const prev = checkoutProvisionQueues.get(queueKey) ?? Promise.resolve();
-      const chained = prev.catch(() => {}).then(runTask);
-      checkoutProvisionQueues.set(queueKey, chained);
-      taskPromise = chained.finally(() => {
-        if (checkoutProvisionQueues.get(queueKey) === chained) {
-          checkoutProvisionQueues.delete(queueKey);
-        }
-      });
-    } else {
-      // Execute exec_solver, cleanup, and repo_suite jobs concurrently across GPUs/CPU without blocking claims.
-      taskPromise = runTask();
-    }
-
-    activeBackgroundJobs.add(taskPromise);
-    taskPromise.finally(() => {
-      activeBackgroundJobs.delete(taskPromise);
-    });
-  };
+  await publishLocalRemoteSnapshot(portalRequest, mainRepo);
+  const remoteSnapshotTimer = setInterval(() => {
+    publishLocalRemoteSnapshot(portalRequest, mainRepo).catch(() => {});
+  }, 60_000);
+  remoteSnapshotTimer.unref?.();
 
   try {
-    while (true) {
-      try {
-        if (!initialHeartbeatDone) {
-          await sendHeartbeat({ force: true });
-          initialHeartbeatDone = true;
-        }
-
-        const now = Date.now();
-        if (now - lastRemoteSync >= 60_000) {
-          await publishLocalRemoteSnapshot();
-          lastRemoteSync = now;
-        }
-
-        if (activeBackgroundJobs.size < MAX_CONCURRENT_BACKGROUND_JOBS) {
-          const claimed = await portalFetch("/api/provisioner/claim", { node_id: NODE_ID });
-          if (claimed.status === 200 && claimed.data?.job) {
-            scheduleProvisionJob(claimed.data.job);
-            continue;
-          }
-        }
-      } catch (err) {
-        console.error(
-          JSON.stringify({
-            event: "testlab.fullmag_provisioner.poll_error",
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
-      }
-      await new Promise((r) => setTimeout(r, POLL_MS));
-    }
+    await runConcurrentProvisionerLoops({
+      portalUrl: PORTAL_URL,
+      token: TOKEN,
+      nodeId: NODE_ID,
+      mainRepo,
+      maxSlots,
+      pollIdleMs: POLL_MS,
+      onBuildSettled: () => sendHeartbeat({ force: true }),
+    });
   } finally {
     clearInterval(heartbeatTimer);
+    clearInterval(remoteSnapshotTimer);
   }
 }
 

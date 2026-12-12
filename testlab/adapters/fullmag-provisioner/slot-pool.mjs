@@ -185,6 +185,7 @@ export class SlotPoolManager {
   #slotById = new Map();
   #usageSeq = 0;
   #allocationChain = Promise.resolve();
+  #gitMetadataChain = Promise.resolve();
 
   /**
    * @param {{
@@ -251,6 +252,8 @@ export class SlotPoolManager {
         : (req) => this.#defaultCheckReadiness(req);
     this.resetSession = typeof options.resetSession === "function" ? options.resetSession : null;
     this.onSlotChange = typeof options.onSlotChange === "function" ? options.onSlotChange : null;
+    this.gitLock =
+      typeof options.gitLock === "function" ? options.gitLock : (fn) => this.#withDefaultGitMetadataLock(fn);
 
     const initialIso = new Date(this.now()).toISOString();
     for (let k = 1; k <= this.maxSlots; k += 1) {
@@ -294,6 +297,54 @@ export class SlotPoolManager {
   getSlot(slotId) {
     const slot = this.#slotById.get(String(slotId || "").trim());
     return slot ? this.#toSlotRecord(slot) : null;
+  }
+
+  /**
+   * Reconciles pre-existing on-disk `worktrees/valid-slot-1..K` directories on provisioner startup:
+   * hydrates clean slots with a live matching backend container into `warm_idle`, and evicts
+   * half-built/orphaned slot directories via `worktree_lifecycle.py close --remove-worktree --allow-unmerged`.
+   *
+   * @returns {Promise<import("@testlab/contracts").ProvisionSlotRecord[]>}
+   */
+  async reconcileOnStartup() {
+    return this.#withAllocationLock(async () => {
+      for (const slot of this.#slots) {
+        if (slot.state !== "empty" || !existsSync(slot.worktreePath)) {
+          continue;
+        }
+        const headRes = await this.execCommand("git", ["-C", slot.worktreePath, "rev-parse", "HEAD"], {
+          cwd: this.mainRepo,
+          timeoutMs: 8000,
+        });
+        const headSha = headRes.exitCode === 0 ? headRes.stdout.trim().toLowerCase() : "";
+        if (COMMIT_SHA_RE.test(headSha)) {
+          const probe = await this.#safeCheckReadiness({
+            slot,
+            commitSha: headSha,
+            needsUi: true,
+          });
+          if (
+            probe.cleanGit === true &&
+            typeof probe.backendCommitSha === "string" &&
+            probe.backendCommitSha.trim().toLowerCase() === headSha
+          ) {
+            this.#touchSlot(slot);
+            slot.idleSinceMs = this.now();
+            await this.#transitionSlot(slot, {
+              state: "warm_idle",
+              currentCommitSha: headSha,
+              frontendReady: Boolean(probe.frontendHttpOk),
+              leasedAttemptId: null,
+              leasedRecorderSessionId: null,
+              blockReason: null,
+            });
+            continue;
+          }
+        }
+        await this.#evictSlotInternal(slot, "startup_orphan_reconcile");
+      }
+      return this.listSlots();
+    });
   }
 
   /**
@@ -639,7 +690,7 @@ export class SlotPoolManager {
           `Nie można eksmitować aktywnego slotu ${slot.slotId} w stanie '${slot.state}'.`,
         );
       }
-      if (slot.state === "empty") {
+      if (slot.state === "empty" && !existsSync(slot.worktreePath)) {
         return this.#toSlotRecord(slot);
       }
       return this.#evictSlotInternal(slot, String(reason || "manual_evict"));
@@ -690,12 +741,21 @@ export class SlotPoolManager {
 
     const urls = this.#buildSlotUrls(slot, probe, true);
     if (this.resetSession) {
-      await this.resetSession({
-        slotId: slot.slotId,
-        worktreePath: slot.worktreePath,
-        composeProject: slot.composeProject,
-        backendApiUrl: urls.backendApiUrl,
-      });
+      try {
+        await this.resetSession({
+          slotId: slot.slotId,
+          worktreePath: slot.worktreePath,
+          composeProject: slot.composeProject,
+          backendApiUrl: urls.backendApiUrl,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await this.#evictSlotInternal(slot, `session_reset_failed: ${msg}`);
+        throw new SlotPoolError(
+          "SESSION_RESET_FAILED",
+          `Reset sesji po PROMOTING_FRONTEND na slocie ${slot.slotId} nie powiódł się: ${msg}`,
+        );
+      }
     }
 
     this.#touchSlot(slot);
@@ -724,35 +784,37 @@ export class SlotPoolManager {
     let registeredInStorage = false;
 
     try {
-      const catRes = await this.execCommand(
-        "git",
-        ["-C", this.mainRepo, "cat-file", "-e", `${commitSha}^{commit}`],
-        { cwd: this.mainRepo },
-      );
-      if (catRes.exitCode !== 0) {
-        const fetchRes = await this.execCommand("git", ["-C", this.mainRepo, "fetch", "origin"], {
-          cwd: this.mainRepo,
-        });
-        if (fetchRes.exitCode !== 0) {
+      await this.gitLock(async () => {
+        const catRes = await this.execCommand(
+          "git",
+          ["-C", this.mainRepo, "cat-file", "-e", `${commitSha}^{commit}`],
+          { cwd: this.mainRepo },
+        );
+        if (catRes.exitCode !== 0) {
+          const fetchRes = await this.execCommand("git", ["-C", this.mainRepo, "fetch", "origin"], {
+            cwd: this.mainRepo,
+          });
+          if (fetchRes.exitCode !== 0) {
+            throw new SlotPoolError(
+              "GIT_FETCH_FAILED",
+              `Nie udało się pobrać commita ${commitSha} z origin: ${(fetchRes.stderr || fetchRes.stdout).trim()}`,
+            );
+          }
+        }
+
+        const addRes = await this.execCommand(
+          "git",
+          ["-C", this.mainRepo, "worktree", "add", "--detach", slot.worktreePath, commitSha],
+          { cwd: this.mainRepo },
+        );
+        if (addRes.exitCode !== 0) {
           throw new SlotPoolError(
-            "GIT_FETCH_FAILED",
-            `Nie udało się pobrać commita ${commitSha} z origin: ${(fetchRes.stderr || fetchRes.stdout).trim()}`,
+            "GIT_WORKTREE_ADD_FAILED",
+            `Nie udało się utworzyć worktree ${slot.worktreePath} @ ${commitSha}: ${(addRes.stderr || addRes.stdout).trim()}`,
           );
         }
-      }
-
-      const addRes = await this.execCommand(
-        "git",
-        ["-C", this.mainRepo, "worktree", "add", "--detach", slot.worktreePath, commitSha],
-        { cwd: this.mainRepo },
-      );
-      if (addRes.exitCode !== 0) {
-        throw new SlotPoolError(
-          "GIT_WORKTREE_ADD_FAILED",
-          `Nie udało się utworzyć worktree ${slot.worktreePath} @ ${commitSha}: ${(addRes.stderr || addRes.stdout).trim()}`,
-        );
-      }
-      worktreeCreated = true;
+        worktreeCreated = true;
+      });
 
       const regRes = await this.execCommand(
         "python3",
@@ -847,10 +909,12 @@ export class SlotPoolManager {
       if (registeredInStorage) {
         await this.#evictSlotInternal(slot, `prepare_rollback: ${reason}`);
       } else if (worktreeCreated || existsSync(slot.worktreePath)) {
-        const removeRes = await this.execCommand(
-          "git",
-          ["-C", this.mainRepo, "worktree", "remove", slot.worktreePath],
-          { cwd: this.mainRepo },
+        const removeRes = await this.gitLock(() =>
+          this.execCommand(
+            "git",
+            ["-C", this.mainRepo, "worktree", "remove", slot.worktreePath],
+            { cwd: this.mainRepo },
+          ),
         );
         if (removeRes.exitCode === 0 && !existsSync(slot.worktreePath)) {
           await this.#transitionSlot(slot, {
@@ -1132,6 +1196,15 @@ export class SlotPoolManager {
   #withAllocationLock(fn) {
     const next = this.#allocationChain.then(fn, fn);
     this.#allocationChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  #withDefaultGitMetadataLock(fn) {
+    const next = this.#gitMetadataChain.then(fn, fn);
+    this.#gitMetadataChain = next.then(
       () => undefined,
       () => undefined,
     );

@@ -1,11 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
 import type { ProvisionSlotRecord, ProvisionSlotState } from "@testlab/contracts";
+import { createPortalServer, dispatchFastRpcToProvisioner } from "@testlab/api";
 import { TestLabStore } from "@testlab/orchestration";
+import { RefcountedNetworkRegistry } from "../../../adapters/fullmag-provisioner/network-attachments.mjs";
+import {
+  createProvisionerDispatcher,
+  runConcurrentProvisionerLoops,
+} from "../../../adapters/fullmag-provisioner/server.mjs";
 import {
   SlotPoolManager,
   defaultDiskProbe,
@@ -452,6 +460,492 @@ describe("SlotPoolManager valid-slot-1..K lifecycle, frozen CLI flags, PROMOTING
       assert.equal(reaped[0]?.slot_id, leaseA.slotId);
       assert.equal(reaped[0]?.state, "empty");
       assert.equal(pool.getSlot(leaseB.slotId)?.state, "warm_idle");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup lane", () => {
+  it("never disconnects sibling Multi-GPU attempt (even across provisioner restart) and completes cleanup while build_up is running", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-net-ref-"));
+    const stateFile = path.join(dir, "network-attachments.json");
+    const dockerCalls: string[][] = [];
+    let containerAttachedInDocker = false;
+
+    const dockerExec = async (args: string[]) => {
+      dockerCalls.push(args);
+      if (args[0] === "network" && args[1] === "connect") containerAttachedInDocker = true;
+      if (args[0] === "network" && args[1] === "disconnect") containerAttachedInDocker = false;
+      if (args[0] === "network" && args[1] === "inspect") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            {
+              Containers: containerAttachedInDocker
+                ? { c1: { Name: "fullmagvalid-remote-runner-runner-solver-1" } }
+                : {},
+            },
+          ]),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    try {
+      const reg1 = new RefcountedNetworkRegistry({ stateFile, dockerExec });
+      const net = "fullmag-worktree-valid-slot-1_default";
+      const ctr = "fullmagvalid-remote-runner-runner-solver-1";
+
+      await reg1.attach(ctr, net, "att-gpu0");
+      await reg1.attach(ctr, net, "att-gpu1");
+      assert.equal(dockerCalls.filter((c) => c[1] === "connect").length, 1);
+
+      // Review Focus #4: Simulate provisioner process restart mid-flight with both GPU attempts active
+      const regAfterRestart = new RefcountedNetworkRegistry({ stateFile, dockerExec });
+      await regAfterRestart.reconcileOnStartup();
+
+      const d1 = await regAfterRestart.detach(ctr, net, "att-gpu0");
+      assert.equal(d1.disconnectedNow, false);
+      assert.equal(d1.activeCount, 1);
+      assert.equal(dockerCalls.filter((c) => c[1] === "disconnect").length, 0);
+
+      const d2 = await regAfterRestart.detach(ctr, net, "att-gpu1");
+      assert.equal(d2.disconnectedNow, true);
+      assert.equal(d2.activeCount, 0);
+      assert.equal(dockerCalls.filter((c) => c[1] === "disconnect").length, 1);
+
+      // Verify cleanup lane finishes in <200ms while build_up job is blocked for 2000ms
+      let buildFinished = false;
+      let cleanupFinishedWhileBuildRunning = false;
+      const dispatcher = createProvisionerDispatcher({
+        fastRpcConcurrency: 2,
+        cleanupConcurrency: 2,
+        buildConcurrency: 2,
+        handlers: {
+          build_up: async () => {
+            await new Promise((r) => setTimeout(r, 600));
+            buildFinished = true;
+            return { ok: true };
+          },
+          cleanup: async () => {
+            cleanupFinishedWhileBuildRunning = !buildFinished;
+            return { cleaned: true };
+          },
+          reconcile: async () => ({ reconciled: true }),
+          fast_rpc: async () => ({ files: ["crates/fullmag-fem/src/lib.rs"] }),
+        },
+      });
+      await Promise.all([
+        dispatcher.dispatch({ job_id: "j-build", lane: "build_up" }),
+        new Promise((r) => setTimeout(r, 40)).then(() =>
+          dispatcher.dispatch({ job_id: "j-clean", lane: "cleanup" }),
+        ),
+      ]);
+      assert.equal(cleanupFinishedWhileBuildRunning, true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes concurrent attach/detach per (container, network) pair and prunes stale entries when Docker container was disconnected offline", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-net-conc-"));
+    const stateFile = path.join(dir, "network-attachments.json");
+    let connectCalls = 0;
+    let disconnectCalls = 0;
+    let liveAttached = false;
+
+    const dockerExec = async (args: string[]) => {
+      if (args[0] === "network" && args[1] === "connect") {
+        await new Promise((r) => setTimeout(r, 25));
+        connectCalls += 1;
+        liveAttached = true;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (args[0] === "network" && args[1] === "disconnect") {
+        await new Promise((r) => setTimeout(r, 15));
+        disconnectCalls += 1;
+        liveAttached = false;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (args[0] === "network" && args[1] === "inspect") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            {
+              Containers: liveAttached
+                ? { c1: { Name: "/fullmagvalid-remote-runner-runner-solver-1" } }
+                : {},
+            },
+          ]),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    try {
+      const reg = new RefcountedNetworkRegistry({ stateFile, dockerExec });
+      const ctr = "fullmagvalid-remote-runner-runner-solver-1";
+      const net = "fullmag-worktree-valid-slot-2_default";
+
+      const [a1, a2, a3] = await Promise.all([
+        reg.attach(ctr, net, "att-1"),
+        reg.attach(ctr, net, "att-2"),
+        reg.attach(ctr, net, "att-3"),
+      ]);
+      assert.equal(connectCalls, 1);
+      assert.equal([a1, a2, a3].filter((r) => r.connectedNow).length, 1);
+      assert.equal(Math.max(a1.activeCount, a2.activeCount, a3.activeCount), 3);
+
+      // Duplicate attach and duplicate detach of already-removed attempt are idempotent
+      const dupAttach = await reg.attach(ctr, net, "att-1");
+      assert.equal(dupAttach.connectedNow, false);
+      assert.equal(dupAttach.activeCount, 3);
+      assert.equal(connectCalls, 1);
+
+      await reg.detach(ctr, net, "att-1");
+      const dupDetach = await reg.detach(ctr, net, "att-1");
+      assert.equal(dupDetach.disconnectedNow, false);
+      assert.equal(dupDetach.activeCount, 2);
+      assert.equal(disconnectCalls, 0);
+
+      // Simulate container recreated/disconnected externally while provisioner was stopped
+      liveAttached = false;
+      const regRestarted = new RefcountedNetworkRegistry({ stateFile, dockerExec });
+      await regRestarted.reconcileOnStartup();
+
+      // Stale attempts were pruned, so next attach performs a fresh 0 -> 1 docker network connect
+      const fresh = await regRestarted.attach(ctr, net, "att-fresh");
+      assert.equal(fresh.connectedNow, true);
+      assert.equal(fresh.activeCount, 1);
+      assert.equal(connectCalls, 2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("runs 3 independent claim loops (fast_rpc, cleanup/reconcile, build_up), executes git_diff_files & cleanup <2s during slow build_up, and syncs slots", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-loops-e2e-"));
+    const mainRepo = path.join(dir, "fullmag");
+    mkdirSync(path.join(mainRepo, "scripts"), { recursive: true });
+    writeFileSync(path.join(mainRepo, "scripts", "docker_dev.py"), "# stub\n");
+
+    // Initialize real temporary git repo with two commits to test real git_diff_files fast_rpc
+    execFileSync("git", ["init", "-b", "master"], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@fullmag.local"], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Fullmag Test"], { cwd: mainRepo, stdio: "ignore" });
+    mkdirSync(path.join(mainRepo, "crates", "fullmag-fem", "src"), { recursive: true });
+    writeFileSync(path.join(mainRepo, "crates", "fullmag-fem", "src", "lib.rs"), "pub fn v1() {}\n");
+    execFileSync("git", ["add", "."], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "base"], { cwd: mainRepo, stdio: "ignore" });
+    const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: mainRepo, encoding: "utf8" }).trim();
+
+    writeFileSync(path.join(mainRepo, "crates", "fullmag-fem", "src", "lib.rs"), "pub fn v2() {}\n");
+    writeFileSync(path.join(mainRepo, "crates", "fullmag-fem", "src", "gpu.rs"), "pub fn kernel() {}\n");
+    execFileSync("git", ["add", "."], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "head"], { cwd: mainRepo, stdio: "ignore" });
+    const headSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: mainRepo, encoding: "utf8" }).trim();
+
+    const store = new TestLabStore({
+      dbPath: ":memory:",
+      artifactsDir: path.join(dir, "artifacts"),
+    });
+    const server = createPortalServer({ store, provisionerToken: "prov-tok" });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const portalUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const abortController = new AbortController();
+
+    let releaseSlowBuild!: () => void;
+    const slowBuildGate = new Promise<void>((resolve) => {
+      releaseSlowBuild = resolve;
+    });
+    let buildStartedResolve!: () => void;
+    const buildStarted = new Promise<void>((resolve) => {
+      buildStartedResolve = resolve;
+    });
+
+    const dockerNetCalls: string[][] = [];
+    const attachedInDocker = new Set<string>();
+    const execCalls: string[][] = [];
+    const stateFile = path.join(dir, "network-attachments.json");
+    const networkRegistry = new RefcountedNetworkRegistry({
+      stateFile,
+      dockerExec: async (args: string[]) => {
+        dockerNetCalls.push(args);
+        if (args[0] === "network" && args[1] === "connect") {
+          attachedInDocker.add(`${args[3]}@${args[2]}`);
+        } else if (args[0] === "network" && args[1] === "disconnect") {
+          attachedInDocker.delete(`${args[3]}@${args[2]}`);
+        } else if (args[0] === "network" && args[1] === "inspect") {
+          const netName = args[2];
+          const containers: Record<string, { Name: string }> = {};
+          let idx = 0;
+          for (const entry of attachedInDocker) {
+            const [ctrName, attachedNet] = entry.split("@");
+            if (attachedNet === netName && ctrName) {
+              idx += 1;
+              containers[`c${idx}`] = { Name: ctrName };
+            }
+          }
+          return { exitCode: 0, stdout: JSON.stringify([{ Containers: containers }]), stderr: "" };
+        }
+        return { exitCode: 0, stdout: "[]", stderr: "" };
+      },
+    });
+
+    const slotPool = new SlotPoolManager({
+      mainRepo,
+      projectRoot: dir,
+      nodeId: "eos",
+      maxSlots: 2,
+      diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
+      execCommand: async (bin: string, args: string[]) => {
+        execCalls.push([bin, ...args]);
+        if (args.includes("scripts/docker_dev.py") && args.includes("up")) {
+          if (args.some((a) => a.endsWith("valid-slot-1"))) {
+            buildStartedResolve();
+            await slowBuildGate;
+          }
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+      checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
+        cleanGit: true,
+        backendCommitSha: commitSha,
+        frontendHttpOk: needsUi,
+      }),
+    });
+
+    let loopsPromise: Promise<void> | null = null;
+    try {
+      // Register node online
+      await fetch(`${portalUrl}/api/provisioner/heartbeat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer prov-tok" },
+        body: JSON.stringify({
+          node_id: "eos",
+          hostname: "eos",
+          capabilities: ["fullmag-checkout-provision"],
+          checkouts: [],
+        }),
+      });
+
+      // Pre-attach runner-solver-1 to valid-slot-2_default for two Multi-GPU attempts
+      await networkRegistry.attach(
+        "testlab-runner-solver-1",
+        "fullmag-worktree-valid-slot-2_default",
+        "att-mgpu-1",
+      );
+      await networkRegistry.attach(
+        "testlab-runner-solver-1",
+        "fullmag-worktree-valid-slot-2_default",
+        "att-mgpu-2",
+      );
+
+      loopsPromise = runConcurrentProvisionerLoops({
+        portalUrl,
+        token: "prov-tok",
+        nodeId: "eos",
+        mainRepo,
+        slotPool,
+        networkRegistry,
+        signal: abortController.signal,
+        waitMs: 400,
+        pollIdleMs: 20,
+        execCommand: async (bin: string, args: string[], opts?: { cwd?: string }) => {
+          if (bin === "git") {
+            const stdout = execFileSync(bin, args, { cwd: opts?.cwd ?? mainRepo, encoding: "utf8" });
+            return { exitCode: 0, stdout, stderr: "" };
+          }
+          execCalls.push([bin, ...args]);
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+
+      // 1. Enqueue a long-running build_up job on valid-slot-1
+      const slowBuildJob = store.enqueueProvisionJob({
+        attempt_id: null,
+        node_id: "eos",
+        lane: "build_up",
+        priority: 50,
+        requested_commit_sha: baseSha,
+        payload: {
+          worker_id: "runner-solver-1",
+          checkout_id: "master",
+          target_commit: baseSha,
+          needs_frontend: false,
+          mode: "reuse_or_build",
+          ephemeral_attempt_id: "att-slow-build",
+        },
+      });
+
+      await buildStarted;
+      // Confirm valid-slot-1 preparing state was synced to Hub via POST /api/provisioner/slots/sync
+      const slotsDuringBuild = store.listProvisionSlots("eos");
+      assert.equal(slotsDuringBuild.find((s) => s.slot_id === "valid-slot-1")?.state, "preparing");
+
+      // 2. While build_up is still blocked, dispatch fast_rpc git_diff_files AND a cleanup job; both must finish in < 2000ms!
+      const t0 = Date.now();
+      const [diffResult, cleanupDone] = await Promise.all([
+        dispatchFastRpcToProvisioner(store, {
+          nodeId: "eos",
+          rpcKind: "git_diff_files",
+          payload: { base_sha: baseSha, head_sha: headSha },
+          timeoutMs: 2000,
+        }),
+        (async () => {
+          const cleanJob = store.enqueueProvisionJob({
+            node_id: "eos",
+            lane: "cleanup",
+            priority: 100,
+            payload: {
+              mode: "cleanup",
+              worker_id: "runner-solver-1",
+              ephemeral_attempt_id: "att-mgpu-1",
+              backend_container: "fullmag-worktree-valid-slot-2-backend-1",
+              ephemeral_dir: "/tmp/testlab-ephemeral-att_mgpu_1",
+              attached_network: "fullmag-worktree-valid-slot-2_default",
+              attached_container: "testlab-runner-solver-1",
+            },
+          });
+          while (Date.now() - t0 < 2000) {
+            const rec = store.getProvisionJob(cleanJob.job_id);
+            if (rec?.status === "completed" || rec?.status === "failed") return rec;
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          throw new Error("Cleanup timed out behind build_up!");
+        })(),
+      ]);
+      const elapsedWhileBuildingMs = Date.now() - t0;
+      assert.ok(elapsedWhileBuildingMs < 2000, `Expected <2000ms while build running, got ${elapsedWhileBuildingMs}ms`);
+      assert.equal(store.getProvisionJob(slowBuildJob.job_id)?.status, "claimed");
+      assert.deepEqual(
+        (diffResult.changed_files as string[]).sort(),
+        ["crates/fullmag-fem/src/gpu.rs", "crates/fullmag-fem/src/lib.rs"],
+      );
+      assert.equal(cleanupDone.status, "completed");
+      // att-mgpu-2 is still active on valid-slot-2_default, so disconnect MUST NOT have been called!
+      assert.deepEqual(
+        networkRegistry.getActiveAttempts("testlab-runner-solver-1", "fullmag-worktree-valid-slot-2_default"),
+        ["att-mgpu-2"],
+      );
+      assert.equal(dockerNetCalls.filter((c) => c[1] === "disconnect").length, 0);
+      assert.equal(execCalls.some((c) => c.includes("--force")), false);
+
+      // Release slow build and wait for completion
+      releaseSlowBuild();
+      const waitDeadline = Date.now() + 3000;
+      while (Date.now() < waitDeadline) {
+        const b = store.getProvisionJob(slowBuildJob.job_id);
+        if (b?.status === "completed" || b?.status === "failed") break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(store.getProvisionJob(slowBuildJob.job_id)?.status, "completed");
+      assert.equal(store.listProvisionSlots("eos").find((s) => s.slot_id === "valid-slot-1")?.state, "leased");
+
+      abortController.abort();
+      await loopsPromise;
+    } finally {
+      releaseSlowBuild();
+      abortController.abort();
+      await loopsPromise?.catch(() => {});
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("hydrates healthy pre-existing slots and evicts broken pre-existing slots or failed promotion resets in SlotPoolManager", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "fmv-slot-hydrate-"));
+    const mainRepo = path.join(root, "fullmag");
+    const slot1Dir = path.join(root, "worktrees", "valid-slot-1");
+    const slot2Dir = path.join(root, "worktrees", "valid-slot-2");
+    mkdirSync(slot1Dir, { recursive: true });
+    mkdirSync(slot2Dir, { recursive: true });
+    const sha1 = "1".repeat(40);
+    const commands: string[][] = [];
+    let shouldFailReset = false;
+
+    const pool = new SlotPoolManager({
+      mainRepo,
+      projectRoot: root,
+      nodeId: "eos",
+      maxSlots: 2,
+      diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
+      execCommand: async (bin: string, args: string[]) => {
+        commands.push([bin, ...args]);
+        if (bin === "git" && args.includes("rev-parse") && args.includes(slot1Dir)) {
+          return { exitCode: 0, stdout: `${sha1}\n`, stderr: "" };
+        }
+        if (bin === "git" && args.includes("rev-parse") && args.includes(slot2Dir)) {
+          return { exitCode: 1, stdout: "", stderr: "broken worktree" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+      checkReadiness: async ({ slotId, commitSha, needsUi }: { slotId: string; commitSha: string; needsUi: boolean }) => ({
+        cleanGit: slotId === "valid-slot-1",
+        backendCommitSha: slotId === "valid-slot-1" ? commitSha : null,
+        frontendHttpOk: needsUi ? false : false,
+      }),
+      resetSession: async () => {
+        if (shouldFailReset) {
+          throw new Error("backend /v2/sessions returned 500");
+        }
+      },
+    });
+
+    try {
+      await pool.reconcileOnStartup();
+      assert.equal(pool.getSlot("valid-slot-1")?.state, "warm_idle");
+      assert.equal(pool.getSlot("valid-slot-1")?.current_commit_sha, sha1);
+      assert.equal(pool.getSlot("valid-slot-2")?.state, "empty");
+      assert.ok(
+        commands.some(
+          (c) =>
+            c.includes("scripts/worktree_lifecycle.py") &&
+            c.includes("close") &&
+            c.includes("valid-slot-2") &&
+            c.includes("--allow-unmerged"),
+        ),
+      );
+
+      // Promoting frontend when resetSession throws must evict slot back to empty, never leave it stuck in promoting_frontend
+      shouldFailReset = true;
+      const poolPromo = new SlotPoolManager({
+        mainRepo,
+        projectRoot: root,
+        nodeId: "eos",
+        maxSlots: 2,
+        diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
+        execCommand: async (bin: string, args: string[]) => {
+          commands.push([bin, ...args]);
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+        checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
+          cleanGit: true,
+          backendCommitSha: commitSha,
+          frontendHttpOk: needsUi,
+        }),
+        resetSession: async () => {
+          if (shouldFailReset) {
+            throw new Error("session reset failure during promotion");
+          }
+        },
+      });
+      shouldFailReset = false;
+      await poolPromo.acquireSlot({ attemptId: "att-h", commitSha: sha1, needsUi: false });
+      await poolPromo.releaseSlot({ slotId: "valid-slot-1", attemptId: "att-h" });
+
+      shouldFailReset = true;
+      await assert.rejects(
+        () => poolPromo.acquireSlot({ attemptId: "att-ui", commitSha: sha1, needsUi: true }),
+        /session reset failure during promotion/,
+      );
+      assert.equal(poolPromo.getSlot("valid-slot-1")?.state, "empty");
+      assert.equal(commands.some((c) => c.includes("--force")), false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
