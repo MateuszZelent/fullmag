@@ -8,9 +8,15 @@ function manifest(dir) {
 
 // npm on Windows creates absolute junctions into app-next. Once the updater renames
 // it to app, those links can either break or load code from the *next* update.
-export async function prepareHub(root) {
+export async function prepareHub(stage) {
+  // Windows can expose a short (8.3) or aliased parent for TEMP. Canonicalize it
+  // before comparing children, while rejecting redirects of the staging tree itself.
+  if (basename(stage).toLowerCase() !== "app-next" || !lstatSync(stage).isDirectory()) {
+    throw new Error("Expected an app-next directory, not a link");
+  }
+  const root = realpathSync.native(stage);
   const scope = join(root, "node_modules", "@testlab");
-  if (basename(root).toLowerCase() !== "app-next" || relative(scope, realpathSync.native(scope))) {
+  if (relative(scope, realpathSync.native(scope))) {
     throw new Error("Expected an isolated app-next/node_modules/@testlab directory");
   }
 

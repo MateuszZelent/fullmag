@@ -67,6 +67,19 @@ test("two Windows swaps keep the running Hub independent of staging and support 
   checkRelease(app, "first");
 });
 
+test("the parent can be an NTFS alias but app-next itself must not be a junction", async (t) => {
+  const { root, next } = fixture(t);
+  const parent = join(root, "long directory name");
+  const alias = join(root, "alias");
+  const stagePath = join(parent, "app-next");
+  stage(stagePath, "release");
+  symlinkSync(stagePath, next, "junction");
+  await assert.rejects(prepareHub(next), /app-next/);
+  symlinkSync(parent, alias, "junction");
+  await prepareHub(join(alias, "app-next"));
+  checkRelease(stagePath, "release");
+});
+
 test("a missing runtime dependency fails before stopping the running server", async (t) => {
   const { next } = fixture(t);
   stage(next, "bad");
