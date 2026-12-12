@@ -5,7 +5,6 @@ import type {
   FdmGpuExecutionReceiptV2,
   FemGpuExecutionReceiptV1,
   ResolvedSolverSpec,
-  SolverExecutionMode,
   SolverExecutionSpec,
   StageProvenanceRecord,
 } from "@testlab/contracts";
@@ -151,7 +150,7 @@ describe("FullMagValid v4 4-lane GPU execution receipts & multi-stage provenance
 
     const explicitHybridSpec: SolverExecutionSpec = {
       ...baseFemRequested,
-      execution_mode: "hybrid_cpu_poisson" as SolverExecutionMode,
+      execution_mode: "hybrid",
     };
     const allowed = evaluateThreePartVerdict({
       baseExecutionStatus: "completed",
@@ -159,7 +158,7 @@ describe("FullMagValid v4 4-lane GPU execution receipts & multi-stage provenance
       requestedSpec: explicitHybridSpec,
       resolvedSpec: {
         ...baseFemResolved,
-        execution_mode: "hybrid_cpu_poisson" as SolverExecutionMode,
+        execution_mode: "hybrid",
       },
       fidelityChecks: [],
       stagesProvenance: [
@@ -173,7 +172,9 @@ describe("FullMagValid v4 4-lane GPU execution receipts & multi-stage provenance
             hot_loop_compute_d2h_bytes: 8192,
           }),
         }),
-        makeFemStage(2),
+        makeFemStage(2, {
+          execution_mode: "strict",
+        }),
       ],
     });
     assert.equal(allowed.executionStatus, "completed");

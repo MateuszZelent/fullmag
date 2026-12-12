@@ -578,7 +578,7 @@ function isExecutionModeCompatible(
   if (!req || !obs) return true;
   if (req === obs) return true;
   if (
-    req === "hybrid_cpu_poisson" &&
+    (req === "hybrid_cpu_poisson" || req === "hybrid") &&
     (obs === "hybrid_cpu_poisson" || obs === "hybrid" || obs === "strict")
   ) {
     return true;
@@ -654,7 +654,8 @@ export function evaluateThreePartVerdict(input: ThreePartVerdictInput): ThreePar
   )
     .trim()
     .toLowerCase();
-  const allowHybridCpuPoisson = requestedModeRaw === "hybrid_cpu_poisson";
+  const allowHybridCpuPoisson =
+    requestedModeRaw === "hybrid_cpu_poisson" || requestedModeRaw === "hybrid";
 
   // Enforce zero silent fallback & complete solver provenance when requestedSpec is specified
   if (input.requestedSpec && executionStatus === "completed") {

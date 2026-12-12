@@ -817,6 +817,10 @@ def _is_strict_fem_gpu_receipt(
     )
 
 
+def _is_hybrid_mode_requested(mode: Any) -> bool:
+    return _enum_lower(mode) in ("hybrid", "hybrid_cpu_poisson")
+
+
 def _validate_stage_gpu_receipts(
     metadata: Mapping[str, Any],
     *,
@@ -836,7 +840,7 @@ def _validate_stage_gpu_receipts(
     dev = _enum_lower(device)
     prec = _enum_lower(precision)
     req_mode = _enum_lower(requested_mode) or None
-    allow_hybrid = req_mode == "hybrid_cpu_poisson"
+    allow_hybrid = _is_hybrid_mode_requested(req_mode)
 
     fem_receipt = _parse_fem_gpu_receipt(native, allow_hybrid_cpu_poisson=allow_hybrid)
     fdm_receipt = _parse_fdm_gpu_receipt(native, metadata if isinstance(metadata, Mapping) else {})
@@ -997,7 +1001,11 @@ def _execution_modes_compatible(requested_mode: str, observed_mode: str | None) 
         return True
     if req == obs:
         return True
-    if req == "hybrid_cpu_poisson" and obs in ("hybrid_cpu_poisson", "hybrid", "strict"):
+    if req in ("hybrid", "hybrid_cpu_poisson") and obs in (
+        "hybrid_cpu_poisson",
+        "hybrid",
+        "strict",
+    ):
         return True
     return False
 
@@ -1115,6 +1123,7 @@ def verify_multistage_provenance(
     stage_entries: Sequence[Mapping[str, Any]],
     *,
     requested_spec: Mapping[str, Any] | None = None,
+    stage_requested_modes: Sequence[str | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Verify GPU execution receipts and solver spec fidelity across all stages 1..N."""
     checks: list[dict[str, Any]] = []
@@ -1144,8 +1153,14 @@ def verify_multistage_provenance(
     req_relaxation = _enum_lower(req.get("relaxation")) or None
 
     for idx, entry in enumerate(stage_entries, start=1):
+        fallback_stage_mode = (
+            _enum_lower(stage_requested_modes[idx - 1]) or None
+            if stage_requested_modes is not None and idx - 1 < len(stage_requested_modes)
+            else None
+        )
+        eff_req_mode = req_mode or fallback_stage_mode
         rec, gpu_checks = _coerce_stage_provenance_record(
-            entry, stage_index=idx, requested_mode=req_mode
+            entry, stage_index=idx, requested_mode=eff_req_mode
         )
         stage_label = rec["stage_id"]
         for gcheck in gpu_checks:
@@ -1226,12 +1241,12 @@ def verify_multistage_provenance(
                 passed=False,
                 severity="error",
             )
-        if req_mode and not _execution_modes_compatible(req_mode, rec["execution_mode"]):
+        if eff_req_mode and not _execution_modes_compatible(eff_req_mode, rec["execution_mode"]):
             record_fidelity_check(
                 checks,
                 check_id="EXECUTION_MODE_MISMATCH",
                 label=f"Stage {stage_label} execution mode",
-                expected=req_mode,
+                expected=eff_req_mode,
                 observed=rec["execution_mode"],
                 passed=False,
                 severity="error",
@@ -1253,7 +1268,6 @@ def _read_native_stage_provenance(
                               "fallback_reason", "fem_gpu_receipt", "fdm_gpu_receipt"))
     observed["build_identity"] = None
     observed["fallback_occurred"] = False
-    observed["gpu_receipt_checks"] = []
     selected = getattr(result, "output_dir", None) if result is not None else stage_dir
     if not isinstance(selected, (str, Path)) or not str(selected).strip():
         return observed
@@ -1335,7 +1349,7 @@ def _read_native_stage_provenance(
     )
     raw_integrator = _enum_lower(native.get("resolved_integrator"))
     resolved_integrator = None if raw_integrator in ("", "not_used", "none") else raw_integrator
-    fem_gpu_receipt, fdm_gpu_receipt, gpu_receipt_checks = _validate_stage_gpu_receipts(
+    fem_gpu_receipt, fdm_gpu_receipt, _ = _validate_stage_gpu_receipts(
         metadata,
         backend=backend,
         device=device,
@@ -1362,7 +1376,6 @@ def _read_native_stage_provenance(
         "build_identity": _native_build_identity(metadata),
         "fem_gpu_receipt": fem_gpu_receipt,
         "fdm_gpu_receipt": fdm_gpu_receipt,
-        "gpu_receipt_checks": gpu_receipt_checks,
     }
 
 
@@ -2431,6 +2444,9 @@ def execute_captured_study(
                 "result": res,
                 "steps": steps,
                 "provenance": native_prov,
+                "requested_mode": req_mode_for_stage,
+                "expected_disc": expected_disc,
+                "expected_dev": expected_dev,
                 "explicit_m_reset": has_explicit_m_reset,
                 "output_dir": Path(getattr(res, "output_dir", None) or stage_out_dir),
             }
@@ -2600,9 +2616,32 @@ def execute_captured_study(
     )
 
     stages_provenance: list[dict[str, Any]] = []
+    observed_stage_req_modes: list[str | None] = []
+    any_observed_fem = any(s["provenance"].get("backend") == "fem" for s in stage_results)
+    any_observed_gpu = any(s["provenance"].get("device") == "gpu" for s in stage_results)
     for stage_idx, stage_rec in enumerate(stage_results, start=1):
         prov = stage_rec["provenance"]
         if any(prov.get(field) is None for field in execution_fields):
+            is_fem_stage = stage_rec.get("expected_disc") == "fem" or (
+                not stage_rec.get("expected_disc") and any_observed_fem
+            )
+            is_gpu_stage = stage_rec.get("expected_dev") == "gpu" or (
+                not stage_rec.get("expected_dev") and any_observed_gpu
+            )
+            if is_fem_stage and is_gpu_stage:
+                record_fidelity_check(
+                    fidelity_checks,
+                    check_id="FEM_GPU_HYBRID_FALLBACK_FORBIDDEN",
+                    label="FEM GPU device-resident execution receipt (FemGpuExecutionReceipt.v1)",
+                    expected="verified native metadata + device_resident FemGpuExecutionReceipt.v1",
+                    observed=None,
+                    passed=False,
+                    severity="error",
+                    detail=(
+                        f"Stage {stage_rec['stage_id']} missing verified native metadata / "
+                        "FemGpuExecutionReceipt.v1 on fem_gpu run."
+                    ),
+                )
             continue
         stage_kind = _resolve_problem_study_kind(stage_rec["problem"], prov)
         stage_kind_tok = _study_kind_token(stage_kind)
@@ -2610,6 +2649,7 @@ def execute_captured_study(
         stage_relaxation = prov.get("relaxation")
         if stage_kind_tok == "relaxation" and stage_relaxation is not None:
             stage_integrator = None
+        observed_stage_req_modes.append(stage_rec.get("requested_mode"))
         stages_provenance.append(
             {
                 "stage_index": stage_idx,
@@ -2631,7 +2671,9 @@ def execute_captured_study(
 
     if stages_provenance:
         multistage_checks = verify_multistage_provenance(
-            stages_provenance, requested_spec=explicit_req
+            stages_provenance,
+            requested_spec=explicit_req,
+            stage_requested_modes=observed_stage_req_modes,
         )
         fidelity_checks.extend(multistage_checks)
 
@@ -2682,25 +2724,31 @@ def execute_captured_study(
     confirmed_gpu_uuid = gpu_uuids.pop() if len(gpu_uuids) == 1 else None
     confirmed_gpu_model = gpu_models.pop() if len(gpu_models) == 1 else None
 
-    allow_hybrid_summary = _enum_lower(explicit_req.get("execution_mode")) == "hybrid_cpu_poisson"
+    all_stages_attested = provenance_complete and len(stages_provenance) == len(stage_results)
     fem_gpu_stages = [
-        s for s in stages_provenance if s["discretization"] == "fem" and s["device"] == "gpu"
+        (s, req_m)
+        for s, req_m in zip(stages_provenance, observed_stage_req_modes)
+        if s["discretization"] == "fem" and s["device"] == "gpu"
     ]
     summary_fem_gpu_receipt: dict[str, Any] | None = None
-    if fem_gpu_stages and all(s.get("fem_gpu_receipt") is not None for s in fem_gpu_stages):
+    if fem_gpu_stages and all(s.get("fem_gpu_receipt") is not None for s, _ in fem_gpu_stages):
         non_strict_fem = next(
             (
                 s["fem_gpu_receipt"]
-                for s in fem_gpu_stages
+                for s, req_m in fem_gpu_stages
                 if not _is_strict_fem_gpu_receipt(
-                    s["fem_gpu_receipt"], allow_hybrid_cpu_poisson=allow_hybrid_summary
+                    s["fem_gpu_receipt"],
+                    allow_hybrid_cpu_poisson=_is_hybrid_mode_requested(
+                        _enum_lower(explicit_req.get("execution_mode")) or req_m
+                    ),
                 )
             ),
             None,
         )
-        summary_fem_gpu_receipt = (
-            non_strict_fem if non_strict_fem is not None else fem_gpu_stages[-1]["fem_gpu_receipt"]
-        )
+        if non_strict_fem is not None:
+            summary_fem_gpu_receipt = non_strict_fem
+        elif all_stages_attested:
+            summary_fem_gpu_receipt = fem_gpu_stages[-1][0]["fem_gpu_receipt"]
 
     fdm_gpu_receipts = [
         s["fdm_gpu_receipt"]
@@ -2724,10 +2772,14 @@ def execute_captured_study(
             ),
             None,
         )
-        summary_fdm_gpu_receipt = mismatched_fdm if mismatched_fdm is not None else fdm_gpu_receipts[-1]
-        raw_pol = summary_fdm_gpu_receipt.get("realization_id") or summary_fdm_gpu_receipt.get("precision_contract")
-        if isinstance(raw_pol, str) and raw_pol.strip():
-            observed_fdm_policy = raw_pol.strip()
+        if mismatched_fdm is not None:
+            summary_fdm_gpu_receipt = mismatched_fdm
+        elif all_stages_attested:
+            summary_fdm_gpu_receipt = fdm_gpu_receipts[-1]
+        if summary_fdm_gpu_receipt is not None:
+            raw_pol = summary_fdm_gpu_receipt.get("realization_id") or summary_fdm_gpu_receipt.get("precision_contract")
+            if isinstance(raw_pol, str) and raw_pol.strip():
+                observed_fdm_policy = raw_pol.strip()
 
     resolved_spec: dict[str, Any] | None = None
     if provenance_complete and disc_resolved and dev_resolved and prec_resolved:

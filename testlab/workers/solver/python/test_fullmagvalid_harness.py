@@ -1303,6 +1303,17 @@ class FourLaneReceiptAndMultistageProvenanceTests(unittest.TestCase):
         )
         self.assertEqual([c["check_id"] for c in allowed_checks if not c["passed"]], [])
 
+        allowed_canonical_hybrid = verify_multistage_provenance(
+            [stage1_hybrid, stage2_resident],
+            requested_spec={
+                "discretization": "fem",
+                "device": "gpu",
+                "precision": "double",
+                "execution_mode": "hybrid",
+            },
+        )
+        self.assertEqual([c["check_id"] for c in allowed_canonical_hybrid if not c["passed"]], [])
+
         for bad_meta in (
             make_fem_gpu_metadata(include_receipt=False),
             make_fem_gpu_metadata(accounting_valid=False),
@@ -1695,6 +1706,161 @@ class FourLaneReceiptAndMultistageProvenanceTests(unittest.TestCase):
         self.assertEqual(manifest["fem_gpu_receipt"]["execution_class"], "device_resident")
         self.assertEqual(manifest["resolved_solver_spec"]["relaxation"], "projected_gradient_bb")
         self.assertEqual(manifest["resolved_solver_spec"]["integrator"], "rk4")
+
+    def test_authored_hybrid_mode_is_preserved_when_spec_omits_execution_mode(self):
+        prob = SimpleNamespace(
+            runtime=SimpleNamespace(
+                backend_target="fem",
+                device_target="gpu",
+                execution_precision="double",
+                execution_mode="hybrid",
+            ),
+            study=TimeEvolution(dynamics=LLG(integrator="rk4")),
+        )
+        stages = [SimpleNamespace(stage_id="stage_1", problem=prob, default_until_seconds=1e-12)]
+
+        class HybridSim:
+            def __init__(self, _):
+                pass
+
+            def run(self, *, until, output_dir):
+                out = Path(output_dir).resolve()
+                storage = {"run_id": "run-hybrid-1", "output_dir": str(out), "data_format": "zarr"}
+                meta = make_fem_gpu_metadata(
+                    execution_class="hybrid_cpu_poisson",
+                    executed_host_operator_mask=4,
+                    fallback_count=1,
+                    hot_loop_compute_h2d_bytes=8192,
+                    hot_loop_compute_d2h_bytes=8192,
+                    mode="hybrid",
+                )
+                meta["problem_meta"] = {"runtime_metadata": {"resolved_output_storage": storage}}
+                receipt = {"schema": "fullmag.output_storage.resolved.v1", "state": "succeeded", "resolved": storage}
+                write_records(out, meta, receipt)
+                return SimpleNamespace(
+                    status="completed",
+                    output_dir=str(out),
+                    steps=[{"time": until or 1e-12, "mx": 1.0, "my": 0.0, "mz": 0.0}],
+                )
+
+        with patch.dict(os.environ, {}, clear=True):
+            exec_path = execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=HybridSim),
+                captured_stages=stages,
+                workspace_problem=None,
+                script_globals={},
+                out_dir=self.root / "authored_hybrid_out",
+                spec={"discretization": "fem", "device": "gpu", "precision": "double"},
+            )
+        manifest = json.loads(exec_path.read_text(encoding="utf-8"))
+        self.assertNotEqual(manifest["fidelity_status"], "diverged")
+        self.assertEqual([c for c in manifest["fidelity_checks"] if not c["passed"]], [])
+        self.assertEqual(manifest["fem_gpu_receipt"]["execution_class"], "hybrid_cpu_poisson")
+
+    def test_missing_stage1_metadata_on_fem_gpu_never_borrows_stage2_clean_receipt_and_emits_forbidden_fallback(self):
+        prob = SimpleNamespace(
+            runtime=SimpleNamespace(
+                backend_target="fem",
+                device_target="gpu",
+                execution_precision="double",
+                execution_mode="strict",
+            ),
+            study=TimeEvolution(dynamics=LLG(integrator="rk4")),
+        )
+        stages = [
+            SimpleNamespace(stage_id="stage_1", problem=prob, default_until_seconds=1e-12),
+            SimpleNamespace(stage_id="stage_2", problem=prob, default_until_seconds=1e-12),
+        ]
+
+        class MissingStage1FemGpuSim:
+            def __init__(self, _):
+                pass
+
+            def run(self, *, until, output_dir):
+                out = Path(output_dir).resolve()
+                run_id = "run-fem-m1" if out.name == "stage_1" else "run-fem-m2"
+                storage = {"run_id": run_id, "output_dir": str(out), "data_format": "zarr"}
+                receipt = {"schema": "fullmag.output_storage.resolved.v1", "state": "succeeded", "resolved": storage}
+                if out.name == "stage_1":
+                    meta = {}
+                else:
+                    meta = make_fem_gpu_metadata(execution_class="device_resident")
+                    meta["problem_meta"] = {"runtime_metadata": {"resolved_output_storage": storage}}
+                write_records(out, meta, receipt)
+                return SimpleNamespace(
+                    status="completed",
+                    output_dir=str(out),
+                    steps=[{"time": until or 1e-12, "mx": 1.0, "my": 0.0, "mz": 0.0}],
+                )
+
+        with patch.dict(os.environ, {}, clear=True):
+            exec_path = execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=MissingStage1FemGpuSim),
+                captured_stages=stages,
+                workspace_problem=None,
+                script_globals={},
+                out_dir=self.root / "missing_stage1_fem_gpu_out",
+                spec={"discretization": "fem", "device": "gpu", "precision": "double"},
+            )
+        manifest = json.loads(exec_path.read_text(encoding="utf-8"))
+        self.assertFalse(manifest["provenance_verified"])
+        self.assertIsNone(manifest["resolved_solver_spec"])
+        self.assertIsNone(manifest["fem_gpu_receipt"])
+        self.assertEqual(manifest["fidelity_status"], "diverged")
+        self.assertIn(
+            "FEM_GPU_HYBRID_FALLBACK_FORBIDDEN",
+            [c["check_id"] for c in manifest["fidelity_checks"] if not c["passed"]],
+        )
+
+        # Also verify clean Stage 2 fdm_gpu_receipt is not borrowed at top level when Stage 1 metadata is missing
+        fdm_prob = SimpleNamespace(
+            runtime=SimpleNamespace(
+                backend_target="fdm",
+                device_target="gpu",
+                execution_precision="double",
+                execution_mode="strict",
+            ),
+            study=TimeEvolution(dynamics=LLG(integrator="rk45")),
+        )
+        fdm_stages = [
+            SimpleNamespace(stage_id="stage_1", problem=fdm_prob, default_until_seconds=1e-12),
+            SimpleNamespace(stage_id="stage_2", problem=fdm_prob, default_until_seconds=1e-12),
+        ]
+
+        class MissingStage1FdmGpuSim:
+            def __init__(self, _):
+                pass
+
+            def run(self, *, until, output_dir):
+                out = Path(output_dir).resolve()
+                run_id = "run-fdm-m1" if out.name == "stage_1" else "run-fdm-m2"
+                storage = {"run_id": run_id, "output_dir": str(out), "data_format": "zarr"}
+                receipt = {"schema": "fullmag.output_storage.resolved.v1", "state": "succeeded", "resolved": storage}
+                if out.name == "stage_1":
+                    meta = {}
+                else:
+                    meta = make_fdm_gpu_metadata(precision="double")
+                    meta["problem_meta"] = {"runtime_metadata": {"resolved_output_storage": storage}}
+                write_records(out, meta, receipt)
+                return SimpleNamespace(
+                    status="completed",
+                    output_dir=str(out),
+                    steps=[{"time": until or 1e-12, "mx": 1.0, "my": 0.0, "mz": 0.0}],
+                )
+
+        with patch.dict(os.environ, {}, clear=True):
+            fdm_exec_path = execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=MissingStage1FdmGpuSim),
+                captured_stages=fdm_stages,
+                workspace_problem=None,
+                script_globals={},
+                out_dir=self.root / "missing_stage1_fdm_gpu_out",
+                spec={"discretization": "fdm", "device": "gpu", "precision": "double"},
+            )
+        fdm_manifest = json.loads(fdm_exec_path.read_text(encoding="utf-8"))
+        self.assertFalse(fdm_manifest["provenance_verified"])
+        self.assertIsNone(fdm_manifest["resolved_solver_spec"])
+        self.assertNotIn("fdm_gpu_receipt", fdm_manifest)
 
 
 if __name__ == "__main__":
