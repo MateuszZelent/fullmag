@@ -579,6 +579,12 @@ export function canonicalSolverSpecHash(
     relaxation: spec.relaxation ?? null,
     sweep_param_name: spec.sweep_param_name ?? null,
     sweep_param_value: spec.sweep_param_value ?? null,
+    ...(spec.sweep_param_numeric != null ? { sweep_param_numeric: spec.sweep_param_numeric } : {}),
+    ...(spec.sweep_param_unit ? { sweep_param_unit: spec.sweep_param_unit } : {}),
+    ...(spec.variant_id ? { variant_id: spec.variant_id } : {}),
+    ...(spec.effective_script_source ? { effective_script_source: spec.effective_script_source } : {}),
+    ...(spec.script_path && !(effectiveScriptSha256 ?? spec.effective_script_sha256)
+      ? { script_path: spec.script_path } : {}),
     effective_script_sha256: effectiveScriptSha256 ?? spec.effective_script_sha256 ?? null,
   };
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 24);

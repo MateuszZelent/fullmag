@@ -96,5 +96,8 @@ test("the portal independently verifies the energy protocol before accepting or 
     db.prepare("UPDATE run_attempts SET fidelity_checks_json = '[]' WHERE attempt_id = ?").run(valid.attempts[0]!.attempt_id);
   } finally { db.close(); }
   assert.equal(preview().would_pass, false);
+  assert.equal(store.compareStudyResults({
+    scenarioId: scenario_id, runIds: [valid.lab_run_id], metricKey: "energy_ratio_R",
+  }).baseline_run_id, null);
   assert.equal(store.enqueueRun(request).reused, false);
 });

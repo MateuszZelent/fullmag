@@ -227,6 +227,14 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
 
       const listCampRes = await fetch(`${baseUrl}/api/studies/${scenario.scenario_id}/campaigns`);
       assert.equal(listCampRes.status, 200);
+      for (const [version, expected] of [[scenario.latest_version_id, [campaign.campaign_id]], ["absent", []]] as const) {
+        const filtered = await fetch(
+          `${baseUrl}/api/studies/${scenario.scenario_id}/campaigns?limit=1&version_id=${encodeURIComponent(version)}`,
+        );
+        assert.equal(filtered.status, 200);
+        const body = await filtered.json() as { campaigns: { campaign_id: string }[] };
+        assert.deepEqual(body.campaigns.map(c => c.campaign_id), expected);
+      }
 
       const cmpRes = await fetch(
         `${baseUrl}/api/studies/${scenario.scenario_id}/results/compare?campaign_id=${campaign.campaign_id}`,

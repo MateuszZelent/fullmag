@@ -183,8 +183,9 @@ test("a Fullmag label or variant ID cannot stand in for a MuMax3 oracle", (t) =>
             baseline: { source, variant_id, field: "mz" }, atol: 0.01, rtol: 0, unit: "1",
           }],
         });
-        assert.equal(preview.would_pass, source === "baseline_variant");
-        assert.equal(preview.results[0]?.expected, source === "baseline_variant" ? 1 : null);
+        const valid = source === "baseline_variant" && variant_id === "reference";
+        assert.equal(preview.would_pass, valid);
+        assert.equal(preview.results[0]?.expected, valid ? 1 : null);
       }
     }
   }
@@ -247,6 +248,7 @@ for (const mode of ["missing", "different", "banner-only", "confirmed", "legacy"
       assert.ok(run.attempts[0]?.result?.verification_reasons.includes("GPU_UUID_UNVERIFIED"));
     }
 
+    const selection = { scenarioId: first.scenario_id, metricKey: "mz", runIds: [run.lab_run_id] };
     const checkComparison = (qualified: boolean) => {
       const preview = store.evaluateDraftCriteria(first.scenario_id, {
         lab_run_id: run.lab_run_id,
@@ -259,9 +261,18 @@ for (const mode of ["missing", "different", "banner-only", "confirmed", "legacy"
       assert.equal(preview.would_pass, qualified);
       assert.equal(preview.results[0]?.observed, 1);
       assert.equal(preview.results[0]?.expected, qualified ? 1 : null);
+      for (const baselineRunId of [undefined, run.lab_run_id]) {
+        const view = store.compareStudyResults({ ...selection, baselineRunId });
+        assert.equal(view.baseline_run_id, qualified ? run.lab_run_id : null);
+        assert.equal(view.channels[0]?.is_baseline, qualified);
+        assert.equal(view.channels[0]?.passed, qualified);
+        assert.deepEqual(view.channels[0]?.y_values, [0, 1]);
+        if (!qualified) assert.deepEqual(view.channels[0]?.delta_values, []);
+      }
     };
     checkComparison(eligible);
     if (mode !== "confirmed") return;
+    assert.equal(store.getStudyCheckoutTrends(selection).series.length, 1);
 
     // Simulate older cache rows that copied the allocated UUID from a GPU model banner.
     // The attempt stays in history, but only a matching process observation is reusable.
@@ -276,11 +287,15 @@ for (const mode of ["missing", "different", "banner-only", "confirmed", "legacy"
         assert.equal(store.getScenarioOracleReference(first.scenario_id).found, false);
         assert.equal(store.getRun(run.lab_run_id)?.verdict, "passed");
         checkComparison(false);
+        const trends = store.getStudyCheckoutTrends(selection);
+        assert.equal(trends.series.length, 0);
+        assert.equal(trends.excluded_attempt_count, 1);
       }
       setChecks.run(JSON.stringify([proof]), first.attempt_id);
       assert.equal(store.getScenarioOracleReference(first.scenario_id).lab_run_id, run.lab_run_id);
 
       checkComparison(true);
+      assert.equal(store.getStudyCheckoutTrends(selection).series.length, 1);
 
       // Before per-device reservations neither the grant nor its identity was recorded.
       db.prepare(`UPDATE run_attempts SET allocated_gpu_uuid = NULL, confirmed_gpu_uuid = NULL,

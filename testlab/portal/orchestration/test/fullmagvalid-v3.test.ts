@@ -641,11 +641,12 @@ test("End-to-end v3 campaign, fidelity gate, oracle cache isolation, convergence
       scenarioId: scenario.scenario_id,
       metricKey: "energy_ratio_R",
     });
-    const cpuSeries = trends.series.find((s) => s.device === "cpu");
-    assert.ok(cpuSeries);
-    assert.equal(cpuSeries.points.length, 2);
-    assert.equal(cpuSeries.points[0]!.run_count, 3);
-    assert.equal(cpuSeries.points[1]!.run_count, 1);
+    const cpuSeries = trends.series.filter((s) => s.device === "cpu");
+    assert.equal(cpuSeries.length, 3);
+    assert.deepEqual(cpuSeries.map((s) => s.sweep_param_numeric).sort((a, b) => a! - b!), [10, 20, 40]);
+    assert.ok(cpuSeries.every((s) => s.points.length === 1 && s.points[0]!.run_count === 1));
+    assert.ok(cpuSeries.every((s) => s.points[0]!.commit_sha === commitA));
+    assert.equal(trends.excluded_attempt_count, 1, "diverged experiment on B must not enter the trend");
 
     // Verify dry-run criteria evaluation on saved run WITHOUT mutating DB
     const dryRunTight = store.evaluateDraftCriteria(scenario.scenario_id, {
@@ -671,6 +672,127 @@ test("End-to-end v3 campaign, fidelity gate, oracle cache isolation, convergence
     const originalRun = store.getRun(completedCpuRuns[0]!);
     assert.equal(originalRun?.verdict, "passed");
     assert.equal(divergedEnq.run.lab_run_id, divDone.lab_run_id);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("checkout trends and convergence isolate revisions, solver protocols, sweep coordinates and unfaithful attempts", () => {
+  const { store, dir } = createTempStore();
+  try {
+    const criterion = {
+      assertion_id: "field", step_id: "s1", kind: "numeric.close",
+      actual: { artifact: "observables.json", field: "field" },
+      reference: { field: "field" }, expected_value: 2, unit: "mT", atol: 0.01, rtol: 0.02,
+    } as const;
+    const draft = {
+      scenario_id: "study-coordinate-test", title: "Fixed model, varying timestep",
+      goal: "Compare the measured field at a fixed time.",
+      mode: "solver_headless", target: "fullmag-solver", profile: "fullmag-solver-cpu",
+      evidence_tier: "legacy_compat", entrypoint_source: "DT = 1e-14\nprint(DT)\n",
+      steps: [{ step_id: "s1", action: "Run solver" }],
+      assertions: [{ assertion_id: "done", step_id: "s1", kind: "solver.completed" }, criterion],
+    } as const;
+    const scenario = store.createScenarioDraft(draft);
+    const scenarioId = scenario.scenario_id;
+    const commitA = "a".repeat(40);
+    const commitB = "b".repeat(40);
+    const spec = { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" } as const;
+    const campaign = (
+      sha: string,
+      points: readonly number[],
+      options: { version?: string; unit?: string; variant?: string; override?: string; name?: string } = {},
+    ) => store.createComparisonCampaign(scenarioId, {
+      title: "Field sweep", force_rerun: true, target_commit: sha,
+      version_id: options.version ?? scenario.latest_version_id,
+      sweep_param_name: options.name ?? "dt", sweep_param_unit: options.unit ?? "fs",
+      sweep_points: points.map((value) => ({ value, label: String(value) })),
+      variants: [{ variant_id: options.variant ?? "rk", label: "RK", enabled: true, spec,
+        override_script: options.override }],
+    });
+    const finish = (sha: string, value: number, options: { diverged?: boolean; omitTelemetry?: boolean } = {}) => {
+      const job = store.claimNextAttempt({
+        worker_id: "w-field", worker_type: "runner-solver", capabilities: ["python3", "cpu"],
+        environment_ids: ["env-fullmag-solver"],
+      });
+      assert.ok(job);
+      const lease = { worker_id: "w-field", lease_token: job.lease_token, lease_generation: job.lease_generation };
+      store.uploadAttemptArtifact(job.attempt_id, {
+        ...lease, relative_path: "observables.json", content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ field: { value, unit: "mT" }, raw_mx: 0.12 })).toString("base64"),
+      });
+      const id = "target-" + job.attempt_id;
+      return store.completeAttempt(job.attempt_id, {
+        ...lease, status: "completed", resolved_profile: job.requested_profile, target_execution_id: id,
+        solver_completed: true, executed_commit_sha: sha, resolved_solver_spec: spec,
+        fidelity_status: options.diverged ? "diverged" : "verified", solver_duration_ms: 100,
+        telemetry: options.omitTelemetry ? null : {
+          requested_profile: job.requested_profile, resolved_profile: job.requested_profile, target_execution_id: id,
+          telemetry_profile_version: "telemetry/v1", telemetry_complete: true, missing_required_metrics: [],
+          cpu_time_s: 0.1, cpu_avg_pct: 50, cpu_peak_pct: 80, ram_peak_bytes: 4096,
+          gpu_device_id: null, gpu_driver_version: null, gpu_avg_util_pct: null, gpu_peak_util_pct: null,
+          vram_peak_bytes: null, gpu_devices: [], telemetry_jsonl_path: null, telemetry_jsonl_sha256: null,
+        },
+      });
+    };
+    const first = campaign(commitA, [40, 30, 20, 10, 5]);
+    assert.equal(finish(commitA, 2.4).verdict, "failed");
+    assert.equal(finish(commitA, 99, { diverged: true }).physics_verdict, "blocked_by_fidelity");
+    assert.equal(finish(commitA, 2.1).verdict, "failed");
+    assert.equal(finish(commitA, 2.025).verdict, "passed");
+    const incomplete = finish(commitA, 8, { omitTelemetry: true });
+    assert.equal(incomplete.verdict, "failed");
+    assert.ok(incomplete.attempts[0]?.result?.verification_reasons.includes("INCOMPLETE_TELEMETRY"));
+    const params = { scenarioId, campaignId: first.campaign_id, metricKey: "field" };
+    const convergence = store.getStudyConvergence(params);
+    assert.equal(convergence.threshold, 0.05);
+    assert.equal(convergence.target_order_p, null);
+    assert.equal(convergence.unit, "mT");
+    assert.equal(convergence.series.length, 1);
+    assert.equal(convergence.excluded_attempt_count, 2);
+    assert.equal(convergence.series[0]!.finest_passed, null, "the planned finest step lacks telemetry");
+    assert.deepEqual(convergence.series[0]!.points.map((p) => p.param_value), [40, 20, 10]);
+    assert.deepEqual(convergence.series[0]!.points.map((p) => p.passed), [false, false, true]);
+    assert.equal(convergence.series[0]!.observed_order_p, 2);
+    assert.deepEqual(store.getStudyConvergence({ ...params, metricKey: "raw_mx" }).series, [],
+      "an unreferenced magnetization is not an error measurement");
+
+    for (const [sha, options] of [
+      [commitA, {}], [commitB, {}], [commitB, { unit: "ps" }], [commitB, { variant: "other" }],
+      [commitB, { override: "print('different definition')\n" }], [commitB, { name: "dt_initial" }],
+    ] as const) {
+      campaign(sha, [10], options);
+      finish(sha, 2.025);
+    }
+    const { version: revised } = store.createScenarioVersion(scenarioId, {
+      ...draft, assertions: [draft.assertions[0], { ...criterion, atol: 0.1 }],
+    });
+    assert.notEqual(revised.version_id, scenario.latest_version_id);
+    const second = campaign(commitB, [10], { version: revised.version_id });
+    assert.equal(second.version_id, revised.version_id);
+    const previous = store.listScenarioCampaigns(scenarioId, 1, scenario.latest_version_id);
+    assert.equal(previous.length, 1);
+    assert.equal(previous[0]?.version_id, scenario.latest_version_id);
+    finish(commitB, 2.025);
+    const history = store.getStudyCheckoutTrends({ scenarioId, metricKey: "field" });
+    assert.equal(history.excluded_attempt_count, 2);
+    assert.equal(history.series.length, 8);
+    assert.equal(new Set(history.series.map((s) => s.series_key)).size, 8);
+    const matched = history.series.filter((s) => s.points.length === 2);
+    assert.equal(matched.length, 1);
+    const repeated = matched[0]!;
+    assert.equal(repeated.version_id, scenario.latest_version_id);
+    assert.equal(repeated.variant_id, "rk");
+    assert.equal(repeated.sweep_param_name, "dt");
+    assert.equal(repeated.sweep_param_numeric, 10);
+    assert.equal(repeated.sweep_param_unit, "fs");
+    assert.equal(repeated.threshold, 0.05);
+    assert.deepEqual(repeated.points.map((p) => p.run_count), [2, 1]);
+    assert.deepEqual(repeated.points.map((p) => p.median_value), [2.025, 2.025]);
+    assert.equal(history.threshold, null);
+    assert.equal(history.series.find((s) => s.version_id === revised.version_id)?.threshold, 0.14);
+    assert.equal(store.getStudyConvergence(params).threshold, 0.05);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

@@ -93,6 +93,23 @@ Kandydatami są FDM CPU FP64, FDM GPU FP64 i FP32 oraz FEM CPU i GPU FP64.
 Każdy wariant wymaga potwierdzenia przez planner i własnego wyniku z urządzeniem,
 precyzją i identyfikatorem wykonania. Sam wpis w katalogu nie kwalifikuje żadnej ścieżki.
 
+## Porównania i historia wyników
+
+Wykres historii łączy powtórzenia tej samej wersji badania, wariantu, skryptu,
+konfiguracji solvera, wielkości i punktu serii z jednostką. Nie porównuje
+wybranych składowych wektora, gdy największy błąd może przypadać na różne indeksy.
+Filtrowanie GPU korzysta z danych próby, która wytworzyła pomiar.
+
+Dla zgodnych osi i jednostek różnica to kandydat minus referencja.
+Dla przebiegów używamy sumy zbiorów czasów obu pomiarów w części wspólnej,
+z interpolacją liniową i bez ekstrapolacji. Normy dyskretne i tolerancje
+obejmują wszystkie te punkty przed redukcją do wyświetlenia. Pusta wartość
+oznacza brak porównania. Rząd zbieżności wyznaczamy z median błędu
+dla różnych rozdzielczości przy jednej rewizji i konfiguracji. Na osi
+liczby komórek wzdłuż wymiaru krokiem względnym jest odwrotność tej liczby.
+Zmiana parametrów materiału nie wyznacza rzędu zbieżności. Dokładne zera
+pozostają w danych i nie są logarytmowane.
+
 ## Dowody wykonania i rezerwacje GPU
 
 Hub przelicza `energy_ratio_R` z pomiarów granicznych obu etapów i porównuje

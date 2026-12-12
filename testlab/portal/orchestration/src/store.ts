@@ -419,6 +419,37 @@ export function computePackageSha256(
 
 const MAX_ARTIFACT_BYTES = 96 * 1024 * 1024;
 const SHA256_RE = /^[a-f0-9]{64}$/;
+function isInverseGridSweepParam(paramName: string, unit: string): boolean {
+  return /^(?:n[xyz]?|n_?(?:cells|grid|pts|points)|cells|mesh_?n|grid_?size|resolution)$/i.test(paramName.trim()) &&
+    /^(?:cells|elements|nodes|points|count|1)?$/i.test(unit.trim());
+}
+
+function isDiscretizationSweep(name: string, unit: string, value: number): boolean {
+  if (isInverseGridSweepParam(name, unit)) return Number.isSafeInteger(value);
+  if (/^(?:dt|fix_?dt|time_?step|Δt)$/i.test(name)) return /^(?:f|p|n|u|µ|μ|m)?s$/.test(unit);
+  return /^(?:h|h_?max|d[xyz]|cell_?size|mesh_?size|spacing)$/i.test(name) &&
+    /^(?:n|u|µ|μ|m)?m$/.test(unit);
+}
+
+type StudyMetricRow = AttemptNumericMetricRecord & {
+  readonly requested_solver_spec_json: string | null;
+  readonly resolved_solver_spec_json: string | null;
+  readonly attempt_sweep_name: string | null;
+  readonly attempt_sweep_value: string | null;
+  readonly campaign_sweep_unit: string | null;
+  readonly executed_source_snapshot_sha256: string | null;
+  readonly confirmed_gpu_uuid: string | null;
+  readonly confirmed_gpu_model: string | null;
+  readonly allocated_node_id: string | null;
+  readonly eligible: number;
+};
+
+type MetricRevision = {
+  readonly version_number: number;
+  readonly study_family: string | null;
+  readonly assertions: ScenarioManifestV1["assertions"];
+};
+
 // A pre-upgrade worker could certify an energy ratio without ever measuring a reset.
 const energyProofSql = `EXISTS (
   SELECT 1 FROM json_each(a.fidelity_checks_json) proof
@@ -441,22 +472,6 @@ const certifiedRunSql = `SELECT lab_run_id FROM lab_runs
           WHERE a.lab_run_id = lab_runs.lab_run_id ORDER BY a.attempt_number DESC LIMIT 1)
   ORDER BY created_at DESC LIMIT 1`;
 
-const INVERSE_GRID_SWEEP_PARAMS: ReadonlySet<string> = new Set([
-  "nx",
-  "ny",
-  "nz",
-  "n",
-  "cells",
-  "ncells",
-  "mesh_n",
-  "refinement",
-]);
-
-function isInverseGridSweepParam(paramName: string): boolean {
-  const normalized = paramName.trim().toLowerCase().replace(/[^a-z0-9_]/g, "");
-  return INVERSE_GRID_SWEEP_PARAMS.has(normalized);
-}
-
 // Older workers copied the allocated UUID from a model banner. For a physical
 // allocation require one matching process observation, even on a cache hit.
 // NULL (before GPU reservations) and node: (exclusive legacy grants) have no UUID.
@@ -475,6 +490,134 @@ const oracleGpuEvidenceSql = `(
     )
   )
 )`;
+
+// The numeric index may contain the worst component of a vector. It is not
+// a scalar observation and the selected component can change between runs.
+const scalarMetricSql = `NOT EXISTS (
+  SELECT 1 FROM attempt_evidence vector
+   WHERE vector.attempt_id = m.attempt_id
+     AND vector.kind IN ('numeric.close', 'parity.close')
+     AND COALESCE(json_extract(vector.observed_json, '$.field'), vector.assertion_id) = m.metric_key
+     AND json_type(vector.observed_json, '$.value') = 'array'
+)`;
+
+// Keep proven tolerance failures for error plots, never incomplete executions.
+const eligibleMeasurementSql = `(a.status = 'completed' AND a.execution_status = 'completed'
+ AND (a.solver_engine IS NOT 'mumax3' OR ${oracleGpuEvidenceSql})
+ AND ${eligibleEnergyAttemptSql}
+ AND a.fidelity_status IN ('verified', 'warning', 'not_applicable')
+ AND a.commit_mismatch = 0 AND a.provenance_completeness IN ('verified', 'legacy')
+ AND a.physics_verdict IN ('passed', 'failed')
+ AND (a.verdict = 'passed' OR (a.verdict = 'failed' AND EXISTS (
+   SELECT 1 FROM attempt_evidence e WHERE e.attempt_id = a.attempt_id
+     AND e.passed = 0 AND e.kind IN ('numeric.close', 'parity.close')
+     AND json_extract(e.deviation_json, '$.reason') = 'TOLERANCE_EXCEEDED'
+ )
+ -- A numerical failure takes precedence over missing evidence in the
+ -- verdict. Only retain it if the certificate records no other cause.
+ AND json_array_length(a.result_json, '$.verification_reasons') = 1
+ AND json_extract(a.result_json, '$.verification_reasons[0]') = 'ASSERTION_FAILED'))
+ AND NOT EXISTS (
+   SELECT 1 FROM attempt_evidence e WHERE e.attempt_id = a.attempt_id AND e.passed = 0
+     AND (e.kind NOT IN ('numeric.close', 'parity.close')
+       OR COALESCE(json_extract(e.deviation_json, '$.reason'), '') != 'TOLERANCE_EXCEEDED')
+ ))`;
+
+// Use the attempt that produced the measurement. A retry can change the parent
+// run's verdict, device, and solver metadata without changing this evidence.
+const studyMetricSelect = `
+  SELECT m.*, a.requested_solver_spec_json, a.resolved_solver_spec_json,
+         a.sweep_param_name AS attempt_sweep_name, a.sweep_param_value AS attempt_sweep_value,
+         c.sweep_param_unit AS campaign_sweep_unit, a.executed_source_snapshot_sha256,
+         a.confirmed_gpu_uuid, a.confirmed_gpu_model, a.allocated_node_id,
+         (${scalarMetricSql} AND ${eligibleMeasurementSql}) AS eligible
+    FROM attempt_numeric_metrics m
+    JOIN run_attempts a ON a.attempt_id = m.attempt_id AND a.lab_run_id = m.lab_run_id
+                       AND a.version_id = m.version_id AND a.scenario_id = m.scenario_id
+    LEFT JOIN comparison_campaigns c ON c.campaign_id = a.campaign_id
+   WHERE m.scenario_id = ?`;
+
+function metricIdentity(row: StudyMetricRow, revision: MetricRevision, mode: "trend" | "convergence") {
+  const request = parseJsonObjectSafe<SolverExecutionSpec>(row.requested_solver_spec_json);
+  const resolved = parseJsonObjectSafe<ResolvedSolverSpec>(row.resolved_solver_spec_json);
+  const variant = request?.variant_id?.trim() || null;
+  const name = row.sweep_param_name?.trim() || request?.sweep_param_name?.trim() || row.attempt_sweep_name?.trim() || null;
+  const raw = request?.sweep_param_value?.trim() || row.attempt_sweep_value?.trim() || null;
+  const value = row.sweep_param_numeric ?? request?.sweep_param_numeric ?? null;
+  const unit = request?.sweep_param_unit?.trim() || row.campaign_sweep_unit?.trim() ||
+    (name && isInverseGridSweepParam(name, "") ? "cells" : null);
+  const swept = name !== null || raw !== null || value !== null || unit !== null;
+  const script = request?.effective_script_sha256 || resolved?.script_sha256 || null;
+  const generated = request?.effective_script_source === "auto_generated" || request?.engine === "mumax3";
+  const dirtySnapshot = row.is_dirty ? row.executed_source_snapshot_sha256 : null;
+  const comparable = Boolean(
+    request && resolved && row.commit_sha?.trim() && row.unit.trim() &&
+    (!row.is_dirty || (mode === "convergence" && dirtySnapshot && SHA256_RE.test(dirtySnapshot))) &&
+    (!swept || (name && unit && Number.isFinite(value))) &&
+    (!request.effective_script_source || script) &&
+    (!request.effective_script_sha256 || !resolved.script_sha256 || request.effective_script_sha256 === resolved.script_sha256)
+  );
+  // Generated scripts differ across a refinement axis. The pinned revision,
+  // variant and execution protocol must stay fixed while this one value changes.
+  const key = sha256Json({
+    version: row.version_id, variant, metric: row.metric_key, metricUnit: row.unit,
+    requested: request ? canonicalSolverSpecHash({
+      ...request, sweep_param_name: null, sweep_param_value: null, sweep_param_numeric: null, sweep_param_unit: null,
+      effective_script_sha256: null, script_path: script ? null : request.script_path,
+    }) : null,
+    resolved: resolved ? canonicalSolverSpecHash(resolved) : null,
+    precisionPolicy: resolved?.fdm_precision_policy ?? null,
+    oracleVersion: resolved?.oracle_version ?? null,
+    source: request?.effective_script_source ?? null,
+    script: mode === "convergence" && generated ? null : script ?? request?.script_path ?? null,
+    name, unit, value: mode === "trend" ? value ?? raw : null,
+    checkout: mode === "convergence" ? [row.commit_sha, dirtySnapshot] : null,
+    isolated: comparable ? null : row.attempt_id,
+  });
+  const lane = row.solver_engine === "mumax3" ? "MuMax3" :
+    [row.discretization?.toUpperCase(), row.device.toUpperCase(), row.precision === "single" ? "FP32" : "FP64"]
+      .filter(Boolean).join(" ");
+  const label = [
+    resolved ? lane : "Niepotwierdzony solver", variant, resolved?.integrator ?? request?.integrator,
+    resolved?.fem_demag ?? request?.fem_demag, "v" + revision.version_number,
+    mode === "trend" && name ? `${name} = ${value ?? raw ?? "?"}${unit ? " " + unit : ""}` : null,
+    mode === "convergence" ? row.commit_sha?.slice(0, 8) : null,
+    !comparable ? "osobna próba" : null,
+  ].filter(Boolean).join(" · ");
+  return {
+    identity: {
+      series_key: key, label, version_id: row.version_id, version_number: revision.version_number,
+      variant_id: variant, solver_engine: row.solver_engine, discretization: row.discretization,
+      device: row.device, precision: row.precision, unit: row.unit,
+      sweep_param_name: name, sweep_param_unit: unit,
+    },
+    comparable, effective_script_sha256: script, sweep_param_numeric: value, sweep_param_value: raw,
+  };
+}
+
+function metricError(row: StudyMetricRow, revision: MetricRevision) {
+  const criteria = revision.assertions.filter((a): a is NumericCloseAssertion | ParityCloseAssertion =>
+    (a.kind === "numeric.close" || a.kind === "parity.close") &&
+    a.actual.field === row.metric_key && a.unit === row.unit);
+  const criterion = criteria.length === 1 ? criteria[0] : null;
+  if (criterion && row.expected_value !== null && row.abs_error !== null &&
+      Number.isFinite(row.expected_value) && Number.isFinite(row.abs_error) && row.abs_error >= 0) {
+    const threshold = criterion.atol + criterion.rtol * Math.abs(row.expected_value);
+    return { error: row.abs_error, threshold: Number.isFinite(threshold) ? threshold : null };
+  }
+  // These observables are already dimensionless errors against the analytic
+  // exchange solution. An arbitrary raw scalar (e.g. mz) is not an error.
+  if (revision.study_family === "exchange_convergence" && row.unit === "1" &&
+      ["energy_relative", "field_relative_l2", "amplitude_relative"].includes(row.metric_key) &&
+      Number.isFinite(row.actual_value) && row.actual_value >= 0) {
+    return { error: row.actual_value, threshold: null };
+  }
+  return null;
+}
+
+function sharedNumber(values: readonly (number | null)[]): number | null {
+  return values.length && values.every((v) => v === values[0]) ? values[0]! : null;
+}
 
 // Cache, calibration and live campaign comparisons must apply the same proof to
 // the exact attempt that owns the observations, including after a run is retried.
@@ -4703,8 +4846,9 @@ export class TestLabStore {
               ? runMeta.requested_commit_sha.trim().toLowerCase()
               : null;
           const isCommitMismatch = Boolean(requestedSha && reportedSha !== requestedSha);
+          const requestedSpec = parseJsonObjectSafe<SolverExecutionSpec>(attempt.requested_solver_spec_json);
           const computedKey =
-            !isCommitMismatch && runMeta
+            !isCommitMismatch && runMeta && requestedSpec?.engine !== "mumax3" && attempt.solver_engine !== "mumax3"
               ? computeValidationKey({
                   commitSha: reportedSha,
                   targetDirty: Boolean(runMeta.target_dirty),
@@ -4713,6 +4857,7 @@ export class TestLabStore {
                   requestedProfile: runMeta.requested_profile,
                   environmentId: runMeta.environment_id,
                   requestedLane: isExecutionLane(runMeta.requested_lane) ? runMeta.requested_lane : null,
+                  solverSpecHash: requestedSpec ? canonicalSolverSpecHash(requestedSpec) : null,
                 })
               : null;
           this.db
@@ -5285,11 +5430,6 @@ export class TestLabStore {
                 typeof attempt.sweep_param_value === "string" && attempt.sweep_param_value.trim()
                   ? attempt.sweep_param_value.trim()
                   : (attemptReqSpec?.sweep_param_value ?? null);
-              const currentSweepNumeric =
-                typeof attemptReqSpec?.sweep_param_numeric === "number" &&
-                Number.isFinite(attemptReqSpec.sweep_param_numeric)
-                  ? attemptReqSpec.sweep_param_numeric
-                  : null;
 
               if (isCurrentBaseline) {
                 // Baseline / MuMax3 oracle run itself: record observed reference metric cleanly.
@@ -5322,7 +5462,7 @@ export class TestLabStore {
                   currentLabRunId: String(attempt.lab_run_id),
                   assertion: parityAssertion,
                   sweepParamValue: currentSweepValue,
-                  sweepParamNumeric: currentSweepNumeric,
+                  sweepSpec: attemptReqSpec,
                 });
                 if (baselineMatch) {
                   const cmp = evaluateNumericClose({
@@ -11010,27 +11150,18 @@ export class TestLabStore {
       const obs = ev.observed as Record<string, unknown> | null;
       const exp = ev.expected as Record<string, unknown> | null;
       const dev = ev.deviation as Record<string, unknown> | null;
-      const rawActual = obs?.value;
-      const actualVal =
-        typeof rawActual === "number" && Number.isFinite(rawActual)
-          ? rawActual
-          : Array.isArray(rawActual) && rawActual.length > 0 && typeof rawActual[rawActual.length - 1] === "number"
-            ? Number(rawActual[rawActual.length - 1])
-            : null;
+      // Keep the measured component and the reference at the same index as
+      // the verifier's worst deviation. Never pair it with the last sample.
+      const index = typeof dev?.worst_index === "number" ? dev.worst_index : null;
+      const component = (value: unknown) => {
+        const scalar = Array.isArray(value) && index !== null ? value[index] : value;
+        return typeof scalar === "number" && Number.isFinite(scalar) ? scalar : null;
+      };
+      const actualVal = component(obs?.value);
       if (actualVal === null) continue;
-      const rawExpected = exp?.value;
-      const expectedVal =
-        typeof rawExpected === "number" && Number.isFinite(rawExpected)
-          ? rawExpected
-          : Array.isArray(rawExpected) && rawExpected.length > 0 && typeof rawExpected[rawExpected.length - 1] === "number"
-            ? Number(rawExpected[rawExpected.length - 1])
-            : null;
-      const maxDev =
-        typeof dev?.max_deviation === "number" && Number.isFinite(dev.max_deviation)
-          ? dev.max_deviation
-          : expectedVal !== null
-            ? Math.abs(actualVal - expectedVal)
-            : null;
+      const expectedVal = component(exp?.value);
+      const maxDev = typeof dev?.max_deviation === "number" && Number.isFinite(dev.max_deviation)
+        ? dev.max_deviation : null;
       const allowedTol =
         typeof dev?.allowed_tolerance === "number" &&
         Number.isFinite(dev.allowed_tolerance) &&
@@ -11038,7 +11169,7 @@ export class TestLabStore {
           ? dev.allowed_tolerance
           : null;
       const relErr =
-        maxDev !== null && expectedVal !== null && Math.abs(expectedVal) > 1e-18
+        maxDev !== null && expectedVal !== null && expectedVal !== 0
           ? maxDev / Math.abs(expectedVal)
           : null;
       const budgetPct =
@@ -11089,36 +11220,22 @@ export class TestLabStore {
         rootObj.observables && typeof rootObj.observables === "object" && !Array.isArray(rootObj.observables)
           ? (rootObj.observables as Record<string, unknown>)
           : rootObj;
-      for (const [key, val] of Object.entries(nested)) {
+      const payload = nested === rootObj ? rootObj : { ...rootObj, ...nested };
+      for (const key of Object.keys(nested)) {
         if (recordedKeys.has(key)) continue;
-        if (typeof val === "number" && Number.isFinite(val)) {
-          recordMetric({
-            metricKey: key,
-            unit: typeof rootObj.unit === "string" ? rootObj.unit : "1",
-            actualValue: val,
-            expectedValue: null,
-            absError: null,
-            relError: null,
-            toleranceBudgetPct: null,
-          });
-        } else if (
-          val &&
-          typeof val === "object" &&
-          !Array.isArray(val) &&
-          typeof (val as { value?: unknown }).value === "number" &&
-          Number.isFinite((val as { value: number }).value)
-        ) {
-          const objVal = val as { value: number; unit?: string };
-          recordMetric({
-            metricKey: key,
-            unit: typeof objVal.unit === "string" ? objVal.unit : "1",
-            actualValue: objVal.value,
-            expectedValue: null,
-            absError: null,
-            relError: null,
-            toleranceBudgetPct: null,
-          });
-        }
+        const field = extractNumericPayloadField(payload, key);
+        if (typeof field?.value !== "number" || !Number.isFinite(field.value)) continue;
+        const energy = /^(?:E[12]_[01]|dE[01]|e_(?:total|ani|anis|ex|ex_exact|demag|ext|drive|dmi)_final)$/.test(key);
+        const defaultUnit = energy ? "J" : key === "dx_nm" || key === "h_nm" ? "nm" : "1";
+        recordMetric({
+          metricKey: key,
+          unit: field.unit ?? defaultUnit,
+          actualValue: field.value,
+          expectedValue: null,
+          absError: null,
+          relError: null,
+          toleranceBudgetPct: null,
+        });
       }
     }
   }
@@ -11323,20 +11440,19 @@ export class TestLabStore {
     const baselineSource = params.assertion.baseline.source;
     const targetVariantId = params.assertion.baseline.variant_id?.trim() || null;
     const currentVariantId = params.requestedSpec?.variant_id?.trim() || null;
-    const currentLabel = params.requestedSpec?.label?.trim() || null;
     if (baselineSource === "oracle_mumax3") {
       return params.solverEngine === "mumax3";
     }
     if (baselineSource === "baseline_variant") {
       if (targetVariantId) {
-        return currentVariantId === targetVariantId || currentLabel === targetVariantId;
+        return currentVariantId === targetVariantId;
       }
       return (
         params.campaignBaselineRunId !== null && params.campaignBaselineRunId === params.labRunId
       );
     }
     if (targetVariantId) {
-      return currentVariantId === targetVariantId || currentLabel === targetVariantId;
+      return currentVariantId === targetVariantId;
     }
     return false;
   }
@@ -11347,7 +11463,7 @@ export class TestLabStore {
     readonly currentLabRunId: string;
     readonly assertion: ParityCloseAssertion;
     readonly sweepParamValue: string | null;
-    readonly sweepParamNumeric: number | null;
+    readonly sweepSpec: SolverExecutionSpec | null;
   }): {
     readonly value: number;
     readonly unit: string;
@@ -11387,16 +11503,17 @@ export class TestLabStore {
     const rows = this.db
       .prepare(
         `SELECT m.lab_run_id, m.attempt_id, m.actual_value, m.unit, m.variant_label, m.solver_engine, m.sweep_param_numeric,
-                r.requested_solver_spec_json, r.sweep_param_value, r.status, r.verdict, r.fidelity_status
+                a.requested_solver_spec_json, a.sweep_param_value, a.status, a.verdict, a.fidelity_status
            FROM attempt_numeric_metrics m
            JOIN lab_runs r ON r.lab_run_id = m.lab_run_id
            JOIN run_attempts a ON a.attempt_id = m.attempt_id AND a.lab_run_id = r.lab_run_id
           WHERE m.lab_run_id IN (${placeholders})
             AND m.metric_key = ?
+            AND ${scalarMetricSql}
             AND r.status = 'completed'
-            AND ((r.solver_engine IS NOT 'mumax3' AND r.verdict = 'passed') OR (${eligibleOracleAttemptSql}))
-            AND ${eligibleEnergyAttemptSql}
-            AND (r.fidelity_status IS NULL OR r.fidelity_status != 'diverged')
+            AND a.attempt_number = (SELECT MAX(last.attempt_number) FROM run_attempts last WHERE last.lab_run_id = r.lab_run_id)
+            AND ((a.solver_engine IS NOT 'mumax3' AND a.verdict = 'passed' AND ${eligibleMeasurementSql})
+              OR (${eligibleOracleAttemptSql}))
           ORDER BY m.created_at ASC`,
       )
       .all(...candidateRunIds, params.assertion.baseline.field) as Array<{
@@ -11421,14 +11538,13 @@ export class TestLabStore {
       if (!Number.isFinite(Number(row.actual_value))) return false;
       const spec = parseJsonObjectSafe<SolverExecutionSpec>(row.requested_solver_spec_json);
       const rowVariantId = spec?.variant_id?.trim() || null;
-      const rowLabel = row.variant_label?.trim() || spec?.label?.trim() || null;
       const isMumax = row.solver_engine === "mumax3" || spec?.engine === "mumax3";
 
       if (baselineSource === "oracle_mumax3") {
         return row.solver_engine === "mumax3";
       }
       if (targetVariantId) {
-        return rowVariantId === targetVariantId || rowLabel === targetVariantId;
+        return rowVariantId === targetVariantId;
       }
       if (membership.baselineRunId) {
         return row.lab_run_id === membership.baselineRunId;
@@ -11439,51 +11555,21 @@ export class TestLabStore {
     if (matchingBaselineRows.length === 0) return null;
 
     const curSweepStr = params.sweepParamValue?.trim() || null;
-    const curSweepNum =
-      typeof params.sweepParamNumeric === "number" && Number.isFinite(params.sweepParamNumeric)
-        ? params.sweepParamNumeric
-        : null;
-
+    const curSweepNum = params.sweepSpec?.sweep_param_numeric ?? null;
     const matchesSweepPoint = (row: (typeof matchingBaselineRows)[number]): boolean => {
-      const rowSweepStr = row.sweep_param_value?.trim() || null;
-      const rowSweepNum =
-        row.sweep_param_numeric !== null &&
-        row.sweep_param_numeric !== undefined &&
-        Number.isFinite(Number(row.sweep_param_numeric))
-          ? Number(row.sweep_param_numeric)
-          : null;
-      if (curSweepStr !== null && rowSweepStr !== null && curSweepStr === rowSweepStr) {
-        return true;
+      const spec = parseJsonObjectSafe<SolverExecutionSpec>(row.requested_solver_spec_json);
+      if ((spec?.sweep_param_name?.trim() || null) !== (params.sweepSpec?.sweep_param_name?.trim() || null) ||
+          (spec?.sweep_param_unit?.trim() || null) !== (params.sweepSpec?.sweep_param_unit?.trim() || null)) return false;
+      // These are stored input coordinates, not computed results. A 1e-12
+      // absolute tolerance conflates distinct femtosecond steps expressed in s.
+      if (curSweepNum !== null || row.sweep_param_numeric !== null) {
+        return curSweepNum !== null && Number.isFinite(curSweepNum) && row.sweep_param_numeric === curSweepNum;
       }
-      if (
-        curSweepNum !== null &&
-        rowSweepNum !== null &&
-        Math.abs(curSweepNum - rowSweepNum) <= 1e-12 * Math.max(1, Math.abs(curSweepNum))
-      ) {
-        return true;
-      }
-      return false;
+      return curSweepStr !== null && curSweepStr === row.sweep_param_value?.trim();
     };
-
-    const isSweepAgnostic = (row: (typeof matchingBaselineRows)[number]): boolean => {
-      const rowSweepStr = row.sweep_param_value?.trim() || null;
-      const rowSweepNum =
-        row.sweep_param_numeric !== null &&
-        row.sweep_param_numeric !== undefined &&
-        Number.isFinite(Number(row.sweep_param_numeric))
-          ? Number(row.sweep_param_numeric)
-          : null;
-      return rowSweepStr === null && rowSweepNum === null;
-    };
-
-    let chosen: (typeof matchingBaselineRows)[number] | undefined;
-    if (curSweepStr !== null || curSweepNum !== null) {
-      chosen =
-        matchingBaselineRows.find(matchesSweepPoint) ??
-        matchingBaselineRows.find(isSweepAgnostic);
-    } else {
-      chosen = matchingBaselineRows.find(isSweepAgnostic) ?? matchingBaselineRows[0];
-    }
+    const isSweepAgnostic = (row: (typeof matchingBaselineRows)[number]) =>
+      !row.sweep_param_value?.trim() && row.sweep_param_numeric === null;
+    const chosen = matchingBaselineRows.find(matchesSweepPoint) ?? matchingBaselineRows.find(isSweepAgnostic);
 
     if (!chosen) return null;
     let value = Number(chosen.actual_value);
@@ -11573,11 +11659,6 @@ export class TestLabStore {
           typeof attempt.sweep_param_value === "string" && attempt.sweep_param_value.trim()
             ? attempt.sweep_param_value.trim()
             : (sibReqSpec?.sweep_param_value ?? null);
-        const sibSweepNumeric =
-          typeof sibReqSpec?.sweep_param_numeric === "number" &&
-          Number.isFinite(sibReqSpec.sweep_param_numeric)
-            ? sibReqSpec.sweep_param_numeric
-            : null;
 
         const pendingEvRows = this.db
           .prepare(
@@ -11600,7 +11681,7 @@ export class TestLabStore {
             currentLabRunId: sibLabRunId,
             assertion: parityAssertion,
             sweepParamValue: sibSweepValue,
-            sweepParamNumeric: sibSweepNumeric,
+            sweepSpec: sibReqSpec,
           });
           if (!baselineMatch) continue;
 
@@ -11967,8 +12048,9 @@ export class TestLabStore {
     const metricRows = this.db
       .prepare(
         `SELECT lab_run_id, metric_key, unit, actual_value, tolerance_budget_pct
-           FROM attempt_numeric_metrics
+           FROM attempt_numeric_metrics m
           WHERE lab_run_id IN (${runIds.length > 0 ? runIds.map(() => "?").join(",") : "''"})
+            AND ${scalarMetricSql}
           ORDER BY created_at ASC`,
       )
       .all(...runIds) as Array<{
@@ -12686,16 +12768,16 @@ export class TestLabStore {
     return campaign;
   }
 
-  listScenarioCampaigns(scenarioId: string, limit = 20): ComparisonCampaignRecord[] {
+  listScenarioCampaigns(scenarioId: string, limit = 20, versionId: string | null = null): ComparisonCampaignRecord[] {
     const safeLimit = Math.max(1, Math.min(100, Math.round(limit)));
     const rows = this.db
       .prepare(
         `SELECT * FROM comparison_campaigns
-          WHERE scenario_id = ?
-          ORDER BY created_at DESC
+          WHERE scenario_id = ? AND (? IS NULL OR version_id = ?)
+          ORDER BY created_at DESC, rowid DESC
           LIMIT ?`,
       )
-      .all(scenarioId, safeLimit) as Record<string, unknown>[];
+      .all(scenarioId, versionId, versionId, safeLimit) as Record<string, unknown>[];
     return rows.map((row) => this.hydrateCampaignRow(row));
   }
 
@@ -12744,46 +12826,38 @@ export class TestLabStore {
       throw new NotFoundError(`Nie znaleziono scenariusza '${params.scenarioId}'.`);
     }
 
-    let resolvedCampaignId: string | null = params.campaignId?.trim() || null;
-    let targetRunIds: string[] = [];
-    let campaignBaselineId: string | null = null;
-    let campaignVersionId: string | null = null;
-
-    if (params.runIds && params.runIds.length > 0) {
-      targetRunIds = [...params.runIds];
-      if (resolvedCampaignId) {
-        const pinnedCampaign = this.getCampaignDetail(resolvedCampaignId);
-        if (pinnedCampaign) {
-          campaignVersionId = pinnedCampaign.version_id;
-          campaignBaselineId = pinnedCampaign.baseline_run_id;
-        }
-      }
-    } else {
-      const campaign = resolvedCampaignId
-        ? this.getCampaignDetail(resolvedCampaignId)
-        : this.listScenarioCampaigns(params.scenarioId, 1)[0] ?? null;
-      if (campaign) {
-        resolvedCampaignId = campaign.campaign_id;
-        targetRunIds = [...campaign.run_ids];
-        campaignBaselineId = campaign.baseline_run_id;
-        campaignVersionId = campaign.version_id;
-      } else {
-        const recentRows = this.db
-          .prepare(
-            "SELECT lab_run_id FROM lab_runs WHERE scenario_id = ? ORDER BY created_at DESC LIMIT 12",
-          )
-          .all(params.scenarioId) as Array<{ lab_run_id: string }>;
-        targetRunIds = recentRows.map((r) => r.lab_run_id);
-      }
+    const explicit = params.runIds?.length ? [...new Set(params.runIds)] : null;
+    const resolvedCampaignId = params.campaignId?.trim() ||
+      (explicit ? null : this.listScenarioCampaigns(params.scenarioId, 1)[0]?.campaign_id ?? null);
+    const campaign = resolvedCampaignId ? this.getCampaignDetail(resolvedCampaignId) : null;
+    if (resolvedCampaignId && (!campaign || campaign.scenario_id !== params.scenarioId)) {
+      throw new NotFoundError(`Nie znaleziono kampanii '${resolvedCampaignId}' w tym badaniu.`);
     }
-
-    const runs = targetRunIds
-      .map((id) => this.getRun(id))
-      .filter((r): r is LabRunRecord => r !== null);
+    const campaignBaselineId = campaign?.baseline_run_id ?? null;
+    const campaignVersionId = campaign?.version_id ?? null;
+    const targetRunIds = explicit ?? campaign?.run_ids ?? this.db.prepare(
+      "SELECT lab_run_id FROM lab_runs WHERE scenario_id = ? ORDER BY created_at DESC LIMIT 12",
+    ).all(params.scenarioId).map(r => String(r.lab_run_id));
+    const runs = targetRunIds.map(id => {
+      const run = this.getRun(id);
+      // A pinned campaign can reference a cached oracle run from an earlier study.
+      if (!run || (campaign ? !campaign.run_ids.includes(id) : run.scenario_id !== params.scenarioId)) {
+        throw new NotFoundError(`Nie znaleziono uruchomienia '${id}' w wybranym badaniu lub kampanii.`);
+      }
+      return run;
+    });
 
     const parsedByRunId = new Map<string, ParsedSeriesTable>();
     const allChannelKeys = new Set<string>();
+    const unqualifiedRuns = new Set<string>();
+    const checkEvidence = this.db.prepare(
+      `SELECT 1 FROM run_attempts a WHERE a.attempt_id = ?
+         AND ((a.solver_engine IS NOT 'mumax3' AND ${eligibleMeasurementSql}) OR (${eligibleOracleAttemptSql}))`,
+    );
     for (const run of runs) {
+      if (!checkEvidence.get(run.attempts.at(-1)?.attempt_id ?? null)) {
+        unqualifiedRuns.add(run.lab_run_id);
+      }
       const parsed = this.readParsedSeriesForRun(run);
       if (parsed) {
         parsedByRunId.set(run.lab_run_id, parsed);
@@ -12793,20 +12867,22 @@ export class TestLabStore {
       }
     }
 
-    // Also pull scalar metrics indexed in attempt_numeric_metrics.
+    // Series, scalar observations and GPU evidence must belong to the same attempt.
     const scalarMetricsRows =
       runs.length > 0
         ? (this.db
             .prepare(
-              `SELECT * FROM attempt_numeric_metrics
-                WHERE lab_run_id IN (${runs.map(() => "?").join(",")})
+              `SELECT * FROM attempt_numeric_metrics m
+                WHERE attempt_id IN (${runs.map(() => "?").join(",")})
+                  AND ${scalarMetricSql}
                 ORDER BY created_at ASC`,
             )
-            .all(...runs.map((r) => r.lab_run_id)) as Record<string, unknown>[])
+            .all(...runs.map((r) => r.attempts.at(-1)?.attempt_id ?? null)) as Record<string, unknown>[])
         : [];
     const scalarMap = new Map<
       string,
       {
+        metricKey: string;
         unit: string;
         expected: number | null;
         byRun: Record<
@@ -12823,14 +12899,19 @@ export class TestLabStore {
     for (const row of scalarMetricsRows) {
       const mk = String(row.metric_key);
       allChannelKeys.add(mk);
-      let entry = scalarMap.get(mk);
+      const unit = String(row.unit ?? "1");
+      const key = JSON.stringify([mk, unit]);
+      let entry = scalarMap.get(key);
       if (!entry) {
         entry = {
-          unit: String(row.unit ?? "1"),
+          metricKey: mk,
+          unit,
           expected: row.expected_value === null ? null : Number(row.expected_value),
           byRun: {},
         };
-        scalarMap.set(mk, entry);
+        scalarMap.set(key, entry);
+      } else if (entry.expected !== row.expected_value) {
+        entry.expected = null;
       }
       entry.byRun[String(row.lab_run_id)] = {
         actual: Number(row.actual_value),
@@ -12842,46 +12923,40 @@ export class TestLabStore {
     }
 
     const availableMetrics = [...allChannelKeys];
-    const selectedMetric =
-      (params.metricKey && availableMetrics.includes(params.metricKey)
-        ? params.metricKey
-        : null) ??
-      [...parsedByRunId.values()].flatMap((p) => Object.keys(p.columns))[0] ??
-      availableMetrics[0] ??
-      "mz";
+    const selectedMetric = params.metricKey?.trim() ||
+      [...parsedByRunId.values()].flatMap((p) => Object.keys(p.columns))[0] || availableMetrics[0] || "mz";
+    const scalars = [...scalarMap.values()].filter((row) => row.metricKey === selectedMetric);
+    const hasMetric = (run: LabRunRecord) =>
+      Boolean(parsedByRunId.get(run.lab_run_id)?.columns[selectedMetric]) ||
+      scalars.some((row) => row.byRun[run.lab_run_id] !== undefined);
 
-    // Find matching numeric/parity assertion tolerances from the pinned campaign version (falling back to latest).
-    const pinnedVersion =
-      (campaignVersionId ? this.getVersion(campaignVersionId) : null) ?? scenario.latest_version;
-    const matchingAssertion = pinnedVersion.manifest.assertions.find(
-      (a) =>
-        (a.kind === "numeric.close" || a.kind === "parity.close") &&
-        (a.actual.field === selectedMetric || a.assertion_id === selectedMetric),
-    );
-    const atol =
-      matchingAssertion &&
-      (matchingAssertion.kind === "numeric.close" || matchingAssertion.kind === "parity.close")
-        ? matchingAssertion.atol
-        : null;
-    const rtol =
-      matchingAssertion &&
-      (matchingAssertion.kind === "numeric.close" || matchingAssertion.kind === "parity.close")
-        ? matchingAssertion.rtol
-        : null;
+    // Keep an explicit reference even when it cannot supply this metric. Silently
+    // substituting a candidate would let it compare against itself.
+    const preferredId = params.baselineRunId || campaignBaselineId;
+    const selectedBaseline = preferredId
+      ? runs.find((r) => r.lab_run_id === preferredId)
+      : runs.find((r) => r.solver_engine === "mumax3" && !unqualifiedRuns.has(r.lab_run_id) && hasMetric(r)) ??
+        runs.find((r) => r.solver_engine === "mumax3") ??
+        runs.find((r) => r.discretization === "fdm" && r.device === "cpu" && hasMetric(r)) ??
+        runs.find(hasMetric);
+    const baselineRun = selectedBaseline && hasMetric(selectedBaseline) && !unqualifiedRuns.has(selectedBaseline.lab_run_id)
+      && (selectedBaseline.solver_engine === "mumax3" || selectedBaseline.verdict === "passed")
+      ? selectedBaseline : null;
+    const axisSeries = selectedBaseline ? parsedByRunId.get(selectedBaseline.lab_run_id) : undefined;
+    const baselineChannel = axisSeries?.columns[selectedMetric];
+    const scalarRow = selectedBaseline ? scalars.find((row) => row.byRun[selectedBaseline.lab_run_id]) : undefined;
+    const baselineScalar = baselineRun ? scalarRow?.byRun[baselineRun.lab_run_id] : undefined;
+    const unit = axisSeries?.units[selectedMetric] ?? scalarRow?.unit ?? "1";
 
-    // Pick baseline run.
-    const runsWithSeries = runs.filter((r) => parsedByRunId.has(r.lab_run_id));
-    const baselineRun =
-      runs.find((r) => r.lab_run_id === params.baselineRunId) ??
-      runsWithSeries.find((r) => r.lab_run_id === campaignBaselineId) ??
-      runsWithSeries.find((r) => r.solver_engine === "mumax3") ??
-      runsWithSeries.find((r) => r.discretization === "fdm" && r.device === "cpu") ??
-      runsWithSeries[0] ??
-      runs[0] ??
-      null;
-
-    const baselineSeries = baselineRun ? parsedByRunId.get(baselineRun.lab_run_id) ?? null : null;
-    const baselineChannel = baselineSeries?.columns[selectedMetric] ?? null;
+    // A tolerance belongs to one field and unit of the pinned study.
+    const versionId = campaignVersionId ?? selectedBaseline?.version_id;
+    const pinnedVersion = (versionId ? this.getVersion(versionId) : null) ?? scenario.latest_version;
+    const rules = pinnedVersion.manifest.assertions.filter((a): a is NumericCloseAssertion | ParityCloseAssertion =>
+      (a.kind === "numeric.close" || a.kind === "parity.close") &&
+      a.actual.field === selectedMetric && a.unit === unit);
+    const rule = rules.length === 1 ? rules[0] : null;
+    const atol = rule?.atol ?? null;
+    const rtol = rule?.rtol ?? null;
     const baselineDuration =
       baselineRun?.attempts[baselineRun.attempts.length - 1]?.solver_duration_ms ?? null;
 
@@ -12901,13 +12976,9 @@ export class TestLabStore {
           ? "MuMax3 Oracle (CUDA FP32)"
           : `${(disc ?? "fdm").toUpperCase()} ${dev.toUpperCase()} ${prec === "single" ? "FP32" : "FP64"}`);
       const durationMs = attempt?.solver_duration_ms ?? null;
-      const speedup =
-        baselineDuration && durationMs && durationMs > 0
-          ? baselineDuration / durationMs
-          : null;
-
+      const canCompare = baselineRun !== null && !unqualifiedRuns.has(run.lab_run_id);
       const runDisqualified =
-        run.fidelity_status === "diverged" || run.verdict !== "passed";
+        unqualifiedRuns.has(run.lab_run_id) || run.fidelity_status === "diverged" || run.verdict !== "passed";
       const channelCommitSha =
         run.executed_commit_sha ?? run.target_commit ?? run.requested_commit_sha ?? null;
       const channelHostNodeId =
@@ -12920,47 +12991,27 @@ export class TestLabStore {
       const channelGpuModel = attempt?.confirmed_gpu_model ?? run.confirmed_gpu_model ?? null;
       const channelGpuUuid = attempt?.confirmed_gpu_uuid ?? run.confirmed_gpu_uuid ?? null;
 
-      if (baselineSeries && baselineChannel && runSeries && runChan) {
-        const aligned = alignAndCompareSeries(
-          { x: baselineSeries.xValues, y: baselineChannel },
-          { x: runSeries.xValues, y: runChan },
-          { atol, rtol },
-        );
-        if (aligned) {
-          if (run.lab_run_id === baselineRun?.lab_run_id) baselineXValues = aligned.xValues;
-          channels.push({
-            run_id: run.lab_run_id,
-            label,
-            solver_engine: engine,
-            discretization: disc,
-            device: dev,
-            precision: prec,
-            is_baseline: run.lab_run_id === baselineRun?.lab_run_id,
-            x_values: aligned.xValues,
-            commit_sha: channelCommitSha,
-            host_node_id: channelHostNodeId,
-            gpu_model: channelGpuModel,
-            gpu_uuid: channelGpuUuid,
-            y_values: aligned.candidateY,
-            delta_values: aligned.deltaValues,
-            max_abs_error: aligned.maxAbsError,
-            l2_error: aligned.l2Error,
-            rel_l2_error: aligned.relL2Error,
-            rms_error: aligned.rmsError,
-            tolerance_budget_pct: aligned.toleranceBudgetPct,
-            passed: runDisqualified ? false : aligned.passed,
-            duration_ms: durationMs,
-            speedup_vs_baseline: speedup,
-            vram_peak_bytes: attempt?.telemetry?.vram_peak_bytes ?? null,
-            ram_peak_bytes: attempt?.telemetry?.ram_peak_bytes ?? null,
-            execution_status: run.execution_status ?? null,
-            fidelity_status: run.fidelity_status ?? null,
-            physics_verdict: run.physics_verdict ?? null,
-          });
-          continue;
-        }
-      }
-      const scalar = scalarMap.get(selectedMetric)?.byRun[run.lab_run_id];
+      const curve = axisSeries && runSeries && baselineChannel && runChan &&
+        axisSeries.xKey === runSeries.xKey && axisSeries.xLabel === runSeries.xLabel &&
+        axisSeries.xUnit === runSeries.xUnit && runSeries.units[selectedMetric] === unit
+        ? {
+            baseline: { x: axisSeries.xValues, y: baselineChannel },
+            candidate: { x: runSeries.xValues, y: runChan },
+          }
+        : null;
+      // Use the same norm and tolerance rules for a single scalar sample. Its
+      // coordinate stays internal. Never mix a curve with a scalar of the same name.
+      const scalar = !baselineChannel && !runChan ? scalarRow?.byRun[run.lab_run_id] : undefined;
+      const samples = curve ?? (scalar && baselineScalar ? {
+        baseline: { x: [0], y: [baselineScalar.actual] },
+        candidate: { x: [0], y: [scalar.actual] },
+      } : null);
+      const comparison = canCompare && samples
+        ? alignAndCompareSeries(samples.baseline, samples.candidate, { atol, rtol })
+        : null;
+      const rawSeries = !canCompare ? curve?.candidate : null;
+      const xs = rawSeries?.x ?? (curve && comparison ? comparison.xValues : []);
+      if (run.lab_run_id === baselineRun?.lab_run_id) baselineXValues = xs;
       channels.push({
         run_id: run.lab_run_id,
         label,
@@ -12969,21 +13020,22 @@ export class TestLabStore {
         device: dev,
         precision: prec,
         is_baseline: run.lab_run_id === baselineRun?.lab_run_id,
-        x_values: [],
+        x_values: xs,
         commit_sha: channelCommitSha,
         host_node_id: channelHostNodeId,
         gpu_model: channelGpuModel,
         gpu_uuid: channelGpuUuid,
-        y_values: scalar ? [scalar.actual] : [],
-        delta_values: scalar && scalar.abs_error !== null ? [scalar.abs_error] : [],
-        max_abs_error: scalar?.abs_error ?? 0,
-        l2_error: scalar?.abs_error ?? 0,
-        rel_l2_error: scalar?.rel_error ?? null,
-        rms_error: scalar?.abs_error ?? 0,
-        tolerance_budget_pct: scalar?.tolerance_budget_pct ?? null,
-        passed: runDisqualified ? false : true,
+        y_values: rawSeries?.y ?? comparison?.candidateY ?? (scalar ? [scalar.actual] : []),
+        delta_values: comparison?.deltaValues ?? [],
+        max_abs_error: comparison?.maxAbsError ?? null,
+        l2_error: comparison?.l2Error ?? null,
+        rel_l2_error: comparison?.relL2Error ?? null,
+        rms_error: comparison?.rmsError ?? null,
+        tolerance_budget_pct: comparison?.toleranceBudgetPct ?? null,
+        passed: runDisqualified ? false : comparison?.passed ?? null,
         duration_ms: durationMs,
-        speedup_vs_baseline: speedup,
+        speedup_vs_baseline: comparison && baselineDuration && durationMs && durationMs > 0
+          ? baselineDuration / durationMs : null,
         vram_peak_bytes: attempt?.telemetry?.vram_peak_bytes ?? null,
         ram_peak_bytes: attempt?.telemetry?.ram_peak_bytes ?? null,
         execution_status: run.execution_status ?? null,
@@ -12996,17 +13048,17 @@ export class TestLabStore {
       scenario_id: params.scenarioId,
       campaign_id: resolvedCampaignId,
       metric_key: selectedMetric,
-      x_label: baselineSeries?.xLabel ?? "t",
-      x_unit: baselineSeries?.xUnit ?? "s",
-      y_unit: baselineSeries?.units[selectedMetric] ?? scalarMap.get(selectedMetric)?.unit ?? "1",
+      x_label: axisSeries?.xLabel ?? "t",
+      x_unit: axisSeries?.xUnit ?? "s",
+      y_unit: unit,
       baseline_run_id: baselineRun?.lab_run_id ?? null,
       x_values: baselineXValues,
       atol,
       rtol,
       available_metrics: availableMetrics,
       channels,
-      scalar_rows: [...scalarMap.entries()].map(([mk, val]) => ({
-        metric_key: mk,
+      scalar_rows: [...scalarMap.values()].map((val) => ({
+        metric_key: val.metricKey,
         unit: val.unit,
         expected_value: val.expected,
         values_by_run_id: val.byRun,
@@ -13014,203 +13066,116 @@ export class TestLabStore {
     };
   }
 
+  private metricRevisions(scenarioId: string): Map<string, MetricRevision> {
+    const versions = this.db.prepare(
+      "SELECT version_id, version_number, study_family, assertions_json FROM scenario_versions WHERE scenario_id = ?",
+    ).all(scenarioId);
+    return new Map(versions.map((v) => [String(v.version_id), {
+      version_number: Number(v.version_number),
+      study_family: v.study_family === null ? null : String(v.study_family),
+      assertions: JSON.parse(String(v.assertions_json)) as ScenarioManifestV1["assertions"],
+    }]));
+  }
+
   getStudyConvergence(params: {
     scenarioId: string;
     campaignId?: string | null;
     metricKey?: string | null;
   }): StudyConvergenceResponse {
-    const scenario = this.getScenario(params.scenarioId);
-    if (!scenario) {
+    const revisions = this.metricRevisions(params.scenarioId);
+    if (!revisions.size) {
       throw new NotFoundError(`Nie znaleziono scenariusza '${params.scenarioId}'.`);
     }
-
-    const explicitCampaignId = params.campaignId?.trim() || null;
-    const resolvedCampaignId =
-      explicitCampaignId ||
-      this.listScenarioCampaigns(params.scenarioId, 1)[0]?.campaign_id ||
-      null;
-    const campaignObj = resolvedCampaignId ? this.getCampaignDetail(resolvedCampaignId) : null;
-
-    let rows: Record<string, unknown>[];
-    if (campaignObj) {
-      const uniqueRunIds = Array.from(new Set(campaignObj.run_ids));
-      if (uniqueRunIds.length === 0) {
-        rows = [];
-      } else {
-        const placeholders = uniqueRunIds.map(() => "?").join(",");
-        rows = this.db
-          .prepare(
-            `SELECT m.*,
-                    r.fidelity_status AS run_fidelity_status,
-                    r.verdict AS run_verdict,
-                    r.requested_solver_spec_json AS run_requested_solver_spec_json,
-                    r.resolved_solver_spec_json AS run_resolved_solver_spec_json
-               FROM attempt_numeric_metrics m
-               JOIN lab_runs r ON r.lab_run_id = m.lab_run_id
-              WHERE m.lab_run_id IN (${placeholders})
-                AND m.sweep_param_numeric IS NOT NULL
-              ORDER BY m.sweep_param_numeric DESC, m.created_at ASC`,
-          )
-          .all(...uniqueRunIds) as Record<string, unknown>[];
-      }
-    } else if (explicitCampaignId) {
-      rows = [];
-    } else {
-      rows = this.db
-        .prepare(
-          `SELECT m.*,
-                  r.fidelity_status AS run_fidelity_status,
-                  r.verdict AS run_verdict,
-                  r.requested_solver_spec_json AS run_requested_solver_spec_json,
-                  r.resolved_solver_spec_json AS run_resolved_solver_spec_json
-             FROM attempt_numeric_metrics m
-             JOIN lab_runs r ON r.lab_run_id = m.lab_run_id
-            WHERE m.scenario_id = ?
-              AND m.sweep_param_numeric IS NOT NULL
-            ORDER BY m.sweep_param_numeric DESC, m.created_at ASC`,
-        )
-        .all(params.scenarioId) as Record<string, unknown>[];
+    const campaignId = params.campaignId?.trim() || this.listScenarioCampaigns(params.scenarioId, 1)[0]?.campaign_id || null;
+    const campaign = campaignId ? this.getCampaignDetail(campaignId) : null;
+    if (campaignId && (!campaign || campaign.scenario_id !== params.scenarioId)) {
+      throw new NotFoundError(`Nie znaleziono kampanii '${campaignId}' w tym badaniu.`);
     }
 
-    const selectedMetric =
-      params.metricKey?.trim() ||
-      (rows[0] ? String(rows[0].metric_key) : "error");
-    const filtered = rows.filter((r) => String(r.metric_key) === selectedMetric);
-    const sweepParamName =
-      filtered[0]?.sweep_param_name
-        ? String(filtered[0].sweep_param_name)
-        : (campaignObj?.sweep_param_name ?? "h");
-    const sweepParamUnit = campaignObj?.sweep_param_unit ?? "";
-
-    const pinnedVersion =
-      (campaignObj ? this.getVersion(campaignObj.version_id) : null) ?? scenario.latest_version;
-    const assertion = pinnedVersion.manifest.assertions.find(
-      (a) =>
-        (a.kind === "numeric.close" || a.kind === "parity.close") &&
-        (a.actual.field === selectedMetric || a.assertion_id === selectedMetric),
-    );
-    const threshold =
-      assertion && (assertion.kind === "numeric.close" || assertion.kind === "parity.close")
-        ? Math.max(assertion.atol, assertion.rtol)
-        : null;
-
-    const grouped = new Map<
-      string,
-      {
-        engine: SolverEngineKind;
-        discretization: SolverDiscretization | null;
-        device: SolverDevice;
-        precision: SolverPrecision;
-        label: string;
-        points: Array<{
-          run_id: string;
-          param_label: string;
-          param_value: number;
-          error: number;
-          passed: boolean | null;
-        }>;
+    // A campaign can reuse a previously qualified run. Membership comes from
+    // the frozen run list, never from another campaign's mutable latest state.
+    const rows = this.db.prepare(
+      studyMetricSelect + `
+        AND m.sweep_param_numeric IS NOT NULL
+        AND (? IS NULL OR (m.version_id = ? AND m.lab_run_id IN (SELECT value FROM json_each(?))))
+      ORDER BY m.sweep_param_numeric DESC, m.created_at ASC, m.attempt_id`,
+    ).all(params.scenarioId, campaignId, campaign?.version_id ?? null, JSON.stringify(campaign?.run_ids ?? [])) as unknown as StudyMetricRow[];
+    const availableMetrics = [...new Set(rows.filter((r) =>
+      metricError(r, revisions.get(r.version_id)!) !== null).map((r) => r.metric_key))];
+    const metric = params.metricKey?.trim() || availableMetrics[0] || "error";
+    const selected = rows.filter((r) => r.metric_key === metric);
+    const grouped = new Map<string, {
+      identity: ReturnType<typeof metricIdentity>["identity"];
+      commit: string | null;
+      points: Array<ConvergenceOrderSeries["points"][number]>;
+    }>();
+    let name = campaign?.sweep_param_name?.trim() || "";
+    let unit = campaign?.sweep_param_unit?.trim() || "";
+    let metricUnit = "";
+    let excluded = 0;
+    for (const row of selected) {
+      const revision = revisions.get(row.version_id)!;
+      const { identity, comparable, sweep_param_numeric: value } = metricIdentity(row, revision, "convergence");
+      const measurement = metricError(row, revision);
+      if (!row.eligible || !comparable || !measurement || value === null || value <= 0 ||
+          !identity.sweep_param_name || !identity.sweep_param_unit ||
+          !isDiscretizationSweep(identity.sweep_param_name, identity.sweep_param_unit, value) ||
+          (name && name !== identity.sweep_param_name) || (unit && unit !== identity.sweep_param_unit) ||
+          (metricUnit && metricUnit !== row.unit)) {
+        excluded++;
+        continue;
       }
-    >();
-
-    for (const r of filtered) {
-      const engine = (r.solver_engine as SolverEngineKind) ?? "fullmag";
-      const disc = (r.discretization as SolverDiscretization | null) ?? null;
-      const dev = (r.device as SolverDevice) ?? "cpu";
-      const prec = (r.precision as SolverPrecision) ?? "double";
-      const resSpec = parseJsonObjectSafe<ResolvedSolverSpec>(r.run_resolved_solver_spec_json);
-      const reqSpec = parseJsonObjectSafe<SolverExecutionSpec>(r.run_requested_solver_spec_json);
-      const femDemag = resSpec?.fem_demag ?? reqSpec?.fem_demag ?? null;
-      const integrator = resSpec?.integrator ?? reqSpec?.integrator ?? null;
-      const femDemagPart = disc === "fem" ? (femDemag ?? "auto") : "none";
-      const integratorPart = integrator ?? "default";
-      const key = `${engine}:${disc ?? "none"}:${dev}:${prec}:${femDemagPart}:${integratorPart}`;
-      const paramVal = Number(r.sweep_param_numeric);
-      const errVal =
-        r.abs_error !== null && r.abs_error !== undefined
-          ? Math.abs(Number(r.abs_error))
-          : Math.abs(Number(r.actual_value));
-      if (!Number.isFinite(paramVal) || !Number.isFinite(errVal)) continue;
-
-      let bucket = grouped.get(key);
-      if (!bucket) {
-        const baseLabel =
-          engine === "mumax3"
-            ? "MuMax3 Oracle (CUDA FP32)"
-            : `${(disc ?? "fdm").toUpperCase()} ${dev.toUpperCase()} ${prec === "single" ? "FP32" : "FP64"}`;
-        const extraLabelParts: string[] = [];
-        if (disc === "fem" && femDemag && femDemag !== "auto") {
-          extraLabelParts.push(femDemag);
-        }
-        if (integrator) {
-          extraLabelParts.push(integrator);
-        }
-        const label =
-          extraLabelParts.length > 0 ? `${baseLabel} (${extraLabelParts.join(", ")})` : baseLabel;
-        bucket = {
-          engine,
-          discretization: disc,
-          device: dev,
-          precision: prec,
-          label,
-          points: [],
-        };
-        grouped.set(key, bucket);
+      name = identity.sweep_param_name;
+      unit = identity.sweep_param_unit;
+      metricUnit = row.unit;
+      const { error, threshold } = measurement;
+      let group = grouped.get(identity.series_key);
+      if (!group) {
+        group = { identity, commit: row.commit_sha, points: [] };
+        grouped.set(identity.series_key, group);
       }
-      const runFidelity =
-        r.run_fidelity_status === null || r.run_fidelity_status === undefined
-          ? null
-          : String(r.run_fidelity_status);
-      const effectiveVerdict = (r.run_verdict ?? r.verdict ?? null) as Verdict | null;
-      const pointPassed: boolean | null =
-        runFidelity === "diverged" || effectiveVerdict !== "passed"
-          ? false
-          : threshold !== null
-            ? errVal <= threshold
-            : true;
-      bucket.points.push({
-        run_id: String(r.lab_run_id),
-        param_label: `${paramVal}${sweepParamUnit ? ` ${sweepParamUnit}` : ""}`,
-        param_value: paramVal,
-        error: errVal,
-        passed: pointPassed,
+      group.points.push({
+        run_id: row.lab_run_id, param_value: value, param_label: `${value} ${unit}`,
+        error, threshold, passed: threshold === null ? null : error <= threshold,
       });
     }
 
-    const series: ConvergenceOrderSeries[] = [...grouped.entries()].map(([key, bucket]) => {
-      // Generalized inverse grid-count axis detection (nx/ny/nz/n/cells/ncells/mesh_n/refinement -> h = 1/param).
-      const isInverseGrid = isInverseGridSweepParam(sweepParamName);
-      const ordered = [...bucket.points].sort((a, b) =>
-        isInverseGrid ? a.param_value - b.param_value : b.param_value - a.param_value,
+    const inverse = isInverseGridSweepParam(name, unit);
+    const step = (value: number) => inverse ? 1 / value : value;
+    const series: ConvergenceOrderSeries[] = [...grouped.values()].map(({ identity, commit, points }) => {
+      points.sort((a, b) => step(b.param_value) - step(a.param_value));
+      const fit = computeObservedConvergenceOrder(
+        points.map((p) => ({ paramValue: step(p.param_value), error: p.error })),
       );
-      const calcPoints = ordered.map((pt) => ({
-        paramValue: isInverseGrid && pt.param_value > 0 ? 1 / pt.param_value : pt.param_value,
-        error: pt.error,
-      }));
-      const conv = computeObservedConvergenceOrder(calcPoints);
-      const finest = ordered[ordered.length - 1] ?? null;
+      const finest = points[points.length - 1]!;
+      const missingFiner = campaign?.nodes.some((n) => {
+        const planned = n.spec?.sweep_param_numeric;
+        return n.spec?.variant_id === identity.variant_id && typeof planned === "number" &&
+          planned > 0 && step(planned) < step(finest.param_value);
+      });
+      const finestValues = points.filter((p) => p.param_value === finest.param_value);
       return {
-        series_key: key,
-        label: bucket.label,
-        solver_engine: bucket.engine,
-        discretization: bucket.discretization,
-        device: bucket.device,
-        precision: bucket.precision,
-        points: ordered,
-        observed_order_p: conv.observedOrderP,
-        segment_orders: conv.segmentOrders,
-        plateau_detected: conv.plateauDetected,
-        finest_passed: finest?.passed ?? null,
+        ...identity, commit_sha: commit, points,
+        observed_order_p: fit.observedOrderP,
+        segment_orders: fit.segmentOrders,
+        plateau_detected: fit.plateauDetected,
+        finest_passed: missingFiner || finestValues.some((p) => p.passed === null)
+          ? null : finestValues.every((p) => p.passed),
       };
     });
 
     return {
       scenario_id: params.scenarioId,
-      campaign_id: resolvedCampaignId,
-      metric_key: selectedMetric,
-      sweep_param_name: sweepParamName,
-      sweep_param_unit: sweepParamUnit,
-      threshold,
-      target_order_p: 2.0,
+      campaign_id: campaignId,
+      metric_key: metric,
+      available_metrics: availableMetrics,
+      excluded_attempt_count: excluded,
+      unit: metricUnit,
+      sweep_param_name: name,
+      sweep_param_unit: unit,
+      inverse_param: inverse,
+      threshold: sharedNumber(series.flatMap((s) => s.points.map((p) => p.threshold))),
+      target_order_p: null,
       series,
     };
   }
@@ -13221,57 +13186,26 @@ export class TestLabStore {
     gpuUuid?: string | null;
     limitCommits?: number;
   }): StudyCheckoutTrendsResponse {
-    const scenario = this.getScenario(params.scenarioId);
-    if (!scenario) {
+    const revisions = this.metricRevisions(params.scenarioId);
+    if (!revisions.size) {
       throw new NotFoundError(`Nie znaleziono scenariusza '${params.scenarioId}'.`);
     }
 
-    const allRows = this.db
-      .prepare(
-        `SELECT m.*,
-                r.requested_solver_spec_json AS run_requested_solver_spec_json,
-                r.resolved_solver_spec_json AS run_resolved_solver_spec_json,
-                a.allocated_node_id AS attempt_node_id,
-                a.confirmed_gpu_uuid AS attempt_confirmed_gpu_uuid,
-                a.confirmed_gpu_model AS attempt_confirmed_gpu_model
-           FROM attempt_numeric_metrics m
-           LEFT JOIN lab_runs r ON r.lab_run_id = m.lab_run_id
-           LEFT JOIN run_attempts a ON a.attempt_id = m.attempt_id
-          WHERE m.scenario_id = ?
-          ORDER BY COALESCE(m.commit_date, m.created_at) ASC, m.created_at ASC`,
-      )
-      .all(params.scenarioId) as Record<string, unknown>[];
+    const availableMetrics = this.db.prepare(
+      `SELECT metric_key FROM attempt_numeric_metrics WHERE scenario_id = ?
+        GROUP BY metric_key ORDER BY MIN(created_at), metric_key`,
+    ).all(params.scenarioId).map((r) => String(r.metric_key));
+    const selectedMetric = params.metricKey?.trim() || availableMetrics[0] || "value";
+    const metricRows = this.db.prepare(
+      studyMetricSelect + `
+        AND m.metric_key = ?
+      ORDER BY COALESCE(m.commit_date, m.created_at) ASC, m.created_at ASC, m.attempt_id`,
+    ).all(params.scenarioId, selectedMetric) as unknown as StudyMetricRow[];
 
-    const availableMetrics = Array.from(new Set(allRows.map((r) => String(r.metric_key))));
-    const selectedMetric =
-      (params.metricKey && availableMetrics.includes(params.metricKey)
-        ? params.metricKey
-        : null) ??
-      availableMetrics[0] ??
-      "value";
+    const resolveRowGpuUuid = (r: StudyMetricRow) => r.gpu_uuid?.trim() || r.confirmed_gpu_uuid?.trim() || null;
+    const resolveRowGpuModel = (r: StudyMetricRow) => r.gpu_model?.trim() || r.confirmed_gpu_model?.trim() || null;
+    const resolveRowHostNode = (r: StudyMetricRow) => r.node_id?.trim() || r.allocated_node_id?.trim() || null;
 
-    const resolveRowGpuUuid = (r: Record<string, unknown>): string | null => {
-      const candidate =
-        r.gpu_uuid ?? r.attempt_confirmed_gpu_uuid ?? null;
-      return typeof candidate === "string" && candidate.trim().length > 0
-        ? candidate.trim()
-        : null;
-    };
-    const resolveRowGpuModel = (r: Record<string, unknown>): string | null => {
-      const candidate =
-        r.gpu_model ?? r.attempt_confirmed_gpu_model ?? null;
-      return typeof candidate === "string" && candidate.trim().length > 0
-        ? candidate.trim()
-        : null;
-    };
-    const resolveRowHostNode = (r: Record<string, unknown>): string | null => {
-      const candidate = r.node_id ?? r.attempt_node_id ?? null;
-      return typeof candidate === "string" && candidate.trim().length > 0
-        ? candidate.trim()
-        : null;
-    };
-
-    const metricRows = allRows.filter((r) => String(r.metric_key) === selectedMetric);
     const availableGpuMap = new Map<
       string,
       { readonly gpu_uuid: string; readonly gpu_model: string | null; readonly host_node_id: string | null }
@@ -13293,21 +13227,6 @@ export class TestLabStore {
     const matchingRows = selectedGpuUuid
       ? metricRows.filter((r) => resolveRowGpuUuid(r) === selectedGpuUuid)
       : metricRows;
-    const unit = matchingRows[0]?.unit
-      ? String(matchingRows[0].unit)
-      : metricRows[0]?.unit
-        ? String(metricRows[0].unit)
-        : "1";
-    const assertion = scenario.latest_version.manifest.assertions.find(
-      (a) =>
-        (a.kind === "numeric.close" || a.kind === "parity.close") &&
-        (a.actual.field === selectedMetric || a.assertion_id === selectedMetric),
-    );
-    const threshold =
-      assertion && (assertion.kind === "numeric.close" || assertion.kind === "parity.close")
-        ? Math.max(assertion.atol, assertion.rtol)
-        : null;
-
     const median = (vals: number[]): number => {
       if (vals.length === 0) return 0;
       const sorted = [...vals].sort((a, b) => a - b);
@@ -13317,66 +13236,31 @@ export class TestLabStore {
         : (sorted[mid - 1]! + sorted[mid]!) / 2;
     };
 
-    const bySeries = new Map<
-      string,
-      {
-        engine: SolverEngineKind;
-        discretization: SolverDiscretization | null;
-        device: SolverDevice;
-        precision: SolverPrecision;
-        label: string;
-        byCommit: Map<string, Record<string, unknown>[]>;
+    const bySeries = new Map<string, {
+      protocol: ReturnType<typeof metricIdentity>;
+      byCommit: Map<string, StudyMetricRow[]>;
+    }>();
+    let excluded = 0;
+    for (const row of matchingRows) {
+      if (!row.eligible || !Number.isFinite(row.actual_value)) {
+        excluded++;
+        continue;
       }
-    >();
-
-    for (const r of matchingRows) {
-      const engine = (r.solver_engine as SolverEngineKind) ?? "fullmag";
-      const disc = (r.discretization as SolverDiscretization | null) ?? null;
-      const dev = (r.device as SolverDevice) ?? "cpu";
-      const prec = (r.precision as SolverPrecision) ?? "double";
-      const resSpec = parseJsonObjectSafe<ResolvedSolverSpec>(r.run_resolved_solver_spec_json);
-      const reqSpec = parseJsonObjectSafe<SolverExecutionSpec>(r.run_requested_solver_spec_json);
-      const femDemag = resSpec?.fem_demag ?? reqSpec?.fem_demag ?? null;
-      const integrator = resSpec?.integrator ?? reqSpec?.integrator ?? null;
-      const femDemagPart = disc === "fem" ? (femDemag ?? "auto") : "none";
-      const integratorPart = integrator ?? "default";
-      const seriesKey = `${engine}:${disc ?? "none"}:${dev}:${prec}:${femDemagPart}:${integratorPart}`;
-      let bucket = bySeries.get(seriesKey);
+      const protocol = metricIdentity(row, revisions.get(row.version_id)!, "trend");
+      const key = protocol.identity.series_key;
+      let bucket = bySeries.get(key);
       if (!bucket) {
-        const baseLabel =
-          engine === "mumax3"
-            ? "MuMax3 Oracle (CUDA FP32)"
-            : `${(disc ?? "fdm").toUpperCase()} ${dev.toUpperCase()} ${prec === "single" ? "FP32" : "FP64"}`;
-        const extraLabelParts: string[] = [];
-        if (disc === "fem" && femDemag && femDemag !== "auto") {
-          extraLabelParts.push(femDemag);
-        }
-        if (integrator) {
-          extraLabelParts.push(integrator);
-        }
-        const label =
-          extraLabelParts.length > 0 ? `${baseLabel} (${extraLabelParts.join(", ")})` : baseLabel;
-        bucket = {
-          engine,
-          discretization: disc,
-          device: dev,
-          precision: prec,
-          label,
-          byCommit: new Map(),
-        };
-        bySeries.set(seriesKey, bucket);
+        bucket = { protocol, byCommit: new Map() };
+        bySeries.set(key, bucket);
       }
-      const commitKey =
-        typeof r.commit_sha === "string" && r.commit_sha.trim().length > 0
-          ? r.commit_sha.trim()
-          : `run:${String(r.lab_run_id)}`;
+      const commitKey = row.commit_sha?.trim() || `run:${row.lab_run_id}`;
       const commitList = bucket.byCommit.get(commitKey) ?? [];
-      commitList.push(r);
+      commitList.push(row);
       bucket.byCommit.set(commitKey, commitList);
     }
 
     const maxCommits = Math.max(1, Math.min(100, params.limitCommits ?? 30));
-    const series = [...bySeries.entries()].map(([seriesKey, bucket]) => {
+    const series = [...bySeries.values()].map((bucket) => {
       const points: CheckoutTrendPoint[] = [];
       for (const [commitKey, rows] of bucket.byCommit.entries()) {
         const vals = rows.map((r) => Number(r.actual_value)).filter(Number.isFinite);
@@ -13402,8 +13286,8 @@ export class TestLabStore {
           is_dirty: rows.some((r) => Boolean(Number(r.is_dirty ?? 0))),
           run_count: rows.length,
           median_value: median(vals),
-          min_value: Math.min(...vals),
-          max_value: Math.max(...vals),
+          min_value: vals.reduce((min, v) => Math.min(min, v), Infinity),
+          max_value: vals.reduce((max, v) => Math.max(max, v), -Infinity),
           stddev_value: Math.sqrt(variance),
           median_abs_error: absErrors.length > 0 ? median(absErrors) : null,
           median_duration_ms: durations.length > 0 ? median(durations) : null,
@@ -13424,6 +13308,7 @@ export class TestLabStore {
             ),
           ),
           runs: rows.map((r) => ({
+            attempt_id: r.attempt_id,
             lab_run_id: String(r.lab_run_id),
             version_id: String(r.version_id),
             actual_value: Number(r.actual_value),
@@ -13441,25 +13326,27 @@ export class TestLabStore {
           })),
         });
       }
+      const { identity, ...protocol } = bucket.protocol;
+      const revision = revisions.get(identity.version_id)!;
+      const retained = points.slice(-maxCommits);
+      const samples = retained.flatMap((p) => bucket.byCommit.get(p.commit_sha)!);
       return {
-        series_key: seriesKey,
-        label: bucket.label,
-        solver_engine: bucket.engine,
-        discretization: bucket.discretization,
-        device: bucket.device,
-        precision: bucket.precision,
-        points: points.slice(-maxCommits),
+        ...identity, ...protocol,
+        expected_value: sharedNumber(samples.map((r) => r.expected_value)),
+        threshold: sharedNumber(samples.map((r) => metricError(r, revision)?.threshold ?? null)),
+        points: retained,
       };
     });
-
+    const units = new Set(series.map((s) => s.unit));
     return {
       scenario_id: params.scenarioId,
       metric_key: selectedMetric,
-      unit,
+      unit: units.size === 1 ? series[0]!.unit : "",
       available_metrics: availableMetrics,
       available_gpus: Array.from(availableGpuMap.values()),
       selected_gpu_uuid: selectedGpuUuid,
-      threshold,
+      excluded_attempt_count: excluded,
+      threshold: units.size === 1 ? sharedNumber(series.map((s) => s.threshold)) : null,
       series,
     };
   }
@@ -13493,7 +13380,8 @@ export class TestLabStore {
 
     // Load indexed numeric metrics first.
     const rows = this.db
-      .prepare("SELECT metric_key, actual_value, unit FROM attempt_numeric_metrics WHERE attempt_id = ?")
+      .prepare(`SELECT metric_key, actual_value, unit FROM attempt_numeric_metrics m
+                 WHERE attempt_id = ? AND ${scalarMetricSql}`)
       .all(latestAttempt.attempt_id) as Array<{
       metric_key: string;
       actual_value: number;
@@ -13551,11 +13439,6 @@ export class TestLabStore {
       ? this.getCampaignMembershipInternal(effectiveCampaignId)
       : null;
     const runSweepValue = run.sweep_param_value ?? run.requested_solver_spec?.sweep_param_value ?? null;
-    const runSweepNumeric =
-      typeof run.requested_solver_spec?.sweep_param_numeric === "number" &&
-      Number.isFinite(run.requested_solver_spec.sweep_param_numeric)
-        ? run.requested_solver_spec.sweep_param_numeric
-        : null;
 
     for (const assertion of req.assertions) {
       if (assertion.kind === "numeric.close") {
@@ -13602,7 +13485,7 @@ export class TestLabStore {
           currentLabRunId: run.lab_run_id,
           assertion: parityAssertion,
           sweepParamValue: runSweepValue,
-          sweepParamNumeric: runSweepNumeric,
+          sweepSpec: run.requested_solver_spec ?? null,
         });
         if (baselineMatch) {
           referenceValues[parityAssertion.baseline.field] = {
