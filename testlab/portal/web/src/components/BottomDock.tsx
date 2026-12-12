@@ -6,12 +6,16 @@ import {
   ScrollText,
 } from "lucide-react";
 
+import { useEffect, useState } from "react";
 import type {
   AttemptEventRecord,
+  PortalStreamMessage,
   LabRunRecord,
   WorkerRegistrationRecord,
 } from "@testlab/contracts";
 
+import { testlabApi } from "../api/client";
+import { mergePortalEvents } from "../model/portalEvents";
 import { queueStatus } from "../model/runQueue";
 
 export type BottomDockTabId = "events" | "queue" | "workers";
@@ -22,7 +26,9 @@ export interface BottomDockProps {
   readonly pendingCount?: number;
   readonly error?: string;
   readonly activeTab: BottomDockTabId;
-  readonly events: readonly AttemptEventRecord[];
+  readonly stream: EventSource | null;
+  readonly refreshRevision: number;
+  readonly workersReady: boolean;
   readonly runs: readonly LabRunRecord[];
   readonly workers: readonly WorkerRegistrationRecord[];
   readonly onSelectTab: (tab: BottomDockTabId) => void;
@@ -42,11 +48,67 @@ function formatTime(iso: string): string {
   }
 }
 
+function EventLog({ stream, refreshRevision, onSelectRun }: Pick<BottomDockProps, "stream" | "refreshRevision" | "onSelectRun">) {
+  const [events, setEvents] = useState<AttemptEventRecord[]>([]);
+  const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    if (!stream) return;
+    const onEvent = (ev: MessageEvent) => {
+      try {
+        const msg = JSON.parse(ev.data) as PortalStreamMessage;
+        const event = (msg.payload as { event?: AttemptEventRecord }).event;
+        if (event?.event_id) setEvents(previous => mergePortalEvents(previous, [event]));
+      } catch {
+        // Ignore malformed live messages. Reconnect also refreshes the snapshot.
+      }
+    };
+    stream.addEventListener("event.created", onEvent as EventListener);
+    return () => stream.removeEventListener("event.created", onEvent as EventListener);
+  }, [stream]);
+
+  useEffect(() => {
+    let active = true;
+    setState("loading");
+    void testlabApi.listEvents(80).then(snapshot => {
+      if (!active) return;
+      setEvents(previous => mergePortalEvents(previous, snapshot));
+      setState("ready");
+    }).catch(() => { if (active) setState("error"); });
+    return () => { active = false; };
+  }, [refreshRevision, retry]);
+
+  return (
+    <div className="tl-event-log">
+      {state === "loading" && <span role="status">Pobieranie zdarzeń…</span>}
+      {state === "error" && (
+        <div className="tl-events-error" role="alert">
+          Nie udało się odświeżyć dziennika.
+          <button type="button" className="fm-button fm-button--secondary" onClick={() => setRetry(n => n + 1)}>
+            Spróbuj ponownie
+          </button>
+        </div>
+      )}
+      {state === "ready" && !events.length && <span>Brak zarejestrowanych zdarzeń.</span>}
+      {events.map(evt => (
+        <div key={evt.event_id} className="tl-log-row" data-level={evt.level}>
+          <time dateTime={evt.created_at}>{formatTime(evt.created_at)}</time>
+          <span>{evt.event_type}</span>
+          <button type="button" className="tl-run-link" onClick={() => onSelectRun(evt.lab_run_id)}
+            aria-label={"Otwórz uruchomienie " + evt.lab_run_id}>{evt.attempt_id ?? evt.lab_run_id}</button>
+          <span>{evt.message}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function BottomDock(props: BottomDockProps) {
   const tabs = [
     { id: "events", label: "Dziennik zdarzeń", icon: ScrollText, count: null },
     { id: "queue", label: "Kolejka", icon: ListChecks, count: props.pendingCount },
-    { id: "workers", label: "Wykonawcy", icon: Cpu, count: props.workers.length },
+    { id: "workers", label: "Wykonawcy", icon: Cpu, count: props.workersReady ? props.workers.length : null },
   ] as const;
 
   return (
@@ -78,26 +140,9 @@ export function BottomDock(props: BottomDockProps) {
       </div>
 
       {props.expanded ? (
-        <div className="tl-dock-content">
+        <div className="tl-dock-content" role="region" aria-label={tabs.find(tab => tab.id === props.activeTab)?.label} tabIndex={0}>
           {props.activeTab === "events" ? (
-            props.events.length === 0 ? (
-              <p style={{ margin: 0, fontSize: 12, color: "var(--fm-text-muted)" }}>
-                Brak zarejestrowanych zdarzeń prób. Dodaj scenariusz do kolejki, aby zobaczyć ślad zdarzeń.
-              </p>
-            ) : (
-              <div>
-                {props.events.map((evt) => (
-                  <div key={evt.event_id} className="tl-log-row">
-                    <span style={{ color: "var(--fm-text-muted)" }}>{formatTime(evt.created_at)}</span>
-                    <span style={{ color: "var(--fm-accent-text)" }}>{evt.event_type}</span>
-                    <span style={{ color: "var(--fm-text-secondary)" }}>
-                      {evt.attempt_id ?? evt.lab_run_id}
-                    </span>
-                    <span>{evt.message}</span>
-                  </div>
-                ))}
-              </div>
-            )
+            <EventLog stream={props.stream} refreshRevision={props.refreshRevision} onSelectRun={props.onSelectRun} />
           ) : props.activeTab === "queue" ? (
             props.error ? <p role="alert">Nie udało się odświeżyć kolejki. {props.error}</p> :
             props.runs.length === 0 ? (
@@ -140,7 +185,7 @@ export function BottomDock(props: BottomDockProps) {
             )
           ) : (
             <div style={{ display: "grid", gap: 8 }}>
-              {props.workers.length === 0 ? (
+              {!props.workersReady ? <p role="status">Brak danych o wykonawcach.</p> : props.workers.length === 0 ? (
                 <p style={{ margin: 0, fontSize: 12, color: "var(--fm-text-muted)" }}>
                   Brak połączonych wykonawców. Sprawdź dostępność środowisk.
                 </p>
@@ -148,11 +193,11 @@ export function BottomDock(props: BottomDockProps) {
                 <table className="tl-table">
                   <thead>
                     <tr>
-                      <th>Worker ID</th>
+                      <th>Identyfikator wykonawcy</th>
                       <th>Typ</th>
                       <th>Tryby</th>
                       <th>Status</th>
-                      <th>Ostatni heartbeat</th>
+                      <th>Ostatni kontakt</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -160,8 +205,8 @@ export function BottomDock(props: BottomDockProps) {
                       <tr key={w.worker_id}>
                         <td style={{ fontFamily: "var(--fm-font-mono)" }}>{w.worker_id}</td>
                         <td style={{ fontFamily: "var(--fm-font-mono)" }}>{w.worker_type}</td>
-                        <td>{w.supported_modes.join(", ")}</td>
-                        <td>{w.status}</td>
+                        <td>{w.supported_modes.map(mode => mode === "ui" ? "Interfejs" : "Solver").join(", ")}</td>
+                        <td>{w.status === "online" ? "Online" : w.status === "busy" ? "Zajęty" : "Offline"}</td>
                         <td>{formatTime(w.last_heartbeat_at)}</td>
                       </tr>
                     ))}

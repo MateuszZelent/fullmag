@@ -1,6 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
-  AttemptEventRecord,
   CampaignDagNodeRecord,
   ComparisonCampaignRecord,
   EnvironmentRecord,
@@ -190,7 +189,9 @@ export function App() {
   const [environments, setEnvironments] = useState<EnvironmentRecord[]>([]);
   const [selectedEnvId, setSelectedEnvId] = useState<string>("");
   const [scenarios, setScenarios] = useState<ScenarioRecord[]>([]);
-  const [events, setEvents] = useState<AttemptEventRecord[]>([]);
+  const [stream, setStream] = useState<EventSource | null>(null);
+  const [workersReady, setWorkersReady] = useState(false);
+  const [supportErrors, setSupportErrors] = useState<string[]>([]);
   const [workers, setWorkers] = useState<WorkerRegistrationRecord[]>([]);
   const [suites, setSuites] = useState<TestSuiteRecord[]>([]);
   const [suiteRuns, setSuiteRuns] = useState<SuiteRunRecord[]>([]);
@@ -561,61 +562,61 @@ export function App() {
       refreshStudyRuns();
       setManagementRevision(n => n + 1);
     }
+    const current = () => sequence === portalSequence.current;
+    setSupportErrors([]);
+    // Optional services publish independently. A slow inventory must not delay the catalog.
+    async function support<T>(label: string, request: Promise<T>, apply: (data: T) => void, unavailable?: () => void) {
+      try {
+        const data = await request;
+        if (current()) apply(data);
+      } catch {
+        if (!current()) return;
+        unavailable?.();
+        setSupportErrors(prev => [...prev, label]);
+      }
+    }
+    void support("stan Hubu", testlabApi.getStatus(), setStatus);
+    void support("wykonawcy", testlabApi.listWorkers(), data => {
+      setWorkers(data);
+      setWorkersReady(true);
+    }, () => {
+      setWorkersReady(false);
+      setWorkers([]);
+    });
+    void support("repozytorium", testlabApi.getRemoteStatus(), setRemoteStatus);
+    void support("stacje robocze", testlabApi.listProvisionerCheckouts(), data => {
+      setProvisionerAvailable(data.available);
+      setProvisionerReason(data.reason);
+      setCheckouts(data.checkouts);
+      if (data.nodes) setRunnerNodes(data.nodes);
+      else void support("lista stacji", testlabApi.listRunnerNodes(), setRunnerNodes);
+    }, () => {
+      setProvisionerAvailable(false);
+      setProvisionerReason("Nie udało się odczytać listy stacji.");
+      setCheckouts([]);
+      setRunnerNodes([]);
+    });
+
     try {
-      const [
-        statusData,
-        envData,
-        scenarioData,
-        eventData,
-        workerData,
-        provData,
-        remoteData,
-        nodesData,
-      ] = await Promise.all([
-        testlabApi.getStatus(),
+      const [envData, scenarioData] = await Promise.all([
         testlabApi.listEnvironments(),
         testlabApi.listScenarios({ include_freshness: true, ref_name: "master" }),
-        testlabApi.listEvents(80),
-        testlabApi.listWorkers(),
-        testlabApi.listProvisionerCheckouts().catch(() => ({
-          available: false,
-          checkouts: [] as ProvisionerCheckoutInfo[],
-          nodes: [] as RunnerNodeRecord[],
-        })),
-        testlabApi.getRemoteStatus().catch(() => null),
-        testlabApi.listRunnerNodes().catch(() => [] as RunnerNodeRecord[]),
       ]);
-
-      if (sequence !== portalSequence.current) return;
+      if (!current()) return;
       setPortalError(null);
-      setStatus(statusData);
       setEnvironments(envData);
       setScenarios(scenarioData);
-      setEvents(eventData);
-      setWorkers(workerData);
-      setRemoteStatus(remoteData);
-      const effectiveNodes = nodesData.length > 0 ? nodesData : (provData.nodes ?? []);
-      setRunnerNodes(effectiveNodes);
-      setProvisionerAvailable(provData.available);
-      setProvisionerReason("reason" in provData ? provData.reason : undefined);
-      const discoveredCheckouts = provData.checkouts ?? [];
-      setCheckouts(discoveredCheckouts);
-      setSelectedScenario((prev) => {
+      setSelectedScenario(prev => {
         if (!prev) return prev;
-        const freshItem = scenarioData.find((s) => s.scenario_id === prev.scenario_id);
+        const freshItem = scenarioData.find(s => s.scenario_id === prev.scenario_id);
         return freshItem ? { ...prev, freshness: freshItem.freshness ?? prev.freshness } : prev;
       });
-      setHistoryRefreshNonce((n) => n + 1);
-
+      setHistoryRefreshNonce(n => n + 1);
       setSelectedEnvId(prev => envData.some(env => env.environment_id === prev)
         ? prev : resolvePreferredEnvironmentId(envData, activeModeRef.current, prev));
       setInitialPortalLoaded(true);
     } catch (error) {
-      if (error instanceof ApiClientError && error.status === 401 && error.code === "AUTH_REQUIRED") {
-        // Handled globally via setApiUnauthorizedHandler(markSessionExpired).
-        return;
-      }
-      if (sequence !== portalSequence.current) return;
+      if (!current() || (error instanceof ApiClientError && error.status === 401 && error.code === "AUTH_REQUIRED")) return;
       setPortalError("Nie udało się odświeżyć danych Hubu. " + (error instanceof Error ? error.message : ""));
     }
   }, [refreshRuns, refreshStudyRuns]);
@@ -708,6 +709,7 @@ export function App() {
     if (!isAuthReady || typeof EventSource === "undefined") return;
     setConnected(null);
     const es = new EventSource("/api/stream?snapshot=0");
+    setStream(es);
     let opened = false;
     es.onopen = () => {
       setConnected(true);
@@ -744,17 +746,6 @@ export function App() {
           }, 350);
         }
         if (updatedRun.status === "completed" || updatedRun.status === "cancelled") onRemoteUpdated();
-      } catch {
-        // Ignore.
-      }
-    };
-
-    const onEventCreated = (ev: MessageEvent) => {
-      try {
-        const msg = JSON.parse(ev.data) as PortalStreamMessage;
-        const evt = (msg.payload as { event?: AttemptEventRecord }).event;
-        if (!evt) return;
-        setEvents((prev) => [evt, ...prev.filter((e) => e.event_id !== evt.event_id)].slice(0, 100));
       } catch {
         // Ignore.
       }
@@ -855,7 +846,6 @@ export function App() {
     };
 
     es.addEventListener("run.updated", onRunUpdated as EventListener);
-    es.addEventListener("event.created", onEventCreated as EventListener);
     es.addEventListener("pipeline_run.updated", onPipelineRunUpdated as EventListener);
     es.addEventListener("suite_run.updated", onSuiteRunUpdated as EventListener);
     es.addEventListener("remote.updated", onRemoteUpdated as EventListener);
@@ -868,6 +858,7 @@ export function App() {
         clearTimeout(remoteRefreshTimer);
       }
       es.close();
+      setStream(null);
     };
   }, [authStatus?.auth_mode, isAuthReady, markSessionExpired, patchRun, patchStudyRun, refreshPortal]);
 
@@ -913,7 +904,10 @@ export function App() {
     setStatus(null);
     setEnvironments([]);
     setScenarios([]);
-    setEvents([]);
+    portalSequence.current++;
+    setInitialPortalLoaded(false);
+    setSupportErrors([]);
+    setWorkersReady(false);
     setWorkers([]);
     setSuites([]);
     setSuiteRuns([]);
@@ -1646,6 +1640,7 @@ export function App() {
       <EnvironmentsView
         environments={environments}
         workers={workers}
+        workersReady={workersReady}
         nodes={runnerNodes}
         provisionerAvailable={provisionerAvailable}
         provisionerReason={provisionerReason}
@@ -1807,6 +1802,10 @@ export function App() {
           {portalError && <PortalNotice notice={{
             tone: "danger", text: portalError, retry: () => void refreshPortal(),
           }} />}
+          {!portalError && supportErrors.length > 0 && <PortalNotice notice={{
+            tone: "warn", text: "Niepełne dane Hubu (" + supportErrors.join(", ") + ").",
+            retry: () => void refreshPortal(),
+          }} />}
           {managementError && (centerTab === "suites" || centerTab === "schedules") && (
             <PortalNotice notice={{
               tone: "danger", text: managementError, retry: () => setManagementRevision(n => n + 1),
@@ -1843,7 +1842,9 @@ export function App() {
         <BottomDock
           expanded={layout.bottomExpanded}
           activeTab={bottomTab}
-          events={events}
+          stream={stream}
+          refreshRevision={managementRevision}
+          workersReady={workersReady}
           runs={runs}
           pendingCount={status?.counts.queue_pending}
           error={queue.recentError}

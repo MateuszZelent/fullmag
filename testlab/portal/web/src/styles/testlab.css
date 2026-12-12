@@ -682,15 +682,43 @@
   padding: var(--fm-space-2) var(--fm-space-3);
 }
 
+.tl-event-log {
+  container: journal / inline-size;
+  font-size: 13px;
+  color: var(--fm-text-secondary);
+}
+
+.tl-events-error {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  color: var(--fm-danger-text);
+}
+
 .tl-log-row {
   display: grid;
-  grid-template-columns: 82px 132px 110px minmax(0, 1fr);
-  gap: var(--fm-space-2);
-  padding: 4px 6px;
+  grid-template-columns: 74px minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 3fr);
+  gap: 6px 12px;
+  padding: 6px 2px;
   border-bottom: 1px solid var(--fm-border-muted);
   font-family: var(--fm-font-mono);
-  font-size: 11px;
+  font-size: 12px;
   align-items: baseline;
+  overflow-wrap: anywhere;
+}
+
+.tl-log-row :is(time, span:first-of-type) { color: var(--fm-text-muted); }
+.tl-log-row[data-level="error"] span:first-of-type { color: var(--fm-danger-text); }
+.tl-log-row[data-level="warn"] span:first-of-type { color: var(--fm-warning-text); }
+.tl-log-row .tl-run-link { white-space: normal; text-align: left; }
+.tl-log-row span:last-child { color: var(--fm-text-primary); font: 13px/1.45 var(--fm-font-sans); }
+.tl-dock-content:focus-visible { outline-offset: -2px; }
+
+@container journal (width < 700px) {
+  .tl-log-row { grid-template-columns: 68px minmax(0, 1fr); gap: 4px 8px; }
+  .tl-log-row :is(button, span:last-child) { grid-column: 1 / -1; }
+  .tl-log-row button { justify-self: start; max-width: 100%; }
 }
 
 /* ── GitHub Actions-style Pipeline View & Live Playwright Monitor ── */

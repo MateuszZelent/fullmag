@@ -10,6 +10,7 @@ import type {
 export interface EnvironmentsViewProps {
   readonly environments: readonly EnvironmentRecord[];
   readonly workers: readonly WorkerRegistrationRecord[];
+  readonly workersReady: boolean;
   readonly nodes: readonly RunnerNodeRecord[];
   readonly provisionerAvailable: boolean;
   readonly provisionerReason?: string;
@@ -166,8 +167,8 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
       </section>
 
       <section>
-        <h2><Cpu size={17} aria-hidden="true" /> Wykonawcy ({workers.length})</h2>
-        {workers.length ? <ul className="tl-resource-grid">
+        <h2><Cpu size={17} aria-hidden="true" /> Wykonawcy {props.workersReady ? `(${workers.length})` : ""}</h2>
+        {!props.workersReady ? <p>Brak danych o wykonawcach.</p> : workers.length ? <ul className="tl-resource-grid">
           {workers.map(worker => (
             <li className="tl-resource" key={worker.worker_id}>
               <div className="tl-resource-heading">
