@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -275,4 +276,26 @@ test("provisioner executeFastRpcJob handles rpc_kind=translate_mx3 on stdlib-onl
   assert.equal(completedCalls.length, 1);
   assert.equal(completedCalls[0]!.route, "/api/provisioner/jobs/pjob_translate_1/complete");
   assert.equal(completedCalls[0]!.body.status, "completed");
+});
+
+test("translateMx3WithAstBridge maps canonical anisenergy reference.mx3 to clean energy_ratio_R assertion and handles dash-prefixed study_name safely", async () => {
+  const anisMx3 = readFileSync(
+    path.join(REPO_ROOT, "testlab/adapters/fullmag-scenarios/anisenergy-parity-convergence/reference.mx3"),
+    "utf8",
+  );
+  const res = await codegen.translateMx3WithAstBridge(anisMx3, { studyName: "--anis-slug" });
+  assert.equal(res.translator_source, "fullmag_importer");
+  assert.notEqual(res.fidelity_status, "blocked_by_fidelity");
+  assert.match(res.canonical_python_script, /fm\.study\(['"]--anis-slug['"]\)/);
+  assert.equal(res.extracted_expects.length, 1);
+  assert.equal(res.extracted_expects[0]!.observable_key, "energy_ratio_R");
+  assert.equal(res.extracted_expects[0]!.unit, "1");
+  assert.equal(res.extracted_expects[0]!.comparison_issue, undefined);
+
+  const assertions = codegen.buildAssertionsFromMx3BridgeOutput(res, {
+    stepId: "solve",
+    mode: "numeric",
+  });
+  assert.equal(assertions.length, 1);
+  assert.equal(assertions[0]!.actual.field, "energy_ratio_R");
 });

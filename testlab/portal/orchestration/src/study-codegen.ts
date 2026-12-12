@@ -2179,7 +2179,7 @@ function execLocalPythonBridgeModule(params: {
   return new Promise((resolve) => {
     const child = execFile(
       params.pythonBin,
-      ["-B", "-m", params.moduleName, "--study-name", params.studyName],
+      ["-B", "-m", params.moduleName, `--study-name=${params.studyName}`],
       {
         cwd: params.cwd,
         env: {

@@ -270,6 +270,143 @@ class TestMx3ValidBridge(unittest.TestCase):
         )
         self.assertEqual(payload["fidelity_status"], "blocked_by_fidelity")
 
+    def test_stage_sampling_pins_ids_and_isolates_singleton_get_snapshots(self) -> None:
+        vb = _import_valid_bridge()
+
+        # 1. Prevent CPython id() recycling from poisoning final-stage Expect after freed stage-1 temporaries
+        recycle_mx3 = """
+        SetGridsize(8, 8, 1)
+        SetCellsize(4e-9, 4e-9, 4e-9)
+        Msat = 800e3
+        Aex = 13e-12
+        m = Uniform(1, 0.1, 0)
+        Relax()
+        print(m.Average())
+        print(m.Comp(0).Average())
+        print(m.Comp(1).Average())
+        Run(1e-11)
+        Expect("etot", E_total, -1e-18, 1e-21)
+        Expect("mx_end", m.Comp(0).Average(), 0.99, 1e-3)
+        """
+        recycled = vb.build_valid_bridge_payload(recycle_mx3, study_name="id_recycle")
+        self.assertEqual(len(recycled["extracted_expects"]), 2)
+        for item in recycled["extracted_expects"]:
+            self.assertNotIn("comparison_issue", item, f"Unexpected stale issue: {item}")
+        self.assertEqual(recycled["extracted_expects"][0]["observable_key"], "e_total_final")
+        self.assertEqual(recycled["extracted_expects"][1]["observable_key"], "mx_final")
+
+        # 2. Prevent singleton .Get() aliasing across stages & keep live E_total proxy untagged
+        singleton_mx3 = """
+        SetGridsize(8, 8, 1)
+        SetCellsize(4e-9, 4e-9, 4e-9)
+        Msat = 800e3
+        Aex = 13e-12
+        m = Uniform(1, 0.1, 0)
+        e_handle := E_total
+        e0 := E_total.Get()
+        Run(1e-9)
+        e1 := E_total.Get()
+        Expect("stale_e0", e0, 0.0, 1e-20)
+        Expect("fresh_e1", e1, 0.0, 1e-20)
+        Expect("live_etot", E_total, 0.0, 1e-20)
+        Expect("handle_get", e_handle.Get(), 0.0, 1e-20)
+        Expect("stale_composite", e1 - e0, 0.0, 1e-20)
+        """
+        snap = vb.build_valid_bridge_payload(singleton_mx3, study_name="singleton_get")
+        by_label = {e["label"]: e for e in snap["extracted_expects"]}
+        self.assertIn("sprzed ostatniego etapu", by_label["stale_e0"].get("comparison_issue", ""))
+        self.assertNotIn("comparison_issue", by_label["fresh_e1"])
+        self.assertEqual(by_label["fresh_e1"]["observable_key"], "e_total_final")
+        self.assertNotIn("comparison_issue", by_label["live_etot"])
+        self.assertEqual(by_label["live_etot"]["observable_key"], "e_total_final")
+        self.assertNotIn("comparison_issue", by_label["handle_get"])
+        self.assertEqual(by_label["handle_get"]["observable_key"], "e_total_final")
+        self.assertIn("comparison_issue", by_label["stale_composite"])
+
+    def test_canonical_anisenergy_reference_maps_energy_ratio_r_cleanly(self) -> None:
+        vb = _import_valid_bridge()
+        repo_root = _PACKAGE_ROOT.parent.parent
+        ref_path = (
+            repo_root
+            / "testlab"
+            / "adapters"
+            / "fullmag-scenarios"
+            / "anisenergy-parity-convergence"
+            / "reference.mx3"
+        )
+        anis_mx3 = ref_path.read_text(encoding="utf-8")
+
+        payload = vb.build_valid_bridge_payload(anis_mx3, study_name="anisenergy_canonical")
+        self.assertNotEqual(payload["fidelity_status"], "blocked_by_fidelity")
+        self.assertEqual(len(payload["extracted_expects"]), 1)
+        exp = payload["extracted_expects"][0]
+        self.assertEqual(exp["observable_key"], "energy_ratio_R")
+        self.assertEqual(exp["unit"], "1")
+        self.assertEqual(exp["expected_value"], 0.0)
+        self.assertAlmostEqual(exp["tolerance"], 1e-6)
+        self.assertNotIn("comparison_issue", exp)
+
+        # Reassigned variable form (before/after reused across both stages) must also map cleanly
+        reused_mx3 = (
+            anis_mx3.replace("alpha = 1\nE1_0 := E_total.Get()", "before := E_total.get()\nalpha = 1")
+            .replace("E1_1 := E_total.Get()", "after := E_total.Get()")
+            .replace("dE1 := E1_1 - E1_0", "loss := after - before")
+            .replace("alpha = 0\nE2_0 := E_total.Get()", "before = E_total.get()\nalpha = 0")
+            .replace("E2_1 := E_total.Get()", "after = E_total.get()")
+            .replace("dE0 := E2_1 - E2_0", "drift := after-before\nquotient := abs(drift/loss)")
+            .replace('"energy_ratio_R", abs(dE0/dE1)', '"Relative energy non-conservation:", quotient')
+        )
+        reused_payload = vb.build_valid_bridge_payload(reused_mx3, study_name="anisenergy_reused")
+        reused_exp = reused_payload["extracted_expects"][0]
+        self.assertEqual(reused_exp["observable_key"], "energy_ratio_R")
+        self.assertNotIn("comparison_issue", reused_exp)
+
+        # Forged/stale/swapped energy ratio expressions must be rejected with comparison_issue
+        for bad_from, bad_to in (
+            ("E2_1 := E_total.Get()", "E2_1 := E1_1"),
+            ("E1_1 - E1_0", "E1_0 - E1_1"),
+            ("E2_0 := E_total.Get()", "E2_0 := E_anis.Get()"),
+            ("dE0/dE1", "dE1/dE0"),
+            ("dE0/dE1", "dE0/dE0"),
+            ("m = uniform(1, 0, 0.1)\nalpha = 0", "alpha = 0"),
+            ("Run(1e-9)\nE1_1", "Run(1e-9)\nRun(1e-9)\nE1_1"),
+        ):
+            forged = anis_mx3.replace(bad_from, bad_to)
+            self.assertNotEqual(forged, anis_mx3)
+            forged_exp = vb.build_valid_bridge_payload(forged)["extracted_expects"][0]
+            self.assertIn(
+                "comparison_issue",
+                forged_exp,
+                f"Expected comparison_issue for mutation {bad_from!r} -> {bad_to!r}, got {forged_exp}",
+            )
+
+    def test_unpainted_setregion_entries_do_not_skew_heterogeneous_ms_or_lengths(self) -> None:
+        vb = _import_valid_bridge()
+        mx3 = """
+        SetGridsize(16, 16, 1)
+        SetCellsize(4e-9, 4e-9, 4e-9)
+        Msat = 800e3
+        Aex = 13e-12
+        for i := 1; i <= 6; i++ {
+            Msat.SetRegion(i, 400e3 + i * 50e3)
+            Aex.SetRegion(i, 2e-12)
+            Ku1.SetRegion(i, 2e6)
+        }
+        m = Uniform(1, 0, 0)
+        Run(1e-11)
+        Expect("mx", m.Comp(0).Average(), 1.0, 1e-3)
+        """
+        payload = vb.build_valid_bridge_payload(mx3, study_name="unpainted_regions")
+        self.assertIs(payload["heterogeneous_ms"], False)
+        self.assertEqual(payload["extracted_expects"][0]["observable_key"], "mx_final")
+        self.assertIsNone(payload["characteristic_lengths_nm"]["delta_w_nm"])
+        l_ex_nm = payload["characteristic_lengths_nm"]["l_ex_nm"]
+        self.assertIsNotNone(l_ex_nm)
+        assert l_ex_nm is not None
+        # For Ms=800e3, Aex=13e-12: l_ex ~= 5.6858 nm (whereas unpainted Aex=2e-12 would yield < 3.5 nm)
+        self.assertGreater(l_ex_nm, 5.5)
+        self.assertLess(l_ex_nm, 5.9)
+
 
 if __name__ == "__main__":
     unittest.main()

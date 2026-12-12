@@ -135,6 +135,13 @@ def _resolve_scalar_state_value(raw: Any, state: Mx3ModelState, snap: dict[str, 
 
 
 @dataclass(frozen=True)
+class _SampleMetadata:
+    stage_count: int
+    m_dirty_since_stage: bool
+    seq: int
+
+
+@dataclass(frozen=True)
 class _CapturedExpectRecord:
     line: int
     callee_key: str
@@ -160,10 +167,43 @@ class _BridgeInterpreter(_Interpreter):
             max_statements=5_000_000,
         )
         self.captured_expects: list[_CapturedExpectRecord] = []
-        self._sampled_stage_by_id: dict[int, int] = {}
+        self._sampled_by_id: dict[int, _SampleMetadata] = {}
+        self._binary_op_by_id: dict[int, str] = {}
+        self._pinned_sampled_values: list[Any] = []
+        self._next_sample_seq: int = 0
 
     def _solver_stage_count(self) -> int:
         return sum(1 for st in self.state.stages if st.kind in _SOLVER_STAGE_KINDS)
+
+    def _record_sample(self, obj: Any, meta: _SampleMetadata) -> None:
+        self._pinned_sampled_values.append(obj)
+        self._sampled_by_id[id(obj)] = meta
+
+    def _alloc_sample_meta(self) -> _SampleMetadata:
+        self._next_sample_seq += 1
+        return _SampleMetadata(
+            stage_count=self._solver_stage_count(),
+            m_dirty_since_stage=bool(self.state.m_dirty_since_stage),
+            seq=self._next_sample_seq,
+        )
+
+    def _min_sampled_stage(self, val: Any, default_stage: int) -> int:
+        stages: list[int] = []
+
+        def _walk(node: Any) -> None:
+            meta = self._sampled_by_id.get(id(node))
+            if meta is not None:
+                stages.append(meta.stage_count)
+                return
+            if isinstance(node, SymbolicRuntimeValue):
+                for child in node.children:
+                    _walk(child)
+            elif isinstance(node, Mx3Vector):
+                for comp in (node.x, node.y, node.z):
+                    _walk(comp)
+
+        _walk(val)
+        return min(stages) if stages else default_stage
 
     def _is_dmi_active_now(self) -> bool:
         dind = _resolve_scalar_state_value(
@@ -181,16 +221,38 @@ class _BridgeInterpreter(_Interpreter):
                 return True
         return any(c.kind in {"scale_dind", "inter_dind"} and c.value != 0.0 for c in self.state.couplings)
 
+    def _eval_binary(self, expr: BinaryOp, *, deferred: bool) -> Any:
+        res = super()._eval_binary(expr, deferred=deferred)
+        if isinstance(res, SymbolicRuntimeValue):
+            self._pinned_sampled_values.append(res)
+            self._binary_op_by_id[id(res)] = expr.op
+        return res
+
     def _eval_method_call(self, expr: MethodCallExpr, *, deferred: bool) -> Any:
         res = super()._eval_method_call(expr, deferred=deferred)
         mkey = expr.method.lower()
         if mkey in {"average", "get"} and res is not None:
-            stage_now = self._solver_stage_count()
-            self._sampled_stage_by_id[id(res)] = stage_now
+            if mkey == "get" and isinstance(res, SymbolicRuntimeValue):
+                if id(res) in self._sampled_by_id:
+                    return res
+                base_name = res.name[:-6] if res.name.lower().endswith(".get()") else res.name
+                res = SymbolicRuntimeValue(
+                    name=f"{base_name}.Get()",
+                    ncomp=res.ncomp,
+                    unit=res.unit,
+                    kind="scalar" if res.ncomp == 1 else "vector",
+                    children=(res,),
+                    region_id=res.region_id,
+                    comp_idx=res.comp_idx,
+                    mesh_provider=res.mesh_provider,
+                )
+            meta = self._alloc_sample_meta()
+            if id(res) not in self._sampled_by_id:
+                self._record_sample(res, meta)
             if isinstance(res, Mx3Vector):
                 for comp in (res.x, res.y, res.z):
-                    if isinstance(comp, SymbolicRuntimeValue):
-                        self._sampled_stage_by_id[id(comp)] = stage_now
+                    if isinstance(comp, SymbolicRuntimeValue) and id(comp) not in self._sampled_by_id:
+                        self._record_sample(comp, meta)
         return res
 
     def eval_expr(self, expr: Expr, *, deferred: bool = False) -> Any:
@@ -200,9 +262,9 @@ class _BridgeInterpreter(_Interpreter):
             idx = safe_int(idx_val)
             if isinstance(target, (Mx3Vector, SymbolicRuntimeValue)):
                 res = target[idx]
-                parent_stage = self._sampled_stage_by_id.get(id(target))
-                if parent_stage is not None and isinstance(res, SymbolicRuntimeValue):
-                    self._sampled_stage_by_id[id(res)] = parent_stage
+                parent_meta = self._sampled_by_id.get(id(target))
+                if parent_meta is not None and isinstance(res, SymbolicRuntimeValue) and id(res) not in self._sampled_by_id:
+                    self._record_sample(res, parent_meta)
                 return res
         return super().eval_expr(expr, deferred=deferred)
 
@@ -214,7 +276,7 @@ class _BridgeInterpreter(_Interpreter):
             self.state.harness.append(f"L{expr.line}: {expr.callee}(...)")
             stage_now = self._solver_stage_count()
             actual_val = args[1]
-            sampled_stage = self._sampled_stage_by_id.get(id(actual_val), stage_now)
+            sampled_stage = self._min_sampled_stage(actual_val, stage_now)
             self.captured_expects.append(
                 _CapturedExpectRecord(
                     line=expr.line,
@@ -239,11 +301,75 @@ class _BridgeInterpreter(_Interpreter):
         return super()._eval_call(expr, deferred=deferred)
 
 
-def _is_energy_ratio_symbolic(val: Any) -> bool:
+def _extract_binary_op(node: SymbolicRuntimeValue, binary_op_by_id: dict[int, str]) -> str | None:
+    if node.kind != "expr" or len(node.children) != 2:
+        return None
+    recorded = binary_op_by_id.get(id(node))
+    if recorded is not None:
+        return recorded
+    left = node.children[0]
+    if isinstance(left, SymbolicRuntimeValue):
+        for left_prefix in (f"({left.name} ", f"({left!r} "):
+            if node.name.startswith(left_prefix):
+                rest = node.name[len(left_prefix) :]
+                op_tok = rest.split(" ", 1)[0]
+                if op_tok in {"+", "-", "*", "/"}:
+                    return op_tok
+    return None
+
+
+def _is_etotal_get_snapshot(
+    node: Any,
+    sampled_by_id: dict[int, _SampleMetadata],
+) -> _SampleMetadata | None:
+    if not isinstance(node, SymbolicRuntimeValue):
+        return None
+    if node.name.replace(" ", "").lower() != "e_total.get()":
+        return None
+    return sampled_by_id.get(id(node))
+
+
+def _is_valid_two_stage_energy_ratio(
+    val: Any,
+    *,
+    total_solver_stages: int,
+    sampled_by_id: dict[int, _SampleMetadata],
+    binary_op_by_id: dict[int, str],
+) -> bool:
+    if total_solver_stages != 2:
+        return False
     if not isinstance(val, SymbolicRuntimeValue):
         return False
-    compact = val.name.replace(" ", "").lower()
-    return "abs(" in compact and "(e_total-e_total)/(e_total-e_total)" in compact
+    if val.kind != "expr" or val.name.lower() not in {"abs(...)", "fabs(...)"} or len(val.children) != 1:
+        return False
+    quotient = val.children[0]
+    if not isinstance(quotient, SymbolicRuntimeValue):
+        return False
+    if _extract_binary_op(quotient, binary_op_by_id) != "/":
+        return False
+    num, den = quotient.children
+    if not isinstance(num, SymbolicRuntimeValue) or not isinstance(den, SymbolicRuntimeValue):
+        return False
+    if _extract_binary_op(num, binary_op_by_id) != "-" or _extract_binary_op(den, binary_op_by_id) != "-":
+        return False
+    e2_1, e2_0 = num.children
+    e1_1, e1_0 = den.children
+    m1_0 = _is_etotal_get_snapshot(e1_0, sampled_by_id)
+    m1_1 = _is_etotal_get_snapshot(e1_1, sampled_by_id)
+    m2_0 = _is_etotal_get_snapshot(e2_0, sampled_by_id)
+    m2_1 = _is_etotal_get_snapshot(e2_1, sampled_by_id)
+    if m1_0 is None or m1_1 is None or m2_0 is None or m2_1 is None:
+        return False
+    return (
+        m1_0.stage_count == 0
+        and m1_1.stage_count == 1
+        and not m1_1.m_dirty_since_stage
+        and m2_0.stage_count == 1
+        and m2_0.m_dirty_since_stage
+        and m2_0.seq > m1_1.seq
+        and m2_1.stage_count == 2
+        and not m2_1.m_dirty_since_stage
+    )
 
 
 def _infer_observable_mapping(
@@ -254,6 +380,7 @@ def _infer_observable_mapping(
     *,
     heterogeneous_ms: bool,
     dmi_active: bool,
+    is_valid_energy_ratio: bool = False,
 ) -> dict[str, Any]:
     sym_name = actual_val.name if isinstance(actual_val, SymbolicRuntimeValue) else ""
     candidates = [
@@ -308,7 +435,7 @@ def _infer_observable_mapping(
                 }
                 return {"observable_key": energy_map[ekind], "unit": "J"}
 
-        if _is_energy_ratio_symbolic(actual_val):
+        if is_valid_energy_ratio:
             return {"observable_key": "energy_ratio_R", "unit": "1"}
 
     primary = candidates[0] if candidates else ""
@@ -326,7 +453,7 @@ def _infer_observable_mapping(
 
 
 def _collect_region_material_tuples(state: Mx3ModelState) -> list[tuple[float, float, float]]:
-    """Return (Ms [A/m], Aex [J/m], Ku1 [J/m^3]) across base body and defined regions."""
+    """Return (Ms [A/m], Aex [J/m], Ku1 [J/m^3]) across base body and painted regions."""
     solver_stages = [st for st in state.stages if st.kind in _SOLVER_STAGE_KINDS]
     first_snap = solver_stages[0].params_snapshot if solver_stages else state.globals_map
 
@@ -358,6 +485,9 @@ def _collect_region_material_tuples(state: Mx3ModelState) -> list[tuple[float, f
     for rid in sorted(merged_regions):
         if rid == 0:
             continue
+        rdef = state.regions.get(rid)
+        if rdef is None or (not rdef.has_geometry and not rdef.cells):
+            continue
         rp = merged_regions[rid]
         ms_r = _resolve_scalar_state_value(rp["msat"], state, first_snap) if "msat" in rp else base_ms
         aex_r = _resolve_scalar_state_value(rp["aex"], state, first_snap) if "aex" in rp else base_aex
@@ -372,13 +502,17 @@ def _build_extracted_expects(
     *,
     total_solver_stages: int,
     heterogeneous_ms: bool,
+    sampled_by_id: dict[int, _SampleMetadata],
+    binary_op_by_id: dict[int, str],
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
 
-    def _stage_issue(rec: _CapturedExpectRecord) -> str | None:
+    def _stage_issue(rec: _CapturedExpectRecord, *, is_valid_energy_ratio: bool = False) -> str | None:
         if total_solver_stages == 0:
             return "Źródło nie wykonuje etapu odpowiadającego końcowemu wynikowi Fullmaga."
-        if rec.sampled_solver_stage_count < total_solver_stages or rec.solver_stage_count_at_call < total_solver_stages:
+        if rec.solver_stage_count_at_call < total_solver_stages:
+            return "Odczyt pochodzi sprzed ostatniego etapu i wymaga wyniku z tamtego etapu."
+        if not is_valid_energy_ratio and rec.sampled_solver_stage_count < total_solver_stages:
             return "Odczyt pochodzi sprzed ostatniego etapu i wymaga wyniku z tamtego etapu."
         if rec.m_dirty_since_stage:
             return "Odczyt następuje po zmianie stanu, której nie obejmuje ostatni wynik Fullmaga."
@@ -386,9 +520,9 @@ def _build_extracted_expects(
 
     for rec in records:
         tol = _as_finite_float(rec.tol_val)
-        timing_issue = _stage_issue(rec)
 
         if rec.callee_key == "expectv":
+            timing_issue = _stage_issue(rec)
             vec_tuple: tuple[float | None, float | None, float | None] = (None, None, None)
             if isinstance(rec.expected_val, Mx3Vector):
                 vec_tuple = (
@@ -427,6 +561,13 @@ def _build_extracted_expects(
                     item["comparison_issue"] = issue
                 out.append(item)
         else:
+            is_valid_ratio = _is_valid_two_stage_energy_ratio(
+                rec.actual_val,
+                total_solver_stages=total_solver_stages,
+                sampled_by_id=sampled_by_id,
+                binary_op_by_id=binary_op_by_id,
+            )
+            timing_issue = _stage_issue(rec, is_valid_energy_ratio=is_valid_ratio)
             expected_scalar = _as_finite_float(rec.expected_val)
             mapped = _infer_observable_mapping(
                 rec.label,
@@ -435,6 +576,7 @@ def _build_extracted_expects(
                 None,
                 heterogeneous_ms=heterogeneous_ms,
                 dmi_active=rec.dmi_active,
+                is_valid_energy_ratio=is_valid_ratio,
             )
             item = {
                 "line": rec.line,
@@ -611,14 +753,19 @@ def build_valid_bridge_payload(
         interp.captured_expects,
         total_solver_stages=solver_stages_count,
         heterogeneous_ms=heterogeneous_ms,
+        sampled_by_id=interp._sampled_by_id,
+        binary_op_by_id=interp._binary_op_by_id,
     )
 
+    painted_region_count = sum(
+        1 for rid, rdef in state.regions.items() if rid == 0 or rdef.has_geometry or bool(rdef.cells)
+    )
     geometry_summary: dict[str, Any] = {
         "grid_size": list(state.grid_size) if state.grid_size is not None else None,
         "cell_size_m": list(state.cell_size) if state.cell_size is not None else None,
         "pbc_repetitions": list(state.pbc),
         "shape_kind": state.geom_shape.kind if state.geom_shape is not None else "Box",
-        "region_count": len(state.regions),
+        "region_count": painted_region_count,
         "stages_detected": int(result.coverage_summary.get("stages_count", solver_stages_count)),
         "ast_valid": result.ast_valid,
         "runnable": result.runnable,

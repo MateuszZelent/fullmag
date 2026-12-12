@@ -939,7 +939,7 @@ export async function executeFastRpcJob(job, ctx) {
         new Promise((resolve) => {
           const child = execFile(
             "python3",
-            ["-B", "-m", moduleName, "--study-name", studyName],
+            ["-B", "-m", moduleName, `--study-name=${studyName}`],
             {
               cwd: ctx.repoDir,
               env: {
