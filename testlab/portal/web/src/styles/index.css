@@ -20,3 +20,4 @@
 @import "./testlab.css" layer(tl-overrides);
 @import "./queue.css" layer(tl-overrides);
 @import "./definition.css" layer(tl-overrides);
+@import "./wizard.css" layer(tl-overrides);

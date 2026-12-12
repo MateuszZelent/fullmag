@@ -870,7 +870,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       delete fullFiles[version.entrypoint];
       const builtAssertions = assertionsDirty ? buildAssertionsFromEditable(assertionRows) : version.manifest.assertions;
 
-      const payload: ScenarioDraftInput = {
+      const payload: Omit<ScenarioDraftInput, "scenario_id"> = {
         title: version.manifest.title,
         goal: version.goal,
         mode: version.mode,
