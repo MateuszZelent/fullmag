@@ -15,6 +15,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
 import {
+  hasEnergyRatioAssertion,
   isSafeRelativePath,
   type BuildIdentitySnapshot,
   type ExecutionLane,
@@ -35,6 +36,7 @@ import {
   type GpuProbeFn,
 } from "@testlab/worker-common";
 
+import { bindGroupCancellation, drainNativeGroup } from "./process-group.js";
 import { Mumax3OracleAdapter, type Mumax3OracleAdapterOptions } from "./mumax3-oracle.js";
 
 const __solverDirname = path.dirname(fileURLToPath(import.meta.url));
@@ -160,19 +162,6 @@ function readNativeBuildIdentity(value: unknown): BuildIdentitySnapshot | null {
   };
 }
 
-function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
-  if (!pid) return;
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      // Already exited.
-    }
-  }
-}
-
 export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
   readonly adapterId = "process-python-solver-adapter";
   readonly supportsCancel = true;
@@ -188,6 +177,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     this.samplePeriodMs = options.samplePeriodMs ?? 200;
     this.gpuProbe = options.gpuProbe;
     this.mumax3Adapter = new Mumax3OracleAdapter({
+      pythonBin: this.pythonBin,
       samplePeriodMs: this.samplePeriodMs,
       gpuProbe: options.gpuProbe,
       ...(options.mumax3 ?? {}),
@@ -603,6 +593,12 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         (assignment.requested_lane === "fdm_cpu" ||
           assignment.requested_lane === "fem_cpu" ||
           assignment.requested_profile.toLowerCase().includes("cpu")));
+    // Native FEM and CUDA enqueue component-major Zarr chunks. The runner must
+    // finalize that index, whereas CPU-only FDM builds support JSON snapshots.
+    const nativeFieldWriter = reqSpec?.discretization === "fem" ||
+      assignment.requested_lane === "fem_cpu" || assignment.requested_lane === "fem_gpu" ||
+      reqSpec?.device === "gpu" || assignment.requested_lane === "fdm_gpu" ||
+      (!isExplicitCpuRun && realGpuUuid !== null);
     const existingPyPath = process.env.PYTHONPATH?.trim() || "";
     const effectivePythonPath = existsSync(HARNESS_PYTHON_DIR)
       ? existingPyPath
@@ -615,6 +611,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       HOME: ctx.workDir,
       TMPDIR: ctx.workDir,
       PYTHONUNBUFFERED: "1",
+      FULLMAG_ARTIFACT_FIELD_STORAGE: nativeFieldWriter ? "zarr" : "json",
       ...(effectivePythonPath ? { PYTHONPATH: effectivePythonPath } : {}),
       // Pin Fullmag runtime strictly to the assigned GPU UUID (or hide GPUs for explicit CPU runs).
       ...(realGpuUuid && !isExplicitCpuRun
@@ -632,6 +629,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       TESTLAB_PACKAGE_DIR: ctx.packageDir,
       TESTLAB_FIXTURES_DIR: path.join(ctx.packageDir, "fixtures"),
       TESTLAB_SCENARIO_ID: assignment.scenario_id,
+      ...(hasEnergyRatioAssertion(assignment.manifest.assertions) ? { FULLMAGVALID_ENERGY_RATIO: "1" } : {}),
       TESTLAB_VERSION_ID: assignment.version_id,
       TESTLAB_ATTEMPT_ID: assignment.attempt_id,
       TESTLAB_TARGET_EXECUTION_ID: targetExecutionId,
@@ -677,6 +675,9 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     );
 
     let exitCode: number | null = null;
+    let processGroup: number | undefined;
+    let launchFailed = false;
+    let targetConfirmedStopped = false;
     try {
       exitCode = await new Promise<number | null>((resolve, reject) => {
         const child = spawn(this.pythonBin, [wrapperPath, scriptPath, rusagePath], {
@@ -686,9 +687,8 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
           stdio: ["ignore", "pipe", "pipe"],
         });
 
-        if (child.pid) {
-          telemetry.start(child.pid);
-        }
+        processGroup = child.pid;
+        if (child.pid) telemetry.start(child.pid);
 
         child.stdout?.on("data", (chunk: Buffer) => {
           stdoutChunks.push(chunk);
@@ -709,30 +709,25 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
           }
         });
 
-        const onAbort = () => {
-          killProcessGroup(child.pid, "SIGTERM");
-          const forceKill = setTimeout(() => {
-            killProcessGroup(child.pid, "SIGKILL");
-          }, 2500);
-          forceKill.unref();
-        };
-
-        if (ctx.signal.aborted) {
-          onAbort();
-        } else {
-          ctx.signal.addEventListener("abort", onAbort, { once: true });
-        }
-
+        bindGroupCancellation(child, ctx.signal);
         child.on("error", (err) => {
-          ctx.signal.removeEventListener("abort", onAbort);
-          reject(err);
+          if (child.pid) {
+            reject(err);
+            return;
+          }
+          launchFailed = true;
+          stderrChunks.push(Buffer.from(err.message));
+          ctx.appendLog("execution", err.message, "stderr");
+          resolve(null);
         });
-
-        child.on("close", (code) => {
-          ctx.signal.removeEventListener("abort", onAbort);
-          resolve(code);
-        });
+        child.on("close", resolve);
       });
+      targetConfirmedStopped = launchFailed || await drainNativeGroup(
+        processGroup, exitCode === 0 && !ctx.isCancelled() && !ctx.isTimedOut(),
+      );
+      if (!targetConfirmedStopped) {
+        ctx.appendLog("execution", `Nie potwierdzono zatrzymania grupy procesów zadania ${targetExecutionId}.`, "stderr");
+      }
     } finally {
       await cleanupFullmagIfAllocated();
     }
@@ -925,13 +920,15 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       await ctx.uploadFile(rel, path.join(ctx.outputDir, rel), undefined, "worker");
     }
 
+    const ok = exitCode === 0 && targetConfirmedStopped && !ctx.isCancelled() && !ctx.isTimedOut();
     await ctx.emitEvent({
-      level: exitCode === 0 ? "info" : "error",
+      level: ok ? "info" : "error",
       event_type: "solver.finished",
       message: `Zakończono scenario.py (exit=${String(exitCode)}, czas=${solverDurationMs} ms, plików=${outputFiles.length}).`,
       payload: {
         target_execution_id: targetExecutionId,
         exit_code: exitCode,
+        target_confirmed_stopped: targetConfirmedStopped,
         solver_duration_ms: solverDurationMs,
         output_files: outputFiles,
         telemetry_complete: collectedTelemetry.summary.telemetry_complete,
@@ -939,7 +936,11 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       },
     });
 
-    const ok = exitCode === 0;
+    const failure = !targetConfirmedStopped
+      ? `Nie potwierdzono zatrzymania grupy procesów zadania ${targetExecutionId}.`
+      : launchFailed
+        ? "Nie udało się uruchomić interpretera Pythona."
+        : `Skrypt ${scriptRelPath} zakończył się błędem (kod wyjścia ${String(exitCode)}).`;
     await ctx.updateStage(
       "execution",
       ctx.isCancelled() ? "cancelled" : ok ? "completed" : "failed",
@@ -948,7 +949,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
           ? "Anulowano przez operatora"
           : ok
             ? `Wykonano scenario.py w ${solverDurationMs} ms (${outputFiles.length} artefaktów)`
-            : `Skrypt scenario.py zakończył się błędem (exit=${String(exitCode)})`,
+            : failure,
       },
     );
 
@@ -959,6 +960,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         verifyArtifacts: true,
         solverCompleted: false,
         solverExitCode: exitCode,
+        targetConfirmedStopped,
         resolvedProfile: assignment.requested_profile,
         targetSoftwareVersion: provisionedSoftwareLabel ?? this.cachedSoftwareVersion ?? undefined,
         targetExecutionId,
@@ -975,7 +977,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         verifyArtifacts: true,
         solverCompleted: false,
         solverExitCode: exitCode,
-        targetConfirmedStopped: true,
+        targetConfirmedStopped,
         resolvedProfile: assignment.requested_profile,
         targetSoftwareVersion: provisionedSoftwareLabel ?? this.cachedSoftwareVersion ?? undefined,
         targetExecutionId,
@@ -1008,7 +1010,8 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       verifyArtifacts: true,
       solverCompleted: ok,
       solverExitCode: exitCode,
-      targetConfirmedStopped: true,
+      targetConfirmedStopped,
+      verdict: launchFailed || !targetConfirmedStopped ? "infra_error" : undefined,
       resolvedProfile: assignment.requested_profile,
       targetSoftwareVersion,
       // The provisioned checkout and the binary that produced the simulation are independent witnesses.
@@ -1028,7 +1031,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       telemetry: collectedTelemetry.summary,
       message: ok
         ? `Wykonano ${scriptRelPath} (${effectiveTargetExecutionId ?? "brak-run-id"}) w ${solverDurationMs} ms; werdykt poświadczony przez portal.`
-        : `Skrypt ${scriptRelPath} zakończył się błędem (kod wyjścia ${String(exitCode)}).`,
+        : failure,
     };
   }
 }

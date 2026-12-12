@@ -70,8 +70,8 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
           fidelity_status: string;
         };
       };
-      assert.equal(trBody.translation.fidelity_status, "warning");
-      assert.equal(trBody.translation.diagnostics.length, 2);
+      assert.equal(trBody.translation.fidelity_status, "verified");
+      assert.deepEqual(trBody.translation.diagnostics, []);
       assert.match(trBody.translation.study_py, /FIDELITY FIX/);
       assert.ok(trBody.translation.fem_study_py, "expected fem_study_py from /api/studies/translate-mx3");
       assert.match(trBody.translation.fem_study_py!, /study\.engine\("fem"\)/);
@@ -227,6 +227,14 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
 
       const listCampRes = await fetch(`${baseUrl}/api/studies/${scenario.scenario_id}/campaigns`);
       assert.equal(listCampRes.status, 200);
+      for (const [version, expected] of [[scenario.latest_version_id, [campaign.campaign_id]], ["absent", []]] as const) {
+        const filtered = await fetch(
+          `${baseUrl}/api/studies/${scenario.scenario_id}/campaigns?limit=1&version_id=${encodeURIComponent(version)}`,
+        );
+        assert.equal(filtered.status, 200);
+        const body = await filtered.json() as { campaigns: { campaign_id: string }[] };
+        assert.deepEqual(body.campaigns.map(c => c.campaign_id), expected);
+      }
 
       const cmpRes = await fetch(
         `${baseUrl}/api/studies/${scenario.scenario_id}/results/compare?campaign_id=${campaign.campaign_id}`,
@@ -355,20 +363,17 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       assert.equal(anisBody.scenario.source_kind, "mx3");
       assert.equal(anisBody.scenario.study_family, "anisotropy_energy");
       const anisVariants = anisBody.scenario.latest_version.default_variants ?? [];
-      assert.equal(anisVariants.length, 4);
+      assert.equal(anisVariants.length, 5);
       assert.ok(anisVariants.some((v) => v.variant_id === "fdm-cpu-fp64" && v.spec.device === "cpu" && v.spec.precision === "double"));
       assert.ok(anisVariants.some((v) => v.variant_id === "fdm-gpu-fp64" && v.spec.device === "gpu" && v.spec.precision === "double"));
       assert.ok(anisVariants.some((v) => v.variant_id === "fdm-gpu-fp32" && v.spec.device === "gpu" && v.spec.precision === "single"));
-      assert.ok(
-        anisVariants.some(
-          (v) =>
-            v.variant_id === "fem-gpu-fp64-robin" &&
-            v.spec.discretization === "fem" &&
-            v.spec.device === "gpu" &&
-            v.spec.fem_demag === "poisson_robin" &&
-            v.spec.fem_airbox?.boundary === "poisson_robin",
-        ),
-      );
+      for (const device of ["cpu", "gpu"]) {
+        const variant = anisVariants.find((v) => v.variant_id === `fem-${device}-fp64`);
+        assert.equal(variant?.spec.discretization, "fem");
+        assert.equal(variant?.spec.device, device);
+        assert.equal(variant?.spec.precision, "double");
+        assert.ok(!variant?.spec.fem_demag && !variant?.spec.fem_airbox);
+      }
 
       const anisFilesRes = await fetch(
         `${baseUrl}/api/versions/${encodeURIComponent(anisBody.scenario.latest_version_id)}/files`,
@@ -384,8 +389,9 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       );
       assert.equal(anisMx3Res.status, 200);
       const anisMx3Body = (await anisMx3Res.json()) as { file: { content: string } };
-      assert.match(anisMx3Body.file.content, /SetGridsize\(32,\s*32,\s*1\)/);
-      assert.match(anisMx3Body.file.content, /expect\("energy_ratio_R",\s*dE0\/dE1,\s*0,\s*1e-6\)/);
+      assert.match(anisMx3Body.file.content, /SetGridsize\(32,\s*10,\s*2\)/i);
+      assert.match(anisMx3Body.file.content, /SetCellsize\(1e-9,\s*2e-9,\s*3e-9\)/i);
+      assert.match(anisMx3Body.file.content, /expect\("energy_ratio_R",\s*abs\(dE0\/dE1\),\s*0,\s*1e-6\)/);
 
       const anisPyRes = await fetch(
         `${baseUrl}/api/versions/${encodeURIComponent(anisBody.scenario.latest_version_id)}/files/scenario.py`,
@@ -418,7 +424,32 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       assert.equal(regBody.scenario.status, "active");
       assert.equal(regBody.scenario.source_kind, "fullmag_python");
       assert.equal(regBody.scenario.study_family, "exchange_convergence");
-      assert.equal(regBody.scenario.latest_version.default_variants?.length, 4);
+      assert.deepEqual(regBody.scenario.latest_version.default_variants, anisVariants);
+      for (const study of [anisBody.scenario, regBody.scenario]) {
+        const submission = await fetch(`${baseUrl}/api/studies/${study.scenario_id}/campaigns`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            version_id: study.latest_version_id, target_commit: "d".repeat(40),
+            variants: study.latest_version.default_variants,
+          }),
+        });
+        assert.equal(submission.status, 201, submission.ok ? undefined : await submission.text());
+        const { campaign } = await submission.json() as { campaign: { run_ids: string[] } };
+        assert.equal(campaign.run_ids.length, 5);
+        const queued = campaign.run_ids.map(id => store.getRun(id)!.requested_solver_spec!);
+        const fem = queued.filter(spec => spec.discretization === "fem");
+        assert.deepEqual(new Set(fem.map(spec => spec.device)), new Set(["cpu", "gpu"]));
+        for (const spec of fem) {
+          assert.equal(spec.fem_demag, null);
+          assert.equal(spec.fem_airbox, null);
+          assert.equal(spec.precision, "double");
+          const file = store.readVersionPackageFile(study.latest_version_id, spec.script_path!);
+          assert.match(file!.content, /study\.disable_demag\(\)/);
+          assert.doesNotMatch(file!.content, /study\.(?:airbox\.auto|fem_demag_solver)\(/);
+          assert.equal(/study\.universe\(/.test(file!.content), study === regBody.scenario);
+        }
+      }
 
       const regFilesRes = await fetch(
         `${baseUrl}/api/versions/${encodeURIComponent(regBody.scenario.latest_version_id)}/files`,

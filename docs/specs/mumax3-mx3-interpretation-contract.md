@@ -115,6 +115,26 @@ Każda implementacja emitera (`emitter.py`) i ręczna migracja skryptów musi be
 | **15** | **Translacja stożka `Cone(diam, height)`** | Podstawa w `z = 0`, wierzchołek w `z = height` (`engine/shape.go`) | Fullmag `fm.Cone(radius_bottom, radius_top, height)` jest wyśrodkowany w `z ∈ [-height/2, +height/2]` — należy dodać `.translate((0.0, 0.0, height / 2.0))` (a przy `height < 0` zamienić promienie podstawy i wierzchołka). |
 | **16** | **Wzajemne wykluczenie `Dind`/`Dbulk` oraz `Aex == 0`** | `Dind` i `Dbulk` wzajemnie się wykluczają (`engine/exchange.go:64-66`); `Aex = 0` wyłącza wymianę | Emiter weryfikuje wykluczenie `Dind` i `Dbulk` oraz tłumaczy `Aex == 0` na **`study.disable_exchange()`** (ponieważ `body.Aex` wymaga wartości `> 0`). Ponadto brak `stages.add_run_while(...)` (tryb capture zwija `study.run_while`). |
 
+### 2.1 Zmiany magnetyzacji i tłumienia między etapami
+
+Po zakończeniu etapu jawne `m = Uniform(...)` lub `m.Set(Uniform(...))` ustawia
+magnetyzację całego obiektu przed kolejnym etapem fizycznym. Emiter powtarza
+`body.m = fm.texture.uniform(...)` także przy identycznym kierunku. Wtedy
+`magnetization_assignments` w IR kolejnego etapu zawiera reset. Sama zmiana
+`alpha` zachowuje magnetyzację. Dla jednorodnego tłumienia emiter porównuje
+skończoną, nieujemną wartość `alpha` z ostatnio wyemitowaną i zapisuje
+`body.alpha` również przy powrocie do wartości początkowej.
+
+W `external_solvers/3/test/anisenergy.mx3` oba etapy trwają po 1 ns. Pierwszy
+ma `alpha = 1`, a drugi zaczyna od ponownego ustawienia `Uniform(1, 0, 0.1)`
+i ma `alpha = 0`. Sprawdzenie tego protokołu w IR nie weryfikuje zachowania energii.
+
+Reset wymaga niezerowego kierunku o skończonych składowych, bez transformacji,
+nakładek ani tekstur regionalnych. Importer zgłasza w diagnostyce zmiany
+częściowe (`m.SetRegion`, `m.SetInShape`) oraz próbę zapisu `Save(m)`
+lub `SaveAs(m, ...)` między resetem a kolejnym etapem fizycznym.
+Takiego zapisu nie emituje, ponieważ obejmowałby stan sprzed resetu.
+
 ---
 
 ## 3. Wszystkie 27 typów skryptowych i metody eksportowane

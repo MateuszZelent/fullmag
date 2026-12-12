@@ -30,7 +30,7 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
         self.assertIn({"kind": "field", "name": "H_ex", "every_seconds": 1e-12},
                       stage["sampling"]["outputs"])
 
-    def test_tetrahedral_measurement_survives_node_permutation_and_ignores_air(self):
+    def _rod(self):
         s = self.scenario
         length, w = s["L"], s["W"]
         # Unequal longitudinal segments and four nodes at each cross-section.
@@ -49,6 +49,12 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
         parts = [{"role": "magnetic_object", "element_selector": {"kind": "element_marker_set", "markers": [1, 2]}}]
         ms = np.choose(markers, [0, s["MS1"], s["MS2"]])
         aex = np.choose(markers, [0, s["A1"], s["A2"]])
+        return nodes, tets, markers, parts, ms, aex
+
+    def test_tetrahedral_measurement_survives_node_permutation_and_ignores_air(self):
+        s = self.scenario
+        length, w = s["L"], s["W"]
+        nodes, tets, markers, parts, ms, aex = self._rod()
 
         def quadrature(nodes, tets):
             return self.observables["_fem_quadrature"]({
@@ -112,20 +118,60 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.observables["_vectors"](dict(frame, **change), "H_ex", 100, 1e-12, layout, metadata)
 
+    def test_fem_observable_consumes_mesh_from_executed_script(self):
+        s = self.scenario
+        nodes, tets, markers, parts, ms, aex = self._rod()
+        mesh = {
+            "nodes": nodes,
+            "cells": {"types": ["tet4"]*len(tets), "offsets": list(range(0, 4*len(tets)+1, 4)),
+                      "nodes": np.asarray(tets).ravel().tolist()},
+            "element_markers": markers,
+            "periodic_boundary_pairs": [
+                {"axis_hint": a, "pair_id": a, "tolerance_m": 1e-14, "translation": shift}
+                for a, shift in (("y", [0., s["W"], 0.]), ("z", [0., 0., s["W"]]))
+            ],
+            "periodic_node_pairs": [
+                {"pair_id": axis, "node_a": i+j, "node_b": i+j+delta}
+                for i in range(0, 16, 4)
+                for axis, delta, starts in (("y", 1, (0, 2)), ("z", 2, (0, 1))) for j in starts
+            ],
+        }
+        # Rust serializes the Python tolerance_m alias as tolerance, in metres.
+        boundaries = [dict(pair) for pair in mesh["periodic_boundary_pairs"]]
+        for pair in boundaries:
+            pair["tolerance"] = pair.pop("tolerance_m")
+        layout = {"backend": "fem", "topology_fingerprint": "rod", "n_nodes": len(nodes)}
+        plan = dict(mesh=dict(mesh, periodic_boundary_pairs=boundaries), mesh_parts=parts,
+                    ms_element_field=ms.tolist(), a_element_field=aex.tolist())
+        x = np.asarray(nodes)[:, 0] + s["L"]/2
+        self._check_measurement(dict(s, authored_mesh=mesh), layout, plan, x)
+
     def test_fdm_observable_evaluates_measured_exchange_field(self):
         s = self.scenario
         n = s["NX"]
         layout = {"backend": "fdm", "origin_m": [-s["L"]/2, -s["W"]/2, -s["W"]/2],
                   "cell_size": [s["DX"], s["W"], s["W"]], "grid_cells": [n, 1, 1], "active_cell_count": n}
-        provenance = {"problem_name": "regional_exchange_spatial_convergence", "execution_engine": "cpu_reference",
-                      "source_hash": "accepted-script", "build_identity": {"commit": "abc"}}
         material = {"damping": s["ALPHA"], "ms_field": [s["MS1"]]*(n//2)+[s["MS2"]]*(n//2),
                     "a_field": [s["A1"]]*(n//2)+[s["A2"]]*(n//2)}
-        plan = {"kind": "fdm", "relaxation": {"algorithm": "llg_overdamped"}, "integrator": "rk4",
-                "material": material, "gyromagnetic_ratio": s["GAMMA"], "enable_exchange": True, "enable_demag": False}
+        plan = {"material": material, "periodicity": {"axes": ["open", "periodic", "periodic"], "demag": "open"},
+                "grid": {"cells": layout["grid_cells"]}, "origin_m": layout["origin_m"], "cell_size": layout["cell_size"]}
+        self._check_measurement(s, layout, plan, (np.arange(n)+0.5)*s["DX"])
+
+    def _check_measurement(self, s, layout, backend_fields, x):
+        n = len(x)
+        fem = layout["backend"] == "fem"
+        provenance = {"problem_name": "regional_exchange_spatial_convergence",
+                      "execution_engine": "fem_cpu_native" if fem else "cpu_reference",
+                      "source_hash": "accepted-script", "build_identity": {"commit": "abc"}}
+        plan = {"kind": layout["backend"], "relaxation": {"algorithm": "llg_overdamped"}, "integrator": "rk4",
+                "material": {"damping": s["ALPHA"]}, "gyromagnetic_ratio": s["GAMMA"],
+                "enable_exchange": True, "enable_demag": False, **backend_fields}
         metadata = {**provenance, "artifact_layout": layout, "execution_plan": {"backend_plan": plan},
-                    "pbc": {"axes": ["open", "periodic", "periodic"]}, "execution_provenance": provenance}
-        x = (np.arange(n)+0.5)*s["DX"]
+                    "pbc": {"axes": ["open", "periodic", "periodic"], "demag": "open"}, "execution_provenance": provenance}
+        m_layout = dict(layout)
+        if fem:
+            metadata["mesh"] = {"topology_fingerprint": layout["topology_fingerprint"]}
+            m_layout["field_semantics"] = {"active_node_mask": [True]*(n-1) + [False]}
         def m_values(t):
             theta = self.observables["exact_amplitude"](t, s)*np.cos(s["K"]*x)
             return np.column_stack((np.cos(theta), np.sin(theta), np.zeros(n))).tolist()
@@ -134,7 +180,7 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
             (root/"metadata.json").write_text(json.dumps(metadata))
             for name, step, t in (("m_initial", 0, 0.), ("m_final", s["STEPS"], s["T_END"])):
                 (root/(name+".json")).write_text(json.dumps({"observable": "m", "unit": "1", "step": step,
-                    "time": t, "layout": layout, "provenance": provenance, "values": m_values(t)}))
+                    "time": t, "layout": m_layout, "provenance": provenance, "values": m_values(t)}))
             directory = root/"fields/H_ex"
             directory.mkdir(parents=True)
             (directory/"step_000100.json").write_text(json.dumps({"observable": "H_ex", "unit": "A/m",
@@ -145,10 +191,107 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
             stage = {"result": SimpleNamespace(output_dir=tmp), "steps": steps}
             data = self.observables["compute_observables"]([stage], s)
             with self.assertRaisesRegex(ValueError, "provenance"):
-                self.observables["compute_observables"]([dict(stage, provenance={"backend": "fem"})], s)
+                self.observables["compute_observables"]([dict(stage, provenance={"backend": "fdm" if fem else "fem"})], s)
+            if fem:
+                authored = s["authored_mesh"]
+                pairs = authored["periodic_node_pairs"]
+                boundaries = authored["periodic_boundary_pairs"]
+                for bad_mesh in (None, {}, dict(authored, element_markers=[99]),
+                                 dict(authored, periodic_node_pairs=pairs[:-1]),
+                                 dict(authored, periodic_node_pairs=[dict(pairs[0], node_a=2), *pairs[1:]]),
+                                 dict(authored, periodic_boundary_pairs=[dict(boundaries[0], tolerance_m=1e-9), boundaries[1]])):
+                    with self.subTest(mesh=bad_mesh), self.assertRaisesRegex(ValueError, "FEM topology"):
+                        self.observables["compute_observables"]([stage], dict(s, authored_mesh=bad_mesh))
+                for name in ("m_initial.json", "m_final.json"):
+                    path = root / name
+                    saved = path.read_text()
+                    frame = json.loads(saved)
+                    frame["layout"]["field_semantics"]["active_node_mask"][0] = False
+                    path.write_text(json.dumps(frame))
+                    with self.subTest(name=name), self.assertRaisesRegex(ValueError, "support"):
+                        self.observables["compute_observables"]([stage], s)
+                    path.write_text(saved)
+            else:
+                for change in ({"periodicity": {"axes": ["open"]*3, "demag": "open"}},
+                               {"active_mask": [False]+[True]*(n-1)}, {"grid": {"cells": [n, 2, 1]}}):
+                    wrong = dict(metadata, execution_plan={"backend_plan": dict(plan, **change)})
+                    (root/"metadata.json").write_text(json.dumps(wrong))
+                    with self.subTest(change=change), self.assertRaisesRegex(ValueError, "FDM"):
+                        self.observables["compute_observables"]([stage], s)
+                (root/"metadata.json").write_text(json.dumps(metadata))
+            self._check_native_field_formats(root, s, stage, n, fem)
+            artifacts = root / "artifacts"
+            artifacts.mkdir()
+            for name in ("metadata.json", "m_initial.json", "m_final.json", "fields"):
+                (root / name).rename(artifacts / name)
+            with self.assertRaises(FileNotFoundError):
+                self.observables["compute_observables"]([stage], s)
+            (root / "fullmag-run.json").write_text(json.dumps({"status": "completed"}))
+            self.assertEqual(self.observables["compute_observables"]([stage], s), data)
+            # Never complete an incomplete flat result with files from another directory.
+            (root / "metadata.json").write_text(json.dumps(metadata))
+            with self.assertRaises(FileNotFoundError):
+                self.observables["compute_observables"]([stage], s)
         self.assertAlmostEqual(data["observables"]["field_relative_l2"], 1.)
         self.assertLess(data["observables"]["amplitude_relative"], 1e-14)
         self.assertLess(data["observables"]["energy_relative"], 1e-14)
+
+    def _check_native_field_formats(self, root, s, stage, n, fem):
+        compute = self.observables["compute_observables"]
+        descriptor = root / "field-storage.v1.json"
+        policy = {"schema_version": "fullmag_field_storage.v1", "authoritative": True}
+        descriptor.write_text(json.dumps(dict(policy, storage="json_snapshot_files")))
+        json_path = root / "fields/H_ex/step_000100.json"
+        saved = json_path.read_text()
+        frame = json.loads(saved)
+        values = np.arange(n*3, dtype="<f8").reshape(n, 3) * 100
+        json_path.write_text(json.dumps(dict(frame, values=values.tolist())))
+        expected = compute([stage], s)
+        json_path.unlink()
+        descriptor.write_text(json.dumps(dict(policy, storage="zarr_v2_uncompressed")))
+        field = root / "fields/H_ex.zarr"
+        field.mkdir()
+        attrs = {key: frame[key] for key in ("layout", "provenance", "observable", "unit", "component_count")}
+        attrs.update(axes=["sample", "component", "cell"], storage_layout="soa_component_major",
+                     component_order=["x", "y", "z"], sample_index_file="samples.csv",
+                     scope="full", location="node" if fem else "sample")
+        meta = {"zarr_format": 2, "shape": [2, 3, n], "chunks": [1, 3, n], "dtype": "<f8",
+                "compressor": None, "order": "C", "filters": None, "dimension_separator": "."}
+        index = ("sample,step,time,solver_dt,chunk_key,dtype,scalar_bytes,cell_count\n"
+                 f"0,0,0,0,0.0.0,<f8,8,{n}\n1,100,1e-12,1e-14,1.0.0,<f8,8,{n}\n")
+        (field/".zattrs").write_text(json.dumps(attrs))
+        (field/".zarray").write_text(json.dumps(meta))
+        (field/"samples.csv").write_text(index)
+        (field/"0.0.0").write_bytes(np.zeros_like(values).tobytes())
+        (field/"1.0.0").write_bytes(values.T.tobytes())
+        with self.subTest(storage="zarr"):
+            self.assertEqual(compute([stage], s), expected)
+        # A stale JSON frame cannot rescue a malformed authoritative Zarr series.
+        json_path.write_text(saved)
+        for name, broken in (
+            (".zattrs", json.dumps(dict(attrs, provenance=dict(attrs["provenance"], source_hash="other"))).encode()),
+            (".zattrs", json.dumps(dict(attrs, component_order=["z", "x", "y"])).encode()),
+            (".zattrs", json.dumps(dict(attrs, step=99)).encode()),
+            (".zarray", json.dumps(dict(meta, shape=[0, 3, n])).encode()),
+            (".zarray", json.dumps(dict(meta, shape=[3, 3, n])).encode()),
+            ("samples.csv", index.replace("1,100,", "1,99,").encode()),
+            ("samples.csv", index.replace("1e-12", "9e-13").encode()),
+            ("samples.csv", index.replace("1.0.0", "0.0.0").encode()),
+            ("1.0.0", values.T.tobytes()[:-1]),
+        ):
+            path = field / name
+            original = path.read_bytes()
+            path.write_bytes(broken)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                compute([stage], s)
+            path.write_bytes(original)
+        descriptor.write_text(json.dumps(dict(policy, storage="json_snapshot_files", authoritative=False)))
+        with self.subTest(storage="unconfirmed"), self.assertRaises(ValueError):
+            compute([stage], s)
+        descriptor.unlink()
+        with self.subTest(storage="ambiguous"), self.assertRaises(ValueError):
+            compute([stage], s)
+        field.rename(root / "retired.zarr")
 
 
 if __name__ == "__main__":

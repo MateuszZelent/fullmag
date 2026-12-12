@@ -861,6 +861,18 @@ class _InterpreterOpsMixin:
                 self.state.m_evolved = True
                 self.state.supported_statements.append(f"L{expr.line}: m.LoadFile({fname!r})")
                 return None
+            if self._has_solver_stage and mkey in {"setregion", "setinshape"}:
+                # The region and shape collections describe the initial state only.
+                symbol = "m.SetRegion" if mkey == "setregion" else "m.SetInShape"
+                self.state.unsupported.append(
+                    UnsupportedItem(
+                        expr.line, f"{symbol}(...)", symbol,
+                        "partial magnetization resets between solver stages are not supported",
+                        "unsupported",
+                    )
+                )
+                self.state.m_evolved = True
+                return None
             if mkey == "setregion" and len(args) == 2:
                 rid = safe_int(args[0])
                 reg = self.state.regions.get(rid)

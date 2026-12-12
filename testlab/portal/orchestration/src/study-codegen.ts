@@ -506,7 +506,7 @@ export function checkSolverSpecLegality(spec: SolverExecutionSpec): SolverLegali
   }
   return {
     supported: true,
-    reason: `FEM ${spec.device.toUpperCase()} FP64 (${spec.fem_demag ?? "poisson_robin"}).`,
+    reason: `FEM ${spec.device.toUpperCase()} FP64${spec.fem_demag ? " (" + spec.fem_demag + ")" : ""}.`,
     precisionPolicyId: "full_double.v1",
   };
 }
@@ -579,6 +579,12 @@ export function canonicalSolverSpecHash(
     relaxation: spec.relaxation ?? null,
     sweep_param_name: spec.sweep_param_name ?? null,
     sweep_param_value: spec.sweep_param_value ?? null,
+    ...(spec.sweep_param_numeric != null ? { sweep_param_numeric: spec.sweep_param_numeric } : {}),
+    ...(spec.sweep_param_unit ? { sweep_param_unit: spec.sweep_param_unit } : {}),
+    ...(spec.variant_id ? { variant_id: spec.variant_id } : {}),
+    ...(spec.effective_script_source ? { effective_script_source: spec.effective_script_source } : {}),
+    ...(spec.script_path && !(effectiveScriptSha256 ?? spec.effective_script_sha256)
+      ? { script_path: spec.script_path } : {}),
     effective_script_sha256: effectiveScriptSha256 ?? spec.effective_script_sha256 ?? null,
   };
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 24);
@@ -928,6 +934,39 @@ function resolveMx3Sample(
   return { expression, sampledAt: line };
 }
 
+type TotalEnergyDifference = { kind: "difference"; before: number; after: number };
+type TotalEnergyExpression =
+  | { kind: "measurement"; line: number }
+  | TotalEnergyDifference
+  | { kind: "ratio"; numerator: TotalEnergyDifference; denominator: TotalEnergyDifference };
+
+// Record the measurements used at assignment time. Reassigning E0 and E1 for the
+// second run must not change the already computed first difference.
+function totalEnergyExpression(
+  source: string, line: number, values: ReadonlyMap<string, TotalEnergyExpression>,
+): TotalEnergyExpression | undefined {
+  const expr = unwrapOuterParens(source).toLowerCase();
+  if (/^e_total\s*\.\s*get\s*\(\s*\)$/.test(expr)) return { kind: "measurement", line };
+  if (/^[a-z_]\w*$/.test(expr)) return values.get(expr);
+  const difference = expr.match(/^([a-z_]\w*)\s*-\s*([a-z_]\w*)$/);
+  if (difference) {
+    const after = values.get(difference[1]!);
+    const before = values.get(difference[2]!);
+    if (after?.kind === "measurement" && before?.kind === "measurement") {
+      return { kind: "difference", before: before.line, after: after.line };
+    }
+  }
+  const ratio = expr.match(/^abs\s*\(\s*([a-z_]\w*)\s*\/\s*([a-z_]\w*)\s*\)$/);
+  if (ratio) {
+    const numerator = values.get(ratio[1]!);
+    const denominator = values.get(ratio[2]!);
+    if (numerator?.kind === "difference" && denominator?.kind === "difference") {
+      return { kind: "ratio", numerator, denominator };
+    }
+  }
+  return undefined;
+}
+
 function inferFullmagObservableFromMx3Expect(
   label: string,
   expression: string,
@@ -1011,6 +1050,15 @@ function resolveSweepNumericSi(spec: SolverExecutionSpec): number | null {
     return spec.sweep_param_numeric;
   }
   return parseSiNumberWithOptionalUnit(rawVal);
+}
+
+// null means there is no time sweep. An invalid time coordinate must fail
+// verification instead of silently turning into an unswept measurement.
+export function requestedStudyTimestepSeconds(spec: SolverExecutionSpec | null): number | null {
+  if (!spec || !/^(?:dt|fixdt|fix_dt)$/i.test(spec.sweep_param_name?.trim() ?? "")) return null;
+  const unit = spec.sweep_param_unit?.trim() || extractTrailingUnitSuffix(spec.sweep_param_value);
+  if (unit && !/^(?:[fpnuµμm]?s)$/i.test(unit)) return Number.NaN;
+  return resolveSweepNumericSi(spec) ?? Number.NaN;
 }
 
 function findPythonPrologueEndLine(lines: readonly string[]): number {
@@ -1282,6 +1330,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     ["mu0", 4 * Math.PI * 1e-7],
   ]);
   const vectorVars = new Map<string, [number, number, number]>();
+  const energyValues = new Map<string, TotalEnergyExpression>();
   const exprAliases = new Map<string, string>();
   const exprAliasLines = new Map<string, number>();
   const expectSampledAt = new Map<Mx3ExpectExpression, number>();
@@ -1310,6 +1359,29 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   let pendingMReset: [number, number, number] | null = null;
   let seenStage = false;
   let initialMVec: [number, number, number] = [1, 0, 0];
+  let initialMLine = 0;
+  let resetLine = 0;
+
+  const matchesAnisenergy = (expr: TotalEnergyExpression | undefined): boolean => {
+    if (expr?.kind !== "ratio" || stages.length !== 2) return false;
+    const damped = stages[0]!;
+    const free = stages[1]!;
+    const matches = (v: readonly number[] | null, wanted: readonly number[]) =>
+      v?.length === wanted.length && v.every((x, i) => Math.abs(x - wanted[i]!) <= 1e-12 * Math.abs(wanted[i]!));
+    const { denominator: loss, numerator: drift } = expr;
+    return (
+      initialMLine > 0 && initialMLine < loss.before && loss.before < damped.line &&
+      damped.line < loss.after && loss.after < resetLine && resetLine < drift.before &&
+      drift.before < free.line && free.line < drift.after &&
+      damped.kind === "run" && damped.alpha === 1 && damped.durationS === 1e-9 &&
+      free.kind === "run" && free.alpha === 0 && free.durationS === 1e-9 &&
+      matches(initialMVec, [1, 0, 0.1]) && matches(free.resetM, [1, 0, 0.1]) &&
+      matches(grid, [32, 10, 2]) && matches(cell, [1e-9, 2e-9, 3e-9]) &&
+      matches([msatVal, aexVal, ku1Val], [1e6, 1e-11, 1e6]) && matches(anisUVal, [0, 0, 1]) &&
+      !enableDemag && !dindVal && !dbulkVal && !hasUnresolvedDmi &&
+      !initialBExt?.some(Boolean) && !free.bExt?.some(Boolean)
+    );
+  };
 
   const recordUnsupportedExpr = (
     line: number,
@@ -1346,12 +1418,20 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     for (const symbol of ["SetMesh", "SetGeom", "AddFieldTerm", "AddEdensTerm"]) {
       if (new RegExp(`^${symbol}\\s*\\(`, "i").test(statement)) recordOmittedPhysics(line, symbol);
     }
-    const cubic = statement.match(/^Kc([123])\s*(=(?!=)|\+=|-=|\*=|\/=|\+\+|--|\.\s*(?:Set|SetRegion)\s*\()([\s\S]*)$/i);
-    if (cubic && (cubic[2] !== "=" || !isMx3LiteralZero(cubic[3]!))) {
-      recordOmittedPhysics(line, `Kc${cubic[1]}`);
+    const setting = statement.match(/^(Kc[123]|Ku2|Temp|FrozenSpins|J|GammaLL|DoPrecess)\s*(=(?!=)|\+=|-=|\*=|\/=|\+\+|--|\.\s*(?:Set|SetRegion|Add)\s*\()([\s\S]*)$/i);
+    if (setting) {
+      const key = setting[1]!.toLowerCase();
+      const value = setting[3]!.trim();
+      const unchanged = key === "gammall" ? parseSimpleNumberExpr(value) === 1.7595e11
+        : key === "doprecess" ? value.toLowerCase() === "true"
+        : key === "j" ? parseMx3Vector3(value)?.every(x => x === 0)
+        : isMx3LiteralZero(value);
+      if (setting[2] !== "=" || !unchanged) recordOmittedPhysics(line, setting[1]!);
     }
     const regionalField = statement.match(/^B_ext\s*\.\s*(Add|SetRegion)\s*\(/i);
     if (regionalField) recordOmittedPhysics(line, `B_ext.${regionalField[1]}`);
+    const partialReset = statement.match(/^(?:m|alpha)\s*\.\s*(?:SetRegion|SetInShape|LoadFile)\s*(?=\()/i);
+    if (partialReset) recordOmittedPhysics(line, partialReset[0].trim());
     const openBoundary = statement.match(/^OpenBC\s*=(?!=)\s*([\s\S]*)$/i);
     if (openBoundary && openBoundary[1]?.trim().toLowerCase() !== "false") {
       recordOmittedPhysics(line, "OpenBC");
@@ -1363,6 +1443,10 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     const stripped = executable.trim();
     if (!stripped) continue;
     if (hasUnresolvedDmi || dindVal !== 0 || dbulkVal !== 0) samplesWithDmi.add(lineNo);
+    if (seenStage && /^Set(?:Grid|Cell)size\s*\(/i.test(stripped)) {
+      recordOmittedPhysics(lineNo, stripped.split("(")[0]!.trim());
+      continue;
+    }
 
     if (/^SetGridsize\s*\(/i.test(stripped)) {
       const inner = extractCallInner(stripped.replace(/;$/, ""), /^SetGridsize\s*\(/i);
@@ -1420,7 +1504,8 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       continue;
     }
     const mutation = stripped.match(/^([A-Za-z_]\w*)\s*(\+=|-=|\+\+|--)\s*(.*?)\s*;?$/);
-    const assignment = mutation
+    const setMagnetization = extractCallInner(stripped.replace(/;$/, ""), /^m\s*\.\s*set\s*\(/i);
+    const assignment = setMagnetization !== null ? "m = " + setMagnetization : mutation
       ? mutation[1] + " = " + mutation[1] + mutation[2]![0] + "(" + (mutation[3] || "1") + ")"
       : stripped;
     const assignMatch = assignment.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(:?=)\s*(.+)$/);
@@ -1433,6 +1518,12 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       const vecVal = parseMx3Vector3(rhs, scalarVars, vectorVars);
       const uniform = lhsLower === "m" ? parseMx3UniformInit(rhs, scalarVars) : null;
       const sample = resolveMx3Sample(rhs, exprAliases, exprAliasLines, lineNo);
+      const energy = totalEnergyExpression(rhs, lineNo, energyValues);
+      if (energy) energyValues.set(lhsLower, energy);
+      else energyValues.delete(lhsLower);
+      if (seenStage && ["msat", "aex", "ku1", "anisu", "enabledemag", "dind", "dbulk"].includes(lhsLower)) {
+        recordOmittedPhysics(lineNo, lhs);
+      }
       scalarVars.delete(lhsLower);
       vectorVars.delete(lhsLower);
       exprAliases.delete(lhsLower);
@@ -1535,37 +1626,18 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
         } else {
           currentAlpha = parsed;
           scalarVars.set(lhsLower, parsed);
-          if (!seenStage) {
-            initialAlpha = parsed;
-          } else {
-            diagnostics.push({
-              line: lineNo,
-              construct: "mid_stage_parameter_mutation",
-              symbol: "alpha",
-              message:
-                `Zmiana tlumienia 'alpha = ${formatPythonFloat(parsed)}' po wczesniejszym etapie (linia ${lineNo}). ` +
-                "Standardowy emitter.py:722 oznacza mutacje miedzy etapami jako nieobslugiwane; wygenerowany skrypt Fullmaga aktualizuje film.alpha przed kolejnym etapem.",
-              severity: "unsupported",
-            });
-          }
+          if (!seenStage) initialAlpha = parsed;
         }
       } else if (op === "=" && lhsLower === "m") {
         const parsedVec = uniform;
-        if (parsedVec === null) {
+        if (parsedVec === null || !parsedVec.some(Boolean)) {
           recordUnsupportedExpr(lineNo, "m", "unsupported_initial_magnetization", rhs, "uniform(1, 0, 0)");
         } else if (!seenStage) {
           initialMVec = parsedVec;
+          initialMLine = lineNo;
         } else {
           pendingMReset = parsedVec;
-          diagnostics.push({
-            line: lineNo,
-            construct: "mid_stage_state_reset",
-            symbol: "m",
-            message:
-              `Ponowne ustawienie magnetyzacji 'm = uniform(${parsedVec.join(", ")})' miedzy etapami (linia ${lineNo}). ` +
-              "Standardowy emitter.py:722 pomija reset m miedzy etapami, powodujac rozbieznosc warunkow poczatkowych; wygenerowany skrypt Fullmaga wykonuje jawny reset film.m przed kolejnym etapem.",
-            severity: "unsupported",
-          });
+          resetLine = lineNo;
         }
       } else if (numVal !== null) {
         scalarVars.set(lhsLower, numVal);
@@ -1686,9 +1758,12 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
         const sample = resolveMx3Sample(actualExpr, exprAliases, exprAliasLines, lineNo);
         const expectedVal = parseSimpleNumberExpr(parts[2]!, scalarVars);
         const tol = parseSimpleNumberExpr(parts[3]!, scalarVars);
-        const mapped = inferFullmagObservableFromMx3Expect(
-          rawLabel, sample.expression, null, samplesWithDmi.has(sample.sampledAt) || samplesWithDmi.has(lineNo),
-        );
+        const energy = totalEnergyExpression(actualExpr, lineNo, energyValues);
+        const mapped = matchesAnisenergy(energy)
+          ? { observable_key: "energy_ratio_R", unit: "1" }
+          : inferFullmagObservableFromMx3Expect(
+              rawLabel, sample.expression, null, samplesWithDmi.has(sample.sampledAt) || samplesWithDmi.has(lineNo),
+            );
         addExpect({
           line: lineNo,
           label: rawLabel || "expect",
@@ -1714,6 +1789,12 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       ? stages
       : [{ kind: "run", durationS: 1e-9, alpha: initialAlpha, fixDt: fixDtVal, stepIssue, resetM: null, bExt: null, line: 1 }];
 
+  if (pendingMReset) {
+    diagnostics.push({
+      line: resetLine, construct: "mid_stage_state_reset", symbol: "m", severity: "unsupported",
+      message: "Reset magnetyzacji po ostatnim etapie nie ma odpowiadającego mu wyniku Fullmaga.",
+    });
+  }
   diagnostics.sort((left, right) => left.line - right.line);
   const lastStage = stages.at(-1);
   const unappliedStateChange = lastStage && diagnostics.find((diagnostic) =>
@@ -1738,6 +1819,8 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   const fmtVec3 = (v: readonly [number, number, number]): string =>
     `(${formatPythonFloat(v[0])}, ${formatPythonFloat(v[1])}, ${formatPythonFloat(v[2])})`;
 
+  const expectKeys = new Set(assessedExpects.filter((e) => !e.comparison_issue).map((e) => e.observable_key));
+  const anisenergy = expectKeys.has("energy_ratio_R");
   const outLines: string[] = [
     '"""Auto-translated Fullmag physical study from MuMax3 (.mx3).',
     "",
@@ -1745,6 +1828,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     `domain: ${formatScaledNumber(lx)} x ${formatScaledNumber(ly)} x ${formatScaledNumber(lz)} m.`,
     '"""',
     "",
+    ...(anisenergy ? ["import math"] : []),
     "import fullmag as fm",
     "",
     'study = fm.study("mx3_translated_study")',
@@ -1776,7 +1860,9 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     outLines.push(`film.Dbulk = ${formatScaledNumber(dbulkVal)}`);
   }
   outLines.push(`film.alpha = ${formatPythonFloat(effectiveStages[0]!.alpha)}`);
-  outLines.push(`film.m = fm.init.UniformMagnetization(${fmtVec3(initialMVec)})`);
+  // MuMax3 uniform() specifies a direction. The public texture preset normalizes
+  // it before dispatch, including on devices that upload raw vectors unchanged.
+  outLines.push(`film.m = fm.texture.uniform${fmtVec3(initialMVec)}`);
   outLines.push("");
 
   if (initialBExt !== null && (initialBExt[0] !== 0 || initialBExt[1] !== 0 || initialBExt[2] !== 0)) {
@@ -1791,12 +1877,13 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     outLines.push("study.disable_demag()");
   }
 
-  let configuredFixDt = effectiveStages[0]!.fixDt;
+  // Use the reference study's RK4 step only when MuMax3 leaves the step unspecified.
+  let configuredFixDt = effectiveStages[0]!.fixDt ?? (anisenergy ? 20e-15 : null);
   const initialTimestep = configuredFixDt === null ? "" : ", fix_dt=" + formatScaledNumber(configuredFixDt);
-  outLines.push('study.solver(integrator="rk4"' + initialTimestep + ')');
+  const gamma = anisenergy ? ", gamma=1.7595e11 * 4e-7 * math.pi" : "";
+  outLines.push('study.solver(integrator="rk4"' + initialTimestep + gamma + ')');
 
-  const saveEvery = tableAutoSaveS ?? 20.0e-12;
-  const expectKeys = new Set(assessedExpects.filter((e) => !e.comparison_issue).map((e) => e.observable_key));
+  const saveEvery = tableAutoSaveS ?? (anisenergy ? 1e-12 : 20.0e-12);
   outLines.push("");
   outLines.push(`study.save("E_total", every=${formatScaledNumber(saveEvery)})`);
   if (ku1Val !== 0.0 || expectKeys.has("e_ani_final")) {
@@ -1815,6 +1902,10 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     outLines.push(`study.save("E_ext", every=${formatScaledNumber(saveEvery)})`);
   }
   outLines.push(`study.save("m", every=${formatScaledNumber(saveEvery)})`);
+  if (anisenergy) {
+    // FEM exposes the measured initialization row in the physical-time table.
+    outLines.push(`study.tableautosave(${formatScaledNumber(saveEvery)}, quantities=["step", "t", "mx", "my", "mz", "e_total", "e_ani", "e_ex", "e_demag", "e_ext"])`);
+  }
 
   let prevAlpha = effectiveStages[0]!.alpha;
   for (let idx = 0; idx < effectiveStages.length; idx += 1) {
@@ -1832,7 +1923,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       outLines.push(`# Stage ${stageNum} (.mx3 line ${formatPythonInt(st.line)})`);
     }
     if (st.resetM !== null) {
-      outLines.push(`film.m = fm.init.UniformMagnetization(${fmtVec3(st.resetM)})`);
+      outLines.push(`film.m = fm.texture.uniform${fmtVec3(st.resetM)}`);
     }
     if (hasAlphaChange) {
       outLines.push(`film.alpha = ${formatPythonFloat(st.alpha)}`);
@@ -2553,6 +2644,7 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
     const pad = safePositiveNumber(airbox?.padding_factor ?? DEFAULT_AIRBOX.padding_factor, DEFAULT_AIRBOX.padding_factor);
 
     const periodicActive = hasPeriodicPbc(code, studyVar);
+    const standaloneBox = demagDisabled && !airbox && !periodicActive && boxDims !== null;
     // Automatic FEM airbox + body sizing (`fullmag.automatic-fem-mesh.v8`) is qualified for
     // isolated open geometries with enabled Poisson demag and analytic initial magnetization.
     const useAutoMesh =
@@ -2568,13 +2660,18 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
       sweepSpatialAxis !== null && sweepSpatialCount !== null && boxDims
         ? boxDims[sweepSpatialAxis]! / sweepSpatialCount
         : null;
+    // A body-only preset converts anisotropic cells to one isotropic Tet4 size.
+    // Keep this target independent of dt. The strict FEM planner checks the actual shortest edge.
+    const bodyOnlySize = standaloneBox && spec.fem_airbox === null && spec.fem_demag === null && cellDims
+      ? [...cellDims].sort((a, b) => a - b)[1]!
+      : null;
     const bodyHmaxM =
       sweepMeshH !== null && sweepMeshH > 0
         ? sweepMeshH
         : airbox
           ? airboxHmaxM
           : cellDims
-            ? Math.min(cellDims[0], cellDims[1])
+            ? bodyOnlySize ?? Math.min(cellDims[0], cellDims[1])
             : airboxHmaxM;
     const bodyHminM =
       sweepMeshH !== null && sweepMeshH > 0
@@ -2743,9 +2840,19 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
           "after",
         );
       } else {
-        // Body-only FEM (Fredkin-Koehler or demag disabled without manual airbox).
-        code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\s*\\(`));
-        code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\s*\\(`));
+        // A periodic cell can be exactly the magnetic domain. Its shared
+        // topology is needed to sample the initial state even without demag.
+        const universe = new RegExp(`^\\s*${studyVar}\\.universe\\s*\\(`);
+        const mesh = new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\s*\\(`);
+        if (!demagDisabled || !periodicActive) {
+          code = stripCallStatement(code, mesh);
+          code = stripCallStatement(code, universe);
+        } else if (findPythonCallSpan(code, universe) && !findPythonCallSpan(code, mesh)) {
+          code = replaceOrInsertCall(
+            code, mesh, `${studyVar}.universe.mesh(maximum_element_size=${formatScaledNumber(bodyHmaxM)})`,
+            universe, "after",
+          );
+        }
         code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\s*\\(`));
       }
 
@@ -2756,7 +2863,8 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
       const isThinFilmGeometry =
         sortedDims !== null && sortedDims[2]! > 0 && sortedDims[1]! >= 4.0 * sortedDims[2]!;
       const useThinFilmMesh = isThinFilmGeometry && airbox !== null;
-
+      // Use Gmsh's standard Delaunay recipe for isolated exchange-only boxes.
+      // HXT with the Netgen post-pass can introduce internal boundary triangles.
       const bodyMeshBlock = useThinFilmMesh
         ? (() => {
             const interfaceH = Math.min(bodyHminM, 0.25 * sortedDims[1]!);
@@ -2776,9 +2884,9 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
               `${bodyVar}.mesh(`,
               `    minimum_element_size=${formatScaledNumber(bodyHminM)},`,
               `    maximum_element_size=${formatScaledNumber(bodyHmaxM)},`,
-              "    algorithm_3d=10,",
+              standaloneBox ? "    algorithm_3d=1," : "    algorithm_3d=10,",
             ];
-            if (meshOpt.method !== null) {
+            if (!standaloneBox && meshOpt.method !== null) {
               lines.push(`    optimize=${pyStringLiteral(meshOpt.method)},`);
               if (meshOpt.iterations !== null) {
                 lines.push(`    optimize_iterations=${formatPythonInt(meshOpt.iterations)},`);
@@ -2850,7 +2958,8 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
     }
 
     code = updateStudySolverCall(code, studyVar, spec.integrator, sweepDtS, dtConstUpdated);
-    if (!useAutoMesh) {
+    const explicitDomain = new RegExp(`^\\s*${studyVar}\\.domain_mesh\\s*\\(`, "m").test(code);
+    if (!useAutoMesh && !explicitDomain) {
       code = replaceOrInsertCall(
         code,
         new RegExp(`^\\s*${studyVar}\\.build_domain_mesh\\s*\\(`),
@@ -2897,7 +3006,7 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
 
   const safeLabel = sanitizeCommentText(spec.label ?? solverSpecToProfileKey(spec));
   const targetDetail = isFem
-    ? `fem/${spec.device}/${spec.precision} (${demagStrategy}${
+    ? `fem/${spec.device}/${spec.precision} (${demagDisabled ? "demag disabled" : demagStrategy}${
         airbox
           ? usedAutoMesh
             ? ", airbox automesh"

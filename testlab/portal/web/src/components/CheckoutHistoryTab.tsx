@@ -18,6 +18,7 @@ import {
   formatDurationMs,
   formatScientific,
   getSeriesColor,
+  trendControlState,
 } from "../model/v3Helpers";
 
 export interface CheckoutHistoryTabProps {
@@ -28,15 +29,19 @@ export interface CheckoutHistoryTabProps {
 }
 
 export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
-  const [trends, setTrends] = useState<StudyCheckoutTrendsResponse | null>(null);
-  const [metricSelection, setMetricSelection] = useState<{ scenarioId: string; metric: string }>({
-    scenarioId: props.scenarioId,
-    metric: "",
-  });
-  const [gpuSelection, setGpuSelection] = useState<{ scenarioId: string; gpuUuid: string }>({
-    scenarioId: props.scenarioId,
-    gpuUuid: "",
-  });
+  const [previous, setTrends] = useState<StudyCheckoutTrendsResponse | null>(null);
+  const [filters, setFilters] = useState({ metric: "", gpuUuid: "" });
+  const [error, setError] = useState<string | null>(null);
+  const { data: response, metrics, metric, gpus, missingGpu } = trendControlState(
+    previous, props.scenarioId, filters, error,
+  );
+  const [selectedUnit, setSelectedUnit] = useState("");
+  const units = useMemo(() => Array.from(new Set(response?.series.map((s) => s.unit))), [response]);
+  const unit = units.includes(selectedUnit) ? selectedUnit : units[0] ?? "";
+  const trends = useMemo(() => response && ({
+    ...response, unit, series: response.series.filter((s) => s.unit === unit),
+  }), [response, unit]);
+  const comparable = useMemo(() => trends?.series.filter((s) => s.comparable) ?? [], [trends]);
   const [commitSelection, setCommitSelection] = useState<{
     scenarioId: string;
     commitA: string;
@@ -48,22 +53,11 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
   });
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [manualRefreshTick, setManualRefreshTick] = useState(0);
   const [renderTick, setRenderTick] = useState(0);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const lastScenarioIdRef = useRef<string | null>(null);
-
-  const activeMetric =
-    metricSelection.scenarioId === props.scenarioId ? metricSelection.metric : "";
-  const activeGpuUuid =
-    gpuSelection.scenarioId === props.scenarioId ? gpuSelection.gpuUuid : "";
-  const commitA =
-    commitSelection.scenarioId === props.scenarioId ? commitSelection.commitA : "";
-  const commitB =
-    commitSelection.scenarioId === props.scenarioId ? commitSelection.commitB : "";
 
   // Observe container resize and document data-theme changes to redraw Canvas 2D chart cleanly.
   useEffect(() => {
@@ -106,47 +100,21 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
 
   useEffect(() => {
     let cancelled = false;
-    const isScenarioChange = lastScenarioIdRef.current !== props.scenarioId;
-    lastScenarioIdRef.current = props.scenarioId;
-    if (isScenarioChange) {
-      setTrends(null);
-      setExpandedKey(null);
-    }
     setLoading(true);
-    setError(null);
 
     void testlabApi
       .getStudyCheckoutTrends(props.scenarioId, {
-        metric: activeMetric || undefined,
+        metric: filters.metric || undefined,
         limitCommits: 30,
-        gpuUuid: activeGpuUuid || undefined,
+        gpuUuid: filters.gpuUuid || undefined,
       })
       .then((data) => {
         if (cancelled) return;
+        if (!trendControlState(data, props.scenarioId, filters, null).data) {
+          throw new Error("Odpowiedź nie odpowiada wybranym filtrom historii.");
+        }
+        setError(null);
         setTrends(data);
-        const allCommits = Array.from(
-          new Set(data.series.flatMap((s) => s.points.map((p) => p.commit_sha))),
-        );
-        setCommitSelection((prev) => {
-          const curA = prev.scenarioId === props.scenarioId ? prev.commitA : "";
-          const curB = prev.scenarioId === props.scenarioId ? prev.commitB : "";
-          let nextA = curA && allCommits.includes(curA) ? curA : "";
-          let nextB = curB && allCommits.includes(curB) ? curB : "";
-          if (allCommits.length >= 2) {
-            if (!nextA) nextA = allCommits[allCommits.length - 2]!;
-            if (!nextB) nextB = allCommits[allCommits.length - 1]!;
-          } else if (allCommits.length === 1) {
-            if (!nextB) nextB = allCommits[0]!;
-          }
-          if (
-            prev.scenarioId === props.scenarioId &&
-            prev.commitA === nextA &&
-            prev.commitB === nextB
-          ) {
-            return prev;
-          }
-          return { scenarioId: props.scenarioId, commitA: nextA, commitB: nextB };
-        });
       })
       .catch((err) => {
         if (cancelled) return;
@@ -161,24 +129,34 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
     return () => {
       cancelled = true;
     };
-  }, [props.scenarioId, activeMetric, activeGpuUuid, props.refreshNonce, manualRefreshTick]);
+  }, [props.scenarioId, filters, props.refreshNonce, manualRefreshTick]);
 
   const orderedCommits = useMemo(() => {
-    if (!trends) return [];
-    const seen = new Map<string, { sha: string; shortSha: string; refLabel: string | null }>();
-    for (const s of trends.series) {
+    const seen = new Map<string, { sha: string; shortSha: string; refLabel: string | null; date: string }>();
+    for (const s of comparable) {
       for (const p of s.points) {
         if (!seen.has(p.commit_sha)) {
           seen.set(p.commit_sha, {
-            sha: p.commit_sha,
-            shortSha: p.short_sha,
-            refLabel: p.ref_label,
+            sha: p.commit_sha, shortSha: p.short_sha, refLabel: p.ref_label, date: p.commit_date ?? "",
           });
         }
       }
     }
-    return [...seen.values()];
-  }, [trends]);
+    return [...seen.values()].sort((a, b) => a.date.localeCompare(b.date));
+  }, [comparable]);
+
+  const selectedSha = (sha: string) => commitSelection.scenarioId === props.scenarioId &&
+    orderedCommits.some((c) => c.sha === sha) ? sha : "";
+  const commitB = selectedSha(commitSelection.commitB) || orderedCommits.at(-1)?.sha || "";
+  const commitA = selectedSha(commitSelection.commitA) ||
+    orderedCommits.findLast((c) => c.sha !== commitB)?.sha || "";
+  const commonBounds = useMemo(() => {
+    const first = comparable[0];
+    if (!first || first.threshold === null || first.expected_value === null || !comparable.every(
+      (s) => s.threshold === first.threshold && s.expected_value === first.expected_value,
+    )) return [];
+    return [first.expected_value - first.threshold, first.expected_value + first.threshold];
+  }, [comparable]);
 
   // Draw Multi-Solver Canvas 2D Trend Chart with min-max dispersion bars
   useEffect(() => {
@@ -213,20 +191,22 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, cssW, cssH);
 
-    const allVals: number[] = [];
-    for (const s of trends.series) {
+    let yMin = Infinity;
+    let yMax = -Infinity;
+    for (const s of comparable) {
       for (const p of s.points) {
-        allVals.push(p.min_value, p.max_value, p.median_value);
+        yMin = Math.min(yMin, p.min_value);
+        yMax = Math.max(yMax, p.max_value);
       }
     }
-    if (trends.threshold !== null && Number.isFinite(trends.threshold)) {
-      allVals.push(trends.threshold);
+    for (const bound of commonBounds) {
+      yMin = Math.min(yMin, bound);
+      yMax = Math.max(yMax, bound);
     }
-    let yMin = allVals.length > 0 ? Math.min(...allVals) : 0;
-    let yMax = allVals.length > 0 ? Math.max(...allVals) : 1;
-    if (Math.abs(yMax - yMin) < 1e-15) {
-      yMin -= 1;
-      yMax += 1;
+    if (yMin === yMax) {
+      const padY = Math.abs(yMin) * 0.1 || 1;
+      yMin -= padY;
+      yMax += padY;
     }
     const margin = (yMax - yMin) * 0.14;
     yMin -= margin;
@@ -258,7 +238,9 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
     // X commit labels
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
+    const labelStride = Math.max(1, Math.ceil(orderedCommits.length * 68 / plotW));
     orderedCommits.forEach((c, idx) => {
+      if (idx % labelStride !== 0) return;
       const px = toX(idx);
       ctx.beginPath();
       ctx.moveTo(px, pad.top);
@@ -267,9 +249,9 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
       ctx.fillText(c.shortSha, px, pad.top + plotH + 8);
     });
 
-    // Threshold line
-    if (trends.threshold !== null && Number.isFinite(trends.threshold)) {
-      const ty = toY(trends.threshold);
+    // These are raw values, so draw limits around the pinned reference value.
+    for (const bound of commonBounds) {
+      const ty = toY(bound);
       if (ty >= pad.top && ty <= pad.top + plotH) {
         ctx.strokeStyle = okLine;
         ctx.setLineDash([5, 4]);
@@ -282,7 +264,7 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
     }
 
     // Series polylines + min/max error bars
-    trends.series.forEach((s, sIdx) => {
+    comparable.forEach((s, sIdx) => {
       const color = getSeriesColor(sIdx, s.solver_engine);
       const pts = s.points
         .map((p) => {
@@ -325,25 +307,21 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
         ctx.fill();
       }
     });
-  }, [trends, orderedCommits, renderTick]);
+  }, [trends, comparable, commonBounds, orderedCommits, renderTick]);
 
   // Compute A vs B comparison rows per solver
   const abRows = useMemo(() => {
-    if (!trends || !commitA || !commitB) return [];
-    return trends.series.map((s) => {
+    if (!commitA || !commitB || commitA === commitB) return [];
+    return comparable.flatMap((s) => {
       const ptA: CheckoutTrendPoint | undefined = s.points.find((p) => p.commit_sha === commitA);
       const ptB: CheckoutTrendPoint | undefined = s.points.find((p) => p.commit_sha === commitB);
-      const delta =
-        ptA && ptB ? ptB.median_value - ptA.median_value : null;
-      return {
-        seriesKey: s.series_key,
-        label: s.label,
-        ptA,
-        ptB,
-        delta,
-      };
+      if (!ptA || !ptB) return [];
+      return [{
+        seriesKey: s.series_key, label: s.label, ptA, ptB,
+        delta: ptB.median_value - ptA.median_value,
+      }];
     });
-  }, [trends, commitA, commitB]);
+  }, [comparable, commitA, commitB]);
 
   return (
     <div ref={containerRef} className="tl-trends-workspace" data-testid="checkout-history-tab">
@@ -356,19 +334,18 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
             </h3>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            {trends && (trends.available_gpus?.length ?? 0) > 0 ? (
+            {gpus.length > 0 || missingGpu ? (
               <label className="tl-inline-control">
                 <span>Karta GPU:</span>
                 <select
                   className="tl-select tl-input--mono"
-                  value={activeGpuUuid}
-                  onChange={(e) =>
-                    setGpuSelection({ scenarioId: props.scenarioId, gpuUuid: e.target.value })
-                  }
+                  value={filters.gpuUuid}
+                  onChange={(e) => setFilters({ metric, gpuUuid: e.target.value })}
                   data-testid="trends-gpu-filter"
                 >
-                  <option value="">Wszystkie karty ({trends.available_gpus?.length ?? 0})</option>
-                  {(trends.available_gpus ?? []).map((g) => (
+                  <option value="">Wszystkie urządzenia</option>
+                  {missingGpu ? <option value={filters.gpuUuid} disabled>{filters.gpuUuid} (brak danych)</option> : null}
+                  {gpus.map((g) => (
                     <option key={g.gpu_uuid} value={g.gpu_uuid}>
                       {g.gpu_model ?? "GPU"} ({g.gpu_uuid})
                     </option>
@@ -376,17 +353,27 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
                 </select>
               </label>
             ) : null}
-            {trends && trends.available_metrics.length > 0 ? (
+            {units.length > 1 ? (
+              <label className="tl-inline-control">
+                <span>Jednostka</span>
+                <select className="tl-select" value={unit} onChange={(e) => setSelectedUnit(e.target.value)}>
+                  {units.map((u) => <option key={u} value={u}>{u}</option>)}
+                </select>
+              </label>
+            ) : null}
+            {metrics.length > 0 ? (
               <label className="tl-inline-control">
                 <span>Obserwabla:</span>
                 <select
                   className="tl-select"
-                  value={activeMetric || trends.metric_key}
-                  onChange={(e) =>
-                    setMetricSelection({ scenarioId: props.scenarioId, metric: e.target.value })
-                  }
+                  value={metric}
+                  onChange={(e) => {
+                    setFilters({ metric: e.target.value, gpuUuid: "" });
+                    setSelectedUnit("");
+                  }}
                 >
-                  {trends.available_metrics.map((m) => (
+                  {!metrics.includes(metric) ? <option value={metric} disabled>{metric} (brak danych)</option> : null}
+                  {metrics.map((m) => (
                     <option key={m} value={m}>
                       {m}
                     </option>
@@ -398,6 +385,7 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
               type="button"
               className="fm-button fm-button--secondary"
               style={{ fontSize: 11.5, paddingInline: 9 }}
+              aria-label="Odśwież historię"
               onClick={() => setManualRefreshTick((n) => n + 1)}
             >
               <RefreshCw size={12} aria-hidden="true" />
@@ -411,20 +399,27 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
           </div>
         ) : null}
 
-        {loading && !trends ? (
+        {trends && trends.excluded_attempt_count > 0 ? (
+          <p className="tl-surface-card__subtitle" role="status">
+            Pominięte próby z niepełnym wykonaniem lub niezgodnym eksperymentem ({trends.excluded_attempt_count}).
+          </p>
+        ) : null}
+
+        {error ? null : loading && !trends ? (
           <p style={{ margin: "12px 0 0", fontSize: 12.5, color: "var(--fm-text-secondary)" }}>
             Ładowanie trendów po commitach…
           </p>
         ) : trends && trends.series.length > 0 ? (
           <>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6, margin: "10px 0" }}>
-              {trends.series.map((s, idx) => (
-                <span key={s.series_key} className="tl-series-chip">
+              {comparable.map((s, idx) => (
+                <span key={s.series_key} className="tl-series-chip" title={s.effective_script_sha256 ?? s.version_id}>
                   <span
                     className="tl-series-dot"
                     style={{ background: getSeriesColor(idx, s.solver_engine) }}
                   />
                   <span>{s.label}</span>
+                  <code>{s.series_key.slice(0, 8)}</code>
                   <span className="tl-mono" style={{ fontSize: 11, color: "var(--fm-text-muted)" }}>
                     ({s.points.length} pkt)
                   </span>
@@ -432,11 +427,25 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
               ))}
             </div>
 
-            <canvas
-              ref={canvasRef}
-              className="tl-canvas-chart"
-              style={{ height: 250, marginBottom: 14 }}
-            />
+            {comparable.length > 0 ? (
+              <>
+                <p className="tl-surface-card__subtitle">
+                  Mediana {trends.metric_key} [{trends.unit}] z zakresem min–max powtórzeń.
+                  {commonBounds.length === 2 ? ` Granice akceptacji [${formatScientific(commonBounds[0])}, ${formatScientific(commonBounds[1])}].` : ""}
+                </p>
+                <canvas
+                  ref={canvasRef}
+                  className="tl-canvas-chart"
+                  aria-label={`Historia ${trends.metric_key} [${trends.unit}]`}
+                  style={{ height: 250, marginBottom: 14 }}
+                />
+              </>
+            ) : null}
+            {trends.series.length > comparable.length ? (
+              <p className="tl-surface-card__subtitle">
+                Próby bez pełnej identyfikacji parametrów, wykonania lub czystego checkoutu pokazano osobno w tabeli.
+              </p>
+            ) : null}
 
             {/* Base A vs Candidate B Comparison Bar */}
             {orderedCommits.length >= 1 ? (
@@ -494,12 +503,19 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
                     data-testid="trends-rerun-candidate-btn"
                   >
                     <Play size={12} aria-hidden="true" />
-                    <span>Powtórz serię na {commitB.slice(0, 8)}</span>
+                    <span>Uruchom domyślne warianty bez przemiatania na {commitB.slice(0, 8)}</span>
                   </button>
                 ) : null}
               </div>
             ) : null}
 
+            {commitA && commitB ? (
+              <p className="tl-surface-card__subtitle">
+                {commitA === commitB ? "Wybierz dwa różne commity." :
+                  abRows.length ? "Porównanie obejmuje wspólne wersje badania, skrypty i ustawienia obu checkoutów." :
+                    "Brak wspólnej wersji badania, skryptu i ustawień dla tych checkoutów."}
+              </p>
+            ) : null}
             {abRows.length > 0 ? (
               <div className="tl-table-scroll" tabIndex={0} role="region" aria-label="Porównanie A/B między checkoutami" style={{ marginTop: 10 }}>
                 <table className="tl-table">
@@ -508,27 +524,17 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
                       <th scope="col">Solver</th>
                       <th scope="col">Baza A ({commitA.slice(0, 8)})</th>
                       <th scope="col">Kandydat B ({commitB.slice(0, 8)})</th>
-                      <th scope="col">Zmiana Δ (B − A)</th>
+                      <th scope="col">Zmiana Δ (B − A) [{trends.unit}]</th>
                     </tr>
                   </thead>
                   <tbody>
                     {abRows.map((row) => (
-                      <tr key={row.seriesKey}>
-                        <td><strong>{row.label}</strong></td>
-                        <td className="tl-mono">
-                          {row.ptA
-                            ? `${formatScientific(row.ptA.median_value, 4)} (n=${row.ptA.run_count})`
-                            : "—"}
-                        </td>
-                        <td className="tl-mono">
-                          {row.ptB
-                            ? `${formatScientific(row.ptB.median_value, 4)} (n=${row.ptB.run_count})`
-                            : "—"}
-                        </td>
+                      <tr key={`${row.seriesKey}::${commitA}::${commitB}`}>
+                        <td><strong>{row.label}</strong> · <code title={row.seriesKey}>{row.seriesKey.slice(0, 8)}</code></td>
+                        <td className="tl-mono">{formatScientific(row.ptA.median_value, 4)} (n={row.ptA.run_count})</td>
+                        <td className="tl-mono">{formatScientific(row.ptB.median_value, 4)} (n={row.ptB.run_count})</td>
                         <td className="tl-mono" style={{ fontWeight: 600 }}>
-                          {row.delta !== null
-                            ? `${row.delta >= 0 ? "+" : ""}${formatScientific(row.delta, 3)}`
-                            : "—"}
+                          {row.delta > 0 ? "+" : ""}{formatScientific(row.delta, 3)}
                         </td>
                       </tr>
                     ))}
@@ -539,8 +545,7 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
           </>
         ) : (
           <p style={{ margin: "12px 0 0", fontSize: 12.5, color: "var(--fm-text-secondary)" }}>
-            Brak zaindeksowanych metryk liczbowych w historii tego badania. Po ukończeniu pierwszej
-            kampanii każdy commit pojawi się na wykresie trendu wraz z rozrzutem powtórzeń.
+            Brak wyników dla wybranej metryki i filtra urządzeń.
           </p>
         )}
       </div>
@@ -596,7 +601,10 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
                             </span>
                           ) : null}
                         </td>
-                        <td>{s.label}</td>
+                        <td>
+                          {s.label}
+                          <div className="tl-mono" title={s.series_key}>Seria {s.series_key.slice(0, 8)}</div>
+                        </td>
                         <td style={{ fontSize: 11 }}>
                           <div>{hostNodes.join(", ") || "—"}</div>
                           <div className="tl-mono" style={{ fontSize: 10, color: "var(--fm-text-muted)" }}>
@@ -604,7 +612,7 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
                               ? `${pt.gpu_labels.join(", ")}${pt.gpu_uuids && pt.gpu_uuids.length > 0 ? ` · ${pt.gpu_uuids.join(", ")}` : ""}`
                               : pt.gpu_uuids && pt.gpu_uuids.length > 0
                                 ? pt.gpu_uuids.join(", ")
-                                : "CPU"}
+                                : s.device === "cpu" ? "CPU" : "GPU bez identyfikatora"}
                           </div>
                         </td>
                         <td className="tl-mono">{pt.run_count}</td>
@@ -620,7 +628,10 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
                           {formatDurationMs(pt.median_duration_ms)} · {formatBytes(pt.median_vram_bytes)}
                         </td>
                         <td className="tl-mono" style={{ fontSize: 11 }}>
-                          {pt.criteria_versions.join(", ")}
+                          <span title={s.version_id}>v{s.version_number}</span>
+                          {s.expected_value !== null && s.threshold !== null ? (
+                            <div>{formatScientific(s.expected_value, 4)} ± {formatScientific(s.threshold, 3)} {s.unit}</div>
+                          ) : null}
                         </td>
                       </tr>,
                       ...(isOpen
@@ -629,7 +640,12 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
                               <td colSpan={9}>
                                 <div className="tl-subrow-box">
                                   {pt.runs.map((r) => (
-                                    <div key={r.lab_run_id} className="tl-subrow-item">
+                                    <div key={r.attempt_id} className="tl-subrow-item">
+                                      {s.effective_script_sha256 ? (
+                                        <span className="tl-mono" title={s.effective_script_sha256}>
+                                          Skrypt {s.effective_script_sha256.slice(0, 12)}
+                                        </span>
+                                      ) : null}
                                       <span className="tl-mono">{r.lab_run_id}</span>
                                       <span className="tl-pill tl-pill--mono" title={`SHA: ${pt.commit_sha}`}>
                                         {pt.short_sha}
