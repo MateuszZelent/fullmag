@@ -1,3 +1,4 @@
+export * from "./activity-touch-buffer.js";
 export * from "./errors.js";
 export * from "./impact.js";
 export * from "./migrations.js";

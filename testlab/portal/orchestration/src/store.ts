@@ -89,6 +89,7 @@ import {
   type OracleReferenceResponse,
   type OvfSummaryRecord,
   type PackageBundleRecord,
+  type PaginatedRunsResponse,
   type ParityCloseAssertion,
   type PhysicsVerdictKind,
   type PipelineRunRecord,
@@ -189,6 +190,7 @@ import {
   type ParsedSeriesTable,
 } from "@testlab/verification";
 
+import { ActivityTouchBuffer, type ActivityTouchFlushResult } from "./activity-touch-buffer.js";
 import { buildScenarioVersionDiff } from "./diff.js";
 import {
   ConflictError,
@@ -1050,6 +1052,7 @@ export class TestLabStore {
   readonly dbPath: string;
   readonly artifactsDir: string;
   private readonly db: DatabaseSync;
+  private readonly activityTouchBuffer: ActivityTouchBuffer;
   private readonly streamBus = new EventEmitter();
   private readonly liveFrames = new Map<string, StoredLiveFrame>();
   private liveFrameSeq = 0;
@@ -1067,10 +1070,14 @@ export class TestLabStore {
     mkdirSync(path.join(options.artifactsDir, "packages"), { recursive: true });
     mkdirSync(path.join(options.artifactsDir, "attempts"), { recursive: true });
     mkdirSync(path.join(options.artifactsDir, "references"), { recursive: true });
+    mkdirSync(path.join(options.artifactsDir, "oracle-cache"), { recursive: true });
 
     this.db = new DatabaseSync(options.dbPath);
     applyMigrations(this.db);
     seedDefaultEnvironments(this.db);
+    this.activityTouchBuffer = new ActivityTouchBuffer(this.db, {
+      runInTransaction: (fn) => this.runInTransaction(fn),
+    });
   }
 
   subscribe(listener: (message: PortalStreamMessage) => void): () => void {
@@ -1099,7 +1106,12 @@ export class TestLabStore {
     this.streamBus.emit("message", message);
   }
 
+  flushActivityTouches(): ActivityTouchFlushResult {
+    return this.activityTouchBuffer.flushNow();
+  }
+
   close(): void {
+    this.activityTouchBuffer.close();
     this.streamBus.removeAllListeners();
     this.liveFrames.clear();
     this.deferredStreamMessages = [];
@@ -2620,41 +2632,82 @@ export class TestLabStore {
     labRunId: string,
     cancelRequestedAt: string | null,
   ): RunAttemptRecord[] {
-    const attemptRows = this.db
-      .prepare("SELECT * FROM run_attempts WHERE lab_run_id = ? ORDER BY attempt_number ASC")
-      .all(labRunId) as Record<string, unknown>[];
+    return (
+      this.hydrateAttemptsBatch(
+        [{ lab_run_id: labRunId, cancel_requested_at: cancelRequestedAt }],
+        "full",
+      ).get(labRunId) ?? []
+    );
+  }
 
-    return attemptRows.map((row) => {
-      const attemptId = String(row.attempt_id);
-      const reservationRows = this.db
-        .prepare("SELECT * FROM resource_reservations WHERE attempt_id = ? ORDER BY acquired_at ASC")
-        .all(attemptId) as Record<string, unknown>[];
-      const evidenceRows = this.db
-        .prepare("SELECT * FROM attempt_evidence WHERE attempt_id = ? ORDER BY observed_at ASC")
-        .all(attemptId) as Record<string, unknown>[];
-      const telemetryRow = this.db
-        .prepare("SELECT * FROM attempt_telemetry_summary WHERE attempt_id = ?")
-        .get(attemptId) as Record<string, unknown> | undefined;
-      const artifactRows = this.db
-        .prepare(
-          "SELECT * FROM attempt_artifacts WHERE attempt_id = ? ORDER BY created_at ASC, relative_path ASC",
-        )
-        .all(attemptId) as Record<string, unknown>[];
-      const stageRows = this.db
-        .prepare(
-          "SELECT * FROM attempt_stages WHERE attempt_id = ? ORDER BY position ASC, stage_id ASC",
-        )
-        .all(attemptId) as Record<string, unknown>[];
-      const stages: AttemptStageRecord[] = stageRows.map((s) => this.mapAttemptStage(s));
-      const artifacts = artifactRows.map((a) => this.mapAttemptArtifact(a));
-      const parsedResult =
-        typeof row.result_json === "string" && row.result_json.length > 0
-          ? (JSON.parse(row.result_json) as CertifiedAttemptResult)
-          : null;
+  private queryInChunks(
+    ids: readonly string[],
+    buildSql: (placeholders: string) => string,
+  ): Record<string, unknown>[] {
+    if (ids.length === 0) return [];
+    const CHUNK = 500;
+    if (ids.length <= CHUNK) {
+      const ph = ids.map(() => "?").join(",");
+      return this.db.prepare(buildSql(ph)).all(...ids) as Record<string, unknown>[];
+    }
+    const acc: Record<string, unknown>[] = [];
+    for (let offset = 0; offset < ids.length; offset += CHUNK) {
+      const slice = ids.slice(offset, offset + CHUNK);
+      const ph = slice.map(() => "?").join(",");
+      const part = this.db.prepare(buildSql(ph)).all(...slice) as Record<string, unknown>[];
+      acc.push(...part);
+    }
+    return acc;
+  }
 
-      const reservations: ResourceReservationRecord[] = reservationRows.map((r) => ({
+  private hydrateAttemptsBatch(
+    runsMeta: ReadonlyArray<{
+      readonly lab_run_id: string;
+      readonly cancel_requested_at: string | null;
+    }>,
+    view: "summary" | "full",
+  ): Map<string, RunAttemptRecord[]> {
+    const out = new Map<string, RunAttemptRecord[]>();
+    if (runsMeta.length === 0) return out;
+
+    const cancelByRunId = new Map<string, string | null>();
+    for (const meta of runsMeta) {
+      out.set(meta.lab_run_id, []);
+      cancelByRunId.set(meta.lab_run_id, meta.cancel_requested_at);
+    }
+    const runIds = Array.from(cancelByRunId.keys());
+
+    const attemptRows = this.queryInChunks(
+      runIds,
+      (ph) =>
+        `SELECT * FROM run_attempts WHERE lab_run_id IN (${ph}) ORDER BY lab_run_id ASC, attempt_number ASC`,
+    );
+    if (attemptRows.length === 0) {
+      return out;
+    }
+
+    const attemptIds = attemptRows.map((r) => String(r.attempt_id));
+    const reservationRows = this.queryInChunks(
+      attemptIds,
+      (ph) =>
+        `SELECT * FROM resource_reservations WHERE attempt_id IN (${ph}) ORDER BY acquired_at ASC`,
+    );
+    const telemetryRows = this.queryInChunks(
+      attemptIds,
+      (ph) => `SELECT * FROM attempt_telemetry_summary WHERE attempt_id IN (${ph})`,
+    );
+
+    const reservationsByAttempt = new Map<string, ResourceReservationRecord[]>();
+    for (const r of reservationRows) {
+      const attId = String(r.attempt_id);
+      let bucket = reservationsByAttempt.get(attId);
+      if (!bucket) {
+        bucket = [];
+        reservationsByAttempt.set(attId, bucket);
+      }
+      bucket.push({
         reservation_id: String(r.reservation_id),
-        attempt_id: String(r.attempt_id),
+        attempt_id: attId,
         environment_id: String(r.environment_id),
         resource_kind: r.resource_kind as ResourceReservationRecord["resource_kind"],
         node_id: r.node_id === null || r.node_id === undefined ? null : String(r.node_id),
@@ -2666,98 +2719,164 @@ export class TestLabStore {
         acquired_at: String(r.acquired_at),
         expires_at: String(r.expires_at),
         released_at: r.released_at === null ? null : String(r.released_at),
-      }));
+      });
+    }
 
-      const evidence: AttemptEvidenceRecord[] = evidenceRows.map((e) => ({
-        evidence_id: String(e.evidence_id),
-        attempt_id: String(e.attempt_id),
-        assertion_id: String(e.assertion_id),
-        producer_id: String(e.producer_id),
+    const telemetryByAttempt = new Map<string, AttemptTelemetrySummary>();
+    for (const telemetryRow of telemetryRows) {
+      const attId = String(telemetryRow.attempt_id);
+      telemetryByAttempt.set(attId, {
+        attempt_id: attId,
         target_execution_id:
-          e.target_execution_id === null ? null : String(e.target_execution_id),
-        kind: e.kind as AttemptEvidenceRecord["kind"],
-        artifact_path: e.artifact_path === null ? null : String(e.artifact_path),
-        artifact_sha256: e.artifact_sha256 === null ? null : String(e.artifact_sha256),
-        reference_id: e.reference_id === null ? null : String(e.reference_id),
-        expected: e.expected_json ? JSON.parse(String(e.expected_json)) : null,
-        observed: e.observed_json ? JSON.parse(String(e.observed_json)) : null,
-        deviation: e.deviation_json ? JSON.parse(String(e.deviation_json)) : null,
-        passed: Number(e.passed) === 1,
-        observed_at: String(e.observed_at),
-      }));
+          telemetryRow.target_execution_id === null
+            ? null
+            : String(telemetryRow.target_execution_id),
+        requested_profile: String(telemetryRow.requested_profile),
+        resolved_profile:
+          telemetryRow.resolved_profile === null ? null : String(telemetryRow.resolved_profile),
+        telemetry_profile_version: String(telemetryRow.telemetry_profile_version),
+        telemetry_complete: Number(telemetryRow.telemetry_complete) === 1,
+        missing_required_metrics: JSON.parse(
+          String(telemetryRow.missing_required_metrics_json),
+        ) as string[],
+        cpu_time_s: telemetryRow.cpu_time_s === null ? null : Number(telemetryRow.cpu_time_s),
+        cpu_avg_pct: telemetryRow.cpu_avg_pct === null ? null : Number(telemetryRow.cpu_avg_pct),
+        cpu_peak_pct:
+          telemetryRow.cpu_peak_pct === null ? null : Number(telemetryRow.cpu_peak_pct),
+        ram_peak_bytes:
+          telemetryRow.ram_peak_bytes === null ? null : Number(telemetryRow.ram_peak_bytes),
+        gpu_device_id:
+          telemetryRow.gpu_device_id === null ? null : String(telemetryRow.gpu_device_id),
+        gpu_driver_version:
+          telemetryRow.gpu_driver_version === null
+            ? null
+            : String(telemetryRow.gpu_driver_version),
+        gpu_avg_util_pct:
+          telemetryRow.gpu_avg_util_pct === null ? null : Number(telemetryRow.gpu_avg_util_pct),
+        gpu_peak_util_pct:
+          telemetryRow.gpu_peak_util_pct === null ? null : Number(telemetryRow.gpu_peak_util_pct),
+        vram_peak_bytes:
+          telemetryRow.vram_peak_bytes === null ? null : Number(telemetryRow.vram_peak_bytes),
+        gpu_devices: telemetryRow.gpu_devices_json
+          ? (JSON.parse(String(telemetryRow.gpu_devices_json)) as GpuDeviceTelemetrySummary[])
+          : [],
+        telemetry_jsonl_path:
+          telemetryRow.telemetry_jsonl_path === null
+            ? null
+            : String(telemetryRow.telemetry_jsonl_path),
+        telemetry_jsonl_sha256:
+          telemetryRow.telemetry_jsonl_sha256 === null
+            ? null
+            : String(telemetryRow.telemetry_jsonl_sha256),
+        recorded_at: String(telemetryRow.recorded_at),
+      });
+    }
 
-      const telemetry: AttemptTelemetrySummary | null = telemetryRow
-        ? {
-            attempt_id: String(telemetryRow.attempt_id),
-            target_execution_id:
-              telemetryRow.target_execution_id === null
-                ? null
-                : String(telemetryRow.target_execution_id),
-            requested_profile: String(telemetryRow.requested_profile),
-            resolved_profile:
-              telemetryRow.resolved_profile === null
-                ? null
-                : String(telemetryRow.resolved_profile),
-            telemetry_profile_version: String(telemetryRow.telemetry_profile_version),
-            telemetry_complete: Number(telemetryRow.telemetry_complete) === 1,
-            missing_required_metrics: JSON.parse(
-              String(telemetryRow.missing_required_metrics_json),
-            ) as string[],
-            cpu_time_s: telemetryRow.cpu_time_s === null ? null : Number(telemetryRow.cpu_time_s),
-            cpu_avg_pct: telemetryRow.cpu_avg_pct === null ? null : Number(telemetryRow.cpu_avg_pct),
-            cpu_peak_pct:
-              telemetryRow.cpu_peak_pct === null ? null : Number(telemetryRow.cpu_peak_pct),
-            ram_peak_bytes:
-              telemetryRow.ram_peak_bytes === null ? null : Number(telemetryRow.ram_peak_bytes),
-            gpu_device_id:
-              telemetryRow.gpu_device_id === null ? null : String(telemetryRow.gpu_device_id),
-            gpu_driver_version:
-              telemetryRow.gpu_driver_version === null
-                ? null
-                : String(telemetryRow.gpu_driver_version),
-            gpu_avg_util_pct:
-              telemetryRow.gpu_avg_util_pct === null
-                ? null
-                : Number(telemetryRow.gpu_avg_util_pct),
-            gpu_peak_util_pct:
-              telemetryRow.gpu_peak_util_pct === null
-                ? null
-                : Number(telemetryRow.gpu_peak_util_pct),
-            vram_peak_bytes:
-              telemetryRow.vram_peak_bytes === null ? null : Number(telemetryRow.vram_peak_bytes),
-            gpu_devices: telemetryRow.gpu_devices_json
-              ? (JSON.parse(String(telemetryRow.gpu_devices_json)) as GpuDeviceTelemetrySummary[])
-              : [],
-            telemetry_jsonl_path:
-              telemetryRow.telemetry_jsonl_path === null
-                ? null
-                : String(telemetryRow.telemetry_jsonl_path),
-            telemetry_jsonl_sha256:
-              telemetryRow.telemetry_jsonl_sha256 === null
-                ? null
-                : String(telemetryRow.telemetry_jsonl_sha256),
-            recorded_at: String(telemetryRow.recorded_at),
-          }
-        : null;
+    const evidenceByAttempt = new Map<string, AttemptEvidenceRecord[]>();
+    const artifactsByAttempt = new Map<string, AttemptArtifactRecord[]>();
+    const stagesByAttempt = new Map<string, AttemptStageRecord[]>();
+    const casesByAttempt = new Map<string, AttemptTestCaseRecord[]>();
 
-      const caseRows = this.db
-        .prepare("SELECT * FROM attempt_test_cases WHERE attempt_id = ? ORDER BY created_at ASC, name ASC")
-        .all(attemptId) as Record<string, unknown>[];
-      const cases: AttemptTestCaseRecord[] = caseRows.map((c) => ({
-        case_id: String(c.case_id),
-        attempt_id: String(c.attempt_id),
-        name: String(c.name),
-        suite_name: c.suite_name === null || c.suite_name === undefined ? null : String(c.suite_name),
-        status: c.status as AttemptTestCaseRecord["status"],
-        duration_ms:
-          c.duration_ms === null || c.duration_ms === undefined ? null : Number(c.duration_ms),
-        message: c.message === null || c.message === undefined ? null : String(c.message),
-        created_at: String(c.created_at),
-      }));
+    if (view === "full") {
+      const evidenceRows = this.queryInChunks(
+        attemptIds,
+        (ph) => `SELECT * FROM attempt_evidence WHERE attempt_id IN (${ph}) ORDER BY observed_at ASC`,
+      );
+      for (const e of evidenceRows) {
+        const attId = String(e.attempt_id);
+        let bucket = evidenceByAttempt.get(attId);
+        if (!bucket) {
+          bucket = [];
+          evidenceByAttempt.set(attId, bucket);
+        }
+        bucket.push({
+          evidence_id: String(e.evidence_id),
+          attempt_id: attId,
+          assertion_id: String(e.assertion_id),
+          producer_id: String(e.producer_id),
+          target_execution_id:
+            e.target_execution_id === null ? null : String(e.target_execution_id),
+          kind: e.kind as AttemptEvidenceRecord["kind"],
+          artifact_path: e.artifact_path === null ? null : String(e.artifact_path),
+          artifact_sha256: e.artifact_sha256 === null ? null : String(e.artifact_sha256),
+          reference_id: e.reference_id === null ? null : String(e.reference_id),
+          expected: e.expected_json ? JSON.parse(String(e.expected_json)) : null,
+          observed: e.observed_json ? JSON.parse(String(e.observed_json)) : null,
+          deviation: e.deviation_json ? JSON.parse(String(e.deviation_json)) : null,
+          passed: Number(e.passed) === 1,
+          observed_at: String(e.observed_at),
+        });
+      }
 
-      return {
+      const artifactRows = this.queryInChunks(
+        attemptIds,
+        (ph) =>
+          `SELECT * FROM attempt_artifacts WHERE attempt_id IN (${ph}) ORDER BY created_at ASC, relative_path ASC`,
+      );
+      for (const a of artifactRows) {
+        const attId = String(a.attempt_id);
+        let bucket = artifactsByAttempt.get(attId);
+        if (!bucket) {
+          bucket = [];
+          artifactsByAttempt.set(attId, bucket);
+        }
+        bucket.push(this.mapAttemptArtifact(a));
+      }
+
+      const stageRows = this.queryInChunks(
+        attemptIds,
+        (ph) =>
+          `SELECT * FROM attempt_stages WHERE attempt_id IN (${ph}) ORDER BY position ASC, stage_id ASC`,
+      );
+      for (const s of stageRows) {
+        const attId = String(s.attempt_id);
+        let bucket = stagesByAttempt.get(attId);
+        if (!bucket) {
+          bucket = [];
+          stagesByAttempt.set(attId, bucket);
+        }
+        bucket.push(this.mapAttemptStage(s));
+      }
+
+      const caseRows = this.queryInChunks(
+        attemptIds,
+        (ph) =>
+          `SELECT * FROM attempt_test_cases WHERE attempt_id IN (${ph}) ORDER BY created_at ASC, name ASC`,
+      );
+      for (const c of caseRows) {
+        const attId = String(c.attempt_id);
+        let bucket = casesByAttempt.get(attId);
+        if (!bucket) {
+          bucket = [];
+          casesByAttempt.set(attId, bucket);
+        }
+        bucket.push({
+          case_id: String(c.case_id),
+          attempt_id: attId,
+          name: String(c.name),
+          suite_name:
+            c.suite_name === null || c.suite_name === undefined ? null : String(c.suite_name),
+          status: c.status as AttemptTestCaseRecord["status"],
+          duration_ms:
+            c.duration_ms === null || c.duration_ms === undefined ? null : Number(c.duration_ms),
+          message: c.message === null || c.message === undefined ? null : String(c.message),
+          created_at: String(c.created_at),
+        });
+      }
+    }
+
+    for (const row of attemptRows) {
+      const attemptId = String(row.attempt_id);
+      const labRunId = String(row.lab_run_id);
+      const cancelRequestedAt = cancelByRunId.get(labRunId) ?? null;
+      const parsedResult =
+        typeof row.result_json === "string" && row.result_json.length > 0
+          ? (JSON.parse(row.result_json) as CertifiedAttemptResult)
+          : null;
+
+      const attemptRecord: RunAttemptRecord = {
         attempt_id: attemptId,
-        lab_run_id: String(row.lab_run_id),
+        lab_run_id: labRunId,
         attempt_number: Number(row.attempt_number),
         scenario_id: String(row.scenario_id),
         version_id: String(row.version_id),
@@ -2956,15 +3075,62 @@ export class TestLabStore {
         finished_at: row.finished_at === null ? null : String(row.finished_at),
         solver_duration_ms:
           row.solver_duration_ms === null ? null : Number(row.solver_duration_ms),
-        stages,
-        reservations,
-        evidence,
-        cases,
-        telemetry,
-        artifacts,
+        stages: stagesByAttempt.get(attemptId) ?? [],
+        reservations: reservationsByAttempt.get(attemptId) ?? [],
+        evidence: evidenceByAttempt.get(attemptId) ?? [],
+        cases: casesByAttempt.get(attemptId) ?? [],
+        telemetry: telemetryByAttempt.get(attemptId) ?? null,
+        artifacts: artifactsByAttempt.get(attemptId) ?? [],
         result: parsedResult,
       };
-    });
+
+      const runBucket = out.get(labRunId);
+      if (runBucket) {
+        runBucket.push(attemptRecord);
+      } else {
+        out.set(labRunId, [attemptRecord]);
+      }
+    }
+
+    return out;
+  }
+
+  private hydrateRunsBatch(
+    rows: readonly Record<string, unknown>[],
+    view: "summary" | "full",
+  ): LabRunRecord[] {
+    if (rows.length === 0) return [];
+    const runsMeta = rows.map((row) => ({
+      lab_run_id: String(row.lab_run_id),
+      cancel_requested_at:
+        row.cancel_requested_at === null || row.cancel_requested_at === undefined
+          ? null
+          : String(row.cancel_requested_at),
+    }));
+    const attemptsByRun = this.hydrateAttemptsBatch(runsMeta, view);
+    return rows.map((row) =>
+      this.mapRun(row, attemptsByRun.get(String(row.lab_run_id)) ?? []),
+    );
+  }
+
+  private hydrateRunsByIdsBatch(
+    runIds: readonly string[],
+    view: "summary" | "full",
+  ): Map<string, LabRunRecord> {
+    const out = new Map<string, LabRunRecord>();
+    const uniqueIds = Array.from(
+      new Set(runIds.map((id) => (typeof id === "string" ? id.trim() : "")).filter(Boolean)),
+    );
+    if (uniqueIds.length === 0) return out;
+    const rows = this.queryInChunks(
+      uniqueIds,
+      (ph) => `SELECT * FROM lab_runs WHERE lab_run_id IN (${ph})`,
+    );
+    const hydrated = this.hydrateRunsBatch(rows, view);
+    for (const run of hydrated) {
+      out.set(run.lab_run_id, run);
+    }
+    return out;
   }
 
   private mapAttemptStage(row: Record<string, unknown>): AttemptStageRecord {
@@ -2984,7 +3150,10 @@ export class TestLabStore {
     };
   }
 
-  private mapRun(row: Record<string, unknown>): LabRunRecord {
+  private mapRun(
+    row: Record<string, unknown>,
+    prehydratedAttempts?: RunAttemptRecord[],
+  ): LabRunRecord {
     const labRunId = String(row.lab_run_id);
     const cancelRequestedAt =
       row.cancel_requested_at === null ? null : String(row.cancel_requested_at);
@@ -3196,7 +3365,7 @@ export class TestLabStore {
       cancel_requested_at: cancelRequestedAt,
       created_at: String(row.created_at),
       updated_at: String(row.updated_at),
-      attempts: this.hydrateAttemptsForRun(labRunId, cancelRequestedAt),
+      attempts: prehydratedAttempts ?? this.hydrateAttemptsForRun(labRunId, cancelRequestedAt),
     };
   }
 
@@ -3801,9 +3970,216 @@ export class TestLabStore {
       params.push(Math.floor(filter.limit!));
     }
     const rows = this.db
-      .prepare(`SELECT * FROM lab_runs ${where} ORDER BY created_at DESC${limitSql}`)
+      .prepare(`SELECT * FROM lab_runs ${where} ORDER BY created_at DESC, lab_run_id DESC${limitSql}`)
       .all(...params) as Record<string, unknown>[];
-    return rows.map((row) => this.mapRun(row));
+    return this.hydrateRunsBatch(rows, "full");
+  }
+
+  listRunsPage(options?: {
+    limit?: number;
+    cursor?: string | null;
+    scenario_id?: string | null;
+    campaign_id?: string | null;
+    status?: string | null;
+    mode?: string | null;
+    view?: "summary" | "full";
+  }): PaginatedRunsResponse {
+    const safeLimit =
+      typeof options?.limit === "number" && Number.isFinite(options.limit)
+        ? Math.max(1, Math.min(200, Math.floor(options.limit)))
+        : 50;
+    const view: "summary" | "full" = options?.view === "full" ? "full" : "summary";
+    if (view === "full") {
+      this.reconcileExpiredLeases();
+    }
+
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+
+    const scenarioId = options?.scenario_id?.trim() || "";
+    if (scenarioId) {
+      clauses.push("scenario_id = ?");
+      params.push(scenarioId);
+    }
+    const campaignId = options?.campaign_id?.trim() || "";
+    if (campaignId) {
+      clauses.push("campaign_id = ?");
+      params.push(campaignId);
+    }
+    const status = options?.status?.trim() || "";
+    if (status) {
+      clauses.push("status = ?");
+      params.push(status);
+    }
+    const mode = options?.mode?.trim() || "";
+    if (mode) {
+      if (!isScenarioMode(mode)) {
+        throw new ValidationError("Nieprawidłowy filtr mode.");
+      }
+      clauses.push("mode = ?");
+      params.push(mode);
+    }
+
+    const rawCursor = options?.cursor?.trim() || "";
+    if (rawCursor) {
+      const sepIdx = rawCursor.indexOf("|");
+      if (sepIdx <= 0 || sepIdx === rawCursor.length - 1) {
+        throw new ValidationError(
+          "Nieprawidłowy kursor paginacji (oczekiwano '<created_at>|<lab_run_id>').",
+        );
+      }
+      const cursorCreatedAt = rawCursor.slice(0, sepIdx);
+      const cursorRunId = rawCursor.slice(sepIdx + 1);
+      clauses.push("(created_at < ? OR (created_at = ? AND lab_run_id < ?))");
+      params.push(cursorCreatedAt, cursorCreatedAt, cursorRunId);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM lab_runs ${where} ORDER BY created_at DESC, lab_run_id DESC LIMIT ?`,
+      )
+      .all(...params, safeLimit + 1) as Record<string, unknown>[];
+
+    const hasMore = rows.length > safeLimit;
+    const pageRows = hasMore ? rows.slice(0, safeLimit) : rows;
+    const lastRow = pageRows[pageRows.length - 1];
+    const nextCursor =
+      hasMore && lastRow ? `${String(lastRow.created_at)}|${String(lastRow.lab_run_id)}` : null;
+
+    return {
+      runs: this.hydrateRunsBatch(pageRows, view),
+      next_cursor: nextCursor,
+      limit: safeLimit,
+    };
+  }
+
+  seedSyntheticRunsForBenchmark(scenarioId: string, count: number): void {
+    const trimmedId = typeof scenarioId === "string" ? scenarioId.trim() : "";
+    if (!trimmedId) {
+      throw new ValidationError("Pole scenario_id jest wymagane.");
+    }
+    const safeCount = Math.max(0, Math.floor(count));
+    if (safeCount === 0) return;
+
+    const scenario = this.getScenario(trimmedId);
+    if (!scenario) {
+      throw new NotFoundError(`Nie znaleziono scenariusza '${trimmedId}'.`);
+    }
+    const versionId = scenario.active_version_id ?? scenario.latest_version_id;
+    const version = this.getVersion(versionId);
+    if (!version) {
+      throw new NotFoundError(`Nie znaleziono wersji '${versionId}' scenariusza '${trimmedId}'.`);
+    }
+    const matchedEnv = this.listEnvironments().find((e) =>
+      e.supported_modes.includes(version.mode),
+    );
+    const environmentId =
+      matchedEnv?.environment_id ??
+      (version.mode === "ui" ? "env-app-ui" : "env-solver-cpu");
+    const resourceKind = version.mode === "ui" ? "browser_session" : "solver_compute";
+
+    this.runInTransaction(() => {
+      const insertRun = this.db.prepare(
+        `INSERT INTO lab_runs (
+          lab_run_id, trigger_source, scenario_id, version_id, mode, ui_scope,
+          environment_id, requested_profile, status, verdict, requested_by, created_at, updated_at
+        ) VALUES (?, 'portal', ?, ?, ?, ?, ?, ?, 'completed', 'passed', 'benchmark-seed', ?, ?)`,
+      );
+      const insertAttempt = this.db.prepare(
+        `INSERT INTO run_attempts (
+          attempt_id, lab_run_id, attempt_number, scenario_id, version_id, mode, ui_scope,
+          environment_id, requested_profile, resolved_profile, target_execution_id,
+          status, verdict, claimed_by_worker_id, lease_generation,
+          queued_at, started_at, finished_at, solver_duration_ms, created_at, updated_at
+        ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', 'passed', 'worker-bench', 1, ?, ?, ?, 42, ?, ?)`,
+      );
+      const insertReservation = this.db.prepare(
+        `INSERT INTO resource_reservations (
+          reservation_id, attempt_id, environment_id, resource_kind,
+          lease_generation, holder_worker_id, status, acquired_at, expires_at, released_at
+        ) VALUES (?, ?, ?, ?, 1, 'worker-bench', 'released', ?, ?, ?)`,
+      );
+      const insertTelemetry = this.db.prepare(
+        `INSERT INTO attempt_telemetry_summary (
+          attempt_id, target_execution_id, requested_profile, resolved_profile,
+          telemetry_profile_version, telemetry_complete, missing_required_metrics_json,
+          cpu_time_s, cpu_avg_pct, cpu_peak_pct, ram_peak_bytes, gpu_devices_json, recorded_at
+        ) VALUES (?, ?, ?, ?, 'telemetry/v1', 1, '[]', 0.04, 25.0, 50.0, 33554432, '[]', ?)`,
+      );
+      const insertArtifact = this.db.prepare(
+        `INSERT INTO attempt_artifacts (
+          artifact_id, attempt_id, relative_path, content_type,
+          size_bytes, sha256, producer, created_at
+        ) VALUES (?, ?, ?, 'application/json', 32, ?, 'worker', ?)`,
+      );
+
+      const baseMs = Date.UTC(2026, 11, 1, 0, 0, 0);
+      const dummySha = "0".repeat(64);
+      for (let i = 0; i < safeCount; i += 1) {
+        const pad = String(i + 1).padStart(6, "0");
+        const labRunId = `run_bench_${scenario.scenario_id}_${pad}`;
+        const attemptId = `att_bench_${scenario.scenario_id}_${pad}`;
+        const reservationId = `res_bench_${scenario.scenario_id}_${pad}`;
+        const execId = `bench-exec-${pad}`;
+        // Pair timestamps so cursor tie-breaking (created_at = ? AND lab_run_id < ?) is exercised
+        const createdAt = new Date(baseMs + Math.floor(i / 2) * 1000).toISOString();
+
+        insertRun.run(
+          labRunId,
+          scenario.scenario_id,
+          version.version_id,
+          version.mode,
+          version.ui_scope,
+          environmentId,
+          version.profile,
+          createdAt,
+          createdAt,
+        );
+        insertAttempt.run(
+          attemptId,
+          labRunId,
+          scenario.scenario_id,
+          version.version_id,
+          version.mode,
+          version.ui_scope,
+          environmentId,
+          version.profile,
+          version.profile,
+          execId,
+          createdAt,
+          createdAt,
+          createdAt,
+          createdAt,
+          createdAt,
+        );
+        insertReservation.run(
+          reservationId,
+          attemptId,
+          environmentId,
+          resourceKind,
+          createdAt,
+          createdAt,
+          createdAt,
+        );
+        insertTelemetry.run(
+          attemptId,
+          execId,
+          version.profile,
+          version.profile,
+          createdAt,
+        );
+        if (i >= safeCount - 64) {
+          insertArtifact.run(
+            `art_bench_${scenario.scenario_id}_${pad}`,
+            attemptId,
+            "observables.json",
+            dummySha,
+            createdAt,
+          );
+        }
+      }
+    });
   }
 
   getRun(labRunId: string): LabRunRecord | null {
@@ -3811,7 +4187,7 @@ export class TestLabStore {
     const row = this.db
       .prepare("SELECT * FROM lab_runs WHERE lab_run_id = ?")
       .get(labRunId) as Record<string, unknown> | undefined;
-    return row ? this.mapRun(row) : null;
+    return row ? (this.hydrateRunsBatch([row], "full")[0] ?? null) : null;
   }
 
   getRunEvents(labRunId: string): AttemptEventRecord[] {
@@ -9434,7 +9810,7 @@ export class TestLabStore {
     if (Date.parse(String(row.expires_at)) <= Date.now()) return null;
 
     const now = nowIso();
-    this.db.prepare("UPDATE user_sessions SET last_seen_at = ? WHERE session_id = ?").run(now, String(row.session_id));
+    this.activityTouchBuffer.recordSessionSeen(String(row.session_id), now);
 
     const rbacRole: RbacRole = isRbacRole(row.rbac_role)
       ? row.rbac_role
@@ -9590,7 +9966,10 @@ export class TestLabStore {
              ORDER BY t.created_at DESC`,
           )
           .all() as Record<string, unknown>[]);
-    return rows.map((r) => this.mapApiToken(r));
+    return rows.map((r) => {
+      const pendingUsedAt = this.activityTouchBuffer.getPendingTokenTouch(String(r.token_id));
+      return this.mapApiToken(pendingUsedAt ? { ...r, last_used_at: pendingUsedAt } : r);
+    });
   }
 
   resolveApiToken(rawToken: string): ApiTokenRecord | null {
@@ -9612,7 +9991,7 @@ export class TestLabStore {
       }
     }
     const now = nowIso();
-    this.db.prepare("UPDATE api_tokens SET last_used_at = ? WHERE token_id = ?").run(now, String(row.token_id));
+    this.activityTouchBuffer.recordTokenUsed(String(row.token_id), now);
     return this.mapApiToken({ ...row, last_used_at: now });
   }
 
@@ -11546,13 +11925,13 @@ export class TestLabStore {
     const observablesFile = this.readOracleObservables(params.attemptId);
     if (!observablesFile) return;
     const observablesJson = observablesFile.content.toString("utf8");
-    let seriesJson: string | null = null;
+    let seriesBuffer: Buffer | null = null;
     let captureVersion = "v1";
     for (const art of params.uploadedArtifacts) {
       const lower = art.relative_path.toLowerCase();
       if (lower === "series.json" || lower === "output/series.json") {
         const file = this.readAttemptArtifactFile(params.attemptId, art.relative_path);
-        if (file) seriesJson = file.content.toString("utf8");
+        if (file) seriesBuffer = file.content;
       } else if (lower === "oracle_execution.json" || lower === "output/oracle_execution.json") {
         const file = this.readAttemptArtifactFile(params.attemptId, art.relative_path);
         if (file) {
@@ -11579,6 +11958,26 @@ export class TestLabStore {
       capture_version: captureVersion,
     });
 
+    let seriesColumnValue: string | null = null;
+    if (seriesBuffer !== null) {
+      const oracleCacheRoot = path.resolve(this.artifactsDir, "oracle-cache");
+      const relSeriesPath = `oracle-cache/${cacheKey}/series.json`;
+      const targetSeriesPath = path.resolve(this.artifactsDir, relSeriesPath);
+      if (!targetSeriesPath.startsWith(`${oracleCacheRoot}${path.sep}`)) {
+        throw new ValidationError("Ścieżka cache'u wyroczni wychodzi poza katalog oracle-cache.");
+      }
+      mkdirSync(path.dirname(targetSeriesPath), { recursive: true });
+      const tmpSeriesPath = `${targetSeriesPath}.tmp-${randomBytes(4).toString("hex")}`;
+      writeFileSync(tmpSeriesPath, seriesBuffer);
+      renameSync(tmpSeriesPath, targetSeriesPath);
+      seriesColumnValue = JSON.stringify({
+        __disk_ref_v1: true,
+        relative_path: relSeriesPath,
+        sha256: sha256Buffer(seriesBuffer),
+        size_bytes: seriesBuffer.length,
+      });
+    }
+
     this.db
       .prepare(
         `INSERT OR REPLACE INTO oracle_result_cache (
@@ -11594,9 +11993,52 @@ export class TestLabStore {
         params.labRunId,
         params.attemptId,
         observablesJson,
-        seriesJson,
+        seriesColumnValue,
         params.now,
       );
+  }
+
+  private resolveOracleSeriesColumn(seriesJsonCol: string | null): string | null {
+    if (typeof seriesJsonCol !== "string" || !seriesJsonCol.trim()) {
+      return null;
+    }
+    const trimmed = seriesJsonCol.trim();
+    if (trimmed.startsWith('{"__disk_ref_v1":')) {
+      const parsed = parseJsonObjectSafe<{
+        __disk_ref_v1?: boolean;
+        relative_path?: string;
+        sha256?: string;
+      }>(trimmed);
+      if (
+        parsed?.__disk_ref_v1 === true &&
+        typeof parsed.relative_path === "string" &&
+        typeof parsed.sha256 === "string"
+      ) {
+        const safeRel = sanitizeRelativePath(parsed.relative_path, "relative_path");
+        const oracleCacheRoot = path.resolve(this.artifactsDir, "oracle-cache");
+        const fullPath = path.resolve(this.artifactsDir, safeRel);
+        if (!fullPath.startsWith(`${oracleCacheRoot}${path.sep}`) || !existsSync(fullPath)) {
+          return null;
+        }
+        const bytes = readFileSync(fullPath);
+        if (sha256Buffer(bytes) !== parsed.sha256) {
+          return null;
+        }
+        return bytes.toString("utf8");
+      }
+    }
+    // Backward-compatible fallback for older inline series_json rows
+    return seriesJsonCol;
+  }
+
+  readOracleCacheSeries(oracleCacheKey: string): string | null {
+    const trimmedKey = typeof oracleCacheKey === "string" ? oracleCacheKey.trim() : "";
+    if (!trimmedKey) return null;
+    const row = this.db
+      .prepare("SELECT series_json FROM oracle_result_cache WHERE oracle_cache_key = ?")
+      .get(trimmedKey) as { series_json: string | null } | undefined;
+    if (!row) return null;
+    return this.resolveOracleSeriesColumn(row.series_json);
   }
 
   private getCampaignMembershipInternal(campaignId: string): {
@@ -12265,7 +12707,10 @@ export class TestLabStore {
     return Array.from(reevaluatedRuns);
   }
 
-  private hydrateCampaignRow(row: Record<string, unknown>): ComparisonCampaignRecord {
+  private hydrateCampaignRow(
+    row: Record<string, unknown>,
+    preloadedRunsById?: ReadonlyMap<string, LabRunRecord>,
+  ): ComparisonCampaignRecord {
     const campaignId = String(row.campaign_id);
     const planNodes = (
       typeof row.plan_nodes_json === "string" && row.plan_nodes_json.trim()
@@ -12283,11 +12728,8 @@ export class TestLabStore {
         : []
     ) as string[];
 
-    const runsById = new Map<string, LabRunRecord>();
-    for (const rid of runIds) {
-      const run = this.getRun(rid);
-      if (run) runsById.set(rid, run);
-    }
+    const runsById: ReadonlyMap<string, LabRunRecord> =
+      preloadedRunsById ?? this.hydrateRunsByIdsBatch(runIds, "summary");
 
     const metricRows = this.db
       .prepare(
@@ -13013,6 +13455,7 @@ export class TestLabStore {
   }
 
   listScenarioCampaigns(scenarioId: string, limit = 20, versionId: string | null = null): ComparisonCampaignRecord[] {
+    this.reconcileExpiredLeases();
     const safeLimit = Math.max(1, Math.min(100, Math.round(limit)));
     const rows = this.db
       .prepare(
@@ -13022,10 +13465,31 @@ export class TestLabStore {
           LIMIT ?`,
       )
       .all(scenarioId, versionId, versionId, safeLimit) as Record<string, unknown>[];
-    return rows.map((row) => this.hydrateCampaignRow(row));
+    if (rows.length === 0) return [];
+
+    const allRunIds: string[] = [];
+    for (const row of rows) {
+      if (typeof row.run_ids_json === "string" && row.run_ids_json.trim()) {
+        try {
+          const parsed = JSON.parse(row.run_ids_json) as unknown;
+          if (Array.isArray(parsed)) {
+            for (const rid of parsed) {
+              if (typeof rid === "string" && rid.trim()) {
+                allRunIds.push(rid.trim());
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed run_ids_json
+        }
+      }
+    }
+    const preloadedRunsById = this.hydrateRunsByIdsBatch(allRunIds, "summary");
+    return rows.map((row) => this.hydrateCampaignRow(row, preloadedRunsById));
   }
 
   getCampaignDetail(campaignId: string): ComparisonCampaignRecord | null {
+    this.reconcileExpiredLeases();
     const row = this.db
       .prepare("SELECT * FROM comparison_campaigns WHERE campaign_id = ?")
       .get(campaignId) as Record<string, unknown> | undefined;
@@ -14437,9 +14901,11 @@ export class TestLabStore {
       }
       if ((mode === "reuse_or_build" || mode === "rebuild") && rec.result) {
         const r = rec.result;
+        const resultSlotId =
+          typeof r.slot_id === "string" && r.slot_id.trim() ? r.slot_id.trim() : null;
         return {
           node_id: rec.node_id,
-          slot_id: rec.slot_id,
+          slot_id: rec.slot_id ?? resultSlotId,
           backend_container:
             typeof r.backend_container === "string" && r.backend_container.trim()
               ? r.backend_container.trim()

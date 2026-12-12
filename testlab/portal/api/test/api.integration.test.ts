@@ -696,4 +696,84 @@ describe("TestLab Portal API integration (validation, persistence across restart
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("paginates GET /api/runs with cursor, filters, and summary/full views while preserving runs array", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "testlab-api-runs-page-"));
+    const portal = await startPortal(path.join(dir, "testlab.sqlite"), path.join(dir, "artifacts"));
+    try {
+      const createScen = async (scenarioId: string) => {
+        const res = await fetch(`${portal.baseUrl}/api/scenarios`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            scenario_id: scenarioId,
+            title: `Scenario ${scenarioId}`,
+            goal: "Test GET /api/runs pagination",
+            mode: "solver_headless",
+            target: "fullmag-repo-unit",
+            profile: "repo-unit-isolated",
+            steps: [{ step_id: "s1", action: "run" }],
+            assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+          }),
+        });
+        assert.equal(res.status, 201);
+      };
+
+      await createScen("api-page-a");
+      await createScen("api-page-b");
+
+      for (let i = 0; i < 3; i += 1) {
+        const r = await fetch(`${portal.baseUrl}/api/runs`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            scenario_id: "api-page-a",
+            force_rerun: true,
+            target_commit: `${i + 1}`.repeat(40),
+          }),
+        });
+        assert.equal(r.status, 202);
+      }
+      const bEnq = await fetch(`${portal.baseUrl}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scenario_id: "api-page-b", force_rerun: true }),
+      });
+      assert.equal(bEnq.status, 202);
+
+      const page1Res = await fetch(`${portal.baseUrl}/api/runs?limit=2&scenario_id=api-page-a&view=summary`);
+      assert.equal(page1Res.status, 200);
+      const page1 = (await page1Res.json()) as {
+        runs: Array<{ lab_run_id: string; scenario_id: string }>;
+        next_cursor: string | null;
+        limit: number;
+      };
+      assert.equal(page1.limit, 2);
+      assert.equal(page1.runs.length, 2);
+      assert.ok(page1.runs.every((r) => r.scenario_id === "api-page-a"));
+      assert.ok(page1.next_cursor);
+
+      const page2Res = await fetch(
+        `${portal.baseUrl}/api/runs?limit=2&scenario_id=api-page-a&cursor=${encodeURIComponent(page1.next_cursor!)}`,
+      );
+      assert.equal(page2Res.status, 200);
+      const page2 = (await page2Res.json()) as {
+        runs: Array<{ lab_run_id: string; scenario_id: string }>;
+        next_cursor: string | null;
+        limit: number;
+      };
+      assert.equal(page2.runs.length, 1);
+      assert.equal(page2.next_cursor, null);
+      assert.ok(!page1.runs.some((r) => r.lab_run_id === page2.runs[0]?.lab_run_id));
+
+      const badViewRes = await fetch(`${portal.baseUrl}/api/runs?view=invalid`);
+      assert.equal(badViewRes.status, 400);
+
+      const badCursorRes = await fetch(`${portal.baseUrl}/api/runs?cursor=malformed`);
+      assert.equal(badCursorRes.status, 400);
+    } finally {
+      await portal.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1160,6 +1160,9 @@ const MIGRATIONS: readonly Migration[] = [
         ON provision_jobs(status, lease_expires_at)
         WHERE status = 'claimed';
 
+      CREATE INDEX IF NOT EXISTS idx_provision_jobs_attempt
+        ON provision_jobs(attempt_id, status);
+
       -- 2. Rejestr slotów valid-slot-1..K na węzłach wykonawczych
       CREATE TABLE IF NOT EXISTS provision_slots (
         node_id TEXT NOT NULL,
@@ -1264,6 +1267,12 @@ const MIGRATIONS: readonly Migration[] = [
       -- 6. Indeks pokrywający dla szybkiej paginacji kursorowej GET /api/runs
       CREATE INDEX IF NOT EXISTS idx_lab_runs_cursor
         ON lab_runs(created_at DESC, lab_run_id DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_reservations_attempt
+        ON resource_reservations(attempt_id, acquired_at ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_attempt_evidence_attempt
+        ON attempt_evidence(attempt_id, observed_at ASC);
     `,
   },
 ];

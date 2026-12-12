@@ -853,7 +853,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         type: "snapshot",
         payload: {
           status: store.getStatusSnapshot(serverStartedAt),
-          runs: store.listRuns({ limit: 50 }),
+          runs: store.listRunsPage({ limit: 50, view: "summary" }).runs,
           workers: store.listWorkers(),
           nodes: store.listRunnerNodes(),
           remote_master: store.getRemoteRef("master"),
@@ -2489,11 +2489,26 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           // Queue & runs
           if (method === "GET" && pathname === "/api/runs") {
-            const runs = store.listRuns({
-              mode: url.searchParams.get("mode"),
+            const limitRaw = url.searchParams.get("limit");
+            const limitParsed =
+              limitRaw !== null && limitRaw.trim() !== "" ? Number(limitRaw) : undefined;
+            if (limitParsed !== undefined && (!Number.isFinite(limitParsed) || limitParsed < 1)) {
+              throw new ValidationError("Parametr limit musi być dodatnią liczbą całkowitą.");
+            }
+            const viewRaw = url.searchParams.get("view")?.trim();
+            if (viewRaw && viewRaw !== "summary" && viewRaw !== "full") {
+              throw new ValidationError("Parametr view musi mieć wartość 'summary' albo 'full'.");
+            }
+            const page = store.listRunsPage({
+              limit: limitParsed,
+              cursor: url.searchParams.get("cursor"),
+              scenario_id: url.searchParams.get("scenario_id"),
+              campaign_id: url.searchParams.get("campaign_id"),
               status: url.searchParams.get("status"),
+              mode: url.searchParams.get("mode"),
+              view: viewRaw === "full" ? "full" : "summary",
             });
-            sendJson(res, 200, { runs });
+            sendJson(res, 200, page);
             return;
           }
 
