@@ -10,13 +10,19 @@ from __future__ import annotations
 
 import csv
 import datetime as _dt
+import hashlib
 import inspect
 import json
 import math
 import os
+import pickle
 import re
 import runpy
+import shutil
 import struct
+import subprocess
+import sys
+import tempfile
 import zlib
 from collections.abc import Mapping
 from pathlib import Path
@@ -400,7 +406,55 @@ def _read_json_dict(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _native_storage_identity(root: Path, metadata: dict[str, Any]) -> tuple[str | None, bool]:
+def _verify_run_artifact_attestation(
+    root: Path,
+    metadata_path: Path,
+    *,
+    expected_run_id: str | None = None,
+) -> str:
+    """Verify fullmag.run_artifact_attestation.v1 and bind metadata.json by SHA-256."""
+    attestation_path = root / ".fullmag-run-artifacts.v1.json"
+    if attestation_path.is_symlink() or not attestation_path.is_file():
+        raise RuntimeError(f"Invalid native run artifact attestation file in {root}")
+    if metadata_path.is_symlink() or not metadata_path.is_file():
+        raise RuntimeError(f"Missing or invalid native metadata file {metadata_path}")
+    attestation = _read_json_dict(attestation_path) or {}
+    if (
+        attestation.get("schema") != "fullmag.run_artifact_attestation.v1"
+        or attestation.get("status") != "completed"
+        or attestation.get("exit_code") != 0
+    ):
+        raise RuntimeError(f"Invalid native run artifact attestation in {root}")
+    run_id = attestation.get("run_id")
+    if not isinstance(run_id, str) or not run_id.strip() or run_id.startswith("exec_"):
+        raise RuntimeError(f"Invalid native attested run ID in {root}")
+    if expected_run_id is not None and run_id != expected_run_id:
+        raise RuntimeError(
+            f"Native run artifact attestation run_id {run_id!r} disagrees with storage receipt {expected_run_id!r} in {root}"
+        )
+    meta_rel = attestation.get("metadata_relative_path")
+    if not isinstance(meta_rel, str) or not meta_rel.strip():
+        raise RuntimeError(f"Missing metadata_relative_path in native attestation in {root}")
+    attested_meta_path = (root / meta_rel).resolve()
+    if attested_meta_path != metadata_path.resolve() or root not in attested_meta_path.parents:
+        raise RuntimeError(f"Native attestation metadata path mismatch in {root}")
+    expected_sha = attestation.get("metadata_sha256")
+    if not isinstance(expected_sha, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", expected_sha):
+        raise RuntimeError(f"Invalid metadata_sha256 in native attestation in {root}")
+    actual_sha = hashlib.sha256(metadata_path.read_bytes()).hexdigest()
+    if actual_sha != expected_sha.lower():
+        raise RuntimeError(
+            f"Native metadata SHA-256 mismatch in {root} (expected={expected_sha.lower()}, actual={actual_sha})"
+        )
+    return run_id
+
+
+def _native_storage_identity(
+    root: Path,
+    metadata: dict[str, Any],
+    *,
+    metadata_path: Path | None = None,
+) -> tuple[str | None, bool]:
     """Return the lease's run ID and whether its metadata belongs to the same output."""
     problem_meta = metadata.get("problem_meta", {})
     runtime = problem_meta.get("runtime_metadata", {}) if isinstance(problem_meta, dict) else None
@@ -408,7 +462,22 @@ def _native_storage_identity(root: Path, metadata: dict[str, Any]) -> tuple[str 
         raise RuntimeError(f"Invalid native runtime metadata in {root}")
     embedded = runtime.get("resolved_output_storage")
     receipt_path = root / "output-storage.json"
+    attestation_path = root / ".fullmag-run-artifacts.v1.json"
+    effective_meta_path = metadata_path if metadata_path is not None else (root / "metadata.json")
     if not receipt_path.exists():
+        if attestation_path.exists() or attestation_path.is_symlink():
+            run_id = _verify_run_artifact_attestation(root, effective_meta_path)
+            if embedded is not None:
+                if (
+                    not isinstance(embedded, dict)
+                    or embedded.get("run_id") != run_id
+                    or (
+                        embedded.get("output_dir") is not None
+                        and Path(str(embedded.get("output_dir"))).resolve() != root
+                    )
+                ):
+                    raise RuntimeError(f"Native metadata disagrees with the run artifact attestation in {root}")
+            return run_id, True
         # Older native outputs predate both storage pointers; their solver fields remain useful.
         return None, embedded is None
     receipt = _read_json_dict(receipt_path) or {}
@@ -423,6 +492,8 @@ def _native_storage_identity(root: Path, metadata: dict[str, Any]) -> tuple[str 
     if (not isinstance(run_id, str) or not run_id.strip() or run_id.startswith("exec_")
             or resolved.get("output_dir") != str(root)):
         raise RuntimeError(f"Native run ID or output directory mismatch in {root}")
+    if attestation_path.exists() or attestation_path.is_symlink():
+        _verify_run_artifact_attestation(root, effective_meta_path, expected_run_id=run_id)
     if embedded is None:
         return run_id, False
     if (not isinstance(embedded, dict) or embedded.get("run_id") != run_id
@@ -504,12 +575,14 @@ def _read_native_stage_provenance(
     if not isinstance(selected, (str, Path)) or not str(selected).strip():
         return observed
     root = Path(selected).resolve()
-    # Direct native runs use a flat result. Managed Zarr sessions put final metadata under artifacts.
+    # Direct native runs use a flat result. Managed Zarr sessions and fullmag-bin put final metadata under artifacts.
     metadata_path = root / "metadata.json"
-    if not metadata_path.exists() and (root / "fullmag-run.json").is_file():
+    if not metadata_path.exists() and (
+        (root / "fullmag-run.json").is_file() or (root / ".fullmag-run-artifacts.v1.json").is_file()
+    ):
         metadata_path = root / "artifacts" / "metadata.json"
     metadata = _read_json_dict(metadata_path) or {}
-    run_id, metadata_bound = _native_storage_identity(root, metadata)
+    run_id, metadata_bound = _native_storage_identity(root, metadata, metadata_path=metadata_path)
     observed["run_id"] = run_id
     if metadata.get("status") not in (None, "completed"):
         raise RuntimeError(f"Native execution did not complete in {root}")
@@ -1278,6 +1351,193 @@ def _anisenergy_evidence(
     return energies
 
 
+_SCALARS_CSV_ALIASES: dict[str, str] = {
+    "solver_dt": "dt",
+    "E_ex": "e_ex",
+    "E_demag": "e_demag",
+    "E_ext": "e_ext",
+    "E_drive": "e_drive",
+    "E_ani": "e_ani",
+    "E_rotated_dmi": "e_rotated_dmi",
+    "E_dmi": "e_dmi",
+    "E_total": "e_total",
+}
+
+
+def _resolve_fullmag_bin() -> str | None:
+    """Resolve the native 4-lane fullmag-bin CLI (FDM/FEM CPU/GPU) when available."""
+    if "FULLMAG_BIN" in os.environ:
+        raw = os.environ["FULLMAG_BIN"].strip()
+        if not raw:
+            return None
+        direct = Path(raw)
+        if direct.is_file() and os.access(direct, os.X_OK):
+            return str(direct.resolve())
+        found = shutil.which(raw)
+        if found:
+            return found
+        raise RuntimeError(f"FULLMAG_BIN={raw!r} does not point to an executable binary.")
+    found = shutil.which("fullmag-bin")
+    if found:
+        return found
+    packaged = Path("/opt/fullmag/package/bin/fullmag-bin")
+    if packaged.is_file() and os.access(packaged, os.X_OK):
+        return str(packaged)
+    return None
+
+
+def _load_steps_from_scalars_csv(scalars_path: Path) -> list[SimpleNamespace]:
+    """Read fullmag-bin artifacts/scalars.csv rows into Simulation.run-compatible step objects."""
+    if not scalars_path.is_file():
+        return []
+    steps: list[SimpleNamespace] = []
+    with scalars_path.open("r", encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            if not row:
+                continue
+            attrs: dict[str, Any] = {}
+            for key, raw_val in row.items():
+                if not key or raw_val is None:
+                    continue
+                col = key.strip()
+                text = raw_val.strip()
+                if not col or not text:
+                    continue
+                try:
+                    num = float(text)
+                except ValueError:
+                    continue
+                if not math.isfinite(num):
+                    continue
+                if col == "step":
+                    attrs["step"] = int(round(num))
+                else:
+                    attrs[col] = num
+                    alias = _SCALARS_CSV_ALIASES.get(col)
+                    if alias:
+                        attrs[alias] = num
+            if "time" in attrs or "step" in attrs:
+                steps.append(SimpleNamespace(**attrs))
+    return steps
+
+
+def _load_final_magnetization_from_json(m_final_path: Path) -> list[tuple[float, float, float]] | None:
+    """Read fullmag-bin artifacts/m_final.json vector values for stage chaining and summaries."""
+    parsed = _read_json_dict(m_final_path)
+    if not isinstance(parsed, dict):
+        return None
+    raw_values = parsed.get("values")
+    if not isinstance(raw_values, list) or not raw_values:
+        return None
+    vectors: list[tuple[float, float, float]] = []
+    for entry in raw_values:
+        vec = _finite_vector(entry)
+        if vec is None:
+            return None
+        vectors.append(vec)
+    return vectors
+
+
+def _parse_fullmag_bin_json_stdout(stdout: str) -> dict[str, Any] | None:
+    """Extract the trailing JSON summary emitted by `fullmag-bin --headless --json`."""
+    text = stdout.strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    decoder = json.JSONDecoder()
+    idx = text.rfind("{")
+    while idx >= 0:
+        try:
+            parsed, end = decoder.raw_decode(text, idx)
+            if isinstance(parsed, dict) and not text[end:].strip():
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        idx = text.rfind("{", 0, idx)
+    return None
+
+
+def _run_stage_via_fullmag_bin(
+    *,
+    fullmag_bin: str,
+    problem: Any,
+    stage_out_dir: Path,
+    until_s: float | None,
+    stage_id: str,
+) -> SimpleNamespace:
+    """Execute one captured Problem stage via native 4-lane fullmag-bin (FDM/FEM CPU/GPU)."""
+    stage_out_dir.parent.mkdir(parents=True, exist_ok=True)
+    target_out = stage_out_dir.resolve()
+    with tempfile.TemporaryDirectory(prefix="fmv_fullmag_bin_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        problem_pkl = tmp_path / "problem.pkl"
+        with problem_pkl.open("wb") as fh:
+            pickle.dump(problem, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        runner_lines = [
+            "import pickle",
+            "from pathlib import Path",
+            f"with Path({str(problem_pkl)!r}).open('rb') as _fh:",
+            "    problem = pickle.load(_fh)",
+        ]
+        if until_s is not None and math.isfinite(until_s) and until_s > 0.0:
+            runner_lines.append(f"DEFAULT_UNTIL = {float(until_s)!r}")
+        runner_py = tmp_path / "run_stage.py"
+        runner_py.write_text("\n".join(runner_lines) + "\n", encoding="utf-8")
+
+        env = dict(os.environ)
+        env.setdefault("FULLMAG_PYTHON", sys.executable)
+        env["FULLMAG_API_PORT"] = "0"
+        env["FULLMAG_DISABLE_PREVIEW_3D"] = "1"
+        env["FULLMAG_DISABLE_PREVIEW_2D"] = "1"
+        env["FULLMAG_DISABLE_LIVE_MAGNETIZATION"] = "1"
+        env["FULLMAG_ARTIFACT_FIELD_STORAGE"] = "zarr"
+        env["PYTHONUNBUFFERED"] = "1"
+
+        cmd = [
+            fullmag_bin,
+            str(runner_py),
+            "--headless",
+            "--json",
+            "--output-dir",
+            str(target_out),
+        ]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            stderr_tail = (proc.stderr or "").strip()[-2000:]
+            stdout_tail = (proc.stdout or "").strip()[-1000:]
+            detail = stderr_tail or stdout_tail or "no output"
+            raise RuntimeError(
+                f"fullmag-bin failed for stage '{stage_id}' (exit_code={proc.returncode}): {detail}"
+            )
+
+    summary = _parse_fullmag_bin_json_stdout(proc.stdout or "")
+    workspace_dir = target_out
+    if isinstance(summary, dict) and isinstance(summary.get("workspace_dir"), str) and summary["workspace_dir"].strip():
+        workspace_dir = Path(summary["workspace_dir"]).resolve()
+    artifact_dir = workspace_dir / "artifacts" if (workspace_dir / "artifacts").is_dir() else workspace_dir
+    if isinstance(summary, dict) and isinstance(summary.get("artifact_dir"), str) and summary["artifact_dir"].strip():
+        artifact_dir = Path(summary["artifact_dir"]).resolve()
+    status_str = (
+        str(summary.get("status") or "completed").strip().lower()
+        if isinstance(summary, dict)
+        else "completed"
+    )
+    steps = _load_steps_from_scalars_csv(artifact_dir / "scalars.csv")
+    final_m = _load_final_magnetization_from_json(artifact_dir / "m_final.json")
+    return SimpleNamespace(
+        status=status_str,
+        output_dir=str(workspace_dir),
+        steps=steps,
+        final_magnetization=final_m,
+        notes=(),
+    )
+
+
 def execute_captured_study(
     *,
     fm_module: Any,
@@ -1379,14 +1639,32 @@ def execute_captured_study(
 
         stage_out_dir = target_dir / stage_id
         until_s = _resolve_stage_until_seconds(problem, raw_until_s)
-        run_kwargs: dict[str, Any] = {"output_dir": str(stage_out_dir)}
-        if until_s is not None:
-            run_kwargs["until"] = until_s
+        fullmag_bin = _resolve_fullmag_bin()
+        problem_cls = getattr(fm_module, "Problem", None)
+        use_fullmag_bin = (
+            fullmag_bin is not None
+            and isinstance(problem_cls, type)
+            and isinstance(problem, problem_cls)
+        )
+        if use_fullmag_bin:
+            if stage_out_dir.exists():
+                stage_out_dir = target_dir / f"{stage_id}_stage_{idx}"
+            res = _run_stage_via_fullmag_bin(
+                fullmag_bin=fullmag_bin,
+                problem=problem,
+                stage_out_dir=stage_out_dir,
+                until_s=until_s,
+                stage_id=stage_id,
+            )
+        else:
+            run_kwargs: dict[str, Any] = {"output_dir": str(stage_out_dir)}
+            if until_s is not None:
+                run_kwargs["until"] = until_s
 
-        sim_cls = getattr(fm_module, "Simulation", None)
-        if sim_cls is None:
-            raise RuntimeError("fullmag module does not expose Simulation(problem).run(...)")
-        res = sim_cls(problem).run(**run_kwargs)
+            sim_cls = getattr(fm_module, "Simulation", None)
+            if sim_cls is None:
+                raise RuntimeError("fullmag module does not expose Simulation(problem).run(...)")
+            res = sim_cls(problem).run(**run_kwargs)
 
         status_str = _enum_lower(getattr(res, "status", None))
         steps = list(getattr(res, "steps", ()) or ())

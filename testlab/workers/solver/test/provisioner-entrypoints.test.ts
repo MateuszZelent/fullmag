@@ -345,8 +345,14 @@ test("commitsHaveEquivalentSolverRuntime reuses only solver-neutral diffs and fa
         n: string | null,
         sha: string,
         opts?: { repoPath?: string },
-      ) => Promise<boolean | { matches: boolean; note?: string | null }>;
-    }) => Promise<{ reusable: boolean; reason: string | null; note?: string | null }>;
+      ) => Promise<boolean | { matches: boolean; exact?: boolean; liveCommit?: string | null; note?: string | null }>;
+    }) => Promise<{
+      reusable: boolean;
+      reason: string | null;
+      note?: string | null;
+      liveCommit?: string | null;
+      exact?: boolean;
+    }>;
   };
 
   assert.equal(mod.isSolverNeutralRepoPath("testlab/portal/api/src/server.ts"), true);
@@ -408,9 +414,13 @@ test("commitsHaveEquivalentSolverRuntime reuses only solver-neutral diffs and fa
     checkGpu: () => true,
     checkCommit: async () => ({
       matches: true,
+      exact: false,
+      liveCommit: shaA,
       note: "binaria z 4cf8db237b7d są równoważne e9ef8e07877b",
     }),
   });
   assert.equal(reuseWithNote.reusable, true);
+  assert.equal(reuseWithNote.exact, false);
+  assert.equal(reuseWithNote.liveCommit, shaA);
   assert.match(reuseWithNote.note ?? "", /równoważne/);
 });

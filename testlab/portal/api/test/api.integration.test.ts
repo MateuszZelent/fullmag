@@ -722,4 +722,233 @@ describe("TestLab Portal API integration (validation, persistence across restart
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("preserves provisioner-verified solver-equivalent binary trust across cleanup until attempt completion", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "testlab-equiv-trust-"));
+    const PROV_TOKEN = "test-provisioner-token";
+    const store = new TestLabStore({
+      dbPath: path.join(dir, "testlab.sqlite"),
+      artifactsDir: path.join(dir, "artifacts"),
+    });
+    const server = createPortalServer({
+      store,
+      provisionerToken: PROV_TOKEN,
+      workerCredentials: [
+        {
+          token: SOLVER_TOKEN,
+          worker_id: "runner-solver-01",
+          worker_type: "runner-solver",
+          allowed_environment_ids: ["env-solver-cpu"],
+        },
+      ],
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    try {
+      const checkoutSha = "81bdd259ffe493784f42efe969d1fee4c95fbef5";
+      const binarySha = "e9ef8e07877bb368540464046b3ac9ec998882bc";
+
+      // Register online runner node via authenticated provisioner heartbeat
+      const hbRes = await fetch(`${baseUrl}/api/provisioner/heartbeat`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${PROV_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          node_id: "eos",
+          hostname: "eos",
+          checkouts: [{ checkout_id: "master", branch: "master", commit_sha: checkoutSha, dirty: false }],
+        }),
+      });
+      assert.equal(hbRes.status, 200);
+
+      // Create strict runtime_solver scenario + enqueue run
+      const ref = store.registerReferenceArtifact({
+        name: "ref-http-equiv",
+        unit: "1",
+        source_description: "HTTP integration reference",
+        approved_by: "physicist",
+        data: { mx: 1.0 },
+      });
+      store.createScenarioDraft({
+        scenario_id: "equiv-trust-solver",
+        title: "Equivalent binary trust test",
+        goal: "Verify provisioner-attested solver-neutral reuse survives cleanup.",
+        mode: "solver_headless",
+        evidence_tier: "runtime_solver",
+        requested_lane: "fdm_cpu",
+        steps: [{ step_id: "s1", action: "Run FDM CPU" }],
+        assertions: [
+          { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+          {
+            assertion_id: "a2",
+            step_id: "s1",
+            kind: "numeric.close",
+            actual: { artifact: "observables.json", field: "mx" },
+            reference: { field: "mx", sha256: ref.sha256 },
+            unit: "1",
+            atol: 1e-3,
+            rtol: 1e-3,
+          },
+        ],
+      });
+      store.registerWorker({
+        worker_id: "runner-solver-01",
+        worker_type: "runner-solver",
+        capabilities: ["cpu"],
+        environment_ids: ["env-solver-cpu"],
+      });
+      const enq = store.enqueueRun({
+        scenario_id: "equiv-trust-solver",
+        environment_id: "env-solver-cpu",
+        requested_lane: "fdm_cpu",
+        target_commit: checkoutSha,
+        force_rerun: true,
+      });
+      assert.equal(enq.reused, false);
+      const claim = store.claimNextAttempt({
+        worker_id: "runner-solver-01",
+        worker_type: "runner-solver",
+        capabilities: ["cpu"],
+        environment_ids: ["env-solver-cpu"],
+      })!;
+      store.heartbeatAttempt(claim.attempt_id, {
+        worker_id: "runner-solver-01",
+        lease_token: claim.lease_token,
+        lease_generation: claim.lease_generation,
+      });
+      store.uploadAttemptArtifact(claim.attempt_id, {
+        worker_id: "runner-solver-01",
+        lease_token: claim.lease_token,
+        lease_generation: claim.lease_generation,
+        kind: "json",
+        relative_path: "observables.json",
+        content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ unit: "1", mx: 1.0 }), "utf8").toString("base64"),
+      });
+
+      // 1. Worker requests reuse_or_build provision
+      const provCreate = await fetch(`${baseUrl}/api/workers/attempts/${claim.attempt_id}/provision`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${SOLVER_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          worker_id: "runner-solver-01",
+          node_id: "eos",
+          checkout_id: "master",
+          target_commit: checkoutSha,
+          needs_frontend: false,
+          mode: "reuse_or_build",
+        }),
+      });
+      assert.equal(provCreate.status, 202);
+      const { job: provJob } = (await provCreate.json()) as { job: { job_id: string } };
+
+      // 2. Authenticated provisioner claims & completes with verified solver-neutral equivalence
+      const claimProv = await fetch(`${baseUrl}/api/provisioner/claim`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${PROV_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ node_id: "eos" }),
+      });
+      assert.equal(claimProv.status, 200);
+      const completeProv = await fetch(`${baseUrl}/api/provisioner/jobs/${provJob.job_id}/complete`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${PROV_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          status: "ready",
+          result: {
+            checkout_id: "master",
+            commit_sha: checkoutSha,
+            dirty: false,
+            reused_running_group: true,
+            binary_commit_sha: binarySha,
+            solver_equivalent_checkout_sha: checkoutSha,
+            backend_container: "fullmag-master-backend-1",
+            ephemeral_dir: `/tmp/testlab-ephemeral-${claim.attempt_id}`,
+            attached_network: "fullmag-master_default",
+            attached_container: "runner-solver-1",
+          },
+        }),
+      });
+      assert.equal(completeProv.status, 200);
+
+      // 3. Cleanup runs BEFORE attempt /complete (must delete provision record, NOT verified binary trust!)
+      const cleanupCreate = await fetch(`${baseUrl}/api/workers/attempts/${claim.attempt_id}/provision`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${SOLVER_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          worker_id: "runner-solver-01",
+          node_id: "eos",
+          checkout_id: "master",
+          mode: "cleanup",
+        }),
+      });
+      assert.equal(cleanupCreate.status, 202);
+      const { job: cleanupJob } = (await cleanupCreate.json()) as { job: { job_id: string } };
+      await fetch(`${baseUrl}/api/provisioner/claim`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${PROV_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ node_id: "eos" }),
+      });
+      const completeCleanup = await fetch(`${baseUrl}/api/provisioner/jobs/${cleanupJob.job_id}/complete`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${PROV_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "ready", result: { cleaned: true, detached_network: true } }),
+      });
+      assert.equal(completeCleanup.status, 200);
+
+      // 4. Worker completes attempt with checkoutSha and binarySha -> MUST PASS without BINARY_COMMIT_MISMATCH!
+      const compRes = await fetch(`${baseUrl}/api/workers/attempts/${claim.attempt_id}/complete`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${SOLVER_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          worker_id: "runner-solver-01",
+          lease_token: claim.lease_token,
+          lease_generation: claim.lease_generation,
+          status: "completed",
+          target_confirmed_stopped: true,
+          verify_artifacts: true,
+          solver_completed: true,
+          executed_commit_sha: checkoutSha,
+          target_execution_id: "run-session-http-equiv-1",
+          resolved_profile: "solver-cpu",
+          resolved_lane: "fdm_cpu",
+          solver_duration_ms: 40,
+          build_identity: {
+            built_at_utc: "2026-12-12T13:49:18Z",
+            git_commit: binarySha,
+            worktree_state: "clean",
+            source_snapshot_sha256: "a".repeat(64),
+          },
+          telemetry: {
+            target_execution_id: "run-session-http-equiv-1",
+            requested_profile: "solver-cpu",
+            resolved_profile: "solver-cpu",
+            telemetry_profile_version: "telemetry/v1-cpu",
+            telemetry_complete: true,
+            missing_required_metrics: [],
+            cpu_time_s: 0.1,
+            cpu_avg_pct: 40,
+            cpu_peak_pct: 50,
+            ram_peak_bytes: 1024 * 1024,
+            gpu_device_id: null,
+            gpu_driver_version: null,
+            gpu_avg_util_pct: null,
+            gpu_peak_util_pct: null,
+            vram_peak_bytes: null,
+            telemetry_jsonl_path: null,
+            telemetry_jsonl_sha256: null,
+          },
+        }),
+      });
+      assert.equal(compRes.status, 200);
+      const compJson = (await compRes.json()) as { run: { verdict: string; commit_mismatch: boolean } };
+      assert.equal(compJson.run.verdict, "passed");
+      assert.equal(compJson.run.commit_mismatch, false);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
