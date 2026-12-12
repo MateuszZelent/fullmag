@@ -593,6 +593,12 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         (assignment.requested_lane === "fdm_cpu" ||
           assignment.requested_lane === "fem_cpu" ||
           assignment.requested_profile.toLowerCase().includes("cpu")));
+    // Native FEM and CUDA enqueue component-major Zarr chunks. The runner must
+    // finalize that index, whereas CPU-only FDM builds support JSON snapshots.
+    const nativeFieldWriter = reqSpec?.discretization === "fem" ||
+      assignment.requested_lane === "fem_cpu" || assignment.requested_lane === "fem_gpu" ||
+      reqSpec?.device === "gpu" || assignment.requested_lane === "fdm_gpu" ||
+      (!isExplicitCpuRun && realGpuUuid !== null);
     const existingPyPath = process.env.PYTHONPATH?.trim() || "";
     const effectivePythonPath = existsSync(HARNESS_PYTHON_DIR)
       ? existingPyPath
@@ -605,6 +611,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       HOME: ctx.workDir,
       TMPDIR: ctx.workDir,
       PYTHONUNBUFFERED: "1",
+      FULLMAG_ARTIFACT_FIELD_STORAGE: nativeFieldWriter ? "zarr" : "json",
       ...(effectivePythonPath ? { PYTHONPATH: effectivePythonPath } : {}),
       // Pin Fullmag runtime strictly to the assigned GPU UUID (or hide GPUs for explicit CPU runs).
       ...(realGpuUuid && !isExplicitCpuRun

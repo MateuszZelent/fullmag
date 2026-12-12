@@ -19,6 +19,36 @@ import {
   ProcessSolverTargetAdapter,
 } from "../dist/index.js";
 
+it("selects the native field writer for FEM and CUDA while preserving CPU-only FDM snapshots", async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "testlab-solver-field-storage-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const adapter = new ProcessSolverTargetAdapter({ gpuProbe: async () => ({ sample: null, unavailableReason: "TEST_NO_GPU_DEVICE" }) });
+  const noop = async () => {};
+  writeFileSync(path.join(root, "scenario.py"),
+    "import os\nprint('writer=' + os.environ.get('FULLMAG_ARTIFACT_FIELD_STORAGE', 'unset'), flush=True)\n");
+  for (const [discretization, device, expected] of [
+    ["fdm", "cpu", "json"], ["fdm", "gpu", "zarr"], ["fem", "cpu", "zarr"], ["fem", "gpu", "zarr"],
+  ] as const) {
+    const out = mkdtempSync(path.join(root, "attempt-"));
+    let writer = "";
+    const result = await adapter.executeAttempt({
+      workDir: out, packageDir: root, outputDir: out, signal: new AbortController().signal,
+      assignment: {
+        attempt_id: "attempt", scenario_id: "scenario", version_id: "v1", requested_profile: "solver-" + device,
+        environment: { capabilities: [] }, evidence_tier: "runtime_solver", manifest: { assertions: [] },
+        requested_solver_spec: { engine: "fullmag", discretization, device, precision: "double" },
+      },
+      appendLog: (_stage: string, line: string) => {
+        if (line.startsWith("writer=")) writer = line.slice(7).trim();
+      },
+      isCancelled: () => false, isTimedOut: () => false, updateStage: noop, flushLogs: noop, emitEvent: noop,
+      setTargetExecutionId: noop, uploadFile: noop, uploadArtifact: noop,
+    } as Parameters<ProcessSolverTargetAdapter["executeAttempt"]>[0]);
+    assert.equal(result.solverExitCode, 0);
+    assert.equal(writer, expected, discretization + "/" + device);
+  }
+});
+
 it("attributes a runtime solver's binary to its executed stages even when a different checkout is ready", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "testlab-solver-identity-"));
   const nativeBuild = {

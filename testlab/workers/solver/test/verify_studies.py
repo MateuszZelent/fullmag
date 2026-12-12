@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -47,19 +48,13 @@ class NativeStudyTests(unittest.TestCase):
         return selected
 
     def test_planner_preserves_the_periodic_rod_and_film_reset(self):
+        rod_adapter = runpy.run_path(str(ROOT / "adapters/fullmag-scenarios" / ROD / "observables.py"))
         for job in self._cpu(self.rod, "fem", 3):
             with self.subTest(variant=job["label"]):
                 scope, (ir,) = _capture(job, self.root)
                 mesh = extract_fem_mesh_ir(ir)
                 self.assertIsNotNone(mesh)
-                authored = scope["authored_mesh"]
-                for key in ("cells", "element_markers", "periodic_node_pairs"):
-                    self.assertEqual(mesh[key], authored[key], key)
-                # MeshPeriodicBoundaryPairIR accepts tolerance_m and serializes tolerance, both in metres.
-                boundaries = [dict(pair) for pair in authored["periodic_boundary_pairs"]]
-                for pair in boundaries:
-                    pair["tolerance"] = pair.pop("tolerance_m")
-                self.assertEqual(mesh["periodic_boundary_pairs"], boundaries)
+                rod_adapter["validate_fem_mesh"](mesh, scope["authored_mesh"])
         reference = None
         for job in self._cpu(self.film, "fem", 3):
             with self.subTest(variant=job["label"]):
@@ -82,6 +77,7 @@ class NativeStudyTests(unittest.TestCase):
         env = {
             "TESTLAB_PACKAGE_DIR": str(ROOT / "adapters/fullmag-scenarios" / scenario),
             "TESTLAB_OUTPUT_DIR": str(output),
+            "FULLMAG_ARTIFACT_FIELD_STORAGE": "json",
             "FULLMAGVALID_SOLVER_SPEC_JSON": json.dumps(spec),
             "FULLMAGVALID_ENERGY_RATIO": "1" if scenario == FILM else "0",
         }
