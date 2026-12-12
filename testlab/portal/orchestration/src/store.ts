@@ -940,6 +940,7 @@ export class TestLabStore {
   private readonly db: DatabaseSync;
   private readonly streamBus = new EventEmitter();
   private readonly liveFrames = new Map<string, StoredLiveFrame>();
+  private readonly legacyPackagePaths = new Map<string, string[] | null>();
   private liveFrameSeq = 0;
   private transactionDepth = 0;
   private deferredStreamMessages: PortalStreamMessage[] = [];
@@ -1039,7 +1040,35 @@ export class TestLabStore {
     }
   }
 
+  private snapshotIndexPath(hash: string): string {
+    return path.join(this.artifactsDir, "packages", hash + ".paths.json");
+  }
+
   private writePackageSnapshot(
+    packageSha256: string,
+    manifestYaml: string,
+    extraFiles: Record<string, string>,
+  ): void {
+    this.writePackageDirectory(packageSha256, manifestYaml, extraFiles);
+    this.writeSnapshotIndex(packageSha256, extraFiles);
+  }
+
+  private writeSnapshotIndex(packageSha256: string, extraFiles: Record<string, string>): void {
+    // Keep the index outside the worker bundle. A campaign may subsequently
+    // reuse an authored script and add another one in the same directory.
+    const index = this.snapshotIndexPath(packageSha256);
+    if (existsSync(index)) return;
+    const paths = ["scenario.yaml", ...Object.keys(extraFiles)].sort();
+    const temporary = index + "." + randomUUID() + ".tmp";
+    try {
+      writeFileSync(temporary, JSON.stringify({ paths, digest: sha256Json([packageSha256, paths]) }), "utf8");
+      renameSync(temporary, index);
+    } finally {
+      rmSync(temporary, { force: true });
+    }
+  }
+
+  private writePackageDirectory(
     packageSha256: string,
     manifestYaml: string,
     extraFiles: Record<string, string> = {},
@@ -1116,17 +1145,69 @@ export class TestLabStore {
 
   listPackageFiles(packageSha256: string): string[] {
     if (!SHA256_RE.test(packageSha256)) return [];
+    const index = this.snapshotIndexPath(packageSha256);
+    if (lstatSync(index, { throwIfNoEntry: false })?.isFile()) {
+      try {
+        const { paths, digest } = JSON.parse(readFileSync(index, "utf8"));
+        if (Array.isArray(paths) && paths.includes("scenario.yaml") &&
+            paths.every(p => typeof p === "string" && isSafeRelativePath(p)) &&
+            digest === sha256Json([packageSha256, paths])) return paths;
+      } catch {
+        // A missing or unreadable index is equivalent to a pre-index package.
+      }
+    }
+    const cached = this.legacyPackagePaths.get(packageSha256);
+    if (cached) return [...cached];
     const dir = path.join(this.artifactsDir, "packages", packageSha256);
     const files = this.walkFilesRelative(dir);
-    return files.length > 0 ? files : ["scenario.yaml"];
+    if (!files.length) return ["scenario.yaml"];
+    if (cached === null || !files.some(p => p.startsWith("variants/"))) return files;
+    const verified = this.recoverLegacyPackagePaths(packageSha256, files);
+    if (this.legacyPackagePaths.size >= 256) {
+      this.legacyPackagePaths.delete(this.legacyPackagePaths.keys().next().value!);
+    }
+    this.legacyPackagePaths.set(packageSha256, verified);
+    // Leave ambiguous packages visible for manual recovery. Inheritance still
+    // requires an exact SHA and never silently discards an authored file.
+    return verified ? [...verified] : files;
+  }
+
+  private recoverLegacyPackagePaths(hash: string, paths: string[]): string[] | null {
+    const { "scenario.yaml": yaml, ...files } = this.readPackageFiles(hash, paths)?.files ?? {};
+    if (!yaml) return null;
+    const matches = (entries: Record<string, string>) => computePackageSha256(yaml, entries) === hash;
+    if (matches(files)) return ["scenario.yaml", ...Object.keys(files)].sort();
+    const base = Object.fromEntries(Object.entries(files).filter(([p]) => !p.startsWith("variants/")));
+    if (matches(base)) return ["scenario.yaml", ...Object.keys(base)].sort();
+    // Old plans did not record whether a script already existed. Try one
+    // deterministic candidate with job paths removed, never a subset search.
+    const jobs = this.db.prepare(`
+      SELECT DISTINCT json_extract(n.value, '$.spec.script_path') AS script
+        FROM comparison_campaigns c JOIN scenario_versions v ON v.version_id = c.version_id
+        JOIN json_each(c.plan_nodes_json) n
+       WHERE v.package_sha256 = ? AND json_extract(n.value, '$.lab_run_id') IS NOT NULL
+         AND json_extract(n.value, '$.spec.script_path') LIKE 'variants/%'
+    `).all(hash);
+    for (const job of jobs) delete files[String(job.script)];
+    return matches(files) ? ["scenario.yaml", ...Object.keys(files)].sort() : null;
   }
 
   readPackageBundle(packageSha256: string): PackageBundleRecord | null {
+    return this.readPackageFiles(packageSha256);
+  }
+
+  private verifiedSnapshotFiles(version: ScenarioVersionRecord): Record<string, string> | null {
+    const { package_sha256: hash, package_files: paths } = version;
+    const { "scenario.yaml": yaml, ...files } = this.readPackageFiles(hash, paths)?.files ?? {};
+    return yaml && computePackageSha256(yaml, files) === hash ? files : null;
+  }
+
+  private readPackageFiles(packageSha256: string, selected?: readonly string[]): PackageBundleRecord | null {
     if (!SHA256_RE.test(packageSha256)) return null;
     const dir = path.join(this.artifactsDir, "packages", packageSha256);
     if (!existsSync(dir)) return null;
     const realDir = realpathSync(dir);
-    const relPaths = this.walkFilesRelative(dir, dir, realDir);
+    const relPaths = selected ?? this.walkFilesRelative(dir, dir, realDir);
     if (relPaths.length === 0) return null;
     const files = Object.create(null) as Record<string, string>;
     for (const rel of relPaths) {
@@ -1150,7 +1231,7 @@ export class TestLabStore {
     if (!version) {
       throw new NotFoundError(`Nie znaleziono wersji '${versionId}'.`);
     }
-    return this.listPackageFiles(version.package_sha256);
+    return [...version.package_files];
   }
 
   readVersionPackageFile(
@@ -1989,37 +2070,6 @@ export class TestLabStore {
     // Editing metadata may omit the package. Explicit bundles (including {}),
     // candidate publications and catalog snapshots remain complete replacements.
     const inheritFiles = input.package_files == null && !isCandidatePublish && !input.catalog_managed;
-    let extraFiles = suppliedFiles;
-    if (inheritFiles) {
-      const previousHash = existingScenario.latest_version.package_sha256;
-      const previous = this.readPackageBundle(previousHash);
-      const { "scenario.yaml": previousManifest, ...files } = previous?.files ?? {};
-      const matchesSnapshot = (candidate: Record<string, string>) =>
-        previousManifest && computePackageSha256(previousManifest, candidate) === previousHash;
-      let inherited = files;
-      if (!matchesSnapshot(inherited)) {
-        // Campaigns append execution scripts under variants/ after the original
-        // hash is fixed. A package can also contain authored variants there.
-        inherited = Object.fromEntries(Object.entries(files).filter(([key]) => !key.startsWith("variants/")));
-        if (!matchesSnapshot(inherited)) {
-          const jobs = this.db.prepare(`
-            SELECT DISTINCT json_extract(n.value, '$.spec.script_path') AS script
-              FROM comparison_campaigns c JOIN scenario_versions v ON v.version_id = c.version_id
-              JOIN json_each(c.plan_nodes_json) n
-             WHERE v.package_sha256 = ? AND json_extract(n.value, '$.lab_run_id') IS NOT NULL
-               AND json_extract(n.value, '$.spec.script_path') LIKE 'variants/%'
-          `).all(previousHash);
-          for (const job of jobs) delete files[String(job.script)];
-          if (!matchesSnapshot(files)) {
-            throw new ValidationError("Nie można odtworzyć pełnego pakietu poprzedniej wersji. Prześlij komplet plików.");
-          }
-          inherited = files;
-        }
-      }
-      extraFiles = { ...inherited, ...suppliedFiles };
-    }
-    if (isCandidatePublish) validatePublishedCandidateFiles(manifest, extraFiles);
-    const packageSha256 = computePackageSha256(manifestYaml, extraFiles);
     const author =
       typeof input.author === "string" && input.author.trim().length > 0
         ? input.author.trim()
@@ -2061,31 +2111,49 @@ export class TestLabStore {
     });
     const nextQualStatus = isCandidatePublish ? "pending_verification" : "draft";
 
+    const findReplay = () => {
+      if (!key) return null;
+      const previous = this.db.prepare(
+        "SELECT version_id, scenario_id, request_payload_hash FROM scenario_versions WHERE idempotency_key = ?",
+      ).get(key);
+      if (!previous) return null;
+      if (previous.scenario_id !== scenarioId || previous.request_payload_hash !== payloadHash) {
+        throw new ConflictError(
+          "Klucz idempotencji został już użyty dla innej treści wersji.",
+          "IDEMPOTENCY_CONFLICT",
+        );
+      }
+      return String(previous.version_id);
+    };
+    // A replay refers to the version originally saved, not to the current
+    // package. Do not copy, validate or persist a later revision's files.
+    const savedId = findReplay();
+    if (savedId) {
+      const scenario = existingScenario.versions.some(v => v.version_id === savedId)
+        ? existingScenario : this.getScenario(scenarioId);
+      const version = scenario?.versions.find(v => v.version_id === savedId);
+      if (!scenario || !version) throw new NotFoundError(`Nie znaleziono zapisanej wersji '${savedId}'.`);
+      return { scenario, version, reused: true };
+    }
+
+    let extraFiles = suppliedFiles;
+    if (inheritFiles) {
+      const files = this.verifiedSnapshotFiles(existingScenario.latest_version);
+      if (!files) {
+        throw new ValidationError("Nie można odtworzyć pełnego pakietu poprzedniej wersji. Prześlij komplet plików.");
+      }
+      extraFiles = { ...files, ...suppliedFiles };
+    }
+    if (isCandidatePublish) validatePublishedCandidateFiles(manifest, extraFiles);
+    const packageSha256 = computePackageSha256(manifestYaml, extraFiles);
+
     // Write content-addressed package atomically BEFORE committing SQLite transaction.
     this.writePackageSnapshot(packageSha256, manifestYaml, extraFiles);
 
     const outcome = this.runInTransaction(() => {
-      if (key) {
-        const existingByKey = this.db
-          .prepare(
-            "SELECT version_id, scenario_id, request_payload_hash FROM scenario_versions WHERE idempotency_key = ?",
-          )
-          .get(key) as
-          | { version_id: string; scenario_id: string; request_payload_hash: string | null }
-          | undefined;
-        if (existingByKey) {
-          if (
-            existingByKey.scenario_id !== scenarioId ||
-            existingByKey.request_payload_hash !== payloadHash
-          ) {
-            throw new ConflictError(
-              "Klucz idempotencji został już użyty dla innej treści wersji.",
-              "IDEMPOTENCY_CONFLICT",
-            );
-          }
-          return { versionId: existingByKey.version_id, reused: true };
-        }
-      }
+      // Another writer may have committed between the first lookup and BEGIN.
+      const replay = findReplay();
+      if (replay) return { versionId: replay, reused: true };
 
       const row = this.db
         .prepare("SELECT latest_version_number FROM scenarios WHERE scenario_id = ?")
@@ -12550,7 +12618,7 @@ export class TestLabStore {
               },
             ];
 
-    const versionFiles = new Set(this.listPackageFiles(version.package_sha256));
+    const versionFiles = new Set(version.package_files);
     const studyPyFile = this.readVersionPackageFile(version.version_id, version.entrypoint);
     const refMx3File = versionFiles.has("reference.mx3")
       ? this.readVersionPackageFile(version.version_id, "reference.mx3")
@@ -12661,6 +12729,13 @@ export class TestLabStore {
         const existingHit = resolveExistingByIdempotencyKey();
         if (existingHit) {
           return existingHit;
+        }
+
+        // Pin a verifiable pre-index package before the first append. Otherwise
+        // a reused script would become ambiguous after the next Hub restart.
+        if (!existsSync(this.snapshotIndexPath(version.package_sha256))) {
+          const files = this.verifiedSnapshotFiles(version);
+          if (files) this.writeSnapshotIndex(version.package_sha256, files);
         }
 
         const campaignId = `cmp_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
