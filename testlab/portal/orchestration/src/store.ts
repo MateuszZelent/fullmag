@@ -5063,7 +5063,14 @@ export class TestLabStore {
     return this.liveFrames.get(attemptId) ?? null;
   }
 
-  completeAttempt(attemptId: string, req: WorkerCompleteAttemptRequest): LabRunRecord {
+  completeAttempt(
+    attemptId: string,
+    req: WorkerCompleteAttemptRequest,
+    serverTrust?: {
+      readonly trustedEquivalentBinaryCommitSha?: string | null;
+      readonly trustedEquivalentCheckoutCommitSha?: string | null;
+    },
+  ): LabRunRecord {
     if (req.status !== "completed" && req.status !== "failed" && req.status !== "cancelled") {
       throw new ValidationError("status musi mieć wartość 'completed', 'failed' albo 'cancelled'.", [
         {
@@ -6015,11 +6022,34 @@ export class TestLabStore {
         if (gitSha.length >= 7 && binSha.startsWith(gitSha)) return true;
         return false;
       };
+      // Server-only trust granted strictly when the authenticated host provisioner
+      // proved via git diff that every change between buildCommit and checkoutSha
+      // lies outside solver/runtime code (e.g. testlab/ or docs/) on a clean tree.
+      const trustedBinarySha =
+        typeof serverTrust?.trustedEquivalentBinaryCommitSha === "string" &&
+        /^[0-9a-f]{7,40}$/i.test(serverTrust.trustedEquivalentBinaryCommitSha.trim())
+          ? serverTrust.trustedEquivalentBinaryCommitSha.trim().toLowerCase()
+          : null;
+      const trustedCheckoutSha =
+        typeof serverTrust?.trustedEquivalentCheckoutCommitSha === "string" &&
+        /^[0-9a-f]{7,40}$/i.test(serverTrust.trustedEquivalentCheckoutCommitSha.trim())
+          ? serverTrust.trustedEquivalentCheckoutCommitSha.trim().toLowerCase()
+          : null;
+      const binaryTrustedForSha = (gitSha: string, binSha: string): boolean => {
+        if (binaryMatchesGit(gitSha, binSha)) return true;
+        return Boolean(
+          trustedBinarySha &&
+            trustedCheckoutSha &&
+            !Boolean(Number(attempt.target_dirty ?? 0)) &&
+            binaryMatchesGit(gitSha, trustedCheckoutSha) &&
+            binaryMatchesGit(binSha, trustedBinarySha),
+        );
+      };
       const checkoutShaForBinaryCheck = reportedCompleteSha ?? stageReportedSha;
       const hasBinaryCommitMismatch = Boolean(
         checkoutShaForBinaryCheck &&
           buildCommit &&
-          !binaryMatchesGit(checkoutShaForBinaryCheck, buildCommit),
+          !binaryTrustedForSha(checkoutShaForBinaryCheck, buildCommit),
       );
       const hasCommitMismatch =
         Boolean(Number(attempt.commit_mismatch ?? 0)) ||
@@ -6032,7 +6062,7 @@ export class TestLabStore {
         Boolean(
           requestedShaAtComplete &&
             buildCommit &&
-            !binaryMatchesGit(requestedShaAtComplete, buildCommit),
+            !binaryTrustedForSha(requestedShaAtComplete, buildCommit),
         );
 
       const executedCommitDate =

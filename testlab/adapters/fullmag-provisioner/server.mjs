@@ -705,10 +705,22 @@ export async function canReuseBackendContainer({
   checkCommit = backendContainerMatchesCommit,
 }) {
   if (!target?.running || !backendContainer || !target.backend_healthy) {
-    return { reusable: false, reason: "kontener backendu nie jest zdrowy (healthy)", note: null };
+    return {
+      reusable: false,
+      reason: "kontener backendu nie jest zdrowy (healthy)",
+      note: null,
+      liveCommit: null,
+      exact: false,
+    };
   }
   if (gpuAccess === "required" && !checkGpu(backendContainer)) {
-    return { reusable: false, reason: "kontener backendu nie ma podpiętego GPU (--gpu-access required)", note: null };
+    return {
+      reusable: false,
+      reason: "kontener backendu nie ma podpiętego GPU (--gpu-access required)",
+      note: null,
+      liveCommit: null,
+      exact: false,
+    };
   }
   const commitCheck = await checkCommit(backendContainer, frontendNetwork, target.commit_sha, {
     repoPath: target.path || mainRepo,
@@ -716,14 +728,21 @@ export async function canReuseBackendContainer({
   });
   const commitOk = typeof commitCheck === "boolean" ? commitCheck : Boolean(commitCheck?.matches);
   const commitNote = typeof commitCheck === "object" && commitCheck ? (commitCheck.note ?? null) : null;
+  const liveCommit =
+    typeof commitCheck === "object" && commitCheck && typeof commitCheck.liveCommit === "string"
+      ? commitCheck.liveCommit.trim().toLowerCase()
+      : null;
+  const exactMatch = typeof commitCheck === "boolean" ? commitCheck : Boolean(commitCheck?.exact);
   if (!commitOk) {
     return {
       reusable: false,
       reason: `binaria w kontenerze ${backendContainer} nie odpowiadają docelowemu commitowi ${String(target.commit_sha || "").slice(0, 12)}`,
       note: null,
+      liveCommit,
+      exact: false,
     };
   }
-  return { reusable: true, reason: null, note: commitNote };
+  return { reusable: true, reason: null, note: commitNote, liveCommit, exact: exactMatch };
 }
 
 function buildEphemeralDir(attemptId) {
@@ -1159,6 +1178,8 @@ async function executeProvisionJob(job) {
     );
 
     let reused = false;
+    let verifiedBinaryCommitSha = null;
+    let solverEquivalentCheckoutSha = null;
     let frontendPort = target.frontend_port;
     let frontendContainer = target.frontend_container;
     let backendContainer = target.backend_container;
@@ -1175,6 +1196,10 @@ async function executeProvisionJob(job) {
         });
         if (reuseCheck.reusable) {
           reused = true;
+          verifiedBinaryCommitSha = reuseCheck.liveCommit ?? null;
+          if (!reuseCheck.exact && !target.dirty && verifiedBinaryCommitSha && target.commit_sha) {
+            solverEquivalentCheckoutSha = String(target.commit_sha).trim().toLowerCase();
+          }
           const equivNote = reuseCheck.note ? ` (${reuseCheck.note})` : "";
           pushLog(
             `[PROVISIONER] Tryb headless — ponowne użycie zdrowego backendu ${backendContainer} w grupie ${target.compose_project}${equivNote}.`,
@@ -1315,6 +1340,8 @@ async function executeProvisionJob(job) {
         target_url: targetUrl,
         backend_api_url: backendApiUrl,
         reused_running_group: reused,
+        binary_commit_sha: verifiedBinaryCommitSha,
+        solver_equivalent_checkout_sha: solverEquivalentCheckoutSha,
         backend_container: backendContainer ?? null,
         ephemeral_dir: ephemeralDir,
         results_dir: ephemeralDir ? `${ephemeralDir}/results` : null,

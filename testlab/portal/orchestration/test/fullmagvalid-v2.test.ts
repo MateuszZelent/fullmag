@@ -710,6 +710,175 @@ describe("FullMagValid v2: Graduated Evidence Tiers, Regression Summary & CI Ing
     });
   });
 
+  it("accepts server-trusted solver-equivalent binary commits on clean checkouts and rejects untrusted binary SHAs", () => {
+    withStore((store) => {
+      const ref = store.registerReferenceArtifact({
+        name: "ref-equiv-bin",
+        unit: "1",
+        source_description: "Unit test reference",
+        approved_by: "physicist",
+        data: { mx: 1.0 },
+      });
+      store.syncDeclarativeCatalog([
+        {
+          scenario_id: "equiv-fdm-solver",
+          title: "Equivalent Binary FDM Solver",
+          goal: "Verify server-trusted solver-equivalent binary reuse.",
+          mode: "solver_headless",
+          target: "fullmag-solver",
+          profile: "fullmag-solver-cpu",
+          test_level: "physics_validation",
+          purposes: ["regression"],
+          product_area: "fdm",
+          evidence_tier: "runtime_solver",
+          execution_adapter: "fullmag_solver",
+          requested_lane: "fdm_cpu",
+          steps: [{ step_id: "s1", action: "Run FDM" }],
+          assertions: [
+            { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+            {
+              assertion_id: "a2",
+              step_id: "s1",
+              kind: "numeric.close",
+              actual: { artifact: "observables.json", field: "mx" },
+              reference: { field: "mx", sha256: ref.sha256 },
+              unit: "1",
+              atol: 1e-3,
+              rtol: 1e-3,
+            },
+          ],
+        },
+      ]);
+      store.registerWorker({
+        worker_id: "w-cpu-equiv",
+        worker_type: "runner-solver",
+        capabilities: ["cpu"],
+        environment_ids: ["env-fullmag-solver"],
+      });
+
+      const checkoutSha = "3".repeat(40);
+      const binarySha = "4".repeat(40);
+
+      // 1. Server-trusted solver-equivalent binary commit passes cleanly
+      const enqTrusted = store.enqueueRun({
+        scenario_id: "equiv-fdm-solver",
+        environment_id: "env-fullmag-solver",
+        requested_lane: "fdm_cpu",
+        target_commit: checkoutSha,
+        force_rerun: true,
+      });
+      assert.equal(enqTrusted.reused, false);
+      const claimTrusted = store.claimNextAttempt({
+        worker_id: "w-cpu-equiv",
+        worker_type: "runner-solver",
+        capabilities: ["cpu"],
+        environment_ids: ["env-fullmag-solver"],
+      })!;
+      assert.ok(claimTrusted);
+      store.uploadAttemptArtifact(claimTrusted.attempt_id, {
+        worker_id: "w-cpu-equiv",
+        lease_token: claimTrusted.lease_token,
+        lease_generation: claimTrusted.lease_generation,
+        kind: "json",
+        relative_path: "observables.json",
+        content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ unit: "1", mx: 1.0 }), "utf8").toString("base64"),
+      });
+      const completedTrusted = store.completeAttempt(
+        claimTrusted.attempt_id,
+        {
+          worker_id: "w-cpu-equiv",
+          lease_token: claimTrusted.lease_token,
+          lease_generation: claimTrusted.lease_generation,
+          status: "completed",
+          target_confirmed_stopped: true,
+          verify_artifacts: true,
+          solver_completed: true,
+          executed_commit_sha: checkoutSha,
+          target_execution_id: "run-session-trusted-1",
+          resolved_profile: "fullmag-solver-cpu",
+          resolved_lane: "fdm_cpu",
+          solver_duration_ms: 50,
+          build_identity: {
+            built_at_utc: "2026-12-12T13:49:18Z",
+            git_commit: binarySha,
+            worktree_state: "clean",
+            source_snapshot_sha256: "f".repeat(64),
+          },
+          telemetry: {
+            target_execution_id: "run-session-trusted-1",
+            requested_profile: "fullmag-solver-cpu",
+            resolved_profile: "fullmag-solver-cpu",
+            telemetry_profile_version: "telemetry/v1-cpu",
+            telemetry_complete: true,
+            missing_required_metrics: [],
+            cpu_time_s: 0.1,
+            cpu_avg_pct: 40,
+            cpu_peak_pct: 50,
+            ram_peak_bytes: 1024 * 1024,
+            gpu_device_id: null,
+            gpu_driver_version: null,
+            gpu_avg_util_pct: null,
+            gpu_peak_util_pct: null,
+            vram_peak_bytes: null,
+            telemetry_jsonl_path: null,
+            telemetry_jsonl_sha256: null,
+          },
+        },
+        {
+          trustedEquivalentBinaryCommitSha: binarySha,
+          trustedEquivalentCheckoutCommitSha: checkoutSha,
+        },
+      );
+      assert.equal(completedTrusted.verdict, "passed");
+      assert.equal(completedTrusted.commit_mismatch, false);
+
+      // 2. Different/untrusted binary SHA must still fail closed with BINARY_COMMIT_MISMATCH
+      const enqWrongBin = store.enqueueRun({
+        scenario_id: "equiv-fdm-solver",
+        environment_id: "env-fullmag-solver",
+        requested_lane: "fdm_cpu",
+        target_commit: checkoutSha,
+        force_rerun: true,
+      });
+      assert.equal(enqWrongBin.reused, false);
+      const claimWrongBin = store.claimNextAttempt({
+        worker_id: "w-cpu-equiv",
+        worker_type: "runner-solver",
+        capabilities: ["cpu"],
+        environment_ids: ["env-fullmag-solver"],
+      })!;
+      assert.ok(claimWrongBin);
+      const completedWrongBin = store.completeAttempt(
+        claimWrongBin.attempt_id,
+        {
+          worker_id: "w-cpu-equiv",
+          lease_token: claimWrongBin.lease_token,
+          lease_generation: claimWrongBin.lease_generation,
+          status: "completed",
+          target_confirmed_stopped: true,
+          verify_artifacts: true,
+          solver_completed: true,
+          executed_commit_sha: checkoutSha,
+          target_execution_id: "run-session-wrong-1",
+          resolved_lane: "fdm_cpu",
+          build_identity: {
+            built_at_utc: "2026-12-12T13:49:18Z",
+            git_commit: "5".repeat(40),
+            worktree_state: "clean",
+            source_snapshot_sha256: "f".repeat(64),
+          },
+        },
+        {
+          trustedEquivalentBinaryCommitSha: binarySha,
+          trustedEquivalentCheckoutCommitSha: checkoutSha,
+        },
+      );
+      assert.equal(completedWrongBin.verdict, "infra_error");
+      assert.equal(completedWrongBin.commit_mismatch, true);
+    });
+  });
+
   it("coalesces batch remote ref upserts into at most one SSE event and emits zero events when unchanged", () => {
     withStore((store) => {
       const remoteEvents: unknown[] = [];

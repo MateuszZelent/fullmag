@@ -626,8 +626,14 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     readonly attached_network: string | null;
     readonly attached_container: string | null;
   }
+  interface AttemptVerifiedBinaryTrust {
+    readonly binary_commit_sha: string;
+    readonly checkout_commit_sha: string;
+  }
+  const COMMIT_SHA_HEX_RE = /^[0-9a-f]{7,40}$/i;
   const provisionJobs = new Map<string, ProvisionJob>();
   const attemptProvisionRecords = new Map<string, AttemptProvisionRecord>();
+  const attemptVerifiedBinaryTrust = new Map<string, AttemptVerifiedBinaryTrust>();
   let provisionSeq = 0;
 
   const pruneProvisionMaps = () => {
@@ -647,6 +653,11 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
       const oldest = attemptProvisionRecords.keys().next().value;
       if (!oldest) break;
       attemptProvisionRecords.delete(oldest);
+    }
+    while (attemptVerifiedBinaryTrust.size > 500) {
+      const oldest = attemptVerifiedBinaryTrust.keys().next().value;
+      if (!oldest) break;
+      attemptVerifiedBinaryTrust.delete(oldest);
     }
   };
 
@@ -1261,6 +1272,23 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                     ? r.attached_container.trim()
                     : null,
               });
+              const verifiedBinSha =
+                typeof r.binary_commit_sha === "string" && COMMIT_SHA_HEX_RE.test(r.binary_commit_sha.trim())
+                  ? r.binary_commit_sha.trim().toLowerCase()
+                  : null;
+              const verifiedEquivCheckoutSha =
+                typeof r.solver_equivalent_checkout_sha === "string" &&
+                COMMIT_SHA_HEX_RE.test(r.solver_equivalent_checkout_sha.trim())
+                  ? r.solver_equivalent_checkout_sha.trim().toLowerCase()
+                  : null;
+              if (verifiedBinSha && verifiedEquivCheckoutSha && r.dirty !== true) {
+                attemptVerifiedBinaryTrust.set(job.attempt_id, {
+                  binary_commit_sha: verifiedBinSha,
+                  checkout_commit_sha: verifiedEquivCheckoutSha,
+                });
+              } else {
+                attemptVerifiedBinaryTrust.delete(job.attempt_id);
+              }
             } else if (job.mode === "cleanup" && job.status === "ready") {
               attemptProvisionRecords.delete(job.attempt_id);
             }
@@ -2873,10 +2901,21 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const binding = authenticateWorker(req);
             const body = await readJsonBody<WorkerCompleteAttemptRequest>(req);
             assertBoundWorkerIdentity(binding, body.worker_id);
-            let run = store.completeAttempt(completeMatch[1]!, {
-              ...body,
-              worker_id: binding.worker_id,
-            });
+            const verifiedBinaryTrust = attemptVerifiedBinaryTrust.get(completeMatch[1]!) ?? null;
+            let run = store.completeAttempt(
+              completeMatch[1]!,
+              {
+                ...body,
+                worker_id: binding.worker_id,
+              },
+              verifiedBinaryTrust
+                ? {
+                    trustedEquivalentBinaryCommitSha: verifiedBinaryTrust.binary_commit_sha,
+                    trustedEquivalentCheckoutCommitSha: verifiedBinaryTrust.checkout_commit_sha,
+                  }
+                : undefined,
+            );
+            attemptVerifiedBinaryTrust.delete(completeMatch[1]!);
             if (githubIssuesSync.enabled) {
               try {
                 const result = store.getAttemptResult(completeMatch[1]!);

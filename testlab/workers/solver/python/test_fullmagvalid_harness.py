@@ -1,9 +1,12 @@
 """Regression checks for the native evidence consumed by the FullMagValid worker."""
+import hashlib
 import json
 import math
 import os
+import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -859,6 +862,199 @@ class NativeStageEvidenceTests(unittest.TestCase):
         self.assertEqual(found[0]["point_count"], 2)
         (m / ".zattrs").write_text(json.dumps({"quantity_id": "H_eff", "units": "A/m"}))
         self.assertIsNone(_read_zarr_final_magnetization(self.root))
+
+
+class FakeNativeProblem:
+    """Top-level picklable Problem stand-in for fullmag-bin subprocess tests."""
+
+    def __init__(self, *, backend: str = "fem", device: str = "gpu", precision: str = "double"):
+        self.runtime = SimpleNamespace(
+            backend_target=backend,
+            device_target=device,
+            execution_precision=precision,
+        )
+        self.study = None
+        self.magnets = []
+
+
+class FullmagBinExecutionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _write_attested_artifacts(self, run_dir: Path, *, run_id: str = "run-session-1234-42", gpu: str | None = GPU_A):
+        art_dir = run_dir / "artifacts"
+        art_dir.mkdir(parents=True, exist_ok=True)
+        meta, _ = native_records(run_dir, run_id=run_id, gpu=gpu)
+        meta["build_identity"] = {
+            "git_commit": "e9ef8e07877bb368540464046b3ac9ec998882bc",
+            "built_at_utc": "2026-12-12T13:49:18Z",
+            "source_snapshot_sha256": "a" * 64,
+            "worktree_state": "clean",
+        }
+        meta_bytes = json.dumps(meta).encode("utf-8")
+        (art_dir / "metadata.json").write_bytes(meta_bytes)
+        (run_dir / "fullmag-run.json").write_text(json.dumps({"run_id": run_id}), encoding="utf-8")
+        attestation = {
+            "schema": "fullmag.run_artifact_attestation.v1",
+            "status": "completed",
+            "exit_code": 0,
+            "run_id": run_id,
+            "session_id": "session-1234-42",
+            "source_sha256": "b" * 64,
+            "metadata_relative_path": "artifacts/metadata.json",
+            "metadata_sha256": hashlib.sha256(meta_bytes).hexdigest(),
+            "manifest_sha256": "c" * 64,
+        }
+        (run_dir / ".fullmag-run-artifacts.v1.json").write_text(json.dumps(attestation), encoding="utf-8")
+        return art_dir
+
+    def test_run_artifact_attestation_binds_metadata_sha256_and_rejects_tampering(self):
+        run_dir = self.root / "attested"
+        art_dir = self._write_attested_artifacts(run_dir, run_id="run-session-99-1", gpu=GPU_A)
+        observed = _read_native_stage_provenance(SimpleNamespace(output_dir=str(run_dir)), run_dir)
+        self.assertEqual(observed["run_id"], "run-session-99-1")
+        self.assertEqual(observed["backend"], "fdm")
+        self.assertEqual(observed["device"], "gpu")
+        self.assertEqual(observed["gpu_uuid"], GPU_A)
+        self.assertEqual(observed["build_identity"]["git_commit"], "e9ef8e07877bb368540464046b3ac9ec998882bc")
+
+        # Tampering with metadata.json after attestation must fail closed.
+        tampered = json.loads((art_dir / "metadata.json").read_text(encoding="utf-8"))
+        tampered["execution_provenance"]["precision"] = "single"
+        (art_dir / "metadata.json").write_text(json.dumps(tampered), encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+            _read_native_stage_provenance(SimpleNamespace(output_dir=str(run_dir)), run_dir)
+
+    def test_execute_captured_study_runs_real_problem_via_fullmag_bin_and_reads_4lane_artifacts(self):
+        fake_bin = self.root / "fake-fullmag-bin"
+        fake_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import hashlib, json, runpy, sys\n"
+            "from pathlib import Path\n"
+            "runner_py = Path(sys.argv[1])\n"
+            "out_idx = sys.argv.index('--output-dir') + 1\n"
+            "out_dir = Path(sys.argv[out_idx]).resolve()\n"
+            "ns = runpy.run_path(str(runner_py))\n"
+            "prob = ns['problem']\n"
+            "until = ns.get('DEFAULT_UNTIL')\n"
+            "assert prob.runtime.backend_target == 'fem'\n"
+            "assert prob.runtime.device_target == 'gpu'\n"
+            "assert abs(until - 1.0e-17) < 1e-30\n"
+            "art_dir = out_dir / 'artifacts'\n"
+            "art_dir.mkdir(parents=True, exist_ok=True)\n"
+            "run_id = 'run-session-777-1'\n"
+            "storage = {'run_id': run_id, 'output_dir': str(out_dir), 'data_format': 'zarr'}\n"
+            "(out_dir / 'output-storage.json').write_text(json.dumps({\n"
+            "    'schema': 'fullmag.output_storage.resolved.v1', 'state': 'succeeded', 'resolved': storage\n"
+            "}))\n"
+            "(out_dir / 'fullmag-run.json').write_text(json.dumps({'run_id': run_id}))\n"
+            "meta = {\n"
+            "    'status': 'completed',\n"
+            "    'build_identity': {\n"
+            "        'git_commit': 'e9ef8e07877bb368540464046b3ac9ec998882bc',\n"
+            "        'built_at_utc': '2026-12-12T13:49:18Z',\n"
+            "        'source_snapshot_sha256': 'd' * 64,\n"
+            "        'worktree_state': 'clean',\n"
+            "    },\n"
+            "    'demag_runtime': {'model': 'airbox', 'boundary_variant': 'robin'},\n"
+            "    'execution_provenance': {\n"
+            "        'execution_engine': 'fem_native_gpu',\n"
+            "        'precision': 'double',\n"
+            "        'resolved_integrator': 'rk4',\n"
+            "        'device_name': 'NVIDIA GeForce RTX 3080',\n"
+            "        'gpu_selection': {'resolved_gpu_uuid': " + repr(GPU_A) + ", 'resolved_gpu_name': 'NVIDIA GeForce RTX 3080'},\n"
+            "        'execution_resolution': {\n"
+            "            'resolved_execution': {'backend': 'fem', 'device': 'gpu', 'precision': 'double', 'mode': 'strict'},\n"
+            "            'fallback_occurred': False,\n"
+            "            'fallback_reason': None,\n"
+            "        },\n"
+            "    },\n"
+            "    'problem_meta': {'runtime_metadata': {'resolved_output_storage': storage}},\n"
+            "}\n"
+            "meta_bytes = json.dumps(meta).encode('utf-8')\n"
+            "(art_dir / 'metadata.json').write_bytes(meta_bytes)\n"
+            "(out_dir / '.fullmag-run-artifacts.v1.json').write_text(json.dumps({\n"
+            "    'schema': 'fullmag.run_artifact_attestation.v1',\n"
+            "    'status': 'completed',\n"
+            "    'exit_code': 0,\n"
+            "    'run_id': run_id,\n"
+            "    'session_id': 'session-777-1',\n"
+            "    'source_sha256': 'e' * 64,\n"
+            "    'metadata_relative_path': 'artifacts/metadata.json',\n"
+            "    'metadata_sha256': hashlib.sha256(meta_bytes).hexdigest(),\n"
+            "    'manifest_sha256': 'f' * 64,\n"
+            "}))\n"
+            "(art_dir / 'scalars.csv').write_text(\n"
+            "    'step,time,solver_dt,mx,my,mz,E_ex,E_demag,E_ext,E_ani,E_total\\n'\n"
+            "    '1,1.0e-17,1.0e-17,1.0,0.0,0.0,0.0,1.061032953945969e-21,0.0,0.0,1.061032953945969e-21\\n'\n"
+            ")\n"
+            "(art_dir / 'm_final.json').write_text(json.dumps({'values': [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]}))\n"
+            "print(json.dumps({'status': 'completed', 'workspace_dir': str(out_dir), 'artifact_dir': str(art_dir)}))\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+
+        class ForbiddenSim:
+            def __init__(self, _):
+                raise AssertionError("Simulation.run must not be called when fullmag-bin handles real Problem")
+
+        out_dir = self.root / "study_out"
+        stages = [SimpleNamespace(stage_id="stage_1", problem=FakeNativeProblem(), default_until_seconds=1.0e-17)]
+        env = {
+            "FULLMAG_BIN": str(fake_bin),
+            "TESTLAB_ALLOCATED_GPU_UUID": GPU_A,
+            "PYTHONPATH": str(Path(__file__).resolve().parent),
+        }
+        with patch.dict(os.environ, env, clear=False):
+            execute_captured_study(
+                fm_module=SimpleNamespace(Problem=FakeNativeProblem, Simulation=ForbiddenSim),
+                captured_stages=stages,
+                workspace_problem=None,
+                script_globals={},
+                out_dir=out_dir,
+                spec={"discretization": "fem", "device": "gpu", "precision": "double"},
+            )
+        obs = json.loads((out_dir / "observables.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(obs["e_demag_final"], 1.061032953945969e-21, places=30)
+        self.assertAlmostEqual(obs["mx_final"], 1.0)
+        exec_rec = json.loads((out_dir / "fullmag_execution.json").read_text(encoding="utf-8"))
+        self.assertEqual(exec_rec["resolved_lane"], "fem_gpu")
+        self.assertEqual(exec_rec["run_id"], "run-session-777-1")
+        self.assertEqual(exec_rec["confirmed_gpu_uuid"], GPU_A)
+        self.assertEqual(exec_rec["resolved_solver_spec"]["fem_demag"], "poisson_robin")
+        self.assertEqual(exec_rec["build_identity"]["git_commit"], "e9ef8e07877bb368540464046b3ac9ec998882bc")
+
+    def test_fullmag_bin_nonzero_exit_fails_closed_without_fallback(self):
+        fail_bin = self.root / "fail-fullmag-bin"
+        fail_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stderr.write('native FEM GPU unavailable\\n')\n"
+            "sys.exit(14)\n",
+            encoding="utf-8",
+        )
+        fail_bin.chmod(fail_bin.stat().st_mode | stat.S_IXUSR)
+
+        class ForbiddenSim:
+            def __init__(self, _):
+                raise AssertionError("Must never fall back to Simulation.run on fullmag-bin failure")
+
+        stages = [SimpleNamespace(stage_id="stage_1", problem=FakeNativeProblem(), default_until_seconds=1.0e-17)]
+        env = {"FULLMAG_BIN": str(fail_bin), "PYTHONPATH": str(Path(__file__).resolve().parent)}
+        with patch.dict(os.environ, env, clear=False):
+            with self.assertRaisesRegex(RuntimeError, "fullmag-bin failed for stage 'stage_1'"):
+                execute_captured_study(
+                    fm_module=SimpleNamespace(Problem=FakeNativeProblem, Simulation=ForbiddenSim),
+                    captured_stages=stages,
+                    workspace_problem=None,
+                    script_globals={},
+                    out_dir=self.root / "fail_out",
+                    spec={"discretization": "fem", "device": "gpu", "precision": "double"},
+                )
 
 
 if __name__ == "__main__":
