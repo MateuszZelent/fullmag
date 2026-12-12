@@ -16,6 +16,9 @@ https://{{DOMAIN}}:{{HTTPS_PORT}} {
 
     reverse_proxy 127.0.0.1:{{INTERNAL_PORT}} {
         flush_interval -1
+        transport http {
+            keepalive 30s
+        }
         header_up X-Forwarded-Proto https
         header_up Host {host}
     }

@@ -10,6 +10,7 @@ pub mod compute_queue;
 pub mod compute_allocations;
 pub mod gpus;
 pub mod instances;
+pub mod microlab;
 pub mod output_storage;
 pub mod realtime;
 pub mod runtime_service;

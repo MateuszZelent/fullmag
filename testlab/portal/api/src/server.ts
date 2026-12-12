@@ -4179,10 +4179,20 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const binding = authenticateWorker(req);
             const body = await readJsonBody<WorkerCompleteAttemptRequest>(req);
             assertBoundWorkerIdentity(binding, body.worker_id);
-            let run = store.completeAttempt(completeMatch[1]!, {
-              ...body,
-              worker_id: binding.worker_id,
-            });
+            const verifiedBinaryTrust = store.getAttemptVerifiedBinaryTrust(completeMatch[1]!);
+            let run = store.completeAttempt(
+              completeMatch[1]!,
+              {
+                ...body,
+                worker_id: binding.worker_id,
+              },
+              verifiedBinaryTrust
+                ? {
+                    trustedEquivalentBinaryCommitSha: verifiedBinaryTrust.binary_commit_sha,
+                    trustedEquivalentCheckoutCommitSha: verifiedBinaryTrust.checkout_commit_sha,
+                  }
+                : undefined,
+            );
             if (githubIssuesSync.enabled) {
               try {
                 const result = store.getAttemptResult(completeMatch[1]!);
@@ -4271,9 +4281,11 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
       }
     })();
   });
-  // Keep server idle timeout strictly above Undici/reverse-proxy client pool timeouts (4s–60s)
-  // so synchronous SQLite bursts never race pooled keep-alive requests with ECONNRESET.
-  server.keepAliveTimeout = 65_000;
-  server.headersTimeout = 66_000;
+  // Keep upstream HTTP/1.1 keep-alive connections open strictly longer than both
+  // Undici client pools (4s–60s) and Caddy's reverse_proxy idle pool (default 2m)
+  // so pooled POST requests never race a Node.js half-close (ECONNRESET / wsarecv / HTTP 502).
+  server.keepAliveTimeout = 130_000;
+  server.headersTimeout = 135_000;
+  server.requestTimeout = 300_000;
   return server;
 }
