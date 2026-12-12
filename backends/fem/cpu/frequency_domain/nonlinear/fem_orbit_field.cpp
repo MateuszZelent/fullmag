@@ -3,7 +3,7 @@
 #include "context.hpp"
 #include "core/fem_material_runtime.hpp"
 #include "cpu/mfem/interactions/effective_field.hpp"
-#include "cpu/mfem/interactions/exchange_field.hpp"
+#include "cpu/mfem/interactions/local_anisotropy_jacobian.hpp"
 #include "cpu/mfem/runtime/mfem_device.hpp"
 #include "cpu/mfem/runtime/mpi_init.hpp"
 
@@ -23,6 +23,8 @@ FemOrbitField::FemOrbitField(Context &context) : context_(context) {}
 
 bool FemOrbitField::prepare(std::string &error) {
     auto &ctx = context_;
+    periodic_bloch_operator_ready_ = false;
+    periodic_cell_ = false;
     if (!ctx.mfem_context.ready || mfem_device_requests_gpu(ctx) ||
         ctx.mfem_context.selected_device_index >= 0 ||
         ctx.base_plan.fe_order != 1 || ctx.base_plan.precision != FULLMAG_FEM_PRECISION_DOUBLE) {
@@ -44,6 +46,11 @@ bool FemOrbitField::prepare(std::string &error) {
         ctx.tier2_spin_transport.enabled ||
         ctx.magnetoelastic.enabled || ctx.cpu_mechanics != nullptr || ctx.gpu_mechanics != nullptr) {
         error = "Conservative FEM orbit requires static magnetic fields and disabled transport and magnetomechanics";
+        return false;
+    }
+    if (ctx.interfacial_anisotropy.enabled &&
+        ctx.interfacial_anisotropy.m_dependent_nonvariational) {
+        error = "Conservative FEM orbit requires a variational interfacial anisotropy";
         return false;
     }
     if (ctx.frozen_spins.enabled() || !ctx.mesh.periodic_node_pairs.empty()) {
@@ -85,8 +92,6 @@ bool FemOrbitField::prepare(std::string &error) {
         orbit_nodes_.push_back(i);
         weights_.push_back(weight);
     }
-    periodic_cell_ = false;
-    periodic_bloch_operator_ready_ = false;
     if (magnetic_nodes_.empty()) {
         error = "Conservative FEM orbit needs at least one magnetic node";
         return false;
@@ -103,6 +108,8 @@ bool FemOrbitField::prepare(std::string &error) {
 
 bool FemOrbitField::prepare_driven(std::string &error) {
     auto &ctx = context_;
+    periodic_bloch_operator_ready_ = false;
+    periodic_cell_ = false;
     if (!ctx.mfem_context.ready || mfem_device_requests_gpu(ctx) ||
         ctx.mfem_context.selected_device_index >= 0 ||
         ctx.base_plan.fe_order != 1 || ctx.base_plan.precision != FULLMAG_FEM_PRECISION_DOUBLE) {
@@ -158,6 +165,17 @@ bool FemOrbitField::prepare_driven(std::string &error) {
     weights_.clear();
     alpha_by_spin_.clear();
     const bool has_periodic_pairs = !ctx.mesh.periodic_node_pairs.empty();
+    const auto &anisotropy = ctx.anisotropy;
+    const bool check_easy_axes = has_periodic_pairs && anisotropy.uniaxial_enabled &&
+        (!anisotropy.uniaxial_axis_x_field.empty() ||
+         !anisotropy.uniaxial_axis_y_field.empty() ||
+         !anisotropy.uniaxial_axis_z_field.empty());
+    if (check_easy_axes && (anisotropy.uniaxial_axis_x_field.size() != nodes ||
+                            anisotropy.uniaxial_axis_y_field.size() != nodes ||
+                            anisotropy.uniaxial_axis_z_field.size() != nodes)) {
+        error = "Driven FEM periodic orbit anisotropy axis fields must match the mesh";
+        return false;
+    }
     const std::size_t class_count = has_periodic_pairs
         ? static_cast<std::size_t>(ctx.mesh.periodic_reduced_node_count) : nodes;
     if (has_periodic_pairs &&
@@ -193,6 +211,20 @@ bool FemOrbitField::prepare_driven(std::string &error) {
         }
         const bool active = ctx.mesh.magnetic_node_mask[i] != 0u;
         if (active) {
+            if (check_easy_axes && i != class_representative[c] &&
+                (scalar_field_value(ctx.material_fields.Ku_field, i, anisotropy.uniaxial_Ku) != 0.0 ||
+                 scalar_field_value(ctx.material_fields.Ku2_field, i, anisotropy.uniaxial_Ku2) != 0.0)) {
+                const auto axis = local_anisotropy::easy_axis(ctx, i);
+                const auto ref = local_anisotropy::easy_axis(ctx, class_representative[c]);
+                // Both uniaxial terms are even in m.u, hence u and -u agree.
+                const double sign = local_anisotropy::dot_array3(axis, ref) < 0.0 ? -1.0 : 1.0;
+                for (std::size_t j = 0; j < 3; ++j) {
+                    if (!(std::abs(axis[j] - sign * ref[j]) <= 1e-12)) {
+                        error = "Driven FEM periodic orbit has an inconsistent easy axis within a node class";
+                        return false;
+                    }
+                }
+            }
             const double alpha = ctx.material_fields.alpha_field.empty()
                 ? material.damping : ctx.material_fields.alpha_field[i];
             if (!std::isfinite(alpha) || alpha < 0.0) {
@@ -267,8 +299,6 @@ bool FemOrbitField::prepare_driven(std::string &error) {
         }
         orbit_spin_index_by_node_[i] = class_to_spin[c];
     }
-    periodic_cell_ = has_periodic_pairs;
-    periodic_bloch_operator_ready_ = false;
     if (magnetic_nodes_.empty() || orbit_nodes_.empty()) {
         error = "Driven FEM orbit needs at least one magnetic node";
         return false;
@@ -277,6 +307,7 @@ bool FemOrbitField::prepare_driven(std::string &error) {
         error = "Driven FEM orbit requires positive Gilbert damping on at least one active magnetic node";
         return false;
     }
+    periodic_cell_ = has_periodic_pairs;
 #ifdef MFEM_USE_MPI
     ensure_mpi_initialized();
 #endif
@@ -364,15 +395,13 @@ bool factor_hermitian_positive_definite(
 bool solve_hermitian_factor(
     const std::vector<BlochComplex> &factor,
     std::size_t n,
-    const std::vector<BlochComplex> &rhs,
-    std::vector<BlochComplex> &solution,
+    std::vector<BlochComplex> &work,
     std::string &error)
 {
-    if (n == 0u || factor.size() != n * n || rhs.size() != n) {
+    if (n == 0u || factor.size() != n * n || work.size() != n) {
         error = "periodic Bloch Ms solve received inconsistent dimensions";
         return false;
     }
-    std::vector<BlochComplex> work(rhs);
     for (std::size_t i = 0u; i < n; ++i) {
         for (std::size_t j = 0u; j < i; ++j) {
             work[i] -= factor[i * n + j] * work[j];
@@ -384,20 +413,23 @@ bool solve_hermitian_factor(
         }
         work[i] /= diagonal;
     }
-    solution.assign(n, BlochComplex{});
     for (std::size_t reverse = 0u; reverse < n; ++reverse) {
         const std::size_t i = n - 1u - reverse;
         for (std::size_t j = i + 1u; j < n; ++j) {
-            work[i] -= std::conj(factor[j * n + i]) * solution[j];
+            work[i] -= std::conj(factor[j * n + i]) * work[j];
         }
         const double diagonal = factor[i * n + i].real();
         if (!finite_complex(work[i]) || !std::isfinite(diagonal) || diagonal <= 0.0) {
             error = "periodic Bloch Ms backward solve failed";
             return false;
         }
-        solution[i] = work[i] / diagonal;
+        work[i] /= diagonal;
     }
-    return std::all_of(solution.begin(), solution.end(), finite_complex);
+    if (!std::all_of(work.begin(), work.end(), finite_complex)) {
+        error = "periodic Bloch Ms solve produced a non-finite result";
+        return false;
+    }
+    return true;
 }
 } // namespace
 
@@ -407,7 +439,7 @@ bool FemOrbitField::prepare_periodic_cell_bloch(
     auto &ctx = context_;
     periodic_bloch_operator_ready_ = false;
     periodic_bloch_exchange_.clear();
-    periodic_bloch_mass_cholesky_.clear();
+    periodic_gamma_difference_ = false;
     if (!periodic_cell_ || q_xyz_rad_per_m == nullptr ||
         ctx.mesh.periodic_node_pairs.empty() ||
         ctx.mesh.periodic_node_pairs.size() % 2u != 0u ||
@@ -510,18 +542,21 @@ bool FemOrbitField::prepare_periodic_cell_bloch(
         return false;
     }
     const bool q_zero = q_norm == 0.0;
-    if (!q_zero && (ctx.demag.enabled || ctx.dmi.interfacial_enabled ||
-                    ctx.dmi.rotated_interfacial_enabled || ctx.dmi.bulk_enabled ||
-                    ctx.interlayer_exchange.enabled || ctx.exchange_bias.enabled)) {
-        error = "nonzero-Q periodic-cell Floquet currently supports P1 exchange and local fields only; demag, DMI, interlayer exchange, and exchange bias need a verified Bloch operator";
+    const bool requires_full_cell_field = ctx.demag.enabled || ctx.dmi.interfacial_enabled ||
+        ctx.dmi.rotated_interfacial_enabled || ctx.dmi.bulk_enabled ||
+        ctx.interlayer_exchange.enabled || ctx.exchange_bias.enabled ||
+        ctx.interfacial_anisotropy.enabled;
+    if (!q_zero && requires_full_cell_field) {
+        error = "nonzero-Q periodic-cell Floquet currently supports P1 exchange and local fields only; demag, DMI, interlayer exchange, exchange bias, and interfacial anisotropy need a verified Bloch operator";
         return false;
     }
-    periodic_bloch_operator_ready_ = true;
-    if (q_zero || !ctx.exchange.enabled) {
+    periodic_gamma_difference_ = q_zero && requires_full_cell_field;
+    if (periodic_gamma_difference_ || !ctx.exchange.enabled) {
+        periodic_bloch_operator_ready_ = true;
         return true;
     }
 #if !FULLMAG_HAS_MFEM_STACK
-    error = "nonzero-Q periodic-cell exchange requires the native MFEM stack";
+    error = "periodic-cell exchange requires the native MFEM stack";
     periodic_bloch_operator_ready_ = false;
     return false;
 #else
@@ -636,13 +671,28 @@ bool FemOrbitField::prepare_periodic_cell_bloch(
         return true;
     };
     if (!project_sparse_form(stiffness, periodic_bloch_exchange_)) {
-        periodic_bloch_operator_ready_ = false;
         return false;
     }
+    // K_Q and M_Q do not depend on the orbital phase or on the tangent
+    // direction. Solve once for the columns of the field map without forming
+    // an explicit inverse. Lumped mass needs only a real row scaling.
     if (ctx.exchange.mfem.use_consistent_mass) {
-        if (!project_sparse_form(mass_form->SpMat(), periodic_bloch_mass_cholesky_)) {
-            periodic_bloch_operator_ready_ = false;
+        std::vector<BlochComplex> factor;
+        if (!project_sparse_form(mass_form->SpMat(), factor) ||
+            !factor_hermitian_positive_definite(factor, spin_count, error)) {
             return false;
+        }
+        std::vector<BlochComplex> column(spin_count);
+        for (std::size_t j = 0; j < spin_count; ++j) {
+            for (std::size_t i = 0; i < spin_count; ++i) {
+                column[i] = periodic_bloch_exchange_[i * spin_count + j];
+            }
+            if (!solve_hermitian_factor(factor, spin_count, column, error)) {
+                return false;
+            }
+            for (std::size_t i = 0; i < spin_count; ++i) {
+                periodic_bloch_exchange_[i * spin_count + j] = (-2.0 / kBlochMu0) * column[i];
+            }
         }
     } else {
         std::vector<double> nodal_ms_mass;
@@ -651,27 +701,31 @@ bool FemOrbitField::prepare_periodic_cell_bloch(
             if (error.empty()) {
                 error = "periodic-cell Bloch requires the source P1 Ms-weighted lumped mass";
             }
-            periodic_bloch_operator_ready_ = false;
             return false;
         }
-        periodic_bloch_mass_cholesky_.assign(spin_count * spin_count, BlochComplex{});
-        for (std::size_t node = 0u; node < node_count; ++node) {
-            const std::size_t spin = orbit_spin_index_by_node_[node];
-            if (spin >= spin_count) {
-                continue;
-            }
+        std::vector<double> class_mass(spin_count, 0.0);
+        for (const auto node : magnetic_nodes_) {
             const double value = nodal_ms_mass[node];
             if (!std::isfinite(value) || value <= 0.0) {
                 error = "periodic-cell Bloch P1 Ms-weighted lumped mass is invalid";
-                periodic_bloch_operator_ready_ = false;
                 return false;
             }
-            periodic_bloch_mass_cholesky_[spin * spin_count + spin] += value;
+            class_mass[orbit_spin_index_by_node_[node]] += value;
+        }
+        for (std::size_t i = 0; i < spin_count; ++i) {
+            if (!(class_mass[i] > 0.0) || !std::isfinite(class_mass[i])) {
+                error = "periodic-cell Bloch lumped class mass is invalid";
+                return false;
+            }
+            const double scale = (-2.0 / kBlochMu0) / class_mass[i];
+            for (std::size_t j = 0; j < spin_count; ++j) {
+                periodic_bloch_exchange_[i * spin_count + j] *= scale;
+            }
         }
     }
-    if (!factor_hermitian_positive_definite(
-            periodic_bloch_mass_cholesky_, spin_count, error)) {
-        periodic_bloch_operator_ready_ = false;
+    if (!std::all_of(periodic_bloch_exchange_.begin(), periodic_bloch_exchange_.end(),
+                     finite_complex)) {
+        error = "periodic-cell Bloch exchange field map has non-finite entries";
         return false;
     }
     periodic_bloch_operator_ready_ = true;
@@ -706,129 +760,99 @@ bool FemOrbitField::evaluate_periodic_cell_bloch(
     const std::size_t value_count = phase_count * spin_count * 3u;
     const std::size_t stride = spin_count * 3u;
     std::fill_n(delta_effective_field_aos, value_count, BlochComplex{});
-    const double q_norm = std::hypot(
-        q_xyz_rad_per_m[0], q_xyz_rad_per_m[1], q_xyz_rad_per_m[2]);
-    const bool q_zero = q_norm == 0.0;
-    constexpr double difference_step = 1.0e-5;
-    std::vector<double> base(stride), direction(stride), plus(stride), minus(stride);
-    std::vector<double> h_plus, h_minus, ex_plus, ex_minus;
-    std::vector<BlochComplex> rhs(spin_count), solved;
-    const auto evaluate_exchange = [&](const std::vector<double> &active,
-                                       std::vector<double> &exchange_active) {
-        if (!context_.exchange.enabled) {
-            exchange_active.assign(stride, 0.0);
-            return true;
-        }
-        if (reference_m_xyz_.size() != 3u *
-                static_cast<std::size_t>(context_.mesh.n_nodes)) {
-            error = "periodic-cell Bloch exchange reference state does not match the mesh";
-            return false;
-        }
-        std::vector<double> full_m(reference_m_xyz_);
-        for (std::size_t i = 0u; i < magnetic_nodes_.size(); ++i) {
-            const std::size_t node = magnetic_nodes_[i];
-            const std::size_t spin = orbit_spin_index_by_node_[node];
-            if (spin >= spin_count) {
-                error = "periodic-cell Bloch exchange node has no active class";
-                return false;
-            }
-            std::copy_n(active.data() + 3u * spin, 3u,
-                        full_m.data() + 3u * node);
-        }
-        std::vector<double> full_exchange;
-        if (!compute_exchange_for_magnetization(
-                context_, full_m, full_exchange, nullptr, nullptr, false, error) ||
-            full_exchange.size() != full_m.size()) {
-            if (error.empty()) {
-                error = "periodic-cell Bloch q=0 exchange field evaluation failed";
-            }
-            return false;
-        }
-        exchange_active.resize(stride);
-        for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-            std::copy_n(full_exchange.data() + 3u * orbit_nodes_[spin], 3u,
-                        exchange_active.data() + 3u * spin);
-        }
-        return true;
-    };
+    if (!periodic_gamma_difference_ && context_.exchange.enabled &&
+        periodic_bloch_exchange_.size() != spin_count * spin_count) {
+        error = "periodic-cell Bloch exchange field map is not prepared";
+        return false;
+    }
+    std::vector<double> plus, minus, h_plus, h_minus;
+    if (periodic_gamma_difference_) {
+        plus.resize(stride);
+        minus.resize(stride);
+    }
     for (std::size_t phase = 0u; phase < phase_count; ++phase) {
         if (!std::isfinite(phase_rad[phase])) {
             error = "periodic-cell Bloch phase grid contains a non-finite value";
             return false;
         }
-        const std::size_t offset = phase * stride;
+        const auto *base = base_magnetization_aos + phase * stride;
+        const auto *delta = delta_magnetization_aos + phase * stride;
+        auto *dh = delta_effective_field_aos + phase * stride;
         for (std::size_t i = 0u; i < stride; ++i) {
-            const double value = base_magnetization_aos[offset + i];
-            const BlochComplex delta = delta_magnetization_aos[offset + i];
-            if (!std::isfinite(value) || !finite_complex(delta)) {
+            if (!std::isfinite(base[i]) || !finite_complex(delta[i])) {
                 error = "periodic-cell Bloch base orbit or perturbation is non-finite";
                 return false;
             }
-            base[i] = value;
         }
-        for (int part = 0; part < 2; ++part) {
-            bool nonzero_direction = false;
-            for (std::size_t i = 0u; i < stride; ++i) {
-                const BlochComplex delta = delta_magnetization_aos[offset + i];
-                direction[i] = part == 0 ? delta.real() : delta.imag();
-                nonzero_direction = nonzero_direction || direction[i] != 0.0;
-            }
-            if (!nonzero_direction) {
-                continue;
-            }
-            plus = base;
-            minus = base;
-            for (std::size_t i = 0u; i < stride; ++i) {
-                plus[i] += difference_step * direction[i];
-                minus[i] -= difference_step * direction[i];
-            }
-            if (!evaluate(plus, h_plus, error) || !evaluate(minus, h_minus, error)) {
-                if (error.empty()) {
-                    error = "periodic-cell Bloch local-field finite difference failed";
+        if (periodic_gamma_difference_) {
+            // At Gamma, additional nonlocal fields can use the full periodic
+            // provider. Normalize the probe so the step is independent of the
+            // amplitude and phase of the complex eigenvector.
+            constexpr double step = 1.0e-5;
+            for (int part = 0; part < 2; ++part) {
+                const auto direction = [&](std::size_t i) {
+                    return part == 0 ? delta[i].real() : delta[i].imag();
+                };
+                double scale = 0.0;
+                for (std::size_t i = 0; i < stride; ++i) {
+                    scale = std::max(scale, std::abs(direction(i)));
                 }
-                return false;
-            }
-            if (!q_zero && context_.exchange.enabled &&
-                (!evaluate_exchange(plus, ex_plus) || !evaluate_exchange(minus, ex_minus))) {
-                return false;
-            }
-            for (std::size_t i = 0u; i < stride; ++i) {
-                double derivative = (h_plus[i] - h_minus[i]) /
-                    (2.0 * difference_step);
-                if (!q_zero && context_.exchange.enabled) {
-                    derivative -= (ex_plus[i] - ex_minus[i]) /
-                        (2.0 * difference_step);
+                if (scale == 0.0) {
+                    continue;
                 }
-                delta_effective_field_aos[offset + i] +=
-                    part == 0 ? BlochComplex(derivative, 0.0)
-                              : BlochComplex(0.0, derivative);
+                for (std::size_t i = 0; i < stride; ++i) {
+                    const double increment = step * (direction(i) / scale);
+                    plus[i] = base[i] + increment;
+                    minus[i] = base[i] - increment;
+                }
+                if (!evaluate(plus, h_plus, error) || !evaluate(minus, h_minus, error)) {
+                    return false;
+                }
+                for (std::size_t i = 0; i < stride; ++i) {
+                    const double derivative = ((h_plus[i] - h_minus[i]) / (2.0 * step)) * scale;
+                    dh[i] += part == 0 ? BlochComplex(derivative, 0.0)
+                                       : BlochComplex(0.0, derivative);
+                }
+            }
+        } else {
+            // A nodal dH/dm commutes with the phase lift. The constant bias
+            // and prescribed RF have zero field derivative. Their contribution
+            // to delta-m cross H is accounted for by the Gilbert operator.
+            for (std::size_t source = 0; source < spin_count; ++source) {
+                const auto *dm = delta + 3u * source;
+                if (dm[0] == BlochComplex{} && dm[1] == BlochComplex{} && dm[2] == BlochComplex{}) {
+                    continue;
+                }
+                if (context_.exchange.enabled) {
+                    for (std::size_t target = 0; target < spin_count; ++target) {
+                        const auto entry = periodic_bloch_exchange_[target * spin_count + source];
+                        for (std::size_t j = 0; j < 3; ++j) {
+                            dh[3u * target + j] += entry * dm[j];
+                        }
+                    }
+                }
+                if (!context_.anisotropy.uniaxial_enabled && !context_.anisotropy.cubic_enabled) {
+                    continue;
+                }
+                const auto node = orbit_nodes_[source];
+                const auto *m = base + 3u * source;
+                const std::array<double, 3> state{m[0], m[1], m[2]};
+                local_anisotropy::Matrix3 jacobian{};
+                std::array<double, 3> h_ani{};
+                local_anisotropy::add_uniaxial_anisotropy_jacobian(
+                    context_, state, node, jacobian, h_ani);
+                local_anisotropy::add_cubic_anisotropy_jacobian(
+                    context_, state, node, jacobian, h_ani);
+                for (std::size_t i = 0; i < 3; ++i) {
+                    for (std::size_t j = 0; j < 3; ++j) {
+                        dh[3u * source + i] += jacobian[i][j] * dm[j];
+                    }
+                }
             }
         }
-        if (q_zero || !context_.exchange.enabled) {
-            continue;
-        }
-        const std::size_t matrix_size = spin_count * spin_count;
-        if (periodic_bloch_exchange_.size() != matrix_size ||
-            periodic_bloch_mass_cholesky_.size() != matrix_size) {
-            error = "periodic-cell Bloch exchange/mass matrices are not prepared";
+        if (!std::all_of(dh, dh + stride, finite_complex)) {
+            error = "periodic-cell Bloch field derivative is non-finite";
             return false;
-        }
-        for (std::size_t component = 0u; component < 3u; ++component) {
-            std::fill(rhs.begin(), rhs.end(), BlochComplex{});
-            for (std::size_t row = 0u; row < spin_count; ++row) {
-                for (std::size_t column = 0u; column < spin_count; ++column) {
-                    rhs[row] += periodic_bloch_exchange_[row * spin_count + column] *
-                        delta_magnetization_aos[offset + 3u * column + component];
-                }
-            }
-            if (!solve_hermitian_factor(
-                    periodic_bloch_mass_cholesky_, spin_count, rhs, solved, error)) {
-                return false;
-            }
-            for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-                delta_effective_field_aos[offset + 3u * spin + component] +=
-                    (-2.0 / kBlochMu0) * solved[spin];
-            }
         }
     }
     return true;

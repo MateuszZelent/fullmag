@@ -465,18 +465,72 @@ double maximum_absolute_component(const OrbitBatch &batch, std::size_t component
     return maximum;
 }
 
-void fixed_q_cartesian_sideband_matches_finite_air_reference()
+void nyquist_retains_the_even_axial_demagnetizing_field()
+{
+    using fullmag::fem::nonlinear::WaveguideOrbitField;
+    constexpr std::size_t count = 16;
+    constexpr std::size_t columns = 3u * kMagneticNodeCount;
+    for (double k : {-0.63e9, 0.63e9}) {
+        WaveguideOrbitField field(make_problem(k));
+        std::string error;
+        const bool prepared = field.prepare(error);
+        require(prepared, error.c_str());
+        std::array<double, count> phases{};
+        std::array<double, count * columns> m{}, result{};
+        std::array<Complex, 3u * kNodeCount> mode{};
+        for (auto node : field.magnetic_nodes()) {
+            mode[3u * node + 2u] = 1.0;
+        }
+        // The real grid aliases +M/2 and -M/2. Their equal-amplitude
+        // superposition keeps the longitudinal k^2 term and cancels odd terms.
+        const auto plus = independent_finite_air_p1_field_mode(k * (count / 2), mode);
+        const auto minus = independent_finite_air_p1_field_mode(-k * (count / 2), mode);
+        require(plus.back().real() < -1e5,
+                "fixture must have a resolved longitudinal Nyquist field");
+        for (double offset : {0.0, 0.37}) {
+            for (std::size_t p = 0; p < count; ++p) {
+                phases[p] = kTwoPi * (p + offset) / count;
+                for (std::size_t spin = 0; spin < kMagneticNodeCount; ++spin) {
+                    m[p * columns + 3u * spin + 2u] = p % 2 == 0 ? 1.0 : -1.0;
+                }
+            }
+            std::array<char, 512> message{};
+            require(field.evaluate_batch(count, kMagneticNodeCount, phases.data(),
+                        m.data(), result.data(), message.data(), message.size()), message.data());
+            for (std::size_t p = 0; p < count; ++p) {
+                const double sign = p % 2 == 0 ? 1.0 : -1.0;
+                for (std::size_t i = 0; i < columns; ++i) {
+                    const double expected = sign * 0.5 * (plus[i] + minus[i]).real();
+                    require(std::abs(result[p * columns + i] - expected) <=
+                                3.0e-8 * std::max(1.0, std::abs(expected)),
+                            "even-grid Nyquist demag must average the two signed FEM operators");
+                }
+            }
+        }
+    }
+}
+
+void fixed_q_cartesian_sideband_matches_finite_air_reference(
+    int input_harmonic, bool rotated, double modulation_q = 0.11e9)
 {
     using fullmag::fem::nonlinear::WaveguideOrbitField;
     constexpr double carrier_k0 = 0.63e9;
-    constexpr double modulation_q = 0.11e9;
-    constexpr int input_harmonic = -2;
-    constexpr double sideband_k = modulation_q + input_harmonic * carrier_k0;
-    constexpr double wrong_unshifted_k = modulation_q;
+    const double sideband_k = modulation_q + input_harmonic * carrier_k0;
+    const double wrong_unshifted_k = modulation_q;
 
-    WaveguideOrbitField field(make_problem(carrier_k0));
+    auto problem = make_problem(carrier_k0);
+    if (rotated) {
+        problem.frame_e_u_xyz = {0, 1, 0};
+        problem.frame_e_v_xyz = {0, 0, 1};
+        problem.frame_axis_xyz = {1, 0, 0};
+    }
+    const auto global = [rotated](std::size_t component) {
+        return rotated ? (component + 1) % 3 : component;
+    };
+    WaveguideOrbitField field(problem);
     std::string error;
-    require(field.prepare(error), error.c_str());
+    const bool prepared = field.prepare(error);
+    require(prepared, error.c_str());
     std::vector<double> phases(kPhaseCount);
     std::vector<Complex> perturbation(kPhaseCount * kMagneticNodeCount * 3u);
     std::vector<Complex> effective_field(perturbation.size());
@@ -490,13 +544,13 @@ void fixed_q_cartesian_sideband_matches_finite_air_reference()
             static_cast<std::ptrdiff_t>(dense));
     }
     for (std::size_t phase = 0u; phase < kPhaseCount; ++phase) {
-        phases[phase] = kTwoPi * static_cast<double>(phase) /
+        phases[phase] = kTwoPi * (static_cast<double>(phase) + (rotated ? 0.37 : 0.0)) /
             static_cast<double>(kPhaseCount);
         const Complex temporal_mode = std::exp(Complex(
             0.0, static_cast<double>(input_harmonic) * phases[phase]));
         for (std::size_t spin = 0u; spin < kMagneticNodeCount; ++spin) {
             for (std::size_t component = 0u; component < 3u; ++component) {
-                perturbation[3u * (phase * kMagneticNodeCount + spin) + component] =
+                perturbation[3u * (phase * kMagneticNodeCount + spin) + global(component)] =
                     temporal_mode * amplitude[component];
             }
         }
@@ -506,6 +560,30 @@ void fixed_q_cartesian_sideband_matches_finite_air_reference()
                 modulation_q, kPhaseCount, kMagneticNodeCount,
                 phases.data(), perturbation.data(), effective_field.data(),
                 callback_error.data(), callback_error.size()), callback_error.data());
+    const bool paired = modulation_q == 0.0 || modulation_q == 0.5 * carrier_k0;
+    require(field.poisson_assembly_count() == (paired ? kPhaseCount / 2u + 1u : kPhaseCount),
+            "equal absolute sideband wave numbers must share one finite-air matrix");
+    if (modulation_q == 0.0) {
+        // A shorter real grid uses a subset of the same operators. Returning
+        // to the original grid must not rebuild them either.
+        const std::size_t assembled = field.poisson_assembly_count();
+        for (const std::size_t count : {kPhaseCount / 2u, kPhaseCount}) {
+            std::vector<double> phase_grid(count);
+            std::vector<double> m(3u * count * kMagneticNodeCount);
+            std::vector<double> h(m.size());
+            for (std::size_t j = 0u; j < count; ++j) {
+                phase_grid[j] = kTwoPi * static_cast<double>(j) / static_cast<double>(count);
+                for (std::size_t spin = 0u; spin < kMagneticNodeCount; ++spin) {
+                    m[3u * (j * kMagneticNodeCount + spin)] = 1.0;
+                }
+            }
+            require(field.evaluate_batch(count, kMagneticNodeCount, phase_grid.data(),
+                        m.data(), h.data(), callback_error.data(), callback_error.size()),
+                    callback_error.data());
+            require(field.poisson_assembly_count() == assembled,
+                    "real and Gamma complex grids must reuse the prepared harmonic operators");
+        }
+    }
 
     const auto expected = independent_finite_air_p1_field_mode(sideband_k, dense_mode);
     const auto wrong = independent_finite_air_p1_field_mode(
@@ -517,7 +595,7 @@ void fixed_q_cartesian_sideband_matches_finite_air_reference()
         for (std::size_t spin = 0u; spin < kMagneticNodeCount; ++spin) {
             for (std::size_t component = 0u; component < 3u; ++component) {
                 const Complex actual = effective_field[
-                    3u * (phase * kMagneticNodeCount + spin) + component];
+                    3u * (phase * kMagneticNodeCount + spin) + global(component)];
                 const Complex exact = temporal_mode * expected[
                     3u * spin + component];
                 const double scale = std::max({1.0, std::abs(actual), std::abs(exact)});
@@ -595,6 +673,10 @@ int main()
 {
     full_vector_field_matches_finite_air_reference_for_signed_k_and_dc();
     transverse_source_has_the_correct_longitudinal_sign_for_signed_k();
-    fixed_q_cartesian_sideband_matches_finite_air_reference();
+    nyquist_retains_the_even_axial_demagnetizing_field();
+    fixed_q_cartesian_sideband_matches_finite_air_reference(-2, false);
+    fixed_q_cartesian_sideband_matches_finite_air_reference(3, true);
+    fixed_q_cartesian_sideband_matches_finite_air_reference(-2, true, 0.0);
+    fixed_q_cartesian_sideband_matches_finite_air_reference(3, false, 0.315e9);
     return 0;
 }

@@ -173,6 +173,7 @@ struct WaveguideOrbitField::Impl {
 
     WaveguideOrbitFieldProblem problem;
     bool prepared = false;
+    std::size_t poisson_assemblies = 0u;
     std::array<std::array<double, 3>, 3> frame_local_to_global{};
     std::vector<double> nodes_uv_m;
     std::vector<TriangleData> triangles;
@@ -189,11 +190,11 @@ struct WaveguideOrbitField::Impl {
     std::unique_ptr<SparseSolveSystem> magnetic_mass_system;
     std::unique_ptr<mfem::SparseMatrix> exchange_stiffness;
     std::unique_ptr<mfem::SparseMatrix> exchange_mass;
-    std::vector<std::unique_ptr<SparseSolveSystem>> poisson_bank;
+    std::vector<std::shared_ptr<SparseSolveSystem>> poisson_bank;
 
     std::size_t phase_count = 0u;
     std::size_t mode_count = 0u;
-    std::vector<Complex> phase_twiddle;
+    std::vector<Complex> phase_roots;
     std::vector<Complex> magnetization_mode;
     std::vector<Complex> field_rhs_mode;
     std::vector<Complex> effective_field_mode;
@@ -204,9 +205,9 @@ struct WaveguideOrbitField::Impl {
     std::size_t bloch_phase_count = 0u;
     std::size_t bloch_mode_count = 0u;
     double bloch_modulation_q_rad_per_m = 0.0;
-    std::vector<Complex> bloch_phase_twiddle;
-    std::vector<Complex> bloch_field_modes;
-    std::vector<std::unique_ptr<SparseSolveSystem>> bloch_poisson_bank;
+    std::vector<Complex> bloch_phase_roots;
+    std::vector<Complex> bloch_local_field;
+    std::vector<std::shared_ptr<SparseSolveSystem>> bloch_poisson_bank;
 
     mfem::Vector magnetic_input_real;
     mfem::Vector magnetic_input_imag;
@@ -783,7 +784,12 @@ struct WaveguideOrbitField::Impl {
         mass_solution_imag.SetSize(magnetic_size);
         mass_residual.SetSize(magnetic_size);
 
+        magnetization_mode.assign(3u * magnetic_nodes.size(), Complex{});
+        field_rhs_mode.assign(3u * magnetic_nodes.size(), Complex{});
+        effective_field_mode.assign(3u * magnetic_nodes.size(), Complex{});
         if (problem.demag_enabled) {
+            potential_node_mode.assign(problem.node_count, Complex{});
+            potential_rhs_mode.assign(free_potential_dof_count, Complex{});
             potential_rhs_real.SetSize(static_cast<int>(free_potential_dof_count));
             potential_rhs_imag.SetSize(static_cast<int>(free_potential_dof_count));
             potential_solution_real.SetSize(static_cast<int>(free_potential_dof_count));
@@ -793,6 +799,81 @@ struct WaveguideOrbitField::Impl {
         return true;
     }
 
+    // The operator is diagonal in harmonic number. A common shift of all
+    // phases cancels between analysis and synthesis, including at Nyquist.
+    // Store one period of roots, not a phase-by-harmonic transform matrix.
+    static void prepare_roots(std::size_t count, std::vector<Complex> &roots)
+    {
+        if (roots.size() == count) {
+            return;
+        }
+        roots.resize(count);
+        roots[0] = 1.0;
+        for (std::size_t j = 1; j <= (count - 1) / 2; ++j) {
+            const double angle = kTwoPi * static_cast<double>(j) / static_cast<double>(count);
+            roots[j] = Complex(std::cos(angle), -std::sin(angle));
+            roots[count - j] = std::conj(roots[j]);
+        }
+        if (count % 2 == 0) {
+            roots[count / 2] = -1.0;
+        }
+    }
+
+    template<class Scalar>
+    void project_mode(
+        const Scalar *global, const std::vector<Complex> &roots, std::size_t stride)
+    {
+        const std::size_t width = magnetization_mode.size();
+        const double scale = 1.0 / static_cast<double>(roots.size());
+        std::fill(magnetization_mode.begin(), magnetization_mode.end(), Complex{});
+        std::size_t index = 0;
+        for (std::size_t p = 0; p < roots.size(); ++p) {
+            const Complex weight = scale * roots[index];
+            for (std::size_t i = 0; i < width; ++i) {
+                magnetization_mode[i] += weight * global[p * width + i];
+            }
+            index += stride;
+            if (index >= roots.size()) {
+                index -= roots.size();
+            }
+        }
+        // The fixed real frame commutes with the transform. Rotate once per
+        // harmonic and spin instead of once per phase, harmonic and spin.
+        for (std::size_t i = 0; i < width; i += 3) {
+            const auto x = magnetization_mode[i];
+            const auto y = magnetization_mode[i + 1];
+            const auto z = magnetization_mode[i + 2];
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                const auto &row = frame_local_to_global[axis];
+                magnetization_mode[i + axis] = row[0] * x + row[1] * y + row[2] * z;
+            }
+        }
+    }
+
+    template<class Scalar>
+    void accumulate_mode(
+        Scalar *local, const std::vector<Complex> &roots, std::size_t stride,
+        double multiplicity) const
+    {
+        const std::size_t width = effective_field_mode.size();
+        std::size_t index = 0;
+        for (std::size_t p = 0; p < roots.size(); ++p) {
+            const Complex weight = multiplicity * std::conj(roots[index]);
+            for (std::size_t i = 0; i < width; ++i) {
+                const Complex value = weight * effective_field_mode[i];
+                if constexpr (std::is_same_v<Scalar, double>) {
+                    local[p * width + i] += value.real();
+                } else {
+                    local[p * width + i] += value;
+                }
+            }
+            index += stride;
+            if (index >= roots.size()) {
+                index -= roots.size();
+            }
+        }
+    }
+
     bool ensure_phase_workspace(std::size_t requested_phase_count, std::string &error)
     {
         if (requested_phase_count == phase_count) {
@@ -800,32 +881,11 @@ struct WaveguideOrbitField::Impl {
         }
         phase_count = 0u;
         mode_count = requested_phase_count / 2u + 1u;
-        std::size_t twiddle_count = 0u;
-        if (!checked_product(requested_phase_count, mode_count, twiddle_count)) {
-            error = "waveguide phase-transform shape overflows";
+        prepare_roots(requested_phase_count, phase_roots);
+        local_field_aos.assign(3u * requested_phase_count * magnetic_nodes.size(), 0.0);
+        if (problem.demag_enabled && !ensure_harmonic_operators(mode_count, error)) {
             mode_count = 0u;
             return false;
-        }
-        phase_twiddle.assign(twiddle_count, Complex{});
-        magnetization_mode.assign(3u * magnetic_nodes.size(), Complex{});
-        field_rhs_mode.assign(3u * magnetic_nodes.size(), Complex{});
-        effective_field_mode.assign(3u * magnetic_nodes.size(), Complex{});
-        potential_node_mode.assign(problem.node_count, Complex{});
-        local_field_aos.assign(3u * requested_phase_count * magnetic_nodes.size(), 0.0);
-        if (problem.demag_enabled) {
-            potential_rhs_mode.assign(free_potential_dof_count, Complex{});
-            poisson_bank.clear();
-            poisson_bank.resize(mode_count);
-            for (std::size_t harmonic = 0u; harmonic < mode_count; ++harmonic) {
-                if (!build_poisson_system(harmonic, error)) {
-                    poisson_bank.clear();
-                    mode_count = 0u;
-                    return false;
-                }
-            }
-        } else {
-            potential_rhs_mode.clear();
-            poisson_bank.clear();
         }
         phase_count = requested_phase_count;
         return true;
@@ -833,7 +893,7 @@ struct WaveguideOrbitField::Impl {
 
     bool build_poisson_system_for_k(
         double wave_number_rad_per_m,
-        std::unique_ptr<SparseSolveSystem> &out_system,
+        std::shared_ptr<SparseSolveSystem> &out_system,
         std::string &error)
     {
         const double wave_number_squared = wave_number_rad_per_m * wave_number_rad_per_m;
@@ -875,24 +935,32 @@ struct WaveguideOrbitField::Impl {
             }
         }
         op->Finalize();
-        auto system = std::make_unique<SparseSolveSystem>();
+        auto system = std::make_shared<SparseSolveSystem>();
         if (!system->initialize(std::move(op), error)) {
             error = "waveguide finite-air axial k=" +
                 std::to_string(wave_number_rad_per_m) + " potential system: " + error;
             return false;
         }
+        ++poisson_assemblies;
         out_system = std::move(system);
         return true;
     }
 
-    bool build_poisson_system(std::size_t harmonic, std::string &error)
+    bool ensure_harmonic_operators(std::size_t count, std::string &error)
     {
-        const double wave_number = harmonic == 0u ? 0.0 :
-            static_cast<double>(harmonic) * problem.wave_number_rad_per_m;
-        if (!build_poisson_system_for_k(wave_number, poisson_bank[harmonic], error)) {
-            error = "waveguide finite-air h=" + std::to_string(harmonic) +
-                " potential system: " + error;
-            return false;
+        // A projection grid and its denser validation grid use the same
+        // harmonic operators. Keep the largest bank until the next prepare().
+        const std::size_t needed = problem.wave_number_rad_per_m == 0.0 ? 1u : count;
+        while (poisson_bank.size() < needed) {
+            const std::size_t h = poisson_bank.size();
+            const double k = static_cast<double>(h) * problem.wave_number_rad_per_m;
+            std::shared_ptr<SparseSolveSystem> system;
+            if (!build_poisson_system_for_k(k, system, error)) {
+                error = "waveguide finite-air h=" + std::to_string(h) +
+                    " potential system: " + error;
+                return false;
+            }
+            poisson_bank.push_back(std::move(system));
         }
         return true;
     }
@@ -911,36 +979,50 @@ struct WaveguideOrbitField::Impl {
             modulation_q_rad_per_m == bloch_modulation_q_rad_per_m) {
             return true;
         }
-        if (!ensure_phase_workspace(requested_phase_count, error)) {
-            return false;
-        }
         bloch_phase_count = 0u;
         bloch_mode_count = requested_phase_count;
-        std::size_t twiddle_count = 0u;
         std::size_t field_count = 0u;
-        if (!checked_product(requested_phase_count, bloch_mode_count, twiddle_count) ||
-            !checked_product(bloch_mode_count, 3u * magnetic_nodes.size(), field_count)) {
+        if (!checked_product(bloch_mode_count, 3u * magnetic_nodes.size(), field_count)) {
             error = "waveguide Bloch Fourier workspace shape overflows";
             bloch_mode_count = 0u;
             return false;
         }
-        bloch_phase_twiddle.assign(twiddle_count, Complex{});
-        bloch_field_modes.assign(field_count, Complex{});
+        prepare_roots(requested_phase_count, bloch_phase_roots);
+        bloch_local_field.assign(field_count, Complex{});
         bloch_poisson_bank.clear();
         if (problem.demag_enabled) {
-            bloch_poisson_bank.resize(bloch_mode_count);
             const long long half = static_cast<long long>(requested_phase_count / 2u);
+            if (modulation_q_rad_per_m == 0.0 &&
+                !ensure_harmonic_operators(requested_phase_count / 2u + 1u, error)) {
+                bloch_mode_count = 0u;
+                return false;
+            }
+            // Only K + kappa^2 M is even. Each right-hand side and field
+            // recovery below still uses its own signed Q + h*k0. Share
+            // exact matches only, and retain at most one extra Q sector.
+            std::map<double, std::shared_ptr<SparseSolveSystem>> by_magnitude;
+            for (std::size_t h = 0u; h < poisson_bank.size(); ++h) {
+                by_magnitude.emplace(std::abs(static_cast<double>(h) *
+                    problem.wave_number_rad_per_m), poisson_bank[h]);
+            }
+            bloch_poisson_bank.reserve(bloch_mode_count);
             for (std::size_t mode = 0u; mode < bloch_mode_count; ++mode) {
                 const long long harmonic = static_cast<long long>(mode) - half;
                 const double wave_number = modulation_q_rad_per_m +
                     static_cast<double>(harmonic) * problem.wave_number_rad_per_m;
-                if (!std::isfinite(wave_number) ||
-                    !build_poisson_system_for_k(
-                        wave_number, bloch_poisson_bank[mode], error)) {
+                if (!std::isfinite(wave_number)) {
+                    error = "waveguide Q+h*k0 sideband is not representable";
                     bloch_poisson_bank.clear();
                     bloch_mode_count = 0u;
                     return false;
                 }
+                auto &system = by_magnitude[std::abs(wave_number)];
+                if (!system && !build_poisson_system_for_k(wave_number, system, error)) {
+                    bloch_poisson_bank.clear();
+                    bloch_mode_count = 0u;
+                    return false;
+                }
+                bloch_poisson_bank.push_back(system);
             }
         }
         bloch_modulation_q_rad_per_m = modulation_q_rad_per_m;
@@ -975,7 +1057,6 @@ struct WaveguideOrbitField::Impl {
     bool evaluate_linearized_fourier_mode(
         const Complex *local_magnetization,
         double wave_number_rad_per_m,
-        double axial_derivative_rad_per_m,
         SparseSolveSystem *poisson_system,
         Complex *local_effective_field,
         std::size_t harmonic_index,
@@ -986,7 +1067,6 @@ struct WaveguideOrbitField::Impl {
             wave_number_rad_per_m * wave_number_rad_per_m;
         if (local_magnetization == nullptr || local_effective_field == nullptr ||
             !std::isfinite(wave_number_rad_per_m) ||
-            !std::isfinite(axial_derivative_rad_per_m) ||
             !std::isfinite(wave_number_squared) ||
             (problem.demag_enabled && poisson_system == nullptr)) {
             error = "waveguide Bloch field mode has invalid buffers or axial wave number";
@@ -1086,7 +1166,7 @@ struct WaveguideOrbitField::Impl {
                          triangle.gradient_per_m[static_cast<std::size_t>(row)][1] * sum_m_v);
                     potential_rhs_mode[static_cast<std::size_t>(potential_dof)] +=
                         transverse_source +
-                        Complex(0.0, axial_derivative_rad_per_m * triangle.ms_a_per_m) *
+                        Complex(0.0, wave_number_rad_per_m * triangle.ms_a_per_m) *
                             axial_interpolant;
                 }
             }
@@ -1143,7 +1223,7 @@ struct WaveguideOrbitField::Impl {
                                 triangle.nodes[static_cast<std::size_t>(column)]];
                     }
                     field_rhs_mode[3u * spin + 2u] +=
-                        Complex(0.0, axial_derivative_rad_per_m * triangle.ms_a_per_m) *
+                        Complex(0.0, wave_number_rad_per_m * triangle.ms_a_per_m) *
                         axial_projection;
                 }
             }
@@ -1227,17 +1307,8 @@ struct WaveguideOrbitField::Impl {
                 return false;
             }
 
-            const double inverse_phase_count =
-                1.0 / static_cast<double>(requested_phase_count);
             const long long half = static_cast<long long>(requested_phase_count / 2u);
-            for (std::size_t phase = 0u; phase < requested_phase_count; ++phase) {
-                for (std::size_t mode = 0u; mode < bloch_mode_count; ++mode) {
-                    const long long harmonic = static_cast<long long>(mode) - half;
-                    bloch_phase_twiddle[phase * bloch_mode_count + mode] = std::exp(
-                        Complex(0.0, -static_cast<double>(harmonic) * phase_rad[phase]));
-                }
-            }
-            std::fill(bloch_field_modes.begin(), bloch_field_modes.end(), Complex{});
+            std::fill(bloch_local_field.begin(), bloch_local_field.end(), Complex{});
             for (std::size_t mode = 0u; mode < bloch_mode_count; ++mode) {
                 if (interrupted()) {
                     error = "waveguide FEM Bloch field evaluation interrupted";
@@ -1252,51 +1323,24 @@ struct WaveguideOrbitField::Impl {
                     copy_error(error_message, error_capacity, error);
                     return false;
                 }
-                std::fill(magnetization_mode.begin(), magnetization_mode.end(), Complex{});
-                for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-                    for (std::size_t phase = 0u; phase < requested_phase_count; ++phase) {
-                        const Complex *global_m = delta_magnetization_aos +
-                            3u * (phase * spin_count + spin);
-                        const Complex twiddle =
-                            bloch_phase_twiddle[phase * bloch_mode_count + mode];
-                        for (std::size_t local_axis = 0u; local_axis < 3u; ++local_axis) {
-                            Complex local_m{};
-                            for (std::size_t global_component = 0u;
-                                 global_component < 3u; ++global_component) {
-                                local_m += frame_local_to_global[local_axis][global_component] *
-                                    global_m[global_component];
-                            }
-                            magnetization_mode[3u * spin + local_axis] +=
-                                inverse_phase_count * twiddle * local_m;
-                        }
-                    }
-                }
-                Complex *mode_field = bloch_field_modes.data() +
-                    mode * 3u * spin_count;
+                const auto stride = static_cast<std::size_t>(harmonic < 0
+                    ? harmonic + static_cast<long long>(bloch_mode_count) : harmonic);
+                project_mode(delta_magnetization_aos, bloch_phase_roots, stride);
                 SparseSolveSystem *poisson = problem.demag_enabled
                     ? bloch_poisson_bank[mode].get() : nullptr;
                 if (!evaluate_linearized_fourier_mode(
-                        magnetization_mode.data(), wave_number, wave_number, poisson,
+                        magnetization_mode.data(), wave_number, poisson,
                         effective_field_mode.data(), mode, error)) {
                     copy_error(error_message, error_capacity, error);
                     return false;
                 }
-                std::copy(effective_field_mode.begin(), effective_field_mode.end(), mode_field);
+                accumulate_mode(bloch_local_field.data(), bloch_phase_roots, stride, 1.0);
             }
 
             for (std::size_t phase = 0u; phase < requested_phase_count; ++phase) {
                 for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-                    Complex local_h[3]{};
-                    for (std::size_t mode = 0u; mode < bloch_mode_count; ++mode) {
-                        const long long harmonic = static_cast<long long>(mode) - half;
-                        const Complex reconstruction = std::exp(
-                            Complex(0.0, static_cast<double>(harmonic) * phase_rad[phase]));
-                        const Complex *mode_field = bloch_field_modes.data() +
-                            3u * (mode * spin_count + spin);
-                        for (std::size_t local_axis = 0u; local_axis < 3u; ++local_axis) {
-                            local_h[local_axis] += mode_field[local_axis] * reconstruction;
-                        }
-                    }
+                    const Complex *local_h = bloch_local_field.data() +
+                        3u * (phase * spin_count + spin);
                     Complex *global_h = delta_effective_field_aos +
                         3u * (phase * spin_count + spin);
                     for (std::size_t global_component = 0u;
@@ -1381,26 +1425,10 @@ struct WaveguideOrbitField::Impl {
                 return false;
             }
 
-            for (std::size_t phase = 0u; phase < phase_count; ++phase) {
-                for (std::size_t harmonic = 0u; harmonic < mode_count; ++harmonic) {
-                    const double angle = static_cast<double>(harmonic) * phase_rad[phase];
-                    phase_twiddle[phase * mode_count + harmonic] =
-                        Complex(std::cos(angle), -std::sin(angle));
-                }
+            for (std::size_t phase = 0; phase < phase_count; ++phase) {
+                std::copy(bias_local_a_per_m.begin(), bias_local_a_per_m.end(),
+                          local_field_aos.data() + phase * bias_local_a_per_m.size());
             }
-
-            std::fill(local_field_aos.begin(), local_field_aos.end(), 0.0);
-            for (std::size_t phase = 0u; phase < phase_count; ++phase) {
-                for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-                    for (std::size_t component = 0u; component < 3u; ++component) {
-                        local_field_aos[(phase * spin_count + spin) * 3u + component] =
-                            bias_local_a_per_m[3u * spin + component];
-                    }
-                }
-            }
-
-            const double inverse_phase_count =
-                1.0 / static_cast<double>(phase_count);
             const bool has_nyquist = phase_count % 2u == 0u && phase_count > 1u;
             for (std::size_t harmonic = 0u; harmonic < mode_count; ++harmonic) {
                 if (interrupted()) {
@@ -1411,7 +1439,6 @@ struct WaveguideOrbitField::Impl {
                 const bool nyquist = has_nyquist && harmonic == phase_count / 2u;
                 const double h = static_cast<double>(harmonic);
                 const double hk = harmonic == 0u ? 0.0 : h * problem.wave_number_rad_per_m;
-                const double first_derivative_hk = nyquist ? 0.0 : hk;
                 const double hk_squared = hk * hk;
                 if (!std::isfinite(hk) || !std::isfinite(hk_squared)) {
                     error = "waveguide h*k coefficient is not representable";
@@ -1419,47 +1446,22 @@ struct WaveguideOrbitField::Impl {
                     return false;
                 }
 
-                std::fill(magnetization_mode.begin(), magnetization_mode.end(), Complex{});
-                for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-                    for (std::size_t phase = 0u; phase < phase_count; ++phase) {
-                        const double *global_m = magnetization_aos +
-                            3u * (phase * spin_count + spin);
-                        const Complex twiddle =
-                            phase_twiddle[phase * mode_count + harmonic];
-                        for (std::size_t local_axis = 0u; local_axis < 3u; ++local_axis) {
-                            const double local_m = global_m[0] *
-                                    frame_local_to_global[local_axis][0] +
-                                global_m[1] * frame_local_to_global[local_axis][1] +
-                                global_m[2] * frame_local_to_global[local_axis][2];
-                            magnetization_mode[3u * spin + local_axis] +=
-                                inverse_phase_count * twiddle * local_m;
-                        }
-                    }
-                }
+                project_mode(magnetization_aos, phase_roots, harmonic);
                 SparseSolveSystem *poisson = problem.demag_enabled
-                    ? poisson_bank[harmonic].get() : nullptr;
+                    ? poisson_bank[problem.wave_number_rad_per_m == 0.0 ? 0u : harmonic].get()
+                    : nullptr;
+                // At Nyquist the real reconstruction below averages H(+hk)
+                // and H(-hk). Keep both i*hk factors until after the solve:
+                // the odd cross terms cancel, but H_parallel contains -hk^2.
                 if (!evaluate_linearized_fourier_mode(
-                        magnetization_mode.data(), hk, first_derivative_hk, poisson,
+                        magnetization_mode.data(), hk, poisson,
                         effective_field_mode.data(), harmonic, error)) {
                     copy_error(error_message, error_capacity, error);
                     return false;
                 }
 
-                for (std::size_t phase = 0u; phase < phase_count; ++phase) {
-                    const double angle = h * phase_rad[phase];
-                    const Complex reconstruction(std::cos(angle), std::sin(angle));
-                    const double multiplicity =
-                        harmonic == 0u || nyquist ? 1.0 : 2.0;
-                    for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-                        for (std::size_t component = 0u; component < 3u; ++component) {
-                            const Complex contribution =
-                                effective_field_mode[3u * spin + component] * reconstruction;
-                            local_field_aos[
-                                3u * (phase * spin_count + spin) + component] +=
-                                multiplicity * contribution.real();
-                        }
-                    }
-                }
+                const double multiplicity = harmonic == 0u || nyquist ? 1.0 : 2.0;
+                accumulate_mode(local_field_aos.data(), phase_roots, harmonic, multiplicity);
             }
 
             for (std::size_t phase = 0u; phase < phase_count; ++phase) {
@@ -1557,19 +1559,20 @@ bool WaveguideOrbitField::prepare(std::string &error)
                   "WaveguideOrbitField requires the MFEM FP64 scalar build");
     try {
         impl_->prepared = false;
+        impl_->poisson_assemblies = 0u;
 #if FULLMAG_HAS_MFEM_STACK
         impl_->phase_count = 0u;
         impl_->mode_count = 0u;
         impl_->bloch_phase_count = 0u;
         impl_->bloch_mode_count = 0u;
         impl_->bloch_poisson_bank.clear();
-        impl_->bloch_phase_twiddle.clear();
-        impl_->bloch_field_modes.clear();
+        impl_->bloch_phase_roots.clear();
+        impl_->bloch_local_field.clear();
         impl_->poisson_bank.clear();
         impl_->magnetic_mass_system.reset();
         impl_->exchange_stiffness.reset();
         impl_->exchange_mass.reset();
-        impl_->phase_twiddle.clear();
+        impl_->phase_roots.clear();
         impl_->magnetization_mode.clear();
         impl_->field_rhs_mode.clear();
         impl_->effective_field_mode.clear();
@@ -1600,6 +1603,11 @@ bool WaveguideOrbitField::prepare(std::string &error)
     error = "waveguide orbit field requires the native MFEM stack";
     return false;
 #endif
+}
+
+std::size_t WaveguideOrbitField::poisson_assembly_count() const noexcept
+{
+    return impl_->poisson_assemblies;
 }
 
 const std::vector<std::uint32_t> &WaveguideOrbitField::magnetic_nodes() const noexcept

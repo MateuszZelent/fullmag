@@ -61,8 +61,9 @@ private:
     std::vector<double> m_full_, h_exchange_, h_demag_, h_full_;
     std::array<double, 3> periodic_bloch_q_xyz_rad_per_m_{};
     bool periodic_bloch_operator_ready_ = false;
+    bool periodic_gamma_difference_ = false;
+    // Per-Q field map -(2/mu0) M_Q^{-1} K_Q, applied to all three components.
     std::vector<std::complex<double>> periodic_bloch_exchange_;
-    std::vector<std::complex<double>> periodic_bloch_mass_cholesky_;
 };
 
 } // namespace nonlinear
