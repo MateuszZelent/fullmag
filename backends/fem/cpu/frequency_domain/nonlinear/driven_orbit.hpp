@@ -70,6 +70,7 @@ struct DrivenOrbitResult {
     double drive_scale = 0.0;
     // At zero ramp scale this also tests stationarity using gamma ||H||.
     // Every nonzero drive uses the relative three-rate Gilbert residual.
+    // Report the larger of the action-weighted and the pointwise defects.
     double relative_gilbert_residual = 0.0;
     double projected_residual = 0.0;
     ConservativeOrbitPhysicsFingerprint physics_fingerprint{};

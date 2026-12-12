@@ -74,6 +74,28 @@ def _project(basis: FloatArray, samples: FloatArray) -> FloatArray:
     )
 
 
+def _motion_defects(
+    velocity: FloatArray, rhs: FloatArray, spin_weights: FloatArray,
+) -> tuple[float, float, float, float]:
+    """Return weighted RMS speed, force and defect, and peak local relative defect."""
+    # Dividing the square roots separately keeps small positive weights
+    # representable for large validation grids.
+    scales = np.sqrt(spin_weights)[None, :] / np.sqrt(len(velocity))
+
+    def weighted_rms(lengths: FloatArray) -> float:
+        return float(np.hypot.reduce(scales * lengths, axis=None))
+
+    speed = np.hypot.reduce(velocity, axis=-1)
+    rate = np.hypot.reduce(rhs, axis=-1)
+    error = np.hypot.reduce(velocity - rhs, axis=-1)
+    rms_speed = weighted_rms(speed)
+    # A stationary site uses the orbit scale. A moving spin must pass
+    # independently of its share of the magnetic volume.
+    local_scale = np.maximum(np.maximum(speed, rate), rms_speed)
+    local = np.divide(error, local_scale, out=np.zeros_like(error), where=local_scale > 0)
+    return rms_speed, weighted_rms(rate), weighted_rms(error), float(np.max(local))
+
+
 def _lambert(
     q: FloatArray, reference: FloatArray, frame: FloatArray,
 ) -> tuple[FloatArray, FloatArray, FloatArray]:
@@ -155,7 +177,8 @@ def solve_conservative_orbit(
     target is computed from the Fourier-projected seed before any spatial modal
     projection; the result reports the signed action change caused by that
     projection. The returned frequency is angular. Failure to pass the full-LLG
-    residual check raises OrbitConvergenceError.
+    residual check raises OrbitConvergenceError. The returned error bounds both
+    the action-weighted RMS and the local defect at every spin and validation phase.
 
     If tangent_modes is supplied, its real vectors have shape (mode, spin, 3)
     and are tangent to reference_m. The corrector uses this spatial subspace.
@@ -387,12 +410,11 @@ def solve_conservative_orbit(
         - reference * qqp
     )
     velocity = frequency * mp
-    defect = velocity + gamma0_m_per_a_s * np.cross(m, get_field(m, validation_phase))
-    velocity_norm_sq = float(np.mean(np.sum(velocity**2, axis=-1) @ weights))
-    relative = (
-        float(np.sqrt(np.mean(np.sum(defect**2, axis=-1) @ weights) / velocity_norm_sq))
-        if velocity_norm_sq > 0 else np.inf
-    )
+    rhs = -gamma0_m_per_a_s * np.cross(m, get_field(m, validation_phase))
+    speed, rate, error, peak = _motion_defects(velocity, rhs, weights)
+    if not np.isfinite((speed, rate, error, peak)).all() or speed == 0.0:
+        raise OrbitConvergenceError("nonfinite or stationary unprojected LLG residual")
+    relative = max(error / speed, peak)
     if not np.isfinite(relative) or relative > residual_rtol:
         raise OrbitConvergenceError(
             f"unprojected LLG residual {relative:.3e} exceeds {residual_rtol:.3e}; "

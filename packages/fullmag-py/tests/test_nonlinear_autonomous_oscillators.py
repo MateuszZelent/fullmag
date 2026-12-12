@@ -278,6 +278,37 @@ def test_builtin_cpp_and_sot_reject_saturation_magnetization_mismatch():
             )
 
 
+def test_stationary_spin_cannot_hide_a_tiny_radial_torque():
+    theta = np.deg2rad(30.0)
+    h0, h2 = 6.0e4, 4.0e4
+    current = current_for_cone(theta, h0, h2)
+    phase = 2.0 * np.pi * np.arange(64) / 64
+    omega = GAMMA0 * (h0 + h2 * np.cos(theta))
+    cpp = cpp_torque()
+    seed = np.concatenate((cone_seed(theta, phase), cone_seed(0.0, phase)), axis=1)
+
+    def torque(m, j, alpha, gamma0, phase_rad):
+        out = cpp(m, j, alpha, gamma0, phase_rad)
+        # Its Euclidean norm is representable, its squared norm is not.
+        out[..., 1, :] = (1e-190 * (j / current)) * m[..., 1, :]
+        return out
+
+    with pytest.raises(OrbitConvergenceError, match="maximum pointwise relative radial component"):
+        solve_autonomous_current_orbit(
+            axial_field(h0, h2),
+            torque,
+            seed_m=seed,
+            reference_m=[[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+            gamma0_m_per_a_s=GAMMA0,
+            alpha=[ALPHA, ALPHA],
+            current_density_a_per_m2=current,
+            frequency_seed_rad_s=omega,
+            saturation_magnetization_a_per_m=MS,
+            spin_volumes_m3=[VOLUME, VOLUME],
+            harmonics=1,
+        )
+
+
 def test_certificate_rejects_radial_component_at_tiny_spin_volume_weight():
     theta = np.deg2rad(30.0)
     h0, h2 = 6.0e4, 4.0e4

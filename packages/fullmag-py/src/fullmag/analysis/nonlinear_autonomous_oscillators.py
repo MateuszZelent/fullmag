@@ -10,7 +10,9 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy.optimize import minimize_scalar
 
-from fullmag.analysis.nonlinear_eigenmodes import _project, _synthesize, _trig_basis
+from fullmag.analysis.nonlinear_eigenmodes import (
+    _motion_defects, _project, _synthesize, _trig_basis,
+)
 
 # Match the constants used by the native FEM CPP v2 and prescribed SOT kernels.
 _ELEMENTARY_CHARGE_C = 1.602176634e-19
@@ -660,14 +662,16 @@ def _certify_orbit(
     m_phase_derivative = np.einsum("pnci,pni->pnc", differential, qp)
     velocity = frequency * m_phase_derivative
 
-    def weighted_rms(lengths: FloatArray) -> float:
-        weights = np.sqrt(problem.spin_weights[None, :] / len(lengths))
-        return float(np.hypot.reduce(weights * lengths, axis=None))
-
     field = _evaluate_field(problem, m, problem.validation_phase_rad)
     torque = _evaluate_direct_torque(problem, m, current, problem.validation_phase_rad)
-    torque_norm = np.linalg.norm(torque, axis=-1)
-    radial_torque = np.abs(np.sum(m * torque, axis=-1))
+    # Even a finite representable torque can have a squared norm of zero.
+    # Scale before both the dot product and the norm, including at a pole.
+    amplitude = np.max(np.abs(torque), axis=-1, keepdims=True)
+    scaled_torque = np.divide(
+        torque, amplitude, out=np.zeros_like(torque), where=amplitude > 0.0,
+    )
+    torque_norm = np.hypot.reduce(scaled_torque, axis=-1)
+    radial_torque = np.abs(np.sum(m * scaled_torque, axis=-1))
     relative_radial_torque = np.divide(
         radial_torque,
         torque_norm,
@@ -688,22 +692,11 @@ def _certify_orbit(
             f"{maximum_relative_radial_torque:.3e} exceeds {tangency_rtol:.3e}"
         )
     rhs = _gilbert_rhs_from_values(problem, m, field, torque)
-    defect = velocity - rhs
-    speed = np.hypot.reduce(velocity, axis=-1)
-    rhs_norm = np.hypot.reduce(rhs, axis=-1)
-    error = np.hypot.reduce(defect, axis=-1)
-    rms_speed = weighted_rms(speed)
-    global_scale = max(rms_speed, weighted_rms(rhs_norm))
-    # Keep a nearly static spin on the scale of the orbit. A moving spin
-    # must pass independently of its share of the magnetic volume.
-    local_scale = np.maximum(np.maximum(speed, rhs_norm), rms_speed)
-    local = np.divide(error, local_scale, out=np.zeros_like(error), where=local_scale > 0)
-    if not np.isfinite(global_scale) or not np.isfinite(local).all():
+    speed, rate, error, peak = _motion_defects(velocity, rhs, problem.spin_weights)
+    global_scale = max(speed, rate)
+    if not np.isfinite((speed, rate, error, peak)).all():
         raise OrbitConvergenceError("nonfinite full off-grid LLGS residual")
-    relative_residual = max(
-        weighted_rms(error) / global_scale if global_scale > 0 else 0.0,
-        float(np.max(local)),
-    )
+    relative_residual = max(error / global_scale if global_scale > 0 else 0.0, peak)
     if not np.isfinite(relative_residual) or relative_residual > problem.residual_rtol:
         raise OrbitConvergenceError(
             f"full off-grid LLGS residual {relative_residual:.3e} exceeds "

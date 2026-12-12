@@ -225,6 +225,56 @@ bool degenerate_eigenspace_matching_is_basis_invariant()
     return passed;
 }
 
+bool reject_local_orbit_error_before_linearization()
+{
+    using namespace fullmag::fem::nonlinear;
+    constexpr double field = 2000.0;
+    constexpr double tolerance = 1.e-8;
+    const auto single = circular_orbit(0.7);
+    std::array<double, kPhaseCount> phases{};
+    std::vector<double> pair(6u * kPhaseCount);
+    for (std::size_t p = 0u; p < kPhaseCount; ++p) {
+        phases[p] = kTwoPi * static_cast<double>(p) / static_cast<double>(kPhaseCount);
+        std::copy_n(single.data() + 3u * p, 3u, pair.data() + 6u * p);
+        std::copy_n(single.data() + 3u * p, 3u, pair.data() + 6u * p + 3u);
+    }
+    const double damping[] = {0.0, 0.0};
+    std::size_t calls = 0u;
+    FloquetHillProblem problem{};
+    problem.spin_count = 2u;
+    problem.phase_count = kPhaseCount;
+    problem.hill_harmonics = 2u;
+    problem.num_exponents = 4u;
+    problem.phase_rad = phases.data();
+    problem.orbit_m_aos = pair.data();
+    problem.alpha_by_spin = damping;
+    problem.gamma0_m_per_a_s = kGamma0;
+    problem.angular_frequency_rad_s = kGamma0 * field;
+    problem.orbit_kind = FloquetHillOrbitKind::conservative_2a;
+    problem.orbit_residual_rtol = tolerance;
+    problem.field.user_context = &calls;
+    problem.field.evaluate_batch = [](
+        void *ctx, double, std::size_t count, std::size_t spins, const double *,
+        const double *, double *h, char *, std::size_t) noexcept {
+        if (spins != 2u) return false;
+        ++*static_cast<std::size_t *>(ctx);
+        std::fill_n(h, 6u * count, 0.0);
+        // Detune only the second spin. The global ratio is 1.25/sqrt(2)
+        // times the tolerance; the local ratio is 1.25 times the tolerance.
+        for (std::size_t p = 0u; p < count; ++p) {
+            h[6u * p + 2u] = field;
+            h[6u * p + 5u] = field * (1.0 + 1.25 * tolerance);
+        }
+        return true;
+    };
+    FloquetHillResult result{};
+    std::array<char, 512> error{};
+    const auto status = solve_floquet_hill(problem, &result, error.data(), error.size());
+    return check(status == FloquetHillStatus::residual_rejected &&
+                     !result.certified && calls == 1u,
+                 "Hill linearized an orbit with a local LLG violation");
+}
+
 bool autonomous_orbit_has_explicit_goldstone_mode()
 {
     using namespace fullmag::fem::nonlinear;
@@ -271,7 +321,7 @@ bool autonomous_orbit_has_explicit_goldstone_mode()
         passed &= check(result.replica_convergence_valid,
                         "autonomous HBM spectrum must pass the K-to-K+1 replica/convergence check");
         passed &= check(result.goldstone_checked && result.goldstone_valid,
-                        "2A alone must certify the autonomous unit multiplier");
+                        "2A must certify the autonomous unit multiplier");
         passed &= check(result.goldstone_multiplier_distance < problem.goldstone_multiplier_tol,
                         "the autonomous Goldstone multiplier must be close to one");
         if (angle_index == 2u) {
@@ -1033,11 +1083,13 @@ int main(int argc, char **argv)
         fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma();
     const bool periodic_cell_passed =
         periodic_cell_driven_orbit_keeps_signed_q_and_never_claims_goldstone();
+    const bool local_passed = reject_local_orbit_error_before_linearization();
     const bool auto_passed = auto_oscillator_checks_full_llgs_before_linearizing();
     const bool near_gamma_passed = near_gamma_preserves_signed_complex_bloch_exponents();
     const bool passed = subspace_passed && autonomous_passed && shear_passed &&
         phase_vector_passed && driven_passed && stationary_passed &&
-        fixed_q_passed && periodic_cell_passed && near_gamma_passed && auto_passed;
+        fixed_q_passed && periodic_cell_passed && near_gamma_passed &&
+        local_passed && auto_passed;
     if (passed) {
         std::fprintf(stdout, "PASS: fem_floquet_hill_phase_vector_and_multipliers\n");
     }

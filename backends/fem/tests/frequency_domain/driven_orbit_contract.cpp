@@ -398,6 +398,31 @@ bool zero_rf_ramp_checks_equilibrium_without_dividing_by_the_torque()
     ok &= check(unbalanced != DrivenOrbitStatus::success && !orbit.certified,
                 "a projected equilibrium with a resolvable dense torque must fail");
 
+    // A global action-weighted equilibrium criterion alone would accept
+    // this same bad field when it acts on only a tiny volume.
+    {
+        constexpr double weights[] = {3.e-26, 3.e-50};
+        constexpr double dampings[] = {kAlpha, kAlpha};
+        constexpr double poles[] = {0., 0., 1., 0., 0., 1.};
+        const auto pair_seed = equilibrium_seed(2u * 64u);
+        auto pair = make_problem(pair_seed, poles, weights, dampings, &field);
+        pair.spin_count = 2u;
+        pair.seed_phase_count = 64u;
+        pair.field.evaluate_batch = [](
+            void *ctx, std::size_t count, std::size_t n, const double *t, const double *m,
+            double *h, char *message, std::size_t capacity) noexcept {
+            if (n != 2u || !evaluate_macrospin_field(ctx, count, n, t, m, h, message, capacity)) {
+                return false;
+            }
+            for (std::size_t i = 0; i < count; ++i) h[6u * i] = 0.0;
+            return true;
+        };
+        const auto bad_pair = solve_driven_orbit_at_frequency(
+            pair, omega, 0.0, &orbit, error, sizeof(error));
+        ok &= check(bad_pair != DrivenOrbitStatus::success && !orbit.certified,
+                    "an unbalanced light site must not be used as an RF ramp anchor");
+    }
+
     // A genuine static tilt needs a correction. For H_z = 60 kA/m +
     // 40 kA/m m_z the final state must align with the self-consistent field.
     field.validation_transverse_field = 0.0;
@@ -760,6 +785,56 @@ bool phase_local_jacobian_matches_full_differences()
     return ok;
 }
 
+bool small_volume_cannot_hide_local_fourfold_error()
+{
+    using namespace fullmag::fem::fd;
+    constexpr std::size_t phases = 64u;
+    constexpr double weights[] = {3.e-26, 3.e-50};
+    constexpr double alpha[] = {kAlpha, kAlpha};
+    constexpr double reference[] = {0., 0., 1., 0., 0., 1.};
+    const double omega = kStartW * kGamma0 * kHref;
+    // The rotating-frame solution with no fourfold term exactly solves
+    // K=1 even when that term is added on just the second spin.
+    const auto start = rotating_macrospin_oracle(omega, 0.9881142186670756);
+    std::vector<double> seed(6u * phases);
+    for (std::size_t i = 0u; i < phases; ++i) {
+        const double t = kTwoPi * static_cast<double>(i) / static_cast<double>(phases);
+        for (std::size_t spin = 0u; spin < 2u; ++spin) {
+            const auto o = 6u * i + 3u * spin;
+            seed[o] = start.x * std::cos(t) - start.y * std::sin(t);
+            seed[o + 1u] = start.y * std::cos(t) + start.x * std::sin(t);
+            seed[o + 2u] = start.z;
+        }
+    }
+    MacrospinField field{};
+    auto problem = make_problem(seed, reference, weights, alpha, &field);
+    problem.spin_count = 2u;
+    problem.seed_phase_count = phases;
+    problem.field.evaluate_batch = [](
+        void *ctx, std::size_t count, std::size_t n, const double *t, const double *m,
+        double *h, char *error, std::size_t capacity) noexcept {
+        if (n != 2u || !evaluate_macrospin_field(ctx, count, n, t, m, h, error, capacity)) {
+            return false;
+        }
+        // Static potential -H_ref Re[(m_x + i m_y)^4].
+        for (std::size_t i = 0u; i < count; ++i) {
+            const auto o = 6u * i + 3u;
+            const double x = m[o], y = m[o + 1u];
+            h[o] += 4.0 * kHref * x * (x * x - 3.0 * y * y);
+            h[o + 1u] += 4.0 * kHref * y * (y * y - 3.0 * x * x);
+        }
+        return true;
+    };
+    DrivenOrbitResult orbit{};
+    char error[512]{};
+    const auto status = solve_driven_orbit_at_frequency(
+        problem, omega, 1.0, &orbit, error, sizeof(error));
+    return check(status == DrivenOrbitStatus::residual_rejected &&
+                     !orbit.certified && orbit.projected_residual < 1.e-10 &&
+                     orbit.relative_gilbert_residual > 0.06,
+                 "a tiny magnetic volume hid a local fourfold Gilbert defect");
+}
+
 bool nonpositive_damping_is_rejected()
 {
     using namespace fullmag::fem::fd;
@@ -792,6 +867,7 @@ int main()
     passed &= increasing_branch_keeps_one_frequency_metric();
     passed &= retry_attempts_the_configured_minimum_step();
     passed &= phase_local_jacobian_matches_full_differences();
+    passed &= small_volume_cannot_hide_local_fourfold_error();
     passed &= nonpositive_damping_is_rejected();
     passed &= branch_crosses_both_exact_frequency_folds();
     if (!passed) return 1;

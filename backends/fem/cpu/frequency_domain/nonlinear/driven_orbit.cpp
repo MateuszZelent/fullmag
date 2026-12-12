@@ -1,5 +1,6 @@
 #include "cpu/frequency_domain/nonlinear/driven_orbit.hpp"
 #include "cpu/frequency_domain/nonlinear/orbit_chart.hpp"
+#include "cpu/frequency_domain/nonlinear/orbit_residual.hpp"
 
 #include "core/petsc_slepc_runtime.hpp"
 
@@ -20,6 +21,8 @@
 
 namespace fullmag::fem::fd {
 namespace {
+
+using orbit_residual::ScaledEuclideanNorm;
 
 constexpr double kTwoPi = 6.283185307179586476925286766559;
 constexpr double kSqrtTwo = 1.414213562373095048801688724210;
@@ -62,30 +65,6 @@ void write_tolerance_message(
         std::snprintf(out, capacity, format, value, tolerance);
     }
 }
-
-struct ScaledEuclideanNorm {
-    double scale = 0.0;
-    double sum_squares = 1.0;
-
-    void add(double value) noexcept
-    {
-        const double magnitude = std::abs(value);
-        if (magnitude == 0.0) return;
-        if (scale < magnitude) {
-            const double ratio = scale / magnitude;
-            sum_squares = 1.0 + sum_squares * ratio * ratio;
-            scale = magnitude;
-        } else {
-            const double ratio = magnitude / scale;
-            sum_squares += ratio * ratio;
-        }
-    }
-
-    double value() const noexcept
-    {
-        return scale == 0.0 ? 0.0 : scale * std::sqrt(sum_squares);
-    }
-};
 
 bool checked_product(std::size_t left, std::size_t right, std::size_t *out) noexcept
 {
@@ -1298,12 +1277,16 @@ bool certify_dense_full_gilbert(
         return false;
     }
     ScaledEuclideanNorm residual_norm{};
-    ScaledEuclideanNorm precession_norm{};
     ScaledEuclideanNorm damping_norm{};
     ScaledEuclideanNorm torque_norm{};
     ScaledEuclideanNorm roundoff_norm{};
-    ScaledEuclideanNorm static_field_norm{};
-    ScaledEuclideanNorm static_phase_speed_norm{};
+    const double rms_speed = orbit_residual::rms_rate(
+        dm_tau, omega, workspace.normalized_weights, workspace.validation_count);
+    const double equilibrium_scale = drive_scale == 0.0
+        ? orbit_residual::rms_rate(field, workspace.problem.gamma0_m_per_a_s,
+                                    workspace.normalized_weights, workspace.validation_count)
+        : 0.0;
+    double peak = 0.0;
     const double epsilon = std::numeric_limits<double>::epsilon();
     for (std::size_t phase = 0u; phase < workspace.validation_count; ++phase) {
         const double cosine = std::cos(phases[phase]);
@@ -1370,29 +1353,39 @@ bool certify_dense_full_gilbert(
                     return false;
                 }
             }
-            const double weight = std::sqrt(
-                workspace.normalized_weights[spin] /
-                static_cast<double>(workspace.validation_count));
+            const double local_defect = orbit_residual::magnitude(residual_component);
+            const double local_rate = std::hypot(
+                orbit_residual::magnitude(precession_component),
+                orbit_residual::magnitude(damping_component),
+                orbit_residual::magnitude(torque_component));
+            if (drive_scale == 0.0) {
+                const double local_field = workspace.problem.gamma0_m_per_a_s *
+                    orbit_residual::magnitude(applied);
+                peak = std::max({peak, orbit_residual::magnitude(derivative),
+                    orbit_residual::local_relative_defect(
+                        std::max(local_defect, local_rate), local_field, equilibrium_scale)});
+            } else {
+                peak = std::max(peak, orbit_residual::local_relative_defect(
+                    local_defect, local_rate, rms_speed,
+                    orbit_residual::magnitude(roundoff_component)));
+            }
+            const double weight = orbit_residual::sample_weight(
+                workspace.normalized_weights[spin], workspace.validation_count);
             for (std::size_t component = 0u; component < 3u; ++component) {
                 residual_norm.add(weight * residual_component[component]);
-                precession_norm.add(weight * precession_component[component]);
                 damping_norm.add(weight * damping_component[component]);
                 torque_norm.add(weight * torque_component[component]);
                 roundoff_norm.add(weight * roundoff_component[component]);
-                if (drive_scale == 0.0) {
-                    static_field_norm.add(weight * applied[component]);
-                    static_phase_speed_norm.add(weight * derivative[component]);
-                }
             }
         }
     }
     const double denominator = std::hypot(
-        precession_norm.value(),
+        rms_speed,
         std::hypot(damping_norm.value(), torque_norm.value()));
     const double numerator = residual_norm.value();
     const double roundoff_bound = roundoff_norm.value();
     if (!std::isfinite(denominator) || !std::isfinite(numerator) ||
-        !std::isfinite(roundoff_bound)) {
+        !std::isfinite(roundoff_bound) || !std::isfinite(peak)) {
         write_message(error, error_capacity,
             "dense full-vector Gilbert residual norm is non-finite");
         workspace.failure = EvaluationFailure::nonfinite;
@@ -1403,24 +1396,15 @@ bool certify_dense_full_gilbert(
         // rest the dynamic ratio is |m x H| / |m x H| for any nonzero
         // roundoff in the field solve. Scale by gamma |H| here and require
         // the rates themselves to vanish, even if they cancel in the LLG.
-        const double scale = workspace.problem.gamma0_m_per_a_s * static_field_norm.value();
-        const double phase_speed = static_phase_speed_norm.value();
-        if (!std::isfinite(scale) || !std::isfinite(phase_speed)) {
-            write_message(error, error_capacity, "static Gilbert field or phase speed is non-finite");
-            workspace.failure = EvaluationFailure::nonfinite;
-            return false;
-        }
-        const double defect = std::max(numerator, denominator);
-        const double relative = scale > 0.0 ? defect / scale :
-            (defect == 0.0 ? 0.0 : std::numeric_limits<double>::max());
-        *out_relative_residual = std::isfinite(relative)
-            ? std::max(relative, phase_speed) : std::numeric_limits<double>::max();
+        // The local phase-speed maximum also bounds its weighted RMS.
+        *out_relative_residual = std::max(peak, orbit_residual::local_relative_defect(
+            std::max(numerator, denominator), equilibrium_scale, 0.0));
         return true;
     }
     if (denominator <= roundoff_bound && numerator <= roundoff_bound) {
         // A torque-free orbit can have no natural rate scale. Treat only a
         // residual entirely covered by the FP64 arithmetic bound as exact.
-        *out_relative_residual = 0.0;
+        *out_relative_residual = peak;
         return true;
     }
     if (denominator == 0.0) {
@@ -1429,7 +1413,7 @@ bool certify_dense_full_gilbert(
     }
     const double relative_residual = numerator / denominator;
     *out_relative_residual = std::isfinite(relative_residual)
-        ? relative_residual : std::numeric_limits<double>::max();
+        ? std::max(relative_residual, peak) : std::numeric_limits<double>::max();
     return true;
 }
 

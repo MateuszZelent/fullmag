@@ -1,4 +1,5 @@
 #include "cpu/frequency_domain/nonlinear/floquet_hill.hpp"
+#include "cpu/frequency_domain/nonlinear/orbit_residual.hpp"
 
 #include "core/petsc_slepc_runtime.hpp"
 
@@ -690,11 +691,10 @@ bool evaluate_field(
     const double limit = std::clamp(problem.orbit_residual_rtol,
         128.0 * std::numeric_limits<double>::epsilon(), 1.0e-10);
     for (std::size_t i = 0u; i < torque_aos.size(); i += 3u) {
-        const Vec3 m = read_vec3(magnetization_aos.data() + i);
-        const Vec3 torque = read_vec3(torque_aos.data() + i);
-        const double length = std::hypot(torque.x, torque.y, torque.z);
-        if (!finite(torque) || !std::isfinite(length) ||
-            !(std::abs(dot(m, torque)) <= limit * length)) {
+        const auto *tau = torque_aos.data() + i;
+        if (!finite(read_vec3(tau)) ||
+            !(fd::orbit_residual::relative_radial_torque(
+                  magnetization_aos.data() + i, tau) <= limit)) {
             error = "Floquet-Hill received a non-finite or non-tangent 2C torque";
             return false;
         }
@@ -781,9 +781,18 @@ bool certify_orbit_residual(
     double &out_relative_residual)
 {
     double residual_norm = 0.0;
-    double derivative_norm = 0.0;
     double rhs_norm = 0.0;
     const auto length = [](const Vec3 &v) { return std::hypot(v.x, v.y, v.z); };
+    // These are the saved active degrees of freedom. The independent Hill
+    // check has no mass weights, so it uses the unweighted grid RMS.
+    fd::orbit_residual::ScaledEuclideanNorm speed;
+    for (double value : orbit.dm_dtheta_aos) {
+        speed.add(problem.angular_frequency_rad_s * value);
+    }
+    const double derivative_norm = speed.value();
+    const double rms_speed = derivative_norm /
+        std::sqrt(static_cast<double>(orbit.phase_count * orbit.spin_count));
+    double peak = 0.0;
     for (std::size_t phase = 0u; phase < orbit.phase_count; ++phase) {
         const Vec3 drive = rf_field_at(problem, orbit.phase_rad[phase]);
         for (std::size_t spin = 0u; spin < orbit.spin_count; ++spin) {
@@ -815,13 +824,16 @@ bool certify_orbit_residual(
                 rhs = rhs + read_vec3(torque.data() + index);
             }
             const Vec3 residual = derivative - rhs;
-            residual_norm = std::hypot(residual_norm, length(residual));
-            derivative_norm = std::hypot(derivative_norm, length(derivative));
-            rhs_norm = std::hypot(rhs_norm, length(rhs));
+            const double defect = length(residual);
+            const double rate = length(rhs);
+            residual_norm = std::hypot(residual_norm, defect);
+            rhs_norm = std::hypot(rhs_norm, rate);
+            peak = std::max(peak, fd::orbit_residual::local_relative_defect(
+                defect, std::max(length(derivative), rate), rms_speed));
         }
     }
     const double scale = std::max(derivative_norm, rhs_norm);
-    out_relative_residual = scale == 0.0 ? 0.0 : residual_norm / scale;
+    out_relative_residual = std::max(peak, scale == 0.0 ? 0.0 : residual_norm / scale);
     return std::isfinite(out_relative_residual) && std::isfinite(scale);
 }
 

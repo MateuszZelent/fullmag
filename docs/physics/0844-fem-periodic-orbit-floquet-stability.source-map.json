@@ -44,7 +44,9 @@
       ],
       "sources": [
         "hill-core",
-        "fem-field"
+        "fem-field",
+        "peak-residual",
+        "local-orbit-test"
       ]
     },
     {
@@ -257,7 +259,8 @@
         "dc-hill-contract",
         "dc-reference-spectrum",
         "dc-independent-derivative",
-        "dc-growth"
+        "dc-growth",
+        "torque-direction"
       ]
     }
   ],
@@ -983,6 +986,24 @@
       "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
       "symbol": "_dc_sample",
       "responsibility": "Określa znak wzrostu poprzecznego z uwzględnieniem modu przesunięcia czasu."
+    },
+    {
+      "id": "peak-residual",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp",
+      "symbol": "local_relative_defect",
+      "responsibility": "Mierzy względny błąd pełnego równania ruchu osobno dla każdej pary węzła i fazy."
+    },
+    {
+      "id": "local-orbit-test",
+      "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
+      "symbol": "bool reject_local_orbit_error_before_linearization",
+      "responsibility": "Wykrywa błąd lokalny przed wyznaczeniem pochodnej pola."
+    },
+    {
+      "id": "torque-direction",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp",
+      "symbol": "relative_radial_torque",
+      "responsibility": "Wyznacza względną składową radialną po przeskalowaniu momentu prądowego."
     }
   ],
   "public_api": {

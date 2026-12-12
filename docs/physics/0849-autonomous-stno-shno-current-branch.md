@@ -149,6 +149,13 @@ wkład wynosi zero. Odrębna kontrola okresu wyklucza stan statyczny.
 W obliczeniach natywnych defekt mieszczący się w oszacowaniu błędu
 zaokrągleń sumowanych składników LLGS traktujemy jako zero.
 
+Dla każdego niezerowego momentu prądowego dzielimy jego trzy składowe
+przez największą z ich wartości bezwzględnych. Dopiero dla tego wektora
+obliczamy iloczyn skalarny z magnetyzacją i normę potrzebną do kontroli
+styczności. Dzięki temu na nieruchomym spinie wykrywamy także moment
+radialny o normie $10^{-190}\,\mathrm{s^{-1}}$. Jego kwadrat zaokrągliłby
+się w FP64 do zera. Dokładnie zerowy moment spełnia warunek styczności.
+
 W teście z dwoma spinami o stosunku wag $10^{-24}$ dodatkowy styczny
 moment azymutalny znika na 64 fazach projekcji. Na 129 fazach kontrolnych
 błąd ruchu słabiej ważonego spinu sięga $10\%$. Sama norma ważona daje
@@ -744,3 +751,5 @@ zwiększaniu obszaru powietrza.
 | native-finite-collocation | examples/validation/_fem_autonomous_2c_demag.py + collocation | Wyznacza nieliniową orbitę w kartezjańskich współrzędnych poprzecznych. | FEM CPU | kwalifikacja §8.7 |
 | native-finite-time | examples/validation/_fem_autonomous_2c_demag.py + direct | Całkuje stan i wszystkie styczne perturbacje na pełnym okresie. | FEM CPU | kwalifikacja §8.7 |
 | native-finite-check | packages/fullmag-py/tests/test_fem_p1_p2_reference.py + test_cartesian_reference_matches_an_exact_attracting_cycle | Porównuje monodromię ze znanym cyklem przyciągającym. | FEM CPU | kwalifikacja §8.7 |
+| torque-direction | backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp + relative_radial_torque | Wyznacza względną składową radialną po przeskalowaniu momentu prądowego. | FEM CPU | §2.2 i §2.5 |
+| tiny-radial-test | packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py + test_stationary_spin_cannot_hide_a_tiny_radial_torque | Sprawdza odrzucenie małego momentu radialnego na nieruchomym spinie. | Python CPU | §2.2 i §2.5 |

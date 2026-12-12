@@ -78,6 +78,24 @@ def test_rejects_small_projected_residual_with_large_full_llg_residual() -> None
         solve(cubic_field, seed, harmonics=2)
 
 
+def test_light_spin_cannot_hide_a_conservative_fourfold_anisotropy():
+    # The field derives from -Re((m_x + i m_y)^4)/20 and rotates at -3ω
+    # on the cone. It has zero projection onto K=1 in the Lambert chart.
+    def field(m, phase):
+        del phase
+        h = np.zeros_like(m)
+        h[..., 2] = 1.0
+        x, y = m[:, 1, 0], m[:, 1, 1]
+        h[:, 1, 0] = 0.2 * x * (x * x - 3 * y * y)
+        h[:, 1, 1] = 0.2 * y * (y * y - 3 * x * x)
+        return h
+
+    phase = 2 * np.pi * np.arange(64) / 64
+    seed = np.repeat(cone(phase, np.pi / 4)[:, None, :], 2, axis=1)
+    with pytest.raises(OrbitConvergenceError, match="unprojected LLG residual"):
+        solve(field, seed, harmonics=1, spins=[3e-26, 3e-50])
+
+
 def test_cubic_orbit_closes_at_the_computed_period() -> None:
     phase = 2 * np.pi * np.arange(120) / 120
     seed = cone(phase, np.pi / 3)[:, None, :]

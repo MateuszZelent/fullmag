@@ -1,6 +1,7 @@
 #include "cpu/frequency_domain/nonlinear/autonomous_orbit.hpp"
 #include "cpu/frequency_domain/nonlinear/orbit_chart.hpp"
 #include "cpu/frequency_domain/nonlinear/orbit_phase_alignment.hpp"
+#include "cpu/frequency_domain/nonlinear/orbit_residual.hpp"
 
 #include "core/petsc_slepc_runtime.hpp"
 
@@ -21,6 +22,8 @@
 
 namespace fullmag::fem::fd {
 namespace {
+
+using orbit_residual::ScaledEuclideanNorm;
 
 constexpr double kTwoPi = 6.283185307179586476925286766559;
 constexpr double kSqrtTwo = 1.414213562373095048801688724210;
@@ -162,30 +165,6 @@ void make_fourier_basis(
         }
     }
 }
-
-struct ScaledEuclideanNorm {
-    double scale = 0.0;
-    double sum_squares = 1.0;
-
-    void add(double value) noexcept
-    {
-        const double magnitude = std::abs(value);
-        if (magnitude == 0.0) return;
-        if (scale < magnitude) {
-            const double ratio = scale / magnitude;
-            sum_squares = 1.0 + sum_squares * ratio * ratio;
-            scale = magnitude;
-        } else {
-            const double ratio = magnitude / scale;
-            sum_squares += ratio * ratio;
-        }
-    }
-
-    double value() const noexcept
-    {
-        return scale == 0.0 ? 0.0 : scale * std::sqrt(sum_squares);
-    }
-};
 
 bool resolve_problem(
     const AutonomousOrbitProblem &input,
@@ -1684,23 +1663,10 @@ bool materialize_and_certify(
     const std::size_t phases = workspace.problem.validation_samples;
     const std::size_t spins = workspace.problem.spin_count;
     ScaledEuclideanNorm defect_norm;
-    ScaledEuclideanNorm velocity_norm;
     ScaledEuclideanNorm rhs_norm;
     ScaledEuclideanNorm roundoff_norm;
-    // The RMS speed of the whole cycle regularizes a momentarily stationary
-    // spin. It is independent of the torque being tested. Do not let a small
-    // action weight hide a local violation on a moving spin.
-    for (std::size_t spin = 0u; spin < spins; ++spin) {
-        const double weight = std::sqrt(
-            workspace.normalized_weights[spin] / static_cast<double>(phases));
-        for (std::size_t phase = 0u; phase < phases; ++phase) {
-            const auto offset = 3u * (phase * spins + spin);
-            for (std::size_t c = 0u; c < 3u; ++c) {
-                velocity_norm.add(weight * (omega * mtauv[offset + c]));
-            }
-        }
-    }
-    const double velocity_value = velocity_norm.value();
+    const double velocity_value = orbit_residual::rms_rate(
+        mtauv, omega, workspace.normalized_weights, phases);
     double maximum_local_llgs = 0.0;
     double maximum_tangency = 0.0;
     long double gilbert_power = 0.0L;
@@ -1728,8 +1694,8 @@ bool materialize_and_certify(
             double rhs[3]{};
             double defect[3]{};
             double local_error[3]{};
-            const double weight = std::sqrt(
-                workspace.normalized_weights[spin] / static_cast<double>(phases));
+            const double weight = orbit_residual::sample_weight(
+                workspace.normalized_weights[spin], phases);
             for (std::size_t c = 0u; c < 3u; ++c) {
                 velocity[c] = omega * mtau[c];
                 precession[c] = -workspace.problem.gamma0_m_per_a_s *
@@ -1752,37 +1718,19 @@ bool materialize_and_certify(
                 rhs_norm.add(weight * rhs[c]);
                 roundoff_norm.add(weight * local_error[c]);
             }
-            const double local_defect = norm3(defect);
-            const double local_scale = std::max({velocity_value, norm3(velocity), norm3(rhs)});
-            if (!std::isfinite(local_scale) || !std::isfinite(local_defect)) {
+            const double local = orbit_residual::local_relative_defect(
+                norm3(defect), std::max(norm3(velocity), norm3(rhs)), velocity_value,
+                norm3(local_error));
+            if (!std::isfinite(local)) {
                 workspace.failure = EvaluationFailure::nonfinite;
                 write_message(error, error_capacity,
                     "autonomous local full-vector LLGS norm is non-finite");
                 return false;
             }
-            if (local_defect > norm3(local_error)) {
-                // A zero scale implies both vectors (hence the defect) vanish.
-                maximum_local_llgs = std::max(maximum_local_llgs, local_defect / local_scale);
-            }
+            maximum_local_llgs = std::max(maximum_local_llgs, local);
 
-            // Scale tau before the dot product so radial components remain
-            // measurable even for subnormal torques. Only its local FP64 dot
-            // accumulation error is exempted from the relative tangency test.
-            const double torque_scale = std::max({
-                std::abs(tau[0]), std::abs(tau[1]), std::abs(tau[2])});
-            if (torque_scale > 0.0) {
-                const double scaled_tau[3] = {
-                    tau[0] / torque_scale, tau[1] / torque_scale, tau[2] / torque_scale};
-                const double scaled_norm = norm3(scaled_tau);
-                const double dot_value = dot3(mag, scaled_tau);
-                const double dot_bound = 8.0 * eps *
-                    (std::abs(mag[0] * scaled_tau[0]) +
-                     std::abs(mag[1] * scaled_tau[1]) +
-                     std::abs(mag[2] * scaled_tau[2]));
-                const double relative = std::abs(dot_value) <= dot_bound
-                    ? 0.0 : std::abs(dot_value) / scaled_norm;
-                maximum_tangency = std::max(maximum_tangency, relative);
-            }
+            maximum_tangency = std::max(maximum_tangency,
+                orbit_residual::relative_radial_torque(mag, tau));
 
             const long double cross_sq =
                 static_cast<long double>(cross_m_h[0]) * cross_m_h[0] +

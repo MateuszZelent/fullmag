@@ -72,6 +72,9 @@ Wymagany wymiar bazy zależy od działania i wybranej gałęzi.
 
 | Symbol | Znaczenie | Jednostka SI |
 |---|---|---|
+| $\mathbf v_j$ | Prędkość magnetyzacji spinu $j$ | $\mathrm{s^{-1}}$ |
+| $\mathbf F_j$ | Prawa strona pełnego LLG dla spinu $j$ | $\mathrm{s^{-1}}$ |
+| $\eta_{\rm LLG}$ | Większy z ważonego i lokalnego błędu LLG | $1$ |
 | $\omega$ | Częstotliwość kątowa | $\mathrm{rad\,s^{-1}}$ |
 | $t$ | Czas | $\mathrm{s}$ |
 | $\tau$ | Faza | $\mathrm{rad}$ |
@@ -114,6 +117,41 @@ Waga $s_j$ wynosi $\mu_0 M_{s,j}V_j/\gamma_0$. Działanie w ogólnym przypadku z
 Szereg Fouriera obcina współrzędne $\mathbf Q$, a pole efektywne liczone jest po dokładnej rekonstrukcji $\mathbf m$. Na siatce fazowej obliczamy pełny gradient energii przez pochodną mapy i pole efektywne. Rozwiązanie zyskuje określoną amplitudę przez warunek działania i określoną fazę przez warunek ortogonalności do pochodnej orbity startowej. Zmienna pomocnicza w kierunku pochodnej fazowej domyka układ Newtona. Jej mała wartość jest kontrolą pomocniczą. Na ustalonej orbicie startowej residuum zależy afinicznie od częstości. Solver może poprawić tę jedną liczbę metodą najmniejszych kwadratów na pełnej nieliniowej orbicie przed iteracją po współczynnikach Fouriera.
 
 O akceptacji decyduje także względne residuum pełnego LLG na niezależnej, zagęszczonej i przesuniętej siatce fazowej, bez zmiennej pomocniczej. Mała norma rzutu Galerkina i wartość ostatniej zachowanej harmonicznej mogą współwystępować z dużym błędem dynamiki. Metody kwadraturowe z $4K+1$ punktami są dobrym wyborem startowym dla skończonych wielomianów trzeciego stopnia. Dokładna rekonstrukcja sferyczna i wyższe człony energii wymagają kontroli zbieżności kwadratury i liczby harmonicznych osobno.
+
+### Pełne LLG w każdym aktywnym węźle
+
+Na przesuniętej siatce faz oznaczmy przez
+$\mathbf v_j=\omega\partial_\tau\mathbf m_j$ prędkość,
+a przez $\mathbf F_j=-\gamma_0\mathbf m_j\times\mathbf H_{{\rm eff},j}$
+prawą stronę LLG. Norma $\|\cdot\|_w$ jest pierwiastkiem ze średniej
+kwadratów po fazach i spinach. Fazy mają jednakowe wagi, a udziały
+spinów są proporcjonalne do $s_j$. Wartość `relative_llg_residual`
+jest większą z dwóch miar błędu.
+
+```{math}
+:label: nonlinear-conservative-certificate
+\eta_{\rm LLG}=\max\left\{
+\frac{\|\mathbf v-\mathbf F\|_w}{\|\mathbf v\|_w},
+\max_{j,\tau}
+\frac{\|\mathbf v_j(\tau)-\mathbf F_j(\tau)\|_2}
+{\max(\|\mathbf v_j(\tau)\|_2,\|\mathbf F_j(\tau)\|_2,\|\mathbf v\|_w)}
+\right\}.
+```
+
+W referencji Pythona próg obu miar wyznacza `residual_rtol`, a w etapie
+FEM CPU `llg_residual_rtol`. Przy zerowej średniej
+kwadratowej prędkości nie ma orbity precesyjnej. W węźle chwilowo
+nieruchomym skala całej orbity stabilizuje iloraz lokalny. Ta kontrola
+obejmuje wszystkie spiny również przy wyznaczaniu korekty w podprzestrzeni
+modalnej.
+
+Test z dwoma spinami o stosunku wag $10^{-24}$ pokazuje, dlaczego same
+wagi nie wystarczają. Na stożku o kącie $45^\circ$ pole od energii
+proporcjonalnej do $-\operatorname{Re}[(m_x+i m_y)^4]$ obraca się
+z częstością $-3\omega$. Jego wkład do równań rzutowanych dla $K=1$
+zanika. W przykładzie z anizotropią tylko na słabszym spinie pierwsza
+miara wynosi około $8{,}66\cdot10^{-14}$, a druga sięga $0{,}1$.
+Kandydat nie spełnia pełnego LLG.
 
 Natywny `correct_conservative_orbit_palc` przyjmuje dwa uprzednio certyfikowane punkty tej samej gałęzi przy ustalonym $k$. Zgodność modelu i siatki wiąże wspólny SHA-256. Dla obu punktów normy residuów projekcji i pełnego LLG muszą być skończone, nieujemne i mieścić się w zadanej tolerancji. Korektor najpierw wyrównuje fazy orbit, a potem zastępuje więz stałego działania hiperpłaszczyzną w metryce ważonej spinami. Współrzędne tej metryki to $(\mathbf Q,\omega/\omega_\mathrm{ref},\mathcal I/\mathcal I_\mathrm{scale})$. Nowy punkt przechodzi niezależne sprawdzenie pełnego LLG, działania i hiperpłaszczyzny na gęstej siatce. Natywny test przeszedł przez ekstremum częstości analitycznej gałęzi makrospinu.
 
@@ -435,3 +473,7 @@ Wykorzystany korektor gęsty jest przeznaczony dla małych układów. Pojedynczy
 | `backends/fem/tests/frequency_domain/waveguide_orbit_field_contract.cpp` | `void nyquist_retains_the_even_axial_demagnetizing_field` | Niezależne rozwiązania P1 dla obu znaków liczby falowej przy parzystej liczbie próbek i przesunięciu fazy. |
 | `native/include/fullmag_fem_waveguide_orbit.h` | `fullmag_fem_solve_waveguide_orbit_v1` | Wektor falowy, przekrój, próbki fazowe i certyfikat w jednostkach przekrojowych. |
 | `backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp` | `correct_conservative_orbit_palc` | Kontrola obu punktów startowych, rzeczywistego kroku pseudołuku oraz pełnego LLG. |
+| `packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py` | `_motion_defects` | Porównuje normy prędkości i residuum oraz wyznacza największy błąd lokalny. |
+| `packages/fullmag-py/tests/test_nonlinear_eigenmodes.py` | `test_light_spin_cannot_hide_a_conservative_fourfold_anisotropy` | Odtwarza przypadek z małą wagą i anizotropią czterokrotną w referencji CPU. |
+| `backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp` | `local_relative_defect` | Sprawdza lokalne residuum wektorowe ze skalą całej orbity przy małej prędkości. |
+| `backends/fem/tests/frequency_domain/conservative_orbit_contract.cpp` | `bool small_volume_cannot_hide_local_fourfold_error` | Bada odrzucenie odpowiedzi z nierozwiązaną składową od anizotropii czterokrotnej. |

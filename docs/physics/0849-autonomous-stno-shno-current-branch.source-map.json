@@ -272,7 +272,9 @@
         "independent-llgs",
         "native-hb-check",
         "native-off-grid-terms",
-        "reference-off-grid-terms"
+        "reference-off-grid-terms",
+        "torque-direction",
+        "tiny-radial-test"
       ]
     }
   ],
@@ -980,6 +982,18 @@
       "path": "packages/fullmag-py/tests/test_fem_p1_p2_reference.py",
       "symbol": "test_cartesian_reference_matches_an_exact_attracting_cycle",
       "responsibility": "Porównuje monodromię ze znanym cyklem przyciągającym."
+    },
+    {
+      "id": "torque-direction",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp",
+      "symbol": "relative_radial_torque",
+      "responsibility": "Wyznacza względną składową radialną po przeskalowaniu momentu prądowego."
+    },
+    {
+      "id": "tiny-radial-test",
+      "path": "packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py",
+      "symbol": "test_stationary_spin_cannot_hide_a_tiny_radial_torque",
+      "responsibility": "Sprawdza odrzucenie małego momentu radialnego na nieruchomym spinie."
     }
   ],
   "public_api": {

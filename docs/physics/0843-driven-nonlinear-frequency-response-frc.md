@@ -77,11 +77,15 @@ $\mathbf E_j$ jest ortonormalną bazą styczną w punkcie odniesienia $\mathbf m
 
 Dla obcięcia $K$ przyjmujemy co najmniej $M_t\ge4K+1$ faz projekcji. Warunek usuwa aliasing do zachowanego pasma dla wielomianowych nieliniowości do stopnia trzeciego w LLG. Dokładna rekonstrukcja sferyczna i inne nieliniowości analityczne nie są wielomianami skończonego stopnia, dlatego większe $M_t$ i osobna kontrola zbieżności względem $K$ pozostają konieczne.
 
-Punkt FRC jest akceptowany dopiero po niezależnej kontroli pełnego wektorowego residuum Gilberta na gęstej siatce faz przesuniętej o $0.37$ komórki względem siatki projekcji. Certyfikacja nie może ponownie użyć jedynie $\mathbf R_{\rm HB}$ ani ostatniej harmonicznej. Niech $w_j=s_j/\sum_k s_k$ będą dodatnimi, znormalizowanymi wagami spinowego działania. Względne residuum waży równomiernie fazy walidacyjne i fizycznie ważone aktywne węzły; mianownik składa się z norm tych samych trzech członów szybkości, które występują w równaniu Gilberta:
+Każdy punkt FRC musi spełniać pełne wektorowe równanie Gilberta
+na gęstej siatce faz przesuniętej o $0{,}37$ kroku walidacyjnego.
+Pierwsza miara błędu wykorzystuje jednakowe wagi faz i znormalizowane
+wagi działania spinów $w_j=s_j/\sum_k s_k$. Jej mianownik obejmuje
+wszystkie trzy człony szybkości z równania Gilberta.
 
 ```{math}
 :label: eq-driven-frc-independent-certificate
-\eta_{\rm LLG} =
+\eta_{\rm rms} =
 \sqrt{
 \frac{\displaystyle\sum_{\tau\in\mathcal T_{\rm val}}\sum_j
 w_j\,\|\mathbf R_{G,j}(\tau)\|_2^2}
@@ -94,13 +98,66 @@ w_j\,\|\mathbf R_{G,j}(\tau)\|_2^2}
 }.
 ```
 
-$\eta_{\rm LLG}$ jest bezwymiarowa. Takie skalowanie nie pozwala, by duże pole biasu ukryło błąd odpowiedzi na słaby, ale numerycznie rozróżnialny RF: gdy solver zwraca nieruchomy stan pod poprzecznym napędem, zarówno residuum, jak i odpowiadający mu człon momentu są tego samego rzędu. Przy zerowym momencie (na przykład dla RF równoległego do dokładnie wyrównanej magnetyzacji) wszystkie trzy człony szybkości i residuum są zerowe, więc certyfikat przyjmuje $\eta_{\rm LLG}=0$. Implementacja używa ograniczenia błędu zaokrągleń FP64 dla iloczynów wektorowych i sumy członów Gilberta: jeśli norma residuum i norma członów szybkości są obie nie większe od oszacowanej granicy szumu arytmetycznego, certyfikat przyjmuje zero; jeśli mianownik jest zerowy, a residuum przekracza tę granicę, punkt nie przechodzi certyfikacji. Napęd poniżej błędu zaokrągleń odpowiednich iloczynów wektorowych nie jest rozróżnialny w FP64 i nie można go traktować jako zweryfikowanego wymuszenia. `llg_residual_rtol` jest osobnym progiem tej certyfikacji i nie zastępuje `continuation.newton_rtol`. Korektor SNES porównuje normę całego układu HBM i PALC z jego normą początkową. Końcowy test oddzielnie wymaga, aby największa bezwzględna składowa bezwymiarowego residuum HBM i błąd płaszczyzny podzielony przez $\min(1,\Delta s)$ nie przekraczały `newton_rtol`. Jeżeli punkt początkowy przechodzi obie niezależne kontrole HBM i LLG przy zadanej częstości, nie wymaga korekty ani ponownego obliczania tych samych pól.
+Dla każdej fazy $\tau$ i każdego aktywnego spinu wyznaczamy także
+lokalną skalę szybkości $D_j(\tau)$. Jej kwadrat to suma trzech
+kwadratów norm w nawiasie w mianowniku {eq}`eq-driven-frc-independent-certificate`
+dla tej pary $(j,\tau)$. Przez $v_{\rm rms}$ oznaczamy pierwiastek
+ze średniej kwadratów prędkości
+$\omega_{\rm rf}\partial_\tau\mathbf m_j$. Fazy mają jednakową wagę,
+a wagi spinów wynoszą $w_j$. Raportowany błąd jest następujący.
 
-Na początku rampy, **wyłącznie przy zerowym mnożniku RF**, szukamy równowagi statycznej. Dla stałej magnetyzacji o choćby śladowym momencie iloraz z równania {eq}`eq-driven-frc-independent-certificate` wynosi dokładnie jeden, niezależnie od dokładności równowagi. Dlatego tylko w tym pomocniczym punkcie skala szybkości wynosi $\gamma_0\|\mathbf H_{\rm eff}\|$, gdzie każda norma obejmuje tę samą siatkę walidacyjną i te same wagi $w_j$. Osobno sprawdzamy trzy wielkości względem progu `llg_residual_rtol`.
+```{math}
+:label: eq-driven-frc-local-certificate
+\eta_{\rm LLG}=\max\left\{\eta_{\rm rms},
+\max_{j,\tau}
+\frac{\|\mathbf R_{G,j}(\tau)\|_2}
+     {\max(D_j(\tau),v_{\rm rms})}\right\}.
+```
+
+Typowy przykład utraty informacji przez uśrednianie daje anizotropia
+czterokrotna na jednym z dwóch spinów o stosunku wag $10^{-24}$.
+Przy częstości $1{,}05\,\gamma_0 H_{\rm ref}$ badana odpowiedź kołowa
+spełnia równania rzutowane dla $K=1$. Dodatkowe pole pochodzące
+od potencjału $-H_{\rm ref}\operatorname{Re}[(m_x+i m_y)^4]$ obraca
+się z częstością $-3\omega_{\rm rf}$. W takim teście ważony błąd wynosi
+$6{,}33\cdot10^{-14}$, a błąd w słabiej ważonym węźle dochodzi do
+$6{,}57\%$. Niezależna kontrola odrzuca tę odpowiedź.
+
+Obie miary są bezwymiarowe. Duże pole wzdłuż magnetyzacji nie obniża
+błędu odpowiedzi na słaby poprzeczny napęd RF. Dla stanu nieruchomego
+pod poprzecznym wymuszeniem moment i residuum mają tę samą normę.
+Zerowy licznik przy zerowym mianowniku daje wkład zerowy, co ma
+znaczenie na przykład przy napędzie dokładnie równoległym do
+magnetyzacji. W obliczeniach FP64 szacujemy błąd iloczynów wektorowych
+i sumy członów Gilberta. Pomijamy lokalny defekt mieszczący się w tym
+oszacowaniu. Gdy norma residuum i łączna norma szybkości mieszczą się
+w granicy szumu arytmetycznego, przyjmujemy zerowy błąd globalny.
+Napęd poniżej tej granicy pozostaje nierozróżnialny.
+
+Dla obu miar obowiązuje `llg_residual_rtol`. Korektor SNES osobno
+porównuje normę układu HBM i PALC z jego normą początkową.
+Na końcu największa bezwzględna składowa bezwymiarowego residuum HBM
+i błąd płaszczyzny podzielony przez $\min(1,\Delta s)$ muszą mieścić
+się w `continuation.newton_rtol`. Jeżeli przy zadanej częstości punkt
+początkowy przechodzi obie kontrole HBM i LLG, solver może przyjąć
+go bez ponownego obliczania tych samych pól.
+
+Na początku rampy, **wyłącznie przy zerowym mnożniku RF**, szukamy
+równowagi statycznej. Dla nieruchomej magnetyzacji o choćby śladowym
+momencie iloraz norm z równania {eq}`eq-driven-frc-independent-certificate`
+wynosi jeden. W tym pomocniczym punkcie skala szybkości wynosi
+$\gamma_0\|\mathbf H_{\rm eff}\|$, gdzie normę obliczamy jako pierwiastek
+ze średniej kwadratów na tej samej siatce faz z wagami $w_j$.
+Osobno sprawdzamy trzy wielkości względem progu `llg_residual_rtol`.
 
 - Normę pełnego trójskładowego residuum Gilberta podzieloną przez skalę szybkości.
 - Łączną normę trzech członów szybkości z mianownika {eq}`eq-driven-frc-independent-certificate` podzieloną przez tę samą skalę. Wymaga to zaniku również samego momentu, nawet gdyby znosił się z członem dynamicznym.
 - Bezwymiarową normę $\|\partial_\tau\mathbf m\|$, aby wykluczyć ruch nawet przy bardzo dużym polu podłużnym.
+
+Dwie pierwsze wielkości sprawdzamy również dla pojedynczej fazy
+i spinu. Przyjmujemy wówczas większą ze skali całej próbki
+i $\gamma_0\|\mathbf H_{{\rm eff},j}(\tau)\|_2$. Dla pochodnej po fazie
+sprawdzamy maksimum lokalne, które ogranicza także jej normę ważoną.
 
 Przy zerowym polu dopuszczamy jedynie zerowe człony szybkości i zerowe residuum. Nadal obowiązuje niezależny próg projekcji HBM. Punkt statyczny nie jest publikowany jako punkt FRC. Każda dodatnia wartość mnożnika RF, również pierwszy niezerowy krok rampy, wymaga pełnej kontroli dynamicznej {eq}`eq-driven-frc-independent-certificate`.
 
@@ -261,6 +318,9 @@ Wielkość $A_{1,\rm rms}$ jest nieważonym po węzłach RMS amplitudy pierwszej
 | $\mathcal F_{\rm 2B}$ | Rozszerzony układ residuum HBM i hiperpłaszczyzny PALC | $1$ |
 | $\mathbf U_0,\widehat\omega_0$ | Współczynniki i znormalizowana częstotliwość poprzedniego anchoru PALC | $1$ |
 | $\Delta s$ | Krok bezwymiarowego pseudołuku | $1$ |
+| $\eta_{\rm rms}$ | Względny błąd Gilberta ważony działaniem spinów | $1$ |
+| $D_j(\tau)$ | Łączna skala szybkości trzech członów Gilberta w danej fazie | $\mathrm{s^{-1}}$ |
+| $v_{\rm rms}$ | Średnia kwadratowa szybkość magnetyzacji na orbicie | $\mathrm{s^{-1}}$ |
 | $\eta_{\rm LLG}$ | Względne residuum pełnego LLG na niezależnej siatce | $1$ |
 | $\mathcal T_{\rm val}$ | Gęsta, przesunięta siatka faz niezależnej certyfikacji | $\mathrm{rad}$ |
 | $\eta_{\rm proj}$ | Maksymalna bezwzględna składowa bezwymiarowego residuum projekcji | $1$ |
@@ -602,4 +662,6 @@ Maksymalne względne residuum pełnego LLG wyniosło $3{,}81\times10^{-14}$.
 | Native C ABI entry point | backends/fem/src/frequency_domain/driven_orbit_abi.cpp + fullmag_fem_backend_trace_driven_orbit_v1 | Native ABI entry point for the branch callback and physics fingerprint. | FEM CPU | managed ABI contract passed |
 | Periodic source-cell reduction | backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp + prepare_driven | Reduces revisioned period-pair classes at Gamma and accumulates their spin-action weights. | FEM CPU | managed FEM CPU periodic exchange benchmark verified |
 | Exact macrospin fold contract | backends/fem/tests/frequency_domain/driven_orbit_contract.cpp + branch_crosses_both_exact_frequency_folds | Checks the exact rotating macrospin branch and both frequency folds. | FEM CPU | managed CTest passed |
-| Pole FEM i ABI | backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp + main | Wymuszenie obrotowe, wymiana przy obu znakach Q oraz pochodna pola demagnetyzacyjnego w Γ dla zadania Poissona z jednym wolnym stopniem swobody. | FEM CPU | test kontraktowy |
+| Pole FEM i ABI | backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp + main | Wymuszenie obrotowe, wymiana przy obu znakach Q oraz pochodna pola demagnetyzacyjnego w Γ dla potencjału P2 z czterema wolnymi stopniami swobody w wierzchołku i środkach trzech krawędzi. | FEM CPU | test kontraktowy |
+| local-motion | backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp + local_relative_defect | Sprawdza lokalne residuum wektorowe ze skalą całej orbity przy małej prędkości. | FEM CPU | test kontraktowy |
+| fourfold-small-volume | backends/fem/tests/frequency_domain/driven_orbit_contract.cpp + bool small_volume_cannot_hide_local_fourfold_error | Bada odrzucenie odpowiedzi z nierozwiązaną składową od anizotropii czterokrotnej. | FEM CPU | test kontraktowy |

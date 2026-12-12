@@ -163,6 +163,8 @@ struct FloquetHillResult {
     std::size_t field_sample_count = 0;
 
     double maximum_unit_norm_error = 0.0;
+    // Maximum of the unweighted grid and the pointwise full LLG(S) defects
+    // of the saved orbit, before any perturbations are evaluated.
     double relative_gilbert_residual = 0.0;
     double maximum_hill_relative_residual = 0.0;
     double spectrum_refinement_relative_error = 0.0;

@@ -225,6 +225,56 @@ bool small_larmor_cones_enforce_relative_action_and_frequency()
     return solve_case(4.0, 1.0) && solve_case(1.0, 0.96);
 }
 
+bool small_volume_cannot_hide_local_fourfold_error()
+{
+    using namespace fullmag::fem::fd;
+    constexpr std::size_t phases = 64u;
+    const auto cone = cone_seed(phases, std::acos(-1.0) / 4.0);
+    std::vector<double> seed(6u * phases);
+    for (std::size_t i = 0u; i < phases; ++i) {
+        for (std::size_t spin = 0u; spin < 2u; ++spin) {
+            std::copy_n(cone.data() + 3u * i, 3u, seed.data() + 6u * i + 3u * spin);
+        }
+    }
+    const double reference[] = {0., 0., 1., 0., 0., 1.};
+    const double weights[] = {3.e-26, 3.e-50};
+    FieldData field{};
+    field.field_z_a_per_m = 1.0;
+    ConservativeOrbitProblem problem{};
+    problem.spin_count = 2u;
+    problem.seed_phase_count = phases;
+    problem.harmonics = 1u;
+    problem.seed_m_aos = seed.data();
+    problem.reference_m_aos = reference;
+    problem.spin_action_j_s = weights;
+    problem.gamma0_m_per_a_s = 1.0;
+    problem.frequency_seed_rad_s = 1.0;
+    problem.field.user_context = &field;
+    problem.field.evaluate_batch = [](
+        void *ctx, std::size_t count, std::size_t n, const double *t, const double *m,
+        double *h, char *error, std::size_t capacity) noexcept {
+        if (n != 2u || !evaluate_field(ctx, count, n, t, m, h, error, capacity)) {
+            return false;
+        }
+        // Potential -Re[(m_x + i m_y)^4] / 20 on the second spin only.
+        // On this cone its in-plane field rotates at -3 omega, outside K=1.
+        for (std::size_t i = 0u; i < count; ++i) {
+            const auto o = 6u * i + 3u;
+            const double x = m[o], y = m[o + 1u];
+            h[o] = 0.2 * x * (x * x - 3.0 * y * y);
+            h[o + 1u] = 0.2 * y * (y * y - 3.0 * x * x);
+        }
+        return true;
+    };
+    ConservativeOrbitResult result{};
+    char error[512]{};
+    const auto status = solve_conservative_orbit(problem, &result, error, sizeof(error));
+    return check(status == ConservativeOrbitStatus::residual_rejected &&
+                     !result.certified && result.projected_residual < 1.e-10 &&
+                     result.relative_llg_residual > 0.09,
+                 "a tiny magnetic volume hid a local fourfold LLG defect");
+}
+
 bool truncated_cubic_orbit_is_rejected()
 {
     using namespace fullmag::fem::fd;
@@ -579,5 +629,6 @@ int main()
     const bool palc_turning_point_ok = finite_angle_nonlinear_macrospin_continues_through_fold();
     return frequency_fit_ok && antipode_ok && shape_correction_ok &&
         small_cone_constraints_ok && cubic_rejection_ok &&
+        small_volume_cannot_hide_local_fourfold_error() &&
         palc_turning_point_ok ? 0 : 1;
 }

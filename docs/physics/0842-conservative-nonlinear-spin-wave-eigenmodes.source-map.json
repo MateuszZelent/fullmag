@@ -99,6 +99,29 @@
         "solver",
         "modal-action-test"
       ]
+    },
+    {
+      "id": "nonlinear-conservative-certificate",
+      "symbols": [
+        "relative-llg",
+        "speed",
+        "right-hand-side",
+        "j",
+        "phase",
+        "s",
+        "omega",
+        "gamma",
+        "m",
+        "H"
+      ],
+      "sources": [
+        "solver",
+        "native-orbit",
+        "local-reference",
+        "fourfold-reference",
+        "local-motion",
+        "fourfold-small-volume"
+      ]
     }
   ],
   "symbols": [
@@ -281,6 +304,24 @@
       "latex": "u_2",
       "meaning": "Druga składowa dowolnego wektora stycznego",
       "si_unit": "1"
+    },
+    {
+      "id": "speed",
+      "latex": "\\mathbf v_j",
+      "meaning": "Prędkość magnetyzacji spinu $j$",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "right-hand-side",
+      "latex": "\\mathbf F_j",
+      "meaning": "Prawa strona pełnego LLG dla spinu $j$",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "relative-llg",
+      "latex": "\\eta_{\\rm LLG}",
+      "meaning": "Większy z ważonego i lokalnego błędu LLG",
+      "si_unit": "1"
     }
   ],
   "sources": [
@@ -409,6 +450,30 @@
       "path": "packages/fullmag-py/tests/test_nonlinear_eigenmodes.py",
       "symbol": "test_modal_rom_preserves_full_seed_action_and_reports_projection_delta",
       "responsibility": "Porównanie FOM i Modal-ROM przy tym samym działaniu po projekcji Fouriera oraz raport różnicy wywołanej projekcją przestrzenną."
+    },
+    {
+      "id": "local-reference",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py",
+      "symbol": "_motion_defects",
+      "responsibility": "Porównuje normy prędkości i residuum oraz wyznacza największy błąd lokalny."
+    },
+    {
+      "id": "fourfold-reference",
+      "path": "packages/fullmag-py/tests/test_nonlinear_eigenmodes.py",
+      "symbol": "test_light_spin_cannot_hide_a_conservative_fourfold_anisotropy",
+      "responsibility": "Odtwarza przypadek z małą wagą i anizotropią czterokrotną w referencji CPU."
+    },
+    {
+      "id": "local-motion",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp",
+      "symbol": "local_relative_defect",
+      "responsibility": "Sprawdza lokalne residuum wektorowe ze skalą całej orbity przy małej prędkości."
+    },
+    {
+      "id": "fourfold-small-volume",
+      "path": "backends/fem/tests/frequency_domain/conservative_orbit_contract.cpp",
+      "symbol": "bool small_volume_cannot_hide_local_fourfold_error",
+      "responsibility": "Bada odrzucenie odpowiedzi z nierozwiązaną składową od anizotropii czterokrotnej."
     }
   ],
   "public_api": {

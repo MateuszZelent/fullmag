@@ -101,12 +101,15 @@
     {
       "id": "eq-driven-frc-independent-certificate",
       "symbols": [
-        "sym_048",
+        "sym_089",
         "sym_010",
         "sym_022",
         "sym_012",
         "sym_015",
-        "sym_049"
+        "sym_049",
+        "sym_043",
+        "sym_011",
+        "sym_007"
       ],
       "sources": [
         "llg-certificate",
@@ -222,6 +225,25 @@
       "sources": [
         "periodic-orbit",
         "c-abi"
+      ]
+    },
+    {
+      "id": "eq-driven-frc-local-certificate",
+      "symbols": [
+        "sym_048",
+        "sym_089",
+        "sym_090",
+        "sym_091",
+        "sym_010",
+        "sym_004",
+        "sym_022",
+        "sym_043"
+      ],
+      "sources": [
+        "llg-certificate",
+        "static-ramp-contract",
+        "local-motion",
+        "fourfold-small-volume"
       ]
     }
   ],
@@ -753,6 +775,24 @@
       "latex": "$\\delta\\mathbf g_j$",
       "meaning": "Pierwsza wariacja residuum węzła w zadanym kierunku.",
       "si_unit": "$1$"
+    },
+    {
+      "id": "sym_089",
+      "latex": "$\\eta_{\\rm rms}$",
+      "meaning": "Względny błąd Gilberta ważony działaniem spinów",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_090",
+      "latex": "$D_j(\\tau)$",
+      "meaning": "Łączna skala szybkości trzech członów Gilberta w danej fazie",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "sym_091",
+      "latex": "$v_{\\rm rms}$",
+      "meaning": "Średnia kwadratowa szybkość magnetyzacji na orbicie",
+      "si_unit": "$\\mathrm{s^{-1}}$"
     }
   ],
   "sources": [
@@ -917,6 +957,18 @@
       "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
       "symbol": "prepare_driven",
       "responsibility": "Reduces source-driven magnetic P1 nodes by revisioned period-pair classes at Gamma and accumulates class action weights."
+    },
+    {
+      "id": "local-motion",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp",
+      "symbol": "local_relative_defect",
+      "responsibility": "Sprawdza lokalne residuum wektorowe ze skalą całej orbity przy małej prędkości."
+    },
+    {
+      "id": "fourfold-small-volume",
+      "path": "backends/fem/tests/frequency_domain/driven_orbit_contract.cpp",
+      "symbol": "bool small_volume_cannot_hide_local_fourfold_error",
+      "responsibility": "Bada odrzucenie odpowiedzi z nierozwiązaną składową od anizotropii czterokrotnej."
     }
   ],
   "public_api": {

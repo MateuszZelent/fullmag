@@ -18,6 +18,22 @@ Dla fazy $\theta=\omega_p t$ oraz jednostkowego magnetyzowania $\mathbf m_\star(
 \mathbf H=\mathbf H_{\rm eff}(\mathbf m)+\mathbf H_c\cos\theta+\mathbf H_s\sin\theta.
 ```
 
+Przed obliczeniem pochodnych solver odtwarza z zapisanej orbity
+prędkość, porównuje ją z prawą stroną pełnego równania ruchu i sprawdza
+obie miary błędu względem `orbit_residual_rtol`. W pierwszej mierze
+dzieli normę różnicy po wszystkich fazach i spinach przez większą
+z norm prędkości i prawej strony. W drugiej mierze szuka największego
+błędu pojedynczego spinu w pojedynczej fazie. Lokalny mianownik to maksimum z norm lokalnej prędkości i prawej
+strony oraz pierwiastka ze średniego kwadratu szybkości na całej orbicie. Każda zapisana para węzła i fazy ma w tej kontroli jednakową
+wagę. Dla 2C do prawej strony wchodzi też moment prądowy przy prądzie
+wybranego punktu.
+
+W teście z dwoma spinami zmiana pola jednego z nich o $1{,}25\cdot10^{-8}$
+względem pola odniesienia daje błąd globalny około
+$1{,}25\cdot10^{-8}/\sqrt{2}$. Przy tolerancji $10^{-8}$ dopiero kontrola
+lokalna odrzuca tę orbitę. Solver kończy wtedy pracę po jednym obliczeniu
+pola na całej siatce faz, zanim zbuduje macierz wariacyjną.
+
 Dla bazy ortonormalnej $W(\theta)$ w płaszczyźnie stycznej i $\delta\mathbf m=W\eta$ równanie wariacyjne przy ustalonej fazie RF ma postać
 
 ```{math}
@@ -626,3 +642,6 @@ FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A, 2B i 2C oraz
 | `examples/validation/check_fem_autonomous_2c_floquet.py` | `reference_spectrum` | Porównuje niezależny jakobian w obracającym się układzie z całkowaniem przez okres dla jednorodnej orbity osiowej. |
 | `packages/fullmag-py/tests/test_fem_autonomous_2c_floquet_checker.py` | `test_cartesian_jacobian_includes_spin_efficiency_and_damping` | Weryfikuje analityczną pochodną momentu CPP i SOT krokiem zespolonym. |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `_dc_sample` | Określa znak wzrostu poprzecznego z uwzględnieniem modu przesunięcia czasu. |
+| `backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp` | `local_relative_defect` | Mierzy względny błąd pełnego równania ruchu osobno dla każdej pary węzła i fazy. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool reject_local_orbit_error_before_linearization` | Wykrywa błąd lokalny przed wyznaczeniem pochodnej pola. |
+| `backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp` | `relative_radial_torque` | Wyznacza względną składową radialną po przeskalowaniu momentu prądowego. |

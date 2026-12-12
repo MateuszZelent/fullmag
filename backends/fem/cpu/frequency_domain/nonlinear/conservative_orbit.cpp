@@ -1,6 +1,7 @@
 #include "cpu/frequency_domain/nonlinear/conservative_orbit.hpp"
 #include "cpu/frequency_domain/nonlinear/orbit_chart.hpp"
 #include "cpu/frequency_domain/nonlinear/orbit_phase_alignment.hpp"
+#include "cpu/frequency_domain/nonlinear/orbit_residual.hpp"
 
 #include "core/petsc_slepc_runtime.hpp"
 
@@ -20,6 +21,8 @@
 
 namespace fullmag::fem::fd {
 namespace {
+
+using orbit_residual::ScaledEuclideanNorm;
 
 constexpr double kTwoPi = 6.283185307179586476925286766559;
 constexpr double kSqrtTwo = 1.414213562373095048801688724210;
@@ -1638,8 +1641,8 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
             return ConservativeOrbitStatus::callback_failed;
         }
 
-        double defect_norm_sq = 0.0;
-        double velocity_norm_sq = 0.0;
+        // Once the chart derivative is available the transverse buffer is
+        // no longer needed. Reuse its phase-major storage for dm/dphase.
         double validation_action = 0.0;
         for (std::size_t phase = 0u; phase < validation_samples; ++phase) {
             for (std::size_t spin = 0u; spin < problem.spin_count; ++spin) {
@@ -1663,6 +1666,20 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
                     scale * (frame[2] * dq1 + frame[5] * dq2) -
                         transverse[2] * qqp / (4.0 * scale) - m0[2] * qqp,
                 };
+                std::copy_n(mp, 3u, validation_transverse.data() + m_offset);
+                validation_action += workspace.normalized_weights[spin] *
+                    (q1 * dq2 - q2 * dq1) / (2.0 * static_cast<double>(validation_samples));
+            }
+        }
+        const auto dm_dphase = std::move(validation_transverse);
+        const double omega = out_result->angular_frequency_rad_s;
+        const double rms_speed = orbit_residual::rms_rate(
+            dm_dphase, omega, workspace.normalized_weights, validation_samples);
+        ScaledEuclideanNorm defect_norm;
+        double peak = 0.0;
+        for (std::size_t phase = 0u; phase < validation_samples; ++phase) {
+            for (std::size_t spin = 0u; spin < problem.spin_count; ++spin) {
+                const auto m_offset = 3u * (phase * problem.spin_count + spin);
                 const double *m = validation_m.data() + m_offset;
                 const double *h = validation_field.data() + m_offset;
                 const double mxh[3] = {
@@ -1670,26 +1687,23 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
                     m[2] * h[0] - m[0] * h[2],
                     m[0] * h[1] - m[1] * h[0],
                 };
-                double weighted_defect_sq = 0.0;
-                double weighted_velocity_sq = 0.0;
-                const double weight = workspace.normalized_weights[spin];
-                for (std::size_t component = 0u; component < 3u; ++component) {
-                    const double velocity = out_result->angular_frequency_rad_s * mp[component];
-                    const double defect = velocity +
-                        problem.gamma0_m_per_a_s * mxh[component];
-                    weighted_defect_sq += weight * defect * defect;
-                    weighted_velocity_sq += weight * velocity * velocity;
+                double velocity[3]{}, rhs[3]{}, defect[3]{};
+                const double weight = orbit_residual::sample_weight(
+                    workspace.normalized_weights[spin], validation_samples);
+                for (std::size_t c = 0u; c < 3u; ++c) {
+                    velocity[c] = omega * dm_dphase[m_offset + c];
+                    rhs[c] = -problem.gamma0_m_per_a_s * mxh[c];
+                    defect[c] = velocity[c] - rhs[c];
+                    defect_norm.add(weight * defect[c]);
                 }
-                defect_norm_sq += weighted_defect_sq /
-                    static_cast<double>(validation_samples);
-                velocity_norm_sq += weighted_velocity_sq /
-                    static_cast<double>(validation_samples);
-                validation_action += weight * (q1 * dq2 - q2 * dq1) /
-                    (2.0 * static_cast<double>(validation_samples));
+                const double rate = std::max(
+                    orbit_residual::magnitude(velocity), orbit_residual::magnitude(rhs));
+                peak = std::max(peak, orbit_residual::local_relative_defect(
+                    orbit_residual::magnitude(defect), rate, rms_speed));
             }
         }
-        out_result->relative_llg_residual = velocity_norm_sq > 0.0
-            ? std::sqrt(defect_norm_sq / velocity_norm_sq)
+        out_result->relative_llg_residual = std::isfinite(rms_speed) && rms_speed > 0.0
+            ? std::max(defect_norm.value() / rms_speed, peak)
             : std::numeric_limits<double>::infinity();
         out_result->action_j_s = validation_action * workspace.total_spin_action;
         if (!std::isfinite(out_result->action_j_s) || out_result->action_j_s <= 0.0) {
