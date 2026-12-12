@@ -80,11 +80,35 @@ function Invoke-NativeChecked([scriptblock]$Command, [string]$FailureMessage, [i
     } finally {
         $ErrorActionPreference = $prevPref
     }
-    if ($code -gt $MaxOkExitCode) {
+    if ($code -lt 0 -or $code -gt $MaxOkExitCode) {
         $details = ($output | Out-String).Trim()
         throw "$FailureMessage (exit code $code)`n$details"
     }
     return $output
+}
+
+function Test-HubInstallProcess($Process, [string]$RootPath) {
+    if ($Process.Name -eq "caddy.exe") {
+        return $Process.ExecutablePath -eq (Join-Path $RootPath "bin\caddy.exe")
+    }
+    if ($Process.Name -ne "node.exe" -or -not $Process.CommandLine) { return $false }
+    $entry = Join-Path $RootPath "app\portal\api\dist\main.js"
+    return $Process.CommandLine -match ('^\s*(?:"[^"]+"|\S+)\s+(?:--no-warnings\s+)?"?' + [regex]::Escape($entry) + '"?\s*$')
+}
+
+function Resolve-InstallQueue([string]$Path, [DateTimeOffset]$Since) {
+    # Called only after stopping the old portal and while holding update.lock.
+    # Earlier portals could enqueue work even after the installer took the lock.
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $pending = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($pending.state -ne "queued" -or [DateTimeOffset]$pending.started_at -lt $Since) { return }
+    $pending.state = "idle"
+    $now = [DateTime]::UtcNow.ToString("o")
+    $pending | Add-Member -NotePropertyName updated_at -NotePropertyValue $now -Force
+    $pending | Add-Member -NotePropertyName finished_at -NotePropertyValue $now -Force
+    $tmp = "$Path.tmp-$PID"
+    Write-Utf8NoBom $tmp ($pending | ConvertTo-Json -Depth 4)
+    Move-Item -Force -LiteralPath $tmp -Destination $Path
 }
 
 if (-not $SourceTestlabDir) {
@@ -117,6 +141,15 @@ Write-Host "Node runtime OK: $nodeVerRaw ($($nodeCmd.Source))"
 
 Write-Step "2/8 Validating directory layout, fullmagvalid.env, and NTFS ACLs"
 $DataRoot = $DataRoot.TrimEnd("\")
+$updateHubSrc = Join-Path $PSScriptRoot "update-hub.ps1"
+if (-not (Test-Path -LiteralPath $updateHubSrc -PathType Leaf)) {
+    throw "Missing updater script next to install-hub.ps1: $updateHubSrc"
+}
+# Even creating app between the updater's two renames breaks the swap.
+$installStarted = [DateTimeOffset]::UtcNow
+$installLock = & $updateHubSrc -DataRoot $DataRoot -AcquireInstallLock
+if ($installLock -isnot [IO.FileStream]) { throw "Cannot acquire the Hub deployment lock." }
+try {
 $dirs = @(
     $DataRoot,
     (Join-Path $DataRoot "app"),
@@ -180,18 +213,16 @@ Write-Host "Env file verified and NTFS ACL restricted on $DataRoot (SYSTEM, Admi
 
 Write-Step "3/8 Stopping any existing FullMagValid tasks before update"
 foreach ($taskName in @("FullMagValid-Caddy", "FullMagValid-Server")) {
-    $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    $existing = Get-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction SilentlyContinue
     if ($existing) {
-        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        Stop-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction Stop
     }
 }
 Start-Sleep -Seconds 2
 # Also terminate any lingering node.exe / caddy.exe spawned from this DataRoot so files and ports are cleanly freed.
 try {
     $lingering = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-        ($_.Name -eq "node.exe" -or $_.Name -eq "caddy.exe") -and
-        $_.CommandLine -and
-        $_.CommandLine.IndexOf($DataRoot, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+        Test-HubInstallProcess $_ $DataRoot
     }
     foreach ($p in $lingering) {
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
@@ -200,6 +231,12 @@ try {
     # Ignore CIM query errors on restricted hosts.
 }
 Start-Sleep -Seconds 1
+try {
+    Resolve-InstallQueue (Join-Path $DataRoot "data\update-status.json") $installStarted
+} catch {
+    # A damaged status file must not strand the server after it has stopped.
+    Write-Warning "Could not reconcile a queued update. Check data\update-status.json after installation."
+}
 
 Write-Step "4/8 Installing Caddy with Cloudflare DNS-01 module"
 $caddyExe = Join-Path $DataRoot "bin\caddy.exe"
@@ -375,11 +412,7 @@ exit `$proc.ExitCode
 "@
 Write-Utf8WithBom -Path $runCaddyPs1 -Content $runCaddyScript
 
-$updateHubSrc = Join-Path $PSScriptRoot "update-hub.ps1"
 $updateHubPs1 = Join-Path $DataRoot "bin\update-hub.ps1"
-if (-not (Test-Path -LiteralPath $updateHubSrc)) {
-    throw "Missing updater script next to install-hub.ps1: $updateHubSrc"
-}
 Write-Utf8WithBom -Path $updateHubPs1 -Content (Get-Content -LiteralPath $updateHubSrc -Raw -Encoding UTF8)
 
 # Verify generated supervisor & updater scripts parse cleanly in Windows PowerShell 5.1 before registering tasks.
@@ -470,12 +503,12 @@ $updaterSettings = New-ScheduledTaskSettingsSet `
 $bootTrigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 
-Register-ScheduledTask -TaskName "FullMagValid-Server" -Action $serverAction -Trigger $bootTrigger -Principal $principal -Settings $taskSettings -Force | Out-Null
-Register-ScheduledTask -TaskName "FullMagValid-Caddy" -Action $caddyAction -Trigger $bootTrigger -Principal $principal -Settings $taskSettings -Force | Out-Null
-Register-ScheduledTask -TaskName "FullMagValid-Updater" -Action $updaterAction -Principal $principal -Settings $updaterSettings -Force | Out-Null
+Register-ScheduledTask -TaskName "FullMagValid-Server" -TaskPath "\" -Action $serverAction -Trigger $bootTrigger -Principal $principal -Settings $taskSettings -Force | Out-Null
+Register-ScheduledTask -TaskName "FullMagValid-Caddy" -TaskPath "\" -Action $caddyAction -Trigger $bootTrigger -Principal $principal -Settings $taskSettings -Force | Out-Null
+Register-ScheduledTask -TaskName "FullMagValid-Updater" -TaskPath "\" -Action $updaterAction -Principal $principal -Settings $updaterSettings -Force | Out-Null
 
-Start-ScheduledTask -TaskName "FullMagValid-Server"
-Start-ScheduledTask -TaskName "FullMagValid-Caddy"
+Start-ScheduledTask -TaskName "FullMagValid-Server" -TaskPath "\"
+Start-ScheduledTask -TaskName "FullMagValid-Caddy" -TaskPath "\"
 
 $localHealthUrl = "http://127.0.0.1:$InternalPort/api/health"
 $localOk = $false
@@ -514,4 +547,7 @@ if ($httpsOk) {
     Write-Host "Logs: $DataRoot\logs\server.log and $DataRoot\logs\caddy.log"
 } else {
     Write-Warning "Local API is running, but $publicHealthUrl did not respond within 120s (first-time DNS-01 propagation may still be finishing). Check $DataRoot\logs\caddy.log."
+}
+} finally {
+    $installLock.Dispose()
 }
