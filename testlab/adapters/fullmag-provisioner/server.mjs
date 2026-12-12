@@ -152,7 +152,7 @@ function createConcurrencyPool(rawLimit) {
       });
     },
     async run(taskFn) {
-      if (active >= limit) {
+      while (active >= limit) {
         await new Promise((resolve) => {
           runQueue.push(resolve);
         });
@@ -1144,31 +1144,123 @@ async function executeReconcileJob(job, ctx) {
   const claimedBy = typeof job?.claimed_by === "string" && job.claimed_by.trim() ? job.claimed_by.trim() : ctx.claimedBy;
   const attemptKey = extractAttemptKey(job);
   const slotId = inferSlotIdFromJob(job, ctx.slotPool, ctx.attemptToSlot, attemptKey);
+  const rawGpuUuid = String(job?.gpu_uuid ?? payload?.gpu_uuid ?? "").trim();
+  const gpuUuid = rawGpuUuid && /^[A-Za-z0-9._:-]+$/.test(rawGpuUuid) ? rawGpuUuid : null;
+  const backendContainer = String(job?.backend_container ?? payload?.backend_container ?? "").trim();
+  const ephemeralDir =
+    String(job?.ephemeral_dir ?? payload?.ephemeral_dir ?? "").trim() ||
+    (attemptKey ? buildEphemeralDir(attemptKey) : "");
+  const targetExecutionId = String(job?.target_execution_id ?? payload?.target_execution_id ?? "").trim() || null;
+  const reconcileReason = String(payload?.reason ?? "").trim();
 
   try {
+    // 1. Terminate any orphaned process/ephemeral dir inside backendContainer for this attempt
+    if (
+      backendContainer &&
+      ALLOWED_BACKEND_CONTAINER_RE.test(backendContainer) &&
+      ephemeralDir &&
+      SAFE_EPHEMERAL_DIR_RE.test(ephemeralDir)
+    ) {
+      await ctx
+        .execCmd("docker", ["exec", backendContainer, "pkill", "-9", "-f", ephemeralDir], {
+          timeoutMs: 8000,
+        })
+        .catch(() => {});
+      await cleanupEphemeralWorkspaceInContainerAsync(backendContainer, ephemeralDir, ctx.execCmd).catch(
+        () => {},
+      );
+    }
+
+    // 2. Detach attempt from Multi-GPU RefcountedNetworkRegistry
     const detachedNetworks = attemptKey ? await ctx.networkRegistry.detachAttemptFromAll(attemptKey) : [];
-    if (attemptKey) {
+    if (attemptKey && (!slotId || ctx.attemptToSlot.get(attemptKey) === slotId)) {
       ctx.attemptToSlot.delete(attemptKey);
     }
 
+    // 3. Release/evict slot ONLY if it is not leased to a different newer attempt and has zero remaining Multi-GPU refs
     let slotState = null;
     if (slotId && ctx.slotPool) {
       const slot = ctx.slotPool.getSlot(slotId);
       if (slot) {
+        const slotNetwork = `${slot.compose_project || `fullmag-worktree-${slotId}`}_default`;
+        const remainingRefs =
+          ctx.networkRegistry.getActiveAttempts(ctx.runnerSolverContainer, slotNetwork).length +
+          ctx.networkRegistry.getActiveAttempts(ctx.runnerUiContainer, slotNetwork).length;
+        const leaseMatchesAttempt =
+          !attemptKey || !slot.leased_attempt_id || slot.leased_attempt_id === attemptKey;
+
         if (slot.state === "leased") {
-          const released = await ctx.slotPool.releaseSlot({
-            slotId,
-            attemptId: slot.leased_attempt_id,
-            recorderSessionId: slot.leased_recorder_session_id,
-            forceEvict: true,
-          });
-          slotState = released.state;
+          if (leaseMatchesAttempt && remainingRefs === 0) {
+            const released = await ctx.slotPool.releaseSlot({
+              slotId,
+              attemptId: slot.leased_attempt_id ?? attemptKey,
+              recorderSessionId: slot.leased_recorder_session_id,
+              forceEvict: true,
+            });
+            slotState = released.state;
+          } else {
+            slotState = slot.state;
+          }
         } else if (slot.state === "warm_idle") {
-          const evicted = await ctx.slotPool.evictSlot(slotId, "lease_expired_reconcile");
-          slotState = evicted.state;
+          if (remainingRefs === 0) {
+            const evicted = await ctx.slotPool.evictSlot(slotId, "lease_expired_reconcile");
+            slotState = evicted.state;
+          } else {
+            slotState = slot.state;
+          }
         } else {
           slotState = slot.state;
         }
+      }
+    }
+
+    // 4. Verify zero active compute PIDs on GPU via nvidia-smi and notify Hub confirm-clean
+    let gpuConfirmedClean = null;
+    let activeComputePids = [];
+    let hardwareError = null;
+    if (attemptKey && (gpuUuid || reconcileReason === "HELD_RECONCILING_RESERVATION")) {
+      let zeroActiveComputePids = true;
+      if (gpuUuid) {
+        const smiRes = await ctx.execCmd(
+          "nvidia-smi",
+          [`--id=${gpuUuid}`, "--query-compute-apps=pid", "--format=csv,noheader"],
+          { timeoutMs: 10_000 },
+        );
+        if (smiRes.exitCode === 0) {
+          activeComputePids = String(smiRes.stdout || "")
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter((line) => /^\d+$/.test(line))
+            .map((line) => Number.parseInt(line, 10))
+            .filter((pid) => Number.isInteger(pid) && pid > 0);
+          zeroActiveComputePids = activeComputePids.length === 0;
+        } else {
+          zeroActiveComputePids = false;
+          const diag = String(smiRes.stderr || smiRes.stdout || "").trim();
+          hardwareError = diag || `nvidia-smi exited with code ${smiRes.exitCode}`;
+        }
+      }
+      gpuConfirmedClean = zeroActiveComputePids;
+
+      const confirmRes = await ctx.portalRequest(
+        `/api/provisioner/reconcile/${encodeURIComponent(attemptKey)}/confirm-clean`,
+        {
+          node_id: ctx.nodeId,
+          gpu_uuid: gpuUuid,
+          zero_active_compute_pids: zeroActiveComputePids,
+          active_compute_pids: activeComputePids,
+          ...(hardwareError ? { hardware_error: hardwareError } : {}),
+          ...(targetExecutionId ? { target_execution_id: targetExecutionId } : {}),
+        },
+      );
+      const nonReconcilingSlotOnly409 =
+        confirmRes.status === 409 &&
+        reconcileReason !== "HELD_RECONCILING_RESERVATION" &&
+        confirmRes.data?.code === "ATTEMPT_NOT_RECONCILING";
+      if (!zeroActiveComputePids || (confirmRes.status >= 400 && confirmRes.status !== 404 && !nonReconcilingSlotOnly409)) {
+        throw new Error(
+          `Potwierdzenie czystości GPU ${gpuUuid ?? ""} dla próby ${attemptKey} nie powiodło się (HTTP ${confirmRes.status}, active_pids=${activeComputePids.join(",") || "none"}).`,
+        );
       }
     }
 
@@ -1177,6 +1269,9 @@ async function executeReconcileJob(job, ctx) {
       slot_id: slotId || null,
       slot_state: slotState,
       detached_networks: detachedNetworks,
+      gpu_uuid: gpuUuid,
+      zero_active_compute_pids: gpuConfirmedClean,
+      active_compute_pids: activeComputePids,
     };
     await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
       claimed_by: claimedBy,
@@ -1573,82 +1668,109 @@ async function executeBuildUpOrExecJob(job, ctx) {
       });
       ctx.attemptToSlot.set(attemptKey, lease.slotId);
 
-      const containers = await listDockerContainersAsync(ctx.execCmd);
-      const matchedFrontend = containers.find(
-        (c) =>
-          c.name.includes("frontend") &&
-          (c.project === lease.composeProject || c.name.startsWith(`${lease.composeProject}-`)),
-      );
-      const matchedBackend = containers.find(
-        (c) =>
-          c.name.includes("backend") &&
-          (c.project === lease.composeProject || c.name.startsWith(`${lease.composeProject}-`)),
-      );
+      try {
+        const containers = await listDockerContainersAsync(ctx.execCmd);
+        const matchedFrontend = containers.find(
+          (c) =>
+            c.name.includes("frontend") &&
+            (c.project === lease.composeProject || c.name.startsWith(`${lease.composeProject}-`)),
+        );
+        const matchedBackend = containers.find(
+          (c) =>
+            c.name.includes("backend") &&
+            (c.project === lease.composeProject || c.name.startsWith(`${lease.composeProject}-`)),
+        );
 
-      const backendContainer = matchedBackend?.name || `${lease.composeProject}-backend-1`;
-      const frontendContainer = needsFrontend
-        ? matchedFrontend?.name || `${lease.composeProject}-frontend-1`
-        : (matchedFrontend?.name ?? null);
-      const frontendNetwork =
-        matchedFrontend?.networks?.[0] || matchedBackend?.networks?.[0] || `${lease.composeProject}_default`;
-      const frontendPort = matchedFrontend?.frontendPort ?? null;
+        const backendContainer = matchedBackend?.name || `${lease.composeProject}-backend-1`;
+        const frontendContainer = needsFrontend
+          ? matchedFrontend?.name || `${lease.composeProject}-frontend-1`
+          : (matchedFrontend?.name ?? null);
+        const frontendNetwork =
+          matchedFrontend?.networks?.[0] || matchedBackend?.networks?.[0] || `${lease.composeProject}_default`;
+        const frontendPort = matchedFrontend?.frontendPort ?? null;
 
-      const ephemeralDir = buildEphemeralDir(attemptKey);
-      await createEphemeralWorkspaceInContainerAsync(backendContainer, ephemeralDir, ctx.execCmd);
-      pushLog(
-        `[PROVISIONER] Przygotowano katalog efemeryczny ${ephemeralDir} na slocie ${lease.slotId} (${backendContainer}).`,
-        "system",
-      );
+        const ephemeralDir = buildEphemeralDir(attemptKey);
+        await createEphemeralWorkspaceInContainerAsync(backendContainer, ephemeralDir, ctx.execCmd);
+        pushLog(
+          `[PROVISIONER] Przygotowano katalog efemeryczny ${ephemeralDir} na slocie ${lease.slotId} (${backendContainer}).`,
+          "system",
+        );
 
-      await ctx.networkRegistry.attach(runnerContainer, frontendNetwork, attemptKey);
-      const backendIp = await resolveContainerNetworkIpAsync(backendContainer, frontendNetwork, ctx.execCmd);
-      const frontendIp = frontendContainer
-        ? await resolveContainerNetworkIpAsync(frontendContainer, frontendNetwork, ctx.execCmd)
-        : null;
-      const backendApiUrl = backendIp ? `http://${backendIp}:8081` : lease.backendApiUrl;
-      const targetUrl = needsFrontend
-        ? frontendIp
-          ? `http://${frontendIp}:8080`
-          : (lease.frontendUrl ?? `http://${frontendContainer}:8080`)
-        : backendApiUrl;
+        await ctx.networkRegistry.attach(runnerContainer, frontendNetwork, attemptKey);
+        const backendIp = await resolveContainerNetworkIpAsync(backendContainer, frontendNetwork, ctx.execCmd);
+        const frontendIp = frontendContainer
+          ? await resolveContainerNetworkIpAsync(frontendContainer, frontendNetwork, ctx.execCmd)
+          : null;
+        const backendApiUrl = backendIp ? `http://${backendIp}:8081` : lease.backendApiUrl;
+        const targetUrl = needsFrontend
+          ? frontendIp
+            ? `http://${frontendIp}:8080`
+            : (lease.frontendUrl ?? `http://${frontendContainer}:8080`)
+          : backendApiUrl;
 
-      const gitState = existsSync(lease.worktreePath)
-        ? inspectCheckoutGitState(lease.worktreePath, targetCommit)
-        : {
-            commit_date: null,
-            dirty: false,
-            source_snapshot_sha256: createHash("sha256").update(`clean:${targetCommit}`, "utf8").digest("hex"),
-          };
+        const gitState = existsSync(lease.worktreePath)
+          ? inspectCheckoutGitState(lease.worktreePath, targetCommit)
+          : {
+              commit_date: null,
+              dirty: false,
+              source_snapshot_sha256: createHash("sha256").update(`clean:${targetCommit}`, "utf8").digest("hex"),
+            };
 
-      await flushLogs();
-      const result = {
-        slot_id: lease.slotId,
-        checkout_id: lease.slotId,
-        branch: "detached",
-        commit_sha: targetCommit,
-        commit_date: gitState.commit_date,
-        dirty: false,
-        source_snapshot_sha256: gitState.source_snapshot_sha256,
-        compose_project: lease.composeProject,
-        host_url: frontendPort ? `http://127.0.0.1:${frontendPort}` : null,
-        target_url: targetUrl,
-        backend_api_url: backendApiUrl,
-        reused_running_group: lease.reusedWarmSlot,
-        promoted_frontend: lease.promotedFrontend,
-        backend_container: backendContainer,
-        ephemeral_dir: ephemeralDir,
-        results_dir: `${ephemeralDir}/results`,
-        temp_dir: `${ephemeralDir}/temp`,
-        attached_network: frontendNetwork,
-        attached_container: runnerContainer,
-      };
-      await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
-        claimed_by: claimedBy,
-        status: "ready",
-        result,
-      });
-      await ctx.onBuildSettled?.();
-      return result;
+        await flushLogs();
+        const result = {
+          slot_id: lease.slotId,
+          checkout_id: lease.slotId,
+          branch: "detached",
+          commit_sha: targetCommit,
+          commit_date: gitState.commit_date,
+          dirty: false,
+          source_snapshot_sha256: gitState.source_snapshot_sha256,
+          compose_project: lease.composeProject,
+          host_url: frontendPort ? `http://127.0.0.1:${frontendPort}` : null,
+          target_url: targetUrl,
+          backend_api_url: backendApiUrl,
+          reused_running_group: lease.reusedWarmSlot,
+          promoted_frontend: lease.promotedFrontend,
+          backend_container: backendContainer,
+          ephemeral_dir: ephemeralDir,
+          results_dir: `${ephemeralDir}/results`,
+          temp_dir: `${ephemeralDir}/temp`,
+          attached_network: frontendNetwork,
+          attached_container: runnerContainer,
+        };
+        await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+          claimed_by: claimedBy,
+          status: "ready",
+          result,
+        });
+        await ctx.onBuildSettled?.();
+        return result;
+      } catch (postAcquireErr) {
+        if (ctx.attemptToSlot.get(attemptKey) === lease.slotId) {
+          ctx.attemptToSlot.delete(attemptKey);
+        }
+        await ctx.networkRegistry.detachAttemptFromAll(attemptKey).catch(() => {});
+        const slotNetwork = `${lease.composeProject}_default`;
+        const remainingRefs =
+          ctx.networkRegistry.getActiveAttempts(ctx.runnerSolverContainer, slotNetwork).length +
+          ctx.networkRegistry.getActiveAttempts(ctx.runnerUiContainer, slotNetwork).length;
+        const currentSlot = ctx.slotPool.getSlot(lease.slotId);
+        if (
+          remainingRefs === 0 &&
+          currentSlot?.state === "leased" &&
+          (!currentSlot.leased_attempt_id || currentSlot.leased_attempt_id === attemptKey)
+        ) {
+          await ctx.slotPool
+            .releaseSlot({
+              slotId: lease.slotId,
+              attemptId: attemptKey,
+              recorderSessionId: payload.recorder_session_id ?? null,
+              forceEvict: false,
+            })
+            .catch(() => {});
+        }
+        throw postAcquireErr;
+      }
     }
 
     // Explicit registered developer checkout (`active_worktree` / `master` without pinned `target_commit`)

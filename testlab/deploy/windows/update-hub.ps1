@@ -455,10 +455,14 @@ function Restore-PreviousHub([string]$RootPath, [int]$Port, [string]$FailedSha) 
     $script:RollbackVerified = [bool]$FailedSha
 }
 
-function Restore-InterruptedHub([string]$RootPath, [int]$Port, [string]$InterruptedTarget) {
+function Restore-InterruptedHub([string]$RootPath, [int]$Port, [string]$InterruptedTarget, [string]$BackupFile = "", [string]$DbPath = "") {
     $live = Join-Path $RootPath "app"
     if (-not (Test-Path -LiteralPath $live)) {
         Write-UpdaterLog "Recovering app-prev after an interrupted directory swap."
+        Stop-HubServerProcess -RootPath $RootPath
+        if ($BackupFile -and $DbPath -and (Test-Path -LiteralPath $BackupFile -PathType Leaf)) {
+            Restore-PreUpdateSqliteDatabase -BackupPath $BackupFile -DbPath $DbPath
+        }
         Restore-PreviousHub -RootPath $RootPath -Port $Port
         return
     }
@@ -468,6 +472,10 @@ function Restore-InterruptedHub([string]$RootPath, [int]$Port, [string]$Interrup
     if (Confirm-HubReadiness -RootPath $RootPath -InternalPort $Port -HttpsUri $script:HttpsUri -ExpectedSha $expected -MaxSeconds 5) { return }
     if ($expected -eq $InterruptedTarget -and (Test-Path -LiteralPath (Join-Path $RootPath "app-prev"))) {
         $script:TargetSha = $InterruptedTarget
+        Stop-HubServerProcess -RootPath $RootPath
+        if ($BackupFile -and $DbPath -and (Test-Path -LiteralPath $BackupFile -PathType Leaf)) {
+            Restore-PreUpdateSqliteDatabase -BackupPath $BackupFile -DbPath $DbPath
+        }
         Restore-PreviousHub -RootPath $RootPath -Port $Port -FailedSha $InterruptedTarget
         throw "Recovered the previous Hub after an interrupted swap."
     }
@@ -574,6 +582,71 @@ createBackup(...process.argv.slice(2)).catch((error) => {
     }
 }
 
+function Restore-PreUpdateSqliteDatabase([string]$BackupPath, [string]$DbPath) {
+    if (-not $BackupPath -or -not (Test-Path -LiteralPath $BackupPath -PathType Leaf) -or
+        (Get-Item -LiteralPath $BackupPath).Length -eq 0) {
+        throw "Cannot restore SQLite database: pre-update backup '$BackupPath' is missing or empty."
+    }
+    if (-not $DbPath) {
+        throw "Cannot restore SQLite database: DbPath is required."
+    }
+
+    $verifyRestoreScript = @'
+'use strict';
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(process.argv[1], { readOnly: true, timeout: 5000 });
+try {
+  const res = db.prepare('PRAGMA integrity_check;').get();
+  if (!res || res.integrity_check !== 'ok') {
+    throw new Error('PRAGMA integrity_check failed: ' + JSON.stringify(res));
+  }
+} finally {
+  db.close();
+}
+'@
+
+    Write-UpdaterLog "Restoring pre-update SQLite snapshot '$BackupPath' -> '$DbPath' and purging WAL/SHM sidecars..."
+    $dbParent = Split-Path -Parent $DbPath
+    if ($dbParent -and -not (Test-Path -LiteralPath $dbParent)) {
+        New-Item -ItemType Directory -Path $dbParent -Force | Out-Null
+    }
+
+    Invoke-NativeChecked {
+        & $nodeExe --no-warnings -e $verifyRestoreScript $BackupPath
+    } "Pre-update SQLite backup failed integrity_check before restore" | Out-Null
+
+    $tmpRestore = "$DbPath.rollback-tmp-$PID"
+    try {
+        Copy-Item -Force -LiteralPath $BackupPath -Destination $tmpRestore
+        Invoke-NativeChecked {
+            & $nodeExe --no-warnings -e $verifyRestoreScript $tmpRestore
+        } "Staged rollback SQLite database failed PRAGMA integrity_check" | Out-Null
+
+        foreach ($suffix in @("-wal", "-shm", "-journal", ".server.lock")) {
+            $sidecar = "$DbPath$suffix"
+            if (Test-Path -LiteralPath $sidecar) {
+                Remove-Item -Force -LiteralPath $sidecar
+            }
+        }
+        Move-Item -Force -LiteralPath $tmpRestore -Destination $DbPath
+        foreach ($suffix in @("-wal", "-shm", "-journal")) {
+            $sidecar = "$DbPath$suffix"
+            if (Test-Path -LiteralPath $sidecar) {
+                Remove-Item -Force -LiteralPath $sidecar
+            }
+        }
+
+        Invoke-NativeChecked {
+            & $nodeExe --no-warnings -e $verifyRestoreScript $DbPath
+        } "Restored SQLite database failed PRAGMA integrity_check" | Out-Null
+        Write-UpdaterLog "Verified restored SQLite snapshot at '$DbPath' (PRAGMA integrity_check = ok)."
+    } finally {
+        if (Test-Path -LiteralPath $tmpRestore) {
+            Remove-Item -Force -LiteralPath $tmpRestore -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Confirm-SwapDeadline([TimeSpan]$Elapsed) {
     $task = Get-ScheduledTask -TaskName "FullMagValid-Updater" -TaskPath "\" -ErrorAction SilentlyContinue
     if (-not $task -or -not $task.Settings.ExecutionTimeLimit) { return }
@@ -627,7 +700,8 @@ function Test-HubSwapSource([string]$LivePath, [string]$InstalledSha, [string]$I
 
 function Switch-HubBuild(
     [string]$RootPath, [int]$Port, [string]$TargetSha, [string]$InstalledSha,
-    [string]$AutoUpdateDb, [string]$SettingsPath, [string]$InstalledBuiltAt
+    [string]$AutoUpdateDb, [string]$SettingsPath, [string]$InstalledBuiltAt,
+    [string]$BackupFile = "", [string]$DbPath = ""
 ) {
     $live = Join-Path $RootPath "app"
     $next = Join-Path $RootPath "app-next"
@@ -675,11 +749,18 @@ function Switch-HubBuild(
         }
     } catch {
         $reason = $_.Exception.Message
+        $backupFile = $BackupFile
+        $dbPath = $DbPath
+        Write-UpdaterLog "Initiating automatic rollback of Hub release and pre-update SQLite snapshot ($reason)..."
         # All failures, including a scheduler exception before the first probe,
-        # must restore the previous directory before attempting a restart.
+        # must restore the previous directory and pre-update SQLite snapshot before attempting a restart.
         try {
             if ($previousMoved) {
                 $failedSha = if ($candidateMoved) { $TargetSha } else { $null }
+                Stop-HubServerProcess -RootPath $RootPath
+                if ($backupFile -and $dbPath -and (Test-Path -LiteralPath $backupFile -PathType Leaf)) {
+                    Restore-PreUpdateSqliteDatabase -BackupPath $backupFile -DbPath $dbPath
+                }
                 Restore-PreviousHub -RootPath $RootPath -Port $Port -FailedSha $failedSha
             } elseif (-not (Start-HubServer -Port $Port -ExpectedSha $InstalledSha)) {
                 throw "Installed version failed its healthcheck."
@@ -864,27 +945,29 @@ try {
         4180
     }
     $script:HttpsUri = Get-HubHttpsHealthUri -RootPath $DataRoot
-    $interrupted = if ($existingStatus -and $existingStatus.state -in @("swapping", "verifying")) {
-        $existingStatus.target_sha
-    } else { $null }
-    Restore-InterruptedHub -RootPath $DataRoot -Port $internalPort -InterruptedTarget $interrupted
     $dbPath = if ($envMap.ContainsKey("FULLMAGVALID_DB_PATH") -and $envMap["FULLMAGVALID_DB_PATH"]) {
         $envMap["FULLMAGVALID_DB_PATH"].Trim()
     } else {
         Join-Path $dataDir "fullmagvalid.sqlite"
     }
-    $ghToken = $null
-    if ($envMap.ContainsKey("FULLMAGVALID_GITHUB_READ_TOKEN") -and $envMap["FULLMAGVALID_GITHUB_READ_TOKEN"]) {
-        $ghToken = $envMap["FULLMAGVALID_GITHUB_READ_TOKEN"].Trim()
-    } elseif ($envMap.ContainsKey("FULLMAGVALID_GITHUB_ISSUES_TOKEN") -and $envMap["FULLMAGVALID_GITHUB_ISSUES_TOKEN"]) {
-        $ghToken = $envMap["FULLMAGVALID_GITHUB_ISSUES_TOKEN"].Trim()
-    }
-
     $nodeExe = Resolve-ToolPath "node.exe" @("C:\Program Files\nodejs\node.exe")
     $npmCmd = Resolve-ToolPath "npm.cmd" @("C:\Program Files\nodejs\npm.cmd")
     $nodeDir = Split-Path -Parent $nodeExe
     if ($env:PATH -notlike "*$nodeDir*") {
         $env:PATH = "$nodeDir;$env:PATH"
+    }
+    $interrupted = if ($existingStatus -and $existingStatus.state -in @("swapping", "verifying")) {
+        $existingStatus.target_sha
+    } else { $null }
+    $interruptedBackup = if ($existingStatus -and $existingStatus.PSObject.Properties["backup_path"] -and $existingStatus.backup_path) {
+        [string]$existingStatus.backup_path
+    } else { "" }
+    Restore-InterruptedHub -RootPath $DataRoot -Port $internalPort -InterruptedTarget $interrupted -BackupFile $interruptedBackup -DbPath $dbPath
+    $ghToken = $null
+    if ($envMap.ContainsKey("FULLMAGVALID_GITHUB_READ_TOKEN") -and $envMap["FULLMAGVALID_GITHUB_READ_TOKEN"]) {
+        $ghToken = $envMap["FULLMAGVALID_GITHUB_READ_TOKEN"].Trim()
+    } elseif ($envMap.ContainsKey("FULLMAGVALID_GITHUB_ISSUES_TOKEN") -and $envMap["FULLMAGVALID_GITHUB_ISSUES_TOKEN"]) {
+        $ghToken = $envMap["FULLMAGVALID_GITHUB_ISSUES_TOKEN"].Trim()
     }
     $headers = @{
         "Accept"               = "application/vnd.github+json"
@@ -1044,7 +1127,7 @@ try {
             Join-Path (Split-Path -Parent $dbPath) "update-settings.json"
         }
     }
-    if (Switch-HubBuild -RootPath $DataRoot -Port $internalPort -TargetSha $targetSha -InstalledSha $installedSha -InstalledBuiltAt $installedBuiltAt @auto) {
+    if (Switch-HubBuild -RootPath $DataRoot -Port $internalPort -TargetSha $targetSha -InstalledSha $installedSha -InstalledBuiltAt $installedBuiltAt -BackupFile $backupFile -DbPath $dbPath @auto) {
         Sync-InstalledUpdaterScript -AppDirPath $appDir -RootPath $DataRoot
         Write-UpdaterLog "SUCCESS: FullMagValid Hub updated to $branch @ $shortSha and passed loopback and HTTPS health checks."
         $script:FailedTargetSha = $null

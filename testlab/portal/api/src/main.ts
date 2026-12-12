@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -9,6 +10,7 @@ import { loadDeclarativeCatalogFromFile } from "./catalog-loader.js";
 import { loadPortalConfig } from "./config.js";
 import { GitHubRemoteSync } from "./github-sync.js";
 import { HubUpdaterController } from "./hub-updater.js";
+import { ReconcileSupervisorLoop, WebhookAlertDispatcher } from "./reconcile-supervisor.js";
 import { createPortalServer, dispatchFastRpcToProvisioner } from "./server.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -16,6 +18,32 @@ const serverStartedAt = new Date().toISOString();
 const config = loadPortalConfig(process.env, path.resolve(__dirname, "../../web/dist"));
 
 const store = new TestLabStore({ dbPath: config.dbPath, artifactsDir: config.artifactsDir });
+
+const serverLockPath = config.dbPath !== ":memory:" ? `${config.dbPath}.server.lock` : null;
+if (serverLockPath) {
+  writeFileSync(
+    serverLockPath,
+    JSON.stringify({
+      pid: process.pid,
+      hostname: os.hostname(),
+      started_at: serverStartedAt,
+      db_path: config.dbPath,
+    }),
+    "utf8",
+  );
+}
+
+function removeOwnedServerLock(): void {
+  if (!serverLockPath || !existsSync(serverLockPath)) return;
+  try {
+    const raw = JSON.parse(readFileSync(serverLockPath, "utf8")) as { pid?: unknown };
+    if (raw && raw.pid === process.pid) {
+      rmSync(serverLockPath, { force: true });
+    }
+  } catch {
+    // Ignore cleanup race if lock was already replaced or removed.
+  }
+}
 
 // Load and sync trusted declarative catalog (repo-suites.json) on startup.
 let catalogEntries: DeclarativeCatalogEntry[] = [];
@@ -83,6 +111,10 @@ const remoteSync = new GitHubRemoteSync({
   },
 });
 
+const sharedAlertDispatcher = new WebhookAlertDispatcher({
+  webhookUrl: config.alertWebhookUrl,
+});
+
 const server = createPortalServer({
   store,
   webDistDir: config.webDistDir,
@@ -91,6 +123,7 @@ const server = createPortalServer({
   provisionerUrl: config.provisionerUrl,
   provisionerToken: config.provisionerToken,
   releaseSigningSecret: config.releaseSigningSecret,
+  alertWebhookUrl: config.alertWebhookUrl,
   catalogFilePath: loadedCatalogFile,
   authMode: config.authMode,
   publicOrigin: config.publicOrigin,
@@ -102,6 +135,13 @@ const server = createPortalServer({
   hubUpdater,
   catalogEntries,
 });
+
+const reconcileSupervisor = new ReconcileSupervisorLoop({
+  store,
+  alertDispatcher: sharedAlertDispatcher,
+  intervalMs: 30_000,
+});
+reconcileSupervisor.start();
 
 let shuttingDown = false;
 let remoteSyncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -191,6 +231,7 @@ server.listen(config.port, config.host, () => {
 function shutdown(signal: string): void {
   if (shuttingDown) return;
   shuttingDown = true;
+  reconcileSupervisor.stop();
   if (remoteSyncTimer !== null) {
     clearTimeout(remoteSyncTimer);
     remoteSyncTimer = null;
@@ -198,13 +239,16 @@ function shutdown(signal: string): void {
   console.log(JSON.stringify({ event: "fullmagvalid.portal.shutdown", signal }));
   server.close(() => {
     store.close();
+    removeOwnedServerLock();
     process.exit(0);
   });
   setTimeout(() => {
     store.close();
+    removeOwnedServerLock();
     process.exit(1);
   }, 5000).unref();
 }
 
+process.on("exit", () => removeOwnedServerLock());
 process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));

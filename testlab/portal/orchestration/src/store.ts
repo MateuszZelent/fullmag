@@ -1022,6 +1022,57 @@ export interface StoredLiveFrame {
   readonly buffer: Buffer;
 }
 
+export interface HeldReconcilingReservationRow {
+  readonly reservation_id: string;
+  readonly attempt_id: string;
+  readonly lab_run_id: string;
+  readonly environment_id: string;
+  readonly resource_kind: ResourceReservationRecord["resource_kind"];
+  readonly node_id: string | null;
+  readonly allocated_node_id: string | null;
+  readonly gpu_uuid: string | null;
+  readonly gpu_model: string | null;
+  readonly holder_worker_id: string;
+  readonly target_execution_id: string | null;
+  readonly requested_commit_sha: string | null;
+}
+
+export interface GpuQuarantineRecord {
+  readonly gpu_uuid: string;
+  readonly node_id: string | null;
+  readonly consecutive_failures: number;
+  readonly last_error: string;
+  readonly quarantined_at: string;
+  readonly last_attempt_id: string | null;
+}
+
+export interface ConfirmProvisionerReconcileCleanInput {
+  readonly node_id?: string | null;
+  readonly gpu_uuid?: string | null;
+  readonly zero_active_compute_pids: boolean;
+  readonly active_compute_pids?: readonly number[];
+  readonly hardware_error?: string | null;
+  readonly target_execution_id?: string | null;
+  readonly note?: string | null;
+}
+
+export interface ConfirmProvisionerReconcileCleanResult {
+  readonly attempt_id: string;
+  readonly lab_run_id: string;
+  readonly released: boolean;
+  readonly already_reconciled: boolean;
+  readonly gpu_uuid: string | null;
+  readonly node_id: string | null;
+  readonly consecutive_hardware_failures: number;
+  readonly gpu_quarantined: boolean;
+  readonly newly_quarantined: boolean;
+  readonly quarantine_record: GpuQuarantineRecord | null;
+  readonly run: LabRunRecord;
+}
+
+const GPU_HARDWARE_FAULT_RE =
+  /\b(?:Xid\b[^\r\n]*|CUDA_ERROR_ECC[A-Z0-9_]*[^\r\n]*|uncorrectable\s+ECC[^\r\n]*|ECC\s+error[^\r\n]*|GPU\s+has\s+fallen\s+off\s+the\s+bus[^\r\n]*|GPU\s+is\s+lost[^\r\n]*|driver\s+hang[^\r\n]*)/i;
+
 const MAX_CACHED_LIVE_FRAMES = 32;
 const MAX_LIVE_FRAME_BYTES = 2 * 1024 * 1024;
 const VALID_STAGE_STATUSES: ReadonlySet<AttemptStageStatus> = new Set([
@@ -1168,6 +1219,18 @@ export class TestLabStore {
   private readonly activityTouchBuffer: ActivityTouchBuffer;
   private readonly streamBus = new EventEmitter();
   private readonly liveFrames = new Map<string, StoredLiveFrame>();
+  private readonly gpuHardwareFailureStreaks = new Map<
+    string,
+    {
+      gpu_uuid: string;
+      node_id: string | null;
+      count: number;
+      last_error: string;
+      last_attempt_id: string | null;
+      counted_attempts: Set<string>;
+    }
+  >();
+  private readonly quarantinedGpus = new Map<string, GpuQuarantineRecord>();
   private liveFrameSeq = 0;
   private transactionDepth = 0;
   private deferredStreamMessages: PortalStreamMessage[] = [];
@@ -1188,6 +1251,7 @@ export class TestLabStore {
     this.db = new DatabaseSync(options.dbPath);
     applyMigrations(this.db);
     seedDefaultEnvironments(this.db);
+    this.hydrateGpuQuarantineStateFromAuditLog();
     this.activityTouchBuffer = new ActivityTouchBuffer(this.db, {
       runInTransaction: (fn) => this.runInTransaction(fn),
     });
@@ -5117,60 +5181,73 @@ export class TestLabStore {
       )
       .get(now);
     if (!hasExpired) return;
-    this.runInTransaction(() => {
-      this.transitionExpiredLeasesToReconciling(now);
-    });
+    this.transitionExpiredLeasesToReconciling(now);
   }
 
-  private transitionExpiredLeasesToReconciling(now: string): void {
-    const expired = this.db
-      .prepare(
-        `SELECT attempt_id, lab_run_id, claimed_by_worker_id, lease_generation
-           FROM run_attempts
-          WHERE status IN ('claimed', 'running')
-            AND lease_expires_at IS NOT NULL
-            AND lease_expires_at < ?`,
-      )
-      .all(now) as Array<{
-      attempt_id: string;
-      lab_run_id: string;
-      claimed_by_worker_id: string | null;
-      lease_generation: number;
-    }>;
-
-    for (const row of expired) {
-      this.db
-        .prepare(
-          `UPDATE run_attempts
-              SET status = 'reconciling',
-                  wait_reason = 'Utracono kontakt z wykonawcą — wymagane uzgodnienie stanu próby',
-                  updated_at = ?
-            WHERE attempt_id = ?`,
-        )
-        .run(now, row.attempt_id);
-      this.db
-        .prepare("UPDATE lab_runs SET status = 'reconciling', updated_at = ? WHERE lab_run_id = ?")
-        .run(now, row.lab_run_id);
-      this.db
-        .prepare(
-          `UPDATE resource_reservations
-              SET status = 'held_reconciling'
-            WHERE attempt_id = ? AND status = 'active'`,
-        )
-        .run(row.attempt_id);
-      this.appendEventInternal({
-        lab_run_id: row.lab_run_id,
-        attempt_id: row.attempt_id,
-        level: "warn",
-        source: "portal",
-        event_type: "attempt.reconciling",
-        message: `Wygasła dzierżawa próby ${row.attempt_id} (worker ${row.claimed_by_worker_id ?? "unknown"}, gen ${row.lease_generation}). Rezerwacja zasobu utrzymana do uzgodnienia.`,
-        payload: {
-          worker_id: row.claimed_by_worker_id,
-          lease_generation: row.lease_generation,
-        },
-      });
+  transitionExpiredLeasesToReconciling(referenceNowIso?: string): number {
+    let now: string;
+    if (referenceNowIso !== undefined) {
+      const parsed = Date.parse(referenceNowIso);
+      if (Number.isNaN(parsed)) {
+        throw new ValidationError("Parametr nowIso musi być prawidłowym znacznikiem czasu ISO-8601.");
+      }
+      now = new Date(parsed).toISOString();
+    } else {
+      now = nowIso();
     }
+
+    return this.runInTransaction(() => {
+      const expired = this.db
+        .prepare(
+          `SELECT attempt_id, lab_run_id, claimed_by_worker_id, lease_generation
+             FROM run_attempts
+            WHERE status IN ('claimed', 'running')
+              AND lease_expires_at IS NOT NULL
+              AND lease_expires_at < ?`,
+        )
+        .all(now) as Array<{
+        attempt_id: string;
+        lab_run_id: string;
+        claimed_by_worker_id: string | null;
+        lease_generation: number;
+      }>;
+
+      for (const row of expired) {
+        this.db
+          .prepare(
+            `UPDATE run_attempts
+                SET status = 'reconciling',
+                    wait_reason = 'Utracono kontakt z wykonawcą — wymagane uzgodnienie stanu próby',
+                    updated_at = ?
+              WHERE attempt_id = ?`,
+          )
+          .run(now, row.attempt_id);
+        this.db
+          .prepare("UPDATE lab_runs SET status = 'reconciling', updated_at = ? WHERE lab_run_id = ?")
+          .run(now, row.lab_run_id);
+        this.db
+          .prepare(
+            `UPDATE resource_reservations
+                SET status = 'held_reconciling'
+              WHERE attempt_id = ? AND status = 'active'`,
+          )
+          .run(row.attempt_id);
+        this.appendEventInternal({
+          lab_run_id: row.lab_run_id,
+          attempt_id: row.attempt_id,
+          level: "warn",
+          source: "portal",
+          event_type: "attempt.reconciling",
+          message: `Wygasła dzierżawa próby ${row.attempt_id} (worker ${row.claimed_by_worker_id ?? "unknown"}, gen ${row.lease_generation}). Rezerwacja zasobu utrzymana do uzgodnienia.`,
+          payload: {
+            worker_id: row.claimed_by_worker_id,
+            lease_generation: row.lease_generation,
+          },
+        });
+      }
+
+      return expired.length;
+    });
   }
 
   claimNextAttempt(request: WorkerClaimRequest): WorkerClaimAssignment | null {
@@ -5482,9 +5559,24 @@ export class TestLabStore {
               break;
             }
             const holders = new Map(busyGpuRows.map((row) => [row.gpu_uuid.toLowerCase(), row]));
-            const freeGpu = workerVisibleGpus.find((gpu) => !holders.has(gpu.uuid.toLowerCase()));
+            const eligibleGpus = workerVisibleGpus.filter(
+              (gpu) => !this.quarantinedGpus.has(gpu.uuid.toLowerCase()),
+            );
+            if (eligibleGpus.length === 0) {
+              const quarantinedList = workerVisibleGpus.map(({ uuid }) => {
+                const q = this.quarantinedGpus.get(uuid.toLowerCase());
+                return q ? `${q.gpu_uuid} (gpu_quarantined)` : uuid;
+              });
+              blockedResource = `GPU na węźle ${resolvedNodeId} (wszystkie karty w kwarantannie sprzętowej: ${quarantinedList.join(", ")})`;
+              break;
+            }
+            const freeGpu = eligibleGpus.find((gpu) => !holders.has(gpu.uuid.toLowerCase()));
             if (!freeGpu) {
               const occupied = workerVisibleGpus.map(({ uuid }) => {
+                const q = this.quarantinedGpus.get(uuid.toLowerCase());
+                if (q) {
+                  return `${uuid} (gpu_quarantined)`;
+                }
                 const holder = holders.get(uuid.toLowerCase())!;
                 return `${uuid}→${holder.attempt_id} (${holder.status})`;
               });
@@ -16529,6 +16621,709 @@ export class TestLabStore {
 
       return logBytes;
     });
+  }
+
+  private hydrateGpuQuarantineStateFromAuditLog(): void {
+    this.gpuHardwareFailureStreaks.clear();
+    this.quarantinedGpus.clear();
+    const rows = this.db
+      .prepare(
+        `SELECT action, target_id, metadata_json, created_at
+           FROM security_audit_log
+          WHERE target_type = 'gpu_device'
+          ORDER BY audit_id ASC`,
+      )
+      .all() as Array<{
+      action: string;
+      target_id: string | null;
+      metadata_json: string;
+      created_at: string;
+    }>;
+
+    for (const row of rows) {
+      const meta = parsePlainJsonObject(row.metadata_json);
+      const rawUuid =
+        (typeof meta.gpu_uuid === "string" && meta.gpu_uuid.trim()) ||
+        (typeof row.target_id === "string" && row.target_id.trim()) ||
+        "";
+      if (!rawUuid) continue;
+      const key = rawUuid.toLowerCase();
+      const nodeId = typeof meta.node_id === "string" && meta.node_id.trim() ? meta.node_id.trim() : null;
+      const attemptId =
+        typeof meta.attempt_id === "string" && meta.attempt_id.trim() ? meta.attempt_id.trim() : null;
+      const hwError =
+        typeof meta.hardware_error === "string" && meta.hardware_error.trim()
+          ? meta.hardware_error.trim()
+          : typeof meta.last_error === "string" && meta.last_error.trim()
+            ? meta.last_error.trim()
+            : "GPU hardware fault";
+
+      if (row.action === "gpu.hardware_failure") {
+        let streak = this.gpuHardwareFailureStreaks.get(key);
+        if (!streak) {
+          streak = {
+            gpu_uuid: rawUuid,
+            node_id: nodeId,
+            count: 0,
+            last_error: hwError,
+            last_attempt_id: attemptId,
+            counted_attempts: new Set<string>(),
+          };
+          this.gpuHardwareFailureStreaks.set(key, streak);
+        }
+        streak.gpu_uuid = rawUuid;
+        if (nodeId) streak.node_id = nodeId;
+        streak.count =
+          typeof meta.consecutive_failures === "number" && Number.isFinite(meta.consecutive_failures)
+            ? Math.max(1, Math.trunc(meta.consecutive_failures))
+            : streak.count + 1;
+        streak.last_error = hwError;
+        if (attemptId) {
+          streak.last_attempt_id = attemptId;
+          streak.counted_attempts.add(attemptId);
+        }
+      } else if (row.action === "gpu.hardware_healthy") {
+        if (!this.quarantinedGpus.has(key)) {
+          this.gpuHardwareFailureStreaks.delete(key);
+        }
+      } else if (row.action === "gpu.quarantined") {
+        const streak = this.gpuHardwareFailureStreaks.get(key);
+        const count =
+          typeof meta.consecutive_failures === "number" && Number.isFinite(meta.consecutive_failures)
+            ? Math.max(1, Math.trunc(meta.consecutive_failures))
+            : (streak?.count ?? 3);
+        this.quarantinedGpus.set(key, {
+          gpu_uuid: rawUuid,
+          node_id: nodeId ?? streak?.node_id ?? null,
+          consecutive_failures: count,
+          last_error: hwError,
+          quarantined_at:
+            typeof meta.quarantined_at === "string" && meta.quarantined_at.trim()
+              ? meta.quarantined_at.trim()
+              : row.created_at,
+          last_attempt_id: attemptId ?? streak?.last_attempt_id ?? null,
+        });
+      } else if (row.action === "gpu.unquarantined") {
+        this.quarantinedGpus.delete(key);
+        this.gpuHardwareFailureStreaks.delete(key);
+      }
+    }
+  }
+
+  listQuarantinedGpus(): GpuQuarantineRecord[] {
+    return Array.from(this.quarantinedGpus.values()).sort((a, b) =>
+      a.gpu_uuid.localeCompare(b.gpu_uuid),
+    );
+  }
+
+  isGpuQuarantined(gpuUuid: string): boolean {
+    if (typeof gpuUuid !== "string" || !gpuUuid.trim()) return false;
+    return this.quarantinedGpus.has(gpuUuid.trim().toLowerCase());
+  }
+
+  clearGpuQuarantine(gpuUuid: string, actor = "admin", audit?: SecurityAuditContext): boolean {
+    const trimmed = typeof gpuUuid === "string" ? gpuUuid.trim() : "";
+    if (!trimmed) return false;
+    const key = trimmed.toLowerCase();
+    const existing = this.quarantinedGpus.get(key);
+    if (!existing) return false;
+    this.runInTransaction(() => {
+      this.quarantinedGpus.delete(key);
+      this.gpuHardwareFailureStreaks.delete(key);
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? actor,
+        action: "gpu.unquarantined",
+        target_type: "gpu_device",
+        target_id: existing.gpu_uuid,
+        ip_address: audit?.ip_address ?? null,
+        metadata: { gpu_uuid: existing.gpu_uuid, node_id: existing.node_id },
+      });
+    });
+    return true;
+  }
+
+  private detectAttemptHardwareFaultInternal(attemptId: string): string | null {
+    const events = this.db
+      .prepare(
+        `SELECT message FROM attempt_events
+          WHERE attempt_id = ?
+          ORDER BY seq DESC
+          LIMIT 20`,
+      )
+      .all(attemptId) as Array<{ message: string }>;
+    for (const ev of events) {
+      const m = ev.message.match(GPU_HARDWARE_FAULT_RE);
+      if (m?.[0]) return m[0].trim().slice(0, 240);
+    }
+
+    const logs = this.db
+      .prepare(
+        `SELECT line FROM attempt_logs
+          WHERE attempt_id = ?
+          ORDER BY log_id DESC
+          LIMIT 60`,
+      )
+      .all(attemptId) as Array<{ line: string }>;
+    for (const lg of logs) {
+      const m = lg.line.match(GPU_HARDWARE_FAULT_RE);
+      if (m?.[0]) return m[0].trim().slice(0, 240);
+    }
+
+    const attemptRow = this.db
+      .prepare("SELECT result_json FROM run_attempts WHERE attempt_id = ?")
+      .get(attemptId) as { result_json: string | null } | undefined;
+    if (attemptRow?.result_json) {
+      const m = attemptRow.result_json.match(GPU_HARDWARE_FAULT_RE);
+      if (m?.[0]) return m[0].trim().slice(0, 240);
+    }
+
+    return null;
+  }
+
+  recordGpuHardwareOutcome(input: {
+    gpu_uuid: string;
+    node_id?: string | null;
+    attempt_id?: string | null;
+    hardware_error?: string | null;
+    threshold?: number;
+    force_new_strike?: boolean;
+  }): {
+    gpu_uuid: string;
+    consecutive_failures: number;
+    quarantined: boolean;
+    newly_quarantined: boolean;
+    quarantine_record: GpuQuarantineRecord | null;
+  } {
+    const rawUuid = typeof input.gpu_uuid === "string" ? input.gpu_uuid.trim() : "";
+    if (!rawUuid) {
+      throw new ValidationError("Pole gpu_uuid jest wymagane do śledzenia stanu karty GPU.");
+    }
+    const key = rawUuid.toLowerCase();
+    const nodeId =
+      typeof input.node_id === "string" && input.node_id.trim().length > 0 ? input.node_id.trim() : null;
+    const attemptId =
+      typeof input.attempt_id === "string" && input.attempt_id.trim().length > 0
+        ? input.attempt_id.trim()
+        : null;
+    const hwError =
+      typeof input.hardware_error === "string" && input.hardware_error.trim().length > 0
+        ? input.hardware_error.trim().slice(0, 500)
+        : null;
+    const threshold =
+      typeof input.threshold === "number" && Number.isFinite(input.threshold) && input.threshold >= 1
+        ? Math.trunc(input.threshold)
+        : 3;
+
+    return this.runInTransaction(() => {
+      if (!hwError) {
+        const existingQuarantine = this.quarantinedGpus.get(key) ?? null;
+        if (existingQuarantine) {
+          return {
+            gpu_uuid: existingQuarantine.gpu_uuid,
+            consecutive_failures: existingQuarantine.consecutive_failures,
+            quarantined: true,
+            newly_quarantined: false,
+            quarantine_record: existingQuarantine,
+          };
+        }
+        const prevStreak = this.gpuHardwareFailureStreaks.get(key);
+        if (prevStreak && prevStreak.count > 0) {
+          this.gpuHardwareFailureStreaks.delete(key);
+          this.appendSecurityAuditLog({
+            actor_kind: "system",
+            actor_id: "reconcile-supervisor",
+            action: "gpu.hardware_healthy",
+            target_type: "gpu_device",
+            target_id: prevStreak.gpu_uuid,
+            metadata: {
+              gpu_uuid: prevStreak.gpu_uuid,
+              node_id: nodeId ?? prevStreak.node_id,
+              attempt_id: attemptId,
+            },
+          });
+        }
+        return {
+          gpu_uuid: rawUuid,
+          consecutive_failures: 0,
+          quarantined: false,
+          newly_quarantined: false,
+          quarantine_record: null,
+        };
+      }
+
+      let streak = this.gpuHardwareFailureStreaks.get(key);
+      if (!streak) {
+        streak = {
+          gpu_uuid: rawUuid,
+          node_id: nodeId,
+          count: 0,
+          last_error: hwError,
+          last_attempt_id: attemptId,
+          counted_attempts: new Set<string>(),
+        };
+        this.gpuHardwareFailureStreaks.set(key, streak);
+      }
+      if (nodeId) {
+        streak.node_id = nodeId;
+      }
+
+      const alreadyCountedForAttempt =
+        !input.force_new_strike && attemptId !== null && streak.counted_attempts.has(attemptId);
+
+      if (!alreadyCountedForAttempt) {
+        streak.count += 1;
+        streak.last_error = hwError;
+        if (attemptId) {
+          streak.last_attempt_id = attemptId;
+          streak.counted_attempts.add(attemptId);
+        }
+        this.appendSecurityAuditLog({
+          actor_kind: "system",
+          actor_id: "reconcile-supervisor",
+          action: "gpu.hardware_failure",
+          target_type: "gpu_device",
+          target_id: streak.gpu_uuid,
+          metadata: {
+            gpu_uuid: streak.gpu_uuid,
+            node_id: streak.node_id,
+            attempt_id: attemptId,
+            consecutive_failures: streak.count,
+            hardware_error: hwError,
+          },
+        });
+      }
+
+      let newlyQuarantined = false;
+      let quarantineRecord = this.quarantinedGpus.get(key) ?? null;
+      if (!quarantineRecord && streak.count >= threshold) {
+        const quarantinedAt = nowIso();
+        quarantineRecord = {
+          gpu_uuid: streak.gpu_uuid,
+          node_id: streak.node_id,
+          consecutive_failures: streak.count,
+          last_error: streak.last_error,
+          quarantined_at: quarantinedAt,
+          last_attempt_id: streak.last_attempt_id,
+        };
+        this.quarantinedGpus.set(key, quarantineRecord);
+        newlyQuarantined = true;
+        this.appendSecurityAuditLog({
+          actor_kind: "system",
+          actor_id: "reconcile-supervisor",
+          action: "gpu.quarantined",
+          target_type: "gpu_device",
+          target_id: streak.gpu_uuid,
+          metadata: {
+            gpu_uuid: quarantineRecord.gpu_uuid,
+            node_id: quarantineRecord.node_id,
+            attempt_id: quarantineRecord.last_attempt_id,
+            consecutive_failures: quarantineRecord.consecutive_failures,
+            last_error: quarantineRecord.last_error,
+            quarantined_at: quarantinedAt,
+          },
+        });
+        this.emitStream("worker.updated", {
+          kind: "gpu.quarantined",
+          quarantine: quarantineRecord,
+        });
+      } else if (quarantineRecord && !alreadyCountedForAttempt) {
+        quarantineRecord = {
+          ...quarantineRecord,
+          consecutive_failures: streak.count,
+          last_error: streak.last_error,
+          last_attempt_id: streak.last_attempt_id,
+        };
+        this.quarantinedGpus.set(key, quarantineRecord);
+      }
+
+      return {
+        gpu_uuid: streak.gpu_uuid,
+        consecutive_failures: streak.count,
+        quarantined: Boolean(quarantineRecord),
+        newly_quarantined: newlyQuarantined,
+        quarantine_record: quarantineRecord,
+      };
+    });
+  }
+
+  confirmProvisionerReconcileClean(
+    attemptId: string,
+    input: ConfirmProvisionerReconcileCleanInput,
+  ): ConfirmProvisionerReconcileCleanResult {
+    const trimmedAttemptId = typeof attemptId === "string" ? attemptId.trim() : "";
+    if (!trimmedAttemptId) {
+      throw new ValidationError("Identyfikator attempt_id jest wymagany.");
+    }
+
+    const attempt = this.db
+      .prepare("SELECT * FROM run_attempts WHERE attempt_id = ?")
+      .get(trimmedAttemptId) as Record<string, unknown> | undefined;
+    if (!attempt) {
+      throw new NotFoundError(`Nie znaleziono próby '${trimmedAttemptId}'.`);
+    }
+
+    const reservations = this.db
+      .prepare(
+        `SELECT reservation_id, resource_kind, node_id, gpu_uuid, gpu_model, status
+           FROM resource_reservations
+          WHERE attempt_id = ?
+          ORDER BY acquired_at ASC`,
+      )
+      .all(trimmedAttemptId) as Array<{
+      reservation_id: string;
+      resource_kind: ResourceReservationRecord["resource_kind"];
+      node_id: string | null;
+      gpu_uuid: string | null;
+      gpu_model: string | null;
+      status: string;
+    }>;
+
+    const heldGpuRes =
+      reservations.find((r) => r.gpu_uuid !== null && r.status === "held_reconciling") ??
+      reservations.find((r) => r.gpu_uuid !== null) ??
+      null;
+
+    const reservedGpuUuid =
+      heldGpuRes?.gpu_uuid ??
+      (typeof attempt.allocated_gpu_uuid === "string" && attempt.allocated_gpu_uuid.trim()
+        ? attempt.allocated_gpu_uuid.trim()
+        : null);
+    const requestedGpuUuid =
+      typeof input.gpu_uuid === "string" && input.gpu_uuid.trim().length > 0
+        ? input.gpu_uuid.trim()
+        : null;
+
+    if (
+      reservedGpuUuid &&
+      requestedGpuUuid &&
+      reservedGpuUuid.toLowerCase() !== requestedGpuUuid.toLowerCase()
+    ) {
+      throw new ConflictError(
+        `Potwierdzenie dotyczy innej karty GPU ('${requestedGpuUuid}') niż zarezerwowana przez próbę ('${reservedGpuUuid}').`,
+        "GPU_UUID_MISMATCH",
+      );
+    }
+
+    const effectiveGpuUuid = reservedGpuUuid ?? requestedGpuUuid;
+    const effectiveNodeId =
+      (typeof input.node_id === "string" && input.node_id.trim().length > 0
+        ? input.node_id.trim()
+        : null) ??
+      heldGpuRes?.node_id ??
+      (typeof attempt.allocated_node_id === "string" && attempt.allocated_node_id.trim()
+        ? attempt.allocated_node_id.trim()
+        : null);
+
+    const explicitHardwareError =
+      typeof input.hardware_error === "string" && input.hardware_error.trim().length > 0
+        ? input.hardware_error.trim()
+        : null;
+    const detectedHardwareError =
+      explicitHardwareError ?? this.detectAttemptHardwareFaultInternal(trimmedAttemptId);
+
+    if (input.zero_active_compute_pids !== true) {
+      if (effectiveGpuUuid && detectedHardwareError) {
+        this.recordGpuHardwareOutcome({
+          gpu_uuid: effectiveGpuUuid,
+          node_id: effectiveNodeId,
+          attempt_id: trimmedAttemptId,
+          hardware_error: detectedHardwareError,
+          force_new_strike: true,
+        });
+      }
+      const pidsList =
+        Array.isArray(input.active_compute_pids) && input.active_compute_pids.length > 0
+          ? ` (aktywne PID: ${input.active_compute_pids.join(", ")})`
+          : "";
+      throw new ConflictError(
+        `Odmowa zwolnienia rezerwacji held_reconciling dla próby '${trimmedAttemptId}': wymagane zero_active_compute_pids === true${pidsList}.`,
+        "GPU_COMPUTE_PIDS_ACTIVE",
+      );
+    }
+
+    let hwOutcome = {
+      gpu_uuid: effectiveGpuUuid ?? "",
+      consecutive_failures: 0,
+      quarantined: effectiveGpuUuid ? this.isGpuQuarantined(effectiveGpuUuid) : false,
+      newly_quarantined: false,
+      quarantine_record: effectiveGpuUuid
+        ? (this.quarantinedGpus.get(effectiveGpuUuid.toLowerCase()) ?? null)
+        : null,
+    };
+
+    if (effectiveGpuUuid) {
+      hwOutcome = this.recordGpuHardwareOutcome({
+        gpu_uuid: effectiveGpuUuid,
+        node_id: effectiveNodeId,
+        attempt_id: trimmedAttemptId,
+        hardware_error: detectedHardwareError,
+      });
+    }
+
+    const attemptStatus = String(attempt.status);
+    const hasHeldReservation = reservations.some((r) => r.status === "held_reconciling");
+    let run: LabRunRecord;
+    let released = false;
+    let alreadyReconciled = false;
+
+    if (attemptStatus === "reconciling") {
+      const actorId = `provisioner:${effectiveNodeId ?? "host"}`;
+      run = this.reconcileAttempt(
+        trimmedAttemptId,
+        {
+          confirmed_target_state: "stopped",
+          actor: actorId,
+          actor_role: "operator",
+          target_execution_id: input.target_execution_id ?? undefined,
+          note:
+            input.note ??
+            (detectedHardwareError
+              ? `Auto-reconcile (nvidia-smi zero compute PIDs; hardware fault: ${detectedHardwareError})`
+              : "Auto-reconcile: nvidia-smi potwierdziło zero aktywnych procesów obliczeniowych"),
+        },
+        { actor_kind: "system", actor_id: actorId },
+      );
+      released = true;
+    } else if (hasHeldReservation) {
+      const now = nowIso();
+      this.runInTransaction(() => {
+        this.db
+          .prepare(
+            `UPDATE resource_reservations
+                SET status = 'released', released_at = ?
+              WHERE attempt_id = ? AND status = 'held_reconciling'`,
+          )
+          .run(now, trimmedAttemptId);
+        this.appendSecurityAuditLog({
+          actor_kind: "system",
+          actor_id: `provisioner:${effectiveNodeId ?? "host"}`,
+          action: "attempt.reconciled",
+          target_type: "run_attempt",
+          target_id: trimmedAttemptId,
+          metadata: {
+            lab_run_id: String(attempt.lab_run_id),
+            gpu_uuid: effectiveGpuUuid,
+            zero_active_compute_pids: true,
+          },
+        });
+      });
+      const loaded = this.getRun(String(attempt.lab_run_id));
+      if (!loaded) {
+        throw new NotFoundError(`Nie znaleziono uruchomienia '${String(attempt.lab_run_id)}'.`);
+      }
+      run = loaded;
+      released = true;
+    } else if (
+      attemptStatus === "completed" ||
+      attemptStatus === "failed" ||
+      attemptStatus === "cancelled"
+    ) {
+      const loaded = this.getRun(String(attempt.lab_run_id));
+      if (!loaded) {
+        throw new NotFoundError(`Nie znaleziono uruchomienia '${String(attempt.lab_run_id)}'.`);
+      }
+      run = loaded;
+      alreadyReconciled = true;
+    } else {
+      throw new ConflictError(
+        `Próba '${trimmedAttemptId}' nie znajduje się w stanie uzgadniania (bieżący stan: '${attemptStatus}').`,
+        "ATTEMPT_NOT_RECONCILING",
+      );
+    }
+
+    return {
+      attempt_id: trimmedAttemptId,
+      lab_run_id: String(attempt.lab_run_id),
+      released,
+      already_reconciled: alreadyReconciled,
+      gpu_uuid: effectiveGpuUuid,
+      node_id: effectiveNodeId,
+      consecutive_hardware_failures: hwOutcome.consecutive_failures,
+      gpu_quarantined: hwOutcome.quarantined,
+      newly_quarantined: hwOutcome.newly_quarantined,
+      quarantine_record: hwOutcome.quarantine_record,
+      run,
+    };
+  }
+
+  listHeldReconcilingReservations(): HeldReconcilingReservationRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT
+           r.reservation_id,
+           r.attempt_id,
+           a.lab_run_id,
+           r.environment_id,
+           r.resource_kind,
+           r.node_id,
+           a.allocated_node_id,
+           COALESCE(r.gpu_uuid, a.allocated_gpu_uuid) AS effective_gpu_uuid,
+           COALESCE(r.gpu_model, a.allocated_gpu_model) AS effective_gpu_model,
+           r.holder_worker_id,
+           a.target_execution_id,
+           COALESCE(a.requested_commit_sha, a.target_commit) AS effective_commit_sha
+         FROM resource_reservations r
+         JOIN run_attempts a ON a.attempt_id = r.attempt_id
+         WHERE r.status = 'held_reconciling'
+         ORDER BY r.acquired_at ASC, r.reservation_id ASC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    return rows.map((row) => ({
+      reservation_id: String(row.reservation_id),
+      attempt_id: String(row.attempt_id),
+      lab_run_id: String(row.lab_run_id),
+      environment_id: String(row.environment_id),
+      resource_kind: String(row.resource_kind) as ResourceReservationRecord["resource_kind"],
+      node_id: row.node_id === null || row.node_id === undefined ? null : String(row.node_id),
+      allocated_node_id:
+        row.allocated_node_id === null || row.allocated_node_id === undefined
+          ? null
+          : String(row.allocated_node_id),
+      gpu_uuid:
+        row.effective_gpu_uuid === null || row.effective_gpu_uuid === undefined
+          ? null
+          : String(row.effective_gpu_uuid),
+      gpu_model:
+        row.effective_gpu_model === null || row.effective_gpu_model === undefined
+          ? null
+          : String(row.effective_gpu_model),
+      holder_worker_id: String(row.holder_worker_id),
+      target_execution_id:
+        row.target_execution_id === null || row.target_execution_id === undefined
+          ? null
+          : String(row.target_execution_id),
+      requested_commit_sha:
+        row.effective_commit_sha === null || row.effective_commit_sha === undefined
+          ? null
+          : String(row.effective_commit_sha),
+    }));
+  }
+
+  hasActiveReconcileProvisionJob(attemptId: string, gpuUuid?: string | null): boolean {
+    const trimmedAttemptId = typeof attemptId === "string" ? attemptId.trim() : "";
+    if (trimmedAttemptId) {
+      const direct = this.db
+        .prepare(
+          `SELECT 1 FROM provision_jobs
+            WHERE lane = 'reconcile'
+              AND status IN ('queued', 'claimed')
+              AND attempt_id = ?
+            LIMIT 1`,
+        )
+        .get(trimmedAttemptId);
+      if (direct) return true;
+    }
+
+    const normalizedGpu =
+      typeof gpuUuid === "string" && gpuUuid.trim().length > 0 ? gpuUuid.trim().toLowerCase() : null;
+    if (!normalizedGpu && !trimmedAttemptId) {
+      return false;
+    }
+
+    const activeRows = this.db
+      .prepare(
+        `SELECT attempt_id, payload_json
+           FROM provision_jobs
+          WHERE lane = 'reconcile'
+            AND status IN ('queued', 'claimed')`,
+      )
+      .all() as Array<{ attempt_id: string | null; payload_json: string }>;
+
+    for (const row of activeRows) {
+      const payload = parsePlainJsonObject(row.payload_json);
+      if (
+        trimmedAttemptId &&
+        (row.attempt_id === trimmedAttemptId || payload.attempt_id === trimmedAttemptId)
+      ) {
+        return true;
+      }
+      if (
+        normalizedGpu &&
+        typeof payload.gpu_uuid === "string" &&
+        payload.gpu_uuid.trim().toLowerCase() === normalizedGpu
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  listRecentMasterRunOutcomes(limit = 5): Array<{
+    readonly lab_run_id: string;
+    readonly scenario_id: string;
+    readonly status: string;
+    readonly verdict: Verdict | null;
+    readonly updated_at: string;
+  }> {
+    const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT lab_run_id, scenario_id, status, verdict, updated_at
+           FROM lab_runs
+          WHERE status IN ('completed', 'reconciling')
+            AND verdict IS NOT NULL
+            AND (
+              target_checkout = 'master'
+              OR requested_ref IN ('master', 'refs/heads/master', 'origin/master')
+              OR requested_target_kind = 'latest_remote_master'
+            )
+          ORDER BY created_at DESC, rowid DESC
+          LIMIT ?`,
+      )
+      .all(safeLimit) as Array<Record<string, unknown>>;
+
+    return rows.map((row) => ({
+      lab_run_id: String(row.lab_run_id),
+      scenario_id: String(row.scenario_id),
+      status: String(row.status),
+      verdict: row.verdict === null || row.verdict === undefined ? null : (String(row.verdict) as Verdict),
+      updated_at: String(row.updated_at),
+    }));
+  }
+
+  listRecentGpuHardwareFaultAttempts(limit = 20): Array<{
+    readonly attempt_id: string;
+    readonly gpu_uuid: string;
+    readonly node_id: string | null;
+    readonly hardware_error: string;
+  }> {
+    const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT attempt_id, allocated_gpu_uuid, allocated_node_id
+           FROM run_attempts
+          WHERE allocated_gpu_uuid IS NOT NULL
+            AND status IN ('reconciling', 'failed')
+            AND verdict IN ('infra_error', 'timed_out', 'failed', 'incomplete')
+          ORDER BY updated_at DESC, rowid DESC
+          LIMIT ?`,
+      )
+      .all(safeLimit) as Array<{
+      attempt_id: string;
+      allocated_gpu_uuid: string;
+      allocated_node_id: string | null;
+    }>;
+
+    const out: Array<{
+      readonly attempt_id: string;
+      readonly gpu_uuid: string;
+      readonly node_id: string | null;
+      readonly hardware_error: string;
+    }> = [];
+    for (const row of rows) {
+      const fault = this.detectAttemptHardwareFaultInternal(row.attempt_id);
+      if (fault) {
+        out.push({
+          attempt_id: row.attempt_id,
+          gpu_uuid: row.allocated_gpu_uuid,
+          node_id: row.allocated_node_id,
+          hardware_error: fault,
+        });
+      }
+    }
+    return out.reverse();
   }
 }
 

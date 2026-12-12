@@ -84,6 +84,10 @@ import {
   type PortalRateLimitOptions,
 } from "./rate-limit.js";
 import {
+  buildGpuQuarantinedAlert,
+  WebhookAlertDispatcher,
+} from "./reconcile-supervisor.js";
+import {
   buildSecurityHeaders,
   isAllowedStreamOrigin,
   isFetchMetadataAllowed,
@@ -98,6 +102,8 @@ export interface PortalServerOptions {
   readonly provisionerUrl?: string | null;
   readonly provisionerToken?: string | null;
   readonly releaseSigningSecret?: string | null;
+  readonly alertWebhookUrl?: string | null;
+  readonly alertDispatchImpl?: (payload: unknown) => Promise<void>;
   readonly catalogFilePath?: string | null;
   readonly authMode?: PortalAuthMode;
   readonly publicOrigin?: string | null;
@@ -772,6 +778,15 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     options.provisionerToken?.trim() ||
     (authMode === "disabled" ? "testlab-local-provisioner-token-v1" : null);
   const releaseSigningSecret = options.releaseSigningSecret?.trim() || null;
+  const alertDispatcher = new WebhookAlertDispatcher({
+    webhookUrl: options.alertWebhookUrl ?? null,
+    dispatchImpl: options.alertDispatchImpl
+      ? async (payload) => {
+          await options.alertDispatchImpl!(payload);
+        }
+      : null,
+    fetchImpl: options.fetchImpl,
+  });
   const authStartLimiter = new TokenBucketRateLimiter({
     burst: options.rateLimits?.authStartBurst ?? 20,
     refillPerSec: options.rateLimits?.authStartRefillPerSec ?? 0.5,
@@ -1227,6 +1242,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             pathname === "/api/provisioner/remote-snapshot" ||
             pathname === "/api/provisioner/slots" ||
             pathname === "/api/provisioner/slots/sync" ||
+            /^\/api\/provisioner\/reconcile\/[^/]+\/confirm-clean$/.test(pathname) ||
             /^\/api\/provisioner\/jobs\/[^/]+\/(?:heartbeat|logs|complete)$/.test(pathname);
           const isWorkerMachineRoute = pathname.startsWith("/api/workers/");
           const isCiIngestRoute = method === "POST" && pathname === "/api/ingest/runs";
@@ -1766,6 +1782,81 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               error_detail: body.error_detail ?? body.error ?? null,
             });
             sendJson(res, 200, { ok: true, job: formatProvisionerJobResponse(updated) });
+            return;
+          }
+
+          const provReconcileConfirmMatch = pathname.match(
+            /^\/api\/provisioner\/reconcile\/([^/]+)\/confirm-clean$/,
+          );
+          if (method === "POST" && provReconcileConfirmMatch) {
+            authenticateProvisioner(req);
+            const attemptId = decodeURIComponent(provReconcileConfirmMatch[1]!);
+            const body = await readJsonBody<{
+              node_id?: string | null;
+              gpu_uuid?: string | null;
+              zero_active_compute_pids?: boolean;
+              active_compute_pids?: unknown;
+              hardware_error?: string | null;
+              target_execution_id?: string | null;
+              note?: string | null;
+            }>(req);
+
+            const activeComputePids = Array.isArray(body.active_compute_pids)
+              ? body.active_compute_pids
+                  .map((v) => Number(v))
+                  .filter((n) => Number.isInteger(n) && n > 0)
+              : undefined;
+            const zeroActiveComputePids =
+              body.zero_active_compute_pids === true &&
+              (activeComputePids === undefined || activeComputePids.length === 0);
+
+            const previouslyQuarantined = new Set(
+              store.listQuarantinedGpus().map((q) => q.gpu_uuid.toLowerCase()),
+            );
+
+            let outcome;
+            try {
+              outcome = store.confirmProvisionerReconcileClean(attemptId, {
+                node_id: body.node_id ?? null,
+                gpu_uuid: body.gpu_uuid ?? null,
+                zero_active_compute_pids: zeroActiveComputePids,
+                active_compute_pids: activeComputePids,
+                hardware_error: body.hardware_error ?? null,
+                target_execution_id: body.target_execution_id ?? null,
+                note: body.note ?? null,
+              });
+            } catch (confirmErr) {
+              for (const q of store.listQuarantinedGpus()) {
+                if (!previouslyQuarantined.has(q.gpu_uuid.toLowerCase()) && alertDispatcher.configured) {
+                  await alertDispatcher.dispatch(buildGpuQuarantinedAlert(q)).catch((alertErr) => {
+                    console.error(
+                      JSON.stringify({
+                        event: "fullmagvalid.alert_webhook.error",
+                        kind: "gpu_quarantined",
+                        message: alertErr instanceof Error ? alertErr.message : String(alertErr),
+                      }),
+                    );
+                  });
+                }
+              }
+              throw confirmErr;
+            }
+
+            if (outcome.newly_quarantined && outcome.quarantine_record && alertDispatcher.configured) {
+              await alertDispatcher
+                .dispatch(buildGpuQuarantinedAlert(outcome.quarantine_record))
+                .catch((alertErr) => {
+                  console.error(
+                    JSON.stringify({
+                      event: "fullmagvalid.alert_webhook.error",
+                      kind: "gpu_quarantined",
+                      message: alertErr instanceof Error ? alertErr.message : String(alertErr),
+                    }),
+                  );
+                });
+            }
+
+            sendJson(res, 200, { ok: true, ...outcome });
             return;
           }
 

@@ -50,6 +50,7 @@ export interface PortalRuntimeConfig {
   readonly provisionerUrl: string | null;
   readonly provisionerToken: string | null;
   readonly releaseSigningSecret: string | null;
+  readonly alertWebhookUrl: string | null;
   readonly workerCredentials: readonly WorkerCredentialBinding[];
   readonly publicOrigin: string | null;
   readonly authMode: PortalAuthMode;
@@ -193,6 +194,13 @@ export function loadPortalConfig(
   );
   assertNotPlaceholder("FULLMAGVALID_RELEASE_SIGNING_KEY", rawReleaseSigningSecret);
   const releaseSigningSecret = rawReleaseSigningSecret ?? null;
+  const rawAlertWebhookUrl = readEnv(
+    env,
+    "FULLMAGVALID_ALERT_WEBHOOK_URL",
+    "TESTLAB_ALERT_WEBHOOK_URL",
+  );
+  assertNotPlaceholder("FULLMAGVALID_ALERT_WEBHOOK_URL", rawAlertWebhookUrl);
+  const alertWebhookUrl = rawAlertWebhookUrl ?? null;
   const publicOrigin = normalizeOrigin(readEnv(env, "FULLMAGVALID_PUBLIC_ORIGIN"));
   const trustProxy =
     readEnv(env, "FULLMAGVALID_TRUST_PROXY") === "1" ||
@@ -328,6 +336,7 @@ export function loadPortalConfig(
     provisionerUrl,
     provisionerToken,
     releaseSigningSecret,
+    alertWebhookUrl,
     workerCredentials: loadWorkerCredentialsFromEnv(env),
     publicOrigin,
     authMode,
