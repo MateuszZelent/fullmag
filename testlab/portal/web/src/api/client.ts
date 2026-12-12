@@ -64,6 +64,12 @@ import type {
 } from "@testlab/contracts";
 import type { HistorySortKey, SortDirection } from "../model/v2Helpers";
 
+/** The version created by this request can precede the latest version on an idempotent retry. */
+export interface SavedScenario {
+  readonly scenario: ScenarioDetailRecord;
+  readonly version: ScenarioVersionRecord;
+}
+
 export interface RemoteSyncSummaryDto {
   readonly synced_at: string;
   readonly repo: string;
@@ -411,21 +417,20 @@ export const testlabApi = {
   async createScenarioDraft(
     input: ScenarioDraftInput,
     idempotencyKey?: string,
-  ): Promise<ScenarioDetailRecord> {
-    const res = await apiRequest<{ scenario: ScenarioDetailRecord }>("/api/scenarios", {
+  ): Promise<SavedScenario> {
+    return apiRequest<SavedScenario>("/api/scenarios", {
       method: "POST",
       headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
       body: JSON.stringify(input),
     });
-    return res.scenario;
   },
 
   async createScenarioVersion(
     scenarioId: string,
     input: Omit<ScenarioDraftInput, "scenario_id">,
     idempotencyKey?: string,
-  ): Promise<ScenarioDetailRecord> {
-    const res = await apiRequest<{ scenario: ScenarioDetailRecord }>(
+  ): Promise<SavedScenario> {
+    return apiRequest<SavedScenario>(
       `/api/scenarios/${encodeURIComponent(scenarioId)}/versions`,
       {
         method: "POST",
@@ -433,11 +438,12 @@ export const testlabApi = {
         body: JSON.stringify(input),
       },
     );
-    return res.scenario;
   },
 
   listRunPage(params: {
     limit: number;
+    scenarioId?: string;
+    versionId?: string;
     mode?: ScenarioMode;
     query?: string;
     cursor?: string | null;
@@ -446,6 +452,8 @@ export const testlabApi = {
     const search = new URLSearchParams({ limit: String(params.limit) });
     if (params?.mode) search.set("mode", params.mode);
     if (params.query) search.set("q", params.query);
+    if (params.scenarioId) search.set("scenario_id", params.scenarioId);
+    if (params.versionId) search.set("version_id", params.versionId);
     if (params.cursor) search.set("cursor", params.cursor);
     return apiRequest(`/api/runs?${search}`, { signal: params.signal });
   },

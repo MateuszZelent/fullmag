@@ -41,7 +41,7 @@ export function usePortalNavigation(options: {
 
   const navigate = useCallback((route: PortalRoute) => {
     const visit = () => latest.current.visit(route);
-    if (latest.current.canStay(route)) visit();
+    if (!latest.current.busy && latest.current.canStay(route)) visit();
     else guard(visit);
   }, [guard]);
 
@@ -65,7 +65,7 @@ export function usePortalNavigation(options: {
       const route = readRoute(location.search);
       const { visit, dirty, busy, canStay } = latest.current;
       if (!delta) return;
-      if (target !== approved && (busy || dirty) && !canStay(route)) {
+      if (target !== approved && (busy || (dirty && !canStay(route)))) {
         // Put both URL and history pointer back until the user decides.
         afterRestore = () => guard(() => {
           approved = target;

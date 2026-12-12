@@ -1127,9 +1127,10 @@ const MIGRATIONS: readonly Migration[] = [
     `,
   },
   {
-    id: "012_queue_and_history_indexes",
+    id: "013_queue_and_history_indexes",
     sql: `
-      CREATE INDEX IF NOT EXISTS idx_lab_runs_created_id ON lab_runs(created_at DESC, lab_run_id DESC);
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_cursor ON lab_runs(created_at DESC, lab_run_id DESC);
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_version_cursor ON lab_runs(scenario_id, version_id, created_at DESC, lab_run_id DESC);
       CREATE INDEX IF NOT EXISTS idx_evidence_attempt_passed ON attempt_evidence(attempt_id, passed);
     `,
   },

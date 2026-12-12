@@ -19,7 +19,6 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "re
 
 import type {
   DraftCriteriaEvalResponse,
-  LabRunRecord,
   Mx3TranslateResponse,
   NumericCloseAssertion,
   OracleReferenceResponse,
@@ -27,6 +26,7 @@ import type {
   ScenarioDraftInput,
   ScenarioVersionRecord,
 } from "@testlab/contracts";
+import { StudyRunPages, type StudyRuns } from "./StudyRunPages";
 import { createSubmissionKey } from "../model/draftFormModel";
 import { testlabApi } from "../api/client";
 import { FEM_AUTOMESH_PREVIEW_KEY, inferEditorLanguageFromFilename, resolveFileFocus } from "../editor/fileSelection";
@@ -87,7 +87,7 @@ Run(1e-9)
 export interface StudyDefinitionTabProps {
   readonly scenario: ScenarioDetailRecord;
   readonly version: ScenarioVersionRecord;
-  readonly recentRuns: readonly LabRunRecord[];
+  readonly studyRuns: StudyRuns;
   readonly liveDraft?: StudyLiveScriptDraft | null;
   readonly studyFocus?: StudyNodeFocus;
   readonly sectionMode?: StudyDefinitionSectionMode;
@@ -474,14 +474,14 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   }, [activeFile, editorLayout, comparePair.leftKey, comparePair.rightKey, filesState.versionId, filesState.files, version.version_id, retryRead]);
 
   useEffect(() => {
-    const scenarioRuns = props.recentRuns.filter((r) => r.scenario_id === scenario.scenario_id);
+    const scenarioRuns = props.studyRuns.runs;
     setDryRunLabRunId((prev) => {
       if (prev && scenarioRuns.some((r) => r.lab_run_id === prev)) {
         return prev;
       }
       return scenarioRuns[0]?.lab_run_id ?? "";
     });
-  }, [props.recentRuns, scenario.scenario_id]);
+  }, [props.studyRuns.runs]);
 
   useEffect(() => {
     setDryResult(null);
@@ -900,9 +900,9 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       setDirtyFiles({});
       setAssertionsDirty(false);
       props.onDirtyChange?.(false);
-      setStatusMessage(`Zapisano wersję ${res.latest_version_id}.`);
-      props.onVersionCreated(res, res.latest_version_id);
-      return res.latest_version_id;
+      setStatusMessage(`Zapisano wersję ${res.version.version_id}.`);
+      props.onVersionCreated(res.scenario, res.version.version_id);
+      return res.version.version_id;
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
       return null;
@@ -916,7 +916,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const hasAnyUnsaved = assertionsDirty || Object.values(dirtyFiles).some(Boolean);
   const changedVariants = supportsFemPreview && Object.entries(dirtyFiles)
     .some(([path, dirty]) => dirty && path.startsWith("variants/"));
-  const scenarioRuns = props.recentRuns.filter((r) => r.scenario_id === scenario.scenario_id);
+  const scenarioRuns = props.studyRuns.runs;
 
   const { onDirtyChange } = props;
   useEffect(() => {
@@ -1892,11 +1892,13 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               className="tl-select"
               style={{ width: "auto", minWidth: 200, height: 28, fontSize: 11.5 }}
               aria-label="Wybierz zapisane uruchomienie do symulacji kryteriów"
+              disabled={evaluatingDry || props.studyRuns.pending || !scenarioRuns.length}
               value={dryRunLabRunId}
               onChange={(e) => setDryRunLabRunId(e.target.value)}
             >
               {scenarioRuns.length === 0 ? (
-                <option value="">Brak zapisanych prób dla tego badania</option>
+                <option value="">{props.studyRuns.pending ? "Wczytywanie…" : props.studyRuns.error
+                  ? "Błąd odczytu prób" : "Brak prób tej wersji"}</option>
               ) : (
                 scenarioRuns.map((r) => (
                   <option key={r.lab_run_id} value={r.lab_run_id}>
@@ -1909,7 +1911,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               type="button"
               className="fm-button fm-button--secondary"
               style={{ fontSize: 11.5, paddingInline: 10 }}
-              disabled={!dryRunLabRunId || evaluatingDry || sourceCriteriaStale || savingVersion}
+              disabled={!dryRunLabRunId || !scenarioRuns.length || props.studyRuns.pending || evaluatingDry || sourceCriteriaStale || savingVersion}
               onClick={() => void handleEvaluateDryRun()}
               data-testid="definition-run-dry-eval-btn"
             >
@@ -1917,6 +1919,8 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               <span>{evaluatingDry ? "Sprawdzanie…" : "Oceń kryteria"}</span>
             </button>
           </div>
+
+          <StudyRunPages page={props.studyRuns} />
 
           {dryResult ? (
             <div className="tl-dryrun-results" role="status" data-testid="definition-dryrun-results">

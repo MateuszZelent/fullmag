@@ -35,7 +35,7 @@ export interface StudyWizardProps extends StudyChangeEvents {
   readonly revisionControls: React.ReactNode;
   readonly checkouts: readonly ProvisionerCheckoutInfo[];
   readonly onCancel: () => void;
-  readonly onCreated: (scenario: ScenarioDetailRecord, campaign: ComparisonCampaignRecord | null) => void;
+  readonly onCreated: (scenario: ScenarioDetailRecord, campaign: ComparisonCampaignRecord | null, versionId: string) => void;
 }
 
 const STARTER_CLEAN_MX3 = `// Wklej swój skrypt MuMax3 (.mx3) — przykład minimalnej relaksacji:
@@ -142,7 +142,7 @@ export function StudyWizard(props: StudyWizardProps) {
   });
   const changed = edited || planner.settings !== initialPlan;
   const submission = useStudySubmission(props, changed || template !== "clean", (saved, campaign) => {
-    if (saved) props.onCreated(saved, campaign);
+    if (saved) props.onCreated(saved.scenario, campaign, saved.version.version_id);
   });
   const busy = translating || submission.busy;
   const revision = buildTargetRevisionPayload(props.targetRevision, props.checkouts);
@@ -289,9 +289,9 @@ export function StudyWizard(props: StudyWizardProps) {
       const saved = await testlabApi.createScenarioDraft(input, key(input));
       const count = formatPolishCount(plan.runnable_simulations, ["symulacja", "symulacje", "symulacji"]);
       return {
-        saved, scenarioId: saved.scenario_id,
+        saved, scenarioId: saved.scenario.scenario_id,
         campaign: launch ? {
-          ...campaignSettings(planner.request, revision), version_id: saved.latest_version_id, title: `${saved.title} (${count})`,
+          ...campaignSettings(planner.request, revision), version_id: saved.version.version_id, title: `${saved.version.manifest.title} (${count})`,
         } : undefined,
       };
     });

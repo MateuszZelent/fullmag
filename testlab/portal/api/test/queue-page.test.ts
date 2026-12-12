@@ -62,7 +62,12 @@ test("the queue pages by stable time and id, searches the full history and keeps
     "EXPLAIN QUERY PLAN SELECT * FROM lab_runs WHERE (created_at, lab_run_id) < (?, ?) " +
     "ORDER BY created_at DESC, lab_run_id DESC LIMIT 51",
   ).all("2025-01-01T10:00:00.000Z", ids[2]!);
-  assert.match(JSON.stringify(plan), /idx_lab_runs_created_id/);
+  assert.match(JSON.stringify(plan), /idx_lab_runs_cursor/);
+  const studyPlan = store["db"].prepare(
+    "EXPLAIN QUERY PLAN SELECT * FROM lab_runs WHERE scenario_id = ? AND version_id = ? " +
+    "ORDER BY created_at DESC, lab_run_id DESC LIMIT 51",
+  ).all(id, id + "@v1");
+  assert.match(JSON.stringify(studyPlan), /idx_lab_runs_version_cursor/);
 
   const historyUrl = endpoint.replace("/runs", "/scenarios/" + id + "/history");
   for (const invalid of ["sort=other", "direction=sideways", "limit=2.2", "offset=-1", "offset=nan"]) {
@@ -73,6 +78,26 @@ test("the queue pages by stable time and id, searches the full history and keeps
   assert.equal(history.total, 6);
   assert.equal(history.items.length, 1);
   assert.ok(!ids.includes(history.items[0]!.lab_run_id));
+
+  // Older attempts of one version must still be discoverable after other studies fill the queue.
+  const scopedUrl = endpoint + "?limit=2&scenario_id=" + id + "&version_id=" + encodeURIComponent(id + "@v1");
+  const nextVersion = store.createScenarioVersion(id, {
+    title: "Test 2", goal: "Inspect the next version",
+    mode: "ui", ui_scope: "interface_only", target: "app-ui", profile: "desktop-chromium",
+    steps: [{ step_id: "show", action: "Show queue" }],
+    assertions: [{ assertion_id: "shown", step_id: "show", kind: "ui.visible",
+      locator: { test_id: "queue-view" }, expected: true }],
+  });
+  const unrelated = store.enqueueRun({
+    scenario_id: id, version_id: nextVersion.version.version_id, environment_id: "env-app-ui", force_rerun: true,
+  }).run;
+  const scoped = await (await fetch(scopedUrl)).json();
+  assert.equal(scoped.runs.length, 2);
+  assert.ok(scoped.next_cursor);
+  assert.equal(scoped.runs[1].lab_run_id, ids[0]);
+  assert.ok(scoped.runs.every((run: {version_id: string}) => run.version_id === id + "@v1"));
+  assert.equal((await page("?limit=2&scenario_id=" + id.slice(1))).runs.length, 0);
+  assert.equal((await page("?limit=2&version_id=" + encodeURIComponent(id + "@v2"))).runs[0]?.lab_run_id, unrelated.lab_run_id);
 
   async function firstStreamChunk(query: string) {
     const controller = new AbortController();

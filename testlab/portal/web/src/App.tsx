@@ -34,7 +34,7 @@ import {
   setApiUnauthorizedHandler,
   testlabApi,
 } from "./api/client";
-import { useRunQueue } from "./hooks/useRunQueue";
+import { useRunQueue, useStudyRuns } from "./hooks/useRunQueue";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { PortalNotice, usePortalNotice } from "./components/PortalNotice";
 import { AppHeader } from "./components/AppHeader";
@@ -249,13 +249,18 @@ export function App() {
     authStatus && authStatus.auth_mode === "github_oauth" && !authStatus.authenticated,
   );
   const isAuthReady = !authLoading && !authInitFailed && Boolean(authStatus) && !isAuthLocked;
-  const needsRuns = centerTab === "queue" || studioOpen || (layout.bottomExpanded && bottomTab === "queue");
+  const needsRuns = centerTab === "queue" || (layout.bottomExpanded && bottomTab === "queue");
   const queue = useRunQueue(isAuthReady && needsRuns, centerTab === "queue", runSearch, selectedRunId);
   const { recent: runs, selected: selectedRun, onRunUpdated: patchRun, refresh: refreshRuns } = queue;
+  const studyRuns = useStudyRuns(
+    isAuthReady && studioOpen ? selectedScenario?.scenario_id ?? null : null, selectedVersionId,
+  );
+  const { refresh: refreshStudyRuns, onRunUpdated: patchStudyRun } = studyRuns;
   const [cancelRequest, setCancelRequest] = useState<string | null>(null);
   const [selectedRunVersion, setSelectedRunVersion] = useState<ScenarioVersionRecord | null>(null);
 
   // Draft form state
+  const [draftSession, setDraftSession] = useState(0);
   const [draftState, setDraftState] = useState<DraftFormState>(() =>
     createNeutralDraftState("solver_headless"),
   );
@@ -436,6 +441,7 @@ export function App() {
       setSelectedCampaignId(null);
     }
     if (route.view === "draft" || route.view === "wizard") {
+      setDraftSession(n => n + 1);
       const mode = route.view === "draft" ? "ui" : "solver_headless";
       selectLeftSection(mode);
       setDraftState(createNeutralDraftState(mode, route.view === "draft" ? route.scope : undefined));
@@ -476,7 +482,7 @@ export function App() {
   };
 
   const handleSelectStudyFocus = useCallback((focus: StudyNodeFocus) => {
-    if (!selectedScenario || !selectedVersionId) return;
+    if (writing || !selectedScenario || !selectedVersionId) return;
     const tab = focus.kind === "yaml" ? "yaml" : mapStudyFocusToSubTab(focus, isPhysicalSolverStudy(selectedScenario));
     closeSheet();
     setStudyFocus(focus);
@@ -490,7 +496,7 @@ export function App() {
     const replace = tab === scenarioCardSubTab && focus.kind === studyFocus.kind;
     write({ view: "scenario", scenario: selectedScenario.scenario_id, version: selectedVersionId, tab,
       focus, campaign: preferredCampaignId ?? selectedCampaignId }, replace);
-  }, [selectedScenario, selectedVersionId, selectedCampaignId, scenarioCardSubTab, studyFocus.kind, studyCampaigns, write, closeSheet, preferredCampaignId]);
+  }, [selectedScenario, selectedVersionId, selectedCampaignId, scenarioCardSubTab, studyFocus.kind, studyCampaigns, write, closeSheet, preferredCampaignId, writing]);
 
   const handleSelectScenarioSubTab = useCallback((tab: ScenarioCardSubTab) => {
     if (!selectedScenario || !selectedVersionObj) return;
@@ -556,6 +562,7 @@ export function App() {
     const sequence = ++portalSequence.current;
     if (!initial) {
       refreshRuns();
+      refreshStudyRuns();
       setManagementRevision(n => n + 1);
     }
     try {
@@ -621,7 +628,7 @@ export function App() {
       if (sequence !== portalSequence.current) return;
       setPortalError("Nie udało się odświeżyć danych Hubu. " + (error instanceof Error ? error.message : ""));
     }
-  }, [refreshRuns]);
+  }, [refreshRuns, refreshStudyRuns]);
 
   // Management history is only needed when the corresponding view is open.
   useEffect(() => {
@@ -737,6 +744,7 @@ export function App() {
         const updatedRun = (msg.payload as { run?: LabRunRecord }).run;
         if (!updatedRun) return;
         patchRun(updatedRun);
+        patchStudyRun(updatedRun);
         if (statusTimer === undefined) {
           statusTimer = window.setTimeout(() => {
             statusTimer = undefined;
@@ -869,7 +877,7 @@ export function App() {
       }
       es.close();
     };
-  }, [authStatus?.auth_mode, isAuthReady, markSessionExpired, patchRun, refreshPortal]);
+  }, [authStatus?.auth_mode, isAuthReady, markSessionExpired, patchRun, patchStudyRun, refreshPortal]);
 
   // One revision-scoped list feeds the tree, DAG and both results views.
   useEffect(() => {
@@ -883,6 +891,8 @@ export function App() {
       .then((list) => {
         if (cancelled) return;
         setStudyCampaigns(list);
+        // Keep the inspected campaign stable when a live refresh discovers a newer one.
+        setSelectedCampaignId(current => current ?? list[0]?.campaign_id ?? null);
         setCampaignLoad({ ...scope, error: null });
       })
       .catch((err) => {
@@ -972,14 +982,14 @@ export function App() {
 
     setSavingDraft(true);
     try {
-      const saved = editingScenarioId
+      const { scenario: saved, version } = editingScenarioId
         ? await testlabApi.createScenarioVersion(editingScenarioId, payload, idemKey)
         : await testlabApi.createScenarioDraft(payload, idemKey);
 
       draftIdemKeyRef.current = null;
       setScenarios((prev) => upsertScenarioRecord(prev, saved));
-      showStudy(saved, { view: "scenario", scenario: saved.scenario_id, version: saved.latest_version_id }, true);
-      notify(`Zapisano wersję ${saved.latest_version_id}.`);
+      showStudy(saved, { view: "scenario", scenario: saved.scenario_id, version: version.version_id }, true);
+      notify(`Zapisano wersję ${version.version_id}.`);
       await refreshPortal();
     } catch (error) {
       if (error instanceof ApiClientError) {
@@ -1597,7 +1607,6 @@ export function App() {
     );
   }
 
-  const scenarioRuns = selectedScenario ? runs.filter(run => run.scenario_id === selectedScenario.scenario_id) : [];
   const globalNavigation = (
     <Navigation activeSection={leftSection} collapsed={!compact && (isStudyStudioMode || !layout.leftOpen)}
       pendingQueueCount={status?.counts.queue_pending} impactedCount={freshnessSummary.needs_rerun}
@@ -1615,7 +1624,7 @@ export function App() {
           liveDraft={studyLiveDraft}
           campaigns={studyCampaigns}
           activeCampaignId={selectedCampaignId}
-          recentRuns={scenarioRuns}
+          studyRuns={studyRuns}
           allScenarios={scenarios}
           oracleStatus={studyOracleStatus}
           onSelectFocus={handleSelectStudyFocus}
@@ -1667,6 +1676,7 @@ export function App() {
   const content = (
     centerTab === "wizard" ? (
       <StudyWizard
+        key={draftSession}
         revisionControls={
           <TargetRevisionBar value={targetRevision} onChange={setTargetRevision}
             remoteStatus={remoteStatus} syncingRemote={syncingRemote} onSyncRemote={() => void handleSyncRemote()}
@@ -1677,18 +1687,18 @@ export function App() {
         onCancel={cancelDraft}
         onDirtyChange={setPlanDirty}
         onBusyChange={setPlanBusy}
-        onCreated={(saved, campaign) => {
+        onCreated={(saved, campaign, versionId) => {
           setScenarios(prev => upsertScenarioRecord(prev, saved));
           setStudyCampaigns(campaign ? [campaign] : []);
           showStudy(saved, {
-            view: "scenario", scenario: saved.scenario_id, version: saved.latest_version_id,
+            view: "scenario", scenario: saved.scenario_id, version: versionId,
             campaign: campaign?.campaign_id, tab: campaign ? "dag" : "definition",
           }, true);
           setCampaignRefreshNonce(n => n + 1);
           notify(
             campaign
               ? `Utworzono badanie '${saved.scenario_id}' i zakolejkowano kampanię ${campaign.campaign_id} (${formatPolishCount(campaign.execution_summary.total, ["zadanie", "zadania", "zadań"])}).`
-              : `Zapisano badanie '${saved.scenario_id}' (${saved.latest_version_id}).`,
+              : `Zapisano badanie '${saved.scenario_id}' (${versionId}).`,
           );
           void refreshPortal();
         }}
@@ -1709,6 +1719,7 @@ export function App() {
       />
     ) : centerTab === "draft" ? (
       <ScenarioDraftForm
+        key={draftSession}
         state={draftState}
         editingScenarioId={editingScenarioId}
         environments={environments}
@@ -1855,10 +1866,12 @@ export function App() {
         queueing={queueingRun}
         historyRefreshNonce={historyRefreshNonce}
         campaignRefreshNonce={campaignRefreshNonce}
-        recentRuns={scenarioRuns}
+        studyRuns={studyRuns}
         selectedCampaignId={selectedCampaignId}
         onSelectCampaignId={handleSelectCampaign}
         onCampaignCreated={(campaign) => {
+          setStudyFocus({ kind: "dag", nodeId: null });
+          setScenarioCardSubTab("dag");
           setCampaignRefreshNonce((n) => n + 1);
           setStudyCampaigns((prev) => [
             campaign,
@@ -1968,7 +1981,8 @@ export function App() {
             }} />
           )}
           {notice && <PortalNotice notice={notice} onDismiss={() => notify(null)} />}
-          <div className="tl-center-scroll" ref={centerScrollRef} inert={detailPending || queueingRun}>
+          <div className="tl-center-scroll" ref={centerScrollRef} aria-busy={detailPending || writing}
+            inert={detailPending || queueingRun || definitionBusy || planBusy}>
             <div className="tl-workspace-center" data-view={isStudyStudioMode ? "studio" : centerTab}>
               <ViewBoundary key={centerTab + (isStudyStudioMode ? selectedScenario?.scenario_id : "")}>
                 <Suspense fallback={<LoadingView />}>{content}</Suspense>

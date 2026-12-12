@@ -1377,8 +1377,12 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const body = await readJsonBody<ScenarioDraftInput>(req);
             const idemKey = readHeaderString(req, "idempotency-key");
             const scenario = store.createScenarioDraft(body, idemKey);
-            const card_url = `/?scenario=${encodeURIComponent(scenario.scenario_id)}&version=${encodeURIComponent(scenario.latest_version_id)}`;
-            sendJson(res, 201, { scenario, card_url });
+            // A replay of this request still created v1 even when other authors
+            // have since added versions to the same scenario.
+            const version = scenario.versions.find(item => item.version_number === 1);
+            if (!version) throw new Error("Brak pierwszej wersji utworzonego scenariusza.");
+            const card_url = `/?scenario=${encodeURIComponent(scenario.scenario_id)}&version=${encodeURIComponent(version.version_id)}`;
+            sendJson(res, 201, { scenario, version, card_url });
             return;
           }
 
@@ -2151,6 +2155,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           if (method === "GET" && pathname === "/api/runs") {
             const { limit, query, before } = runPageParameters(url.searchParams);
             const runs = store.listRuns({
+              scenarioId: url.searchParams.get("scenario_id"),
+              versionId: url.searchParams.get("version_id"),
               mode: url.searchParams.get("mode"),
               status: url.searchParams.get("status"),
               limit: limit && limit + 1,

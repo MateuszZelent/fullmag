@@ -84,7 +84,7 @@ function VersionCampaign(props: StudyVariantsCampaignTabProps) {
   const dirty = planner.settings !== accepted.settings || title !== accepted.title;
   const submission = useStudySubmission(props, dirty, (saved, campaign) => {
     setAccepted({ settings: planner.settings, title });
-    if (saved) props.onVersionCreated(saved, saved.latest_version_id);
+    if (saved) props.onVersionCreated(saved.scenario, saved.version.version_id);
     if (campaign) props.onCampaignLaunched(campaign);
   });
 
@@ -134,7 +134,7 @@ function VersionCampaign(props: StudyVariantsCampaignTabProps) {
         saved, scenarioId: scenario.scenario_id,
         campaign: launch ? {
           ...campaignSettings(planner.request, revision),
-          version_id: saved?.latest_version_id ?? versionId,
+          version_id: saved?.version.version_id ?? versionId,
           title: title.trim() || `Seria · ${count} (${targetLabel(revision)})`,
         } : undefined,
       };

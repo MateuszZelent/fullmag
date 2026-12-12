@@ -3741,6 +3741,8 @@ export class TestLabStore {
   }
 
   listRuns(filter: {
+    scenarioId?: string | null;
+    versionId?: string | null;
     mode?: string | null;
     status?: string | null;
     limit?: number | null;
@@ -3760,6 +3762,14 @@ export class TestLabStore {
     if (filter.status) {
       clauses.push("status = ?");
       params.push(filter.status);
+    }
+    if (filter.scenarioId != null) {
+      clauses.push("scenario_id = ?");
+      params.push(filter.scenarioId);
+    }
+    if (filter.versionId != null) {
+      clauses.push("version_id = ?");
+      params.push(filter.versionId);
     }
     if (filter.query) {
       const columns = ["lab_run_id", "scenario_id", "version_id", "environment_id", "target_commit", "executed_commit_sha"];

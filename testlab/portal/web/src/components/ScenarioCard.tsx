@@ -27,7 +27,6 @@ import type {
   CampaignDagNodeRecord,
   ComparisonCampaignRecord,
   EnvironmentRecord,
-  LabRunRecord,
   ProvisionerCheckoutInfo,
   RunnerNodeRecord,
   ScenarioAssertion,
@@ -53,6 +52,7 @@ import {
 } from "../model/v2Helpers";
 import { isPhysicalSolverStudy } from "../model/v3Helpers";
 import { ConfirmDialog } from "./ConfirmDialog";
+import type { StudyRuns } from "./StudyRunPages";
 import { FreshnessBadge } from "./FreshnessBadge";
 import { TargetRevisionBar } from "./TargetRevisionBar";
 
@@ -110,7 +110,7 @@ export interface ScenarioCardProps {
   readonly queueing: boolean;
   readonly historyRefreshNonce?: number;
   readonly campaignRefreshNonce?: number;
-  readonly recentRuns?: readonly LabRunRecord[];
+  readonly studyRuns: StudyRuns;
   readonly selectedCampaignId?: string | null;
   readonly onSelectCampaignId?: (campaignId: string | null) => void;
   readonly onCampaignCreated?: (campaign: ComparisonCampaignRecord) => void;
@@ -523,7 +523,6 @@ export function ScenarioCard(props: ScenarioCardProps) {
                 onCampaignLaunched={(campaign) => {
                   props.onSelectCampaignId?.(campaign.campaign_id);
                   props.onCampaignCreated?.(campaign);
-                  handleSelectFocus({ kind: "dag", nodeId: null });
                 }}
                 onVersionCreated={(updated, newVersionId) => {
                   handleDraftChange(null);
@@ -548,7 +547,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
                 }
                 scenario={scenario}
                 version={version}
-                recentRuns={props.recentRuns ?? []}
+                studyRuns={props.studyRuns}
                 liveDraft={liveScriptDraft}
                 studyFocus={activeFocus}
                 sectionMode={definitionSectionMode}

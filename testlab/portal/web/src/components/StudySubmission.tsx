@@ -1,8 +1,8 @@
 import { AlertTriangle, ArrowRight, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import type { ComparisonCampaignRecord, CreateCampaignInput, ScenarioDetailRecord } from "@testlab/contracts";
+import type { ComparisonCampaignRecord, CreateCampaignInput } from "@testlab/contracts";
 
-import { testlabApi } from "../api/client";
+import { testlabApi, type SavedScenario } from "../api/client";
 import { createSubmissionKey } from "../model/draftFormModel";
 
 export interface StudyChangeEvents {
@@ -12,11 +12,11 @@ export interface StudyChangeEvents {
 
 interface PreparedSubmission {
   readonly scenarioId: string;
-  readonly saved: ScenarioDetailRecord | null;
+  readonly saved: SavedScenario | null;
   readonly campaign?: CreateCampaignInput;
 }
 
-type Completion = (saved: ScenarioDetailRecord | null, campaign: ComparisonCampaignRecord | null) => void;
+type Completion = (saved: SavedScenario | null, campaign: ComparisonCampaignRecord | null) => void;
 
 export function useStudySubmission(events: StudyChangeEvents, dirty: boolean, onComplete: Completion) {
   const [action, setAction] = useState<"save" | "launch" | null>(null);
@@ -33,7 +33,7 @@ export function useStudySubmission(events: StudyChangeEvents, dirty: boolean, on
     if (error) message.current?.focus();
   }, [error]);
 
-  function finish(saved: ScenarioDetailRecord | null, campaign: ComparisonCampaignRecord | null) {
+  function finish(saved: SavedScenario | null, campaign: ComparisonCampaignRecord | null) {
     setPartial(null);
     resetCampaignKey(createSubmissionKey);
     onDirtyChange?.(false);
@@ -74,7 +74,7 @@ export function useStudySubmission(events: StudyChangeEvents, dirty: boolean, on
   const feedback = error && <div ref={message} className="tl-alert tl-alert--danger" tabIndex={-1} role="alert">{error}</div>;
   const recovery = partial?.saved && (
     <section className="tl-surface-card tl-plan-section" aria-label="Zapisano badanie" aria-busy={Boolean(action)}>
-      <h3 className="tl-plan-title"><AlertTriangle size={16} aria-hidden="true" /> Zapisano wersję {partial.saved.latest_version_id}</h3>
+      <h3 className="tl-plan-title"><AlertTriangle size={16} aria-hidden="true" /> Zapisano wersję {partial.saved.version.version_id}</h3>
       <p className="tl-plan-help">Hub nie potwierdził uruchomienia kampanii „{partial.campaign?.title}”.
         Możesz ponowić start dla tej samej wersji i tych samych ustawień.</p>
       {feedback}
