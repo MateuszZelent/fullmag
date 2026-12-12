@@ -16106,6 +16106,8 @@ mod tests {
 
     #[test]
     fn cli_binds_hbm_floquet_to_only_an_earlier_auto_oscillator_source() {
+        use super::auto_oscillator_floquet_source_index;
+
         fn source_stage(id: &str, regime: &str) -> crate::types::ResolvedScriptStage {
             let mut ir = fullmag_ir::ProblemIR::bootstrap_example();
             ir.problem_meta
@@ -16165,6 +16167,16 @@ mod tests {
 
         let auto = source_stage("orbit-2c", "auto_oscillator");
         let consumer = floquet_stage(&auto);
+        assert_eq!(
+            auto_oscillator_floquet_source_index(&[consumer.clone(), auto.clone()], 0).unwrap(),
+            None,
+            "a later orbit cannot supply the current stage"
+        );
+        let duplicate = [auto.clone(), auto.clone(), consumer.clone()];
+        assert!(auto_oscillator_floquet_source_index(&duplicate, 2)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicated source stage ID"));
         assert_eq!(
             auto_oscillator_floquet_source_index(&[auto, consumer], 1).unwrap(),
             Some(0)
