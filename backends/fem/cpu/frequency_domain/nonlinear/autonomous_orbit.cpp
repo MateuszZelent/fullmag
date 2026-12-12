@@ -1687,6 +1687,21 @@ bool materialize_and_certify(
     ScaledEuclideanNorm velocity_norm;
     ScaledEuclideanNorm rhs_norm;
     ScaledEuclideanNorm roundoff_norm;
+    // The RMS speed of the whole cycle regularizes a momentarily stationary
+    // spin. It is independent of the torque being tested. Do not let a small
+    // action weight hide a local violation on a moving spin.
+    for (std::size_t spin = 0u; spin < spins; ++spin) {
+        const double weight = std::sqrt(
+            workspace.normalized_weights[spin] / static_cast<double>(phases));
+        for (std::size_t phase = 0u; phase < phases; ++phase) {
+            const auto offset = 3u * (phase * spins + spin);
+            for (std::size_t c = 0u; c < 3u; ++c) {
+                velocity_norm.add(weight * (omega * mtauv[offset + c]));
+            }
+        }
+    }
+    const double velocity_value = velocity_norm.value();
+    double maximum_local_llgs = 0.0;
     double maximum_tangency = 0.0;
     long double gilbert_power = 0.0L;
     long double current_power = 0.0L;
@@ -1712,6 +1727,9 @@ bool materialize_and_certify(
             double damping_rhs[3]{};
             double rhs[3]{};
             double defect[3]{};
+            double local_error[3]{};
+            const double weight = std::sqrt(
+                workspace.normalized_weights[spin] / static_cast<double>(phases));
             for (std::size_t c = 0u; c < 3u; ++c) {
                 velocity[c] = omega * mtau[c];
                 precession[c] = -workspace.problem.gamma0_m_per_a_s *
@@ -1720,22 +1738,31 @@ bool materialize_and_certify(
                     damping * double_cross[c];
                 rhs[c] = precession[c] + damping_rhs[c] + tau[c];
                 defect[c] = velocity[c] - rhs[c];
-                const double local_error = 64.0 * eps *
+                local_error[c] = 64.0 * eps *
                     (std::abs(velocity[c]) + std::abs(precession[c]) +
                      std::abs(damping_rhs[c]) + std::abs(tau[c]));
                 if (!std::isfinite(velocity[c]) || !std::isfinite(rhs[c]) ||
-                    !std::isfinite(defect[c]) || !std::isfinite(local_error)) {
+                    !std::isfinite(defect[c]) || !std::isfinite(local_error[c])) {
                     workspace.failure = EvaluationFailure::nonfinite;
                     write_message(error, error_capacity,
                         "full-vector autonomous LLGS or its roundoff bound is non-finite");
                     return false;
                 }
-                const double weight = std::sqrt(
-                    workspace.normalized_weights[spin] / static_cast<double>(phases));
                 defect_norm.add(weight * defect[c]);
-                velocity_norm.add(weight * velocity[c]);
                 rhs_norm.add(weight * rhs[c]);
-                roundoff_norm.add(weight * local_error);
+                roundoff_norm.add(weight * local_error[c]);
+            }
+            const double local_defect = norm3(defect);
+            const double local_scale = std::max({velocity_value, norm3(velocity), norm3(rhs)});
+            if (!std::isfinite(local_scale) || !std::isfinite(local_defect)) {
+                workspace.failure = EvaluationFailure::nonfinite;
+                write_message(error, error_capacity,
+                    "autonomous local full-vector LLGS norm is non-finite");
+                return false;
+            }
+            if (local_defect > norm3(local_error)) {
+                // A zero scale implies both vectors (hence the defect) vanish.
+                maximum_local_llgs = std::max(maximum_local_llgs, local_defect / local_scale);
             }
 
             // Scale tau before the dot product so radial components remain
@@ -1778,7 +1805,6 @@ bool materialize_and_certify(
     }
 
     const double defect_value = defect_norm.value();
-    const double velocity_value = velocity_norm.value();
     const double rhs_value = rhs_norm.value();
     const double arithmetic_bound = roundoff_norm.value();
     const double llgs_denominator = std::max(velocity_value, rhs_value);
@@ -1790,6 +1816,7 @@ bool materialize_and_certify(
     } else {
         relative_llgs = defect_value / llgs_denominator;
     }
+    relative_llgs = std::max(relative_llgs, maximum_local_llgs);
     const double pg = static_cast<double>(gilbert_power);
     const double pj = static_cast<double>(current_power);
     const long double power_scale = std::max(std::abs(gilbert_power), std::abs(current_power));
@@ -2180,6 +2207,14 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
                 "2C anchor currents must be distinct, nonzero, finite, and have the same sign");
             return result;
         }
+        const double current_scale = std::max(
+            std::abs(first_current_density_a_per_m2),
+            std::abs(second_current_density_a_per_m2));
+        if (first_current_density_a_per_m2 / current_scale == 0.0 ||
+            second_current_density_a_per_m2 / current_scale == 0.0) {
+            set_branch_message(result, "2C anchor current vanishes in the common PALC scale");
+            return result;
+        }
         if (!std::isfinite(first_frequency_seed_rad_s) || first_frequency_seed_rad_s <= 0.0 ||
             !std::isfinite(second_frequency_seed_rad_s) || second_frequency_seed_rad_s <= 0.0) {
             set_branch_message(result,
@@ -2283,12 +2318,11 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
         const double omega_scale = std::max(
             std::abs(first.angular_frequency_rad_s),
             std::abs(second.angular_frequency_rad_s));
-        const double current_scale = std::max(
-            std::abs(first_current_density_a_per_m2),
-            std::abs(second_current_density_a_per_m2));
         if (!std::isfinite(omega_scale) || omega_scale <= 0.0 ||
-            !std::isfinite(current_scale) || current_scale <= 0.0) {
-            set_branch_message(result, "2C anchor scales are not positive and finite");
+            first.angular_frequency_rad_s / omega_scale == 0.0 ||
+            second.angular_frequency_rad_s / omega_scale == 0.0) {
+            result.last_solver_status = AutonomousOrbitStatus::invalid_input;
+            set_branch_message(result, "2C anchor frequencies require a representable common PALC scale");
             return result;
         }
 

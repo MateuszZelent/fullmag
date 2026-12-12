@@ -47,6 +47,8 @@ struct MacrospinModel {
     double reference_current = 1.0e10;
     double azimuthal_field_a_per_m = 0.0;
     double radial_corruption = 0.0;
+    double azimuthal_alias = 0.0;
+    double polar_alias = 0.0;
     std::size_t corrupted_spin = std::numeric_limits<std::size_t>::max();
     bool fail_field = false;
     bool exchange_pair = false;
@@ -263,6 +265,20 @@ bool evaluate_torque(
                     *model, current_density_a_per_m2, m, tau);
             } else {
                 tau[0] = tau[1] = tau[2] = 0.0;
+            }
+            // Static, current-linear and tangent. Both terms vanish on the
+            // projection grid of the exact cone. Only the polar term does
+            // work against a conservative axial field between those nodes.
+            if (spin == model->corrupted_spin &&
+                (model->azimuthal_alias != 0.0 || model->polar_alias != 0.0)) {
+                const double angle = static_cast<double>(kPhases) * std::atan2(m[1], m[0]);
+                const double rate = model->target_omega *
+                    (current_density_a_per_m2 / model->reference_current);
+                const double az = rate * model->azimuthal_alias * std::sin(angle);
+                const double polar = rate * model->polar_alias * (1.0 - std::cos(angle));
+                tau[0] += -az * m[1] + polar * m[2] * m[0];
+                tau[1] += az * m[0] + polar * m[2] * m[1];
+                tau[2] -= polar * (m[0] * m[0] + m[1] * m[1]);
             }
             if (spin == model->corrupted_spin && model->radial_corruption != 0.0) {
                 const double magnitude = std::hypot(tau[0], tau[1], tau[2]);
@@ -736,6 +752,15 @@ bool test_cpp_fold_and_rotated_seed_orientation()
     policy.min_arc_step = 0.002;
     policy.max_arc_step = 0.07;
     policy.max_steps = 12u;
+    const auto unscaled = continue_autonomous_current_branch(
+        problem, first_seed.data(), std::numeric_limits<double>::min(), omega0,
+        second_seed.data(), std::numeric_limits<double>::max(), omega1, policy, callbacks);
+    if (!check(unscaled.status == AutonomousOrbitBranchStatus::invalid_input &&
+                   !unscaled.has_certified_point && capture.branch.current.empty() &&
+                   model.field_batches == 0u,
+               "unrepresentable current ratio was not rejected before solving the anchors")) {
+        return false;
+    }
     const AutonomousOrbitBranchResult branch =
         continue_autonomous_current_branch(
             problem, first_seed.data(), current0, omega0,
@@ -836,6 +861,47 @@ bool test_low_weight_radial_torque_rejection()
                  "radial torque on a low-weight active spin was not rejected") &&
         check(orbit.maximum_relative_tangency_tau > 1.0e-3,
               "pointwise tangency maximum was diluted by the global action weights");
+}
+
+bool test_local_off_grid_llgs_and_conservative_power()
+{
+    const double reference[6] = {0., 0., 1., 0., 0., 1.};
+    const double alpha[2] = {0.02, 0.02};
+    const double action[2] = {1.e-54, 1.e-30};
+    constexpr double mz = 0.7;
+    const auto seed = cone_seed(kPhases, 2u, mz);
+    MacrospinModel model{};
+    model.cpp_epsilon_prime = 0.0;
+    model.reference_current = cpp_current_for_cone(model, mz, alpha[0]);
+    model.target_omega = cpp_frequency_for_current(
+        model, mz, model.reference_current, alpha[0]);
+    auto problem = make_problem(seed, 2u, 1u, reference, action, alpha, &model);
+    problem.power_balance_rtol = 1.e-10;
+    char error[512]{};
+    const auto solve = [&](AutonomousOrbitResult &out) {
+        return solve_autonomous_orbit_at_current(
+            problem, seed.data(), model.reference_current, model.target_omega,
+            &out, error, sizeof(error));
+    };
+    AutonomousOrbitResult local{};
+    model.corrupted_spin = 0u;
+    model.azimuthal_alias = 0.1;
+    if (!check(solve(local) == AutonomousOrbitStatus::residual_rejected &&
+                   local.relative_llgs_residual > 0.09 &&
+                   local.maximum_relative_tangency_tau <= 1.e-10 &&
+                   local.relative_power_imbalance <= problem.power_balance_rtol,
+               "a tiny magnetic volume hid a 10% local velocity defect")) {
+        return false;
+    }
+    AutonomousOrbitResult power{};
+    model.corrupted_spin = 1u;
+    model.azimuthal_alias = 0.0;
+    model.polar_alias = 1.e-9;
+    return check(solve(power) == AutonomousOrbitStatus::residual_rejected &&
+                     power.relative_llgs_residual <= problem.llg_residual_rtol &&
+                     power.maximum_relative_tangency_tau <= 1.e-10 &&
+                     power.relative_power_imbalance > 1.e-8,
+                 "the independent power gate missed an unbalanced conservative field");
 }
 
 bool test_bad_power_and_nonfundamental_period_rejection()
@@ -1020,6 +1086,7 @@ int main()
     ok = test_phase_local_jacobian() && ok;
     ok = test_cpp_fold_and_rotated_seed_orientation() && ok;
     ok = test_low_weight_radial_torque_rejection() && ok;
+    ok = test_local_off_grid_llgs_and_conservative_power() && ok;
     ok = test_bad_power_and_nonfundamental_period_rejection() && ok;
     ok = test_stationary_zero_torque_and_cancellation() && ok;
     ok = test_branch_cancellation_after_first_publication() && ok;

@@ -660,10 +660,9 @@ def _certify_orbit(
     m_phase_derivative = np.einsum("pnci,pni->pnc", differential, qp)
     velocity = frequency * m_phase_derivative
 
-    def weighted_rms(values: FloatArray) -> float:
-        spin_sq = np.sum(values**2, axis=-1)
-        phase_sq = np.sum(spin_sq * problem.spin_weights[None, :], axis=-1)
-        return float(np.sqrt(np.mean(phase_sq)))
+    def weighted_rms(lengths: FloatArray) -> float:
+        weights = np.sqrt(problem.spin_weights[None, :] / len(lengths))
+        return float(np.hypot.reduce(weights * lengths, axis=None))
 
     field = _evaluate_field(problem, m, problem.validation_phase_rad)
     torque = _evaluate_direct_torque(problem, m, current, problem.validation_phase_rad)
@@ -690,8 +689,20 @@ def _certify_orbit(
         )
     rhs = _gilbert_rhs_from_values(problem, m, field, torque)
     defect = velocity - rhs
-    relative_residual = weighted_rms(defect) / max(
-        weighted_rms(velocity), weighted_rms(rhs), np.finfo(float).tiny,
+    speed = np.hypot.reduce(velocity, axis=-1)
+    rhs_norm = np.hypot.reduce(rhs, axis=-1)
+    error = np.hypot.reduce(defect, axis=-1)
+    rms_speed = weighted_rms(speed)
+    global_scale = max(rms_speed, weighted_rms(rhs_norm))
+    # Keep a nearly static spin on the scale of the orbit. A moving spin
+    # must pass independently of its share of the magnetic volume.
+    local_scale = np.maximum(np.maximum(speed, rhs_norm), rms_speed)
+    local = np.divide(error, local_scale, out=np.zeros_like(error), where=local_scale > 0)
+    if not np.isfinite(global_scale) or not np.isfinite(local).all():
+        raise OrbitConvergenceError("nonfinite full off-grid LLGS residual")
+    relative_residual = max(
+        weighted_rms(error) / global_scale if global_scale > 0 else 0.0,
+        float(np.max(local)),
     )
     if not np.isfinite(relative_residual) or relative_residual > problem.residual_rtol:
         raise OrbitConvergenceError(

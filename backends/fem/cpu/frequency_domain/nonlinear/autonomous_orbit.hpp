@@ -129,7 +129,8 @@ struct AutonomousOrbitResult {
     // within its own FP64 summation error contributes zero; no global floor
     // can mask a radial torque on a low-weight spin.
     double maximum_relative_tangency_tau = 0.0;
-    // Action-weighted off-grid full-vector LLGS defect, separate from projected HBM.
+    // Larger of the weighted RMS defect and the largest pointwise LLGS
+    // defect, with each local scale bounded below by the cycle's RMS speed.
     double relative_llgs_residual = 0.0;
     // Max projected-HB and amplitude-scaled phase defects divided by the
     // weighted RMS speed |omega/omega_scale * dm/dtau|, plus normalized PALC.

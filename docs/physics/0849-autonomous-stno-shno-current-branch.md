@@ -123,10 +123,39 @@ $c_\phi=\langle(\mathbf q-\mathbf q_{\rm ref})\cdot\mathbf q'_{\rm ref}\rangle_w
 \sqrt{\langle\|\mathbf q'_{\rm ref}\|^2\rangle_w}=0$.
 Wagi $w_i=V_iM_{s,i}/\sum_jV_jM_{s,j}$ służą wyłącznie tej średniej, normie residuum i metryce PALC; nie są więzem fizycznej amplitudy.
 
-Każdy wynik jest ponownie sprawdzany na niezależnej, przesuniętej siatce faz walidacyjnych. Weryfikowane jest pełne, trójskładowe równanie LLGS, a nie wyłącznie projekcja zachowanych harmonicznych:
-$\eta_{\rm LLGS}=\|\omega\partial_\tau\mathbf m-\mathbf F_{\rm LLGS}\|_w/
-\max(\|\omega\partial_\tau\mathbf m\|_w,\|\mathbf F_{\rm LLGS}\|_w)$.
-Rozbieżność wskazuje na niewystarczającą liczbę harmonicznych, rozdzielczość fazy, problem z callbackiem albo brak zbieżnej orbity.
+Na niezależnej, przesuniętej siatce faz walidacyjnych sprawdzamy
+wszystkie trzy składowe LLGS. W poniższym wzorze
+$\mathbf v=\omega\partial_\tau\mathbf m$ oznacza prędkość,
+$\mathbf F=\mathbf F_{\rm LLGS}$ prawą stronę, a $\|\cdot\|_w$
+pierwiastek ze średniej kwadratów po fazach i spinach z wagami $w_i$.
+Obie prędkości mają jednostkę $\mathrm{s^{-1}}$.
+
+```{math}
+:label: eq-autonomous-local-llgs
+\eta_{\rm LLGS}=\max\left\{
+\frac{\|\mathbf v-\mathbf F\|_w}
+     {\max(\|\mathbf v\|_w,\|\mathbf F\|_w)},
+\max_{i,\ell}
+\frac{\|\mathbf v_{i\ell}-\mathbf F_{i\ell}\|}
+     {\max(\|\mathbf v_{i\ell}\|,\|\mathbf F_{i\ell}\|,\|\mathbf v\|_w)}
+\right\}.
+```
+
+Drugi iloraz ogranicza błąd w każdym węźle i w każdej fazie.
+Minimalna skala $\|\mathbf v\|_w$ zapobiega dzieleniu przez niemal zerową
+prędkość w węźle chwilowo nieruchomym. Nie wprowadzamy bezwzględnego
+progu prędkości dla słabej precesji. Przy zerowym liczniku i mianowniku
+wkład wynosi zero. Odrębna kontrola okresu wyklucza stan statyczny.
+W obliczeniach natywnych defekt mieszczący się w oszacowaniu błędu
+zaokrągleń sumowanych składników LLGS traktujemy jako zero.
+
+W teście z dwoma spinami o stosunku wag $10^{-24}$ dodatkowy styczny
+moment azymutalny znika na 64 fazach projekcji. Na 129 fazach kontrolnych
+błąd ruchu słabiej ważonego spinu sięga $10\%$. Sama norma ważona daje
+około $7{,}1\cdot10^{-14}$ i bilans mocy się zamyka. W osobnym teście
+moment biegunowy w statycznym polu zachowawczym daje błąd LLGS
+poniżej $10^{-8}$ i względny defekt mocy powyżej $10^{-8}$. Test
+wymaga odrzucenia tej orbity przy progu mocy $10^{-10}$.
 
 ### 2.3. Niezależne kotwice i kontynuacja PALC po prądzie
 
@@ -174,6 +203,14 @@ $P_G$ jest ujemną pracą oddaną przez tłumienie, $P_J$ podpisaną pracą bezp
 W reżimie <code>auto_oscillator</code> stosujemy liniowe elementy tetraedryczne i diagonalną masę węzłową. Wagi fizyczne we wzorach na moc są całkami z iloczynu $M_s$ i funkcji bazowej danego węzła. Suma wag daje moment magnetyczny próbki w $\mathrm{A\,m^2}$. Do norm i obliczania warunku fazowego używamy wag podzielonych przez ich sumę. Zastąpienie wag fizycznych tymi ilorazami w obliczeniu mocy zmieniłoby jej jednostkę.
 
 Dopuszczamy dokładnie jeden stały moment prądowy. Dla cienkiej warstwy CPP v2 pierwsza gęstość prądu $J_0$ jest rzutem wektora gęstości prądu na jednostkową normalną stosu. Wymagamy także równoległości całego wektora do tej normalnej. Sprawdzamy normę różnicy wektorów po odjęciu rzutu. Obliczenie różnicy dwóch kwadratów norm gubi informację o małej składowej poprzecznej. Dla SOT v1 jest skalarem ze znakiem w źródle o stałej polaryzacji. Kontrolujemy zgodność $J_0$ z pierwszą kotwicą. Dla każdej próbnej magnetyzacji obliczamy moment natywnym operatorem przy $J_0$ i mnożymy go przez $J_{\rm dc}/J_0$. Polaryzacja, profil przestrzenny, grubość, tłumienie i materiały pozostają stałe. Oba operatory są liniowe względem prądu przy ustalonej magnetyzacji. Współczynnik $g$ w CPP zależy od aktualnej magnetyzacji i podlega ponownemu obliczeniu. Drugi raz nie stosujemy przeliczenia Gilberta.
+
+CPP i SOT korzystają z tych samych masek węzłowych co integrator czasowy
+FEM CPU. Identyfikator warstwy wyznacza elementy docelowe, a ich
+wierzchołki tworzą zbiór węzłów objętych momentem. Przy węźle wspólnym
+z innym materiałem moment działa na całą węzłową zmienną magnetyzacji.
+Model nie waży momentu udziałem objętościowym materiałów w otoczeniu tego
+węzła. Kontrola maski wyklucza węzły należące wyłącznie do powietrza.
+W przypadku CPP dodatkowo sprawdzamy maskę elementów.
 
 Korektor przy ustalonym $J_{\rm dc}$ rozwiązuje równanie LLGS i jeden warunek fazowy. Kąt stożka i dodatnia częstość kątowa inicjują iterację. Wyznaczona amplituda może różnić się od zadanej w przybliżeniu początkowym. Przy kontynuacji oba rozwiązania przy ustalonych prądach muszą spełnić te same testy. PALC dopuszcza zmianę kierunku przyrostu prądu, zachowuje jego znak i wykonuje zadaną liczbę kroków. Zmiana znaku kolejnych przyrostów wyznacza przedział zawierający potencjalny punkt zwrotny. Ustalenie jego położenia wymaga sprawdzenia zbieżności względem długości kroku.
 
@@ -271,6 +308,7 @@ różniczkowaniem pełnego residuum oraz liczy rzeczywiste wywołania pola.
 | $\mathbf r$ | Punktowe residuum równania chart | $\mathrm{s^{-1}}$ |
 | $\mathbf R_{\rm HB}$ | Znormalizowane residuum harmonic balance | $1$ |
 | $c_\phi$ | Znormalizowany warunek fazowy | $1$ |
+| $\mathbf v$ | Prędkość zredukowanej magnetyzacji | $\mathrm{s^{-1}}$ |
 | $\eta_{\rm LLGS}$ | Względny błąd pełnego LLGS poza siatką projekcji | $1$ |
 | $V_i$ | Objętość magnetyczna przypisana spinowi $i$ | $\mathrm{m^3}$ |
 | $M_{s,i}$ | Magnetyzacja nasycenia spinu $i$ | $\mathrm{A\,m^{-1}}$ |
@@ -516,7 +554,7 @@ Sąsiedni plik <code>0849-autonomous-stno-shno-current-branch.source-map.json</c
 
 ### 8.1. Analityczna kotwica makrospinowa
 
-Dla $\mathbf H_{\rm eff}=(H_0+H_2m_z)\hat{\mathbf z}$, $\alpha=0.018$, CPP z $\mathbf p=-\hat{\mathbf z}$, $P=0.4$, $\lambda=2$, $\epsilon'=0$, $t_{\rm F}=2\,\mathrm{nm}$, $M_s=800\,\mathrm{kA\,m^{-1}}$ i $\theta=30^\circ$ prąd przeciwdziałający tłumieniu wynika bezpośrednio z zerowego średniego dryfu promieniowego. Spodziewana częstość jest $\omega=\gamma_0(H_0+H_2\cos\theta)$. Test sprawdza znak i wartość $J$, częstość, jednostkowość magnetyzacji, pełny residuum poza siatką projekcji i $P_G+P_J=0$.
+Dla $\mathbf H_{\rm eff}=(H_0+H_2m_z)\hat{\mathbf z}$, $\alpha=0.018$, CPP z $\mathbf p=-\hat{\mathbf z}$, $P=0.4$, $\lambda=2$, $\epsilon'=0$, $t_{\rm F}=2\,\mathrm{nm}$, $M_s=800\,\mathrm{kA\,m^{-1}}$ i $\theta=30^\circ$ prąd przeciwdziałający tłumieniu wynika bezpośrednio z zerowego średniego dryfu promieniowego. Spodziewana częstość jest $\omega=\gamma_0(H_0+H_2\cos\theta)$. Test sprawdza znak i wartość $J$, częstość, jednostkowość magnetyzacji, pełne residuum poza siatką projekcji i $P_G+P_J=0$.
 
 ### 8.2. Kontynuacja i fold prądu
 
@@ -553,7 +591,41 @@ W niezależnej integracji układu przestrzennego ograniczamy również maksymaln
 
 We wszystkich czterech przykładach wymagamy względnego błędu bilansu mocy najwyżej $10^{-10}$.
 
-Status natywnej kwalifikacji **NOT VERIFIED**. Skrypt porównawczy można uruchomić poleceniem `python3 examples/validation/check_fem_autonomous_2c.py WYNIK.zarr`.
+### 8.6.1. Kwalifikacja czterech samodzielnych etapów
+
+Na wersji `5b9383eeda30aee7c8fd84a3dfef0f611007c976` zarządzana
+kompilacja przeszła 78 testów Rust i 12 kontraktów natywnych. Cztery
+niezależne uruchomienia przez CLI z jednym procesem MPI i jednym wątkiem
+OpenMP zapisały 21 zaakceptowanych orbit z 32 fazami na punkt.
+Skrót SHA-256 źródeł kompilacji wynosi
+`1db497705f3242ee4ed54fb662b31c8f338e91c8cd99207bdc12ba7ec4c8a7b0`.
+Biblioteka FEM w kompilacji i pakiecie ma identyczny SHA-256
+`299f327cb3cfb3a49027e1d495081270725bbef571a00319f79c7c832b340460`.
+
+| Przypadek | Orbity | Ważony błąd LLGS w solverze | Błąd LLGS z kontrolą lokalną po odczycie | Względny błąd mocy w solverze |
+|---|---:|---:|---:|---:|
+| CPP, minimum prądu | 18 | 1,13e−13 | 4,96e−13 | 1,61e−13 |
+| SOT | 1 | 1,09e−13 | 5,69e−13 | 6,99e−14 |
+| CPP, gradient anizotropii | 1 | 7,58e−14 | 2,87e−13 | 1,28e−13 |
+| CPP, pole poprzeczne | 1 | 6,45e−10 | 6,67e−10 | 1,66e−14 |
+
+W kolumnach błędów podano maksima na każdej gałęzi. W tej kompilacji
+solver oceniał ważone residuum. Skrypt niezależny sprawdził następnie
+te same zapisane orbity także według lokalnego kryterium z §2.2.
+Największa różnica względna częstości względem wzorca wyniosła
+$2{,}22\cdot10^{-12}$. Dla punktów 0, 7 i 17 gałęzi CPP oraz dla każdego
+z trzech pozostałych przykładów sprawdzono domknięcie w czasie. Maksymalny
+błąd domknięcia wyniósł $1{,}57\cdot10^{-11}$. W gałęzi CPP kolejne
+przyrosty prądu zmieniły znak wewnątrz trójki 6, 7, 8. Najniższa
+wartość próbkowana, $-1{,}033788956\cdot10^{10}\,\mathrm{A\,m^{-2}}$,
+różni się od dokładnego minimum o około $2{,}46\cdot10^{-5}$ względnie.
+Rozdzielczość punktu zwrotnego zależy od kroku kontynuacji.
+
+Polecenie `python3 examples/validation/check_fem_autonomous_2c.py WYNIK.zarr`
+odczytuje jeden opublikowany zbiór `nonlinear_auto_oscillator.zarr`
+z `artifacts/` dla pojedynczego etapu lub z podkatalogu `stages/`
+dla źródła Floqueta. W obu przypadkach skrypt sprawdza jego ścieżkę
+w `fullmag-run.json`.
 
 ## 9. Ograniczenia i prace odroczone
 
@@ -583,7 +655,7 @@ Status natywnej kwalifikacji **NOT VERIFIED**. Skrypt porównawczy można urucho
 | Jawna trójskładowa prawa strona LLGS | packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py + _gilbert_rhs | Zwraca jawne LLG, alpha i callback momentu bez projekcji radialnej. | Referencja Python CPU | oracle i certyfikat orbity |
 | Dokładny chart $S^2$ i jego różniczka | packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py + _chart_differential | Mapa Lamberta i analityczny jakobian. | Referencja Python CPU | test normy i residuum |
 | Residuum HB przy stałym prądzie | packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py + _harmonic_residual | Rzutuje jawne LLGS do rzeczywistej bazy Fouriera. | Referencja Python CPU | oracle i sweep |
-| Niezależny pełny residuum LLGS, styczność momentu i bilans mocy | packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py + _certify_orbit | Sprawdza nieprojektowaną trójskładową prawą stronę, radialny udział callbacku momentu, fundamentalny okres i $P_G+P_J$. | Referencja Python CPU | negatywny radial-torque test, oracle i fold |
+| Niezależny błąd pełnego LLGS, styczność momentu i bilans mocy | packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py + _certify_orbit | Sprawdza nieprojektowaną trójskładową prawą stronę, radialny udział callbacku momentu, fundamentalny okres i $P_G+P_J$. | Referencja Python CPU | negatywny radial-torque test, oracle i fold |
 | Odrzucenie radialnego momentu | packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py + test_certificate_rejects_radial_component_at_tiny_spin_volume_weight | Odrzuca radialny składnik w spinie o małej wadze MsV. | NumPy/SciPy CPU | regresja negatywna P1.4 |
 | Spójność materiału Ms | packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py + test_builtin_cpp_and_sot_reject_saturation_magnetization_mismatch | Odrzuca rozbieżne Ms helpera CPP/SOT i bilansu solvera. | NumPy/SciPy CPU | negatywny CPP/SOT |
 | Żądana tolerancja bilansu mocy | packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py + test_power_tolerance_drives_the_cpp_corrector_to_requested_1e_10 | Sprawdza korektor przy żądanym względnym progu mocy $10^{-10}$. | NumPy/SciPy CPU | perturbowany seed CPP |
@@ -618,7 +690,7 @@ Status natywnej kwalifikacji **NOT VERIFIED**. Skrypt porównawczy można urucho
 | native-auto-api | packages/fullmag-py/src/fullmag/model/study.py + class NonlinearAutoOscillator | Sprawdza parametry źródłowe i zapisuje etap do ProblemIR. | FEM CPU | kwalifikacja §8.6 |
 | native-auto-ir | crates/fullmag-ir/src/study.rs + AutoOscillatorParametersIR | Waliduje znak prądu, niepodzielny zestaw drugiej kotwicy, tolerancje i parametry PALC. | FEM CPU | kwalifikacja §8.6 |
 | native-core | backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp + solve_autonomous_orbit_at_current | Rozwiązuje nieliniową orbitę o nieznanej częstości z warunkiem fazowym. | FEM CPU | kwalifikacja §8.6 |
-| native-hb-check | backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp + materialize_and_certify | Sprawdza pełne LLGS, styczność, okres podstawowy i pracę obu momentów. | FEM CPU | kwalifikacja §8.6 |
+| native-hb-check | backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp + materialize_and_certify | Sprawdza ważony i lokalny błąd LLGS, styczność, okres podstawowy i pracę obu momentów. | FEM CPU | kwalifikacja §8.6 |
 | native-palc | backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp + continue_autonomous_current_branch | Rozwiązuje dwie kotwice i kontynuuje orbitę z prądem jako niewiadomą. | FEM CPU | kwalifikacja §8.6 |
 | native-core-test | backends/fem/tests/frequency_domain/autonomous_orbit_contract.cpp + test_cpp_fold_and_rotated_seed_orientation | Sprawdza położenie pierwszego korektora, punkt zwrotny, zmianę fazy oraz równoważny podział objętości w proporcji 1 do 3. | FEM CPU | kwalifikacja §8.6 |
 | native-c-header | native/include/fullmag_fem_autonomous_orbit.h + fullmag_fem_backend_trace_autonomous_orbit_v1 | Opisuje rozmiary buforów, kolejność wywołań i dane certyfikowanej orbity. | FEM CPU | kwalifikacja §8.6 |
@@ -636,3 +708,6 @@ Status natywnej kwalifikacji **NOT VERIFIED**. Skrypt porównawczy można urucho
 | native-phase-local | backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp + phase_local_column | Wykorzystuje odpowiedź pola i momentu w każdej fazie do złożenia kolumn harmonicznych. | FEM CPU | kwalifikacja §8.6 |
 | native-local-check | backends/fem/tests/frequency_domain/autonomous_orbit_contract.cpp + test_phase_local_jacobian | Porównuje wszystkie fazy z pełnym różniczkowaniem i zlicza wywołania pola. | FEM CPU | kwalifikacja §8.6 |
 | native-palc-frames | examples/validation/check_fem_autonomous_2c.py + check_palc_metric | Odtwarza długość i orientację kroków z zapisanych magnetyzacji i objętości. | FEM CPU | kwalifikacja §8.6 |
+| native-off-grid-terms | backends/fem/tests/frequency_domain/autonomous_orbit_contract.cpp + test_local_off_grid_llgs_and_conservative_power | Rozdziela defekt lokalnego ruchu i niezbilansowaną pracę w zachowawczym polu. | FEM CPU | §2.2 i §2.5 |
+| reference-off-grid-terms | packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py + test_off_grid_certificate_separates_local_motion_and_conservative_power | Odtwarza test składowych stycznych w referencji NumPy. | Python CPU | §2.2 i §2.5 |
+| native-target-nodes | examples/validation/check_fem_autonomous_2c.py + check_torque_support | Porównuje stabilny identyfikator oraz maski z elementami magnetycznymi. | FEM CPU | §2.2 i §2.5 |

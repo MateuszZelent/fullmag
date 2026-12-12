@@ -271,3 +271,20 @@ def test_accept_only_the_unique_published_store_for_the_cli_layout(tmp_path, par
     (tmp_path / "stages" / "other" / name).mkdir(parents=True)
     with pytest.raises(ValueError, match="one published"):
         autonomous_store(tmp_path, run)
+
+
+def test_llgs_defect_is_not_diluted_by_a_second_spin_with_tiny_volume():
+    phase = math.tau * np.arange(32) / 32
+    u = 0.25
+    j, omega = current_cpp(u), GAMMA * (BIAS + 4e4 * u)
+    start = np.array([[math.sqrt(1 - u * u), 0.0, u]] * 2)
+    frames = rotate(start, phase)
+    volume = np.array([1e-25, 1e-49])
+    exchange = np.zeros((2, 2))
+    clean, *_ = phase_residual(frames, omega, j, False, np.full(2, 4e4), exchange, volume)
+    assert clean < 1e-12
+    wrong, _, _, balance = phase_residual(
+        frames, omega, j, False, np.array([4e4, 8e4]), exchange, volume
+    )
+    assert balance < 1e-12
+    assert wrong > 0.1

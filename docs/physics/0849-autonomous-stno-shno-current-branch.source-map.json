@@ -55,7 +55,8 @@
         "native-drive-tests",
         "native-dc-model",
         "native-dc-torque",
-        "native-auto-plan"
+        "native-auto-plan",
+        "native-target-nodes"
       ]
     },
     {
@@ -248,6 +249,25 @@
         "native-hb-check",
         "native-palc-metric",
         "native-fit-omega"
+      ]
+    },
+    {
+      "id": "eq-autonomous-local-llgs",
+      "symbols": [
+        "symbol-025",
+        "local-velocity",
+        "symbol-008",
+        "action-weight",
+        "symbol-001",
+        "symbol-003",
+        "symbol-011"
+      ],
+      "sources": [
+        "orbit-certificate",
+        "independent-llgs",
+        "native-hb-check",
+        "native-off-grid-terms",
+        "reference-off-grid-terms"
       ]
     }
   ],
@@ -569,6 +589,12 @@
       "latex": "\\eta_{\\rm proj}",
       "meaning": "Względny błąd projekcji wraz z warunkiem fazy i krokiem PALC",
       "si_unit": "1"
+    },
+    {
+      "id": "local-velocity",
+      "latex": "\\mathbf v",
+      "meaning": "Prędkość zredukowanej magnetyzacji",
+      "si_unit": "\\mathrm{s^{-1}}"
     }
   ],
   "sources": [
@@ -798,7 +824,7 @@
       "id": "native-hb-check",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp",
       "symbol": "materialize_and_certify",
-      "responsibility": "Sprawdza pełne LLGS, styczność, okres podstawowy i pracę obu momentów."
+      "responsibility": "Sprawdza ważony i lokalny błąd LLGS, styczność, okres podstawowy i pracę obu momentów."
     },
     {
       "id": "native-palc",
@@ -901,6 +927,24 @@
       "path": "examples/validation/check_fem_autonomous_2c.py",
       "symbol": "check_palc_metric",
       "responsibility": "Odtwarza długość i orientację kroków z zapisanych magnetyzacji i objętości."
+    },
+    {
+      "id": "native-off-grid-terms",
+      "path": "backends/fem/tests/frequency_domain/autonomous_orbit_contract.cpp",
+      "symbol": "test_local_off_grid_llgs_and_conservative_power",
+      "responsibility": "Rozdziela defekt lokalnego ruchu i niezbilansowaną pracę w zachowawczym polu."
+    },
+    {
+      "id": "reference-off-grid-terms",
+      "path": "packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py",
+      "symbol": "test_off_grid_certificate_separates_local_motion_and_conservative_power",
+      "responsibility": "Odtwarza test składowych stycznych w referencji NumPy."
+    },
+    {
+      "id": "native-target-nodes",
+      "path": "examples/validation/check_fem_autonomous_2c.py",
+      "symbol": "check_torque_support",
+      "responsibility": "Porównuje stabilny identyfikator oraz maski z elementami magnetycznymi."
     }
   ],
   "public_api": {

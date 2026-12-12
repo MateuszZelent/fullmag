@@ -307,6 +307,48 @@ def test_certificate_rejects_radial_component_at_tiny_spin_volume_weight():
         )
 
 
+@pytest.mark.parametrize(
+    ("azimuthal", "message"),
+    [(True, "full off-grid LLGS residual"), (False, "full-orbit power imbalance")],
+)
+def test_off_grid_certificate_separates_local_motion_and_conservative_power(azimuthal, message):
+    theta = np.deg2rad(30.0)
+    h0, h2 = 6.0e4, 4.0e4
+    current = current_for_cone(theta, h0, h2)
+    phase = 2.0 * np.pi * np.arange(64) / 64
+    omega = GAMMA0 * (h0 + h2 * np.cos(theta))
+    cpp = cpp_torque()
+
+    def aliased_torque(m, j, alpha, gamma0, phase_rad):
+        out = cpp(m, j, alpha, gamma0, phase_rad)
+        # Both autonomous terms vanish at the projection nodes of the seed.
+        # Only the polar term does work in the static axial field.
+        phi = np.arctan2(m[..., 1], m[..., 0])[..., None]
+        azimuth = np.cross([0.0, 0.0, 1.0], m)
+        if azimuthal:
+            delta = 0.1 * (j / current) * omega * np.sin(64 * phi) * azimuth
+            out[..., 1, :] += delta[..., 1, :]
+        else:
+            polar = np.cross(azimuth, m)
+            out += 1e-9 * (j / current) * omega * (1.0 - np.cos(64 * phi)) * polar
+        return out
+
+    with pytest.raises(OrbitConvergenceError, match=message):
+        solve_autonomous_current_orbit(
+            axial_field(h0, h2), aliased_torque,
+            seed_m=np.repeat(cone_seed(theta, phase), 2, axis=1),
+            reference_m=[[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+            gamma0_m_per_a_s=GAMMA0,
+            alpha=[ALPHA, ALPHA],
+            current_density_a_per_m2=current,
+            frequency_seed_rad_s=omega,
+            saturation_magnetization_a_per_m=MS,
+            spin_volumes_m3=[VOLUME, VOLUME * 1e-24],
+            harmonics=1, phase_samples=64, validation_samples=129,
+            residual_rtol=1e-8, power_balance_rtol=1e-10,
+        )
+
+
 def test_cpp_drive_weights_are_elementwise_and_per_spin_alpha_is_accepted():
     torque = cpp_torque(drive_weights=[1.0, 0.0])
     m = np.array([[[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])

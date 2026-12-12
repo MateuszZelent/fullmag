@@ -239,7 +239,16 @@ def phase_residual(frames, omega, j, sot, hk, exchange, v, hx=0.0):
     def weighted(x):
         return np.sqrt(np.mean(np.sum((x * x).sum(axis=-1) * v, axis=1)))
 
-    defect = weighted(error) / max(weighted(velocity), weighted(llgs))
+    orbit_speed = weighted(velocity) / math.sqrt(float(v.sum()))
+    require(orbit_speed > 0.0, "stationary autonomous orbit")
+    local_scale = np.maximum(
+        orbit_speed,
+        np.maximum(np.linalg.norm(velocity, axis=-1), np.linalg.norm(llgs, axis=-1)),
+    )
+    defect = max(
+        weighted(error) / max(weighted(velocity), weighted(llgs)),
+        np.max(np.linalg.norm(error, axis=-1) / local_scale),
+    )
     loss = -MU0 * MS * GAMMA * ALPHA / (1 + ALPHA**2) * weighted(np.cross(m, h)) ** 2
     pump = -MU0 * MS * np.mean(np.sum(np.sum(h * torque, axis=-1) * v, axis=1))
     imbalance = abs(loss + pump) / max(abs(loss), abs(pump))
