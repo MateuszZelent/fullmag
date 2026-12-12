@@ -69,6 +69,21 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::fdm_bloch_slab_publishes_the_first_nonuniform_thickness_mode -- --exact || failed=1
           exit "$failed"
 
+      - name: Verify authored FDM Bloch spectra and resolved CLI session
+        run: |
+          fullmag_bloch_case="$(mktemp -d "$RUNNER_TEMP/fullmag-fdm-bloch.XXXXXX")"
+          cargo run --locked -p fullmag-cli --bin fullmag -- \
+              examples/validation/fdm_bloch_slab_eigen.py --headless \
+              --python "$(command -v python)" --data-format zarr \
+              --workspace-root "$fullmag_bloch_case/sessions" \
+              --temp-dir "$fullmag_bloch_case/scratch" \
+              --output-dir "$fullmag_bloch_case/results.zarr" \
+              --receipt "$fullmag_bloch_case/receipt.json"
+          python -B examples/validation/check_fdm_bloch_slab_eigen.py \
+              --run-receipt "$fullmag_bloch_case/receipt.json" \
+              "$fullmag_bloch_case/results.zarr"/stages/stage_*/eigen/spectrum.v2.json \
+              "$fullmag_bloch_case/results.zarr/artifacts/eigen/spectrum.v2.json"
+
       - name: Check native harmonic susceptibility ABI
         run: |
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-fdm-sys --features build-native-cpu --lib tests::susceptibility_abi_v1_preserves_the_original_descriptor_for_existing_requests -- --exact

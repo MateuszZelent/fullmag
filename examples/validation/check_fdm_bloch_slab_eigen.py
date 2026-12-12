@@ -53,7 +53,32 @@ def check_fdm_bloch_slab(spectra: list[Path]) -> dict[str, float]:
     return {"largest_analytic_relative_error": largest_relative_error}
 
 
+def check_cli_run_receipt(receipt: Path) -> None:
+    document = json.loads(receipt.read_text(encoding="utf-8"))
+    if (
+        document["schema"] != "fullmag.script_run_receipt.v1"
+        or document["outcome"]["status"] != "completed"
+        or document["outcome"]["exit_code"] != 0
+    ):
+        raise ValueError(f"{receipt} does not attest a completed script session")
+    resolved = document["resolved"]
+    if (
+        resolved is None
+        or resolved["requested_effective"]["device"] != "cpu"
+        or resolved["backend"] != "fdm"
+        or resolved["device"] != "cpu"
+        or resolved["precision"] != "double"
+        or resolved["engine_id"] != "fdm_cpu_reference"
+        or resolved["fallback"] is not None
+    ):
+        raise ValueError(f"{receipt} does not identify a CPU FP64 reference session")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("spectra", nargs=3, type=Path, help="three eigen/spectrum.v2.json files")
-    print(json.dumps(check_fdm_bloch_slab(parser.parse_args().spectra), indent=2))
+    parser.add_argument("--run-receipt", type=Path, help="managed script run receipt")
+    args = parser.parse_args()
+    if args.run_receipt is not None:
+        check_cli_run_receipt(args.run_receipt)
+    print(json.dumps(check_fdm_bloch_slab(args.spectra), indent=2))

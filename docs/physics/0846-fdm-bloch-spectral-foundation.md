@@ -239,7 +239,7 @@ i residua poszczególnych modów.
 | Warunki etapu warstwowego | `crates/fullmag-plan/src/fdm.rs` | `plan_fdm_bloch_slab_eigen` | ogranicza parametry siatki, fizykę, urządzenie i sektory | źródło |
 | Obliczenie i publikacja widma | `crates/fullmag-runner/src/fdm/spectral.rs` | `execute_fdm_eigen` | wywołuje hermitowski solver warstwowy i zapisuje wyniki | źródło |
 
-[Nota o solverze warstwowym](0852-fdm-linear-bloch-slab-eigensolver.md) opisuje styczny ołówek LLG, przekształcenie hermitowskie i residua. Sesja, możliwości i artefakty wskazują ten sam silnik fdm_cpu_reference. Żądanie realizacji fdm_cpu_native_hpc jest odrzucane na ścieżce rozstrzygnięcia i wykonania.
+[Nota o solverze warstwowym](0852-fdm-linear-bloch-slab-eigensolver.md) opisuje styczny ołówek LLG, przekształcenie hermitowskie i residua. Sesja, możliwości i artefakty wskazują ten sam silnik fdm_cpu_reference. Żądanie realizacji fdm_cpu_native_hpc jest odrzucane na ścieżce rozstrzygnięcia i wykonania. Bramka CI uruchamia skrypt z trzema sektorami w pełnej sesji CLI i sprawdza jego receipt oraz widma.
 
 (validation)=
 ## Walidacja

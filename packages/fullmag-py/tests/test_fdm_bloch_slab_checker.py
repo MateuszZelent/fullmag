@@ -2,8 +2,8 @@
 
 import json
 import math
-from pathlib import Path
 import runpy
+from pathlib import Path
 
 import pytest
 
@@ -52,3 +52,27 @@ def test_fdm_bloch_checker_requires_consistent_frequency_and_certificate(
     else:
         with pytest.raises(ValueError, match="frequencies|invalid or excessive"):
             check_spectra(spectra)
+
+
+def test_fdm_bloch_checker_requires_reference_session_receipt(tmp_path):
+    repo_root = Path(__file__).resolve().parents[3]
+    checker = runpy.run_path(str(repo_root / "examples/validation/check_fdm_bloch_slab_eigen.py"))
+    receipt = tmp_path / "receipt.json"
+    payload = {
+        "schema": "fullmag.script_run_receipt.v1",
+        "outcome": {"status": "completed", "exit_code": 0},
+        "resolved": {
+            "requested_effective": {"device": "cpu"},
+            "backend": "fdm",
+            "device": "cpu",
+            "precision": "double",
+            "engine_id": "fdm_cpu_reference",
+            "fallback": None,
+        },
+    }
+    receipt.write_text(json.dumps(payload), encoding="utf-8")
+    checker["check_cli_run_receipt"](receipt)
+    payload["resolved"]["engine_id"] = "fdm_cpu_native_hpc"
+    receipt.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="CPU FP64 reference session"):
+        checker["check_cli_run_receipt"](receipt)
