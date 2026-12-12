@@ -12,7 +12,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -24,6 +23,7 @@ import {
   type OvfSummaryRecord,
   type ResolvedSolverSpec,
 } from "@testlab/contracts";
+import { bindGroupCancellation, drainNativeGroup } from "./process-group.js";
 import {
   findDirectOutputFile,
   findFinalMagnetizationOvf,
@@ -364,42 +364,6 @@ export function parseExpectOutputs(stdoutText: string, ratioLabel?: string | nul
     }
   }
   return { checks, observables };
-}
-
-function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
-  if (!pid) return;
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      // Already exited.
-    }
-  }
-}
-
-async function drainNativeGroup(pid: number | undefined, successful: boolean): Promise<boolean> {
-  if (!pid || process.platform === "win32") return successful;
-  const stopped = () => {
-    try {
-      process.kill(-pid, 0);
-      return false;
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "ESRCH";
-    }
-  };
-  if (stopped()) return true;
-  // A wrapper may exit while its descendants keep running with detached stdio.
-  // Never fall back to a possibly reused individual PID after the leader exits.
-  for (const signal of ["SIGTERM", "SIGKILL"] as const) {
-    try { process.kill(-pid, signal); } catch { return stopped(); }
-    for (let i = 0; i < 20; i++) {
-      if (stopped()) return true;
-      await delay(50);
-    }
-  }
-  return stopped();
 }
 
 interface CudaDevice { uuid: string; name: string }
@@ -781,18 +745,8 @@ export class Mumax3OracleAdapter {
         }
       });
 
-      let force: NodeJS.Timeout | undefined;
-      const onAbort = () => {
-        killProcessGroup(child.pid, "SIGTERM");
-        force = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 2500);
-        force.unref();
-      };
-      if (ctx.signal.aborted) onAbort();
-      else ctx.signal.addEventListener("abort", onAbort, { once: true });
-
+      bindGroupCancellation(child, ctx.signal);
       child.on("error", (err) => {
-        clearTimeout(force);
-        ctx.signal.removeEventListener("abort", onAbort);
         if (child.pid) {
           reject(err);
           return;
@@ -803,11 +757,7 @@ export class Mumax3OracleAdapter {
         ctx.appendLog("execution", err.message, "stderr");
         resolve(null);
       });
-      child.on("close", (code) => {
-        clearTimeout(force);
-        ctx.signal.removeEventListener("abort", onAbort);
-        resolve(code);
-      });
+      child.on("close", resolve);
     });
 
     const cancelled = ctx.isCancelled();

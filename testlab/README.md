@@ -131,8 +131,10 @@ w `nvidia-smi`. Źródło dowodu zapisuje w `oracle_execution.json`. Brak jednoz
 potwierdzenia urządzenia wyklucza próbę jako referencję. WSL może ograniczać
 [dostępność informacji o procesach GPU](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#features-not-yet-supported).
 
-Po przerwaniu próby wykonawca potwierdza zatrzymanie grupy procesów lub usunięcie
-konkretnego kontenera. Brak potwierdzenia pozostawia rezerwację w stanie
+Po zamknięciu procesu nadrzędnego wykonawca Fullmaga i natywnego MuMax3
+sprawdza całą grupę procesów POSIX. Zatrzymuje pozostałych potomków także po
+awarii lub anulowaniu próby. W trybie Docker po przerwaniu MuMax3 potwierdza
+usunięcie konkretnego kontenera. Brak potwierdzenia pozostawia rezerwację w stanie
 `held_reconciling`. Przed zwolnieniem sprawdź stan tego samego zadania według
 `target_execution_id` i danych kontenera z raportu próby.
 
