@@ -580,6 +580,10 @@ def _read_native_stage_provenance(
         if energy_steps is not None and isinstance(backend_plan, dict) else None,
         "planned_integrator": backend_plan.get("integrator") if isinstance(backend_plan, dict) else None,
         "fixed_timestep": backend_plan.get("fixed_timestep") if isinstance(backend_plan, dict) else None,
+        "gamma": _extract_attr_float(backend_plan, "gyromagnetic_ratio"),
+        # Reference FDM and CUDA may omit llg_mode. Neither may select a relaxation plan.
+        "precessional": isinstance(backend_plan, dict) and backend_plan.get("relaxation") is None
+        and native.get("llg_mode") in (None, "precessional"),
         "model": _native_energy_model(backend_plan) if isinstance(backend_plan, dict)
         and backend_plan.get("kind") == backend else None,
         "damping": damping if type(damping) in (float, int) and math.isfinite(damping) else None,
@@ -873,7 +877,7 @@ def _extract_problem_m0_vec(problem: Any) -> tuple[float, float, float] | None:
     return _finite_vector(getattr(m0, "value", None))
 
 
-def _optional_anisotropy(value: Any) -> float | None:
+def _optional_coefficient(value: Any) -> float | None:
     """An omitted optional coefficient is zero. Invalid values cannot certify a model."""
     if value is None:
         return 0.
@@ -891,19 +895,42 @@ def _native_energy_model(plan: dict[str, Any]) -> dict[str, Any] | None:
         "solved_antenna_drive_bases", "static_external_field_xyz", "has_oersted_cylinder", "oersted_field_xyz",
     )):
         field = None
+
+    def dmi(key: str) -> float | None:
+        # FDM and FEM can store a scalar on the material or on the plan. Check both.
+        values = [_optional_coefficient(source[key]) for source in (material, plan) if source.get(key) is not None]
+        if len(values) == 2 and values[0] != values[1]:
+            return None
+        return values[0] if values else 0.
+
+    current = plan.get("current_density")
+    spin_driven = (
+        (current is not None and _finite_vector(current) != (0., 0., 0.))
+        or any(_optional_coefficient(plan.get(k)) != 0. for k in ("sot_current_density", "oersted_current"))
+        or any(plan.get(k) is not None for k in ("sot_drive", "spin_torque_contract", "stt_degree", "stt_spin_polarization"))
+        or any(plan.get(k) for k in ("current_modules", "spin_transport_plans", "charge_transport_plans",
+                                     "fdm_gpu_charge_transports"))
+    )
     return {
         "Ms": material.get("saturation_magnetisation"),
         "A": material.get("exchange_stiffness"),
         "Ku1": material.get("uniaxial_anisotropy_ku1", material.get("uniaxial_anisotropy")),
-        "Ku2": _optional_anisotropy(material.get("uniaxial_anisotropy_ku2", material.get("uniaxial_anisotropy_k2"))),
-        "Kc1": _optional_anisotropy(material.get("cubic_anisotropy_kc1")),
-        "Kc2": _optional_anisotropy(material.get("cubic_anisotropy_kc2")),
-        "Kc3": _optional_anisotropy(material.get("cubic_anisotropy_kc3")),
+        "Ku2": _optional_coefficient(material.get("uniaxial_anisotropy_ku2", material.get("uniaxial_anisotropy_k2"))),
+        "Kc1": _optional_coefficient(material.get("cubic_anisotropy_kc1")),
+        "Kc2": _optional_coefficient(material.get("cubic_anisotropy_kc2")),
+        "Kc3": _optional_coefficient(material.get("cubic_anisotropy_kc3")),
+        "Dind": dmi("interfacial_dmi"),
+        "Dbulk": dmi("bulk_dmi"),
+        "rotated_interfacial_dmi": dmi("rotated_interfacial_dmi"),
+        "temperature_K": _optional_coefficient(plan.get("temperature")) if plan.get("thermal_seed_config") is None else None,
+        "spin_driven": spin_driven,
+        "frozen_spins": plan.get("frozen_spins") is not None,
         "axis": _finite_vector(material.get("anisotropy_axis")),
         "exchange": plan.get("enable_exchange"),
         "demag": plan.get("enable_demag"),
         "uniform": not any(v is not None for k, v in material.items() if k.endswith("_field"))
-        and not any(plan.get(k) for k in ("ms_element_field", "a_element_field", "anisotropy_axis_field", "region_materials")),
+        and not any(plan.get(k) for k in ("ms_element_field", "a_element_field", "anisotropy_axis_field", "region_materials"))
+        and plan.get("dind_field") is None and plan.get("dbulk_field") is None,
         "field": field,
     }
 
@@ -923,16 +950,24 @@ def _authored_energy_model(magnet: Any, problem: Any) -> dict[str, Any]:
         "Ms": _extract_attr_float(material, "Ms"),
         "A": _extract_attr_float(material, "A"),
         "Ku1": _extract_attr_float(material, "Ku1"),
-        "Ku2": _optional_anisotropy(getattr(material, "Ku2", None)),
-        "Kc1": _optional_anisotropy(getattr(material, "Kc1", None)),
-        "Kc2": _optional_anisotropy(getattr(material, "Kc2", None)),
-        "Kc3": _optional_anisotropy(getattr(material, "Kc3", None)),
+        "Ku2": _optional_coefficient(getattr(material, "Ku2", None)),
+        "Kc1": _optional_coefficient(getattr(material, "Kc1", None)),
+        "Kc2": _optional_coefficient(getattr(material, "Kc2", None)),
+        "Kc3": _optional_coefficient(getattr(material, "Kc3", None)),
+        "Dind": _optional_coefficient(getattr(material, "Dind", None)),
+        "Dbulk": _optional_coefficient(getattr(material, "Dbulk", None)),
+        "rotated_interfacial_dmi": _optional_coefficient(next(
+            (getattr(term, "D", None) for term in terms if type(term).__name__ == "RotatedInterfacialDMI"), None)),
+        "temperature_K": _optional_coefficient(getattr(problem, "temperature", None)),
+        "spin_driven": getattr(problem, "spin_torque", None) is not None or any(
+            getattr(problem, k, None) for k in ("current_modules", "spin_torques", "spin_transports")),
+        "frozen_spins": bool(getattr(problem, "magnetization_constraints", None)),
         "axis": _finite_vector(getattr(material, "anisU", None)),
         "exchange": [type(t).__name__ for t in terms if type(t).__name__ != "Zeeman"] == ["Exchange"],
         "demag": any(type(t).__name__ == "Demag" for t in terms),
         "uniform": not any(getattr(material, k, None) is not None
                            for k in ("Ms_field", "A_field", "alpha_field", "Ku_field", "Ku2_field",
-                                     "Kc1_field", "Kc2_field", "Kc3_field")),
+                                     "Kc1_field", "Kc2_field", "Kc3_field", "Dind_field", "Dbulk_field")),
         "field": field,
     }
 
@@ -1077,9 +1112,14 @@ def _stage_boundary(stage: dict[str, Any]) -> dict[str, Any]:
 
 
 def _energy_integration(stage: dict[str, Any]) -> dict[str, Any]:
-    dynamics = getattr(getattr(stage["problem"], "study", None), "dynamics", None)
+    study = getattr(stage["problem"], "study", None)
+    dynamics = getattr(study, "dynamics", None)
     native = stage["provenance"]
     return {
+        "authored_llg": type(study).__name__ == "TimeEvolution" and type(dynamics).__name__ == "LLG",
+        "precessional": native.get("precessional"),
+        "authored_gamma": _extract_attr_float(dynamics, "gamma"),
+        "gamma": native.get("gamma"),
         "authored": _enum_lower(getattr(dynamics, "integrator", None)),
         "planned": native.get("planned_integrator"),
         "resolved": native.get("integrator"),
@@ -1089,6 +1129,10 @@ def _energy_integration(stage: dict[str, Any]) -> dict[str, Any]:
 
 
 def _matches_energy_integration(method: dict[str, Any], request: dict[str, Any]) -> bool:
+    if (method["authored_llg"] is not True or method["precessional"] is not True
+            or not all(g is not None and math.isclose(g, 1.7595e11 * 4e-7 * math.pi, rel_tol=1e-14)
+                       for g in (method["gamma"], method["authored_gamma"]))):
+        return False
     name = method["resolved"]
     if (name not in ("heun", "rk4", "rk23", "rk45", "abm3")
             or method["authored"] != name or method["planned"] != name
@@ -1147,7 +1191,7 @@ def _anisenergy_evidence(
           grid if fdm else {"size_m": expected_size, "magnetic_only": True, "topology_fingerprint": "same"},
           meshes, meshes[0] == meshes[1] and reference_mesh)
     methods = [_energy_integration(stage) for stage in stages]
-    check("energy_ratio_integration", "Integration method and time step (s)",
+    check("energy_ratio_integration", "Precessional LLG, gamma (m/(A s)), method and time step (s)",
           "same declared and executed method at the requested sweep point", methods,
           methods[0] == methods[1] and _matches_energy_integration(methods[0], request))
     direction = (1.0, 0.0, 0.1)
@@ -1174,6 +1218,8 @@ def _anisenergy_evidence(
         magnet = magnets[0] if len(magnets) == 1 else None
         size = _finite_vector(getattr(getattr(magnet, "geometry", None), "size", None))
         expected_model = {"Ms": 1e6, "A": 1e-11, "Ku1": 1e6, "Ku2": 0., "Kc1": 0., "Kc2": 0., "Kc3": 0.,
+                          "Dind": 0., "Dbulk": 0., "rotated_interfacial_dmi": 0.,
+                          "temperature_K": 0., "spin_driven": False, "frozen_spins": False,
                           "axis": (0., 0., 1.),
                           "exchange": True, "demag": False, "uniform": True}
         authored_model = _authored_energy_model(magnet, problem)

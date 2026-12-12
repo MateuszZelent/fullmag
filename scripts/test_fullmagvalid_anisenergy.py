@@ -36,6 +36,10 @@ class AnisenergyScenarioTests(unittest.TestCase):
                 self.assertEqual(material["damping"], damping)
                 # Check the solver input as well as the editable direction in the authoring IR.
                 runtime = fm.Simulation(stages[index].problem).to_ir()
+                for source in (ir, runtime):
+                    dynamics = source["study"]["dynamics"]
+                    self.assertEqual(dynamics["kind"], "llg")
+                    self.assertEqual(dynamics["gyromagnetic_ratio"], 1.7595e11 * 4e-7 * math.pi)
                 m0 = runtime["magnets"][0]["initial_magnetization"]
                 self.assertEqual(m0["kind"], "uniform")
                 self.assertAlmostEqual(math.hypot(*m0["value"]), 1., places=14)

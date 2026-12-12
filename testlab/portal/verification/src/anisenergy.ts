@@ -1,6 +1,7 @@
 import type { FidelityCheckRecord, ResolvedSolverSpec } from "@testlab/contracts";
 
 export const ENERGY_RATIO_CERTIFICATE = "portal_energy_ratio_v1";
+const REFERENCE_GAMMA = 1.7595e11 * 4e-7 * Math.PI;
 
 type JsonRecord = Record<string, unknown>;
 
@@ -17,6 +18,8 @@ function matchesModel(value: unknown) {
   const m = object(value);
   return m.Ms === 1e6 && m.A === 1e-11 && m.Ku1 === 1e6 && vector(m.axis, [0, 0, 1])
     && m.Ku2 === 0 && m.Kc1 === 0 && m.Kc2 === 0 && m.Kc3 === 0
+    && m.Dind === 0 && m.Dbulk === 0 && m.rotated_interfacial_dmi === 0
+    && m.temperature_K === 0 && m.spin_driven === false && m.frozen_spins === false
     && m.exchange === true && m.demag === false && m.uniform === true;
 }
 
@@ -78,7 +81,11 @@ function invalidMeasurement(evidence: EnergyEvidence): string | null {
       !Array.isArray(methods) || methods.length !== 2) return "energy_ratio_integration";
   for (const method of methods.map(object)) {
     const dt = method.dt_s;
-    if (method.authored !== name || method.planned !== name || method.resolved !== name ||
+    if (method.authored_llg !== true || method.precessional !== true ||
+        ![method.gamma, method.authored_gamma].every(g => typeof g === "number" && Number.isFinite(g)
+          && Math.abs(g - REFERENCE_GAMMA) <= 1e-14 * REFERENCE_GAMMA) ||
+        method.gamma !== object(methods[0]).gamma || method.authored_gamma !== object(methods[0]).authored_gamma ||
+        method.authored !== name || method.planned !== name || method.resolved !== name ||
         dt !== method.authored_dt_s || dt !== object(methods[0]).dt_s ||
         (dt !== null && (typeof dt !== "number" || !Number.isFinite(dt) || dt <= 0)) ||
         (requestedStepSeconds != null && (typeof dt !== "number" || !Number.isFinite(requestedStepSeconds)

@@ -66,6 +66,15 @@ Jednorodny film ma zerowe `Ku2` i `Kc1`–`Kc3` w $\mathrm{J/m^3}$ oraz nie ma
 wymuszeń polowych. Węzły FEM muszą obejmować wszystkie trzy wymiary filmu,
 a wszystkie elementy muszą należeć do magnesu.
 
+Obie fazy rozwiązują równanie LLG z precesją. Domyślna wartość MuMax3
+$\Gamma_\mathrm{LL}=1{,}7595\times10^{11}\,\mathrm{rad/(T\,s)}$ pochodzi
+z `external_solvers/3/engine/torque.go`. Zgodnie z [importerem Python](../packages/fullmag-py/src/fullmag/importers/mx3/emitter_observables.py)
+skrypt przelicza ją na $\gamma=\mu_0\Gamma_\mathrm{LL}$, gdzie w tej konwencji
+$\mu_0=4\pi\times10^{-7}\,\mathrm{T\,m/A}$. W obu etapach wykonawca i Hub
+porównują deklarację i plan z tą wartością z tolerancją względną $10^{-14}$
+na zapis liczby. Wyłączone są DMI (współczynniki zerowe w $\mathrm{J/m^2}$),
+szum termiczny ($0\,\mathrm K$), wymuszenia prądowe i zamrożenie spinów.
+
 Dla izolowanego filmu bez powietrza [generator](portal/orchestration/src/study-codegen.ts)
 przyjmuje jako rozmiar docelowy Tet4 medianę trzech wymiarów komórki FDM, tutaj
 $2\times10^{-9}\,\mathrm{m}$. Siatka pozostaje stała w całej serii 40, 20 i 10 fs.
@@ -85,6 +94,7 @@ Test `scripts/test_fullmagvalid_anisenergy.py` sprawdza `study.to_ir` dla obu et
 | film.alpha | kolejno $1$ i $0$, jednostka $1$ | materials[].damping |
 | film.m | oba przypisania przez fm.texture.uniform, kierunek $(1,0,0.1)$ normalizowany do długości $1$ przed integracją | magnets[].initial_magnetization |
 | study.cell | $(1,2,3)\times10^{-9}\,\mathrm{m}$ | backend_policy.discretization_hints.fdm.cell |
+| study.solver(gamma=…) | $221105{,}29095964963\,\mathrm{m/(A\,s)}$ | study.dynamics.gyromagnetic_ratio |
 | study.solver, study.save | RK4, domyślnie $2\times10^{-14}\,\mathrm{s}$, energia co $10^{-12}\,\mathrm{s}$ | study.dynamics, study.sampling |
 | study.tableautosave | numer kroku, czas w s, składowe magnetyzacji o jednostce $1$ i energie w J co $10^{-12}\,\mathrm{s}$ | study.sampling.table_autosave |
 

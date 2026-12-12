@@ -110,7 +110,8 @@ test("the catalog and reassigned energy samples bind exactly one dimensionless a
   for (const source of [anisenergy, reused]) {
     const translated = analyzeMx3Source(source);
     assert.deepEqual(translated.diagnostics, []);
-    assert.match(translated.study_py, /study\.solver\(integrator="rk4", fix_dt=2e-14\)/);
+    assert.match(translated.study_py, /^import math$/m);
+    assert.match(translated.study_py, /study\.solver\(integrator="rk4", fix_dt=2e-14, gamma=1\.7595e11 \* 4e-7 \* math\.pi\)/);
     const table = translated.study_py.indexOf('study.tableautosave(1e-12, quantities=["step", "t", "mx", "my", "mz", "e_total", "e_ani", "e_ex", "e_demag", "e_ext"])');
     assert.ok(table >= 0 && table < translated.study_py.indexOf("study.stages.add_run"));
     assert.equal(translated.study_py.match(/film\.m = fm\.texture\.uniform\(1\.0, 0\.0, 0\.1\)/g)?.length, 2);
@@ -123,6 +124,19 @@ test("the catalog and reassigned energy samples bind exactly one dimensionless a
     assert.equal(criterion.expected_value, 0);
     assert.ok(source.split("\n")[criterion.line - 1]?.startsWith("expect("));
   }
+});
+
+test("the MuMax3 energy criterion requires the reference dynamics even in compound statements", () => {
+  const check = (settings: string) => analyzeMx3Source(anisenergy.replace("Msat", settings + "\nMsat")).extracted_expects[0];
+  for (const change of [
+    "GammaLL = 2e11", "GammaLL *= 2", "DoPrecess = false", "Temp = 10", "Temp.SetRegion(1, 200)",
+    "J = vector(1e12,0,0)", "J.Add(mask, 1)", "FrozenSpins = 1", "Ku2 = 1e4", "Ku2.SetRegion(1, 1e5)",
+  ]) {
+    assert.ok(check("unused := 0; " + change)?.comparison_issue, change);
+  }
+  const canonical = check("GammaLL=1.7595e11\nDoPrecess=true\nTemp=0\nJ=vector(0,0,0)\nKu2=0\nFrozenSpins=0");
+  assert.equal(canonical?.comparison_issue, undefined);
+  assert.equal(canonical?.observable_key, "energy_ratio_R");
 });
 
 test("a label alone cannot bind a missing, stale or mismatched anisenergy measurement", () => {

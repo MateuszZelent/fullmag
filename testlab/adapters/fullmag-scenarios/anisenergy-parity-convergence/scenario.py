@@ -8,6 +8,8 @@ Matches MuMax3 ``reference.mx3`` (32 x 10 x 2, 1 x 2 x 3 nm cells):
 - Acceptance metric: energy_ratio_R = |(E2_1 - E2_0) / (E1_1 - E1_0)| <= 1e-6
 """
 
+import math
+
 import fullmag as fm
 
 DT = 20.0e-15
@@ -35,7 +37,8 @@ film.m = fm.texture.uniform(1.0, 0.0, 0.1)
 
 study.exchange()
 study.disable_demag()
-study.solver(integrator="rk4", fix_dt=DT)
+# MuMax3 GammaLL is given per tesla. Fullmag uses gamma per A/m.
+study.solver(integrator="rk4", fix_dt=DT, gamma=1.7595e11 * 4e-7 * math.pi)
 
 study.save("E_total", every=1.0e-12)
 study.save("E_ani", every=1.0e-12)

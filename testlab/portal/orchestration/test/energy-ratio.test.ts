@@ -21,12 +21,29 @@ test("the portal rejects extra anisotropy, field drives and wrong FEM dimensions
     };
     assert.equal(verify().passed, true);
     for (const source of ["authored", "native"]) {
-      for (const name of ["Ku2", "Kc1", "Kc2", "Kc3"]) {
+      for (const name of ["Ku2", "Kc1", "Kc2", "Kc3", "Dind", "Dbulk", "rotated_interfacial_dmi", "temperature_K"]) {
         const proof = verify<Record<string, Record<string, number>>>("stage_2_model", model => {
           model[source]![name] = 2e5;
         });
         assert.equal(proof.observed, "stage_2_model", source + " " + name);
       }
+      for (const name of ["spin_driven", "frozen_spins"]) {
+        const proof = verify<Record<string, Record<string, boolean>>>("stage_1_model", model => {
+          model[source]![name] = true;
+        });
+        assert.equal(proof.observed, "stage_1_model", source + " " + name);
+      }
+    }
+    const rounded = verify<object[]>("energy_ratio_integration", methods => {
+      for (const m of methods) Object.assign(m, { gamma: 221105.2909596496 });
+    });
+    assert.equal(rounded.passed, true);
+    for (const change of [{ gamma: 221100, authored_gamma: 221100 }, { gamma: null },
+                          { authored_gamma: 0 }, { authored_llg: false }, { precessional: false }]) {
+      const proof = verify<object[]>("energy_ratio_integration", methods => {
+        for (const m of methods) Object.assign(m, change);
+      });
+      assert.equal(proof.observed, "energy_ratio_integration");
     }
     assert.equal(verify<unknown[]>("stage_1_field", fields => { fields[1] = null; }).observed, "stage_1_field");
     if (discretization === "fem") {

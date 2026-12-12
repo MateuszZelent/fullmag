@@ -10,6 +10,7 @@ export function energyEvidence(target: string, drift = 1e-8, dtFs = 20, backend:
   const ids = [target + "-damped", target];
   const model = {
     Ms: 1e6, A: 1e-11, Ku1: 1e6, Ku2: 0, Kc1: 0, Kc2: 0, Kc3: 0,
+    Dind: 0, Dbulk: 0, rotated_interfacial_dmi: 0, temperature_K: 0, spin_driven: false, frozen_spins: false,
     axis: [0, 0, 1], exchange: true, demag: false, uniform: true,
   };
   const direction = [1, 0, 0.1];
@@ -27,6 +28,7 @@ export function energyEvidence(target: string, drift = 1e-8, dtFs = 20, backend:
     cells: [32, 10, 2], cell_m: [1e-9, 2e-9, 3e-9], active_cells: 640,
   }));
   check("energy_ratio_integration", ids.map(() => ({
+    authored_llg: true, precessional: true, gamma: 221105.29095964963, authored_gamma: 221105.29095964963,
     planned: "rk4", authored: "rk4", resolved: "rk4", dt_s: dtFs * 1e-15, authored_dt_s: dtFs * 1e-15,
   })));
   const stage_boundaries = ids.map((run_id, i) => {

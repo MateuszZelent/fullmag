@@ -15,6 +15,15 @@ from fullmagvalid_harness import _read_native_stage_provenance, _read_zarr_final
 
 GPU_A = "GPU-11111111-1111-1111-1111-111111111111"
 GPU_B = "GPU-22222222-2222-2222-2222-222222222222"
+GAMMA = 1.7595e11 * 4e-7 * math.pi
+
+
+class LLG(SimpleNamespace):
+    pass
+
+
+class TimeEvolution(SimpleNamespace):
+    pass
 
 
 def native_records(root, *, run_id="py-10-1", gpu=GPU_B):
@@ -56,9 +65,9 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
             mag = SimpleNamespace(name="film", geometry=SimpleNamespace(size=(32e-9, 20e-9, 6e-9)),
                                   material=SimpleNamespace(alpha=alpha, Ms=1e6, A=1e-11, Ku1=1e6, anisU=(0, 0, 1)),
                                   m0=SimpleNamespace(value=direction))
-            dynamics = SimpleNamespace(integrator="rk4", fixed_timestep=20e-15)
+            dynamics = LLG(integrator="rk4", fixed_timestep=20e-15, gamma=GAMMA)
             problem = SimpleNamespace(magnets=[mag], energy=[type("Exchange", (), {})()],
-                                      study=SimpleNamespace(dynamics=dynamics))
+                                      study=TimeEvolution(dynamics=dynamics))
             self.reset = (SimpleNamespace(object_id="film", region_id=None, initializer=mag.m0),)
             self.stages.append(SimpleNamespace(stage_id=f"run_{i}", problem=problem,
                                                default_until_seconds=1e-9, magnetization_assignments=self.reset if i else ()))
@@ -66,7 +75,7 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
                         "uniaxial_anisotropy_ku1": 1e6, "anisotropy_axis": [0., 0., 1.]}
             self.plans.append({"backend_plan": {"kind": "fdm", "material": material,
                                                 "grid": {"cells": [32, 10, 2]}, "cell_size": [1e-9, 2e-9, 3e-9],
-                                                "integrator": "rk4", "fixed_timestep": 20e-15,
+                                                "integrator": "rk4", "fixed_timestep": 20e-15, "gyromagnetic_ratio": GAMMA,
                                                 "enable_exchange": True, "enable_demag": False}})
             self.steps.append([
                 dict(time=0., e_total=-1e-19, mx=m[0], my=m[1], mz=m[2]),
@@ -183,6 +192,56 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
                              m["execution_provenance"].update(resolved_integrator="Heun"))
         with patch.object(self.stages[0].problem.study.dynamics, "fixed_timestep", 40e-15):
             self.assert_rejected("energy_ratio_integration")
+
+    def test_native_gamma_roundoff_does_not_change_the_reference(self):
+        for record in self.plans:
+            record["backend_plan"]["gyromagnetic_ratio"] = math.nextafter(GAMMA, 0)
+        self.assertEqual(self.execute()[0]["fidelity_status"], "verified")
+
+    def test_llg_precession_and_gamma_are_fixed_even_if_both_stages_agree(self):
+        plan = self.plans[1]["backend_plan"]
+        second = self.stages[1].problem
+        for change in ({"gyromagnetic_ratio": None}, {"gyromagnetic_ratio": GAMMA / 10}, {"relaxation": {}}):
+            with self.subTest(change=change), patch.dict(plan, change):
+                self.assert_rejected("energy_ratio_integration")
+        with patch.object(second.study.dynamics, "gamma", GAMMA / 10):
+            self.assert_rejected("energy_ratio_integration")
+        with patch.object(second, "study", SimpleNamespace(dynamics=second.study.dynamics)):
+            self.assert_rejected("energy_ratio_integration")
+        with patch.object(second.study, "dynamics", SimpleNamespace(**vars(second.study.dynamics))):
+            self.assert_rejected("energy_ratio_integration")
+        self.assert_rejected("energy_ratio_integration", edit_metadata=lambda m, i:
+                             m["execution_provenance"].update(llg_mode="pure_damping"))
+        for stage, record in zip(self.stages, self.plans):
+            stage.problem.study.dynamics.gamma = 221100.
+            record["backend_plan"]["gyromagnetic_ratio"] = 221100.
+        self.assert_rejected("energy_ratio_integration")
+
+    def test_no_dmi_thermal_forcing_spin_drives_or_frozen_spins(self):
+        problem = self.stages[0].problem
+        material = problem.magnets[0].material
+        for name in ("Dind", "Dbulk", "Dind_field", "Dbulk_field"):
+            with self.subTest(authored=name), patch.dict(vars(material), {name: 0.0007}):
+                self.assert_rejected("stage_1_model")
+        for name in ("temperature", "spin_torque", "current_modules", "spin_torques",
+                     "spin_transports", "magnetization_constraints"):
+            with self.subTest(authored=name), patch.dict(vars(problem), {name: 300 if name == "temperature" else [1]}):
+                self.assert_rejected("stage_1_model")
+        plan = self.plans[1]["backend_plan"]
+        for backend in ("fdm", "fem"):
+            if backend == "fem":
+                self.use_fem_plan()
+            plan.update(temperature=0., current_density=[0., 0., 0.], interfacial_dmi=0., bulk_dmi=0.)
+            self.assertEqual(self.execute(edit_metadata=lambda m, i:
+                             m["execution_provenance"].update(llg_mode="precessional"))[0]["fidelity_status"], "verified")
+            for source in (plan, plan["material"]):
+                for name in ("interfacial_dmi", "bulk_dmi", "rotated_interfacial_dmi"):
+                    with self.subTest(backend=backend, name=name), patch.dict(source, {name: 0.0007}):
+                        self.assert_rejected("stage_2_model")
+            for name in ("dind_field", "dbulk_field", "temperature", "current_density", "thermal_seed_config",
+                         "sot_current_density", "spin_torque_contract", "frozen_spins"):
+                with self.subTest(backend=backend, name=name), patch.dict(plan, {name: [1., 0., 0.] if name == "current_density" else 1}):
+                    self.assert_rejected("stage_2_model")
 
     def test_imported_uniform_texture_is_the_same_direction_as_the_catalog_initializer(self):
         preset = SimpleNamespace(preset_kind="uniform", params={"direction": [1., 0., 0.1]})

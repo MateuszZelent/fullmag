@@ -1418,9 +1418,15 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     for (const symbol of ["SetMesh", "SetGeom", "AddFieldTerm", "AddEdensTerm"]) {
       if (new RegExp(`^${symbol}\\s*\\(`, "i").test(statement)) recordOmittedPhysics(line, symbol);
     }
-    const cubic = statement.match(/^Kc([123])\s*(=(?!=)|\+=|-=|\*=|\/=|\+\+|--|\.\s*(?:Set|SetRegion)\s*\()([\s\S]*)$/i);
-    if (cubic && (cubic[2] !== "=" || !isMx3LiteralZero(cubic[3]!))) {
-      recordOmittedPhysics(line, `Kc${cubic[1]}`);
+    const setting = statement.match(/^(Kc[123]|Ku2|Temp|FrozenSpins|J|GammaLL|DoPrecess)\s*(=(?!=)|\+=|-=|\*=|\/=|\+\+|--|\.\s*(?:Set|SetRegion|Add)\s*\()([\s\S]*)$/i);
+    if (setting) {
+      const key = setting[1]!.toLowerCase();
+      const value = setting[3]!.trim();
+      const unchanged = key === "gammall" ? parseSimpleNumberExpr(value) === 1.7595e11
+        : key === "doprecess" ? value.toLowerCase() === "true"
+        : key === "j" ? parseMx3Vector3(value)?.every(x => x === 0)
+        : isMx3LiteralZero(value);
+      if (setting[2] !== "=" || !unchanged) recordOmittedPhysics(line, setting[1]!);
     }
     const regionalField = statement.match(/^B_ext\s*\.\s*(Add|SetRegion)\s*\(/i);
     if (regionalField) recordOmittedPhysics(line, `B_ext.${regionalField[1]}`);
@@ -1813,6 +1819,8 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   const fmtVec3 = (v: readonly [number, number, number]): string =>
     `(${formatPythonFloat(v[0])}, ${formatPythonFloat(v[1])}, ${formatPythonFloat(v[2])})`;
 
+  const expectKeys = new Set(assessedExpects.filter((e) => !e.comparison_issue).map((e) => e.observable_key));
+  const anisenergy = expectKeys.has("energy_ratio_R");
   const outLines: string[] = [
     '"""Auto-translated Fullmag physical study from MuMax3 (.mx3).',
     "",
@@ -1820,6 +1828,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     `domain: ${formatScaledNumber(lx)} x ${formatScaledNumber(ly)} x ${formatScaledNumber(lz)} m.`,
     '"""',
     "",
+    ...(anisenergy ? ["import math"] : []),
     "import fullmag as fm",
     "",
     'study = fm.study("mx3_translated_study")',
@@ -1868,13 +1877,13 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     outLines.push("study.disable_demag()");
   }
 
-  const expectKeys = new Set(assessedExpects.filter((e) => !e.comparison_issue).map((e) => e.observable_key));
   // Use the reference study's RK4 step only when MuMax3 leaves the step unspecified.
-  let configuredFixDt = effectiveStages[0]!.fixDt ?? (expectKeys.has("energy_ratio_R") ? 20e-15 : null);
+  let configuredFixDt = effectiveStages[0]!.fixDt ?? (anisenergy ? 20e-15 : null);
   const initialTimestep = configuredFixDt === null ? "" : ", fix_dt=" + formatScaledNumber(configuredFixDt);
-  outLines.push('study.solver(integrator="rk4"' + initialTimestep + ')');
+  const gamma = anisenergy ? ", gamma=1.7595e11 * 4e-7 * math.pi" : "";
+  outLines.push('study.solver(integrator="rk4"' + initialTimestep + gamma + ')');
 
-  const saveEvery = tableAutoSaveS ?? (expectKeys.has("energy_ratio_R") ? 1e-12 : 20.0e-12);
+  const saveEvery = tableAutoSaveS ?? (anisenergy ? 1e-12 : 20.0e-12);
   outLines.push("");
   outLines.push(`study.save("E_total", every=${formatScaledNumber(saveEvery)})`);
   if (ku1Val !== 0.0 || expectKeys.has("e_ani_final")) {
@@ -1893,7 +1902,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     outLines.push(`study.save("E_ext", every=${formatScaledNumber(saveEvery)})`);
   }
   outLines.push(`study.save("m", every=${formatScaledNumber(saveEvery)})`);
-  if (expectKeys.has("energy_ratio_R")) {
+  if (anisenergy) {
     // FEM exposes the measured initialization row in the physical-time table.
     outLines.push(`study.tableautosave(${formatScaledNumber(saveEvery)}, quantities=["step", "t", "mx", "my", "mz", "e_total", "e_ani", "e_ex", "e_demag", "e_ext"])`);
   }
