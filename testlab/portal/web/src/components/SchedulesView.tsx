@@ -7,6 +7,7 @@ import type {
   TestPipelineRecord,
   TestSuiteRecord,
 } from "@testlab/contracts";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { testlabApi } from "../api/client";
 
 export interface SchedulesViewProps {
@@ -18,14 +19,18 @@ export interface SchedulesViewProps {
   readonly selectedCheckout: string;
   readonly onRefresh: () => void;
   readonly onNotice: (msg: string) => void;
+  readonly onError: (msg: string) => void;
 }
 
 export function SchedulesView(props: SchedulesViewProps) {
   const [name, setName] = useState("");
   const [targetKind, setTargetKind] = useState<"scenario" | "suite" | "pipeline">("scenario");
   const [targetId, setTargetId] = useState("");
-  const [intervalMinutes, setIntervalMinutes] = useState(60);
+  const [intervalText, setIntervalText] = useState("60");
+  const intervalMinutes = Number(intervalText);
+  const validInterval = Number.isInteger(intervalMinutes) && intervalMinutes >= 1 && intervalMinutes <= 43200;
   const [timezone, setTimezone] = useState("Europe/Warsaw");
+  const [confirmTick, setConfirmTick] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const options =
@@ -37,7 +42,7 @@ export function SchedulesView(props: SchedulesViewProps) {
 
   const handleCreate = async () => {
     const resolvedTarget = targetId || options[0]?.id || "";
-    if (!name.trim() || !resolvedTarget || busy) return;
+    if (!name.trim() || !resolvedTarget || busy || !validInterval || !timezone.trim()) return;
     setBusy(true);
     try {
       const created = await testlabApi.createSchedule({
@@ -47,13 +52,13 @@ export function SchedulesView(props: SchedulesViewProps) {
         environment_id: props.selectedEnvId || null,
         target_checkout: props.selectedCheckout || null,
         interval_minutes: intervalMinutes,
-        timezone,
+        timezone: timezone.trim(),
       });
       setName("");
       props.onNotice(`Zapisano harmonogram '${created.name}' (co ${created.interval_minutes} min).`);
       props.onRefresh();
     } catch (err) {
-      props.onNotice(err instanceof Error ? `Błąd harmonogramu: ${err.message}` : "Błąd.");
+      props.onError(err instanceof Error ? `Błąd harmonogramu: ${err.message}` : "Błąd.");
     } finally {
       setBusy(false);
     }
@@ -64,6 +69,9 @@ export function SchedulesView(props: SchedulesViewProps) {
     try {
       await testlabApi.updateSchedule(sch.schedule_id, { enabled: !sch.enabled });
       props.onRefresh();
+      props.onNotice(sch.enabled ? "Wstrzymano harmonogram." : "Wznowiono harmonogram.");
+    } catch (error) {
+      props.onError("Nie udało się zmienić harmonogramu. " + (error instanceof Error ? error.message : ""));
     } finally {
       setBusy(false);
     }
@@ -79,6 +87,8 @@ export function SchedulesView(props: SchedulesViewProps) {
           : "Brak terminów wymagających uruchomienia w tej chwili.",
       );
       props.onRefresh();
+    } catch (error) {
+      props.onError("Nie udało się uruchomić zaległych zadań. " + (error instanceof Error ? error.message : ""));
     } finally {
       setBusy(false);
     }
@@ -101,17 +111,26 @@ export function SchedulesView(props: SchedulesViewProps) {
           className="fm-button fm-button--secondary"
           style={{ paddingInline: 10, fontSize: 12 }}
           disabled={busy}
-          onClick={() => void handleTick()}
+          onClick={() => setConfirmTick(true)}
         >
           <Play size={12} aria-hidden="true" />
-          <span>Sprawdź terminy teraz</span>
+          <span>Uruchom zaległe zadania</span>
         </button>
       </div>
 
+      <ConfirmDialog
+        open={confirmTick}
+        title="Uruchomić zaległe zadania?"
+        message="Hub sprawdzi terminy wszystkich aktywnych harmonogramów i doda zaległe zadania do kolejki."
+        confirmLabel="Sprawdź i uruchom"
+        onCancel={() => setConfirmTick(false)}
+        onConfirm={() => { setConfirmTick(false); void handleTick(); }}
+      />
+
       <div className="tl-form-grid" style={{ marginBottom: 12 }}>
         <div>
-          <label className="tl-label">Nazwa harmonogramu</label>
-          <input
+          <label htmlFor="schedule-name" className="tl-label">Nazwa harmonogramu</label>
+          <input id="schedule-name"
             className="tl-input"
             placeholder="np. Nocna regresja master"
             value={name}
@@ -119,8 +138,8 @@ export function SchedulesView(props: SchedulesViewProps) {
           />
         </div>
         <div>
-          <label className="tl-label">Typ celu</label>
-          <select
+          <label htmlFor="schedule-kind" className="tl-label">Typ celu</label>
+          <select id="schedule-kind"
             className="tl-select"
             value={targetKind}
             onChange={(e) => {
@@ -134,8 +153,8 @@ export function SchedulesView(props: SchedulesViewProps) {
           </select>
         </div>
         <div>
-          <label className="tl-label">Cel</label>
-          <select
+          <label htmlFor="schedule-target" className="tl-label">Cel</label>
+          <select id="schedule-target"
             className="tl-select"
             value={targetId || options[0]?.id || ""}
             onChange={(e) => setTargetId(e.target.value)}
@@ -146,19 +165,22 @@ export function SchedulesView(props: SchedulesViewProps) {
           </select>
         </div>
         <div>
-          <label className="tl-label">Interwał (minuty)</label>
-          <input
+          <label htmlFor="schedule-interval" className="tl-label">Interwał (minuty)</label>
+          <input id="schedule-interval"
             type="number"
             min={1}
             max={43200}
             className="tl-input"
-            value={intervalMinutes}
-            onChange={(e) => setIntervalMinutes(Math.max(1, Number(e.target.value) || 60))}
+            value={intervalText}
+            aria-invalid={!validInterval}
+            aria-describedby={validInterval ? undefined : "interval-error"}
+            onChange={(e) => setIntervalText(e.target.value)}
           />
+          {!validInterval && <p id="interval-error" className="tl-field-error">Podaj liczbę całkowitą od 1 do 43 200.</p>}
         </div>
         <div>
-          <label className="tl-label">Strefa czasowa</label>
-          <input
+          <label htmlFor="schedule-zone" className="tl-label">Strefa czasowa</label>
+          <input id="schedule-zone"
             className="tl-input"
             value={timezone}
             onChange={(e) => setTimezone(e.target.value)}
@@ -170,7 +192,7 @@ export function SchedulesView(props: SchedulesViewProps) {
         type="button"
         className="fm-button fm-button--primary"
         style={{ paddingInline: 12, marginBottom: 14 }}
-        disabled={busy || !name.trim() || options.length === 0}
+        disabled={busy || !name.trim() || !validInterval || !timezone.trim() || options.length === 0}
         onClick={() => void handleCreate()}
       >
         <Plus size={13} aria-hidden="true" />

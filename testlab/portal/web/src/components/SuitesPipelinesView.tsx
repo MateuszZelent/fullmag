@@ -41,6 +41,7 @@ export interface SuitesPipelinesViewProps {
   readonly onRefresh: () => void;
   readonly onOpenRun: (labRunId: string) => void;
   readonly onNotice: (msg: string) => void;
+  readonly onError: (msg: string) => void;
 }
 
 interface DraftStageRow {
@@ -83,7 +84,7 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
       props.onNotice(`Utworzono zestaw '${created.name}' (${created.scenario_ids.length} scenariuszy).`);
       props.onRefresh();
     } catch (err) {
-      props.onNotice(err instanceof Error ? `Błąd tworzenia zestawu: ${err.message}` : "Błąd zestawu.");
+      props.onError(err instanceof Error ? `Błąd tworzenia zestawu: ${err.message}` : "Błąd zestawu.");
     } finally {
       setBusy(false);
     }
@@ -106,7 +107,7 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
       props.onRefresh();
       if (res.runs[0]) props.onOpenRun(res.runs[0].lab_run_id);
     } catch (err) {
-      props.onNotice(err instanceof Error ? `Błąd uruchomienia zestawu: ${err.message}` : "Błąd.");
+      props.onError(err instanceof Error ? `Błąd uruchomienia zestawu: ${err.message}` : "Błąd.");
     } finally {
       setBusy(false);
     }
@@ -146,7 +147,7 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
       props.onNotice(`Utworzono pipeline '${created.name}' (${created.stages.length} etapów).`);
       props.onRefresh();
     } catch (err) {
-      props.onNotice(err instanceof Error ? `Błąd pipeline'u: ${err.message}` : "Błąd.");
+      props.onError(err instanceof Error ? `Błąd pipeline'u: ${err.message}` : "Błąd.");
     } finally {
       setBusy(false);
     }
@@ -172,7 +173,7 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
       props.onRefresh();
       if (res.pipeline_run.run_ids[0]) props.onOpenRun(res.pipeline_run.run_ids[0]);
     } catch (err) {
-      props.onNotice(err instanceof Error ? `Błąd startu pipeline'u: ${err.message}` : "Błąd.");
+      props.onError(err instanceof Error ? `Błąd startu pipeline'u: ${err.message}` : "Błąd.");
     } finally {
       setBusy(false);
     }
@@ -217,8 +218,8 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
 
         <div className="tl-form-grid" style={{ marginBottom: 10 }}>
           <div>
-            <label className="tl-label">Nazwa zestawu</label>
-            <input
+            <label htmlFor="suite-name" className="tl-label">Nazwa zestawu</label>
+            <input id="suite-name"
               className="tl-input"
               placeholder="np. Smoke Fullmag (Kontrakty + UI + FDM)"
               value={suiteName}
@@ -226,8 +227,8 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
             />
           </div>
           <div>
-            <label className="tl-label">Opis</label>
-            <input
+            <label htmlFor="suite-desc" className="tl-label">Opis</label>
+            <input id="suite-desc"
               className="tl-input"
               placeholder="Zakres zestawu"
               value={suiteDesc}
@@ -245,6 +246,7 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
                 type="button"
                 className={`tl-pill ${active ? "tl-pill--ui" : ""}`}
                 style={{ cursor: "pointer" }}
+                aria-pressed={active}
                 onClick={() => toggleScenario(s.scenario_id)}
               >
                 {active ? "✓ " : "+ "}
@@ -374,8 +376,8 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
         </div>
 
         <div className="tl-field" style={{ maxWidth: 420, marginBottom: 10 }}>
-          <label className="tl-label">Nazwa pipeline’u</label>
-          <input
+          <label htmlFor="pipeline-name" className="tl-label">Nazwa pipeline’u</label>
+          <input id="pipeline-name"
             className="tl-input"
             placeholder="np. Brama wydaniowa master (Unit → UI → Fizyka)"
             value={pipeName}

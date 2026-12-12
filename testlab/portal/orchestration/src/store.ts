@@ -10075,6 +10075,8 @@ export class TestLabStore {
   }
 
   enqueueImpactedScenarios(options: {
+    readonly scenario_ids?: readonly string[];
+    readonly expected_head_sha?: string | null;
     readonly ref_name?: string;
     readonly statuses?: readonly ("needs_rerun" | "never_run")[];
     readonly requested_by?: string;
@@ -10090,7 +10092,15 @@ export class TestLabStore {
     const remoteRef = this.getRemoteRef(refName);
     const targetCommit = remoteRef?.commit_sha ?? null;
 
-    const scenarios = this.listScenarios({ include_freshness: true, ref_name: refName });
+    if (options.expected_head_sha !== undefined && options.expected_head_sha !== targetCommit) {
+      throw new ConflictError("Rewizja gałęzi zmieniła się. Odśwież macierz i sprawdź listę testów.", "MATRIX_HEAD_CHANGED");
+    }
+    const selection = options.scenario_ids ? new Set(options.scenario_ids) : null;
+    const scenarios = this.listScenarios({ include_freshness: true, ref_name: refName })
+      .filter(scenario => !selection || selection.has(scenario.scenario_id));
+    if (selection && (!selection.size || scenarios.length !== selection.size)) {
+      throw new ValidationError("Wybór scenariuszy jest nieaktualny. Odśwież macierz.");
+    }
     const enqueued: LabRunRecord[] = [];
     const skipped: Array<{ scenario_id: string; reason: string }> = [];
 

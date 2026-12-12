@@ -7,7 +7,7 @@ import {
   Play,
   RefreshCw,
 } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 
 import type {
   ExecutionLane,
@@ -21,20 +21,32 @@ import { testlabApi, type RemoteStatusResponse } from "../api/client";
 import {
   formatUtcDateTime,
   laneLabel,
+  matrixSummaryFromCatalog,
+  selectMatrixReruns,
+  type FreshnessSummaryCounts,
   productAreaLabel,
   shortSha,
   testLevelLabel,
   verdictLabelPl,
 } from "../model/v2Helpers";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { FreshnessBadge } from "./FreshnessBadge";
 
+export interface MatrixRunSelection {
+  refName: string;
+  includeNeverRun: boolean;
+  ids: readonly string[];
+  head: string | null;
+}
+
 export interface RegressionMatrixViewProps {
+  readonly catalogCounts: FreshnessSummaryCounts | null;
   readonly remoteStatus: RemoteStatusResponse | null;
   readonly syncingRemote: boolean;
   readonly rerunningImpacted: boolean;
   readonly refreshNonce?: number;
   readonly onSyncRemote: () => void;
-  readonly onRerunImpacted: (options: { refName: string; includeNeverRun: boolean }) => void;
+  readonly onRerunImpacted: (options: MatrixRunSelection) => void;
   readonly onOpenScenarioHistory: (scenarioId: string) => void;
   readonly onOpenRun: (labRunId: string) => void;
 }
@@ -78,34 +90,31 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
   const [freshnessFilter, setFreshnessFilter] = useState<ScenarioFreshnessStatus | "untested" | "">("");
   const [includeNeverRun, setIncludeNeverRun] = useState(false);
 
-  const [matrix, setMatrix] = useState<RegressionMatrixResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [selection, setSelection] = useState<MatrixRunSelection | null>(null);
+  const [revision, retry] = useState(0);
+  const [reply, setReply] = useState<{ key: string; value?: RegressionMatrixResponse; error?: string }>();
   const captionId = useId();
-
-  const loadMatrix = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const data = await testlabApi.getRegressionMatrix({
-        branch,
-        test_level: testLevel || undefined,
-        product_area: productArea || undefined,
-        purpose: purpose || undefined,
-        lane: lane || undefined,
-        limit_commits: 12,
-      });
-      setMatrix(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Nie udało się załadować macierzy regresji.");
-    } finally {
-      setLoading(false);
-    }
-  }, [branch, lane, productArea, purpose, testLevel]);
+  const key = JSON.stringify([branch, testLevel, productArea, purpose, lane, props.refreshNonce, revision]);
+  const loading = reply?.key !== key;
+  const matrix = loading ? null : reply?.value;
+  const error = !loading && reply?.error;
 
   useEffect(() => {
-    void loadMatrix();
-  }, [loadMatrix, props.refreshNonce]);
+    let active = true;
+    void testlabApi.getRegressionMatrix({
+      branch,
+      test_level: testLevel || undefined,
+      product_area: productArea || undefined,
+      purpose: purpose || undefined,
+      lane: lane || undefined,
+      limit_commits: 12,
+    }).then(value => {
+      if (active) setReply({ key, value });
+    }).catch(err => {
+      if (active) setReply({ key, error: err instanceof Error ? err.message : "Błąd połączenia." });
+    });
+    return () => { active = false; };
+  }, [key, branch, lane, productArea, purpose, testLevel]);
 
   const visibleRows = useMemo(() => {
     if (!matrix) return [];
@@ -119,22 +128,33 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
     return matrix.rows.filter((r) => (r.freshness?.status ?? "never_run") === freshnessFilter);
   }, [freshnessFilter, matrix]);
 
-  const masterRef = props.remoteStatus?.master ?? null;
   const availableBranches = props.remoteStatus?.branches ?? [];
-  const summary = matrix?.summary ?? {
-    total_scenarios: 0,
-    current_count: 0,
-    stale_unrelated_count: 0,
-    needs_rerun_count: 0,
-    never_run_count: 0,
-    unknown_count: 0,
-  };
-  const rerunActionCount =
-    summary.needs_rerun_count + (includeNeverRun ? summary.never_run_count : 0);
+  const headRef = branch === "master" ? props.remoteStatus?.master :
+    availableBranches.find(ref => ref.ref_name === branch);
+  const unfilteredMaster = branch === "master" && !testLevel && !productArea && !purpose && !lane;
+  const summary = matrix?.summary ?? (unfilteredMaster ? matrixSummaryFromCatalog(props.catalogCounts) : null);
+  const rerunIds = selectMatrixReruns(visibleRows, includeNeverRun);
+  const rerunActionCount = rerunIds.length;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }} data-testid="regression-matrix-view">
-      {/* Continuous Remote Monitor & Impact Control Card */}
+      <ConfirmDialog
+        open={!!selection}
+        title="Dodać wybrane testy do kolejki?"
+        message={`Wybrano ${selection?.ids.length} z widocznych testów dla gałęzi ${selection?.refName} ${selection?.head ? "(" + shortSha(selection.head) + ")" : ""}. Hub sprawdzi ponownie aktualność testów przed zleceniem.`}
+        confirmLabel="Dodaj do kolejki"
+        onCancel={() => setSelection(null)}
+        onConfirm={() => { if (selection) props.onRerunImpacted(selection); setSelection(null); }}
+      />
+      {error && <div className="tl-alert tl-alert--danger" role="alert">
+        Nie udało się pobrać macierzy. {error}{" "}
+        <button type="button" className="fm-button fm-button--secondary" onClick={() => retry(n => n + 1)}>
+          Spróbuj ponownie
+        </button>
+      </div>}
+      {!matrix && summary && <p role="status" className="tl-matrix-source">
+        Liczniki z katalogu dla <code>origin/master</code>. {loading && "Pobieranie wyników…"}
+      </p>}
       <div className="tl-surface-card">
         <div className="tl-matrix-monitor-head">
           <div style={{ minWidth: 0 }}>
@@ -148,15 +168,15 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
               ) : null}
             </div>
             <p className="tl-surface-card__subtitle" style={{ marginTop: 4 }}>
-              {masterRef ? (
+              {headRef ? (
                 <>
-                  Aktualny zdalny <code>origin/master</code>:{" "}
-                  <strong><code>{shortSha(masterRef.commit_sha)}</code></strong>{" "}
-                  ({formatUtcDateTime(masterRef.commit_date)})
-                  {masterRef.commit_title ? ` — ${masterRef.commit_title}` : ""}
+                  Rewizja <code>origin/{branch}</code>{" "}
+                  <strong><code>{shortSha(headRef.commit_sha)}</code></strong>{" "}
+                  ({formatUtcDateTime(headRef.commit_date)})
+                  {headRef.commit_title ? ` — ${headRef.commit_title}` : ""}
                 </>
               ) : (
-                "Brak zsynchronizowanego zdalnego HEAD. Kliknij „Synchronizuj remote” lub uruchom lokalny provisioner z dostępem do Git."
+                "Nie znamy bieżącej rewizji gałęzi. Zsynchronizuj repozytorium, aby ją pobrać."
               )}
             </p>
             {props.remoteStatus?.last_sync ? (
@@ -184,22 +204,24 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
                 className={props.syncingRemote ? "tl-spin" : undefined}
                 aria-hidden="true"
               />
-              <span>{props.syncingRemote ? "Synchronizacja…" : "Synchronizuj remote"}</span>
+              <span>{props.syncingRemote ? "Synchronizacja…" : "Synchronizuj repozytorium"}</span>
             </button>
 
             <button
               type="button"
-              className={`fm-button ${summary.needs_rerun_count > 0 ? "fm-button--danger" : "fm-button--primary"}`}
+              className="fm-button fm-button--primary"
               style={{ paddingInline: 14 }}
               disabled={props.rerunningImpacted || rerunActionCount === 0}
-              onClick={() => props.onRerunImpacted({ refName: branch, includeNeverRun })}
+              onClick={() => matrix && setSelection({
+                refName: branch, includeNeverRun, ids: rerunIds, head: matrix.remote_head_sha,
+              })}
               data-testid="matrix-rerun-impacted-btn"
             >
               <Play size={13} aria-hidden="true" />
               <span>
                 {props.rerunningImpacted
                   ? "Kolejkowanie…"
-                  : `Uruchom wszystkie wymagające powtórzenia (${rerunActionCount})`}
+                  : matrix ? `Uruchom widoczne testy (${rerunActionCount})` : "Uruchom widoczne testy"}
               </span>
             </button>
           </div>
@@ -220,7 +242,7 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
               <AlertOctagon size={15} aria-hidden="true" />
               <span>Wymagają powtórzenia</span>
             </div>
-            <strong className="tl-kpi-card__value">{summary.needs_rerun_count}</strong>
+            <strong className="tl-kpi-card__value">{summary?.needs_rerun_count ?? "—"}</strong>
             <span className="tl-kpi-card__hint">Zmiany bezpośrednio w kodzie objętym testem</span>
           </button>
 
@@ -237,7 +259,7 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
               <Clock size={15} aria-hidden="true" />
               <span>Poza obszarem zmian</span>
             </div>
-            <strong className="tl-kpi-card__value">{summary.stale_unrelated_count}</strong>
+            <strong className="tl-kpi-card__value">{summary?.stale_unrelated_count ?? "—"}</strong>
             <span className="tl-kpi-card__hint">Nowsze commity bez wpływu na ścieżki testu</span>
           </button>
 
@@ -254,7 +276,7 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
               <CheckCircle2 size={15} aria-hidden="true" />
               <span>Aktualne na HEAD</span>
             </div>
-            <strong className="tl-kpi-card__value">{summary.current_count}</strong>
+            <strong className="tl-kpi-card__value">{summary?.current_count ?? "—"}</strong>
             <span className="tl-kpi-card__hint">Czysto zweryfikowane na aktualnym SHA</span>
           </button>
 
@@ -272,7 +294,7 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
               <span>Nieprzetestowane / brak diffu</span>
             </div>
             <strong className="tl-kpi-card__value">
-              {summary.never_run_count + summary.unknown_count}
+              {summary ? summary.never_run_count + summary.unknown_count : "—"}
             </strong>
             <span className="tl-kpi-card__hint">Brak czystego wyniku lub diffu na gałęzi</span>
           </button>
@@ -294,7 +316,7 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
               style={{ minHeight: 24, paddingInline: 8, fontSize: 11 }}
               onClick={() => setFreshnessFilter("")}
             >
-              Pokaż wszystkie statusy ({summary.total_scenarios})
+              Pokaż wszystkie statusy ({summary?.total_scenarios ?? "—"})
             </button>
           ) : null}
         </div>
@@ -308,7 +330,7 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
               Macierz regresji (Scenariusz × Kompilacja)
             </h3>
             <p className="tl-surface-card__subtitle" style={{ marginTop: 2 }}>
-              Kliknij nazwę scenariusza, aby otworzyć jego historię i analizę regresji, lub komórkę wyniku, aby przejść do próby.
+              Nazwa scenariusza otwiera historię. Wybierz wynik, aby zobaczyć przebieg próby.
             </p>
           </div>
 
@@ -395,14 +417,8 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
           </div>
         </div>
 
-        {error ? (
-          <div className="tl-alert" role="alert" style={{ marginBottom: 10 }}>
-            {error}
-          </div>
-        ) : null}
-
-        {loading && !matrix ? (
-          <p style={{ margin: 0, fontSize: 12, color: "var(--fm-text-muted)" }}>
+        {error ? null : loading ? (
+          <p role="status" className="tl-matrix-source">
             Ładowanie macierzy regresji…
           </p>
         ) : visibleRows.length === 0 ? (

@@ -49,6 +49,7 @@ import {
 } from "./api/client";
 import { useRunQueue } from "./hooks/useRunQueue";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { PortalNotice, usePortalNotice } from "./components/PortalNotice";
 import { AppHeader } from "./components/AppHeader";
 import { ApiTokensModal, GitHubAuthGate } from "./components/AuthGateAndTokens";
 import { HubUpdateModal } from "./components/HubUpdateModal";
@@ -58,7 +59,7 @@ import { EnvironmentsView } from "./components/EnvironmentsView";
 import { FullmagCodeEditor } from "./components/FullmagCodeEditor";
 import { LeftNavigationPanel } from "./components/LeftNavigationPanel";
 import { QueueView } from "./components/QueueView";
-import { RegressionMatrixView } from "./components/RegressionMatrixView";
+import { RegressionMatrixView, type MatrixRunSelection } from "./components/RegressionMatrixView";
 import { RightInspectorPanel } from "./components/RightInspectorPanel";
 import { ScenarioCard, type ScenarioCardSubTab } from "./components/ScenarioCard";
 import { ScenarioDraftForm } from "./components/ScenarioDraftForm";
@@ -289,7 +290,11 @@ export function App() {
   const [queueingRun, setQueueingRun] = useState(false);
   const [draftError, setDraftError] = useState<string | null>(null);
   const [draftIssues, setDraftIssues] = useState<readonly ValidationIssue[]>([]);
-  const [bannerNotice, setBannerNotice] = useState<string | null>(null);
+  const { notice, notify, reportProblem } = usePortalNotice();
+  const [portalError, setPortalError] = useState<string | null>(null);
+  const [managementError, setManagementError] = useState<string | null>(null);
+  const [managementRevision, setManagementRevision] = useState(0);
+  const portalSequence = useRef(0);
 
   const detailRequestSeqRef = useRef(0);
   const centerTabRef = useRef<CenterTabId>(centerTab);
@@ -321,14 +326,6 @@ export function App() {
       // Ignore persistence errors.
     }
   }, [layout]);
-
-  // Auto-dismiss transient success banners after 6s so they never stay pinned across tabs.
-  useEffect(() => {
-    if (!bannerNotice) return;
-    if (bannerNotice.startsWith("Błąd")) return;
-    const timer = window.setTimeout(() => setBannerNotice(null), 6000);
-    return () => window.clearTimeout(timer);
-  }, [bannerNotice]);
 
   // Collapse side panels cleanly on narrow viewports (< 900px) and right inspector below 1200px.
   useEffect(() => {
@@ -410,7 +407,7 @@ export function App() {
         setStudyLeftTool("tree");
         if (options?.enterStudio !== false && options?.openCardTab !== false) {
           setStudioOpen(true);
-          setBannerNotice(null);
+          notify(null);
           if (typeof window !== "undefined") {
             const url = new URL(window.location.href);
             url.searchParams.delete("run");
@@ -514,7 +511,11 @@ export function App() {
   }, [selectLeftSection]);
 
   const refreshPortal = useCallback(async (initial = false) => {
-    if (!initial) refreshRuns();
+    const sequence = ++portalSequence.current;
+    if (!initial) {
+      refreshRuns();
+      setManagementRevision(n => n + 1);
+    }
     try {
       const [
         statusData,
@@ -522,11 +523,6 @@ export function App() {
         scenarioData,
         eventData,
         workerData,
-        suiteData,
-        suiteRunData,
-        pipelineData,
-        pipelineRunData,
-        scheduleData,
         provData,
         remoteData,
         nodesData,
@@ -536,11 +532,6 @@ export function App() {
         testlabApi.listScenarios({ include_freshness: true, ref_name: "master" }),
         testlabApi.listEvents(80),
         testlabApi.listWorkers(),
-        testlabApi.listSuites().catch(() => [] as TestSuiteRecord[]),
-        testlabApi.listSuiteRuns().catch(() => [] as SuiteRunRecord[]),
-        testlabApi.listPipelines().catch(() => [] as TestPipelineRecord[]),
-        testlabApi.listPipelineRuns().catch(() => [] as PipelineRunRecord[]),
-        testlabApi.listSchedules().catch(() => [] as ScheduleRecord[]),
         testlabApi.listProvisionerCheckouts().catch(() => ({
           available: false,
           checkouts: [] as ProvisionerCheckoutInfo[],
@@ -550,17 +541,14 @@ export function App() {
         testlabApi.listRunnerNodes().catch(() => [] as RunnerNodeRecord[]),
       ]);
 
+      if (sequence !== portalSequence.current) return;
+      setPortalError(null);
       setConnected(true);
       setStatus(statusData);
       setEnvironments(envData);
       setScenarios(scenarioData);
       setEvents(eventData);
       setWorkers(workerData);
-      setSuites(suiteData);
-      setSuiteRuns(suiteRunData);
-      setPipelines(pipelineData);
-      setPipelineRuns(pipelineRunData);
-      setSchedules(scheduleData);
       setRemoteStatus(remoteData);
       const effectiveNodes = nodesData.length > 0 ? nodesData : (provData.nodes ?? []);
       setRunnerNodes(effectiveNodes);
@@ -589,9 +577,36 @@ export function App() {
         // Handled globally via setApiUnauthorizedHandler(markSessionExpired).
         return;
       }
+      if (sequence !== portalSequence.current) return;
       setConnected(false);
+      setPortalError("Nie udało się odświeżyć danych Hubu. " + (error instanceof Error ? error.message : ""));
     }
   }, [refreshRuns]);
+
+  // Management history is only needed when the corresponding view is open.
+  useEffect(() => {
+    if (!isAuthReady || (centerTab !== "suites" && centerTab !== "schedules")) return;
+    let active = true;
+    setManagementError(null);
+    void Promise.all([
+      testlabApi.listSuites(),
+      testlabApi.listPipelines(),
+      centerTab === "schedules" ? testlabApi.listSchedules() : null,
+      centerTab === "suites" ? testlabApi.listSuiteRuns() : null,
+      centerTab === "suites" ? testlabApi.listPipelineRuns() : null,
+    ]).then(([nextSuites, nextPipelines, nextSchedules, nextSuiteRuns, nextPipelineRuns]) => {
+      if (!active) return;
+      setSuites(nextSuites);
+      setPipelines(nextPipelines);
+      if (nextSchedules) setSchedules(nextSchedules);
+      if (nextSuiteRuns) setSuiteRuns(nextSuiteRuns);
+      if (nextPipelineRuns) setPipelineRuns(nextPipelineRuns);
+    }).catch(error => {
+      if (active) setManagementError("Nie udało się pobrać danych tego widoku. " +
+        (error instanceof Error ? error.message : ""));
+    });
+    return () => { active = false; };
+  }, [centerTab, isAuthReady, managementRevision]);
 
   const markSessionExpired = useCallback(() => {
     setTokensModalOpen(false);
@@ -643,6 +658,7 @@ export function App() {
   useEffect(() => {
     if (!isAuthReady) return;
     void refreshPortal(true);
+    return () => { portalSequence.current++; };
   }, [isAuthReady, refreshPortal]);
 
   // Global live SSE subscription so queue, status bar, runs, events, and pipeline runs update automatically.
@@ -890,8 +906,6 @@ export function App() {
 
   const handleCloseTokensModal = useCallback(() => {
     setTokensModalOpen(false);
-    setHubUpdateModalOpen(false);
-    setHubUpdateStatus(null);
   }, []);
 
   const handleLogout = useCallback(async () => {
@@ -1057,7 +1071,7 @@ export function App() {
       setDraftDirty(false);
       setDraftError(null);
       setDraftIssues([]);
-      setBannerNotice(null);
+      notify(null);
       setCenterTab(mode === "solver_headless" ? "wizard" : "draft");
       const envForMode = resolveCompatibleEnvironment(environments, mode, null, "");
       if (envForMode) setSelectedEnvId(envForMode.environment_id);
@@ -1077,7 +1091,7 @@ export function App() {
     setDraftDirty(false);
     setDraftError(null);
     setDraftIssues([]);
-    setBannerNotice(null);
+    notify(null);
     setCenterTab("draft");
   }, [selectedScenario, selectedVersionId]);
 
@@ -1122,7 +1136,7 @@ export function App() {
       setEditingScenarioId(null);
       setDraftDirty(false);
       setCenterTab("card");
-      setBannerNotice(
+      notify(
         `Zapisano ${saved.scenario_id} jako wersję ${saved.latest_version_id} w bazie SQLite.`,
       );
       await refreshPortal();
@@ -1146,12 +1160,12 @@ export function App() {
     setSyncingRemote(true);
     try {
       const res = await testlabApi.syncRemote();
-      setBannerNotice(
+      notify(
         `Zsynchronizowano remote (${res.summary.refs_synced} gałęzi, ${res.summary.prs_synced} PR, ${res.summary.diffs_synced} diffów, ${res.summary.ci_reports_ingested} raportów CI).`,
       );
       await refreshPortal();
     } catch (error) {
-      setBannerNotice(
+      reportProblem(
         error instanceof Error
           ? `Błąd synchronizacji remote: ${error.message}`
           : "Błąd synchronizacji remote.",
@@ -1162,29 +1176,27 @@ export function App() {
   }, [refreshPortal, syncingRemote]);
 
   const handleRerunImpacted = useCallback(
-    async (options: { refName: string; includeNeverRun: boolean }) => {
+    async (options: MatrixRunSelection) => {
       if (rerunningImpacted) return;
       setRerunningImpacted(true);
-      setBannerNotice(null);
+      notify(null);
       try {
         const res = await testlabApi.rerunImpactedScenarios({
           ref_name: options.refName || "master",
           include_never_run: options.includeNeverRun,
+          scenario_ids: options.ids,
+          expected_head_sha: options.head,
           force_rerun: false,
         });
-        setBannerNotice(
-          res.enqueued.length > 0
-            ? `Dodano do kolejki ${res.enqueued.length} testów wymagających powtórzenia (${res.ref_name}${res.target_commit ? ` @ ${res.target_commit.slice(0, 8)}` : ""})${res.skipped.length > 0 ? ` · pominięto: ${res.skipped.length}` : ""}.`
-            : res.skipped.length > 0
-              ? `Nie zakolejkowano nowych testów (pominięto: ${res.skipped.length}).`
-              : "Brak testów wymagających powtórzenia dla wybranej gałęzi.",
+        const skipped = res.skipped.length;
+        notify(
+          `Zlecono ${res.enqueued.length} z ${options.ids.length} testów na gałęzi ${res.ref_name}.` +
+            (skipped ? ` Pominięto ${skipped}. ${res.skipped[0]?.reason ?? ""}` : ""),
+          skipped ? "warn" : res.enqueued.length ? "ok" : "info",
         );
         await refreshPortal();
-        if (res.enqueued[0]) {
-          setSelectedRunId(res.enqueued[0].lab_run_id);
-        }
       } catch (error) {
-        setBannerNotice(
+        reportProblem(
           error instanceof Error
             ? `Błąd masowego ponowienia: ${error.message}`
             : "Błąd masowego ponowienia.",
@@ -1215,7 +1227,7 @@ export function App() {
     ) => {
       if (queueingRun) return;
       setQueueingRun(true);
-      setBannerNotice(null);
+      notify(null);
       try {
         const detail =
           selectedScenario?.scenario_id === scenarioId
@@ -1248,7 +1260,7 @@ export function App() {
           targetVer.target,
         );
         if (!compatibleEnv) {
-          setBannerNotice(
+          reportProblem(
             `Brak zgodnego środowiska dla profilu '${effectiveProfile}' (tryb ${targetVer.mode}) — zlecenie wstrzymane bez fallbacku.`,
           );
           return;
@@ -1311,15 +1323,15 @@ export function App() {
         setBottomTab("events");
         const shaTag = res.run.requested_commit_sha ?? res.run.target_commit;
         if (res.dedup_status === "cache_hit") {
-          setBannerNotice(
+          notify(
             `Wynik pobrany z centralnego cache FullMagValid (${res.lab_run_id}${shaTag ? ` @ ${shaTag.slice(0, 8)}` : ""}) — commit został już czysto zweryfikowany.`,
           );
         } else if (res.dedup_status === "in_progress") {
-          setBannerNotice(
+          notify(
             `Podpięto do już trwającego uruchomienia ${res.lab_run_id} na tym samym commicie.`,
           );
         } else {
-          setBannerNotice(
+          notify(
             `Zlecono ${res.lab_run_id} w środowisku ${compatibleEnv.name}${shaTag ? ` @ ${shaTag.slice(0, 8)}` : ""}${res.run.requested_ref ? ` (${res.run.requested_ref})` : ""}.`,
           );
         }
@@ -1328,7 +1340,7 @@ export function App() {
         if (error instanceof ApiClientError && error.status >= 400 && error.status < 500) {
           runIdemRef.current = null;
         }
-        setBannerNotice(
+        reportProblem(
           error instanceof Error ? `Błąd kolejkowania: ${error.message}` : "Błąd kolejkowania.",
         );
       } finally {
@@ -1371,10 +1383,10 @@ export function App() {
     async (labRunId: string) => {
       try {
         await testlabApi.cancelRun(labRunId);
-        setBannerNotice(`Zarejestrowano anulowanie uruchomienia ${labRunId}.`);
+        notify(`Zarejestrowano anulowanie uruchomienia ${labRunId}.`);
         await refreshPortal();
       } catch (error) {
-        setBannerNotice(
+        reportProblem(
           error instanceof Error ? `Błąd anulowania: ${error.message}` : "Błąd anulowania.",
         );
       }
@@ -1385,12 +1397,12 @@ export function App() {
   const handleVerifyVersion = useCallback(
     async (versionId: string) => {
       setQueueingRun(true);
-      setBannerNotice(null);
+      notify(null);
       try {
         const qual = await testlabApi.startVersionQualification(versionId, {
           requested_by: "operator",
         });
-        setBannerNotice(
+        notify(
           `Uruchomiono kwalifikację ${qual.qualification_id} (${qual.required_passes}× RUN) dla ${versionId}.`,
         );
         await refreshPortal();
@@ -1398,7 +1410,7 @@ export function App() {
           await loadScenarioDetail(selectedScenario.scenario_id);
         }
       } catch (error) {
-        setBannerNotice(
+        reportProblem(
           error instanceof Error ? `Błąd kwalifikacji: ${error.message}` : "Błąd kwalifikacji.",
         );
       } finally {
@@ -1411,7 +1423,7 @@ export function App() {
   const handleActivateVersion = useCallback(
     async (versionId: string, criteriaApproved: boolean) => {
       setQueueingRun(true);
-      setBannerNotice(null);
+      notify(null);
       try {
         const res = await testlabApi.activateScenarioVersion(versionId, {
           expected_previous_version_id: selectedScenario?.active_version_id ?? null,
@@ -1420,10 +1432,10 @@ export function App() {
         });
         setSelectedScenario(res.scenario);
         setSelectedVersionId(versionId);
-        setBannerNotice(`Aktywowano wersję ${versionId} jako aktywną wersję scenariusza.`);
+        notify(`Aktywowano wersję ${versionId}.`);
         await refreshPortal();
       } catch (error) {
-        setBannerNotice(
+        reportProblem(
           error instanceof Error ? `Błąd aktywacji: ${error.message}` : "Błąd aktywacji.",
         );
       } finally {
@@ -1436,7 +1448,7 @@ export function App() {
   const handleRollbackVersion = useCallback(async () => {
     if (!selectedScenario) return;
     setQueueingRun(true);
-    setBannerNotice(null);
+    notify(null);
     try {
       const res = await testlabApi.rollbackScenarioVersion(selectedScenario.scenario_id, {
         expected_previous_version_id: selectedScenario.active_version_id,
@@ -1444,12 +1456,12 @@ export function App() {
       });
       setSelectedScenario(res.scenario);
       setSelectedVersionId(res.scenario.active_version_id);
-      setBannerNotice(
+      notify(
         `Cofnięto aktywną wersję do ${res.scenario.active_version_id ?? "poprzedniej"}.`,
       );
       await refreshPortal();
     } catch (error) {
-      setBannerNotice(
+      reportProblem(
         error instanceof Error ? `Błąd rollbacku: ${error.message}` : "Błąd rollbacku.",
       );
     } finally {
@@ -1460,19 +1472,19 @@ export function App() {
   const handleDeleteScenario = useCallback(
     async (scenarioId: string) => {
       setQueueingRun(true);
-      setBannerNotice(null);
+      notify(null);
       try {
         const res = await testlabApi.deleteScenario(scenarioId);
         if (selectedScenario?.scenario_id === scenarioId) {
           setSelectedScenario(null);
           setSelectedVersionId(null);
         }
-        setBannerNotice(
+        notify(
           `Usunięto scenariusz '${scenarioId}' (oraz ${res.removed_runs} powiązanych uruchomień).`,
         );
         await refreshPortal();
       } catch (error) {
-        setBannerNotice(
+        reportProblem(
           error instanceof Error ? `Błąd usuwania: ${error.message}` : "Błąd usuwania scenariusza.",
         );
       } finally {
@@ -1486,7 +1498,7 @@ export function App() {
     async (commitSha: string) => {
       if (!selectedScenario || queueingRun) return;
       setQueueingRun(true);
-      setBannerNotice(null);
+      notify(null);
       try {
         const activeVer =
           selectedScenario.versions.find((v) => v.version_id === selectedVersionId) ??
@@ -1508,12 +1520,12 @@ export function App() {
         setStudyFocus({ kind: "dag", nodeId: null });
         setScenarioCardSubTab("dag");
         setCampaignRefreshNonce((n) => n + 1);
-        setBannerNotice(
+        notify(
           `Zakolejkowano kampanię ${campaign.campaign_id} na rewizji ${commitSha.slice(0, 7)} (${campaign.execution_summary.total} zadań).`,
         );
         await refreshPortal();
       } catch (err) {
-        setBannerNotice(
+        reportProblem(
           err instanceof Error
             ? `Błąd uruchomienia serii na commicie: ${err.message}`
             : "Błąd uruchomienia serii na commicie.",
@@ -2064,31 +2076,16 @@ export function App() {
                             </div>
                           </div>
 
+                          {portalError && <PortalNotice notice={{
+                            tone: "danger", text: portalError, retry: () => void refreshPortal(),
+                          }} />}
+                          {managementError && (centerTab === "suites" || centerTab === "schedules") && (
+                            <PortalNotice notice={{
+                              tone: "danger", text: managementError, retry: () => setManagementRevision(n => n + 1),
+                            }} />
+                          )}
+                          {notice && <PortalNotice notice={notice} onDismiss={() => notify(null)} />}
                           <div className="tl-center-scroll" ref={centerScrollRef}>
-                            {bannerNotice ? (
-                              <div
-                                className="tl-alert tl-alert--ok"
-                                role="status"
-                                style={{
-                                  marginBottom: 12,
-                                  display: "flex",
-                                  justifyContent: "space-between",
-                                  alignItems: "center",
-                                  gap: 8,
-                                }}
-                              >
-                                <span>{bannerNotice}</span>
-                                <button
-                                  type="button"
-                                  className="fm-button fm-button--ghost"
-                                  style={{ minHeight: 22, paddingInline: 8, fontSize: 11 }}
-                                  onClick={() => setBannerNotice(null)}
-                                >
-                                  Zamknij
-                                </button>
-                              </div>
-                            ) : null}
-
                             {centerTab === "wizard" ? (
                               <StudyWizard
                                 targetRevision={targetRevision}
@@ -2125,7 +2122,7 @@ export function App() {
                                     url.searchParams.set("tab", nextTab);
                                     window.history.replaceState({}, "", url.toString());
                                   }
-                                  setBannerNotice(
+                                  notify(
                                     campaign
                                       ? `Utworzono badanie '${saved.scenario_id}' i zakolejkowano kampanię ${campaign.campaign_id} (${formatPolishCount(campaign.execution_summary.total, ["zadanie", "zadania", "zadań"])}).`
                                       : `Zapisano badanie '${saved.scenario_id}' (${saved.latest_version_id}).`,
@@ -2135,6 +2132,7 @@ export function App() {
                               />
                             ) : centerTab === "matrix" ? (
                               <RegressionMatrixView
+                                catalogCounts={initialPortalLoaded ? freshnessSummary : null}
                                 remoteStatus={remoteStatus}
                                 syncingRemote={syncingRemote}
                                 rerunningImpacted={rerunningImpacted}
@@ -2204,7 +2202,8 @@ export function App() {
                                 checkouts={checkouts}
                                 onRefresh={() => void refreshPortal()}
                                 onOpenRun={handleOpenRunInQueue}
-                                onNotice={setBannerNotice}
+                                onNotice={notify}
+                                onError={reportProblem}
                               />
                             ) : centerTab === "schedules" ? (
                               <SchedulesView
@@ -2215,7 +2214,8 @@ export function App() {
                                 selectedEnvId={selectedEnvId}
                                 selectedCheckout={selectedCheckout}
                                 onRefresh={() => void refreshPortal()}
-                                onNotice={setBannerNotice}
+                                onNotice={notify}
+                                onError={reportProblem}
                               />
                             ) : centerTab === "environments" ? (
                               <EnvironmentsView
@@ -2334,7 +2334,7 @@ export function App() {
                                     campaign,
                                     ...prev.filter((c) => c.campaign_id !== campaign.campaign_id),
                                   ]);
-                                  setBannerNotice(
+                                  notify(
                                     `Zakolejkowano kampanię ${campaign.campaign_id} (${formatPolishCount(campaign.execution_summary.total, ["zadanie", "zadania", "zadań"])}).`,
                                   );
                                   void refreshPortal();
@@ -2343,7 +2343,7 @@ export function App() {
                                   setScenarios((prev) => upsertScenarioRecord(prev, updated));
                                   setSelectedScenario(updated);
                                   setSelectedVersionId(newVerId);
-                                  setBannerNotice(
+                                  notify(
                                     `Zapisano nową rewizję badania ${newVerId} w bazie SQLite.`,
                                   );
                                   void refreshPortal();
@@ -2362,7 +2362,7 @@ export function App() {
                                 provisionMode={provisionMode}
                                 onSelectProvisionMode={setProvisionMode}
                               />
-                            ) : !initialPortalLoaded ? (
+                            ) : portalError && !initialPortalLoaded ? null : !initialPortalLoaded ? (
                               <div className="tl-surface-card tl-catalog-skeleton" aria-busy="true" data-testid="catalog-loading-skeleton">
                                 <div className="tl-skeleton tl-skeleton--title" />
                                 <div className="tl-skeleton tl-skeleton--subtitle" />

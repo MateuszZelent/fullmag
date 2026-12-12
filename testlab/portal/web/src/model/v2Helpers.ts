@@ -2,6 +2,7 @@ import type {
   EvidenceTier,
   ExecutionLane,
   ProductArea,
+  RegressionMatrixRow,
   ProvisionerCheckoutInfo,
   ScenarioFreshnessRecord,
   ScenarioFreshnessStatus,
@@ -218,6 +219,24 @@ export function summarizeFreshnessCounts(
     never_run,
     unknown,
   };
+}
+
+export function matrixSummaryFromCatalog(counts: FreshnessSummaryCounts | null) {
+  return counts && {
+    total_scenarios: counts.total,
+    current_count: counts.current,
+    needs_rerun_count: counts.needs_rerun,
+    stale_unrelated_count: counts.stale_unrelated,
+    never_run_count: counts.never_run,
+    unknown_count: counts.unknown,
+  };
+}
+
+export function selectMatrixReruns(rows: readonly RegressionMatrixRow[], includeNeverRun: boolean): string[] {
+  return rows
+    .filter(row => row.freshness?.status === "needs_rerun" ||
+      (includeNeverRun && row.freshness?.status === "never_run"))
+    .map(row => row.scenario_id);
 }
 
 export interface ScenarioV2Filter {

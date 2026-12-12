@@ -281,6 +281,8 @@ export const testlabApi = {
   },
 
   rerunImpactedScenarios(input: {
+    scenario_ids?: readonly string[];
+    expected_head_sha?: string | null;
     ref_name?: string;
     include_never_run?: boolean;
     force_rerun?: boolean;

@@ -1035,11 +1035,23 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               ref_name?: string;
               include_never_run?: boolean;
               force_rerun?: boolean;
+              scenario_ids?: string[];
+              expected_head_sha?: string | null;
             }>(req);
+            if (body.scenario_ids !== undefined && (!Array.isArray(body.scenario_ids) ||
+                !body.scenario_ids.length || body.scenario_ids.some(id => typeof id !== "string" || !id.trim()))) {
+              throw new ValidationError("Wybierz co najmniej jeden scenariusz do ponowienia.");
+            }
+            if (body.expected_head_sha != null && (typeof body.expected_head_sha !== "string" ||
+                !/^[0-9a-f]{40}$/i.test(body.expected_head_sha))) {
+              throw new ValidationError("Nieprawidłowa rewizja macierzy.");
+            }
             const statuses: Array<"needs_rerun" | "never_run"> = body.include_never_run
               ? ["needs_rerun", "never_run"]
               : ["needs_rerun"];
             const out = store.enqueueImpactedScenarios({
+              scenario_ids: body.scenario_ids,
+              expected_head_sha: body.expected_head_sha,
               ref_name: body.ref_name ?? "master",
               statuses,
               requested_by: operatorPrincipal?.actorLogin ?? "operator",
