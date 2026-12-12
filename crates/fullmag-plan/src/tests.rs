@@ -12700,6 +12700,23 @@ fn fdm_bloch_slab_plans_signed_magnetic_spectrum_and_rejects_gpu_or_kz() {
 }
 
 #[test]
+fn fdm_bloch_slab_rejects_material_owned_dmi_and_anisotropy() {
+    let mut dmi = fdm_bloch_slab_problem();
+    dmi.materials[0].interfacial_dmi = Some(1.0e-3);
+    let error = plan(&dmi).expect_err("material-owned DMI cannot be ignored");
+    assert!(error.reasons.iter().any(|reason| {
+        reason.contains("Dzyaloshinskii–Moriya") && reason.contains("fallback=none")
+    }));
+
+    let mut anisotropy = fdm_bloch_slab_problem();
+    anisotropy.materials[0].cubic_anisotropy_kc2 = Some(1.0e4);
+    let error = plan(&anisotropy).expect_err("second-order cubic anisotropy cannot be ignored");
+    assert!(error.reasons.iter().any(|reason| {
+        reason.contains("material anisotropy") && reason.contains("fallback=none")
+    }));
+}
+
+#[test]
 fn fdm_eigenmodes_remain_explicitly_not_executable() {
     let mut encoded = serde_json::to_value(k0_periodic_airbox_fem_eigen_ir()).unwrap();
     encoded["materials"][0]["damping"] = serde_json::json!(0.0);

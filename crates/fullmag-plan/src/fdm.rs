@@ -7193,6 +7193,11 @@ pub(crate) fn plan_fdm_bloch_slab_eigen(
             "requires a 1 by 1 by Nz grid with 1..128 layers and count between 1 and Nz",
         ));
     }
+    if base.has_anisotropy_or_dmi() {
+        return Err(unsupported(
+            "material anisotropy and Dzyaloshinskii–Moriya terms are unsupported",
+        ));
+    }
     if base
         .active_mask
         .as_ref()
@@ -7207,10 +7212,6 @@ pub(crate) fn plan_fdm_bloch_slab_eigen(
         || base.current_density.is_some()
         || base.sot_current_density.is_some()
         || base.slonczewski_formula_version.is_some()
-        || base.material.uniaxial_anisotropy_ku1.is_some()
-        || base.material.uniaxial_anisotropy_ku2.is_some()
-        || base.material.ku1_field.is_some()
-        || base.material.cubic_anisotropy_kc1.is_some()
     {
         return Err(unsupported(
             "requires fully active cells with the slab's bulk exchange and demagnetization",

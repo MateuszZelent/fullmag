@@ -69,10 +69,19 @@ Akceptowana jest wyłącznie dodatnio określona sztywność. Dla rozkładu Chol
 
 ```{math}
 :label: fdm-bloch-eigen-coercivity
-\lambda_{\min}(K)\ge \frac{1}{\Vert L^{-1}\Vert_{\mathrm F}^{\,2}},
+\lambda_{\min}(K)\ge \frac{1}{\Vert L^{-1}\Vert_{\mathrm F}^{\,2}}-\Vert K-LL^{\mathsf H}\Vert_{\mathrm F},
 ```
 
-obliczone z normy Frobeniusa z niewielkim, zależnym od wymiaru marginesem zaokrągleń. Nieudany rozkład Cholesky lub niekończone, niedodatnie ograniczenie oznacza odrzucenie stanu jako niestabilnego albo numerycznie niecertyfikowalnego.
+obliczone z normy Frobeniusa z marginesem zaokrągleń zależnym od
+wymiaru. Przed wyznaczeniem ograniczenia solver wymaga skończonych
+dodatnich rzeczywistych pivotów czynnika $L$ (część urojona w granicy
+zaokrąglenia). Zespolony pierwiastek z ujemnego pivota może zwrócić
+wynik mimo ujemnej krzywizny. Błąd rekonstrukcji ogranicza tu
+wpływ obliczonej faktoryzacji na najmniejszą wartość własną.
+Niedodatni lub nieskończony wynik prowadzi do odrzucenia stanu.
+Ten warunek kwalifikuje lokalne minimum energii do redukcji
+hermitowskiej. Ujemna sztywność sama w sobie nie rozstrzyga
+stabilności dynamicznej zachowawczego LLG.
 
 Macierz J jest blokowo diagonalną rotacją styczną, z jednym blokiem J_2 na warstwę. Dla dodatniego gamma0 w m/(A s) i pól w A/m hermitowski operator częstości dla konwencji exp(+i omega t) wynosi
 
@@ -226,7 +235,7 @@ Validation errors (błędy walidacji) odrzucają pustą albo za dużą listę wa
 
 Dla N komórek z macierze styczne mają wymiar 2N. Moduł składa kolumny jakobianu pola przez zastosowanie dokładnych operatorów wymiany i demagnetyzacji do kartezjańskich wektorów bazy stycznej. Pole H0 w Γ oblicza tymi samymi operatorami, dodaje m0·H0 na przekątnej stycznej i mnoży przez Ms_i jedynie dynamiczne wejście demagnetyzacji, ponieważ operator pola oczekuje magnetyzacji w A/m.
 
-Przekształcona macierz K=W^(1/2) Hlin W^(-1/2) musi być hermitowska. Defekt jest mierzony i zwracany; dopiero po przejściu skalowanego progu FP64 są sprzężone wpisy górne i dolne uśredniane. Rozkład Cholesky ustanawia koercywność. Ograniczenie wynika z K^-1=L^-H L^-1 oraz ||K^-1||_2 ≤ ||L^-1||_F²; obliczona norma jest przed inwersją zwiększana marginesem zależnym od wymiaru.
+Przekształcona macierz K=W^(1/2) Hlin W^(-1/2) musi być hermitowska. Defekt jest mierzony i zwracany; dopiero po przejściu skalowanego progu FP64 są sprzężone wpisy górne i dolne uśredniane. Koercywność sprawdzamy po rozkładzie Cholesky. Od ograniczenia wynikającego z odwróconego czynnika odejmujemy normę błędu rekonstrukcji i margines zaokrąglenia.
 
 Hermitowski operator częstości jest diagonalizowany zespolonym rozkładem Schura nalgebra. Wektory dodatnich częstości są przenoszone rozwiązaniem trójkątnym przez L^H, następnie przez W^(-1/2) i bazę styczną. Residuum operatora hermitowskiego i oryginalnego pencil ewolucji liczone są osobno. Ograniczenie błędu częstości wynosi ||S y - omega y||_2 / ||y||_2 dla operatora dokładnie hermitowskiego.
 

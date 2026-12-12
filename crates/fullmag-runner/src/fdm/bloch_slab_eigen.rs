@@ -64,7 +64,7 @@ pub(crate) struct BlochSlabEigenmode {
 pub(crate) struct BlochSlabEigenSpectrum {
     pub wavevector_rad_per_m: [f64; 2],
     pub equilibrium_torque_max_a_per_m: f64,
-    /// Positive lower bound from `lambda_min(K) >= 1 / ||L^-1||_F^2`, `K = LLᴴ`.
+    /// Positive stiffness bound corrected for the computed factorization defect.
     pub stiffness_min_eigenvalue_lower_bound_a_per_m: f64,
     /// Maximum absolute defect before roundoff-level Hermitian symmetrization.
     pub weighted_hermiticity_defect_a_per_m: f64,
@@ -357,7 +357,22 @@ pub(crate) fn solve_fdm_bloch_slab(
             lower_bound_a_per_m: 0.0,
         })?;
     let lower = cholesky.l();
-    let stiffness_lower_bound = cholesky_inverse_frobenius_lower_bound(&lower);
+    // Complex sqrt can return an imaginary square root for a negative pivot.
+    if lower.diagonal().iter().any(|pivot| {
+        !pivot.re.is_finite()
+            || !pivot.im.is_finite()
+            || pivot.re <= 0.0
+            || pivot.im.abs() > 64.0 * f64::EPSILON * pivot.re
+    }) {
+        return Err(BlochSlabEigenError::NonPositiveStiffness {
+            lower_bound_a_per_m: 0.0,
+        });
+    }
+    let lower_adjoint = lower.adjoint();
+    let factor_defect = (&stiffness - &lower * &lower_adjoint).norm();
+    let rounding_margin = 64.0 * f64::EPSILON * dimension as f64 * stiffness_scale;
+    let stiffness_lower_bound =
+        cholesky_inverse_frobenius_lower_bound(&lower) - factor_defect - rounding_margin;
     if !stiffness_lower_bound.is_finite() || stiffness_lower_bound <= 0.0 {
         return Err(BlochSlabEigenError::NonPositiveStiffness {
             lower_bound_a_per_m: stiffness_lower_bound,
@@ -365,7 +380,6 @@ pub(crate) fn solve_fdm_bloch_slab(
     }
 
     let gyrotropic = tangent_rotation_matrix(request.layers.len());
-    let lower_adjoint = lower.adjoint();
     let l_h_j_l = &lower_adjoint * &gyrotropic * &lower;
     let mut frequency_operator = l_h_j_l * Complex::new(0.0, -request.gamma0_m_per_a_s);
     let frequency_hermiticity_defect = hermitian_defect(&frequency_operator);
@@ -778,7 +792,7 @@ mod tests {
         assert!(spectrum.modes[0]
             .frequency_error_bound_rad_per_s
             .is_finite());
-        assert!(spectrum.modes[0].pencil_residual_l2_per_s.is_finite());
+        assert!(spectrum.modes[0].pencil_residual_l2_per_s <= 1.0e-10 * actual);
         assert!(spectrum.stiffness_min_eigenvalue_lower_bound_a_per_m > 0.0);
     }
 
@@ -836,7 +850,8 @@ mod tests {
         request.include_demag = false;
         request.layers[0].exchange_stiffness_j_per_m = 0.0;
         request.bias_field_a_per_m = [-1.0e4, 0.0, 0.0];
-        let error = solve_fdm_bloch_slab(&request).expect_err("negative curvature is unstable");
+        let error = solve_fdm_bloch_slab(&request)
+            .expect_err("negative stiffness is outside the positive-energy spectrum");
         assert!(matches!(
             error,
             BlochSlabEigenError::NonPositiveStiffness { .. }
