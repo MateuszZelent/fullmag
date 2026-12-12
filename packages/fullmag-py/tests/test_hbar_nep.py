@@ -195,6 +195,22 @@ class HBARSHLayerTests(unittest.TestCase):
         np.testing.assert_allclose([root.value for root in result.roots], expected, rtol=1.0e-10, atol=1.0e-10)
         self.assertTrue(all(root.scaled_residual <= 1.0e-9 for root in result.roots))
 
+    def test_holomorphic_root_is_invariant_to_global_matrix_scale(self) -> None:
+        expected = 0.13 + 0.07j
+        contour = ComplexRectangle(-0.7, 0.8, -0.4, 0.4)
+        for scale in (1.0, 1.0e-16, 1.0e16):
+            with self.subTest(scale=scale):
+                result = solve_beyn_contour(
+                    lambda value: np.array([[scale * (np.exp(value) - np.exp(expected))]]),
+                    contour,
+                    quadrature_points=8,
+                    residual_tolerance=1.0e-12,
+                )
+                self.assertEqual(result.contour_rank, 1)
+                self.assertEqual(len(result.roots), 1, result)
+                self.assertAlmostEqual(result.roots[0].value, expected, delta=1.0e-12)
+                self.assertLessEqual(result.roots[0].scaled_residual, 1.0e-12)
+
     def test_rectangle_quadrature_nodes_lie_on_all_four_sides(self) -> None:
         contour = ComplexRectangle(-2.0, 3.0, -1.0, 4.0)
         nodes, weights = contour.midpoint_contour(64)

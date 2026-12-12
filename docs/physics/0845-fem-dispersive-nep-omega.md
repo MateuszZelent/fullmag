@@ -174,6 +174,11 @@ Węzły trapezowe leżą po równo na czterech bokach prostokątnego konturu.
 Każdy kandydat jest poprawiany rzutowanym
 Newtonem i zwracany wyłącznie po przejściu skalowanego residuum
 wartości osobliwej. Używany wskaźnik jest zdefiniowany jako
+Próg zdegenerowanego kroku Newtona porównuje
+$|\mathbf u^\dagger F'(\omega)\mathbf v|$
+z normą spektralną $\|F'(\omega)\|_2$.
+Jednorodne przeskalowanie całej macierzy zachowuje to kryterium
+oraz zwrócony prosty biegun.
 
 ```{math}
 :label: hbar-scaled-residual

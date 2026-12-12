@@ -347,8 +347,8 @@ def _refine_root(
         right = right_adjoint.conj().T[:, -1]
         numerator = np.vdot(left, matrix @ right)
         denominator = np.vdot(left, derivative @ right)
-        derivative_scale = max(float(np.linalg.norm(derivative, ord=2)), 1.0)
-        if abs(denominator) <= 100.0 * np.finfo(float).eps * derivative_scale:
+        derivative_scale = float(np.linalg.norm(derivative, ord=2))
+        if derivative_scale == 0.0 or abs(denominator) / derivative_scale <= 100.0 * np.finfo(float).eps:
             break
         correction = -numerator / denominator
         max_step = 0.5 * max(contour.real_span, contour.imag_span)
