@@ -974,6 +974,12 @@ fn spectral_pipeline_rejects_late_or_wrong_kind_sources_and_accepts_auto_oscilla
                 "current_density_a_per_m2": 1.0e11
             }),
         );
+        let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+            &mut input.study_pipeline.as_mut().unwrap().nodes[1]
+        else {
+            unreachable!();
+        };
+        payload.insert("orbit_method".into(), json!("hbm_s2"));
         input
     };
     let compile = |input| {
@@ -999,6 +1005,23 @@ fn spectral_pipeline_rejects_late_or_wrong_kind_sources_and_accepts_auto_oscilla
         &stability.arc_step_selector,
         fullmag_ir::FloquetArcStepSelectorIR::Selection(fullmag_ir::FloquetArcSelectionIR::Last)
     ));
+
+    // Legacy finite HBM scripts may leave the optional method unspecified.
+    // They resolve to HBM without rewriting their authored payload.
+    let mut inferred = auto_oscillator_pipeline();
+    let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+        &mut inferred.study_pipeline.as_mut().unwrap().nodes[1]
+    else {
+        unreachable!();
+    };
+    payload.remove("orbit_method");
+    let compiled = compile(inferred).unwrap();
+    let fullmag_ir::StudyIR::FloquetStability { stability, .. } =
+        &compiled.executions[1].stage.ir.study
+    else {
+        unreachable!();
+    };
+    assert_eq!(stability.orbit_method, None);
 
     let mut all_points = auto_oscillator_pipeline();
     let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =

@@ -301,7 +301,7 @@ install-cli install-cli-dev install-cli-static:
 				LD_LIBRARY_PATH="$$fem_native_root/backends/fem:$${FULLMAG_FDM_NATIVE_BUILD_ROOT:-}/backends/fdm:$${LD_LIBRARY_PATH:-}" \
 				cargo +nightly test --locked $$cargo_profile_args --no-default-features \
 				-p fullmag-ir -p fullmag-application -p fullmag-plan -p fullmag-runner -p fullmag-cli \
-				--features "$$contract_features" --lib --bin fullmag --test conservative_nonlinear_dispersion -- \
+				--features "$$contract_features" --lib --bin fullmag --test conservative_nonlinear_dispersion --no-fail-fast -- \
 				conservative_harmonic_balance nonlinear_orbit nonlinear_dispersion nonlinear_waveguide \
 				dispersive_nep driven_frc floquet_orbit_source floquet_stability waveguide_orbit \
 				autonomous_orbit auto_oscillator spin_torque_target_tests \
