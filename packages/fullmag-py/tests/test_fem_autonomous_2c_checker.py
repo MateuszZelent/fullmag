@@ -8,6 +8,7 @@ import pytest
 from examples.validation.check_fem_autonomous_2c import (
     BIAS,
     GAMMA,
+    autonomous_store,
     check_palc_metric,
     check_torque_support,
     check_turns,
@@ -254,3 +255,19 @@ def test_torque_is_bound_to_the_free_layer_and_never_acts_in_air(sot):
             continue
         with pytest.raises(ValueError, match="element mask"):
             check_torque_support(torque | {"active_element_mask": changed}, mask, markers, sot=sot)
+
+
+@pytest.mark.parametrize("parent", ["artifacts", "stages/stage_00_oscillator"])
+def test_accept_only_the_unique_published_store_for_the_cli_layout(tmp_path, parent):
+    name = "nonlinear_auto_oscillator.zarr"
+    store = tmp_path / parent / name
+    store.mkdir(parents=True)
+    run = {"outputs": [{"path": f"{parent}/{name}", "kind": "zarr_store"}]}
+    assert autonomous_store(tmp_path, run) == store
+    with pytest.raises(ValueError, match="one published"):
+        autonomous_store(tmp_path, {"outputs": []})
+    with pytest.raises(ValueError, match="one published"):
+        autonomous_store(tmp_path, {"outputs": run["outputs"] * 2})
+    (tmp_path / "stages" / "other" / name).mkdir(parents=True)
+    with pytest.raises(ValueError, match="one published"):
+        autonomous_store(tmp_path, run)

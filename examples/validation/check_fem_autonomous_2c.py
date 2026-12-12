@@ -571,13 +571,34 @@ def check_palc_metric(records, frames, volume):
     return float(np.max(defects))
 
 
+def autonomous_store(folder, run):
+    """Select the published 2C store in a standalone or multi-stage CLI run."""
+    name = "nonlinear_auto_oscillator.zarr"
+    stores = [
+        p
+        for pattern in (f"artifacts/{name}", f"stages/*/{name}")
+        for p in folder.glob(pattern)
+        if p.is_dir()
+    ]
+    listed = [
+        entry["path"]
+        for entry in run["outputs"]
+        if entry["kind"] == "zarr_store" and entry["path"].endswith("/" + name)
+    ]
+    require(
+        len(stores) == 1 and listed == [stores[0].relative_to(folder).as_posix()],
+        "expected one published autonomous orbit store",
+    )
+    return stores[0]
+
+
 def check_autonomous_2c(folder):
     run = json.loads((folder / "fullmag-run.json").read_bytes())
     require(
         run["status"] == "completed" and not (folder / ".fullmag-active.lock").exists(),
         "a closed and completed FEM run is required",
     )
-    (store,) = folder.glob("stages/*/nonlinear_auto_oscillator.zarr")
+    store = autonomous_store(folder, run)
     manifest = json.loads((store / "auto_oscillator_manifest.json").read_bytes())
     info = manifest["provenance"]
     require(
