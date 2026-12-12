@@ -1,0 +1,80 @@
+// One managed executable, with a fresh process for each existing CPU contract.
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int fem_conservative_orbit_contract_main();
+int fem_conservative_orbit_branch_contract_main();
+int fem_conservative_orbit_abi_contract_main();
+int fem_driven_orbit_contract_main();
+int fem_driven_orbit_abi_contract_main();
+int fem_periodic_orbit_field_contract_main();
+int fem_waveguide_orbit_field_contract_main();
+int fem_waveguide_orbit_abi_contract_main();
+int fem_floquet_hill_contract_main(int, char **);
+int fem_dispersive_nep_contract_main();
+
+namespace {
+int floquet()
+{
+    char name[] = "fem_floquet_hill_contract";
+    char *args[]{name, nullptr};
+    return fem_floquet_hill_contract_main(1, args);
+}
+
+constexpr struct Case {
+    const char *name;
+    int (*run)();
+} cases[]{
+    {"conservative-orbit", fem_conservative_orbit_contract_main},
+    {"conservative-branch", fem_conservative_orbit_branch_contract_main},
+    {"conservative-abi", fem_conservative_orbit_abi_contract_main},
+    {"driven-orbit", fem_driven_orbit_contract_main},
+    {"driven-abi", fem_driven_orbit_abi_contract_main},
+    {"periodic-field", fem_periodic_orbit_field_contract_main},
+    {"waveguide-field", fem_waveguide_orbit_field_contract_main},
+    {"waveguide-abi", fem_waveguide_orbit_abi_contract_main},
+    {"floquet-hill", floquet},
+    {"dispersive-nep", fem_dispersive_nep_contract_main},
+};
+
+bool run_isolated(char *executable, const char *name)
+{
+    char *args[]{executable, const_cast<char *>(name), nullptr};
+    pid_t pid{};
+    const int error = posix_spawn(&pid, "/proc/self/exe", nullptr, nullptr, args, environ);
+    if (error != 0) {
+        std::fprintf(stderr, "Cannot start %s: %s\n", name, std::strerror(error));
+        return false;
+    }
+    int status = 0;
+    pid_t child;
+    do {
+        child = waitpid(pid, &status, 0);
+    } while (child < 0 && errno == EINTR);
+    // A skip (77), abnormal exit or signal cannot qualify a package.
+    return child == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+} // namespace
+
+int main(int argc, char **argv)
+{
+    if (argc != 1) {
+        for (const auto &test : cases) {
+            if (argc == 2 && std::strcmp(test.name, argv[1]) == 0) {
+                return test.run();
+            }
+        }
+        return 2;
+    }
+    bool passed = true;
+    for (const auto &test : cases) {
+        const bool ok = run_isolated(argv[0], test.name);
+        std::fprintf(stderr, "fem-cpu-nonlinear %s %s\n", test.name, ok ? "PASS" : "FAIL");
+        passed &= ok;
+    }
+    return passed ? 0 : 1;
+}

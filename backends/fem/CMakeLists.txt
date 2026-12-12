@@ -1740,6 +1740,38 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
         tests/frequency_domain/waveguide_orbit_field_contract.cpp
     )
     add_fem_source_facade_contract(
+        fem_periodic_orbit_field_contract
+        tests/frequency_domain/periodic_orbit_field_contract.cpp
+    )
+    # Docker DEV attests exactly one executable. Compile the same CTest
+    # sources into that executable and isolate each PETSc/MPI lifetime in a
+    # separate invocation. The ordinary standalone targets are unchanged.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(fem_cpu_nonlinear_contract EXCLUDE_FROM_ALL
+            tests/frequency_domain/nonlinear_suite.cpp)
+        foreach(case IN ITEMS
+                fem_conservative_orbit_contract
+                fem_conservative_orbit_branch_contract
+                fem_conservative_orbit_abi_contract
+                fem_driven_orbit_contract
+                fem_driven_orbit_abi_contract
+                fem_periodic_orbit_field_contract
+                fem_waveguide_orbit_field_contract
+                fem_waveguide_orbit_abi_contract
+                fem_floquet_hill_contract
+                fem_dispersive_nep_contract)
+            get_target_property(case_source ${case} SOURCES)
+            get_target_property(case_libraries ${case} LINK_LIBRARIES)
+            get_target_property(case_includes ${case} INCLUDE_DIRECTORIES)
+            add_library(${case}_entry OBJECT EXCLUDE_FROM_ALL ${case_source})
+            target_compile_definitions(${case}_entry PRIVATE main=${case}_main)
+            target_include_directories(${case}_entry PRIVATE ${case_includes})
+            target_link_libraries(${case}_entry PRIVATE ${case_libraries})
+            target_link_libraries(fem_cpu_nonlinear_contract PRIVATE
+                ${case}_entry ${case_libraries})
+        endforeach()
+    endif()
+    add_fem_source_facade_contract(
         fem_shifted_ksp_true_convergence_contract
         tests/frequency_domain/shifted_ksp_true_convergence_test.cpp
     )

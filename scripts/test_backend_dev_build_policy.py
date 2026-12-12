@@ -73,7 +73,7 @@ def test_direct_compose_keeps_native_fem_release_for_backend_dev():
                     reason="The extracted Makefile recipe is a Linux-container regression")
 @pytest.mark.parametrize("contract_id", ["fem-demag-poisson", "fem-cuda-activity-trace",
                                         "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
-                                        "fem-cpu-pgbb-reuse", "fem-cuda-bb-exchange-mass",
+                                        "fem-cpu-pgbb-reuse", "fem-cpu-nonlinear", "fem-cuda-bb-exchange-mass",
                                         "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential"])
 def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(tmp_path, contract_id):
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
@@ -133,6 +133,14 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
 
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
+    fake_cargo = fake_bin / "cargo"
+    fake_cargo.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' \"$*\" >> \"$FAKE_CARGO_LOG\"\n"
+        "if [ \"$FAKE_CARGO_FAIL\" = \"1\" ]; then exit 6; fi\n",
+        encoding="utf-8",
+    )
+    fake_cargo.chmod(0o755)
     fake_cmake = fake_bin / "cmake"
     fake_cmake.write_text(
         "#!/bin/sh\n"
@@ -162,7 +170,7 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
     helper = tmp_path / "fake-native-contract-helper.py"
     helper.write_text("# fixture helper invoked by the Make recipe\n", encoding="utf-8")
 
-    def run_build(case_root, *, selector, fail=False):
+    def run_build(case_root, *, selector, fail=False, cargo_fail=False):
         native_root = case_root / "native-root"
         fem_build = native_root / "backends/fem"
         fem_build.mkdir(parents=True)
@@ -176,6 +184,9 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
             f"cmake_bin={shlex.quote(str(fake_cmake))}",
             "build_mode=cuda-fem-gpu",
             "cargo_profile_dir=backend-dev",
+            "cargo_profile_args='--profile backend-dev'",
+            "nvcc_bin=/fake/nvcc",
+            "build_incremental=1",
             f"cargo_target_dir={shlex.quote(str(case_root / 'cargo-target'))}",
             f"cargo_target_profile_dir={shlex.quote(str(case_root / 'cargo-target/backend-dev'))}",
             prebuild,
@@ -196,6 +207,9 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
             "FAKE_FEM_SELECTION": str(fem_build),
             "FAKE_FEM_LIBRARY": str(build_library),
             "FAKE_CMAKE_LOG": str(capture),
+            "FAKE_CARGO_LOG": str(case_root / "cargo.log"),
+            "FAKE_CARGO_FAIL": "1" if cargo_fail else "0",
+            "FULLMAG_FDM_NATIVE_BUILD_ROOT": str(case_root / "fdm-root"),
             "FAKE_CMAKE_FAIL": "1" if fail else "0",
         })
         return subprocess.run(
@@ -217,12 +231,28 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
         f"--build {changed_root / 'native-root'} --target {contract_id.replace('-', '_')}_contract --parallel 3"
     )
 
+    cargo_log = changed_root / "cargo.log"
+    if contract_id == "fem-cpu-nonlinear":
+        cargo_command = cargo_log.read_text(encoding="utf-8")
+        assert "+nightly test --locked --profile backend-dev" in cargo_command
+        assert "--features fullmag-runner/cuda fullmag-runner/fem-gpu" in cargo_command
+        assert "--test conservative_nonlinear_dispersion" in cargo_command
+        assert "nonlinear_orbit" in cargo_command and "floquet_orbit_source" in cargo_command
+        assert "autosave_zarr::tests" in cargo_command
+        rust_failed = tmp_path / "failed-rust"
+        rust_failed.mkdir()
+        result, packaged, _ = run_build(rust_failed, selector=contract_id, cargo_fail=True)
+        assert result.returncode == 6 and not packaged.exists()
+    else:
+        assert not cargo_log.exists()
+
     skipped_root = tmp_path / "skipped"
     skipped_root.mkdir()
     result, packaged_library, cmake_log = run_build(skipped_root, selector="")
     assert result.returncode == 0, result.stdout + result.stderr
     assert packaged_library.read_bytes() == b"pre-build-library"
     assert not cmake_log.exists()
+    assert not (skipped_root / "cargo.log").exists()
 
     failed_root = tmp_path / "failed"
     failed_root.mkdir()
