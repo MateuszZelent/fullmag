@@ -7,6 +7,14 @@
 
 namespace fullmag::fem::nonlinear {
 
+namespace detail {
+// Basis-invariant mismatch between two equal-dimensional complex subspaces.
+// This internal helper is also exercised by the native Floquet contract test.
+double floquet_hill_subspace_mismatch(
+    const std::vector<std::vector<std::complex<double>>> &left_basis,
+    const std::vector<std::vector<std::complex<double>>> &right_basis);
+} // namespace detail
+
 enum class FloquetHillOrbitKind {
     conservative_2a,
     driven_2b,

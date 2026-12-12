@@ -177,6 +177,13 @@ void solve_uniform_exchange_cone(double wave_number) {
               "leading fixed-Q FEM exponent must match the analytic complex exchange-cone mode");
     }
 
+    auto oversized = request;
+    oversized.phase_samples = 1u << 31u;
+    check(fullmag_fem_solve_waveguide_orbit_v1(
+              &oversized, output.data(), output.size(), &result, error.data(), error.size()) ==
+              FULLMAG_FEM_ERR_INVALID,
+          "The derived validation grid must fit the waveguide certificate");
+
     request.interrupt_poll = [](void *) { return 1; };
     const int cancelled = fullmag_fem_solve_waveguide_orbit_v1(
         &request, output.data(), output.size(), &result, error.data(), error.size());
@@ -240,6 +247,20 @@ void fixed_q_tw_abi_rejects_zero_carrier_wave_number()
     check(exponents == expected_exponents && multipliers == expected_multipliers &&
           std::memcmp(&certificate, certificate_sentinel.data(), sizeof(certificate)) == 0,
           "invalid zero-k0 analysis must leave output buffers and certificate untouched");
+
+    // Even with the invalid carrier, reject a phase grid that cannot encode
+    // its band before trying to interpolate or reading any orbit samples.
+    hill.hill_harmonics = 2u; // at least five saved phases
+    const int short_grid = fullmag_fem_solve_waveguide_floquet_hill_v1(
+        &carrier, &hill, 0.2, exponents.data(), exponents.size(),
+        multipliers.data(), multipliers.size(), &certificate,
+        error.data(), error.size());
+    check(short_grid == FULLMAG_FEM_ERR_INVALID &&
+          std::strstr(error.data(), "ABI request") != nullptr,
+          "an under-resolved phase grid must fail at the ABI boundary");
+    check(exponents == expected_exponents && multipliers == expected_multipliers &&
+          std::memcmp(&certificate, certificate_sentinel.data(), sizeof(certificate)) == 0,
+          "invalid phase grid must leave all outputs untouched");
 }
 
 } // namespace

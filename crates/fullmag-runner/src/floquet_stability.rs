@@ -132,6 +132,9 @@ pub fn run_planned_floquet_stability(
         ));
     }
     let mut backend = NativeFemBackend::create_for_coupled_spectral(&source.fem)?;
+    let periodic_nodes = periodic_driven_2b
+        .then(|| backend.periodic_floquet_node_count(&source.fem.mesh))
+        .transpose()?;
     let folder = output_dir.join("floquet_stability");
     fs::create_dir_all(output_dir).map_err(|e| error(e.to_string()))?;
     fs::create_dir(&folder).map_err(|e| error(e.to_string()))?;
@@ -217,11 +220,12 @@ pub fn run_planned_floquet_stability(
                     num_exponents: stability.num_exponents,
                     goldstone_multiplier_tol: stability.goldstone_multiplier_tol,
                 };
-                let result = if periodic_driven_2b {
+                let result = if let Some(independent_nodes) = periodic_nodes {
                     backend.solve_periodic_bloch_floquet_hill(
                         &samples,
                         &options,
                         *modulation_q,
+                        independent_nodes,
                         interrupt,
                     )?
                 } else {

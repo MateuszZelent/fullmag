@@ -1,6 +1,7 @@
 #include "fullmag_fem_floquet_hill.h"
 
 #include "backend_handle.hpp"
+#include "orbit_phase_grid.hpp"
 
 #include <algorithm>
 #include <array>
@@ -240,9 +241,10 @@ static int solve_floquet_hill_impl(
         out_multiplier_ri == nullptr || certificate == nullptr ||
         request->abi_version != FULLMAG_FEM_FLOQUET_HILL_ABI_V1 ||
         request->struct_size != sizeof(*request) || request->reserved != 0u ||
-        request->orbit_m_xyz == nullptr || request->phase_count == 0u ||
+        request->orbit_m_xyz == nullptr ||
         request->node_count == 0u || request->active_node_count == 0u ||
-        request->num_exponents == 0u ||
+        !fullmag::fem::valid_floquet_phase_grid(
+            request->phase_count, request->hill_harmonics, request->num_exponents) ||
         (request->orbit_kind != FULLMAG_FEM_FLOQUET_HILL_ORBIT_CONSERVATIVE_2A &&
          request->orbit_kind != FULLMAG_FEM_FLOQUET_HILL_ORBIT_DRIVEN_2B)) {
         set_error(handle, "Invalid FEM Floquet-Hill ABI request");

@@ -28,7 +28,9 @@ namespace {
 using Complex = std::complex<double>;
 constexpr double kTwoPi = 6.283185307179586476925286766559;
 constexpr std::size_t kMaximumComplexDimension = 512u;
-constexpr std::size_t kMaximumOperatorPhases = 128u;
+constexpr std::size_t kMaximumSavedPhases = 128u;
+// K=31 needs 4*(K+1)+1 points. Even input grids also round up to odd.
+constexpr std::size_t kMaximumOperatorPhases = kMaximumSavedPhases + 1u;
 constexpr std::size_t kMaximumCenteredFieldSamples = 2048u;
 constexpr std::size_t kMaximumFieldSamples = 4096u;
 constexpr double kRealifiedEigenTolerance = 1.0e-12;
@@ -209,7 +211,6 @@ struct EigenCandidate {
 struct Spectrum {
     std::size_t complex_dimension = 0u;
     std::size_t harmonics = 0u;
-    std::vector<Complex> hill_matrix;
     std::vector<EigenCandidate> raw_candidates;
     std::vector<EigenCandidate> unique_candidates;
 };
@@ -220,7 +221,7 @@ bool validate_problem(
     std::size_t &active_dof,
     std::string &error)
 {
-    if (problem.spin_count == 0u || problem.phase_count < 4u ||
+    if (problem.spin_count == 0u || problem.phase_count < 3u ||
         problem.hill_harmonics == 0u || problem.num_exponents == 0u ||
         problem.phase_rad == nullptr || problem.orbit_m_aos == nullptr ||
         problem.alpha_by_spin == nullptr || problem.field.evaluate_batch == nullptr) {
@@ -296,8 +297,12 @@ bool validate_problem(
         error = "requested Floquet exponent count exceeds the active tangent dimension";
         return false;
     }
-    if (problem.phase_count > kMaximumOperatorPhases) {
+    if (problem.phase_count > kMaximumSavedPhases) {
         error = "saved orbit phase count exceeds the Floquet-Hill reference limit of 128";
+        return false;
+    }
+    if (problem.hill_harmonics >= kMaximumOperatorPhases) {
+        error = "Floquet-Hill harmonic count exceeds the phase grid capacity";
         return false;
     }
     const std::size_t refinement_harmonics = problem.hill_harmonics + 1u;
@@ -313,7 +318,7 @@ bool validate_problem(
         ++operator_phase_count;
     }
     if (operator_phase_count > kMaximumOperatorPhases) {
-        error = "K-to-K+1 phase refinement exceeds the Floquet-Hill reference limit of 128";
+        error = "K-to-K+1 phase refinement exceeds the Floquet-Hill reference limit of 129";
         return false;
     }
     std::size_t field_samples = 0u;
@@ -333,7 +338,7 @@ bool validate_problem(
         }
     } else if (problem.fixed_q_bloch) {
         std::size_t fixed_q_columns = 0u;
-        if (!checked_product(tangent_dof, 4u * (problem.hill_harmonics + 1u),
+        if (!checked_product(tangent_dof, 2u * refinement_harmonics + 1u,
                              fixed_q_columns) ||
             fixed_q_columns == std::numeric_limits<std::size_t>::max()) {
             error = "fixed-Q Cartesian sideband field-work count overflows";
@@ -384,6 +389,7 @@ bool validate_problem(
     for (std::size_t phase = 0u; phase < problem.phase_count; ++phase) {
         const double expected = phase0 + source_step * static_cast<double>(phase);
         if (!std::isfinite(problem.phase_rad[phase]) ||
+            (phase != 0u && problem.phase_rad[phase] <= problem.phase_rad[phase - 1u]) ||
             std::abs(problem.phase_rad[phase] - expected) > phase_tolerance) {
             error = "Floquet-Hill requires a uniform phase grid on one period without a repeated endpoint";
             return false;
@@ -438,74 +444,67 @@ bool interpolate_orbit(
     }
 
     const std::size_t source_count = problem.phase_count;
-    std::vector<Complex> source_modes(source_count);
-    std::vector<Complex> harmonic_coefficients;
-    std::vector<int> harmonics;
-    for (std::size_t spin = 0u; spin < problem.spin_count; ++spin) {
-        for (std::size_t component = 0u; component < 3u; ++component) {
-            source_modes.assign(source_count, Complex{});
-            for (std::size_t mode_index = 0u; mode_index < source_count; ++mode_index) {
-                Complex coefficient{};
-                const bool nyquist = source_count % 2u == 0u &&
-                    mode_index == source_count / 2u;
-                const int harmonic = mode_index <= source_count / 2u
-                    ? static_cast<int>(mode_index)
-                    : static_cast<int>(mode_index) - static_cast<int>(source_count);
-                for (std::size_t phase = 0u; phase < source_count; ++phase) {
-                    const double relative = kTwoPi * static_cast<double>(phase) /
-                        static_cast<double>(source_count);
-                    const double value = problem.orbit_m_aos[
-                        (phase * problem.spin_count + spin) * 3u + component];
-                    if (!std::isfinite(value)) {
-                        error = "Floquet-Hill saved orbit contains a non-finite magnetization component";
-                        return false;
-                    }
-                    coefficient += value * std::exp(Complex(0.0, -harmonic * relative));
-                }
-                coefficient /= static_cast<double>(source_count);
-                if (nyquist) {
-                    source_modes[mode_index] = coefficient;
-                    // The real even-grid Nyquist component represents equal
-                    // positive and negative modes in the band-limited orbit.
-                    harmonic_coefficients.push_back(0.5 * coefficient);
-                    harmonics.push_back(-harmonic);
-                } else {
-                    source_modes[mode_index] = coefficient;
-                    harmonic_coefficients.push_back(coefficient);
-                    harmonics.push_back(harmonic);
-                }
-            }
-            if (source_count % 2u == 0u) {
-                const std::size_t nyquist_index = source_count / 2u;
-                harmonic_coefficients.push_back(0.5 * source_modes[nyquist_index]);
-                harmonics.push_back(static_cast<int>(source_count / 2u));
-            }
-            // The temporary lists are reset for each scalar sequence.
-            for (std::size_t phase = 0u; phase < operator_phase_count; ++phase) {
-                const double relative = kTwoPi * static_cast<double>(phase) /
-                    static_cast<double>(operator_phase_count);
-                Complex value{};
-                Complex derivative{};
-                for (std::size_t mode = 0u; mode < harmonic_coefficients.size(); ++mode) {
-                    const int harmonic = harmonics[mode];
-                    const Complex term = harmonic_coefficients[mode] *
-                        std::exp(Complex(0.0, harmonic * relative));
-                    value += term;
-                    derivative += Complex(0.0, static_cast<double>(harmonic)) * term;
-                }
-                const std::size_t index =
-                    (phase * problem.spin_count + spin) * 3u + component;
-                out.m_aos[index] = value.real();
-                out.dm_dtheta_aos[index] = derivative.real();
-                if (!std::isfinite(out.m_aos[index]) ||
-                    !std::isfinite(out.dm_dtheta_aos[index])) {
-                    error = "Floquet-Hill periodic orbit interpolation is non-finite";
-                    return false;
-                }
-            }
-            harmonic_coefficients.clear();
-            harmonics.clear();
+    const auto roots = [](std::size_t n) {
+        std::vector<Complex> result(n, Complex{1.0, 0.0});
+        for (std::size_t j = 1u; 2u * j < n; ++j) {
+            result[j] = std::polar(1.0, kTwoPi * static_cast<double>(j) /
+                static_cast<double>(n));
+            result[n - j] = std::conj(result[j]);
         }
+        if (n % 2u == 0u) {
+            result[n / 2u] = {-1.0, 0.0};
+        }
+        return result;
+    };
+    const auto source_roots = roots(source_count);
+    const auto operator_roots = roots(operator_phase_count);
+    const std::size_t stride = 3u * problem.spin_count;
+    std::vector<Complex> coefficients(source_count / 2u + 1u);
+    std::vector<double> deviations(source_count);
+    for (std::size_t component = 0u; component < stride; ++component) {
+        // Transform changes relative to the first value. The derivative of
+        // a constant sequence is then exactly zero, even on an odd grid.
+        const double anchor = problem.orbit_m_aos[component];
+        for (std::size_t phase = 0u; phase < source_count; ++phase) {
+            const double value = problem.orbit_m_aos[phase * stride + component];
+            if (!std::isfinite(value)) {
+                error = "Floquet-Hill saved orbit contains a non-finite magnetization component";
+                return false;
+            }
+            deviations[phase] = value - anchor;
+        }
+        for (std::size_t h = 0u; h < coefficients.size(); ++h) {
+            Complex sum{};
+            for (std::size_t phase = 0u; phase < source_count; ++phase) {
+                sum += deviations[phase] * std::conj(source_roots[(phase * h) % source_count]);
+            }
+            // Real harmonics come in conjugate pairs. DC and the even-grid
+            // Nyquist cosine occur once, the latter split equally across ±h.
+            const double multiplicity = h == 0u || 2u * h == source_count ? 1.0 : 2.0;
+            coefficients[h] = (multiplicity / static_cast<double>(source_count)) * sum;
+        }
+        for (std::size_t phase = 0u; phase < operator_phase_count; ++phase) {
+            double value = anchor + coefficients[0].real();
+            double derivative = 0.0;
+            for (std::size_t h = 1u; h < coefficients.size(); ++h) {
+                const Complex term = coefficients[h] *
+                    operator_roots[(phase * h) % operator_phase_count];
+                value += term.real();
+                derivative -= static_cast<double>(h) * term.imag();
+            }
+            if (!std::isfinite(value) || !std::isfinite(derivative)) {
+                error = "Floquet-Hill periodic orbit interpolation is non-finite";
+                return false;
+            }
+            out.m_aos[phase * stride + component] = value;
+            out.dm_dtheta_aos[phase * stride + component] = derivative;
+        }
+    }
+    if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a &&
+        std::all_of(out.dm_dtheta_aos.begin(), out.dm_dtheta_aos.end(),
+                    [](double x) { return x == 0.0; })) {
+        error = "an autonomous 2A orbit must have a nonzero phase tangent";
+        return false;
     }
 
     maximum_norm_error = 0.0;
@@ -629,7 +628,7 @@ bool evaluate_field(
         error = "Floquet-Hill FEM field callback received inconsistent phase-major buffers";
         return false;
     }
-    effective_field_aos.assign(value_count, 0.0);
+    effective_field_aos.assign(value_count, std::numeric_limits<double>::quiet_NaN());
     std::array<char, 1024> callback_error{};
     if (!problem.field.evaluate_batch(
             problem.field.user_context, 0.0, phase_rad.size(), problem.spin_count,
@@ -670,7 +669,8 @@ bool evaluate_bloch_field(
         error = "Floquet-Hill fixed-Q Bloch callback received inconsistent buffers";
         return false;
     }
-    effective_field_aos.assign(value_count, Complex{});
+    const double unset = std::numeric_limits<double>::quiet_NaN();
+    effective_field_aos.assign(value_count, Complex(unset, unset));
     std::array<char, 1024> callback_error{};
     const bool callback_ok = periodic_cell
         ? problem.periodic_cell_bloch_field.evaluate_batch(
@@ -725,9 +725,10 @@ bool certify_orbit_residual(
     const std::vector<double> &effective_field,
     double &out_relative_residual)
 {
-    double residual_squared = 0.0;
-    double derivative_squared = 0.0;
-    double rhs_squared = 0.0;
+    double residual_norm = 0.0;
+    double derivative_norm = 0.0;
+    double rhs_norm = 0.0;
+    const auto length = [](const Vec3 &v) { return std::hypot(v.x, v.y, v.z); };
     for (std::size_t phase = 0u; phase < orbit.phase_count; ++phase) {
         const Vec3 drive = rf_field_at(problem, orbit.phase_rad[phase]);
         for (std::size_t spin = 0u; spin < orbit.spin_count; ++spin) {
@@ -736,18 +737,33 @@ bool certify_orbit_residual(
             const Vec3 h = read_vec3(effective_field.data() + index) + drive;
             const Vec3 derivative = problem.angular_frequency_rad_s *
                 read_vec3(orbit.dm_dtheta_aos.data() + index);
+            if (!finite(m) || !finite(h) || !finite(derivative)) {
+                return false;
+            }
+            // For a stationary spin, only cancel a cross product covered
+            // component by component by FP64 product/subtraction error.
+            // A resolved transverse component has no longitudinal floor.
+            if (derivative.x == 0.0 && derivative.y == 0.0 && derivative.z == 0.0) {
+                const auto cancelled = [](double a, double b) {
+                    return std::abs(a - b) <= 4.0 * std::numeric_limits<double>::epsilon() *
+                        (std::abs(a) + std::abs(b));
+                };
+                if (cancelled(m.y * h.z, m.z * h.y) && cancelled(m.z * h.x, m.x * h.z) &&
+                    cancelled(m.x * h.y, m.y * h.x)) {
+                    continue;
+                }
+            }
             const Vec3 rhs = gilbert_rhs(
                 m, h, problem.alpha_by_spin[spin], problem.gamma0_m_per_a_s);
             const Vec3 residual = derivative - rhs;
-            residual_squared += dot(residual, residual);
-            derivative_squared += dot(derivative, derivative);
-            rhs_squared += dot(rhs, rhs);
+            residual_norm = std::hypot(residual_norm, length(residual));
+            derivative_norm = std::hypot(derivative_norm, length(derivative));
+            rhs_norm = std::hypot(rhs_norm, length(rhs));
         }
     }
-    const double scale = std::max(std::sqrt(derivative_squared), std::sqrt(rhs_squared));
-    out_relative_residual = std::sqrt(residual_squared) /
-        std::max(scale, std::numeric_limits<double>::min());
-    return std::isfinite(out_relative_residual);
+    const double scale = std::max(derivative_norm, rhs_norm);
+    out_relative_residual = scale == 0.0 ? 0.0 : residual_norm / scale;
+    return std::isfinite(out_relative_residual) && std::isfinite(scale);
 }
 
 Vec3 gilbert_directional_derivative(
@@ -764,6 +780,137 @@ Vec3 gilbert_directional_derivative(
         cross(m, delta_precession);
     return (-gamma0_m_per_a_s / (1.0 + alpha * alpha)) *
         (delta_precession + alpha * delta_damping);
+}
+
+std::vector<double> odd_phase_derivative_weights(std::size_t n)
+{
+    // The odd-grid Fourier derivative is skew circulant. Pair opposite
+    // offsets so a static frame has no numerical connection.
+    std::vector<double> weights(n / 2u + 1u);
+    for (std::size_t d = 1u; d < weights.size(); ++d) {
+        weights[d] = (d % 2u == 0u ? 0.5 : -0.5) /
+            std::sin(0.5 * kTwoPi * static_cast<double>(d) / static_cast<double>(n));
+    }
+    return weights;
+}
+
+bool build_tangent_connection(
+    const FloquetHillProblem &problem,
+    const OrbitSamples &orbit,
+    const TangentFrame &frame,
+    std::vector<double> &connection01,
+    std::string &error)
+{
+    const std::size_t n = orbit.phase_count;
+    if (n < 3u || n % 2u == 0u) {
+        error = "Floquet-Hill tangent connection requires an odd periodic phase grid";
+        return false;
+    }
+    const auto weights = odd_phase_derivative_weights(n);
+    connection01.resize(frame.e1.size());
+    for (std::size_t phase = 0u; phase < n; ++phase) {
+        if (interrupted(problem)) {
+            error = "Floquet-Hill tangent connection assembly interrupted";
+            return false;
+        }
+        for (std::size_t spin = 0u; spin < orbit.spin_count; ++spin) {
+            Vec3 de1{};
+            Vec3 de2{};
+            for (std::size_t d = 1u; d < weights.size(); ++d) {
+                const std::size_t left = ((phase + n - d) % n) * orbit.spin_count + spin;
+                const std::size_t right = ((phase + d) % n) * orbit.spin_count + spin;
+                de1 = de1 + weights[d] * (frame.e1[left] - frame.e1[right]);
+                de2 = de2 + weights[d] * (frame.e2[left] - frame.e2[right]);
+            }
+            const std::size_t index = phase * orbit.spin_count + spin;
+            // Keep the skew part of W^T Wdot to avoid an artificial dilation.
+            connection01[index] = 0.5 * problem.angular_frequency_rad_s *
+                (dot(frame.e1[index], de2) - dot(frame.e2[index], de1));
+            if (!std::isfinite(connection01[index])) {
+                error = "Floquet-Hill spectral tangent derivative is non-finite";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// For an instantaneous autonomous H(m), the measured base field supplies
+// a second derivative estimate in ONE direction: DH(m) m' = dH/dtheta.
+// A centered probe can lose enough digits here to split a neutral Jordan
+// pair. Use the spectral derivative only if the independent probe agrees
+// within its truncation/roundoff scale. All orthogonal JVPs are unchanged.
+bool refine_autonomous_phase_jvp(
+    const FloquetHillProblem &problem,
+    const OrbitSamples &orbit,
+    const TangentFrame &frame,
+    const std::vector<double> &base_field,
+    std::vector<double> &generators)
+{
+    const std::size_t n = orbit.phase_count;
+    const std::size_t dof = 2u * orbit.spin_count;
+    const auto weights = odd_phase_derivative_weights(n);
+    const double h = problem.field_difference_step;
+    const double tolerance = std::min(problem.hill_residual_rtol,
+        8.0 * (h * h + std::numeric_limits<double>::epsilon() / h));
+    std::vector<double> direction(dof);
+    std::vector<double> correction(dof);
+    for (std::size_t phase = 0u; phase < n; ++phase) {
+        if (interrupted(problem)) {
+            return false;
+        }
+        const std::size_t first = phase * orbit.spin_count;
+        double speed = 0.0;
+        for (std::size_t spin = 0u; spin < orbit.spin_count; ++spin) {
+            const std::size_t i = first + spin;
+            const Vec3 velocity = read_vec3(orbit.dm_dtheta_aos.data() + 3u * i);
+            direction[2u * spin] = dot(frame.e1[i], velocity);
+            direction[2u * spin + 1u] = dot(frame.e2[i], velocity);
+            speed = std::hypot(speed, direction[2u * spin], direction[2u * spin + 1u]);
+        }
+        if (!finite_positive(speed) || !std::isfinite(1.0 / speed)) {
+            continue;
+        }
+        for (double &value : direction) {
+            value /= speed;
+        }
+        for (std::size_t spin = 0u; spin < orbit.spin_count; ++spin) {
+            Vec3 dh{};
+            for (std::size_t d = 1u; d < weights.size(); ++d) {
+                const std::size_t left = ((phase + n - d) % n) * orbit.spin_count + spin;
+                const std::size_t right = ((phase + d) % n) * orbit.spin_count + spin;
+                dh = dh + weights[d] * (read_vec3(base_field.data() + 3u * left) -
+                                       read_vec3(base_field.data() + 3u * right));
+            }
+            const std::size_t i = first + spin;
+            const Vec3 dm = direction[2u * spin] * frame.e1[i] +
+                direction[2u * spin + 1u] * frame.e2[i];
+            const Vec3 df = gilbert_directional_derivative(
+                read_vec3(orbit.m_aos.data() + 3u * i), read_vec3(base_field.data() + 3u * i),
+                dm, (1.0 / speed) * dh, problem.alpha_by_spin[spin], problem.gamma0_m_per_a_s);
+            correction[2u * spin] = dot(frame.e1[i], df);
+            correction[2u * spin + 1u] = dot(frame.e2[i], df);
+        }
+
+        double *matrix = generators.data() + phase * dof * dof;
+        double scale = problem.angular_frequency_rad_s;
+        double defect = 0.0;
+        for (std::size_t row = 0u; row < dof; ++row) {
+            scale = std::hypot(scale, correction[row]);
+            for (std::size_t col = 0u; col < dof; ++col) {
+                correction[row] -= matrix[row * dof + col] * direction[col];
+            }
+            defect = std::hypot(defect, correction[row]);
+        }
+        if (std::isfinite(scale) && defect <= tolerance * scale) {
+            for (std::size_t row = 0u; row < dof; ++row) {
+                for (std::size_t col = 0u; col < dof; ++col) {
+                    matrix[row * dof + col] += correction[row] * direction[col];
+                }
+            }
+        }
+    }
+    return true;
 }
 
 bool assemble_tangent_generators(
@@ -853,67 +1000,22 @@ bool assemble_tangent_generators(
         }
     }
 
-    if (phase_count < 3u || phase_count % 2u == 0u) {
-        error = "Floquet-Hill tangent connection requires an odd periodic phase grid";
+    if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a &&
+        !refine_autonomous_phase_jvp(problem, orbit, frame, base_field, out_generators)) {
+        error = "Floquet-Hill phase derivative interrupted";
         return false;
     }
-    std::size_t derivative_weight_count = 0u;
-    if (!checked_product(phase_count, phase_count, derivative_weight_count)) {
-        error = "Floquet-Hill spectral tangent derivative dimensions overflow";
+    std::vector<double> connection01;
+    if (!build_tangent_connection(problem, orbit, frame, connection01, error)) {
         return false;
-    }
-    std::vector<double> derivative_weights(derivative_weight_count, 0.0);
-    const std::size_t maximum_harmonic = (phase_count - 1u) / 2u;
-    const double inverse_phase_count = 1.0 / static_cast<double>(phase_count);
-    for (std::size_t phase = 0u; phase < phase_count; ++phase) {
-        if (interrupted(problem)) {
-            error = "Floquet-Hill tangent connection assembly interrupted";
-            return false;
-        }
-        for (std::size_t sample = 0u; sample < phase_count; ++sample) {
-            const double phase_difference = kTwoPi *
-                (static_cast<double>(phase) - static_cast<double>(sample)) /
-                static_cast<double>(phase_count);
-            long double weight = 0.0L;
-            for (std::size_t harmonic = 1u;
-                 harmonic <= maximum_harmonic; ++harmonic) {
-                weight -= 2.0L * static_cast<long double>(harmonic) *
-                    std::sin(static_cast<double>(harmonic) * phase_difference) *
-                    static_cast<long double>(inverse_phase_count);
-            }
-            const double value = static_cast<double>(weight);
-            if (!std::isfinite(value)) {
-                error = "Floquet-Hill spectral tangent derivative is non-finite";
-                return false;
-            }
-            derivative_weights[phase * phase_count + sample] = value;
-        }
     }
     for (std::size_t phase = 0u; phase < phase_count; ++phase) {
         const std::size_t offset = phase * matrix_size;
         for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-            Vec3 de1_dtheta{};
-            Vec3 de2_dtheta{};
-            for (std::size_t sample = 0u; sample < phase_count; ++sample) {
-                const double weight = derivative_weights[phase * phase_count + sample];
-                de1_dtheta = de1_dtheta + weight *
-                    frame.e1[sample * spin_count + spin];
-                de2_dtheta = de2_dtheta + weight *
-                    frame.e2[sample * spin_count + spin];
-            }
-            const Vec3 de1_dt = problem.angular_frequency_rad_s * de1_dtheta;
-            const Vec3 de2_dt = problem.angular_frequency_rad_s * de2_dtheta;
-            const Vec3 e1 = frame.e1[phase * spin_count + spin];
-            const Vec3 e2 = frame.e2[phase * spin_count + spin];
-            // Orthonormality gives W^T*Wdot skew-symmetric. Project away
-            // discretization noise instead of injecting a spurious dilation.
-            const double connection01 = 0.5 *
-                (dot(e1, de2_dt) - dot(e2, de1_dt));
-            const double first_connection = connection01;
-            const double second_connection = -connection01;
             const std::size_t first = 2u * spin;
-            out_generators[offset + first * dof + first + 1u] -= first_connection;
-            out_generators[offset + (first + 1u) * dof + first] -= second_connection;
+            const double value = connection01[phase * spin_count + spin];
+            out_generators[offset + first * dof + first + 1u] -= value;
+            out_generators[offset + (first + 1u) * dof + first] += value;
         }
     }
     return true;
@@ -942,53 +1044,9 @@ bool assemble_periodic_cell_generator(
         return false;
     }
     out_generator_by_phase.assign(all_matrices, Complex{});
-    std::size_t derivative_weight_count = 0u;
-    if (!checked_product(phase_count, phase_count, derivative_weight_count)) {
-        error = "periodic-cell tangent derivative dimensions overflow";
+    std::vector<double> connection01;
+    if (!build_tangent_connection(problem, orbit, frame, connection01, error)) {
         return false;
-    }
-    std::vector<double> derivative_weights(derivative_weight_count, 0.0);
-    const std::size_t maximum_harmonic = (phase_count - 1u) / 2u;
-    const double inverse_phase_count = 1.0 / static_cast<double>(phase_count);
-    for (std::size_t phase = 0u; phase < phase_count; ++phase) {
-        if (interrupted(problem)) {
-            error = "periodic-cell tangent connection assembly interrupted";
-            return false;
-        }
-        for (std::size_t sample = 0u; sample < phase_count; ++sample) {
-            const double phase_difference = kTwoPi *
-                (static_cast<double>(phase) - static_cast<double>(sample)) /
-                static_cast<double>(phase_count);
-            long double weight = 0.0L;
-            for (std::size_t harmonic = 1u;
-                 harmonic <= maximum_harmonic; ++harmonic) {
-                weight -= 2.0L * static_cast<long double>(harmonic) *
-                    std::sin(static_cast<double>(harmonic) * phase_difference) *
-                    static_cast<long double>(inverse_phase_count);
-            }
-            derivative_weights[phase * phase_count + sample] =
-                static_cast<double>(weight);
-        }
-    }
-    std::vector<double> connection01(phase_count * spin_count, 0.0);
-    for (std::size_t phase = 0u; phase < phase_count; ++phase) {
-        for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-            Vec3 de1_dtheta{};
-            Vec3 de2_dtheta{};
-            for (std::size_t sample = 0u; sample < phase_count; ++sample) {
-                const double weight = derivative_weights[phase * phase_count + sample];
-                de1_dtheta = de1_dtheta + weight *
-                    frame.e1[sample * spin_count + spin];
-                de2_dtheta = de2_dtheta + weight *
-                    frame.e2[sample * spin_count + spin];
-            }
-            const Vec3 de1_dt = problem.angular_frequency_rad_s * de1_dtheta;
-            const Vec3 de2_dt = problem.angular_frequency_rad_s * de2_dtheta;
-            const Vec3 e1 = frame.e1[phase * spin_count + spin];
-            const Vec3 e2 = frame.e2[phase * spin_count + spin];
-            connection01[phase * spin_count + spin] = 0.5 *
-                (dot(e1, de2_dt) - dot(e2, de1_dt));
-        }
     }
 
     std::vector<Complex> perturbation(orbit_value_count, Complex{});
@@ -1095,58 +1153,25 @@ bool assemble_fixed_q_hill_matrix(
         return false;
     }
     out_matrix.assign(matrix_size, Complex{});
-    std::size_t derivative_weight_count = 0u;
-    if (!checked_product(phase_count, phase_count, derivative_weight_count)) {
-        error = "fixed-Q Floquet-Hill tangent derivative dimensions overflow";
-        return false;
-    }
-    std::vector<double> derivative_weights(derivative_weight_count, 0.0);
-    const std::size_t maximum_harmonic = (phase_count - 1u) / 2u;
     const double inverse_phase_count = 1.0 / static_cast<double>(phase_count);
-    for (std::size_t phase = 0u; phase < phase_count; ++phase) {
-        if (interrupted(problem)) {
-            error = "fixed-Q Floquet-Hill tangent connection assembly interrupted";
-            return false;
-        }
-        for (std::size_t sample = 0u; sample < phase_count; ++sample) {
-            const double phase_difference = kTwoPi *
-                (static_cast<double>(phase) - static_cast<double>(sample)) /
-                static_cast<double>(phase_count);
-            long double weight = 0.0L;
-            for (std::size_t harmonic = 1u;
-                 harmonic <= maximum_harmonic; ++harmonic) {
-                weight -= 2.0L * static_cast<long double>(harmonic) *
-                    std::sin(static_cast<double>(harmonic) * phase_difference) *
-                    static_cast<long double>(inverse_phase_count);
-            }
-            derivative_weights[phase * phase_count + sample] =
-                static_cast<double>(weight);
-        }
-    }
-    std::vector<double> connection01(phase_count * spin_count, 0.0);
-    for (std::size_t phase = 0u; phase < phase_count; ++phase) {
-        for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-            Vec3 de1_dtheta{};
-            Vec3 de2_dtheta{};
-            for (std::size_t sample = 0u; sample < phase_count; ++sample) {
-                const double weight = derivative_weights[phase * phase_count + sample];
-                de1_dtheta = de1_dtheta + weight *
-                    frame.e1[sample * spin_count + spin];
-                de2_dtheta = de2_dtheta + weight *
-                    frame.e2[sample * spin_count + spin];
-            }
-            const Vec3 de1_dt = problem.angular_frequency_rad_s * de1_dtheta;
-            const Vec3 de2_dt = problem.angular_frequency_rad_s * de2_dtheta;
-            const Vec3 e1 = frame.e1[phase * spin_count + spin];
-            const Vec3 e2 = frame.e2[phase * spin_count + spin];
-            connection01[phase * spin_count + spin] = 0.5 *
-                (dot(e1, de2_dt) - dot(e2, de1_dt));
-        }
+    std::vector<double> connection01;
+    if (!build_tangent_connection(problem, orbit, frame, connection01, error)) {
+        return false;
     }
 
     std::vector<Complex> perturbation(orbit_value_count, Complex{});
     std::vector<Complex> delta_field;
     std::vector<Complex> phase_tangent(phase_count * dof, Complex{});
+    // The global phase origin is arbitrary. Use the same signed Fourier
+    // basis in trial and test functions and across tangent columns.
+    std::vector<Complex> temporal_basis(mode_count * phase_count);
+    for (std::size_t mode = 0u; mode < mode_count; ++mode) {
+        const double h = static_cast<double>(mode) - static_cast<double>(harmonics);
+        for (std::size_t phase = 0u; phase < phase_count; ++phase) {
+            temporal_basis[mode * phase_count + phase] =
+                std::polar(1.0, h * orbit.phase_rad[phase]);
+        }
+    }
     for (int input_harmonic = -static_cast<int>(harmonics);
          input_harmonic <= static_cast<int>(harmonics); ++input_harmonic) {
         const std::size_t input_mode = static_cast<std::size_t>(
@@ -1163,8 +1188,7 @@ bool assemble_fixed_q_hill_matrix(
                 const Vec3 basis = second_axis
                     ? frame.e2[phase * spin_count + column_spin]
                     : frame.e1[phase * spin_count + column_spin];
-                const Complex temporal_mode = std::exp(Complex(
-                    0.0, static_cast<double>(input_harmonic) * orbit.phase_rad[phase]));
+                const Complex temporal_mode = temporal_basis[input_mode * phase_count + phase];
                 Complex *sample = perturbation.data() +
                     3u * (phase * spin_count + column_spin);
                 sample[0] = temporal_mode * basis.x;
@@ -1178,8 +1202,7 @@ bool assemble_fixed_q_hill_matrix(
             std::fill(phase_tangent.begin(), phase_tangent.end(), Complex{});
             for (std::size_t phase = 0u; phase < phase_count; ++phase) {
                 const Vec3 drive = rf_field_at(problem, orbit.phase_rad[phase]);
-                const Complex temporal_mode = std::exp(Complex(
-                    0.0, static_cast<double>(input_harmonic) * orbit.phase_rad[phase]));
+                const Complex temporal_mode = temporal_basis[input_mode * phase_count + phase];
                 for (std::size_t row_spin = 0u; row_spin < spin_count; ++row_spin) {
                     const std::size_t index = 3u * (phase * spin_count + row_spin);
                     const Vec3 m = read_vec3(orbit.m_aos.data() + index);
@@ -1236,9 +1259,8 @@ bool assemble_fixed_q_hill_matrix(
                 for (std::size_t row = 0u; row < dof; ++row) {
                     Complex coefficient{};
                     for (std::size_t phase = 0u; phase < phase_count; ++phase) {
-                        const Complex twiddle = std::exp(Complex(
-                            0.0, -static_cast<double>(output_harmonic) *
-                                orbit.phase_rad[phase]));
+                        const Complex twiddle =
+                            std::conj(temporal_basis[output_mode * phase_count + phase]);
                         coefficient += inverse_phase_count * twiddle *
                             phase_tangent[phase * dof + row];
                     }
@@ -1510,6 +1532,7 @@ double matrix_frobenius_norm(const std::vector<Complex> &matrix) noexcept
 
 double hill_relative_residual(
     const std::vector<Complex> &matrix,
+    double matrix_norm,
     std::size_t dimension,
     const std::vector<Complex> &vector,
     Complex eigenvalue)
@@ -1527,7 +1550,7 @@ double hill_relative_residual(
         residual_squared += static_cast<long double>(std::norm(residual));
     }
     const double residual_norm = std::sqrt(static_cast<double>(residual_squared));
-    const double denominator = matrix_frobenius_norm(matrix) * vector_norm(vector) +
+    const double denominator = matrix_norm * vector_norm(vector) +
         std::abs(eigenvalue) * vector_norm(vector);
     return residual_norm / std::max(denominator, std::numeric_limits<double>::min());
 }
@@ -1709,13 +1732,14 @@ bool initialize_slepc_locked(std::string &error)
 template <typename GeneratorScalar>
 bool build_hill_matrix(
     const std::vector<GeneratorScalar> &generators,
-    std::size_t phase_count,
+    const std::vector<double> &phase_rad,
     std::size_t dof,
     double omega,
     std::size_t harmonics,
     std::vector<Complex> &out_matrix,
     std::string &error)
 {
+    const std::size_t phase_count = phase_rad.size();
     std::size_t dof_squared = 0u;
     if (!checked_product(dof, dof, dof_squared) ||
         generators.size() != phase_count * dof_squared) {
@@ -1732,24 +1756,23 @@ bool build_hill_matrix(
     out_matrix.assign(matrix_count, Complex{});
     const std::size_t coefficient_limit = 2u * harmonics;
     std::vector<Complex> coefficients((2u * coefficient_limit + 1u) * dof_squared);
-    for (int harmonic = -static_cast<int>(coefficient_limit);
-         harmonic <= static_cast<int>(coefficient_limit);
-         ++harmonic) {
-        for (std::size_t row = 0u; row < dof; ++row) {
-            for (std::size_t column = 0u; column < dof; ++column) {
-                Complex coefficient{};
-                for (std::size_t phase = 0u; phase < phase_count; ++phase) {
-                    const Complex twiddle = std::exp(Complex(
-                        0.0, -static_cast<double>(harmonic) *
-                            kTwoPi * static_cast<double>(phase) /
-                            static_cast<double>(phase_count)));
-                    coefficient += generators[
-                        phase * dof_squared + row * dof + column] * twiddle;
-                }
-                coefficient /= static_cast<double>(phase_count);
-                const std::size_t harmonic_index =
-                    static_cast<std::size_t>(harmonic + static_cast<int>(coefficient_limit));
-                coefficients[(harmonic_index * dof + row) * dof + column] = coefficient;
+    for (std::size_t index = 0u; index <= 2u * coefficient_limit; ++index) {
+        const double harmonic = static_cast<double>(index) - static_cast<double>(coefficient_limit);
+        Complex *block = coefficients.data() + index * dof_squared;
+        // Transform changes relative to phase zero so a constant generator
+        // has exactly zero off-diagonal Fourier blocks. One exponential
+        // serves the entire tangent matrix at this frequency and phase.
+        for (std::size_t phase = 1u; phase < phase_count; ++phase) {
+            const Complex weight = std::polar(1.0, -harmonic * phase_rad[phase]);
+            const auto *sample = generators.data() + phase * dof_squared;
+            for (std::size_t i = 0u; i < dof_squared; ++i) {
+                block[i] += (sample[i] - generators[i]) * weight;
+            }
+        }
+        for (std::size_t i = 0u; i < dof_squared; ++i) {
+            block[i] /= static_cast<double>(phase_count);
+            if (index == coefficient_limit) {
+                block[i] += generators[i];
             }
         }
     }
@@ -1790,6 +1813,96 @@ bool build_hill_matrix(
     return true;
 }
 
+// At Gamma the phase tangent of an autonomous orbit is a nullvector.
+// Its multiplier can have a Jordan chain. Dense QR on an unstructured
+// matrix can split that neutral pair by O(sqrt(epsilon)) and change which
+// modes make a leading-growth cut. Isolate only a numerically exact tangent.
+std::vector<Complex> phase_reflector(
+    const OrbitSamples &orbit,
+    const TangentFrame &frame,
+    const std::vector<Complex> &matrix,
+    double matrix_norm,
+    std::size_t harmonics)
+{
+    const std::size_t dof = 2u * orbit.spin_count;
+    const std::size_t dimension = dof * (2u * harmonics + 1u);
+    std::vector<Complex> phase_mode(dimension);
+    double total_energy = 0.0;
+    for (std::size_t phase = 0u; phase < orbit.phase_count; ++phase) {
+        for (std::size_t spin = 0u; spin < orbit.spin_count; ++spin) {
+            const std::size_t i = phase * orbit.spin_count + spin;
+            const Vec3 velocity = read_vec3(orbit.dm_dtheta_aos.data() + 3u * i);
+            const double x = dot(frame.e1[i], velocity);
+            const double y = dot(frame.e2[i], velocity);
+            total_energy += x * x + y * y;
+            for (std::size_t mode = 0u; mode <= 2u * harmonics; ++mode) {
+                const double h = static_cast<double>(mode) - static_cast<double>(harmonics);
+                const Complex weight = std::polar(1.0, -h * orbit.phase_rad[phase]);
+                phase_mode[mode * dof + 2u * spin] += weight * x;
+                phase_mode[mode * dof + 2u * spin + 1u] += weight * y;
+            }
+        }
+    }
+    const double length = vector_norm(phase_mode);
+    constexpr double roundoff = 64.0 * std::numeric_limits<double>::epsilon();
+    // Parseval for an unnormalized DFT. Never deflate a projection that
+    // lost part of the tangent outside this harmonic band.
+    if (!finite_positive(length) || !finite_positive(total_energy) ||
+        std::abs(length * length / (total_energy * orbit.phase_count) - 1.0) > roundoff ||
+        !(hill_relative_residual(matrix, matrix_norm, dimension, phase_mode, {}) <= roundoff)) {
+        return {};
+    }
+    const double first = std::abs(phase_mode.front());
+    phase_mode.front() += length * (first > 0.0 ? phase_mode.front() / first : Complex{1.0, 0.0});
+    const double inverse_norm = 1.0 / vector_norm(phase_mode);
+    for (Complex &entry : phase_mode) {
+        entry *= inverse_norm;
+    }
+    return phase_mode;
+}
+
+void apply_reflector(const std::vector<Complex> &u, Complex *x)
+{
+    Complex dot_product{};
+    for (std::size_t i = 0u; i < u.size(); ++i) {
+        dot_product += std::conj(u[i]) * x[i];
+    }
+    for (std::size_t i = 0u; i < u.size(); ++i) {
+        x[i] -= 2.0 * u[i] * dot_product;
+    }
+}
+
+std::vector<Complex> isolate_phase_mode(
+    const std::vector<Complex> &matrix,
+    const std::vector<Complex> &u)
+{
+    // B = H A H with H = I - 2 u u*. The first column below B00
+    // consists solely of roundoff by the independent checks above.
+    // Keep the computed diagonal. Do not prescribe an eigenvalue.
+    const std::size_t n = u.size();
+    std::vector<Complex> result = matrix;
+    for (std::size_t row = 0u; row < n; ++row) {
+        Complex product{};
+        for (std::size_t j = 0u; j < n; ++j) {
+            product += result[row * n + j] * u[j];
+        }
+        for (std::size_t j = 0u; j < n; ++j) {
+            result[row * n + j] -= 2.0 * product * std::conj(u[j]);
+        }
+    }
+    std::vector<Complex> column(n);
+    for (std::size_t j = 0u; j < n; ++j) {
+        for (std::size_t i = 0u; i < n; ++i) {
+            column[i] = result[i * n + j];
+        }
+        apply_reflector(u, column.data());
+        for (std::size_t i = 0u; i < n; ++i) {
+            result[i * n + j] = j == 0u && i != 0u ? Complex{} : column[i];
+        }
+    }
+    return result;
+}
+
 bool solve_dense_spectrum(
     const std::vector<Complex> &hill_matrix,
     std::size_t complex_dimension,
@@ -1797,6 +1910,8 @@ bool solve_dense_spectrum(
     std::size_t harmonics,
     double omega,
     const FloquetHillProblem &problem,
+    const OrbitSamples &orbit,
+    const TangentFrame &frame,
     Spectrum &out,
     std::string &error)
 {
@@ -1848,9 +1963,28 @@ bool solve_dense_spectrum(
     const auto set_realified = [&](std::size_t row, std::size_t column, double value) {
         realified[row + column * real_dimension_size] = static_cast<PetscScalar>(value);
     };
+    const double matrix_norm = matrix_frobenius_norm(hill_matrix);
+    std::vector<Complex> reflector;
+    std::vector<Complex> reversed_reflector;
+    if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a &&
+        (!problem.fixed_q_bloch || problem.modulation_q_rad_per_m == 0.0)) {
+        reflector = phase_reflector(orbit, frame, hill_matrix, matrix_norm, harmonics);
+        if (!reflector.empty() && !problem.fixed_q_bloch) {
+            // The second channel of the realification is already stored
+            // in reverse harmonic order P. Its inverse map is P conj(H) P.
+            reversed_reflector.resize(complex_dimension);
+            for (std::size_t j = 0u; j < complex_dimension; ++j) {
+                const std::size_t reversed = (2u * harmonics - j / dof) * dof + j % dof;
+                reversed_reflector[reversed] = std::conj(reflector[j]);
+            }
+        }
+    }
+    const std::vector<Complex> isolated = reflector.empty()
+        ? std::vector<Complex>{} : isolate_phase_mode(hill_matrix, reflector);
+    const auto &solve_matrix = reflector.empty() ? hill_matrix : isolated;
     for (std::size_t row = 0u; row < complex_dimension; ++row) {
         for (std::size_t column = 0u; column < complex_dimension; ++column) {
-            const Complex value = hill_matrix[row * complex_dimension + column];
+            const Complex value = solve_matrix[row * complex_dimension + column];
             set_realified(row, column, value.real());
             set_realified(row, column + complex_dimension, -value.imag());
             set_realified(row + complex_dimension, column, value.imag());
@@ -1896,7 +2030,6 @@ bool solve_dense_spectrum(
     out = {};
     out.complex_dimension = complex_dimension;
     out.harmonics = harmonics;
-    out.hill_matrix = hill_matrix;
     out.raw_candidates.reserve(static_cast<std::size_t>(converged));
     for (PetscInt index = 0; index < converged; ++index) {
         if (interrupted(problem)) {
@@ -1980,6 +2113,13 @@ bool solve_dense_spectrum(
                 }
             }
         }
+        if (!reflector.empty()) {
+            // Validate and publish only in the original Fourier coordinates.
+            apply_reflector(reflector, mode_plus.data());
+        }
+        if (!reversed_reflector.empty()) {
+            apply_reflector(reversed_reflector, mode_minus.data());
+        }
         const double plus_norm = vector_norm(mode_plus);
         const double minus_norm = problem.fixed_q_bloch
             ? 0.0 : vector_norm(mode_minus);
@@ -1987,11 +2127,11 @@ bool solve_dense_spectrum(
         double minus_residual = std::numeric_limits<double>::infinity();
         if (plus_norm > projection_floor) {
             plus_residual = hill_relative_residual(
-                hill_matrix, complex_dimension, mode_plus, eigenvalue);
+                hill_matrix, matrix_norm, complex_dimension, mode_plus, eigenvalue);
         }
         if (!problem.fixed_q_bloch && minus_norm > projection_floor) {
             minus_residual = hill_relative_residual(
-                hill_matrix, complex_dimension, mode_minus, eigenvalue);
+                hill_matrix, matrix_norm, complex_dimension, mode_minus, eigenvalue);
         }
         if (!std::isfinite(eigenvalue.real()) || !std::isfinite(eigenvalue.imag())) {
             continue;
@@ -2201,27 +2341,6 @@ bool solve_dense_spectrum(
 #endif
 }
 
-template <typename GeneratorScalar>
-bool build_spectrum(
-    const std::vector<GeneratorScalar> &generators,
-    const OrbitSamples &orbit,
-    double omega,
-    std::size_t harmonics,
-    const FloquetHillProblem &problem,
-    Spectrum &out,
-    std::string &error)
-{
-    const std::size_t dof = 2u * orbit.spin_count;
-    std::vector<Complex> matrix;
-    if (!build_hill_matrix(generators, orbit.phase_count, dof, omega,
-                           harmonics, matrix, error)) {
-        return false;
-    }
-    const std::size_t dimension = dof * (2u * harmonics + 1u);
-    return solve_dense_spectrum(
-        matrix, dimension, dof, harmonics, omega, problem, out, error);
-}
-
 double replica_shift_error(
     const Spectrum &spectrum,
     const EigenCandidate &candidate,
@@ -2317,15 +2436,249 @@ double fixed_q_vector_mismatch(
     for (const Complex &value : refined.vector) {
         refined_norm += std::norm(value);
     }
-    if (coarse_norm <= 0.0L || refined_norm <= 0.0L ||
+    if (!std::isfinite(coarse_norm) || !std::isfinite(refined_norm) ||
+        !std::isfinite(coarse_common_norm) || !std::isfinite(refined_common_norm) ||
+        !std::isfinite(overlap.real()) || !std::isfinite(overlap.imag()) ||
+        coarse_norm <= 0.0L || refined_norm <= 0.0L ||
         coarse_common_norm <= 0.0L || refined_common_norm <= 0.0L ||
         coarse_common_norm / coarse_norm < 0.5L ||
         refined_common_norm / refined_norm < 0.5L) {
         return 1.0;
     }
-    const long double correlation = std::sqrt(std::norm(overlap) /
-        (coarse_common_norm * refined_common_norm));
+    const long double correlation_squared = std::norm(overlap) /
+        (coarse_common_norm * refined_common_norm);
+    if (!std::isfinite(correlation_squared) || correlation_squared < 0.0L) {
+        return 1.0;
+    }
+    const long double correlation = std::sqrt(correlation_squared);
+    if (!std::isfinite(correlation)) {
+        return 1.0;
+    }
     return std::clamp(1.0 - static_cast<double>(correlation), 0.0, 1.0);
+}
+
+double basis_invariant_subspace_mismatch(
+    const std::vector<std::vector<Complex>> &left_basis,
+    const std::vector<std::vector<Complex>> &right_basis)
+{
+    if (left_basis.empty() || left_basis.size() != right_basis.size() ||
+        left_basis.front().empty()) {
+        return 1.0;
+    }
+    const std::size_t dimension = left_basis.front().size();
+    const auto orthonormalize = [dimension](
+        const std::vector<std::vector<Complex>> &basis) {
+        std::vector<std::vector<Complex>> orthonormal;
+        orthonormal.reserve(basis.size());
+        constexpr long double kMinimumIndependentFractionSquared = 1.0e-12L;
+        for (const std::vector<Complex> &input : basis) {
+            if (input.size() != dimension) {
+                return std::vector<std::vector<Complex>>{};
+            }
+            std::vector<Complex> column = input;
+            long double original_norm_squared = 0.0L;
+            for (const Complex &value : column) {
+                if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
+                    return std::vector<std::vector<Complex>>{};
+                }
+                original_norm_squared += std::norm(value);
+            }
+            if (!std::isfinite(original_norm_squared) ||
+                !(original_norm_squared > 0.0L)) {
+                return std::vector<std::vector<Complex>>{};
+            }
+            for (int pass = 0; pass < 2; ++pass) {
+                for (const std::vector<Complex> &basis_vector : orthonormal) {
+                    Complex coefficient{};
+                    for (std::size_t index = 0u; index < dimension; ++index) {
+                        coefficient += std::conj(basis_vector[index]) * column[index];
+                    }
+                    for (std::size_t index = 0u; index < dimension; ++index) {
+                        column[index] -= coefficient * basis_vector[index];
+                    }
+                }
+            }
+            long double residual_norm_squared = 0.0L;
+            for (const Complex &value : column) {
+                if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
+                    return std::vector<std::vector<Complex>>{};
+                }
+                residual_norm_squared += std::norm(value);
+            }
+            if (!std::isfinite(residual_norm_squared) ||
+                residual_norm_squared <=
+                    kMinimumIndependentFractionSquared * original_norm_squared) {
+                // Every raw cluster candidate must remain independent after
+                // common-harmonic restriction; do not certify a projected
+                // subspace after truncation has collapsed one of its modes.
+                return std::vector<std::vector<Complex>>{};
+            }
+            const double inverse_norm =
+                1.0 / std::sqrt(static_cast<double>(residual_norm_squared));
+            if (!std::isfinite(inverse_norm) || !(inverse_norm > 0.0)) {
+                return std::vector<std::vector<Complex>>{};
+            }
+            for (Complex &value : column) {
+                value *= inverse_norm;
+                if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
+                    return std::vector<std::vector<Complex>>{};
+                }
+            }
+            orthonormal.push_back(std::move(column));
+        }
+        return orthonormal;
+    };
+    const std::vector<std::vector<Complex>> left = orthonormalize(left_basis);
+    const std::vector<std::vector<Complex>> right = orthonormalize(right_basis);
+    if (left.empty() || left.size() != left_basis.size() ||
+        right.size() != right_basis.size() || left.size() != right.size()) {
+        return 1.0;
+    }
+
+    // ||P_left - P_right||_F^2 / (2 * rank) = 1 - tr(P_left P_right) / rank.
+    // The overlap trace is the sum of squared cross-basis inner products and is
+    // invariant to unitary rotations within either degenerate eigenspace.
+    long double overlap_norm_squared = 0.0L;
+    for (const std::vector<Complex> &left_vector : left) {
+        for (const std::vector<Complex> &right_vector : right) {
+            Complex coefficient{};
+            for (std::size_t index = 0u; index < dimension; ++index) {
+                coefficient += std::conj(left_vector[index]) * right_vector[index];
+            }
+            if (!std::isfinite(coefficient.real()) || !std::isfinite(coefficient.imag())) {
+                return 1.0;
+            }
+            overlap_norm_squared += std::norm(coefficient);
+        }
+    }
+    if (!std::isfinite(overlap_norm_squared)) {
+        return 1.0;
+    }
+    const double overlap_fraction = std::clamp(
+        static_cast<double>(overlap_norm_squared / left.size()), 0.0, 1.0);
+    if (!std::isfinite(overlap_fraction)) {
+        return 1.0;
+    }
+    return 1.0 - overlap_fraction;
+}
+
+std::vector<std::size_t> fixed_q_spectral_cluster_indices(
+    const Spectrum &spectrum,
+    const EigenCandidate &center,
+    double omega,
+    bool periodic_cell_bloch)
+{
+    const double spectral_tolerance = 1.0e-8 * std::max(omega, 1.0);
+    std::vector<std::size_t> indices;
+    for (std::size_t index = 0u; index < spectrum.unique_candidates.size(); ++index) {
+        const EigenCandidate &candidate = spectrum.unique_candidates[index];
+        const bool same_cluster = periodic_cell_bloch
+            ? floquet_distance(candidate.principal_mu, center.principal_mu, omega) <=
+                spectral_tolerance
+            : std::abs(candidate.raw_mu - center.raw_mu) <= spectral_tolerance;
+        if (same_cluster) {
+            indices.push_back(index);
+        }
+    }
+    return indices;
+}
+
+double fixed_q_degenerate_cluster_mismatch(
+    const Spectrum &coarse,
+    const std::vector<std::size_t> &coarse_indices,
+    const Spectrum &refined,
+    const std::vector<std::size_t> &refined_indices,
+    std::size_t dof,
+    double omega,
+    bool periodic_cell_bloch)
+{
+    if (coarse_indices.empty() || coarse_indices.size() != refined_indices.size() ||
+        coarse_indices.front() >= coarse.unique_candidates.size()) {
+        return 1.0;
+    }
+    std::vector<const EigenCandidate *> coarse_cluster;
+    std::vector<const EigenCandidate *> refined_cluster;
+    coarse_cluster.reserve(coarse_indices.size());
+    refined_cluster.reserve(refined_indices.size());
+    for (const std::size_t index : coarse_indices) {
+        if (index >= coarse.unique_candidates.size()) {
+            return 1.0;
+        }
+        coarse_cluster.push_back(&coarse.unique_candidates[index]);
+    }
+    for (const std::size_t index : refined_indices) {
+        if (index >= refined.unique_candidates.size()) {
+            return 1.0;
+        }
+        refined_cluster.push_back(&refined.unique_candidates[index]);
+    }
+    if (coarse_cluster.size() == 1u) {
+        const long long shift = periodic_cell_bloch
+            ? std::llround((refined_cluster.front()->raw_mu.imag() -
+                            coarse_cluster.front()->raw_mu.imag()) / omega)
+            : 0;
+        return fixed_q_vector_mismatch(
+            *coarse_cluster.front(), *refined_cluster.front(), dof,
+            coarse.harmonics, refined.harmonics, shift);
+    }
+
+    const std::size_t common_harmonics =
+        std::min(coarse.harmonics, refined.harmonics);
+    const std::size_t common_dimension = dof * (2u * common_harmonics + 1u);
+    const Complex alignment_exponent = coarse_cluster.front()->raw_mu;
+    const auto aligned_basis = [&](
+        const std::vector<const EigenCandidate *> &cluster,
+        std::size_t harmonics) {
+        std::vector<std::vector<Complex>> basis;
+        basis.reserve(cluster.size());
+        for (const EigenCandidate *candidate : cluster) {
+            if (candidate == nullptr ||
+                candidate->vector.size() != dof * (2u * harmonics + 1u)) {
+                return std::vector<std::vector<Complex>>{};
+            }
+            const long long shift = periodic_cell_bloch
+                ? std::llround((candidate->raw_mu.imag() -
+                                alignment_exponent.imag()) / omega)
+                : 0;
+            std::vector<Complex> aligned(common_dimension, Complex{});
+            long double full_norm_squared = 0.0L;
+            long double common_norm_squared = 0.0L;
+            for (const Complex &value : candidate->vector) {
+                full_norm_squared += std::norm(value);
+            }
+            for (int harmonic = -static_cast<int>(common_harmonics);
+                 harmonic <= static_cast<int>(common_harmonics); ++harmonic) {
+                const long long candidate_harmonic =
+                    static_cast<long long>(harmonic) - shift;
+                if (candidate_harmonic < -static_cast<long long>(harmonics) ||
+                    candidate_harmonic > static_cast<long long>(harmonics)) {
+                    continue;
+                }
+                const std::size_t target_mode = static_cast<std::size_t>(
+                    harmonic + static_cast<int>(common_harmonics));
+                const std::size_t source_mode = static_cast<std::size_t>(
+                    candidate_harmonic + static_cast<long long>(harmonics));
+                for (std::size_t component = 0u; component < dof; ++component) {
+                    const Complex value = candidate->vector[source_mode * dof + component];
+                    aligned[target_mode * dof + component] = value;
+                    common_norm_squared += std::norm(value);
+                }
+            }
+            if (!(full_norm_squared > 0.0L) || !(common_norm_squared > 0.0L) ||
+                common_norm_squared / full_norm_squared < 0.5L) {
+                return std::vector<std::vector<Complex>>{};
+            }
+            basis.push_back(std::move(aligned));
+        }
+        return basis;
+    };
+    const auto coarse_basis = aligned_basis(coarse_cluster, coarse.harmonics);
+    const auto refined_basis = aligned_basis(refined_cluster, refined.harmonics);
+    if (coarse_basis.size() != coarse_cluster.size() ||
+        refined_basis.size() != refined_cluster.size()) {
+        return 1.0;
+    }
+    return basis_invariant_subspace_mismatch(coarse_basis, refined_basis);
 }
 
 std::vector<std::size_t> minimum_cost_spectrum_matching(
@@ -2461,6 +2814,13 @@ GoldstoneDiagnostic goldstone_distance(
 
 } // namespace
 
+double detail::floquet_hill_subspace_mismatch(
+    const std::vector<std::vector<std::complex<double>>> &left_basis,
+    const std::vector<std::vector<std::complex<double>>> &right_basis)
+{
+    return basis_invariant_subspace_mismatch(left_basis, right_basis);
+}
+
 FloquetHillStatus solve_floquet_hill(
     const FloquetHillProblem &problem,
     FloquetHillResult *out_result,
@@ -2506,7 +2866,7 @@ FloquetHillStatus solve_floquet_hill(
         result.field_sample_count = problem.periodic_cell_bloch
             ? (1u + 2u * dof) * operator_phase_count
             : problem.fixed_q_bloch
-                ? (1u + dof * 4u * (problem.hill_harmonics + 1u)) *
+                ? (1u + result.complex_matrix_dimension) *
                     operator_phase_count
                 : (4u * problem.spin_count + 1u) * operator_phase_count;
         if (problem.fixed_q_bloch) {
@@ -2533,8 +2893,11 @@ FloquetHillStatus solve_floquet_hill(
         result.orbit_residual_valid = result.relative_gilbert_residual <=
             problem.orbit_residual_rtol;
         if (!result.orbit_residual_valid) {
-            write_error(error_message, error_capacity,
-                        "saved FEM orbit fails independent full Gilbert residual certification");
+            char diagnostic[192]{};
+            std::snprintf(diagnostic, sizeof(diagnostic),
+                "saved FEM orbit fails independent full Gilbert residual certification: "
+                "%.6e exceeds %.6e", result.relative_gilbert_residual, problem.orbit_residual_rtol);
+            write_error(error_message, error_capacity, diagnostic);
             return FloquetHillStatus::residual_rejected;
         }
 
@@ -2572,36 +2935,36 @@ FloquetHillStatus solve_floquet_hill(
 
         Spectrum requested_spectrum{};
         Spectrum refined_spectrum{};
-        bool spectra_ok = false;
+        // Both truncations use identical field operators and the same
+        // phase grid. The coarse Galerkin matrix is the central principal
+        // block of the refined matrix in all three formulations.
+        const std::size_t high = result.refinement_hill_harmonics;
+        const double omega = problem.angular_frequency_rad_s;
+        std::vector<Complex> refined_matrix;
+        bool assembled = false;
         if (problem.periodic_cell_bloch) {
-            spectra_ok = build_spectrum(periodic_generator_by_phase, orbit,
-                            problem.angular_frequency_rad_s,
-                            problem.hill_harmonics, problem, requested_spectrum, error) &&
-                build_spectrum(periodic_generator_by_phase, orbit,
-                            problem.angular_frequency_rad_s,
-                            problem.hill_harmonics + 1u, problem, refined_spectrum, error);
+            assembled = build_hill_matrix(periodic_generator_by_phase, orbit.phase_rad,
+                                          dof, omega, high, refined_matrix, error);
         } else if (problem.fixed_q_bloch) {
-            const auto solve_fixed_q_band = [&](std::size_t harmonics,
-                                                Spectrum &spectrum) {
-                std::vector<Complex> matrix;
-                if (!assemble_fixed_q_hill_matrix(
-                        problem, orbit, frame, base_field, harmonics, matrix, error)) {
-                    return false;
-                }
-                const std::size_t dimension = dof * (2u * harmonics + 1u);
-                return solve_dense_spectrum(
-                    matrix, dimension, dof, harmonics,
-                    problem.angular_frequency_rad_s, problem, spectrum, error);
-            };
-            spectra_ok = solve_fixed_q_band(problem.hill_harmonics, requested_spectrum) &&
-                solve_fixed_q_band(problem.hill_harmonics + 1u, refined_spectrum);
+            assembled = assemble_fixed_q_hill_matrix(
+                problem, orbit, frame, base_field, high, refined_matrix, error);
         } else {
-            spectra_ok = build_spectrum(generators, orbit,
-                            problem.angular_frequency_rad_s,
-                            problem.hill_harmonics, problem, requested_spectrum, error) &&
-                build_spectrum(generators, orbit,
-                            problem.angular_frequency_rad_s,
-                            problem.hill_harmonics + 1u, problem, refined_spectrum, error);
+            assembled = build_hill_matrix(
+                generators, orbit.phase_rad, dof, omega, high, refined_matrix, error);
+        }
+        bool spectra_ok = false;
+        if (assembled) {
+            const std::size_t n = result.complex_matrix_dimension;
+            const std::size_t m = n - 2u * dof;
+            std::vector<Complex> coarse(m * m);
+            for (std::size_t row = 0u; row < m; ++row) {
+                std::copy_n(refined_matrix.data() + (row + dof) * n + dof, m,
+                            coarse.data() + row * m);
+            }
+            spectra_ok = solve_dense_spectrum(coarse, m, dof, problem.hill_harmonics,
+                omega, problem, orbit, frame, requested_spectrum, error) &&
+                solve_dense_spectrum(refined_matrix, n, dof, high,
+                    omega, problem, orbit, frame, refined_spectrum, error);
         }
         if (!spectra_ok) {
             write_error(error_message, error_capacity, error);
@@ -2646,6 +3009,12 @@ FloquetHillStatus solve_floquet_hill(
             return FloquetHillStatus::convergence_rejected;
         }
         std::vector<bool> refined_candidate_used(problem.num_exponents, false);
+        struct ClusterMismatchCacheEntry {
+            std::vector<std::size_t> coarse_indices;
+            std::vector<std::size_t> refined_indices;
+            double mismatch = 1.0;
+        };
+        std::vector<ClusterMismatchCacheEntry> cluster_mismatch_cache;
         for (std::size_t index = 0u; index < problem.num_exponents; ++index) {
             const EigenCandidate &coarse = requested_spectrum.unique_candidates[index];
             const std::size_t refined_index = refined_matching[index];
@@ -2662,15 +3031,30 @@ FloquetHillStatus solve_floquet_hill(
                 ? std::abs(refined.raw_mu - coarse.raw_mu) / spectral_scale
                 : floquet_distance(refined.principal_mu, coarse.principal_mu,
                     problem.angular_frequency_rad_s) / spectral_scale;
-            const long long temporal_shift = problem.periodic_cell_bloch
-                ? std::llround((refined.raw_mu.imag() - coarse.raw_mu.imag()) /
-                               problem.angular_frequency_rad_s)
-                : 0;
-            const double vector_refinement = problem.fixed_q_bloch
-                ? fixed_q_vector_mismatch(coarse, refined, dof,
-                    requested_spectrum.harmonics, refined_spectrum.harmonics,
-                    temporal_shift)
-                : 0.0;
+            double vector_refinement = 0.0;
+            if (problem.fixed_q_bloch) {
+                const std::vector<std::size_t> coarse_cluster =
+                    fixed_q_spectral_cluster_indices(requested_spectrum, coarse,
+                        problem.angular_frequency_rad_s, problem.periodic_cell_bloch);
+                const std::vector<std::size_t> refined_cluster =
+                    fixed_q_spectral_cluster_indices(refined_spectrum, refined,
+                        problem.angular_frequency_rad_s, problem.periodic_cell_bloch);
+                const auto cached = std::find_if(cluster_mismatch_cache.begin(),
+                    cluster_mismatch_cache.end(), [&](const ClusterMismatchCacheEntry &entry) {
+                        return entry.coarse_indices == coarse_cluster &&
+                            entry.refined_indices == refined_cluster;
+                    });
+                if (cached != cluster_mismatch_cache.end()) {
+                    vector_refinement = cached->mismatch;
+                } else {
+                    vector_refinement = fixed_q_degenerate_cluster_mismatch(
+                        requested_spectrum, coarse_cluster, refined_spectrum,
+                        refined_cluster, dof, problem.angular_frequency_rad_s,
+                        problem.periodic_cell_bloch);
+                    cluster_mismatch_cache.push_back({
+                        coarse_cluster, refined_cluster, vector_refinement});
+                }
+            }
             result.spectrum_refinement_relative_error = std::max(
                 result.spectrum_refinement_relative_error,
                 std::max(eigenvalue_refinement, vector_refinement));
@@ -2689,9 +3073,15 @@ FloquetHillStatus solve_floquet_hill(
             }
             const Complex output_mu = raw_q_bloch
                 ? refined.raw_mu : refined.principal_mu;
+            const Complex multiplier = std::exp(
+                kTwoPi * output_mu / problem.angular_frequency_rad_s);
+            if (!std::isfinite(multiplier.real()) || !std::isfinite(multiplier.imag())) {
+                write_error(error_message, error_capacity,
+                            "Floquet-Hill multiplier is not representable in FP64");
+                return FloquetHillStatus::residual_rejected;
+            }
             result.exponents_s_inv.push_back(output_mu);
-            result.multipliers.push_back(std::exp(
-                kTwoPi * output_mu / problem.angular_frequency_rad_s));
+            result.multipliers.push_back(multiplier);
         }
         if (std::find(refined_candidate_used.begin(), refined_candidate_used.end(), false) !=
             refined_candidate_used.end()) {

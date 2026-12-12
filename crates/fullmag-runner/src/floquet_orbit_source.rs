@@ -56,7 +56,7 @@ struct WaveguideOrbitProvenance {
     parameters: fullmag_ir::NonlinearOrbitParametersIR,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 struct PhaseGrid {
     start: f64,
     step: f64,
@@ -144,6 +144,14 @@ fn selected(selector: &FloquetArcStepSelectorIR, count: usize, index: u64) -> bo
         }
         FloquetArcStepSelectorIR::Indices(indices) => indices.binary_search(&index).is_ok(),
     }
+}
+
+fn is_uniform_phase_grid(grid: &PhaseGrid) -> bool {
+    if grid.count == 0 || !grid.start.is_finite() || !grid.step.is_finite() {
+        return false;
+    }
+    let expected_step = std::f64::consts::TAU / grid.count as f64;
+    grid.start == 0.0 && expected_step.is_finite() && (grid.step - expected_step).abs() <= 1.0e-14
 }
 
 fn require_point(omega: f64, residual: f64, tolerance: f64, index: u64) -> Result<(), RunError> {
@@ -296,9 +304,7 @@ impl StoredOrbitSource {
             let grid = provenance
                 .orbital_phase_rad
                 .ok_or_else(|| invalid("FRC phase grid is absent"))?;
-            if grid.start != 0.0
-                || (grid.step - std::f64::consts::TAU / grid.count as f64).abs() > 1.0e-14
-            {
+            if !is_uniform_phase_grid(&grid) {
                 return Err(invalid(
                     "FRC requires a uniform phase grid starting at zero",
                 ));
@@ -607,4 +613,28 @@ fn check_indices(selector: &FloquetArcStepSelectorIR, point_count: usize) -> Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_uniform_phase_grid, PhaseGrid};
+
+    #[test]
+    fn phase_grid_rejects_nonfinite_and_zero_count_metadata() {
+        let valid = PhaseGrid {
+            start: 0.0,
+            step: std::f64::consts::TAU / 4.0,
+            count: 4,
+        };
+        assert!(is_uniform_phase_grid(&valid));
+        assert!(!is_uniform_phase_grid(&PhaseGrid {
+            step: f64::NAN,
+            ..valid
+        }));
+        assert!(!is_uniform_phase_grid(&PhaseGrid {
+            step: f64::INFINITY,
+            ..valid
+        }));
+        assert!(!is_uniform_phase_grid(&PhaseGrid { count: 0, ..valid }));
+    }
 }
