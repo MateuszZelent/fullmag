@@ -188,6 +188,23 @@ test("ambiguous legacy A+B remains visible for explicit recovery without guessin
   assert.deepEqual(restored.version.package_files, version.package_files);
 });
 
+test("a missing authored file cannot be replaced by a same-named campaign script in Studio", t => {
+  const { store, artifactsDir } = fixture(t);
+  const script = "variants/node-field-1.py";
+  const { version } = store.createScenarioVersion(scenarioId, {
+    ...draft, package_files: { ...draft.package_files, [script]: "# authored\n" },
+  });
+  const campaign = store.createComparisonCampaign(scenarioId, {
+    version_id: version.version_id, target_commit: "a".repeat(40),
+    variants: [{ variant_id: "field", label: "Field", enabled: true, spec, override_script: "# generated\n" }],
+  });
+  assert.equal(store.readCampaignScriptFile(campaign.campaign_id, script)?.content, "# generated\n");
+  assert.equal(store.readVersionPackageFile(version.version_id, script)?.content, "# authored\n");
+  unlinkSync(path.join(artifactsDir, "packages", version.package_sha256, script));
+  assert.ok(store.listVersionPackageFiles(version.version_id).includes(script));
+  assert.equal(store.readVersionPackageFile(version.version_id, script), null);
+});
+
 test("an independent retry keeps the original script across same-named campaign overlays", t => {
   const { store, artifactsDir, original } = fixture(t);
   const version = original.latest_version;

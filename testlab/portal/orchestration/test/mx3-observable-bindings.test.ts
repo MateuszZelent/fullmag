@@ -53,6 +53,59 @@ test("studies with disabled demag request body meshes with no FEM demagnetizatio
   }
 });
 
+function createEnergyStudy(store: TestLabStore, id: string, script: string) {
+  return store.createScenarioDraft({
+    scenario_id: id, title: "Energy ratio", goal: "Compare the original energy ratio",
+    mode: "solver_headless", target: "fullmag-solver", profile: "fullmag-solver-gpu",
+    source_kind: "mx3", entrypoint_source: "# two runs\n", package_files: { "reference.mx3": script },
+    steps: [{ step_id: "solve", action: "Run both stages" }],
+    assertions: [
+      { assertion_id: "solver", step_id: "solve", kind: "solver.completed" },
+      { assertion_id: "ratio", step_id: "solve", kind: "numeric.close",
+        actual: { artifact: "observables.json", field: "energy_ratio_R" },
+        reference: { field: "energy_ratio_R" }, expected_value: 0, atol: 1e-6, rtol: 0, unit: "1" },
+    ],
+  });
+}
+
+test("an independent oracle retry uses the original sweep script for the energy expectation", t => {
+  const artifactsDir = mkdtempSync(path.join(tmpdir(), "fmv-oracle-retry-"));
+  const store = new TestLabStore({ dbPath: ":memory:", artifactsDir });
+  t.after(() => {
+    store.close();
+    rmSync(artifactsDir, { recursive: true, force: true });
+  });
+  const scenario = createEnergyStudy(store, "ratio-sweep", anisenergy);
+  const launch = (value: number) => {
+    const campaign = store.createComparisonCampaign(scenario.scenario_id, {
+      variants: [], include_mumax3_oracle: true, mumax3_include_sweep: true, mumax3_force_rerun: true,
+      sweep_param_name: "dt", sweep_param_unit: "fs", sweep_points: [{ label: String(value), value }],
+    });
+    const oracle = campaign.nodes.find(node => node.kind === "oracle");
+    assert.ok(oracle?.lab_run_id && oracle.spec?.script_path && oracle.spec.effective_script_sha256);
+    store.cancelRun(oracle.lab_run_id);
+    return oracle.spec;
+  };
+  const first = launch(40);
+  const latest = launch(20);
+  assert.equal(first.script_path, latest.script_path);
+  assert.notEqual(first.effective_script_sha256, latest.effective_script_sha256);
+
+  const retry = store.enqueueRun({
+    scenario_id: scenario.scenario_id, version_id: scenario.latest_version_id,
+    environment_id: "env-mumax3-oracle", requested_profile: "mumax3-cuda-fp32",
+    requested_solver_spec: first, force_rerun: true,
+  });
+  const job = store.claimNextAttempt({
+    worker_type: "runner-solver", worker_id: "mx-retry", node_id: "host-retry",
+    environment_ids: ["env-mumax3-oracle"], capabilities: ["gpu", "mumax3"],
+  });
+  assert.equal(job?.lab_run_id, retry.run.lab_run_id);
+  const files = store.readAttemptPackageBundle(job!.attempt_id, scenario.latest_version.package_sha256)!.files;
+  assert.equal(createHash("sha256").update(files[first.script_path!]!).digest("hex"), first.effective_script_sha256);
+  assert.deepEqual(job!.energy_ratio_expect, { label: "energy_ratio_R", script_sha256: first.effective_script_sha256 });
+});
+
 test("the oracle receives only an unambiguous energy expectation bound to the exact script", (t) => {
   const artifactsDir = mkdtempSync(path.join(tmpdir(), "fmv-oracle-binding-"));
   const store = new TestLabStore({ dbPath: ":memory:", artifactsDir });
@@ -67,18 +120,7 @@ test("the oracle receives only an unambiguous energy expectation bound to the ex
     source.replace("abs(dE0/dE1)", "0"),
     source + '\nexpect("Relative energy non-conservation:", 0, 0, 1e-6)\n',
   ].entries()) {
-    const scenario = store.createScenarioDraft({
-      scenario_id: "ratio-" + index, title: "Energy ratio", goal: "Compare the original energy ratio",
-      mode: "solver_headless", target: "fullmag-solver", profile: "fullmag-solver-gpu",
-      source_kind: "mx3", entrypoint_source: "# two runs\n", package_files: { "reference.mx3": script },
-      steps: [{ step_id: "solve", action: "Run both stages" }],
-      assertions: [
-        { assertion_id: "solver", step_id: "solve", kind: "solver.completed" },
-        { assertion_id: "ratio", step_id: "solve", kind: "numeric.close",
-          actual: { artifact: "observables.json", field: "energy_ratio_R" },
-          reference: { field: "energy_ratio_R" }, expected_value: 0, atol: 1e-6, rtol: 0, unit: "1" },
-      ],
-    });
+    const scenario = createEnergyStudy(store, "ratio-" + index, script);
     store.enqueueRun({
       scenario_id: scenario.scenario_id, environment_id: "env-mumax3-oracle",
       requested_profile: "mumax3-cuda-fp32",

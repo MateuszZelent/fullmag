@@ -1640,7 +1640,9 @@ export class TestLabStore {
         sha256: sha256Buffer(buf),
       };
     }
-    if (safeRel.startsWith("variants/")) {
+    // A missing file declared by the version must fail the Studio read.
+    // Only paths outside its manifest may refer to a campaign overlay.
+    if (safeRel.startsWith("variants/") && !version.package_files.includes(safeRel)) {
       const campaignRows = this.db
         .prepare(
           `SELECT campaign_id FROM comparison_campaigns
@@ -1726,7 +1728,7 @@ export class TestLabStore {
   // A standalone retry must never join the original campaign. Match the
   // immutable version and digest, since multiple overlays can use the same path.
   private findRetryScript(
-    version: ScenarioVersionRecord,
+    version: Pick<ScenarioVersionRecord, "scenario_id" | "version_id" | "package_sha256">,
     spec: SolverExecutionSpec | null,
     base?: PackageBundleRecord,
   ) {
@@ -6090,14 +6092,14 @@ export class TestLabStore {
     }
     if (assignment?.execution_adapter === "mumax3_oracle" && hasEnergyRatioAssertion(assignment.manifest.assertions)) {
       // Resolve outside the reservation transaction. A label, by itself, is not an observable.
-      const scriptPath = assignment.requested_solver_spec?.script_path || "reference.mx3";
+      const spec = assignment.requested_solver_spec;
+      const scriptPath = spec?.script_path || "reference.mx3";
       try {
-        const campaignScript = assignment.campaign_id
+        const overlay = assignment.campaign_id
           ? this.readCampaignScriptFile(assignment.campaign_id, scriptPath)
-          : null;
-        const script =
-          campaignScript ?? this.readVersionPackageFile(assignment.version_id, scriptPath);
-        if (script) {
+          : this.findRetryScript(assignment, spec);
+        const script = overlay ?? this.readVersionPackageFile(assignment.version_id, scriptPath);
+        if (script && (!spec?.effective_script_sha256 || script.sha256 === spec.effective_script_sha256)) {
           const expects = analyzeMx3Source(script.content).extracted_expects;
           const ratios = expects.filter(e => !e.comparison_issue && e.observable_key === "energy_ratio_R");
           const label = ratios[0]?.label.trim();
