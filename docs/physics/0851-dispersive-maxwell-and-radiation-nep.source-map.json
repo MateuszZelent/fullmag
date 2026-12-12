@@ -1,0 +1,303 @@
+{
+  "document": {
+    "path": "docs/physics/0851-dispersive-maxwell-and-radiation-nep.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented",
+      "reason": "Referencja na macierzach wejściowych."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Wymaga osobnego operatora GPU."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "Dostarczone macierze nie realizują siatki FDM."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Wymaga osobnego operatora GPU."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eddy-static-subtracted",
+      "symbols": [
+        "eddy",
+        "omega",
+        "K",
+        "M",
+        "C",
+        "a",
+        "psi"
+      ],
+      "sources": [
+        "eddy-ref"
+      ]
+    },
+    {
+      "id": "eddy-diagonal-resolvent",
+      "symbols": [
+        "eddy",
+        "omega",
+        "tau",
+        "G",
+        "K",
+        "L",
+        "U",
+        "j"
+      ],
+      "sources": [
+        "eddy-ref"
+      ]
+    },
+    {
+      "id": "radiation-port-dtn",
+      "symbols": [
+        "port",
+        "q",
+        "omega",
+        "W",
+        "cut",
+        "v",
+        "s"
+      ],
+      "sources": [
+        "port-ref"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "omega",
+      "latex": "$\\omega$",
+      "meaning": "Częstość kątowa.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "omega-real",
+      "latex": "$\\omega_r$",
+      "meaning": "Częstość kątowa na osi rzeczywistej.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "a",
+      "latex": "$a$",
+      "meaning": "Krawędziowy potencjał wektorowy.",
+      "si_unit": "$\\mathrm{Wb}$"
+    },
+    {
+      "id": "psi",
+      "latex": "$\\psi$",
+      "meaning": "Amplituda magnetyczna.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "eddy",
+      "latex": "$\\Sigma_{\\rm eddy}$",
+      "meaning": "Po odjęciu statyki energia własna prądów wirowych.",
+      "si_unit": "$\\mathrm J$"
+    },
+    {
+      "id": "K",
+      "latex": "$K$",
+      "meaning": "Sztywność rotacji po usunięciu cechowania.",
+      "si_unit": "$\\mathrm{J\\,Wb^{-2}}$"
+    },
+    {
+      "id": "M",
+      "latex": "$M_\\sigma$",
+      "meaning": "Macierz przewodności.",
+      "si_unit": "$\\mathrm{J\\,s\\,Wb^{-2}}$"
+    },
+    {
+      "id": "C",
+      "latex": "$C$",
+      "meaning": "Sprzężenie potencjału z magnetyzacją.",
+      "si_unit": "$\\mathrm{J\\,Wb^{-1}}$"
+    },
+    {
+      "id": "L",
+      "latex": "$L$",
+      "meaning": "Czynnik Cholesky'ego sztywności.",
+      "si_unit": "$\\mathrm{J^{1/2}\\,Wb^{-1}}$"
+    },
+    {
+      "id": "U",
+      "latex": "$U$",
+      "meaning": "Unitarna baza znormalizowanej przewodności.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "tau",
+      "latex": "$\\tau_j$",
+      "meaning": "Czas relaksacji kanału przewodności.",
+      "si_unit": "$\\mathrm s$"
+    },
+    {
+      "id": "j",
+      "latex": "$j$",
+      "meaning": "Indeks kanału przewodności.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "G",
+      "latex": "$G$",
+      "meaning": "Sprzężenie w bazie kanałów.",
+      "si_unit": "$\\mathrm{J^{1/2}}$"
+    },
+    {
+      "id": "port",
+      "latex": "$\\Sigma_{\\rm port}$",
+      "meaning": "Energia własna portu.",
+      "si_unit": "$\\mathrm J$"
+    },
+    {
+      "id": "q",
+      "latex": "$q$",
+      "meaning": "Osiowa liczba falowa portu.",
+      "si_unit": "$\\mathrm{m^{-1}}$"
+    },
+    {
+      "id": "W",
+      "latex": "$W$",
+      "meaning": "Energetyczna waga portu.",
+      "si_unit": "$\\mathrm{J\\,m}$"
+    },
+    {
+      "id": "cut",
+      "latex": "$\\omega_c$",
+      "meaning": "Częstość odcięcia portu.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "v",
+      "latex": "$v$",
+      "meaning": "Prędkość w ośrodku zewnętrznym.",
+      "si_unit": "$\\mathrm{m\\,s^{-1}}$"
+    },
+    {
+      "id": "s",
+      "latex": "$s$",
+      "meaning": "Współrzędna skierowana na zewnątrz.",
+      "si_unit": "$\\mathrm m$"
+    }
+  ],
+  "sources": [
+    {
+      "id": "eddy-ref",
+      "path": "packages/fullmag-py/src/fullmag/analysis/dispersive_self_energies.py",
+      "symbol": "class EddyCurrentSelfEnergy",
+      "responsibility": "Eliminuje pole i odejmuje granicę statyczną."
+    },
+    {
+      "id": "port-ref",
+      "path": "packages/fullmag-py/src/fullmag/analysis/dispersive_self_energies.py",
+      "symbol": "class RadiationPortSelfEnergy",
+      "responsibility": "Odwzorowuje wychodzący kanał na energetyczny wkład brzegowy."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "EddyCurrentSelfEnergy.curl_stiffness",
+        "type": "ArrayLike",
+        "default": "required",
+        "si_unit": "$\\mathrm{J\\,Wb^{-2}}$",
+        "validation": "Skończona macierz hermitowska dodatnio określona.",
+        "meaning": "Sztywność bez jądra cechowania.",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "EddyCurrentSelfEnergy.conductivity_mass",
+        "type": "ArrayLike",
+        "default": "required",
+        "si_unit": "$\\mathrm{J\\,s\\,Wb^{-2}}$",
+        "validation": "Skończona, hermitowska i półdodatnia; wymiary jak dla sztywności.",
+        "meaning": "Straty przewodnika.",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "EddyCurrentSelfEnergy.magnetic_coupling",
+        "type": "ArrayLike",
+        "default": "required",
+        "si_unit": "$\\mathrm{J\\,Wb^{-1}}$",
+        "validation": "Skończona macierz o zgodnej liczbie wierszy i co najmniej jednej kolumnie.",
+        "meaning": "Wzajemne sprzężenie.",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "EddyCurrentSelfEnergy.evaluate.angular_frequency_rad_s",
+        "type": "complex",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
+        "validation": "Skończona częstość poza biegunami dyfuzji.",
+        "meaning": "Częstość dla ewaluacji.",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "RadiationPortSelfEnergy.weight_j_m",
+        "type": "ArrayLike",
+        "default": "required",
+        "si_unit": "$\\mathrm{J\\,m}$",
+        "validation": "Skończona macierz hermitowska półdodatnia.",
+        "meaning": "Energetyczna waga portu.",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "RadiationPortSelfEnergy.cutoff_rad_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
+        "validation": "Skończona i nieujemna.",
+        "meaning": "Częstość odcięcia.",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "RadiationPortSelfEnergy.wave_speed_m_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{m\\,s^{-1}}$",
+        "validation": "Skończona i dodatnia.",
+        "meaning": "Prędkość fali.",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "RadiationPortSelfEnergy.reference_rad_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
+        "validation": "Skończona i dodatnia, różna od odcięcia.",
+        "meaning": "Strona odcięcia.",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "RadiationPortSelfEnergy.evaluate.angular_frequency_rad_s",
+        "type": "complex",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
+        "validation": "Skończona częstość po wybranej stronie odcięcia o nieujemnej części rzeczywistej.",
+        "meaning": "Częstość dla ewaluacji.",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Poza ProblemIR"
+      }
+    ]
+  }
+}
