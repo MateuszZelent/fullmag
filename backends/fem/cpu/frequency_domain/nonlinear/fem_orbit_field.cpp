@@ -2,6 +2,7 @@
 
 #include "context.hpp"
 #include "core/fem_material_runtime.hpp"
+#include "cpu/mfem/interactions/demag.hpp"
 #include "cpu/mfem/interactions/demag_poisson_rhs.hpp"
 #include "cpu/mfem/interactions/effective_field.hpp"
 #include "cpu/mfem/interactions/local_anisotropy_jacobian.hpp"
@@ -701,6 +702,55 @@ bool solve_hermitian_factor(
 }
 
 #if FULLMAG_HAS_MFEM_STACK
+// The periodic source already owns the Gamma Poisson solve. The map from
+// magnetization to demag field is linear for a fixed mesh and material.
+// Apply it to one Cartesian basis vector per magnetic class. No subtraction
+// of two large total fields, and no new Poisson solve per Hill column/phase.
+bool prepare_periodic_gamma_demag(
+    Context &ctx,
+    const std::vector<std::size_t> &spin_index_by_node,
+    const std::vector<std::size_t> &representatives,
+    std::vector<BlochComplex> &field,
+    std::string &error)
+{
+    const auto stride = 3u * representatives.size();
+    std::vector<double> direction(3u * spin_index_by_node.size());
+    std::vector<double> response(direction.size());
+    field.resize(stride * stride);
+    for (std::size_t column = 0u; column < stride; ++column) {
+        if (poll_interrupt(ctx)) {
+            error = "periodic Gamma demag interrupted during field assembly";
+            return false;
+        }
+        std::fill(direction.begin(), direction.end(), 0.0);
+        for (std::size_t node = 0u; node < spin_index_by_node.size(); ++node) {
+            if (spin_index_by_node[node] == column / 3u) {
+                direction[3u * node + column % 3u] = 1.0;
+            }
+        }
+        double energy = 0.0;
+        if (!compute_fresh_demag_field_for_magnetization(
+                ctx, direction, response, energy, true, nullptr, error) ||
+            response.size() != direction.size()) {
+            if (error.empty()) {
+                error = poll_interrupt(ctx) ? "periodic Gamma demag interrupted" :
+                    "periodic Gamma demag could not apply the source Poisson operator";
+            }
+            return false;
+        }
+        for (std::size_t row = 0u; row < stride; ++row) {
+            const auto node = representatives[row / 3u];
+            const double value = response[3u * node + row % 3u];
+            if (!std::isfinite(value)) {
+                error = "periodic Gamma demag field column is non-finite";
+                return false;
+            }
+            field[row * stride + column] = value;
+        }
+    }
+    return true;
+}
+
 bool prepare_periodic_bloch_demag(
     Context &ctx,
     const std::vector<std::size_t> &spin_index_by_node,
@@ -866,12 +916,17 @@ bool prepare_periodic_bloch_demag(
         }
         for (std::size_t part = 0u; part < 2u; ++part) {
             std::fill(trial_m.begin(), trial_m.end(), 0.0);
+            bool nonzero = false;
             for (std::size_t node = 0u; node < node_count; ++node) {
                 if (spin_index_by_node[node] == column / 3u) {
-                    trial_m[3u * node + column % 3u] =
-                        part == 0u ? node_phase[node].real() : node_phase[node].imag();
+                    const auto value = part == 0u ? node_phase[node].real() : node_phase[node].imag();
+                    trial_m[3u * node + column % 3u] = value;
+                    nonzero = nonzero || value != 0.0;
                 }
             }
+            // Untranslated spins have no imaginary source. A small nonzero
+            // Bloch phase must still contribute, even arbitrarily close to Gamma.
+            if (!nonzero) continue;
             mfem::Vector *full_charge = nullptr;
             if (!assemble_demag_poisson_rhs(ctx, trial_m, full_charge, error) ||
                 full_charge == nullptr || full_charge->Size() != full_poisson->Height()) {
@@ -969,7 +1024,7 @@ bool FemOrbitField::prepare_periodic_cell_bloch(
     periodic_bloch_operator_ready_ = false;
     periodic_bloch_exchange_.clear();
     periodic_gamma_difference_ = false;
-    periodic_bloch_demag_.clear();
+    periodic_demag_derivative_.clear();
     if (!periodic_cell_ || q_xyz_rad_per_m == nullptr ||
         ctx.mesh.periodic_node_pairs.empty() ||
         ctx.mesh.periodic_node_pairs.size() % 2u != 0u ||
@@ -1084,7 +1139,11 @@ bool FemOrbitField::prepare_periodic_cell_bloch(
         error = "periodic Bloch demag requires an open outer Dirichlet boundary";
         return false;
     }
-    periodic_gamma_difference_ = q_zero && (unsupported_nonlocal || ctx.demag.enabled);
+    const bool gamma_poisson = ctx.demag.enabled &&
+        ctx.demag.realization == FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET &&
+        ctx.poisson_demag.periodic_reduced_ready;
+    periodic_gamma_difference_ = q_zero &&
+        (unsupported_nonlocal || (ctx.demag.enabled && !gamma_poisson));
     if (periodic_gamma_difference_ || (!ctx.exchange.enabled && !ctx.demag.enabled)) {
         periodic_bloch_operator_ready_ = true;
         return true;
@@ -1130,11 +1189,13 @@ bool FemOrbitField::prepare_periodic_cell_bloch(
         }
         node_phase[node] = std::exp(BlochComplex(0.0, -phase));
     }
-    if (ctx.demag.enabled && !prepare_periodic_bloch_demag(
-            ctx, orbit_spin_index_by_node_, spin_count, node_phase, q_xyz_rad_per_m,
-            periodic_bloch_demag_, error)) {
-        periodic_bloch_operator_ready_ = false;
-        return false;
+    if (ctx.demag.enabled) {
+        const bool ok = q_zero
+            ? prepare_periodic_gamma_demag(ctx, orbit_spin_index_by_node_, orbit_nodes_,
+                                           periodic_demag_derivative_, error)
+            : prepare_periodic_bloch_demag(ctx, orbit_spin_index_by_node_, spin_count,
+                                           node_phase, q_xyz_rad_per_m, periodic_demag_derivative_, error);
+        if (!ok) return false;
     }
     if (!ctx.exchange.enabled) {
         periodic_bloch_operator_ready_ = true;
@@ -1315,7 +1376,7 @@ bool FemOrbitField::evaluate_periodic_cell_bloch(
         return false;
     }
     if (!periodic_gamma_difference_ && context_.demag.enabled &&
-        periodic_bloch_demag_.size() != stride * stride) {
+        periodic_demag_derivative_.size() != stride * stride) {
         error = "periodic-cell Bloch demag field map is not prepared";
         return false;
     }
@@ -1385,11 +1446,11 @@ bool FemOrbitField::evaluate_periodic_cell_bloch(
                         }
                     }
                 }
-                // The Poisson Schur complement includes all Cartesian couplings.
+                // The Poisson derivative includes all Cartesian couplings.
                 // A Hill column generally has only one active source spin.
-                if (!periodic_bloch_demag_.empty()) {
+                if (!periodic_demag_derivative_.empty()) {
                     for (std::size_t row = 0u; row < stride; ++row) {
-                        const auto *block = periodic_bloch_demag_.data() + row * stride + 3u * source;
+                        const auto *block = periodic_demag_derivative_.data() + row * stride + 3u * source;
                         dh[row] += block[0] * dm[0] + block[1] * dm[1] + block[2] * dm[2];
                     }
                 }

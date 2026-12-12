@@ -207,7 +207,9 @@
       "sources": [
         "periodic-orbit-demag",
         "fem-orbit-field",
-        "test-periodic-p2-demag"
+        "test-periodic-p2-demag",
+        "periodic-gamma-demag",
+        "gamma-fresh-solve"
       ]
     },
     {
@@ -870,7 +872,7 @@
     {
       "id": "periodic-orbit-demag",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
-      "symbol": "prepare_periodic_bloch_demag",
+      "symbol": "bool prepare_periodic_bloch_demag",
       "responsibility": "Dopełniacz Poissona po projekcji fazy Blocha na źródłowej siatce 2B."
     },
     {
@@ -1004,6 +1006,18 @@
       "path": "backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp",
       "symbol": "relative_radial_torque",
       "responsibility": "Wyznacza względną składową radialną po przeskalowaniu momentu prądowego."
+    },
+    {
+      "id": "periodic-gamma-demag",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
+      "symbol": "bool prepare_periodic_gamma_demag",
+      "responsibility": "Składa rzeczywistą macierz pochodnych w punkcie Γ za pomocą operatora orbity."
+    },
+    {
+      "id": "gamma-fresh-solve",
+      "path": "backends/fem/cpu/mfem/interactions/demag.cpp",
+      "symbol": "bool compute_fresh_demag_field_for_magnetization",
+      "responsibility": "Wyznacza pole dla podanego źródła bez użycia zamrożonego pola."
     }
   ],
   "public_api": {

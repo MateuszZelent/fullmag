@@ -22,7 +22,12 @@ public:
     const std::vector<std::size_t> &orbit_nodes() const noexcept { return orbit_nodes_; }
     const std::vector<std::size_t> &orbit_spin_index_by_node() const noexcept { return orbit_spin_index_by_node_; }
     bool has_periodic_cell() const noexcept { return periodic_cell_; }
-    bool uses_periodic_bloch_demag() const noexcept { return periodic_bloch_operator_ready_ && !periodic_bloch_demag_.empty(); }
+    // The ABI flag certifies the signed Bloch projection, not the source
+    // periodic solve used at Gamma.
+    bool uses_periodic_bloch_demag() const noexcept {
+        return periodic_bloch_operator_ready_ && !periodic_demag_derivative_.empty() &&
+               periodic_bloch_q_xyz_rad_per_m_ != std::array<double, 3>{};
+    }
     const std::vector<double> &spin_weights_j_s() const noexcept { return weights_; }
     const std::vector<double> &alpha_by_spin() const noexcept { return alpha_by_spin_; }
     const std::vector<double> &reference_m_xyz() const noexcept { return reference_m_xyz_; }
@@ -85,8 +90,8 @@ private:
     bool periodic_gamma_difference_ = false;
     // Per-Q field map -(2/mu0) M_Q^{-1} K_Q, applied to all three components.
     std::vector<std::complex<double>> periodic_bloch_exchange_;
-    // Full 3N by 3N field derivative from the signed Dirichlet Poisson solve.
-    std::vector<std::complex<double>> periodic_bloch_demag_;
+    // Full 3N by 3N field derivative, real at Gamma and complex for signed Q.
+    std::vector<std::complex<double>> periodic_demag_derivative_;
 };
 
 } // namespace nonlinear

@@ -152,12 +152,36 @@ zaburzenia $\mathbf Q\ne0$ zastępujemy przyrost demagnetyzacji
 wyrażeniem {eq}`floquet-periodic-cell-demag`. Sztywność używa zwykłych
 gradientów funkcji bazowych potencjału, a faza pojawia się w macierzach rozszerzenia.
 
-Realizacja składa gęsty dopełniacz Schura dla najwyżej 1024 wolnych
+Dla $\mathbf Q\ne0$ solver składa gęsty dopełniacz Schura dla najwyżej 1024 wolnych
 klas potencjału i sprawdza residuum Poissona dla każdej kolumny
 źródła. Stosuje się ten sam dopełniacz we wszystkich fazach danego
 wywołania. Zakres wymaga magnetyzacji P1, potencjału z klasami periodycznymi
 źródła, stałego $M_s$, jawnego airboxu Dirichleta i otwartej granicy.
 Klasy krawędzi P2 przejmują translacje z redukcji statycznej.
+
+W punkcie $\Gamma$ i dla tego samego periodycznego zadania Dirichleta
+wykorzystujemy liniowość pola magnetostatycznego przy ustalonej siatce
+i materiale. Kolejne kolumny wyznaczamy z przestrzennych wektorów
+bazowych, które mają wartość 1 na wybranej składowej wszystkich węzłów
+jednej klasy magnetycznej i 0 na pozostałych. Każda kolumna przechodzi
+przez rzeczywisty solver Poissona orbity wraz z jego kontrolą residuum
+i odzyskiwaniem pola. Przygotowanie operatora wymaga trzech rozwiązań
+na każdą aktywną klasę. W kolejnych fazach stosujemy tę samą
+macierz do rzeczywistej i urojonej części zaburzenia. Flaga ABI
+`FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_BLOCH_DEMAG`
+poświadcza wyłącznie projekcję dla niezerowego $\mathbf Q$.
+
+W sektorze $\mathbf Q\ne0$ część urojona źródła na klasie bez translacji
+jest dokładnie zerowa i można pominąć jej całkowanie. Każda niezerowa
+część urojona wchodzi do równań niezależnie od jej amplitudy. Na siatce
+testowej z trzema klasami magnetycznymi i jedną parą połączonych węzłów
+daje to dziewięć rzeczywistych i trzy urojone obciążenia. Rozwiązanie
+z potencjałem P2 ma cztery swobodne stopnie swobody. Kontrola porównuje
+wynik z analitycznym rozwiązaniem słabego równania również po dodaniu
+stałego pola poprzecznego o składowych $+5\cdot10^8$ i
+$-5\cdot10^8\,\mathrm{A\,m^{-1}}$. To test utraty cyfr przy odejmowaniu
+dużych pól. Pole stałe nie może zmienić pochodnej pola po magnetyzacji,
+choć zmienia samą orbitę i równanie jej zaburzeń.
 
 ### Modulacja długofalowa według kryterium Lighthilla
 
@@ -435,7 +459,7 @@ Operator wariacyjny korzysta z tych samych aktywnych węzłów i jednostek co so
 
 Dla wymiany w komórce okresowej solver przygotowuje raz dla danego $\mathbf Q$ odwzorowanie $-(2/\mu_0)M_{\mathbf Q}^{-1}K_{\mathbf Q}$, wyrażone w $\mathrm{A\,m^{-1}}$. Dla masy spójnej rozwiązuje układy z kolejnymi kolumnami macierzy sztywności za pomocą rozkładu Cholesky’ego. Dla masy skupionej dzieli każdy wiersz przez masę odpowiedniej klasy okresowej. To samo odwzorowanie działa na trzy składowe zaburzenia we wszystkich fazach orbity.
 
-Pochodną lokalnego pola anizotropii jednoosiowej i kubicznej solver oblicza analitycznie w każdym reprezentancie. Rzeczywista macierz pochodnych mnoży zespolone zaburzenie. Węzły połączone warunkiem okresowym muszą mieć zgodne osie łatwe, z dokładnością do znaku. Stałe pole zewnętrzne i zadane pole RF mają zerową pochodną po namagnesowaniu, lecz wchodzą do wariacji momentu siły przez zmianę kierunku namagnesowania. Przy $\mathbf Q=0$ solver różniczkuje pełne pole komórki, gdy występuje demagnetyzacja, DMI, IPMA, wymiana międzywarstwowa lub exchange bias. Normalizuje osobno część rzeczywistą i urojoną kierunku, stosuje bezwymiarowy krok $10^{-5}$ i przywraca skalę zaburzenia.
+Pochodną lokalnego pola anizotropii jednoosiowej i kubicznej solver oblicza analitycznie w każdym reprezentancie. Rzeczywista macierz pochodnych mnoży zespolone zaburzenie. Węzły połączone warunkiem okresowym muszą mieć zgodne osie łatwe, z dokładnością do znaku. Stałe pole zewnętrzne i zadane pole RF mają zerową pochodną po namagnesowaniu, lecz wchodzą do wariacji momentu siły przez zmianę kierunku namagnesowania. Przy $\mathbf Q=0$ solver stosuje opisany wyżej operator pola Dirichleta przy braku dodatkowych sprzężeń nielokalnych. Gdy występuje DMI, IPMA, wymiana międzywarstwowa, exchange bias albo inna realizacja demagnetyzacji, oblicza pochodną pełnego pola komórki przez różnice centralne. Normalizuje osobno część rzeczywistą i urojoną kierunku, stosuje bezwymiarowy krok $10^{-5}$ i przywraca skalę zaburzenia.
 
 Przy ustalonym $Q\ne 0$ zespolona macierz Hilla $L_Q$ i jej sprzężenie mogą mieć prawie pokrywające się widma. Rzeczywista reprezentacja zawiera obie kopie. Blisko punktu $\Gamma$ nawet mała domieszka drugiej kopii po normalizacji może spełnić test residuum i zmienić listę dominujących modów. Przed przejściem do reprezentacji rzeczywistej solver dodaje do przekątnej $i s$, gdzie $s=2\max(\|L_Q\|_\infty,\omega)$ ma jednostkę $\mathrm{s^{-1}}$. Normę oblicza po ewentualnym wydzieleniu kierunku fazowego. Ponieważ $|\operatorname{Im}\mu|\leq\|L_Q\|_\infty$, wartości $\mu+i s$ leżą w górnej półpłaszczyźnie, a $\overline{\mu}-i s$ w dolnej. Solver odzyskuje dokładnie tyle par z górnej półpłaszczyzny, ile wynosi wymiar zespolony. Odejmuje $i s$ przed obliczeniem residuum na pierwotnej macierzy, sprowadzeniem wykładników do pasma podstawowego i porównaniem obcięć. Oba znaki $Q$ wymagają osobnych obliczeń.
 
@@ -626,7 +650,7 @@ FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A, 2B i 2C oraz
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `suhl_pair_threshold` | Oblicza próg z tłumienia, sprzężenia i odstrojenia pary. |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `floquet_stability_crossings` | Waliduje pochodzenie artefaktu, spójność wzrostu z wykładnikami i wyłączne użycie Goldstone'a dla autonomicznego źródła. |
 | `packages/fullmag-py/tests/test_parametric_stability.py` | `test_forced_source_rejects_a_gamma_goldstone_certificate` | Odrzuca certyfikat Goldstone'a dla wymuszonej orbity przy Γ i sprawdza zgodność wzrostu z emitowanym widmem. |
-| `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `prepare_periodic_bloch_demag` | Redukuje źródło Poissona przez fazy węzłowe i certyfikuje odpowiedź dopełniacza. |
+| `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `bool prepare_periodic_bloch_demag` | Redukuje źródło Poissona przez fazy węzłowe i certyfikuje odpowiedź dopełniacza. |
 | `examples/validation/fem_forced_2b_bloch_demag.py` | `study` | Ustawia początek PALC na 13,9 GHz i wybiera punkt zero do fixture Floqueta. |
 | `examples/validation/check_fem_forced_2b_bloch_demag.py` | `check_bloch_demag` | Porównuje 24 mnożniki w czterech sektorach i wiąże je z punktem zero źródła. |
 | `examples/validation/_fem_forced_2b_monodromy.py` | `recompute` | Wyznacza nieliniową orbitę z kolokacji kartezjańskiej i całkuje monodromię po jednym okresie pompy. |
@@ -645,3 +669,5 @@ FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A, 2B i 2C oraz
 | `backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp` | `local_relative_defect` | Mierzy względny błąd pełnego równania ruchu osobno dla każdej pary węzła i fazy. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool reject_local_orbit_error_before_linearization` | Wykrywa błąd lokalny przed wyznaczeniem pochodnej pola. |
 | `backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp` | `relative_radial_torque` | Wyznacza względną składową radialną po przeskalowaniu momentu prądowego. |
+| `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `bool prepare_periodic_gamma_demag` | Składa rzeczywistą macierz pochodnych w punkcie Γ za pomocą operatora orbity. |
+| `backends/fem/cpu/mfem/interactions/demag.cpp` | `bool compute_fresh_demag_field_for_magnetization` | Wyznacza pole dla podanego źródła bez użycia zamrożonego pola. |

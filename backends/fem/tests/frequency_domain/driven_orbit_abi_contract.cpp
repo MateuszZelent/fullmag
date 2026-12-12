@@ -301,7 +301,7 @@ void test_periodic_exchange_weak_form() {
     }
 }
 
-void test_periodic_demag_weak_form() {
+void test_periodic_demag_weak_form(double transverse_bias) {
     using Complex = std::complex<double>;
     using Backend = std::unique_ptr<fullmag_fem_backend, decltype(&fullmag_fem_backend_destroy)>;
     std::array<double, kFieldLength> reference{};
@@ -359,7 +359,12 @@ void test_periodic_demag_weak_form() {
     plan.initial_magnetization_xyz = initial.data();
     plan.initial_magnetization_len = initial.size();
     plan.has_uniaxial_anisotropy = 0;
-    plan.has_external_field = 0;
+    // A prescribed field has exactly zero field derivative. The exaggerated
+    // transverse bias exposes cancellation in full-field differencing at Gamma.
+    plan.has_external_field = transverse_bias != 0.0;
+    plan.external_field_am[0] = transverse_bias;
+    plan.external_field_am[1] = -transverse_bias;
+    plan.external_field_am[2] = 0.0;
     plan.use_consistent_mass = 0;
     plan.enable_demag = 1;
     plan.air_box_factor = 1.0;
@@ -400,8 +405,19 @@ void test_periodic_demag_weak_form() {
     for (double angle : {0.0, 1.0e-6, -0.74, 0.74, 0.0}) {
         const double q[3]{-0.5 * angle / kEdge, 0.5 * angle / kEdge, 0.0};
         const Complex lift[4]{1.0, 1.0, std::polar(1.0, -angle), 1.0};
+        const auto &poisson = backend->context.poisson_demag;
+        const auto before = poisson.operator_lifecycle.apply_count;
+        const auto rhs_before = poisson.rhs_transfer.reuse_count;
         ok = field.prepare_periodic_cell_bloch(q, error);
         check(ok, error.c_str());
+        const auto prepared = poisson.operator_lifecycle.apply_count;
+        check(prepared - before == (angle == 0.0 ? 9u : 0u),
+              "Gamma should need exactly one source solve per Cartesian spin column");
+        if (angle != 0.0 && poisson.rhs_transfer.state == "ready") {
+            // Nine real loads, plus the three imaginary loads on the seam.
+            check(poisson.rhs_transfer.reuse_count - rhs_before == 12u,
+                  "only exactly zero imaginary Poisson sources may be skipped");
+        }
         check(field.uses_periodic_bloch_demag() == (angle != 0.0),
               "Bloch Poisson certificate must follow the current sector");
         std::array<Complex, 4> charge{}, phi{};
@@ -446,6 +462,8 @@ void test_periodic_demag_weak_form() {
             std::printf("driven_orbit_abi_contract: Poisson angle=%.8g |scale|=%.8g err/Ms=%.3e\n",
                         angle, std::abs(scale), err);
             check(err < 1e-9, "tangent must match the P2 Poisson and P1 exchange weak solution");
+            check(poisson.operator_lifecycle.apply_count == prepared,
+                  "a prepared Cartesian operator must not solve again for each tangent");
         }
     }
 }
@@ -546,7 +564,8 @@ void test_rotating_drive_frc_abi() {
 
 int main() {
     test_periodic_exchange_weak_form();
-    test_periodic_demag_weak_form();
+    test_periodic_demag_weak_form(0.0);
+    test_periodic_demag_weak_form(5.0e8);
     test_rotating_drive_frc_abi();
     return 0;
 }
