@@ -6018,7 +6018,7 @@ mod tests {
         plan.common.requested_backend = BackendTarget::Fem;
         plan.backend_plan = BackendPlanIR::FemEigen(fem);
 
-        let resolve = |plan, registry| {
+        let resolve = |plan: &fullmag_ir::ExecutionPlanIR, registry: &RuntimeRegistry| {
             crate::resolve_planned_session_runtime_with_registry_and_preview(
                 &problem,
                 plan,
@@ -6065,17 +6065,27 @@ mod tests {
             "stage_handoff:previous_relax".into();
         assert!(resolve(&preview, &registry).is_err());
 
-        let mut inconsistent = plan.clone();
-        let BackendPlanIR::FemEigen(fem) = &mut inconsistent.backend_plan else {
-            unreachable!()
+        let rejects = |change: fn(&mut FemEigenPlanIR)| {
+            let mut inconsistent = plan.clone();
+            let BackendPlanIR::FemEigen(fem) = &mut inconsistent.backend_plan else {
+                unreachable!()
+            };
+            change(fem);
+            let error = resolve(&inconsistent, &registry).expect_err("inconsistent NEP plan");
+            assert!(error
+                .message
+                .contains("matching native FEM CPU P1 FP64 plan"));
         };
-        fem.damping_policy = fullmag_ir::EigenDampingPolicyIR::Ignore;
-        assert!(resolve(&inconsistent, &registry).is_err());
-        let BackendPlanIR::FemEigen(fem) = &mut plan.backend_plan else {
-            unreachable!()
-        };
-        fem.count += 1;
-        assert!(resolve(&plan, &registry).is_err());
+        rejects(|fem| fem.damping_policy = fullmag_ir::EigenDampingPolicyIR::Ignore);
+        rejects(|fem| fem.count += 1);
+        rejects(|fem| fem.target = EigenTargetIR::Lowest);
+        rejects(|fem| fem.operator.kind = fullmag_ir::EigenOperatorIR::LinearizedLlg);
+        rejects(|fem| fem.operator.include_demag = !fem.enable_demag);
+        rejects(|fem| {
+            fem.k_sampling = Some(KSamplingIR::Single {
+                k_vector: [1.0, 0.0, 0.0],
+            });
+        });
     }
 
     #[test]
