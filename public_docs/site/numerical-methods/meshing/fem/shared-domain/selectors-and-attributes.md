@@ -94,6 +94,10 @@ The following rows document the public signature and `ProblemIR` contract for se
 
 `fm.mesh.nearest_surface_to_point` and `fm.mesh.nearest_curve_to_point` both take keyword-only `point`, `geometry=None`, `count=1` and return a descriptor dictionary.
 
+This example stores two selectors in a mesh recipe. It stops before
+building the mesh because the {doc}`Gmsh boundary-layer field <../ferromagnet/boundary-layers>`
+requires 2D curves and cannot mesh this closed 3D box.
+
 ```python
 # %% Semantic surface and curve selectors
 import fullmag as fm

@@ -7,12 +7,14 @@
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "source-backed"
+      "status": "unsupported",
+      "reason": "The Gmsh field needs 2D boundary curves and cannot mesh a closed 3D magnet."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "source-backed-capability-gated"
+      "status": "unsupported",
+      "reason": "The Gmsh field needs 2D boundary curves and cannot mesh a closed 3D magnet."
     },
     {
       "solver": "FDM",
@@ -137,7 +139,7 @@
         "si_unit": "$1$",
         "validation": "coerced with int(...), then result must be >= 1; non-integral numeric values truncate toward zero",
         "meaning": "requested layer count",
-        "backend_support": "FEM CPU source-backed; FEM GPU capability-gated",
+        "backend_support": "FEM recipe only, unsupported on closed 3D magnets",
         "problem_ir": "mesh_workflow.per_geometry[].boundary_layer_count"
       },
       {
@@ -147,7 +149,7 @@
         "si_unit": "$\\mathrm{m}$",
         "validation": "finite and > 0 when supplied",
         "meaning": "first-wall spacing passed as hwall_n and thickness",
-        "backend_support": "FEM CPU source-backed; FEM GPU capability-gated",
+        "backend_support": "FEM recipe only, unsupported on closed 3D magnets",
         "problem_ir": "mesh_workflow.per_geometry[].boundary_layer_thickness"
       },
       {
@@ -157,7 +159,7 @@
         "si_unit": "$1$",
         "validation": "finite and > 0 when supplied",
         "meaning": "successive-layer growth ratio",
-        "backend_support": "FEM CPU source-backed; FEM GPU capability-gated",
+        "backend_support": "FEM recipe only, unsupported on closed 3D magnets",
         "problem_ir": "mesh_workflow.per_geometry[].boundary_layer_stretching"
       },
       {
@@ -167,7 +169,7 @@
         "si_unit": "$1$",
         "validation": "positive integer entity tags",
         "meaning": "explicit target surfaces; their boundary curves are derived",
-        "backend_support": "FEM CPU source-backed; FEM GPU capability-gated",
+        "backend_support": "FEM recipe only, unsupported on closed 3D magnets",
         "problem_ir": "mesh_workflow.per_geometry[].boundary_layer_target_surface_tags"
       },
       {
@@ -177,7 +179,7 @@
         "si_unit": "$1$",
         "validation": "positive integer entity tags",
         "meaning": "explicit target curves",
-        "backend_support": "FEM CPU source-backed; FEM GPU capability-gated",
+        "backend_support": "FEM recipe only, unsupported on closed 3D magnets",
         "problem_ir": "mesh_workflow.per_geometry[].boundary_layer_target_curve_tags"
       },
       {
@@ -187,7 +189,7 @@
         "si_unit": "$1$",
         "validation": "each item must be a selector mapping",
         "meaning": "semantic surface targets resolved at build time",
-        "backend_support": "FEM CPU source-backed; FEM GPU capability-gated",
+        "backend_support": "FEM recipe only, unsupported on closed 3D magnets",
         "problem_ir": "mesh_workflow.per_geometry[].boundary_layer_target_surface_selectors"
       },
       {
@@ -197,7 +199,7 @@
         "si_unit": "$1$",
         "validation": "each item must be a selector mapping",
         "meaning": "semantic curve targets resolved at build time",
-        "backend_support": "FEM CPU source-backed; FEM GPU capability-gated",
+        "backend_support": "FEM recipe only, unsupported on closed 3D magnets",
         "problem_ir": "mesh_workflow.per_geometry[].boundary_layer_target_curve_selectors"
       }
     ]
