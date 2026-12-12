@@ -55,6 +55,10 @@ struct DrivenOrbitProblem {
     // continuation steps so native cancellation can interrupt an in-flight solve.
     void *interrupt_user_context = nullptr;
     bool (*should_interrupt)(void *user_context) noexcept = nullptr;
+
+    // True only when the field at each phase depends on spins at that
+    // phase alone. Spatial coupling, including an entire FEM mesh, is fine.
+    bool field_is_phase_local = false;
 };
 
 struct DrivenOrbitResult {

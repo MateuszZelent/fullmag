@@ -1,4 +1,5 @@
 #include "fullmag_fem_driven_orbit.h"
+#include "orbit_phase_grid.hpp"
 
 #include "backend_handle.hpp"
 
@@ -39,7 +40,9 @@ bool finite_vector(const double *values, std::size_t count) noexcept {
 
 bool validate_request(const fullmag_fem_driven_orbit_request_v1 &request) noexcept {
     if (request.abi_version != FULLMAG_FEM_DRIVEN_ORBIT_ABI_V1 ||
-        request.struct_size != sizeof(request) || request.harmonics == 0 ||
+        request.struct_size != sizeof(request) ||
+        !fullmag::fem::valid_orbit_phase_grid(
+            request.harmonics, request.phase_samples, request.validation_samples) ||
         request.output_phase_count == 0 || request.max_newton_iterations == 0 ||
         request.max_newton_iterations > 200 || request.drive_ramp_steps == 0 ||
         request.drive_ramp_steps > 10000 || request.max_branch_steps == 0 ||
@@ -372,6 +375,8 @@ int fullmag_fem_backend_trace_driven_orbit_v1(
         std::copy_n(request->physics_fingerprint, problem.physics_fingerprint.size(),
                     problem.physics_fingerprint.begin());
         problem.field = {&field_workspace, evaluate_driven_fields};
+        // evaluate_driven_fields performs an independent FEM solve per phase.
+        problem.field_is_phase_local = true;
         problem.interrupt_user_context = &ctx;
         problem.should_interrupt = interrupted;
 

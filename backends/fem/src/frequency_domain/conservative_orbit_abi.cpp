@@ -1,4 +1,5 @@
 #include "fullmag_fem_nonlinear_orbit.h"
+#include "orbit_phase_grid.hpp"
 
 #include "backend_handle.hpp"
 
@@ -71,6 +72,8 @@ int fullmag_fem_backend_solve_conservative_orbit_v1(
     if (request == nullptr || out_m_xyz == nullptr || certificate == nullptr ||
         request->abi_version != FULLMAG_FEM_CONSERVATIVE_ORBIT_ABI_V1 ||
         request->struct_size != sizeof(*request) ||
+        !fullmag::fem::valid_orbit_phase_grid(
+            request->harmonics, request->phase_samples, request->validation_samples) ||
         request->reference_m_xyz == nullptr || request->seed_m_xyz == nullptr) {
         fullmag_fem_set_handle_error(handle, "Invalid conservative FEM orbit ABI request");
         return FULLMAG_FEM_ERR_INVALID;
