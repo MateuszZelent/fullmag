@@ -57,7 +57,7 @@ function AccountPanel({ client }: { readonly client: MicroLabClient }) {
       {account ? (
         <ConnectedAccount
           account={account}
-          checking={pending === "check"}
+          checking={pending === "check" || pending === "workspace"}
           error={error}
           check={check}
           signOut={signOut}

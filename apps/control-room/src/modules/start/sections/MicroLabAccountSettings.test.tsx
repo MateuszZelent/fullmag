@@ -17,6 +17,7 @@ const login = () => ({ ...identity(), session_handle: handle });
 function client() {
   return {
     available: () => true,
+    workspace: vi.fn(),
     signIn: vi.fn(async (_token: string) => login()),
     check: vi.fn(async (_handle: string) => identity()),
     signOut: vi.fn(async (_handle: string) => undefined),

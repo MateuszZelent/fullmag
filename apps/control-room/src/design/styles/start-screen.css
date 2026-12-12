@@ -1923,6 +1923,65 @@
   container: fm-start-account / inline-size;
 }
 
+.fm-start-account .fm-start-setting:has(+ *) {
+  margin-bottom: var(--fm-space-3);
+}
+
+.fm-start-microlab__head {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+
+.fm-start-microlab {
+  container: fm-microlab / inline-size;
+}
+
+.fm-start-microlab ul {
+  margin: 0;
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-md);
+  background: var(--fm-bg-panel);
+  padding: 0;
+  list-style: none;
+}
+
+.fm-start-microlab__row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--fm-space-2) var(--fm-space-4);
+  padding: var(--fm-space-3);
+  color: var(--fm-start-meta);
+  font-size: var(--fm-font-size-xs);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.fm-start-microlab__row + .fm-start-microlab__row {
+  border-top: 1px solid var(--fm-border-subtle);
+}
+
+.fm-start-microlab__row strong {
+  color: var(--fm-text-primary);
+  font-size: var(--fm-font-size-sm);
+  font-weight: var(--fm-font-weight-semibold);
+}
+
+.fm-start-microlab__row p {
+  margin: var(--fm-space-1) 0 0;
+}
+
+.fm-start-microlab__row .fm-badge {
+  justify-self: start;
+}
+
+@container fm-microlab (inline-size < 540px) {
+  .fm-start-microlab__row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .fm-start-account__panel,
 .fm-start-account__form,
 .fm-start-account__identity {

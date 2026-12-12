@@ -53,7 +53,7 @@ import { useWorkspaceArchivedResults } from "./model/useWorkspaceArchivedResults
 import { useWorkspaceScripts } from "./model/useWorkspaceScripts";
 import { useWorkspaceSource } from "./model/useWorkspaceSource";
 import { workspaceHostAvailable } from "./model/workspaceHost";
-import { startActionDisabledReason } from "./model/startCommands";
+import { registerMicroLabNavigation, startActionDisabledReason } from "./model/startCommands";
 import { startScreenStore, type StartScreenHost } from "./model/startScreenState";
 import { startSettings } from "./model/startSettings";
 import type { RecentEntry } from "./model/types";
@@ -67,6 +67,7 @@ import { AnalyzeSection } from "./sections/AnalyzeSection";
 import { DocsSection } from "./sections/DocsSection";
 import { ImportSection } from "./sections/ImportSection";
 import { LearnSection } from "./sections/LearnSection";
+import { MicroLabSection } from "./sections/MicroLabSection";
 import { SettingsSection } from "./sections/SettingsSection";
 import { TemplatesSection } from "./sections/TemplatesSection";
 
@@ -102,6 +103,19 @@ function selectApiItem(item: ApiWorkspaceItem): void {
   if (item.kind === "project") startScreenStore.setSelectedProject(item.projectId ?? item.id);
   else if (item.kind === "script") startScreenStore.setSelectedScript(item.id);
   else startScreenStore.setSelectedResult(item.id);
+}
+
+function renderToolSection(
+  section: "analyze" | "microlab" | "docs" | "learn",
+  kernel: ModuleProps["kernel"],
+  onSettings: () => void,
+) {
+  switch (section) {
+    case "analyze": return <AnalyzeSection kernel={kernel} />;
+    case "microlab": return <MicroLabSection client={kernel.api.microLab} onSettings={onSettings} />;
+    case "docs": return <DocsSection />;
+    case "learn": return <LearnSection />;
+  }
 }
 
 export function StartScreen({ kernel }: ModuleProps) {
@@ -265,6 +279,8 @@ export function StartScreen({ kernel }: ModuleProps) {
       kernel.commands.refresh();
     };
   }, [host, kernel.commands]);
+
+  useEffect(() => registerMicroLabNavigation(kernel.commands), [kernel.commands]);
 
   const context = createCommandContext("menu", kernel, {
     sessionScopeKey: null,
@@ -764,12 +780,6 @@ export function StartScreen({ kernel }: ModuleProps) {
               openDisabledReason={browseDisabledReason}
               stlWorkspaceState={stlWorkspaceState}
             />
-          ) : section === "analyze" ? (
-            <AnalyzeSection kernel={kernel} />
-          ) : section === "docs" ? (
-            <DocsSection />
-          ) : section === "learn" ? (
-            <LearnSection />
           ) : section === "settings" ? (
             <SettingsSection
               microLab={kernel.api.microLab}
@@ -787,9 +797,9 @@ export function StartScreen({ kernel }: ModuleProps) {
               recent={recent}
               workspace={workspaceApi}
             />
-          ) : (
+          ) : section === "about" ? (
             <AboutSection compute={compute} index={recent.state} />
-          )}
+          ) : renderToolSection(section, kernel, () => runCommand("start.section.settings"))}
         </div>
       </main>
       {projectInspector ? (

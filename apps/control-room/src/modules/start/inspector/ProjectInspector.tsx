@@ -1,4 +1,4 @@
-import { BookOpen, Box, ChartSpline, GraduationCap, Import, Info, LayoutGrid, Settings, type LucideIcon } from "lucide-react";
+import { BookOpen, Box, ChartSpline, GraduationCap, Import, Info, LayoutGrid, Server, Settings, type LucideIcon } from "lucide-react";
 
 import type { ScriptSaver } from "../model/scriptOpen";
 import type { ProjectCreator } from "../model/scriptProject";
@@ -51,6 +51,11 @@ const INSPECTOR_HINTS: Readonly<Record<StartSection, InspectorHint>> = {
     icon: GraduationCap,
     title: "Learn",
     body: "Release notes, the keyboard map and links to the documentation.",
+  },
+  microlab: {
+    icon: Server,
+    title: "Fullmag on PCSS",
+    body: "Interactive sessions keep the workspace open for you. Tasks release their resources when the calculation finishes, even when they have a UI. Signing out leaves both running.",
   },
   settings: {
     icon: Settings,

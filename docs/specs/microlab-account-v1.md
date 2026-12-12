@@ -1,4 +1,4 @@
-# Logowanie do MicroLabu w Fullmagu
+# MicroLab w HOME Fullmaga
 
 ## Instrukcja dla użytkownika
 
@@ -10,7 +10,9 @@
    Po sprawdzeniu konta zobaczysz nazwę użytkownika i czas wygaśnięcia w swojej strefie czasowej.
 4. **Check access** ponownie sprawdza konto. Kiedy serwer nie odpowiada,
    panel oznacza dostęp jako niepotwierdzony i pozwala ponowić próbę lub się wylogować.
-5. **Sign out** usuwa bieżące powiązanie w Fullmagu. Pozostałe logowania, obliczenia
+5. Przejdź do **Home → MicroLab** po lewej stronie. **Refresh** ponawia odczyt
+   aktywnych sesji i zadań. Dane odświeżają się też przy ponownym pokazaniu karty.
+6. **Sign out** w Settings usuwa bieżące powiązanie w Fullmagu. Pozostałe logowania, obliczenia
    i sam token CLI pozostają bez zmian. Token można unieważnić w ustawieniach MicroLabu.
    Jeżeli token trafił do rozmowy, logu lub zrzutu ekranu, unieważnij go i utwórz nowy.
 
@@ -22,9 +24,15 @@ formularz jest niedostępny.
 ## Widoczność w aplikacji
 
 Moduł jest domyślnie wyłączony. Widać wtedy tylko przełącznik w ustawieniach.
-Po jego włączeniu można się zalogować. Opcja MicroLab w oknie **Remote backend**
+Włączenie dodaje zakładkę w HOME oraz polecenie **Start: MicroLab** do palety
+ekranu startowego. Przed zalogowaniem zakładka prowadzi do Settings. Wyłączenie
+podczas przeglądania zakładki powoduje powrót do Overview.
+
+Opcja MicroLab w oknie **Remote backend**
 służy do ręcznego połączenia z już działającym API Fullmaga. W tym oknie używa
 się poświadczeń API Fullmaga. Token CLI MicroLabu wkleja się wyłącznie w Settings.
+Tworzenie i zamykanie modelu w takim połączeniu przez `/v2/sessions` dotyczy
+istniejącej instancji Fullmaga i nie zamawia ani nie zwalnia kontenera w Slurm.
 
 Przeglądarka przechowuje wybór dla swojego profilu i adresu Fullmaga. Karty pod
 tym samym adresem synchronizują go przez zdarzenia `storage`. Jedynym zapisem
@@ -42,13 +50,45 @@ nie kończy prac na PCSS ani nie unieważnia tokenu CLI w MicroLabie.
 
 ## Granice tego etapu
 
-Panel sprawdza tożsamość w MicroLabie. Logowanie CLI korzysta z istniejącego
+Podgląd obejmuje wyłącznie rekordy zalogowanego użytkownika. Nie ma przycisku,
+formularza ani zasobu API do tworzenia lub zatrzymywania kontenerów i zadań.
+W MicroLabie brakuje jeszcze szablonu wykonawczego Fullmaga. Żadne z tych
+działań nie wywołuje `sbatch`.
+
+Logowanie CLI korzysta z istniejącego
 mechanizmu MicroLabu. Fullmag odrzuca nieaktywne konta i wymaganą, niedokończoną
 konfigurację 2FA. Ta ścieżka nie daje dowodu świeżego potwierdzenia drugiego
-składnika i nie zawęża uprawnień JWT po stronie MicroLabu. Panel nie udostępnia
-konsoli PCSS ani operacji na zadaniach, obrazach czy sesjach obliczeniowych.
+składnika i nie zawęża uprawnień JWT po stronie MicroLabu.
 Logowanie przez przeglądarkę z dodatkowym 2FA i ograniczonym tokenem wymaga
 odrębnego kontraktu po stronie MicroLabu.
+
+## Co oznaczają obie listy
+
+| Lista | Znaczenie i źródło |
+| --- | --- |
+| **Interactive sessions** | Aktywne kontenery z interfejsem Fullmaga. Przydział zasobów Slurm może obsługiwać wiele sesji modeli. Podgląd pokazuje nazwę, stan, projekt, numer zadania, partycję, zasoby i limit czasu. |
+| **Tasks** | Zlecenia pojedynczych obliczeń z interfejsem (**With UI**) lub bez niego (**Headless**). Oba rodzaje kończą się po obliczeniach. Podgląd pokazuje także dostępny postęp. |
+
+Control Room odczytuje [zasób aktywności](../../crates/fullmag-api/src/router_v2/handlers/platform/microlab.workspace.openapi.json)
+przez `GET /v2/platform/microlab/workspace` z nagłówkiem `x-fullmag-microlab-session`.
+Fullmag sprawdza zalogowaną tożsamość w `auth/me` i filtruje `owner_id`. Do UI
+przekazuje wyłącznie pola widoku w `sessions`, `tasks` i informację `tasks_available`.
+Dane aplikacji, takie jak skrypty Slurm, parametry Pythona, ścieżki robocze i dane
+tuneli, zostają poza odpowiedzią.
+
+- Dla `GET /api/v1/jobs/` obowiązuje filtr aktywnych rekordów i dokładna wartość
+  `template_name=fullmag.template`. To proponowana nazwa przyszłego szablonu.
+  Trzeba ją uzgodnić przed uruchomieniem pierwszych sesji produkcyjnych. Na liście
+  nie pojawią się ogólne kontenery MicroLabu nazwane przez użytkownika „Fullmag”.
+- Dla `GET /api/v1/tasks/` proponowany kontrakt wymaga oznaczeń serwera wprost
+  w rekordzie zadania, `application=fullmag` i `mode=headless` albo `mode=ui`.
+  Nazwa zadania i parametry podane przez użytkownika nie identyfikują aplikacji.
+  Obecny lokalny schemat MicroLabu nie wystawia tych oznaczeń. Przy braku
+  potwierdzenia obsługi Fullmag pokazuje komunikat o niedostępności danych
+  (`tasks_available=false`). Liczba zero jest zarezerwowana dla potwierdzonego
+  odczytu bez pasujących zadań.
+- Pełną integrację trzeba potwierdzić na koncie testowym po udostępnieniu tych
+  oznaczeń. Obecne testy dodatnie używają odpowiedzi testowych.
 
 ## Przepływ i czas życia poświadczeń
 
@@ -81,6 +121,10 @@ Limit wynosi 512 równoczesnych wpisów na router.
 
 ## Weryfikacja integracji
 
+- Przy wyłączonym module sprawdź HOME, paletę poleceń, Remote backend oraz
+  listę połączeń. Włączenie ma odsłonić zakładkę, a sama aktywacja nie powinna
+  powodować logowania ani pobierania danych. Wyłącz moduł z innej karty
+  podczas odczytu. Sprawdź powrót do Overview i odrzucenie spóźnionej odpowiedzi.
 - W środowisku testowym użyj wydzielonego konta i osobnego, odwoływalnego tokenu.
   Porównaj nazwę konta po zalogowaniu z profilem MicroLabu.
 - Sprawdź odrzucenie błędnego tokenu i komunikat o wymaganym skonfigurowaniu 2FA.

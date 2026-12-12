@@ -65,6 +65,22 @@ describe("MicroLab through the Fullmag API", () => {
     }
   });
 
+  it("reads Fullmag activity through a single authenticated, uncached GET", async () => {
+    const data = { sessions: [], tasks: [], tasks_available: false };
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) =>
+      Response.json(data, { headers: { "x-api-contract-version": "1.0.0" } }));
+    const api = new ControlRoomApi({ baseUrl: "http://localhost:3217", fetchImpl });
+    expect(await api.microLab.workspace(handle)).toEqual(data);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchImpl.mock.calls[0]!;
+    expect(String(url)).toBe("http://localhost:3217/v2/platform/microlab/workspace");
+    expect(init).toMatchObject({ method: "GET", cache: "no-store", redirect: "error" });
+    expect(new Headers(init?.headers).get("x-fullmag-microlab-session")).toBe(handle);
+    microLabModule.setEnabled(false);
+    await expect(api.microLab.workspace(handle)).rejects.toMatchObject({ status: 403 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["https://other.invalid", "http://localhost:3434"])(
     "does not forward credentials to an explicitly remote Fullmag connection (%s)",
     async (baseUrl) => {
@@ -73,6 +89,7 @@ describe("MicroLab through the Fullmag API", () => {
       expect(api.microLab.available()).toBe(false);
       await expect(api.microLab.signIn(cliToken)).rejects.toMatchObject({ status: 403 });
       await expect(api.microLab.check(handle)).rejects.toMatchObject({ status: 403 });
+      await expect(api.microLab.workspace(handle)).rejects.toMatchObject({ status: 403 });
       await expect(api.microLab.signOut(handle)).rejects.toMatchObject({ status: 403 });
       expect(fetchImpl).not.toHaveBeenCalled();
     },

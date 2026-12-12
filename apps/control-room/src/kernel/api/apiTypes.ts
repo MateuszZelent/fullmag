@@ -10,6 +10,9 @@ export type MicroLabLoginResource =
 export type MicroLabIdentityResource =
   MicroLabSessionPath["get"]["responses"][200]["content"]["application/json"];
 
+export type MicroLabWorkspaceResource =
+  paths["/v2/platform/microlab/workspace"]["get"]["responses"][200]["content"]["application/json"];
+
 export type ResourceRevision = string | number;
 type JsonPrimitive = boolean | null | number | string;
 export type JsonValue = JsonPrimitive | JsonObject | JsonValue[];

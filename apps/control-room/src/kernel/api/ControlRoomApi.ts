@@ -296,6 +296,7 @@ import {
   PLATFORM_COMPUTE_PREVIEW_PATH,
   PLATFORM_COMPUTE_NODES_PATH,
   PLATFORM_MICROLAB_SESSION_PATH,
+  PLATFORM_MICROLAB_WORKSPACE_PATH,
   PLATFORM_COMPUTE_NODE_POLICY_PATH,
   PLATFORM_HEALTH_PATH,
   PLATFORM_INSTANCES_PATH,
@@ -364,7 +365,7 @@ import type {
   ExecutionProfileCatalogQuery, ExecutionProfileCatalogResource,
   ComputePreviewRequest, ComputePreviewResource,
   ComputeNodesResource,
-  MicroLabLoginResource, MicroLabIdentityResource,
+  MicroLabLoginResource, MicroLabIdentityResource, MicroLabWorkspaceResource,
   ComputeNodePolicyResource,
   ComputeNodePolicyUpdateRequest,
   PublishExecutionProfileRequest, PublishExecutionProfileResource,
@@ -2036,6 +2037,16 @@ export class ControlRoomApi {
       });
       this.requireApiInstanceCurrent();
       return readOpenApiResult<MicroLabIdentityResource>(result);
+    },
+    workspace: async (handle: string) => {
+      this.requireMicroLabTarget();
+      const result = await this.transport.GET(PLATFORM_MICROLAB_WORKSPACE_PATH, {
+        params: { header: { "x-fullmag-microlab-session": handle } },
+        cache: "no-store",
+        redirect: "error",
+      });
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<MicroLabWorkspaceResource>(result);
     },
     signOut: async (handle: string) => {
       this.requireMicroLabTarget(true);

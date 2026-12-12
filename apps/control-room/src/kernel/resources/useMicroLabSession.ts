@@ -3,14 +3,15 @@
 import { useEffect, useSyncExternalStore } from "react";
 
 import { ControlRoomApiError, type ControlRoomApi } from "../api/ControlRoomApi";
-import type { MicroLabIdentityResource } from "../api/apiTypes";
+import type { MicroLabIdentityResource, MicroLabWorkspaceResource } from "../api/apiTypes";
 import { microLabModule } from "../remote/microLabModule";
 
 export type MicroLabClient = ControlRoomApi["microLab"];
 
 interface AccountState {
   readonly account: (MicroLabIdentityResource & { readonly expiryLabel: string }) | null;
-  readonly pending: "login" | "check" | "logout" | null;
+  readonly pending: "login" | "check" | "workspace" | "logout" | null;
+  readonly workspace?: MicroLabWorkspaceResource;
   readonly error: string | null;
 }
 
@@ -18,7 +19,8 @@ const signedOut: AccountState = { account: null, pending: null, error: null };
 const expired = "Your MicroLab session expired. Sign in again.";
 const formatHint = "Enter the CLI token from MicroLab settings.";
 
-function failureMessage(error: unknown, checking = false): string {
+function failureMessage(error: unknown, operation: "login" | "check" | "workspace" = "login"): string {
+  const checking = operation !== "login";
   if (error instanceof ControlRoomApiError) {
     if (error.code === "unauthorized") return "Check your connection to the Fullmag API and try again.";
     if (error.code === "API_INSTANCE_MISMATCH") return "The Fullmag API restarted. Reopen Fullmag to sign in.";
@@ -30,8 +32,11 @@ function failureMessage(error: unknown, checking = false): string {
     if (error.status === 403) return "Access denied. Check your account in MicroLab.";
     if (error.status === 400 && !checking) return formatHint;
     if (error.status === 429) return "Too many requests. Wait a moment and try again.";
-    if (error.status === 404) return "This Fullmag API does not support MicroLab sign-in.";
+    if (error.status === 404) return operation === "workspace"
+      ? "This Fullmag API cannot list MicroLab sessions and tasks."
+      : "This Fullmag API does not support MicroLab sign-in.";
   }
+  if (operation === "workspace") return "Could not load sessions and tasks. Check your connection and refresh.";
   return checking
     ? "Could not verify access. Check your connection and try again."
     : "Could not sign in. Check your connection and try again.";
@@ -130,7 +135,10 @@ class AccountSession {
     }
   };
 
-  check = async () => {
+  check = () => this.#read("check");
+  refreshWorkspace = () => this.#read("workspace");
+
+  async #read(operation: "check" | "workspace") {
     const handle = this.#handle;
     const account = this.#state.account;
     if (!microLabModule.getSnapshot() || !handle || !account || this.#state.pending) return;
@@ -138,18 +146,25 @@ class AccountSession {
       this.#clear(expired);
       return;
     }
-    this.#publish({ account, pending: "check", error: null });
+    const revision = this.#revision;
+    this.#publish({ account, pending: operation, error: null, workspace: this.#state.workspace });
     try {
+      if (operation === "workspace") {
+        const workspace = await this.client.workspace(handle);
+        if (revision !== this.#revision) return;
+        this.#publish({ account, pending: null, error: null, workspace });
+        return;
+      }
       const verified = await this.client.check(handle);
-      if (this.#handle !== handle) return;
+      if (revision !== this.#revision) return;
       if (verified.user_id !== account.user_id) {
         this.#clear("MicroLab account changed. Sign in again.");
         return;
       }
       this.#accept(handle, verified);
     } catch (error) {
-      if (this.#handle !== handle) return;
-      const message = failureMessage(error, true);
+      if (revision !== this.#revision) return;
+      const message = failureMessage(error, operation);
       // A Fullmag bearer rejection happens before the MicroLab route runs.
       if (error instanceof ControlRoomApiError && error.code !== "unauthorized" &&
           [401, 403, 409].includes(error.status)) {
@@ -158,7 +173,7 @@ class AccountSession {
         this.#publish({ account, pending: null, error: message });
       }
     }
-  };
+  }
 
   signOut = async () => {
     const handle = this.#handle;
@@ -192,4 +207,20 @@ export function useMicroLabSession(client: MicroLabClient) {
   const state = useSyncExternalStore(session.subscribe, session.snapshot, () => signedOut);
   useEffect(() => { void session.check(); }, [session]);
   return { ...state, signIn: session.signIn, check: session.check, signOut: session.signOut };
+}
+
+export function useMicroLabWorkspace(client: MicroLabClient) {
+  const session = forClient(client);
+  const state = useSyncExternalStore(session.subscribe, session.snapshot, () => signedOut);
+  const ready = state.account !== null && state.pending !== "check";
+  useEffect(() => {
+    if (!ready) return;
+    void session.refreshWorkspace();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") void session.refreshWorkspace();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [ready, session]);
+  return { ...state, refresh: session.refreshWorkspace };
 }
