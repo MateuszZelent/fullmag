@@ -180,6 +180,23 @@ try {
     } finally { $lock.Dispose() }
     Assert-True (-not (Test-Path -LiteralPath $lockPath)) "The lock outlived its owner"
 
+    # A scanner may still hold a staged file when the queue forces a deferral.
+    # Cleanup can warn, but it must not turn that commit into a failed release.
+    $deferredDir = Join-Path $DataRoot "deferred"
+    [void][IO.Directory]::CreateDirectory($deferredDir)
+    $held = [IO.File]::Open((Join-Path $deferredDir "held.txt"), "CreateNew", "Write", "None")
+    try {
+        Remove-HubTree -Path $deferredDir -BestEffort
+        try {
+            Remove-HubTree -Path $deferredDir
+            throw "Mandatory cleanup ignored a locked staging directory"
+        } catch {
+            if ($_.Exception.Message -notlike "Failed to clean *") { throw }
+        }
+    } finally { $held.Dispose() }
+    Remove-HubTree -Path $deferredDir
+    Assert-True (-not (Test-Path -LiteralPath $deferredDir)) "A subsequent attempt could not reclaim staging"
+
     New-TestRelease $appDir $old
     Start-ScheduledTask -TaskName "FullMagValid-Server"
     Assert-True (Wait-LocalHealth -Port $port -MaxSeconds 15 -ExpectedSha $old) "Fixture did not start"

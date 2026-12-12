@@ -412,11 +412,17 @@ function Start-HubServer([int]$Port, [string]$ExpectedSha, [int]$MaxSeconds = 30
     return Confirm-HubReadiness -RootPath $DataRoot -InternalPort $Port -HttpsUri $script:HttpsUri -MaxSeconds $MaxSeconds -ExpectedSha $ExpectedSha -NotBefore ([DateTimeOffset]::FromUnixTimeMilliseconds($startedMs))
 }
 
-function Remove-HubTree([string]$Path) {
+function Remove-HubTree([string]$Path, [switch]$BestEffort) {
     # PowerShell 5.1 can recurse through old npm junctions pointing to the live app.
-    Invoke-NativeChecked {
-        & $nodeExe -e "require('node:fs').rmSync(process.argv[1], {recursive:true,force:true,maxRetries:5})" $Path
-    } "Failed to clean $Path" | Out-Null
+    try {
+        Invoke-NativeChecked {
+            & $nodeExe -e "require('node:fs').rmSync(process.argv[1], {recursive:true,force:true,maxRetries:5})" $Path
+        } "Failed to clean $Path" | Out-Null
+    } catch {
+        if (-not $BestEffort) { throw }
+        # The next attempt requires a clean app-next before extraction.
+        Write-UpdaterLog "WARN: Staging cleanup deferred: $($_.Exception.Message.Split([char]10)[0])"
+    }
 }
 
 function Restore-PreviousHub([string]$RootPath, [int]$Port, [string]$FailedSha) {
@@ -963,7 +969,7 @@ try {
         Save-UpdateStatus -State "succeeded" -Finished $true
     } else {
         Write-UpdaterLog "Automatic update deferred because the queue or settings changed. The current Hub is still running."
-        Remove-HubTree -Path $appNextDir
+        Remove-HubTree -Path $appNextDir -BestEffort
         Save-UpdateStatus -State "idle" -Finished $true
     }
     exit 0
@@ -972,11 +978,7 @@ try {
     $state = if ($script:RollbackVerified) { "rolled_back" } else { "failed" }
     Write-UpdaterLog "Update $state - $msg"
     if ($script:StagingCreated -and (Test-Path -LiteralPath $appNextDir)) {
-        try {
-            Remove-HubTree -Path $appNextDir
-        } catch {
-            Write-UpdaterLog "WARN: Could not remove app-next: $($_.Exception.Message)"
-        }
+        Remove-HubTree -Path $appNextDir -BestEffort
     }
     if ($script:TargetSha) { $script:FailedTargetSha = $script:TargetSha }
     Save-UpdateStatus -State $state -ErrorText $msg -Finished $true
