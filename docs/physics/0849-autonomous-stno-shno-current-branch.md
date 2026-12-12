@@ -512,7 +512,7 @@ Dla kotwicy oracle oczekuje się $J_{\rm dc}\simeq-7.8119\times10^9\,\mathrm{A\,
 (problem-ir)=
 ### 5.1. Etap FEM CPU, ProblemIR i pochodzenie wyniku
 
-Referencja NumPy/SciPy operuje bezpośrednio na tablicach i funkcjach pola. W symulacji używa się etapu `study.stages.add_nonlinear_auto_oscillator(...)`. Wykonywalne modele z pełną definicją materiałów i źródeł to gałąź CPP (`examples/validation/fem_autonomous_2c_cpp_fold.py`), CPP z gradientem anizotropii (`examples/validation/fem_autonomous_2c_cpp_gradient.py`), CPP z polem poprzecznym (`examples/validation/fem_autonomous_2c_cpp_tilted.py`) oraz SOT (`examples/validation/fem_autonomous_2c_sot.py`).
+Referencja NumPy/SciPy operuje bezpośrednio na tablicach i funkcjach pola. W symulacji używa się etapu `study.stages.add_nonlinear_auto_oscillator(...)`. Wykonywalne modele z pełną definicją materiałów i źródeł to gałąź CPP (`examples/validation/fem_autonomous_2c_cpp_fold.py`), CPP z gradientem anizotropii (`examples/validation/fem_autonomous_2c_cpp_gradient.py`), CPP z polem poprzecznym (`examples/validation/fem_autonomous_2c_cpp_tilted.py`), SOT (`examples/validation/fem_autonomous_2c_sot.py`) oraz CPP z demagnetyzacją (`examples/validation/fem_autonomous_2c_cpp_demag.py`).
 
 Etap trafia do ProblemIR jako `kind="nonlinear_dispersion"`, `method="hbm_s2"` i `regime="auto_oscillator"`. Parametry prądowe zawiera `study.auto_oscillator`. Użytkownik podaje stały prąd pierwszej kotwicy, kąt początkowy i przybliżoną częstość. Zadanie kontynuacji wymaga kompletu czterech dodatkowych argumentów, czyli drugiego prądu, drugiego kąta, drugiej częstości początkowej i `continuation`. Po dwóch niezależnych rozwiązaniach dla stałego prądu solver ma wykonać dokładnie `continuation.max_steps` zaakceptowanych korekcji. Próba ponowienia odrzuconego kroku nie zwiększa liczby rozwiązanych punktów.
 
@@ -662,6 +662,84 @@ To sprawdzenie dotyczy dyskretyzacji na małej, ustalonej siatce.
 Nie określa błędu względem otwartej przestrzeni ani zbieżności przy
 zwiększaniu obszaru powietrza.
 
+### 8.8. Pełny przebieg od LLGS do widma Floqueta
+
+12 grudnia 2026 r. w zarządzanym środowisku MFEM/SLEPc uruchomiliśmy
+wersję `a2cf038d17d40eca28c101799b9665cb36918f5d`.
+Przeszły 83 testy Rust i 12 testów natywnych.
+Pięć uruchomień przez CLI na FEM CPU w podwójnej precyzji dało
+22 orbity. Dla każdej zapisaliśmy 32 fazy i osiem wiodących
+mnożników. SHA-256 źródeł kompilacji wynosi
+`a63a0b95c23ce40e9fbe070b64ce3c15b99128d1a024b0e464ceacd0be14cce6`.
+Biblioteka FEM w kompilacji i w pakiecie ma identyczny SHA-256
+`a88f16ec15c60b0e6a08095699b26ef2fcfa7b2cc79b0733356c65ad974bdac8`.
+
+W tabeli podajemy górne granice największych błędów w danym przebiegu.
+Obie kontrole LLGS obejmują błąd ważony i lokalny. Pierwszą wykonuje
+solver przy odbiorze orbity, drugą skrypt odniesienia po odczycie
+danych. Błędy LLGS i mocy są względne. Ostatnia kolumna podaje
+odległość na płaszczyźnie zespolonej po dopasowaniu mnożników jeden
+do jednego z zachowaniem krotności.
+
+| Przypadek | Orbity | LLGS w solverze | LLGS po odczycie | Bilans mocy w solverze | Błąd mnożnika |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CPP, minimum prądu | 18 | $4{,}48\cdot10^{-13}$ | $5{,}49\cdot10^{-13}$ | $1{,}13\cdot10^{-13}$ | $1{,}78\cdot10^{-9}$ |
+| SOT | 1 | $3{,}93\cdot10^{-13}$ | $9{,}21\cdot10^{-13}$ | $1{,}87\cdot10^{-13}$ | $4{,}17\cdot10^{-10}$ |
+| CPP, gradient anizotropii | 1 | $1{,}74\cdot10^{-13}$ | $3{,}78\cdot10^{-13}$ | $5{,}77\cdot10^{-14}$ | $4{,}50\cdot10^{-10}$ |
+| CPP, pole poprzeczne | 1 | $6{,}67\cdot10^{-10}$ | $6{,}67\cdot10^{-10}$ | $5{,}96\cdot10^{-14}$ | $4{,}54\cdot10^{-10}$ |
+| CPP, demagnetyzacja | 1 | $1{,}53\cdot10^{-12}$ | $1{,}75\cdot10^{-12}$ | $1{,}56\cdot10^{-14}$ | $4{,}70\cdot10^{-10}$ |
+
+Polecenie `python3 examples/validation/check_fem_autonomous_2c_floquet.py WYNIK.zarr`
+sprawdza zarówno orbitę, jak i widmo. Dla osiowego CPP, SOT i gradientu
+anizotropii wyznacza stan oraz widmo w układzie obracającym się.
+Dla pola poprzecznego i demagnetyzacji całkuje równania perturbacji
+przez cały okres. W każdym przypadku utrzymuje stały prąd danego punktu.
+Łącznie sprawdziliśmy 176 zespolonych mnożników. Odległość natywnego
+mnożnika fazowego od jedności nie przekroczyła $4{,}99\cdot10^{-12}$
+przy wymaganej tolerancji $10^{-6}$.
+
+Na gałęzi CPP po odjęciu jednego izolowanego kierunku fazy promień
+poprzeczny rośnie od 0,985849720 do 1,020067120.
+Między punktami 6 i 7 przechodzi z 0,998822402 do 1,000704097.
+Niezależna mapa powrotu po pełnym obrocie w jednorodnej podprzestrzeni
+daje w tych punktach odpowiednio 0,998822402 i 1,000704097.
+W tych dwóch punktach $m_z$ leży po przeciwnych stronach wartości $1/12$.
+Pozostałe cztery przykłady mają promienie poprzeczne poniżej jedności.
+
+Przy prądzie pierwszej kotwicy, około $-10{,}22359\,\mathrm{GA/m^2}$,
+pełne LLGS w jednorodnej podprzestrzeni dopuszcza dwa stożki.
+Przy $m_z=1/4$ częstość wynosi 2,463241 GHz i mnożnik amplitudy
+wynosi 0,985849721. Przy $m_z=-1/12$ otrzymujemy 1,994052 GHz
+oraz 1,015210392. Oba rozwiązania potwierdza bezpośrednia metoda
+strzałów dla trzech składowych magnetyzacji. Drugi stożek wypada
+między próbkami 14 i 15 gałęzi FEM. Podane dla niego wartości pochodzą
+z niezależnego obliczenia przy ustalonym prądzie.
+
+### 8.9. Odrębne kontrole zaburzeń i liczby harmonicznych
+
+Dla każdej z 22 zapisanych orbit wykonaliśmy obroty w obu kierunkach
+wzdłuż każdej z dwudziestu niezależnych osi w przestrzeni stycznej. Dwa kroki obrotu,
+$4\cdot10^{-4}$ i $2\cdot10^{-4}$ rad, oraz osobna trajektoria
+bez zaburzenia dla każdego kroku dały łącznie 1804 trajektorie pełnego
+LLGS na tej samej siatce. Różnice centralne po okresie ekstrapolowaliśmy
+do zerowego kąta. Bez usuwania przesunięcia fazy maksymalna różnica
+mnożników względem metody Hilla nie przekroczyła $6{,}42\cdot10^{-8}$.
+W przekroju prostopadłym do prędkości orbity porównaliśmy po siedem
+mnożników poprzecznych. Największa różnica nie przekroczyła
+$1{,}01\cdot10^{-9}$. To rozróżnienie jest istotne blisko minimum,
+gdzie faza i mod amplitudowy mają mnożniki bliskie jedności.
+
+Sam bilans mocy nie wyznacza wymaganej liczby harmonicznych.
+W przypadku z demagnetyzacją rzut niezależnej orbity na pięć
+harmonicznych współrzędnych Lamberta dał względny defekt mocy
+$5{,}54\cdot10^{-13}$ przy błędzie LLGS $1{,}60\cdot10^{-6}$.
+Przy dziewięciu harmonicznych błąd LLGS spadł do około
+$1{,}90\cdot10^{-12}$. Dla pola poprzecznego zwiększenie rzędu
+z czterech do pięciu obniżyło błąd z $2{,}29\cdot10^{-8}$ do
+$6{,}60\cdot10^{-10}$. Są to projekcje tego samego rozwiązania
+odniesienia przy różnych obcięciach. Tabela w §8.8 podaje wyniki
+po pełnej korekcie natywnej.
+
 ## 9. Ograniczenia i prace odroczone
 
 (limitations)=
@@ -678,8 +756,8 @@ zwiększaniu obszaru powietrza.
 
 1. J. C. Slonczewski, “Current-driven excitation of magnetic multilayers,” *Journal of Magnetism and Magnetic Materials* **159**, L1–L7 (1996), [doi:10.1016/0304-8853(96)00062-5](https://doi.org/10.1016/0304-8853(96)00062-5).
 2. Z. Z. Sun, “Spin-current interaction with a monodomain magnetic body: A model study,” *Physical Review B* **62**, 570–578 (2000), [doi:10.1103/PhysRevB.62.570](https://doi.org/10.1103/PhysRevB.62.570).
-3. A. N. Slavin and V. S. Tiberkevich, “Nonlinear auto-oscillator theory of microwave generation by spin-polarized current,” *IEEE Transactions on Magnetics* **45**, 1875–1918 (2009), [doi:10.1109/TMAG.2008.2010737](https://doi.org/10.1109/TMAG.2008.2010737).
-4. J. C. Gilbert, “A phenomenological theory of damping in ferromagnetic materials,” *IEEE Transactions on Magnetics* **40**, 3443–3449 (2004), [doi:10.1109/TMAG.2004.836740](https://doi.org/10.1109/TMAG.2004.836740).
+3. A. Slavin and V. Tiberkevich, “Nonlinear auto-oscillator theory of microwave generation by spin-polarized current,” *IEEE Transactions on Magnetics* **45**, 1875–1918 (2009), [doi:10.1109/TMAG.2008.2009935](https://doi.org/10.1109/TMAG.2008.2009935).
+4. T. L. Gilbert, “A phenomenological theory of damping in ferromagnetic materials,” *IEEE Transactions on Magnetics* **40**, 3443–3449 (2004), [doi:10.1109/TMAG.2004.836740](https://doi.org/10.1109/TMAG.2004.836740).
 
 ## 11. Indeks kodu i dowodów
 
@@ -753,3 +831,4 @@ zwiększaniu obszaru powietrza.
 | native-finite-check | packages/fullmag-py/tests/test_fem_p1_p2_reference.py + test_cartesian_reference_matches_an_exact_attracting_cycle | Porównuje monodromię ze znanym cyklem przyciągającym. | FEM CPU | kwalifikacja §8.7 |
 | torque-direction | backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp + relative_radial_torque | Wyznacza względną składową radialną po przeskalowaniu momentu prądowego. | FEM CPU | §2.2 i §2.5 |
 | tiny-radial-test | packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py + test_stationary_spin_cannot_hide_a_tiny_radial_torque | Sprawdza odrzucenie małego momentu radialnego na nieruchomym spinie. | Python CPU | §2.2 i §2.5 |
+| native-2c-floquet-check | examples/validation/check_fem_autonomous_2c_floquet.py + check_2c_floquet | Wiąże widma z zatwierdzonymi punktami LLGS, porównuje zespolone mnożniki i wykrywa zmianę znaku wzrostu poprzecznego. | FEM CPU | kwalifikacja §8.8 |

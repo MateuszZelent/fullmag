@@ -597,16 +597,16 @@ znaczników, a obie pary realizują tę samą translację o $+L$ wzdłuż osi
 $x$. Weryfikacja obejmuje położenia ścian, identyfikatory znaczników
 i ich zgodność w planie i manifeście Floqueta.
 
-| Sektor | Promień z monodromii | Promień FEM CPU | Największy błąd z 6 mnożników |
+| Sektor | Promień z monodromii | Promień FEM CPU | Górna granica błędu 6 mnożników |
 | --- | ---: | ---: | ---: |
-| $Q=0$ | 0,917244672217 | 0,917244672216 | $9{,}77\cdot10^{-13}$ |
-| $Q=100\,\mathrm{rad/m}$ | 0,917244672233 | 0,917244672233 | $4{,}01\cdot10^{-11}$ |
-| $Q=+\pi/(2L)$ | 0,894639255042 | 0,894639255042 | $3{,}34\cdot10^{-11}$ |
-| $Q=-\pi/(2L)$ | 0,894639255042 | 0,894639255042 | $2{,}67\cdot10^{-11}$ |
+| $Q=0$ | 0,917244672217 | 0,917244672217 | $5{,}70\cdot10^{-13}$ |
+| $Q=100\,\mathrm{rad/m}$ | 0,917244672233 | 0,917244672233 | $2{,}95\cdot10^{-11}$ |
+| $Q=+\pi/(2L)$ | 0,894639255042 | 0,894639255042 | $2{,}37\cdot10^{-11}$ |
+| $Q=-\pi/(2L)$ | 0,894639255042 | 0,894639255042 | $3{,}42\cdot10^{-11}$ |
 
 Dla promieni spektralnych checker wymaga błędu bezwzględnego nie większego niż $5\cdot10^{-4}$.
 W tym przebiegu różnica między promieniami FEM CPU i bezpośrednio całkowanej
-monodromii wyniosła najwyżej $7{,}41\cdot10^{-13}$.
+monodromii wyniosła najwyżej $2{,}33\cdot10^{-13}$.
 Podwojenie operatora demagnetyzacji zmienia promień o $0{,}009762$,
 czyli około 19 razy więcej niż dopuszczalny błąd.
 Osobno wymagamy zgodności sześciu zespolonych mnożników w każdym
@@ -625,24 +625,62 @@ stycznych po całym okresie. Linearyzacja w tym kroku dotyczy
 perturbacji wokół znalezionej orbity. Wynik referencyjny jest niezależny
 od macierzy Hilla i od przyjętej w solverze bazy Fouriera.
 
-Natywny test C++ dla dwóch czworościanów oraz pełny przykład
-`examples/validation/fem_forced_2b_bloch_demag.py` przeszły w zarządzanym
-środowisku MFEM/SLEPc 12 grudnia 2026 r. na wersji `1fc06969ca11395bd1e37497c06e4275801651e2`.
-FEM CPU wyznaczył pięć punktów FRC. Największe względne residuum
-pełnego LLG wyniosło około $3{,}57\cdot10^{-11}$. Dla punktu 0
-przy $13{,}9\,\mathrm{GHz}$ niezależne rozwiązanie odtwarza każdą
-składową zapisanej orbity z błędem do $6{,}66\cdot10^{-14}$.
-Błąd zamknięcia w czasie nie przekroczył $3{,}84\cdot10^{-13}$.
-Maksymalna względna różnica widm dla obcięć Hilla 3 i 4 wyniosła
-$5{,}39\cdot10^{-12}$. Dla każdego niezerowego $Q$ natywny certyfikat
-potwierdził obecność przyrostu demagnetyzacji z okresowego Poissona
-z zewnętrznym warunkiem Dirichleta. Wszystkie cztery promienie są
-mniejsze od jedności. Wniosek o zaniku perturbacji dotyczy tego punktu,
-czterech wektorów modulacji i badanej dyskretyzacji.
+Pierwszy pełny przebieg przeszedł na wersji `1fc06969ca11395bd1e37497c06e4275801651e2`.
+Wyniki w tabeli pochodzą z powtórzenia na wersji `a2cf038d17d40eca28c101799b9665cb36918f5d`
+w zarządzanym środowisku MFEM/SLEPc 12 grudnia 2026 r. Ponownie sprawdziliśmy
+także operator pola na dwóch czworościanach. FEM CPU wyznaczył pięć
+punktów FRC. Wśród nich największe względne residuum pełnego LLG
+nie przekroczyło $8{,}38\cdot10^{-11}$. Uwzględnia ono błąd ważony
+objętościami oraz największy błąd lokalny. Dla punktu 0 przy
+$13{,}9\,\mathrm{GHz}$ niezależne rozwiązanie odtwarza każdą składową
+zapisanej orbity z błędem do $6{,}66\cdot10^{-14}$. Błąd zamknięcia w czasie
+nie przekroczył $3{,}84\cdot10^{-13}$. Maksymalna względna różnica
+widm dla obcięć Hilla 3 i 4 wyniosła najwyżej $5{,}55\cdot10^{-12}$.
+Przy każdym niezerowym $Q$ natywny certyfikat potwierdził obecność
+przyrostu demagnetyzacji z okresowego Poissona z zewnętrznym warunkiem
+Dirichleta. Wszystkie cztery promienie są mniejsze od jedności.
+Wniosek o zaniku perturbacji dotyczy tego punktu, czterech wektorów
+modulacji i badanej dyskretyzacji.
+
+W dodatkowym sprawdzeniu cztery kopie tej samej komórki połączyliśmy
+w pierścień z 880 czworościanami, 100 spinami i 968 swobodnymi stopniami
+potencjału P2. Pole i pełne LLG obliczyliśmy w przestrzeni rzeczywistej.
+W jednej komórce zadaliśmy po 50 niezależnych obrotów stycznych w obu
+kierunkach, z kątami $4\cdot10^{-4}$ i $2\cdot10^{-4}$ rad.
+Razem z przebiegiem bez zaburzenia dla każdego kroku dało to 202
+trajektorie. Dopiero po jednym okresie rozłożyliśmy przyrosty po
+komórkach na składowe Fouriera i ekstrapolowaliśmy po kroku obrotu.
+Dla $Q=0$ oraz $Q=\pm\pi/(2L)$ błąd promienia względem FEM CPU
+nie przekroczył $7{,}08\cdot10^{-13}$, a największa różnica
+spośród 18 zespolonych mnożników nie przekroczyła $3{,}52\cdot10^{-11}$.
+Sektor $100\,\mathrm{rad/m}$ nie spełnia warunku okresowości
+czterech komórek. Dla niego obowiązuje porównanie z monodromią
+pojedynczej komórki w tabeli.
 
 (limitations)=
 
-FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A, 2B i 2C oraz wymuszoną periodyczną orbitę 2B na tej samej P1-komórce źródła przy signed kartezjańskim Q w rozpiętości period-pair. Tor 2B dopuszcza przy $Q\ne0$ wymianę P1, lokalne pola oraz operator demagnetyzacji dla jednorodnego $M_s$ i obszaru powietrza z zewnętrznym warunkiem Dirichleta. DMI, IPMA, wymiana międzywarstwowa i exchange bias przy $Q\ne0$ są jawnie odrzucane. Wymuszona 2B nie wymaga Goldstone'a dla żadnego Q. Osiowe sektory Blocha należą też do konserwatywnego falowodu TW-Bloch-S2 2A z niezerową liczbą falową nośnej. Przestrzeń modulacji falowodu jest jednowymiarowa. Przy zerowej liczbie falowej nośnej przesunięcie harmonicznej dawałoby replikę czasową w tym samym sektorze. Dla wymuszonej 2B indeks harmonicznej czasowej nie przesuwa przestrzennego Q. Baza materiałowa i magnetostatyka dziedziczą ograniczenia właściwego operatora pola. Skończone obcięcie widma ogranicza wnioski do certyfikowanych wykładników. Gęsty solver dopuszcza do 512 zespolonych stopni swobody w obcięciu kontrolnym, do 128 próbek fazowych operatora i do 4096 próbek pola. FEM GPU, FDM CPU i FDM GPU wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
+FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A, 2B
+i 2C. Dla wymuszonej periodycznej orbity 2B używa komórki źródłowej
+i kartezjańskiego wektora $Q$ w przestrzeni rozpiętej przez translacje
+par periodycznych. Przy $Q\ne0$ dopuszcza wymianę P1, pola lokalne
+oraz operator demagnetyzacji dla jednorodnego $M_s$ i obszaru powietrza
+z zewnętrznym warunkiem Dirichleta. W tym przypadku odrzuca DMI, IPMA,
+wymianę międzywarstwową i pole przesunięcia pętli histerezy (exchange bias).
+Wymuszenie 2B ustala fazę dla każdego $Q$.
+
+W konserwatywnym falowodzie TW-Bloch-S2 2A z niezerową liczbą falową
+nośnej dopuszczamy jednowymiarową modulację osiową. Przy zerowej liczbie
+falowej nośnej przesunięcie harmonicznej dawałoby replikę czasową
+w tym samym sektorze. Dla wymuszonej 2B indeks harmonicznej czasowej
+nie przesuwa przestrzennego $Q$. Baza materiałowa i magnetostatyka
+dziedziczą ograniczenia właściwego operatora pola.
+
+Wnioski dotyczą certyfikowanej części widma. Gęsty solver dopuszcza
+do 512 zespolonych stopni swobody w obcięciu kontrolnym, do 128
+zapisanych faz orbity i do 129 wewnętrznych faz operatora.
+Budżet pola wynosi 4096 próbek. W wariancie różnic centralnych
+na same sondy przypada limit 2048 próbek. FEM GPU, FDM CPU i FDM GPU
+wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 
 (scientific-bibliography)=
 

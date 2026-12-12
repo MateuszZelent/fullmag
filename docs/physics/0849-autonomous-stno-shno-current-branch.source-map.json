@@ -60,7 +60,8 @@
         "native-cpp-demag",
         "native-finite-operators",
         "native-finite-time",
-        "native-finite-check"
+        "native-finite-check",
+        "native-2c-floquet-check"
       ]
     },
     {
@@ -994,6 +995,12 @@
       "path": "packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py",
       "symbol": "test_stationary_spin_cannot_hide_a_tiny_radial_torque",
       "responsibility": "Sprawdza odrzucenie małego momentu radialnego na nieruchomym spinie."
+    },
+    {
+      "id": "native-2c-floquet-check",
+      "path": "examples/validation/check_fem_autonomous_2c_floquet.py",
+      "symbol": "check_2c_floquet",
+      "responsibility": "Wiąże widma z zatwierdzonymi punktami LLGS, porównuje zespolone mnożniki i wykrywa zmianę znaku wzrostu poprzecznego."
     }
   ],
   "public_api": {
