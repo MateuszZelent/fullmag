@@ -60,7 +60,8 @@
         "t"
       ],
       "sources": [
-        "hill-core"
+        "hill-core",
+        "phase-field-jvp"
       ]
     },
     {
@@ -132,7 +133,9 @@
       ],
       "sources": [
         "hill-core",
-        "fem-orbit-field"
+        "fem-orbit-field",
+        "forced-leading-multipliers",
+        "forced-modulation-case"
       ]
     },
     {
@@ -148,7 +151,8 @@
       "sources": [
         "fem-orbit-prepare",
         "fem-orbit-field",
-        "native-floquet-abi"
+        "native-floquet-abi",
+        "bloch-exchange-oracle"
       ]
     }
   ],
@@ -402,6 +406,48 @@
       "responsibility": "Składa full Gilbert variational operator i certyfikuje widmo Hilla; odróżnia niezależny Q periodycznej 2B od Q+h k0 fali TW 2A."
     },
     {
+      "id": "tw-phase-reflector",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "phase_reflector",
+      "responsibility": "Wydziela potwierdzony kierunek fazowy 2A przy Q=0 i zachowuje kontrolę residuum względem oryginalnego operatora."
+    },
+    {
+      "id": "phase-field-jvp",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "refine_autonomous_phase_jvp",
+      "responsibility": "Porównuje pochodną pola wzdłuż autonomicznej orbity HBM z niezależną różnicą centralną."
+    },
+    {
+      "id": "hill-receipt",
+      "path": "crates/fullmag-runner/src/native_fem/floquet_hill.rs",
+      "symbol": "decode_floquet_spectrum",
+      "responsibility": "Sprawdza rozmiar widma, siatkę, pracę operatora, residua oraz zgodność wykładników i mnożników."
+    },
+    {
+      "id": "hill-oracle",
+      "path": "examples/validation/_fem_spectral_certificates.py",
+      "symbol": "check_hill_certificates",
+      "responsibility": "Sprawdza spójność zapisanego widma i znaku wzrostu bez użycia biblioteki solvera."
+    },
+    {
+      "id": "bloch-exchange-oracle",
+      "path": "examples/validation/check_fem_forced_2b_oracle.py",
+      "symbol": "p1_bloch_exchange_eigenvalues",
+      "responsibility": "Odtwarza wszystkie pasma wymiany P1 dla zadanego sektora Blocha."
+    },
+    {
+      "id": "forced-leading-multipliers",
+      "path": "examples/validation/check_fem_forced_2b_oracle.py",
+      "symbol": "check_leading_multipliers",
+      "responsibility": "Sprawdza kolejność według modułu i krotność wszystkich publikowanych mnożników."
+    },
+    {
+      "id": "forced-modulation-case",
+      "path": "examples/validation/fem_forced_2b_periodic_q.py",
+      "symbol": "Q_LONG_RAD_PER_M",
+      "responsibility": "Dodaje zaburzenia o długości 480 nm oraz punkt 140 stabilny w sektorze jednorodnym."
+    },
+    {
       "id": "fem-field",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.hpp",
       "symbol": "FemOrbitField",
@@ -418,6 +464,12 @@
       "path": "packages/fullmag-py/src/fullmag/world.py",
       "symbol": "add_floquet_stability",
       "responsibility": "Autoryzuje wybór orbity i parametrów widma."
+    },
+    {
+      "id": "source-band",
+      "path": "crates/fullmag-application/src/script_stage_materialization.rs",
+      "symbol": "validate_floquet_orbit_sources",
+      "responsibility": "Sprawdza kolejność etapów, zgodność pasma z orbitą i kierunek modulacji."
     },
     {
       "id": "ir",
@@ -447,7 +499,25 @@
       "id": "fem-orbit-field",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
       "symbol": "evaluate_periodic_cell_bloch",
-      "responsibility": "Buduje rzeczywiste dyskretne P1 C(Q)^H K C(Q) i C(Q)^H M C(Q), a dla lokalnych pól liczy wariację pełnego operatora źródła."
+      "responsibility": "Stosuje przygotowane odwzorowanie wymiany i analityczne pochodne pól lokalnych do zespolonego zaburzenia. Dla innych dozwolonych pól w sektorze Gamma różniczkuje pełne pole."
+    },
+    {
+      "id": "nodal-easy-axis",
+      "path": "backends/fem/cpu/mfem/interactions/local_anisotropy_jacobian.hpp",
+      "symbol": "add_uniaxial_anisotropy_jacobian",
+      "responsibility": "Oblicza pochodną pola jednoosiowego z uwzględnieniem osi węzłowej i obu stałych anizotropii."
+    },
+    {
+      "id": "nodal-cubic",
+      "path": "backends/fem/cpu/mfem/interactions/local_anisotropy_jacobian.hpp",
+      "symbol": "add_cubic_anisotropy_jacobian",
+      "responsibility": "Oblicza pochodną pola kubicznego dla trzech stałych materiałowych."
+    },
+    {
+      "id": "local-tangent-contract",
+      "path": "backends/fem/tests/frequency_domain/periodic_orbit_field_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Porównuje zespoloną pochodną pola z niezależnymi różnicami rzeczywistych pól węzłowych."
     },
     {
       "id": "native-floquet-abi",
@@ -465,7 +535,7 @@
       "id": "fem-orbit-prepare",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
       "symbol": "prepare_periodic_cell_bloch",
-      "responsibility": "Waliduje signed Q względem translacji period-pair i składa dyskretne nodalne P1 C(Q)^H K C(Q) oraz C(Q)^H M C(Q)."
+      "responsibility": "Waliduje signed Q względem translacji period-pair, odrzuca przy Q != 0 niezaimplementowane demagnetyzację, DMI, IPMA, wymianę międzywarstwową i exchange bias, oraz składa dyskretne nodalne P1 C(Q)^H K C(Q) i dopuszczoną masę."
     }
   ],
   "public_api": {
@@ -502,8 +572,8 @@
       },
       {
         "python": "StudyStagesBuilder.add_floquet_stability.hill_harmonics",
-        "type": "int",
-        "default": "5",
+        "type": "int | None",
+        "default": "None",
         "si_unit": "$1$",
         "validation": "1..31, co najmniej rząd źródła, ograniczenie pamięci FEM.",
         "meaning": "Obcięcie szeregu Floqueta.",

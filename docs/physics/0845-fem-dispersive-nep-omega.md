@@ -131,6 +131,13 @@ Część urojona $\operatorname{Im}\omega>0$ oznacza zanik amplitudy. Rozwiązan
 | $\mathcal H_{\mathrm{demag}}$ | Operator obliczający statyczne pole demagnetyzujące z konfiguracji magnetyzowania. | $\mathrm{A\,m^{-1}}$ |
 | $dV$ | Miara objętościowa w słabym zapisie trójwymiarowym. | $\mathrm{m^3}$ |
 | $t$ | Czas fizyczny w konwencji fazorowej. | $\mathrm s$ |
+| $k_x$ | Składowa wektora Blocha wzdłuż osi x w teście płyty. | $\mathrm{m^{-1}}$ |
+| $\rho$ | Gęstość masowa płyty. | $\mathrm{kg\,m^{-3}}$ |
+| $C_{11}$ | Podłużna stała sprężystości w osi x. | $\mathrm{Pa}$ |
+| $B_1$ | Stała sprzężenia heksagonalnego w przykładzie płyty. | $\mathrm{Pa}$ |
+| $\eta$ | Współczynnik tłumienia proporcjonalnego do masy. | $\mathrm{s^{-1}}$ |
+| $\langle u_x\rangle$ | Średnia objętościowa podłużnej obwiedni przemieszczenia. | $\mathrm m$ |
+| $\langle\psi_1\rangle$ | Średnia pierwszej współrzędnej stycznej zaburzenia magnetycznego w płycie. | $1$ |
 
 (assumptions-and-validity)=
 
@@ -140,17 +147,19 @@ Domena sprężysta jest dyskretyzowana na tej samej siatce FEM. Model może mie�
 
 `study.stages.add_dispersive_nep` przyjmuje `frequency_min_hz`, `frequency_max_hz`, `equilibrium_source`, `provider="finite_elastic_slab"` i `engine="slepc_real_eps_rational"`. Warunki mechaniczne, parametry tłumienia oraz materiały są częścią modelu FEM. W modelu okresowym należy zadeklarować siatkę PBC i mechaniczny `Periodic(pair_id)` dla tych samych szwów. Etap przyjmuje pojedynczy wektor. W komórce okresowej użyj `equilibrium_source="provided"` i pliku przemieszczeń z przypiętą sumą SHA-256. Ten sam stan równowagi można podać w etapach dla kolejnych wektorów.
 
+Granice okna muszą pozostać skończone i ściśle uporządkowane w $\mathrm{rad\,s^{-1}}$. Dwie sąsiednie liczby FP64 w $\mathrm{Hz}$ mogą po pomnożeniu przez $2\pi$ dać tę samą liczbę. Solver sprawdza to przed montażem macierzy. Częstotliwość środkową oblicza przez dodanie połowy szerokości okna do dolnej granicy.
+
 | Parametr | Typ | Domyślnie | SI | Walidacja | Znaczenie | Realizacja | IR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | StudyStagesBuilder.add_dispersive_nep.equilibrium_source | str | relax | $1$ | relax albo provided z certyfikatem u0. | Źródło równowagi. | FEM CPU P1 FP64 | study.equilibrium_source |
 | StudyStagesBuilder.add_dispersive_nep.frequency_min_hz | float | required | $\mathrm{Hz}$ | Skończone 0 < min < max. | Dolna granica okna. | FEM CPU P1 FP64 | study.frequency_min_hz |
-| StudyStagesBuilder.add_dispersive_nep.frequency_max_hz | float | required | $\mathrm{Hz}$ | Skończone min < max i reprezentowalne 2π max. | Górna granica okna. | FEM CPU P1 FP64 | study.frequency_max_hz |
+| StudyStagesBuilder.add_dispersive_nep.frequency_max_hz | float | required | $\mathrm{Hz}$ | Skończone min < max również w rad/s. | Górna granica okna. | FEM CPU P1 FP64 | study.frequency_max_hz |
 | StudyStagesBuilder.add_dispersive_nep.k_vector | Sequence[float] | (0, 0, 0) | $\mathrm{rad\,m^{-1}}$ | Skończony wektor. Niezerowe składowe wymagają rozpoznanej osi okresowej komórki. | Sektor przestrzenny. | FEM CPU P1 FP64 | study.k_vector |
 | StudyStagesBuilder.add_dispersive_nep.provider | str | finite_elastic_slab | $1$ | finite_elastic_slab. | Model dyspersyjny. | FEM CPU P1 FP64 | study.provider |
 | StudyStagesBuilder.add_dispersive_nep.engine | str | auto | $1$ | auto albo slepc_real_eps_rational. | Wybór algorytmu. | FEM CPU P1 FP64 | study.engine |
 | StudyStagesBuilder.add_dispersive_nep.max_candidates | int | 24 | $1$ | 1..256. | Limit kandydatów spektralnych. | FEM CPU P1 FP64 | study.max_candidates |
-| StudyStagesBuilder.add_dispersive_nep.backward_error_tol | float | 1e-08 | $1$ | (0, 1e-3]. | Błąd wsteczny Schura i bloku sprężystego. | FEM CPU P1 FP64 | study.backward_error_tol |
-| StudyStagesBuilder.add_dispersive_nep.min_magnetic_participation | float | 1e-08 | $1$ | (0, 1]. | Minimalny udział energii magnetycznej. | FEM CPU P1 FP64 | study.min_magnetic_participation |
+| StudyStagesBuilder.add_dispersive_nep.backward_error_tol | float | 1e-08 | $1$ | (0, 1e-3]. | Maksymalny błąd wsteczny oryginalnego Schura i bloku akustycznego; przy demagnetyzacji także oryginalnego równania Poissona P1. | FEM CPU P1 FP64 | study.backward_error_tol |
+| StudyStagesBuilder.add_dispersive_nep.min_magnetic_participation | float | 1e-08 | $1$ | (0, 1]. | Próg diagonalnej miary uczestnictwa sektorowego $E_m/(E_m+E_{mech})$; nie uwzględnia członów mieszających. | FEM CPU P1 FP64 | study.min_magnetic_participation |
 | StudyStagesBuilder.add_dispersive_nep.equilibrium_mechanics | EquilibriumMechanicalState \| None | None | $1$ | Certyfikat u0 z SHA-256 dla provided. | Przypięty stan przemieszczeń. | FEM CPU P1 FP64 | equilibrium_mechanical_state |
 
 Dla komórki okresowej z demagnetyzacją `auto` rozwiązuje się do Poissona
@@ -245,6 +254,8 @@ study.stages.add_dispersive_nep(
 
 Jawna równowaga wymaga pliku przemieszczeń przypiętego przez SHA-256, deklarowanego rezyduum sprężystego oraz mierzonego testu magnetycznego momentu statycznego. Pochodzenie rezyduum sprężystego jest jawne w widmie. W skończonej geometrii źródło z relaksacji wymaga ukończonego etapu w tym samym przebiegu, rezyduum sprężystego zmierzonego przez solver i zapisu końcowego pola `u` w formacie migawki JSON. Wywołanie `study.save("u", every=...)` udostępnia tę migawkę w domyślnym profilu. Nieobsługiwane modele materiałowe, warunki przestrzenne lub metody zatrzymują planowanie albo obliczenie z określoną przyczyną.
 
+`resolved_plan_sha256` identyfikuje kanoniczne bajty UTF-8 planu z uporządkowanymi kluczami. Zapis `resolved_fem_nep_plan.json` używa tych samych bajtów. Przy wczytywaniu starszych wyników v1 skrypt pomija białe znaki składni JSON, zachowując znaki w napisach i dokładną reprezentację każdej liczby.
+
 Żądanie urządzenia i metody (requested intent) pozostaje w metadanych. Zrealizowany tor (resolved execution) podaje backend, urządzenie i precyzję. Błędy walidacji (validation errors) wskazują wejście i przyczynę przerwania. Niedopuszczone kombinacje (unsupported combinations) są jawnie odrzucane.
 
 (discrete-realization)=
@@ -265,10 +276,22 @@ Dla dynamicznego demag okresowego test slabu używa tego samego przypiętego
 $\mathbf u_0$ przy $\Gamma$, $+k$ i $-k$, jawnego Dirichleta na wygenerowanym
 `Gamma_out` oraz wspólnego airboxa P1. Niezależny checker porównuje skończone
 kapsle Dirichleta z kwadraturą Greena, Kittela w $\Gamma$, tłumione korzenie
-hybrydowe i koniugację przeciwnych sektorów; sprawdza również mierzalne
+hybrydowe i wzajemność widm tej płyty. Sprawdza również mierzalne
 przesunięcie względem kontroli bez demagnetyzacji przy tym samym biasie.
 [Przykład](../../examples/validation/fem_dispersive_nep_bloch_slab_dynamic_demag.py),
 [niezależny checker](../../examples/validation/check_fem_periodic_demag_nep_oracle.py).
+
+Dla symetrycznego filmu o grubości 16 nm obie wersje testu używają tylko heksagonalnego sprzężenia $B_1$. Przy $\mathbf m_0=(1,1,0)/\sqrt{2}$ pierwsza oś styczna wynosi $(-1,1,0)/\sqrt{2}$. Pochodna naprężenia wzdłuż osi x względem pierwszej współrzędnej stycznej jest równa $-B_1$. W teście z wektorem jednostkowym wzdłuż osi x pochodne obwiedni dające wkłady na przeciwległych ścianach okresowych znoszą się po całkowaniu. Pozostaje zależność
+
+```{math}
+:label: dispersive-slab-integral
+\left[C_{11}k_x^2+\rho\left(-\omega^2+\mathrm i\eta\omega\right)\right]
+\langle u_x\rangle=\mathrm i k_x B_1\langle\psi_1\rangle .
+```
+
+Każda średnia używa objętości czworościanów P1 z zapisanego planu. Obie strony mają jednostkę $\mathrm{N\,m^{-3}}$. Zmiana znaku tylko jednej obwiedni narusza ten związek przy niezerowym sprzężeniu, choć może zachować częstości własne. Test porównuje także obie obwiednie na każdym szwie. Czynnik fazy Blocha wchodzi już do pochodnej przestrzennej.
+
+Dla modelu z demagnetyzacją tolerancja błędu częstości pojedynczego modu musi być mniejsza od jednej czwartej przewidywanego rozszczepienia. Odstęp gałęzi może różnić się o najwyżej 5% od odstępu pierwiastków niezależnego wielomianu czwartego stopnia. Te progi dotyczą przykładów płyty. W tym symetrycznym układzie kontrola porównuje obie gałęzie o dodatniej częstości i dodatnim zaniku dla przeciwnych znaków $k_x$.
 
 W zarządzanym wykonaniu FEM CPU FP64 na siatce z 429 węzłami i 140 parami
 periodycznymi kontrola przeszła przy $\Gamma$ i dla
@@ -283,7 +306,9 @@ wysokości kapsli Dirichleta.
 
 Periodyczny tor FEM CPU P1 FP64 przyjmuje zgodne szwy magnetyczne i sprężyste oraz osie kartezjańskie. Klasy węzłów użyte w blokach magnetycznym, potencjałowym i mechanicznym muszą pokrywać się z klasami wyznaczonymi przez jawne pary siatki. Rozdzielony węzeł mechaniczny na szwie podlega odrzuceniu, gdy jednej parze siatki odpowiada kilka wierzchołków mechanicznych. Periodyczna demagnetyzacja NEP działa dla Γ i signed nonzero $\mathbf k$ z jawnym Dirichletem na oznaczonej `Gamma_out`, z wyłączeniem szwów. Robin jest odrzucany w tej ścieżce; izolowana ścieżka Γ zachowuje wcześniejsze obsługiwane warunki airbox. Periodyczny stan sprężysty trzeba dostarczyć z zewnątrz, ponieważ relaksacja quasistatyczna FEM CPU nie obsługuje mechanicznych szwów periodycznych. Sprawdzenie stanu statycznego w periodycznej geometrii obejmuje zgodność magnetyzacji i przemieszczenia na każdym szwie. Używa tolerancji $10^{-8}$ dla magnetyzowania jednostkowego i względnej tolerancji $10^{-8}$ względem największej składowej przemieszczenia. W tej samej klasie periodycznej składowe baz stycznych magnetyzowania muszą być zgodne z tolerancją bezwzględną $10^{-7}$.
 
-Liczba znalezionych kandydatów jest ograniczona deklarowanym oknem i budżetem solvera. Strumieniowa certyfikacja bieguna dopuszcza do 4096 swobodnych stopni przemieszczenia. Warunki dla separacji biegunów i rezyduum Schura dotyczą publikowanych modów. Pasywny model obejmuje skończoną domenę sprężystą. Analityczna impedancja DtN ciągłego podłoża, prądy wirowe i porty radiacyjne wymagają odrębnych operatorów. FEM GPU, FDM CPU i FDM GPU wymagają odrębnych realizacji oraz kwalifikacji.
+Liczba znalezionych kandydatów jest ograniczona deklarowanym oknem i budżetem solvera. Strumieniowa certyfikacja bieguna dopuszcza do 4096 swobodnych stopni przemieszczenia. Publikowany mod musi spełniać warunki separacji biegunów oraz tolerancje błędów wstecznych Schura i bloku akustycznego; przy aktywnej demagnetyzacji sprawdzane jest również oryginalne równanie Poissona P1. Pasywny model obejmuje skończoną domenę sprężystą. Analityczna impedancja DtN ciągłego podłoża, prądy wirowe i porty radiacyjne wymagają odrębnych operatorów. FEM GPU, FDM CPU i FDM GPU wymagają odrębnych realizacji oraz kwalifikacji.
+
+Przed publikacją każdego modu solver i warstwa zapisująca wynik stosują te same kryteria. Przy konwencji `exp(+i*omega*t)` ujemna część urojona częstości jest dopuszczalna do poziomu błędu numerycznego, równego iloczynowi $10^{-12}$ i większej z wartości $|\mathrm{Re}\,\omega|$ i $1\,\mathrm{rad}\,\mathrm{s}^{-1}$. Dolne oszacowanie względnej odległości od osobliwości bloku akustycznego musi wynosić co najmniej $10^{-10}$. Maksimum nieprzeskalowanych rezyduów blokowych `max_block_residual` nie może przekroczyć mniejszej z wartości `backward_error_tol` i $10^{-8}$. Zapisane normy są skończone i nieujemne. W wersji v1 wynik zawiera maksimum z uwzględnieniem bloku potencjału. Osobny błąd wsteczny odtworzonego równania Poissona jest sprawdzany w C++ i nie ma własnego pola w widmie.
 
 (scientific-bibliography)=
 
@@ -298,8 +323,10 @@ Liczba znalezionych kandydatów jest ograniczona deklarowanym oknem i budżetem 
 | `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.hpp` | `assemble_coupled_magnon_polaron_3d` | Definiuje bloki magnetyczne, mechaniczne i parametry Blocha. |
 | `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp` | `assemble_coupled_magnon_polaron_3d` | Montuje nieprzeskalowane bloki dynamicznego Poissona na wspólnej przestrzeni P1. |
 | `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp` | `unscale_and_certify_mode` | Sprawdza residual potencjału i descriptorowego ołówka w oryginalnych jednostkach. |
-| `backends/fem/cpu/frequency_domain/dispersive_nep/dispersive_nep.cpp` | `certify_original_schur_operator` | Certyfikuje zespolony Schur NEP i niezależne rozwiązanie potencjału. |
-| `backends/fem/cpu/frequency_domain/dispersive_nep/dispersive_nep.cpp` | `certify_original_schur_operator` | Rozwiązuje pomocniczą akustykę i mierzy rezyduum Schura. |
+| `backends/fem/cpu/frequency_domain/dispersive_nep/frequency_window.hpp` | `from_hz` | Sprawdza kolejność i skończoność granic po konwersji z Hz na rad/s i wyznacza środek okna bez przepełniania sumy. |
+| `backends/fem/cpu/frequency_domain/dispersive_nep/dispersive_nep.cpp` | `certify_original_schur_operator` | Rozwiązuje pomocnicze zagadnienia akustyczne i magnetostatyczne oraz mierzy residuum operatora Schura. |
+| `backends/fem/cpu/frequency_domain/dispersive_nep/dispersive_nep.cpp` | `run_poisson_factor_reuse_probe` | Sprawdza trzy rozwiązania z jedną faktoryzacją operatora Poissona. |
+| `backends/fem/tests/frequency_domain/dispersive_nep_contract.cpp` | `main` | Weryfikuje konwersję okna częstotliwości i ponowne użycie faktoryzacji w NEP. |
 | `backends/fem/cpu/mfem/interactions/demag.cpp` | `compute_fresh_demag_field_for_magnetization` | Oblicza pole równowagi w sektorze Gamma z bieżącą realizacją statycznego airbox Poissona. |
 | `backends/fem/cpu/mfem/interactions/demag_poisson_lifecycle.cpp` | `context_initialize_poisson` | Wybiera statyczną przestrzeń potencjału P2 albo P1 zależnie od geometrii i redukcji tie. |
 | `backends/fem/src/api.cpp` | `fullmag_fem_solve_dispersive_nep_v1` | Rozwiązuje wymierne rozszerzenie i stosuje bramki własne. |
@@ -309,4 +336,10 @@ Liczba znalezionych kandydatów jest ograniczona deklarowanym oknem i budżetem 
 | `crates/fullmag-plan/src/dispersive_nep.rs` | `plan_fem_dispersive_nep` | Weryfikuje fazę i wspólne szwy komórki magnetosprężystej. |
 | `examples/validation/fem_dispersive_nep_bloch_slab.py` | `study` | Sprawdza rozszczepienie magnetosprężyste przy obu znakach k. |
 | `examples/validation/fem_dispersive_nep_bloch_slab_dynamic_demag.py` | `study` | Dostarcza wspólną równowagę i próbki Γ, +k, −k z dynamicznym demagiem. |
-| `examples/validation/check_fem_periodic_demag_nep_oracle.py` | `main` | Niezależnie sprawdza kapsle Dirichleta, dyspersję dipolową i koniugację sektorów. |
+| `crates/fullmag-runner/src/dispersive_nep.rs` | `nep_mode_certificate_is_valid` | Sprawdza pasywność, separację bieguna, uczestnictwo magnetyczne i normy błędów przed publikacją modu. |
+| `examples/validation/_fem_spectral_certificates.py` | `check_nep_certificates` | Sprawdza spójność zapisanej częstości, tłumienia, flag i błędów każdego modu. |
+| `examples/validation/check_fem_periodic_demag_nep_oracle.py` | `main` | Niezależnie sprawdza kapsle Dirichleta, dyspersję dipolową i wzajemność widm symetrycznej płyty. |
+| `crates/fullmag-runner/src/dispersive_nep.rs` | `nep_mode_fields_are_valid` | Kontroluje obie zespolone obwiednie oraz ciągłość na okresowych parach węzłów przed zapisem. |
+| `examples/validation/_fem_spectral_certificates.py` | `read_nep_plan` | Weryfikuje skrót kanonicznego planu również dla wcześniejszych plików z wcięciami. |
+| `examples/validation/_fem_spectral_certificates.py` | `check_slab_fields` | Sprawdza szwy, układ współrzędnych i całkę z podłużnego równania sprężystości dla każdego modu. |
+| `examples/validation/check_fem_periodic_demag_nep_oracle.py` | `check_hybrid_gap` | Sprawdza rozłączność gałęzi i wielkość rozszczepienia względem niezależnego wielomianu. |

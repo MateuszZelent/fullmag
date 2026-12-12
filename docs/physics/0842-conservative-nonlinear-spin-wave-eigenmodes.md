@@ -77,7 +77,7 @@ Szereg Fouriera obcina współrzędne $\mathbf Q$, a pole efektywne liczone jest
 
 O akceptacji decyduje także względne residuum pełnego LLG na niezależnej, zagęszczonej i przesuniętej siatce fazowej, bez zmiennej pomocniczej. Mała norma rzutu Galerkina i wartość ostatniej zachowanej harmonicznej mogą współwystępować z dużym błędem dynamiki. Metody kwadraturowe z $4K+1$ punktami są dobrym wyborem startowym dla skończonych wielomianów trzeciego stopnia. Dokładna rekonstrukcja sferyczna i wyższe człony energii wymagają kontroli zbieżności kwadratury i liczby harmonicznych osobno.
 
-Natywny `correct_conservative_orbit_palc` przyjmuje dwa uprzednio certyfikowane punkty tej samej gałęzi przy ustalonym $k$. Zgodność modelu i siatki wiąże wspólny SHA-256. Korektor najpierw wyrównuje fazy orbit, a potem zastępuje więz stałego działania hiperpłaszczyzną w metryce ważonej spinami. Współrzędne tej metryki to $(\mathbf Q,\omega/\omega_\mathrm{ref},\mathcal I/\mathcal I_\mathrm{scale})$. Nowy punkt przechodzi niezależne sprawdzenie pełnego LLG, działania i hiperpłaszczyzny na gęstej siatce. Natywny test przeszedł przez ekstremum częstości analitycznej gałęzi makrospinu.
+Natywny `correct_conservative_orbit_palc` przyjmuje dwa uprzednio certyfikowane punkty tej samej gałęzi przy ustalonym $k$. Zgodność modelu i siatki wiąże wspólny SHA-256. Dla obu punktów normy residuów projekcji i pełnego LLG muszą być skończone, nieujemne i mieścić się w zadanej tolerancji. Korektor najpierw wyrównuje fazy orbit, a potem zastępuje więz stałego działania hiperpłaszczyzną w metryce ważonej spinami. Współrzędne tej metryki to $(\mathbf Q,\omega/\omega_\mathrm{ref},\mathcal I/\mathcal I_\mathrm{scale})$. Nowy punkt przechodzi niezależne sprawdzenie pełnego LLG, działania i hiperpłaszczyzny na gęstej siatce. Natywny test przeszedł przez ekstremum częstości analitycznej gałęzi makrospinu.
 
 ### Małe amplitudy i granica mapy w referencji CPU
 
@@ -91,7 +91,10 @@ Mały bezwzględny błąd dla wąskiego stożka może odpowiadać dużej względ
 zmianie amplitudy nawet przy dokładnie spełnionym równaniu LLG.
 
 Po kontroli normy z tolerancją $10^{-10}$ przywracamy jednostkową długość
-wektorów przed sprawdzeniem antypodu. Przy małej amplitudzie równania
+wektorów przed sprawdzeniem antypodu. Na przeciwnej półsferze wyznaczamy
+promień mapy z kąta względem osi odniesienia, $\|\mathbf Q\|=2\sin(\theta/2)$,
+a kierunek z unormowanego rzutu na płaszczyznę styczną. Pozwala to uniknąć
+dzielenia przez małe $1+\cos\theta$ pod pierwiastkiem. Przy małej amplitudzie równania
 projekcji i fazy skalujemy przez średnią
 kwadratową prędkości fazowej współrzędnych startowych. Dla ustalonej orbity
 poprawkę częstości wyznaczamy z rzutu residuum na pochodną po częstości.
@@ -99,6 +102,63 @@ Przy wyznaczaniu jakobianu ograniczamy próbne przyrosty Fouriera odległością
 od brzegu mapy. Rzeczywiste opuszczenie mapy nadal przerywa obliczenia.
 Przypadki kontrolne obejmują zmianę działania przy kącie $10^{-11}\,\mathrm{rad}$
 i korektę częstości w pobliżu przeciwnego bieguna.
+
+### Małe amplitudy w natywnym FEM CPU
+
+Korektor natywny stosuje ten sam względny warunek działania
+$(\mathcal I-\mathcal I_{\rm target})/\mathcal I_{\rm target}$ oraz skaluje
+rzutowane równania precesji i fazy przez
+$\min(1,\sqrt{\langle\|\partial_\tau\mathbf Q\|^2\rangle_s})$.
+Gdy działanie ziarna i zadana wartość są dodatnie i skończone, korektor
+przed SNES próbuje przeskalować wszystkie niezerowe harmoniczne
+Fouriera współczynnikiem $\sqrt{\mathcal I_{\rm target}/\mathcal I_{\rm seed}}$,
+pozostawiając składową średnią bez zmian. Używa tej poprawki, gdy współczynnik
+jest skończony i dodatni, a próbna orbita pozostaje wewnątrz mapy Lamberta.
+W pozostałych przypadkach korekcję
+rozpoczyna od oryginalnego ziarna. Dla ustalonej orbity dopasowuje częstość
+metodą ważonych najmniejszych kwadratów przed decyzją o pominięciu SNES, także
+gdy bezwzględne residuum ziarna jest małe. PETSc zatrzymuje SNES względnym
+kryterium dla przeskalowanego wektora residuum, bez progu bezwzględnego.
+Zwracane `projected_residual` jest maksimum elementowym tego przeskalowanego
+wektora. O akceptacji nadal decydują też względne działanie i pełne LLG na
+niezależnej, gęstej orbicie.
+
+Python stosuje tę samą normalizację działania, równań i fazy oraz analityczną
+kolumnę częstości, lecz nie przeskalowuje wstępnie harmonicznych do działania
+docelowego. Zamiast PETSc SNES używa `scipy.optimize.root(method="hybr")`
+z lokalnym jakobianem różnicowym, którego kroki ogranicza odległość od brzegu
+mapy. Natywny korektor zachowuje PETSc SNES bez jawnej macierzy Jacobiego
+(iloczyny Jacobiego z wektorem wyznaczane są różnicami skończonymi) i GMRES bez
+preconditionera. Dodatkowa poprawka amplitudy daje słabemu, rozwiązywalnemu
+stożkowi lepsze ziarno bez budowania gęstego jakobianu. Test natywny sprawdza
+działanie i częstość przy $10^{-11}\,\mathrm{rad}$, w tym czterokrotną zmianę
+zadanego działania oraz błędną częstość startową.
+
+Obie ścieżki CPU odrzucają ziarno, którego ważona spinami średniokwadratowa
+prędkość fazowa $\mathbf Q$ nie przekracza $10^{-12}$. To próg uwarunkowania
+korektora przy prawie stacjonarnym ziarnie, a nie warunek fizyczny wynikający
+z LLG. W natywnym FEM kontrola następuje po ewentualnym przeskalowaniu do
+działania docelowego. Dla wielu spinów próg jest średnią ważoną, więc nie
+ustanawia osobnego minimum amplitudy dla każdego spinu.
+
+Natywny korektor pseudołukowy (PALC) orientuje sieczną po wyrównaniu faz
+dwóch zaakceptowanych orbit. Metryka używa ważonych spinowo współczynników
+Fouriera, częstości podzielonej przez częstość odniesienia oraz działania
+podzielonego przez sumę wag spinowych. Końcowy test rzutuje rzeczywistą zmianę
+tych trzech wielkości na jednostkową sieczną. Używa działania odtworzonego
+niezależnie na siatce walidacyjnej. Błąd rzutu względem zadanego kroku
+dzieli przez mniejszą z wartości jedności i długości kroku. Próg
+`residual_rtol` obowiązuje także dla tej wielkości. Dzięki temu zaokrąglenie
+predyktora do poprzedniego punktu nie wystarcza do certyfikacji kolejnej orbity.
+
+Wyrównanie faz maksymalizuje korelację harmonicznych obu orbit. Pomijamy
+składową stałą, która nie zależy od przesunięcia. Porównując dwa bliskie
+przesunięcia, liczymy różnicę korelacji bezpośrednio ze wzorów na sinus
+i cosinus sumy kątów. Odejmowanie dwóch wartości maksimum mogłoby wytworzyć
+pozorną sieczną nawet dla tej samej orbity. Dwie kopie jednej orbity,
+również po obrocie fazy o ćwierć okresu, nie wyznaczają kierunku kontynuacji.
+Test z małymi stożkami Larmora sprawdza też, czy korektor rozpoznaje
+rzeczywistą zmianę kąta o $5\cdot10^{-13}\,\mathrm{rad}$.
 
 ### Film i wielowarstwa 1D wzdłuż grubości
 
@@ -125,6 +185,17 @@ oraz parzystej i nieparzystej liczby faz.
 
 W modelu przekrojowym $\tau=\omega t-\mathbf k\cdot\mathbf r$ i $\kappa_h=hk$. Współrzędne siatki przekroju zapisuje się w prawoskrętnym układzie $(\mathbf e_u,\mathbf e_v,\mathbf a)$. Stan magnetyczny i pole zachowują trzy składowe globalne. Wymianę wzdłuż $\mathbf a$ opisuje symbol $-\kappa_h^2$. Magnetostatykę opisuje równanie Helmholtza z masą $\kappa_h^2$ i źródłem $\nabla_\perp\cdot\mathbf M_{\perp,h}-i\kappa_h M_{\parallel,h}$. Dla $h=0$ masa osiowa jest dokładnie zerowa. Przy włączonej demagnetyzacji pierwsza realizacja obejmuje jawnie ucięty obszar powietrza z $\phi=0$ na jego zewnętrznym brzegu. Zbliżenie do domeny otwartej wymaga osobnego sprawdzenia zbieżności względem jej rozmiaru.
 
+Dla parzystej liczby faz $M$ próbki nie rozróżniają harmonicznych
+$h=\pm M/2$. Przy rekonstrukcji rzeczywistego pola w tych samych punktach
+stosujemy średnią obu operatorów pola dla $\kappa_h$ i $-\kappa_h$.
+Wkłady mieszane, nieparzyste względem $\kappa_h$, znoszą się.
+Składowa osiowa wytwarzana przez magnetyzację osiową zawiera czynnik
+$(i\kappa_h)^2=-\kappa_h^2$ i pozostaje w wyniku. Zerowanie obu pochodnych
+przed rozwiązaniem równania dla potencjału usuwałoby ten wkład.
+Przesunięcie początku jednorodnej siatki fazowej znosi się między
+transformacją i rekonstrukcją. Test porównuje wynik w tych samych węzłach
+z dwiema niezależnie złożonymi macierzami P1 dla przeciwnych znaków liczby falowej.
+
 Działanie w przekroju jest działaniem na jednostkę długości $\mathcal I_\perp$ w $\mathrm{J\,s\,m^{-1}}$. Zastępuje ono całkę objętościową w działaniu dyskretnym całką po przekroju. Wartość w $\mathrm{J\,s}$ można odzyskać, podając fizyczną długość odcinka. Brak takiej długości zachowuje działanie na jednostkę długości w danych wejściowych i wyniku.
 
 ### Natywne FEM CPU
@@ -136,6 +207,8 @@ Harmoniczne rozwiązania, kwadratura projekcji i kwadratura niezależnego audytu
 Pierwszy etap FEM korzysta z nodalnej dynamiki P1 w stałej przestrzeni dyskretnej. Nieaktywne węzły airboxa pozostają w obrazie całej siatki na potrzeby Poissona, podczas gdy współrzędne orbity i residuum obejmują tylko węzły magnetyczne. Waga działania używa całki masy ważonej $M_s$ z tej samej siatki. Więz sferyczny wymuszamy w węzłach magnetycznych. Interpolacja P1 między węzłami jest częścią dyskretyzacji przestrzennej.
 
 Każde wywołanie residuum dla próbki fazowej wymaga świeżego rozwiązania pola Poissona dla tej magnetyzacji. Wznowienie iteracji liniowej z poprzedniego potencjału jest dozwolone przy zachowaniu wymaganej dokładności rozwiązania. Ponowne użycie pola z innej próbki fazowej narusza kontrakt operatora. Pola i momenty niekonserwatywne oraz wymuszenie czasowe podlegają sprawdzeniu przed startem korektora.
+
+W przekroju falowodu macierz równania potencjału zależy od kwadratu osiowej liczby falowej. Przy zmianie siatki fazowej solver zachowuje macierze i ich preconditionery dla wspólnych harmonicznych. W obliczeniu Blocha wstęgi o dokładnie równych modułach liczb falowych mogą użyć tego samego układu liniowego. Znak liczby falowej pozostaje w źródle i przy odtwarzaniu wektora pola. Każda wstęga ma własną prawą stronę i zaczyna iterację od zerowego potencjału.
 
 (implementation-mapping)=
 ## Realizacja
@@ -220,6 +293,8 @@ Funkcja referencyjna przyjmuje pole jako wywołanie Pythona i działa lokalnie. 
 
 Requested intent określa model zachowawczy, działanie i rozdzielczość fazową. Resolved execution etapu to FP64 FEM CPU. Planer odrzuca m.in. wymaganie GPU, aktywne tłumienie i momenty prądowe. Zarr zapisuje pełne pole magnetyzacji dla punktów jednego okresu wraz z certyfikatem. Dla HBM zapis zawiera zrealizowany plan pola FEM w `resolved_fem_orbit_plan.json` oraz jego skrót SHA-256 w manifeście. Referencja działa jako lokalna funkcja CPU. Validation errors obejmują niezgodność kształtów i jednostkowej normy, złą częstotliwość początkową lub niepoprawne harmoniczne. Unsupported combinations w tej funkcji obejmują niekonserwatywne pola RF i momenty prądowe. Brak zbieżności albo opuszczenie mapy zgłaszane jest jako `OrbitConvergenceError`.
 
+Przed zapisem orbity FEM program weryfikuje pełną siatkę faz. Dla aktywnych węzłów odchylenie kwadratu normy zredukowanej magnetyzacji od jedności nie może przekraczać $2\times10^{-8}$. W pełnym modelu 3D węzły nieaktywne zachowują wartość referencyjną. Na przekroju falowodu węzły należące wyłącznie do powietrza zachowują wektor zerowy. Próbki niespełniające tych warunków powodują błąd przed publikacją. Program odmawia zapisu w razie kolizji z magazynem lub metadanymi wcześniejszej orbity.
+
 (validation)=
 ## Weryfikacja
 
@@ -256,11 +331,15 @@ Wykorzystany korektor gęsty jest przeznaczony dla małych układów. Pojedynczy
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_spin_wave_film.py` | `class LayeredFilmField` | Pola we wszystkich sektorach harmonicznych filmu. |
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_spin_wave_film.py` | `_propagate` | Sumowanie pól dipolowych z tłumieniem między warstwami. |
 | `packages/fullmag-py/tests/test_nonlinear_spin_wave_film.py` | `test_nonuniform_stack_matches_direct_pairwise_green_function` | Niezależne sumowanie par komórek dla obu znaków wektora falowego. |
+| `backends/fem/cpu/frequency_domain/nonlinear/orbit_chart.hpp` | `inverse_lambert` | Stabilna odwrotna mapa Lamberta i wspólna rama styczna 2A i 2B. |
 | `backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp` | `solve_conservative_orbit` | Natywny korektor PETSc SNES i niezależna weryfikacja całej orbity. |
+| `backends/fem/tests/frequency_domain/conservative_orbit_contract.cpp` | `main` | Uruchomienie regresji małego stożka: względne działanie, korekta amplitudy i niezależna korekta częstości. |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `FemOrbitField::evaluate` | Pełne pole FEM dla aktualnej fazy ze świeżą demagnetyzacją. |
 | `native/include/fullmag_fem_nonlinear_orbit.h` | `fullmag_fem_backend_solve_conservative_orbit_v1` | Przekazanie warunków startowych i wyników orbity przez C ABI. |
+| `crates/fullmag-runner/src/native_fem/nonlinear_orbit.rs` | `valid_conservative_samples` | Kontrola sfery jednostkowej i nieaktywnych węzłów na siatce faz. |
 | `crates/fullmag-ir/src/study.rs` | `NonlinearOrbitParametersIR` | Typy, jednostki i kontrola parametrów etapu. |
 | `packages/fullmag-py/src/fullmag/world.py` | `add_nonlinear_dispersion` | Autorski etap zachowawczej orbity. |
 | `backends/fem/cpu/frequency_domain/nonlinear/waveguide_orbit_field.cpp` | `WaveguideOrbitField::evaluate_batch` | Pole dla pełnej fazowej magnetyzacji P1 ze sztucznym warunkiem Dirichleta na odległej granicy powietrza. |
+| `backends/fem/tests/frequency_domain/waveguide_orbit_field_contract.cpp` | `void nyquist_retains_the_even_axial_demagnetizing_field` | Niezależne rozwiązania P1 dla obu znaków liczby falowej przy parzystej liczbie próbek i przesunięciu fazy. |
 | `native/include/fullmag_fem_waveguide_orbit.h` | `fullmag_fem_solve_waveguide_orbit_v1` | Wektor falowy, przekrój, próbki fazowe i certyfikat w jednostkach przekrojowych. |
-| `backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp` | `correct_conservative_orbit_palc` | Predyktor i korektor pseudołukowy z zachowaniem certyfikatu pełnego LLG. |
+| `backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp` | `correct_conservative_orbit_palc` | Kontrola obu punktów startowych, rzeczywistego kroku pseudołuku oraz pełnego LLG. |

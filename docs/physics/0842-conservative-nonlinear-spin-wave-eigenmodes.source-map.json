@@ -42,7 +42,8 @@
         "native-field",
         "native-waveguide-field",
         "native-waveguide-abi",
-        "native-palc"
+        "native-palc",
+        "native-small-orbit-test"
       ]
     },
     {
@@ -75,7 +76,8 @@
         "action",
         "action-validation",
         "solver",
-        "native-palc"
+        "native-palc",
+        "native-small-orbit-test"
       ]
     }
   ],
@@ -257,10 +259,22 @@
       "responsibility": "Niezależne sumowanie par komórek dla obu znaków wektora falowego."
     },
     {
+      "id": "inverse-chart",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/orbit_chart.hpp",
+      "symbol": "inverse_lambert",
+      "responsibility": "Stabilna odwrotna mapa Lamberta i wspólna rama styczna 2A i 2B."
+    },
+    {
       "id": "native-orbit",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp",
       "symbol": "solve_conservative_orbit",
-      "responsibility": "Natywny korektor PETSc SNES i niezależna weryfikacja całej orbity."
+      "responsibility": "Natywne względne skalowanie równań, dopasowanie częstości, poprawka amplitudy ziarna, korektor PETSc SNES i niezależna weryfikacja całej orbity."
+    },
+    {
+      "id": "native-small-orbit-test",
+      "path": "backends/fem/tests/frequency_domain/conservative_orbit_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Regresja działania i częstości dla stożka Larmora o kącie 1e-11 rad, z amplitudą zadaną i błędną częstością startową. Kontrola identycznych orbit po przesunięciu fazy, bliskich punktów gałęzi i zmiany kąta o 5e-13 rad."
     },
     {
       "id": "native-field",
@@ -272,7 +286,7 @@
       "id": "native-abi",
       "path": "native/include/fullmag_fem_nonlinear_orbit.h",
       "symbol": "fullmag_fem_backend_solve_conservative_orbit_v1",
-      "responsibility": "Przekazanie warunków startowych i wyników orbity przez C ABI."
+      "responsibility": "Przekazanie warunków startowych przez C ABI i zwrot certyfikatu pełnego LLG z osobnym maksimum normy przeskalowanego układu rzutowanego."
     },
     {
       "id": "native-waveguide-field",
@@ -281,10 +295,22 @@
       "responsibility": "Pole dla pełnej fazowej magnetyzacji P1 ze sztucznym warunkiem Dirichleta na odległej granicy powietrza."
     },
     {
+      "id": "native-waveguide-nyquist",
+      "path": "backends/fem/tests/frequency_domain/waveguide_orbit_field_contract.cpp",
+      "symbol": "void nyquist_retains_the_even_axial_demagnetizing_field",
+      "responsibility": "Niezależne rozwiązania P1 dla obu znaków liczby falowej przy parzystej liczbie próbek i przesunięciu fazy."
+    },
+    {
       "id": "native-waveguide-abi",
       "path": "native/include/fullmag_fem_waveguide_orbit.h",
       "symbol": "fullmag_fem_solve_waveguide_orbit_v1",
       "responsibility": "Wektor falowy, przekrój, próbki fazowe i certyfikat w jednostkach przekrojowych."
+    },
+    {
+      "id": "orbit-buffer",
+      "path": "crates/fullmag-runner/src/native_fem/nonlinear_orbit.rs",
+      "symbol": "valid_conservative_samples",
+      "responsibility": "Kontrola sfery jednostkowej i nieaktywnych węzłów na siatce faz."
     },
     {
       "id": "orbit-ir",
@@ -302,7 +328,7 @@
       "id": "native-palc",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp",
       "symbol": "correct_conservative_orbit_palc",
-      "responsibility": "Predyktor i korektor pseudołukowy z zachowaniem certyfikatu pełnego LLG."
+      "responsibility": "Kontrola obu punktów startowych, wyrównanie faz harmonicznych, rozdzielczość siecznej, rzeczywisty krok pseudołuku i test pełnego LLG."
     }
   ],
   "public_api": {

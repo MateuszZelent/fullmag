@@ -103,7 +103,7 @@
       "sources": [
         "pencil",
         "dynamic-demag",
-        "schur-cert",
+        "schur",
         "mode-residual",
         "scenario-bloch-demag",
         "oracle-demag"
@@ -132,6 +132,23 @@
       "sources": [
         "static-demag",
         "dynamic-demag"
+      ]
+    },
+    {
+      "id": "dispersive-slab-integral",
+      "symbols": [
+        "omega",
+        "kx",
+        "rhoSlab",
+        "elasticC11",
+        "B1hex",
+        "etaMass",
+        "avgU",
+        "avgPsi"
+      ],
+      "sources": [
+        "slab-integral",
+        "scenario-bloch-demag"
       ]
     }
   ],
@@ -351,6 +368,48 @@
       "latex": "$t$",
       "meaning": "Czas fizyczny w konwencji fazorowej.",
       "si_unit": "$\\mathrm s$"
+    },
+    {
+      "id": "kx",
+      "latex": "$k_x$",
+      "meaning": "Składowa wektora Blocha wzdłuż osi x w teście płyty.",
+      "si_unit": "$\\mathrm{m^{-1}}$"
+    },
+    {
+      "id": "rhoSlab",
+      "latex": "$\\rho$",
+      "meaning": "Gęstość masowa płyty.",
+      "si_unit": "$\\mathrm{kg\\,m^{-3}}$"
+    },
+    {
+      "id": "elasticC11",
+      "latex": "$C_{11}$",
+      "meaning": "Podłużna stała sprężystości w osi x.",
+      "si_unit": "$\\mathrm{Pa}$"
+    },
+    {
+      "id": "B1hex",
+      "latex": "$B_1$",
+      "meaning": "Stała sprzężenia heksagonalnego w przykładzie płyty.",
+      "si_unit": "$\\mathrm{Pa}$"
+    },
+    {
+      "id": "etaMass",
+      "latex": "$\\eta$",
+      "meaning": "Współczynnik tłumienia proporcjonalnego do masy.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "avgU",
+      "latex": "$\\langle u_x\\rangle$",
+      "meaning": "Średnia objętościowa podłużnej obwiedni przemieszczenia.",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "avgPsi",
+      "latex": "$\\langle\\psi_1\\rangle$",
+      "meaning": "Średnia pierwszej współrzędnej stycznej zaburzenia magnetycznego w płycie.",
+      "si_unit": "$1$"
     }
   ],
   "sources": [
@@ -409,10 +468,46 @@
       "responsibility": "Dostarcza wspólną równowagę i próbki Gamma, +k, -k z dynamicznym demagiem."
     },
     {
+      "id": "runner-nep-certificate",
+      "path": "crates/fullmag-runner/src/dispersive_nep.rs",
+      "symbol": "nep_mode_certificate_is_valid",
+      "responsibility": "Sprawdza pasywność, separację bieguna, uczestnictwo magnetyczne i normy błędów przed publikacją modu."
+    },
+    {
+      "id": "oracle-nep-certificate",
+      "path": "examples/validation/_fem_spectral_certificates.py",
+      "symbol": "check_nep_certificates",
+      "responsibility": "Sprawdza spójność zapisanej częstości, tłumienia, flag i błędów każdego modu."
+    },
+    {
       "id": "oracle-demag",
       "path": "examples/validation/check_fem_periodic_demag_nep_oracle.py",
       "symbol": "main",
-      "responsibility": "Niezależnie sprawdza kapsle Dirichleta, dyspersję dipolową i koniugację sektorów."
+      "responsibility": "Niezależnie sprawdza kapsle Dirichleta, dyspersję dipolową i wzajemność widm symetrycznej płyty."
+    },
+    {
+      "id": "nep-field-envelope",
+      "path": "crates/fullmag-runner/src/dispersive_nep.rs",
+      "symbol": "nep_mode_fields_are_valid",
+      "responsibility": "Kontroluje obie zespolone obwiednie oraz ciągłość na okresowych parach węzłów przed zapisem."
+    },
+    {
+      "id": "nep-plan-digest",
+      "path": "examples/validation/_fem_spectral_certificates.py",
+      "symbol": "read_nep_plan",
+      "responsibility": "Weryfikuje skrót kanonicznego planu również dla wcześniejszych plików z wcięciami."
+    },
+    {
+      "id": "slab-integral",
+      "path": "examples/validation/_fem_spectral_certificates.py",
+      "symbol": "check_slab_fields",
+      "responsibility": "Sprawdza szwy, układ współrzędnych i całkę z podłużnego równania sprężystości dla każdego modu."
+    },
+    {
+      "id": "slab-gap",
+      "path": "examples/validation/check_fem_periodic_demag_nep_oracle.py",
+      "symbol": "check_hybrid_gap",
+      "responsibility": "Sprawdza rozłączność gałęzi i wielkość rozszczepienia względem niezależnego wielomianu."
     },
     {
       "id": "dynamic-demag",
@@ -421,10 +516,22 @@
       "responsibility": "Montuje P1 bloki Poissona i magnetyczne ze wspólnym operatorem Blocha oraz jawnym outer Dirichletem."
     },
     {
-      "id": "schur-cert",
+      "id": "nep-window",
+      "path": "backends/fem/cpu/frequency_domain/dispersive_nep/frequency_window.hpp",
+      "symbol": "from_hz",
+      "responsibility": "Sprawdza kolejność i skończoność granic po konwersji z Hz na rad/s i wyznacza środek okna bez przepełniania sumy."
+    },
+    {
+      "id": "poisson-factor-reuse-probe",
       "path": "backends/fem/cpu/frequency_domain/dispersive_nep/dispersive_nep.cpp",
-      "symbol": "certify_original_schur_operator",
-      "responsibility": "Sprawdza oryginalny zespolony Schur i nieprzeskalowane rozwiązanie potencjału."
+      "symbol": "run_poisson_factor_reuse_probe",
+      "responsibility": "Sprawdza trzy rozwiązania z jedną faktoryzacją operatora Poissona."
+    },
+    {
+      "id": "nep-contract",
+      "path": "backends/fem/tests/frequency_domain/dispersive_nep_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Weryfikuje konwersję okna częstotliwości i ponowne użycie faktoryzacji w NEP."
     },
     {
       "id": "static-demag",
@@ -472,7 +579,7 @@
         "type": "float",
         "default": "required",
         "si_unit": "$\\mathrm{Hz}$",
-        "validation": "Skończone min < max i reprezentowalne 2π max.",
+        "validation": "Skończone min < max również w rad/s.",
         "meaning": "Górna granica okna.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.frequency_max_hz"
@@ -523,7 +630,7 @@
         "default": "1e-08",
         "si_unit": "$1$",
         "validation": "(0, 1e-3].",
-        "meaning": "Błąd wsteczny Schura i bloku sprężystego.",
+        "meaning": "Maksymalny błąd wsteczny oryginalnego Schura i bloku akustycznego; przy demagnetyzacji także oryginalnego równania Poissona P1.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.backward_error_tol"
       },
@@ -533,7 +640,7 @@
         "default": "1e-08",
         "si_unit": "$1$",
         "validation": "(0, 1].",
-        "meaning": "Minimalny udział energii magnetycznej.",
+        "meaning": "Próg diagonalnej miary uczestnictwa sektorowego $E_m/(E_m+E_{mech})$; nie uwzględnia członów mieszających.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.min_magnetic_participation"
       },

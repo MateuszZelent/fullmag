@@ -77,20 +77,24 @@ $\mathbf E_j$ jest ortonormalną bazą styczną w punkcie odniesienia $\mathbf m
 
 Dla obcięcia $K$ przyjmujemy co najmniej $M_t\ge4K+1$ faz projekcji. Warunek usuwa aliasing do zachowanego pasma dla wielomianowych nieliniowości do stopnia trzeciego w LLG. Dokładna rekonstrukcja sferyczna i inne nieliniowości analityczne nie są wielomianami skończonego stopnia, dlatego większe $M_t$ i osobna kontrola zbieżności względem $K$ pozostają konieczne.
 
-Punkt FRC jest akceptowany dopiero po niezależnej kontroli pełnego wektorowego residuum Gilberta na gęstej siatce faz przesuniętej o $0.37$ komórki względem siatki projekcji. Certyfikacja nie może ponownie użyć jedynie $\mathbf R_{\rm HB}$ ani ostatniej harmonicznej. Dla każdej fazy walidacyjnej i węzła $j$ skala pełnego residuum jest porównywana z charakterystycznymi szybkościami precesji i ruchu:
+Punkt FRC jest akceptowany dopiero po niezależnej kontroli pełnego wektorowego residuum Gilberta na gęstej siatce faz przesuniętej o $0.37$ komórki względem siatki projekcji. Certyfikacja nie może ponownie użyć jedynie $\mathbf R_{\rm HB}$ ani ostatniej harmonicznej. Niech $w_j=s_j/\sum_k s_k$ będą dodatnimi, znormalizowanymi wagami spinowego działania. Względne residuum waży równomiernie fazy walidacyjne i fizycznie ważone aktywne węzły; mianownik składa się z norm tych samych trzech członów szybkości, które występują w równaniu Gilberta:
 
 ```{math}
 :label: eq-driven-frc-independent-certificate
 \eta_{\rm LLG} =
-\max_{j,\tau\in\mathcal T_{\rm val}}
-\frac{\|\mathbf R_{G,j}(\tau)\|_2}
-{\max\!\left(
-\omega_{\rm rf},\,
-\gamma_0\max_{j,\tau\in\mathcal T_{\rm val}}\|\mathbf H_{{\rm eff},j}(\tau)\|_2
-\right)}.
+\sqrt{
+\frac{\displaystyle\sum_{\tau\in\mathcal T_{\rm val}}\sum_j
+w_j\,\|\mathbf R_{G,j}(\tau)\|_2^2}
+{\displaystyle\sum_{\tau\in\mathcal T_{\rm val}}\sum_j w_j
+\left[
+\|\omega_{\rm rf}\partial_\tau\mathbf m_j\|_2^2
++\|\alpha_j\omega_{\rm rf}\,\mathbf m_j\times\partial_\tau\mathbf m_j\|_2^2
++\|\gamma_0\mathbf m_j\times\mathbf H_{{\rm eff},j}(\tau)\|_2^2
+\right]}
+}.
 ```
 
-$\eta_{\rm LLG}$ jest bezwymiarowa. Implementowany mianownik $\max(\omega_{\rm rf},\gamma_0\max_{j,\tau}\|\mathbf H_{{\rm eff},j}(\tau)\|_2)$ daje skończoną skalę również przy zerowym RF podczas startowej rampy. llg_residual_rtol jest osobnym progiem tej certyfikacji i nie zastępuje continuation.newton_rtol, które ogranicza residuum projekcji HBM oraz residuum płaszczyzny PALC.
+$\eta_{\rm LLG}$ jest bezwymiarowa. Takie skalowanie nie pozwala, by duże pole biasu ukryło błąd odpowiedzi na słaby, ale numerycznie rozróżnialny RF: gdy solver zwraca nieruchomy stan pod poprzecznym napędem, zarówno residuum, jak i odpowiadający mu człon momentu są tego samego rzędu. Przy zerowym momencie (na przykład dla RF równoległego do dokładnie wyrównanej magnetyzacji) wszystkie trzy człony szybkości i residuum są zerowe, więc certyfikat przyjmuje $\eta_{\rm LLG}=0$. Implementacja używa ograniczenia błędu zaokrągleń FP64 dla iloczynów wektorowych i sumy członów Gilberta: jeśli norma residuum i norma członów szybkości są obie nie większe od oszacowanej granicy szumu arytmetycznego, certyfikat przyjmuje zero; jeśli mianownik jest zerowy, a residuum przekracza tę granicę, punkt nie przechodzi certyfikacji. Napęd poniżej błędu zaokrągleń odpowiednich iloczynów wektorowych nie jest rozróżnialny w FP64 i nie można go traktować jako zweryfikowanego wymuszenia. `llg_residual_rtol` jest osobnym progiem tej certyfikacji i nie zastępuje `continuation.newton_rtol`. Korektor SNES porównuje normę całego układu HBM i PALC z jego normą początkową. Końcowy test oddzielnie wymaga, aby największa bezwzględna składowa bezwymiarowego residuum HBM i błąd płaszczyzny podzielony przez $\min(1,\Delta s)$ nie przekraczały `newton_rtol`. Jeżeli punkt początkowy przechodzi obie niezależne kontrole HBM i LLG przy zadanej częstości, nie wymaga korekty ani ponownego obliczania tych samych pól.
 
 ### 2.3. Wymuszona orbita 2B w periodycznej komórce
 
@@ -104,6 +108,8 @@ C(\mathbf 0)_{i,r(i)}=1.
 ```
 
 Macierz $C(\mathbf 0)$ rozszerza niezależne nodalne stopnie swobody komórki do pełnego uporządkowania węzłów siatki, w tym do duplikatów na szwie. Każda harmoniczna HBM ma dwie współrzędne styczne na węzeł klasy periodycznej; pole źródłowe i residuum Gilberta są nadal obliczane dla pełnego, tłumionego LLG z ustaloną fazą laboratoryjnego RF. Metryka PALC używa zsumowanej wagi spinowego działania klasy, aby duplikaty szwu nie tworzyły niezależnych zmiennych ani nie zmieniały wyniku zależnie od numeracji węzłów. Zapis orbity odtwarza równe wartości na obu stronach każdego szwu.
+
+Wartości węzłowe materiału muszą zgadzać się w klasie periodycznej. Względna tolerancja $10^{-12}$ jest odniesiona do większego z modułów obu porównywanych wartości. Dla pary zer wymaga dokładnej równości. Dla stałej wymiany rzędu $10^{-11}\,\mathrm{J/m}$ próg ten ma rząd $10^{-23}\,\mathrm{J/m}$. Taka kontrola wykrywa skok o kilka procent na szwie również dla wielkości małych w jednostkach SI.
 
 Pary węzłów, ich translacje, klasy równoważności, komórka P1, materiały oraz RF należą do fingerprintu źródła. Nie dodaje się warunku fazowego: zewnętrzne RF nadal kotwiczy fazę odpowiedzi także dla okresowej komórki. Ta realizacja dotyczy FEM CPU P1 FP64; wymuszony tor GPU oraz FDM nie korzystają z tej numeryki.
 
@@ -126,7 +132,7 @@ Nodalne wagi spinowego działania $s_j>0$ (jednostka $\mathrm{J\,s}$) są normal
 \omega_{\rm ref}=\max(\omega_0,\omega_1).
 ```
 
-$w_j$ są dodatnimi nodalnymi wagami FEM wyliczonymi z gęstości spinowego momentu pędu $\mu_0M_s/\gamma_0$ i objętości przypisanej węzłowi. Obie współrzędne styczne są zawarte w każdym $\|\delta\mathbf q\|_2$. $\omega_0,\omega_1$ to częstości dwóch certyfikowanych anchorów gałęzi. Metryka jest bezwymiarowa i służy wyłącznie do orientacji/normalizacji łuku PALC; nie jest fizycznym warunkiem amplitudy.
+$w_j$ są dodatnimi nodalnymi wagami FEM wyliczonymi z gęstości spinowego momentu pędu $\mu_0M_s/\gamma_0$ i objętości przypisanej węzłowi. Obie współrzędne styczne są zawarte w każdym $\|\delta\mathbf q\|_2$. $\omega_0,\omega_1$ to częstości dwóch początkowych certyfikowanych punktów gałęzi. Skala $\omega_{\rm ref}$ pozostaje stała także wtedy, gdy później $\omega_{\rm rf}>\omega_{\rm ref}$. Wzrost częstości sam w sobie nie może zwiększać przyrostu fizycznej częstości odpowiadającego ustalonemu krokowi łuku. Przed wyznaczeniem siecznej solver sprawdza dodatnie i skończone skale, nieujemne residua w zadanych tolerancjach, wspólną bazę styczną i próbki na sferze w dziedzinie mapy. Metryka jest bezwymiarowa i służy wyłącznie do orientacji/normalizacji łuku PALC; nie jest fizycznym warunkiem amplitudy.
 
 ```{math}
 :label: eq-driven-frc-palc
@@ -141,7 +147,29 @@ $w_j$ są dodatnimi nodalnymi wagami FEM wyliczonymi z gęstości spinowego mome
 
 $\mathcal M_{\rm PA}$ jest metryką powyżej, a $\Delta s$ jest bezwymiarowym krokiem pseudołuku. Rozszerzony układ ma $N_{\rm HB}+1$ równań i niewiadomych. Korektor PALC może przejść przez prosty punkt fold, w którym zwykły sweep częstotliwościowy ma osobliwy jakobian stanu. Kolejność gałęzi zachowuje kolejność kontynuacji; nie sortujemy punktów po częstotliwości. Trójpunktowy bracket lokalnego maksimum lub minimum częstości jest próbkowaną oceną położenia foldoveru, a nie certyfikowanym przedziałem matematycznym ani testem stabilności Floqueta.
 
-Korektor PETSc SNESNEWTONLS wyznacza krok Newtona z residuum pełnej orbity. Jakobian składa centralnymi różnicami i rozwiązuje przez PETSc LU do 128 niewiadomych w domenie skończonej oraz do 256 w komórce periodycznej. Wyższy limit dla komórki periodycznej obejmuje przypadki, w których GMRES bez warunkowania wstępnego na początku rampy RF nie uzyskał kroku Newtona. Większe układy używają macierzowo-wolnego GMRES z wewnętrzną tolerancją względną $10^{-3}$. Niezależne kryteria akceptacji sprawdzają residuum HBM, płaszczyznę PALC i pełne wektorowe residuum LLG.
+Po korekcji solver sprawdza przesunięcie **względem poprzedniego punktu** w kierunku stycznej. Dla kroku $\Delta s<1$ kontroluje również błąd względny tego przesunięcia. Pojedyncza bezwzględna tolerancja mogłaby zaakceptować powtórzenie poprzedniego stanu, gdy krok znika po zaokrągleniu FP64. Zapisany skumulowany łuk musi ściśle wzrastać od drugiego punktu. Po nieudanej korekcji, którą wolno ponowić, solver zmniejsza krok o połowę, z dolnym ograniczeniem `min_arc_step`. Jeśli korekcja z minimalnym krokiem również się nie powiedzie, gałąź pozostaje niekompletna. Odrzucone punkty nie zmieniają ostatniej pary rozwiązań ani długości łuku. Kierunek zmiany częstości i przedział każdego zagięcia wynikają z kolejnych punktów w porządku gałęzi.
+
+Korektor PETSc SNESNEWTONLS wyznacza krok Newtona z residuum pełnej orbity. Solver wyznacza jakobian z użyciem różnic centralnych i rozwiązuje układ przez PETSc LU do 128 niewiadomych w domenie skończonej oraz do 256 w komórce periodycznej. Wyższy limit dla komórki periodycznej obejmuje przypadki, w których GMRES bez warunkowania wstępnego na początku rampy RF nie uzyskał kroku Newtona. Większe układy używają macierzowo-wolnego GMRES z wewnętrzną tolerancją względną $10^{-3}$. Niezależne kryteria akceptacji sprawdzają residuum HBM, płaszczyznę PALC i pełne wektorowe residuum LLG.
+
+Jeśli pole w każdej fazie zależy od magnetyzacji tylko w tej fazie, jakobian można policzyć wspólnie dla wszystkich harmonicznych. Zależność przestrzenna może obejmować wszystkie węzły. Przed rzutem Fouriera oznaczamy przez $\mathbf g_j=\mathbf J_j^{\mathsf T}\mathbf R_{G,j}/\omega_{\rm rf}$ bezwymiarowe residuum węzła $j$. Dla zmiany współczynnika przy funkcji bazowej $b_n$ w kierunku $\mathbf v_i$ na węźle $i$ stosujemy regułę łańcuchową
+
+```{math}
+:label: eq-driven-frc-phase-local-jacobian
+\delta\mathbf g_j =
+b_n(\tau)\,\mathbf A_{ji}\mathbf v_i+
+\delta_{ji}\,\partial_\tau b_n(\tau)\,
+\mathbf J_j^{\mathsf T}
+\left[\mathbf J_j\mathbf v_i
+-\alpha_j\mathbf m_j\times(\mathbf J_j\mathbf v_i)\right],
+\qquad
+\mathbf A_{ji} =
+\left.\frac{\partial\mathbf g_j}{\partial\mathbf q_i}
+\right|_{\partial_\tau\mathbf q}.
+```
+
+Macierz $\mathbf A_{ji}$ zawiera pochodne pola, jakobianu mapy i czynnika Gilberta przy ustalonej pochodnej fazowej współrzędnych. Zmiana składowej stałej przesuwa $\mathbf q_i$ o tę samą wartość na całej siatce i zachowuje $\partial_\tau\mathbf q_i$. Dwie różnice centralne na węzeł wystarczają do wyznaczenia wszystkich bloków $\mathbf A_{ji}$, po jednej dla każdej współrzędnej. Drugi składnik uwzględnia zmianę prędkości i jest lokalny w przestrzeni. Dla $N$ niezależnych węzłów liczba wywołań pola dla kolumn stanu spada z $4N(2K+1)$ do $4N$ na jeden gęsty jakobian. Wiersz PALC wynika z liniowej metryki, a kolumna częstości wymaga dwóch dodatkowych wywołań. Dla pola sprzęgającego różne fazy pozostają osobne różnice centralne dla wszystkich współczynników.
+
+W każdej różnicy centralnej obydwie próbki muszą mieścić się w otwartym dysku mapy. Odległość do brzegu węzła obliczamy jako $(4-\lVert\mathbf q\rVert^2)/(2+\lVert\mathbf q\rVert)$. Dla każdego węzła ograniczamy zmianę współrzędnych do $1/256$ najmniejszej odległości po fazach, z uwzględnieniem czynnika $\sqrt{2}$ w bazie Fouriera. Ograniczenie chroni różnicę centralną blisko antypodu. Nie zmienia dziedziny mapy ani progu certyfikacji. W kolumnie częstotliwości obie próbki pozostają dodatnie.
 
 Gałąź zaczyna się od statycznego stanu przekazanego przez poprzedni etap. Przy pierwszej częstości solver buduje pełnonapędzony anchor, rampując amplitudę RF od zera do jedności; następnie rozwiązuje drugi pełnonapędzony anchor przy drugiej częstości i kontynuuje gałąź PALC. Rampa służy wyłącznie do uzyskania stanu startowego i nie wprowadza dodatkowego parametru gałęzi.
 
@@ -200,7 +228,7 @@ Wielkość $A_{1,\rm rms}$ jest nieważonym po węzłach RMS amplitudy pierwszej
 | $\phi_{\rm rf}$ | Faza laboratoryjnego pola RF | $\mathrm{rad}$ |
 | $f_{\rm rf}$ | Częstotliwość RF w API | $\mathrm{Hz}$ |
 | $\omega_{\rm rf}$ | Częstotliwość kątowa RF, $2\pi f_{\rm rf}$ | $\mathrm{rad\,s^{-1}}$ |
-| $\omega_{\rm ref}$ | Większa z częstości dwóch anchorów PALC | $\mathrm{rad\,s^{-1}}$ |
+| $\omega_{\rm ref}$ | Większa z częstości dwóch początkowych punktów PALC | $\mathrm{rad\,s^{-1}}$ |
 | $\widehat\omega$ | Bezwymiarowa częstość normalizowana | $1$ |
 | $K$ | Najwyższa zachowana harmoniczna | $1$ |
 | $M_t$ | Liczba równomiernych próbek faz projekcji | $1$ |
@@ -261,6 +289,11 @@ Wielkość $A_{1,\rm rms}$ jest nieważonym po węzłach RMS amplitudy pierwszej
 | $\mathbf R_a$ | Rzeczywista translacja pary period-pair komórki źródłowej. | $\mathrm m$ |
 | $C(\mathbf 0)$ | Operator rozszerzenia klas P1 periodycznej komórki Gamma do pełnego uporządkowania węzłów. | $1$ |
 | $r(i)$ | Indeks reprezentanta węzła $i$ w klasie periodycznej. | $1$ |
+| $\mathbf g_j$ | Residuum węzła po przejściu do współrzędnych mapy i podzieleniu przez częstość RF. | $1$ |
+| $\mathbf A_{ji}$ | Pochodna residuum węzła j względem współrzędnych węzła i przy ustalonej pochodnej fazowej. | $1$ |
+| $\mathbf v_i$ | Kierunek zmiany dwóch współrzędnych mapy w węźle i. | $1$ |
+| $\delta_{ji}$ | Delta Kroneckera dla indeksów węzłów. | $1$ |
+| $\delta\mathbf g_j$ | Pierwsza wariacja residuum węzła w zadanym kierunku. | $1$ |
 
 
 (assumptions-and-validity)=
@@ -411,6 +444,8 @@ Wynik gałęzi jest zapisywany w `nonlinear_frc.zarr`. `points.jsonl` zachowuje 
 
 Każdy zaakceptowany punkt ma grupę `stages/stage_NNNN_orbit/fields/m` z magnetyzacją w porządku faza–węzeł–XYZ. Zapis obejmuje pełną siatkę FEM: niemagnetyczne węzły mają magnetyzację zero, a `magnetic_node_count` liczy wyłącznie węzły aktywne. `fundamental_rms` liczy RMS czasowy pierwszej harmonicznej na aktywnych węzłach z równą wagą, niezależnie od spinowo ważonej metryki PALC. Średnie współczynniki harmoniczne również używają rzeczywistej maski magnetycznej i równej wagi aktywnych węzłów.
 
+Przed obliczeniem obserwabli program sprawdza każdą próbkę. Odchylenie kwadratu normy zredukowanej magnetyzacji od jedności na węźle magnetycznym może wynosić najwyżej $2\times10^{-8}$, a na węźle nieaktywnym wszystkie trzy składowe muszą być zerowe. Odstępstwo przerywa publikację punktu bez normalizacji danych. Dla każdej pełnej orbity program zapisuje osobne bloki fazowe i synchronizuje je przed ujawnieniem niezerowego rozmiaru tablicy. Wpis w `points.jsonl` powstaje po zamknięciu etapu Zarr. Istniejący magazyn lub metadane innego przebiegu o tym samym identyfikatorze wyniku blokują nowy zapis.
+
 (round-trip-and-failure-semantics)=
 ## 7. Round-trip, błędy i rozdzielenie intencji od wykonania
 
@@ -441,9 +476,10 @@ W FEM CPU pole magnetyzacji jest nodalne P1; aktywne węzły magnetyczne tworzą
 | Materializacja payloadu CLI | crates/fullmag-application/src/script_stage_materialization.rs + parse_nonlinear_orbit_payload | Walidacja pól Driven-FRC i odrzucenie pól 2A |
 | Planner i żądany/rozwiązany tor | crates/fullmag-plan/src/lib.rs + plan | Fail-closed FEM CPU FP64 P1 bez cichego fallbacku |
 | Residuum Gilberta i AFT | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp + evaluate_harmonic_balance | Pełne LLG, jakobian mapy, dzielenie przez częstość i rzut harmoniczny |
-| Niezależny certyfikat | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp + certify_dense_full_gilbert | Gęsta siatka przesunięta o 0.37 komórki i skala max(omega, gamma0 * max_norm(H_eff)) |
+| Niezależny certyfikat | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp + certify_dense_full_gilbert | Siatka przesunięta o 0,37 komórki i norma trzech członów szybkości w równaniu Gilberta |
 | PALC i śledzenie gałęzi | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.hpp + correct_driven_orbit_palc, continue_driven_orbit_branch | Spin-action weights wyłącznie w metryce łuku, rampowanie napędu i fold brackets |
-| Sferyczny chart i baza Fouriera | backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp + map_to_sphere, make_fourier_basis | Mapa Lamberta i wspólna baza Fourier 2A/2B |
+| Odwrotna mapa Lamberta | backends/fem/cpu/frequency_domain/nonlinear/orbit_chart.hpp + inverse_lambert | Po kontroli normy z tolerancją $10^{-10}$ usuwamy błąd długości wektora. Na przeciwnej półsferze kierunek pochodzi z unormowanego rzutu stycznego. |
+| Baza Fouriera | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp + make_fourier_basis | Harmoniczne w fazie RF oraz ich pochodne |
 | Natywna granica C ABI | backends/fem/src/frequency_domain/driven_orbit_abi.cpp + fullmag_fem_backend_trace_driven_orbit_v1 | Fingerprint 32 B, callback zaakceptowanego punktu i orbitę pełnej siatki |
 | Runner i publikacja gałęzi | crates/fullmag-runner/src/driven_frc.rs + run_driven_frc, publish_point | Punkty, fold manifest, plan/physics fingerprints i Zarr |
 | Obserwable odpowiedzi | crates/fullmag-runner/src/driven_frc.rs + fundamental | RMS po aktywnych węzłach i lag względem laboratoryjnego RF |
@@ -541,14 +577,20 @@ Maksymalne względne residuum pełnego LLG wyniosło $3{,}81\times10^{-14}$.
 | CLI stage materialization | crates/fullmag-application/src/script_stage_materialization.rs + parse_nonlinear_orbit_payload | Materializes the authorized driven_response stage payload and rejects incompatible fields. | CLI | source-visible |
 | Resolved execution planning | crates/fullmag-plan/src/lib.rs + plan | Resolves supported FEM CPU execution and rejects unsupported combinations. | Planner | source-visible |
 | Harmonic-balance residual | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp + evaluate_harmonic_balance | Projects the full Gilbert residual through the spherical chart in the real Fourier basis. | FEM CPU | managed native contract tests passed |
+| Phase-local harmonic Jacobian | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp + phase_local_column | Reuses the DC derivative across Fourier modes and includes the Gilbert rate term. | FEM CPU | derived in §2 |
+| Driven corrector regression | backends/fem/tests/frequency_domain/driven_orbit_contract.cpp + phase_local_jacobian_matches_full_differences | Compares the phase-local and full finite-difference correctors for coupled spins. | FEM CPU | managed native contract |
 | Independent full LLG certificate | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp + certify_dense_full_gilbert | Independently certifies the full vector LLG residual on a shifted phase grid. | FEM CPU | CTest i niezależny audyt publikacji w §10.3 |
-| Pseudo-arclength corrector | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.hpp + correct_driven_orbit_palc | Corrects the branch with the spin-action-weighted arclength metric. | FEM CPU | managed native contract tests passed |
-| Branch startup and continuation | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.hpp + continue_driven_orbit_branch | Ramps RF to construct anchors and follows the oriented branch through folds. | FEM CPU | managed native contract tests passed |
-| Unit-sphere chart | backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp + map_to_sphere | Maps two tangent coordinates to the unit sphere. | FEM CPU | source-visible |
+| Pseudo-arclength corrector | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.hpp + correct_driven_orbit_palc | Checks both anchors and keeps the initial frequency scale fixed along the spin-action-weighted continuation. | FEM CPU | managed native contract tests passed |
+| Początek i kontynuacja gałęzi | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp + continue_driven_orbit_branch | Rozruch RF, zagięcia gałęzi i ponowienie korekcji aż do minimalnego kroku. | FEM CPU | test kontraktowy |
+| Minimalny krok PALC | backends/fem/tests/frequency_domain/driven_orbit_contract.cpp + retry_attempts_the_configured_minimum_step | Sprawdza przyjęcie dopuszczalnego minimum i zakończenie gałęzi po nieudanej próbie z tym minimum. | FEM CPU | test kontraktowy |
+| Inverse Lambert map | backends/fem/cpu/frequency_domain/nonlinear/orbit_chart.hpp + inverse_lambert | Computes tangent coordinates with a stable radius on both hemispheres. | FEM CPU | source-visible |
 | Branch execution and publication | crates/fullmag-runner/src/driven_frc.rs + run_driven_frc | Runs the branch and writes point, manifest, and Zarr publication. | FEM CPU | kwalifikacja CLI i publikacji Zarr w §10.3 |
+| PALC branch history | examples/validation/check_fem_forced_2b_oracle.py + check_branch_history | Verifies all steps, residuals and turning brackets before selecting Floquet points. | FEM CPU | §6 |
+| Phase buffer validation | crates/fullmag-runner/src/driven_frc.rs + publish_point | Checks every active and inactive spin before computing observables. | FEM CPU | §6 |
+| Orbit field storage | crates/fullmag-runner/src/autosave_zarr.rs + write_separate_field_frames | Publishes the array shape only after synchronizing all phase chunks. | FEM CPU | §6 |
 | Native FEM binding | crates/fullmag-runner/src/native_fem/driven_frc.rs + trace_driven_frc | Passes FEM orbit inputs and RF quadratures to the native ABI. | FEM CPU | source-visible |
 | First-harmonic observables | crates/fullmag-runner/src/driven_frc.rs + fundamental | Computes equal-active-node first-harmonic RMS and lab-frame RF phase lag. | FEM CPU | source-visible |
 | Native C ABI entry point | backends/fem/src/frequency_domain/driven_orbit_abi.cpp + fullmag_fem_backend_trace_driven_orbit_v1 | Native ABI entry point for the branch callback and physics fingerprint. | FEM CPU | managed ABI contract passed |
 | Periodic source-cell reduction | backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp + prepare_driven | Reduces revisioned period-pair classes at Gamma and accumulates their spin-action weights. | FEM CPU | managed FEM CPU periodic exchange benchmark verified |
 | Exact macrospin fold contract | backends/fem/tests/frequency_domain/driven_orbit_contract.cpp + branch_crosses_both_exact_frequency_folds | Checks the exact rotating macrospin branch and both frequency folds. | FEM CPU | managed CTest passed |
-| FEM field callback ABI contract | backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp + main | Checks the C ABI using the FEM field callback on a tetrahedral mesh. | FEM CPU | managed CTest passed |
+| Pole FEM i ABI | backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp + main | Wymuszenie obrotowe, wymiana przy obu znakach Q oraz pochodna pola demagnetyzacyjnego w Γ dla zadania Poissona z jednym wolnym stopniem swobody. | FEM CPU | test kontraktowy |
