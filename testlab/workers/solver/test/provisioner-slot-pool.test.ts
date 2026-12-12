@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -11,7 +11,9 @@ import { createPortalServer, dispatchFastRpcToProvisioner } from "@testlab/api";
 import { TestLabStore } from "@testlab/orchestration";
 import { RefcountedNetworkRegistry } from "../../../adapters/fullmag-provisioner/network-attachments.mjs";
 import {
+  MODULE_REPO_ROOT,
   createProvisionerDispatcher,
+  resolveMainRepo,
   runConcurrentProvisionerLoops,
 } from "../../../adapters/fullmag-provisioner/server.mjs";
 import {
@@ -948,6 +950,239 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
       assert.equal(commands.some((c) => c.includes("--force")), false);
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("hydrates actively-attached slots as leased across provisioner restart without hijacking or evicting in-flight runs and resolves MODULE_REPO_ROOT portably", async () => {
+    // Important #3: portable module-relative fallback resolution
+    assert.equal(existsSync(path.join(MODULE_REPO_ROOT, "scripts", "docker_dev.py")), true);
+    const resolvedDefaultRepo = resolveMainRepo(MODULE_REPO_ROOT);
+    assert.equal(existsSync(path.join(resolvedDefaultRepo, "scripts", "docker_dev.py")), true);
+
+    // Important #2: restart hydration with active network attachment -> state: "leased" + attemptToSlot populated
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-restart-leased-"));
+    const root = path.join(dir, "workspace");
+    const mainRepo = path.join(root, "fullmag");
+    const slot1Dir = path.join(root, "worktrees", "valid-slot-1");
+    const slot2Dir = path.join(root, "worktrees", "valid-slot-2");
+    mkdirSync(slot1Dir, { recursive: true });
+    mkdirSync(slot2Dir, { recursive: true });
+
+    const shaInFlight = "a".repeat(40);
+    const shaNextRun = "b".repeat(40);
+    const stateFile = path.join(dir, "network-attachments.json");
+    const resetCalls: string[] = [];
+    const closedSlots: string[] = [];
+    const dockerNetCalls: string[][] = [];
+
+    // Pre-populate persisted network-attachments.json simulating an active attempt before provisioner restart
+    const preRestartRegistry = new RefcountedNetworkRegistry({
+      stateFile,
+      dockerExec: async (args: string[]) => {
+        dockerNetCalls.push(args);
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    await preRestartRegistry.attach(
+      "testlab-runner-solver-1",
+      "fullmag-worktree-valid-slot-1_default",
+      "att-in-flight-1",
+    );
+
+    const store = new TestLabStore({
+      dbPath: path.join(dir, "hub.sqlite"),
+      artifactsDir: path.join(dir, "artifacts"),
+    });
+    const provToken = "prov-restart-tok";
+    const server = createPortalServer({
+      store,
+      provisionerToken: provToken,
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const portalUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const restartedRegistry = new RefcountedNetworkRegistry({
+      stateFile,
+      dockerExec: async (args: string[]) => {
+        dockerNetCalls.push(args);
+        if (args[0] === "network" && args[1] === "inspect") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              {
+                Name: args[2],
+                Containers: {
+                  c1: { Name: "/testlab-runner-solver-1" },
+                },
+              },
+            ]),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    let slot2Head = shaInFlight;
+    const mockExecCommand = async (bin: string, args: string[]) => {
+      if (bin === "git" && args.includes("rev-parse") && args.includes(slot1Dir)) {
+        return { exitCode: 0, stdout: `${shaInFlight}\n`, stderr: "" };
+      }
+      if (bin === "git" && args.includes("rev-parse") && args.includes(slot2Dir)) {
+        return { exitCode: 0, stdout: `${slot2Head}\n`, stderr: "" };
+      }
+      if (args.includes("scripts/worktree_lifecycle.py") && args.includes("close")) {
+        const idx = args.indexOf("--task-id");
+        if (idx >= 0 && args[idx + 1]) closedSlots.push(args[idx + 1]!);
+      }
+      if (bin === "git" && args.includes("worktree") && args.includes("add") && args.includes(slot2Dir)) {
+        slot2Head = args.at(-1) ?? shaNextRun;
+        mkdirSync(slot2Dir, { recursive: true });
+      }
+      if (bin === "docker" && args[0] === "ps") {
+        return {
+          exitCode: 0,
+          stdout: [
+            `fullmag-worktree-valid-slot-1-backend-1\tUp 5 minutes (healthy)\t\tfullmag-worktree-valid-slot-1\tfullmag-worktree-valid-slot-1_default`,
+            `fullmag-worktree-valid-slot-2-backend-1\tUp 5 minutes (healthy)\t\tfullmag-worktree-valid-slot-2\tfullmag-worktree-valid-slot-2_default`,
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      if (bin === "docker" && args[0] === "inspect") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            "fullmag-worktree-valid-slot-1_default": { IPAddress: "172.28.1.2" },
+            "fullmag-worktree-valid-slot-2_default": { IPAddress: "172.28.2.2" },
+          }),
+          stderr: "",
+        };
+      }
+      if (bin === "docker" && args[0] === "exec" && args.includes("test") && args.includes("-e")) {
+        return { exitCode: 1, stdout: "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    const restartedPool = new SlotPoolManager({
+      mainRepo,
+      projectRoot: root,
+      nodeId: "eos",
+      maxSlots: 2,
+      diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 35 }),
+      execCommand: mockExecCommand,
+      checkReadiness: async ({ slotId }: { slotId: string }) => ({
+        cleanGit: true,
+        backendCommitSha: slotId === "valid-slot-1" ? shaInFlight : slot2Head,
+        frontendHttpOk: false,
+      }),
+      resetSession: async ({ slotId }: { slotId: string }) => {
+        resetCalls.push(slotId);
+      },
+    });
+
+    const abortController = new AbortController();
+    let loopsPromise: Promise<void> | null = null;
+
+    try {
+      store.upsertRunnerNode({
+        node_id: "eos",
+        hostname: "eos",
+        display_name: "eos",
+        capabilities: ["fullmag-checkout-provision", "slot-pool-v4"],
+        gpu_available: true,
+      });
+
+      loopsPromise = runConcurrentProvisionerLoops({
+        portalUrl,
+        token: provToken,
+        nodeId: "eos",
+        mainRepo,
+        projectRoot: root,
+        slotPool: restartedPool,
+        networkRegistry: restartedRegistry,
+        execCommand: mockExecCommand,
+        waitMs: 50,
+        pollIdleMs: 15,
+        signal: abortController.signal,
+      });
+
+      // Wait until Hub receives initial slot sync after reconcileOnStartup
+      const syncDeadline = Date.now() + 3000;
+      while (Date.now() < syncDeadline) {
+        const synced = store.listProvisionSlots("eos");
+        if (synced.length === 2) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      assert.equal(restartedPool.getSlot("valid-slot-1")?.state, "leased");
+      assert.equal(restartedPool.getSlot("valid-slot-1")?.leased_attempt_id, "att-in-flight-1");
+      assert.equal(restartedPool.getSlot("valid-slot-2")?.state, "warm_idle");
+      assert.equal(
+        store.listProvisionSlots("eos").find((s) => s.slot_id === "valid-slot-1")?.state,
+        "leased",
+      );
+
+      // Enqueue a new build_up job for shaInFlight (same commit!) -> MUST NOT hijack or reset valid-slot-1; must allocate valid-slot-2!
+      const secondRunJob = store.enqueueProvisionJob({
+        node_id: "eos",
+        lane: "build_up",
+        requested_commit_sha: shaInFlight,
+        payload: {
+          mode: "reuse_or_build",
+          worker_id: "runner-solver-1",
+          ephemeral_attempt_id: "att-concurrent-2",
+          checkout_id: "master",
+          target_commit: shaInFlight,
+          needs_frontend: false,
+        },
+      });
+      const buildDeadline = Date.now() + 3000;
+      while (Date.now() < buildDeadline) {
+        const rec = store.getProvisionJob(secondRunJob.job_id);
+        if (rec?.status === "completed" || rec?.status === "failed") break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const secondCompleted = store.getProvisionJob(secondRunJob.job_id);
+      assert.equal(secondCompleted?.status, "completed");
+      assert.equal(secondCompleted?.result?.slot_id, "valid-slot-2");
+      assert.deepEqual(resetCalls, ["valid-slot-2"], "valid-slot-1 must never be reset while leased");
+      assert.equal(closedSlots.includes("valid-slot-1"), false);
+
+      // Now finish the pre-restart attempt via cleanup job (without explicit slot_id -> resolved via hydrated attemptToSlot!)
+      const finishInFlight = store.enqueueProvisionJob({
+        node_id: "eos",
+        lane: "cleanup",
+        payload: {
+          mode: "cleanup",
+          worker_id: "runner-solver-1",
+          ephemeral_attempt_id: "att-in-flight-1",
+          ephemeral_dir: "/tmp/testlab-ephemeral-att-in-flight-1",
+          backend_container: "fullmag-worktree-valid-slot-1-backend-1",
+          attached_network: "fullmag-worktree-valid-slot-1_default",
+          attached_container: "testlab-runner-solver-1",
+        },
+      });
+      const cleanDeadline = Date.now() + 3000;
+      while (Date.now() < cleanDeadline) {
+        const rec = store.getProvisionJob(finishInFlight.job_id);
+        if (rec?.status === "completed" || rec?.status === "failed") break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(store.getProvisionJob(finishInFlight.job_id)?.status, "completed");
+      assert.equal(restartedPool.getSlot("valid-slot-1")?.state, "warm_idle");
+      assert.equal(restartedPool.getSlot("valid-slot-1")?.leased_attempt_id, null);
+
+      abortController.abort();
+      await loopsPromise;
+    } finally {
+      abortController.abort();
+      await loopsPromise?.catch(() => {});
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

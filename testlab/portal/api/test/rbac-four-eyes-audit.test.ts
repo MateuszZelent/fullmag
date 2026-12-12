@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
-import { evaluateReleaseQualification, TestLabStore } from "@testlab/orchestration";
+import { applyMigrations, evaluateReleaseQualification, TestLabStore } from "@testlab/orchestration";
 import { createPortalServer, loadPortalConfig } from "../dist/index.js";
 
 describe("4-tier RBAC, Four-Eyes criteria approval, soft archive, security_audit_log & HTTP rate limiting", () => {
@@ -581,6 +581,28 @@ describe("4-tier RBAC, Four-Eyes criteria approval, soft archive, security_audit
       assert.equal(mintOp.status, 201);
       const { token_plaintext: adminOpToken } = (await mintOp.json()) as { token_plaintext: string };
 
+      // Operator API token (rbacRole === 'member') cannot create a pr_gate scenario (403)
+      const tokenGateAttempt = await fetch(`${base}/api/scenarios`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminOpToken}`,
+        },
+        body: JSON.stringify({
+          scenario_id: "spoofed-gate-denied",
+          author: dev.user_id,
+          title: "Spoofed Gate Denied",
+          goal: "API tokens cannot escalate catalog_tier",
+          mode: "solver_headless",
+          target: "fullmag-repo-unit",
+          profile: "repo-unit-isolated",
+          catalog_tier: "pr_gate",
+          steps: [{ step_id: "s1", action: "run" }],
+          assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+        }),
+      });
+      assert.equal(tokenGateAttempt.status, 403);
+
       const spoofScenRes = await fetch(`${base}/api/scenarios`, {
         method: "POST",
         headers: {
@@ -595,7 +617,6 @@ describe("4-tier RBAC, Four-Eyes criteria approval, soft archive, security_audit
           mode: "solver_headless",
           target: "fullmag-repo-unit",
           profile: "repo-unit-isolated",
-          catalog_tier: "pr_gate",
           steps: [{ step_id: "s1", action: "run" }],
           assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
         }),
@@ -699,6 +720,360 @@ describe("4-tier RBAC, Four-Eyes criteria approval, soft archive, security_audit
       assert.equal(rbBody.scenario.active_version_id, "gate-no-bypass@v1");
       assert.equal(rbBody.activation.criteria_changed, true);
     } finally {
+      server.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks unauthorized catalog_tier/catalog_managed creation or downgrade via POST /api/scenarios and POST /api/scenarios/:id/versions, strips HTTP catalog_managed, and validates hygiene guards", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-rbac-tier-guard-"));
+    const store = new TestLabStore({
+      dbPath: path.join(dir, "hub.sqlite"),
+      artifactsDir: path.join(dir, "artifacts"),
+    });
+    const server = createPortalServer({
+      store,
+      authMode: "github_oauth",
+      publicOrigin: "https://valid.fullmag.mzelent.pl:8443",
+      trustProxy: true,
+      githubOAuth: {
+        clientId: "cid",
+        clientSecret: "csec",
+        repo: "MateuszZelent/fullmag",
+        allowedUsers: ["lead-admin", "sci-rev", "regular-member"],
+        adminUsers: ["lead-admin"],
+        sessionSecret: "s".repeat(64),
+        sessionTtlSeconds: 3600,
+      },
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    try {
+      const admin = store.upsertGitHubUser({ github_id: 21, github_login: "lead-admin", is_bootstrap_admin: true });
+      const reviewer = store.upsertGitHubUser({ github_id: 22, github_login: "sci-rev" });
+      store.setUserRbacRole(reviewer.user_id, "scientific_reviewer");
+      const member = store.upsertGitHubUser({ github_id: 23, github_login: "regular-member" });
+
+      const hdr = (uid: string, extra: Record<string, string> = {}) => ({
+        "Content-Type": "application/json",
+        "X-Forwarded-Proto": "https",
+        Cookie: `__Host-fmv_session=${store.createUserSession(uid, 3600).rawToken}`,
+        ...extra,
+      });
+
+      store.syncDeclarativeCatalog([
+        {
+          scenario_id: "rel-gate-immutable",
+          title: "Release Gate Immutable",
+          goal: "Must not be downgraded by draft version creation",
+          mode: "solver_headless",
+          target: "fullmag-repo-unit",
+          profile: "repo-unit-isolated",
+          catalog_tier: "release_gate",
+          entrypoint_source: "print('v1')\n",
+          steps: [{ step_id: "s1", action: "run" }],
+          assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+        },
+        {
+          scenario_id: "pr-gate-immutable",
+          title: "PR Gate Immutable",
+          goal: "Must not be downgraded by draft version creation",
+          mode: "solver_headless",
+          target: "fullmag-repo-unit",
+          profile: "repo-unit-isolated",
+          catalog_tier: "pr_gate",
+          entrypoint_source: "print('v1')\n",
+          steps: [{ step_id: "s1", action: "run" }],
+          assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+        },
+      ]);
+
+      // 1. Member and scientific_reviewer cannot create release_gate, pr_gate, or catalog_managed scenarios (403)
+      for (const actor of [member, reviewer]) {
+        const createRel = await fetch(`${base}/api/scenarios`, {
+          method: "POST",
+          headers: hdr(actor.user_id),
+          body: JSON.stringify({
+            scenario_id: `unauth-rel-${actor.github_login}`,
+            title: "Unauthorized Release Gate",
+            goal: "Should fail 403",
+            mode: "solver_headless",
+            target: "fullmag-repo-unit",
+            profile: "repo-unit-isolated",
+            catalog_tier: "release_gate",
+            steps: [{ step_id: "s1", action: "run" }],
+            assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+          }),
+        });
+        assert.equal(createRel.status, 403);
+        assert.equal(store.getScenario(`unauth-rel-${actor.github_login}`), null);
+
+        const createManaged = await fetch(`${base}/api/scenarios`, {
+          method: "POST",
+          headers: hdr(actor.user_id),
+          body: JSON.stringify({
+            scenario_id: `unauth-managed-${actor.github_login}`,
+            title: "Unauthorized Managed Flag",
+            goal: "Should fail 403",
+            mode: "solver_headless",
+            target: "fullmag-repo-unit",
+            profile: "repo-unit-isolated",
+            catalog_managed: true,
+            steps: [{ step_id: "s1", action: "run" }],
+            assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+          }),
+        });
+        assert.equal(createManaged.status, 403);
+        assert.equal(store.getScenario(`unauth-managed-${actor.github_login}`), null);
+      }
+
+      // 2. Member and scientific_reviewer cannot downgrade release_gate / pr_gate or clear catalog_managed via POST /api/scenarios/:id/versions (403)
+      for (const actor of [member, reviewer]) {
+        for (const gateId of ["rel-gate-immutable", "pr-gate-immutable"]) {
+          const downgradeRes = await fetch(`${base}/api/scenarios/${gateId}/versions`, {
+            method: "POST",
+            headers: hdr(actor.user_id),
+            body: JSON.stringify({
+              title: "Attempted Downgrade",
+              goal: "Try to downgrade gate to exploratory",
+              catalog_tier: "exploratory",
+              catalog_managed: false,
+              steps: [{ step_id: "s1", action: "run" }],
+              assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+            }),
+          });
+          assert.equal(downgradeRes.status, 403);
+        }
+      }
+      assert.equal(store.getScenario("rel-gate-immutable")?.catalog_tier, "release_gate");
+      assert.equal(store.getScenario("rel-gate-immutable")?.catalog_managed, true);
+      assert.equal(store.getScenario("pr-gate-immutable")?.catalog_tier, "pr_gate");
+      assert.equal(store.getScenario("pr-gate-immutable")?.catalog_managed, true);
+
+      // 3. Admin CAN create a release_gate scenario, while catalog_managed is unconditionally stripped on HTTP create and version endpoints
+      const adminCreateGate = await fetch(`${base}/api/scenarios`, {
+        method: "POST",
+        headers: hdr(admin.user_id),
+        body: JSON.stringify({
+          scenario_id: "admin-created-gate",
+          title: "Admin Gate",
+          goal: "Admin creates pr_gate; catalog_managed stripped",
+          mode: "solver_headless",
+          target: "fullmag-repo-unit",
+          profile: "repo-unit-isolated",
+          catalog_tier: "pr_gate",
+          catalog_managed: true,
+          steps: [{ step_id: "s1", action: "run" }],
+          assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+        }),
+      });
+      assert.equal(adminCreateGate.status, 201);
+      assert.equal(store.getScenario("admin-created-gate")?.catalog_tier, "pr_gate");
+      assert.equal(store.getScenario("admin-created-gate")?.catalog_managed, false);
+
+      // Admin creating a new version on declarative catalog scenario with catalog_managed: false NEVER overwrites catalog_managed
+      const adminVerManagedStrip = await fetch(`${base}/api/scenarios/rel-gate-immutable/versions`, {
+        method: "POST",
+        headers: hdr(admin.user_id),
+        body: JSON.stringify({
+          title: "Admin v2 on managed gate",
+          goal: "catalog_managed must remain true",
+          target: "fullmag-repo-unit",
+          profile: "repo-unit-isolated",
+          catalog_managed: false,
+          steps: [{ step_id: "s1", action: "run" }],
+          assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+        }),
+      });
+      assert.equal(adminVerManagedStrip.status, 201);
+      assert.equal(store.getScenario("rel-gate-immutable")?.catalog_managed, true);
+      assert.equal(store.getScenario("rel-gate-immutable")?.catalog_tier, "release_gate");
+
+      // Direct store.createScenarioVersion defense-in-depth: rejects invalid catalog_tier, blocks unauthenticated downgrade, and hashes catalog_tier in idempotency key
+      assert.throws(
+        () =>
+          store.createScenarioVersion("admin-created-gate", {
+            title: "Bad tier",
+            goal: "Invalid tier",
+            target: "fullmag-repo-unit",
+            profile: "repo-unit-isolated",
+            // @ts-expect-error testing runtime invalid catalog_tier
+            catalog_tier: "invalid_tier",
+            steps: [{ step_id: "s1", action: "run" }],
+            assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+          }),
+        /Nieprawidłowa wartość catalog_tier/,
+      );
+      assert.throws(
+        () =>
+          store.createScenarioVersion("rel-gate-immutable", {
+            title: "Direct store downgrade blocked",
+            goal: "No admin options",
+            target: "fullmag-repo-unit",
+            profile: "repo-unit-isolated",
+            catalog_tier: "exploratory",
+            catalog_managed: false,
+            steps: [{ step_id: "s1", action: "run" }],
+            assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+          }),
+        /wymaga autoryzacji administratora/,
+      );
+
+      // Admin explicit tier promotion logs scenario.catalog_tier_updated and enforces payloadHash on Idempotency-Key
+      const adminPromote = await fetch(`${base}/api/scenarios/admin-created-gate/versions`, {
+        method: "POST",
+        headers: hdr(admin.user_id, { "Idempotency-Key": "idem-tier-hash-1" }),
+        body: JSON.stringify({
+          title: "Promoted to release_gate",
+          goal: "Admin promotion",
+          target: "fullmag-repo-unit",
+          profile: "repo-unit-isolated",
+          catalog_tier: "release_gate",
+          steps: [{ step_id: "s1", action: "run" }],
+          assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+        }),
+      });
+      assert.equal(adminPromote.status, 201);
+      assert.equal(store.getScenario("admin-created-gate")?.catalog_tier, "release_gate");
+
+      const idemConflict = await fetch(`${base}/api/scenarios/admin-created-gate/versions`, {
+        method: "POST",
+        headers: hdr(admin.user_id, { "Idempotency-Key": "idem-tier-hash-1" }),
+        body: JSON.stringify({
+          title: "Promoted to release_gate",
+          goal: "Admin promotion",
+          target: "fullmag-repo-unit",
+          profile: "repo-unit-isolated",
+          catalog_tier: "pr_gate",
+          steps: [{ step_id: "s1", action: "run" }],
+          assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+        }),
+      });
+      assert.equal(idemConflict.status, 409);
+
+      const auditEntries = store.listSecurityAuditLog({ limit: 50 });
+      assert.ok(auditEntries.some((e) => e.action === "scenario.catalog_tier_mutation_denied"));
+      assert.ok(
+        auditEntries.some(
+          (e) =>
+            e.action === "scenario.catalog_tier_updated" &&
+            e.target_id === "admin-created-gate" &&
+            e.metadata.catalog_tier === "release_gate",
+        ),
+      );
+
+      // Hygiene checks (M1, M2, M3, M4):
+      // M3: non-integer limit on GET /api/runs returns 400
+      const fractionalLimit = await fetch(`${base}/api/runs?limit=2.5`, { headers: hdr(member.user_id) });
+      assert.equal(fractionalLimit.status, 400);
+
+      // M2: applyMigrations throws on unknown throughMigrationId
+      const { DatabaseSync } = await import("node:sqlite");
+      const memDb = new DatabaseSync(":memory:");
+      try {
+        assert.throws(
+          () => applyMigrations(memDb, { throughMigrationId: "999_nonexistent_migration" }),
+          /Unknown throughMigrationId/,
+        );
+      } finally {
+        memDb.close();
+      }
+
+      // M4: long variant/sweep labels preserve -${jobIndex} in campaign script filenames without collision
+      store.createScenarioDraft({
+        scenario_id: "long-label-campaign-study",
+        title: "Long Label Study",
+        goal: "Verify persistCampaignScriptInternal preserves -jobIndex suffix",
+        mode: "solver_headless",
+        target: "fullmag-solver",
+        profile: "fullmag-solver-cpu",
+        source_kind: "fullmag_python",
+        entrypoint_source: "B_EXT = 0.1\nprint(B_EXT)\n",
+        steps: [{ step_id: "s1", action: "run" }],
+        assertions: [
+          { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+          {
+            assertion_id: "a2",
+            step_id: "s1",
+            kind: "numeric.close",
+            actual: { artifact: "observables.json", field: "mx_final" },
+            reference: { field: "mx_final" },
+            expected_value: 0,
+            atol: 1e-3,
+            rtol: 1e-3,
+            unit: "1",
+          },
+        ],
+      });
+      const longPrefix = "very_long_variant_and_sweep_label_stem_".repeat(3); // 117 chars
+      const longCamp = store.createScenarioCampaign({
+        scenario_id: "long-label-campaign-study",
+        title: "Long Label Sweep",
+        include_mumax3_oracle: false,
+        sweep_param_name: "B_EXT",
+        sweep_points: [
+          { label: `${longPrefix}_ptA`, value: 0.1 },
+          { label: `${longPrefix}_ptB`, value: 0.2 },
+        ],
+        variants: [
+          {
+            variant_id: "fdm_cpu_double_long_variant_identifier_prefix",
+            label: "FDM CPU FP64 Long",
+            enabled: true,
+            spec: { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" },
+          },
+        ],
+      });
+      const variantNodes = longCamp.nodes.filter((n) => n.kind === "variant_run");
+      assert.equal(variantNodes.length, 2);
+      assert.match(variantNodes[0]!.spec?.script_path ?? "", /-1\.py$/);
+      assert.match(variantNodes[1]!.spec?.script_path ?? "", /-2\.py$/);
+      assert.notEqual(variantNodes[0]!.spec?.script_path, variantNodes[1]!.spec?.script_path);
+
+      // M1: readOracleCacheSeries returns null (never throws ValidationError or leaks raw pointer JSON) on invalid/missing __disk_ref_v1
+      const refRunId = variantNodes[0]!.lab_run_id!;
+      const refAttemptId = variantNodes[0]!.attempt_id!;
+      const rawDb = new DatabaseSync(path.join(dir, "hub.sqlite"));
+      try {
+        rawDb
+          .prepare(
+            `INSERT INTO oracle_result_cache (
+              oracle_cache_key, script_sha256, oracle_version, gpu_arch,
+              lab_run_id, attempt_id, observables_json, series_json, created_at
+            ) VALUES (?, ?, 'mumax3.10', 'sm_89', ?, ?, '{}', ?, ?)`,
+          )
+          .run(
+            "bad-ptr-traversal",
+            "1".repeat(64),
+            refRunId,
+            refAttemptId,
+            '{"__disk_ref_v1":true,"relative_path":"../escape.json","sha256":"' + "2".repeat(64) + '"}',
+            new Date().toISOString(),
+          );
+        rawDb
+          .prepare(
+            `INSERT INTO oracle_result_cache (
+              oracle_cache_key, script_sha256, oracle_version, gpu_arch,
+              lab_run_id, attempt_id, observables_json, series_json, created_at
+            ) VALUES (?, ?, 'mumax3.10', 'sm_89', ?, ?, '{}', ?, ?)`,
+          )
+          .run(
+            "bad-ptr-malformed",
+            "3".repeat(64),
+            refRunId,
+            refAttemptId,
+            '{"__disk_ref_v1": "broken"}',
+            new Date().toISOString(),
+          );
+      } finally {
+        rawDb.close();
+      }
+      assert.equal(store.readOracleCacheSeries("bad-ptr-traversal"), null);
+      assert.equal(store.readOracleCacheSeries("bad-ptr-malformed"), null);
+    } finally {
+      server.closeAllConnections();
       server.close();
       store.close();
       rmSync(dir, { recursive: true, force: true });

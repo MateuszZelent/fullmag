@@ -191,6 +191,19 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn("PROTECTED_ROOTS", pruner)
         self.assertIn("fem-gpu-host", pruner)
 
+    def test_fullmagvalid_release_gate_runs_before_remote_tag_binding(self) -> None:
+        content = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        publish_section = content.split("publish-release:", 1)[1]
+        checksum_idx = publish_section.index("> SHA256SUMS")
+        gate_idx = publish_section.index("Verify FullMagValid Release Gate")
+        verify_script_idx = publish_section.index("verify_fullmagvalid_release_gate.py")
+        bind_tag_idx = publish_section.index("bind_release_tag.sh")
+        gh_release_idx = publish_section.index("Create GitHub Release")
+        self.assertLess(checksum_idx, gate_idx)
+        self.assertLess(gate_idx, verify_script_idx)
+        self.assertLess(verify_script_idx, bind_tag_idx)
+        self.assertLess(bind_tag_idx, gh_release_idx)
+
     def test_version_tag_computation_format(self) -> None:
         prefix = "0.1.0"
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")

@@ -49,6 +49,7 @@ import {
   evaluateReleaseQualification,
   ForbiddenError,
   getPlannerCapabilityMatrix,
+  isCatalogTier,
   NotFoundError,
   renderVariantPlan,
   resolveStreamArtifactMaxBytes,
@@ -1074,7 +1075,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     return { environment_ids: bodyEnvironmentIds };
   };
 
-  return http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     void (async () => {
       const isHttps = isRequestHttps(req, trustProxy, publicOrigin);
       const replyJson = (
@@ -1997,11 +1998,43 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           }
 
           if (method === "POST" && pathname === "/api/scenarios") {
-            const body = await readJsonBody<ScenarioDraftInput>(req);
+            const rawBody = await readJsonBody<ScenarioDraftInput & { catalog_managed?: unknown }>(req);
+            const { catalog_managed: rawCatalogManaged, ...body } = rawBody;
+            if (body.catalog_tier !== undefined && !isCatalogTier(body.catalog_tier)) {
+              throw new ValidationError(
+                "Nieprawidłowa wartość catalog_tier (dozwolone: exploratory, pr_gate, release_gate).",
+              );
+            }
+            const auditCtx = toSecurityAuditContext(operatorPrincipal, req, trustProxy);
+            const requestsProtectedTier =
+              body.catalog_tier === "pr_gate" || body.catalog_tier === "release_gate";
+            if (
+              authMode === "github_oauth" &&
+              (requestsProtectedTier || rawCatalogManaged === true) &&
+              operatorPrincipal?.rbacRole !== "admin"
+            ) {
+              store.appendSecurityAuditLog({
+                actor_kind: auditCtx.actor_kind ?? "system",
+                actor_id: auditCtx.actor_id ?? "anonymous",
+                action: "scenario.catalog_tier_mutation_denied",
+                target_type: "scenario",
+                target_id: typeof body.scenario_id === "string" ? body.scenario_id : null,
+                ip_address: auditCtx.ip_address ?? null,
+                metadata: {
+                  operation: "create_scenario",
+                  requested_catalog_tier: body.catalog_tier ?? null,
+                  requested_catalog_managed: rawCatalogManaged === true,
+                  rbac_role: operatorPrincipal?.rbacRole ?? null,
+                },
+              });
+              throw new ForbiddenError(
+                "Tworzenie scenariusza w warstwie 'pr_gate' lub 'release_gate' (oraz modyfikacja catalog_managed) wymaga roli 'admin'.",
+              );
+            }
             const boundAuthor = resolveAuthenticatedAuthorId(operatorPrincipal);
-            const effectiveDraft = boundAuthor ? { ...body, author: boundAuthor } : body;
+            const effectiveDraft: ScenarioDraftInput = boundAuthor ? { ...body, author: boundAuthor } : body;
             const idemKey = readHeaderString(req, "idempotency-key");
-            const scenario = store.createScenarioDraft(effectiveDraft, idemKey);
+            const scenario = store.createScenarioDraft(effectiveDraft, idemKey, { audit: auditCtx });
             const card_url = `/?scenario=${encodeURIComponent(scenario.scenario_id)}&version=${encodeURIComponent(scenario.latest_version_id)}`;
             sendJson(res, 201, { scenario, card_url });
             return;
@@ -2156,14 +2189,61 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           const scenarioVersionsMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/versions$/);
           if (method === "POST" && scenarioVersionsMatch) {
-            const body = await readJsonBody<Omit<ScenarioDraftInput, "scenario_id">>(req);
+            const scenarioId = scenarioVersionsMatch[1]!;
+            const rawBody = await readJsonBody<
+              Omit<ScenarioDraftInput, "scenario_id"> & { catalog_managed?: unknown }
+            >(req);
+            const { catalog_managed: rawCatalogManaged, ...body } = rawBody;
+            if (body.catalog_tier !== undefined && !isCatalogTier(body.catalog_tier)) {
+              throw new ValidationError(
+                "Nieprawidłowa wartość catalog_tier (dozwolone: exploratory, pr_gate, release_gate).",
+              );
+            }
+            const existingScenario = store.getScenario(scenarioId);
+            if (!existingScenario) {
+              throw new NotFoundError(`Nie znaleziono scenariusza '${scenarioId}'.`);
+            }
+            const auditCtx = toSecurityAuditContext(operatorPrincipal, req, trustProxy);
+            const tierChanged =
+              body.catalog_tier !== undefined && body.catalog_tier !== existingScenario.catalog_tier;
+            const managedMutationAttempted =
+              rawCatalogManaged !== undefined && rawCatalogManaged !== existingScenario.catalog_managed;
+            if (
+              authMode === "github_oauth" &&
+              (tierChanged || managedMutationAttempted) &&
+              operatorPrincipal?.rbacRole !== "admin"
+            ) {
+              store.appendSecurityAuditLog({
+                actor_kind: auditCtx.actor_kind ?? "system",
+                actor_id: auditCtx.actor_id ?? "anonymous",
+                action: "scenario.catalog_tier_mutation_denied",
+                target_type: "scenario",
+                target_id: scenarioId,
+                ip_address: auditCtx.ip_address ?? null,
+                metadata: {
+                  operation: "create_version",
+                  previous_catalog_tier: existingScenario.catalog_tier,
+                  requested_catalog_tier: body.catalog_tier ?? null,
+                  previous_catalog_managed: existingScenario.catalog_managed,
+                  requested_catalog_managed: rawCatalogManaged ?? null,
+                  rbac_role: operatorPrincipal?.rbacRole ?? null,
+                },
+              });
+              throw new ForbiddenError(
+                "Zmiana warstwy catalog_tier lub flagi catalog_managed istniejącego scenariusza wymaga roli 'admin'.",
+              );
+            }
             const boundAuthor = resolveAuthenticatedAuthorId(operatorPrincipal);
             const effectiveBody = boundAuthor ? { ...body, author: boundAuthor } : body;
             const idemKey = readHeaderString(req, "idempotency-key");
             const { scenario, version, reused } = store.createScenarioVersion(
-              scenarioVersionsMatch[1]!,
+              scenarioId,
               effectiveBody,
               idemKey,
+              {
+                actor_rbac_role: operatorPrincipal?.rbacRole,
+                audit: auditCtx,
+              },
             );
             const card_url = `/?scenario=${encodeURIComponent(scenario.scenario_id)}&version=${encodeURIComponent(version.version_id)}`;
             sendJson(res, reused ? 200 : 201, { scenario, version, reused, card_url });
@@ -2950,7 +3030,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const limitRaw = url.searchParams.get("limit");
             const limitParsed =
               limitRaw !== null && limitRaw.trim() !== "" ? Number(limitRaw) : undefined;
-            if (limitParsed !== undefined && (!Number.isFinite(limitParsed) || limitParsed < 1)) {
+            if (
+              limitParsed !== undefined &&
+              (!Number.isFinite(limitParsed) || !Number.isInteger(limitParsed) || limitParsed < 1)
+            ) {
               throw new ValidationError("Parametr limit musi być dodatnią liczbą całkowitą.");
             }
             const viewRaw = url.searchParams.get("view")?.trim();
@@ -4188,4 +4271,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
       }
     })();
   });
+  // Keep server idle timeout strictly above Undici/reverse-proxy client pool timeouts (4s–60s)
+  // so synchronous SQLite bursts never race pooled keep-alive requests with ECONNRESET.
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  return server;
 }

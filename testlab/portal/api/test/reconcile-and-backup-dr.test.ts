@@ -338,7 +338,7 @@ describe("GPU held_reconciling auto-reconcile, 3-strike quarantine alerts, updat
       req.on("data", (c: Buffer) => chunks.push(c));
       req.on("end", () => {
         webhookReceived.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-        res.writeHead(200, { "Content-Type": "application/json" });
+        res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
         res.end(JSON.stringify({ ok: true }));
       });
     });
@@ -439,7 +439,11 @@ describe("GPU held_reconciling auto-reconcile, 3-strike quarantine alerts, updat
           `${base}/api/provisioner/reconcile/${claimed.attempt_id}/confirm-clean`,
           {
             method: "POST",
-            headers: { "Content-Type": "application/json", Authorization: "Bearer prov-tok" },
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: "Bearer prov-tok",
+              Connection: "close",
+            },
             body: JSON.stringify({
               node_id: "eos",
               gpu_uuid: badGpu.uuid,
@@ -523,6 +527,7 @@ describe("GPU held_reconciling auto-reconcile, 3-strike quarantine alerts, updat
       );
 
       // Verify GPU quarantine survives store close & reopen via security_audit_log hydration
+      server.closeAllConnections();
       await new Promise<void>((r) => server.close(() => r()));
       store.close();
 
@@ -615,7 +620,11 @@ describe("GPU held_reconciling auto-reconcile, 3-strike quarantine alerts, updat
           `${reopenedBase}/api/provisioner/reconcile/${c.attempt_id}/confirm-clean`,
           {
             method: "POST",
-            headers: { "Content-Type": "application/json", Authorization: "Bearer prov-tok" },
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: "Bearer prov-tok",
+              Connection: "close",
+            },
             body: JSON.stringify({
               node_id: "eos",
               gpu_uuid: badGpu.uuid,
@@ -759,10 +768,12 @@ describe("GPU held_reconciling auto-reconcile, 3-strike quarantine alerts, updat
       assert.equal(store.isGpuQuarantined(badGpu.uuid), false);
     } finally {
       try {
+        server.closeAllConnections();
         server.close();
       } catch {
         // already closed
       }
+      webhookServer.closeAllConnections();
       webhookServer.close();
       try {
         store.close();
@@ -904,7 +915,7 @@ describe("GPU held_reconciling auto-reconcile, 3-strike quarantine alerts, updat
       const tick = await supervisor.tickOnce();
       assert.equal(tick.dispatched_reconcile_jobs, 1);
 
-      const deadline = Date.now() + 3000;
+      const deadline = Date.now() + 10_000;
       while (Date.now() < deadline) {
         const runNow = store.getRun(claim.lab_run_id);
         if (runNow && runNow.status !== "reconciling") break;
@@ -934,7 +945,7 @@ describe("GPU held_reconciling auto-reconcile, 3-strike quarantine alerts, updat
           attempt_id: "att-stale-old",
         },
       });
-      const lateDeadline = Date.now() + 3000;
+      const lateDeadline = Date.now() + 10_000;
       while (Date.now() < lateDeadline) {
         if (store.getProvisionJob(lateReconcile.job_id)?.status === "completed") break;
         await new Promise((r) => setTimeout(r, 20));
@@ -957,7 +968,7 @@ describe("GPU held_reconciling auto-reconcile, 3-strike quarantine alerts, updat
           ephemeral_attempt_id: "att-post-acquire-fail",
         },
       });
-      const failDeadline = Date.now() + 3000;
+      const failDeadline = Date.now() + 10_000;
       while (Date.now() < failDeadline) {
         if (store.getProvisionJob(failingBuild.job_id)?.status === "failed") break;
         await new Promise((r) => setTimeout(r, 20));

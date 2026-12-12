@@ -301,12 +301,23 @@ export class SlotPoolManager {
 
   /**
    * Reconciles pre-existing on-disk `worktrees/valid-slot-1..K` directories on provisioner startup:
-   * hydrates clean slots with a live matching backend container into `warm_idle`, and evicts
-   * half-built/orphaned slot directories via `worktree_lifecycle.py close --remove-worktree --allow-unmerged`.
+   * hydrates clean slots with a live matching backend container into `leased` (when active attempt
+   * network attachments exist) or `warm_idle` (when idle), and evicts half-built/orphaned slot
+   * directories via `worktree_lifecycle.py close --remove-worktree --allow-unmerged`.
    *
+   * @param {{
+   *   getActiveAttempts?: (slot: { slotId: string; composeProject: string; worktreePath: string }) => Promise<string[]> | string[];
+   * } | ((slot: { slotId: string; composeProject: string; worktreePath: string }) => Promise<string[]> | string[])} [options]
    * @returns {Promise<import("@testlab/contracts").ProvisionSlotRecord[]>}
    */
-  async reconcileOnStartup() {
+  async reconcileOnStartup(options = {}) {
+    const getActiveAttempts =
+      typeof options === "function"
+        ? options
+        : typeof options?.getActiveAttempts === "function"
+          ? options.getActiveAttempts
+          : null;
+
     return this.#withAllocationLock(async () => {
       for (const slot of this.#slots) {
         if (slot.state !== "empty" || !existsSync(slot.worktreePath)) {
@@ -328,16 +339,41 @@ export class SlotPoolManager {
             typeof probe.backendCommitSha === "string" &&
             probe.backendCommitSha.trim().toLowerCase() === headSha
           ) {
+            const rawActive = getActiveAttempts
+              ? await getActiveAttempts({
+                  slotId: slot.slotId,
+                  composeProject: slot.composeProject,
+                  worktreePath: slot.worktreePath,
+                })
+              : [];
+            const activeAttempts = Array.isArray(rawActive)
+              ? rawActive
+                  .filter((id) => typeof id === "string" && id.trim().length > 0)
+                  .map((id) => id.trim())
+              : [];
+
             this.#touchSlot(slot);
-            slot.idleSinceMs = this.now();
-            await this.#transitionSlot(slot, {
-              state: "warm_idle",
-              currentCommitSha: headSha,
-              frontendReady: Boolean(probe.frontendHttpOk),
-              leasedAttemptId: null,
-              leasedRecorderSessionId: null,
-              blockReason: null,
-            });
+            if (activeAttempts.length > 0) {
+              slot.idleSinceMs = null;
+              await this.#transitionSlot(slot, {
+                state: "leased",
+                currentCommitSha: headSha,
+                frontendReady: Boolean(probe.frontendHttpOk),
+                leasedAttemptId: activeAttempts[0],
+                leasedRecorderSessionId: null,
+                blockReason: null,
+              });
+            } else {
+              slot.idleSinceMs = this.now();
+              await this.#transitionSlot(slot, {
+                state: "warm_idle",
+                currentCommitSha: headSha,
+                frontendReady: Boolean(probe.frontendHttpOk),
+                leasedAttemptId: null,
+                leasedRecorderSessionId: null,
+                blockReason: null,
+              });
+            }
             continue;
           }
         }

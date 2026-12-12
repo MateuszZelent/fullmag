@@ -1,4 +1,13 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -549,6 +558,8 @@ export class WorkerRunnerLoop {
         });
       };
 
+      const LEGACY_BASE64_FALLBACK_MAX_BYTES = 96 * 1024 * 1024;
+
       const uploadFile = async (
         relativePath: string,
         sourcePath: string,
@@ -567,7 +578,23 @@ export class WorkerRunnerLoop {
             role: producer,
           });
         } catch (err) {
-          if (err && typeof err === "object" && "status" in err && (err as { status: number }).status === 404) {
+          const status =
+            err && typeof err === "object" && "status" in err
+              ? (err as { status?: unknown }).status
+              : undefined;
+          const bodyObj =
+            err && typeof err === "object" && "body" in err
+              ? (err as { body?: unknown }).body
+              : undefined;
+          const errCode =
+            bodyObj && typeof bodyObj === "object" && "code" in bodyObj
+              ? (bodyObj as { code?: unknown }).code
+              : undefined;
+          if (
+            status === 404 &&
+            errCode === "ENDPOINT_NOT_FOUND" &&
+            statSync(sourcePath).size <= LEGACY_BASE64_FALLBACK_MAX_BYTES
+          ) {
             const buf = readFileSync(sourcePath);
             return await uploadArtifact(relativePath, buf, contentType, producer);
           }

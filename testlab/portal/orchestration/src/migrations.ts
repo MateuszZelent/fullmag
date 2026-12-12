@@ -1283,6 +1283,14 @@ export function applyMigrations(
   db: DatabaseSync,
   options?: { readonly throughMigrationId?: string },
 ): void {
+  if (
+    options?.throughMigrationId !== undefined &&
+    !MIGRATIONS.some((m) => m.id === options.throughMigrationId)
+  ) {
+    throw new Error(
+      `Unknown throughMigrationId '${options.throughMigrationId}'. Available migrations: ${MIGRATIONS.map((m) => m.id).join(", ")}`,
+    );
+  }
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA busy_timeout = 5000;");

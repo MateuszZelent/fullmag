@@ -392,14 +392,13 @@ jobs:
           path: release-artifacts
           merge-multiple: true
 
-      - name: Verify archives and bind release tag to the build commit
+      - name: Compute release archive SHA256SUMS
         env:
           RELEASE_TAG: ${{ needs.prepare-release.outputs.tag_name }}
         run: |
           set -euo pipefail
           cd release-artifacts
           sha256sum "fullmag-${RELEASE_TAG}-linux-x86_64.tar.gz" "fullmag-${RELEASE_TAG}-windows-x86_64.zip" > SHA256SUMS
-          bash "$GITHUB_WORKSPACE/scripts/ci/bind_release_tag.sh" "$RELEASE_TAG" "$GITHUB_SHA"
 
       - name: Verify FullMagValid Release Gate
         id: fullmagvalid_gate
@@ -426,6 +425,13 @@ jobs:
             (cd release-artifacts && sha256sum "release-qualification-dossier.zip" >> SHA256SUMS)
             echo "dossier_path=${DOSSIER_OUT}" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Bind release tag to the build commit
+        env:
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          bash "$GITHUB_WORKSPACE/scripts/ci/bind_release_tag.sh" "$RELEASE_TAG" "$GITHUB_SHA"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3

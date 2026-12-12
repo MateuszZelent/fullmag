@@ -342,6 +342,26 @@ export class RefcountedNetworkRegistry {
     return record ? Array.from(record.activeAttemptIds) : [];
   }
 
+  /**
+   * Returns deduplicated active attempt IDs across all runner containers attached to `networkName`.
+   *
+   * @param {string} networkName
+   * @returns {string[]}
+   */
+  getActiveAttemptsForNetwork(networkName) {
+    const network = typeof networkName === "string" ? networkName.trim() : "";
+    if (!network) return [];
+    const seen = new Set();
+    for (const record of this.#attachments.values()) {
+      if (record.networkName === network) {
+        for (const attemptId of record.activeAttemptIds) {
+          seen.add(attemptId);
+        }
+      }
+    }
+    return Array.from(seen);
+  }
+
   #validateArgs(runnerContainer, networkName, attemptId) {
     const container = typeof runnerContainer === "string" ? runnerContainer.trim() : "";
     const network = typeof networkName === "string" ? networkName.trim() : "";

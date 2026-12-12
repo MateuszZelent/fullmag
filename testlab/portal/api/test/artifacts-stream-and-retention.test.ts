@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -10,7 +10,7 @@ import { Readable } from "node:stream";
 import { describe, it } from "node:test";
 
 import { RetentionGcLoop, TestLabStore } from "@testlab/orchestration";
-import { WorkerProtocolClient } from "@testlab/worker-common";
+import { WorkerProtocolClient, WorkerProtocolError, WorkerRunnerLoop } from "@testlab/worker-common";
 import { createPortalServer } from "../dist/index.js";
 
 function listAllFilesRecursive(rootDir: string): string[] {
@@ -407,6 +407,7 @@ describe("Streaming binary artifacts-stream (<4 MiB buffer), package_sha256 immu
         (async function* () {
           for (let i = 0; i < total256kChunks; i += 1) {
             if ((i & 31) === 0) {
+              await new Promise((r) => setImmediate(r));
               const delta = process.memoryUsage().arrayBuffers - baselineArrayBuffers;
               if (delta > peakArrayBuffersDelta) {
                 peakArrayBuffersDelta = delta;
@@ -666,6 +667,226 @@ describe("Streaming binary artifacts-stream (<4 MiB buffer), package_sha256 immu
       assert.equal(secondReport.protected_attempts, 4);
     } finally {
       store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("destroys uploadArtifactStream ReadStream on early HTTP rejection/abort and restricts uploadFile 404 Base64 fallback strictly to ENDPOINT_NOT_FOUND <= 96 MiB", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-stream-fallback-guard-"));
+    const smallPath = path.join(dir, "small.json");
+    writeFileSync(smallPath, '{"ok":true}\n', "utf8");
+    const overLimitPath = path.join(dir, "oversized.bin");
+    writeFileSync(overLimitPath, "");
+    truncateSync(overLimitPath, 96 * 1024 * 1024 + 1024);
+
+    let streamRouteCode: "NOT_FOUND" | "ENDPOINT_NOT_FOUND" | "ABORT" = "NOT_FOUND";
+    let base64UploadCalls = 0;
+
+    const mockServer = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "POST" && reqUrl.pathname === "/api/workers/claim") {
+        const body = JSON.stringify({
+          assignment: {
+            attempt_id: "att-404-guard",
+            lab_run_id: "run-404-guard",
+            attempt_number: 1,
+            scenario_id: "scen-404",
+            version_id: "scen-404@v1",
+            mode: "solver_headless",
+            ui_scope: null,
+            environment_id: "env-solver-cpu",
+            environment: {
+              environment_id: "env-solver-cpu",
+              name: "CPU",
+              kind: "solver",
+              supported_modes: ["solver_headless"],
+              capabilities: ["cpu"],
+              target_key: "solver-runtime-cpu",
+              default_profile: "solver-cpu-default",
+              target_url: null,
+              hardware_profile: { cpu_cores: 4, ram_gib: 8, gpu_available: false, gpu_label: null },
+              status: "online",
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            },
+            requested_profile: "solver-cpu-default",
+            timeout_s: 30,
+            manifest: {
+              schema_version: "testlab/v1",
+              scenario_id: "scen-404",
+              title: "404 Fallback Guard",
+              mode: "solver_headless",
+              entrypoint: "scenario.py",
+              target: "solver-runtime-cpu",
+              profile: "solver-cpu-default",
+              timeout_s: 30,
+              inputs: {},
+              steps: [{ step_id: "s1", action: "run" }],
+              assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+            },
+            package_sha256: "f".repeat(64),
+            package_files: { "scenario.py": "print('ok')\n" },
+            lease_token: "lease-tok",
+            lease_generation: 1,
+            lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+          },
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(body);
+        return;
+      }
+
+      if (req.method === "GET" && reqUrl.pathname.startsWith("/api/workers/packages/")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            package: {
+              package_sha256: "f".repeat(64),
+              files: { "scenario.py": "print('ok')\n" },
+            },
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "PUT" && reqUrl.pathname.endsWith("/artifacts-stream")) {
+        if (streamRouteCode === "ABORT") {
+          req.socket.destroy();
+          return;
+        }
+        const payload = JSON.stringify({
+          error: streamRouteCode === "ENDPOINT_NOT_FOUND" ? "Unknown endpoint" : "Attempt not found",
+          code: streamRouteCode,
+        });
+        // Drain request stream cleanly before replying 404 so client fetch receives the structured 404 JSON body
+        req.on("data", () => {});
+        req.on("end", () => {
+          res.writeHead(404, {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(payload),
+          });
+          res.end(payload);
+        });
+        return;
+      }
+
+      if (req.method === "POST" && reqUrl.pathname.endsWith("/artifacts")) {
+        base64UploadCalls += 1;
+        let raw = "";
+        req.on("data", (c) => {
+          raw += c.toString("utf8");
+        });
+        req.on("end", () => {
+          const parsed = JSON.parse(raw) as { relative_path: string };
+          res.writeHead(201, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              artifact: {
+                artifact_id: "art-fallback-1",
+                attempt_id: "att-404-guard",
+                relative_path: parsed.relative_path,
+                content_type: "application/json",
+                size_bytes: 12,
+                sha256: "0".repeat(64),
+                producer: "worker",
+                created_at: new Date().toISOString(),
+              },
+            }),
+          );
+        });
+        return;
+      }
+
+      if (req.method === "POST" && reqUrl.pathname.endsWith("/complete")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ run: { lab_run_id: "run-404-guard", status: "completed" } }));
+        return;
+      }
+
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ events: [], logs: [], attempt: {} }));
+    });
+
+    await new Promise<void>((r) => mockServer.listen(0, "127.0.0.1", r));
+    const mockBase = `http://127.0.0.1:${(mockServer.address() as AddressInfo).port}`;
+
+    try {
+      const client = new WorkerProtocolClient({ baseUrl: mockBase, workerToken: "w-tok" });
+
+      // 1. Early socket abort during uploadArtifactStream rejects cleanly and destroys ReadStream FD
+      const openFdsBefore = existsSync("/proc/self/fd") ? readdirSync("/proc/self/fd").length : null;
+      streamRouteCode = "ABORT";
+      for (let i = 0; i < 8; i += 1) {
+        await assert.rejects(() =>
+          client.uploadArtifactStream({
+            attemptId: "att-404-guard",
+            workerId: "w-1",
+            leaseToken: "lease-tok",
+            leaseGeneration: 1,
+            relativePath: "small.json",
+            filePath: smallPath,
+          }),
+        );
+      }
+      await new Promise((r) => setTimeout(r, 40));
+      if (openFdsBefore !== null) {
+        const openFdsAfter = readdirSync("/proc/self/fd").length;
+        assert.ok(
+          openFdsAfter <= openFdsBefore + 2,
+          `Expected zero ReadStream FD leak across 8 aborted streams (before=${openFdsBefore}, after=${openFdsAfter})`,
+        );
+      }
+
+      // 2. Inside WorkerRunnerLoop, verify all three 404 cases on ctx.uploadFile(...)
+      let observedNotFoundErr: unknown = null;
+      let observedOversizedErr: unknown = null;
+      let fallbackArtifactId: string | null = null;
+
+      const loop = new WorkerRunnerLoop({
+        client,
+        workerId: "w-1",
+        workerType: "runner-solver",
+        supportedModes: ["solver_headless"],
+        capabilities: ["cpu"],
+        logger: () => {},
+        executor: async (ctx) => {
+          // Case A: 404 NOT_FOUND (missing attempt_id) -> MUST NOT fall back to Base64 uploadArtifact
+          streamRouteCode = "NOT_FOUND";
+          try {
+            await ctx.uploadFile("small.json", smallPath);
+          } catch (err) {
+            observedNotFoundErr = err;
+          }
+          assert.equal(base64UploadCalls, 0);
+
+          // Case B: 404 ENDPOINT_NOT_FOUND on > 96 MiB file -> MUST NOT readFileSync / Base64 fallback
+          streamRouteCode = "ENDPOINT_NOT_FOUND";
+          try {
+            await ctx.uploadFile("oversized.bin", overLimitPath);
+          } catch (err) {
+            observedOversizedErr = err;
+          }
+          assert.equal(base64UploadCalls, 0);
+
+          // Case C: 404 ENDPOINT_NOT_FOUND on <= 96 MiB file -> legacy Base64 fallback succeeds
+          const art = await ctx.uploadFile("small.json", smallPath);
+          fallbackArtifactId = art.artifact_id;
+
+          return { status: "completed", verdict: "passed", solverCompleted: true, solverExitCode: 0 };
+        },
+      });
+
+      const claimed = await loop.runOnce();
+      assert.equal(claimed, true);
+      assert.ok(observedNotFoundErr instanceof WorkerProtocolError);
+      assert.equal((observedNotFoundErr as WorkerProtocolError).status, 404);
+      assert.ok(observedOversizedErr instanceof WorkerProtocolError);
+      assert.equal((observedOversizedErr as WorkerProtocolError).status, 404);
+      assert.equal(base64UploadCalls, 1);
+      assert.equal(fallbackArtifactId, "art-fallback-1");
+    } finally {
+      mockServer.closeAllConnections();
+      await new Promise<void>((r) => mockServer.close(() => r()));
       rmSync(dir, { recursive: true, force: true });
     }
   });

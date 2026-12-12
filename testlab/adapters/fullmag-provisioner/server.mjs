@@ -65,6 +65,8 @@ const POLL_MS = Math.max(
   Number(process.env.FULLMAG_PROVISIONER_POLL_MS || process.env.TESTLAB_PROVISIONER_POLL_MS || "1000"),
 );
 
+export const MODULE_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+
 let mainRepo;
 
 function resolveRunnerContainerForWorker(workerId, { runnerSolverContainer = RUNNER_SOLVER_CONTAINER, runnerUiContainer = RUNNER_UI_CONTAINER } = {}) {
@@ -74,7 +76,7 @@ function resolveRunnerContainerForWorker(workerId, { runnerSolverContainer = RUN
   return runnerUiContainer;
 }
 
-function resolveMainRepo(candidate) {
+export function resolveMainRepo(candidate) {
   const abs = path.resolve(candidate);
   if (existsSync(path.join(abs, "scripts", "docker_dev.py"))) return abs;
   try {
@@ -1077,9 +1079,12 @@ async function executeCleanupJob(job, ctx) {
         ctx.networkRegistry.getActiveAttempts(ctx.runnerSolverContainer, slotNetwork).length +
         ctx.networkRegistry.getActiveAttempts(ctx.runnerUiContainer, slotNetwork).length;
       const currentSlot = ctx.slotPool.getSlot(slotId);
-      const leasedMatches =
-        currentSlot?.state === "leased" &&
-        (!currentSlot.leased_attempt_id || !attemptKey || currentSlot.leased_attempt_id === attemptKey);
+      const currentLeaseStillActive =
+        currentSlot?.leased_attempt_id &&
+        attemptKey &&
+        currentSlot.leased_attempt_id !== attemptKey &&
+        ctx.attemptToSlot.get(currentSlot.leased_attempt_id) === slotId;
+      const leasedMatches = currentSlot?.state === "leased" && !currentLeaseStillActive;
 
       if (remainingRefs === 0 && leasedMatches) {
         try {
@@ -1994,7 +1999,9 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   const token = String(config.token || TOKEN).trim();
   const nodeId = String(config.nodeId || NODE_ID).trim();
   const claimedBy = String(config.claimedBy || `prov-${nodeId}`).trim();
-  const repoDir = resolveMainRepo(config.mainRepo || mainRepo || process.env.FULLMAG_MAIN_REPO || "/home/kkingstoun/git/fullmag");
+  const repoDir = resolveMainRepo(
+    config.mainRepo || mainRepo || process.env.FULLMAG_MAIN_REPO || MODULE_REPO_ROOT,
+  );
   const projectRoot = config.projectRoot ? path.resolve(config.projectRoot) : path.resolve(repoDir, "..");
   const fetchImpl = typeof config.fetchImpl === "function" ? config.fetchImpl : globalThis.fetch;
   const execCmd = typeof config.execCommand === "function" ? config.execCommand : defaultExecCommand;
@@ -2033,6 +2040,10 @@ export async function runConcurrentProvisionerLoops(config = {}) {
     await syncSlotsToHub([slotRecord]);
   };
 
+  const runnerUiContainer = config.runnerUiContainer || RUNNER_UI_CONTAINER;
+  const runnerSolverContainer = config.runnerSolverContainer || RUNNER_SOLVER_CONTAINER;
+  const attemptToSlot = new Map();
+
   const networkRegistry =
     config.networkRegistry ??
     new RefcountedNetworkRegistry({
@@ -2040,7 +2051,36 @@ export async function runConcurrentProvisionerLoops(config = {}) {
     });
 
   await networkRegistry.reconcileOnStartup();
-  await slotPool.reconcileOnStartup();
+  await slotPool.reconcileOnStartup({
+    getActiveAttempts: ({ slotId, composeProject }) => {
+      const slotNetwork = `${composeProject}_default`;
+      const containerList = Array.from(
+        new Set(
+          [runnerSolverContainer, runnerUiContainer, RUNNER_SOLVER_CONTAINER, RUNNER_UI_CONTAINER].filter(
+            (name) => typeof name === "string" && name.trim().length > 0,
+          ),
+        ),
+      );
+      const fromContainers = containerList.flatMap((container) =>
+        networkRegistry.getActiveAttempts(container, slotNetwork),
+      );
+      const fromNetwork =
+        typeof networkRegistry.getActiveAttemptsForNetwork === "function"
+          ? networkRegistry.getActiveAttemptsForNetwork(slotNetwork)
+          : [];
+      const activeIds = Array.from(
+        new Set(
+          [...fromContainers, ...fromNetwork]
+            .filter((id) => typeof id === "string" && id.trim().length > 0)
+            .map((id) => id.trim()),
+        ),
+      );
+      for (const attemptId of activeIds) {
+        attemptToSlot.set(attemptId, slotId);
+      }
+      return activeIds;
+    },
+  });
   await syncSlotsToHub(slotPool.listSlots());
 
   const fastRpcConcurrency = Number(config.fastRpcConcurrency ?? 4);
@@ -2063,10 +2103,10 @@ export async function runConcurrentProvisionerLoops(config = {}) {
     withGitLock,
     slotPool,
     networkRegistry,
-    attemptToSlot: new Map(),
+    attemptToSlot,
     jobHeartbeatMs,
-    runnerUiContainer: config.runnerUiContainer || RUNNER_UI_CONTAINER,
-    runnerSolverContainer: config.runnerSolverContainer || RUNNER_SOLVER_CONTAINER,
+    runnerUiContainer,
+    runnerSolverContainer,
     onBuildSettled: typeof config.onBuildSettled === "function" ? config.onBuildSettled : null,
   };
 
@@ -2271,7 +2311,7 @@ async function publishLocalRemoteSnapshot(portalRequest, repoDir = mainRepo) {
 }
 
 export async function runProvisioner() {
-  mainRepo = resolveMainRepo(process.env.FULLMAG_MAIN_REPO || "/home/kkingstoun/git/fullmag");
+  mainRepo = resolveMainRepo(process.env.FULLMAG_MAIN_REPO || MODULE_REPO_ROOT);
   const portalRequest = createPortalClient({ portalUrl: PORTAL_URL, token: TOKEN });
   let gpuInfo = detectHostGpus();
   const rawMaxSlots = Number(process.env.FULLMAG_PROVISIONER_MAX_SLOTS);

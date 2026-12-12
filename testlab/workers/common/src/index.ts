@@ -298,7 +298,10 @@ export class WorkerProtocolClient {
       rs.on("data", (chunk: Buffer | string) => {
         hasher.update(chunk);
       });
-      rs.on("error", reject);
+      rs.on("error", (err) => {
+        rs.destroy();
+        reject(err);
+      });
       rs.on("end", () => {
         resolve(hasher.digest("hex"));
       });
@@ -323,17 +326,22 @@ export class WorkerProtocolClient {
 
     const query = `?path=${encodeURIComponent(input.relativePath)}&role=${encodeURIComponent(role)}`;
     const bodyStream = createReadStream(input.filePath, { highWaterMark: STREAM_HIGH_WATER_MARK });
-    const response = await fetch(
-      `${this.baseUrl}/api/workers/attempts/${encodeURIComponent(input.attemptId)}/artifacts-stream${query}`,
-      {
-        method: "PUT",
-        duplex: "half",
-        headers,
-        body: bodyStream as unknown as NonNullable<RequestInit["body"]>,
-      },
-    );
-
-    const text = await response.text();
+    let response: Response;
+    let text: string;
+    try {
+      response = await fetch(
+        `${this.baseUrl}/api/workers/attempts/${encodeURIComponent(input.attemptId)}/artifacts-stream${query}`,
+        {
+          method: "PUT",
+          duplex: "half",
+          headers,
+          body: bodyStream as unknown as NonNullable<RequestInit["body"]>,
+        },
+      );
+      text = await response.text();
+    } finally {
+      bodyStream.destroy();
+    }
     const parsed = text ? (JSON.parse(text) as unknown) : null;
     if (!response.ok) {
       const msg =

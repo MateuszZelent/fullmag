@@ -426,7 +426,7 @@ const VALID_CATALOG_TIERS: ReadonlySet<CatalogTier> = new Set<CatalogTier>([
   "release_gate",
 ]);
 
-function isCatalogTier(value: unknown): value is CatalogTier {
+export function isCatalogTier(value: unknown): value is CatalogTier {
   return typeof value === "string" && VALID_CATALOG_TIERS.has(value as CatalogTier);
 }
 
@@ -1690,17 +1690,39 @@ export class TestLabStore {
     nodeId: string,
     preferredRelPath: string,
     content: string,
+    jobIndex?: number,
   ): { readonly scriptPath: string; readonly scriptSha: string } {
     const cleanCampaignId = typeof campaignId === "string" ? campaignId.trim() : "";
     if (!SAFE_CAMPAIGN_ID_RE.test(cleanCampaignId)) {
       throw new ValidationError(`Nieprawidłowy identyfikator kampanii '${campaignId}'.`);
     }
-    const safeNodeStem =
-      (typeof nodeId === "string" ? nodeId.trim() : "")
-        .replace(/[^a-zA-Z0-9_-]/g, "_")
-        .slice(0, 96) || "";
-    if (!safeNodeStem) {
+    const rawSanitized = (typeof nodeId === "string" ? nodeId.trim() : "").replace(
+      /[^a-zA-Z0-9_-]/g,
+      "_",
+    );
+    if (!rawSanitized) {
       throw new ValidationError(`Nieprawidłowy identyfikator węzła kampanii '${nodeId}'.`);
+    }
+    const explicitSuffix =
+      typeof jobIndex === "number" && Number.isInteger(jobIndex) && jobIndex >= 0
+        ? `-${jobIndex}`
+        : null;
+    let safeNodeStem: string;
+    if (explicitSuffix) {
+      const baseStem = rawSanitized.endsWith(explicitSuffix)
+        ? rawSanitized.slice(0, -explicitSuffix.length)
+        : rawSanitized;
+      const maxStemLen = Math.max(1, 96 - explicitSuffix.length);
+      safeNodeStem = `${(baseStem || "node").slice(0, maxStemLen)}${explicitSuffix}`;
+    } else {
+      const trailingIdxMatch = rawSanitized.match(/^(.+?)(-\d+)$/);
+      if (trailingIdxMatch && rawSanitized.length > 96) {
+        const [, stemPart, suffixPart] = trailingIdxMatch;
+        const maxStemLen = Math.max(1, 96 - suffixPart!.length);
+        safeNodeStem = `${stemPart!.slice(0, maxStemLen)}${suffixPart!}`;
+      } else {
+        safeNodeStem = rawSanitized.slice(0, 96);
+      }
     }
     const ext =
       typeof preferredRelPath === "string" && preferredRelPath.trim().toLowerCase().endsWith(".mx3")
@@ -2324,6 +2346,7 @@ export class TestLabStore {
   createScenarioDraft(
     rawInput: ScenarioDraftInput,
     idempotencyKey?: string | null,
+    options?: { readonly audit?: SecurityAuditContext },
   ): ScenarioDetailRecord {
     const input = this.prepareDraftWithInlineReferences(rawInput, "operator");
     const validation = validateScenarioDraftInput(input);
@@ -2510,6 +2533,22 @@ export class TestLabStore {
           now,
         );
 
+      if (options?.audit && (catalogTier === "pr_gate" || catalogTier === "release_gate")) {
+        this.appendSecurityAuditLog({
+          actor_kind: options.audit.actor_kind ?? "system",
+          actor_id: options.audit.actor_id ?? author,
+          action: "scenario.catalog_tier_updated",
+          target_type: "scenario",
+          target_id: manifest.scenario_id,
+          ip_address: options.audit.ip_address ?? null,
+          metadata: {
+            previous_catalog_tier: null,
+            catalog_tier: catalogTier,
+            version_id: versionId,
+          },
+        });
+      }
+
       return manifest.scenario_id;
     });
 
@@ -2524,16 +2563,56 @@ export class TestLabStore {
     scenarioId: string,
     rawInput: Omit<ScenarioDraftInput, "scenario_id"> & { scenario_id?: string },
     idempotencyKey?: string | null,
+    options?: {
+      readonly actor_rbac_role?: RbacRole;
+      readonly audit?: SecurityAuditContext;
+      readonly internalCatalogSync?: boolean;
+    },
   ): CreateScenarioVersionResult {
     const existingScenario = this.getScenario(scenarioId);
     if (!existingScenario) {
       throw new NotFoundError(`Nie znaleziono scenariusza '${scenarioId}'.`);
     }
 
+    if (rawInput.catalog_tier !== undefined && !isCatalogTier(rawInput.catalog_tier)) {
+      throw new ValidationError(
+        "Nieprawidłowa wartość catalog_tier (dozwolone: exploratory, pr_gate, release_gate).",
+      );
+    }
+
     const input = this.prepareDraftWithInlineReferences(
       { ...rawInput, scenario_id: scenarioId },
       existingScenario.author,
     );
+
+    if (input.catalog_tier !== undefined && !isCatalogTier(input.catalog_tier)) {
+      throw new ValidationError(
+        "Nieprawidłowa wartość catalog_tier (dozwolone: exploratory, pr_gate, release_gate).",
+      );
+    }
+
+    const requestedCatalogTier: CatalogTier | undefined = input.catalog_tier;
+    const tierChanged =
+      requestedCatalogTier !== undefined && requestedCatalogTier !== existingScenario.catalog_tier;
+    if (tierChanged && options?.internalCatalogSync !== true && options?.actor_rbac_role !== "admin") {
+      this.appendSecurityAuditLog({
+        actor_kind: options?.audit?.actor_kind ?? "system",
+        actor_id: options?.audit?.actor_id ?? "system",
+        action: "scenario.catalog_tier_mutation_denied",
+        target_type: "scenario",
+        target_id: scenarioId,
+        ip_address: options?.audit?.ip_address ?? null,
+        metadata: {
+          operation: "create_version",
+          previous_catalog_tier: existingScenario.catalog_tier,
+          requested_catalog_tier: requestedCatalogTier,
+          actor_rbac_role: options?.actor_rbac_role ?? null,
+        },
+      });
+      throw new ForbiddenError(
+        `Zmiana warstwy catalog_tier scenariusza '${scenarioId}' (${existingScenario.catalog_tier} -> ${requestedCatalogTier}) wymaga autoryzacji administratora ('admin').`,
+      );
+    }
 
     const modeCandidate = input.mode ?? existingScenario.mode;
     const modeCheck = validateModeAndScope(modeCandidate, input.ui_scope);
@@ -2610,6 +2689,7 @@ export class TestLabStore {
       source_commit: sourceCommit,
       authoring_session_id: authoringSessionId,
       client_id: clientId,
+      ...(requestedCatalogTier !== undefined ? { catalog_tier: requestedCatalogTier } : {}),
     });
     const nextQualStatus = isCandidatePublish ? "pending_verification" : "draft";
 
@@ -2661,7 +2741,7 @@ export class TestLabStore {
           repo_suite_key:
             input.repo_suite_key !== undefined ? input.repo_suite_key : existingScenario.repo_suite_key,
           watch_paths: input.watch_paths ?? existingScenario.watch_paths,
-          catalog_managed: input.catalog_managed ?? existingScenario.catalog_managed,
+          catalog_managed: existingScenario.catalog_managed,
         },
         manifest,
       );
@@ -2725,9 +2805,10 @@ export class TestLabStore {
             ? "pending_verification"
             : existingScenario.status;
 
-      const nextCatalogTier: CatalogTier = isCatalogTier(input.catalog_tier)
-        ? input.catalog_tier
-        : existingScenario.catalog_tier;
+      const nextCatalogTier: CatalogTier =
+        tierChanged && (options?.internalCatalogSync === true || options?.actor_rbac_role === "admin")
+          ? requestedCatalogTier!
+          : existingScenario.catalog_tier;
 
       this.db
         .prepare(
@@ -2736,7 +2817,7 @@ export class TestLabStore {
                  latest_version_number = ?, test_level = ?, purposes_json = ?,
                  product_area = ?, evidence_tier = ?, execution_adapter = ?,
                  requested_lane = ?, repo_suite_key = ?, watch_paths_json = ?,
-                 catalog_managed = ?, catalog_tier = ?, source_kind = ?, study_family = ?, updated_at = ?
+                 catalog_tier = ?, source_kind = ?, study_family = ?, updated_at = ?
            WHERE scenario_id = ?`,
         )
         .run(
@@ -2754,13 +2835,28 @@ export class TestLabStore {
           taxonomy.requested_lane,
           taxonomy.repo_suite_key,
           JSON.stringify(taxonomy.watch_paths),
-          taxonomy.catalog_managed ? 1 : 0,
           nextCatalogTier,
           sourceKind,
           studyFamily,
           now,
           scenarioId,
         );
+
+      if (nextCatalogTier !== existingScenario.catalog_tier && options?.internalCatalogSync !== true) {
+        this.appendSecurityAuditLog({
+          actor_kind: options?.audit?.actor_kind ?? "system",
+          actor_id: options?.audit?.actor_id ?? author,
+          action: "scenario.catalog_tier_updated",
+          target_type: "scenario",
+          target_id: scenarioId,
+          ip_address: options?.audit?.ip_address ?? null,
+          metadata: {
+            previous_catalog_tier: existingScenario.catalog_tier,
+            catalog_tier: nextCatalogTier,
+            version_id: versionId,
+          },
+        });
+      }
 
       return { versionId, reused: false };
     });
@@ -13385,16 +13481,19 @@ export class TestLabStore {
     }
     const trimmed = seriesJsonCol.trim();
     if (trimmed.startsWith('{"__disk_ref_v1":')) {
-      const parsed = parseJsonObjectSafe<{
-        __disk_ref_v1?: boolean;
-        relative_path?: string;
-        sha256?: string;
-      }>(trimmed);
-      if (
-        parsed?.__disk_ref_v1 === true &&
-        typeof parsed.relative_path === "string" &&
-        typeof parsed.sha256 === "string"
-      ) {
+      try {
+        const parsed = parseJsonObjectSafe<{
+          __disk_ref_v1?: boolean;
+          relative_path?: string;
+          sha256?: string;
+        }>(trimmed);
+        if (
+          parsed?.__disk_ref_v1 !== true ||
+          typeof parsed.relative_path !== "string" ||
+          typeof parsed.sha256 !== "string"
+        ) {
+          return null;
+        }
         const safeRel = sanitizeRelativePath(parsed.relative_path, "relative_path");
         const oracleCacheRoot = path.resolve(this.artifactsDir, "oracle-cache");
         const fullPath = path.resolve(this.artifactsDir, safeRel);
@@ -13406,6 +13505,8 @@ export class TestLabStore {
           return null;
         }
         return bytes.toString("utf8");
+      } catch {
+        return null;
       }
     }
     // Backward-compatible fallback for older inline series_json rows
@@ -14661,6 +14762,7 @@ export class TestLabStore {
                     job.node_id,
                     job.script_filename,
                     job.effective_script,
+                    job.job_index,
                   );
             const enrichedSpec: SolverExecutionSpec = {
               ...job.spec,
@@ -15838,7 +15940,9 @@ export class TestLabStore {
         continue;
       }
 
-      const res = this.createScenarioVersion(entry.scenario_id, draft);
+      const res = this.createScenarioVersion(entry.scenario_id, draft, undefined, {
+        internalCatalogSync: true,
+      });
       const now = nowIso();
       this.runInTransaction(() => {
         this.db
