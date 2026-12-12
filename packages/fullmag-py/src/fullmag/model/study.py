@@ -2500,6 +2500,8 @@ class FloquetStability:
             "modulation_q_grid",
             _normalize_floquet_modulation_q_grid(self.modulation_q_grid),
         )
+        if len(set(self.modulation_q_grid)) != len(self.modulation_q_grid):
+            raise ValueError("modulation_q_grid must contain distinct Bloch sectors")
         if self.orbit_method not in (None, "hbm_s2", "tw_bloch_s2"):
             raise ValueError("orbit_method must be 'hbm_s2' or 'tw_bloch_s2'")
         if any(value != 0.0 for vector in self.modulation_q_grid for value in vector) and self.orbit_method not in (

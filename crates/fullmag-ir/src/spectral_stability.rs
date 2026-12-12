@@ -107,6 +107,18 @@ impl FloquetStabilityParametersIR {
                 .any(|q| !q.is_finite())
         {
             errors.push("floquet_stability requires a nonempty finite modulation_q_grid".into());
+        } else {
+            // The spectra reader keys records by exact signed Cartesian Q.
+            // Treat -0 and 0 as equal while preserving distinct, adjacent floats.
+            let mut seen = std::collections::HashSet::new();
+            if self.modulation_q_grid.iter().any(|q| {
+                !seen.insert(q.map(|value| if value == 0.0 { 0 } else { value.to_bits() }))
+            }) {
+                errors.push(
+                    "floquet_stability modulation_q_grid must contain distinct Bloch sectors"
+                        .into(),
+                );
+            }
         }
         if self.modulation_q_grid.iter().flatten().any(|q| *q != 0.0)
             && !matches!(
@@ -203,6 +215,30 @@ mod tests {
         .expect("HBM method is part of the typed IR");
         assert_eq!(hbm.orbit_method, Some(NonlinearOrbitMethodIR::HbmS2));
         assert!(hbm.validate().is_ok());
+    }
+
+    #[test]
+    fn floquet_grid_rejects_repeated_vectors_but_preserves_q_sign_and_adjacent_values() {
+        let q = 1.0_f64;
+        let nearby = f64::from_bits(q.to_bits() + 1);
+        for method in ["tw_bloch_s2", "hbm_s2"] {
+            let mut grid: FloquetStabilityParametersIR =
+                serde_json::from_value(serde_json::json!({
+                    "orbit_stage_id": "orbit",
+                    "orbit_method": method,
+                    "modulation_q_grid": [[q, 0, 0], [-q, 0, 0], [nearby, 0, 0]]
+                }))
+                .unwrap();
+            assert!(grid.validate().is_ok());
+            grid.modulation_q_grid.push([q, -0.0, 0.0]);
+            assert!(grid
+                .validate()
+                .unwrap_err()
+                .iter()
+                .any(|error| error.contains("distinct Bloch sectors")));
+            grid.modulation_q_grid = vec![[0.0; 3], [0.0, 0.0, -0.0]];
+            assert!(grid.validate().is_err());
+        }
     }
 
     #[test]

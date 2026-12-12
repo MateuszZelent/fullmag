@@ -795,7 +795,7 @@
       "id": "ir",
       "path": "crates/fullmag-ir/src/spectral_stability.rs",
       "symbol": "FloquetStabilityParametersIR",
-      "responsibility": "Waliduje kanoniczne żądanie."
+      "responsibility": "Weryfikuje skończone, różne wektory Q oraz dozwolone parametry metody i wyboru punktów."
     },
     {
       "id": "scenario",
@@ -1047,8 +1047,8 @@
         "type": "Sequence[Sequence[float]]",
         "default": "[(0, 0, 0)]",
         "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
-        "validation": "2A TW: skończone osiowe Q w geometrii falowodu. Skończone HBM: pojedyncze Q=0. Wymuszona periodyczna 2B: skończone signed kartezjańskie Q w rozpiętości translacji aktywnego period-pair; każde Q używa pełnego nodalnego $C(Q)$ na tej samej komórce P1 co źródło.",
-        "meaning": "Niezależny sektor zaburzenia; w 2B Q pozostaje stałe dla wszystkich harmonicznych czasowych.",
+        "validation": "Wektory muszą być skończone i różne. W falowodzie 2A TW każdy wektor jest osiowy. W skończonym HBM jedynym sektorem jest Q=0. W periodycznym 2B wektor leży w przestrzeni translacji komórki P1.",
+        "meaning": "Sektor zaburzenia wykorzystuje pełną transformację węzłową $C(Q)$. W 2B Q pozostaje stałe dla wszystkich harmonicznych czasowych.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.modulation_q_grid"
       },

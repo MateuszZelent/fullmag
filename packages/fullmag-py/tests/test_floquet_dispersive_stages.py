@@ -381,6 +381,32 @@ class FloquetStabilityStageTests(unittest.TestCase):
                 + "hill_harmonics=2)"
             )
 
+    def test_floquet_q_grid_distinguishes_signed_and_close_sectors_only(self) -> None:
+        q = (1.0, 0.0, 0.0)
+        opposite = (-1.0, 0.0, 0.0)
+        nearby = (1.0000000000000002, 0.0, 0.0)
+        for method in ("hbm_s2", "tw_bloch_s2"):
+            with self.subTest(method=method):
+                distinct = FloquetStability(
+                    "orbit", orbit_method=method, modulation_q_grid=[q, opposite, nearby]
+                )
+                self.assertEqual(distinct.modulation_q_grid, (q, opposite, nearby))
+                with self.assertRaisesRegex(ValueError, "distinct"):
+                    FloquetStability(
+                        "orbit", orbit_method=method, modulation_q_grid=[q, opposite, (1, -0.0, 0)]
+                    )
+
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            _load(
+                _MAGNETIC_PREFIX
+                + "study.pbc(x=True)\n"
+                + "study.stages.add_nonlinear_frequency_response("
+                + "stage_id='frc', frequency_start_hz=1e9, frequency_stop_hz=2e9, "
+                + "excitation_field_a_per_m=(0.0, 100.0, 0.0))\n"
+                + "study.stages.add_floquet_stability(orbit_stage_id='frc', "
+                + "modulation_q_grid=[(1e7,0,0), (-1e7,0,0), (1e7,0,-0.0)])"
+            )
+
     def test_periodic_driven_2b_signed_q_is_pinned_and_round_trips(self) -> None:
         loaded = _load(
             _MAGNETIC_PREFIX
