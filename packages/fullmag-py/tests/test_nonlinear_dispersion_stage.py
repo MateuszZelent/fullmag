@@ -298,6 +298,31 @@ class NonlinearDispersionStageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "newton_rtol"):
             fm.PalcContinuationPolicy(newton_rtol=1.0)
 
+    def test_script_exports_reject_mixed_conservative_and_driven_fields(self) -> None:
+        driven = (
+            "study.stages.add_nonlinear_frequency_response(frequency_start_hz=3.6e9, "
+            "frequency_stop_hz=4.4e9, excitation_field_a_per_m=(1200.0, 0.0, 0.0))"
+        )
+        conservative = (
+            "study.stages.add_nonlinear_dispersion("
+            "seed_angle_rad=0.25, frequency_seed_rad_s=2.5e9)"
+        )
+        for stage, invalid in (
+            (driven, {"action_target_j_s": 1.0e-26}),
+            (driven, {"seed_angle_rad": 0.2}),
+            (driven, {"waveguide": _waveguide()}),
+            (conservative, {"driven_response": {}}),
+        ):
+            loaded = _load(_PREFIX + stage)
+            draft = export_builder_draft(loaded)
+            draft["study_pipeline"]["nodes"][0]["payload"].update(invalid)
+            with self.subTest(field=next(iter(invalid)), route="scene"), self.assertRaises(ValueError):
+                render_scene_document_as_script(build_scene_document_from_builder(draft))
+            with self.subTest(field=next(iter(invalid)), route="rewrite"), self.assertRaises(ValueError):
+                rewrite_loaded_problem_script(
+                    loaded, overrides={"stages": [dict(invalid, kind="nonlinear_dispersion")]}
+                )
+
     def test_forced_frequency_response_accepts_sine_only_excitation(self) -> None:
         study = fm.NonlinearFrequencyResponse(
             frequency_start_hz=3.6e9,
@@ -420,6 +445,25 @@ class NonlinearDispersionStageTests(unittest.TestCase):
             with self.subTest(waveguide=malformed), self.assertRaises((ValueError, TypeError)):
                 fm.NonlinearDispersion(**valid, waveguide=malformed)
 
+    def test_waveguide_rejects_ambiguous_frames_regions_and_air_boundaries(self) -> None:
+        waveguide = _waveguide()
+        frame = waveguide["frame"]
+        mesh = waveguide["cross_section_mesh"]
+        regions = mesh["regions"]
+        bc = waveguide["magnetostatic_bc"]
+        for field in (
+            {"frame": frame | {"axis_unit": [0.0, 0.0, -1.0]}},
+            {"frame": frame | {"e_v": [0.0, 2.0, 0.0]}},
+            {"frame": frame | {"e_u": frame["e_v"]}},
+            {"k_vector_rad_per_m": [1.0, 0.0, 2.5e6]},
+            {"cross_section_mesh": mesh | {"regions": [*regions, regions[0]]}},
+            {"magnetostatic_bc": bc | {"boundary_component_ids": []}},
+            {"magnetostatic_bc": bc | {"boundary_component_ids": ["boundary-air-outer"] * 2}},
+            {"magnetostatic_bc": bc | {"boundary_component_ids": ["boundary-air-hole"]}},
+        ):
+            with self.subTest(field=next(iter(field))), self.assertRaises(ValueError):
+                fm.WaveguideOrbit(**(waveguide | field))
+
     def test_waveguide_ir_does_not_materialize_a_3d_fem_mesh(self) -> None:
         waveguide = _waveguide()
         loaded = _load(
@@ -454,6 +498,21 @@ class NonlinearDispersionStageTests(unittest.TestCase):
             "fem",
         )
         self.assertIsNone(base_ir["geometry_assets"])
+
+    def test_derived_validation_grid_must_fit_the_native_certificate(self) -> None:
+        for cls, options in (
+            (fm.NonlinearDispersion, dict(seed_angle_rad=0.25, frequency_seed_rad_s=1e9)),
+            (fm.NonlinearFrequencyResponse, dict(
+                frequency_start_hz=3.0e9, frequency_stop_hz=4.0e9,
+                excitation_field_a_per_m=(1.0, 0.0, 0.0),
+            )),
+        ):
+            with self.subTest(model=cls.__name__):
+                cls(**options, phase_samples=2**31 - 1)
+                with self.assertRaisesRegex(ValueError, "validation_samples"):
+                    cls(**options, phase_samples=2**31)
+                with self.assertRaisesRegex(ValueError, "validation_samples"):
+                    cls(**options, harmonics=2**28, output_phase_count=2**30)
 
     def test_seed_and_sampling_validation(self) -> None:
         valid = dict(seed_angle_rad=0.2, frequency_seed_rad_s=1e9)

@@ -50,6 +50,7 @@ from fullmag._schema_meta import ParamMeta, inherit_doc
 from fullmag._validation import (
     SamplingPeriod,
     as_vector3,
+    parse_integer,
     require_non_empty,
     require_non_negative,
     require_positive,
@@ -6733,9 +6734,9 @@ class StudyStagesBuilder:
             ParamMeta(unit="rad/m", control="expression"),
         ] = ((0.0, 0.0, 0.0),),
         hill_harmonics: Annotated[
-            int,
+            int | None,
             ParamMeta(unit="1", min=1.0, max=31.0, control="integer"),
-        ] = 5,
+        ] = None,
         num_exponents: Annotated[
             int,
             ParamMeta(unit="1", min=1.0, max=256.0, control="integer"),
@@ -6750,6 +6751,8 @@ class StudyStagesBuilder:
         ``orbit_stage_id`` must name an earlier conservative 2A or forced 2B
         periodic-orbit stage in this study. ``arc_step_selector`` chooses its
         saved continuation point and ``modulation_q_grid`` lists rad/m sectors.
+        An omitted Hill order covers the orbit harmonics and uses order five
+        when the saved phases resolve it and the orbit order permits it.
         """
         normalized_orbit_stage_id = require_non_empty(orbit_stage_id, "orbit_stage_id")
         orbit_stage = next(
@@ -6781,10 +6784,24 @@ class StudyStagesBuilder:
             raise ValueError(
                 "nonzero modulation_q_grid requires a tw_bloch_s2 or driven hbm_s2 source orbit"
             )
+        if orbit_method == "hbm_s2" and not is_driven_hbm_source and len(q_grid) != 1:
+            raise ValueError("conservative HBM Floquet requires a single Q=0 sector")
         if orbit_method == "tw_bloch_s2":
             assert isinstance(orbit_study, NonlinearDispersion)
             assert isinstance(orbit_study.waveguide, Mapping)
             _validate_floquet_waveguide_q_grid(q_grid, orbit_study.waveguide)
+        saved_phases = orbit_study.output_phase_count
+        if hill_harmonics is None:
+            hill_harmonics = min(max(5, orbit_study.harmonics), (saved_phases - 1) // 2)
+        else:
+            hill_harmonics = parse_integer(hill_harmonics, "hill_harmonics", minimum=1)
+            assert hill_harmonics is not None
+        if hill_harmonics < orbit_study.harmonics:
+            raise ValueError("hill_harmonics must cover the source orbit harmonics")
+        if not 2 * hill_harmonics + 1 <= saved_phases <= 128:
+            raise ValueError(
+                "Floquet source output_phase_count must be between 2*hill_harmonics+1 and 128"
+            )
         return self.add_stage(
             FloquetStabilityStageSpec(
                 orbit_stage_id=normalized_orbit_stage_id,
@@ -6853,14 +6870,14 @@ class StudyStagesBuilder:
             equilibrium_mechanics, EquilibriumMechanicalState
         ):
             raise TypeError("equilibrium_mechanics must be an EquilibriumMechanicalState or None")
-        if (
-            equilibrium_source == "provided"
-            and equilibrium_mechanics is not None
-            and equilibrium_mechanics.u0_sha256 is None
+        if equilibrium_source == "provided" and (
+            equilibrium_mechanics is None or equilibrium_mechanics.u0_sha256 is None
         ):
             raise ValueError(
                 "equilibrium_mechanics.u0_sha256 is required when equilibrium_source='provided'"
             )
+        if equilibrium_source == "relax" and equilibrium_mechanics is not None:
+            raise ValueError("equilibrium_mechanics is only valid with equilibrium_source='provided'")
         if equilibrium_source == "relax" and not any(
             isinstance(stage.problem.study, Relaxation)
             for stage in _state._declared_stages

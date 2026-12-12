@@ -1032,7 +1032,9 @@ def _render_stages(
                     _emit_solver_transition(reset_solver_call)
 
         if isinstance(study, NonlinearDispersion):
-            expected_method = "tw_bloch_s2" if study.waveguide is not None else "hbm_s2"
+            _validate_orbit_regime_fields(stage_override, driven=False)
+            waveguide = stage_override.get("waveguide", study.waveguide)
+            expected_method = "tw_bloch_s2" if waveguide is not None else "hbm_s2"
             authored_method = _override_string(
                 stage_override, "method", expected_method
             )
@@ -1100,11 +1102,6 @@ def _render_stages(
                 call_parts.append(
                     f"llg_residual_rtol={_py_float_roundtrip(residual_rtol)}"
                 )
-            waveguide = (
-                stage_override.get("waveguide")
-                if "waveguide" in stage_override
-                else study.waveguide
-            )
             if waveguide is not None:
                 if not isinstance(waveguide, Mapping):
                     raise ValueError("canonical rewrite received an invalid nonlinear waveguide request")
@@ -1121,6 +1118,7 @@ def _render_stages(
             lines.append(f"study.stages.add_nonlinear_dispersion({', '.join(call_parts)})")
             continue
         if isinstance(study, NonlinearFrequencyResponse):
+            _validate_orbit_regime_fields(stage_override, driven=True)
             study_ir = study.to_ir()
             raw_response = stage_override.get("driven_response", study_ir["driven_response"])
             if not isinstance(raw_response, Mapping):
@@ -1258,7 +1256,8 @@ def _render_stages(
                     )
                 )
             for key, fallback, default in (
-                ("hill_harmonics", study.hill_harmonics, 5),
+                # The builder default depends on the referenced orbit.
+                ("hill_harmonics", study.hill_harmonics, None),
                 ("num_exponents", study.num_exponents, 12),
             ):
                 value = _override_int(stage_override, key, fallback)
@@ -1336,17 +1335,15 @@ def _render_stages(
                     raise ValueError(f"canonical rewrite received invalid Dispersive NEP {key}")
                 if value != default:
                     call_parts.append(f"{key}={_py_float_roundtrip(value)}")
-            equilibrium_mechanics_override = stage_override.get("equilibrium_mechanics")
-            equilibrium_mechanics = (
-                equilibrium_mechanics_override
-                if isinstance(equilibrium_mechanics_override, Mapping)
-                else (
-                    stage.problem.equilibrium_mechanical_state.to_ir()
-                    if stage.problem.equilibrium_mechanical_state is not None
-                    else None
-                )
+            equilibrium_mechanics = stage_override.get(
+                "equilibrium_mechanics",
+                stage.problem.equilibrium_mechanical_state.to_ir()
+                if stage.problem.equilibrium_mechanical_state is not None
+                else None,
             )
-            if isinstance(equilibrium_mechanics, Mapping):
+            if equilibrium_mechanics is not None:
+                if not isinstance(equilibrium_mechanics, Mapping):
+                    raise ValueError("canonical rewrite received invalid NEP equilibrium_mechanics")
                 call_parts.append(
                     "equilibrium_mechanics="
                     + _render_equilibrium_mechanics_expr(equilibrium_mechanics)
@@ -2329,6 +2326,29 @@ def _render_hysteresis_minor_loop(value: object) -> str:
     )
 
 
+def _validate_orbit_regime_fields(stage: Mapping[str, object], *, driven: bool) -> None:
+    """Reject contradictory inputs before either script export can discard them."""
+    excluded = (
+        ("seed_angle_rad", "frequency_seed_rad_s", "action_target_j_s", "waveguide")
+        if driven else ("driven_response",)
+    )
+    for key in excluded:
+        if stage.get(key) not in (None, ""):
+            regime = "driven_frc" if driven else "conservative_nnm"
+            raise ValueError(f"{regime} does not accept nonlinear_dispersion field '{key}'")
+    response = stage.get("driven_response")
+    if driven and isinstance(response, Mapping):
+        unsupported = set(response) - {
+            "frequency_start_hz", "frequency_stop_hz", "excitation_field_a_per_m",
+            "excitation_quadrature_field_a_per_m", "excitation_phase_rad", "continuation",
+        }
+        if unsupported:
+            raise ValueError(
+                "driven_response contains unsupported field(s): "
+                + ", ".join(sorted(str(key) for key in unsupported))
+            )
+
+
 def _stage_override_for(
     raw_stage_overrides: object,
     *,
@@ -2370,15 +2390,25 @@ def _stage_override_for(
             expected_kind = "eigenmodes"
         elif isinstance(stage.problem.study, FrequencyResponse):
             expected_kind = "frequency_response"
-        elif isinstance(stage.problem.study, NonlinearDispersion):
+        elif isinstance(stage.problem.study, (NonlinearDispersion, NonlinearFrequencyResponse)):
             expected_kind = "nonlinear_dispersion"
-        elif isinstance(stage.problem.study, NonlinearFrequencyResponse):
-            expected_kind = "nonlinear_dispersion"
+        elif isinstance(stage.problem.study, FloquetStability):
+            expected_kind = "floquet_stability"
+        elif isinstance(stage.problem.study, DispersiveNep):
+            expected_kind = "dispersive_nep"
         else:
             expected_kind = "run"
     override_kind = override.get("kind")
     if isinstance(override_kind, str) and override_kind and override_kind != expected_kind:
         return {}
+    if expected_kind in {"nonlinear_dispersion", "floquet_stability", "dispersive_nep"}:
+        for key in (
+            "harmonics", "phase_samples", "validation_samples", "output_phase_count",
+            "hill_harmonics", "num_exponents", "max_candidates",
+        ):
+            value = override.get(key)
+            if value not in (None, "") and (isinstance(value, bool) or _positive_int(value) is None):
+                raise ValueError(f"canonical rewrite received invalid {expected_kind} {key}")
     return override
 
 

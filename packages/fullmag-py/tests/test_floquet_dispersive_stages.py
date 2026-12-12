@@ -6,6 +6,7 @@ import textwrap
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import fullmag as fm
 from fullmag.runtime.scene_document import build_scene_document_from_builder
@@ -87,12 +88,110 @@ def _compiled_pipeline(loaded):
 
 
 class FloquetStabilityStageTests(unittest.TestCase):
+    def test_spectral_stages_have_public_models_and_no_time_stop(self) -> None:
+        from fullmag.runtime.cli import _resolve_until_seconds
+
+        self.assertIs(fm.FloquetStability, FloquetStability)
+        self.assertIs(fm.DispersiveNep, DispersiveNep)
+        for study in (FloquetStability("orbit"), DispersiveNep(1e9, 8e9)):
+            self.assertEqual(_resolve_until_seconds(study, None), 0.0)
+
+    def test_waveguide_floquet_uses_only_the_authored_section_and_keeps_edits(self) -> None:
+        loaded = _load(
+            _MAGNETIC_PREFIX
+            + "film.alpha = 0.0\n"
+            + "study.stages.add_nonlinear_dispersion(stage_id='orbit', "
+            + "seed_angle_rad=0.25, frequency_seed_rad_s=2.5e9, harmonics=3, "
+            + f"waveguide={_waveguide()!r})\n"
+            + "study.stages.add_floquet_stability(orbit_stage_id='orbit', hill_harmonics=3)"
+        )
+        with patch(
+            "fullmag.model.problem.build_geometry_assets_for_request",
+            side_effect=AssertionError("TW Floquet must not request a 3D mesh"),
+        ):
+            base = loaded.to_ir(
+                requested_backend=fm.BackendTarget.FEM,
+                execution_mode=fm.ExecutionMode.STRICT,
+                execution_precision=fm.ExecutionPrecision.DOUBLE,
+            )
+            self.assertIsNone(base["geometry_assets"])
+            self.assertIsNone(loaded.stages[1].problem.to_ir()["geometry_assets"])
+
+        override = {
+            "kind": "floquet_stability",
+            "hill_harmonics": 8,
+            "modulation_q_grid": [[0.0, 0.0, -1.0e6]],
+        }
+        source = rewrite_loaded_problem_script(
+            loaded, overrides={"stages": [{}, override]}
+        )["rendered_source"]
+        replay = _load(source).stages[1].problem.study.to_ir()
+        for key, value in override.items():
+            self.assertEqual(replay[key], value)
+
+    def test_hill_order_defaults_to_a_resolvable_band_and_rejects_bad_sources(self) -> None:
+        def load_band(orbit: str, hill: str = ""):
+            return _load(
+                _MAGNETIC_PREFIX
+                + "film.alpha = 0.0\n"
+                + "study.stages.add_nonlinear_dispersion(stage_id='orbit', "
+                + f"seed_angle_rad=0.25, frequency_seed_rad_s=2.5e9{orbit})\n"
+                + f"study.stages.add_floquet_stability(orbit_stage_id='orbit'{hill})"
+            )
+
+        for source, expected in (
+            ("", 8),
+            (", harmonics=2", 5),
+            (", harmonics=1, output_phase_count=3", 1),
+            (", harmonics=2, output_phase_count=128", 5),
+        ):
+            with self.subTest(source=source):
+                loaded = load_band(source)
+                self.assertEqual(loaded.stages[1].problem.study.hill_harmonics, expected)
+                rendered = rewrite_loaded_problem_script(loaded)["rendered_source"]
+                self.assertEqual(_load(rendered).stages[1].problem.study.hill_harmonics, expected)
+
+        for source, hill, message in (
+            ("", ", hill_harmonics=7", "cover.*harmonics"),
+            ("", ", modulation_q_grid=[(0,0,0), (0,0,0)]", "single Q=0"),
+            (", harmonics=3, output_phase_count=8", ", hill_harmonics=4", "output_phase_count"),
+            (", output_phase_count=129", "", "output_phase_count"),
+        ):
+            with self.subTest(source=source, hill=hill), self.assertRaisesRegex(ValueError, message):
+                load_band(source, hill)
+
+    def test_rotated_waveguide_checks_the_global_modulation_direction(self) -> None:
+        section = _waveguide()
+        diagonal = 0.5**0.5
+        section["frame"].update(
+            e_u=[0.0, 0.0, 1.0],
+            e_v=[diagonal, -diagonal, 0.0],
+            axis_unit=[diagonal, diagonal, 0.0],
+        )
+        section["k_vector_rad_per_m"] = [1e6, 1e6, 0.0]
+        script = (
+            _MAGNETIC_PREFIX
+            + "film.alpha = 0.0\n"
+            + "study.stages.add_nonlinear_dispersion(stage_id='orbit', "
+            + "seed_angle_rad=0.25, frequency_seed_rad_s=2.5e9, "
+            + f"waveguide={section!r})\n"
+            + "study.stages.add_floquet_stability(orbit_stage_id='orbit', modulation_q_grid="
+        )
+        _load(script + "[(1e6, 1e6, 0), (-1e6, -1e6, 0)])")
+        with self.assertRaisesRegex(ValueError, "must be axial"):
+            _load(script + "[(1e6, -1e6, 0)])")
+
+    def test_source_method_is_part_of_floquet_identity(self) -> None:
+        self.assertNotEqual(
+            FloquetStability("orbit", orbit_method="hbm_s2"),
+            FloquetStability("orbit", orbit_method="tw_bloch_s2"),
+        )
     def test_ir_config_and_both_script_exports_preserve_the_orbit_reference(self) -> None:
         loaded = _load(
             _MAGNETIC_PREFIX
             + "film.alpha = 0.0\n"
             + "study.stages.add_nonlinear_dispersion("
-            + "stage_id='orbit-2a', seed_angle_rad=0.25, frequency_seed_rad_s=2.5e9, "
+            + "stage_id='orbit-2a', seed_angle_rad=0.25, frequency_seed_rad_s=2.5e9, harmonics=7, "
             + f"waveguide={_waveguide()!r})\n"
             + "study.stages.add_floquet_stability("
             + "stage_id='floquet', orbit_stage_id='orbit-2a', arc_step_selector=[1, 3], "
@@ -262,6 +361,44 @@ class FloquetStabilityStageTests(unittest.TestCase):
 
 
 class DispersiveNepStageTests(unittest.TestCase):
+    def test_nep_rewrite_keeps_frequency_and_wavevector_edits(self) -> None:
+        loaded = _load(
+            _MAGNETOELASTIC_PREFIX
+            + "study.stages.add_relax(mechanics='quasistatic', dt=1e-13)\n"
+            + "study.stages.add_dispersive_nep(frequency_min_hz=1e9, frequency_max_hz=8e9)"
+        )
+        override = {
+            "kind": "dispersive_nep",
+            "frequency_min_hz": 2e9,
+            "k_vector": [0.0, 3.8e6, 0.0],
+        }
+        source = rewrite_loaded_problem_script(
+            loaded, overrides={"stages": [{}, override]}
+        )["rendered_source"]
+        replay = _load(source).stages[1].problem.study.to_ir()
+        for key, value in override.items():
+            self.assertEqual(replay[key], value)
+
+    def test_nep_requires_one_unambiguous_mechanical_equilibrium_source(self) -> None:
+        with self.assertRaisesRegex(ValueError, "u0_sha256 is required"):
+            _load(
+                _MAGNETOELASTIC_PREFIX
+                + "study.stages.add_dispersive_nep(equilibrium_source='provided', "
+                + "frequency_min_hz=1e9, frequency_max_hz=8e9)"
+            )
+        with self.assertRaisesRegex(ValueError, "only valid.*provided"):
+            _load(
+                _MAGNETOELASTIC_PREFIX
+                + "study.stages.add_relax(mechanics='quasistatic', dt=1e-13)\n"
+                + "study.stages.add_dispersive_nep(frequency_min_hz=1e9, frequency_max_hz=8e9, "
+                + "equilibrium_source='relax', equilibrium_mechanics="
+                + "fm.EquilibriumMechanicalState(u0_tensor_id='frozen', "
+                + "elastic_residual_norm=1e-12, u0_sha256='a'*64))"
+            )
+
+    def test_nep_rejects_window_that_collapses_in_radians_per_second(self) -> None:
+        with self.assertRaisesRegex(ValueError, "rad/s"):
+            DispersiveNep(3_000_000_000.000_002, 3_000_000_000.000_002_4)
     def test_ir_config_and_both_script_exports_preserve_nep_and_relax_handoff(self) -> None:
         loaded = _load(
             _MAGNETOELASTIC_PREFIX
@@ -319,6 +456,27 @@ class DispersiveNepStageTests(unittest.TestCase):
                 replayed.stages[0].problem.to_ir(include_geometry_assets=False)["study"]["mechanics"]["kind"],
                 "quasistatic_elasticity",
             )
+
+    def test_equilibrium_certificate_never_coerces_invalid_json_values(self) -> None:
+        baseline = {
+            "u0_tensor_id": "u0-frozen",
+            "eps0_tensor_id": "eps0-frozen",
+            "elastic_residual_norm": 0.0,
+            "u0_sha256": "1" * 64,
+        }
+        for field, value in (
+            ("u0_tensor_id", 17),
+            ("eps0_tensor_id", True),
+            ("u0_sha256", int("1" * 64)),
+            ("elastic_residual_norm", False),
+            ("elastic_residual_norm", "0.0"),
+            ("elastic_residuum_norm", 1.0),
+        ):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(
+                (TypeError, ValueError), field
+            ):
+                fm.EquilibriumMechanicalState.from_ir({**baseline, field: value})
+        self.assertEqual(fm.EquilibriumMechanicalState.from_ir(baseline).to_ir(), baseline)
 
     def test_provided_equilibrium_mechanics_is_pinned_and_round_trips(self) -> None:
         equilibrium_mechanics = fm.EquilibriumMechanicalState(

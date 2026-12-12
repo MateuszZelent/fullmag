@@ -14,7 +14,9 @@ from fullmag._core import extract_fem_mesh_ir, resample_fem_to_fdm_grid, run_pro
 from fullmag.model import BackendTarget, ExecutionMode, ExecutionPrecision
 from fullmag.model.output_storage import OutputStorage
 from fullmag.model.study import (
+    DispersiveNep,
     Eigenmodes,
+    FloquetStability,
     FrequencyResponse,
     NonlinearDispersion,
     NonlinearFrequencyResponse,
@@ -382,7 +384,10 @@ def _resolve_until_seconds(study, default_until_seconds: float | None) -> float 
         return float("inf")
     if isinstance(
         study,
-        (Eigenmodes, FrequencyResponse, NonlinearDispersion, NonlinearFrequencyResponse),
+        (
+            Eigenmodes, FrequencyResponse, NonlinearDispersion, NonlinearFrequencyResponse,
+            FloquetStability, DispersiveNep,
+        ),
     ):
         return 0.0
     return None

@@ -3074,6 +3074,7 @@ def _apply_stage(
     )
     from .domains.stages import (
         _reject_unrendered_scene_stage_fields,
+        _validate_orbit_regime_fields,
         _without_default_hysteresis_sampling,
     )
 
@@ -3518,6 +3519,7 @@ def _apply_stage(
             },
         )
         regime = _text(stage.get("regime"))
+        _validate_orbit_regime_fields(stage, driven=regime == "driven_frc")
         if regime == "driven_frc":
             method = _text(stage.get("method"))
             if method and method != "hbm_s2":
@@ -3528,20 +3530,6 @@ def _apply_stage(
             if not isinstance(raw_response, Mapping):
                 raise ValueError(
                     f"SceneDocument stages[{index}] nonlinear frequency response requires driven_response"
-                )
-            allowed_response_fields = {
-                "frequency_start_hz",
-                "frequency_stop_hz",
-                "excitation_field_a_per_m",
-                "excitation_quadrature_field_a_per_m",
-                "excitation_phase_rad",
-                "continuation",
-            }
-            unknown_response_fields = sorted(set(raw_response) - allowed_response_fields)
-            if unknown_response_fields:
-                raise ValueError(
-                    f"SceneDocument stages[{index}] driven_response contains unsupported field(s): "
-                    + ", ".join(str(key) for key in unknown_response_fields)
                 )
             frequency_start = _finite_number(raw_response.get("frequency_start_hz"))
             frequency_stop = _finite_number(raw_response.get("frequency_stop_hz"))

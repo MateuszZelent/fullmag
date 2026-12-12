@@ -268,7 +268,7 @@ from .structure import (
     VoronoiParameterField,
 )
 from .study import AntennaFieldSolve, BiasCurrentSweep, FieldOnly, Eigenmodes, FemEigenSolverPolicy, FieldAutosave, FloquetBC, FrequencyResponse, FrequencyResponseSolverPolicy, GammaResponseAnalysis, IvSweep, NonlinearDispersion, NonlinearFrequencyResponse, PalcContinuationPolicy, WaveguideOrbit, PeriodicBC, RelaxStop, Relaxation, RfFrequencySweep, SpatialRfProfile, StageAutosave, TableAutosave, TimeEvolution, FieldOrientation, MeasurementAxis, HysteresisAngularVariant, HysteresisAngularFamily, SaturationProbe, HysteresisStorage, MinorLoop, FieldSegment, PiecewiseFieldSchedule, FieldWindow, AdaptiveRefinement, SettleStep, RelaxStep, MinimizeStep, DynamicsSettleStep, SettleBranch, SettlePipeline, SettleTree, Hysteresis
-from .study import FiniteKResponseAnalysis
+from .study import DispersiveNep, FiniteKResponseAnalysis, FloquetStability
 from .eigen import (
     BiasFieldSweep,
     DispersionValidationScenario,
@@ -401,6 +401,8 @@ __all__ = [
     "Eigenmodes",
     "NonlinearDispersion",
     "NonlinearFrequencyResponse",
+    "FloquetStability",
+    "DispersiveNep",
     "PalcContinuationPolicy",
     "WaveguideOrbit",
     "ElasticBody",
