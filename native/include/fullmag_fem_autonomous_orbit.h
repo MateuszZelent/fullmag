@@ -113,6 +113,8 @@ typedef int (*fullmag_fem_autonomous_orbit_accepted_point_fn_v1)(
  * Single-point scales are its solved omega and abs(J). The 32-byte
  * physics_fingerprint_sha256 is supplied by Rust and excludes varying J.
  *
+ * The summary counts a point and updates its last-point fields only after
+ * the caller accepts it. A callback error retains the preceding prefix.
  * The call never overwrites the backend's accepted magnetization. Callback
  * buffers are temporary and must be copied by consumers that retain them.
  */

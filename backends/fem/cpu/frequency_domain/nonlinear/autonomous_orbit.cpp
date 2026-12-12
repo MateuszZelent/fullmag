@@ -2114,7 +2114,7 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
 {
     AutonomousOrbitBranchResult result{};
     result.status = AutonomousOrbitBranchStatus::invalid_input;
-    result.last_solver_status = AutonomousOrbitStatus::success;
+    result.last_solver_status = AutonomousOrbitStatus::invalid_input;
     result.next_arc_step = policy.initial_arc_step;
     char error[512]{};
     try {
@@ -2188,6 +2188,7 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
 
         if (branch_interrupted(resolved, callbacks)) {
             result.status = AutonomousOrbitBranchStatus::cancelled;
+            result.last_solver_status = AutonomousOrbitStatus::cancelled;
             set_branch_message(result, "2C continuation was cancelled before solving its anchors");
             return result;
         }
@@ -2213,6 +2214,7 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
         }
         if (branch_interrupted(resolved, callbacks)) {
             result.status = AutonomousOrbitBranchStatus::cancelled;
+            result.last_solver_status = AutonomousOrbitStatus::cancelled;
             set_branch_message(result, "2C continuation was cancelled between independent anchors");
             return result;
         }
@@ -2326,8 +2328,6 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
 
         result.frequency_scale_rad_s = omega_scale;
         result.current_scale_a_per_m2 = current_scale;
-        result.last_angular_frequency_rad_s = first.angular_frequency_rad_s;
-        result.last_current_density_a_per_m2 = first.current_density_a_per_m2;
         result.has_certified_point = false;
         result.accepted_point_count = 0u;
         result.accepted_palc_step_count = 0u;
@@ -2348,6 +2348,7 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
                            const AutonomousOrbitBranchPoint &point) -> bool {
             if (branch_interrupted(resolved, callbacks)) {
                 result.status = AutonomousOrbitBranchStatus::cancelled;
+                result.last_solver_status = AutonomousOrbitStatus::cancelled;
                 set_branch_message(result,
                     "2C continuation was cancelled before publishing a certified point");
                 return false;
@@ -2401,6 +2402,7 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
         for (std::size_t palc_step = 1u; palc_step <= policy.max_steps; ++palc_step) {
             if (branch_interrupted(resolved, callbacks)) {
                 result.status = AutonomousOrbitBranchStatus::cancelled;
+                result.last_solver_status = AutonomousOrbitStatus::cancelled;
                 set_branch_message(result,
                     "2C continuation was cancelled between accepted PALC points");
                 return result;
@@ -2417,6 +2419,7 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
             while (trial_step >= policy.min_arc_step) {
                 if (branch_interrupted(resolved, callbacks)) {
                     result.status = AutonomousOrbitBranchStatus::cancelled;
+                    result.last_solver_status = AutonomousOrbitStatus::cancelled;
                     set_branch_message(result, "2C continuation was cancelled during a PALC retry");
                     return result;
                 }
@@ -2517,6 +2520,7 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
                 if (accepted) break;
                 if (attempt_status == AutonomousOrbitStatus::cancelled) {
                     result.status = AutonomousOrbitBranchStatus::cancelled;
+                    result.last_solver_status = AutonomousOrbitStatus::cancelled;
                     set_branch_solver_message(result, attempt_status, solver_error.data());
                     return result;
                 }

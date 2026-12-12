@@ -332,6 +332,24 @@ void run_signed_torque_case(TorqueKind kind, double current_density) {
               accepted == reference,
           "autonomous orbit callbacks must not overwrite accepted magnetization");
 
+    const auto reject_publication =
+        [](void *attempts, const fullmag_fem_autonomous_orbit_point_v1 *,
+           const double *, uint64_t) -> int {
+            ++*static_cast<int *>(attempts);
+            return FULLMAG_FEM_AUTONOMOUS_ORBIT_CALLBACK_ERROR;
+        };
+    int attempts = 0;
+    check(fullmag_fem_backend_trace_autonomous_orbit_v1(
+              backend.get(), &request, reject_publication, &attempts, &summary) ==
+                  FULLMAG_FEM_ERR_INTERNAL &&
+              attempts == 1 &&
+              summary.branch_status == FULLMAG_FEM_AUTONOMOUS_ORBIT_BRANCH_CALLBACK_FAILED &&
+              summary.last_solver_status == FULLMAG_FEM_AUTONOMOUS_ORBIT_SOLVER_CALLBACK_FAILED &&
+              summary.has_certified_point == 0u && summary.accepted_point_count == 0u &&
+              summary.last_angular_frequency_rad_s == 0.0 &&
+              summary.last_current_density_a_per_m2 == 0.0,
+          "a failed output callback must not commit an orbit in the summary");
+
     const auto full_output = request.output_phase_count;
     request.output_phase_count = 2 * request.harmonics;
     check(fullmag_fem_backend_trace_autonomous_orbit_v1(

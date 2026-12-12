@@ -555,6 +555,8 @@ bool test_sot_signed_current_and_field_like()
 }
 
 struct BranchCapture {
+    std::size_t expected_spins = 1u;
+    std::size_t expected_phases = kPhases;
     std::vector<double> current;
     std::vector<double> mean_mz;
     std::vector<double> arc;
@@ -572,7 +574,8 @@ AutonomousOrbitBranchDecision capture_rotated_branch_point(
     auto *capture = static_cast<BranchCapture *>(user_context);
     if (capture == nullptr || !orbit.certified || orbit.spin_count == 0u ||
         point.point_index != capture->current.size() ||
-        orbit.spin_count != 1u ||
+        orbit.spin_count != capture->expected_spins ||
+        orbit.output_phase_count != capture->expected_phases ||
         point.accepted_palc_step != (point.kind == AutonomousOrbitPointKind::palc_corrector
             ? point.point_index - 1u : 0u) ||
         point.attempt_count == 0u || point.retry_count != point.attempt_count - 1u ||
@@ -726,6 +729,8 @@ bool test_cpp_fold_and_rotated_seed_orientation()
         pair0, 2u, 1u, two_reference, two_action, two_alpha, &pair);
     split.output_phase_count = 17u;
     BranchCapture divided;
+    divided.expected_spins = 2u;
+    divided.expected_phases = 17u;
     callbacks.user_context = &divided;
     callbacks.on_certified_point = capture_rotated_branch_point;
     const auto split_branch = continue_autonomous_current_branch(

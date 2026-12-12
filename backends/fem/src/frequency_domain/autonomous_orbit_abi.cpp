@@ -516,7 +516,9 @@ int fullmag_fem_backend_trace_autonomous_orbit_v1(
                 return FULLMAG_FEM_ERR_INTERRUPTED;
             }
             if (status != AutonomousOrbitStatus::success) {
-                summary->branch_status = FULLMAG_FEM_AUTONOMOUS_ORBIT_BRANCH_INCOMPLETE;
+                summary->branch_status = status == AutonomousOrbitStatus::invalid_input
+                    ? FULLMAG_FEM_AUTONOMOUS_ORBIT_BRANCH_INVALID_INPUT
+                    : FULLMAG_FEM_AUTONOMOUS_ORBIT_BRANCH_INCOMPLETE;
                 summary->last_solver_status = static_cast<uint32_t>(status);
                 fullmag_fem_set_handle_error(handle,
                     error[0] == '\0' ? "Autonomous FEM orbit solve failed" : error.data());
@@ -531,16 +533,6 @@ int fullmag_fem_backend_trace_autonomous_orbit_v1(
                     "Autonomous FEM orbit did not pass its independent certificates");
                 return FULLMAG_FEM_ERR_INTERNAL;
             }
-            summary->branch_status = FULLMAG_FEM_AUTONOMOUS_ORBIT_BRANCH_COMPLETED;
-            summary->last_solver_status = FULLMAG_FEM_AUTONOMOUS_ORBIT_SOLVER_SUCCESS;
-            summary->accepted_point_count = 1u;
-            summary->has_certified_point = 1u;
-            summary->last_angular_frequency_rad_s = orbit.angular_frequency_rad_s;
-            summary->last_current_density_a_per_m2 =
-                orbit.current_density_a_per_m2;
-            summary->last_accepted_arc_step = 0.0;
-            summary->next_arc_step = 0.0;
-            summary->cumulative_arclength = 0.0;
             accepted_workspace.single_point = true;
             AutonomousOrbitBranchPoint point{};
             point.point_index = 0u;
@@ -557,6 +549,16 @@ int fullmag_fem_backend_trace_autonomous_orbit_v1(
                     error[0] == '\0' ? "Autonomous FEM callback failed" : error.data());
                 return FULLMAG_FEM_ERR_INTERNAL;
             }
+            summary->branch_status = FULLMAG_FEM_AUTONOMOUS_ORBIT_BRANCH_COMPLETED;
+            summary->last_solver_status = FULLMAG_FEM_AUTONOMOUS_ORBIT_SOLVER_SUCCESS;
+            summary->accepted_point_count = 1u;
+            summary->has_certified_point = 1u;
+            summary->last_angular_frequency_rad_s = orbit.angular_frequency_rad_s;
+            summary->last_current_density_a_per_m2 =
+                orbit.current_density_a_per_m2;
+            summary->last_accepted_arc_step = 0.0;
+            summary->next_arc_step = 0.0;
+            summary->cumulative_arclength = 0.0;
             return FULLMAG_FEM_OK;
         }
 

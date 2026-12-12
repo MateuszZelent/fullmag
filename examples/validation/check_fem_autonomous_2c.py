@@ -514,6 +514,50 @@ def check_history(records, branch, *, tilted=False):
         )
 
 
+def check_palc_metric(records, frames, volume):
+    """Reconstruct the physical secants from all saved spins, starting at +z."""
+    samples = np.asarray(frames)
+    n = samples.shape[1]
+    require(
+        samples.shape == (len(records), n, len(volume), 3), "incomplete PALC phase data"
+    )
+    # The orientation of the two tangent axes at +z cancels in scalar
+    # products. The Lambert radius is sqrt(2*(1-m_z)).
+    normal = 1.0 + samples[..., 2]
+    require(
+        np.min(normal) > 1e-10, "cannot reconstruct the orbit chart at the antipode"
+    )
+    q = samples[..., :2] * np.sqrt(2.0 / normal)[..., None]
+    phase = np.arange(n) * math.tau / n
+    basis = np.stack(
+        (np.ones(n), math.sqrt(2) * np.cos(phase), math.sqrt(2) * np.sin(phase))
+    )
+    coefficients = np.einsum("mt,ptsc->pmsc", basis, q) / n
+    require(
+        np.max(np.abs(q - np.einsum("mt,pmsc->ptsc", basis, coefficients))) < 1e-8,
+        "saved CPP cone has unsupported harmonics",
+    )
+    # Constant Ms in the axial fixture. The three Fourier coefficients
+    # contribute equally, and the spin weights sum to one.
+    w = np.sqrt(np.asarray(volume) / (3.0 * np.sum(volume)))
+    scaled = (coefficients * w[None, None, :, None]).reshape(len(records), -1)
+    omega = np.asarray([p["angular_frequency_rad_s"] for p in records])
+    current = np.asarray([p["current_density_a_per_m2"] for p in records])
+    state = np.column_stack(
+        (scaled, omega / max(omega[:2]), current / max(abs(current[:2])))
+    )
+    increments = np.diff(state, axis=0)
+    distance = np.linalg.norm(increments, axis=1)
+    steps = np.asarray([p["accepted_arc_step"] for p in records[1:]])
+    require(np.min(distance) > 0.0 and np.min(steps) > 0.0, "degenerate PALC secant")
+    # At every point the previous unit secant defines the new plane, even
+    # when the current changes direction. Compare directly with accepted ds.
+    projected = np.sum(increments[1:] * increments[:-1], axis=1) / distance[:-1]
+    defects = np.abs(np.r_[distance[0], projected] / steps - 1.0)
+    require(np.max(defects) < 1e-8, "wrong spin weights, phase or PALC secant plane")
+    return float(np.max(defects))
+
+
 def check_autonomous_2c(folder):
     run = json.loads((folder / "fullmag-run.json").read_bytes())
     require(
@@ -570,8 +614,11 @@ def check_autonomous_2c(folder):
     turns = check_turns(records, manifest["fold_brackets"], branch)
     propagate = turns | {0, len(records) - 1}
     comparisons = []
+    saved_branch = []
     for i, rec in enumerate(records):
         frames = read_frames(store, info, i, rec, mask)
+        if branch:
+            saved_branch.append(frames)
         check = compare_point(
             frames,
             rec["angular_frequency_rad_s"],
@@ -610,6 +657,7 @@ def check_autonomous_2c(folder):
         "last": comparisons[-1],
     }
     if branch:
+        result["maximum_relative_palc_error"] = check_palc_metric(records, saved_branch, v)
         (turn,) = turns
         mz = [item["mz"] for item in comparisons]
         require(

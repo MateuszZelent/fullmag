@@ -8,6 +8,7 @@ import pytest
 from examples.validation.check_fem_autonomous_2c import (
     BIAS,
     GAMMA,
+    check_palc_metric,
     check_turns,
     compare_point,
     current_cpp,
@@ -187,3 +188,44 @@ def test_phase_digest_rejects_a_unit_length_replacement(tmp_path):
     frames[16].tofile(array / "0.0")
     with pytest.raises(ValueError, match="SHA-256"):
         read_frames(tmp_path, info, 0, record, mask)
+
+
+def test_palc_plane_uses_physical_volume_and_rejects_an_unweighted_step():
+    u = np.asarray([0.25, 0.20, 0.17956386040294767, 0.15899170378075467])
+    theta = math.tau * np.arange(32) / 32
+    records = [
+        dict(
+            current_density_a_per_m2=current_cpp(z),
+            angular_frequency_rad_s=GAMMA * (BIAS + 4e4 * z),
+            accepted_arc_step=0.015,
+        )
+        for z in u
+    ]
+    dw = 4e4 * (u[1] - u[0]) / (BIAS + 4e4 * u[0])
+    dj = (current_cpp(u[1]) - current_cpp(u[0])) / abs(current_cpp(u[1]))
+    dq = (np.sqrt(2 * (1 - u[1])) - np.sqrt(2 * (1 - u[0]))) / math.sqrt(3)
+    records[1]["accepted_arc_step"] = math.hypot(dw, dj, dq)
+    samples = np.asarray(
+        [
+            np.stack(
+                (
+                    math.sqrt(1 - z * z) * np.cos(theta),
+                    math.sqrt(1 - z * z) * np.sin(theta),
+                    np.full_like(theta, z),
+                ),
+                axis=1,
+            )
+            for z in u
+        ]
+    )
+    for volume in (np.ones(1), np.array([1.0, 3.0]), np.arange(1.0, 11.0)):
+        frames = np.repeat(samples[:, :, None, :], len(volume), axis=2)
+        assert check_palc_metric(records, frames, volume) < 1e-11
+    # Preserve the unit spins and exact physics but break the phase relation
+    # of one accepted orbit. A pointwise comparison alone would pass.
+    frames[-1] = np.roll(frames[-1], 1, axis=0)
+    with pytest.raises(ValueError, match="PALC secant plane"):
+        check_palc_metric(records, frames, volume)
+    records[2]["accepted_arc_step"] *= 1.1
+    with pytest.raises(ValueError, match="PALC secant plane"):
+        check_palc_metric(records, samples[:, :, None, :], np.ones(1))
