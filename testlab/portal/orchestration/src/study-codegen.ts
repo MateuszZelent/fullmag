@@ -506,7 +506,7 @@ export function checkSolverSpecLegality(spec: SolverExecutionSpec): SolverLegali
   }
   return {
     supported: true,
-    reason: `FEM ${spec.device.toUpperCase()} FP64 (${spec.fem_demag ?? "poisson_robin"}).`,
+    reason: `FEM ${spec.device.toUpperCase()} FP64${spec.fem_demag ? " (" + spec.fem_demag + ")" : ""}.`,
     precisionPolicyId: "full_double.v1",
   };
 }
@@ -2816,9 +2816,19 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
           "after",
         );
       } else {
-        // Body-only FEM (Fredkin-Koehler or demag disabled without manual airbox).
-        code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\s*\\(`));
-        code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\s*\\(`));
+        // A periodic cell can be exactly the magnetic domain. Its shared
+        // topology is needed to sample the initial state even without demag.
+        const universe = new RegExp(`^\\s*${studyVar}\\.universe\\s*\\(`);
+        const mesh = new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\s*\\(`);
+        if (!demagDisabled || !periodicActive) {
+          code = stripCallStatement(code, mesh);
+          code = stripCallStatement(code, universe);
+        } else if (findPythonCallSpan(code, universe) && !findPythonCallSpan(code, mesh)) {
+          code = replaceOrInsertCall(
+            code, mesh, `${studyVar}.universe.mesh(maximum_element_size=${formatScaledNumber(bodyHmaxM)})`,
+            universe, "after",
+          );
+        }
         code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\s*\\(`));
       }
 
@@ -2970,7 +2980,7 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
 
   const safeLabel = sanitizeCommentText(spec.label ?? solverSpecToProfileKey(spec));
   const targetDetail = isFem
-    ? `fem/${spec.device}/${spec.precision} (${demagStrategy}${
+    ? `fem/${spec.device}/${spec.precision} (${demagDisabled ? "demag disabled" : demagStrategy}${
         airbox
           ? usedAutoMesh
             ? ", airbox automesh"

@@ -42,7 +42,7 @@ rod = study.geometry(fm.Box(L, W, W), name="rod")
 rod.Ms = MS1
 rod.Aex = A1
 rod.alpha = ALPHA
-rod.m = (1, 0, 0)
+rod.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
 
 right_half = rod.add_region(
     "right_half",

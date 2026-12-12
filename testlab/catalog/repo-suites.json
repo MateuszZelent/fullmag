@@ -392,6 +392,8 @@
             "device": "cpu",
             "precision": "double",
             "execution_mode": "strict",
+            "fem_demag": null,
+            "fem_airbox": null,
             "integrator": "rk4"
           }
         },
@@ -407,6 +409,8 @@
             "device": "gpu",
             "precision": "double",
             "execution_mode": "strict",
+            "fem_demag": null,
+            "fem_airbox": null,
             "integrator": "rk4"
           }
         }
@@ -517,25 +521,36 @@
           }
         },
         {
-          "variant_id": "fem-gpu-fp64-robin",
-          "label": "FEM GPU FP64 (Poisson-Robin + Airbox)",
+          "variant_id": "fem-cpu-fp64",
+          "label": "FEM CPU FP64",
           "enabled": true,
           "spec": {
             "engine": "fullmag",
-            "variant_id": "fem-gpu-fp64-robin",
-            "label": "FEM GPU FP64 (Poisson-Robin + Airbox)",
+            "variant_id": "fem-cpu-fp64",
+            "label": "FEM CPU FP64",
+            "discretization": "fem",
+            "device": "cpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "fem_demag": null,
+            "fem_airbox": null,
+            "integrator": "rk4"
+          }
+        },
+        {
+          "variant_id": "fem-gpu-fp64",
+          "label": "FEM GPU FP64",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fem-gpu-fp64",
+            "label": "FEM GPU FP64",
             "discretization": "fem",
             "device": "gpu",
             "precision": "double",
             "execution_mode": "strict",
-            "fem_demag": "poisson_robin",
-            "fem_airbox": {
-              "padding_factor": 3.0,
-              "boundary": "poisson_robin",
-              "hmax_nm": 4.0,
-              "hmin_nm": 1.5,
-              "growth_rate": 1.3
-            },
+            "fem_demag": null,
+            "fem_airbox": null,
             "integrator": "rk4"
           }
         }

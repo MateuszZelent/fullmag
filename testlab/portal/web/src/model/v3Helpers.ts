@@ -2,6 +2,7 @@ import type {
   CampaignDagEdgeRecord,
   CampaignDagNodeRecord,
   ComparisonCampaignRecord,
+  DeclarativeCatalogEntry,
   ExecutionStatusKind,
   FemAirboxConfig,
   FidelityStatusKind,
@@ -178,6 +179,37 @@ export function createDefaultStudyVariants(): StudyVariantConfigRecord[] {
   ];
 }
 
+// A pair of explicit nulls marks a saved body mesh without a demag strategy.
+// Older unspecified settings keep the catalog's automatic Airbox behavior.
+function bodyOnlyFem({ spec }: StudyVariantConfigRecord): boolean {
+  return spec.discretization === "fem" && spec.fem_demag === null && spec.fem_airbox === null;
+}
+
+export function usesFemAirbox(variant: StudyVariantConfigRecord): boolean {
+  return variant.spec.discretization === "fem" && variant.spec.fem_demag !== "fredkin_koehler" &&
+    !bodyOnlyFem(variant);
+}
+
+export function readWizardPreset(source: string, id: string) {
+  const catalog: { scenarios: DeclarativeCatalogEntry[] } = JSON.parse(source);
+  const study = catalog.scenarios.find(s => s.scenario_id === id);
+  if (!study?.default_variants?.length) throw new Error(`Brak wariantów szablonu ${id} w katalogu.`);
+  const criteria: WizardCriterionDraft[] = [];
+  for (const rule of study.assertions) {
+    if (rule.kind === "solver.completed") continue;
+    if (rule.kind !== "numeric.close" || !Number.isFinite(rule.expected_value) ||
+        rule.actual.artifact !== "observables.json") {
+      throw new Error(`Nieobsługiwane kryterium szablonu ${id} w katalogu.`);
+    }
+    criteria.push({
+      id: rule.assertion_id, metricKey: rule.actual.field, expectedValue: String(rule.expected_value),
+      atol: String(rule.atol), rtol: String(rule.rtol), unit: rule.unit, description: rule.description,
+      sourceLine: rule.source_line,
+    });
+  }
+  return { variants: [...study.default_variants], criteria };
+}
+
 function solverVariantSignature(v: StudyVariantConfigRecord): string {
   const s = v.spec;
   return [
@@ -190,7 +222,7 @@ function solverVariantSignature(v: StudyVariantConfigRecord): string {
 }
 
 /**
- * Merges a study version's saved default_variants with the full 6-variant
+ * Merges a study version's saved default_variants with the applicable
  * FDM/FEM catalog so the user can always inspect and toggle any legal solver
  * lane (CPU/GPU, FP64/FP32, FEM Poisson-Robin+Airbox, FEM Fredkin-Koehler)
  * without duplicating equivalent solver lanes that use an alias variant_id
@@ -199,10 +231,9 @@ function solverVariantSignature(v: StudyVariantConfigRecord): string {
 export function mergeStudyVariantsWithDefaults(
   savedVariants?: readonly StudyVariantConfigRecord[] | null,
 ): StudyVariantConfigRecord[] {
-  const catalog = createDefaultStudyVariants();
-  if (!savedVariants || savedVariants.length === 0) {
-    return catalog;
-  }
+  if (!savedVariants?.length) return createDefaultStudyVariants();
+  const bodyOnly = savedVariants.some(bodyOnlyFem);
+  const catalog = createDefaultStudyVariants().filter(v => !bodyOnly || v.spec.discretization !== "fem");
   const remaining = savedVariants.map((variant) => {
     const airbox = variant.spec.fem_airbox;
     const saved = airbox && airbox.mode == null

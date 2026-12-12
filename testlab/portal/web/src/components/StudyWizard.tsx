@@ -34,6 +34,7 @@ import type {
   StudySourceKind,
   StudyVariantConfigRecord,
 } from "@testlab/contracts";
+import PRESET_CATALOG from "../../../../catalog/repo-suites.json?raw";
 import PRESET_ANISENERGY_MX3 from "../../../../adapters/fullmag-scenarios/anisenergy-parity-convergence/reference.mx3?raw";
 import PRESET_ANISENERGY_PY from "../../../../adapters/fullmag-scenarios/anisenergy-parity-convergence/scenario.py?raw";
 import PRESET_REGIONAL_EXCHANGE_PY from "../../../../adapters/fullmag-scenarios/regional-exchange-spatial-convergence/scenario.py?raw";
@@ -43,9 +44,11 @@ import { buildTargetRevisionPayload, type TargetRevisionSelection } from "../mod
 import {
   appendWizardOraclePreset,
   autoAirboxIssue,
+  usesFemAirbox,
   buildAssertionsFromWizardCriteria,
   createFemPreviewRequest,
   createDefaultStudyVariants,
+  readWizardPreset,
   DEFAULT_STUDY_AIRBOX,
   getWizardSteps,
   createMx3TranslationScope,
@@ -125,35 +128,8 @@ const SWEEP_PRESETS: Record<
   },
 };
 
-const DEFAULT_REGIONAL_EXCHANGE_CRITERIA: readonly WizardCriterionDraft[] = [
-  {
-    id: "energy_relative",
-    metricKey: "energy_relative",
-    expectedValue: "0",
-    atol: "0.03",
-    rtol: "0",
-    unit: "1",
-    description: "Względny błąd energii wymiennej względem rozwiązania analitycznego <= 0.03",
-  },
-  {
-    id: "field_relative_l2",
-    metricKey: "field_relative_l2",
-    expectedValue: "0",
-    atol: "0.05",
-    rtol: "0",
-    unit: "1",
-    description: "Względny błąd L2 pola wymiennego H_ex względem rozwiązania analitycznego <= 0.05",
-  },
-  {
-    id: "amplitude_relative",
-    metricKey: "amplitude_relative",
-    expectedValue: "0",
-    atol: "0.01",
-    rtol: "0",
-    unit: "1",
-    description: "Względny błąd amplitudy fali spinowej względem rozwiązania analitycznego <= 0.01",
-  },
-];
+const ANISENERGY_PRESET = readWizardPreset(PRESET_CATALOG, "anisenergy-parity-convergence");
+const REGIONAL_PRESET = readWizardPreset(PRESET_CATALOG, "regional-exchange-spatial-convergence");
 
 export function StudyWizard(props: StudyWizardProps) {
   const [sourceKind, setSourceKind] = useState<StudySourceKind>("mx3");
@@ -216,16 +192,7 @@ export function StudyWizard(props: StudyWizardProps) {
       .catch(() => setCapabilities([]));
   }, []);
 
-  const hasEnabledAirboxFem = useMemo(
-    () =>
-      variants.some(
-        (v) =>
-          v.enabled &&
-          v.spec.discretization === "fem" &&
-          v.spec.fem_demag !== "fredkin_koehler",
-      ),
-    [variants],
-  );
+  const hasEnabledAirboxFem = variants.some(v => v.enabled && usesFemAirbox(v));
   const airboxIssue = hasEnabledAirboxFem ? autoAirboxIssue(airbox) : null;
 
   // Sync Airbox parameters into enabled FEM Airbox variants (pure state updaters)
@@ -235,7 +202,7 @@ export function StudyWizard(props: StudyWizardProps) {
       setAirbox(next);
       setVariants((prevVars) =>
         prevVars.map((v) =>
-          v.spec.discretization === "fem" && v.spec.fem_demag !== "fredkin_koehler"
+          usesFemAirbox(v)
             ? {
                 ...v,
                 spec: {
@@ -375,7 +342,10 @@ export function StudyWizard(props: StudyWizardProps) {
     setRenderedPlan(null);
     setTranslateError(null);
     setShowStep1CompareMx3(false);
+    setAirbox(DEFAULT_STUDY_AIRBOX);
+    setActiveScriptVariantId("fdm-cpu-fp64");
     if (preset === "clean") {
+      setVariants(createDefaultStudyVariants());
       setSourceKind("mx3");
       setScenarioId("");
       setTitle("");
@@ -389,6 +359,7 @@ export function StudyWizard(props: StudyWizardProps) {
       setCriteria(appendWizardOraclePreset([], "m_average", STARTER_CLEAN_MX3));
       setTranslation(null);
     } else if (preset === "anisenergy") {
+      setVariants(ANISENERGY_PRESET.variants);
       setSourceKind("mx3");
       setScenarioId("mx3-anisenergy-study");
       setTitle("Anisenergy — parytet MuMax3 vs Fullmag i zbieżność Δt");
@@ -415,15 +386,9 @@ export function StudyWizard(props: StudyWizardProps) {
       setObservablesPy(PRESET_REGIONAL_EXCHANGE_OBSERVABLES_PY);
       setIncludeMumax3Oracle(false);
       setSweepPreset("nx_spatial");
-      setCriteria([...DEFAULT_REGIONAL_EXCHANGE_CRITERIA]);
+      setCriteria(REGIONAL_PRESET.criteria);
+      setVariants(REGIONAL_PRESET.variants);
       setTranslation(null);
-      setVariants((prev) =>
-        prev.map((v) =>
-          v.variant_id === "fem-cpu-robin" || v.variant_id === "fdm-gpu-fp64"
-            ? { ...v, enabled: true }
-            : v,
-        ),
-      );
     }
   };
 

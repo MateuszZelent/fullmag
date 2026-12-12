@@ -32,6 +32,7 @@ import { testlabApi } from "../api/client";
 import { buildTargetRevisionPayload, type TargetRevisionSelection } from "../model/v2Helpers";
 import {
   autoAirboxIssue,
+  usesFemAirbox,
   initialStudyAirbox,
   mergeStudyVariantsWithDefaults,
   parseCustomSweepPoints,
@@ -239,16 +240,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
     (version.package_files ?? []).includes("reference.mx3") ||
     effectiveMx3Source.trim().length > 0;
 
-  const hasEnabledAirboxFem = useMemo(
-    () =>
-      variants.some(
-        (v) =>
-          v.enabled &&
-          v.spec.discretization === "fem" &&
-          v.spec.fem_demag !== "fredkin_koehler",
-      ),
-    [variants],
-  );
+  const hasEnabledAirboxFem = variants.some(v => v.enabled && usesFemAirbox(v));
   const airboxIssue = hasEnabledAirboxFem ? autoAirboxIssue(airbox) : null;
 
   const effectiveSweep = useMemo(() => {
@@ -355,7 +347,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
     setAirbox(mergedAirbox);
     setVariants((prev) =>
       prev.map((v) => {
-        if (v.spec.discretization !== "fem" || v.spec.fem_demag === "fredkin_koehler") {
+        if (!usesFemAirbox(v)) {
           return v;
         }
         return {
@@ -523,7 +515,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
       fidelity_diagnostics: (hasLiveDraftForVersion ? props.liveDraft?.translation?.diagnostics : null) ?? version.fidelity_diagnostics,
       test_level: version.test_level,
       purposes: version.purposes,
-      product_area: hasEnabledAirboxFem ? "fem" : version.product_area,
+      product_area: variants.some(v => v.enabled && v.spec.discretization === "fem") ? "fem" : version.product_area,
       evidence_tier: version.evidence_tier,
       execution_adapter: version.execution_adapter,
       requested_lane: version.requested_lane,

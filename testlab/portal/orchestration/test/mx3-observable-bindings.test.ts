@@ -5,11 +5,47 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { analyzeMx3Source, TestLabStore } from "../dist/index.js";
+import { analyzeMx3Source, renderVariantPlan, TestLabStore } from "../dist/index.js";
 
 const anisenergy = readFileSync(
   new URL("../../../adapters/fullmag-scenarios/anisenergy-parity-convergence/reference.mx3", import.meta.url), "utf8",
 );
+
+test("studies with disabled demag request body meshes with no FEM demagnetization solver", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../../catalog/repo-suites.json", import.meta.url), "utf8"));
+  for (const id of ["anisenergy-parity-convergence", "regional-exchange-spatial-convergence"]) {
+    const script = readFileSync(new URL("../../../adapters/fullmag-scenarios/" + id + "/scenario.py", import.meta.url), "utf8");
+    const variants = catalog.scenarios.find(s => s.scenario_id === id).default_variants;
+    const temporal = id.startsWith("anisenergy");
+    for (const study_py of temporal ? [script, analyzeMx3Source(anisenergy).study_py] : [script]) {
+      const { jobs } = renderVariantPlan({
+        study_py, variants, include_mumax3_oracle: false,
+        sweep_param_name: temporal ? "dt" : "nx", sweep_param_unit: temporal ? "fs" : "cells",
+        sweep_points: (temporal ? [40, 20, 10] : [8, 16, 32]).map(value => ({ value, label: String(value) })),
+      });
+      const fem = jobs.filter(j => j.spec.discretization === "fem");
+      assert.equal(fem.length, 6, id);
+      assert.deepEqual(new Set(fem.map(j => j.spec.device)), new Set(["cpu", "gpu"]));
+      for (const job of fem) {
+        assert.equal(job.blocked, false);
+        assert.ok(!job.spec.fem_demag && !job.spec.fem_airbox);
+        assert.match(job.effective_script, /# Target: fem\/(?:gpu|cpu)\/double \(demag disabled, body-only\)/);
+        assert.match(job.effective_script, /study\.disable_demag\(\)|study\.demag\(enabled=False\)/);
+        assert.doesNotMatch(job.effective_script, /study\.(?:airbox\.auto|fem_demag_solver)\(/);
+        if (temporal) {
+          assert.doesNotMatch(job.effective_script, /study\.universe\(/);
+        } else {
+          assert.match(job.effective_script, /study\.universe\(\s*mode="manual",\s*size=\(L, W, W\),[\s\S]*?padding=\(0\.0, 0\.0, 0\.0\)/);
+          assert.match(job.effective_script, /study\.pbc\(x=False, y=True, z=True/);
+          assert.match(job.effective_script, /rod\.mesh\(/);
+          const size = "maximum_element_size=" + 64 / job.spec.sweep_param_numeric! + "e-9";
+          assert.ok(job.effective_script.includes("study.universe.mesh(" + size + ")"));
+          assert.ok(job.effective_script.split("rod.mesh(")[1]!.split(")")[0]!.includes(size));
+        }
+      }
+    }
+  }
+});
 
 test("the oracle receives only an unambiguous energy expectation bound to the exact script", (t) => {
   const artifactsDir = mkdtempSync(path.join(tmpdir(), "fmv-oracle-binding-"));

@@ -76,8 +76,16 @@ jobs:
       - name: Run MuMax3 Zarr field-state input regressions
         run: python -B -m pytest -q packages/fullmag-py/tests/test_zarr_state_layouts.py
 
-      - name: Verify optimized regional convergence gate
+      - name: Set up Node for the FullMagValid TypeScript variant renderer
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.18.0
+          package-manager-cache: false
+
+      - name: Verify FullMagValid solver inputs and optimized regional convergence
         run: |
+          python -B -m unittest discover -s scripts -p test_fullmagvalid_anisenergy.py -v
+          python -B -m unittest discover -s scripts -p test_fullmagvalid_study_variants.py -v
           python -B -m unittest discover -s scripts -p test_fullmagvalid_regional_exchange.py -v
           python -B -m unittest discover -s scripts/benchmarks -p test_regional_fdm_fem_convergence.py -v
           python -B -m unittest discover -s scripts/benchmarks -p test_fdm_regional_drive_density_abi_checks.py -v

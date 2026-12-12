@@ -424,7 +424,32 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       assert.equal(regBody.scenario.status, "active");
       assert.equal(regBody.scenario.source_kind, "fullmag_python");
       assert.equal(regBody.scenario.study_family, "exchange_convergence");
-      assert.equal(regBody.scenario.latest_version.default_variants?.length, 4);
+      assert.deepEqual(regBody.scenario.latest_version.default_variants, anisVariants);
+      for (const study of [anisBody.scenario, regBody.scenario]) {
+        const submission = await fetch(`${baseUrl}/api/studies/${study.scenario_id}/campaigns`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            version_id: study.latest_version_id, target_commit: "d".repeat(40),
+            variants: study.latest_version.default_variants,
+          }),
+        });
+        assert.equal(submission.status, 201, submission.ok ? undefined : await submission.text());
+        const { campaign } = await submission.json() as { campaign: { run_ids: string[] } };
+        assert.equal(campaign.run_ids.length, 5);
+        const queued = campaign.run_ids.map(id => store.getRun(id)!.requested_solver_spec!);
+        const fem = queued.filter(spec => spec.discretization === "fem");
+        assert.deepEqual(new Set(fem.map(spec => spec.device)), new Set(["cpu", "gpu"]));
+        for (const spec of fem) {
+          assert.equal(spec.fem_demag, null);
+          assert.equal(spec.fem_airbox, null);
+          assert.equal(spec.precision, "double");
+          const file = store.readVersionPackageFile(study.latest_version_id, spec.script_path!);
+          assert.match(file!.content, /study\.disable_demag\(\)/);
+          assert.doesNotMatch(file!.content, /study\.(?:airbox\.auto|fem_demag_solver)\(/);
+          assert.equal(/study\.universe\(/.test(file!.content), study === regBody.scenario);
+        }
+      }
 
       const regFilesRes = await fetch(
         `${baseUrl}/api/versions/${encodeURIComponent(regBody.scenario.latest_version_id)}/files`,
