@@ -469,7 +469,27 @@ Przy porównaniu obcięć $K$ i $K+1$ solver śledzi podprzestrzeń bliskich wyk
 
 Przed interpolacją solver odejmuje pierwszą próbkę każdej składowej. Dzięki temu stałe namagnesowanie ma dokładnie zerową pochodną fazową. Rozwiązanie stacjonarne może opisywać wymuszenie podłużne w 2B. Autonomiczna orbita 2A musi mieć niezerową styczną fazową. Sam mnożnik równy jedności w punkcie równowagi nie dowodzi istnienia takiej orbity.
 
-W autonomicznym HBM pole zależy od fazy przez namagnesowanie. Reguła łańcuchowa daje $D_{\mathbf m}\mathbf H_{\rm eff}\,\partial_\theta\mathbf m_\star=\partial_\theta\mathbf H_{\rm eff}$. Solver różniczkuje próbki pola na nieparzystej siatce faz i porównuje otrzymaną wariację momentu Gilberta z wynikiem różnic centralnych o kroku `field_difference_step`. Jeżeli rozbieżność mieści się w oszacowaniu błędu różnicowania i w tolerancji Hilla, używa pochodnej spektralnej wzdłuż stycznej do orbity. Zachowuje pozostałe kierunki prostopadłe do tej stycznej. Przy zerowej szybkości fazowej lub niespójnych oszacowaniach zachowuje pełny wynik różnic centralnych. Ta operacja nie dotyczy wymuszonej orbity 2B ani przestrzennych wstęg TW.
+W autonomicznym HBM pole zależy od fazy przez namagnesowanie.
+Reguła łańcuchowa daje $D_{\mathbf m}\mathbf H_{\rm eff}\,\partial_\theta\mathbf m_\star=\partial_\theta\mathbf H_{\rm eff}$.
+W 2C ta sama tożsamość dotyczy momentu prądowego przy ustalonym prądzie
+danego punktu. Solver różniczkuje próbki obu wielkości na nieparzystej
+siatce faz i porównuje otrzymaną wariację prawej strony równania ruchu
+z niezależnymi różnicami centralnymi o kroku `field_difference_step`.
+
+Przy wspólnym obrocie spinów sprzężonych wymianą duże składniki
+pochodnej mogą się znosić. Dla unormowanego kierunku fazowego $v$
+i macierzy pochodnych $J$ w lokalnych bazach stycznych solver ocenia
+błąd zaokrąglenia wiersza $i$ względem sumy $\sum_j |J_{ij}v_j|$.
+Współczynnik tej sumy to mniejsza z wartości $8\epsilon_{\rm FP64}/h$
+i tolerancji residuum Hilla, gdzie $h$ jest krokiem różnicowania.
+Normę pozostałej rozbieżności kontrolujemy względem częstości orbity
+i normy wariacji spektralnej z uwzględnieniem błędu rzędu $h^2$.
+Po pozytywnej weryfikacji solver stosuje pochodną spektralną wzdłuż
+stycznej do orbity. Działanie operatora na kierunkach prostopadłych
+pozostaje bez zmian. Przy zerowej szybkości fazowej lub niespójnych
+oszacowaniach zachowujemy pełny wynik różnic centralnych.
+Reguła dotyczy autonomicznego HBM. Wymuszona orbita 2B i przestrzenne
+wstęgi TW mają odrębne operatory.
 
 Dla autonomicznych orbit HBM i TW przy $Q=0$ kierunek zmiany fazy może należeć do bloku Jordana. Błędy zaokrągleń potrafią wtedy rozszczepić neutralną wartość własną i zmienić kolejność modów. Solver rzutuje pochodną orbity na okresowy reper i sprawdza energię zachowaną w paśmie według tożsamości Parsevala. Jeżeli względny ubytek energii i względne residuum kierunku dla zerowego wykładnika nie przekraczają 64-krotności epsilonu maszynowego FP64, solver wydziela ten kierunek odbiciem Householdera. Zachowuje obliczony element diagonalny i zeruje tylko część pierwszej kolumny poniżej przekątnej. Po odwróceniu transformacji sprawdza wektory własne na pierwotnej macierzy Hilla.
 
@@ -637,7 +657,7 @@ FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A, 2B i 2C oraz
 | --- | --- | --- |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `solve_floquet_hill` | Składa i certyfikuje operator wariacyjny i widmo Hilla; rozdziela raw Q+h k0 dla 2A TW od principal-strip i temporalnych replik przy tym samym Q dla 2B. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `phase_reflector` | Wydziela potwierdzony kierunek fazowy 2A przy Q=0 i zachowuje kontrolę residuum względem oryginalnego operatora. |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `refine_autonomous_phase_jvp` | Porównuje pochodną pola wzdłuż autonomicznej orbity HBM z niezależną różnicą centralną. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `refine_autonomous_phase_jvp` | Sprawdza pochodną w kierunku fazy względem niezależnej różnicy centralnej z uwzględnieniem znoszenia składowych wymiany. |
 | `crates/fullmag-runner/src/native_fem/floquet_hill.rs` | `decode_floquet_spectrum` | Sprawdza rozmiar widma, siatkę, pracę operatora, residua oraz zgodność wykładników i mnożników. |
 | `examples/validation/_fem_spectral_certificates.py` | `check_hill_certificates` | Sprawdza spójność zapisanego widma i znaku wzrostu bez użycia biblioteki solvera. |
 | `examples/validation/check_fem_forced_2b_oracle.py` | `p1_bloch_exchange_eigenvalues` | Odtwarza wszystkie pasma wymiany P1 dla zadanego sektora Blocha. |

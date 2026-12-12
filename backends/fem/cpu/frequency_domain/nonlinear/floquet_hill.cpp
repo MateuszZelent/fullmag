@@ -924,8 +924,10 @@ bool refine_autonomous_phase_jvp(
     const std::size_t dof = 2u * orbit.spin_count;
     const auto weights = odd_phase_derivative_weights(n);
     const double h = problem.field_difference_step;
+    const double probe_roundoff = std::min(problem.hill_residual_rtol,
+        8.0 * std::numeric_limits<double>::epsilon() / h);
     const double tolerance = std::min(problem.hill_residual_rtol,
-        8.0 * (h * h + std::numeric_limits<double>::epsilon() / h));
+        8.0 * h * h + probe_roundoff);
     std::vector<double> direction(dof);
     std::vector<double> correction(dof);
     for (std::size_t phase = 0u; phase < n; ++phase) {
@@ -978,10 +980,23 @@ bool refine_autonomous_phase_jvp(
         double defect = 0.0;
         for (std::size_t row = 0u; row < dof; ++row) {
             scale = std::hypot(scale, correction[row]);
+            // On a stiff exchange stencil the large directional columns
+            // nearly cancel for a rigid rotation. Their centered-difference
+            // errors scale with |J| |v|, not the small net result |J v|.
+            // Charge only the roundoff of this row's contributing columns.
+            double column_scale = 0.0;
             for (std::size_t col = 0u; col < dof; ++col) {
-                correction[row] -= matrix[row * dof + col] * direction[col];
+                const double entry = matrix[row * dof + col];
+                column_scale += std::abs(entry * direction[col]);
+                correction[row] = std::fma(-entry, direction[col], correction[row]);
             }
-            defect = std::hypot(defect, correction[row]);
+            if (!std::isfinite(column_scale) || !std::isfinite(correction[row])) {
+                defect = std::numeric_limits<double>::infinity();
+                break;
+            }
+            const double excess = std::max(
+                0.0, std::abs(correction[row]) - probe_roundoff * column_scale);
+            defect = std::hypot(defect, excess);
         }
         if (std::isfinite(scale) && defect <= tolerance * scale) {
             for (std::size_t row = 0u; row < dof; ++row) {

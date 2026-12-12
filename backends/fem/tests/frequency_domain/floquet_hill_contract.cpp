@@ -953,18 +953,32 @@ bool auto_oscillator_checks_full_llgs_before_linearizing()
         bool omit_torque = false;
         bool freeze_efficiency = false;
         double reference = 0.0;
+        double exchange = 0.0;
     } model;
     const auto llgs = [](void *user, double current, std::size_t count, std::size_t spins,
                          const double *m, double *h, double *torque,
                          char *, std::size_t) noexcept {
-        if (spins != 1u) {
+        const auto &par = *static_cast<Model *>(user);
+        if (spins != (par.exchange > 0.0 ? 4u : 1u)) {
             return false;
         }
-        const auto &par = *static_cast<Model *>(user);
-        for (std::size_t i = 0u; i < 3u * count; i += 3u) {
+        for (std::size_t i = 0u; i < 3u * count * spins; i += 3u) {
             const double x = m[i], y = m[i + 1u], u = m[i + 2u];
             h[i] = h[i + 1u] = 0.0;
             h[i + 2u] = par.base + par.anisotropy * u;
+            if (spins == 4u) {
+                // A regular tetrahedron with identical nodal weights. Each
+                // exchange row annihilates the common rotation exactly in
+                // real arithmetic, but its three neighbors are large.
+                const std::size_t begin = i / 12u * 12u;
+                for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                    double neighbors = 0.0;
+                    for (std::size_t j = begin; j < begin + 12u; j += 3u) {
+                        if (j != i) neighbors += m[j + axis];
+                    }
+                    h[i + axis] += par.exchange * (neighbors - 3.0 * m[i + axis]);
+                }
+            }
             if (par.omit_torque) {
                 continue;
             }
@@ -981,18 +995,28 @@ bool auto_oscillator_checks_full_llgs_before_linearizing()
     for (std::size_t i = 0u; i < kPhaseCount; ++i) {
         phases[i] = kTwoPi * static_cast<double>(i) / static_cast<double>(kPhaseCount);
     }
-    for (double u : {0.25, 0.02}) {
+    struct Case { double u; double exchange; };
+    for (const Case sample : {Case{0.25, 0.0}, Case{0.02, 0.0},
+                              Case{0.0965, 60.0}, Case{0.0755, 60.0}}) {
+        const double u = sample.u;
         model.reference = u;
+        model.exchange = sample.exchange;
+        const std::size_t spins = model.exchange > 0.0 ? 4u : 1u;
         const double omega = model.base + model.anisotropy * u;
-        const auto orbit = circular_orbit(std::acos(u));
+        const auto cone = circular_orbit(std::acos(u));
+        std::vector<double> orbit(3u * kPhaseCount * spins);
+        for (std::size_t i = 0u; i < kPhaseCount * spins; ++i) {
+            std::copy_n(cone.data() + 3u * (i / spins), 3u, orbit.data() + 3u * i);
+        }
+        const std::vector<double> damping(spins, model.alpha);
         FloquetHillProblem problem{};
-        problem.spin_count = 1u;
+        problem.spin_count = spins;
         problem.phase_count = kPhaseCount;
         problem.hill_harmonics = 3u;
         problem.num_exponents = 2u;
         problem.phase_rad = phases.data();
         problem.orbit_m_aos = orbit.data();
-        problem.alpha_by_spin = &model.alpha;
+        problem.alpha_by_spin = damping.data();
         problem.gamma0_m_per_a_s = 1.0;
         problem.angular_frequency_rad_s = omega;
         problem.orbit_kind = FloquetHillOrbitKind::auto_oscillator_2c;
@@ -1017,6 +1041,17 @@ bool auto_oscillator_checks_full_llgs_before_linearizing()
                    "2C must recover the phase mode and the signed slope of the CPP branch")) {
             report_diagnostics("2C LLGS", status, result, error.data());
             return false;
+        }
+        if (spins == 4u) {
+            // The common motion has the same two leading exponents even
+            // when exchange makes the other six channels much stiffer.
+            // These points straddle the fold, where phase errors are amplified.
+            if (!check(result.goldstone_multiplier_distance < 1.0e-8,
+                       "stiff exchange must preserve the common phase near the CPP fold")) {
+                report_diagnostics("2C stiff CPP", status, result, error.data());
+                return false;
+            }
+            continue;
         }
         // A modified model can reproduce the very same orbit yet predict the
         // wrong stability. This guards the derivative, not just the DC value.

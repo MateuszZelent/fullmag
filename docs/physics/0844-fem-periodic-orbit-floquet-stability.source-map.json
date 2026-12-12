@@ -735,7 +735,7 @@
       "id": "phase-field-jvp",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
       "symbol": "refine_autonomous_phase_jvp",
-      "responsibility": "Porównuje pochodną pola wzdłuż autonomicznej orbity HBM z niezależną różnicą centralną."
+      "responsibility": "Sprawdza pochodną w kierunku fazy względem niezależnej różnicy centralnej z uwzględnieniem znoszenia składowych wymiany."
     },
     {
       "id": "hill-receipt",
