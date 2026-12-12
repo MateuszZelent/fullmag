@@ -9,6 +9,7 @@ from examples.validation.check_fem_autonomous_2c import (
     BIAS,
     GAMMA,
     check_palc_metric,
+    check_torque_support,
     check_turns,
     compare_point,
     current_cpp,
@@ -229,3 +230,27 @@ def test_palc_plane_uses_physical_volume_and_rejects_an_unweighted_step():
     records[2]["accepted_arc_step"] *= 1.1
     with pytest.raises(ValueError, match="PALC secant plane"):
         check_palc_metric(records, samples[:, :, None, :], np.ones(1))
+
+
+@pytest.mark.parametrize("sot", [False, True])
+def test_torque_is_bound_to_the_free_layer_and_never_acts_in_air(sot):
+    mask = np.array([True, True, True, True, True, False])
+    markers = [1, 1, 0]
+    torque = {
+        "target": {"object_id": "free"},
+        "active_node_mask": mask.tolist(),
+    }
+    if not sot:
+        torque["active_element_mask"] = [True, True, False]
+    check_torque_support(torque, mask, markers, sot=sot)
+    for target in (None, {"object_id": "free layer"}, {"object_id": "free", "region_id": "edge"}):
+        with pytest.raises(ValueError, match="stable ID"):
+            check_torque_support(torque | {"target": target}, mask, markers, sot=sot)
+    for changed in (None, mask.astype(int).tolist(), [True] * 6, [True] * 4 + [False] * 2):
+        with pytest.raises(ValueError, match="node mask"):
+            check_torque_support(torque | {"active_node_mask": changed}, mask, markers, sot=sot)
+    for changed in (None, [True, False, False], [True, True, True]):
+        if changed is None and sot:
+            continue
+        with pytest.raises(ValueError, match="element mask"):
+            check_torque_support(torque | {"active_element_mask": changed}, mask, markers, sot=sot)

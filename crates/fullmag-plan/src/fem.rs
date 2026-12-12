@@ -53,34 +53,41 @@ struct ResolvedFemRegionTextureOwnership<'a> {
     ownership: crate::region_textures::RegionTextureOwnership,
 }
 
-fn magnet_entry_matches_region_owner(
-    problem: &ProblemIR,
-    entry: &MagnetPlanningEntry,
-    owner_object: &str,
-) -> bool {
-    if plan_object_ids_match(&entry.magnet_name, owner_object)
-        || plan_object_ids_match(&entry.geometry_name, owner_object)
-    {
-        return true;
-    }
-    problem
-        .magnets
-        .iter()
-        .find(|magnet| magnet.name == entry.magnet_name)
-        .and_then(|magnet| magnet.object_id.as_deref())
-        .is_some_and(|object_id| plan_object_ids_match(object_id, owner_object))
-}
-
-fn magnet_entry_index_for_region_owner(
+fn magnet_entry_index_for_reference(
     problem: &ProblemIR,
     entries: &[MagnetPlanningEntry],
-    owner_object: &str,
+    reference: &str,
+    reference_kind: &str,
 ) -> Result<Option<usize>, PlanError> {
+    let mut canonical_names = BTreeSet::new();
+    if let Some(duplicate) = entries
+        .iter()
+        .find(|entry| !canonical_names.insert(entry.magnet_name.as_str()))
+    {
+        return Err(PlanError {
+            reasons: vec![format!(
+                "{reference_kind} '{reference}' cannot resolve duplicate canonical FEM magnet label '{}'",
+                duplicate.magnet_name
+            )],
+        });
+    }
     let matches = entries
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
-            magnet_entry_matches_region_owner(problem, entry, owner_object).then_some(index)
+            let stable_id = problem
+                .magnets
+                .iter()
+                .find(|magnet| magnet.name == entry.magnet_name)
+                .and_then(|magnet| magnet.object_id.as_deref());
+            let exact = stable_id == Some(reference)
+                || entry.magnet_name == reference
+                || entry.geometry_name == reference;
+            // `_geom` normalization is a compatibility alias for authored
+            // names; stable object IDs remain exact and are never suffix-folded.
+            let compatible_alias = plan_object_ids_match(&entry.magnet_name, reference)
+                || plan_object_ids_match(&entry.geometry_name, reference);
+            (exact || compatible_alias).then_some(index)
         })
         .collect::<Vec<_>>();
     match matches.as_slice() {
@@ -88,8 +95,7 @@ fn magnet_entry_index_for_region_owner(
         [index] => Ok(Some(*index)),
         _ => Err(PlanError {
             reasons: vec![format!(
-                "object region owner '{}' is ambiguous across FEM magnets [{}]",
-                owner_object,
+                "{reference_kind} '{reference}' is ambiguous across FEM magnets [{}]",
                 matches
                     .iter()
                     .map(|index| entries[*index].magnet_name.as_str())
@@ -98,6 +104,14 @@ fn magnet_entry_index_for_region_owner(
             )],
         }),
     }
+}
+
+fn magnet_entry_index_for_region_owner(
+    problem: &ProblemIR,
+    entries: &[MagnetPlanningEntry],
+    owner_object: &str,
+) -> Result<Option<usize>, PlanError> {
+    magnet_entry_index_for_reference(problem, entries, owner_object, "object region owner")
 }
 
 fn fem_owner_node_mask(
@@ -3326,6 +3340,8 @@ fn segment_node_indices(
 
 fn materialize_fem_spin_torque_target_masks(
     target: &fullmag_ir::RegionRefIR,
+    problem: &ProblemIR,
+    magnet_entries: &[MagnetPlanningEntry],
     mesh: &fullmag_ir::MeshIR,
     object_segments: &[fullmag_ir::FemObjectSegmentIR],
 ) -> Result<(Vec<bool>, Vec<bool>), PlanError> {
@@ -3336,13 +3352,26 @@ fn materialize_fem_spin_torque_target_masks(
             )],
         });
     }
+    let entry_index = magnet_entry_index_for_reference(
+        problem,
+        magnet_entries,
+        &target.object_id,
+        "FEM spin-torque target object_id",
+    )?
+    .ok_or_else(|| PlanError {
+        reasons: vec![format!(
+            "FEM spin-torque target object_id '{}' is not present in the resolved magnetic mesh",
+            target.object_id
+        )],
+    })?;
+    let entry = &magnet_entries[entry_index];
+    // Segment IDs are canonicalized to magnet names by remap_segment_object_ids.
+    // Match that canonical key only; stable-ID or geometry aliases here could
+    // accidentally select another magnet whose label equals the target ID.
     let matching = object_segments
         .iter()
         .filter(|segment| {
-            plan_object_ids_match(&segment.object_id, &target.object_id)
-                || segment.geometry_id.as_deref().is_some_and(|geometry_id| {
-                    plan_object_ids_match(geometry_id, &target.object_id)
-                })
+            segment.object_id != AIR_OBJECT_SEGMENT_ID && segment.object_id == entry.magnet_name
         })
         .collect::<Vec<_>>();
     if matching.is_empty() {
@@ -3387,6 +3416,44 @@ fn materialize_fem_spin_torque_target_masks(
 #[cfg(test)]
 mod spin_torque_target_tests {
     use super::*;
+
+    fn problem_and_entries() -> (ProblemIR, Vec<MagnetPlanningEntry>) {
+        let mut problem = ProblemIR::bootstrap_example();
+        let mut free = problem.magnets[0].clone();
+        free.name = "free layer".to_string();
+        free.object_id = Some("free".to_string());
+        free.region = "free layer".to_string();
+        let mut fixed = free.clone();
+        fixed.name = "fixed layer".to_string();
+        fixed.object_id = Some("fixed".to_string());
+        fixed.region = "fixed layer".to_string();
+        problem.magnets = vec![free.clone(), fixed.clone()];
+        let entry = |magnet_name: &str,
+                     geometry_name: &str,
+                     initial_magnetization: Option<fullmag_ir::InitialMagnetizationIR>| {
+            MagnetPlanningEntry {
+                magnet_name: magnet_name.to_string(),
+                geometry_name: geometry_name.to_string(),
+                object_translation: [0.0; 3],
+                texture_region_center_object: None,
+                texture_target_bounds_extent: None,
+                initial_magnetization,
+            }
+        };
+        let entries = vec![
+            entry(
+                &free.name,
+                "free layer_geom",
+                free.initial_magnetization.clone(),
+            ),
+            entry(
+                &fixed.name,
+                "fixed layer_geom",
+                fixed.initial_magnetization.clone(),
+            ),
+        ];
+        (problem, entries)
+    }
 
     fn mesh_with_two_tets() -> fullmag_ir::MeshIR {
         fullmag_ir::MeshIR {
@@ -3436,17 +3503,74 @@ mod spin_torque_target_tests {
             object_id: "free".to_string(),
             region_id: None,
         };
-        let segments = vec![segment("fixed", 0, 4, 0, 1), segment("free", 4, 4, 1, 1)];
+        let (problem, entries) = problem_and_entries();
+        let segments = vec![
+            segment("fixed layer", 4, 4, 1, 1),
+            segment("free layer", 0, 4, 0, 1),
+        ];
         let mesh = mesh_with_two_tets();
 
-        let (nodes, elements) = materialize_fem_spin_torque_target_masks(&target, &mesh, &segments)
-            .expect("resolved FEM object target");
+        let (nodes, elements) = materialize_fem_spin_torque_target_masks(
+            &target, &problem, &entries, &mesh, &segments,
+        )
+        .expect("stable ID resolves to the renamed magnet only");
 
         assert_eq!(
             nodes,
-            vec![false, false, false, false, true, true, true, true]
+            vec![true, true, true, true, false, false, false, false]
         );
-        assert_eq!(elements, vec![false, true]);
+        assert_eq!(elements, vec![true, false]);
+    }
+
+    #[test]
+    fn fem_spin_torque_target_rejects_name_and_geom_alias_collisions() {
+        let (mut problem, mut entries) = problem_and_entries();
+        problem.magnets[1].name = "free".to_string();
+        entries[1].magnet_name = "free".to_string();
+        let name_collision = magnet_entry_index_for_reference(
+            &problem,
+            &entries,
+            "free",
+            "FEM spin-torque target object_id",
+        )
+        .expect_err("stable ID cannot collide with another magnet label");
+        assert!(name_collision.reasons[0].contains("ambiguous across FEM magnets"));
+
+        let (problem, mut entries) = problem_and_entries();
+        entries[1].geometry_name = "free_geom".to_string();
+        let suffix_collision = magnet_entry_index_for_reference(
+            &problem,
+            &entries,
+            "free",
+            "FEM spin-torque target object_id",
+        )
+        .expect_err("stable ID cannot collide with another magnet's _geom alias");
+        assert!(suffix_collision.reasons[0].contains("ambiguous across FEM magnets"));
+
+        let (mut duplicate_label, mut entries) = problem_and_entries();
+        duplicate_label.magnets[1].name = "free layer".to_string();
+        entries[1].magnet_name = "free layer".to_string();
+        let duplicate_label = magnet_entry_index_for_reference(
+            &duplicate_label,
+            &entries,
+            "free",
+            "FEM spin-torque target object_id",
+        )
+        .expect_err("canonical segment labels must be unique");
+        assert!(duplicate_label.reasons[0].contains("duplicate canonical FEM magnet label"));
+
+        let (mut suffix_stable_id, unambiguous_entries) = problem_and_entries();
+        suffix_stable_id.magnets[1].object_id = Some("free_geom".to_string());
+        assert_eq!(
+            magnet_entry_index_for_reference(
+                &suffix_stable_id,
+                &unambiguous_entries,
+                "free",
+                "FEM spin-torque target object_id",
+            )
+            .expect("stable IDs are compared exactly"),
+            Some(0)
+        );
     }
 
     #[test]
@@ -3455,15 +3579,18 @@ mod spin_torque_target_tests {
             object_id: "free".to_string(),
             region_id: None,
         };
+        let (problem, entries) = problem_and_entries();
         let mut mesh = mesh_with_two_tets();
         mesh.element_markers = vec![1, 0];
         let segments = vec![
-            segment("free", 0, 4, 0, 1),
+            segment("free layer", 0, 4, 0, 1),
             segment(AIR_OBJECT_SEGMENT_ID, 4, 4, 1, 1),
         ];
 
-        let (nodes, elements) = materialize_fem_spin_torque_target_masks(&target, &mesh, &segments)
-            .expect("magnetic object target in a mesh with an air element");
+        let (nodes, elements) = materialize_fem_spin_torque_target_masks(
+            &target, &problem, &entries, &mesh, &segments,
+        )
+        .expect("stable magnetic target in a mesh with an air element");
 
         assert_eq!(nodes, vec![true, true, true, true, false, false, false, false]);
         assert_eq!(elements, vec![true, false]);
@@ -3475,11 +3602,14 @@ mod spin_torque_target_tests {
             object_id: "free".to_string(),
             region_id: Some("contact".to_string()),
         };
+        let (problem, entries) = problem_and_entries();
         let mesh = mesh_with_two_tets();
         let err = materialize_fem_spin_torque_target_masks(
             &target,
+            &problem,
+            &entries,
             &mesh,
-            &[segment("free", 0, 4, 0, 1)],
+            &[segment("free layer", 0, 4, 0, 1)],
         )
         .expect_err("FEM region target must not broaden silently to its object");
         assert!(err.reasons.iter().any(|reason| {
@@ -5059,6 +5189,26 @@ pub(crate) fn plan_fem(
         }
     }
 
+    // Validate owner aliases before field packing. In particular, a stable
+    // object ID must not also resolve to another magnet label or to an
+    // ambiguous `_geom`-normalized geometry alias.
+    for assignment in &problem.material_parameter_fields {
+        let _ = magnet_entry_index_for_reference(
+            problem,
+            &magnet_entries,
+            &assignment.owner_object,
+            "material parameter owner_object",
+        )?;
+    }
+    for region in problem.object_regions.iter().filter(|region| region.enabled) {
+        let _ = magnet_entry_index_for_reference(
+            problem,
+            &magnet_entries,
+            &region.owner_object,
+            "object region owner",
+        )?;
+    }
+
     let mut enable_exchange = false;
     let mut enable_demag = false;
     let mut external_field = None;
@@ -5987,6 +6137,8 @@ pub(crate) fn plan_fem(
         Some(target) => {
             let (nodes, elements) = materialize_fem_spin_torque_target_masks(
                 target,
+                problem,
+                &magnet_entries,
                 &mesh,
                 &object_segments,
             )?;
@@ -6021,6 +6173,8 @@ pub(crate) fn plan_fem(
         .map(|target| {
             materialize_fem_spin_torque_target_masks(
                 target,
+                problem,
+                &magnet_entries,
                 &mesh,
                 &object_segments,
             )

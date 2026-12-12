@@ -14985,6 +14985,91 @@ fn auto_oscillator_problem(torque: fullmag_ir::SpinTorqueModuleIR) -> ProblemIR 
         material.damping = 0.02;
         material.alpha_field = None;
     }
+    ir.backend_policy
+        .discretization_hints
+        .as_mut()
+        .and_then(|hints| hints.fem.as_mut())
+        .expect("2C fixture has FEM discretization hints")
+        .mesh = None;
+    ir.geometry.entries = vec![
+        GeometryEntryIR::Box {
+            name: "free layer_geom".to_string(),
+            size: [2.0, 1.0, 1.0],
+        },
+        GeometryEntryIR::Translate {
+            name: "fixed layer_geom".to_string(),
+            base: std::boxed::Box::new(GeometryEntryIR::Box {
+                name: "fixed layer_base".to_string(),
+                size: [2.0, 1.0, 1.0],
+            }),
+            by: [3.0, 0.0, 0.0],
+        },
+    ];
+    ir.regions = vec![
+        fullmag_ir::RegionIR {
+            name: "free layer".to_string(),
+            geometry: "free layer_geom".to_string(),
+        },
+        fullmag_ir::RegionIR {
+            name: "fixed layer".to_string(),
+            geometry: "fixed layer_geom".to_string(),
+        },
+    ];
+    let mut free = ir.magnets[0].clone();
+    free.object_id = Some("free".to_string());
+    free.name = "free layer".to_string();
+    free.region = "free layer".to_string();
+    free.initial_magnetization = Some(InitialMagnetizationIR::Uniform {
+        value: [0.0, 0.0, 1.0],
+    });
+    let mut fixed = free.clone();
+    fixed.object_id = Some("fixed".to_string());
+    fixed.name = "fixed layer".to_string();
+    fixed.region = "fixed layer".to_string();
+    ir.magnets = vec![free, fixed];
+    let mesh_asset = |geometry_name: &str, mesh_name: &str, x_offset: f64| {
+        fullmag_ir::FemMeshAssetIR {
+            geometry_name: geometry_name.to_string(),
+            mesh_source: None,
+            mesh: Some(fullmag_ir::MeshIR {
+                mesh_name: mesh_name.to_string(),
+                nodes: vec![
+                    [x_offset, 0.0, 0.0],
+                    [x_offset + 1.0, 0.0, 0.0],
+                    [x_offset, 1.0, 0.0],
+                    [x_offset, 0.0, 1.0],
+                ],
+                cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]),
+                element_markers: vec![1],
+                facets: fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![[0, 1, 2]]),
+                boundary_markers: vec![1],
+                periodic_boundary_pairs: Vec::new(),
+                periodic_node_pairs: Vec::new(),
+                per_domain_quality: std::collections::HashMap::new(),
+            }),
+        }
+    };
+    let assets = ir.geometry_assets.as_mut().expect("fixture has geometry assets");
+    assets.fem_mesh_assets = vec![
+        mesh_asset("free layer_geom", "free layer", 0.0),
+        mesh_asset("fixed layer_geom", "fixed layer", 3.0),
+    ];
+    ir.energy_terms = vec![fullmag_ir::EnergyTermIR::Exchange];
+    ir.material_parameter_fields
+        .push(fullmag_ir::MaterialParameterAssignmentIR {
+            assignment_id: "free_ku1_gradient".to_string(),
+            owner_object: "free".to_string(),
+            region_id: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::Ku1,
+            value: fullmag_ir::MaterialParameterFieldIR::Linear {
+                base: 1.0e4,
+                gradient: [1.0e3, 0.0, 0.0],
+                frame: fullmag_ir::RegionFrameIR::Object,
+                unit: Some("J/m^3".to_string()),
+            },
+            priority: 10,
+            conflict_policy: fullmag_ir::RegionConflictPolicyIR::Error,
+        });
     let dynamics = ir.study.dynamics().clone();
     ir.study = fullmag_ir::StudyIR::NonlinearDispersion {
         dynamics,
@@ -15010,7 +15095,7 @@ fn auto_oscillator_cpp(current_density: [f64; 3]) -> fullmag_ir::SpinTorqueModul
         schema_version: Some("slonczewski_torque.v1".to_string()),
         id: Some("cpp".to_string()),
         target: Some(fullmag_ir::RegionRefIR {
-            object_id: "strip".to_string(),
+            object_id: "free".to_string(),
             region_id: None,
         }),
         formula_version: "slonczewski.fullmag.v2".to_string(),
@@ -15037,7 +15122,7 @@ fn auto_oscillator_sot(
         schema_version: "prescribed_sot.v1".to_string(),
         id: "sot".to_string(),
         target: Some(fullmag_ir::RegionRefIR {
-            object_id: "strip".to_string(),
+            object_id: "free".to_string(),
             region_id: None,
         }),
         formula: fullmag_ir::PrescribedSotFormulaIR::FullmagV1 {
@@ -15075,10 +15160,26 @@ fn auto_oscillator_plans_signed_cpp_and_sot_with_lumped_exchange() {
         assert_eq!(fem.use_consistent_mass, Some(false));
         let contract = fem.spin_torque_contract.as_ref().unwrap();
         assert_eq!(contract.formula_version, expected_formula);
-        assert!(contract.active_node_mask.as_ref().unwrap().iter().any(|x| *x));
+        assert_eq!(
+            contract.active_node_mask,
+            Some(vec![true, true, true, true, false, false, false, false])
+        );
+        let ku1 = fem
+            .material
+            .ku_field
+            .as_ref()
+            .expect("stable owner ID must materialize its Ku1 gradient");
+        assert_eq!(ku1.len(), 8);
+        assert_ne!(ku1[0], ku1[1], "free-layer nodes must receive the gradient");
+        let base_ku1 = fem.material.uniaxial_anisotropy.unwrap_or(0.0);
+        assert!(
+            ku1[4..].iter().all(|value| *value == base_ku1),
+            "the free-layer gradient must not leak onto the disjoint fixed layer"
+        );
         if expected_formula == "slonczewski.fullmag.v2" {
             assert_eq!(fem.current_density, Some([0.0, 0.0, -2.0e11]));
             assert_eq!(contract.stack_normal, Some([0.0, 0.0, 1.0]));
+            assert_eq!(contract.active_element_mask, Some(vec![true, false]));
         } else {
             assert_eq!(fem.current_density, None);
             assert_eq!(contract.sot_current_density, Some(-2.0e11));

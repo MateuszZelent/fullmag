@@ -314,6 +314,25 @@ def compare_point(
     )
 
 
+def check_torque_support(torque, mask, markers, *, sot):
+    target = torque.get("target")
+    require(
+        isinstance(target, dict)
+        and target.get("object_id") == "free"
+        and target.get("region_id") is None,
+        "expected the stable ID of the whole free layer",
+    )
+    nodes = np.asarray(torque.get("active_node_mask"))
+    require(nodes.dtype == bool and np.array_equal(nodes, mask), "wrong torque node mask")
+    elements = torque.get("active_element_mask")
+    if not sot or elements is not None:
+        actual = np.asarray(elements)
+        require(
+            actual.dtype == bool and np.array_equal(actual, np.asarray(markers) == 1),
+            "wrong torque element mask",
+        )
+
+
 def check_plan(plan, info):
     stage = info["active_stage_id"]
     require(
@@ -360,13 +379,7 @@ def check_plan(plan, info):
         "anisotropy does not reproduce the example",
     )
     torque = plan["spin_torque_contract"]
-    if torque.get("active_node_mask") is not None:
-        require(np.array_equal(torque["active_node_mask"], mask), "wrong torque node mask")
-    if torque.get("active_element_mask") is not None:
-        require(
-            np.array_equal(torque["active_element_mask"], np.asarray(mesh["element_markers"]) == 1),
-            "wrong torque element mask",
-        )
+    check_torque_support(torque, mask, mesh["element_markers"], sot=sot)
     if sot:
         require(
             torque["formula_version"] == "prescribed_sot.fullmag.v1"
