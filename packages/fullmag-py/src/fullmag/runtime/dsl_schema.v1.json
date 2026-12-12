@@ -52437,7 +52437,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:266",
+      "description": "Promoted choices from fullmag/world.py:267",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -52481,7 +52481,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:263",
+      "description": "Promoted choices from fullmag/world.py:264",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -53289,7 +53289,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:254",
+      "description": "Promoted choices from fullmag/world.py:255",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -53311,7 +53311,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:265",
+      "description": "Promoted choices from fullmag/world.py:266",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -53331,7 +53331,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:264",
+      "description": "Promoted choices from fullmag/world.py:265",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -53347,7 +53347,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:253",
+      "description": "Promoted choices from fullmag/world.py:254",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -53652,6 +53652,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "7ac57a6480a26fd50cee707562f1ac46eca47651fc2e889ea807ae26b19d436a",
+  "schema_sha256": "d662fbe10e99e467652a284aa9e0593548dcfb1ab7e1c097b832d27639430550",
   "schema_version": "dsl_schema.v1"
 }
