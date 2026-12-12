@@ -6697,9 +6697,7 @@ pub(crate) fn plan_fem(
                     resolved_integrator: integrator,
                 }
             }),
-            fem_eigen_execution_resolution: None,
-            physics_graph: None,
-            gpu_selection: None,
+            ..Default::default()
         },
     })
 }
@@ -8641,10 +8639,8 @@ fn plan_fem_eigen_with_mechanics_proxy(
         },
         provenance: ProvenancePlanIR {
             notes: provenance_notes,
-            integrator_resolution: None,
             fem_eigen_execution_resolution: execution_resolution,
-            physics_graph: None,
-            gpu_selection: None,
+            ..Default::default()
         },
     })
 }
@@ -8965,10 +8961,7 @@ pub(crate) fn plan_fem_frequency_response(
         },
         provenance: ProvenancePlanIR {
             notes: provenance_notes,
-            integrator_resolution: None,
-            fem_eigen_execution_resolution: None,
-            physics_graph: None,
-            gpu_selection: None,
+            ..Default::default()
         },
     })
 }

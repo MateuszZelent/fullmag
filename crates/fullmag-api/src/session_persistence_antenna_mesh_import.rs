@@ -210,13 +210,7 @@ mod tests {
             output_plan: fullmag_ir::OutputPlanIR {
                 outputs: Vec::new(),
             },
-            provenance: fullmag_ir::ProvenancePlanIR {
-                notes: Vec::new(),
-                integrator_resolution: None,
-                fem_eigen_execution_resolution: None,
-                physics_graph: None,
-                gpu_selection: None,
-            },
+            provenance: fullmag_ir::ProvenancePlanIR::default(),
         };
         let mut scene = fullmag_authoring::SceneDocument::default();
         scene.revision = 1;

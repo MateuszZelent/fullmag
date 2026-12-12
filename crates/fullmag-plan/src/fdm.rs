@@ -2891,10 +2891,7 @@ fn plan_fdm_elastic_only(
                 ),
                 study_note,
             ],
-            integrator_resolution: None,
-            fem_eigen_execution_resolution: None,
-            physics_graph: None,
-            gpu_selection: None,
+            ..Default::default()
         },
     })
 }
@@ -4583,9 +4580,7 @@ pub(crate) fn plan_fdm(
                     resolved_integrator: integrator,
                 }
             }),
-            fem_eigen_execution_resolution: None,
-            physics_graph: None,
-            gpu_selection: None,
+            ..Default::default()
         },
     })
 }
@@ -6900,9 +6895,7 @@ pub(crate) fn plan_fdm_multilayer(
                     resolved_integrator: integrator,
                 }
             }),
-            fem_eigen_execution_resolution: None,
-            physics_graph: None,
-            gpu_selection: None,
+            ..Default::default()
         },
     })
 }
@@ -7262,10 +7255,7 @@ pub(crate) fn plan_fdm_bloch_slab_eigen(
             notes: vec![
                 "FDM CPU conservative Bloch slab using an open-space layered tensor".into(),
             ],
-            integrator_resolution: None,
-            fem_eigen_execution_resolution: None,
-            physics_graph: None,
-            gpu_selection: None,
+            ..Default::default()
         },
     })
 }
@@ -7358,10 +7348,7 @@ pub(crate) fn plan_fdm_eigen(
                 "FDM coupled magnon-phonon eigenmodes plan (coupled spectral execution active)"
                     .to_string(),
             ],
-            integrator_resolution: None,
-            fem_eigen_execution_resolution: None,
-            physics_graph: None,
-            gpu_selection: None,
+            ..Default::default()
         },
     })
 }
@@ -7447,10 +7434,7 @@ pub(crate) fn plan_fdm_frequency_response(
                 "FDM coupled magnon-phonon frequency-response plan (coupled spectral execution active)"
                     .to_string(),
             ],
-            integrator_resolution: None,
-            fem_eigen_execution_resolution: None,
-            physics_graph: None,
-            gpu_selection: None,
+            ..Default::default()
         },
     })
 }

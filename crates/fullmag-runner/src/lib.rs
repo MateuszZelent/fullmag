@@ -11905,13 +11905,7 @@ mod tests {
                     },
                 ],
             },
-            provenance: fullmag_ir::ProvenancePlanIR {
-                notes: Vec::new(),
-                integrator_resolution: None,
-                fem_eigen_execution_resolution: None,
-                physics_graph: None,
-                gpu_selection: None,
-            },
+            provenance: fullmag_ir::ProvenancePlanIR::default(),
         };
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
