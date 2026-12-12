@@ -680,6 +680,37 @@ class NonlinearAutoOscillatorStageTests(unittest.TestCase):
             self.assertEqual(actual_problem["study"], expected)
             self.assertEqual(actual_problem["spin_torque_modules"], expected_modules)
 
+    def test_cpp_torque_and_stage_keep_the_same_signed_current_after_export(self) -> None:
+        # The first current of the CPP fold example exceeds twelve significant
+        # digits. Rounding just the torque would invalidate the stage anchor.
+        current = -10223593474.790697
+        loaded = _load(
+            _AUTO_OSCILLATOR_BASE
+            + f"""
+study.spin_torque(fm.SlonczewskiSTT(
+    id="cpp", target=fm.RegionRef("film"), stack_normal=(0.0, 0.0, 1.0),
+    current_density=(0.0, 0.0, {current!r}), spin_polarization=(0.0, 0.0, -1.0),
+    degree=0.412345678901234, lambda_asymmetry=1.987654321098765,
+    epsilon_prime=0.012345678901234, free_layer_thickness_m=5.00000000001234e-9,
+))
+study.stages.add_nonlinear_auto_oscillator(
+    seed_angle_rad=0.3, frequency_seed_rad_s=2.1e10,
+    current_density_a_per_m2={current!r},
+)
+"""
+        )
+        expected = loaded.stages[0].problem.to_ir(include_geometry_assets=False)
+        for source in (
+            rewrite_loaded_problem_script(loaded)["rendered_source"],
+            render_scene_document_as_script(
+                build_scene_document_from_builder(export_builder_draft(loaded))
+            ),
+        ):
+            actual = _load(source).stages[0].problem.to_ir(include_geometry_assets=False)
+            self.assertEqual(actual["study"]["auto_oscillator"]["current_density_a_per_m2"], current)
+            self.assertEqual(actual["spin_torque_modules"][0]["current_density"][2], current)
+            self.assertEqual(actual["spin_torque_modules"], expected["spin_torque_modules"])
+
     def test_signed_scalar_sot_survives_as_signed_dc_current(self) -> None:
         loaded = _load(
             _AUTO_OSCILLATOR_BASE
