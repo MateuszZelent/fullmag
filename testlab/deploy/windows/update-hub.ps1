@@ -317,6 +317,56 @@ function Invoke-DirectorySwapOpWithRetry(
     }
 }
 
+function Remove-TreeSafely([string]$DirPath) {
+    if (-not (Test-Path -LiteralPath $DirPath)) { return }
+    # In Windows PowerShell 5.1, Remove-Item -Recurse can fail or traverse NTFS junctions.
+    # Unlink workspace reparse points directly via .NET before recursive removal.
+    $nmScope = Join-Path $DirPath "node_modules\@testlab"
+    if (Test-Path -LiteralPath $nmScope) {
+        foreach ($entry in @(Get-ChildItem -Force -LiteralPath $nmScope -ErrorAction SilentlyContinue)) {
+            if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                try { [System.IO.Directory]::Delete($entry.FullName, $false) } catch { }
+            }
+        }
+    }
+    Remove-Item -Recurse -Force -LiteralPath $DirPath
+}
+
+function Repair-WorkspaceJunctions([string]$AppDirPath) {
+    # On Windows, npm ci inside app-next creates NTFS directory junctions in node_modules\@testlab\*
+    # with absolute targets pointing at app-next\*. Moving app-next -> app leaves those junctions
+    # dangling (ERR_MODULE_NOT_FOUND). Relink every workspace junction to its live path under $AppDirPath.
+    $rootPkg = Read-JsonSafe (Join-Path $AppDirPath "package.json")
+    if (-not $rootPkg -or -not $rootPkg.workspaces) { return }
+    $repaired = 0
+    foreach ($wsRel in @($rootPkg.workspaces)) {
+        $wsPath = [System.IO.Path]::GetFullPath((Join-Path $AppDirPath ([string]$wsRel).Replace("/", "\")))
+        $wsPkg = Read-JsonSafe (Join-Path $wsPath "package.json")
+        if (-not $wsPkg -or -not $wsPkg.name) { continue }
+        $pkgName = ([string]$wsPkg.name).Trim()
+        if (-not $pkgName) { continue }
+        $linkPath = [System.IO.Path]::GetFullPath((Join-Path $AppDirPath ("node_modules\" + $pkgName.Replace("/", "\"))))
+        $linkParent = [System.IO.Path]::GetDirectoryName($linkPath)
+        if (-not (Test-Path -LiteralPath $linkParent)) {
+            New-Item -ItemType Directory -Path $linkParent -Force | Out-Null
+        }
+        $existingItem = Get-Item -Force -LiteralPath $linkPath -ErrorAction SilentlyContinue
+        if ($existingItem) {
+            if ($existingItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                [System.IO.Directory]::Delete($linkPath, $false)
+            } else {
+                Remove-Item -Recurse -Force -LiteralPath $linkPath
+            }
+        }
+        New-Item -ItemType Junction -Path $linkPath -Target $wsPath | Out-Null
+        if (-not (Test-Path -LiteralPath (Join-Path $linkPath "package.json"))) {
+            throw "Workspace junction '$pkgName' failed verification after relinking ($linkPath -> $wsPath)."
+        }
+        $repaired += 1
+    }
+    Write-UpdaterLog "Repaired $repaired npm workspace NTFS junctions under $AppDirPath."
+}
+
 function Get-HubHttpsHealthUri([string]$RootPath) {
     # install-hub.ps1 renders one explicit HTTPS site into the ACL-protected Caddyfile.
     # Read that resolved address so already-installed Hubs need no new env settings.
@@ -538,7 +588,7 @@ try {
 
     # 2. Extract ONLY <topDir>/testlab/** into clean app-next with strict path-traversal checks
     if (Test-Path -LiteralPath $appNextDir) {
-        Remove-Item -Recurse -Force -LiteralPath $appNextDir
+        Remove-TreeSafely -DirPath $appNextDir
     }
     New-Item -ItemType Directory -Path $appNextDir -Force | Out-Null
     $appNextFull = [System.IO.Path]::GetFullPath($appNextDir).TrimEnd("\") + "\"
@@ -669,7 +719,7 @@ try {
     if (Test-Path -LiteralPath $appPrevDir) {
         Invoke-DirectorySwapOpWithRetry -Label "remove app-prev" -RootPath $DataRoot -Operation {
             if (Test-Path -LiteralPath $appPrevDir) {
-                Remove-Item -Recurse -Force -LiteralPath $appPrevDir
+                Remove-TreeSafely -DirPath $appPrevDir
             }
         }
     }
@@ -683,6 +733,7 @@ try {
     Invoke-DirectorySwapOpWithRetry -Label "move app-next -> app" -RootPath $DataRoot -Operation {
         Move-Item -LiteralPath $appNextDir -Destination $appDir
     }
+    Repair-WorkspaceJunctions -AppDirPath $appDir
 
     # Re-apply strict inherited NTFS permissions so SYSTEM & Administrators own the swapped tree
     Invoke-NativeChecked {
@@ -717,7 +768,7 @@ try {
         $script:ServerStoppedForSwap = $true
         Stop-HubServerProcess -RootPath $DataRoot
         $failedDir = Join-Path $stagingDir "app-failed-$shortSha"
-        if (Test-Path -LiteralPath $failedDir) { Remove-Item -Recurse -Force -LiteralPath $failedDir -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $failedDir) { Remove-TreeSafely -DirPath $failedDir }
         if (Test-Path -LiteralPath $appDir) {
             Invoke-DirectorySwapOpWithRetry -Label "move failed app -> staging" -RootPath $DataRoot -Operation {
                 Move-Item -LiteralPath $appDir -Destination $failedDir
@@ -726,6 +777,7 @@ try {
         Invoke-DirectorySwapOpWithRetry -Label "restore app-prev -> app" -RootPath $DataRoot -Operation {
             Move-Item -LiteralPath $appPrevDir -Destination $appDir
         }
+        Repair-WorkspaceJunctions -AppDirPath $appDir
         $rollbackStart = [DateTimeOffset]::FromUnixTimeMilliseconds([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
         Start-ScheduledTask -TaskName "FullMagValid-Server"
         $script:ServerStoppedForSwap = $false
@@ -754,6 +806,7 @@ try {
             Invoke-DirectorySwapOpWithRetry -Label "catch restore app-prev -> app" -RootPath $DataRoot -Operation {
                 Move-Item -LiteralPath $appPrevDir -Destination $appDir
             }
+            Repair-WorkspaceJunctions -AppDirPath $appDir
         } catch {
             Write-UpdaterLog "ERROR: Could not restore $appPrevDir to ${appDir}: $($_.Exception.Message)"
         }
@@ -770,7 +823,7 @@ try {
         }
     }
     if (Test-Path -LiteralPath $appNextDir) {
-        Remove-Item -Recurse -Force -LiteralPath $appNextDir -ErrorAction SilentlyContinue
+        try { Remove-TreeSafely -DirPath $appNextDir } catch { }
     }
     if ($script:TargetSha) {
         $script:FailedTargetSha = $script:TargetSha

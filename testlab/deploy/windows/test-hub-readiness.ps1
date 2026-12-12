@@ -7,7 +7,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot 'update-hub.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count -ne 0) { throw ($errors -join "`n") }
 
-foreach ($name in @('Get-HubHttpsHealthUri', 'Wait-HubHealth', 'Restart-HubCaddy', 'Confirm-HubReadiness')) {
+foreach ($name in @('Read-JsonSafe', 'Remove-TreeSafely', 'Repair-WorkspaceJunctions', 'Get-HubHttpsHealthUri', 'Wait-HubHealth', 'Restart-HubCaddy', 'Confirm-HubReadiness')) {
     $def = $ast.Find({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -113,6 +113,28 @@ https://hub.example.org:8443 {
     $invalidRejected = $false
     try { Get-HubHttpsHealthUri -RootPath $tmpRoot } catch { $invalidRejected = $true }
     if (-not $invalidRejected) { throw 'No fallback to an insecure or guessed endpoint' }
+
+    # Real NTFS directory-junction swap test: simulate npm ci in app-next -> Move-Item app-next to app -> repair junctions.
+    $simNext = Join-Path $tmpRoot 'app-next'
+    $simApp = Join-Path $tmpRoot 'app'
+    $simWs = Join-Path $simNext 'portal\orchestration'
+    $simScope = Join-Path $simNext 'node_modules\@testlab'
+    New-Item -ItemType Directory -Force -Path $simWs, $simScope | Out-Null
+    Set-Content -LiteralPath (Join-Path $simNext 'package.json') -Value '{"name":"testlab","workspaces":["portal/orchestration"]}'
+    Set-Content -LiteralPath (Join-Path $simWs 'package.json') -Value '{"name":"@testlab/orchestration","version":"0.1.0"}'
+    New-Item -ItemType Junction -Path (Join-Path $simScope 'orchestration') -Target $simWs | Out-Null
+    Move-Item -LiteralPath $simNext -Destination $simApp
+    if (Test-Path -LiteralPath (Join-Path $simApp 'node_modules\@testlab\orchestration\package.json')) {
+        throw 'Expected moved app-next NTFS junction to be broken before Repair-WorkspaceJunctions'
+    }
+    Repair-WorkspaceJunctions -AppDirPath $simApp
+    if (-not (Test-Path -LiteralPath (Join-Path $simApp 'node_modules\@testlab\orchestration\package.json'))) {
+        throw 'Repair-WorkspaceJunctions must relink dangling workspace junctions to live app directory'
+    }
+    Remove-TreeSafely -DirPath $simApp
+    if (Test-Path -LiteralPath $simApp) {
+        throw 'Remove-TreeSafely must cleanly remove a swapped directory containing live workspace junctions'
+    }
 } finally {
     if (Test-Path -LiteralPath $tmpRoot) { Remove-Item -Recurse -Force -LiteralPath $tmpRoot }
 }

@@ -563,6 +563,7 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
     // update-hub.ps1 must self-heal legacy run-caddy.ps1 pointing at app/, wait for stopped server processes,
     // retry transient NTFS directory-swap locks, and always restart FullMagValid-Server in catch on failure.
     assert.match(updatePs1, /function\s+Repair-CaddyWorkingDirectory\b/);
+    assert.match(updatePs1, /function\s+Repair-WorkspaceJunctions\b/);
     assert.match(updatePs1, /function\s+Invoke-DirectorySwapOpWithRetry\b/);
     assert.match(updatePs1, /Wait-Process\b/);
     assert.match(updatePs1, /run-server\.ps1/);
