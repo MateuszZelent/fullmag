@@ -165,8 +165,42 @@ class FloquetStabilityStageTests(unittest.TestCase):
             loaded.stages[1].problem.to_ir(include_geometry_assets=False)["study"],
         )
 
-    def test_nonzero_q_requires_tw_orbit_and_axial_nonzero_carrier(self) -> None:
-        with self.assertRaisesRegex(ValueError, "nonzero modulation_q_grid.*tw_bloch_s2"):
+    def test_periodic_driven_2b_signed_q_is_pinned_and_round_trips(self) -> None:
+        loaded = _load(
+            _MAGNETIC_PREFIX
+            + "study.pbc(x=True)\n"
+            + "study.stages.add_nonlinear_frequency_response("
+            + "stage_id='orbit-2b', frequency_start_hz=1e9, frequency_stop_hz=2e9, "
+            + "excitation_field_a_per_m=(0.0, 100.0, 0.0), "
+            + "excitation_quadrature_field_a_per_m=(0.0, 0.0, 100.0))\n"
+            + "study.stages.add_floquet_stability("
+            + "stage_id='floquet', orbit_stage_id='orbit-2b', "
+            + "modulation_q_grid=[(1e7, 0.0, 0.0), (-1e7, 0.0, 0.0)])"
+        )
+        expected = loaded.stages[1].problem.to_ir(include_geometry_assets=False)["study"]
+        self.assertEqual(expected["orbit_method"], "hbm_s2")
+        self.assertEqual(
+            expected["modulation_q_grid"],
+            [[1e7, 0.0, 0.0], [-1e7, 0.0, 0.0]],
+        )
+
+        scene, config = _compiled_pipeline(loaded)
+        payload = config["study_pipeline"]["nodes"][1]["payload"]
+        self.assertEqual(payload["orbit_method"], "hbm_s2")
+        self.assertEqual(payload["modulation_q_grid"], expected["modulation_q_grid"])
+
+        for source in (
+            rewrite_loaded_problem_script(loaded)["rendered_source"],
+            render_scene_document_as_script(scene),
+        ):
+            replayed = _load(source)
+            self.assertEqual(
+                replayed.stages[1].problem.to_ir(include_geometry_assets=False)["study"],
+                expected,
+            )
+
+    def test_nonzero_q_requires_tw_or_forced_hbm_and_axial_nonzero_carrier(self) -> None:
+        with self.assertRaisesRegex(ValueError, "nonzero modulation_q_grid.*tw_bloch_s2.*driven hbm_s2"):
             _load(
                 _MAGNETIC_PREFIX
                 + "study.stages.add_nonlinear_dispersion("
@@ -206,10 +240,16 @@ class FloquetStabilityStageTests(unittest.TestCase):
         for q_grid in ([], [(0.0, 1.0)], [(0.0, float("nan"), 0.0)]):
             with self.subTest(q_grid=q_grid), self.assertRaises((ValueError, TypeError)):
                 FloquetStability(orbit_stage_id="orbit", modulation_q_grid=q_grid)
-        with self.assertRaisesRegex(ValueError, "nonzero modulation_q_grid.*tw_bloch_s2"):
+        with self.assertRaisesRegex(ValueError, "nonzero modulation_q_grid.*hbm_s2.*tw_bloch_s2"):
             FloquetStability(
                 orbit_stage_id="orbit", modulation_q_grid=[(0.0, 0.0, -1.0)]
             )
+        explicit_hbm = FloquetStability(
+            orbit_stage_id="orbit",
+            orbit_method="hbm_s2",
+            modulation_q_grid=[(0.0, 0.0, -1.0)],
+        )
+        self.assertEqual(explicit_hbm.to_ir()["orbit_method"], "hbm_s2")
         for overrides in (
             {"hill_harmonics": 0},
             {"hill_harmonics": 32},

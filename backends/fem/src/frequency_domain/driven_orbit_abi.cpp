@@ -139,10 +139,12 @@ DrivenOrbitBranchDecision stream_accepted_point(
     auto &workspace = *static_cast<AcceptedPointWorkspace *>(user_context);
     try {
         const auto &nodes = workspace.field.magnetic_nodes();
+        const auto &orbit_nodes = workspace.field.orbit_nodes();
+        const auto &spin_index_by_node = workspace.field.orbit_spin_index_by_node();
         const auto node_count = static_cast<std::size_t>(workspace.request.node_count);
         const auto output_phases = static_cast<std::size_t>(workspace.request.output_phase_count);
         const auto full_stride = 3 * node_count;
-        const auto active_stride = 3 * nodes.size();
+        const auto active_stride = 3 * orbit_nodes.size();
         if (orbit.seed_phase_count != output_phases ||
             orbit.output_phase_count != output_phases ||
             orbit.sampled_m_aos.size() != output_phases * active_stride ||
@@ -156,8 +158,16 @@ DrivenOrbitBranchDecision stream_accepted_point(
         std::vector<double> full_samples(output_phases * full_stride, 0.0);
         for (std::size_t phase = 0; phase < output_phases; ++phase) {
             for (std::size_t active = 0; active < nodes.size(); ++active) {
-                const auto full_offset = phase * full_stride + 3 * nodes[active];
-                const auto active_offset = phase * active_stride + 3 * active;
+                const auto node = nodes[active];
+                if (node >= spin_index_by_node.size() ||
+                    spin_index_by_node[node] >= orbit_nodes.size()) {
+                    write_error(error_message, error_capacity,
+                                "Driven FEM accepted point has a magnetic node without a periodic orbit class");
+                    return DrivenOrbitBranchDecision::callback_error;
+                }
+                const auto full_offset = phase * full_stride + 3 * node;
+                const auto active_offset = phase * active_stride +
+                    3 * spin_index_by_node[node];
                 std::copy_n(orbit.sampled_m_aos.data() + active_offset, 3,
                             full_samples.data() + full_offset);
             }
@@ -306,10 +316,12 @@ int fullmag_fem_backend_trace_driven_orbit_v1(
             return FULLMAG_FEM_ERR_UNAVAILABLE;
         }
         const auto &nodes = field.magnetic_nodes();
+        const auto &orbit_nodes = field.orbit_nodes();
         const auto full_stride = 3 * node_count;
-        const auto active_stride = 3 * nodes.size();
+        const auto active_stride = 3 * orbit_nodes.size();
         const auto output_phases = static_cast<std::size_t>(request->output_phase_count);
-        if (nodes.size() == 0 || output_phases > size_limit / active_stride) {
+        if (nodes.size() == 0 || orbit_nodes.empty() ||
+            output_phases > size_limit / active_stride) {
             fullmag_fem_set_handle_error(handle, "Driven FEM orbit active-node or output dimensions overflow");
             return FULLMAG_FEM_ERR_INVALID;
         }
@@ -321,8 +333,8 @@ int fullmag_fem_backend_trace_driven_orbit_v1(
             fullmag_fem_set_handle_error(handle, "Driven FEM orbit reference state does not match the FEM mesh");
             return FULLMAG_FEM_ERR_INTERNAL;
         }
-        for (std::size_t active = 0; active < nodes.size(); ++active) {
-            std::copy_n(reference_full.data() + 3 * nodes[active], 3,
+        for (std::size_t active = 0; active < orbit_nodes.size(); ++active) {
+            std::copy_n(reference_full.data() + 3 * orbit_nodes[active], 3,
                         reference_active.data() + 3 * active);
         }
         for (std::size_t phase = 0; phase < output_phases; ++phase) {
@@ -332,13 +344,14 @@ int fullmag_fem_backend_trace_driven_orbit_v1(
 
         DrivenFieldWorkspace field_workspace{field, {}, {}, {}};
         DrivenOrbitProblem problem{};
-        problem.spin_count = nodes.size();
+        problem.spin_count = orbit_nodes.size();
         problem.seed_phase_count = output_phases;
         problem.harmonics = request->harmonics;
         problem.phase_samples = request->phase_samples;
         problem.validation_samples = request->validation_samples;
         problem.output_phase_count = request->output_phase_count;
         problem.max_iterations = request->max_newton_iterations;
+        problem.periodic_cell = field.has_periodic_cell();
         problem.seed_m_aos = seed_active.data();
         problem.reference_m_aos = reference_active.data();
         problem.spin_action_j_s = field.spin_weights_j_s().data();

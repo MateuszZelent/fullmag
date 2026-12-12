@@ -9941,13 +9941,49 @@ int fullmag_fem_solve_dispersive_nep_v1(
     }
     const bool nonzero_k = k_rad_per_m != std::array<double, 3>{{0.0, 0.0, 0.0}};
     const uint32_t periodic_axis_mask = ext->periodic_axis_mask;
-    if (nonzero_k && desc->backend_handle->context.demag.enabled) {
-        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " does not yet support dynamic airbox demagnetization at nonzero Bloch k; periodic-cell NEP currently requires demag disabled");
+    const auto &context = desc->backend_handle->context;
+    if (nonzero_k && context.demag.enabled && periodic_axis_mask == 0u) {
+        fullmag_fem_set_handle_error(
+            desc->backend_handle,
+            std::string(entrypoint) + " requires an explicit periodic quotient for dynamic demagnetization at nonzero Bloch k");
         return FULLMAG_FEM_ERR_INVALID;
     }
-    if (periodic_axis_mask != 0u && desc->backend_handle->context.demag.enabled) {
-        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " does not yet qualify periodic-cell dynamic airbox demagnetization; use a no-demag periodic NEP or the existing isolated k=0 airbox path");
-        return FULLMAG_FEM_ERR_INVALID;
+    if (context.demag.enabled && periodic_axis_mask != 0u) {
+        if (periodic_axis_mask == 0x7u) {
+            fullmag_fem_set_handle_error(
+                desc->backend_handle,
+                std::string(entrypoint) + " periodic airbox demagnetization requires at least one open, nonperiodic axis");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (context.demag.realization != FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET) {
+            fullmag_fem_set_handle_error(
+                desc->backend_handle,
+                std::string(entrypoint) + " periodic airbox demagnetization requires explicit Dirichlet on Gamma_out; Robin is not supported by this NEP realization");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+#if FULLMAG_HAS_MFEM_STACK
+        const int64_t selector = context.poisson_demag.boundary_marker;
+        const auto &mesh = context.mesh;
+        if (selector <= 0 || selector > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
+            mesh.facet_types.empty() || mesh.facet_markers.size() != mesh.facet_types.size() ||
+            std::find(mesh.facet_markers.begin(), mesh.facet_markers.end(),
+                      static_cast<uint32_t>(selector)) == mesh.facet_markers.end() ||
+            mesh.periodic_boundary_marker_set.count(static_cast<uint32_t>(selector)) != 0u) {
+            fullmag_fem_set_handle_error(
+                desc->backend_handle,
+                std::string(entrypoint) + " periodic airbox Dirichlet requires an explicit marked Gamma_out disjoint from periodic seam markers");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+#endif
+        for (size_t axis = 0; axis < k_rad_per_m.size(); ++axis) {
+            if (k_rad_per_m[axis] != 0.0 &&
+                (periodic_axis_mask & (1u << static_cast<uint32_t>(axis))) == 0u) {
+                fullmag_fem_set_handle_error(
+                    desc->backend_handle,
+                    std::string(entrypoint) + " requires every nonzero Bloch component to lie on a periodic axis");
+                return FULLMAG_FEM_ERR_INVALID;
+            }
+        }
     }
 
     const auto &mesh = desc->backend_handle->context.mesh;

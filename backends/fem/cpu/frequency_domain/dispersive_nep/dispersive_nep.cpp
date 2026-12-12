@@ -50,6 +50,58 @@ bool is_zero_pivot_factorization_failure(const std::string &error)
     return error.find("phase 22 (factorize) failed with error=-4") != std::string::npos;
 }
 
+bool validate_dynamic_demag_blocks(const CoupledMagnonPolaronPencil &pencil, std::string &error)
+{
+    if (pencil.n_phi == 0) return true;
+    const int n_q = pencil.n_q;
+    const int n_phi = pencil.n_phi;
+    if (n_phi != pencil.n_phi_demag ||
+        pencil.P_phi.n_rows != n_phi || pencil.P_phi.n_cols != n_phi ||
+        pencil.A_phiq.n_rows != n_phi || pencil.A_phiq.n_cols != n_q ||
+        pencil.A_qphi.n_rows != n_q || pencil.A_qphi.n_cols != n_phi) {
+        error = "dispersive NEP dynamic demagnetization blocks have inconsistent dimensions";
+        return false;
+    }
+
+    const double hermitian_error = pencil.P_phi.hermitian_rel_error();
+    if (!std::isfinite(hermitian_error) || hermitian_error > 1.0e-10) {
+        error = "dispersive NEP dynamic Poisson block is not Hermitian in the original complex system";
+        return false;
+    }
+
+    // Validate A_qphi = -mu0 * A_phiq^H using sparse accumulation. This keeps
+    // the check proportional to the assembled nonzeros rather than allocating
+    // a dense q-by-phi comparison matrix.
+    const ComplexCsrMatrix adjoint = pencil.A_phiq.adjoint();
+    ComplexCsrBuilder reciprocity_builder(n_q, n_phi);
+    reciprocity_builder.reserve(static_cast<size_t>(pencil.A_qphi.nnz() + adjoint.nnz()));
+    for (int row = 0; row < n_q; ++row) {
+        for (int offset = pencil.A_qphi.row_offsets[static_cast<size_t>(row)];
+             offset < pencil.A_qphi.row_offsets[static_cast<size_t>(row + 1)]; ++offset) {
+            reciprocity_builder.add(
+                row,
+                pencil.A_qphi.col_indices[static_cast<size_t>(offset)],
+                pencil.A_qphi.values[static_cast<size_t>(offset)]);
+        }
+        for (int offset = adjoint.row_offsets[static_cast<size_t>(row)];
+             offset < adjoint.row_offsets[static_cast<size_t>(row + 1)]; ++offset) {
+            reciprocity_builder.add(
+                row,
+                adjoint.col_indices[static_cast<size_t>(offset)],
+                magnon_polaron::kMu0 * adjoint.values[static_cast<size_t>(offset)]);
+        }
+    }
+    const ComplexCsrMatrix reciprocity_residual = reciprocity_builder.finalize(true);
+    const double reciprocity_scale = pencil.A_qphi.frobenius_norm() +
+        magnon_polaron::kMu0 * pencil.A_phiq.frobenius_norm() + 1.0e-300;
+    const double reciprocity_error = reciprocity_residual.frobenius_norm() / reciprocity_scale;
+    if (!std::isfinite(reciprocity_error) || reciprocity_error > 1.0e-10) {
+        error = "dispersive NEP magnetostatic coupling is not reciprocal in the original complex system";
+        return false;
+    }
+    return true;
+}
+
 ComplexCsrMatrix linear_combination(
     const ComplexCsrMatrix &a,
     Complex scale_a,
@@ -410,7 +462,8 @@ bool certify_original_schur_operator(
 
     std::vector<Complex> phi;
     if (n_phi > 0) {
-        if (pencil.P_phi_s.n_rows != n_phi || pencil.A_phiq_s.n_rows != n_phi ||
+        if (pencil.P_phi_s.n_rows != n_phi || pencil.P_phi_s.n_cols != n_phi ||
+            pencil.A_phiq_s.n_rows != n_phi ||
             pencil.A_phiq_s.n_cols != n_q || pencil.A_qphi_s.n_rows != n_q ||
             pencil.A_qphi_s.n_cols != n_phi) {
             error = "dispersive NEP magnetic Poisson Schur blocks have inconsistent dimensions";
@@ -423,6 +476,24 @@ bool certify_original_schur_operator(
         for (Complex &value : rhs_phi) value = -value;
         if (!phi_factor.solve(rhs_phi, phi, error)) return false;
         for (Complex &value : phi) value *= pencil.scales.phi_ref_a;
+
+        // Independently certify the reconstructed potential against the
+        // original, unscaled P1 Poisson equation used by the complex Schur.
+        // The certificate ABI's existing max_block_residual also includes the
+        // descriptor phi block residual; this remains a separately gated NEP
+        // reconstruction check without changing the v1 ABI layout.
+        std::vector<Complex> p_phi_phi;
+        std::vector<Complex> a_phi_q;
+        pencil.P_phi.spmv(phi, p_phi_phi);
+        pencil.A_phiq.spmv(q, a_phi_q);
+        std::vector<Complex> potential_residual(static_cast<size_t>(n_phi));
+        for (int i = 0; i < n_phi; ++i) {
+            potential_residual[static_cast<size_t>(i)] =
+                p_phi_phi[static_cast<size_t>(i)] + a_phi_q[static_cast<size_t>(i)];
+        }
+        const double potential_scale = pencil.P_phi.frobenius_norm() * vector_norm(phi) +
+            pencil.A_phiq.frobenius_norm() * vector_norm(q) + 1.0e-300;
+        certificate.potential_backward_error = vector_norm(potential_residual) / potential_scale;
     }
 
     std::vector<Complex> z_m;
@@ -469,6 +540,7 @@ bool certify_original_schur_operator(
         : 0.0;
     return std::isfinite(certificate.backward_error) &&
            std::isfinite(certificate.acoustic_backward_error) &&
+           std::isfinite(certificate.potential_backward_error) &&
            std::isfinite(certificate.pole_separation) &&
            std::isfinite(certificate.magnetic_participation);
 }
@@ -501,10 +573,6 @@ bool solve(
     }
     const bool gamma_sector =
         pencil.k_rad_per_m == std::array<double, 3>{0.0, 0.0, 0.0};
-    if (!gamma_sector && pencil.n_phi_demag > 0) {
-        error = "dispersive NEP nonzero-k periodic-cell solves do not yet support dynamic airbox demagnetization";
-        return false;
-    }
     if (pencil.n_q <= 0 || pencil.n_u <= 0 || pencil.n_p != 0 || pencil.n_phi_e != 0 ||
         pencil.n_phi != pencil.n_phi_demag || !(pencil.scales.omega_ref_rad_s > 0.0)) {
         error = "dispersive NEP v1 supports magnetic q, finite elastic u, magnetostatic potential, and P1/P1 displacement only";
@@ -514,6 +582,7 @@ bool solve(
         error = "FEM dispersive NEP pole certification supports up to 4096 free displacement DOFs";
         return false;
     }
+    if (!validate_dynamic_demag_blocks(pencil, error)) return false;
     const bool real_coefficients = coefficients_are_real(pencil);
     if (gamma_sector && !real_coefficients) {
         error = "dispersive NEP at k=0 requires real finite-slab coefficients";
@@ -595,11 +664,12 @@ bool solve(
         const double passive_tolerance = 1.0e-12 * std::max(std::abs(omega_real), 1.0);
         const bool schur_ok = certificate.backward_error <= options.backward_error_tol;
         const bool acoustic_ok = certificate.acoustic_backward_error <= options.backward_error_tol;
+        const bool potential_ok = certificate.potential_backward_error <= options.backward_error_tol;
         const bool pole_separated = certificate.pole_separation >= kMinRelativePoleSeparation;
         const bool magnetic = certificate.magnetic_participation >= options.min_magnetic_participation;
         const bool passive = mode.omega_rad_s.imag() >= -passive_tolerance;
-        const bool real_symmetry = gamma_sector && real_coefficients && schur_ok && acoustic_ok;
-        if (!schur_ok || !acoustic_ok || !pole_separated || !magnetic || !passive ||
+        const bool real_symmetry = gamma_sector && real_coefficients && schur_ok && acoustic_ok && potential_ok;
+        if (!schur_ok || !acoustic_ok || !potential_ok || !pole_separated || !magnetic || !passive ||
             (gamma_sector && !real_symmetry)) {
             ++out.candidates_rejected;
             continue;

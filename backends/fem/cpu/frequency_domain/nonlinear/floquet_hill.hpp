@@ -55,6 +55,21 @@ struct FloquetHillBlochFieldCallback {
         std::size_t error_capacity) noexcept = nullptr;
 };
 
+struct FloquetHillPeriodicCellBlochFieldCallback {
+    void *user_context = nullptr;
+    bool (*evaluate_batch)(
+        void *user_context,
+        const double modulation_q_xyz_rad_per_m[3],
+        std::size_t phase_count,
+        std::size_t spin_count,
+        const double *phase_rad,
+        const double *base_magnetization_aos,
+        const std::complex<double> *delta_magnetization_aos,
+        std::complex<double> *delta_effective_field_aos,
+        char *error_message,
+        std::size_t error_capacity) noexcept = nullptr;
+};
+
 struct FloquetHillProblem {
     std::size_t spin_count = 0;
     std::size_t phase_count = 0;
@@ -97,6 +112,14 @@ struct FloquetHillProblem {
     bool fixed_q_bloch = false;
     double modulation_q_rad_per_m = 0.0;
     FloquetHillBlochFieldCallback bloch_field{};
+
+    // Independent spatial Bloch vector for a forced 2B periodic unit cell.
+    // The same signed Q is applied to every temporal harmonic. Unlike the TW
+    // route above, this route uses principal Floquet exponents and certifies
+    // temporal replicas at the same Q.
+    bool periodic_cell_bloch = false;
+    std::array<double, 3> periodic_cell_modulation_q_xyz_rad_per_m{};
+    FloquetHillPeriodicCellBlochFieldCallback periodic_cell_bloch_field{};
 };
 
 struct FloquetHillResult {
@@ -126,10 +149,10 @@ struct FloquetHillResult {
     // -1 when no autonomous 2A Goldstone check is applicable.
     double goldstone_multiplier_distance = -1.0;
 
-    // Legacy Q=0 results use the principal Floquet strip [-omega/2, omega/2).
-    // Fixed-Q Bloch results retain raw exponents because temporal sideband
-    // shifts change the physical Q when the carrier k0 is nonzero. Multipliers
-    // are exp(2*pi*mu/omega) in both routes.
+    // Legacy Q=0 and periodic-cell forced-2B results use the principal Floquet
+    // strip [-omega/2, omega/2). Fixed-Q TW-Bloch-S2 2A results retain raw
+    // exponents because temporal sideband shifts change physical Q when k0 is
+    // nonzero. Multipliers are exp(2*pi*mu/omega) in all routes.
     std::vector<std::complex<double>> exponents_s_inv;
     std::vector<std::complex<double>> multipliers;
 };

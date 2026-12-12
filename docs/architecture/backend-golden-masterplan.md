@@ -703,14 +703,19 @@ Używa operatora pola źródłowego FEM, bazy stycznej i pochodnej bazy po
 fazie. Runner weryfikuje powiązanie ze źródłowym etapem i publikuje wykładniki
 oraz mnożniki w kolejności punktów źródłowych i żądanych sektorów.
 W falowodzie TW 2A przyrost pola przekroju uwzględnia liczby falowe
-$Q+h k_0$ harmonicznych kartezjańskich. Skończone orbity HBM 2A/2B
-korzystają z toru czasowego w sektorze $Q=0$.
+$Q+h k_0$ harmonicznych kartezjańskich. W okresowej komórce 2B źródłowy HBM
+rozwiązuje pełne wymuszone LLG w sektorze Gamma. Wariacyjny operator stosuje
+przestrzenną więź Blocha $C(Q)$ do każdej harmonicznej czasowej przy tym
+samym $Q$. Skończone orbity HBM 2A/2B korzystają z sektora $Q=0$.
 
 `backends/fem/cpu/frequency_domain/dispersive_nep/` korzysta z istniejących
 bloków magnonu-polaronu FEM i weryfikuje pary własne na zespolonym operatorze
 Schura po eliminacji elastycznej. Okresowa komórka używa wspólnych szwów
 magnetycznych i sprężystych oraz zespolonego gradientu Blocha w obu blokach.
-Planner rozwiązuje jawne żądanie na FEM CPU,
+Jeśli w komórce włączono demagnetyzację, ten sam gradient i te same szwy
+obowiązują w dynamicznym bloku potencjału z warunkiem Dirichleta na
+certyfikowanej zewnętrznej granicy airboxu. Pole statyczne pozostaje w
+sektorze Gamma. Planner rozwiązuje jawne żądanie na FEM CPU,
 a runner sprawdza certyfikat statycznej równowagi i zapisuje widmo oraz pola
 modów. Kontrakty fizyczne zawierają
 [nota 0844](../physics/0844-fem-periodic-orbit-floquet-stability.md)

@@ -44,7 +44,8 @@
         "Kuq",
         "Kuu",
         "Duu",
-        "Muu"
+        "Muu",
+        "t"
       ],
       "sources": [
         "pencil"
@@ -76,6 +77,61 @@
       "sources": [
         "pencil",
         "nep-plan"
+      ]
+    },
+    {
+      "id": "dispersive-demag-schur",
+      "symbols": [
+        "Pphi",
+        "deltaphi",
+        "Aphiq",
+        "Aqphi",
+        "Zm",
+        "Aqq",
+        "Gqq",
+        "Dqq",
+        "mu0",
+        "Omega",
+        "OmegaFM",
+        "varphi",
+        "Ms",
+        "N",
+        "eb",
+        "Gammaout",
+        "dV"
+      ],
+      "sources": [
+        "pencil",
+        "dynamic-demag",
+        "schur-cert",
+        "mode-residual",
+        "scenario-bloch-demag",
+        "oracle-demag"
+      ]
+    },
+    {
+      "id": "dispersive-demag-reciprocity",
+      "symbols": [
+        "Pphi",
+        "Aphiq",
+        "k"
+      ],
+      "sources": [
+        "dynamic-demag"
+      ]
+    },
+    {
+      "id": "dispersive-demag-equilibrium",
+      "symbols": [
+        "Hdemag0",
+        "m0",
+        "k",
+        "Gammaout",
+        "HdemagOperator"
+      ],
+      "sources": [
+        "static-demag",
+        "dynamic-demag"
       ]
     }
   ],
@@ -199,6 +255,102 @@
       "latex": "$\\mathbf u_0$",
       "meaning": "Przemieszczenie statyczne w komórce.",
       "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "Pphi",
+      "latex": "$P_{\\phi}(\\mathbf k)$",
+      "meaning": "Hermitowska sztywność Poissona dla obwiedni Blocha.",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "deltaphi",
+      "latex": "$\\delta\\phi_{\\mathbf k}$",
+      "meaning": "Dynamiczna perturbacja potencjału magnetostatycznego.",
+      "si_unit": "$\\mathrm A$"
+    },
+    {
+      "id": "Aphiq",
+      "latex": "$A_{\\phi q}(\\mathbf k)$",
+      "meaning": "Sprzężenie źródła potencjału z perturbacją magnetyzowania.",
+      "si_unit": "$\\mathrm{A\\,m}$"
+    },
+    {
+      "id": "Aqphi",
+      "latex": "$A_{q\\phi}(\\mathbf k)$",
+      "meaning": "Sprzężenie potencjału z równaniem magnetycznym równe $-\\mu_0 A_{\\phi q}^H$.",
+      "si_unit": "$\\mathrm{J\\,A^{-1}}$"
+    },
+    {
+      "id": "mu0",
+      "latex": "$\\mu_0$",
+      "meaning": "Przenikalność magnetyczna próżni.",
+      "si_unit": "$\\mathrm{N\\,A^{-2}}$"
+    },
+    {
+      "id": "Omega",
+      "latex": "$\\Omega$",
+      "meaning": "Dziedzina Poissona obejmująca próbkę i airbox.",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "OmegaFM",
+      "latex": "$\\Omega_{\\mathrm{FM}}$",
+      "meaning": "Ferromagnetyczna część dziedziny Poissona.",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "varphi",
+      "latex": "$\\varphi_i$",
+      "meaning": "Skalarna funkcja bazowa obwiedni potencjału.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "Ms",
+      "latex": "$M_s$",
+      "meaning": "Magnetyzacja nasycenia.",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "N",
+      "latex": "$N_j$",
+      "meaning": "Skalarna funkcja bazowa dla stopnia swobody magnetycznego.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "eb",
+      "latex": "$\\mathbf e_{b,j}$",
+      "meaning": "Wektor bazy stycznej $b$ w węźle $j$.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "Hdemag0",
+      "latex": "$\\mathbf H_{\\mathrm{demag},0}$",
+      "meaning": "Statyczne pole demagnetyzujące obliczone dla dostarczonej równowagi w sektorze Gamma.",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "Gammaout",
+      "latex": "$\\Gamma_{\\mathrm{out}}$",
+      "meaning": "Oznaczona nieperiodyczna zewnętrzna granica obszaru Poissona.",
+      "si_unit": "$\\mathrm{m^2}$"
+    },
+    {
+      "id": "HdemagOperator",
+      "latex": "$\\mathcal H_{\\mathrm{demag}}$",
+      "meaning": "Operator obliczający statyczne pole demagnetyzujące z konfiguracji magnetyzowania.",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "dV",
+      "latex": "$dV$",
+      "meaning": "Miara objętościowa w słabym zapisie trójwymiarowym.",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "t",
+      "latex": "$t$",
+      "meaning": "Czas fizyczny w konwencji fazorowej.",
+      "si_unit": "$\\mathrm s$"
     }
   ],
   "sources": [
@@ -249,6 +401,48 @@
       "path": "examples/validation/fem_dispersive_nep_bloch_slab.py",
       "symbol": "study",
       "responsibility": "Sprawdza rozszczepienie magnetosprężyste przy obu znakach k."
+    },
+    {
+      "id": "scenario-bloch-demag",
+      "path": "examples/validation/fem_dispersive_nep_bloch_slab_dynamic_demag.py",
+      "symbol": "study",
+      "responsibility": "Dostarcza wspólną równowagę i próbki Gamma, +k, -k z dynamicznym demagiem."
+    },
+    {
+      "id": "oracle-demag",
+      "path": "examples/validation/check_fem_periodic_demag_nep_oracle.py",
+      "symbol": "main",
+      "responsibility": "Niezależnie sprawdza kapsle Dirichleta, dyspersję dipolową i koniugację sektorów."
+    },
+    {
+      "id": "dynamic-demag",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp",
+      "symbol": "assemble_coupled_magnon_polaron_3d",
+      "responsibility": "Montuje P1 bloki Poissona i magnetyczne ze wspólnym operatorem Blocha oraz jawnym outer Dirichletem."
+    },
+    {
+      "id": "schur-cert",
+      "path": "backends/fem/cpu/frequency_domain/dispersive_nep/dispersive_nep.cpp",
+      "symbol": "certify_original_schur_operator",
+      "responsibility": "Sprawdza oryginalny zespolony Schur i nieprzeskalowane rozwiązanie potencjału."
+    },
+    {
+      "id": "static-demag",
+      "path": "backends/fem/cpu/mfem/interactions/demag.cpp",
+      "symbol": "compute_fresh_demag_field_for_magnetization",
+      "responsibility": "Oblicza pole równowagi w sektorze Gamma z bieżącą realizacją statycznego airbox Poissona."
+    },
+    {
+      "id": "mode-residual",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp",
+      "symbol": "unscale_and_certify_mode",
+      "responsibility": "Mierzy oryginalny nieprzeskalowany residual bloku potencjału."
+    },
+    {
+      "id": "static-space",
+      "path": "backends/fem/cpu/mfem/interactions/demag_poisson_lifecycle.cpp",
+      "symbol": "context_initialize_poisson",
+      "responsibility": "Wybiera statyczną przestrzeń potencjału P2 albo P1 zależnie od geometrii i redukcji tie."
     }
   ],
   "public_api": {

@@ -96,6 +96,158 @@ mod tests {
 }
 
 impl NativeFemBackend {
+    pub(crate) fn solve_periodic_bloch_floquet_hill(
+        &mut self,
+        orbit: &[[f64; 3]],
+        options: &FloquetOrbitOptions,
+        modulation_q_xyz_rad_per_m: [f64; 3],
+        interrupt: Option<&AtomicBool>,
+    ) -> Result<FloquetSpectrum, RunError> {
+        let invalid = |message: &str| RunError {
+            message: message.to_string(),
+        };
+        let node_count = self.magnetic_node_mask.len();
+        let active_node_count = self
+            .magnetic_node_mask
+            .iter()
+            .filter(|&&active| active)
+            .count();
+        if self.is_gpu_device
+            || options.autonomous
+            || options.rf_cos_a_per_m == [0.0; 3] && options.rf_sin_a_per_m == [0.0; 3]
+            || active_node_count == 0
+            || options.phase_count.checked_mul(node_count) != Some(orbit.len())
+            || modulation_q_xyz_rad_per_m.iter().any(|q| !q.is_finite())
+        {
+            return Err(invalid(
+                "periodic Bloch Floquet requires a finite signed Q, driven orbit, nonzero RF pump and native CPU context",
+            ));
+        }
+        let size = 2 * options.num_exponents as usize;
+        let mut mu = vec![0.0; size];
+        let mut rho = vec![0.0; size];
+        let mut cert = ffi::fullmag_fem_floquet_hill_certificate_v1::default();
+        let (interrupt_poll, interrupt_user_data) =
+            interrupt.map_or((None, std::ptr::null_mut()), |flag| {
+                (
+                    Some(
+                        Self::poll_atomic_interrupt_flag
+                            as unsafe extern "C" fn(*mut c_void) -> i32,
+                    ),
+                    flag as *const AtomicBool as *mut c_void,
+                )
+            });
+        let request = ffi::fullmag_fem_floquet_hill_request_v1 {
+            abi_version: ffi::FULLMAG_FEM_FLOQUET_HILL_ABI_V1,
+            struct_size: size_of::<ffi::fullmag_fem_floquet_hill_request_v1>() as u32,
+            orbit_kind: ffi::FULLMAG_FEM_FLOQUET_HILL_ORBIT_DRIVEN_2B,
+            hill_harmonics: options.hill_harmonics,
+            num_exponents: options.num_exponents,
+            reserved: 0,
+            phase_count: options.phase_count as u64,
+            node_count: node_count as u64,
+            active_node_count: active_node_count as u64,
+            orbit_m_xyz: orbit.as_ptr().cast(),
+            orbit_len: orbit.len() as u64 * 3,
+            angular_frequency_rad_s: options.angular_frequency_rad_s,
+            drive_cos_a_per_m_xyz: options.rf_cos_a_per_m,
+            drive_sin_a_per_m_xyz: options.rf_sin_a_per_m,
+            orbit_residual_rtol: options.source_residual_tolerance,
+            hill_residual_rtol: HILL_RTOL,
+            replica_convergence_rtol: REFINEMENT_RTOL,
+            replica_shift_rtol: REPLICA_RTOL,
+            max_outer_harmonic_fraction: OUTER_FRACTION,
+            goldstone_multiplier_tol: options.goldstone_multiplier_tol,
+            interrupt_poll,
+            interrupt_user_data,
+        };
+        let status = unsafe {
+            ffi::fullmag_fem_backend_solve_periodic_floquet_hill_v1(
+                self.handle,
+                &request,
+                modulation_q_xyz_rad_per_m.as_ptr(),
+                mu.as_mut_ptr(),
+                mu.len() as u64,
+                rho.as_mut_ptr(),
+                rho.len() as u64,
+                &mut cert,
+            )
+        };
+        if status != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or(
+                "Native FEM periodic-cell Bloch Fourier–Hill stability solve failed",
+            ));
+        }
+        let count = cert.exponent_count as usize;
+        let required_flags =
+            0x0f | ffi::FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_CELL_BLOCH;
+        if cert.abi_version != ffi::FULLMAG_FEM_FLOQUET_HILL_ABI_V1
+            || cert.struct_size as usize
+                != size_of::<ffi::fullmag_fem_floquet_hill_certificate_v1>()
+            || cert.flags != required_flags
+            || !(1..=options.num_exponents as usize).contains(&count)
+            || cert.active_node_count != request.active_node_count
+            || cert.hill_harmonics != request.hill_harmonics
+            || cert.refinement_hill_harmonics <= cert.hill_harmonics
+            || !(0.0..=options.source_residual_tolerance)
+                .contains(&cert.relative_gilbert_residual)
+            || !(0.0..=HILL_RTOL).contains(&cert.maximum_hill_relative_residual)
+            || !(0.0..=REFINEMENT_RTOL).contains(&cert.spectrum_refinement_relative_error)
+            || !(0.0..=REPLICA_RTOL).contains(&cert.replica_shift_relative_error)
+            || !(0.0..=OUTER_FRACTION).contains(&cert.maximum_outer_harmonic_fraction)
+            || cert.goldstone_multiplier_distance != -1.0
+            || mu[..2 * count]
+                .iter()
+                .chain(&rho[..2 * count])
+                .any(|value| !value.is_finite())
+        {
+            return Err(invalid(
+                "Native FEM returned an invalid periodic Bloch Floquet certificate",
+            ));
+        }
+        let exponents_per_s: Vec<_> = mu[..2 * count]
+            .chunks_exact(2)
+            .map(|pair| [pair[0], pair[1]])
+            .collect();
+        let multipliers = rho[..2 * count]
+            .chunks_exact(2)
+            .map(|pair| [pair[0], pair[1]])
+            .collect();
+        let max_growth_per_s = exponents_per_s
+            .iter()
+            .map(|pair| pair[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let relative_spectral_error = cert
+            .spectrum_refinement_relative_error
+            .max(cert.replica_shift_relative_error)
+            .max(cert.maximum_hill_relative_residual)
+            .max(cert.relative_gilbert_residual);
+        let (leading_exponent_sign, growth_sign_resolution_per_s) = classify_growth_sign(
+            max_growth_per_s,
+            options.angular_frequency_rad_s,
+            relative_spectral_error,
+        );
+        Ok(FloquetSpectrum {
+            exponents_per_s,
+            multipliers,
+            max_growth_per_s,
+            growth_sign_resolution_per_s,
+            leading_exponent_sign,
+            max_backward_error: cert.maximum_hill_relative_residual,
+            orbit_relative_gilbert_residual: cert.relative_gilbert_residual,
+            spectrum_refinement_relative_error: cert.spectrum_refinement_relative_error,
+            replica_shift_relative_error: Some(cert.replica_shift_relative_error),
+            maximum_outer_harmonic_fraction: cert.maximum_outer_harmonic_fraction,
+            goldstone_multiplier_distance: None,
+            hill_harmonics: cert.hill_harmonics,
+            refinement_hill_harmonics: cert.refinement_hill_harmonics,
+            operator_phase_count: cert.operator_phase_count,
+            active_node_count: cert.active_node_count,
+            complex_matrix_dimension: cert.complex_matrix_dimension,
+            field_evaluations: cert.field_sample_count,
+        })
+    }
+
     pub(crate) fn solve_floquet_hill(
         &mut self,
         orbit: &[[f64; 3]],

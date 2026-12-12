@@ -6776,9 +6776,10 @@ class StudyStagesBuilder:
         )
         q_grid = _normalize_floquet_modulation_q_grid(modulation_q_grid)
         has_nonzero_q = any(value != 0.0 for vector in q_grid for value in vector)
-        if has_nonzero_q and orbit_method != "tw_bloch_s2":
+        is_driven_hbm_source = isinstance(orbit_study, NonlinearFrequencyResponse)
+        if has_nonzero_q and orbit_method != "tw_bloch_s2" and not is_driven_hbm_source:
             raise ValueError(
-                "nonzero modulation_q_grid requires a conservative tw_bloch_s2 source orbit"
+                "nonzero modulation_q_grid requires a tw_bloch_s2 or driven hbm_s2 source orbit"
             )
         if orbit_method == "tw_bloch_s2":
             assert isinstance(orbit_study, NonlinearDispersion)

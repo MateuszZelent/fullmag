@@ -90,6 +90,7 @@ pub(super) struct StoredOrbitPoint {
 
 pub(super) struct StoredOrbitSource {
     pub fem: FemPlanIR,
+    pub parameters: fullmag_ir::NonlinearOrbitParametersIR,
     pub phase_count: usize,
     pub harmonics: u32,
     pub tolerance: f64,
@@ -338,11 +339,13 @@ impl StoredOrbitSource {
                 "the resolved descriptor is not the expected native FEM CPU P1 FP64 orbit",
             ));
         }
+        let parameters = provenance.parameters;
         Ok(Self {
             fem,
+            harmonics: parameters.harmonics,
+            tolerance: parameters.llg_residual_rtol,
+            parameters,
             phase_count,
-            harmonics: provenance.parameters.harmonics,
-            tolerance: provenance.parameters.llg_residual_rtol,
             physics_digest: physics_hash,
             rf_cos,
             rf_sin,
