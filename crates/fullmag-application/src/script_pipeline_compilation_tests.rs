@@ -931,7 +931,7 @@ fn spectral_pipeline_checks_source_band_and_axis_before_creating_a_solver() {
 }
 
 #[test]
-fn spectral_pipeline_rejects_late_or_wrong_kind_floquet_sources() {
+fn spectral_pipeline_rejects_late_or_wrong_kind_sources_and_accepts_auto_oscillator_floquet() {
     let mut late = spectral_study_pipeline();
     late.study_pipeline.as_mut().unwrap().nodes.swap(0, 1);
     let error = materialize_script_pipeline_with_output_policy_bounded(
@@ -958,24 +958,126 @@ fn spectral_pipeline_rejects_late_or_wrong_kind_floquet_sources() {
     .to_string();
     assert!(error.contains("source 'orbit-2a' does not identify an authored nonlinear_dispersion primitive"), "{error}");
 
-    let mut auto_oscillator = spectral_study_pipeline();
-    let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
-        &mut auto_oscillator.study_pipeline.as_mut().unwrap().nodes[0]
+    let auto_oscillator_pipeline = || {
+        let mut input = spectral_study_pipeline();
+        let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+            &mut input.study_pipeline.as_mut().unwrap().nodes[0]
+        else {
+            unreachable!();
+        };
+        payload.remove("action_target_j_s");
+        payload.insert("method".into(), json!("hbm_s2"));
+        payload.insert("regime".into(), json!("auto_oscillator"));
+        payload.insert(
+            "auto_oscillator".into(),
+            json!({
+                "current_density_a_per_m2": 1.0e11
+            }),
+        );
+        input
+    };
+    let compile = |input| {
+        materialize_script_pipeline_with_output_policy_bounded(
+            input,
+            fullmag_ir::configure_project_autosave_policy,
+            8,
+        )
+    };
+
+    let compiled = compile(auto_oscillator_pipeline()).unwrap();
+    let fullmag_ir::StudyIR::FloquetStability { stability, .. } =
+        &compiled.executions[1].stage.ir.study
     else {
         unreachable!();
     };
-    payload.remove("action_target_j_s");
-    payload.insert("method".into(), json!("hbm_s2"));
-    payload.insert("regime".into(), json!("auto_oscillator"));
-    payload.insert("auto_oscillator".into(), json!({
-        "current_density_a_per_m2": 1.0e11
-    }));
-    let error = materialize_script_pipeline_with_output_policy_bounded(
-        auto_oscillator,
-        fullmag_ir::configure_project_autosave_policy,
-        8,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("must match the declared method") && error.contains("driven HBM S2 orbit"), "{error}");
+    assert_eq!(
+        stability.orbit_method,
+        Some(fullmag_ir::NonlinearOrbitMethodIR::HbmS2)
+    );
+    assert_eq!(stability.modulation_q_grid, vec![[0.0; 3]]);
+    assert!(matches!(
+        &stability.arc_step_selector,
+        fullmag_ir::FloquetArcStepSelectorIR::Selection(fullmag_ir::FloquetArcSelectionIR::Last)
+    ));
+
+    let mut all_points = auto_oscillator_pipeline();
+    let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+        &mut all_points.study_pipeline.as_mut().unwrap().nodes[1]
+    else {
+        unreachable!();
+    };
+    payload.insert("arc_step_selector".into(), json!("all"));
+    let compiled = compile(all_points).unwrap();
+    let fullmag_ir::StudyIR::FloquetStability { stability, .. } =
+        &compiled.executions[1].stage.ir.study
+    else {
+        unreachable!();
+    };
+    assert!(matches!(
+        &stability.arc_step_selector,
+        fullmag_ir::FloquetArcStepSelectorIR::Selection(fullmag_ir::FloquetArcSelectionIR::All)
+    ));
+
+    let mut one_point = auto_oscillator_pipeline();
+    let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+        &mut one_point.study_pipeline.as_mut().unwrap().nodes[1]
+    else {
+        unreachable!();
+    };
+    payload.insert("arc_step_selector".into(), json!([0]));
+    compile(one_point).expect("point zero is valid for a single-orbit source");
+
+    for (selector, expected) in [
+        (json!([1]), "outside the source point range 0..1"),
+        (json!([0, 0]), "strictly increasing"),
+    ] {
+        let mut invalid = auto_oscillator_pipeline();
+        let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+            &mut invalid.study_pipeline.as_mut().unwrap().nodes[1]
+        else {
+            unreachable!();
+        };
+        payload.insert("arc_step_selector".into(), selector);
+        let error = format!("{:#}", compile(invalid).unwrap_err());
+        assert!(error.contains(expected), "{error}");
+    }
+
+    let mut palc = auto_oscillator_pipeline();
+    let crate::script_stage_contract::StudyPipelineNode::Primitive { payload: orbit, .. } =
+        &mut palc.study_pipeline.as_mut().unwrap().nodes[0]
+    else {
+        unreachable!();
+    };
+    orbit.get_mut("auto_oscillator").unwrap()["second_current_density_a_per_m2"] = json!(2.0e11);
+    orbit.get_mut("auto_oscillator").unwrap()["second_seed_angle_rad"] = json!(0.2);
+    orbit.get_mut("auto_oscillator").unwrap()["second_frequency_seed_rad_s"] = json!(1.1e9);
+    orbit.get_mut("auto_oscillator").unwrap()["continuation"] = json!({"max_steps": 12});
+    let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+        &mut palc.study_pipeline.as_mut().unwrap().nodes[1]
+    else {
+        unreachable!();
+    };
+    payload.insert("arc_step_selector".into(), json!([13]));
+    compile(palc.clone()).expect("the final requested point is index 13 for 2+12 points");
+    let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+        &mut palc.study_pipeline.as_mut().unwrap().nodes[1]
+    else {
+        unreachable!();
+    };
+    payload.insert("arc_step_selector".into(), json!([14]));
+    let error = format!("{:#}", compile(palc).unwrap_err());
+    assert!(
+        error.contains("outside the source point range 0..14"),
+        "{error}"
+    );
+
+    let mut nonzero_q = auto_oscillator_pipeline();
+    let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+        &mut nonzero_q.study_pipeline.as_mut().unwrap().nodes[1]
+    else {
+        unreachable!();
+    };
+    payload.insert("modulation_q_grid".into(), json!([[1.0, 0.0, 0.0]]));
+    let error = format!("{:#}", compile(nonzero_q).unwrap_err());
+    assert!(error.contains("auto_oscillator Floquet requires exactly one Q=0 sector"), "{error}");
 }

@@ -181,6 +181,7 @@ from fullmag.model.study import (
     NonlinearDispersion,
     NonlinearAutoOscillator,
     NonlinearFrequencyResponse,
+    _normalize_floquet_arc_step_selector,
     _normalize_floquet_modulation_q_grid,
     _validate_floquet_waveguide_q_grid,
     PalcContinuationPolicy,
@@ -6891,12 +6892,20 @@ class StudyStagesBuilder:
         )
         q_grid = _normalize_floquet_modulation_q_grid(modulation_q_grid)
         has_nonzero_q = any(value != 0.0 for vector in q_grid for value in vector)
-        is_auto_oscillator = isinstance(orbit_study, NonlinearAutoOscillator)
         is_driven_hbm_source = isinstance(orbit_study, NonlinearFrequencyResponse)
-        if is_auto_oscillator and (has_nonzero_q or len(q_grid) != 1):
-            raise ValueError(
-                "auto-oscillator Floquet requires exactly one Q=0 sector"
-            )
+        if isinstance(orbit_study, NonlinearAutoOscillator):
+            if has_nonzero_q or len(q_grid) != 1:
+                raise ValueError("auto-oscillator Floquet requires exactly one Q=0 sector")
+            arc_step_selector = _normalize_floquet_arc_step_selector(arc_step_selector)
+            if not isinstance(arc_step_selector, str):
+                continuation = orbit_study.continuation
+                assert continuation is None or isinstance(continuation, PalcContinuationPolicy)
+                point_count = 1 if continuation is None else 2 + continuation.max_steps
+                if arc_step_selector[-1] >= point_count:
+                    raise ValueError(
+                        f"arc_step_selector index {arc_step_selector[-1]} is "
+                        f"outside the source point range 0..{point_count}"
+                    )
         if has_nonzero_q and orbit_method != "tw_bloch_s2" and not is_driven_hbm_source:
             raise ValueError(
                 "nonzero modulation_q_grid requires a tw_bloch_s2 or driven hbm_s2 source orbit"

@@ -3141,6 +3141,7 @@ fn completed_authored_orbit_source_id(
                 fullmag_ir::NonlinearOrbitMethodIR::HbmS2,
                 fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
                     | fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc
+                    | fullmag_ir::NonlinearOrbitRegimeIR::AutoOscillator
             ) | (
                 fullmag_ir::NonlinearOrbitMethodIR::TwBlochS2,
                 fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
@@ -4381,6 +4382,80 @@ fn plan_tw_bloch_floquet_from_source(
     })
 }
 
+fn auto_oscillator_floquet_source_index(
+    stages: &[ResolvedScriptStage],
+    stage_index: usize,
+) -> Result<Option<usize>> {
+    let stage = stages
+        .get(stage_index)
+        .ok_or_else(|| anyhow!("Floquet stage index is outside the compiled script"))?;
+    let StudyIR::FloquetStability { stability, .. } = &stage.ir.study else {
+        return Ok(None);
+    };
+    if stability
+        .orbit_method
+        .unwrap_or(fullmag_ir::NonlinearOrbitMethodIR::HbmS2)
+        != fullmag_ir::NonlinearOrbitMethodIR::HbmS2
+    {
+        return Ok(None);
+    }
+    let mut matched_source = None;
+    for (index, candidate) in stages.iter().take(stage_index).enumerate() {
+        if trusted_script_stage_id(candidate)? == Some(stability.orbit_stage_id.as_str()) {
+            if matched_source.replace(index).is_some() {
+                bail!(
+                    "auto_oscillator Floquet stage references duplicated source stage ID '{}'",
+                    stability.orbit_stage_id
+                );
+            }
+        }
+    }
+    let Some(source_index) = matched_source else {
+        return Ok(None);
+    };
+    let source = &stages[source_index];
+    if matches!(
+        &source.ir.study,
+        StudyIR::NonlinearDispersion { orbit, .. }
+            if orbit.method == fullmag_ir::NonlinearOrbitMethodIR::HbmS2
+                && orbit.regime == fullmag_ir::NonlinearOrbitRegimeIR::AutoOscillator
+    ) {
+        if source.action.is_some() {
+            bail!("auto_oscillator Floquet source must be a solver stage");
+        }
+        return Ok(Some(source_index));
+    }
+    Ok(None)
+}
+
+fn plan_auto_oscillator_floquet_from_source(
+    stage: &ResolvedScriptStage,
+    source: &ResolvedScriptStage,
+    source_plan: &ExecutionPlanIR,
+    backend_override: Option<BackendTarget>,
+) -> Result<ExecutionPlanIR> {
+    let StudyIR::FloquetStability { stability, .. } = &stage.ir.study else {
+        bail!("auto_oscillator Floquet planning requires a Floquet stage");
+    };
+    let source_stage_id = trusted_script_stage_id(source)?
+        .context("auto_oscillator Floquet source must carry an authored stage identity")?;
+    fullmag_plan::plan_floquet_stability_from_auto_oscillator_source(
+        &stage.ir,
+        &source.ir,
+        source_stage_id,
+        source_plan,
+        backend_override,
+    )
+    .map_err(|error| anyhow!(error.to_string()))
+    .map(|mut plan| {
+        plan.provenance.notes.push(format!(
+            "Floquet source selection: orbit_stage_id={}, selector={:?}",
+            stability.orbit_stage_id, stability.arc_step_selector
+        ));
+        plan
+    })
+}
+
 fn plan_materialized_stage_using_previous(
     stage: &ResolvedScriptStage,
     stages: &[ResolvedScriptStage],
@@ -4394,6 +4469,12 @@ fn plan_materialized_stage_using_previous(
             anyhow!("TW Floquet source plan was not materialized before its analysis stage")
         })?;
         plan_tw_bloch_floquet_from_source(stage, source_plan, backend_override)
+    } else if let Some(source_index) = auto_oscillator_floquet_source_index(stages, stage_index)? {
+        let source = &stages[source_index];
+        let source_plan = previous_plans.get(source_index).ok_or_else(|| {
+            anyhow!("auto_oscillator Floquet source plan was not materialized before its analysis stage")
+        })?;
+        plan_auto_oscillator_floquet_from_source(stage, source, source_plan, backend_override)
     } else {
         plan_materialized_stage_snapshot(stage)
     }
@@ -10325,8 +10406,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 Ok(())
             },
             || {
-                for stage in &early_stages {
-                    if is_tw_bloch_floquet_stage(stage) {
+                for (stage_index, stage) in early_stages.iter().enumerate() {
+                    if is_tw_bloch_floquet_stage(stage)
+                        || auto_oscillator_floquet_source_index(&early_stages, stage_index)?
+                            .is_some()
+                    {
                         continue;
                     }
                     stage
@@ -10517,8 +10601,10 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     Ok(())
                 },
                 || {
-                    for stage in &stages {
-                        if is_tw_bloch_floquet_stage(stage) {
+                    for (stage_index, stage) in stages.iter().enumerate() {
+                        if is_tw_bloch_floquet_stage(stage)
+                            || auto_oscillator_floquet_source_index(&stages, stage_index)?.is_some()
+                        {
                             continue;
                         }
                         stage
@@ -11973,9 +12059,18 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             .map(|stage| (&stage.ir, stage.action.is_some()))
             .collect::<Vec<_>>(),
     );
-    for (stage_index, (mut stage, materialized_execution_plan)) in stages
+    let source_carrier_floquet_stages = stages
+        .iter()
+        .enumerate()
+        .map(|(index, stage)| {
+            Ok(is_tw_bloch_floquet_stage(stage)
+                || auto_oscillator_floquet_source_index(&stages, index)?.is_some())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (stage_index, ((mut stage, materialized_execution_plan), reuses_source_carrier)) in stages
         .into_iter()
         .zip(stage_execution_plans.into_iter())
+        .zip(source_carrier_floquet_stages)
         .enumerate()
     {
         if stage.entrypoint_kind == "flat_workspace" {
@@ -12141,26 +12236,23 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         let stage_plan_reusable = stage.ir == materialized_stage_ir;
         if !stage_plan_reusable {
             validate_ir(&stage.ir)?;
-            if !is_tw_bloch_floquet_stage(&stage) {
+            if !reuses_source_carrier {
                 current_plan_summary = stage
                     .ir
                     .plan_for(args.backend.map(BackendTarget::from))
                     .map_err(join_errors)?;
             }
         }
-        let mut execution_plan = if stage_plan_reusable {
-            materialized_execution_plan
-        } else if is_tw_bloch_floquet_stage(&stage) {
-            // The compiled Floquet stage already carries an immutable copy
-            // of its exact source waveguide plan. Runtime metadata changes do
-            // not replan that physical carrier or construct a 3D mesh.
+        let mut execution_plan = if stage_plan_reusable || reuses_source_carrier {
+            // A compiled source-bound Floquet stage already has its accepted
+            // orbit carrier. Runtime metadata changes do not replan it.
             materialized_execution_plan
         } else if matches!(stage.action.as_ref(), Some(ResolvedScriptStageAction::AntennaExternalLeadInspection { .. } | ResolvedScriptStageAction::AntennaClosedLoopInspection { .. })) {
             plan_materialized_stage_snapshot(&stage)?
         } else {
             fullmag_plan::plan(&stage.ir).map_err(|error| anyhow!(error.to_string()))?
         };
-        if is_tw_bloch_floquet_stage(&stage) {
+        if reuses_source_carrier {
             current_plan_summary = fullmag_ir::ExecutionPlanSummary {
                 requested_backend: execution_plan.common.requested_backend,
                 resolved_backend: execution_plan.common.resolved_backend,
@@ -16011,6 +16103,86 @@ mod tests {
     };
     use crate::types::PythonProgressEvent;
     use std::path::Path;
+
+    #[test]
+    fn cli_binds_hbm_floquet_to_only_an_earlier_auto_oscillator_source() {
+        fn source_stage(id: &str, regime: &str) -> crate::types::ResolvedScriptStage {
+            let mut ir = fullmag_ir::ProblemIR::bootstrap_example();
+            ir.problem_meta
+                .runtime_metadata
+                .insert("active_stage_id".into(), serde_json::json!(id));
+            let dynamics = ir.study.dynamics().clone();
+            let sampling = ir.study.sampling().clone();
+            let mut orbit_json = serde_json::json!({
+                "method": "hbm_s2",
+                "regime": regime,
+                "harmonics": 1,
+                "output_phase_count": 8,
+                "llg_residual_rtol": 1.0e-8
+            });
+            if regime == "auto_oscillator" {
+                orbit_json["seed_angle_rad"] = serde_json::json!(0.1);
+                orbit_json["frequency_seed_rad_s"] = serde_json::json!(1.0e9);
+                orbit_json["auto_oscillator"] = serde_json::json!({
+                    "current_density_a_per_m2": 1.0e11
+                });
+            }
+            let orbit = serde_json::from_value(orbit_json).unwrap();
+            ir.study = fullmag_ir::StudyIR::NonlinearDispersion {
+                dynamics,
+                orbit,
+                sampling,
+            };
+            crate::types::ResolvedScriptStage::solver(ir, 0.0, "nonlinear")
+        }
+
+        fn floquet_stage(
+            source: &crate::types::ResolvedScriptStage,
+        ) -> crate::types::ResolvedScriptStage {
+            let mut ir = source.ir.clone();
+            let (dynamics, sampling) = match &ir.study {
+                fullmag_ir::StudyIR::NonlinearDispersion {
+                    dynamics, sampling, ..
+                } => (dynamics.clone(), sampling.clone()),
+                _ => unreachable!(),
+            };
+            ir.problem_meta.runtime_metadata.insert(
+                "active_stage_id".into(),
+                serde_json::json!("orbit-stability"),
+            );
+            ir.study = fullmag_ir::StudyIR::FloquetStability {
+                dynamics,
+                stability: serde_json::from_value(serde_json::json!({
+                    "orbit_stage_id": "orbit-2c",
+                    "orbit_method": "hbm_s2",
+                    "modulation_q_grid": [[0.0, 0.0, 0.0]]
+                }))
+                .unwrap(),
+                sampling,
+            };
+            crate::types::ResolvedScriptStage::solver(ir, 0.0, "floquet")
+        }
+
+        let auto = source_stage("orbit-2c", "auto_oscillator");
+        let consumer = floquet_stage(&auto);
+        assert_eq!(
+            auto_oscillator_floquet_source_index(&[auto, consumer], 1).unwrap(),
+            Some(0)
+        );
+
+        let driven = source_stage("orbit-2b", "driven_frc");
+        let mut driven_consumer = floquet_stage(&driven);
+        if let fullmag_ir::StudyIR::FloquetStability { stability, .. } =
+            &mut driven_consumer.ir.study
+        {
+            stability.orbit_stage_id = "orbit-2b".into();
+        }
+        assert_eq!(
+            auto_oscillator_floquet_source_index(&[driven, driven_consumer], 1).unwrap(),
+            None,
+            "2B must remain on its driven Floquet policy"
+        );
+    }
 
     #[test]
     fn elapsed_stage_time_uses_the_reported_clock_frame() {

@@ -15196,6 +15196,108 @@ fn auto_oscillator_plans_signed_cpp_and_sot_with_lumped_exchange() {
 }
 
 #[test]
+fn auto_oscillator_floquet_reuses_and_authenticates_the_accepted_fem_plan() {
+    let mut source = auto_oscillator_problem(auto_oscillator_cpp([0.0, 0.0, -2.0e11]));
+    source
+        .problem_meta
+        .runtime_metadata
+        .insert("active_stage_id".into(), serde_json::json!("orbit-2c"));
+    let source_plan = plan(&source).expect("validated 2C source plan");
+    let (dynamics, sampling) = match &source.study {
+        fullmag_ir::StudyIR::NonlinearDispersion {
+            dynamics, sampling, ..
+        } => (dynamics.clone(), sampling.clone()),
+        _ => unreachable!(),
+    };
+
+    let mut analysis = source.clone();
+    analysis.problem_meta.runtime_metadata.insert(
+        "active_stage_id".into(),
+        serde_json::json!("orbit-2c-stability"),
+    );
+    analysis
+        .problem_meta
+        .runtime_metadata
+        .insert("stage_start_time_s".into(), serde_json::json!(4.0e-9));
+    analysis.study = fullmag_ir::StudyIR::FloquetStability {
+        dynamics,
+        stability: serde_json::from_value(serde_json::json!({
+            "orbit_stage_id": "orbit-2c",
+            "orbit_method": "hbm_s2",
+            "arc_step_selector": "last",
+            "modulation_q_grid": [[0.0, 0.0, 0.0]],
+            "hill_harmonics": 1
+        }))
+        .unwrap(),
+        sampling,
+    };
+
+    let planned = plan_floquet_stability_from_auto_oscillator_source(
+        &analysis,
+        &source,
+        "orbit-2c",
+        &source_plan,
+        None,
+    )
+    .expect("2C Floquet should use the exact accepted source carrier");
+    let fullmag_ir::BackendPlanIR::Fem(planned_fem) = &planned.backend_plan else {
+        panic!("Floquet must preserve the accepted source FEM carrier");
+    };
+    let fullmag_ir::BackendPlanIR::Fem(source_fem) = &source_plan.backend_plan else {
+        panic!("the accepted orbit must provide a FEM source carrier");
+    };
+    let mut expected_fem = source_fem.clone();
+    expected_fem.time_stage = planned_fem.time_stage.clone();
+    assert_eq!(planned_fem, &expected_fem);
+    assert_eq!(
+        planned_fem.time_stage.study_kind,
+        fullmag_ir::StudyKindIR::FloquetStability
+    );
+    assert_eq!(planned_fem.time_stage.start_time_s, 4.0e-9);
+    assert_ne!(&planned_fem.time_stage, &source_fem.time_stage);
+    assert!(planned.provenance.notes.iter().any(|note| {
+        note.contains("source_regime=auto_oscillator")
+            && note.contains("goldstone=autonomous_source")
+    }));
+
+    let mut mismatched = analysis.clone();
+    mismatched
+        .energy_terms
+        .push(fullmag_ir::EnergyTermIR::Zeeman {
+            b: [0.01, 0.0, 0.0],
+        });
+    let error = plan_floquet_stability_from_auto_oscillator_source(
+        &mismatched,
+        &source,
+        "orbit-2c",
+        &source_plan,
+        None,
+    )
+    .expect_err("a modified field model must not borrow the source orbit");
+    assert!(error
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("physical snapshot differs")));
+
+    let mut nonzero_q = analysis.clone();
+    if let fullmag_ir::StudyIR::FloquetStability { stability, .. } = &mut nonzero_q.study {
+        stability.modulation_q_grid = vec![[1.0, 0.0, 0.0]];
+    }
+    let error = plan_floquet_stability_from_auto_oscillator_source(
+        &nonzero_q,
+        &source,
+        "orbit-2c",
+        &source_plan,
+        None,
+    )
+    .expect_err("2C Floquet is restricted to Q=0");
+    assert!(error
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("exactly one Q=0")));
+}
+
+#[test]
 fn auto_oscillator_rejects_transverse_cpp_and_sot_envelopes() {
     let transverse = auto_oscillator_problem(auto_oscillator_cpp([1.0e10, 0.0, -2.0e11]));
     let error = plan(&transverse).expect_err("CPP source must equal signed J times unit normal");

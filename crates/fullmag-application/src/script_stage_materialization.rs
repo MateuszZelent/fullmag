@@ -952,12 +952,14 @@ fn validate_floquet_orbit_sources(
             (orbit.method, orbit.regime),
             (
                 NonlinearOrbitMethodIR::HbmS2,
-                NonlinearOrbitRegimeIR::ConservativeNnm | NonlinearOrbitRegimeIR::DrivenFrc
+                NonlinearOrbitRegimeIR::ConservativeNnm
+                    | NonlinearOrbitRegimeIR::DrivenFrc
+                    | NonlinearOrbitRegimeIR::AutoOscillator
             ) | (NonlinearOrbitMethodIR::TwBlochS2, NonlinearOrbitRegimeIR::ConservativeNnm)
         );
         if orbit.method != expected_method || !supported {
             bail!(
-                "floquet orbit source '{}' must match the declared method and be a conservative HBM S2 or TW Bloch S2 orbit, or a driven HBM S2 orbit",
+                "floquet orbit source '{}' must match the declared method and be a conservative HBM S2 or TW Bloch S2 orbit, a driven HBM S2 orbit, or an auto_oscillator HBM S2 orbit",
                 stability.orbit_stage_id
             );
         }
@@ -974,6 +976,11 @@ fn validate_floquet_orbit_sources(
                     && stability.modulation_q_grid.as_slice() != [[0.0; 3]]
                 {
                     bail!("conservative HBM Floquet requires a single Q=0 sector");
+                }
+                if orbit.regime == NonlinearOrbitRegimeIR::AutoOscillator
+                    && stability.modulation_q_grid.as_slice() != [[0.0; 3]]
+                {
+                    bail!("auto_oscillator Floquet requires exactly one Q=0 sector");
                 }
             }
             NonlinearOrbitMethodIR::TwBlochS2 => {
@@ -992,6 +999,23 @@ fn validate_floquet_orbit_sources(
                     })?;
                 }
             }
+        }
+        if orbit.regime == NonlinearOrbitRegimeIR::AutoOscillator {
+            let auto_oscillator = orbit.auto_oscillator.as_deref().with_context(|| {
+                format!(
+                    "auto_oscillator Floquet source '{}' is missing its validated source parameters",
+                    stability.orbit_stage_id
+                )
+            })?;
+            let point_count = auto_oscillator
+                .continuation
+                .as_ref()
+                .map_or(Some(1), |policy| u64::from(policy.max_steps).checked_add(2))
+                .context("auto_oscillator Floquet source point count overflows")?;
+            stability
+                .arc_step_selector
+                .validate_for_point_count(point_count)
+                .map_err(anyhow::Error::msg)?;
         }
     }
     Ok(())

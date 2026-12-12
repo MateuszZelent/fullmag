@@ -596,6 +596,142 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
     finalize_execution_plan(problem, parsed_compute_resources.as_ref(), execution_plan)
 }
 
+/// Plan Q=0 Floquet analysis on the exact FEM carrier that produced an
+/// accepted autonomous spin-torque orbit. Reusing the carrier preserves its
+/// signed CPP/SOT source, target masks, and required lumped exchange mass.
+pub fn plan_floquet_stability_from_auto_oscillator_source(
+    problem: &ProblemIR,
+    source_problem: &ProblemIR,
+    source_stage_id: &str,
+    source_plan: &ExecutionPlanIR,
+    backend_override: Option<BackendTarget>,
+) -> Result<ExecutionPlanIR, PlanError> {
+    let reject = |reason: &str| PlanError {
+        reasons: vec![format!("floquet_stability {reason}; fallback=none")],
+    };
+    let fullmag_ir::StudyIR::FloquetStability { stability, .. } = &problem.study else {
+        return Err(reject("requires a FloquetStability analysis stage"));
+    };
+    let fullmag_ir::StudyIR::NonlinearDispersion { orbit, .. } = &source_problem.study else {
+        return Err(reject(
+            "source must be an earlier nonlinear_dispersion stage",
+        ));
+    };
+    if source_stage_id.trim().is_empty() || stability.orbit_stage_id != source_stage_id {
+        return Err(reject(
+            "source stage identity does not match orbit_stage_id",
+        ));
+    }
+    if orbit.method != fullmag_ir::NonlinearOrbitMethodIR::HbmS2
+        || orbit.regime != fullmag_ir::NonlinearOrbitRegimeIR::AutoOscillator
+        || stability
+            .orbit_method
+            .unwrap_or(fullmag_ir::NonlinearOrbitMethodIR::HbmS2)
+            != fullmag_ir::NonlinearOrbitMethodIR::HbmS2
+    {
+        return Err(reject("requires an earlier auto_oscillator hbm_s2 source"));
+    }
+    if stability.modulation_q_grid.as_slice() != [[0.0; 3]] {
+        return Err(reject(
+            "auto_oscillator source requires exactly one Q=0 sector",
+        ));
+    }
+    stability
+        .validate()
+        .map_err(|errors| PlanError { reasons: errors })?;
+    orbit
+        .validate()
+        .map_err(|errors| PlanError { reasons: errors })?;
+    if stability.hill_harmonics < orbit.harmonics {
+        return Err(reject(
+            "Hill truncation must cover the source orbit harmonics",
+        ));
+    }
+    if !(2 * stability.hill_harmonics + 1..=128).contains(&orbit.output_phase_count) {
+        return Err(reject(
+            "source output_phase_count must be between 2*hill_harmonics+1 and 128",
+        ));
+    }
+    let auto_oscillator = orbit
+        .auto_oscillator
+        .as_deref()
+        .ok_or_else(|| reject("source is missing validated auto_oscillator parameters"))?;
+    let point_count = auto_oscillator
+        .continuation
+        .as_ref()
+        .map_or(Some(1), |policy| u64::from(policy.max_steps).checked_add(2))
+        .ok_or_else(|| reject("requested source point count overflows"))?;
+    stability
+        .arc_step_selector
+        .validate_for_point_count(point_count)
+        .map_err(|reason| reject(&reason))?;
+
+    let requested_backend = backend_override.unwrap_or(problem.backend_policy.requested_backend);
+    if !matches!(requested_backend, BackendTarget::Auto | BackendTarget::Fem)
+        || problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double
+        || util::runtime_requests_cuda(problem)
+    {
+        return Err(reject("requires native FEM CPU FP64"));
+    }
+    if source_plan.common.resolved_backend != BackendTarget::Fem {
+        return Err(reject(
+            "accepted auto_oscillator source plan is not a FEM plan",
+        ));
+    }
+    let fullmag_ir::BackendPlanIR::Fem(source_fem) = &source_plan.backend_plan else {
+        return Err(reject(
+            "accepted auto_oscillator source plan is not a FEM carrier",
+        ));
+    };
+    if source_fem.fe_order != 1
+        || source_fem.precision != fullmag_ir::ExecutionPrecision::Double
+        || !source_fem.mesh.periodic_node_pairs.is_empty()
+        || source_fem.use_consistent_mass != Some(false)
+    {
+        return Err(reject(
+            "accepted auto_oscillator source must use finite P1 FP64 FEM with lumped exchange mass",
+        ));
+    }
+
+    let mut analysis_problem = problem.clone();
+    analysis_problem.backend_policy.requested_backend = requested_backend;
+    let mut analysis_plan = plan(&analysis_problem)?;
+    let fullmag_ir::BackendPlanIR::Fem(analysis_fem) = &mut analysis_plan.backend_plan else {
+        return Err(reject("analysis did not resolve to a FEM carrier"));
+    };
+    // The source solver deliberately opts into lumped mass for exchange; make
+    // the comparison use that same discretization policy. Preserve the
+    // Floquet time-stage context in the returned plan, while comparing all
+    // physical fields after normalizing only that stage metadata.
+    analysis_fem.use_consistent_mass = source_fem.use_consistent_mass;
+    if analysis_fem.current_modules != source_fem.current_modules
+        || analysis_fem.field_drives != source_fem.field_drives
+        || analysis_fem.solved_antenna_drive_bases != source_fem.solved_antenna_drive_bases
+        || analysis_fem.mask_field_term_bases != source_fem.mask_field_term_bases
+        || analysis_fem.current_density != source_fem.current_density
+        || analysis_fem.spin_torque_contract != source_fem.spin_torque_contract
+        || analysis_fem.charge_transport_plans != source_fem.charge_transport_plans
+        || analysis_fem.spin_transport_plans != source_fem.spin_transport_plans
+    {
+        return Err(reject(
+            "source or drive activation differs from the accepted auto_oscillator plan",
+        ));
+    }
+    let analysis_time_stage =
+        std::mem::replace(&mut analysis_fem.time_stage, source_fem.time_stage.clone());
+    let physical_plan_matches = *analysis_fem == *source_fem;
+    analysis_fem.time_stage = analysis_time_stage;
+    if !physical_plan_matches {
+        return Err(reject(
+            "Floquet physical snapshot differs from its accepted auto_oscillator FEM source",
+        ));
+    }
+    analysis_plan.provenance.notes.push(format!(
+        "Floquet stability: source_stage={source_stage_id}, source_method=hbm_s2, source_regime=auto_oscillator, carrier_plan=reused_exactly, current=selected_accepted_orbit_point, goldstone=autonomous_source"
+    ));
+    Ok(analysis_plan)
+}
+
 fn nonlinear_auto_oscillator_magnetic_masks(
     fem: &fullmag_ir::FemPlanIR,
 ) -> Result<(Vec<bool>, Vec<bool>), String> {

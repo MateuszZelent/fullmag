@@ -236,6 +236,8 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
         cargo_command = cargo_log.read_text(encoding="utf-8")
         assert "+nightly test --locked --profile backend-dev" in cargo_command
         assert "--features fullmag-runner/cuda fullmag-runner/fem-gpu" in cargo_command
+        assert "fullmag-cli/cuda fullmag-cli/fem-gpu" in cargo_command
+        assert "-p fullmag-cli" in cargo_command and "--bin fullmag " in cargo_command
         assert "--test conservative_nonlinear_dispersion" in cargo_command
         assert "nonlinear_orbit" in cargo_command and "floquet_orbit_source" in cargo_command
         assert "autonomous_orbit" in cargo_command and "auto_oscillator" in cargo_command

@@ -285,6 +285,7 @@ fn validate_physical_snapshot_coverage(document:&StudyPipelineDocument,nodes:&[S
                         fullmag_ir::NonlinearOrbitMethodIR::HbmS2,
                         fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
                             | fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc
+                            | fullmag_ir::NonlinearOrbitRegimeIR::AutoOscillator
                     ) | (
                         fullmag_ir::NonlinearOrbitMethodIR::TwBlochS2,
                         fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm

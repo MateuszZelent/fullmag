@@ -339,6 +339,14 @@ class FloquetStabilityStageTests(unittest.TestCase):
                         7,
                     )
 
+        # Two anchors followed by seven correctors have indices 0 through 8.
+        with self.assertRaisesRegex(ValueError, "outside the source point range 0..9"):
+            _load(
+                source
+                + "study.stages.add_floquet_stability(orbit_stage_id='orbit-2c', "
+                + "arc_step_selector=[0, 9], hill_harmonics=3)"
+            )
+
     def test_auto_oscillator_floquet_requires_single_q_zero_and_sufficient_hill_order(self) -> None:
         source = (
             _MAGNETIC_PREFIX
@@ -348,6 +356,12 @@ class FloquetStabilityStageTests(unittest.TestCase):
             + "frequency_seed_rad_s=2.5e9, current_density_a_per_m2=1.8e11, "
             + "harmonics=3)\n"
         )
+        with self.assertRaisesRegex(ValueError, "outside the source point range 0..1"):
+            _load(
+                source
+                + "study.stages.add_floquet_stability(orbit_stage_id='orbit-2c', "
+                + "arc_step_selector=[1], hill_harmonics=3)"
+            )
         for q_grid in (
             "[(1.0, 0.0, 0.0)]",
             "[(0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]",

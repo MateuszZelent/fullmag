@@ -843,17 +843,9 @@ fn read_dense_orbit_samples(
 }
 
 fn check_indices(selector: &FloquetArcStepSelectorIR, point_count: usize) -> Result<(), RunError> {
-    if let FloquetArcStepSelectorIR::Indices(indices) = selector {
-        if indices
-            .last()
-            .is_none_or(|&index| index >= point_count as u64)
-        {
-            return Err(invalid(
-                "arc_step_selector refers to a point missing from the completed branch",
-            ));
-        }
-    }
-    Ok(())
+    selector
+        .validate_for_point_count(point_count as u64)
+        .map_err(invalid)
 }
 
 #[cfg(test)]

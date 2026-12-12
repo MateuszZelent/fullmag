@@ -292,16 +292,16 @@ install-cli install-cli-dev install-cli-static:
 		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "fem-cpu-nonlinear" ]; then \
 			echo "Testing the nonlinear FEM Rust contracts in the selected backend profile..."; \
 			if [ "$$build_mode" = "cuda-fem-gpu" ]; then \
-				contract_features="fullmag-runner/cuda fullmag-runner/fem-gpu"; \
+				contract_features="fullmag-runner/cuda fullmag-runner/fem-gpu fullmag-cli/cuda fullmag-cli/fem-gpu"; \
 			else \
-				contract_features="fullmag-runner/fem-gpu"; \
+				contract_features="fullmag-runner/fem-gpu fullmag-cli/fem-gpu"; \
 			fi; \
 			CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" \
 				FULLMAG_CMAKE="$$cmake_bin" CUDACXX="$$nvcc_bin" FULLMAG_USE_MFEM_STACK=ON \
 				LD_LIBRARY_PATH="$$fem_native_root/backends/fem:$${FULLMAG_FDM_NATIVE_BUILD_ROOT:-}/backends/fdm:$${LD_LIBRARY_PATH:-}" \
 				cargo +nightly test --locked $$cargo_profile_args --no-default-features \
-				-p fullmag-ir -p fullmag-application -p fullmag-plan -p fullmag-runner \
-				--features "$$contract_features" --lib --test conservative_nonlinear_dispersion -- \
+				-p fullmag-ir -p fullmag-application -p fullmag-plan -p fullmag-runner -p fullmag-cli \
+				--features "$$contract_features" --lib --bin fullmag --test conservative_nonlinear_dispersion -- \
 				conservative_harmonic_balance nonlinear_orbit nonlinear_dispersion nonlinear_waveguide \
 				dispersive_nep driven_frc floquet_orbit_source floquet_stability waveguide_orbit \
 				autonomous_orbit auto_oscillator spin_torque_target_tests \

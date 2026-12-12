@@ -70,15 +70,36 @@ pub fn run_planned_floquet_stability(
         &stability.orbit_stage_id,
         &stability.arc_step_selector,
     )?;
-    if source.fem.mesh != crate::dispatch::normalized_fem_plan_for_runtime(carrier)?.mesh {
-        return Err(error(
-            "Floquet source orbit and current stage must use the same FEM mesh".into(),
-        ));
+    let dc = source.parameters.regime == fullmag_ir::NonlinearOrbitRegimeIR::AutoOscillator;
+    {
+        let mut expected = crate::dispatch::normalized_fem_plan_for_runtime(carrier)?;
+        if source.fem.mesh != expected.mesh {
+            return Err(error(
+                "Floquet source orbit and current stage must use the same FEM mesh".into(),
+            ));
+        }
+        if dc {
+            // The plan belongs to this analysis stage. The stored trajectory
+            // was produced by its earlier, independently authenticated orbit
+            // stage, on CPU, from that stage's own initial magnetization.
+            // Every term in the LLGS vector field must still match, including
+            // the signed current anchor and both resolved torque masks.
+            expected.time_stage = source.fem.time_stage.clone();
+            expected.mfem_device_string = Some("cpu".into());
+            expected.gpu_device_index = None;
+            expected
+                .initial_magnetization
+                .clone_from(&source.fem.initial_magnetization);
+            if source.fem != expected {
+                return Err(error(
+                    "Floquet stage and stored 2C orbit have different resolved FEM physics".into(),
+                ));
+            }
+        }
     }
     let has_periodic_metadata = !source.fem.mesh.periodic_boundary_pairs.is_empty()
         || !source.fem.mesh.periodic_node_pairs.is_empty();
     let driven = source.parameters.regime == fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc;
-    let dc = source.parameters.regime == fullmag_ir::NonlinearOrbitRegimeIR::AutoOscillator;
     let periodic_driven_2b = driven && has_periodic_metadata;
     let has_nonzero_q = stability
         .modulation_q_grid

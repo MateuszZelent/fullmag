@@ -21,6 +21,38 @@ impl Default for FloquetArcStepSelectorIR {
     }
 }
 
+impl FloquetArcStepSelectorIR {
+    fn validate_index_shape(&self) -> Result<(), String> {
+        if let Self::Indices(indices) = self {
+            if indices.is_empty() || indices.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(
+                    "floquet_stability arc_step_selector indices must be nonempty and strictly increasing"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate explicit point indices against the number of source-orbit
+    /// points requested by its continuation contract.
+    pub fn validate_for_point_count(&self, point_count: u64) -> Result<(), String> {
+        self.validate_index_shape()?;
+        if point_count == 0 {
+            return Err("floquet_stability source orbit must contain at least one point".into());
+        }
+        let Self::Indices(indices) = self else {
+            return Ok(());
+        };
+        if let Some(index) = indices.iter().find(|&&index| index >= point_count) {
+            return Err(format!(
+                "floquet_stability arc_step_selector index {index} is outside the source point range 0..{point_count}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Stability of a previously solved nonlinear orbit within the same study.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,13 +96,8 @@ impl FloquetStabilityParametersIR {
         if self.orbit_stage_id.trim().is_empty() {
             errors.push("floquet_stability requires a nonempty orbit_stage_id".into());
         }
-        if let FloquetArcStepSelectorIR::Indices(indices) = &self.arc_step_selector {
-            if indices.is_empty() || indices.windows(2).any(|pair| pair[0] >= pair[1]) {
-                errors.push(
-                    "floquet_stability arc_step_selector indices must be nonempty and strictly increasing"
-                        .into(),
-                );
-            }
+        if let Err(error) = self.arc_step_selector.validate_index_shape() {
+            errors.push(error);
         }
         if self.modulation_q_grid.is_empty()
             || self
@@ -112,7 +139,10 @@ impl FloquetStabilityParametersIR {
 
 #[cfg(test)]
 mod tests {
-    use super::{DispersiveNepParametersIR, FloquetStabilityParametersIR};
+    use super::{
+        DispersiveNepParametersIR, FloquetArcSelectionIR, FloquetArcStepSelectorIR,
+        FloquetStabilityParametersIR,
+    };
     use crate::NonlinearOrbitMethodIR;
 
     #[test]
@@ -173,6 +203,34 @@ mod tests {
         .expect("HBM method is part of the typed IR");
         assert_eq!(hbm.orbit_method, Some(NonlinearOrbitMethodIR::HbmS2));
         assert!(hbm.validate().is_ok());
+    }
+
+    #[test]
+    fn floquet_arc_step_selection_is_bounded_by_source_point_count() {
+        let last = FloquetArcStepSelectorIR::Selection(FloquetArcSelectionIR::Last);
+        let all = FloquetArcStepSelectorIR::Selection(FloquetArcSelectionIR::All);
+        assert!(last.validate_for_point_count(1).is_ok());
+        assert!(all.validate_for_point_count(14).is_ok());
+        assert!(last.validate_for_point_count(0).is_err());
+
+        assert!(FloquetArcStepSelectorIR::Indices(vec![0])
+            .validate_for_point_count(1)
+            .is_ok());
+        assert!(FloquetArcStepSelectorIR::Indices(vec![13])
+            .validate_for_point_count(14)
+            .is_ok());
+        assert!(FloquetArcStepSelectorIR::Indices(vec![14])
+            .validate_for_point_count(14)
+            .unwrap_err()
+            .contains("outside the source point range"));
+        assert!(FloquetArcStepSelectorIR::Indices(vec![0, 0])
+            .validate_for_point_count(2)
+            .unwrap_err()
+            .contains("strictly increasing"));
+        assert!(FloquetArcStepSelectorIR::Indices(Vec::new())
+            .validate_for_point_count(1)
+            .unwrap_err()
+            .contains("nonempty"));
     }
 }
 
