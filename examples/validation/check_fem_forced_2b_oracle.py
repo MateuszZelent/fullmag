@@ -14,11 +14,18 @@ import cmath
 import hashlib
 import json
 import math
+import struct
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.linalg import eigh
+from scipy.linalg import eigvalsh
+from scipy.optimize import linear_sum_assignment
+
+if __package__:
+    from ._fem_spectral_certificates import bounded, check_hill_certificates
+else:
+    from _fem_spectral_certificates import bounded, check_hill_certificates
 
 MU0 = 4.0e-7 * math.pi
 GAMMA0 = 2.211e5
@@ -30,8 +37,10 @@ HD = 900.0
 ALPHA = 0.018
 CELL_X = 40.0e-9
 QX = math.pi / (2.0 * CELL_X)
-Q_GRID = {(0.0, 0.0, 0.0), (+QX, 0.0, 0.0), (-QX, 0.0, 0.0)}
-SELECTED_POINTS = (32, 320, 460)
+Q_LONG = math.pi / (6.0 * CELL_X)
+BRANCH_POINTS = (32, 320, 460)
+SPATIAL_POINT = 140
+MULTIPLIER_RTOL = 1.0e-7
 
 
 def require(condition: bool, message: str) -> None:
@@ -77,13 +86,67 @@ def rotate_z(vector: list[float], angle: float) -> list[float]:
     return [c * vector[0] - s * vector[1], s * vector[0] + c * vector[1], vector[2]]
 
 
+def check_branch_history(manifest: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+    """Check the complete branch, including points not selected for Hill analysis."""
+    require(manifest.get("point_count") == len(rows) >= 2, "wrong FRC branch length")
+    parameters = manifest["provenance"]["parameters"]
+    drive = parameters["driven_response"]
+    policy = drive["continuation"]
+    start, stop = (math.tau * drive[f"frequency_{name}_hz"] for name in ("start", "stop"))
+    require(start != stop and len(rows) <= policy["max_steps"] + 2, "invalid FRC continuation bounds")
+    turns = []
+    peak = 0.0
+    for i, row in enumerate(rows):
+        require(type(row["index"]) is int and row["index"] == i, "unexpected FRC row index")
+        require(row["field_array"] == f"stages/stage_{i:04d}_orbit/fields/m", f"wrong FRC stage at {i}")
+        omega = bounded(row["angular_frequency_rad_s"], f"FRC frequency at {i}", math.inf)
+        require(omega > 0 and row["frequency_hz"] == omega / math.tau, f"inconsistent FRC frequency at {i}")
+        require((omega >= stop if stop > start else omega <= stop) == (i == len(rows) - 1),
+                f"incorrect FRC stop-frequency crossing at {i}")
+        peak = max(peak, bounded(row["relative_llg_residual"], f"FRC point {i} LLG residual",
+                                 min(parameters["llg_residual_rtol"], 1.0e-8)))
+        bounded(row["projected_residual"], f"FRC point {i} projected residual",
+                min(policy["newton_rtol"], 1.0e-10))
+        kind = ("first_fixed_frequency", "second_fixed_frequency")[i] if i < 2 else "palc_corrector"
+        require(row["point_kind"] == kind, f"wrong FRC point kind at {i}")
+        s = bounded(row["cumulative_arclength"], f"FRC cumulative arc at {i}", math.inf)
+        ds = bounded(row["accepted_arc_step"], f"FRC step at {i}", policy["max_arc_step"])
+        if i < 2:
+            require(ds == 0.0, "fixed-frequency anchors have no PALC step")
+        if i == 0:
+            require(omega == start and s == 0.0 and row["frequency_direction"] == 0,
+                    "invalid first FRC anchor")
+            continue
+        before = rows[i - 1]
+        delta = omega - before["angular_frequency_rad_s"]
+        direction = (delta > 0.0) - (delta < 0.0)
+        require(row["frequency_direction"] == direction, f"wrong frequency direction at {i}")
+        require(s > before["cumulative_arclength"], f"FRC arclength did not advance at {i}")
+        if i == 1:
+            require(direction == (1 if stop > start else -1), "second anchor has the wrong direction")
+            continue
+        require(ds >= policy["min_arc_step"] and s == before["cumulative_arclength"] + ds,
+                f"inconsistent PALC step at {i}")
+        if before["frequency_direction"] * direction < 0:
+            frequencies = [r["frequency_hz"] for r in rows[i - 2:i + 1]]
+            turns.append({
+                "kind": "minimum_frequency" if direction > 0 else "maximum_frequency",
+                "point_indices": [i - 2, i - 1, i],
+                "arclength_bounds": [rows[i - 2]["cumulative_arclength"], s],
+                "frequencies_hz": frequencies,
+                "frequency_envelope_hz": [min(frequencies), max(frequencies)],
+            })
+    require(manifest["max_relative_llg_residual"] == peak, "wrong branch maximum LLG residual")
+    require(manifest["fold_brackets"] == turns, "FRC fold brackets disagree with the branch history")
+
+
 def read_frc_frames(
     frc_dir: Path,
+    manifest: dict[str, Any],
     point_index: int,
     expected_nodes: int,
-    expected_magnetic_nodes: int,
-) -> tuple[list[list[list[float]]], str, dict[str, Any]]:
-    manifest = read_json(frc_dir / "frc_manifest.json")
+    active: set[int],
+) -> tuple[list[list[list[float]]], str]:
     require(manifest.get("schema_version") == "fullmag.driven_frc.v1", "wrong FRC schema")
     require(manifest.get("state") == "completed", "source FRC branch is not completed")
     provenance = manifest["provenance"]
@@ -95,24 +158,16 @@ def read_frc_frames(
     require(provenance.get("magnetization_layout") == "phase-major, then node-major interleaved xyz", "unexpected FRC field layout")
     require(int(provenance.get("node_count", -1)) == expected_nodes, "FRC mesh node count differs from the resolved plan")
     require(
-        int(provenance.get("magnetic_node_count", -1)) == expected_magnetic_nodes,
+        int(provenance.get("magnetic_node_count", -1)) == len(active),
         "FRC active-node count differs from the magnetic P1 segment",
     )
     phase_grid = provenance["orbital_phase_rad"]
-    phase_count = int(phase_grid["count"])
+    phase_count = phase_grid["count"]
+    require(type(phase_count) is int and phase_count == 24, "unexpected FRC output phase count")
     require(phase_grid["start"] == 0.0, "FRC phase grid does not start at zero")
     require(math.isclose(float(phase_grid["step"]), math.tau / phase_count, rel_tol=0.0, abs_tol=1.0e-14), "FRC phase grid is not uniform")
-    require(phase_count == 24, "unexpected FRC output phase count")
 
-    index_path = frc_dir / str(manifest["points"])
-    point_rows: dict[int, tuple[dict[str, Any], bytes]] = {}
-    for raw in index_path.read_bytes().splitlines(keepends=True):
-        require(raw.endswith(b"\n"), "FRC point index contains an unsealed row")
-        row = json.loads(raw)
-        point_rows[int(row["index"])] = (row, raw)
-    require(point_index in point_rows, f"selected FRC point {point_index} is absent")
-    point, point_bytes = point_rows[point_index]
-    require(float(point["relative_llg_residual"]) <= 1.0e-8, f"FRC point {point_index} residual is too large")
+    require(provenance.get("nonmagnetic_node_magnetization") == "zero", "unexpected FRC air convention")
     stage_dir = frc_dir / "stages" / f"stage_{point_index:04d}_orbit"
     stage_manifest = read_json(stage_dir / "manifest.json")
     require(stage_manifest.get("complete") is True, f"FRC point {point_index} phase samples are incomplete")
@@ -125,24 +180,22 @@ def read_frc_frames(
     require(array_meta.get("chunks") == [1, width], "FRC phase-array chunk layout changed")
     require(array_meta.get("dtype") == "<f8" and array_meta.get("order") == "C", "FRC phase-array encoding changed")
     require(array_meta.get("compressor") is None and array_meta.get("filters") is None, "FRC phase array is compressed unexpectedly")
-    phase_bytes: list[bytes] = []
     frames: list[list[list[float]]] = []
     digest = hashlib.sha256()
     for phase in range(phase_count):
         chunk = (array_dir / f"{phase}.0").read_bytes()
         require(len(chunk) == width * 8, f"phase {phase} has the wrong FRC chunk length")
-        phase_bytes.append(chunk)
         digest.update(chunk)
-        values = [value[0] for value in __import__("struct").iter_unpack("<d", chunk)]
-        frames.append([values[3 * node : 3 * node + 3] for node in range(expected_nodes)])
-    return frames, digest.hexdigest(), {
-        "manifest": manifest,
-        "provenance": provenance,
-        "point": point,
-        "point_row_sha256": hashlib.sha256(point_bytes).hexdigest(),
-        "phase_count": phase_count,
-        "phase_frames": frames,
-    }
+        values = [value[0] for value in struct.iter_unpack("<d", chunk)]
+        frame = [values[3 * node : 3 * node + 3] for node in range(expected_nodes)]
+        for node, spin in enumerate(frame):
+            if node in active:
+                require(abs(dot(spin, spin) - 1.0) <= 2.0e-8, f"off-sphere FRC spin at phase {phase}")
+            else:
+                require(not any(spin), f"nonzero FRC air node at phase {phase}")
+        frames.append(frame)
+    return frames, digest.hexdigest()
+
 
 
 def _tet_gradients(points: list[list[float]]) -> tuple[float, list[list[float]]]:
@@ -209,7 +262,7 @@ def magnetic_mesh_topology(plan: dict[str, Any]) -> tuple[list[int], list[int], 
     return active_nodes, element_indices, pairs
 
 
-def p1_bloch_exchange_eigenvalue(plan: dict[str, Any], qx: float) -> tuple[float, int, str]:
+def p1_bloch_exchange_eigenvalues(plan: dict[str, Any], qx: float) -> tuple[np.ndarray, int, str]:
     mesh = plan["mesh"]
     nodes = mesh["nodes"]
     cells = mesh["cells"]
@@ -283,14 +336,14 @@ def p1_bloch_exchange_eigenvalue(plan: dict[str, Any], qx: float) -> tuple[float
     m_scale = max(float(np.linalg.norm(mass)), 1.0e-300)
     require(float(np.linalg.norm(stiffness - stiffness.conjugate().T)) / k_scale <= 1.0e-12, "C(Q)^H K C(Q) is not Hermitian")
     require(float(np.linalg.norm(mass - mass.conjugate().T)) / m_scale <= 1.0e-12, "C(Q)^H M C(Q) is not Hermitian")
-    eigenvalue = float(eigh(stiffness, mass, subset_by_index=[0, 0], eigvals_only=True, check_finite=True)[0])
-    require(eigenvalue >= -1.0e-8 / (CELL_X * CELL_X), "reduced P1 exchange pencil has a negative minimum eigenvalue")
-    eigenvalue = max(eigenvalue, 0.0)
+    eigenvalues = eigvalsh(stiffness, mass, check_finite=True)
+    require(eigenvalues[0] >= -1.0e-8 / (CELL_X * CELL_X), "reduced P1 exchange pencil has a negative minimum eigenvalue")
+    eigenvalues = np.maximum(eigenvalues, 0.0)
     mass_name = "consistent" if consistent_mass else "lumped"
     continuum = qx * qx
     if qx != 0.0:
-        require(0.85 <= eigenvalue / continuum <= 1.15, "resolved P1 Bloch exchange does not resolve the selected Q")
-    return eigenvalue, size, mass_name
+        require(0.85 <= eigenvalues[0] / continuum <= 1.15, "resolved P1 Bloch exchange does not resolve the selected Q")
+    return eigenvalues, size, mass_name
 
 
 def rotating_rhs(m: list[float], mstar: list[float], omega: float, exchange_lambda: float) -> list[float]:
@@ -320,15 +373,13 @@ def tangent_basis(m: list[float]) -> tuple[list[float], list[float]]:
 def exact_tangent(m: list[float], omega: float, exchange_lambda: float) -> list[list[float]]:
     basis = tangent_basis(m)
     h = [HD, 0.0, HB + HK * m[2]]
-    exchange_field = 2.0 * AEX / (MU0 * MS) * exchange_lambda
-    # The Bloch exchange increment vanishes at the source state; retain the
-    # full tangent stiffness as an added linear field.
-    del exchange_field
+    # The exchange field vanishes on the uniform state. Its derivative
+    # acts on every P1 Bloch band, including the nonuniform modes.
+    stiffness = 2.0 * AEX / (MU0 * MS) * exchange_lambda
     mh = cross(m, h)
     columns: list[list[float]] = []
     for tangent in basis:
         dh = [0.0, 0.0, HK * tangent[2]]
-        stiffness = 2.0 * AEX / (MU0 * MS) * exchange_lambda
         for axis in range(3):
             dh[axis] -= stiffness * tangent[axis]
         d_mh = add(cross(tangent, h), cross(m, dh))
@@ -367,6 +418,25 @@ def tangent_multipliers(jacobian: list[list[float]], period: float) -> tuple[com
     return tuple(cmath.exp(value * period) for value in eigenvalues)  # type: ignore[return-value]
 
 
+def check_leading_multipliers(actual: list[complex], full_spectrum: list[complex]) -> float:
+    """Match without reusing a mode, allowing genuine ties at the cutoff."""
+    count = len(actual)
+    require(0 < count <= len(full_spectrum), "invalid number of leading multipliers")
+    reference = np.asarray(full_spectrum, dtype=complex)
+    observed = np.asarray(actual, dtype=complex)
+    require(np.isfinite(reference).all() and np.isfinite(observed).all(), "non-finite multiplier")
+    # Matching alone would allow an exact but subleading pair to replace a
+    # requested leading pair. Check ordered radii as well as complex values.
+    radii = np.sort(np.abs(reference))[::-1][:count]
+    observed_radii = np.sort(np.abs(observed))[::-1]
+    rank_error = np.max(np.abs(radii - observed_radii) / np.maximum(radii, 1.0e-30))
+    distances = np.abs(observed[:, None] - reference) / np.maximum(np.abs(reference), 1.0e-30)
+    rows, cols = linear_sum_assignment(distances)
+    error = float(max(rank_error, np.max(distances[rows, cols])))
+    require(error <= MULTIPLIER_RTOL, f"leading full-LLG tangent multiplier mismatch: {error:.3g}")
+    return error
+
+
 def _decode_pairs(values: list[list[float]]) -> list[complex]:
     return [complex(float(pair[0]), float(pair[1])) for pair in values]
 
@@ -379,7 +449,7 @@ def _check_spectrum_identity(manifest: dict[str, Any], records: list[dict[str, A
     require(manifest.get("resolved_precision") == "double", "result is not FP64")
     require(manifest.get("bloch_phase_convention") == "exp_minus_i_q_dot_delta_r", "wrong Bloch phase convention")
     require(manifest.get("goldstone_policy") == "not_applicable_for_driven_2b", "driven 2B incorrectly requests a Goldstone mode")
-    require(manifest.get("sample_count") == expected_count, "wrong number of point/Q Floquet records")
+    require(manifest.get("sample_count") == len(records) == expected_count, "wrong number of point/Q Floquet records")
     require(manifest.get("source_rf_cos_a_per_m") == [HD, 0.0, 0.0], "RF cosine quadrature changed")
     require(manifest.get("source_rf_sin_a_per_m") == [0.0, HD, 0.0], "RF sine quadrature changed")
     pairs = manifest.get("periodic_pairs")
@@ -394,23 +464,32 @@ def _check_spectrum_identity(manifest: dict[str, Any], records: list[dict[str, A
     require(isinstance(certificate, dict) and certificate.get("certificate_status") == "accepted", "periodic mesh certificate is missing/unaccepted")
 
 
-def check(floquet_dir: Path, frc_dir: Path) -> None:
+def check(floquet_dir: Path, frc_dir: Path, *, original_grid: bool = False) -> None:
+    selected = BRANCH_POINTS if original_grid else tuple(sorted((*BRANCH_POINTS, SPATIAL_POINT)))
+    signed = (QX,) if original_grid else (QX, Q_LONG)
+    sectors = (0.0, *(sign * wave for wave in signed for sign in (+1, -1)))
+    grid = {(qx, 0.0, 0.0) for qx in sectors}
     manifest = read_json(floquet_dir / "manifest.json")
     records = [json.loads(line) for line in (floquet_dir / "spectra.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
-    expected_count = len(SELECTED_POINTS) * len(Q_GRID)
+    expected_count = len(selected) * len(grid)
     _check_spectrum_identity(manifest, records, expected_count)
 
     plan_bytes = (frc_dir / "resolved_fem_orbit_plan.json").read_bytes()
     frc_manifest = read_json(frc_dir / "frc_manifest.json")
-    folds = frc_manifest.get("fold_brackets", [])
+    require(frc_manifest.get("points") == "points.jsonl", "unexpected FRC index")
+    raw_rows = (frc_dir / "points.jsonl").read_bytes().splitlines(keepends=True)
+    require(all(line.endswith(b"\n") for line in raw_rows), "unsealed FRC point index")
+    rows = [json.loads(line) for line in raw_rows]
+    check_branch_history(frc_manifest, rows)
+    folds = frc_manifest["fold_brackets"]
     require(
         [fold["kind"] for fold in folds] == ["minimum_frequency", "maximum_frequency"],
         "PALC did not cross the two FRC folds",
     )
     require(
-        SELECTED_POINTS[0] < min(folds[0]["point_indices"])
-        and max(folds[0]["point_indices"]) < SELECTED_POINTS[1] < min(folds[1]["point_indices"])
-        and max(folds[1]["point_indices"]) < SELECTED_POINTS[2],
+        BRANCH_POINTS[0] < min(folds[0]["point_indices"])
+        and max(folds[0]["point_indices"]) < BRANCH_POINTS[1] < min(folds[1]["point_indices"])
+        and max(folds[1]["point_indices"]) < BRANCH_POINTS[2],
         "Floquet samples do not cover the three branches separated by the PALC folds",
     )
     provenance = frc_manifest.get("provenance", {})
@@ -434,64 +513,58 @@ def check(floquet_dir: Path, frc_dir: Path) -> None:
     source_fingerprint = manifest["source_mesh_topology_fingerprint_v6"]
     active_nodes, _magnetic_elements, pairs = magnetic_mesh_topology(plan)
     magnetic_set = set(active_nodes)
-    exchange_by_q: dict[float, tuple[float, int, str]] = {}
-    for qx in (0.0, +QX, -QX):
-        exchange_by_q[qx] = p1_bloch_exchange_eigenvalue(plan, qx)
+    exchange_by_q = {qx: p1_bloch_exchange_eigenvalues(plan, qx) for qx in sectors}
     reduction_count = exchange_by_q[0.0][1]
     require(reduction_count <= 28, f"K=3/K+1 Hill dimension exceeds the native cap: N_reduced={reduction_count}")
-    require(exchange_by_q[0.0][0] <= 1.0e-8 / (CELL_X * CELL_X), "Gamma P1 exchange pencil has a nonzero constant mode")
-    require(abs(exchange_by_q[+QX][0] - exchange_by_q[-QX][0]) <= 1.0e-12 * exchange_by_q[+QX][0], "P1 exchange spectra are not reciprocal in signed Q")
+    require(exchange_by_q[0.0][0][0] <= 1.0e-8 / (CELL_X * CELL_X), "Gamma P1 exchange pencil has a nonzero constant mode")
+    for wave in signed:
+        require(
+            np.allclose(exchange_by_q[wave][0], exchange_by_q[-wave][0], rtol=1.0e-10, atol=0.0),
+            "P1 exchange spectra are not reciprocal in signed Q",
+        )
 
     by_key: dict[tuple[int, tuple[float, float, float]], dict[str, Any]] = {}
     for record in records:
-        point_index = int(record["source_point_index"])
-        q = tuple(float(value) for value in record["modulation_q_rad_per_m"])
-        require(len(q) == 3 and q in Q_GRID, f"unexpected signed modulation Q {q!r}")
+        point_index = record["source_point_index"]
+        require(type(point_index) is int, "invalid source point index")
+        q = tuple(
+            bounded(value, "modulation Q", math.inf, low=-math.inf)
+            for value in record["modulation_q_rad_per_m"]
+        )
+        require(len(q) == 3 and q in grid, f"unexpected signed modulation Q {q!r}")
         key = (point_index, q)
         require(key not in by_key, f"duplicate source point/Q result {key!r}")
         require(record.get("source_mesh_topology_fingerprint_v6") == source_fingerprint, "Floquet record uses another source mesh")
         by_key[key] = record
-    require(set(by_key) == {(point, q) for point in SELECTED_POINTS for q in Q_GRID}, "selected source points or signed Q sectors are missing")
+    require(set(by_key) == {(point, q) for point in selected for q in grid}, "selected source points or signed Q sectors are missing")
 
     maximum_hill_error = 0.0
     maximum_multiplier_error = 0.0
     spectral_radii: dict[tuple[int, float], float] = {}
-    for point_index in SELECTED_POINTS:
-        frames, phase_digest, source = read_frc_frames(frc_dir, point_index, len(nodes), len(active_nodes))
-        point = source["point"]
-        point_hash = source["point_row_sha256"]
+    for point_index in selected:
+        frames, phase_digest = read_frc_frames(frc_dir, frc_manifest, point_index, len(nodes), magnetic_set)
+        point = rows[point_index]
+        point_hash = hashlib.sha256(raw_rows[point_index]).hexdigest()
         omega = float(point["angular_frequency_rad_s"])
-        period = math.tau / omega
         require(omega > 0.0 and math.isfinite(omega), f"source point {point_index} has invalid pump frequency")
-        for q in Q_GRID:
+        period = math.tau / omega
+        for q in grid:
             record = by_key[(point_index, q)]
             require(record.get("source_point_certificate_sha256") == point_hash, f"source point {point_index} certificate digest changed")
             require(record.get("source_phase_samples_sha256") == phase_digest, f"source point {point_index} phase bytes changed")
             require(math.isclose(float(record["pump_angular_frequency_rad_s"]), omega, rel_tol=1.0e-12), "pump frequency differs from the pinned source point")
+            require(record.get("fixed_pump_phase_rad") == 0.0, "fixed pump phase changed")
+            require(record.get("source_relative_llg_residual") == point["relative_llg_residual"], "source residual differs")
             require(record.get("pump_rf_cos_a_per_m") == [HD, 0.0, 0.0], "per-record RF cosine changed")
             require(record.get("pump_rf_sin_a_per_m") == [0.0, HD, 0.0], "per-record RF sine changed")
             analysis = record["analysis"]
-            hill_error = float(analysis["max_backward_error"])
-            maximum_hill_error = max(maximum_hill_error, hill_error)
-            require(hill_error <= 1.0e-8, f"Hill residual failed at point {point_index}, Q={q}")
-            require(float(analysis["spectrum_refinement_relative_error"]) <= 1.0e-5, f"K/K+1 refinement failed at point {point_index}, Q={q}")
-            require(float(analysis["maximum_outer_harmonic_fraction"]) <= 1.0e-3, f"outer Hill tail too large at point {point_index}, Q={q}")
-            replica = analysis.get("replica_shift_relative_error")
-            require(replica is not None and float(replica) <= 1.0e-5, f"temporal replica certificate failed at the same Q={q}")
-            require(int(analysis["refinement_hill_harmonics"]) > int(analysis["hill_harmonics"]), "Hill truncation was not refined")
-            require(analysis.get("goldstone_multiplier_distance") is None, f"forced 2B Q={q} must not be certified as Goldstone")
-            require(int(analysis["active_node_count"]) == len(active_nodes), "Floquet active-node count differs from the magnetic P1 segment")
-            require(int(analysis["complex_matrix_dimension"]) <= 512, "reported Floquet matrix exceeds the 512 complex-dimension cap")
-            require(
-                2 * reduction_count * (2 * int(analysis["refinement_hill_harmonics"]) + 1) <= 512,
-                f"K+1 Floquet matrix exceeds the 512 complex-dimension cap at Q={q}",
+            check_hill_certificates(
+                analysis, temporal_replicas=True, goldstone=False, omega=omega,
+                num_exponents=6, saved_phases=len(frames), reduced_nodes=reduction_count,
             )
-            exponents = _decode_pairs(analysis["exponents_per_s"])
-            multipliers = _decode_pairs(analysis["multipliers"])
-            require(exponents and len(exponents) == len(multipliers), "empty or misaligned Floquet spectrum")
-            for exponent, multiplier in zip(exponents, multipliers):
-                expected = cmath.exp(exponent * period)
-                require(relative_error(multiplier, expected) <= 2.0e-8, f"multiplier != exp(mu*T) at point {point_index}, Q={q}")
+            maximum_hill_error = max(maximum_hill_error, analysis["max_backward_error"])
+            require(analysis["active_node_count"] == len(active_nodes), "magnetic P1 node count differs")
+            require(analysis["hill_harmonics"] == 3, "expected the K=3 forced-response example")
 
         # Ignore the explicit air halo. The homogeneous magnetic body and
         # uniaxial law make its rotating-frame state one static vector.
@@ -523,9 +596,10 @@ def check(floquet_dir: Path, frc_dir: Path) -> None:
         rhs_scale = max(GAMMA0 * (HB + HK), omega, 1.0)
         require(norm(rhs) / rhs_scale <= 2.0e-5, f"independent full-LLG rotating-frame residual failed at point {point_index}")
 
-        for qx in (0.0, +QX, -QX):
+        for qx in sectors:
             q = (qx, 0.0, 0.0)
-            exchange_lambda, _, _mass_method = exchange_by_q[qx]
+            eigenvalues, _, _mass_method = exchange_by_q[qx]
+            exchange_lambda = float(eigenvalues[0])
             analytic = exact_tangent(mstar, omega, exchange_lambda)
             finite_difference = finite_difference_tangent(mstar, omega, exchange_lambda)
             matrix_scale = max(max(abs(value) for row in analytic for value in row), 1.0)
@@ -535,34 +609,50 @@ def check(floquet_dir: Path, frc_dir: Path) -> None:
                 for j in range(2)
             ) / matrix_scale
             require(tangent_error <= 2.0e-6, f"exact tangent differs from full-RHS differential at point {point_index}, Q={q}")
-            expected_multipliers = tangent_multipliers(analytic, period)
+            # The uniform circular pump separates in the P1 exchange basis.
+            # Collect both tangent roots of every band before sorting by growth.
+            expected_multipliers = [
+                value
+                for lam in eigenvalues
+                for value in tangent_multipliers(exact_tangent(mstar, omega, float(lam)), period)
+            ]
             actual_multipliers = _decode_pairs(by_key[(point_index, q)]["analysis"]["multipliers"])
             spectral_radii[(point_index, qx)] = max(abs(value) for value in actual_multipliers)
-            available = actual_multipliers[:]
-            for expected in expected_multipliers:
-                index = min(range(len(available)), key=lambda candidate: relative_error(available[candidate], expected))
-                actual = available.pop(index)
-                error = relative_error(actual, expected)
-                maximum_multiplier_error = max(maximum_multiplier_error, error)
-                require(error <= 5.0e-2, f"full-LLG tangent multiplier mismatch at point {point_index}, Q={q}: relative error={error:.3g}")
+            try:
+                error = check_leading_multipliers(actual_multipliers, expected_multipliers)
+            except AssertionError as exc:
+                raise AssertionError(f"point {point_index}, Q={q}: {exc}") from exc
+            maximum_multiplier_error = max(maximum_multiplier_error, error)
 
-        plus = _decode_pairs(by_key[(point_index, (QX, 0.0, 0.0))]["analysis"]["multipliers"])
-        minus = _decode_pairs(by_key[(point_index, (-QX, 0.0, 0.0))]["analysis"]["multipliers"])
-        require(len(plus) == len(minus), "signed Q spectra have different sizes")
-        for value in plus:
-            index = min(range(len(minus)), key=lambda candidate: min(relative_error(minus[candidate], value), relative_error(minus[candidate], value.conjugate())))
-            matched = minus.pop(index)
-            require(min(relative_error(matched, value), relative_error(matched, value.conjugate())) <= 5.0e-5, f"signed +/-Q Bloch multiplier spectra disagree at point {point_index}")
+        for wave in signed:
+            plus = _decode_pairs(by_key[(point_index, (wave, 0.0, 0.0))]["analysis"]["multipliers"])
+            minus = _decode_pairs(by_key[(point_index, (-wave, 0.0, 0.0))]["analysis"]["multipliers"])
+            check_leading_multipliers(plus, [value.conjugate() for value in minus])
 
-    gamma_radii = [spectral_radii[(index, 0.0)] for index in SELECTED_POINTS]
-    require(gamma_radii[0] < 1.0 < gamma_radii[1] and gamma_radii[2] < 1.0,
-            "Gamma stability does not separate the three FRC branches")
+    gamma_radii = [spectral_radii[(index, 0.0)] for index in selected]
     require(
-        all(spectral_radii[(index, q)] < 1.0 for index in SELECTED_POINTS for q in (+QX, -QX)),
-        "unexpected nonzero-Q instability in the exchange-controlled example",
+        all((radius > 1.0 if i == BRANCH_POINTS[1] else radius < 1.0)
+            for i, radius in zip(selected, gamma_radii)),
+        "Gamma stability does not separate the three FRC branches",
     )
+    require(
+        all(spectral_radii[(index, q)] < 1.0 for index in selected for q in (+QX, -QX)),
+        "unexpected instability for the 160 nm modulation",
+    )
+    spatial_result = ""
+    if not original_grid:
+        for index in selected:
+            grows = index in (SPATIAL_POINT, BRANCH_POINTS[1])
+            for q in (+Q_LONG, -Q_LONG):
+                radius = spectral_radii[(index, q)]
+                require(radius > 1.0 if grows else radius < 1.0,
+                        f"wrong 480 nm stability at point {index}, Q={q}")
+        spatial_result = (
+            f"point {SPATIAL_POINT} radii (Gamma, 480 nm, 160 nm)="
+            f"{[round(spectral_radii[SPATIAL_POINT, q], 8) for q in (0.0, Q_LONG, QX)]}, "
+        )
     mass_name = exchange_by_q[0.0][2]
-    exchange_ratio = exchange_by_q[+QX][0] / (QX * QX)
+    exchange_ratio = exchange_by_q[+QX][0][0] / (QX * QX)
     print(
         "PASS forced 2B oracle: "
         f"active_nodes={len(active_nodes)}, N_reduced={reduction_count}, "
@@ -571,6 +661,7 @@ def check(floquet_dir: Path, frc_dir: Path) -> None:
         f"max Hill backward error={maximum_hill_error:.4e}, "
         f"max relative tangent multiplier error={maximum_multiplier_error:.4e}, "
         f"Gamma spectral radii={[round(radius, 8) for radius in gamma_radii]}, "
+        f"matched multipliers={6 * len(records)}, {spatial_result}"
         "pinned Gamma pump, signed seam phases, exact full-LLG tangent, "
         "K/K+1 and no-Goldstone certificate"
     )
@@ -580,8 +671,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--floquet-dir", required=True, type=Path, help="directory containing floquet_stability/manifest.json and spectra.jsonl")
     parser.add_argument("--frc-dir", required=True, type=Path, help="nonlinear_frc.zarr directory from the same run")
+    parser.add_argument(
+        "--original-grid", action="store_true",
+        help="check the archived three-point, three-sector case without the 480 nm regression",
+    )
     args = parser.parse_args()
-    check(args.floquet_dir, args.frc_dir)
+    check(args.floquet_dir, args.frc_dir, original_grid=args.original_grid)
 
 
 if __name__ == "__main__":

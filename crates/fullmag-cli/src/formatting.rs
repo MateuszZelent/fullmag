@@ -362,6 +362,26 @@ pub(crate) fn execution_plan_log_lines(
                         drive.frequency_start_hz, drive.frequency_stop_hz, orbit.output_phase_count,
                     ));
                 }
+                if let Some(auto) = orbit.auto_oscillator.as_deref() {
+                    if let (Some(second_j), Some(continuation)) = (
+                        auto.second_current_density_a_per_m2,
+                        auto.continuation.as_ref(),
+                    ) {
+                        lines.push(format!(
+                            "Auto-oscillator LLGS current anchors J0={:.8e} J1={:.8e} A/m², {} requested PALC steps, {} phases per point",
+                            auto.current_density_a_per_m2,
+                            second_j,
+                            continuation.max_steps,
+                            orbit.output_phase_count,
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "Auto-oscillator LLGS: J={:.8e} A/m², single HBM S2 point, {} phases per orbit",
+                            auto.current_density_a_per_m2,
+                            orbit.output_phase_count,
+                        ));
+                    }
+                }
             }
         }
         BackendPlanIR::FemEigen(fem) => {

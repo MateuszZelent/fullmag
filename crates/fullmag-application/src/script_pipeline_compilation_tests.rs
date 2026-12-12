@@ -716,6 +716,7 @@ fn spectral_studies_materialize_from_authored_payload_and_require_an_earlier_2a_
     };
     assert_eq!(stability.orbit_stage_id, "orbit-2a");
     assert_eq!(stability.num_exponents, 12);
+    assert_eq!(stability.hill_harmonics, 8);
     assert!(sampling.outputs.is_empty());
     let fullmag_ir::StudyIR::DispersiveNep { nep, sampling, .. } =
         &compiled.executions[2].stage.ir.study
@@ -814,6 +815,24 @@ fn spectral_explicit_snapshots_must_match_authored_payload_parameters() {
     )
     .expect("matching explicit snapshots should compile");
 
+    for index in 0..3 {
+        let mut mismatch = input.clone();
+        let StudyPipelineNode::Primitive { payload, .. } =
+            &mut mismatch.study_pipeline.as_mut().unwrap().nodes[index]
+        else {
+            unreachable!();
+        };
+        payload.insert("fixed_timestep".into(), json!(3.0e-15));
+        let error = materialize_script_pipeline_with_output_policy_bounded(
+            mismatch,
+            fullmag_ir::configure_project_autosave_policy,
+            8,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("authored dynamics"), "{error}");
+    }
+
     let fullmag_ir::StudyIR::FloquetStability { stability, .. } =
         &mut input.stages[1].ir.study
     else {
@@ -831,7 +850,88 @@ fn spectral_explicit_snapshots_must_match_authored_payload_parameters() {
 }
 
 #[test]
-fn spectral_pipeline_rejects_late_or_wrong_kind_floquet_sources() {
+fn spectral_pipeline_checks_source_band_and_axis_before_creating_a_solver() {
+    fn payload(
+        input: &mut ScriptExecutionConfig,
+        index: usize,
+    ) -> &mut BTreeMap<String, serde_json::Value> {
+        let StudyPipelineNode::Primitive { payload, .. } =
+            &mut input.study_pipeline.as_mut().unwrap().nodes[index]
+        else {
+            unreachable!();
+        };
+        payload
+    }
+
+    let compile = |input| {
+        materialize_script_pipeline_with_output_policy_bounded(
+            input,
+            fullmag_ir::configure_project_autosave_policy,
+            8,
+        )
+    };
+    for (index, key, value, expected) in [
+        (0, "future_option", json!(null), "future_option"),
+        (0, "future_option", json!(""), "future_option"),
+        (0, "output_phase_count", json!(129), "output_phase_count"),
+        (1, "hill_harmonics", json!(7), "cover"),
+        (1, "modulation_q_grid", json!([[1.0, 0.0, 0.0]]), "conservative HBM"),
+    ] {
+        let mut input = spectral_study_pipeline();
+        payload(&mut input, 1).insert("orbit_method".into(), json!("hbm_s2"));
+        payload(&mut input, index).insert(key.into(), value);
+        let error = format!("{:#}", compile(input).unwrap_err());
+        assert!(error.contains(expected), "{error}");
+    }
+    let mut minimal = spectral_study_pipeline();
+    payload(&mut minimal, 0).insert("harmonics".into(), json!(1));
+    payload(&mut minimal, 0).insert("output_phase_count".into(), json!(3));
+    let compiled = compile(minimal.clone()).unwrap();
+    let fullmag_ir::StudyIR::FloquetStability { stability, .. } =
+        &compiled.executions[1].stage.ir.study
+    else {
+        unreachable!();
+    };
+    assert_eq!(stability.hill_harmonics, 1);
+    payload(&mut minimal, 1).insert("hill_harmonics".into(), json!(2));
+    assert!(compile(minimal).unwrap_err().to_string().contains("output_phase_count"));
+
+    let mut tw = spectral_study_pipeline();
+    let mesh: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fullmag-ir/tests/fixtures/waveguide_cross_section_mesh.v1.json"
+    ))
+    .unwrap();
+    let mut reference = vec![[0.0; 3]; mesh["nodes_uv_m"].as_array().unwrap().len()];
+    for node in [5, 6, 9, 10] {
+        reference[node] = [1.0, 0.0, 0.0];
+    }
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let orbit = payload(&mut tw, 0);
+    orbit.remove("action_target_j_s");
+    orbit.insert("method".into(), json!("tw_bloch_s2"));
+    orbit.insert("waveguide".into(), json!({
+        "frame": {
+            "origin_m": [0.0, 0.0, 0.0], "axis_unit": [c, c, 0.0],
+            "e_u": [0.0, 0.0, 1.0], "e_v": [c, -c, 0.0]
+        },
+        "cross_section_mesh": mesh,
+        "k_vector_rad_per_m": [1.0e6, 1.0e6, 0.0],
+        "reference_m_xyz": reference
+    }));
+    let floquet = payload(&mut tw, 1);
+    floquet.insert("orbit_method".into(), json!("tw_bloch_s2"));
+    floquet.insert("modulation_q_grid".into(), json!([[1e6, 1e6, 0], [-1e6, -1e6, 0]]));
+    compile(tw.clone()).expect("signed axial modulation in the rotated frame");
+    let mut zero = tw.clone();
+    payload(&mut zero, 0).get_mut("waveguide").unwrap()["k_vector_rad_per_m"] =
+        json!([0.0, 0.0, 0.0]);
+    assert!(compile(zero).unwrap_err().to_string().contains("nonzero carrier"));
+    payload(&mut tw, 1).insert("modulation_q_grid".into(), json!([[1e6, -1e6, 0]]));
+    assert!(compile(tw).unwrap_err().to_string().contains("axial"));
+}
+
+#[test]
+fn spectral_pipeline_rejects_late_or_wrong_kind_sources_and_accepts_auto_oscillator_floquet() {
     let mut late = spectral_study_pipeline();
     late.study_pipeline.as_mut().unwrap().nodes.swap(0, 1);
     let error = materialize_script_pipeline_with_output_policy_bounded(
@@ -857,4 +957,150 @@ fn spectral_pipeline_rejects_late_or_wrong_kind_floquet_sources() {
     .unwrap_err()
     .to_string();
     assert!(error.contains("source 'orbit-2a' does not identify an authored nonlinear_dispersion primitive"), "{error}");
+
+    let auto_oscillator_pipeline = || {
+        let mut input = spectral_study_pipeline();
+        let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+            &mut input.study_pipeline.as_mut().unwrap().nodes[0]
+        else {
+            unreachable!();
+        };
+        payload.remove("action_target_j_s");
+        payload.insert("method".into(), json!("hbm_s2"));
+        payload.insert("regime".into(), json!("auto_oscillator"));
+        payload.insert(
+            "auto_oscillator".into(),
+            json!({
+                "current_density_a_per_m2": 1.0e11
+            }),
+        );
+        let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+            &mut input.study_pipeline.as_mut().unwrap().nodes[1]
+        else {
+            unreachable!();
+        };
+        payload.insert("orbit_method".into(), json!("hbm_s2"));
+        input
+    };
+    let compile = |input| {
+        materialize_script_pipeline_with_output_policy_bounded(
+            input,
+            fullmag_ir::configure_project_autosave_policy,
+            8,
+        )
+    };
+
+    let compiled = compile(auto_oscillator_pipeline()).unwrap();
+    let fullmag_ir::StudyIR::FloquetStability { stability, .. } =
+        &compiled.executions[1].stage.ir.study
+    else {
+        unreachable!();
+    };
+    assert_eq!(
+        stability.orbit_method,
+        Some(fullmag_ir::NonlinearOrbitMethodIR::HbmS2)
+    );
+    assert_eq!(stability.modulation_q_grid, vec![[0.0; 3]]);
+    assert!(matches!(
+        &stability.arc_step_selector,
+        fullmag_ir::FloquetArcStepSelectorIR::Selection(fullmag_ir::FloquetArcSelectionIR::Last)
+    ));
+
+    // Legacy finite HBM scripts may leave the optional method unspecified.
+    // They resolve to HBM without rewriting their authored payload.
+    let mut inferred = auto_oscillator_pipeline();
+    let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+        &mut inferred.study_pipeline.as_mut().unwrap().nodes[1]
+    else {
+        unreachable!();
+    };
+    payload.remove("orbit_method");
+    let compiled = compile(inferred).unwrap();
+    let fullmag_ir::StudyIR::FloquetStability { stability, .. } =
+        &compiled.executions[1].stage.ir.study
+    else {
+        unreachable!();
+    };
+    assert_eq!(stability.orbit_method, None);
+
+    let mut all_points = auto_oscillator_pipeline();
+    let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+        &mut all_points.study_pipeline.as_mut().unwrap().nodes[1]
+    else {
+        unreachable!();
+    };
+    payload.insert("arc_step_selector".into(), json!("all"));
+    let compiled = compile(all_points).unwrap();
+    let fullmag_ir::StudyIR::FloquetStability { stability, .. } =
+        &compiled.executions[1].stage.ir.study
+    else {
+        unreachable!();
+    };
+    assert!(matches!(
+        &stability.arc_step_selector,
+        fullmag_ir::FloquetArcStepSelectorIR::Selection(fullmag_ir::FloquetArcSelectionIR::All)
+    ));
+
+    let mut one_point = auto_oscillator_pipeline();
+    let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+        &mut one_point.study_pipeline.as_mut().unwrap().nodes[1]
+    else {
+        unreachable!();
+    };
+    payload.insert("arc_step_selector".into(), json!([0]));
+    compile(one_point).expect("point zero is valid for a single-orbit source");
+
+    for (selector, expected) in [
+        (json!([1]), "outside the source point range 0..1"),
+        (json!([0, 0]), "strictly increasing"),
+    ] {
+        let mut invalid = auto_oscillator_pipeline();
+        let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+            &mut invalid.study_pipeline.as_mut().unwrap().nodes[1]
+        else {
+            unreachable!();
+        };
+        payload.insert("arc_step_selector".into(), selector);
+        let error = format!("{:#}", compile(invalid).unwrap_err());
+        assert!(error.contains(expected), "{error}");
+    }
+
+    let mut palc = auto_oscillator_pipeline();
+    let crate::script_stage_contract::StudyPipelineNode::Primitive { payload: orbit, .. } =
+        &mut palc.study_pipeline.as_mut().unwrap().nodes[0]
+    else {
+        unreachable!();
+    };
+    orbit.get_mut("auto_oscillator").unwrap()["second_current_density_a_per_m2"] = json!(2.0e11);
+    orbit.get_mut("auto_oscillator").unwrap()["second_seed_angle_rad"] = json!(0.2);
+    orbit.get_mut("auto_oscillator").unwrap()["second_frequency_seed_rad_s"] = json!(1.1e9);
+    orbit.get_mut("auto_oscillator").unwrap()["continuation"] = json!({"max_steps": 12});
+    let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+        &mut palc.study_pipeline.as_mut().unwrap().nodes[1]
+    else {
+        unreachable!();
+    };
+    payload.insert("arc_step_selector".into(), json!([13]));
+    compile(palc.clone()).expect("the final requested point is index 13 for 2+12 points");
+    let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+        &mut palc.study_pipeline.as_mut().unwrap().nodes[1]
+    else {
+        unreachable!();
+    };
+    payload.insert("arc_step_selector".into(), json!([14]));
+    let error = format!("{:#}", compile(palc).unwrap_err());
+    assert!(
+        error.contains("outside the source point range 0..14"),
+        "{error}"
+    );
+
+    let mut nonzero_q = auto_oscillator_pipeline();
+    let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+        &mut nonzero_q.study_pipeline.as_mut().unwrap().nodes[1]
+    else {
+        unreachable!();
+    };
+    payload.insert("modulation_q_grid".into(), json!([[1.0, 0.0, 0.0]]));
+    let error = format!("{:#}", compile(nonzero_q).unwrap_err());
+    assert!(error.contains("auto_oscillator Floquet requires exactly one Q=0 sector"), "{error}");
 }

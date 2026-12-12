@@ -1508,6 +1508,23 @@ impl FdmPlanIR {
             && !self.enable_demag
     }
 
+    /// Whether this resolved magnetic plan has anisotropy or Dzyaloshinskii–Moriya terms.
+    pub fn has_anisotropy_or_dmi(&self) -> bool {
+        let material = &self.material;
+        material.uniaxial_anisotropy_ku1.is_some()
+            || material.uniaxial_anisotropy_ku2.is_some()
+            || material.ku1_field.is_some()
+            || material.ku2_field.is_some()
+            || material.cubic_anisotropy_kc1.is_some()
+            || material.cubic_anisotropy_kc2.is_some()
+            || material.cubic_anisotropy_kc3.is_some()
+            || self.interfacial_dmi.is_some()
+            || self.rotated_interfacial_dmi.is_some()
+            || self.bulk_dmi.is_some()
+            || self.dind_field.is_some()
+            || self.dbulk_field.is_some()
+    }
+
     /// Reason the native CUDA lane cannot yet realize this plan's
     /// heterogeneous material (note 0104, `material-regions-fdm-lane-realization`).
     ///

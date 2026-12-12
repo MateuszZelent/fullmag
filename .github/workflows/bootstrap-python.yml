@@ -73,6 +73,27 @@ jobs:
           packages/fullmag-py/tests/test_spectrum_trace_psd.py
           packages/fullmag-py/tests/test_stno_analysis.py
 
+      - name: Verify nonlinear spin-wave and dispersive NEP reference solvers
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+        run: >-
+          python -B -m pytest -q
+          packages/fullmag-py/tests/test_nonlinear_eigenmodes.py
+          packages/fullmag-py/tests/test_nonlinear_spin_wave_film.py
+          packages/fullmag-py/tests/test_kerr_bloch.py
+          packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py
+          packages/fullmag-py/tests/test_nonlinear_dispersion_stage.py
+          packages/fullmag-py/tests/test_fem_autonomous_2c_checker.py
+          packages/fullmag-py/tests/test_fem_autonomous_2c_floquet_checker.py
+          packages/fullmag-py/tests/test_fem_p1_p2_reference.py
+          scripts/test_fem_spectral_certificates.py
+          packages/fullmag-py/tests/test_floquet_dispersive_stages.py
+          packages/fullmag-py/tests/test_parametric_stability.py
+          packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py
+          packages/fullmag-py/tests/test_hbar_nep.py
+          packages/fullmag-py/tests/test_dispersive_self_energies.py
+          packages/fullmag-py/tests/test_fdm_bloch_slab_checker.py
+
       - name: Run MuMax3 Zarr field-state input regressions
         run: python -B -m pytest -q packages/fullmag-py/tests/test_zarr_state_layouts.py
 

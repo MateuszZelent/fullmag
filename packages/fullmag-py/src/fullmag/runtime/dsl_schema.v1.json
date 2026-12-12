@@ -9212,6 +9212,136 @@
         "build_fn"
       ]
     },
+    "fm.DispersiveNep": {
+      "aliases": [
+        "DispersiveNep"
+      ],
+      "domain": "stages",
+      "id": "fm.DispersiveNep",
+      "name": "DispersiveNep",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "positional_or_keyword",
+          "meaning": "Frequency min hz parameter for DispersiveNep (Hz).",
+          "name": "frequency_min_hz",
+          "required": true,
+          "unit": "Hz"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "positional_or_keyword",
+          "meaning": "Frequency max hz parameter for DispersiveNep (Hz).",
+          "name": "frequency_max_hz",
+          "required": true,
+          "unit": "Hz"
+        },
+        {
+          "annotation": "Literal['provided', 'relax']",
+          "choices": [
+            "provided",
+            "relax"
+          ],
+          "control": "select",
+          "default": "relax",
+          "default_repr": "'relax'",
+          "kind": "positional_or_keyword",
+          "meaning": "Source of static equilibrium state for linearization.",
+          "name": "equilibrium_source",
+          "required": false
+        },
+        {
+          "annotation": "LLG",
+          "control": "expression",
+          "default_repr": "field(default_factory=LLG)",
+          "kind": "positional_or_keyword",
+          "meaning": "Dynamics parameter for DispersiveNep (LLG).",
+          "name": "dynamics",
+          "required": false
+        },
+        {
+          "annotation": "Sequence[float]",
+          "control": "quantity",
+          "default": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "default_repr": "(0.0, 0.0, 0.0)",
+          "kind": "positional_or_keyword",
+          "meaning": "K vector parameter for DispersiveNep (rad/m).",
+          "name": "k_vector",
+          "required": false,
+          "unit": "rad/m"
+        },
+        {
+          "annotation": "Literal['finite_elastic_slab']",
+          "choices": [
+            "finite_elastic_slab"
+          ],
+          "control": "select",
+          "default": "finite_elastic_slab",
+          "default_repr": "'finite_elastic_slab'",
+          "kind": "positional_or_keyword",
+          "meaning": "Provider parameter for DispersiveNep (Literal['finite_elastic_slab']).",
+          "name": "provider",
+          "required": false
+        },
+        {
+          "annotation": "Literal['auto', 'slepc_real_eps_rational']",
+          "choices": [
+            "auto",
+            "slepc_real_eps_rational"
+          ],
+          "control": "select",
+          "default": "auto",
+          "default_repr": "'auto'",
+          "kind": "positional_or_keyword",
+          "meaning": "Engine parameter for DispersiveNep (Literal['auto', 'slepc_real_eps_rational']).",
+          "name": "engine",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 24,
+          "default_repr": "24",
+          "kind": "positional_or_keyword",
+          "meaning": "Max candidates parameter for DispersiveNep (int).",
+          "name": "max_candidates",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1e-08,
+          "default_repr": "1e-08",
+          "kind": "positional_or_keyword",
+          "meaning": "Backward error tol parameter for DispersiveNep (float).",
+          "name": "backward_error_tol",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1e-08,
+          "default_repr": "1e-08",
+          "kind": "positional_or_keyword",
+          "meaning": "Min magnetic participation parameter for DispersiveNep (float).",
+          "name": "min_magnetic_participation",
+          "required": false
+        }
+      ],
+      "summary": "Magnetoelastic nonlinear eigenproblem around an authored equilibrium.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.DistributedResources": {
       "aliases": [
         "DistributedResources"
@@ -13196,6 +13326,106 @@
         }
       ],
       "summary": "Construct a Fullmag FloquetBC model object.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.FloquetStability": {
+      "aliases": [
+        "FloquetStability"
+      ],
+      "domain": "stages",
+      "id": "fm.FloquetStability",
+      "name": "FloquetStability",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "positional_or_keyword",
+          "meaning": "Orbit stage id parameter for FloquetStability (str).",
+          "name": "orbit_stage_id",
+          "required": true
+        },
+        {
+          "annotation": "Literal['hbm_s2', 'tw_bloch_s2'] | None",
+          "choices": [
+            "hbm_s2",
+            "tw_bloch_s2"
+          ],
+          "control": "select",
+          "default_repr": "field(default=None, kw_only=True)",
+          "kind": "positional_or_keyword",
+          "meaning": "Orbit method parameter for FloquetStability (Literal['hbm_s2', 'tw_bloch_s2'] | None).",
+          "name": "orbit_method",
+          "required": false
+        },
+        {
+          "annotation": "LLG",
+          "control": "expression",
+          "default_repr": "field(default_factory=LLG)",
+          "kind": "positional_or_keyword",
+          "meaning": "Dynamics parameter for FloquetStability (LLG).",
+          "name": "dynamics",
+          "required": false
+        },
+        {
+          "annotation": "Literal['last', 'all'] | Sequence[int]",
+          "choices": [
+            "last",
+            "all"
+          ],
+          "control": "select",
+          "default": "last",
+          "default_repr": "'last'",
+          "kind": "positional_or_keyword",
+          "meaning": "Arc step selector parameter for FloquetStability (Literal['last', 'all'] | Sequence[int]).",
+          "name": "arc_step_selector",
+          "required": false
+        },
+        {
+          "annotation": "Sequence[Sequence[float]]",
+          "control": "expression",
+          "default_repr": "((0.0, 0.0, 0.0),)",
+          "kind": "positional_or_keyword",
+          "meaning": "Modulation q grid parameter for FloquetStability (Sequence[Sequence[float]]).",
+          "name": "modulation_q_grid",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 5,
+          "default_repr": "5",
+          "kind": "positional_or_keyword",
+          "meaning": "Hill harmonics parameter for FloquetStability (int).",
+          "name": "hill_harmonics",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 12,
+          "default_repr": "12",
+          "kind": "positional_or_keyword",
+          "meaning": "Num exponents parameter for FloquetStability (int).",
+          "name": "num_exponents",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1e-06,
+          "default_repr": "1e-06",
+          "kind": "positional_or_keyword",
+          "meaning": "Goldstone multiplier tol parameter for FloquetStability (float).",
+          "name": "goldstone_multiplier_tol",
+          "required": false
+        }
+      ],
+      "summary": "Linear stability spectrum of a previously authored periodic orbit.",
       "surface": [
         "study",
         "flat",
@@ -19974,6 +20204,154 @@
         "build_fn"
       ]
     },
+    "fm.NonlinearAutoOscillator": {
+      "aliases": [
+        "NonlinearAutoOscillator"
+      ],
+      "domain": "stages",
+      "id": "fm.NonlinearAutoOscillator",
+      "name": "NonlinearAutoOscillator",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "positional_or_keyword",
+          "meaning": "Initial finite-cone angle around the scene magnetization direction (rad).",
+          "name": "seed_angle_rad",
+          "required": true,
+          "unit": "rad"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "positional_or_keyword",
+          "meaning": "Initial angular-frequency seed for the periodic orbit (rad/s).",
+          "name": "frequency_seed_rad_s",
+          "required": true,
+          "unit": "rad/s"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "kind": "positional_or_keyword",
+          "meaning": "Current density a per m2 parameter for NonlinearAutoOscillator (float).",
+          "name": "current_density_a_per_m2",
+          "required": true
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1e-06,
+          "default_repr": "1e-06",
+          "kind": "positional_or_keyword",
+          "meaning": "Power balance rtol parameter for NonlinearAutoOscillator (float).",
+          "name": "power_balance_rtol",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Second current density a per m2 parameter for NonlinearAutoOscillator (float | None).",
+          "name": "second_current_density_a_per_m2",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Second seed angle rad parameter for NonlinearAutoOscillator (rad).",
+          "name": "second_seed_angle_rad",
+          "required": false,
+          "unit": "rad"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Second frequency seed rad s parameter for NonlinearAutoOscillator (s).",
+          "name": "second_frequency_seed_rad_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "PalcContinuationPolicy | Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Continuation parameter for NonlinearAutoOscillator (PalcContinuationPolicy | Mapping[str, object] | None).",
+          "name": "continuation",
+          "required": false
+        },
+        {
+          "annotation": "LLG",
+          "control": "expression",
+          "default_repr": "field(default_factory=LLG)",
+          "kind": "positional_or_keyword",
+          "meaning": "Dynamics parameter for NonlinearAutoOscillator (LLG).",
+          "name": "dynamics",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 8,
+          "default_repr": "8",
+          "kind": "positional_or_keyword",
+          "meaning": "Harmonics parameter for NonlinearAutoOscillator (int).",
+          "name": "harmonics",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Phase samples parameter for NonlinearAutoOscillator (int | None).",
+          "name": "phase_samples",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Validation samples parameter for NonlinearAutoOscillator (int | None).",
+          "name": "validation_samples",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 64,
+          "default_repr": "64",
+          "kind": "positional_or_keyword",
+          "meaning": "Output phase count parameter for NonlinearAutoOscillator (int).",
+          "name": "output_phase_count",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1e-08,
+          "default_repr": "1e-08",
+          "kind": "positional_or_keyword",
+          "meaning": "Llg residual rtol parameter for NonlinearAutoOscillator (float).",
+          "name": "llg_residual_rtol",
+          "required": false
+        }
+      ],
+      "summary": "Autonomous current-controlled periodic LLG orbit and optional PALC branch.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.NonlinearDispersion": {
       "aliases": [
         "NonlinearDispersion"
@@ -20089,7 +20467,7 @@
       "aliases": [
         "NonlinearFrequencyResponse"
       ],
-      "domain": "runtime_solver",
+      "domain": "stages",
       "id": "fm.NonlinearFrequencyResponse",
       "name": "NonlinearFrequencyResponse",
       "owner": "fullmag",
@@ -20787,7 +21165,7 @@
       "aliases": [
         "PalcContinuationPolicy"
       ],
-      "domain": "runtime_solver",
+      "domain": "stages",
       "id": "fm.PalcContinuationPolicy",
       "name": "PalcContinuationPolicy",
       "owner": "fullmag",
@@ -22776,7 +23154,7 @@
           "validation": "interaction list; duplicate legality checked"
         },
         {
-          "annotation": "FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | NonlinearDispersion | NonlinearFrequencyResponse | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep | None",
+          "annotation": "FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | NonlinearAutoOscillator | NonlinearDispersion | NonlinearFrequencyResponse | FloquetStability | DispersiveNep | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
@@ -48731,13 +49109,12 @@
           "unit": "rad/m"
         },
         {
-          "annotation": "int",
+          "annotation": "int | None",
           "control": "integer",
-          "default": 5,
-          "default_repr": "5",
+          "default_repr": "None",
           "kind": "keyword_only",
           "max": 31.0,
-          "meaning": "Hill harmonics parameter for study.stages.add_floquet_stability (int).",
+          "meaning": "Hill harmonics parameter for study.stages.add_floquet_stability (int | None).",
           "min": 1.0,
           "name": "hill_harmonics",
           "required": false,
@@ -49640,6 +50017,177 @@
         }
       ],
       "summary": "Run direct energy minimization (mumax-style Minimize alias).",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
+    "study.stages.add_nonlinear_auto_oscillator": {
+      "aliases": [
+        "StudyStagesBuilder.add_nonlinear_auto_oscillator"
+      ],
+      "domain": "stages",
+      "id": "study.stages.add_nonlinear_auto_oscillator",
+      "name": "add_nonlinear_auto_oscillator",
+      "owner": "StudyStagesBuilder",
+      "params": [
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Initial finite-cone angle around the scene magnetization direction (rad).",
+          "min": 0.0,
+          "name": "seed_angle_rad",
+          "required": true,
+          "unit": "rad"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Initial angular-frequency seed for the periodic orbit (rad/s).",
+          "min": 0.0,
+          "name": "frequency_seed_rad_s",
+          "required": true,
+          "unit": "rad/s"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "kind": "keyword_only",
+          "meaning": "Current density a per m2 parameter for study.stages.add_nonlinear_auto_oscillator (A/m^2).",
+          "name": "current_density_a_per_m2",
+          "required": true,
+          "unit": "A/m^2"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "default": 1e-06,
+          "default_repr": "1e-06",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Power balance rtol parameter for study.stages.add_nonlinear_auto_oscillator (float).",
+          "min": 0.0,
+          "name": "power_balance_rtol",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "control": "scientific_number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Second current density a per m2 parameter for study.stages.add_nonlinear_auto_oscillator (A/m^2).",
+          "name": "second_current_density_a_per_m2",
+          "required": false,
+          "unit": "A/m^2"
+        },
+        {
+          "annotation": "float | None",
+          "control": "scientific_number",
+          "default_repr": "None",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Second seed angle rad parameter for study.stages.add_nonlinear_auto_oscillator (rad).",
+          "min": 0.0,
+          "name": "second_seed_angle_rad",
+          "required": false,
+          "unit": "rad"
+        },
+        {
+          "annotation": "float | None",
+          "control": "scientific_number",
+          "default_repr": "None",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Second frequency seed rad s parameter for study.stages.add_nonlinear_auto_oscillator (rad/s).",
+          "min": 0.0,
+          "name": "second_frequency_seed_rad_s",
+          "required": false,
+          "unit": "rad/s"
+        },
+        {
+          "annotation": "PalcContinuationPolicy | Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Continuation parameter for study.stages.add_nonlinear_auto_oscillator (PalcContinuationPolicy | Mapping[str, object] | None).",
+          "name": "continuation",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 8,
+          "default_repr": "8",
+          "kind": "keyword_only",
+          "meaning": "Harmonics parameter for study.stages.add_nonlinear_auto_oscillator (int).",
+          "min": 1.0,
+          "name": "harmonics",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Phase samples parameter for study.stages.add_nonlinear_auto_oscillator (int | None).",
+          "min": 1.0,
+          "name": "phase_samples",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Validation samples parameter for study.stages.add_nonlinear_auto_oscillator (int | None).",
+          "min": 1.0,
+          "name": "validation_samples",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 64,
+          "default_repr": "64",
+          "kind": "keyword_only",
+          "meaning": "Output phase count parameter for study.stages.add_nonlinear_auto_oscillator (int).",
+          "min": 1.0,
+          "name": "output_phase_count",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "default": 1e-08,
+          "default_repr": "1e-08",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Llg residual rtol parameter for study.stages.add_nonlinear_auto_oscillator (float).",
+          "min": 0.0,
+          "name": "llg_residual_rtol",
+          "required": false,
+          "unit": "1"
+        }
+      ],
+      "summary": "Add a current-driven autonomous limit-cycle stage.",
       "surface": [
         "study",
         "build_fn"
@@ -51777,7 +52325,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1971",
+      "description": "Enum choices from fullmag/model/problem.py:1974",
       "id": "BackendTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -51833,7 +52381,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2165",
+      "description": "Enum choices from fullmag/model/problem.py:2168",
       "id": "DeviceTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -51863,7 +52411,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:1965",
+      "description": "Enum choices from fullmag/model/problem.py:1968",
       "id": "ExecutionMode",
       "labels": {
         "extended": "Extended",
@@ -51877,7 +52425,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:1978",
+      "description": "Enum choices from fullmag/model/problem.py:1981",
       "id": "ExecutionPrecision",
       "labels": {
         "double": "Double (FP64)",
@@ -51889,7 +52437,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:264",
+      "description": "Promoted choices from fullmag/world.py:267",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -51905,7 +52453,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:1983",
+      "description": "Enum choices from fullmag/model/problem.py:1986",
       "id": "FdmPrecisionPolicy",
       "labels": {
         "full_double": "Full Double (FP64)",
@@ -51933,7 +52481,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:261",
+      "description": "Promoted choices from fullmag/world.py:264",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -52741,7 +53289,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:252",
+      "description": "Promoted choices from fullmag/world.py:255",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -52763,7 +53311,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:263",
+      "description": "Promoted choices from fullmag/world.py:266",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -52783,7 +53331,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:262",
+      "description": "Promoted choices from fullmag/world.py:265",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -52799,7 +53347,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:251",
+      "description": "Promoted choices from fullmag/world.py:254",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -53104,6 +53652,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "efb80bcc101d27332c7f44a36ff4e00fdfe503559ff64197b592df85f5182f3d",
+  "schema_sha256": "d662fbe10e99e467652a284aa9e0593548dcfb1ab7e1c097b832d27639430550",
   "schema_version": "dsl_schema.v1"
 }

@@ -1470,6 +1470,99 @@ mod tests {
     }
 
     #[test]
+    fn auto_oscillator_round_trips_single_point_and_palc_branch() {
+        let single = serde_json::json!({
+            "method": "hbm_s2",
+            "regime": "auto_oscillator",
+            "seed_angle_rad": 0.25,
+            "frequency_seed_rad_s": 1.2e9,
+            "harmonics": 3,
+            "output_phase_count": 16,
+            "llg_residual_rtol": 1.0e-8,
+            "auto_oscillator": {
+                "current_density_a_per_m2": -2.0e11
+            }
+        });
+        let orbit: NonlinearOrbitParametersIR =
+            serde_json::from_value(single.clone()).expect("single auto-oscillator point");
+        assert_eq!(orbit.validate(), Ok(()));
+        assert_eq!(
+            orbit.auto_oscillator.as_ref().unwrap().power_balance_rtol,
+            1.0e-6
+        );
+        assert_eq!(
+            serde_json::from_value::<NonlinearOrbitParametersIR>(
+                serde_json::to_value(&orbit).unwrap()
+            )
+            .unwrap(),
+            orbit
+        );
+
+        let branch = serde_json::json!({
+            "method": "hbm_s2",
+            "regime": "auto_oscillator",
+            "seed_angle_rad": 0.25,
+            "frequency_seed_rad_s": 1.2e9,
+            "harmonics": 3,
+            "output_phase_count": 16,
+            "llg_residual_rtol": 1.0e-8,
+            "auto_oscillator": {
+                "current_density_a_per_m2": -2.0e11,
+                "second_current_density_a_per_m2": -3.0e11,
+                "second_seed_angle_rad": 0.4,
+                "second_frequency_seed_rad_s": 1.3e9,
+                "continuation": {"max_steps": 12}
+            }
+        });
+        let orbit: NonlinearOrbitParametersIR =
+            serde_json::from_value(branch.clone()).expect("two-anchor auto-oscillator branch");
+        assert_eq!(orbit.validate(), Ok(()));
+        let auto = orbit.auto_oscillator.as_ref().unwrap();
+        assert_eq!(auto.second_current_density_a_per_m2, Some(-3.0e11));
+        assert_eq!(auto.second_seed_angle_rad, Some(0.4));
+        assert_eq!(auto.second_frequency_seed_rad_s, Some(1.3e9));
+        assert_eq!(auto.continuation.as_ref().unwrap().max_steps, 12);
+        assert_eq!(
+            serde_json::from_value::<NonlinearOrbitParametersIR>(
+                serde_json::to_value(&orbit).unwrap()
+            )
+            .unwrap(),
+            orbit
+        );
+
+        let mut incomplete = branch.clone();
+        incomplete["auto_oscillator"]
+            .as_object_mut()
+            .unwrap()
+            .remove("second_seed_angle_rad");
+        let errors = serde_json::from_value::<NonlinearOrbitParametersIR>(incomplete)
+            .unwrap()
+            .validate()
+            .unwrap_err();
+        assert!(errors.iter().any(|error| error.contains("requires all")));
+
+        for (field, value) in [
+            ("second_current_density_a_per_m2", serde_json::json!(2.0e11)),
+            ("second_current_density_a_per_m2", serde_json::json!(-2.0e11)),
+            ("power_balance_rtol", serde_json::json!(1.0)),
+        ] {
+            let mut invalid = branch.clone();
+            invalid["auto_oscillator"][field] = value;
+            assert!(serde_json::from_value::<NonlinearOrbitParametersIR>(invalid)
+                .unwrap()
+                .validate()
+                .is_err());
+        }
+
+        let mut invalid = serde_json::from_value::<NonlinearOrbitParametersIR>(single).unwrap();
+        invalid.action_target_j_s = Some(1.0e-25);
+        assert!(invalid.validate().is_err());
+        invalid.action_target_j_s = None;
+        invalid.method = NonlinearOrbitMethodIR::TwBlochS2;
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
     fn drive_activation_scopes_default_rf_and_explicit_relax_stage() {
         let default_rf = DriveActivationIR::AllTimeEvolution {};
         assert!(default_rf.is_active_for(StudyKindIR::TimeEvolution, Some("run")));
@@ -1838,6 +1931,7 @@ pub enum NonlinearOrbitMethodIR {
 pub enum NonlinearOrbitRegimeIR {
     ConservativeNnm,
     DrivenFrc,
+    AutoOscillator,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1861,6 +1955,132 @@ impl Default for PalcContinuationPolicyIR {
             newton_rtol: 1.0e-10,
             max_newton_iterations: 20,
         }
+    }
+}
+
+fn default_power_balance_rtol() -> f64 {
+    1.0e-6
+}
+
+/// Authored current and continuation seeds for an autonomous spin-torque orbit.
+/// The first current uses NonlinearOrbitParametersIR's shared top-level angle
+/// and angular-frequency seeds. Supplying the complete second-anchor bundle
+/// enables PALC continuation; omitting it requests one solve point.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AutoOscillatorParametersIR {
+    pub current_density_a_per_m2: f64,
+    #[serde(default = "default_power_balance_rtol")]
+    pub power_balance_rtol: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_current_density_a_per_m2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_seed_angle_rad: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_frequency_seed_rad_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<PalcContinuationPolicyIR>,
+}
+
+impl AutoOscillatorParametersIR {
+    fn validate(
+        &self,
+        seed_angle_rad: f64,
+        frequency_seed_rad_s: f64,
+        errors: &mut Vec<String>,
+    ) {
+        let finite_nonzero = |value: f64| value.is_finite() && value != 0.0;
+        if !finite_nonzero(self.current_density_a_per_m2) {
+            errors.push(
+                "auto_oscillator.current_density_a_per_m2 must be finite and nonzero".into(),
+            );
+        }
+        if !(self.power_balance_rtol.is_finite()
+            && self.power_balance_rtol > 0.0
+            && self.power_balance_rtol < 1.0)
+        {
+            errors.push(
+                "auto_oscillator.power_balance_rtol must be finite and between zero and one"
+                    .into(),
+            );
+        }
+
+        match (
+            self.second_current_density_a_per_m2,
+            self.second_seed_angle_rad,
+            self.second_frequency_seed_rad_s,
+            self.continuation.as_ref(),
+        ) {
+            (None, None, None, None) => {}
+            (Some(second_j), Some(second_angle), Some(second_omega), Some(policy)) => {
+                if !finite_nonzero(second_j) {
+                    errors.push(
+                        "auto_oscillator.second_current_density_a_per_m2 must be finite and nonzero"
+                            .into(),
+                    );
+                }
+                if finite_nonzero(second_j)
+                    && finite_nonzero(self.current_density_a_per_m2)
+                    && second_j.signum() != self.current_density_a_per_m2.signum()
+                {
+                    errors.push(
+                        "auto_oscillator continuation currents must have the same sign".into(),
+                    );
+                }
+                if finite_nonzero(second_j) && second_j == self.current_density_a_per_m2 {
+                    errors.push("auto_oscillator continuation currents must be distinct".into());
+                }
+                if !(second_angle.is_finite()
+                    && second_angle > 0.0
+                    && second_angle < std::f64::consts::PI)
+                {
+                    errors.push(
+                        "auto_oscillator.second_seed_angle_rad must be between zero and pi".into(),
+                    );
+                }
+                if !(second_omega.is_finite() && second_omega > 0.0) {
+                    errors.push(
+                        "auto_oscillator.second_frequency_seed_rad_s must be finite and positive"
+                            .into(),
+                    );
+                }
+                validate_auto_oscillator_palc(policy, errors);
+            }
+            _ => errors.push("auto_oscillator continuation requires all of second_current_density_a_per_m2, second_seed_angle_rad, second_frequency_seed_rad_s, and continuation, or none".into()),
+        }
+
+        if !(seed_angle_rad.is_finite()
+            && seed_angle_rad > 0.0
+            && seed_angle_rad < std::f64::consts::PI)
+        {
+            errors.push("nonlinear_dispersion.seed_angle_rad must be between zero and pi".into());
+        }
+        if !(frequency_seed_rad_s.is_finite() && frequency_seed_rad_s > 0.0) {
+            errors.push(
+                "nonlinear_dispersion.frequency_seed_rad_s must be finite and positive".into(),
+            );
+        }
+    }
+}
+
+fn validate_auto_oscillator_palc(policy: &PalcContinuationPolicyIR, errors: &mut Vec<String>) {
+    if !(policy.min_arc_step.is_finite()
+        && policy.initial_arc_step.is_finite()
+        && policy.max_arc_step.is_finite()
+        && policy.min_arc_step > 0.0
+        && policy.min_arc_step <= policy.initial_arc_step
+        && policy.initial_arc_step <= policy.max_arc_step
+        && policy.max_arc_step <= 2.0)
+    {
+        errors.push("auto_oscillator.continuation requires 0 < min_arc_step <= initial_arc_step <= max_arc_step <= 2".into());
+    }
+    if !(policy.newton_rtol.is_finite()
+        && policy.newton_rtol > 0.0
+        && policy.newton_rtol < 1.0)
+        || !(1..=10_000).contains(&policy.max_steps)
+        || !(1..=200).contains(&policy.max_newton_iterations)
+    {
+        errors.push("auto_oscillator.continuation requires max_steps in [1, 10000], max_newton_iterations in [1, 200] and newton_rtol in (0, 1)".into());
     }
 }
 
@@ -1944,6 +2164,8 @@ pub struct NonlinearOrbitParametersIR {
     pub waveguide: Option<Box<NonlinearWaveguideRequestIR>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driven_response: Option<Box<DrivenResponseParametersIR>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_oscillator: Option<Box<AutoOscillatorParametersIR>>,
     #[serde(default, skip_serializing_if = "conservative_seed_absent")]
     pub seed_angle_rad: f64,
     #[serde(default, skip_serializing_if = "conservative_seed_absent")]
@@ -1960,11 +2182,29 @@ pub struct NonlinearOrbitParametersIR {
 }
 
 impl NonlinearOrbitParametersIR {
+    /// Projection and independent validation sizes, including the native defaults.
+    /// Keep widened arithmetic until validation has checked the v1 certificate range.
+    pub fn resolved_phase_counts(&self) -> (u64, u64) {
+        let projection = self
+            .phase_samples
+            .map(u64::from)
+            .unwrap_or((8 * u64::from(self.harmonics) + 1).max(64));
+        let validation = self
+            .validation_samples
+            .map(u64::from)
+            .unwrap_or(2 * projection + 1);
+        (projection, validation)
+    }
+
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
         let positive_finite = |x: f64| x.is_finite() && x > 0.0;
-        match (self.regime, self.driven_response.as_deref()) {
-            (NonlinearOrbitRegimeIR::ConservativeNnm, None) => {
+        match (
+            self.regime,
+            self.driven_response.as_deref(),
+            self.auto_oscillator.as_deref(),
+        ) {
+            (NonlinearOrbitRegimeIR::ConservativeNnm, None, None) => {
                 if !(self.seed_angle_rad > 0.0 && self.seed_angle_rad < std::f64::consts::PI) {
                     errors.push("nonlinear_dispersion.seed_angle_rad must be between zero and pi".into());
                 }
@@ -1972,7 +2212,7 @@ impl NonlinearOrbitParametersIR {
                     errors.push("nonlinear_dispersion.frequency_seed_rad_s must be finite and positive".into());
                 }
             }
-            (NonlinearOrbitRegimeIR::DrivenFrc, Some(response)) => {
+            (NonlinearOrbitRegimeIR::DrivenFrc, Some(response), None) => {
                 if self.method != NonlinearOrbitMethodIR::HbmS2
                     || self.waveguide.is_some()
                     || self.seed_angle_rad != 0.0
@@ -1983,7 +2223,23 @@ impl NonlinearOrbitParametersIR {
                 }
                 response.validate(&mut errors);
             }
-            _ => errors.push("driven_response must be present exactly for regime driven_frc".into()),
+            (NonlinearOrbitRegimeIR::AutoOscillator, None, Some(auto_oscillator)) => {
+                if self.method != NonlinearOrbitMethodIR::HbmS2
+                    || self.waveguide.is_some()
+                    || self.action_target_j_s.is_some()
+                {
+                    errors.push(
+                        "auto_oscillator requires hbm_s2 and forbids waveguide and action_target_j_s"
+                            .into(),
+                    );
+                }
+                auto_oscillator.validate(
+                    self.seed_angle_rad,
+                    self.frequency_seed_rad_s,
+                    &mut errors,
+                );
+            }
+            _ => errors.push("driven_response and auto_oscillator must be present exactly for their matching nonlinear orbit regime".into()),
         }
         match (self.method, self.waveguide.as_deref()) {
             (NonlinearOrbitMethodIR::HbmS2, None) => {}
@@ -2025,12 +2281,15 @@ impl NonlinearOrbitParametersIR {
         if u64::from(self.output_phase_count) < 2 * k + 1 {
             errors.push("nonlinear_dispersion.output_phase_count must be at least 2K+1".into());
         }
-        let phase_count = self.phase_samples.map(u64::from).unwrap_or((8 * k + 1).max(64));
+        let (phase_count, validation_count) = self.resolved_phase_counts();
         if phase_count < 4 * k + 1 {
             errors.push("nonlinear_dispersion.phase_samples must be at least 4K+1".into());
         }
-        if self.validation_samples.is_some_and(|n| u64::from(n) < 2 * phase_count + 1) {
+        if validation_count < 2 * phase_count + 1 {
             errors.push("nonlinear_dispersion.validation_samples must be at least 2M+1 for M projection phases".into());
+        }
+        if validation_count > u64::from(u32::MAX) {
+            errors.push("nonlinear_dispersion.validation_samples exceeds the native u32 range".into());
         }
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }

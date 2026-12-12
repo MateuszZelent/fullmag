@@ -34,6 +34,7 @@ set(FEM_PUBLIC_HEADERS
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_mtj_eigen.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_nonlinear_orbit.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_driven_orbit.h
+    ${CMAKE_SOURCE_DIR}/include/fullmag_fem_autonomous_orbit.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_floquet_hill.h
 )
 
@@ -244,6 +245,7 @@ set(FEM_SOURCES
     cpu/frequency_domain/spectral_transform.cpp
     src/frequency_domain/conservative_orbit_abi.cpp
     src/frequency_domain/driven_orbit_abi.cpp
+    src/frequency_domain/autonomous_orbit_abi.cpp
     src/frequency_domain/waveguide_orbit_abi.cpp
     src/frequency_domain/floquet_hill_abi.cpp
     gpu/cuda/demag_poisson/cudss_direct_solver.cpp
@@ -747,6 +749,7 @@ if(FULLMAG_USE_MFEM_STACK)
         target_sources(fullmag_fem PRIVATE
             cpu/frequency_domain/nonlinear/conservative_orbit.cpp
             cpu/frequency_domain/nonlinear/driven_orbit.cpp
+            cpu/frequency_domain/nonlinear/autonomous_orbit.cpp
             cpu/frequency_domain/nonlinear/conservative_orbit_branch.cpp
             cpu/frequency_domain/nonlinear/fem_orbit_field.cpp
             cpu/frequency_domain/nonlinear/floquet_hill.cpp
@@ -1523,7 +1526,8 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
         tests/frequency_domain/dispersive_nep_contract.cpp
     )
     target_link_libraries(fem_dispersive_nep_contract PRIVATE fullmag_fem)
-    target_include_directories(fem_dispersive_nep_contract PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_include_directories(fem_dispersive_nep_contract PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME fem_dispersive_nep_contract COMMAND fem_dispersive_nep_contract)
     set_tests_properties(fem_dispersive_nep_contract PROPERTIES SKIP_RETURN_CODE 77)
 endif()
@@ -1719,6 +1723,11 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
     )
     target_link_libraries(fem_driven_orbit_contract PRIVATE PETSC::petsc MPI::MPI_CXX)
     add_fem_source_facade_contract(
+        fem_autonomous_orbit_contract
+        tests/frequency_domain/autonomous_orbit_contract.cpp
+    )
+    target_link_libraries(fem_autonomous_orbit_contract PRIVATE PETSC::petsc MPI::MPI_CXX)
+    add_fem_source_facade_contract(
         fem_conservative_orbit_branch_contract
         tests/frequency_domain/conservative_orbit_branch_contract.cpp
     )
@@ -1731,6 +1740,10 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
         tests/frequency_domain/driven_orbit_abi_contract.cpp
     )
     add_fem_source_facade_contract(
+        fem_autonomous_orbit_abi_contract
+        tests/frequency_domain/autonomous_orbit_abi_contract.cpp
+    )
+    add_fem_source_facade_contract(
         fem_waveguide_orbit_abi_contract
         tests/frequency_domain/waveguide_orbit_abi_contract.cpp
     )
@@ -1738,6 +1751,40 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
         fem_waveguide_orbit_field_contract
         tests/frequency_domain/waveguide_orbit_field_contract.cpp
     )
+    add_fem_source_facade_contract(
+        fem_periodic_orbit_field_contract
+        tests/frequency_domain/periodic_orbit_field_contract.cpp
+    )
+    # Docker DEV attests exactly one executable. Compile the same CTest
+    # sources into that executable and isolate each PETSc/MPI lifetime in a
+    # separate invocation. The ordinary standalone targets are unchanged.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(fem_cpu_nonlinear_contract EXCLUDE_FROM_ALL
+            tests/frequency_domain/nonlinear_suite.cpp)
+        foreach(case IN ITEMS
+                fem_conservative_orbit_contract
+                fem_conservative_orbit_branch_contract
+                fem_conservative_orbit_abi_contract
+                fem_driven_orbit_contract
+                fem_driven_orbit_abi_contract
+                fem_autonomous_orbit_contract
+                fem_autonomous_orbit_abi_contract
+                fem_periodic_orbit_field_contract
+                fem_waveguide_orbit_field_contract
+                fem_waveguide_orbit_abi_contract
+                fem_floquet_hill_contract
+                fem_dispersive_nep_contract)
+            get_target_property(case_source ${case} SOURCES)
+            get_target_property(case_libraries ${case} LINK_LIBRARIES)
+            get_target_property(case_includes ${case} INCLUDE_DIRECTORIES)
+            add_library(${case}_entry OBJECT EXCLUDE_FROM_ALL ${case_source})
+            target_compile_definitions(${case}_entry PRIVATE main=${case}_main)
+            target_include_directories(${case}_entry PRIVATE ${case_includes})
+            target_link_libraries(${case}_entry PRIVATE ${case_libraries})
+            target_link_libraries(fem_cpu_nonlinear_contract PRIVATE
+                ${case}_entry ${case_libraries})
+        endforeach()
+    endif()
     add_fem_source_facade_contract(
         fem_shifted_ksp_true_convergence_contract
         tests/frequency_domain/shifted_ksp_true_convergence_test.cpp

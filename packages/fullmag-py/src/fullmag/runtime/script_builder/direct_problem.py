@@ -3074,6 +3074,7 @@ def _apply_stage(
     )
     from .domains.stages import (
         _reject_unrendered_scene_stage_fields,
+        _validate_orbit_regime_fields,
         _without_default_hysteresis_sampling,
     )
 
@@ -3514,10 +3515,108 @@ def _apply_stage(
                 "method", "regime", "waveguide", "seed_angle_rad", "frequency_seed_rad_s",
                 "action_target_j_s", "harmonics", "phase_samples",
                 "validation_samples", "output_phase_count", "llg_residual_rtol",
-                "driven_response",
+                "driven_response", "auto_oscillator",
             },
         )
         regime = _text(stage.get("regime"))
+        _validate_orbit_regime_fields(
+            stage, regime=regime or "conservative_nnm"
+        )
+        if regime == "auto_oscillator":
+            method = _text(stage.get("method"))
+            if method and method != "hbm_s2":
+                raise ValueError(
+                    "SceneDocument nonlinear auto-oscillator requires method='hbm_s2'"
+                )
+            raw_auto = stage.get("auto_oscillator")
+            if not isinstance(raw_auto, Mapping):
+                raise ValueError(
+                    f"SceneDocument stages[{index}] auto_oscillator requires an object"
+                )
+            allowed_auto_fields = {
+                "current_density_a_per_m2",
+                "power_balance_rtol",
+                "second_current_density_a_per_m2",
+                "second_seed_angle_rad",
+                "second_frequency_seed_rad_s",
+                "continuation",
+            }
+            unsupported_auto_fields = set(raw_auto) - allowed_auto_fields
+            if unsupported_auto_fields:
+                raise ValueError(
+                    "auto_oscillator contains unsupported field(s): "
+                    + ", ".join(sorted(str(key) for key in unsupported_auto_fields))
+                )
+            current = _finite_number(raw_auto.get("current_density_a_per_m2"))
+            seed_angle = _finite_number(stage.get("seed_angle_rad"))
+            frequency_seed = _finite_number(stage.get("frequency_seed_rad_s"))
+            if current is None or seed_angle is None or frequency_seed is None:
+                raise ValueError(
+                    f"SceneDocument stages[{index}] auto_oscillator requires finite "
+                    "current_density_a_per_m2 and finite seed_angle_rad/frequency_seed_rad_s"
+                )
+            kwargs: dict[str, object] = {
+                "seed_angle_rad": seed_angle,
+                "frequency_seed_rad_s": frequency_seed,
+                "current_density_a_per_m2": current,
+            }
+            if stage_id is not None:
+                kwargs["stage_id"] = stage_id
+            raw_power_rtol = raw_auto.get("power_balance_rtol")
+            if raw_power_rtol not in (None, ""):
+                power_rtol = _finite_number(raw_power_rtol)
+                if power_rtol is None:
+                    raise ValueError(
+                        f"SceneDocument stages[{index}] auto_oscillator has invalid power_balance_rtol"
+                    )
+                kwargs["power_balance_rtol"] = power_rtol
+            for key in (
+                "second_current_density_a_per_m2",
+                "second_seed_angle_rad",
+                "second_frequency_seed_rad_s",
+            ):
+                raw_value = raw_auto.get(key)
+                if raw_value in (None, ""):
+                    continue
+                value = _finite_number(raw_value)
+                if value is None:
+                    raise ValueError(
+                        f"SceneDocument stages[{index}] auto_oscillator has invalid {key}"
+                    )
+                kwargs[key] = value
+            raw_continuation = raw_auto.get("continuation")
+            if raw_continuation is not None:
+                if not isinstance(raw_continuation, Mapping):
+                    raise ValueError(
+                        f"SceneDocument stages[{index}] auto_oscillator has invalid continuation"
+                    )
+                kwargs["continuation"] = dict(raw_continuation)
+            for key in (
+                "harmonics",
+                "phase_samples",
+                "validation_samples",
+                "output_phase_count",
+            ):
+                raw_value = stage.get(key)
+                if raw_value in (None, ""):
+                    continue
+                value = _positive_int(raw_value)
+                if value is None:
+                    raise ValueError(
+                        f"SceneDocument stages[{index}] nonlinear auto-oscillator has invalid {key}"
+                    )
+                kwargs[key] = value
+            raw_rtol = stage.get("llg_residual_rtol")
+            if raw_rtol not in (None, ""):
+                residual_rtol = _finite_number(raw_rtol)
+                if residual_rtol is None:
+                    raise ValueError(
+                        f"SceneDocument stages[{index}] nonlinear auto-oscillator has invalid llg_residual_rtol"
+                    )
+                kwargs["llg_residual_rtol"] = residual_rtol
+            _apply_solver(study, stage)
+            study.stages.add_nonlinear_auto_oscillator(**kwargs)
+            return
         if regime == "driven_frc":
             method = _text(stage.get("method"))
             if method and method != "hbm_s2":
@@ -3528,20 +3627,6 @@ def _apply_stage(
             if not isinstance(raw_response, Mapping):
                 raise ValueError(
                     f"SceneDocument stages[{index}] nonlinear frequency response requires driven_response"
-                )
-            allowed_response_fields = {
-                "frequency_start_hz",
-                "frequency_stop_hz",
-                "excitation_field_a_per_m",
-                "excitation_quadrature_field_a_per_m",
-                "excitation_phase_rad",
-                "continuation",
-            }
-            unknown_response_fields = sorted(set(raw_response) - allowed_response_fields)
-            if unknown_response_fields:
-                raise ValueError(
-                    f"SceneDocument stages[{index}] driven_response contains unsupported field(s): "
-                    + ", ".join(str(key) for key in unknown_response_fields)
                 )
             frequency_start = _finite_number(raw_response.get("frequency_start_hz"))
             frequency_stop = _finite_number(raw_response.get("frequency_stop_hz"))
@@ -3607,7 +3692,7 @@ def _apply_stage(
             return
         if regime and regime != "conservative_nnm":
             raise ValueError(
-                "SceneDocument nonlinear_dispersion regime must be conservative_nnm or driven_frc"
+                "SceneDocument nonlinear_dispersion regime must be conservative_nnm, driven_frc, or auto_oscillator"
             )
         waveguide = stage.get("waveguide")
         expected_method = "tw_bloch_s2" if waveguide is not None else "hbm_s2"

@@ -1,4 +1,7 @@
 #include "cpu/frequency_domain/nonlinear/conservative_orbit.hpp"
+#include "cpu/frequency_domain/nonlinear/orbit_chart.hpp"
+#include "cpu/frequency_domain/nonlinear/orbit_phase_alignment.hpp"
+#include "cpu/frequency_domain/nonlinear/orbit_residual.hpp"
 
 #include "core/petsc_slepc_runtime.hpp"
 
@@ -13,10 +16,13 @@
 #include <new>
 #include <numeric>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace fullmag::fem::fd {
 namespace {
+
+using orbit_residual::ScaledEuclideanNorm;
 
 constexpr double kTwoPi = 6.283185307179586476925286766559;
 constexpr double kSqrtTwo = 1.414213562373095048801688724210;
@@ -88,12 +94,7 @@ std::size_t q_index(std::size_t phase, std::size_t spin, std::size_t component,
     return (phase * spin_count + spin) * 2u + component;
 }
 
-std::size_t coefficient_index(std::size_t mode, std::size_t spin,
-                              std::size_t component,
-                              std::size_t spin_count) noexcept
-{
-    return (mode * spin_count + spin) * 2u + component;
-}
+using orbit_chart::coefficient_index;
 
 void make_uniform_phases(
     std::vector<double> &phases, std::size_t count, double offset = 0.0)
@@ -132,49 +133,7 @@ void make_basis(
     }
 }
 
-bool make_tangent_frames(
-    const double *reference,
-    std::size_t spin_count,
-    std::vector<double> &frames)
-{
-    frames.assign(6u * spin_count, 0.0);
-    for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-        const double *m0 = reference + 3u * spin;
-        std::size_t axis = 0u;
-        if (std::abs(m0[1]) < std::abs(m0[axis])) {
-            axis = 1u;
-        }
-        if (std::abs(m0[2]) < std::abs(m0[axis])) {
-            axis = 2u;
-        }
-        std::array<double, 3> e1{};
-        e1[axis] = 1.0;
-        const double projection = m0[axis];
-        double norm_sq = 0.0;
-        for (std::size_t component = 0u; component < 3u; ++component) {
-            e1[component] -= projection * m0[component];
-            norm_sq += e1[component] * e1[component];
-        }
-        if (!std::isfinite(norm_sq) || norm_sq <= 0.0) {
-            return false;
-        }
-        const double inverse_norm = 1.0 / std::sqrt(norm_sq);
-        for (double &component : e1) {
-            component *= inverse_norm;
-        }
-        const std::array<double, 3> e2{
-            m0[1] * e1[2] - m0[2] * e1[1],
-            m0[2] * e1[0] - m0[0] * e1[2],
-            m0[0] * e1[1] - m0[1] * e1[0],
-        };
-        double *frame = frames.data() + 6u * spin;
-        for (std::size_t component = 0u; component < 3u; ++component) {
-            frame[component] = e1[component];
-            frame[3u + component] = e2[component];
-        }
-    }
-    return true;
-}
+using orbit_chart::make_tangent_frames;
 
 bool synthesize_coordinates(
     const double *coefficients,
@@ -271,129 +230,7 @@ bool close_relative(double left, double right, double tolerance) noexcept
     return scale == 0.0 || std::abs(left - right) <= tolerance * scale;
 }
 
-double phase_correlation(
-    const std::vector<double> &cosine_terms,
-    const std::vector<double> &sine_terms,
-    double constant_term,
-    double phase_shift) noexcept
-{
-    double correlation = constant_term;
-    for (std::size_t harmonic = 1u; harmonic < cosine_terms.size(); ++harmonic) {
-        const double angle = static_cast<double>(harmonic) * phase_shift;
-        correlation += cosine_terms[harmonic] * std::cos(angle) +
-            sine_terms[harmonic] * std::sin(angle);
-    }
-    return correlation;
-}
-
-bool align_orbit_phase(
-    const std::vector<double> &reference,
-    const std::vector<double> &input,
-    std::size_t harmonics,
-    std::size_t spin_count,
-    const std::vector<double> &normalized_weights,
-    std::vector<double> &aligned)
-{
-    if (reference.size() != input.size() || harmonics == 0u || spin_count == 0u ||
-        harmonics > std::numeric_limits<std::size_t>::max() / 32u) {
-        return false;
-    }
-    double constant_term = 0.0;
-    std::vector<double> cosine_terms(harmonics + 1u, 0.0);
-    std::vector<double> sine_terms(harmonics + 1u, 0.0);
-    for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-        for (std::size_t component = 0u; component < 2u; ++component) {
-            const std::size_t index = coefficient_index(0u, spin, component, spin_count);
-            constant_term += normalized_weights[spin] * reference[index] * input[index];
-        }
-        for (std::size_t harmonic = 1u; harmonic <= harmonics; ++harmonic) {
-            const std::size_t cosine_mode = 2u * harmonic - 1u;
-            const std::size_t sine_mode = 2u * harmonic;
-            for (std::size_t component = 0u; component < 2u; ++component) {
-                const double reference_cosine = reference[coefficient_index(
-                    cosine_mode, spin, component, spin_count)];
-                const double reference_sine = reference[coefficient_index(
-                    sine_mode, spin, component, spin_count)];
-                const double input_cosine = input[coefficient_index(
-                    cosine_mode, spin, component, spin_count)];
-                const double input_sine = input[coefficient_index(
-                    sine_mode, spin, component, spin_count)];
-                cosine_terms[harmonic] += normalized_weights[spin] *
-                    (reference_cosine * input_cosine + reference_sine * input_sine);
-                sine_terms[harmonic] += normalized_weights[spin] *
-                    (reference_cosine * input_sine - reference_sine * input_cosine);
-            }
-        }
-    }
-    const std::size_t sample_count = std::max<std::size_t>(128u, 32u * harmonics);
-    const double phase_step = kTwoPi / static_cast<double>(sample_count);
-    std::size_t best_index = 0u;
-    double best_value = -std::numeric_limits<double>::infinity();
-    for (std::size_t index = 0u; index < sample_count; ++index) {
-        const double value = phase_correlation(
-            cosine_terms, sine_terms, constant_term,
-            phase_step * static_cast<double>(index));
-        if (value > best_value) {
-            best_value = value;
-            best_index = index;
-        }
-    }
-    if (!std::isfinite(best_value)) {
-        return false;
-    }
-
-    // Refine the globally best sampled phase over its immediate interval.
-    // The Fourier shift is evaluated analytically, so this does not resample
-    // or interpolate the orbit itself.
-    double left = phase_step * static_cast<double>(best_index) - phase_step;
-    double right = phase_step * static_cast<double>(best_index) + phase_step;
-    constexpr double golden_ratio_conjugate = 0.6180339887498948482;
-    double first = right - golden_ratio_conjugate * (right - left);
-    double second = left + golden_ratio_conjugate * (right - left);
-    double first_value = phase_correlation(
-        cosine_terms, sine_terms, constant_term, first);
-    double second_value = phase_correlation(
-        cosine_terms, sine_terms, constant_term, second);
-    for (std::size_t iteration = 0u; iteration < 64u; ++iteration) {
-        if (first_value < second_value) {
-            left = first;
-            first = second;
-            first_value = second_value;
-            second = left + golden_ratio_conjugate * (right - left);
-            second_value = phase_correlation(
-                cosine_terms, sine_terms, constant_term, second);
-        } else {
-            right = second;
-            second = first;
-            second_value = first_value;
-            first = right - golden_ratio_conjugate * (right - left);
-            first_value = phase_correlation(
-                cosine_terms, sine_terms, constant_term, first);
-        }
-    }
-    const double phase_shift = 0.5 * (left + right);
-    aligned = input;
-    for (std::size_t harmonic = 1u; harmonic <= harmonics; ++harmonic) {
-        const std::size_t cosine_mode = 2u * harmonic - 1u;
-        const std::size_t sine_mode = 2u * harmonic;
-        const double angle = static_cast<double>(harmonic) * phase_shift;
-        const double cosine = std::cos(angle);
-        const double sine = std::sin(angle);
-        for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-            for (std::size_t component = 0u; component < 2u; ++component) {
-                const std::size_t cosine_index = coefficient_index(
-                    cosine_mode, spin, component, spin_count);
-                const std::size_t sine_index = coefficient_index(
-                    sine_mode, spin, component, spin_count);
-                const double old_cosine = input[cosine_index];
-                const double old_sine = input[sine_index];
-                aligned[cosine_index] = old_cosine * cosine + old_sine * sine;
-                aligned[sine_index] = -old_cosine * sine + old_sine * cosine;
-            }
-        }
-    }
-    return all_finite(aligned.data(), aligned.size());
-}
+using orbit_chart::align_orbit_phase;
 
 struct ResidualWorkspace {
     const ConservativeOrbitProblem &problem;
@@ -428,6 +265,7 @@ struct ResidualWorkspace {
     double total_spin_action = 0.0;
     double target_action_normalized = 0.0;
     double phase_speed = 0.0;
+    double orbit_scale = 1.0;
     EvaluationFailure failure = EvaluationFailure::none;
     std::array<char, 512> failure_message{};
 
@@ -441,6 +279,7 @@ struct ResidualWorkspace {
         for (std::size_t spin = 0u; spin < input.spin_count; ++spin) {
             total_spin_action += input.spin_action_j_s[spin];
         }
+        orbit_chart::normalize_reference(reference);
         make_uniform_phases(phases, phase_count);
         make_basis(phases, input.harmonics, basis, basis_derivative);
         if (!make_tangent_frames(reference.data(), input.spin_count, frames)) {
@@ -468,16 +307,9 @@ struct ResidualWorkspace {
                 const double *m = input.seed_m_aos + 3u *
                     (phase * input.spin_count + spin);
                 const double *m0 = reference.data() + 3u * spin;
-                const double projection =
-                    m[0] * m0[0] + m[1] * m0[1] + m[2] * m0[2];
-                const double inverse_scale = std::sqrt(2.0 / (1.0 + projection));
-                const double *frame = frames.data() + 6u * spin;
-                for (std::size_t component = 0u; component < 2u; ++component) {
-                    const double *tangent = frame + 3u * component;
-                    const double value = inverse_scale *
-                        (m[0] * tangent[0] + m[1] * tangent[1] + m[2] * tangent[2]);
-                    q_seed_samples[q_index(phase, spin, component, input.spin_count)] = value;
-                }
+                orbit_chart::inverse_lambert(
+                    m, m0, frames.data() + 6u * spin,
+                    q_seed_samples.data() + q_index(phase, spin, 0u, input.spin_count));
             }
         }
         for (std::size_t mode = 0u; mode < mode_count; ++mode) {
@@ -529,6 +361,65 @@ struct ResidualWorkspace {
         target_action_normalized = input.target_action_j_s == 0.0
             ? seed_action
             : input.target_action_j_s / total_spin_action;
+        if (input.target_action_j_s > 0.0 && std::isfinite(seed_action) &&
+            seed_action > 0.0 && std::isfinite(target_action_normalized) &&
+            target_action_normalized > 0.0) {
+            // The action is quadratic in the nonzero Fourier modes of Q. A
+            // global amplitude update gives Newton a seed on the requested
+            // action surface, including when both actions are near FP64's
+            // absolute residual floor.
+            const double amplitude_scale = std::sqrt(target_action_normalized) /
+                std::sqrt(seed_action);
+            if (std::isfinite(amplitude_scale) && amplitude_scale > 0.0) {
+                std::vector<double> candidate = q_seed_coefficients;
+                for (std::size_t mode = 1u; mode < mode_count; ++mode) {
+                    for (std::size_t spin = 0u; spin < input.spin_count; ++spin) {
+                        for (std::size_t component = 0u; component < 2u; ++component) {
+                            candidate[coefficient_index(
+                                mode, spin, component, input.spin_count)] *= amplitude_scale;
+                        }
+                    }
+                }
+                std::vector<double> candidate_q;
+                std::vector<double> candidate_q_derivative;
+                bool chart_safe = synthesize_coordinates(
+                    candidate.data(), basis, basis_derivative, phase_count,
+                    input.spin_count, input.harmonics,
+                    candidate_q, candidate_q_derivative);
+                if (chart_safe) {
+                    for (std::size_t node = 0u;
+                         node < phase_count * input.spin_count; ++node) {
+                        const double q1 = candidate_q[2u * node];
+                        const double q2 = candidate_q[2u * node + 1u];
+                        if (q1 * q1 + q2 * q2 >= 4.0 * (1.0 - 1.0e-12)) {
+                            chart_safe = false;
+                            break;
+                        }
+                    }
+                }
+                if (chart_safe) {
+                    q_seed_coefficients = std::move(candidate);
+                    q_seed = std::move(candidate_q);
+                    q_seed_derivative = std::move(candidate_q_derivative);
+                    double corrected_speed_sq = 0.0;
+                    for (std::size_t phase = 0u; phase < phase_count; ++phase) {
+                        double weighted_speed_sq = 0.0;
+                        for (std::size_t spin = 0u; spin < input.spin_count; ++spin) {
+                            const double dq1 = q_seed_derivative[
+                                q_index(phase, spin, 0u, input.spin_count)];
+                            const double dq2 = q_seed_derivative[
+                                q_index(phase, spin, 1u, input.spin_count)];
+                            weighted_speed_sq += normalized_weights[spin] *
+                                (dq1 * dq1 + dq2 * dq2);
+                        }
+                        corrected_speed_sq += weighted_speed_sq /
+                            static_cast<double>(phase_count);
+                    }
+                    phase_speed = std::sqrt(corrected_speed_sq);
+                }
+            }
+        }
+        orbit_scale = std::min(phase_speed, 1.0);
         std::size_t coefficient_count = 0u;
         if (!checked_product(mode_count, input.spin_count, &coefficient_count) ||
             !checked_product(coefficient_count, 2u, &coefficient_count) ||
@@ -632,6 +523,9 @@ bool validate_palc_anchors(
         write_message(error, error_capacity, "PALC anchor dimensions overflow");
         return false;
     }
+    std::vector<double> reference(problem.reference_m_aos,
+                                  problem.reference_m_aos + 3u * problem.spin_count);
+    orbit_chart::normalize_reference(reference);
     const ConservativeOrbitResult *anchors[2] = {&previous, &current};
     for (const ConservativeOrbitResult *anchor : anchors) {
         if (anchor->spin_count != problem.spin_count ||
@@ -657,9 +551,9 @@ bool validate_palc_anchors(
             !close_relative(anchor->frequency_reference_rad_s,
                             problem.frequency_seed_rad_s, 1.0e-12) ||
             !std::isfinite(anchor->action_j_s) || anchor->action_j_s <= 0.0 ||
-            !std::isfinite(anchor->projected_residual) ||
+            !std::isfinite(anchor->projected_residual) || anchor->projected_residual < 0.0 ||
             anchor->projected_residual > problem.residual_rtol ||
-            !std::isfinite(anchor->relative_llg_residual) ||
+            !std::isfinite(anchor->relative_llg_residual) || anchor->relative_llg_residual < 0.0 ||
             anchor->relative_llg_residual > problem.residual_rtol ||
             !std::isfinite(anchor->unfolding_parameter)) {
             write_message(error, error_capacity,
@@ -667,7 +561,7 @@ bool validate_palc_anchors(
             return false;
         }
         for (std::size_t index = 0u; index < 3u * problem.spin_count; ++index) {
-            if (std::abs(anchor->reference_m_aos[index] - problem.reference_m_aos[index]) >
+            if (std::abs(anchor->reference_m_aos[index] - reference[index]) >
                 1.0e-12) {
                 write_message(error, error_capacity,
                               "PALC anchors do not share the current Lambert chart reference");
@@ -680,12 +574,9 @@ bool validate_palc_anchors(
                 magnetization[0] * magnetization[0] +
                 magnetization[1] * magnetization[1] +
                 magnetization[2] * magnetization[2]);
-            const double *reference = problem.reference_m_aos +
-                3u * ((index / 3u) % problem.spin_count);
-            const double projection = magnetization[0] * reference[0] +
-                magnetization[1] * reference[1] + magnetization[2] * reference[2];
+            const double *axis = reference.data() + 3u * ((index / 3u) % problem.spin_count);
             if (!std::isfinite(norm) || std::abs(norm - 1.0) > 1.0e-8 ||
-                projection <= -1.0 + 1.0e-12) {
+                orbit_chart::reaches_antipode(magnetization, axis)) {
                 write_message(error, error_capacity,
                               "PALC anchor samples leave the unit sphere or Lambert chart");
                 return false;
@@ -693,7 +584,7 @@ bool validate_palc_anchors(
         }
     }
     std::vector<double> expected_frames;
-    if (!make_tangent_frames(problem.reference_m_aos, problem.spin_count, expected_frames)) {
+    if (!make_tangent_frames(reference.data(), problem.spin_count, expected_frames)) {
         write_message(error, error_capacity,
                       "failed to construct the PALC Lambert chart tangent frame");
         return false;
@@ -769,6 +660,7 @@ ConservativeOrbitStatus configure_palc(
     workspace.phase_speed = phase_speed_from_coefficients(
         workspace.q_seed_coefficients.data(), workspace.problem.harmonics,
         workspace.problem.spin_count, workspace.normalized_weights);
+    workspace.orbit_scale = std::min(workspace.phase_speed, 1.0);
     workspace.target_action_normalized = current_projected_action;
     if (!std::isfinite(workspace.phase_speed) || workspace.phase_speed <= 1.0e-12 ||
         !std::isfinite(workspace.target_action_normalized) ||
@@ -779,10 +671,11 @@ ConservativeOrbitStatus configure_palc(
     }
 
     const double frequency_scale = workspace.problem.frequency_seed_rad_s;
-    const double previous_frequency = previous.angular_frequency_rad_s / frequency_scale;
     const double current_frequency = current.angular_frequency_rad_s / frequency_scale;
-    const double frequency_delta = current_frequency - previous_frequency;
-    const double action_delta = current_stored_action - previous_stored_action;
+    const double frequency_delta =
+        (current.angular_frequency_rad_s - previous.angular_frequency_rad_s) / frequency_scale;
+    const double action_delta =
+        (current.action_j_s - previous.action_j_s) / workspace.total_spin_action;
     double secant_norm_sq = frequency_delta * frequency_delta + action_delta * action_delta;
     workspace.palc_tangent_q.assign(coefficient_count, 0.0);
     for (std::size_t mode = 0u; mode < workspace.mode_count; ++mode) {
@@ -798,7 +691,11 @@ ConservativeOrbitStatus configure_palc(
             }
         }
     }
-    if (!std::isfinite(secant_norm_sq) || secant_norm_sq <= 1.0e-24) {
+    // Resolve the secant relative to the anchors. A fixed absolute floor
+    // can discard two distinct small cones before the corrector is tried.
+    const double secant_floor = 64.0 * std::numeric_limits<double>::epsilon() *
+        std::max({1.0, current_frequency, current_stored_action, workspace.phase_speed});
+    if (!std::isfinite(secant_norm_sq) || secant_norm_sq <= secant_floor * secant_floor) {
         write_message(error, error_capacity,
                       "PALC anchors do not define a nonstationary oriented branch tangent");
         return ConservativeOrbitStatus::invalid_input;
@@ -830,12 +727,13 @@ ConservativeOrbitStatus configure_palc(
     return ConservativeOrbitStatus::success;
 }
 
-double palc_hyperplane_residual(
+double palc_projection(
     const ResidualWorkspace &workspace,
     const double *state,
-    double normalized_action) noexcept
+    const std::vector<double> &origin_q,
+    double frequency_delta,
+    double action_delta) noexcept
 {
-    const std::size_t coefficient_count = workspace.state_count - 2u;
     double hyperplane = 0.0;
     for (std::size_t mode = 0u; mode < workspace.mode_count; ++mode) {
         for (std::size_t spin = 0u; spin < workspace.problem.spin_count; ++spin) {
@@ -844,14 +742,12 @@ double palc_hyperplane_residual(
                     mode, spin, component, workspace.problem.spin_count);
                 hyperplane += workspace.normalized_weights[spin] *
                     workspace.palc_tangent_q[index] *
-                    (state[index] - workspace.palc_predictor_q[index]);
+                    (state[index] - origin_q[index]);
             }
         }
     }
-    hyperplane += workspace.palc_tangent_frequency *
-        (state[coefficient_count] - workspace.palc_predictor_frequency);
-    hyperplane += workspace.palc_tangent_action *
-        (normalized_action - workspace.palc_predictor_action);
+    hyperplane += workspace.palc_tangent_frequency * frequency_delta;
+    hyperplane += workspace.palc_tangent_action * action_delta;
     return hyperplane;
 }
 
@@ -965,13 +861,16 @@ bool evaluate_residual(
         }
     }
     if (workspace.palc_mode) {
-        residual[coefficient_count + 1u] = palc_hyperplane_residual(
-            workspace, state, residual[coefficient_count + 1u]);
+        residual[coefficient_count + 1u] = palc_projection(
+            workspace, state, workspace.palc_predictor_q,
+            state[coefficient_count] - workspace.palc_predictor_frequency,
+            residual[coefficient_count + 1u] - workspace.palc_predictor_action);
     } else {
         residual[coefficient_count + 1u] =
             (residual[coefficient_count + 1u] - workspace.target_action_normalized) /
-            workspace.phase_speed;
+            workspace.target_action_normalized;
     }
+    residual[coefficient_count] /= workspace.orbit_scale;
 
     for (std::size_t mode = 0u; mode < workspace.mode_count; ++mode) {
         for (std::size_t phase = 0u; phase < workspace.phase_count; ++phase) {
@@ -982,7 +881,8 @@ bool evaluate_residual(
                     residual[coefficient_index(
                         mode, spin, component, spin_count)] += weight *
                         workspace.canonical_residual[
-                            q_index(phase, spin, component, spin_count)];
+                            q_index(phase, spin, component, spin_count)] /
+                        workspace.orbit_scale;
                 }
             }
         }
@@ -1226,7 +1126,7 @@ bool run_snes(
         1.0e-10, 0.01 * workspace.problem.residual_rtol);
     if (error == PETSC_SUCCESS) {
         error = SNESSetTolerances(
-            resources.snes, projected_tolerance, 0.0, 1.0e-12,
+            resources.snes, 0.0, projected_tolerance, 1.0e-12,
             max_iterations, PETSC_DEFAULT);
     }
     KSP ksp = nullptr;
@@ -1439,8 +1339,7 @@ bool validate_problem(
             const double *m = problem.seed_m_aos + 3u *
                 (phase * problem.spin_count + spin);
             const double *m0 = problem.reference_m_aos + 3u * spin;
-            const double projection = m[0] * m0[0] + m[1] * m0[1] + m[2] * m0[2];
-            if (projection <= -1.0 + 1.0e-12) {
+            if (orbit_chart::reaches_antipode(m, m0)) {
                 write_message(error, error_capacity,
                               "seed magnetization intersects the antipode of its Lambert chart");
                 return false;
@@ -1603,8 +1502,9 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
             1.0e-10, 0.01 * problem.residual_rtol);
         double projected_error = max_abs(residual.data(), residual.size());
         // For a fixed-action loop the residual is affine in frequency, so fit
-        // the scalar before Newton. PALC must retain its secant predictor.
-        if (continuation == nullptr && projected_error > projected_tolerance) {
+        // the scalar even when a small-amplitude orbit makes the absolute
+        // projected residual look converged. PALC must retain its secant predictor.
+        if (continuation == nullptr) {
             const double fitted_frequency = fit_seed_frequency(workspace);
             if (std::isfinite(fitted_frequency) && fitted_frequency > 0.0 &&
                 fitted_frequency != state[coefficient_count]) {
@@ -1741,8 +1641,8 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
             return ConservativeOrbitStatus::callback_failed;
         }
 
-        double defect_norm_sq = 0.0;
-        double velocity_norm_sq = 0.0;
+        // Once the chart derivative is available the transverse buffer is
+        // no longer needed. Reuse its phase-major storage for dm/dphase.
         double validation_action = 0.0;
         for (std::size_t phase = 0u; phase < validation_samples; ++phase) {
             for (std::size_t spin = 0u; spin < problem.spin_count; ++spin) {
@@ -1766,6 +1666,20 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
                     scale * (frame[2] * dq1 + frame[5] * dq2) -
                         transverse[2] * qqp / (4.0 * scale) - m0[2] * qqp,
                 };
+                std::copy_n(mp, 3u, validation_transverse.data() + m_offset);
+                validation_action += workspace.normalized_weights[spin] *
+                    (q1 * dq2 - q2 * dq1) / (2.0 * static_cast<double>(validation_samples));
+            }
+        }
+        const auto dm_dphase = std::move(validation_transverse);
+        const double omega = out_result->angular_frequency_rad_s;
+        const double rms_speed = orbit_residual::rms_rate(
+            dm_dphase, omega, workspace.normalized_weights, validation_samples);
+        ScaledEuclideanNorm defect_norm;
+        double peak = 0.0;
+        for (std::size_t phase = 0u; phase < validation_samples; ++phase) {
+            for (std::size_t spin = 0u; spin < problem.spin_count; ++spin) {
+                const auto m_offset = 3u * (phase * problem.spin_count + spin);
                 const double *m = validation_m.data() + m_offset;
                 const double *h = validation_field.data() + m_offset;
                 const double mxh[3] = {
@@ -1773,26 +1687,23 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
                     m[2] * h[0] - m[0] * h[2],
                     m[0] * h[1] - m[1] * h[0],
                 };
-                double weighted_defect_sq = 0.0;
-                double weighted_velocity_sq = 0.0;
-                const double weight = workspace.normalized_weights[spin];
-                for (std::size_t component = 0u; component < 3u; ++component) {
-                    const double velocity = out_result->angular_frequency_rad_s * mp[component];
-                    const double defect = velocity +
-                        problem.gamma0_m_per_a_s * mxh[component];
-                    weighted_defect_sq += weight * defect * defect;
-                    weighted_velocity_sq += weight * velocity * velocity;
+                double velocity[3]{}, rhs[3]{}, defect[3]{};
+                const double weight = orbit_residual::sample_weight(
+                    workspace.normalized_weights[spin], validation_samples);
+                for (std::size_t c = 0u; c < 3u; ++c) {
+                    velocity[c] = omega * dm_dphase[m_offset + c];
+                    rhs[c] = -problem.gamma0_m_per_a_s * mxh[c];
+                    defect[c] = velocity[c] - rhs[c];
+                    defect_norm.add(weight * defect[c]);
                 }
-                defect_norm_sq += weighted_defect_sq /
-                    static_cast<double>(validation_samples);
-                velocity_norm_sq += weighted_velocity_sq /
-                    static_cast<double>(validation_samples);
-                validation_action += weight * (q1 * dq2 - q2 * dq1) /
-                    (2.0 * static_cast<double>(validation_samples));
+                const double rate = std::max(
+                    orbit_residual::magnitude(velocity), orbit_residual::magnitude(rhs));
+                peak = std::max(peak, orbit_residual::local_relative_defect(
+                    orbit_residual::magnitude(defect), rate, rms_speed));
             }
         }
-        out_result->relative_llg_residual = velocity_norm_sq > 0.0
-            ? std::sqrt(defect_norm_sq / velocity_norm_sq)
+        out_result->relative_llg_residual = std::isfinite(rms_speed) && rms_speed > 0.0
+            ? std::max(defect_norm.value() / rms_speed, peak)
             : std::numeric_limits<double>::infinity();
         out_result->action_j_s = validation_action * workspace.total_spin_action;
         if (!std::isfinite(out_result->action_j_s) || out_result->action_j_s <= 0.0) {
@@ -1833,13 +1744,23 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
                 mark_retryable_palc_failure();
                 return ConservativeOrbitStatus::residual_rejected;
             }
-            const double dense_hyperplane_error = palc_hyperplane_residual(
-                workspace, state.data(), validation_action);
+            // Certify the actual displacement in the published quantities.
+            // Subtracting a rounded predictor can report zero error even
+            // when the entire step disappeared in FP64.
+            const auto &anchor = *continuation->current_anchor;
+            const double advance = palc_projection(
+                workspace, state.data(), anchor.q_coefficients_aos,
+                (out_result->angular_frequency_rad_s - anchor.angular_frequency_rad_s) /
+                    problem.frequency_seed_rad_s,
+                (out_result->action_j_s - anchor.action_j_s) / workspace.total_spin_action);
+            const double dense_hyperplane_error =
+                (advance - continuation->arclength_step) /
+                std::min(1.0, continuation->arclength_step);
             if (!std::isfinite(dense_hyperplane_error) ||
                 std::abs(dense_hyperplane_error) > problem.residual_rtol) {
                 write_two_real_message(
                     error_message, error_capacity,
-                    "PALC hyperplane residual with dense action %.6e exceeds %.6e",
+                    "scaled PALC step error with dense action %.6e exceeds %.6e",
                     dense_hyperplane_error, problem.residual_rtol);
                 (void)error_handler.pop();
                 mark_retryable_palc_failure();
@@ -1912,6 +1833,7 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
             }
         }
         if (fundamental_gcd != 1u) {
+            mark_retryable_palc_failure();
             write_message(error_message, error_capacity,
                           "computed interval is not a fundamental period");
             (void)error_handler.pop();

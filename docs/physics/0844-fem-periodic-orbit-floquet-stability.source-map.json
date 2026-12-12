@@ -7,7 +7,7 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "documented",
-      "reason": "Native FEM CPU P1 FP64 dla HBM 2A/2B przy Γ, periodycznej wymuszonej 2B przy signed Q oraz TW-Bloch 2A z odrębnymi regułami harmonicznych."
+      "reason": "Native FEM CPU P1 FP64 dla HBM 2A/2B/2C przy Γ, periodycznej wymuszonej 2B przy signed Q oraz TW-Bloch 2A z odrębnymi regułami harmonicznych."
     },
     {
       "solver": "FEM",
@@ -44,7 +44,9 @@
       ],
       "sources": [
         "hill-core",
-        "fem-field"
+        "fem-field",
+        "peak-residual",
+        "local-orbit-test"
       ]
     },
     {
@@ -60,7 +62,8 @@
         "t"
       ],
       "sources": [
-        "hill-core"
+        "hill-core",
+        "phase-field-jvp"
       ]
     },
     {
@@ -132,7 +135,9 @@
       ],
       "sources": [
         "hill-core",
-        "fem-orbit-field"
+        "fem-orbit-field",
+        "forced-leading-multipliers",
+        "forced-modulation-case"
       ]
     },
     {
@@ -148,7 +153,116 @@
       "sources": [
         "fem-orbit-prepare",
         "fem-orbit-field",
-        "native-floquet-abi"
+        "native-floquet-abi",
+        "bloch-exchange-oracle"
+      ]
+    },
+    {
+      "id": "floquet-suhl-pair",
+      "symbols": [
+        "suhl-generator",
+        "suhl-damping-1",
+        "suhl-damping-2",
+        "suhl-detuning",
+        "suhl-order",
+        "suhl-frequency-1",
+        "suhl-frequency-2",
+        "suhl-frequency-pump",
+        "suhl-action",
+        "suhl-coupling"
+      ],
+      "sources": [
+        "suhl-threshold"
+      ]
+    },
+    {
+      "id": "floquet-suhl-marginality",
+      "symbols": [
+        "suhl-damping-1",
+        "suhl-damping-2",
+        "suhl-detuning",
+        "suhl-action",
+        "suhl-coupling"
+      ],
+      "sources": [
+        "suhl-threshold"
+      ]
+    },
+    {
+      "id": "floquet-periodic-cell-demag",
+      "symbols": [
+        "Q",
+        "demag-p",
+        "demag-b",
+        "demag-p-q",
+        "demag-b-q",
+        "demag-c-phi",
+        "demag-c-m",
+        "demag-w",
+        "demag-delta-h",
+        "demag-xi",
+        "demag-phi",
+        "demag-ms"
+      ],
+      "sources": [
+        "periodic-orbit-demag",
+        "fem-orbit-field",
+        "test-periodic-p2-demag",
+        "periodic-gamma-demag",
+        "gamma-fresh-solve"
+      ]
+    },
+    {
+      "id": "floquet-lighthill-growth",
+      "symbols": [
+        "lighthill-envelope",
+        "lighthill-q",
+        "lighthill-curvature",
+        "lighthill-kerr",
+        "lighthill-detuning",
+        "lighthill-growth",
+        "suhl-action"
+      ],
+      "sources": [
+        "lighthill-rate",
+        "lighthill-oracle",
+        "lighthill-film-orbit"
+      ]
+    },
+    {
+      "id": "floquet-phase-vector-transport",
+      "symbols": [
+        "v-phase",
+        "v-phase-dot",
+        "W",
+        "mstar",
+        "A"
+      ],
+      "sources": [
+        "hill-core",
+        "phase-vector-contract"
+      ]
+    },
+    {
+      "id": "floquet-dc-torque",
+      "symbols": [
+        "A",
+        "theta",
+        "W",
+        "m",
+        "rhs",
+        "mstar",
+        "torque-dc",
+        "current-dc"
+      ],
+      "sources": [
+        "hill-core",
+        "dc-full-llgs",
+        "dc-hill-contract",
+        "dc-reference-spectrum",
+        "dc-independent-derivative",
+        "dc-growth",
+        "torque-direction"
       ]
     }
   ],
@@ -392,6 +506,216 @@
       "latex": "$D_{\\mathbf Q}$",
       "meaning": "Ciągła kowariantna pochodna obwiedni $\\nabla-\\mathrm i\\mathbf Q$.",
       "si_unit": "$\\mathrm{m^{-1}}$"
+    },
+    {
+      "id": "suhl-generator",
+      "latex": "$\\mathsf B$",
+      "meaning": "Generator rezonansowej pary po odjęciu wspólnego obrotu.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "suhl-damping-1",
+      "latex": "$\\Gamma_1$",
+      "meaning": "Tłumienie amplitudy pierwszej wstęgi.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "suhl-damping-2",
+      "latex": "$\\Gamma_2$",
+      "meaning": "Tłumienie amplitudy drugiej wstęgi.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "suhl-detuning",
+      "latex": "$\\Delta_n(p)$",
+      "meaning": "Odstrojenie od harmonicznej pompy.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "suhl-order",
+      "latex": "$n$",
+      "meaning": "Rząd procesu, 1 lub 2.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "suhl-frequency-1",
+      "latex": "$\\omega_1(p)$",
+      "meaning": "Częstość kątowa pierwszej wstęgi.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "suhl-frequency-2",
+      "latex": "$\\omega_2(p)$",
+      "meaning": "Częstość kątowa drugiej wstęgi.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "suhl-frequency-pump",
+      "latex": "$\\omega_p(p)$",
+      "meaning": "Częstość kątowa pompy.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "suhl-amplitude",
+      "latex": "$A_{\\rm p}$",
+      "meaning": "Znormalizowana amplituda pompy.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "suhl-action",
+      "latex": "$p$",
+      "meaning": "Działanie w normalizacji amplitudy pompy.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "suhl-coupling",
+      "latex": "$g(p)$",
+      "meaning": "Zespolona częstość sprzężenia w generatorze.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "suhl-coupling-3",
+      "latex": "$V_3$",
+      "meaning": "Wierzchołek trójmagnonowy w normalizacji amplitudy.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "suhl-coupling-4",
+      "latex": "$W_4$",
+      "meaning": "Wierzchołek czteromagnonowy w normalizacji amplitudy.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "suhl-detuning-slope",
+      "latex": "$d$",
+      "meaning": "Pochodna odstrojenia względem działania.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "demag-p",
+      "latex": "$P$",
+      "meaning": "Pełna sztywność Poissona.",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "demag-b",
+      "latex": "$B$",
+      "meaning": "Pełny operator źródła magnetycznego.",
+      "si_unit": "$\\mathrm{A\\,m}$"
+    },
+    {
+      "id": "demag-p-q",
+      "latex": "$P_{\\mathbf Q}$",
+      "meaning": "Sztywność Poissona w sektorze Blocha.",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "demag-b-q",
+      "latex": "$B_{\\mathbf Q}$",
+      "meaning": "Źródło magnetyczne w sektorze Blocha.",
+      "si_unit": "$\\mathrm{A\\,m}$"
+    },
+    {
+      "id": "demag-c-phi",
+      "latex": "$C_\\phi(\\mathbf Q)$",
+      "meaning": "Rozwinięcie wolnego potencjału skalarnego.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "demag-c-m",
+      "latex": "$C_m(\\mathbf Q)$",
+      "meaning": "Rozwinięcie magnetyzacji wektorowej.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "demag-w",
+      "latex": "$W_m$",
+      "meaning": "Skupiona masa magnetyczna klas periodycznych.",
+      "si_unit": "$\\mathrm{A\\,m^2}$"
+    },
+    {
+      "id": "demag-delta-h",
+      "latex": "$\\delta\\mathbf H_{\\mathrm d,\\mathbf Q}$",
+      "meaning": "Przyrost pola demagnetyzacji.",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "demag-xi",
+      "latex": "$\\widehat{\\boldsymbol\\xi}$",
+      "meaning": "Kartezjańska amplituda zaburzenia w danej fazie.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "demag-phi",
+      "latex": "$\\phi$",
+      "meaning": "Potencjał magnetostatyczny.",
+      "si_unit": "$\\mathrm{A}$"
+    },
+    {
+      "id": "demag-ms",
+      "latex": "$M_s$",
+      "meaning": "Jednorodna magnetyzacja nasycenia.",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "lighthill-envelope",
+      "latex": "$a$",
+      "meaning": "Wolna obwiednia o działaniu $p$.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "lighthill-q",
+      "latex": "$q$",
+      "meaning": "Podpisana liczba falowa modulacji wzdłuż zadanego kierunku.",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "lighthill-curvature",
+      "latex": "$D$",
+      "meaning": "Kierunkowa krzywizna dyspersji kątowej w punkcie nośnej.",
+      "si_unit": "$\\mathrm{rad\\,m^2\\,s^{-1}}$"
+    },
+    {
+      "id": "lighthill-kerr",
+      "latex": "$N_{\\rm eff}$",
+      "meaning": "Współczynnik Kerra w normalizacji działania $p$.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "lighthill-detuning",
+      "latex": "$\\varepsilon_q$",
+      "meaning": "Parzysta poprawka dyspersyjna wstęgi modulacji.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "lighthill-growth",
+      "latex": "$\\lambda_{\\rm grow}$",
+      "meaning": "Maksymalne wykładnicze tempo wzrostu modulacji.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "v-phase",
+      "latex": "$\\mathbf v_{\\rm phase}$",
+      "meaning": "Współrzędne styczne wektora przesunięcia fazy autonomicznej orbity.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "v-phase-dot",
+      "latex": "$\\dot{\\mathbf v}_{\\rm phase}$",
+      "meaning": "Pochodna czasowa współrzędnych wektora fazowego.",
+      "si_unit": "$\\mathrm{s^{-2}}$"
+    },
+    {
+      "id": "current-dc",
+      "latex": "$J_{\\rm dc}$",
+      "meaning": "Podpisana gęstość prądu wybranego punktu orbity.",
+      "si_unit": "$\\mathrm{A\\,m^{-2}}$"
+    },
+    {
+      "id": "torque-dc",
+      "latex": "$\\mathbf T_J$",
+      "meaning": "Jawny moment prądowy po przeliczeniu Gilberta.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
     }
   ],
   "sources": [
@@ -400,6 +724,48 @@
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
       "symbol": "solve_floquet_hill",
       "responsibility": "Składa full Gilbert variational operator i certyfikuje widmo Hilla; odróżnia niezależny Q periodycznej 2B od Q+h k0 fali TW 2A."
+    },
+    {
+      "id": "tw-phase-reflector",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "phase_reflector",
+      "responsibility": "Wydziela potwierdzony kierunek fazowy 2A przy Q=0 i zachowuje kontrolę residuum względem oryginalnego operatora."
+    },
+    {
+      "id": "phase-field-jvp",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "refine_autonomous_phase_jvp",
+      "responsibility": "Sprawdza pochodną w kierunku fazy względem niezależnej różnicy centralnej z uwzględnieniem znoszenia składowych wymiany."
+    },
+    {
+      "id": "hill-receipt",
+      "path": "crates/fullmag-runner/src/native_fem/floquet_hill.rs",
+      "symbol": "decode_floquet_spectrum",
+      "responsibility": "Sprawdza rozmiar widma, siatkę, pracę operatora, residua oraz zgodność wykładników i mnożników."
+    },
+    {
+      "id": "hill-oracle",
+      "path": "examples/validation/_fem_spectral_certificates.py",
+      "symbol": "check_hill_certificates",
+      "responsibility": "Sprawdza spójność zapisanego widma i znaku wzrostu bez użycia biblioteki solvera."
+    },
+    {
+      "id": "bloch-exchange-oracle",
+      "path": "examples/validation/check_fem_forced_2b_oracle.py",
+      "symbol": "p1_bloch_exchange_eigenvalues",
+      "responsibility": "Odtwarza wszystkie pasma wymiany P1 dla zadanego sektora Blocha."
+    },
+    {
+      "id": "forced-leading-multipliers",
+      "path": "examples/validation/check_fem_forced_2b_oracle.py",
+      "symbol": "check_leading_multipliers",
+      "responsibility": "Sprawdza kolejność według modułu i krotność wszystkich publikowanych mnożników."
+    },
+    {
+      "id": "forced-modulation-case",
+      "path": "examples/validation/fem_forced_2b_periodic_q.py",
+      "symbol": "Q_LONG_RAD_PER_M",
+      "responsibility": "Dodaje zaburzenia o długości 480 nm oraz punkt 140 stabilny w sektorze jednorodnym."
     },
     {
       "id": "fem-field",
@@ -420,10 +786,16 @@
       "responsibility": "Autoryzuje wybór orbity i parametrów widma."
     },
     {
+      "id": "source-band",
+      "path": "crates/fullmag-application/src/script_stage_materialization.rs",
+      "symbol": "validate_floquet_orbit_sources",
+      "responsibility": "Sprawdza kolejność etapów, zgodność pasma z orbitą i kierunek modulacji."
+    },
+    {
       "id": "ir",
       "path": "crates/fullmag-ir/src/spectral_stability.rs",
       "symbol": "FloquetStabilityParametersIR",
-      "responsibility": "Waliduje kanoniczne żądanie."
+      "responsibility": "Weryfikuje skończone, różne wektory Q oraz dozwolone parametry metody i wyboru punktów."
     },
     {
       "id": "scenario",
@@ -447,7 +819,25 @@
       "id": "fem-orbit-field",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
       "symbol": "evaluate_periodic_cell_bloch",
-      "responsibility": "Buduje rzeczywiste dyskretne P1 C(Q)^H K C(Q) i C(Q)^H M C(Q), a dla lokalnych pól liczy wariację pełnego operatora źródła."
+      "responsibility": "Stosuje przygotowane odwzorowanie wymiany i analityczne pochodne pól lokalnych do zespolonego zaburzenia. Dla innych dozwolonych pól w sektorze Gamma różniczkuje pełne pole."
+    },
+    {
+      "id": "nodal-easy-axis",
+      "path": "backends/fem/cpu/mfem/interactions/local_anisotropy_jacobian.hpp",
+      "symbol": "add_uniaxial_anisotropy_jacobian",
+      "responsibility": "Oblicza pochodną pola jednoosiowego z uwzględnieniem osi węzłowej i obu stałych anizotropii."
+    },
+    {
+      "id": "nodal-cubic",
+      "path": "backends/fem/cpu/mfem/interactions/local_anisotropy_jacobian.hpp",
+      "symbol": "add_cubic_anisotropy_jacobian",
+      "responsibility": "Oblicza pochodną pola kubicznego dla trzech stałych materiałowych."
+    },
+    {
+      "id": "local-tangent-contract",
+      "path": "backends/fem/tests/frequency_domain/periodic_orbit_field_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Porównuje zespoloną pochodną pola z niezależnymi różnicami rzeczywistych pól węzłowych."
     },
     {
       "id": "native-floquet-abi",
@@ -465,7 +855,169 @@
       "id": "fem-orbit-prepare",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
       "symbol": "prepare_periodic_cell_bloch",
-      "responsibility": "Waliduje signed Q względem translacji period-pair i składa dyskretne nodalne P1 C(Q)^H K C(Q) oraz C(Q)^H M C(Q)."
+      "responsibility": "Sprawdza kierunek Q, redukuje sztywność i masę P1 do klas Blocha, a przy Q != 0 odrzuca DMI, IPMA, wymianę międzywarstwową i exchange bias."
+    },
+    {
+      "id": "suhl-threshold",
+      "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
+      "symbol": "suhl_pair_threshold",
+      "responsibility": "Próg wzrostu rezonansowej pary przy dodatnich tłumieniach."
+    },
+    {
+      "id": "stability-crossings",
+      "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
+      "symbol": "floquet_stability_crossings",
+      "responsibility": "Przedziały przeciwnych znaków w podpisanych sektorach Q."
+    },
+    {
+      "id": "periodic-orbit-demag",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
+      "symbol": "bool prepare_periodic_bloch_demag",
+      "responsibility": "Dopełniacz Poissona po projekcji fazy Blocha na źródłowej siatce 2B."
+    },
+    {
+      "id": "periodic-bloch-demag-checker",
+      "path": "examples/validation/check_fem_forced_2b_bloch_demag.py",
+      "symbol": "check_bloch_demag",
+      "responsibility": "Porównuje 24 mnożniki w czterech sektorach i wiąże je z punktem zero źródła."
+    },
+    {
+      "id": "periodic-bloch-independent-monodromy",
+      "path": "examples/validation/_fem_forced_2b_monodromy.py",
+      "symbol": "recompute",
+      "responsibility": "Wyznacza nieliniową orbitę z kolokacji kartezjańskiej i całkuje monodromię po jednym okresie pompy."
+    },
+    {
+      "id": "lighthill-rate",
+      "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
+      "symbol": "lighthill_sideband_growth",
+      "responsibility": "Tempo wzrostu modulacji w zachowawczym modelu obwiedni."
+    },
+    {
+      "id": "lighthill-oracle",
+      "path": "packages/fullmag-py/tests/test_parametric_stability.py",
+      "symbol": "test_lighthill_growth_matches_envelope_eigenvalues",
+      "responsibility": "Porównuje wzrost z widmem niezależnie złożonej macierzy wstęg."
+    },
+    {
+      "id": "lighthill-film-orbit",
+      "path": "packages/fullmag-py/tests/test_parametric_stability.py",
+      "symbol": "test_lighthill_on_in_plane_film_uses_finite_amplitude_kerr_slope",
+      "responsibility": "Sprawdza krzywiznę i Kerra w dwóch kierunkach filmu przez niezależną dyspersję Kittela i pełną orbitę LLG."
+    },
+    {
+      "id": "phase-vector-contract",
+      "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
+      "symbol": "larmor_phase_vector_requires_connection_subtraction",
+      "responsibility": "Niezależnie składa pole, koneksję i wektor fazowy dla stożka Larmora, sprawdza dwa kąty oraz odrzuca przeciwny znak koneksji."
+    },
+    {
+      "id": "crossing-regressions",
+      "path": "packages/fullmag-py/tests/test_parametric_stability.py",
+      "symbol": "test_forced_source_rejects_a_gamma_goldstone_certificate",
+      "responsibility": "Testuje źródło wymuszone, spójność wzrostu z wyemitowanymi wykładnikami i zgodność braku opcjonalnej polityki dla historycznego TW-Bloch-S2."
+    },
+    {
+      "id": "forced-2b-demag-source",
+      "path": "examples/validation/fem_forced_2b_bloch_demag.py",
+      "symbol": "study",
+      "responsibility": "Buduje model referencyjny 2B, zaczyna PALC przy 13,9 GHz i wybiera indeks punktu zero dla Floqueta."
+    },
+    {
+      "id": "forced-2b-demag-checker-regression",
+      "path": "packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py",
+      "symbol": "test_checker_rejects_the_three_audited_demag_operator_scale_mutations",
+      "responsibility": "Odrzuca skale demagnetyzacji 0, -1 i 2 oraz odchylenie częstotliwości przypiętego punktu źródłowego."
+    },
+    {
+      "id": "test-periodic-p2-demag",
+      "path": "backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp",
+      "symbol": "void test_periodic_demag_weak_form",
+      "responsibility": "Sprawdza przyrost pola P1 i P2 z dokładnych całek elementowych dla Γ, małego Q i obu znaków Q."
+    },
+    {
+      "id": "signed-q-realification",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "bool solve_dense_spectrum",
+      "responsibility": "Rozdziela widmo niezerowego Q od sprzężonej kopii w rzeczywistej macierzy i sprawdza każdą parę na pierwotnym operatorze."
+    },
+    {
+      "id": "test-signed-q-realification",
+      "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
+      "symbol": "near_gamma_preserves_signed_complex_bloch_exponents",
+      "responsibility": "Sprawdza oba wykładniki dla analitycznego zespolonego pola przy małych dodatnich i ujemnych Q."
+    },
+    {
+      "id": "orbit-point-sample-digest",
+      "path": "crates/fullmag-runner/src/orbit_branch.rs",
+      "symbol": "phase_samples_sha256",
+      "responsibility": "Wiąże punkt kontynuacji z próbkami namagnesowania za pomocą SHA-256."
+    },
+    {
+      "id": "gamma-jordan-tw",
+      "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
+      "symbol": "bool fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma",
+      "responsibility": "Sprawdza niezależne wektory w punkcie Γ przy neutralnym bloku Jordana oraz surowe wykładniki dla niezerowego Q."
+    },
+    {
+      "id": "dc-full-llgs",
+      "path": "backends/fem/src/frequency_domain/floquet_hill_abi.cpp",
+      "symbol": "fullmag_fem_backend_solve_dc_floquet_hill_v1",
+      "responsibility": "Wiąże perturbacje z prądem wybranego punktu i jawnym momentem LLGS."
+    },
+    {
+      "id": "dc-hill-contract",
+      "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
+      "symbol": "auto_oscillator_checks_full_llgs_before_linearizing",
+      "responsibility": "Sprawdza kierunek fazowy, znak wzrostu przy minimum prądu oraz błędną pochodną momentu."
+    },
+    {
+      "id": "dc-reference-spectrum",
+      "path": "examples/validation/check_fem_autonomous_2c_floquet.py",
+      "symbol": "reference_spectrum",
+      "responsibility": "Porównuje niezależny jakobian w obracającym się układzie z całkowaniem przez okres dla jednorodnej orbity osiowej."
+    },
+    {
+      "id": "dc-independent-derivative",
+      "path": "packages/fullmag-py/tests/test_fem_autonomous_2c_floquet_checker.py",
+      "symbol": "test_cartesian_jacobian_includes_spin_efficiency_and_damping",
+      "responsibility": "Weryfikuje analityczną pochodną momentu CPP i SOT krokiem zespolonym."
+    },
+    {
+      "id": "dc-growth",
+      "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
+      "symbol": "_dc_sample",
+      "responsibility": "Weryfikuje położenie modu przesunięcia czasu w zwróconym widmie i określa znak wzrostu poprzecznego."
+    },
+    {
+      "id": "peak-residual",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp",
+      "symbol": "local_relative_defect",
+      "responsibility": "Mierzy względny błąd pełnego równania ruchu osobno dla każdej pary węzła i fazy."
+    },
+    {
+      "id": "local-orbit-test",
+      "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
+      "symbol": "bool reject_local_orbit_error_before_linearization",
+      "responsibility": "Wykrywa błąd lokalny przed wyznaczeniem pochodnej pola."
+    },
+    {
+      "id": "torque-direction",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp",
+      "symbol": "relative_radial_torque",
+      "responsibility": "Wyznacza względną składową radialną po przeskalowaniu momentu prądowego."
+    },
+    {
+      "id": "periodic-gamma-demag",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
+      "symbol": "bool prepare_periodic_gamma_demag",
+      "responsibility": "Składa rzeczywistą macierz pochodnych w punkcie Γ za pomocą operatora orbity."
+    },
+    {
+      "id": "gamma-fresh-solve",
+      "path": "backends/fem/cpu/mfem/interactions/demag.cpp",
+      "symbol": "bool compute_fresh_demag_field_for_magnetization",
+      "responsibility": "Wyznacza pole dla podanego źródła bez użycia zamrożonego pola."
     }
   ],
   "public_api": {
@@ -475,7 +1027,7 @@
         "type": "str",
         "default": "required",
         "si_unit": "$1$",
-        "validation": "Niepusty identyfikator wcześniejszego etapu HBM, TW-Bloch-S2 2A albo wymuszonej periodycznej orbity HBM 2B.",
+        "validation": "Niepusty identyfikator wcześniejszego etapu HBM 2A, 2B, 2C albo TW-Bloch-S2 2A.",
         "meaning": "Źródło okresowego stanu FEM. Dla 2B natywny runner ponownie wiąże pełne RF quadratures, fingerprint fizyki, dokładną MeshIR i `periodic_mesh_certificate_v6`.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.orbit_stage_id"
@@ -485,7 +1037,7 @@
         "type": "str | Sequence[int]",
         "default": "last",
         "si_unit": "$1$",
-        "validation": "last, all albo rosnąca lista indeksów FRC.",
+        "validation": "last, all albo rosnąca lista indeksów FRC lub gałęzi prądowej 2C.",
         "meaning": "Wybór punktów z kontynuacji PALC.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.arc_step_selector"
@@ -495,15 +1047,15 @@
         "type": "Sequence[Sequence[float]]",
         "default": "[(0, 0, 0)]",
         "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
-        "validation": "2A TW: skończone osiowe Q w geometrii falowodu. Skończone HBM: pojedyncze Q=0. Wymuszona periodyczna 2B: skończone signed kartezjańskie Q w rozpiętości translacji aktywnego period-pair; każde Q używa pełnego nodalnego $C(Q)$ na tej samej komórce P1 co źródło.",
-        "meaning": "Niezależny sektor zaburzenia; w 2B Q pozostaje stałe dla wszystkich harmonicznych czasowych.",
+        "validation": "Wektory muszą być skończone i różne. W falowodzie 2A TW każdy wektor jest osiowy. W skończonym HBM jedynym sektorem jest Q=0. W periodycznym 2B wektor leży w przestrzeni translacji komórki P1.",
+        "meaning": "Sektor zaburzenia wykorzystuje pełną transformację węzłową $C(Q)$. W 2B Q pozostaje stałe dla wszystkich harmonicznych czasowych.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.modulation_q_grid"
       },
       {
         "python": "StudyStagesBuilder.add_floquet_stability.hill_harmonics",
-        "type": "int",
-        "default": "5",
+        "type": "int | None",
+        "default": "None",
         "si_unit": "$1$",
         "validation": "1..31, co najmniej rząd źródła, ograniczenie pamięci FEM.",
         "meaning": "Obcięcie szeregu Floqueta.",
@@ -526,9 +1078,119 @@
         "default": "1e-06",
         "si_unit": "$1$",
         "validation": "(0, 1e-2].",
-        "meaning": "Tolerancja neutralnego mnożnika wyłącznie dla autonomicznej 2A przy Q=0. Wymuszona 2B nigdy nie żąda mnożnika Goldstone'a, także w Γ.",
+        "meaning": "Tolerancja neutralnego mnożnika dla autonomicznych 2A i 2C przy Q=0. Wymuszona 2B nigdy nie żąda mnożnika Goldstone’a, także w Γ.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.goldstone_multiplier_tol"
+      },
+      {
+        "python": "fullmag.analysis.suhl_pair_threshold.order",
+        "type": "int",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "1 albo 2.",
+        "meaning": "Rząd procesu.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.suhl_pair_threshold.damping_1_per_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{s^{-1}}$",
+        "validation": "Skończone i dodatnie.",
+        "meaning": "Tłumienie pierwszej wstęgi.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.suhl_pair_threshold.damping_2_per_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{s^{-1}}$",
+        "validation": "Skończone i dodatnie.",
+        "meaning": "Tłumienie drugiej wstęgi.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.suhl_pair_threshold.detuning_rad_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
+        "validation": "Skończone.",
+        "meaning": "Odstrojenie przy zerowym działaniu.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.suhl_pair_threshold.coupling_per_s",
+        "type": "complex",
+        "default": "required",
+        "si_unit": "$\\mathrm{s^{-1}}$",
+        "validation": "Skończony moduł.",
+        "meaning": "Wierzchołek normalizowanej pary.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.suhl_pair_threshold.detuning_slope_rad_s",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
+        "validation": "Skończone, niezerowe wyłącznie dla rzędu 2.",
+        "meaning": "Nachylenie odstrojenia względem działania.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.floquet_stability_crossings.artifact_folder",
+        "type": "str lub Path",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "Katalog zakończonego artefaktu v1 z kompletem sektorów.",
+        "meaning": "Zapis widm Floqueta.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.lighthill_sideband_growth.frequency_curvature_rad_m2_per_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,m^2\\,s^{-1}}$",
+        "validation": "Skończona.",
+        "meaning": "Kierunkowa krzywizna częstości kątowej.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.lighthill_sideband_growth.kerr_coefficient_rad_per_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
+        "validation": "Skończony.",
+        "meaning": "Współczynnik Kerra w normalizacji $p$.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.lighthill_sideband_growth.action",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "Skończone i nieujemne.",
+        "meaning": "Działanie obwiedni.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.lighthill_sideband_growth.q_rad_per_m",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
+        "validation": "Skończona wartość ze znakiem.",
+        "meaning": "Liczba falowa modulacji.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
       }
     ]
   }

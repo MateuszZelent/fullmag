@@ -1,0 +1,595 @@
+{
+  "document": {
+    "path": "docs/physics/0848-kerr-bloch-mode.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "The NumPy/SciPy single-spin reference is separate from FDM; no cell-grid assembly or production integration exists."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "No CUDA kernel or device qualification; current module is a NumPy/SciPy reference."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "No finite-element assembly or mesh representation in the one-spin reference."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "No finite-element GPU operator or device qualification."
+    }
+  ],
+  "equations": [
+    {
+      "id": "kerr-bloch-frequency",
+      "symbols": [
+        "omega",
+        "N",
+        "p"
+      ],
+      "sources": [
+        "kernel",
+        "dressing-test",
+        "full-orbit-slope-test"
+      ]
+    },
+    {
+      "id": "kerr-bloch-energy-hessian",
+      "symbols": [
+        "A-k",
+        "Ku1",
+        "u",
+        "mu0",
+        "Ms",
+        "V",
+        "Ndemag",
+        "Aex",
+        "k",
+        "b",
+        "Hbias"
+      ],
+      "sources": [
+        "kernel",
+        "minimum-test",
+        "k-sector-minimum-test",
+        "two-k-saddle-test",
+        "two-k-roundoff-test"
+      ]
+    },
+    {
+      "id": "kerr-bloch-sphere-chart",
+      "symbols": [
+        "m",
+        "m0",
+        "q",
+        "E"
+      ],
+      "sources": [
+        "kernel",
+        "sphere-test"
+      ]
+    },
+    {
+      "id": "kerr-bloch-pencil",
+      "symbols": [
+        "H-k",
+        "J",
+        "s",
+        "gamma",
+        "phi",
+        "Jref",
+        "omega"
+      ],
+      "sources": [
+        "kernel",
+        "exchange-test",
+        "minimum-test",
+        "k-sector-minimum-test"
+      ]
+    },
+    {
+      "id": "kerr-bloch-forced-sectors",
+      "symbols": [
+        "H-k",
+        "qdc",
+        "f-dc",
+        "q2",
+        "f2",
+        "omega",
+        "J",
+        "k"
+      ],
+      "sources": [
+        "kernel",
+        "dressing-test",
+        "full-orbit-slope-test",
+        "minimum-test",
+        "two-k-saddle-test",
+        "two-k-roundoff-test"
+      ]
+    },
+    {
+      "id": "kerr-bloch-three-channels",
+      "symbols": [
+        "N",
+        "N-direct",
+        "N-dc",
+        "N-2w",
+        "B0",
+        "dm-dc",
+        "f-dc",
+        "qdc",
+        "f2",
+        "q2",
+        "Jref"
+      ],
+      "sources": [
+        "kernel",
+        "dressing-test",
+        "full-orbit-slope-test"
+      ]
+    },
+    {
+      "id": "kerr-bloch-exchange-benchmark",
+      "symbols": [
+        "omega",
+        "gamma",
+        "Hbias",
+        "Aex",
+        "k",
+        "mu0",
+        "Ms",
+        "N",
+        "p",
+        "theta"
+      ],
+      "sources": [
+        "kernel",
+        "exchange-test"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "omega",
+      "latex": "\\omega",
+      "meaning": "Częstotliwość kątowa",
+      "si_unit": "\\mathrm{rad\\,s^{-1}}"
+    },
+    {
+      "id": "N",
+      "latex": "N^{\\mathrm{eff}}",
+      "meaning": "Ubrany współczynnik self-Kerr",
+      "si_unit": "\\mathrm{rad\\,s^{-1}}"
+    },
+    {
+      "id": "p",
+      "latex": "p=|c|^2",
+      "meaning": "Bezwymiarowe obsadzenie modu",
+      "si_unit": "1"
+    },
+    {
+      "id": "A-k",
+      "latex": "\\mathsf A(k)",
+      "meaning": "Hesjan energii w signed sektorze Fouriera",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "Ku1",
+      "latex": "K_{u1}",
+      "meaning": "Stała pierwszej anizotropii jednoosiowej",
+      "si_unit": "\\mathrm{J\\,m^{-3}}"
+    },
+    {
+      "id": "u",
+      "latex": "\\mathbf u",
+      "meaning": "Jednostkowa oś łatwa",
+      "si_unit": "1"
+    },
+    {
+      "id": "mu0",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "\\mathrm{N\\,A^{-2}}"
+    },
+    {
+      "id": "Ms",
+      "latex": "M_s",
+      "meaning": "Magnetyzacja nasycenia",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "V",
+      "latex": "V",
+      "meaning": "Efektywna objętość spinu",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "Ndemag",
+      "latex": "\\mathsf N(k)",
+      "meaning": "Samosprzężony tensor demagnetyzacji Fouriera",
+      "si_unit": "1"
+    },
+    {
+      "id": "Aex",
+      "latex": "A_{\\mathrm{ex}}",
+      "meaning": "Stała wymiany",
+      "si_unit": "\\mathrm{J\\,m^{-1}}"
+    },
+    {
+      "id": "k",
+      "latex": "k",
+      "meaning": "Signed wave number",
+      "si_unit": "\\mathrm{rad\\,m^{-1}}"
+    },
+    {
+      "id": "b",
+      "latex": "\\mathbf b",
+      "meaning": "Wektor gradientu energii Zeemana",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "Hbias",
+      "latex": "\\mathbf H_{\\mathrm b}",
+      "meaning": "Zewnętrzne pole statyczne",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "m",
+      "latex": "\\mathbf m",
+      "meaning": "Magnetyzacja zredukowana",
+      "si_unit": "1"
+    },
+    {
+      "id": "m0",
+      "latex": "\\mathbf m_0",
+      "meaning": "Jednorodna magnetyzacja równowagi",
+      "si_unit": "1"
+    },
+    {
+      "id": "q",
+      "latex": "\\mathbf q",
+      "meaning": "Kanoniczne współrzędne styczne",
+      "si_unit": "1"
+    },
+    {
+      "id": "E",
+      "latex": "E",
+      "meaning": "Zorientowana ortonormalna baza styczna",
+      "si_unit": "1"
+    },
+    {
+      "id": "H-k",
+      "latex": "\\mathcal H^{(2)}(k)",
+      "meaning": "Hesjan energii stycznej w sektorze Fouriera k",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "J",
+      "latex": "\\mathcal J",
+      "meaning": "Macierz żyrotropowa",
+      "si_unit": "\\mathrm{J\\,s}"
+    },
+    {
+      "id": "s",
+      "latex": "s",
+      "meaning": "Skala działania pojedynczego spinu",
+      "si_unit": "\\mathrm{J\\,s}"
+    },
+    {
+      "id": "gamma",
+      "latex": "\\gamma_0",
+      "meaning": "Dodatni współczynnik żyromagnetyczny",
+      "si_unit": "\\mathrm{m\\,A^{-1}\\,s^{-1}}"
+    },
+    {
+      "id": "phi",
+      "latex": "\\boldsymbol\\varphi_k",
+      "meaning": "Dodatni mod własny Blocha",
+      "si_unit": "1"
+    },
+    {
+      "id": "Jref",
+      "latex": "\\mathcal J_{\\mathrm{ref}}",
+      "meaning": "Normalizacja działania modu",
+      "si_unit": "\\mathrm{J\\,s}"
+    },
+    {
+      "id": "qdc",
+      "latex": "\\delta\\mathbf q_{\\rm dc}",
+      "meaning": "Statyczna odpowiedź styczna drugiego rzędu",
+      "si_unit": "1"
+    },
+    {
+      "id": "f-dc",
+      "latex": "\\mathbf f_{\\rm dc}",
+      "meaning": "Wymuszenie energii sześciennej DC",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "q2",
+      "latex": "\\delta\\mathbf q_2",
+      "meaning": "Odpowiedź styczna drugiej harmonicznej",
+      "si_unit": "1"
+    },
+    {
+      "id": "f2",
+      "latex": "\\mathbf f_2",
+      "meaning": "Wymuszenie energii sześciennej drugiej harmonicznej",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "N-direct",
+      "latex": "N_{4\\mathrm M}^{\\mathrm{dir}}",
+      "meaning": "Bezpośredni wkład czwartego rzędu i sektora podłużnego 2k",
+      "si_unit": "\\mathrm{rad\\,s^{-1}}"
+    },
+    {
+      "id": "N-dc",
+      "latex": "N_{\\rm dc}^{(0)}",
+      "meaning": "Statyczna redukcja podłużna i przechył",
+      "si_unit": "\\mathrm{rad\\,s^{-1}}"
+    },
+    {
+      "id": "N-2w",
+      "latex": "N_{2\\omega}^{(3\\mathrm M)}",
+      "meaning": "Wirtualny wkład drugiej harmonicznej",
+      "si_unit": "\\mathrm{rad\\,s^{-1}}"
+    },
+    {
+      "id": "B0",
+      "latex": "B_0^{\\parallel}",
+      "meaning": "Kwadratowa forma energii podłużnej DC",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "dm-dc",
+      "latex": "\\Delta m_{\\parallel,\\rm dc}",
+      "meaning": "Statyczna redukcja magnetyzacji podłużnej",
+      "si_unit": "1"
+    },
+    {
+      "id": "theta",
+      "latex": "\\theta",
+      "meaning": "Kąt kołowej precesji stożkowej",
+      "si_unit": "\\mathrm{rad}"
+    }
+  ],
+  "sources": [
+    {
+      "id": "kernel",
+      "path": "packages/fullmag-py/src/fullmag/analysis/kerr_bloch.py",
+      "symbol": "compute_kerr_bloch",
+      "responsibility": "Złożenie operatora pola kwadratowego signed-k, solve dodatniego modu, obu sektorów wymuszonych i trzech wkładów Kerra."
+    },
+    {
+      "id": "dressing-test",
+      "path": "packages/fullmag-py/tests/test_kerr_bloch.py",
+      "symbol": "test_oblique_uniaxial_state_exercises_both_dressing_channels",
+      "responsibility": "Sprawdzenie niezerowego dressingu DC i drugiej harmonicznej oraz residuów solve."
+    },
+    {
+      "id": "exchange-test",
+      "path": "packages/fullmag-py/tests/test_kerr_bloch.py",
+      "symbol": "test_exchange_matches_exact_circular_cone_law",
+      "responsibility": "Porównanie częstości, znaku Kerra i amplitudy z dokładnym prawem wymiennym."
+    },
+    {
+      "id": "sphere-test",
+      "path": "packages/fullmag-py/tests/test_kerr_bloch.py",
+      "symbol": "test_exchange_matches_exact_circular_cone_law",
+      "responsibility": "Kontrola relacji stożek-działanie dla precesji kołowej."
+    },
+    {
+      "id": "example",
+      "path": "examples/kerr_bloch_oblique_macrospin.py",
+      "symbol": "main",
+      "responsibility": "Wykonywalny przykład signed-k z oblique anizotropią."
+    },
+    {
+      "id": "amplitude-conversion",
+      "path": "packages/fullmag-py/src/fullmag/analysis/kerr_bloch.py",
+      "symbol": "action_for_cone",
+      "responsibility": "Przeliczenie półosi znormalizowanego modu na działanie dla zadanego kąta stożka."
+    },
+    {
+      "id": "frequency-evaluation",
+      "path": "packages/fullmag-py/src/fullmag/analysis/kerr_bloch.py",
+      "symbol": "frequency_at_action",
+      "responsibility": "Zwrócenie liniowego przesunięcia częstotliwości dla zadanego bezwymiarowego działania."
+    },
+    {
+      "id": "full-orbit-slope-test",
+      "path": "packages/fullmag-py/tests/test_kerr_bloch.py",
+      "symbol": "test_three_channel_kerr_predicts_slope_of_full_llg_orbit",
+      "responsibility": "Porównuje współczynnik Kerra z nachyleniem dyskretnych orbit pełnego LLG w trzech sektorach k."
+    },
+    {
+      "id": "minimum-test",
+      "path": "packages/fullmag-py/tests/test_kerr_bloch.py",
+      "symbol": "test_rejects_dc_saddle_even_when_requested_k_mode_is_stable",
+      "responsibility": "Odrzucenie siodła DC mimo stabilnego modu przy żądanym k."
+    },
+    {
+      "id": "k-sector-minimum-test",
+      "path": "packages/fullmag-py/tests/test_kerr_bloch.py",
+      "symbol": "test_rejects_nonminimum_k_sector_with_chiral_positive_frequencies",
+      "responsibility": "Odrzucenie nieokreślonego hesjanu przy k mimo dwóch rzeczywistych dodatnich częstotliwości o przeciwnych działaniach."
+    },
+    {
+      "id": "two-k-saddle-test",
+      "path": "packages/fullmag-py/tests/test_kerr_bloch.py",
+      "symbol": "test_rejects_unstable_second_harmonic_hessian",
+      "responsibility": "Odrzucenie ujemnej krzywizny stycznej w sektorze 2k."
+    },
+    {
+      "id": "two-k-roundoff-test",
+      "path": "packages/fullmag-py/tests/test_kerr_bloch.py",
+      "symbol": "test_rejects_unresolved_zero_curvature_at_two_k",
+      "responsibility": "Odrzucenie krzywizny 2k leżącej w granicy błędu zaokrągleń FP64."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "QuadraticMicromagneticModel.saturation_magnetization_a_per_m",
+        "type": "float",
+        "default": "wymagane",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "skończone i dodatnie",
+        "meaning": "Magnetyzacja nasycenia $M_s$",
+        "backend_support": "referencyjny CPU",
+        "problem_ir": "None; analysis utility"
+      },
+      {
+        "python": "QuadraticMicromagneticModel.volume_m3",
+        "type": "float",
+        "default": "wymagane",
+        "si_unit": "\\mathrm{m^3}",
+        "validation": "skończone i dodatnie",
+        "meaning": "Objętość efektywna spinu $V$",
+        "backend_support": "referencyjny CPU",
+        "problem_ir": "None; analysis utility"
+      },
+      {
+        "python": "QuadraticMicromagneticModel.gamma0_m_per_a_s",
+        "type": "float",
+        "default": "wymagane",
+        "si_unit": "\\mathrm{m\\,A^{-1}\\,s^{-1}}",
+        "validation": "skończone i dodatnie",
+        "meaning": "Dodatni współczynnik żyromagnetyczny $\\gamma_0$",
+        "backend_support": "referencyjny CPU",
+        "problem_ir": "None; analysis utility"
+      },
+      {
+        "python": "QuadraticMicromagneticModel.bias_field_a_per_m",
+        "type": "ArrayLike[3]",
+        "default": "wymagane",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "trzy skończone składowe; pole może równoważyć oblique $K_{u1}$",
+        "meaning": "Statyczne pole Zeemana $\\mathbf H_{\\mathrm b}$",
+        "backend_support": "referencyjny CPU",
+        "problem_ir": "None; analysis utility"
+      },
+      {
+        "python": "QuadraticMicromagneticModel.exchange_stiffness_j_per_m",
+        "type": "float",
+        "default": "0",
+        "si_unit": "\\mathrm{J\\,m^{-1}}",
+        "validation": "skończone i nieujemne",
+        "meaning": "Izotropowa stała wymiany $A_{\\mathrm{ex}}$",
+        "backend_support": "referencyjny CPU",
+        "problem_ir": "None; analysis utility"
+      },
+      {
+        "python": "QuadraticMicromagneticModel.uniaxial_anisotropy_j_per_m3",
+        "type": "float",
+        "default": "0",
+        "si_unit": "\\mathrm{J\\,m^{-3}}",
+        "validation": "skończone; dowolny znak",
+        "meaning": "Stała pierwszej anizotropii jednoosiowej $K_{u1}$",
+        "backend_support": "referencyjny CPU",
+        "problem_ir": "None; analysis utility"
+      },
+      {
+        "python": "QuadraticMicromagneticModel.easy_axis",
+        "type": "ArrayLike[3]",
+        "default": "(0,0,1)",
+        "si_unit": "1",
+        "validation": "skończony niezerowy wektor, normalizowany w konstruktorze",
+        "meaning": "Jednostkowa oś łatwa $\\mathbf u$",
+        "backend_support": "referencyjny CPU",
+        "problem_ir": "None; analysis utility"
+      },
+      {
+        "python": "QuadraticMicromagneticModel.demag_tensor",
+        "type": "ArrayLike[3,3] | Callable[[float], ArrayLike[3,3]] | None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "skończona macierz hermitowska; wartość statyczna musi być rzeczywista, funkcja spełnia $N(-k)=N(k)^*$",
+        "meaning": "Samosprzężony tensor demagnetyzacji $\\mathsf N(k)$",
+        "backend_support": "referencyjny CPU",
+        "problem_ir": "None; analysis utility"
+      },
+      {
+        "python": "compute_kerr_bloch.equilibrium_m",
+        "type": "ArrayLike[3]",
+        "default": "wymagane",
+        "si_unit": "1",
+        "validation": "skończony niezerowy wektor, normalizowany i sprawdzany jako stan stacjonarny",
+        "meaning": "Jednorodny stan równowagi $\\mathbf m_0$",
+        "backend_support": "referencyjny CPU",
+        "problem_ir": "None; analysis utility"
+      },
+      {
+        "python": "compute_kerr_bloch.k_rad_per_m",
+        "type": "float",
+        "default": "wymagane",
+        "si_unit": "\\mathrm{rad\\,m^{-1}}",
+        "validation": "skończona wartość signed; znak jest zachowany dla $k$ i $2k$",
+        "meaning": "Signed wave number Blocha $k$",
+        "backend_support": "referencyjny CPU",
+        "problem_ir": "None; analysis utility"
+      },
+      {
+        "python": "compute_kerr_bloch.rank_rtol",
+        "type": "float",
+        "default": "1e-12",
+        "si_unit": "1",
+        "validation": "skończone w $(0,1)$",
+        "meaning": "Względny próg singular value hesjanu DC",
+        "backend_support": "referencyjny CPU",
+        "problem_ir": "None; analysis utility"
+      },
+      {
+        "python": "compute_kerr_bloch.resonance_rtol",
+        "type": "float",
+        "default": "1e-10",
+        "si_unit": "1",
+        "validation": "skończone w $(0,1)$",
+        "meaning": "Względny próg odrzucenia osobliwego ołówka $2k,2\\omega$",
+        "backend_support": "referencyjny CPU",
+        "problem_ir": "None; analysis utility"
+      },
+      {
+        "python": "compute_kerr_bloch.residual_rtol",
+        "type": "float",
+        "default": "1e-10",
+        "si_unit": "1",
+        "validation": "skończone w $(0,1)$",
+        "meaning": "Maksymalny względny residuum obu układów wymuszonych",
+        "backend_support": "referencyjny CPU",
+        "problem_ir": "None; analysis utility"
+      },
+      {
+        "python": "KerrBlochResult.action_for_cone.theta_rad",
+        "type": "float",
+        "default": "wymagane",
+        "si_unit": "\\mathrm{rad}",
+        "validation": "skończone w $[0,\\pi]$",
+        "meaning": "Maksymalny kąt stożka używany do wyznaczenia wiodącego działania p",
+        "backend_support": "referencyjny CPU",
+        "problem_ir": "None; analysis utility"
+      },
+      {
+        "python": "KerrBlochResult.frequency_at_action.action",
+        "type": "float",
+        "default": "wymagane",
+        "si_unit": "1",
+        "validation": "skończone i nieujemne",
+        "meaning": "Bezwymiarowe działanie p dla przesunięcia częstotliwości w pierwszym rzędzie",
+        "backend_support": "referencyjny CPU",
+        "problem_ir": "None; analysis utility"
+      }
+    ]
+  }
+}

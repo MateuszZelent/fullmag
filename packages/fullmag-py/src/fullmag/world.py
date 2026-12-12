@@ -50,6 +50,7 @@ from fullmag._schema_meta import ParamMeta, inherit_doc
 from fullmag._validation import (
     SamplingPeriod,
     as_vector3,
+    parse_integer,
     require_non_empty,
     require_non_negative,
     require_positive,
@@ -178,7 +179,9 @@ from fullmag.model.study import (
     Eigenmodes,
     FloquetStability,
     NonlinearDispersion,
+    NonlinearAutoOscillator,
     NonlinearFrequencyResponse,
+    _normalize_floquet_arc_step_selector,
     _normalize_floquet_modulation_q_grid,
     _validate_floquet_waveguide_q_grid,
     PalcContinuationPolicy,
@@ -1579,7 +1582,10 @@ class MagnetHandle:
             self._assert_active_context()
             assignment_id = f"{self._name}:object:alpha"
             replacement = MaterialParameterAssignment(
-                assignment_id=assignment_id, owner_object=self._name, parameter="alpha", value=value
+                assignment_id=assignment_id,
+                owner_object=self._object_id or self._name,
+                parameter="alpha",
+                value=value,
             )
             self._material_parameter_assignments = [
                 assignment
@@ -1925,7 +1931,7 @@ class MagnetHandle:
         self._material_parameter_assignments.append(
             MaterialParameterAssignment(
                 assignment_id=assignment_id,
-                owner_object=self._name,
+                owner_object=self._object_id or self._name,
                 region_id=region_id,
                 parameter=parameter,
                 value=field,
@@ -4223,6 +4229,23 @@ class NonlinearFrequencyResponseStageSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class NonlinearAutoOscillatorStageSpec:
+    seed_angle_rad: float
+    frequency_seed_rad_s: float
+    current_density_a_per_m2: float
+    power_balance_rtol: float = 1e-6
+    second_current_density_a_per_m2: float | None = None
+    second_seed_angle_rad: float | None = None
+    second_frequency_seed_rad_s: float | None = None
+    continuation: PalcContinuationPolicy | Mapping[str, object] | None = None
+    harmonics: int = 8
+    phase_samples: int | None = None
+    validation_samples: int | None = None
+    output_phase_count: int = 64
+    llg_residual_rtol: float = 1e-8
+
+
+@dataclass(frozen=True, slots=True)
 class FloquetStabilityStageSpec:
     orbit_stage_id: str
     orbit_method: Literal["hbm_s2", "tw_bloch_s2"]
@@ -5057,6 +5080,15 @@ def _capture_stage(
                 nonlinear_frequency_response_spec=stage_spec,
             ),
             entrypoint_kind="flat_nonlinear_frequency_response",
+            default_until_seconds=None,
+        )
+    if isinstance(stage_spec, NonlinearAutoOscillatorStageSpec):
+        return CapturedStage(
+            problem=_build_problem(
+                study_kind="nonlinear_dispersion",
+                nonlinear_auto_oscillator_spec=stage_spec,
+            ),
+            entrypoint_kind="flat_nonlinear_auto_oscillator",
             default_until_seconds=None,
         )
     if isinstance(stage_spec, FloquetStabilityStageSpec):
@@ -6719,6 +6751,84 @@ class StudyStagesBuilder:
         )
 
     @_not_in_live_mode("declared stages belong to `fullmag script.py`; in live mode call fm.relax()/fm.run() directly")
+    def add_nonlinear_auto_oscillator(
+        self,
+        *,
+        stage_id: str | None = None,
+        seed_angle_rad: Annotated[
+            float,
+            ParamMeta(unit="rad", min=0.0, exclusive_min=True, control="scientific_number"),
+        ],
+        frequency_seed_rad_s: Annotated[
+            float,
+            ParamMeta(unit="rad/s", min=0.0, exclusive_min=True, control="scientific_number"),
+        ],
+        current_density_a_per_m2: Annotated[
+            float, ParamMeta(unit="A/m^2", control="scientific_number")
+        ],
+        power_balance_rtol: Annotated[
+            float,
+            ParamMeta(unit="1", min=0.0, exclusive_min=True, control="scientific_number"),
+        ] = 1e-6,
+        second_current_density_a_per_m2: Annotated[
+            float | None, ParamMeta(unit="A/m^2", control="scientific_number")
+        ] = None,
+        second_seed_angle_rad: Annotated[
+            float | None,
+            ParamMeta(unit="rad", min=0.0, exclusive_min=True, control="scientific_number"),
+        ] = None,
+        second_frequency_seed_rad_s: Annotated[
+            float | None,
+            ParamMeta(unit="rad/s", min=0.0, exclusive_min=True, control="scientific_number"),
+        ] = None,
+        continuation: Annotated[
+            PalcContinuationPolicy | Mapping[str, object] | None,
+            ParamMeta(control="expression"),
+        ] = None,
+        harmonics: Annotated[int, ParamMeta(unit="1", min=1.0, control="integer")] = 8,
+        phase_samples: Annotated[
+            int | None, ParamMeta(unit="1", min=1.0, control="integer")
+        ] = None,
+        validation_samples: Annotated[
+            int | None, ParamMeta(unit="1", min=1.0, control="integer")
+        ] = None,
+        output_phase_count: Annotated[
+            int, ParamMeta(unit="1", min=1.0, control="integer")
+        ] = 64,
+        llg_residual_rtol: Annotated[
+            float,
+            ParamMeta(unit="1", min=0.0, exclusive_min=True, control="scientific_number"),
+        ] = 1e-8,
+    ) -> "StudyStagesBuilder":
+        """Add a current-driven autonomous limit-cycle stage.
+
+        The seed angle and angular frequency initialize the first orbit solve;
+        angular frequency is an unknown, not a continuation target. Omitting all
+        four second-anchor/PALC fields requests one point. Supplying all four
+        requests two anchors followed by exactly ``continuation.max_steps``
+        accepted PALC corrections.
+        """
+        return self.add_stage(
+            NonlinearAutoOscillatorStageSpec(
+                seed_angle_rad=seed_angle_rad,
+                frequency_seed_rad_s=frequency_seed_rad_s,
+                current_density_a_per_m2=current_density_a_per_m2,
+                power_balance_rtol=power_balance_rtol,
+                second_current_density_a_per_m2=second_current_density_a_per_m2,
+                second_seed_angle_rad=second_seed_angle_rad,
+                second_frequency_seed_rad_s=second_frequency_seed_rad_s,
+                continuation=continuation,
+                harmonics=harmonics,
+                phase_samples=phase_samples,
+                validation_samples=validation_samples,
+                output_phase_count=output_phase_count,
+                llg_residual_rtol=llg_residual_rtol,
+            ),
+            stage_id=stage_id,
+            id_kind="nonlinear_auto_oscillator",
+        )
+
+    @_not_in_live_mode("declared stages belong to `fullmag script.py`; in live mode call fm.relax()/fm.run() directly")
     def add_floquet_stability(
         self,
         *,
@@ -6733,9 +6843,9 @@ class StudyStagesBuilder:
             ParamMeta(unit="rad/m", control="expression"),
         ] = ((0.0, 0.0, 0.0),),
         hill_harmonics: Annotated[
-            int,
+            int | None,
             ParamMeta(unit="1", min=1.0, max=31.0, control="integer"),
-        ] = 5,
+        ] = None,
         num_exponents: Annotated[
             int,
             ParamMeta(unit="1", min=1.0, max=256.0, control="integer"),
@@ -6747,9 +6857,12 @@ class StudyStagesBuilder:
     ) -> "StudyStagesBuilder":
         """Add Floquet stability analysis for an earlier nonlinear orbit stage.
 
-        ``orbit_stage_id`` must name an earlier conservative 2A or forced 2B
-        periodic-orbit stage in this study. ``arc_step_selector`` chooses its
-        saved continuation point and ``modulation_q_grid`` lists rad/m sectors.
+        ``orbit_stage_id`` must name an earlier conservative 2A, forced 2B, or
+        autonomous 2C periodic-orbit stage in this study. A 2C source supports
+        one Q=0 sector only. ``arc_step_selector`` chooses saved continuation
+        points and ``modulation_q_grid`` lists rad/m sectors.
+        An omitted Hill order covers the orbit harmonics and uses order five
+        when the saved phases resolve it and the orbit order permits it.
         """
         normalized_orbit_stage_id = require_non_empty(orbit_stage_id, "orbit_stage_id")
         orbit_stage = next(
@@ -6764,9 +6877,12 @@ class StudyStagesBuilder:
             raise ValueError(
                 "orbit_stage_id must reference a previously authored stage in this study"
             )
-        if not isinstance(orbit_stage.problem.study, (NonlinearDispersion, NonlinearFrequencyResponse)):
+        if not isinstance(
+            orbit_stage.problem.study,
+            (NonlinearAutoOscillator, NonlinearDispersion, NonlinearFrequencyResponse),
+        ):
             raise ValueError(
-                "orbit_stage_id must reference a nonlinear periodic-orbit stage (Tier 2A or 2B)"
+                "orbit_stage_id must reference a nonlinear periodic-orbit stage (Tier 2A, 2B, or 2C)"
             )
         orbit_study = orbit_stage.problem.study
         orbit_method = (
@@ -6777,14 +6893,41 @@ class StudyStagesBuilder:
         q_grid = _normalize_floquet_modulation_q_grid(modulation_q_grid)
         has_nonzero_q = any(value != 0.0 for vector in q_grid for value in vector)
         is_driven_hbm_source = isinstance(orbit_study, NonlinearFrequencyResponse)
+        if isinstance(orbit_study, NonlinearAutoOscillator):
+            if has_nonzero_q or len(q_grid) != 1:
+                raise ValueError("auto-oscillator Floquet requires exactly one Q=0 sector")
+            arc_step_selector = _normalize_floquet_arc_step_selector(arc_step_selector)
+            if not isinstance(arc_step_selector, str):
+                continuation = orbit_study.continuation
+                assert continuation is None or isinstance(continuation, PalcContinuationPolicy)
+                point_count = 1 if continuation is None else 2 + continuation.max_steps
+                if arc_step_selector[-1] >= point_count:
+                    raise ValueError(
+                        f"arc_step_selector index {arc_step_selector[-1]} is "
+                        f"outside the source point range 0..{point_count}"
+                    )
         if has_nonzero_q and orbit_method != "tw_bloch_s2" and not is_driven_hbm_source:
             raise ValueError(
                 "nonzero modulation_q_grid requires a tw_bloch_s2 or driven hbm_s2 source orbit"
             )
+        if orbit_method == "hbm_s2" and not is_driven_hbm_source and len(q_grid) != 1:
+            raise ValueError("conservative HBM Floquet requires a single Q=0 sector")
         if orbit_method == "tw_bloch_s2":
             assert isinstance(orbit_study, NonlinearDispersion)
             assert isinstance(orbit_study.waveguide, Mapping)
             _validate_floquet_waveguide_q_grid(q_grid, orbit_study.waveguide)
+        saved_phases = orbit_study.output_phase_count
+        if hill_harmonics is None:
+            hill_harmonics = min(max(5, orbit_study.harmonics), (saved_phases - 1) // 2)
+        else:
+            hill_harmonics = parse_integer(hill_harmonics, "hill_harmonics", minimum=1)
+            assert hill_harmonics is not None
+        if hill_harmonics < orbit_study.harmonics:
+            raise ValueError("hill_harmonics must cover the source orbit harmonics")
+        if not 2 * hill_harmonics + 1 <= saved_phases <= 128:
+            raise ValueError(
+                "Floquet source output_phase_count must be between 2*hill_harmonics+1 and 128"
+            )
         return self.add_stage(
             FloquetStabilityStageSpec(
                 orbit_stage_id=normalized_orbit_stage_id,
@@ -6853,14 +6996,14 @@ class StudyStagesBuilder:
             equilibrium_mechanics, EquilibriumMechanicalState
         ):
             raise TypeError("equilibrium_mechanics must be an EquilibriumMechanicalState or None")
-        if (
-            equilibrium_source == "provided"
-            and equilibrium_mechanics is not None
-            and equilibrium_mechanics.u0_sha256 is None
+        if equilibrium_source == "provided" and (
+            equilibrium_mechanics is None or equilibrium_mechanics.u0_sha256 is None
         ):
             raise ValueError(
                 "equilibrium_mechanics.u0_sha256 is required when equilibrium_source='provided'"
             )
+        if equilibrium_source == "relax" and equilibrium_mechanics is not None:
+            raise ValueError("equilibrium_mechanics is only valid with equilibrium_source='provided'")
         if equilibrium_source == "relax" and not any(
             isinstance(stage.problem.study, Relaxation)
             for stage in _state._declared_stages
@@ -12672,6 +12815,7 @@ def _build_problem(
     eigen_mechanical_damping_policy: str | None = None,
     nonlinear_dispersion_spec: NonlinearDispersionStageSpec | None = None,
     nonlinear_frequency_response_spec: NonlinearFrequencyResponseStageSpec | None = None,
+    nonlinear_auto_oscillator_spec: NonlinearAutoOscillatorStageSpec | None = None,
     floquet_stability_spec: FloquetStabilityStageSpec | None = None,
     dispersive_nep_spec: DispersiveNepStageSpec | None = None,
     frequency_frequencies_hz: Sequence[float] = (1.0e9,),
@@ -13005,7 +13149,12 @@ def _build_problem(
             dynamics=dynamics,
         )
     elif study_kind == "nonlinear_dispersion":
-        if (nonlinear_dispersion_spec is None) == (nonlinear_frequency_response_spec is None):
+        nonlinear_specs = (
+            nonlinear_dispersion_spec,
+            nonlinear_frequency_response_spec,
+            nonlinear_auto_oscillator_spec,
+        )
+        if sum(spec is not None for spec in nonlinear_specs) != 1:
             raise ValueError("nonlinear_dispersion requires exactly one stage specification")
         if eigen_outputs or response_outputs:
             raise ValueError(
@@ -13030,6 +13179,26 @@ def _build_problem(
                 validation_samples=response_spec.validation_samples,
                 output_phase_count=response_spec.output_phase_count,
                 llg_residual_rtol=response_spec.llg_residual_rtol,
+            )
+        elif nonlinear_auto_oscillator_spec is not None:
+            auto_spec = nonlinear_auto_oscillator_spec
+            study = NonlinearAutoOscillator(
+                dynamics=dynamics or LLG(),
+                seed_angle_rad=auto_spec.seed_angle_rad,
+                frequency_seed_rad_s=auto_spec.frequency_seed_rad_s,
+                current_density_a_per_m2=auto_spec.current_density_a_per_m2,
+                power_balance_rtol=auto_spec.power_balance_rtol,
+                second_current_density_a_per_m2=(
+                    auto_spec.second_current_density_a_per_m2
+                ),
+                second_seed_angle_rad=auto_spec.second_seed_angle_rad,
+                second_frequency_seed_rad_s=auto_spec.second_frequency_seed_rad_s,
+                continuation=auto_spec.continuation,
+                harmonics=auto_spec.harmonics,
+                phase_samples=auto_spec.phase_samples,
+                validation_samples=auto_spec.validation_samples,
+                output_phase_count=auto_spec.output_phase_count,
+                llg_residual_rtol=auto_spec.llg_residual_rtol,
             )
         else:
             assert nonlinear_dispersion_spec is not None

@@ -55,6 +55,10 @@ struct DrivenOrbitProblem {
     // continuation steps so native cancellation can interrupt an in-flight solve.
     void *interrupt_user_context = nullptr;
     bool (*should_interrupt)(void *user_context) noexcept = nullptr;
+
+    // True only when the field at each phase depends on spins at that
+    // phase alone. Spatial coupling, including an entire FEM mesh, is fine.
+    bool field_is_phase_local = false;
 };
 
 struct DrivenOrbitResult {
@@ -64,6 +68,9 @@ struct DrivenOrbitResult {
     double angular_frequency_rad_s = 0.0;
     double frequency_scale_rad_s = 0.0;
     double drive_scale = 0.0;
+    // At zero ramp scale this also tests stationarity using gamma ||H||.
+    // Every nonzero drive uses the relative three-rate Gilbert residual.
+    // Report the larger of the action-weighted and the pointwise defects.
     double relative_gilbert_residual = 0.0;
     double projected_residual = 0.0;
     ConservativeOrbitPhysicsFingerprint physics_fingerprint{};

@@ -392,7 +392,7 @@ pub(crate) fn resolve_with_registry(
     explicit_selection: bool,
     preview_enabled: bool,
 ) -> Result<DispatchEngineResolution, RunError> {
-    match registry {
+    let resolved = match registry {
         Some(registry) => match &plan.backend_plan {
             BackendPlanIR::AntennaFieldOnly(_)
             | BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)
@@ -588,5 +588,11 @@ pub(crate) fn resolve_with_registry(
                 resolve_antenna_inspection_runtime(inspection, None)
             }
         },
+    }?;
+    if let (BackendPlanIR::FdmEigen(eigen), DispatchEngine::Fdm(engine)) =
+        (&plan.backend_plan, resolved.engine)
+    {
+        crate::fdm::spectral::validate_fdm_eigen_engine(eigen, engine)?;
     }
+    Ok(resolved)
 }

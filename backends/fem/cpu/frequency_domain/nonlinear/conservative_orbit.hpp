@@ -68,7 +68,13 @@ struct ConservativeOrbitResult {
     double angular_frequency_rad_s = 0.0;
     double frequency_reference_rad_s = 0.0;
     double action_j_s = 0.0;
+    // Maximum of the action-weighted RMS and the peak pointwise full LLG
+    // defects, checked on a separate phase grid.
     double relative_llg_residual = 0.0;
+    // Infinity norm of the normalized projected HBM, phase, and action rows.
+    // For fixed-action solves the action row is relative to the target action;
+    // PALC substitutes its dimensionless pseudo-arclength hyperplane row.
+    // This solver metric is separate from the independent full-LLG residual.
     double projected_residual = 0.0;
     double unfolding_parameter = 0.0;
     ConservativeOrbitPhysicsFingerprint physics_fingerprint{};

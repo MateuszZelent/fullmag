@@ -289,6 +289,42 @@ ALPHA_LINES = {
 
 
 class FieldFunctionStudyTests(unittest.TestCase):
+    def test_explicit_object_id_owns_alpha_and_scoped_material_fields(self):
+        # The display label, geometry name and stable object ID are distinct.
+        script = (
+            SCRIPT.replace('name="film"', 'name="free layer", object_id="free"')
+            .replace("{alpha_line}", ALPHA_LINES["string"])
+            .replace(
+                "study.run(1e-12)",
+                'film.set_material_field("Ku1", fm.fields.linear(\n'
+                '    base=20000.0, gradient=(2.5e10, 0.0, 0.0), frame="world", unit="J/m^3"\n'
+                '), assignment_id="graded-ku")\nstudy.run(1e-12)',
+            )
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.py"
+            source.write_text(script, encoding="utf-8")
+            loaded = fm.load_problem_from_script(source, lightweight_assets=True)
+            data = loaded.problem.to_ir(include_geometry_assets=False)
+            fields = data["material_parameter_fields"]
+            self.assertEqual(len(fields), 3)
+            self.assertEqual({f["owner_object"] for f in fields}, {"free"})
+            self.assertEqual(data["object_regions"][0]["owner_object"], "free")
+            self.assertIn("graded-ku", {f["assignment_id"] for f in fields})
+            scene = build_scene_document_from_builder(export_builder_draft(loaded))
+            for key, rendered in (
+                ("problem", rewrite_loaded_problem_script(loaded)["rendered_source"]),
+                ("scene", render_scene_document_as_script(scene)),
+            ):
+                with self.subTest(key=key):
+                    path = root / f"{key}.py"
+                    path.write_text(rendered, encoding="utf-8")
+                    second = fm.load_problem_from_script(path, lightweight_assets=True)
+                    reloaded = second.problem.to_ir(include_geometry_assets=False)
+                    self.assertEqual(reloaded["magnets"][0]["object_id"], "free")
+                    self.assertEqual(reloaded["material_parameter_fields"], fields)
+
     def test_film_alpha_assignment_creates_one_object_field_and_replaces_it(self):
         study = fm.study("alpha-setter")
         film = study.geometry(fm.Box(size=(100e-9, 20e-9, 2e-9)), name="film")

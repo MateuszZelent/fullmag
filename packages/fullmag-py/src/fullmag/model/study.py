@@ -1766,6 +1766,24 @@ def _waveguide_id(value: object, context: str) -> str:
     return value
 
 
+def _validate_waveguide_frame(frame: Mapping[str, Sequence[float]]) -> None:
+    """Match the right-handed orthonormal frame contract in ProblemIR."""
+    axes = []
+    for name in ("e_u", "e_v", "axis_unit"):
+        axis = frame[name]
+        length = math.hypot(*axis)
+        if abs(length - 1.0) > 1e-12:
+            raise ValueError(f"waveguide.frame.{name} must be a unit vector")
+        axes.append(tuple(value / length for value in axis))
+    u, v, axis = axes
+    for a, b in ((u, v), (u, axis), (v, axis)):
+        if abs(math.fsum(x * y for x, y in zip(a, b))) > 1e-12:
+            raise ValueError("waveguide.frame axes must be orthogonal")
+    cross = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+    if abs(math.fsum(x * y for x, y in zip(cross, axis)) - 1.0) > 1e-12:
+        raise ValueError("waveguide.frame must be right-handed")
+
+
 def _normalize_waveguide_request(value: object) -> dict[str, object]:
     """Validate and copy the strict cross-section waveguide request wire shape."""
     request = _waveguide_object(
@@ -1784,6 +1802,7 @@ def _normalize_waveguide_request(value: object) -> dict[str, object]:
         key: _waveguide_float_vector(raw_frame[key], 3, f"waveguide.frame.{key}")
         for key in ("origin_m", "e_u", "e_v", "axis_unit")
     }
+    _validate_waveguide_frame(frame)
 
     raw_mesh = _waveguide_object(
         request["cross_section_mesh"],
@@ -1886,6 +1905,8 @@ def _normalize_waveguide_request(value: object) -> dict[str, object]:
             }
         else:
             raise ValueError(f"{context}.kind must be 'magnetic' or 'air'")
+        if normalized_region["region_id"] in region_ids:
+            raise ValueError("waveguide.cross_section_mesh region ids must be unique")
         region_ids.add(normalized_region["region_id"])
         regions.append(normalized_region)
     if not magnetic_region_ids:
@@ -1957,6 +1978,7 @@ def _normalize_waveguide_request(value: object) -> dict[str, object]:
     k_vector = _waveguide_float_vector(
         request["k_vector_rad_per_m"], 3, "waveguide.k_vector_rad_per_m"
     )
+    _project_waveguide_axial_vector(k_vector, frame["axis_unit"], "waveguide.k_vector_rad_per_m")
     reference_raw = _waveguide_sequence(request["reference_m_xyz"], "waveguide.reference_m_xyz")
     if len(reference_raw) != len(nodes):
         raise ValueError("waveguide.reference_m_xyz must contain one vector per cross-section node")
@@ -1999,8 +2021,17 @@ def _normalize_waveguide_request(value: object) -> dict[str, object]:
             _waveguide_id(item, f"waveguide.magnetostatic_bc.boundary_component_ids[{index}]")
             for index, item in enumerate(boundary_component_ids_raw)
         ]
+        if not boundary_component_ids or len(set(boundary_component_ids)) != len(boundary_component_ids):
+            raise ValueError("waveguide.magnetostatic_bc requires nonempty, unique boundary component ids")
         if any(item not in boundary_ids for item in boundary_component_ids):
             raise ValueError("waveguide.magnetostatic_bc references an unknown boundary component")
+        outer_air_ids = {
+            boundary["boundary_component_id"]
+            for boundary in boundaries
+            if boundary["loop_kind"] == "outer" and boundary["region_id"] not in magnetic_region_ids
+        }
+        if any(item not in outer_air_ids for item in boundary_component_ids):
+            raise ValueError("waveguide.magnetostatic_bc requires outer air contours")
         normalized["magnetostatic_bc"] = {
             "kind": "finite_air_cross_section_dirichlet",
             "boundary_component_ids": boundary_component_ids,
@@ -2180,6 +2211,40 @@ def _normalize_driven_field_vector(
     return (normalized[0], normalized[1], normalized[2])  # type: ignore[return-value]
 
 
+def _normalize_orbit_controls(
+    study: NonlinearFrequencyResponse | NonlinearDispersion | NonlinearAutoOscillator,
+) -> None:
+    """Resolve the same minimum grids as the native v1 solvers before allocation."""
+    def count(value: object, name: str, minimum: int) -> int:
+        result = parse_integer(value, name, minimum=minimum)
+        assert result is not None
+        if result > 0xFFFF_FFFF:
+            raise ValueError(f"{name} must fit in the u32 range")
+        return result
+
+    harmonics = count(study.harmonics, "harmonics", 1)
+    object.__setattr__(study, "harmonics", harmonics)
+    projection = max(8 * harmonics + 1, 64)
+    if study.phase_samples is not None:
+        projection = count(study.phase_samples, "phase_samples", 4 * harmonics + 1)
+        object.__setattr__(study, "phase_samples", projection)
+    minimum_validation = 2 * projection + 1
+    if minimum_validation > 0xFFFF_FFFF:
+        raise ValueError("the required validation_samples count exceeds the native u32 range")
+    if study.validation_samples is not None:
+        validation = count(study.validation_samples, "validation_samples", minimum_validation)
+        object.__setattr__(study, "validation_samples", validation)
+    output = count(study.output_phase_count, "output_phase_count", 2 * harmonics + 1)
+    object.__setattr__(study, "output_phase_count", output)
+    tolerance = parse_finite_float(study.llg_residual_rtol, "llg_residual_rtol", positive=True)
+    assert tolerance is not None
+    if tolerance >= 1.0:
+        raise ValueError("llg_residual_rtol must be in (0, 1)")
+    object.__setattr__(study, "llg_residual_rtol", tolerance)
+    if not isinstance(study.dynamics, LLG):
+        raise TypeError("dynamics must be an LLG instance")
+
+
 @dataclass(frozen=True, slots=True)
 class NonlinearFrequencyResponse:
     """Forced nonlinear periodic response with pseudo-arclength continuation."""
@@ -2283,63 +2348,7 @@ class NonlinearFrequencyResponse:
             )
         object.__setattr__(self, "continuation", normalized_continuation)
 
-        harmonics = parse_integer(self.harmonics, "harmonics", minimum=1)
-        assert harmonics is not None
-        if harmonics > 0xFFFF_FFFF:
-            raise ValueError("harmonics must fit in the u32 range")
-        object.__setattr__(self, "harmonics", harmonics)
-
-        if self.phase_samples is not None:
-            phase_samples = parse_integer(
-                self.phase_samples,
-                "phase_samples",
-                minimum=4 * harmonics + 1,
-            )
-            assert phase_samples is not None
-            if phase_samples > 0xFFFF_FFFF:
-                raise ValueError("phase_samples must fit in the u32 range")
-            object.__setattr__(self, "phase_samples", phase_samples)
-
-        if self.validation_samples is not None:
-            validation_samples = parse_integer(
-                self.validation_samples,
-                "validation_samples",
-                minimum=1,
-            )
-            assert validation_samples is not None
-            if validation_samples > 0xFFFF_FFFF:
-                raise ValueError("validation_samples must fit in the u32 range")
-            projection_samples = (
-                self.phase_samples
-                if self.phase_samples is not None
-                else max(8 * harmonics + 1, 64)
-            )
-            if validation_samples < 2 * projection_samples + 1:
-                raise ValueError(
-                    "validation_samples must be at least twice the projection sample count plus one"
-                )
-            object.__setattr__(self, "validation_samples", validation_samples)
-
-        output_phase_count = parse_integer(
-            self.output_phase_count,
-            "output_phase_count",
-            minimum=2 * harmonics + 1,
-        )
-        assert output_phase_count is not None
-        if output_phase_count > 0xFFFF_FFFF:
-            raise ValueError("output_phase_count must fit in the u32 range")
-        object.__setattr__(self, "output_phase_count", output_phase_count)
-
-        residual_rtol = parse_finite_float(
-            self.llg_residual_rtol, "llg_residual_rtol", positive=True
-        )
-        assert residual_rtol is not None
-        if residual_rtol >= 1.0:
-            raise ValueError("llg_residual_rtol must be in (0, 1)")
-        object.__setattr__(self, "llg_residual_rtol", residual_rtol)
-
-        if not isinstance(self.dynamics, LLG):
-            raise TypeError("dynamics must be an LLG instance")
+        _normalize_orbit_controls(self)
 
     def to_ir(self) -> dict[str, object]:
         continuation = self.continuation
@@ -2411,7 +2420,7 @@ def _normalize_floquet_modulation_q_grid(
     )
 
 
-def _project_floquet_axial_vector(
+def _project_waveguide_axial_vector(
     vector: Sequence[float], axis: Sequence[float], context: str
 ) -> float:
     """Project a finite global vector onto a validated waveguide axis."""
@@ -2449,7 +2458,7 @@ def _validate_floquet_waveguide_q_grid(
     assert isinstance(axis, Sequence)
     carrier = waveguide["k_vector_rad_per_m"]
     assert isinstance(carrier, Sequence)
-    carrier_k = _project_floquet_axial_vector(
+    carrier_k = _project_waveguide_axial_vector(
         carrier, axis, "waveguide.k_vector_rad_per_m"
     )
     if carrier_k == 0.0:
@@ -2457,7 +2466,7 @@ def _validate_floquet_waveguide_q_grid(
             "TW Bloch Floquet stability requires a nonzero carrier wave number k0"
         )
     for index, q_vector in enumerate(q_grid):
-        _project_floquet_axial_vector(
+        _project_waveguide_axial_vector(
             q_vector, axis, f"modulation_q_grid[{index}]"
         )
 
@@ -2468,7 +2477,7 @@ class FloquetStability:
 
     orbit_stage_id: str
     orbit_method: Literal["hbm_s2", "tw_bloch_s2"] | None = field(
-        default=None, repr=False, compare=False, kw_only=True
+        default=None, kw_only=True
     )
     dynamics: LLG = field(default_factory=LLG)
     arc_step_selector: Literal["last", "all"] | Sequence[int] = "last"
@@ -2491,6 +2500,8 @@ class FloquetStability:
             "modulation_q_grid",
             _normalize_floquet_modulation_q_grid(self.modulation_q_grid),
         )
+        if len(set(self.modulation_q_grid)) != len(self.modulation_q_grid):
+            raise ValueError("modulation_q_grid must contain distinct Bloch sectors")
         if self.orbit_method not in (None, "hbm_s2", "tw_bloch_s2"):
             raise ValueError("orbit_method must be 'hbm_s2' or 'tw_bloch_s2'")
         if any(value != 0.0 for vector in self.modulation_q_grid for value in vector) and self.orbit_method not in (
@@ -2570,8 +2581,10 @@ class DispersiveNep:
         assert frequency_min is not None and frequency_max is not None
         if frequency_min >= frequency_max:
             raise ValueError("frequency_min_hz must be less than frequency_max_hz")
-        if not math.isfinite(frequency_min * math.tau) or not math.isfinite(frequency_max * math.tau):
-            raise ValueError("frequency endpoints must remain representable after conversion to rad/s")
+        omega_min = frequency_min * math.tau
+        omega_max = frequency_max * math.tau
+        if not (omega_min < omega_max and math.isfinite(omega_max)):
+            raise ValueError("frequency endpoints must remain finite and distinct after conversion to rad/s")
         object.__setattr__(self, "frequency_min_hz", frequency_min)
         object.__setattr__(self, "frequency_max_hz", frequency_max)
 
@@ -2681,66 +2694,7 @@ class NonlinearDispersion:
             )
         object.__setattr__(self, "waveguide", waveguide)
 
-        harmonics = parse_integer(self.harmonics, "harmonics", minimum=1)
-        assert harmonics is not None
-        if harmonics > 0xFFFF_FFFF:
-            raise ValueError("harmonics must fit in the u32 range")
-        object.__setattr__(self, "harmonics", harmonics)
-
-        if self.phase_samples is not None:
-            phase_samples = parse_integer(
-                self.phase_samples,
-                "phase_samples",
-                minimum=4 * harmonics + 1,
-            )
-            assert phase_samples is not None
-            if phase_samples > 0xFFFF_FFFF:
-                raise ValueError("phase_samples must fit in the u32 range")
-            object.__setattr__(self, "phase_samples", phase_samples)
-
-        if self.validation_samples is not None:
-            validation_samples = parse_integer(
-                self.validation_samples,
-                "validation_samples",
-                minimum=1,
-            )
-            assert validation_samples is not None
-            if validation_samples > 0xFFFF_FFFF:
-                raise ValueError("validation_samples must fit in the u32 range")
-            projection_samples = (
-                self.phase_samples
-                if self.phase_samples is not None
-                else max(8 * harmonics + 1, 64)
-            )
-            minimum_validation_samples = 2 * projection_samples + 1
-            if validation_samples < minimum_validation_samples:
-                raise ValueError(
-                    "validation_samples must be at least twice the projection sample count plus one"
-                )
-            object.__setattr__(self, "validation_samples", validation_samples)
-
-        output_phase_count = parse_integer(
-            self.output_phase_count,
-            "output_phase_count",
-            minimum=2 * harmonics + 1,
-        )
-        assert output_phase_count is not None
-        if output_phase_count > 0xFFFF_FFFF:
-            raise ValueError("output_phase_count must fit in the u32 range")
-        object.__setattr__(self, "output_phase_count", output_phase_count)
-
-        residual_rtol = parse_finite_float(
-            self.llg_residual_rtol,
-            "llg_residual_rtol",
-            positive=True,
-        )
-        assert residual_rtol is not None
-        if residual_rtol >= 1.0:
-            raise ValueError("llg_residual_rtol must be in (0, 1)")
-        object.__setattr__(self, "llg_residual_rtol", residual_rtol)
-
-        if not isinstance(self.dynamics, LLG):
-            raise TypeError("dynamics must be an LLG instance")
+        _normalize_orbit_controls(self)
 
     def to_ir(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -2759,6 +2713,170 @@ class NonlinearDispersion:
             payload["waveguide"] = _normalize_waveguide_request(self.waveguide)
         if self.action_target_j_s is not None:
             payload["action_target_j_s"] = self.action_target_j_s
+        if self.phase_samples is not None:
+            payload["phase_samples"] = self.phase_samples
+        if self.validation_samples is not None:
+            payload["validation_samples"] = self.validation_samples
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class NonlinearAutoOscillator:
+    """Autonomous current-controlled periodic LLG orbit and optional PALC branch."""
+
+    seed_angle_rad: float
+    frequency_seed_rad_s: float
+    current_density_a_per_m2: float
+    power_balance_rtol: float = 1e-6
+    second_current_density_a_per_m2: float | None = None
+    second_seed_angle_rad: float | None = None
+    second_frequency_seed_rad_s: float | None = None
+    continuation: PalcContinuationPolicy | Mapping[str, object] | None = None
+    dynamics: LLG = field(default_factory=LLG)
+    harmonics: int = 8
+    phase_samples: int | None = None
+    validation_samples: int | None = None
+    output_phase_count: int = 64
+    llg_residual_rtol: float = 1e-8
+
+    def __post_init__(self) -> None:
+        seed_angle = parse_finite_float(self.seed_angle_rad, "seed_angle_rad")
+        assert seed_angle is not None
+        if not 0.0 < seed_angle < math.pi:
+            raise ValueError("seed_angle_rad must be in (0, pi)")
+        object.__setattr__(self, "seed_angle_rad", seed_angle)
+
+        frequency = parse_finite_float(
+            self.frequency_seed_rad_s, "frequency_seed_rad_s", positive=True
+        )
+        assert frequency is not None
+        object.__setattr__(self, "frequency_seed_rad_s", frequency)
+
+        current = parse_finite_float(
+            self.current_density_a_per_m2, "current_density_a_per_m2"
+        )
+        assert current is not None
+        if current == 0.0:
+            raise ValueError("current_density_a_per_m2 must be nonzero")
+        object.__setattr__(self, "current_density_a_per_m2", current)
+
+        power_rtol = parse_finite_float(
+            self.power_balance_rtol, "power_balance_rtol", positive=True
+        )
+        assert power_rtol is not None
+        if power_rtol >= 1.0:
+            raise ValueError("power_balance_rtol must be in (0, 1)")
+        object.__setattr__(self, "power_balance_rtol", power_rtol)
+
+        optional_anchor_fields = (
+            self.second_current_density_a_per_m2,
+            self.second_seed_angle_rad,
+            self.second_frequency_seed_rad_s,
+            self.continuation,
+        )
+        present = tuple(value is not None for value in optional_anchor_fields)
+        if any(present) and not all(present):
+            raise ValueError(
+                "two-anchor continuation requires second_current_density_a_per_m2, "
+                "second_seed_angle_rad, second_frequency_seed_rad_s, and continuation together"
+            )
+
+        normalized_continuation = None
+        if all(present):
+            second_current = parse_finite_float(
+                self.second_current_density_a_per_m2,
+                "second_current_density_a_per_m2",
+            )
+            assert second_current is not None
+            if second_current == 0.0:
+                raise ValueError("second_current_density_a_per_m2 must be nonzero")
+            if second_current == current:
+                raise ValueError(
+                    "second_current_density_a_per_m2 must differ from current_density_a_per_m2"
+                )
+            if (second_current < 0.0) != (current < 0.0):
+                raise ValueError("both anchor current densities must have the same sign")
+            object.__setattr__(
+                self, "second_current_density_a_per_m2", second_current
+            )
+
+            second_angle = parse_finite_float(
+                self.second_seed_angle_rad, "second_seed_angle_rad"
+            )
+            assert second_angle is not None
+            if not 0.0 < second_angle < math.pi:
+                raise ValueError("second_seed_angle_rad must be in (0, pi)")
+            object.__setattr__(self, "second_seed_angle_rad", second_angle)
+
+            second_frequency = parse_finite_float(
+                self.second_frequency_seed_rad_s,
+                "second_frequency_seed_rad_s",
+                positive=True,
+            )
+            assert second_frequency is not None
+            object.__setattr__(
+                self, "second_frequency_seed_rad_s", second_frequency
+            )
+
+            continuation = self.continuation
+            if isinstance(continuation, PalcContinuationPolicy):
+                normalized_continuation = continuation
+            elif isinstance(continuation, Mapping):
+                allowed = {
+                    "initial_arc_step",
+                    "min_arc_step",
+                    "max_arc_step",
+                    "max_steps",
+                    "newton_rtol",
+                    "max_newton_iterations",
+                }
+                unknown = set(continuation) - allowed
+                if unknown:
+                    raise ValueError(
+                        "continuation contains unsupported fields: "
+                        + ", ".join(sorted(str(key) for key in unknown))
+                    )
+                normalized_continuation = PalcContinuationPolicy(**continuation)
+            else:
+                raise TypeError(
+                    "continuation must be a PalcContinuationPolicy or mapping"
+                )
+        object.__setattr__(self, "continuation", normalized_continuation)
+        _normalize_orbit_controls(self)
+
+    def to_ir(self) -> dict[str, object]:
+        auto_oscillator: dict[str, object] = {
+            "current_density_a_per_m2": self.current_density_a_per_m2,
+            "power_balance_rtol": self.power_balance_rtol,
+        }
+        continuation = self.continuation
+        if self.second_current_density_a_per_m2 is not None:
+            assert self.second_seed_angle_rad is not None
+            assert self.second_frequency_seed_rad_s is not None
+            assert isinstance(continuation, PalcContinuationPolicy)
+            auto_oscillator.update(
+                {
+                    "second_current_density_a_per_m2":
+                        self.second_current_density_a_per_m2,
+                    "second_seed_angle_rad": self.second_seed_angle_rad,
+                    "second_frequency_seed_rad_s":
+                        self.second_frequency_seed_rad_s,
+                    "continuation": continuation.to_ir(),
+                }
+            )
+        payload: dict[str, object] = {
+            "kind": "nonlinear_dispersion",
+            "dynamics": self.dynamics.to_ir(),
+            "method": "hbm_s2",
+            "regime": "auto_oscillator",
+            "seed_angle_rad": self.seed_angle_rad,
+            "frequency_seed_rad_s": self.frequency_seed_rad_s,
+            "harmonics": self.harmonics,
+            "output_phase_count": self.output_phase_count,
+            "llg_residual_rtol": self.llg_residual_rtol,
+            "auto_oscillator": auto_oscillator,
+            "sampling": {"outputs": []},
+        }
         if self.phase_samples is not None:
             payload["phase_samples"] = self.phase_samples
         if self.validation_samples is not None:

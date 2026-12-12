@@ -11,7 +11,7 @@
 //! - `gpu`: force native FEM GPU, fail if unavailable
 
 use fullmag_ir::{
-    BackendPlanIR, ExecutionMode, ExecutionPlanIR, FdmFftPlanIR, FdmPlanIR, FemEigenPlanIR,
+    BackendPlanIR, ExecutionMode, ExecutionPlanIR, FdmFftPlanIR, FdmPlanIR, FdmEigenPlanIR, FemEigenPlanIR,
     FemMeshPartSelector, FemPlanIR, OutputIR, ProblemIR, RelaxationAlgorithmIR,
 };
 use serde_json::Value;
@@ -1883,6 +1883,11 @@ pub(crate) fn resolve_with_registry_for_plan(
             }
         },
     }?;
+    if let (BackendPlanIR::FdmEigen(eigen), DispatchEngine::Fdm(engine)) =
+        (&plan.backend_plan, resolved.engine)
+    {
+        crate::fdm::spectral::validate_fdm_eigen_engine(eigen, engine)?;
+    }
     let mechanics_permitted = match resolved.engine {
         DispatchEngine::Fdm(FdmEngine::CpuReference) => true,
         DispatchEngine::Fdm(FdmEngine::CpuNativeHpc | FdmEngine::CudaFdm) => !preview_enabled,
@@ -1914,10 +1919,26 @@ fn resolve_fem_nonlinear_orbit_runtime(
     })
 }
 
+pub(crate) fn resolve_fdm_eigen_engine(
+    problem: &ProblemIR,
+    plan: &FdmEigenPlanIR,
+) -> Result<FdmEngine, RunError> {
+    let engine = resolve_fdm_spectral_engine(problem, plan.fdm_base.precision)?;
+    crate::fdm::spectral::validate_fdm_eigen_engine(plan, engine)?;
+    Ok(engine)
+}
+
 pub(crate) fn resolve_fdm_spectral_use_gpu(
     problem: &ProblemIR,
     precision: fullmag_ir::ExecutionPrecision,
 ) -> Result<bool, RunError> {
+    Ok(resolve_fdm_spectral_engine(problem, precision)? == FdmEngine::CudaFdm)
+}
+
+fn resolve_fdm_spectral_engine(
+    problem: &ProblemIR,
+    precision: fullmag_ir::ExecutionPrecision,
+) -> Result<FdmEngine, RunError> {
     if precision != fullmag_ir::ExecutionPrecision::Double {
         return Err(RunError {
             message: "UnsupportedPrecision(\"fdm_coupled_spectral_requires_double\"): coupled FDM \
@@ -1925,8 +1946,7 @@ pub(crate) fn resolve_fdm_spectral_use_gpu(
                 .to_string(),
         });
     }
-    let resolution = resolve_fdm_engine_with_trail(problem)?;
-    Ok(matches!(resolution.engine, FdmEngine::CudaFdm))
+    Ok(resolve_fdm_engine_with_trail(problem)?.engine)
 }
 
 pub(crate) fn resolve_fem_engine_for_plan_with_trail(

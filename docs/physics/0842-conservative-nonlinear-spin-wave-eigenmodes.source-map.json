@@ -42,7 +42,8 @@
         "native-field",
         "native-waveguide-field",
         "native-waveguide-abi",
-        "native-palc"
+        "native-palc",
+        "native-small-orbit-test"
       ]
     },
     {
@@ -73,8 +74,53 @@
       ],
       "sources": [
         "action",
+        "action-validation",
         "solver",
-        "native-palc"
+        "native-palc",
+        "native-small-orbit-test",
+        "modal-action-test"
+      ]
+    },
+    {
+      "id": "nonlinear-modal-rom",
+      "symbols": [
+        "Q",
+        "rom-phi",
+        "rom-z",
+        "rom-W",
+        "rom-I",
+        "rom-J",
+        "rom-R",
+        "rom-r",
+        "rom-u1",
+        "rom-u2"
+      ],
+      "sources": [
+        "solver",
+        "modal-action-test"
+      ]
+    },
+    {
+      "id": "nonlinear-conservative-certificate",
+      "symbols": [
+        "relative-llg",
+        "speed",
+        "right-hand-side",
+        "j",
+        "phase",
+        "s",
+        "omega",
+        "gamma",
+        "m",
+        "H"
+      ],
+      "sources": [
+        "solver",
+        "native-orbit",
+        "local-reference",
+        "fourfold-reference",
+        "local-motion",
+        "fourfold-small-volume"
       ]
     }
   ],
@@ -158,6 +204,18 @@
       "si_unit": "\\mathrm{J\\,s}"
     },
     {
+      "id": "I_target",
+      "latex": "\\mathcal I_{\\rm target}",
+      "meaning": "Zadane działanie orbity",
+      "si_unit": "\\mathrm{J\\,s}"
+    },
+    {
+      "id": "theta",
+      "latex": "\\theta",
+      "meaning": "Kąt stożka precesji",
+      "si_unit": "\\mathrm{rad}"
+    },
+    {
       "id": "k",
       "latex": "\\mathbf k",
       "meaning": "Wektor falowy",
@@ -192,6 +250,78 @@
       "latex": "\\mu_0",
       "meaning": "Przenikalność magnetyczna próżni",
       "si_unit": "\\mathrm{N\\,A^{-2}}"
+    },
+    {
+      "id": "rom-phi",
+      "latex": "\\Phi",
+      "meaning": "Ortonormalizowana rzeczywista baza mapy Lamberta",
+      "si_unit": "1"
+    },
+    {
+      "id": "rom-z",
+      "latex": "\\mathbf z",
+      "meaning": "Czasowe współrzędne w bazie modalnej",
+      "si_unit": "1"
+    },
+    {
+      "id": "rom-W",
+      "latex": "W",
+      "meaning": "Diagonala ze znormalizowanych spinowych wag działania",
+      "si_unit": "1"
+    },
+    {
+      "id": "rom-I",
+      "latex": "I_r",
+      "meaning": "Macierz tożsamości w przestrzeni modalnej",
+      "si_unit": "1"
+    },
+    {
+      "id": "rom-J",
+      "latex": "J",
+      "meaning": "Antysymetryczna macierz składowych stycznych",
+      "si_unit": "1"
+    },
+    {
+      "id": "rom-R",
+      "latex": "\\mathbf R",
+      "meaning": "Bezwymiarowy kowektor residuum korektora",
+      "si_unit": "1"
+    },
+    {
+      "id": "rom-r",
+      "latex": "r",
+      "meaning": "Liczba rzeczywistych wektorów bazowych",
+      "si_unit": "1"
+    },
+    {
+      "id": "rom-u1",
+      "latex": "u_1",
+      "meaning": "Pierwsza składowa dowolnego wektora stycznego",
+      "si_unit": "1"
+    },
+    {
+      "id": "rom-u2",
+      "latex": "u_2",
+      "meaning": "Druga składowa dowolnego wektora stycznego",
+      "si_unit": "1"
+    },
+    {
+      "id": "speed",
+      "latex": "\\mathbf v_j",
+      "meaning": "Prędkość magnetyzacji spinu $j$",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "right-hand-side",
+      "latex": "\\mathbf F_j",
+      "meaning": "Prawa strona pełnego LLG dla spinu $j$",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "relative-llg",
+      "latex": "\\eta_{\\rm LLG}",
+      "meaning": "Większy z ważonego i lokalnego błędu LLG",
+      "si_unit": "1"
     }
   ],
   "sources": [
@@ -214,6 +344,12 @@
       "responsibility": "Wyznaczenie działania okresowej orbity."
     },
     {
+      "id": "action-validation",
+      "path": "packages/fullmag-py/tests/test_nonlinear_eigenmodes.py",
+      "symbol": "test_larmor_action_and_frequency_are_relative_constraints",
+      "responsibility": "Kontrola względna działania i częstości dla małych i dużych kątów."
+    },
+    {
       "id": "validation",
       "path": "packages/fullmag-py/tests/test_nonlinear_eigenmodes.py",
       "symbol": "test_anharmonic_travelling_wave_closes_on_ring",
@@ -226,10 +362,34 @@
       "responsibility": "Pełne pole dla harmonicznych fali biegnącej w wielowarstwie."
     },
     {
+      "id": "film-propagation",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_spin_wave_film.py",
+      "symbol": "_propagate",
+      "responsibility": "Sumowanie pól dipolowych z tłumieniem między warstwami."
+    },
+    {
+      "id": "film-pairwise-reference",
+      "path": "packages/fullmag-py/tests/test_nonlinear_spin_wave_film.py",
+      "symbol": "test_nonuniform_stack_matches_direct_pairwise_green_function",
+      "responsibility": "Niezależne sumowanie par komórek dla obu znaków wektora falowego."
+    },
+    {
+      "id": "inverse-chart",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/orbit_chart.hpp",
+      "symbol": "inverse_lambert",
+      "responsibility": "Stabilna odwrotna mapa Lamberta i wspólna rama styczna 2A i 2B."
+    },
+    {
       "id": "native-orbit",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp",
       "symbol": "solve_conservative_orbit",
-      "responsibility": "Natywny korektor PETSc SNES i niezależna weryfikacja całej orbity."
+      "responsibility": "Natywne względne skalowanie równań, dopasowanie częstości, poprawka amplitudy ziarna, korektor PETSc SNES i niezależna weryfikacja całej orbity."
+    },
+    {
+      "id": "native-small-orbit-test",
+      "path": "backends/fem/tests/frequency_domain/conservative_orbit_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Regresja działania i częstości dla stożka Larmora o kącie 1e-11 rad, z amplitudą zadaną i błędną częstością startową. Kontrola identycznych orbit po przesunięciu fazy, bliskich punktów gałęzi i zmiany kąta o 5e-13 rad."
     },
     {
       "id": "native-field",
@@ -241,7 +401,7 @@
       "id": "native-abi",
       "path": "native/include/fullmag_fem_nonlinear_orbit.h",
       "symbol": "fullmag_fem_backend_solve_conservative_orbit_v1",
-      "responsibility": "Przekazanie warunków startowych i wyników orbity przez C ABI."
+      "responsibility": "Przekazanie warunków startowych przez C ABI i zwrot certyfikatu pełnego LLG z osobnym maksimum normy przeskalowanego układu rzutowanego."
     },
     {
       "id": "native-waveguide-field",
@@ -250,10 +410,22 @@
       "responsibility": "Pole dla pełnej fazowej magnetyzacji P1 ze sztucznym warunkiem Dirichleta na odległej granicy powietrza."
     },
     {
+      "id": "native-waveguide-nyquist",
+      "path": "backends/fem/tests/frequency_domain/waveguide_orbit_field_contract.cpp",
+      "symbol": "void nyquist_retains_the_even_axial_demagnetizing_field",
+      "responsibility": "Niezależne rozwiązania P1 dla obu znaków liczby falowej przy parzystej liczbie próbek i przesunięciu fazy."
+    },
+    {
       "id": "native-waveguide-abi",
       "path": "native/include/fullmag_fem_waveguide_orbit.h",
       "symbol": "fullmag_fem_solve_waveguide_orbit_v1",
       "responsibility": "Wektor falowy, przekrój, próbki fazowe i certyfikat w jednostkach przekrojowych."
+    },
+    {
+      "id": "orbit-buffer",
+      "path": "crates/fullmag-runner/src/native_fem/nonlinear_orbit.rs",
+      "symbol": "valid_conservative_samples",
+      "responsibility": "Kontrola sfery jednostkowej i nieaktywnych węzłów na siatce faz."
     },
     {
       "id": "orbit-ir",
@@ -271,7 +443,37 @@
       "id": "native-palc",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp",
       "symbol": "correct_conservative_orbit_palc",
-      "responsibility": "Predyktor i korektor pseudołukowy z zachowaniem certyfikatu pełnego LLG."
+      "responsibility": "Kontrola obu punktów startowych, wyrównanie faz harmonicznych, rozdzielczość siecznej, rzeczywisty krok pseudołuku i test pełnego LLG."
+    },
+    {
+      "id": "modal-action-test",
+      "path": "packages/fullmag-py/tests/test_nonlinear_eigenmodes.py",
+      "symbol": "test_modal_rom_preserves_full_seed_action_and_reports_projection_delta",
+      "responsibility": "Porównanie FOM i Modal-ROM przy tym samym działaniu po projekcji Fouriera oraz raport różnicy wywołanej projekcją przestrzenną."
+    },
+    {
+      "id": "local-reference",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py",
+      "symbol": "_motion_defects",
+      "responsibility": "Porównuje normy prędkości i residuum oraz wyznacza największy błąd lokalny."
+    },
+    {
+      "id": "fourfold-reference",
+      "path": "packages/fullmag-py/tests/test_nonlinear_eigenmodes.py",
+      "symbol": "test_light_spin_cannot_hide_a_conservative_fourfold_anisotropy",
+      "responsibility": "Odtwarza przypadek z małą wagą i anizotropią czterokrotną w referencji CPU."
+    },
+    {
+      "id": "local-motion",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp",
+      "symbol": "local_relative_defect",
+      "responsibility": "Sprawdza lokalne residuum wektorowe ze skalą całej orbity przy małej prędkości."
+    },
+    {
+      "id": "fourfold-small-volume",
+      "path": "backends/fem/tests/frequency_domain/conservative_orbit_contract.cpp",
+      "symbol": "bool small_volume_cannot_hide_local_fourfold_error",
+      "responsibility": "Bada odrzucenie odpowiedzi z nierozwiązaną składową od anizotropii czterokrotnej."
     }
   ],
   "public_api": {
@@ -372,7 +574,7 @@
         "default": "1e-8",
         "si_unit": "1",
         "validation": "W przedziale $(0,1)$",
-        "meaning": "Tolerancja względnego pełnego residuum",
+        "meaning": "Tolerancja względna pełnego residuum LLG i działania",
         "backend_support": "Referencja CPU",
         "problem_ir": "Wywołanie lokalne poza ProblemIR"
       },
@@ -475,6 +677,16 @@
         "meaning": "Orbita fali biegnącej przy ustalonym $k$",
         "backend_support": "Natywne FEM CPU",
         "problem_ir": "study.waveguide"
+      },
+      {
+        "python": "tangent_modes",
+        "type": "ArrayLike lub None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "Skończone rzeczywiste wektory [wektor, spin, xyz] styczne do biegunów. Parzysty pełny rząd i niezdegenerowana forma symplektyczna.",
+        "meaning": "Opcjonalna podprzestrzeń przestrzenna dla korektora Galerkina.",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Wywołanie lokalne poza ProblemIR"
       }
     ]
   }

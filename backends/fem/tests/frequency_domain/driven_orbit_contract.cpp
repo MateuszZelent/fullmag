@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -23,6 +24,11 @@ constexpr double kTwoPi = 6.283185307179586476925286766559;
 
 struct MacrospinField {
     bool fail = false;
+    std::size_t missing_component_phases = 0u;
+    std::size_t calls = 0u;
+    double transverse_field = 0.0;
+    std::size_t validation_phases = 0u;
+    double validation_transverse_field = 0.0;
 };
 
 bool evaluate_macrospin_field(
@@ -43,6 +49,7 @@ bool evaluate_macrospin_field(
         }
         return false;
     }
+    ++field->calls;
     for (std::size_t phase = 0u; phase < phase_count; ++phase) {
         if (!std::isfinite(phase_rad[phase])) {
             if (error_message != nullptr && error_capacity != 0u) {
@@ -52,7 +59,10 @@ bool evaluate_macrospin_field(
         }
         for (std::size_t spin = 0u; spin < spin_count; ++spin) {
             const std::size_t offset = 3u * (phase * spin_count + spin);
-            effective_field_aos[offset] = 0.0;
+            if (phase_count != field->missing_component_phases) {
+                effective_field_aos[offset] = field->transverse_field +
+                    (phase_count == field->validation_phases ? field->validation_transverse_field : 0.0);
+            }
             effective_field_aos[offset + 1u] = 0.0;
             // H_z = 60 kA/m + H_k m_z, with H_k = 40 kA/m.
             effective_field_aos[offset + 2u] =
@@ -358,6 +368,473 @@ bool fixed_frequency_macrospin_has_full_gilbert_residual()
     return passed;
 }
 
+bool zero_rf_ramp_checks_equilibrium_without_dividing_by_the_torque()
+{
+    using namespace fullmag::fem::fd;
+    constexpr double weight[] = {3.0e-26};
+    constexpr double alpha[] = {kAlpha};
+    constexpr double reference[] = {0.0, 0.0, 1.0};
+    const auto seed = equilibrium_seed(64u);
+    MacrospinField field{};
+    auto problem = make_problem(seed, reference, weight, alpha, &field);
+    const double omega = kStartW * kGamma0 * kHref;
+    DrivenOrbitResult orbit{};
+    char error[512]{};
+
+    // A transverse solve error on the independent grid is tiny compared to
+    // H_z. Dividing by the torque itself would report exactly one at rest.
+    field.validation_phases = problem.validation_samples;
+    field.validation_transverse_field = 2.0e-9;
+    const auto static_status = solve_driven_orbit_at_frequency(
+        problem, omega, 0.0, &orbit, error, sizeof(error));
+    bool ok = check(static_status == DrivenOrbitStatus::success, error);
+    ok &= check(orbit.certified && field.calls == 2u &&
+                std::abs(orbit.relative_gilbert_residual / 2.0e-14 - 1.0) < 1.0e-12,
+                "zero-drive equilibrium must retain the small nonzero torque certificate");
+
+    field.validation_transverse_field = 1.0;
+    const auto unbalanced = solve_driven_orbit_at_frequency(
+        problem, omega, 0.0, &orbit, error, sizeof(error));
+    ok &= check(unbalanced != DrivenOrbitStatus::success && !orbit.certified,
+                "a projected equilibrium with a resolvable dense torque must fail");
+
+    // A global action-weighted equilibrium criterion alone would accept
+    // this same bad field when it acts on only a tiny volume.
+    {
+        constexpr double weights[] = {3.e-26, 3.e-50};
+        constexpr double dampings[] = {kAlpha, kAlpha};
+        constexpr double poles[] = {0., 0., 1., 0., 0., 1.};
+        const auto pair_seed = equilibrium_seed(2u * 64u);
+        auto pair = make_problem(pair_seed, poles, weights, dampings, &field);
+        pair.spin_count = 2u;
+        pair.seed_phase_count = 64u;
+        pair.field.evaluate_batch = [](
+            void *ctx, std::size_t count, std::size_t n, const double *t, const double *m,
+            double *h, char *message, std::size_t capacity) noexcept {
+            if (n != 2u || !evaluate_macrospin_field(ctx, count, n, t, m, h, message, capacity)) {
+                return false;
+            }
+            for (std::size_t i = 0; i < count; ++i) h[6u * i] = 0.0;
+            return true;
+        };
+        const auto bad_pair = solve_driven_orbit_at_frequency(
+            pair, omega, 0.0, &orbit, error, sizeof(error));
+        ok &= check(bad_pair != DrivenOrbitStatus::success && !orbit.certified,
+                    "an unbalanced light site must not be used as an RF ramp anchor");
+    }
+
+    // A genuine static tilt needs a correction. For H_z = 60 kA/m +
+    // 40 kA/m m_z the final state must align with the self-consistent field.
+    field.validation_transverse_field = 0.0;
+    field.transverse_field = 300.0;
+    const auto tilted = solve_driven_orbit_at_frequency(
+        problem, omega, 0.0, &orbit, error, sizeof(error));
+    ok &= check(tilted == DrivenOrbitStatus::success, error);
+    if (!check(orbit.certified && orbit.sampled_m_aos.size() == 3u * problem.output_phase_count,
+               "static ramp must reach the tilted-field equilibrium")) return false;
+    for (std::size_t phase = 0u; phase < orbit.output_phase_count; ++phase) {
+        const double *m = orbit.sampled_m_aos.data() + 3u * phase;
+        ok &= check(m[0] > 0.0029 && m[0] < 0.0031 && std::abs(m[1]) < 1.0e-11 &&
+                    std::abs(300.0 * m[2] - (60000.0 + 40000.0 * m[2]) * m[0]) < 1.0e-6,
+                    "the zero-drive solution must be stationary and torque-free at every phase");
+    }
+    return ok;
+}
+
+bool weak_resolvable_rf_is_not_lost_to_an_absolute_newton_tolerance()
+{
+    using namespace fullmag::fem::fd;
+    constexpr std::size_t phase_count = 64u;
+    constexpr double spin_weight[1] = {3.0e-26};
+    constexpr double alpha[1] = {kAlpha};
+    constexpr double drive_a_per_m = 1.0e-7;
+    constexpr double normalized_frequency = kStartW;
+    const double reference[3] = {0.0, 0.0, 1.0};
+    std::vector<double> seed = equilibrium_seed(phase_count);
+    MacrospinField field{};
+    DrivenOrbitProblem problem = make_problem(seed, reference, spin_weight, alpha, &field);
+    problem.drive_cos_a_per_m_xyz = {drive_a_per_m, 0.0, 0.0};
+    problem.drive_sin_a_per_m_xyz = {0.0, drive_a_per_m, 0.0};
+
+    DrivenOrbitResult orbit{};
+    char error[512]{};
+    const DrivenOrbitStatus status = solve_driven_orbit_at_frequency(
+        problem, normalized_frequency * kGamma0 * kHref, 1.0,
+        &orbit, error, sizeof(error));
+    double transverse_rms_sq = 0.0;
+    if (orbit.sampled_m_aos.size() == phase_count * 3u) {
+        for (std::size_t phase = 0u; phase < phase_count; ++phase) {
+            const double x = orbit.sampled_m_aos[3u * phase];
+            const double y = orbit.sampled_m_aos[3u * phase + 1u];
+            transverse_rms_sq += x * x + y * y;
+        }
+        transverse_rms_sq /= static_cast<double>(phase_count);
+    }
+    const double transverse_rms = std::sqrt(transverse_rms_sq);
+    const double normalized_drive = drive_a_per_m / kHref;
+    const double expected_linear_response = normalized_drive /
+        std::hypot(1.0 - normalized_frequency, kAlpha * normalized_frequency);
+    bool passed = true;
+    passed &= check(status == DrivenOrbitStatus::success, error);
+    passed &= check(orbit.certified &&
+                    orbit.relative_gilbert_residual <= problem.llg_residual_rtol,
+        "weak but resolved RF response must pass the independently weighted Gilbert certificate");
+    passed &= check(expected_linear_response > 1.0e-12,
+        "the weak-drive oracle must remain above FP64 resolution");
+    passed &= check(std::abs(transverse_rms / expected_linear_response - 1.0) < 1.0e-3,
+        "Newton must correct the equilibrium seed to the weak-drive macrospin response");
+    return passed;
+}
+
+bool near_antipode_newton_stays_inside_the_chart(bool phase_local)
+{
+    using namespace fullmag::fem::fd;
+    constexpr std::size_t phases = 64u;
+    constexpr double spin_weight[1] = {3.0e-26};
+    constexpr double alpha[1] = {kAlpha};
+    const double reference[3] = {0.0, 0.0, 1.0};
+    constexpr double distance = 0.005;
+    const double hz = 60000.0 - 40000.0 * std::cos(distance);
+    const double drive = kAlpha * hz * std::sin(distance);
+    // For m rotating at gamma0*Hz, h_RF=alpha*Hz*(z cross m) cancels
+    // damping exactly. Offset the cone to require a Newton correction.
+    constexpr double seed_distance = distance + 3e-5;
+    std::vector<double> seed(3u * phases);
+    for (std::size_t j = 0u; j < phases; ++j) {
+        const double t = kTwoPi * static_cast<double>(j) / static_cast<double>(phases);
+        seed[3u * j] = std::sin(seed_distance) * std::cos(t);
+        seed[3u * j + 1u] = std::sin(seed_distance) * std::sin(t);
+        seed[3u * j + 2u] = -std::cos(seed_distance);
+    }
+    MacrospinField field{};
+    DrivenOrbitProblem problem = make_problem(seed, reference, spin_weight, alpha, &field);
+    problem.field_is_phase_local = phase_local;
+    problem.drive_cos_a_per_m_xyz = {0.0, drive, 0.0};
+    problem.drive_sin_a_per_m_xyz = {-drive, 0.0, 0.0};
+    DrivenOrbitResult orbit{};
+    char error[512]{};
+    const auto status = solve_driven_orbit_at_frequency(
+        problem, kGamma0 * hz, 1.0, &orbit, error, sizeof(error));
+    return check(status == DrivenOrbitStatus::success, error) &&
+        check(orbit.certified && field.calls > 2u && orbit.sampled_m_aos.size() == 3u * phases,
+              "an offset southern seed must converge through the dense corrector") &&
+        check(std::abs(orbit.sampled_m_aos[0] - std::sin(distance)) < 1e-9 &&
+              std::abs(orbit.sampled_m_aos[1]) < 1e-9 &&
+              std::abs(orbit.sampled_m_aos[2] + std::cos(distance)) < 1e-11,
+              "the southern cone must agree with the exact forced Gilbert solution");
+}
+
+bool longitudinal_rf_with_zero_torque_is_a_valid_stationary_response()
+{
+    using namespace fullmag::fem::fd;
+    constexpr std::size_t phase_count = 32u;
+    constexpr double spin_weight[1] = {3.0e-26};
+    constexpr double alpha[1] = {kAlpha};
+    const double reference[3] = {0.0, 0.0, 1.0 - 5.0e-11};
+    std::vector<double> seed = equilibrium_seed(phase_count);
+    MacrospinField field{};
+    DrivenOrbitProblem problem = make_problem(seed, reference, spin_weight, alpha, &field);
+    problem.drive_cos_a_per_m_xyz = {0.0, 0.0, 500.0};
+    problem.drive_sin_a_per_m_xyz = {0.0, 0.0, 0.0};
+
+    DrivenOrbitResult orbit{};
+    char error[512]{};
+    const DrivenOrbitStatus status = solve_driven_orbit_at_frequency(
+        problem, kStartW * kGamma0 * kHref, 1.0,
+        &orbit, error, sizeof(error));
+    bool passed = true;
+    passed &= check(status == DrivenOrbitStatus::success, error);
+    passed &= check(orbit.certified && orbit.relative_gilbert_residual == 0.0,
+        "a torque-free longitudinal RF field must not create a spurious relative residual");
+    passed &= check(field.calls == 2u,
+        "an unchanged seed needs one projected field and one independent dense field");
+    const std::size_t output_count = problem.output_phase_count;
+    passed &= check(orbit.output_phase_count == output_count &&
+                    orbit.sampled_m_aos.size() == output_count * 3u,
+        "the stationary longitudinal response must retain the requested output grid");
+    if (orbit.sampled_m_aos.size() == output_count * 3u) {
+        for (std::size_t phase = 0u; phase < output_count; ++phase) {
+            passed &= check(std::abs(orbit.sampled_m_aos[3u * phase]) <= 1.0e-14 &&
+                            std::abs(orbit.sampled_m_aos[3u * phase + 1u]) <= 1.0e-14 &&
+                            std::abs(orbit.sampled_m_aos[3u * phase + 2u] - 1.0) <= 1.0e-14,
+                "longitudinal RF must preserve the aligned stationary magnetization");
+        }
+    }
+    for (std::size_t missing : {problem.phase_samples, problem.validation_samples}) {
+        field.missing_component_phases = missing;
+        const auto bad = solve_driven_orbit_at_frequency(
+            problem, kStartW * kGamma0 * kHref, 1.0, &orbit, error, sizeof(error));
+        passed &= check(bad != DrivenOrbitStatus::success && !orbit.certified &&
+                        std::strstr(error, "non-finite") != nullptr,
+                        "an unwritten field component cannot certify a stationary trajectory");
+    }
+    return passed;
+}
+
+bool increasing_branch_keeps_one_frequency_metric()
+{
+    using namespace fullmag::fem::fd;
+    constexpr double weight[] = {3e-26};
+    constexpr double alpha[] = {kAlpha};
+    constexpr double reference[] = {0.0, 0.0, 1.0};
+    const auto seed = equilibrium_seed(32u);
+    MacrospinField field{};
+    auto problem = make_problem(seed, reference, weight, alpha, &field);
+    problem.drive_cos_a_per_m_xyz = {0.0, 0.0, 500.0};
+    problem.drive_sin_a_per_m_xyz = {};
+    // Exactly torque-free. The whole pseudo-arclength is a frequency
+    // increment on this branch, even above both starting frequencies.
+    constexpr double scale = 0x1p34;
+    constexpr double step = 0.125;
+    char error[512]{};
+    DrivenOrbitResult first, second, third, fourth;
+    auto fixed = [&](double w, DrivenOrbitResult &out) {
+        return check(solve_driven_orbit_at_frequency(
+            problem, w, 1.0, &out, error, sizeof(error)) == DrivenOrbitStatus::success, error);
+    };
+    if (!fixed((1.0 - step) * scale, first)) return false;
+    // The second fixed solve starts from the published output, which
+    // need not have the same number of phases as the initial seed.
+    problem.seed_m_aos = first.sampled_m_aos.data();
+    problem.seed_phase_count = first.output_phase_count;
+    if (!fixed(scale, second)) return false;
+    auto advance = [&](const DrivenOrbitResult &left, const DrivenOrbitResult &right,
+                       DrivenOrbitResult &out) {
+        return correct_driven_orbit_palc(problem, left, right, step, &out, error, sizeof(error));
+    };
+    if (!check(advance(first, second, third) == DrivenOrbitStatus::success, error) ||
+        !check(advance(second, third, fourth) == DrivenOrbitStatus::success, error)) return false;
+    bool ok = check(third.frequency_scale_rad_s == scale &&
+                    fourth.frequency_scale_rad_s == scale &&
+                    std::abs(third.angular_frequency_rad_s / scale - 1.125) < 1e-12 &&
+                    std::abs(fourth.angular_frequency_rad_s / scale - 1.25) < 1e-12,
+                    "increasing PALC must retain the starting frequency metric");
+    std::printf("driven_orbit_contract: increasing PALC omega4/omega_ref=%.16g\n",
+                fourth.angular_frequency_rad_s / scale);
+
+    // The torque-free orbit cannot move by less than a frequency ULP.
+    // Even a positive rounded increment can miss the requested step badly.
+    for (double ds : {0x1p-80, 1.25e-15, 0x1p-22}) {
+        DrivenOrbitResult candidate{};
+        const auto status = correct_driven_orbit_palc(
+            problem, first, second, ds, &candidate, error, sizeof(error));
+        const double progress = (candidate.angular_frequency_rad_s - scale) / scale;
+        std::printf("driven_orbit_contract: ds=%.9g projected=%.9g certified=%d\n",
+                    ds, progress, static_cast<int>(candidate.certified));
+        if (ds == 0x1p-22) {
+            ok &= check(status == DrivenOrbitStatus::success && candidate.certified && progress == ds,
+                        "an exactly representable small PALC step must remain valid");
+        } else {
+            ok &= check(status != DrivenOrbitStatus::success && !candidate.certified,
+                        "an unresolved PALC step cannot certify another driven point");
+        }
+    }
+
+    auto invalid = [&](const DrivenOrbitResult &bad) {
+        DrivenOrbitResult out;
+        const auto calls = field.calls;
+        return advance(bad, second, out) == DrivenOrbitStatus::invalid_input &&
+            !out.certified && field.calls == calls;
+    };
+    auto bad = first;
+    bad.frequency_scale_rad_s = std::numeric_limits<double>::quiet_NaN();
+    ok &= check(invalid(bad), "a non-finite anchor scale invalidates PALC");
+    bad = first;
+    bad.projected_residual = 2.0 * problem.newton_rtol;
+    ok &= check(invalid(bad), "an out-of-tolerance anchor cannot seed PALC");
+    bad = first;
+    bad.relative_gilbert_residual = -1.0;
+    ok &= check(invalid(bad), "a negative Gilbert certificate cannot seed PALC");
+    bad = first;
+    bad.tangent_frame_xyz[0] *= -1.0;
+    ok &= check(invalid(bad), "PALC coefficients must use the current tangent frame");
+    bad = first;
+    bad.sampled_m_aos[2] = 0.0;
+    ok &= check(invalid(bad), "a non-unit anchor sample invalidates PALC");
+    return ok;
+}
+
+bool retry_attempts_the_configured_minimum_step()
+{
+    using namespace fullmag::fem::fd;
+    constexpr double weight[] = {3e-26};
+    constexpr double alpha[] = {kAlpha};
+    constexpr double reference[] = {0.0, 0.0, 1.0};
+    constexpr double scale = 0x1p34;
+    const auto seed = equilibrium_seed(32u);
+    MacrospinField field{};
+    auto problem = make_problem(seed, reference, weight, alpha, &field);
+    problem.drive_cos_a_per_m_xyz = {0.0, 0.0, 500.0};
+    problem.drive_sin_a_per_m_xyz = {};
+    DrivenOrbitBranchCallbacks callbacks{};
+    callbacks.on_certified_point = [](
+        void *, const DrivenOrbitBranchPoint &point, const DrivenOrbitResult &,
+        char *, std::size_t) noexcept {
+        return point.point_index == 2u ? DrivenOrbitBranchDecision::complete_at_point
+                                      : DrivenOrbitBranchDecision::continue_branch;
+    };
+    DrivenOrbitBranchPolicy policy{};
+    policy.drive_ramp_steps = 1u;
+    policy.max_steps = 1u;
+    policy.first_frequency_rad_s = scale;
+    policy.second_frequency_rad_s = 0.875 * scale;
+    policy.initial_arc_step = 1.0;
+    policy.max_arc_step = 1.0;
+    // The full predictor has negative frequency. A half step would lie
+    // below the user minimum, but that minimum itself is an exact solution.
+    policy.min_arc_step = 0.75;
+    const auto recovered = continue_driven_orbit_branch(problem, policy, callbacks);
+    std::printf("driven_orbit_contract: minimum retry count=%zu points=%zu final_omega/omega_ref=%.16g\n",
+                recovered.retry_count, recovered.accepted_point_count,
+                recovered.last_angular_frequency_rad_s / scale);
+    bool ok = check(recovered.status == DrivenOrbitBranchStatus::completed &&
+                    recovered.retry_count == 1u && recovered.accepted_point_count == 3u &&
+                    recovered.accepted_palc_step_count == 1u &&
+                    recovered.last_accepted_arc_step == policy.min_arc_step &&
+                    recovered.last_angular_frequency_rad_s == 0.125 * scale,
+                    "an admissible minimum step must be tried when halving would skip it");
+    policy.min_arc_step = policy.initial_arc_step;
+    const auto at_minimum = continue_driven_orbit_branch(problem, policy, callbacks);
+    ok &= check(at_minimum.status == DrivenOrbitBranchStatus::incomplete &&
+                at_minimum.accepted_point_count == 2u && at_minimum.retry_count == 0u,
+                "a failed minimum step must stop without publishing or retrying it");
+    return ok;
+}
+
+bool phase_local_jacobian_matches_full_differences()
+{
+    using namespace fullmag::fem::fd;
+    // Two coupled spins, different damping, elliptic drive, and a
+    // longitudinal RF component excite harmonics beyond the fundamental.
+    constexpr std::size_t spins = 2u, phases = 64u;
+    constexpr double weights[] = {2e-26, 3e-26};
+    constexpr double alpha[] = {0.0, 0.055};
+    constexpr double reference[] = {0.0, 0.0, 1.0, 0.0, 0.0, 1.0};
+    auto seed = equilibrium_seed(spins * phases);
+    MacrospinField field{};
+    auto problem = make_problem(seed, reference, weights, alpha, &field);
+    problem.spin_count = spins;
+    problem.seed_phase_count = phases;
+    problem.harmonics = 5u;
+    problem.drive_cos_a_per_m_xyz = {850.0, 60.0, 220.0};
+    problem.drive_sin_a_per_m_xyz = {-20.0, 500.0, 0.0};
+    problem.field.evaluate_batch = [](
+        void *ctx, std::size_t count, std::size_t n, const double *t, const double *m,
+        double *h, char *error, std::size_t capacity) noexcept {
+        if (n != 2u || !evaluate_macrospin_field(ctx, count, n, t, m, h, error, capacity)) {
+            return false;
+        }
+        // Symmetric pair energy with unequal spin-action weights.
+        for (std::size_t i = 0; i < count; ++i) {
+            for (std::size_t axis = 0; axis < 3u; ++axis) {
+                const auto j = 6u * i + axis;
+                const double difference = m[j + 3u] - m[j];
+                h[j] += 3000.0 * difference;
+                h[j + 3u] -= 2000.0 * difference;
+            }
+            // The test callback is local in phase, but its derivative
+            // also depends explicitly on phase through a modulated axis field.
+            h[6u * i + 5u] += 200.0 * std::cos(t[i]) * m[6u * i + 5u] - 10000.0;
+        }
+        return true;
+    };
+    char error[512]{};
+    using Branch = std::array<DrivenOrbitResult, 3>;
+    auto trace = [&](bool local, Branch &out) {
+        field.calls = 0u;
+        problem.field_is_phase_local = local;
+        for (std::size_t i = 0; i < 2u; ++i) {
+            const double omega = (1.3 - 0.01 * i) * kGamma0 * kHref;
+            if (!check(solve_driven_orbit_at_frequency(
+                    problem, omega, 1.0, &out[i], error, sizeof(error)) ==
+                        DrivenOrbitStatus::success, error)) return false;
+        }
+        return check(correct_driven_orbit_palc(
+            problem, out[0], out[1], 0.003, &out[2], error, sizeof(error)) ==
+                DrivenOrbitStatus::success, error);
+    };
+    Branch direct, local;
+    if (!trace(false, direct)) return false;
+    const auto calls = field.calls;
+    if (!trace(true, local)) return false;
+    std::printf("driven_orbit_contract: K=5 field batches full=%zu phase-local=%zu\n",
+                calls, field.calls);
+    bool ok = check(field.calls > 0u && field.calls * 4u < calls,
+                    "phase-local columns must avoid separate FEM batches for every harmonic");
+    double higher_mode = 0.0;
+    double delta = 0.0;
+    for (std::size_t k = 0u; k < direct.size(); ++k) {
+        const auto &a = direct[k];
+        const auto &b = local[k];
+        if (!check(a.certified && b.certified &&
+                   a.q_coefficients_aos.size() == 44u && b.q_coefficients_aos.size() == 44u &&
+                   a.sampled_m_aos.size() == 6u * phases && b.sampled_m_aos.size() == 6u * phases,
+                   "both correctors must certify the complete two-spin trajectory")) return false;
+        delta = std::max(delta, std::abs(b.angular_frequency_rad_s / a.angular_frequency_rad_s - 1.0));
+        for (std::size_t j = 0; j < a.q_coefficients_aos.size(); ++j) {
+            const double v = a.q_coefficients_aos[j];
+            if (j >= 12u) higher_mode = std::max(higher_mode, std::abs(v));
+            delta = std::max(delta, std::abs(v - b.q_coefficients_aos[j]));
+        }
+        for (std::size_t j = 0; j < a.sampled_m_aos.size(); ++j) {
+            delta = std::max(delta, std::abs(a.sampled_m_aos[j] - b.sampled_m_aos[j]));
+        }
+    }
+    ok &= check(higher_mode > 1e-7 && delta < 1e-9,
+                "phase-local and full Jacobians must recover the same harmonics and PALC point");
+    return ok;
+}
+
+bool small_volume_cannot_hide_local_fourfold_error()
+{
+    using namespace fullmag::fem::fd;
+    constexpr std::size_t phases = 64u;
+    constexpr double weights[] = {3.e-26, 3.e-50};
+    constexpr double alpha[] = {kAlpha, kAlpha};
+    constexpr double reference[] = {0., 0., 1., 0., 0., 1.};
+    const double omega = kStartW * kGamma0 * kHref;
+    // The rotating-frame solution with no fourfold term exactly solves
+    // K=1 even when that term is added on just the second spin.
+    const auto start = rotating_macrospin_oracle(omega, 0.9881142186670756);
+    std::vector<double> seed(6u * phases);
+    for (std::size_t i = 0u; i < phases; ++i) {
+        const double t = kTwoPi * static_cast<double>(i) / static_cast<double>(phases);
+        for (std::size_t spin = 0u; spin < 2u; ++spin) {
+            const auto o = 6u * i + 3u * spin;
+            seed[o] = start.x * std::cos(t) - start.y * std::sin(t);
+            seed[o + 1u] = start.y * std::cos(t) + start.x * std::sin(t);
+            seed[o + 2u] = start.z;
+        }
+    }
+    MacrospinField field{};
+    auto problem = make_problem(seed, reference, weights, alpha, &field);
+    problem.spin_count = 2u;
+    problem.seed_phase_count = phases;
+    problem.field.evaluate_batch = [](
+        void *ctx, std::size_t count, std::size_t n, const double *t, const double *m,
+        double *h, char *error, std::size_t capacity) noexcept {
+        if (n != 2u || !evaluate_macrospin_field(ctx, count, n, t, m, h, error, capacity)) {
+            return false;
+        }
+        // Static potential -H_ref Re[(m_x + i m_y)^4].
+        for (std::size_t i = 0u; i < count; ++i) {
+            const auto o = 6u * i + 3u;
+            const double x = m[o], y = m[o + 1u];
+            h[o] += 4.0 * kHref * x * (x * x - 3.0 * y * y);
+            h[o + 1u] += 4.0 * kHref * y * (y * y - 3.0 * x * x);
+        }
+        return true;
+    };
+    DrivenOrbitResult orbit{};
+    char error[512]{};
+    const auto status = solve_driven_orbit_at_frequency(
+        problem, omega, 1.0, &orbit, error, sizeof(error));
+    return check(status == DrivenOrbitStatus::residual_rejected &&
+                     !orbit.certified && orbit.projected_residual < 1.e-10 &&
+                     orbit.relative_gilbert_residual > 0.06,
+                 "a tiny magnetic volume hid a local fourfold Gilbert defect");
+}
+
 bool nonpositive_damping_is_rejected()
 {
     using namespace fullmag::fem::fd;
@@ -382,6 +859,15 @@ int main()
 {
     bool passed = true;
     passed &= fixed_frequency_macrospin_has_full_gilbert_residual();
+    passed &= zero_rf_ramp_checks_equilibrium_without_dividing_by_the_torque();
+    passed &= weak_resolvable_rf_is_not_lost_to_an_absolute_newton_tolerance();
+    passed &= near_antipode_newton_stays_inside_the_chart(false);
+    passed &= near_antipode_newton_stays_inside_the_chart(true);
+    passed &= longitudinal_rf_with_zero_torque_is_a_valid_stationary_response();
+    passed &= increasing_branch_keeps_one_frequency_metric();
+    passed &= retry_attempts_the_configured_minimum_step();
+    passed &= phase_local_jacobian_matches_full_differences();
+    passed &= small_volume_cannot_hide_local_fourfold_error();
     passed &= nonpositive_damping_is_rejected();
     passed &= branch_crosses_both_exact_frequency_folds();
     if (!passed) return 1;

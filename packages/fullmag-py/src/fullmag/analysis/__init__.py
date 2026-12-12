@@ -30,6 +30,13 @@ from fullmag.analysis.magnetization_comparison import (
     load_fullmag_fem_magnetization,
     load_mumax_magnetization,
 )
+from fullmag.analysis.parametric_stability import (
+    FloquetStabilityCrossing,
+    FloquetStabilitySample,
+    floquet_stability_crossings,
+    lighthill_sideband_growth,
+    suhl_pair_threshold,
+)
 from fullmag.analysis.spatial_fft import (
     CoreLocalEnergyResult,
     DEFAULT_CORE_ENERGY_APERTURE_RADIUS_M,
@@ -73,6 +80,8 @@ __all__ = [
     "CoreTrackResult",
     "DEFAULT_CORE_ENERGY_APERTURE_RADIUS_M",
     "FEMMagnetizationState",
+    "FloquetStabilityCrossing",
+    "FloquetStabilitySample",
     "LinewidthFitResult",
     "MagnetizationComparison",
     "MagnetizationComparisonError",
@@ -92,6 +101,7 @@ __all__ = [
     "extract_vortex_core_state",
     "fft_from_trace",
     "fit_lorentzian_linewidth",
+    "floquet_stability_crossings",
     "linewidth_halfmax",
     "linewidth_lorentzian",
     "peak_frequency",
@@ -106,6 +116,8 @@ __all__ = [
     "load_mumax_magnetization",
     "restrict_fem_magnetization",
     "sample_fem_tet4_cartesian_centers",
+    "lighthill_sideband_growth",
+    "suhl_pair_threshold",
     "track_vortex_core",
     "track_vortex_core_subpixel",
     "write_stno_report",

@@ -1,5 +1,6 @@
 #include "fullmag_fem_waveguide_orbit.h"
 #include "fullmag_fem_floquet_hill.h"
+#include "orbit_phase_grid.hpp"
 
 #include <algorithm>
 #include <array>
@@ -67,6 +68,8 @@ int fullmag_fem_solve_waveguide_orbit_v1(
     if (request == nullptr || out_m_xyz == nullptr || certificate == nullptr ||
         request->abi_version != FULLMAG_FEM_WAVEGUIDE_ORBIT_ABI_V1 ||
         request->struct_size != sizeof(*request) ||
+        !fullmag::fem::valid_orbit_phase_grid(
+            request->harmonics, request->phase_samples, request->validation_samples) ||
         request->reference_m_xyz == nullptr || request->seed_m_xyz == nullptr ||
         request->node_count == 0 || request->node_count > size_limit / 3 ||
         request->triangle_count > size_limit / 3 ||
@@ -230,9 +233,10 @@ int fullmag_fem_solve_waveguide_floquet_hill_v1(
         request->abi_version != FULLMAG_FEM_FLOQUET_HILL_ABI_V1 ||
         request->struct_size != sizeof(*request) || request->reserved != 0u ||
         request->orbit_kind != FULLMAG_FEM_FLOQUET_HILL_ORBIT_CONSERVATIVE_2A ||
-        request->orbit_m_xyz == nullptr || request->phase_count < 4u ||
+        request->orbit_m_xyz == nullptr ||
         request->node_count == 0u || request->active_node_count == 0u ||
-        request->num_exponents == 0u ||
+        !fullmag::fem::valid_floquet_phase_grid(
+            request->phase_count, request->hill_harmonics, request->num_exponents) ||
         !std::isfinite(modulation_q_rad_per_m) ||
         carrier->node_count == 0u || carrier->node_count > size_limit / 3u ||
         carrier->triangle_count == 0u || carrier->triangle_count > size_limit / 3u ||

@@ -7,9 +7,18 @@
 
 namespace fullmag::fem::nonlinear {
 
+namespace detail {
+// Basis-invariant mismatch between two equal-dimensional complex subspaces.
+// This internal helper is also exercised by the native Floquet contract test.
+double floquet_hill_subspace_mismatch(
+    const std::vector<std::vector<std::complex<double>>> &left_basis,
+    const std::vector<std::vector<std::complex<double>>> &right_basis);
+} // namespace detail
+
 enum class FloquetHillOrbitKind {
     conservative_2a,
     driven_2b,
+    auto_oscillator_2c,
 };
 
 enum class FloquetHillStatus {
@@ -37,6 +46,18 @@ struct FloquetHillFieldCallback {
         const double *phase_rad,
         const double *magnetization_aos,
         double *effective_field_aos,
+        char *error_message,
+        std::size_t error_capacity) noexcept = nullptr;
+    // DC 2C only. Return H_eff [A/m] and the separately Gilbert-converted
+    // tangent torque [1/s] for the accepted current. No external phase input.
+    bool (*evaluate_dc_batch)(
+        void *user_context,
+        double current_density_a_per_m2,
+        std::size_t phase_count,
+        std::size_t spin_count,
+        const double *magnetization_aos,
+        double *effective_field_aos,
+        double *torque_s_inv_aos,
         char *error_message,
         std::size_t error_capacity) noexcept = nullptr;
 };
@@ -77,7 +98,7 @@ struct FloquetHillProblem {
     std::size_t num_exponents = 0;
 
     // A uniform grid on [0, 2*pi), with no repeated endpoint. The orbit is
-    // the complete saved 2A/2B period, not Fourier coefficients or a seed.
+    // the complete saved 2A/2B/2C period, not Fourier coefficients or a seed.
     const double *phase_rad = nullptr;
     const double *orbit_m_aos = nullptr; // [phase][spin][xyz], dimensionless
     const double *alpha_by_spin = nullptr;
@@ -85,8 +106,9 @@ struct FloquetHillProblem {
     double gamma0_m_per_a_s = 0.0;
     double angular_frequency_rad_s = 0.0;
     FloquetHillOrbitKind orbit_kind = FloquetHillOrbitKind::conservative_2a;
+    double current_density_a_per_m2 = 0.0;
 
-    // Laboratory-frame RF quadratures, in A/m. Both are exactly zero for 2A.
+    // Laboratory-frame RF quadratures, in A/m. Exactly zero for 2A and 2C.
     std::array<double, 3> drive_cos_a_per_m_xyz{};
     std::array<double, 3> drive_sin_a_per_m_xyz{};
 
@@ -141,6 +163,8 @@ struct FloquetHillResult {
     std::size_t field_sample_count = 0;
 
     double maximum_unit_norm_error = 0.0;
+    // Maximum of the unweighted grid and the pointwise full LLG(S) defects
+    // of the saved orbit, before any perturbations are evaluated.
     double relative_gilbert_residual = 0.0;
     double maximum_hill_relative_residual = 0.0;
     double spectrum_refinement_relative_error = 0.0;

@@ -275,6 +275,8 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
     let dispersive_nep = matches!(problem.study, StudyIR::DispersiveNep { .. });
     let driven_frc = matches!(&problem.study, StudyIR::NonlinearDispersion { orbit, .. }
         if orbit.regime == fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc);
+    let auto_oscillator = matches!(&problem.study, StudyIR::NonlinearDispersion { orbit, .. }
+        if orbit.regime == fullmag_ir::NonlinearOrbitRegimeIR::AutoOscillator);
     let resolved_backend = match problem.backend_policy.requested_backend {
         BackendTarget::Auto if nonlinear_orbit || floquet_stability || dispersive_nep => BackendTarget::Fem,
         BackendTarget::Fdm => BackendTarget::Fdm,
@@ -326,7 +328,7 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         if problem.backend_policy.execution_precision == fullmag_ir::ExecutionPrecision::Single {
             errors.push("nonlinear_dispersion requires FP64".into());
         }
-        if !driven_frc && problem.materials.iter().any(|m| {
+        if !driven_frc && !auto_oscillator && problem.materials.iter().any(|m| {
             m.damping != 0.0 || m.alpha_field.as_ref().is_some_and(|field| field.iter().any(|&a| a != 0.0))
         }) {
             errors.push("nonlinear_dispersion conservative_nnm requires zero Gilbert damping".into());
@@ -400,6 +402,21 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             ],
         });
     }
+    let auto_oscillator_contract = if auto_oscillator {
+        let fullmag_ir::StudyIR::NonlinearDispersion { orbit, .. } = &problem.study else {
+            unreachable!("auto_oscillator was derived from a nonlinear orbit study");
+        };
+        let auto = orbit.auto_oscillator.as_deref().ok_or_else(|| PlanError {
+            reasons: vec!["auto_oscillator regime requires auto_oscillator parameters".into()],
+        })?;
+        let kind = spin_torque::validate_auto_oscillator_torque_source(
+            problem,
+            auto.current_density_a_per_m2,
+        )?;
+        Some((auto.current_density_a_per_m2, kind))
+    } else {
+        None
+    };
     mtj::validate_mtj_problem_legality(
         problem,
         resolved_backend,
@@ -431,11 +448,15 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
                 });
             }
             if let StudyIR::Eigenmodes {
-                include_mechanics, ..
+                include_mechanics,
+                ref spin_wave_bc,
+                ..
             } = problem.study
             {
                 if include_mechanics {
                     fdm::plan_fdm_eigen(problem, resolved_backend)
+                } else if spin_wave_bc.kind() == fullmag_ir::SpinWaveBoundaryKindIR::Floquet {
+                    fdm::plan_fdm_bloch_slab_eigen(problem, resolved_backend)
                 } else {
                     return Err(PlanError {
                         reasons: vec![
@@ -514,9 +535,14 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             .unwrap_or_else(|| std::slice::from_ref(&fem.material.damping));
         let reason = if fem.fe_order != 1 || fem.precision != fullmag_ir::ExecutionPrecision::Double {
             Some("nonlinear_dispersion requires an FP64 FEM P1 carrier")
+        } else if auto_oscillator && !fem.mesh.periodic_node_pairs.is_empty() {
+            Some("nonlinear_dispersion auto_oscillator does not support periodic node constraints")
         } else if !driven_frc && !fem.mesh.periodic_node_pairs.is_empty() {
             Some("nonlinear_dispersion conservative hbm_s2 does not support periodic node constraints")
-        } else if !driven_frc && (fem.material.damping != 0.0 || resolved_damping.iter().any(|&a| a != 0.0)) {
+        } else if !driven_frc
+            && !auto_oscillator
+            && (fem.material.damping != 0.0 || resolved_damping.iter().any(|&a| a != 0.0))
+        {
             Some("nonlinear_dispersion conservative_nnm resolved nonzero Gilbert damping")
         } else if driven_frc && (resolved_damping.iter().any(|&a| !a.is_finite() || a < 0.0)
             || !resolved_damping.iter().any(|&a| a > 0.0)) {
@@ -527,8 +553,10 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             !fem.mask_field_term_bases.is_empty() || !fem.charge_transport_plans.is_empty() ||
             !fem.spin_transport_plans.is_empty() || problem.energy_terms.iter().any(|term| {
                 matches!(term, fullmag_ir::EnergyTermIR::OerstedCylinder { .. } | fullmag_ir::EnergyTermIR::OerstedField { .. })
-            }) || !problem.spin_torque_modules.is_empty() ||
-            problem.current_density.is_some_and(|j| j.iter().any(|&v| v != 0.0)) {
+            }) || (!auto_oscillator && (
+                !problem.spin_torque_modules.is_empty()
+                    || problem.current_density.is_some_and(|j| j.iter().any(|&v| v != 0.0))
+            )) {
             Some("nonlinear_dispersion requires static magnetic fields without current or torque drives")
         } else {
             None
@@ -543,10 +571,425 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         execution_plan.provenance.notes.push(format!(
             "Nonlinear LLG orbit: requested_device={}, resolved_device=cpu, projection=hbm_s2, regime={}, periodic_axis_mask={periodic_axes:#x}",
             util::runtime_device_request(problem).unwrap_or("auto"),
-            if driven_frc { "driven_frc" } else { "conservative_nnm" }
+            if driven_frc {
+                "driven_frc"
+            } else if auto_oscillator {
+                "auto_oscillator"
+            } else {
+                "conservative_nnm"
+            }
         ));
+        if let Some((expected_j, torque_kind)) = auto_oscillator_contract {
+            {
+                let fullmag_ir::BackendPlanIR::Fem(fem) = &mut execution_plan.backend_plan else {
+                    unreachable!("auto_oscillator planning requires a FEM carrier");
+                };
+                validate_resolved_auto_oscillator_plan(fem, expected_j, torque_kind)
+                    .map_err(|reason| PlanError { reasons: vec![reason] })?;
+                fem.use_consistent_mass = Some(false);
+            }
+            execution_plan.provenance.notes.push(format!(
+                "Auto-oscillator source: signed_J_A_per_m2={expected_j:.17e}, torque_kind={torque_kind:?}, exchange_mass=lumped"
+            ));
+        }
     }
     finalize_execution_plan(problem, parsed_compute_resources.as_ref(), execution_plan)
+}
+
+/// Plan Q=0 Floquet analysis on the exact FEM carrier that produced an
+/// accepted autonomous spin-torque orbit. Reusing the carrier preserves its
+/// signed CPP/SOT source, target masks, and required lumped exchange mass.
+pub fn plan_floquet_stability_from_auto_oscillator_source(
+    problem: &ProblemIR,
+    source_problem: &ProblemIR,
+    source_stage_id: &str,
+    source_plan: &ExecutionPlanIR,
+    backend_override: Option<BackendTarget>,
+) -> Result<ExecutionPlanIR, PlanError> {
+    let reject = |reason: &str| PlanError {
+        reasons: vec![format!("floquet_stability {reason}; fallback=none")],
+    };
+    let fullmag_ir::StudyIR::FloquetStability { stability, .. } = &problem.study else {
+        return Err(reject("requires a FloquetStability analysis stage"));
+    };
+    let fullmag_ir::StudyIR::NonlinearDispersion { orbit, .. } = &source_problem.study else {
+        return Err(reject(
+            "source must be an earlier nonlinear_dispersion stage",
+        ));
+    };
+    if source_stage_id.trim().is_empty() || stability.orbit_stage_id != source_stage_id {
+        return Err(reject(
+            "source stage identity does not match orbit_stage_id",
+        ));
+    }
+    if orbit.method != fullmag_ir::NonlinearOrbitMethodIR::HbmS2
+        || orbit.regime != fullmag_ir::NonlinearOrbitRegimeIR::AutoOscillator
+        || stability
+            .orbit_method
+            .unwrap_or(fullmag_ir::NonlinearOrbitMethodIR::HbmS2)
+            != fullmag_ir::NonlinearOrbitMethodIR::HbmS2
+    {
+        return Err(reject("requires an earlier auto_oscillator hbm_s2 source"));
+    }
+    if stability.modulation_q_grid.as_slice() != [[0.0; 3]] {
+        return Err(reject(
+            "auto_oscillator source requires exactly one Q=0 sector",
+        ));
+    }
+    stability
+        .validate()
+        .map_err(|errors| PlanError { reasons: errors })?;
+    orbit
+        .validate()
+        .map_err(|errors| PlanError { reasons: errors })?;
+    if stability.hill_harmonics < orbit.harmonics {
+        return Err(reject(
+            "Hill truncation must cover the source orbit harmonics",
+        ));
+    }
+    if !(2 * stability.hill_harmonics + 1..=128).contains(&orbit.output_phase_count) {
+        return Err(reject(
+            "source output_phase_count must be between 2*hill_harmonics+1 and 128",
+        ));
+    }
+    let auto_oscillator = orbit
+        .auto_oscillator
+        .as_deref()
+        .ok_or_else(|| reject("source is missing validated auto_oscillator parameters"))?;
+    let point_count = auto_oscillator
+        .continuation
+        .as_ref()
+        .map_or(Some(1), |policy| u64::from(policy.max_steps).checked_add(2))
+        .ok_or_else(|| reject("requested source point count overflows"))?;
+    stability
+        .arc_step_selector
+        .validate_for_point_count(point_count)
+        .map_err(|reason| reject(&reason))?;
+
+    let requested_backend = backend_override.unwrap_or(problem.backend_policy.requested_backend);
+    if !matches!(requested_backend, BackendTarget::Auto | BackendTarget::Fem)
+        || problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double
+        || util::runtime_requests_cuda(problem)
+    {
+        return Err(reject("requires native FEM CPU FP64"));
+    }
+    if source_plan.common.resolved_backend != BackendTarget::Fem {
+        return Err(reject(
+            "accepted auto_oscillator source plan is not a FEM plan",
+        ));
+    }
+    let fullmag_ir::BackendPlanIR::Fem(source_fem) = &source_plan.backend_plan else {
+        return Err(reject(
+            "accepted auto_oscillator source plan is not a FEM carrier",
+        ));
+    };
+    if source_fem.fe_order != 1
+        || source_fem.precision != fullmag_ir::ExecutionPrecision::Double
+        || !source_fem.mesh.periodic_node_pairs.is_empty()
+        || source_fem.use_consistent_mass != Some(false)
+    {
+        return Err(reject(
+            "accepted auto_oscillator source must use finite P1 FP64 FEM with lumped exchange mass",
+        ));
+    }
+
+    let mut analysis_problem = problem.clone();
+    analysis_problem.backend_policy.requested_backend = requested_backend;
+    let mut analysis_plan = plan(&analysis_problem)?;
+    let fullmag_ir::BackendPlanIR::Fem(analysis_fem) = &mut analysis_plan.backend_plan else {
+        return Err(reject("analysis did not resolve to a FEM carrier"));
+    };
+    // The source solver deliberately opts into lumped mass for exchange; make
+    // the comparison use that same discretization policy. Preserve the
+    // Floquet time-stage context in the returned plan, while comparing all
+    // physical fields after normalizing only that stage metadata.
+    analysis_fem.use_consistent_mass = source_fem.use_consistent_mass;
+    if analysis_fem.current_modules != source_fem.current_modules
+        || analysis_fem.field_drives != source_fem.field_drives
+        || analysis_fem.solved_antenna_drive_bases != source_fem.solved_antenna_drive_bases
+        || analysis_fem.mask_field_term_bases != source_fem.mask_field_term_bases
+        || analysis_fem.current_density != source_fem.current_density
+        || analysis_fem.spin_torque_contract != source_fem.spin_torque_contract
+        || analysis_fem.charge_transport_plans != source_fem.charge_transport_plans
+        || analysis_fem.spin_transport_plans != source_fem.spin_transport_plans
+    {
+        return Err(reject(
+            "source or drive activation differs from the accepted auto_oscillator plan",
+        ));
+    }
+    let analysis_time_stage =
+        std::mem::replace(&mut analysis_fem.time_stage, source_fem.time_stage.clone());
+    let physical_plan_matches = *analysis_fem == *source_fem;
+    analysis_fem.time_stage = analysis_time_stage;
+    if !physical_plan_matches {
+        return Err(reject(
+            "Floquet physical snapshot differs from its accepted auto_oscillator FEM source",
+        ));
+    }
+    analysis_plan.provenance.notes.push(format!(
+        "Floquet stability: source_stage={source_stage_id}, source_method=hbm_s2, source_regime=auto_oscillator, carrier_plan=reused_exactly, current=selected_accepted_orbit_point, goldstone=autonomous_source"
+    ));
+    Ok(analysis_plan)
+}
+
+fn nonlinear_auto_oscillator_magnetic_masks(
+    fem: &fullmag_ir::FemPlanIR,
+) -> Result<(Vec<bool>, Vec<bool>), String> {
+    let node_count = fem.mesh.nodes.len();
+    let element_count = fem.mesh.cell_count();
+    let markers = if fem.mesh.element_markers.is_empty() {
+        vec![1; element_count]
+    } else if fem.mesh.element_markers.len() == element_count {
+        fem.mesh.element_markers.clone()
+    } else {
+        return Err("auto_oscillator FEM element markers must match the resolved element count".into());
+    };
+
+    let mut magnetic_elements = vec![false; element_count];
+    let mut has_magnetic_part = false;
+    for part in &fem.mesh_parts {
+        if part.role != fullmag_ir::FemMeshPartRole::MagneticObject {
+            continue;
+        }
+        has_magnetic_part = true;
+        match &part.element_selector {
+            fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
+                let start = usize::try_from(*start)
+                    .map_err(|_| format!("auto_oscillator mesh part '{}' element start overflows usize", part.id))?;
+                let count = usize::try_from(*count)
+                    .map_err(|_| format!("auto_oscillator mesh part '{}' element count overflows usize", part.id))?;
+                let end = start.checked_add(count)
+                    .ok_or_else(|| format!("auto_oscillator mesh part '{}' element range overflows", part.id))?;
+                if end > element_count {
+                    return Err(format!(
+                        "auto_oscillator magnetic mesh part '{}' range [{start}, {end}) exceeds {element_count} elements",
+                        part.id
+                    ));
+                }
+                magnetic_elements[start..end].fill(true);
+            }
+            fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers: selected } => {
+                for (index, marker) in markers.iter().enumerate() {
+                    if selected.contains(marker) {
+                        magnetic_elements[index] = true;
+                    }
+                }
+            }
+            other => {
+                return Err(format!(
+                    "auto_oscillator magnetic mesh part '{}' has non-element selector {other:?}",
+                    part.id
+                ));
+            }
+        }
+    }
+    if !has_magnetic_part {
+        // Homogeneous legacy meshes may not carry explicit part roles. Their
+        // normalized marker convention is 0=air and nonzero=magnetic.
+        for (is_magnetic, marker) in magnetic_elements.iter_mut().zip(&markers) {
+            *is_magnetic = *marker != 0;
+        }
+    } else {
+        // Marker zero is always air, even if a stale selector accidentally
+        // includes it. Absent markers were normalized above to marker 1.
+        for (is_magnetic, marker) in magnetic_elements.iter_mut().zip(&markers) {
+            *is_magnetic &= *marker != 0;
+        }
+    }
+
+    let mut magnetic_nodes = vec![false; node_count];
+    for (element, selected) in magnetic_elements.iter().copied().enumerate() {
+        if !selected {
+            continue;
+        }
+        let nodes = fem.mesh.cells.item_nodes(element).ok_or_else(|| {
+            format!("auto_oscillator magnetic element {element} has no connectivity")
+        })?;
+        for node in nodes {
+            let slot = magnetic_nodes.get_mut(*node as usize).ok_or_else(|| {
+                format!("auto_oscillator magnetic element {element} references node {node} outside the mesh")
+            })?;
+            *slot = true;
+        }
+    }
+    if !magnetic_elements.iter().any(|selected| *selected)
+        || !magnetic_nodes.iter().any(|selected| *selected)
+    {
+        return Err("auto_oscillator FEM mesh has no resolved magnetic elements or nodes".into());
+    }
+    Ok((magnetic_nodes, magnetic_elements))
+}
+
+fn validate_resolved_auto_oscillator_plan(
+    fem: &fullmag_ir::FemPlanIR,
+    expected_j: f64,
+    torque_kind: spin_torque::AutoOscillatorTorqueKind,
+) -> Result<(), String> {
+    if fem.mechanics.is_some() || fem.magnetoelastic.is_some() {
+        return Err(
+            "auto_oscillator does not support mechanics or magnetoelastic coupling".into(),
+        );
+    }
+    if !fem.field_drives.is_empty()
+        || !fem.solved_antenna_drive_bases.is_empty()
+        || !fem.mask_field_term_bases.is_empty()
+        || !fem.antenna_zeeman_masks.is_empty()
+        || !fem.current_modules.is_empty()
+        || !fem.charge_transport_plans.is_empty()
+        || !fem.spin_transport_plans.is_empty()
+        || fem.thermal_seed_config.is_some()
+        || fem.temperature.is_some_and(|temperature| temperature != 0.0)
+        || fem.has_oersted_cylinder
+        || fem.oersted_current.is_some()
+        || fem.oersted_radius.is_some()
+        || fem.oersted_center.is_some()
+        || fem.oersted_axis.is_some()
+        || fem.oersted_field_xyz.is_some()
+        || fem.oersted_realization.is_some()
+    {
+        return Err("auto_oscillator resolved FEM plan contains a forbidden drive, thermal, Oersted or transport source".into());
+    }
+
+    let (magnetic_nodes, magnetic_elements) = nonlinear_auto_oscillator_magnetic_masks(fem)?;
+    let node_count = fem.mesh.nodes.len();
+    let nodal_alpha = fem.material.alpha_field.as_deref();
+    if nodal_alpha.is_some_and(|field| field.len() != node_count) {
+        return Err("auto_oscillator FEM nodal alpha field must match the mesh node count".into());
+    }
+    if magnetic_nodes.iter().enumerate().any(|(node, active)| {
+        let alpha = nodal_alpha.map_or(fem.material.damping, |field| field[node]);
+        *active && (!alpha.is_finite() || alpha <= 0.0)
+    }) {
+        return Err("auto_oscillator requires finite positive Gilbert alpha on every active magnetic node".into());
+    }
+
+    let contract = fem
+        .spin_torque_contract
+        .as_ref()
+        .ok_or_else(|| "auto_oscillator resolved FEM plan is missing its spin_torque_contract".to_string())?;
+    if contract.target.is_none() {
+        return Err("auto_oscillator torque contract requires an explicit magnetic target".into());
+    }
+    let target_nodes = contract
+        .active_node_mask
+        .as_deref()
+        .ok_or_else(|| "auto_oscillator torque contract is missing active_node_mask".to_string())?;
+    if target_nodes.len() != node_count || !target_nodes.iter().any(|selected| *selected) {
+        return Err("auto_oscillator active_node_mask must be nonempty and match the full mesh node count".into());
+    }
+    if target_nodes
+        .iter()
+        .zip(&magnetic_nodes)
+        .any(|(target, magnetic)| *target && !*magnetic)
+    {
+        return Err("auto_oscillator active_node_mask selects an air or nonmagnetic node".into());
+    }
+
+    match torque_kind {
+        spin_torque::AutoOscillatorTorqueKind::Slonczewski => {
+            if contract.formula_version != "slonczewski.fullmag.v2"
+                || contract.realization_version.as_deref()
+                    != Some("slonczewski_thin_layer_homogenized.v1")
+                || contract.sot_current_density.is_some()
+                || contract.sot_drive.is_some()
+                || contract.sot_envelope.is_some()
+            {
+                return Err("auto_oscillator resolved CPP contract is not canonical thin-layer Slonczewski v2".into());
+            }
+            let target_elements = contract
+                .active_element_mask
+                .as_deref()
+                .ok_or_else(|| "auto_oscillator CPP contract is missing active_element_mask".to_string())?;
+            if target_elements.len() != magnetic_elements.len()
+                || !target_elements.iter().any(|selected| *selected)
+            {
+                return Err("auto_oscillator CPP active_element_mask must be nonempty and match the full mesh element count".into());
+            }
+            for (element, selected) in target_elements.iter().copied().enumerate() {
+                if selected && !magnetic_elements[element] {
+                    return Err(format!(
+                        "auto_oscillator CPP active_element_mask selects nonmagnetic element {element}"
+                    ));
+                }
+            }
+            let mut expected_nodes = vec![false; node_count];
+            for (element, selected) in target_elements.iter().copied().enumerate() {
+                if !selected {
+                    continue;
+                }
+                let nodes = fem.mesh.cells.item_nodes(element).ok_or_else(|| {
+                    format!("auto_oscillator CPP target element {element} has no connectivity")
+                })?;
+                for node in nodes {
+                    let slot = expected_nodes.get_mut(*node as usize).ok_or_else(|| {
+                        format!("auto_oscillator CPP target element {element} references node {node} outside the mesh")
+                    })?;
+                    *slot = true;
+                }
+            }
+            if target_nodes != expected_nodes {
+                return Err("auto_oscillator CPP active node and element masks do not describe the same magnetic target".into());
+            }
+
+            let current = fem
+                .current_density
+                .ok_or_else(|| "auto_oscillator CPP FEM plan is missing its signed current vector".to_string())?;
+            if current.iter().any(|value| !value.is_finite()) {
+                return Err("auto_oscillator CPP FEM current vector must be finite".into());
+            }
+            let raw_normal = contract
+                .stack_normal
+                .ok_or_else(|| "auto_oscillator CPP FEM contract is missing stack_normal".to_string())?;
+            let scale = raw_normal.iter().map(|value| value.abs()).fold(0.0, f64::max);
+            if !scale.is_finite() || scale == 0.0 {
+                return Err("auto_oscillator CPP FEM stack_normal must be finite and nonzero".into());
+            }
+            let scaled = [raw_normal[0] / scale, raw_normal[1] / scale, raw_normal[2] / scale];
+            let norm = (scaled[0] * scaled[0] + scaled[1] * scaled[1] + scaled[2] * scaled[2]).sqrt();
+            if !norm.is_finite() || norm == 0.0 {
+                return Err("auto_oscillator CPP FEM stack_normal must be finite and nonzero".into());
+            }
+            let normal = [scaled[0] / norm, scaled[1] / norm, scaled[2] / norm];
+            let j0 = current[0] * normal[0] + current[1] * normal[1] + current[2] * normal[2];
+            if !spin_torque::current_matches_fp64(j0, expected_j)
+                || current
+                    .iter()
+                    .zip(normal.map(|component| component * j0))
+                    .any(|(actual, expected)| {
+                        !spin_torque::current_matches_fp64(*actual, expected)
+                    })
+            {
+                return Err("auto_oscillator CPP FEM current must equal signed J0 times normalized stack_normal".into());
+            }
+        }
+        spin_torque::AutoOscillatorTorqueKind::PrescribedSot => {
+            if contract.formula_version != "prescribed_sot.fullmag.v1"
+                || contract.sot_envelope.is_some()
+                || contract.active_element_mask.is_some()
+                || fem.current_density.is_some()
+            {
+                return Err("auto_oscillator resolved SOT contract must be signed-scalar v1 without envelope or CPP current".into());
+            }
+            let contract_current = contract
+                .sot_current_density
+                .ok_or_else(|| "auto_oscillator SOT contract is missing sot_current_density".to_string())?;
+            let drive_current = match contract.sot_drive.as_ref() {
+                Some(fullmag_ir::PrescribedSotV1DriveIR::SignedScalar {
+                    current_density_apm2,
+                    envelope: None,
+                    ..
+                }) => *current_density_apm2,
+                _ => return Err("auto_oscillator SOT contract must retain SignedScalar with no envelope".into()),
+            };
+            if !spin_torque::current_matches_fp64(contract_current, expected_j)
+                || !spin_torque::current_matches_fp64(drive_current, expected_j)
+                || !spin_torque::current_matches_fp64(contract_current, drive_current)
+            {
+                return Err("auto_oscillator SOT plan scalars must both match the authored signed current".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn finalize_execution_plan(

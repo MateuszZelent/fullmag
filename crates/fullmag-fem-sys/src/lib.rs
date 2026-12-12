@@ -4231,6 +4231,14 @@ extern "C" {
         certificate: *mut fullmag_fem_conservative_orbit_certificate_v1,
     ) -> i32;
 
+    pub fn fullmag_fem_backend_trace_autonomous_orbit_v1(
+        handle: *mut fullmag_fem_backend,
+        request: *const fullmag_fem_autonomous_orbit_request_v1,
+        on_accepted_point: fullmag_fem_autonomous_orbit_accepted_point_fn_v1,
+        callback_user_data: *mut c_void,
+        summary: *mut fullmag_fem_autonomous_orbit_summary_v1,
+    ) -> i32;
+
     pub fn fullmag_fem_backend_trace_driven_orbit_v1(
         handle: *mut fullmag_fem_backend,
         request: *const fullmag_fem_driven_orbit_request_v1,
@@ -9350,6 +9358,143 @@ pub struct fullmag_fem_conservative_orbit_certificate_v1 {
     pub unfolding_parameter: f64,
 }
 
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_ABI_V1: u32 = 1;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_POINT_ABI_V1: u32 = 1;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_SUMMARY_ABI_V1: u32 = 1;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_CALLBACK_CONTINUE: i32 = 0;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_CALLBACK_ERROR: i32 = 1;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_POINT_SINGLE_FIXED_CURRENT: u32 = 1;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_POINT_FIRST_CURRENT_ANCHOR: u32 = 2;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_POINT_SECOND_CURRENT_ANCHOR: u32 = 3;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_POINT_PALC_CORRECTOR: u32 = 4;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_BRANCH_COMPLETED: u32 = 0;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_BRANCH_CANCELLED: u32 = 1;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_BRANCH_CALLBACK_FAILED: u32 = 2;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_BRANCH_INCOMPLETE: u32 = 3;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_BRANCH_INVALID_INPUT: u32 = 4;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_SOLVER_SUCCESS: u32 = 0;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_SOLVER_INVALID_INPUT: u32 = 1;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_SOLVER_CANCELLED: u32 = 2;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_SOLVER_CALLBACK_FAILED: u32 = 3;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_SOLVER_NONLINEAR_FAILED: u32 = 4;
+pub const FULLMAG_FEM_AUTONOMOUS_ORBIT_SOLVER_RESIDUAL_REJECTED: u32 = 5;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct fullmag_fem_autonomous_orbit_request_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub precision: u32,
+    pub harmonics: u32,
+    pub seed_phase_count: u32,
+    pub phase_samples: u32,
+    pub validation_samples: u32,
+    pub output_phase_count: u32,
+    pub max_iterations: u32,
+    pub max_branch_steps: u32,
+    pub node_count: u64,
+    pub reference_m_xyz: *const f64,
+    pub reference_len: u64,
+    pub first_seed_m_xyz: *const f64,
+    pub first_seed_len: u64,
+    pub second_seed_m_xyz: *const f64,
+    pub second_seed_len: u64,
+    pub first_current_density_a_per_m2: f64,
+    pub first_frequency_seed_rad_s: f64,
+    pub second_current_density_a_per_m2: f64,
+    pub second_frequency_seed_rad_s: f64,
+    pub newton_rtol: f64,
+    pub llgs_residual_rtol: f64,
+    pub power_balance_rtol: f64,
+    pub initial_arc_step: f64,
+    pub min_arc_step: f64,
+    pub max_arc_step: f64,
+    pub physics_fingerprint_sha256: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct fullmag_fem_autonomous_orbit_point_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub point_kind: u32,
+    pub current_direction: i32,
+    pub fundamental_period_verified: u32,
+    pub harmonics: u32,
+    pub phase_samples: u32,
+    pub validation_samples: u32,
+    pub output_phase_count: u32,
+    pub reserved0: u32,
+    pub point_index: u64,
+    pub accepted_palc_step: u64,
+    pub node_count: u64,
+    pub active_spin_count: u64,
+    pub attempt_count: u64,
+    pub retry_count: u64,
+    pub accepted_arc_step: f64,
+    pub cumulative_arclength: f64,
+    pub angular_frequency_rad_s: f64,
+    pub current_density_a_per_m2: f64,
+    pub frequency_scale_rad_s: f64,
+    pub current_scale_a_per_m2: f64,
+    pub relative_llgs_residual: f64,
+    pub maximum_relative_tangency_tau: f64,
+    pub projected_residual: f64,
+    pub gilbert_work_power_w: f64,
+    pub current_work_power_w: f64,
+    pub relative_power_imbalance: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct fullmag_fem_autonomous_orbit_summary_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub branch_status: u32,
+    pub last_solver_status: u32,
+    pub accepted_point_count: u64,
+    pub accepted_palc_step_count: u64,
+    pub retry_count: u64,
+    pub has_certified_point: u32,
+    pub reserved: u32,
+    pub last_angular_frequency_rad_s: f64,
+    pub last_current_density_a_per_m2: f64,
+    pub last_accepted_arc_step: f64,
+    pub next_arc_step: f64,
+    pub cumulative_arclength: f64,
+}
+
+pub type fullmag_fem_autonomous_orbit_accepted_point_fn_v1 = Option<
+    unsafe extern "C" fn(
+        user_data: *mut c_void,
+        point: *const fullmag_fem_autonomous_orbit_point_v1,
+        sampled_m_xyz: *const f64,
+        sampled_m_len: u64,
+    ) -> i32,
+>;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    type Request = fullmag_fem_autonomous_orbit_request_v1;
+    type Point = fullmag_fem_autonomous_orbit_point_v1;
+    type Summary = fullmag_fem_autonomous_orbit_summary_v1;
+    assert!(size_of::<Request>() == 208 && align_of::<Request>() == 8);
+    assert!(offset_of!(Request, node_count) == 40);
+    assert!(offset_of!(Request, first_seed_m_xyz) == 64);
+    assert!(offset_of!(Request, first_current_density_a_per_m2) == 96);
+    assert!(offset_of!(Request, physics_fingerprint_sha256) == 176);
+    assert!(size_of::<Point>() == 184 && align_of::<Point>() == 8);
+    assert!(offset_of!(Point, current_direction) == 12);
+    assert!(offset_of!(Point, point_index) == 40);
+    assert!(offset_of!(Point, accepted_arc_step) == 88);
+    assert!(offset_of!(Point, relative_llgs_residual) == 136);
+    assert!(offset_of!(Point, gilbert_work_power_w) == 160);
+    assert!(size_of::<Summary>() == 88 && align_of::<Summary>() == 8);
+    assert!(offset_of!(Summary, accepted_point_count) == 16);
+    assert!(offset_of!(Summary, last_angular_frequency_rad_s) == 48);
+};
+
 pub const FULLMAG_FEM_DRIVEN_ORBIT_ABI_V1: u32 = 1;
 pub const FULLMAG_FEM_DRIVEN_ORBIT_POINT_ABI_V1: u32 = 1;
 pub const FULLMAG_FEM_DRIVEN_ORBIT_SUMMARY_ABI_V1: u32 = 1;
@@ -9555,8 +9700,11 @@ const _: () = {
 pub const FULLMAG_FEM_FLOQUET_HILL_ABI_V1: u32 = 1;
 pub const FULLMAG_FEM_FLOQUET_HILL_ORBIT_CONSERVATIVE_2A: u32 = 1;
 pub const FULLMAG_FEM_FLOQUET_HILL_ORBIT_DRIVEN_2B: u32 = 2;
+pub const FULLMAG_FEM_FLOQUET_HILL_ORBIT_AUTO_OSCILLATOR_2C: u32 = 3;
 pub const FULLMAG_FEM_FLOQUET_HILL_CERT_WAVEGUIDE_FIXED_Q: u32 = 1 << 6;
 pub const FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_CELL_BLOCH: u32 = 1 << 7;
+pub const FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_BLOCH_DEMAG: u32 = 1 << 8;
+pub const FULLMAG_FEM_FLOQUET_HILL_CERT_DC_TORQUE: u32 = 1 << 9;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -9619,6 +9767,16 @@ extern "C" {
         certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
     ) -> i32;
 
+    pub fn fullmag_fem_backend_solve_dc_floquet_hill_v1(
+        handle: *mut fullmag_fem_backend,
+        request: *const fullmag_fem_floquet_hill_request_v1,
+        current_density_a_per_m2: f64,
+        out_mu_s_inv_ri: *mut f64,
+        out_mu_len: u64,
+        out_multiplier_ri: *mut f64,
+        out_multiplier_len: u64,
+        certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
+    ) -> i32;
     pub fn fullmag_fem_backend_solve_periodic_floquet_hill_v1(
         handle: *mut fullmag_fem_backend,
         request: *const fullmag_fem_floquet_hill_request_v1,

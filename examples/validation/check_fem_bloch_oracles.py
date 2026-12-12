@@ -13,6 +13,15 @@ import math
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from ._fem_spectral_certificates import (
+        check_hill_certificates, check_nep_certificates, check_slab_fields, read_nep_plan,
+    )
+else:
+    from _fem_spectral_certificates import (
+        check_hill_certificates, check_nep_certificates, check_slab_fields, read_nep_plan,
+    )
+
 MU0 = 4.0e-7 * math.pi
 GAMMA0 = 2.211e5
 
@@ -78,42 +87,19 @@ def check_floquet(folder: Path) -> None:
             ),
             f"signed axial Q disagrees with global Q in radians per metre: {record!r}",
         )
-        by_q[q] = record["analysis"]
+        omega = record["pump_angular_frequency_rad_s"]
+        require(math.isclose(omega, omega_p, rel_tol=1.0e-8), f"wrong TW carrier frequency at Q={q}")
+        analysis = record["analysis"]
+        check_hill_certificates(
+            analysis, temporal_replicas=False, goldstone=(q == (0.0, 0.0, 0.0)),
+            omega=omega, num_exponents=2, saved_phases=24,
+        )
+        require(analysis["active_node_count"] == 3, "expected a single P1 triangle")
+        require(analysis["hill_harmonics"] == 3, "expected the K=3 traveling-wave example")
+        by_q[q] = analysis
     expected_qs = {(0.0, 0.0, 0.0), *targets}
     require(set(by_q) == expected_qs, f"signed Q sectors differ: {sorted(by_q)}")
 
-    for q, analysis in by_q.items():
-        require(analysis["max_backward_error"] <= 1.0e-8, f"Hill residual failed at Q={q}")
-        require(
-            analysis["spectrum_refinement_relative_error"] <= 1.0e-5,
-            f"K/K+1 truncation failed at Q={q}",
-        )
-        require(
-            analysis["maximum_outer_harmonic_fraction"] <= 1.0e-3,
-            f"outer Hill tail too large at Q={q}",
-        )
-        require(
-            analysis.get("replica_shift_relative_error") is None,
-            f"fixed-Q TW certificate must not use a same-Q temporal replica at Q={q}",
-        )
-        require(
-            analysis["refinement_hill_harmonics"] > analysis["hill_harmonics"],
-            f"Hill truncation was not refined at Q={q}",
-        )
-        exponents = [complex(*pair) for pair in analysis["exponents_per_s"]]
-        multipliers = [complex(*pair) for pair in analysis["multipliers"]]
-        require(len(exponents) == len(multipliers) and exponents, f"empty/misaligned Q={q} spectrum")
-        for mu, rho in zip(exponents, multipliers):
-            rho_from_mu = complex(math.cos(2.0 * math.pi * mu.imag / omega_p), math.sin(2.0 * math.pi * mu.imag / omega_p))
-            rho_from_mu *= math.exp(2.0 * math.pi * mu.real / omega_p)
-            require(relative_error(rho, rho_from_mu) <= 2.0e-8, f"rho != exp(2*pi*mu/omega_p) at Q={q}")
-
-    gamma = by_q[(0.0, 0.0, 0.0)]
-    require(
-        gamma.get("goldstone_multiplier_distance") is not None
-        and gamma["goldstone_multiplier_distance"] <= 1.0e-6,
-        "Gamma Goldstone multiplier was not certified",
-    )
     # The Hill solver publishes leading-growth-limited exponents. At Gamma a
     # different exact neutral mode can be ahead of the phase tangent, so use
     # its dedicated Goldstone certificate rather than assuming mode ordering.
@@ -134,7 +120,6 @@ def check_floquet(folder: Path) -> None:
                 f"Q={q}: unstable exponent {actual} differs from analytic {expected} by {error:.3g}",
             )
         require(analysis["leading_exponent_sign"] == "positive", f"expected unstable exchange mode at Q={q}")
-        require(analysis.get("goldstone_multiplier_distance") is None, f"Q={q} has a Gamma-only certificate")
 
     for q in (q_m, 2 * q_m):
         plus = matched[(0.0, 0.0, +q)]
@@ -189,18 +174,6 @@ def _modes(spectrum: dict[str, Any]) -> list[dict[str, Any]]:
 def _omega(mode: dict[str, Any]) -> complex:
     pair = mode["omega_rad_s"]
     return complex(float(pair[0]), float(pair[1]))
-
-
-def _check_mode_certificates(spectrum: dict[str, Any], *, gamma_sector: bool) -> None:
-    # Each mode needs the five physical checks. Only Gamma has the
-    # real-coefficient symmetry certificate.
-    expected_flags = 0x3F if gamma_sector else 0x1F
-    for mode in _modes(spectrum):
-        require(mode["schur_backward_error"] <= 1.0e-8, "Schur residual exceeds 1e-8")
-        require(mode["acoustic_backward_error"] <= 1.0e-8, "acoustic block residual exceeds 1e-8")
-        require(mode["acoustic_pole_separation"] > 0.0, "acoustic pole is not separated")
-        require(mode["max_block_residual"] <= 1.0e-8, "coupled block residual exceeds 1e-8")
-        require(mode["certificate_flags"] == expected_flags, "NEP mode has wrong certificate flags")
 
 
 def check_nep(
@@ -272,8 +245,9 @@ def check_nep(
         require(equilibrium.get("pin_supplied") is True, f"{name} equilibrium bytes were not SHA-pinned")
         equilibrium_pins.add(str(equilibrium["u0_sha256"]))
         require(equilibrium.get("elastic_residual_norm") == 0.0, f"{name} provided displacement residual changed")
-        _check_mode_certificates(spectrum, gamma_sector=(name == "gamma"))
-        plan = json.loads((path.parent / spectrum["resolved_plan_descriptor"]).read_text(encoding="utf-8"))
+        check_nep_certificates(spectrum, gamma_sector=(name == "gamma"))
+        plan = read_nep_plan(path.parent, spectrum)
+        check_slab_fields(path.parent, spectrum, plan, rho=rho, eta=eta, c11=c11, b1=b1)
         mesh = plan["mesh"]
         mesh_nodes = mesh["nodes"]
         slab_segments = [
@@ -357,6 +331,7 @@ def check_nep(
     paired: dict[str, list[complex]] = {}
     for name in ("plus", "minus"):
         modes = _modes(spectra[name])
+        require(len(modes) >= 2, f"{name} spectrum is missing a hybrid branch")
         picked: list[complex] = []
         used: set[int] = set()
         for expected in expected_roots:

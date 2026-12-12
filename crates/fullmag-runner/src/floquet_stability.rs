@@ -14,9 +14,12 @@ pub fn run_planned_floquet_stability(
 ) -> Result<RunResult, RunError> {
     use crate::autosave_zarr::write_json_atomic;
     use crate::floquet_orbit_source::StoredOrbitSource;
-    use crate::native_fem::{floquet_hill::FloquetOrbitOptions, NativeFemBackend};
+    use crate::native_fem::{
+        floquet_hill::{FloquetOrbitKind, FloquetOrbitOptions},
+        NativeFemBackend,
+    };
     use crate::types::RunStatus;
-    use fullmag_ir::{BackendPlanIR, StageCompletionIR, StudyIR, StudyKindIR};
+    use fullmag_ir::{BackendPlanIR, ResolvedFemDemagIR, StageCompletionIR, StudyIR, StudyKindIR};
     use serde_json::json;
     use std::{
         fs,
@@ -35,12 +38,7 @@ pub fn run_planned_floquet_stability(
         .map_err(|errors| error(errors.join("\n")))?;
     if stability.orbit_method == Some(fullmag_ir::NonlinearOrbitMethodIR::TwBlochS2) {
         return run_planned_tw_bloch_floquet_stability(
-            problem,
-            plan,
-            source_dir,
-            output_dir,
-            interrupt,
-            stability,
+            problem, plan, source_dir, output_dir, interrupt, stability,
         );
     }
     let BackendPlanIR::Fem(carrier) = &plan.backend_plan else {
@@ -72,22 +70,45 @@ pub fn run_planned_floquet_stability(
         &stability.orbit_stage_id,
         &stability.arc_step_selector,
     )?;
-    if source.fem.mesh != crate::dispatch::normalized_fem_plan_for_runtime(carrier)?.mesh {
-        return Err(error(
-            "Floquet source orbit and current stage must use the same FEM mesh".into(),
-        ));
+    let dc = source.parameters.regime == fullmag_ir::NonlinearOrbitRegimeIR::AutoOscillator;
+    {
+        let mut expected = crate::dispatch::normalized_fem_plan_for_runtime(carrier)?;
+        if source.fem.mesh != expected.mesh {
+            return Err(error(
+                "Floquet source orbit and current stage must use the same FEM mesh".into(),
+            ));
+        }
+        if dc {
+            // The plan belongs to this analysis stage. The stored trajectory
+            // was produced by its earlier, independently authenticated orbit
+            // stage, on CPU, from that stage's own initial magnetization.
+            // Every term in the LLGS vector field must still match, including
+            // the signed current anchor and both resolved torque masks.
+            expected.time_stage = source.fem.time_stage.clone();
+            expected.mfem_device_string = Some("cpu".into());
+            expected.gpu_device_index = None;
+            expected
+                .initial_magnetization
+                .clone_from(&source.fem.initial_magnetization);
+            if source.fem != expected {
+                return Err(error(
+                    "Floquet stage and stored 2C orbit have different resolved FEM physics".into(),
+                ));
+            }
+        }
     }
     let has_periodic_metadata = !source.fem.mesh.periodic_boundary_pairs.is_empty()
         || !source.fem.mesh.periodic_node_pairs.is_empty();
-    let periodic_driven_2b = source.driven && has_periodic_metadata;
+    let driven = source.parameters.regime == fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc;
+    let periodic_driven_2b = driven && has_periodic_metadata;
     let has_nonzero_q = stability
         .modulation_q_grid
         .iter()
         .flatten()
         .any(|component| *component != 0.0);
-    if has_nonzero_q && !source.driven {
+    if has_nonzero_q && !driven {
         return Err(error(
-            "nonzero Floquet Q for HBM requires the earlier driven 2B orbit; conservative HBM remains at Q=0".into(),
+            "nonzero Floquet Q for HBM requires the earlier driven 2B orbit; autonomous HBM remains at Q=0".into(),
         ));
     }
     if has_nonzero_q && !has_periodic_metadata {
@@ -105,21 +126,32 @@ pub fn run_planned_floquet_stability(
             "periodic driven 2B Floquet currently requires the same FEM P1 source mesh".into(),
         ));
     }
+    if has_nonzero_q
+        && source.fem.enable_demag
+        && source.fem.demag_realization != Some(ResolvedFemDemagIR::PoissonDirichlet)
+    {
+        return Err(error(
+            "nonzero-Q driven Bloch demag requires a source Dirichlet airbox; fallback=none".into(),
+        ));
+    }
     let periodic_mesh_certificate = if periodic_driven_2b {
         let certificate = source
             .fem
             .mesh
             .periodic_mesh_certificate_v6()
-            .map_err(|errors| error(format!(
-                "periodic driven 2B Floquet requires a complete periodic mesh certificate: {}",
-                errors.join("; ")
-            )))?;
+            .map_err(|errors| {
+                error(format!(
+                    "periodic driven 2B Floquet requires a complete periodic mesh certificate: {}",
+                    errors.join("; ")
+                ))
+            })?;
         if certificate.certificate_status != "accepted"
             || certificate.axis_pairs.is_empty()
             || certificate.magnetic_pair_count == 0
         {
             return Err(error(
-                "periodic driven 2B Floquet requires accepted P1 magnetic period-pair evidence".into(),
+                "periodic driven 2B Floquet requires accepted P1 magnetic period-pair evidence"
+                    .into(),
             ));
         }
         Some(certificate)
@@ -132,6 +164,9 @@ pub fn run_planned_floquet_stability(
         ));
     }
     let mut backend = NativeFemBackend::create_for_coupled_spectral(&source.fem)?;
+    let periodic_nodes = periodic_driven_2b
+        .then(|| backend.periodic_floquet_node_count(&source.fem.mesh))
+        .transpose()?;
     let folder = output_dir.join("floquet_stability");
     fs::create_dir_all(output_dir).map_err(|e| error(e.to_string()))?;
     fs::create_dir(&folder).map_err(|e| error(e.to_string()))?;
@@ -175,7 +210,7 @@ pub fn run_planned_floquet_stability(
             "state": status, "failure": failure, "sample_count": count,
             "spectra": "spectra.jsonl", "source_orbit_stage_id": stability.orbit_stage_id,
             "source_physics_sha256": source.physics_digest,
-            "source_orbit_kind": if periodic_driven_2b { "periodic_driven_frc_2b" } else if source.driven { "driven_frc" } else { "conservative_nnm" },
+            "source_orbit_kind": if periodic_driven_2b { "periodic_driven_frc_2b" } else if driven { "driven_frc" } else if dc { "auto_oscillator" } else { "conservative_nnm" },
             "source_orbit_parameters": source.parameters,
             "source_rf_cos_a_per_m": source.rf_cos,
             "source_rf_sin_a_per_m": source.rf_sin,
@@ -188,7 +223,7 @@ pub fn run_planned_floquet_stability(
             "run_id": problem.problem_meta.runtime_metadata.get("producer_run_id"),
             "stage_id": problem.problem_meta.runtime_metadata.get("producer_stage_id"),
             "authored_stage_id": problem.problem_meta.runtime_metadata.get("active_stage_id"),
-            "engine": if periodic_driven_2b { "fem_cpu_periodic_cell_driven_2b_fourier_hill" } else { "fem_cpu_fourier_hill" },
+            "engine": if periodic_driven_2b { "fem_cpu_periodic_cell_driven_2b_fourier_hill" } else if dc { "fem_cpu_llgs_fourier_hill" } else { "fem_cpu_fourier_hill" },
             "fourier_convention": if periodic_driven_2b { "exp(mu*t) exp(-i*Q dot (r-r_rep)) sum_h eta_h exp(+i*h*omega_p*t)" } else { "exp(mu*t) sum_h eta_h exp(+i*h*omega_p*t)" },
             "bloch_phase_convention": periodic_driven_2b.then_some("exp_minus_i_q_dot_delta_r"),
             "goldstone_policy": if periodic_driven_2b { "not_applicable_for_driven_2b" } else { "autonomous_source_only" }
@@ -209,7 +244,17 @@ pub fn run_planned_floquet_stability(
                 let options = FloquetOrbitOptions {
                     phase_count: source.phase_count,
                     angular_frequency_rad_s: point.omega,
-                    autonomous: !source.driven,
+                    kind: if dc {
+                        FloquetOrbitKind::AutoOscillator {
+                            current_density_a_per_m2: point
+                                .current_density_a_per_m2
+                                .ok_or_else(|| error("Missing accepted 2C current".into()))?,
+                        }
+                    } else if driven {
+                        FloquetOrbitKind::Driven
+                    } else {
+                        FloquetOrbitKind::Conservative
+                    },
                     source_residual_tolerance: source.tolerance,
                     rf_cos_a_per_m: source.rf_cos,
                     rf_sin_a_per_m: source.rf_sin,
@@ -217,11 +262,16 @@ pub fn run_planned_floquet_stability(
                     num_exponents: stability.num_exponents,
                     goldstone_multiplier_tol: stability.goldstone_multiplier_tol,
                 };
-                let result = if periodic_driven_2b {
+                let bloch_demag = periodic_driven_2b
+                    && source.fem.enable_demag
+                    && modulation_q.iter().any(|component| *component != 0.0);
+                let result = if let Some(independent_nodes) = periodic_nodes {
                     backend.solve_periodic_bloch_floquet_hill(
                         &samples,
                         &options,
                         *modulation_q,
+                        independent_nodes,
+                        bloch_demag,
                         interrupt,
                     )?
                 } else {
@@ -231,7 +281,7 @@ pub fn run_planned_floquet_stability(
                     break;
                 }
                 max_backward_error = max_backward_error.max(result.max_backward_error);
-                let record = json!({
+                let mut record = json!({
                     "source_point_index": point.index,
                     "source_point_certificate_sha256": point.digest,
                     "source_phase_samples_sha256": orbit_digest,
@@ -241,9 +291,17 @@ pub fn run_planned_floquet_stability(
                     "pump_rf_cos_a_per_m": source.rf_cos,
                     "pump_rf_sin_a_per_m": source.rf_sin,
                     "modulation_q_rad_per_m": modulation_q,
+                    "spatial_bloch_demag": bloch_demag.then_some("source_dirichlet_poisson"),
                     "source_mesh_topology_fingerprint_v6": source_mesh_fingerprint,
                     "analysis": result,
                 });
+                if dc {
+                    record["source_current_density_a_per_m2"] =
+                        json!(point.current_density_a_per_m2);
+                    record["source_angular_frequency_rad_s"] = json!(point.omega);
+                    record["source_relative_llgs_residual"] = json!(point.residual);
+                    record["dc_torque_linearized"] = json!(true);
+                }
                 serde_json::to_writer(&mut spectra, &record).map_err(|e| error(e.to_string()))?;
                 spectra
                     .write_all(b"\n")
@@ -298,7 +356,10 @@ fn run_planned_tw_bloch_floquet_stability(
 ) -> Result<RunResult, RunError> {
     use crate::autosave_zarr::write_json_atomic;
     use crate::floquet_orbit_source::StoredWaveguideOrbitSource;
-    use crate::native_fem::{floquet_hill::FloquetOrbitOptions, NativeFemBackend};
+    use crate::native_fem::{
+        floquet_hill::{FloquetOrbitKind, FloquetOrbitOptions},
+        NativeFemBackend,
+    };
     use crate::types::RunStatus;
     use fullmag_ir::{BackendPlanIR, StageCompletionIR, StudyIR};
     use serde_json::json;
@@ -409,7 +470,7 @@ fn run_planned_tw_bloch_floquet_stability(
             let options = FloquetOrbitOptions {
                 phase_count: source.phase_count,
                 angular_frequency_rad_s: source.point.omega,
-                autonomous: true,
+                kind: FloquetOrbitKind::Conservative,
                 source_residual_tolerance: source.tolerance,
                 rf_cos_a_per_m: [0.0; 3],
                 rf_sin_a_per_m: [0.0; 3],

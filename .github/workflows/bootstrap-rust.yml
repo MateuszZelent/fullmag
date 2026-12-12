@@ -57,6 +57,33 @@ jobs:
                   f"FULLMAG_PROJECT_STORAGE_ROOT={layout['storage_root']}\n"
               )
           PY
+      - name: Test FDM Bloch slab operators and spectrum
+        run: |
+          failed=0
+          cargo test --locked -p fullmag-fdm-demag --test bloch_slab || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::fdm_bloch_slab_plans_signed_magnetic_spectrum_and_rejects_gpu_or_kz -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::fdm_bloch_slab_rejects_material_owned_dmi_and_anisotropy -- --exact || failed=1
+          cargo test --locked -p fullmag-runner --lib fdm::bloch_slab_eigen::tests || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::fdm_bloch_slab_runs_signed_path_and_publishes_kittel_spectrum -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::fdm_bloch_slab_rejects_an_explicit_native_hpc_request -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::fdm_bloch_slab_publishes_the_first_nonuniform_thickness_mode -- --exact || failed=1
+          exit "$failed"
+
+      - name: Verify authored FDM Bloch spectra and resolved CLI session
+        run: |
+          fullmag_bloch_case="$(mktemp -d "$RUNNER_TEMP/fullmag-fdm-bloch.XXXXXX")"
+          cargo run --locked -p fullmag-cli --bin fullmag -- \
+              examples/validation/fdm_bloch_slab_eigen.py --headless \
+              --python "$(command -v python)" --data-format zarr \
+              --workspace-root "$fullmag_bloch_case/sessions" \
+              --temp-dir "$fullmag_bloch_case/scratch" \
+              --output-dir "$fullmag_bloch_case/results.zarr" \
+              --receipt "$fullmag_bloch_case/receipt.json"
+          python -B examples/validation/check_fdm_bloch_slab_eigen.py \
+              --run-receipt "$fullmag_bloch_case/receipt.json" \
+              "$fullmag_bloch_case/results.zarr"/stages/stage_*/eigen/spectrum.v2.json \
+              "$fullmag_bloch_case/results.zarr/artifacts/eigen/spectrum.v2.json"
+
       - name: Check native harmonic susceptibility ABI
         run: |
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-fdm-sys --features build-native-cpu --lib tests::susceptibility_abi_v1_preserves_the_original_descriptor_for_existing_requests -- --exact
@@ -218,6 +245,14 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib time_events::tests::native_fem_events_use_run_start_for_outputs_and_waveform_origin_for_drives -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib spin_wave_response::tests::p1_lumped_volume_excludes_air_elements -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib spin_wave_response::tests::gamma_table_clock_coalesces_two_native_cadences_and_preserves_run_end -- --exact
+
+      - name: Check FEM 2C orbit selection and Floquet planning
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-ir --lib spectral_stability::tests::floquet_grid_rejects_repeated_vectors_but_preserves_q_sign_and_adjacent_values -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-ir --lib spectral_stability::tests::floquet_arc_step_selection_is_bounded_by_source_point_count -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::auto_oscillator_floquet_reuses_and_authenticates_the_accepted_fem_plan -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::auto_oscillator_cpp_and_sot_masks_exclude_marker_zero_air -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-cli --bin fullmag orchestrator::tests::cli_binds_hbm_floquet_to_only_an_earlier_auto_oscillator_source -- --exact
 
       - name: Check FEM CPU runner contracts
         # Type-check the CPU native lane independently of fem-gpu, including

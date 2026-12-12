@@ -101,15 +101,19 @@
     {
       "id": "eq-driven-frc-independent-certificate",
       "symbols": [
-        "sym_048",
+        "sym_089",
         "sym_010",
         "sym_022",
         "sym_012",
         "sym_015",
-        "sym_049"
+        "sym_049",
+        "sym_043",
+        "sym_011",
+        "sym_007"
       ],
       "sources": [
-        "llg-certificate"
+        "llg-certificate",
+        "static-ramp-contract"
       ]
     },
     {
@@ -138,6 +142,29 @@
       "sources": [
         "palc",
         "branch"
+      ]
+    },
+    {
+      "id": "eq-driven-frc-phase-local-jacobian",
+      "symbols": [
+        "sym_004",
+        "sym_005",
+        "sym_010",
+        "sym_011",
+        "sym_022",
+        "sym_029",
+        "sym_030",
+        "sym_039",
+        "sym_041",
+        "sym_084",
+        "sym_085",
+        "sym_086",
+        "sym_087",
+        "sym_088"
+      ],
+      "sources": [
+        "phase-local-jacobian",
+        "phase-local-contract"
       ]
     },
     {
@@ -198,6 +225,25 @@
       "sources": [
         "periodic-orbit",
         "c-abi"
+      ]
+    },
+    {
+      "id": "eq-driven-frc-local-certificate",
+      "symbols": [
+        "sym_048",
+        "sym_089",
+        "sym_090",
+        "sym_091",
+        "sym_010",
+        "sym_004",
+        "sym_022",
+        "sym_043"
+      ],
+      "sources": [
+        "llg-certificate",
+        "static-ramp-contract",
+        "local-motion",
+        "fourfold-small-volume"
       ]
     }
   ],
@@ -337,7 +383,7 @@
     {
       "id": "sym_023",
       "latex": "$\\omega_{\\rm ref}$",
-      "meaning": "Większa z częstości dwóch anchorów PALC",
+      "meaning": "Większa z częstości dwóch początkowych punktów PALC",
       "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
     },
     {
@@ -699,6 +745,54 @@
       "latex": "$r(i)$",
       "meaning": "Indeks reprezentanta węzła $i$ w klasie periodycznej.",
       "si_unit": "$1$"
+    },
+    {
+      "id": "sym_084",
+      "latex": "$\\mathbf g_j$",
+      "meaning": "Residuum węzła po przejściu do współrzędnych mapy i podzieleniu przez częstość RF.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_085",
+      "latex": "$\\mathbf A_{ji}$",
+      "meaning": "Pochodna residuum węzła j względem współrzędnych węzła i przy ustalonej pochodnej fazowej.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_086",
+      "latex": "$\\mathbf v_i$",
+      "meaning": "Kierunek zmiany dwóch współrzędnych mapy w węźle i.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_087",
+      "latex": "$\\delta_{ji}$",
+      "meaning": "Delta Kroneckera dla indeksów węzłów.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_088",
+      "latex": "$\\delta\\mathbf g_j$",
+      "meaning": "Pierwsza wariacja residuum węzła w zadanym kierunku.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_089",
+      "latex": "$\\eta_{\\rm rms}$",
+      "meaning": "Względny błąd Gilberta ważony działaniem spinów",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_090",
+      "latex": "$D_j(\\tau)$",
+      "meaning": "Łączna skala szybkości trzech członów Gilberta w danej fazie",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "sym_091",
+      "latex": "$v_{\\rm rms}$",
+      "meaning": "Średnia kwadratowa szybkość magnetyzacji na orbicie",
+      "si_unit": "$\\mathrm{s^{-1}}$"
     }
   ],
   "sources": [
@@ -757,6 +851,24 @@
       "responsibility": "Projects the full Gilbert residual through the spherical chart in the real Fourier basis."
     },
     {
+      "id": "phase-local-jacobian",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp",
+      "symbol": "phase_local_column",
+      "responsibility": "Reuses the DC derivative across Fourier modes and includes the Gilbert rate term."
+    },
+    {
+      "id": "phase-local-contract",
+      "path": "backends/fem/tests/frequency_domain/driven_orbit_contract.cpp",
+      "symbol": "phase_local_jacobian_matches_full_differences",
+      "responsibility": "Compares the phase-local and full finite-difference correctors for coupled spins."
+    },
+    {
+      "id": "static-ramp-contract",
+      "path": "backends/fem/tests/frequency_domain/driven_orbit_contract.cpp",
+      "symbol": "zero_rf_ramp_checks_equilibrium_without_dividing_by_the_torque",
+      "responsibility": "Sprawdza skalę błędu statycznego i odrzucenie momentu niezgodnego z równowagą."
+    },
+    {
       "id": "llg-certificate",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp",
       "symbol": "certify_dense_full_gilbert",
@@ -766,25 +878,49 @@
       "id": "palc",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.hpp",
       "symbol": "correct_driven_orbit_palc",
-      "responsibility": "Corrects the branch with the spin-action-weighted arclength metric."
+      "responsibility": "Checks both anchors and keeps the initial frequency scale fixed along the spin-action-weighted continuation."
     },
     {
       "id": "branch",
-      "path": "backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.hpp",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp",
       "symbol": "continue_driven_orbit_branch",
-      "responsibility": "Ramps RF to construct anchors and follows the oriented branch through folds."
+      "responsibility": "Ramps RF to construct anchors, follows the oriented branch through folds, and retries down to the requested minimum step."
+    },
+    {
+      "id": "minimum-step-retry",
+      "path": "backends/fem/tests/frequency_domain/driven_orbit_contract.cpp",
+      "symbol": "retry_attempts_the_configured_minimum_step",
+      "responsibility": "Checks recovery at the minimum admissible PALC step and termination after a failed minimum step."
     },
     {
       "id": "sphere-chart",
-      "path": "backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp",
-      "symbol": "map_to_sphere",
-      "responsibility": "Maps two tangent coordinates to the unit sphere."
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/orbit_chart.hpp",
+      "symbol": "inverse_lambert",
+      "responsibility": "Computes tangent coordinates with a stable radius on both hemispheres."
     },
     {
       "id": "runner",
       "path": "crates/fullmag-runner/src/driven_frc.rs",
       "symbol": "run_driven_frc",
       "responsibility": "Runs the branch and writes point, manifest, and Zarr publication."
+    },
+    {
+      "id": "branch-history",
+      "path": "examples/validation/check_fem_forced_2b_oracle.py",
+      "symbol": "check_branch_history",
+      "responsibility": "Verifies all steps, residuals and turning brackets before selecting Floquet points."
+    },
+    {
+      "id": "phase-buffer",
+      "path": "crates/fullmag-runner/src/driven_frc.rs",
+      "symbol": "publish_point",
+      "responsibility": "Checks every active and inactive spin before computing observables."
+    },
+    {
+      "id": "orbit-storage",
+      "path": "crates/fullmag-runner/src/autosave_zarr.rs",
+      "symbol": "write_separate_field_frames",
+      "responsibility": "Publishes the array shape only after synchronizing all phase chunks."
     },
     {
       "id": "native-binding",
@@ -814,13 +950,25 @@
       "id": "abi-contract",
       "path": "backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp",
       "symbol": "main",
-      "responsibility": "Checks the C ABI using the FEM field callback on a tetrahedral mesh."
+      "responsibility": "Checks the rotating-drive ABI, signed Bloch exchange and the Gamma Poisson derivative on a tetrahedral mesh."
     },
     {
       "id": "periodic-orbit",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
       "symbol": "prepare_driven",
       "responsibility": "Reduces source-driven magnetic P1 nodes by revisioned period-pair classes at Gamma and accumulates class action weights."
+    },
+    {
+      "id": "local-motion",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp",
+      "symbol": "local_relative_defect",
+      "responsibility": "Sprawdza lokalne residuum wektorowe ze skalą całej orbity przy małej prędkości."
+    },
+    {
+      "id": "fourfold-small-volume",
+      "path": "backends/fem/tests/frequency_domain/driven_orbit_contract.cpp",
+      "symbol": "bool small_volume_cannot_hide_local_fourfold_error",
+      "responsibility": "Bada odrzucenie odpowiedzi z nierozwiązaną składową od anizotropii czterokrotnej."
     }
   ],
   "public_api": {

@@ -256,11 +256,20 @@ fn validate_physical_snapshot_coverage(document:&StudyPipelineDocument,nodes:&[S
     }
     let expected:Vec<_>=nodes.iter().filter(|node|node.kind==ScriptPipelineNodeKind::Primitive && node.effectively_enabled).collect();
     if config.stages.len()!=expected.len() {return Err(reject());}
+    let mut earlier_orbits = BTreeMap::new();
     for (snapshot,binding) in config.stages.iter().zip(expected) {
         if snapshot.ir.problem_meta.runtime_metadata.get("active_stage_id").and_then(serde_json::Value::as_str)!=Some(binding.authored_step_id.as_str()) {
             return Err(reject());
         }
         let Some(StudyPipelineNode::Primitive{stage_kind,payload,..})=authored_node(&document.nodes,&binding.authored_step_id) else {return Err(reject());};
+        if matches!(stage_kind.as_str(), "nonlinear_dispersion" | "floquet_stability" | "dispersive_nep") {
+            let dynamics = snapshot.ir.study.optional_dynamics().ok_or_else(reject)?;
+            let mut authored = dynamics.clone();
+            crate::script_stage_materialization::apply_spectral_dynamics_overrides(&mut authored, payload)?;
+            if &authored != dynamics {
+                bail!("{stage_kind} snapshot for '{}' differs from its authored dynamics", binding.authored_step_id);
+            }
+        }
         match (stage_kind.as_str(), snapshot.action.as_ref(), &snapshot.ir.study) {
             ("relax", None, fullmag_ir::StudyIR::Relaxation { .. })
             | ("run", None, fullmag_ir::StudyIR::TimeEvolution { .. })
@@ -270,9 +279,27 @@ fn validate_physical_snapshot_coverage(document:&StudyPipelineDocument,nodes:&[S
                 if &authored != orbit {
                     bail!("nonlinear_dispersion snapshot for '{}' differs from its authored parameters", binding.authored_step_id);
                 }
+                if matches!(
+                    (orbit.method, orbit.regime),
+                    (
+                        fullmag_ir::NonlinearOrbitMethodIR::HbmS2,
+                        fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
+                            | fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc
+                            | fullmag_ir::NonlinearOrbitRegimeIR::AutoOscillator
+                    ) | (
+                        fullmag_ir::NonlinearOrbitMethodIR::TwBlochS2,
+                        fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
+                    )
+                ) {
+                    earlier_orbits.insert(binding.authored_step_id.as_str(), orbit);
+                }
             },
             ("floquet_stability", None, fullmag_ir::StudyIR::FloquetStability { stability, .. }) => {
-                let authored = crate::script_stage_materialization::parse_floquet_stability_payload(payload)?;
+                let mut authored = crate::script_stage_materialization::parse_floquet_stability_payload(payload)?;
+                let source = earlier_orbits.get(authored.orbit_stage_id.as_str()).copied();
+                crate::script_stage_materialization::resolve_default_hill_band(
+                    &mut authored, payload, source,
+                );
                 if &authored != stability {
                     bail!("floquet_stability snapshot for '{}' differs from its authored parameters", binding.authored_step_id);
                 }
