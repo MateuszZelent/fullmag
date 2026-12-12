@@ -87,6 +87,8 @@ describe("ConnectRemoteBackendDialog MicroLab opt-in", () => {
     );
     if (!microlabMode) throw new Error("MicroLab mode button was not rendered");
     await act(async () => microlabMode.click());
+    expect(mount.textContent).toContain("existing Fullmag server");
+    expect(mount.textContent).toContain("CLI token only in Settings");
     await act(async () => {
       setInputValue(inputById("fm-remote-backend-url"), "https://example.org/backend");
       setInputValue(inputById("fm-remote-backend-token"), "secret-test-token");

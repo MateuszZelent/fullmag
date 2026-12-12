@@ -6,6 +6,7 @@ import { Button } from "@/shared/ui/Button";
 import { Tabs, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 
 import { useKernel } from "../KernelContext";
+import type { SessionSummaryResource } from "../api/apiTypes";
 import { remoteBackends, useRemoteBackends } from "../remote/remoteBackends";
 import { useInstanceDiscovery } from "../resources/instanceDiscoveryResources";
 import { useProjectDocumentSnapshot } from "../persistence/ProjectDocumentStatus";
@@ -37,6 +38,62 @@ const ANALYZE_TAB_PREFIX = "analyze:";
 const INSTANCE_TAB_PREFIX = "instance:";
 const PREVIEW_TAB_PREFIX = "preview:";
 const REMOTE_TAB_PREFIX = "remote:";
+
+function LocalWindowAction({
+  activePort,
+  allowFullscreen,
+}: {
+  readonly activePort: number | null;
+  readonly allowFullscreen: boolean;
+}) {
+  const workspaceFullscreen = useWorkspaceFullscreen();
+  const location = usePageLocation();
+  if (activePort !== null && location !== null) {
+    // Older instances can refuse to be framed and still open in their own window.
+    return (
+      <a
+        className="fm-instance-tabs__popout"
+        href={`${instanceOrigin(activePort, location)}/workspace`}
+        rel="noreferrer"
+        target="_blank"
+      >
+        <ExternalLink aria-hidden="true" size={12} />
+        Open in window
+      </a>
+    );
+  }
+  return workspaceFullscreen && allowFullscreen ? <WorkspaceFullscreenButton variant="strip" /> : null;
+}
+
+function findLocalSession(
+  liveSessions: readonly SessionSummaryResource[],
+  activeSessionId: string | null,
+): SessionSummaryResource | null {
+  return (
+    (activeSessionId ? liveSessions.find((entry) => entry.session_id === activeSessionId) : null) ??
+    liveSessions.find((entry) => entry.current) ??
+    liveSessions[0] ??
+    null
+  );
+}
+
+function activeTabValue(tab: {
+  remoteId: string | null;
+  port: number | null;
+  previewId: string | null;
+  homeOpen: boolean;
+  analyzeId: string | null;
+  sessionId: string | undefined;
+  awaitingSession: boolean;
+}): string {
+  if (tab.remoteId !== null) return `${REMOTE_TAB_PREFIX}${tab.remoteId}`;
+  if (tab.port !== null) return `${INSTANCE_TAB_PREFIX}${tab.port}`;
+  if (tab.previewId) return `${PREVIEW_TAB_PREFIX}${tab.previewId}`;
+  if (tab.homeOpen) return HOME_TAB;
+  if (tab.analyzeId !== null) return `${ANALYZE_TAB_PREFIX}${tab.analyzeId}`;
+  if (tab.sessionId !== undefined) return `${SESSION_TAB_PREFIX}${tab.sessionId}`;
+  return tab.awaitingSession ? "" : HOME_TAB;
+}
 
 function focusAdjacentTabAfterClose(element: HTMLElement): void {
   const item = element.closest(".fm-instance-tabs__item");
@@ -80,18 +137,10 @@ export function InstanceTabStrip() {
   const remote = useRemoteBackends();
   const analyzeTabs = useAnalyzeSessionTabs();
   const homeOpen = useHomeViewOpen();
-  const workspaceFullscreen = useWorkspaceFullscreen();
   const sessionTabAddress = useSessionTabAddress();
-  const location = usePageLocation();
   const liveSessions =
     sessions.resource.data?.sessions.filter((entry) => entry.status !== "preview") ?? [];
-  const activeLocalSession =
-    (activeSessionId
-      ? liveSessions.find((entry) => entry.session_id === activeSessionId)
-      : null) ??
-    liveSessions.find((entry) => entry.current) ??
-    liveSessions[0] ??
-    null;
+  const activeLocalSession = findLocalSession(liveSessions, activeSessionId);
   const previewId = useSessionPreviewSelection();
   const previews =
     sessions.resource.data?.sessions.filter(
@@ -113,40 +162,32 @@ export function InstanceTabStrip() {
     analyzeTabs.activeTabId === null &&
     sessionTabAddress !== false &&
     sessions.state !== "no-session";
-  const value =
-    remote.activeRemoteId !== null
-      ? `${REMOTE_TAB_PREFIX}${remote.activeRemoteId}`
-      : tabs.activePort !== null
-        ? `${INSTANCE_TAB_PREFIX}${tabs.activePort}`
-        : previewId
-          ? `${PREVIEW_TAB_PREFIX}${previewId}`
-          : homeOpen
-            ? HOME_TAB
-            : analyzeTabs.activeTabId !== null
-              ? `${ANALYZE_TAB_PREFIX}${analyzeTabs.activeTabId}`
-              : activeLocalSession
-                ? `${SESSION_TAB_PREFIX}${activeLocalSession.session_id}`
-                : awaitingSession
-                  ? ""
-                  : HOME_TAB;
+  const value = activeTabValue({
+    remoteId: remote.activeRemoteId,
+    port: tabs.activePort,
+    previewId,
+    homeOpen,
+    analyzeId: analyzeTabs.activeTabId,
+    sessionId: activeLocalSession?.session_id,
+    awaitingSession,
+  });
 
   const selectTab = (next: string) => {
+    const remoteId = next.startsWith(REMOTE_TAB_PREFIX) ? next.slice(REMOTE_TAB_PREFIX.length) : null;
+    if (
+      remoteId !== null &&
+      !remoteBackends.getSnapshot().connections.some((connection) => connection.id === remoteId)
+    ) {
+      return;
+    }
     if (next !== value) {
       workspaceViewGeneration.bump();
     }
-    if (next.startsWith(REMOTE_TAB_PREFIX)) {
-      const remoteId = next.slice(REMOTE_TAB_PREFIX.length);
-      if (
-        !remoteBackends
-          .getSnapshot()
-          .connections.some((connection) => connection.id === remoteId)
-      ) {
-        return;
-      }
+    if (remoteId !== null) {
       sessionPreviewSelection.select(null);
       instanceTabs.activate(null);
       homeView.close();
-      remoteBackends.activate(next.slice(REMOTE_TAB_PREFIX.length));
+      remoteBackends.activate(remoteId);
       return;
     }
     remoteBackends.activate(null);
@@ -377,20 +418,8 @@ export function InstanceTabStrip() {
           <Plus aria-hidden="true" size={12} />
           <span>Remote</span>
         </Button>
-        {remote.activeRemoteId === null && tabs.activePort !== null && location !== null ? (
-          // An instance older than tab support refuses to be framed; it can
-          // still be opened on its own.
-          <a
-            className="fm-instance-tabs__popout"
-            href={`${instanceOrigin(tabs.activePort, location)}/workspace`}
-            rel="noreferrer"
-            target="_blank"
-          >
-            <ExternalLink aria-hidden="true" size={12} />
-            Open in window
-          </a>
-        ) : workspaceFullscreen && !homeOpen && previewId === null && remote.activeRemoteId === null ? (
-          <WorkspaceFullscreenButton variant="strip" />
+        {remote.activeRemoteId === null ? (
+          <LocalWindowAction activePort={tabs.activePort} allowFullscreen={!homeOpen && previewId === null} />
         ) : null}
       </div>
     </nav>

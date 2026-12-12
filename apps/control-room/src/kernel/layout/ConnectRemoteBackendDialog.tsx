@@ -50,6 +50,101 @@ export function ConnectRemoteBackendDialog(props: ConnectRemoteBackendDialogProp
   );
 }
 
+function RemoteApiTokenField({
+  authToken,
+  onChange,
+}: {
+  readonly authToken: string;
+  readonly onChange: (value: string) => void;
+}) {
+  const [showToken, setShowToken] = useState(false);
+  return (
+    <label className="flex flex-col gap-1.5" htmlFor="fm-remote-backend-token">
+      <span className="text-fm-xs font-medium text-fm-secondary">
+        Fullmag API token (Bearer, optional)
+      </span>
+      <div className="flex items-center gap-1.5">
+        <Input
+          autoComplete="off"
+          className="flex-1"
+          id="fm-remote-backend-token"
+          placeholder="Paste FULLMAG_API_AUTH_TOKEN if required"
+          type={showToken ? "text" : "password"}
+          value={authToken}
+          onChange={(event) => onChange(event.target.value)}
+        />
+        <Button
+          aria-label={showToken ? "Hide auth token" : "Show auth token"}
+          onClick={() => setShowToken((prev) => !prev)}
+          size="icon"
+          type="button"
+          variant="ghost"
+        >
+          {showToken ? <EyeOff aria-hidden="true" size={14} /> : <Eye aria-hidden="true" size={14} />}
+        </Button>
+      </div>
+      <span className="text-[11px] text-fm-muted">
+        Kept in <code>sessionStorage</code> for this browser tab only — never saved to <code>localStorage</code> or URLs.
+      </span>
+    </label>
+  );
+}
+
+function RemoteTestStatus({ testResult }: { readonly testResult: RemoteBackendTestResult }) {
+  return (
+    <div
+      className={`flex items-start gap-2 rounded-md border px-3 py-2 text-fm-xs ${
+        testResult.ok
+          ? "border-teal-500/40 bg-teal-500/10 text-teal-200"
+          : "border-red-500/40 bg-red-500/10 text-red-200"
+      }`}
+      role={testResult.ok ? "status" : "alert"}
+    >
+      {testResult.ok ? (
+        <CheckCircle2 aria-hidden="true" className="mt-0.5 shrink-0 text-teal-400" size={15} />
+      ) : (
+        <ShieldAlert aria-hidden="true" className="mt-0.5 shrink-0 text-red-400" size={15} />
+      )}
+      <div className="flex flex-col gap-0.5">
+        {testResult.ok ? (
+          <>
+            <strong>Connected ({testResult.latencyMs} ms)</strong>
+            <span>
+              {testResult.sessionCount === 0
+                ? "Backend reachable · no active simulations yet."
+                : `Backend reachable · ${testResult.sessionCount} active simulation${testResult.sessionCount === 1 ? "" : "s"}.`}
+            </span>
+          </>
+        ) : (
+          <>
+            <strong>Connection failed ({testResult.latencyMs} ms)</strong>
+            <span>{testResult.error}</span>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function getRemoteFormState(
+  baseUrl: string,
+  effectiveKind: RemoteBackendKind,
+  bridgedDesktopOrigin: string | null,
+  hasAuthToken: boolean,
+  useCredentials: boolean,
+) {
+  const options = { bridgedDesktopOrigin, hasAuthToken, useCredentials };
+  const hasUrl = baseUrl.trim().length > 0;
+  const parsedUrl = hasUrl ? parseRemoteBackendUrl(baseUrl, options) : null;
+  return {
+    placeholder: bridgedDesktopOrigin ? "http://localhost:8081" : "https://your-fullmag-server.example/api",
+    preview: previewRemoteSessionStatusUrl(baseUrl, options),
+    error: parsedUrl && !parsedUrl.ok ? parsedUrl.error : null,
+    suggestedLabel: hasUrl ? deriveRemoteBackendLabel(baseUrl, effectiveKind) : "",
+    valid: parsedUrl?.ok === true,
+  };
+}
+
 function ConnectRemoteBackendDialogForm({
   open,
   onOpenChange,
@@ -59,7 +154,6 @@ function ConnectRemoteBackendDialogForm({
   const effectiveKind = microLabEnabled ? kind : "direct";
   const [baseUrl, setBaseUrl] = useState("");
   const [authToken, setAuthToken] = useState("");
-  const [showToken, setShowToken] = useState(false);
   const [useCredentials, setUseCredentials] = useState(false);
   const [label, setLabel] = useState("");
   const [testing, setTesting] = useState(false);
@@ -120,22 +214,14 @@ function ConnectRemoteBackendDialogForm({
     getBridgedDesktopOrigin,
     () => null,
   );
-  const urlPlaceholder = bridgedDesktopOrigin
-    ? "http://localhost:8081"
-    : "https://your-fullmag-server.example/api";
-  const hasAuthToken = authToken.trim().length > 0;
-  const parsedUrl = baseUrl.trim()
-    ? parseRemoteBackendUrl(baseUrl, {
-        bridgedDesktopOrigin,
-        hasAuthToken,
-        useCredentials,
-      })
-    : null;
-  const urlValidationError = parsedUrl && !parsedUrl.ok ? parsedUrl.error : null;
-  const suggestedLabel = baseUrl.trim()
-    ? deriveRemoteBackendLabel(baseUrl, effectiveKind)
-    : "";
-  const canSubmit = baseUrl.trim().length > 0 && !testing && urlValidationError === null;
+  const url = getRemoteFormState(
+    baseUrl,
+    effectiveKind,
+    bridgedDesktopOrigin,
+    authToken.trim().length > 0,
+    useCredentials,
+  );
+  const canSubmit = url.valid && !testing;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -146,7 +232,9 @@ function ConnectRemoteBackendDialogForm({
             <DialogTitle>Connect Remote Backend</DialogTitle>
           </div>
           <DialogDescription>
-            Connect directly to a remote <code>fullmag-api</code> server over HTTP/HTTPS and WebSocket — no iframe required.
+            {effectiveKind === "microlab"
+              ? "Connect to an existing Fullmag server in MicroLab. Use your MicroLab CLI token only in Settings."
+              : "Connect to a Fullmag API server over HTTP or HTTPS and WebSocket."}
           </DialogDescription>
         </DialogHeader>
 
@@ -177,7 +265,7 @@ function ConnectRemoteBackendDialogForm({
             <Input
               autoFocus
               id="fm-remote-backend-url"
-              placeholder={urlPlaceholder}
+              placeholder={url.placeholder}
               type="url"
               value={baseUrl}
               onChange={(event) => {
@@ -187,46 +275,22 @@ function ConnectRemoteBackendDialogForm({
               }}
             />
             <span className="break-all font-mono text-[11px] text-fm-muted">
-              REST preview: {previewRemoteSessionStatusUrl(baseUrl, { bridgedDesktopOrigin, hasAuthToken, useCredentials })}
+              REST preview: {url.preview}
             </span>
-            {urlValidationError ? (
+            {url.error ? (
               <span className="text-fm-xs text-red-400" role="alert">
-                {urlValidationError}
+                {url.error}
               </span>
             ) : null}
           </label>
 
-          <label className="flex flex-col gap-1.5" htmlFor="fm-remote-backend-token">
-            <span className="text-fm-xs font-medium text-fm-secondary">
-              Fullmag API token (Bearer, optional)
-            </span>
-            <div className="flex items-center gap-1.5">
-              <Input
-                autoComplete="off"
-                className="flex-1"
-                id="fm-remote-backend-token"
-                placeholder="Paste FULLMAG_API_AUTH_TOKEN if required"
-                type={showToken ? "text" : "password"}
-                value={authToken}
-                onChange={(event) => {
-                  setAuthToken(event.target.value);
-                  setTestResult(null);
-                }}
-              />
-              <Button
-                aria-label={showToken ? "Hide auth token" : "Show auth token"}
-                onClick={() => setShowToken((prev) => !prev)}
-                size="icon"
-                type="button"
-                variant="ghost"
-              >
-                {showToken ? <EyeOff aria-hidden="true" size={14} /> : <Eye aria-hidden="true" size={14} />}
-              </Button>
-            </div>
-            <span className="text-[11px] text-fm-muted">
-              Kept in <code>sessionStorage</code> for this browser tab only — never saved to <code>localStorage</code> or URLs.
-            </span>
-          </label>
+          <RemoteApiTokenField
+            authToken={authToken}
+            onChange={(value) => {
+              setAuthToken(value);
+              setTestResult(null);
+            }}
+          />
 
           <label className="flex items-center gap-2 text-fm-xs text-fm-primary">
             <Checkbox
@@ -244,45 +308,13 @@ function ConnectRemoteBackendDialogForm({
             <Input
               id="fm-remote-backend-label"
               maxLength={64}
-              placeholder={suggestedLabel || "e.g. backend_1 · HPC GPU"}
+              placeholder={url.suggestedLabel || "e.g. backend_1 · HPC GPU"}
               value={label}
               onChange={(event) => setLabel(event.target.value)}
             />
           </label>
 
-          {testResult ? (
-            <div
-              className={`flex items-start gap-2 rounded-md border px-3 py-2 text-fm-xs ${
-                testResult.ok
-                  ? "border-teal-500/40 bg-teal-500/10 text-teal-200"
-                  : "border-red-500/40 bg-red-500/10 text-red-200"
-              }`}
-              role={testResult.ok ? "status" : "alert"}
-            >
-              {testResult.ok ? (
-                <CheckCircle2 aria-hidden="true" className="mt-0.5 shrink-0 text-teal-400" size={15} />
-              ) : (
-                <ShieldAlert aria-hidden="true" className="mt-0.5 shrink-0 text-red-400" size={15} />
-              )}
-              <div className="flex flex-col gap-0.5">
-                {testResult.ok ? (
-                  <>
-                    <strong>Connected ({testResult.latencyMs} ms)</strong>
-                    <span>
-                      {testResult.sessionCount === 0
-                        ? "Backend reachable · no active simulations yet."
-                        : `Backend reachable · ${testResult.sessionCount} active simulation${testResult.sessionCount === 1 ? "" : "s"}.`}
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <strong>Connection failed ({testResult.latencyMs} ms)</strong>
-                    <span>{testResult.error}</span>
-                  </>
-                )}
-              </div>
-            </div>
-          ) : null}
+          {testResult ? <RemoteTestStatus testResult={testResult} /> : null}
 
           {submitError ? (
             <p className="m-0 text-fm-xs text-red-400" role="alert">
