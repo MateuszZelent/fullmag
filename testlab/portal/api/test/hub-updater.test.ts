@@ -283,7 +283,7 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
   });
 
   it("does not automatically redeploy a rolled-back Hub after unrelated commits", async () => {
-    const targetBranch = "hub-release";
+    const targetBranch = "release/hub";
     const fx = createTestHubFixture({ targetBranch });
     try {
       const installed = "a".repeat(40);
@@ -292,12 +292,6 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       writeFileSync(fx.buildFilePath, JSON.stringify({ commit_sha: installed, branch: targetBranch }));
       writeFileSync(fx.statusFilePath, JSON.stringify({ state: "rolled_back", failed_target_sha: rolledBack }));
       fx.controller.updateSettings({ auto_update_enabled: true });
-      fx.store.upsertRemoteRef({
-        ref_name: targetBranch,
-        ref_kind: "branch",
-        commit_sha: head,
-        source: "github_api",
-      });
       fx.store.upsertCommitDiff({
         base_sha: installed,
         head_sha: head,
@@ -308,8 +302,6 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
         source: "github_api",
       });
 
-      // The installed-to-head comparison alone cannot establish that the package changed.
-      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
       const requests: string[] = [];
       const sync = new GitHubRemoteSync({
         store: fx.store,
@@ -317,10 +309,22 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
         extraDiffRefName: targetBranch,
         getExtraDiffBaseShas: () => fx.controller.getUpdateDiffBaseShas(),
         fetchImpl: async (url) => {
+          const endpoint = new URL(String(url)).pathname;
+          if (endpoint.endsWith("/commits/master")) return Response.json({ sha: installed });
+          if (endpoint.endsWith("/commits/release%2Fhub")) return Response.json({ sha: head });
+          if (endpoint.endsWith("/pulls")) return Response.json([]);
+          if (endpoint.endsWith("/branches")) {
+            return Response.json(Array.from({ length: 25 }, (_, i) => ({ name: "dev-" + i, commit: { sha: installed } })));
+          }
           requests.push(String(url));
           return Response.json({ status: "ahead", ahead_by: 1, behind_by: 0, files: [{ filename: "src/solver.cpp" }] });
         },
       });
+      // The configured target may be absent from the first page of branches.
+      assert.deepEqual((await sync.syncRemoteRefs()).errors, []);
+      assert.equal(fx.controller.getStatus().remote_commit_sha, head);
+      // The installed-to-head comparison alone cannot establish that the package changed.
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
       await sync.syncMissingDiffs();
       assert.deepEqual(requests, [`https://api.github.com/repos/MateuszZelent/fullmag/compare/${rolledBack}...${head}`]);
       const snap = fx.controller.getStatus();

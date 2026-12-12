@@ -252,32 +252,36 @@ export class GitHubRemoteSync {
       readonly source: "github_api";
     }> = [];
 
-    // 1. Fetch default master commit details (with commit_date & message)
-    try {
-      const masterCommit = await this.ghGetJson<{
-        sha: string;
-        commit?: {
-          message?: string;
-          committer?: { date?: string };
-          author?: { date?: string };
-        };
-      }>(`/repos/${this.config.repo}/commits/master`);
-      if (masterCommit?.sha && COMMIT_SHA_RE.test(masterCommit.sha)) {
-        const title = (masterCommit.commit?.message ?? "").split(/\r?\n/)[0] ?? null;
-        const commitDate =
-          masterCommit.commit?.committer?.date ?? masterCommit.commit?.author?.date ?? null;
-        batch.push({
-          ref_name: "master",
-          ref_kind: "branch",
-          commit_sha: masterCommit.sha,
-          commit_date: commitDate,
-          commit_title: title,
-          source: "github_api",
-        });
-        refsSynced += 1;
+    // The Hub target can be outside the first page of branches. Resolve it
+    // directly, just once for installations that track the default master.
+    const tracked = new Set(["master", this.extraDiffRefName ?? "master"]);
+    for (const branch of tracked) {
+      try {
+        const branchCommit = await this.ghGetJson<{
+          sha: string;
+          commit?: {
+            message?: string;
+            committer?: { date?: string };
+            author?: { date?: string };
+          };
+        }>(`/repos/${this.config.repo}/commits/${encodeURIComponent(branch)}`);
+        if (branchCommit?.sha && COMMIT_SHA_RE.test(branchCommit.sha)) {
+          const title = (branchCommit.commit?.message ?? "").split(/\r?\n/)[0] ?? null;
+          const commitDate =
+            branchCommit.commit?.committer?.date ?? branchCommit.commit?.author?.date ?? null;
+          batch.push({
+            ref_name: branch,
+            ref_kind: "branch",
+            commit_sha: branchCommit.sha,
+            commit_date: commitDate,
+            commit_title: title,
+            source: "github_api",
+          });
+          refsSynced += 1;
+        }
+      } catch (err) {
+        errors.push(`${branch}: ${err instanceof Error ? err.message : String(err)}`);
       }
-    } catch (err) {
-      errors.push(`master: ${err instanceof Error ? err.message : String(err)}`);
     }
 
     // 2. Fetch tracked branches
@@ -289,7 +293,7 @@ export class GitHubRemoteSync {
         for (const br of branches) {
           const sha = br.commit?.sha?.trim();
           if (!br.name || !sha || !COMMIT_SHA_RE.test(sha)) continue;
-          if (br.name === "master") continue; // already synced with commit_date/title
+          if (batch.some((ref) => ref.ref_name === br.name)) continue; // already synced with commit_date/title
           batch.push({
             ref_name: br.name,
             ref_kind: "branch",
