@@ -31,6 +31,7 @@ import {
   resolveTestRepositoryLayout,
   validateModeAndScope,
   validateScenarioDraftInput,
+  VALID_TOKEN_SCOPES,
   workerTypeForMode,
   type ActorRole,
   type AlignedSeriesChannel,
@@ -56,6 +57,7 @@ import {
   type BuildIdentitySnapshot,
   type CampaignDagEdgeRecord,
   type CampaignDagNodeRecord,
+  type CatalogTier,
   type CertifiedAttemptResult,
   type CheckoutTrendPoint,
   type CiIngestRunRequest,
@@ -63,6 +65,7 @@ import {
   type CommitDiffRecord,
   type ComparisonCampaignRecord,
   type ConvergenceOrderSeries,
+  type CreateApiTokenInput,
   type CreateCampaignInput,
   type DeclarativeCatalogEntry,
   type DraftCriteriaEvalRequest,
@@ -96,6 +99,7 @@ import {
   type ProductArea,
   type ProvenanceCompleteness,
   type ProvisionerCheckoutInfo,
+  type RbacRole,
   type ReconcileAttemptInput,
   type ReferenceArtifactInput,
   type ReferenceArtifactRecord,
@@ -145,6 +149,7 @@ import {
   type TestSuiteInput,
   type TestSuiteRecord,
   type UiScope,
+  type UserRecord,
   type UserSessionRecord,
   type ValidationCacheLookupResult,
   type Verdict,
@@ -381,6 +386,27 @@ const VALID_VERDICTS: ReadonlySet<Verdict> = new Set<Verdict>([
   "timed_out",
   "cancelled",
 ]);
+
+const VALID_RBAC_ROLES: ReadonlySet<RbacRole> = new Set<RbacRole>([
+  "viewer",
+  "member",
+  "scientific_reviewer",
+  "admin",
+]);
+
+function isRbacRole(value: unknown): value is RbacRole {
+  return typeof value === "string" && VALID_RBAC_ROLES.has(value as RbacRole);
+}
+
+const VALID_CATALOG_TIERS: ReadonlySet<CatalogTier> = new Set<CatalogTier>([
+  "exploratory",
+  "pr_gate",
+  "release_gate",
+]);
+
+function isCatalogTier(value: unknown): value is CatalogTier {
+  return typeof value === "string" && VALID_CATALOG_TIERS.has(value as CatalogTier);
+}
 
 function parseLeaseTtlSeconds(raw: unknown): number {
   if (raw === undefined) {
@@ -1424,6 +1450,11 @@ export class TestLabStore {
           : String(row.repo_suite_key),
       watch_paths: parsedWatch,
       catalog_managed: Boolean(Number(row.catalog_managed ?? 0)),
+      catalog_tier: isCatalogTier(row.catalog_tier) ? row.catalog_tier : "exploratory",
+      archived_at:
+        row.archived_at === null || row.archived_at === undefined ? null : String(row.archived_at),
+      archived_by:
+        row.archived_by === null || row.archived_by === undefined ? null : String(row.archived_by),
       source_kind:
         row.source_kind === "mx3" || row.source_kind === "fullmag_python"
           ? (row.source_kind as StudySourceKind)
@@ -1631,9 +1662,15 @@ export class TestLabStore {
   }
 
   private prepareDraftWithInlineReferences(
-    input: ScenarioDraftInput,
+    rawInput: ScenarioDraftInput,
     fallbackAuthor: string,
   ): ScenarioDraftInput {
+    const input: ScenarioDraftInput =
+      rawInput.execution_adapter === undefined && rawInput.target === "fullmag-repo-unit"
+        ? { ...rawInput, execution_adapter: "repo_command" }
+        : rawInput.execution_adapter === undefined && rawInput.target === "github-actions"
+          ? { ...rawInput, execution_adapter: "external_ci" }
+          : rawInput;
     const inlineRefs = Array.isArray(input.inline_references) ? input.inline_references : [];
     const registeredByName = new Map<string, ReferenceArtifactRecord>();
     for (const ref of inlineRefs) {
@@ -1734,6 +1771,12 @@ export class TestLabStore {
       typeof input.author === "string" && input.author.trim().length > 0
         ? input.author.trim()
         : "operator";
+    if (input.catalog_tier !== undefined && !isCatalogTier(input.catalog_tier)) {
+      throw new ValidationError(
+        "Nieprawidłowa wartość catalog_tier (dozwolone: exploratory, pr_gate, release_gate).",
+      );
+    }
+    const catalogTier: CatalogTier = input.catalog_tier ?? "exploratory";
     const sourceKind: StudySourceKind | null =
       input.source_kind === "mx3" || input.source_kind === "fullmag_python"
         ? input.source_kind
@@ -1764,6 +1807,7 @@ export class TestLabStore {
       source_commit: sourceCommit,
       authoring_session_id: authoringSessionId,
       client_id: clientId,
+      ...(input.catalog_tier ? { catalog_tier: catalogTier } : {}),
       ...(sourceKind ? { source_kind: sourceKind } : {}),
       ...(studyFamily ? { study_family: studyFamily } : {}),
     });
@@ -1810,8 +1854,8 @@ export class TestLabStore {
             active_version_id, latest_version_id, latest_version_number,
             test_level, purposes_json, product_area, evidence_tier,
             execution_adapter, requested_lane, repo_suite_key, watch_paths_json,
-            catalog_managed, source_kind, study_family, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            catalog_managed, catalog_tier, source_kind, study_family, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           manifest.scenario_id,
@@ -1831,6 +1875,7 @@ export class TestLabStore {
           taxonomy.repo_suite_key,
           JSON.stringify(taxonomy.watch_paths),
           taxonomy.catalog_managed ? 1 : 0,
+          catalogTier,
           sourceKind,
           studyFamily,
           now,
@@ -2103,6 +2148,10 @@ export class TestLabStore {
             ? "pending_verification"
             : existingScenario.status;
 
+      const nextCatalogTier: CatalogTier = isCatalogTier(input.catalog_tier)
+        ? input.catalog_tier
+        : existingScenario.catalog_tier;
+
       this.db
         .prepare(
           `UPDATE scenarios
@@ -2110,7 +2159,7 @@ export class TestLabStore {
                  latest_version_number = ?, test_level = ?, purposes_json = ?,
                  product_area = ?, evidence_tier = ?, execution_adapter = ?,
                  requested_lane = ?, repo_suite_key = ?, watch_paths_json = ?,
-                 catalog_managed = ?, source_kind = ?, study_family = ?, updated_at = ?
+                 catalog_managed = ?, catalog_tier = ?, source_kind = ?, study_family = ?, updated_at = ?
            WHERE scenario_id = ?`,
         )
         .run(
@@ -2129,6 +2178,7 @@ export class TestLabStore {
           taxonomy.repo_suite_key,
           JSON.stringify(taxonomy.watch_paths),
           taxonomy.catalog_managed ? 1 : 0,
+          nextCatalogTier,
           sourceKind,
           studyFamily,
           now,
@@ -9049,13 +9099,19 @@ export class TestLabStore {
   // ── FullMagValid Hub: Users, Sessions, Machine API Tokens, Dedup Lookup & GitHub Issues ──
 
   private mapUser(row: Record<string, unknown>): AuthUserRecord {
+    const rbacRole: RbacRole = isRbacRole(row.rbac_role)
+      ? row.rbac_role
+      : row.role === "admin"
+        ? "admin"
+        : "member";
     return {
       user_id: String(row.user_id),
       github_id: Number(row.github_id),
       github_login: String(row.github_login),
       display_name: row.display_name === null || row.display_name === undefined ? null : String(row.display_name),
       avatar_url: row.avatar_url === null || row.avatar_url === undefined ? null : String(row.avatar_url),
-      role: row.role === "admin" ? "admin" : "member",
+      role: rbacRole === "admin" || row.role === "admin" ? "admin" : "member",
+      rbac_role: rbacRole,
       created_at: String(row.created_at),
       updated_at: String(row.updated_at),
       last_login_at: String(row.last_login_at),
@@ -9077,6 +9133,7 @@ export class TestLabStore {
       worker_type:
         row.worker_type === "runner-solver" || row.worker_type === "runner-ui" ? row.worker_type : null,
       allowed_environment_ids: JSON.parse(String(row.allowed_environments_json || "[]")) as string[],
+      expires_at: row.expires_at === null || row.expires_at === undefined ? null : String(row.expires_at),
       created_at: String(row.created_at),
       last_used_at: row.last_used_at === null || row.last_used_at === undefined ? null : String(row.last_used_at),
       revoked_at: row.revoked_at === null || row.revoked_at === undefined ? null : String(row.revoked_at),
@@ -9107,22 +9164,30 @@ export class TestLabStore {
     readonly display_name?: string | null;
     readonly avatar_url?: string | null;
     readonly role?: HubUserRole;
-  }): AuthUserRecord {
+    readonly is_bootstrap_admin?: boolean;
+  }): UserRecord {
     const now = nowIso();
     const login = input.github_login.trim();
-    if (!login || !Number.isInteger(input.github_id) || input.github_id <= 0) {
+    if (!login || !Number.isInteger(input.github_id) || input.github_id === 0 || input.github_id < -1) {
       throw new ValidationError("Nieprawidłowe dane użytkownika GitHub.");
     }
+    const isBootstrapAdmin = input.is_bootstrap_admin === true || input.role === "admin";
     const existing = this.db
       .prepare("SELECT * FROM users WHERE github_id = ?")
       .get(input.github_id) as Record<string, unknown> | undefined;
 
     if (existing) {
-      const nextRole: HubUserRole = input.role ?? (existing.role === "admin" ? "admin" : "member");
+      const existingRbacRole: RbacRole = isRbacRole(existing.rbac_role)
+        ? existing.rbac_role
+        : existing.role === "admin"
+          ? "admin"
+          : "member";
+      const nextRbacRole: RbacRole = isBootstrapAdmin ? "admin" : existingRbacRole;
+      const nextRole: HubUserRole = nextRbacRole === "admin" ? "admin" : "member";
       this.db
         .prepare(
           `UPDATE users
-           SET github_login = ?, display_name = ?, avatar_url = ?, role = ?, updated_at = ?, last_login_at = ?
+           SET github_login = ?, display_name = ?, avatar_url = ?, role = ?, rbac_role = ?, updated_at = ?, last_login_at = ?
            WHERE user_id = ?`,
         )
         .run(
@@ -9130,6 +9195,7 @@ export class TestLabStore {
           input.display_name ?? null,
           input.avatar_url ?? null,
           nextRole,
+          nextRbacRole,
           now,
           now,
           String(existing.user_id),
@@ -9141,12 +9207,13 @@ export class TestLabStore {
     }
 
     const userId = `usr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-    const role: HubUserRole = input.role ?? "member";
+    const rbacRole: RbacRole = isBootstrapAdmin ? "admin" : "member";
+    const role: HubUserRole = rbacRole === "admin" ? "admin" : "member";
     this.db
       .prepare(
         `INSERT INTO users (
-          user_id, github_id, github_login, display_name, avatar_url, role, created_at, updated_at, last_login_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          user_id, github_id, github_login, display_name, avatar_url, role, rbac_role, created_at, updated_at, last_login_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         userId,
@@ -9155,6 +9222,7 @@ export class TestLabStore {
         input.display_name ?? null,
         input.avatar_url ?? null,
         role,
+        rbacRole,
         now,
         now,
         now,
@@ -9163,6 +9231,29 @@ export class TestLabStore {
       .prepare("SELECT * FROM users WHERE user_id = ?")
       .get(userId) as Record<string, unknown>;
     return this.mapUser(created);
+  }
+
+  setUserRbacRole(userId: string, rbacRole: RbacRole): UserRecord {
+    if (!isRbacRole(rbacRole)) {
+      throw new ValidationError(
+        "Nieprawidłowa rola RBAC (dozwolone: viewer, member, scientific_reviewer, admin).",
+      );
+    }
+    const existing = this.db
+      .prepare("SELECT * FROM users WHERE user_id = ?")
+      .get(userId) as Record<string, unknown> | undefined;
+    if (!existing) {
+      throw new NotFoundError(`Nie znaleziono użytkownika '${userId}'.`);
+    }
+    const legacyRole: HubUserRole = rbacRole === "admin" ? "admin" : "member";
+    const now = nowIso();
+    this.db
+      .prepare("UPDATE users SET rbac_role = ?, role = ?, updated_at = ? WHERE user_id = ?")
+      .run(rbacRole, legacyRole, now, userId);
+    const updated = this.db
+      .prepare("SELECT * FROM users WHERE user_id = ?")
+      .get(userId) as Record<string, unknown>;
+    return this.mapUser(updated);
   }
 
   createUserSession(
@@ -9206,7 +9297,7 @@ export class TestLabStore {
     const row = this.db
       .prepare(
         `SELECT s.session_id, s.user_id, s.expires_at, s.revoked_at, s.created_at AS session_created_at, s.last_seen_at,
-                u.github_id, u.github_login, u.display_name, u.avatar_url, u.role,
+                u.github_id, u.github_login, u.display_name, u.avatar_url, u.role, u.rbac_role,
                 u.created_at AS user_created_at, u.updated_at AS user_updated_at, u.last_login_at
          FROM user_sessions s
          JOIN users u ON u.user_id = s.user_id
@@ -9220,6 +9311,12 @@ export class TestLabStore {
     const now = nowIso();
     this.db.prepare("UPDATE user_sessions SET last_seen_at = ? WHERE session_id = ?").run(now, String(row.session_id));
 
+    const rbacRole: RbacRole = isRbacRole(row.rbac_role)
+      ? row.rbac_role
+      : row.role === "admin"
+        ? "admin"
+        : "member";
+
     return {
       user: {
         user_id: String(row.user_id),
@@ -9227,7 +9324,8 @@ export class TestLabStore {
         github_login: String(row.github_login),
         display_name: row.display_name === null ? null : String(row.display_name),
         avatar_url: row.avatar_url === null ? null : String(row.avatar_url),
-        role: row.role === "admin" ? "admin" : "member",
+        role: rbacRole === "admin" || row.role === "admin" ? "admin" : "member",
+        rbac_role: rbacRole,
         created_at: String(row.user_created_at),
         updated_at: String(row.user_updated_at),
         last_login_at: String(row.last_login_at),
@@ -9270,29 +9368,23 @@ export class TestLabStore {
     }
   }
 
-  createApiToken(input: {
-    readonly owner_user_id: string;
-    readonly label: string;
-    readonly scopes: readonly ApiTokenScope[];
-    readonly worker_id?: string | null;
-    readonly worker_type?: "runner-solver" | "runner-ui" | null;
-    readonly allowed_environment_ids?: readonly string[];
-  }): { readonly rawToken: string; readonly token: ApiTokenRecord } {
+  createApiToken(
+    input: CreateApiTokenInput,
+  ): { readonly rawToken: string; readonly token: ApiTokenRecord; readonly record: ApiTokenRecord } {
     const label = typeof input.label === "string" ? input.label.trim() : "";
     if (!label) {
       throw new ValidationError("Pole label tokenu jest wymagane.");
     }
-    const validScopes = new Set<ApiTokenScope>([
-      "worker:solver",
-      "worker:ui",
-      "provisioner",
-      "reporter",
-      "operator",
-    ]);
-    const scopes = Array.from(new Set(input.scopes.filter((s): s is ApiTokenScope => validScopes.has(s))));
-    if (scopes.length === 0) {
+    const validScopes = new Set<string>(VALID_TOKEN_SCOPES);
+    if (!Array.isArray(input.scopes) || input.scopes.length === 0) {
       throw new ValidationError("Token musi posiadać co najmniej jeden zakres uprawnień (scope).");
     }
+    for (const s of input.scopes) {
+      if (typeof s !== "string" || !validScopes.has(s)) {
+        throw new ValidationError(`Nieprawidłowy zakres tokenu API: '${String(s)}'.`);
+      }
+    }
+    const scopes = Array.from(new Set(input.scopes));
     const workerId = input.worker_id?.trim() || null;
     const workerType = input.worker_type ?? null;
     if (workerType !== null && workerType !== "runner-solver" && workerType !== "runner-ui") {
@@ -9302,6 +9394,22 @@ export class TestLabStore {
       throw new ValidationError("Token workera wymaga worker_id oraz worker_type.");
     }
     const now = nowIso();
+    let expiresAt: string | null;
+    if (input.expires_at === undefined) {
+      expiresAt = new Date(Date.parse(now) + 90 * 86_400_000).toISOString();
+    } else if (input.expires_at === null) {
+      expiresAt = null;
+    } else if (typeof input.expires_at === "string") {
+      const trimmedExp = input.expires_at.trim();
+      const parsedExp = Date.parse(trimmedExp);
+      if (!trimmedExp || Number.isNaN(parsedExp)) {
+        throw new ValidationError("Pole expires_at musi być prawidłowym znacznikiem czasu ISO-8601 lub null.");
+      }
+      expiresAt = new Date(parsedExp).toISOString();
+    } else {
+      throw new ValidationError("Pole expires_at musi być prawidłowym znacznikiem czasu ISO-8601 lub null.");
+    }
+
     const tokenId = `tok_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const rawToken = `fmv_${randomBytes(32).toString("base64url")}`;
     const tokenPrefix = rawToken.slice(0, 12);
@@ -9312,8 +9420,8 @@ export class TestLabStore {
       .prepare(
         `INSERT INTO api_tokens (
           token_id, owner_user_id, label, token_prefix, token_hash, scopes_json,
-          worker_id, worker_type, allowed_environments_json, created_at, last_used_at, revoked_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+          worker_id, worker_type, allowed_environments_json, expires_at, created_at, last_used_at, revoked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
       )
       .run(
         tokenId,
@@ -9325,6 +9433,7 @@ export class TestLabStore {
         workerId,
         workerType,
         JSON.stringify(allowedEnvs),
+        expiresAt,
         now,
       );
 
@@ -9335,7 +9444,8 @@ export class TestLabStore {
          WHERE t.token_id = ?`,
       )
       .get(tokenId) as Record<string, unknown>;
-    return { rawToken, token: this.mapApiToken(row) };
+    const record = this.mapApiToken(row);
+    return { rawToken, token: record, record };
   }
 
   listApiTokens(ownerUserId?: string): ApiTokenRecord[] {
@@ -9370,6 +9480,12 @@ export class TestLabStore {
       )
       .get(tokenHash) as Record<string, unknown> | undefined;
     if (!row) return null;
+    if (row.expires_at !== null && row.expires_at !== undefined) {
+      const expiresAtMs = Date.parse(String(row.expires_at));
+      if (Number.isNaN(expiresAtMs) || expiresAtMs <= Date.now()) {
+        return null;
+      }
+    }
     const now = nowIso();
     this.db.prepare("UPDATE api_tokens SET last_used_at = ? WHERE token_id = ?").run(now, String(row.token_id));
     return this.mapApiToken({ ...row, last_used_at: now });
@@ -13646,6 +13762,12 @@ export class TestLabStore {
         entry.entrypoint_source ??
         entry.package_files?.[expectedEntrypoint] ??
         "# Managed by declarative FullMagValid catalog\n";
+      if (entry.catalog_tier !== undefined && !isCatalogTier(entry.catalog_tier)) {
+        throw new ValidationError(
+          `Nieprawidłowa wartość catalog_tier w katalogu deklaratywnym dla '${entry.scenario_id}'.`,
+        );
+      }
+      const catalogTier: CatalogTier = entry.catalog_tier ?? "pr_gate";
       const draft: ScenarioDraftInput = {
         scenario_id: entry.scenario_id,
         title: entry.title,
@@ -13673,6 +13795,7 @@ export class TestLabStore {
         repo_suite_key: entry.repo_suite_key ?? null,
         watch_paths: entry.watch_paths ?? [],
         catalog_managed: true,
+        catalog_tier: catalogTier,
       };
 
       const existing = this.getScenario(entry.scenario_id);
@@ -13686,10 +13809,10 @@ export class TestLabStore {
           this.db
             .prepare(
               `UPDATE scenarios
-                  SET status = 'active', active_version_id = ?, catalog_managed = 1, updated_at = ?
+                  SET status = 'active', active_version_id = ?, catalog_managed = 1, catalog_tier = ?, updated_at = ?
                 WHERE scenario_id = ?`,
             )
-            .run(createdDetail.latest_version_id, now, createdDetail.scenario_id);
+            .run(createdDetail.latest_version_id, catalogTier, now, createdDetail.scenario_id);
         });
         created += 1;
         continue;
@@ -13705,19 +13828,21 @@ export class TestLabStore {
         resolvedDraft.package_files,
       );
       const nextPkgSha = computePackageSha256(validation.manifest_yaml, extraFiles);
+      const nextTaxonomy = resolveScenarioTaxonomy(resolvedDraft, validation.manifest!);
       const metadataSame =
-        existing.test_level === entry.test_level &&
-        existing.product_area === entry.product_area &&
-        existing.evidence_tier === entry.evidence_tier &&
-        existing.execution_adapter === entry.execution_adapter &&
-        existing.requested_lane === (entry.requested_lane ?? null) &&
-        existing.repo_suite_key === (entry.repo_suite_key ?? null) &&
+        existing.catalog_tier === catalogTier &&
+        existing.test_level === nextTaxonomy.test_level &&
+        existing.product_area === nextTaxonomy.product_area &&
+        existing.evidence_tier === nextTaxonomy.evidence_tier &&
+        existing.execution_adapter === nextTaxonomy.execution_adapter &&
+        existing.requested_lane === nextTaxonomy.requested_lane &&
+        existing.repo_suite_key === nextTaxonomy.repo_suite_key &&
         (existing.source_kind ?? null) === (entry.source_kind ?? null) &&
         (existing.study_family ?? null) === (entry.study_family ?? null) &&
         JSON.stringify(existing.latest_version.default_variants ?? []) ===
           JSON.stringify(entry.default_variants ?? []) &&
-        JSON.stringify(existing.purposes) === JSON.stringify(entry.purposes) &&
-        JSON.stringify(existing.watch_paths) === JSON.stringify(entry.watch_paths ?? []);
+        JSON.stringify(existing.purposes) === JSON.stringify(nextTaxonomy.purposes) &&
+        JSON.stringify(existing.watch_paths) === JSON.stringify(nextTaxonomy.watch_paths);
 
       if (existing.latest_version.package_sha256 === nextPkgSha && metadataSame) {
         unchanged += 1;
@@ -13733,10 +13858,10 @@ export class TestLabStore {
         this.db
           .prepare(
             `UPDATE scenarios
-                SET status = 'active', active_version_id = ?, catalog_managed = 1, updated_at = ?
+                SET status = 'active', active_version_id = ?, catalog_managed = 1, catalog_tier = ?, updated_at = ?
               WHERE scenario_id = ?`,
           )
-          .run(res.version.version_id, now, entry.scenario_id);
+          .run(res.version.version_id, catalogTier, now, entry.scenario_id);
       });
       updated += 1;
     }

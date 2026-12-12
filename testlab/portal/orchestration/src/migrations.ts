@@ -1126,9 +1126,152 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE attempt_numeric_metrics ADD COLUMN gpu_model TEXT;
     `,
   },
+  {
+    id: "012_fullmagvalid_v4_platform_and_stage_recorder",
+    sql: `
+      -- 1. Trwała kolejka provisionera z oddzielnym szybkim pasem cleanup/reconcile i TTL dzierżawy
+      CREATE TABLE IF NOT EXISTS provision_jobs (
+        job_id TEXT PRIMARY KEY,
+        attempt_id TEXT REFERENCES run_attempts(attempt_id) ON DELETE CASCADE,
+        node_id TEXT NOT NULL,
+        lane TEXT NOT NULL CHECK (lane IN ('build_up', 'cleanup', 'reconcile', 'fast_rpc')),
+        priority INTEGER NOT NULL DEFAULT 50,
+        status TEXT NOT NULL DEFAULT 'queued' CHECK (
+          status IN ('queued', 'claimed', 'completed', 'failed', 'cancelled')
+        ),
+        slot_id TEXT,
+        requested_commit_sha TEXT,
+        payload_json TEXT NOT NULL,
+        result_json TEXT,
+        error_code TEXT,
+        error_detail TEXT,
+        claimed_by TEXT,
+        lease_expires_at TEXT,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_provision_jobs_claim
+        ON provision_jobs(node_id, lane, status, priority DESC, created_at ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_provision_jobs_lease
+        ON provision_jobs(status, lease_expires_at)
+        WHERE status = 'claimed';
+
+      -- 2. Rejestr slotów valid-slot-1..K na węzłach wykonawczych
+      CREATE TABLE IF NOT EXISTS provision_slots (
+        node_id TEXT NOT NULL,
+        slot_id TEXT NOT NULL,
+        compose_project TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (
+          state IN ('empty', 'preparing', 'warm_idle', 'promoting_frontend', 'leased', 'resetting', 'evicting', 'quarantined_blocked')
+        ),
+        current_commit_sha TEXT,
+        frontend_ready INTEGER NOT NULL DEFAULT 0 CHECK (frontend_ready IN (0, 1)),
+        leased_attempt_id TEXT,
+        leased_recorder_session_id TEXT,
+        free_disk_bytes INTEGER,
+        block_reason TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (node_id, slot_id)
+      );
+
+      -- 3. Sesje interaktywnego nagrywania UI (Mode A + Mode B)
+      CREATE TABLE IF NOT EXISTS ui_recorder_sessions (
+        recorder_session_id TEXT PRIMARY KEY,
+        scenario_id TEXT NOT NULL REFERENCES scenarios(scenario_id) ON DELETE CASCADE,
+        base_version_id TEXT REFERENCES scenario_versions(version_id),
+        mode TEXT NOT NULL CHECK (mode IN ('local_headed', 'remote_stream')),
+        node_id TEXT NOT NULL DEFAULT 'local_workstation',
+        slot_id TEXT,
+        target_commit_sha TEXT NOT NULL,
+        webgl_profile TEXT NOT NULL DEFAULT 'swiftshader' CHECK (webgl_profile IN ('swiftshader', 'nvidia_egl')),
+        viewport_spec TEXT NOT NULL DEFAULT '1440x900',
+        seal_modifier TEXT NOT NULL DEFAULT 'ctrl' CHECK (seal_modifier IN ('ctrl', 'alt')),
+        background_tracking TEXT NOT NULL DEFAULT 'track' CHECK (background_tracking IN ('track', 'ignore_explore')),
+        status TEXT NOT NULL DEFAULT 'provisioning' CHECK (
+          status IN ('provisioning', 'dirty_prep', 'recording', 'saving', 'closed', 'failed')
+        ),
+        auto_seed_captured INTEGER NOT NULL DEFAULT 0 CHECK (auto_seed_captured IN (0, 1)),
+        draft_ui_seed_json TEXT,
+        draft_ui_stages_json TEXT NOT NULL DEFAULT '[]',
+        custom_blocks_json TEXT NOT NULL DEFAULT '{}',
+        owner_user_id TEXT NOT NULL,
+        lease_expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      -- 4. Rozszerzenie werdyktu UI (GuardianSuite), wieloetapowej proweniencji, archiwizacji i katalogu Git vs Exploratory
+      ALTER TABLE scenarios ADD COLUMN catalog_tier TEXT NOT NULL DEFAULT 'exploratory'
+        CHECK (catalog_tier IN ('exploratory', 'pr_gate', 'release_gate'));
+      ALTER TABLE scenarios ADD COLUMN archived_at TEXT;
+      ALTER TABLE scenarios ADD COLUMN archived_by TEXT;
+
+      ALTER TABLE scenario_versions ADD COLUMN ui_seed_json TEXT;
+      ALTER TABLE scenario_versions ADD COLUMN ui_stages_json TEXT;
+      ALTER TABLE scenario_versions ADD COLUMN ui_guardian_policy_json TEXT;
+      ALTER TABLE scenario_versions ADD COLUMN webgl_profile TEXT;
+
+      ALTER TABLE lab_runs ADD COLUMN functional_verdict TEXT;
+      ALTER TABLE lab_runs ADD COLUMN visual_hygiene TEXT
+        CHECK (visual_hygiene IS NULL OR visual_hygiene IN ('clean', 'warning', 'failed', 'not_applicable'));
+      ALTER TABLE lab_runs ADD COLUMN guardian_summary_json TEXT;
+
+      ALTER TABLE run_attempts ADD COLUMN functional_verdict TEXT;
+      ALTER TABLE run_attempts ADD COLUMN visual_hygiene TEXT
+        CHECK (visual_hygiene IS NULL OR visual_hygiene IN ('clean', 'warning', 'failed', 'not_applicable'));
+      ALTER TABLE run_attempts ADD COLUMN guardian_summary_json TEXT;
+      ALTER TABLE run_attempts ADD COLUMN stages_provenance_json TEXT;
+      ALTER TABLE run_attempts ADD COLUMN fem_gpu_receipt_json TEXT;
+
+      -- 5. Zespołowy RBAC, zasada dwóch par oczu, wygasanie tokenów i dziennik audytu bezpieczeństwa
+      ALTER TABLE users ADD COLUMN rbac_role TEXT NOT NULL DEFAULT 'member'
+        CHECK (rbac_role IN ('viewer', 'member', 'scientific_reviewer', 'admin'));
+      UPDATE users SET rbac_role = role;
+
+      ALTER TABLE api_tokens ADD COLUMN expires_at TEXT;
+
+      CREATE TABLE IF NOT EXISTS scientific_reviews (
+        review_id TEXT PRIMARY KEY,
+        scenario_id TEXT NOT NULL REFERENCES scenarios(scenario_id) ON DELETE CASCADE,
+        version_id TEXT NOT NULL REFERENCES scenario_versions(version_id) ON DELETE CASCADE,
+        review_kind TEXT NOT NULL CHECK (review_kind IN ('criteria_change_approval', 'exploratory_fidelity_waiver')),
+        author_user_id TEXT NOT NULL,
+        reviewer_user_id TEXT NOT NULL CHECK (reviewer_user_id <> author_user_id),
+        rationale TEXT NOT NULL,
+        diff_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS security_audit_log (
+        audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        actor_kind TEXT NOT NULL CHECK (actor_kind IN ('user', 'api_token', 'system')),
+        actor_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT,
+        ip_address TEXT,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_security_audit_created
+        ON security_audit_log(created_at DESC);
+
+      -- 6. Indeks pokrywający dla szybkiej paginacji kursorowej GET /api/runs
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_cursor
+        ON lab_runs(created_at DESC, lab_run_id DESC);
+    `,
+  },
 ];
 
-export function applyMigrations(db: DatabaseSync): void {
+export function applyMigrations(
+  db: DatabaseSync,
+  options?: { readonly throughMigrationId?: string },
+): void {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA busy_timeout = 5000;");
@@ -1143,7 +1286,12 @@ export function applyMigrations(db: DatabaseSync): void {
   const applied = new Set(appliedRows.map((r) => r.id));
 
   for (const migration of MIGRATIONS) {
-    if (applied.has(migration.id)) continue;
+    if (applied.has(migration.id)) {
+      if (options?.throughMigrationId && migration.id === options.throughMigrationId) {
+        break;
+      }
+      continue;
+    }
     if (migration.disableForeignKeys) {
       db.exec("PRAGMA foreign_keys = OFF;");
     }
@@ -1173,6 +1321,9 @@ export function applyMigrations(db: DatabaseSync): void {
           `Migration ${migration.id} left foreign key violations: ${JSON.stringify(fkViolations)}`,
         );
       }
+    }
+    if (options?.throughMigrationId && migration.id === options.throughMigrationId) {
+      break;
     }
   }
 }
