@@ -39,6 +39,31 @@ grid spacing or mesh size before running a template on your device.
 :width: 100%
 ```
 
+## Import a model or a surface
+
+Choose **Import** and check the report for the file you opened.
+
+| File | What to expect |
+|---|---|
+| FullMag project (`.fms`) | Restores the project, results and history. |
+| Python script (`.py`) | Review the source before running it. The import takes a single file, so keep the script self-contained. |
+| MuMax3 script (`.mx3`) | Supports a subset of the language, including simple geometry, uniform parameters, grid settings, bias fields, relaxation and time evolution. Check the reported line numbers for unsupported statements before comparing results. |
+| STL surface (`.stl`) | Choose the length unit and scale. The surface supplies geometry only. |
+
+The import list also shows OOMMF `.mif` and COMSOL `.mph`. This build
+has no importer for either format.
+
+## MicroLab sessions and tasks
+
+From a local workspace, open **Home → Settings → Integrations** and turn
+on **Enable MicroLab**. Choose **Generate token in MicroLab**, paste the
+CLI token into the account form and select **Sign in**.
+
+Open **MicroLab** to see your active **Interactive sessions** and **Tasks**.
+The lists show status and job identifiers. This view is read-only.
+Reloading the tab signs you out. To connect directly to a FullMag server,
+use the separate **Remote backend** tile.
+
 ## Open a saved result
 
 Choose **Analyze Studio**. Start with an empty workspace, enter a simulation
@@ -88,10 +113,13 @@ Check **Active simulations** to find the connected session. Follow
 | Responsibility | Repository path | Stable symbol |
 |---|---|---|
 | Start screen shell & workspace integration | `apps/control-room/src/modules/start/StartScreen.tsx` | `StartScreen` |
-| Left navigation rail & shortcuts | `apps/control-room/src/modules/start/rail/StartRail.tsx` | `StartRail`, `RAIL_SECTIONS` |
-| Problem/template/import launch tiles | `apps/control-room/src/modules/start/home/LaunchTiles.tsx` | `LaunchTiles`, `LAUNCH_TILES` |
+| Left navigation rail & shortcuts | `apps/control-room/src/modules/start/rail/StartRail.tsx` | `StartRail` |
+| Problem/template/import launch tiles | `apps/control-room/src/modules/start/home/LaunchTiles.tsx` | `LaunchTiles` |
 | Checkpoint recovery card | `apps/control-room/src/modules/start/home/ContinueCard.tsx` | `ContinueCard` |
 | Open sessions in current instance | `apps/control-room/src/modules/start/home/ActiveSessions.tsx` | `ActiveSessions` |
 | Sibling instance discovery list | `apps/control-room/src/modules/start/home/OtherInstances.tsx` | `OtherInstances` |
 | Template script preview & project creation | `apps/control-room/src/modules/start/inspector/TemplateDetails.tsx` | `TemplateDetails` |
 | Tab routing & `?port=` resolution | `apps/control-room/src/kernel/layout/tabRoutes.ts` | `parseTabRoute`, `formatTabRoute` |
+| Import availability | `apps/control-room/src/modules/start/model/importFormats.ts` | `IMPORT_FORMATS` |
+| Optional account | `apps/control-room/src/modules/start/sections/MicroLabAccountSettings.tsx` | `MicroLabAccountSettings` |
+| Sessions and tasks | `apps/control-room/src/modules/start/sections/MicroLabSection.tsx` | `MicroLabSection` |

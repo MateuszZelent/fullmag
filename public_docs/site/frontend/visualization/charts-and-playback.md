@@ -50,6 +50,18 @@ The available tools depend on the source and the quantities it contains.
 | **FMR & Resonance** | Inspect a spectrum, fit peaks or compare the response across a field sweep. |
 | **Postprocess** | Choose a time window and transform for a trajectory, or apply a recipe to a folder of runs. |
 
+## Optional analysis panels
+
+Use **+** on the analysis sidebar to show or hide optional panels.
+These previews list compatible data and link to the tools that prepare it.
+
+- **Transmission S₂₁(f)** links to **Postprocess** for spectra from two ports.
+- **Magnon Optics / Ray Tracing** opens the **2D IFC** view in **Dispersion**
+  for contours of constant frequency.
+- **Nonlinear STO** links to **Postprocess** for a spectrogram or a vortex
+  core trajectory. To solve for a periodic orbit from the model, use the
+  {doc}`Python stages </tutorials/eigensolve>`.
+
 ## Read a spectrum
 
 For a time trace, check the sampling interval and duration. They set the
@@ -92,3 +104,4 @@ working with a trajectory outside Control Room.
 | Spectrum and mode fields | `apps/control-room/src/modules/analysis-eigensolve/eigensolveAnalysisPlugin.tsx` | `eigensolveAnalysisPlugin` |
 | Trajectory analysis | `apps/control-room/src/modules/analysis-postprocess/postprocessAnalysisPlugin.tsx` | `postprocessAnalysisPlugin` |
 | Saved runs and trajectories | `apps/control-room/src/modules/start/OpenSavedRunForm.tsx` | `OpenSavedRunForm` |
+| Optional panels | `apps/control-room/src/modules/analysis-postprocess/optionalPluginsCatalog.ts` | `OPTIONAL_ANALYZE_MANIFESTS` |

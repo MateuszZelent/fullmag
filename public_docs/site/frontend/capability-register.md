@@ -23,7 +23,8 @@ Python. A Python API feature is browser-editable only when Control Room provides
 
 | Area | Where to find it | Status and limits | Main source |
 |---|---|---|---|
-| Start screen, templates, imports and recent work | **Home** | `implemented`. STL import and read-only script preview are available. Opening a local script depends on the desktop script host. | `StartScreen`, `LaunchTiles` |
+| Start screen, templates, imports and recent work | **Home** | `implemented`. FullMag archives, self-contained Python scripts, STL and a subset of MuMax3 are supported. Opening a local script depends on the desktop script host. | `StartScreen`, `LaunchTiles` |
+| MicroLab | **Home → Settings → Integrations**, then **MicroLab** | `inspection-only`. View your active sessions and tasks after signing in. | `MicroLabSection` |
 | Workspace navigation | Top bar, ribbon, Explorer and Command Search (`Ctrl+Shift+P`) | `implemented`. The `Definitions` and `Automation` ribbon tabs remain hidden. | `AppMenuBar`, `RibbonModule`, `EXPLORER_TABS` |
 | Geometry | **Model → Objects → Geometry** | `implemented`. Create primitives, import STL, combine shapes, make arrays, and edit placement. Rotate and Scale ribbon buttons are disabled. | `GeometryObjectInspectorPanel`, `GeometryStackEditor` |
 | Materials and physics modules | Object **Material** and **Physics** inspectors; Material Library | `partial`. Common magnetic, elastic, magnetoelastic, finite-strain and piezoelectric settings have editors. Callable spatial fields remain Python-only. | `ObjectMaterialInspectorPanel`, `ElasticityModuleCard`, `PiezoelectricModuleCard` |
@@ -41,6 +42,7 @@ Python. A Python API feature is browser-editable only when Control Room provides
 | Area | Where to find it | Status and limits | Main source |
 |---|---|---|---|
 | Analyze Studio | **Home → Analyze Studio** | `implemented` for saved runs, folders and trajectories. Available tools depend on the data. | `OpenSavedRunForm` |
+| Optional analysis panels | **Analyze → +** | `partial`. Previews for transmission, magnon optics and nonlinear oscillators link to the relevant analysis tools. | `OPTIONAL_ANALYZE_MANIFESTS` |
 | Linear eigensolve | **Analyze → Eigensolve**, opened from an eigenmode result | `implemented` for published spectra and mode fields. Select modes, filter by wavevector, compare fields, and inspect overlap and stiffness diagnostics. This view does not run the solver. | `eigensolveAnalysisPlugin`, `EigenmodeSpectrumCard`, `OverlapMatrixCard` |
 | Dispersion, FMR and time-series analysis | **Analyze → Dispersion**, **FMR & Resonance**, **Hysteresis**, and charts | `implemented` for plots of time traces, Fourier-derived $S(k,f)$, modal dispersion and driven response results. | `dispersionAnalysisPlugin`, `AnalysisPlotsView`, `FmrResponseSweepInspectorPanel` |
 | 3D viewport | **3D View** and **Results** ribbon tabs | `implemented`. Shows fields, geometry, meshes, mode overlays, clipping, and PNG export. Rendering does not certify mesh quality. | `Viewport3DModule`, `ObjectVisualizationController` |

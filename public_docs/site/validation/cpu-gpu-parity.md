@@ -120,12 +120,14 @@ precision (`FP64`). See {ref}`numerical-methods-performance-fem-gpu-demag`,
   attestation `augmented_floquet_cudss_cuda`), verified on RTX 4080 SUPER via
   `fem_gpu_k0_modal_petsc_slepc_contract` (`alloc=0, h2d=0, sync=0`, complex dense-oracle & DtN/KPath
   symbolic reuse) and live `c1` `gpu_modal_device_krylov` (`24` modes / `14 848` DOFs in `12.4 s`,
-  `43 803` CUPTI records, `0` host transfers/allocations) in **PR #688**. The later Control Room run on an RTX 4080 SUPER (`dc8590c75b`) covered
-28 modes at $k=0$ and 60 modes along a five-point $\Gamma \to Y$ path.
-The maximum residuals were `1.23e-12` and `9.31e-11` respectively. These
-measurements apply to the reported antidot cell. They leave the separate
-61-point COMSOL comparison open. See {doc}`qualification-status` and
-{doc}`mumag-standard-problems` for both geometries.
+  `43 803` CUPTI records, `0` host transfers/allocations) in **PR #688**.
+
+The {doc}`December Control Room test summary <qualification-status>`
+reports 28 modes at $k=0$ and 60 modes along a five-point $\Gamma \to Y$
+path on an RTX 4080 SUPER. The reported maximum residuals are `1.23e-12`
+and `9.31e-11`. The original runs are unavailable for independent checks
+in the repository. The separate {doc}`61-point COMSOL comparison <mumag-standard-problems>`
+remains open.
 
 The {doc}`nonlinear orbit and Floquet stability examples <../tutorials/eigensolve>`
 require FEM CPU. Spatial Floquet boundaries in a linear GPU calculation

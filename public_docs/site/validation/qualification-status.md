@@ -156,17 +156,20 @@ The open-airbox Robin calculation at $k=0$ uses
 frequency-window checks and the memory limit for sparse shifts. PR #688
 covers the CPU SLEPc controls and a native single-wave-vector Floquet test.
 
-The December 2026 Control Room test (`dc8590c75b`, RTX 4080 SUPER) used a
-1 µm Permalloy antidot cell with 7,030 local nodes. It saved the mode fields
-and displayed the spectra in Control Room.
+The [December 2026 test summary](https://github.com/MateuszZelent/fullmag/commit/87956cbaf8b75807e1fde269c497506a8e722a24)
+reports the following Control Room results for a 1 µm Permalloy antidot
+cell with 7,030 local nodes on an RTX 4080 SUPER. The cited
+[solver revision](https://github.com/MateuszZelent/fullmag/commit/dc8590c75b902f9d77ebea39452d221be7affa7d)
+identifies a fix for publishing Floquet results. The summary includes no
+raw run archive for independent verification of these figures.
 
 | Calculation | Modes returned | Maximum residual | Time |
 |---|---|---|---|
 | FMR at $k=0$ | 28 of 28 | `1.23e-12` | 26.1 s |
 | Five points along $\Gamma \to Y$ | 60 of 60 | `9.31e-11` | 74.4 s |
 
-At the zone centre the dispersion and FMR calculations agreed to five
-digits. See {doc}`cpu-gpu-parity` for device checks and
+The report gives agreement to five digits between the dispersion and FMR
+calculations at the zone centre. See {doc}`cpu-gpu-parity` for device checks and
 {doc}`mumag-standard-problems` for the separate 61-point COMSOL comparison.
 For finite amplitudes and coupled modes, see the
 {doc}`spectral examples <../tutorials/eigensolve>`.

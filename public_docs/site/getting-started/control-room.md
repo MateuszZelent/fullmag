@@ -14,6 +14,10 @@ start a new FDM or FEM simulation, choose **From template**, or open a
 running session under **Active simulations**. This is also where you can
 find a study you control from {doc}`interactive-python`.
 
+To work with a saved run, choose **Analyze Studio**. The
+{doc}`start screen guide <../frontend/control-room/start-screen>` covers
+file imports, remote backends and the optional MicroLab account.
+
 ```{figure} /_static/images/ui/start-screen-hub-overview.png
 :alt: FullMag Control Room Start Screen Workspace Hub
 :class: fm-ui-figure
@@ -74,7 +78,7 @@ The status bar shows the active device and mesh status.
 |---|---|
 | Examine a local feature | Rotate the 3D view or cut an XY, XZ or YZ section in **Planar 2D**. |
 | Check relaxation | Follow the energy and torque. Compare the final value with the requested tolerance. |
-| Inspect a resonance | Select a saved mode in **Results** and compare its spatial profile with the spectrum. |
+| Inspect a resonance | Open the spectrum in **Analyze → Eigensolve** and select a mode to view its saved profile. |
 | Reuse the model in Python | Choose **File → Save canonical copy as…** and check the exported study. |
 
 ```{figure} /_static/images/ui/charts-dispersion-and-fmr-spectrum.png

@@ -144,6 +144,17 @@ For local FEM mesh generation, install the matching Python extras with
 See [installation](https://fullmag.mzelent.pl/getting-started/installation.html)
 for more options.
 
+## Inspect saved results
+
+Open **Home → Analyze Studio** to compare runs or process a trajectory.
+For a saved eigenmode spectrum, choose **Eigensolve** and select a mode
+to see its field profile. The [analysis guide](https://fullmag.mzelent.pl/frontend/visualization/charts-and-playback.html)
+also covers time traces, hysteresis, FMR and dispersion.
+
+The [start screen guide](https://fullmag.mzelent.pl/frontend/control-room/start-screen.html)
+explains how to import models, connect to a remote FullMag backend and
+view your MicroLab sessions and tasks.
+
 ## Live Python
 
 Use a regular Python shell or notebook to work with the current session.
@@ -175,6 +186,7 @@ shows how to edit the model, relax it and stop a run when a condition is met.
 | [apps/control-room](apps/control-room/) | Browser interface |
 | [crates/fullmag-ir](crates/fullmag-ir/) and [crates/fullmag-plan](crates/fullmag-plan/) | Physical model (`ProblemIR`) and solver selection |
 | [crates](crates/) and [backends](backends/) | Session API, runtime, native solvers and output |
+| [testlab](testlab/) | FullMagValid, the team’s solver and UI validation platform |
 | [tests/standard_problems](tests/standard_problems/) | Reference cases and comparisons |
 | [public_docs/site](public_docs/site/) | Sphinx documentation, [physics](https://fullmag.mzelent.pl/physics/index.html) and [numerical methods](https://fullmag.mzelent.pl/numerical-methods/index.html) |
 
