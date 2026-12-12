@@ -502,17 +502,18 @@ znaczników, a obie pary realizują tę samą translację o $+L$ wzdłuż osi
 $x$. Weryfikacja obejmuje położenia ścian, identyfikatory znaczników
 i ich zgodność w planie i manifeście Floqueta.
 
-| Sektor | Niezależny promień spektralny |
-| --- | ---: |
-| $Q=0$ | 0,917244672217 |
-| $Q=100\,\mathrm{rad/m}$ | 0,917244672233 |
-| $Q=+\pi/(2L)$ | 0,894639255042 |
-| $Q=-\pi/(2L)$ | 0,894639255042 |
+| Sektor | Promień z monodromii | Promień FEM CPU | Największy błąd z 6 mnożników |
+| --- | ---: | ---: | ---: |
+| $Q=0$ | 0,917244672217 | 0,917244672216 | $9{,}77\cdot10^{-13}$ |
+| $Q=100\,\mathrm{rad/m}$ | 0,917244672233 | 0,917244672233 | $4{,}01\cdot10^{-11}$ |
+| $Q=+\pi/(2L)$ | 0,894639255042 | 0,894639255042 | $3{,}34\cdot10^{-11}$ |
+| $Q=-\pi/(2L)$ | 0,894639255042 | 0,894639255042 | $2{,}67\cdot10^{-11}$ |
 
 Dla promieni spektralnych checker wymaga błędu bezwzględnego nie większego niż $5\cdot10^{-4}$.
-Jest to około $3\cdot10^9$ razy więcej niż zmierzona różnica
-monodromia–Hill $1{,}68\cdot10^{-13}$, a zarazem około 19 razy mniej
-niż zmiana promienia $0{,}009762$ przy skali operatora demagnetyzacji 2.
+W tym przebiegu różnica między promieniami FEM CPU i bezpośrednio całkowanej
+monodromii wyniosła najwyżej $7{,}41\cdot10^{-13}$.
+Podwojenie operatora demagnetyzacji zmienia promień o $0{,}009762$,
+czyli około 19 razy więcej niż dopuszczalny błąd.
 Osobno wymagamy zgodności sześciu zespolonych mnożników w każdym
 sektorze z błędem bezwzględnym do $10^{-6}$. Dopasowanie jeden do jednego
 uwzględnia krotności. Testy obejmują zmianę argumentu bez zmiany modułu,
@@ -529,9 +530,20 @@ stycznych po całym okresie. Linearyzacja w tym kroku dotyczy
 perturbacji wokół znalezionej orbity. Wynik referencyjny jest niezależny
 od macierzy Hilla i od przyjętej w solverze bazy Fouriera.
 
-Natywny test C++ dla dwóch czworościanów przeszedł w zarządzanym
-środowisku MFEM/SLEPc. Pełny przebieg PALC z demagnetyzacją i czterema
-sektorami pozostaje do weryfikacji **NOT VERIFIED**.
+Natywny test C++ dla dwóch czworościanów oraz pełny przykład
+`examples/validation/fem_forced_2b_bloch_demag.py` przeszły w zarządzanym
+środowisku MFEM/SLEPc 12 grudnia 2026 r. na wersji `1fc06969ca11395bd1e37497c06e4275801651e2`.
+FEM CPU wyznaczył pięć punktów FRC. Największe względne residuum
+pełnego LLG wyniosło około $3{,}57\cdot10^{-11}$. Dla punktu 0
+przy $13{,}9\,\mathrm{GHz}$ niezależne rozwiązanie odtwarza każdą
+składową zapisanej orbity z błędem do $6{,}66\cdot10^{-14}$.
+Błąd zamknięcia w czasie nie przekroczył $3{,}84\cdot10^{-13}$.
+Maksymalna względna różnica widm dla obcięć Hilla 3 i 4 wyniosła
+$5{,}39\cdot10^{-12}$. Dla każdego niezerowego $Q$ natywny certyfikat
+potwierdził obecność przyrostu demagnetyzacji z okresowego Poissona
+z zewnętrznym warunkiem Dirichleta. Wszystkie cztery promienie są
+mniejsze od jedności. Wniosek o zaniku perturbacji dotyczy tego punktu,
+czterech wektorów modulacji i badanej dyskretyzacji.
 
 (limitations)=
 
