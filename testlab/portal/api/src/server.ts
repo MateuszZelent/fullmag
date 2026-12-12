@@ -560,6 +560,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         logFilePath: path.resolve(process.cwd(), "updater.log"),
       },
     });
+  // Health describes the process that started this server, even if a deployment
+  // moves a different build stamp into the same path while it is still running.
+  const runningBuild = hubUpdater.readInstalledBuild();
   githubRemoteSync.setOnIngestedRun(async (run) => {
     if (githubIssuesSync.enabled) {
       await githubIssuesSync.onRunCompleted(run, null);
@@ -824,7 +827,6 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         // API routes
         if (pathname.startsWith("/api/")) {
           if (method === "GET" && pathname === "/api/health") {
-            const installedBuild = hubUpdater.readInstalledBuild();
             replyJson(200, {
               status: "ok",
               service: "fullmagvalid-portal",
@@ -832,8 +834,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               auth_mode: authMode,
               github_issues_enabled: githubIssuesSync.enabled,
               started_at: serverStartedAt,
-              hub_commit_sha: installedBuild.commit_sha,
-              hub_built_at: installedBuild.built_at,
+              hub_commit_sha: runningBuild.commit_sha,
+              hub_built_at: runningBuild.built_at,
             });
             return;
           }

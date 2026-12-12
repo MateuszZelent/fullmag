@@ -282,6 +282,38 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
     }
   });
 
+  it("checks both Hub comparisons in the first batch even when they are also old scenario revisions", async () => {
+    const fx = createTestHubFixture();
+    try {
+      const installed = "a".repeat(40);
+      const rejected = "b".repeat(40);
+      const head = "c".repeat(40);
+      writeFileSync(fx.buildFilePath, JSON.stringify({ commit_sha: installed, branch: "master" }));
+      writeFileSync(fx.statusFilePath, JSON.stringify({ state: "rolled_back", failed_target_sha: rejected }));
+      fx.store.upsertRemoteRef({ ref_name: "master", ref_kind: "branch", commit_sha: head, source: "github_api" });
+      const history = Array.from({ length: 20 }, (_, i) => i.toString(16).padStart(40, "0"));
+      fx.store.getMissingDiffPairs = () =>
+        [...history, installed, rejected].map((base_sha) => ({ base_sha, head_sha: head }));
+      const requests: string[] = [];
+      const sync = new GitHubRemoteSync({
+        store: fx.store,
+        config: { repo: "MateuszZelent/fullmag", token: "fixture", syncIntervalS: 60 },
+        getExtraDiffBaseShas: () => fx.controller.getUpdateDiffBaseShas(),
+        fetchImpl: async (url) => {
+          requests.push(new URL(String(url)).pathname.split("/compare/")[1]);
+          return Response.json({ status: "ahead", ahead_by: 1, files: [{ filename: "testlab/package.json" }] });
+        },
+      });
+
+      const result = await sync.syncMissingDiffs("master", 3);
+      assert.equal(result.diffsSynced, 3);
+      assert.deepEqual(requests, [installed, rejected, history[0]].map((sha) => sha + "..." + head));
+      assert.equal(fx.controller.getStatus().auto_update_eligible, true);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   it("does not automatically redeploy a rolled-back Hub after unrelated commits", async () => {
     const targetBranch = "release/hub";
     const fx = createTestHubFixture({ targetBranch });
@@ -406,11 +438,14 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
 
       const httpsHeaders = { "X-Forwarded-Proto": "https" };
 
-      // Health exposes installed hub_commit_sha
+      // Replacing a directory must not make an old process claim the next build.
+      writeFileSync(fx.buildFilePath, JSON.stringify({ commit_sha: "f".repeat(40), branch: "master" }));
       const healthRes = await fetch(`${base}/api/health`, { headers: httpsHeaders });
       assert.equal(healthRes.status, 200);
-      const healthBody = (await healthRes.json()) as { hub_commit_sha: string | null };
+      const healthBody = (await healthRes.json()) as { hub_commit_sha: string | null; hub_built_at: string | null };
       assert.equal(healthBody.hub_commit_sha, shaInstalled);
+      assert.equal(healthBody.hub_built_at, "2026-12-08T09:30:00.000Z");
+      writeFileSync(fx.buildFilePath, JSON.stringify({ commit_sha: shaInstalled, branch: "master" }));
 
       // Unauthenticated -> 401
       const anonRes = await fetch(`${base}/api/admin/hub-update/status`, { headers: httpsHeaders });

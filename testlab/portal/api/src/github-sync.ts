@@ -407,23 +407,24 @@ export class GitHubRemoteSync {
     if (!this.config.token) {
       return { diffsSynced: 0, errors };
     }
-    const pairs = [...this.store.getMissingDiffPairs(refName)];
+    // A Hub revision can also appear far down the scenario history. Reserve its
+    // position before deduplicating so the batch limit cannot starve the updater.
+    const pairs = new Map<string, { base_sha: string; head_sha: string }>();
     const remoteRef = this.store.getRemoteRef(this.extraDiffRefName ?? refName);
     if (remoteRef && this.getExtraDiffBaseShas) {
       const headSha = remoteRef.commit_sha.toLowerCase();
-      const existingKeys = new Set(pairs.map((p) => `${p.base_sha}..${p.head_sha}`));
       for (const rawBase of this.getExtraDiffBaseShas()) {
         const base = rawBase.trim().toLowerCase();
         if (!COMMIT_SHA_RE.test(base) || base === headSha) continue;
-        const key = `${base}..${headSha}`;
-        if (existingKeys.has(key)) continue;
         if (!this.store.getCommitDiff(base, headSha)) {
-          existingKeys.add(key);
-          pairs.unshift({ base_sha: base, head_sha: headSha });
+          pairs.set(`${base}..${headSha}`, { base_sha: base, head_sha: headSha });
         }
       }
     }
-    for (const pair of pairs.slice(0, maxPairs)) {
+    for (const pair of this.store.getMissingDiffPairs(refName)) {
+      pairs.set(`${pair.base_sha}..${pair.head_sha}`, pair);
+    }
+    for (const pair of [...pairs.values()].slice(0, maxPairs)) {
       try {
         const diff = await this.compareCommits(pair.base_sha, pair.head_sha);
         if (diff) diffsSynced += 1;
