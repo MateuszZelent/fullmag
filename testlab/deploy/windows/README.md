@@ -54,7 +54,7 @@ Po jednorazowym uruchomieniu `install-hub.ps1` w górnym pasku Hubu (widoczne wy
 - **Aktualizuj Hub teraz (`origin/master`)** — uruchamia systemowe zadanie `FullMagValid-Updater` (`F:\FullMagValid\bin\update-hub.ps1`), które:
   1. pobiera z GitHub API wyłącznie scalony `origin/master` (dokładny 40-znakowy SHA) i rozpakowuje tylko `testlab/`,
   2. buduje wersję w `F:\FullMagValid\app-next`, przygotowuje przenośne pakiety `@testlab/*` i sprawdza importy API, gdy dotychczasowy Hub nadal działa,
-  3. tworzy kopię zapasową SQLite (`VACUUM INTO`) w `F:\FullMagValid\data\backups\`,
+  3. sprawdza migawkę utworzoną przez [SQLite Online Backup API](https://www.sqlite.org/backup.html) za pomocą `PRAGMA quick_check` i publikuje samodzielny plik w `F:\FullMagValid\data\backups\`,
   4. przenosi `app` do `app-prev` i `app-next` do `app`, uruchamia serwer i przez maksymalnie 30 sekund sprawdza w `/api/health` nazwę usługi, status, czas startu procesu i SHA wydania,
   5. **automatycznie wycofuje zmianę** po błędzie podmiany, uruchomienia lub weryfikacji. Status `rolled_back` oznacza, że poprzedni Hub ponownie odpowiada.
 - **Automatyczna aktualizacja** uruchamia się po wykryciu zmian w `testlab/**` na docelowej gałęzi. Domyślnie czeka na pustą kolejkę. Po wycofaniu wersji Hub wymaga potwierdzonej zmiany w `testlab/**` także względem wycofanego commita. Przy braku pełnego porównania nadal można ponowić próbę ręcznie.
@@ -72,6 +72,12 @@ Invoke-RestMethod 'http://127.0.0.1:4180/api/health' | Select-Object service, st
 ```
 
 Po udanym wdrożeniu `state` ma wartość `succeeded`, a `hub_commit_sha` jest taki sam jak `target_sha`. Przy wycofaniu widoczny jest SHA przywróconej wersji. Podczas diagnostyki zachowaj `app-prev`, katalogi nieudanych prób w `staging` i kopie SQLite.
+
+### Przerwanie zadania podczas tworzenia kopii
+
+Harmonogram ogranicza czas całej aktualizacji do 30 minut. Przed zatrzymaniem serwera aktualizator sprawdza, czy pozostały co najmniej trzy minuty na podmianę, obie próby uruchomienia i ewentualny powrót. Hub rozlicza limit 35 minut na rozpoznanie przerwanej próby od jej początku, niezależnie od ostatniej zmiany etapu.
+
+Nowy skrypt zapisuje kopię w katalogu roboczym z członem `.partial-` w nazwie. Do pięciu ostatnich kopii wlicza tylko opublikowane pliki bez towarzyszącego dziennika. Po zatrzymaniu starszego aktualizatora plik z sąsiednim `-journal` może być niekompletny. Przed użyciem kopii do odzyskiwania sprawdź jej spójność.
 
 ## Logi i diagnostyka
 

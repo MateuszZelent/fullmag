@@ -496,14 +496,14 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       });
       fx.controller.updateSettings({ auto_update_enabled: true, auto_update_only_when_idle: true });
 
-      // Simulate Task Scheduler hard-killing the updater while state='building'
+      // The scheduler limits the entire job, even when it reached a new phase shortly before termination.
       writeFileSync(
         fx.statusFilePath,
         JSON.stringify({
-          state: "building",
+          state: "backing_up",
           triggered_by: "auto-updater",
-          started_at: "2026-12-11T09:10:00.000Z",
-          updated_at: "2026-12-11T09:15:00.000Z",
+          started_at: "2026-12-11T09:24:00.000Z",
+          updated_at: "2026-12-11T09:47:00.000Z",
           finished_at: null,
           target_sha: shaStuck,
           failed_target_sha: null,
@@ -512,12 +512,12 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
         "utf8",
       );
 
-      // 45 minutes later (> 35 min STALE_ACTIVE_STATE_MS): must report failed, NOT idle!
+      // 36 minutes since launch, only 13 minutes since the last status update.
       const staleSnap = fx.controller.getStatus();
       assert.equal(staleSnap.in_progress, false);
       assert.equal(staleSnap.updater_state, "failed");
       assert.equal(staleSnap.last_failed_target_sha, shaStuck);
-      assert.match(staleSnap.last_error ?? "", /building/);
+      assert.match(staleSnap.last_error ?? "", /backing_up/);
 
       // Auto-updater must persist failed state and refuse to retry-loop the same SHA
       const auto1 = await fx.controller.maybeAutoUpdate();
@@ -578,7 +578,7 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
     }
   });
 
-  it("extracts and executes the Windows update-hub.ps1 SQLite VACUUM INTO helper cleanly via node:sqlite", () => {
+  it("publishes a standalone Windows Hub backup with committed WAL data and rejects missing inputs", () => {
     const hereDir = path.dirname(fileURLToPath(import.meta.url));
     const ps1Path = path.resolve(hereDir, "../../../deploy/windows/update-hub.ps1");
     const ps1Source = readFileSync(ps1Path, "utf8");
@@ -601,15 +601,31 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       store.close();
 
       writeFileSync(scriptPath, hereStringMatch[1], "utf8");
-      execFileSync(process.execPath, ["--no-warnings", scriptPath, srcDbPath, dstDbPath], {
-        stdio: "pipe",
-      });
-
+      const backup = (src: string, dst: string) =>
+        execFileSync(process.execPath, ["--no-warnings", scriptPath, src, dst], { stdio: "pipe" });
+      const missing = path.join(dir, "missing.sqlite");
+      assert.throws(() => backup(missing, dstDbPath));
+      assert.equal(existsSync(missing), false);
+      assert.equal(existsSync(dstDbPath), false);
+      const writer = new DatabaseSync(srcDbPath);
+      try {
+        writer.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
+        writer.exec("CREATE TABLE probe(value TEXT); INSERT INTO probe VALUES ('committed')");
+        writer.exec("BEGIN; INSERT INTO probe VALUES ('pending')");
+        backup(srcDbPath, dstDbPath);
+        writer.exec("COMMIT");
+        assert.throws(() => backup(srcDbPath, dstDbPath));
+      } finally {
+        writer.close();
+      }
       assert.equal(existsSync(dstDbPath), true);
+      assert.equal(existsSync(dstDbPath + "-wal"), false);
+      assert.equal(existsSync(dstDbPath + "-journal"), false);
       const verifyDb = new DatabaseSync(dstDbPath);
       try {
         const integrity = verifyDb.prepare("PRAGMA integrity_check").get() as { integrity_check: string };
         assert.equal(integrity.integrity_check, "ok");
+        assert.deepEqual(verifyDb.prepare("SELECT value FROM probe").all().map(row => row.value), ["committed"]);
       } finally {
         verifyDb.close();
       }

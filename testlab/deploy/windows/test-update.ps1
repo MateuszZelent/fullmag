@@ -17,6 +17,7 @@ foreach ($statement in $ast.EndBlock.Statements) {
 }
 
 $nodeExe = (Get-Command node.exe).Source
+$utf8NoBom = [Text.UTF8Encoding]::new($false)
 $DataRoot = Join-Path ([IO.Path]::GetTempPath()) ("FullMagValid swap " + [guid]::NewGuid())
 $appDir = Join-Path $DataRoot "app"
 $appNextDir = Join-Path $DataRoot "app-next"
@@ -26,6 +27,7 @@ $logsDir = Join-Path $DataRoot "logs"
 $script:child = $null
 $script:failStart = $false
 $script:RollbackVerified = $false
+$updateClock = [Diagnostics.Stopwatch]::StartNew()
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $listener.Start()
 $port = $listener.LocalEndpoint.Port
@@ -56,6 +58,9 @@ require("node:http").createServer((req, res) => {
 function Save-UpdateStatus([string]$State) { }
 function Write-UpdaterLog([string]$Message) { Write-Host $Message }
 function Get-ScheduledTask([string]$TaskName, [string]$TaskPath) {
+    if ($TaskName -eq "FullMagValid-Updater") {
+        return [PSCustomObject]@{ Settings = @{ ExecutionTimeLimit = "PT30M" } }
+    }
     Assert-True ($TaskName -eq "FullMagValid-Server" -and $TaskPath -eq "\") "Unexpected task lookup"
     return [PSCustomObject]@{ Actions = @([PSCustomObject]@{ Arguments = '-File "' + $script:wrapper + '"' }) }
 }
@@ -106,6 +111,13 @@ try {
     }
     $queued.triggered_by = "admin"
     Assert-QueuedTarget $queued $other
+    Confirm-SwapDeadline ([TimeSpan]::FromMinutes(10))
+    try {
+        Confirm-SwapDeadline ([TimeSpan]::FromMinutes(29))
+        throw "Started a swap too close to the task deadline"
+    } catch {
+        if ($_.Exception.Message -notmatch "insufficient time") { throw }
+    }
 
     $script:wrapper = Join-Path $DataRoot "bin\run-server.ps1"
     Assert-HubTask -TaskName "FullMagValid-Server" -Wrapper $wrapper
@@ -145,7 +157,12 @@ try {
     Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $new -InstalledSha $old
     Assert-True (Wait-LocalHealth -Port $port -MaxSeconds 5 -ExpectedSha $new) "Swapped build failed"
     if ($PreparedBuild) {
-        Assert-True (Test-Path -LiteralPath (Join-Path $DataRoot "data\hub.sqlite")) "The real API did not open its isolated database"
+        $database = Join-Path $DataRoot "data\hub.sqlite"
+        Assert-True (Test-Path -LiteralPath $database) "The real API did not open its isolated database"
+        $snapshot = Join-Path $DataRoot "pre-update's backup.sqlite"
+        New-HubBackup -Source $database -Destination $snapshot -Staging $stagingDir
+        Assert-True (Test-Path -LiteralPath $snapshot) "Online backup failed"
+        Assert-True (-not (Test-Path -LiteralPath "$snapshot-wal")) "Snapshot needs an external WAL file"
     }
 
     # Simulate the legacy installation's absolute workspace junction into what is now the live app.

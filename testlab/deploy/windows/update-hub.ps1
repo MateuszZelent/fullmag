@@ -10,7 +10,7 @@
   - Downloads the exact 40-char commit zipball from GitHub API and extracts ONLY '<root>/testlab/'
     with strict path-traversal validation.
   - Builds in an isolated staging directory (F:\FullMagValid\app-next) while the live Hub keeps serving.
-  - Takes an online SQLite backup (VACUUM INTO) before swapping directories.
+  - Takes and validates an online SQLite backup before swapping directories.
   - Performs an atomic directory swap (app -> app-prev, app-next -> app), restarts FullMagValid-Server,
     verifies http://127.0.0.1:<port>/api/health, and AUTOMATICALLY ROLLS BACK to app-prev on failure.
 #>
@@ -22,6 +22,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+$updateClock = [Diagnostics.Stopwatch]::StartNew()
 # Disable Windows PowerShell 5.1 console progress bar updates (which slow Invoke-WebRequest by 10-50x).
 $ProgressPreference = "SilentlyContinue"
 
@@ -452,6 +453,75 @@ function Confirm-StagedHub([string]$Path) {
     } "Failed to normalize ACLs on $Path" | Out-Null
 }
 
+function New-HubBackup([string]$Source, [string]$Destination, [string]$Staging) {
+    $backupScriptPath = Join-Path $Staging "sqlite-backup-$PID.cjs"
+    $backupScriptBody = @'
+'use strict';
+const { existsSync, linkSync, mkdtempSync, rmSync } = require('node:fs');
+const { join } = require('node:path');
+const { DatabaseSync, backup } = require('node:sqlite');
+
+async function createBackup(src, dst) {
+  if (!src || !dst || existsSync(dst)) throw new Error('Expected a source and an unused backup path');
+  const temp = mkdtempSync(dst + '.partial-');
+  const file = join(temp, 'snapshot.db');
+  try {
+    const db = new DatabaseSync(src, { readOnly: true, timeout: 10000 });
+    try {
+      // Pin the WAL read snapshot. Copy pages in one step so writes from the
+      // running Hub cannot repeatedly restart an incremental backup.
+      db.exec('BEGIN');
+      const { page_count: pages } = db.prepare('PRAGMA page_count').get();
+      if (!pages) throw new Error('Empty Hub database');
+      const copied = await backup(db, file, { rate: Math.min(pages, 0x7fffffff) });
+      if (copied !== pages) throw new Error('Incomplete Hub backup');
+    } finally {
+      db.close();
+    }
+
+    const snapshot = new DatabaseSync(file);
+    try {
+      const mode = snapshot.prepare('PRAGMA journal_mode=DELETE').get();
+      if (mode.journal_mode !== 'delete' || snapshot.prepare('PRAGMA quick_check(1)').get().quick_check !== 'ok') {
+        throw new Error('SQLite snapshot validation failed');
+      }
+    } finally {
+      snapshot.close();
+    }
+    // Publish only the validated file on the same NTFS volume, without overwriting
+    // an existing backup. An interrupted write never appears as a final .sqlite.
+    linkSync(file, dst);
+  } finally {
+    rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+createBackup(...process.argv.slice(2)).catch((error) => {
+  console.error(error.message);
+  process.exitCode = 1;
+});
+'@
+    try {
+        Write-Utf8NoBom -Path $backupScriptPath -Content $backupScriptBody
+        Write-UpdaterLog "Creating online SQLite backup: $Destination"
+        Invoke-NativeChecked {
+            & $nodeExe --no-warnings $backupScriptPath $Source $Destination
+        } "Online SQLite backup failed" | Out-Null
+    } finally {
+        Remove-Item -Force -LiteralPath $backupScriptPath -ErrorAction SilentlyContinue
+    }
+}
+
+function Confirm-SwapDeadline([TimeSpan]$Elapsed) {
+    $task = Get-ScheduledTask -TaskName "FullMagValid-Updater" -TaskPath "\" -ErrorAction SilentlyContinue
+    if (-not $task -or -not $task.Settings.ExecutionTimeLimit) { return }
+    $limit = [Xml.XmlConvert]::ToTimeSpan($task.Settings.ExecutionTimeLimit)
+    # Reserve both startup probes, four retried directory moves and service control.
+    if ($limit -gt [TimeSpan]::Zero -and ($limit - $Elapsed).TotalSeconds -lt 180) {
+        throw "Task Scheduler leaves insufficient time to switch and roll back safely. The current Hub is still running."
+    }
+}
+
 function Switch-HubBuild([string]$RootPath, [int]$Port, [string]$TargetSha, [string]$InstalledSha) {
     $live = Join-Path $RootPath "app"
     $next = Join-Path $RootPath "app-next"
@@ -469,6 +539,7 @@ function Switch-HubBuild([string]$RootPath, [int]$Port, [string]$TargetSha, [str
         Remove-HubTree -Path $previous
     }
 
+    Confirm-SwapDeadline $updateClock.Elapsed
     $previousMoved = $false
     $candidateMoved = $false
     try {
@@ -564,7 +635,6 @@ $triggeredBy = if ($existingStatus -and $existingStatus.triggered_by) { [string]
 $script:TargetSha = $null
 $script:BackupPath = $null
 $script:ActiveZipPath = $null
-$script:ActiveBackupScript = $null
 $script:RollbackVerified = $false
 $script:StagingCreated = $false
 $script:FailedTargetSha = if ($existingStatus -and $existingStatus.failed_target_sha) { [string]$existingStatus.failed_target_sha } else { $null }
@@ -768,47 +838,27 @@ try {
     Write-Utf8NoBom -Path (Join-Path $appNextDir ".hub-build.json") -Content ($buildStamp | ConvertTo-Json -Depth 4)
     Write-UpdaterLog "Staged build succeeded for $shortSha."
 
-    # 4. Create online SQLite backup via Node built-in node:sqlite (VACUUM INTO)
+    # 4. Create and verify a standalone snapshot through the SQLite Online Backup API.
     # Write a clean temporary .cjs helper using a single-quoted here-string to avoid PS 5.1 quote-stripping bugs.
     Save-UpdateStatus -State "backing_up"
     if (Test-Path -LiteralPath $dbPath) {
         $stampTs = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss")
         $backupFile = Join-Path $backupsDir "pre-update-$stampTs-$shortSha.sqlite"
-        $dbPathFwd = $dbPath.Replace("\", "/")
-        $backupFwd = $backupFile.Replace("\", "/")
-        $backupScriptPath = Join-Path $stagingDir "sqlite-backup-$PID.cjs"
-        $script:ActiveBackupScript = $backupScriptPath
-        $backupScriptBody = @'
-'use strict';
-const { DatabaseSync } = require('node:sqlite');
-const [src, dst] = process.argv.slice(2);
-if (!src || !dst) {
-  console.error('Usage: sqlite-backup.cjs <src> <dst>');
-  process.exit(2);
-}
-const db = new DatabaseSync(src);
-try {
-  db.exec('PRAGMA busy_timeout = 10000;');
-  const escaped = dst.replace(/'/g, "''");
-  db.exec("VACUUM INTO '" + escaped + "'");
-} finally {
-  db.close();
-}
-'@
-        Write-Utf8NoBom -Path $backupScriptPath -Content $backupScriptBody
-        Write-UpdaterLog "Creating online SQLite backup: $backupFile"
-        Invoke-NativeChecked {
-            & $nodeExe --no-warnings $backupScriptPath $dbPathFwd $backupFwd
-        } "Online SQLite backup failed" | Out-Null
-        Remove-Item -Force -LiteralPath $backupScriptPath -ErrorAction SilentlyContinue
-        $script:ActiveBackupScript = $null
+        New-HubBackup -Source $dbPath -Destination $backupFile -Staging $stagingDir
         $script:BackupPath = $backupFile
 
-        # Keep only the 5 newest pre-update backups
-        $oldBackups = @(Get-ChildItem -LiteralPath $backupsDir -Filter "pre-update-*.sqlite" -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -Skip 5)
+        # Exclude incomplete files left by older updaters and snapshots still in use.
+        $oldBackups = @(Get-ChildItem -LiteralPath $backupsDir -Filter "pre-update-*.sqlite" -File |
+            Where-Object {
+                $_.Name -match '^pre-update-\d{8}-\d{6}-[a-f0-9]{10}\.sqlite$' -and
+                -not (Test-Path -LiteralPath ($_.FullName + "-journal")) -and
+                -not (Test-Path -LiteralPath ($_.FullName + "-wal"))
+            } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -Skip 5)
         foreach ($ob in $oldBackups) {
             Remove-Item -Force -LiteralPath $ob.FullName -ErrorAction SilentlyContinue
         }
+    } else {
+        throw "Installed Hub database missing at $dbPath. Refusing to swap without a backup."
     }
 
     # 5. Switch only after the staging checks and backup are complete.
@@ -837,9 +887,6 @@ try {
 } finally {
     if ($script:ActiveZipPath -and (Test-Path -LiteralPath $script:ActiveZipPath)) {
         Remove-Item -Force -LiteralPath $script:ActiveZipPath -ErrorAction SilentlyContinue
-    }
-    if ($script:ActiveBackupScript -and (Test-Path -LiteralPath $script:ActiveBackupScript)) {
-        Remove-Item -Force -LiteralPath $script:ActiveBackupScript -ErrorAction SilentlyContinue
     }
     $updateLock.Dispose()
 }

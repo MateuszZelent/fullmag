@@ -210,7 +210,8 @@ export class HubUpdaterController {
 
   private isPersistedActive(persisted: PersistedUpdateStatusFile): boolean {
     if (!persisted.state || !ACTIVE_STATES.has(persisted.state)) return false;
-    const stampRaw = persisted.updated_at ?? persisted.started_at;
+    // A phase transition does not restart the Windows task's overall execution limit.
+    const stampRaw = persisted.started_at ?? persisted.updated_at;
     if (!stampRaw) return false;
     const stampMs = Date.parse(stampRaw);
     if (!Number.isFinite(stampMs)) return false;
