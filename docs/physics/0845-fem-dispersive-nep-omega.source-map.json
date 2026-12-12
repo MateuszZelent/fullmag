@@ -7,7 +7,7 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "documented",
-      "reason": "Wymierna eliminacja skończonej pasywnej domeny sprężystej."
+      "reason": "Natywny provider finite_elastic_slab; dokładny HBAR istnieje wyłącznie jako referencja CPU NumPy, bez natywnego FEM runtime."
     },
     {
       "solver": "FEM",
@@ -132,6 +132,101 @@
       "sources": [
         "static-demag",
         "dynamic-demag"
+      ]
+    },
+    {
+      "id": "hbar-kelvin-voigt",
+      "symbols": [
+        "hbar-Cstar",
+        "hbar-rho",
+        "hbar-cs",
+        "omega",
+        "hbar-tau",
+        "hbar-q",
+        "hbar-kparallel"
+      ],
+      "sources": [
+        "hbar-provider"
+      ]
+    },
+    {
+      "id": "hbar-layer-transfer",
+      "symbols": [
+        "hbar-uinterface",
+        "hbar-tinterface",
+        "hbar-q",
+        "hbar-L",
+        "hbar-a",
+        "hbar-Cstar"
+      ],
+      "sources": [
+        "hbar-provider"
+      ]
+    },
+    {
+      "id": "hbar-dtn",
+      "symbols": [
+        "hbar-D",
+        "hbar-tinterface",
+        "hbar-a",
+        "hbar-mass",
+        "omega",
+        "hbar-uinterface",
+        "hbar-Zdtn"
+      ],
+      "sources": [
+        "hbar-provider"
+      ]
+    },
+    {
+      "id": "hbar-hybrid-pencil",
+      "symbols": [
+        "hbar-F",
+        "hbar-omega-m",
+        "omega",
+        "hbar-gamma",
+        "hbar-g",
+        "hbar-sn",
+        "hbar-D",
+        "hbar-mu-ref",
+        "hbar-rho",
+        "hbar-L",
+        "hbar-mass"
+      ],
+      "sources": [
+        "hbar-hybrid-pencil"
+      ]
+    },
+    {
+      "id": "hbar-beyn-moments",
+      "symbols": [
+        "hbar-A0",
+        "hbar-A1",
+        "hbar-contour",
+        "hbar-F",
+        "hbar-z",
+        "hbar-V",
+        "hbar-B",
+        "hbar-UW",
+        "hbar-Sigma"
+      ],
+      "sources": [
+        "hbar-beyn"
+      ]
+    },
+    {
+      "id": "hbar-scaled-residual",
+      "symbols": [
+        "hbar-eta",
+        "hbar-F",
+        "hbar-Fprime",
+        "hbar-s-z",
+        "hbar-z",
+        "hbar-delta-r",
+        "hbar-delta-i"
+      ],
+      "sources": [
+        "hbar-beyn"
       ]
     }
   ],
@@ -351,6 +446,204 @@
       "latex": "$t$",
       "meaning": "Czas fizyczny w konwencji fazorowej.",
       "si_unit": "$\\mathrm s$"
+    },
+    {
+      "id": "hbar-Cstar",
+      "latex": "$C^*(\\omega)$",
+      "meaning": "Zespolony moduł ścinania Kelvina–Voigta podłoża HBAR.",
+      "si_unit": "$\\mathrm{Pa}$"
+    },
+    {
+      "id": "hbar-rho",
+      "latex": "$\\rho$",
+      "meaning": "Gęstość objętościowa jednorodnej warstwy HBAR.",
+      "si_unit": "$\\mathrm{kg\\,m^{-3}}$"
+    },
+    {
+      "id": "hbar-cs",
+      "latex": "$c_s$",
+      "meaning": "Prędkość poprzecznej fali ścinającej w jednorodnej warstwie.",
+      "si_unit": "$\\mathrm{m\\,s^{-1}}$"
+    },
+    {
+      "id": "hbar-tau",
+      "latex": "$\\tau_{\\mathrm{KV}}$",
+      "meaning": "Czas relaksacji Kelvina–Voigta.",
+      "si_unit": "$\\mathrm s$"
+    },
+    {
+      "id": "hbar-q",
+      "latex": "$q$",
+      "meaning": "Zespolona składowa normalna liczby falowej SH.",
+      "si_unit": "$\\mathrm{m^{-1}}$"
+    },
+    {
+      "id": "hbar-kparallel",
+      "latex": "$k_{\\parallel}$",
+      "meaning": "Rzeczywista liczba falowa równoległa do interfejsu.",
+      "si_unit": "$\\mathrm{m^{-1}}$"
+    },
+    {
+      "id": "hbar-L",
+      "latex": "$L$",
+      "meaning": "Grubość jednorodnej warstwy HBAR.",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "hbar-a",
+      "latex": "$a$",
+      "meaning": "Amplituda bazowa rozwiązania warstwy.",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "hbar-uinterface",
+      "latex": "$u_{\\mathrm{int}}$",
+      "meaning": "Przemieszczenie na interfejsie warstwy.",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "hbar-tinterface",
+      "latex": "$t_{\\mathrm{int}}$",
+      "meaning": "Traction SH na interfejsie przed dodaniem masy powierzchniowej.",
+      "si_unit": "$\\mathrm{Pa}$"
+    },
+    {
+      "id": "hbar-Zdtn",
+      "latex": "$Z_{\\mathrm{DtN}}$",
+      "meaning": "Impedancja DtN warstwy SH wraz z wkładem masy powierzchniowej.",
+      "si_unit": "$\\mathrm{Pa\\,m^{-1}}$"
+    },
+    {
+      "id": "hbar-mass",
+      "latex": "$\\mu_s$",
+      "meaning": "Masa powierzchniowa przy interfejsie.",
+      "si_unit": "$\\mathrm{kg\\,m^{-2}}$"
+    },
+    {
+      "id": "hbar-D",
+      "latex": "$D_{\\mathrm{HBAR}}$",
+      "meaning": "Transferowa sztywność powierzchniowa HBAR przed normalizacją modalną.",
+      "si_unit": "$\\mathrm{Pa\\,m^{-1}}$"
+    },
+    {
+      "id": "hbar-F",
+      "latex": "$F(\\omega)$",
+      "meaning": "Macierz NEP sprzężonego testu oscylatora i warstwy HBAR.",
+      "si_unit": "$\\mathrm{s^{-2}}$"
+    },
+    {
+      "id": "hbar-omega-m",
+      "latex": "$\\omega_m$",
+      "meaning": "Częstość własna niezależnego oscylatora magnetycznego.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hbar-gamma",
+      "latex": "$\\gamma_m$",
+      "meaning": "Szybkość zaniku amplitudy oscylatora magnetycznego.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hbar-g",
+      "latex": "$g$",
+      "meaning": "Znormalizowane sprzężenie kwadratów częstości.",
+      "si_unit": "$\\mathrm{s^{-2}}$"
+    },
+    {
+      "id": "hbar-sn",
+      "latex": "$s_n$",
+      "meaning": "Bezwymiarowa normalizacja wybranej gałęzi akustycznej.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "hbar-mu-ref",
+      "latex": "$\\mu_{\\mathrm{ref}}$",
+      "meaning": "Referencyjna masa powierzchniowa warstwy i obciążenia.",
+      "si_unit": "$\\mathrm{kg\\,m^{-2}}$"
+    },
+    {
+      "id": "hbar-n",
+      "latex": "$n$",
+      "meaning": "Indeks dodatniej gałęzi akustycznej dla swobodnego dna.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "hbar-contour",
+      "latex": "$\\mathcal C$",
+      "meaning": "Zamknięty kontur całkowania solvera NEP.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hbar-A0",
+      "latex": "$A_0$",
+      "meaning": "Zerowy moment macierzowego resolwenta na konturze.",
+      "si_unit": "$\\mathrm s$"
+    },
+    {
+      "id": "hbar-A1",
+      "latex": "$A_1$",
+      "meaning": "Pierwszy moment macierzowego resolwenta na konturze.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "hbar-V",
+      "latex": "$V$",
+      "meaning": "Deterministyczna macierz próbna momentów konturowych.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "hbar-z",
+      "latex": "$z$",
+      "meaning": "Zespolony argument holomorficznego zagadnienia własnego.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hbar-UW",
+      "latex": "$U$, $W$",
+      "meaning": "Lewa i prawa macierz wektorów osobliwych momentu zerowego.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "hbar-Sigma",
+      "latex": "$\\Sigma$",
+      "meaning": "Diagonalna macierz wartości osobliwych momentu zerowego.",
+      "si_unit": "$\\mathrm s$"
+    },
+    {
+      "id": "hbar-B",
+      "latex": "$B$",
+      "meaning": "Zredukowana macierz Beyna, której wartości własne przybliżają korzenie $F$.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hbar-Fprime",
+      "latex": "$F'(z)$",
+      "meaning": "Pochodna macierzy NEP względem argumentu zespolonego.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hbar-eta",
+      "latex": "$\\eta_{\\mathrm{scaled}}$",
+      "meaning": "Skalowane residuum najmniejszej wartości osobliwej macierzy NEP.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "hbar-s-z",
+      "latex": "$s_z$",
+      "meaning": "Lokalna skala częstości użyta do normalizacji residuum.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hbar-delta-r",
+      "latex": "$\\Delta_R$",
+      "meaning": "Szerokość rzeczywista prostokątnego konturu.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hbar-delta-i",
+      "latex": "$\\Delta_I$",
+      "meaning": "Szerokość urojona prostokątnego konturu.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
     }
   ],
   "sources": [
@@ -443,6 +736,36 @@
       "path": "backends/fem/cpu/mfem/interactions/demag_poisson_lifecycle.cpp",
       "symbol": "context_initialize_poisson",
       "responsibility": "Wybiera statyczną przestrzeń potencjału P2 albo P1 zależnie od geometrii i redukcji tie."
+    },
+    {
+      "id": "hbar-provider",
+      "path": "packages/fullmag-py/src/fullmag/analysis/hbar_nep.py",
+      "symbol": "class HBARSHLayer",
+      "responsibility": "Dokładne transferowe DtN izotropowej warstwy SH z Kelvin-Voigtem i warunkiem wolnym albo utwierdzonym."
+    },
+    {
+      "id": "hbar-hybrid-pencil",
+      "path": "packages/fullmag-py/src/fullmag/analysis/hbar_nep.py",
+      "symbol": "class HBARHybridOscillatorPencil",
+      "responsibility": "Referencyjny dwuwspółrzędny ołówek do sprawdzenia hybrydyzacji przy exact HBAR transfer."
+    },
+    {
+      "id": "hbar-beyn",
+      "path": "packages/fullmag-py/src/fullmag/analysis/hbar_nep.py",
+      "symbol": "solve_beyn_contour",
+      "responsibility": "Momentowy solver holomorficznego macierzowego NEP, projekcja Beyna i poprawa Newtona."
+    },
+    {
+      "id": "hbar-tests",
+      "path": "packages/fullmag-py/tests/test_hbar_nep.py",
+      "symbol": "class HBARSHLayerTests",
+      "responsibility": "Niezależne oracle transferu, częstotliwości, bieguna, tłumienia, masy powierzchniowej i hybrydyzacji."
+    },
+    {
+      "id": "hbar-example",
+      "path": "examples/validation/fem_dispersive_nep_hbar_cpu_reference.py",
+      "symbol": "main",
+      "responsibility": "Uruchamialny CPU-only przykład dokładnego HBAR reference NEP, poza native FEM."
     }
   ],
   "public_api": {

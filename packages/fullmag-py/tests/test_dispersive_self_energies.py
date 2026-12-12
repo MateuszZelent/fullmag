@@ -94,3 +94,30 @@ def test_active_port_weight_is_rejected():
         RadiationPortSelfEnergy(
             weight_j_m=[[1, 2], [2, 1]], cutoff_rad_s=0, wave_speed_m_s=2, reference_rad_s=1,
         )
+
+
+def test_contour_solver_combines_radiation_and_eddy_current_self_energies():
+    from fullmag.analysis.hbar_nep import ComplexRectangle, solve_beyn_contour
+
+    omega0, tau, coupling, port_rate = 3.4, 0.1, 0.45, 0.2
+    eddy = EddyCurrentSelfEnergy([[4]], [[4 * tau]], [[2 * np.sqrt(coupling)]])
+    port = RadiationPortSelfEnergy(
+        weight_j_m=[[port_rate]], cutoff_rad_s=0, wave_speed_m_s=1, reference_rad_s=omega0,
+    )
+
+    def pencil(omega):
+        return np.array([[omega0 - omega]]) + eddy.evaluate(omega) + port.evaluate(omega)
+
+    # Clear the diffusion denominator and independently solve the quadratic.
+    linear_port = -1 + 1j * port_rate
+    expected = min(np.roots([
+        linear_port * 1j * tau, linear_port + 1j * tau * (omega0 + coupling), omega0,
+    ]), key=lambda root: abs(root - omega0))
+    assert expected.imag > 0
+    rectangle = ComplexRectangle(
+        expected.real - 0.5, expected.real + 0.5, expected.imag - 0.5, expected.imag + 0.5,
+    )
+    result = solve_beyn_contour(pencil, rectangle, quadrature_points=128)
+    [root] = result.roots
+    assert root.value == pytest.approx(expected, rel=1e-10)
+    assert root.scaled_residual < 1e-9

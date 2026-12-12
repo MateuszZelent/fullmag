@@ -91,6 +91,106 @@ i uwzględnia błąd zaokrąglenia FP64 przy odrzucaniu punktów blisko bieguna.
 
 Część urojona $\operatorname{Im}\omega>0$ oznacza zanik amplitudy. Rozwiązanie przy biegunie $Z_u^{-1}$ lub z zerowym śladem magnetycznym wymaga osobnego traktowania. Operator $T$ oraz zrekonstruowane sprzężone równania muszą przejść niezależne kontrole rezyduum. Rezyduum akustyczne normujemy przez sumę iloczynów norm bloków $K_{uu}$, $\omega D_{uu}$, $\omega^2 M_{uu}$ z normą $u$ oraz bloków sprzężenia z normą $\psi$. Taka skala obowiązuje również wtedy, gdy symetria modu sprawia, że $K_{uq}\psi$ znika.
 
+Dokładne jednowymiarowe odniesienie HBAR dla izotropowej fali SH stosuje
+zespolony moduł Kelvina–Voigta, a nie sam moduł statyczny:
+
+```{math}
+:label: hbar-kelvin-voigt
+C^*(\omega)=\rho c_s^2(1+\mathrm{i}\omega\tau_{\mathrm{KV}}),\qquad
+q^2(\omega)=\frac{\rho\omega^2}{C^*(\omega)}-k_{\parallel}^2.
+```
+
+Przy propagacji normalnej $k_{\parallel}=0$ i swobodnym dnie warstwy o
+grubości $L$ rozwiązanie spełniające $t(L)=0$ daje współczynniki przeniesienia
+od amplitudy $a$ na swobodnej powierzchni do interfejsu. Dla podparcia
+utwierdzonego dolna granica spełnia $u(L)=0$.
+
+```{math}
+:label: hbar-layer-transfer
+\begin{aligned}
+u_{\mathrm{int}}&=\cos(qL)\,a,
+&t_{\mathrm{int}}&=-C^*(\omega)q\sin(qL)\,a,
+&&\text{dno swobodne},\\
+u_{\mathrm{int}}&=\sin(qL)\,a,
+&t_{\mathrm{int}}&=-C^*(\omega)q\cos(qL)\,a,
+&&\text{dno utwierdzone}.
+\end{aligned}
+```
+
+W implementacji dla dna utwierdzonego oba współczynniki są dzielone przez
+wspólny $qL$. To usuwa removable zero i zachowuje fizyczny iloraz DtN.
+Powierzchniowa masa arealna $\mu_s$ wnosi dynamiczną sztywność
+$-\mu_s\omega^2$:
+
+```{math}
+:label: hbar-dtn
+D_{\mathrm{HBAR}}(\omega)
+=\frac{t_{\mathrm{int}}}{a}
+-\mu_s\omega^2\frac{u_{\mathrm{int}}}{a},\qquad
+Z_{\mathrm{DtN}}(\omega)
+=\frac{t_{\mathrm{int}}}{u_{\mathrm{int}}}-\mu_s\omega^2.
+```
+
+W ołówku używamy bezdzieleniowej postaci
+$D_{\mathrm{HBAR}}=t_{\mathrm{int}}/a-\mu_s\omega^2u_{\mathrm{int}}/a$.
+Iloraz DtN ma bieguny przy zerach $u_{\mathrm{int}}$; transferowa postać
+charakterystyczna nie zamienia ich w pozorne pierwiastki własne. Tłumienie
+pasywne przy konwencji $\exp(+\mathrm{i}\omega t)$ przesuwa częstotliwości do
+$\operatorname{Im}\omega>0$.
+
+W małym, zredukowanym teście hybrydyzacji sprzęgamy jedną współrzędną
+magnetyczną z wybraną gałęzią akustyczną przez holomorficzny ołówek
+$2\times2$:
+
+```{math}
+:label: hbar-hybrid-pencil
+F(\omega)=\begin{bmatrix}
+\omega_m^2-\omega^2+2\mathrm{i}\gamma_m\omega & g\\
+g & s_n D_{\mathrm{HBAR}}(\omega)/\mu_{\mathrm{ref}}
+\end{bmatrix},\qquad
+\mu_{\mathrm{ref}}=\rho L+\mu_s.
+```
+
+Stały, bezwymiarowy $s_n$ normalizuje nachylenie wybranej bezstratnej gałęzi
+akustycznej do $-2\omega_n$ w nieobciążonej częstotliwości. Dla dna
+swobodnego pochodna sztywności przy tej częstotliwości zawiera masę modalną
+$\rho L+2\mu_s$ (czynnik dwa wynika z pochodnej $-\mu_s\omega^2u$), zatem
+$s_n=2(-1)^n\mu_{\mathrm{ref}}/(\rho L+2\mu_s)$. Sprzężenie $g$ ma jednostkę
+$\mathrm{s^{-2}}$. Ołówek służy wyłącznie do niezależnego sprawdzenia solvera;
+nie jest montowany z bloków FEM ani przyjmowany przez aktualne DSL.
+
+Dla ogólnego holomorficznego macierzowego $F(z)$ referencyjny solver CPU
+wylicza momenty Beyna po zamkniętym konturze $\mathcal C$ i rzutuje problem
+na podprzestrzeń momentu zerowego:
+
+```{math}
+:label: hbar-beyn-moments
+A_0=\frac{1}{2\pi\mathrm{i}}\oint_{\mathcal C}F(z)^{-1}V\,dz,\qquad
+A_1=\frac{1}{2\pi\mathrm{i}}\oint_{\mathcal C}zF(z)^{-1}V\,dz,\qquad
+B=U^*A_1W\Sigma^{-1},\quad A_0=U\Sigma W^*.
+```
+
+Węzły trapezowe leżą po równo na czterech bokach prostokątnego konturu.
+Każdy kandydat jest poprawiany rzutowanym
+Newtonem i zwracany wyłącznie po przejściu skalowanego residuum
+wartości osobliwej. Używany wskaźnik jest zdefiniowany jako
+
+```{math}
+:label: hbar-scaled-residual
+\eta_{\mathrm{scaled}}(z)
+=\frac{\sigma_{\min}(F(z))}
+{\max\!\left(\lVert F(z)\rVert_2,\,
+\lVert F'(z)\rVert_2\,s_z\right)},\qquad
+s_z=\max\!\left(|z|,\Delta_R,\Delta_I,1\,\mathrm{s^{-1}}\right).
+```
+
+Pochodna jest przybliżana różnicą centralną. To lokalny, wymiarowo
+znormalizowany residual macierzy, a nie formalny błąd wsteczny względem
+zadanego rozkładu składników NEP ani dowód kompletności widma. Metoda wymaga
+analityczności na konturze, nieosobliwych próbek
+brzegowych i wystarczającego rozmiaru przestrzeni próbnej; sama kwadratura nie
+certyfikuje kompletności widma.
+
 (symbols-and-si-units)=
 
 | Symbol | Znaczenie | Jednostka SI |
@@ -131,8 +231,47 @@ Część urojona $\operatorname{Im}\omega>0$ oznacza zanik amplitudy. Rozwiązan
 | $\mathcal H_{\mathrm{demag}}$ | Operator obliczający statyczne pole demagnetyzujące z konfiguracji magnetyzowania. | $\mathrm{A\,m^{-1}}$ |
 | $dV$ | Miara objętościowa w słabym zapisie trójwymiarowym. | $\mathrm{m^3}$ |
 | $t$ | Czas fizyczny w konwencji fazorowej. | $\mathrm s$ |
+| $C^*(\omega)$ | Zespolony moduł ścinania Kelvina–Voigta podłoża HBAR. | $\mathrm{Pa}$ |
+| $\rho$ | Gęstość objętościowa jednorodnej warstwy HBAR. | $\mathrm{kg\,m^{-3}}$ |
+| $c_s$ | Prędkość poprzecznej fali ścinającej w jednorodnej warstwie. | $\mathrm{m\,s^{-1}}$ |
+| $\tau_{\mathrm{KV}}$ | Czas relaksacji Kelvina–Voigta. | $\mathrm s$ |
+| $q$ | Zespolona składowa normalna liczby falowej SH. | $\mathrm{m^{-1}}$ |
+| $k_{\parallel}$ | Rzeczywista liczba falowa równoległa do interfejsu. | $\mathrm{m^{-1}}$ |
+| $L$ | Grubość jednorodnej warstwy HBAR. | $\mathrm m$ |
+| $a$ | Amplituda bazowa rozwiązania warstwy. | $\mathrm m$ |
+| $u_{\mathrm{int}}$ | Przemieszczenie na interfejsie warstwy. | $\mathrm m$ |
+| $t_{\mathrm{int}}$ | Traction SH na interfejsie przed dodaniem masy powierzchniowej. | $\mathrm{Pa}$ |
+| $Z_{\mathrm{DtN}}$ | Impedancja DtN warstwy SH wraz z wkładem masy powierzchniowej. | $\mathrm{Pa\,m^{-1}}$ |
+| $\mu_s$ | Masa powierzchniowa przy interfejsie. | $\mathrm{kg\,m^{-2}}$ |
+| $D_{\mathrm{HBAR}}$ | Transferowa sztywność powierzchniowa HBAR przed normalizacją modalną. | $\mathrm{Pa\,m^{-1}}$ |
+| $F(\omega)$ | Macierz NEP sprzężonego testu oscylatora i warstwy HBAR. | $\mathrm{s^{-2}}$ |
+| $\omega_m$ | Częstość własna niezależnego oscylatora magnetycznego. | $\mathrm{s^{-1}}$ |
+| $\gamma_m$ | Szybkość zaniku amplitudy oscylatora magnetycznego. | $\mathrm{s^{-1}}$ |
+| $g$ | Znormalizowane sprzężenie kwadratów częstości. | $\mathrm{s^{-2}}$ |
+| $s_n$ | Bezwymiarowa normalizacja wybranej gałęzi akustycznej. | $1$ |
+| $\mu_{\mathrm{ref}}$ | Referencyjna masa powierzchniowa warstwy i obciążenia. | $\mathrm{kg\,m^{-2}}$ |
+| $n$ | Indeks dodatniej gałęzi akustycznej dla swobodnego dna. | $1$ |
+| $\mathcal C$ | Zamknięty kontur całkowania solvera NEP. | $\mathrm{s^{-1}}$ |
+| $A_0$ | Zerowy moment macierzowego resolwenta na konturze. | $\mathrm s$ |
+| $A_1$ | Pierwszy moment macierzowego resolwenta na konturze. | $1$ |
+| $V$ | Deterministyczna macierz próbna momentów konturowych. | $1$ |
+| $z$ | Zespolony argument holomorficznego zagadnienia własnego. | $\mathrm{s^{-1}}$ |
+| $U$, $W$ | Lewa i prawa macierz wektorów osobliwych momentu zerowego. | $1$ |
+| $\Sigma$ | Diagonalna macierz wartości osobliwych momentu zerowego. | $\mathrm s$ |
+| $B$ | Zredukowana macierz Beyna, której wartości własne przybliżają korzenie $F$. | $\mathrm{s^{-1}}$ |
+| $F'(z)$ | Pochodna macierzy NEP względem argumentu zespolonego. | $\mathrm{s^{-1}}$ |
+| $\eta_{\mathrm{scaled}}$ | Skalowane residuum najmniejszej wartości osobliwej macierzy NEP. | $1$ |
+| $s_z$ | Lokalna skala częstości użyta do normalizacji residuum. | $\mathrm{s^{-1}}$ |
+| $\Delta_R$ | Szerokość rzeczywista prostokątnego konturu. | $\mathrm{s^{-1}}$ |
+| $\Delta_I$ | Szerokość urojona prostokątnego konturu. | $\mathrm{s^{-1}}$ |
 
 (assumptions-and-validity)=
+
+Referencyjna warstwa HBAR zakłada jednorodny izotropowy materiał i odsprzężony
+mod SH. Opcjonalne $k_{\parallel}$ zmienia jedynie $q^2$; nie ma konwersji
+polaryzacji ani anizotropii krystalicznej. Model HBAR nie zastępuje
+trójwymiarowego rozwiązania magnetoelastycznego i nie stanowi kwalifikacji
+obecnego natywnego FEM.
 
 Domena sprężysta jest dyskretyzowana na tej samej siatce FEM. Model może mieć skończoną geometrię w trzech osiach lub skończoną grubość i periodyczność na wybranych osiach kartezjańskich. Obowiązują warunki mechaniczne zapisane w studium, sprzężenie magnetosprężyste i statyczny stan równowagi. Małe amplitudy magnetyczne i sprężyste definiują ważność modelu. Okresowy NEP v1 wymaga jawnego Dirichleta na oznaczonej `Gamma_out`; ta granica nie może zawierać szwów okresowych. Ten sam wybór realizacji stosuje się do statycznego pola równowagi w Γ i dynamicznego pola przy zadanym $\mathbf k$.
 
@@ -152,6 +291,50 @@ Domena sprężysta jest dyskretyzowana na tej samej siatce FEM. Model może mie�
 | StudyStagesBuilder.add_dispersive_nep.backward_error_tol | float | 1e-08 | $1$ | (0, 1e-3]. | Błąd wsteczny Schura i bloku sprężystego. | FEM CPU P1 FP64 | study.backward_error_tol |
 | StudyStagesBuilder.add_dispersive_nep.min_magnetic_participation | float | 1e-08 | $1$ | (0, 1]. | Minimalny udział energii magnetycznej. | FEM CPU P1 FP64 | study.min_magnetic_participation |
 | StudyStagesBuilder.add_dispersive_nep.equilibrium_mechanics | EquilibriumMechanicalState \| None | None | $1$ | Certyfikat u0 z SHA-256 dla provided. | Przypięty stan przemieszczeń. | FEM CPU P1 FP64 | equilibrium_mechanical_state |
+
+Niezależna implementacja CPU jest dostępna przez
+`fullmag.analysis.hbar_nep`. Nie jest wartością `provider` akceptowaną przez
+`add_dispersive_nep` i nie tworzy `StudyIR`. `HBARSHLayer` przyjmuje gęstość,
+prędkość SH i grubość jako wymagane skończone liczby dodatnie; opcjonalny
+`kelvin_voigt_time_s=0` i `surface_mass_kg_m2=0` są nieujemne, a
+`parallel_wave_number_rad_m=0` może być dowolną skończoną liczbą rzeczywistą.
+`bottom_boundary="free"` obsługuje również `"clamped"`.
+`HBARHybridOscillatorPencil` wymaga obiektu warstwy, dodatniej częstości
+magnetycznej, warstwy z dnem `free`, indeksu akustycznego co najmniej 1 oraz
+skończonego sprzężenia `coupling_rad2_s2`; wariant `clamped` jest dostępny
+tylko w providerze transferowym, bez tego sprzężenia. `magnetic_decay_rate_s=0`
+jest nieujemną szybkością zaniku.
+
+`ComplexRectangle` przyjmuje cztery skończone, uporządkowane granice
+częstotliwości. `solve_beyn_contour(matrix_function, contour)` wymaga funkcji
+zwracającej niepustą kwadratową macierz zespoloną, analityczną wewnątrz
+konturu, i nieosobliwych próbek na brzegu. Parametry `quadrature_points=64`
+(całkowite ≥ 8 i podzielne przez 4), `probe_count=None` (albo 1..rozmiaru macierzy),
+`rank_tolerance=1e-8`, `residual_tolerance=1e-9` (obie wartości z (0,1)) oraz
+`max_refinement_iterations=24` (dodatnia liczba całkowita) sterują momentami i
+poprawą Newtona. Wszystkie te pomocnicze parametry są CPU-only, wymagają
+NumPy i nie mają odwzorowania do `ProblemIR`.
+
+Krótki etap wywołania prototypu:
+
+```python
+from fullmag.analysis.hbar_nep import ComplexRectangle, HBARHybridOscillatorPencil, HBARSHLayer, solve_beyn_contour
+
+# %% Build the analytic layer and reduced hybrid pencil.
+layer = HBARSHLayer(5170.0, 3500.0, 500.0e-6)
+omega_a = layer.unloaded_acoustic_frequency_rad_s(1)
+pencil = HBARHybridOscillatorPencil(layer, omega_a, 1, 2.0e-3 * omega_a**2)
+
+# %% Solve inside a positive-frequency complex rectangle.
+radius = 1.0e-2 * omega_a
+result = solve_beyn_contour(
+    pencil.matrix,
+    ComplexRectangle(omega_a - radius, omega_a + radius, -radius, radius),
+    quadrature_points=128,
+)
+for root in result.roots:
+    print(root.value, root.scaled_residual)
+```
 
 Dla komórki okresowej z demagnetyzacją `auto` rozwiązuje się do Poissona
 Dirichleta na jawnej `Gamma_out`; jawne Robin jest odrzucane dla tej ścieżki
@@ -241,6 +424,11 @@ study.stages.add_dispersive_nep(
 
 `StudyIR::DispersiveNep` zapisuje źródło równowagi, okno częstotliwości, wymagania wobec rezyduum oraz metodę i fizyczne źródło dyspersji. Plan przypina tor FEM CPU P1 FP64. Żądany warunek magnetostatyczny zachowuje `auto` lub `poisson_dirichlet`; realizacja okresowego NEP zapisuje wybór Dirichleta oddzielnie dla Γ i signed nonzero $\mathbf k$.
 
+Referencyjny HBAR i ogólny solver Beyna nie mają wpisu w `StudyIR`,
+normalizacji DSL, provenance planera ani wyboru `resolved execution`. Są
+oddzielnym narzędziem obliczeniowym CPU i nie zmieniają dozwolonego
+`provider="finite_elastic_slab"`.
+
 (round-trip-and-failure-semantics)=
 
 Jawna równowaga wymaga pliku przemieszczeń przypiętego przez SHA-256, deklarowanego rezyduum sprężystego oraz mierzonego testu magnetycznego momentu statycznego. Pochodzenie rezyduum sprężystego jest jawne w widmie. W skończonej geometrii źródło z relaksacji wymaga ukończonego etapu w tym samym przebiegu, rezyduum sprężystego zmierzonego przez solver i zapisu końcowego pola `u` w formacie migawki JSON. Wywołanie `study.save("u", every=...)` udostępnia tę migawkę w domyślnym profilu. Nieobsługiwane modele materiałowe, warunki przestrzenne lub metody zatrzymują planowanie albo obliczenie z określoną przyczyną.
@@ -254,6 +442,13 @@ Pola statyczne i dynamiczne mają tę samą fizyczną `Gamma_out`, lecz odrębne
 (implementation-mapping)=
 
 Macierze pochodzą z `assemble_coupled_magnon_polaron_3d`. Niezależne rozwiązanie akustyczne i obliczenie rezyduum po eliminacji należą do obliczenia dyspersyjnego.
+
+W Pythonowym prototypie dokładne bloki transferowe i solver znajdują się w
+`fullmag.analysis.hbar_nep`. Interfejs po montażu
+`assemble_coupled_magnon_polaron_3d` i przed natywnym
+`dispersive_nep::solve` nie jest jeszcze połączony z tą warstwą; bieżący
+provider `finite_elastic_slab` pozostaje skończenie wymiarowym FEM z
+wymiernym rozszerzeniem.
 
 (validation)=
 
@@ -270,6 +465,25 @@ przesunięcie względem kontroli bez demagnetyzacji przy tym samym biasie.
 [Przykład](../../examples/validation/fem_dispersive_nep_bloch_slab_dynamic_demag.py),
 [niezależny checker](../../examples/validation/check_fem_periodic_demag_nep_oracle.py).
 
+CPU-only check referencyjny dla warstwy HBAR sprawdza oba zakończenia
+akustyczne, odstęp nieobciążonych modów $c_s/(2L)$, dodatni znak
+$\operatorname{Im}\omega$ dla pasywnego tłumienia Kelvina–Voigta, znak i skalę
+bezwładności masy powierzchniowej, brak
+artefaktu korzenia na biegunie ilorazu DtN oraz rozszczepienie hybrydowe
+względem niezależnej macierzy dwóch oscylatorów. Polecenia:
+
+```bash
+PYTHONPATH=packages/fullmag-py/src /usr/bin/python3 -B -m unittest discover -s packages/fullmag-py/tests -p 'test_hbar_nep.py' -v
+PYTHONPATH=packages/fullmag-py/src /usr/bin/python3 -B examples/validation/fem_dispersive_nep_hbar_cpu_reference.py
+```
+
+Testy dały odstęp $3.5\,\mathrm{MHz}$ dla $c_s=3500\,\mathrm{m/s}$ i
+$L=500\,\mu\mathrm m$; dwa dodatnie częstotliwości hybrydowe wyniosły
+$3.496497368$ i $3.503497382\,\mathrm{MHz}$ przy znormalizowanym
+$g=0.002\omega_a^2$. Zgodność z niezależnym oscylatorem sprawdzono w teście
+CPU. Te wyniki pochodzą wyłącznie z analitycznego modelu odniesienia Python;
+nie są wynikiem FEM, zbieżności siatki ani runtime Fullmag.
+
 W zarządzanym wykonaniu FEM CPU FP64 na siatce z 429 węzłami i 140 parami
 periodycznymi kontrola przeszła przy $\Gamma$ i dla
 $|k|=7{,}7570\times10^6\,\mathrm{rad/m}$. Częstotliwości hybrydowe w dodatnim
@@ -285,9 +499,18 @@ Periodyczny tor FEM CPU P1 FP64 przyjmuje zgodne szwy magnetyczne i sprężyste 
 
 Liczba znalezionych kandydatów jest ograniczona deklarowanym oknem i budżetem solvera. Strumieniowa certyfikacja bieguna dopuszcza do 4096 swobodnych stopni przemieszczenia. Warunki dla separacji biegunów i rezyduum Schura dotyczą publikowanych modów. Pasywny model obejmuje skończoną domenę sprężystą. Analityczna impedancja DtN ciągłego podłoża, prądy wirowe i porty radiacyjne wymagają odrębnych operatorów. FEM GPU, FDM CPU i FDM GPU wymagają odrębnych realizacji oraz kwalifikacji.
 
+Dokładny SH HBAR i solver Beyna opisane wyżej są oddzielnym referencyjnym
+prototypem CPU. Nie rozszerzają aktualnego zestawu providerów DSL/IR ani
+wyników wykonania natywnego FEM. W szczególności nie obsługują anizotropii,
+konwersji polaryzacji, wielu warstw, sprzężenia wektorowego z blokami FEM
+ani dowodu kompletności korzeni; okno konturu musi nie przecinać osobliwości
+funkcji macierzowej. Realizacja macierzowa jest gęsta i przeznaczona do małych
+przypadków referencyjnych, nie do pełnej siatki FEM.
+
 (scientific-bibliography)=
 
 - [Güttel i Tisseur, The nonlinear eigenvalue problem](https://doi.org/10.1017/S0962492917000034).
+- [Beyn, An integral method for solving nonlinear eigenvalue problems](https://doi.org/10.1016/j.laa.2011.03.030). Podstawa momentów konturowych użyta przez referencyjny solver CPU.
 - [SLEPc, EPS — Eigenvalue Problem Solver](https://slepc.upv.es/release/documentation/manual/eps.html).
 - [Körber et al., Finite-element dynamic-matrix approach for propagating spin waves](https://doi.org/10.1063/5.0107457). Kontekst dla zależności dipolarnego operatora od $\mathbf k$; nie jest źródłem realizacji obcięcia airbox Dirichletem używanej tutaj.
 
@@ -310,3 +533,8 @@ Liczba znalezionych kandydatów jest ograniczona deklarowanym oknem i budżetem 
 | `examples/validation/fem_dispersive_nep_bloch_slab.py` | `study` | Sprawdza rozszczepienie magnetosprężyste przy obu znakach k. |
 | `examples/validation/fem_dispersive_nep_bloch_slab_dynamic_demag.py` | `study` | Dostarcza wspólną równowagę i próbki Γ, +k, −k z dynamicznym demagiem. |
 | `examples/validation/check_fem_periodic_demag_nep_oracle.py` | `main` | Niezależnie sprawdza kapsle Dirichleta, dyspersję dipolową i koniugację sektorów. |
+| `packages/fullmag-py/src/fullmag/analysis/hbar_nep.py` | `class HBARSHLayer` | Dokładne transferowe DtN izotropowej warstwy SH dla swobodnego i utwierdzonego dna, z modułem Kelvina–Voigta i masą powierzchniową; CPU reference only. |
+| `packages/fullmag-py/src/fullmag/analysis/hbar_nep.py` | `class HBARHybridOscillatorPencil` | Zredukowany, dokładny względem warstwy test hybrydyzacji dwóch współrzędnych. |
+| `packages/fullmag-py/src/fullmag/analysis/hbar_nep.py` | `solve_beyn_contour` | Ogólny macierzowy solver NEP przez momenty Beyna, rzutowany Newton i skalowane residuum. |
+| `packages/fullmag-py/tests/test_hbar_nep.py` | `class HBARSHLayerTests` | Oracle analitycznego transferu, comb-spacing, tłumienia, masy powierzchniowej, antykrzyżowania i kontroli bieguna. |
+| `examples/validation/fem_dispersive_nep_hbar_cpu_reference.py` | `main` | Wykonywalny CPU-only przykład NEP HBAR, jawnie niezwiązany z natywnym FEM. |
