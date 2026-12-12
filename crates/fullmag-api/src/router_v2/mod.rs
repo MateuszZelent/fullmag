@@ -23,10 +23,17 @@ use crate::error::ApiError;
 use crate::types::{AppState, EigenModeQuery};
 
 pub fn build_v2_router() -> Router<Arc<AppState>> {
+    let (microlab_session_routes, microlab_workspace_routes) =
+        handlers::platform::microlab::routes::<Arc<AppState>>();
+
     Router::new()
         .route(
             "/v2/platform/microlab/session",
-            handlers::platform::microlab::session_routes(),
+            microlab_session_routes,
+        )
+        .route(
+            "/v2/platform/microlab/workspace",
+            microlab_workspace_routes,
         )
         .route("/v2/platform/health", get(handlers::platform::get_health))
         .route(

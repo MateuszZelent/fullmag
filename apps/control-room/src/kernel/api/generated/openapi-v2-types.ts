@@ -958,6 +958,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/platform/microlab/workspace": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List the current MicroLab user's active Fullmag sessions and tasks */
+        get: operations["platform_get_platform_microlab_workspace"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/platform/openapi.json": {
         parameters: {
             query?: never;
@@ -30392,6 +30409,103 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+        };
+    };
+    platform_get_platform_microlab_workspace: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Active Fullmag workloads for the verified MicroLab account */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        sessions: {
+                            /** Format: int64 */
+                            id: number;
+                            memory_gb: number;
+                            name: string;
+                            num_cpus: number;
+                            num_gpus: number;
+                            partition: string;
+                            /** Format: int64 */
+                            project_id: number | null;
+                            project_name: string | null;
+                            slurm_job_id: string | null;
+                            status: string;
+                            time_limit: string;
+                        }[];
+                        tasks: {
+                            /** Format: int64 */
+                            id: number;
+                            /** @enum {string} */
+                            mode: "headless" | "ui";
+                            name: string;
+                            progress: number | null;
+                            /** Format: int64 */
+                            project_id: number | null;
+                            slurm_job_id: string | null;
+                            status: string;
+                        }[];
+                        /** @description False when the upstream queue cannot identify Fullmag tasks reliably. */
+                        tasks_available: boolean;
+                    };
+                };
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Account inactive or two-factor setup required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Rate limit reached */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid MicroLab response */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description MicroLab timed out */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

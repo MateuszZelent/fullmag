@@ -1608,6 +1608,13 @@ fn add_platform_document_paths(doc: &mut Value) {
         .expect("MicroLab session path must be valid OpenAPI JSON"),
     );
     paths.insert(
+        "/v2/platform/microlab/workspace".to_string(),
+        serde_json::from_str(include_str!(
+            "router_v2/handlers/platform/microlab.workspace.openapi.json"
+        ))
+        .expect("MicroLab workspace path must be valid OpenAPI JSON"),
+    );
+    paths.insert(
         "/v2/platform/openapi.json".to_string(),
         json!({
             "get": {
@@ -1910,6 +1917,34 @@ mod tests {
             assert!(properties.get("cli_token").is_none());
             assert!(properties.get("access_token").is_none());
             assert_eq!(properties.get("session_handle").is_some(), method == "post");
+        }
+    }
+
+    #[test]
+    fn router_v2_microlab_workspace_is_read_only_and_requires_a_login_handle() {
+        let doc = openapi_json();
+        let path = &doc["paths"]["/v2/platform/microlab/workspace"];
+        assert_eq!(path.as_object().unwrap().len(), 1);
+        let operation = &path["get"];
+        let header = &operation["parameters"][0];
+        assert_eq!(header["name"], "x-fullmag-microlab-session");
+        assert_eq!(header["in"], "header");
+        assert_eq!(header["required"], true);
+        let output = &operation["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(output["properties"]["sessions"]["type"], "array");
+        assert_eq!(output["properties"]["tasks"]["type"], "array");
+        assert_eq!(output["properties"]["tasks_available"]["type"], "boolean");
+        for list in ["sessions", "tasks"] {
+            let item = &output["properties"][list]["items"]["properties"];
+            for key in [
+                "cli_token",
+                "access_token",
+                "session_handle",
+                "script",
+                "tunnels",
+            ] {
+                assert!(item.get(key).is_none());
+            }
         }
     }
 

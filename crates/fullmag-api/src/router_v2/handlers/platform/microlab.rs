@@ -27,6 +27,8 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 
+mod workspace;
+
 const MICROLAB_CLI_LOGIN_URL: &str =
     "https://amucontainers.orion.zfns.eu.org/api/v1/auth/cli-login";
 const MICROLAB_CURRENT_USER_URL: &str = "https://amucontainers.orion.zfns.eu.org/api/v1/auth/me";
@@ -89,6 +91,20 @@ trait MicroLabAuthenticator: Send + Sync {
         &'a self,
         access_token: &'a str,
     ) -> BoxFuture<'a, Result<MicroLabUser, UpstreamError>>;
+
+    fn active_jobs_page<'a>(
+        &'a self,
+        access_token: &'a str,
+        skip: usize,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<workspace::ActiveJobsPage, UpstreamError>>;
+
+    fn active_tasks_page<'a>(
+        &'a self,
+        access_token: &'a str,
+        page: usize,
+        page_size: usize,
+    ) -> BoxFuture<'a, Result<workspace::ActiveTasksPage, UpstreamError>>;
 }
 
 struct ReqwestMicroLabAuthenticator {
@@ -176,15 +192,39 @@ impl MicroLabAuthenticator for ReqwestMicroLabAuthenticator {
             decode_json_response(response, RequestStage::CurrentUser).await
         })
     }
+
+    fn active_jobs_page<'a>(
+        &'a self,
+        access_token: &'a str,
+        skip: usize,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<workspace::ActiveJobsPage, UpstreamError>> {
+        Box::pin(async move {
+            workspace::fetch_jobs_page(self.client()?, access_token, skip, limit).await
+        })
+    }
+
+    fn active_tasks_page<'a>(
+        &'a self,
+        access_token: &'a str,
+        page: usize,
+        page_size: usize,
+    ) -> BoxFuture<'a, Result<workspace::ActiveTasksPage, UpstreamError>> {
+        Box::pin(async move {
+            workspace::fetch_tasks_page(self.client()?, access_token, page, page_size).await
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
 enum RequestStage {
     Login,
     CurrentUser,
+    ActiveJobs,
+    ActiveTasks,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum UpstreamError {
     InvalidCredentials,
     Inactive,
@@ -193,11 +233,20 @@ enum UpstreamError {
     Timeout,
     Unavailable,
     InvalidResponse,
+    TooManyRecords,
 }
 
 async fn decode_json_response<T: DeserializeOwned>(
+    response: reqwest::Response,
+    stage: RequestStage,
+) -> Result<T, UpstreamError> {
+    decode_json_response_with_limit(response, stage, MAX_UPSTREAM_RESPONSE_BYTES).await
+}
+
+async fn decode_json_response_with_limit<T: DeserializeOwned>(
     mut response: reqwest::Response,
     stage: RequestStage,
+    max_bytes: usize,
 ) -> Result<T, UpstreamError> {
     let status = response.status();
     if !status.is_success() {
@@ -205,14 +254,14 @@ async fn decode_json_response<T: DeserializeOwned>(
     }
     if response
         .content_length()
-        .is_some_and(|length| length > MAX_UPSTREAM_RESPONSE_BYTES as u64)
+        .is_some_and(|length| length > max_bytes as u64)
     {
         return Err(UpstreamError::InvalidResponse);
     }
 
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(map_request_error)? {
-        if body.len().saturating_add(chunk.len()) > MAX_UPSTREAM_RESPONSE_BYTES {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
             return Err(UpstreamError::InvalidResponse);
         }
         body.extend_from_slice(&chunk);
@@ -388,6 +437,18 @@ impl MicroLabSessions {
     }
 
     async fn status(&self, handle: &str) -> Result<SessionStatusResponse, ApiError> {
+        let (session, user) = self.revalidate_session(handle).await?;
+        Ok(SessionStatusResponse {
+            user_id: user.id,
+            username: user.username,
+            expires_at_ms: session.expires_at_ms,
+        })
+    }
+
+    async fn revalidate_session(
+        &self,
+        handle: &str,
+    ) -> Result<(Arc<SessionEntry>, MicroLabUser), ApiError> {
         // Release the lock before I/O, then verify the exact same entry is still
         // live before using the reply. Logout can run while /me is in flight.
         let session = self
@@ -397,9 +458,7 @@ impl MicroLabSessions {
             .session(handle)?;
         let result = self.authenticator.current_user(&session.access_token).await;
         let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
-        if !Arc::ptr_eq(&session, &registry.session(handle)?) {
-            return Err(invalid_session_error());
-        }
+        assert_session_current(&mut registry, handle, &session)?;
 
         let user = match result {
             Ok(user) => user,
@@ -423,12 +482,7 @@ impl MicroLabSessions {
             registry.entries.remove(handle);
             return Err(invalid_session_error());
         }
-
-        Ok(SessionStatusResponse {
-            user_id: user.id,
-            username: user.username,
-            expires_at_ms: session.expires_at_ms,
-        })
+        Ok((session, user))
     }
 
     fn sign_out(&self, handle: &str) -> Result<(), ApiError> {
@@ -446,6 +500,19 @@ fn is_valid_cli_token(token: &str) -> bool {
         && token
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn assert_session_current(
+    registry: &mut SessionRegistry,
+    handle: &str,
+    expected: &Arc<SessionEntry>,
+) -> Result<(), ApiError> {
+    let current = registry.session(handle)?;
+    if Arc::ptr_eq(expected, &current) {
+        Ok(())
+    } else {
+        Err(invalid_session_error())
+    }
 }
 
 fn validate_user(user: &MicroLabUser) -> Result<(), ApiError> {
@@ -504,6 +571,11 @@ fn map_auth_error(error: UpstreamError, stage: RequestStage) -> ApiError {
             "MicroLab authentication is temporarily unavailable.",
         ),
         UpstreamError::InvalidResponse => upstream_response_error(),
+        UpstreamError::TooManyRecords => ApiError::with_status_and_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "microlab_workspace_too_large",
+            "The MicroLab workspace result exceeds the supported page limit.",
+        ),
     }
 }
 
@@ -553,10 +625,16 @@ fn parse_session_handle(value: &HeaderValue) -> Option<String> {
     (parsed.get_version_num() == 4).then(|| parsed.to_string())
 }
 
-pub(crate) fn session_routes<S: Clone + Send + Sync + 'static>() -> axum::routing::MethodRouter<S> {
+pub(crate) fn routes<S: Clone + Send + Sync + 'static>() -> (
+    axum::routing::MethodRouter<S>,
+    axum::routing::MethodRouter<S>,
+) {
     let sessions = Arc::new(MicroLabSessions::new());
     MicroLabSessions::start_expiry_sweeper(&sessions);
-    routes_with_sessions(sessions)
+    (
+        routes_with_sessions(sessions.clone()),
+        workspace::routes_with_sessions(sessions),
+    )
 }
 
 fn routes_with_sessions<S: Clone + Send + Sync + 'static>(
@@ -692,6 +770,24 @@ mod tests {
                 }
                 Ok(self.user.clone())
             })
+        }
+
+        fn active_jobs_page<'a>(
+            &'a self,
+            _access_token: &'a str,
+            _skip: usize,
+            _limit: usize,
+        ) -> BoxFuture<'a, Result<workspace::ActiveJobsPage, UpstreamError>> {
+            Box::pin(async { Err(UpstreamError::InvalidResponse) })
+        }
+
+        fn active_tasks_page<'a>(
+            &'a self,
+            _access_token: &'a str,
+            _page: usize,
+            _page_size: usize,
+        ) -> BoxFuture<'a, Result<workspace::ActiveTasksPage, UpstreamError>> {
+            Box::pin(async { Err(UpstreamError::InvalidResponse) })
         }
     }
 

@@ -66798,6 +66798,195 @@
         ]
       }
     },
+    "/v2/platform/microlab/workspace": {
+      "get": {
+        "operationId": "platform_get_platform_microlab_workspace",
+        "parameters": [
+          {
+            "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "sessions": {
+                      "items": {
+                        "properties": {
+                          "id": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "memory_gb": {
+                            "type": "integer"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "num_cpus": {
+                            "type": "integer"
+                          },
+                          "num_gpus": {
+                            "type": "integer"
+                          },
+                          "partition": {
+                            "type": "string"
+                          },
+                          "project_id": {
+                            "format": "int64",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "project_name": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "slurm_job_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "status": {
+                            "type": "string"
+                          },
+                          "time_limit": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "name",
+                          "status",
+                          "slurm_job_id",
+                          "project_id",
+                          "project_name",
+                          "partition",
+                          "num_cpus",
+                          "num_gpus",
+                          "memory_gb",
+                          "time_limit"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "tasks": {
+                      "items": {
+                        "properties": {
+                          "id": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "mode": {
+                            "enum": [
+                              "headless",
+                              "ui"
+                            ],
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "progress": {
+                            "maximum": 100,
+                            "minimum": 0,
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "project_id": {
+                            "format": "int64",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "slurm_job_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "status": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "name",
+                          "status",
+                          "slurm_job_id",
+                          "project_id",
+                          "mode",
+                          "progress"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "tasks_available": {
+                      "description": "False when the upstream queue cannot identify Fullmag tasks reliably.",
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "sessions",
+                    "tasks",
+                    "tasks_available"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Active Fullmag workloads for the verified MicroLab account"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or rejected credentials"
+          },
+          "403": {
+            "description": "Account inactive or two-factor setup required"
+          },
+          "429": {
+            "description": "Rate limit reached"
+          },
+          "502": {
+            "description": "Invalid MicroLab response"
+          },
+          "503": {
+            "description": "Service unavailable"
+          },
+          "504": {
+            "description": "MicroLab timed out"
+          }
+        },
+        "summary": "List the current MicroLab user's active Fullmag sessions and tasks",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
     "/v2/platform/openapi.json": {
       "get": {
         "operationId": "platform_get_platform_openapi_json",
