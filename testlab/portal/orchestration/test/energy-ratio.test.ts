@@ -4,8 +4,41 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { verifyEnergyRatio } from "@testlab/verification";
 import { TestLabStore } from "../dist/index.js";
 import { energyEvidence } from "./energy-ratio-evidence.ts";
+
+test("the portal rejects extra anisotropy, field drives and wrong FEM dimensions even on identical meshes", () => {
+  for (const discretization of ["fdm", "fem"] as const) {
+    const resolved = { engine: "fullmag", discretization, device: "cpu", precision: "double", integrator: "rk4" } as const;
+    const verify = <T>(id?: string, alter?: (value: T) => void) => {
+      const { checks, stage_boundaries, observables } = energyEvidence("run", 1e-8, 20, discretization);
+      if (alter) alter(checks.find(c => c.check_id === id)!.observed as T);
+      return verifyEnergyRatio({
+        target: "run", resolved, requestedIntegrator: "rk4", requestedStepSeconds: 20e-15,
+        checks, series: { stage_boundaries }, observables,
+      });
+    };
+    assert.equal(verify().passed, true);
+    for (const source of ["authored", "native"]) {
+      for (const name of ["Ku2", "Kc1", "Kc2", "Kc3"]) {
+        const proof = verify<Record<string, Record<string, number>>>("stage_2_model", model => {
+          model[source]![name] = 2e5;
+        });
+        assert.equal(proof.observed, "stage_2_model", source + " " + name);
+      }
+    }
+    assert.equal(verify<unknown[]>("stage_1_field", fields => { fields[1] = null; }).observed, "stage_1_field");
+    if (discretization === "fem") {
+      for (const change of [{ size_m: [19e-9, 20e-9, 6e-9] }, { magnetic_only: false }]) {
+        const proof = verify<object[]>("energy_ratio_mesh", meshes => {
+          for (const mesh of meshes) Object.assign(mesh, change);
+        });
+        assert.equal(proof.observed, "energy_ratio_mesh");
+      }
+    }
+  }
+});
 
 test("the portal independently verifies the energy protocol before accepting or reusing measurements", t => {
   const artifactsDir = mkdtempSync(path.join(tmpdir(), "testlab-energy-"));

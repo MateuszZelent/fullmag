@@ -92,8 +92,8 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
                     native = meta["execution_provenance"]
                     native["execution_engine"] = "fem_native_gpu" if fixture.gpu else "fem_cpu_native"
                     native["execution_resolution"]["resolved_execution"]["backend"] = "fem"
-                    meta["artifact_layout"] = dict(backend="fem", topology_fingerprint="film-v6")
-                    meta["mesh"] = dict(topology_fingerprint="film-v6")
+                    meta["artifact_layout"] = dict(backend="fem", topology_fingerprint="film-v6", n_nodes=8, n_elements=6)
+                    meta["mesh"] = dict(topology_fingerprint="film-v6", node_count=8, element_count=6)
                 if edit_metadata:
                     edit_metadata(meta, index)
                 artifact_root = root / "artifacts" if fixture.managed else root
@@ -193,24 +193,85 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
         preset.preset_kind = "vortex"
         self.assert_rejected("stage_1_m0")
 
-    def test_native_fem_material_fields_and_nonuniform_parameters(self):
+    def use_fem_plan(self):
         for stage in self.plans:
             plan = stage["backend_plan"]
             material = plan["material"]
             plan["kind"] = "fem"
             material["uniaxial_anisotropy"] = material.pop("uniaxial_anisotropy_ku1")
+            plan["mesh"] = {
+                "nodes": [[x, y, z] for x in (-16e-9, 16e-9) for y in (-10e-9, 10e-9) for z in (-3e-9, 3e-9)],
+                "element_markers": [1] * 6,
+            }
+
+    def test_native_fem_material_fields_and_nonuniform_parameters(self):
+        self.use_fem_plan()
         self.assertEqual(self.execute()[0]["fidelity_status"], "verified")
         self.plans[0]["backend_plan"]["ms_element_field"] = [800e3, 1e6]
         self.assert_rejected("stage_1_model")
 
+    def test_fem_requires_magnetic_film_dimensions_even_when_both_fingerprints_match(self):
+        self.use_fem_plan()
+        execution, _, _ = self.execute()
+        mesh = next(c for c in execution["fidelity_checks"] if c["check_id"] == "energy_ratio_mesh")
+        self.assertEqual(mesh["observed"], [dict(topology_fingerprint="film-v6", magnetic_only=True,
+                                                 size_m=[32e-9, 20e-9, 6e-9])] * 2)
+
+    def test_same_wrong_fem_geometry_or_air_in_both_runs_cannot_certify_the_film(self):
+        self.use_fem_plan()
+        first, second = [plan["backend_plan"]["mesh"] for plan in self.plans]
+        nodes = first["nodes"]
+        for change in (
+            {"nodes": [[x / 2, y, z] for x, y, z in nodes]},
+            {"nodes": nodes[:-1]},
+            {"nodes": nodes[:-1] + [[0, 0]]},
+            {"element_markers": [1] * 5 + [0]},
+            {"element_markers": [1] * 5},
+            {"element_markers": []},
+        ):
+            with self.subTest(change=change), patch.dict(first, change), patch.dict(second, change):
+                self.assert_rejected("energy_ratio_mesh")
+
+    def test_only_uniform_first_order_uniaxial_anisotropy_is_allowed(self):
+        authored = vars(self.stages[0].problem.magnets[0].material)
+        for key in ("Ku2", "Kc1", "Kc2", "Kc3"):
+            for name, value in ((key, 2e5), (key + "_field", [0., 2e5])):
+                with self.subTest(authored=name), patch.dict(authored, {name: value}):
+                    self.assert_rejected("stage_1_model")
+        for kind, ku2 in (("fdm", "uniaxial_anisotropy_ku2"), ("fem", "uniaxial_anisotropy_k2")):
+            if kind == "fem":
+                self.use_fem_plan()
+            material = self.plans[1]["backend_plan"]["material"]
+            for key in (ku2, "cubic_anisotropy_kc1", "cubic_anisotropy_kc2", "cubic_anisotropy_kc3"):
+                with self.subTest(kind=kind, native=key), patch.dict(material, {key: -2e5}):
+                    self.assert_rejected("stage_2_model")
+            with self.subTest(kind=kind, defaults=True), patch.dict(material, {ku2: None, "cubic_anisotropy_kc1": 0.}):
+                execution, _, _ = self.execute()
+                self.assertEqual(execution["fidelity_status"], "verified")
+                model = next(c["observed"] for c in execution["fidelity_checks"] if c["check_id"] == "stage_2_model")
+                for source in ("authored", "native"):
+                    for key in ("Ku2", "Kc1", "Kc2", "Kc3"):
+                        self.assertEqual(model[source].get(key), 0.)
+
+    def test_dynamic_fields_cannot_be_hidden_by_zero_static_field(self):
+        problem = self.stages[0].problem
+        for name in ("field_drives", "mask_field_drives", "solved_antenna_drives"):
+            with self.subTest(authored=name), patch.dict(vars(problem), {name: [SimpleNamespace(enabled=True)]}):
+                self.assert_rejected("stage_1_field")
+        plan = self.plans[1]["backend_plan"]
+        for name in ("regional_field_drive_bases", "static_external_field_xyz"):
+            with self.subTest(native=name), patch.dict(plan, {name: [[0., 1., 0.]]}):
+                self.assert_rejected("stage_2_field")
+        self.use_fem_plan()
+        for name in ("field_drives", "antenna_zeeman_masks", "mask_field_term_bases", "solved_antenna_drive_bases"):
+            with self.subTest(native=name), patch.dict(plan, {name: [{"amplitude_B_T": 1e-3}]}):
+                self.assert_rejected("stage_2_field")
+
     def use_fem_table(self):
         # Native FEM returns accepted steps. The only t=0 sample is in StageAutosave.
+        self.use_fem_plan()
         self.tables = []
-        for plan, steps in zip(self.plans, self.steps):
-            backend = plan["backend_plan"]
-            backend["kind"] = "fem"
-            material = backend["material"]
-            material["uniaxial_anisotropy"] = material.pop("uniaxial_anisotropy_ku1")
+        for steps in self.steps:
             initial = dict(steps.pop(0), step=0)
             steps[0]["step"] = 50000
             # The physical-time table need not sample the terminal accepted step.

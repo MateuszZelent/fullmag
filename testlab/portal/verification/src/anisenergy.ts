@@ -16,6 +16,7 @@ function vector(value: unknown, expected: number[], tolerance = 0): value is num
 function matchesModel(value: unknown) {
   const m = object(value);
   return m.Ms === 1e6 && m.A === 1e-11 && m.Ku1 === 1e6 && vector(m.axis, [0, 0, 1])
+    && m.Ku2 === 0 && m.Kc1 === 0 && m.Kc2 === 0 && m.Kc3 === 0
     && m.exchange === true && m.demag === false && m.uniform === true;
 }
 
@@ -55,6 +56,7 @@ function invalidMeasurement(evidence: EnergyEvidence): string | null {
   }
   if (observed("stage_2_reset") !== true) return "stage_2_reset";
   const meshes = observed("energy_ratio_mesh");
+  const filmSize = [32e-9, 20e-9, 6e-9];
   if (!Array.isArray(meshes) || meshes.length !== 2) return "energy_ratio_mesh";
   if (resolved.discretization === "fdm") {
     for (const mesh of meshes.map(object)) {
@@ -63,7 +65,11 @@ function invalidMeasurement(evidence: EnergyEvidence): string | null {
     }
   } else {
     const key = object(meshes[0]).topology_fingerprint;
-    if (typeof key !== "string" || !key.trim() || object(meshes[1]).topology_fingerprint !== key) return "energy_ratio_mesh";
+    if (typeof key !== "string" || !key.trim()) return "energy_ratio_mesh";
+    for (const mesh of meshes.map(object)) {
+      if (mesh.topology_fingerprint !== key || mesh.magnetic_only !== true ||
+          !vector(mesh.size_m, filmSize, 1e-20)) return "energy_ratio_mesh";
+    }
   }
   const methods = observed("energy_ratio_integration");
   const name = resolved.integrator;
@@ -88,7 +94,7 @@ function invalidMeasurement(evidence: EnergyEvidence): string | null {
     if (alpha.native !== 1 - i || alpha.authored !== 1 - i) return prefix + "alpha";
     const model = object(observed(prefix + "model"));
     if (!matchesModel(model.native) || !matchesModel(model.authored) ||
-        !vector(model.size, [32e-9, 20e-9, 6e-9], 1e-20)) return prefix + "model";
+        !vector(model.size, filmSize, 1e-20)) return prefix + "model";
     const fields = observed(prefix + "field");
     if (!Array.isArray(fields) || fields.length !== 2 || !fields.every(f => vector(f, [0, 0, 0]))) return prefix + "field";
     const samples = object(observed(prefix + "samples"));

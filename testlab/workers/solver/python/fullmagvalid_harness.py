@@ -460,7 +460,7 @@ def _native_build_identity(metadata: dict[str, Any]) -> dict[str, str | None] | 
 
 
 def _energy_mesh(metadata: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any] | None:
-    """Keep only the executed grid or topology shared by the plan and the output layout."""
+    """Keep the executed grid or the physical extent and identity of the FEM film."""
     layout = metadata.get("artifact_layout")
     if not isinstance(layout, dict) or layout.get("backend") != plan.get("kind"):
         return None
@@ -473,8 +473,22 @@ def _energy_mesh(metadata: dict[str, Any], plan: dict[str, Any]) -> dict[str, An
     elif plan.get("kind") == "fem":
         mesh = metadata.get("mesh")
         key = layout.get("topology_fingerprint")
-        if isinstance(key, str) and key.strip() and isinstance(mesh, dict) and mesh.get("topology_fingerprint") == key:
-            return {"topology_fingerprint": key}
+        geometry = plan.get("mesh")
+        if (not isinstance(key, str) or not key.strip() or not isinstance(mesh, dict)
+                or mesh.get("topology_fingerprint") != key or not isinstance(geometry, dict)):
+            return None
+        nodes, markers = geometry.get("nodes"), geometry.get("element_markers")
+        if (not isinstance(nodes, list) or not nodes or not isinstance(markers, list) or not markers
+                or not len(nodes) == mesh.get("node_count") == layout.get("n_nodes")
+                or not len(markers) == mesh.get("element_count") == layout.get("n_elements")
+                or any(_finite_vector(node) is None for node in nodes)):
+            return None
+        size = [max(p[i] for p in nodes) - min(p[i] for p in nodes) for i in range(3)]
+        if not all(map(math.isfinite, size)):
+            return None
+        # Element marker zero denotes air in the native FEM mesh.
+        return {"topology_fingerprint": key, "size_m": size,
+                "magnetic_only": all(type(marker) is int and marker > 0 for marker in markers)}
     return None
 
 
@@ -562,7 +576,8 @@ def _read_native_stage_provenance(
         initial_sample = _read_fem_initial_sample(metadata_path.parent, metadata, energy_steps)
     return {
         "initial_sample": initial_sample,
-        "energy_mesh": _energy_mesh(metadata, backend_plan) if isinstance(backend_plan, dict) else None,
+        "energy_mesh": _energy_mesh(metadata, backend_plan)
+        if energy_steps is not None and isinstance(backend_plan, dict) else None,
         "planned_integrator": backend_plan.get("integrator") if isinstance(backend_plan, dict) else None,
         "fixed_timestep": backend_plan.get("fixed_timestep") if isinstance(backend_plan, dict) else None,
         "model": _native_energy_model(backend_plan) if isinstance(backend_plan, dict)
@@ -858,39 +873,67 @@ def _extract_problem_m0_vec(problem: Any) -> tuple[float, float, float] | None:
     return _finite_vector(getattr(m0, "value", None))
 
 
+def _optional_anisotropy(value: Any) -> float | None:
+    """An omitted optional coefficient is zero. Invalid values cannot certify a model."""
+    if value is None:
+        return 0.
+    return float(value) if type(value) in (float, int) and math.isfinite(value) else None
+
+
 def _native_energy_model(plan: dict[str, Any]) -> dict[str, Any] | None:
     """Retain the scalar model parameters without copying mesh or field arrays."""
     material = plan.get("material")
     if not isinstance(material, dict):
         return None
-    field = plan.get("external_field")
+    field = (0., 0., 0.) if plan.get("external_field") is None else _finite_vector(plan["external_field"])
+    if any(plan.get(k) for k in (
+        "field_drives", "regional_field_drive_bases", "antenna_zeeman_masks", "mask_field_term_bases",
+        "solved_antenna_drive_bases", "static_external_field_xyz", "has_oersted_cylinder", "oersted_field_xyz",
+    )):
+        field = None
     return {
         "Ms": material.get("saturation_magnetisation"),
         "A": material.get("exchange_stiffness"),
         "Ku1": material.get("uniaxial_anisotropy_ku1", material.get("uniaxial_anisotropy")),
+        "Ku2": _optional_anisotropy(material.get("uniaxial_anisotropy_ku2", material.get("uniaxial_anisotropy_k2"))),
+        "Kc1": _optional_anisotropy(material.get("cubic_anisotropy_kc1")),
+        "Kc2": _optional_anisotropy(material.get("cubic_anisotropy_kc2")),
+        "Kc3": _optional_anisotropy(material.get("cubic_anisotropy_kc3")),
         "axis": _finite_vector(material.get("anisotropy_axis")),
         "exchange": plan.get("enable_exchange"),
         "demag": plan.get("enable_demag"),
         "uniform": not any(v is not None for k, v in material.items() if k.endswith("_field"))
-        and not any(plan.get(k) for k in ("ms_element_field", "a_element_field", "anisotropy_axis_field")),
-        "field": (0., 0., 0.) if field is None else _finite_vector(field),
+        and not any(plan.get(k) for k in ("ms_element_field", "a_element_field", "anisotropy_axis_field", "region_materials")),
+        "field": field,
     }
 
 
-def _authored_energy_model(magnet: Any, terms: list[Any]) -> dict[str, Any]:
+def _authored_energy_model(magnet: Any, problem: Any) -> dict[str, Any]:
     material = getattr(magnet, "material", None)
+    terms = getattr(problem, "energy", ()) or ()
     fields = [term for term in terms if type(term).__name__ == "Zeeman"]
-    field = _finite_vector(getattr(fields[0], "B", None)) if len(fields) == 1 else None
+    field = (0., 0., 0.) if not fields else _finite_vector(getattr(fields[0], "B", None))
+    if len(fields) > 1 or any(
+        getattr(drive, "enabled", True)
+        for name in ("field_drives", "mask_field_drives", "solved_antenna_drives")
+        for drive in getattr(problem, name, ()) or ()
+    ):
+        field = None
     return {
         "Ms": _extract_attr_float(material, "Ms"),
         "A": _extract_attr_float(material, "A"),
         "Ku1": _extract_attr_float(material, "Ku1"),
+        "Ku2": _optional_anisotropy(getattr(material, "Ku2", None)),
+        "Kc1": _optional_anisotropy(getattr(material, "Kc1", None)),
+        "Kc2": _optional_anisotropy(getattr(material, "Kc2", None)),
+        "Kc3": _optional_anisotropy(getattr(material, "Kc3", None)),
         "axis": _finite_vector(getattr(material, "anisU", None)),
         "exchange": [type(t).__name__ for t in terms if type(t).__name__ != "Zeeman"] == ["Exchange"],
         "demag": any(type(t).__name__ == "Demag" for t in terms),
         "uniform": not any(getattr(material, k, None) is not None
-                           for k in ("Ms_field", "A_field", "Ku_field", "alpha_field")),
-        "field": field if fields else (0., 0., 0.),
+                           for k in ("Ms_field", "A_field", "alpha_field", "Ku_field", "Ku2_field",
+                                     "Kc1_field", "Kc2_field", "Kc3_field")),
+        "field": field,
     }
 
 
@@ -1093,11 +1136,16 @@ def _anisenergy_evidence(
     check("energy_ratio_lane", "Same native lane and precision", "same lane", lanes,
           lanes[0] == lanes[1] and None not in lanes[0])
     meshes = [stage["provenance"].get("energy_mesh") for stage in stages]
+    expected_size = (32e-9, 20e-9, 6e-9)
     grid = {"cells": [32, 10, 2], "cell_m": [1e-9, 2e-9, 3e-9], "active_cells": 640}
     fdm = lanes[0][0] == "fdm"
-    check("energy_ratio_mesh", "Reference FDM grid or common FEM topology",
-          grid if fdm else "same topology fingerprint", meshes,
-          meshes[0] is not None and meshes[0] == meshes[1] and (not fdm or meshes[0] == grid))
+    mesh = meshes[0] or {}
+    reference_mesh = mesh == grid if fdm else (
+        mesh.get("magnetic_only") is True and math.dist(mesh["size_m"], expected_size) <= 1e-20
+    )
+    check("energy_ratio_mesh", "Reference FDM grid or common magnetic FEM film",
+          grid if fdm else {"size_m": expected_size, "magnetic_only": True, "topology_fingerprint": "same"},
+          meshes, meshes[0] == meshes[1] and reference_mesh)
     methods = [_energy_integration(stage) for stage in stages]
     check("energy_ratio_integration", "Integration method and time step (s)",
           "same declared and executed method at the requested sweep point", methods,
@@ -1124,10 +1172,10 @@ def _anisenergy_evidence(
               and None not in measured and math.dist(measured, expected_m) <= 1e-6)
         magnet = magnets[0] if len(magnets) == 1 else None
         size = _finite_vector(getattr(getattr(magnet, "geometry", None), "size", None))
-        expected_size = (32e-9, 20e-9, 6e-9)
-        expected_model = {"Ms": 1e6, "A": 1e-11, "Ku1": 1e6, "axis": (0., 0., 1.),
+        expected_model = {"Ms": 1e6, "A": 1e-11, "Ku1": 1e6, "Ku2": 0., "Kc1": 0., "Kc2": 0., "Kc3": 0.,
+                          "axis": (0., 0., 1.),
                           "exchange": True, "demag": False, "uniform": True}
-        authored_model = _authored_energy_model(magnet, getattr(problem, "energy", ()) or ())
+        authored_model = _authored_energy_model(magnet, problem)
         native_model = dict(stage["provenance"].get("model") or {})
         fields = [authored_model.pop("field"), native_model.pop("field", None)]
         check(f"stage_{i}_field", f"Stage {i} external field (T)", [0., 0., 0.], fields,
