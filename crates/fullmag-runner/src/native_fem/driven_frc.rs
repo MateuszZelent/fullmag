@@ -18,7 +18,11 @@ struct CallbackState<'call, 'closure> {
     frames_len: usize,
     harmonics: u32,
     output_phase_count: u32,
+    phase_counts: (u64, u64),
+    newton_rtol: f64,
     node_count: u64,
+    anchors_rad_s: [f64; 2],
+    arc_limits: std::ops::RangeInclusive<f64>,
     stop_frequency_rad_s: f64,
     increasing: bool,
     completed: bool,
@@ -50,10 +54,19 @@ unsafe extern "C" fn on_certified_frc_point(
             || point.struct_size as usize != size_of::<ffi::fullmag_fem_driven_orbit_point_v1>()
             || point.node_count != state.node_count
             || point.output_phase_count != state.output_phase_count
+            || state.completed
             || point.point_index != state.count
+            || point.has_frequency_fold_bracket > 1
+            || point.caller_may_complete != u32::from(state.count > 0)
+            || (state.count < 2
+                && point.angular_frequency_rad_s != state.anchors_rad_s[state.count as usize])
+            || (state.count >= 2 && !state.arc_limits.contains(&point.accepted_arc_step))
             || point.harmonics != state.harmonics
-            || u64::from(point.phase_samples) < 4 * u64::from(point.harmonics) + 1
-            || u64::from(point.validation_samples) < 2 * u64::from(point.phase_samples) + 1
+            || (
+                u64::from(point.phase_samples),
+                u64::from(point.validation_samples),
+            ) != state.phase_counts
+            || !(0.0..=state.newton_rtol).contains(&point.projected_residual)
             || point.drive_scale != 1.0
             || !(point.cumulative_arclength >= 0.0 && point.cumulative_arclength.is_finite())
             || !(-1..=1).contains(&point.frequency_direction)
@@ -211,7 +224,14 @@ impl NativeFemBackend {
             frames_len,
             harmonics: orbit.harmonics,
             output_phase_count: orbit.output_phase_count,
+            phase_counts: orbit.resolved_phase_counts(),
+            newton_rtol: policy.newton_rtol,
             node_count: node_count as u64,
+            anchors_rad_s: [
+                request.first_frequency_rad_s,
+                request.second_frequency_rad_s,
+            ],
+            arc_limits: policy.min_arc_step..=policy.max_arc_step,
             stop_frequency_rad_s: stop,
             increasing: stop > start,
             completed: false,
