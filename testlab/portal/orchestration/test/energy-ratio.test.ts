@@ -12,11 +12,11 @@ test("the portal rejects extra anisotropy, field drives and wrong FEM dimensions
   for (const discretization of ["fdm", "fem"] as const) {
     const resolved = { engine: "fullmag", discretization, device: "cpu", precision: "double", integrator: "rk4" } as const;
     const verify = <T>(id?: string, alter?: (value: T) => void) => {
-      const { checks, stage_boundaries, observables } = energyEvidence("run", 1e-8, 20, discretization);
+      const { checks, series, observables } = energyEvidence("run", 1e-8, 20, discretization);
       if (alter) alter(checks.find(c => c.check_id === id)!.observed as T);
       return verifyEnergyRatio({
         target: "run", resolved, requestedIntegrator: "rk4", requestedStepSeconds: 20e-15,
-        checks, series: { stage_boundaries }, observables,
+        checks, series, observables,
       });
     };
     assert.equal(verify().passed, true);
@@ -38,6 +38,34 @@ test("the portal rejects extra anisotropy, field drives and wrong FEM dimensions
       }
     }
   }
+});
+
+test("the portal matches the complete energy trajectory to both stages", () => {
+  const resolved = { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double", integrator: "rk4" } as const;
+  const { checks, observables, series } = energyEvidence("run");
+  const verify = (trajectory: object) => verifyEnergyRatio({
+    target: "run", resolved, requestedIntegrator: "rk4", requestedStepSeconds: 20e-15,
+    checks, series: { ...series, ...trajectory }, observables,
+  });
+  const channel = series.channels.e_total;
+  for (const change of [
+    { x: [0, 2e-9] }, { x: [0, 1e-9, 1e-9] }, { x: [0, 2e-10, 2e-9] },
+    { x_unit: "ps" }, { channels: {} }, { channels: { e_total: { ...channel, unit: "eV" } } },
+    ...[0, 1, 2].map(i => ({
+      channels: { e_total: { ...channel, values: channel.values.map((v, j) => i === j ? 1 : v) } },
+    })),
+  ]) {
+    assert.equal(verify(change).passed, false, JSON.stringify(change));
+  }
+  const samples = checks.find(c => c.check_id === "stage_1_samples")!.observed as { count: number };
+  samples.count++;
+  const middle = (energy: number | null) => verify({
+    x: [0, 5e-10, 1e-9, 2e-9],
+    channels: { e_total: { ...channel, values: [0, energy, observables.E1_1, observables.E2_1] } },
+  });
+  assert.equal(middle(-0.5e-18).passed, true);
+  assert.equal(middle(null).passed, false);
+  assert.equal(middle(1e-18).passed, false);
 });
 
 test("the portal independently verifies the energy protocol before accepting or reusing measurements", t => {
@@ -73,7 +101,7 @@ test("the portal independently verifies the energy protocol before accepting or 
     const evidence = energyEvidence(id);
     alter(evidence);
     for (const [relative_path, data] of Object.entries({
-      "observables.json": evidence.observables, "series.json": { stage_boundaries: evidence.stage_boundaries },
+      "observables.json": evidence.observables, "series.json": evidence.series,
     })) {
       store.uploadAttemptArtifact(job.attempt_id, {
         ...lease, relative_path, content_type: "application/json",

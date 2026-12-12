@@ -42,6 +42,11 @@ export function energyEvidence(target: string, drift = 1e-8, dtFs = 20, backend:
   });
   check("stage2_initial_energy_reset", 0);
   check("energy_ratio_dissipation", dE1);
+  check("energy_ratio_monotonic", 0);
   check("energy_ratio_finite", observables.energy_ratio_R);
-  return { observables, checks, stage_boundaries };
+  const series = {
+    x_label: "t", x_unit: "s", x: [0, 1e-9, 2e-9], stage_boundaries,
+    channels: { e_total: { unit: "J", values: [0, dE1, dE0] } },
+  };
+  return { observables, checks, stage_boundaries, series };
 }

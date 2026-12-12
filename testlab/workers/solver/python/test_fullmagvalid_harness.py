@@ -450,6 +450,33 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
                 self.steps[0][-1]["e_total"] = energy
                 self.assert_rejected("energy_ratio_dissipation")
 
+    def test_missing_or_nonfinite_interior_energy_samples_are_not_dropped(self):
+        for i in (0, 1):
+            for value in (None, math.nan, math.inf):
+                with self.subTest(stage=i+1, value=value):
+                    self.steps[i][1:-1] = [dict(self.steps[i][0], time=5e-10, e_total=value)]
+                    self.assert_rejected(f"stage_{i+1}_samples")
+            self.steps[i][1:-1] = []
+
+    def test_damped_stage_cannot_hide_a_spike_between_valid_endpoints(self):
+        self.steps[0].insert(1, dict(self.steps[0][0], time=5e-10, e_total=-1e-22))
+        self.assert_rejected("energy_ratio_monotonic")
+        self.steps[0][1]["e_total"] = -1e-19 + 1e-34
+        self.assertEqual(self.execute()[0]["fidelity_status"], "verified")
+
+    def test_postprocessing_preserves_the_native_trace_and_keeps_reset_separate(self):
+        hook = lambda results: {"observables": {"extra": 1, "e_total_final": 7}, "series": {"x": [7], "channels": {}}}
+        self.steps[0][-1]["time"] = 1e-9 - 1e-23
+        execution, obs, series = self.execute(hook=hook)
+        self.assertEqual(execution["fidelity_status"], "verified")
+        self.assertEqual(obs["extra"], 1)
+        self.assertEqual(obs["e_total_final"], obs["E2_1"])
+        self.assertEqual(series["x"], [0., self.steps[0][-1]["time"], 2e-9])
+        self.assertEqual(series["channels"]["e_total"], {
+            "unit": "J", "values": [obs["E1_0"], obs["E1_1"], obs["E2_1"]],
+        })
+        self.assertEqual(series["stage_boundaries"][1]["start"]["e_total"], obs["E2_0"])
+
     def test_postprocessing_cannot_fabricate_an_accepted_ratio(self):
         self.steps[1][0]["e_total"] *= 2.
         self.assert_rejected("stage2_initial_energy_reset", hook=lambda results: {"energy_ratio_R": 0.})

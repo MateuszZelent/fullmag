@@ -95,6 +95,15 @@ i początek drugiego. Cztery wartości `E1_0`, `E1_1`, `E2_0`, `E2_1` to skończ
 całkowite w $\mathrm{J}$ na początku i końcu kolejnych etapów.
 Różnice `dE1` i `dE0` oznaczają energię końcową pomniejszoną o początkową przy danym tłumieniu.
 
+Wszystkie zarejestrowane próbki energii muszą być skończone. W `series.json`
+oś czasu w sekundach obejmuje oba etapy, a kanał `e_total` zachowuje ich próbki
+w dżulach. Dla $n_1$ i $n_2$ pomiarów oś ma $n_1+n_2-1$ punktów. W chwili
+resetu wykres zachowuje koniec etapu pierwszego, a `stage_boundaries` przechowuje
+obie strony skoku. Hub sprawdza liczebność, kolejność i wartości brzegowe względem
+pomiarów wykonawcy. W etapie tłumionym energia nie może wzrosnąć powyżej
+dotychczasowego minimum o więcej niż opisany poniżej margines zaokrągleń.
+Skrypt obliczający dodatkowe wielkości nie zastępuje przebiegu użytego do kontroli.
+
 Oba etapy muszą używać tej samej siatki i metody całkowania. Plan FDM i zapis
 wyniku mają potwierdzać rozmiar komórek i wszystkie 640 aktywnych komórek.
 Dla FEM porównujemy identyfikatory topologii z metadanych siatki i pól.

@@ -85,6 +85,8 @@ function invalidMeasurement(evidence: EnergyEvidence): string | null {
           || Math.abs(dt - requestedStepSeconds) > 1e-12 * dt))) return "energy_ratio_integration";
   }
   const initial = [1, 0, 0.1].map(x => x / Math.hypot(1, 0, 0.1));
+  const counts: number[] = [];
+  const endTimes: number[] = [];
   for (let i = 0; i < 2; i++) {
     const prefix = "stage_" + (i + 1) + "_";
     const boundary = object(boundaries[i]);
@@ -110,6 +112,8 @@ function invalidMeasurement(evidence: EnergyEvidence): string | null {
         first.e_total !== obs["E" + (i + 1) + "_0"] || last.e_total !== obs["E" + (i + 1) + "_1"]) {
       return prefix + "samples";
     }
+    counts.push(samples.count);
+    endTimes.push(end.time);
     const m = object(observed(prefix + "m0"));
     const authored = m.authored;
     const direction = Array.isArray(authored) && authored.length === 3 && authored.every(Number.isFinite)
@@ -127,6 +131,25 @@ function invalidMeasurement(evidence: EnergyEvidence): string | null {
   const undamped = d - c;
   const epsilon = resolved.precision === "single" ? 2 ** -23 : Number.EPSILON;
   const floor = 64 * epsilon * Math.max(Math.abs(a), Math.abs(b), 1e6 * 32e-9 * 20e-9 * 6e-9);
+  // The trace keeps the left limit at 1 ns. Only stage_boundaries contains the reset value.
+  const x = series?.x;
+  const channel = object(object(series?.channels).e_total);
+  const total = channel.values;
+  const pivot = counts[0]! - 1;
+  if (series?.x_label !== "t" || series.x_unit !== "s" || channel.unit !== "J" ||
+      !Array.isArray(x) || !Array.isArray(total) || x.length !== pivot + counts[1]! ||
+      total.length !== x.length || !total.every(Number.isFinite) ||
+      x.some((t, i) => !Number.isFinite(t) || (i > 0 && t <= x[i - 1])) ||
+      x[0] !== 0 || x[pivot] !== endTimes[0] || x.at(-1) !== 1e-9 + endTimes[1]! ||
+      total[0] !== a || total[pivot] !== b || total.at(-1) !== d ||
+      ("e_total_final" in obs && obs.e_total_final !== d)) return "energy_ratio_trace";
+  let minimum = a;
+  let rise = 0;
+  for (let i = 1; i <= pivot; i++) {
+    rise = Math.max(rise, total[i] - minimum);
+    minimum = Math.min(minimum, total[i]);
+  }
+  if (rise > floor || observed("energy_ratio_monotonic") !== rise) return "energy_ratio_monotonic";
   if (!Number.isFinite(damped) || damped >= -floor || obs.dE1 !== damped ||
       observed("energy_ratio_dissipation") !== damped) return "energy_ratio_dissipation";
   if (Math.abs(a - c) > Math.max(floor, 1e-6 * Math.max(Math.abs(a), Math.abs(c))) ||

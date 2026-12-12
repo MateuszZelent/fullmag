@@ -1153,6 +1153,7 @@ def _anisenergy_evidence(
     direction = (1.0, 0.0, 0.1)
     expected_m = [value / math.hypot(*direction) for value in direction]
     energies: dict[str, float] = {}
+    max_rise = 0.0
     for i, (stage, boundary) in enumerate(zip(stages, boundaries), 1):
         problem = stage["problem"]
         magnets = getattr(problem, "magnets", ())
@@ -1188,16 +1189,23 @@ def _anisenergy_evidence(
 
         steps = stage["steps"]
         times = [_extract_attr_float(step, "time", "t") for step in steps]
+        totals = [_extract_attr_float(step, "e_total", "E_total") for step in steps]
         complete = (len(times) >= 2 and None not in times and times[0] == 0.
                     and math.isclose(times[-1], 1e-9, rel_tol=1e-9)
                     and all(a < b for a, b in zip(times, times[1:]))
-                    and start["e_total"] is not None and end["e_total"] is not None)
+                    and None not in totals)
         check(f"stage_{i}_samples", f"Stage {i} ordered total energy samples (J)",
               {"start_s": 0., "end_s": 1e-9, "minimum_count": 2},
               {"start": start, "end": end, "count": len(steps)}, complete)
         if complete:
             energies[f"E{i}_0"] = start["e_total"]
             energies[f"E{i}_1"] = end["e_total"]
+            if i == 1:
+                # Bound cumulative drift as well as a single anomalous step.
+                minimum = totals[0]
+                for energy in totals:
+                    max_rise = max(max_rise, energy - minimum)
+                    minimum = min(minimum, energy)
 
     if len(energies) != 4:
         return energies
@@ -1211,6 +1219,8 @@ def _anisenergy_evidence(
           math.isclose(e1, e2, rel_tol=1e-6, abs_tol=floor))
     check("energy_ratio_dissipation", "Damped energy decrease above roundoff (J)", {"below": -floor},
           d1 if math.isfinite(d1) else None, math.isfinite(d1) and d1 < -floor)
+    check("energy_ratio_monotonic", "Maximum damped energy rise from the running minimum (J)", {"max": floor},
+          max_rise if math.isfinite(max_rise) else None, math.isfinite(max_rise) and max_rise <= floor)
     if math.isfinite(d1) and math.isfinite(d0):
         energies.update(dE1=d1, dE0=d0)
     if _compute_fidelity_status(checks) == "verified":
@@ -1398,7 +1408,10 @@ def execute_captured_study(
         prev_final_m = getattr(res, "final_magnetization", None)
         last_native_prov = native_prov
 
-        for st in steps:
+        for step_index, st in enumerate(steps):
+            # The right limit at the reset is kept separately in stage_boundaries.
+            if require_ratio and idx == 2 and step_index == 0:
+                continue
             t_local = _extract_attr_float(st, "time", "t")
             if t_local is None:
                 continue
@@ -1527,7 +1540,7 @@ def execute_captured_study(
         if isinstance(hook_out, dict):
             if "observables" in hook_out and isinstance(hook_out["observables"], dict):
                 observables.update(hook_out["observables"])
-                if isinstance(hook_out.get("series"), dict):
+                if not require_ratio and isinstance(hook_out.get("series"), dict):
                     series = hook_out["series"]
                 if isinstance(hook_out.get("fidelity_checks"), list):
                     fidelity_checks.extend(hook_out["fidelity_checks"])
@@ -1537,8 +1550,10 @@ def execute_captured_study(
     series["stage_boundaries"] = boundaries
     if energy_evidence is not None:
         # Postprocessing may add observables but cannot supply or replace native evidence.
-        for key in ("E1_0", "E1_1", "E2_0", "E2_1", "dE1", "dE0", "energy_ratio_R"):
+        for key in ("E1_0", "E1_1", "E2_0", "E2_1", "dE1", "dE0", "energy_ratio_R", "e_total_final"):
             observables.pop(key, None)
+        if boundaries[-1]["end"]["e_total"] is not None:
+            observables["e_total_final"] = boundaries[-1]["end"]["e_total"]
         observables.update(energy_evidence)
 
     # The final stage describes the lane in the summary, but it does not attest previous stages.
