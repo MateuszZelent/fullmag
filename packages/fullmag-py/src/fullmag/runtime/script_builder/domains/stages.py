@@ -137,6 +137,7 @@ try:
         FrequencyResponse,
         Hysteresis,
         IvSweep,
+        NonlinearAutoOscillator,
         NonlinearDispersion,
         NonlinearFrequencyResponse,
         Relaxation,
@@ -1031,8 +1032,133 @@ def _render_stages(
                 ):
                     _emit_solver_transition(reset_solver_call)
 
+        if isinstance(study, NonlinearAutoOscillator):
+            _validate_orbit_regime_fields(stage_override, regime="auto_oscillator")
+            study_ir = study.to_ir()
+            auto = stage_override.get(
+                "auto_oscillator", study_ir["auto_oscillator"]
+            )
+            if not isinstance(auto, Mapping):
+                raise ValueError(
+                    "canonical rewrite received an invalid auto_oscillator block"
+                )
+            allowed_auto_fields = {
+                "current_density_a_per_m2",
+                "power_balance_rtol",
+                "second_current_density_a_per_m2",
+                "second_seed_angle_rad",
+                "second_frequency_seed_rad_s",
+                "continuation",
+            }
+            unsupported_auto_fields = set(auto) - allowed_auto_fields
+            if unsupported_auto_fields:
+                raise ValueError(
+                    "auto_oscillator contains unsupported field(s): "
+                    + ", ".join(sorted(str(key) for key in unsupported_auto_fields))
+                )
+            authored_method = _override_string(stage_override, "method", "hbm_s2")
+            authored_regime = _override_string(
+                stage_override, "regime", "auto_oscillator"
+            )
+            if authored_method != "hbm_s2" or authored_regime != "auto_oscillator":
+                raise ValueError(
+                    "canonical rewrite nonlinear auto-oscillator requires "
+                    "method='hbm_s2' and regime='auto_oscillator'"
+                )
+            seed_angle = _override_number(
+                stage_override, "seed_angle_rad", study.seed_angle_rad
+            )
+            frequency_seed = _override_number(
+                stage_override, "frequency_seed_rad_s", study.frequency_seed_rad_s
+            )
+            current = _override_number(auto, "current_density_a_per_m2", None)
+            power_rtol = _override_number(
+                auto, "power_balance_rtol", study.power_balance_rtol
+            )
+            if None in (seed_angle, frequency_seed, current, power_rtol):
+                raise ValueError(
+                    "canonical rewrite received incomplete auto-oscillator inputs"
+                )
+            call_parts = [
+                f"seed_angle_rad={_py_float_roundtrip(seed_angle)}",
+                f"frequency_seed_rad_s={_py_float_roundtrip(frequency_seed)}",
+                f"current_density_a_per_m2={_py_float_roundtrip(current)}",
+                f"power_balance_rtol={_py_float_roundtrip(power_rtol)}",
+            ]
+            if stage.stage_id is not None:
+                call_parts.insert(0, f"stage_id={_py_repr(stage.stage_id)}")
+            for key in (
+                "second_current_density_a_per_m2",
+                "second_seed_angle_rad",
+                "second_frequency_seed_rad_s",
+            ):
+                if auto.get(key) is not None:
+                    number = _override_number(auto, key, None)
+                    if number is None:
+                        raise ValueError(
+                            f"canonical rewrite received invalid auto_oscillator {key}"
+                        )
+                    call_parts.append(f"{key}={_py_float_roundtrip(number)}")
+            continuation = auto.get("continuation")
+            if continuation is not None:
+                if not isinstance(continuation, Mapping):
+                    raise ValueError(
+                        "canonical rewrite received invalid auto-oscillator PALC policy"
+                    )
+                call_parts.append(
+                    "continuation=fm.PalcContinuationPolicy(**"
+                    + format_literal(
+                        dict(continuation),
+                        style=DEFAULT_STYLE,
+                        float_mode="roundtrip",
+                        allow_none=False,
+                        context="auto-oscillator PALC continuation",
+                    )
+                    + ")"
+                )
+            harmonics = _override_int(stage_override, "harmonics", study.harmonics)
+            if harmonics is None:
+                raise ValueError(
+                    "canonical rewrite received invalid auto-oscillator harmonics"
+                )
+            if harmonics != 8:
+                call_parts.append(f"harmonics={harmonics}")
+            for key, fallback in (
+                ("phase_samples", study.phase_samples),
+                ("validation_samples", study.validation_samples),
+            ):
+                value = _override_int(stage_override, key, fallback)
+                if value is not None:
+                    call_parts.append(f"{key}={value}")
+            output_count = _override_int(
+                stage_override, "output_phase_count", study.output_phase_count
+            )
+            if output_count is None:
+                raise ValueError(
+                    "canonical rewrite received invalid auto-oscillator output_phase_count"
+                )
+            if output_count != 64:
+                call_parts.append(f"output_phase_count={output_count}")
+            residual_rtol = _override_number(
+                stage_override, "llg_residual_rtol", study.llg_residual_rtol
+            )
+            if residual_rtol is None:
+                raise ValueError(
+                    "canonical rewrite received invalid auto-oscillator llg_residual_rtol"
+                )
+            if residual_rtol != 1e-8:
+                call_parts.append(
+                    f"llg_residual_rtol={_py_float_roundtrip(residual_rtol)}"
+                )
+            lines.append(
+                "study.stages.add_nonlinear_auto_oscillator("
+                + ", ".join(call_parts)
+                + ")"
+            )
+            continue
+
         if isinstance(study, NonlinearDispersion):
-            _validate_orbit_regime_fields(stage_override, driven=False)
+            _validate_orbit_regime_fields(stage_override, regime="conservative_nnm")
             waveguide = stage_override.get("waveguide", study.waveguide)
             expected_method = "tw_bloch_s2" if waveguide is not None else "hbm_s2"
             authored_method = _override_string(
@@ -1118,7 +1244,7 @@ def _render_stages(
             lines.append(f"study.stages.add_nonlinear_dispersion({', '.join(call_parts)})")
             continue
         if isinstance(study, NonlinearFrequencyResponse):
-            _validate_orbit_regime_fields(stage_override, driven=True)
+            _validate_orbit_regime_fields(stage_override, regime="driven_frc")
             study_ir = study.to_ir()
             raw_response = stage_override.get("driven_response", study_ir["driven_response"])
             if not isinstance(raw_response, Mapping):
@@ -2326,18 +2452,22 @@ def _render_hysteresis_minor_loop(value: object) -> str:
     )
 
 
-def _validate_orbit_regime_fields(stage: Mapping[str, object], *, driven: bool) -> None:
+def _validate_orbit_regime_fields(stage: Mapping[str, object], *, regime: str) -> None:
     """Reject contradictory inputs before either script export can discard them."""
-    excluded = (
-        ("seed_angle_rad", "frequency_seed_rad_s", "action_target_j_s", "waveguide")
-        if driven else ("driven_response",)
-    )
+    if regime == "driven_frc":
+        excluded = (
+            "seed_angle_rad", "frequency_seed_rad_s", "action_target_j_s",
+            "waveguide", "auto_oscillator",
+        )
+    elif regime == "auto_oscillator":
+        excluded = ("action_target_j_s", "waveguide", "driven_response")
+    else:
+        excluded = ("driven_response", "auto_oscillator")
     for key in excluded:
         if stage.get(key) not in (None, ""):
-            regime = "driven_frc" if driven else "conservative_nnm"
             raise ValueError(f"{regime} does not accept nonlinear_dispersion field '{key}'")
     response = stage.get("driven_response")
-    if driven and isinstance(response, Mapping):
+    if regime == "driven_frc" and isinstance(response, Mapping):
         unsupported = set(response) - {
             "frequency_start_hz", "frequency_stop_hz", "excitation_field_a_per_m",
             "excitation_quadrature_field_a_per_m", "excitation_phase_rad", "continuation",
@@ -2390,7 +2520,10 @@ def _stage_override_for(
             expected_kind = "eigenmodes"
         elif isinstance(stage.problem.study, FrequencyResponse):
             expected_kind = "frequency_response"
-        elif isinstance(stage.problem.study, (NonlinearDispersion, NonlinearFrequencyResponse)):
+        elif isinstance(
+            stage.problem.study,
+            (NonlinearAutoOscillator, NonlinearDispersion, NonlinearFrequencyResponse),
+        ):
             expected_kind = "nonlinear_dispersion"
         elif isinstance(stage.problem.study, FloquetStability):
             expected_kind = "floquet_stability"

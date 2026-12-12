@@ -3450,6 +3450,26 @@ mod spin_torque_target_tests {
     }
 
     #[test]
+    fn fem_spin_torque_target_keeps_air_false_for_zero_air_marker() {
+        let target = fullmag_ir::RegionRefIR {
+            object_id: "free".to_string(),
+            region_id: None,
+        };
+        let mut mesh = mesh_with_two_tets();
+        mesh.element_markers = vec![1, 0];
+        let segments = vec![
+            segment("free", 0, 4, 0, 1),
+            segment(AIR_OBJECT_SEGMENT_ID, 4, 4, 1, 1),
+        ];
+
+        let (nodes, elements) = materialize_fem_spin_torque_target_masks(&target, &mesh, &segments)
+            .expect("magnetic object target in a mesh with an air element");
+
+        assert_eq!(nodes, vec![true, true, true, true, false, false, false, false]);
+        assert_eq!(elements, vec![true, false]);
+    }
+
+    #[test]
     fn fem_spin_torque_region_target_fails_closed_without_region_realization() {
         let target = fullmag_ir::RegionRefIR {
             object_id: "free".to_string(),

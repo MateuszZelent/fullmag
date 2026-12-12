@@ -238,6 +238,8 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
         assert "--features fullmag-runner/cuda fullmag-runner/fem-gpu" in cargo_command
         assert "--test conservative_nonlinear_dispersion" in cargo_command
         assert "nonlinear_orbit" in cargo_command and "floquet_orbit_source" in cargo_command
+        assert "autonomous_orbit" in cargo_command and "auto_oscillator" in cargo_command
+        assert "spin_torque_target_tests" in cargo_command
         assert "autosave_zarr::tests" in cargo_command
         rust_failed = tmp_path / "failed-rust"
         rust_failed.mkdir()

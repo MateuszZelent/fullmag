@@ -18,6 +18,7 @@ from fullmag.model.study import (
     FrequencyResponse,
     Hysteresis,
     IvSweep,
+    NonlinearAutoOscillator,
     NonlinearDispersion,
     NonlinearFrequencyResponse,
     Relaxation,
@@ -370,6 +371,8 @@ def _study_pipeline_stage_label(
     }.get(stage_kind, stage_kind.replace("_", " ").title())
     if stage_kind == "nonlinear_dispersion" and stage_draft.get("regime") == "driven_frc":
         kind_label = "Nonlinear Frequency Response"
+    elif stage_kind == "nonlinear_dispersion" and stage_draft.get("regime") == "auto_oscillator":
+        kind_label = "Nonlinear Auto Oscillator"
     return f"{kind_label} {index + 1}"
 
 
@@ -587,6 +590,35 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
             )
         return payload
     dynamics = study.dynamics
+    if isinstance(study, NonlinearAutoOscillator):
+        study_ir = study.to_ir()
+        payload = {
+            "kind": "nonlinear_dispersion",
+            "entrypoint_kind": stage.entrypoint_kind,
+            "method": "hbm_s2",
+            "regime": "auto_oscillator",
+            "integrator": dynamics.integrator,
+            "fixed_timestep": _text_number(dynamics.fixed_timestep),
+            "relax_algorithm": "",
+            "torque_tolerance": "",
+            "energy_tolerance": "",
+            "max_steps": "",
+            "seed_angle_rad": study.seed_angle_rad,
+            "frequency_seed_rad_s": study.frequency_seed_rad_s,
+            "auto_oscillator": copy.deepcopy(study_ir["auto_oscillator"]),
+            "harmonics": study.harmonics,
+            "output_phase_count": study.output_phase_count,
+            "llg_residual_rtol": study.llg_residual_rtol,
+        }
+        if study.phase_samples is not None:
+            payload["phase_samples"] = study.phase_samples
+        if study.validation_samples is not None:
+            payload["validation_samples"] = study.validation_samples
+        if dynamics.adaptive_timestep is not None:
+            payload["adaptive_timestep"] = _stage_adaptive_timestep_draft(
+                dynamics.adaptive_timestep
+            )
+        return payload
     if isinstance(study, NonlinearDispersion):
         payload: dict[str, object] = {
             "kind": "nonlinear_dispersion",

@@ -2211,7 +2211,9 @@ def _normalize_driven_field_vector(
     return (normalized[0], normalized[1], normalized[2])  # type: ignore[return-value]
 
 
-def _normalize_orbit_controls(study: NonlinearFrequencyResponse | NonlinearDispersion) -> None:
+def _normalize_orbit_controls(
+    study: NonlinearFrequencyResponse | NonlinearDispersion | NonlinearAutoOscillator,
+) -> None:
     """Resolve the same minimum grids as the native v1 solvers before allocation."""
     def count(value: object, name: str, minimum: int) -> int:
         result = parse_integer(value, name, minimum=minimum)
@@ -2709,6 +2711,170 @@ class NonlinearDispersion:
             payload["waveguide"] = _normalize_waveguide_request(self.waveguide)
         if self.action_target_j_s is not None:
             payload["action_target_j_s"] = self.action_target_j_s
+        if self.phase_samples is not None:
+            payload["phase_samples"] = self.phase_samples
+        if self.validation_samples is not None:
+            payload["validation_samples"] = self.validation_samples
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class NonlinearAutoOscillator:
+    """Autonomous current-controlled periodic LLG orbit and optional PALC branch."""
+
+    seed_angle_rad: float
+    frequency_seed_rad_s: float
+    current_density_a_per_m2: float
+    power_balance_rtol: float = 1e-6
+    second_current_density_a_per_m2: float | None = None
+    second_seed_angle_rad: float | None = None
+    second_frequency_seed_rad_s: float | None = None
+    continuation: PalcContinuationPolicy | Mapping[str, object] | None = None
+    dynamics: LLG = field(default_factory=LLG)
+    harmonics: int = 8
+    phase_samples: int | None = None
+    validation_samples: int | None = None
+    output_phase_count: int = 64
+    llg_residual_rtol: float = 1e-8
+
+    def __post_init__(self) -> None:
+        seed_angle = parse_finite_float(self.seed_angle_rad, "seed_angle_rad")
+        assert seed_angle is not None
+        if not 0.0 < seed_angle < math.pi:
+            raise ValueError("seed_angle_rad must be in (0, pi)")
+        object.__setattr__(self, "seed_angle_rad", seed_angle)
+
+        frequency = parse_finite_float(
+            self.frequency_seed_rad_s, "frequency_seed_rad_s", positive=True
+        )
+        assert frequency is not None
+        object.__setattr__(self, "frequency_seed_rad_s", frequency)
+
+        current = parse_finite_float(
+            self.current_density_a_per_m2, "current_density_a_per_m2"
+        )
+        assert current is not None
+        if current == 0.0:
+            raise ValueError("current_density_a_per_m2 must be nonzero")
+        object.__setattr__(self, "current_density_a_per_m2", current)
+
+        power_rtol = parse_finite_float(
+            self.power_balance_rtol, "power_balance_rtol", positive=True
+        )
+        assert power_rtol is not None
+        if power_rtol >= 1.0:
+            raise ValueError("power_balance_rtol must be in (0, 1)")
+        object.__setattr__(self, "power_balance_rtol", power_rtol)
+
+        optional_anchor_fields = (
+            self.second_current_density_a_per_m2,
+            self.second_seed_angle_rad,
+            self.second_frequency_seed_rad_s,
+            self.continuation,
+        )
+        present = tuple(value is not None for value in optional_anchor_fields)
+        if any(present) and not all(present):
+            raise ValueError(
+                "two-anchor continuation requires second_current_density_a_per_m2, "
+                "second_seed_angle_rad, second_frequency_seed_rad_s, and continuation together"
+            )
+
+        normalized_continuation = None
+        if all(present):
+            second_current = parse_finite_float(
+                self.second_current_density_a_per_m2,
+                "second_current_density_a_per_m2",
+            )
+            assert second_current is not None
+            if second_current == 0.0:
+                raise ValueError("second_current_density_a_per_m2 must be nonzero")
+            if second_current == current:
+                raise ValueError(
+                    "second_current_density_a_per_m2 must differ from current_density_a_per_m2"
+                )
+            if (second_current < 0.0) != (current < 0.0):
+                raise ValueError("both anchor current densities must have the same sign")
+            object.__setattr__(
+                self, "second_current_density_a_per_m2", second_current
+            )
+
+            second_angle = parse_finite_float(
+                self.second_seed_angle_rad, "second_seed_angle_rad"
+            )
+            assert second_angle is not None
+            if not 0.0 < second_angle < math.pi:
+                raise ValueError("second_seed_angle_rad must be in (0, pi)")
+            object.__setattr__(self, "second_seed_angle_rad", second_angle)
+
+            second_frequency = parse_finite_float(
+                self.second_frequency_seed_rad_s,
+                "second_frequency_seed_rad_s",
+                positive=True,
+            )
+            assert second_frequency is not None
+            object.__setattr__(
+                self, "second_frequency_seed_rad_s", second_frequency
+            )
+
+            continuation = self.continuation
+            if isinstance(continuation, PalcContinuationPolicy):
+                normalized_continuation = continuation
+            elif isinstance(continuation, Mapping):
+                allowed = {
+                    "initial_arc_step",
+                    "min_arc_step",
+                    "max_arc_step",
+                    "max_steps",
+                    "newton_rtol",
+                    "max_newton_iterations",
+                }
+                unknown = set(continuation) - allowed
+                if unknown:
+                    raise ValueError(
+                        "continuation contains unsupported fields: "
+                        + ", ".join(sorted(str(key) for key in unknown))
+                    )
+                normalized_continuation = PalcContinuationPolicy(**continuation)
+            else:
+                raise TypeError(
+                    "continuation must be a PalcContinuationPolicy or mapping"
+                )
+        object.__setattr__(self, "continuation", normalized_continuation)
+        _normalize_orbit_controls(self)
+
+    def to_ir(self) -> dict[str, object]:
+        auto_oscillator: dict[str, object] = {
+            "current_density_a_per_m2": self.current_density_a_per_m2,
+            "power_balance_rtol": self.power_balance_rtol,
+        }
+        continuation = self.continuation
+        if self.second_current_density_a_per_m2 is not None:
+            assert self.second_seed_angle_rad is not None
+            assert self.second_frequency_seed_rad_s is not None
+            assert isinstance(continuation, PalcContinuationPolicy)
+            auto_oscillator.update(
+                {
+                    "second_current_density_a_per_m2":
+                        self.second_current_density_a_per_m2,
+                    "second_seed_angle_rad": self.second_seed_angle_rad,
+                    "second_frequency_seed_rad_s":
+                        self.second_frequency_seed_rad_s,
+                    "continuation": continuation.to_ir(),
+                }
+            )
+        payload: dict[str, object] = {
+            "kind": "nonlinear_dispersion",
+            "dynamics": self.dynamics.to_ir(),
+            "method": "hbm_s2",
+            "regime": "auto_oscillator",
+            "seed_angle_rad": self.seed_angle_rad,
+            "frequency_seed_rad_s": self.frequency_seed_rad_s,
+            "harmonics": self.harmonics,
+            "output_phase_count": self.output_phase_count,
+            "llg_residual_rtol": self.llg_residual_rtol,
+            "auto_oscillator": auto_oscillator,
+            "sampling": {"outputs": []},
+        }
         if self.phase_samples is not None:
             payload["phase_samples"] = self.phase_samples
         if self.validation_samples is not None:

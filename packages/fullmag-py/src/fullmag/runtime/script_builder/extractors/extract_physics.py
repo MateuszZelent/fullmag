@@ -36,6 +36,7 @@ from fullmag.model.study import (
     FloquetStability,
     FrequencyResponse,
     Hysteresis,
+    NonlinearAutoOscillator,
     NonlinearDispersion,
     NonlinearFrequencyResponse,
     Relaxation,
@@ -224,13 +225,13 @@ def _export_spin_torque_entry(module: object) -> dict[str, object]:
 
 
 def _study_outputs(
-    study: FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | FloquetStability | DispersiveNep | NonlinearDispersion | NonlinearFrequencyResponse | FrequencyResponse | Hysteresis | None,
+    study: FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | FloquetStability | DispersiveNep | NonlinearAutoOscillator | NonlinearDispersion | NonlinearFrequencyResponse | FrequencyResponse | Hysteresis | None,
 ) -> Sequence[object]:
     return tuple(getattr(study, "outputs", ())) if study is not None else ()
 
 
 def _study_table_autosave(
-    study: FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | FloquetStability | DispersiveNep | NonlinearDispersion | NonlinearFrequencyResponse | FrequencyResponse | Hysteresis | None,
+    study: FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | FloquetStability | DispersiveNep | NonlinearAutoOscillator | NonlinearDispersion | NonlinearFrequencyResponse | FrequencyResponse | Hysteresis | None,
 ) -> TableAutosave | None:
     table_autosave = getattr(study, "_table_autosave", None)
     return table_autosave if isinstance(table_autosave, TableAutosave) else None

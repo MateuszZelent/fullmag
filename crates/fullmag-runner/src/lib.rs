@@ -191,7 +191,11 @@ mod fem_baseline;
 mod fem_eigen;
 mod frequency_response;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+mod autonomous_orbit;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 mod driven_frc;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+mod orbit_branch;
 mod floquet_stability;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 mod floquet_orbit_source;

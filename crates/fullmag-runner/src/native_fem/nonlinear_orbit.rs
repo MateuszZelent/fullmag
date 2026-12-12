@@ -178,6 +178,7 @@ pub(super) fn test_orbit_parameters() -> NonlinearOrbitParametersIR {
         regime: fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm,
         waveguide: None,
         driven_response: None,
+        auto_oscillator: None,
         seed_angle_rad: 0.25,
         frequency_seed_rad_s: 4.0e8,
         action_target_j_s: Some(1.0e-26),

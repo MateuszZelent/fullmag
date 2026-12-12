@@ -11,6 +11,8 @@ int fem_conservative_orbit_branch_contract_main();
 int fem_conservative_orbit_abi_contract_main();
 int fem_driven_orbit_contract_main();
 int fem_driven_orbit_abi_contract_main();
+int fem_autonomous_orbit_contract_main();
+int fem_autonomous_orbit_abi_contract_main();
 int fem_periodic_orbit_field_contract_main();
 int fem_waveguide_orbit_field_contract_main();
 int fem_waveguide_orbit_abi_contract_main();
@@ -34,6 +36,8 @@ constexpr struct Case {
     {"conservative-abi", fem_conservative_orbit_abi_contract_main},
     {"driven-orbit", fem_driven_orbit_contract_main},
     {"driven-abi", fem_driven_orbit_abi_contract_main},
+    {"autonomous-orbit", fem_autonomous_orbit_contract_main},
+    {"autonomous-abi", fem_autonomous_orbit_abi_contract_main},
     {"periodic-field", fem_periodic_orbit_field_contract_main},
     {"waveguide-field", fem_waveguide_orbit_field_contract_main},
     {"waveguide-abi", fem_waveguide_orbit_abi_contract_main},

@@ -957,4 +957,25 @@ fn spectral_pipeline_rejects_late_or_wrong_kind_floquet_sources() {
     .unwrap_err()
     .to_string();
     assert!(error.contains("source 'orbit-2a' does not identify an authored nonlinear_dispersion primitive"), "{error}");
+
+    let mut auto_oscillator = spectral_study_pipeline();
+    let crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. } =
+        &mut auto_oscillator.study_pipeline.as_mut().unwrap().nodes[0]
+    else {
+        unreachable!();
+    };
+    payload.remove("action_target_j_s");
+    payload.insert("method".into(), json!("hbm_s2"));
+    payload.insert("regime".into(), json!("auto_oscillator"));
+    payload.insert("auto_oscillator".into(), json!({
+        "current_density_a_per_m2": 1.0e11
+    }));
+    let error = materialize_script_pipeline_with_output_policy_bounded(
+        auto_oscillator,
+        fullmag_ir::configure_project_autosave_policy,
+        8,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("must match the declared method") && error.contains("driven HBM S2 orbit"), "{error}");
 }

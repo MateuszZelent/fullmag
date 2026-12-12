@@ -65,6 +65,41 @@ film.m = fm.texture.uniform(0, 0, 1)
 """
 
 
+_CPP_AUTO_OSCILLATOR = """
+study.spin_torque(
+    fm.SlonczewskiSTT(
+        id="stt_nc",
+        target=fm.RegionRef("film"),
+        stack_normal=(0.0, 0.0, 1.0),
+        current_density=(0.0, 0.0, 1.8e11),
+        spin_polarization=(0.0, 0.0, 1.0),
+        degree=0.55,
+        lambda_asymmetry=1.2,
+        epsilon_prime=0.0,
+        free_layer_thickness_m=5e-9,
+    )
+)
+"""
+
+_SOT_AUTO_OSCILLATOR = """
+study.spin_torque(
+    fm.PrescribedSpinOrbitTorque(
+        name="sot_shno",
+        target=fm.RegionRef("film"),
+        drive=fm.SignedScalarDrive(
+            current_density_Apm2=-1.8e11,
+            sigma=(0.0, 0.0, 1.0),
+        ),
+        xi_dl=0.18,
+        xi_fl=0.07,
+        free_layer_thickness_m=5e-9,
+    )
+)
+"""
+
+_AUTO_OSCILLATOR_BASE = _PREFIX.replace("film.alpha = 0.0", "film.alpha = 0.02")
+
+
 class NonlinearDispersionStageTests(unittest.TestCase):
     def test_stage_lowers_canonical_nonlinear_dispersion_study_ir(self) -> None:
         loaded = _load(
@@ -534,6 +569,270 @@ class NonlinearDispersionStageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "validation_samples"):
             fm.NonlinearDispersion(**(valid | {"validation_samples": 130}))
         fm.NonlinearDispersion(**(valid | {"validation_samples": 131}))
+
+
+class NonlinearAutoOscillatorStageTests(unittest.TestCase):
+    def test_single_point_lowers_expected_ir_and_retains_cpp_module(self) -> None:
+        loaded = _load(
+            _AUTO_OSCILLATOR_BASE
+            + _CPP_AUTO_OSCILLATOR
+            + "study.stages.add_nonlinear_auto_oscillator("
+            + "stage_id='stno', seed_angle_rad=0.25, "
+            + "frequency_seed_rad_s=2.5e10, current_density_a_per_m2=1.8e11)"
+        )
+        stage = loaded.stages[0]
+        problem_ir = stage.problem.to_ir(include_geometry_assets=False)
+        study_ir = problem_ir["study"]
+        self.assertEqual(study_ir["kind"], "nonlinear_dispersion")
+        self.assertEqual(study_ir["method"], "hbm_s2")
+        self.assertEqual(study_ir["regime"], "auto_oscillator")
+        self.assertEqual(study_ir["seed_angle_rad"], 0.25)
+        self.assertEqual(study_ir["frequency_seed_rad_s"], 2.5e10)
+        self.assertEqual(
+            study_ir["auto_oscillator"],
+            {
+                "current_density_a_per_m2": 1.8e11,
+                "power_balance_rtol": 1e-6,
+            },
+        )
+        self.assertNotIn("action_target_j_s", study_ir)
+        self.assertNotIn("waveguide", study_ir)
+        self.assertNotIn("driven_response", study_ir)
+        modules = problem_ir["spin_torque_modules"]
+        self.assertEqual(len(modules), 1)
+        self.assertEqual(modules[0]["formula_version"], "slonczewski.fullmag.v2")
+        self.assertEqual(modules[0]["current_density"], [0.0, 0.0, 1.8e11])
+        self.assertEqual(stage.stage_id, "stno")
+
+    def test_auto_oscillator_is_not_yet_a_floquet_source(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Tier 2A or 2B"):
+            _load(
+                _AUTO_OSCILLATOR_BASE
+                + _CPP_AUTO_OSCILLATOR
+                + "study.stages.add_nonlinear_auto_oscillator("
+                + "stage_id='stno', seed_angle_rad=0.25, "
+                + "frequency_seed_rad_s=2.5e10, "
+                + "current_density_a_per_m2=1.8e11)\n"
+                + "study.stages.add_floquet_stability(orbit_stage_id='stno')"
+            )
+
+    def test_cpp_palc_fields_round_trip_through_both_script_exports(self) -> None:
+        loaded = _load(
+            _AUTO_OSCILLATOR_BASE
+            + _CPP_AUTO_OSCILLATOR
+            + "study.stages.add_nonlinear_auto_oscillator("
+            + "stage_id='stno', seed_angle_rad=0.25, "
+            + "frequency_seed_rad_s=2.5e10, current_density_a_per_m2=1.8e11, "
+            + "power_balance_rtol=2e-8, second_current_density_a_per_m2=2.2e11, "
+            + "second_seed_angle_rad=0.4, second_frequency_seed_rad_s=2.8e10, "
+            + "continuation=fm.PalcContinuationPolicy(max_steps=7, "
+            + "initial_arc_step=0.02, min_arc_step=1e-5, max_arc_step=0.08), "
+            + "harmonics=3, phase_samples=17, validation_samples=35, "
+            + "output_phase_count=9, llg_residual_rtol=2e-7)"
+        )
+        expected = loaded.stages[0].problem.to_ir(
+            include_geometry_assets=False
+        )["study"]
+        self.assertEqual(
+            expected["auto_oscillator"],
+            {
+                "current_density_a_per_m2": 1.8e11,
+                "power_balance_rtol": 2e-8,
+                "second_current_density_a_per_m2": 2.2e11,
+                "second_seed_angle_rad": 0.4,
+                "second_frequency_seed_rad_s": 2.8e10,
+                "continuation": {
+                    "initial_arc_step": 0.02,
+                    "min_arc_step": 1e-5,
+                    "max_arc_step": 0.08,
+                    "max_steps": 7,
+                    "newton_rtol": 1e-10,
+                    "max_newton_iterations": 20,
+                },
+            },
+        )
+        self.assertEqual(expected["regime"], "auto_oscillator")
+        self.assertEqual(expected["phase_samples"], 17)
+        self.assertEqual(expected["validation_samples"], 35)
+        self.assertNotIn("driven_response", expected)
+        self.assertNotIn("action_target_j_s", expected)
+
+        draft = export_builder_draft(loaded)
+        payload = draft["study_pipeline"]["nodes"][0]["payload"]
+        self.assertEqual(payload["regime"], "auto_oscillator")
+        self.assertEqual(payload["auto_oscillator"], expected["auto_oscillator"])
+        self.assertEqual(payload["seed_angle_rad"], 0.25)
+        self.assertEqual(payload["frequency_seed_rad_s"], 2.5e10)
+        sources = (
+            rewrite_loaded_problem_script(loaded)["rendered_source"],
+            render_scene_document_as_script(
+                build_scene_document_from_builder(draft)
+            ),
+        )
+        expected_modules = loaded.stages[0].problem.to_ir(
+            include_geometry_assets=False
+        )["spin_torque_modules"]
+        for source in sources:
+            replayed = _load(source)
+            actual_problem = replayed.stages[0].problem.to_ir(
+                include_geometry_assets=False
+            )
+            self.assertEqual(actual_problem["study"], expected)
+            self.assertEqual(actual_problem["spin_torque_modules"], expected_modules)
+
+    def test_signed_scalar_sot_survives_as_signed_dc_current(self) -> None:
+        loaded = _load(
+            _AUTO_OSCILLATOR_BASE
+            + _SOT_AUTO_OSCILLATOR
+            + "study.stages.add_nonlinear_auto_oscillator("
+            + "seed_angle_rad=0.3, frequency_seed_rad_s=2.1e10, "
+            + "current_density_a_per_m2=-1.8e11)"
+        )
+        problem_ir = loaded.stages[0].problem.to_ir(include_geometry_assets=False)
+        self.assertEqual(
+            problem_ir["study"]["auto_oscillator"]["current_density_a_per_m2"],
+            -1.8e11,
+        )
+        module = problem_ir["spin_torque_modules"][0]
+        self.assertEqual(module["formula_version"], "prescribed_sot.fullmag.v1")
+        self.assertEqual(module["drive"]["kind"], "signed_scalar")
+        self.assertEqual(module["drive"]["current_density_Apm2"], -1.8e11)
+        self.assertNotIn("envelope", module["drive"])
+
+        expected_study = problem_ir["study"]
+        draft = export_builder_draft(loaded)
+        sources = (
+            rewrite_loaded_problem_script(loaded)["rendered_source"],
+            render_scene_document_as_script(
+                build_scene_document_from_builder(draft)
+            ),
+        )
+        for source in sources:
+            replayed = _load(source)
+            replayed_ir = replayed.stages[0].problem.to_ir(
+                include_geometry_assets=False
+            )
+            self.assertEqual(replayed_ir["study"], expected_study)
+            self.assertEqual(replayed_ir["spin_torque_modules"], [module])
+
+    def test_script_exports_reject_unknown_or_mixed_auto_oscillator_fields(self) -> None:
+        loaded = _load(
+            _AUTO_OSCILLATOR_BASE
+            + _CPP_AUTO_OSCILLATOR
+            + "study.stages.add_nonlinear_auto_oscillator("
+            + "seed_angle_rad=0.25, frequency_seed_rad_s=2.5e10, "
+            + "current_density_a_per_m2=1.8e11)"
+        )
+        invalid_overrides = (
+            {"action_target_j_s": 1e-26},
+            {"driven_response": {}},
+            {"waveguide": {}},
+            {"auto_oscillator": {"current_density_a_per_m2": 1.8e11,
+                                  "power_balance_rtol": 1e-6,
+                                  "unknown": 1}},
+        )
+        for invalid in invalid_overrides:
+            with self.subTest(field=next(iter(invalid))):
+                draft = export_builder_draft(loaded)
+                draft["study_pipeline"]["nodes"][0]["payload"].update(invalid)
+                with self.assertRaises(ValueError):
+                    render_scene_document_as_script(
+                        build_scene_document_from_builder(draft)
+                    )
+                with self.assertRaises(ValueError):
+                    rewrite_loaded_problem_script(
+                        loaded,
+                        overrides={
+                            "stages": [dict(invalid, kind="nonlinear_dispersion")]
+                        },
+                    )
+
+    def test_point_and_two_anchor_validation_is_strict(self) -> None:
+        model = fm.NonlinearAutoOscillator(
+            seed_angle_rad=0.25,
+            frequency_seed_rad_s=2.5e10,
+            current_density_a_per_m2=-1.8e11,
+        )
+        self.assertNotIn(
+            "second_current_density_a_per_m2", model.to_ir()["auto_oscillator"]
+        )
+
+        two_anchor = fm.NonlinearAutoOscillator(
+            seed_angle_rad=0.25,
+            frequency_seed_rad_s=2.5e10,
+            current_density_a_per_m2=-1.8e11,
+            second_current_density_a_per_m2=-2.2e11,
+            second_seed_angle_rad=0.4,
+            second_frequency_seed_rad_s=2.8e10,
+            continuation=fm.PalcContinuationPolicy(max_steps=7),
+        )
+        self.assertEqual(
+            two_anchor.to_ir()["auto_oscillator"]["continuation"]["max_steps"], 7
+        )
+
+        invalid_kwargs = (
+            {"current_density_a_per_m2": 0.0},
+            {"current_density_a_per_m2": True},
+            {"current_density_a_per_m2": float("nan")},
+            {"seed_angle_rad": 0.0},
+            {"seed_angle_rad": 3.141592653589793},
+            {"frequency_seed_rad_s": 0.0},
+            {"power_balance_rtol": 0.0},
+            {"power_balance_rtol": 1.0},
+            {"power_balance_rtol": float("nan")},
+            {"second_current_density_a_per_m2": -2.2e11},
+            {"second_seed_angle_rad": 0.4},
+            {"second_frequency_seed_rad_s": 2.8e10},
+            {"continuation": fm.PalcContinuationPolicy()},
+            {"harmonics": True},
+            {"phase_samples": 17.5},
+            {"output_phase_count": True},
+            {
+                "second_current_density_a_per_m2": -2.2e11,
+                "second_seed_angle_rad": 0.4,
+                "second_frequency_seed_rad_s": 2.8e10,
+                "continuation": {"max_steps": 7, "unknown": 1},
+            },
+            {
+                "second_current_density_a_per_m2": 0.0,
+                "second_seed_angle_rad": 0.4,
+                "second_frequency_seed_rad_s": 2.8e10,
+                "continuation": fm.PalcContinuationPolicy(),
+            },
+            {
+                "second_current_density_a_per_m2": 1.8e11,
+                "second_seed_angle_rad": 0.4,
+                "second_frequency_seed_rad_s": 2.8e10,
+                "continuation": fm.PalcContinuationPolicy(),
+            },
+            {
+                "second_current_density_a_per_m2": -1.8e11,
+                "second_seed_angle_rad": 0.4,
+                "second_frequency_seed_rad_s": 2.8e10,
+                "continuation": fm.PalcContinuationPolicy(),
+            },
+            {
+                "second_current_density_a_per_m2": -2.2e11,
+                "second_seed_angle_rad": 0.0,
+                "second_frequency_seed_rad_s": 2.8e10,
+                "continuation": fm.PalcContinuationPolicy(),
+            },
+            {
+                "second_current_density_a_per_m2": -2.2e11,
+                "second_seed_angle_rad": 0.4,
+                "second_frequency_seed_rad_s": 0.0,
+                "continuation": fm.PalcContinuationPolicy(),
+            },
+        )
+        for overrides in invalid_kwargs:
+            kwargs = {
+                "seed_angle_rad": 0.25,
+                "frequency_seed_rad_s": 2.5e10,
+                "current_density_a_per_m2": -1.8e11,
+            }
+            kwargs.update(overrides)
+            with self.subTest(overrides=overrides), self.assertRaises((ValueError, TypeError)):
+                fm.NonlinearAutoOscillator(**kwargs)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
-# Autonomiczne orbity STNO/SHNO przy sterowaniu gęstością prądu — referencyjny solver CPU
+# Autonomiczne orbity STNO/SHNO przy sterowaniu gęstością prądu w FEM CPU
 
-- Status: wewnętrzny wzorzec numeryczny CPU; brak kwalifikacji produkcyjnego backendu.
+- Status: wzorzec NumPy/SciPy oraz kontrakt etapu FEM CPU. Kwalifikację obu realizacji podano oddzielnie w sekcji 8.
 - Właściciel kontraktu: dynamika magnetyzacji, autonomiczny reżim cyklu granicznego Tier 2C.
 - Podstawa planu: docs/nonlinear-spinwave-eigensolver-2026-12-10/02-pelna-dokumentacja-fizyczna-i-wyprowadzenia-rownan.md, §3.5; architektura: docs/nonlinear-spinwave-eigensolver-2026-12-10/00-README-architektura-i-mapa-dokumentacji.md.
 - Powiązane: [0842 — zachowawcze nieliniowe mody własne](0842-conservative-nonlinear-spin-wave-eigenmodes.md), [0843 — wymuszona odpowiedź FRC](0843-driven-nonlinear-frequency-response-frc.md), [konwencje LLG](llg_conventions.md), [jednostki](units.md).
@@ -10,7 +10,9 @@
 
 Reżim 2C szuka autonomicznej, okresowej orbity magnetyzacji podtrzymywanej przez stały prąd spinowo spolaryzowany i równoważonej tłumieniem Gilberta. Dla każdej kotwicy zadana jest podpisana gęstość prądu stałego $J_{\rm dc}$; kształt orbity, jej amplituda i częstość kątowa $\omega$ są niewiadomymi. Faza czasowa jest symetrią rozwiązania, dlatego układ zawiera jeden warunek fazowy. Nie ma pola RF, więzu działania ani zadanego więzu amplitudy.
 
-Nowy moduł <code>packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py</code> dostarcza gęsty, niezależny wzorzec NumPy/SciPy dla małych układów. Przyjmuje callback pola statycznego i callback bezpośredniego momentu, mapuje orbitę dokładnie na $(S^2)^N$, rozwiązuje harmonic balance, a następnie certyfikuje pełną jawną LLGS poza węzłami projekcji i bilans mocy. Dwa kotwiczące cykle obliczane są osobnymi rozwiązaniami przy dwóch wartościach $J_{\rm dc}$; ich fazy są wyrównywane przed kontynuacją pseudołukową (PALC). Ten wzorzec nie jest jeszcze solverem FEM/FDM ani publicznym etapem symulacji.
+Nowy moduł <code>packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py</code> dostarcza gęsty, niezależny wzorzec NumPy/SciPy dla małych układów. Przyjmuje callback pola statycznego i callback bezpośredniego momentu, mapuje orbitę dokładnie na $(S^2)^N$, rozwiązuje harmonic balance, a następnie certyfikuje pełną jawną LLGS poza węzłami projekcji i bilans mocy. Dwa kotwiczące cykle obliczane są osobnymi rozwiązaniami przy dwóch wartościach $J_{\rm dc}$; ich fazy są wyrównywane przed kontynuacją pseudołukową (PALC). Wzorzec działa niezależnie od natywnego etapu FEM CPU.
+
+Natywny etap działa w odrębnym torze FEM CPU. Przyjmuje siatkę, materiał, warunki brzegowe i źródło momentu z rozwiązanego planu. Pole i moment są wyznaczane ponownie dla każdej próbnej magnetyzacji.
 
 ## 2. Równania i interpretacja numeryczna
 
@@ -165,6 +167,57 @@ P_J&=-\mu_0\sum_iV_iM_{s,i}
 
 $P_G$ jest ujemną pracą oddaną przez tłumienie, $P_J$ podpisaną pracą bezpośredniego momentu, a oba człony mają jednostkę watów. Solver zawsze raportuje te wielkości i sprawdza ich znaki oraz próg $\epsilon_P$, lecz nie wykrywa jawnej zależności callbacku od fazy ani nie weryfikuje pochodzenia pola z energii. Wartość $\epsilon_P$ jest bilansem pracy cyklu tylko przy statycznym, deterministycznym i zachowawczym $\mathbf H_{\rm eff}$; dla pola zależnego od fazy wzór pomija jego jawny dopływ pracy. Interfejs callbacków dopuszcza argument fazy, więc to ograniczenie jest warunkiem interpretacji wyniku, a nie odrzuceniem przez solver. Odległość od rozwiązań o krótszym okresie jest kontrolowana przez NWD indeksów niezerowych harmonicznych.
 
+### 2.5. Dyskretyzacja FEM CPU i prąd kontynuacji
+
+W reżimie <code>auto_oscillator</code> stosujemy liniowe elementy tetraedryczne i diagonalną masę węzłową. Wagi fizyczne we wzorach na moc są całkami z iloczynu $M_s$ i funkcji bazowej danego węzła. Suma wag daje moment magnetyczny próbki w $\mathrm{A\,m^2}$. Do norm i obliczania warunku fazowego używamy wag podzielonych przez ich sumę. Zastąpienie wag fizycznych tymi ilorazami w obliczeniu mocy zmieniłoby jej jednostkę.
+
+Dopuszczamy dokładnie jeden stały moment prądowy. Dla cienkiej warstwy CPP v2 pierwsza gęstość prądu $J_0$ jest rzutem wektora gęstości prądu na jednostkową normalną stosu. Dla SOT v1 jest skalarem ze znakiem w źródle o stałej polaryzacji. Kontrolujemy zgodność $J_0$ z pierwszą kotwicą. Dla każdej próbnej magnetyzacji obliczamy moment natywnym operatorem przy $J_0$ i mnożymy go przez $J_{\rm dc}/J_0$. Polaryzacja, profil przestrzenny, grubość, tłumienie i materiały pozostają stałe. Oba operatory są liniowe względem prądu przy ustalonej magnetyzacji. Współczynnik $g$ w CPP zależy od aktualnej magnetyzacji i podlega ponownemu obliczeniu. Drugi raz nie stosujemy przeliczenia Gilberta.
+
+Korektor przy ustalonym $J_{\rm dc}$ rozwiązuje równanie LLGS i jeden warunek fazowy. Kąt stożka i dodatnia częstość kątowa inicjują iterację. Wyznaczona amplituda może różnić się od zadanej w przybliżeniu początkowym. Przy kontynuacji oba rozwiązania przy ustalonych prądach muszą spełnić te same testy. PALC dopuszcza zmianę kierunku przyrostu prądu, zachowuje jego znak i wykonuje zadaną liczbę kroków. Zmiana znaku kolejnych przyrostów wyznacza przedział zawierający potencjalny punkt zwrotny. Ustalenie jego położenia wymaga sprawdzenia zbieżności względem długości kroku.
+
+Kryterium odbioru obejmuje wszystkie trzy składowe $\omega\,\partial_\tau\mathbf m-\mathbf F_{\rm LLGS}$ na oddzielnej siatce faz. Sprawdzamy także styczność lokalnego momentu, okres podstawowy, $P_G<0$, $P_J>0$ i względny błąd bilansu. Użycie pochodnej do korekty Newtona zachowuje pełne nieliniowe równanie. Wyznaczanie stabilności w Tier 3 wymagałoby zróżniczkowania także momentu prądowego wokół gotowej orbity.
+
+### 2.6. Skala residuum w natywnym korektorze 2C
+
+Zanik ruchu zmniejsza bezwzględny błąd projekcji przy dowolnej częstości.
+Z drugiej strony, jeśli predyktor PALC leży blisko orbity, żądanie dalszej
+redukcji o stały czynnik względem pierwszej iteracji może wymagać dokładności
+poniżej rozdzielczości FP64. W obu przypadkach użyteczną skalą jest
+średnia kwadratowa prędkości na sferze. Dla $w_i$ z §2.2 i faz projekcji
+natywny korektor sprawdza
+
+```{math}
+:label: eq-autonomous-native-convergence
+\begin{aligned}
+s_m^2 &= \frac{1}{M_t}
+  \sum_{\ell=0}^{M_t-1}\sum_i w_i
+  \left(\frac{\omega}{\omega_{\rm scale}}\right)^2
+  \left\|\partial_\tau\mathbf m_i(\tau_\ell)\right\|^2,\\
+\eta_{\rm proj} &= \max\left\{
+  \frac{\|\mathbf R_{\rm HB}\|_\infty}{s_m},\,
+  \frac{|c_\phi|}{s_m},\,
+  \frac{|\langle\mathbf x-\mathbf x_{\rm pred},\dot{\mathbf x}\rangle_W|}{\Delta s}
+  \right\}.
+\end{aligned}
+```
+
+Normowanie warunku fazowego tą samą skalą pozwala wykryć błąd fazy także dla
+małych amplitud. Przy stałym prądzie pomija się ostatni składnik. Solver odrzuca zanikający
+ruch, dla którego nie da się ustalić fazy w arytmetyce FP64. Granicą
+$\eta_{\rm proj}$ jest minimum z tolerancji Newtona, jednej setnej tolerancji
+pełnego LLGS oraz jednej setnej tolerancji bilansu mocy. Normalizacja
+służy ocenie zbieżności. Różniczkujemy równania §2.2–2.3.
+Końcowa akceptacja nadal wymaga pełnego certyfikatu z §2.4.
+
+W układzie o co najwyżej 384 niewiadomych PETSc SNES korzysta z gęstej macierzy
+pochodnych centralnych i rozkładu LU. Macierz FP64 o wymiarach
+$384\times384$ zajmuje $1{,}125\,\mathrm{MiB}$ przed faktoryzacją.
+Obejmuje to także przykład z polem poprzecznym, mający 10 węzłów
+magnetycznych, $K=5$ oraz 221 niewiadomych. Powyżej tej granicy
+solver stosuje GMRES bez jawnego składania macierzy. Próg wyznacza
+sposób rozwiązania równania liniowego w iteracji Newtona. W obu
+przypadkach szukamy orbity pełnego nieliniowego LLGS.
+
 ## 3. Symbole i jednostki SI
 
 (symbols-and-si-units)=
@@ -221,19 +274,22 @@ $P_G$ jest ujemną pracą oddaną przez tłumienie, $P_J$ podpisaną pracą bezp
 | $\xi_{\mathrm{DL,FL}}$ | Sprawności momentu damping-like i field-like | $1$ |
 | $\Omega_{\mathrm{DL,FL}}$ | Częstości przed konwersją Gilberta | $\mathrm{s^{-1}}$ |
 | $\boldsymbol\tau_{\rm SOT}$ | Bezpośredni moment spin–orbita po konwersji Gilberta | $\mathrm{s^{-1}}$ |
+| $s_m$ | Bezwymiarowa skala prędkości na orbicie | $1$ |
+| $w_i$ | Waga węzła proporcjonalna do jego momentu magnetycznego | $1$ |
+| $\eta_{\rm proj}$ | Względny błąd projekcji wraz z warunkiem fazy i krokiem PALC | $1$ |
 
 (assumptions-and-validity)=
 ## 4. Założenia i granice ważności
 
-- $\alpha_i>0$ dla każdego aktywnego spinu, a $J_{\rm dc}\ne0$ dla każdej kotwicy. Pole jest statyczne; w tym reżimie nie ma RF ani czasowej fazy napędu.
-- Efektywne pole zakłada się statyczne, deterministyczne i pochodzące z energii swobodnej, aby interpretacja $P_G+P_J=0$ była bilansem energii cyklu. Oba callbacki dostają fazę i mogą zależeć od niej; solver nie sprawdza niezależności od fazy, determinizmu ani pochodzenia energetycznego pola. Jawna praca pola zależnego od fazy nie jest osobnym składnikiem raportowanego bilansu.
+- Dla każdego aktywnego spinu wymagamy dodatniego tłumienia. Prąd obu kotwic jest niezerowy i ma ten sam znak. Pole zewnętrzne pozostaje statyczne, bez RF.
+- Efektywne pole zakłada się statyczne, deterministyczne i pochodzące z energii swobodnej, aby interpretacja $P_G+P_J=0$ była bilansem energii cyklu. W referencji oba callbacki dostają fazę i mogą zależeć od niej; solver nie sprawdza niezależności od fazy, determinizmu ani pochodzenia energetycznego pola. Jawna praca pola zależnego od fazy nie jest osobnym składnikiem raportowanego bilansu.
 - Mapa Lamberta pokrywa całą sferę poza antypodem wybranego $\mathbf m_{\rm ref}$. Próba osiągnięcia $\|\mathbf q\|\ge2$ przerywa korektor z błędem mapy; należy wtedy zmienić biegun i ponownie rozwiązać, nie zaciskać promienia.
 - Python/SciPy używa gęstego korektora Newtona z centralnym różnicowaniem, sondami adaptowanymi do granicy wykresu i backtrackingiem odrzucającym kroki poza mapą Lamberta; przeznaczenie ogranicza się do testów makrospinowych i małych układów. Nie ma twierdzenia o skalowalności do rzeczywistego STNO 3D.
 - Pełny LLGS i bilans mocy nie klasyfikują stabilności cyklu. Bez obliczenia mnożników Floqueta wynik nie jest dowodem stabilnego generatora.
 - Zbieżność trzeba sprawdzić względem $K$, $M_t$ i osobnej siatki walidacyjnej. Warunek gcd odrzuca niefundamentalny okres reprezentowany przez podharmoniczne współczynniki, ale nie dowodzi kompletności wszystkich gałęzi.
 
 (python-api)=
-## 5. Referencyjne API Python i wykonywalny wzorzec
+## 5. Referencja NumPy/SciPy i publiczny etap FEM CPU
 
 Moduł zawiera analizę offline, nie element publicznego DSL. Funkcja <code>solve_autonomous_current_orbit</code> rozwiązuje jedną kotwicę; <code>continue_autonomous_current_branch</code> bierze dwa osobne seed-orbity i dwa różne prądy, wyrównuje ich fazy i wykonuje korektory PALC. <code>AutonomousOrbit</code> udostępnia <code>angular_frequency_rad_s</code>, <code>period_s</code>, <code>current_density_a_per_m2</code>, <code>relative_llgs_residual</code>, <code>projected_residual</code>, <code>gilbert_work_power_w</code>, <code>current_work_power_w</code>, <code>relative_power_imbalance</code>, <code>fundamental_period_verified</code> i <code>magnetization(phase_rad)</code>. Dla fazy skalarnej magnetyzacja ma kształt $(N,3)$, dla wektora faz $(M,N,3)$.
 
@@ -296,7 +352,28 @@ Argumenty helpera <code>SpinHallSOT</code>
 Kontynuacja używa tych samych pól fizycznych i wymaga niezależnych parametrów <code>frequency_seed_rad_s</code> oraz <code>second_frequency_seed_rad_s</code>, bo fazowa skala harmoniczna nie wyznacza częstości SI. Dwie kotwice muszą mieć różne, skończone, niezerowe signed current. <code>continuation_steps</code> może wynosić zero, wtedy zwracane są dwie niezależnie rozwiązane kotwice. Brak ProblemIR mapowania dotyczy całej funkcji offline; te argumenty nie są publiczną symulacją.
 Helper <code>SlonczewskiCPP</code> odtwarza CPP v2; <code>drive_weights</code> są lokalne i nie są renormalizowane.
 
-Poniższy skrypt sam tworzy skośny seed stożkowy i sprawdza autonomiczną kotwicę przy analitycznym prądzie progowym. Jest to przykład testowy solvera offline, a nie skrypt publicznego Fullmag study-stage API; obecny planner nie udostępnia reżimu 2C.
+W symulacji FEM etap dodaje metoda <code>StudyStagesBuilder.add_nonlinear_auto_oscillator</code>. Wywołanie bez drugiej kotwicy daje jedną orbitę. Do kontynuacji wymagane są jednocześnie wszystkie trzy parametry drugiej kotwicy i polityka <code>continuation</code>.
+
+| Python parameter | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR destination |
+|---|---|---|---|---|---|---|---|
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.stage_id</code> | str or None | None | 1 | Jeśli podano, niepusty i unikalny w studium. | Identyfikator etapu i jego artefaktów. | FEM CPU P1 FP64 | Metadane etapu |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.seed_angle_rad</code> | float | required | $\mathrm{rad}$ | Kąt skończony w $(0,\pi)$. | Kąt stożka startowego pierwszej kotwicy. | FEM CPU P1 FP64 | study.seed_angle_rad |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.frequency_seed_rad_s</code> | float | required | $\mathrm{rad\,s^{-1}}$ | Wartość skończona i dodatnia. | Przybliżona częstość kątowa pierwszej kotwicy. Solver dobiera częstość orbity. | FEM CPU P1 FP64 | study.frequency_seed_rad_s |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.current_density_a_per_m2</code> | float | required | $\mathrm{A\,m^{-2}}$ | Skończona, niezerowa i zgodna z wybranym źródłem momentu. | Gęstość prądu stałego ze znakiem w pierwszej kotwicy. | FEM CPU P1 FP64 | study.auto_oscillator.current_density_a_per_m2 |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.power_balance_rtol</code> | float | 1e-6 | 1 | Wartość skończona w $(0,1)$. | Górna granica względnego niezbilansowania mocy. | FEM CPU P1 FP64 | study.auto_oscillator.power_balance_rtol |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.second_current_density_a_per_m2</code> | float or None | None | $\mathrm{A\,m^{-2}}$ | Skończona, niezerowa, inna niż pierwsza, o tym samym znaku. | Gęstość prądu w drugiej, niezależnej kotwicy. | FEM CPU P1 FP64 | study.auto_oscillator.second_current_density_a_per_m2 |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.second_seed_angle_rad</code> | float or None | None | $\mathrm{rad}$ | Kąt skończony w $(0,\pi)$. | Kąt startowy drugiej kotwicy. | FEM CPU P1 FP64 | study.auto_oscillator.second_seed_angle_rad |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.second_frequency_seed_rad_s</code> | float or None | None | $\mathrm{rad\,s^{-1}}$ | Wartość skończona i dodatnia. | Przybliżona częstość kątowa drugiej kotwicy. | FEM CPU P1 FP64 | study.auto_oscillator.second_frequency_seed_rad_s |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.continuation</code> | PalcContinuationPolicy or Mapping or None | None | 1 | Wymaga kompletu parametrów drugiej kotwicy i poprawnych granic kroków. | Korektor pseudołukowy i sterowanie krokiem. | FEM CPU P1 FP64 | study.auto_oscillator.continuation |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.harmonics</code> | int | 8 | 1 | Liczba całkowita $K\geq 1$. | Liczba zachowanych harmonicznych dodatnich współrzędnych na sferze. | FEM CPU P1 FP64 | study.harmonics |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.phase_samples</code> | int or None | None | 1 | $M\geq 4K+1$. Domyślnie $\max(8K+1,64)$. | Liczba faz projekcji harmonicznej. | FEM CPU P1 FP64 | study.phase_samples |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.validation_samples</code> | int or None | None | 1 | Co najmniej $2M+1$, domyślnie $2M+1$. | Liczba niezależnych próbek do sprawdzenia pełnego LLGS. | FEM CPU P1 FP64 | study.validation_samples |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.output_phase_count</code> | int | 64 | 1 | Co najmniej $2K+1$. | Liczba zapisanych równomiernych faz bez powtórzenia początku okresu. | FEM CPU P1 FP64 | study.output_phase_count |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.llg_residual_rtol</code> | float | 1e-8 | 1 | Wartość skończona w $(0,1)$. | Próg względnego residuum pełnego trójskładowego LLGS. | FEM CPU P1 FP64 | study.llg_residual_rtol |
+
+W <code>PalcContinuationPolicy</code> kroki są bezwymiarowe i spełniają $0 < \mathrm{min\_arc\_step} \le \mathrm{initial\_arc\_step} \le \mathrm{max\_arc\_step} \le 2$. Domyślne wartości to odpowiednio $10^{-5}$, $0{,}01$ i $0{,}05$. Liczba kroków <code>max_steps</code> mieści się w przedziale od 1 do 10 000 i domyślnie wynosi 160. Tolerancja <code>newton_rtol</code> należy do $(0,1)$, domyślnie $10^{-10}$. Limit <code>max_newton_iterations</code> wynosi od 1 do 200, domyślnie 20.
+
+Poniższy skrypt buduje przybliżenie stożkowe i sprawdza autonomiczną kotwicę przy prądzie obliczonym analitycznie. Zastosowano tu tablicowe API referencyjne. Warianty uruchamiane przez etap symulacji opisano w §5.1.
 
 ```python
 
@@ -365,33 +442,50 @@ print(orbit.relative_llgs_residual, orbit.relative_power_imbalance)
 Dla kotwicy oracle oczekuje się $J_{\rm dc}\simeq-7.8119\times10^9\,\mathrm{A\,m^{-2}}$ i $\omega\simeq2.0925\times10^{10}\,\mathrm{rad\,s^{-1}}$. Skrypt nie dopisuje amplitudy jako niewiadomego więzu: kąt $30^\circ$ występuje wyłącznie w seedzie analitycznego testu.
 
 (problem-ir)=
-### 5.1. ProblemIR, walidacja i provenance
+### 5.1. Etap FEM CPU, ProblemIR i pochodzenie wyniku
 
-Funkcje tego modułu nie obniżają obiektu symulacji: są offline analizą NumPy/SciPy przyjmującą gotowe tablice, callbacki i parametry kotwic. Nie istnieje kanoniczne ProblemIR, eksport skryptu ani planner/resolved-execution record dla tego API. Nie należy przedstawiać tych argumentów jako publicznych pól ProblemIR ani tworzyć pozornego JSON-u IR. W tej funkcji nie ma pól requested intent ani resolved execution. Integracja z pełnym API będzie wymagała odrębnego projektu IR, normalizacji podpisanego prądu, reguł zgodności backendów, runtime stage i provenance.
+Referencja NumPy/SciPy operuje bezpośrednio na tablicach i funkcjach pola. W symulacji używa się etapu `study.stages.add_nonlinear_auto_oscillator(...)`. Wykonywalne modele z pełną definicją materiałów i źródeł to gałąź CPP (`examples/validation/fem_autonomous_2c_cpp_fold.py`), CPP z gradientem anizotropii (`examples/validation/fem_autonomous_2c_cpp_gradient.py`), CPP z polem poprzecznym (`examples/validation/fem_autonomous_2c_cpp_tilted.py`) oraz SOT (`examples/validation/fem_autonomous_2c_sot.py`).
+
+Etap trafia do ProblemIR jako `kind="nonlinear_dispersion"`, `method="hbm_s2"` i `regime="auto_oscillator"`. Parametry prądowe zawiera `study.auto_oscillator`. Użytkownik podaje stały prąd pierwszej kotwicy, kąt początkowy i przybliżoną częstość. Zadanie kontynuacji wymaga kompletu czterech dodatkowych argumentów, czyli drugiego prądu, drugiego kąta, drugiej częstości początkowej i `continuation`. Po dwóch niezależnych rozwiązaniach dla stałego prądu solver ma wykonać dokładnie `continuation.max_steps` zaakceptowanych korekcji. Próba ponowienia odrzuconego kroku nie zwiększa liczby rozwiązanych punktów.
+
+Dozwolony tor obliczeń to FEM CPU, liniowe elementy P1 i podwójna precyzja. Plan musi zawierać jeden obsługiwany stały moment prądowy i brak napędu RF. Wartość prądu w źródle i pierwsza kotwica mają ten sam znak, kierunek oraz wartość. Granica ABI zachowuje plan przy pierwszym prądzie. Współczynnik skalowania momentu jest lokalny dla danego punktu.
+
+Etap zapisuje `nonlinear_auto_oscillator.zarr`. Plik `auto_oscillator_manifest.json` zawiera stan gałęzi, liczbę zaakceptowanych punktów, maksima błędów, trójki punktów otaczających ekstrema prądu i dane o wykonaniu. Plik `resolved_fem_orbit_plan.json` jest przypięty przez SHA-256. Osobny identyfikator fizyki wykorzystuje kopię planu z prądem znormalizowanym do $1\,\mathrm{A\,m^{-2}}$, co pozwala porównać ustawienia fizyczne różnych punktów gałęzi. Dla SOT zmieniają się oba miejsca, w których zapisano ten sam prąd.
+
+`points.jsonl` zawiera po jednym rekordzie na zaakceptowany punkt, w kolejności łuku. Każdy wskazuje tablicę `stages/stage_NNNN_orbit/fields/m` o wymiarach liczba faz razy $3N$ i podaje podpisaną gęstość prądu, częstość, okres, numer kroku, liczbę ponowień, pracę prądu, straty i błędy. W próbkach magnetyzacji węzły magnetyczne mają długość jeden, a pozostałe są zerowe. Wynikiem jest orbita po fazie. Etap nie zastępuje stanu początkowego symulacji jedną arbitralnie wybraną klatką.
 
 (round-trip-and-failure-semantics)=
 ### 5.2. Round-trip i błędy
 
-Tablice i skalarne wejścia są walidowane przed korektorem. Validation errors obejmują niepoprawny kształt, niejednostkową magnetyzację, $\alpha\le0$, $J=0$, nieprawidłowy seed, osobliwy biegun wykresu, brak zbieżności HB, zbyt duży pełny residuum albo brak bilansu mocy i kończą się wyjątkiem. Unsupported combinations to każde żądanie produkcyjnego FDM/FEM CPU/GPU, ponieważ ten moduł nie jest stage'em ani backendem. Korektor nie zwraca niecertyfikowanego cyklu jako sukcesu. Round-trip skryptu nie ma zastosowania, dopóki funkcje pozostają prywatnym interfejsem referencyjnym.
+| Co zachowujemy | Zachowanie etapu |
+| --- | --- |
+| Intencja użytkownika (requested intent) | Eksport i ponowny odczyt zachowują znak prądu, oba przybliżenia początkowe, liczbę faz, tolerancje i ustawienia PALC. Przy pojedynczej orbicie drugiej kotwicy nie ma. |
+| Rzeczywiste wykonanie (resolved execution) | Manifest rejestruje FEM CPU FP64, plan siatki P1 i dyskretyzację masy. Każdy punkt podaje uzyskany prąd i częstość. |
+| Błędy walidacji (validation errors) | DSL i ProblemIR odrzucają niekompletną drugą kotwicę, zerowy prąd, nieskończone wartości i niespójne tolerancje. Nie wolno zmieniać znaku prądu między kotwicami. |
+| Nieobsługiwane połączenia (unsupported combinations) | Plan odrzuca napęd RF, zależność prądu od czasu, niedozwolone momenty i niezgodne urządzenie. Niespójna maska oddziaływania albo inny prąd początkowy przerywają obliczenia. |
+
+Niepowodzenie korektora, wyjście poza mapę, przekroczenie tolerancji pełnego LLGS lub bilansu mocy oraz przerwanie przez użytkownika nie dają statusu ukończonej gałęzi. Zapis dotychczas zaakceptowanych punktów pozostaje dostępny z informacją o wyniku etapu. W referencji tablicowej błędne wejście albo nieudany korektor zgłaszają wyjątek.
 
 ## 6. Macierz realizacji i granica backendu
 
 (discrete-realization)=
 
+Nowe punkty gałęzi 2C w pliku `points.jsonl` zawierają `phase_samples_sha256`. Skrót obejmuje bajty wszystkich próbek namagnesowania w kolejności faz, węzłów i składowych, zapisane w formacie FP64 little-endian. Każda podmiana próbek zmienia skrót, także gdy długości spinów pozostają równe jedności.
+
 | Tor | Status | Granica dowodu |
 |---|---|---|
-| FEM CPU | Nieobsługiwany jako produkcyjny stage 2C | Pythonowy callback nie uruchamia FEM. Istniejące native FEM CPU momenty CPP/SOT są osobnymi kernelami; obecny solver 2B rozwiązuje inne równanie napędzane RF. |
+| FEM CPU | Natywny etap P1 FP64 | Model ze skupioną masą węzłową, stały prąd CPP v2 albo SOT v1 i pełne LLGS. Stan weryfikacji podano w §8.6. |
 | FEM GPU | Nieobsługiwany | Brak implementacji solvera 2C i dowodu runtime GPU. |
 | FDM CPU | Nieobsługiwany | Brak solvera harmonic balance 2C w runtime FDM. |
 | FDM GPU | Nieobsługiwany | Brak solvera 2C i kwalifikacji urządzeniowej. |
 
-Wzorzec CPU używa gęstego, własnego korektora Newtona z centralnym jakobianem i line search, równomiernej siatki faz oraz dokładnego punktowego callbacku. Nie współdzieli natywnej macierzy PETSc 2B ani nie dowodzi równoważności FEM, FDM, GPU i CPU produkcyjnego.
+Wzorzec NumPy/SciPy używa własnego korektora Newtona z centralnym różnicowaniem i doborem długości kroku. Jest niezależny od natywnego rozwiązywania orbity.
 
 ## 7. Implementacja i mapa źródeł
 
 (implementation-mapping)=
 
-Definicje stabilnych symboli, równań, parametrów i źródeł znajdują się w sąsiednim pliku <code>0849-autonomous-stno-shno-current-branch.source-map.json</code>. Indeks mapuje jawne LLGS do <code>_gilbert_rhs</code>, geometrię sferyczną do <code>_chart_differential</code>, residual harmonic balance do <code>_harmonic_residual</code>, weryfikację mocy i pełnego wektora do <code>_certify_orbit</code>, a tor PALC do <code>continue_autonomous_current_branch</code>. Granice bazowego kontraktu CPP są wskazane przez rzeczywisty kernel <code>add_slonczewski_stt_rhs_aos</code>; testy modułu są niezależnymi testami referencyjnymi, a nie testami native runtime.
+Sąsiedni plik <code>0849-autonomous-stno-shno-current-branch.source-map.json</code> łączy symbole i równania z implementacją. Referencja tablicowa i etap FEM mają odrębne punkty wejścia, korektory oraz testy. Do sprawdzenia całego przebiegu służą modele i kontrola z §8.6.
 
 ## 8. Walidacja i dowody
 
@@ -422,17 +516,31 @@ orbity oraz sprawdza moc Gilberta i prądu.
 
 ### 8.5. Ograniczenia dowodu
 
-Wyniki testów NumPy/SciPy świadczą o referencyjnych przypadkach makrospinowych, przykładzie P1 i równaniach obsługiwanych przez callback. Nie testują publicznego skryptu Fullmag, planner/IR, zapisu Zarr, natywnego FEM, FDM, GPU ani stabilności Floqueta. Kwalifikacja tych ścieżek pozostaje otwarta.
+Testy referencji opisane w §§8.1–8.4 oceniają małe układy NumPy/SciPy. Dla natywnego etapu wymagamy osobnego przebiegu CLI i odczytu zamkniętego wyniku Zarr.
+
+### 8.6. Sprawdzenie natywnej orbity na siatce źródła
+
+Niezależna kontrola `examples/validation/check_fem_autonomous_2c.py` wyznacza gradienty P1 z położeń wierzchołków, ponownie składa wymianę i całkuje objętości elementów magnetycznych. Dla trzech przykładów osiowych rozwiązuje równanie ruchu w obracającym się układzie, pozwalając zmieniać się kątom biegunowym i względnym fazom wszystkich spinów. Dopasowanie zapisanych próbek dopuszcza tylko jedno wspólne przesunięcie fazy całej orbity. W drugim teście skrypt odtwarza wszystkie składowe magnetyzacji i pochodnej z 32 zapisanych faz i wylicza pełne LLGS oraz bilans mocy na 103 przesuniętych fazach. Trzeci test całkuje bezpośrednio pełne LLGS metodą DOP853 przez jeden okres. Dla gałęzi sprawdza pierwszą kotwicę, otoczenie minimum i ostatni punkt.
+
+Dla jednorodnej kolumny CPP przy $u=m_z$ analityczna gęstość prądu jest proporcjonalna do $-(6+4u)(5-3u)$. Pochodna zeruje się przy $u=1/12$, czyli przy kącie około $85{,}22^\circ$. Minimalna gęstość prądu wynosi $-1{,}0338143542\cdot10^{10}\,\mathrm{A\,m^{-2}}$. Po obu stronach minimum występują różne orbity dla tego samego prądu. Porównujemy cały profil oraz częstość, a także sprawdzamy, czy przedział wyliczony z trzech kolejnych rozwiązań zawiera analityczny punkt zwrotny.
+
+W drugim przykładzie współczynnik anizotropii zmienia się o $1\%$ na całej szerokości magnetyka. Jednorodny stożek nie spełnia wtedy lokalnych równań. W trzecim przykładzie moment SOT ma obie składowe, a niezależna prognoza częstości obejmuje przesunięcie od składowej polowej. Czwarty przykład zawiera dodatkowe stałe pole poprzeczne $8\,\mathrm{kA\,m^{-1}}$. Łamie ono symetrię osiową. Wzorzec wyznacza metodą strzałów okres i wartość $m_z$ w przekroju $m_y=0$, $m_x>0$. Całkowanie pełnego LLGS daje $m_z$ od około $0{,}836$ do $0{,}916$. Próbki porównujemy z tą trajektorią po jednym wspólnym przesunięciu fazowym. Żadna ze składowych nie jest dopasowywana osobno. W tym przypadku używamy pięciu harmonicznych, 25 faz projekcji i 51 faz walidacji.
+
+W niezależnej integracji układu przestrzennego ograniczamy również maksymalny krok na podstawie największej wartości bezwzględnej wartości własnej operatora wymiany. Dzięki temu do kontroli nawet jednorodnej orbity używamy kroku wystarczającego dla szybkich perturbacji przestrzennych.
+
+We wszystkich czterech przykładach wymagamy względnego błędu bilansu mocy najwyżej $10^{-10}$.
+
+Status natywnej kwalifikacji **NOT VERIFIED**. Skrypt porównawczy można uruchomić poleceniem `python3 examples/validation/check_fem_autonomous_2c.py WYNIK.zarr`.
 
 ## 9. Ograniczenia i prace odroczone
 
 (limitations)=
 
-- Solver jest gęstym wzorcem CPU dla małych $N_{\rm HB}$; nie ma JFNK, preconditionera FEM ani wysokowydajnego rozkładu pól.
-- Odpowiedzialność za fizycznie spójny statyczny callback pola i poprawnie Gilbert-converted callback momentu pozostaje przy wywołującym.
+- Referencja NumPy/SciPy jest przeznaczona do małych układów. Przebiegi na niewielkich siatkach FEM nie potwierdzają skalowalności do rzeczywistego STNO.
+- W referencji odpowiedzialność za statyczne, zachowawcze pole i konwencję momentu po przeliczeniu Gilberta pozostaje po stronie użytkownika.
 - Użycie osiowego callbacku bez demagnetyzacji pozwala dokładnie sprawdzić znaki i skalowanie, ale nie odtwarza kontaktowej geometrii SHNO, lokalizacji momentu, krawędzi ani sprzężenia niejednorodnych modów.
 - Wykonano certyfikat orbity i mocy, lecz brak mnożników Floqueta, klasyfikacji bifurkacji, analizy szumu i mapy obszaru przyciągania; nie deklaruje się stabilności.
-- Brak mapowania na ProblemIR, DSL, CLI, runtime, provenance i cztery produkcyjne backendy. Ta strona jest dokumentacją kontraktu i dowodu CPU wzorca, nie deklaracją gotowości produktu.
+- Zakres etapu FEM CPU nie obejmuje okresowych warunków brzegowych, wielu źródeł momentów, samouzgodnionego transportu, mechaniki, sprzężenia magnetosprężystego, FDM ani GPU.
 
 ## 10. Bibliografia naukowa
 
@@ -467,8 +575,36 @@ Wyniki testów NumPy/SciPy świadczą o referencyjnych przypadkach makrospinowyc
 | Analityczny fold prądu w PALC | packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py + test_palc_resolves_the_analytic_axisymmetric_current_fold | Sprawdza monotoniczność $m_z$, zgodność z $J(m_z)$ i zbieżność lokalizacji folda przy zmniejszeniu kroku. | NumPy/SciPy CPU | coarse/fine PALC regression |
 | Damping kroku poza wykresem | packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py + test_safeguarded_newton_damps_a_full_step_outside_the_lambert_chart | Sprawdza, że pełny krok Newtona poza chartem jest odrzucony, a kontrolowany krok dochodzi do korzenia wewnątrz. | NumPy/SciPy CPU | test source |
 | P1 exchange fixture i niezależna integracja | examples/validation/fem_autonomous_2c_p1_cpu_reference.py + check_fem_p1_autonomous_orbit | Sprawdza złożone pole wymiany P1, podpisany CPP i pełny okres niezależnie integrowany. | Referencja Python CPU z operatorem P1 | błąd domknięcia $1.45\times10^{-12}$ |
-| Brak planner/runtime 2C dla napędów prądowych | crates/fullmag-plan/src/lib.rs + plan | Planer obecnej orbity odrzuca spin-torque modules oraz niezerowy current density. | Granica publicznego FEM planner | unsupported-combination rejection |
+| native-publication | crates/fullmag-runner/src/autonomous_orbit.rs + run_autonomous_orbit | Utrwala plan, historię kotwic i PALC, moce oraz próbki fazowe w Zarr. | FEM CPU | kwalifikacja §8.6 |
+| native-autonomous-ffi | crates/fullmag-runner/src/native_fem/autonomous_orbit.rs + trace_autonomous_orbit | Sprawdza kolejność i spójność certyfikatów, prąd, bilans mocy i stan gałęzi. | FEM CPU | kwalifikacja §8.6 |
+| native-autonomous-abi | backends/fem/src/frequency_domain/autonomous_orbit_abi.cpp + fullmag_fem_backend_trace_autonomous_orbit_v1 | Wiąże aktywne stopnie swobody FEM z polem i momentem zależnym od prądu. | FEM CPU | kwalifikacja §8.6 |
+| native-orbit-files | crates/fullmag-runner/src/orbit_branch.rs + checked_frames | Kontroluje geometrię tablic, spin jednostkowy w magnesie i zerowe próbki w powietrzu. | FEM CPU | kwalifikacja §8.6 |
+| independent-llgs | examples/validation/check_fem_autonomous_2c.py + check_autonomous_2c | Niezależna kontrola LLGS, geometrii P1, mocy, położenia zagięcia i domknięcia w czasie. | FEM CPU | kwalifikacja §8.6 |
+| native-cpp-fold | examples/validation/fem_autonomous_2c_cpp_fold.py + study | Prowadzi gałąź CPP przez minimum prądu. | FEM CPU | kwalifikacja §8.6 |
+| native-graded-p1 | examples/validation/fem_autonomous_2c_cpp_gradient.py + study | Sprawdza przestrzenne zróżnicowanie stożka przy zmiennym współczynniku anizotropii. | FEM CPU | kwalifikacja §8.6 |
+| native-sot-anchor | examples/validation/fem_autonomous_2c_sot.py + study | Sprawdza przesunięcie częstości przez składową polową SOT. | FEM CPU | kwalifikacja §8.6 |
+| native-tilted-cpp | examples/validation/fem_autonomous_2c_cpp_tilted.py + study | Sprawdza niekołową orbitę CPP w stałym poprzecznym polu. | FEM CPU | kwalifikacja §8.6 |
+| independent-shooting | examples/validation/check_fem_autonomous_2c.py + tilted_cone | Wyznacza niekołową orbitę i nieznany okres metodą strzałów. | FEM CPU | kwalifikacja §8.6 |
+| independent-waveform-test | packages/fullmag-py/tests/test_fem_autonomous_2c_checker.py + test_tilted_bias_requires_a_noncircular_cpp_cycle_at_the_shooting_frequency | Odrzuca zastąpienie przebiegu stałym kątem precesji. | FEM CPU | kwalifikacja §8.6 |
 | Kontrakt residualu 2B | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp + evaluate_harmonic_balance | Zawiera wymuszony człon RF oraz pole konserwatywne, nie autonomiczny callback STT/SOT. | Native FEM CPU 2B | source-visible equation boundary |
 | SOT | packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py + class SpinHallSOT | Oblicza oba składniki lokalnego SOT po konwersji Gilberta. | CPU | Źródło i próba makrospinowa |
 | SOT | backends/fem/cpu/mfem/interactions/sot.cpp + add_sot_rhs_aos | Istniejąca konwencja natywnego momentu SOT v1. | CPU | Źródło i próba makrospinowa |
 | SOT | packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py + test_shape_anisotropy_shno_matches_signed_spin_hall_current_and_cone | Niezależna kontrola podpisanego prądu, częstości i przebiegu stożka SHNO. | CPU | Źródło i próba makrospinowa |
+| orbit-point-sample-digest | crates/fullmag-runner/src/orbit_branch.rs + phase_samples_sha256 | Wiąże punkt kontynuacji z próbkami namagnesowania za pomocą SHA-256. | FEM CPU | kwalifikacja §8.6 |
+| native-stage | packages/fullmag-py/src/fullmag/world.py + add_nonlinear_auto_oscillator | Dodaje etap z jednym prądem lub gałęzią PALC. | FEM CPU | kwalifikacja §8.6 |
+| native-auto-api | packages/fullmag-py/src/fullmag/model/study.py + class NonlinearAutoOscillator | Sprawdza parametry źródłowe i zapisuje etap do ProblemIR. | FEM CPU | kwalifikacja §8.6 |
+| native-auto-ir | crates/fullmag-ir/src/study.rs + AutoOscillatorParametersIR | Waliduje znak prądu, niepodzielny zestaw drugiej kotwicy, tolerancje i parametry PALC. | FEM CPU | kwalifikacja §8.6 |
+| native-core | backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp + solve_autonomous_orbit_at_current | Rozwiązuje nieliniową orbitę o nieznanej częstości z warunkiem fazowym. | FEM CPU | kwalifikacja §8.6 |
+| native-hb-check | backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp + materialize_and_certify | Sprawdza pełne LLGS, styczność, okres podstawowy i pracę obu momentów. | FEM CPU | kwalifikacja §8.6 |
+| native-palc | backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp + continue_autonomous_current_branch | Rozwiązuje dwie kotwice i kontynuuje orbitę z prądem jako niewiadomą. | FEM CPU | kwalifikacja §8.6 |
+| native-core-test | backends/fem/tests/frequency_domain/autonomous_orbit_contract.cpp + test_cpp_fold_and_rotated_seed_orientation | Sprawdza przejście przez minimum prądu i odporność na zmianę fazy początkowej. | FEM CPU | kwalifikacja §8.6 |
+| native-c-header | native/include/fullmag_fem_autonomous_orbit.h + fullmag_fem_backend_trace_autonomous_orbit_v1 | Opisuje rozmiary buforów, kolejność wywołań i dane certyfikowanej orbity. | FEM CPU | kwalifikacja §8.6 |
+| native-core-abi-test | backends/fem/tests/frequency_domain/autonomous_orbit_abi_contract.cpp + main | Sprawdza publiczne ABI dla pełnego modelu na siatce FEM. | FEM CPU | kwalifikacja §8.6 |
+| native-drive-tests | crates/fullmag-plan/src/tests.rs + auto_oscillator_plans_signed_cpp_and_sot_with_lumped_exchange | Weryfikuje zadaną gęstość prądu i skupioną masę P1. | FEM CPU | kwalifikacja §8.6 |
+| native-weak-case | backends/fem/tests/frequency_domain/autonomous_orbit_contract.cpp + test_weak_resolvable_cpp_frequency_correction | Weryfikuje częstość orbity przy małym, rozróżnialnym wychyleniu. | FEM CPU | kwalifikacja §8.6 |
+| native-tilt-reference | examples/validation/check_fem_autonomous_2c.py + shooting_reference | Rozwiązuje problem powrotu do przekroju fazowego w polu poprzecznym. | FEM CPU | kwalifikacja §8.6 |
+| native-newton | backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp + run_snes_locked | Steruje Newtonem, rozwiązywaniem układu liniowego i sprawdza poprawność zakończenia PETSc. | FEM CPU | kwalifikacja §8.6 |
+| native-threshold | backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp + evaluate_harmonic_balance | Oblicza błąd projekcji względem prędkości orbity, warunek fazy i odchylenie od hiperpłaszczyzny PALC. | FEM CPU | kwalifikacja §8.6 |
+| native-dc-model | backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp + prepare_autonomous | Sprawdza podpisany prąd, maskę przestrzenną, tłumienie i brak napędu RF. | FEM CPU | kwalifikacja §8.6 |
+| native-dc-torque | backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp + evaluate_current_torque_batch | Oblicza dla każdej fazy jawny moment CPP lub SOT przy prądzie bieżącej próby. | FEM CPU | kwalifikacja §8.6 |
+| native-auto-plan | crates/fullmag-plan/src/lib.rs + validate_resolved_auto_oscillator_plan | Weryfikuje zrealizowane źródło momentu i dane na elementach magnetycznych i w powietrzu. | FEM CPU | kwalifikacja §8.6 |

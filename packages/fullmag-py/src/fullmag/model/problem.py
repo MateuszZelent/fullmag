@@ -116,6 +116,7 @@ from fullmag.model.study import (
     FrequencyResponse,
     Hysteresis,
     IvSweep,
+    NonlinearAutoOscillator,
     NonlinearDispersion,
     NonlinearFrequencyResponse,
     FloquetStability,
@@ -3002,7 +3003,7 @@ class Problem:
     name: str
     magnets: Sequence[Ferromagnet]
     energy: Sequence[EnergyTerm]
-    study: FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | NonlinearDispersion | NonlinearFrequencyResponse | FloquetStability | DispersiveNep | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep | None = None
+    study: FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | NonlinearAutoOscillator | NonlinearDispersion | NonlinearFrequencyResponse | FloquetStability | DispersiveNep | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep | None = None
     dynamics: LLG | None = None
     outputs: Sequence[LegacyOutputSpec] | None = None
     discretization: DiscretizationHints | None = None
@@ -4753,7 +4754,7 @@ class Problem:
             hybrid=self.discretization.hybrid,
         )
 
-    def _normalize_study(self) -> FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | NonlinearDispersion | NonlinearFrequencyResponse | FloquetStability | DispersiveNep | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep:
+    def _normalize_study(self) -> FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | NonlinearAutoOscillator | NonlinearDispersion | NonlinearFrequencyResponse | FloquetStability | DispersiveNep | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep:
         if self.study is not None and (self.dynamics is not None or self.outputs is not None):
             raise ValueError(
                 "Problem accepts either study=... or the legacy dynamics=... and outputs=... shape, not both"

@@ -910,6 +910,12 @@
       "responsibility": "Sprawdza oba wykładniki dla analitycznego zespolonego pola przy małych dodatnich i ujemnych Q."
     },
     {
+      "id": "orbit-point-sample-digest",
+      "path": "crates/fullmag-runner/src/orbit_branch.rs",
+      "symbol": "phase_samples_sha256",
+      "responsibility": "Wiąże punkt kontynuacji z próbkami namagnesowania za pomocą SHA-256."
+    },
+    {
       "id": "gamma-jordan-tw",
       "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
       "symbol": "bool fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma",

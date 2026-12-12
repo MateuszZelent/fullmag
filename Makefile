@@ -304,6 +304,7 @@ install-cli install-cli-dev install-cli-static:
 				--features "$$contract_features" --lib --test conservative_nonlinear_dispersion -- \
 				conservative_harmonic_balance nonlinear_orbit nonlinear_dispersion nonlinear_waveguide \
 				dispersive_nep driven_frc floquet_orbit_source floquet_stability waveguide_orbit \
+				autonomous_orbit auto_oscillator spin_torque_target_tests \
 				orbit_payload spectral_stability floquet_q0 floquet_hill spectral_studies \
 				periodic_driven_2b spectral_explicit_snapshots spectral_pipeline autosave_zarr::tests; \
 		fi; \

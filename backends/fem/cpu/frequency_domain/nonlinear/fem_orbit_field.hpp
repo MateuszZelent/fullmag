@@ -31,6 +31,21 @@ public:
     // nodal Gilbert alpha supplied separately to the nonlinear LLG solver.
     bool prepare_driven(std::string &error);
 
+    // Prepare current-driven autonomous 2C physics without relaxing 2A/2B gates.
+    // Only one static CPP-v2 or prescribed-SOT-v1 source is admitted.
+    bool prepare_autonomous(std::string &error);
+    bool evaluate_current_torque_batch(
+        std::size_t phase_count,
+        std::size_t spin_count,
+        const double *phase_rad,
+        const double *magnetization_aos,
+        double current_density_a_per_m2,
+        double *direct_torque_aos,
+        std::string &error);
+    double autonomous_reference_current_a_per_m2() const noexcept {
+        return autonomous_reference_current_a_per_m2_;
+    }
+
     // Prepare the signed, independent spatial Bloch operator for a periodic 2B cell.
     bool prepare_periodic_cell_bloch(
         const double q_xyz_rad_per_m[3], std::string &error);
@@ -51,7 +66,12 @@ public:
         const std::vector<double> &m_active, std::vector<double> &h_active, std::string &error);
 
 private:
+    bool prepare_driven_impl(std::string &error, bool allow_static_current_torque);
+
     Context &context_;
+    bool autonomous_prepared_ = false;
+    double autonomous_reference_current_a_per_m2_ = 0.0;
+    std::vector<double> torque_m_full_, torque_rhs_full_;
     std::vector<std::size_t> magnetic_nodes_;
     std::vector<std::size_t> orbit_nodes_;
     std::vector<std::size_t> orbit_spin_index_by_node_;

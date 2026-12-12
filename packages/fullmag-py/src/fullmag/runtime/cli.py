@@ -18,6 +18,7 @@ from fullmag.model.study import (
     Eigenmodes,
     FloquetStability,
     FrequencyResponse,
+    NonlinearAutoOscillator,
     NonlinearDispersion,
     NonlinearFrequencyResponse,
     Relaxation,
@@ -385,7 +386,7 @@ def _resolve_until_seconds(study, default_until_seconds: float | None) -> float 
     if isinstance(
         study,
         (
-            Eigenmodes, FrequencyResponse, NonlinearDispersion, NonlinearFrequencyResponse,
+            Eigenmodes, FrequencyResponse, NonlinearAutoOscillator, NonlinearDispersion, NonlinearFrequencyResponse,
             FloquetStability, DispersiveNep,
         ),
     ):

@@ -415,22 +415,43 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
         publish_table(&root, current, &effective_manifest)?;
         publish_continuous_index(&root, current, &effective_manifest)?;
         remove_empty_staging_dirs(&root, &current.table_pending_path);
-        write_json(&current.path.join("manifest.json"), &effective_manifest)?;
+        let stage_path = current.path.join("manifest.json");
         if let Some(target) = &self.claimed_orbit {
             let store = root.join(format!("{target}.zarr"));
             sync_directory(&current.path)?;
             sync_directory(&store.join("stages"))?;
             sync_directory(&store)?;
-        }
-        update_artifact_manifest(&root, &effective_manifest)?;
-        if let Some(target) = &self.claimed_orbit {
-            let path = root.join(format!("{target}.autosave.json"));
-            OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .and_then(|file| file.sync_all())
-                .map_err(|error| format!("failed to sync '{}': {error}", path.display()))?;
-            sync_directory(&root.join("."))?;
+
+            // Only a sealed per-stage manifest can become a Floquet source.
+            // Publish the artifact index first so an unreadable index or a
+            // failed sync cannot leave a seemingly certified orbit behind.
+            update_artifact_manifest(&root, &effective_manifest)?;
+            let artifact = root.join(format!("{target}.autosave.json"));
+            let seal = || -> Result<(), String> {
+                OpenOptions::new()
+                    .write(true)
+                    .open(&artifact)
+                    .and_then(|file| file.sync_all())
+                    .map_err(|error| format!("failed to sync '{}': {error}", artifact.display()))?;
+                sync_directory(&root)?;
+                write_json(&stage_path, &effective_manifest)?;
+                sync_directory(&current.path)
+            };
+            if let Err(failure) = seal() {
+                let unseal = write_json(&stage_path, &current.manifest)
+                    .and_then(|()| sync_directory(&current.path));
+                let restore = update_artifact_manifest(&root, &current.manifest)
+                    .and_then(|()| sync_directory(&root));
+                if unseal.is_err() || restore.is_err() {
+                    return Err(format!(
+                        "{failure}; orbit rollback failed: stage={unseal:?}, index={restore:?}"
+                    ));
+                }
+                return Err(failure);
+            }
+        } else {
+            write_json(&stage_path, &effective_manifest)?;
+            update_artifact_manifest(&root, &effective_manifest)?;
         }
         self.current = None;
         Ok(())
@@ -1434,6 +1455,45 @@ mod tests {
         assert!(!root.path().join("other.autosave.json").exists());
         manifest.target = "test".into();
         writer.finish_stage(&manifest).unwrap();
+    }
+
+    #[test]
+    fn claimed_orbit_keeps_stage_incomplete_when_artifact_publication_fails() {
+        for layout in [AutosaveLayoutIR::Continuous, AutosaveLayoutIR::Separate] {
+            let root = tempfile::tempdir().unwrap();
+            let mut writer = ZarrAutosaveWriter::new(root.path());
+            let store = writer.claim_new_store("test").unwrap();
+            let mut manifest = begin_orbit_stage(&mut writer, layout);
+            let entry = ContinuousIndexEntry {
+                target_sample_index: 0,
+                stage_id: manifest.stage_id.clone(),
+                stage_index: 0,
+                stage_sample_index: 0,
+                sample_kind: AutosaveSampleKind::Field,
+                coordinate: StageSampleCoordinate::OrbitalPhase { phase_rad: 0.0 },
+                payload_ref: "stages/stage_0000_orbit/fields/m/0".into(),
+            };
+            writer
+                .append_field_sample(&entry, "m", &[0.0, 0.0, 1.0])
+                .unwrap();
+            manifest.field_sample_count = 1;
+            manifest.complete = true;
+            let artifact = root.path().join("test.autosave.json");
+            let incomplete = fs::read(&artifact).unwrap();
+            fs::write(&artifact, b"{").unwrap();
+            assert!(writer.finish_stage(&manifest).is_err());
+            let stage = store.join("stages/stage_0000_orbit/manifest.json");
+            let read_stage =
+                || serde_json::from_slice::<StageManifest>(&fs::read(&stage).unwrap()).unwrap();
+            assert!(!read_stage().complete, "{layout:?}");
+            assert_eq!(fs::read(&artifact).unwrap(), b"{");
+            fs::write(artifact, incomplete).unwrap();
+            writer.finish_stage(&manifest).unwrap();
+            assert_eq!(read_stage(), manifest);
+            if layout == AutosaveLayoutIR::Continuous {
+                assert_eq!(read_logical_index(&store).unwrap().len(), 1);
+            }
+        }
     }
 
     #[cfg(unix)]

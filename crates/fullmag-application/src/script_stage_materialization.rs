@@ -3571,14 +3571,17 @@ pub(crate) fn apply_spectral_dynamics_overrides(
 pub(crate) fn parse_nonlinear_orbit_payload(
     payload: &BTreeMap<String, Value>,
 ) -> Result<fullmag_ir::NonlinearOrbitParametersIR> {
-    use fullmag_ir::{NonlinearOrbitMethodIR, NonlinearOrbitParametersIR, NonlinearOrbitRegimeIR};
+    use fullmag_ir::{
+        AutoOscillatorParametersIR, NonlinearOrbitMethodIR, NonlinearOrbitParametersIR,
+        NonlinearOrbitRegimeIR,
+    };
 
     validate_spectral_stage_kind(payload, "nonlinear_dispersion")?;
     const ORBIT_FIELDS: &[&str] = &[
         "kind", "entrypoint_kind", "stage_id", "integrator", "fixed_timestep", "adaptive_timestep",
         "magnetization_assignments", "wait_for_solve", "interactive_session_requested",
         "method", "regime", "waveguide", "seed_angle_rad", "frequency_seed_rad_s", "action_target_j_s",
-        "driven_response", "harmonics", "phase_samples", "validation_samples", "output_phase_count",
+        "driven_response", "auto_oscillator", "harmonics", "phase_samples", "validation_samples", "output_phase_count",
         "llg_residual_rtol",
     ];
     for key in payload.keys() {
@@ -3601,12 +3604,25 @@ pub(crate) fn parse_nonlinear_orbit_payload(
                 .context("nonlinear_dispersion requires frequency_seed_rad_s")?,
         ),
         NonlinearOrbitRegimeIR::DrivenFrc => {
-            for field in ["seed_angle_rad", "frequency_seed_rad_s", "action_target_j_s", "waveguide"] {
+            for field in ["seed_angle_rad", "frequency_seed_rad_s", "action_target_j_s", "waveguide", "auto_oscillator"] {
                 if payload_field_is_set(payload, field) {
                     bail!("driven_frc does not accept nonlinear_dispersion field '{field}'");
                 }
             }
             (0.0, 0.0)
+        }
+        NonlinearOrbitRegimeIR::AutoOscillator => {
+            for field in ["waveguide", "action_target_j_s", "driven_response"] {
+                if payload_field_is_set(payload, field) {
+                    bail!("auto_oscillator does not accept nonlinear_dispersion field '{field}'");
+                }
+            }
+            (
+                payload_f64(payload, "seed_angle_rad")?
+                    .context("auto_oscillator requires seed_angle_rad")?,
+                payload_f64(payload, "frequency_seed_rad_s")?
+                    .context("auto_oscillator requires frequency_seed_rad_s")?,
+            )
         }
     };
     let orbit = NonlinearOrbitParametersIR {
@@ -3626,6 +3642,14 @@ pub(crate) fn parse_nonlinear_orbit_payload(
             .transpose()
             .context("invalid nonlinear_dispersion driven_response")?
             .flatten(),
+        auto_oscillator: payload
+            .get("auto_oscillator")
+            .cloned()
+            .map(serde_json::from_value::<Option<AutoOscillatorParametersIR>>)
+            .transpose()
+            .context("invalid nonlinear_dispersion auto_oscillator")?
+            .flatten()
+            .map(Box::new),
         seed_angle_rad,
         frequency_seed_rad_s,
         action_target_j_s: payload_f64(payload, "action_target_j_s")?,
@@ -6333,6 +6357,77 @@ mod nonlinear_orbit_payload_tests {
         payload.insert("seed_angle_rad".into(), serde_json::json!(0.0));
         let error = parse_nonlinear_orbit_payload(&payload).unwrap_err();
         assert!(error.to_string().contains("driven_frc does not accept"));
+    }
+
+    #[test]
+    fn auto_oscillator_payload_round_trips_single_point_and_palc_branch() {
+        let payload = BTreeMap::from([
+            ("regime".into(), serde_json::json!("auto_oscillator")),
+            ("method".into(), serde_json::json!("hbm_s2")),
+            ("seed_angle_rad".into(), serde_json::json!(0.25)),
+            ("frequency_seed_rad_s".into(), serde_json::json!(1.2e9)),
+            ("harmonics".into(), serde_json::json!(3)),
+            (
+                "auto_oscillator".into(),
+                serde_json::json!({"current_density_a_per_m2": -2.0e11}),
+            ),
+        ]);
+        let orbit = parse_nonlinear_orbit_payload(&payload).unwrap();
+        assert_eq!(orbit.auto_oscillator.as_ref().unwrap().power_balance_rtol, 1.0e-6);
+        assert_eq!(
+            serde_json::from_value::<fullmag_ir::NonlinearOrbitParametersIR>(
+                serde_json::to_value(&orbit).unwrap()
+            )
+            .unwrap(),
+            orbit
+        );
+
+        let mut branch = payload.clone();
+        branch.insert(
+            "auto_oscillator".into(),
+            serde_json::json!({
+                "current_density_a_per_m2": -2.0e11,
+                "second_current_density_a_per_m2": -3.0e11,
+                "second_seed_angle_rad": 0.4,
+                "second_frequency_seed_rad_s": 1.3e9,
+                "continuation": {"max_steps": 12}
+            }),
+        );
+        let orbit = parse_nonlinear_orbit_payload(&branch).unwrap();
+        assert_eq!(
+            orbit.auto_oscillator.as_ref().unwrap().continuation.as_ref().unwrap().max_steps,
+            12
+        );
+        let mut stage_payload = branch.clone();
+        stage_payload.insert("kind".into(), serde_json::json!("nonlinear_dispersion"));
+        stage_payload.insert("entrypoint_kind".into(), serde_json::json!("auto_round_trip"));
+        let stage = materialize_pipeline_nonlinear_dispersion(
+            &ProblemIR::bootstrap_example(),
+            &stage_payload,
+        )
+        .unwrap();
+        let fullmag_ir::StudyIR::NonlinearDispersion { orbit: staged_orbit, .. } = stage.ir.study
+        else {
+            panic!("expected a nonlinear orbit stage");
+        };
+        assert_eq!(staged_orbit, orbit);
+
+        let mut incomplete = branch.clone();
+        incomplete
+            .get_mut("auto_oscillator")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("second_seed_angle_rad");
+        assert!(parse_nonlinear_orbit_payload(&incomplete)
+            .unwrap_err()
+            .to_string()
+            .contains("requires all"));
+        for field in ["waveguide", "action_target_j_s", "driven_response"] {
+            let mut invalid = branch.clone();
+            invalid.insert(field.into(), serde_json::json!({}));
+            assert!(parse_nonlinear_orbit_payload(&invalid).is_err(), "accepted {field}");
+        }
     }
 }
 

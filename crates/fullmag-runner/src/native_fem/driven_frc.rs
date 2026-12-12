@@ -162,7 +162,7 @@ fn fold_certificate(
 }
 
 impl NativeFemBackend {
-    pub(crate) fn driven_frc_magnetic_node_mask(&self) -> &[bool] {
+    pub(crate) fn orbit_magnetic_node_mask(&self) -> &[bool] {
         &self.magnetic_node_mask
     }
 

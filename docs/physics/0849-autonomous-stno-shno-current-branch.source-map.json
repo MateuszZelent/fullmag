@@ -6,8 +6,8 @@
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "unsupported",
-      "reason": "Referencyjny callback Python i mały operator P1 nie są produkcyjnym etapem natywnego FEM."
+      "status": "implemented",
+      "reason": "FEM CPU P1 FP64, stały prąd CPP v2 lub SOT v1, pełne LLGS i kontynuacja PALC. Stan kwalifikacji w sekcji 8.6."
     },
     {
       "solver": "FEM",
@@ -45,7 +45,17 @@
         "orbit-certificate",
         "radial-torque-test",
         "fixed-current",
-        "p1-example"
+        "p1-example",
+        "native-autonomous-abi",
+        "independent-llgs",
+        "native-core",
+        "native-hb-check",
+        "native-c-header",
+        "native-core-abi-test",
+        "native-drive-tests",
+        "native-dc-model",
+        "native-dc-torque",
+        "native-auto-plan"
       ]
     },
     {
@@ -72,7 +82,9 @@
         "cpp-helper",
         "native-cpp-kernel",
         "cpp-oracle-test",
-        "material-ms-test"
+        "material-ms-test",
+        "native-cpp-fold",
+        "native-dc-torque"
       ]
     },
     {
@@ -121,7 +133,15 @@
       "sources": [
         "hb-residual",
         "fixed-current",
-        "p1-example"
+        "p1-example",
+        "native-graded-p1",
+        "native-orbit-files",
+        "native-stage",
+        "native-auto-api",
+        "native-auto-ir",
+        "native-core",
+        "native-weak-case",
+        "native-tilt-reference"
       ]
     },
     {
@@ -139,7 +159,11 @@
       "sources": [
         "palc-branch",
         "branch-test",
-        "fold-test"
+        "fold-test",
+        "native-publication",
+        "native-cpp-fold",
+        "native-palc",
+        "native-core-test"
       ]
     },
     {
@@ -161,7 +185,10 @@
         "orbit-certificate",
         "cpp-oracle-test",
         "power-tolerance-test",
-        "p1-example"
+        "p1-example",
+        "native-autonomous-ffi",
+        "independent-llgs",
+        "native-hb-check"
       ]
     },
     {
@@ -186,7 +213,35 @@
       "sources": [
         "sot-helper",
         "sot-fem-kernel",
-        "sot-cone-test"
+        "sot-cone-test",
+        "native-sot-anchor",
+        "native-dc-torque"
+      ]
+    },
+    {
+      "id": "eq-autonomous-native-convergence",
+      "symbols": [
+        "motion-scale",
+        "action-weight",
+        "newton-residual",
+        "symbol-011",
+        "symbol-042",
+        "symbol-020",
+        "symbol-003",
+        "symbol-001",
+        "symbol-023",
+        "symbol-024",
+        "symbol-044",
+        "symbol-045",
+        "symbol-043"
+      ],
+      "sources": [
+        "native-newton",
+        "native-threshold",
+        "native-core",
+        "native-weak-case",
+        "native-palc",
+        "native-hb-check"
       ]
     }
   ],
@@ -490,6 +545,24 @@
       "latex": "\\boldsymbol\\tau_{\\rm SOT}",
       "meaning": "Bezpośredni moment spin–orbita po konwersji Gilberta",
       "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "motion-scale",
+      "latex": "s_m",
+      "meaning": "Bezwymiarowa skala prędkości na orbicie",
+      "si_unit": "1"
+    },
+    {
+      "id": "action-weight",
+      "latex": "w_i",
+      "meaning": "Waga węzła proporcjonalna do jego momentu magnetycznego",
+      "si_unit": "1"
+    },
+    {
+      "id": "newton-residual",
+      "latex": "\\eta_{\\rm proj}",
+      "meaning": "Względny błąd projekcji wraz z warunkiem fazy i krokiem PALC",
+      "si_unit": "1"
     }
   ],
   "sources": [
@@ -618,6 +691,180 @@
       "path": "packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py",
       "symbol": "test_shape_anisotropy_shno_matches_signed_spin_hall_current_and_cone",
       "responsibility": "Niezależna kontrola podpisanego prądu, częstości i przebiegu stożka SHNO."
+    },
+    {
+      "id": "native-publication",
+      "path": "crates/fullmag-runner/src/autonomous_orbit.rs",
+      "symbol": "run_autonomous_orbit",
+      "responsibility": "Utrwala plan, historię kotwic i PALC, moce oraz próbki fazowe w Zarr."
+    },
+    {
+      "id": "native-autonomous-ffi",
+      "path": "crates/fullmag-runner/src/native_fem/autonomous_orbit.rs",
+      "symbol": "trace_autonomous_orbit",
+      "responsibility": "Sprawdza kolejność i spójność certyfikatów, prąd, bilans mocy i stan gałęzi."
+    },
+    {
+      "id": "native-autonomous-abi",
+      "path": "backends/fem/src/frequency_domain/autonomous_orbit_abi.cpp",
+      "symbol": "fullmag_fem_backend_trace_autonomous_orbit_v1",
+      "responsibility": "Wiąże aktywne stopnie swobody FEM z polem i momentem zależnym od prądu."
+    },
+    {
+      "id": "native-orbit-files",
+      "path": "crates/fullmag-runner/src/orbit_branch.rs",
+      "symbol": "checked_frames",
+      "responsibility": "Kontroluje geometrię tablic, spin jednostkowy w magnesie i zerowe próbki w powietrzu."
+    },
+    {
+      "id": "independent-llgs",
+      "path": "examples/validation/check_fem_autonomous_2c.py",
+      "symbol": "check_autonomous_2c",
+      "responsibility": "Niezależna kontrola LLGS, geometrii P1, mocy, położenia zagięcia i domknięcia w czasie."
+    },
+    {
+      "id": "native-cpp-fold",
+      "path": "examples/validation/fem_autonomous_2c_cpp_fold.py",
+      "symbol": "study",
+      "responsibility": "Prowadzi gałąź CPP przez minimum prądu."
+    },
+    {
+      "id": "native-graded-p1",
+      "path": "examples/validation/fem_autonomous_2c_cpp_gradient.py",
+      "symbol": "study",
+      "responsibility": "Sprawdza przestrzenne zróżnicowanie stożka przy zmiennym współczynniku anizotropii."
+    },
+    {
+      "id": "native-sot-anchor",
+      "path": "examples/validation/fem_autonomous_2c_sot.py",
+      "symbol": "study",
+      "responsibility": "Sprawdza przesunięcie częstości przez składową polową SOT."
+    },
+    {
+      "id": "native-tilted-cpp",
+      "path": "examples/validation/fem_autonomous_2c_cpp_tilted.py",
+      "symbol": "study",
+      "responsibility": "Sprawdza niekołową orbitę CPP w stałym poprzecznym polu."
+    },
+    {
+      "id": "independent-shooting",
+      "path": "examples/validation/check_fem_autonomous_2c.py",
+      "symbol": "tilted_cone",
+      "responsibility": "Wyznacza niekołową orbitę i nieznany okres metodą strzałów."
+    },
+    {
+      "id": "independent-waveform-test",
+      "path": "packages/fullmag-py/tests/test_fem_autonomous_2c_checker.py",
+      "symbol": "test_tilted_bias_requires_a_noncircular_cpp_cycle_at_the_shooting_frequency",
+      "responsibility": "Odrzuca zastąpienie przebiegu stałym kątem precesji."
+    },
+    {
+      "id": "orbit-point-sample-digest",
+      "path": "crates/fullmag-runner/src/orbit_branch.rs",
+      "symbol": "phase_samples_sha256",
+      "responsibility": "Wiąże punkt kontynuacji z próbkami namagnesowania za pomocą SHA-256."
+    },
+    {
+      "id": "native-stage",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_nonlinear_auto_oscillator",
+      "responsibility": "Dodaje etap z jednym prądem lub gałęzią PALC."
+    },
+    {
+      "id": "native-auto-api",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class NonlinearAutoOscillator",
+      "responsibility": "Sprawdza parametry źródłowe i zapisuje etap do ProblemIR."
+    },
+    {
+      "id": "native-auto-ir",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "AutoOscillatorParametersIR",
+      "responsibility": "Waliduje znak prądu, niepodzielny zestaw drugiej kotwicy, tolerancje i parametry PALC."
+    },
+    {
+      "id": "native-core",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp",
+      "symbol": "solve_autonomous_orbit_at_current",
+      "responsibility": "Rozwiązuje nieliniową orbitę o nieznanej częstości z warunkiem fazowym."
+    },
+    {
+      "id": "native-hb-check",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp",
+      "symbol": "materialize_and_certify",
+      "responsibility": "Sprawdza pełne LLGS, styczność, okres podstawowy i pracę obu momentów."
+    },
+    {
+      "id": "native-palc",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp",
+      "symbol": "continue_autonomous_current_branch",
+      "responsibility": "Rozwiązuje dwie kotwice i kontynuuje orbitę z prądem jako niewiadomą."
+    },
+    {
+      "id": "native-core-test",
+      "path": "backends/fem/tests/frequency_domain/autonomous_orbit_contract.cpp",
+      "symbol": "test_cpp_fold_and_rotated_seed_orientation",
+      "responsibility": "Sprawdza przejście przez minimum prądu i odporność na zmianę fazy początkowej."
+    },
+    {
+      "id": "native-c-header",
+      "path": "native/include/fullmag_fem_autonomous_orbit.h",
+      "symbol": "fullmag_fem_backend_trace_autonomous_orbit_v1",
+      "responsibility": "Opisuje rozmiary buforów, kolejność wywołań i dane certyfikowanej orbity."
+    },
+    {
+      "id": "native-core-abi-test",
+      "path": "backends/fem/tests/frequency_domain/autonomous_orbit_abi_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Sprawdza publiczne ABI dla pełnego modelu na siatce FEM."
+    },
+    {
+      "id": "native-drive-tests",
+      "path": "crates/fullmag-plan/src/tests.rs",
+      "symbol": "auto_oscillator_plans_signed_cpp_and_sot_with_lumped_exchange",
+      "responsibility": "Weryfikuje zadaną gęstość prądu i skupioną masę P1."
+    },
+    {
+      "id": "native-weak-case",
+      "path": "backends/fem/tests/frequency_domain/autonomous_orbit_contract.cpp",
+      "symbol": "test_weak_resolvable_cpp_frequency_correction",
+      "responsibility": "Weryfikuje częstość orbity przy małym, rozróżnialnym wychyleniu."
+    },
+    {
+      "id": "native-tilt-reference",
+      "path": "examples/validation/check_fem_autonomous_2c.py",
+      "symbol": "shooting_reference",
+      "responsibility": "Rozwiązuje problem powrotu do przekroju fazowego w polu poprzecznym."
+    },
+    {
+      "id": "native-newton",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp",
+      "symbol": "run_snes_locked",
+      "responsibility": "Steruje Newtonem, rozwiązywaniem układu liniowego i sprawdza poprawność zakończenia PETSc."
+    },
+    {
+      "id": "native-threshold",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp",
+      "symbol": "evaluate_harmonic_balance",
+      "responsibility": "Oblicza błąd projekcji względem prędkości orbity, warunek fazy i odchylenie od hiperpłaszczyzny PALC."
+    },
+    {
+      "id": "native-dc-model",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
+      "symbol": "prepare_autonomous",
+      "responsibility": "Sprawdza podpisany prąd, maskę przestrzenną, tłumienie i brak napędu RF."
+    },
+    {
+      "id": "native-dc-torque",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
+      "symbol": "evaluate_current_torque_batch",
+      "responsibility": "Oblicza dla każdej fazy jawny moment CPP lub SOT przy prądzie bieżącej próby."
+    },
+    {
+      "id": "native-auto-plan",
+      "path": "crates/fullmag-plan/src/lib.rs",
+      "symbol": "validate_resolved_auto_oscillator_plan",
+      "responsibility": "Weryfikuje zrealizowane źródło momentu i dane na elementach magnetycznych i w powietrzu."
     }
   ],
   "public_api": {
@@ -981,6 +1228,146 @@
         "meaning": "Współczynnik field-like.",
         "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
         "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "StudyStagesBuilder.add_nonlinear_auto_oscillator.stage_id",
+        "type": "str or None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "Jeśli podano, niepusty i unikalny w studium.",
+        "meaning": "Identyfikator etapu i jego artefaktów.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "Metadane etapu"
+      },
+      {
+        "python": "StudyStagesBuilder.add_nonlinear_auto_oscillator.seed_angle_rad",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad}$",
+        "validation": "Kąt skończony w $(0,\\pi)$.",
+        "meaning": "Kąt stożka startowego pierwszej kotwicy.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.seed_angle_rad"
+      },
+      {
+        "python": "StudyStagesBuilder.add_nonlinear_auto_oscillator.frequency_seed_rad_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
+        "validation": "Wartość skończona i dodatnia.",
+        "meaning": "Przybliżona częstość kątowa pierwszej kotwicy. Solver dobiera częstość orbity.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.frequency_seed_rad_s"
+      },
+      {
+        "python": "StudyStagesBuilder.add_nonlinear_auto_oscillator.current_density_a_per_m2",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{A\\,m^{-2}}$",
+        "validation": "Skończona, niezerowa i zgodna z wybranym źródłem momentu.",
+        "meaning": "Gęstość prądu stałego ze znakiem w pierwszej kotwicy.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.auto_oscillator.current_density_a_per_m2"
+      },
+      {
+        "python": "StudyStagesBuilder.add_nonlinear_auto_oscillator.power_balance_rtol",
+        "type": "float",
+        "default": "1e-6",
+        "si_unit": "1",
+        "validation": "Wartość skończona w $(0,1)$.",
+        "meaning": "Górna granica względnego niezbilansowania mocy.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.auto_oscillator.power_balance_rtol"
+      },
+      {
+        "python": "StudyStagesBuilder.add_nonlinear_auto_oscillator.second_current_density_a_per_m2",
+        "type": "float or None",
+        "default": "None",
+        "si_unit": "$\\mathrm{A\\,m^{-2}}$",
+        "validation": "Skończona, niezerowa, inna niż pierwsza, o tym samym znaku.",
+        "meaning": "Gęstość prądu w drugiej, niezależnej kotwicy.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.auto_oscillator.second_current_density_a_per_m2"
+      },
+      {
+        "python": "StudyStagesBuilder.add_nonlinear_auto_oscillator.second_seed_angle_rad",
+        "type": "float or None",
+        "default": "None",
+        "si_unit": "$\\mathrm{rad}$",
+        "validation": "Kąt skończony w $(0,\\pi)$.",
+        "meaning": "Kąt startowy drugiej kotwicy.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.auto_oscillator.second_seed_angle_rad"
+      },
+      {
+        "python": "StudyStagesBuilder.add_nonlinear_auto_oscillator.second_frequency_seed_rad_s",
+        "type": "float or None",
+        "default": "None",
+        "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
+        "validation": "Wartość skończona i dodatnia.",
+        "meaning": "Przybliżona częstość kątowa drugiej kotwicy.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.auto_oscillator.second_frequency_seed_rad_s"
+      },
+      {
+        "python": "StudyStagesBuilder.add_nonlinear_auto_oscillator.continuation",
+        "type": "PalcContinuationPolicy or Mapping or None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "Wymaga kompletu parametrów drugiej kotwicy i poprawnych granic kroków.",
+        "meaning": "Korektor pseudołukowy i sterowanie krokiem.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.auto_oscillator.continuation"
+      },
+      {
+        "python": "StudyStagesBuilder.add_nonlinear_auto_oscillator.harmonics",
+        "type": "int",
+        "default": "8",
+        "si_unit": "1",
+        "validation": "Liczba całkowita $K\\geq 1$.",
+        "meaning": "Liczba zachowanych harmonicznych dodatnich współrzędnych na sferze.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.harmonics"
+      },
+      {
+        "python": "StudyStagesBuilder.add_nonlinear_auto_oscillator.phase_samples",
+        "type": "int or None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "$M\\geq 4K+1$. Domyślnie $\\max(8K+1,64)$.",
+        "meaning": "Liczba faz projekcji harmonicznej.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.phase_samples"
+      },
+      {
+        "python": "StudyStagesBuilder.add_nonlinear_auto_oscillator.validation_samples",
+        "type": "int or None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "Co najmniej $2M+1$, domyślnie $2M+1$.",
+        "meaning": "Liczba niezależnych próbek do sprawdzenia pełnego LLGS.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.validation_samples"
+      },
+      {
+        "python": "StudyStagesBuilder.add_nonlinear_auto_oscillator.output_phase_count",
+        "type": "int",
+        "default": "64",
+        "si_unit": "1",
+        "validation": "Co najmniej $2K+1$.",
+        "meaning": "Liczba zapisanych równomiernych faz bez powtórzenia początku okresu.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.output_phase_count"
+      },
+      {
+        "python": "StudyStagesBuilder.add_nonlinear_auto_oscillator.llg_residual_rtol",
+        "type": "float",
+        "default": "1e-8",
+        "si_unit": "1",
+        "validation": "Wartość skończona w $(0,1)$.",
+        "meaning": "Próg względnego residuum pełnego trójskładowego LLGS.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.llg_residual_rtol"
       }
     ]
   }

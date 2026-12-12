@@ -1,30 +1,22 @@
 //! Branch-ordered publication for the native driven FEM harmonic-balance stage.
 
-use std::{
-    fs::File,
-    io::Write,
-    path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
-};
+use std::{path::Path, sync::atomic::AtomicBool};
 
 use fullmag_ir::{
-    AutosaveFormatIR, AutosaveLayoutIR, DrivenResponseParametersIR, FemPlanIR,
-    NonlinearOrbitParametersIR, StageCompletionIR, StageStopReason,
+    DrivenResponseParametersIR, FemPlanIR, NonlinearOrbitParametersIR, StageCompletionIR,
+    StageStopReason,
 };
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    autosave_storage::{AutosaveTargetWriter, StageManifest},
-    autosave_zarr::{sync_directory, write_bytes_atomic, write_json_atomic, ZarrAutosaveWriter},
     native_fem::NativeFemBackend,
+    orbit_branch::{OrbitBranch, INDEX_FILE, PLAN_FILE},
     types::{RunError, RunResult, RunStatus},
 };
 
 const TARGET: &str = "nonlinear_frc";
-const PLAN_FILE: &str = "resolved_fem_orbit_plan.json";
-const INDEX_FILE: &str = "points.jsonl";
 
 fn phase_quadrature(phase_count: usize) -> Vec<(f64, f64)> {
     (0..phase_count)
@@ -169,6 +161,7 @@ struct BranchPoint<'a> {
     mean_fundamental_sin: [f64; 3],
     phase_lag_rad: Option<f64>,
     field_array: &'a str,
+    phase_samples_sha256: String,
 }
 
 fn error(message: impl ToString) -> RunError {
@@ -209,7 +202,7 @@ pub(crate) fn run_driven_frc(
     let mut branch = FrcPublication::new(
         output_dir,
         orbit,
-        backend.driven_frc_magnetic_node_mask(),
+        backend.orbit_magnetic_node_mask(),
         cosine,
         sine,
         &plan_bytes,
@@ -231,7 +224,7 @@ pub(crate) fn run_driven_frc(
     backend.set_interrupt_signal(None)?;
 
     let (status, detail) = match native {
-        Ok(true) if branch.accepted >= 2 => (RunStatus::Completed, None),
+        Ok(true) if branch.files.count() >= 2 => (RunStatus::Completed, None),
         Ok(true) => (
             RunStatus::Failed,
             Some("FRC solver returned an incomplete branch".to_string()),
@@ -250,8 +243,8 @@ pub(crate) fn run_driven_frc(
         converged: status == RunStatus::Completed,
         reason,
         metric: None,
-        metric_name: (branch.accepted > 0).then(|| "relative_llg_residual".into()),
-        metric_value: (branch.accepted > 0).then_some(branch.maximum_residual),
+        metric_name: (branch.files.count() > 0).then(|| "relative_llg_residual".into()),
+        metric_value: (branch.files.count() > 0).then_some(branch.maximum_residual),
         threshold: Some(orbit.llg_residual_rtol),
     };
     Ok(RunResult {
@@ -263,17 +256,12 @@ pub(crate) fn run_driven_frc(
 }
 
 struct FrcPublication {
-    writer: ZarrAutosaveWriter,
-    store: PathBuf,
-    index: File,
-    attributes: Value,
-    accepted: u64,
+    files: OrbitBranch,
     maximum_residual: f64,
     recent: [Option<FrcPointCertificate>; 2],
     folds: Vec<FoldBracket>,
     phase_count: usize,
     phase_quadrature: Vec<(f64, f64)>,
-    magnetic_node_mask: Vec<bool>,
     active_node_count: usize,
     tolerance: f64,
     cosine: [f64; 3],
@@ -304,8 +292,6 @@ impl FrcPublication {
         if phase_count == 0 {
             return Err(error("FRC requires a nonempty orbital phase grid"));
         }
-        let mut writer = ZarrAutosaveWriter::new(output_dir);
-        let store = writer.claim_new_store(TARGET).map_err(error)?;
         let attributes = json!({
             "schema_version": "fullmag.nonlinear_spin_wave_orbit.v1",
             "method": "hbm_s2",
@@ -327,27 +313,21 @@ impl FrcPublication {
             "nonmagnetic_node_magnetization": "zero",
             "orbital_phase_rad": {"start": 0.0, "step": std::f64::consts::TAU / phase_count as f64, "count": phase_count},
         });
-        write_json_atomic(&store.join(".zgroup"), &json!({"zarr_format": 2})).map_err(error)?;
-        write_json_atomic(&store.join(".zattrs"), &json!({"provenance": attributes}))
-            .map_err(error)?;
-        write_bytes_atomic(&store.join(PLAN_FILE), resolved_plan_bytes).map_err(error)?;
-        let index = File::options()
-            .write(true)
-            .create_new(true)
-            .open(store.join(INDEX_FILE))
-            .map_err(error)?;
-        let branch = Self {
-            writer,
-            store,
-            index,
+        let files = OrbitBranch::new(
+            output_dir,
+            TARGET,
+            magnetic_node_mask,
+            phase_count,
             attributes,
-            accepted: 0,
+            resolved_plan_bytes,
+        )?;
+        let branch = Self {
+            files,
             maximum_residual: 0.0,
             recent: [None, None],
             folds: Vec::new(),
             phase_count,
             phase_quadrature: Vec::new(),
-            magnetic_node_mask: magnetic_node_mask.to_vec(),
             active_node_count,
             tolerance: orbit.llg_residual_rtol,
             cosine,
@@ -362,28 +342,9 @@ impl FrcPublication {
         certificate: FrcPointCertificate,
         frames: &[f64],
     ) -> Result<(), RunError> {
-        let width = self
-            .magnetic_node_mask
-            .len()
-            .checked_mul(3)
-            .ok_or_else(|| error("FRC frame width overflow"))?;
-        let expected = width
-            .checked_mul(self.phase_count)
-            .ok_or_else(|| error("FRC frame size overflow"))?;
-        if frames.len() != expected
-            || !frames
-                .chunks_exact(3)
-                .zip(self.magnetic_node_mask.iter().cycle())
-                .all(|(m, &active)| {
-                    if active {
-                        crate::nonlinear_orbit::unit_spin(m)
-                    } else {
-                        m == [0.0; 3]
-                    }
-                })
-            || certificate.index != self.accepted
-            || !(certificate.angular_frequency_rad_s > 0.0
-                && certificate.angular_frequency_rad_s.is_finite())
+        let checked = self.files.checked_frames(certificate.index, frames)?;
+        if !(certificate.angular_frequency_rad_s > 0.0
+            && certificate.angular_frequency_rad_s.is_finite())
             || !(certificate.relative_llg_residual >= 0.0
                 && certificate.relative_llg_residual <= self.tolerance)
             || !(certificate.projected_residual >= 0.0
@@ -399,11 +360,9 @@ impl FrcPublication {
         if self.phase_quadrature.is_empty() {
             self.phase_quadrature = phase_quadrature(self.phase_count);
         }
-        let (rms, cos, sin, lag) = self.fundamental(frames, width);
+        let (rms, cos, sin, lag) = self.fundamental(frames, checked.width);
         let frequency_hz = certificate.angular_frequency_rad_s / std::f64::consts::TAU;
-        let stage_id = "orbit";
-        let ordinal = self.accepted;
-        let field_array = format!("stages/stage_{ordinal:04}_{stage_id}/fields/m");
+        let field_array = self.files.field_array();
         let row = BranchPoint {
             certificate,
             frequency_hz,
@@ -412,40 +371,15 @@ impl FrcPublication {
             mean_fundamental_sin: sin,
             phase_lag_rad: lag,
             field_array: &field_array,
+            phase_samples_sha256: checked.phase_samples_sha256(),
         };
-        let mut row_bytes = serde_json::to_vec(&row).map_err(error)?;
-        row_bytes.push(b'\n');
-        let mut manifest = StageManifest {
-            schema_version: "fullmag.stage_autosave.v1".into(),
-            target: TARGET.into(),
-            stage_id: stage_id.into(),
-            stage_index: ordinal,
-            layout: AutosaveLayoutIR::Separate,
-            format: AutosaveFormatIR::Zarr,
-            table_quantities: Vec::new(),
-            field_quantities: vec!["m".into()],
-            complete: false,
-            table_sample_count: 0,
-            field_sample_count: 0,
-            provenance: Some(self.attributes.clone()),
-            completion: None,
-        };
-        self.writer.begin_stage(&manifest).map_err(error)?;
-        self.writer
-            .write_separate_field_frames("m", width, frames)
-            .map_err(error)?;
-        manifest.complete = true;
-        manifest.field_sample_count = self.phase_count as u64;
-        self.writer.finish_stage(&manifest).map_err(error)?;
-        self.index.write_all(&row_bytes).map_err(error)?;
-        self.index.sync_data().map_err(error)?;
+        self.files.append(checked, &row)?;
 
         if let Some(fold) = fold {
             self.folds.push(fold);
         }
         self.recent = [self.recent[1], Some(certificate)];
         self.maximum_residual = self.maximum_residual.max(certificate.relative_llg_residual);
-        self.accepted += 1;
         self.seal("running", None)
     }
 
@@ -453,7 +387,7 @@ impl FrcPublication {
         let mut sum_sq = 0.0;
         let mut mean_cos = [0.0; 3];
         let mut mean_sin = [0.0; 3];
-        for (node, &active) in self.magnetic_node_mask.iter().enumerate() {
+        for (node, &active) in self.files.mask().iter().enumerate() {
             if !active {
                 continue;
             }
@@ -477,28 +411,26 @@ impl FrcPublication {
     }
 
     fn seal(&self, status: &str, reason: Option<&str>) -> Result<(), RunError> {
-        write_json_atomic(
-            &self.store.join("frc_manifest.json"),
+        self.files.seal("frc_manifest.json",
             &json!({
                 "schema_version": "fullmag.driven_frc.v1",
                 "state": status,
                 "reason": reason,
-                "point_count": self.accepted,
+                "point_count": self.files.count(),
                 "points": INDEX_FILE,
                 "coordinate": "frequency and branch order with a per-point orbital phase grid",
                 "fold_brackets": self.folds,
-                "max_relative_llg_residual": (self.accepted > 0).then_some(self.maximum_residual),
-                "provenance": self.attributes,
+                "max_relative_llg_residual": (self.files.count() > 0).then_some(self.maximum_residual),
+                "provenance": self.files.provenance(),
             }),
         )
-        .and_then(|()| sync_directory(&self.store))
-        .map_err(error)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{first_harmonic, phase_quadrature};
+    use sha2::{Digest, Sha256};
 
     fn publication(
         output: &std::path::Path,
@@ -616,27 +548,37 @@ mod tests {
     fn rejects_off_sphere_and_nonzero_air_before_publishing_a_point() {
         let root = tempfile::tempdir().unwrap();
         let mut branch = publication(root.path()).unwrap();
+        let store = root.path().join("nonlinear_frc.zarr");
         let frames = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0].repeat(9);
         for (index, bad) in [(50, 0.7), (53, 1.0e-20), (49, f64::INFINITY)] {
             let mut corrupted = frames.clone();
             corrupted[index] = bad;
             assert!(branch.publish_point(first_point(), &corrupted).is_err());
-            assert_eq!(branch.accepted, 0);
-            assert!(!branch.store.join("stages").exists());
-            assert_eq!(branch.index.metadata().unwrap().len(), 0);
+            assert_eq!(branch.files.count(), 0);
+            assert!(!store.join("stages").exists());
+            assert_eq!(
+                std::fs::metadata(store.join("points.jsonl")).unwrap().len(),
+                0
+            );
         }
         branch.publish_point(first_point(), &frames).unwrap();
-        assert_eq!(branch.accepted, 1);
+        assert_eq!(branch.files.count(), 1);
         let point: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(branch.store.join("points.jsonl")).unwrap())
-                .unwrap();
+            serde_json::from_slice(&std::fs::read(store.join("points.jsonl")).unwrap()).unwrap();
         assert_eq!(point["fundamental_rms"], 0.0);
         assert!(point["phase_lag_rad"].is_null());
-        let field = branch.store.join(point["field_array"].as_str().unwrap());
+        let field = store.join(point["field_array"].as_str().unwrap());
         let array: serde_json::Value =
             serde_json::from_slice(&std::fs::read(field.join(".zarray")).unwrap()).unwrap();
         assert_eq!(array["shape"], serde_json::json!([9, 6]));
         assert!(field.join("8.0").is_file());
+        let bytes: Vec<u8> = (0..9)
+            .flat_map(|i| std::fs::read(field.join(format!("{i}.0"))).unwrap())
+            .collect();
+        assert_eq!(
+            point["phase_samples_sha256"],
+            format!("{:x}", Sha256::digest(&bytes))
+        );
     }
 
     #[test]

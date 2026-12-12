@@ -279,7 +279,19 @@ fn validate_physical_snapshot_coverage(document:&StudyPipelineDocument,nodes:&[S
                 if &authored != orbit {
                     bail!("nonlinear_dispersion snapshot for '{}' differs from its authored parameters", binding.authored_step_id);
                 }
-                earlier_orbits.insert(binding.authored_step_id.as_str(), orbit);
+                if matches!(
+                    (orbit.method, orbit.regime),
+                    (
+                        fullmag_ir::NonlinearOrbitMethodIR::HbmS2,
+                        fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
+                            | fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc
+                    ) | (
+                        fullmag_ir::NonlinearOrbitMethodIR::TwBlochS2,
+                        fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
+                    )
+                ) {
+                    earlier_orbits.insert(binding.authored_step_id.as_str(), orbit);
+                }
             },
             ("floquet_stability", None, fullmag_ir::StudyIR::FloquetStability { stability, .. }) => {
                 let mut authored = crate::script_stage_materialization::parse_floquet_stability_payload(payload)?;

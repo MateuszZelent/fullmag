@@ -52,6 +52,18 @@ pub(crate) fn run_nonlinear_dispersion(
         fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_M,
         fem.mesh.nodes.len(),
     )?;
+    if let Some(auto) = orbit.auto_oscillator.as_deref() {
+        return crate::autonomous_orbit::run_autonomous_orbit(
+            fem,
+            orbit,
+            auto,
+            &requested,
+            &mut backend,
+            reference,
+            output_dir,
+            interrupt,
+        );
+    }
     if let Some(drive) = orbit.driven_response.as_deref() {
         return crate::driven_frc::run_driven_frc(
             &fem,
@@ -404,7 +416,7 @@ pub(crate) fn run_nonlinear_dispersion(
 }
 
 #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
-fn cone_seed(
+pub(crate) fn cone_seed(
     reference: &[[f64; 3]],
     angle: f64,
     phase_count: usize,

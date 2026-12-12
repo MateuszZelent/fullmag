@@ -1,0 +1,189 @@
+"""Independent acceptance tests for the saved FEM 2C orbit diagnostics."""
+
+import math
+
+import numpy as np
+import pytest
+
+from examples.validation.check_fem_autonomous_2c import (
+    BIAS,
+    GAMMA,
+    check_turns,
+    compare_point,
+    current_cpp,
+    gilbert,
+    p1,
+    phase_residual,
+    read_frames,
+    rotate,
+    rotating_reference,
+    sot_solution,
+    tilted_cone,
+)
+
+
+def _small_film():
+    # Deliberately skew two tetrahedra to check the inverse map and volumes.
+    # Their heights add to 12 nm, giving 8 * 8 * 2 nm^3 in total.
+    mesh = {
+        "nodes": (
+            1e-9
+            * np.array(
+                [[0, 0, 0], [8, 0, 0], [0, 8, 0], [1, 2, 5], [2, 1, -7], [6, 0, -12]]
+            )
+        ).tolist(),
+        "cells": {"nodes": [0, 1, 2, 3, 0, 2, 1, 4, 0, 1, 4, 5]},
+        "element_markers": [1, 1, 0],
+    }
+    return p1(mesh)
+
+
+@pytest.mark.parametrize("sot", [False, True])
+def test_one_turn_accepts_global_phase_but_detects_a_changed_current_or_period(sot):
+    ids, _, weights, exchange = _small_film()
+    assert ids.tolist() == [0, 1, 2, 3, 4]
+    np.testing.assert_allclose(
+        weights / weights.sum(), [0.25, 0.25, 0.25, 5 / 48, 7 / 48]
+    )
+    u = 0.25
+    j, omega = current_cpp(u), GAMMA * (BIAS + 4e4 * u)
+    if sot:
+        u, j, omega = sot_solution()
+    hk = np.full(len(ids), -4e4 if sot else 4e4)
+    start = np.tile([math.sqrt(1 - u * u), 0.0, u], (len(ids), 1))
+    phases = 1.27 + math.tau * np.arange(32) / 32
+    frames = rotate(start, phases)
+    proof = compare_point(frames, omega, j, sot, hk, exchange, weights, propagate=True)
+    assert proof["full_llgs_error"] < 1e-11
+    assert proof["relative_power_error"] < 1e-11
+    assert proof["closure_error"] < 1e-8
+    assert proof["gain_w"] > 0.0 > proof["loss_w"]
+    with pytest.raises(ValueError):
+        compare_point(frames, omega, -j, sot, hk, exchange, weights)
+    with pytest.raises(ValueError):
+        compare_point(frames, omega * 2.0, j, sot, hk, exchange, weights)
+    # Reversing time preserves the orbit radius, norm and field energy.
+    residual, _, _, imbalance = phase_residual(
+        frames[::-1], omega, j, sot, hk, exchange, weights
+    )
+    assert imbalance < 1e-11 and residual > 1.99
+    with pytest.raises(ValueError):
+        compare_point(frames[::-1], omega, j, sot, hk, exchange, weights)
+
+
+def test_p1_gradient_rejects_an_averaged_macrospin_and_confirms_local_torque_tangency():
+    ids, x, weights, exchange = _small_film()
+    hk = 4e4 * (1.0 + 0.01 * (x - weights @ x / weights.sum()) / 8e-9)
+    u = math.cos(math.pi / 6)
+    j = current_cpp(u)
+    initial, omega, _ = rotating_reference(j, False, hk, exchange, u)
+    _, tau = gilbert(initial, np.zeros_like(initial), j, False)
+    assert (
+        np.max(abs(np.sum(initial * tau, axis=1)) / np.linalg.norm(tau, axis=1)) < 1e-13
+    )
+    phases = math.tau * np.arange(32) / 32
+    proof = compare_point(
+        rotate(initial, phases), omega, j, False, hk, exchange, weights, gradient=True
+    )
+    assert proof["spatial_variation"] > 1e-6
+    flat = np.tile([math.sin(math.pi / 6), 0.0, u], (len(ids), 1))
+    uniform = rotate(flat, phases)
+    residual, _, _, _ = phase_residual(
+        uniform, GAMMA * (BIAS + 4e4 * u), j, False, hk, exchange, weights
+    )
+    assert residual > 1e-5
+    with pytest.raises(ValueError, match="spatial profile"):
+        compare_point(uniform, omega, j, False, hk, exchange, weights, gradient=True)
+
+
+def test_signed_current_turn_is_a_three_point_minimum_not_an_absolute_maximum():
+    j = [current_cpp(u) for u in (0.25, 0.20, 0.10, 0.04)]
+    records = [{"current_density_a_per_m2": value} for value in j]
+    turn = dict(
+        point_indices=[1, 2, 3],
+        current_densities_a_per_m2=j[1:],
+        current_extremum="minimum",
+    )
+    assert check_turns(records, [turn], True) == {2}
+    for fault in (
+        {"current_extremum": "maximum"},
+        {"point_indices": [0, 1, 2]},
+        {"current_densities_a_per_m2": [-v for v in j[1:]]},
+    ):
+        with pytest.raises(ValueError, match="incorrect current"):
+            check_turns(records, [turn | fault], True)
+    with pytest.raises(ValueError):
+        check_turns(records[::-1], [turn], True)
+
+
+def test_tilted_bias_requires_a_noncircular_cpp_cycle_at_the_shooting_frequency():
+    ids, _, weights, exchange = _small_film()
+    j = current_cpp(math.cos(math.pi / 6))
+    hk = np.full(len(ids), 4.0e4)
+    path, omega, error = tilted_cone(8000.0, j)
+    assert error < 1e-11
+    assert omega == pytest.approx(2.10581897804e10, rel=1e-9)
+    phases = (math.tau * np.arange(32) / 32 + 5.92) % math.tau
+    samples = np.repeat(path(phases).T[:, None, :], len(ids), axis=1)
+    report = compare_point(
+        samples, omega, j, False, hk, exchange, weights, hx=8000.0, propagate=True
+    )
+    assert 0.079 < report["peak_to_peak_mz"] < 0.081
+    assert report["maximum_m_error"] < 1e-10
+    assert report["full_llgs_error"] < 1e-10
+    # Replacing the varying m_z with its mean destroys the cycle.
+    u = samples[..., 2].mean()
+    averaged = np.tile([math.sqrt(1 - u * u), 0.0, u], (len(ids), 1))
+    with pytest.raises(ValueError, match="noncircular"):
+        compare_point(
+            rotate(averaged, phases), omega, j, False, hk, exchange, weights, hx=8000.0
+        )
+
+
+def test_phase_digest_rejects_a_unit_length_replacement(tmp_path):
+    import hashlib
+    import json
+
+    info = {"phase_samples_digest": "sha256_concatenated_phase_chunks_le_f64"}
+    stage = tmp_path / "stages" / "stage_0000_orbit"
+    array = stage / "fields" / "m"
+    array.mkdir(parents=True)
+    (stage / "manifest.json").write_text(
+        json.dumps(
+            {
+                "stage_index": 0,
+                "complete": True,
+                "stage_id": "orbit",
+                "target": "nonlinear_auto_oscillator",
+                "field_sample_count": 32,
+                "provenance": info,
+            }
+        )
+    )
+    (array / ".zarray").write_text(
+        json.dumps(
+            {
+                "zarr_format": 2,
+                "dtype": "<f8",
+                "shape": [32, 3],
+                "chunks": [1, 3],
+                "order": "C",
+                "compressor": None,
+                "filters": None,
+            }
+        )
+    )
+    frames = rotate(np.array([[0.8, 0.0, 0.6]]), math.tau * np.arange(32) / 32).astype(
+        "<f8"
+    )
+    for i, frame in enumerate(frames):
+        frame.tofile(array / f"{i}.0")
+    record = {
+        "field_array": array.relative_to(tmp_path).as_posix(),
+        "phase_samples_sha256": hashlib.sha256(frames.tobytes()).hexdigest(),
+    }
+    mask = np.array([True])
+    np.testing.assert_array_equal(read_frames(tmp_path, info, 0, record, mask), frames)
+    frames[16].tofile(array / "0.0")
+    with pytest.raises(ValueError, match="SHA-256"):
+        read_frames(tmp_path, info, 0, record, mask)
