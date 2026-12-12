@@ -13,7 +13,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from fullmagvalid_harness import _read_native_stage_provenance, _read_zarr_final_magnetization, execute_captured_study
+from fullmagvalid_harness import (
+    _read_native_stage_provenance,
+    _read_zarr_final_magnetization,
+    _validate_stage_gpu_receipts,
+    execute_captured_study,
+    verify_multistage_provenance,
+)
 
 
 GPU_A = "GPU-11111111-1111-1111-1111-111111111111"
@@ -104,6 +110,8 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
                     native = meta["execution_provenance"]
                     native["execution_engine"] = "fem_native_gpu" if fixture.gpu else "fem_cpu_native"
                     native["execution_resolution"]["resolved_execution"]["backend"] = "fem"
+                    if fixture.gpu:
+                        native["fem_gpu_execution_receipt"] = make_fem_gpu_receipt_dict()
                     meta["artifact_layout"] = dict(backend="fem", topology_fingerprint="film-v6", n_nodes=8, n_elements=6)
                     meta["mesh"] = dict(topology_fingerprint="film-v6", node_count=8, element_count=6)
                 if edit_metadata:
@@ -1055,6 +1063,638 @@ class FullmagBinExecutionTests(unittest.TestCase):
                     out_dir=self.root / "fail_out",
                     spec={"discretization": "fem", "device": "gpu", "precision": "double"},
                 )
+
+
+def make_fem_gpu_receipt_dict(
+    *,
+    execution_class: str = "device_resident",
+    resolved_host_operator_mask: int = 0,
+    executed_host_operator_mask: int = 0,
+    resolved_unknown_operator_mask: int = 0,
+    executed_unknown_operator_mask: int = 0,
+    fallback_count: int = 0,
+    hot_loop_compute_h2d_bytes: int = 0,
+    hot_loop_compute_d2h_bytes: int = 0,
+    accounting_valid: bool = True,
+    integrator: str = "rk4",
+) -> dict:
+    return {
+        "requested": "strict_device",
+        "resolved": execution_class,
+        "executed": "cuda_fem",
+        "execution_class": execution_class,
+        "device_ordinal": 0,
+        "precision": "double",
+        "integrator": integrator,
+        "required_operator_mask": 0x3FF,
+        "resolved_device_operator_mask": 0x3FF,
+        "resolved_host_operator_mask": resolved_host_operator_mask,
+        "resolved_unknown_operator_mask": resolved_unknown_operator_mask,
+        "executed_device_operator_mask": 0x3FF,
+        "executed_host_operator_mask": executed_host_operator_mask,
+        "executed_unknown_operator_mask": executed_unknown_operator_mask,
+        "fallback_count": fallback_count,
+        "accepted_step_count": 4,
+        "rejected_attempt_count": 0,
+        "failed_attempt_count": 0,
+        "hot_loop_compute_h2d_bytes": hot_loop_compute_h2d_bytes,
+        "hot_loop_compute_d2h_bytes": hot_loop_compute_d2h_bytes,
+        "hot_loop_compute_host_sync_count": 0,
+        "accounting_valid": accounting_valid,
+    }
+
+
+def make_fem_gpu_metadata(
+    *,
+    execution_class: str = "device_resident",
+    resolved_host_operator_mask: int = 0,
+    executed_host_operator_mask: int = 0,
+    fallback_count: int = 0,
+    hot_loop_compute_h2d_bytes: int = 0,
+    hot_loop_compute_d2h_bytes: int = 0,
+    accounting_valid: bool = True,
+    minimizer_algorithm: str | None = None,
+    flat_minimizer: bool = False,
+    include_receipt: bool = True,
+    mode: str = "strict",
+    fem_demag: str = "poisson_robin",
+    integrator: str | None = "rk4",
+    gpu_uuid: str = GPU_A,
+) -> dict:
+    receipt = make_fem_gpu_receipt_dict(
+        execution_class=execution_class,
+        resolved_host_operator_mask=resolved_host_operator_mask,
+        executed_host_operator_mask=executed_host_operator_mask,
+        fallback_count=fallback_count,
+        hot_loop_compute_h2d_bytes=hot_loop_compute_h2d_bytes,
+        hot_loop_compute_d2h_bytes=hot_loop_compute_d2h_bytes,
+        accounting_valid=accounting_valid,
+        integrator="not_used" if minimizer_algorithm else (integrator or "rk4"),
+    )
+    prov: dict = {
+        "execution_engine": "fem_native_gpu",
+        "precision": "double",
+        "device_name": "NVIDIA RTX 4080",
+        "gpu_selection": {"resolved_gpu_uuid": gpu_uuid, "resolved_gpu_name": "NVIDIA RTX 4080"},
+        "execution_resolution": {
+            "resolved_execution": {
+                "backend": "fem",
+                "device": "gpu",
+                "precision": "double",
+                "mode": mode,
+            },
+            "fallback_occurred": False,
+            "fallback_reason": None,
+        },
+    }
+    if minimizer_algorithm:
+        prov["resolved_energy_minimizer"] = minimizer_algorithm
+        if include_receipt:
+            if flat_minimizer:
+                prov["fem_gpu_minimizer_execution_receipt"] = {
+                    "schema_version": "fullmag.fem.gpu.minimizer_receipt.v1",
+                    "algorithm": minimizer_algorithm,
+                    **receipt,
+                }
+            else:
+                prov["fem_gpu_minimizer_execution_receipt"] = {
+                    "schema_version": "fullmag.fem.gpu.minimizer_receipt.v1",
+                    "algorithm": minimizer_algorithm,
+                    "accounting": receipt,
+                }
+    else:
+        if integrator is not None:
+            prov["resolved_integrator"] = integrator
+        if include_receipt:
+            prov["fem_gpu_execution_receipt"] = receipt
+
+    demag_runtime = (
+        {"model": "fredkin_koehler"}
+        if fem_demag == "fredkin_koehler"
+        else {"model": "airbox", "boundary_variant": "dirichlet" if fem_demag == "poisson_dirichlet" else "robin"}
+    )
+    return {
+        "status": "completed",
+        "demag_runtime": demag_runtime,
+        "execution_provenance": prov,
+    }
+
+
+def make_fdm_gpu_metadata(
+    *,
+    precision: str = "double",
+    realization_id: str = "fullmag.fdm.cuda.precision.full_double.v1",
+    flat_contract: str | None = None,
+    fallback_count: int = 0,
+    hot_loop_full_vector_d2h_bytes: int = 0,
+    accounting_valid: bool = True,
+    integrator: str = "rk45",
+) -> dict:
+    fdm_receipt: dict = {
+        "requested": "gpu",
+        "resolved": "device_resident",
+        "executed": "cuda_fdm",
+        "device": "cuda:0",
+        "precision": precision,
+        "fallback_count": fallback_count,
+        "transfer_counts": {
+            "setup_full_vector_h2d_bytes": 4096,
+            "hot_loop_full_vector_d2h_bytes": hot_loop_full_vector_d2h_bytes,
+        },
+        "accounting_valid": accounting_valid,
+    }
+    if flat_contract is not None:
+        fdm_receipt["precision_contract"] = flat_contract
+    else:
+        storage = "single" if "single_storage" in realization_id else "double"
+        fdm_receipt["precision_policy"] = {
+            "schema_version": "fullmag.fdm.cuda.precision-policy.v1",
+            "requested": precision,
+            "resolved": {
+                "storage": storage,
+                "compute": storage,
+                "fft": storage,
+                "reduction": "double",
+                "realization_id": realization_id,
+            },
+            "executed": {
+                "storage": storage,
+                "compute": storage,
+                "fft": storage,
+                "reduction": "double",
+                "realization_id": realization_id,
+            },
+            "accounting_valid": accounting_valid,
+        }
+    return {
+        "status": "completed",
+        "execution_provenance": {
+            "execution_engine": "cuda_fdm",
+            "precision": precision,
+            "resolved_integrator": integrator,
+            "gpu_selection": {"resolved_gpu_uuid": GPU_A, "resolved_gpu_name": "NVIDIA RTX 4080"},
+            "execution_resolution": {
+                "resolved_execution": {
+                    "backend": "fdm",
+                    "device": "gpu",
+                    "precision": precision,
+                    "mode": "strict",
+                },
+                "fallback_occurred": False,
+                "fallback_reason": None,
+            },
+            "fdm_gpu_execution_receipt": fdm_receipt,
+        },
+    }
+
+
+class Relaxation(SimpleNamespace):
+    pass
+
+
+class FourLaneReceiptAndMultistageProvenanceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name).resolve()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_multistage_provenance_rejects_stage1_hybrid_cpu_poisson(self):
+        stage1_meta = make_fem_gpu_metadata(
+            execution_class="hybrid_cpu_poisson",
+            executed_host_operator_mask=4,
+            fallback_count=1,
+            hot_loop_compute_h2d_bytes=8192,
+            hot_loop_compute_d2h_bytes=8192,
+        )
+        stage2_meta = make_fem_gpu_metadata(
+            execution_class="device_resident",
+            executed_host_operator_mask=0,
+            fallback_count=0,
+            hot_loop_compute_h2d_bytes=0,
+            hot_loop_compute_d2h_bytes=0,
+        )
+        checks = verify_multistage_provenance(
+            [stage1_meta, stage2_meta],
+            requested_spec={"discretization": "fem", "device": "gpu", "precision": "double"},
+        )
+        failed_codes = [c["check_id"] for c in checks if not c["passed"]]
+        self.assertIn("FEM_GPU_HYBRID_FALLBACK_FORBIDDEN", failed_codes)
+
+    def test_fem_gpu_receipt_allows_hybrid_only_when_explicitly_requested_and_rejects_missing_or_invalid(self):
+        stage1_hybrid = make_fem_gpu_metadata(
+            execution_class="hybrid_cpu_poisson",
+            executed_host_operator_mask=4,
+            fallback_count=1,
+            hot_loop_compute_h2d_bytes=8192,
+            hot_loop_compute_d2h_bytes=8192,
+            mode="hybrid_cpu_poisson",
+        )
+        stage2_resident = make_fem_gpu_metadata(execution_class="device_resident")
+        allowed_checks = verify_multistage_provenance(
+            [stage1_hybrid, stage2_resident],
+            requested_spec={
+                "discretization": "fem",
+                "device": "gpu",
+                "precision": "double",
+                "execution_mode": "hybrid_cpu_poisson",
+            },
+        )
+        self.assertEqual([c["check_id"] for c in allowed_checks if not c["passed"]], [])
+
+        for bad_meta in (
+            make_fem_gpu_metadata(include_receipt=False),
+            make_fem_gpu_metadata(accounting_valid=False),
+            make_fem_gpu_metadata(resolved_host_operator_mask=2),
+            make_fem_gpu_metadata(hot_loop_compute_h2d_bytes=64),
+            make_fem_gpu_metadata(hot_loop_compute_d2h_bytes=64),
+            make_fem_gpu_metadata(fallback_count=1),
+        ):
+            _, _, checks = _validate_stage_gpu_receipts(
+                bad_meta,
+                backend="fem",
+                device="gpu",
+                precision="double",
+                requested_mode="strict",
+            )
+            self.assertIn(
+                "FEM_GPU_HYBRID_FALLBACK_FORBIDDEN",
+                [c["check_id"] for c in checks if not c["passed"]],
+            )
+
+    def test_fem_gpu_minimizer_receipt_parses_accounting_subobject_and_flat_fields(self):
+        nested_min = make_fem_gpu_metadata(
+            minimizer_algorithm="projected_gradient_bb",
+            execution_class="device_resident",
+        )
+        fem_rec, fdm_rec, checks = _validate_stage_gpu_receipts(
+            nested_min,
+            backend="fem",
+            device="gpu",
+            precision="double",
+            requested_mode="strict",
+        )
+        self.assertIsNotNone(fem_rec)
+        self.assertIsNone(fdm_rec)
+        self.assertEqual(fem_rec["execution_class"], "device_resident")
+        self.assertEqual(fem_rec["minimizer_algorithm"], "projected_gradient_bb")
+        self.assertEqual([c for c in checks if not c["passed"]], [])
+
+        flat_bad_min = make_fem_gpu_metadata(
+            minimizer_algorithm="nonlinear_cg",
+            flat_minimizer=True,
+            execution_class="hybrid_cpu_poisson",
+            executed_host_operator_mask=4,
+            fallback_count=1,
+        )
+        fem_bad, _, bad_checks = _validate_stage_gpu_receipts(
+            flat_bad_min,
+            backend="fem",
+            device="gpu",
+            precision="double",
+            requested_mode="strict",
+        )
+        self.assertEqual(fem_bad["minimizer_algorithm"], "nonlinear_cg")
+        self.assertIn(
+            "FEM_GPU_HYBRID_FALLBACK_FORBIDDEN",
+            [c["check_id"] for c in bad_checks if not c["passed"]],
+        )
+
+    def test_fdm_gpu_receipt_enforces_precision_contract(self):
+        bad_double = make_fdm_gpu_metadata(
+            precision="double",
+            realization_id="fullmag.fdm.cuda.precision.single_storage_fp64_reduction.v1",
+        )
+        _, fdm_rec, checks = _validate_stage_gpu_receipts(
+            bad_double,
+            backend="fdm",
+            device="gpu",
+            precision="double",
+            requested_mode="strict",
+        )
+        self.assertIsNotNone(fdm_rec)
+        self.assertEqual(fdm_rec["precision_contract"], "single_storage_fp64_reduction.v1")
+        self.assertIn(
+            "FDM_GPU_PRECISION_CONTRACT_MISMATCH",
+            [c["check_id"] for c in checks if not c["passed"]],
+        )
+
+        good_single = make_fdm_gpu_metadata(
+            precision="single",
+            flat_contract="single_storage_fp64_reduction.v1",
+        )
+        _, fdm_single, single_checks = _validate_stage_gpu_receipts(
+            good_single,
+            backend="fdm",
+            device="gpu",
+            precision="single",
+            requested_mode="strict",
+        )
+        self.assertEqual(fdm_single["precision_contract"], "single_storage_fp64_reduction.v1")
+        self.assertEqual([c for c in single_checks if not c["passed"]], [])
+
+    def test_multistage_provenance_enforces_integrator_on_time_evolution_and_relaxation_on_relax_stages(self):
+        stage1_relax = make_fem_gpu_metadata(
+            minimizer_algorithm="llg_overdamped",
+            execution_class="device_resident",
+        )
+        stage2_dyn = make_fem_gpu_metadata(
+            integrator="heun",
+            execution_class="device_resident",
+        )
+        checks = verify_multistage_provenance(
+            [stage1_relax, stage2_dyn],
+            requested_spec={
+                "discretization": "fem",
+                "device": "gpu",
+                "precision": "double",
+                "relaxation": "projected_gradient_bb",
+                "integrator": "rk45",
+            },
+        )
+        failed = {c["check_id"] for c in checks if not c["passed"]}
+        self.assertIn("RELAXATION_MISMATCH", failed)
+        self.assertIn("INTEGRATOR_MISMATCH", failed)
+
+        matching_checks = verify_multistage_provenance(
+            [stage1_relax, stage2_dyn],
+            requested_spec={
+                "discretization": "fem",
+                "device": "gpu",
+                "precision": "double",
+                "relaxation": "llg_overdamped",
+                "integrator": "heun",
+            },
+        )
+        self.assertEqual([c for c in matching_checks if not c["passed"]], [])
+
+    def test_execute_captured_study_persists_all_stages_provenance_and_exposes_stage1_hybrid_violation(self):
+        stage1_prob = SimpleNamespace(
+            runtime=SimpleNamespace(backend_target="fem", device_target="gpu", execution_precision="double", execution_mode="strict"),
+            study=Relaxation(algorithm="projected_gradient_bb"),
+        )
+        stage2_prob = SimpleNamespace(
+            runtime=SimpleNamespace(backend_target="fem", device_target="gpu", execution_precision="double", execution_mode="strict"),
+            study=TimeEvolution(dynamics=LLG(integrator="rk4")),
+        )
+        stages = [
+            SimpleNamespace(stage_id="stage_1", problem=stage1_prob, default_until_seconds=1e-12),
+            SimpleNamespace(stage_id="stage_2", problem=stage2_prob, default_until_seconds=1e-12),
+        ]
+
+        class TwoStageFemGpuSim:
+            def __init__(self, _):
+                pass
+
+            def run(self, *, until, output_dir):
+                out = Path(output_dir).resolve()
+                is_first = out.name == "stage_1"
+                run_id = "run-fem-1" if is_first else "run-fem-2"
+                storage = {"run_id": run_id, "output_dir": str(out), "data_format": "zarr"}
+                if is_first:
+                    meta = make_fem_gpu_metadata(
+                        minimizer_algorithm="projected_gradient_bb",
+                        execution_class="hybrid_cpu_poisson",
+                        executed_host_operator_mask=4,
+                        fallback_count=1,
+                        hot_loop_compute_h2d_bytes=8192,
+                        hot_loop_compute_d2h_bytes=8192,
+                    )
+                else:
+                    meta = make_fem_gpu_metadata(
+                        integrator="rk4",
+                        execution_class="device_resident",
+                    )
+                meta["problem_meta"] = {"runtime_metadata": {"resolved_output_storage": storage}}
+                receipt = {"schema": "fullmag.output_storage.resolved.v1", "state": "succeeded", "resolved": storage}
+                write_records(out, meta, receipt)
+                return SimpleNamespace(
+                    status="completed",
+                    output_dir=str(out),
+                    steps=[{"time": until or 1e-12, "mx": 1.0, "my": 0.0, "mz": 0.0, "e_total": -1.0e-19}],
+                )
+
+        with patch.dict(os.environ, {"TESTLAB_ALLOCATED_GPU_UUID": GPU_A}, clear=True):
+            exec_path = execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=TwoStageFemGpuSim),
+                captured_stages=stages,
+                workspace_problem=None,
+                script_globals={},
+                out_dir=self.root / "two_stage_out",
+                spec={
+                    "discretization": "fem",
+                    "device": "gpu",
+                    "precision": "double",
+                    "execution_mode": "strict",
+                    "relaxation": "projected_gradient_bb",
+                    "integrator": "rk4",
+                },
+            )
+        manifest = json.loads(exec_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(manifest["stages_provenance"]), 2)
+        s1, s2 = manifest["stages_provenance"]
+        self.assertEqual(s1["stage_id"], "stage_1")
+        self.assertEqual(s1["study_kind"], "Relaxation")
+        self.assertEqual(s1["relaxation"], "projected_gradient_bb")
+        self.assertEqual(s1["fem_gpu_receipt"]["execution_class"], "hybrid_cpu_poisson")
+        self.assertEqual(s2["stage_id"], "stage_2")
+        self.assertEqual(s2["study_kind"], "TimeEvolution")
+        self.assertEqual(s2["integrator"], "rk4")
+        self.assertEqual(s2["fem_gpu_receipt"]["execution_class"], "device_resident")
+        # Stage 2's clean receipt must never hide Stage 1's hybrid fallback in top-level summary or fidelity_status
+        self.assertEqual(manifest["fem_gpu_receipt"]["execution_class"], "hybrid_cpu_poisson")
+        self.assertEqual(manifest["fidelity_status"], "diverged")
+        self.assertIn(
+            "FEM_GPU_HYBRID_FALLBACK_FORBIDDEN",
+            [c["check_id"] for c in manifest["fidelity_checks"] if not c["passed"]],
+        )
+
+    def test_dual_rk_and_minimizer_receipts_on_same_stage_never_mask_minimizer_fallback(self):
+        meta = make_fem_gpu_metadata(execution_class="device_resident")
+        meta["execution_provenance"]["fem_gpu_minimizer_execution_receipt"] = {
+            "schema_version": "fullmag.fem.gpu.minimizer_receipt.v1",
+            "algorithm": "projected_gradient_bb",
+            "accounting": make_fem_gpu_receipt_dict(
+                execution_class="hybrid_cpu_poisson",
+                executed_host_operator_mask=4,
+                fallback_count=1,
+                hot_loop_compute_h2d_bytes=4096,
+                hot_loop_compute_d2h_bytes=4096,
+                integrator="not_used",
+            ),
+        }
+        fem_rec, _, checks = _validate_stage_gpu_receipts(
+            meta,
+            backend="fem",
+            device="gpu",
+            precision="double",
+            requested_mode="strict",
+        )
+        self.assertEqual(fem_rec["execution_class"], "hybrid_cpu_poisson")
+        self.assertIn(
+            "FEM_GPU_HYBRID_FALLBACK_FORBIDDEN",
+            [c["check_id"] for c in checks if not c["passed"]],
+        )
+
+    def test_incomplete_later_stage_metadata_does_not_suppress_earlier_stage_hybrid_violation(self):
+        prob = SimpleNamespace(
+            runtime=SimpleNamespace(backend_target="fem", device_target="gpu", execution_precision="double", execution_mode="strict"),
+            study=TimeEvolution(dynamics=LLG(integrator="rk4")),
+        )
+        stages = [
+            SimpleNamespace(stage_id="stage_1", problem=prob, default_until_seconds=1e-12),
+            SimpleNamespace(stage_id="stage_2", problem=prob, default_until_seconds=1e-12),
+        ]
+
+        class PartialSim:
+            def __init__(self, _):
+                pass
+
+            def run(self, *, until, output_dir):
+                out = Path(output_dir).resolve()
+                run_id = "run-1" if out.name == "stage_1" else "run-2"
+                storage = {"run_id": run_id, "output_dir": str(out), "data_format": "zarr"}
+                receipt = {"schema": "fullmag.output_storage.resolved.v1", "state": "succeeded", "resolved": storage}
+                if out.name == "stage_1":
+                    meta = make_fem_gpu_metadata(
+                        execution_class="hybrid_cpu_poisson",
+                        executed_host_operator_mask=4,
+                        fallback_count=1,
+                    )
+                    meta["problem_meta"] = {"runtime_metadata": {"resolved_output_storage": storage}}
+                else:
+                    meta = {}
+                write_records(out, meta, receipt)
+                return SimpleNamespace(
+                    status="completed",
+                    output_dir=str(out),
+                    steps=[{"time": until or 1e-12, "mx": 1.0, "my": 0.0, "mz": 0.0}],
+                )
+
+        with patch.dict(os.environ, {}, clear=True):
+            exec_path = execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=PartialSim),
+                captured_stages=stages,
+                workspace_problem=None,
+                script_globals={},
+                out_dir=self.root / "partial_violation_out",
+                spec={"discretization": "fem", "device": "gpu", "precision": "double"},
+            )
+        manifest = json.loads(exec_path.read_text(encoding="utf-8"))
+        self.assertFalse(manifest["provenance_verified"])
+        self.assertIsNone(manifest["resolved_solver_spec"])
+        self.assertEqual(manifest["fidelity_status"], "diverged")
+        self.assertIn(
+            "FEM_GPU_HYBRID_FALLBACK_FORBIDDEN",
+            [c["check_id"] for c in manifest["fidelity_checks"] if not c["passed"]],
+        )
+
+    def test_fullmag_bin_multistage_fem_gpu_extracts_minimizer_and_rk_receipts_into_stages_provenance(self):
+        fake_bin = self.root / "fake-multistage-fullmag-bin"
+        fake_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import hashlib, json, runpy, sys\n"
+            "from pathlib import Path\n"
+            "runner_py = Path(sys.argv[1])\n"
+            "out_dir = Path(sys.argv[sys.argv.index('--output-dir') + 1]).resolve()\n"
+            "ns = runpy.run_path(str(runner_py))\n"
+            "is_relax = out_dir.name.startswith('stage_1')\n"
+            "art_dir = out_dir / 'artifacts'\n"
+            "art_dir.mkdir(parents=True, exist_ok=True)\n"
+            "run_id = 'run-bin-relax-1' if is_relax else 'run-bin-dyn-2'\n"
+            "storage = {'run_id': run_id, 'output_dir': str(out_dir), 'data_format': 'zarr'}\n"
+            "(out_dir / 'output-storage.json').write_text(json.dumps({\n"
+            "    'schema': 'fullmag.output_storage.resolved.v1', 'state': 'succeeded', 'resolved': storage\n"
+            "}))\n"
+            "(out_dir / 'fullmag-run.json').write_text(json.dumps({'run_id': run_id}))\n"
+            "receipt_core = {\n"
+            "    'requested': 'strict_device', 'resolved': 'device_resident', 'executed': 'cuda_fem',\n"
+            "    'execution_class': 'device_resident', 'resolved_host_operator_mask': 0,\n"
+            "    'executed_host_operator_mask': 0, 'fallback_count': 0,\n"
+            "    'hot_loop_compute_h2d_bytes': 0, 'hot_loop_compute_d2h_bytes': 0, 'accounting_valid': True,\n"
+            "}\n"
+            "prov = {\n"
+            "    'execution_engine': 'fem_native_gpu',\n"
+            "    'precision': 'double',\n"
+            "    'device_name': 'NVIDIA RTX 4080',\n"
+            "    'gpu_selection': {'resolved_gpu_uuid': " + repr(GPU_A) + ", 'resolved_gpu_name': 'NVIDIA RTX 4080'},\n"
+            "    'execution_resolution': {\n"
+            "        'resolved_execution': {'backend': 'fem', 'device': 'gpu', 'precision': 'double', 'mode': 'strict'},\n"
+            "        'fallback_occurred': False, 'fallback_reason': None,\n"
+            "    },\n"
+            "}\n"
+            "if is_relax:\n"
+            "    prov['resolved_energy_minimizer'] = 'projected_gradient_bb'\n"
+            "    prov['fem_gpu_minimizer_execution_receipt'] = {\n"
+            "        'schema_version': 'fullmag.fem.gpu.minimizer_receipt.v1',\n"
+            "        'algorithm': 'projected_gradient_bb',\n"
+            "        'accounting': dict(receipt_core, integrator='not_used'),\n"
+            "    }\n"
+            "else:\n"
+            "    prov['resolved_integrator'] = 'rk4'\n"
+            "    prov['fem_gpu_execution_receipt'] = dict(receipt_core, integrator='rk4')\n"
+            "meta = {\n"
+            "    'status': 'completed',\n"
+            "    'demag_runtime': {'model': 'airbox', 'boundary_variant': 'robin'},\n"
+            "    'execution_provenance': prov,\n"
+            "    'problem_meta': {'runtime_metadata': {'resolved_output_storage': storage}},\n"
+            "}\n"
+            "meta_bytes = json.dumps(meta).encode('utf-8')\n"
+            "(art_dir / 'metadata.json').write_bytes(meta_bytes)\n"
+            "(out_dir / '.fullmag-run-artifacts.v1.json').write_text(json.dumps({\n"
+            "    'schema': 'fullmag.run_artifact_attestation.v1', 'status': 'completed', 'exit_code': 0,\n"
+            "    'run_id': run_id, 'session_id': 'sess-bin', 'source_sha256': 'a' * 64,\n"
+            "    'metadata_relative_path': 'artifacts/metadata.json',\n"
+            "    'metadata_sha256': hashlib.sha256(meta_bytes).hexdigest(), 'manifest_sha256': 'b' * 64,\n"
+            "}))\n"
+            "(art_dir / 'scalars.csv').write_text('step,time,mx,my,mz,E_total\\n1,1e-12,1.0,0.0,0.0,-1e-19\\n')\n"
+            "(art_dir / 'm_final.json').write_text(json.dumps({'values': [[1.0, 0.0, 0.0]]}))\n"
+            "print(json.dumps({'status': 'completed', 'workspace_dir': str(out_dir), 'artifact_dir': str(art_dir)}))\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+
+        p1 = FakeNativeProblem(backend="fem", device="gpu", precision="double")
+        p1.study = Relaxation(algorithm="projected_gradient_bb")
+        p2 = FakeNativeProblem(backend="fem", device="gpu", precision="double")
+        p2.study = TimeEvolution(dynamics=LLG(integrator="rk4"))
+        stages = [
+            SimpleNamespace(stage_id="stage_1", problem=p1, default_until_seconds=1e-12),
+            SimpleNamespace(stage_id="stage_2", problem=p2, default_until_seconds=1e-12),
+        ]
+        env = {
+            "FULLMAG_BIN": str(fake_bin),
+            "TESTLAB_ALLOCATED_GPU_UUID": GPU_A,
+            "PYTHONPATH": str(Path(__file__).resolve().parent),
+        }
+        with patch.dict(os.environ, env, clear=False):
+            exec_path = execute_captured_study(
+                fm_module=SimpleNamespace(Problem=FakeNativeProblem, Simulation=None),
+                captured_stages=stages,
+                workspace_problem=None,
+                script_globals={},
+                out_dir=self.root / "bin_multistage_out",
+                spec={
+                    "discretization": "fem",
+                    "device": "gpu",
+                    "precision": "double",
+                    "relaxation": "projected_gradient_bb",
+                    "integrator": "rk4",
+                },
+            )
+        manifest = json.loads(exec_path.read_text(encoding="utf-8"))
+        self.assertTrue(manifest["provenance_verified"])
+        self.assertEqual(len(manifest["stages_provenance"]), 2)
+        self.assertEqual(manifest["stages_provenance"][0]["relaxation"], "projected_gradient_bb")
+        self.assertEqual(
+            manifest["stages_provenance"][0]["fem_gpu_receipt"]["minimizer_algorithm"],
+            "projected_gradient_bb",
+        )
+        self.assertEqual(manifest["stages_provenance"][1]["integrator"], "rk4")
+        self.assertEqual(manifest["fem_gpu_receipt"]["execution_class"], "device_resident")
+        self.assertEqual(manifest["resolved_solver_spec"]["relaxation"], "projected_gradient_bb")
+        self.assertEqual(manifest["resolved_solver_spec"]["integrator"], "rk4")
 
 
 if __name__ == "__main__":

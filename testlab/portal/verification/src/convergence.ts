@@ -1,12 +1,14 @@
 import type {
   DraftCriteriaEvalItem,
   ExecutionStatusKind,
+  FemGpuExecutionReceiptV1,
   FidelityCheckRecord,
   FidelityStatusKind,
   PhysicsVerdictKind,
   ResolvedSolverSpec,
   ScenarioAssertion,
   SolverExecutionSpec,
+  StageProvenanceRecord,
   Verdict,
 } from "@testlab/contracts";
 import { evaluateNumericClose } from "./index.js";
@@ -530,6 +532,7 @@ export interface ThreePartVerdictInput {
   readonly requestedSpec: SolverExecutionSpec | null;
   readonly resolvedSpec: ResolvedSolverSpec | null;
   readonly fidelityChecks: readonly FidelityCheckRecord[];
+  readonly stagesProvenance?: readonly StageProvenanceRecord[] | null;
   readonly explicitFidelityStatus?: FidelityStatusKind | null;
   readonly unsupportedReason?: string | null;
   readonly commitMismatch?: boolean;
@@ -551,6 +554,86 @@ const FIDELITY_STATUS_RANK: Readonly<Record<FidelityStatusKind, number>> = {
   blocked_by_fidelity: 4,
 };
 
+function pushUniqueReason(reasons: string[], code: string): void {
+  if (!reasons.includes(code)) {
+    reasons.push(code);
+  }
+}
+
+function normalizeExecutionModeToken(mode: string | null | undefined): string | null {
+  const cleaned = (mode ?? "").trim().toLowerCase();
+  if (!cleaned) return null;
+  if (cleaned === "strict" || cleaned === "strict_device" || cleaned === "device_resident") {
+    return "strict";
+  }
+  return cleaned;
+}
+
+function isExecutionModeCompatible(
+  requestedMode: string | null | undefined,
+  observedMode: string | null | undefined,
+): boolean {
+  const req = normalizeExecutionModeToken(requestedMode);
+  const obs = normalizeExecutionModeToken(observedMode);
+  if (!req || !obs) return true;
+  if (req === obs) return true;
+  if (
+    req === "hybrid_cpu_poisson" &&
+    (obs === "hybrid_cpu_poisson" || obs === "hybrid" || obs === "strict")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function normalizeFdmPrecisionContract(raw: string | null | undefined): string | null {
+  const cleaned = (raw ?? "").trim().toLowerCase();
+  if (!cleaned) return null;
+  if (cleaned === "full_double.v1" || cleaned === "fullmag.fdm.cuda.precision.full_double.v1") {
+    return "full_double.v1";
+  }
+  if (
+    cleaned === "single_storage_fp64_reduction.v1" ||
+    cleaned === "fullmag.fdm.cuda.precision.single_storage_fp64_reduction.v1"
+  ) {
+    return "single_storage_fp64_reduction.v1";
+  }
+  return cleaned;
+}
+
+function isCompliantFemGpuReceipt(
+  receipt: FemGpuExecutionReceiptV1 | null | undefined,
+  allowHybridCpuPoisson: boolean,
+): boolean {
+  if (!receipt || receipt.accounting_valid !== true) {
+    return false;
+  }
+  if (
+    (receipt.resolved_unknown_operator_mask ?? 0) !== 0 ||
+    (receipt.executed_unknown_operator_mask ?? 0) !== 0
+  ) {
+    return false;
+  }
+  if (allowHybridCpuPoisson) {
+    return (
+      receipt.execution_class === "device_resident" ||
+      receipt.execution_class === "hybrid_cpu_poisson"
+    );
+  }
+  return (
+    receipt.execution_class === "device_resident" &&
+    receipt.resolved_host_operator_mask === 0 &&
+    receipt.executed_host_operator_mask === 0 &&
+    receipt.fallback_count === 0 &&
+    receipt.hot_loop_compute_h2d_bytes === 0 &&
+    receipt.hot_loop_compute_d2h_bytes === 0
+  );
+}
+
+function normalizeStudyKindToken(kind: string | null | undefined): string {
+  return (kind ?? "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
 /**
  * Evaluates the 3 orthogonal verdict dimensions (Execution / Experiment Fidelity / Physics).
  * Enforces zero silent fallback and blocks false-green parity when experiment conditions diverge.
@@ -559,45 +642,53 @@ export function evaluateThreePartVerdict(input: ThreePartVerdictInput): ThreePar
   const reasons: string[] = [];
   let executionStatus: ExecutionStatusKind = input.baseExecutionStatus;
   let missingResolvedSpec = false;
+  let receiptFidelityDiverged = false;
 
   if (input.unsupportedReason && input.unsupportedReason.trim().length > 0) {
     executionStatus = "unsupported_combination";
-    reasons.push("UNSUPPORTED_COMBINATION");
+    pushUniqueReason(reasons, "UNSUPPORTED_COMBINATION");
   }
+
+  const requestedModeRaw = (
+    (input.requestedSpec?.execution_mode as string | null | undefined) ?? ""
+  )
+    .trim()
+    .toLowerCase();
+  const allowHybridCpuPoisson = requestedModeRaw === "hybrid_cpu_poisson";
 
   // Enforce zero silent fallback & complete solver provenance when requestedSpec is specified
   if (input.requestedSpec && executionStatus === "completed") {
     if (!input.resolvedSpec) {
       missingResolvedSpec = true;
-      reasons.push("MISSING_RESOLVED_SOLVER_SPEC");
+      pushUniqueReason(reasons, "MISSING_RESOLVED_SOLVER_SPEC");
     } else {
       if (
         input.requestedSpec.engine &&
         input.resolvedSpec.engine !== input.requestedSpec.engine
       ) {
         executionStatus = "failed";
-        reasons.push("ENGINE_MISMATCH");
+        pushUniqueReason(reasons, "ENGINE_MISMATCH");
       }
       if (
         input.requestedSpec.precision &&
         input.resolvedSpec.precision !== input.requestedSpec.precision
       ) {
         executionStatus = "failed";
-        reasons.push("PRECISION_MISMATCH");
+        pushUniqueReason(reasons, "PRECISION_MISMATCH");
       }
       if (
         input.requestedSpec.device &&
         input.resolvedSpec.device !== input.requestedSpec.device
       ) {
         executionStatus = "failed";
-        reasons.push("DEVICE_MISMATCH");
+        pushUniqueReason(reasons, "DEVICE_MISMATCH");
       }
       if (
         input.requestedSpec.discretization &&
         input.resolvedSpec.discretization !== input.requestedSpec.discretization
       ) {
         executionStatus = "failed";
-        reasons.push("DISCRETIZATION_MISMATCH");
+        pushUniqueReason(reasons, "DISCRETIZATION_MISMATCH");
       }
       if (
         input.requestedSpec.fem_demag &&
@@ -605,12 +696,160 @@ export function evaluateThreePartVerdict(input: ThreePartVerdictInput): ThreePar
         input.resolvedSpec.fem_demag !== input.requestedSpec.fem_demag
       ) {
         executionStatus = "failed";
-        reasons.push("FEM_DEMAG_MISMATCH");
+        pushUniqueReason(reasons, "FEM_DEMAG_MISMATCH");
+      }
+      if (
+        input.requestedSpec.integrator &&
+        input.resolvedSpec.integrator &&
+        input.resolvedSpec.integrator.trim().toLowerCase() !==
+          input.requestedSpec.integrator.trim().toLowerCase()
+      ) {
+        executionStatus = "failed";
+        pushUniqueReason(reasons, "INTEGRATOR_MISMATCH");
+      }
+      if (
+        input.requestedSpec.relaxation &&
+        input.resolvedSpec.relaxation &&
+        input.resolvedSpec.relaxation.trim().toLowerCase() !==
+          input.requestedSpec.relaxation.trim().toLowerCase()
+      ) {
+        executionStatus = "failed";
+        pushUniqueReason(reasons, "RELAXATION_MISMATCH");
+      }
+      if (
+        input.requestedSpec.execution_mode &&
+        input.resolvedSpec.execution_mode &&
+        !isExecutionModeCompatible(
+          input.requestedSpec.execution_mode,
+          input.resolvedSpec.execution_mode,
+        )
+      ) {
+        executionStatus = "failed";
+        pushUniqueReason(reasons, "EXECUTION_MODE_MISMATCH");
+      }
+      if (
+        input.requestedSpec.engine === "fullmag" &&
+        input.resolvedSpec.engine === "fullmag" &&
+        (input.requestedSpec.discretization === "fdm" ||
+          input.requestedSpec.discretization === "fdm_multilayer") &&
+        input.requestedSpec.device === "gpu" &&
+        input.resolvedSpec.fdm_precision_policy
+      ) {
+        const expectedContract =
+          input.requestedSpec.precision === "single"
+            ? "single_storage_fp64_reduction.v1"
+            : "full_double.v1";
+        const observedContract = normalizeFdmPrecisionContract(
+          input.resolvedSpec.fdm_precision_policy,
+        );
+        if (observedContract && observedContract !== expectedContract) {
+          executionStatus = "failed";
+          receiptFidelityDiverged = true;
+          pushUniqueReason(reasons, "FDM_GPU_PRECISION_CONTRACT_MISMATCH");
+        }
       }
     }
   }
 
-  // Evaluate Experiment Fidelity: ALWAYS take the strictest status across explicitFidelityStatus and fidelityChecks
+  // Enforce per-stage provenance & hardware GPU execution receipts across all stages 1..N
+  if (
+    input.stagesProvenance &&
+    input.stagesProvenance.length > 0 &&
+    input.baseExecutionStatus === "completed" &&
+    executionStatus !== "unsupported_combination"
+  ) {
+    const reqSpec = input.requestedSpec;
+    for (const stage of input.stagesProvenance) {
+      if (stage.fallback_occurred) {
+        executionStatus = "failed";
+        pushUniqueReason(reasons, "STAGE_FALLBACK_OCCURRED");
+      }
+
+      if (reqSpec) {
+        if (reqSpec.discretization && stage.discretization !== reqSpec.discretization) {
+          executionStatus = "failed";
+          pushUniqueReason(reasons, "DISCRETIZATION_MISMATCH");
+        }
+        if (reqSpec.device && stage.device !== reqSpec.device) {
+          executionStatus = "failed";
+          pushUniqueReason(reasons, "DEVICE_MISMATCH");
+        }
+        if (reqSpec.precision && stage.precision !== reqSpec.precision) {
+          executionStatus = "failed";
+          pushUniqueReason(reasons, "PRECISION_MISMATCH");
+        }
+        if (
+          reqSpec.fem_demag &&
+          reqSpec.fem_demag !== "auto" &&
+          stage.discretization === "fem" &&
+          stage.fem_demag !== reqSpec.fem_demag
+        ) {
+          executionStatus = "failed";
+          pushUniqueReason(reasons, "FEM_DEMAG_MISMATCH");
+        }
+
+        const kindTok = normalizeStudyKindToken(stage.study_kind);
+        if (reqSpec.integrator && kindTok === "timeevolution") {
+          const obsIntegrator = (stage.integrator ?? "").trim().toLowerCase();
+          if (obsIntegrator !== reqSpec.integrator.trim().toLowerCase()) {
+            executionStatus = "failed";
+            pushUniqueReason(reasons, "INTEGRATOR_MISMATCH");
+          }
+        }
+        if (reqSpec.relaxation && kindTok === "relaxation") {
+          const obsRelaxation = (stage.relaxation ?? "").trim().toLowerCase();
+          if (obsRelaxation !== reqSpec.relaxation.trim().toLowerCase()) {
+            executionStatus = "failed";
+            pushUniqueReason(reasons, "RELAXATION_MISMATCH");
+          }
+        }
+        if (
+          reqSpec.execution_mode &&
+          !isExecutionModeCompatible(reqSpec.execution_mode, stage.execution_mode)
+        ) {
+          executionStatus = "failed";
+          pushUniqueReason(reasons, "EXECUTION_MODE_MISMATCH");
+        }
+      }
+
+      if (stage.discretization === "fem" && stage.device === "gpu") {
+        if (!isCompliantFemGpuReceipt(stage.fem_gpu_receipt, allowHybridCpuPoisson)) {
+          receiptFidelityDiverged = true;
+          pushUniqueReason(reasons, "FEM_GPU_HYBRID_FALLBACK_FORBIDDEN");
+        }
+      }
+
+      if (
+        (stage.discretization === "fdm" || stage.discretization === "fdm_multilayer") &&
+        stage.device === "gpu" &&
+        stage.fdm_gpu_receipt
+      ) {
+        const expectedPrecision = reqSpec?.precision ?? stage.precision;
+        const expectedContract =
+          expectedPrecision === "single"
+            ? "single_storage_fp64_reduction.v1"
+            : "full_double.v1";
+        const observedContract = normalizeFdmPrecisionContract(
+          stage.fdm_gpu_receipt.precision_contract,
+        );
+        if (observedContract !== expectedContract) {
+          executionStatus = "failed";
+          receiptFidelityDiverged = true;
+          pushUniqueReason(reasons, "FDM_GPU_PRECISION_CONTRACT_MISMATCH");
+        }
+        if (
+          stage.fdm_gpu_receipt.accounting_valid === false ||
+          (stage.fdm_gpu_receipt.fallback_count ?? 0) !== 0 ||
+          (stage.fdm_gpu_receipt.hot_loop_full_vector_d2h_bytes ?? 0) !== 0
+        ) {
+          receiptFidelityDiverged = true;
+          pushUniqueReason(reasons, "FDM_GPU_EXECUTION_RECEIPT_INVALID");
+        }
+      }
+    }
+  }
+
+  // Evaluate Experiment Fidelity: ALWAYS take the strictest status across explicitFidelityStatus, fidelityChecks, and GPU receipts
   let checksFidelityStatus: FidelityStatusKind;
   if (input.fidelityChecks.length === 0) {
     checksFidelityStatus = "not_applicable";
@@ -624,17 +863,25 @@ export function evaluateThreePartVerdict(input: ThreePartVerdictInput): ThreePar
 
   let fidelityStatus: FidelityStatusKind = checksFidelityStatus;
   if (
+    receiptFidelityDiverged &&
+    FIDELITY_STATUS_RANK.diverged > FIDELITY_STATUS_RANK[fidelityStatus]
+  ) {
+    fidelityStatus = "diverged";
+  }
+  if (
     input.explicitFidelityStatus &&
-    FIDELITY_STATUS_RANK[input.explicitFidelityStatus] > FIDELITY_STATUS_RANK[checksFidelityStatus]
+    FIDELITY_STATUS_RANK[input.explicitFidelityStatus] > FIDELITY_STATUS_RANK[fidelityStatus]
   ) {
     fidelityStatus = input.explicitFidelityStatus;
   }
 
   if (fidelityStatus === "diverged") {
-    reasons.push("EXPERIMENT_FIDELITY_DIVERGED");
+    pushUniqueReason(reasons, "EXPERIMENT_FIDELITY_DIVERGED");
+  } else if (fidelityStatus === "blocked_by_fidelity") {
+    pushUniqueReason(reasons, "EXPERIMENT_BLOCKED_BY_FIDELITY");
   }
   if (input.commitMismatch) {
-    reasons.push("COMMIT_MISMATCH");
+    pushUniqueReason(reasons, "COMMIT_MISMATCH");
   }
 
   // Evaluate Physics Verdict & Overall Verdict (strict fail-closed invariants)
@@ -691,6 +938,16 @@ export function evaluateThreePartVerdict(input: ThreePartVerdictInput): ThreePar
       fidelityStatus,
       physicsVerdict: "blocked_by_fidelity",
       overallVerdict: "failed",
+      reasons,
+    };
+  }
+
+  if (fidelityStatus === "blocked_by_fidelity") {
+    return {
+      executionStatus,
+      fidelityStatus,
+      physicsVerdict: "blocked_by_fidelity",
+      overallVerdict: "incomplete",
       reasons,
     };
   }
