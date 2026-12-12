@@ -630,20 +630,18 @@ separately after the table.
 | **G10** | Nanson surface-tilt shape rotation FD adjoint ($\hat{\mathbf{z}}$ & oblique), HBAR null, pure tilt, Goldstone mode & Xu chiral SAW | Central FD `< 1e-9`; pure tilt `< 1e-11`; Goldstone `< 1e-7` (spec `< 1e-4`); chiral SAW `> 20 dB`, `< 1%` | `24/24` PASS (26 Zarr archives); FD $\le 5.57\times 10^{-10}$ / $6.56\times 10^{-13}$; Goldstone `4.60e-8` (spec `23,328×`); chiral SAW `31.99–32.02 dB` (`2.57e-5`–`1.58e-3`) |
 | **G11** | Near-incompressible FEM Taylor–Hood `P2/P1` & staggered FDM mixed $u$–$p$ ($\nu \in \{0.499, 0.4999, 0.49999\}$), cantilever & coupled cube | FEM patch `u < 1e-11`, `p < 1e-10`; FDM $\mathcal{O}(h^2) \ge 1.9$; drift `< 2e-3`; cube `< 1e-10`; lossless dyn `< 1e-11` (FEM) | `30/30` PASS (32 Zarr archives); FEM `u: 1.79e-14–1.82e-12`, `p: 5.19e-16–2.68e-12`; FDM $\mathcal{O}(h^{2.002})$; drift `0.0665%`–`0.1015%`; 4-lane cube `2.18e-14` |
 
-### Additional gate suites
+### Piezoelectric and mechanical tests
 
-The following suites extend coverage beyond the G1–G11 results above:
+The [G12 script](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/examples/validation/magnetoelastic_g12_piezo_saw.py)
+and [G13 script](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py)
+define the additional tests below. The measured results in the previous table cover G1–G11.
 
-| Gate | Coverage | Execution lanes |
+| Test | What it checks | Solvers |
 |---|---|---|
 | G12 | Piezoelectric actuators and sensors, floating electrodes, five SAW material presets, IDT response and reciprocity, energy balance, and coupled SAW–FMR | FDM CPU/GPU and FEM CPU/GPU |
-| G13.1 | Taylor–Hood `P2/P1` spectral modes, including pure elastic and coupled cases | FEM CPU/GPU through the v2.2 spectral entrypoint |
-| G13.2 | Schoenberg linear-slip interfaces: static, spectral, dynamic, and thin-layer checks | FDM CPU/GPU and FEM CPU/GPU |
-| G13.3 | Green–Lagrange finite-strain static and dynamic checks | FDM CPU/GPU and FEM CPU/GPU |
-
-The gate definitions are in {doc}`../../../examples/validation/magnetoelastic_g12_piezo_saw.py`
-and {doc}`../../../examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py`.
-
+| G13.1 | Taylor–Hood `P2/P1` spectral modes in pure elastic and coupled systems | FEM CPU/GPU through the v2.2 spectral solver |
+| G13.2 | Schoenberg linear-slip interfaces in static, spectral, dynamic, and thin-layer tests | FDM CPU/GPU and FEM CPU/GPU |
+| G13.3 | Green–Lagrange finite strain in static and dynamic tests | FDM CPU/GPU and FEM CPU/GPU |
 
 (magnetoelastic-num-limitations)=
 ## Limitations
