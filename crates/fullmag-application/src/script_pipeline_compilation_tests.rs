@@ -716,6 +716,7 @@ fn spectral_studies_materialize_from_authored_payload_and_require_an_earlier_2a_
     };
     assert_eq!(stability.orbit_stage_id, "orbit-2a");
     assert_eq!(stability.num_exponents, 12);
+    assert_eq!(stability.hill_harmonics, 8);
     assert!(sampling.outputs.is_empty());
     let fullmag_ir::StudyIR::DispersiveNep { nep, sampling, .. } =
         &compiled.executions[2].stage.ir.study
@@ -814,6 +815,24 @@ fn spectral_explicit_snapshots_must_match_authored_payload_parameters() {
     )
     .expect("matching explicit snapshots should compile");
 
+    for index in 0..3 {
+        let mut mismatch = input.clone();
+        let StudyPipelineNode::Primitive { payload, .. } =
+            &mut mismatch.study_pipeline.as_mut().unwrap().nodes[index]
+        else {
+            unreachable!();
+        };
+        payload.insert("fixed_timestep".into(), json!(3.0e-15));
+        let error = materialize_script_pipeline_with_output_policy_bounded(
+            mismatch,
+            fullmag_ir::configure_project_autosave_policy,
+            8,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("authored dynamics"), "{error}");
+    }
+
     let fullmag_ir::StudyIR::FloquetStability { stability, .. } =
         &mut input.stages[1].ir.study
     else {
@@ -828,6 +847,87 @@ fn spectral_explicit_snapshots_must_match_authored_payload_parameters() {
     .unwrap_err()
     .to_string();
     assert!(error.contains("floquet_stability snapshot") && error.contains("authored parameters"), "{error}");
+}
+
+#[test]
+fn spectral_pipeline_checks_source_band_and_axis_before_creating_a_solver() {
+    fn payload(
+        input: &mut ScriptExecutionConfig,
+        index: usize,
+    ) -> &mut BTreeMap<String, serde_json::Value> {
+        let StudyPipelineNode::Primitive { payload, .. } =
+            &mut input.study_pipeline.as_mut().unwrap().nodes[index]
+        else {
+            unreachable!();
+        };
+        payload
+    }
+
+    let compile = |input| {
+        materialize_script_pipeline_with_output_policy_bounded(
+            input,
+            fullmag_ir::configure_project_autosave_policy,
+            8,
+        )
+    };
+    for (index, key, value, expected) in [
+        (0, "future_option", json!(null), "future_option"),
+        (0, "future_option", json!(""), "future_option"),
+        (0, "output_phase_count", json!(129), "output_phase_count"),
+        (1, "hill_harmonics", json!(7), "cover"),
+        (1, "modulation_q_grid", json!([[1.0, 0.0, 0.0]]), "conservative HBM"),
+    ] {
+        let mut input = spectral_study_pipeline();
+        payload(&mut input, 1).insert("orbit_method".into(), json!("hbm_s2"));
+        payload(&mut input, index).insert(key.into(), value);
+        let error = format!("{:#}", compile(input).unwrap_err());
+        assert!(error.contains(expected), "{error}");
+    }
+    let mut minimal = spectral_study_pipeline();
+    payload(&mut minimal, 0).insert("harmonics".into(), json!(1));
+    payload(&mut minimal, 0).insert("output_phase_count".into(), json!(3));
+    let compiled = compile(minimal.clone()).unwrap();
+    let fullmag_ir::StudyIR::FloquetStability { stability, .. } =
+        &compiled.executions[1].stage.ir.study
+    else {
+        unreachable!();
+    };
+    assert_eq!(stability.hill_harmonics, 1);
+    payload(&mut minimal, 1).insert("hill_harmonics".into(), json!(2));
+    assert!(compile(minimal).unwrap_err().to_string().contains("output_phase_count"));
+
+    let mut tw = spectral_study_pipeline();
+    let mesh: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fullmag-ir/tests/fixtures/waveguide_cross_section_mesh.v1.json"
+    ))
+    .unwrap();
+    let mut reference = vec![[0.0; 3]; mesh["nodes_uv_m"].as_array().unwrap().len()];
+    for node in [5, 6, 9, 10] {
+        reference[node] = [1.0, 0.0, 0.0];
+    }
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let orbit = payload(&mut tw, 0);
+    orbit.remove("action_target_j_s");
+    orbit.insert("method".into(), json!("tw_bloch_s2"));
+    orbit.insert("waveguide".into(), json!({
+        "frame": {
+            "origin_m": [0.0, 0.0, 0.0], "axis_unit": [c, c, 0.0],
+            "e_u": [0.0, 0.0, 1.0], "e_v": [c, -c, 0.0]
+        },
+        "cross_section_mesh": mesh,
+        "k_vector_rad_per_m": [1.0e6, 1.0e6, 0.0],
+        "reference_m_xyz": reference
+    }));
+    let floquet = payload(&mut tw, 1);
+    floquet.insert("orbit_method".into(), json!("tw_bloch_s2"));
+    floquet.insert("modulation_q_grid".into(), json!([[1e6, 1e6, 0], [-1e6, -1e6, 0]]));
+    compile(tw.clone()).expect("signed axial modulation in the rotated frame");
+    let mut zero = tw.clone();
+    payload(&mut zero, 0).get_mut("waveguide").unwrap()["k_vector_rad_per_m"] =
+        json!([0.0, 0.0, 0.0]);
+    assert!(compile(zero).unwrap_err().to_string().contains("nonzero carrier"));
+    payload(&mut tw, 1).insert("modulation_q_grid".into(), json!([[1e6, -1e6, 0]]));
+    assert!(compile(tw).unwrap_err().to_string().contains("axial"));
 }
 
 #[test]

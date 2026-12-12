@@ -112,8 +112,30 @@ impl FloquetStabilityParametersIR {
 
 #[cfg(test)]
 mod tests {
-    use super::FloquetStabilityParametersIR;
+    use super::{DispersiveNepParametersIR, FloquetStabilityParametersIR};
     use crate::NonlinearOrbitMethodIR;
+
+    #[test]
+    fn dispersive_nep_rejects_frequency_windows_that_collapse_in_rad_per_second() {
+        let minimum = 3_000_000_000.000_002_f64;
+        let upper = f64::from_bits(minimum.to_bits() + 1);
+        assert!(minimum < upper);
+        assert_eq!(
+            std::f64::consts::TAU * minimum,
+            std::f64::consts::TAU * upper
+        );
+        let mut nep: DispersiveNepParametersIR = serde_json::from_value(serde_json::json!({
+            "frequency_min_hz": 1.0e9,
+            "frequency_max_hz": 2.0e9,
+        }))
+        .unwrap();
+        assert!(nep.validate().is_ok());
+        nep.frequency_min_hz = minimum;
+        nep.frequency_max_hz = upper;
+        assert!(nep.validate().is_err());
+        nep.frequency_max_hz = f64::MAX;
+        assert!(nep.validate().is_err());
+    }
 
     #[test]
     fn floquet_q0_keeps_legacy_ir_and_nonzero_q_requires_a_pinned_orbit_method() {
@@ -214,10 +236,9 @@ fn default_magnetic_participation() -> f64 {
 impl DispersiveNepParametersIR {
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
-        if !(self.frequency_min_hz > 0.0
-            && self.frequency_min_hz < self.frequency_max_hz
-            && (std::f64::consts::TAU * self.frequency_max_hz).is_finite())
-        {
+        let omega_min = std::f64::consts::TAU * self.frequency_min_hz;
+        let omega_max = std::f64::consts::TAU * self.frequency_max_hz;
+        if !(0.0 < omega_min && omega_min < omega_max && omega_max.is_finite()) {
             errors.push(
                 "dispersive_nep requires a representable frequency window 0 < min < max".into(),
             );

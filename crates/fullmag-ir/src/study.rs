@@ -1960,6 +1960,20 @@ pub struct NonlinearOrbitParametersIR {
 }
 
 impl NonlinearOrbitParametersIR {
+    /// Projection and independent validation sizes, including the native defaults.
+    /// Keep widened arithmetic until validation has checked the v1 certificate range.
+    pub fn resolved_phase_counts(&self) -> (u64, u64) {
+        let projection = self
+            .phase_samples
+            .map(u64::from)
+            .unwrap_or((8 * u64::from(self.harmonics) + 1).max(64));
+        let validation = self
+            .validation_samples
+            .map(u64::from)
+            .unwrap_or(2 * projection + 1);
+        (projection, validation)
+    }
+
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
         let positive_finite = |x: f64| x.is_finite() && x > 0.0;
@@ -2025,12 +2039,15 @@ impl NonlinearOrbitParametersIR {
         if u64::from(self.output_phase_count) < 2 * k + 1 {
             errors.push("nonlinear_dispersion.output_phase_count must be at least 2K+1".into());
         }
-        let phase_count = self.phase_samples.map(u64::from).unwrap_or((8 * k + 1).max(64));
+        let (phase_count, validation_count) = self.resolved_phase_counts();
         if phase_count < 4 * k + 1 {
             errors.push("nonlinear_dispersion.phase_samples must be at least 4K+1".into());
         }
-        if self.validation_samples.is_some_and(|n| u64::from(n) < 2 * phase_count + 1) {
+        if validation_count < 2 * phase_count + 1 {
             errors.push("nonlinear_dispersion.validation_samples must be at least 2M+1 for M projection phases".into());
+        }
+        if validation_count > u64::from(u32::MAX) {
+            errors.push("nonlinear_dispersion.validation_samples exceeds the native u32 range".into());
         }
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
