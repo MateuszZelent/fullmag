@@ -43,6 +43,8 @@ import {
 } from "../model/studyStudioModel";
 import {
   evidenceTierLabel,
+  formatCompactRevisionLabel,
+  qualificationLabel,
   targetRevisionIssue,
   laneLabel,
   productAreaLabel,
@@ -131,36 +133,6 @@ export interface ScenarioCardProps {
 }
 
 const NOOP_SELECT_CAMPAIGN = (_campaignId: string | null): void => {};
-
-function qualificationLabel(status: ScenarioVersionRecord["qualification_status"]): string {
-  switch (status) {
-    case "qualified":
-      return "Zakwalifikowana";
-    case "pending_verification":
-      return "Do weryfikacji";
-    case "rejected":
-      return "Odrzucona";
-    default:
-      return "Szkic";
-  }
-}
-
-function formatCompactRevisionLabel(
-  rev: TargetRevisionSelection,
-  remoteStatus: RemoteStatusResponse | null,
-): string {
-  if (rev.kind === "latest_remote_master") {
-    const sha = remoteStatus?.master?.commit_sha?.slice(0, 7);
-    return sha ? `origin/master@${sha}` : "origin/master";
-  }
-  if (rev.kind === "branch") {
-    return rev.refName || "master";
-  }
-  if (rev.kind === "commit_sha") {
-    return rev.commitSha ? `SHA ${rev.commitSha.slice(0, 8)}` : "SHA (brak)";
-  }
-  return [rev.nodeId, rev.checkoutId].filter(Boolean).join(" · ") || "Kopia robocza";
-}
 
 function summarizeAssertion(a: ScenarioAssertion): string {
   switch (a.kind) {
@@ -365,7 +337,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
             onClick={() => setDisclosure(old => old === "target" ? null : "target")}
             data-testid="study-header-revision-chip">
             <GitCommitHorizontal size={16} aria-hidden="true" />
-            <span>Cel · {targetIssue ? "Sprawdź ustawienia" : formatCompactRevisionLabel(props.targetRevision, props.remoteStatus)}
+            <span>Cel · {targetIssue ? "Sprawdź ustawienia" : formatCompactRevisionLabel(props.targetRevision, props.remoteStatus?.master?.commit_sha)}
               {props.targetRevision.forceRerun ? " · bez pamięci podręcznej" : ""}</span>
             <ChevronDown size={14} aria-hidden="true" />
           </button>

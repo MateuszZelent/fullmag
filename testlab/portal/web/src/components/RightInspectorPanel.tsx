@@ -18,7 +18,7 @@ import {
   Server,
   SlidersHorizontal,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import type {
   CampaignDagNodeRecord,
@@ -30,16 +30,24 @@ import type {
   ScenarioVersionRecord,
   WorkerRegistrationRecord,
 } from "@testlab/contracts";
-import type { RemoteStatusResponse } from "../api/client";
-import type { StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
+import { testlabApi, type RemoteStatusResponse } from "../api/client";
+import { definitionAssertionCounts, type StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
+import { queueStatus } from "../model/runQueue";
 import {
   formatObservableUnitSuffix,
-  formatPolishCount,
   formatWorkerDisplayName,
   studyFocusTitle,
   type StudyNodeFocus,
 } from "../model/studyStudioModel";
-import type { TargetRevisionSelection } from "../model/v2Helpers";
+import {
+  evidenceTierLabel,
+  formatCompactRevisionLabel,
+  laneLabel,
+  productAreaLabel,
+  qualificationLabel,
+  testLevelLabel,
+  type TargetRevisionSelection,
+} from "../model/v2Helpers";
 import {
   executionStatusLabel,
   fidelityStatusLabel,
@@ -57,7 +65,6 @@ export interface RightInspectorPanelProps {
   readonly scenario: ScenarioDetailRecord | null;
   readonly selectedVersionId: string | null;
   readonly selectedRun: LabRunRecord | null;
-  readonly runVersion?: ScenarioVersionRecord | null;
   readonly environments: readonly EnvironmentRecord[];
   readonly onSelectVersion: (versionId: string) => void;
   readonly onSelectTab?: (tab: RightSectionId) => void;
@@ -82,37 +89,39 @@ export interface RightInspectorPanelProps {
   readonly onOpenYamlTab?: () => void;
 }
 
-function summarizeRevisionShort(
-  rev: TargetRevisionSelection | undefined,
-  remoteStatus: RemoteStatusResponse | null | undefined,
-): string {
-  if (!rev) return "origin/master";
-  if (rev.kind === "latest_remote_master") {
-    const sha = remoteStatus?.master?.commit_sha?.slice(0, 8);
-    return sha ? `origin/master · ${sha}` : "Najnowszy origin/master";
-  }
-  if (rev.kind === "branch") {
-    return `Gałąź: ${rev.refName || "master"}`;
-  }
-  if (rev.kind === "commit_sha") {
-    return rev.commitSha ? `SHA: ${rev.commitSha.slice(0, 10)}` : "Dokładny SHA (brak)";
-  }
-  return rev.checkoutId ? `Worktree: ${rev.checkoutId}` : "Worktree (stacja)";
+// Fetch the pinned manifest only when its inspector is actually visible.
+function useRunVersion(versionId?: string) {
+  const [version, setVersion] = useState<ScenarioVersionRecord | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (!versionId) return;
+    let active = true;
+    setFailed(false);
+    void testlabApi.getVersion(versionId).then(value => {
+      if (!active) return;
+      if (value.version_id === versionId) setVersion(value);
+      else setFailed(true);
+    }).catch(() => {
+      if (active) setFailed(true);
+    });
+    return () => { active = false; };
+  }, [versionId, attempt]);
+  return { version: version?.version_id === versionId ? version : null, failed, retry: () => setAttempt(n => n + 1) };
 }
 
 export function RightInspectorPanel(props: RightInspectorPanelProps) {
-  const [copiedId, setCopiedId] = useState(false);
-
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  useEffect(() => {
+    if (copyState === "idle") return;
+    const timer = window.setTimeout(() => setCopyState("idle"), copyState === "failed" ? 6000 : 1800);
+    return () => window.clearTimeout(timer);
+  }, [copyState]);
   const focusRun = props.selectedRun;
-  const version: ScenarioVersionRecord | null = focusRun
-    ? (props.runVersion && props.runVersion.version_id === focusRun.version_id
-        ? props.runVersion
-        : (props.scenario?.versions.find((v) => v.version_id === focusRun.version_id) ?? null))
-    : props.scenario
-      ? (props.scenario.versions.find((v) => v.version_id === props.selectedVersionId) ??
-        props.scenario.latest_version)
-      : null;
-
+  const pinned = useRunVersion(focusRun?.version_id);
+  const version = focusRun ? pinned.version : props.scenario?.versions.find(
+    v => v.version_id === props.selectedVersionId,
+  ) ?? props.scenario?.latest_version ?? null;
   const domain =
     (props.selectedRun?.mode ?? props.scenario?.mode) === "solver_headless"
       ? "physics"
@@ -121,10 +130,9 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
   const copyId = async (value: string) => {
     try {
       await navigator.clipboard.writeText(value);
-      setCopiedId(true);
-      setTimeout(() => setCopiedId(false), 1500);
+      setCopyState("copied");
     } catch {
-      // Ignore clipboard failures.
+      setCopyState("failed");
     }
   };
 
@@ -175,15 +183,14 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
   const entityStatus = dagNode
     ? executionStatusLabel(dagNode.execution_status).label
     : focusRun
-      ? focusRun.status
-      : (props.scenario!.status === "draft" ? "Szkic" : props.scenario!.status);
-
-  const assertions = version?.manifest.assertions ?? [];
-  const parityCount = assertions.filter((a) => a.kind === "parity.close").length;
-  const numericCount = assertions.filter((a) => a.kind === "numeric.close").length;
-  const oracleParityCount = assertions.filter(
-    (a) => a.kind === "parity.close" && a.baseline.source === "oracle_mumax3",
-  ).length;
+      ? queueStatus(focusRun).label
+      : version && props.scenario?.active_version_id === version.version_id
+        ? "Aktywna"
+        : version ? qualificationLabel(version.qualification_status) : "Brak wersji";
+  const revision = formatCompactRevisionLabel(props.targetRevision, props.remoteStatus?.master?.commit_sha);
+  const criteria = version ? definitionAssertionCounts(
+    version.version_id, version.manifest.assertions, props.liveDraft,
+  ) : null;
   const enabledVariants = (version?.default_variants ?? []).filter((v) => v.enabled);
   const draftMatches = Boolean(version && props.liveDraft?.versionId === version.version_id);
   const onlineWorkers = (props.workers ?? []).filter((w) => w.status === "online" || w.status === "busy");
@@ -203,7 +210,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
           <nav className="fm-inspector__breadcrumbs" aria-label="Ścieżka inspektora">
             <ol className="fm-inspector__breadcrumb-list">
               <li className="fm-inspector__breadcrumb-item">
-                {props.studioMode ? "Badanie" : "FullMagValid"}
+                {focusRun ? "Próba" : isPhysical ? "Badanie" : "Test"}
               </li>
               <li className="fm-inspector__breadcrumb-separator" aria-hidden="true">
                 <ChevronRight size={12} />
@@ -222,10 +229,15 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
             aria-label="Kopiuj identyfikator"
             onClick={() => copyId(entityId)}
           >
-            {copiedId ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+            {copyState === "copied" ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
           </button>
         </div>
 
+        {copyState !== "idle" && (
+          <span role="status" className="tl-inspector-copy">
+            {copyState === "copied" ? "Skopiowano identyfikator" : "Brak dostępu do schowka. Zaznacz i skopiuj identyfikator powyżej."}
+          </span>
+        )}
         <div className="tl-inspector-identity">
           <span className="tl-inspector-icon" aria-hidden="true">
             {dagNode ? (
@@ -248,12 +260,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
             <div className="tl-inspector-identity__title" title={entityTitle}>
               {entityTitle}
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2, flexWrap: "wrap" }}>
-              <span className="tl-mono" style={{ fontSize: 11, color: "var(--fm-text-muted)" }}>
-                {props.scenario?.scenario_id ?? entityId}
-              </span>
-              <span className="tl-pill">{entityStatus}</span>
-            </div>
+            <span className="tl-pill">{entityStatus}</span>
           </div>
         </div>
 
@@ -262,47 +269,38 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
           <div className="tl-fact-tile">
             <span className="tl-fact-tile__label">Wersja</span>
             <span className="tl-fact-tile__value tl-mono">
-              {focusRun
-                ? focusRun.version_id.split("@")[1] ?? "v1"
-                : `v${version?.version_number ?? 1}`}
+              {version ? `v${version.version_number}` : focusRun?.version_id.split("@")[1] ?? "—"}
             </span>
           </div>
           <div className="tl-fact-tile">
-            <span className="tl-fact-tile__label">
-              {isPhysical ? "Kryteria" : "Tryb"}
+            <span className="tl-fact-tile__label">{isPhysical ? "Kryteria" : "Tryb"}</span>
+            <span className="tl-fact-tile__value">
+              {isPhysical ? criteria?.total ?? "—" : domain === "physics" ? "Solver" : "Interfejs"}
             </span>
+          </div>
+          <div className="tl-fact-tile">
+            <span className="tl-fact-tile__label">{isPhysical ? "Zapisane warianty" : focusRun ? "Żądany profil" : "Profil"}</span>
             <span className="tl-fact-tile__value tl-mono">
-              {isPhysical
-                ? `${assertions.length} (${parityCount} par.)`
-                : (focusRun?.mode ?? props.scenario?.mode)}
+              {isPhysical ? enabledVariants.length : (focusRun?.requested_profile ?? version?.profile ?? "—")}
             </span>
           </div>
           <div className="tl-fact-tile">
-            <span className="tl-fact-tile__label">
-              {isPhysical ? "Warianty" : "Profil"}
-            </span>
+            <span className="tl-fact-tile__label">{focusRun ? "Środowisko" : "Cel rewizji"}</span>
             <span className="tl-fact-tile__value tl-mono">
-              {isPhysical
-                ? `${enabledVariants.length} aktyw.`
-                : (focusRun?.requested_profile ?? version?.profile ?? "—")}
-            </span>
-          </div>
-          <div className="tl-fact-tile">
-            <span className="tl-fact-tile__label">
-              {focusRun ? "Środowisko" : "Rewizja"}
-            </span>
-            <span
-              className="tl-fact-tile__value tl-mono"
-              title={summarizeRevisionShort(props.targetRevision, props.remoteStatus)}
-            >
-              {focusRun
-                ? focusRun.environment_id
-                : summarizeRevisionShort(props.targetRevision, props.remoteStatus)}
+              {focusRun ? focusEnv?.name ?? focusRun.environment_id : revision}
             </span>
           </div>
         </div>
       </div>
 
+      {focusRun && !version && (props.activeTab === "contract" || props.activeTab === "details") && (
+        pinned.failed ? (
+          <div role="alert" className="tl-inspector-notice">
+            Nie udało się pobrać wersji {focusRun.version_id}.
+            <button type="button" className="fm-button fm-button--secondary" onClick={pinned.retry}>Spróbuj ponownie</button>
+          </div>
+        ) : <div role="status" className="tl-inspector-notice">Pobieranie wersji…</div>
+      )}
       {/* Scrollable Inspector Body */}
       <div className="tl-inspector-body">
         {props.activeTab === "revision" && props.targetRevision && props.onChangeTargetRevision ? (
@@ -339,7 +337,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
               <summary>
                 <span>
                   <Server size={12} style={{ verticalAlign: "-1px", marginRight: 5 }} aria-hidden="true" />
-                  Dostępne workery i GPU
+                  Wykonawcy i GPU
                 </span>
                 <span className={`tl-pill ${onlineWorkers.length > 0 ? "tl-pill--ok" : "tl-pill--warn"}`}>
                   {onlineWorkers.length} online
@@ -348,16 +346,16 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
               <dl className="tl-inspector-section__content" style={{ margin: 0 }}>
                 <div className="tl-kv-row">
                   <dt>MuMax3 Oracle</dt>
-                  <dd>{mumaxOnline ? "dostępny (capability: mumax3)" : "brak online"}</dd>
+                  <dd>{mumaxOnline ? "Dostępny" : "Niedostępny"}</dd>
                 </div>
                 <div className="tl-kv-row">
                   <dt>Widoczne GPU</dt>
-                  <dd>{totalVisibleGpus > 0 ? `${totalVisibleGpus} CUDA` : "sprawdź węzły"}</dd>
+                  <dd>{totalVisibleGpus > 0 ? totalVisibleGpus : "Brak danych"}</dd>
                 </div>
                 {onlineWorkers.map((w) => (
                   <div key={w.worker_id} className="tl-kv-row">
                     <dt title={w.worker_id}>{formatWorkerDisplayName(w.worker_id)}</dt>
-                    <dd>{w.status}</dd>
+                    <dd>{w.status === "busy" ? "Zajęty" : "Online"}</dd>
                   </div>
                 ))}
               </dl>
@@ -462,7 +460,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
               <>
                 <details className="tl-inspector-section" open data-testid="right-inspector-context-card">
                   <summary>
-                    <span>Kontekst: {studyFocusTitle(props.studyFocus ?? { kind: "source_mx3" }, version.entrypoint)}</span>
+                    <span>Definicja badania</span>
                     {draftMatches &&
                     (props.liveDraft?.assertionsDirty ||
                       Object.values(props.liveDraft?.dirtyFiles ?? {}).some(Boolean)) ? (
@@ -479,25 +477,18 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                         <dt>Plik bazowy</dt>
                         <dd>{version.entrypoint}</dd>
                       </div>
-                      <div className="tl-kv-row">
-                        <dt>Kryteria</dt>
-                        <dd>
-                          {numericCount} stałych · {parityCount} parytetu
-                          {oracleParityCount > 0 ? ` (${oracleParityCount} Oracle)` : ""}
-                        </dd>
-                      </div>
-                      <div className="tl-kv-row">
-                        <dt>Warianty</dt>
-                        <dd>
-                          {enabledVariants.length > 0
-                            ? formatPolishCount(enabledVariants.length, ["aktywny", "aktywne", "aktywnych"])
-                            : "domyślne FDM"}
-                        </dd>
-                      </div>
-                      <div className="tl-kv-row">
-                        <dt>Cel rewizji</dt>
-                        <dd>{summarizeRevisionShort(props.targetRevision, props.remoteStatus)}</dd>
-                      </div>
+                      {criteria && criteria.completion > 0 && (
+                        <div className="tl-kv-row"><dt>Ukończenie obliczeń</dt><dd>{criteria.completion}</dd></div>
+                      )}
+                      {criteria && criteria.numeric > 0 && (
+                        <div className="tl-kv-row"><dt>Kryteria liczbowe</dt><dd>{criteria.numeric}</dd></div>
+                      )}
+                      {criteria && criteria.parity > 0 && (
+                        <div className="tl-kv-row">
+                          <dt>Parytet</dt>
+                          <dd>{criteria.parity}{criteria.oracle > 0 && ` (MuMax3 · ${criteria.oracle})`}</dd>
+                        </div>
+                      )}
                     </dl>
 
                     <div className="tl-inspector-quick-actions">
@@ -511,7 +502,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                         >
                           <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                             <GitCommitHorizontal size={13} aria-hidden="true" />
-                            <span>Zmień cel rewizji (master / PR / SHA)</span>
+                            <span>Zmień cel uruchomienia</span>
                           </span>
                           <ChevronRight size={13} aria-hidden="true" />
                         </button>
@@ -552,15 +543,15 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
               <details className="tl-inspector-section" open>
                 <summary>
                   <span>Wykonanie i środowisko</span>
-                  <span className="tl-pill tl-pill--mono">{focusRun.status}</span>
+                  <span className="tl-pill">{queueStatus(focusRun).label}</span>
                 </summary>
                 <dl className="tl-inspector-section__content" style={{ margin: 0 }}>
                   <div className="tl-kv-row">
-                    <dt>lab_run_id</dt>
+                    <dt>Uruchomienie</dt>
                     <dd>{focusRun.lab_run_id}</dd>
                   </div>
                   <div className="tl-kv-row">
-                    <dt>attempt_id</dt>
+                    <dt>Próba</dt>
                     <dd>{focusAttempt?.attempt_id ?? "—"}</dd>
                   </div>
                   <div className="tl-kv-row">
@@ -579,32 +570,30 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                     </dd>
                   </div>
                   <div className="tl-kv-row">
+                    <dt>Docelowy SHA</dt>
+                    <dd>{focusRun.target_commit?.slice(0, 12) ?? "—"}</dd>
+                  </div>
+                  <div className="tl-kv-row">
                     <dt>Wykonany SHA</dt>
                     <dd>
-                      {focusRun.executed_commit_sha
-                        ? focusRun.executed_commit_sha.slice(0, 12)
-                        : focusRun.target_commit
-                          ? focusRun.target_commit.slice(0, 12)
-                          : "oczekuje"}
-                      {focusRun.commit_mismatch ? " (MISMATCH!)" : ""}
+                      {focusRun.executed_commit_sha?.slice(0, 12) ?? "Brak potwierdzenia"}
+                      {focusRun.commit_mismatch && <span className="tl-pill tl-pill--danger">Niezgodność</span>}
                     </dd>
                   </div>
                   <div className="tl-kv-row">
-                    <dt>Tor CPU/GPU</dt>
-                    <dd>
-                      {focusRun.environment_id === "env-mumax3-oracle" ||
-                      focusRun.requested_profile?.includes("mumax3")
-                        ? "MuMax3 Oracle (CUDA FP32)"
-                        : (focusRun.resolved_lane ?? focusRun.requested_lane ?? "—")}
-                    </dd>
+                    <dt>Żądany tor</dt><dd>{laneLabel(focusRun.requested_lane)}</dd>
+                  </div>
+                  <div className="tl-kv-row">
+                    <dt>Wybrany tor</dt>
+                    <dd>{focusRun.resolved_lane ? laneLabel(focusRun.resolved_lane) : "Brak potwierdzenia"}</dd>
                   </div>
                   <div className="tl-kv-row">
                     <dt>Proweniencja</dt>
                     <dd>{focusRun.provenance_completeness ?? "legacy"}</dd>
                   </div>
                   <div className="tl-kv-row">
-                    <dt>Wersja badanego SW</dt>
-                    <dd>{focusAttempt?.target_software_version ?? "oczekuje na wykonawcę"}</dd>
+                    <dt>Wersja programu</dt>
+                    <dd>{focusAttempt?.target_software_version ?? "—"}</dd>
                   </div>
                 </dl>
               </details>
@@ -619,32 +608,32 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                 </summary>
                 <dl className="tl-inspector-section__content" style={{ margin: 0 }}>
                   <div className="tl-kv-row">
-                    <dt>target</dt>
+                    <dt>Cel</dt>
                     <dd>{version.target}</dd>
                   </div>
                   <div className="tl-kv-row">
-                    <dt>profile</dt>
+                    <dt>Profil</dt>
                     <dd>{version.profile}</dd>
                   </div>
                   <div className="tl-kv-row">
-                    <dt>entrypoint</dt>
+                    <dt>Plik startowy</dt>
                     <dd>{version.entrypoint}</dd>
                   </div>
                   <div className="tl-kv-row">
                     <dt>Poziom / Obszar</dt>
                     <dd>
-                      {version.test_level} · {version.product_area}
+                      {testLevelLabel(version.test_level)} · {productAreaLabel(version.product_area)}
                     </dd>
                   </div>
                   <div className="tl-kv-row">
                     <dt>Poziom dowodu</dt>
-                    <dd>{version.evidence_tier}</dd>
+                    <dd>{evidenceTierLabel(version.evidence_tier)}</dd>
                   </div>
                   <div className="tl-kv-row">
                     <dt>Adapter / Tor</dt>
                     <dd>
                       {version.execution_adapter}
-                      {version.requested_lane ? ` · ${version.requested_lane}` : ""}
+                      {version.requested_lane ? ` · ${laneLabel(version.requested_lane)}` : ""}
                     </dd>
                   </div>
                   <div className="tl-kv-row">
@@ -676,7 +665,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                 >
                   <div className="tl-nav-card__top">
                     <span className="tl-nav-card__title tl-mono">{v.version_id}</span>
-                    <span className="tl-pill">{v.qualification_status}</span>
+                    <span className="tl-pill">{qualificationLabel(v.qualification_status)}</span>
                   </div>
                   <span className="tl-nav-card__id">sha256: {v.package_sha256.slice(0, 20)}…</span>
                   <span className="tl-nav-card__id">
@@ -686,14 +675,14 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
               ))}
             </div>
           </details>
-        ) : props.activeTab === "contract" && version ? (
+        ) : props.activeTab === "contract" && !version ? null : props.activeTab === "contract" && version ? (
           <details className="tl-inspector-section" open>
             <summary>
-              <span>Kontrakt repozytorium testlab/v1</span>
+              <span>Kontrakt scenariusza</span>
             </summary>
             <dl className="tl-inspector-section__content" style={{ margin: 0 }}>
               <div className="tl-kv-row">
-                <dt>schema_version</dt>
+                <dt>Schemat</dt>
                 <dd>{version.schema_version}</dd>
               </div>
               <div className="tl-kv-row">
@@ -705,11 +694,11 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                 <dd>{version.layout.entrypoint_path}</dd>
               </div>
               <div className="tl-kv-row">
-                <dt>Fixtures</dt>
+                <dt>Dane testowe</dt>
                 <dd>{version.layout.fixtures_dir}</dd>
               </div>
               <div className="tl-kv-row">
-                <dt>Usługa runnera</dt>
+                <dt>Usługa wykonawcy</dt>
                 <dd>{version.layout.runner_service}</dd>
               </div>
               <div className="tl-kv-row">

@@ -14,7 +14,6 @@ import type {
   ScenarioDetailRecord,
   ScenarioMode,
   ScenarioRecord,
-  ScenarioVersionRecord,
   ScheduleRecord,
   SuiteRunRecord,
   TestPipelineRecord,
@@ -257,7 +256,6 @@ export function App() {
   const { refresh: refreshStudyRuns, onRunUpdated: patchStudyRun } = studyRuns;
   const [retryId, setRetryId] = useState<string | null>(null);
   const [cancelRequest, setCancelRequest] = useState<string | null>(null);
-  const [selectedRunVersion, setSelectedRunVersion] = useState<ScenarioVersionRecord | null>(null);
 
   // Draft form state
   const [draftSession, setDraftSession] = useState(0);
@@ -395,7 +393,6 @@ export function App() {
     setSelectedVersionId(version.version_id);
     setSelectedCampaignId(physical ? route.campaign ?? null : null);
     setSelectedRunId(null);
-    setSelectedRunVersion(null);
     setSelectedDagNode(null);
     setRightSection("details");
     setScenarioCardSubTab(location.tab);
@@ -929,7 +926,6 @@ export function App() {
     setSelectedScenario(null);
     setSelectedVersionId(null);
     setSelectedRunId(null);
-    setSelectedRunVersion(null);
     setDraftState(createNeutralDraftState("solver_headless"));
     setDraftDirty(false);
     setEditingScenarioId(null);
@@ -1327,34 +1323,6 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [centerTab, handleSelectLeftSection, isAuthReady, toggleNavigation]);
 
-  const runVersionId = selectedRun?.version_id;
-  // Load exact version for selectedRun.version_id so inspector never displays another scenario's manifest.
-  useEffect(() => {
-    if (!runVersionId) {
-      setSelectedRunVersion(null);
-      return;
-    }
-    const localMatch = selectedScenario?.versions.find(
-      (v) => v.version_id === runVersionId,
-    );
-    if (localMatch) {
-      setSelectedRunVersion(localMatch);
-      return;
-    }
-    let active = true;
-    setSelectedRunVersion(null);
-    void testlabApi
-      .getVersion(runVersionId)
-      .then((ver) => {
-        if (active) setSelectedRunVersion(ver);
-      })
-      .catch(() => {
-        if (active) setSelectedRunVersion(null);
-      });
-    return () => {
-      active = false;
-    };
-  }, [runVersionId, selectedScenario?.versions]);
   const paletteActions: readonly CommandPaletteAction[] = useMemo(
     () => [
       {
@@ -1540,7 +1508,7 @@ export function App() {
           scenario={isStudyStudioMode ? selectedScenario : null}
           selectedVersionId={selectedVersionId}
           selectedRun={isStudyStudioMode ? null : selectedRun}
-          runVersion={selectedRunVersion}
+          key={isStudyStudioMode ? selectedVersionId : selectedRun?.lab_run_id}
           environments={environments}
           onSelectVersion={handleSelectVersion}
           onSelectTab={openInspector}

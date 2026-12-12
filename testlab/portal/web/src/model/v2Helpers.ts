@@ -2,6 +2,7 @@ import type {
   EvidenceTier,
   ExecutionLane,
   ProductArea,
+  QualificationStatus,
   RegressionMatrixRow,
   ProvisionerCheckoutInfo,
   ScenarioFreshnessRecord,
@@ -50,6 +51,36 @@ export interface TargetRevisionApiFields {
   readonly target_dirty: boolean;
   readonly requested_lane: ExecutionLane | null;
   readonly force_rerun: boolean;
+}
+
+export function qualificationLabel(status: QualificationStatus): string {
+  switch (status) {
+    case "qualified":
+      return "Zakwalifikowana";
+    case "pending_verification":
+      return "Do weryfikacji";
+    case "rejected":
+      return "Odrzucona";
+    default:
+      return "Szkic";
+  }
+}
+
+export function formatCompactRevisionLabel(
+  rev: TargetRevisionSelection | undefined,
+  masterSha?: string | null,
+): string {
+  if (!rev || rev.kind === "latest_remote_master") {
+    const sha = masterSha?.slice(0, 8);
+    return sha ? `origin/master@${sha}` : "origin/master";
+  }
+  if (rev.kind === "branch") {
+    return rev.refName.trim() || "Brak gałęzi";
+  }
+  if (rev.kind === "commit_sha") {
+    return rev.commitSha ? `SHA ${rev.commitSha.trim().slice(0, 8)}` : "SHA (brak)";
+  }
+  return [rev.nodeId, rev.checkoutId].filter(Boolean).join(" · ") || "Kopia robocza";
 }
 
 export function targetRevisionIssue(selection: TargetRevisionSelection, checkouts: readonly ProvisionerCheckoutInfo[]) {

@@ -12,6 +12,7 @@ import {
   applyOracleCalibrationSelection,
   buildAssertionsFromEditable,
   defaultSelectedCalibrationFields,
+  definitionAssertionCounts,
   definitionAssertionsForVersion,
   retainedDefinitionRows,
   switchEditableRowKind,
@@ -32,6 +33,19 @@ test("the variants version receives the exact definition draft, including delibe
   assert.deepEqual(definitionAssertionsForVersion("b@1", [solver], draft), [solver]);
   assert.deepEqual(definitionAssertionsForVersion("a@1", criteria, { ...draft, assertionRows: [] }), []);
   assert.deepEqual(definitionAssertionsForVersion("a@1", criteria, null), criteria);
+});
+
+test("inspector counts include completion and preview only the matching draft, even mid-edit", () => {
+  const criteria = [solver, raw];
+  const rows = appendOraclePresetRows(toEditableRows(criteria), "m_average", "s1", "Relax()");
+  const draft = { versionId: "a@1", assertionRows: rows.map(row => ({ ...row, atol: "" })), assertionsDirty: true };
+  const saved = { total: 2, completion: 1, numeric: 1, parity: 0, oracle: 0 };
+  assert.deepEqual(definitionAssertionCounts("a@1", criteria, draft),
+    { total: 5, completion: 1, numeric: 1, parity: 3, oracle: 3 });
+  assert.deepEqual(definitionAssertionCounts("b@1", criteria, draft), saved);
+  assert.deepEqual(definitionAssertionCounts("a@1", criteria, { ...draft, assertionsDirty: false }), saved);
+  assert.deepEqual(definitionAssertionCounts("a@1", criteria, { ...draft, assertionRows: [] }),
+    { total: 0, completion: 0, numeric: 0, parity: 0, oracle: 0 });
 });
 
 test("incomplete edits survive tab switching and block both new version paths", () => {

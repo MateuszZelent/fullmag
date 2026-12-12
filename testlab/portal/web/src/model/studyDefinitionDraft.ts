@@ -650,14 +650,32 @@ export function buildAssertionsFromEditable(rows: readonly EditableAssertionRow[
   });
 }
 
+export function definitionAssertionCounts(
+  versionId: string,
+  saved: readonly ScenarioAssertion[],
+  draft?: Pick<StudyLiveScriptDraft, "versionId" | "assertionsDirty" | "assertionRows"> | null,
+) {
+  // A draft may have a partially typed tolerance. Summaries must not parse it.
+  const rows = draft?.versionId === versionId && draft.assertionsDirty ? draft.assertionRows : saved;
+  const counts = { total: rows.length, completion: 0, numeric: 0, parity: 0, oracle: 0 };
+  for (const row of rows) {
+    if (row.kind === "solver.completed") counts.completion++;
+    if (row.kind === "numeric.close") counts.numeric++;
+    if (row.kind === "parity.close") {
+      counts.parity++;
+      const source = "raw" in row ? editableParitySource(row) : row.baseline.source;
+      if (source === "oracle_mumax3") counts.oracle++;
+    }
+  }
+  return counts;
+}
+
 export function definitionRequiresOracle(
   versionId: string,
   saved: readonly ScenarioAssertion[],
   draft?: Pick<StudyLiveScriptDraft, "versionId" | "assertionsDirty" | "assertionRows"> | null,
 ): boolean {
-  return draft?.versionId === versionId && draft.assertionsDirty
-    ? draft.assertionRows.some(row => editableParitySource(row) === "oracle_mumax3")
-    : saved.some(assertion => assertion.kind === "parity.close" && assertion.baseline.source === "oracle_mumax3");
+  return definitionAssertionCounts(versionId, saved, draft).oracle > 0;
 }
 
 export function definitionAssertionsForVersion(

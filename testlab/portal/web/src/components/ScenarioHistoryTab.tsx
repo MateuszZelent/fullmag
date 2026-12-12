@@ -128,7 +128,7 @@ function RegressionRun({ item, label, onOpenRun }: {
   label: string;
   onOpenRun: ScenarioHistoryTabProps["onOpenRun"];
 }) {
-  const sha = item.executed_commit_sha ?? item.requested_commit_sha;
+  const sha = item.executed_commit_sha;
   return (
     <div className="tl-fact-tile">
       <span className="tl-fact-tile__label">{label}</span>
@@ -549,6 +549,9 @@ function ScenarioHistory(props: ScenarioHistoryTabProps) {
                         </td>
                         <td>
                           <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                            {!item.executed_commit_sha && commitSha && (
+                              <span className="tl-pill tl-pill--warn">Żądany SHA</span>
+                            )}
                             <code style={{ fontWeight: 600 }} title={commitSha ?? undefined}>{shortSha(commitSha)}</code>
                             {item.requested_ref ? (
                               <span className="tl-pill tl-pill--mono">{item.requested_ref}</span>
