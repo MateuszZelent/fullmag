@@ -939,6 +939,25 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/platform/microlab/session": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Check the current MicroLab identity and access */
+        get: operations["platform_get_platform_microlab_session"];
+        put?: never;
+        /** Sign in to MicroLab with a CLI token */
+        post: operations["platform_post_platform_microlab_session"];
+        /** Discard the Fullmag session without revoking the MicroLab CLI token */
+        delete: operations["platform_delete_platform_microlab_session"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/platform/openapi.json": {
         parameters: {
             query?: never;
@@ -30180,6 +30199,199 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    platform_get_platform_microlab_session: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Verified identity */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: int64 */
+                        expires_at_ms: number;
+                        /** Format: int64 */
+                        user_id: number;
+                        username: string;
+                    };
+                };
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Account inactive or two-factor setup required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Rate limit reached */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid MicroLab response */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description MicroLab timed out */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    platform_post_platform_microlab_session: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: password */
+                    cli_token: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Verified identity and in-memory session handle */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: int64 */
+                        expires_at_ms: number;
+                        /** Format: uuid */
+                        session_handle: string;
+                        /** Format: int64 */
+                        user_id: number;
+                        username: string;
+                    };
+                };
+            };
+            /** @description Invalid CLI token format */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Account inactive or two-factor setup required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Rate limit reached */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid MicroLab response */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description MicroLab timed out */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    platform_delete_platform_microlab_session: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Session discarded */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        signed_out: boolean;
+                    };
+                };
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };

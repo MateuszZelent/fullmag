@@ -1601,6 +1601,13 @@ fn add_platform_document_paths(doc: &mut Value) {
         }),
     );
     paths.insert(
+        "/v2/platform/microlab/session".to_string(),
+        serde_json::from_str(include_str!(
+            "router_v2/handlers/platform/microlab.openapi.json"
+        ))
+        .expect("MicroLab session path must be valid OpenAPI JSON"),
+    );
+    paths.insert(
         "/v2/platform/openapi.json".to_string(),
         json!({
             "get": {
@@ -1878,6 +1885,33 @@ fn sanitize_operation_token(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::openapi_json;
+
+    #[test]
+    fn router_v2_microlab_session_separates_login_from_handle_based_requests() {
+        let doc = openapi_json();
+        let path = &doc["paths"]["/v2/platform/microlab/session"];
+        let json = "application/json";
+        assert_eq!(
+            path["post"]["requestBody"]["content"][json]["schema"]["properties"]["cli_token"]
+                ["writeOnly"],
+            true
+        );
+        for method in ["get", "delete"] {
+            assert_eq!(path[method]["parameters"][0]["in"], "header");
+            assert_eq!(
+                path[method]["parameters"][0]["name"],
+                "x-fullmag-microlab-session"
+            );
+            assert!(path[method].get("requestBody").is_none());
+        }
+        for method in ["post", "get", "delete"] {
+            let properties =
+                &path[method]["responses"]["200"]["content"][json]["schema"]["properties"];
+            assert!(properties.get("cli_token").is_none());
+            assert!(properties.get("access_token").is_none());
+            assert_eq!(properties.get("session_handle").is_some(), method == "post");
+        }
+    }
 
     #[test]
     fn openapi_exposes_the_serving_binary_build_identity() {

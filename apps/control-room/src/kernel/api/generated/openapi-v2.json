@@ -66581,6 +66581,223 @@
         ]
       }
     },
+    "/v2/platform/microlab/session": {
+      "delete": {
+        "operationId": "platform_delete_platform_microlab_session",
+        "parameters": [
+          {
+            "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "signed_out": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "signed_out"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Session discarded"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or rejected credentials"
+          }
+        },
+        "summary": "Discard the Fullmag session without revoking the MicroLab CLI token",
+        "tags": [
+          "platform"
+        ]
+      },
+      "get": {
+        "operationId": "platform_get_platform_microlab_session",
+        "parameters": [
+          {
+            "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "expires_at_ms": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "user_id": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "username": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "user_id",
+                    "username",
+                    "expires_at_ms"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Verified identity"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or rejected credentials"
+          },
+          "403": {
+            "description": "Account inactive or two-factor setup required"
+          },
+          "429": {
+            "description": "Rate limit reached"
+          },
+          "502": {
+            "description": "Invalid MicroLab response"
+          },
+          "503": {
+            "description": "Service unavailable"
+          },
+          "504": {
+            "description": "MicroLab timed out"
+          }
+        },
+        "summary": "Check the current MicroLab identity and access",
+        "tags": [
+          "platform"
+        ]
+      },
+      "post": {
+        "operationId": "platform_post_platform_microlab_session",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "cli_token": {
+                    "format": "password",
+                    "pattern": "^[A-Za-z0-9_-]{16,512}$",
+                    "type": "string",
+                    "writeOnly": true
+                  }
+                },
+                "required": [
+                  "cli_token"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "expires_at_ms": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "session_handle": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "user_id": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "username": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "user_id",
+                    "username",
+                    "expires_at_ms",
+                    "session_handle"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Verified identity and in-memory session handle"
+          },
+          "400": {
+            "description": "Invalid CLI token format"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or rejected credentials"
+          },
+          "403": {
+            "description": "Account inactive or two-factor setup required"
+          },
+          "429": {
+            "description": "Rate limit reached"
+          },
+          "502": {
+            "description": "Invalid MicroLab response"
+          },
+          "503": {
+            "description": "Service unavailable"
+          },
+          "504": {
+            "description": "MicroLab timed out"
+          }
+        },
+        "summary": "Sign in to MicroLab with a CLI token",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
     "/v2/platform/openapi.json": {
       "get": {
         "operationId": "platform_get_platform_openapi_json",

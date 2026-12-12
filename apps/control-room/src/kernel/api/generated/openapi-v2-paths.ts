@@ -58,6 +58,7 @@ export const openApiV2PathLiterals = [
   "/v2/platform/gpus/recommend",
   "/v2/platform/health",
   "/v2/platform/instances",
+  "/v2/platform/microlab/session",
   "/v2/platform/openapi.json",
   "/v2/platform/output-storage",
   "/v2/platform/runtime-service",

@@ -24,6 +24,10 @@ use crate::types::{AppState, EigenModeQuery};
 
 pub fn build_v2_router() -> Router<Arc<AppState>> {
     Router::new()
+        .route(
+            "/v2/platform/microlab/session",
+            handlers::platform::microlab::session_routes(),
+        )
         .route("/v2/platform/health", get(handlers::platform::get_health))
         .route(
             "/v2/platform/compute/preview",
