@@ -77,11 +77,55 @@ pub fn run_planned_floquet_stability(
             "Floquet source orbit and current stage must use the same FEM mesh".into(),
         ));
     }
-    if stability.modulation_q_grid.as_slice() != &[[0.0; 3]] {
+    let has_periodic_metadata = !source.fem.mesh.periodic_boundary_pairs.is_empty()
+        || !source.fem.mesh.periodic_node_pairs.is_empty();
+    let periodic_driven_2b = source.driven && has_periodic_metadata;
+    let has_nonzero_q = stability
+        .modulation_q_grid
+        .iter()
+        .flatten()
+        .any(|component| *component != 0.0);
+    if has_nonzero_q && !source.driven {
         return Err(error(
-            "Floquet stability of a finite HBM orbit requires Q=0".into(),
+            "nonzero Floquet Q for HBM requires the earlier driven 2B orbit; conservative HBM remains at Q=0".into(),
         ));
     }
+    if has_nonzero_q && !has_periodic_metadata {
+        return Err(error(
+            "nonzero Floquet Q for driven HBM requires periodic FEM node-pair metadata; fallback=none".into(),
+        ));
+    }
+    if !periodic_driven_2b && stability.modulation_q_grid.as_slice() != &[[0.0; 3]] {
+        return Err(error(
+            "finite HBM Floquet stability requires Q=0 unless the source is driven 2B on a periodic cell".into(),
+        ));
+    }
+    if periodic_driven_2b && (source.fem.fe_order != 1 || carrier.fe_order != 1) {
+        return Err(error(
+            "periodic driven 2B Floquet currently requires the same FEM P1 source mesh".into(),
+        ));
+    }
+    let periodic_mesh_certificate = if periodic_driven_2b {
+        let certificate = source
+            .fem
+            .mesh
+            .periodic_mesh_certificate_v6()
+            .map_err(|errors| error(format!(
+                "periodic driven 2B Floquet requires a complete periodic mesh certificate: {}",
+                errors.join("; ")
+            )))?;
+        if certificate.certificate_status != "accepted"
+            || certificate.axis_pairs.is_empty()
+            || certificate.magnetic_pair_count == 0
+        {
+            return Err(error(
+                "periodic driven 2B Floquet requires accepted P1 magnetic period-pair evidence".into(),
+            ));
+        }
+        Some(certificate)
+    } else {
+        None
+    };
     if stability.hill_harmonics < source.harmonics {
         return Err(error(
             "Floquet Hill truncation must cover the harmonic order of the stored orbit".into(),
@@ -100,17 +144,54 @@ pub fn run_planned_floquet_stability(
     );
     let mut published = 0usize;
     let mut max_backward_error = 0.0_f64;
+    let source_mesh_fingerprint = source.fem.mesh.topology_fingerprint_v6();
+    let periodic_pairs = periodic_driven_2b.then(|| {
+        source
+            .fem
+            .mesh
+            .periodic_boundary_pairs
+            .iter()
+            .map(|pair| {
+                json!({
+                    "pair_id": pair.pair_id,
+                    "source_marker": pair.source_marker,
+                    "destination_marker": pair.destination_marker,
+                    "marker_a": pair.marker_a,
+                    "marker_b": pair.marker_b,
+                    "translation_m": pair.translation,
+                    "axis_hint": pair.axis_hint,
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    let pump_phase_rad = source
+        .parameters
+        .driven_response
+        .as_deref()
+        .map(|drive| drive.excitation_phase_rad);
     let manifest = |status: &str, count: usize, failure: Option<&str>| {
         json!({
             "schema_version": "fullmag.floquet_stability.v1",
             "state": status, "failure": failure, "sample_count": count,
             "spectra": "spectra.jsonl", "source_orbit_stage_id": stability.orbit_stage_id,
             "source_physics_sha256": source.physics_digest,
-            "source_orbit_kind": if source.driven { "driven_frc" } else { "conservative_nnm" },
+            "source_orbit_kind": if periodic_driven_2b { "periodic_driven_frc_2b" } else if source.driven { "driven_frc" } else { "conservative_nnm" },
+            "source_orbit_parameters": source.parameters,
+            "source_rf_cos_a_per_m": source.rf_cos,
+            "source_rf_sin_a_per_m": source.rf_sin,
+            "fixed_pump_phase_rad": pump_phase_rad,
+            "source_mesh_topology_fingerprint_v6": source_mesh_fingerprint,
+            "periodic_pairs": periodic_pairs,
+            "periodic_mesh_certificate": periodic_mesh_certificate,
             "parameters": stability, "requested_device": requested, "resolved_device": "cpu",
             "resolved_backend": "fem", "resolved_precision": "double",
-            "engine": "fem_cpu_fourier_hill",
-            "fourier_convention": "exp(mu*t) sum_h eta_h exp(+i*h*omega_p*t)"
+            "run_id": problem.problem_meta.runtime_metadata.get("producer_run_id"),
+            "stage_id": problem.problem_meta.runtime_metadata.get("producer_stage_id"),
+            "authored_stage_id": problem.problem_meta.runtime_metadata.get("active_stage_id"),
+            "engine": if periodic_driven_2b { "fem_cpu_periodic_cell_driven_2b_fourier_hill" } else { "fem_cpu_fourier_hill" },
+            "fourier_convention": if periodic_driven_2b { "exp(mu*t) exp(-i*Q dot (r-r_rep)) sum_h eta_h exp(+i*h*omega_p*t)" } else { "exp(mu*t) sum_h eta_h exp(+i*h*omega_p*t)" },
+            "bloch_phase_convention": periodic_driven_2b.then_some("exp_minus_i_q_dot_delta_r"),
+            "goldstone_policy": if periodic_driven_2b { "not_applicable_for_driven_2b" } else { "autonomous_source_only" }
         })
     };
     let manifest_path = folder.join("manifest.json");
@@ -121,37 +202,55 @@ pub fn run_planned_floquet_stability(
                 break;
             }
             let (samples, orbit_digest) = source.read_samples(point)?;
-            let options = FloquetOrbitOptions {
-                phase_count: source.phase_count,
-                angular_frequency_rad_s: point.omega,
-                autonomous: !source.driven,
-                source_residual_tolerance: source.tolerance,
-                rf_cos_a_per_m: source.rf_cos,
-                rf_sin_a_per_m: source.rf_sin,
-                hill_harmonics: stability.hill_harmonics,
-                num_exponents: stability.num_exponents,
-                goldstone_multiplier_tol: stability.goldstone_multiplier_tol,
-            };
-            let result = backend.solve_floquet_hill(&samples, &options, interrupt)?;
-            if stopped() {
-                break;
+            for modulation_q in &stability.modulation_q_grid {
+                if stopped() {
+                    break;
+                }
+                let options = FloquetOrbitOptions {
+                    phase_count: source.phase_count,
+                    angular_frequency_rad_s: point.omega,
+                    autonomous: !source.driven,
+                    source_residual_tolerance: source.tolerance,
+                    rf_cos_a_per_m: source.rf_cos,
+                    rf_sin_a_per_m: source.rf_sin,
+                    hill_harmonics: stability.hill_harmonics,
+                    num_exponents: stability.num_exponents,
+                    goldstone_multiplier_tol: stability.goldstone_multiplier_tol,
+                };
+                let result = if periodic_driven_2b {
+                    backend.solve_periodic_bloch_floquet_hill(
+                        &samples,
+                        &options,
+                        *modulation_q,
+                        interrupt,
+                    )?
+                } else {
+                    backend.solve_floquet_hill(&samples, &options, interrupt)?
+                };
+                if stopped() {
+                    break;
+                }
+                max_backward_error = max_backward_error.max(result.max_backward_error);
+                let record = json!({
+                    "source_point_index": point.index,
+                    "source_point_certificate_sha256": point.digest,
+                    "source_phase_samples_sha256": orbit_digest,
+                    "source_relative_llg_residual": point.residual,
+                    "pump_angular_frequency_rad_s": point.omega,
+                    "fixed_pump_phase_rad": pump_phase_rad,
+                    "pump_rf_cos_a_per_m": source.rf_cos,
+                    "pump_rf_sin_a_per_m": source.rf_sin,
+                    "modulation_q_rad_per_m": modulation_q,
+                    "source_mesh_topology_fingerprint_v6": source_mesh_fingerprint,
+                    "analysis": result,
+                });
+                serde_json::to_writer(&mut spectra, &record).map_err(|e| error(e.to_string()))?;
+                spectra
+                    .write_all(b"\n")
+                    .and_then(|_| spectra.flush())
+                    .map_err(|e| error(e.to_string()))?;
+                published += 1;
             }
-            max_backward_error = max_backward_error.max(result.max_backward_error);
-            let record = json!({
-                "source_point_index": point.index,
-                "source_point_certificate_sha256": point.digest,
-                "source_phase_samples_sha256": orbit_digest,
-                "source_relative_llg_residual": point.residual,
-                "pump_angular_frequency_rad_s": point.omega,
-                "modulation_q_rad_per_m": [0.0, 0.0, 0.0],
-                "analysis": result,
-            });
-            serde_json::to_writer(&mut spectra, &record).map_err(|e| error(e.to_string()))?;
-            spectra
-                .write_all(b"\n")
-                .and_then(|_| spectra.flush())
-                .map_err(|e| error(e.to_string()))?;
-            published += 1;
         }
         spectra
             .get_ref()

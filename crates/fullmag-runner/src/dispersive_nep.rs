@@ -20,7 +20,7 @@ pub fn run_dispersive_nep(
     use crate::types::RunStatus;
     use fullmag_ir::{
         BackendPlanIR, DispersiveNepEquilibriumIR, ExecutionPrecision, KSamplingIR,
-        StageCompletionIR, StudyIR,
+        MagnetostaticBoundaryConditionIR, ResolvedFemDemagIR, StageCompletionIR, StudyIR,
     };
     use serde_json::json;
     use std::{f64::consts::TAU, fs, sync::atomic::Ordering};
@@ -110,6 +110,26 @@ pub fn run_dispersive_nep(
         return Err(error(
             "Dispersive NEP k_vector lies outside the resolved periodic axes".into(),
         ));
+    }
+    if periodic_axis_mask != 0 && fem.enable_demag {
+        let expected_boundary = if nep.k_vector == [0.0; 3] {
+            MagnetostaticBoundaryConditionIR::PeriodicAirboxK0
+        } else {
+            MagnetostaticBoundaryConditionIR::FloquetAirbox
+        };
+        if periodic_axis_mask == 0x7
+            || fem.demag_realization != Some(ResolvedFemDemagIR::PoissonDirichlet)
+            || fem.magnetostatic_bc != expected_boundary
+            || fem
+                .air_box_config
+                .as_ref()
+                .and_then(|airbox| airbox.bc_kind.as_deref())
+                != Some("dirichlet")
+        {
+            return Err(error(
+                "Dispersive NEP periodic magnetostatics requires the resolved Dirichlet airbox and the boundary of the requested Bloch sector; fallback=none".into(),
+            ));
+        }
     }
     if fem.equilibrium_magnetization.len() != n_parent || u0.len() != 3 * n_parent {
         return Err(error(
@@ -296,6 +316,13 @@ pub fn run_dispersive_nep(
         "evolution_convention": "exp(+i*omega*t)",
         "spatial_representation": spatial_representation, "periodic_axis_mask": periodic_axis_mask,
         "bloch_phase_convention": fem.spin_wave_bc.phase_convention(),
+        "demagnetization": fem.enable_demag.then(|| json!({
+            "realization": fem.demag_realization,
+            "magnetostatic_bc": fem.magnetostatic_bc,
+            "static_k_rad_per_m": [0.0, 0.0, 0.0],
+            "dynamic_k_rad_per_m": nep.k_vector,
+            "airbox_boundary": fem.air_box_config.as_ref().and_then(|airbox| airbox.bc_kind.as_deref()),
+        })),
         "selection": "bounded_eigensolver_candidates_in_frequency_window",
         "equilibrium": equilibrium, "equilibrium_max_torque_a_per_m": cert.equilibrium_max_torque_apm,
         "equilibrium_rms_torque_a_per_m": cert.equilibrium_rms_torque_apm,

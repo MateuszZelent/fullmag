@@ -323,7 +323,12 @@ pub(crate) fn execution_plan_log_lines(
         }
         BackendPlanIR::Fem(fem) => {
             if let fullmag_ir::StudyIR::FloquetStability { stability, .. } = &stage.ir.study {
-                lines.push("Backend plan: fem_floquet_stability (finite HBM orbit linearization)".to_string());
+                let orbit = if fem.mesh.periodic_node_pairs.is_empty() {
+                    "finite HBM orbit linearization"
+                } else {
+                    "periodic driven 2B Bloch-Floquet"
+                };
+                lines.push(format!("Backend plan: fem_floquet_stability ({orbit})"));
                 lines.push(format!(
                     "Orbit source: authored stage {} (arc selector: {:?})",
                     stability.orbit_stage_id, stability.arc_step_selector

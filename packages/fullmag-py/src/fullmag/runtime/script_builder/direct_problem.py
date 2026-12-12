@@ -3411,7 +3411,7 @@ def _apply_stage(
                     f"SceneDocument stages[{index}] floquet_stability has invalid goldstone_multiplier_tol"
                 )
             kwargs["goldstone_multiplier_tol"] = tolerance
-        if authored_orbit_method not in (None, "", "tw_bloch_s2"):
+        if authored_orbit_method not in (None, "", "hbm_s2", "tw_bloch_s2"):
             raise ValueError(
                 f"SceneDocument stages[{index}] Floquet orbit_method is unsupported"
             )

@@ -62,7 +62,7 @@ bool evaluate_fem_fields(
         return false;
     }
     if (magnetization_aos == nullptr || effective_field_aos == nullptr ||
-        spin_count != workspace.field.magnetic_nodes().size()) {
+        spin_count != workspace.field.orbit_nodes().size()) {
         if (error_message != nullptr && error_capacity != 0u) {
             std::snprintf(error_message, error_capacity,
                 "Floquet-Hill FEM field buffer does not match the prepared active-node layout");
@@ -96,6 +96,56 @@ bool evaluate_fem_fields(
         if (error_message != nullptr && error_capacity != 0u) {
             std::snprintf(error_message, error_capacity,
                 "Floquet-Hill FEM field callback failed with an unknown exception");
+        }
+        return false;
+    }
+}
+
+struct PeriodicCellBlochWorkspace {
+    fullmag::fem::nonlinear::FemOrbitField &field;
+};
+
+bool evaluate_periodic_cell_bloch_fields(
+    void *user_context,
+    const double q_xyz_rad_per_m[3],
+    std::size_t phase_count,
+    std::size_t spin_count,
+    const double *phase_rad,
+    const double *base_magnetization_aos,
+    const std::complex<double> *delta_magnetization_aos,
+    std::complex<double> *delta_effective_field_aos,
+    char *error_message,
+    std::size_t error_capacity) noexcept
+{
+    auto &workspace = *static_cast<PeriodicCellBlochWorkspace *>(user_context);
+    if (spin_count != workspace.field.orbit_nodes().size()) {
+        if (error_message != nullptr && error_capacity != 0u) {
+            std::snprintf(error_message, error_capacity,
+                "Periodic-cell Floquet Bloch batch does not match the reduced orbit classes");
+        }
+        return false;
+    }
+    try {
+        std::string error;
+        if (!workspace.field.evaluate_periodic_cell_bloch(
+                q_xyz_rad_per_m, phase_count, phase_rad, base_magnetization_aos,
+                delta_magnetization_aos, delta_effective_field_aos, error)) {
+            if (error_message != nullptr && error_capacity != 0u) {
+                std::snprintf(error_message, error_capacity, "%s",
+                    error.empty() ? "Periodic-cell Bloch FEM field evaluation failed" : error.c_str());
+            }
+            return false;
+        }
+        return true;
+    } catch (const std::exception &exception) {
+        if (error_message != nullptr && error_capacity != 0u) {
+            std::snprintf(error_message, error_capacity, "%s", exception.what());
+        }
+        return false;
+    } catch (...) {
+        if (error_message != nullptr && error_capacity != 0u) {
+            std::snprintf(error_message, error_capacity,
+                "Periodic-cell Bloch FEM field callback failed with an unknown exception");
         }
         return false;
     }
@@ -170,9 +220,11 @@ std::uint32_t certificate_flags(const fullmag::fem::nonlinear::FloquetHillResult
 
 } // namespace
 
-int fullmag_fem_backend_solve_floquet_hill_v1(
+static int solve_floquet_hill_impl(
     fullmag_fem_backend *handle,
     const fullmag_fem_floquet_hill_request_v1 *request,
+    const double periodic_q_xyz_rad_per_m[3],
+    bool periodic_cell_bloch,
     double *out_mu_s_inv_ri,
     uint64_t out_mu_len,
     double *out_multiplier_ri,
@@ -194,6 +246,13 @@ int fullmag_fem_backend_solve_floquet_hill_v1(
         (request->orbit_kind != FULLMAG_FEM_FLOQUET_HILL_ORBIT_CONSERVATIVE_2A &&
          request->orbit_kind != FULLMAG_FEM_FLOQUET_HILL_ORBIT_DRIVEN_2B)) {
         set_error(handle, "Invalid FEM Floquet-Hill ABI request");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (periodic_cell_bloch &&
+        (periodic_q_xyz_rad_per_m == nullptr ||
+         request->orbit_kind != FULLMAG_FEM_FLOQUET_HILL_ORBIT_DRIVEN_2B)) {
+        set_error(handle,
+            "Periodic-cell Bloch Floquet-Hill requires a signed Q vector and a driven 2B source");
         return FULLMAG_FEM_ERR_INVALID;
     }
     constexpr std::uint64_t size_limit = std::numeric_limits<std::size_t>::max();
@@ -242,9 +301,27 @@ int fullmag_fem_backend_solve_floquet_hill_v1(
             return FULLMAG_FEM_ERR_UNAVAILABLE;
         }
         const auto &active_nodes = field.magnetic_nodes();
+        const auto &orbit_nodes = field.orbit_nodes();
+        const auto &spin_index_by_node = field.orbit_spin_index_by_node();
         if (active_nodes.size() != request->active_node_count) {
             set_error(handle, "FEM Floquet-Hill active-node count does not match the prepared magnetic mask");
             return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (periodic_cell_bloch) {
+            if (!field.has_periodic_cell()) {
+                set_error(handle, "Periodic-cell Bloch Floquet-Hill requires the source's periodic P1 mesh");
+                return FULLMAG_FEM_ERR_UNAVAILABLE;
+            }
+            if (!field.prepare_periodic_cell_bloch(periodic_q_xyz_rad_per_m, field_error)) {
+                set_error(handle, field_error.empty()
+                    ? "Periodic-cell Bloch FEM field provider is unavailable"
+                    : field_error);
+                return FULLMAG_FEM_ERR_UNAVAILABLE;
+            }
+        } else if (!conservative && field.has_periodic_cell()) {
+            set_error(handle,
+                "Periodic driven 2B sources require the periodic-cell Bloch Floquet-Hill ABI");
+            return FULLMAG_FEM_ERR_UNAVAILABLE;
         }
         for (std::uint64_t index = 0u; index < request->orbit_len; ++index) {
             if (!std::isfinite(request->orbit_m_xyz[index])) {
@@ -252,10 +329,10 @@ int fullmag_fem_backend_solve_floquet_hill_v1(
                 return FULLMAG_FEM_ERR_INVALID;
             }
         }
-        const std::size_t active_stride = 3u * active_nodes.size();
+        const std::size_t active_stride = 3u * orbit_nodes.size();
         std::size_t active_value_count = 0u;
-        if (request->phase_count > size_limit / active_stride) {
-            set_error(handle, "FEM Floquet-Hill active orbit dimensions overflow");
+        if (orbit_nodes.empty() || request->phase_count > size_limit / active_stride) {
+            set_error(handle, "FEM Floquet-Hill reduced orbit dimensions overflow or are empty");
             return FULLMAG_FEM_ERR_INVALID;
         }
         active_value_count = static_cast<std::size_t>(request->phase_count * active_stride);
@@ -263,8 +340,33 @@ int fullmag_fem_backend_solve_floquet_hill_v1(
         for (std::size_t phase = 0u; phase < request->phase_count; ++phase) {
             const double *dense_phase = request->orbit_m_xyz +
                 phase * static_cast<std::size_t>(dense_stride);
-            for (std::size_t spin = 0u; spin < active_nodes.size(); ++spin) {
-                std::copy_n(dense_phase + 3u * active_nodes[spin], 3u,
+            if (periodic_cell_bloch) {
+                for (std::size_t active = 0u; active < active_nodes.size(); ++active) {
+                    const std::size_t node = active_nodes[active];
+                    if (node >= spin_index_by_node.size() ||
+                        spin_index_by_node[node] >= orbit_nodes.size()) {
+                        set_error(handle,
+                            "FEM Floquet-Hill source node has no periodic orbit class");
+                        return FULLMAG_FEM_ERR_INTERNAL;
+                    }
+                    const std::size_t spin = spin_index_by_node[node];
+                    const std::size_t representative = orbit_nodes[spin];
+                    for (std::size_t component = 0u; component < 3u; ++component) {
+                        const double value = dense_phase[3u * node + component];
+                        const double representative_value =
+                            dense_phase[3u * representative + component];
+                        const double scale = std::max({1.0, std::abs(value),
+                                                       std::abs(representative_value)});
+                        if (std::abs(value - representative_value) > 1.0e-8 * scale) {
+                            set_error(handle,
+                                "Driven 2B source orbit does not satisfy the period-pair Gamma seam");
+                            return FULLMAG_FEM_ERR_INVALID;
+                        }
+                    }
+                }
+            }
+            for (std::size_t spin = 0u; spin < orbit_nodes.size(); ++spin) {
+                std::copy_n(dense_phase + 3u * orbit_nodes[spin], 3u,
                     orbit.data() + phase * active_stride + 3u * spin);
             }
         }
@@ -273,9 +375,9 @@ int fullmag_fem_backend_solve_floquet_hill_v1(
             phase_rad[phase] = 6.283185307179586476925286766559 *
                 static_cast<double>(phase) / static_cast<double>(phase_rad.size());
         }
-        std::vector<double> alpha(active_nodes.size(), 0.0);
+        std::vector<double> alpha(orbit_nodes.size(), 0.0);
         if (!conservative) {
-            if (field.alpha_by_spin().size() != active_nodes.size()) {
+            if (field.alpha_by_spin().size() != orbit_nodes.size()) {
                 set_error(handle, "Driven FEM Floquet-Hill damping does not match the active-node layout");
                 return FULLMAG_FEM_ERR_INTERNAL;
             }
@@ -283,8 +385,9 @@ int fullmag_fem_backend_solve_floquet_hill_v1(
         }
 
         FloquetFieldWorkspace workspace{field, {}, {}, {}};
+        PeriodicCellBlochWorkspace bloch_workspace{field};
         FloquetHillProblem problem{};
-        problem.spin_count = active_nodes.size();
+        problem.spin_count = orbit_nodes.size();
         problem.phase_count = phase_rad.size();
         problem.hill_harmonics = request->hill_harmonics;
         problem.num_exponents = request->num_exponents;
@@ -309,6 +412,14 @@ int fullmag_fem_backend_solve_floquet_hill_v1(
         problem.interrupt_user_context = &context;
         problem.should_interrupt = poll_floquet_interrupt;
         problem.field = {&workspace, evaluate_fem_fields};
+        problem.fixed_q_bloch = periodic_cell_bloch;
+        problem.periodic_cell_bloch = periodic_cell_bloch;
+        if (periodic_cell_bloch) {
+            std::copy_n(periodic_q_xyz_rad_per_m, 3u,
+                problem.periodic_cell_modulation_q_xyz_rad_per_m.begin());
+            problem.periodic_cell_bloch_field = {
+                &bloch_workspace, evaluate_periodic_cell_bloch_fields};
+        }
 
         FloquetHillResult result{};
         std::array<char, 1024> error{};
@@ -354,7 +465,10 @@ int fullmag_fem_backend_solve_floquet_hill_v1(
         fullmag_fem_floquet_hill_certificate_v1 output_certificate{};
         output_certificate.abi_version = FULLMAG_FEM_FLOQUET_HILL_ABI_V1;
         output_certificate.struct_size = sizeof(output_certificate);
-        output_certificate.flags = certificate_flags(result);
+        output_certificate.flags = certificate_flags(result) |
+            (periodic_cell_bloch
+                ? FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_CELL_BLOCH
+                : 0u);
         output_certificate.exponent_count = static_cast<std::uint32_t>(result.exponent_count);
         output_certificate.operator_phase_count =
             static_cast<std::uint32_t>(result.operator_phase_count);
@@ -362,7 +476,8 @@ int fullmag_fem_backend_solve_floquet_hill_v1(
             static_cast<std::uint32_t>(result.hill_harmonics);
         output_certificate.refinement_hill_harmonics =
             static_cast<std::uint32_t>(result.refinement_hill_harmonics);
-        output_certificate.active_node_count = result.spin_count;
+        output_certificate.active_node_count =
+            static_cast<std::uint64_t>(field.magnetic_nodes().size());
         output_certificate.complex_matrix_dimension = result.complex_matrix_dimension;
         output_certificate.field_sample_count = result.field_sample_count;
         output_certificate.maximum_unit_norm_error = result.maximum_unit_norm_error;
@@ -398,4 +513,33 @@ int fullmag_fem_backend_solve_floquet_hill_v1(
         "FEM Floquet-Hill requires the native MFEM stack and real PETSc/SLEPc build");
     return FULLMAG_FEM_ERR_UNAVAILABLE;
 #endif
+}
+
+int fullmag_fem_backend_solve_floquet_hill_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_floquet_hill_request_v1 *request,
+    double *out_mu_s_inv_ri,
+    uint64_t out_mu_len,
+    double *out_multiplier_ri,
+    uint64_t out_multiplier_len,
+    fullmag_fem_floquet_hill_certificate_v1 *certificate)
+{
+    return solve_floquet_hill_impl(handle, request, nullptr, false,
+        out_mu_s_inv_ri, out_mu_len, out_multiplier_ri, out_multiplier_len,
+        certificate);
+}
+
+int fullmag_fem_backend_solve_periodic_floquet_hill_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_floquet_hill_request_v1 *request,
+    const double q_xyz_rad_per_m[3],
+    double *out_mu_s_inv_ri,
+    uint64_t out_mu_len,
+    double *out_multiplier_ri,
+    uint64_t out_multiplier_len,
+    fullmag_fem_floquet_hill_certificate_v1 *certificate)
+{
+    return solve_floquet_hill_impl(handle, request, q_xyz_rad_per_m, true,
+        out_mu_s_inv_ri, out_mu_len, out_multiplier_ri, out_multiplier_len,
+        certificate);
 }

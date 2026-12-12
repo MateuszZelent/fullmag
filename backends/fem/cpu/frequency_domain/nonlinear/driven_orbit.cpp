@@ -30,6 +30,10 @@ constexpr double kKspRelativeTolerance = 1.0e-3;
 // matrix-free path for larger Fourier systems, where quadratic storage and
 // two residual evaluations per unknown are too costly.
 constexpr std::size_t kDenseJacobianMaxUnknowns = 128u;
+// A periodic exchange quotient can exhaust unpreconditioned matrix-free GMRES
+// in the RF ramp on small cells. Give these cells the centered Jacobian up
+// to a bounded 512 KiB matrix while retaining the residual admission gates.
+constexpr std::size_t kPeriodicDenseJacobianMaxUnknowns = 256u;
 
 enum class EvaluationFailure {
     none,
@@ -1020,8 +1024,9 @@ bool run_snes(
             resources.snes, resources.residual,
             snes_residual_callback, &callback_context);
     }
-    diagnostics.used_dense_central_jacobian =
-        workspace.state_count <= kDenseJacobianMaxUnknowns;
+    const std::size_t dense_jacobian_limit = workspace.problem.periodic_cell
+        ? kPeriodicDenseJacobianMaxUnknowns : kDenseJacobianMaxUnknowns;
+    diagnostics.used_dense_central_jacobian = workspace.state_count <= dense_jacobian_limit;
     if (diagnostics.used_dense_central_jacobian) {
         diagnostics.jacobian_difference_step =
             std::cbrt(std::numeric_limits<double>::epsilon());

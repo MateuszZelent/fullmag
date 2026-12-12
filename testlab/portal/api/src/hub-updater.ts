@@ -51,6 +51,12 @@ function rolledBackCommit(status: PersistedUpdateStatusFile): string | null {
     : null;
 }
 
+function interruptedUpdateError(persisted: PersistedUpdateStatusFile): string {
+  // The staged build stamp can become visible before loopback or HTTPS is qualified.
+  return persisted.error?.trim() ||
+    `Poprzednia aktualizacja przerwała się na etapie '${persisted.state}' bez potwierdzenia gotowości HTTPS. Sprawdź updater.log przed ręcznym ponowieniem.`;
+}
+
 export type TriggerTaskFn = (taskName: string) => Promise<void>;
 
 export interface HubUpdaterControllerOptions {
@@ -254,7 +260,7 @@ export class HubUpdaterController {
       commitsBehind = 0;
       updateAvailable = false;
       autoUpdateEligible = false;
-      updateReason = `Hub działa na najnowszym origin/${this.config.targetBranch} (${installedSha.slice(0, 8)}).`;
+      updateReason = `Zapisany commit Huba jest zgodny z origin/${this.config.targetBranch} (${installedSha.slice(0, 8)}).`;
     } else {
       const diff = this.store.getCommitDiff(installedSha, remoteSha);
       const onTargetBranch = !build.branch || build.branch === this.config.targetBranch;
@@ -312,28 +318,17 @@ export class HubUpdaterController {
 
     const inProgress = this.isPersistedActive(persisted);
     const staleActive = this.isPersistedStaleActive(persisted);
-    const staleTargetAlreadyInstalled = Boolean(
-      staleActive &&
-        installedSha &&
-        persisted.target_sha &&
-        persisted.target_sha.toLowerCase() === installedSha.toLowerCase(),
-    );
     const updaterState: HubUpdaterState = inProgress
       ? (persisted.state ?? "queued")
       : staleActive
-        ? (staleTargetAlreadyInstalled ? "succeeded" : "failed")
+        ? "failed"
         : persisted.state && !ACTIVE_STATES.has(persisted.state)
           ? persisted.state
           : "idle";
-    const effectiveFailedTargetSha =
-      staleActive && !staleTargetAlreadyInstalled
-        ? (persisted.target_sha?.toLowerCase() ?? persisted.failed_target_sha ?? null)
-        : (persisted.failed_target_sha ?? null);
-    const effectiveError =
-      staleActive && !staleTargetAlreadyInstalled
-        ? (persisted.error?.trim() ||
-          `Poprzednia aktualizacja przerwała się bez zakończenia na etapie '${persisted.state}' (limit czasu zadania lub nagłe zatrzymanie procesu). Sprawdź updater.log przed ręcznym ponowieniem.`)
-        : (persisted.error ?? null);
+    const effectiveFailedTargetSha = staleActive
+      ? (persisted.target_sha?.toLowerCase() ?? persisted.failed_target_sha ?? null)
+      : (persisted.failed_target_sha ?? null);
+    const effectiveError = staleActive ? interruptedUpdateError(persisted) : (persisted.error ?? null);
 
     return {
       supported: this.isSupported,
@@ -441,25 +436,14 @@ export class HubUpdaterController {
 
     const persisted = this.readPersistedStatus();
     if (this.isPersistedStaleActive(persisted)) {
-      const installedSha = this.getInstalledCommitSha();
-      const alreadyInstalled = Boolean(
-        installedSha &&
-          persisted.target_sha &&
-          persisted.target_sha.toLowerCase() === installedSha.toLowerCase(),
-      );
       const nowIso = new Date(this.nowMs()).toISOString();
       writeJsonAtomic(this.config.statusFilePath, {
         ...persisted,
-        state: alreadyInstalled ? "succeeded" : "failed",
+        state: "failed",
         updated_at: nowIso,
         finished_at: nowIso,
-        failed_target_sha: alreadyInstalled
-          ? null
-          : (persisted.target_sha?.toLowerCase() ?? persisted.failed_target_sha ?? null),
-        error: alreadyInstalled
-          ? null
-          : (persisted.error?.trim() ||
-            `Poprzednia aktualizacja przerwała się bez zakończenia na etapie '${persisted.state}' (limit czasu zadania lub nagłe zatrzymanie procesu). Sprawdź updater.log przed ręcznym ponowieniem.`),
+        failed_target_sha: persisted.target_sha?.toLowerCase() ?? persisted.failed_target_sha ?? null,
+        error: interruptedUpdateError(persisted),
       });
     }
 

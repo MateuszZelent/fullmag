@@ -557,8 +557,7 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       assert.equal(autoNext.triggered, true);
       assert.equal(fx.triggeredTasks.length, 2);
 
-      // If a stale active record matches the ALREADY-installed commit (manual install-hub.ps1 ran),
-      // report succeeded without a false failure error.
+      // The app stamp can be written before either readiness probe. It is not a success receipt.
       clockMs += 40 * 60 * 1000;
       writeFileSync(
         fx.buildFilePath,
@@ -571,8 +570,15 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
         "utf8",
       );
       const recoveredSnap = fx.controller.getStatus();
-      assert.equal(recoveredSnap.updater_state, "succeeded");
-      assert.equal(recoveredSnap.last_error, null);
+      assert.equal(recoveredSnap.updater_state, "failed");
+      assert.equal(recoveredSnap.last_failed_target_sha, shaNext);
+      assert.match(recoveredSnap.last_error ?? "", /HTTPS/);
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
+      const persistedFailure = JSON.parse(readFileSync(fx.statusFilePath, "utf8"));
+      assert.equal(persistedFailure.state, "failed");
+      assert.equal(persistedFailure.failed_target_sha, shaNext);
+      assert.equal((await fx.controller.triggerUpdate("admin")).updater_state, "queued");
+      assert.equal(fx.triggeredTasks.length, 3);
     } finally {
       fx.cleanup();
     }

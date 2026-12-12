@@ -29,6 +29,7 @@ struct DrivenOrbitProblem {
     std::size_t validation_samples = 0;
     std::size_t output_phase_count = 0;
     std::size_t max_iterations = 100;
+    bool periodic_cell = false;
 
     // The seed is [phase][spin][xyz] on a uniform grid in [0, 2*pi).
     // Reference directions and alpha values are [spin][xyz] and [spin].

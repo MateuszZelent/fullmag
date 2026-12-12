@@ -728,6 +728,66 @@ fn spectral_studies_materialize_from_authored_payload_and_require_an_earlier_2a_
 }
 
 #[test]
+fn periodic_driven_2b_floquet_keeps_signed_q_and_pins_hbm_source_method() {
+    let mut input = config();
+    input.study_pipeline = Some(
+        serde_json::from_value(json!({
+            "version": "study_pipeline.v1",
+            "nodes": [
+                {
+                    "node_kind": "primitive",
+                    "id": "orbit-2b",
+                    "label": "Driven periodic orbit",
+                    "stage_kind": "nonlinear_dispersion",
+                    "payload": {
+                        "method": "hbm_s2",
+                        "regime": "driven_frc",
+                        "driven_response": {
+                            "frequency_start_hz": 1.0e9,
+                            "frequency_stop_hz": 2.0e9,
+                            "excitation_field_a_per_m": [0.0, 100.0, 0.0],
+                            "excitation_quadrature_field_a_per_m": [0.0, 0.0, 100.0],
+                            "excitation_phase_rad": 0.25
+                        }
+                    }
+                },
+                {
+                    "node_kind": "primitive",
+                    "id": "orbit-stability",
+                    "label": "Signed-Q stability",
+                    "stage_kind": "floquet_stability",
+                    "payload": {
+                        "orbit_stage_id": "orbit-2b",
+                        "orbit_method": "hbm_s2",
+                        "modulation_q_grid": [[1.0e7, 0.0, 0.0], [-1.0e7, 0.0, 0.0]]
+                    }
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    let compiled = materialize_script_pipeline_with_output_policy_bounded(
+        input,
+        fullmag_ir::configure_project_autosave_policy,
+        8,
+    )
+    .unwrap();
+    let fullmag_ir::StudyIR::FloquetStability { stability, .. } =
+        &compiled.executions[1].stage.ir.study
+    else {
+        panic!("Floquet authoring payload must materialize into FloquetStability");
+    };
+    assert_eq!(
+        stability.orbit_method,
+        Some(fullmag_ir::NonlinearOrbitMethodIR::HbmS2)
+    );
+    assert_eq!(
+        stability.modulation_q_grid,
+        vec![[1.0e7, 0.0, 0.0], [-1.0e7, 0.0, 0.0]]
+    );
+}
+
+#[test]
 fn spectral_explicit_snapshots_must_match_authored_payload_parameters() {
     use crate::script_stage_contract::ScriptExecutionStage;
 

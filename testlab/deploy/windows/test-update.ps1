@@ -55,6 +55,25 @@ require("node:http").createServer((req, res) => {
     )
 }
 
+# Route the simulated proxy to the same isolated API. Never contact an external
+# endpoint or register, start or stop a real scheduled task.
+$script:HttpsUri = [uri]"https://hub.example.org:8443/api/health"
+$script:proxyRequests = 0
+$script:realProbe = ${function:Invoke-HubHealthRequest}
+function Invoke-HubHealthRequest([uri]$Uri, [int]$TimeoutMs) {
+    $loopback = [uri]"http://127.0.0.1:$port/api/health"
+    if ($Uri -eq $script:HttpsUri) {
+        $script:proxyRequests++
+        $Uri = $loopback
+    }
+    Assert-True ($Uri -eq $loopback) "Unexpected probe target"
+    return & $script:realProbe -Uri $Uri -TimeoutMs $TimeoutMs
+}
+function Restart-HubCaddy { throw "Unexpected Caddy restart in isolated fixture" }
+function Wait-LocalHealth([int]$Port, [int]$MaxSeconds, [string]$ExpectedSha, [long]$MinStartedMs = 0) {
+    $threshold = [DateTimeOffset]::FromUnixTimeMilliseconds($MinStartedMs)
+    return [bool](Wait-HubHealth -Uri "http://127.0.0.1:$Port/api/health" -MaxSeconds $MaxSeconds -ExpectedSha $ExpectedSha -NotBefore $threshold)
+}
 function Save-UpdateStatus([string]$State) { }
 function Write-UpdaterLog([string]$Message) { Write-Host $Message }
 function Get-ScheduledTask([string]$TaskName, [string]$TaskPath) {
@@ -155,6 +174,7 @@ try {
         New-TestRelease $appNextDir $new
     }
     Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $new -InstalledSha $old
+    Assert-True ($script:proxyRequests -gt 0) "Swap skipped HTTPS verification"
     Assert-True (Wait-LocalHealth -Port $port -MaxSeconds 5 -ExpectedSha $new) "Swapped build failed"
     if ($PreparedBuild) {
         $database = Join-Path $DataRoot "data\hub.sqlite"
@@ -168,6 +188,7 @@ try {
     # Simulate the legacy installation's absolute workspace junction into what is now the live app.
     [void](New-Item -ItemType Junction -Path (Join-Path $appPrevDir "old-link") -Target (Join-Path $appDir "portal"))
     New-TestRelease $appNextDir $other
+    $script:proxyRequests = 0
     $script:failStart = $true
     try {
         Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $other -InstalledSha $new
@@ -176,6 +197,7 @@ try {
         if ($_.Exception.Message -notmatch "Simulated scheduler failure") { throw }
     }
     Assert-True $script:RollbackVerified "The previous build was not restored"
+    Assert-True ($script:proxyRequests -ge 2) "Previous release or rollback skipped HTTPS verification"
     Assert-True (Wait-LocalHealth -Port $port -MaxSeconds 5 -ExpectedSha $new) "Rollback did not restore the expected server"
     Stop-HubServerProcess -RootPath $DataRoot
     Move-Item -LiteralPath $appDir -Destination $appPrevDir

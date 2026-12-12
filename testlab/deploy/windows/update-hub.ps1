@@ -12,7 +12,7 @@
   - Builds in an isolated staging directory (F:\FullMagValid\app-next) while the live Hub keeps serving.
   - Takes and validates an online SQLite backup before swapping directories.
   - Performs an atomic directory swap (app -> app-prev, app-next -> app), restarts FullMagValid-Server,
-    verifies http://127.0.0.1:<port>/api/health, and AUTOMATICALLY ROLLS BACK to app-prev on failure.
+    checks the same release and process on loopback and HTTPS, and rolls back on failure.
 #>
 [CmdletBinding()]
 param(
@@ -248,56 +248,56 @@ function Stop-HubServerProcess([string]$RootPath) {
     }
 }
 
+function Restart-HubCaddy([string]$RootPath) {
+    $taskName = "FullMagValid-Caddy"
+    $wrapper = Join-Path $RootPath "bin\run-caddy.ps1"
+    Assert-HubTask -TaskName $taskName -Wrapper $wrapper
+    $task = Get-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction Stop
+    if (-not $task) { throw "Missing scheduled task: $taskName" }
+    if ($task.State -eq "Running") {
+        Stop-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction Stop
+    }
+    $executable = Join-Path $RootPath "bin\caddy.exe"
+    $lingering = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+        $_.ProcessId -ne $PID -and $_.CommandLine -and (
+            ($_.Name -eq "caddy.exe" -and $_.ExecutablePath -eq $executable) -or
+            ($_.Name -eq "powershell.exe" -and (Test-HubCommandPath $_.CommandLine $wrapper))
+        )
+    })
+    foreach ($process in $lingering) {
+        $running = Get-Process -Id $process.ProcessId -ErrorAction SilentlyContinue
+        if ($running) {
+            Stop-Process -InputObject $running -Force -ErrorAction Stop
+            if (-not $running.WaitForExit(10000)) { throw "Caddy did not stop (PID $($process.ProcessId))." }
+        }
+    }
+    Start-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction Stop
+}
+
 function Repair-CaddyWorkingDirectory([string]$RootPath, [string]$AppDirPath) {
     $runCaddyPath = Join-Path $RootPath "bin\run-caddy.ps1"
     if (-not (Test-Path -LiteralPath $runCaddyPath)) { return }
+    $content = [System.IO.File]::ReadAllText($runCaddyPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+    $escapedAppDir = [regex]::Escape($AppDirPath.Replace("'", "''"))
+    $pattern = "-WorkingDirectory\s+'$escapedAppDir'"
+    if ($content -notmatch $pattern) { return }
+    $safeRoot = $RootPath.Replace("'", "''").Replace('$', '$$')
+    $updated = [regex]::Replace($content, $pattern, "-WorkingDirectory '$safeRoot'", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ($updated -ceq $content) { return }
+    $parseErrs = $null
+    $parseToks = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($updated, [ref]$parseToks, [ref]$parseErrs)
+    if ($parseErrs -and $parseErrs.Count -gt 0) { throw "Invalid repaired run-caddy.ps1." }
+    Assert-HubTask -TaskName "FullMagValid-Caddy" -Wrapper $runCaddyPath
+    $tmpFile = "$runCaddyPath.tmp-$PID"
     try {
-        $content = [System.IO.File]::ReadAllText($runCaddyPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
-        $escapedAppDir = [regex]::Escape($AppDirPath.Replace("'", "''"))
-        $pattern = "-WorkingDirectory\s+'$escapedAppDir'"
-        if ($content -notmatch $pattern) { return }
-        $safeRoot = $RootPath.Replace("'", "''").Replace('$', '$$')
-        $updated = [regex]::Replace($content, $pattern, "-WorkingDirectory '$safeRoot'", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-        if ($updated -ceq $content) { return }
-        $parseErrs = $null
-        $parseToks = $null
-        [void][System.Management.Automation.Language.Parser]::ParseInput($updated, [ref]$parseToks, [ref]$parseErrs)
-        if ($parseErrs -and $parseErrs.Count -gt 0) {
-            Write-UpdaterLog "WARN: Skipping self-heal of bin\run-caddy.ps1 due to PS parse error."
-            return
-        }
-        Assert-HubTask -TaskName "FullMagValid-Caddy" -Wrapper $runCaddyPath
-        $caddyExe = Join-Path $RootPath "bin\caddy.exe"
-        $tmpFile = "$runCaddyPath.tmp-$PID"
         Write-Utf8WithBom -Path $tmpFile -Content $updated
         Move-Item -Force -LiteralPath $tmpFile -Destination $runCaddyPath
-        Write-UpdaterLog "Repaired bin\run-caddy.ps1 WorkingDirectory ($AppDirPath -> $RootPath); restarting FullMagValid-Caddy to release directory lock..."
-        $caddyTask = Get-ScheduledTask -TaskName "FullMagValid-Caddy" -TaskPath "\" -ErrorAction SilentlyContinue
-        if ($caddyTask) {
-            Stop-ScheduledTask -TaskName "FullMagValid-Caddy" -TaskPath "\" -ErrorAction SilentlyContinue
-        }
-        Start-Sleep -Seconds 2
-        try {
-            $lingeringCaddy = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-                $_.ProcessId -ne $PID -and
-                $_.CommandLine -and (
-                    ($_.Name -eq "caddy.exe" -and $_.ExecutablePath -eq $caddyExe) -or
-                    ($_.Name -eq "powershell.exe" -and (Test-HubCommandPath $_.CommandLine $runCaddyPath))
-                )
-            })
-            foreach ($p in $lingeringCaddy) {
-                Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
-                try { Wait-Process -Id $p.ProcessId -Timeout 10 -ErrorAction SilentlyContinue } catch { }
-            }
-        } catch { }
-        Start-Sleep -Seconds 1
-        if ($caddyTask) {
-            Start-ScheduledTask -TaskName "FullMagValid-Caddy" -TaskPath "\"
-        }
-        Start-Sleep -Seconds 2
-    } catch {
-        Write-UpdaterLog "WARN: Could not self-heal bin\run-caddy.ps1: $($_.Exception.Message)"
+    } finally {
+        if (Test-Path -LiteralPath $tmpFile) { Remove-Item -Force -LiteralPath $tmpFile -ErrorAction SilentlyContinue }
     }
+    Write-UpdaterLog "Repaired bin\run-caddy.ps1 WorkingDirectory; restarting FullMagValid-Caddy to release the app directory lock."
+    Restart-HubCaddy -RootPath $RootPath
 }
 
 function Invoke-DirectorySwapOpWithRetry(
@@ -324,51 +324,92 @@ function Invoke-DirectorySwapOpWithRetry(
     }
 }
 
-function Wait-LocalHealth([int]$Port, [int]$MaxSeconds, [string]$ExpectedSha, [long]$MinStartedMs = 0) {
-    $url = "http://127.0.0.1:$Port/api/health"
+function Get-HubHttpsHealthUri([string]$RootPath) {
+    # install-hub.ps1 renders one explicit HTTPS site into the ACL-protected Caddyfile.
+    # Read that resolved address so already-installed Hubs need no new env settings.
+    $path = Join-Path $RootPath "config\Caddyfile"
+    $content = [System.IO.File]::ReadAllText($path)
+    $sites = [regex]::Matches($content, '(?m)^\s*(https://[a-zA-Z0-9.-]+:[0-9]{1,5})[ \t]+\{')
+    if ($sites.Count -ne 1) { throw "Expected one configured HTTPS site in $path." }
+    return [uri]($sites[0].Groups[1].Value + "/api/health")
+}
+
+function Invoke-HubHealthRequest([uri]$Uri, [int]$TimeoutMs) {
+    $request = [Net.HttpWebRequest]::Create($Uri)
+    $request.Proxy = $null
+    $request.KeepAlive = $false
+    $request.AllowAutoRedirect = $false
+    $request.Timeout = $TimeoutMs
+    $request.ReadWriteTimeout = $TimeoutMs
+    try {
+        $response = $request.GetResponse()
+        try {
+            if ([int]$response.StatusCode -ne 200) { return $null }
+            $reader = [IO.StreamReader]::new($response.GetResponseStream())
+            try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+        } finally { $response.Dispose() }
+    } catch [Net.WebException] {
+        if ($_.Exception.Response) { $_.Exception.Response.Dispose() }
+        throw
+    }
+}
+
+function Wait-HubHealth([uri]$Uri, [int]$MaxSeconds, [string]$ExpectedSha, $NotBefore, $MatchStartedAt) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $deadlineMs = $MaxSeconds * 1000
-    while ($clock.ElapsedMilliseconds -lt $deadlineMs) {
+    do {
         try {
-            $request = [Net.HttpWebRequest]::Create($url)
-            $request.Proxy = $null
-            $request.KeepAlive = $false
-            $request.AllowAutoRedirect = $false
-            $request.Timeout = [Math]::Max(1, [Math]::Min(2500, [int]($deadlineMs - $clock.ElapsedMilliseconds)))
-            $request.ReadWriteTimeout = $request.Timeout
-            $response = $request.GetResponse()
-            try {
-                $reader = [IO.StreamReader]::new($response.GetResponseStream())
-                try {
-                    $health = $reader.ReadToEnd() | ConvertFrom-Json
-                } finally {
-                    $reader.Dispose()
+            $timeout = [Math]::Max(1, [Math]::Min(2500, [int]($deadlineMs - $clock.ElapsedMilliseconds)))
+            $body = Invoke-HubHealthRequest -Uri $Uri -TimeoutMs $timeout | ConvertFrom-Json -ErrorAction Stop
+            # The stamp is read from disk on every request. An old process can see
+            # a new stamp, so verify its actual startup time on both endpoints.
+            if ($body.service -ceq "fullmagvalid-portal" -and $body.status -ceq "ok" -and
+                (-not $ExpectedSha -or $body.hub_commit_sha -eq $ExpectedSha)) {
+                $startedAt = [DateTimeOffset]$body.started_at
+                if ($startedAt -gt [DateTimeOffset]::MinValue -and
+                    ($null -eq $NotBefore -or $startedAt -ge $NotBefore) -and
+                    ($null -eq $MatchStartedAt -or $startedAt -eq $MatchStartedAt)) {
+                    return $startedAt
                 }
-                # The build stamp is read from disk on every request. An old process
-                # could see the new stamp, so also verify its actual startup time.
-                if ([int]$response.StatusCode -eq 200 -and
-                    $health.service -ceq "fullmagvalid-portal" -and $health.status -ceq "ok" -and
-                    (-not $ExpectedSha -or $health.hub_commit_sha -eq $ExpectedSha) -and
-                    ([DateTimeOffset]$health.started_at).ToUnixTimeMilliseconds() -ge $MinStartedMs) {
-                    return $true
-                }
-            } finally {
-                $response.Dispose()
             }
-        } catch [Net.WebException] {
-            if ($_.Exception.Response) { $_.Exception.Response.Dispose() }
         } catch { }
         $remaining = [int]($deadlineMs - $clock.ElapsedMilliseconds)
         if ($remaining -gt 0) { Start-Sleep -Milliseconds ([Math]::Min(400, $remaining)) }
+    } while ($clock.ElapsedMilliseconds -lt $deadlineMs)
+    return $null
+}
+
+function Confirm-HubReadiness([string]$RootPath, [int]$InternalPort, [uri]$HttpsUri, [int]$MaxSeconds, [string]$ExpectedSha, $NotBefore) {
+    $localUri = "http://127.0.0.1:$InternalPort/api/health"
+    $startedAt = Wait-HubHealth -Uri $localUri -MaxSeconds $MaxSeconds -ExpectedSha $ExpectedSha -NotBefore $NotBefore
+    if ($null -eq $startedAt) {
+        Write-UpdaterLog "ERROR: Hub loopback health did not confirm the expected process on port $InternalPort."
+        return $false
     }
-    return $false
+    Write-UpdaterLog "Hub loopback health confirmed process started at $startedAt; verifying $HttpsUri."
+    $proxyStartedAt = Wait-HubHealth -Uri $HttpsUri -MaxSeconds ([Math]::Min(5, $MaxSeconds)) -ExpectedSha $ExpectedSha -MatchStartedAt $startedAt
+    if ($null -eq $proxyStartedAt) {
+        try {
+            Restart-HubCaddy -RootPath $RootPath
+        } catch {
+            Write-UpdaterLog "ERROR: Could not restart FullMagValid-Caddy: $($_.Exception.Message)"
+            return $false
+        }
+        $proxyStartedAt = Wait-HubHealth -Uri $HttpsUri -MaxSeconds $MaxSeconds -ExpectedSha $ExpectedSha -MatchStartedAt $startedAt
+        if ($null -eq $proxyStartedAt) {
+            Write-UpdaterLog "ERROR: Hub HTTPS health did not confirm the same process after restarting Caddy."
+            return $false
+        }
+    }
+    Write-UpdaterLog "Hub HTTPS health confirmed the same process: $HttpsUri."
+    return $true
 }
 
 function Start-HubServer([int]$Port, [string]$ExpectedSha, [int]$MaxSeconds = 30) {
     Assert-HubTask -TaskName "FullMagValid-Server" -Wrapper (Join-Path $DataRoot "bin\run-server.ps1")
     $startedMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     Start-ScheduledTask -TaskName "FullMagValid-Server" -TaskPath "\" | Out-Null
-    return Wait-LocalHealth -Port $Port -ExpectedSha $ExpectedSha -MinStartedMs $startedMs -MaxSeconds $MaxSeconds
+    return Confirm-HubReadiness -RootPath $DataRoot -InternalPort $Port -HttpsUri $script:HttpsUri -MaxSeconds $MaxSeconds -ExpectedSha $ExpectedSha -NotBefore ([DateTimeOffset]::FromUnixTimeMilliseconds($startedMs))
 }
 
 function Remove-HubTree([string]$Path) {
@@ -413,7 +454,7 @@ function Restore-InterruptedHub([string]$RootPath, [int]$Port, [string]$Interrup
     if ($InterruptedTarget -notmatch '^[a-f0-9]{40}$') { return }
     $stamp = Read-JsonSafe (Join-Path $live ".hub-build.json")
     $expected = if ($stamp) { $stamp.commit_sha } else { $null }
-    if (Wait-LocalHealth -Port $Port -ExpectedSha $expected -MaxSeconds 5) { return }
+    if (Confirm-HubReadiness -RootPath $RootPath -InternalPort $Port -HttpsUri $script:HttpsUri -ExpectedSha $expected -MaxSeconds 5) { return }
     if ($expected -eq $InterruptedTarget -and (Test-Path -LiteralPath (Join-Path $RootPath "app-prev"))) {
         $script:TargetSha = $InterruptedTarget
         Restore-PreviousHub -RootPath $RootPath -Port $Port -FailedSha $InterruptedTarget
@@ -516,8 +557,8 @@ function Confirm-SwapDeadline([TimeSpan]$Elapsed) {
     $task = Get-ScheduledTask -TaskName "FullMagValid-Updater" -TaskPath "\" -ErrorAction SilentlyContinue
     if (-not $task -or -not $task.Settings.ExecutionTimeLimit) { return }
     $limit = [Xml.XmlConvert]::ToTimeSpan($task.Settings.ExecutionTimeLimit)
-    # Reserve both startup probes, four retried directory moves and service control.
-    if ($limit -gt [TimeSpan]::Zero -and ($limit - $Elapsed).TotalSeconds -lt 180) {
+    # Reserve loopback + HTTPS for startup and rollback, Caddy recovery and four retried moves.
+    if ($limit -gt [TimeSpan]::Zero -and ($limit - $Elapsed).TotalSeconds -lt 300) {
         throw "Task Scheduler leaves insufficient time to switch and roll back safely. The current Hub is still running."
     }
 }
@@ -533,7 +574,7 @@ function Switch-HubBuild([string]$RootPath, [int]$Port, [string]$TargetSha, [str
         throw "Missing installed Hub entrypoint. Preserving app-prev."
     }
     if (Test-Path -LiteralPath $previous) {
-        if (-not (Wait-LocalHealth -Port $Port -ExpectedSha $InstalledSha -MaxSeconds 10)) {
+        if (-not (Confirm-HubReadiness -RootPath $RootPath -InternalPort $Port -HttpsUri $script:HttpsUri -ExpectedSha $InstalledSha -MaxSeconds 10)) {
             throw "Cannot verify the current Hub. Preserving app-prev."
         }
         Remove-HubTree -Path $previous
@@ -557,7 +598,7 @@ function Switch-HubBuild([string]$RootPath, [int]$Port, [string]$TargetSha, [str
         if (-not (Start-HubServer -Port $Port -ExpectedSha $TargetSha)) {
             $serverLog = Join-Path $RootPath "logs\server.err.log"
             $details = (Get-Content -LiteralPath $serverLog -Tail 25 -ErrorAction SilentlyContinue) -join [Environment]::NewLine
-            throw "Nowa wersja ($short) nie przeszla healthchecku w 30 s.$([Environment]::NewLine)$details"
+            throw "Nowa wersja ($short) nie przeszla healthchecku API lub HTTPS.$([Environment]::NewLine)$details"
         }
     } catch {
         $reason = $_.Exception.Message
@@ -690,6 +731,7 @@ try {
     } else {
         4180
     }
+    $script:HttpsUri = Get-HubHttpsHealthUri -RootPath $DataRoot
     $interrupted = if ($existingStatus -and $existingStatus.state -in @("swapping", "verifying")) {
         $existingStatus.target_sha
     } else { $null }
@@ -740,11 +782,12 @@ try {
     }
 
     if (-not $Force -and $installedSha -and ($installedSha -eq $targetSha)) {
-        if (-not (Wait-LocalHealth -Port $internalPort -ExpectedSha $installedSha -MaxSeconds 10)) {
-            throw "Hub stamp matches the requested version, but the service is not healthy."
+        Repair-CaddyWorkingDirectory -RootPath $DataRoot -AppDirPath $appDir
+        if (-not (Confirm-HubReadiness -RootPath $DataRoot -InternalPort $internalPort -HttpsUri $script:HttpsUri -MaxSeconds 25 -ExpectedSha $targetSha)) {
+            throw "Installed build $shortSha matches remote HEAD but Hub loopback/HTTPS readiness failed."
         }
         Sync-InstalledUpdaterScript -AppDirPath $appDir -RootPath $DataRoot
-        Write-UpdaterLog "Hub is already running $branch @ $shortSha; nothing to update."
+        Write-UpdaterLog "Hub is already running $branch @ $shortSha and both health checks passed."
         $script:FailedTargetSha = $null
         Save-UpdateStatus -State "up_to_date" -Finished $true
         exit 0
@@ -866,7 +909,7 @@ try {
     Repair-CaddyWorkingDirectory -RootPath $DataRoot -AppDirPath $appDir
     Switch-HubBuild -RootPath $DataRoot -Port $internalPort -TargetSha $targetSha -InstalledSha $installedSha
     Sync-InstalledUpdaterScript -AppDirPath $appDir -RootPath $DataRoot
-    Write-UpdaterLog "SUCCESS: FullMagValid Hub updated to $branch @ $shortSha and passed healthcheck."
+    Write-UpdaterLog "SUCCESS: FullMagValid Hub updated to $branch @ $shortSha and passed loopback and HTTPS health checks."
     $script:FailedTargetSha = $null
     Save-UpdateStatus -State "succeeded" -Finished $true
     exit 0
