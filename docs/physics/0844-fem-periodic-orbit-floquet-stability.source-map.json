@@ -896,6 +896,18 @@
       "path": "backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp",
       "symbol": "void test_periodic_demag_weak_form",
       "responsibility": "Sprawdza przyrost pola P1 i P2 z dokładnych całek elementowych dla Γ, małego Q i obu znaków Q."
+    },
+    {
+      "id": "signed-q-realification",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "bool solve_dense_spectrum",
+      "responsibility": "Rozdziela widmo ustalonego Q od sprzężonej kopii w rzeczywistej macierzy i sprawdza każdą parę na pierwotnym operatorze."
+    },
+    {
+      "id": "test-signed-q-realification",
+      "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
+      "symbol": "near_gamma_preserves_signed_complex_bloch_exponents",
+      "responsibility": "Sprawdza oba wykładniki dla analitycznego zespolonego pola przy małych dodatnich i ujemnych Q."
     }
   ],
   "public_api": {

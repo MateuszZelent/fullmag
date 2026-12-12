@@ -1982,9 +1982,38 @@ bool solve_dense_spectrum(
     const std::vector<Complex> isolated = reflector.empty()
         ? std::vector<Complex>{} : isolate_phase_mode(hill_matrix, reflector);
     const auto &solve_matrix = reflector.empty() ? hill_matrix : isolated;
+    // Realification includes both L_Q and conj(L_Q). Near Gamma their nearly
+    // coincident eigenvalues can mix, leaving a tiny projection of the wrong
+    // sector which still passes a residual check after normalization. Shift
+    // the two channels into disjoint half-planes, including at a degeneracy.
+    double separation = 0.0;
+    if (problem.fixed_q_bloch) {
+        double bound = omega;
+        for (std::size_t row = 0u; row < complex_dimension; ++row) {
+            double row_sum = 0.0;
+            for (std::size_t column = 0u; column < complex_dimension; ++column) {
+                row_sum += std::abs(solve_matrix[row * complex_dimension + column]);
+            }
+            if (!std::isfinite(row_sum)) {
+                error = "fixed-Q Hill matrix has a non-finite row norm";
+                return false;
+            }
+            bound = std::max(bound, row_sum);
+        }
+        // |Im(mu)| <= ||L_Q||_inf. Each shifted channel has a gap >= bound
+        // from the real axis. No physical exponent or Fourier index changes.
+        separation = 2.0 * bound;
+        if (!std::isfinite(separation + bound)) {
+            error = "fixed-Q Hill realification exceeds the spectral range";
+            return false;
+        }
+    }
     for (std::size_t row = 0u; row < complex_dimension; ++row) {
         for (std::size_t column = 0u; column < complex_dimension; ++column) {
-            const Complex value = solve_matrix[row * complex_dimension + column];
+            Complex value = solve_matrix[row * complex_dimension + column];
+            if (row == column) {
+                value += Complex(0.0, separation);
+            }
             set_realified(row, column, value.real());
             set_realified(row, column + complex_dimension, -value.imag());
             set_realified(row + complex_dimension, column, value.imag());
@@ -2030,7 +2059,8 @@ bool solve_dense_spectrum(
     out = {};
     out.complex_dimension = complex_dimension;
     out.harmonics = harmonics;
-    out.raw_candidates.reserve(static_cast<std::size_t>(converged));
+    out.raw_candidates.reserve(problem.fixed_q_bloch ? complex_dimension :
+                               static_cast<std::size_t>(converged));
     for (PetscInt index = 0; index < converged; ++index) {
         if (interrupted(problem)) {
             error = "Floquet-Hill solve interrupted while extracting dense EPS eigenpairs";
@@ -2044,9 +2074,18 @@ bool solve_dense_spectrum(
             error = "SLEPc failed to return a realified Hill eigenpair";
             return false;
         }
+        const double eigen_imag = static_cast<double>(PetscRealPart(ki));
+        if (problem.fixed_q_bloch) {
+            if (!std::isfinite(eigen_imag) || std::abs(eigen_imag) < 0.25 * separation) {
+                error = "fixed-Q Hill realification failed to separate the two channels";
+                return false;
+            }
+            if (eigen_imag < 0.0) {
+                continue;
+            }
+        }
         const Complex eigenvalue(
-            static_cast<double>(PetscRealPart(kr)),
-            static_cast<double>(PetscRealPart(ki)));
+            static_cast<double>(PetscRealPart(kr)), eigen_imag - separation);
         const PetscScalar *real_values = nullptr;
         const PetscScalar *imag_values = nullptr;
         if (VecGetArrayRead(resources.eigenvector_real, &real_values) != PETSC_SUCCESS ||
@@ -2096,7 +2135,7 @@ bool solve_dense_spectrum(
         // allows independent vectors in a degenerate eigenspace even when one
         // valid projection has substantially smaller norm than the other.
         std::vector<Complex> mode_plus(complex_dimension);
-        std::vector<Complex> mode_minus(complex_dimension);
+        std::vector<Complex> mode_minus(problem.fixed_q_bloch ? 0u : complex_dimension);
         for (std::size_t mode = 0u; mode < mode_count; ++mode) {
             const std::size_t reversed_mode = mode_count - 1u - mode;
             for (std::size_t component = 0u; component < dof; ++component) {
@@ -2164,10 +2203,19 @@ bool solve_dense_spectrum(
             out.raw_candidates.push_back(std::move(candidate));
         };
         if (problem.fixed_q_bloch) {
-            if (plus_valid) {
-                append_projected_candidate(
-                    std::move(mode_plus), plus_norm, plus_residual);
+            // The retained eigenspace has lower = -i*upper, so its physical
+            // projection must have norm ||z||/sqrt(2), well above the floor.
+            if (!plus_valid || plus_norm < 0.5 * realified_norm) {
+                char diagnostic[384]{};
+                std::snprintf(diagnostic, sizeof(diagnostic),
+                    "fixed-Q Hill projection rejected: mu=(%.6e, %.6e), "
+                    "||z||=%.6e, ||p+||=%.6e, residual=%.6e (tol %.6e)",
+                    eigenvalue.real(), eigenvalue.imag(), realified_norm,
+                    plus_norm, plus_residual, problem.hill_residual_rtol);
+                error = diagnostic;
+                return false;
             }
+            append_projected_candidate(std::move(mode_plus), plus_norm, plus_residual);
             continue;
         }
         if (!plus_valid && !minus_valid) {
@@ -2198,6 +2246,10 @@ bool solve_dense_spectrum(
     }
     if (!error_handler.pop()) {
         error = "PETSc error-handler cleanup failed after Floquet-Hill eigensolve";
+        return false;
+    }
+    if (problem.fixed_q_bloch && out.raw_candidates.size() != complex_dimension) {
+        error = "fixed-Q Hill realification did not recover a complete physical spectrum";
         return false;
     }
     if (out.raw_candidates.empty()) {
@@ -2398,8 +2450,6 @@ double fixed_q_vector_mismatch(
     std::size_t refined_harmonics,
     long long harmonic_shift = 0)
 {
-    const std::size_t common_harmonics =
-        std::min(coarse_harmonics, refined_harmonics);
     const std::size_t coarse_modes = 2u * coarse_harmonics + 1u;
     const std::size_t refined_modes = 2u * refined_harmonics + 1u;
     if (coarse.vector.size() != dof * coarse_modes ||

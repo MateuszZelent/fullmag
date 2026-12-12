@@ -803,6 +803,79 @@ bool periodic_cell_driven_orbit_keeps_signed_q_and_never_claims_goldstone()
     return passed;
 }
 
+bool near_gamma_preserves_signed_complex_bloch_exponents()
+{
+    using namespace fullmag::fem::nonlinear;
+    using C = std::complex<double>;
+    // m = z is exact even with a longitudinal pump. In units gamma = omega = 1,
+    // the two transverse circular polarizations diagonalize both J = z cross
+    // and the Hermitian perturbation i*q*J. The pump averages to zero.
+    constexpr double h = 0.37;
+    constexpr double damping = 0.024;
+    const auto orbit = circular_orbit(0.0);
+    std::array<double, kPhaseCount> phases{};
+    for (std::size_t phase = 0u; phase < kPhaseCount; ++phase) {
+        phases[phase] = kTwoPi * static_cast<double>(phase) /
+            static_cast<double>(kPhaseCount);
+    }
+    const double alpha[1]{damping};
+    StaticField field{{0.0, 0.0, h}};
+    FloquetHillProblem problem{};
+    problem.spin_count = 1u;
+    problem.phase_count = kPhaseCount;
+    problem.hill_harmonics = 3u;
+    problem.num_exponents = 2u;
+    problem.phase_rad = phases.data();
+    problem.orbit_m_aos = orbit.data();
+    problem.alpha_by_spin = alpha;
+    problem.gamma0_m_per_a_s = 1.0;
+    problem.angular_frequency_rad_s = 1.0;
+    problem.orbit_kind = FloquetHillOrbitKind::driven_2b;
+    problem.drive_cos_a_per_m_xyz = {0.0, 0.0, 1.0e-3};
+    problem.field = {&field, evaluate_static_field};
+    problem.fixed_q_bloch = true;
+    problem.periodic_cell_bloch = true;
+    problem.periodic_cell_bloch_field = {
+        nullptr, [](void *, const double q[3], std::size_t count, std::size_t spins,
+                    const double *, const double *, const C *dm, C *dh,
+                    char *, std::size_t) noexcept {
+            if (spins != 1u) {
+                return false;
+            }
+            const C iq(0.0, q[0]);
+            for (std::size_t i = 0u; i < 3u * count; i += 3u) {
+                dh[i] = -iq * dm[i + 1u];
+                dh[i + 1u] = iq * dm[i];
+                dh[i + 2u] = 0.0;
+            }
+            return true;
+        }};
+    for (const double q : {0.0, 1.0e-9, -1.0e-9, 5.0e-8, -5.0e-8, 1.0e-6, -1.0e-6}) {
+        problem.periodic_cell_modulation_q_xyz_rad_per_m = {q, 0.0, 0.0};
+        FloquetHillResult result{};
+        std::array<char, 512> error{};
+        const auto status = solve_floquet_hill(problem, &result, error.data(), error.size());
+        if (!check(status == FloquetHillStatus::success && result.certified &&
+                   result.exponents_s_inv.size() == 2u && !result.goldstone_checked,
+                   "near-Gamma forced Bloch problem must certify two physical modes")) {
+            report_diagnostics("near-Gamma signed Q", status, result, error.data());
+            return false;
+        }
+        for (const double sign : {-1.0, 1.0}) {
+            const C expected = C(-damping, sign) * (h + sign * q) /
+                (1.0 + damping * damping);
+            if (!check(std::any_of(result.exponents_s_inv.begin(), result.exponents_s_inv.end(),
+                           [expected](C mu) { return std::abs(mu - expected) < 1.0e-11; }),
+                       "the other realification channel cannot supply a signed-Q exponent")) {
+                std::fprintf(stderr, "q=%.12g expected=(%.14g, %.14g)\n",
+                             q, expected.real(), expected.imag());
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -826,9 +899,10 @@ int main(int argc, char **argv)
         fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma();
     const bool periodic_cell_passed =
         periodic_cell_driven_orbit_keeps_signed_q_and_never_claims_goldstone();
+    const bool near_gamma_passed = near_gamma_preserves_signed_complex_bloch_exponents();
     const bool passed = subspace_passed && autonomous_passed && shear_passed &&
         phase_vector_passed && driven_passed && stationary_passed &&
-        fixed_q_passed && periodic_cell_passed;
+        fixed_q_passed && periodic_cell_passed && near_gamma_passed;
     if (passed) {
         std::fprintf(stdout, "PASS: fem_floquet_hill_phase_vector_and_multipliers\n");
     }
