@@ -317,20 +317,6 @@ function Invoke-DirectorySwapOpWithRetry(
     }
 }
 
-function Wait-LocalHealth([int]$Port, [int]$MaxSeconds) {
-    $url = "http://127.0.0.1:$Port/api/health"
-    for ($i = 0; $i -lt $MaxSeconds; $i++) {
-        Start-Sleep -Seconds 1
-        try {
-            $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 3
-            if ($resp.StatusCode -eq 200) {
-                return $true
-            }
-        } catch { }
-    }
-    return $false
-}
-
 function Get-HubHttpsHealthUri([string]$RootPath) {
     # install-hub.ps1 renders one explicit HTTPS site into the ACL-protected Caddyfile.
     # Read that resolved address so already-installed Hubs need no new env settings.
@@ -341,37 +327,52 @@ function Get-HubHttpsHealthUri([string]$RootPath) {
     return [uri]($sites[0].Groups[1].Value + "/api/health")
 }
 
-function Wait-HubHttpsHealth([uri]$Uri, [int]$MaxSeconds) {
+function Wait-HubHealth([uri]$Uri, [int]$MaxSeconds, [string]$ExpectedSha, $NotBefore, $MatchStartedAt) {
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
     do {
         try {
             $resp = Invoke-WebRequest -Uri $Uri -UseBasicParsing -TimeoutSec 3 -MaximumRedirection 0
-            if ($resp.StatusCode -eq 200) { return $true }
+            if ($resp.StatusCode -eq 200) {
+                $body = ConvertFrom-Json -InputObject $resp.Content -ErrorAction Stop
+                if ($body.service -eq "fullmagvalid-portal" -and $body.status -eq "ok" -and
+                    (-not $ExpectedSha -or $body.hub_commit_sha -eq $ExpectedSha)) {
+                    $startedAt = [DateTimeOffset]$body.started_at
+                    if ($startedAt -gt [DateTimeOffset]::MinValue -and
+                        ($null -eq $NotBefore -or $startedAt -ge $NotBefore) -and
+                        ($null -eq $MatchStartedAt -or $startedAt -eq $MatchStartedAt)) {
+                        return $startedAt
+                    }
+                }
+            }
         } catch { }
         Start-Sleep -Seconds 1
     } while ($timer.Elapsed.TotalSeconds -lt $MaxSeconds)
-    return $false
+    return $null
 }
 
-function Confirm-HubReadiness([string]$RootPath, [int]$InternalPort, [uri]$HttpsUri, [int]$MaxSeconds) {
-    if (-not (Wait-LocalHealth -Port $InternalPort -MaxSeconds $MaxSeconds)) {
-        Write-UpdaterLog "ERROR: Hub loopback health did not return HTTP 200 on port $InternalPort."
+function Confirm-HubReadiness([string]$RootPath, [int]$InternalPort, [uri]$HttpsUri, [int]$MaxSeconds, [string]$ExpectedSha, $NotBefore) {
+    $localUri = "http://127.0.0.1:$InternalPort/api/health"
+    $startedAt = Wait-HubHealth -Uri $localUri -MaxSeconds $MaxSeconds -ExpectedSha $ExpectedSha -NotBefore $NotBefore
+    if ($null -eq $startedAt) {
+        Write-UpdaterLog "ERROR: Hub loopback health did not confirm the expected process on port $InternalPort."
         return $false
     }
-    Write-UpdaterLog "Hub loopback health returned HTTP 200; verifying $HttpsUri."
-    if (-not (Wait-HubHttpsHealth -Uri $HttpsUri -MaxSeconds 5)) {
+    Write-UpdaterLog "Hub loopback health confirmed process started at $startedAt; verifying $HttpsUri."
+    $proxyStartedAt = Wait-HubHealth -Uri $HttpsUri -MaxSeconds ([Math]::Min(5, $MaxSeconds)) -ExpectedSha $ExpectedSha -MatchStartedAt $startedAt
+    if ($null -eq $proxyStartedAt) {
         try {
             Restart-HubCaddy -RootPath $RootPath
         } catch {
             Write-UpdaterLog "ERROR: Could not restart FullMagValid-Caddy: $($_.Exception.Message)"
             return $false
         }
-        if (-not (Wait-HubHttpsHealth -Uri $HttpsUri -MaxSeconds $MaxSeconds)) {
-            Write-UpdaterLog "ERROR: Hub HTTPS health did not return HTTP 200 after restarting Caddy."
+        $proxyStartedAt = Wait-HubHealth -Uri $HttpsUri -MaxSeconds $MaxSeconds -ExpectedSha $ExpectedSha -MatchStartedAt $startedAt
+        if ($null -eq $proxyStartedAt) {
+            Write-UpdaterLog "ERROR: Hub HTTPS health did not confirm the same process after restarting Caddy."
             return $false
         }
     }
-    Write-UpdaterLog "Hub HTTPS health returned HTTP 200: $HttpsUri."
+    Write-UpdaterLog "Hub HTTPS health confirmed the same process: $HttpsUri."
     return $true
 }
 
@@ -514,7 +515,7 @@ try {
 
     if (-not $Force -and $installedSha -and ($installedSha -eq $targetSha)) {
         Repair-CaddyWorkingDirectory -RootPath $DataRoot -AppDirPath $appDir
-        if (-not (Confirm-HubReadiness -RootPath $DataRoot -InternalPort $internalPort -HttpsUri $script:HttpsUri -MaxSeconds 25)) {
+        if (-not (Confirm-HubReadiness -RootPath $DataRoot -InternalPort $internalPort -HttpsUri $script:HttpsUri -MaxSeconds 25 -ExpectedSha $targetSha)) {
             throw "Installed build $shortSha matches remote HEAD but Hub loopback/HTTPS readiness failed."
         }
         Write-UpdaterLog "Hub is already running $branch @ $shortSha and both health checks passed."
@@ -688,12 +689,13 @@ try {
         & icacls $appDir /reset /T /C /Q
     } "Failed to normalize ACLs on $appDir" -MaxOkExitCode 1 | Out-Null
 
+    $newStart = [DateTimeOffset]::FromUnixTimeMilliseconds([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
     Start-ScheduledTask -TaskName "FullMagValid-Server"
     $script:ServerStoppedForSwap = $false
 
     # 6. Verify health and auto-rollback if new version fails to start cleanly
     Save-UpdateStatus -State "verifying"
-    $healthy = Confirm-HubReadiness -RootPath $DataRoot -InternalPort $internalPort -HttpsUri $script:HttpsUri -MaxSeconds 30
+    $healthy = Confirm-HubReadiness -RootPath $DataRoot -InternalPort $internalPort -HttpsUri $script:HttpsUri -MaxSeconds 30 -ExpectedSha $targetSha -NotBefore $newStart
 
     if ($healthy) {
         Sync-InstalledUpdaterScript -AppDirPath $appDir -RootPath $DataRoot
@@ -724,9 +726,10 @@ try {
         Invoke-DirectorySwapOpWithRetry -Label "restore app-prev -> app" -RootPath $DataRoot -Operation {
             Move-Item -LiteralPath $appPrevDir -Destination $appDir
         }
+        $rollbackStart = [DateTimeOffset]::FromUnixTimeMilliseconds([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
         Start-ScheduledTask -TaskName "FullMagValid-Server"
         $script:ServerStoppedForSwap = $false
-        $restoredOk = Confirm-HubReadiness -RootPath $DataRoot -InternalPort $internalPort -HttpsUri $script:HttpsUri -MaxSeconds 25
+        $restoredOk = Confirm-HubReadiness -RootPath $DataRoot -InternalPort $internalPort -HttpsUri $script:HttpsUri -MaxSeconds 25 -ExpectedSha $installedSha -NotBefore $rollbackStart
         $script:FailedTargetSha = $targetSha
         $rbMsg = if ($restoredOk) {
             "Nowa wersja ($shortSha) nie przeszla kontroli loopback/HTTPS - automatycznie przywrocono poprzednia dzialajaca wersje."
@@ -758,8 +761,9 @@ try {
     if ($script:ServerStoppedForSwap -and (Test-Path -LiteralPath (Join-Path $appDir "portal\api\dist\main.js"))) {
         try {
             Write-UpdaterLog "Restarting FullMagValid-Server after failed update so Hub stays online..."
+            $recoveryStart = [DateTimeOffset]::FromUnixTimeMilliseconds([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
             Start-ScheduledTask -TaskName "FullMagValid-Server"
-            $recoveredOk = Confirm-HubReadiness -RootPath $DataRoot -InternalPort $script:InternalPort -HttpsUri $script:HttpsUri -MaxSeconds 20
+            $recoveredOk = Confirm-HubReadiness -RootPath $DataRoot -InternalPort $script:InternalPort -HttpsUri $script:HttpsUri -MaxSeconds 20 -NotBefore $recoveryStart
             Write-UpdaterLog "Post-failure FullMagValid-Server recovery healthcheck: recoveredOk=$recoveredOk"
         } catch {
             Write-UpdaterLog "ERROR: Could not restart FullMagValid-Server after failure: $($_.Exception.Message)"
