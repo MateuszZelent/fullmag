@@ -137,6 +137,10 @@ import {
   type ScheduleInput,
   type ScheduleOccurrenceRecord,
   type ScheduleTickResult,
+  type ScientificReviewKind,
+  type ScientificReviewRecord,
+  type SecurityAuditActorKind,
+  type SecurityAuditLogEntry,
   type SolverDevice,
   type SolverDiscretization,
   type SolverEngineKind,
@@ -194,7 +198,7 @@ import {
 } from "@testlab/verification";
 
 import { ActivityTouchBuffer, type ActivityTouchFlushResult } from "./activity-touch-buffer.js";
-import { buildScenarioVersionDiff } from "./diff.js";
+import { buildScenarioVersionDiff, computeCriteriaDiffHash } from "./diff.js";
 import {
   ConflictError,
   ForbiddenError,
@@ -386,7 +390,14 @@ function resolveScenarioTaxonomy(
 export interface CreateScenarioVersionResult {
   readonly scenario: ScenarioDetailRecord;
   readonly version: ScenarioVersionRecord;
+  readonly version_id: string;
   readonly reused: boolean;
+}
+
+export interface SecurityAuditContext {
+  readonly actor_kind?: SecurityAuditActorKind;
+  readonly actor_id?: string;
+  readonly ip_address?: string | null;
 }
 
 const VALID_VERDICTS: ReadonlySet<Verdict> = new Set<Verdict>([
@@ -1893,7 +1904,7 @@ export class TestLabStore {
     const params: (string | number | null)[] = [];
 
     if (filter.include_archived === false) {
-      clauses.push("archived_at IS NULL");
+      clauses.push("archived_at IS NULL AND status <> 'archived'");
     }
 
     if (filter.catalog_tier) {
@@ -2004,10 +2015,15 @@ export class TestLabStore {
     return row ? this.mapVersion(row) : null;
   }
 
-  deleteScenario(scenarioId: string): { deleted: boolean; scenario_id: string; removed_runs: number } {
+  deleteScenario(
+    scenarioId: string,
+    audit?: SecurityAuditContext,
+  ): { deleted: boolean; scenario_id: string; removed_runs: number } {
     const existing = this.db
-      .prepare("SELECT scenario_id FROM scenarios WHERE scenario_id = ?")
-      .get(scenarioId) as { scenario_id: string } | undefined;
+      .prepare("SELECT scenario_id, catalog_managed, catalog_tier FROM scenarios WHERE scenario_id = ?")
+      .get(scenarioId) as
+      | { scenario_id: string; catalog_managed?: number | null; catalog_tier?: string | null }
+      | undefined;
     if (!existing) {
       throw new NotFoundError(`Scenariusz '${scenarioId}' nie istnieje.`);
     }
@@ -2026,12 +2042,58 @@ export class TestLabStore {
       );
     }
 
+    const catalogManaged = Boolean(Number(existing.catalog_managed ?? 0));
+    const catalogTier: CatalogTier = isCatalogTier(existing.catalog_tier)
+      ? existing.catalog_tier
+      : "exploratory";
+    const hasQualifiedVersion = Boolean(
+      this.db
+        .prepare(
+          "SELECT 1 FROM scenario_versions WHERE scenario_id = ? AND qualification_status = 'qualified' LIMIT 1",
+        )
+        .get(scenarioId),
+    );
+    const hasQualificationHistory = Boolean(
+      this.db
+        .prepare("SELECT 1 FROM version_qualifications WHERE scenario_id = ? LIMIT 1")
+        .get(scenarioId),
+    );
+    const hasActivationHistory = Boolean(
+      this.db
+        .prepare("SELECT 1 FROM version_activations WHERE scenario_id = ? LIMIT 1")
+        .get(scenarioId),
+    );
+    const hasExecutedRunHistory = Boolean(
+      this.db
+        .prepare(
+          `SELECT 1 FROM lab_runs WHERE scenario_id = ? AND status = 'completed'
+           UNION ALL
+           SELECT 1 FROM run_attempts WHERE scenario_id = ? AND (status = 'completed' OR started_at IS NOT NULL)
+           LIMIT 1`,
+        )
+        .get(scenarioId, scenarioId),
+    );
+    if (
+      catalogManaged ||
+      catalogTier !== "exploratory" ||
+      hasQualifiedVersion ||
+      hasQualificationHistory ||
+      hasActivationHistory ||
+      hasExecutedRunHistory
+    ) {
+      throw new ConflictError(
+        `Nie można trwale usunąć scenariusza '${scenarioId}' posiadającego historię kwalifikacyjną lub należącego do bramek katalogowych. Użyj miękkiej archiwizacji (POST /api/scenarios/${scenarioId}/archive).`,
+        "SCENARIO_HISTORY_PROTECTED",
+      );
+    }
+
     const attemptRows = this.db
       .prepare("SELECT attempt_id FROM run_attempts WHERE scenario_id = ?")
       .all(scenarioId) as Array<{ attempt_id: string }>;
     const runCountRow = this.db
       .prepare("SELECT COUNT(*) AS cnt FROM lab_runs WHERE scenario_id = ?")
       .get(scenarioId) as { cnt: number };
+    const removedRuns = Number(runCountRow?.cnt ?? 0);
 
     this.runInTransaction(() => {
       this.db.prepare("DELETE FROM version_activations WHERE scenario_id = ?").run(scenarioId);
@@ -2043,6 +2105,15 @@ export class TestLabStore {
         .prepare("DELETE FROM schedules WHERE target_kind = 'scenario' AND target_id = ?")
         .run(scenarioId);
       this.db.prepare("DELETE FROM scenarios WHERE scenario_id = ?").run(scenarioId);
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "system",
+        actor_id: audit?.actor_id ?? "system",
+        action: "scenario.deleted",
+        target_type: "scenario",
+        target_id: scenarioId,
+        ip_address: audit?.ip_address ?? null,
+        metadata: { removed_runs: removedRuns },
+      });
     });
 
     for (const row of attemptRows) {
@@ -2058,8 +2129,46 @@ export class TestLabStore {
     return {
       deleted: true,
       scenario_id: scenarioId,
-      removed_runs: Number(runCountRow?.cnt ?? 0),
+      removed_runs: removedRuns,
     };
+  }
+
+  archiveScenario(
+    scenarioId: string,
+    archivedBy: string,
+    audit?: SecurityAuditContext,
+  ): ScenarioRecord {
+    const existing = this.db
+      .prepare("SELECT scenario_id FROM scenarios WHERE scenario_id = ?")
+      .get(scenarioId) as { scenario_id: string } | undefined;
+    if (!existing) {
+      throw new NotFoundError(`Scenariusz '${scenarioId}' nie istnieje.`);
+    }
+    const actor = typeof archivedBy === "string" && archivedBy.trim().length > 0 ? archivedBy.trim() : "admin";
+    const now = nowIso();
+    this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `UPDATE scenarios
+              SET status = 'archived', archived_at = ?, archived_by = ?, updated_at = ?
+            WHERE scenario_id = ?`,
+        )
+        .run(now, actor, now, scenarioId);
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? actor,
+        action: "scenario.archived",
+        target_type: "scenario",
+        target_id: scenarioId,
+        ip_address: audit?.ip_address ?? null,
+        metadata: { archived_by: actor, archived_at: now },
+      });
+    });
+    const updated = this.getScenario(scenarioId);
+    if (!updated) {
+      throw new NotFoundError(`Scenariusz '${scenarioId}' nie istnieje.`);
+    }
+    return updated;
   }
 
   private prepareDraftWithInlineReferences(
@@ -2597,6 +2706,7 @@ export class TestLabStore {
     return {
       scenario: updated,
       version,
+      version_id: version.version_id,
       reused: outcome.reused,
     };
   }
@@ -7892,7 +8002,11 @@ export class TestLabStore {
     return run;
   }
 
-  reconcileAttempt(attemptId: string, input: ReconcileAttemptInput): LabRunRecord {
+  reconcileAttempt(
+    attemptId: string,
+    input: ReconcileAttemptInput,
+    audit?: SecurityAuditContext,
+  ): LabRunRecord {
     const allowedStates = new Set(["stopped", "completed", "failed", "not_started"]);
     if (!allowedStates.has(input.confirmed_target_state)) {
       throw new ValidationError(
@@ -8025,6 +8139,19 @@ export class TestLabStore {
       });
 
       this.updateQualificationsForRunInternal(String(attempt.lab_run_id), finalVerdict, now);
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? actor,
+        action: "attempt.reconciled",
+        target_type: "run_attempt",
+        target_id: attemptId,
+        ip_address: audit?.ip_address ?? null,
+        metadata: {
+          lab_run_id: String(attempt.lab_run_id),
+          confirmed_target_state: input.confirmed_target_state,
+          verdict: finalVerdict,
+        },
+      });
       return String(attempt.lab_run_id);
     });
 
@@ -8166,14 +8293,17 @@ export class TestLabStore {
     };
   }
 
-  startAuthoringSession(input: {
-    readonly scenario_id: string;
-    readonly environment_id?: string | null;
-    readonly client_id?: AuthoringClientId;
-    readonly author?: string;
-    readonly max_actions?: number;
-    readonly timeout_s?: number;
-  }): AuthoringSessionRecord {
+  startAuthoringSession(
+    input: {
+      readonly scenario_id: string;
+      readonly environment_id?: string | null;
+      readonly client_id?: AuthoringClientId;
+      readonly author?: string;
+      readonly max_actions?: number;
+      readonly timeout_s?: number;
+    },
+    audit?: SecurityAuditContext,
+  ): AuthoringSessionRecord {
     const scenario = this.getScenario(input.scenario_id);
     if (!scenario) {
       throw new NotFoundError(`Nie znaleziono scenariusza '${input.scenario_id}'.`);
@@ -8263,6 +8393,19 @@ export class TestLabStore {
           expiresAt,
           now,
         );
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? author,
+        action: "authoring_session.started",
+        target_type: "authoring_session",
+        target_id: id,
+        ip_address: audit?.ip_address ?? null,
+        metadata: {
+          scenario_id: scenario.scenario_id,
+          environment_id: resolvedEnv.environment_id,
+          client_id: clientId,
+        },
+      });
       return id;
     });
 
@@ -8560,6 +8703,177 @@ export class TestLabStore {
     return rows.map((r) => this.mapQualification(r));
   }
 
+  markVersionQualifiedForTest(versionId: string): void {
+    const version = this.getVersion(versionId);
+    if (!version) {
+      throw new NotFoundError(`Nie znaleziono wersji '${versionId}'.`);
+    }
+    this.db
+      .prepare("UPDATE scenario_versions SET qualification_status = 'qualified' WHERE version_id = ?")
+      .run(version.version_id);
+  }
+
+  private resolveAuthorUserId(rawCreatedBy: string): string {
+    const trimmed = typeof rawCreatedBy === "string" ? rawCreatedBy.trim() : "";
+    if (!trimmed) return "unknown";
+    const row = this.db
+      .prepare(
+        `SELECT user_id FROM users
+          WHERE user_id = ? OR LOWER(github_login) = LOWER(?)
+          LIMIT 1`,
+      )
+      .get(trimmed, trimmed) as { user_id: string } | undefined;
+    return row ? String(row.user_id) : trimmed;
+  }
+
+  private mapScientificReview(row: Record<string, unknown>): ScientificReviewRecord {
+    return {
+      review_id: String(row.review_id),
+      scenario_id: String(row.scenario_id),
+      version_id: String(row.version_id),
+      review_kind: row.review_kind as ScientificReviewKind,
+      author_user_id: String(row.author_user_id),
+      reviewer_user_id: String(row.reviewer_user_id),
+      rationale: String(row.rationale),
+      diff_hash: String(row.diff_hash),
+      created_at: String(row.created_at),
+    };
+  }
+
+  listScientificReviews(versionId: string): ScientificReviewRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM scientific_reviews WHERE version_id = ? ORDER BY created_at DESC, review_id DESC",
+      )
+      .all(versionId) as Record<string, unknown>[];
+    return rows.map((row) => this.mapScientificReview(row));
+  }
+
+  createScientificReview(
+    input: {
+      readonly scenario_id?: string;
+      readonly version_id: string;
+      readonly review_kind: ScientificReviewKind;
+      readonly reviewer_user_id: string;
+      readonly rationale: string;
+    },
+    audit?: SecurityAuditContext,
+  ): ScientificReviewRecord {
+    if (
+      input.review_kind !== "criteria_change_approval" &&
+      input.review_kind !== "exploratory_fidelity_waiver"
+    ) {
+      throw new ValidationError(
+        "Nieprawidłowa wartość review_kind (dozwolone: criteria_change_approval, exploratory_fidelity_waiver).",
+      );
+    }
+    const rationale = typeof input.rationale === "string" ? input.rationale.trim() : "";
+    if (!rationale) {
+      throw new ValidationError("Pole rationale recenzji naukowej jest wymagane.");
+    }
+    const version = this.getVersion(input.version_id);
+    if (!version) {
+      throw new NotFoundError(`Nie znaleziono wersji '${input.version_id}'.`);
+    }
+    if (
+      typeof input.scenario_id === "string" &&
+      input.scenario_id.trim().length > 0 &&
+      input.scenario_id.trim() !== version.scenario_id
+    ) {
+      throw new ValidationError(
+        `Wersja '${version.version_id}' nie należy do scenariusza '${input.scenario_id}'.`,
+      );
+    }
+    const scenario = this.getScenario(version.scenario_id);
+    if (!scenario) {
+      throw new NotFoundError(`Nie znaleziono scenariusza '${version.scenario_id}'.`);
+    }
+
+    const reviewerKey = typeof input.reviewer_user_id === "string" ? input.reviewer_user_id.trim() : "";
+    if (!reviewerKey) {
+      throw new ForbiddenError("Recenzja naukowa wymaga zidentyfikowanego recenzenta.");
+    }
+    const reviewerRow = this.db
+      .prepare(
+        `SELECT * FROM users
+          WHERE user_id = ? OR LOWER(github_login) = LOWER(?)
+          LIMIT 1`,
+      )
+      .get(reviewerKey, reviewerKey) as Record<string, unknown> | undefined;
+    if (!reviewerRow) {
+      throw new ForbiddenError("Recenzent naukowy musi być zarejestrowanym użytkownikiem Huba.");
+    }
+    const reviewer = this.mapUser(reviewerRow);
+    if (reviewer.rbac_role !== "scientific_reviewer" && reviewer.rbac_role !== "admin") {
+      throw new ForbiddenError(
+        `Rola '${reviewer.rbac_role}' nie posiada uprawnień do wystawiania recenzji naukowych (wymagana: scientific_reviewer lub admin).`,
+      );
+    }
+
+    const authorUserId = this.resolveAuthorUserId(version.created_by);
+    if (
+      reviewer.user_id === authorUserId ||
+      reviewer.github_login.toLowerCase() === version.created_by.trim().toLowerCase()
+    ) {
+      throw new ForbiddenError(
+        "Zasada dwóch par oczu zabrania zatwierdzania własnej wersji badania (reviewer_user_id !== author_user_id).",
+      );
+    }
+
+    const baseVersionId =
+      scenario.active_version_id && scenario.active_version_id !== version.version_id
+        ? scenario.active_version_id
+        : null;
+    const diff = baseVersionId
+      ? this.diffScenarioVersions(version.version_id, baseVersionId)
+      : this.diffScenarioVersions(version.version_id);
+    const diffHash = computeCriteriaDiffHash(diff);
+    const reviewId = `rev_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const now = nowIso();
+
+    this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO scientific_reviews (
+            review_id, scenario_id, version_id, review_kind,
+            author_user_id, reviewer_user_id, rationale, diff_hash, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          reviewId,
+          version.scenario_id,
+          version.version_id,
+          input.review_kind,
+          authorUserId,
+          reviewer.user_id,
+          rationale,
+          diffHash,
+          now,
+        );
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? reviewer.user_id,
+        action: "version.scientific_review_created",
+        target_type: "scenario_version",
+        target_id: version.version_id,
+        ip_address: audit?.ip_address ?? null,
+        metadata: {
+          review_id: reviewId,
+          scenario_id: version.scenario_id,
+          review_kind: input.review_kind,
+          author_user_id: authorUserId,
+          reviewer_user_id: reviewer.user_id,
+          diff_hash: diffHash,
+        },
+      });
+    });
+
+    const created = this.db
+      .prepare("SELECT * FROM scientific_reviews WHERE review_id = ?")
+      .get(reviewId) as Record<string, unknown>;
+    return this.mapScientificReview(created);
+  }
+
   private mapActivation(row: Record<string, unknown>): VersionActivationRecord {
     return {
       activation_id: String(row.activation_id),
@@ -8588,10 +8902,12 @@ export class TestLabStore {
     input: {
       readonly actor?: string;
       readonly actor_role?: ActorRole;
+      readonly actor_rbac_role?: RbacRole;
       readonly expected_previous_version_id?: string | null;
       readonly criteria_review_approved?: boolean;
       readonly reason?: string | null;
     } = {},
+    audit?: SecurityAuditContext,
   ): { scenario: ScenarioDetailRecord; activation: VersionActivationRecord } {
     const role: ActorRole = input.actor_role ?? "activator";
     if (role !== "activator" && role !== "admin") {
@@ -8616,15 +8932,63 @@ export class TestLabStore {
       throw new NotFoundError(`Nie znaleziono scenariusza '${version.scenario_id}'.`);
     }
 
-    const diff = scenarioBefore.active_version_id
-      ? this.diffScenarioVersions(versionId, scenarioBefore.active_version_id)
-      : null;
+    const baseVersionId =
+      scenarioBefore.active_version_id && scenarioBefore.active_version_id !== versionId
+        ? scenarioBefore.active_version_id
+        : null;
+    const diff = baseVersionId ? this.diffScenarioVersions(versionId, baseVersionId) : null;
     const criteriaChanged = diff?.criteria_changed ?? false;
+    const isProtectedGate =
+      scenarioBefore.catalog_tier === "pr_gate" || scenarioBefore.catalog_tier === "release_gate";
 
-    if (criteriaChanged && input.criteria_review_approved !== true) {
-      throw new ConflictError(
-        "Zmiana kryteriów, wzorca lub tolerancji wymaga jawnego zatwierdzenia przeglądu merytorycznego (criteria_review_approved: true).",
-        "CRITERIA_REVIEW_REQUIRED",
+    if (criteriaChanged && diff) {
+      const expectedDiffHash = computeCriteriaDiffHash(diff);
+      const authorUserId = this.resolveAuthorUserId(version.created_by);
+      const reviewRow = this.db
+        .prepare(
+          `SELECT r.review_id, r.reviewer_user_id, u.rbac_role, u.github_login
+             FROM scientific_reviews r
+             JOIN users u ON u.user_id = r.reviewer_user_id
+            WHERE r.scenario_id = ?
+              AND r.version_id = ?
+              AND r.review_kind = 'criteria_change_approval'
+              AND r.diff_hash = ?
+              AND r.reviewer_user_id <> ?
+              AND u.rbac_role IN ('scientific_reviewer', 'admin')
+            ORDER BY r.created_at DESC
+            LIMIT 1`,
+        )
+        .get(version.scenario_id, version.version_id, expectedDiffHash, authorUserId) as
+        | { review_id: string; reviewer_user_id: string; rbac_role: string; github_login: string }
+        | undefined;
+      const hasIndependentScientificReview = Boolean(
+        reviewRow &&
+          reviewRow.github_login.trim().toLowerCase() !== version.created_by.trim().toLowerCase(),
+      );
+
+      if (isProtectedGate) {
+        if (!hasIndependentScientificReview) {
+          throw new ConflictError(
+            "Zmiana kryteriów, wzorca lub tolerancji na bramce pr_gate/release_gate wymaga niezależnej recenzji naukowej w scientific_reviews (zasada dwóch par oczu: reviewer !== author).",
+            "FOUR_EYES_REVIEW_REQUIRED",
+          );
+        }
+      } else if (!hasIndependentScientificReview && input.criteria_review_approved !== true) {
+        throw new ConflictError(
+          "Zmiana kryteriów, wzorca lub tolerancji wymaga jawnego zatwierdzenia przeglądu merytorycznego (criteria_review_approved: true).",
+          "CRITERIA_REVIEW_REQUIRED",
+        );
+      }
+    }
+
+    if (
+      isProtectedGate &&
+      input.actor_rbac_role !== undefined &&
+      input.actor_rbac_role !== "scientific_reviewer" &&
+      input.actor_rbac_role !== "admin"
+    ) {
+      throw new ForbiddenError(
+        `Aktywacja wersji na bramce '${scenarioBefore.catalog_tier}' wymaga roli 'scientific_reviewer' lub 'admin'.`,
       );
     }
 
@@ -8656,7 +9020,7 @@ export class TestLabStore {
       this.db
         .prepare(
           `UPDATE scenarios
-              SET active_version_id = ?, status = 'active', updated_at = ?
+              SET active_version_id = ?, status = 'active', archived_at = NULL, archived_by = NULL, updated_at = ?
             WHERE scenario_id = ?`,
         )
         .run(version.version_id, now, version.scenario_id);
@@ -8679,6 +9043,20 @@ export class TestLabStore {
           input.reason ?? null,
           now,
         );
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? actor,
+        action: "version.activated",
+        target_type: "scenario_version",
+        target_id: version.version_id,
+        ip_address: audit?.ip_address ?? null,
+        metadata: {
+          activation_id: id,
+          scenario_id: version.scenario_id,
+          previous_version_id: currentRow.active_version_id,
+          criteria_changed: criteriaChanged,
+        },
+      });
       return id;
     });
 
@@ -8696,8 +9074,10 @@ export class TestLabStore {
       readonly expected_previous_version_id?: string | null;
       readonly actor?: string;
       readonly actor_role?: ActorRole;
+      readonly actor_rbac_role?: RbacRole;
       readonly reason?: string | null;
     } = {},
+    audit?: SecurityAuditContext,
   ): { scenario: ScenarioDetailRecord; activation: VersionActivationRecord } {
     const role: ActorRole = input.actor_role ?? "activator";
     if (role !== "activator" && role !== "admin") {
@@ -8709,6 +9089,17 @@ export class TestLabStore {
     const scenario = this.getScenario(scenarioId);
     if (!scenario) {
       throw new NotFoundError(`Nie znaleziono scenariusza '${scenarioId}'.`);
+    }
+
+    if (
+      (scenario.catalog_tier === "pr_gate" || scenario.catalog_tier === "release_gate") &&
+      input.actor_rbac_role !== undefined &&
+      input.actor_rbac_role !== "scientific_reviewer" &&
+      input.actor_rbac_role !== "admin"
+    ) {
+      throw new ForbiddenError(
+        `Cofnięcie wersji na bramce '${scenario.catalog_tier}' wymaga roli 'scientific_reviewer' lub 'admin'.`,
+      );
     }
 
     let targetVersionId = input.target_version_id?.trim() || null;
@@ -8768,7 +9159,7 @@ export class TestLabStore {
       this.db
         .prepare(
           `UPDATE scenarios
-              SET active_version_id = ?, status = 'active', updated_at = ?
+              SET active_version_id = ?, status = 'active', archived_at = NULL, archived_by = NULL, updated_at = ?
             WHERE scenario_id = ?`,
         )
         .run(targetVersion.version_id, now, scenarioId);
@@ -8790,6 +9181,19 @@ export class TestLabStore {
           input.reason ?? "Cofnięcie do poprzedniej zakwalifikowanej wersji",
           now,
         );
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? actor,
+        action: "version.rolled_back",
+        target_type: "scenario_version",
+        target_id: targetVersion.version_id,
+        ip_address: audit?.ip_address ?? null,
+        metadata: {
+          activation_id: id,
+          scenario_id: scenarioId,
+          previous_version_id: currentRow.active_version_id,
+        },
+      });
       return id;
     });
 
@@ -10405,7 +10809,18 @@ export class TestLabStore {
     return this.mapUser(created);
   }
 
-  setUserRbacRole(userId: string, rbacRole: RbacRole): UserRecord {
+  listUsers(): UserRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM users ORDER BY created_at ASC")
+      .all() as Record<string, unknown>[];
+    return rows.map((row) => this.mapUser(row));
+  }
+
+  setUserRbacRole(
+    userId: string,
+    rbacRole: RbacRole,
+    audit?: SecurityAuditContext,
+  ): UserRecord {
     if (!isRbacRole(rbacRole)) {
       throw new ValidationError(
         "Nieprawidłowa rola RBAC (dozwolone: viewer, member, scientific_reviewer, admin).",
@@ -10417,11 +10832,30 @@ export class TestLabStore {
     if (!existing) {
       throw new NotFoundError(`Nie znaleziono użytkownika '${userId}'.`);
     }
+    const previousRbacRole: RbacRole = isRbacRole(existing.rbac_role)
+      ? existing.rbac_role
+      : existing.role === "admin"
+        ? "admin"
+        : "member";
     const legacyRole: HubUserRole = rbacRole === "admin" ? "admin" : "member";
     const now = nowIso();
-    this.db
-      .prepare("UPDATE users SET rbac_role = ?, role = ?, updated_at = ? WHERE user_id = ?")
-      .run(rbacRole, legacyRole, now, userId);
+    this.runInTransaction(() => {
+      this.db
+        .prepare("UPDATE users SET rbac_role = ?, role = ?, updated_at = ? WHERE user_id = ?")
+        .run(rbacRole, legacyRole, now, userId);
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "system",
+        actor_id: audit?.actor_id ?? "system",
+        action: "user.role_updated",
+        target_type: "user",
+        target_id: userId,
+        ip_address: audit?.ip_address ?? null,
+        metadata: {
+          previous_rbac_role: previousRbacRole,
+          rbac_role: rbacRole,
+        },
+      });
+    });
     const updated = this.db
       .prepare("SELECT * FROM users WHERE user_id = ?")
       .get(userId) as Record<string, unknown>;
@@ -10542,6 +10976,7 @@ export class TestLabStore {
 
   createApiToken(
     input: CreateApiTokenInput,
+    audit?: SecurityAuditContext,
   ): { readonly rawToken: string; readonly token: ApiTokenRecord; readonly record: ApiTokenRecord } {
     const label = typeof input.label === "string" ? input.label.trim() : "";
     if (!label) {
@@ -10617,6 +11052,21 @@ export class TestLabStore {
       )
       .get(tokenId) as Record<string, unknown>;
     const record = this.mapApiToken(row);
+    this.appendSecurityAuditLog({
+      actor_kind: audit?.actor_kind ?? "user",
+      actor_id: audit?.actor_id ?? input.owner_user_id,
+      action: "api_token.created",
+      target_type: "api_token",
+      target_id: record.token_id,
+      ip_address: audit?.ip_address ?? null,
+      metadata: {
+        owner_user_id: record.owner_user_id,
+        label: record.label,
+        token_prefix: record.token_prefix,
+        scopes: record.scopes,
+        expires_at: record.expires_at,
+      },
+    });
     return { rawToken, token: record, record };
   }
 
@@ -10666,14 +11116,117 @@ export class TestLabStore {
     return this.mapApiToken({ ...row, last_used_at: now });
   }
 
-  revokeApiToken(tokenId: string, actorUserId: string, isAdmin: boolean): boolean {
+  revokeApiToken(
+    tokenId: string,
+    actorUserId: string,
+    isAdmin: boolean,
+    audit?: SecurityAuditContext,
+  ): boolean {
     const existing = this.db
       .prepare("SELECT token_id, owner_user_id, revoked_at FROM api_tokens WHERE token_id = ?")
       .get(tokenId) as { token_id: string; owner_user_id: string; revoked_at: string | null } | undefined;
     if (!existing || existing.revoked_at !== null) return false;
     if (!isAdmin && existing.owner_user_id !== actorUserId) return false;
-    this.db.prepare("UPDATE api_tokens SET revoked_at = ? WHERE token_id = ?").run(nowIso(), tokenId);
+    this.runInTransaction(() => {
+      this.db.prepare("UPDATE api_tokens SET revoked_at = ? WHERE token_id = ?").run(nowIso(), tokenId);
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? actorUserId,
+        action: "api_token.revoked",
+        target_type: "api_token",
+        target_id: tokenId,
+        ip_address: audit?.ip_address ?? null,
+        metadata: { owner_user_id: existing.owner_user_id },
+      });
+    });
     return true;
+  }
+
+  appendSecurityAuditLog(
+    entry: Omit<SecurityAuditLogEntry, "audit_id" | "created_at">,
+  ): SecurityAuditLogEntry {
+    const actorKind: SecurityAuditActorKind =
+      entry.actor_kind === "user" || entry.actor_kind === "api_token" || entry.actor_kind === "system"
+        ? entry.actor_kind
+        : "system";
+    const actorId =
+      typeof entry.actor_id === "string" && entry.actor_id.trim().length > 0
+        ? entry.actor_id.trim()
+        : "system";
+    const action = typeof entry.action === "string" ? entry.action.trim() : "";
+    const targetType = typeof entry.target_type === "string" ? entry.target_type.trim() : "";
+    if (!action || !targetType) {
+      throw new ValidationError("Wpis security_audit_log wymaga pól action oraz target_type.");
+    }
+    const targetId =
+      typeof entry.target_id === "string" && entry.target_id.trim().length > 0
+        ? entry.target_id.trim()
+        : null;
+    const ipAddress =
+      typeof entry.ip_address === "string" && entry.ip_address.trim().length > 0
+        ? entry.ip_address.trim()
+        : null;
+    const metadata =
+      entry.metadata && typeof entry.metadata === "object" && !Array.isArray(entry.metadata)
+        ? entry.metadata
+        : {};
+    const now = nowIso();
+    const res = this.db
+      .prepare(
+        `INSERT INTO security_audit_log (
+          actor_kind, actor_id, action, target_type, target_id, ip_address, metadata_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        actorKind,
+        actorId,
+        action,
+        targetType,
+        targetId,
+        ipAddress,
+        JSON.stringify(metadata),
+        now,
+      );
+    return {
+      audit_id: Number(res.lastInsertRowid),
+      actor_kind: actorKind,
+      actor_id: actorId,
+      action,
+      target_type: targetType,
+      target_id: targetId,
+      ip_address: ipAddress,
+      metadata,
+      created_at: now,
+    };
+  }
+
+  listSecurityAuditLog(options: { readonly limit?: number } = {}): SecurityAuditLogEntry[] {
+    const rawLimit = options.limit ?? 100;
+    const limit =
+      typeof rawLimit === "number" && Number.isFinite(rawLimit)
+        ? Math.min(1000, Math.max(1, Math.trunc(rawLimit)))
+        : 100;
+    const rows = this.db
+      .prepare(
+        `SELECT audit_id, actor_kind, actor_id, action, target_type, target_id, ip_address, metadata_json, created_at
+           FROM security_audit_log
+          ORDER BY audit_id DESC
+          LIMIT ?`,
+      )
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      audit_id: Number(row.audit_id),
+      actor_kind: (
+        row.actor_kind === "user" || row.actor_kind === "api_token" ? row.actor_kind : "system"
+      ) as SecurityAuditActorKind,
+      actor_id: String(row.actor_id),
+      action: String(row.action),
+      target_type: String(row.target_type),
+      target_id: row.target_id === null || row.target_id === undefined ? null : String(row.target_id),
+      ip_address: row.ip_address === null || row.ip_address === undefined ? null : String(row.ip_address),
+      metadata: parseJsonObjectSafe<Record<string, unknown>>(String(row.metadata_json || "{}")) ?? {},
+      created_at: String(row.created_at),
+    }));
   }
 
   lookupValidationCache(input: {

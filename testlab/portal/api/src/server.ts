@@ -21,12 +21,14 @@ import {
   type ProvisionJobRecord,
   type ProvisionSlotRecord,
   type ProvisionSlotState,
+  type RbacRole,
   type ReconcileAttemptInput,
   type ReferenceArtifactInput,
   type RenderVariantsRequest,
   type ScenarioAssertion,
   type ScenarioDraftInput,
   type ScheduleInput,
+  type ScientificReviewKind,
   type StudyVariantConfigRecord,
   type TargetRefKind,
   type TestPipelineInput,
@@ -57,7 +59,11 @@ import {
   type EnqueueRunInput,
 } from "@testlab/orchestration";
 
-import { AuthController } from "./auth.js";
+import {
+  AuthController,
+  toSecurityAuditContext,
+  type AuthenticatedPrincipal,
+} from "./auth.js";
 import type {
   GitHubIssuesConfig,
   GitHubOAuthConfig,
@@ -71,6 +77,12 @@ import {
 import { GitHubIssuesSync } from "./github-issues.js";
 import { GitHubRemoteSync } from "./github-sync.js";
 import { HubUpdaterController } from "./hub-updater.js";
+import {
+  extractClientIp,
+  SseConnectionLimiter,
+  TokenBucketRateLimiter,
+  type PortalRateLimitOptions,
+} from "./rate-limit.js";
 import {
   buildSecurityHeaders,
   isAllowedStreamOrigin,
@@ -90,6 +102,7 @@ export interface PortalServerOptions {
   readonly authMode?: PortalAuthMode;
   readonly publicOrigin?: string | null;
   readonly trustProxy?: boolean;
+  readonly rateLimits?: PortalRateLimitOptions;
   readonly githubOAuth?: GitHubOAuthConfig | null;
   readonly githubIssues?: GitHubIssuesConfig | null;
   readonly githubRemote?: GitHubRemoteConfig | null;
@@ -731,6 +744,31 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     options.provisionerToken?.trim() ||
     (authMode === "disabled" ? "testlab-local-provisioner-token-v1" : null);
   const releaseSigningSecret = options.releaseSigningSecret?.trim() || null;
+  const authStartLimiter = new TokenBucketRateLimiter({
+    burst: options.rateLimits?.authStartBurst ?? 20,
+    refillPerSec: options.rateLimits?.authStartRefillPerSec ?? 0.5,
+  });
+  const remoteSyncLimiter = new TokenBucketRateLimiter({
+    burst: options.rateLimits?.remoteSyncBurst ?? 10,
+    refillPerSec: options.rateLimits?.remoteSyncRefillPerSec ?? 0.2,
+  });
+  const campaignLimiter = new TokenBucketRateLimiter({
+    burst: options.rateLimits?.campaignBurst ?? 30,
+    refillPerSec: options.rateLimits?.campaignRefillPerSec ?? 1,
+  });
+  const sseLimiter = new SseConnectionLimiter(options.rateLimits?.maxSsePerPrincipal ?? 16);
+  const resolvePrincipalRateKey = (
+    principal: AuthenticatedPrincipal | null,
+    req: IncomingMessage,
+  ): string => {
+    if (principal?.kind === "user" && principal.user) {
+      return `user:${principal.user.user_id}`;
+    }
+    if (principal?.kind === "api_token" && principal.apiToken) {
+      return `token:${principal.apiToken.token_id}`;
+    }
+    return `ip:${extractClientIp(req, trustProxy)}`;
+  };
   const auth = new AuthController({
     store,
     authMode,
@@ -739,6 +777,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     githubOAuth: options.githubOAuth ?? null,
     githubIssuesToken: options.githubIssues?.token ?? null,
     fetchImpl: options.fetchImpl,
+    authStartRateLimiter: authStartLimiter,
   });
   const githubRemoteSync =
     options.githubRemoteSync ??
@@ -847,6 +886,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     res: ServerResponse,
     filterRunId: string | null,
     isHttps: boolean,
+    onClose?: () => void,
   ): void => {
     res.writeHead(200, {
       ...buildSecurityHeaders({ isHttps }),
@@ -905,9 +945,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     }, 15_000);
     heartbeat.unref();
 
+    let closed = false;
     const cleanup = () => {
+      if (closed) return;
+      closed = true;
       clearInterval(heartbeat);
       unsubscribe();
+      onClose?.();
     };
     req.once("close", cleanup);
     res.once("close", cleanup);
@@ -1035,41 +1079,82 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             return;
           }
 
-          // Strict browser-session admin-only Hub self-update endpoints (never accessible via API tokens).
-          if (pathname.startsWith("/api/admin/hub-update")) {
-            const adminPrincipal = auth.requireTokenManagementPrincipal(req);
-            if (!adminPrincipal.isAdmin) {
-              throw new ForbiddenError(
-                "Aktualizacja i ustawienia Hubu FullMagValid wymagają uprawnień administratora.",
+          // Strict browser-session admin-only endpoints (never accessible via API tokens).
+          if (pathname.startsWith("/api/admin/")) {
+            const adminPrincipal = auth.requireAdminSession(req);
+            if (pathname.startsWith("/api/admin/hub-update")) {
+              if (method === "GET" && pathname === "/api/admin/hub-update/status") {
+                replyJson(200, { update: hubUpdater.getStatus() });
+                return;
+              }
+              if (method === "PATCH" && pathname === "/api/admin/hub-update/settings") {
+                const body = await readJsonBody<{
+                  auto_update_enabled?: unknown;
+                  auto_update_only_when_idle?: unknown;
+                }>(req);
+                const update = hubUpdater.updateSettings({
+                  auto_update_enabled:
+                    typeof body.auto_update_enabled === "boolean"
+                      ? body.auto_update_enabled
+                      : undefined,
+                  auto_update_only_when_idle:
+                    typeof body.auto_update_only_when_idle === "boolean"
+                      ? body.auto_update_only_when_idle
+                      : undefined,
+                });
+                replyJson(200, { update });
+                return;
+              }
+              if (method === "POST" && pathname === "/api/admin/hub-update") {
+                const update = await hubUpdater.triggerUpdate(adminPrincipal.actorLogin);
+                replyJson(202, { update });
+                return;
+              }
+              replyJson(404, { error: "Nieznany endpoint administracyjny Hubu.", code: "NOT_FOUND" });
+              return;
+            }
+
+            if (method === "GET" && pathname === "/api/admin/users") {
+              replyJson(200, { users: store.listUsers() });
+              return;
+            }
+
+            const adminRolePatchMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/role$/);
+            if (method === "PATCH" && adminRolePatchMatch) {
+              const targetUserId = adminRolePatchMatch[1]!;
+              const body = await readJsonBody<{ rbac_role?: unknown; role?: unknown }>(req);
+              const rawRole = body.rbac_role ?? body.role;
+              if (
+                rawRole !== "viewer" &&
+                rawRole !== "member" &&
+                rawRole !== "scientific_reviewer" &&
+                rawRole !== "admin"
+              ) {
+                throw new ValidationError(
+                  "Pole rbac_role musi mieć wartość 'viewer', 'member', 'scientific_reviewer' albo 'admin'.",
+                );
+              }
+              const user = store.setUserRbacRole(
+                targetUserId,
+                rawRole as RbacRole,
+                toSecurityAuditContext(adminPrincipal, req, trustProxy),
               );
-            }
-            if (method === "GET" && pathname === "/api/admin/hub-update/status") {
-              replyJson(200, { update: hubUpdater.getStatus() });
+              replyJson(200, { user });
               return;
             }
-            if (method === "PATCH" && pathname === "/api/admin/hub-update/settings") {
-              const body = await readJsonBody<{
-                auto_update_enabled?: unknown;
-                auto_update_only_when_idle?: unknown;
-              }>(req);
-              const update = hubUpdater.updateSettings({
-                auto_update_enabled:
-                  typeof body.auto_update_enabled === "boolean"
-                    ? body.auto_update_enabled
-                    : undefined,
-                auto_update_only_when_idle:
-                  typeof body.auto_update_only_when_idle === "boolean"
-                    ? body.auto_update_only_when_idle
-                    : undefined,
-              });
-              replyJson(200, { update });
+
+            if (method === "GET" && pathname === "/api/admin/audit-log") {
+              const limitRaw = url.searchParams.get("limit");
+              const limitParsed =
+                limitRaw !== null && limitRaw.trim() !== "" ? Number(limitRaw) : undefined;
+              if (limitParsed !== undefined && (!Number.isFinite(limitParsed) || limitParsed < 1)) {
+                throw new ValidationError("Parametr limit musi być dodatnią liczbą całkowitą.");
+              }
+              const entries = store.listSecurityAuditLog({ limit: limitParsed });
+              replyJson(200, { entries });
               return;
             }
-            if (method === "POST" && pathname === "/api/admin/hub-update") {
-              const update = await hubUpdater.triggerUpdate(adminPrincipal.actorLogin);
-              replyJson(202, { update });
-              return;
-            }
+
             replyJson(404, { error: "Nieznany endpoint administracyjny Hubu.", code: "NOT_FOUND" });
             return;
           }
@@ -1079,8 +1164,21 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               replyJson(403, { error: "Niedozwolony nagłówek Origin dla strumienia SSE.", code: "ORIGIN_FORBIDDEN" });
               return;
             }
-            auth.requireAuthenticatedPrincipal(req);
-            openSseStream(req, res, null, isHttps);
+            const streamPrincipal = auth.requireViewerPrincipal(req);
+            const sseLease = sseLimiter.tryAcquire(resolvePrincipalRateKey(streamPrincipal, req));
+            if (!sseLease.allowed) {
+              replyJson(
+                429,
+                {
+                  error: "Przekroczono maksymalną liczbę równoległych połączeń SSE na użytkownika/IP.",
+                  code: "SSE_CONNECTION_LIMIT_EXCEEDED",
+                  retry_after_s: 5,
+                },
+                { "Retry-After": "5" },
+              );
+              return;
+            }
+            openSseStream(req, res, null, isHttps, sseLease.release);
             return;
           }
 
@@ -1094,11 +1192,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             /^\/api\/provisioner\/jobs\/[^/]+\/(?:heartbeat|logs|complete)$/.test(pathname);
           const isWorkerMachineRoute = pathname.startsWith("/api/workers/");
           const isCiIngestRoute = method === "POST" && pathname === "/api/ingest/runs";
-          const isReadOrReporterRoute =
+          const isViewerReadRoute =
             method === "GET" ||
             (method === "POST" &&
               (pathname === "/api/runs/check-cache" ||
-                pathname === "/api/runs" ||
                 pathname === "/api/remote/resolve" ||
                 pathname === "/api/ci/release-qualification/verify"));
 
@@ -1107,9 +1204,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               ? null
               : isCiIngestRoute
                 ? auth.requireCiIngestPrincipal(req)
-                : isReadOrReporterRoute
-                  ? auth.requireAuthenticatedPrincipal(req)
-                  : auth.requireOperatorPrincipal(req);
+                : isViewerReadRoute
+                  ? auth.requireViewerPrincipal(req)
+                  : auth.requireMemberPrincipal(req);
 
           if (method === "GET" && pathname === "/api/status") {
             replyJson(200, store.getStatusSnapshot(serverStartedAt));
@@ -1138,6 +1235,21 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           }
 
           if (method === "POST" && pathname === "/api/remote/sync") {
+            const syncDecision = remoteSyncLimiter.consume(
+              resolvePrincipalRateKey(operatorPrincipal, req),
+            );
+            if (!syncDecision.allowed) {
+              replyJson(
+                429,
+                {
+                  error: "Przekroczono limit ręcznej synchronizacji z GitHub. Spróbuj ponownie za chwilę.",
+                  code: "RATE_LIMITED",
+                  retry_after_s: syncDecision.retryAfterSeconds,
+                },
+                { "Retry-After": String(syncDecision.retryAfterSeconds) },
+              );
+              return;
+            }
             const summary = await githubRemoteSync.syncAll();
             const refs = store.listRemoteRefs();
             replyJson(200, {
@@ -1725,6 +1837,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const includeFreshness =
               url.searchParams.get("include_freshness") === "1" ||
               url.searchParams.get("include_freshness") === "true";
+            const includeArchivedParam = url.searchParams.get("include_archived");
+            const includeArchived =
+              includeArchivedParam === "0" || includeArchivedParam === "false"
+                ? false
+                : includeArchivedParam === "1" || includeArchivedParam === "true"
+                  ? true
+                  : undefined;
             const scenarios = store.listScenarios({
               mode: url.searchParams.get("mode"),
               status: url.searchParams.get("status"),
@@ -1735,6 +1854,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               evidence_tier: url.searchParams.get("evidence_tier"),
               execution_adapter: url.searchParams.get("execution_adapter"),
               requested_lane: url.searchParams.get("requested_lane"),
+              catalog_tier: url.searchParams.get("catalog_tier"),
+              include_archived: includeArchived,
               include_freshness: includeFreshness,
               ref_name: url.searchParams.get("ref_name"),
             });
@@ -1744,8 +1865,12 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           if (method === "POST" && pathname === "/api/scenarios") {
             const body = await readJsonBody<ScenarioDraftInput>(req);
+            const effectiveDraft =
+              authMode === "github_oauth" && operatorPrincipal?.user
+                ? { ...body, author: operatorPrincipal.user.user_id }
+                : body;
             const idemKey = readHeaderString(req, "idempotency-key");
-            const scenario = store.createScenarioDraft(body, idemKey);
+            const scenario = store.createScenarioDraft(effectiveDraft, idemKey);
             const card_url = `/?scenario=${encodeURIComponent(scenario.scenario_id)}&version=${encodeURIComponent(scenario.latest_version_id)}`;
             sendJson(res, 201, { scenario, card_url });
             return;
@@ -1810,8 +1935,74 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           }
 
           if (method === "DELETE" && scenarioMatch) {
-            const deleted = store.deleteScenario(scenarioMatch[1]!);
+            const adminPrincipal = auth.requireAdminSession(req);
+            const deleted = store.deleteScenario(
+              scenarioMatch[1]!,
+              toSecurityAuditContext(adminPrincipal, req, trustProxy),
+            );
             sendJson(res, 200, deleted);
+            return;
+          }
+
+          const scenarioArchiveMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/archive$/);
+          if (method === "POST" && scenarioArchiveMatch) {
+            const adminPrincipal = auth.requireAdminSession(req);
+            const scenario = store.archiveScenario(
+              scenarioArchiveMatch[1]!,
+              adminPrincipal.user?.user_id ?? adminPrincipal.actorLogin,
+              toSecurityAuditContext(adminPrincipal, req, trustProxy),
+            );
+            replyJson(200, { scenario });
+            return;
+          }
+
+          const scenarioActivateMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/activate$/);
+          if (method === "POST" && scenarioActivateMatch) {
+            const scenarioId = scenarioActivateMatch[1]!;
+            const body = await readJsonBody<{
+              version_id?: string;
+              actor?: string;
+              actor_role?: ActorRole;
+              expected_previous_version_id?: string | null;
+              criteria_review_approved?: boolean;
+              reason?: string | null;
+            }>(req);
+            const targetVersionId =
+              typeof body.version_id === "string" ? body.version_id.trim() : "";
+            if (!targetVersionId) {
+              throw new ValidationError("Wymagane pole version_id do aktywacji wersji scenariusza.");
+            }
+            const targetVersion = store.getVersion(targetVersionId);
+            if (!targetVersion || targetVersion.scenario_id !== scenarioId) {
+              throw new NotFoundError(
+                `Wersja '${targetVersionId}' nie należy do scenariusza '${scenarioId}'.`,
+              );
+            }
+            const headerRole = readHeaderString(req, "x-testlab-role") as ActorRole | null;
+            const effectiveActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.actor;
+            const effectiveRole: ActorRole =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.isAdmin
+                  ? "admin"
+                  : "activator"
+                : (body.actor_role ?? headerRole ?? "activator");
+            const { scenario, activation } = store.activateScenarioVersion(
+              targetVersionId,
+              {
+                ...body,
+                actor: effectiveActor,
+                actor_role: effectiveRole,
+                actor_rbac_role:
+                  authMode === "github_oauth" && operatorPrincipal
+                    ? operatorPrincipal.rbacRole
+                    : undefined,
+              },
+              toSecurityAuditContext(operatorPrincipal, req, trustProxy),
+            );
+            sendJson(res, 200, { scenario, activation });
             return;
           }
 
@@ -1835,10 +2026,14 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           const scenarioVersionsMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/versions$/);
           if (method === "POST" && scenarioVersionsMatch) {
             const body = await readJsonBody<Omit<ScenarioDraftInput, "scenario_id">>(req);
+            const effectiveBody =
+              authMode === "github_oauth" && operatorPrincipal?.user
+                ? { ...body, author: operatorPrincipal.user.user_id }
+                : body;
             const idemKey = readHeaderString(req, "idempotency-key");
             const { scenario, version, reused } = store.createScenarioVersion(
               scenarioVersionsMatch[1]!,
-              body,
+              effectiveBody,
               idemKey,
             );
             const card_url = `/?scenario=${encodeURIComponent(scenario.scenario_id)}&version=${encodeURIComponent(version.version_id)}`;
@@ -1872,7 +2067,12 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 ...body,
                 actor: effectiveActor,
                 actor_role: effectiveRole,
+                actor_rbac_role:
+                  authMode === "github_oauth" && operatorPrincipal
+                    ? operatorPrincipal.rbacRole
+                    : undefined,
               },
+              toSecurityAuditContext(operatorPrincipal, req, trustProxy),
             );
             sendJson(res, 200, { scenario, activation });
             return;
@@ -1902,7 +2102,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               max_actions?: number;
               timeout_s?: number;
             }>(req);
-            const session = store.startAuthoringSession(body);
+            const session = store.startAuthoringSession(
+              body,
+              toSecurityAuditContext(operatorPrincipal, req, trustProxy),
+            );
             sendJson(res, 201, { session });
             return;
           }
@@ -2178,6 +2381,21 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           }
 
           if (method === "POST" && studyCampaignsMatch) {
+            const campaignDecision = campaignLimiter.consume(
+              resolvePrincipalRateKey(operatorPrincipal, req),
+            );
+            if (!campaignDecision.allowed) {
+              replyJson(
+                429,
+                {
+                  error: "Przekroczono limit uruchamiania kampanii porównawczych. Spróbuj ponownie za chwilę.",
+                  code: "RATE_LIMITED",
+                  retry_after_s: campaignDecision.retryAfterSeconds,
+                },
+                { "Retry-After": String(campaignDecision.retryAfterSeconds) },
+              );
+              return;
+            }
             const scenarioId = studyCampaignsMatch[1]!;
             const rawBody = await readJsonBody<Record<string, unknown>>(req);
             const validatedVariants = validateStudyVariantsPayload(rawBody.variants, {
@@ -2358,6 +2576,62 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             return;
           }
 
+          const versionReviewsMatch = pathname.match(/^\/api\/versions\/([^/]+)\/reviews$/);
+          if (method === "GET" && versionReviewsMatch) {
+            const versionId = versionReviewsMatch[1]!;
+            const version = store.getVersion(versionId);
+            if (!version) {
+              sendJson(res, 404, { error: "Nie znaleziono wersji scenariusza.", code: "NOT_FOUND" });
+              return;
+            }
+            replyJson(200, { reviews: store.listScientificReviews(versionId) });
+            return;
+          }
+
+          if (method === "POST" && versionReviewsMatch) {
+            const reviewerPrincipal = auth.requireReviewerPrincipal(req);
+            const versionId = versionReviewsMatch[1]!;
+            let reviewerUserId = reviewerPrincipal.user?.user_id ?? null;
+            if (!reviewerUserId && reviewerPrincipal.kind === "anonymous_dev") {
+              const localAdmin = store.upsertGitHubUser({
+                github_id: -1,
+                github_login: "local-operator",
+                display_name: "Local Operator",
+                is_bootstrap_admin: true,
+              });
+              reviewerUserId = localAdmin.user_id;
+            }
+            if (!reviewerUserId) {
+              throw new ForbiddenError("Recenzja naukowa wymaga aktywnej sesji recenzenta.");
+            }
+            const body = await readJsonBody<{
+              review_kind?: unknown;
+              rationale?: unknown;
+            }>(req);
+            if (
+              body.review_kind !== "criteria_change_approval" &&
+              body.review_kind !== "exploratory_fidelity_waiver"
+            ) {
+              throw new ValidationError(
+                "Pole review_kind musi mieć wartość 'criteria_change_approval' albo 'exploratory_fidelity_waiver'.",
+              );
+            }
+            if (typeof body.rationale !== "string" || !body.rationale.trim()) {
+              throw new ValidationError("Pole rationale recenzji naukowej jest wymagane.");
+            }
+            const review = store.createScientificReview(
+              {
+                version_id: versionId,
+                review_kind: body.review_kind as ScientificReviewKind,
+                reviewer_user_id: reviewerUserId,
+                rationale: body.rationale.trim(),
+              },
+              toSecurityAuditContext(reviewerPrincipal, req, trustProxy),
+            );
+            replyJson(201, { review });
+            return;
+          }
+
           const versionActivateMatch = pathname.match(/^\/api\/versions\/([^/]+)\/activate$/);
           if (method === "POST" && versionActivateMatch) {
             const body = await readJsonBody<{
@@ -2384,7 +2658,12 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 ...body,
                 actor: effectiveActor,
                 actor_role: effectiveRole,
+                actor_rbac_role:
+                  authMode === "github_oauth" && operatorPrincipal
+                    ? operatorPrincipal.rbacRole
+                    : undefined,
               },
+              toSecurityAuditContext(operatorPrincipal, req, trustProxy),
             );
             sendJson(res, 200, { scenario, activation });
             return;
@@ -2440,11 +2719,15 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                   ? "admin"
                   : "operator"
                 : (body.actor_role ?? headerRole ?? "operator");
-            const run = store.reconcileAttempt(attemptReconcileMatch[1]!, {
-              ...body,
-              actor: effectiveActor,
-              actor_role: effectiveRole,
-            });
+            const run = store.reconcileAttempt(
+              attemptReconcileMatch[1]!,
+              {
+                ...body,
+                actor: effectiveActor,
+                actor_role: effectiveRole,
+              },
+              toSecurityAuditContext(operatorPrincipal, req, trustProxy),
+            );
             sendJson(res, 200, { run });
             return;
           }
@@ -2677,12 +2960,26 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               replyJson(403, { error: "Niedozwolony nagłówek Origin dla strumienia SSE.", code: "ORIGIN_FORBIDDEN" });
               return;
             }
+            const sseLease = sseLimiter.tryAcquire(resolvePrincipalRateKey(operatorPrincipal, req));
+            if (!sseLease.allowed) {
+              replyJson(
+                429,
+                {
+                  error: "Przekroczono maksymalną liczbę równoległych połączeń SSE na użytkownika/IP.",
+                  code: "SSE_CONNECTION_LIMIT_EXCEEDED",
+                  retry_after_s: 5,
+                },
+                { "Retry-After": "5" },
+              );
+              return;
+            }
             const run = store.getRun(runStreamMatch[1]!);
             if (!run) {
+              sseLease.release();
               replyJson(404, { error: "Nie znaleziono uruchomienia.", code: "NOT_FOUND" });
               return;
             }
-            openSseStream(req, res, runStreamMatch[1]!, isHttps);
+            openSseStream(req, res, runStreamMatch[1]!, isHttps, sseLease.release);
             return;
           }
 

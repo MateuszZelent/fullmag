@@ -9,6 +9,7 @@ export interface GitHubOAuthConfig {
   readonly clientSecret: string;
   readonly repo: string;
   readonly allowedUsers: readonly string[];
+  readonly adminUsers?: readonly string[];
   readonly sessionSecret: string;
   readonly sessionTtlSeconds: number;
 }
@@ -231,6 +232,14 @@ export function loadPortalConfig(
       .split(",")
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean);
+    const adminUsers = Array.from(
+      new Set(
+        (readEnv(env, "FULLMAGVALID_ADMIN_USERS", "TESTLAB_ADMIN_USERS") ?? "")
+          .split(",")
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    );
     const ttlRaw = Number(readEnv(env, "FULLMAGVALID_SESSION_TTL_SECONDS") ?? String(7 * 24 * 3600));
     const sessionTtlSeconds = Number.isFinite(ttlRaw) && ttlRaw >= 300 ? Math.floor(ttlRaw) : 7 * 24 * 3600;
     githubOAuth = {
@@ -238,6 +247,7 @@ export function loadPortalConfig(
       clientSecret,
       repo,
       allowedUsers,
+      adminUsers,
       sessionSecret,
       sessionTtlSeconds,
     };

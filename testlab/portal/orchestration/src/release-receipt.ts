@@ -322,7 +322,7 @@ export function evaluateReleaseQualification(
 
   const allScenarios = store
     .listScenarios({ include_archived: false })
-    .filter((sc) => !sc.archived_at && sc.catalog_tier === "release_gate");
+    .filter((sc) => !sc.archived_at && sc.status !== "archived" && sc.catalog_tier === "release_gate");
 
   if (allScenarios.length === 0) {
     return {
@@ -363,6 +363,7 @@ export function evaluateReleaseQualification(
       .listCompletedRunsForScenarioCommit(scenario.scenario_id, gitCommit)
       .filter(
         (run) =>
+          run.version_id === version.version_id &&
           run.solver_engine !== "mumax3" &&
           !run.target_dirty &&
           run.executed_worktree_state !== "dirty" &&

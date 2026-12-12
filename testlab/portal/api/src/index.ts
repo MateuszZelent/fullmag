@@ -5,6 +5,7 @@ export * from "./git-export-bundle.js";
 export * from "./github-issues.js";
 export * from "./github-sync.js";
 export * from "./hub-updater.js";
+export * from "./rate-limit.js";
 export * from "./security.js";
 export * from "./server.js";
 export {

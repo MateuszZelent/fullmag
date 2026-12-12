@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import type {
   ScenarioVersionDiffRecord,
   ScenarioVersionRecord,
@@ -142,4 +144,20 @@ export function buildScenarioVersionDiff(params: {
     yaml_diff: computeLineDiff(base?.manifest_yaml ?? "", target.manifest_yaml),
     entrypoint_diff: computeLineDiff(params.baseEntrypointSource, params.targetEntrypointSource),
   };
+}
+
+export function computeCriteriaDiffHash(diff: ScenarioVersionDiffRecord): string {
+  const canonical = JSON.stringify({
+    scenario_id: diff.scenario_id,
+    base_version_id: diff.base_version_id,
+    target_version_id: diff.target_version_id,
+    criteria_changed: diff.criteria_changed,
+    assertions_summary: {
+      added: [...diff.assertions_summary.added].sort(),
+      removed: [...diff.assertions_summary.removed].sort(),
+      modified: [...diff.assertions_summary.modified].sort(),
+    },
+    yaml_diff: diff.yaml_diff,
+  });
+  return createHash("sha256").update(canonical, "utf8").digest("hex");
 }
