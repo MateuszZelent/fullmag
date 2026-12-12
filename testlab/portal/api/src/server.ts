@@ -1,9 +1,12 @@
-import { timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { createWriteStream, existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
+import { PassThrough, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 
 import {
+  isSafeRelativePath,
   isTargetRefKind,
   type ActorRole,
   type AuthoringClientId,
@@ -45,6 +48,7 @@ import {
   getPlannerCapabilityMatrix,
   NotFoundError,
   renderVariantPlan,
+  resolveStreamArtifactMaxBytes,
   TestLabError,
   TestLabStore,
   ValidationError,
@@ -3272,14 +3276,212 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           const workerPackageMatch = pathname.match(/^\/api\/workers\/packages\/([a-f0-9]{64})$/);
           if (method === "GET" && workerPackageMatch) {
-            authenticateWorker(req);
-            const pkg = store.readPackageBundle(workerPackageMatch[1]!);
+            const binding = authenticateWorker(req);
+            const attemptId = url.searchParams.get("attempt_id")?.trim() || null;
+            const pkg = attemptId
+              ? store.readAttemptPackageBundle(attemptId, workerPackageMatch[1]!, binding.worker_id)
+              : store.readPackageBundle(workerPackageMatch[1]!);
             if (!pkg) {
               sendJson(res, 404, { error: "Nie znaleziono pakietu testowego.", code: "NOT_FOUND" });
               return;
             }
             sendJson(res, 200, { package: pkg });
             return;
+          }
+
+          const workerArtifactsStreamMatch = pathname.match(
+            /^\/api\/workers\/attempts\/([^/]+)\/artifacts-stream$/,
+          );
+          if (method === "PUT" && workerArtifactsStreamMatch) {
+            const binding = authenticateWorker(req);
+            const attemptId = workerArtifactsStreamMatch[1]!;
+
+            const workerIdHeader = readHeaderString(req, "x-worker-id");
+            if (workerIdHeader !== null) {
+              assertBoundWorkerIdentity(binding, workerIdHeader);
+            }
+
+            const rawRelPath = url.searchParams.get("path") ?? "";
+            if (!rawRelPath || !isSafeRelativePath(rawRelPath)) {
+              throw new ValidationError(`Nieprawidłowa ścieżka artefaktu '${rawRelPath}'.`, [
+                {
+                  field: "path",
+                  code: "INVALID_RELATIVE_PATH",
+                  message: "Parametr path musi być bezpieczną ścieżką względną bez '..'.",
+                },
+              ]);
+            }
+
+            const rawRole = url.searchParams.get("role")?.trim() || "worker";
+            if (rawRole !== "worker" && rawRole !== "observer") {
+              throw new ValidationError(`Nieprawidłowa rola producenta artefaktu '${rawRole}'.`, [
+                {
+                  field: "role",
+                  code: "INVALID_ARTIFACT_ROLE",
+                  message: "Dozwolone wartości role to 'worker' albo 'observer'.",
+                },
+              ]);
+            }
+
+            const leaseToken = readHeaderString(req, "x-lease-token");
+            if (!leaseToken) {
+              throw new ValidationError("Wymagany nagłówek X-Lease-Token.");
+            }
+            const rawLeaseGen = readHeaderString(req, "x-lease-generation");
+            const leaseGeneration = rawLeaseGen !== null ? Number(rawLeaseGen) : Number.NaN;
+            if (!Number.isInteger(leaseGeneration) || leaseGeneration < 1) {
+              throw new ValidationError("Nagłówek X-Lease-Generation musi być dodatnią liczbą całkowitą.");
+            }
+
+            const expectedSha256 = readHeaderString(req, "x-content-sha256")?.toLowerCase() ?? "";
+            if (!/^[a-f0-9]{64}$/.test(expectedSha256)) {
+              throw new ValidationError(
+                "Nagłówek X-Content-Sha256 musi być 64-znakowym skrótem szesnastkowym SHA-256.",
+              );
+            }
+
+            const contentType = readHeaderString(req, "content-type") ?? "application/octet-stream";
+            if (/[\r\n]/.test(contentType)) {
+              throw new ValidationError("Nagłówek Content-Type nie może zawierać znaków nowej linii.");
+            }
+
+            const maxAllowedBytes = resolveStreamArtifactMaxBytes(rawRelPath, contentType);
+            const contentLengthHeader = readHeaderString(req, "content-length");
+            if (contentLengthHeader !== null) {
+              const declaredLen = Number(contentLengthHeader);
+              if (!Number.isFinite(declaredLen) || declaredLen < 0 || !Number.isInteger(declaredLen)) {
+                throw new ValidationError("Nieprawidłowy nagłówek Content-Length.");
+              }
+              if (declaredLen > maxAllowedBytes) {
+                throw new TestLabError(
+                  413,
+                  "PAYLOAD_TOO_LARGE",
+                  `Rozmiar artefaktu '${rawRelPath}' przekracza limit ${Math.round(maxAllowedBytes / (1024 * 1024))} MiB.`,
+                );
+              }
+            }
+
+            // Validate active attempt lease BEFORE creating any staging .tmp file on disk.
+            store.assertActiveAttemptLease(
+              attemptId,
+              binding.worker_id,
+              leaseToken,
+              leaseGeneration,
+            );
+
+            const STREAM_HIGH_WATER_MARK = 256 * 1024;
+            const stagingTmpPath = store.createArtifactStreamStagingPath(attemptId);
+            let renamed = false;
+            const sha256Hasher = createHash("sha256");
+            let byteLength = 0;
+
+            const sourceStream = new PassThrough({ highWaterMark: STREAM_HIGH_WATER_MARK });
+            const onData = (chunk: Buffer | string) => {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              if (!sourceStream.write(buf)) {
+                req.pause();
+              }
+            };
+            const onDrain = () => {
+              if (!sourceStream.destroyed) {
+                req.resume();
+              }
+            };
+            const onEnd = () => {
+              sourceStream.end();
+            };
+            const onAborted = () => {
+              sourceStream.destroy(
+                new ValidationError("Połączenie strumienia artefaktu zostało przerwane przed zakończeniem."),
+              );
+            };
+            const onReqError = (err: Error) => {
+              sourceStream.destroy(err);
+            };
+            const onReqClose = () => {
+              if (!req.complete && !sourceStream.writableEnded && !sourceStream.destroyed) {
+                sourceStream.destroy(
+                  new ValidationError("Gniazdo klienta zostało zamknięte przed ukończeniem strumienia."),
+                );
+              }
+            };
+
+            const reqSocket = req.socket;
+            req.on("data", onData);
+            sourceStream.on("drain", onDrain);
+            req.on("end", onEnd);
+            req.on("aborted", onAborted);
+            req.on("error", onReqError);
+            req.on("close", onReqClose);
+            res.on("close", onReqClose);
+            reqSocket?.on("close", onReqClose);
+            reqSocket?.on("error", onReqError);
+
+            const byteLimitAndSha256Transform = new Transform({
+              highWaterMark: STREAM_HIGH_WATER_MARK,
+              transform(chunk: Buffer, _encoding, callback) {
+                byteLength += chunk.length;
+                if (byteLength > maxAllowedBytes) {
+                  req.off("data", onData);
+                  req.pause();
+                  callback(
+                    new TestLabError(
+                      413,
+                      "PAYLOAD_TOO_LARGE",
+                      `Rozmiar artefaktu '${rawRelPath}' przekracza limit ${Math.round(maxAllowedBytes / (1024 * 1024))} MiB.`,
+                    ),
+                  );
+                  return;
+                }
+                sha256Hasher.update(chunk);
+                callback(null, chunk);
+              },
+            });
+
+            try {
+              await pipeline(
+                sourceStream,
+                byteLimitAndSha256Transform,
+                createWriteStream(stagingTmpPath, { highWaterMark: STREAM_HIGH_WATER_MARK }),
+              );
+              if (!req.complete) {
+                throw new ValidationError("Niekompletny strumień HTTP podczas wysyłania artefaktu.");
+              }
+              const computedSha256 = sha256Hasher.digest("hex");
+              const artifact = store.registerStreamedAttemptArtifact({
+                attempt_id: attemptId,
+                worker_id: binding.worker_id,
+                lease_token: leaseToken,
+                lease_generation: leaseGeneration,
+                relative_path: rawRelPath,
+                role: rawRole,
+                content_type: contentType,
+                staging_file_path: stagingTmpPath,
+                expected_sha256: expectedSha256,
+                computed_sha256: computedSha256,
+                byte_length: byteLength,
+              });
+              renamed = true;
+              sendJson(res, 201, { artifact });
+              return;
+            } finally {
+              req.off("data", onData);
+              sourceStream.off("drain", onDrain);
+              req.off("end", onEnd);
+              req.off("aborted", onAborted);
+              req.off("error", onReqError);
+              req.off("close", onReqClose);
+              res.off("close", onReqClose);
+              reqSocket?.off("close", onReqClose);
+              reqSocket?.off("error", onReqError);
+              if (!renamed) {
+                try {
+                  rmSync(stagingTmpPath, { force: true });
+                } catch {
+                  // Best-effort cleanup of staging .tmp file
+                }
+              }
+            }
           }
 
           const workerArtifactsMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/artifacts$/);
@@ -3347,12 +3549,30 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           code: "NOT_FOUND",
         });
       } catch (error) {
-        if (error instanceof TestLabError) {
-          replyJson(error.statusCode, {
-            error: error.message,
-            code: error.code,
-            issues: error.issues,
+        if (res.headersSent || res.writableEnded || res.destroyed) {
+          if (!req.complete && !req.destroyed) {
+            req.destroy();
+          }
+          return;
+        }
+        const closeOnUnreadBody = !req.complete ? { Connection: "close" } : undefined;
+        if (!req.complete) {
+          res.once("finish", () => {
+            if (!req.destroyed) {
+              req.destroy();
+            }
           });
+        }
+        if (error instanceof TestLabError) {
+          replyJson(
+            error.statusCode,
+            {
+              error: error.message,
+              code: error.code,
+              issues: error.issues,
+            },
+            closeOnUnreadBody,
+          );
           return;
         }
 
@@ -3363,10 +3583,14 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             message: error instanceof Error ? error.message : String(error),
           }),
         );
-        replyJson(500, {
-          error: "Wewnętrzny błąd portalu FullMagValid.",
-          code: "INTERNAL_ERROR",
-        });
+        replyJson(
+          500,
+          {
+            error: "Wewnętrzny błąd portalu FullMagValid.",
+            code: "INTERNAL_ERROR",
+          },
+          closeOnUnreadBody,
+        );
       }
     })();
   });

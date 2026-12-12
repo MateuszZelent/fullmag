@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -197,6 +198,7 @@ import {
   ForbiddenError,
   LeaseMismatchError,
   NotFoundError,
+  TestLabError,
   ValidationError,
 } from "./errors.js";
 import { evaluateScenarioFreshness } from "./impact.js";
@@ -452,7 +454,105 @@ export function computePackageSha256(
 }
 
 const MAX_ARTIFACT_BYTES = 96 * 1024 * 1024;
+export const STREAM_TEXT_REPORT_MAX_BYTES = 64 * 1024 * 1024;
+export const STREAM_BINARY_ARCHIVE_MAX_BYTES = 512 * 1024 * 1024;
 const SHA256_RE = /^[a-f0-9]{64}$/;
+const SAFE_CAMPAIGN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+
+const STREAM_TEXT_REPORT_EXTENSIONS = new Set([
+  ".json",
+  ".jsonl",
+  ".ndjson",
+  ".txt",
+  ".log",
+  ".csv",
+  ".tsv",
+  ".yaml",
+  ".yml",
+  ".xml",
+  ".md",
+  ".html",
+  ".py",
+  ".ts",
+  ".js",
+  ".mx3",
+]);
+
+const STREAM_BINARY_ARCHIVE_EXTENSIONS = new Set([
+  ".bin",
+  ".zst",
+  ".zip",
+  ".gz",
+  ".tgz",
+  ".tar",
+  ".xz",
+  ".bz2",
+  ".7z",
+  ".ovf",
+  ".npz",
+  ".npy",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".gif",
+  ".webm",
+  ".mp4",
+  ".sqlite",
+  ".db",
+  ".wasm",
+  ".pdf",
+]);
+
+export function resolveStreamArtifactMaxBytes(relativePath: string, contentType?: string): number {
+  const lowerPath = relativePath.trim().toLowerCase();
+  const ext = path.posix.extname(lowerPath);
+  if (STREAM_BINARY_ARCHIVE_EXTENSIONS.has(ext)) {
+    return STREAM_BINARY_ARCHIVE_MAX_BYTES;
+  }
+  if (STREAM_TEXT_REPORT_EXTENSIONS.has(ext)) {
+    return STREAM_TEXT_REPORT_MAX_BYTES;
+  }
+  const normalizedCt = (contentType ?? "").split(";")[0]!.trim().toLowerCase();
+  if (
+    normalizedCt.startsWith("text/") ||
+    normalizedCt === "application/json" ||
+    normalizedCt === "application/x-ndjson" ||
+    normalizedCt === "application/yaml" ||
+    normalizedCt === "application/xml"
+  ) {
+    return STREAM_TEXT_REPORT_MAX_BYTES;
+  }
+  return STREAM_BINARY_ARCHIVE_MAX_BYTES;
+}
+
+export interface RegisterStreamedAttemptArtifactInput {
+  readonly attempt_id: string;
+  readonly worker_id: string;
+  readonly lease_token: string;
+  readonly lease_generation: number;
+  readonly relative_path: string;
+  readonly role: "worker" | "observer";
+  readonly content_type: string;
+  readonly staging_file_path: string;
+  readonly expected_sha256: string;
+  readonly computed_sha256: string;
+  readonly byte_length: number;
+}
+
+export interface RetentionGcAttemptCandidateRow {
+  readonly attempt_id: string;
+  readonly lab_run_id: string;
+  readonly scenario_id: string;
+  readonly catalog_tier: CatalogTier;
+  readonly pinned: boolean;
+  readonly has_open_github_issue: boolean;
+  readonly has_artifacts_or_logs: boolean;
+  readonly already_purged: boolean;
+  readonly finished_at: string | null;
+  readonly updated_at: string;
+  readonly created_at: string;
+}
 function isInverseGridSweepParam(paramName: string, unit: string): boolean {
   return /^(?:n[xyz]?|n_?(?:cells|grid|pts|points)|cells|mesh_?n|grid_?size|resolution)$/i.test(paramName.trim()) &&
     /^(?:cells|elements|nodes|points|count|1)?$/i.test(unit.trim());
@@ -1340,19 +1440,195 @@ export class TestLabStore {
         sha256: sha256Buffer(buf),
       };
     }
+    if (safeRel.startsWith("variants/")) {
+      const campaignRows = this.db
+        .prepare(
+          `SELECT campaign_id FROM comparison_campaigns
+            WHERE version_id = ?
+            ORDER BY created_at DESC, rowid DESC`,
+        )
+        .all(version.version_id) as Array<{ campaign_id: string }>;
+      for (const row of campaignRows) {
+        const overlay = this.readCampaignScriptFile(String(row.campaign_id), safeRel);
+        if (overlay) {
+          return overlay;
+        }
+      }
+    }
     return null;
   }
 
-  private persistCampaignScriptInternal(
+  readCampaignScriptFile(
+    campaignId: string,
+    relativePath: string,
+  ): { readonly relative_path: string; readonly content: string; readonly sha256: string } | null {
+    const cleanCampaignId = typeof campaignId === "string" ? campaignId.trim() : "";
+    if (!SAFE_CAMPAIGN_ID_RE.test(cleanCampaignId)) {
+      throw new ValidationError(`Nieprawidłowy identyfikator kampanii '${campaignId}'.`);
+    }
+    if (!isSafeRelativePath(relativePath)) {
+      throw new ValidationError(`Nieprawidłowa ścieżka pliku kampanii '${relativePath}'.`, [
+        {
+          field: "path",
+          code: "INVALID_RELATIVE_PATH",
+          message: "Ścieżka pliku musi być bezpieczną ścieżką względną wewnątrz nakładki kampanii.",
+        },
+      ]);
+    }
+    const safeRel = sanitizeRelativePath(relativePath, "path");
+    const campaignDir = path.resolve(this.artifactsDir, "campaigns", cleanCampaignId);
+    const fullPath = path.resolve(campaignDir, safeRel);
+    if (!fullPath.startsWith(`${campaignDir}${path.sep}`)) {
+      throw new ValidationError(`Ścieżka '${relativePath}' wychodzi poza katalog kampanii.`);
+    }
+    if (!existsSync(campaignDir)) {
+      return null;
+    }
+    let dirStat: ReturnType<typeof lstatSync>;
+    try {
+      dirStat = lstatSync(campaignDir);
+    } catch {
+      return null;
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new ValidationError("Katalog kampanii nie może być dowiązaniem symbolicznym.");
+    }
+    let st: ReturnType<typeof lstatSync> | null = null;
+    try {
+      st = lstatSync(fullPath);
+    } catch {
+      st = null;
+    }
+    if (!st) return null;
+    if (st.isSymbolicLink()) {
+      throw new ValidationError(`Dowiązanie symboliczne '${relativePath}' jest zabronione w katalogu kampanii.`, [
+        {
+          field: "path",
+          code: "SYMLINK_FORBIDDEN",
+          message: "Pliki kampanii nie mogą być dowiązaniami symbolicznymi.",
+        },
+      ]);
+    }
+    if (!st.isFile()) return null;
+    const realCampaignDir = realpathSync(campaignDir);
+    const realFullPath = realpathSync(fullPath);
+    if (!realFullPath.startsWith(`${realCampaignDir}${path.sep}`)) {
+      throw new ValidationError(`Ścieżka '${relativePath}' wychodzi poza katalog kampanii.`);
+    }
+    const buf = readFileSync(realFullPath);
+    return {
+      relative_path: safeRel,
+      content: buf.toString("utf8"),
+      sha256: sha256Buffer(buf),
+    };
+  }
+
+  readAttemptPackageBundle(
+    attemptId: string,
     packageSha256: string,
+    workerId?: string | null,
+  ): PackageBundleRecord | null {
+    if (!SHA256_RE.test(packageSha256)) return null;
+    const cleanAttemptId = typeof attemptId === "string" ? attemptId.trim() : "";
+    if (!cleanAttemptId) return null;
+    const attempt = this.db
+      .prepare(
+        `SELECT version_id, campaign_id, claimed_by_worker_id, requested_solver_spec_json
+           FROM run_attempts
+          WHERE attempt_id = ?`,
+      )
+      .get(cleanAttemptId) as
+      | {
+          version_id: string;
+          campaign_id: string | null;
+          claimed_by_worker_id: string | null;
+          requested_solver_spec_json: string | null;
+        }
+      | undefined;
+    if (!attempt) return null;
+    if (
+      workerId &&
+      attempt.claimed_by_worker_id !== null &&
+      String(attempt.claimed_by_worker_id) !== workerId
+    ) {
+      throw new ForbiddenError(
+        `Próba '${cleanAttemptId}' nie należy do wykonawcy '${workerId}'.`,
+      );
+    }
+    const version = this.getVersion(String(attempt.version_id));
+    if (!version || version.package_sha256 !== packageSha256) {
+      return null;
+    }
+    const basePkg = this.readPackageBundle(packageSha256);
+    if (!basePkg) return null;
+
+    const campaignId =
+      typeof attempt.campaign_id === "string" && attempt.campaign_id.trim().length > 0
+        ? attempt.campaign_id.trim()
+        : null;
+    if (!campaignId) {
+      return basePkg;
+    }
+
+    const spec =
+      typeof attempt.requested_solver_spec_json === "string" &&
+      attempt.requested_solver_spec_json.trim().length > 0
+        ? parseJsonObjectSafe<SolverExecutionSpec>(attempt.requested_solver_spec_json)
+        : null;
+    const scriptPath = typeof spec?.script_path === "string" ? spec.script_path.trim() : "";
+    if (!scriptPath || !isSafeRelativePath(scriptPath)) {
+      return basePkg;
+    }
+
+    const overlay = this.readCampaignScriptFile(campaignId, scriptPath);
+    if (!overlay) {
+      return basePkg;
+    }
+    if (
+      typeof spec?.effective_script_sha256 === "string" &&
+      spec.effective_script_sha256.length === 64 &&
+      overlay.sha256 !== spec.effective_script_sha256
+    ) {
+      throw new ValidationError(
+        `Niezgodność skrótu SHA-256 skryptu wariantu kampanii '${overlay.relative_path}'.`,
+      );
+    }
+
+    const mergedFiles = Object.create(null) as Record<string, string>;
+    for (const [rel, text] of Object.entries(basePkg.files)) {
+      mergedFiles[rel] = text;
+    }
+    mergedFiles[overlay.relative_path] = overlay.content;
+    return {
+      package_sha256: packageSha256,
+      files: mergedFiles,
+    };
+  }
+
+  private persistCampaignScriptInternal(
+    campaignId: string,
+    nodeId: string,
     preferredRelPath: string,
     content: string,
   ): { readonly scriptPath: string; readonly scriptSha: string } {
-    if (!SHA256_RE.test(packageSha256)) {
-      throw new ValidationError(`Nieprawidłowy skrót pakietu '${packageSha256}'.`);
+    const cleanCampaignId = typeof campaignId === "string" ? campaignId.trim() : "";
+    if (!SAFE_CAMPAIGN_ID_RE.test(cleanCampaignId)) {
+      throw new ValidationError(`Nieprawidłowy identyfikator kampanii '${campaignId}'.`);
     }
-    if (!isSafeRelativePath(preferredRelPath)) {
-      throw new ValidationError(`Nieprawidłowa ścieżka skryptu kampanii '${preferredRelPath}'.`, [
+    const safeNodeStem =
+      (typeof nodeId === "string" ? nodeId.trim() : "")
+        .replace(/[^a-zA-Z0-9_-]/g, "_")
+        .slice(0, 96) || "";
+    if (!safeNodeStem) {
+      throw new ValidationError(`Nieprawidłowy identyfikator węzła kampanii '${nodeId}'.`);
+    }
+    const ext =
+      typeof preferredRelPath === "string" && preferredRelPath.trim().toLowerCase().endsWith(".mx3")
+        ? ".mx3"
+        : ".py";
+    const scriptPath = `variants/${safeNodeStem}${ext}`;
+    if (!isSafeRelativePath(scriptPath)) {
+      throw new ValidationError(`Nieprawidłowa ścieżka skryptu kampanii '${scriptPath}'.`, [
         {
           field: "script_path",
           code: "INVALID_RELATIVE_PATH",
@@ -1360,104 +1636,79 @@ export class TestLabStore {
         },
       ]);
     }
-    const safePreferred = sanitizeRelativePath(preferredRelPath, "script_path");
+
     const contentBuf = Buffer.from(content, "utf8");
     const scriptSha = sha256Buffer(contentBuf);
 
-    const pkgDir = path.resolve(this.artifactsDir, "packages", packageSha256);
-    mkdirSync(pkgDir, { recursive: true });
-    const realPkgDir = realpathSync(pkgDir);
+    const campaignsRoot = path.resolve(this.artifactsDir, "campaigns");
+    mkdirSync(campaignsRoot, { recursive: true });
+    const campaignDir = path.resolve(campaignsRoot, cleanCampaignId);
+    if (!campaignDir.startsWith(`${campaignsRoot}${path.sep}`)) {
+      throw new ValidationError("Ścieżka kampanii wychodzi poza katalog artifacts/campaigns.");
+    }
+    mkdirSync(campaignDir, { recursive: true });
+    const dirStat = lstatSync(campaignDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new ValidationError("Niedozwolone dowiązanie symboliczne w katalogu kampanii.");
+    }
+    const realCampaignDir = realpathSync(campaignDir);
 
-    const tryPersistAt = (relPath: string): "same" | "written" | "conflict" => {
-      const safeRel = sanitizeRelativePath(relPath, "script_path");
-      const targetPath = path.resolve(pkgDir, safeRel);
-      if (!targetPath.startsWith(`${pkgDir}${path.sep}`)) {
-        throw new ValidationError(`Ścieżka skryptu '${relPath}' wychodzi poza katalog pakietu.`);
+    const variantsDir = path.join(campaignDir, "variants");
+    if (existsSync(variantsDir)) {
+      const vStat = lstatSync(variantsDir);
+      if (vStat.isSymbolicLink() || !vStat.isDirectory()) {
+        throw new ValidationError("Niedozwolone dowiązanie symboliczne w katalogu variants kampanii.");
       }
-      // Verify and create parent directories without following symlinks.
-      const relSegments = safeRel.split("/");
-      let walkDir = pkgDir;
-      for (let i = 0; i < relSegments.length - 1; i += 1) {
-        walkDir = path.join(walkDir, relSegments[i]!);
-        let dirStat: ReturnType<typeof lstatSync> | null = null;
-        try {
-          dirStat = lstatSync(walkDir);
-        } catch {
-          dirStat = null;
-        }
-        if (dirStat) {
-          if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-            throw new ValidationError(`Niedozwolony katalog lub symlink w ścieżce '${relPath}'.`);
-          }
-        } else {
-          mkdirSync(walkDir);
-        }
-      }
-      const parentReal = realpathSync(path.dirname(targetPath));
-      if (parentReal !== realPkgDir && !parentReal.startsWith(`${realPkgDir}${path.sep}`)) {
-        throw new ValidationError(`Ścieżka skryptu '${relPath}' wychodzi poza katalog pakietu.`);
-      }
+    } else {
+      mkdirSync(variantsDir);
+    }
+    const realVariantsDir = realpathSync(variantsDir);
+    if (!realVariantsDir.startsWith(`${realCampaignDir}${path.sep}`)) {
+      throw new ValidationError("Ścieżka variants wychodzi poza katalog kampanii.");
+    }
 
-      let existingStat: ReturnType<typeof lstatSync> | null = null;
+    const targetPath = path.resolve(campaignDir, scriptPath);
+    if (!targetPath.startsWith(`${campaignDir}${path.sep}`)) {
+      throw new ValidationError(`Ścieżka skryptu '${scriptPath}' wychodzi poza katalog kampanii.`);
+    }
+
+    if (existsSync(targetPath)) {
+      const existingStat = lstatSync(targetPath);
+      if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+        throw new ValidationError(`Ścieżka skryptu '${scriptPath}' wskazuje na niedozwolony wpis.`);
+      }
+      const realExisting = realpathSync(targetPath);
+      if (!realExisting.startsWith(`${realCampaignDir}${path.sep}`)) {
+        throw new ValidationError(`Ścieżka skryptu '${scriptPath}' wychodzi poza katalog kampanii.`);
+      }
+      const existingSha = sha256Buffer(readFileSync(realExisting));
+      if (existingSha === scriptSha) {
+        return { scriptPath, scriptSha };
+      }
+      throw new ConflictError(`Kolizja pliku skryptu kampanii '${scriptPath}'.`, "SCRIPT_HASH_COLLISION");
+    }
+
+    const tmpPath = path.join(
+      realVariantsDir,
+      `.tmp-${scriptSha.slice(0, 12)}-${randomUUID().slice(0, 8)}`,
+    );
+    try {
+      writeFileSync(tmpPath, contentBuf);
+      renameSync(tmpPath, targetPath);
+    } catch (err) {
       try {
-        existingStat = lstatSync(targetPath);
+        rmSync(tmpPath, { force: true });
       } catch {
-        existingStat = null;
+        // Ignore cleanup error
       }
-      if (existingStat) {
-        if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
-          throw new ValidationError(`Ścieżka skryptu '${relPath}' wskazuje na niedozwolony wpis.`);
-        }
-        const realExisting = realpathSync(targetPath);
-        if (!realExisting.startsWith(`${realPkgDir}${path.sep}`)) {
-          throw new ValidationError(`Ścieżka skryptu '${relPath}' wychodzi poza katalog pakietu.`);
-        }
-        const existingSha = sha256Buffer(readFileSync(realExisting));
-        return existingSha === scriptSha ? "same" : "conflict";
-      }
-
-      const tmpPath = path.join(
-        parentReal,
-        `.tmp-${scriptSha.slice(0, 12)}-${randomUUID().slice(0, 8)}`,
-      );
-      try {
-        writeFileSync(tmpPath, contentBuf);
-        renameSync(tmpPath, targetPath);
-      } catch (err) {
-        try {
-          rmSync(tmpPath, { force: true });
-        } catch {
-          // Ignore cleanup error
-        }
-        throw err;
-      }
-      const realWritten = realpathSync(targetPath);
-      if (!realWritten.startsWith(`${realPkgDir}${path.sep}`)) {
-        throw new ValidationError(`Ścieżka skryptu '${relPath}' wychodzi poza katalog pakietu.`);
-      }
-      return "written";
-    };
-
-    const initialRel =
-      safePreferred === "scenario.yaml"
-        ? `variants/script_${scriptSha.slice(0, 12)}.py`
-        : safePreferred;
-    const outcome = tryPersistAt(initialRel);
-    if (outcome === "same" || outcome === "written") {
-      return { scriptPath: initialRel, scriptSha };
+      throw err;
     }
 
-    // Content differs from an existing file at initialRel (e.g., user override or another campaign):
-    // preserve immutability of the existing file by writing under a content-addressed path in variants/.
-    const parsed = path.posix.parse(initialRel);
-    const ext = parsed.ext && /^\.[a-zA-Z0-9]+$/.test(parsed.ext) ? parsed.ext : ".py";
-    const stem = (parsed.name || "variant").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "variant";
-    const uniqueRel = `variants/${stem}_${scriptSha.slice(0, 12)}${ext}`;
-    const uniqueOutcome = tryPersistAt(uniqueRel);
-    if (uniqueOutcome === "conflict") {
-      throw new ConflictError(`Kolizja pliku skryptu kampanii '${uniqueRel}'.`, "SCRIPT_HASH_COLLISION");
+    const realWritten = realpathSync(targetPath);
+    if (!realWritten.startsWith(`${realCampaignDir}${path.sep}`)) {
+      throw new ValidationError(`Ścieżka skryptu '${scriptPath}' wychodzi poza katalog kampanii.`);
     }
-    return { scriptPath: uniqueRel, scriptSha };
+    return { scriptPath, scriptSha };
   }
 
   private mapEnvironment(row: Record<string, unknown>): EnvironmentRecord {
@@ -2542,6 +2793,236 @@ export class TestLabStore {
         producer,
       });
     });
+  }
+
+  assertActiveAttemptLease(
+    attemptId: string,
+    workerId: string,
+    leaseToken: string,
+    leaseGeneration: number,
+  ): void {
+    this.reconcileExpiredLeases();
+    this.assertValidLease(attemptId, workerId, leaseToken, leaseGeneration, nowIso());
+  }
+
+  createArtifactStreamStagingPath(attemptId: string): string {
+    const safeAttemptTag = attemptId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "attempt";
+    const stagingRoot = path.resolve(this.artifactsDir, ".stream-staging");
+    mkdirSync(stagingRoot, { recursive: true });
+    return path.join(stagingRoot, `${safeAttemptTag}-${randomUUID()}.tmp`);
+  }
+
+  registerStreamedAttemptArtifact(input: RegisterStreamedAttemptArtifactInput): AttemptArtifactRecord {
+    const cleanupStaging = () => {
+      if (typeof input.staging_file_path === "string" && input.staging_file_path.length > 0) {
+        try {
+          rmSync(input.staging_file_path, { force: true });
+        } catch {
+          // Best-effort cleanup of staging file on rejection.
+        }
+      }
+    };
+
+    try {
+      if (!isSafeRelativePath(input.relative_path)) {
+        throw new ValidationError(`Nieprawidłowa ścieżka artefaktu '${input.relative_path}'.`, [
+          {
+            field: "path",
+            code: "INVALID_RELATIVE_PATH",
+            message: "Ścieżka artefaktu musi być bezpieczną ścieżką względną bez '..'.",
+          },
+        ]);
+      }
+      const safeRel = sanitizeRelativePath(input.relative_path, "relative_path");
+
+      if (input.role !== "worker" && input.role !== "observer") {
+        throw new ValidationError(`Nieprawidłowa rola producenta artefaktu '${String(input.role)}'.`, [
+          {
+            field: "role",
+            code: "INVALID_ARTIFACT_ROLE",
+            message: "Dozwolone wartości role to 'worker' albo 'observer'.",
+          },
+        ]);
+      }
+
+      const rawContentType =
+        typeof input.content_type === "string" && input.content_type.trim().length > 0
+          ? input.content_type.trim()
+          : "application/octet-stream";
+      if (/[\r\n]/.test(rawContentType)) {
+        throw new ValidationError("Pole content_type nie może zawierać znaków nowej linii.");
+      }
+
+      const expectedSha =
+        typeof input.expected_sha256 === "string" ? input.expected_sha256.trim().toLowerCase() : "";
+      const computedSha =
+        typeof input.computed_sha256 === "string" ? input.computed_sha256.trim().toLowerCase() : "";
+      if (!SHA256_RE.test(expectedSha)) {
+        throw new ValidationError("Nagłówek X-Content-Sha256 musi być 64-znakowym skrótem hex SHA-256.", [
+          {
+            field: "X-Content-Sha256",
+            code: "INVALID_SHA256_HEADER",
+            message: "Oczekiwano 64 znaków szesnastkowych SHA-256.",
+          },
+        ]);
+      }
+      if (!SHA256_RE.test(computedSha) || computedSha !== expectedSha) {
+        throw new ValidationError(
+          `Niezgodność skrótu SHA-256 strumienia dla '${safeRel}' (oczekiwano ${expectedSha}, obliczono ${computedSha || "brak"}).`,
+          [
+            {
+              field: "X-Content-Sha256",
+              code: "ARTIFACT_SHA256_MISMATCH",
+              message: "Obliczony skrót SHA-256 nie zgadza się z X-Content-Sha256.",
+            },
+          ],
+        );
+      }
+
+      if (
+        typeof input.byte_length !== "number" ||
+        !Number.isInteger(input.byte_length) ||
+        input.byte_length < 0
+      ) {
+        throw new ValidationError("Nieprawidłowa długość strumienia byte_length.");
+      }
+      const maxAllowedBytes = resolveStreamArtifactMaxBytes(safeRel, rawContentType);
+      if (input.byte_length > maxAllowedBytes) {
+        throw new TestLabError(
+          413,
+          "PAYLOAD_TOO_LARGE",
+          `Rozmiar artefaktu '${safeRel}' przekracza limit ${Math.round(maxAllowedBytes / (1024 * 1024))} MiB.`,
+        );
+      }
+
+      let stagingStat: ReturnType<typeof lstatSync>;
+      try {
+        stagingStat = lstatSync(input.staging_file_path);
+      } catch {
+        throw new ValidationError("Brak pliku tymczasowego przesłanego strumienia artefaktu.");
+      }
+      if (stagingStat.isSymbolicLink() || !stagingStat.isFile()) {
+        throw new ValidationError("Plik tymczasowy artefaktu musi być zwykłym plikiem.");
+      }
+      if (stagingStat.size !== input.byte_length) {
+        throw new ValidationError(
+          `Niezgodność rozmiaru pliku tymczasowego (${stagingStat.size} B vs ${input.byte_length} B).`,
+        );
+      }
+
+      this.reconcileExpiredLeases();
+      return this.runInTransaction(() => {
+        const now = nowIso();
+        this.assertValidLease(
+          input.attempt_id,
+          input.worker_id,
+          input.lease_token,
+          input.lease_generation,
+          now,
+        );
+
+        const attemptsRoot = path.resolve(this.artifactsDir, "attempts");
+        mkdirSync(attemptsRoot, { recursive: true });
+        const attemptDir = path.resolve(attemptsRoot, input.attempt_id);
+        if (!attemptDir.startsWith(`${attemptsRoot}${path.sep}`)) {
+          throw new ValidationError("Nieprawidłowy identyfikator próby dla ścieżki artefaktu.");
+        }
+        const finalPath = path.resolve(attemptDir, safeRel);
+        if (!finalPath.startsWith(`${attemptDir}${path.sep}`)) {
+          throw new ValidationError("Ścieżka artefaktu wychodzi poza katalog próby.");
+        }
+
+        const relSegments = safeRel.split("/");
+        let walkDir = attemptDir;
+        mkdirSync(walkDir, { recursive: true });
+        if (lstatSync(walkDir).isSymbolicLink()) {
+          throw new ValidationError("Katalog próby nie może być dowiązaniem symbolicznym.");
+        }
+        for (let i = 0; i < relSegments.length - 1; i += 1) {
+          walkDir = path.join(walkDir, relSegments[i]!);
+          if (existsSync(walkDir)) {
+            const st = lstatSync(walkDir);
+            if (st.isSymbolicLink() || !st.isDirectory()) {
+              throw new ValidationError("Niedozwolony katalog lub dowiązanie symboliczne w ścieżce artefaktu.");
+            }
+          } else {
+            mkdirSync(walkDir);
+          }
+        }
+        if (existsSync(finalPath) && lstatSync(finalPath).isSymbolicLink()) {
+          throw new ValidationError("Docelowa ścieżka artefaktu nie może być dowiązaniem symbolicznym.");
+        }
+
+        try {
+          renameSync(input.staging_file_path, finalPath);
+        } catch (renameErr) {
+          const code = (renameErr as NodeJS.ErrnoException | undefined)?.code;
+          if (code === "EXDEV") {
+            copyFileSync(input.staging_file_path, finalPath);
+            rmSync(input.staging_file_path, { force: true });
+          } else {
+            throw renameErr;
+          }
+        }
+
+        const existing = this.db
+          .prepare(
+            "SELECT artifact_id FROM attempt_artifacts WHERE attempt_id = ? AND relative_path = ?",
+          )
+          .get(input.attempt_id, safeRel) as { artifact_id: string } | undefined;
+
+        const artifactId =
+          existing?.artifact_id ?? `art_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+        if (existing) {
+          this.db
+            .prepare(
+              `UPDATE attempt_artifacts
+                  SET content_type = ?, size_bytes = ?, sha256 = ?, producer = ?, created_at = ?
+                WHERE artifact_id = ?`,
+            )
+            .run(
+              rawContentType,
+              input.byte_length,
+              computedSha,
+              input.role,
+              now,
+              artifactId,
+            );
+        } else {
+          this.db
+            .prepare(
+              `INSERT INTO attempt_artifacts (
+                artifact_id, attempt_id, relative_path, content_type,
+                size_bytes, sha256, producer, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              artifactId,
+              input.attempt_id,
+              safeRel,
+              rawContentType,
+              input.byte_length,
+              computedSha,
+              input.role,
+              now,
+            );
+        }
+
+        return {
+          artifact_id: artifactId,
+          attempt_id: input.attempt_id,
+          relative_path: safeRel,
+          content_type: rawContentType,
+          size_bytes: input.byte_length,
+          sha256: computedSha,
+          producer: input.role,
+          created_at: now,
+        };
+      });
+    } catch (err) {
+      cleanupStaging();
+      throw err;
+    }
   }
 
   listAttemptArtifacts(attemptId: string): AttemptArtifactRecord[] {
@@ -3682,7 +4163,12 @@ export class TestLabStore {
         if (!oracleScriptSha) {
           const scriptPath = requestedSolverSpec?.script_path || "reference.mx3";
           try {
-            const fileRec = this.readVersionPackageFile(version.version_id, scriptPath);
+            const campaignFile =
+              input.campaign_id && input.campaign_id.trim().length > 0
+                ? this.readCampaignScriptFile(input.campaign_id.trim(), scriptPath)
+                : null;
+            const fileRec =
+              campaignFile ?? this.readVersionPackageFile(version.version_id, scriptPath);
             if (fileRec) oracleScriptSha = fileRec.sha256;
           } catch {
             oracleScriptSha = null;
@@ -5060,7 +5546,11 @@ export class TestLabStore {
       // Resolve outside the reservation transaction. A label, by itself, is not an observable.
       const scriptPath = assignment.requested_solver_spec?.script_path || "reference.mx3";
       try {
-        const script = this.readVersionPackageFile(assignment.version_id, scriptPath);
+        const campaignScript = assignment.campaign_id
+          ? this.readCampaignScriptFile(assignment.campaign_id, scriptPath)
+          : null;
+        const script =
+          campaignScript ?? this.readVersionPackageFile(assignment.version_id, scriptPath);
         if (script) {
           const expects = analyzeMx3Source(script.content).extracted_expects;
           const ratios = expects.filter(e => !e.comparison_issue && e.observable_key === "energy_ratio_R");
@@ -13189,6 +13679,9 @@ export class TestLabStore {
 
         const campaignId = `cmp_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
         const now = nowIso();
+        mkdirSync(path.resolve(this.artifactsDir, "campaigns", campaignId, "variants"), {
+          recursive: true,
+        });
 
         const planNodes: CampaignDagNodeRecord[] = [
           {
@@ -13267,11 +13760,17 @@ export class TestLabStore {
               tolerance_budget_pct: null,
             });
           } else {
-            const persistedScript = this.persistCampaignScriptInternal(
-              version.package_sha256,
-              job.script_filename,
-              job.effective_script,
-            );
+            const persistedScript =
+              job.script_filename === "reference.mx3" &&
+              refMx3File !== null &&
+              refMx3File.content === job.effective_script
+                ? { scriptPath: "reference.mx3", scriptSha: refMx3File.sha256 }
+                : this.persistCampaignScriptInternal(
+                    campaignId,
+                    job.node_id,
+                    job.script_filename,
+                    job.effective_script,
+                  );
             const enrichedSpec: SolverExecutionSpec = {
               ...job.spec,
               script_path: persistedScript.scriptPath,
@@ -13452,6 +13951,16 @@ export class TestLabStore {
       this.emitStream("campaign.updated", { campaign });
     }
     return campaign;
+  }
+
+  createScenarioCampaign(
+    input: CreateCampaignInput & { readonly scenario_id: string; readonly target_dirty?: boolean },
+  ): ComparisonCampaignRecord {
+    const scenarioId = typeof input?.scenario_id === "string" ? input.scenario_id.trim() : "";
+    if (!scenarioId) {
+      throw new ValidationError("Pole scenario_id jest wymagane do utworzenia kampanii.");
+    }
+    return this.createComparisonCampaign(scenarioId, input);
   }
 
   listScenarioCampaigns(scenarioId: string, limit = 20, versionId: string | null = null): ComparisonCampaignRecord[] {
@@ -15111,6 +15620,132 @@ export class TestLabStore {
       .prepare("SELECT * FROM provision_slots ORDER BY node_id ASC, slot_id ASC")
       .all() as Array<Record<string, unknown>>;
     return rows.map(mapProvisionSlotRow);
+  }
+
+  private hasTableColumn(tableName: "lab_runs" | "run_attempts", columnName: string): boolean {
+    const cols = this.db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
+    return cols.some((c) => c.name === columnName);
+  }
+
+  setRunPinned(labRunId: string, pinned = true): void {
+    const existing = this.db
+      .prepare("SELECT lab_run_id FROM lab_runs WHERE lab_run_id = ?")
+      .get(labRunId) as { lab_run_id: string } | undefined;
+    if (!existing) {
+      throw new NotFoundError(`Nie znaleziono uruchomienia '${labRunId}'.`);
+    }
+    if (this.hasTableColumn("lab_runs", "pinned")) {
+      this.db
+        .prepare("UPDATE lab_runs SET pinned = ?, updated_at = ? WHERE lab_run_id = ?")
+        .run(pinned ? 1 : 0, nowIso(), labRunId);
+    }
+  }
+
+  setAttemptPinned(attemptId: string, pinned = true): void {
+    const existing = this.db
+      .prepare("SELECT attempt_id FROM run_attempts WHERE attempt_id = ?")
+      .get(attemptId) as { attempt_id: string } | undefined;
+    if (!existing) {
+      throw new NotFoundError(`Nie znaleziono próby '${attemptId}'.`);
+    }
+    if (this.hasTableColumn("run_attempts", "pinned")) {
+      this.db
+        .prepare("UPDATE run_attempts SET pinned = ?, updated_at = ? WHERE attempt_id = ?")
+        .run(pinned ? 1 : 0, nowIso(), attemptId);
+    }
+  }
+
+  listTerminalAttemptsForRetentionGc(): RetentionGcAttemptCandidateRow[] {
+    const hasAttemptPinned = this.hasTableColumn("run_attempts", "pinned");
+    const hasRunPinned = this.hasTableColumn("lab_runs", "pinned");
+    const attemptPinnedExpr = hasAttemptPinned ? "COALESCE(a.pinned, 0)" : "0";
+    const runPinnedExpr = hasRunPinned ? "COALESCE(r.pinned, 0)" : "0";
+
+    const rows = this.db
+      .prepare(
+        `SELECT
+           a.attempt_id,
+           a.lab_run_id,
+           a.scenario_id,
+           COALESCE(s.catalog_tier, 'exploratory') AS catalog_tier,
+           (${attemptPinnedExpr} = 1 OR ${runPinnedExpr} = 1) AS is_pinned,
+           EXISTS (
+             SELECT 1 FROM github_issue_links ghl
+              WHERE ghl.state = 'open'
+                AND (
+                  ghl.last_lab_run_id = r.lab_run_id
+                  OR (r.github_issue_number IS NOT NULL AND ghl.scenario_id = r.scenario_id AND ghl.issue_number = r.github_issue_number)
+                  OR (ghl.scenario_id = r.scenario_id AND ghl.profile = r.requested_profile)
+                )
+           ) AS has_open_github_issue,
+           (
+             EXISTS (SELECT 1 FROM attempt_artifacts art WHERE art.attempt_id = a.attempt_id)
+             OR EXISTS (SELECT 1 FROM attempt_logs lg WHERE lg.attempt_id = a.attempt_id)
+           ) AS has_artifacts_or_logs,
+           EXISTS (
+             SELECT 1 FROM attempt_events ev
+              WHERE ev.attempt_id = a.attempt_id
+                AND ev.event_type = 'attempt.retention_purged'
+           ) AS already_purged,
+           a.finished_at,
+           a.updated_at,
+           a.created_at
+         FROM run_attempts a
+         JOIN lab_runs r ON r.lab_run_id = a.lab_run_id
+         JOIN scenarios s ON s.scenario_id = a.scenario_id
+         WHERE a.status IN ('completed', 'failed', 'cancelled')
+           AND r.status IN ('completed', 'cancelled')
+         ORDER BY a.created_at ASC, a.attempt_id ASC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    return rows.map((row) => ({
+      attempt_id: String(row.attempt_id),
+      lab_run_id: String(row.lab_run_id),
+      scenario_id: String(row.scenario_id),
+      catalog_tier: isCatalogTier(row.catalog_tier) ? row.catalog_tier : "exploratory",
+      pinned: Number(row.is_pinned) === 1,
+      has_open_github_issue: Number(row.has_open_github_issue) === 1,
+      has_artifacts_or_logs: Number(row.has_artifacts_or_logs) === 1,
+      already_purged: Number(row.already_purged) === 1,
+      finished_at:
+        row.finished_at === null || row.finished_at === undefined ? null : String(row.finished_at),
+      updated_at: String(row.updated_at),
+      created_at: String(row.created_at),
+    }));
+  }
+
+  purgeAttemptArtifactsAndLogsForRetentionGc(attemptId: string, diskDeletedBytes: number): number {
+    this.liveFrames.delete(attemptId);
+    return this.runInTransaction(() => {
+      const attemptRow = this.db
+        .prepare("SELECT lab_run_id FROM run_attempts WHERE attempt_id = ?")
+        .get(attemptId) as { lab_run_id: string } | undefined;
+      if (!attemptRow) return 0;
+
+      const logSizeRow = this.db
+        .prepare("SELECT COALESCE(SUM(LENGTH(CAST(line AS BLOB))), 0) AS total_bytes FROM attempt_logs WHERE attempt_id = ?")
+        .get(attemptId) as { total_bytes: number } | undefined;
+      const logBytes = Number(logSizeRow?.total_bytes ?? 0);
+
+      this.db.prepare("DELETE FROM attempt_artifacts WHERE attempt_id = ?").run(attemptId);
+      this.db.prepare("DELETE FROM attempt_logs WHERE attempt_id = ?").run(attemptId);
+
+      this.appendEventInternal({
+        lab_run_id: attemptRow.lab_run_id,
+        attempt_id: attemptId,
+        level: "info",
+        source: "portal",
+        event_type: "attempt.retention_purged",
+        message: `Zrotowano artefakty i logi próby ${attemptId} (zwolniono ${diskDeletedBytes + logBytes} B; zachowano metryki numeryczne).`,
+        payload: {
+          disk_deleted_bytes: diskDeletedBytes,
+          log_deleted_bytes: logBytes,
+        },
+      });
+
+      return logBytes;
+    });
   }
 }
 

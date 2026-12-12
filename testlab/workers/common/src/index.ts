@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { createReadStream, statSync } from "node:fs";
+
 import type {
   AttemptArtifactRecord,
   AttemptEventRecord,
@@ -44,6 +47,7 @@ export {
 export interface WorkerClientOptions {
   readonly baseUrl: string;
   readonly workerToken?: string;
+  readonly workerId?: string;
 }
 
 export class WorkerProtocolError extends Error {
@@ -66,10 +70,12 @@ export class WorkerProtocolError extends Error {
 export class WorkerProtocolClient {
   private readonly baseUrl: string;
   private readonly workerToken?: string;
+  private lastKnownWorkerId?: string;
 
   constructor(options: WorkerClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.workerToken = options.workerToken;
+    this.lastKnownWorkerId = options.workerId;
   }
 
   private async requestJson<T>(
@@ -110,15 +116,22 @@ export class WorkerProtocolClient {
   }
 
   async register(input: WorkerRegisterInput): Promise<WorkerRegistrationRecord> {
+    if (input.worker_id) {
+      this.lastKnownWorkerId = input.worker_id;
+    }
     const { data } = await this.requestJson<{ worker: WorkerRegistrationRecord }>(
       "POST",
       "/api/workers/register",
       input,
     );
+    this.lastKnownWorkerId = data!.worker.worker_id;
     return data!.worker;
   }
 
   async claimNext(input: WorkerClaimRequest): Promise<WorkerClaimAssignment | null> {
+    if (input.worker_id) {
+      this.lastKnownWorkerId = input.worker_id;
+    }
     const { status, data } = await this.requestJson<{ assignment: WorkerClaimAssignment | null }>(
       "POST",
       "/api/workers/claim",
@@ -239,10 +252,14 @@ export class WorkerProtocolClient {
     return data!.job;
   }
 
-  async fetchPackage(packageSha256: string): Promise<PackageBundleRecord> {
+  async fetchPackage(packageSha256: string, attemptId?: string): Promise<PackageBundleRecord> {
+    const query =
+      typeof attemptId === "string" && attemptId.trim().length > 0
+        ? `?attempt_id=${encodeURIComponent(attemptId.trim())}`
+        : "";
     const { data } = await this.requestJson<{ package: PackageBundleRecord }>(
       "GET",
-      `/api/workers/packages/${encodeURIComponent(packageSha256)}`,
+      `/api/workers/packages/${encodeURIComponent(packageSha256)}${query}`,
     );
     return data!.package;
   }
@@ -257,6 +274,75 @@ export class WorkerProtocolClient {
       input,
     );
     return data!.artifact;
+  }
+
+  async uploadArtifactStream(input: {
+    attemptId: string;
+    workerId?: string;
+    leaseToken: string;
+    leaseGeneration: number;
+    relativePath: string;
+    filePath: string;
+    contentType?: string;
+    role?: "worker" | "observer";
+  }): Promise<AttemptArtifactRecord> {
+    const STREAM_HIGH_WATER_MARK = 256 * 1024;
+    const st = statSync(input.filePath);
+    if (!st.isFile()) {
+      throw new Error(`Artifact path '${input.filePath}' is not a regular file.`);
+    }
+
+    const sha256 = await new Promise<string>((resolve, reject) => {
+      const hasher = createHash("sha256");
+      const rs = createReadStream(input.filePath, { highWaterMark: STREAM_HIGH_WATER_MARK });
+      rs.on("data", (chunk: Buffer | string) => {
+        hasher.update(chunk);
+      });
+      rs.on("error", reject);
+      rs.on("end", () => {
+        resolve(hasher.digest("hex"));
+      });
+    });
+
+    const role: "worker" | "observer" = input.role === "observer" ? "observer" : "worker";
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "Content-Type": input.contentType ?? "application/octet-stream",
+      "Content-Length": String(st.size),
+      "X-Lease-Token": input.leaseToken,
+      "X-Lease-Generation": String(input.leaseGeneration),
+      "X-Content-Sha256": sha256,
+    };
+    if (this.workerToken) {
+      headers.Authorization = `Bearer ${this.workerToken}`;
+    }
+    const effectiveWorkerId = input.workerId ?? this.lastKnownWorkerId;
+    if (effectiveWorkerId) {
+      headers["X-Worker-Id"] = effectiveWorkerId;
+    }
+
+    const query = `?path=${encodeURIComponent(input.relativePath)}&role=${encodeURIComponent(role)}`;
+    const bodyStream = createReadStream(input.filePath, { highWaterMark: STREAM_HIGH_WATER_MARK });
+    const response = await fetch(
+      `${this.baseUrl}/api/workers/attempts/${encodeURIComponent(input.attemptId)}/artifacts-stream${query}`,
+      {
+        method: "PUT",
+        duplex: "half",
+        headers,
+        body: bodyStream as unknown as NonNullable<RequestInit["body"]>,
+      },
+    );
+
+    const text = await response.text();
+    const parsed = text ? (JSON.parse(text) as unknown) : null;
+    if (!response.ok) {
+      const msg =
+        parsed && typeof parsed === "object" && "error" in parsed
+          ? String((parsed as { error: unknown }).error)
+          : `HTTP ${response.status}`;
+      throw new WorkerProtocolError(response.status, msg, parsed);
+    }
+    return (parsed as { artifact: AttemptArtifactRecord }).artifact;
   }
 
   async completeAttempt(

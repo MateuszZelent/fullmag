@@ -1222,6 +1222,7 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE lab_runs ADD COLUMN visual_hygiene TEXT
         CHECK (visual_hygiene IS NULL OR visual_hygiene IN ('clean', 'warning', 'failed', 'not_applicable'));
       ALTER TABLE lab_runs ADD COLUMN guardian_summary_json TEXT;
+      ALTER TABLE lab_runs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1));
 
       ALTER TABLE run_attempts ADD COLUMN functional_verdict TEXT;
       ALTER TABLE run_attempts ADD COLUMN visual_hygiene TEXT
@@ -1229,6 +1230,7 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE run_attempts ADD COLUMN guardian_summary_json TEXT;
       ALTER TABLE run_attempts ADD COLUMN stages_provenance_json TEXT;
       ALTER TABLE run_attempts ADD COLUMN fem_gpu_receipt_json TEXT;
+      ALTER TABLE run_attempts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1));
 
       -- 5. Zespołowy RBAC, zasada dwóch par oczu, wygasanie tokenów i dziennik audytu bezpieczeństwa
       ALTER TABLE users ADD COLUMN rbac_role TEXT NOT NULL DEFAULT 'member'

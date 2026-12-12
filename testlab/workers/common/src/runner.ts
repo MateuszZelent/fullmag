@@ -499,8 +499,11 @@ export class WorkerRunnerLoop {
     try {
       await sendHeartbeat();
 
-      // Stage pinned package read-only
-      const pkg = await this.options.client.fetchPackage(assignment.package_sha256);
+      // Stage pinned package read-only (including campaign overlay script for this attempt if any)
+      const pkg = await this.options.client.fetchPackage(
+        assignment.package_sha256,
+        assignment.attempt_id,
+      );
       for (const [relPath, content] of Object.entries(pkg.files)) {
         const clean = path.posix.normalize(relPath.replace(/\\/g, "/"));
         if (!clean || clean.startsWith("..") || clean.startsWith("/")) {
@@ -552,8 +555,24 @@ export class WorkerRunnerLoop {
         contentType?: string,
         producer: "worker" | "observer" = "worker",
       ): Promise<AttemptArtifactRecord> => {
-        const buf = readFileSync(sourcePath);
-        return await uploadArtifact(relativePath, buf, contentType, producer);
+        try {
+          return await this.options.client.uploadArtifactStream({
+            attemptId: assignment.attempt_id,
+            workerId: this.options.workerId,
+            leaseToken: assignment.lease_token,
+            leaseGeneration: assignment.lease_generation,
+            relativePath,
+            filePath: sourcePath,
+            contentType: contentType ?? guessContentType(relativePath),
+            role: producer,
+          });
+        } catch (err) {
+          if (err && typeof err === "object" && "status" in err && (err as { status: number }).status === 404) {
+            const buf = readFileSync(sourcePath);
+            return await uploadArtifact(relativePath, buf, contentType, producer);
+          }
+          throw err;
+        }
       };
 
       const setTargetExecutionId = async (targetExecutionId: string): Promise<void> => {
