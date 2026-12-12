@@ -34,9 +34,13 @@ test("studies with disabled demag request body meshes with no FEM demagnetizatio
         assert.doesNotMatch(job.effective_script, /study\.(?:airbox\.auto|fem_demag_solver)\(/);
         if (temporal) {
           assert.doesNotMatch(job.effective_script, /study\.universe\(/);
+          assert.match(job.effective_script, /algorithm_3d=1,/);
+          assert.doesNotMatch(job.effective_script, /optimize="Netgen"/);
         } else {
           assert.match(job.effective_script, /study\.universe\(\s*mode="manual",\s*size=\(L, W, W\),[\s\S]*?padding=\(0\.0, 0\.0, 0\.0\)/);
           assert.match(job.effective_script, /study\.pbc\(x=False, y=True, z=True/);
+          assert.match(job.effective_script, /study\.domain_mesh\(/);
+          assert.doesNotMatch(job.effective_script, /study\.build_domain_mesh\(/);
           assert.match(job.effective_script, /rod\.mesh\(/);
           const size = "maximum_element_size=" + 64 / job.spec.sweep_param_numeric! + "e-9";
           assert.ok(job.effective_script.includes("study.universe.mesh(" + size + ")"));

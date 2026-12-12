@@ -2848,6 +2848,9 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
       const isThinFilmGeometry =
         sortedDims !== null && sortedDims[2]! > 0 && sortedDims[1]! >= 4.0 * sortedDims[2]!;
       const useThinFilmMesh = isThinFilmGeometry && airbox !== null;
+      // Use Gmsh's standard Delaunay recipe for isolated exchange-only boxes.
+      // HXT with the Netgen post-pass can introduce internal boundary triangles.
+      const standaloneBox = demagDisabled && !airbox && !periodicActive && boxDims !== null;
 
       const bodyMeshBlock = useThinFilmMesh
         ? (() => {
@@ -2868,9 +2871,9 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
               `${bodyVar}.mesh(`,
               `    minimum_element_size=${formatScaledNumber(bodyHminM)},`,
               `    maximum_element_size=${formatScaledNumber(bodyHmaxM)},`,
-              "    algorithm_3d=10,",
+              standaloneBox ? "    algorithm_3d=1," : "    algorithm_3d=10,",
             ];
-            if (meshOpt.method !== null) {
+            if (!standaloneBox && meshOpt.method !== null) {
               lines.push(`    optimize=${pyStringLiteral(meshOpt.method)},`);
               if (meshOpt.iterations !== null) {
                 lines.push(`    optimize_iterations=${formatPythonInt(meshOpt.iterations)},`);
@@ -2942,7 +2945,8 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
     }
 
     code = updateStudySolverCall(code, studyVar, spec.integrator, sweepDtS, dtConstUpdated);
-    if (!useAutoMesh) {
+    const explicitDomain = new RegExp(`^\\s*${studyVar}\\.domain_mesh\\s*\\(`, "m").test(code);
+    if (!useAutoMesh && !explicitDomain) {
       code = replaceOrInsertCall(
         code,
         new RegExp(`^\\s*${studyVar}\\.build_domain_mesh\\s*\\(`),

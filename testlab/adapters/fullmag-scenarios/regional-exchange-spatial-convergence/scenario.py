@@ -24,6 +24,40 @@ T_END = DT * STEPS
 K = 2.0 * pi / L
 A0 = 0.2
 
+
+def periodic_rod_mesh(nx, length, width):
+    """Keep the one-dimensional exchange mode in a conformal P1 space."""
+    if nx < 2 or nx % 2:
+        raise ValueError("The sharp interface at L/2 requires an even number of segments")
+    nodes = [[length * (i / nx - 0.5), y, z] for i in range(nx + 1)
+             for z in (-width / 2, width / 2) for y in (-width / 2, width / 2)]
+    # Each slab has four nodes per section. The six tetrahedra share diagonal 0--7.
+    ring = (4, 5, 1, 3, 2, 6, 4)
+    cells = [[4*i, 4*i+a, 4*i+b, 4*i+7] for i in range(nx) for a, b in zip(ring, ring[1:])]
+    # Outward faces on y-, y+, z-, z+. Only the x caps remain open.
+    sides = ((0, 4, 6), (0, 6, 2), (1, 3, 7), (5, 1, 7),
+             (0, 1, 5), (0, 5, 4), (2, 6, 7), (3, 2, 7))
+    facets = [[4*i+j for j in face] for i in range(nx) for face in sides]
+    end = 4 * nx
+    facets.extend([[0, 2, 3], [0, 3, 1], [end, end+1, end+3], [end+2, end, end+3]])
+    boundaries, pairs = [], []
+    for axis, marker, translation, links in (
+        ("y", 10, [0., width, 0.], [(0, 1), (2, 3)]),
+        ("z", 12, [0., 0., width], [(0, 2), (1, 3)]),
+    ):
+        pair_id = axis + "_faces"
+        boundaries.append(dict(pair_id=pair_id, axis_hint=axis, marker_a=marker, marker_b=marker + 1,
+                               translation=translation, tolerance_m=1e-14))
+        pairs.extend(dict(pair_id=pair_id, node_a=4*i+a, node_b=4*i+b)
+                     for i in range(nx + 1) for a, b in links)
+    return fm.MeshData.from_legacy_tet4(
+        nodes=nodes, elements=cells, element_markers=[1] * (3 * nx) + [2] * (3 * nx),
+        boundary_faces=facets, boundary_markers=[10, 10, 11, 11, 12, 12, 13, 13] * nx + [14] * 4,
+        facet_roles=["periodic_seam"] * (8 * nx) + ["exterior"] * 4,
+        periodic_boundary_pairs=boundaries, periodic_node_pairs=pairs,
+    )
+
+
 study = fm.study("regional_exchange_spatial_convergence")
 study.engine("fdm")
 study.device("auto", precision="double")
@@ -57,9 +91,31 @@ study.exchange()
 study.disable_demag()
 study.solver(gamma=GAMMA, integrator="rk4", fix_dt=DT)
 
-# The variant renderer has installed the selected discretization and FEM mesh here.
+# The variant renderer has selected the backend and resolution here.
 authored_mesh = None
 if study.to_problem().runtime.backend_target == fm.BackendTarget.FEM:
+    from os import environ
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    from fullmag.meshing import save_mesh_artifact
+
+    # The worker owns an output directory per attempt. Keep the input alive
+    # across both lowerings during standalone script capture as well.
+    mesh_directory = environ.get("TESTLAB_OUTPUT_DIR")
+    if not mesh_directory:
+        mesh_scratch = TemporaryDirectory(prefix="regional-rod-")
+        mesh_directory = mesh_scratch.name
+    owners = [dict(geometry_name=study.to_problem().magnets[0].geometry.geometry_name, marker=1)]
+    regions = [dict(geometry_name=right_half.region_id, marker=2)]
+    source = save_mesh_artifact(
+        Path(mesh_directory) / f"rod-{NX}.fullmag-mesh",
+        mesh=periodic_rod_mesh(NX, L, W), mesh_name="study_domain",
+        authoring_document={"nx": NX, "length_m": L, "width_m": W},
+        region_markers=owners, object_region_markers=regions,
+        boundary_map={"y_min": 10, "y_max": 11, "z_min": 12, "z_max": 13, "end": 14},
+    )
+    study.domain_mesh(source, region_markers=owners, object_region_markers=regions)
     domain_asset = study.to_ir()["geometry_assets"]["fem_domain_mesh_asset"]
     authored_mesh = domain_asset["mesh"]
     if not authored_mesh:
