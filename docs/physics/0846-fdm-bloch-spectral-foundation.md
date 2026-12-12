@@ -140,21 +140,21 @@ Suma in-plane i wszystkich istniejących ścian z jest polem wymiany. Brakująca
 (python-api)=
 ## Interfejs i przykład referencyjny
 
-Ten fragment udostępnia publiczne symbole Rust wewnątrz crate `fullmag-fdm-demag`, ale nie dodaje publicznego konstruktora Pythona ani etapu `StudyIR`. Nie należy traktować interfejsu Rust jako publicznego Fullmag DSL.
+Symbole poniżej opisują reużywalne operatory Rust. Skrypt [fdm_bloch_slab_eigen.py](../../examples/validation/fdm_bloch_slab_eigen.py) pokazuje ich użycie przez kanoniczny etap widma.
 
 | Rust API | Typy argumentów | Domyślne wartości | Jednostki SI | Walidacja | Znaczenie | Tor | ProblemIR |
 |---|---|---|---|---|---|---|---|
 | `BlochLayer::new(center_z_m, thickness_z_m)` | `f64`, `f64` | wymagane | $\mathrm m$ | wartości sprawdza `try_new`; środek skończony, grubość dodatnia | geometria warstwy | FDM CPU, FP64 | brak mapowania |
 | `BlochExchangeLayer::new(geometry, Ms, Aex, active)` | `BlochLayer`, `f64`, `f64`, `bool` | wymagane | $\mathrm{A\,m^{-1}}$, $\mathrm{J\,m^{-1}}$, $1$ | `try_new` wymaga dla aktywnej warstwy $M_s>0$, $A_{ex}\ge0$ | geometria, materiał i maska wymiany | FDM CPU, FP64 | brak mapowania |
-| `BlochSlabOperator::try_new(layers, kx, ky)` | `&[BlochLayer]`, `f64`, `f64` | wymagane | metry; $\mathrm{rad\,m^{-1}}$ | warstwy niepuste, środki skończone, grubości dodatnie, przedziały rozłączne, k skończony | buduje dokładne własne i transferowe tensory | FDM CPU, FP64; publiczny plan brak | brak mapowania |
+| `BlochSlabOperator::try_new(layers, kx, ky)` | `&[BlochLayer]`, `f64`, `f64` | wymagane | metry; $\mathrm{rad\,m^{-1}}$ | warstwy niepuste, środki skończone, grubości dodatnie, przedziały rozłączne, k skończony | buduje dokładne własne i transferowe tensory | FDM CPU, FP64 | brak mapowania |
 | `BlochSlabOperator::tensor(dst, src)` | `usize`, `usize` | wymagane | $1$ | indeks poza zakresem zwraca `None` | odczyt zespolonego bloku $3\times3$ | FDM CPU, FP64 | brak mapowania |
-| `BlochSlabOperator::apply_demag_field(M)` | `&[[Complex<f64>; 3]]` | wymagane | $\mathrm{A\,m^{-1}}$ | liczba wektorów równa liczbie warstw | stosuje $-\mathsf N(k)M$ | FDM CPU, FP64; solver niezintegrowany | brak mapowania |
+| `BlochSlabOperator::apply_demag_field(M)` | `&[[Complex<f64>; 3]]` | wymagane | $\mathrm{A\,m^{-1}}$ | liczba wektorów równa liczbie warstw | stosuje $-\mathsf N(k)M$ | FDM CPU, FP64 | brak mapowania |
 | `BlochTensor.components` | `[[Complex<f64>; 3]; 3]` | wyjście | $1$ | niemutowalny blok operatora | tensor w kolejności pole × magnetyzacja | FDM CPU, FP64 | brak mapowania |
-| `BlochExchangeOperator::try_new(layers, kx, ky, dx, dy)` | `&[BlochExchangeLayer]`, `f64`, `f64`, `f64`, `f64` | wymagane | $\mathrm m$; $\mathrm{rad\,m^{-1}}$ | geometria rozłączna, $M_s>0$, $A_{ex}\ge0$, $\Delta x,\Delta y>0$ | buduje dyskretny symbol in-plane i ściany z | FDM CPU, FP64; publiczny plan brak | brak mapowania |
-| `BlochExchangeOperator::apply_exchange_field(M)` | `&[[Complex<f64>; 3]]` | wymagane | $\mathrm{A\,m^{-1}}$ | liczba wektorów równa liczbie warstw | stosuje dyskretną wymianę | FDM CPU, FP64; solver niezintegrowany | brak mapowania |
+| `BlochExchangeOperator::try_new(layers, kx, ky, dx, dy)` | `&[BlochExchangeLayer]`, `f64`, `f64`, `f64`, `f64` | wymagane | $\mathrm m$; $\mathrm{rad\,m^{-1}}$ | geometria rozłączna, $M_s>0$, $A_{ex}\ge0$, $\Delta x,\Delta y>0$ | buduje dyskretny symbol in-plane i ściany z | FDM CPU, FP64 | brak mapowania |
+| `BlochExchangeOperator::apply_exchange_field(M)` | `&[[Complex<f64>; 3]]` | wymagane | $\mathrm{A\,m^{-1}}$ | liczba wektorów równa liczbie warstw | stosuje dyskretną wymianę | FDM CPU, FP64 | brak mapowania |
 | `BlochExchangeOperator::lateral_laplacian_symbol_per_m2()` | brak | — | $\mathrm{m^{-2}}$ | wartość skończona po konstrukcji | odczyt symbolu sumy osi x/y | FDM CPU, FP64 | brak mapowania |
 
-Pozostałe gettery udostępniają liczbę warstw, wejściowy wektor falowy, geometrię warstw i kroki $\Delta x,\Delta y$ bez zmiany modelu. Żaden z symboli Rust nie jest obecnie publicznym API Python ani parametrem `ProblemIR`.
+Pozostałe gettery udostępniają liczbę warstw, wejściowy wektor falowy, geometrię warstw i kroki $\Delta x,\Delta y$ bez zmiany modelu. Etap widma korzysta z obu operatorów.
 
 Poniższy blok jest niezależnym, kopiowalnym oracle'em wzorów skalarnych. Nie uruchamia silnika ani solvera.
 
@@ -184,15 +184,38 @@ assert 0.0 < f < 0.5
 assert transfer(0.0, 4.0e-9, 6.0e-9, 3.0e-9) == 0.0
 ```
 
+### Wejście do widma warstwowego
+
+Etap `study.stages.add_eigenmodes` z `bc="floquet"` wiąże operator
+warstwowy ze znakiem wektora falowego z `k_vector` lub `k_sampling`.
+Zakres obejmuje pojedynczą siatkę $1\times1\times N_z$, periodyczne
+osie $x,y$, otwartą oś $z$, jawne `device="cpu"`, FP64 i
+`equilibrium_source="provided"` z `operator="full_2x2"`. Etap oblicza widmo zachowawcze
+dla oddzielnych sektorów w pierwszej strefie Brillouina.
+W każdej próbce materializujemy operator w odpowiadającym jej
+podpisanym sektorze. Warunki równowagi i residuum są weryfikowane
+przez solver. Wynik kernela zawiera też wektor modu. Adapter publikuje częstotliwości
+i certyfikaty. Przekazanie modu do Kerr–Bloch wymaga osobnego adaptera.
+
 (problem-ir)=
 ## ProblemIR i provenance
 
-Nie istnieje jeszcze publiczne mapowanie tych operatorów do parametrów Pythona, serializacji ani provenance `ProblemIR`. W bieżącym planowaniu `StudyIR::Eigenmodes` dla FDM zostaje odrzucone w `crates/fullmag-plan/src/lib.rs::plan`; dodanie bibliotecznego operatora nie zmienia tej ścieżki. Nie wprowadzam nowego pola IR ani nie twierdzę, że istnieje etap rozwiązujący widmo.
+`StudyIR::Eigenmodes` z `bc="floquet"` zachowuje
+`k_sampling`, `operator.include_demag` i źródło równowagi.
+Na ścieżce FDM CPU pole `FdmEigenPlanIR.elastodynamics` przyjmuje
+`None`. Requested intent określa autora ustawienie urządzenia CPU.
+Resolved execution stosuje hermitowski solver warstwowy FP64.
+Operator demagnetyzacji jest rozpoznawalny w provenance.
+Próbki z osobnych $\mathbf k$ mają lokalnie uporządkowane częstości.
+Identyfikacja gałęzi wzdłuż drogi wymaga śledzenia modów.
 
 (round-trip-and-failure-semantics)=
-## Round-trip i błędy
 
-`requested intent` i `resolved execution` nie są jeszcze zapisywane, ponieważ moduł nie przyjmuje `ProblemIR` i nie tworzy wykonania. API biblioteczne odrzuca puste wejście warstwowe, niefinitywne k lub fazę, niepoprawne rozmiary komórek, nakładające się warstwy, niepoprawne materiały aktywne i niezgodną długość pola. Są to lokalne `validation errors`, a nie zastępstwo walidacji planu. `unsupported combinations` obejmują siatki inne niż `1 × 1 × Nz`, skończone przekroje lateralne, DMI, styczny hesjan, LLG, solver własny oraz GPU. Nie ma serializacji ani testu round-trip IR.
+Validation errors obejmują zły rozmiar siatki, niefinitywne $\mathbf k$,
+nieaktywną warstwę lub równowagę poza tolerancją momentu. Unsupported combinations obejmują GPU, DMI, niezrealizowane dodatkowe interakcje
+i siatki inne niż $1\times1\times N_z$. W granicach wersji referencyjnej
+publikujemy widmo JSON oraz CSV, w tym podpisane $\mathbf k$
+i residua poszczególnych modów.
 
 (discrete-realization)=
 ## Realizacja dyskretna
@@ -210,9 +233,11 @@ Nie istnieje jeszcze publiczne mapowanie tych operatorów do parametrów Pythona
 | Stabilny czynnik własny | `crates/fullmag-fdm-demag/src/bloch_slab.rs` | `thin_film_p00` | szereg wokół zera oraz `expm1` | źródło dodane; compile/runtime nieuruchomione |
 | Demag dla złożonego wektora | `crates/fullmag-fdm-demag/src/bloch_slab.rs` | `BlochSlabOperator` | $-\mathsf N M$ w FP64 | biblioteczna droga wykonawcza; bez rejestracji solvera |
 | Fazowana wymiana warstwowa | `crates/fullmag-fdm-demag/src/bloch_slab.rs` | `BlochExchangeOperator` | periodyczny stencil x/y i ściany z | źródło dodane; compile/runtime nieuruchomione |
-| Odrzucenie planu widmowego FDM | `crates/fullmag-plan/src/lib.rs` | `plan` | obecny fail-closed dla `StudyIR::Eigenmodes` FDM | istniejąca integracja potwierdzona źródłem |
+| Wybór solvera widmowego FDM | `crates/fullmag-plan/src/lib.rs` | `plan` | kieruje zachowawczy etap Blocha do walidacji geometrii warstwowej | źródło |
+| Warunki etapu warstwowego | `crates/fullmag-plan/src/fdm.rs` | `plan_fdm_bloch_slab_eigen` | ogranicza parametry siatki, fizykę, urządzenie i sektory | źródło |
+| Obliczenie i publikacja widma | `crates/fullmag-runner/src/fdm/spectral.rs` | `execute_fdm_eigen` | wywołuje hermitowski solver warstwowy i zapisuje wyniki | źródło |
 
-FDM CPU ma tu wspólny crate-level operator referencyjny. To nie jest jeszcze połączenie z `fullmag-engine/src/fdm`, natywnym planem ani przebiegiem `StudyIR`. FDM GPU pozostaje osobną realizacją i nie dziedziczy statusu CPU.
+[Nota o solverze warstwowym](0852-fdm-linear-bloch-slab-eigensolver.md) opisuje styczny ołówek LLG, przekształcenie hermitowskie i residua. Etap zachowuje tryb CPU w rozstrzygnięciu wykonania.
 
 (validation)=
 ## Walidacja
@@ -221,10 +246,25 @@ Dodane testy `crates/fullmag-fdm-demag/tests/bloch_slab.rs` sprawdzają: zamkni�
 
 Kod Rust przeszedł parser `rustfmt --edition 2021` przed skopiowaniem do worktree. Nie uruchomiono kompilacji ani testów Cargo na hoście; dlatego testy Rust mają status dodane, niewykonane. Niezależny blok Pythona w tej nocie należy sprawdzić uruchomieniem interpretera. Brak wyniku zarządzanego runtime oznacza, że tor CPU w solverze oraz porównanie FEM/FDM pozostają niezweryfikowane.
 
+Przypadek testowy [fdm_bloch_slab_eigen.py](../../examples/validation/fdm_bloch_slab_eigen.py)
+autoruje trzy sektory $\Gamma$ oraz $\pm k$ do kanonicznego IR.
+[Checker Kittela](../../examples/validation/check_fdm_bloch_slab_eigen.py)
+porównuje zapisane własne częstości z jednowarstwową dyspersją
+uwzględniającą dyskretną wymianę i poprzeczny czynnik demagnetyzacji.
+Uruchomienie skryptu potwierdziło autorowanie. Porównanie widm
+wymaga wykonania tego etapu. Test integracyjny Rust sprawdza
+niezależnie ścieżkę od planu do widma JSON dla drogi $-k,0,+k$.
+Bramkę uruchamia zadanie CI `bootstrap-rust`.
+
 (limitations)=
 ## Ograniczenia
 
-Moduł obejmuje wyłącznie warstwową geometrię `1 × 1 × Nz` i współliniowy kartezjański wektor falowy in-plane. Nie obsługuje skończonej szerokości ani wysokości, masek wewnątrz przekroju, wielu komórek lateralnych, składowych złożonego stencila DMI, powierzchniowej korekcji DMI, bazy stycznej, operatora LLG, wartości własnych ani wykonania GPU. Demagnetyzacja ciągła w $k$ i dyskretna wymiana FDM są świadomie różnymi realizacjami; ich walidacja obejmuje obecnie wyprowadzone bloki i kontrakty strukturalne, a nie parytet solverów.
+Etap obejmuje warstwową geometrię `1 × 1 × Nz` i wektor
+falowy w płaszczyźnie. Model przyjmuje otwarte brzegi w osi $z$,
+jednorodne pole przyłożone, wymianę i opcjonalną demagnetyzację.
+GPU, DMI, anizotropia, tłumienie, skończony przekrój lateralny,
+geometria z maskami, zapis wektorów modów i śledzenie gałęzi
+pozostają poza tym zakresem.
 
 (scientific-bibliography)=
 ## Źródła naukowe
@@ -236,22 +276,25 @@ Moduł obejmuje wyłącznie warstwową geometrię `1 × 1 × Nz` i współliniow
 (source-code-index)=
 ## Indeks źródeł kodu
 
-Odwołania do nowych symboli Rust są stabilnymi nazwami deklaracji, ale nie mają jeszcze linku do immutable commita. Przy tej granicy pracy pozostają WIP, a nie publikacją kontraktu solvera.
+Baza operatorów warstwowych jest przypięta do commita `f509cb572ece086ecae29c884a8df32b728ba984`. Testy integracji etapu oczekują wykonania w CI.
 
 | Równanie / twierdzenie | Ścieżka | Symbol | Odpowiedzialność | Tor | Test | Status dowodu | Link immutable |
 |---|---|---|---|---|---|---|---|
-| Własny i transferowy tensor Blocha | `crates/fullmag-fdm-demag/src/bloch_slab.rs` | `slab_pair_tensor` | dokładna warstwowa średnia magnetostatyczna | FDM CPU | `transfer_tensor_matches_exact_signed_layer_pair_formula` | kod i test dodane; niewykonane | brak: źródło WIP |
-| Czynnik cienkiej warstwy | `crates/fullmag-fdm-demag/src/bloch_slab.rs` | `thin_film_p00` | stabilny czynnik `P00` przy $kh\to0$ | FDM CPU | `self_tensor_matches_closed_form_thin_film_factor`; `near_zero_and_large_k_limits_remain_finite` | kod i test dodane; niewykonane | brak: źródło WIP |
-| Znak i aplikacja pola demag | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `apply_demag_field_uses_negative_tensor_sign_for_complex_amplitudes` | testuje $\mathbf H_d=-\mathsf N\mathbf M$ | FDM CPU | ten sam symbol | dodany; niewykonany | brak: źródło WIP |
-| Złożony operator demag | `crates/fullmag-fdm-demag/src/bloch_slab.rs` | `BlochSlabOperator` | wielowarstwowe $-\mathsf N(\mathbf k)\mathbf M$ | FDM CPU | `gamma_has_only_exact_local_normal_demagnetization`; `signed_k_sectors_are_complex_conjugates` | kod i test dodane; niewykonane | brak: źródło WIP |
-| Fazowany operator wymiany | `crates/fullmag-fdm-demag/src/bloch_slab.rs` | `BlochExchangeOperator` | symbol in-plane i aktywne ściany z | FDM CPU | `one_cell_seam_uses_the_periodic_discrete_exchange_symbol`; `exchange_face_operator_is_volume_weighted_hermitian`; `open_z_missing_faces_and_inactive_gaps_do_not_couple` | kod i test dodane; niewykonane | brak: źródło WIP |
-| Zastosowanie pola wymiany | `crates/fullmag-fdm-demag/src/bloch_slab.rs` | `apply_exchange_field` | stosuje pole wymiany do amplitud warstw | FDM CPU | `one_cell_seam_uses_the_periodic_discrete_exchange_symbol` | kod dodany; niewykonane | brak: źródło WIP |
-| Test czynnika własnego | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `self_tensor_matches_closed_form_thin_film_factor` | niezależny wzór własnego tensora | FDM CPU | ten sam symbol | dodany; niewykonany | brak: źródło WIP |
-| Test granic k | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `near_zero_and_large_k_limits_remain_finite` | test stabilności dla małego i dużego kh | FDM CPU | ten sam symbol | dodany; niewykonany | brak: źródło WIP |
-| Test transferu | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `transfer_tensor_matches_exact_signed_layer_pair_formula` | niezależny wzór transferu i znak xz/yz | FDM CPU | ten sam symbol | dodany; niewykonany | brak: źródło WIP |
-| Test wzajemności transferu | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `transfer_blocks_are_thickness_weighted_hermitian` | objętościowo ważona hermitowskość | FDM CPU | ten sam symbol | dodany; niewykonany | brak: źródło WIP |
-| Test punktu Gamma | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `gamma_has_only_exact_local_normal_demagnetization` | dokładna granica k=0 | FDM CPU | ten sam symbol | dodany; niewykonany | brak: źródło WIP |
-| Test symbolu wymiany | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `one_cell_seam_uses_the_periodic_discrete_exchange_symbol` | jedna komórka, fazy szwu i okresowość | FDM CPU | ten sam symbol | dodany; niewykonany | brak: źródło WIP |
-| Test ścian wymiany | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `open_z_missing_faces_and_inactive_gaps_do_not_couple` | Neumann i wykluczenie szczelin | FDM CPU | ten sam symbol | dodany; niewykonany | brak: źródło WIP |
-| Test hermitowskości wymiany | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `exchange_face_operator_is_volume_weighted_hermitian` | symetria w wadze Ms h | FDM CPU | ten sam symbol | dodany; niewykonany | brak: źródło WIP |
-| Plan obecnie blokuje widmo FDM | `crates/fullmag-plan/src/lib.rs` | `plan` | fail-closed dla czystego `StudyIR::Eigenmodes` FDM | planowanie | — | zweryfikowane źródłem na bazie `ad13e7dd108340338f175f5399835734dda3f198` | `ad13e7dd108340338f175f5399835734dda3f198` |
+| Własny i transferowy tensor Blocha | `crates/fullmag-fdm-demag/src/bloch_slab.rs` | `slab_pair_tensor` | dokładna warstwowa średnia magnetostatyczna | FDM CPU | `transfer_tensor_matches_exact_signed_layer_pair_formula` | kod i test dodane; niewykonane | f509cb572ece086ecae29c884a8df32b728ba984 |
+| Czynnik cienkiej warstwy | `crates/fullmag-fdm-demag/src/bloch_slab.rs` | `thin_film_p00` | stabilny czynnik `P00` przy $kh\to0$ | FDM CPU | `self_tensor_matches_closed_form_thin_film_factor`; `near_zero_and_large_k_limits_remain_finite` | kod i test dodane; niewykonane | f509cb572ece086ecae29c884a8df32b728ba984 |
+| Znak i aplikacja pola demag | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `apply_demag_field_uses_negative_tensor_sign_for_complex_amplitudes` | testuje $\mathbf H_d=-\mathsf N\mathbf M$ | FDM CPU | ten sam symbol | dodany; niewykonany | f509cb572ece086ecae29c884a8df32b728ba984 |
+| Złożony operator demag | `crates/fullmag-fdm-demag/src/bloch_slab.rs` | `BlochSlabOperator` | wielowarstwowe $-\mathsf N(\mathbf k)\mathbf M$ | FDM CPU | `gamma_has_only_exact_local_normal_demagnetization`; `signed_k_sectors_are_complex_conjugates` | kod i test dodane; niewykonane | f509cb572ece086ecae29c884a8df32b728ba984 |
+| Fazowany operator wymiany | `crates/fullmag-fdm-demag/src/bloch_slab.rs` | `BlochExchangeOperator` | symbol in-plane i aktywne ściany z | FDM CPU | `one_cell_seam_uses_the_periodic_discrete_exchange_symbol`; `exchange_face_operator_is_volume_weighted_hermitian`; `open_z_missing_faces_and_inactive_gaps_do_not_couple` | kod i test dodane; niewykonane | f509cb572ece086ecae29c884a8df32b728ba984 |
+| Zastosowanie pola wymiany | `crates/fullmag-fdm-demag/src/bloch_slab.rs` | `apply_exchange_field` | stosuje pole wymiany do amplitud warstw | FDM CPU | `one_cell_seam_uses_the_periodic_discrete_exchange_symbol` | kod dodany; niewykonane | f509cb572ece086ecae29c884a8df32b728ba984 |
+| Test czynnika własnego | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `self_tensor_matches_closed_form_thin_film_factor` | niezależny wzór własnego tensora | FDM CPU | ten sam symbol | dodany; niewykonany | f509cb572ece086ecae29c884a8df32b728ba984 |
+| Test granic k | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `near_zero_and_large_k_limits_remain_finite` | test stabilności dla małego i dużego kh | FDM CPU | ten sam symbol | dodany; niewykonany | f509cb572ece086ecae29c884a8df32b728ba984 |
+| Test transferu | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `transfer_tensor_matches_exact_signed_layer_pair_formula` | niezależny wzór transferu i znak xz/yz | FDM CPU | ten sam symbol | dodany; niewykonany | f509cb572ece086ecae29c884a8df32b728ba984 |
+| Test wzajemności transferu | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `transfer_blocks_are_thickness_weighted_hermitian` | objętościowo ważona hermitowskość | FDM CPU | ten sam symbol | dodany; niewykonany | f509cb572ece086ecae29c884a8df32b728ba984 |
+| Test punktu Gamma | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `gamma_has_only_exact_local_normal_demagnetization` | dokładna granica k=0 | FDM CPU | ten sam symbol | dodany; niewykonany | f509cb572ece086ecae29c884a8df32b728ba984 |
+| Test symbolu wymiany | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `one_cell_seam_uses_the_periodic_discrete_exchange_symbol` | jedna komórka, fazy szwu i okresowość | FDM CPU | ten sam symbol | dodany; niewykonany | f509cb572ece086ecae29c884a8df32b728ba984 |
+| Test ścian wymiany | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `open_z_missing_faces_and_inactive_gaps_do_not_couple` | Neumann i wykluczenie szczelin | FDM CPU | ten sam symbol | dodany; niewykonany | f509cb572ece086ecae29c884a8df32b728ba984 |
+| Test hermitowskości wymiany | `crates/fullmag-fdm-demag/tests/bloch_slab.rs` | `exchange_face_operator_is_volume_weighted_hermitian` | symetria w wadze Ms h | FDM CPU | ten sam symbol | dodany; niewykonany | f509cb572ece086ecae29c884a8df32b728ba984 |
+| Wybór planu dla periodycznej warstwy | `crates/fullmag-plan/src/lib.rs` | `plan` | wybieranie zachowawczego widma przy `bc="floquet"` | FDM CPU | test planera | źródło | commit integracji |
+| Walidacja wejścia do solvera | `crates/fullmag-plan/src/fdm.rs` | `plan_fdm_bloch_slab_eigen` | ustala obsługiwaną siatkę, materiał, warunki i sektory Blocha | FDM CPU | test planera | źródło | commit integracji |
+| Widmo i jego provenance | `crates/fullmag-runner/src/fdm/spectral.rs` | `execute_fdm_eigen` | uruchamia solver warstwowy i publikuje podpisane próbki i residua | FDM CPU | test przebiegu | źródło | commit integracji |
+| Sprawdzenie wyniku względem Kittela | `crates/fullmag-runner/src/lib.rs` | `fdm_bloch_slab_runs_signed_path_and_publishes_kittel_spectrum` | porównuje widmo publicznego przebiegu z rozwiązaniem jednowarstwowym | FDM CPU | ten sam symbol | bramka CI | commit integracji |

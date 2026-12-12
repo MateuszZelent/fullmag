@@ -7,7 +7,7 @@
       "solver": "FDM",
       "device": "CPU",
       "status": "documented",
-      "reason": "Źródłowy, mały operator FP64 w fullmag-fdm-demag; brak jeszcze integracji solvera i dowodu runtime."
+      "reason": "Niewielki referencyjny operator FP64 i adapter etapu widma są podłączone. Bramka wykonawcza Rust oczekuje na CI."
     },
     {
       "solver": "FDM",
@@ -435,13 +435,31 @@
       "id": "fdm-eigen-plan",
       "path": "crates/fullmag-plan/src/lib.rs",
       "symbol": "plan",
-      "responsibility": "Planuje FDM i obecnie odrzuca StudyIR::Eigenmodes bez mechaniki."
+      "responsibility": "Wybiera planner widma warstwowego dla zachowawczego magnetycznego etapu Blocha."
     },
     {
       "id": "demag-apply-test",
       "path": "crates/fullmag-fdm-demag/tests/bloch_slab.rs",
       "symbol": "apply_demag_field_uses_negative_tensor_sign_for_complex_amplitudes",
       "responsibility": "Sprawdza znak H=-NM oraz aplikację do zespolonego wektora."
+    },
+    {
+      "id": "fdm-bloch-slab-admission",
+      "path": "crates/fullmag-plan/src/fdm.rs",
+      "symbol": "plan_fdm_bloch_slab_eigen",
+      "responsibility": "Sprawdza parametry siatki, wektor falowy i jawny wybór CPU FP64."
+    },
+    {
+      "id": "fdm-bloch-slab-dispatch",
+      "path": "crates/fullmag-runner/src/fdm/spectral.rs",
+      "symbol": "execute_fdm_eigen",
+      "responsibility": "Wykonuje referencyjny solver warstwowy i publikuje podpisane sektory w widmie."
+    },
+    {
+      "id": "fdm-bloch-slab-run-test",
+      "path": "crates/fullmag-runner/src/lib.rs",
+      "symbol": "fdm_bloch_slab_runs_signed_path_and_publishes_kittel_spectrum",
+      "responsibility": "Porównuje efekt planowania i przebiegu z wynikiem analitycznym w trzech sektorach."
     }
   ],
   "public_api": {

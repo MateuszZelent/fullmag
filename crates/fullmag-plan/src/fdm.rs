@@ -7034,6 +7034,241 @@ fn build_base_fdm_for_coupled_spectral(
     Ok((base_fdm, base_exec.common.material_field_plans, elastodynamics))
 }
 
+
+pub(crate) fn plan_fdm_bloch_slab_eigen(
+    problem: &ProblemIR,
+    resolved_backend: BackendTarget,
+) -> Result<ExecutionPlanIR, PlanError> {
+    use fullmag_ir::{EigenDampingPolicyIR, EquilibriumSourceIR, KSamplingIR, OutputIR};
+
+    let StudyIR::Eigenmodes {
+        dynamics,
+        operator,
+        count,
+        target,
+        equilibrium,
+        k_sampling,
+        normalization,
+        damping_policy,
+        spin_wave_bc,
+        magnetostatic_bc,
+        mode_tracking,
+        equilibrium_mechanics,
+        mechanical_damping_policy,
+        sampling,
+        ..
+    } = &problem.study
+    else {
+        unreachable!("plan_fdm_bloch_slab_eigen is only called for StudyIR::Eigenmodes");
+    };
+
+    let unsupported = |detail: &str| PlanError {
+        reasons: vec![format!("fdm_bloch_slab_eigen: {detail}; fallback=none")],
+    };
+    if runtime_device_request(problem) != Some("cpu")
+        || problem.backend_policy.execution_precision != ExecutionPrecision::Double
+    {
+        return Err(unsupported("select device='cpu' with double precision"));
+    }
+    if !matches!(equilibrium, EquilibriumSourceIR::Provided)
+        || *damping_policy != EigenDampingPolicyIR::Ignore
+        || !magnetostatic_bc.is_open()
+        || !spin_wave_bc.boundary_pair_ids().is_empty()
+    {
+        return Err(unsupported(
+            "requires a provided conservative equilibrium, an open magnetostatic boundary and the grid's periodic seams",
+        ));
+    }
+    if mode_tracking.is_some()
+        || equilibrium_mechanics.is_some()
+        || mechanical_damping_policy.is_some()
+        || crate::mechanics::problem_has_v2_mechanics(problem)
+    {
+        return Err(unsupported(
+            "supports independent magnetic spectra in signed sectors without mechanical coupling",
+        ));
+    }
+    if problem.magnets.len() != 1
+        || !problem.energy_terms.iter().all(|term| {
+            matches!(
+                term,
+                EnergyTermIR::Exchange | EnergyTermIR::Zeeman { .. } | EnergyTermIR::Demag { .. }
+            )
+        })
+    {
+        return Err(unsupported(
+            "requires a single magnetic slab with uniform bias, exchange and optional demagnetization",
+        ));
+    }
+    if !problem.pbc.as_ref().is_some_and(|pbc| {
+        pbc.is_periodic(0)
+            && pbc.is_periodic(1)
+            && !pbc.is_periodic(2)
+            && pbc.demag == FdmDemagPeriodicityIR::Open
+    }) {
+        return Err(unsupported(
+            "requires periodic x/y, open z, and the open-space slab tensor",
+        ));
+    }
+    let demag_terms = problem
+        .energy_terms
+        .iter()
+        .filter(|term| matches!(term, EnergyTermIR::Demag { .. }))
+        .count();
+    let has_demag = demag_terms == 1;
+    if operator.kind != fullmag_ir::EigenOperatorIR::Full2x2 {
+        return Err(unsupported(
+            "select operator='full_2x2' for the tangent pencil",
+        ));
+    }
+    if demag_terms > 1 || has_demag != operator.include_demag {
+        return Err(unsupported(
+            "the spectral demagnetization setting must match the source slab interaction",
+        ));
+    }
+    if sampling.outputs.iter().any(|output| {
+        !matches!(
+            output,
+            OutputIR::EigenSpectrum {
+                fourier_projection: None,
+                ..
+            }
+        )
+    }) {
+        return Err(unsupported(
+            "supports spectrum output without Fourier projection or mode field export",
+        ));
+    }
+    let mut errors = Vec::new();
+    validate_eigen_outputs(&sampling.outputs, k_sampling.as_ref(), false, &mut errors);
+    if !errors.is_empty() {
+        return Err(PlanError { reasons: errors });
+    }
+    if k_sampling
+        .as_ref()
+        .is_some_and(|sampling| sampling.sample_count_hint() > 128)
+    {
+        return Err(unsupported(
+            "the sampled wavevector path may contain at most 128 points",
+        ));
+    }
+
+    // Reuse material and geometry rasterization. The slab solve owns exact
+    // Bloch demagnetization and does not request the time-domain FFT kernel.
+    let mut proxy = problem.clone();
+    proxy
+        .energy_terms
+        .retain(|term| !matches!(term, EnergyTermIR::Demag { .. }));
+    proxy.physics_graph = None;
+    let fullmag_ir::DynamicsIR::Llg {
+        gyromagnetic_ratio, ..
+    } = dynamics;
+    let dynamics = fullmag_ir::DynamicsIR::Llg {
+        gyromagnetic_ratio: *gyromagnetic_ratio,
+        integrator: "heun".into(),
+        fixed_timestep: Some(1e-13),
+        adaptive_timestep: None,
+        field_refresh: None,
+        mechanics: None,
+    };
+    proxy.study = StudyIR::TimeEvolution {
+        dynamics,
+        sampling: fullmag_ir::SamplingIR {
+            table_autosave: None,
+            stage_autosave: None,
+            outputs: vec![OutputIR::Field {
+                name: "m".into(),
+                every_seconds: 1e-12,
+            }],
+        },
+        mechanics: None,
+    };
+    let base_execution = plan_fdm(&proxy, resolved_backend)?;
+    let BackendPlanIR::Fdm(mut base) = base_execution.backend_plan else {
+        return Err(unsupported("requires one resolved FDM grid"));
+    };
+    let [nx, ny, nz] = base.grid.cells;
+    if nx != 1 || ny != 1 || !(1..=128).contains(&nz) || *count == 0 || *count > nz {
+        return Err(unsupported(
+            "requires a 1 by 1 by Nz grid with 1..128 layers and count between 1 and Nz",
+        ));
+    }
+    if base
+        .active_mask
+        .as_ref()
+        .is_some_and(|mask| mask.iter().any(|active| !active))
+        || base.frozen_spins.is_some()
+        || base.boundary_geometry.is_some()
+        || !base.inter_region_exchange.is_empty()
+        || !base.field_drives.is_empty()
+        || !base.antenna_zeeman_masks.is_empty()
+        || !base.spin_transport_plans.is_empty()
+        || base.temperature.unwrap_or(0.0) > 0.0
+        || base.current_density.is_some()
+        || base.sot_current_density.is_some()
+        || base.slonczewski_formula_version.is_some()
+        || base.material.uniaxial_anisotropy_ku1.is_some()
+        || base.material.uniaxial_anisotropy_ku2.is_some()
+        || base.material.ku1_field.is_some()
+        || base.material.cubic_anisotropy_kc1.is_some()
+    {
+        return Err(unsupported(
+            "requires fully active cells with the slab's bulk exchange and demagnetization",
+        ));
+    }
+
+    let [dx, dy, _] = base.cell_size;
+    let k_valid = |k: &[f64; 3]| {
+        k.iter().all(|component| component.is_finite())
+            && k[2] == 0.0
+            && (k[0] * dx).abs() <= std::f64::consts::PI
+            && (k[1] * dy).abs() <= std::f64::consts::PI
+    };
+    let valid_path = match k_sampling {
+        None => true,
+        Some(KSamplingIR::Single { k_vector }) => k_valid(k_vector),
+        Some(KSamplingIR::Path { points, .. }) => {
+            points.iter().all(|point| k_valid(&point.k_vector))
+        }
+    };
+    if !valid_path {
+        return Err(unsupported(
+            "wavevectors must lie in the in-plane first Brillouin zone of the cell",
+        ));
+    }
+
+    base.enable_demag = has_demag;
+    Ok(ExecutionPlanIR {
+        common: base_execution.common,
+        backend_plan: BackendPlanIR::FdmEigen(FdmEigenPlanIR {
+            fdm_base: base,
+            elastodynamics: None,
+            operator: operator.clone(),
+            count: *count,
+            target: target.clone(),
+            equilibrium: equilibrium.clone(),
+            equilibrium_mechanics: None,
+            k_sampling: k_sampling.clone(),
+            normalization: *normalization,
+            damping_policy: *damping_policy,
+            mechanical_damping_policy: None,
+            spin_wave_bc: spin_wave_bc.clone(),
+        }),
+        output_plan: OutputPlanIR {
+            outputs: crate::sampling::runtime_outputs(problem),
+        },
+        provenance: ProvenancePlanIR {
+            notes: vec![
+                "FDM CPU conservative Bloch slab using an open-space layered tensor".into(),
+            ],
+            integrator_resolution: None,
+            fem_eigen_execution_resolution: None,
+            physics_graph: None,
+            gpu_selection: None,
+        },
+    })
+}
+
 pub(crate) fn plan_fdm_eigen(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,

@@ -1,0 +1,52 @@
+"""Independent one-cell Kittel check for the signed FDM slab spectra."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+
+def expected_omega(kx: float) -> float:
+    ms = 140.0e3
+    mu0 = 4e-7 * math.pi
+    exchange = 2 * 3.7e-12 / (mu0 * ms)
+    dx, thickness = 6e-9, 12e-9
+    field = 0.5 / mu0 - ms + exchange * 4 * (math.sin(kx * dx / 2) / dx) ** 2
+    x = abs(kx) * thickness
+    dynamic_demag = 0.0 if x == 0 else ms * (1 + math.expm1(-x) / x)
+    return 2.211e5 * math.sqrt(field * (field + dynamic_demag))
+
+
+def check_fdm_bloch_slab(spectra: list[Path]) -> dict[str, float]:
+    frequencies = {}
+    largest_relative_error = 0.0
+    for path in spectra:
+        document = json.loads(path.read_text(encoding="utf-8"))
+        if document["schema_version"] != "eigen_spectrum.v2" or document["used_gpu"]:
+            raise ValueError(f"{path} lacks the requested CPU spectral artifact")
+        if document["backend_engine_id"] != "fdm_cpu_bloch_slab_reference":
+            raise ValueError(f"{path} was produced by a different solver")
+        [sample] = document["samples"]
+        [mode] = sample["modes"]
+        kx, ky, kz = sample["k_rad_per_m"]
+        if ky or kz or kx in frequencies or mode["omega_im_rad_s"] != 0:
+            raise ValueError("expected distinct conservative x sectors")
+        omega = mode["omega_re_rad_s"]
+        expected = expected_omega(kx)
+        relative_error = abs(omega - expected) / expected
+        if not math.isfinite(relative_error) or relative_error > 1e-10:
+            raise ValueError(f"{path} differs from the Kittel root by {relative_error:.3e}")
+        if mode["frequency_error_bound_rad_per_s"] > 1e-9 * omega:
+            raise ValueError("FDM Bloch slab solver did not certify the returned eigenvalue")
+        frequencies[kx] = omega
+        largest_relative_error = max(largest_relative_error, relative_error)
+    q = math.pi / (8 * 6e-9)
+    if set(frequencies) != {0.0, q, -q}:
+        raise ValueError("expected Gamma and the two authored signed Bloch sectors")
+    return {"largest_analytic_relative_error": largest_relative_error}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("spectra", nargs=3, type=Path, help="three eigen/spectrum.v2.json files")
+    print(json.dumps(check_fdm_bloch_slab(parser.parse_args().spectra), indent=2))

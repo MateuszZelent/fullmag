@@ -5089,7 +5089,7 @@ fn run_planned_problem_with_artifact_context(
         BackendPlanIR::FdmEigen(eigen) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu, &plan.output_plan.outputs)
+            fdm::spectral::execute_fdm_eigen(eigen, use_gpu, &plan.output_plan.outputs)
         }
         BackendPlanIR::FdmFrequencyResponse(response) => {
             let use_gpu =
@@ -5866,7 +5866,7 @@ fn run_planned_problem_with_callback_artifact_context(
         BackendPlanIR::FdmEigen(eigen) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu, &plan.output_plan.outputs)
+            fdm::spectral::execute_fdm_eigen(eigen, use_gpu, &plan.output_plan.outputs)
         }
         BackendPlanIR::FdmFrequencyResponse(response) => {
             let use_gpu =
@@ -6858,7 +6858,7 @@ fn run_planned_problem_with_live_preview_artifact_context(
         BackendPlanIR::FdmEigen(eigen) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu, &plan.output_plan.outputs)
+            fdm::spectral::execute_fdm_eigen(eigen, use_gpu, &plan.output_plan.outputs)
         }
         BackendPlanIR::FdmFrequencyResponse(response) => {
             let use_gpu =
@@ -8182,6 +8182,19 @@ pub fn resolve_planned_runtime_engine(
         BackendPlanIR::FdmEigen(fdm_eigen) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, fdm_eigen.fdm_base.precision)?;
+            if fdm_eigen.elastodynamics.is_none() {
+                if use_gpu {
+                    return Err(RunError {
+                        message: "FDM Bloch slab eigenmodes require CPU; fallback=none".into(),
+                    });
+                }
+                return Ok(RuntimeEngineInfo {
+                    backend_family: "fdm_eigen".into(),
+                    engine_id: fdm::spectral::FDM_BLOCH_SLAB_ENGINE_ID.into(),
+                    engine_label: "CPU FDM Bloch slab (Hermitian reference)".into(),
+                    accelerator: "cpu".into(),
+                });
+            }
             Ok(RuntimeEngineInfo {
                 backend_family: "fdm_eigen".to_string(),
                 engine_id: if use_gpu {
@@ -8452,6 +8465,19 @@ pub fn resolve_planned_runtime_capabilities(
         BackendPlanIR::FdmEigen(fdm_eigen) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, fdm_eigen.fdm_base.precision)?;
+            if fdm_eigen.elastodynamics.is_none() {
+                if use_gpu {
+                    return Err(RunError {
+                        message: "FDM Bloch slab eigenmodes require CPU; fallback=none".into(),
+                    });
+                }
+                let mut capability = capabilities::capabilities_for_fdm_eigen_engine(
+                    dispatch::FdmEngine::CpuReference,
+                    fdm_eigen.fdm_base.precision,
+                );
+                capability.supports_coupled_eigenmodes = false;
+                return Ok(mark_study_quantity_registry_as_resolved_plan(capability));
+            }
             let engine = if use_gpu {
                 dispatch::FdmEngine::CudaFdm
             } else {
@@ -9232,6 +9258,96 @@ mod fem_live_control_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fdm_bloch_slab_runs_signed_path_and_publishes_kittel_spectrum() {
+        let [dx, dy, dz] = [200e-9_f64, 20e-9, 6e-9];
+        let k = 1e7_f64;
+        let mut encoded = serde_json::to_value(ProblemIR::bootstrap_example()).unwrap();
+        encoded["backend_policy"]["discretization_hints"]["fdm"]["cell"] =
+            serde_json::json!([dx, dy, dz]);
+        encoded["backend_policy"]["discretization_hints"]["fdm"]["default_cell"] =
+            serde_json::json!([dx, dy, dz]);
+        encoded["problem_meta"]["runtime_metadata"]["runtime_selection"] =
+            serde_json::json!({"device": "cpu", "precision": "double"});
+        encoded["magnets"][0]["initial_magnetization"] =
+            serde_json::json!({"kind": "uniform", "value": [0.0, 0.0, 1.0]});
+        encoded["pbc"] = serde_json::json!({
+            "axes": ["periodic", "periodic", "open"],
+            "demag": "open"
+        });
+        encoded["energy_terms"] = serde_json::json!([
+            {"kind": "exchange"},
+            {"kind": "demag"},
+            {"kind": "zeeman", "B": [0.0, 0.0, 2.0]}
+        ]);
+        encoded["study"] = serde_json::json!({
+            "kind": "eigenmodes",
+            "dynamics": {"kind": "llg", "gyromagnetic_ratio": 221100.0, "integrator": "heun"},
+            "operator": {"kind": "full_2x2", "include_demag": true},
+            "count": 1,
+            "target": {"kind": "lowest"},
+            "equilibrium": {"kind": "provided"},
+            "k_sampling": {
+                "kind": "path",
+                "points": [
+                    {"label": "-k", "k_vector": [-k, 0.0, 0.0]},
+                    {"label": "gamma", "k_vector": [0.0, 0.0, 0.0]},
+                    {"label": "+k", "k_vector": [k, 0.0, 0.0]}
+                ],
+                "samples_per_segment": [1, 1],
+                "closed": false
+            },
+            "normalization": "unit_l2",
+            "damping_policy": "ignore",
+            "spin_wave_bc": "floquet",
+            "magnetostatic_bc": "open",
+            "sampling": {"outputs": [
+                {"kind": "eigen_spectrum", "quantity": "eigenfrequency", "scope": "per_sample"}
+            ]}
+        });
+        let problem: ProblemIR = serde_json::from_value(encoded).unwrap();
+        let output_dir =
+            std::env::temp_dir().join(format!("fullmag-fdm-bloch-slab-{}", uuid::Uuid::new_v4()));
+        let result = run_problem(&problem, 0.0, &output_dir);
+        let spectrum = std::fs::read(output_dir.join("eigen/spectrum.v2.json"));
+        if output_dir.exists() {
+            std::fs::remove_dir_all(output_dir).expect("remove this test's artifact directory");
+        }
+        assert_eq!(
+            result.expect("FDM Bloch slab runs").status,
+            RunStatus::Completed
+        );
+        let spectrum: serde_json::Value =
+            serde_json::from_slice(&spectrum.expect("spectrum was published")).unwrap();
+        assert_eq!(
+            spectrum["backend_engine_id"],
+            "fdm_cpu_bloch_slab_reference"
+        );
+        assert_eq!(spectrum["used_gpu"], false);
+        let samples = spectrum["samples"].as_array().expect("signed path samples");
+        assert_eq!(samples.len(), 3);
+
+        let mu0 = 4e-7 * std::f64::consts::PI;
+        let ms = 800e3;
+        let exchange = 2.0 * 13e-12 / (mu0 * ms);
+        for (sample, signed_k) in samples.iter().zip([-k, 0.0, k]) {
+            assert_eq!(sample["k_rad_per_m"][0].as_f64(), Some(signed_k));
+            let x = signed_k.abs() * dz;
+            let transverse_demag = if x == 0.0 {
+                0.0
+            } else {
+                ms * (1.0 + (-x).exp_m1() / x)
+            };
+            let field =
+                2.0 / mu0 - ms + exchange * 4.0 * ((signed_k * dx * 0.5).sin() / dx).powi(2);
+            let expected = 221100.0 * (field * (field + transverse_demag)).sqrt();
+            let mode = &sample["modes"][0];
+            let frequency = mode["omega_re_rad_s"].as_f64().expect("angular frequency");
+            assert!((frequency / expected - 1.0).abs() < 1e-10);
+            assert!(mode["frequency_error_bound_rad_per_s"].as_f64().unwrap() < 1e-9 * expected);
+        }
+    }
 
     #[test]
     fn fdm_multilayer_interrupt_publishes_accepted_update_before_stop() {

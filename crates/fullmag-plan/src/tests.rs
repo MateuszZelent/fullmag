@@ -12621,6 +12621,84 @@ fn fem_eigen_bias_field_sweep_rejects_relax_each_previous_seed() {
     }));
 }
 
+
+fn fdm_bloch_slab_problem() -> ProblemIR {
+    let mut encoded = serde_json::to_value(ProblemIR::bootstrap_example()).unwrap();
+    encoded["backend_policy"]["discretization_hints"]["fdm"]["cell"] =
+        serde_json::json!([200e-9, 20e-9, 2e-9]);
+    encoded["backend_policy"]["discretization_hints"]["fdm"]["default_cell"] =
+        serde_json::json!([200e-9, 20e-9, 2e-9]);
+    encoded["problem_meta"]["runtime_metadata"]["runtime_selection"] =
+        serde_json::json!({"device": "cpu", "precision": "double"});
+    encoded["pbc"] = serde_json::json!({
+        "axes": ["periodic", "periodic", "open"],
+        "demag": "open"
+    });
+    encoded["energy_terms"] = serde_json::json!([
+        {"kind": "exchange"},
+        {"kind": "demag"},
+        {"kind": "zeeman", "B": [0.0, 0.0, 2.0]}
+    ]);
+    encoded["study"] = serde_json::json!({
+        "kind": "eigenmodes",
+        "dynamics": {"kind": "llg", "gyromagnetic_ratio": 221100.0, "integrator": "heun"},
+        "operator": {"kind": "full_2x2", "include_demag": true},
+        "count": 2,
+        "target": {"kind": "lowest"},
+        "equilibrium": {"kind": "provided"},
+        "k_sampling": {"kind": "single", "k_vector": [-1e7,0.0,0.0]},
+        "normalization": "unit_l2",
+        "damping_policy": "ignore",
+        "spin_wave_bc": "floquet",
+        "magnetostatic_bc": "open",
+        "sampling": {"outputs": [{"kind": "eigen_spectrum", "quantity": "eigenfrequency", "scope": "per_sample"}]}
+    });
+    serde_json::from_value(encoded).expect("FDM Bloch slab input round-trips through canonical IR")
+}
+
+#[test]
+fn fdm_bloch_slab_plans_signed_magnetic_spectrum_and_rejects_gpu_or_kz() {
+    let problem = fdm_bloch_slab_problem();
+    let planned = plan(&problem).expect("bounded signed Bloch slab must plan");
+    let BackendPlanIR::FdmEigen(eigen) = planned.backend_plan else {
+        panic!("expected an FDM magnetic spectrum");
+    };
+    assert_eq!(eigen.fdm_base.grid.cells, [1, 1, 3]);
+    assert!(eigen.elastodynamics.is_none());
+    assert!(eigen.fdm_base.enable_demag);
+    assert!(eigen.fdm_base.fft.is_none());
+    assert_eq!(
+        eigen.k_sampling,
+        Some(fullmag_ir::KSamplingIR::Single {
+            k_vector: [-1e7, 0.0, 0.0]
+        })
+    );
+
+    let mut gpu = problem.clone();
+    gpu.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(),
+        serde_json::json!({"device": "gpu", "precision": "double"}),
+    );
+    let error = plan(&gpu).expect_err("explicit GPU must not route to the CPU slab solver");
+    assert!(error
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("fallback=none")));
+
+    let mut invalid_sector = problem;
+    let StudyIR::Eigenmodes { k_sampling, .. } = &mut invalid_sector.study else {
+        unreachable!();
+    };
+    *k_sampling = Some(fullmag_ir::KSamplingIR::Single {
+        k_vector: [-1e7, 0.0, 1.0],
+    });
+    let error = plan(&invalid_sector).expect_err("open vertical axis must reject kz");
+    assert!(error
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("in-plane")));
+}
+
 #[test]
 fn fdm_eigenmodes_remain_explicitly_not_executable() {
     let mut encoded = serde_json::to_value(k0_periodic_airbox_fem_eigen_ir()).unwrap();

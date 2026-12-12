@@ -1,0 +1,567 @@
+{
+  "document": {
+    "path": "docs/physics/0852-fdm-linear-bloch-slab-eigensolver.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "documented",
+      "reason": "Źródło wewnętrznego gęstego solvera istnieje; runtime nie jest zakwalifikowany."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Ta nota i kernel nie implementują ani nie kwalifikują realizacji GPU."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "Operator zakłada warstwowy przekrój FDM 1 × 1 × Nz."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "Operator zakłada warstwowy przekrój FDM 1 × 1 × Nz."
+    }
+  ],
+  "equations": [
+    {
+      "id": "fdm-bloch-eigen-static-field",
+      "symbols": [
+        "H0",
+        "Hbias",
+        "Hex0",
+        "Hd0",
+        "m0",
+        "Ms",
+        "m0-vector"
+      ],
+      "sources": [
+        "solver",
+        "exchange",
+        "demag"
+      ]
+    },
+    {
+      "id": "fdm-bloch-eigen-equilibrium",
+      "symbols": [
+        "req",
+        "m0",
+        "H0",
+        "epsEq"
+      ],
+      "sources": [
+        "solver"
+      ]
+    },
+    {
+      "id": "fdm-bloch-eigen-field-jvp",
+      "symbols": [
+        "dH",
+        "HexK",
+        "HdK",
+        "dm",
+        "Ms",
+        "Hlin",
+        "q",
+        "Hparallel",
+        "eia",
+        "E"
+      ],
+      "sources": [
+        "solver",
+        "exchange",
+        "demag",
+        "frame"
+      ]
+    },
+    {
+      "id": "fdm-bloch-eigen-weighted-stiffness",
+      "symbols": [
+        "Wi",
+        "Msi",
+        "hi",
+        "K",
+        "Hlin",
+        "W"
+      ],
+      "sources": [
+        "solver",
+        "test-multilayer"
+      ]
+    },
+    {
+      "id": "fdm-bloch-eigen-hermitian-check",
+      "symbols": [
+        "K",
+        "epsilonMach",
+        "N",
+        "Kmax"
+      ],
+      "sources": [
+        "solver"
+      ]
+    },
+    {
+      "id": "fdm-bloch-eigen-coercivity",
+      "symbols": [
+        "lambdaMin",
+        "L",
+        "normF"
+      ],
+      "sources": [
+        "coercivity"
+      ]
+    },
+    {
+      "id": "fdm-bloch-eigen-frequency-operator",
+      "symbols": [
+        "S",
+        "gamma",
+        "L",
+        "J",
+        "i",
+        "y",
+        "omega"
+      ],
+      "sources": [
+        "solver",
+        "frame"
+      ]
+    },
+    {
+      "id": "fdm-bloch-eigen-residuals",
+      "symbols": [
+        "rFreq",
+        "S",
+        "y",
+        "omega",
+        "rPencil",
+        "gamma",
+        "J",
+        "K",
+        "x",
+        "norm2"
+      ],
+      "sources": [
+        "solver"
+      ]
+    },
+    {
+      "id": "fdm-bloch-eigen-kittel",
+      "symbols": [
+        "k",
+        "kvec",
+        "Pkh",
+        "h",
+        "Aex",
+        "mu0",
+        "Ms",
+        "kx",
+        "ky",
+        "dxAlpha",
+        "HexScalar",
+        "Hbias",
+        "gamma",
+        "omegaK",
+        "m0-vector",
+        "xhat",
+        "alpha"
+      ],
+      "sources": [
+        "test-kittel",
+        "exchange",
+        "demag"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "H0",
+      "latex": "$\\mathbf H_{0,i}$",
+      "meaning": "Statyczne pole efektywne warstwy $i$",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "Hbias",
+      "latex": "$\\mathbf H_{\\mathrm{bias}}$",
+      "meaning": "Jednorodne pole przyłożone",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "Hex0",
+      "latex": "$\\mathbf H_{\\mathrm{ex},\\Gamma,i}$",
+      "meaning": "Statyczne pole wymiany w punkcie Γ",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "Hd0",
+      "latex": "$\\mathbf H_{\\mathrm d,\\Gamma,i}$",
+      "meaning": "Statyczne pole demagnetyzujące w punkcie Γ",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "m0",
+      "latex": "$\\mathbf m_{0,i}$",
+      "meaning": "Jednostkowa magnetyzacja równowagowa warstwy $i$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "Ms",
+      "latex": "$M_s$",
+      "meaning": "Pole magnetyzacji nasycenia",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "Msi",
+      "latex": "$M_{s,i}$",
+      "meaning": "Magnetyzacja nasycenia warstwy $i$",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "req",
+      "latex": "$r_{\\mathrm{eq}}$",
+      "meaning": "Maksymalne styczne residuum równowagi",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "epsEq",
+      "latex": "$\\varepsilon_{\\mathrm{eq}}$",
+      "meaning": "Dopuszczalne residuum równowagi",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "dH",
+      "latex": "$\\Delta\\mathbf H_{\\mathbf k}$",
+      "meaning": "Zmiana pola efektywnego liniowa względem perturbacji",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "HexK",
+      "latex": "$\\mathbf H_{\\mathrm{ex},\\mathbf k}$",
+      "meaning": "Jakobian pola wymiany Blocha",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "HdK",
+      "latex": "$\\mathbf H_{\\mathrm d,\\mathbf k}$",
+      "meaning": "Jakobian pola demagnetyzującego Blocha",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "dm",
+      "latex": "$\\delta\\mathbf m$",
+      "meaning": "Zespolona perturbacja magnetyzacji",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "eia",
+      "latex": "$\\mathbf e_{i,a}$",
+      "meaning": "Wektor bazy stycznej $a$ w warstwie $i$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "E",
+      "latex": "$\\mathsf E$",
+      "meaning": "Blokowo diagonalna baza styczna",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q",
+      "latex": "$\\mathbf q$",
+      "meaning": "Zespolone współrzędne styczne perturbacji",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "Hparallel",
+      "latex": "$H_{\\parallel,i}$",
+      "meaning": "Składowa pola równowagi równoległa do $m_0$",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "Hlin",
+      "latex": "$\\mathsf H_{\\mathrm{lin}}$",
+      "meaning": "Styczna sztywność pola przed zmianą metryki",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "Wi",
+      "latex": "$W_i$",
+      "meaning": "Waga metryki warstwy $M_{s,i}h_i$",
+      "si_unit": "$\\mathrm A$"
+    },
+    {
+      "id": "hi",
+      "latex": "$h_i$",
+      "meaning": "Grubość komórki $z$ warstwy $i$",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "W",
+      "latex": "$W$",
+      "meaning": "Diagonalna metryka z wagami $W_i$",
+      "si_unit": "$\\mathrm A$"
+    },
+    {
+      "id": "K",
+      "latex": "$K$",
+      "meaning": "Euklidesowa hermitowska sztywność pola",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "Kmax",
+      "latex": "$\\Vert K\\Vert_{\\max}$",
+      "meaning": "Maksymalna bezwzględna wartość wpisu $K$",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "epsilonMach",
+      "latex": "$\\epsilon_{\\mathrm{mach}}$",
+      "meaning": "Jednostkowe zaokrąglenie FP64",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "N",
+      "latex": "$N$",
+      "meaning": "Liczba aktywnych komórek $z$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "lambdaMin",
+      "latex": "$\\lambda_{\\min}(K)$",
+      "meaning": "Najmniejsza wartość własna sztywności",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "L",
+      "latex": "$L$",
+      "meaning": "Dolny czynnik Cholesky macierzy $K$",
+      "si_unit": "$\\mathrm{A^{1/2}\\,m^{-1/2}}$"
+    },
+    {
+      "id": "normF",
+      "latex": "$\\Vert \\cdot \\Vert_{\\mathrm F}$",
+      "meaning": "Norma Frobeniusa macierzy",
+      "si_unit": "$\\mathrm{unit}(x)$"
+    },
+    {
+      "id": "J",
+      "latex": "$J$",
+      "meaning": "Blokowa macierz rotacji stycznej",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "gamma",
+      "latex": "$\\gamma_0$",
+      "meaning": "Dodatni współczynnik żyromagnetyczny",
+      "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"
+    },
+    {
+      "id": "i",
+      "latex": "$\\mathrm i$",
+      "meaning": "Jednostka urojona, $\\mathrm i^2=-1$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "S",
+      "latex": "$S$",
+      "meaning": "Hermitowski operator częstości",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "y",
+      "latex": "$\\mathbf y_\\nu$",
+      "meaning": "Wektor własny hermitowskiego operatora częstości",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "omega",
+      "latex": "$\\omega_\\nu$",
+      "meaning": "Dodatnia częstość kątowa modu $\\nu$",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "rFreq",
+      "latex": "$r_{\\nu,\\mathrm{freq}}$",
+      "meaning": "Residuum operatora hermitowskiego i ograniczenie błędu",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "rPencil",
+      "latex": "$r_{\\nu,\\mathrm{pencil}}$",
+      "meaning": "Residuum pierwotnego stycznego pencil ewolucji",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "x",
+      "latex": "$\\mathbf x_\\nu$",
+      "meaning": "Wektor własny we współrzędnych ważonych",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "norm2",
+      "latex": "$\\Vert \\cdot \\Vert_2$",
+      "meaning": "Norma euklidesowa wektora lub operatora",
+      "si_unit": "$\\mathrm{unit}(x)$"
+    },
+    {
+      "id": "kvec",
+      "latex": "$\\mathbf k$",
+      "meaning": "Podpisany wektor falowy w płaszczyźnie",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "k",
+      "latex": "$k$",
+      "meaning": "Norma in-plane wektora falowego",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "Pkh",
+      "latex": "$P(kh)$",
+      "meaning": "Średni czynnik demagnetyzacji normalnej filmu",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "kx",
+      "latex": "$k_x$",
+      "meaning": "Składowa wektora falowego w osi x",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "ky",
+      "latex": "$k_y$",
+      "meaning": "Składowa wektora falowego w osi y",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "h",
+      "latex": "$h$",
+      "meaning": "Grubość jednowarstwowego filmu",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "Aex",
+      "latex": "$A_{\\mathrm{ex}}$",
+      "meaning": "Sztywność wymiany filmu",
+      "si_unit": "$\\mathrm{J\\,m^{-1}}$"
+    },
+    {
+      "id": "mu0",
+      "latex": "$\\mu_0$",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "$\\mathrm{N\\,A^{-2}}$"
+    },
+    {
+      "id": "dxAlpha",
+      "latex": "$\\Delta x_\\alpha$",
+      "meaning": "Krok komórki w osi in-plane $\\alpha$",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "HexScalar",
+      "latex": "$H_{\\mathrm{ex}}(\\mathbf k)$",
+      "meaning": "Pole wymiany dla jednowarstwowego modu Kittela",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "HbiasKittel",
+      "latex": "$H_{\\mathrm{bias}}$",
+      "meaning": "Składowa jednorodnego pola wzdłuż równowagi filmu",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "omegaK",
+      "latex": "$\\omega(\\mathbf k)$",
+      "meaning": "Analityczna częstość jednowarstwowego modu Kittela",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "m0-vector",
+      "latex": "$\\mathbf m_0$",
+      "meaning": "Pole jednostkowych magnetyzacji równowagowych",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "xhat",
+      "latex": "$\\hat{\\mathbf x}$",
+      "meaning": "Jednostkowy wektor wzdłuż osi x",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "alpha",
+      "latex": "$\\alpha$",
+      "meaning": "Indeks osi in-plane $x$ lub $y$",
+      "si_unit": "$1$"
+    }
+  ],
+  "sources": [
+    {
+      "id": "solver",
+      "path": "crates/fullmag-runner/src/fdm/bloch_slab_eigen.rs",
+      "symbol": "solve_fdm_bloch_slab",
+      "responsibility": "Oblicza pole statyczne i dynamiczne, certyfikuje równowagę i sztywność oraz zwraca dodatnie mody z residuami."
+    },
+    {
+      "id": "frame",
+      "path": "crates/fullmag-runner/src/fdm/bloch_slab_eigen.rs",
+      "symbol": "tangent_frame",
+      "responsibility": "Buduje deterministyczną, prawoskrętną bazę styczną."
+    },
+    {
+      "id": "coercivity",
+      "path": "crates/fullmag-runner/src/fdm/bloch_slab_eigen.rs",
+      "symbol": "cholesky_inverse_frobenius_lower_bound",
+      "responsibility": "Wyprowadza dodatnie ograniczenie najmniejszej wartości własnej ze współczynnika Cholesky."
+    },
+    {
+      "id": "demag",
+      "path": "crates/fullmag-fdm-demag/src/bloch_slab.rs",
+      "symbol": "apply_demag_field",
+      "responsibility": "Stosuje dokładne zespolone pole demagnetyzujące dla warstwowego Blocha."
+    },
+    {
+      "id": "exchange",
+      "path": "crates/fullmag-fdm-demag/src/bloch_slab.rs",
+      "symbol": "apply_exchange_field",
+      "responsibility": "Stosuje zespolone pole wymiany z okresowym symbolem in-plane i otwartymi ścianami z."
+    },
+    {
+      "id": "test-kittel",
+      "path": "crates/fullmag-runner/src/fdm/bloch_slab_eigen.rs",
+      "symbol": "one_layer_film_matches_signed_k_kittel_formula_without_directional_shift",
+      "responsibility": "Porównuje dodatnią częstość z zamkniętym wzorem dipolo-wymiennym dla podpisanego k."
+    },
+    {
+      "id": "test-vector",
+      "path": "crates/fullmag-runner/src/fdm/bloch_slab_eigen.rs",
+      "symbol": "modes_reconstruct_as_cartesian_tangent_perturbations",
+      "responsibility": "Sprawdza styczność i rekonstrukcję kartezjańskiego wektora."
+    },
+    {
+      "id": "test-stability",
+      "path": "crates/fullmag-runner/src/fdm/bloch_slab_eigen.rs",
+      "symbol": "rejects_a_torque_free_but_negative_stiffness_state",
+      "responsibility": "Weryfikuje odrzucenie stanu o ujemnej krzywiźnie."
+    },
+    {
+      "id": "test-equilibrium",
+      "path": "crates/fullmag-runner/src/fdm/bloch_slab_eigen.rs",
+      "symbol": "rejects_a_provided_state_outside_the_tangent_equilibrium_tolerance",
+      "responsibility": "Weryfikuje jawny próg momentu stycznego równowagi."
+    },
+    {
+      "id": "test-multilayer",
+      "path": "crates/fullmag-runner/src/fdm/bloch_slab_eigen.rs",
+      "symbol": "heterogeneous_touching_layers_are_weighted_hermitian_and_stable",
+      "responsibility": "Weryfikuje ważoną hermitowskość i dodatnie widmo dla różnych Ms i A w dwóch dotykających się warstwach."
+    }
+  ],
+  "public_api": {
+    "parameters": []
+  }
+}
