@@ -4,6 +4,7 @@ import { useEffect, useSyncExternalStore } from "react";
 
 import { ControlRoomApiError, type ControlRoomApi } from "../api/ControlRoomApi";
 import type { MicroLabIdentityResource } from "../api/apiTypes";
+import { microLabModule } from "../remote/microLabModule";
 
 export type MicroLabClient = ControlRoomApi["microLab"];
 
@@ -40,6 +41,8 @@ function failureMessage(error: unknown, checking = false): string {
 // shared resource cache, which can be inspected and persisted by diagnostics.
 class AccountSession {
   #handle: string | null = null;
+  #revision = 0;
+  #unsubscribe?: () => void;
   #state = signedOut;
   #listeners = new Set<() => void>();
   #expiryTimer?: ReturnType<typeof setTimeout>;
@@ -55,10 +58,25 @@ class AccountSession {
 
   #publish(state: AccountState) {
     this.#state = state;
+    if (state.pending || state.account) {
+      this.#unsubscribe ??= microLabModule.subscribe(this.#onModuleChange);
+    } else {
+      this.#unsubscribe?.();
+      this.#unsubscribe = undefined;
+    }
     for (const notify of this.#listeners) notify();
   }
 
+  // Settings may be closed when another tab disables the module.
+  #onModuleChange = () => {
+    if (microLabModule.getSnapshot()) return;
+    const handle = this.#handle;
+    this.#clear(null);
+    if (handle) void this.client.signOut(handle).catch(() => undefined);
+  };
+
   #clear(error: string | null, pending: AccountState["pending"] = null) {
+    this.#revision++;
     clearTimeout(this.#expiryTimer);
     this.#handle = null;
     this.#publish({ account: null, error, pending });
@@ -92,25 +110,30 @@ class AccountSession {
   }
 
   signIn = async (value: string) => {
-    if (this.#state.pending || this.#handle) return;
+    if (!microLabModule.getSnapshot() || this.#state.pending || this.#handle) return;
     const token = value.trim();
     if (!/^[A-Za-z0-9_-]{16,512}$/.test(token)) {
       this.#clear(formatHint);
       return;
     }
+    const revision = ++this.#revision;
     this.#publish({ ...signedOut, pending: "login" });
     try {
       const result = await this.client.signIn(token);
+      if (revision !== this.#revision) {
+        void this.client.signOut(result.session_handle).catch(() => undefined);
+        return;
+      }
       this.#accept(result.session_handle, result);
     } catch (error) {
-      this.#clear(failureMessage(error));
+      if (revision === this.#revision) this.#clear(failureMessage(error));
     }
   };
 
   check = async () => {
     const handle = this.#handle;
     const account = this.#state.account;
-    if (!handle || !account || this.#state.pending) return;
+    if (!microLabModule.getSnapshot() || !handle || !account || this.#state.pending) return;
     if (account.expires_at_ms <= Date.now()) {
       this.#clear(expired);
       return;
@@ -141,11 +164,14 @@ class AccountSession {
     const handle = this.#handle;
     if (!handle) return;
     this.#clear(null, "logout");
+    const revision = this.#revision;
     try {
       await this.client.signOut(handle);
-      this.#clear(null);
+      if (revision === this.#revision) this.#clear(null);
     } catch {
-      this.#clear("Signed out locally. Fullmag could not confirm removal of the server session.");
+      if (revision === this.#revision) {
+        this.#clear("Signed out locally. Fullmag could not confirm removal of the server session.");
+      }
     }
   };
 }

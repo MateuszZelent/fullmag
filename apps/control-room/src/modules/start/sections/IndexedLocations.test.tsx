@@ -148,12 +148,13 @@ describe("SettingsSection", () => {
     forget: vi.fn(async () => undefined),
   };
 
-  it("offers MicroLab sign-in in Home settings before compute preferences", () => {
+  it("shows only the MicroLab opt-in before compute preferences during server rendering", () => {
     const microLab = { available: () => true, check: vi.fn(), signIn: vi.fn(), signOut: vi.fn() };
     const html = renderToStaticMarkup(<SettingsSection recent={recent} microLab={microLab} />);
-    expect(html).toContain("MicroLab account");
-    expect(html).toContain("MicroLab CLI token");
-    expect(html.indexOf("MicroLab account")).toBeLessThan(html.indexOf("Compute settings sections"));
+    expect(html).toContain("Enable MicroLab");
+    expect(html).not.toContain("MicroLab CLI token");
+    expect(html).not.toContain("amucontainers");
+    expect(html.indexOf("Enable MicroLab")).toBeLessThan(html.indexOf("Compute settings sections"));
   });
 
   it("shows Indexed locations when the backend serves the database", () => {

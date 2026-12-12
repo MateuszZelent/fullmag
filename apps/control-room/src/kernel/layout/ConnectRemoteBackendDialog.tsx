@@ -12,6 +12,7 @@ import {
 import { homeView } from "@/kernel/layout/homeView";
 import { instanceTabs } from "@/kernel/layout/instanceTabs";
 import { sessionPreviewSelection } from "@/kernel/layout/sessionPreviewSelection";
+import { useMicroLabEnabled } from "@/kernel/remote/microLabModule";
 import {
   deriveRemoteBackendLabel,
   remoteBackends,
@@ -38,22 +39,36 @@ export interface ConnectRemoteBackendDialogProps {
   readonly onOpenChange: (open: boolean) => void;
 }
 
-export function ConnectRemoteBackendDialog({
+export function ConnectRemoteBackendDialog(props: ConnectRemoteBackendDialogProps) {
+  const microLabEnabled = useMicroLabEnabled();
+  return (
+    <ConnectRemoteBackendDialogForm
+      key={microLabEnabled ? "enabled" : "disabled"}
+      {...props}
+      microLabEnabled={microLabEnabled}
+    />
+  );
+}
+
+function ConnectRemoteBackendDialogForm({
   open,
   onOpenChange,
-}: ConnectRemoteBackendDialogProps) {
-  const [kind, setKind] = useState<RemoteBackendKind>("microlab");
+  microLabEnabled,
+}: ConnectRemoteBackendDialogProps & { readonly microLabEnabled: boolean }) {
+  const [kind, setKind] = useState<RemoteBackendKind>("direct");
+  const effectiveKind = microLabEnabled ? kind : "direct";
   const [baseUrl, setBaseUrl] = useState("");
   const [authToken, setAuthToken] = useState("");
   const [showToken, setShowToken] = useState(false);
-  const [useCredentials, setUseCredentials] = useState(true);
+  const [useCredentials, setUseCredentials] = useState(false);
   const [label, setLabel] = useState("");
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<RemoteBackendTestResult | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const handleKindChange = (next: string) => {
-    const nextKind: RemoteBackendKind = next === "direct" ? "direct" : "microlab";
+    const nextKind: RemoteBackendKind =
+      next === "microlab" && microLabEnabled ? "microlab" : "direct";
     setKind(nextKind);
     setUseCredentials(nextKind === "microlab");
     setTestResult(null);
@@ -67,6 +82,7 @@ export function ConnectRemoteBackendDialog({
     try {
       const result = await testRemoteBackendConnection({
         baseUrl,
+        kind: effectiveKind,
         authToken,
         useCredentials,
       });
@@ -80,7 +96,7 @@ export function ConnectRemoteBackendDialog({
     setSubmitError(null);
     try {
       const created = remoteBackends.connect({
-        kind,
+        kind: effectiveKind,
         baseUrl,
         authToken,
         useCredentials,
@@ -104,12 +120,9 @@ export function ConnectRemoteBackendDialog({
     getBridgedDesktopOrigin,
     () => null,
   );
-  const urlPlaceholder =
-    kind === "microlab"
-      ? "https://www.amucontainers.zfns.eu.org/@user/fullmag/backend_1"
-      : bridgedDesktopOrigin
-        ? "http://localhost:8081"
-        : "http://127.0.0.1:8081";
+  const urlPlaceholder = bridgedDesktopOrigin
+    ? "http://localhost:8081"
+    : "https://your-fullmag-server.example/api";
   const hasAuthToken = authToken.trim().length > 0;
   const parsedUrl = baseUrl.trim()
     ? parseRemoteBackendUrl(baseUrl, {
@@ -119,7 +132,9 @@ export function ConnectRemoteBackendDialog({
       })
     : null;
   const urlValidationError = parsedUrl && !parsedUrl.ok ? parsedUrl.error : null;
-  const suggestedLabel = baseUrl.trim() ? deriveRemoteBackendLabel(baseUrl, kind) : "";
+  const suggestedLabel = baseUrl.trim()
+    ? deriveRemoteBackendLabel(baseUrl, effectiveKind)
+    : "";
   const canSubmit = baseUrl.trim().length > 0 && !testing && urlValidationError === null;
 
   return (
@@ -142,18 +157,20 @@ export function ConnectRemoteBackendDialog({
             handleConnect();
           }}
         >
-          <div className="flex flex-col gap-1.5">
-            <span className="text-fm-xs font-medium text-fm-secondary">Connection mode</span>
-            <SegmentedControl
-              aria-label="Remote backend connection mode"
-              options={[
-                { label: "Microlab (container_admin2)", value: "microlab" },
-                { label: "Direct TCP/IP (HTTP/HTTPS)", value: "direct" },
-              ]}
-              value={kind}
-              onValueChange={handleKindChange}
-            />
-          </div>
+          {microLabEnabled ? (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-fm-xs font-medium text-fm-secondary">Connection mode</span>
+              <SegmentedControl
+                aria-label="Remote backend connection mode"
+                options={[
+                  { label: "MicroLab", value: "microlab" },
+                  { label: "Direct TCP/IP (HTTP/HTTPS)", value: "direct" },
+                ]}
+                value={effectiveKind}
+                onValueChange={handleKindChange}
+              />
+            </div>
+          ) : null}
 
           <label className="flex flex-col gap-1.5" htmlFor="fm-remote-backend-url">
             <span className="text-fm-xs font-medium text-fm-secondary">Backend URL</span>
@@ -181,7 +198,7 @@ export function ConnectRemoteBackendDialog({
 
           <label className="flex flex-col gap-1.5" htmlFor="fm-remote-backend-token">
             <span className="text-fm-xs font-medium text-fm-secondary">
-              Auth Token (Bearer, optional)
+              Fullmag API token (Bearer, optional)
             </span>
             <div className="flex items-center gap-1.5">
               <Input

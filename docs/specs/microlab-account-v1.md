@@ -2,7 +2,8 @@
 
 ## Instrukcja dla użytkownika
 
-1. Otwórz **Home → Settings → MicroLab account** w głównym oknie Fullmaga.
+1. Otwórz **Home → Settings → Integrations** w głównym oknie Fullmaga.
+   Włącz **Enable MicroLab**. Poniżej przełącznika pojawi się logowanie.
 2. Wybierz [Generate token in MicroLab](https://amucontainers.orion.zfns.eu.org/dashboard/settings/cli-tokens).
    Zaloguj się do MicroLabu i utwórz osobny token CLI dla Fullmaga.
 3. Wklej token w pole **MicroLab CLI token** i wybierz **Sign in**.
@@ -17,6 +18,27 @@ Logowanie obowiązuje w bieżącym oknie. Przejście do innej sekcji HOME zachow
 sesję tego klienta. Odświeżenie strony lub ponowne otwarcie programu wymaga
 powtórzenia logowania. W oknie z ręcznie wybranym zdalnym backendem Fullmaga
 formularz jest niedostępny.
+
+## Widoczność w aplikacji
+
+Moduł jest domyślnie wyłączony. Widać wtedy tylko przełącznik w ustawieniach.
+Po jego włączeniu można się zalogować. Opcja MicroLab w oknie **Remote backend**
+służy do ręcznego połączenia z już działającym API Fullmaga. W tym oknie używa
+się poświadczeń API Fullmaga. Token CLI MicroLabu wkleja się wyłącznie w Settings.
+
+Przeglądarka przechowuje wybór dla swojego profilu i adresu Fullmaga. Karty pod
+tym samym adresem synchronizują go przez zdarzenia `storage`. Jedynym zapisem
+modułu w `localStorage` jest `fullmag.modules.microlab.enabled.v1=true`. Wyłączenie
+usuwa tę wartość. Gdy przeglądarka blokuje magazyn, wybór działa w bieżącym
+oknie. Ustawienie dotyczy widoczności funkcji. Dostęp do danych konta nadal
+wymaga logowania i sprawdzenia uprawnień przez MicroLab.
+
+Po wyłączeniu Fullmag natychmiast usuwa lokalne powiązanie z kontem i próbuje
+usunąć powiązanie w swoim API. Odpowiedź na wcześniejsze logowanie lub
+sprawdzanie dostępu nie może go odtworzyć. Zapisane połączenia typu MicroLab
+są ukryte. Po ich ponownym pokazaniu użytkownik sam wybiera połączenie.
+Bezpośrednie połączenia HTTP i HTTPS pozostają dostępne. Wyłączenie modułu
+nie kończy prac na PCSS ani nie unieważnia tokenu CLI w MicroLabie.
 
 ## Granice tego etapu
 

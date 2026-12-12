@@ -3,23 +3,34 @@
 import { CircleCheck, ExternalLink, KeyRound, LogOut, RefreshCw } from "lucide-react";
 import { useLayoutEffect, useRef, type FormEvent } from "react";
 
+import { microLabModule, useMicroLabEnabled } from "@/kernel/remote/microLabModule";
 import { useMicroLabSession, type MicroLabClient } from "@/kernel/resources/useMicroLabSession";
 import { Button } from "@/shared/ui/Button";
 import { Input } from "@/shared/ui/Input";
+import { Switch } from "@/shared/ui/Switch";
 
 const CLI_TOKENS_URL = "https://amucontainers.orion.zfns.eu.org/dashboard/settings/cli-tokens";
 
 export function MicroLabAccountSettings({ client }: { readonly client?: MicroLabClient }) {
+  const enabled = useMicroLabEnabled();
   return (
     <section aria-labelledby="fm-microlab-title" className="fm-start-section fm-start-account">
       <div className="fm-start-section__head">
-        <h2 className="fm-start-section__title" id="fm-microlab-title">MicroLab account</h2>
+        <h2 className="fm-start-section__title" id="fm-microlab-title">Integrations</h2>
       </div>
-      {client?.available() ? (
+      <div className="fm-start-setting">
+        <label htmlFor="fm-microlab-enabled">Enable MicroLab</label>
+        <Switch
+          checked={enabled}
+          id="fm-microlab-enabled"
+          onCheckedChange={microLabModule.setEnabled}
+        />
+      </div>
+      {enabled && (client?.available() ? (
         <AccountPanel client={client} />
       ) : (
         <p className="fm-start-account__note">Open the local Fullmag workspace to sign in to MicroLab.</p>
-      )}
+      ))}
     </section>
   );
 }

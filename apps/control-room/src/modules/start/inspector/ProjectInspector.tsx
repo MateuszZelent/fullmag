@@ -55,7 +55,7 @@ const INSPECTOR_HINTS: Readonly<Record<StartSection, InspectorHint>> = {
   settings: {
     icon: Settings,
     title: "Settings",
-    body: "Sign in to MicroLab, review the compute host and edit execution profiles. Saved changes apply to future studies. Running jobs keep their current settings.",
+    body: "Manage integrations, review the compute host and edit execution profiles. Saved changes apply to future studies. Running jobs keep their current settings.",
   },
   about: {
     icon: Info,

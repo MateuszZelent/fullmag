@@ -135,6 +135,14 @@ export function InstanceTabStrip() {
       workspaceViewGeneration.bump();
     }
     if (next.startsWith(REMOTE_TAB_PREFIX)) {
+      const remoteId = next.slice(REMOTE_TAB_PREFIX.length);
+      if (
+        !remoteBackends
+          .getSnapshot()
+          .connections.some((connection) => connection.id === remoteId)
+      ) {
+        return;
+      }
       sessionPreviewSelection.select(null);
       instanceTabs.activate(null);
       homeView.close();
@@ -319,13 +327,13 @@ export function InstanceTabStrip() {
                   event.stopPropagation();
                   closeRemoteTab(conn.id, event.currentTarget);
                 }}
-                title={`${conn.label} — ${conn.baseUrl} (${conn.kind === "microlab" ? "Microlab" : "Direct"} remote API)`}
+                title={`${conn.label} — ${conn.baseUrl} (${conn.kind === "microlab" ? "MicroLab" : "Direct"} remote API)`}
                 value={`${REMOTE_TAB_PREFIX}${conn.id}`}
               >
                 <Globe aria-hidden="true" className="fm-instance-tabs__remote-icon" size={12} />
                 <span className="fm-instance-tabs__name">{conn.label}</span>
                 <span className="fm-instance-tabs__remote-badge">
-                  {conn.kind === "microlab" ? "Microlab" : "Remote"}
+                  {conn.kind === "microlab" ? "MicroLab" : "Remote"}
                 </span>
               </TabsTrigger>
               <Button
@@ -362,7 +370,7 @@ export function InstanceTabStrip() {
           data-action="connect-remote"
           onClick={() => remoteBackends.openDialog()}
           size="sm"
-          title="Connect to a remote Fullmag API backend (Direct HTTP/HTTPS or Microlab)"
+          title="Connect to a remote Fullmag API backend (Direct HTTP/HTTPS)"
           type="button"
           variant="ghost"
         >

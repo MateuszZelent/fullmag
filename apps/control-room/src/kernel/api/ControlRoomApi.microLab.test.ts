@@ -1,4 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { microLabModule } from "../remote/microLabModule";
 
 import { ControlRoomApi } from "./ControlRoomApi";
 import { RequestDiagnosticsController } from "./RequestDiagnosticsController";
@@ -8,6 +10,21 @@ const handle = "deadbeef-0000-4000-8000-0123456789ab";
 const identity = { user_id: 17, username: "test-user", expires_at_ms: 2_000_000_000_000 };
 
 describe("MicroLab through the Fullmag API", () => {
+  beforeEach(() => microLabModule.setEnabled(true));
+  afterEach(() => microLabModule.setEnabled(false));
+
+  it("blocks MicroLab operations when disabled while allowing local session cleanup", async () => {
+    microLabModule.setEnabled(false);
+    const fetchImpl = vi.fn(async () =>
+      Response.json({ signed_out: true }, { headers: { "x-api-contract-version": "1.0.0" } }));
+    const api = new ControlRoomApi({ baseUrl: "http://localhost:3217", fetchImpl });
+    await expect(api.microLab.signIn(cliToken)).rejects.toMatchObject({ status: 403 });
+    await expect(api.microLab.check(handle)).rejects.toMatchObject({ status: 403 });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    await api.microLab.signOut(handle);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps Fullmag auth separate and sends only the handle after login", async () => {
     const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
       const result = init?.method === "POST"

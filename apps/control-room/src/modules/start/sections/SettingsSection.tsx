@@ -80,7 +80,7 @@ export function SettingsSection({
       <div className="fm-start-page-head">
         <div className="fm-start-page-head__copy">
           <h1>Settings</h1>
-          <p>MicroLab account, compute preferences and start screen appearance.</p>
+          <p>Integrations, compute preferences and start screen appearance.</p>
         </div>
       </div>
 

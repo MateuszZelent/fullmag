@@ -9,6 +9,7 @@ import {
 import { MODEL_OBJECT_SOURCE_SURFACE_PATH, MODEL_OBJECT_SOURCE_SURFACE_TOPOLOGY_PATH } from "./apiPaths";
 import type { ImportedSourceSurfaceResource, ImportedSourceSurfaceQuery } from "./apiTypes";
 
+import { microLabModule } from "../remote/microLabModule";
 import { savedPlanarFrameMatches } from "./savedPlanarIdentity";
 import type { SavedPlanarQuery, SavedPlanarResource } from "./apiTypes";
 import { PROJECT_SAVED_PLANAR_META_PATH, PROJECT_SAVED_PLANAR_SCALAR_PATH, PROJECT_SAVED_PLANAR_VECTORS_PATH, PROJECT_SAVED_PLANAR_OCCUPANCY_PATH } from "./apiPaths";
@@ -2037,7 +2038,7 @@ export class ControlRoomApi {
       return readOpenApiResult<MicroLabIdentityResource>(result);
     },
     signOut: async (handle: string) => {
-      this.requireMicroLabTarget();
+      this.requireMicroLabTarget(true);
       const result = await this.transport.DELETE(PLATFORM_MICROLAB_SESSION_PATH, {
         params: { header: { "x-fullmag-microlab-session": handle } },
         cache: "no-store",
@@ -2048,7 +2049,10 @@ export class ControlRoomApi {
     },
   };
 
-  private requireMicroLabTarget(): void {
+  private requireMicroLabTarget(cleanup = false): void {
+    if (!cleanup && !microLabModule.getSnapshot()) {
+      throw new ControlRoomApiError("MicroLab is disabled in Settings.", 403);
+    }
     if (!this.microLab.available()) {
       throw new ControlRoomApiError("Open Fullmag locally to sign in to MicroLab.", 403);
     }

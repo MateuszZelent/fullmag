@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ControlRoomApiError, type ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 
+import { microLabModule } from "@/kernel/remote/microLabModule";
+
 import { MicroLabAccountSettings } from "./MicroLabAccountSettings";
 
 const token = "test-only-cli-credential";
@@ -35,6 +37,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  microLabModule.setEnabled(false);
   host.remove();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -51,7 +54,51 @@ async function click(label: string) {
   await act(async () => button!.click());
 }
 
+async function toggleModule() {
+  const button = host.querySelector<HTMLButtonElement>('[role="switch"]')!;
+  expect(button).not.toBeNull();
+  await act(async () => button.click());
+}
+
+it("only shows an opt-in before activation and never requests credentials while disabled", async () => {
+  expect(host.textContent).toContain("Enable MicroLab");
+  expect(host.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+  expect(host.querySelector("form, a, input")).toBeNull();
+  expect(api.signIn).not.toHaveBeenCalled();
+  expect(api.check).not.toHaveBeenCalled();
+  await toggleModule();
+  expect(input().type).toBe("password");
+  await toggleModule();
+  expect(host.querySelector("form, a, input")).toBeNull();
+});
+
 describe("MicroLab account in Home settings", () => {
+  beforeEach(toggleModule);
+
+  it("disconnects even when Settings has unmounted and never resumes when re-enabled", async () => {
+    await submit(token);
+    await act(async () => root.render(null));
+    microLabModule.setEnabled(false);
+    expect(api.signOut).toHaveBeenCalledWith(handle);
+    microLabModule.setEnabled(true);
+    await act(async () => root.render(<MicroLabAccountSettings client={api} />));
+    expect(host.textContent).not.toContain("test-user");
+    expect(api.check).not.toHaveBeenCalled();
+    expect(input().value).toBe("");
+  });
+
+  it("discards and revokes a late login after disabling and re-enabling", async () => {
+    const pending = Promise.withResolvers<ReturnType<typeof login>>();
+    api.signIn.mockReturnValueOnce(pending.promise);
+    await submit(token);
+    await toggleModule();
+    await toggleModule();
+    await act(async () => pending.resolve(login()));
+    expect(api.signOut).toHaveBeenCalledWith(handle);
+    expect(host.textContent).not.toContain("test-user");
+    expect(input().disabled).toBe(false);
+  });
+
   it("links to CLI settings, clears the password on submit and keeps secrets out of the DOM and storage", async () => {
     const link = host.querySelector("a")!;
     expect(link.href).toBe("https://amucontainers.orion.zfns.eu.org/dashboard/settings/cli-tokens");
