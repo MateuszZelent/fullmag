@@ -32,6 +32,7 @@ class ConservativeOrbit:
     _coefficients: FloatArray
     _reference_m: FloatArray
     _tangent_frame: FloatArray
+    reduced_tangent_dimension: int | None = None
 
     @property
     def period_s(self) -> float:
@@ -88,6 +89,43 @@ def _action_density(q: FloatArray, qp: FloatArray, weights: FloatArray) -> float
     return float(np.mean((q[..., 0] * qp[..., 1] - q[..., 1] * qp[..., 0]) @ weights) / 2)
 
 
+def _modal_trial_and_test(
+    tangent_modes: ArrayLike, reference: FloatArray, frame: FloatArray, weights: FloatArray,
+) -> tuple[FloatArray, FloatArray]:
+    vectors = np.asarray(tangent_modes)
+    if np.iscomplexobj(vectors):
+        raise ValueError("tangent_modes must supply real vectors; split complex modes into quadratures")
+    modes = np.asarray(vectors, dtype=float)
+    if modes.ndim != 3 or modes.shape[1:] != reference.shape or not np.isfinite(modes).all():
+        raise ValueError("tangent_modes must have finite shape (mode, spin, 3)")
+    dimension = len(modes)
+    if dimension < 2 or dimension > 2 * len(reference) or dimension % 2:
+        raise ValueError("tangent_modes must have an even dimension between 2 and 2 times the spin count")
+    radial = np.einsum("mni,ni->mn", modes, reference)
+    if np.any(np.abs(radial) > 1e-10 * np.linalg.norm(modes, axis=-1)):
+        raise ValueError("tangent_modes must be tangent to the chart poles at each spin")
+
+    sqrt_weights = np.repeat(np.sqrt(weights), 2)
+    if np.any(sqrt_weights == 0):
+        raise ValueError("tangent_modes require representable positive normalized spin weights")
+    chart_modes = np.einsum("mni,nij->mnj", modes, frame).reshape(dimension, -1)
+    weighted = chart_modes * sqrt_weights
+    norms = np.linalg.norm(weighted, axis=1)
+    if not np.all(np.isfinite(norms) & (norms > 0)):
+        raise ValueError("tangent_modes require a positive finite norm for every vector")
+    basis, singular_values, _ = np.linalg.svd((weighted / norms[:, None]).T, full_matrices=False)
+    if singular_values[-1] <= 1e-10 * singular_values[0]:
+        raise ValueError("tangent_modes must be linearly independent")
+    # Apply the canonical J to the weighted orthonormal columns and verify
+    # that the restricted symplectic form is nonsingular.
+    pairs = basis.reshape(-1, 2, dimension)
+    j_basis = np.stack((pairs[:, 1, :], -pairs[:, 0, :]), axis=1).reshape(basis.shape)
+    symplectic_values = np.linalg.svd(basis.T @ j_basis, compute_uv=False)
+    if symplectic_values[-1] <= 1e-10:
+        raise ValueError("tangent_modes must span a nondegenerate symplectic subspace")
+    return basis / sqrt_weights[:, None], basis * sqrt_weights[:, None]
+
+
 def solve_conservative_orbit(
     effective_field: EffectiveField,
     seed_m: ArrayLike,
@@ -101,6 +139,7 @@ def solve_conservative_orbit(
     action_j_s: float | None = None,
     residual_rtol: float = 1e-8,
     max_evaluations: int = 2000,
+    tangent_modes: ArrayLike | None = None,
 ) -> ConservativeOrbit:
     """Find a finite-amplitude periodic orbit without an equilibrium eigensolve.
 
@@ -115,6 +154,10 @@ def solve_conservative_orbit(
     action target the solver uses the action of the Fourier-projected seed.
     The returned frequency is angular. Failure to pass the full-LLG residual
     check raises OrbitConvergenceError.
+
+    If tangent_modes is supplied, its real vectors have shape (mode, spin, 3)
+    and are tangent to reference_m. The corrector uses this spatial subspace.
+    Field evaluation and the acceptance residual use all original spins.
     """
     from scipy.optimize import root
 
@@ -157,14 +200,30 @@ def solve_conservative_orbit(
         raise ValueError("seed_m intersects the antipode of its Lambert chart")
     q_seed = np.einsum("pni,nij->pnj", seed, frame) * np.sqrt(2 / (1 + projection))
     basis, _ = _trig_basis(2 * np.pi * np.arange(len(seed)) / len(seed), harmonics)
-    coefficients_seed = _project(basis, q_seed)
+    trial, test = (
+        (None, None) if tangent_modes is None else _modal_trial_and_test(
+            tangent_modes, reference, frame, weights,
+        )
+    )
 
+    def encode(full: FloatArray) -> FloatArray:
+        if test is None:
+            return full
+        return full.reshape(len(full), -1) @ test
+
+    def decode(coefficients: FloatArray) -> FloatArray:
+        if trial is None:
+            return coefficients
+        return (coefficients @ trial.T).reshape(len(coefficients), len(reference), 2)
+
+    coefficients_seed = encode(_project(basis, q_seed))
+    full_seed = decode(coefficients_seed)
     count = max(8 * harmonics + 1, 64) if phase_samples is None else phase_samples
     if type(count) is not int or count < 4 * harmonics + 1:
         raise ValueError("phase_samples must be an integer of at least 4K+1")
     phase = 2 * np.pi * np.arange(count) / count
     basis, derivative = _trig_basis(phase, harmonics)
-    qs, qps = _synthesize(basis, coefficients_seed), _synthesize(derivative, coefficients_seed)
+    qs, qps = _synthesize(basis, full_seed), _synthesize(derivative, full_seed)
     seed_action = _action_density(qs, qps, weights)
     target = seed_action if action_j_s is None else action_j_s / total_weight
     if not np.isfinite(target) or target <= 0:
@@ -180,7 +239,7 @@ def solve_conservative_orbit(
         return field
 
     def residual(state: FloatArray) -> FloatArray:
-        coeff = state[:-2].reshape(coefficients_seed.shape)
+        coeff = decode(state[:-2].reshape(coefficients_seed.shape))
         q, qp = _synthesize(basis, coeff), _synthesize(derivative, coeff)
         m, scale, transverse = _lambert(q, reference, frame)
         field = get_field(m, phase) * (gamma0_m_per_a_s / frequency_seed_rad_s)
@@ -192,7 +251,7 @@ def solve_conservative_orbit(
         canonical = -field_q - state[-2] * action_gradient + state[-1] * qp
         phase_condition = np.mean(np.sum((q - qs) * qps, axis=-1) @ weights) / phase_speed
         return np.r_[
-            _project(basis, canonical).ravel(),
+            encode(_project(basis, canonical)).ravel(),
             phase_condition,
             (_action_density(q, qp, weights) - target) / phase_speed,
         ]
@@ -225,7 +284,7 @@ def solve_conservative_orbit(
     if projected_error > projected_tolerance or state[-2] <= 0:
         raise OrbitConvergenceError(f"projected harmonic balance residual {projected_error:.3e} exceeded tolerance or frequency was nonpositive")
 
-    coefficients = state[:-2].reshape(coefficients_seed.shape)
+    coefficients = decode(state[:-2].reshape(coefficients_seed.shape))
     frequency = float(state[-2] * frequency_seed_rad_s)
     validation_count = 2 * count + 1
     validation_phase = 2 * np.pi * (np.arange(validation_count) + 0.37) / validation_count
@@ -249,7 +308,7 @@ def solve_conservative_orbit(
     if not np.isfinite(relative) or relative > residual_rtol:
         raise OrbitConvergenceError(
             f"unprojected LLG residual {relative:.3e} exceeds {residual_rtol:.3e}; "
-            "resolve with more harmonics or finer phase quadrature"
+            "resolve with a larger trial space, more harmonics or finer phase quadrature"
         )
     amplitude_sq = np.sum(
         (coefficients[1::2]**2 + coefficients[2::2]**2) * weights[None, :, None], axis=(1, 2)
@@ -263,4 +322,5 @@ def solve_conservative_orbit(
     return ConservativeOrbit(
         frequency, _action_density(q, qp, weights) * total_weight, relative, projected_error,
         float(state[-1]), harmonics, count, validation_count, coefficients, reference, frame,
+        reduced_tangent_dimension=trial.shape[1] if trial is not None else None,
     )

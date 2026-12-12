@@ -76,6 +76,24 @@
         "solver",
         "native-palc"
       ]
+    },
+    {
+      "id": "nonlinear-modal-rom",
+      "symbols": [
+        "Q",
+        "rom-phi",
+        "rom-z",
+        "rom-W",
+        "rom-I",
+        "rom-J",
+        "rom-R",
+        "rom-r",
+        "rom-u1",
+        "rom-u2"
+      ],
+      "sources": [
+        "solver"
+      ]
     }
   ],
   "symbols": [
@@ -192,6 +210,60 @@
       "latex": "\\mu_0",
       "meaning": "Przenikalność magnetyczna próżni",
       "si_unit": "\\mathrm{N\\,A^{-2}}"
+    },
+    {
+      "id": "rom-phi",
+      "latex": "\\Phi",
+      "meaning": "Ortonormalizowana rzeczywista baza mapy Lamberta",
+      "si_unit": "1"
+    },
+    {
+      "id": "rom-z",
+      "latex": "\\mathbf z",
+      "meaning": "Czasowe współrzędne w bazie modalnej",
+      "si_unit": "1"
+    },
+    {
+      "id": "rom-W",
+      "latex": "W",
+      "meaning": "Diagonala ze znormalizowanych spinowych wag działania",
+      "si_unit": "1"
+    },
+    {
+      "id": "rom-I",
+      "latex": "I_r",
+      "meaning": "Macierz tożsamości w przestrzeni modalnej",
+      "si_unit": "1"
+    },
+    {
+      "id": "rom-J",
+      "latex": "J",
+      "meaning": "Antysymetryczna macierz składowych stycznych",
+      "si_unit": "1"
+    },
+    {
+      "id": "rom-R",
+      "latex": "\\mathbf R",
+      "meaning": "Bezwymiarowy kowektor residuum korektora",
+      "si_unit": "1"
+    },
+    {
+      "id": "rom-r",
+      "latex": "r",
+      "meaning": "Liczba rzeczywistych wektorów bazowych",
+      "si_unit": "1"
+    },
+    {
+      "id": "rom-u1",
+      "latex": "u_1",
+      "meaning": "Pierwsza składowa dowolnego wektora stycznego",
+      "si_unit": "1"
+    },
+    {
+      "id": "rom-u2",
+      "latex": "u_2",
+      "meaning": "Druga składowa dowolnego wektora stycznego",
+      "si_unit": "1"
     }
   ],
   "sources": [
@@ -475,6 +547,16 @@
         "meaning": "Orbita fali biegnącej przy ustalonym $k$",
         "backend_support": "Natywne FEM CPU",
         "problem_ir": "study.waveguide"
+      },
+      {
+        "python": "tangent_modes",
+        "type": "ArrayLike lub None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "Skończone rzeczywiste wektory [wektor, spin, xyz] styczne do biegunów. Parzysty pełny rząd i niezdegenerowana forma symplektyczna.",
+        "meaning": "Opcjonalna podprzestrzeń przestrzenna dla korektora Galerkina.",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Wywołanie lokalne poza ProblemIR"
       }
     ]
   }
