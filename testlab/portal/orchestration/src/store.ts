@@ -136,6 +136,7 @@ import {
   type ScenarioVersionRecord,
   type ScheduleInput,
   type ScheduleOccurrenceRecord,
+  type ScheduleTickResult,
   type SolverDevice,
   type SolverDiscretization,
   type SolverEngineKind,
@@ -162,6 +163,7 @@ import {
   type Verdict,
   type VersionActivationRecord,
   type VersionQualificationRecord,
+  type VisualHygieneVerdict,
   type WorkerArtifactUploadRequest,
   type WorkerClaimAssignment,
   type WorkerClaimRequest,
@@ -1881,12 +1883,23 @@ export class TestLabStore {
       evidence_tier?: string | null;
       execution_adapter?: string | null;
       requested_lane?: string | null;
+      catalog_tier?: string | null;
+      include_archived?: boolean;
       include_freshness?: boolean;
       ref_name?: string | null;
     } = {},
   ): ScenarioRecord[] {
     const clauses: string[] = [];
     const params: (string | number | null)[] = [];
+
+    if (filter.include_archived === false) {
+      clauses.push("archived_at IS NULL");
+    }
+
+    if (filter.catalog_tier) {
+      clauses.push("catalog_tier = ?");
+      params.push(filter.catalog_tier);
+    }
 
     if (filter.mode) {
       if (!isScenarioMode(filter.mode)) {
@@ -3562,6 +3575,21 @@ export class TestLabStore {
         cases: casesByAttempt.get(attemptId) ?? [],
         telemetry: telemetryByAttempt.get(attemptId) ?? null,
         artifacts: artifactsByAttempt.get(attemptId) ?? [],
+        functional_verdict:
+          row.functional_verdict === null || row.functional_verdict === undefined
+            ? null
+            : String(row.functional_verdict),
+        visual_hygiene:
+          row.visual_hygiene === "clean" ||
+          row.visual_hygiene === "warning" ||
+          row.visual_hygiene === "failed" ||
+          row.visual_hygiene === "not_applicable"
+            ? (row.visual_hygiene as VisualHygieneVerdict)
+            : null,
+        guardian_summary:
+          typeof row.guardian_summary_json === "string" && row.guardian_summary_json.trim()
+            ? (JSON.parse(row.guardian_summary_json) as Record<string, unknown>)
+            : null,
         result: parsedResult,
       };
 
@@ -3844,6 +3872,21 @@ export class TestLabStore {
       idempotency_key: row.idempotency_key === null ? null : String(row.idempotency_key),
       requested_by: String(row.requested_by),
       cancel_requested_at: cancelRequestedAt,
+      functional_verdict:
+        row.functional_verdict === null || row.functional_verdict === undefined
+          ? null
+          : String(row.functional_verdict),
+      visual_hygiene:
+        row.visual_hygiene === "clean" ||
+        row.visual_hygiene === "warning" ||
+        row.visual_hygiene === "failed" ||
+        row.visual_hygiene === "not_applicable"
+          ? (row.visual_hygiene as VisualHygieneVerdict)
+          : null,
+      guardian_summary:
+        typeof row.guardian_summary_json === "string" && row.guardian_summary_json.trim()
+          ? (JSON.parse(row.guardian_summary_json) as Record<string, unknown>)
+          : null,
       created_at: String(row.created_at),
       updated_at: String(row.updated_at),
       attempts: prehydratedAttempts ?? this.hydrateAttemptsForRun(labRunId, cancelRequestedAt),
@@ -4538,6 +4581,22 @@ export class TestLabStore {
       next_cursor: nextCursor,
       limit: safeLimit,
     };
+  }
+
+  listCompletedRunsForScenarioCommit(scenarioId: string, commitSha: string): LabRunRecord[] {
+    const trimmedScenario = typeof scenarioId === "string" ? scenarioId.trim() : "";
+    const trimmedSha = typeof commitSha === "string" ? commitSha.trim().toLowerCase() : "";
+    if (!trimmedScenario || !trimmedSha) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM lab_runs
+          WHERE scenario_id = ?
+            AND status = 'completed'
+            AND (executed_commit_sha = ? OR (executed_commit_sha IS NULL AND target_commit = ?))
+          ORDER BY created_at DESC, lab_run_id DESC`,
+      )
+      .all(trimmedScenario, trimmedSha, trimmedSha) as Record<string, unknown>[];
+    return this.hydrateRunsBatch(rows, "summary");
   }
 
   seedSyntheticRunsForBenchmark(scenarioId: string, count: number): void {
@@ -8846,7 +8905,13 @@ export class TestLabStore {
   }
 
   createSuite(input: TestSuiteInput): TestSuiteRecord {
-    const name = typeof input.name === "string" ? input.name.trim() : "";
+    const rawName =
+      typeof input.name === "string" && input.name.trim()
+        ? input.name
+        : typeof input.title === "string"
+          ? input.title
+          : "";
+    const name = rawName.trim();
     if (!name) throw new ValidationError("Nazwa zestawu jest wymagana.");
     const scenarioIds = Array.isArray(input.scenario_ids)
       ? Array.from(new Set(input.scenario_ids.map((s) => String(s).trim()).filter(Boolean)))
@@ -8894,7 +8959,11 @@ export class TestLabStore {
     const existing = this.getSuite(suiteId);
     if (!existing) throw new NotFoundError(`Nie znaleziono zestawu '${suiteId}'.`);
     const nextName =
-      typeof patch.name === "string" && patch.name.trim() ? patch.name.trim() : existing.name;
+      typeof patch.name === "string" && patch.name.trim()
+        ? patch.name.trim()
+        : typeof patch.title === "string" && patch.title.trim()
+          ? patch.title.trim()
+          : existing.name;
     const nextDesc =
       typeof patch.description === "string" ? patch.description.trim() : existing.description;
     const nextScenarioIds = Array.isArray(patch.scenario_ids)
@@ -9827,6 +9896,13 @@ export class TestLabStore {
       target_id: String(row.target_id),
       environment_id: row.environment_id === null ? null : String(row.environment_id),
       target_checkout: row.target_checkout === null ? null : String(row.target_checkout),
+      target_ref_kind: isTargetRefKind(row.target_ref_kind) ? row.target_ref_kind : null,
+      target_ref:
+        row.target_ref === null || row.target_ref === undefined ? null : String(row.target_ref),
+      target_node_id:
+        row.target_node_id === null || row.target_node_id === undefined
+          ? null
+          : String(row.target_node_id),
       version_policy: row.version_policy as ScheduleRecord["version_policy"],
       interval_minutes: Number(row.interval_minutes),
       timezone: String(row.timezone),
@@ -9837,6 +9913,40 @@ export class TestLabStore {
       created_at: String(row.created_at),
       updated_at: String(row.updated_at),
     };
+  }
+
+  private deriveIntervalMinutesFromCron(cronExpr: string): number {
+    const parts = cronExpr.trim().split(/\s+/);
+    if (parts.length !== 5) {
+      throw new ValidationError(
+        "Pole cron_expr musi być poprawnym 5-polowym wyrażeniem cron (np. '0 2 * * *').",
+      );
+    }
+    const [minField, hourField, domField, , dowField] = parts as [
+      string,
+      string,
+      string,
+      string,
+      string,
+    ];
+    if (minField === "*" && hourField === "*") {
+      return 1;
+    }
+    const stepMin = minField.match(/^\*\/(\d+)$/);
+    if (stepMin && hourField === "*") {
+      return Math.max(1, Math.min(43200, Number(stepMin[1])));
+    }
+    const stepHour = hourField.match(/^\*\/(\d+)$/);
+    if (stepHour) {
+      return Math.max(1, Math.min(43200, Number(stepHour[1]) * 60));
+    }
+    if (hourField === "*") {
+      return 60;
+    }
+    if (dowField !== "*" && domField === "*") {
+      return 10080;
+    }
+    return 1440;
   }
 
   listSchedules(): ScheduleRecord[] {
@@ -9871,7 +9981,13 @@ export class TestLabStore {
   }
 
   createSchedule(input: ScheduleInput): ScheduleRecord {
-    const name = typeof input.name === "string" ? input.name.trim() : "";
+    const rawName =
+      typeof input.name === "string" && input.name.trim()
+        ? input.name
+        : typeof input.title === "string"
+          ? input.title
+          : "";
+    const name = rawName.trim();
     if (!name) throw new ValidationError("Nazwa harmonogramu jest wymagana.");
     if (input.target_kind !== "scenario" && input.target_kind !== "suite" && input.target_kind !== "pipeline") {
       throw new ValidationError("target_kind musi być 'scenario', 'suite' albo 'pipeline'.");
@@ -9887,19 +10003,45 @@ export class TestLabStore {
     if (input.target_kind === "pipeline" && !this.getPipeline(targetId)) {
       throw new NotFoundError(`Nie znaleziono pipeline'u '${targetId}'.`);
     }
-    if (!Number.isInteger(input.interval_minutes) || input.interval_minutes < 1 || input.interval_minutes > 43200) {
+    const resolvedInterval =
+      input.interval_minutes !== undefined
+        ? input.interval_minutes
+        : typeof input.cron_expr === "string" && input.cron_expr.trim()
+          ? this.deriveIntervalMinutesFromCron(input.cron_expr)
+          : NaN;
+    if (!Number.isInteger(resolvedInterval) || resolvedInterval < 1 || resolvedInterval > 43200) {
       throw new ValidationError("interval_minutes musi być liczbą całkowitą z zakresu 1..43200.");
     }
+    const targetCheckout =
+      typeof input.target_checkout === "string" && input.target_checkout.trim()
+        ? input.target_checkout.trim()
+        : null;
+    const targetRefKind: TargetRefKind | null = isTargetRefKind(input.target_ref_kind)
+      ? input.target_ref_kind
+      : targetCheckout
+        ? null
+        : "latest_remote_master";
+    const targetRef =
+      typeof input.target_ref === "string" && input.target_ref.trim()
+        ? input.target_ref.trim()
+        : targetRefKind === "latest_remote_master"
+          ? "master"
+          : null;
+    const targetNodeId =
+      typeof input.target_node_id === "string" && input.target_node_id.trim()
+        ? input.target_node_id.trim()
+        : null;
     const now = nowIso();
-    const nextRunAt = new Date(Date.now() + input.interval_minutes * 60_000).toISOString();
+    const nextRunAt = new Date(Date.now() + resolvedInterval * 60_000).toISOString();
     const scheduleId = `sch_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     this.db
       .prepare(
         `INSERT INTO schedules (
           schedule_id, name, target_kind, target_id, environment_id, target_checkout,
+          target_ref_kind, target_ref, target_node_id,
           version_policy, interval_minutes, timezone, enabled,
           last_triggered_at, next_run_at, created_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
       )
       .run(
         scheduleId,
@@ -9907,9 +10049,12 @@ export class TestLabStore {
         input.target_kind,
         targetId,
         input.environment_id ?? null,
-        input.target_checkout ?? null,
+        targetCheckout,
+        targetRefKind,
+        targetRef,
+        targetNodeId,
         input.version_policy === "latest" ? "latest" : "active",
-        input.interval_minutes,
+        resolvedInterval,
         input.timezone?.trim() || "Europe/Warsaw",
         input.enabled === false ? 0 : 1,
         nextRunAt,
@@ -9952,7 +10097,7 @@ export class TestLabStore {
     return this.getSchedule(scheduleId)!;
   }
 
-  tickSchedules(referenceTimeIso = nowIso()): ScheduleOccurrenceRecord[] {
+  tickSchedules(referenceTimeIso = nowIso()): ScheduleTickResult {
     const dueRows = this.db
       .prepare("SELECT * FROM schedules WHERE enabled = 1 AND next_run_at <= ?")
       .all(referenceTimeIso) as Record<string, unknown>[];
@@ -9977,6 +10122,26 @@ export class TestLabStore {
       let status: ScheduleOccurrenceRecord["status"] = "triggered";
       let detail: string | null = null;
 
+      const effectiveRefKind: TargetRefKind | null =
+        sched.target_ref_kind ?? (sched.target_checkout ? null : "latest_remote_master");
+      const effectiveRef: string | null =
+        sched.target_ref ?? (effectiveRefKind === "latest_remote_master" ? "master" : null);
+      let resolvedCommitSha: string | null = null;
+      if (effectiveRefKind === "latest_remote_master") {
+        resolvedCommitSha =
+          this.getRemoteRef(effectiveRef || "master")?.commit_sha?.trim().toLowerCase() ?? null;
+      } else if (effectiveRefKind === "branch" && effectiveRef) {
+        resolvedCommitSha = this.getRemoteRef(effectiveRef)?.commit_sha?.trim().toLowerCase() ?? null;
+      } else if (
+        effectiveRefKind === "commit_sha" &&
+        effectiveRef &&
+        COMMIT_SHA_RE.test(effectiveRef.trim())
+      ) {
+        resolvedCommitSha = effectiveRef.trim().toLowerCase();
+      }
+      const pinnedRefKind: TargetRefKind | null = resolvedCommitSha ? effectiveRefKind : null;
+      const pinnedRef: string | null = resolvedCommitSha ? effectiveRef : null;
+
       try {
         if (sched.target_kind === "scenario") {
           const scenario = this.getScenario(sched.target_id);
@@ -9987,7 +10152,7 @@ export class TestLabStore {
               : scenario.latest_version_id;
           const activeOverlap = this.db
             .prepare(
-              "SELECT lab_run_id FROM lab_runs WHERE scenario_id = ? AND status IN ('queued', 'running', 'reconciling') LIMIT 1",
+              "SELECT lab_run_id FROM lab_runs WHERE scenario_id = ? AND trigger_source = 'schedule' AND status IN ('queued', 'running', 'reconciling') LIMIT 1",
             )
             .get(sched.target_id) as { lab_run_id: string } | undefined;
           if (activeOverlap) {
@@ -9999,6 +10164,10 @@ export class TestLabStore {
               version_id: versionId,
               environment_id: sched.environment_id,
               target_checkout: sched.target_checkout,
+              target_commit: resolvedCommitSha,
+              requested_target_kind: pinnedRefKind,
+              requested_ref: pinnedRef,
+              requested_node_id: sched.target_node_id ?? null,
               trigger_source: "schedule",
               requested_by: `schedule:${sched.schedule_id}`,
               idempotency_key: `sched:${logicalKey}`,
@@ -10010,6 +10179,10 @@ export class TestLabStore {
           const res = this.runSuite(sched.target_id, {
             environment_id: sched.environment_id,
             target_checkout: sched.target_checkout,
+            target_commit: resolvedCommitSha,
+            target_ref_kind: pinnedRefKind,
+            target_ref: pinnedRef,
+            target_node_id: sched.target_node_id ?? null,
             trigger_source: "schedule",
             requested_by: `schedule:${sched.schedule_id}`,
             idempotency_key: `sched:${logicalKey}`,
@@ -10029,6 +10202,10 @@ export class TestLabStore {
             const res = this.startPipelineRun(sched.target_id, {
               environment_id: sched.environment_id,
               target_checkout: sched.target_checkout,
+              target_commit: resolvedCommitSha,
+              target_ref_kind: pinnedRefKind,
+              target_ref: pinnedRef,
+              target_node_id: sched.target_node_id ?? null,
               trigger_source: "schedule",
               requested_by: `schedule:${sched.schedule_id}`,
               idempotency_key: `sched:${logicalKey}`,
@@ -10067,7 +10244,11 @@ export class TestLabStore {
         created_at: now,
       });
     }
-    return triggered;
+    return Object.assign(triggered, {
+      triggered: triggered.filter((occ) => occ.status === "triggered").length,
+      skipped_overlap: triggered.filter((occ) => occ.status === "skipped_overlap").length,
+      failed: triggered.filter((occ) => occ.status === "failed").length,
+    });
   }
 
   exportSqliteBackup(destFilePath: string): { path: string; size_bytes: number; sha256: string } {

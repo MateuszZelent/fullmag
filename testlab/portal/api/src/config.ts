@@ -48,6 +48,7 @@ export interface PortalRuntimeConfig {
   readonly catalogPath: string | null;
   readonly provisionerUrl: string | null;
   readonly provisionerToken: string | null;
+  readonly releaseSigningSecret: string | null;
   readonly workerCredentials: readonly WorkerCredentialBinding[];
   readonly publicOrigin: string | null;
   readonly authMode: PortalAuthMode;
@@ -184,6 +185,13 @@ export function loadPortalConfig(
     throw new Error("FULLMAGVALID_PROVISIONER_TOKEN still contains a placeholder value.");
   }
   const provisionerToken = rawProvisionerToken;
+  const rawReleaseSigningSecret = readEnv(
+    env,
+    "FULLMAGVALID_RELEASE_SIGNING_KEY",
+    "TESTLAB_RELEASE_SIGNING_KEY",
+  );
+  assertNotPlaceholder("FULLMAGVALID_RELEASE_SIGNING_KEY", rawReleaseSigningSecret);
+  const releaseSigningSecret = rawReleaseSigningSecret ?? null;
   const publicOrigin = normalizeOrigin(readEnv(env, "FULLMAGVALID_PUBLIC_ORIGIN"));
   const trustProxy =
     readEnv(env, "FULLMAGVALID_TRUST_PROXY") === "1" ||
@@ -309,6 +317,7 @@ export function loadPortalConfig(
     catalogPath,
     provisionerUrl,
     provisionerToken,
+    releaseSigningSecret,
     workerCredentials: loadWorkerCredentialsFromEnv(env),
     publicOrigin,
     authMode,

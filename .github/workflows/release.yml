@@ -401,6 +401,32 @@ jobs:
           sha256sum "fullmag-${RELEASE_TAG}-linux-x86_64.tar.gz" "fullmag-${RELEASE_TAG}-windows-x86_64.zip" > SHA256SUMS
           bash "$GITHUB_WORKSPACE/scripts/ci/bind_release_tag.sh" "$RELEASE_TAG" "$GITHUB_SHA"
 
+      - name: Verify FullMagValid Release Gate
+        id: fullmagvalid_gate
+        env:
+          FULLMAGVALID_HUB_URL: ${{ vars.FULLMAGVALID_HUB_URL || secrets.FULLMAGVALID_HUB_URL }}
+          FULLMAGVALID_API_TOKEN: ${{ secrets.FULLMAGVALID_API_TOKEN }}
+          FULLMAGVALID_RELEASE_VERIFY_KEY: ${{ vars.FULLMAGVALID_RELEASE_PUBLIC_KEY || secrets.FULLMAGVALID_RELEASE_VERIFY_KEY || secrets.FULLMAGVALID_RELEASE_SIGNING_KEY }}
+          FULLMAG_RELEASE_PUBLISH: ${{ inputs.publish }}
+          FULLMAG_RELEASE_IS_PRERELEASE: ${{ needs.prepare-release.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          RECEIPT_OUT="release-artifacts/release-qualification-receipt.json"
+          DOSSIER_OUT="release-artifacts/release-qualification-dossier.zip"
+          python3 -B "$GITHUB_WORKSPACE/scripts/ci/verify_fullmagvalid_release_gate.py" \
+            --commit-sha "$GITHUB_SHA" \
+            --sha256sums "release-artifacts/SHA256SUMS" \
+            --output "$RECEIPT_OUT" \
+            --dossier-output "$DOSSIER_OUT"
+          if [ -f "$RECEIPT_OUT" ]; then
+            (cd release-artifacts && sha256sum "release-qualification-receipt.json" >> SHA256SUMS)
+            echo "receipt_path=${RECEIPT_OUT}" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f "$DOSSIER_OUT" ]; then
+            (cd release-artifacts && sha256sum "release-qualification-dossier.zip" >> SHA256SUMS)
+            echo "dossier_path=${DOSSIER_OUT}" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
@@ -425,4 +451,6 @@ jobs:
             release-artifacts/fullmag-${{ needs.prepare-release.outputs.tag_name }}-linux-x86_64.tar.gz
             release-artifacts/fullmag-${{ needs.prepare-release.outputs.tag_name }}-windows-x86_64.zip
             release-artifacts/SHA256SUMS
+            ${{ steps.fullmagvalid_gate.outputs.receipt_path }}
+            ${{ steps.fullmagvalid_gate.outputs.dossier_path }}
           token: ${{ secrets.GITHUB_TOKEN }}

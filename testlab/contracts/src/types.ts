@@ -1117,7 +1117,8 @@ export interface TestSuiteRecord {
 
 export interface TestSuiteInput {
   readonly suite_id?: string;
-  readonly name: string;
+  readonly name?: string;
+  readonly title?: string;
   readonly description?: string;
   readonly scenario_ids: readonly string[];
   readonly selector?: SuiteSelector | null;
@@ -1235,7 +1236,9 @@ export interface ScheduleRecord {
 }
 
 export interface ScheduleInput {
-  readonly name: string;
+  readonly name?: string;
+  readonly title?: string;
+  readonly cron_expr?: string;
   readonly target_kind: "scenario" | "suite" | "pipeline";
   readonly target_id: string;
   readonly environment_id?: string | null;
@@ -1244,11 +1247,17 @@ export interface ScheduleInput {
   readonly target_ref?: string | null;
   readonly target_node_id?: string | null;
   readonly version_policy?: "active" | "latest";
-  readonly interval_minutes: number;
+  readonly interval_minutes?: number;
   readonly timezone?: string;
   readonly enabled?: boolean;
   readonly created_by?: string;
 }
+
+export type ScheduleTickResult = ScheduleOccurrenceRecord[] & {
+  readonly triggered: number;
+  readonly skipped_overlap: number;
+  readonly failed: number;
+};
 
 export interface ScheduleOccurrenceRecord {
   readonly occurrence_id: string;

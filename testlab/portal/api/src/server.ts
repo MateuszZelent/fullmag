@@ -44,11 +44,13 @@ import {
 } from "@testlab/contracts";
 import {
   analyzeMx3Source,
+  evaluateReleaseQualification,
   ForbiddenError,
   getPlannerCapabilityMatrix,
   NotFoundError,
   renderVariantPlan,
   resolveStreamArtifactMaxBytes,
+  signReleaseQualificationReceipt,
   TestLabError,
   TestLabStore,
   ValidationError,
@@ -62,6 +64,10 @@ import type {
   GitHubRemoteConfig,
   PortalAuthMode,
 } from "./config.js";
+import {
+  buildReleaseQualificationDossierZip,
+  buildScenarioGitExportBundle,
+} from "./git-export-bundle.js";
 import { GitHubIssuesSync } from "./github-issues.js";
 import { GitHubRemoteSync } from "./github-sync.js";
 import { HubUpdaterController } from "./hub-updater.js";
@@ -79,6 +85,8 @@ export interface PortalServerOptions {
   readonly serverStartedAt?: string;
   readonly provisionerUrl?: string | null;
   readonly provisionerToken?: string | null;
+  readonly releaseSigningSecret?: string | null;
+  readonly catalogFilePath?: string | null;
   readonly authMode?: PortalAuthMode;
   readonly publicOrigin?: string | null;
   readonly trustProxy?: boolean;
@@ -722,6 +730,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
   const provisionerToken =
     options.provisionerToken?.trim() ||
     (authMode === "disabled" ? "testlab-local-provisioner-token-v1" : null);
+  const releaseSigningSecret = options.releaseSigningSecret?.trim() || null;
   const auth = new AuthController({
     store,
     authMode,
@@ -741,6 +750,18 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         syncIntervalS: 60,
       },
       fetchImpl: options.fetchImpl,
+      resolveTruncatedDiffViaFastRpc: async (baseSha, headSha) => {
+        const rpcRes = await dispatchFastRpcToProvisioner(store, {
+          rpcKind: "git_diff_files",
+          payload: { base_sha: baseSha, head_sha: headSha },
+        });
+        const rawFiles = Array.isArray(rpcRes.changed_files)
+          ? rpcRes.changed_files
+          : Array.isArray(rpcRes.files)
+            ? rpcRes.files
+            : null;
+        return rawFiles ? rawFiles.map((f) => String(f ?? "").trim()).filter(Boolean) : null;
+      },
     });
   const githubIssuesSync = new GitHubIssuesSync({
     store,
@@ -1078,7 +1099,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             (method === "POST" &&
               (pathname === "/api/runs/check-cache" ||
                 pathname === "/api/runs" ||
-                pathname === "/api/remote/resolve"));
+                pathname === "/api/remote/resolve" ||
+                pathname === "/api/ci/release-qualification/verify"));
 
           const operatorPrincipal =
             isWorkerMachineRoute || isProvisionerMachineRoute
@@ -1790,6 +1812,23 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           if (method === "DELETE" && scenarioMatch) {
             const deleted = store.deleteScenario(scenarioMatch[1]!);
             sendJson(res, 200, deleted);
+            return;
+          }
+
+          const scenarioExportGitMatch = pathname.match(
+            /^\/api\/scenarios\/([^/]+)\/export-git-bundle$/,
+          );
+          if (method === "POST" && scenarioExportGitMatch) {
+            const body = await readJsonBody<{
+              version_id?: string | null;
+              target_tier?: "pr_gate" | "release_gate";
+            }>(req);
+            const bundle = buildScenarioGitExportBundle(store, scenarioExportGitMatch[1]!, {
+              version_id: body.version_id ?? null,
+              target_tier: body.target_tier,
+              catalogFilePath: options.catalogFilePath ?? null,
+            });
+            replyJson(200, bundle);
             return;
           }
 
@@ -2860,6 +2899,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               });
               sendJson(res, out.reused ? 200 : 202, {
                 kind: "pipeline",
+                id: out.pipeline_run.pipeline_run_id,
                 ...out,
               });
               return;
@@ -2877,7 +2917,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 requested_by: effectiveCiActor,
                 idempotency_key: idemKey,
               });
-              sendJson(res, 202, { kind: "suite", ...out });
+              sendJson(res, 202, { kind: "suite", id: out.suite_run.suite_run_id, ...out });
               return;
             }
             if (body.scenario_id) {
@@ -2896,10 +2936,104 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 triggered_by_user_id: operatorPrincipal?.user?.user_id ?? null,
                 idempotency_key: idemKey,
               });
-              sendJson(res, out.reused ? 200 : 202, { kind: "scenario", ...out });
+              sendJson(res, out.reused ? 200 : 202, {
+                kind: "scenario",
+                id: out.run.lab_run_id,
+                ...out,
+              });
               return;
             }
             throw new ValidationError("Podaj scenario_id, suite_id albo pipeline_id.");
+          }
+
+          if (method === "POST" && pathname === "/api/ci/release-qualification/verify") {
+            const body = await readJsonBody<{
+              git_commit?: string;
+              source_snapshot_sha256?: string | null;
+              key_id?: string | null;
+            }>(req);
+            const evaluation = evaluateReleaseQualification(store, {
+              gitCommit: typeof body.git_commit === "string" ? body.git_commit : "",
+            });
+            if (!evaluation.ok) {
+              replyJson(409, {
+                code: "RELEASE_GATE_BLOCKED",
+                error:
+                  "Bramka wydawnicza FullMagValid zablokowana: nie wszystkie scenariusze release_gate przeszły pomyślnie na wskazanym commicie.",
+                git_commit: evaluation.git_commit,
+                blocked_gates: evaluation.blocked_gates,
+              });
+              return;
+            }
+            if (!releaseSigningSecret) {
+              throw new TestLabError(
+                503,
+                "RELEASE_SIGNING_KEY_MISSING",
+                "Brak skonfigurowanego klucza FULLMAGVALID_RELEASE_SIGNING_KEY do podpisania ReleaseQualificationReceipt.v1.",
+              );
+            }
+            const receipt = signReleaseQualificationReceipt(
+              {
+                git_commit: evaluation.git_commit,
+                source_snapshot_sha256: body.source_snapshot_sha256 ?? null,
+                hub_origin: publicOrigin,
+                covered_lanes: evaluation.covered_lanes,
+                scenarios: evaluation.scenarios,
+                key_id: body.key_id ?? null,
+              },
+              releaseSigningSecret,
+            );
+            replyJson(200, { receipt });
+            return;
+          }
+
+          const releaseDossierMatch = pathname.match(
+            /^\/api\/ci\/release-qualification\/([^/]+)\/dossier\.zip$/,
+          );
+          if (method === "GET" && releaseDossierMatch) {
+            const evaluation = evaluateReleaseQualification(store, {
+              gitCommit: releaseDossierMatch[1]!,
+            });
+            if (!evaluation.ok) {
+              replyJson(409, {
+                code: "RELEASE_GATE_BLOCKED",
+                error:
+                  "Nie można wygenerować dossier wydawniczego: bramka release_gate jest zablokowana na wskazanym commicie.",
+                git_commit: evaluation.git_commit,
+                blocked_gates: evaluation.blocked_gates,
+              });
+              return;
+            }
+            if (!releaseSigningSecret) {
+              throw new TestLabError(
+                503,
+                "RELEASE_SIGNING_KEY_MISSING",
+                "Brak skonfigurowanego klucza FULLMAGVALID_RELEASE_SIGNING_KEY.",
+              );
+            }
+            const snapshotSha = url.searchParams.get("source_snapshot_sha256");
+            const receipt = signReleaseQualificationReceipt(
+              {
+                git_commit: evaluation.git_commit,
+                source_snapshot_sha256:
+                  snapshotSha && snapshotSha.trim() ? snapshotSha.trim() : null,
+                hub_origin: publicOrigin,
+                covered_lanes: evaluation.covered_lanes,
+                scenarios: evaluation.scenarios,
+              },
+              releaseSigningSecret,
+            );
+            const zipBuffer = buildReleaseQualificationDossierZip(receipt);
+            const shortSha = evaluation.git_commit.slice(0, 12);
+            res.writeHead(200, {
+              ...buildSecurityHeaders({ isHttps }),
+              "Content-Type": "application/zip",
+              "Content-Disposition": `attachment; filename="fullmagvalid-release-dossier-${shortSha}.zip"`,
+              "Content-Length": zipBuffer.length,
+              "Cache-Control": "no-store",
+            });
+            res.end(zipBuffer);
+            return;
           }
 
           const ciRunMatch = pathname.match(/^\/api\/ci\/runs\/([^/]+)$/);
@@ -2912,10 +3046,37 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 .filter((r): r is NonNullable<typeof r> => r !== null);
               sendJson(res, 200, {
                 kind: "pipeline",
+                id: prun.pipeline_run_id,
                 status: prun.status,
                 verdict: prun.verdict,
                 exit_code: prun.status !== "completed" ? null : prun.verdict === "passed" ? 0 : 1,
                 pipeline_run: prun,
+                runs: childRuns,
+              });
+              return;
+            }
+            const suiteRun = store.getSuiteRun(id);
+            if (suiteRun) {
+              const childRuns = suiteRun.run_ids
+                .map((rid) => store.getRun(rid))
+                .filter((r): r is NonNullable<typeof r> => r !== null);
+              const visualHygieneWarnings = childRuns.filter((r) => {
+                const latestAttempt = r.attempts[r.attempts.length - 1] ?? null;
+                return (r.visual_hygiene ?? latestAttempt?.visual_hygiene) === "warning";
+              }).length;
+              sendJson(res, 200, {
+                kind: "suite",
+                id: suiteRun.suite_run_id,
+                status: suiteRun.status,
+                verdict: suiteRun.verdict,
+                exit_code:
+                  suiteRun.status !== "completed" ? null : suiteRun.verdict === "passed" ? 0 : 1,
+                total_count: suiteRun.total_count,
+                passed_count: suiteRun.passed_count,
+                failed_count: suiteRun.failed_count,
+                incomplete_count: suiteRun.incomplete_count,
+                visual_hygiene_warnings: visualHygieneWarnings,
+                suite_run: suiteRun,
                 runs: childRuns,
               });
               return;
@@ -2928,6 +3089,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const latest = run.attempts[run.attempts.length - 1] ?? null;
             sendJson(res, 200, {
               kind: "scenario",
+              id: run.lab_run_id,
               status: run.status,
               verdict: run.verdict,
               exit_code: run.status !== "completed" ? null : run.verdict === "passed" ? 0 : 1,

@@ -1,11 +1,19 @@
+import hashlib
+import hmac
+import http.server
+import io
 import json
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "ci"))
 import fullmagvalid_report as fmv_rep  # noqa: E402
+import verify_fullmagvalid_release_gate as fmv_gate  # noqa: E402
 
 
 class FullMagValidReportTests(unittest.TestCase):
@@ -87,6 +95,226 @@ class FullMagValidReportTests(unittest.TestCase):
             self.assertEqual(payload["commit_sha"], "b" * 40)
             self.assertEqual(len(payload["cases"]), 1)
             self.assertEqual(payload["cases"][0]["name"], "test_ok")
+
+    def test_maybe_push_report_retries_transient_503_and_enforces_require_ingest(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        class MockIngestHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                auth = self.headers.get("Authorization", "")
+                calls.append((self.path, auth))
+                if len(calls) == 1:
+                    self.send_response(503)
+                    self.end_headers()
+                    self.wfile.write(b"hub restarting")
+                    return
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), MockIngestHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = srv.server_address[1]
+            ok = fmv_rep.maybe_push_report(
+                {"scenario_id": "contract-guard-storage", "verdict": "passed"},
+                {
+                    "FULLMAGVALID_HUB_URL": f"http://127.0.0.1:{port}",
+                    "FULLMAGVALID_CI_INGEST_TOKEN": "fmv_ci_least_priv_token",
+                },
+                require_ingest=True,
+                retry_delay_s=0.01,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1], ("/api/ingest/runs", "Bearer fmv_ci_least_priv_token"))
+
+            missing_ok = fmv_rep.maybe_push_report(
+                {"scenario_id": "contract-guard-storage", "verdict": "passed"},
+                {},
+                require_ingest=True,
+            )
+            self.assertFalse(missing_ok)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_release_gate_verifier_validates_hmac_ed25519_and_fail_closed_rules(self) -> None:
+        commit_sha = "c" * 40
+        snapshot_sha = "d" * 64
+        secret = "release-hmac-secret-" + ("z" * 40)
+
+        unsigned_receipt = {
+            "schema_version": "fullmagvalid/release-qualification-receipt-v1",
+            "receipt_id": "rqr_test001",
+            "git_commit": commit_sha,
+            "source_snapshot_sha256": snapshot_sha,
+            "qualified_at": "2026-12-12T17:00:00Z",
+            "hub_origin": "https://valid.fullmag.mzelent.pl:8443",
+            "covered_lanes": ["fdm_cpu", "fdm_gpu", "fem_cpu", "fem_gpu"],
+            "scenarios": [
+                {
+                    "scenario_id": "mumag-sp4",
+                    "version_id": "mumag-sp4@v1",
+                    "package_sha256": "e" * 64,
+                    "lab_run_id": "run_1",
+                    "attempt_id": "att_1",
+                    "verdict": "passed",
+                    "fidelity_status": "verified",
+                    "visual_hygiene": "not_applicable",
+                    "covered_lanes": ["fdm_cpu", "fdm_gpu", "fem_cpu", "fem_gpu"],
+                    "executed_commit_sha": commit_sha,
+                }
+            ],
+            "signature_algorithm": "hmac-sha256",
+            "key_id": None,
+        }
+        canonical = json.dumps(unsigned_receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        hmac_sig = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+        signed_receipt = {**unsigned_receipt, "signature": hmac_sig}
+        self.assertTrue(
+            fmv_gate.verify_receipt_signature(signed_receipt, secret, expected_commit_sha=commit_sha)
+        )
+        self.assertFalse(
+            fmv_gate.verify_receipt_signature(signed_receipt, "wrong-secret", expected_commit_sha=commit_sha)
+        )
+
+        # Verify Ed25519 signature via openssl
+        with tempfile.TemporaryDirectory() as key_tmp:
+            priv_pem_path = Path(key_tmp) / "ed25519_priv.pem"
+            pub_pem_path = Path(key_tmp) / "ed25519_pub.pem"
+            msg_path = Path(key_tmp) / "msg.bin"
+            sig_path = Path(key_tmp) / "sig.bin"
+            subprocess.run(
+                ["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(priv_pem_path)],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["openssl", "pkey", "-in", str(priv_pem_path), "-pubout", "-out", str(pub_pem_path)],
+                check=True,
+                capture_output=True,
+            )
+            ed_unsigned = {**unsigned_receipt, "signature_algorithm": "ed25519"}
+            ed_canonical = json.dumps(ed_unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            msg_path.write_bytes(ed_canonical)
+            subprocess.run(
+                [
+                    "openssl",
+                    "pkeyutl",
+                    "-sign",
+                    "-inkey",
+                    str(priv_pem_path),
+                    "-rawin",
+                    "-in",
+                    str(msg_path),
+                    "-out",
+                    str(sig_path),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            ed_receipt = {**ed_unsigned, "signature": sig_path.read_bytes().hex()}
+            pub_pem = pub_pem_path.read_text(encoding="utf-8")
+            self.assertTrue(
+                fmv_gate.verify_receipt_signature(ed_receipt, pub_pem, expected_commit_sha=commit_sha)
+            )
+            # Algorithm confusion guard: forging hmac-sha256 with public PEM must fail
+            forged = {**ed_receipt, "signature_algorithm": "hmac-sha256"}
+            self.assertFalse(
+                fmv_gate.verify_receipt_signature(forged, pub_pem, expected_commit_sha=commit_sha)
+            )
+
+        # Fail-closed when FULLMAGVALID_HUB_URL is missing on publish=true, is_prerelease=false
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "receipt.json"
+            blocked_rc = fmv_gate.main(
+                ["--commit-sha", commit_sha, "--output", str(out_path)],
+                env={"FULLMAG_RELEASE_PUBLISH": "true", "FULLMAG_RELEASE_IS_PRERELEASE": "false"},
+            )
+            self.assertEqual(blocked_rc, 1)
+            self.assertFalse(out_path.exists())
+
+            prerelease_rc = fmv_gate.main(
+                ["--commit-sha", commit_sha, "--output", str(out_path)],
+                env={"FULLMAG_RELEASE_PUBLISH": "true", "FULLMAG_RELEASE_IS_PRERELEASE": "true"},
+            )
+            self.assertEqual(prerelease_rc, 0)
+
+            # Live HTTP server check (200 + dossier.zip, and 409 block)
+            zip_buf = io.BytesIO()
+            with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("release-qualification-receipt.json", json.dumps(signed_receipt))
+            dossier_bytes = zip_buf.getvalue()
+            mode_state = {"block": False}
+
+            class MockHubHandler(http.server.BaseHTTPRequestHandler):
+                def do_POST(self) -> None:  # noqa: N802
+                    if mode_state["block"]:
+                        self.send_response(409)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(b'{"code":"RELEASE_GATE_BLOCKED"}')
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"receipt": signed_receipt}).encode("utf-8"))
+
+                def do_GET(self) -> None:  # noqa: N802
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.end_headers()
+                    self.wfile.write(dossier_bytes)
+
+                def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                    return
+
+            hub_srv = http.server.HTTPServer(("127.0.0.1", 0), MockHubHandler)
+            t = threading.Thread(target=hub_srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                hub_port = hub_srv.server_address[1]
+                dossier_out = Path(tmp) / "dossier.zip"
+                ok_rc = fmv_gate.main(
+                    [
+                        "--commit-sha",
+                        commit_sha,
+                        "--source-snapshot-sha256",
+                        snapshot_sha,
+                        "--output",
+                        str(out_path),
+                        "--dossier-output",
+                        str(dossier_out),
+                    ],
+                    env={
+                        "FULLMAGVALID_HUB_URL": f"http://127.0.0.1:{hub_port}",
+                        "FULLMAGVALID_API_TOKEN": "fmv_op_tok",
+                        "FULLMAGVALID_RELEASE_VERIFY_KEY": secret,
+                    },
+                )
+                self.assertEqual(ok_rc, 0)
+                self.assertTrue(out_path.is_file())
+                self.assertTrue(dossier_out.is_file())
+
+                mode_state["block"] = True
+                fail_rc = fmv_gate.main(
+                    ["--commit-sha", commit_sha, "--output", str(Path(tmp) / "blocked.json")],
+                    env={
+                        "FULLMAGVALID_HUB_URL": f"http://127.0.0.1:{hub_port}",
+                        "FULLMAGVALID_API_TOKEN": "fmv_op_tok",
+                        "FULLMAGVALID_RELEASE_VERIFY_KEY": secret,
+                    },
+                )
+                self.assertEqual(fail_rc, 1)
+            finally:
+                hub_srv.shutdown()
+                hub_srv.server_close()
 
 
 if __name__ == "__main__":

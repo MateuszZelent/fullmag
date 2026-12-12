@@ -9,7 +9,7 @@ import { loadDeclarativeCatalogFromFile } from "./catalog-loader.js";
 import { loadPortalConfig } from "./config.js";
 import { GitHubRemoteSync } from "./github-sync.js";
 import { HubUpdaterController } from "./hub-updater.js";
-import { createPortalServer } from "./server.js";
+import { createPortalServer, dispatchFastRpcToProvisioner } from "./server.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const serverStartedAt = new Date().toISOString();
@@ -19,6 +19,7 @@ const store = new TestLabStore({ dbPath: config.dbPath, artifactsDir: config.art
 
 // Load and sync trusted declarative catalog (repo-suites.json) on startup.
 let catalogEntries: DeclarativeCatalogEntry[] = [];
+let loadedCatalogFile: string | null = null;
 const candidateCatalogPaths = [
   config.catalogPath,
   path.resolve(__dirname, "../../../catalog/repo-suites.json"),
@@ -32,6 +33,7 @@ for (const catalogFile of candidateCatalogPaths) {
       scenariosDir: process.env.FULLMAGVALID_SCENARIOS_DIR ?? null,
     });
     const syncStats = store.syncDeclarativeCatalog(catalogEntries);
+    loadedCatalogFile = catalogFile;
     console.log(
       JSON.stringify({
         event: "fullmagvalid.catalog.synced",
@@ -67,6 +69,18 @@ const remoteSync = new GitHubRemoteSync({
   config: config.githubRemote,
   extraDiffRefName: config.hubUpdater.targetBranch,
   getExtraDiffBaseShas: () => hubUpdater.getUpdateDiffBaseShas(),
+  resolveTruncatedDiffViaFastRpc: async (baseSha, headSha) => {
+    const rpcRes = await dispatchFastRpcToProvisioner(store, {
+      rpcKind: "git_diff_files",
+      payload: { base_sha: baseSha, head_sha: headSha },
+    });
+    const rawFiles = Array.isArray(rpcRes.changed_files)
+      ? rpcRes.changed_files
+      : Array.isArray(rpcRes.files)
+        ? rpcRes.files
+        : null;
+    return rawFiles ? rawFiles.map((f) => String(f ?? "").trim()).filter(Boolean) : null;
+  },
 });
 
 const server = createPortalServer({
@@ -76,6 +90,8 @@ const server = createPortalServer({
   workerCredentials: config.workerCredentials,
   provisionerUrl: config.provisionerUrl,
   provisionerToken: config.provisionerToken,
+  releaseSigningSecret: config.releaseSigningSecret,
+  catalogFilePath: loadedCatalogFile,
   authMode: config.authMode,
   publicOrigin: config.publicOrigin,
   trustProxy: config.trustProxy,

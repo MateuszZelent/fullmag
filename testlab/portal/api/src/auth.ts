@@ -1,7 +1,13 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import type { ApiTokenRecord, ApiTokenScope, AuthUserRecord, WorkerCredentialBinding } from "@testlab/contracts";
+import {
+  VALID_TOKEN_SCOPES as CONTRACT_VALID_TOKEN_SCOPES,
+  type ApiTokenRecord,
+  type ApiTokenScope,
+  type AuthUserRecord,
+  type WorkerCredentialBinding,
+} from "@testlab/contracts";
 import { ForbiddenError, TestLabError, TestLabStore, ValidationError } from "@testlab/orchestration";
 
 import type { GitHubOAuthConfig, PortalAuthMode } from "./config.js";
@@ -39,14 +45,7 @@ function parseCookies(req: IncomingMessage): Record<string, string> {
   return out;
 }
 
-const VALID_TOKEN_SCOPES = new Set<ApiTokenScope>([
-  "worker:solver",
-  "worker:ui",
-  "provisioner",
-  "reporter",
-  "operator",
-  "ci:ingest",
-]);
+const VALID_TOKEN_SCOPES = new Set<ApiTokenScope>(CONTRACT_VALID_TOKEN_SCOPES);
 
 function signState(rawNonce: string, secret: string, ttlSeconds = 600): string {
   const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
