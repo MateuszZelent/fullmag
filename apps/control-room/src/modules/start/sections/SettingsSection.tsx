@@ -3,6 +3,7 @@
 import { useState, useSyncExternalStore } from "react";
 
 import { WorkspaceLimitsSettings } from "@/kernel/layout/WorkspaceLimitsSettings";
+import type { MicroLabClient } from "@/kernel/resources/useMicroLabSession";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 
@@ -14,6 +15,7 @@ import type { ComputeNodeInventorySummary, ComputeProbeController, ComputeProbeS
 
 import { ComputeEnvironmentSettings } from "./ComputeEnvironmentSettings";
 import { IndexedLocations } from "./IndexedLocations";
+import { MicroLabAccountSettings } from "./MicroLabAccountSettings";
 import { ExecutionProfilesSettings } from "./ExecutionProfilesSettings";
 
 const VIEW_OPTIONS = [
@@ -31,6 +33,7 @@ const COMPUTE_SETTINGS_OPTIONS = [
 type ComputeSettingsView = "overview" | "resources" | "profiles" | "limits";
 
 interface SettingsSectionProps {
+  readonly microLab?: MicroLabClient;
   readonly recent: RecentIndexController;
   /** The workspace database API; "Indexed locations" is shown when it answers. */
   readonly workspace?: WorkspaceItemsController;
@@ -48,6 +51,7 @@ interface SettingsSectionProps {
 }
 
 export function SettingsSection({
+  microLab,
   recent,
   workspace,
   compute,
@@ -76,9 +80,11 @@ export function SettingsSection({
       <div className="fm-start-page-head">
         <div className="fm-start-page-head__copy">
           <h1>Settings</h1>
-          <p>Compute preferences and start screen appearance.</p>
+          <p>MicroLab account, compute preferences and start screen appearance.</p>
         </div>
       </div>
+
+      <MicroLabAccountSettings client={microLab} />
 
       <section aria-labelledby="fm-start-settings-compute-title" className="fm-start-section">
         <div className="fm-start-compute-settings__head">

@@ -772,6 +772,7 @@ export function StartScreen({ kernel }: ModuleProps) {
             <LearnSection />
           ) : section === "settings" ? (
             <SettingsSection
+              microLab={kernel.api.microLab}
               compute={compute}
               nodeInventory={computeProbe.nodeInventory}
               canEditNodePolicy={computeProbe.canEditNodePolicy}

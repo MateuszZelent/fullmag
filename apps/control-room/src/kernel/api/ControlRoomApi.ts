@@ -294,6 +294,7 @@ import {
   PLATFORM_COMPUTE_PROFILES_PATH,
   PLATFORM_COMPUTE_PREVIEW_PATH,
   PLATFORM_COMPUTE_NODES_PATH,
+  PLATFORM_MICROLAB_SESSION_PATH,
   PLATFORM_COMPUTE_NODE_POLICY_PATH,
   PLATFORM_HEALTH_PATH,
   PLATFORM_INSTANCES_PATH,
@@ -362,6 +363,7 @@ import type {
   ExecutionProfileCatalogQuery, ExecutionProfileCatalogResource,
   ComputePreviewRequest, ComputePreviewResource,
   ComputeNodesResource,
+  MicroLabLoginResource, MicroLabIdentityResource,
   ComputeNodePolicyResource,
   ComputeNodePolicyUpdateRequest,
   PublishExecutionProfileRequest, PublishExecutionProfileResource,
@@ -2005,6 +2007,52 @@ export class ControlRoomApi {
         options,
       ),
   };
+
+  // Credentials belong to the app's own API, never a user-selected remote workspace.
+  // Keep them out of model mutation hooks, resource caches and session-scope headers.
+  readonly microLab = {
+    available: () => this.allowLocalAuthoringPin && (
+      isLoopbackApiBase(this.baseUrl) ||
+      (typeof window !== "undefined" && window.location.protocol === "https:" &&
+        sameApiOrigin(this.baseUrl, window.location.origin))
+    ),
+    signIn: async (cliToken: string) => {
+      this.requireMicroLabTarget();
+      const result = await this.transport.POST(PLATFORM_MICROLAB_SESSION_PATH, {
+        body: { cli_token: cliToken },
+        cache: "no-store",
+        redirect: "error",
+      });
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<MicroLabLoginResource>(result);
+    },
+    check: async (handle: string) => {
+      this.requireMicroLabTarget();
+      const result = await this.transport.GET(PLATFORM_MICROLAB_SESSION_PATH, {
+        params: { header: { "x-fullmag-microlab-session": handle } },
+        cache: "no-store",
+        redirect: "error",
+      });
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<MicroLabIdentityResource>(result);
+    },
+    signOut: async (handle: string) => {
+      this.requireMicroLabTarget();
+      const result = await this.transport.DELETE(PLATFORM_MICROLAB_SESSION_PATH, {
+        params: { header: { "x-fullmag-microlab-session": handle } },
+        cache: "no-store",
+        redirect: "error",
+      });
+      this.requireApiInstanceCurrent();
+      readOpenApiResult(result);
+    },
+  };
+
+  private requireMicroLabTarget(): void {
+    if (!this.microLab.available()) {
+      throw new ControlRoomApiError("Open Fullmag locally to sign in to MicroLab.", 403);
+    }
+  }
 
   readonly platform = {
     computeNodes: (options?: RequestOptions) =>
@@ -6973,6 +7021,7 @@ async function normalizeFetchInput(
         body,
         cache: init?.cache ?? input.cache,
         headers: init?.headers ?? input.headers,
+        redirect: init?.redirect ?? input.redirect,
         signal: init?.signal ?? input.signal,
       },
       method,
