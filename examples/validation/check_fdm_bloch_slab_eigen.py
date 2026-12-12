@@ -39,8 +39,12 @@ def check_fdm_bloch_slab(spectra: list[Path]) -> dict[str, float]:
         relative_error = abs(omega - expected) / expected
         if not math.isfinite(relative_error) or relative_error > 1e-10:
             raise ValueError(f"{path} differs from the Kittel root by {relative_error:.3e}")
-        if mode["frequency_error_bound_rad_per_s"] > 1e-9 * omega:
-            raise ValueError("FDM Bloch slab solver did not certify the returned eigenvalue")
+        frequency_hz = mode["frequency_hz"]
+        if not math.isclose(2 * math.pi * frequency_hz, omega, rel_tol=1e-12):
+            raise ValueError(f"{path} has inconsistent angular and cyclic frequencies")
+        for field in ("frequency_error_bound_rad_per_s", "pencil_residual_l2_per_s"):
+            if not 0 <= mode[field] <= 1e-9 * omega:
+                raise ValueError(f"{path} has an invalid or excessive {field}")
         frequencies[kx] = omega
         largest_relative_error = max(largest_relative_error, relative_error)
     q = math.pi / (8 * 6e-9)

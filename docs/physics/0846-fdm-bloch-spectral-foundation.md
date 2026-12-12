@@ -76,7 +76,7 @@ D_\alpha(k_\alpha)=\frac{\zeta_\alpha^{(+)}+\zeta_\alpha^{(-)}-2}{\Delta x_\alph
 =-\frac{4\sin^2(k_\alpha\Delta x_\alpha/2)}{\Delta x_\alpha^2},\qquad \alpha\in\{x,y\}.
 ```
 
-Na stykającej się ścianie w kierunku otwartym $z$ strumień wymiany łączy dwie aktywne warstwy. Dla $d_{ij}=|z_i-z_j|$ i harmonicznie uśrednionego $A_{f,ij}=2A_iA_j/(A_i+A_j)$ wkład do pola warstwy $i$ wynosi
+Na stykającej się ścianie w kierunku otwartym $z$ strumień wymiany łączy dwie aktywne warstwy. Dla $d_{ij}=(h_i+h_j)/2$ ciągłość strumienia daje $A_{f,ij}=(h_i+h_j)/(h_i/A_i+h_j/A_j)$, czyli średnią harmoniczną ważoną grubościami. Wynika ona z dodania oporów wymiany obu półkomórek, $h_i/(2A_i)$ i $h_j/(2A_j)$. Przy $A_i=0$ lub $A_j=0$ strumień zanika. Wkład do pola warstwy $i$ wynosi
 
 ```{math}
 :label: fdm-bloch-exchange-z
@@ -224,7 +224,7 @@ i residua poszczególnych modów.
 
 `BlochSlabOperator` przechowuje wszystkie $L^2$ bloków FP64, gdzie $L$ jest liczbą warstw. Każdy blok ma dziewięć zespolonych wpisów. Złożoność pamięci i mnożenia wynosi $O(L^2)$; moduł jest dokładnym małym operatorem referencyjnym, nie FFT ani produkcyjnym solwerem dużego przekroju. Odwrócenie wektora falowego sprzęga każdy wpis: $\widetilde{\mathsf N}(-\mathbf k)=\widetilde{\mathsf N}(+\mathbf k)^*$. Wagi objętościowe na warstwę są proporcjonalne do $h_i$, dlatego pary transferowe spełniają $h_d\widetilde{\mathsf N}_{d\leftarrow s}=h_s\widetilde{\mathsf N}_{s\leftarrow d}^{H}$.
 
-`BlochExchangeOperator` przechowuje współczynniki istniejących ścian i stosuje stencil bez alokacji wewnątrz ścian; samo wywołanie zwraca nowy wektor pola. W osi periodycznej o jednej komórce fazy $e^{\mp ik\Delta}$ działają na tę samą amplitudę, stąd symbol sinusowy, który nie traci małych $k\Delta$ przez odejmowanie $2\cos(k\Delta)-2$. Na brakujących ścianach z pomijane są obie wartości brzegowe, co jest równoważne ghost value równej wartości komórki i zapewnia zerowy strumień. W interfejsie dwóch warstw koeficient wymiany jest harmoniczny; odległość środków uwzględnia różne grubości. Przy różnym $M_s$ operator pola jest hermitowski w iloczynie ważonym $M_{s,i}h_i$.
+`BlochExchangeOperator` przechowuje współczynniki istniejących ścian i stosuje stencil bez alokacji wewnątrz ścian; samo wywołanie zwraca nowy wektor pola. W osi periodycznej o jednej komórce fazy $e^{\mp ik\Delta}$ działają na tę samą amplitudę, stąd symbol sinusowy, który nie traci małych $k\Delta$ przez odejmowanie $2\cos(k\Delta)-2$. Na brakujących ścianach z pomijane są obie wartości brzegowe, co jest równoważne ghost value równej wartości komórki i zapewnia zerowy strumień. Odległość środków na wspólnej ścianie to suma grubości półkomórek. Dla regularnej siatki wykonawca tworzy połączenia według kolejnych indeksów z. Współrzędne przelicza względem początku stosu, ponieważ operator zależy od różnic położeń. Dla ogólnego stosu wykrywa styk z tolerancją uwzględniającą precyzję podanych współrzędnych. Przy różnym $M_s$ operator pola jest hermitowski w iloczynie ważonym $M_{s,i}h_i$.
 
 (implementation-mapping)=
 ## Mapa realizacji
@@ -239,7 +239,7 @@ i residua poszczególnych modów.
 | Warunki etapu warstwowego | `crates/fullmag-plan/src/fdm.rs` | `plan_fdm_bloch_slab_eigen` | ogranicza parametry siatki, fizykę, urządzenie i sektory | źródło |
 | Obliczenie i publikacja widma | `crates/fullmag-runner/src/fdm/spectral.rs` | `execute_fdm_eigen` | wywołuje hermitowski solver warstwowy i zapisuje wyniki | źródło |
 
-[Nota o solverze warstwowym](0852-fdm-linear-bloch-slab-eigensolver.md) opisuje styczny ołówek LLG, przekształcenie hermitowskie i residua. Etap zachowuje tryb CPU w rozstrzygnięciu wykonania.
+[Nota o solverze warstwowym](0852-fdm-linear-bloch-slab-eigensolver.md) opisuje styczny ołówek LLG, przekształcenie hermitowskie i residua. Sesja, możliwości i artefakty wskazują ten sam silnik fdm_cpu_reference. Żądanie realizacji fdm_cpu_native_hpc jest odrzucane na ścieżce rozstrzygnięcia i wykonania.
 
 (validation)=
 ## Walidacja

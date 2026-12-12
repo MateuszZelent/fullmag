@@ -103,7 +103,7 @@ r_{\nu,\mathrm{pencil}}=
 \Vert\gamma_0 J K\mathbf x_\nu-\mathrm i\omega_\nu\mathbf x_\nu\Vert_2.
 ```
 
-Dla dokładnie hermitowskiego S wielkość r_freq jest a posteriori ograniczeniem błędu częstości własnej. Residuum oryginalnego pencil zwracane jest osobno, aby transformacja współrzędnych nie maskowała niedokładnego modu.
+Dla dokładnie hermitowskiego S wielkość r_freq jest a posteriori ograniczeniem błędu częstości własnej. Residuum oryginalnego ołówka jest liczone dla $\Vert\mathbf x_\nu\Vert_2=1$ w ważonych współrzędnych dyskretnych. Solver i niezależny checker wymagają $0\le r_{\nu,\mathrm{freq}}, r_{\nu,\mathrm{pencil}}\le 10^{-9}\omega_\nu$. Checker sprawdza także zgodność `frequency_hz` z $\omega_\nu/(2\pi)$.
 
 Dla niezależnego testu jednowarstwowego przy równowadze $\mathbf m_0=\hat{\mathbf x}$ i polu przyłożonym wzdłuż x własny tensor demagnetyzacji i symbol wymiany dają zamknięty wzór dipolo-wymienny:
 
@@ -204,7 +204,7 @@ Wewnętrzne wejście crate to BlochSlabEigenRequest. Wszystkie pola są wymagane
 | Pole wewnętrzne | Typ | Jednostka SI | Walidacja i znaczenie |
 |---|---|---|---|
 | layers | Vec<BlochSlabEigenLayer> | — | Niepusta lista, maksymalnie 128; aktywne komórki z. |
-| center_z_m | f64 | $\mathrm m$ | Skończony środek warstwy; przedziały nie mogą się nakładać. |
+| center_z_m | f64 | $\mathrm m$ | Skończony środek warstwy w stosie uporządkowanym w osi z. Kolejne przedziały stykają się. |
 | thickness_z_m | f64 | $\mathrm m$ | Skończona i dodatnia grubość komórki. |
 | saturation_magnetization_a_per_m | f64 | $\mathrm{A\,m^{-1}}$ | Skończona i dodatnia wartość. |
 | exchange_stiffness_j_per_m | f64 | $\mathrm{J\,m^{-1}}$ | Skończona, nieujemna wartość; zero wyłącza wymianę. |

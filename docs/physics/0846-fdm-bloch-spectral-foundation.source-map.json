@@ -429,7 +429,7 @@
       "id": "exchange-reciprocity-test",
       "path": "crates/fullmag-fdm-demag/tests/bloch_slab.rs",
       "symbol": "exchange_face_operator_is_volume_weighted_hermitian",
-      "responsibility": "Sprawdza hermitowskość operatora wymiany w wadze Ms h."
+      "responsibility": "Sprawdza strumień dwóch półkomórek o różnych grubościach i hermitowskość w wadze Ms h."
     },
     {
       "id": "fdm-eigen-plan",

@@ -76,6 +76,10 @@ pub enum BlochOperatorError {
         first: usize,
         second: usize,
     },
+    NonContiguousLayers {
+        first: usize,
+        second: usize,
+    },
     InvalidCellSize {
         axis: usize,
         value: f64,
@@ -116,6 +120,10 @@ impl fmt::Display for BlochOperatorError {
             Self::OverlappingLayers { first, second } => write!(
                 formatter,
                 "layers {first} and {second} overlap; a slab stack requires disjoint z intervals"
+            ),
+            Self::NonContiguousLayers { first, second } => write!(
+                formatter,
+                "consecutive layers {first} and {second} must meet in increasing z order"
             ),
             Self::InvalidCellSize { axis, value } => write!(
                 formatter,
@@ -294,6 +302,45 @@ impl BlochExchangeOperator {
         cell_dx_m: f64,
         cell_dy_m: f64,
     ) -> Result<Self, BlochOperatorError> {
+        Self::build(
+            layers,
+            kx_rad_per_m,
+            ky_rad_per_m,
+            cell_dx_m,
+            cell_dy_m,
+            false,
+        )
+    }
+
+    /// Construct exchange for a stack with a shared face at each consecutive cell pair.
+    ///
+    /// Cell order defines the topology. Geometries must be in increasing z and
+    /// adjacent cells must touch within the precision of the supplied coordinates.
+    pub fn try_new_contiguous(
+        layers: &[BlochExchangeLayer],
+        kx_rad_per_m: f64,
+        ky_rad_per_m: f64,
+        cell_dx_m: f64,
+        cell_dy_m: f64,
+    ) -> Result<Self, BlochOperatorError> {
+        Self::build(
+            layers,
+            kx_rad_per_m,
+            ky_rad_per_m,
+            cell_dx_m,
+            cell_dy_m,
+            true,
+        )
+    }
+
+    fn build(
+        layers: &[BlochExchangeLayer],
+        kx_rad_per_m: f64,
+        ky_rad_per_m: f64,
+        cell_dx_m: f64,
+        cell_dy_m: f64,
+        contiguous: bool,
+    ) -> Result<Self, BlochOperatorError> {
         if layers.is_empty() {
             return Err(BlochOperatorError::EmptyLayerSet);
         }
@@ -350,27 +397,25 @@ impl BlochExchangeOperator {
 
         let mut faces = Vec::new();
         for first in 0..layers.len() {
-            for second in (first + 1)..layers.len() {
-                if !layers[first].active || !layers[second].active {
+            let neighbor_end = if contiguous {
+                (first + 2).min(layers.len())
+            } else {
+                layers.len()
+            };
+            for second in (first + 1)..neighbor_end {
+                let left = layers[first];
+                let right = layers[second];
+                let gap = layer_gap_m(left.geometry, right.geometry);
+                if contiguous
+                    && (gap != 0.0 || left.geometry.center_z_m >= right.geometry.center_z_m)
+                {
+                    return Err(BlochOperatorError::NonContiguousLayers { first, second });
+                }
+                if gap != 0.0 || !left.active || !right.active {
                     continue;
                 }
-                let center_distance =
-                    (layers[first].geometry.center_z_m - layers[second].geometry.center_z_m).abs();
-                let half_thickness_sum = 0.5 * layers[first].geometry.thickness_z_m
-                    + 0.5 * layers[second].geometry.thickness_z_m;
-                let touches = close_in_length(center_distance, half_thickness_sum);
-                if !touches {
-                    continue;
-                }
-                if center_distance <= 0.0 || !center_distance.is_finite() {
-                    return Err(BlochOperatorError::NonFiniteDerivedValue {
-                        parameter: "exchange face center distance",
-                    });
-                }
-                let exchange_face = harmonic_mean_nonnegative(
-                    layers[first].exchange_stiffness_j_per_m,
-                    layers[second].exchange_stiffness_j_per_m,
-                );
+                let center_distance = adjacent_center_distance(left.geometry, right.geometry);
+                let exchange_face = face_exchange_stiffness(left, right, center_distance);
                 let coefficient_first = 2.0 * exchange_face
                     / (MU0
                         * layers[first].saturation_magnetization_a_per_m
@@ -509,15 +554,9 @@ fn validate_geometries(layers: &[BlochLayer]) -> Result<(), BlochOperatorError> 
     }
     for first in 0..layers.len() {
         for second in (first + 1)..layers.len() {
-            let center_distance = (layers[first].center_z_m - layers[second].center_z_m).abs();
-            let half_thickness_sum =
-                0.5 * layers[first].thickness_z_m + 0.5 * layers[second].thickness_z_m;
-            let overlap = half_thickness_sum - center_distance;
-            let scale = center_distance
-                .max(layers[first].thickness_z_m)
-                .max(layers[second].thickness_z_m)
-                .max(f64::MIN_POSITIVE);
-            if overlap > 32.0 * f64::EPSILON * scale {
+            if layers[first].center_z_m == layers[second].center_z_m
+                || layer_gap_m(layers[first], layers[second]) < 0.0
+            {
                 return Err(BlochOperatorError::OverlappingLayers { first, second });
             }
         }
@@ -525,24 +564,25 @@ fn validate_geometries(layers: &[BlochLayer]) -> Result<(), BlochOperatorError> 
     Ok(())
 }
 
-fn layer_overlap(destination: BlochLayer, source: BlochLayer) -> f64 {
-    let center_distance = (destination.center_z_m - source.center_z_m).abs();
-    if !center_distance.is_finite() {
-        return 0.0;
-    }
-    let half_thickness_sum = 0.5 * destination.thickness_z_m + 0.5 * source.thickness_z_m;
-    (half_thickness_sum - center_distance)
-        .max(0.0)
-        .min(destination.thickness_z_m)
-        .min(source.thickness_z_m)
+fn adjacent_center_distance(first: BlochLayer, second: BlochLayer) -> f64 {
+    0.5 * first.thickness_z_m + 0.5 * second.thickness_z_m
 }
 
-fn close_in_length(left: f64, right: f64) -> bool {
-    if !left.is_finite() || !right.is_finite() {
-        return false;
+fn layer_gap_m(first: BlochLayer, second: BlochLayer) -> f64 {
+    let center_distance = (first.center_z_m - second.center_z_m).abs();
+    let gap = center_distance - adjacent_center_distance(first, second);
+    let local_scale = center_distance
+        .max(first.thickness_z_m)
+        .max(second.thickness_z_m);
+    let coordinate_scale = first.center_z_m.abs().max(second.center_z_m.abs());
+    let roundoff = (32.0 * f64::EPSILON) * local_scale + (2.0 * f64::EPSILON) * coordinate_scale;
+    // Extremely large offsets must not hide an overlap comparable to a layer thickness.
+    let contact_tolerance = roundoff.min(0.125 * first.thickness_z_m.min(second.thickness_z_m));
+    if gap.abs() <= contact_tolerance {
+        0.0
+    } else {
+        gap
     }
-    let scale = left.abs().max(right.abs()).max(f64::MIN_POSITIVE);
-    (left - right).abs() <= 32.0 * f64::EPSILON * scale
 }
 
 fn slab_pair_tensor(
@@ -555,8 +595,9 @@ fn slab_pair_tensor(
 ) -> BlochTensor {
     let mut tensor = BlochTensor::ZERO;
     if k == 0.0 {
-        let overlap = layer_overlap(destination, source);
-        tensor.components[2][2] = Complex::new(overlap / destination.thickness_z_m, 0.0);
+        if same_layer {
+            tensor.components[2][2] = Complex::new(1.0, 0.0);
+        }
         return tensor;
     }
     let khat_x = kx / k;
@@ -573,7 +614,7 @@ fn slab_pair_tensor(
 
     let delta_z = destination.center_z_m - source.center_z_m;
     let orientation = delta_z.signum();
-    let gap = (delta_z.abs() - 0.5 * (destination.thickness_z_m + source.thickness_z_m)).max(0.0);
+    let gap = layer_gap_m(destination, source);
     let source_extent = k * source.thickness_z_m;
     let destination_extent = k * destination.thickness_z_m;
     let gap_extent = k * gap;
@@ -638,11 +679,18 @@ fn expm1_ratio_neg(x: f64) -> f64 {
     }
 }
 
-fn harmonic_mean_nonnegative(first: f64, second: f64) -> f64 {
-    if first == 0.0 || second == 0.0 {
+fn face_exchange_stiffness(
+    left: BlochExchangeLayer,
+    right: BlochExchangeLayer,
+    center_distance: f64,
+) -> f64 {
+    let left_a = left.exchange_stiffness_j_per_m;
+    let right_a = right.exchange_stiffness_j_per_m;
+    let low = left_a.min(right_a);
+    if low == 0.0 {
         return 0.0;
     }
-    let low = first.min(second);
-    let high = first.max(second);
-    low * (2.0 / (1.0 + low / high))
+    let left_weight = (0.5 * left.geometry.thickness_z_m) / center_distance;
+    let right_weight = (0.5 * right.geometry.thickness_z_m) / center_distance;
+    low / (left_weight * (low / left_a) + right_weight * (low / right_a))
 }

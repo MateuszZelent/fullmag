@@ -5087,9 +5087,8 @@ fn run_planned_problem_with_artifact_context(
             Err(antenna_plan_requires_dedicated_inspection())
         }
         BackendPlanIR::FdmEigen(eigen) => {
-            let use_gpu =
-                dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_eigen(eigen, use_gpu, &plan.output_plan.outputs)
+            let engine = dispatch::resolve_fdm_eigen_engine(problem, eigen)?;
+            fdm::spectral::execute_fdm_eigen(eigen, engine, &plan.output_plan.outputs)
         }
         BackendPlanIR::FdmFrequencyResponse(response) => {
             let use_gpu =
@@ -5864,9 +5863,8 @@ fn run_planned_problem_with_callback_artifact_context(
             Err(antenna_plan_requires_dedicated_inspection())
         }
         BackendPlanIR::FdmEigen(eigen) => {
-            let use_gpu =
-                dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_eigen(eigen, use_gpu, &plan.output_plan.outputs)
+            let engine = dispatch::resolve_fdm_eigen_engine(problem, eigen)?;
+            fdm::spectral::execute_fdm_eigen(eigen, engine, &plan.output_plan.outputs)
         }
         BackendPlanIR::FdmFrequencyResponse(response) => {
             let use_gpu =
@@ -6856,9 +6854,8 @@ fn run_planned_problem_with_live_preview_artifact_context(
             Err(antenna_plan_requires_dedicated_inspection())
         }
         BackendPlanIR::FdmEigen(eigen) => {
-            let use_gpu =
-                dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_eigen(eigen, use_gpu, &plan.output_plan.outputs)
+            let engine = dispatch::resolve_fdm_eigen_engine(problem, eigen)?;
+            fdm::spectral::execute_fdm_eigen(eigen, engine, &plan.output_plan.outputs)
         }
         BackendPlanIR::FdmFrequencyResponse(response) => {
             let use_gpu =
@@ -8180,14 +8177,9 @@ pub fn resolve_planned_runtime_engine(
             })
         }
         BackendPlanIR::FdmEigen(fdm_eigen) => {
-            let use_gpu =
-                dispatch::resolve_fdm_spectral_use_gpu(problem, fdm_eigen.fdm_base.precision)?;
+            let engine = dispatch::resolve_fdm_eigen_engine(problem, fdm_eigen)?;
+            let use_gpu = engine == dispatch::FdmEngine::CudaFdm;
             if fdm_eigen.elastodynamics.is_none() {
-                if use_gpu {
-                    return Err(RunError {
-                        message: "FDM Bloch slab eigenmodes require CPU; fallback=none".into(),
-                    });
-                }
                 return Ok(RuntimeEngineInfo {
                     backend_family: "fdm_eigen".into(),
                     engine_id: capabilities::RuntimeEngineId::FdmCpuReference.as_str().into(),
@@ -8463,14 +8455,9 @@ pub fn resolve_planned_runtime_capabilities(
             ))
         }
         BackendPlanIR::FdmEigen(fdm_eigen) => {
-            let use_gpu =
-                dispatch::resolve_fdm_spectral_use_gpu(problem, fdm_eigen.fdm_base.precision)?;
+            let engine = dispatch::resolve_fdm_eigen_engine(problem, fdm_eigen)?;
+            let use_gpu = engine == dispatch::FdmEngine::CudaFdm;
             if fdm_eigen.elastodynamics.is_none() {
-                if use_gpu {
-                    return Err(RunError {
-                        message: "FDM Bloch slab eigenmodes require CPU; fallback=none".into(),
-                    });
-                }
                 let mut capability = capabilities::capabilities_for_fdm_eigen_engine(
                     dispatch::FdmEngine::CpuReference,
                     fdm_eigen.fdm_base.precision,
@@ -8624,6 +8611,9 @@ pub(crate) fn resolve_planned_session_runtime_with_registry_and_preview(
         BackendPlanIR::Fdm(_) | BackendPlanIR::FdmMultilayer(_) => {
             dispatch::requested_registry_device_for_fdm(problem)
         }
+        BackendPlanIR::FdmEigen(fdm) if fdm.elastodynamics.is_none() => {
+            dispatch::requested_registry_device_for_fdm(problem)
+        }
         BackendPlanIR::FemEigen(fem) => {
             match fem::eigen_execution_resolution::resolve_planned_fem_eigen_execution(plan, fem)? {
                 Some(execution) => match execution
@@ -8654,7 +8644,10 @@ pub(crate) fn resolve_planned_session_runtime_with_registry_and_preview(
     )?;
 
     match (&plan.backend_plan, dispatch_resolution.engine) {
-        (BackendPlanIR::Fdm(_), dispatch::DispatchEngine::Fdm(engine)) => {
+        (
+            backend @ (BackendPlanIR::Fdm(_) | BackendPlanIR::FdmEigen(_)),
+            dispatch::DispatchEngine::Fdm(engine),
+        ) if !matches!(backend, BackendPlanIR::FdmEigen(eigen) if eigen.elastodynamics.is_some()) => {
             let (default_family, engine_id, default_worker) = match engine {
                 dispatch::FdmEngine::CpuReference => (
                     "cpu-reference",
@@ -9259,10 +9252,8 @@ mod fem_live_control_tests;
 mod tests {
     use super::*;
 
-    #[test]
-    fn fdm_bloch_slab_runs_signed_path_and_publishes_kittel_spectrum() {
-        let [dx, dy, dz] = [200e-9_f64, 20e-9, 6e-9];
-        let k = 1e7_f64;
+    fn fdm_bloch_slab_path_problem(dz: f64, k: f64) -> serde_json::Value {
+        let [dx, dy] = [200e-9_f64, 20e-9];
         let mut encoded = serde_json::to_value(ProblemIR::bootstrap_example()).unwrap();
         encoded["backend_policy"]["discretization_hints"]["fdm"]["cell"] =
             serde_json::json!([dx, dy, dz]);
@@ -9306,7 +9297,24 @@ mod tests {
                 {"kind": "eigen_spectrum", "quantity": "eigenfrequency", "scope": "per_sample"}
             ]}
         });
-        let problem: ProblemIR = serde_json::from_value(encoded).unwrap();
+        encoded
+    }
+
+    #[test]
+    fn fdm_bloch_slab_runs_signed_path_and_publishes_kittel_spectrum() {
+        let [dx, dz] = [200e-9_f64, 6e-9];
+        let k = 1e7_f64;
+        let problem: ProblemIR = serde_json::from_value(fdm_bloch_slab_path_problem(dz, k)).unwrap();
+        let plan = fullmag_plan::plan(&problem).expect("plan FDM Bloch slab");
+        let runtime = resolve_session_runtime_for_plan_and_preview(&problem, &plan, u64::MAX)
+            .expect("resolve the magnetic FDM eigen session");
+        assert_eq!(runtime.requested_device, "cpu");
+        assert_eq!(runtime.resolved_device, "cpu");
+        assert_eq!(runtime.resolved_engine_id.as_deref(), Some("fdm_cpu_reference"));
+        assert!(runtime.resolved_fallback.is_none());
+        let engine = resolve_planned_runtime_engine(&problem, &plan).expect("resolve eigen engine");
+        assert_eq!(engine.engine_id, "fdm_cpu_reference");
+
         let output_dir =
             std::env::temp_dir().join(format!("fullmag-fdm-bloch-slab-{}", uuid::Uuid::new_v4()));
         let result = run_problem(&problem, 0.0, &output_dir);
@@ -9344,6 +9352,95 @@ mod tests {
             let frequency = mode["omega_re_rad_s"].as_f64().expect("angular frequency");
             assert!((frequency / expected - 1.0).abs() < 1e-10);
             assert!(mode["frequency_error_bound_rad_per_s"].as_f64().unwrap() < 1e-9 * expected);
+        }
+    }
+
+    #[test]
+    fn fdm_bloch_slab_rejects_an_explicit_native_hpc_request() {
+        let mut encoded = fdm_bloch_slab_path_problem(6.0e-9, 1.0e7);
+        encoded["problem_meta"]["runtime_metadata"]["runtime_selection"]["realization"] =
+            serde_json::json!("fdm_cpu_native_hpc");
+        let problem: ProblemIR = serde_json::from_value(encoded).unwrap();
+        let plan = fullmag_plan::plan(&problem).expect("plan the CPU shape and physics");
+        let output_dir =
+            std::env::temp_dir().join(format!("fullmag-fdm-bloch-engine-{}", uuid::Uuid::new_v4()));
+        let execution_error = run_planned_problem(&problem, &plan, 0.0, &output_dir);
+        let published_spectrum = output_dir.join("eigen/spectrum.v2.json").exists();
+        if output_dir.exists() {
+            std::fs::remove_dir_all(&output_dir).expect("remove this test's artifact directory");
+        }
+        assert!(!published_spectrum);
+        let diagnostic = "require fdm_cpu_reference, resolved fdm_cpu_native_hpc";
+        assert!(execution_error.unwrap_err().message.contains(diagnostic));
+        assert!(
+            resolve_session_runtime_for_plan_and_preview(&problem, &plan, u64::MAX)
+                .unwrap_err()
+                .message
+                .contains(diagnostic)
+        );
+        assert!(resolve_planned_runtime_engine(&problem, &plan)
+            .unwrap_err()
+            .message
+            .contains(diagnostic));
+        assert!(resolve_planned_runtime_capabilities(&problem, &plan)
+            .unwrap_err()
+            .message
+            .contains(diagnostic));
+    }
+
+    #[test]
+    fn fdm_bloch_slab_publishes_the_first_nonuniform_thickness_mode() {
+        let dz = 1.0e-9_f64;
+        let cells = 100;
+        let mu0 = 4.0e-7 * std::f64::consts::PI;
+        let ms = 140.0e3;
+        let exchange = 3.7e-12;
+        let mut encoded = fdm_bloch_slab_path_problem(dz, 1.0e7);
+        encoded["geometry"]["entries"][0]["size"][2] = serde_json::json!(f64::from(cells) * dz);
+        encoded["materials"][0]["saturation_magnetisation"] = serde_json::json!(ms);
+        encoded["materials"][0]["exchange_stiffness"] = serde_json::json!(exchange);
+        encoded["energy_terms"][2]["B"][2] = serde_json::json!(0.5);
+        encoded["study"]["count"] = serde_json::json!(2);
+        encoded["study"]["k_sampling"] =
+            serde_json::json!({"kind": "single", "k_vector": [0.0, 0.0, 0.0]});
+        let problem: ProblemIR = serde_json::from_value(encoded).unwrap();
+        let mut plan = fullmag_plan::plan(&problem).expect("plan a 100-cell film");
+        let BackendPlanIR::FdmEigen(eigen) = &mut plan.backend_plan else {
+            panic!("expected magnetic FDM eigen plan");
+        };
+        assert_eq!(eigen.fdm_base.grid.cells, [1, 1, cells as u32]);
+        // Place the film at a world offset that broke geometric neighbor detection.
+        eigen.fdm_base.origin_m[2] = -50.0e-9;
+        let output_dir =
+            std::env::temp_dir().join(format!("fullmag-fdm-bloch-pssw-{}", uuid::Uuid::new_v4()));
+        let run = run_planned_problem(&problem, &plan, 0.0, &output_dir);
+        let spectrum = std::fs::read(output_dir.join("eigen/spectrum.v2.json"));
+        if output_dir.exists() {
+            std::fs::remove_dir_all(&output_dir).expect("remove this test's artifact directory");
+        }
+        assert_eq!(
+            run.expect("run FDM thickness modes").status,
+            RunStatus::Completed,
+        );
+        let spectrum: serde_json::Value =
+            serde_json::from_slice(&spectrum.expect("spectrum was published")).unwrap();
+        let gamma_sample = &spectrum["samples"][0];
+        assert_eq!(
+            gamma_sample["k_rad_per_m"],
+            serde_json::json!([0.0, 0.0, 0.0]),
+        );
+        let modes = gamma_sample["modes"].as_array().unwrap();
+        assert_eq!(modes.len(), 2);
+        for (index, mode) in modes.iter().enumerate() {
+            let angle = std::f64::consts::PI * index as f64 / (2.0 * f64::from(cells));
+            let eigenvalue = 4.0 * (angle.sin() / dz).powi(2);
+            let field = 0.5 / mu0 - ms + 2.0 * exchange / (mu0 * ms) * eigenvalue;
+            let expected = 221100.0 * field;
+            let actual = mode["omega_re_rad_s"].as_f64().unwrap();
+            assert!(
+                (actual / expected - 1.0).abs() < 1.0e-9,
+                "mode {index}: {actual} rad/s vs {expected}",
+            );
         }
     }
 

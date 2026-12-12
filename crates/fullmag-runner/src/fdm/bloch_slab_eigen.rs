@@ -13,6 +13,7 @@ use std::fmt;
 const HERMITIAN_TOLERANCE_FACTOR: f64 = 1024.0;
 const SCHUR_TOLERANCE_FACTOR: f64 = 8.0;
 const SCHUR_ITERATION_FACTOR: usize = 64;
+const RELATIVE_MODE_RESIDUAL_LIMIT: f64 = 1.0e-9;
 
 /// Maximum active z cells handled by the dense reference eigensolver.
 ///
@@ -116,6 +117,11 @@ pub(crate) enum BlochSlabEigenError {
         frequency_rad_per_s: f64,
         error_bound_rad_per_s: f64,
     },
+    InaccurateMode {
+        frequency_rad_per_s: f64,
+        relative_error_bound: f64,
+        relative_pencil_residual: f64,
+    },
     NonFiniteDerivedValue {
         parameter: &'static str,
     },
@@ -137,6 +143,10 @@ impl fmt::Display for BlochSlabEigenError {
             Self::NonRealSpectrum { operator, imaginary_part } => write!(formatter, "Hermitian operator {operator} produced an eigenvalue with imaginary part {imaginary_part}"),
             Self::UnresolvedPositiveSpectrum { positive_modes, expected } => write!(formatter, "stable conservative tangent spectrum has {positive_modes} resolved positive modes; expected {expected}"),
             Self::UnresolvedFrequencySign { frequency_rad_per_s, error_bound_rad_per_s } => write!(formatter, "positive-frequency sign is unresolved for {frequency_rad_per_s} ± {error_bound_rad_per_s} rad/s"),
+            Self::InaccurateMode { frequency_rad_per_s, relative_error_bound, relative_pencil_residual } => write!(
+                formatter,
+                "Bloch mode at {frequency_rad_per_s} rad/s exceeds relative residual tolerance {RELATIVE_MODE_RESIDUAL_LIMIT}: frequency bound {relative_error_bound}, pencil residual {relative_pencil_residual}"
+            ),
             Self::NonFiniteDerivedValue { parameter } => write!(formatter, "derived Bloch slab eigensolver value {parameter} is not finite"),
         }
     }
@@ -179,14 +189,14 @@ pub(crate) fn solve_fdm_bloch_slab(
         })
         .collect::<Vec<_>>();
 
-    let exchange_gamma = BlochExchangeOperator::try_new(
+    let exchange_gamma = BlochExchangeOperator::try_new_contiguous(
         &exchange_layers,
         0.0,
         0.0,
         request.cell_size_xy_m[0],
         request.cell_size_xy_m[1],
     )?;
-    let exchange_k = BlochExchangeOperator::try_new(
+    let exchange_k = BlochExchangeOperator::try_new_contiguous(
         &exchange_layers,
         request.wavevector_rad_per_m[0],
         request.wavevector_rad_per_m[1],
@@ -477,6 +487,16 @@ pub(crate) fn solve_fdm_bloch_slab(
         if !pencil_residual_l2.is_finite() {
             return Err(BlochSlabEigenError::NonFiniteDerivedValue {
                 parameter: "original tangent pencil residual",
+            });
+        }
+
+        let relative_error_bound = frequency_error_bound / frequency;
+        let relative_pencil_residual = pencil_residual_l2 / frequency;
+        if relative_error_bound.max(relative_pencil_residual) > RELATIVE_MODE_RESIDUAL_LIMIT {
+            return Err(BlochSlabEigenError::InaccurateMode {
+                frequency_rad_per_s: frequency,
+                relative_error_bound,
+                relative_pencil_residual,
             });
         }
 

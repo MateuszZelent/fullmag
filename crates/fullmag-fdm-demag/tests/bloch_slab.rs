@@ -244,6 +244,63 @@ fn open_z_missing_faces_and_inactive_gaps_do_not_couple() {
         .apply_exchange_field(&[[c(1.0, 0.0); 3], [c(9.0, 0.0); 3], [c(-1.0, 0.0); 3]])
         .unwrap();
     assert!(field.iter().flatten().all(|value| *value == c(0.0, 0.0)));
+
+    let gap_layers = [
+        exchange_layer(1.0e-5, 2.0e-9, 8.0e5, 1.0e-11, true),
+        exchange_layer(1.0e-5 + 2.0e-9 + 1.0e-12, 2.0e-9, 8.0e5, 1.0e-11, true),
+    ];
+    let gap_operator =
+        BlochExchangeOperator::try_new(&gap_layers, 0.0, 0.0, 3.0e-9, 3.0e-9).unwrap();
+    let gap_field = gap_operator
+        .apply_exchange_field(&[[c(1.0, 0.0); 3], [c(-1.0, 0.0); 3]])
+        .unwrap();
+    assert!(gap_field
+        .iter()
+        .flatten()
+        .all(|value| *value == c(0.0, 0.0)));
+    assert!(matches!(
+        BlochExchangeOperator::try_new_contiguous(&gap_layers, 0.0, 0.0, 3.0e-9, 3.0e-9),
+        Err(BlochOperatorError::NonContiguousLayers {
+            first: 0,
+            second: 1
+        })
+    ));
+}
+
+#[test]
+fn exchange_resolves_dense_regular_stack_at_any_tested_origin() {
+    let dz = 1.0e-9;
+    let ms = 1.4e5;
+    let a = 3.7e-12;
+    let mu0 = 4.0e-7 * PI;
+    for (count, origin) in [(100, -50.0e-9), (128, 1.0e-5)] {
+        let layers = (0..count)
+            .map(|i| exchange_layer(origin + (f64::from(i) + 0.5) * dz, dz, ms, a, true))
+            .collect::<Vec<_>>();
+        let operators = [
+            BlochExchangeOperator::try_new(&layers, 0.0, 0.0, dz, dz).unwrap(),
+            BlochExchangeOperator::try_new_contiguous(&layers, 0.0, 0.0, dz, dz).unwrap(),
+        ];
+        for mode in [1, 2, 3] {
+            let angle = PI * f64::from(mode) / f64::from(count);
+            let mode_profile = (0..count)
+                .map(|i| [c(((f64::from(i) + 0.5) * angle).cos(), 0.0); 3])
+                .collect::<Vec<_>>();
+            let eigenvalue = -2.0 * a / (mu0 * ms) * 4.0 * (0.5 * angle).sin().powi(2) / dz.powi(2);
+            for operator in &operators {
+                let field = operator.apply_exchange_field(&mode_profile).unwrap();
+                for (value, state) in field.iter().zip(&mode_profile) {
+                    close(value[0].re / eigenvalue, state[0].re, 0.0, 2.0e-10);
+                }
+            }
+        }
+        let geometry = layers
+            .iter()
+            .map(|layer| layer.geometry)
+            .collect::<Vec<_>>();
+        let demag = BlochSlabOperator::try_new(&geometry, 0.0, 0.0).unwrap();
+        assert_eq!(demag.tensor(1, 0).unwrap().components[2][2], c(0.0, 0.0));
+    }
 }
 
 #[test]
@@ -257,6 +314,19 @@ fn exchange_face_operator_is_volume_weighted_hermitian() {
     let right = [[c(0.7, -0.3); 3], [c(0.1, 0.5); 3]];
     let applied_right = operator.apply_exchange_field(&right).unwrap();
     let applied_left = operator.apply_exchange_field(&left).unwrap();
+    let mu0 = 4.0e-7 * PI;
+    let half_cell_resistance = 1.0e-9 / 2.0e-11 + 2.0e-9 / 7.0e-12;
+    let flux = (right[1][0] - right[0][0]) * (2.0 / (mu0 * half_cell_resistance));
+    close_complex(
+        applied_right[0][0] / flux,
+        c(1.0 / (5.0e5 * 2.0e-9), 0.0),
+        2.0e-10,
+    );
+    close_complex(
+        applied_right[1][0] / flux,
+        c(-1.0 / (9.0e5 * 4.0e-9), 0.0),
+        2.0e-10,
+    );
     let lhs: Complex<f64> = (0..layers.len())
         .flat_map(|i| (0..3).map(move |component| (i, component)))
         .map(|(i, component)| {

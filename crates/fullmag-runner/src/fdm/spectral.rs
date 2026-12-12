@@ -25,6 +25,7 @@ use fullmag_ir::{
     MechanicalBoundaryConditionIR, MechanicalDampingIR, PhaseConventionIR, SpinWaveBoundaryKindIR,
 };
 
+use crate::solver_runtime::engine::{fdm_engine_id, FdmEngine};
 use crate::types::{
     AuxiliaryArtifact, ExecutedRun, ExecutionProvenance, RunError, RunResult, RunStatus, StepStats,
 };
@@ -628,18 +629,29 @@ fn validate_fdm_bloch_slab_eigen(plan: &FdmEigenPlanIR) -> Result<(), RunError> 
     Ok(())
 }
 
+pub(crate) fn validate_fdm_eigen_engine(
+    plan: &FdmEigenPlanIR,
+    engine: FdmEngine,
+) -> Result<(), RunError> {
+    if plan.elastodynamics.is_none() && engine != FdmEngine::CpuReference {
+        return Err(RunError {
+            message: format!(
+                "FDM Bloch slab eigenmodes require fdm_cpu_reference, resolved {}; fallback=none",
+                fdm_engine_id(engine),
+            ),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_fdm_eigen(
     plan: &FdmEigenPlanIR,
-    use_gpu: bool,
+    engine: FdmEngine,
     outputs: &[fullmag_ir::OutputIR],
 ) -> Result<ExecutedRun, RunError> {
+    validate_fdm_eigen_engine(plan, engine)?;
     if plan.elastodynamics.is_some() {
-        return execute_fdm_coupled_eigen(plan, use_gpu, outputs);
-    }
-    if use_gpu {
-        return Err(RunError {
-            message: "FDM Bloch slab eigenmodes require CPU; fallback=none".into(),
-        });
+        return execute_fdm_coupled_eigen(plan, engine == FdmEngine::CudaFdm, outputs);
     }
     execute_fdm_bloch_slab_eigen(plan, outputs)
 }
@@ -675,7 +687,8 @@ fn execute_fdm_bloch_slab_eigen(
         .iter()
         .enumerate()
         .map(|(index, &m0)| BlochSlabEigenLayer {
-            center_z_m: base.origin_m[2] + (index as f64 + 0.5) * dz,
+            // A regular slab's operator depends on layer separation, not the world origin.
+            center_z_m: (index as f64 + 0.5) * dz,
             thickness_z_m: dz,
             saturation_magnetization_a_per_m: material
                 .ms_field
