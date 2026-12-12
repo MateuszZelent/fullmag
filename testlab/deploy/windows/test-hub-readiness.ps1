@@ -7,7 +7,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot 'update-hub.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count -ne 0) { throw ($errors -join "`n") }
 
-foreach ($name in @('Get-HubHttpsHealthUri', 'Wait-HubHealth', 'Restart-HubCaddy', 'Confirm-HubReadiness')) {
+foreach ($name in @('Test-HubCommandPath', 'Assert-HubTask', 'Get-HubHttpsHealthUri', 'Wait-HubHealth', 'Restart-HubCaddy', 'Confirm-HubReadiness')) {
     $def = $ast.Find({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -25,19 +25,23 @@ $script:Sha = "a" * 40
 $script:StartedAt = "2026-12-12T07:25:00.123Z"
 $script:ProxyBodyOverride = $null
 function Write-UpdaterLog([string]$Message) {}
-function Start-Sleep { param([int]$Seconds) }
-function Get-ScheduledTask { param([string]$TaskName) @{ State = 'Ready' } }
+function Get-ScheduledTask {
+    param([string]$TaskName, [string]$TaskPath)
+    if ($TaskName -ne 'FullMagValid-Caddy' -or $TaskPath -ne '\') { throw "Unexpected task: $TaskName" }
+    $wrapper = Join-Path $tmpRoot "bin\run-caddy.ps1"
+    @{ State = 'Ready'; Actions = @(@{Arguments = '-File "' + $wrapper + '"'}) }
+}
 function Get-CimInstance { param([string]$ClassName) }
 function Start-ScheduledTask {
-    param([string]$TaskName)
-    if ($TaskName -ne 'FullMagValid-Caddy') { throw "Unexpected task: $TaskName" }
+    param([string]$TaskName, [string]$TaskPath)
+    if ($TaskPath -ne '\' -or $TaskName -ne 'FullMagValid-Caddy') { throw "Unexpected task: $TaskName" }
     $script:RestartCalls++
     if ($script:RestartFails) { throw 'injected Caddy start failure' }
     $script:ProxyHealthy = $true
 }
-function Invoke-WebRequest {
-    param([uri]$Uri, [switch]$UseBasicParsing, [int]$TimeoutSec, [int]$MaximumRedirection)
-    if ($MaximumRedirection -ne 0) { throw 'Unexpected redirect policy' }
+function Invoke-HubHealthRequest {
+    param([uri]$Uri, [int]$TimeoutMs)
+    if ($TimeoutMs -lt 1 -or $TimeoutMs -gt 2500) { throw 'Unexpected probe timeout' }
     $script:Requests += $Uri.AbsoluteUri
     if ($Uri.Scheme -eq 'https' -and -not $script:ProxyHealthy) { throw 'injected HTTPS connection failure' }
     if ($Uri.Scheme -eq 'http' -and -not $script:LocalHealthy) { throw 'injected loopback failure' }
@@ -46,7 +50,7 @@ function Invoke-WebRequest {
     } else {
         @{ service = 'fullmagvalid-portal'; status = 'ok'; hub_commit_sha = $script:Sha; started_at = $script:StartedAt } | ConvertTo-Json -Compress
     }
-    return @{ StatusCode = 200; Content = $body }
+    return $body
 }
 
 $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
@@ -118,10 +122,11 @@ https://hub.example.org:8443 {
 }
 # Check the actual success branches are wired to the tested readiness gate.
 $main = $ast.EndBlock.Extent.Text
-if ($main -notmatch '(?s)if \(-not \$Force -and \$installedSha -and \(\$installedSha -eq \$targetSha\)\) \{\s+Repair-CaddyWorkingDirectory[^\r\n]+\s+if \(-not \(Confirm-HubReadiness[^\r\n]+\)\) \{[^}]+\}\s+[^\r\n]+\s+[^\r\n]+\s+Save-UpdateStatus -State "up_to_date"') {
+if ($main -notmatch '(?s)if \(-not \$Force -and \$installedSha -and \(\$installedSha -eq \$targetSha\)\) \{\s+Repair-CaddyWorkingDirectory[^\r\n]+\s+if \(-not \(Confirm-HubReadiness[^\r\n]+\)\) \{\s+throw [^}]+\}\s+Sync-InstalledUpdaterScript[^}]+Save-UpdateStatus -State "up_to_date"') {
     throw 'The same-SHA path must reconcile Caddy and check both endpoints before success'
 }
-if ($main -notmatch '(?s)\$healthy = Confirm-HubReadiness[^\r\n]+\s+if \(\$healthy\) \{[^}]+Save-UpdateStatus -State "succeeded"') {
+if ($main -notmatch '(?s)Switch-HubBuild -RootPath [^}]+Save-UpdateStatus -State "succeeded"' -or
+    $main -notmatch '(?s)function Start-HubServer[^{]+\{[^}]+return Confirm-HubReadiness') {
     throw 'The swap path must pass the same readiness gate before success'
 }
 Write-Host 'PASS: Hub dual readiness, failed Caddy start, same-SHA retry and configured HTTPS URL.'

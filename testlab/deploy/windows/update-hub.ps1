@@ -10,10 +10,9 @@
   - Downloads the exact 40-char commit zipball from GitHub API and extracts ONLY '<root>/testlab/'
     with strict path-traversal validation.
   - Builds in an isolated staging directory (F:\FullMagValid\app-next) while the live Hub keeps serving.
-  - Takes an online SQLite backup (VACUUM INTO) before swapping directories.
+  - Takes and validates an online SQLite backup before swapping directories.
   - Performs an atomic directory swap (app -> app-prev, app-next -> app), restarts FullMagValid-Server,
-    verifies both the loopback API and configured Caddy HTTPS health endpoint,
-    and automatically rolls back to app-prev when the new build fails readiness.
+    checks the same release and process on loopback and HTTPS, and rolls back on failure.
 #>
 [CmdletBinding()]
 param(
@@ -23,6 +22,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+$updateClock = [Diagnostics.Stopwatch]::StartNew()
 # Disable Windows PowerShell 5.1 console progress bar updates (which slow Invoke-WebRequest by 10-50x).
 $ProgressPreference = "SilentlyContinue"
 
@@ -36,7 +36,6 @@ $DataRoot = $DataRoot.TrimEnd("\")
 $envPath = Join-Path $DataRoot "fullmagvalid.env"
 $appDir = Join-Path $DataRoot "app"
 $appNextDir = Join-Path $DataRoot "app-next"
-$appPrevDir = Join-Path $DataRoot "app-prev"
 $stagingDir = Join-Path $DataRoot "staging"
 $dataDir = Join-Path $DataRoot "data"
 $backupsDir = Join-Path $dataDir "backups"
@@ -45,12 +44,6 @@ $logPath = Join-Path $logsDir "updater.log"
 $statusPath = Join-Path $dataDir "update-status.json"
 $lockPath = Join-Path $dataDir "update.lock"
 $buildStampPath = Join-Path $appDir ".hub-build.json"
-
-foreach ($d in @($stagingDir, $dataDir, $backupsDir, $logsDir)) {
-    if (-not (Test-Path -LiteralPath $d)) {
-        New-Item -ItemType Directory -Path $d -Force | Out-Null
-    }
-}
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
@@ -93,7 +86,7 @@ function Parse-EnvFile([string]$Path) {
     return $map
 }
 
-function Invoke-NativeChecked([scriptblock]$Command, [string]$FailureMessage, [int]$MaxOkExitCode = 0) {
+function Invoke-NativeChecked([scriptblock]$Command, [string]$FailureMessage) {
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
@@ -102,7 +95,7 @@ function Invoke-NativeChecked([scriptblock]$Command, [string]$FailureMessage, [i
     } finally {
         $ErrorActionPreference = $prevPref
     }
-    if ($code -gt $MaxOkExitCode) {
+    if ($code -ne 0) {
         $details = ($output | Out-String).Trim()
         if ($details.Length -gt 2000) {
             $details = $details.Substring($details.Length - 2000)
@@ -207,11 +200,23 @@ function Resolve-ToolPath([string]$Name, [string[]]$Fallbacks) {
     throw "Required tool '$Name' not found."
 }
 
-function Stop-HubServerProcess([string]$RootPath) {
-    $existing = Get-ScheduledTask -TaskName "FullMagValid-Server" -ErrorAction SilentlyContinue
-    if ($existing) {
-        Stop-ScheduledTask -TaskName "FullMagValid-Server" -ErrorAction SilentlyContinue
+function Test-HubCommandPath([string]$CommandLine, [string]$Path) {
+    return $CommandLine -match ('(?:^|[\s"])' + [regex]::Escape($Path) + '(?=$|[\s"])')
+}
+
+function Assert-HubTask([string]$TaskName, [string]$Wrapper) {
+    $task = Get-ScheduledTask -TaskName $TaskName -TaskPath "\"
+    if (-not $task -or @($task.Actions).Count -ne 1 -or
+        -not (Test-HubCommandPath $task.Actions[0].Arguments $Wrapper)) {
+        throw "Task $TaskName does not belong to this Hub installation ($Wrapper)."
     }
+}
+
+function Stop-HubServerProcess([string]$RootPath) {
+    $wrapper = Join-Path $RootPath "bin\run-server.ps1"
+    $entry = Join-Path $RootPath "app\portal\api\dist\main.js"
+    Assert-HubTask -TaskName "FullMagValid-Server" -Wrapper $wrapper
+    Stop-ScheduledTask -TaskName "FullMagValid-Server" -TaskPath "\" -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 2
     for ($round = 0; $round -lt 5; $round++) {
         $killedIds = @()
@@ -220,8 +225,8 @@ function Stop-HubServerProcess([string]$RootPath) {
                 $_.ProcessId -ne $PID -and
                 $_.CommandLine -and
                 $_.CommandLine.IndexOf("update-hub.ps1", [System.StringComparison]::OrdinalIgnoreCase) -lt 0 -and (
-                    ($_.Name -eq "node.exe" -and $_.CommandLine.IndexOf($RootPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-                    ($_.Name -eq "powershell.exe" -and $_.CommandLine.IndexOf("run-server.ps1", [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+                    ($_.Name -eq "node.exe" -and (Test-HubCommandPath $_.CommandLine $entry)) -or
+                    ($_.Name -eq "powershell.exe" -and (Test-HubCommandPath $_.CommandLine $wrapper))
                 )
             })
             if ($lingering.Count -eq 0) {
@@ -245,17 +250,18 @@ function Stop-HubServerProcess([string]$RootPath) {
 
 function Restart-HubCaddy([string]$RootPath) {
     $taskName = "FullMagValid-Caddy"
-    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction Stop
+    $wrapper = Join-Path $RootPath "bin\run-caddy.ps1"
+    Assert-HubTask -TaskName $taskName -Wrapper $wrapper
+    $task = Get-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction Stop
     if (-not $task) { throw "Missing scheduled task: $taskName" }
     if ($task.State -eq "Running") {
-        Stop-ScheduledTask -TaskName $taskName -ErrorAction Stop
+        Stop-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction Stop
     }
-    $wrapper = Join-Path $RootPath "bin\run-caddy.ps1"
     $executable = Join-Path $RootPath "bin\caddy.exe"
     $lingering = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
         $_.ProcessId -ne $PID -and $_.CommandLine -and (
             ($_.Name -eq "caddy.exe" -and $_.ExecutablePath -eq $executable) -or
-            ($_.Name -eq "powershell.exe" -and $_.CommandLine.IndexOf($wrapper, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+            ($_.Name -eq "powershell.exe" -and (Test-HubCommandPath $_.CommandLine $wrapper))
         )
     })
     foreach ($process in $lingering) {
@@ -265,7 +271,7 @@ function Restart-HubCaddy([string]$RootPath) {
             if (-not $running.WaitForExit(10000)) { throw "Caddy did not stop (PID $($process.ProcessId))." }
         }
     }
-    Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
+    Start-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction Stop
 }
 
 function Repair-CaddyWorkingDirectory([string]$RootPath, [string]$AppDirPath) {
@@ -282,6 +288,7 @@ function Repair-CaddyWorkingDirectory([string]$RootPath, [string]$AppDirPath) {
     $parseToks = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($updated, [ref]$parseToks, [ref]$parseErrs)
     if ($parseErrs -and $parseErrs.Count -gt 0) { throw "Invalid repaired run-caddy.ps1." }
+    Assert-HubTask -TaskName "FullMagValid-Caddy" -Wrapper $runCaddyPath
     $tmpFile = "$runCaddyPath.tmp-$PID"
     try {
         Write-Utf8WithBom -Path $tmpFile -Content $updated
@@ -327,26 +334,48 @@ function Get-HubHttpsHealthUri([string]$RootPath) {
     return [uri]($sites[0].Groups[1].Value + "/api/health")
 }
 
+function Invoke-HubHealthRequest([uri]$Uri, [int]$TimeoutMs) {
+    $request = [Net.HttpWebRequest]::Create($Uri)
+    $request.Proxy = $null
+    $request.KeepAlive = $false
+    $request.AllowAutoRedirect = $false
+    $request.Timeout = $TimeoutMs
+    $request.ReadWriteTimeout = $TimeoutMs
+    try {
+        $response = $request.GetResponse()
+        try {
+            if ([int]$response.StatusCode -ne 200) { return $null }
+            $reader = [IO.StreamReader]::new($response.GetResponseStream())
+            try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+        } finally { $response.Dispose() }
+    } catch [Net.WebException] {
+        if ($_.Exception.Response) { $_.Exception.Response.Dispose() }
+        throw
+    }
+}
+
 function Wait-HubHealth([uri]$Uri, [int]$MaxSeconds, [string]$ExpectedSha, $NotBefore, $MatchStartedAt) {
-    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $deadlineMs = $MaxSeconds * 1000
     do {
         try {
-            $resp = Invoke-WebRequest -Uri $Uri -UseBasicParsing -TimeoutSec 3 -MaximumRedirection 0
-            if ($resp.StatusCode -eq 200) {
-                $body = ConvertFrom-Json -InputObject $resp.Content -ErrorAction Stop
-                if ($body.service -eq "fullmagvalid-portal" -and $body.status -eq "ok" -and
-                    (-not $ExpectedSha -or $body.hub_commit_sha -eq $ExpectedSha)) {
-                    $startedAt = [DateTimeOffset]$body.started_at
-                    if ($startedAt -gt [DateTimeOffset]::MinValue -and
-                        ($null -eq $NotBefore -or $startedAt -ge $NotBefore) -and
-                        ($null -eq $MatchStartedAt -or $startedAt -eq $MatchStartedAt)) {
-                        return $startedAt
-                    }
+            $timeout = [Math]::Max(1, [Math]::Min(2500, [int]($deadlineMs - $clock.ElapsedMilliseconds)))
+            $body = Invoke-HubHealthRequest -Uri $Uri -TimeoutMs $timeout | ConvertFrom-Json -ErrorAction Stop
+            # The stamp is read from disk on every request. An old process can see
+            # a new stamp, so verify its actual startup time on both endpoints.
+            if ($body.service -ceq "fullmagvalid-portal" -and $body.status -ceq "ok" -and
+                (-not $ExpectedSha -or $body.hub_commit_sha -eq $ExpectedSha)) {
+                $startedAt = [DateTimeOffset]$body.started_at
+                if ($startedAt -gt [DateTimeOffset]::MinValue -and
+                    ($null -eq $NotBefore -or $startedAt -ge $NotBefore) -and
+                    ($null -eq $MatchStartedAt -or $startedAt -eq $MatchStartedAt)) {
+                    return $startedAt
                 }
             }
         } catch { }
-        Start-Sleep -Seconds 1
-    } while ($timer.Elapsed.TotalSeconds -lt $MaxSeconds)
+        $remaining = [int]($deadlineMs - $clock.ElapsedMilliseconds)
+        if ($remaining -gt 0) { Start-Sleep -Milliseconds ([Math]::Min(400, $remaining)) }
+    } while ($clock.ElapsedMilliseconds -lt $deadlineMs)
     return $null
 }
 
@@ -376,28 +405,319 @@ function Confirm-HubReadiness([string]$RootPath, [int]$InternalPort, [uri]$Https
     return $true
 }
 
+function Start-HubServer([int]$Port, [string]$ExpectedSha, [int]$MaxSeconds = 30) {
+    Assert-HubTask -TaskName "FullMagValid-Server" -Wrapper (Join-Path $DataRoot "bin\run-server.ps1")
+    $startedMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    Start-ScheduledTask -TaskName "FullMagValid-Server" -TaskPath "\" | Out-Null
+    return Confirm-HubReadiness -RootPath $DataRoot -InternalPort $Port -HttpsUri $script:HttpsUri -MaxSeconds $MaxSeconds -ExpectedSha $ExpectedSha -NotBefore ([DateTimeOffset]::FromUnixTimeMilliseconds($startedMs))
+}
+
+function Remove-HubTree([string]$Path, [switch]$BestEffort) {
+    # PowerShell 5.1 can recurse through old npm junctions pointing to the live app.
+    try {
+        Invoke-NativeChecked {
+            & $nodeExe -e "require('node:fs').rmSync(process.argv[1], {recursive:true,force:true,maxRetries:5})" $Path
+        } "Failed to clean $Path" | Out-Null
+    } catch {
+        if (-not $BestEffort) { throw }
+        # The next attempt requires a clean app-next before extraction.
+        Write-UpdaterLog "WARN: Staging cleanup deferred: $($_.Exception.Message.Split([char]10)[0])"
+    }
+}
+
+function Restore-PreviousHub([string]$RootPath, [int]$Port, [string]$FailedSha) {
+    $live = Join-Path $RootPath "app"
+    $previous = Join-Path $RootPath "app-prev"
+    if (-not (Test-Path -LiteralPath (Join-Path $previous "portal\api\dist\main.js"))) {
+        throw "No previous Hub release available under $RootPath."
+    }
+    $stamp = Read-JsonSafe (Join-Path $previous ".hub-build.json")
+    $expected = if ($stamp) { $stamp.commit_sha } else { $null }
+    if ($FailedSha) {
+        Stop-HubServerProcess -RootPath $RootPath
+        $failed = Join-Path $RootPath ("staging\app-failed-" + $FailedSha.Substring(0, 10))
+        if (Test-Path -LiteralPath $failed) { $failed += "-" + [guid]::NewGuid() }
+        Invoke-DirectorySwapOpWithRetry -Label "move failed app -> staging" -RootPath $RootPath -Operation {
+            Move-Item -LiteralPath $live -Destination $failed
+        }
+    }
+    Invoke-DirectorySwapOpWithRetry -Label "restore app-prev -> app" -RootPath $RootPath -Operation {
+        Move-Item -LiteralPath $previous -Destination $live
+    }
+    if (-not (Start-HubServer -Port $Port -ExpectedSha $expected)) {
+        throw "The restored app-prev failed its healthcheck. Inspect server.err.log."
+    }
+    $script:RollbackVerified = [bool]$FailedSha
+}
+
+function Restore-InterruptedHub([string]$RootPath, [int]$Port, [string]$InterruptedTarget) {
+    $live = Join-Path $RootPath "app"
+    if (-not (Test-Path -LiteralPath $live)) {
+        Write-UpdaterLog "Recovering app-prev after an interrupted directory swap."
+        Restore-PreviousHub -RootPath $RootPath -Port $Port
+        return
+    }
+    if ($InterruptedTarget -notmatch '^[a-f0-9]{40}$') { return }
+    $stamp = Read-JsonSafe (Join-Path $live ".hub-build.json")
+    $expected = if ($stamp) { $stamp.commit_sha } else { $null }
+    if (Confirm-HubReadiness -RootPath $RootPath -InternalPort $Port -HttpsUri $script:HttpsUri -ExpectedSha $expected -MaxSeconds 5) { return }
+    if ($expected -eq $InterruptedTarget -and (Test-Path -LiteralPath (Join-Path $RootPath "app-prev"))) {
+        $script:TargetSha = $InterruptedTarget
+        Restore-PreviousHub -RootPath $RootPath -Port $Port -FailedSha $InterruptedTarget
+        throw "Recovered the previous Hub after an interrupted swap."
+    }
+    # The task stopped before the first move, or after the previous tree was restored.
+    Stop-HubServerProcess -RootPath $RootPath
+    if (-not (Start-HubServer -Port $Port -ExpectedSha $expected)) {
+        throw "Cannot restart the installed Hub after an interrupted swap."
+    }
+}
+
+function Set-HubUpdateTarget($Status, [string]$RemoteSha) {
+    $observed = $RemoteSha.Trim().ToLowerInvariant()
+    if ($observed -notmatch '^[0-9a-f]{40}$') {
+        throw "GitHub API returned an invalid commit SHA."
+    }
+    # Never deploy a different commit than the one the controller compared.
+    # A manual trigger still uses the HEAD obtained directly from GitHub.
+    if ($Status -and $Status.state -eq "queued" -and $Status.triggered_by -eq "auto-updater" -and
+        $Status.target_sha -ne $observed) {
+        throw "Remote HEAD changed after queuing the Hub update. Waiting for the next sync."
+    }
+    # Only an accepted target may be recorded as attempted by the error handler.
+    $script:TargetSha = $observed
+}
+
+function Confirm-StagedHub([string]$Path) {
+    $nextEntry = Join-Path $Path "portal\api\dist\main.js"
+    $nextWebIndex = Join-Path $Path "portal\web\dist\index.html"
+    if (-not (Test-Path -LiteralPath $nextEntry) -or -not (Test-Path -LiteralPath $nextWebIndex)) {
+        throw "Staged build missing expected outputs ($nextEntry / $nextWebIndex)."
+    }
+
+    $scope = Join-Path $Path "node_modules\@testlab"
+    if (-not (Test-Path -LiteralPath (Join-Path $scope "orchestration\dist\index.js")) -or
+        @(Get-ChildItem -LiteralPath $scope -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) {
+        throw "Staged Hub contains missing or non-portable npm workspace packages."
+    }
+    # Normalize ACLs in staging while the current Hub is still serving.
+    Invoke-NativeChecked {
+        & icacls $Path /reset /T /C /Q /L
+    } "Failed to normalize ACLs on $Path" | Out-Null
+}
+
+function New-HubBackup([string]$Source, [string]$Destination, [string]$Staging) {
+    $backupScriptPath = Join-Path $Staging "sqlite-backup-$PID.cjs"
+    $backupScriptBody = @'
+'use strict';
+const { existsSync, linkSync, mkdtempSync, rmSync } = require('node:fs');
+const { join } = require('node:path');
+const { DatabaseSync, backup } = require('node:sqlite');
+
+async function createBackup(src, dst) {
+  if (!src || !dst || existsSync(dst)) throw new Error('Expected a source and an unused backup path');
+  const temp = mkdtempSync(dst + '.partial-');
+  const file = join(temp, 'snapshot.db');
+  try {
+    const db = new DatabaseSync(src, { readOnly: true, timeout: 10000 });
+    try {
+      // Pin the WAL read snapshot. Copy pages in one step so writes from the
+      // running Hub cannot repeatedly restart an incremental backup.
+      db.exec('BEGIN');
+      const { page_count: pages } = db.prepare('PRAGMA page_count').get();
+      if (!pages) throw new Error('Empty Hub database');
+      const copied = await backup(db, file, { rate: Math.min(pages, 0x7fffffff) });
+      if (copied !== pages) throw new Error('Incomplete Hub backup');
+    } finally {
+      db.close();
+    }
+
+    const snapshot = new DatabaseSync(file);
+    try {
+      const mode = snapshot.prepare('PRAGMA journal_mode=DELETE').get();
+      if (mode.journal_mode !== 'delete' || snapshot.prepare('PRAGMA quick_check(1)').get().quick_check !== 'ok') {
+        throw new Error('SQLite snapshot validation failed');
+      }
+    } finally {
+      snapshot.close();
+    }
+    // Publish only the validated file on the same NTFS volume, without overwriting
+    // an existing backup. An interrupted write never appears as a final .sqlite.
+    linkSync(file, dst);
+  } finally {
+    rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+createBackup(...process.argv.slice(2)).catch((error) => {
+  console.error(error.message);
+  process.exitCode = 1;
+});
+'@
+    try {
+        Write-Utf8NoBom -Path $backupScriptPath -Content $backupScriptBody
+        Write-UpdaterLog "Creating online SQLite backup: $Destination"
+        Invoke-NativeChecked {
+            & $nodeExe --no-warnings $backupScriptPath $Source $Destination
+        } "Online SQLite backup failed" | Out-Null
+        if (-not (Test-Path -LiteralPath $Destination -PathType Leaf) -or
+            (Get-Item -LiteralPath $Destination).Length -eq 0) {
+            throw "Online SQLite backup did not publish a non-empty snapshot."
+        }
+    } finally {
+        Remove-Item -Force -LiteralPath $backupScriptPath -ErrorAction SilentlyContinue
+    }
+}
+
+function Confirm-SwapDeadline([TimeSpan]$Elapsed) {
+    $task = Get-ScheduledTask -TaskName "FullMagValid-Updater" -TaskPath "\" -ErrorAction SilentlyContinue
+    if (-not $task -or -not $task.Settings.ExecutionTimeLimit) { return }
+    $limit = [Xml.XmlConvert]::ToTimeSpan($task.Settings.ExecutionTimeLimit)
+    # Reserve loopback + HTTPS for startup and rollback, Caddy recovery and four retried moves.
+    if ($limit -gt [TimeSpan]::Zero -and ($limit - $Elapsed).TotalSeconds -lt 300) {
+        throw "Task Scheduler leaves insufficient time to switch and roll back safely. The current Hub is still running."
+    }
+}
+
+function Test-HubAutoSwap([string]$AutoUpdateDb, [string]$SettingsPath) {
+    $settings = Read-JsonSafe $SettingsPath
+    if (-not $settings -or -not $settings.PSObject.Properties["auto_update_enabled"] -or
+        $settings.auto_update_enabled -isnot [bool] -or -not $settings.auto_update_enabled) {
+        return $false
+    }
+    if ($settings.PSObject.Properties["auto_update_only_when_idle"] -and
+        $settings.auto_update_only_when_idle -is [bool] -and -not $settings.auto_update_only_when_idle) {
+        return $true
+    }
+    # Keep this read-only query in sync with the controller's active attempt states.
+    $checkQueue = @'
+const db = new (require('node:sqlite').DatabaseSync)(process.argv[1], { readOnly: true, timeout: 3000 });
+try {
+  const active = db.prepare('SELECT 1 FROM run_attempts WHERE status IN (?, ?, ?, ?) LIMIT 1')
+    .get('queued', 'claimed', 'running', 'reconciling');
+  process.stdout.write(active ? 'busy' : 'idle');
+} finally {
+  db.close();
+}
+'@
+    $result = Invoke-NativeChecked {
+        & $nodeExe --no-warnings -e $checkQueue $AutoUpdateDb
+    } "Cannot confirm Hub queue state"
+    return ($result -ceq "idle")
+}
+
+function Switch-HubBuild(
+    [string]$RootPath, [int]$Port, [string]$TargetSha, [string]$InstalledSha,
+    [string]$AutoUpdateDb, [string]$SettingsPath
+) {
+    $live = Join-Path $RootPath "app"
+    $next = Join-Path $RootPath "app-next"
+    $previous = Join-Path $RootPath "app-prev"
+    $short = $TargetSha.Substring(0, 10)
+    $script:RollbackVerified = $false
+
+    if (-not (Test-Path -LiteralPath (Join-Path $live "portal\api\dist\main.js"))) {
+        throw "Missing installed Hub entrypoint. Preserving app-prev."
+    }
+    Confirm-SwapDeadline $updateClock.Elapsed
+    if ($AutoUpdateDb -and -not (Test-HubAutoSwap $AutoUpdateDb $SettingsPath)) { return $false }
+    Repair-CaddyWorkingDirectory -RootPath $RootPath -AppDirPath $live
+    if (Test-Path -LiteralPath $previous) {
+        if (-not (Confirm-HubReadiness -RootPath $RootPath -InternalPort $Port -HttpsUri $script:HttpsUri -ExpectedSha $InstalledSha -MaxSeconds 10)) {
+            throw "Cannot verify the current Hub. Preserving app-prev."
+        }
+        Remove-HubTree -Path $previous
+    }
+
+    # Retiring the previous tree may itself take minutes on a busy NTFS disk.
+    Confirm-SwapDeadline $updateClock.Elapsed
+    if ($AutoUpdateDb -and -not (Test-HubAutoSwap $AutoUpdateDb $SettingsPath)) { return $false }
+    Save-UpdateStatus -State "swapping"
+    $previousMoved = $false
+    $candidateMoved = $false
+    try {
+        Write-UpdaterLog "Stopping FullMagValid-Server and swapping app directories..."
+        Stop-HubServerProcess -RootPath $RootPath
+        Invoke-DirectorySwapOpWithRetry -Label "move app -> app-prev" -RootPath $RootPath -Operation {
+            Move-Item -LiteralPath $live -Destination $previous
+        }
+        $previousMoved = $true
+        Invoke-DirectorySwapOpWithRetry -Label "move app-next -> app" -RootPath $RootPath -Operation {
+            Move-Item -LiteralPath $next -Destination $live
+        }
+        $candidateMoved = $true
+        Save-UpdateStatus -State "verifying"
+        if (-not (Start-HubServer -Port $Port -ExpectedSha $TargetSha)) {
+            $serverLog = Join-Path $RootPath "logs\server.err.log"
+            $details = (Get-Content -LiteralPath $serverLog -Tail 25 -ErrorAction SilentlyContinue) -join [Environment]::NewLine
+            throw "Nowa wersja ($short) nie przeszla healthchecku API lub HTTPS.$([Environment]::NewLine)$details"
+        }
+    } catch {
+        $reason = $_.Exception.Message
+        # All failures, including a scheduler exception before the first probe,
+        # must restore the previous directory before attempting a restart.
+        try {
+            if ($previousMoved) {
+                $failedSha = if ($candidateMoved) { $TargetSha } else { $null }
+                Restore-PreviousHub -RootPath $RootPath -Port $Port -FailedSha $failedSha
+            } elseif (-not (Start-HubServer -Port $Port -ExpectedSha $InstalledSha)) {
+                throw "Installed version failed its healthcheck."
+            }
+        } catch {
+            throw "$reason$([Environment]::NewLine)Hub recovery failed: $($_.Exception.Message)"
+        }
+        throw "$reason$([Environment]::NewLine)Przywrocono i sprawdzono poprzednia wersje Hubu."
+    }
+    return $true
+}
+
+function Open-HubUpdateLock([string]$Path) {
+    # Respect the old updater's PID file during the first self-refresh.
+    $existing = Read-JsonSafe $Path
+    if ($existing -and $existing.PSObject.Properties["pid"] -and
+        (Get-Process -Id ([int]$existing.pid) -ErrorAction SilentlyContinue)) {
+        return $null
+    }
+
+    # The open handle, not the file's presence, arbitrates concurrent invocations.
+    # DeleteOnClose removes the lock even if Task Scheduler terminates this process.
+    try {
+        $handle = [IO.FileStream]::new($Path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite,
+            [IO.FileShare]::Read, 4096, [IO.FileOptions]::DeleteOnClose)
+    } catch [IO.IOException] {
+        if (($_.Exception.GetBaseException().HResult -band 0xffff) -in @(32, 33)) { return $null }
+        throw
+    }
+    try {
+        $record = @{ pid = $PID; started_at = [DateTime]::UtcNow.ToString("o") } | ConvertTo-Json -Compress
+        $bytes = [Text.Encoding]::UTF8.GetBytes($record)
+        $handle.SetLength(0)
+        $handle.Write($bytes, 0, $bytes.Length)
+        $handle.Flush()
+        return $handle
+    } catch {
+        $handle.Dispose()
+        throw
+    }
+}
+
+Assert-HubTask -TaskName "FullMagValid-Server" -Wrapper (Join-Path $DataRoot "bin\run-server.ps1")
+foreach ($d in @($stagingDir, $dataDir, $backupsDir, $logsDir)) {
+    if (-not (Test-Path -LiteralPath $d)) {
+        New-Item -ItemType Directory -Path $d -Force | Out-Null
+    }
+}
+
+$updateLock = Open-HubUpdateLock $lockPath
+if ($null -eq $updateLock) {
+    Write-UpdaterLog "Another updater is already active; exiting."
+    exit 0
+}
+
 # Rotate large updater log (>2 MiB) so logs stay bounded across years of operation.
 if ((Test-Path -LiteralPath $logPath) -and ((Get-Item -LiteralPath $logPath).Length -gt 2MB)) {
     Move-Item -Force -LiteralPath $logPath -Destination "$logPath.prev" -ErrorAction SilentlyContinue
 }
-
-# Acquire exclusive lockfile (stale-cleared if owning PID is no longer alive).
-if (Test-Path -LiteralPath $lockPath) {
-    $lockObj = Read-JsonSafe $lockPath
-    $lockAlive = $false
-    if ($lockObj -and $lockObj.pid) {
-        try {
-            $proc = Get-Process -Id ([int]$lockObj.pid) -ErrorAction SilentlyContinue
-            if ($proc) { $lockAlive = $true }
-        } catch { }
-    }
-    if ($lockAlive) {
-        Write-UpdaterLog "Another updater process (PID=$($lockObj.pid)) is already active; exiting."
-        exit 0
-    }
-    Remove-Item -Force -LiteralPath $lockPath -ErrorAction SilentlyContinue
-}
-Write-Utf8NoBom -Path $lockPath -Content (@{ pid = $PID; started_at = (Get-Date).ToUniversalTime().ToString("o") } | ConvertTo-Json -Compress)
 
 $existingStatus = Read-JsonSafe $statusPath
 $startedAtIso = if ($existingStatus -and $existingStatus.state -eq "queued" -and $existingStatus.started_at) {
@@ -409,11 +729,8 @@ $triggeredBy = if ($existingStatus -and $existingStatus.triggered_by) { [string]
 $script:TargetSha = $null
 $script:BackupPath = $null
 $script:ActiveZipPath = $null
-$script:ActiveBackupScript = $null
-$script:ServerStoppedForSwap = $false
-$script:SwappedPrevDir = $false
-$script:InternalPort = 4180
-$script:HttpsUri = $null
+$script:RollbackVerified = $false
+$script:StagingCreated = $false
 $script:FailedTargetSha = if ($existingStatus -and $existingStatus.failed_target_sha) { [string]$existingStatus.failed_target_sha } else { $null }
 
 # Clean any orphaned staging archives or temp backup helpers left by previously terminated runs.
@@ -467,8 +784,11 @@ try {
     } else {
         4180
     }
-    $script:InternalPort = $internalPort
     $script:HttpsUri = Get-HubHttpsHealthUri -RootPath $DataRoot
+    $interrupted = if ($existingStatus -and $existingStatus.state -in @("swapping", "verifying")) {
+        $existingStatus.target_sha
+    } else { $null }
+    Restore-InterruptedHub -RootPath $DataRoot -Port $internalPort -InterruptedTarget $interrupted
     $dbPath = if ($envMap.ContainsKey("FULLMAGVALID_DB_PATH") -and $envMap["FULLMAGVALID_DB_PATH"]) {
         $envMap["FULLMAGVALID_DB_PATH"].Trim()
     } else {
@@ -499,11 +819,7 @@ try {
     $commitUrl = "https://api.github.com/repos/$repo/commits/$([Uri]::EscapeDataString($branch))"
     Write-UpdaterLog "Checking remote HEAD: $repo @ $branch"
     $commitInfo = Invoke-RestMethod -Uri $commitUrl -Headers $headers -TimeoutSec 20 -UseBasicParsing
-    $targetSha = ([string]$commitInfo.sha).Trim().ToLower()
-    if ($targetSha -notmatch '^[0-9a-f]{40}$') {
-        throw "GitHub API returned unexpected SHA for ${repo}@${branch}: '$targetSha'"
-    }
-    $script:TargetSha = $targetSha
+    Set-HubUpdateTarget -Status $existingStatus -RemoteSha $commitInfo.sha
     $shortSha = $targetSha.Substring(0, 10)
 
     $installedStamp = Read-JsonSafe $buildStampPath
@@ -518,6 +834,7 @@ try {
         if (-not (Confirm-HubReadiness -RootPath $DataRoot -InternalPort $internalPort -HttpsUri $script:HttpsUri -MaxSeconds 25 -ExpectedSha $targetSha)) {
             throw "Installed build $shortSha matches remote HEAD but Hub loopback/HTTPS readiness failed."
         }
+        Sync-InstalledUpdaterScript -AppDirPath $appDir -RootPath $DataRoot
         Write-UpdaterLog "Hub is already running $branch @ $shortSha and both health checks passed."
         $script:FailedTargetSha = $null
         Save-UpdateStatus -State "up_to_date" -Finished $true
@@ -538,9 +855,10 @@ try {
 
     # 2. Extract ONLY <topDir>/testlab/** into clean app-next with strict path-traversal checks
     if (Test-Path -LiteralPath $appNextDir) {
-        Remove-Item -Recurse -Force -LiteralPath $appNextDir
+        Remove-HubTree -Path $appNextDir
     }
     New-Item -ItemType Directory -Path $appNextDir -Force | Out-Null
+    $script:StagingCreated = $true
     $appNextFull = [System.IO.Path]::GetFullPath($appNextDir).TrimEnd("\") + "\"
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -599,11 +917,7 @@ try {
         Pop-Location
     }
 
-    $nextEntry = Join-Path $appNextDir "portal\api\dist\main.js"
-    $nextWebIndex = Join-Path $appNextDir "portal\web\dist\index.html"
-    if (-not (Test-Path -LiteralPath $nextEntry) -or -not (Test-Path -LiteralPath $nextWebIndex)) {
-        throw "Staged build missing expected outputs ($nextEntry / $nextWebIndex)."
-    }
+    Confirm-StagedHub -Path $appNextDir
 
     $buildStamp = [ordered]@{
         commit_sha          = $targetSha
@@ -615,174 +929,63 @@ try {
     Write-Utf8NoBom -Path (Join-Path $appNextDir ".hub-build.json") -Content ($buildStamp | ConvertTo-Json -Depth 4)
     Write-UpdaterLog "Staged build succeeded for $shortSha."
 
-    # 4. Create online SQLite backup via Node built-in node:sqlite (VACUUM INTO)
+    # 4. Create and verify a standalone snapshot through the SQLite Online Backup API.
     # Write a clean temporary .cjs helper using a single-quoted here-string to avoid PS 5.1 quote-stripping bugs.
     Save-UpdateStatus -State "backing_up"
     if (Test-Path -LiteralPath $dbPath) {
         $stampTs = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss")
         $backupFile = Join-Path $backupsDir "pre-update-$stampTs-$shortSha.sqlite"
-        $dbPathFwd = $dbPath.Replace("\", "/")
-        $backupFwd = $backupFile.Replace("\", "/")
-        $backupScriptPath = Join-Path $stagingDir "sqlite-backup-$PID.cjs"
-        $script:ActiveBackupScript = $backupScriptPath
-        $backupScriptBody = @'
-'use strict';
-const { DatabaseSync } = require('node:sqlite');
-const [src, dst] = process.argv.slice(2);
-if (!src || !dst) {
-  console.error('Usage: sqlite-backup.cjs <src> <dst>');
-  process.exit(2);
-}
-const db = new DatabaseSync(src);
-try {
-  db.exec('PRAGMA busy_timeout = 10000;');
-  const escaped = dst.replace(/'/g, "''");
-  db.exec("VACUUM INTO '" + escaped + "'");
-} finally {
-  db.close();
-}
-'@
-        Write-Utf8NoBom -Path $backupScriptPath -Content $backupScriptBody
-        Write-UpdaterLog "Creating online SQLite backup: $backupFile"
-        Invoke-NativeChecked {
-            & $nodeExe --no-warnings $backupScriptPath $dbPathFwd $backupFwd
-        } "Online SQLite backup failed" | Out-Null
-        Remove-Item -Force -LiteralPath $backupScriptPath -ErrorAction SilentlyContinue
-        $script:ActiveBackupScript = $null
+        New-HubBackup -Source $dbPath -Destination $backupFile -Staging $stagingDir
         $script:BackupPath = $backupFile
 
-        # Keep only the 5 newest pre-update backups
-        $oldBackups = @(Get-ChildItem -LiteralPath $backupsDir -Filter "pre-update-*.sqlite" -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -Skip 5)
+        # Exclude incomplete files left by older updaters and snapshots still in use.
+        $oldBackups = @(Get-ChildItem -LiteralPath $backupsDir -Filter "pre-update-*.sqlite" -File |
+            Where-Object {
+                $_.Name -match '^pre-update-\d{8}-\d{6}-[a-f0-9]{10}\.sqlite$' -and
+                -not (Test-Path -LiteralPath ($_.FullName + "-journal")) -and
+                -not (Test-Path -LiteralPath ($_.FullName + "-wal"))
+            } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -Skip 5)
         foreach ($ob in $oldBackups) {
             Remove-Item -Force -LiteralPath $ob.FullName -ErrorAction SilentlyContinue
         }
+    } else {
+        throw "Installed Hub database missing at $dbPath. Refusing to swap without a backup."
     }
 
-    # 5. Atomic swap (app -> app-prev, app-next -> app) + restart FullMagValid-Server
-    Save-UpdateStatus -State "swapping"
-    Repair-CaddyWorkingDirectory -RootPath $DataRoot -AppDirPath $appDir
-    Write-UpdaterLog "Stopping FullMagValid-Server and swapping app directories..."
-    $script:ServerStoppedForSwap = $true
-    Stop-HubServerProcess -RootPath $DataRoot
-
-    $hasPrev = $false
-    if (Test-Path -LiteralPath $appPrevDir) {
-        Invoke-DirectorySwapOpWithRetry -Label "remove app-prev" -RootPath $DataRoot -Operation {
-            if (Test-Path -LiteralPath $appPrevDir) {
-                Remove-Item -Recurse -Force -LiteralPath $appPrevDir
-            }
+    # 5. Switch only after the staging checks and backup are complete.
+    $auto = @{}
+    if ($existingStatus -and $existingStatus.state -eq "queued" -and $triggeredBy -eq "auto-updater") {
+        $auto.AutoUpdateDb = $dbPath
+        $auto.SettingsPath = if ($envMap["FULLMAGVALID_HUB_UPDATE_SETTINGS_FILE"]) {
+            $envMap["FULLMAGVALID_HUB_UPDATE_SETTINGS_FILE"]
+        } else {
+            Join-Path (Split-Path -Parent $dbPath) "update-settings.json"
         }
     }
-    if (Test-Path -LiteralPath $appDir) {
-        Invoke-DirectorySwapOpWithRetry -Label "move app -> app-prev" -RootPath $DataRoot -Operation {
-            Move-Item -LiteralPath $appDir -Destination $appPrevDir
-        }
-        $hasPrev = $true
-        $script:SwappedPrevDir = $true
-    }
-    Invoke-DirectorySwapOpWithRetry -Label "move app-next -> app" -RootPath $DataRoot -Operation {
-        Move-Item -LiteralPath $appNextDir -Destination $appDir
-    }
-
-    # Re-apply strict inherited NTFS permissions so SYSTEM & Administrators own the swapped tree
-    Invoke-NativeChecked {
-        & icacls $appDir /reset /T /C /Q
-    } "Failed to normalize ACLs on $appDir" -MaxOkExitCode 1 | Out-Null
-
-    $newStart = [DateTimeOffset]::FromUnixTimeMilliseconds([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
-    Start-ScheduledTask -TaskName "FullMagValid-Server"
-    $script:ServerStoppedForSwap = $false
-
-    # 6. Verify health and auto-rollback if new version fails to start cleanly
-    Save-UpdateStatus -State "verifying"
-    $healthy = Confirm-HubReadiness -RootPath $DataRoot -InternalPort $internalPort -HttpsUri $script:HttpsUri -MaxSeconds 30 -ExpectedSha $targetSha -NotBefore $newStart
-
-    if ($healthy) {
+    if (Switch-HubBuild -RootPath $DataRoot -Port $internalPort -TargetSha $targetSha -InstalledSha $installedSha @auto) {
         Sync-InstalledUpdaterScript -AppDirPath $appDir -RootPath $DataRoot
-        Write-UpdaterLog "SUCCESS: FullMagValid Hub updated to $branch @ $shortSha and passed healthcheck."
+        Write-UpdaterLog "SUCCESS: FullMagValid Hub updated to $branch @ $shortSha and passed loopback and HTTPS health checks."
         $script:FailedTargetSha = $null
         Save-UpdateStatus -State "succeeded" -Finished $true
-        exit 0
+    } else {
+        Write-UpdaterLog "Automatic update deferred because the queue or settings changed. The current Hub is still running."
+        Remove-HubTree -Path $appNextDir -BestEffort
+        Save-UpdateStatus -State "idle" -Finished $true
     }
-
-    # Healthcheck failed -> automatic rollback!
-    $errSnippet = ""
-    $serverErrLog = Join-Path $logsDir "server.err.log"
-    if (Test-Path -LiteralPath $serverErrLog) {
-        $errSnippet = (Get-Content -LiteralPath $serverErrLog -Tail 25 -ErrorAction SilentlyContinue) -join "`n"
-    }
-    Write-UpdaterLog "ERROR: New build ($shortSha) failed loopback/HTTPS readiness! Initiating automatic rollback..."
-
-    if ($hasPrev -and (Test-Path -LiteralPath $appPrevDir)) {
-        $script:ServerStoppedForSwap = $true
-        Stop-HubServerProcess -RootPath $DataRoot
-        $failedDir = Join-Path $stagingDir "app-failed-$shortSha"
-        if (Test-Path -LiteralPath $failedDir) { Remove-Item -Recurse -Force -LiteralPath $failedDir -ErrorAction SilentlyContinue }
-        if (Test-Path -LiteralPath $appDir) {
-            Invoke-DirectorySwapOpWithRetry -Label "move failed app -> staging" -RootPath $DataRoot -Operation {
-                Move-Item -LiteralPath $appDir -Destination $failedDir
-            }
-        }
-        Invoke-DirectorySwapOpWithRetry -Label "restore app-prev -> app" -RootPath $DataRoot -Operation {
-            Move-Item -LiteralPath $appPrevDir -Destination $appDir
-        }
-        $rollbackStart = [DateTimeOffset]::FromUnixTimeMilliseconds([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
-        Start-ScheduledTask -TaskName "FullMagValid-Server"
-        $script:ServerStoppedForSwap = $false
-        $restoredOk = Confirm-HubReadiness -RootPath $DataRoot -InternalPort $internalPort -HttpsUri $script:HttpsUri -MaxSeconds 25 -ExpectedSha $installedSha -NotBefore $rollbackStart
-        $script:FailedTargetSha = $targetSha
-        $rbMsg = if ($restoredOk) {
-            "Nowa wersja ($shortSha) nie przeszla kontroli loopback/HTTPS - automatycznie przywrocono poprzednia dzialajaca wersje."
-        } else {
-            "Nowa wersja ($shortSha) nie przeszla healthchecku i przywrocona wersja rowniez wymaga sprawdzenia logow."
-        }
-        if ($errSnippet) {
-            $rbMsg = "$rbMsg`n$errSnippet"
-        }
-        Write-UpdaterLog "ROLLBACK COMPLETE (restoredOk=$restoredOk)."
-        Save-UpdateStatus -State "rolled_back" -ErrorText $rbMsg -Finished $true
-        exit 1
-    }
-
-    throw "New build ($shortSha) failed healthcheck and no previous version was available for rollback.`n$errSnippet"
+    exit 0
 } catch {
     $msg = $_.Exception.Message
-    Write-UpdaterLog "FAILED: $msg"
-    if ($script:SwappedPrevDir -and (-not (Test-Path -LiteralPath $appDir)) -and (Test-Path -LiteralPath $appPrevDir)) {
-        try {
-            Write-UpdaterLog "Restoring $appPrevDir -> $appDir after mid-swap failure..."
-            Invoke-DirectorySwapOpWithRetry -Label "catch restore app-prev -> app" -RootPath $DataRoot -Operation {
-                Move-Item -LiteralPath $appPrevDir -Destination $appDir
-            }
-        } catch {
-            Write-UpdaterLog "ERROR: Could not restore $appPrevDir to ${appDir}: $($_.Exception.Message)"
-        }
+    $state = if ($script:RollbackVerified) { "rolled_back" } else { "failed" }
+    Write-UpdaterLog "Update $state - $msg"
+    if ($script:StagingCreated -and (Test-Path -LiteralPath $appNextDir)) {
+        Remove-HubTree -Path $appNextDir -BestEffort
     }
-    if ($script:ServerStoppedForSwap -and (Test-Path -LiteralPath (Join-Path $appDir "portal\api\dist\main.js"))) {
-        try {
-            Write-UpdaterLog "Restarting FullMagValid-Server after failed update so Hub stays online..."
-            $recoveryStart = [DateTimeOffset]::FromUnixTimeMilliseconds([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
-            Start-ScheduledTask -TaskName "FullMagValid-Server"
-            $recoveredOk = Confirm-HubReadiness -RootPath $DataRoot -InternalPort $script:InternalPort -HttpsUri $script:HttpsUri -MaxSeconds 20 -NotBefore $recoveryStart
-            Write-UpdaterLog "Post-failure FullMagValid-Server recovery healthcheck: recoveredOk=$recoveredOk"
-        } catch {
-            Write-UpdaterLog "ERROR: Could not restart FullMagValid-Server after failure: $($_.Exception.Message)"
-        }
-    }
-    if (Test-Path -LiteralPath $appNextDir) {
-        Remove-Item -Recurse -Force -LiteralPath $appNextDir -ErrorAction SilentlyContinue
-    }
-    if ($script:TargetSha) {
-        $script:FailedTargetSha = $script:TargetSha
-    }
-    Save-UpdateStatus -State "failed" -ErrorText $msg -Finished $true
+    if ($script:TargetSha) { $script:FailedTargetSha = $script:TargetSha }
+    Save-UpdateStatus -State $state -ErrorText $msg -Finished $true
     exit 1
 } finally {
     if ($script:ActiveZipPath -and (Test-Path -LiteralPath $script:ActiveZipPath)) {
         Remove-Item -Force -LiteralPath $script:ActiveZipPath -ErrorAction SilentlyContinue
     }
-    if ($script:ActiveBackupScript -and (Test-Path -LiteralPath $script:ActiveBackupScript)) {
-        Remove-Item -Force -LiteralPath $script:ActiveBackupScript -ErrorAction SilentlyContinue
-    }
-    Remove-Item -Force -LiteralPath $lockPath -ErrorAction SilentlyContinue
+    $updateLock.Dispose()
 }
