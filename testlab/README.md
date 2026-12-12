@@ -28,6 +28,14 @@ Portal dostępny jest pod jednym wewnętrznym adresem:
 - usługi `runner-solver`, `runner-ui` oraz `target-app` nie wystawiają żadnych portów operatorowi
 - komunikacja wykonawców (`/api/workers/*`) wymaga oddzielnych tokenów powiązanych po stronie portalu z tożsamością, typem i dozwolonymi środowiskami (`TESTLAB_SOLVER_WORKER_TOKEN`, `TESTLAB_UI_WORKER_TOKEN` lub `TESTLAB_WORKER_CREDENTIALS_JSON`).
 
+## Praca w portalu
+
+- W katalogu wyszukaj badanie lub test. Skrót `Ctrl+K` otwiera wyszukiwarkę poleceń i scenariuszy. Wybierz pozycję strzałkami i zatwierdź klawiszem `Enter`.
+- Adres badania wskazuje scenariusz, wersję i widok. Można wrócić do nich przez historię przeglądarki lub po logowaniu. Szkic pozostaje lokalny do zapisu. Przed opuszczeniem edytowanego widoku portal pyta o odrzucenie zmian.
+- W Studio sprawdź źródła i kryteria. Przy tworzeniu wersji portal przenosi również pliki towarzyszące z pakietu. Jeśli zawartości poprzedniej wersji nie da się ustalić jednoznacznie, zapis zostaje zablokowany.
+- Przed startem wybierz cel rewizji. Lokalne źródła identyfikuje para złożona ze stacji oraz kopii roboczej. W widoku wariantów sprawdź plan i przyczyny zablokowania kombinacji. W macierzy regresji potwierdzenie dotyczy widocznych scenariuszy.
+- Kolejka pokazuje po 50 uruchomień. Wyszukiwanie obejmuje całą historię. Szczegóły uruchomienia można otworzyć też z dziennika w dolnym panelu. Inspektor pokazuje przypiętą wersję i rozróżnia rewizję docelową od potwierdzonej. Przed ponowieniem sprawdź parametry osobnej próby w oknie potwierdzenia.
+
 ## Weryfikacja i testy
 
 ```bash
@@ -50,6 +58,31 @@ generuje skrypty z katalogu, uruchamia obie fazy `anisenergy` dla kroków 40, 20
 oraz pręt przy 8, 16 i 32 komórkach na FDM CPU FP64. Odczytuje wyniki przez
 wykonawcę i przekazuje pomiary energii do weryfikatora portalu. Dla FEM sprawdza
 siatki zwrócone przez planer Rust. Obliczenia FEM i GPU wymagają osobnej kwalifikacji.
+
+### Test przeglądarkowy portalu
+
+GitHub Actions sprawdza pakiet produkcyjny w etapie `browser-test` z
+[`Dockerfile.portal`](deploy/Dockerfile.portal). Lokalnie uruchom tę samą
+weryfikację w zarejestrowanym checkoutcie Linux/WSL przez bramkę CI TestLab.
+Polecenie wykorzystuje grupę Compose tego checkoutu.
+
+```bash
+python3 -B scripts/ci/run_testlab_browser.py --source-root "$PWD" --revision "$(git rev-parse HEAD)" --capture
+```
+
+Dla zmian lokalnych podaj `--revision snapshot`. Opcja `--capture` zapisuje
+zrzuty w katalogu wyników danego checkoutu. Ostatni wiersz JSON zawiera
+identyfikator obrazu, skrót wejść, wynik oraz ścieżkę do zrzutów, jeśli je wykonano.
+
+[Scenariusz Playwright](deploy/verify-portal-browser.mjs) otwiera Chromium na pięciu
+szerokościach od 320 do 1440 px w jasnym i ciemnym motywie. Używa lokalnego API,
+bazy SQLite w pamięci oraz 751 testowych uruchomień. Obejmuje nawigację klawiaturą,
+edycję, zapis po utracie odpowiedzi, otwieranie konkretnej wersji, filtrowanie
+kolejki i obsługę błędów. Sprawdza też, czy skrypty startowe katalogu po gzip
+zajmują mniej niż 180 000 bajtów. Symulowane odpowiedzi obejmują logowanie,
+administrację, urządzenia oraz wyniki obliczeń. Bramka nie łączy się z działającym
+Hubem i nie uruchamia solverów. Kwalifikacja wykonawców i testy aktualizacji
+Windows pozostają osobnymi zadaniami.
 
 ## Odbiór przypadku anisenergy
 

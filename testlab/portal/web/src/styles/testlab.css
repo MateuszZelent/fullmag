@@ -982,6 +982,10 @@
   background: var(--fm-section-bg);
 }
 
+.tl-browser-monitor__chrome > :is(.tl-pill, .tl-live-dot-pill),
+.tl-browser-url svg, .tl-browser-dots { flex: none; }
+.tl-browser-monitor__footer, .tl-browser-action-bar { flex-wrap: wrap; }
+.tl-browser-url span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .tl-browser-dots {
   display: inline-flex;
   gap: 5px;
@@ -995,7 +999,7 @@
 }
 
 .tl-browser-url {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   display: flex;
   align-items: center;

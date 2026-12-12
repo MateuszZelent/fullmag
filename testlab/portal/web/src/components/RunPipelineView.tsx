@@ -617,7 +617,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
 
         <div className="tl-pipeline-meta-strip">
           <span>
-            RUN: <code>{liveRun.lab_run_id}</code>
+            ID <code>{liveRun.lab_run_id}</code>
           </span>
           <span>
             Próba: <code>{attempt?.attempt_id ?? "—"}</code>
@@ -727,7 +727,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
               </div>
               <div className="tl-browser-url" title={liveFrame?.url ?? ""}>
                 <MonitorPlay size={12} aria-hidden="true" />
-                <span>{liveFrame?.url ?? "Playwright Chromium (oczekiwanie na klatkę...)"}</span>
+                <span>{liveFrame?.url ?? (isActive ? "Chromium · oczekiwanie…" : "Chromium")}</span>
               </div>
               {isActive && liveFrame ? (
                 <span className="tl-live-dot-pill">
@@ -759,7 +759,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                   <MonitorPlay size={28} aria-hidden="true" />
                   <p>
                     {isActive
-                      ? "Oczekiwanie na uruchomienie przeglądarki Chromium przez runner-ui..."
+                      ? "Oczekiwanie na pierwszy obraz z przeglądarki."
                       : "Brak zapisanego podglądu ekranu dla tej próby."}
                   </p>
                 </div>
