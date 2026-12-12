@@ -112,14 +112,16 @@ u_{\mathrm{int}}&=\cos(qL)\,a,
 &t_{\mathrm{int}}&=-C^*(\omega)q\sin(qL)\,a,
 &&\text{dno swobodne},\\
 u_{\mathrm{int}}&=\sin(qL)\,a,
-&t_{\mathrm{int}}&=-C^*(\omega)q\cos(qL)\,a,
+&t_{\mathrm{int}}&=+C^*(\omega)q\cos(qL)\,a,
 &&\text{dno utwierdzone}.
 \end{aligned}
 ```
 
 W implementacji dla dna utwierdzonego oba współczynniki są dzielone przez
 wspólny $qL$. To usuwa removable zero i zachowuje fizyczny iloraz DtN.
-Powierzchniowa masa arealna $\mu_s$ wnosi dynamiczną sztywność
+Dodatni znak trakcji dla podparcia utwierdzonego wynika z konwencji
+$t=-C^*u'(0)$: pochodna rozwiązania $\sin(q(L-z))$ w interfejsie jest
+ujemna. Powierzchniowa masa arealna $\mu_s$ wnosi dynamiczną sztywność
 $-\mu_s\omega^2$:
 
 ```{math}
@@ -179,23 +181,17 @@ wartości osobliwej. Używany wskaźnik jest zdefiniowany jako
 :label: hbar-scaled-residual
 \eta_{\mathrm{scaled}}(z)
 =\frac{\sigma_{\min}(F(z))}
-{\max\!\left(\lVert F(z)\rVert_2,\,
-\lVert F'(z)\rVert_2\,s_z\right)},\qquad
-s_z=\max\!\left(|z|,\Delta_R,\Delta_I,1\,\mathrm{s^{-1}}\right).
+{\max\!\left(
+\lVert F(z)\rVert_2,
+\left|{\mathbf{u}}_{\min}^{\dagger}F'(z){\mathbf{v}}_{\min}\right|s_z\right)},
+\qquad s_z=\max\!\left(|z|,\Delta_R,\Delta_I,1\mathrm{s^{-1}}\right),
+\delta z_{\mathrm{est}}=\frac{\sigma_{\min}(F(z))}{\left|{\mathbf{u}}_{\min}^{\dagger}F'(z){\mathbf{v}}_{\min}\right|}\le \min\!\left(\varepsilon_{\mathrm{res}}s_z,d_{\partial\mathcal C}/4\right),
+\frac{\left|{\mathbf{u}}_{\min}^{\dagger}F'(z){\mathbf{v}}_{\min}\right|}{\lVert F'(z)\rVert_2}>100\varepsilon_{\mathrm{fp}}.
 ```
 
-Próg zdegenerowanego kroku Newtona porównuje
-$|\mathbf u^\dagger F'(\omega)\mathbf v|$
-z normą spektralną $\|F'(\omega)\|_2$.
-Jednorodne przeskalowanie całej macierzy zachowuje to kryterium
-oraz zwrócony prosty biegun.
+Wielkości $\mathbf{u}_{\min}$ i $\mathbf{v}_{\min}$ są lewym i prawym wektorem osobliwym odpowiadającym $\sigma_{\min}$. Akceptacja wymaga zarówno skierowanej pochodnej względem normy $F'$, jak i oszacowania $\delta z_{\mathrm{est}}=\sigma_{\min}/|\mathbf{u}_{\min}^\dagger F'\mathbf{v}_{\min}|$. To oszacowanie pierwszego rzędu musi być mniejsze od tolerancji częstotliwościowej i od jednej czwartej odległości od brzegu konturu. Pochodna centralna używa kroku nominalnego $10^{-6}s_z$, ograniczonego do $10^{-2}$ odległości od najbliższej pionowej krawędzi; mianownik uwzględnia rzeczywistą różnicę zaokrąglonych punktów. Próby Newtona przyjmuje się tylko wewnątrz prostokąta. Zmiana rozmiaru macierzy przez callback jest błędem. Kandydaty scala się jedynie przy nakładających się oszacowaniach niepewności i równoległych lewych oraz prawych wektorach osobliwych do dokładności FP64.
 
-Pochodna jest przybliżana różnicą centralną. To lokalny, wymiarowo
-znormalizowany residual macierzy, a nie formalny błąd wsteczny względem
-zadanego rozkładu składników NEP ani dowód kompletności widma. Metoda wymaga
-analityczności na konturze, nieosobliwych próbek
-brzegowych i wystarczającego rozmiaru przestrzeni próbnej; sama kwadratura nie
-certyfikuje kompletności widma.
+Jest to lokalne residuum i oszacowanie błędu częstotliwości, a nie formalny błąd wsteczny względem rozkładu składników NEP ani dowód kompletności widma. Kontur musi pozostawać w jednej dziedzinie analityczności, z nieosobliwymi próbkami na brzegu i pierwiastkami ściśle wewnątrz. Przestrzeń próbna i kwadratura nadal mogą pominąć korzenie.
 
 (symbols-and-si-units)=
 
@@ -270,6 +266,12 @@ certyfikuje kompletności widma.
 | $s_z$ | Lokalna skala częstości użyta do normalizacji residuum. | $\mathrm{s^{-1}}$ |
 | $\Delta_R$ | Szerokość rzeczywista prostokątnego konturu. | $\mathrm{s^{-1}}$ |
 | $\Delta_I$ | Szerokość urojona prostokątnego konturu. | $\mathrm{s^{-1}}$ |
+| $\mathbf{u}_{\min}$ | Lewy wektor osobliwy dla najmniejszej wartości osobliwej $F(z)$. | $1$ |
+| $\mathbf{v}_{\min}$ | Prawy wektor osobliwy dla najmniejszej wartości osobliwej $F(z)$. | $1$ |
+| $\delta z_{\mathrm{est}}$ | Pierwszorzędowe oszacowanie niepewności położenia korzenia. | $\mathrm{s^{-1}}$ |
+| $\varepsilon_{\mathrm{res}}$ | Tolerancja residuum solvera i względnej lokalizacji korzenia. | $1$ |
+| $d_{\partial\mathcal C}$ | Najmniejsza odległość argumentu od boku konturu. | $\mathrm{s^{-1}}$ |
+| $\varepsilon_{\mathrm{fp}}$ | Maszynowa epsilon arytmetyki zmiennoprzecinkowej. | $1$ |
 
 (assumptions-and-validity)=
 
@@ -312,14 +314,7 @@ tylko w providerze transferowym, bez tego sprzężenia. `magnetic_decay_rate_s=0
 jest nieujemną szybkością zaniku.
 
 `ComplexRectangle` przyjmuje cztery skończone, uporządkowane granice
-częstotliwości. `solve_beyn_contour(matrix_function, contour)` wymaga funkcji
-zwracającej niepustą kwadratową macierz zespoloną, analityczną wewnątrz
-konturu, i nieosobliwych próbek na brzegu. Parametry `quadrature_points=64`
-(całkowite ≥ 8 i podzielne przez 4), `probe_count=None` (albo 1..rozmiaru macierzy),
-`rank_tolerance=1e-8`, `residual_tolerance=1e-9` (obie wartości z (0,1)) oraz
-`max_refinement_iterations=24` (dodatnia liczba całkowita) sterują momentami i
-poprawą Newtona. Wszystkie te pomocnicze parametry są CPU-only, wymagają
-NumPy i nie mają odwzorowania do `ProblemIR`.
+częstotliwości. `solve_beyn_contour(matrix_function, contour)` wymaga callbacku o stałym, niepustym kształcie kwadratowym, analitycznego na całym konturze i wewnątrz niego, oraz nieosobliwych próbek na brzegu. `quadrature_points=64` (całkowite ≥ 8 i podzielne przez 4), `probe_count=None` (domyślnie `min(size, 16)`; albo 1..rozmiaru macierzy), `rank_tolerance=1e-8`, `residual_tolerance=1e-9` (obie wartości z (0,1)) oraz `max_refinement_iterations=24` (dodatnia liczba całkowita) sterują momentami i poprawą Newtona. Domyślne 16 prób ogranicza odzyskiwalny rząd i liczbę korzeni; większy jawny `probe_count` może podnieść ten limit do rozmiaru macierzy, ale nie certyfikuje kompletności. Wszystkie te pomocnicze parametry są CPU-only, wymagają NumPy i nie mają odwzorowania do `ProblemIR`.
 
 Krótki etap wywołania prototypu:
 
@@ -509,9 +504,13 @@ Dokładny SH HBAR i solver Beyna opisane wyżej są oddzielnym referencyjnym
 prototypem CPU. Nie rozszerzają aktualnego zestawu providerów DSL/IR ani
 wyników wykonania natywnego FEM. W szczególności nie obsługują anizotropii,
 konwersji polaryzacji, wielu warstw, sprzężenia wektorowego z blokami FEM
-ani dowodu kompletności korzeni; okno konturu musi nie przecinać osobliwości
-funkcji macierzowej. Realizacja macierzowa jest gęsta i przeznaczona do małych
-przypadków referencyjnych, nie do pełnej siatki FEM.
+ani dowodu kompletności korzeni. Domyślny limit 16 prób może pominąć więcej
+korzeni; również pełny wymiar prób i zwiększona kwadratura nie stanowią
+ogólnego certyfikatu kompletności. Normalizacja HBAR pozostaje lokalnym testem
+wybranej gałęzi akustycznej i nie kwalifikuje wielomodowego grzebienia. Okno
+konturu musi leżeć w jednej dziedzinie analityczności i nie przecinać
+osobliwości funkcji macierzowej. Realizacja macierzowa jest gęsta i
+przeznaczona do małych przypadków referencyjnych, nie do pełnej siatki FEM.
 
 (scientific-bibliography)=
 
@@ -541,7 +540,12 @@ przypadków referencyjnych, nie do pełnej siatki FEM.
 | `examples/validation/check_fem_periodic_demag_nep_oracle.py` | `main` | Niezależnie sprawdza kapsle Dirichleta, dyspersję dipolową i koniugację sektorów. |
 | `packages/fullmag-py/src/fullmag/analysis/hbar_nep.py` | `class HBARSHLayer` | Dokładne transferowe DtN izotropowej warstwy SH dla swobodnego i utwierdzonego dna, z modułem Kelvina–Voigta i masą powierzchniową; CPU reference only. |
 | `packages/fullmag-py/src/fullmag/analysis/hbar_nep.py` | `class HBARHybridOscillatorPencil` | Zredukowany, dokładny względem warstwy test hybrydyzacji dwóch współrzędnych. |
-| `packages/fullmag-py/src/fullmag/analysis/hbar_nep.py` | `solve_beyn_contour` | Ogólny macierzowy solver NEP przez momenty Beyna, rzutowany Newton i skalowane residuum. |
+| `packages/fullmag-py/src/fullmag/analysis/hbar_nep.py` | `solve_beyn_contour` | Momentowy solver NEP z warunkiem pochodnej skierowanej, lokalizacji korzenia, ograniczoną różnicą centralną i bezpieczną deduplikacją. |
+| `packages/fullmag-py/tests/test_hbar_nep.py` | `test_clamped_backing_has_positive_stiffness_and_passive_loading` | Regresja statycznej sztywności, masy powierzchniowej i pasywności dna utwierdzonego. |
+| `packages/fullmag-py/tests/test_hbar_nep.py` | `test_contour_solver_rejects_near_singular_nonroot_without_modal_slope` | Odrzuca pozorny korzeń bez skierowanej pochodnej. |
+| `packages/fullmag-py/tests/test_hbar_nep.py` | `test_close_independent_roots_survive_contour_rescaling` | Zachowuje bliskie niezależne korzenie. |
+| `packages/fullmag-py/tests/test_hbar_nep.py` | `test_refiner_rejects_matrix_shape_change` | Weryfikuje niezmienny rozmiar callbacku solvera. |
+| `packages/fullmag-py/tests/test_dispersive_self_energies.py` | `test_port_contour_newton_stays_on_analytic_side_of_cutoff` | Sprawdza pochodną i korektę Newtona w dziedzinie portu. |
 | `packages/fullmag-py/tests/test_hbar_nep.py` | `test_holomorphic_root_is_invariant_to_global_matrix_scale` | Testuje identyczny biegun dla trzech skal macierzy od $10^{-16}$ do $10^{16}$. |
 | `packages/fullmag-py/tests/test_hbar_nep.py` | `class HBARSHLayerTests` | Oracle analitycznego transferu, comb-spacing, tłumienia, masy powierzchniowej, antykrzyżowania i kontroli bieguna. |
 | `examples/validation/fem_dispersive_nep_hbar_cpu_reference.py` | `main` | Wykonywalny CPU-only przykład NEP HBAR, jawnie niezwiązany z natywnym FEM. |

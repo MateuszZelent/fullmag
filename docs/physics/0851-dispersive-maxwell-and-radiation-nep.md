@@ -85,7 +85,9 @@ analitycznie w swoim pasie częstości.
 W modelu prądów wirowych pomijamy prąd przesunięcia. Bloki $K$,
 $M_\sigma$ i $C$ odpowiadają tej samej dyskretyzacji. Dla portu
 zakładamy rozdzielny profil, stałą prędkość i półnieskończony
-ośrodek zewnętrzny. Okno solvera pozostaje po jednej stronie odcięcia.
+ośrodek zewnętrzny. Cały prostokątny kontur, łącznie z jego wnętrzem,
+pozostaje po jednej stronie odcięcia; próby pochodnej i korekty Newtona
+muszą pozostać w tej samej dziedzinie analityczności.
 
 (python-api)=
 
@@ -153,7 +155,8 @@ jednym kanale oraz biegunem oscylatora bez odcięcia.
 (limitations)=
 
 Referencja wymaga małych macierzy, jawnego sprzężenia i oddzielnych
-okien spektralnych dla różnych arkuszy propagacji.
+okien spektralnych dla różnych arkuszy propagacji. Solver nie dowodzi
+kompletności widma; kwadratura i wymiar macierzy próbnej mogą pominąć korzenie.
 
 (scientific-bibliography)=
 
@@ -166,3 +169,4 @@ okien spektralnych dla różnych arkuszy propagacji.
 | --- | --- | --- |
 | `packages/fullmag-py/src/fullmag/analysis/dispersive_self_energies.py` | `class EddyCurrentSelfEnergy` | Eliminacja pola elektromagnetycznego po odjęciu statyki. |
 | `packages/fullmag-py/src/fullmag/analysis/dispersive_self_energies.py` | `class RadiationPortSelfEnergy` | Dyspersyjny warunek portu z wybraną gałęzią wychodzącą. |
+| `packages/fullmag-py/tests/test_dispersive_self_energies.py` | `test_port_contour_newton_stays_on_analytic_side_of_cutoff` | Regresja różniczkowania portu po wybranej stronie odcięcia. |

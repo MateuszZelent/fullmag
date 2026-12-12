@@ -72,7 +72,8 @@
         "s"
       ],
       "sources": [
-        "port-ref"
+        "port-ref",
+        "port-cutoff-newton-test"
       ]
     }
   ],
@@ -204,6 +205,12 @@
       "path": "packages/fullmag-py/src/fullmag/analysis/dispersive_self_energies.py",
       "symbol": "class RadiationPortSelfEnergy",
       "responsibility": "Odwzorowuje wychodzący kanał na energetyczny wkład brzegowy."
+    },
+    {
+      "id": "port-cutoff-newton-test",
+      "path": "packages/fullmag-py/tests/test_dispersive_self_energies.py",
+      "symbol": "test_port_contour_newton_stays_on_analytic_side_of_cutoff",
+      "responsibility": "Sprawdza kontur i próby solvera po jednej stronie analitycznej odcięcia."
     }
   ],
   "public_api": {

@@ -160,7 +160,8 @@
         "hbar-Cstar"
       ],
       "sources": [
-        "hbar-provider"
+        "hbar-provider",
+        "hbar-clamped-regression-test"
       ]
     },
     {
@@ -175,7 +176,8 @@
         "hbar-Zdtn"
       ],
       "sources": [
-        "hbar-provider"
+        "hbar-provider",
+        "hbar-clamped-regression-test"
       ]
     },
     {
@@ -223,11 +225,21 @@
         "hbar-s-z",
         "hbar-z",
         "hbar-delta-r",
-        "hbar-delta-i"
+        "hbar-delta-i",
+        "hbar-left-singular",
+        "hbar-right-singular",
+        "hbar-root-uncertainty",
+        "hbar-residual-tolerance",
+        "hbar-boundary-distance",
+        "hbar-machine-epsilon"
       ],
       "sources": [
         "hbar-beyn",
-        "hbar-refinement-scale-test"
+        "hbar-refinement-scale-test",
+        "hbar-directional-certification-test",
+        "hbar-close-root-test",
+        "hbar-fixed-shape-test",
+        "hbar-port-cutoff-test"
       ]
     }
   ],
@@ -645,6 +657,42 @@
       "latex": "$\\Delta_I$",
       "meaning": "Szerokość urojona prostokątnego konturu.",
       "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hbar-left-singular",
+      "latex": "$\\mathbf{u}_{\\min}$",
+      "meaning": "Lewy wektor osobliwy dla najmniejszej wartości osobliwej $F(z)$.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "hbar-right-singular",
+      "latex": "$\\mathbf{v}_{\\min}$",
+      "meaning": "Prawy wektor osobliwy dla najmniejszej wartości osobliwej $F(z)$.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "hbar-root-uncertainty",
+      "latex": "$\\delta z_{\\mathrm{est}}$",
+      "meaning": "Pierwszorzędowe oszacowanie niepewności położenia korzenia.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hbar-residual-tolerance",
+      "latex": "$\\varepsilon_{\\mathrm{res}}$",
+      "meaning": "Tolerancja residuum solvera i względnej lokalizacji korzenia.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "hbar-boundary-distance",
+      "latex": "$d_{\\partial\\mathcal C}$",
+      "meaning": "Najmniejsza odległość argumentu od boku konturu.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hbar-machine-epsilon",
+      "latex": "$\\varepsilon_{\\mathrm{fp}}$",
+      "meaning": "Maszynowa epsilon arytmetyki zmiennoprzecinkowej.",
+      "si_unit": "$1$"
     }
   ],
   "sources": [
@@ -754,13 +802,13 @@
       "id": "hbar-beyn",
       "path": "packages/fullmag-py/src/fullmag/analysis/hbar_nep.py",
       "symbol": "solve_beyn_contour",
-      "responsibility": "Momentowy solver holomorficznego macierzowego NEP, projekcja Beyna i poprawa Newtona."
+      "responsibility": "Momentowy solver holomorficznego macierzowego NEP z pochodną skierowaną, ograniczonym Newtonem, oszacowaniem lokalizacji i deduplikacją modów."
     },
     {
       "id": "hbar-tests",
       "path": "packages/fullmag-py/tests/test_hbar_nep.py",
       "symbol": "class HBARSHLayerTests",
-      "responsibility": "Niezależne oracle transferu, częstotliwości, bieguna, tłumienia, masy powierzchniowej i hybrydyzacji."
+      "responsibility": "Oracle transferu, częstotliwości, bieguna, tłumienia, masy, hybrydyzacji oraz testy regresji znaku, pozornego korzenia, bliskich modów i stałego rozmiaru."
     },
     {
       "id": "hbar-example",
@@ -773,6 +821,36 @@
       "path": "packages/fullmag-py/tests/test_hbar_nep.py",
       "symbol": "test_holomorphic_root_is_invariant_to_global_matrix_scale",
       "responsibility": "Potwierdza niezmienniczość lokalnego korektora wobec skali funkcji macierzowej."
+    },
+    {
+      "id": "hbar-clamped-regression-test",
+      "path": "packages/fullmag-py/tests/test_hbar_nep.py",
+      "symbol": "test_clamped_backing_has_positive_stiffness_and_passive_loading",
+      "responsibility": "Regresja znaku trakcji, dodatniej sztywności, obciążenia masą i pasywności dna utwierdzonego."
+    },
+    {
+      "id": "hbar-directional-certification-test",
+      "path": "packages/fullmag-py/tests/test_hbar_nep.py",
+      "symbol": "test_contour_solver_rejects_near_singular_nonroot_without_modal_slope",
+      "responsibility": "Odrzuca pozorny korzeń z małej wartości osobliwej i braku skierowanej pochodnej."
+    },
+    {
+      "id": "hbar-close-root-test",
+      "path": "packages/fullmag-py/tests/test_hbar_nep.py",
+      "symbol": "test_close_independent_roots_survive_contour_rescaling",
+      "responsibility": "Zachowuje bliskie, niezależne korzenie przy zmianie skali konturu."
+    },
+    {
+      "id": "hbar-fixed-shape-test",
+      "path": "packages/fullmag-py/tests/test_hbar_nep.py",
+      "symbol": "test_refiner_rejects_matrix_shape_change",
+      "responsibility": "Sprawdza stały rozmiar callbacku także podczas różniczkowania i poprawy."
+    },
+    {
+      "id": "hbar-port-cutoff-test",
+      "path": "packages/fullmag-py/tests/test_dispersive_self_energies.py",
+      "symbol": "test_port_contour_newton_stays_on_analytic_side_of_cutoff",
+      "responsibility": "Sprawdza pochodną i krok Newtona po tej samej stronie odcięcia portu."
     }
   ],
   "public_api": {

@@ -241,6 +241,87 @@ class HBARSHLayerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires bottom_boundary='free'"):
             HBARHybridOscillatorPencil(clamped, 1.0e7, 0, 1.0e10)
 
+    def test_clamped_backing_has_positive_stiffness_and_passive_loading(self) -> None:
+        density = 5170.0
+        speed = 3500.0
+        thickness = 500.0e-6
+        unloaded = HBARSHLayer(density, speed, thickness, bottom_boundary="clamped")
+        unloaded_frequency = unloaded.unloaded_acoustic_frequency_rad_s(0)
+        self.assertGreater(unloaded.dynamic_stiffness_pa_per_m(0.0).real, 0.0)
+
+        mass = 0.03
+        loaded = HBARSHLayer(
+            density, speed, thickness, surface_mass_kg_m2=mass, bottom_boundary="clamped",
+        )
+        contour = ComplexRectangle(
+            0.9 * unloaded_frequency,
+            1.1 * unloaded_frequency,
+            -0.02 * unloaded_frequency,
+            0.02 * unloaded_frequency,
+        )
+        result = solve_beyn_contour(
+            lambda omega: np.asarray([[loaded.dynamic_stiffness_pa_per_m(omega)]]),
+            contour,
+            quadrature_points=96,
+        )
+        self.assertEqual(len(result.roots), 1, result)
+        self.assertLess(result.roots[0].value.real, unloaded_frequency)
+
+        lossy = HBARSHLayer(
+            density, speed, thickness, kelvin_voigt_time_s=1.0e-10,
+            bottom_boundary="clamped",
+        )
+        self.assertGreater(lossy.impedance_pa_per_m(0.7 * unloaded_frequency).imag, 0.0)
+
+    def test_contour_solver_rejects_near_singular_nonroot_without_modal_slope(self) -> None:
+        center = 1.0e9
+        contour = ComplexRectangle(center - 1.0e7, center + 1.0e7, -1.0e7, 1.0e7)
+
+        def no_root(omega: complex) -> np.ndarray:
+            z = (omega - center) / 1.0e7
+            return np.diag([8.0e-11, 1.0 + 0.1 * z**3])
+
+        result = solve_beyn_contour(
+            no_root, contour, quadrature_points=64, residual_tolerance=1.0e-10,
+        )
+        self.assertEqual(result.roots, ())
+
+    def test_close_independent_roots_survive_contour_rescaling(self) -> None:
+        expected = np.asarray([1.0e9, 1.0e9 + 50.0])
+
+        def diagonal_nep(omega: complex) -> np.ndarray:
+            return np.diag([omega - expected[0], omega - expected[1]])
+
+        for half_width in (1.0e6, 1.0e9):
+            with self.subTest(half_width=half_width):
+                result = solve_beyn_contour(
+                    diagonal_nep,
+                    ComplexRectangle(
+                        1.0e9 - half_width,
+                        1.0e9 + half_width,
+                        -half_width,
+                        half_width,
+                    ),
+                    quadrature_points=64,
+                )
+                self.assertEqual(len(result.roots), 2, result)
+                np.testing.assert_allclose(
+                    [root.value.real for root in result.roots], expected,
+                    rtol=0.0, atol=1.0e-3,
+                )
+
+
+    def test_refiner_rejects_matrix_shape_change(self) -> None:
+        contour = ComplexRectangle(-1.0, 1.0, -1.0, 1.0)
+
+        def changing_shape(omega: complex) -> np.ndarray:
+            if contour.real_min < omega.real < contour.real_max and contour.imag_min < omega.imag < contour.imag_max:
+                return np.eye(2, dtype=np.complex128) * (omega - 0.1)
+            return np.asarray([[omega - 0.1]])
+
+        with self.assertRaisesRegex(ValueError, "matrix_function changed its matrix shape"):
+            solve_beyn_contour(changing_shape, contour, quadrature_points=64)
+
 
 if __name__ == "__main__":
     unittest.main()

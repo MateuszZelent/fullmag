@@ -120,7 +120,7 @@ class HBARSHLayer:
             traction = -modulus * q2 * self.thickness_m * sinc
         else:
             displacement = sinc
-            traction = -(modulus / self.thickness_m) * cosine
+            traction = (modulus / self.thickness_m) * cosine
         if not all(isfinite(value.real) and isfinite(value.imag) for value in (displacement, traction)):
             raise ValueError("SH transfer coefficients overflowed")
         return displacement, traction
@@ -306,12 +306,21 @@ def _matrix_value(matrix_function: MatrixFunction, value: complex, expected_size
     return matrix
 
 
-def _scaled_residual(matrix: np.ndarray, reference_scale: float = 0.0) -> float:
-    singular_values = np.linalg.svd(matrix, compute_uv=False)
-    scale = max(float(np.linalg.norm(matrix, ord=2)), reference_scale)
-    if scale == 0.0:
-        return 0.0
-    return float(singular_values[-1] / scale)
+@dataclass(frozen=True, slots=True)
+class _RefinedCandidate:
+    root: BeynRoot
+    left_vector: np.ndarray | None
+    right_vector: np.ndarray | None
+    frequency_uncertainty: float
+    certified: bool
+
+
+def _strictly_inside(contour: ComplexRectangle, value: complex) -> bool:
+    candidate = complex(value)
+    return (
+        contour.real_min < candidate.real < contour.real_max
+        and contour.imag_min < candidate.imag < contour.imag_max
+    )
 
 
 def _refine_root(
@@ -321,35 +330,98 @@ def _refine_root(
     contour: ComplexRectangle,
     residual_tolerance: float,
     max_iterations: int,
-) -> BeynRoot:
+    expected_size: int,
+) -> _RefinedCandidate:
     value = complex(initial)
     frequency_scale = max(contour.real_span, contour.imag_span, 1.0)
+    derivative_condition_tolerance = 100.0 * np.finfo(float).eps
     iterations = 0
 
-    def evaluate(candidate: complex) -> tuple[np.ndarray, np.ndarray, float, float]:
-        matrix_value = _matrix_value(matrix_function, candidate)
-        step = 1.0e-6 * max(abs(candidate), frequency_scale)
-        derivative_value = (
-            _matrix_value(matrix_function, candidate + step, matrix_value.shape[0])
-            - _matrix_value(matrix_function, candidate - step, matrix_value.shape[0])
-        ) / (2.0 * step)
-        reference = float(np.linalg.norm(derivative_value, ord=2)) * max(
-            abs(candidate), frequency_scale
+    def evaluate(candidate: complex):
+        if not _strictly_inside(contour, candidate):
+            return None
+        matrix_value = _matrix_value(matrix_function, candidate, expected_size)
+        real_margin = min(
+            candidate.real - contour.real_min,
+            contour.real_max - candidate.real,
         )
-        return matrix_value, derivative_value, _scaled_residual(matrix_value, reference), reference
-
-    for iterations in range(1, max_iterations + 1):
-        matrix, derivative, error, _ = evaluate(value)
-        if error <= residual_tolerance:
-            return BeynRoot(value, error, iterations - 1)
-        left_vectors, _, right_adjoint = np.linalg.svd(matrix, full_matrices=False)
+        nominal_step = 1.0e-6 * max(abs(candidate), frequency_scale)
+        step = min(nominal_step, 0.01 * real_margin)
+        plus_point = candidate + step
+        minus_point = candidate - step
+        actual_step = (plus_point - minus_point).real
+        if step <= 0.0 or actual_step <= 0.0:
+            return None
+        derivative_value = (
+            _matrix_value(matrix_function, plus_point, expected_size)
+            - _matrix_value(matrix_function, minus_point, expected_size)
+        ) / actual_step
+        left_vectors, singular_values, right_adjoint = np.linalg.svd(matrix_value, full_matrices=False)
         left = left_vectors[:, -1]
         right = right_adjoint.conj().T[:, -1]
-        numerator = np.vdot(left, matrix @ right)
-        denominator = np.vdot(left, derivative @ right)
-        derivative_scale = float(np.linalg.norm(derivative, ord=2))
-        if derivative_scale == 0.0 or abs(denominator) / derivative_scale <= 100.0 * np.finfo(float).eps:
+        numerator = np.vdot(left, matrix_value @ right)
+        denominator = np.vdot(left, derivative_value @ right)
+        derivative_scale = float(np.linalg.norm(derivative_value, ord=2))
+        directional_condition = (
+            abs(denominator) / derivative_scale if derivative_scale > 0.0 else 0.0
+        )
+        singular_value = float(singular_values[-1])
+        residual_scale = abs(denominator) * max(abs(candidate), frequency_scale)
+        matrix_scale = float(singular_values[0])
+        total_scale = max(matrix_scale, residual_scale)
+        residual = singular_value / total_scale if total_scale > 0.0 else 0.0
+        uncertainty = (
+            singular_value / abs(denominator) if abs(denominator) > 0.0 else float("inf")
+        )
+        boundary_distance = min(
+            candidate.real - contour.real_min,
+            contour.real_max - candidate.real,
+            candidate.imag - contour.imag_min,
+            contour.imag_max - candidate.imag,
+        )
+        uncertainty_limit = min(
+            residual_tolerance * max(abs(candidate), frequency_scale),
+            0.25 * boundary_distance,
+        )
+        derivative_conditioned = directional_condition > derivative_condition_tolerance
+        localized = uncertainty <= uncertainty_limit
+        return (
+            residual,
+            numerator,
+            denominator,
+            left,
+            right,
+            uncertainty,
+            derivative_conditioned,
+            uncertainty_limit,
+            localized,
+        )
+
+    for iterations in range(1, max_iterations + 1):
+        evaluated = evaluate(value)
+        if evaluated is None:
             break
+        (
+            error,
+            numerator,
+            denominator,
+            left,
+            right,
+            uncertainty,
+            derivative_conditioned,
+            uncertainty_limit,
+            localized,
+        ) = evaluated
+        if error <= residual_tolerance and derivative_conditioned and localized:
+            return _RefinedCandidate(
+                BeynRoot(value, error, iterations - 1), left, right, uncertainty, True,
+            )
+        if not derivative_conditioned:
+            break
+        current_merit = max(
+            error / residual_tolerance,
+            uncertainty / uncertainty_limit,
+        )
         correction = -numerator / denominator
         max_step = 0.5 * max(contour.real_span, contour.imag_span)
         if abs(correction) > max_step:
@@ -357,20 +429,75 @@ def _refine_root(
         accepted = False
         for _ in range(16):
             candidate = value + correction
-            candidate_matrix, _, candidate_error, _ = evaluate(candidate)
-            if candidate_matrix.shape != matrix.shape:
-                raise ValueError("matrix_function changed its matrix shape")
-            if candidate_error < error or candidate_error <= residual_tolerance:
-                value = candidate
-                accepted = True
-                break
+            candidate_evaluation = evaluate(candidate)
+            if candidate_evaluation is not None:
+                candidate_error = candidate_evaluation[0]
+                candidate_uncertainty = candidate_evaluation[5]
+                candidate_derivative_conditioned = candidate_evaluation[6]
+                candidate_uncertainty_limit = candidate_evaluation[7]
+                candidate_localized = candidate_evaluation[8]
+                candidate_merit = max(
+                    candidate_error / residual_tolerance,
+                    candidate_uncertainty / candidate_uncertainty_limit,
+                )
+                if candidate_derivative_conditioned and (
+                    candidate_merit < current_merit
+                    or (candidate_error <= residual_tolerance and candidate_localized)
+                ):
+                    value = candidate
+                    accepted = True
+                    break
             correction *= 0.5
         if not accepted:
             break
         if abs(correction) <= 10.0 * np.finfo(float).eps * max(abs(value), 1.0):
             break
-    _, _, final_error, _ = evaluate(value)
-    return BeynRoot(value, final_error, iterations)
+
+    final = evaluate(value)
+    if final is None:
+        return _RefinedCandidate(
+            BeynRoot(value, float("inf"), iterations), None, None, float("inf"), False,
+        )
+    (
+        final_error,
+        _,
+        _,
+        left,
+        right,
+        uncertainty,
+        derivative_conditioned,
+        _,
+        localized,
+    ) = final
+    return _RefinedCandidate(
+        BeynRoot(value, final_error, iterations),
+        left,
+        right,
+        uncertainty,
+        final_error <= residual_tolerance and derivative_conditioned and localized,
+    )
+
+
+def _same_refined_root(
+    candidate: _RefinedCandidate,
+    previous: _RefinedCandidate,
+    *,
+    frequency_scale: float,
+) -> bool:
+    if candidate.left_vector is None or candidate.right_vector is None:
+        return False
+    if previous.left_vector is None or previous.right_vector is None:
+        return False
+    roundoff = 100.0 * np.finfo(float).eps * max(
+        abs(candidate.root.value), abs(previous.root.value), frequency_scale, 1.0,
+    )
+    uncertainty = candidate.frequency_uncertainty + previous.frequency_uncertainty + roundoff
+    if abs(candidate.root.value - previous.root.value) > uncertainty:
+        return False
+    parallel_threshold = 1.0 - 100.0 * np.finfo(float).eps
+    left_overlap = abs(np.vdot(candidate.left_vector, previous.left_vector))
+    right_overlap = abs(np.vdot(candidate.right_vector, previous.right_vector))
+    return left_overlap >= parallel_threshold and right_overlap >= parallel_threshold
 
 
 def solve_beyn_contour(
@@ -388,8 +515,10 @@ def solve_beyn_contour(
     The solver evaluates the exact supplied matrix function; it does not fit a
     rational model. The probe dimension bounds the recoverable root count.
     Candidates are refined by a projected Newton step and returned only when
-    their scaled singular-value residual passes ``residual_tolerance``. The matrix must
-    be analytic on and inside the contour, with no singular contour samples.
+    the scaled singular-value residual, directional derivative, and estimated
+    root-location uncertainty pass their checks. Finite-difference probes and
+    Newton trials stay strictly inside the rectangle. The matrix must be
+    analytic on and inside the contour, with no singular contour samples.
     """
     if not callable(matrix_function):
         raise TypeError("matrix_function must be callable")
@@ -448,23 +577,30 @@ def solve_beyn_contour(
     right = right_adjoint.conj().T[:, :rank]
     reduced = left.conj().T @ moment_one @ right @ np.diag(1.0 / singular_values[:rank])
     projected_values = np.linalg.eigvals(reduced)
-    padding = 1.0e-8 * max(contour.real_span, contour.imag_span)
-    refined: list[BeynRoot] = []
-    duplicate_tolerance = 1.0e-7 * max(contour.real_span, contour.imag_span, 1.0)
+    refined: list[_RefinedCandidate] = []
+    frequency_scale = max(contour.real_span, contour.imag_span, 1.0)
     for candidate in projected_values:
-        if not contour.contains(complex(candidate), padding=padding):
+        if not _strictly_inside(contour, complex(candidate)):
             continue
-        root = _refine_root(
+        refined_candidate = _refine_root(
             matrix_function,
             complex(candidate),
             contour=contour,
             residual_tolerance=residual_tolerance,
             max_iterations=max_refinement_iterations,
+            expected_size=size,
         )
-        if root.scaled_residual > residual_tolerance or not contour.contains(root.value, padding=padding):
+        if not refined_candidate.certified:
             continue
-        if any(abs(root.value - previous.value) <= duplicate_tolerance for previous in refined):
+        if not contour.contains(refined_candidate.root.value):
             continue
-        refined.append(root)
-    refined.sort(key=lambda root: (root.value.real, root.value.imag))
-    return BeynContourResult(tuple(refined), rank, quadrature_points)
+        if any(
+            _same_refined_root(
+                refined_candidate, previous, frequency_scale=frequency_scale,
+            )
+            for previous in refined
+        ):
+            continue
+        refined.append(refined_candidate)
+    refined.sort(key=lambda candidate: (candidate.root.value.real, candidate.root.value.imag))
+    return BeynContourResult(tuple(candidate.root for candidate in refined), rank, quadrature_points)

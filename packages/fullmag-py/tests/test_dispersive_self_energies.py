@@ -121,3 +121,40 @@ def test_contour_solver_combines_radiation_and_eddy_current_self_energies():
     [root] = result.roots
     assert root.value == pytest.approx(expected, rel=1e-10)
     assert root.scaled_residual < 1e-9
+
+
+def test_port_contour_newton_stays_on_analytic_side_of_cutoff():
+    from fullmag.analysis.hbar_nep import ComplexRectangle, solve_beyn_contour
+
+    cutoff = 1.0e9
+    detuned_frequency = cutoff + 1.0
+    speed = 1.0
+    normalized_coupling = 0.1
+    weight = normalized_coupling * speed / np.sqrt(2.0 * cutoff)
+    port = RadiationPortSelfEnergy(
+        weight_j_m=[[weight]],
+        cutoff_rad_s=cutoff,
+        wave_speed_m_s=speed,
+        reference_rad_s=detuned_frequency,
+    )
+
+    def pencil(omega):
+        return np.asarray([[detuned_frequency - omega]]) + port.evaluate(omega)
+
+    contour = ComplexRectangle(cutoff + 0.5, cutoff + 1.5, -0.5, 0.5)
+    result = solve_beyn_contour(
+        pencil, contour, quadrature_points=64, residual_tolerance=1.0e-16,
+    )
+    assert len(result.roots) == 1, result
+    root = result.roots[0]
+    beta = weight / speed
+    expected_offsets = np.roots([
+        1.0 + beta**2,
+        -2.0 + 2.0 * beta**2 * cutoff,
+        1.0,
+    ])
+    expected_offset = next(offset for offset in expected_offsets if offset.imag > 0.0)
+    assert root.value.imag > 0.0
+    assert root.value.real == pytest.approx(cutoff + expected_offset.real, abs=1.0e-5)
+    assert root.value.imag == pytest.approx(expected_offset.imag, abs=1.0e-6)
+    assert abs(pencil(root.value)[0, 0]) < 1.0e-6
