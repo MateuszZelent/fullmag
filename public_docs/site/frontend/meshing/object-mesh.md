@@ -33,6 +33,10 @@ source faces, a fixed layer distribution and a `pyramid_to_tetrahedra`
 transition. Choose one of the layer counts offered by the backend
 (`mesh.exact_layer_count`). The `swept_hex` option is disabled.
 
+The {doc}`boundary-layer settings <../../python-api/meshing/fem/ferromagnet/boundary-layers>`
+under **Backend Mesh Parameters** describe a 2D Gmsh field. For layers
+across a 3D film, use **Thin-Film Sweep Strategy**.
+
 **Apply Object Policy** saves the changes and marks the previous mesh
 as out of date. **Build Mesh** applies any pending changes first.
 
