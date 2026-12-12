@@ -1,5 +1,5 @@
 import { completionKeymap } from "@codemirror/autocomplete";
-import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import {
   bracketMatching,
   foldGutter,
@@ -7,7 +7,7 @@ import {
   indentOnInput,
 } from "@codemirror/language";
 import { highlightSelectionMatches, openSearchPanel, searchKeymap } from "@codemirror/search";
-import { Compartment, EditorState } from "@codemirror/state";
+import { Compartment, EditorState, Transaction } from "@codemirror/state";
 import {
   EditorView,
   highlightActiveLine,
@@ -48,8 +48,17 @@ function languageDisplayLabel(language: FullmagEditorLanguage): string {
     case "yaml":
       return "YAML";
     case "python":
-    default:
       return "Python · Fullmag DSL";
+    case "typescript":
+      return "TypeScript";
+    case "tsx":
+      return "TypeScript · JSX";
+    case "javascript":
+      return "JavaScript";
+    case "jsx":
+      return "JavaScript · JSX";
+    case "text":
+      return "Tekst";
   }
 }
 
@@ -74,13 +83,28 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const applyingExternalRef = useRef(false);
+  const preserveCrlf = useRef(value.includes("\r\n"));
 
   const languageCompartment = useMemo(() => new Compartment(), []);
   const readOnlyCompartment = useMemo(() => new Compartment(), []);
   const dslCompartment = useMemo(() => new Compartment(), []);
   const ariaCompartment = useMemo(() => new Compartment(), []);
   const [lineWrap, setLineWrap] = useState(defaultLineWrap);
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const copied = copyState === "copied";
+  useEffect(() => {
+    if (copyState === "idle") return;
+    const timer = setTimeout(() => setCopyState("idle"), copied ? 1600 : 6500);
+    return () => clearTimeout(timer);
+  }, [copied, copyState]);
+  const contentAttributes = useMemo(() => EditorView.contentAttributes.of({
+    "aria-label": ariaLabel ?? fileLabel ?? "Kod scenariusza",
+    "aria-readonly": String(readOnly),
+    "aria-multiline": "true",
+    ...(id ? { id } : {}),
+    tabindex: "0",
+    spellcheck: "false",
+  }), [ariaLabel, fileLabel, id, readOnly]);
   const wrapController = useMemo(
     () => createLineWrapController(defaultLineWrap, (wrapped) => setLineWrap(wrapped)),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -106,23 +130,17 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
         highlightActiveLine(),
         highlightSelectionMatches(),
         createFullmagEditorTheme(),
-        createCellsFoldExtension(),
         wrapController.extension,
         languageCompartment.of(createLanguageExtension(language)),
-        dslCompartment.of(language === "python" && !readOnly ? createFullmagDslExtension() : []),
+        dslCompartment.of(language === "python"
+          ? [createCellsFoldExtension(), readOnly ? [] : createFullmagDslExtension()] : []),
         readOnlyCompartment.of([
           EditorState.readOnly.of(readOnly),
           EditorView.editable.of(!readOnly),
         ]),
-        ariaCompartment.of(
-          EditorView.contentAttributes.of({
-            ...(ariaLabel ? { "aria-label": ariaLabel } : {}),
-            ...(id ? { id } : {}),
-            spellcheck: "false",
-          }),
-        ),
+        ariaCompartment.of(contentAttributes),
         keymap.of([
-          indentWithTab,
+          // Keep Tab and Shift+Tab available for keyboard navigation.
           ...defaultKeymap,
           ...historyKeymap,
           ...foldKeymap,
@@ -131,7 +149,8 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
         ]),
         EditorView.updateListener.of((update) => {
           if (applyingExternalRef.current || !update.docChanged) return;
-          onChangeRef.current?.(update.state.sliceDoc());
+          const text = update.state.sliceDoc();
+          onChangeRef.current?.(preserveCrlf.current ? text.replaceAll("\n", "\r\n") : text);
         }),
       ],
     });
@@ -151,12 +170,13 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
-    const current = view.state.sliceDoc();
-    if (current === value) return;
+    if (value.includes("\n")) preserveCrlf.current = value.includes("\r\n");
+    if (view.state.sliceDoc() === value.replace(/\r\n?/g, "\n")) return;
     applyingExternalRef.current = true;
     try {
       view.dispatch({
-        changes: { from: 0, to: current.length, insert: value },
+        changes: { from: 0, to: view.state.doc.length, insert: value },
+        annotations: Transaction.addToHistory.of(false),
       });
     } finally {
       applyingExternalRef.current = false;
@@ -170,7 +190,8 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
     view.dispatch({
       effects: [
         languageCompartment.reconfigure(createLanguageExtension(language)),
-        dslCompartment.reconfigure(language === "python" && !readOnly ? createFullmagDslExtension() : []),
+        dslCompartment.reconfigure(language === "python"
+          ? [createCellsFoldExtension(), readOnly ? [] : createFullmagDslExtension()] : []),
       ],
     });
   }, [language, readOnly, languageCompartment, dslCompartment]);
@@ -192,23 +213,16 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
-      effects: ariaCompartment.reconfigure(
-        EditorView.contentAttributes.of({
-          ...(ariaLabel ? { "aria-label": ariaLabel } : {}),
-          ...(id ? { id } : {}),
-          spellcheck: "false",
-        }),
-      ),
+      effects: ariaCompartment.reconfigure(contentAttributes),
     });
-  }, [ariaLabel, id, ariaCompartment]);
+  }, [contentAttributes, ariaCompartment]);
 
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(value);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      setCopyState("copied");
     } catch {
-      // Clipboard API unavailable in restricted contexts.
+      setCopyState("failed");
     }
   };
 
@@ -264,14 +278,17 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
             onClick={() => void handleCopy()}
           >
             {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-            <span>{copied ? "Skopiowano" : "Kopiuj"}</span>
+            <span aria-live="polite">{copied ? "Skopiowano" : "Kopiuj"}</span>
           </button>
         </div>
       </div>
+      {copyState === "failed" && (
+        <div className="tl-cm-copy-error" role="status">Brak dostępu do schowka. Zaznacz kod i skopiuj go ręcznie.</div>
+      )}
       <div
         ref={hostRef}
         className="tl-cm-host"
-        style={{ minHeight, maxHeight }}
+        style={{ minHeight: `min(${minHeight}px, 43dvh)`, maxHeight: `min(${maxHeight}px, 65dvh)` }}
       />
     </div>
   );

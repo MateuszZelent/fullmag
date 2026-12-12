@@ -19,3 +19,4 @@
 
 @import "./testlab.css" layer(tl-overrides);
 @import "./queue.css" layer(tl-overrides);
+@import "./definition.css" layer(tl-overrides);

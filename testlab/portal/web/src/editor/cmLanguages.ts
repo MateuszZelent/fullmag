@@ -1,8 +1,11 @@
+import { javascript } from "@codemirror/lang-javascript";
 import { python } from "@codemirror/lang-python";
 import { StreamLanguage, type StreamParser } from "@codemirror/language";
 import type { Extension } from "@codemirror/state";
 
-export type FullmagEditorLanguage = "python" | "mx3" | "yaml";
+import type { FullmagEditorLanguage } from "./fileSelection";
+
+export { inferEditorLanguageFromFilename, type FullmagEditorLanguage } from "./fileSelection";
 
 const MX3_KEYWORDS = new Set([
   "for",
@@ -242,15 +245,15 @@ export function createLanguageExtension(language: FullmagEditorLanguage): Extens
       return mx3Language;
     case "yaml":
       return yamlLanguage;
+    case "typescript":
+    case "tsx":
+      return javascript({ typescript: true, jsx: language === "tsx" });
+    case "javascript":
+    case "jsx":
+      return javascript({ jsx: language === "jsx" });
     case "python":
-    default:
       return python();
+    case "text":
+      return [];
   }
-}
-
-export function inferEditorLanguageFromFilename(filename: string): FullmagEditorLanguage {
-  const lower = filename.trim().toLowerCase();
-  if (lower.endsWith(".mx3")) return "mx3";
-  if (lower.endsWith(".yaml") || lower.endsWith(".yml")) return "yaml";
-  return "python";
 }
