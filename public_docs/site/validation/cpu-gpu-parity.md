@@ -9,21 +9,15 @@ owner: fullmag-public-docs
 (public-docs-validation-cpu-gpu-parity)=
 # CPU/GPU parity
 
-Parity means the CPU and GPU execution lanes of one backend — or an accelerated GPU realization
-versus its baseline GPU or CPU oracle — reproduce the same physical observables within strict
-per-interaction tolerances while proving device residency and zero silent fallback to host
-computation.
+A parity test runs the same problem on two implementations and compares
+the specified observables within a tolerance. Check that the GPU actually
+performed the work and that both runs used the same mesh and precision.
 
-## Governance and historical snapshots
+These measurements cover individual cases from November and December 2026.
+They use double precision unless marked `FP32`. For the separate relaxation
+study (`FM-RELAX-017`), see {doc}`qualification-status`.
 
-Historical snapshots (including the superseded July 2026 relaxation qualification snapshot) **must
-not** be used to promote any lane. Following the August 2026 relaxation audit remediation, universal
-four-lane relaxation qualification is governed by the fail-closed matrix gate (`FM-RELAX-017`; see
-{doc}`qualification-status`), while the tables below report current, source-verified November 2026
-device A/B and CPU/GPU parity campaigns executed inside managed Docker DEV containers in double
-precision (`FP64`) unless explicitly marked `FP32`.
-
-## Rigorous GPU residency
+## Check which work ran on the GPU
 
 A strict GPU claim requires the device to remain the source of truth throughout the solver hot loop
 with zero full-vector host compute transfers and zero silent fallback:
@@ -126,9 +120,16 @@ precision (`FP64`). See {ref}`numerical-methods-performance-fem-gpu-demag`,
   attestation `augmented_floquet_cudss_cuda`), verified on RTX 4080 SUPER via
   `fem_gpu_k0_modal_petsc_slepc_contract` (`alloc=0, h2d=0, sync=0`, complex dense-oracle & DtN/KPath
   symbolic reuse) and live `c1` `gpu_modal_device_krylov` (`24` modes / `14 848` DOFs in `12.4 s`,
-  `43 803` CUPTI records, `0` host transfers/allocations) in **PR #688**. **Qualification boundary:**
-  end-to-end managed workflow attestation, multi-$k$ path sweeps (`KSamplingIR::Path`), and full
-  CPU/GPU dispersion parity remain open; public GPU Floquet workflows remain fail-closed until closed.
+  `43 803` CUPTI records, `0` host transfers/allocations) in **PR #688**. The later Control Room run on an RTX 4080 SUPER (`dc8590c75b`) covered
+28 modes at $k=0$ and 60 modes along a five-point $\Gamma \to Y$ path.
+The maximum residuals were `1.23e-12` and `9.31e-11` respectively. These
+measurements apply to the reported antidot cell. They leave the separate
+61-point COMSOL comparison open. See {doc}`qualification-status` and
+{doc}`mumag-standard-problems` for both geometries.
+
+The {doc}`nonlinear orbit and Floquet stability examples <../tutorials/eigensolve>`
+require FEM CPU. Spatial Floquet boundaries in a linear GPU calculation
+do not establish support for stability analysis of a periodic orbit.
 
 ## December 2026 RTX 4080 SUPER parity extensions (PR #683, #686–#689)
 

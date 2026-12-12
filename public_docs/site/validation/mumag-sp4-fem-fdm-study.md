@@ -9,29 +9,17 @@ owner: fullmag-public-docs
 (public-docs-validation-mumag-sp4-fem-fdm-study)=
 # µMAG Standard Problem #4: Comparative FDM GPU vs. FEM GPU Study
 
-This comparative study presents a publication-grade verification of FullMag's GPU finite-difference
-(**FDM GPU**, `cuda_fdm`) and GPU finite-element (**FEM GPU**, `fem_native_gpu`) micromagnetic
-solvers against the authoritative **NIST µMAG Standard Problem #4** reference corpus — M. Donahue
-and D. Porter's **OOMMF** (`1 × 1 × 1 nm`) and the **Albuquerque** (`2 nm` / `4 nm`) submissions —
-as well as **MuMax3 3.12**. All FullMag computations reported here were executed in double-precision
-strict mode (`FP64 Strict`, `lossy_fallback_used = false`) on an **NVIDIA GeForce RTX 4080 SUPER**
-(`sm_89`, `16 GiB` VRAM).
+How closely do FDM and FEM predict reversal in a Permalloy strip? For
+Field 1 the two GPU runs differ by 0.32 ps in switching time. Both fall
+inside the reference interval. For Field 2 the FEM runs switch early.
+The tables below show how mesh size and the order of the magnetostatic
+potential affect these comparisons.
 
-Beyond headline accuracy, this article quantifies three physical and numerical questions central to
-cross-method micromagnetics:
-
-1. **Cross-solver physical equivalence:** When both engines integrate the same continuum
-   Landau–Lifshitz–Gilbert (LLG) model on adequately resolved thin-film discretizations, do FDM
-   (analytic Newell FFT) and FEM (quadratic $P_2$ scalar potential with Robin airbox closure)
-   converge to identical S-state energies, switching times, and 2D domain-wall textures?
-2. **Discretization sensitivity in thin films:** Why do naive linear-potential ($P_1$) or
-   under-resolved airbox FEM setups systematically underestimate thin-film demagnetizing energy by
-   $15\text{–}17\%$ and switch $3\text{–}4\;\mathrm{ps}$ early, and how completely does quadratic
-   $P_2$ potential recovery close that gap?
-3. **Algorithmic and hardware trade-offs:** How do Barzilai–Borwein projected-gradient relaxation
-   (`PG-BB`), overdamped Runge–Kutta relaxation, zero-padded `cuFFT` convolution, sparse direct
-   GPU Cholesky factorization (`cuDSS`), and iterative `hypre` CG/AMG compare in wall time and
-   memory footprint on modern GPU hardware?
+The reference data come from NIST µMAG submissions by Donahue and Porter
+(OOMMF, 1 nm) and Albuquerque (2 and 4 nm), with MuMax3 3.12 as an additional
+comparison. FullMag used `cuda_fdm` and `fem_native_gpu` in strict double
+precision on an NVIDIA GeForce RTX 4080 SUPER (16 GiB, `sm_89`). Both
+recorded `lossy_fallback_used = false`.
 
 ::::{grid} 1 1 2 2
 :gutter: 3
@@ -45,7 +33,7 @@ FEM GPU (`3 nm` $P_2$) vs. FDM GPU (`2.5 nm` Newell FFT), well inside the $\pm 3
 :::{grid-item-card} Field 1 Switching Time
 **$\Delta t_0 = -0.32\;\mathrm{ps}$ (`0.23%`)**
 
-FEM GPU (`138.18 ps`) and FDM GPU (`138.50 ps`) bracket NIST OOMMF (`138.42 ps`) squarely inside the Albuquerque band `[137.97, 139.90] ps`.
+FEM GPU (`138.18 ps`) and FDM GPU (`138.50 ps`) bracket NIST OOMMF (`138.42 ps`) inside the Albuquerque band `[137.97, 139.90] ps`.
 :::
 
 :::{grid-item-card} Spatial Texture Fidelity
@@ -285,16 +273,14 @@ provides an exact magnetostatic oracle independent of exchange discretization or
 | **FullMag FEM GPU `all_tet` $P_2$** (`2.0 nm`, `360k` DOF) | — | — | `0.08265` | `0.54178` | `0.62443` | **`−0.62%`** (`−0.72%` vs. FDM) | **`0.999941`** |
 | **FullMag FEM GPU `mixed_p1`** (`3.0 nm`, $P_1$ diag.) | — | — | — | — | `0.533–0.540` | `−14.6%` *(fails $P_2$ gate)* | — |
 
-Three conclusions stand out immediately:
-
 1. **Sub-percent FEM–FDM energy parity with $P_2$:** In the relaxed S-state, FullMag FEM GPU
    (`3 nm` $P_2$) agrees with FullMag FDM GPU to **`+0.48%`** on $E_{\mathrm{demag}}$ and
    **`−0.93%`** on $E_{\mathrm{total}}$ (`−0.49%` vs. MuMax3), while $E_{\mathrm{ex}}$ differs by
    `−9.37%` (within the `< 10%` thin-film tolerance; refining from `3 nm` to `2 nm` moves
    $E_{\mathrm{total}}$ monotonically by `+0.22%` toward FDM/OOMMF and raises midplane correlation
    from `0.99987` to `0.999941`).
-2. **Exact CPU↔GPU parity:** On `coarse` (`3 nm` $P_2$), FullMag FEM CPU and FEM GPU `PG-BB`
-   relaxation converge in the exact same `85` steps with relative $E_{\mathrm{total}}$ difference
+2. **CPU and GPU agreement:** On `coarse` (`3 nm` $P_2$), FullMag FEM CPU and FEM GPU `PG-BB`
+   relaxation converge in the same `85` steps with relative $E_{\mathrm{total}}$ difference
    `1.24 × 10⁻⁹` (see {doc}`mumag-standard-problems` and {doc}`cpu-gpu-parity`).
 3. **FDM GPU matches NIST OOMMF to `0.10%`:** FullMag FDM GPU (`2.5 nm`) reproduces NIST OOMMF
    (`1 nm`) to `0.00017` in $\langle m_x \rangle$, `0.00035` in $\langle m_y \rangle$, `0.10%` in
@@ -341,28 +327,23 @@ Albuquerque–OOMMF inter-code spread.
 
 ### Physical interpretation of trajectory residuals
 
-- **Exact early-time reversal physics:** Throughout the entire reversal window ($t \in [0, 0.45]\;\mathrm{ns}$),
-  including the steep torque peak, domain-wall nucleation, zero-crossing at $138.4\;\mathrm{ps}$,
-  and deep transverse trough $\langle m_y \rangle \approx -0.51$ at $t \approx 0.22\;\mathrm{ns}$,
-  FullMag FDM GPU, FullMag FEM GPU $P_2$, and NIST OOMMF are virtually indistinguishable.
-- **Late-time ringdown phase drift under mesh refinement:** In panel **(d)** of
-  {numref}`fig-sp4-field1-trajectories-and-energies`, the `3 nm` coarse FEM residual $\Delta m_y$
-  grows to $\pm 0.095$ during the high-frequency ringdown ($t > 0.5\;\mathrm{ns}$). This reflects a
-  tiny $\sim 0.8\%$ shift in the post-switching spin-wave ringdown frequency (equivalent to
-  $\sim 4\;\mathrm{ps}$ phase advance after 5 full oscillation cycles) originating from the `−0.9%`
-  coarse-mesh exchange/demag stiffness offset — NOT an instability or amplitude error. Refining
-  the FEM mesh from `3.0 nm` (`coarse`) to `2.0 nm` (`medium`) immediately reduces the maximum
-  normalized envelope RMS by **`21%`** (`0.531 → 0.420`) and P99 by **`21%`** (`1.405 → 1.109`).
+The largest differences appear during the oscillations after reversal.
+In panel **(d)** of {numref}`fig-sp4-field1-trajectories-and-energies`,
+the 3 nm FEM residual $\Delta m_y$ reaches about $\pm 0.095$ after 0.5 ns.
+A small frequency difference can accumulate into a visible phase shift
+over several cycles. Refining the FEM mesh from 3 to 2 nm reduces the
+maximum normalized RMS error from 0.531 to 0.420 and the 99th percentile
+from 1.405 to 1.109.
 
 ---
 
 ## 5. Midplane Spatial Magnetization Textures ($z = 0$)
 
-Scalar averages $\langle \mathbf{m} \rangle(t)$ can in principle mask local spatial cancellations.
-To verify true field-level equivalence, {numref}`fig-sp4-spatial-magnetization-maps` compares the
-complete 2D midplane ($z = 0$) vector magnetization fields across all $500 \times 125\;\mathrm{nm}^2$
-of the Permalloy strip at two canonical instants: the zero-field equilibrium **S-state** ($B = 0$)
-and the **Field 1 zero-crossing** ($\langle m_x \rangle = 0$, $t \approx 138.4\;\mathrm{ps}$).
+Spatial averages can hide local differences.
+{numref}`fig-sp4-spatial-magnetization-maps` compares the midplane
+magnetization at equilibrium and when $\langle m_x \rangle$ first
+crosses zero under Field 1.
+
 NIST OOMMF (`500 × 125 × 3` binary OVF2 snapshots `stdprob4-start.omf` and `stdprob4a-138ps.omf`)
 and FullMag FEM GPU (`26 170` tetrahedral nodes, evaluated via piecewise-linear $P_1$ midplane
 interpolation) are projected onto the common $200 \times 50$ Cartesian evaluation grid of FullMag
@@ -396,11 +377,10 @@ across all solver pairs.
 | **Field 1 ($t = t_0$)** | FEM GPU $P_2$ vs. NIST OOMMF | **`0.99985`** | `0.01705` | `0.01576` | `0.02718` | `0.01223 / 0.01106 / 0.00435` |
 | **Field 1 ($t = t_0$)** | FEM GPU $P_2$ vs. FDM GPU | **`0.99984`** | `0.01692` | `0.01450` | `0.03313` | `0.01383 / 0.00865 / 0.00450` |
 
-Notice in panels **(g–i)** of {numref}`fig-sp4-spatial-magnetization-maps` that the pointwise
-vector error vanishes almost identically inside both the central $+x$ core and the reversed $-x$
-end domains, concentrating solely along the narrow $\sim 18\;\mathrm{nm}$ domain-wall transition
-zones where a sub-picosecond snapshot offset ($\le 0.3\;\mathrm{ps}$) shifts the rapidly moving
-wall front by $< 1\;\mathrm{nm}$ (less than half a finite-element edge!).
+The largest differences in panels **(g–i)** of
+{numref}`fig-sp4-spatial-magnetization-maps` occur near the moving domain
+walls. A small difference in sampling time can shift the wall position
+even if the magnetization agrees well inside each domain.
 
 ---
 
@@ -438,7 +418,7 @@ relaxation and `1.0 ns` dynamic pipelines.
 | **FullMag FEM GPU `all_tet` $P_2$** (`3.0 nm`, `baseline`) | `136.10` (`−0.125 ps` ahead of band) | `1.483 / 1.652 / 0.934` | `5.031 / 5.588 / 2.702` | Map corr. **`0.998315`** | **Spatial map PASS; timing open** |
 | **FullMag FEM GPU `all_tet` $P_2$** (`2.0 nm`, `baseline`) | `136.02` (`−0.198 ps` ahead of band) | `1.261 / 1.370 / 0.796` (`−17%`) | `4.526 / 4.790 / 2.324` | — | **Envelope improved; expanded airbox open** |
 
-FullMag **FDM GPU** passes **both Field 1 and Field 2** cleanly (`norm_rms <= 0.047`, more than
+FullMag **FDM GPU** passes **both Field 1 and Field 2** (`norm_rms <= 0.047`, more than
 $20\times$ inside the NIST `1.0` threshold). On **FEM GPU**, Field 1 passes completely on both
 `3 nm` and `2 nm` $P_2$ meshes, while Field 2 exhibits a small `0.13–0.20 ps` phase lead on the
 compact `700 × 250 × 250 nm` `baseline` airbox; closing the full Field 2 timing gate with an
@@ -447,10 +427,8 @@ compact `700 × 250 × 250 nm` `baseline` airbox; closing the full Field 2 timin
 
 ### 6.2 Diagnosing thin-film FEM vs. FDM discrepancies (practical guidance)
 
-A recurring question in computational micromagnetics is why a first-attempt FEM simulation of a
-thin film ($d \approx 3\text{–}5\;\mathrm{nm}$) can differ visibly from an FDM reference. Controlled
-diagnostic runs on FullMag's GPU stack isolate two distinct mechanisms — neither indicating an error
-in the underlying LLG physics:
+If the film switches too early, first check the demagnetizing energy
+and the initial magnetization.
 
 1. **Scalar-potential order and near-field airbox resolution:** Across thin magnetic edges,
    $\mathbf{H}_{\mathrm{d}} = -\nabla\phi$ changes rapidly over distances comparable to $d$.
@@ -464,14 +442,11 @@ in the underlying LLG physics:
      to **quadratic $P_2$ potential** (`all_tet` $P_2$ with `h_max,air = 20 nm` or extruded
      `pure_prism_p2` `L = 2`) closes the gap to **`−0.93%`** (SP4) and **`−0.43%`** (`300×300×5 nm`,
      see {doc}`fem-fdm-comparison`).
-2. **Symmetry-breaking bifurcations on perfectly symmetric initial states:** Starting a symmetric
-   square film from exact $\mathbf{m}_0 = (1, 0, 0)$ preserves $y \leftrightarrow -y$ reflection
-   symmetry to machine precision ($\sim 10^{-15}$) on a Cartesian FDM grid, trapping FDM at a
-   metastable *flower* saddle point, whereas an unstructured tetrahedral FEM mesh introduces
-   $\mathcal{O}(10^{-4})$ geometric asymmetry and naturally relaxes into the lower-energy *C-state*.
-   Always include a small deterministic symmetry-breaking cant — exactly as NIST SP4 specifies via
-   $\mathbf{m}_0 = (1, 0.1, 0)/\sqrt{1.01}$ — whenever comparing equilibrium states across
-   structured and unstructured discretizations.
+2. **Initial symmetry.** A perfectly symmetric square film can retain a
+   symmetric flower state on a Cartesian grid. Small asymmetries in a
+   tetrahedral mesh can lead to a C-state instead. To compare the same
+   relaxation path, use the same initial tilt in both models and inspect
+   the final texture.
 
 ### 6.3 Computational performance on NVIDIA RTX 4080 SUPER (`FP64 Strict`)
 
@@ -487,7 +462,7 @@ in the underlying LLG physics:
 
 ---
 
-## 7. Reproducible Stage-First FullMag Python Scripts
+## 7. Python scripts for Field 1
 
 Both complete SP4 scripts below use FullMag's canonical stage-first Python API (`fm.study(...)`
 and `study.stages.add_*`) and reproduce the exact Field 1 FDM GPU and FEM GPU $P_2$ runs presented

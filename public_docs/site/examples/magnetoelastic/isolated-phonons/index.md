@@ -9,26 +9,14 @@ owner: fullmag-public-docs
 (public-docs-examples-magnetoelastic-isolated-phonons)=
 # Isolated phonons (`elastic_only`)
 
-FullMag's elastic and elastodynamic solvers are not restricted to magnetic heterostructures. In
-**pure-phonon (`elastic_only`) mode**, a study contains **zero `Ferromagnet` objects** and defines
-one or more non-magnetic elastic solids (`study.solid(...)` with `ObjectElasticity`), solving the
-pure continuum elastodynamics, static elasticity, modal dispersion $(k, \omega)$, and forced
-harmonic response equations across **all four execution lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`,
-`FEM GPU`)**.
+Build the study with `study.solid(...)` and assign elasticity to each
+solid. With no magnetic objects, FullMag uses `elastic_only`. You can then
+check the mechanical model before adding a magnetic layer.
 
-This worked example benchmarks FullMag's `elastic_only` mode against closed-form analytical
-dispersion theory across five canonical acoustic wave families:
-
-1. **Bulk longitudinal and transverse acoustic (LA / TA) waves** across all four lanes and all
-   four solver modes (`Eigenmodes`, `FrequencyResponse`, `Quasistatic`, and time-domain
-   `Verlet`, `IMEX-z`, `Generalized-α`, `Central Difference`),
-2. **Lamb plate waves ($S_0, A_0, S_1, A_1$)** in a free-standing $\mathrm{SiO}_2$ plate against
-   exact Rayleigh–Lamb secular equations (FDM and FEM P1),
-3. **Rayleigh surface acoustic waves (SAW)** on isotropic $\mathrm{SiO}_2$ and trigonal $3m$
-   $\mathrm{YZ\text{-}LiNbO}_3$ half-spaces against exact Rayleigh and Stroh velocities,
-4. **SH-polarized Love modes ($L_0, L_1$)** in a slow-on-fast $\mathrm{SiO}_2/\mathrm{Si}$ bilayer,
-5. **Sagittal $P$–$SV$ Sezawa modes ($M_{11}, M_{21}$)** in the same $\mathrm{SiO}_2/\mathrm{Si}$
-   bilayer against the exact $6\times 6$ Farnell–Adler secular determinant.
+Start with bulk longitudinal and transverse waves to check the sound speeds.
+A free plate gives Lamb waves. A free surface gives Rayleigh waves.
+The last two examples use the same silica film on silicon to separate
+shear-horizontal Love waves from sagittal Sezawa waves.
 
 All numerical results below were executed on the compiled native FullMag stack (RTX 4080 SUPER,
 `sm_89`, double precision `Float64`, `libgomp.so.1`-only `oneMKL`) via
@@ -79,12 +67,10 @@ In an unbounded isotropic elastic solid, plane waves $\mathbf{u}(\mathbf{r}, t) 
 split into one longitudinal acoustic (LA) singlet with $\omega_L = c_L k$ and a doubly degenerate
 transverse acoustic (TA) doublet with $\omega_T = c_T k$.
 
-### Stage-first Python script (Bulk LA / TA eigenmodes, quasistatics & time-domain)
+### Python example (Bulk LA / TA eigenmodes, quasistatics & time-domain)
 
-The script below runs on any lane by toggling `study.engine("fdm" | "fem")` and
-`study.device("cpu" | "gpu", precision="double")` with zero `Ferromagnet` objects (note that
-`study.cell(...)` applies to FDM grids; for FEM lanes, omit `study.cell(...)` and configure a
-periodic `Tet4` mesh via `study.objects.mesh.defaults(...)` or an attached mesh asset):
+This script uses a finite-difference grid. For FEM, replace the grid
+settings with a mesh and check the boundary conditions for that mesh.
 
 ```python
 import fullmag as fm
@@ -226,7 +212,7 @@ where $p = \sqrt{\omega^2/c_L^2 - k^2}$ and $q = \sqrt{\omega^2/c_T^2 - k^2}$. A
 both fundamental branches $S_0$ and $A_0$ approach the Rayleigh surface wave velocity
 $v_R = 3410.840\,\mathrm{m\,s^{-1}}$ from opposite sides.
 
-### Stage-first Python script (Lamb dispersion sweep)
+### Python example (Lamb dispersion sweep)
 
 ```python
 import fullmag as fm
@@ -321,7 +307,7 @@ $6\times 6$ Bond matrix $\mathbf{C}_V^{\mathrm{lab}} = \mathbf{M}_\sigma \mathbf
 specified by `CrystalOrientation.miller(x=(0, 0, 1), z=(0, 1, 0))`, and the analytical reference
 is obtained from the exact $6\times 6$ Stroh surface-impedance determinant $\det\mathbf{B}(v_R) = 0$.
 
-### Stage-first Python script (anisotropic trigonal $3m$ $\mathrm{YZ\text{-}LiNbO}_3$ Rayleigh SAW)
+### Python example (anisotropic trigonal $3m$ $\mathrm{YZ\text{-}LiNbO}_3$ Rayleigh SAW)
 
 ```python
 import fullmag as fm
@@ -415,7 +401,7 @@ forms a clean shear waveguide supporting the discrete hierarchy of guided Love m
 as well as sagittal Sezawa modes $M_{11}, M_{21}, \dots$.
 :::
 
-### Stage-first Python script (shared $\mathrm{SiO}_2/\mathrm{Si}$ bilayer for Love & Sezawa)
+### Python example (shared $\mathrm{SiO}_2/\mathrm{Si}$ bilayer for Love & Sezawa)
 
 A single bilayer study simultaneously captures both SH Love modes (`pol_uy == 1.0`) and sagittal
 $P$–$SV$ Sezawa modes (`pol_uy == 0.0`):
@@ -524,16 +510,15 @@ Right: Sagittal $P$–$SV$ Rayleigh-like ($M_{11}$) and Sezawa ($M_{21}$) modes
 
 ## 7. Reproducing the full validation suite
 
-Every table and figure on this page is generated and verified automatically by the end-to-end
-qualification script in the FullMag repository:
+Run the reference checks in an environment with the native solvers available.
 
 ```bash
 python3 examples/validation/test_task15b_pure_phonon_elastic_only.py --json-out /tmp/isolated_phonons.json
 ```
 
-In addition to all five analytical wave benchmarks above, the script verifies:
+The script also checks the following behavior.
 
-- strict fail-closed rejection of magnetic interactions, drives, and outputs at 0 magnets in both
+- rejection of magnetic interactions, drives, and outputs at 0 magnets in both
   Python DSL and Rust `ProblemIR`,
 - bitwise `scene_document` / `script_builder` round-trip fidelity for `elastic_only` studies,
 - live REST API v2 session `readiness` (`ready_to_run == True` at 0 magnets; magnetic terms

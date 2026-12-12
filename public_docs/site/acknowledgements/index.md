@@ -10,9 +10,9 @@ source_of_truth: readme.md
 (public-docs-acknowledgements-root)=
 # Acknowledgements
 
-This page records FullMag's European Union funding acknowledgement, core institutional support,
-and the open-source micromagnetic and numerical software ecosystem whose methods, abstractions, and
-validation standards inspired the platform.
+FullMag is developed at RPTU Kaiserslautern-Landau and Adam Mickiewicz
+University in Poznań. See [How to cite FullMag](#how-to-cite-fullmag) for
+the software DOI and BibTeX entry.
 
 ## European Union funding & grant acknowledgement
 
@@ -59,10 +59,12 @@ validation standards inspired the platform.
 | Principal fellow & coordinator | **Dr Mateusz Zelent** |
 | Host institution | Fachbereich Physik and Landesforschungszentrum OPTIMAS, RPTU Kaiserslautern-Landau, Germany |
 
-## Institutional support & core authors
+## Institutional support and authors
 
-FullMag is developed in collaboration between research groups in computational magnetism and
-magnonics at:
+The Poznan Supercomputing and Networking Center supported this work through
+grants PL0095-01 and PL0095-02.
+
+The participating research groups are based at the following institutions.
 
 - **Fachbereich Physik and Landesforschungszentrum OPTIMAS**, Rheinland-Pfälzische Technische
   Universität Kaiserslautern-Landau (**RPTU**), Kaiserslautern, Germany
@@ -78,13 +80,8 @@ magnonics at:
 
 ## Scientific heritage & related micromagnetic software
 
-FullMag builds upon decades of pioneering open-source micromagnetics and computational spintronics
-software. While FullMag implements an independent canonical model (`ProblemIR`, explicit capability
-planning, Rust/C++17/CUDA FDM & FEM solvers, live HTTP/WebSocket `fullmag.live` sessions, and the
-browser Control Room), its numerical conventions, user workflows, standard-problem cross-checks,
-and physics scope are directly inspired by the packages below. External reference codes maintained
-alongside the repository are used strictly for clean-room traceability and independent benchmark
-cross-validation — **without claiming solver code reuse or implicit cross-solver parity**.
+These projects influenced FullMag's numerical conventions, scripting tools
+and benchmark choices. The table links each project to its original references.
 
 | Software package | Key contribution to computational micromagnetics | Influence on FullMag | Reference |
 |---|---|---|---|
@@ -99,8 +96,8 @@ cross-validation — **without claiming solver code reuse or implicit cross-solv
 
 ### Foundational open-source numerical infrastructure
 
-FullMag's finite-element, meshing, linear-algebra, spectral, and visualization lanes rely on and
-thank the maintainers of:
+We thank the maintainers of the following libraries and the authors of
+the numerical methods used in FullMag.
 
 - **MFEM**, **hypre**, and **libCEED** — high-order modular finite-element discretizations, scalable algebraic multigrid preconditioning, and GPU operator execution [^13].
 - **NVIDIA CUDA**, **cuFFT**, **cuDSS**, and **CUB** — batched real-to-complex demagnetization FFTs, factor-once GPU direct sparse solvers for Poisson/FEM-BEM/PBC/driven-response/multiphysics systems, and cooperative device reductions.

@@ -9,19 +9,14 @@ owner: fullmag-public-docs
 (public-docs-validation-mumag-standard-problems)=
 # µMAG Standard Problems
 
-µMAG standard problems and external-solver community harnesses benchmark FullMag against published
-reference trajectories and spectra. This page covers **NIST µMAG Standard Problem 4** (SP4, FEM and
-FDM), **bounded µMAG Standard Problem 5** (SP5, FDM CPU/CUDA FP64 fixed-step `converged_demag` and
-diagnostic FEM), and the **COMSOL-aligned nonzero-$k$ spin-wave dispersion harness**.
+Standard Problem 4 tests field-driven reversal. Standard Problem 5 tests
+current-driven vortex motion. The last section describes a separate
+comparison of spin-wave frequencies with COMSOL.
 
 ## µMAG Standard Problem 4 (SP4)
 
-> **Dedicated comparative article:** For the complete publication-grade comparative analysis of
-> **FullMag FDM GPU** (`2.5 nm` Newell FFT) versus **FullMag FEM GPU** (`3.0 nm` and `2.0 nm`
-> `all_tet` $P_2$ `cuDSS`) against the **NIST OOMMF** (`1 nm`), **NIST Albuquerque** (`2 nm`–`4 nm`),
-> and **MuMax3** corpora — including governing equations, dual-theme reversal trajectories, 2D
-> midplane spatial snapshots, $P_1 \to P_2$ thin-film convergence, and RTX 4080 SUPER benchmarks —
-> see {doc}`mumag-sp4-fem-fdm-study`.
+The {doc}`comparison study <mumag-sp4-fem-fdm-study>` includes switching
+trajectories, magnetization maps and the effect of refining the FEM mesh.
 
 ### Problem definition
 
@@ -65,7 +60,7 @@ and the managed qualification gate is:
 just verify-fem-standard-problem-4
 ```
 
-### Canonical stage-first SP4 Python authoring pattern
+### Python example for SP4
 
 ```python
 import fullmag as fm
@@ -171,7 +166,7 @@ A companion **14-run `mixed_p1` ($P_1$ scalar potential, `L = 1`, `native`)** 2-
 - **Why $P_2$ is required for thin-film SP4 accuracy (`P1` vs `P2`):** Across both meshes and airboxes, `mixed_p1` ($P_1$) exhibits a persistent ~15% thin-film demagnetization energy deficit ($E_{\mathrm{total}} = 5.33\text{–}5.40 \times 10^{-19}\;\mathrm{J}$ vs $6.23\text{–}6.24 \times 10^{-19}\;\mathrm{J}$ for `all_tet` $P_2$ and $6.298 \times 10^{-19}\;\mathrm{J}$ for FDM/MuMax3; expanding the airbox shifts $E_{\mathrm{total}}$ by `-1.76%` to `-1.83%` and crossings by `-0.38` to `-0.67 ps`), causing `3.15–4.42 ps` early switching (`134.8–134.0 ps` `case-a`, `132.3–131.8 ps` `case-b`) and `max_norm_rms = 4.66–7.93`. Additionally, `coarse` `mixed_p1` CPU (`cpu_poisson_hypre/cg`) fails closed because FullMag's independent Euclidean residual certifier measures `3.536e-12 > rtol = 1e-12`, whereas `coarse` `all_tet` $P_2$ CPU passes `rtol = 1e-12` cleanly.
 
 FDM S-state relaxation matches MuMax3 to $0.03\%$ in total energy. Full FEM time-domain SP4
-qualification (`just verify-fem-standard-problem-4 --qualifying`) truthfully remains
+qualification (`just verify-fem-standard-problem-4 --qualifying`) remains
 **`unvalidated` / `partial`**: Field 2 (`case-b`) on the `baseline` airbox retains a `0.13–0.20 ps`
 phase lead relative to NIST across `coarse` and `medium`, and closing the full 16-run `5 ns` matrix
 across `fine` ($1.5\;\mathrm{nm}$), $P_2$ `expanded` airbox, `5.0 ns` equilibrium tail, zero-crossing
@@ -205,7 +200,7 @@ Using the explicit MuMax3 `DemagAccuracy = 24` full-field reference (`converged_
 | $1.0 \times 10^{-13}$ | $9.7093 \times 10^{-6}$ | $4.3982 \times 10^{-5}$ (**PASS**) | $6.9389 \times 10^{-16}$ (vector RMS $1.14 \times 10^{-16}$) | Identical `10 000` dynamic steps (`12 458` total), `FP64`, `lossy_fallback_used = false` |
 | $5.0 \times 10^{-14}$ | $9.7045 \times 10^{-6}$ | $4.3967 \times 10^{-5}$ (**PASS**) | $7.4940 \times 10^{-16}$ | Exact fixed-step schedule parity, `FP64`, zero fallback |
 
-### Explicit SP5 scope boundaries (what remains open)
+### Limits of the SP5 comparison
 
 - **Literal MuMax3 default-accuracy golden (`DemagAccuracy = 6`):** Reported separately as a known
   failure (`max_component = 2.28e-4 > 1e-4`) isolated to MuMax3's default quadrature approximation
@@ -232,9 +227,9 @@ Using the explicit MuMax3 `DemagAccuracy = 24` full-field reference (`converged_
   | **FEM `thin_film`** $h_{\max} = 6\;\mathrm{nm}$ | `3.6677` (`0.01981`) | `2.7287` | `1.0472` | `3.7759` | `(+0.21863, +0.07540, +0.01836)` | `40 125` |
   | **FEM `thin_film`** $h_{\max} = 4\;\mathrm{nm}$ | `3.6772` (`0.001382`, `m_z = 0.02573`) | **`2.7340`** (`+0.024%`) | `1.1471` | **`3.8811`** (`-1.18%`) | `(+0.23191, +0.09256, +0.02189)` | `55 149` |
 
-  At $h_{\max} = 4\;\mathrm{nm} < \ell_{\mathrm{ex}}$, FEM converges cleanly toward FDM: exchange
+  At $h_{\max} = 4\;\mathrm{nm} < \ell_{\mathrm{ex}}$, the FEM result approaches the FDM result: exchange
   energy agrees to `+0.024%`, total energy to `-1.18%`, and `(-mx, -my, mz)` matches FDM to
-  **`0.0035` L2**, exposing an exact opposite in-plane `(mx, my)` sign convention between canonical
+  **`0.0035` L2**, showing an opposite in-plane `(mx, my)` sign convention between canonical
   `zhang_li.fullmag.v1` (`zl_central_reference_v1`) and MuMax3 `zhang_li.mumax3.v1`
   (`zl_mumax3_central_v1`). On the same PR,
   [`examples/fem_zhang_li_skew_tetra_runtime.py`](https://github.com/MateuszZelent/fullmag/blob/71f759b0598294c768caa9a013f05b6120bf22ba/examples/fem_zhang_li_skew_tetra_runtime.py)

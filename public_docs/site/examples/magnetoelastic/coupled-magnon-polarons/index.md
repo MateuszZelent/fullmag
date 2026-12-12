@@ -9,19 +9,10 @@ owner: fullmag-public-docs
 (public-docs-examples-magnetoelastic-coupled-magnon-polarons)=
 # Coupled magnon–polarons and magnetoelastic benchmarks
 
-This page walks through four coupled magnetoelastic benchmarks from FullMag's `G4`–`G7`
-qualification suite:
-
-1. **Turov–Shavrov frozen-lattice gap (`G4`):** comparing `anisotropy_reference="stress_free"` and
-   `"clamped"` in cubic YIG across all four execution lanes.
-2. **YIG magnon–polaron anticrossing at $5.0\,\mathrm{GHz}$ (`G5`):** distinguishing the single-TA
-   gap ($79.6312\,\mathrm{MHz}$) from the full 3D doublet gap ($112.6155\,\mathrm{MHz}$) and the
-   dark $\mathrm{TA}_-$ mode.
-3. **YIG/GGG acoustic transmission and HBAR cavity (`G6`):** passive Fresnel reflection/transmission,
-   directional wave decomposition $u_\pm(z)$, Mason overtone resonances, and coupled
-   `FrequencyResponse`.
-4. **Melcher rotational birefringence (`G7`):** exact cancellation at $B_2 = K_{u1}$, semi-discrete
-   power balance, and total angular momentum conservation $\mathbf{L}_{\mathrm{lat}} + \mathbf{S}_{\mathrm{spin}}$.
+First compare stress-free and clamped yttrium iron garnet (YIG).
+Then look at the gap where a spin wave meets a transverse acoustic mode.
+The third example follows the acoustic wave into a GGG substrate. The
+last checks how lattice rotation changes the coupling.
 
 Every numerical result below was executed in double precision (`Float64`) on the compiled native
 FullMag stack (RTX 4080 SUPER `sm_89`, `libgomp.so.1`-only `oneMKL`) using
@@ -48,15 +39,15 @@ frozen-lattice magnetoelastic gap field $H_{\mathrm{me}}^{\mathrm{TS}}$:
 - `anisotropy_reference="clamped"`: $8.535\,\mathrm{A\,m^{-1}}$ ($0.300\,\mathrm{MHz}$) along
   $[001]$ and $36.040\,\mathrm{A\,m^{-1}}$ ($1.268\,\mathrm{MHz}$) along $[111]$.
 
-### Stage-first Python script (`G4` setup)
+### Python example (`G4` setup)
 
 ```python
-# %% Stage-first YIG Turov-Shavrov frozen-lattice gap study
+# %% YIG Turov-Shavrov frozen-lattice gap study
 import fullmag as fm
 
 study = fm.study("yig_turov_shavrov_gap")
-study.engine("fdm")                      # switch to "fem" with study.objects.mesh.defaults(...)
-study.device("gpu", precision="double")  # or "cpu"
+study.engine("fdm")
+study.device("gpu", precision="double")
 study.mode("strict")
 study.cell(10e-9, 10e-9, 10e-9)
 
@@ -195,8 +186,8 @@ $\mathbf{k} \parallel \hat{\mathbf{x}}$. Setting `include_rotation=True` (the de
 
 ## 5. Reproducing the qualification scripts
 
-All `G1`–`G8` benchmarks can be run directly from the repository root against a compiled native
-FullMag build:
+Run the four checks (`G4`–`G7`) from the repository root in an environment
+with the native solvers available.
 
 ```bash
 python3 examples/validation/magnetoelastic_g4_turov_shavrov_gap.py
