@@ -14,6 +14,10 @@ import {
   type ExecutionLane,
   type PortalStreamMessage,
   type ProvisionerCheckoutInfo,
+  type ProvisionJobLane,
+  type ProvisionJobRecord,
+  type ProvisionSlotRecord,
+  type ProvisionSlotState,
   type ReconcileAttemptInput,
   type ReferenceArtifactInput,
   type RenderVariantsRequest,
@@ -39,6 +43,7 @@ import {
   analyzeMx3Source,
   ForbiddenError,
   getPlannerCapabilityMatrix,
+  NotFoundError,
   renderVariantPlan,
   TestLabError,
   TestLabStore,
@@ -80,6 +85,204 @@ export interface PortalServerOptions {
   readonly hubUpdater?: HubUpdaterController;
   readonly catalogEntries?: readonly DeclarativeCatalogEntry[];
   readonly fetchImpl?: typeof fetch;
+}
+
+export type FastRpcKind = "translate_mx3" | "git_diff_files";
+
+export interface DispatchFastRpcOptions {
+  readonly nodeId?: string | null;
+  readonly rpcKind: FastRpcKind;
+  readonly payload: Record<string, unknown>;
+  readonly timeoutMs?: number;
+  readonly priority?: number;
+}
+
+const ALL_PROVISION_JOB_LANES: readonly ProvisionJobLane[] = [
+  "fast_rpc",
+  "cleanup",
+  "reconcile",
+  "build_up",
+];
+const VALID_PROVISION_JOB_LANE_SET: ReadonlySet<string> = new Set(ALL_PROVISION_JOB_LANES);
+const VALID_PROVISION_SLOT_STATE_SET: ReadonlySet<string> = new Set<ProvisionSlotState>([
+  "empty",
+  "preparing",
+  "warm_idle",
+  "promoting_frontend",
+  "leased",
+  "resetting",
+  "evicting",
+  "quarantined_blocked",
+]);
+const LEGACY_PROVISION_PAYLOAD_KEYS = [
+  "worker_id",
+  "checkout_id",
+  "target_commit",
+  "needs_frontend",
+  "mode",
+  "gpu_access",
+  "repo_suite_key",
+  "repo_suite_command",
+  "repo_suite_image",
+  "exec_payload",
+  "ephemeral_dir",
+  "backend_container",
+  "attached_network",
+  "attached_container",
+] as const;
+
+function extractLegacyProvisionPayloadOverlay(payload: Record<string, unknown>): Record<string, unknown> {
+  const overlay: Record<string, unknown> = {};
+  for (const key of LEGACY_PROVISION_PAYLOAD_KEYS) {
+    if (key in payload) {
+      overlay[key] = payload[key];
+    }
+  }
+  return overlay;
+}
+
+function formatProvisionerJobResponse(record: ProvisionJobRecord): Record<string, unknown> {
+  return {
+    ...extractLegacyProvisionPayloadOverlay(record.payload),
+    ...record,
+  };
+}
+
+function formatWorkerProvisionJobResponse(record: ProvisionJobRecord): Record<string, unknown> {
+  const legacyStatus: "pending" | "running" | "ready" | "failed" =
+    record.status === "queued"
+      ? "pending"
+      : record.status === "claimed"
+        ? "running"
+        : record.status === "completed"
+          ? "ready"
+          : "failed";
+  return {
+    ...extractLegacyProvisionPayloadOverlay(record.payload),
+    job_id: record.job_id,
+    attempt_id: record.attempt_id,
+    node_id: record.node_id,
+    lane: record.lane,
+    priority: record.priority,
+    slot_id: record.slot_id,
+    requested_commit_sha: record.requested_commit_sha,
+    status: legacyStatus,
+    v4_status: record.status,
+    result: record.result,
+    error: record.error_detail ?? record.error_code ?? null,
+    error_code: record.error_code,
+    error_detail: record.error_detail,
+    created_at: record.created_at,
+    updated_at: record.updated_at,
+    finished_at: record.finished_at,
+  };
+}
+
+export async function dispatchFastRpcToProvisioner(
+  store: TestLabStore,
+  options: DispatchFastRpcOptions,
+): Promise<Record<string, unknown>> {
+  if (options.rpcKind !== "translate_mx3" && options.rpcKind !== "git_diff_files") {
+    throw new ValidationError(`Nieobsługiwany typ fast_rpc: '${String(options.rpcKind)}'.`);
+  }
+  if (!isPlainRecord(options.payload)) {
+    throw new ValidationError("Pole payload dla fast_rpc musi być obiektem JSON.");
+  }
+  const explicitNodeId =
+    typeof options.nodeId === "string" && options.nodeId.trim().length > 0 ? options.nodeId.trim() : null;
+  const targetNodeId =
+    explicitNodeId ?? store.listRunnerNodes().find((n) => n.status === "online")?.node_id ?? null;
+  if (!targetNodeId) {
+    throw new TestLabError(
+      503,
+      "PROVISIONER_OFFLINE",
+      "Brak aktywnego węzła provisionera do obsługi wywołania fast_rpc.",
+    );
+  }
+
+  let timeoutMs = 15_000;
+  if (options.timeoutMs !== undefined) {
+    if (typeof options.timeoutMs !== "number" || !Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
+      throw new ValidationError("Pole timeoutMs dla fast_rpc musi być dodatnią liczbą milisekund.");
+    }
+    timeoutMs = Math.min(60_000, Math.max(1, Math.trunc(options.timeoutMs)));
+  }
+
+  return new Promise<Record<string, unknown>>((resolve, reject) => {
+    let settled = false;
+    let jobId: string | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      unsubscribe();
+    };
+
+    const inspectJob = (candidate?: ProvisionJobRecord | null) => {
+      if (settled) return;
+      const current = candidate ?? (jobId ? store.getProvisionJob(jobId) : null);
+      if (!current) return;
+      if (current.status === "completed") {
+        settled = true;
+        cleanup();
+        resolve(current.result ?? {});
+      } else if (current.status === "failed" || current.status === "cancelled") {
+        settled = true;
+        cleanup();
+        reject(
+          new TestLabError(
+            502,
+            current.error_code ?? "FAST_RPC_FAILED",
+            current.error_detail ?? `Zadanie fast_rpc '${options.rpcKind}' zakończyło się błędem.`,
+          ),
+        );
+      }
+    };
+
+    const unsubscribe = store.subscribe((msg: PortalStreamMessage) => {
+      if (settled || msg.type !== "worker.updated" || !isPlainRecord(msg.payload)) return;
+      if (msg.payload.kind !== "provision_job.updated") return;
+      const evtJob = msg.payload.job as ProvisionJobRecord | undefined;
+      if (jobId && evtJob && evtJob.job_id !== jobId) return;
+      inspectJob(evtJob);
+    });
+
+    try {
+      const enqueued = store.enqueueProvisionJob({
+        node_id: targetNodeId,
+        lane: "fast_rpc",
+        priority: options.priority ?? 200,
+        payload: {
+          ...options.payload,
+          rpc_kind: options.rpcKind,
+        },
+      });
+      jobId = enqueued.job_id;
+    } catch (err) {
+      settled = true;
+      unsubscribe();
+      reject(err);
+      return;
+    }
+
+    inspectJob();
+    if (settled) return;
+
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      unsubscribe();
+      const timeoutMsg = `Przekroczono limit czasu (${timeoutMs} ms) oczekiwania na fast_rpc '${options.rpcKind}' na węźle '${targetNodeId}'.`;
+      if (jobId) {
+        store.cancelProvisionJob(jobId, "FAST_RPC_TIMEOUT", timeoutMsg);
+      }
+      reject(new TestLabError(504, "FAST_RPC_TIMEOUT", timeoutMsg));
+    }, timeoutMs);
+    timer.unref?.();
+  });
 }
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -575,7 +778,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     }
   }
 
-  // Outbound-pull host Provisioner hub (zero inbound firewall or docker.sock needed inside containers!)
+  // Outbound-pull host Provisioner hub (SQLite-persisted 4-lane provision_jobs & provision_slots)
   interface ProvisionExecFile {
     readonly path: string;
     readonly content_base64: string;
@@ -586,30 +789,6 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     readonly env: Readonly<Record<string, string>>;
     readonly timeout_s: number;
   }
-  interface ProvisionJob {
-    job_id: string;
-    attempt_id: string;
-    worker_id: string;
-    node_id: string | null;
-    checkout_id: string;
-    target_commit: string | null;
-    needs_frontend: boolean;
-    mode: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite" | "exec_solver";
-    gpu_access: "auto" | "disabled" | "required";
-    repo_suite_key: string | null;
-    repo_suite_command: readonly string[] | null;
-    repo_suite_image: string | null;
-    exec_payload: ProvisionExecPayload | null;
-    ephemeral_dir: string | null;
-    backend_container: string | null;
-    attached_network: string | null;
-    attached_container: string | null;
-    status: "pending" | "running" | "ready" | "failed";
-    result: Record<string, unknown> | null;
-    error: string | null;
-    created_at: string;
-    updated_at: string;
-  }
   const EXEC_SOLVER_SAFE_ENV_RE =
     /^(?:FULLMAGVALID_[A-Z0-9_]+|TESTLAB_[A-Z0-9_]+|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|PYTHONUNBUFFERED)$/;
   const isSafeExecRelPath = (rel: string): boolean => {
@@ -618,36 +797,6 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     }
     const parts = rel.split("/");
     return parts.every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
-  };
-  interface AttemptProvisionRecord {
-    readonly node_id: string | null;
-    readonly backend_container: string | null;
-    readonly ephemeral_dir: string | null;
-    readonly attached_network: string | null;
-    readonly attached_container: string | null;
-  }
-  const provisionJobs = new Map<string, ProvisionJob>();
-  const attemptProvisionRecords = new Map<string, AttemptProvisionRecord>();
-  let provisionSeq = 0;
-
-  const pruneProvisionMaps = () => {
-    if (provisionJobs.size <= 400) return;
-    const cutoff = Date.now() - 60 * 60 * 1000;
-    for (const [id, job] of provisionJobs) {
-      if ((job.status === "ready" || job.status === "failed") && Date.parse(job.updated_at) < cutoff) {
-        provisionJobs.delete(id);
-      }
-    }
-    while (provisionJobs.size > 500) {
-      const oldest = provisionJobs.keys().next().value;
-      if (!oldest) break;
-      provisionJobs.delete(oldest);
-    }
-    while (attemptProvisionRecords.size > 500) {
-      const oldest = attemptProvisionRecords.keys().next().value;
-      if (!oldest) break;
-      attemptProvisionRecords.delete(oldest);
-    }
   };
 
   const authenticateProvisioner = (req: IncomingMessage): void => {
@@ -714,6 +863,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     }
 
     const unsubscribe = store.subscribe((msg: PortalStreamMessage) => {
+      if (
+        msg.type === "worker.updated" &&
+        isPlainRecord(msg.payload) &&
+        (msg.payload.kind === "provision_job.updated" || msg.payload.kind === "provision_slot.updated")
+      ) {
+        return;
+      }
       if (filterRunId && msg.lab_run_id !== filterRunId) return;
       writeEvent(msg.type, msg);
     });
@@ -908,7 +1064,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             pathname === "/api/provisioner/heartbeat" ||
             pathname === "/api/provisioner/claim" ||
             pathname === "/api/provisioner/remote-snapshot" ||
-            /^\/api\/provisioner\/jobs\/[^/]+\/(?:logs|complete)$/.test(pathname);
+            pathname === "/api/provisioner/slots" ||
+            pathname === "/api/provisioner/slots/sync" ||
+            /^\/api\/provisioner\/jobs\/[^/]+\/(?:heartbeat|logs|complete)$/.test(pathname);
           const isWorkerMachineRoute = pathname.startsWith("/api/workers/");
           const isCiIngestRoute = method === "POST" && pathname === "/api/ingest/runs";
           const isReadOrReporterRoute =
@@ -1186,27 +1344,201 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           if (method === "POST" && pathname === "/api/provisioner/claim") {
             authenticateProvisioner(req);
-            const body = await readJsonBody<{ node_id?: string }>(req);
-            const claimingNodeId = body.node_id?.trim() || null;
-            const pending = Array.from(provisionJobs.values()).find(
-              (j) =>
-                j.status === "pending" &&
-                (j.node_id === null || (claimingNodeId !== null && j.node_id === claimingNodeId)),
-            );
-            if (!pending) {
+            const body = await readJsonBody<{
+              node_id?: string;
+              claimed_by?: string;
+              lanes?: unknown;
+              wait_ms?: unknown;
+              lease_ttl_s?: unknown;
+            }>(req);
+            const onlineNodes = store.listRunnerNodes().filter((n) => n.status === "online");
+            const claimingNodeId =
+              body.node_id?.trim() ||
+              url.searchParams.get("node_id")?.trim() ||
+              onlineNodes[0]?.node_id ||
+              "default-node";
+            const claimedBy =
+              body.claimed_by?.trim() ||
+              url.searchParams.get("claimed_by")?.trim() ||
+              `prov-${claimingNodeId}`;
+
+            let lanes: readonly ProvisionJobLane[] = ALL_PROVISION_JOB_LANES;
+            if (body.lanes !== undefined) {
+              if (!Array.isArray(body.lanes)) {
+                throw new ValidationError("Pole lanes musi być tablicą pasów provisionera.");
+              }
+              const parsedLanes: ProvisionJobLane[] = [];
+              for (const item of body.lanes) {
+                if (typeof item !== "string" || !VALID_PROVISION_JOB_LANE_SET.has(item)) {
+                  throw new ValidationError(`Nieprawidłowy pas zadania provisionera: '${String(item)}'.`);
+                }
+                parsedLanes.push(item as ProvisionJobLane);
+              }
+              lanes = parsedLanes;
+            } else if (url.searchParams.has("lanes")) {
+              const rawQueryLanes = url.searchParams
+                .getAll("lanes")
+                .flatMap((part) => part.split(","))
+                .map((s) => s.trim())
+                .filter(Boolean);
+              const parsedLanes: ProvisionJobLane[] = [];
+              for (const item of rawQueryLanes) {
+                if (!VALID_PROVISION_JOB_LANE_SET.has(item)) {
+                  throw new ValidationError(`Nieprawidłowy pas zadania provisionera: '${item}'.`);
+                }
+                parsedLanes.push(item as ProvisionJobLane);
+              }
+              lanes = parsedLanes;
+            }
+
+            let waitMs = 0;
+            const rawWait =
+              body.wait_ms !== undefined
+                ? body.wait_ms
+                : url.searchParams.has("wait_ms")
+                  ? Number(url.searchParams.get("wait_ms"))
+                  : 0;
+            if (rawWait !== undefined && rawWait !== null) {
+              if (typeof rawWait !== "number" || !Number.isFinite(rawWait) || rawWait < 0) {
+                throw new ValidationError("Pole wait_ms musi być liczbą całkowitą z przedziału 0..15000.");
+              }
+              waitMs = Math.min(15_000, Math.trunc(rawWait));
+            }
+
+            let leaseTtlS: number | undefined;
+            const rawTtl =
+              body.lease_ttl_s !== undefined
+                ? body.lease_ttl_s
+                : url.searchParams.has("lease_ttl_s")
+                  ? Number(url.searchParams.get("lease_ttl_s"))
+                  : undefined;
+            if (rawTtl !== undefined && rawTtl !== null) {
+              if (typeof rawTtl !== "number" || !Number.isFinite(rawTtl) || rawTtl <= 0) {
+                throw new ValidationError("Pole lease_ttl_s musi być dodatnią liczbą sekund.");
+              }
+              leaseTtlS = Math.max(1, Math.trunc(rawTtl));
+            }
+
+            store.expireStaleProvisionLeases();
+            const tryClaim = (): ProvisionJobRecord | null =>
+              store.claimNextProvisionJob({
+                node_id: claimingNodeId,
+                lanes,
+                claimed_by: claimedBy,
+                lease_ttl_s: leaseTtlS,
+              });
+
+            const immediate = tryClaim();
+            if (immediate) {
+              sendJson(res, 200, { job: formatProvisionerJobResponse(immediate) });
+              return;
+            }
+            if (waitMs <= 0 || lanes.length === 0) {
               sendNoContent(res);
               return;
             }
-            pending.status = "running";
-            pending.updated_at = new Date().toISOString();
-            sendJson(res, 200, { job: pending });
+
+            const laneFilterSet = new Set<ProvisionJobLane>(lanes);
+            const awaitedJob = await new Promise<ProvisionJobRecord | null>((resolve) => {
+              let settled = false;
+              let timer: ReturnType<typeof setTimeout> | null = null;
+
+              const finish = (job: ProvisionJobRecord | null) => {
+                if (settled) return;
+                settled = true;
+                if (timer !== null) {
+                  clearTimeout(timer);
+                  timer = null;
+                }
+                req.off("close", onAbort);
+                res.off("close", onAbort);
+                unsubscribe();
+                resolve(job);
+              };
+
+              const onAbort = () => finish(null);
+
+              const unsubscribe = store.subscribe((msg: PortalStreamMessage) => {
+                if (settled || res.destroyed || res.writableEnded) return;
+                if (msg.type !== "worker.updated" || !isPlainRecord(msg.payload)) return;
+                if (msg.payload.kind !== "provision_job.updated") return;
+                const evtJob = msg.payload.job as ProvisionJobRecord | undefined;
+                if (
+                  evtJob &&
+                  (evtJob.status !== "queued" ||
+                    evtJob.node_id !== claimingNodeId ||
+                    !laneFilterSet.has(evtJob.lane))
+                ) {
+                  return;
+                }
+                const next = tryClaim();
+                if (next) {
+                  finish(next);
+                }
+              });
+
+              req.once("close", onAbort);
+              res.once("close", onAbort);
+
+              if (!res.destroyed && !res.writableEnded) {
+                const recheck = tryClaim();
+                if (recheck) {
+                  finish(recheck);
+                  return;
+                }
+              }
+
+              timer = setTimeout(() => finish(null), waitMs);
+              timer.unref?.();
+            });
+
+            if (res.destroyed || res.writableEnded) {
+              return;
+            }
+            if (!awaitedJob) {
+              sendNoContent(res);
+              return;
+            }
+            sendJson(res, 200, { job: formatProvisionerJobResponse(awaitedJob) });
+            return;
+          }
+
+          const provJobHeartbeatMatch = pathname.match(/^\/api\/provisioner\/jobs\/([^/]+)\/heartbeat$/);
+          if (method === "POST" && provJobHeartbeatMatch) {
+            authenticateProvisioner(req);
+            const jobId = provJobHeartbeatMatch[1]!;
+            const existing = store.getProvisionJob(jobId);
+            if (!existing) {
+              throw new NotFoundError("Nie znaleziono zadania provisionera.");
+            }
+            const body = await readJsonBody<{
+              claimed_by?: string;
+              lease_ttl_s?: number;
+              log_lines?: unknown;
+            }>(req);
+            if (body.log_lines !== undefined && !Array.isArray(body.log_lines)) {
+              throw new ValidationError("Pole log_lines musi być tablicą ciągów znaków.");
+            }
+            const claimedBy =
+              typeof body.claimed_by === "string" && body.claimed_by.trim().length > 0
+                ? body.claimed_by.trim()
+                : (existing.claimed_by ?? `prov-${existing.node_id}`);
+            const updated = store.heartbeatProvisionJob({
+              job_id: jobId,
+              claimed_by: claimedBy,
+              lease_ttl_s: body.lease_ttl_s,
+              log_lines: Array.isArray(body.log_lines)
+                ? body.log_lines.map((line) => String(line ?? ""))
+                : undefined,
+            });
+            sendJson(res, 200, { ok: true, job: formatProvisionerJobResponse(updated) });
             return;
           }
 
           const provJobLogsMatch = pathname.match(/^\/api\/provisioner\/jobs\/([^/]+)\/logs$/);
           if (method === "POST" && provJobLogsMatch) {
             authenticateProvisioner(req);
-            const job = provisionJobs.get(provJobLogsMatch[1]!);
+            const job = store.getProvisionJob(provJobLogsMatch[1]!);
             if (!job) {
               sendJson(res, 404, { error: "Nie znaleziono zadania provisionera.", code: "NOT_FOUND" });
               return;
@@ -1214,7 +1546,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const body = await readJsonBody<{
               lines: Array<{ stage_key?: string; stream?: "build" | "system" | "stderr" | "stdout"; line: string }>;
             }>(req);
-            const entries = store.appendProvisionerLogs(job.attempt_id, body.lines ?? []);
+            const entries = job.attempt_id ? store.appendProvisionerLogs(job.attempt_id, body.lines ?? []) : [];
             sendJson(res, 200, { count: entries.length });
             return;
           }
@@ -1222,49 +1554,131 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           const provJobCompleteMatch = pathname.match(/^\/api\/provisioner\/jobs\/([^/]+)\/complete$/);
           if (method === "POST" && provJobCompleteMatch) {
             authenticateProvisioner(req);
-            const job = provisionJobs.get(provJobCompleteMatch[1]!);
-            if (!job) {
+            const jobId = provJobCompleteMatch[1]!;
+            const existing = store.getProvisionJob(jobId);
+            if (!existing) {
               sendJson(res, 404, { error: "Nie znaleziono zadania provisionera.", code: "NOT_FOUND" });
               return;
             }
             const body = await readJsonBody<{
-              status: "ready" | "failed";
-              result?: Record<string, unknown>;
-              error?: string;
+              claimed_by?: string;
+              status?: "completed" | "ready" | "failed";
+              result?: Record<string, unknown> | null;
+              error_code?: string | null;
+              error_detail?: string | null;
+              error?: string | null;
             }>(req, 16 * 1024 * 1024);
-            job.status = body.status === "ready" ? "ready" : "failed";
-            job.result = body.result ?? null;
-            job.error = body.error ?? null;
-            job.updated_at = new Date().toISOString();
-            if (
-              job.status === "ready" &&
-              (job.mode === "reuse_or_build" || job.mode === "rebuild") &&
-              job.result
-            ) {
-              const r = job.result;
-              attemptProvisionRecords.set(job.attempt_id, {
-                node_id: job.node_id,
-                backend_container:
-                  typeof r.backend_container === "string" && r.backend_container.trim()
-                    ? r.backend_container.trim()
-                    : null,
-                ephemeral_dir:
-                  typeof r.ephemeral_dir === "string" && r.ephemeral_dir.trim()
-                    ? r.ephemeral_dir.trim()
-                    : null,
-                attached_network:
-                  typeof r.attached_network === "string" && r.attached_network.trim()
-                    ? r.attached_network.trim()
-                    : null,
-                attached_container:
-                  typeof r.attached_container === "string" && r.attached_container.trim()
-                    ? r.attached_container.trim()
-                    : null,
-              });
-            } else if (job.mode === "cleanup" && job.status === "ready") {
-              attemptProvisionRecords.delete(job.attempt_id);
+            let normalizedStatus: "completed" | "failed";
+            if (body.status === "completed" || body.status === "ready") {
+              normalizedStatus = "completed";
+            } else if (body.status === "failed") {
+              normalizedStatus = "failed";
+            } else {
+              throw new ValidationError("Pole status musi mieć wartość 'completed' (lub 'ready') albo 'failed'.");
             }
-            sendJson(res, 200, { job });
+            const claimedBy =
+              typeof body.claimed_by === "string" && body.claimed_by.trim().length > 0
+                ? body.claimed_by.trim()
+                : (existing.claimed_by ?? `prov-${existing.node_id}`);
+            const updated = store.completeProvisionJob({
+              job_id: jobId,
+              claimed_by: claimedBy,
+              status: normalizedStatus,
+              result: body.result ?? null,
+              error_code: body.error_code ?? null,
+              error_detail: body.error_detail ?? body.error ?? null,
+            });
+            sendJson(res, 200, { ok: true, job: formatProvisionerJobResponse(updated) });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/provisioner/slots/sync") {
+            authenticateProvisioner(req);
+            const body = await readJsonBody<Record<string, unknown>>(req);
+            const defaultNodeId = typeof body.node_id === "string" ? body.node_id.trim() : "";
+            const rawSlots: unknown[] = Array.isArray(body.slots)
+              ? body.slots
+              : isPlainRecord(body.slot)
+                ? [body.slot]
+                : typeof body.slot_id === "string"
+                  ? [body]
+                  : (() => {
+                      throw new ValidationError("Wymagane pole slots (tablica) lub obiekt slot.");
+                    })();
+            const now = new Date().toISOString();
+            const upserted: ProvisionSlotRecord[] = [];
+            for (let i = 0; i < rawSlots.length; i += 1) {
+              const raw = rawSlots[i];
+              if (!isPlainRecord(raw)) {
+                throw new ValidationError(`Element slots[${i}] musi być obiektem JSON.`);
+              }
+              const slotNodeId =
+                typeof raw.node_id === "string" && raw.node_id.trim().length > 0
+                  ? raw.node_id.trim()
+                  : defaultNodeId;
+              const slotId = typeof raw.slot_id === "string" ? raw.slot_id.trim() : "";
+              const composeProject =
+                typeof raw.compose_project === "string" && raw.compose_project.trim().length > 0
+                  ? raw.compose_project.trim()
+                  : slotId
+                    ? `fullmag-worktree-${slotId}`
+                    : "";
+              const stateStr = typeof raw.state === "string" ? raw.state.trim() : "";
+              if (!VALID_PROVISION_SLOT_STATE_SET.has(stateStr)) {
+                throw new ValidationError(`Nieprawidłowy stan slotu slots[${i}].state: '${stateStr}'.`);
+              }
+              upserted.push(
+                store.upsertProvisionSlot({
+                  node_id: slotNodeId,
+                  slot_id: slotId,
+                  compose_project: composeProject,
+                  state: stateStr as ProvisionSlotState,
+                  current_commit_sha:
+                    typeof raw.current_commit_sha === "string" ? raw.current_commit_sha : null,
+                  frontend_ready: raw.frontend_ready === true || raw.frontend_ready === 1,
+                  leased_attempt_id:
+                    typeof raw.leased_attempt_id === "string" ? raw.leased_attempt_id : null,
+                  leased_recorder_session_id:
+                    typeof raw.leased_recorder_session_id === "string"
+                      ? raw.leased_recorder_session_id
+                      : null,
+                  free_disk_bytes:
+                    typeof raw.free_disk_bytes === "number" && Number.isFinite(raw.free_disk_bytes)
+                      ? raw.free_disk_bytes
+                      : null,
+                  block_reason: typeof raw.block_reason === "string" ? raw.block_reason : null,
+                  updated_at: typeof raw.updated_at === "string" && raw.updated_at.trim() ? raw.updated_at : now,
+                }),
+              );
+            }
+            sendJson(res, 200, { ok: true, slots: upserted });
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/provisioner/slots") {
+            const authHeader = readHeaderString(req, "authorization");
+            if (authHeader) {
+              let authorizedByProvisioner = false;
+              try {
+                authenticateProvisioner(req);
+                authorizedByProvisioner = true;
+              } catch (provErr) {
+                const rawBearer = authHeader.startsWith("Bearer ")
+                  ? authHeader.slice("Bearer ".length).trim()
+                  : "";
+                if (rawBearer && store.resolveApiToken(rawBearer)) {
+                  auth.requireAuthenticatedPrincipal(req);
+                  authorizedByProvisioner = true;
+                }
+                if (!authorizedByProvisioner) {
+                  throw provErr;
+                }
+              }
+            } else {
+              auth.requireAuthenticatedPrincipal(req);
+            }
+            const nodeIdParam = url.searchParams.get("node_id")?.trim() || undefined;
+            sendJson(res, 200, { slots: store.listProvisionSlots(nodeIdParam) });
             return;
           }
 
@@ -2698,10 +3112,11 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               repoSuiteImage = catalogEntry.docker_image ?? "python:3.12-slim";
             }
             // Server-owned container/workspace enforcement: never trust worker-supplied container/network/path targets.
-            // Both cleanup and exec_solver are bound strictly to exact resources recorded by the host provisioner for this attempt.
+            // Both cleanup and exec_solver are bound strictly to exact resources recorded in SQLite for this attempt.
+            const attemptId = workerProvisionCreateMatch[1]!;
             const recordedProvision =
               provMode === "cleanup" || provMode === "exec_solver"
-                ? attemptProvisionRecords.get(workerProvisionCreateMatch[1]!) ?? null
+                ? store.getActiveAttemptProvisionTarget(attemptId)
                 : null;
             let execPayload: ProvisionExecPayload | null = null;
             if (provMode === "exec_solver") {
@@ -2751,74 +3166,74 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 timeout_s: timeoutS,
               };
             }
+            const fallbackNodeId = requestedNodeId ?? onlineNodes[0]!.node_id;
+            const checkoutId = String(body.checkout_id || "master").trim();
             if (provMode === "cleanup" && !recordedProvision) {
-              const jobId = `prov_${Date.now().toString(36)}_${++provisionSeq}`;
-              const now = new Date().toISOString();
-              const noopJob: ProvisionJob = {
-                job_id: jobId,
-                attempt_id: workerProvisionCreateMatch[1]!,
-                worker_id: binding.worker_id,
-                node_id: requestedNodeId,
-                checkout_id: String(body.checkout_id || "master").trim(),
-                target_commit: null,
-                needs_frontend: false,
-                mode: "cleanup",
-                gpu_access: "auto",
-                repo_suite_key: null,
-                repo_suite_command: null,
-                repo_suite_image: null,
-                exec_payload: null,
-                ephemeral_dir: null,
-                backend_container: null,
-                attached_network: null,
-                attached_container: null,
-                status: "ready",
+              const finalNoop = store.createCompletedNoopProvisionJob({
+                attempt_id: attemptId,
+                node_id: fallbackNodeId,
+                lane: "cleanup",
+                priority: 100,
+                payload: {
+                  worker_id: binding.worker_id,
+                  checkout_id: checkoutId,
+                  target_commit: null,
+                  needs_frontend: false,
+                  mode: "cleanup",
+                  gpu_access: "auto",
+                  repo_suite_key: null,
+                  repo_suite_command: null,
+                  repo_suite_image: null,
+                  exec_payload: null,
+                  ephemeral_dir: null,
+                  backend_container: null,
+                  attached_network: null,
+                  attached_container: null,
+                  noop: true,
+                },
                 result: { cleaned: false, detached_network: false, noop: true },
-                error: null,
-                created_at: now,
-                updated_at: now,
-              };
-              pruneProvisionMaps();
-              provisionJobs.set(jobId, noopJob);
-              sendJson(res, 202, { job: noopJob });
+              });
+              sendJson(res, 202, { job: formatWorkerProvisionJobResponse(finalNoop) });
               return;
             }
-            const jobId = `prov_${Date.now().toString(36)}_${++provisionSeq}`;
-            const now = new Date().toISOString();
             const usesRecordedTarget = provMode === "cleanup" || provMode === "exec_solver";
-            const job: ProvisionJob = {
-              job_id: jobId,
-              attempt_id: workerProvisionCreateMatch[1]!,
-              worker_id: binding.worker_id,
-              node_id: usesRecordedTarget ? (recordedProvision?.node_id ?? requestedNodeId) : requestedNodeId,
-              checkout_id: String(body.checkout_id || "master").trim(),
-              target_commit:
-                typeof body.target_commit === "string" && body.target_commit.trim()
-                  ? body.target_commit.trim().toLowerCase()
-                  : null,
-              needs_frontend: provMode === "exec_solver" ? false : body.needs_frontend !== false,
-              mode: provMode,
-              gpu_access:
-                body.gpu_access === "disabled" || body.gpu_access === "required"
-                  ? body.gpu_access
-                  : "auto",
-              repo_suite_key: repoSuiteKey,
-              repo_suite_command: repoSuiteCommand,
-              repo_suite_image: repoSuiteImage,
-              exec_payload: execPayload,
-              ephemeral_dir: usesRecordedTarget ? (recordedProvision?.ephemeral_dir ?? null) : null,
-              backend_container: usesRecordedTarget ? (recordedProvision?.backend_container ?? null) : null,
-              attached_network: provMode === "cleanup" ? (recordedProvision?.attached_network ?? null) : null,
-              attached_container: provMode === "cleanup" ? (recordedProvision?.attached_container ?? null) : null,
-              status: "pending",
-              result: null,
-              error: null,
-              created_at: now,
-              updated_at: now,
-            };
-            pruneProvisionMaps();
-            provisionJobs.set(jobId, job);
-            sendJson(res, 202, { job });
+            const effectiveNodeId = usesRecordedTarget
+              ? (recordedProvision?.node_id ?? fallbackNodeId)
+              : fallbackNodeId;
+            const targetCommit =
+              typeof body.target_commit === "string" && body.target_commit.trim()
+                ? body.target_commit.trim().toLowerCase()
+                : null;
+            const lane: ProvisionJobLane = provMode === "cleanup" ? "cleanup" : "build_up";
+            const priority = provMode === "cleanup" ? 100 : provMode === "exec_solver" ? 80 : 50;
+            const enqueued = store.enqueueProvisionJob({
+              attempt_id: attemptId,
+              node_id: effectiveNodeId,
+              lane,
+              priority,
+              slot_id: usesRecordedTarget ? (recordedProvision?.slot_id ?? null) : null,
+              requested_commit_sha: targetCommit,
+              payload: {
+                worker_id: binding.worker_id,
+                checkout_id: checkoutId,
+                target_commit: targetCommit,
+                needs_frontend: provMode === "exec_solver" ? false : body.needs_frontend !== false,
+                mode: provMode,
+                gpu_access:
+                  body.gpu_access === "disabled" || body.gpu_access === "required"
+                    ? body.gpu_access
+                    : "auto",
+                repo_suite_key: repoSuiteKey,
+                repo_suite_command: repoSuiteCommand,
+                repo_suite_image: repoSuiteImage,
+                exec_payload: execPayload,
+                ephemeral_dir: usesRecordedTarget ? (recordedProvision?.ephemeral_dir ?? null) : null,
+                backend_container: usesRecordedTarget ? (recordedProvision?.backend_container ?? null) : null,
+                attached_network: provMode === "cleanup" ? (recordedProvision?.attached_network ?? null) : null,
+                attached_container: provMode === "cleanup" ? (recordedProvision?.attached_container ?? null) : null,
+              },
+            });
+            sendJson(res, 202, { job: formatWorkerProvisionJobResponse(enqueued) });
             return;
           }
 
@@ -2827,16 +3242,16 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           );
           if (method === "GET" && workerProvisionGetMatch) {
             const binding = authenticateWorker(req);
-            const job = provisionJobs.get(workerProvisionGetMatch[2]!);
+            const job = store.getProvisionJob(workerProvisionGetMatch[2]!);
             if (
               !job ||
               job.attempt_id !== workerProvisionGetMatch[1] ||
-              job.worker_id !== binding.worker_id
+              job.payload.worker_id !== binding.worker_id
             ) {
               sendJson(res, 404, { error: "Nie znaleziono zadania provisionera.", code: "NOT_FOUND" });
               return;
             }
-            sendJson(res, 200, { job });
+            sendJson(res, 200, { job: formatWorkerProvisionJobResponse(job) });
             return;
           }
 

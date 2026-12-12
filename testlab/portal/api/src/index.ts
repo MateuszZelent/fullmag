@@ -6,3 +6,10 @@ export * from "./github-sync.js";
 export * from "./hub-updater.js";
 export * from "./security.js";
 export * from "./server.js";
+export {
+  createPortalServer,
+  dispatchFastRpcToProvisioner,
+  type DispatchFastRpcOptions,
+  type FastRpcKind,
+  type PortalServerOptions,
+} from "./server.js";

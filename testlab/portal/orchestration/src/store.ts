@@ -99,6 +99,11 @@ import {
   type ProductArea,
   type ProvenanceCompleteness,
   type ProvisionerCheckoutInfo,
+  type ProvisionJobLane,
+  type ProvisionJobRecord,
+  type ProvisionJobStatus,
+  type ProvisionSlotRecord,
+  type ProvisionSlotState,
   type RbacRole,
   type ReconcileAttemptInput,
   type ReferenceArtifactInput,
@@ -920,6 +925,126 @@ const VALID_LOG_STREAMS: ReadonlySet<AttemptLogStream> = new Set([
   "stderr",
   "verify",
 ]);
+const VALID_PROVISION_JOB_LANES: ReadonlySet<ProvisionJobLane> = new Set([
+  "build_up",
+  "cleanup",
+  "reconcile",
+  "fast_rpc",
+]);
+const VALID_PROVISION_SLOT_STATES: ReadonlySet<ProvisionSlotState> = new Set([
+  "empty",
+  "preparing",
+  "warm_idle",
+  "promoting_frontend",
+  "leased",
+  "resetting",
+  "evicting",
+  "quarantined_blocked",
+]);
+
+function defaultProvisionJobPriority(lane: ProvisionJobLane): number {
+  switch (lane) {
+    case "fast_rpc":
+      return 200;
+    case "cleanup":
+    case "reconcile":
+      return 100;
+    case "build_up":
+      return 50;
+  }
+}
+
+function defaultProvisionLeaseTtlSeconds(lane: ProvisionJobLane): number {
+  switch (lane) {
+    case "fast_rpc":
+      return 15;
+    case "cleanup":
+    case "reconcile":
+      return 60;
+    case "build_up":
+      return 120;
+  }
+}
+
+function parsePlainJsonObject(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== "string" || raw.trim().length === 0) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+function parsePlainJsonObjectOrNull(raw: unknown): Record<string, unknown> | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== "string" || raw.trim().length === 0) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function mapProvisionJobRow(row: Record<string, unknown>): ProvisionJobRecord {
+  return {
+    job_id: String(row.job_id),
+    attempt_id: row.attempt_id === null || row.attempt_id === undefined ? null : String(row.attempt_id),
+    node_id: String(row.node_id),
+    lane: String(row.lane) as ProvisionJobLane,
+    priority: Number(row.priority),
+    status: String(row.status) as ProvisionJobStatus,
+    slot_id: row.slot_id === null || row.slot_id === undefined ? null : String(row.slot_id),
+    requested_commit_sha:
+      row.requested_commit_sha === null || row.requested_commit_sha === undefined
+        ? null
+        : String(row.requested_commit_sha),
+    payload: parsePlainJsonObject(row.payload_json),
+    result: parsePlainJsonObjectOrNull(row.result_json),
+    error_code: row.error_code === null || row.error_code === undefined ? null : String(row.error_code),
+    error_detail: row.error_detail === null || row.error_detail === undefined ? null : String(row.error_detail),
+    claimed_by: row.claimed_by === null || row.claimed_by === undefined ? null : String(row.claimed_by),
+    lease_expires_at:
+      row.lease_expires_at === null || row.lease_expires_at === undefined ? null : String(row.lease_expires_at),
+    attempt_count: Number(row.attempt_count ?? 0),
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+    finished_at: row.finished_at === null || row.finished_at === undefined ? null : String(row.finished_at),
+  };
+}
+
+function mapProvisionSlotRow(row: Record<string, unknown>): ProvisionSlotRecord {
+  return {
+    node_id: String(row.node_id),
+    slot_id: String(row.slot_id),
+    compose_project: String(row.compose_project),
+    state: String(row.state) as ProvisionSlotState,
+    current_commit_sha:
+      row.current_commit_sha === null || row.current_commit_sha === undefined
+        ? null
+        : String(row.current_commit_sha),
+    frontend_ready: Number(row.frontend_ready) === 1,
+    leased_attempt_id:
+      row.leased_attempt_id === null || row.leased_attempt_id === undefined
+        ? null
+        : String(row.leased_attempt_id),
+    leased_recorder_session_id:
+      row.leased_recorder_session_id === null || row.leased_recorder_session_id === undefined
+        ? null
+        : String(row.leased_recorder_session_id),
+    free_disk_bytes:
+      row.free_disk_bytes === null || row.free_disk_bytes === undefined ? null : Number(row.free_disk_bytes),
+    block_reason: row.block_reason === null || row.block_reason === undefined ? null : String(row.block_reason),
+    updated_at: String(row.updated_at),
+  };
+}
 
 export class TestLabStore {
   readonly dbPath: string;
@@ -13867,6 +13992,659 @@ export class TestLabStore {
     }
 
     return { created, updated, unchanged };
+  }
+
+  // ── FullMagValid v4: SQLite-persisted 4-lane provision_jobs queue & provision_slots registry ──
+
+  enqueueProvisionJob(input: {
+    attempt_id?: string | null;
+    node_id: string;
+    lane: ProvisionJobLane;
+    priority?: number;
+    slot_id?: string | null;
+    requested_commit_sha?: string | null;
+    payload: Record<string, unknown>;
+  }): ProvisionJobRecord {
+    const nodeId = typeof input.node_id === "string" ? input.node_id.trim() : "";
+    if (!nodeId) {
+      throw new ValidationError("Pole node_id zadania provisionera jest wymagane.");
+    }
+    if (!VALID_PROVISION_JOB_LANES.has(input.lane)) {
+      throw new ValidationError(`Nieprawidłowy pas zadania provisionera: '${String(input.lane)}'.`);
+    }
+    if (typeof input.payload !== "object" || input.payload === null || Array.isArray(input.payload)) {
+      throw new ValidationError("Pole payload zadania provisionera musi być obiektem JSON.");
+    }
+    let priority = defaultProvisionJobPriority(input.lane);
+    if (input.priority !== undefined) {
+      if (typeof input.priority !== "number" || !Number.isFinite(input.priority)) {
+        throw new ValidationError("Pole priority musi być skończoną liczbą całkowitą.");
+      }
+      priority = Math.trunc(input.priority);
+    }
+    const attemptId =
+      typeof input.attempt_id === "string" && input.attempt_id.trim().length > 0
+        ? input.attempt_id.trim()
+        : null;
+    const slotId =
+      typeof input.slot_id === "string" && input.slot_id.trim().length > 0 ? input.slot_id.trim() : null;
+    const requestedCommitSha =
+      typeof input.requested_commit_sha === "string" && input.requested_commit_sha.trim().length > 0
+        ? input.requested_commit_sha.trim().toLowerCase()
+        : null;
+    const payloadJson = JSON.stringify(input.payload);
+    const jobId = `prov_${Date.now().toString(36)}_${randomBytes(6).toString("hex")}`;
+    const now = nowIso();
+
+    return this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO provision_jobs (
+            job_id, attempt_id, node_id, lane, priority, status, slot_id,
+            requested_commit_sha, payload_json, result_json, error_code, error_detail,
+            claimed_by, lease_expires_at, attempt_count, created_at, updated_at, finished_at
+          ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, NULL, NULL, NULL, NULL, NULL, 0, ?, ?, NULL)`,
+        )
+        .run(jobId, attemptId, nodeId, input.lane, priority, slotId, requestedCommitSha, payloadJson, now, now);
+
+      const row = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(jobId) as Record<string, unknown>;
+      const record = mapProvisionJobRow(row);
+      this.emitStream(
+        "worker.updated",
+        { kind: "provision_job.updated", job: record },
+        attemptId ? { attempt_id: attemptId } : undefined,
+      );
+      return record;
+    });
+  }
+
+  createCompletedNoopProvisionJob(input: {
+    attempt_id?: string | null;
+    node_id: string;
+    lane: ProvisionJobLane;
+    priority?: number;
+    payload: Record<string, unknown>;
+    result: Record<string, unknown>;
+  }): ProvisionJobRecord {
+    const nodeId = typeof input.node_id === "string" ? input.node_id.trim() : "";
+    if (!nodeId) {
+      throw new ValidationError("Pole node_id zadania provisionera jest wymagane.");
+    }
+    if (!VALID_PROVISION_JOB_LANES.has(input.lane)) {
+      throw new ValidationError(`Nieprawidłowy pas zadania provisionera: '${String(input.lane)}'.`);
+    }
+    const attemptId =
+      typeof input.attempt_id === "string" && input.attempt_id.trim().length > 0
+        ? input.attempt_id.trim()
+        : null;
+    const priority =
+      typeof input.priority === "number" && Number.isFinite(input.priority)
+        ? Math.trunc(input.priority)
+        : defaultProvisionJobPriority(input.lane);
+    const jobId = `prov_${Date.now().toString(36)}_${randomBytes(6).toString("hex")}`;
+    const now = nowIso();
+    const payloadJson = JSON.stringify(input.payload);
+    const resultJson = JSON.stringify(input.result);
+
+    return this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO provision_jobs (
+            job_id, attempt_id, node_id, lane, priority, status, slot_id,
+            requested_commit_sha, payload_json, result_json, error_code, error_detail,
+            claimed_by, lease_expires_at, attempt_count, created_at, updated_at, finished_at
+          ) VALUES (?, ?, ?, ?, ?, 'completed', NULL, NULL, ?, ?, NULL, NULL, 'hub-noop', NULL, 0, ?, ?, ?)`,
+        )
+        .run(jobId, attemptId, nodeId, input.lane, priority, payloadJson, resultJson, now, now, now);
+
+      const row = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(jobId) as Record<string, unknown>;
+      return mapProvisionJobRow(row);
+    });
+  }
+
+  getProvisionJob(jobId: string): ProvisionJobRecord | null {
+    const trimmed = typeof jobId === "string" ? jobId.trim() : "";
+    if (!trimmed) return null;
+    const row = this.db
+      .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+      .get(trimmed) as Record<string, unknown> | undefined;
+    return row ? mapProvisionJobRow(row) : null;
+  }
+
+  claimNextProvisionJob(input: {
+    node_id: string;
+    lanes: readonly ProvisionJobLane[];
+    claimed_by: string;
+    lease_ttl_s?: number;
+  }): ProvisionJobRecord | null {
+    const nodeId = typeof input.node_id === "string" ? input.node_id.trim() : "";
+    if (!nodeId) {
+      throw new ValidationError("Pole node_id jest wymagane przy pobieraniu zadania provisionera.");
+    }
+    const claimedBy = typeof input.claimed_by === "string" ? input.claimed_by.trim() : "";
+    if (!claimedBy) {
+      throw new ValidationError("Pole claimed_by jest wymagane przy pobieraniu zadania provisionera.");
+    }
+    if (!Array.isArray(input.lanes)) {
+      throw new ValidationError("Pole lanes musi być tablicą pasów provisionera.");
+    }
+    if (input.lanes.length === 0) {
+      return null;
+    }
+    const uniqueLanes: ProvisionJobLane[] = [];
+    for (const lane of input.lanes) {
+      if (!VALID_PROVISION_JOB_LANES.has(lane)) {
+        throw new ValidationError(`Nieprawidłowy pas zadania provisionera: '${String(lane)}'.`);
+      }
+      if (!uniqueLanes.includes(lane)) {
+        uniqueLanes.push(lane);
+      }
+    }
+    let explicitTtlS: number | undefined;
+    if (input.lease_ttl_s !== undefined) {
+      if (typeof input.lease_ttl_s !== "number" || !Number.isFinite(input.lease_ttl_s) || input.lease_ttl_s <= 0) {
+        throw new ValidationError("Pole lease_ttl_s musi być dodatnią liczbą sekund.");
+      }
+      explicitTtlS = Math.max(1, Math.trunc(input.lease_ttl_s));
+    }
+
+    return this.runInTransaction(() => {
+      const placeholders = uniqueLanes.map(() => "?").join(", ");
+      const candidate = this.db
+        .prepare(
+          `SELECT *
+             FROM provision_jobs
+            WHERE node_id = ?
+              AND status = 'queued'
+              AND lane IN (${placeholders})
+            ORDER BY priority DESC, created_at ASC, rowid ASC
+            LIMIT 1`,
+        )
+        .get(nodeId, ...uniqueLanes) as Record<string, unknown> | undefined;
+      if (!candidate) {
+        return null;
+      }
+
+      const jobId = String(candidate.job_id);
+      const lane = String(candidate.lane) as ProvisionJobLane;
+      const now = nowIso();
+      const ttlS = explicitTtlS ?? defaultProvisionLeaseTtlSeconds(lane);
+      const leaseExpiresAt = new Date(Date.parse(now) + ttlS * 1000).toISOString();
+
+      this.db
+        .prepare(
+          `UPDATE provision_jobs
+              SET status = 'claimed',
+                  claimed_by = ?,
+                  lease_expires_at = ?,
+                  attempt_count = attempt_count + 1,
+                  updated_at = ?
+            WHERE job_id = ? AND status = 'queued'`,
+        )
+        .run(claimedBy, leaseExpiresAt, now, jobId);
+
+      const updated = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(jobId) as Record<string, unknown>;
+      const record = mapProvisionJobRow(updated);
+      this.emitStream(
+        "worker.updated",
+        { kind: "provision_job.updated", job: record },
+        record.attempt_id ? { attempt_id: record.attempt_id } : undefined,
+      );
+      return record;
+    });
+  }
+
+  heartbeatProvisionJob(input: {
+    job_id: string;
+    claimed_by: string;
+    lease_ttl_s?: number;
+    log_lines?: readonly string[];
+  }): ProvisionJobRecord {
+    const jobId = typeof input.job_id === "string" ? input.job_id.trim() : "";
+    if (!jobId) {
+      throw new ValidationError("Pole job_id jest wymagane.");
+    }
+    const claimedBy = typeof input.claimed_by === "string" ? input.claimed_by.trim() : "";
+    if (!claimedBy) {
+      throw new ValidationError("Pole claimed_by jest wymagane.");
+    }
+    let explicitTtlS: number | undefined;
+    if (input.lease_ttl_s !== undefined) {
+      if (typeof input.lease_ttl_s !== "number" || !Number.isFinite(input.lease_ttl_s) || input.lease_ttl_s <= 0) {
+        throw new ValidationError("Pole lease_ttl_s musi być dodatnią liczbą sekund.");
+      }
+      explicitTtlS = Math.max(1, Math.trunc(input.lease_ttl_s));
+    }
+
+    return this.runInTransaction(() => {
+      const existingRow = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(jobId) as Record<string, unknown> | undefined;
+      if (!existingRow) {
+        throw new NotFoundError(`Nie znaleziono zadania provisionera '${jobId}'.`);
+      }
+      const current = mapProvisionJobRow(existingRow);
+      if (current.status !== "claimed") {
+        throw new ConflictError(
+          `Zadanie provisionera '${jobId}' nie posiada aktywnej dzierżawy (stan: '${current.status}').`,
+        );
+      }
+      if (current.claimed_by !== claimedBy) {
+        throw new LeaseMismatchError(
+          `Zadanie provisionera '${jobId}' jest dzierżawione przez '${current.claimed_by ?? ""}', nie '${claimedBy}'.`,
+        );
+      }
+
+      const now = nowIso();
+      const ttlS = explicitTtlS ?? defaultProvisionLeaseTtlSeconds(current.lane);
+      const leaseExpiresAt = new Date(Date.parse(now) + ttlS * 1000).toISOString();
+
+      this.db
+        .prepare(
+          `UPDATE provision_jobs
+              SET lease_expires_at = ?,
+                  updated_at = ?
+            WHERE job_id = ?`,
+        )
+        .run(leaseExpiresAt, now, jobId);
+
+      if (Array.isArray(input.log_lines) && input.log_lines.length > 0 && current.attempt_id) {
+        this.appendProvisionerLogs(
+          current.attempt_id,
+          input.log_lines.map((line) => ({
+            stream: "build" as const,
+            line: String(line ?? ""),
+          })),
+        );
+      }
+
+      const updated = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(jobId) as Record<string, unknown>;
+      const record = mapProvisionJobRow(updated);
+      this.emitStream(
+        "worker.updated",
+        { kind: "provision_job.updated", job: record },
+        record.attempt_id ? { attempt_id: record.attempt_id } : undefined,
+      );
+      return record;
+    });
+  }
+
+  completeProvisionJob(input: {
+    job_id: string;
+    claimed_by: string;
+    status: "completed" | "failed";
+    result?: Record<string, unknown> | null;
+    error_code?: string | null;
+    error_detail?: string | null;
+  }): ProvisionJobRecord {
+    const jobId = typeof input.job_id === "string" ? input.job_id.trim() : "";
+    if (!jobId) {
+      throw new ValidationError("Pole job_id jest wymagane.");
+    }
+    const claimedBy = typeof input.claimed_by === "string" ? input.claimed_by.trim() : "";
+    if (!claimedBy) {
+      throw new ValidationError("Pole claimed_by jest wymagane.");
+    }
+    if (input.status !== "completed" && input.status !== "failed") {
+      throw new ValidationError("Pole status musi mieć wartość 'completed' albo 'failed'.");
+    }
+    if (
+      input.result !== undefined &&
+      input.result !== null &&
+      (typeof input.result !== "object" || Array.isArray(input.result))
+    ) {
+      throw new ValidationError("Pole result musi być obiektem JSON lub null.");
+    }
+
+    return this.runInTransaction(() => {
+      const existingRow = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(jobId) as Record<string, unknown> | undefined;
+      if (!existingRow) {
+        throw new NotFoundError(`Nie znaleziono zadania provisionera '${jobId}'.`);
+      }
+      const current = mapProvisionJobRow(existingRow);
+      if (current.status !== "claimed") {
+        throw new ConflictError(
+          `Zadanie provisionera '${jobId}' nie może zostać zakończone ze stanu '${current.status}'.`,
+        );
+      }
+      if (current.claimed_by !== claimedBy) {
+        throw new LeaseMismatchError(
+          `Zadanie provisionera '${jobId}' jest dzierżawione przez '${current.claimed_by ?? ""}', nie '${claimedBy}'.`,
+        );
+      }
+
+      const now = nowIso();
+      const resultJson = input.result ? JSON.stringify(input.result) : null;
+      const errorCode =
+        input.status === "failed"
+          ? typeof input.error_code === "string" && input.error_code.trim().length > 0
+            ? input.error_code.trim()
+            : "PROVISIONER_JOB_FAILED"
+          : null;
+      const errorDetail =
+        input.status === "failed"
+          ? typeof input.error_detail === "string" && input.error_detail.trim().length > 0
+            ? input.error_detail.trim()
+            : null
+          : null;
+
+      this.db
+        .prepare(
+          `UPDATE provision_jobs
+              SET status = ?,
+                  result_json = ?,
+                  error_code = ?,
+                  error_detail = ?,
+                  lease_expires_at = NULL,
+                  updated_at = ?,
+                  finished_at = ?
+            WHERE job_id = ?`,
+        )
+        .run(input.status, resultJson, errorCode, errorDetail, now, now, jobId);
+
+      const updated = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(jobId) as Record<string, unknown>;
+      const record = mapProvisionJobRow(updated);
+      this.emitStream(
+        "worker.updated",
+        { kind: "provision_job.updated", job: record },
+        record.attempt_id ? { attempt_id: record.attempt_id } : undefined,
+      );
+      return record;
+    });
+  }
+
+  cancelProvisionJob(
+    jobId: string,
+    errorCode = "PROVISIONER_JOB_CANCELLED",
+    errorDetail: string | null = null,
+  ): ProvisionJobRecord | null {
+    const trimmed = typeof jobId === "string" ? jobId.trim() : "";
+    if (!trimmed) return null;
+    return this.runInTransaction(() => {
+      const existingRow = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(trimmed) as Record<string, unknown> | undefined;
+      if (!existingRow) return null;
+      const current = mapProvisionJobRow(existingRow);
+      if (current.status !== "queued" && current.status !== "claimed") {
+        return current;
+      }
+      const now = nowIso();
+      this.db
+        .prepare(
+          `UPDATE provision_jobs
+              SET status = 'cancelled',
+                  error_code = ?,
+                  error_detail = ?,
+                  lease_expires_at = NULL,
+                  updated_at = ?,
+                  finished_at = ?
+            WHERE job_id = ?`,
+        )
+        .run(errorCode, errorDetail, now, now, trimmed);
+      const updated = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(trimmed) as Record<string, unknown>;
+      const record = mapProvisionJobRow(updated);
+      this.emitStream(
+        "worker.updated",
+        { kind: "provision_job.updated", job: record },
+        record.attempt_id ? { attempt_id: record.attempt_id } : undefined,
+      );
+      return record;
+    });
+  }
+
+  getActiveAttemptProvisionTarget(attemptId: string): {
+    readonly node_id: string;
+    readonly slot_id: string | null;
+    readonly backend_container: string | null;
+    readonly ephemeral_dir: string | null;
+    readonly attached_network: string | null;
+    readonly attached_container: string | null;
+  } | null {
+    const trimmed = typeof attemptId === "string" ? attemptId.trim() : "";
+    if (!trimmed) return null;
+    const rows = this.db
+      .prepare(
+        `SELECT *
+           FROM provision_jobs
+          WHERE attempt_id = ?
+            AND status = 'completed'
+          ORDER BY rowid DESC`,
+      )
+      .all(trimmed) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const rec = mapProvisionJobRow(row);
+      const mode = typeof rec.payload.mode === "string" ? rec.payload.mode : "";
+      if (rec.lane === "cleanup" || mode === "cleanup") {
+        if (rec.result?.noop === true) {
+          continue;
+        }
+        return null;
+      }
+      if ((mode === "reuse_or_build" || mode === "rebuild") && rec.result) {
+        const r = rec.result;
+        return {
+          node_id: rec.node_id,
+          slot_id: rec.slot_id,
+          backend_container:
+            typeof r.backend_container === "string" && r.backend_container.trim()
+              ? r.backend_container.trim()
+              : null,
+          ephemeral_dir:
+            typeof r.ephemeral_dir === "string" && r.ephemeral_dir.trim() ? r.ephemeral_dir.trim() : null,
+          attached_network:
+            typeof r.attached_network === "string" && r.attached_network.trim()
+              ? r.attached_network.trim()
+              : null,
+          attached_container:
+            typeof r.attached_container === "string" && r.attached_container.trim()
+              ? r.attached_container.trim()
+              : null,
+        };
+      }
+    }
+    return null;
+  }
+
+  expireStaleProvisionLeases(referenceNowIso?: string): {
+    expired_jobs: ProvisionJobRecord[];
+    spawned_reconcile_jobs: ProvisionJobRecord[];
+  } {
+    let effectiveNow: string;
+    if (referenceNowIso !== undefined) {
+      const parsed = Date.parse(referenceNowIso);
+      if (Number.isNaN(parsed)) {
+        throw new ValidationError("Parametr nowIso musi być prawidłowym znacznikiem czasu ISO-8601.");
+      }
+      effectiveNow = new Date(parsed).toISOString();
+    } else {
+      effectiveNow = nowIso();
+    }
+
+    return this.runInTransaction(() => {
+      const staleRows = this.db
+        .prepare(
+          `SELECT *
+             FROM provision_jobs
+            WHERE status = 'claimed'
+              AND lease_expires_at IS NOT NULL
+              AND lease_expires_at <= ?
+            ORDER BY created_at ASC, rowid ASC`,
+        )
+        .all(effectiveNow) as Array<Record<string, unknown>>;
+
+      const expired_jobs: ProvisionJobRecord[] = [];
+      const spawned_reconcile_jobs: ProvisionJobRecord[] = [];
+
+      for (const row of staleRows) {
+        const prev = mapProvisionJobRow(row);
+        const detail = `Wygasła dzierżawa zadania provisionera '${prev.job_id}' (${prev.lease_expires_at ?? ""} <= ${effectiveNow}).`;
+        this.db
+          .prepare(
+            `UPDATE provision_jobs
+                SET status = 'failed',
+                    error_code = 'PROVISIONER_LEASE_EXPIRED',
+                    error_detail = ?,
+                    lease_expires_at = NULL,
+                    updated_at = ?,
+                    finished_at = ?
+              WHERE job_id = ? AND status = 'claimed'`,
+          )
+          .run(detail, effectiveNow, effectiveNow, prev.job_id);
+
+        const updatedRow = this.db
+          .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+          .get(prev.job_id) as Record<string, unknown>;
+        const expiredRecord = mapProvisionJobRow(updatedRow);
+        expired_jobs.push(expiredRecord);
+        this.emitStream(
+          "worker.updated",
+          { kind: "provision_job.updated", job: expiredRecord },
+          expiredRecord.attempt_id ? { attempt_id: expiredRecord.attempt_id } : undefined,
+        );
+
+        if (
+          prev.lane !== "fast_rpc" &&
+          prev.lane !== "reconcile" &&
+          (prev.slot_id !== null || prev.attempt_id !== null || prev.lane === "build_up")
+        ) {
+          const reconcileJob = this.enqueueProvisionJob({
+            attempt_id: prev.attempt_id,
+            node_id: prev.node_id,
+            lane: "reconcile",
+            priority: 100,
+            slot_id: prev.slot_id,
+            requested_commit_sha: prev.requested_commit_sha,
+            payload: {
+              mode: "reconcile",
+              reason: "PROVISIONER_LEASE_EXPIRED",
+              expired_job_id: prev.job_id,
+              expired_lane: prev.lane,
+              slot_id: prev.slot_id,
+              attempt_id: prev.attempt_id,
+            },
+          });
+          spawned_reconcile_jobs.push(reconcileJob);
+        }
+      }
+
+      return { expired_jobs, spawned_reconcile_jobs };
+    });
+  }
+
+  upsertProvisionSlot(slot: ProvisionSlotRecord): ProvisionSlotRecord {
+    const nodeId = typeof slot.node_id === "string" ? slot.node_id.trim() : "";
+    if (!nodeId) {
+      throw new ValidationError("Pole node_id slotu provisionera jest wymagane.");
+    }
+    const slotId = typeof slot.slot_id === "string" ? slot.slot_id.trim() : "";
+    if (!slotId) {
+      throw new ValidationError("Pole slot_id slotu provisionera jest wymagane.");
+    }
+    const composeProject = typeof slot.compose_project === "string" ? slot.compose_project.trim() : "";
+    if (!composeProject) {
+      throw new ValidationError("Pole compose_project slotu provisionera jest wymagane.");
+    }
+    if (!VALID_PROVISION_SLOT_STATES.has(slot.state)) {
+      throw new ValidationError(`Nieprawidłowy stan slotu provisionera: '${String(slot.state)}'.`);
+    }
+    const currentCommitSha =
+      typeof slot.current_commit_sha === "string" && slot.current_commit_sha.trim().length > 0
+        ? slot.current_commit_sha.trim().toLowerCase()
+        : null;
+    const frontendReadyInt = slot.frontend_ready ? 1 : 0;
+    const leasedAttemptId =
+      typeof slot.leased_attempt_id === "string" && slot.leased_attempt_id.trim().length > 0
+        ? slot.leased_attempt_id.trim()
+        : null;
+    const leasedRecorderSessionId =
+      typeof slot.leased_recorder_session_id === "string" && slot.leased_recorder_session_id.trim().length > 0
+        ? slot.leased_recorder_session_id.trim()
+        : null;
+    const freeDiskBytes =
+      typeof slot.free_disk_bytes === "number" && Number.isFinite(slot.free_disk_bytes)
+        ? Math.trunc(slot.free_disk_bytes)
+        : null;
+    const blockReason =
+      typeof slot.block_reason === "string" && slot.block_reason.trim().length > 0
+        ? slot.block_reason.trim()
+        : null;
+    let updatedAt = nowIso();
+    if (typeof slot.updated_at === "string" && slot.updated_at.trim().length > 0) {
+      const parsed = Date.parse(slot.updated_at);
+      if (Number.isNaN(parsed)) {
+        throw new ValidationError("Pole updated_at slotu musi być prawidłowym znacznikiem czasu ISO-8601.");
+      }
+      updatedAt = new Date(parsed).toISOString();
+    }
+
+    return this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO provision_slots (
+            node_id, slot_id, compose_project, state, current_commit_sha,
+            frontend_ready, leased_attempt_id, leased_recorder_session_id,
+            free_disk_bytes, block_reason, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(node_id, slot_id) DO UPDATE SET
+            compose_project = excluded.compose_project,
+            state = excluded.state,
+            current_commit_sha = excluded.current_commit_sha,
+            frontend_ready = excluded.frontend_ready,
+            leased_attempt_id = excluded.leased_attempt_id,
+            leased_recorder_session_id = excluded.leased_recorder_session_id,
+            free_disk_bytes = excluded.free_disk_bytes,
+            block_reason = excluded.block_reason,
+            updated_at = excluded.updated_at`,
+        )
+        .run(
+          nodeId,
+          slotId,
+          composeProject,
+          slot.state,
+          currentCommitSha,
+          frontendReadyInt,
+          leasedAttemptId,
+          leasedRecorderSessionId,
+          freeDiskBytes,
+          blockReason,
+          updatedAt,
+        );
+
+      const row = this.db
+        .prepare("SELECT * FROM provision_slots WHERE node_id = ? AND slot_id = ?")
+        .get(nodeId, slotId) as Record<string, unknown>;
+      const record = mapProvisionSlotRow(row);
+      this.emitStream("worker.updated", { kind: "provision_slot.updated", slot: record });
+      return record;
+    });
+  }
+
+  listProvisionSlots(nodeId?: string): ProvisionSlotRecord[] {
+    if (typeof nodeId === "string" && nodeId.trim().length > 0) {
+      const rows = this.db
+        .prepare("SELECT * FROM provision_slots WHERE node_id = ? ORDER BY slot_id ASC")
+        .all(nodeId.trim()) as Array<Record<string, unknown>>;
+      return rows.map(mapProvisionSlotRow);
+    }
+    const rows = this.db
+      .prepare("SELECT * FROM provision_slots ORDER BY node_id ASC, slot_id ASC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map(mapProvisionSlotRow);
   }
 }
 
