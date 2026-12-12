@@ -5,7 +5,7 @@ use fullmag_ir::{
     AutoOscillatorParametersIR, FemPlanIR, FemSpinTorquePlanIR, NonlinearOrbitParametersIR,
     PrescribedSotV1DriveIR, StageCompletionIR, StageStopReason,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,8 +20,8 @@ use crate::{
     types::{RunError, RunResult, RunStatus},
 };
 
-const TARGET: &str = "nonlinear_auto_oscillator";
-const MANIFEST_FILE: &str = "auto_oscillator_manifest.json";
+pub(crate) const TARGET: &str = "nonlinear_auto_oscillator";
+pub(crate) const MANIFEST_FILE: &str = "auto_oscillator_manifest.json";
 
 fn error(message: impl ToString) -> RunError {
     RunError {
@@ -29,10 +29,19 @@ fn error(message: impl ToString) -> RunError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PointKind {
+    SingleFixedCurrent,
+    FirstCurrentAnchor,
+    SecondCurrentAnchor,
+    PalcCorrector,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub(crate) struct AutonomousPoint {
     pub(crate) index: u64,
-    pub(crate) point_kind: &'static str,
+    pub(crate) point_kind: PointKind,
     pub(crate) accepted_palc_step: u64,
     pub(crate) angular_frequency_rad_s: f64,
     pub(crate) current_density_a_per_m2: f64,
@@ -54,14 +63,136 @@ pub(crate) struct AutonomousPoint {
     pub(crate) validation_samples: u32,
 }
 
-#[derive(Serialize)]
-struct Record {
+impl AutonomousPoint {
+    /// Apply identical physical and history checks on callback and on replay.
+    pub(crate) fn validate(
+        &self,
+        orbit: &NonlinearOrbitParametersIR,
+        previous: Option<Self>,
+    ) -> Result<(), RunError> {
+        let auto = orbit
+            .auto_oscillator
+            .as_deref()
+            .ok_or_else(|| error("Expected autonomous LLGS parameters"))?;
+        let policy = auto.continuation.as_ref();
+        let index = previous.map_or(0, |p| p.index.saturating_add(1));
+        let current = self.current_density_a_per_m2;
+        let omega = self.angular_frequency_rad_s;
+        let scale = auto.current_density_a_per_m2.abs().max(
+            auto.second_current_density_a_per_m2
+                .unwrap_or_default()
+                .abs(),
+        );
+        let tangent_tolerance = orbit.llg_residual_rtol.clamp(128. * f64::EPSILON, 1e-10);
+        let projected_tolerance = policy
+            .map_or(1e-10, |p| p.newton_rtol)
+            .min(0.01 * orbit.llg_residual_rtol)
+            .min(0.01 * auto.power_balance_rtol);
+        let (phases, validation) = orbit.resolved_phase_counts();
+        if self.index != index
+            || index >= expected_points(auto)
+            || self.accepted_palc_step != index.saturating_sub(1)
+            || !self.fundamental_period_verified
+            || self.phase_samples != phases as u32
+            || self.validation_samples != validation as u32
+            || self.retry_count.checked_add(1) != Some(self.attempt_count)
+            || !omega.is_finite()
+            || omega / std::f64::consts::TAU <= 0.
+            || !(std::f64::consts::TAU / omega).is_finite()
+            || !current.is_finite()
+            || current == 0.
+            || current.signum() != auto.current_density_a_per_m2.signum()
+            || self.current_scale_a_per_m2 != scale
+            || !self.frequency_scale_rad_s.is_finite()
+            || self.frequency_scale_rad_s <= 0.
+            || !(0.0..=projected_tolerance).contains(&self.projected_residual)
+            || !(0.0..=orbit.llg_residual_rtol).contains(&self.relative_llgs_residual)
+            || !(0.0..=tangent_tolerance).contains(&self.maximum_relative_tangency_tau)
+        {
+            return Err(error("Uncertified full LLGS residual, torque tangency, frequency, grid, or signed current"));
+        }
+        let loss = -self.gilbert_work_power_w;
+        let gain = self.current_work_power_w;
+        let imbalance = (gain - loss).abs() / gain.max(loss);
+        if !(loss > 0.
+            && loss.is_finite()
+            && gain > 0.
+            && gain.is_finite()
+            && (0.0..=auto.power_balance_rtol).contains(&self.relative_power_imbalance)
+            && imbalance <= auto.power_balance_rtol
+            && (imbalance - self.relative_power_imbalance).abs() <= 64. * f64::EPSILON)
+        {
+            return Err(error(
+                "Autonomous LLGS orbit has inconsistent current and Gilbert power",
+            ));
+        }
+        let arc = self.accepted_arc_step;
+        let length = self.cumulative_arclength;
+        let valid = match (previous, policy) {
+            (None, _) => {
+                current == auto.current_density_a_per_m2
+                    && self.retry_count == 0
+                    && arc == 0.
+                    && length == 0.
+                    && self.current_direction == 0
+                    && if policy.is_some() {
+                        self.point_kind == PointKind::FirstCurrentAnchor
+                            && self.frequency_scale_rad_s >= omega
+                    } else {
+                        self.point_kind == PointKind::SingleFixedCurrent
+                            && self.frequency_scale_rad_s == omega
+                    }
+            }
+            (Some(prev), Some(steps)) => {
+                let diff = current - prev.current_density_a_per_m2;
+                let direction = if diff > 0. {
+                    1
+                } else if diff < 0. {
+                    -1
+                } else {
+                    0
+                };
+                let step_valid = if index == 1 {
+                    self.point_kind == PointKind::SecondCurrentAnchor
+                        && Some(current) == auto.second_current_density_a_per_m2
+                        && self.retry_count == 0
+                        && self.frequency_scale_rad_s == prev.angular_frequency_rad_s.max(omega)
+                } else {
+                    self.point_kind == PointKind::PalcCorrector
+                        && (steps.min_arc_step..=steps.max_arc_step).contains(&arc)
+                };
+                step_valid
+                    && self.frequency_scale_rad_s == prev.frequency_scale_rad_s
+                    && self.current_direction == direction
+                    && arc > 0.
+                    && length > prev.cumulative_arclength
+                    && length == prev.cumulative_arclength + arc
+            }
+            _ => false,
+        };
+        if !valid || !arc.is_finite() || !length.is_finite() {
+            return Err(error(
+                "Autonomous LLGS branch has an inconsistent fixed current or signed PALC history",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn expected_points(auto: &AutoOscillatorParametersIR) -> u64 {
+    auto.continuation
+        .as_ref()
+        .map_or(1, |policy| 2 + u64::from(policy.max_steps))
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Record {
     #[serde(flatten)]
-    certificate: AutonomousPoint,
-    field_array: String,
-    phase_samples_sha256: String,
-    frequency_hz: f64,
-    period_s: f64,
+    pub(crate) certificate: AutonomousPoint,
+    pub(crate) field_array: String,
+    pub(crate) phase_samples_sha256: String,
+    pub(crate) frequency_hz: f64,
+    pub(crate) period_s: f64,
 }
 
 #[derive(Serialize)]
@@ -71,8 +202,8 @@ struct CurrentTurn {
     current_extremum: &'static str,
 }
 
-struct AutonomousPublication {
-    files: OrbitBranch,
+#[derive(Default)]
+pub(crate) struct BranchStatistics {
     recent: [Option<AutonomousPoint>; 2],
     folds: Vec<CurrentTurn>,
     maximum_residual: f64,
@@ -80,32 +211,14 @@ struct AutonomousPublication {
     maximum_tangency: f64,
 }
 
-impl AutonomousPublication {
-    fn new(files: OrbitBranch) -> Result<Self, RunError> {
-        let branch = Self {
-            files,
-            recent: [None; 2],
-            folds: Vec::new(),
-            maximum_residual: 0.,
-            maximum_imbalance: 0.,
-            maximum_tangency: 0.,
-        };
-        branch.seal("running", None)?;
-        Ok(branch)
+impl BranchStatistics {
+    pub(crate) fn last(&self) -> Option<AutonomousPoint> {
+        self.recent[1]
     }
 
-    fn publish_point(&mut self, point: AutonomousPoint, frames: &[f64]) -> Result<(), RunError> {
-        let checked = self.files.checked_frames(point.index, frames)?;
-        let record = Record {
-            certificate: point,
-            field_array: self.files.field_array(),
-            phase_samples_sha256: checked.phase_samples_sha256(),
-            frequency_hz: point.angular_frequency_rad_s / std::f64::consts::TAU,
-            period_s: std::f64::consts::TAU / point.angular_frequency_rad_s,
-        };
-        self.files.append(checked, &record)?;
-        // A three-point bracket is not a bifurcation classification. The FFI
-        // decoder already checked both signed differences against the currents.
+    pub(crate) fn record(&mut self, point: AutonomousPoint) {
+        // A three-point bracket is not a bifurcation classification. The point
+        // validator checked both signed differences against the currents.
         if let [Some(a), Some(b)] = self.recent {
             if b.current_direction * point.current_direction < 0 {
                 let samples = [a, b, point];
@@ -126,6 +239,48 @@ impl AutonomousPublication {
         self.maximum_tangency = self
             .maximum_tangency
             .max(point.maximum_relative_tangency_tau);
+    }
+
+    pub(crate) fn check_manifest(&self, manifest: &serde_json::Value) -> Result<(), RunError> {
+        if manifest["fold_brackets"] != json!(self.folds)
+            || manifest["max_relative_llgs_residual"] != json!(self.maximum_residual)
+            || manifest["max_relative_power_imbalance"] != json!(self.maximum_imbalance)
+            || manifest["max_relative_tangency_tau"] != json!(self.maximum_tangency)
+        {
+            return Err(error(
+                "Accepted 2C points disagree with the current branch diagnostics",
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct AutonomousPublication {
+    files: OrbitBranch,
+    statistics: BranchStatistics,
+}
+
+impl AutonomousPublication {
+    fn new(files: OrbitBranch) -> Result<Self, RunError> {
+        let branch = Self {
+            files,
+            statistics: BranchStatistics::default(),
+        };
+        branch.seal("running", None)?;
+        Ok(branch)
+    }
+
+    fn publish_point(&mut self, point: AutonomousPoint, frames: &[f64]) -> Result<(), RunError> {
+        let checked = self.files.checked_frames(point.index, frames)?;
+        let record = Record {
+            certificate: point,
+            field_array: self.files.field_array(),
+            phase_samples_sha256: checked.phase_samples_sha256(),
+            frequency_hz: point.angular_frequency_rad_s / std::f64::consts::TAU,
+            period_s: std::f64::consts::TAU / point.angular_frequency_rad_s,
+        };
+        self.files.append(checked, &record)?;
+        self.statistics.record(point);
         self.seal("running", None)
     }
 
@@ -138,10 +293,10 @@ impl AutonomousPublication {
             "point_count":self.files.count(),
             "points":INDEX_FILE,
             "coordinate":"signed current density in A/m^2 and branch order with a per-point orbital phase grid",
-            "fold_brackets":self.folds,
-            "max_relative_llgs_residual":valid.then_some(self.maximum_residual),
-            "max_relative_power_imbalance":valid.then_some(self.maximum_imbalance),
-            "max_relative_tangency_tau":valid.then_some(self.maximum_tangency),
+            "fold_brackets":self.statistics.folds,
+            "max_relative_llgs_residual":valid.then_some(self.statistics.maximum_residual),
+            "max_relative_power_imbalance":valid.then_some(self.statistics.maximum_imbalance),
+            "max_relative_tangency_tau":valid.then_some(self.statistics.maximum_tangency),
             "provenance":self.files.provenance(),
         }))
     }
@@ -207,6 +362,27 @@ fn normalize_current(
     Ok(())
 }
 
+/// Recompute the pin on a private copy without changing the execution current.
+pub(crate) fn normalized_physics_sha256(
+    fem: &mut FemPlanIR,
+    j0: f64,
+) -> Result<sha2::digest::Output<Sha256>, RunError> {
+    let torque = fem
+        .spin_torque_contract
+        .as_ref()
+        .ok_or_else(|| error("Missing autonomous orbit spin torque"))?;
+    let mut normalized = torque.clone();
+    let mut current = fem.current_density;
+    normalize_current(&mut normalized, &mut current, j0)?;
+    let raw = fem.spin_torque_contract.replace(normalized);
+    std::mem::swap(&mut fem.current_density, &mut current);
+    let canonical = serde_json::to_value(&*fem);
+    fem.spin_torque_contract = raw;
+    fem.current_density = current;
+    let bytes = fullmag_ir::canonical_ir_json_bytes(&canonical.map_err(error)?).map_err(error)?;
+    Ok(Sha256::digest(bytes))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_autonomous_orbit(
     mut fem: FemPlanIR,
@@ -238,20 +414,7 @@ pub(crate) fn run_autonomous_orbit(
         fullmag_ir::canonical_ir_json_bytes(&serde_json::to_value(&fem).map_err(error)?)
             .map_err(error)?;
     let plan_sha = format!("{:x}", Sha256::digest(&plan_bytes));
-    // The solver and the plan file retain J0. Only this private copy is normalized.
-    let torque = fem
-        .spin_torque_contract
-        .as_mut()
-        .ok_or_else(|| error("Missing autonomous orbit spin torque"))?;
-    normalize_current(
-        torque,
-        &mut fem.current_density,
-        auto.current_density_a_per_m2,
-    )?;
-    let physics = Sha256::digest(
-        fullmag_ir::canonical_ir_json_bytes(&serde_json::to_value(&fem).map_err(error)?)
-            .map_err(error)?,
-    );
+    let physics = normalized_physics_sha256(&mut fem, auto.current_density_a_per_m2)?;
     let mask = backend.orbit_magnetic_node_mask();
     let attributes = json!({
         "schema_version":"fullmag.nonlinear_spin_wave_orbit.v1",
@@ -288,10 +451,7 @@ pub(crate) fn run_autonomous_orbit(
         backend.set_interrupt_signal(None)?;
         result
     });
-    let expected = auto
-        .continuation
-        .as_ref()
-        .map_or(1, |policy| 2 + u64::from(policy.max_steps));
+    let expected = expected_points(auto);
     let (status, state, reason, detail) = match native {
         Ok(true) if branch.files.count() == expected => {
             (RunStatus::Completed, "completed", None, None)
@@ -320,7 +480,7 @@ pub(crate) fn run_autonomous_orbit(
         reason,
         metric: None,
         metric_name: has_point.then(|| "relative_llgs_residual".into()),
-        metric_value: has_point.then_some(branch.maximum_residual),
+        metric_value: has_point.then_some(branch.statistics.maximum_residual),
         threshold: Some(orbit.llg_residual_rtol),
     };
     Ok(RunResult {
@@ -340,9 +500,9 @@ mod tests {
         AutonomousPoint {
             index,
             point_kind: match index {
-                0 => "first_current_anchor",
-                1 => "second_current_anchor",
-                _ => "palc_corrector",
+                0 => PointKind::FirstCurrentAnchor,
+                1 => PointKind::SecondCurrentAnchor,
+                _ => PointKind::PalcCorrector,
             },
             accepted_palc_step: index.saturating_sub(1),
             angular_frequency_rad_s: 2e10 + 1e8 * index as f64,
@@ -392,7 +552,7 @@ mod tests {
         assert!(!store.join("stages").exists());
         branch.publish_point(p, data).unwrap();
         branch.publish_point(point(1, -1.1e10, -1), data).unwrap();
-        assert!(branch.folds.is_empty());
+        assert!(branch.statistics.folds.is_empty());
         branch.publish_point(point(2, -1.09e10, 1), data).unwrap();
         branch.seal("cancelled", Some("user_cancelled")).unwrap();
         let manifest: serde_json::Value =

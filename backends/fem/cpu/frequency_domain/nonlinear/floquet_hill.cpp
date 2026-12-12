@@ -215,17 +215,33 @@ struct Spectrum {
     std::vector<EigenCandidate> unique_candidates;
 };
 
+bool is_autonomous(const FloquetHillProblem &problem) noexcept
+{
+    return problem.orbit_kind == FloquetHillOrbitKind::conservative_2a ||
+        problem.orbit_kind == FloquetHillOrbitKind::auto_oscillator_2c;
+}
+
 bool validate_problem(
     const FloquetHillProblem &problem,
     std::size_t &operator_phase_count,
     std::size_t &active_dof,
     std::string &error)
 {
+    const bool dc = problem.orbit_kind == FloquetHillOrbitKind::auto_oscillator_2c;
     if (problem.spin_count == 0u || problem.phase_count < 3u ||
         problem.hill_harmonics == 0u || problem.num_exponents == 0u ||
         problem.phase_rad == nullptr || problem.orbit_m_aos == nullptr ||
-        problem.alpha_by_spin == nullptr || problem.field.evaluate_batch == nullptr) {
+        problem.alpha_by_spin == nullptr ||
+        (dc ? problem.field.evaluate_dc_batch == nullptr : problem.field.evaluate_batch == nullptr)) {
         error = "Floquet-Hill requires complete phase-major orbit, damping, and field inputs";
+        return false;
+    }
+    if (dc ? (!std::isfinite(problem.current_density_a_per_m2) ||
+              problem.current_density_a_per_m2 == 0.0 || problem.field.evaluate_batch != nullptr ||
+              problem.fixed_q_bloch || problem.periodic_cell_bloch ||
+              problem.modulation_q_rad_per_m != 0.0)
+           : (problem.current_density_a_per_m2 != 0.0 || problem.field.evaluate_dc_batch != nullptr)) {
+        error = "only autonomous 2C at Q=0 can use a DC torque provider and a nonzero signed current";
         return false;
     }
     if (problem.fixed_q_bloch && !problem.periodic_cell_bloch &&
@@ -256,7 +272,7 @@ bool validate_problem(
         ((!problem.fixed_q_bloch || problem.periodic_cell_bloch) &&
          (!finite_positive(problem.replica_shift_rtol) ||
           !finite_positive(problem.field_difference_step))) ||
-        ((problem.orbit_kind == FloquetHillOrbitKind::conservative_2a &&
+        ((is_autonomous(problem) &&
           (!problem.fixed_q_bloch || problem.modulation_q_rad_per_m == 0.0)) &&
          !finite_positive(problem.goldstone_multiplier_tol)) ||
         !finite_positive(problem.max_outer_harmonic_fraction) ||
@@ -264,9 +280,8 @@ bool validate_problem(
         error = "Floquet-Hill tolerances and applicable field steps must be positive and finite";
         return false;
     }
-    if (problem.orbit_kind != FloquetHillOrbitKind::conservative_2a &&
-        problem.orbit_kind != FloquetHillOrbitKind::driven_2b) {
-        error = "Floquet-Hill orbit kind must be conservative 2A or phase-locked 2B";
+    if (!is_autonomous(problem) && problem.orbit_kind != FloquetHillOrbitKind::driven_2b) {
+        error = "Floquet-Hill orbit kind must be conservative 2A, driven 2B, or autonomous 2C";
         return false;
     }
     if (!finite(read_vec3(problem.drive_cos_a_per_m_xyz.data())) ||
@@ -274,12 +289,12 @@ bool validate_problem(
         error = "Floquet-Hill RF quadratures must be finite A/m vectors";
         return false;
     }
-    if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a &&
+    if (is_autonomous(problem) &&
         (std::any_of(problem.drive_cos_a_per_m_xyz.begin(),
                      problem.drive_cos_a_per_m_xyz.end(), [](double value) { return value != 0.0; }) ||
          std::any_of(problem.drive_sin_a_per_m_xyz.begin(),
                      problem.drive_sin_a_per_m_xyz.end(), [](double value) { return value != 0.0; }))) {
-        error = "conservative 2A Floquet-Hill requires exactly zero laboratory RF quadratures";
+        error = "autonomous Floquet-Hill requires exactly zero laboratory RF quadratures";
         return false;
     }
     std::size_t source_value_count = 0u;
@@ -402,6 +417,10 @@ bool validate_problem(
             error = "Floquet-Hill Gilbert damping must be finite and non-negative";
             return false;
         }
+        if (dc && alpha == 0.0) {
+            error = "autonomous 2C requires strictly positive damping on every active spin";
+            return false;
+        }
         has_positive_damping = has_positive_damping || alpha > 0.0;
     }
     if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a && has_positive_damping) {
@@ -500,10 +519,10 @@ bool interpolate_orbit(
             out.dm_dtheta_aos[phase * stride + component] = derivative;
         }
     }
-    if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a &&
+    if (is_autonomous(problem) &&
         std::all_of(out.dm_dtheta_aos.begin(), out.dm_dtheta_aos.end(),
                     [](double x) { return x == 0.0; })) {
-        error = "an autonomous 2A orbit must have a nonzero phase tangent";
+        error = "an autonomous orbit must have a nonzero phase tangent";
         return false;
     }
 
@@ -519,6 +538,19 @@ bool interpolate_orbit(
     if (!std::isfinite(maximum_norm_error) || maximum_norm_error > 1.0e-5) {
         error = "Floquet-Hill interpolated orbit violates the unit-magnetization constraint";
         return false;
+    }
+    if (problem.orbit_kind == FloquetHillOrbitKind::auto_oscillator_2c) {
+        // Evaluate LLGS on the sphere and differentiate that same normalized
+        // interpolant. Retain the independent bound on its raw norm error.
+        for (std::size_t i = 0u; i < value_count; i += 3u) {
+            const Vec3 raw = read_vec3(out.m_aos.data() + i);
+            const Vec3 derivative = read_vec3(out.dm_dtheta_aos.data() + i);
+            const double scale = 1.0 / norm(raw);
+            const Vec3 m = scale * raw;
+            write_vec3(out.m_aos.data() + i, m);
+            write_vec3(out.dm_dtheta_aos.data() + i,
+                       scale * (derivative - dot(derivative, m) * m));
+        }
     }
     return true;
 }
@@ -618,6 +650,7 @@ bool evaluate_field(
     const std::vector<double> &phase_rad,
     const std::vector<double> &magnetization_aos,
     std::vector<double> &effective_field_aos,
+    std::vector<double> &torque_aos,
     std::string &error)
 {
     std::size_t sample_count = 0u;
@@ -630,10 +663,19 @@ bool evaluate_field(
     }
     effective_field_aos.assign(value_count, std::numeric_limits<double>::quiet_NaN());
     std::array<char, 1024> callback_error{};
-    if (!problem.field.evaluate_batch(
-            problem.field.user_context, 0.0, phase_rad.size(), problem.spin_count,
-            phase_rad.data(), magnetization_aos.data(), effective_field_aos.data(),
-            callback_error.data(), callback_error.size())) {
+    const bool dc = problem.orbit_kind == FloquetHillOrbitKind::auto_oscillator_2c;
+    torque_aos.assign(dc ? value_count : 0u, std::numeric_limits<double>::quiet_NaN());
+    const bool ok = dc
+        ? problem.field.evaluate_dc_batch(
+              problem.field.user_context, problem.current_density_a_per_m2,
+              phase_rad.size(), problem.spin_count, magnetization_aos.data(),
+              effective_field_aos.data(), torque_aos.data(),
+              callback_error.data(), callback_error.size())
+        : problem.field.evaluate_batch(
+              problem.field.user_context, 0.0, phase_rad.size(), problem.spin_count,
+              phase_rad.data(), magnetization_aos.data(), effective_field_aos.data(),
+              callback_error.data(), callback_error.size());
+    if (!ok) {
         error = callback_error[0] == '\0'
             ? "Floquet-Hill FEM field evaluation failed"
             : callback_error.data();
@@ -642,6 +684,18 @@ bool evaluate_field(
     for (double value : effective_field_aos) {
         if (!std::isfinite(value)) {
             error = "Floquet-Hill FEM effective field contains a non-finite value";
+            return false;
+        }
+    }
+    const double limit = std::clamp(problem.orbit_residual_rtol,
+        128.0 * std::numeric_limits<double>::epsilon(), 1.0e-10);
+    for (std::size_t i = 0u; i < torque_aos.size(); i += 3u) {
+        const Vec3 m = read_vec3(magnetization_aos.data() + i);
+        const Vec3 torque = read_vec3(torque_aos.data() + i);
+        const double length = std::hypot(torque.x, torque.y, torque.z);
+        if (!finite(torque) || !std::isfinite(length) ||
+            !(std::abs(dot(m, torque)) <= limit * length)) {
+            error = "Floquet-Hill received a non-finite or non-tangent 2C torque";
             return false;
         }
     }
@@ -723,6 +777,7 @@ bool certify_orbit_residual(
     const FloquetHillProblem &problem,
     const OrbitSamples &orbit,
     const std::vector<double> &effective_field,
+    const std::vector<double> &torque,
     double &out_relative_residual)
 {
     double residual_norm = 0.0;
@@ -743,7 +798,8 @@ bool certify_orbit_residual(
             // For a stationary spin, only cancel a cross product covered
             // component by component by FP64 product/subtraction error.
             // A resolved transverse component has no longitudinal floor.
-            if (derivative.x == 0.0 && derivative.y == 0.0 && derivative.z == 0.0) {
+            if (torque.empty() &&
+                derivative.x == 0.0 && derivative.y == 0.0 && derivative.z == 0.0) {
                 const auto cancelled = [](double a, double b) {
                     return std::abs(a - b) <= 4.0 * std::numeric_limits<double>::epsilon() *
                         (std::abs(a) + std::abs(b));
@@ -753,8 +809,11 @@ bool certify_orbit_residual(
                     continue;
                 }
             }
-            const Vec3 rhs = gilbert_rhs(
+            Vec3 rhs = gilbert_rhs(
                 m, h, problem.alpha_by_spin[spin], problem.gamma0_m_per_a_s);
+            if (!torque.empty()) {
+                rhs = rhs + read_vec3(torque.data() + index);
+            }
             const Vec3 residual = derivative - rhs;
             residual_norm = std::hypot(residual_norm, length(residual));
             derivative_norm = std::hypot(derivative_norm, length(derivative));
@@ -837,6 +896,7 @@ bool build_tangent_connection(
 
 // For an instantaneous autonomous H(m), the measured base field supplies
 // a second derivative estimate in ONE direction: DH(m) m' = dH/dtheta.
+// In 2C the same chain rule applies to the explicit DC torque at fixed J.
 // A centered probe can lose enough digits here to split a neutral Jordan
 // pair. Use the spectral derivative only if the independent probe agrees
 // within its truncation/roundoff scale. All orthogonal JVPs are unchanged.
@@ -845,6 +905,7 @@ bool refine_autonomous_phase_jvp(
     const OrbitSamples &orbit,
     const TangentFrame &frame,
     const std::vector<double> &base_field,
+    const std::vector<double> &base_torque,
     std::vector<double> &generators)
 {
     const std::size_t n = orbit.phase_count;
@@ -876,18 +937,26 @@ bool refine_autonomous_phase_jvp(
         }
         for (std::size_t spin = 0u; spin < orbit.spin_count; ++spin) {
             Vec3 dh{};
+            Vec3 dtau{};
             for (std::size_t d = 1u; d < weights.size(); ++d) {
                 const std::size_t left = ((phase + n - d) % n) * orbit.spin_count + spin;
                 const std::size_t right = ((phase + d) % n) * orbit.spin_count + spin;
                 dh = dh + weights[d] * (read_vec3(base_field.data() + 3u * left) -
                                        read_vec3(base_field.data() + 3u * right));
+                if (!base_torque.empty()) {
+                    dtau = dtau + weights[d] * (read_vec3(base_torque.data() + 3u * left) -
+                                                read_vec3(base_torque.data() + 3u * right));
+                }
             }
             const std::size_t i = first + spin;
             const Vec3 dm = direction[2u * spin] * frame.e1[i] +
                 direction[2u * spin + 1u] * frame.e2[i];
-            const Vec3 df = gilbert_directional_derivative(
+            Vec3 df = gilbert_directional_derivative(
                 read_vec3(orbit.m_aos.data() + 3u * i), read_vec3(base_field.data() + 3u * i),
                 dm, (1.0 / speed) * dh, problem.alpha_by_spin[spin], problem.gamma0_m_per_a_s);
+            if (!base_torque.empty()) {
+                df = df + (1.0 / speed) * dtau;
+            }
             correction[2u * spin] = dot(frame.e1[i], df);
             correction[2u * spin + 1u] = dot(frame.e2[i], df);
         }
@@ -918,6 +987,7 @@ bool assemble_tangent_generators(
     const OrbitSamples &orbit,
     const TangentFrame &frame,
     const std::vector<double> &base_field,
+    const std::vector<double> &base_torque,
     std::vector<double> &out_generators,
     std::string &error)
 {
@@ -938,6 +1008,8 @@ bool assemble_tangent_generators(
     std::vector<double> minus = orbit.m_aos;
     std::vector<double> field_plus;
     std::vector<double> field_minus;
+    std::vector<double> torque_plus;
+    std::vector<double> torque_minus;
     std::vector<double> delta_field(orbit_value_count, 0.0);
     for (std::size_t column = 0u; column < dof; ++column) {
         if (interrupted(problem)) {
@@ -962,9 +1034,14 @@ bool assemble_tangent_generators(
             minus_spin[0] -= problem.field_difference_step * basis.x;
             minus_spin[1] -= problem.field_difference_step * basis.y;
             minus_spin[2] -= problem.field_difference_step * basis.z;
+            if (!base_torque.empty()) {
+                // Both probes evaluate the same current and unit-spin model.
+                write_vec3(plus_spin, normalized(read_vec3(plus_spin)));
+                write_vec3(minus_spin, normalized(read_vec3(minus_spin)));
+            }
         }
-        if (!evaluate_field(problem, orbit.phase_rad, plus, field_plus, error) ||
-            !evaluate_field(problem, orbit.phase_rad, minus, field_minus, error)) {
+        if (!evaluate_field(problem, orbit.phase_rad, plus, field_plus, torque_plus, error) ||
+            !evaluate_field(problem, orbit.phase_rad, minus, field_minus, torque_minus, error)) {
             return false;
         }
         for (std::size_t index = 0u; index < orbit_value_count; ++index) {
@@ -987,9 +1064,19 @@ bool assemble_tangent_generators(
                         ? frame.e2[phase * spin_count + row_spin]
                         : frame.e1[phase * spin_count + row_spin])
                     : Vec3{};
-                const Vec3 delta_f = gilbert_directional_derivative(
+                Vec3 delta_f = gilbert_directional_derivative(
                     m, h, delta_m, delta_h, problem.alpha_by_spin[row_spin],
                     problem.gamma0_m_per_a_s);
+                if (!base_torque.empty()) {
+                    const Vec3 delta_tau = (0.5 / problem.field_difference_step) *
+                        (read_vec3(torque_plus.data() + index) -
+                         read_vec3(torque_minus.data() + index));
+                    if (!finite(delta_tau)) {
+                        error = "Floquet-Hill centered 2C torque derivative is non-finite";
+                        return false;
+                    }
+                    delta_f = delta_f + delta_tau;
+                }
                 const Vec3 row_e1 = frame.e1[phase * spin_count + row_spin];
                 const Vec3 row_e2 = frame.e2[phase * spin_count + row_spin];
                 const std::size_t row = 2u * row_spin;
@@ -1000,8 +1087,9 @@ bool assemble_tangent_generators(
         }
     }
 
-    if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a &&
-        !refine_autonomous_phase_jvp(problem, orbit, frame, base_field, out_generators)) {
+    if (is_autonomous(problem) &&
+        !refine_autonomous_phase_jvp(
+            problem, orbit, frame, base_field, base_torque, out_generators)) {
         error = "Floquet-Hill phase derivative interrupted";
         return false;
     }
@@ -1822,7 +1910,9 @@ std::vector<Complex> phase_reflector(
     const TangentFrame &frame,
     const std::vector<Complex> &matrix,
     double matrix_norm,
-    std::size_t harmonics)
+    std::size_t harmonics,
+    double &band_loss,
+    double &phase_residual)
 {
     const std::size_t dof = 2u * orbit.spin_count;
     const std::size_t dimension = dof * (2u * harmonics + 1u);
@@ -1847,9 +1937,12 @@ std::vector<Complex> phase_reflector(
     constexpr double roundoff = 64.0 * std::numeric_limits<double>::epsilon();
     // Parseval for an unnormalized DFT. Never deflate a projection that
     // lost part of the tangent outside this harmonic band.
-    if (!finite_positive(length) || !finite_positive(total_energy) ||
-        std::abs(length * length / (total_energy * orbit.phase_count) - 1.0) > roundoff ||
-        !(hill_relative_residual(matrix, matrix_norm, dimension, phase_mode, {}) <= roundoff)) {
+    if (!finite_positive(length) || !finite_positive(total_energy)) {
+        return {};
+    }
+    band_loss = std::abs(length * length / (total_energy * orbit.phase_count) - 1.0);
+    phase_residual = hill_relative_residual(matrix, matrix_norm, dimension, phase_mode, {});
+    if (!(band_loss <= roundoff) || !(phase_residual <= roundoff)) {
         return {};
     }
     const double first = std::abs(phase_mode.front());
@@ -1975,9 +2068,24 @@ bool solve_dense_spectrum(
             : problem.modulation_q_rad_per_m != 0.0);
     std::vector<Complex> reflector;
     std::vector<Complex> reversed_reflector;
-    if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a &&
+    if (is_autonomous(problem) &&
         (!problem.fixed_q_bloch || problem.modulation_q_rad_per_m == 0.0)) {
-        reflector = phase_reflector(orbit, frame, hill_matrix, matrix_norm, harmonics);
+        double band_loss = std::numeric_limits<double>::infinity();
+        double phase_residual = std::numeric_limits<double>::infinity();
+        reflector = phase_reflector(
+            orbit, frame, hill_matrix, matrix_norm, harmonics, band_loss, phase_residual);
+        // A unit multiplier from a different direction cannot certify time
+        // translation. Test the actual 2C phase vector even without deflation.
+        if (problem.orbit_kind == FloquetHillOrbitKind::auto_oscillator_2c &&
+            (!(band_loss <= problem.max_outer_harmonic_fraction) ||
+             !(phase_residual <= problem.hill_residual_rtol))) {
+            char diagnostic[256]{};
+            std::snprintf(diagnostic, sizeof(diagnostic),
+                "2C phase direction failed at K=%zu: band loss=%.6e, residual=%.6e",
+                harmonics, band_loss, phase_residual);
+            error = diagnostic;
+            return false;
+        }
         if (!reflector.empty() && !split_channels) {
             // The second channel of the realification is already stored
             // in reverse harmonic order P. Its inverse map is P conj(H) P.
@@ -2939,12 +3047,14 @@ FloquetHillStatus solve_floquet_hill(
             return FloquetHillStatus::residual_rejected;
         }
         std::vector<double> base_field;
-        if (!evaluate_field(problem, orbit.phase_rad, orbit.m_aos, base_field, error)) {
+        std::vector<double> base_torque;
+        if (!evaluate_field(
+                problem, orbit.phase_rad, orbit.m_aos, base_field, base_torque, error)) {
             write_error(error_message, error_capacity, error);
             return FloquetHillStatus::callback_failed;
         }
         if (!certify_orbit_residual(
-                problem, orbit, base_field, result.relative_gilbert_residual)) {
+                problem, orbit, base_field, base_torque, result.relative_gilbert_residual)) {
             write_error(error_message, error_capacity,
                         "Floquet-Hill full Gilbert orbit residual is non-finite");
             return FloquetHillStatus::residual_rejected;
@@ -2980,7 +3090,7 @@ FloquetHillStatus solve_floquet_hill(
         std::vector<double> generators;
         if (!problem.fixed_q_bloch &&
             !assemble_tangent_generators(
-                problem, orbit, frame, base_field, generators, error)) {
+                problem, orbit, frame, base_field, base_torque, generators, error)) {
             write_error(error_message, error_capacity, error);
             if (error.find("interrupted") != std::string::npos) {
                 return FloquetHillStatus::cancelled;
@@ -3159,7 +3269,7 @@ FloquetHillStatus solve_floquet_hill(
         result.replica_shift_valid = !raw_q_bloch &&
             std::isfinite(result.replica_shift_relative_error) &&
             result.replica_shift_relative_error <= problem.replica_shift_rtol;
-        if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a &&
+        if (is_autonomous(problem) &&
             (!problem.fixed_q_bloch || problem.modulation_q_rad_per_m == 0.0)) {
             result.goldstone_checked = true;
             const GoldstoneDiagnostic goldstone = goldstone_distance(
@@ -3202,7 +3312,7 @@ FloquetHillStatus solve_floquet_hill(
                 problem.fixed_q_bloch);
             char diagnostic[320]{};
             std::snprintf(diagnostic, sizeof(diagnostic),
-                "autonomous 2A Goldstone check failed: nearest principal mu=(%.6e, %.6e) s^-1, "
+                "autonomous Goldstone check failed: nearest principal mu=(%.6e, %.6e) s^-1, "
                 "unit-multiplier distance=%.6e, tolerance=%.6e",
                 goldstone.closest_principal_mu.real(),
                 goldstone.closest_principal_mu.imag(),

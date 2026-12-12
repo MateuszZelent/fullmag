@@ -1,4 +1,5 @@
 #include "fullmag_fem_autonomous_orbit.h"
+#include "fullmag_fem_floquet_hill.h"
 #include "backend_handle.hpp"
 #include "context.hpp"
 #include "cpu/frequency_domain/nonlinear/fem_orbit_field.hpp"
@@ -174,6 +175,7 @@ fullmag_fem_plan_desc macrospin_plan(
 }
 
 struct TraceState {
+    std::array<double, kOutputPhases * kFieldLength> frames{};
     std::uint64_t callbacks = 0;
     double expected_current = 0.0;
     bool valid = true;
@@ -247,6 +249,7 @@ int accept_point(
         check(air[0] == 0.0 && air[1] == 0.0 && air[2] == 0.0,
               "the explicitly unselected air node must remain zero in full-grid samples");
     }
+    std::copy_n(samples, trace.frames.size(), trace.frames.begin());
     ++trace.callbacks;
     return FULLMAG_FEM_AUTONOMOUS_ORBIT_CALLBACK_CONTINUE;
 }
@@ -271,6 +274,69 @@ void make_seed(
 int interrupt_now(void *user_data) {
     ++*static_cast<int *>(user_data);
     return 1;
+}
+
+void verify_autonomous_linearization(
+    fullmag_fem_backend *backend, const TraceState &trace, double current, double omega) {
+    // At lambda=1 with no anisotropy the gain balances Gilbert loss for
+    // every cone angle. Time shift and cone angle are both neutral. The
+    // spatial exchange modes retain strictly negative growth.
+    fullmag_fem_floquet_hill_request_v1 request{};
+    request.abi_version = FULLMAG_FEM_FLOQUET_HILL_ABI_V1;
+    request.struct_size = sizeof(request);
+    request.orbit_kind = FULLMAG_FEM_FLOQUET_HILL_ORBIT_AUTO_OSCILLATOR_2C;
+    request.hill_harmonics = 3;
+    request.num_exponents = 2;
+    request.phase_count = kOutputPhases;
+    request.node_count = kNodeCount;
+    request.active_node_count = kActiveSpinCount;
+    request.orbit_m_xyz = trace.frames.data();
+    request.orbit_len = trace.frames.size();
+    request.angular_frequency_rad_s = omega;
+    request.orbit_residual_rtol = 1.e-8;
+    request.hill_residual_rtol = 1.e-8;
+    request.replica_convergence_rtol = 1.e-5;
+    request.replica_shift_rtol = 1.e-5;
+    request.max_outer_harmonic_fraction = 1.e-3;
+    request.goldstone_multiplier_tol = 1.e-6;
+    std::array<double, 4> exponents{}, multipliers{};
+    fullmag_fem_floquet_hill_certificate_v1 result{};
+    auto solve = [&](double signed_j) {
+        return fullmag_fem_backend_solve_dc_floquet_hill_v1(
+            backend, &request, signed_j, exponents.data(), exponents.size(),
+            multipliers.data(), multipliers.size(), &result);
+    };
+    check(fullmag_fem_backend_solve_floquet_hill_v1(
+              backend, &request, exponents.data(), exponents.size(),
+              multipliers.data(), multipliers.size(), &result) == FULLMAG_FEM_ERR_INVALID,
+          "field-only API cannot certify a DC-driven source");
+    check(solve(-current) == FULLMAG_FEM_ERR_INVALID,
+          "2C source with reversed current was accepted");
+    check(solve(1.05 * current) != FULLMAG_FEM_OK,
+          "2C current mismatch did not fail the full orbit recheck");
+    request.orbit_kind = FULLMAG_FEM_FLOQUET_HILL_ORBIT_DRIVEN_2B;
+    check(solve(current) == FULLMAG_FEM_ERR_INVALID,
+          "forced 2B orbit accepted by autonomous ABI");
+    request.orbit_kind = FULLMAG_FEM_FLOQUET_HILL_ORBIT_AUTO_OSCILLATOR_2C;
+    request.drive_cos_a_per_m_xyz[0] = 100.0;
+    check(solve(current) != FULLMAG_FEM_OK, "2C orbit with extra RF drive was accepted");
+    request.drive_cos_a_per_m_xyz[0] = 0.0;
+    const int status = solve(current);
+    check(status == FULLMAG_FEM_OK, fullmag_fem_backend_last_error(backend));
+    constexpr unsigned required =
+        FULLMAG_FEM_FLOQUET_HILL_CERT_DC_TORQUE |
+        FULLMAG_FEM_FLOQUET_HILL_CERT_GOLDSTONE_CHECKED |
+        FULLMAG_FEM_FLOQUET_HILL_CERT_GOLDSTONE_VALID |
+        FULLMAG_FEM_FLOQUET_HILL_CERT_ORBIT_RESIDUAL_VALID |
+        FULLMAG_FEM_FLOQUET_HILL_CERT_HILL_RESIDUAL_VALID |
+        FULLMAG_FEM_FLOQUET_HILL_CERT_REPLICA_CONVERGENCE_VALID |
+        FULLMAG_FEM_FLOQUET_HILL_CERT_REPLICA_SHIFT_VALID;
+    check(result.flags == required && result.exponent_count == 2u,
+          "2C spectrum needs a full LLGS certificate and an autonomous phase line");
+    for (std::size_t k = 0; k < 2; ++k) {
+        check(std::hypot(multipliers[2*k] - 1.0, multipliers[2*k+1]) < 1.e-6,
+              "an angle-independent balanced CPP or SOT must retain both neutral lines");
+    }
 }
 
 void run_signed_torque_case(TorqueKind kind, double current_density) {
@@ -325,6 +391,8 @@ void run_signed_torque_case(TorqueKind kind, double current_density) {
               summary.retry_count == 0u && summary.has_certified_point == 1u &&
               summary.reserved == 0u,
           "single-orbit summary must report a complete certified point");
+    verify_autonomous_linearization(backend.get(), trace, current_density,
+                                     summary.last_angular_frequency_rad_s);
     std::array<double, kFieldLength> accepted{};
     check(fullmag_fem_backend_copy_field_f64(
               backend.get(), FULLMAG_FEM_OBSERVABLE_M,

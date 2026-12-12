@@ -20,10 +20,31 @@ fn floquet_error(message: impl Into<String>) -> RunError {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FloquetOrbitKind {
+    Conservative,
+    Driven,
+    AutoOscillator { current_density_a_per_m2: f64 },
+}
+
+impl FloquetOrbitKind {
+    fn autonomous(self) -> bool {
+        !matches!(self, Self::Driven)
+    }
+
+    fn abi(self) -> u32 {
+        match self {
+            Self::Conservative => ffi::FULLMAG_FEM_FLOQUET_HILL_ORBIT_CONSERVATIVE_2A,
+            Self::Driven => ffi::FULLMAG_FEM_FLOQUET_HILL_ORBIT_DRIVEN_2B,
+            Self::AutoOscillator { .. } => ffi::FULLMAG_FEM_FLOQUET_HILL_ORBIT_AUTO_OSCILLATOR_2C,
+        }
+    }
+}
+
 pub(crate) struct FloquetOrbitOptions {
     pub phase_count: usize,
     pub angular_frequency_rad_s: f64,
-    pub autonomous: bool,
+    pub kind: FloquetOrbitKind,
     pub source_residual_tolerance: f64,
     pub rf_cos_a_per_m: [f64; 3],
     pub rf_sin_a_per_m: [f64; 3],
@@ -97,7 +118,11 @@ impl FloquetOrbitOptions {
                 .iter()
                 .chain(&self.rf_sin_a_per_m)
                 .any(|x| !x.is_finite())
-            || (self.autonomous
+            || matches!(self.kind,FloquetOrbitKind::AutoOscillator {current_density_a_per_m2: j}
+                        if !j.is_finite() || j == 0.)
+            || (self.kind.autonomous()
+                && (self.rf_cos_a_per_m != [0.0; 3] || self.rf_sin_a_per_m != [0.0; 3]))
+            || (self.kind.autonomous()
                 && !(0.0 < self.goldstone_multiplier_tol
                     && self.goldstone_multiplier_tol <= 1.0e-2))
         {
@@ -160,11 +185,23 @@ fn decode_floquet_spectrum(
     let refined = options.hill_harmonics + 1;
     let temporal_replicas = !matches!(sector, FloquetSector::TravelingWave { .. });
     let goldstone = match sector {
-        FloquetSector::Volume => options.autonomous,
+        FloquetSector::Volume => options.kind.autonomous(),
         FloquetSector::PeriodicCell { .. } => false,
         FloquetSector::TravelingWave { gamma } => gamma,
     };
+    if matches!(options.kind, FloquetOrbitKind::AutoOscillator { .. })
+        && sector != FloquetSector::Volume
+    {
+        return Err(floquet_error(
+            "2C LLGS stability requires a finite domain at Q=0",
+        ));
+    }
     let sector_flag = match sector {
+        FloquetSector::Volume
+            if matches!(options.kind, FloquetOrbitKind::AutoOscillator { .. }) =>
+        {
+            ffi::FULLMAG_FEM_FLOQUET_HILL_CERT_DC_TORQUE
+        }
         FloquetSector::Volume => 0,
         FloquetSector::PeriodicCell { bloch_demag, .. } => {
             ffi::FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_CELL_BLOCH
@@ -335,7 +372,7 @@ mod tests {
         let options = FloquetOrbitOptions {
             phase_count: 3,
             angular_frequency_rad_s: std::f64::consts::TAU,
-            autonomous: true,
+            kind: FloquetOrbitKind::Conservative,
             source_residual_tolerance: 1.0e-8,
             rf_cos_a_per_m: [0.0; 3],
             rf_sin_a_per_m: [0.0; 3],
@@ -367,6 +404,39 @@ mod tests {
             decode_floquet_spectrum(&options, FloquetSector::Volume, 1, certificate, &mu, values)
         };
         assert!(decode(&cert, &rho).is_ok());
+        let dc = FloquetOrbitOptions {
+            kind: FloquetOrbitKind::AutoOscillator {
+                current_density_a_per_m2: -1.0e10,
+            },
+            ..options
+        };
+        let with_torque = Certificate {
+            flags: cert.flags | ffi::FULLMAG_FEM_FLOQUET_HILL_CERT_DC_TORQUE,
+            ..cert
+        };
+        let dc_decode = |input: &FloquetOrbitOptions, c: &Certificate| {
+            decode_floquet_spectrum(input, FloquetSector::Volume, 1, c, &mu, &rho)
+        };
+        assert!(dc_decode(&dc, &with_torque).is_ok());
+        assert!(dc_decode(&dc, &cert).is_err());
+        assert!(dc_decode(&options, &with_torque).is_err());
+        assert!(dc_decode(
+            &FloquetOrbitOptions {
+                rf_cos_a_per_m: [0., 1., 0.],
+                ..dc
+            },
+            &with_torque
+        )
+        .is_err());
+        for j in [0., f64::NAN, f64::INFINITY] {
+            let invalid = FloquetOrbitOptions {
+                kind: FloquetOrbitKind::AutoOscillator {
+                    current_density_a_per_m2: j,
+                },
+                ..dc
+            };
+            assert!(dc_decode(&invalid, &with_torque).is_err());
+        }
         let mut shifted = mu;
         shifted[1] += std::f64::consts::TAU;
         assert!(
@@ -467,7 +537,7 @@ mod tests {
             assert!(decode_floquet_spectrum(&options, sector, 1, &bad, &mu, &rho).is_err());
         }
         let driven = FloquetOrbitOptions {
-            autonomous: false,
+            kind: FloquetOrbitKind::Driven,
             rf_cos_a_per_m: [1.0, 0.0, 0.0],
             ..options
         };
@@ -538,7 +608,7 @@ impl NativeFemBackend {
         expected_bloch_demag: bool,
         interrupt: Option<&AtomicBool>,
     ) -> Result<FloquetSpectrum, RunError> {
-        if options.autonomous
+        if options.kind.autonomous()
             || options.rf_cos_a_per_m == [0.0; 3] && options.rf_sin_a_per_m == [0.0; 3]
             || modulation_q_xyz_rad_per_m.iter().any(|q| !q.is_finite())
         {
@@ -606,11 +676,7 @@ impl NativeFemBackend {
         let request = ffi::fullmag_fem_floquet_hill_request_v1 {
             abi_version: ffi::FULLMAG_FEM_FLOQUET_HILL_ABI_V1,
             struct_size: size_of::<ffi::fullmag_fem_floquet_hill_request_v1>() as u32,
-            orbit_kind: if options.autonomous {
-                ffi::FULLMAG_FEM_FLOQUET_HILL_ORBIT_CONSERVATIVE_2A
-            } else {
-                ffi::FULLMAG_FEM_FLOQUET_HILL_ORBIT_DRIVEN_2B
-            },
+            orbit_kind: options.kind.abi(),
             hill_harmonics: options.hill_harmonics,
             num_exponents: options.num_exponents,
             reserved: 0,
@@ -652,6 +718,23 @@ impl NativeFemBackend {
                     bloch_demag,
                 },
             )
+        } else if let FloquetOrbitKind::AutoOscillator {
+            current_density_a_per_m2,
+        } = options.kind
+        {
+            let status = unsafe {
+                ffi::fullmag_fem_backend_solve_dc_floquet_hill_v1(
+                    self.handle,
+                    &request,
+                    current_density_a_per_m2,
+                    mu.as_mut_ptr(),
+                    mu.len() as u64,
+                    rho.as_mut_ptr(),
+                    rho.len() as u64,
+                    &mut cert,
+                )
+            };
+            (status, FloquetSector::Volume)
         } else {
             let status = unsafe {
                 ffi::fullmag_fem_backend_solve_floquet_hill_v1(
@@ -680,7 +763,7 @@ impl NativeFemBackend {
         modulation_q_global_rad_per_m: [f64; 3],
         interrupt: Option<&AtomicBool>,
     ) -> Result<FloquetSpectrum, RunError> {
-        if !options.autonomous
+        if !matches!(options.kind, FloquetOrbitKind::Conservative)
             || options.rf_cos_a_per_m != [0.0; 3]
             || options.rf_sin_a_per_m != [0.0; 3]
             || orbit_parameters.method != fullmag_ir::NonlinearOrbitMethodIR::TwBlochS2

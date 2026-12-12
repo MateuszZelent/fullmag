@@ -334,3 +334,186 @@ def test_actual_waveguide_artifact_without_optional_policy_stays_compatible(tmp_
 
     crossings = floquet_stability_crossings(tmp_path)
     assert crossings
+
+
+def _write_dc_branch(folder):
+    records = write_test_spectra(folder, source_orbit_kind="auto_oscillator")
+    manifest = json.loads((folder / "manifest.json").read_bytes())
+    manifest.update(
+        engine="fem_cpu_llgs_fourier_hill",
+        source_orbit_parameters={
+            "method": "hbm_s2",
+            "regime": "auto_oscillator",
+            "llg_residual_rtol": 1.0e-8,
+            "auto_oscillator": {
+                "current_density_a_per_m2": -1e10,
+                "second_current_density_a_per_m2": -1.03e10,
+                "second_seed_angle_rad": 0.21,
+                "second_frequency_seed_rad_s": 4.0e9,
+                "continuation": {"max_steps": 1},
+            },
+        },
+        fixed_pump_phase_rad=None,
+        failure=None,
+        resolved_backend="fem",
+        resolved_device="cpu",
+        resolved_precision="double",
+        source_rf_cos_a_per_m=[0.0, 0.0, 0.0],
+        source_rf_sin_a_per_m=[0.0, 0.0, 0.0],
+        parameters={
+            "orbit_stage_id": "frc",
+            "orbit_method": "hbm_s2",
+            "arc_step_selector": "all",
+            "modulation_q_grid": [[0, 0, 0]],
+            "num_exponents": 2,
+            "goldstone_multiplier_tol": 1.0e-6,
+        },
+        sample_count=3,
+    )
+    selected = [r for r in records if r["modulation_q_rad_per_m"] == [0, 0, 0]][:3]
+    for i, (record, mu, j) in enumerate(
+        zip(
+            selected,
+            [-2e7, 0.0, 1e7],
+            [-1e10, -1.03e10, -1e10],
+            strict=True,
+        )
+    ):
+        w = record["pump_angular_frequency_rad_s"]
+        record.update(
+            source_point_index=i,
+            source_current_density_a_per_m2=j,
+            dc_torque_linearized=True,
+            source_angular_frequency_rad_s=w,
+            source_relative_llgs_residual=1e-10,
+            source_relative_llg_residual=1e-10,
+            fixed_pump_phase_rad=None,
+            pump_rf_cos_a_per_m=[0.0, 0.0, 0.0],
+            pump_rf_sin_a_per_m=[0.0, 0.0, 0.0],
+        )
+        record["analysis"].update(
+            exponents_per_s=[[mu, 0.0], [0.0, 0.0]],
+            multipliers=[[math.exp(mu * math.tau / w), 0.0], [1.0, 0.0]],
+            max_growth_per_s=max(mu, 0.0),
+            leading_exponent_sign="positive" if mu > 0 else "near_neutral",
+            goldstone_multiplier_distance=0.0,
+            orbit_relative_gilbert_residual=1e-10,
+        )
+    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (folder / "spectra.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in selected), encoding="utf-8"
+    )
+    return selected
+
+
+def test_dc_crossing_uses_transverse_growth_and_keeps_equal_currents_separate(tmp_path):
+    _write_dc_branch(tmp_path)
+    (event,) = floquet_stability_crossings(tmp_path)
+    assert (event.before.point_index, event.after.point_index) == (0, 2)
+    assert (
+        event.before.current_density_a_per_m2
+        == event.after.current_density_a_per_m2
+        == -1e10
+    )
+    assert event.before.max_growth_per_s == 0.0
+    assert event.before.leading_exponent_sign == "near_neutral"
+    assert event.before.transverse_growth_per_s == -2e7
+    assert event.before.transverse_exponent_sign == "negative"
+    assert event.after.transverse_exponent_sign == "positive"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "wrong_second_current",
+        "source_rf",
+        "missing_selected",
+        "mislabeled_subset",
+        "disconnected_stage",
+        "extra_tail",
+        "no_dc",
+        "zero_current",
+        "nonfinite_current",
+        "reversed_current",
+        "wrong_rate",
+        "wrong_residual",
+        "no_phase",
+        "wrong_phase",
+        "rf",
+        "spatial",
+        "false_multiplier",
+        "aliased",
+    ],
+)
+def test_dc_stability_rejects_mismatched_orbit_and_phase_data(tmp_path, change):
+    records = _write_dc_branch(tmp_path)
+    record = records[-1]
+    result = record["analysis"]
+    manifest_path = tmp_path / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    if change == "wrong_second_current":
+        records[1]["source_current_density_a_per_m2"] *= 1.01
+    elif change == "source_rf":
+        manifest["source_rf_sin_a_per_m"][2] = 9.0
+    elif change == "missing_selected":
+        del records[1]
+        manifest["sample_count"] = 2
+    elif change == "mislabeled_subset":
+        manifest["parameters"]["arc_step_selector"] = "last"
+    elif change == "disconnected_stage":
+        manifest["parameters"]["orbit_stage_id"] = "unrelated"
+    elif change == "extra_tail":
+        record["source_point_index"] = 3
+    elif change == "no_dc":
+        record["dc_torque_linearized"] = False
+    elif change == "zero_current":
+        record["source_current_density_a_per_m2"] = 0.0
+    elif change == "nonfinite_current":
+        record["source_current_density_a_per_m2"] = math.inf
+    elif change == "reversed_current":
+        record["source_current_density_a_per_m2"] *= -1.0
+    elif change == "wrong_rate":
+        record["source_angular_frequency_rad_s"] *= 1.01
+    elif change == "wrong_residual":
+        record["source_relative_llgs_residual"] = 0.2
+    elif change == "no_phase":
+        result["goldstone_multiplier_distance"] = None
+    elif change == "wrong_phase":
+        result["goldstone_multiplier_distance"] = 1.1e-6
+    elif change == "rf":
+        record["pump_rf_cos_a_per_m"][0] = 0.1
+    elif change == "spatial":
+        record["modulation_q_rad_per_m"][0] = 1.0
+    elif change == "false_multiplier":
+        result["multipliers"][1][0] = 1.1
+    elif change == "aliased":
+        result["exponents_per_s"][0][1] = record["pump_angular_frequency_rad_s"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    (tmp_path / "spectra.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8"
+    )
+    with pytest.raises(ValueError):
+        floquet_stability_crossings(tmp_path)
+
+
+def test_dc_crossing_honors_explicit_sparse_last_and_single_selection(tmp_path):
+    records = _write_dc_branch(tmp_path)
+    manifest_path = tmp_path / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    for selected, rows, expected in (
+        ([0, 2], [records[2], records[0]], 1),
+        ("last", [records[2]], 0),
+        ([1], [records[1]], 0),
+        ("all", [records[0]], 0),
+    ):
+        if selected == "all":
+            manifest["source_orbit_parameters"]["auto_oscillator"] = {
+                "current_density_a_per_m2": -1.0e10
+            }
+        manifest["parameters"]["arc_step_selector"] = selected
+        manifest["sample_count"] = len(rows)
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        (tmp_path / "spectra.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
+        )
+        assert len(floquet_stability_crossings(tmp_path)) == expected

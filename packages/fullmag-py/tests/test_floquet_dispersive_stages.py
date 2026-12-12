@@ -67,6 +67,22 @@ film.m = fm.texture.uniform(0, 0, 1)
 """
 
 
+_AUTO_OSCILLATOR_CPP = """
+study.spin_torque(
+    fm.SlonczewskiSTT(
+        id="stt_nc",
+        target=fm.RegionRef("film"),
+        stack_normal=(0.0, 0.0, 1.0),
+        current_density=(0.0, 0.0, 1.8e11),
+        spin_polarization=(0.0, 0.0, 1.0),
+        degree=0.55,
+        lambda_asymmetry=1.2,
+        free_layer_thickness_m=5e-9,
+    )
+)
+"""
+
+
 _MAGNETOELASTIC_PREFIX = _MAGNETIC_PREFIX + """
 film.elasticity = fm.Elasticity(
     symmetry="cubic", rho=7800.0, C11=200e9, C12=120e9, C44=80e9
@@ -244,7 +260,7 @@ class FloquetStabilityStageTests(unittest.TestCase):
                 _MAGNETIC_PREFIX
                 + "study.stages.add_floquet_stability(orbit_stage_id='missing')"
             )
-        with self.assertRaisesRegex(ValueError, "Tier 2A or 2B"):
+        with self.assertRaisesRegex(ValueError, "Tier 2A, 2B, or 2C"):
             _load(
                 _MAGNETIC_PREFIX
                 + "study.stages.add_relax(stage_id='not-an-orbit', dt=1e-13)\n"
@@ -263,6 +279,93 @@ class FloquetStabilityStageTests(unittest.TestCase):
             "orbit_method",
             loaded.stages[1].problem.to_ir(include_geometry_assets=False)["study"],
         )
+
+    def test_auto_oscillator_floquet_round_trips_supported_arc_selectors(self) -> None:
+        source = (
+            _MAGNETIC_PREFIX
+            + _AUTO_OSCILLATOR_CPP
+            + "study.stages.add_nonlinear_auto_oscillator("
+            + "stage_id='orbit-2c', seed_angle_rad=0.25, "
+            + "frequency_seed_rad_s=2.5e9, current_density_a_per_m2=1.8e11, "
+            + "second_current_density_a_per_m2=2.2e11, second_seed_angle_rad=0.4, "
+            + "second_frequency_seed_rad_s=2.8e9, "
+            + "continuation=fm.PalcContinuationPolicy(max_steps=7), "
+            + "harmonics=3)\n"
+        )
+        for selector in ("all", "last", [0, 8]):
+            with self.subTest(selector=selector):
+                loaded = _load(
+                    source
+                    + "study.stages.add_floquet_stability("
+                    + "stage_id='floquet', orbit_stage_id='orbit-2c', "
+                    + f"arc_step_selector={selector!r}, "
+                    + "modulation_q_grid=[(0.0, 0.0, 0.0)], "
+                    + "hill_harmonics=3, num_exponents=8)"
+                )
+                orbit_ir = loaded.stages[0].problem.to_ir(
+                    include_geometry_assets=False
+                )
+                self.assertEqual(
+                    orbit_ir["study"]["auto_oscillator"]["continuation"]["max_steps"],
+                    7,
+                )
+                expected = loaded.stages[1].problem.to_ir(
+                    include_geometry_assets=False
+                )["study"]
+                self.assertEqual(expected["orbit_stage_id"], "orbit-2c")
+                self.assertEqual(expected["arc_step_selector"], selector)
+                self.assertEqual(expected["modulation_q_grid"], [[0.0, 0.0, 0.0]])
+                self.assertEqual(expected["hill_harmonics"], 3)
+                self.assertEqual(expected["num_exponents"], 8)
+
+                scene, config = _compiled_pipeline(loaded)
+                nodes = config["study_pipeline"]["nodes"]
+                self.assertEqual([node["id"] for node in nodes], ["orbit-2c", "floquet"])
+                self.assertEqual(nodes[1]["payload"]["arc_step_selector"], selector)
+                self.assertEqual(nodes[1]["payload"]["modulation_q_grid"], [[0.0, 0.0, 0.0]])
+                for script in (
+                    rewrite_loaded_problem_script(loaded)["rendered_source"],
+                    render_scene_document_as_script(scene),
+                ):
+                    replayed = _load(script)
+                    replayed_floquet = replayed.stages[1].problem.to_ir(
+                        include_geometry_assets=False
+                    )["study"]
+                    self.assertEqual(replayed_floquet, expected)
+                    self.assertEqual(
+                        replayed.stages[0].problem.to_ir(include_geometry_assets=False)[
+                            "study"
+                        ]["auto_oscillator"]["continuation"]["max_steps"],
+                        7,
+                    )
+
+    def test_auto_oscillator_floquet_requires_single_q_zero_and_sufficient_hill_order(self) -> None:
+        source = (
+            _MAGNETIC_PREFIX
+            + _AUTO_OSCILLATOR_CPP
+            + "study.stages.add_nonlinear_auto_oscillator("
+            + "stage_id='orbit-2c', seed_angle_rad=0.25, "
+            + "frequency_seed_rad_s=2.5e9, current_density_a_per_m2=1.8e11, "
+            + "harmonics=3)\n"
+        )
+        for q_grid in (
+            "[(1.0, 0.0, 0.0)]",
+            "[(0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]",
+        ):
+            with self.subTest(q_grid=q_grid), self.assertRaisesRegex(
+                ValueError, "auto-oscillator Floquet requires exactly one Q=0 sector"
+            ):
+                _load(
+                    source
+                    + "study.stages.add_floquet_stability(orbit_stage_id='orbit-2c', "
+                    + f"modulation_q_grid={q_grid}, hill_harmonics=3)"
+                )
+        with self.assertRaisesRegex(ValueError, "hill_harmonics must cover the source orbit harmonics"):
+            _load(
+                source
+                + "study.stages.add_floquet_stability(orbit_stage_id='orbit-2c', "
+                + "hill_harmonics=2)"
+            )
 
     def test_periodic_driven_2b_signed_q_is_pinned_and_round_trips(self) -> None:
         loaded = _load(

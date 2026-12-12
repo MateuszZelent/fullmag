@@ -6856,9 +6856,10 @@ class StudyStagesBuilder:
     ) -> "StudyStagesBuilder":
         """Add Floquet stability analysis for an earlier nonlinear orbit stage.
 
-        ``orbit_stage_id`` must name an earlier conservative 2A or forced 2B
-        periodic-orbit stage in this study. ``arc_step_selector`` chooses its
-        saved continuation point and ``modulation_q_grid`` lists rad/m sectors.
+        ``orbit_stage_id`` must name an earlier conservative 2A, forced 2B, or
+        autonomous 2C periodic-orbit stage in this study. A 2C source supports
+        one Q=0 sector only. ``arc_step_selector`` chooses saved continuation
+        points and ``modulation_q_grid`` lists rad/m sectors.
         An omitted Hill order covers the orbit harmonics and uses order five
         when the saved phases resolve it and the orbit order permits it.
         """
@@ -6875,9 +6876,12 @@ class StudyStagesBuilder:
             raise ValueError(
                 "orbit_stage_id must reference a previously authored stage in this study"
             )
-        if not isinstance(orbit_stage.problem.study, (NonlinearDispersion, NonlinearFrequencyResponse)):
+        if not isinstance(
+            orbit_stage.problem.study,
+            (NonlinearAutoOscillator, NonlinearDispersion, NonlinearFrequencyResponse),
+        ):
             raise ValueError(
-                "orbit_stage_id must reference a nonlinear periodic-orbit stage (Tier 2A or 2B)"
+                "orbit_stage_id must reference a nonlinear periodic-orbit stage (Tier 2A, 2B, or 2C)"
             )
         orbit_study = orbit_stage.problem.study
         orbit_method = (
@@ -6887,7 +6891,12 @@ class StudyStagesBuilder:
         )
         q_grid = _normalize_floquet_modulation_q_grid(modulation_q_grid)
         has_nonzero_q = any(value != 0.0 for vector in q_grid for value in vector)
+        is_auto_oscillator = isinstance(orbit_study, NonlinearAutoOscillator)
         is_driven_hbm_source = isinstance(orbit_study, NonlinearFrequencyResponse)
+        if is_auto_oscillator and (has_nonzero_q or len(q_grid) != 1):
+            raise ValueError(
+                "auto-oscillator Floquet requires exactly one Q=0 sector"
+            )
         if has_nonzero_q and orbit_method != "tw_bloch_s2" and not is_driven_hbm_source:
             raise ValueError(
                 "nonzero modulation_q_grid requires a tw_bloch_s2 or driven hbm_s2 source orbit"

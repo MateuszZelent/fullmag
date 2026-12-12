@@ -7,7 +7,7 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "documented",
-      "reason": "Native FEM CPU P1 FP64 dla HBM 2A/2B przy Γ, periodycznej wymuszonej 2B przy signed Q oraz TW-Bloch 2A z odrębnymi regułami harmonicznych."
+      "reason": "Native FEM CPU P1 FP64 dla HBM 2A/2B/2C przy Γ, periodycznej wymuszonej 2B przy signed Q oraz TW-Bloch 2A z odrębnymi regułami harmonicznych."
     },
     {
       "solver": "FEM",
@@ -237,6 +237,27 @@
       "sources": [
         "hill-core",
         "phase-vector-contract"
+      ]
+    },
+    {
+      "id": "floquet-dc-torque",
+      "symbols": [
+        "A",
+        "theta",
+        "W",
+        "m",
+        "rhs",
+        "mstar",
+        "torque-dc",
+        "current-dc"
+      ],
+      "sources": [
+        "hill-core",
+        "dc-full-llgs",
+        "dc-hill-contract",
+        "dc-reference-spectrum",
+        "dc-independent-derivative",
+        "dc-growth"
       ]
     }
   ],
@@ -678,6 +699,18 @@
       "latex": "$\\dot{\\mathbf v}_{\\rm phase}$",
       "meaning": "Pochodna czasowa współrzędnych wektora fazowego.",
       "si_unit": "$\\mathrm{s^{-2}}$"
+    },
+    {
+      "id": "current-dc",
+      "latex": "$J_{\\rm dc}$",
+      "meaning": "Podpisana gęstość prądu wybranego punktu orbity.",
+      "si_unit": "$\\mathrm{A\\,m^{-2}}$"
+    },
+    {
+      "id": "torque-dc",
+      "latex": "$\\mathbf T_J$",
+      "meaning": "Jawny moment prądowy po przeliczeniu Gilberta.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
     }
   ],
   "sources": [
@@ -920,6 +953,36 @@
       "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
       "symbol": "bool fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma",
       "responsibility": "Sprawdza niezależne wektory w punkcie Γ przy neutralnym bloku Jordana oraz surowe wykładniki dla niezerowego Q."
+    },
+    {
+      "id": "dc-full-llgs",
+      "path": "backends/fem/src/frequency_domain/floquet_hill_abi.cpp",
+      "symbol": "fullmag_fem_backend_solve_dc_floquet_hill_v1",
+      "responsibility": "Wiąże perturbacje z prądem wybranego punktu i jawnym momentem LLGS."
+    },
+    {
+      "id": "dc-hill-contract",
+      "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
+      "symbol": "auto_oscillator_checks_full_llgs_before_linearizing",
+      "responsibility": "Sprawdza kierunek fazowy, znak wzrostu przy minimum prądu oraz błędną pochodną momentu."
+    },
+    {
+      "id": "dc-reference-spectrum",
+      "path": "examples/validation/check_fem_autonomous_2c_floquet.py",
+      "symbol": "reference_spectrum",
+      "responsibility": "Porównuje niezależny jakobian w obracającym się układzie z całkowaniem przez okres dla jednorodnej orbity osiowej."
+    },
+    {
+      "id": "dc-independent-derivative",
+      "path": "packages/fullmag-py/tests/test_fem_autonomous_2c_floquet_checker.py",
+      "symbol": "test_cartesian_jacobian_includes_spin_efficiency_and_damping",
+      "responsibility": "Weryfikuje analityczną pochodną momentu CPP i SOT krokiem zespolonym."
+    },
+    {
+      "id": "dc-growth",
+      "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
+      "symbol": "_dc_sample",
+      "responsibility": "Określa znak wzrostu poprzecznego z uwzględnieniem modu przesunięcia czasu."
     }
   ],
   "public_api": {
@@ -929,7 +992,7 @@
         "type": "str",
         "default": "required",
         "si_unit": "$1$",
-        "validation": "Niepusty identyfikator wcześniejszego etapu HBM, TW-Bloch-S2 2A albo wymuszonej periodycznej orbity HBM 2B.",
+        "validation": "Niepusty identyfikator wcześniejszego etapu HBM 2A, 2B, 2C albo TW-Bloch-S2 2A.",
         "meaning": "Źródło okresowego stanu FEM. Dla 2B natywny runner ponownie wiąże pełne RF quadratures, fingerprint fizyki, dokładną MeshIR i `periodic_mesh_certificate_v6`.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.orbit_stage_id"
@@ -939,7 +1002,7 @@
         "type": "str | Sequence[int]",
         "default": "last",
         "si_unit": "$1$",
-        "validation": "last, all albo rosnąca lista indeksów FRC.",
+        "validation": "last, all albo rosnąca lista indeksów FRC lub gałęzi prądowej 2C.",
         "meaning": "Wybór punktów z kontynuacji PALC.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.arc_step_selector"
@@ -980,7 +1043,7 @@
         "default": "1e-06",
         "si_unit": "$1$",
         "validation": "(0, 1e-2].",
-        "meaning": "Tolerancja neutralnego mnożnika wyłącznie dla autonomicznej 2A przy Q=0. Wymuszona 2B nigdy nie żąda mnożnika Goldstone'a, także w Γ.",
+        "meaning": "Tolerancja neutralnego mnożnika dla autonomicznych 2A i 2C przy Q=0. Wymuszona 2B nigdy nie żąda mnożnika Goldstone’a, także w Γ.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.goldstone_multiplier_tol"
       },

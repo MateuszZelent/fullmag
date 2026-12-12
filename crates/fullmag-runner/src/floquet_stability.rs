@@ -14,7 +14,10 @@ pub fn run_planned_floquet_stability(
 ) -> Result<RunResult, RunError> {
     use crate::autosave_zarr::write_json_atomic;
     use crate::floquet_orbit_source::StoredOrbitSource;
-    use crate::native_fem::{floquet_hill::FloquetOrbitOptions, NativeFemBackend};
+    use crate::native_fem::{
+        floquet_hill::{FloquetOrbitKind, FloquetOrbitOptions},
+        NativeFemBackend,
+    };
     use crate::types::RunStatus;
     use fullmag_ir::{BackendPlanIR, ResolvedFemDemagIR, StageCompletionIR, StudyIR, StudyKindIR};
     use serde_json::json;
@@ -74,15 +77,17 @@ pub fn run_planned_floquet_stability(
     }
     let has_periodic_metadata = !source.fem.mesh.periodic_boundary_pairs.is_empty()
         || !source.fem.mesh.periodic_node_pairs.is_empty();
-    let periodic_driven_2b = source.driven && has_periodic_metadata;
+    let driven = source.parameters.regime == fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc;
+    let dc = source.parameters.regime == fullmag_ir::NonlinearOrbitRegimeIR::AutoOscillator;
+    let periodic_driven_2b = driven && has_periodic_metadata;
     let has_nonzero_q = stability
         .modulation_q_grid
         .iter()
         .flatten()
         .any(|component| *component != 0.0);
-    if has_nonzero_q && !source.driven {
+    if has_nonzero_q && !driven {
         return Err(error(
-            "nonzero Floquet Q for HBM requires the earlier driven 2B orbit; conservative HBM remains at Q=0".into(),
+            "nonzero Floquet Q for HBM requires the earlier driven 2B orbit; autonomous HBM remains at Q=0".into(),
         ));
     }
     if has_nonzero_q && !has_periodic_metadata {
@@ -184,7 +189,7 @@ pub fn run_planned_floquet_stability(
             "state": status, "failure": failure, "sample_count": count,
             "spectra": "spectra.jsonl", "source_orbit_stage_id": stability.orbit_stage_id,
             "source_physics_sha256": source.physics_digest,
-            "source_orbit_kind": if periodic_driven_2b { "periodic_driven_frc_2b" } else if source.driven { "driven_frc" } else { "conservative_nnm" },
+            "source_orbit_kind": if periodic_driven_2b { "periodic_driven_frc_2b" } else if driven { "driven_frc" } else if dc { "auto_oscillator" } else { "conservative_nnm" },
             "source_orbit_parameters": source.parameters,
             "source_rf_cos_a_per_m": source.rf_cos,
             "source_rf_sin_a_per_m": source.rf_sin,
@@ -197,7 +202,7 @@ pub fn run_planned_floquet_stability(
             "run_id": problem.problem_meta.runtime_metadata.get("producer_run_id"),
             "stage_id": problem.problem_meta.runtime_metadata.get("producer_stage_id"),
             "authored_stage_id": problem.problem_meta.runtime_metadata.get("active_stage_id"),
-            "engine": if periodic_driven_2b { "fem_cpu_periodic_cell_driven_2b_fourier_hill" } else { "fem_cpu_fourier_hill" },
+            "engine": if periodic_driven_2b { "fem_cpu_periodic_cell_driven_2b_fourier_hill" } else if dc { "fem_cpu_llgs_fourier_hill" } else { "fem_cpu_fourier_hill" },
             "fourier_convention": if periodic_driven_2b { "exp(mu*t) exp(-i*Q dot (r-r_rep)) sum_h eta_h exp(+i*h*omega_p*t)" } else { "exp(mu*t) sum_h eta_h exp(+i*h*omega_p*t)" },
             "bloch_phase_convention": periodic_driven_2b.then_some("exp_minus_i_q_dot_delta_r"),
             "goldstone_policy": if periodic_driven_2b { "not_applicable_for_driven_2b" } else { "autonomous_source_only" }
@@ -218,7 +223,17 @@ pub fn run_planned_floquet_stability(
                 let options = FloquetOrbitOptions {
                     phase_count: source.phase_count,
                     angular_frequency_rad_s: point.omega,
-                    autonomous: !source.driven,
+                    kind: if dc {
+                        FloquetOrbitKind::AutoOscillator {
+                            current_density_a_per_m2: point
+                                .current_density_a_per_m2
+                                .ok_or_else(|| error("Missing accepted 2C current".into()))?,
+                        }
+                    } else if driven {
+                        FloquetOrbitKind::Driven
+                    } else {
+                        FloquetOrbitKind::Conservative
+                    },
                     source_residual_tolerance: source.tolerance,
                     rf_cos_a_per_m: source.rf_cos,
                     rf_sin_a_per_m: source.rf_sin,
@@ -245,7 +260,7 @@ pub fn run_planned_floquet_stability(
                     break;
                 }
                 max_backward_error = max_backward_error.max(result.max_backward_error);
-                let record = json!({
+                let mut record = json!({
                     "source_point_index": point.index,
                     "source_point_certificate_sha256": point.digest,
                     "source_phase_samples_sha256": orbit_digest,
@@ -259,6 +274,13 @@ pub fn run_planned_floquet_stability(
                     "source_mesh_topology_fingerprint_v6": source_mesh_fingerprint,
                     "analysis": result,
                 });
+                if dc {
+                    record["source_current_density_a_per_m2"] =
+                        json!(point.current_density_a_per_m2);
+                    record["source_angular_frequency_rad_s"] = json!(point.omega);
+                    record["source_relative_llgs_residual"] = json!(point.residual);
+                    record["dc_torque_linearized"] = json!(true);
+                }
                 serde_json::to_writer(&mut spectra, &record).map_err(|e| error(e.to_string()))?;
                 spectra
                     .write_all(b"\n")
@@ -313,7 +335,10 @@ fn run_planned_tw_bloch_floquet_stability(
 ) -> Result<RunResult, RunError> {
     use crate::autosave_zarr::write_json_atomic;
     use crate::floquet_orbit_source::StoredWaveguideOrbitSource;
-    use crate::native_fem::{floquet_hill::FloquetOrbitOptions, NativeFemBackend};
+    use crate::native_fem::{
+        floquet_hill::{FloquetOrbitKind, FloquetOrbitOptions},
+        NativeFemBackend,
+    };
     use crate::types::RunStatus;
     use fullmag_ir::{BackendPlanIR, StageCompletionIR, StudyIR};
     use serde_json::json;
@@ -424,7 +449,7 @@ fn run_planned_tw_bloch_floquet_stability(
             let options = FloquetOrbitOptions {
                 phase_count: source.phase_count,
                 angular_frequency_rad_s: source.point.omega,
-                autonomous: true,
+                kind: FloquetOrbitKind::Conservative,
                 source_residual_tolerance: source.tolerance,
                 rf_cos_a_per_m: [0.0; 3],
                 rf_sin_a_per_m: [0.0; 3],

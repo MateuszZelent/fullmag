@@ -9700,9 +9700,11 @@ const _: () = {
 pub const FULLMAG_FEM_FLOQUET_HILL_ABI_V1: u32 = 1;
 pub const FULLMAG_FEM_FLOQUET_HILL_ORBIT_CONSERVATIVE_2A: u32 = 1;
 pub const FULLMAG_FEM_FLOQUET_HILL_ORBIT_DRIVEN_2B: u32 = 2;
+pub const FULLMAG_FEM_FLOQUET_HILL_ORBIT_AUTO_OSCILLATOR_2C: u32 = 3;
 pub const FULLMAG_FEM_FLOQUET_HILL_CERT_WAVEGUIDE_FIXED_Q: u32 = 1 << 6;
 pub const FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_CELL_BLOCH: u32 = 1 << 7;
 pub const FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_BLOCH_DEMAG: u32 = 1 << 8;
+pub const FULLMAG_FEM_FLOQUET_HILL_CERT_DC_TORQUE: u32 = 1 << 9;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -9765,6 +9767,16 @@ extern "C" {
         certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
     ) -> i32;
 
+    pub fn fullmag_fem_backend_solve_dc_floquet_hill_v1(
+        handle: *mut fullmag_fem_backend,
+        request: *const fullmag_fem_floquet_hill_request_v1,
+        current_density_a_per_m2: f64,
+        out_mu_s_inv_ri: *mut f64,
+        out_mu_len: u64,
+        out_multiplier_ri: *mut f64,
+        out_multiplier_len: u64,
+        certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
+    ) -> i32;
     pub fn fullmag_fem_backend_solve_periodic_floquet_hill_v1(
         handle: *mut fullmag_fem_backend,
         request: *const fullmag_fem_floquet_hill_request_v1,

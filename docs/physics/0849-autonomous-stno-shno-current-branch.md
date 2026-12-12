@@ -214,7 +214,7 @@ W przypadku CPP dodatkowo sprawdzamy maskę elementów.
 
 Korektor przy ustalonym $J_{\rm dc}$ rozwiązuje równanie LLGS i jeden warunek fazowy. Kąt stożka i dodatnia częstość kątowa inicjują iterację. Wyznaczona amplituda może różnić się od zadanej w przybliżeniu początkowym. Przy kontynuacji oba rozwiązania przy ustalonych prądach muszą spełnić te same testy. PALC dopuszcza zmianę kierunku przyrostu prądu, zachowuje jego znak i wykonuje zadaną liczbę kroków. Zmiana znaku kolejnych przyrostów wyznacza przedział zawierający potencjalny punkt zwrotny. Ustalenie jego położenia wymaga sprawdzenia zbieżności względem długości kroku.
 
-Kryterium odbioru obejmuje wszystkie trzy składowe $\omega\,\partial_\tau\mathbf m-\mathbf F_{\rm LLGS}$ na oddzielnej siatce faz. Sprawdzamy także styczność lokalnego momentu, okres podstawowy, $P_G<0$, $P_J>0$ i względny błąd bilansu. Użycie pochodnej do korekty Newtona zachowuje pełne nieliniowe równanie. Wyznaczanie stabilności w Tier 3 wymagałoby zróżniczkowania także momentu prądowego wokół gotowej orbity.
+Kryterium odbioru obejmuje wszystkie trzy składowe $\omega\,\partial_\tau\mathbf m-\mathbf F_{\rm LLGS}$ na oddzielnej siatce faz. Sprawdzamy także styczność lokalnego momentu, okres podstawowy, $P_G<0$, $P_J>0$ i względny błąd bilansu. Użycie pochodnej do korekty Newtona zachowuje pełne nieliniowe równanie. [Etap stabilności Tier 3](0844-fem-periodic-orbit-floquet-stability.md) różniczkuje też moment prądowy wokół tej orbity przy ustalonym prądzie zaakceptowanego punktu.
 
 ### 2.6. Skala residuum w natywnym korektorze 2C
 
@@ -634,7 +634,7 @@ w `fullmag-run.json`.
 - Referencja NumPy/SciPy jest przeznaczona do małych układów. Przebiegi na niewielkich siatkach FEM nie potwierdzają skalowalności do rzeczywistego STNO.
 - W referencji odpowiedzialność za statyczne, zachowawcze pole i konwencję momentu po przeliczeniu Gilberta pozostaje po stronie użytkownika.
 - Użycie osiowego callbacku bez demagnetyzacji pozwala dokładnie sprawdzić znaki i skalowanie, ale nie odtwarza kontaktowej geometrii SHNO, lokalizacji momentu, krawędzi ani sprzężenia niejednorodnych modów.
-- Wykonano certyfikat orbity i mocy, lecz brak mnożników Floqueta, klasyfikacji bifurkacji, analizy szumu i mapy obszaru przyciągania; nie deklaruje się stabilności.
+- Certyfikat orbity i mocy opisuje rozwiązanie Tier 2C. Osobny etap Floqueta w Tier 3 określa wzrost małych zaburzeń przy stałym prądzie i $Q=0$. Klasyfikacja bifurkacji, analiza szumu oraz obszar przyciągania pozostają poza tym zakresem.
 - Zakres etapu FEM CPU nie obejmuje okresowych warunków brzegowych, wielu źródeł momentów, samouzgodnionego transportu, mechaniki, sprzężenia magnetosprężystego, FDM ani GPU.
 
 ## 10. Bibliografia naukowa

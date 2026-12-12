@@ -87,3 +87,12 @@ study.stages.add_nonlinear_auto_oscillator(
     llg_residual_rtol=1.0e-8,
     power_balance_rtol=1.0e-10,
 )
+
+# %% Perturb the accepted LLGS orbit at the current of each point.
+study.stages.add_floquet_stability(
+    stage_id="dc_stability",
+    orbit_stage_id="cpp_branch",
+    arc_step_selector="all",
+    hill_harmonics=3,
+    num_exponents=8,
+)

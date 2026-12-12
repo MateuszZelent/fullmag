@@ -889,6 +889,127 @@ bool near_gamma_preserves_signed_complex_bloch_exponents()
     return true;
 }
 
+bool auto_oscillator_checks_full_llgs_before_linearizing()
+{
+    using namespace fullmag::fem::nonlinear;
+    // For z-polarized CPP the exact precession rate is h + k*u, u = m_z.
+    // The transverse exponent changes sign at u = 1/12. Perturbing u also
+    // changes the Slonczewski denominator, including on the unstable branch.
+    struct Model {
+        double base = 0.6;
+        double anisotropy = 0.4;
+        double alpha = 0.018;
+        double radial = 0.0;
+        bool omit_torque = false;
+        bool freeze_efficiency = false;
+        double reference = 0.0;
+    } model;
+    const auto llgs = [](void *user, double current, std::size_t count, std::size_t spins,
+                         const double *m, double *h, double *torque,
+                         char *, std::size_t) noexcept {
+        if (spins != 1u) {
+            return false;
+        }
+        const auto &par = *static_cast<Model *>(user);
+        for (std::size_t i = 0u; i < 3u * count; i += 3u) {
+            const double x = m[i], y = m[i + 1u], u = m[i + 2u];
+            h[i] = h[i + 1u] = 0.0;
+            h[i + 2u] = par.base + par.anisotropy * u;
+            if (par.omit_torque) {
+                continue;
+            }
+            const double eta = current /
+                (5.0 - 3.0 * (par.freeze_efficiency ? par.reference : u));
+            const double scale = eta / (1.0 + par.alpha * par.alpha);
+            torque[i] = scale * (-u * x + par.alpha * y) + par.radial * x;
+            torque[i + 1u] = scale * (-u * y - par.alpha * x) + par.radial * y;
+            torque[i + 2u] = scale * (x * x + y * y) + par.radial * u;
+        }
+        return true;
+    };
+    std::array<double, kPhaseCount> phases{};
+    for (std::size_t i = 0u; i < kPhaseCount; ++i) {
+        phases[i] = kTwoPi * static_cast<double>(i) / static_cast<double>(kPhaseCount);
+    }
+    for (double u : {0.25, 0.02}) {
+        model.reference = u;
+        const double omega = model.base + model.anisotropy * u;
+        const auto orbit = circular_orbit(std::acos(u));
+        FloquetHillProblem problem{};
+        problem.spin_count = 1u;
+        problem.phase_count = kPhaseCount;
+        problem.hill_harmonics = 3u;
+        problem.num_exponents = 2u;
+        problem.phase_rad = phases.data();
+        problem.orbit_m_aos = orbit.data();
+        problem.alpha_by_spin = &model.alpha;
+        problem.gamma0_m_per_a_s = 1.0;
+        problem.angular_frequency_rad_s = omega;
+        problem.orbit_kind = FloquetHillOrbitKind::auto_oscillator_2c;
+        problem.current_density_a_per_m2 = -model.alpha * omega * (5.0 - 3.0 * u);
+        problem.field = {&model, nullptr, llgs};
+        problem.goldstone_multiplier_tol = 1.0e-6;
+        FloquetHillResult result{};
+        std::array<char, 512> error{};
+        const auto solve = [&]() {
+            return solve_floquet_hill(problem, &result, error.data(), error.size());
+        };
+        const double factor = model.alpha * (1.0 - u * u) / (1.0 + model.alpha * model.alpha);
+        const auto has = [&](double mu) {
+            return std::any_of(result.exponents_s_inv.begin(), result.exponents_s_inv.end(),
+                [mu](std::complex<double> value) { return std::abs(value - mu) < 1.0e-8; });
+        };
+        const double predicted = factor * (model.anisotropy - 3.0 * omega / (5.0 - 3.0 * u));
+        const auto status = solve();
+        if (!check(status == FloquetHillStatus::success && result.certified &&
+                   result.goldstone_checked && result.goldstone_valid &&
+                   result.exponents_s_inv.size() == 2u && has(0.0) && has(predicted),
+                   "2C must recover the phase mode and the signed slope of the CPP branch")) {
+            report_diagnostics("2C LLGS", status, result, error.data());
+            return false;
+        }
+        // A modified model can reproduce the very same orbit yet predict the
+        // wrong stability. This guards the derivative, not just the DC value.
+        model.freeze_efficiency = true;
+        if (!check(solve() == FloquetHillStatus::success && result.certified &&
+                   has(factor * model.anisotropy) && !has(predicted),
+                   "the perturbation must differentiate the angular torque dependence")) {
+            return false;
+        }
+        model.freeze_efficiency = false;
+        problem.current_density_a_per_m2 *= -1.0;
+        if (!check(solve() == FloquetHillStatus::residual_rejected && !result.certified,
+                   "the opposite current must fail the full orbit check")) {
+            return false;
+        }
+        problem.current_density_a_per_m2 *= -1.0;
+        model.omit_torque = true;
+        if (!check(solve() == FloquetHillStatus::callback_failed && !result.certified,
+                   "an unwritten torque cannot be treated as zero")) {
+            return false;
+        }
+        model.omit_torque = false;
+        model.radial = 1.0e-10;
+        if (!check(solve() == FloquetHillStatus::callback_failed && !result.certified,
+                   "radial torque is forbidden even inside the orbit residual budget")) {
+            return false;
+        }
+        model.radial = 0.0;
+        problem.drive_cos_a_per_m_xyz[2] = 1.0e-9;
+        if (!check(solve() == FloquetHillStatus::invalid_input && !result.certified,
+                   "an autonomous 2C source cannot contain RF forcing")) {
+            return false;
+        }
+        problem.drive_cos_a_per_m_xyz[2] = 0.0;
+        problem.current_density_a_per_m2 = 0.0;
+        if (!check(solve() == FloquetHillStatus::invalid_input && !result.certified,
+                   "2C stability requires the signed current of the accepted orbit")) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -912,10 +1033,11 @@ int main(int argc, char **argv)
         fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma();
     const bool periodic_cell_passed =
         periodic_cell_driven_orbit_keeps_signed_q_and_never_claims_goldstone();
+    const bool auto_passed = auto_oscillator_checks_full_llgs_before_linearizing();
     const bool near_gamma_passed = near_gamma_preserves_signed_complex_bloch_exponents();
     const bool passed = subspace_passed && autonomous_passed && shear_passed &&
         phase_vector_passed && driven_passed && stationary_passed &&
-        fixed_q_passed && periodic_cell_passed && near_gamma_passed;
+        fixed_q_passed && periodic_cell_passed && near_gamma_passed && auto_passed;
     if (passed) {
         std::fprintf(stdout, "PASS: fem_floquet_hill_phase_vector_and_multipliers\n");
     }

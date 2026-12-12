@@ -13,6 +13,7 @@ extern "C" {
 typedef enum fullmag_fem_floquet_hill_orbit_kind_v1 {
     FULLMAG_FEM_FLOQUET_HILL_ORBIT_CONSERVATIVE_2A = 1,
     FULLMAG_FEM_FLOQUET_HILL_ORBIT_DRIVEN_2B = 2,
+    FULLMAG_FEM_FLOQUET_HILL_ORBIT_AUTO_OSCILLATOR_2C = 3,
 } fullmag_fem_floquet_hill_orbit_kind_v1;
 
 typedef struct fullmag_fem_floquet_hill_request_v1 {
@@ -59,7 +60,7 @@ typedef struct fullmag_fem_floquet_hill_certificate_v1 {
     /* -1 when fixed-Q sidebands make a same-Q replica-shift check inapplicable. */
     double replica_shift_relative_error;
     double maximum_outer_harmonic_fraction;
-    /* -1 when no autonomous 2A Goldstone check is applicable. */
+    /* -1 when no autonomous Goldstone check is applicable. */
     double goldstone_multiplier_distance;
 } fullmag_fem_floquet_hill_certificate_v1;
 
@@ -73,6 +74,7 @@ enum {
     FULLMAG_FEM_FLOQUET_HILL_CERT_FIXED_Q_SIDEBANDS = 1u << 6,
     FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_CELL_BLOCH = 1u << 7,
     FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_BLOCH_DEMAG = 1u << 8,
+    FULLMAG_FEM_FLOQUET_HILL_CERT_DC_TORQUE = 1u << 9,
 };
 
 /*
@@ -94,6 +96,25 @@ enum {
 FULLMAG_FEM_API int fullmag_fem_backend_solve_floquet_hill_v1(
     fullmag_fem_backend *handle,
     const fullmag_fem_floquet_hill_request_v1 *request,
+    double *out_mu_s_inv_ri,
+    uint64_t out_mu_len,
+    double *out_multiplier_ri,
+    uint64_t out_multiplier_len,
+    fullmag_fem_floquet_hill_certificate_v1 *certificate
+);
+
+/*
+ * Linearize full LLGS at one accepted, autonomous 2C period on a finite
+ * nonperiodic P1 mesh. Both RF quadratures must vanish. The backend retains
+ * the signed CPP or SOT current of the original plan. Pass the signed
+ * current [A/m^2] of this specific accepted orbit for its residual and all
+ * perturbations. The DC torque, its derivative and time-translation mode
+ * are mandatory. The request layout and output order are as above.
+ */
+FULLMAG_FEM_API int fullmag_fem_backend_solve_dc_floquet_hill_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_floquet_hill_request_v1 *request,
+    double current_density_a_per_m2,
     double *out_mu_s_inv_ri,
     uint64_t out_mu_len,
     double *out_multiplier_ri,

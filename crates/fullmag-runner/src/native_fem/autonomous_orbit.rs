@@ -8,7 +8,7 @@ use std::{
 use fullmag_ir::NonlinearOrbitParametersIR;
 
 use super::{ffi, NativeFemBackend, RunError};
-use crate::autonomous_orbit::AutonomousPoint;
+use crate::autonomous_orbit::{AutonomousPoint, PointKind};
 
 type Request = ffi::fullmag_fem_autonomous_orbit_request_v1;
 type Point = ffi::fullmag_fem_autonomous_orbit_point_v1;
@@ -85,7 +85,7 @@ fn make_request(
 struct History {
     count: u64,
     retries: u64,
-    last: Option<Point>,
+    last: Option<AutonomousPoint>,
 }
 
 fn expected_points(request: &Request) -> u64 {
@@ -97,7 +97,13 @@ fn expected_points(request: &Request) -> u64 {
 }
 
 impl History {
-    fn validate(&self, r: &Request, active: u64, p: &Point) -> Result<&'static str, RunError> {
+    fn validate(
+        &self,
+        r: &Request,
+        orbit: &NonlinearOrbitParametersIR,
+        active: u64,
+        p: &Point,
+    ) -> Result<AutonomousPoint, RunError> {
         if self.count >= expected_points(r)
             || p.point_index != self.count
             || p.abi_version != ffi::FULLMAG_FEM_AUTONOMOUS_ORBIT_POINT_ABI_V1
@@ -111,125 +117,53 @@ impl History {
             || p.validation_samples != r.validation_samples
             || p.output_phase_count != r.output_phase_count
             || p.fundamental_period_verified != 1
-            || p.accepted_palc_step != self.count.saturating_sub(1)
-            || p.retry_count.checked_add(1) != Some(p.attempt_count)
             || self.retries.checked_add(p.retry_count).is_none()
         {
             return Err(error(
                 "Inconsistent autonomous orbit identity, phase grid, or retry count",
             ));
         }
-        let omega = p.angular_frequency_rad_s;
-        let j = p.current_density_a_per_m2;
-        let branch = r.max_branch_steps != 0;
-        let scale = r
-            .first_current_density_a_per_m2
-            .abs()
-            .max(r.second_current_density_a_per_m2.abs());
-        let tangent_tolerance = r.llgs_residual_rtol.clamp(128. * f64::EPSILON, 1e-10);
-        if !(omega > 0.
-            && omega.is_finite()
-            && (std::f64::consts::TAU / omega).is_finite()
-            && omega / std::f64::consts::TAU > 0.
-            && j != 0.
-            && j.is_finite()
-            && j.signum() == r.first_current_density_a_per_m2.signum()
-            && p.current_scale_a_per_m2 == scale
-            && p.frequency_scale_rad_s > 0.
-            && p.frequency_scale_rad_s.is_finite())
-            || !(0.0..=r.newton_rtol).contains(&p.projected_residual)
-            || !(0.0..=r.llgs_residual_rtol).contains(&p.relative_llgs_residual)
-            || !(0.0..=tangent_tolerance).contains(&p.maximum_relative_tangency_tau)
-        {
-            return Err(error(
-                "Uncertified full LLGS residual, torque tangency, frequency, or signed current",
-            ));
-        }
-        let loss = -p.gilbert_work_power_w;
-        let gain = p.current_work_power_w;
-        let imbalance = (gain - loss).abs() / gain.max(loss);
-        if !(loss > 0.
-            && loss.is_finite()
-            && gain > 0.
-            && gain.is_finite()
-            && (0.0..=r.power_balance_rtol).contains(&p.relative_power_imbalance)
-            && imbalance <= r.power_balance_rtol
-            && (imbalance - p.relative_power_imbalance).abs() <= 64. * f64::EPSILON)
-        {
-            return Err(error(
-                "Autonomous LLGS orbit has inconsistent current and Gilbert power",
-            ));
-        }
-        let (kind, name) = match self.count {
-            0 if !branch => (
-                ffi::FULLMAG_FEM_AUTONOMOUS_ORBIT_POINT_SINGLE_FIXED_CURRENT,
-                "single_fixed_current",
-            ),
-            0 => (
-                ffi::FULLMAG_FEM_AUTONOMOUS_ORBIT_POINT_FIRST_CURRENT_ANCHOR,
-                "first_current_anchor",
-            ),
-            1 => (
-                ffi::FULLMAG_FEM_AUTONOMOUS_ORBIT_POINT_SECOND_CURRENT_ANCHOR,
-                "second_current_anchor",
-            ),
-            _ => (
-                ffi::FULLMAG_FEM_AUTONOMOUS_ORBIT_POINT_PALC_CORRECTOR,
-                "palc_corrector",
-            ),
+        let point_kind = match p.point_kind {
+            ffi::FULLMAG_FEM_AUTONOMOUS_ORBIT_POINT_SINGLE_FIXED_CURRENT => {
+                PointKind::SingleFixedCurrent
+            }
+            ffi::FULLMAG_FEM_AUTONOMOUS_ORBIT_POINT_FIRST_CURRENT_ANCHOR => {
+                PointKind::FirstCurrentAnchor
+            }
+            ffi::FULLMAG_FEM_AUTONOMOUS_ORBIT_POINT_SECOND_CURRENT_ANCHOR => {
+                PointKind::SecondCurrentAnchor
+            }
+            ffi::FULLMAG_FEM_AUTONOMOUS_ORBIT_POINT_PALC_CORRECTOR => PointKind::PalcCorrector,
+            _ => return Err(error("Unknown autonomous LLGS point kind")),
         };
-        let arc = p.accepted_arc_step;
-        let length = p.cumulative_arclength;
-        let anchor_valid = match self.count {
-            0 => {
-                j == r.first_current_density_a_per_m2
-                    && p.retry_count == 0
-                    && arc == 0.
-                    && length == 0.
-                    && p.current_direction == 0
-                    && if branch {
-                        p.frequency_scale_rad_s >= omega
-                    } else {
-                        p.frequency_scale_rad_s == omega
-                    }
-            }
-            1 => {
-                j == r.second_current_density_a_per_m2
-                    && p.retry_count == 0
-                    && self.last.is_some_and(|prev| {
-                        p.frequency_scale_rad_s == prev.angular_frequency_rad_s.max(omega)
-                    })
-            }
-            _ => (r.min_arc_step..=r.max_arc_step).contains(&arc),
+        let point = AutonomousPoint {
+            index: p.point_index,
+            point_kind,
+            accepted_palc_step: p.accepted_palc_step,
+            angular_frequency_rad_s: p.angular_frequency_rad_s,
+            current_density_a_per_m2: p.current_density_a_per_m2,
+            current_direction: p.current_direction,
+            accepted_arc_step: p.accepted_arc_step,
+            cumulative_arclength: p.cumulative_arclength,
+            attempt_count: p.attempt_count,
+            retry_count: p.retry_count,
+            frequency_scale_rad_s: p.frequency_scale_rad_s,
+            current_scale_a_per_m2: p.current_scale_a_per_m2,
+            relative_llgs_residual: p.relative_llgs_residual,
+            projected_residual: p.projected_residual,
+            maximum_relative_tangency_tau: p.maximum_relative_tangency_tau,
+            gilbert_work_power_w: p.gilbert_work_power_w,
+            current_work_power_w: p.current_work_power_w,
+            relative_power_imbalance: p.relative_power_imbalance,
+            fundamental_period_verified: true,
+            phase_samples: p.phase_samples,
+            validation_samples: p.validation_samples,
         };
-        if !anchor_valid || kind != p.point_kind || !length.is_finite() || !arc.is_finite() {
-            return Err(error(
-                "Autonomous LLGS branch changed a fixed-current anchor or PALC control",
-            ));
-        }
-        if let Some(prev) = self.last {
-            let direction = if j > prev.current_density_a_per_m2 {
-                1
-            } else if j < prev.current_density_a_per_m2 {
-                -1
-            } else {
-                0
-            };
-            if p.frequency_scale_rad_s != prev.frequency_scale_rad_s
-                || direction != p.current_direction
-                || arc <= 0.
-                || length <= prev.cumulative_arclength
-                || length != prev.cumulative_arclength + arc
-            {
-                return Err(error(
-                    "Autonomous LLGS branch has an inconsistent signed PALC history",
-                ));
-            }
-        }
-        Ok(name)
+        point.validate(orbit, self.last)?;
+        Ok(point)
     }
 
-    fn record(&mut self, point: Point) {
+    fn record(&mut self, point: AutonomousPoint) {
         self.last = Some(point);
         self.retries += point.retry_count;
         self.count += 1;
@@ -259,6 +193,7 @@ impl History {
 
 struct CallbackState<'a, 'b> {
     request: &'a Request,
+    orbit: &'a NonlinearOrbitParametersIR,
     active: u64,
     history: History,
     publish: &'a mut OnPoint<'b>,
@@ -291,35 +226,12 @@ unsafe extern "C" fn on_point(
             return Err(error("Invalid native autonomous orbit callback buffer"));
         }
         let p = unsafe { *raw };
-        let name = state.history.validate(state.request, state.active, &p)?;
+        let point = state
+            .history
+            .validate(state.request, state.orbit, state.active, &p)?;
         let samples = unsafe { std::slice::from_raw_parts(frames, len as usize) };
-        (state.publish)(
-            AutonomousPoint {
-                index: p.point_index,
-                point_kind: name,
-                accepted_palc_step: p.accepted_palc_step,
-                angular_frequency_rad_s: p.angular_frequency_rad_s,
-                current_density_a_per_m2: p.current_density_a_per_m2,
-                current_direction: p.current_direction,
-                accepted_arc_step: p.accepted_arc_step,
-                cumulative_arclength: p.cumulative_arclength,
-                attempt_count: p.attempt_count,
-                retry_count: p.retry_count,
-                frequency_scale_rad_s: p.frequency_scale_rad_s,
-                current_scale_a_per_m2: p.current_scale_a_per_m2,
-                relative_llgs_residual: p.relative_llgs_residual,
-                projected_residual: p.projected_residual,
-                maximum_relative_tangency_tau: p.maximum_relative_tangency_tau,
-                gilbert_work_power_w: p.gilbert_work_power_w,
-                current_work_power_w: p.current_work_power_w,
-                relative_power_imbalance: p.relative_power_imbalance,
-                fundamental_period_verified: true,
-                phase_samples: p.phase_samples,
-                validation_samples: p.validation_samples,
-            },
-            samples,
-        )?;
-        state.history.record(p);
+        (state.publish)(point, samples)?;
+        state.history.record(point);
         Ok(())
     }));
     match accept {
@@ -347,6 +259,7 @@ impl NativeFemBackend {
         let request = make_request(orbit, reference, first, second, physics)?;
         let mut state = CallbackState {
             request: &request,
+            orbit,
             active: active as u64,
             history: History::default(),
             publish,
@@ -390,7 +303,7 @@ mod tests {
         AutoOscillatorParametersIR, NonlinearOrbitRegimeIR, PalcContinuationPolicyIR,
     };
 
-    fn test_request() -> Request {
+    fn test_request() -> (Request, NonlinearOrbitParametersIR) {
         let mut orbit = super::super::nonlinear_orbit::test_orbit_parameters();
         orbit.action_target_j_s = None;
         orbit.regime = NonlinearOrbitRegimeIR::AutoOscillator;
@@ -414,7 +327,7 @@ mod tests {
         req.reference_m_xyz = std::ptr::null();
         req.first_seed_m_xyz = std::ptr::null();
         req.second_seed_m_xyz = std::ptr::null();
-        req
+        (req, orbit)
     }
 
     fn anchors(req: &Request) -> [Point; 3] {
@@ -465,10 +378,10 @@ mod tests {
 
     #[test]
     fn rejects_radial_torque_and_false_power_even_with_small_projected_defect() {
-        let req = test_request();
+        let (req, orbit) = test_request();
         let [first, ..] = anchors(&req);
         let history = History::default();
-        assert!(history.validate(&req, 1, &first).is_ok());
+        assert!(history.validate(&req, &orbit, 1, &first).is_ok());
         for corrupt in [
             Point {
                 maximum_relative_tangency_tau: 1e-7,
@@ -536,13 +449,32 @@ mod tests {
                 ..first
             },
         ] {
-            assert!(history.validate(&req, 1, &corrupt).is_err(), "{corrupt:?}");
+            assert!(
+                history.validate(&req, &orbit, 1, &corrupt).is_err(),
+                "{corrupt:?}"
+            );
         }
     }
 
     #[test]
+    fn tight_power_budget_also_limits_the_projected_residual() {
+        let (mut req, mut orbit) = test_request();
+        let [mut point, ..] = anchors(&req);
+        let limits = orbit.auto_oscillator.as_deref_mut().unwrap();
+        limits.power_balance_rtol = 1e-10;
+        limits.continuation.as_mut().unwrap().newton_rtol = 1e-9;
+        req.power_balance_rtol = 1e-10;
+        req.newton_rtol = 1e-9;
+        let history = History::default();
+        point.projected_residual = 5e-13;
+        assert!(history.validate(&req, &orbit, 1, &point).is_ok());
+        point.projected_residual = 2e-12;
+        assert!(history.validate(&req, &orbit, 1, &point).is_err());
+    }
+
+    #[test]
     fn native_summary_cannot_complete_early_or_change_the_signed_fold() {
-        let req = test_request();
+        let (req, orbit) = test_request();
         let [first, second, third] = anchors(&req);
         let mut history = History::default();
         let summary = Summary {
@@ -558,8 +490,8 @@ mod tests {
             ..Default::default()
         };
         for point in [first, second] {
-            history.validate(&req, 1, &point).unwrap();
-            history.record(point);
+            let checked = history.validate(&req, &orbit, 1, &point).unwrap();
+            history.record(checked);
         }
         assert!(!history.completed(&req, &summary));
         for corrupt in [
@@ -601,12 +533,12 @@ mod tests {
                 ..third
             },
         ] {
-            assert!(history.validate(&req, 1, &corrupt).is_err());
+            assert!(history.validate(&req, &orbit, 1, &corrupt).is_err());
         }
-        history.validate(&req, 1, &third).unwrap();
-        history.record(third);
+        let checked = history.validate(&req, &orbit, 1, &third).unwrap();
+        history.record(checked);
         assert!(history.completed(&req, &summary));
-        assert!(history.validate(&req, 1, &third).is_err());
+        assert!(history.validate(&req, &orbit, 1, &third).is_err());
         for bad in [
             Summary {
                 reserved: 1,

@@ -604,17 +604,22 @@ class NonlinearAutoOscillatorStageTests(unittest.TestCase):
         self.assertEqual(modules[0]["current_density"], [0.0, 0.0, 1.8e11])
         self.assertEqual(stage.stage_id, "stno")
 
-    def test_auto_oscillator_is_not_yet_a_floquet_source(self) -> None:
-        with self.assertRaisesRegex(ValueError, "Tier 2A or 2B"):
-            _load(
-                _AUTO_OSCILLATOR_BASE
-                + _CPP_AUTO_OSCILLATOR
-                + "study.stages.add_nonlinear_auto_oscillator("
-                + "stage_id='stno', seed_angle_rad=0.25, "
-                + "frequency_seed_rad_s=2.5e10, "
-                + "current_density_a_per_m2=1.8e11)\n"
-                + "study.stages.add_floquet_stability(orbit_stage_id='stno')"
-            )
+    def test_auto_oscillator_can_be_a_single_q_zero_floquet_source(self) -> None:
+        loaded = _load(
+            _AUTO_OSCILLATOR_BASE
+            + _CPP_AUTO_OSCILLATOR
+            + "study.stages.add_nonlinear_auto_oscillator("
+            + "stage_id='stno', seed_angle_rad=0.25, "
+            + "frequency_seed_rad_s=2.5e10, "
+            + "current_density_a_per_m2=1.8e11, harmonics=3)\n"
+            + "study.stages.add_floquet_stability("
+            + "orbit_stage_id='stno', hill_harmonics=3, num_exponents=8)"
+        )
+        floquet = loaded.stages[1].problem.study
+        self.assertEqual(floquet.orbit_method, "hbm_s2")
+        self.assertEqual(floquet.modulation_q_grid, ((0.0, 0.0, 0.0),))
+        self.assertEqual(floquet.hill_harmonics, 3)
+        self.assertEqual(floquet.num_exponents, 8)
 
     def test_cpp_palc_fields_round_trip_through_both_script_exports(self) -> None:
         loaded = _load(

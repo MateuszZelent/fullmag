@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import cmath
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import hypot, inf, isfinite, log1p, sqrt, tau, ulp
 from pathlib import Path
 from typing import Literal
@@ -22,6 +23,14 @@ class FloquetStabilitySample:
     max_growth_per_s: float
     growth_sign_resolution_per_s: float
     leading_exponent_sign: Literal["negative", "near_neutral", "positive"]
+    current_density_a_per_m2: float | None = None
+    transverse_growth_per_s: float | None = None
+    transverse_exponent_sign: Literal["negative", "near_neutral", "positive"] | None = None
+
+    @property
+    def crossing_sign(self) -> Literal["negative", "near_neutral", "positive"]:
+        """Use the transverse rate for a current-driven autonomous cycle."""
+        return self.transverse_exponent_sign or self.leading_exponent_sign
 
 
 @dataclass(frozen=True)
@@ -125,7 +134,10 @@ def suhl_pair_threshold(
 
 
 def _wavevector(value: list[float]) -> Wavevector:
-    if not isinstance(value, list) or len(value) != 3 or not all(map(isfinite, value)):
+    if (
+        not isinstance(value, list) or len(value) != 3
+        or any(type(x) not in (int, float) or not isfinite(x) for x in value)
+    ):
         raise ValueError("Bloch sectors require finite Cartesian wavevectors")
     x, y, z = value
     return (float(x), float(y), float(z))
@@ -168,7 +180,11 @@ def _stability_sample(
     spectrum = record["analysis"]
     growth = spectrum["max_growth_per_s"]
     resolution = spectrum["growth_sign_resolution_per_s"]
-    if not all(map(isfinite, (omega, growth, resolution))) or omega <= 0 or resolution <= 0:
+    if (
+        any(isinstance(v, bool) or not isinstance(v, (int, float)) or not isfinite(v)
+            for v in (omega, growth, resolution))
+        or omega <= 0 or resolution <= 0
+    ):
         raise ValueError("invalid Floquet frequency, growth or sign resolution")
     exponent_growth = max(_exponent_real_parts(spectrum))
     if growth != exponent_growth:
@@ -209,6 +225,183 @@ def _stability_sample(
     )
 
 
+def _zero_rf(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) == 3
+        and all(type(x) in (float, int) and x == 0 for x in value)
+    )
+
+
+def _dc_selection(manifest: dict) -> set[int]:
+    """Recover the expected source indices without trusting the output row count."""
+    controls = manifest["parameters"]
+    if (
+        manifest["failure"] is not None
+        or manifest["resolved_backend"] != "fem"
+        or manifest["resolved_device"] != "cpu"
+        or manifest["resolved_precision"] != "double"
+        or controls["orbit_stage_id"] != manifest["source_orbit_stage_id"]
+        or controls.get("orbit_method", "hbm_s2") != "hbm_s2"
+        or not _zero_rf(manifest["source_rf_cos_a_per_m"])
+        or not _zero_rf(manifest["source_rf_sin_a_per_m"])
+    ):
+        raise ValueError("the 2C source must be a static, completed FEM CPU LLGS orbit")
+    auto = manifest["source_orbit_parameters"]["auto_oscillator"]
+    if not isinstance(auto, dict):
+        raise ValueError("missing 2C current controls")
+    second = auto.get("second_current_density_a_per_m2")
+    policy = auto.get("continuation")
+    branch = (
+        second,
+        auto.get("second_seed_angle_rad"),
+        auto.get("second_frequency_seed_rad_s"),
+        policy,
+    )
+    if all(value is None for value in branch):
+        count = 1
+    else:
+        first = auto["current_density_a_per_m2"]
+        if (
+            any(value is None for value in branch)
+            or not isinstance(policy, dict)
+            or type(second) not in (int, float)
+            or not isfinite(second)
+            or second == 0.0
+            or second == first
+            or (second > 0) != (first > 0)
+            or type(policy["max_steps"]) is not int
+            or not 1 <= policy["max_steps"] <= 10000
+        ):
+            raise ValueError("inconsistent signed current anchors or PALC length")
+        count = 2 + policy["max_steps"]
+    selector = controls["arc_step_selector"]
+    if selector == "all":
+        return set(range(count))
+    if selector == "last":
+        return {count - 1}
+    if (
+        not isinstance(selector, list)
+        or not selector
+        or any(type(i) is not int or not 0 <= i < count for i in selector)
+        or selector != sorted(set(selector))
+    ):
+        raise ValueError("invalid 2C source point selection")
+    return set(selector)
+
+
+def _dc_sample(
+    manifest: dict,
+    record: dict,
+    sample: FloquetStabilitySample,
+) -> FloquetStabilitySample:
+    """Resolve growth transverse to one isolated time-translation mode."""
+
+    def scalar(value: object) -> float:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not isfinite(value)
+        ):
+            raise ValueError("invalid scalar in the 2C orbit certificate")
+        return float(value)
+
+    params = manifest["source_orbit_parameters"]
+    controls = manifest["parameters"]
+    j0 = scalar(params["auto_oscillator"]["current_density_a_per_m2"])
+    current = scalar(record["source_current_density_a_per_m2"])
+    omega = sample.pump_angular_frequency_rad_s
+    if (
+        manifest["engine"] != "fem_cpu_llgs_fourier_hill"
+        or params["regime"] != "auto_oscillator"
+        or params["method"] != "hbm_s2"
+        or manifest["goldstone_policy"] != "autonomous_source_only"
+        or manifest["fixed_pump_phase_rad"] is not None
+        or record["fixed_pump_phase_rad"] is not None
+        or record["dc_torque_linearized"] is not True
+        or not _zero_rf(record["pump_rf_cos_a_per_m"])
+        or not _zero_rf(record["pump_rf_sin_a_per_m"])
+        or scalar(record["source_angular_frequency_rad_s"]) != omega
+        or j0 == 0.0
+        or current == 0.0
+        or (current > 0) != (j0 > 0)
+        or (sample.point_index == 0 and current != j0)
+        or (
+            sample.point_index == 1
+            and current != scalar(params["auto_oscillator"]["second_current_density_a_per_m2"])
+        )
+    ):
+        raise ValueError(
+            "2C stability requires the accepted signed current, exact period and zero RF"
+        )
+    result = record["analysis"]
+    residual = scalar(record["source_relative_llgs_residual"])
+    tolerance = scalar(params["llg_residual_rtol"])
+    if (
+        residual != scalar(record["source_relative_llg_residual"])
+        or not 0.0 < tolerance < 1.0
+        or not 0.0 <= residual <= tolerance
+        or not 0.0 <= scalar(result["orbit_relative_gilbert_residual"]) <= tolerance
+    ):
+        raise ValueError("the 2C orbit failed independent full LLGS certification")
+    goldstone = scalar(result["goldstone_multiplier_distance"])
+    phase_tol = scalar(controls["goldstone_multiplier_tol"])
+    exponents = result["exponents_per_s"]
+    multipliers = result["multipliers"]
+    if (
+        not 0.0 < phase_tol <= 1.0e-2
+        or not 0.0 <= goldstone <= phase_tol
+        or type(controls["num_exponents"]) is not int
+        or len(exponents) != controls["num_exponents"]
+        or not isinstance(multipliers, list)
+        or len(multipliers) != len(exponents)
+    ):
+        raise ValueError("missing or inconsistent 2C Goldstone and Floquet spectrum")
+    distances = []
+    for (real, imag), pair in zip(exponents, multipliers, strict=True):
+        if (
+            not -0.5 * omega <= imag < 0.5 * omega
+            or not isinstance(pair, list)
+            or len(pair) != 2
+        ):
+            raise ValueError("invalid principal 2C exponent or multiplier")
+        target = cmath.exp(complex(tau * real / omega, tau * imag / omega))
+        value = complex(*(scalar(x) for x in pair))
+        if not cmath.isfinite(target) or abs(value - target) > 128 * ulp(abs(target)):
+            raise ValueError("2C multipliers disagree with their exponents")
+        distances.append(abs(value - 1))
+    phases = [i for i, d in enumerate(distances) if d <= phase_tol]
+    resolution = sample.growth_sign_resolution_per_s
+    if phases:
+        if abs(min(distances) - goldstone) > 128 * ulp(1.0):
+            raise ValueError(
+                "2C phase certificate disagrees with the published multiplier"
+            )
+    elif sample.max_growth_per_s <= resolution + log1p(goldstone) * omega / tau:
+        raise ValueError("no neutral phase mode in the leading 2C spectrum")
+    # When a second multiplier coalesces with the phase mode, neither line
+    # can establish transverse decay. A separately resolved instability
+    # remains observable even when the phase is below the requested cutoff.
+    rates = [
+        real for (real, _), d in zip(exponents, distances, strict=True) if d > phase_tol
+    ]
+    transverse = max(rates, default=None)
+    if len(phases) > 1 and (transverse is None or transverse <= resolution):
+        transverse = None
+    sign = "near_neutral"
+    if transverse is not None:
+        if transverse > resolution:
+            sign = "positive"
+        elif transverse < -resolution and len(phases) == 1:
+            sign = "negative"
+    return replace(
+        sample,
+        current_density_a_per_m2=current,
+        transverse_growth_per_s=transverse,
+        transverse_exponent_sign=sign,
+    )
+
+
 def floquet_stability_crossings(
     artifact_folder: str | Path,
 ) -> tuple[FloquetStabilityCrossing, ...]:
@@ -217,20 +410,28 @@ def floquet_stability_crossings(
     Use the source point index to follow the branch through frequency folds.
     An unresolved sample can lie within a bracket. The reported intervals
     rely on the returned leading spectrum in each fixed signed Q sector.
+    For 2C, follow the signed current in continuation order. A unique
+    isolated neutral phase mode is excluded only for transverse growth.
+    The original maximum and leading sign are retained in each sample.
     """
     folder = Path(artifact_folder)
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     try:
         if (manifest["schema_version"], manifest["state"], manifest["spectra"]) != (
-            "fullmag.floquet_stability.v1", "completed", "spectra.jsonl"
+            "fullmag.floquet_stability.v1",
+            "completed",
+            "spectra.jsonl",
         ):
-            raise ValueError("expected a completed fullmag.floquet_stability.v1 artifact")
+            raise ValueError(
+                "expected a completed fullmag.floquet_stability.v1 artifact"
+            )
         stage_id = manifest["source_orbit_stage_id"]
         if not isinstance(stage_id, str) or not stage_id:
             raise ValueError("Floquet source orbit stage ID must be nonempty")
         source_orbit_kind = manifest["source_orbit_kind"]
         if source_orbit_kind not in {
             "conservative_nnm",
+            "auto_oscillator",
             "driven_frc",
             "periodic_driven_frc_2b",
             "tw_bloch_s2_conservative_nnm",
@@ -245,13 +446,23 @@ def floquet_stability_crossings(
             "goldstone_policy" in manifest
             and manifest["goldstone_policy"] != expected_goldstone_policy
         ):
-            raise ValueError("Floquet Goldstone policy disagrees with the source orbit kind")
+            raise ValueError(
+                "Floquet Goldstone policy disagrees with the source orbit kind"
+            )
         goldstone_allowed = source_orbit_kind in {
-            "conservative_nnm", "tw_bloch_s2_conservative_nnm"
+            "conservative_nnm",
+            "tw_bloch_s2_conservative_nnm",
+            "auto_oscillator",
         }
         digest = _digest(manifest["source_physics_sha256"])
         sectors = [_wavevector(q) for q in manifest["parameters"]["modulation_q_grid"]]
-        samples: dict[Wavevector, dict[int, FloquetStabilitySample]] = {q: {} for q in sectors}
+        dc = source_orbit_kind == "auto_oscillator"
+        if dc and sectors != [(0.0, 0.0, 0.0)]:
+            raise ValueError("autonomous 2C has only the finite Q=0 sector")
+        dc_indices = _dc_selection(manifest) if dc else None
+        samples: dict[Wavevector, dict[int, FloquetStabilitySample]] = {
+            q: {} for q in sectors
+        }
         if not sectors or len(samples) != len(sectors):
             raise ValueError("Floquet artifact must have distinct Bloch sectors")
         identities: dict[int, tuple[str, str, float]] = {}
@@ -259,23 +470,43 @@ def floquet_stability_crossings(
             for line in spectra:
                 record = json.loads(line)
                 q = _wavevector(record["modulation_q_rad_per_m"])
-                sample = _stability_sample(record, q, goldstone_allowed=goldstone_allowed)
+                sample = _stability_sample(
+                    record, q, goldstone_allowed=goldstone_allowed
+                )
+                if dc:
+                    sample = _dc_sample(manifest, record, sample)
+                elif record.get("dc_torque_linearized") is not None:
+                    raise ValueError("unexpected DC torque certificate for this source")
                 if q not in samples or sample.point_index in samples[q]:
-                    raise ValueError("unexpected or repeated point in the Floquet Bloch sectors")
+                    raise ValueError(
+                        "unexpected or repeated point in the Floquet Bloch sectors"
+                    )
                 identity = (
                     sample.point_certificate_sha256,
                     sample.phase_samples_sha256,
                     sample.pump_angular_frequency_rad_s,
                 )
                 if identities.setdefault(sample.point_index, identity) != identity:
-                    raise ValueError("Floquet sectors do not share the same source point")
+                    raise ValueError(
+                        "Floquet sectors do not share the same source point"
+                    )
                 topology = manifest.get("source_mesh_topology_fingerprint_v6")
-                if topology is not None and record.get("source_mesh_topology_fingerprint_v6") != topology:
+                if (
+                    topology is not None
+                    and record.get("source_mesh_topology_fingerprint_v6") != topology
+                ):
                     raise ValueError("Floquet spectrum has a different source mesh")
                 samples[q][sample.point_index] = sample
-        if not identities or any(entries.keys() != identities.keys() for entries in samples.values()):
+        if dc_indices is not None and identities.keys() != dc_indices:
+            raise ValueError("2C spectra do not cover the selected branch points")
+        if not identities or any(
+            entries.keys() != identities.keys() for entries in samples.values()
+        ):
             raise ValueError("Floquet artifact has incomplete Bloch sectors")
-        if type(manifest["sample_count"]) is not int or len(identities) * len(sectors) != manifest["sample_count"]:
+        if (
+            type(manifest["sample_count"]) is not int
+            or len(identities) * len(sectors) != manifest["sample_count"]
+        ):
             raise ValueError("Floquet artifact sample count does not match spectra")
     except (KeyError, TypeError, OverflowError) as error:
         raise ValueError("malformed Floquet stability artifact") from error
@@ -285,9 +516,11 @@ def floquet_stability_crossings(
         previous = None
         for index in sorted(entries):
             current = entries[index]
-            if current.leading_exponent_sign == "near_neutral":
+            if current.crossing_sign == "near_neutral":
                 continue
-            if previous is not None and current.leading_exponent_sign != previous.leading_exponent_sign:
-                crossings.append(FloquetStabilityCrossing(stage_id, digest, q, previous, current))
+            if previous is not None and current.crossing_sign != previous.crossing_sign:
+                crossings.append(
+                    FloquetStabilityCrossing(stage_id, digest, q, previous, current)
+                )
             previous = current
     return tuple(crossings)

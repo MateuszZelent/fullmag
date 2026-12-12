@@ -64,12 +64,14 @@ struct PhaseGrid {
 }
 
 #[derive(Deserialize)]
-struct FrcManifest {
+struct BranchManifest {
     schema_version: String,
     state: String,
     points: String,
     point_count: usize,
     provenance: Value,
+    #[serde(flatten)]
+    additional: serde_json::Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +89,7 @@ pub(super) struct StoredOrbitPoint {
     pub residual: f64,
     pub digest: String,
     phase_samples_sha256: Option<String>,
+    pub current_density_a_per_m2: Option<f64>,
     stage_dir: PathBuf,
     stage: StageManifest,
 }
@@ -100,7 +103,6 @@ pub(super) struct StoredOrbitSource {
     pub physics_digest: String,
     pub rf_cos: [f64; 3],
     pub rf_sin: [f64; 3],
-    pub driven: bool,
     pub points: Vec<StoredOrbitPoint>,
 }
 
@@ -167,27 +169,27 @@ fn require_point(omega: f64, residual: f64, tolerance: f64, index: u64) -> Resul
     }
 }
 
-fn hbm_regime_matches(driven: bool, regime: NonlinearOrbitRegimeIR) -> bool {
-    matches!(
-        (driven, regime),
-        (true, NonlinearOrbitRegimeIR::DrivenFrc)
-            | (false, NonlinearOrbitRegimeIR::ConservativeNnm)
-    )
+fn target_for(regime: NonlinearOrbitRegimeIR) -> (&'static str, AutosaveLayoutIR) {
+    match regime {
+        NonlinearOrbitRegimeIR::DrivenFrc => ("nonlinear_frc", AutosaveLayoutIR::Separate),
+        NonlinearOrbitRegimeIR::AutoOscillator => {
+            (crate::autonomous_orbit::TARGET, AutosaveLayoutIR::Separate)
+        }
+        NonlinearOrbitRegimeIR::ConservativeNnm => {
+            ("nonlinear_orbit", AutosaveLayoutIR::Continuous)
+        }
+    }
 }
 
 // Completion is committed in the artifact index, then in the individual
 // stage. Both must identify the same orbit before using a Floquet source.
 fn orbit_stages(
     source: &Path,
-    driven: bool,
+    regime: NonlinearOrbitRegimeIR,
     count: usize,
     phase_count: usize,
 ) -> Result<Vec<StageManifest>, RunError> {
-    let (target, layout) = if driven {
-        ("nonlinear_frc", AutosaveLayoutIR::Separate)
-    } else {
-        ("nonlinear_orbit", AutosaveLayoutIR::Continuous)
-    };
+    let (target, layout) = target_for(regime);
     let index: AutosaveArtifactManifest = read_json(
         &source.join(format!("{target}.autosave.json")),
         MAX_JSON_BYTES,
@@ -210,7 +212,7 @@ fn orbit_stages(
                 && m.field_quantities == ["m"]
                 && m.field_sample_count == phase_count as u64
                 && m.provenance.is_some()
-                && m.completion.is_none() == driven
+                && m.completion.is_none() == (layout == AutosaveLayoutIR::Separate)
         })
     {
         return Err(invalid(
@@ -227,7 +229,7 @@ fn check_single_orbit(
     residual: f64,
     tolerance: f64,
 ) -> Result<(), RunError> {
-    let rows = orbit_stages(source, false, 1, phases)?;
+    let rows = orbit_stages(source, NonlinearOrbitRegimeIR::ConservativeNnm, 1, phases)?;
     if stage != &rows[0]
         || !stage.completion.as_ref().is_some_and(|c| {
             c.status == "completed"
@@ -243,143 +245,224 @@ fn check_single_orbit(
     Ok(())
 }
 
+fn open_branch(
+    source_dir: &Path,
+    store: &Path,
+    selector: &FloquetArcStepSelectorIR,
+    regime: NonlinearOrbitRegimeIR,
+) -> Result<(OrbitProvenance, Vec<StoredOrbitPoint>), RunError> {
+    use crate::autonomous_orbit::{self, BranchStatistics, Record};
+    let dc = regime == NonlinearOrbitRegimeIR::AutoOscillator;
+    let (manifest, schema, minimum) = if dc {
+        (
+            autonomous_orbit::MANIFEST_FILE,
+            "fullmag.autonomous_orbit.v1",
+            1,
+        )
+    } else {
+        ("frc_manifest.json", "fullmag.driven_frc.v1", 2)
+    };
+    let branch: BranchManifest = read_json(&store.join(manifest), MAX_JSON_BYTES)?;
+    if branch.schema_version != schema
+        || branch.state != "completed"
+        || branch.points != crate::orbit_branch::INDEX_FILE
+        || !(minimum..=10002).contains(&branch.point_count)
+    {
+        return Err(invalid(
+            "the orbit branch lacks a complete accepted-point manifest",
+        ));
+    }
+    check_indices(selector, branch.point_count)?;
+    let source: OrbitProvenance =
+        serde_json::from_value(branch.provenance.clone()).map_err(invalid)?;
+    if source.parameters.regime != regime {
+        return Err(invalid("orbit branch uses the wrong physical regime"));
+    }
+    source
+        .parameters
+        .validate()
+        .map_err(|why| invalid(why.join("; ")))?;
+    if dc {
+        let auto = source
+            .parameters
+            .auto_oscillator
+            .as_deref()
+            .ok_or_else(|| invalid("2C current controls are missing"))?;
+        if branch.point_count as u64 != autonomous_orbit::expected_points(auto)
+            || branch.additional.get("reason") != Some(&Value::Null)
+            || branch.provenance["regime"] != "auto_oscillator"
+            || branch.provenance["phase_samples_digest"]
+                != "sha256_concatenated_phase_chunks_le_f64"
+        {
+            return Err(invalid(
+                "unexpected 2C branch length, state, or sample encoding",
+            ));
+        }
+    }
+    let stages = orbit_stages(
+        source_dir,
+        regime,
+        branch.point_count,
+        source.parameters.output_phase_count as usize,
+    )?;
+    let file = File::open(store.join(crate::orbit_branch::INDEX_FILE)).map_err(invalid)?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut points = Vec::new();
+    let mut statistics = BranchStatistics::default();
+    for stage in stages {
+        let index = stage.stage_index;
+        if stage.provenance.as_ref() != Some(&branch.provenance) {
+            return Err(invalid(
+                "orbit point provenance disagrees with the certified branch",
+            ));
+        }
+        line.clear();
+        reader
+            .by_ref()
+            .take(16385)
+            .read_until(b'\n', &mut line)
+            .map_err(invalid)?;
+        if line.len() > 16384 || !line.ends_with(b"\n") {
+            return Err(invalid("invalid or unsealed orbit point index row"));
+        }
+        let stage_dir = format!("stages/stage_{index:04}_orbit");
+        let expected_path = format!("{stage_dir}/fields/m");
+        let (omega, residual, pin, current) = if dc {
+            let row: Record = serde_json::from_slice(&line).map_err(invalid)?;
+            let p = row.certificate;
+            p.validate(&source.parameters, statistics.last())?;
+            if p.index != index
+                || row.field_array != expected_path
+                || row.frequency_hz != p.angular_frequency_rad_s / std::f64::consts::TAU
+                || row.period_s != std::f64::consts::TAU / p.angular_frequency_rad_s
+                || row.phase_samples_sha256.len() != 64
+                || !row
+                    .phase_samples_sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(invalid("the 2C index does not match the saved orbit point"));
+            }
+            statistics.record(p);
+            (
+                p.angular_frequency_rad_s,
+                p.relative_llgs_residual,
+                Some(row.phase_samples_sha256),
+                Some(p.current_density_a_per_m2),
+            )
+        } else {
+            let row: FrcRow = serde_json::from_slice(&line).map_err(invalid)?;
+            if row.index != index || row.field_array != expected_path {
+                return Err(invalid(
+                    "the FRC index does not match the saved orbit point",
+                ));
+            }
+            (
+                row.angular_frequency_rad_s,
+                row.relative_llg_residual,
+                row.phase_samples_sha256,
+                None,
+            )
+        };
+        require_point(omega, residual, source.parameters.llg_residual_rtol, index)?;
+        if selected(selector, branch.point_count, index) {
+            points.push(StoredOrbitPoint {
+                index,
+                omega,
+                residual,
+                digest: format!("{:x}", Sha256::digest(&line)),
+                phase_samples_sha256: pin,
+                current_density_a_per_m2: current,
+                stage_dir: store.join(stage_dir),
+                stage,
+            });
+        }
+    }
+    if !reader.fill_buf().map_err(invalid)?.is_empty() {
+        return Err(invalid("the orbit index contains unsealed points"));
+    }
+    if dc {
+        statistics.check_manifest(&Value::Object(branch.additional))?;
+    }
+    Ok((source, points))
+}
+
 impl StoredOrbitSource {
     pub fn open(
         source_dir: &Path,
         expected_stage_id: &str,
         selector: &FloquetArcStepSelectorIR,
     ) -> Result<Self, RunError> {
+        use fullmag_ir::NonlinearOrbitRegimeIR::{AutoOscillator, ConservativeNnm, DrivenFrc};
         let frc = source_dir.join("nonlinear_frc.zarr");
         let conservative = source_dir.join("nonlinear_orbit.zarr");
-        if source_dir.join("nonlinear_auto_oscillator.zarr").exists() {
-            return Err(invalid(
-                "current-driven LLGS requires a torque-aware variational field",
-            ));
-        }
-        let (store, provenance, driven, points) = match (frc.is_dir(), conservative.is_dir()) {
-            (true, false) => {
-                let branch: FrcManifest =
-                    read_json(&frc.join("frc_manifest.json"), MAX_JSON_BYTES)?;
-                if branch.schema_version != "fullmag.driven_frc.v1"
-                    || branch.state != "completed"
-                    || branch.points != "points.jsonl"
-                    || !(2..=10002).contains(&branch.point_count)
-                {
-                    return Err(invalid(
-                        "the FRC branch lacks a complete accepted-point manifest",
-                    ));
+        let auto = source_dir.join(format!("{}.zarr", crate::autonomous_orbit::TARGET));
+        let (store, provenance, regime, points) =
+            match (frc.exists(), conservative.exists(), auto.exists()) {
+                (true, false, false) | (false, false, true) => {
+                    let (store, regime) = if auto.exists() {
+                        (auto, AutoOscillator)
+                    } else {
+                        (frc, DrivenFrc)
+                    };
+                    let (provenance, points) = open_branch(source_dir, &store, selector, regime)?;
+                    (store, provenance, regime, points)
                 }
-                check_indices(selector, branch.point_count)?;
-                let branch_source: OrbitProvenance =
-                    serde_json::from_value(branch.provenance.clone()).map_err(invalid)?;
-                let stages = orbit_stages(
-                    source_dir,
-                    true,
-                    branch.point_count,
-                    branch_source.parameters.output_phase_count as usize,
-                )?;
-                let file = File::open(frc.join("points.jsonl")).map_err(invalid)?;
-                let mut reader = BufReader::new(file);
-                let mut points = Vec::new();
-                let mut line = Vec::new();
-                for stage in stages {
-                    let index = stage.stage_index;
-                    if stage.provenance.as_ref() != Some(&branch.provenance) {
+                (false, true, false) => {
+                    check_indices(selector, 1)?;
+                    let stage_dir = conservative.join("stages/stage_0000_orbit");
+                    let manifest_bytes =
+                        read_bytes(&stage_dir.join("manifest.json"), MAX_JSON_BYTES)?;
+                    let manifest: StageManifest =
+                        serde_json::from_slice(&manifest_bytes).map_err(invalid)?;
+                    let provenance: OrbitProvenance = serde_json::from_value(
+                        manifest
+                            .provenance
+                            .clone()
+                            .ok_or_else(|| invalid("missing conservative orbit provenance"))?,
+                    )
+                    .map_err(invalid)?;
+                    if provenance.method != "hbm_s2" {
                         return Err(invalid(
-                            "FRC point provenance disagrees with the certified branch",
+                            "TW-Bloch sidebands require the waveguide variational field provider",
                         ));
                     }
-                    line.clear();
-                    reader
-                        .by_ref()
-                        .take(16385)
-                        .read_until(b'\n', &mut line)
-                        .map_err(invalid)?;
-                    if line.len() > 16384 || !line.ends_with(b"\n") {
-                        return Err(invalid("invalid or unsealed FRC point index row"));
-                    }
-                    let row: FrcRow = serde_json::from_slice(&line).map_err(invalid)?;
-                    let stage_dir = format!("stages/stage_{index:04}_orbit");
-                    if row.index != index || row.field_array != format!("{stage_dir}/fields/m") {
-                        return Err(invalid(
-                            "the FRC index does not match the saved orbit point",
-                        ));
-                    }
-                    require_point(
-                        row.angular_frequency_rad_s,
-                        row.relative_llg_residual,
-                        branch_source.parameters.llg_residual_rtol,
-                        index,
+                    let omega = provenance.angular_frequency_rad_s.unwrap_or_default();
+                    let residual = provenance.relative_llg_residual.unwrap_or(f64::INFINITY);
+                    require_point(omega, residual, provenance.parameters.llg_residual_rtol, 0)?;
+                    check_single_orbit(
+                        source_dir,
+                        &manifest,
+                        provenance.output_phase_count.unwrap_or_default(),
+                        residual,
+                        provenance.parameters.llg_residual_rtol,
                     )?;
-                    if selected(selector, branch.point_count, index) {
-                        points.push(StoredOrbitPoint {
-                            index,
-                            omega: row.angular_frequency_rad_s,
-                            residual: row.relative_llg_residual,
-                            digest: format!("{:x}", Sha256::digest(&line)),
-                            phase_samples_sha256: row.phase_samples_sha256,
-                            stage_dir: frc.join(stage_dir),
-                            stage,
-                        });
-                    }
+                    let points = vec![StoredOrbitPoint {
+                        index: 0,
+                        omega,
+                        residual,
+                        digest: format!("{:x}", Sha256::digest(manifest_bytes)),
+                        current_density_a_per_m2: None,
+                        phase_samples_sha256: None,
+                        stage_dir,
+                        stage: manifest,
+                    }];
+                    (conservative, provenance, ConservativeNnm, points)
                 }
-                if !reader.fill_buf().map_err(invalid)?.is_empty() {
-                    return Err(invalid("the FRC index contains unsealed points"));
-                }
-                (frc, branch_source, true, points)
-            }
-            (false, true) => {
-                check_indices(selector, 1)?;
-                let stage_dir = conservative.join("stages/stage_0000_orbit");
-                let manifest_bytes = read_bytes(&stage_dir.join("manifest.json"), MAX_JSON_BYTES)?;
-                let manifest: StageManifest =
-                    serde_json::from_slice(&manifest_bytes).map_err(invalid)?;
-                let provenance: OrbitProvenance = serde_json::from_value(
-                    manifest
-                        .provenance
-                        .clone()
-                        .ok_or_else(|| invalid("missing conservative orbit provenance"))?,
-                )
-                .map_err(invalid)?;
-                if provenance.method != "hbm_s2" {
+                _ => {
                     return Err(invalid(
-                        "TW-Bloch sidebands require the waveguide variational field provider",
-                    ));
+                        "expected exactly one nonlinear orbit store in the source stage",
+                    ))
                 }
-                let omega = provenance.angular_frequency_rad_s.unwrap_or_default();
-                let residual = provenance.relative_llg_residual.unwrap_or(f64::INFINITY);
-                require_point(omega, residual, provenance.parameters.llg_residual_rtol, 0)?;
-                check_single_orbit(
-                    source_dir,
-                    &manifest,
-                    provenance.output_phase_count.unwrap_or_default(),
-                    residual,
-                    provenance.parameters.llg_residual_rtol,
-                )?;
-                let points = vec![StoredOrbitPoint {
-                    index: 0,
-                    omega,
-                    residual,
-                    digest: format!("{:x}", Sha256::digest(manifest_bytes)),
-                    phase_samples_sha256: None,
-                    stage_dir,
-                    stage: manifest,
-                }];
-                (conservative, provenance, false, points)
-            }
-            _ => {
-                return Err(invalid(
-                    "expected exactly one nonlinear orbit store in the source stage",
-                ))
-            }
-        };
+            };
 
         if provenance.schema_version != "fullmag.nonlinear_spin_wave_orbit.v1"
             || provenance.active_stage_id != expected_stage_id
             || provenance.method != "hbm_s2"
             || provenance.resolved_plan_descriptor != PLAN_NAME
             || provenance.parameters.method != NonlinearOrbitMethodIR::HbmS2
-            || !hbm_regime_matches(driven, provenance.parameters.regime)
+            || regime != provenance.parameters.regime
         {
             return Err(invalid(
                 "orbit identity, method or regime disagrees with the source stage",
@@ -394,7 +477,8 @@ impl StoredOrbitSource {
         let plan_bytes = read_bytes(&store.join(PLAN_NAME), MAX_JSON_BYTES)?;
         let plan_json: Value = serde_json::from_slice(&plan_bytes).map_err(invalid)?;
         let plan_hash = fullmag_ir::canonical_ir_json_sha256(&plan_json).map_err(invalid)?;
-        let (phase_count, physics_hash) = if driven {
+        let mut fem: FemPlanIR = serde_json::from_value(plan_json).map_err(invalid)?;
+        let (phase_count, physics_hash) = if regime == DrivenFrc {
             let raw_hash = format!("{:x}", Sha256::digest(&plan_bytes));
             if provenance.resolved_plan_sha256.as_deref() != Some(raw_hash.as_str())
                 || raw_hash != plan_hash
@@ -425,7 +509,35 @@ impl StoredOrbitSource {
                     "autonomous orbit unexpectedly carries laboratory RF",
                 ));
             }
-            (provenance.output_phase_count.unwrap_or_default(), plan_hash)
+            if regime == AutoOscillator {
+                let raw_hash = format!("{:x}", Sha256::digest(&plan_bytes));
+                let grid = provenance
+                    .orbital_phase_rad
+                    .ok_or_else(|| invalid("missing 2C phase grid"))?;
+                if !is_uniform_phase_grid(&grid)
+                    || provenance.resolved_plan_sha256.as_deref() != Some(raw_hash.as_str())
+                    || raw_hash != plan_hash
+                    || fem.use_consistent_mass != Some(false)
+                    || !fem.mesh.periodic_boundary_pairs.is_empty()
+                    || !fem.mesh.periodic_node_pairs.is_empty()
+                {
+                    return Err(invalid(
+                        "the 2C plan, finite FEM domain, or phase grid disagrees with the source",
+                    ));
+                }
+                let auto = provenance
+                    .parameters
+                    .auto_oscillator
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing signed current"))?;
+                let physics = crate::autonomous_orbit::normalized_physics_sha256(
+                    &mut fem,
+                    auto.current_density_a_per_m2,
+                )?;
+                (grid.count, format!("{physics:x}"))
+            } else {
+                (provenance.output_phase_count.unwrap_or_default(), plan_hash)
+            }
         };
         if physics_hash != provenance.resolved_physics_sha256
             || phase_count != provenance.parameters.output_phase_count as usize
@@ -435,7 +547,6 @@ impl StoredOrbitSource {
                 "resolved physics digest or phase sample count disagrees with the orbit",
             ));
         }
-        let fem: FemPlanIR = serde_json::from_value(plan_json).map_err(invalid)?;
         if fem.time_stage.study_kind != fullmag_ir::StudyKindIR::NonlinearDispersion
             || fem.time_stage.active_stage_id.as_deref() != Some(expected_stage_id)
             || fem.mesh.nodes.len() != provenance.node_count
@@ -458,7 +569,6 @@ impl StoredOrbitSource {
             physics_digest: physics_hash,
             rf_cos,
             rf_sin,
-            driven,
             points,
         })
     }
@@ -627,6 +737,7 @@ impl StoredWaveguideOrbitSource {
             omega: provenance.angular_frequency_rad_s,
             residual: provenance.relative_llg_residual,
             digest: format!("{:x}", Sha256::digest(manifest_bytes)),
+            current_density_a_per_m2: None,
             phase_samples_sha256: None,
             stage_dir,
             stage: manifest,
@@ -867,6 +978,7 @@ mod tests {
             omega: 1.,
             residual: 0.,
             digest: String::new(),
+            current_density_a_per_m2: None,
             phase_samples_sha256: Some(pin),
             stage: super::read_json(&stage_dir.join("manifest.json"), super::MAX_JSON_BYTES)
                 .unwrap(),
@@ -885,10 +997,15 @@ mod tests {
     #[test]
     fn hbm_selection_never_classifies_an_auto_oscillator_as_a_conservative_orbit() {
         use fullmag_ir::NonlinearOrbitRegimeIR::*;
-        for driven in [false, true] {
-            assert!(!super::hbm_regime_matches(driven, AutoOscillator));
-            assert_eq!(super::hbm_regime_matches(driven, DrivenFrc), driven);
-            assert_eq!(super::hbm_regime_matches(driven, ConservativeNnm), !driven);
-        }
+        assert_eq!(
+            super::target_for(AutoOscillator).0,
+            "nonlinear_auto_oscillator"
+        );
+        assert_eq!(super::target_for(DrivenFrc).0, "nonlinear_frc");
+        assert_eq!(super::target_for(ConservativeNnm).0, "nonlinear_orbit");
+        assert_ne!(
+            super::target_for(AutoOscillator).1,
+            super::target_for(ConservativeNnm).1
+        );
     }
 }
