@@ -1,8 +1,9 @@
 """Check signed-Q symmetries and an independent demag reference for the 2B example.
 
 Usage: pass the Floquet artifact directory and the source stage directory that
-contains ``nonlinear_frc.zarr``. The latter pins the fixture to its saved plan,
-accepted source point, and complete orbital phase samples.
+contains ``nonlinear_frc.zarr``. Set ``--recompute`` to independently assemble
+P1 exchange and P2 Poisson, solve the driven orbit, and propagate all tangent
+columns. Set OPENBLAS_NUM_THREADS=1 for the small dense linear systems.
 """
 
 from __future__ import annotations
@@ -15,6 +16,11 @@ from pathlib import Path
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
+
+if __package__:
+    from ._fem_spectral_certificates import check_hill_certificates
+else:
+    from _fem_spectral_certificates import check_hill_certificates
 
 CELL_LENGTH_M = 40.0e-9
 MAGNETIC_WIDTH_M = 8.0e-9
@@ -45,6 +51,38 @@ REFERENCE_SPECTRAL_RADIUS = {
 }
 REFERENCE_RADIUS_ABS_TOL = 5.0e-4
 
+# Leading six multipliers from independent P1/P2 assembly and direct
+# integration of the tangent equation for one 13.9 GHz drive period.
+# Conjugate sectors are unordered, including the nearly degenerate pairs.
+REFERENCE_MULTIPLIERS = {
+    0.0: [
+        [-0.8338942904374465, 0.3820446323223835],
+        [-0.8338942904374465, -0.3820446323223835],
+        [0.4751307375556746, -0.4066434544852253],
+        [0.4751307375556746, 0.4066434544852253],
+        [0.4570723689612931, -0.4259104007746565],
+        [0.4570723689612931, 0.4259104007746565],
+    ],
+    1.0e2: [
+        [-0.8338942907348310, -0.3820446317124686],
+        [-0.8338942901345681, 0.3820446329435692],
+        [0.4751310475977809, 0.4066431095386159],
+        [0.4751304344208117, -0.4066437917415228],
+        [0.4570726864816484, -0.4259100761932351],
+        [0.4570720442178580, 0.4259107327441241],
+    ],
+    QX_RAD_PER_M: [
+        [-0.08221382591299996, -0.8908536824251403],
+        [-0.08183191668402046, 0.8908796673815129],
+        [0.7111863630683533, 0.1859000517513904],
+        [0.7110325959972823, -0.1864334365964863],
+        [-0.07680437269874003, -0.5193243331683314],
+        [-0.07772478716150573, 0.5191645622309389],
+    ],
+}
+REFERENCE_MULTIPLIERS[-QX_RAD_PER_M] = [[x, -y] for x, y in REFERENCE_MULTIPLIERS[QX_RAD_PER_M]]
+REFERENCE_MULTIPLIER_ABS_TOL = 1.0e-6
+
 
 def _multiset_error(left: list[list[float]], right: list[list[float]]) -> float:
     x = np.asarray(left, dtype=float)
@@ -74,11 +112,64 @@ def _require_vector_close(actual: object, expected: list[float], *, label: str, 
         raise ValueError(f"{label} does not match the independent reference configuration")
 
 
-def _assert_source_plan(plan: dict) -> int:
+def _periodic_faces(pairs: object, translation_key: str) -> set[tuple[int, int]]:
+    """One geometric translation covers two physical patches, magnet and air."""
+    if not isinstance(pairs, list) or len(pairs) != 2:
+        raise ValueError("the period needs both magnetic and air boundary pairs")
+    markers: set[int] = set()
+    result = set()
+    for pair in pairs:
+        if not isinstance(pair, dict) or pair.get("pair_id") != "x_faces" or pair.get("axis_hint") != "x":
+            raise ValueError("expected the x_faces period along the x axis")
+        _require_vector_close(
+            pair.get(translation_key), [CELL_LENGTH_M, 0.0, 0.0], label="period translation"
+        )
+        a, b = pair.get("marker_a"), pair.get("marker_b")
+        if type(a) is not int or type(b) is not int or a == b or a in markers or b in markers:
+            raise ValueError("period markers must name four distinct boundary patches")
+        markers.update((a, b))
+        result.add((a, b))
+    return result
+
+
+def _check_periodic_facets(mesh: dict, nodes: np.ndarray, magnetic: np.ndarray) -> None:
+    pairs = _periodic_faces(mesh.get("periodic_boundary_pairs"), "translation")
+    facets = mesh.get("facets")
+    indices = np.asarray(facets.get("nodes", []) if isinstance(facets, dict) else [])
+    markers = np.asarray(mesh.get("boundary_markers", []))
+    if (
+        markers.ndim != 1
+        or markers.dtype.kind not in "iu"
+        or indices.dtype.kind not in "iu"
+        or indices.shape != (3 * len(markers),)
+        or np.any(indices < 0)
+        or np.any(indices >= len(nodes))
+    ):
+        raise ValueError("source plan has invalid periodic surface connectivity")
+    faces = indices.reshape(-1, 3)
+    kinds = set()
+    for a, b in pairs:
+        left, right = faces[markers == a], faces[markers == b]
+        if (
+            not len(left) or len(left) != len(right)
+            or np.any(abs(nodes[left, 0] + CELL_LENGTH_M / 2) > 1e-15)
+            or np.any(abs(nodes[right, 0] - CELL_LENGTH_M / 2) > 1e-15)
+        ):
+            raise ValueError("period markers do not identify opposite signed cell faces")
+        is_magnetic = np.all(magnetic[np.concatenate((left, right))], axis=1)
+        if not np.all(is_magnetic == is_magnetic[0]):
+            raise ValueError("a periodic boundary pair mixes magnetic and air facets")
+        kinds.add(bool(is_magnetic[0]))
+    if kinds != {True, False}:
+        raise ValueError("the periodic faces must cover magnet and air")
+
+
+def _assert_source_plan(plan: dict) -> np.ndarray:
     if (
         plan.get("fe_order") != 1
         or plan.get("enable_exchange") is not True
         or plan.get("enable_demag") is not True
+        or plan.get("demag_realization") != "poisson_dirichlet"
         or plan.get("precision") != "double"
     ):
         raise ValueError("source plan is not the reference P1 FP64 exchange/demag problem")
@@ -156,17 +247,15 @@ def _assert_source_plan(plan: dict) -> int:
     ):
         raise ValueError("source plan magnetic body geometry differs from the reference problem")
 
-    periodic = mesh.get("periodic_boundary_pairs")
-    pairs = [pair for pair in periodic or [] if isinstance(pair, dict) and pair.get("pair_id") == "x_faces"]
-    if len(pairs) != 1:
-        raise ValueError("source plan must have exactly the reference x_faces period pair")
-    _require_vector_close(
-        pairs[0].get("translation"), [CELL_LENGTH_M, 0.0, 0.0], label="source plan period pair"
-    )
-    return len(nodes)
+    magnetic = np.zeros(len(nodes), dtype=bool)
+    magnetic[sorted(magnetic_node_ids)] = True
+    _check_periodic_facets(mesh, nodes, magnetic)
+    return magnetic
 
 
-def _source_orbit_identity(source_stage: Path, manifest: dict, records: list[dict]) -> None:
+def _source_orbit_identity(
+    source_stage: Path, manifest: dict, records: list[dict]
+) -> tuple[dict, np.ndarray]:
     store = source_stage / "nonlinear_frc.zarr"
     frc_manifest = _read_json(store / "frc_manifest.json")
     if (
@@ -217,7 +306,8 @@ def _source_orbit_identity(source_stage: Path, manifest: dict, records: list[dic
     if hashlib.sha256(plan_bytes).hexdigest() != provenance.get("resolved_plan_sha256"):
         raise ValueError("source FRC plan does not match its saved SHA-256 pin")
     plan = json.loads(plan_bytes)
-    node_count = _assert_source_plan(plan)
+    magnetic = _assert_source_plan(plan)
+    node_count = len(magnetic)
     if node_count != provenance.get("node_count"):
         raise ValueError("source plan node count differs from FRC provenance")
     if provenance.get("resolved_physics_sha256") != manifest.get("source_physics_sha256"):
@@ -230,13 +320,10 @@ def _source_orbit_identity(source_stage: Path, manifest: dict, records: list[dic
     parameters = manifest.get("parameters")
     if not isinstance(parameters, dict) or parameters.get("arc_step_selector") != [0]:
         raise ValueError("Floquet stage must select accepted FRC point zero for the reference pump")
-    periodic_pairs = manifest.get("periodic_pairs")
-    if not isinstance(periodic_pairs, list) or len(periodic_pairs) != 1:
-        raise ValueError("Floquet manifest must preserve the reference period pair")
-    pair = periodic_pairs[0]
-    if not isinstance(pair, dict) or pair.get("pair_id") != "x_faces":
-        raise ValueError("Floquet manifest has the wrong period pair")
-    _require_vector_close(pair.get("translation_m"), [CELL_LENGTH_M, 0.0, 0.0], label="Floquet period pair")
+    if _periodic_faces(manifest.get("periodic_pairs"), "translation_m") != _periodic_faces(
+        plan["mesh"]["periodic_boundary_pairs"], "translation"
+    ):
+        raise ValueError("Floquet period markers differ from the magnetic and air boundary pairs")
 
     points_path = store / "points.jsonl"
     point_lines = points_path.read_bytes().splitlines(keepends=True)
@@ -253,6 +340,8 @@ def _source_orbit_identity(source_stage: Path, manifest: dict, records: list[dic
     if not math.isclose(omega, math.tau * PUMP_FREQUENCY_HZ, rel_tol=1e-12, abs_tol=0.0):
         raise ValueError("source FRC point zero is not at exactly the 13.9 GHz reference pump")
 
+    if not 0.0 <= float(point.get("relative_llg_residual", math.nan)) <= 1.0e-8:
+        raise ValueError("the source LLG residual is missing or out of tolerance")
     array_dir = store / expected_field_array
     array_meta = _read_json(array_dir / ".zarray")
     width = 3 * node_count
@@ -267,10 +356,19 @@ def _source_orbit_identity(source_stage: Path, manifest: dict, records: list[dic
     ):
         raise ValueError("source FRC phase samples do not use the reference array layout")
     phase_digest = hashlib.sha256()
+    stored = np.empty((32, node_count, 3))
     for phase in range(32):
         chunk = (array_dir / f"{phase}.0").read_bytes()
         if len(chunk) != width * 8:
             raise ValueError(f"source FRC phase sample {phase} has the wrong byte length")
+        spins = np.frombuffer(chunk, dtype="<f8").reshape(-1, 3)
+        if (
+            not np.isfinite(spins).all()
+            or np.any(spins[~magnetic] != 0.0)
+            or np.max(np.abs(np.sum(spins[magnetic] ** 2, axis=1) - 1.0)) > 2.0e-8
+        ):
+            raise ValueError(f"source FRC phase {phase} has invalid magnetization")
+        stored[phase] = spins
         phase_digest.update(chunk)
     expected_phase_digest = phase_digest.hexdigest()
 
@@ -285,6 +383,8 @@ def _source_orbit_identity(source_stage: Path, manifest: dict, records: list[dic
         ):
             raise ValueError("Floquet spectrum does not use the pinned FRC point zero and phase samples")
 
+    return plan["mesh"], stored
+
 
 def _spectral_radius(multipliers: list[list[float]]) -> float:
     values = np.asarray(multipliers, dtype=float)
@@ -293,7 +393,9 @@ def _spectral_radius(multipliers: list[list[float]]) -> float:
     return float(np.max(np.hypot(values[:, 0], values[:, 1])))
 
 
-def check_bloch_demag(artifact: Path, source_stage: Path) -> dict[str, float]:
+def check_bloch_demag(
+    artifact: Path, source_stage: Path, *, recompute: bool = False
+) -> dict[str, float]:
     manifest = _read_json(artifact / "manifest.json")
     if (
         manifest.get("schema_version"), manifest.get("state"), manifest.get("source_orbit_kind"),
@@ -314,7 +416,7 @@ def check_bloch_demag(artifact: Path, source_stage: Path) -> dict[str, float]:
     ]
     if len(records) != 4 or manifest.get("sample_count") != len(records):
         raise ValueError("expected exactly four certified signed-Q sectors")
-    _source_orbit_identity(source_stage, manifest, records)
+    mesh, samples = _source_orbit_identity(source_stage, manifest, records)
     topology = manifest.get("source_mesh_topology_fingerprint_v6")
     if not isinstance(topology, str) or not topology:
         raise ValueError("Floquet manifest is missing its source mesh topology pin")
@@ -338,12 +440,16 @@ def check_bloch_demag(artifact: Path, source_stage: Path) -> dict[str, float]:
         analysis = record.get("analysis")
         if not isinstance(analysis, dict):
             raise ValueError("Floquet record is missing its analysis")
-        if (
-            not 0.0 <= float(analysis.get("max_backward_error", math.nan)) <= 1e-8
-            or not 0.0 <= float(analysis.get("spectrum_refinement_relative_error", math.nan)) <= 1e-5
-            or analysis.get("goldstone_multiplier_distance") is not None
-        ):
-            raise ValueError("the driven Hill calculation is not certified")
+        try:
+            check_hill_certificates(
+                analysis, temporal_replicas=True, goldstone=False,
+                omega=record["pump_angular_frequency_rad_s"], num_exponents=6,
+                saved_phases=32, reduced_nodes=25,
+            )
+        except (AssertionError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"invalid Hill certificate at Q={q:g}: {exc}") from exc
+        if analysis["active_node_count"] != REFERENCE_MAGNETIC_NODE_COUNT or analysis["hill_harmonics"] != 3:
+            raise ValueError("the Hill truncation or active mesh differs from the reference problem")
         by_q[q] = analysis["multipliers"]
 
     if len(by_q) != len(REFERENCE_SPECTRAL_RADIUS) or any(
@@ -378,11 +484,25 @@ def check_bloch_demag(artifact: Path, source_stage: Path) -> dict[str, float]:
             f"absolute demag reference mismatch: max spectral-radius error={absolute_reference_error:.6e} "
             f"exceeds {REFERENCE_RADIUS_ABS_TOL:.1e}"
         )
-    return {
+    maximum_multiplier_error = max(
+        _multiset_error(by_q[q_by_expected[q]], expected)
+        for q, expected in REFERENCE_MULTIPLIERS.items()
+    )
+    if maximum_multiplier_error > REFERENCE_MULTIPLIER_ABS_TOL:
+        raise ValueError(f"independent monodromy mismatch: {maximum_multiplier_error:.6e}")
+    result = {
+        "maximum_multiplier_error": maximum_multiplier_error,
         "conjugacy_error": conjugacy_error,
         "gamma_limit_error": gamma_limit_error,
         "absolute_reference_error": absolute_reference_error,
     }
+    if recompute:
+        if __package__:
+            from ._fem_forced_2b_monodromy import recompute as integrate
+        else:
+            from _fem_forced_2b_monodromy import recompute as integrate
+        result.update(integrate(mesh, samples, by_q))
+    return result
 
 
 if __name__ == "__main__":
@@ -393,5 +513,7 @@ if __name__ == "__main__":
         type=Path,
         help="completed source stage containing nonlinear_frc.zarr and its pinned plan/orbit data",
     )
+    parser.add_argument("--recompute", action="store_true", help="solve LLG and integrate monodromy independently")
     args = parser.parse_args()
-    print(json.dumps(check_bloch_demag(args.artifact, args.source_stage), indent=2))
+    result = check_bloch_demag(args.artifact, args.source_stage, recompute=args.recompute)
+    print(json.dumps(result, indent=2, allow_nan=False))

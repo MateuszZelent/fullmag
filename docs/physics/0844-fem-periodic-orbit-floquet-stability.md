@@ -492,8 +492,11 @@ $40\times8\times8\,\mathrm{nm^3}$, halo $8\,\mathrm{nm}$,
 $h_{\max}=14\,\mathrm{nm}$, planem materiału i pola, obiema
 kwadraturami RF, certyfikatem punktu zero oraz wszystkimi zapisanymi
 próbkami fazowymi. Kontrakt siatki wymaga 66 węzłów, 220 tet4, 60
-magnetycznych tet4 i 30 magnetycznych węzłów; nie przypina hasha zależnego
-od wersji Gmsh.
+magnetycznych tet4 i 30 magnetycznych węzłów. Na obu końcach komórki
+są dwa rodzaje ścian, magnetyka i powietrza. Każdy ma osobną parę
+znaczników, a obie pary realizują tę samą translację o $+L$ wzdłuż osi
+$x$. Weryfikacja obejmuje położenia ścian, identyfikatory znaczników
+i ich zgodność w planie i manifeście Floqueta.
 
 | Sektor | Niezależny promień spektralny |
 | --- | ---: |
@@ -502,14 +505,29 @@ od wersji Gmsh.
 | $Q=+\pi/(2L)$ | 0,894639255042 |
 | $Q=-\pi/(2L)$ | 0,894639255042 |
 
-Checker wymaga błędu bezwzględnego nie większego niż $5\cdot10^{-4}$.
+Dla promieni spektralnych checker wymaga błędu bezwzględnego nie większego niż $5\cdot10^{-4}$.
 Jest to około $3\cdot10^9$ razy więcej niż zmierzona różnica
 monodromia–Hill $1{,}68\cdot10^{-13}$, a zarazem około 19 razy mniej
 niż zmiana promienia $0{,}009762$ przy skali operatora demagnetyzacji 2.
-Testy regresji odrzucają skale 0, -1 i 2 na tym samym skonfigurowanym
-modelu. Są to dowody numeryczne fixture i checkerów; natywny assembler
-C++ i uruchomienie pełnej nowej gałęzi PALC wymagają zarządzanej
-kwalifikacji **NOT VERIFIED**.
+Osobno wymagamy zgodności sześciu zespolonych mnożników w każdym
+sektorze z błędem bezwzględnym do $10^{-6}$. Dopasowanie jeden do jednego
+uwzględnia krotności. Testy obejmują zmianę argumentu bez zmiany modułu,
+powtórzenie pierwiastka, opuszczenie ściany powietrza, niespójny wzrost,
+błąd próbki orbity i skale 0, $-1$ oraz 2 operatora demagnetyzacji.
+
+Opcja `--recompute` w `check_fem_forced_2b_bloch_demag.py` odtwarza
+macierze P1 i P2 z zapisanej siatki, rozwiązuje pełne nieliniowe LLG
+metodą kolokacji kartezjańskiej i sprawdza zamknięcie orbity przez
+bezpośrednie całkowanie. Każda z 32 zapisanych faz musi odpowiadać
+tej orbicie z błędem składowych do $2\cdot10^{-8}$. Następnie dla
+każdego $Q$ metoda DOP853 propaguje 50 niezależnych perturbacji
+stycznych po całym okresie. Linearyzacja w tym kroku dotyczy
+perturbacji wokół znalezionej orbity. Wynik referencyjny jest niezależny
+od macierzy Hilla i od przyjętej w solverze bazy Fouriera.
+
+Natywny test C++ dla dwóch czworościanów przeszedł w zarządzanym
+środowisku MFEM/SLEPc. Pełny przebieg PALC z demagnetyzacją i czterema
+sektorami pozostaje do weryfikacji **NOT VERIFIED**.
 
 (limitations)=
 
@@ -556,7 +574,8 @@ FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A i 2B oraz wym
 | `packages/fullmag-py/tests/test_parametric_stability.py` | `test_forced_source_rejects_a_gamma_goldstone_certificate` | Odrzuca certyfikat Goldstone'a dla wymuszonej orbity przy Γ i sprawdza zgodność wzrostu z emitowanym widmem. |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `prepare_periodic_bloch_demag` | Redukuje źródło Poissona przez fazy węzłowe i certyfikuje odpowiedź dopełniacza. |
 | `examples/validation/fem_forced_2b_bloch_demag.py` | `study` | Ustawia początek PALC na 13,9 GHz i wybiera punkt zero do fixture Floqueta. |
-| `examples/validation/check_fem_forced_2b_bloch_demag.py` | `check_bloch_demag` | Sprawdza cztery sektory przeciwne, Γ, małe Q i absolutne promienie fixture powiązane z punktem zero źródła. |
+| `examples/validation/check_fem_forced_2b_bloch_demag.py` | `check_bloch_demag` | Porównuje 24 mnożniki w czterech sektorach i wiąże je z punktem zero źródła. |
+| `examples/validation/_fem_forced_2b_monodromy.py` | `recompute` | Wyznacza nieliniową orbitę z kolokacji kartezjańskiej i całkuje monodromię po jednym okresie pompy. |
 | `packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py` | `test_checker_rejects_the_three_audited_demag_operator_scale_mutations` | Odrzuca niezależnie obliczone mutacje skali operatora 0, -1 i 2 oraz weryfikuje częstość punktu źródłowego. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `larmor_phase_vector_requires_connection_subtraction` | Sprawdza transport wektora fazowego z poprawnym i odwróconym znakiem koneksji oraz mnożniki przy dwóch kątach. |
 | `backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp` | `void test_periodic_demag_weak_form` | Sprawdza przyrost pola P1 i P2 z dokładnych całek elementowych dla Γ, małego Q i obu znaków Q. |

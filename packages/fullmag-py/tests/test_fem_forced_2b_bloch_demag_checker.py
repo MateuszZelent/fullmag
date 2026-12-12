@@ -17,6 +17,7 @@ from examples.validation.check_fem_forced_2b_bloch_demag import (
     MAGNETIC_WIDTH_M,
     MS_A_PER_M,
     QX_RAD_PER_M,
+    REFERENCE_MULTIPLIERS,
     RF_COS_A_PER_M,
     RF_SIN_A_PER_M,
     check_bloch_demag,
@@ -71,6 +72,7 @@ def _write_fixture(
         "hmax": ELEMENT_SIZE_M,
         "precision": "double",
         "enable_exchange": True,
+        "demag_realization": "poisson_dirichlet",
         "enable_demag": True,
         "gyromagnetic_ratio": 2.211e5,
         "external_field": [0.0, 0.0, BIAS_B_T / (4.0e-7 * math.pi)],
@@ -84,8 +86,12 @@ def _write_fixture(
             "element_markers": [1] * 60 + [0] * 160,
             "cells": {"types": ["tet4"] * 220, "offsets": offsets, "nodes": connectivity},
             "periodic_boundary_pairs": [
-                {"pair_id": "x_faces", "translation": [CELL_LENGTH_M, 0.0, 0.0]}
+                {"pair_id": "x_faces", "axis_hint": "x", "marker_a": a, "marker_b": b,
+                 "translation": [CELL_LENGTH_M, 0.0, 0.0]}
+                for a, b in ((100, 101), (102, 103))
             ],
+            "facets": {"nodes": [0, 1, 2, 4, 5, 6, 30, 31, 32, 34, 35, 36]},
+            "boundary_markers": [100, 101, 102, 103],
         },
     }
     plan_bytes = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
@@ -147,7 +153,9 @@ def _write_fixture(
         "filters": None,
     }
     (source_field / ".zarray").write_text(json.dumps(array_meta), encoding="utf-8")
-    phase_sample = np.zeros(3 * len(nodes), dtype="<f8").tobytes()
+    state = np.zeros((len(nodes), 3), dtype="<f8")
+    state[:len(magnetic_nodes), 2] = 1.0
+    phase_sample = state.tobytes()
     for phase in range(32):
         (source_field / f"{phase}.0").write_bytes(phase_sample)
     phase_digest = hashlib.sha256(phase_sample * 32).hexdigest()
@@ -161,6 +169,10 @@ def _write_fixture(
     }
     records = []
     for q, radius in q_radius.items():
+        spectrum = np.asarray(REFERENCE_MULTIPLIERS[q], dtype=float)
+        spectrum *= radius / max(np.linalg.norm(spectrum, axis=1))
+        values = spectrum[:, 0] + 1j * spectrum[:, 1]
+        exponents = np.log(values) * 13.9e9
         records.append(
             {
                 "source_point_index": 0,
@@ -176,7 +188,20 @@ def _write_fixture(
                     "max_backward_error": 0.0,
                     "spectrum_refinement_relative_error": 0.0,
                     "goldstone_multiplier_distance": None,
-                    "multipliers": [[radius, 0.0], [0.8 * radius, 0.0]],
+                    "multipliers": spectrum.tolist(),
+                    "exponents_per_s": [[z.real, z.imag] for z in exponents],
+                    "max_growth_per_s": float(max(exponents.real)),
+                    "growth_sign_resolution_per_s": math.tau * 13.9e9 * 1.0e-8,
+                    "leading_exponent_sign": "negative",
+                    "orbit_relative_gilbert_residual": 0.0,
+                    "maximum_outer_harmonic_fraction": 0.0,
+                    "replica_shift_relative_error": 0.0,
+                    "hill_harmonics": 3,
+                    "refinement_hill_harmonics": 4,
+                    "active_node_count": 30,
+                    "operator_phase_count": 33,
+                    "complex_matrix_dimension": 450,
+                    "field_evaluations": 3333,
                 },
             }
         )
@@ -197,7 +222,9 @@ def _write_fixture(
         "source_rf_sin_a_per_m": RF_SIN_A_PER_M,
         "parameters": {"arc_step_selector": [0]},
         "periodic_pairs": [
-            {"pair_id": "x_faces", "translation_m": [CELL_LENGTH_M, 0.0, 0.0]}
+            {"pair_id": "x_faces", "axis_hint": "x", "marker_a": a, "marker_b": b,
+             "translation_m": [CELL_LENGTH_M, 0.0, 0.0]}
+            for a, b in ((102, 103), (100, 101))
         ],
     }
     (artifact / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -214,6 +241,7 @@ def test_checker_accepts_the_bound_independent_spectral_radius_reference(tmp_pat
 
     assert result["absolute_reference_error"] == pytest.approx(0.0, abs=1e-12)
     assert result["conjugacy_error"] == 0.0
+    assert result["maximum_multiplier_error"] < 1e-12
     assert result["gamma_limit_error"] < 5e-5
 
 
@@ -249,3 +277,83 @@ def test_checker_rejects_a_source_point_off_the_exact_reference_frequency(tmp_pa
 
     with pytest.raises(ValueError, match="point zero is not at exactly the 13.9 GHz"):
         check_bloch_demag(artifact, source_stage)
+
+
+@pytest.mark.parametrize("fault", ["wrong_phase", "duplicate", "missing", "growth", "goldstone"])
+def test_checker_rejects_symmetric_faults_that_preserve_the_spectral_radius(tmp_path, fault):
+    artifact, source = _write_fixture(tmp_path)
+    path = artifact / "spectra.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        q = row["modulation_q_rad_per_m"][0]
+        if abs(q) < 1e6:
+            continue
+        a = row["analysis"]
+        if fault == "growth":
+            a["max_growth_per_s"] *= -1
+        elif fault == "goldstone":
+            a["goldstone_multiplier_distance"] = 0.0
+        elif fault == "wrong_phase":
+            # Keep +/- Q conjugate and alter only a subdominant phase.
+            z = complex(*a["multipliers"][4]) * np.exp(0.02j * np.sign(q))
+            mu = np.log(z) * 13.9e9
+            a["multipliers"][4] = [z.real, z.imag]
+            a["exponents_per_s"][4] = [mu.real, mu.imag]
+        elif fault == "duplicate":
+            for key in ("multipliers", "exponents_per_s"):
+                a[key][4] = a[key][5]
+        else:
+            for key in ("multipliers", "exponents_per_s"):
+                a[key].pop()
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    match = "monodromy" if fault in ("duplicate", "wrong_phase") else "Hill"
+    with pytest.raises(ValueError, match=match):
+        check_bloch_demag(artifact, source)
+
+
+def test_checker_allows_permutation_of_whole_exponent_multiplier_pairs(tmp_path):
+    artifact, source = _write_fixture(tmp_path)
+    path = artifact / "spectra.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for key in ("multipliers", "exponents_per_s"):
+        rows[-1]["analysis"][key].reverse()
+    path.write_text("".join(json.dumps(row) + "\n" for row in reversed(rows)))
+    assert check_bloch_demag(artifact, source)["maximum_multiplier_error"] < 1e-12
+
+
+@pytest.mark.parametrize("node,value", [(1, 0.0), (3, float("nan")), (55, 1.0)])
+def test_checker_rejects_nonphysical_samples_even_with_recomputed_hash(tmp_path, node, value):
+    artifact, source = _write_fixture(tmp_path)
+    field = source / "nonlinear_frc.zarr/stages/stage_0000_orbit/fields/m"
+    m = np.fromfile(field / "7.0", dtype="<f8").reshape(-1, 3)
+    m[node, 2] = value
+    m.tofile(field / "7.0")
+    digest = hashlib.sha256(b"".join((field / f"{i}.0").read_bytes() for i in range(32))).hexdigest()
+    path = artifact / "spectra.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        row["source_phase_samples_sha256"] = digest
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="magnetization"):
+        check_bloch_demag(artifact, source)
+
+
+@pytest.mark.parametrize("fault", ["missing_air", "repeated", "swapped", "wrong_sign", "foreign_marker"])
+def test_checker_binds_both_periodic_boundary_pairs_to_one_signed_period(tmp_path, fault):
+    artifact, source = _write_fixture(tmp_path)
+    path = artifact / "manifest.json"
+    manifest = json.loads(path.read_text())
+    pairs = manifest["periodic_pairs"]
+    if fault == "missing_air":
+        pairs.pop(0)
+    elif fault == "repeated":
+        pairs[0] = pairs[1]
+    elif fault == "swapped":
+        pairs[0]["marker_b"], pairs[1]["marker_b"] = pairs[1]["marker_b"], pairs[0]["marker_b"]
+    elif fault == "wrong_sign":
+        pairs[0]["translation_m"][0] *= -1
+    else:
+        pairs[0]["marker_b"] = 240
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="period"):
+        check_bloch_demag(artifact, source)

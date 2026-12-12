@@ -841,7 +841,13 @@
       "id": "periodic-bloch-demag-checker",
       "path": "examples/validation/check_fem_forced_2b_bloch_demag.py",
       "symbol": "check_bloch_demag",
-      "responsibility": "Porównuje mnożniki w sektorach signed Q i granicę Gamma."
+      "responsibility": "Porównuje 24 mnożniki w czterech sektorach i wiąże je z punktem zero źródła."
+    },
+    {
+      "id": "periodic-bloch-independent-monodromy",
+      "path": "examples/validation/_fem_forced_2b_monodromy.py",
+      "symbol": "recompute",
+      "responsibility": "Wyznacza nieliniową orbitę z kolokacji kartezjańskiej i całkuje monodromię po jednym okresie pompy."
     },
     {
       "id": "lighthill-rate",
