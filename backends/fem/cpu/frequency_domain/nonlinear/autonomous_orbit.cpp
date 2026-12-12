@@ -501,6 +501,7 @@ struct AutonomousWorkspace {
     std::vector<double> finite_difference_state;
     std::vector<double> finite_difference_plus;
     std::vector<double> finite_difference_minus;
+    std::vector<double> phase_local_positive;
 
     AutonomousWorkspace(
         const AutonomousOrbitProblem &input,
@@ -650,6 +651,9 @@ struct AutonomousWorkspace {
         finite_difference_state.assign(state_count, 0.0);
         finite_difference_plus.assign(state_count, 0.0);
         finite_difference_minus.assign(state_count, 0.0);
+        if (input.field_and_torque_are_phase_local && state_count <= kDenseJacobianMaxUnknowns) {
+            phase_local_positive.resize(projected_samples.size());
+        }
         initial_coefficients_storage = std::move(seed_coefficients);
     }
 
@@ -839,6 +843,43 @@ struct AutonomousWorkspace {
             return false;
         }
         return true;
+    }
+
+    // In a phase-local field and torque, perturbing the constant coefficient
+    // of one chart coordinate probes its response at every sample. Reuse
+    // that derivative for every Fourier column of the same coordinate.
+    // The frequency-scaled time derivative, gauge and PALC row are analytic.
+    void phase_local_column(
+        std::size_t component, std::size_t mode, double inverse_delta) noexcept
+    {
+        const auto width = 2u * problem.spin_count;
+        const auto column = mode * width + component;
+        auto *out = finite_difference_plus.data();
+        std::fill_n(out, coefficient_count, 0.0);
+        const double ratio = finite_difference_state[coefficient_count];
+        const double mean = 1.0 / static_cast<double>(problem.phase_samples);
+        for (std::size_t p = 0u; p < problem.phase_samples; ++p) {
+            const auto offset = p * mode_count;
+            const double trial = basis[offset + mode] * inverse_delta;
+            const double velocity = ratio * basis_derivative[offset + mode];
+            for (std::size_t test = 0u; test < mode_count; ++test) {
+                const double factor = mean * basis[offset + test];
+                auto *row = out + width * test;
+                for (std::size_t k = 0u; k < width; ++k) {
+                    const auto i = p * width + k;
+                    row[k] += factor * trial *
+                        (phase_local_positive[i] - projected_samples[i]);
+                }
+                row[component] += factor * velocity;
+            }
+        }
+        const double weight = normalized_weights[component / 2u];
+        out[coefficient_count] =
+            weight * phase_tangent_coefficients[column] / phase_reference_norm;
+        if (palc != nullptr) {
+            out[coefficient_count + 1u] = weight * palc->tangent[column] /
+                (static_cast<double>(mode_count) * palc->step);
+        }
     }
 
     double phase_condition(const double *coefficients) const noexcept
@@ -1304,6 +1345,10 @@ PetscErrorCode snes_central_jacobian_callback(
 
     const double epsilon_step = std::cbrt(std::numeric_limits<double>::epsilon());
     for (std::size_t column = 0u; column < w.state_count; ++column) {
+        const bool local = w.problem.field_and_torque_are_phase_local &&
+            column < w.coefficient_count;
+        const auto width = 2u * w.problem.spin_count;
+        if (local && column >= width) continue;
         const double base = w.finite_difference_state[column];
         double step = epsilon_step * std::max(1.0, std::abs(base));
         bool formed = false;
@@ -1316,6 +1361,10 @@ PetscErrorCode snes_central_jacobian_callback(
                 return PETSC_ERR_ARG_WRONGSTATE;
             }
             if (!plus_ok) w.failure = EvaluationFailure::none;
+            if (local && plus_ok) {
+                std::copy(w.projected_samples.begin(), w.projected_samples.end(),
+                          w.phase_local_positive.begin());
+            }
 
             w.finite_difference_state[column] = base - step;
             const bool minus_ok = safe_evaluate(
@@ -1340,19 +1389,24 @@ PetscErrorCode snes_central_jacobian_callback(
                 "cannot form a central Jacobian column inside the autonomous Lambert chart");
             return PETSC_ERR_ARG_WRONGSTATE;
         }
-        for (std::size_t row = 0u; row < w.state_count; ++row) {
-            const double value = (w.finite_difference_plus[row] -
-                                  w.finite_difference_minus[row]) / (2.0 * step);
-            if (!std::isfinite(value)) {
-                w.failure = EvaluationFailure::nonfinite;
-                write_message(w.failure_message.data(), w.failure_message.size(),
-                    "autonomous dense finite-difference Jacobian is non-finite");
-                return PETSC_ERR_ARG_WRONGSTATE;
+        const auto modes = local ? w.mode_count : 1u;
+        for (std::size_t mode = 0u; mode < modes; ++mode) {
+            const auto destination = column + mode * width;
+            if (local) w.phase_local_column(column, mode, 0.5 / step);
+            for (std::size_t row = 0u; row < w.state_count; ++row) {
+                const double value = local ? w.finite_difference_plus[row] :
+                    (w.finite_difference_plus[row] - w.finite_difference_minus[row]) / (2.0 * step);
+                if (!std::isfinite(value)) {
+                    w.failure = EvaluationFailure::nonfinite;
+                    write_message(w.failure_message.data(), w.failure_message.size(),
+                        "autonomous dense finite-difference Jacobian is non-finite");
+                    return PETSC_ERR_ARG_WRONGSTATE;
+                }
+                error = MatSetValue(
+                    jacobian, static_cast<PetscInt>(row), static_cast<PetscInt>(destination),
+                    static_cast<PetscScalar>(value), INSERT_VALUES);
+                if (error != PETSC_SUCCESS) return error;
             }
-            error = MatSetValue(
-                jacobian, static_cast<PetscInt>(row), static_cast<PetscInt>(column),
-                static_cast<PetscScalar>(value), INSERT_VALUES);
-            if (error != PETSC_SUCCESS) return error;
         }
     }
     error = MatAssemblyBegin(jacobian, MAT_FINAL_ASSEMBLY);
@@ -1363,17 +1417,7 @@ PetscErrorCode snes_central_jacobian_callback(
     }
     if (error != PETSC_SUCCESS) return error;
 
-    w.finite_difference_state.assign(w.state_count, 0.0);
-    const PetscScalar *restore_values = nullptr;
-    error = VecGetArrayRead(input, &restore_values);
-    if (error == PETSC_SUCCESS) {
-        for (std::size_t i = 0u; i < w.state_count; ++i) {
-            w.finite_difference_state[i] =
-                static_cast<double>(PetscRealPart(restore_values[i]));
-        }
-        error = VecRestoreArrayRead(input, &restore_values);
-    }
-    if (error != PETSC_SUCCESS) return error;
+    // Each probe restored its base value. Rebuild the unperturbed residual.
     if (!safe_evaluate(
             w.finite_difference_state.data(), w.snes_residual.data())) {
         return PETSC_ERR_ARG_WRONGSTATE;

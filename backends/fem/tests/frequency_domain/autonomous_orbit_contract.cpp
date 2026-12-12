@@ -50,6 +50,8 @@ struct MacrospinModel {
     std::size_t corrupted_spin = std::numeric_limits<std::size_t>::max();
     bool fail_field = false;
     bool exchange_pair = false;
+    double transverse_field_a_per_m = 0.0;
+    std::size_t field_batches = 0u;
     bool saw_nonzero_phase = false;
 };
 
@@ -81,6 +83,7 @@ bool evaluate_field(
         write_error(error_message, error_capacity, "invalid test field callback input");
         return false;
     }
+    ++model->field_batches;
     for (std::size_t phase = 0u; phase < phase_count; ++phase) {
         if (!std::isfinite(phase_rad[phase])) {
             write_error(error_message, error_capacity, "test callback phase is non-finite");
@@ -92,7 +95,7 @@ bool evaluate_field(
             const double *m = magnetization_aos + offset;
             double *h = effective_field_aos + offset;
             const double hz = model->h0_a_per_m + model->h1_a_per_m * m[2];
-            h[0] = 0.0;
+            h[0] = model->transverse_field_a_per_m;
             h[1] = 0.0;
             h[2] = hz;
             if (model->exchange_pair && spin_count == 2u) {
@@ -470,6 +473,58 @@ bool test_cpp_signed_current_and_field_like()
     return true;
 }
 
+bool test_phase_local_jacobian()
+{
+    // Coupled spins and a transverse bias excite nonzero Fourier columns.
+    // The full residual finite difference remains an independent control.
+    MacrospinModel model{};
+    model.exchange_pair = true;
+    model.h0_a_per_m = 85000.0;
+    model.h1_a_per_m = 12000.0;
+    model.transverse_field_a_per_m = 1300.0;
+    model.cpp_epsilon_prime = 0.03;
+    const double reference[6] = {0., 0., 1., 0., 0., 1.};
+    const double action[2] = {1.e-30, 3.e-30};
+    const double alpha[2] = {0.021, 0.021};
+    const double current = cpp_current_for_cone(model, 0.73, alpha[0]);
+    const double omega = cpp_frequency_for_current(model, 0.73, current, alpha[0]);
+    const auto seed = cone_seed(kPhases, 2u, 0.75);
+    auto problem = make_problem(seed, 2u, 5u, reference, action, alpha, &model);
+    AutonomousOrbitResult control{};
+    AutonomousOrbitResult fast{};
+    char error[512]{};
+    const auto run = [&](AutonomousOrbitResult &out) {
+        model.field_batches = 0u;
+        const auto status = solve_autonomous_orbit_at_current(
+            problem, seed.data(), current, 0.85 * omega, &out, error, sizeof(error));
+        if (status != AutonomousOrbitStatus::success || !out.certified) {
+            std::fprintf(stderr, "  phase-local comparison: %s\n", error);
+            return false;
+        }
+        return true;
+    };
+    if (!run(control)) return false;
+    const auto original_calls = model.field_batches;
+    problem.field_and_torque_are_phase_local = true;
+    if (!run(fast)) return false;
+    std::printf("2C K=5 field batches: generic=%zu phase-local=%zu\n",
+                original_calls, model.field_batches);
+    if (!check(original_calls > 4u * model.field_batches &&
+                   close_relative(fast.angular_frequency_rad_s,
+                                  control.angular_frequency_rad_s, 1.e-9) &&
+                   control.sampled_m_aos.size() == fast.sampled_m_aos.size(),
+               "phase-local tangent did not preserve the 2C period and reduce field calls")) {
+        return false;
+    }
+    for (std::size_t i = 0u; i < control.sampled_m_aos.size(); ++i) {
+        if (!check(std::abs(fast.sampled_m_aos[i] - control.sampled_m_aos[i]) < 2.e-8,
+                   "phase-local and full residual solves gave different LLGS orbits")) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool test_weak_resolvable_cpp_frequency_correction()
 {
     MacrospinModel model{};
@@ -728,6 +783,7 @@ bool test_cpp_fold_and_rotated_seed_orientation()
     auto split = make_problem(
         pair0, 2u, 1u, two_reference, two_action, two_alpha, &pair);
     split.output_phase_count = 17u;
+    split.field_and_torque_are_phase_local = true;
     BranchCapture divided;
     divided.expected_spins = 2u;
     divided.expected_phases = 17u;
@@ -961,6 +1017,7 @@ int main()
     ok = test_cpp_signed_current_and_field_like() && ok;
     ok = test_weak_resolvable_cpp_frequency_correction() && ok;
     ok = test_sot_signed_current_and_field_like() && ok;
+    ok = test_phase_local_jacobian() && ok;
     ok = test_cpp_fold_and_rotated_seed_orientation() && ok;
     ok = test_low_weight_radial_torque_rejection() && ok;
     ok = test_bad_power_and_nonfundamental_period_rejection() && ok;

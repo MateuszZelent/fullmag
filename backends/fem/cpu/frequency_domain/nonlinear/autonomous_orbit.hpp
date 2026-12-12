@@ -105,6 +105,9 @@ struct AutonomousOrbitProblem {
     ConservativeOrbitFieldCallback field{};
     // Returns a tangent, time-independent, Gilbert-converted dmdt torque in s^-1.
     AutonomousOrbitTorqueCallback torque{};
+    // Opt in only when field and torque at phase p depend exclusively on
+    // m[p] and static inputs. Spatial coupling within m[p] is unrestricted.
+    bool field_and_torque_are_phase_local = false;
 
     // Polled between nonlinear residuals, field/torque batches, and PALC steps.
     void *interrupt_user_context = nullptr;

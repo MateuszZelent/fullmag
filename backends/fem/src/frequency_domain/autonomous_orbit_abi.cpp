@@ -490,6 +490,8 @@ int fullmag_fem_backend_trace_autonomous_orbit_v1(
                     problem.physics_fingerprint.begin());
         problem.field = {&field_workspace, evaluate_orbit_fields};
         problem.torque = {&torque_workspace, evaluate_autonomous_torque};
+        // Fresh static FEM fields and DC torque have no inter-phase memory.
+        problem.field_and_torque_are_phase_local = true;
         problem.interrupt_user_context = &ctx;
         problem.should_interrupt = interrupted;
 

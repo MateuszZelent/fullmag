@@ -141,7 +141,9 @@
         "native-auto-ir",
         "native-core",
         "native-weak-case",
-        "native-tilt-reference"
+        "native-tilt-reference",
+        "native-phase-local",
+        "native-local-check"
       ]
     },
     {
@@ -164,7 +166,8 @@
         "native-cpp-fold",
         "native-palc",
         "native-core-test",
-        "native-palc-metric"
+        "native-palc-metric",
+        "native-palc-frames"
       ]
     },
     {
@@ -396,7 +399,7 @@
     {
       "id": "symbol-025",
       "latex": "\\eta_{\\rm LLGS}",
-      "meaning": "Względny pełny residuum LLGS poza siatką projekcji",
+      "meaning": "Względny błąd pełnego LLGS poza siatką projekcji",
       "si_unit": "1"
     },
     {
@@ -880,6 +883,24 @@
       "path": "backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp",
       "symbol": "fitted_seed_frequency_ratio",
       "responsibility": "Dopasowuje częstość do ruchu początkowej orbity przed korektą kształtu."
+    },
+    {
+      "id": "native-phase-local",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp",
+      "symbol": "phase_local_column",
+      "responsibility": "Wykorzystuje odpowiedź pola i momentu w każdej fazie do złożenia kolumn harmonicznych."
+    },
+    {
+      "id": "native-local-check",
+      "path": "backends/fem/tests/frequency_domain/autonomous_orbit_contract.cpp",
+      "symbol": "test_phase_local_jacobian",
+      "responsibility": "Porównuje wszystkie fazy z pełnym różniczkowaniem i zlicza wywołania pola."
+    },
+    {
+      "id": "native-palc-frames",
+      "path": "examples/validation/check_fem_autonomous_2c.py",
+      "symbol": "check_palc_metric",
+      "responsibility": "Odtwarza długość i orientację kroków z zapisanych magnetyzacji i objętości."
     }
   ],
   "public_api": {

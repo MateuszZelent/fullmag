@@ -222,6 +222,25 @@ solver stosuje GMRES bez jawnego składania macierzy. Próg wyznacza
 sposób rozwiązania równania liniowego w iteracji Newtona. W obu
 przypadkach szukamy orbity pełnego nieliniowego LLGS.
 
+W modelu FEM CPU pole i moment w danej fazie zależą od magnetyzacji
+w tej samej fazie. Sprzężenie przestrzenne, w tym przez potencjał
+magnetostatyczny, pozostaje pełne. Dla każdej współrzędnej wykresu
+liczymy dwie sondy centralne na całej siatce faz. Zmiana współczynnika
+stałego przesuwa tę współrzędną jednakowo w każdej próbce. Pochodną
+dla dowolnej innej kolumny otrzymujemy, mnożąc lokalną odpowiedź
+przez funkcję bazy przed projekcją Fouriera. Osobno dodajemy dokładną
+pochodną składnika prędkości, warunku fazowego i płaszczyzny PALC.
+Dla układów z pamięcią między fazami taka zamiana byłaby błędna.
+Wymagamy jawnej deklaracji lokalności obu operatorów.
+
+Dla dziesięciu spinów i pięciu harmonicznych gęsta macierz przy stałym
+prądzie wymaga w ten sposób 43 ewaluacji residuum zamiast 443. Obie
+liczby obejmują sondy częstotliwości i powrót do stanu niezakłóconego
+po wyznaczeniu pochodnych. Wartości dotyczą pojedynczego złożenia
+macierzy bez ponawiania sond. Test z dwoma spinami o różnych wagach
+porównuje częstość i wszystkie fazy rozwiązania z bezpośrednim
+różniczkowaniem pełnego residuum oraz liczy rzeczywiste wywołania pola.
+
 ## 3. Symbole i jednostki SI
 
 (symbols-and-si-units)=
@@ -252,7 +271,7 @@ przypadkach szukamy orbity pełnego nieliniowego LLGS.
 | $\mathbf r$ | Punktowe residuum równania chart | $\mathrm{s^{-1}}$ |
 | $\mathbf R_{\rm HB}$ | Znormalizowane residuum harmonic balance | $1$ |
 | $c_\phi$ | Znormalizowany warunek fazowy | $1$ |
-| $\eta_{\rm LLGS}$ | Względny pełny residuum LLGS poza siatką projekcji | $1$ |
+| $\eta_{\rm LLGS}$ | Względny błąd pełnego LLGS poza siatką projekcji | $1$ |
 | $V_i$ | Objętość magnetyczna przypisana spinowi $i$ | $\mathrm{m^3}$ |
 | $M_{s,i}$ | Magnetyzacja nasycenia spinu $i$ | $\mathrm{A\,m^{-1}}$ |
 | $\mu_0$ | Przenikalność magnetyczna próżni | $\mathrm{N\,A^{-2}}$ |
@@ -501,11 +520,11 @@ Dla $\mathbf H_{\rm eff}=(H_0+H_2m_z)\hat{\mathbf z}$, $\alpha=0.018$, CPP z $\m
 
 ### 8.2. Kontynuacja i fold prądu
 
-Pierwszy przebieg kontynuuje kilka punktów w obszarze, w którym prąd i amplituda rosną monotonicznie. Drugi fixture ma osiowe zachowawcze pole $\mathbf H=(H_0+H_2m_z+H_4m_z^2)\hat{\mathbf z}$ z CPP i dwie osobne kotwice po przeciwnych stronach ekstremum relacji $J_{\rm dc}(\theta)$. Zmiana znaku lokalnego przyrostu podpisanego prądu przy zachowanej kolejności PALC demonstruje przejście przez fold bez narzucania amplitudy.
+Pierwszy przebieg kontynuuje kilka punktów w obszarze, w którym prąd i amplituda rosną monotonicznie. W drugim przypadku przyjmujemy osiowe zachowawcze pole $\mathbf H=(H_0+H_2m_z+H_4m_z^2)\hat{\mathbf z}$ z CPP oraz dwie osobne kotwice po przeciwnych stronach ekstremum relacji $J_{\rm dc}(\theta)$. Zmiana znaku lokalnego przyrostu podpisanego prądu przy zachowanej kolejności PALC demonstruje przejście przez fold bez narzucania amplitudy.
 
 ### 8.3. Przykład P1 z wymianą i niezależnym domknięciem
 
-Wykonywalny przykład <code>examples/validation/fem_autonomous_2c_p1_cpu_reference.py</code> składa operator wymiany P1 na pięciu węzłach i dwóch tetraedrach, dodaje lekko niejednorodne pole osiowe, rozwiązuje 2C z callbackiem CPP, a potem niezależnie integruje jawny LLGS metodą DOP853 przez jeden okres. Dla aktualnego fixture wynik ma $\omega=2.09237449374958\times10^{10}\,\mathrm{rad\,s^{-1}}$, względne LLGS $6.12\times10^{-13}$, względny bilans mocy $6.23\times10^{-13}$, błąd domknięcia względem orbity $1.45\times10^{-12}$ oraz przestrzenne zróżnicowanie magnetyzacji $3.32\times10^{-4}$. To niezależny Pythonowy operator P1 CPU, a nie uruchomienie native FEM.
+Wykonywalny przykład <code>examples/validation/fem_autonomous_2c_p1_cpu_reference.py</code> składa operator wymiany P1 na pięciu węzłach i dwóch tetraedrach, dodaje lekko niejednorodne pole osiowe, rozwiązuje 2C z callbackiem CPP, a potem niezależnie integruje jawny LLGS metodą DOP853 przez jeden okres. W badanym przypadku wynik ma $\omega=2.09237449374958\times10^{10}\,\mathrm{rad\,s^{-1}}$, względne LLGS $6.12\times10^{-13}$, względny bilans mocy $6.23\times10^{-13}$, błąd domknięcia względem orbity $1.45\times10^{-12}$ oraz przestrzenne zróżnicowanie magnetyzacji $3.32\times10^{-4}$. Jest to pomiar niezależnego operatora P1 w Pythonie. Wyniki natywne opisuje §8.6.
 
 ### 8.4. Kotwica SHNO z momentem field-like
 
@@ -614,3 +633,6 @@ Status natywnej kwalifikacji **NOT VERIFIED**. Skrypt porównawczy można urucho
 | native-auto-plan | crates/fullmag-plan/src/lib.rs + validate_resolved_auto_oscillator_plan | Weryfikuje zrealizowane źródło momentu i dane na elementach magnetycznych i w powietrzu. | FEM CPU | kwalifikacja §8.6 |
 | native-palc-metric | backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp + increment_product | Stosuje te same wagi do normalizacji stycznej, warunku PALC i kontroli orientacji przed zapisem. | FEM CPU | kwalifikacja §8.6 |
 | native-fit-omega | backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp + fitted_seed_frequency_ratio | Dopasowuje częstość do ruchu początkowej orbity przed korektą kształtu. | FEM CPU | kwalifikacja §8.6 |
+| native-phase-local | backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp + phase_local_column | Wykorzystuje odpowiedź pola i momentu w każdej fazie do złożenia kolumn harmonicznych. | FEM CPU | kwalifikacja §8.6 |
+| native-local-check | backends/fem/tests/frequency_domain/autonomous_orbit_contract.cpp + test_phase_local_jacobian | Porównuje wszystkie fazy z pełnym różniczkowaniem i zlicza wywołania pola. | FEM CPU | kwalifikacja §8.6 |
+| native-palc-frames | examples/validation/check_fem_autonomous_2c.py + check_palc_metric | Odtwarza długość i orientację kroków z zapisanych magnetyzacji i objętości. | FEM CPU | kwalifikacja §8.6 |
