@@ -29,7 +29,7 @@ class NativeStudyTests(unittest.TestCase):
 
         print("Fullmag native module", _fullmag_core.__file__, flush=True)
         cls.rod = _render(ROD, "nx", "cells", [8, 16, 32])
-        cls.film = _render(FILM, "dt", "fs", [40])
+        cls.film = _render(FILM, "dt", "fs", [40, 20, 10])
 
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -52,15 +52,25 @@ class NativeStudyTests(unittest.TestCase):
                 scope, (ir,) = _capture(job, self.root)
                 mesh = extract_fem_mesh_ir(ir)
                 self.assertIsNotNone(mesh)
-                for key in ("cells", "element_markers", "periodic_boundary_pairs", "periodic_node_pairs"):
-                    self.assertEqual(mesh[key], scope["authored_mesh"][key], key)
-        for job in self._cpu(self.film, "fem", 1):
+                authored = scope["authored_mesh"]
+                for key in ("cells", "element_markers", "periodic_node_pairs"):
+                    self.assertEqual(mesh[key], authored[key], key)
+                # MeshPeriodicBoundaryPairIR accepts tolerance_m and serializes tolerance, both in metres.
+                boundaries = [dict(pair) for pair in authored["periodic_boundary_pairs"]]
+                for pair in boundaries:
+                    pair["tolerance"] = pair.pop("tolerance_m")
+                self.assertEqual(mesh["periodic_boundary_pairs"], boundaries)
+        reference = None
+        for job in self._cpu(self.film, "fem", 3):
             with self.subTest(variant=job["label"]):
                 _, stages = _capture(job, self.root)
                 first, second = [extract_fem_mesh_ir(ir) for ir in stages]
                 self.assertIsNotNone(first)
-                self.assertEqual(first["cells"], second["cells"])
-                self.assertEqual(first["nodes"], second["nodes"])
+                if reference is None:
+                    reference = first
+                for mesh in (first, second):
+                    self.assertEqual(reference["cells"], mesh["cells"])
+                    self.assertEqual(reference["nodes"], mesh["nodes"])
 
     def _solve(self, scenario, job):
         spec = job["spec"]
@@ -99,19 +109,21 @@ class NativeStudyTests(unittest.TestCase):
                       flush=True)
 
     def test_anisenergy_native_measurements_pass_the_portal_gate(self):
-        job, = self._cpu(self.film, "fdm", 1)
-        execution, values, series = self._solve(FILM, job)
-        evidence = {
-            "target": execution["run_id"], "resolved": execution["resolved_solver_spec"],
-            "requestedIntegrator": "rk4", "requestedStepSeconds": 40e-15,
-            "checks": execution["fidelity_checks"], "observables": values, "series": series,
-        }
-        proof = json.loads(subprocess.check_output(
-            ["node", "--input-type=module", "-e", CHECK_RATIO], cwd=ROOT, text=True,
-            input=json.dumps(evidence, allow_nan=False),
-        ))
-        self.assertTrue(proof["passed"], proof)
-        ratio = values["energy_ratio_R"]
-        print("FDM CPU anisenergy at 40 fs, R =", ratio, flush=True)
-        self.assertGreaterEqual(ratio, 0)
-        self.assertLessEqual(ratio, 1e-6)
+        for job in self._cpu(self.film, "fdm", 3):
+            with self.subTest(variant=job["label"]):
+                dt_fs = job["spec"]["sweep_param_numeric"]
+                execution, values, series = self._solve(FILM, job)
+                evidence = {
+                    "target": execution["run_id"], "resolved": execution["resolved_solver_spec"],
+                    "requestedIntegrator": "rk4", "requestedStepSeconds": dt_fs * 1e-15,
+                    "checks": execution["fidelity_checks"], "observables": values, "series": series,
+                }
+                proof = json.loads(subprocess.check_output(
+                    ["node", "--input-type=module", "-e", CHECK_RATIO], cwd=ROOT, text=True,
+                    input=json.dumps(evidence, allow_nan=False),
+                ))
+                self.assertTrue(proof["passed"], proof)
+                ratio = values["energy_ratio_R"]
+                print(f"FDM CPU anisenergy at {dt_fs} fs, R = {ratio}", flush=True)
+                self.assertGreaterEqual(ratio, 0)
+                self.assertLessEqual(ratio, 1e-6)

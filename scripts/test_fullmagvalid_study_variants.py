@@ -76,6 +76,8 @@ class StudyVariantTests(unittest.TestCase):
                 nx = job["spec"]["sweep_param_numeric"]
                 self.assertEqual(scope["NX"], nx)
                 self.assertIsNone(scope["authored_mesh"])
+                self.assertEqual(ir["object_regions"][0]["realization_policy"], "inherit")
+                self.assertEqual(ir["object_regions"][0]["material_transition"]["kind"], "sharp")
                 self.assertEqual(ir["backend_policy"]["discretization_hints"]["fdm"]["cell"],
                                  [64e-9 / nx, 4e-9, 4e-9])
                 self.assertEqual(len(ir["magnets"][0]["initial_magnetization"]["values"]), nx)
@@ -91,6 +93,8 @@ class StudyVariantTests(unittest.TestCase):
                 nx = job["spec"]["sweep_param_numeric"]
                 self.assertEqual(ir["backend_policy"]["discretization_hints"]["fem"]["hmax"], 64e-9 / nx)
                 self.assertEqual(ir["pbc"]["axes"], ["open", "periodic", "periodic"])
+                self.assertEqual(ir["object_regions"][0]["realization_policy"], "conformal")
+                self.assertEqual(ir["object_regions"][0]["material_transition"]["kind"], "sharp")
                 asset = ir["geometry_assets"]["fem_domain_mesh_asset"]
                 self.assertEqual(asset["region_markers"], [{"geometry_name": "rod_geom", "marker": 1}])
                 self.assertEqual(asset["object_region_markers"],

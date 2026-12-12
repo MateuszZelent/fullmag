@@ -1492,7 +1492,11 @@ krokami <=1e-10. To kryteria kwalifikacji, a nie deklaracja uzyskanego wyniku;
 zmierzone wartości i ewentualne odmowy należą do raportu audytu.
 
 Wariant FullMagValid z publicznego DSL zachowuje geometrię, parametry i rozwiązanie
-analityczne powyżej. Stosuje diagonalną macierz masy P1 (lumped moment).
+analityczne powyżej. W FDM `realization_policy="inherit"` wyznacza materiał
+w środkach komórek po obu stronach interfejsu. W FEM `realization_policy="conformal"`
+wymaga granicy na ścianach elementów. FEM stosuje diagonalną macierz masy P1
+(lumped moment). W obu przypadkach `material_transition(kind="sharp")`
+zachowuje skok parametrów, co sprawdzamy na wykonanych polach $A$ i $M_s$.
 W [scenariuszu pręta](../../testlab/adapters/fullmag-scenarios/regional-exchange-spatial-convergence/scenario.py)
 `NX` określa liczbę segmentów. Dla parzystego $N_x$ przekroje wypadają w
 $x_i=L(i/N_x-1/2)$ w metrach, a interfejs materiałów leży na przekroju $i=N_x/2$.

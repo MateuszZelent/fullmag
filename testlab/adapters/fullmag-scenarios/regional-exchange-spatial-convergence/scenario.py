@@ -78,10 +78,11 @@ rod.Aex = A1
 rod.alpha = ALPHA
 rod.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
 
+use_fem = study.to_problem().runtime.backend_target == fm.BackendTarget.FEM
 right_half = rod.add_region(
     "right_half",
     fm.Box(L / 2.0, W, W).translate((L / 4.0, 0.0, 0.0)),
-    realization_policy="conformal",
+    realization_policy="conformal" if use_fem else "inherit",
 )
 right_half.material_transition(kind="sharp")
 right_half.material.Ms = MS2
@@ -93,7 +94,7 @@ study.solver(gamma=GAMMA, integrator="rk4", fix_dt=DT)
 
 # The variant renderer has selected the backend and resolution here.
 authored_mesh = None
-if study.to_problem().runtime.backend_target == fm.BackendTarget.FEM:
+if use_fem:
     from os import environ
     from pathlib import Path
     from tempfile import TemporaryDirectory

@@ -34,6 +34,8 @@ test("studies with disabled demag request body meshes with no FEM demagnetizatio
         assert.doesNotMatch(job.effective_script, /study\.(?:airbox\.auto|fem_demag_solver)\(/);
         if (temporal) {
           assert.doesNotMatch(job.effective_script, /study\.universe\(/);
+          assert.match(job.effective_script, /minimum_element_size=2e-9,/);
+          assert.match(job.effective_script, /maximum_element_size=2e-9,/);
           assert.match(job.effective_script, /algorithm_3d=1,/);
           assert.doesNotMatch(job.effective_script, /optimize="Netgen"/);
         } else {

@@ -46,7 +46,7 @@ docker exec -i testlab-portal-1 env TESTLAB_URL=http://127.0.0.1:8080 TESTLAB_CL
 
 W GitHub Actions zadanie `TestLab FDM CPU and FEM planning` kompiluje
 `fullmag-py-core` z badanej rewizji. [Test wykonawcy](workers/solver/test/verify_studies.py)
-generuje skrypty z katalogu, uruchamia dwie fazy `anisenergy` z krokiem 40 fs
+generuje skrypty z katalogu, uruchamia obie fazy `anisenergy` dla kroków 40, 20 i 10 fs
 oraz pręt przy 8, 16 i 32 komórkach na FDM CPU FP64. Odczytuje wyniki przez
 wykonawcę i przekazuje pomiary energii do weryfikatora portalu. Dla FEM sprawdza
 siatki zwrócone przez planer Rust. Obliczenia FEM i GPU wymagają osobnej kwalifikacji.
@@ -62,6 +62,19 @@ i [równanie LLG](../docs/physics/0200-llg-exchange-reference-engine.md).
 W obu etapach `scenario.py` definiuje w `study` ten sam prostopadłościan 32 × 20 × 6 nm.
 Siatka FDM ma 32 × 10 × 2 komórki o wymiarach 1 × 2 × 3 nm. FEM dyskretyzuje tę samą
 objętość. Pole rozmagnesowania i pole zewnętrzne są wyłączone. Wymiana jest aktywna.
+Jednorodny film ma zerowe `Ku2` i `Kc1`–`Kc3` w $\mathrm{J/m^3}$ oraz nie ma
+wymuszeń polowych. Węzły FEM muszą obejmować wszystkie trzy wymiary filmu,
+a wszystkie elementy muszą należeć do magnesu.
+
+Dla izolowanego filmu bez powietrza [generator](portal/orchestration/src/study-codegen.ts)
+przyjmuje jako rozmiar docelowy Tet4 medianę trzech wymiarów komórki FDM, tutaj
+$2\times10^{-9}\,\mathrm{m}$. Siatka pozostaje stała w całej serii 40, 20 i 10 fs.
+Przy jednorodnej magnetyzacji i braku rozmagnesowania badamy błąd całkowania
+w czasie. Rzeczywistą najkrótszą krawędź $h_{\min}$ w metrach wykorzystuje
+[planer FEM](../crates/fullmag-plan/src/fem.rs) do sprawdzenia warunku
+$\Delta t \leq 0{,}1\,\mu_0 M_s h_{\min}^2/(2\gamma A)$ dla jawnego RK4.
+Tryb ścisły odrzuca zbyt duży krok. [Test natywny](workers/solver/test/verify_studies.py)
+sprawdza dopuszczenie przez planer oraz tożsamość węzłów i komórek obu etapów.
 Test `scripts/test_fullmagvalid_anisenergy.py` sprawdza `study.to_ir` dla obu etapów.
 
 | Wejście skalarne lub wektorowe DSL | Wartość w SI | ProblemIR |

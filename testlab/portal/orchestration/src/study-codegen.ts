@@ -2635,6 +2635,7 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
     const pad = safePositiveNumber(airbox?.padding_factor ?? DEFAULT_AIRBOX.padding_factor, DEFAULT_AIRBOX.padding_factor);
 
     const periodicActive = hasPeriodicPbc(code, studyVar);
+    const standaloneBox = demagDisabled && !airbox && !periodicActive && boxDims !== null;
     // Automatic FEM airbox + body sizing (`fullmag.automatic-fem-mesh.v8`) is qualified for
     // isolated open geometries with enabled Poisson demag and analytic initial magnetization.
     const useAutoMesh =
@@ -2650,13 +2651,18 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
       sweepSpatialAxis !== null && sweepSpatialCount !== null && boxDims
         ? boxDims[sweepSpatialAxis]! / sweepSpatialCount
         : null;
+    // A body-only preset converts anisotropic cells to one isotropic Tet4 size.
+    // Keep this target independent of dt. The strict FEM planner checks the actual shortest edge.
+    const bodyOnlySize = standaloneBox && spec.fem_airbox === null && spec.fem_demag === null && cellDims
+      ? [...cellDims].sort((a, b) => a - b)[1]!
+      : null;
     const bodyHmaxM =
       sweepMeshH !== null && sweepMeshH > 0
         ? sweepMeshH
         : airbox
           ? airboxHmaxM
           : cellDims
-            ? Math.min(cellDims[0], cellDims[1])
+            ? bodyOnlySize ?? Math.min(cellDims[0], cellDims[1])
             : airboxHmaxM;
     const bodyHminM =
       sweepMeshH !== null && sweepMeshH > 0
@@ -2850,8 +2856,6 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
       const useThinFilmMesh = isThinFilmGeometry && airbox !== null;
       // Use Gmsh's standard Delaunay recipe for isolated exchange-only boxes.
       // HXT with the Netgen post-pass can introduce internal boundary triangles.
-      const standaloneBox = demagDisabled && !airbox && !periodicActive && boxDims !== null;
-
       const bodyMeshBlock = useThinFilmMesh
         ? (() => {
             const interfaceH = Math.min(bodyHminM, 0.25 * sortedDims[1]!);
