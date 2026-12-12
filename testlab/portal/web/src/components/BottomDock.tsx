@@ -18,6 +18,7 @@ export type BottomDockTabId = "events" | "queue" | "workers";
 
 export interface BottomDockProps {
   readonly expanded: boolean;
+  readonly status: React.ReactNode;
   readonly pendingCount?: number;
   readonly error?: string;
   readonly activeTab: BottomDockTabId;
@@ -42,82 +43,37 @@ function formatTime(iso: string): string {
 }
 
 export function BottomDock(props: BottomDockProps) {
-  const { pendingCount } = props;
+  const tabs = [
+    { id: "events", label: "Dziennik zdarzeń", icon: ScrollText, count: null },
+    { id: "queue", label: "Kolejka", icon: ListChecks, count: props.pendingCount },
+    { id: "workers", label: "Wykonawcy", icon: Cpu, count: props.workers.length },
+  ] as const;
 
   return (
     <div className="fm-footer" data-testid="bottom-dock">
       <div className="fm-footer__bar">
-        <div className="fm-footer__tabs" role="group" aria-label="Zakładki dolnego doku FullMagValid">
-          <button
-            type="button"
-            aria-expanded={props.expanded && props.activeTab === "events"}
-            className="fm-button fm-button--ghost fm-footer__tab"
-            aria-pressed={props.activeTab === "events" && props.expanded}
-            onClick={() => {
-              props.onSelectTab("events");
-              if (!props.expanded) props.onToggleExpanded();
-            }}
-          >
-            <ScrollText size={13} aria-hidden="true" />
-            <span className="fm-footer__tab-label">Dziennik zdarzeń</span>
-            <span className="fm-footer__tab-badge">{props.events.length}</span>
-          </button>
-
-          <button
-            type="button"
-            aria-expanded={props.expanded && props.activeTab === "queue"}
-            className="fm-button fm-button--ghost fm-footer__tab"
-            aria-pressed={props.activeTab === "queue" && props.expanded}
-            onClick={() => {
-              props.onSelectTab("queue");
-              if (!props.expanded) props.onToggleExpanded();
-            }}
-          >
-            <ListChecks size={13} aria-hidden="true" />
-            <span className="fm-footer__tab-label">Kolejka</span>
-            <span
-              className="fm-footer__tab-badge"
-              data-tone={(pendingCount ?? 0) > 0 ? "accent" : undefined}
-            >
-              {pendingCount ?? "—"}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            aria-expanded={props.expanded && props.activeTab === "workers"}
-            className="fm-button fm-button--ghost fm-footer__tab"
-            aria-pressed={props.activeTab === "workers" && props.expanded}
-            onClick={() => {
-              props.onSelectTab("workers");
-              if (!props.expanded) props.onToggleExpanded();
-            }}
-          >
-            <Cpu size={13} aria-hidden="true" />
-            <span className="fm-footer__tab-label">Wykonawcy</span>
-            <span className="fm-footer__tab-badge">{props.workers.length}</span>
-          </button>
+        <div className="fm-footer__tabs" role="group" aria-label="Aktywność Hubu">
+          {tabs.map(({ id, label, icon: Icon, count }) => {
+            const current = props.activeTab === id && props.expanded;
+            return (
+              <button type="button" key={id} className="fm-footer__tab"
+                aria-label={label + (count == null ? "" : " (" + count + ")")} title={label}
+                aria-expanded={current} onClick={() => {
+                  props.onSelectTab(id);
+                  if (!props.expanded || current) props.onToggleExpanded();
+                }}>
+                <Icon size={16} aria-hidden="true" />
+                <span className="fm-footer__tab-label">{label}</span>
+                {count != null && <span className="fm-footer__tab-badge">{count}</span>}
+              </button>
+            );
+          })}
         </div>
-
-        <button
-          type="button"
-          className="fm-button fm-button--ghost"
-          style={{ minHeight: 26, paddingInline: 8, fontSize: 11 }}
-          aria-label={props.expanded ? "Zwiń dolny dok" : "Rozwiń dolny dok"}
-          data-testid="bottom-dock-toggle"
-          onClick={props.onToggleExpanded}
-        >
-          {props.expanded ? (
-            <>
-              <ChevronDown size={14} aria-hidden="true" />
-              <span>Zwiń</span>
-            </>
-          ) : (
-            <>
-              <ChevronUp size={14} aria-hidden="true" />
-              <span>Rozwiń</span>
-            </>
-          )}
+        {props.status}
+        <button type="button" className="tl-icon-btn" data-testid="bottom-dock-toggle"
+          aria-label={props.expanded ? "Zwiń dolny panel" : "Rozwiń dolny panel"}
+          aria-expanded={props.expanded} onClick={props.onToggleExpanded}>
+          {props.expanded ? <ChevronDown size={17} aria-hidden="true" /> : <ChevronUp size={17} aria-hidden="true" />}
         </button>
       </div>
 

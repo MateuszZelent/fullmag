@@ -89,6 +89,8 @@ export function useRunQueue(enabled: boolean, active: boolean, search: string, s
     return () => controller.abort();
   }, [enabled, missing, revision]);
 
+  const observing = useRef(enabled);
+  observing.current = enabled;
   const latest = useRef(recent.data);
   latest.current = recent.data;
   const timer = useRef<number | null>(null);
@@ -99,6 +101,7 @@ export function useRunQueue(enabled: boolean, active: boolean, search: string, s
   const patchRecent = recent.patch;
   const patchFiltered = filtered.patch;
   const onRunUpdated = useCallback((run: LabRunRecord) => {
+    if (!observing.current) return;
     patchRecent(run);
     patchFiltered(run);
     setPinned(old => old?.lab_run_id === run.lab_run_id && old.updated_at <= run.updated_at ? run : old);

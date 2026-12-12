@@ -226,6 +226,15 @@ describe("v2Helpers", () => {
     );
   });
 
+  it("searches visible Polish names and metadata without accents or token order constraints", () => {
+    const sc = makeScenario("fdm-1", { title: "Prędkość ściany", goal: "Próba łączona", product_area: "mesh" });
+    const ui = makeScenario("fdm-2", { ...sc, mode: "ui" });
+    for (const q of ["predkosc siatki", "ŁĄCZONA", "jednostkowy   FDM-1", "PROBA ściany"]) {
+      assert.deepEqual(filterScenariosV2([sc, ui], { q, mode: "solver_headless" }), [sc], q);
+    }
+    assert.deepEqual(filterScenariosV2([sc], { q: "próba 2" }), []);
+  });
+
   it("classifies freshness badges (urgent red needs_rerun vs amber stale_unrelated) and filters scenarios", () => {
     const sc1 = makeScenario("fdm-llg", {
       test_level: "physics_validation",

@@ -248,25 +248,32 @@ export interface ScenarioV2Filter {
   readonly onlyImpacted?: boolean;
 }
 
+export function normalizeSearch(text: string) {
+  return text.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").replaceAll("ł", "l").trim();
+}
+
+export function searchTerms(query: string) {
+  const tokens = normalizeSearch(query).split(/\s+/).filter(Boolean);
+  return (fields: string) => {
+    if (!tokens.length) return true;
+    const value = normalizeSearch(fields);
+    return tokens.every(token => value.includes(token));
+  };
+}
+
 export function filterScenariosV2(
   scenarios: readonly ScenarioRecord[],
   filter: ScenarioV2Filter,
 ): ScenarioRecord[] {
-  const query = (filter.q ?? "").trim().toLowerCase();
+  const matches = searchTerms(filter.q ?? "");
   return scenarios.filter((s) => {
     if (filter.mode && filter.mode !== "all" && s.mode !== filter.mode) return false;
     if (filter.testLevel && s.test_level !== filter.testLevel) return false;
     if (filter.productArea && s.product_area !== filter.productArea) return false;
     if (filter.purpose && !(s.purposes ?? []).includes(filter.purpose)) return false;
     if (filter.onlyImpacted && s.freshness?.status !== "needs_rerun") return false;
-    if (!query) return true;
-    return (
-      s.scenario_id.toLowerCase().includes(query) ||
-      s.title.toLowerCase().includes(query) ||
-      s.goal.toLowerCase().includes(query) ||
-      (s.product_area ?? "").toLowerCase().includes(query) ||
-      (s.test_level ?? "").toLowerCase().includes(query)
-    );
+    return matches([s.scenario_id, s.title, s.goal, s.product_area, productAreaLabel(s.product_area),
+      s.test_level, testLevelLabel(s.test_level), s.study_family, s.source_kind].join(" "));
   });
 }
 

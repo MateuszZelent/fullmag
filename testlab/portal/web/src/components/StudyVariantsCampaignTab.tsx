@@ -13,6 +13,7 @@ import {
 } from "../model/studyDefinitionDraft";
 import { campaignSettings, preserveCompanions, targetLabel, variantEditConflict } from "../model/studyPlan";
 import { formatPolishCount } from "../model/studyStudioModel";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { StudyPlanControls } from "./StudyPlanControls";
 import { StudyPlanQueue } from "./StudyPlanQueue";
 import { StudyPlanScripts } from "./StudyPlanScripts";
@@ -79,6 +80,7 @@ function VersionCampaign(props: StudyVariantsCampaignTabProps) {
     active: Boolean(sources), studyPy, reference, requiresOracle, scenarioId: scenario.scenario_id,
   });
   const [accepted, setAccepted] = useState({ settings: planner.settings, title: "" });
+  const [resetOpen, setResetOpen] = useState(false);
   const dirty = planner.settings !== accepted.settings || title !== accepted.title;
   const submission = useStudySubmission(props, dirty, (saved, campaign) => {
     setAccepted({ settings: planner.settings, title });
@@ -147,6 +149,23 @@ function VersionCampaign(props: StudyVariantsCampaignTabProps) {
   const runnable = planner.plan?.runnable_simulations;
   return (
     <div className="tl-variants-workspace" data-testid="study-variants-campaign-tab" aria-busy={submission.busy}>
+      {resetOpen && (
+        <ConfirmDialog open destructive title="Odrzucić zmiany planu?"
+          message="Przywrócimy poprzednie warianty, parametry i nazwę kampanii. Zmiany w sekcji Skrypty pozostaną zachowane."
+          confirmLabel="Odrzuć zmiany planu" onCancel={() => setResetOpen(false)}
+          onConfirm={() => {
+            planner.reset(accepted.settings);
+            setTitle(accepted.title);
+            setResetOpen(false);
+          }} />
+      )}
+      {dirty && (
+        <div className="tl-plan-line tl-plan-line--spread">
+          <span className="tl-plan-help">Zmieniono ustawienia kampanii.</span>
+          <button type="button" className="fm-button fm-button--secondary" disabled={submission.busy}
+            onClick={() => setResetOpen(true)} data-testid="study-reset-plan-btn">Odrzuć zmiany planu</button>
+        </div>
+      )}
       {loadError ? (
         <div className="tl-alert tl-alert--danger tl-plan-line" role="alert">
           <span>{loadError}</span>

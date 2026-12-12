@@ -307,7 +307,7 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
               checked={includeNeverRun}
               onChange={(e) => setIncludeNeverRun(e.target.checked)}
             />
-            <span>Przy masowym uruchomieniu uwzględnij także testy nieprzetestowane</span>
+            <span>Uwzględnij też testy bez wyniku</span>
           </label>
           {freshnessFilter ? (
             <button

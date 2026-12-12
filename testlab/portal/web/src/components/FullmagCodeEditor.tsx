@@ -89,6 +89,7 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
   const readOnlyCompartment = useMemo(() => new Compartment(), []);
   const dslCompartment = useMemo(() => new Compartment(), []);
   const ariaCompartment = useMemo(() => new Compartment(), []);
+  const [languageError, setLanguageError] = useState(false);
   const [lineWrap, setLineWrap] = useState(defaultLineWrap);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const copied = copyState === "copied";
@@ -131,9 +132,8 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
         highlightSelectionMatches(),
         createFullmagEditorTheme(),
         wrapController.extension,
-        languageCompartment.of(createLanguageExtension(language)),
-        dslCompartment.of(language === "python"
-          ? [createCellsFoldExtension(), readOnly ? [] : createFullmagDslExtension()] : []),
+        languageCompartment.of([]),
+        dslCompartment.of([]),
         readOnlyCompartment.of([
           EditorState.readOnly.of(readOnly),
           EditorView.editable.of(!readOnly),
@@ -183,18 +183,28 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
     }
   }, [value]);
 
-  // Sync language + Fullmag DSL autocomplete compartment
+  // A slow grammar import cannot override a newer file selection. The document,
+  // focus, undo history and copy/save controls remain available while loading.
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
-    view.dispatch({
-      effects: [
-        languageCompartment.reconfigure(createLanguageExtension(language)),
-        dslCompartment.reconfigure(language === "python"
-          ? [createCellsFoldExtension(), readOnly ? [] : createFullmagDslExtension()] : []),
-      ],
+    let active = true;
+    setLanguageError(false);
+    view.dispatch({ effects: languageCompartment.reconfigure([]) });
+    void createLanguageExtension(language).then(extension => {
+      if (active) view.dispatch({ effects: languageCompartment.reconfigure(extension) });
+    }).catch(() => {
+      if (active) setLanguageError(true);
     });
-  }, [language, readOnly, languageCompartment, dslCompartment]);
+    return () => { active = false; };
+  }, [language, languageCompartment]);
+
+  useEffect(() => {
+    viewRef.current?.dispatch({
+      effects: dslCompartment.reconfigure(language === "python"
+        ? [createCellsFoldExtension(), readOnly ? [] : createFullmagDslExtension()] : []),
+    });
+  }, [language, readOnly, dslCompartment]);
 
   // Sync readOnly compartment
   useEffect(() => {
@@ -282,6 +292,9 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
           </button>
         </div>
       </div>
+      {languageError && (
+        <div role="status" className="tl-cm-copy-error">Nie udało się wczytać kolorowania składni. Edycja tekstu nadal działa.</div>
+      )}
       {copyState === "failed" && (
         <div className="tl-cm-copy-error" role="status">Brak dostępu do schowka. Zaznacz kod i skopiuj go ręcznie.</div>
       )}

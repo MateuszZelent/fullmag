@@ -710,6 +710,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     res: ServerResponse,
     filterRunId: string | null,
     isHttps: boolean,
+    includeSnapshot = true,
   ): void => {
     res.writeHead(200, {
       ...buildSecurityHeaders({ isHttps }),
@@ -736,7 +737,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         payload: { run, logs, live_frame: liveFrame },
         emitted_at: new Date().toISOString(),
       });
-    } else {
+    } else if (includeSnapshot) {
       writeEvent("snapshot", {
         type: "snapshot",
         payload: {
@@ -748,6 +749,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         },
         emitted_at: new Date().toISOString(),
       });
+    } else {
+      // The portal fetches its own bounded views. Flush headers for EventSource
+      // without querying all the runs and their attempt histories again.
+      res.write(": connected\n\n");
     }
 
     const unsubscribe = store.subscribe((msg: PortalStreamMessage) => {
@@ -936,7 +941,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               return;
             }
             auth.requireAuthenticatedPrincipal(req);
-            openSseStream(req, res, null, isHttps);
+            openSseStream(req, res, null, isHttps, url.searchParams.get("snapshot") !== "0");
             return;
           }
 

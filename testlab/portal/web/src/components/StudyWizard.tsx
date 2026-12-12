@@ -32,6 +32,7 @@ import { planSettings, useStudyPlanner } from "./useStudyPlanner";
 
 export interface StudyWizardProps extends StudyChangeEvents {
   readonly targetRevision: TargetRevisionSelection;
+  readonly revisionControls: React.ReactNode;
   readonly checkouts: readonly ProvisionerCheckoutInfo[];
   readonly onCancel: () => void;
   readonly onCreated: (scenario: ScenarioDetailRecord, campaign: ComparisonCampaignRecord | null) => void;
@@ -458,6 +459,10 @@ export function StudyWizard(props: StudyWizardProps) {
                   Sprawdź uwagi do translacji ({translation.diagnostics.length})
                 </button>
               )}
+              <details className="tl-wizard-target">
+                <summary>Wybierz rewizję do uruchomienia</summary>
+                {props.revisionControls}
+              </details>
               <StudyPlanQueue prefix="wizard" planner={planner} revision={revision} />
             </>
           )}

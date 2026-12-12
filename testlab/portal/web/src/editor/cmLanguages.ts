@@ -1,5 +1,3 @@
-import { javascript } from "@codemirror/lang-javascript";
-import { python } from "@codemirror/lang-python";
 import { StreamLanguage, type StreamParser } from "@codemirror/language";
 import type { Extension } from "@codemirror/state";
 
@@ -239,7 +237,7 @@ const yamlStreamParser: StreamParser<Record<string, never>> = {
 const mx3Language = StreamLanguage.define(mx3StreamParser);
 const yamlLanguage = StreamLanguage.define(yamlStreamParser);
 
-export function createLanguageExtension(language: FullmagEditorLanguage): Extension {
+export async function createLanguageExtension(language: FullmagEditorLanguage): Promise<Extension> {
   switch (language) {
     case "mx3":
       return mx3Language;
@@ -247,12 +245,16 @@ export function createLanguageExtension(language: FullmagEditorLanguage): Extens
       return yamlLanguage;
     case "typescript":
     case "tsx":
-      return javascript({ typescript: true, jsx: language === "tsx" });
     case "javascript":
-    case "jsx":
-      return javascript({ jsx: language === "jsx" });
+    case "jsx": {
+      const { javascript } = await import("@codemirror/lang-javascript");
+      return javascript({
+        typescript: language === "typescript" || language === "tsx",
+        jsx: language === "jsx" || language === "tsx",
+      });
+    }
     case "python":
-      return python();
+      return (await import("@codemirror/lang-python")).python();
     case "text":
       return [];
   }

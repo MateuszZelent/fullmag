@@ -63,4 +63,32 @@ test("the queue pages by stable time and id, searches the full history and keeps
     "ORDER BY created_at DESC, lab_run_id DESC LIMIT 51",
   ).all("2025-01-01T10:00:00.000Z", ids[2]!);
   assert.match(JSON.stringify(plan), /idx_lab_runs_created_id/);
+
+  const historyUrl = endpoint.replace("/runs", "/scenarios/" + id + "/history");
+  for (const invalid of ["sort=other", "direction=sideways", "limit=2.2", "offset=-1", "offset=nan"]) {
+    assert.equal((await fetch(historyUrl + "?" + invalid)).status, 400, invalid);
+  }
+  const created = await fetch(historyUrl + "?sort=created_at&direction=asc&offset=5&limit=1");
+  const history = await created.json() as { items: Array<{ lab_run_id: string }>; total: number };
+  assert.equal(history.total, 6);
+  assert.equal(history.items.length, 1);
+  assert.ok(!ids.includes(history.items[0]!.lab_run_id));
+
+  async function firstStreamChunk(query: string) {
+    const controller = new AbortController();
+    try {
+      const url = endpoint.replace("/runs", "/stream") + query;
+      const response = await fetch(url, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]) });
+      assert.equal(response.status, 200);
+      const reader = response.body!.getReader();
+      const chunk = await reader.read();
+      return new TextDecoder().decode(chunk.value);
+    } finally {
+      controller.abort();
+    }
+  }
+  assert.match(await firstStreamChunk(""), /^event: snapshot/);
+  const legacyList = t.mock.method(store, "listRuns");
+  assert.equal(await firstStreamChunk("?snapshot=0"), ": connected\n\n");
+  assert.equal(legacyList.mock.callCount(), 0, "limited clients never request the legacy run snapshot");
 });

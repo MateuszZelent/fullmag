@@ -27,7 +27,8 @@ export function useStudySubmission(events: StudyChangeEvents, dirty: boolean, on
   const locked = useRef(false);
   const message = useRef<HTMLDivElement>(null);
   const { onDirtyChange, onBusyChange } = events;
-  useEffect(() => onDirtyChange?.(dirty), [dirty, onDirtyChange]);
+  // Keep the recovery action mounted when the user briefly visits another tab.
+  useEffect(() => onDirtyChange?.(dirty || Boolean(partial)), [dirty, partial, onDirtyChange]);
   useEffect(() => {
     if (error) message.current?.focus();
   }, [error]);

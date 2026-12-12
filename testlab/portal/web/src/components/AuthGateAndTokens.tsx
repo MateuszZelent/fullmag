@@ -18,6 +18,7 @@ import type {
   WorkerType,
 } from "@testlab/contracts";
 import { ApiClientError, testlabApi } from "../api/client";
+import { rememberLoginRoute } from "../model/portalRoutes";
 import type { PortalTheme } from "../hooks/useTheme";
 
 export interface GitHubAuthGateProps {
@@ -67,6 +68,7 @@ export function GitHubAuthGate(props: GitHubAuthGateProps) {
 
         <a
           href="/api/auth/github/start"
+          onClick={() => rememberLoginRoute(window.location.search)}
           className="fm-button fm-button--primary tl-auth-cta"
           data-testid="github-login-button"
         >
