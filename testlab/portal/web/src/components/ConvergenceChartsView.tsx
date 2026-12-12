@@ -648,6 +648,11 @@ function CampaignResults(props: ConvergenceChartsViewProps) {
                   <p className="tl-surface-card__subtitle" role="status">
                     Nie ma potwierdzonej bazy dla tej wielkości. Wybierz przebieg z wiarygodnym pomiarem.
                   </p>
+                ) : comparison.channels.some(ch => ch.comparison_issue === "sweep_mismatch") ? (
+                  <p className="tl-surface-card__subtitle" role="status">
+                    Dla innych punktów przemiatania widać tylko pomiary. Aby porównać wyniki,
+                    wybierz bazę z tym samym parametrem, jednostką i wartością.
+                  </p>
                 ) : null}
                 {trajectoryDomain ? (
                   <TrajectoryPlots
@@ -675,7 +680,7 @@ function CampaignResults(props: ConvergenceChartsViewProps) {
                   Porównanie solverów ({comparison.channels.length})
                 </h4>
                 <p className="tl-surface-card__subtitle">
-                  Δ dotyczy wybranej wielkości względem bazy. Werdykt fizyki obejmuje całą próbę.
+                  Porównanie i Δ dotyczą wybranej wielkości względem bazy. Werdykt fizyki obejmuje całą próbę.
                 </p>
                 <div className="tl-table-scroll" tabIndex={0} role="region" aria-label="Tabela porównania solverów">
                   <table className="tl-table">
@@ -724,7 +729,7 @@ function CampaignResults(props: ConvergenceChartsViewProps) {
                                   {!noMetrics ? ` · Δ ${formatScientific(ch.delta_values[0], 4)}` : null}
                                 </div>
                               ) : null}
-                              {noMetrics ? <div>Brak porównywalnych próbek</div> : null}
+                              {noMetrics && !ch.comparison_issue ? <div>Brak porównywalnych próbek</div> : null}
                             </td>
                             <td className="tl-result-hardware">
                               <strong>{device.label}{precision ? ` · ${precision}` : ""}</strong>
@@ -743,10 +748,11 @@ function CampaignResults(props: ConvergenceChartsViewProps) {
                               ) : null}
                             </td>
                             <td>
-                              {ch.is_baseline ? "Baza" : noMetrics || ch.passed === null ? "Bez oceny" : (
+                              {ch.is_baseline ? "Baza" : ch.comparison_issue === "sweep_mismatch" ? (
+                                <span>Inny punkt przemiatania</span>
+                              ) : noMetrics || ch.passed === null ? "Bez oceny" : (
                                 <span className={`tl-pill tl-pill--${ch.passed ? "ok" : "danger"}`}>
-                                  {ch.passed ? "Zgodność" :
-                                    (ch.tolerance_budget_pct ?? 0) > 100 ? "Poza tolerancją" : "Niezaliczone"}
+                                  {ch.passed ? "Zgodność" : "Poza tolerancją"}
                                 </span>
                               )}
                             </td>

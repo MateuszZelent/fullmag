@@ -13221,6 +13221,33 @@ export class TestLabStore {
     const baselineDuration =
       baselineRun?.attempts[baselineRun.attempts.length - 1]?.solver_duration_ms ?? null;
 
+    // One chart has one reference. A fixed reference (e.g. an unswept oracle)
+    // applies to every point. A swept reference only applies at its own input.
+    const sweepPoint = (run: LabRunRecord) => {
+      const attempt = run.attempts.at(-1);
+      const spec = attempt?.requested_solver_spec ?? run.requested_solver_spec;
+      const name = spec?.sweep_param_name?.trim() || attempt?.sweep_param_name?.trim() || run.sweep_param_name?.trim();
+      const unit = spec?.sweep_param_unit?.trim() || null;
+      const value = spec?.sweep_param_numeric ?? null;
+      const label = spec?.sweep_param_value?.trim() || attempt?.sweep_param_value?.trim() || run.sweep_param_value?.trim();
+      return name || unit || value !== null || label ? { name, unit, value, label } : null;
+    };
+    const referencePoint = baselineRun && sweepPoint(baselineRun);
+    const matchesReferencePoint = (run: LabRunRecord) => {
+      if (!referencePoint || run === baselineRun) return true;
+      const point = sweepPoint(run);
+      if (!point || !referencePoint.name || referencePoint.name !== point.name || referencePoint.unit !== point.unit) {
+        return false;
+      }
+      // Input values are exact, even for femtosecond steps expressed in seconds.
+      // Without a declared unit the text can be the only record of the unit.
+      if (referencePoint.value !== null || point.value !== null) {
+        return Number.isFinite(referencePoint.value) && referencePoint.value === point.value &&
+          (referencePoint.unit !== null || referencePoint.label === point.label);
+      }
+      return Boolean(referencePoint.label && referencePoint.label === point.label);
+    };
+
     const channels: AlignedSeriesChannel[] = [];
     let baselineXValues: readonly number[] = [];
     for (const run of runs) {
@@ -13236,9 +13263,6 @@ export class TestLabStore {
         precision === "single" ? "FP32" : precision === "double" ? "FP64" : null,
       ].filter(Boolean).join(" ");
       const durationMs = attempt?.solver_duration_ms ?? null;
-      const canCompare = baselineRun !== null && !unqualifiedRuns.has(run.lab_run_id);
-      const runDisqualified =
-        unqualifiedRuns.has(run.lab_run_id) || run.fidelity_status === "diverged" || run.verdict !== "passed";
       const channelCommitSha =
         run.executed_commit_sha ?? run.target_commit ?? run.requested_commit_sha ?? null;
 
@@ -13257,6 +13281,10 @@ export class TestLabStore {
         baseline: { x: [0], y: [baselineScalar.actual] },
         candidate: { x: [0], y: [scalar.actual] },
       } : null);
+      // Qualified tolerance failures can still have other fields in agreement.
+      const runDisqualified = unqualifiedRuns.has(run.lab_run_id) || run.fidelity_status === "diverged";
+      const sweepMismatch = samples !== null && !runDisqualified && !matchesReferencePoint(run);
+      const canCompare = baselineRun !== null && !runDisqualified && !sweepMismatch;
       const comparison = canCompare && samples
         ? alignAndCompareSeries(samples.baseline, samples.candidate, { atol, rtol })
         : null;
@@ -13273,6 +13301,7 @@ export class TestLabStore {
         requested_device: execution.requested_device,
         requested_precision: execution.requested_precision,
         is_baseline: run.lab_run_id === baselineRun?.lab_run_id,
+        comparison_issue: sweepMismatch ? "sweep_mismatch" : null,
         x_values: xs,
         commit_sha: channelCommitSha,
         host_node_id: execution.host_node_id,

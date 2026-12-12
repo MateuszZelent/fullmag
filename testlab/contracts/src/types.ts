@@ -2022,6 +2022,7 @@ export interface AlignedSeriesChannel {
   readonly requested_device?: SolverDevice | null;
   readonly requested_precision?: SolverPrecision | null;
   readonly is_baseline: boolean;
+  readonly comparison_issue?: "sweep_mismatch" | null;
   /** Times for these trajectory and residual samples. Omitted by legacy responses. */
   readonly x_values?: readonly number[];
   readonly commit_sha?: string | null;
