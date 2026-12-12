@@ -128,17 +128,17 @@ Programowe przekazanie `[]` jawnie czyści listę; hostowa zmienna środowiskowa
 `FULLMAG_DEV_INCLUDE_UNTRACKED` nie ustala jej wartości.
 
 Launcher Docker DEV odczytuje compute capability hosta przez `nvidia-smi`
-i wybiera jeden cel rzeczywisty, np. `86-real` dla RTX 3070. Używa go do
-budowania zależności CUDA, Hypre, PETSc i libCEED oraz kompilacji FEM i FDM w usłudze
-tej samej grupy. Cel jest zapisany w argumentach buildu obrazu zależności
+i wybiera kanoniczną listę wykrytych celów rzeczywistych (np. `86-real` na hoście
+jednorodnym lub `75-real;86-real` na hoście heterogenicznym). Używa jej do
+budowania zależności CUDA, Hypre, PETSc i libCEED oraz kompilacji FEM, FDM i postprocessingu
+w usłudze tej samej grupy. Cel jest zapisany w argumentach buildu obrazu zależności
 i w `build.cuda_architectures` receiptu backendu.
 
-Jeśli sonda hosta jest niedostępna, potwierdź compute capability i ustaw
-`FULLMAG_DEV_CUDA_ARCHITECTURES=86-real` z właściwą wartością w procesie
-lub głównym `.env`. Build odmawia kompilacji bez potwierdzonego celu,
-przy rozbieżności z wynikiem sondy lub przy różnych compute capabilities
-widocznych GPU. Dotyczy to również kontenera uruchamianego bez dostępu do
-GPU. Przenośna macierz CUDA pozostaje dostępna w receptach kwalifikacji i wydania.
+Jeśli sonda hosta jest niedostępna lub chcesz świadomie zawęzić zestaw kart, ustaw
+`FULLMAG_DEV_CUDA_ARCHITECTURES=86-real` (lub listę np. `75-real;86-real`) w procesie
+lub głównym `.env`. Build odmawia kompilacji bez potwierdzonego celu albo przy celu
+spoza wykrytych architektur hosta. Dotyczy to również kontenera uruchamianego bez dostępu
+do GPU. Przenośna macierz CUDA pozostaje dostępna w receptach kwalifikacji i wydania.
 
 Restart backendu po zmianie wyłącznie `docs/`, frontendu lub plików testowych
 wykorzystuje istniejący pakiet: cache-hit porównuje `runtime_source_digest`

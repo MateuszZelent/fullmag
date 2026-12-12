@@ -1,6 +1,8 @@
 """Interpreted checks for the Docker DEV fast-loop behavior; no Cargo/Docker build."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -206,8 +208,23 @@ class AutoUntrackedTests(unittest.TestCase):
 
 
 class DevCudaArchitectureTests(unittest.TestCase):
-    def test_explicit_target_is_single_real_architecture(self):
-        for invalid in ("all", "auto", "86-virtual", "80-real;89-real", "89;rm -rf"):
+    def test_explicit_target_accepts_canonical_single_and_multi_real_architectures(self):
+        for valid in ("86-real", "75-real;86-real", "75-real;86-real;120-real"):
+            with self.subTest(valid=valid), mock.patch.dict(
+                os.environ, {backend.DEV_CUDA_ARCHITECTURES_ENV: valid},
+            ):
+                self.assertEqual(backend._dev_cuda_architectures(), valid)
+
+        for invalid in (
+            "all",
+            "auto",
+            "86-virtual",
+            "86-real;75-real",
+            "86-real;86-real",
+            "86-real;",
+            ";86-real",
+            "89;rm -rf",
+        ):
             with self.subTest(invalid=invalid), mock.patch.dict(
                 os.environ, {backend.DEV_CUDA_ARCHITECTURES_ENV: invalid},
             ):
@@ -215,18 +232,23 @@ class DevCudaArchitectureTests(unittest.TestCase):
                     backend._dev_cuda_architectures()
 
     def test_fem_and_fdm_receive_the_same_pinned_target_on_cpu_runtime(self):
-        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {
-            backend.DEV_CUDA_ARCHITECTURES_ENV: "86-real",
-            "FULLMAG_DOCKER_DEVICE_ACCESS": "cpu",
-        }), mock.patch.object(backend.subprocess, "run", side_effect=AssertionError("guest probed GPU")):
-            root = Path(directory)
-            native = {
-                "head_commit_full": "a" * 40, "source_snapshot_dirty": False,
-                "source_snapshot_sha256": "b" * 64,
-            }
-            environment = backend._build_environment(root, root, native, 1)
-            self.assertEqual(environment["FULLMAG_CUDA_ARCHITECTURES"], "86-real")
-            self.assertEqual(environment["FULLMAG_FDM_CUDA_ARCHITECTURES"], "86-real")
+        for target in ("86-real", "75-real;86-real"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {
+                backend.DEV_CUDA_ARCHITECTURES_ENV: target,
+                "FULLMAG_DOCKER_DEVICE_ACCESS": "cpu",
+            }), mock.patch.object(backend.subprocess, "run", side_effect=AssertionError("guest probed GPU")):
+                root = Path(directory)
+                native = {
+                    "head_commit_full": "a" * 40, "source_snapshot_dirty": False,
+                    "source_snapshot_sha256": "b" * 64,
+                }
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    environment = backend._build_environment(root, root, native, 1)
+                self.assertEqual(environment["FULLMAG_CUDA_ARCHITECTURES"], target)
+                self.assertEqual(environment["FULLMAG_FDM_CUDA_ARCHITECTURES"], target)
+                self.assertEqual(environment["FULLMAG_POSTPROCESS_CUDA_ARCHITECTURES"], target)
+                self.assertIn(f"target={target.replace(';', ',')}", stderr.getvalue())
 
     def test_missing_target_refuses_dev_compilation_but_preserves_release(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {
