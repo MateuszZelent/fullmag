@@ -9,6 +9,7 @@ import type {
 } from "@testlab/contracts";
 import {
   buildTargetRevisionPayload,
+  targetRevisionIssue,
   createDefaultTargetRevision,
   filterScenariosV2,
   getFreshnessVisualMeta,
@@ -188,6 +189,29 @@ describe("v2Helpers", () => {
     assert.equal(wtPayload.target_checkout, "wt-gpu-fix");
     assert.equal(wtPayload.target_dirty, true);
     assert.equal(wtPayload.target_commit, "c".repeat(40));
+  });
+
+  it("a local worktree never borrows a different station's commit or dirty flag", () => {
+    const local = {
+      checkout_id: "master", label: "Local checkout", path: "/app/main", branch: "master",
+      commit_sha: "a".repeat(40), dirty: false, node_id: null, compose_project: "fullmag-master",
+      is_main: true, running: true, healthy: true, frontend_port: 3197,
+    };
+    const remote = { ...local, node_id: "workstation", dirty: true, commit_sha: "b".repeat(40) };
+    const selection = { ...createDefaultTargetRevision(), kind: "worktree" as const, checkoutId: "master" };
+    const selected = buildTargetRevisionPayload(selection, [remote, local]);
+    assert.equal(selected.target_node_id, null);
+    assert.equal(selected.target_commit, local.commit_sha);
+    assert.equal(selected.target_dirty, false);
+    const external = buildTargetRevisionPayload({ ...selection, nodeId: remote.node_id }, [local, remote]);
+    assert.equal(external.target_node_id, remote.node_id);
+    assert.equal(external.target_commit, remote.commit_sha);
+    assert.equal(external.target_dirty, true);
+    assert.equal(buildTargetRevisionPayload(selection, [remote]).target_commit, null);
+    assert.ok(targetRevisionIssue(selection, [remote]));
+    assert.equal(targetRevisionIssue(selection, [remote, local]), null);
+    assert.ok(targetRevisionIssue({ ...selection, nodeId: "gone" }, [remote, local]));
+    assert.ok(targetRevisionIssue({ ...selection, kind: "branch", refName: " " }, []));
   });
 
   it("sorts scenario history cleanly by raw UTC timestamps, numeric durations, and verdict rank", () => {

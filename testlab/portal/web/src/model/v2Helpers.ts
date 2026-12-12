@@ -52,6 +52,20 @@ export interface TargetRevisionApiFields {
   readonly force_rerun: boolean;
 }
 
+export function targetRevisionIssue(selection: TargetRevisionSelection, checkouts: readonly ProvisionerCheckoutInfo[]) {
+  if (selection.kind === "commit_sha" && !isValidCommitSha(selection.commitSha)) {
+    return "Wskaż pełny identyfikator commita (40 znaków).";
+  }
+  if (selection.kind === "branch" && !selection.refName.trim()) {
+    return "Wpisz nazwę gałęzi albo wybierz ją z listy.";
+  }
+  if (selection.kind === "worktree" && !checkouts.some(c =>
+    c.checkout_id === selection.checkoutId && (c.node_id ?? "") === selection.nodeId)) {
+    return "Wybrana kopia robocza jest niedostępna. Sprawdź stację i źródła w ustawieniach celu.";
+  }
+  return null;
+}
+
 export function buildTargetRevisionPayload(
   selection: TargetRevisionSelection,
   checkouts: readonly ProvisionerCheckoutInfo[] = [],
@@ -100,7 +114,7 @@ export function buildTargetRevisionPayload(
   const matchedCheckout = checkouts.find(
     (c) =>
       c.checkout_id === selection.checkoutId &&
-      (!selection.nodeId || c.node_id === selection.nodeId),
+      (c.node_id ?? "") === selection.nodeId,
   );
   return {
     target_ref_kind: "worktree",

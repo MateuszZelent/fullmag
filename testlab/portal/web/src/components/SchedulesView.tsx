@@ -103,7 +103,7 @@ export function SchedulesView(props: SchedulesViewProps) {
             Harmonogramy cykliczne
           </h2>
           <p className="tl-surface-card__subtitle">
-            Klucz logicznego wystąpienia chroni przed duplikatami po restarcie portalu oraz nakładaniem się aktywnych zadań.
+            Hub sprawdza termin każdego zadania i pomija powtórzenia po restarcie.
           </p>
         </div>
         <button
@@ -188,6 +188,9 @@ export function SchedulesView(props: SchedulesViewProps) {
         </div>
       </div>
 
+      <p className="tl-surface-card__subtitle">
+        Środowisko <code>{props.selectedEnvId || "domyślne"}</code> · Kopia robocza <code>{props.selectedCheckout}</code>
+      </p>
       <button
         type="button"
         className="fm-button fm-button--primary"
@@ -204,44 +207,49 @@ export function SchedulesView(props: SchedulesViewProps) {
           Brak skonfigurowanych harmonogramów.
         </p>
       ) : (
-        <table className="tl-table">
-          <thead>
-            <tr>
-              <th>Harmonogram</th>
-              <th>Cel</th>
-              <th>Interwał / Strefa</th>
-              <th>Następne uruchomienie</th>
-              <th>Stan</th>
-            </tr>
-          </thead>
-          <tbody>
-            {props.schedules.map((sch) => (
-              <tr key={sch.schedule_id}>
-                <td>
-                  <strong>{sch.name}</strong>
-                  {sch.target_checkout ? (
-                    <div style={{ fontSize: 11, color: "var(--fm-text-muted)" }}>
-                      checkout: <code>{sch.target_checkout}</code>
-                    </div>
-                  ) : null}
-                </td>
-                <td><code>{sch.target_kind}:{sch.target_id}</code></td>
-                <td>co {sch.interval_minutes} min ({sch.timezone})</td>
-                <td style={{ fontFamily: "var(--fm-font-mono)", fontSize: 11 }}>{sch.next_run_at}</td>
-                <td>
-                  <button
-                    type="button"
-                    className={`tl-pill ${sch.enabled ? "tl-pill--ok" : ""}`}
-                    style={{ cursor: "pointer" }}
-                    onClick={() => void handleToggle(sch)}
-                  >
-                    {sch.enabled ? "Aktywny" : "Wstrzymany"}
-                  </button>
-                </td>
+        <div className="tl-table-wrap tl-resources-table" role="region" aria-label="Zapisane harmonogramy" tabIndex={0}>
+          <table className="tl-table">
+            <thead>
+              <tr>
+                <th scope="col">Harmonogram</th>
+                <th scope="col">Cel</th>
+                <th scope="col">Interwał / Strefa</th>
+                <th scope="col">Następne uruchomienie</th>
+                <th scope="col">Stan</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {props.schedules.map((sch) => (
+                <tr key={sch.schedule_id}>
+                  <td>
+                    <strong>{sch.name}</strong>
+                    {sch.target_checkout ? (
+                      <div style={{ fontSize: 11, color: "var(--fm-text-muted)" }}>
+                        Kopia robocza · <code>{sch.target_checkout}</code>
+                      </div>
+                    ) : null}
+                  </td>
+                  <td><code>{sch.target_kind}:{sch.target_id}</code></td>
+                  <td>co {sch.interval_minutes} min ({sch.timezone})</td>
+                  <td style={{ fontFamily: "var(--fm-font-mono)", fontSize: 11 }}>{sch.next_run_at}</td>
+                  <td>
+                    <button
+                      type="button"
+                      className={`tl-pill ${sch.enabled ? "tl-pill--ok" : ""}`}
+                      style={{ cursor: "pointer" }}
+                      aria-label={"Harmonogram " + sch.name}
+                      aria-pressed={sch.enabled}
+                      disabled={busy}
+                      onClick={() => void handleToggle(sch)}
+                    >
+                      {sch.enabled ? "Aktywny" : "Wstrzymany"}
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </div>
   );

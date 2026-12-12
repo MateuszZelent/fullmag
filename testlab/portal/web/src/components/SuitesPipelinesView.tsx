@@ -14,6 +14,7 @@ import type {
 import { testlabApi, type RemoteStatusResponse } from "../api/client";
 import {
   buildTargetRevisionPayload,
+  targetRevisionIssue,
   formatUtcDateTime,
   shortSha,
   testLevelLabel,
@@ -93,6 +94,8 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
   const handleRunSuite = async (suite: TestSuiteRecord) => {
     setBusy(true);
     try {
+      const issue = targetRevisionIssue(props.targetRevision, props.checkouts);
+      if (issue) return props.onError(issue);
       const revPayload = buildTargetRevisionPayload(props.targetRevision, props.checkouts);
       const res = await testlabApi.runSuite(suite.suite_id, {
         environment_id: props.selectedEnvId || null,
@@ -156,6 +159,8 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
   const handleRunPipeline = async (pipe: TestPipelineRecord) => {
     setBusy(true);
     try {
+      const issue = targetRevisionIssue(props.targetRevision, props.checkouts);
+      if (issue) return props.onError(issue);
       const revPayload = buildTargetRevisionPayload(props.targetRevision, props.checkouts);
       const res = await testlabApi.startPipelineRun(pipe.pipeline_id, {
         environment_id: props.selectedEnvId || null,
@@ -268,7 +273,7 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
         </button>
 
         {props.suites.length > 0 ? (
-          <div className="tl-table-wrap" style={{ marginBottom: 14 }}>
+          <div className="tl-table-wrap tl-resources-table" tabIndex={0} role="region" aria-label="Zestawy testów" style={{ marginBottom: 14 }}>
             <table className="tl-table">
               <thead>
                 <tr>
@@ -311,7 +316,7 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
         {props.suiteRuns.length > 0 ? (
           <>
             <h4 className="tl-section-kicker">Wykonania zestawów ({props.suiteRuns.length})</h4>
-            <div className="tl-table-wrap">
+            <div className="tl-table-wrap tl-resources-table" tabIndex={0} role="region" aria-label="Uruchomienia zestawów">
               <table className="tl-table" data-testid="suite-runs-table">
                 <thead>
                   <tr>
@@ -480,7 +485,7 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
         </div>
 
         {props.pipelines.length > 0 ? (
-          <div className="tl-table-wrap" style={{ marginBottom: 14 }}>
+          <div className="tl-table-wrap tl-resources-table" tabIndex={0} role="region" aria-label="Potoki testowe" style={{ marginBottom: 14 }}>
             <table className="tl-table">
               <thead>
                 <tr>
@@ -525,7 +530,7 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
         {props.pipelineRuns.length > 0 ? (
           <>
             <h4 className="tl-section-kicker">Wykonania pipeline’ów ({props.pipelineRuns.length})</h4>
-            <div className="tl-table-wrap">
+            <div className="tl-table-wrap tl-resources-table" tabIndex={0} role="region" aria-label="Uruchomienia potoków">
               <table className="tl-table">
                 <thead>
                   <tr>

@@ -6,7 +6,7 @@ import type {
 } from "@testlab/contracts";
 
 import { testlabApi } from "../api/client";
-import { buildTargetRevisionPayload, isValidCommitSha, type TargetRevisionSelection } from "../model/v2Helpers";
+import { buildTargetRevisionPayload, targetRevisionIssue, type TargetRevisionSelection } from "../model/v2Helpers";
 import { mergeStudyVariantsWithDefaults } from "../model/v3Helpers";
 import {
   definitionAssertionsForVersion, definitionRequiresOracle, type StudyLiveScriptDraft,
@@ -74,7 +74,7 @@ function VersionCampaign(props: StudyVariantsCampaignTabProps) {
   }, [versionId, version.manifest.assertions, live]);
 
   const revision = buildTargetRevisionPayload(props.targetRevision, props.checkouts);
-  const invalidCommit = revision.target_ref_kind === "commit_sha" && !isValidCommitSha(revision.target_commit ?? "");
+  const targetIssue = targetRevisionIssue(props.targetRevision, props.checkouts);
   const planner = useStudyPlanner({
     initial: () => planSettings(mergeStudyVariantsWithDefaults(version.default_variants), hasMx3),
     active: Boolean(sources), studyPy, reference, requiresOracle, scenarioId: scenario.scenario_id,
@@ -211,7 +211,7 @@ function VersionCampaign(props: StudyVariantsCampaignTabProps) {
               <input id="st-camp-title" className="tl-input" value={title} disabled={submission.busy}
                 placeholder="Automatycznie na podstawie planu i rewizji" onChange={event => setTitle(event.target.value)} />
             </label>
-            {invalidCommit && <p className="tl-plan-issue">Wskaż pełny identyfikator commita w ustawieniach celu.</p>}
+            {targetIssue && <p className="tl-plan-issue">{targetIssue}</p>}
             {submission.feedback}
             <div className="tl-plan-actions">
               <p className="tl-plan-help">
@@ -223,7 +223,7 @@ function VersionCampaign(props: StudyVariantsCampaignTabProps) {
                   <Save size={15} aria-hidden="true" /> {submission.action === "save" ? "Zapisywanie…" : "Zapisz nową wersję"}
                 </button>
                 <button type="button" className="fm-button fm-button--primary"
-                  disabled={!canSave || !runnable || invalidCommit} onClick={() => submit(true)} data-testid="study-launch-campaign-btn">
+                  disabled={!canSave || !runnable || Boolean(targetIssue)} onClick={() => submit(true)} data-testid="study-launch-campaign-btn">
                   <Play size={15} aria-hidden="true" /> {submission.action === "launch" ? "Uruchamianie…"
                     : runnable ? `Uruchom ${formatPolishCount(runnable, ["symulację", "symulacje", "symulacji"])}` : "Uruchom kampanię"}
                 </button>

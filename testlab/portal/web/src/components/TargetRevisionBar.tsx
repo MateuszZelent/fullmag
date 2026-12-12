@@ -21,6 +21,7 @@ import {
   formatUtcDateTime,
   isValidCommitSha,
   shortSha,
+  targetRevisionIssue,
   type TargetRevisionSelection,
 } from "../model/v2Helpers";
 
@@ -68,19 +69,16 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
     selectedEnv?.capabilities.includes("fullmag-checkout-provision"),
   );
 
-  // Deduplicate available nodes from runnerNodes and checkout list.
-  const availableNodes: readonly RunnerNodeRecord[] = props.nodes;
-  const activeNodeId =
-    value.nodeId ||
-    availableNodes.find((n) => n.status === "online")?.node_id ||
-    availableNodes[0]?.node_id ||
-    "";
-
-  const nodeCheckouts = activeNodeId
-    ? props.checkouts.filter((c) => !c.node_id || c.node_id === activeNodeId)
-    : props.checkouts;
-
-  const selectedCheckoutObj = nodeCheckouts.find((c) => c.checkout_id === value.checkoutId) ?? nodeCheckouts[0];
+  const availableNodes = new Map(props.nodes.map(node => [node.node_id, node.display_name +
+    (node.status !== "online" ? " · offline" : node.gpu_available ? " · GPU" : "")]));
+  for (const checkout of props.checkouts) {
+    const id = checkout.node_id ?? "";
+    if (!availableNodes.has(id)) availableNodes.set(id, id || "Stacja lokalna");
+  }
+  const activeNodeId = value.nodeId;
+  const nodeCheckouts = props.checkouts.filter(c => (c.node_id ?? "") === activeNodeId);
+  const selectedCheckoutObj = nodeCheckouts.find(c => c.checkout_id === value.checkoutId);
+  const issue = targetRevisionIssue(value, props.checkouts);
   const shaInvalid = value.kind === "commit_sha" && value.commitSha.trim().length > 0 && !isValidCommitSha(value.commitSha);
 
   return (
@@ -89,7 +87,7 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
       data-testid="target-revision-bar"
     >
       <div className="tl-revision-bar__row">
-        <span className="tl-revision-bar__label">Cel rewizji:</span>
+        <span className="tl-revision-bar__label">Cel rewizji</span>
         <div
           className="tl-segmented"
           role="group"
@@ -104,16 +102,12 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
               data-testid={`target-mode-${mode.kind}`}
               onClick={() => {
                 if (mode.kind === "worktree") {
-                  const firstNode = activeNodeId;
-                  const firstCo =
-                    (firstNode
-                      ? props.checkouts.find((c) => c.node_id === firstNode)
-                      : props.checkouts[0]) ?? props.checkouts[0];
+                  const first = selectedCheckoutObj ?? nodeCheckouts[0] ?? props.checkouts[0];
                   onChange({
                     ...value,
                     kind: "worktree",
-                    nodeId: firstNode,
-                    checkoutId: firstCo?.checkout_id ?? value.checkoutId ?? "master",
+                    nodeId: first?.node_id ?? "",
+                    checkoutId: first?.checkout_id ?? "",
                   });
                 } else {
                   onChange({ ...value, kind: mode.kind });
@@ -132,7 +126,7 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
             style={{ minHeight: 26, paddingInline: 8, fontSize: 11, marginLeft: "auto" }}
             disabled={props.syncingRemote}
             onClick={props.onSyncRemote}
-            title="Synchronizuj stan gałęzi i PR z remote"
+            title="Synchronizuj gałęzie i PR z GitHubem"
             data-testid="revision-bar-sync-btn"
           >
             <RefreshCw
@@ -140,7 +134,7 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
               className={props.syncingRemote ? "tl-spin" : undefined}
               aria-hidden="true"
             />
-            <span>{props.syncingRemote ? "Synchronizacja…" : "Sync remote"}</span>
+            <span>{props.syncingRemote ? "Synchronizacja…" : "Synchronizuj"}</span>
           </button>
         ) : null}
       </div>
@@ -168,7 +162,7 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
               </>
             ) : (
               <span className="tl-revision-summary__muted">
-                Rozwiąże aktualny SHA zdalnego <code>origin/master</code> przy zleceniu. Kliknij „Sync remote”, aby odświeżyć podgląd.
+                Rozwiąże aktualny SHA zdalnego <code>origin/master</code> przy zleceniu. Wybierz „Synchronizuj”, aby odświeżyć podgląd.
               </span>
             )}
           </div>
@@ -179,7 +173,7 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
               <select
                 className="tl-select tl-input--mono"
                 style={{ flex: "1 1 220px", maxWidth: 340 }}
-                aria-label="Wybierz gałąź lub PR z remote"
+                aria-label="Wybierz gałąź lub PR z GitHuba"
                 data-testid="target-branch-select"
                 value={
                   branches.some((b) => b.ref_name === value.refName) ||
@@ -188,9 +182,7 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
                     : "__custom__"
                 }
                 onChange={(e) => {
-                  if (e.target.value !== "__custom__") {
-                    onChange({ ...value, refName: e.target.value });
-                  }
+                  onChange({ ...value, refName: e.target.value === "__custom__" ? "" : e.target.value });
                 }}
               >
                 {branches.length > 0 ? (
@@ -260,24 +252,18 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
               value={activeNodeId}
               onChange={(e) => {
                 const nextNode = e.target.value;
-                const firstCo = props.checkouts.find((c) => c.node_id === nextNode);
+                const firstCo = props.checkouts.find(c => (c.node_id ?? "") === nextNode);
                 onChange({
                   ...value,
                   nodeId: nextNode,
-                  checkoutId: firstCo?.checkout_id ?? "master",
+                  checkoutId: firstCo?.checkout_id ?? "",
                 });
               }}
             >
-              {availableNodes.length === 0 ? (
-                <option value="">Brak podłączonych stacji provisionera</option>
-              ) : (
-                availableNodes.map((n) => (
-                  <option key={n.node_id} value={n.node_id}>
-                    {n.display_name} ({n.status === "online" ? "online" : "offline"}
-                    {n.gpu_available ? " · GPU" : ""})
-                  </option>
-                ))
+              {!availableNodes.has(activeNodeId) && (
+                <option value={activeNodeId}>{activeNodeId ? activeNodeId + " · niedostępna" : "Wybierz stację"}</option>
               )}
+              {Array.from(availableNodes, ([id, label]) => <option key={id} value={id}>{label}</option>)}
             </select>
 
             <FolderGit2 size={13} aria-hidden="true" />
@@ -286,20 +272,16 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
               style={{ flex: "1 1 220px", maxWidth: 320 }}
               aria-label="Wybierz lokalny checkout / worktree"
               data-testid="card-checkout-select"
-              value={value.checkoutId || selectedCheckoutObj?.checkout_id || "master"}
+              value={value.checkoutId}
               onChange={(e) => onChange({ ...value, checkoutId: e.target.value })}
             >
-              {nodeCheckouts.length === 0 ? (
-                <option value="master">master (brak aktywnego provisionera)</option>
-              ) : (
-                nodeCheckouts.map((c) => (
-                  <option key={`${c.node_id ?? "n"}:${c.checkout_id}`} value={c.checkout_id}>
-                    {c.checkout_id} · {c.branch} ({shortSha(c.commit_sha)}
-                    {c.dirty ? " · DIRTY" : ""}
-                    {c.healthy ? " · online" : ""})
-                  </option>
-                ))
-              )}
+              {!selectedCheckoutObj && <option value={value.checkoutId}>{value.checkoutId
+                ? value.checkoutId + " · niedostępna" : "Brak dostępnych kopii"}</option>}
+              {nodeCheckouts.map(c => (
+                <option key={c.checkout_id} value={c.checkout_id}>
+                  {c.checkout_id} · {c.branch} ({shortSha(c.commit_sha)}{c.dirty ? " · lokalne zmiany" : ""})
+                </option>
+              ))}
             </select>
 
             {selectedCheckoutObj?.dirty ? (
@@ -309,12 +291,14 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
                 data-testid="target-worktree-dirty-badge"
               >
                 <AlertTriangle size={11} aria-hidden="true" />
-                DIRTY (lokalna migawka)
+                Lokalne zmiany
               </span>
             ) : null}
           </div>
         )}
       </div>
+
+      {issue && !shaInvalid && <p className="tl-field-error" role="status">{issue}</p>}
 
       {/* Execution environment, solver lane, provision mode & force_rerun */}
       <div className="tl-revision-bar__exec-row">
@@ -356,7 +340,7 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
               <option value="fdm_gpu">FDM GPU</option>
               <option value="fem_cpu">FEM CPU</option>
               <option value="fem_gpu">FEM GPU</option>
-              <option value="auto">Auto (provenance)</option>
+              <option value="auto">Automatyczny</option>
             </select>
           </label>
         ) : null}

@@ -43,7 +43,7 @@ import {
 } from "../model/studyStudioModel";
 import {
   evidenceTierLabel,
-  isValidCommitSha,
+  targetRevisionIssue,
   laneLabel,
   productAreaLabel,
   purposeLabel,
@@ -159,7 +159,7 @@ function formatCompactRevisionLabel(
   if (rev.kind === "commit_sha") {
     return rev.commitSha ? `SHA ${rev.commitSha.slice(0, 8)}` : "SHA (brak)";
   }
-  return rev.checkoutId ? `Worktree: ${rev.checkoutId}` : "Worktree";
+  return [rev.nodeId, rev.checkoutId].filter(Boolean).join(" · ") || "Kopia robocza";
 }
 
 function summarizeAssertion(a: ScenarioAssertion): string {
@@ -234,9 +234,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
         v.version_id !== scenario.active_version_id && v.qualification_status === "qualified",
     );
 
-  const shaBlocked =
-    props.targetRevision.kind === "commit_sha" &&
-    !isValidCommitSha(props.targetRevision.commitSha);
+  const targetIssue = targetRevisionIssue(props.targetRevision, props.checkouts ?? []);
 
   const showLaneSelector =
     scenario.mode === "solver_headless" &&
@@ -338,7 +336,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
             {!(isPhysical && effectiveSubTab === "variants") && (
               <button type="button" className="fm-button fm-button--primary"
                 aria-label={isPhysical ? "Uruchom badanie – skonfiguruj warianty" : "Uruchom test"}
-                disabled={props.queueing || (!isPhysical && (shaBlocked || changed))}
+                disabled={props.queueing || (!isPhysical && (Boolean(targetIssue) || changed))}
                 onClick={() => isPhysical ? handleSelectFocus({ kind: "variants" }) : props.onEnqueueRun(version.version_id)}
                 data-testid="card-enqueue-run-btn">
                 <Play size={15} aria-hidden="true" /> {props.queueing ? "Kolejkowanie…" : "Uruchom"}
@@ -367,7 +365,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
             onClick={() => setDisclosure(old => old === "target" ? null : "target")}
             data-testid="study-header-revision-chip">
             <GitCommitHorizontal size={16} aria-hidden="true" />
-            <span>Cel · {formatCompactRevisionLabel(props.targetRevision, props.remoteStatus)}
+            <span>Cel · {targetIssue ? "Sprawdź ustawienia" : formatCompactRevisionLabel(props.targetRevision, props.remoteStatus)}
               {props.targetRevision.forceRerun ? " · bez pamięci podręcznej" : ""}</span>
             <ChevronDown size={14} aria-hidden="true" />
           </button>

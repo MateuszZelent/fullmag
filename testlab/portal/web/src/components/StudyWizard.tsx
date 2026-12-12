@@ -13,7 +13,7 @@ import ANISENERGY_PY from "../../../../adapters/fullmag-scenarios/anisenergy-par
 import REGIONAL_PY from "../../../../adapters/fullmag-scenarios/regional-exchange-spatial-convergence/scenario.py?raw";
 import REGIONAL_OBSERVABLES from "../../../../adapters/fullmag-scenarios/regional-exchange-spatial-convergence/observables.py?raw";
 import { testlabApi } from "../api/client";
-import { buildTargetRevisionPayload, isValidCommitSha, type TargetRevisionSelection } from "../model/v2Helpers";
+import { buildTargetRevisionPayload, targetRevisionIssue, type TargetRevisionSelection } from "../model/v2Helpers";
 import {
   appendWizardOraclePreset, buildAssertionsFromWizardCriteria, createDefaultStudyVariants, createMx3TranslationScope,
   getWizardSteps, mx3ExpectsToWizardCriteria, readWizardPreset, replaceWizardMx3Criteria, resolveWizardSourceSwitch,
@@ -146,7 +146,7 @@ export function StudyWizard(props: StudyWizardProps) {
   });
   const busy = translating || submission.busy;
   const revision = buildTargetRevisionPayload(props.targetRevision, props.checkouts);
-  const invalidCommit = revision.target_ref_kind === "commit_sha" && !isValidCommitSha(revision.target_commit ?? "");
+  const targetIssue = targetRevisionIssue(props.targetRevision, props.checkouts);
   const id = studyId(draft.id, draft.title);
   const identityIssue = metadataIssue(draft, id);
   const invalidRow = rows.findIndex(row => wizardCriterionIssue(row, draft.kind));
@@ -453,7 +453,7 @@ export function StudyWizard(props: StudyWizardProps) {
                 <button type="button" className="fm-button fm-button--secondary" onClick={() => showStep(0)}>Edytuj źródło</button>
               </div>
               {sourceIssue && <p className="tl-plan-issue" role="alert">{sourceIssue}</p>}
-              {invalidCommit && <p className="tl-plan-issue">Przed uruchomieniem wskaż pełny identyfikator commita.</p>}
+              {targetIssue && <p className="tl-plan-issue">{targetIssue}</p>}
               {translation && translation.diagnostics.length > 0 && (
                 <button type="button" className="fm-button fm-button--secondary" onClick={() => showStep(1)}>
                   Sprawdź uwagi do translacji ({translation.diagnostics.length})
@@ -491,7 +491,7 @@ export function StudyWizard(props: StudyWizardProps) {
                 <Save size={14} aria-hidden="true" />{submission.action === "save" ? "Zapisywanie…" : "Zapisz badanie"}
               </button>
               <button type="button" className="fm-button fm-button--primary"
-                disabled={!canSave || !planner.plan?.runnable_simulations || invalidCommit}
+                disabled={!canSave || !planner.plan?.runnable_simulations || Boolean(targetIssue)}
                 onClick={() => finish(true)} data-testid="wizard-launch-campaign-btn">
                 <Play size={14} aria-hidden="true" />{submission.action === "launch" ? "Uruchamianie…" : "Zapisz i uruchom"}
               </button>

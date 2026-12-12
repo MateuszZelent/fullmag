@@ -13,6 +13,7 @@
 @import "./navigation.css" layer(tl-overrides);
 @import "./catalog.css" layer(tl-overrides);
 @import "./studio.css" layer(tl-overrides);
+@import "./resources.css" layer(tl-overrides);
 @import "./queue.css" layer(tl-overrides);
 @import "./definition.css" layer(tl-overrides);
 @import "./wizard.css" layer(tl-overrides);

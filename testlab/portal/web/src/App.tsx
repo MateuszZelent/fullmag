@@ -212,7 +212,7 @@ export function App() {
   const [provisionerAvailable, setProvisionerAvailable] = useState(false);
   const [provisionerReason, setProvisionerReason] = useState<string | undefined>(undefined);
   const [checkouts, setCheckouts] = useState<ProvisionerCheckoutInfo[]>([]);
-  const [selectedCheckout, setSelectedCheckout] = useState<string>("");
+  const selectedCheckout = targetRevision.kind === "worktree" ? targetRevision.checkoutId : null;
   const [provisionMode, setProvisionMode] = useState<"reuse_or_build" | "rebuild">("reuse_or_build");
 
   // Selection & Study Studio state
@@ -446,8 +446,7 @@ export function App() {
       selectLeftSection(mode);
       setDraftState(createNeutralDraftState(mode, route.view === "draft" ? route.scope : undefined));
       setCenterTab(route.view);
-      const env = resolveCompatibleEnvironment(environments, mode, null, "");
-      if (env) setSelectedEnvId(env.environment_id);
+      setSelectedEnvId(prev => resolvePreferredEnvironmentId(environments, mode, prev));
     } else if (route.view === "solver_headless" || route.view === "ui") {
       const mode = route.view;
       selectLeftSection(mode);
@@ -604,11 +603,6 @@ export function App() {
       setProvisionerReason("reason" in provData ? provData.reason : undefined);
       const discoveredCheckouts = provData.checkouts ?? [];
       setCheckouts(discoveredCheckouts);
-      setSelectedCheckout((prev) => {
-        if (prev && discoveredCheckouts.some((c) => c.checkout_id === prev)) return prev;
-        const healthyFirst = discoveredCheckouts.find((c) => c.healthy);
-        return healthyFirst?.checkout_id ?? discoveredCheckouts[0]?.checkout_id ?? "master";
-      });
       setSelectedScenario((prev) => {
         if (!prev) return prev;
         const freshItem = scenarioData.find((s) => s.scenario_id === prev.scenario_id);
@@ -616,9 +610,8 @@ export function App() {
       });
       setHistoryRefreshNonce((n) => n + 1);
 
-      setSelectedEnvId((prev) =>
-        resolvePreferredEnvironmentId(envData, activeModeRef.current, prev),
-      );
+      setSelectedEnvId(prev => envData.some(env => env.environment_id === prev)
+        ? prev : resolvePreferredEnvironmentId(envData, activeModeRef.current, prev));
       setInitialPortalLoaded(true);
     } catch (error) {
       if (error instanceof ApiClientError && error.status === 401 && error.code === "AUTH_REQUIRED") {
@@ -1676,7 +1669,7 @@ export function App() {
         suites={suites}
         pipelines={pipelines}
         selectedEnvId={selectedEnvId}
-        selectedCheckout={selectedCheckout}
+        selectedCheckout={selectedCheckout ?? checkouts.find(c => c.healthy)?.checkout_id ?? checkouts[0]?.checkout_id ?? "master"}
         onRefresh={() => void refreshPortal()}
         onNotice={notify}
         onError={reportProblem}
@@ -1690,14 +1683,10 @@ export function App() {
         provisionerReason={provisionerReason}
         checkouts={checkouts}
         selectedCheckout={selectedCheckout}
+        selectedNode={targetRevision.nodeId}
+        selectedEnvironment={selectedEnvId}
         onSelectCheckout={(checkoutId, nodeId) => {
-          setSelectedCheckout(checkoutId);
-          setTargetRevision((prev) => ({
-            ...prev,
-            kind: "worktree",
-            checkoutId,
-            nodeId: nodeId ?? prev.nodeId,
-          }));
+          setTargetRevision(prev => ({ ...prev, kind: "worktree", checkoutId, nodeId }));
         }}
         onSelectEnvironment={setSelectedEnvId}
         onRefresh={() => void refreshPortal()}
