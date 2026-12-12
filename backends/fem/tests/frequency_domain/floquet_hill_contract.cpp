@@ -14,6 +14,7 @@
 #include <complex>
 #include <exception>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -159,9 +160,9 @@ bool autonomous_orbit_has_explicit_goldstone_mode()
 {
     using namespace fullmag::fem::nonlinear;
     constexpr double field_z_a_per_m = 2000.0;
-    constexpr double cone_angle_rad = 0.37;
+    constexpr std::array<double, 3> cone_angles{
+        0.37, kTwoPi / 6.0, 53.0 * kTwoPi / 360.0};
     const double omega_rad_s = kGamma0 * field_z_a_per_m;
-    const auto orbit = circular_orbit(cone_angle_rad);
     std::array<double, kPhaseCount> phases{};
     for (std::size_t phase = 0u; phase < kPhaseCount; ++phase) {
         phases[phase] = kTwoPi * static_cast<double>(phase) /
@@ -170,40 +171,175 @@ bool autonomous_orbit_has_explicit_goldstone_mode()
     const double alpha[1]{0.0};
     const double zero_drive[3]{0.0, 0.0, 0.0};
     StaticField field{{0.0, 0.0, field_z_a_per_m}};
-
-    FloquetHillProblem problem{};
-    problem.spin_count = 1u;
-    problem.phase_count = kPhaseCount;
-    problem.hill_harmonics = 2u;
-    problem.num_exponents = 2u;
-    problem.phase_rad = phases.data();
-    problem.orbit_m_aos = orbit.data();
-    problem.alpha_by_spin = alpha;
-    problem.gamma0_m_per_a_s = kGamma0;
-    problem.angular_frequency_rad_s = omega_rad_s;
-    problem.orbit_kind = FloquetHillOrbitKind::conservative_2a;
-    std::copy_n(zero_drive, 3u, problem.drive_cos_a_per_m_xyz.data());
-    std::copy_n(zero_drive, 3u, problem.drive_sin_a_per_m_xyz.data());
-    problem.field = {&field, evaluate_static_field};
-
-    FloquetHillResult result{};
-    std::array<char, 512> error{};
-    const auto status = solve_floquet_hill(problem, &result, error.data(), error.size());
     bool passed = true;
-    passed &= check(status == FloquetHillStatus::success, error.data());
-    passed &= check(result.certified, "autonomous HBM result must be certified");
-    passed &= check(result.orbit_residual_valid,
-                    "autonomous orbit must pass the independent full Gilbert residual");
-    passed &= check(result.hill_residual_valid,
-                    "autonomous HBM eigenpairs must pass their Hill residual");
-    passed &= check(result.replica_convergence_valid,
-                    "autonomous HBM spectrum must pass the K-to-K+1 replica/convergence check");
-    passed &= check(result.goldstone_checked && result.goldstone_valid,
-                    "2A alone must certify the autonomous unit multiplier");
-    passed &= check(result.goldstone_multiplier_distance < problem.goldstone_multiplier_tol,
-                    "the autonomous Goldstone multiplier must be close to one");
-    if (!passed) {
-        report_diagnostics("autonomous 2A", status, result, error.data());
+    for (std::size_t angle_index = 0u; angle_index < cone_angles.size(); ++angle_index) {
+        const double cone_angle_rad = cone_angles[angle_index];
+        const auto orbit = circular_orbit(cone_angle_rad);
+        FloquetHillProblem problem{};
+        problem.spin_count = 1u;
+        problem.phase_count = kPhaseCount;
+        problem.hill_harmonics = 2u;
+        problem.num_exponents = 2u;
+        problem.phase_rad = phases.data();
+        problem.orbit_m_aos = orbit.data();
+        problem.alpha_by_spin = alpha;
+        problem.gamma0_m_per_a_s = kGamma0;
+        problem.angular_frequency_rad_s = omega_rad_s;
+        problem.orbit_kind = FloquetHillOrbitKind::conservative_2a;
+        std::copy_n(zero_drive, 3u, problem.drive_cos_a_per_m_xyz.data());
+        std::copy_n(zero_drive, 3u, problem.drive_sin_a_per_m_xyz.data());
+        problem.field = {&field, evaluate_static_field};
+
+        FloquetHillResult result{};
+        std::array<char, 512> error{};
+        const auto status = solve_floquet_hill(problem, &result, error.data(), error.size());
+        passed &= check(status == FloquetHillStatus::success, error.data());
+        passed &= check(result.certified, "autonomous HBM result must be certified");
+        passed &= check(result.orbit_residual_valid,
+                        "autonomous orbit must pass the independent full Gilbert residual");
+        passed &= check(result.hill_residual_valid,
+                        "autonomous HBM eigenpairs must pass their Hill residual");
+        passed &= check(result.replica_convergence_valid,
+                        "autonomous HBM spectrum must pass the K-to-K+1 replica/convergence check");
+        passed &= check(result.goldstone_checked && result.goldstone_valid,
+                        "2A alone must certify the autonomous unit multiplier");
+        passed &= check(result.goldstone_multiplier_distance < problem.goldstone_multiplier_tol,
+                        "the autonomous Goldstone multiplier must be close to one");
+        if (angle_index == 2u) {
+            passed &= check(result.multipliers.size() == 2u,
+                            "the 53-degree Larmor orbit must publish both leading multipliers");
+            for (const auto multiplier : result.multipliers) {
+                passed &= check(std::abs(multiplier - std::complex<double>{1.0, 0.0}) <=
+                                    problem.goldstone_multiplier_tol,
+                                "both 53-degree Larmor multipliers must satisfy the Goldstone tolerance");
+            }
+        }
+        if (!passed) {
+            char case_name[96]{};
+            std::snprintf(case_name, sizeof(case_name),
+                          "autonomous 2A cone %.1f deg", cone_angle_rad * 360.0 / kTwoPi);
+            report_diagnostics(case_name, status, result, error.data());
+        }
+    }
+    return passed;
+}
+
+Vec3 larmor_magnetization(double cone_angle_rad, double phase_rad)
+{
+    const double sine = std::sin(cone_angle_rad);
+    return {sine * std::cos(phase_rad), sine * std::sin(phase_rad),
+            std::cos(cone_angle_rad)};
+}
+
+void larmor_tangent_frame(
+    double cone_angle_rad,
+    double phase_rad,
+    Vec3 &e_theta,
+    Vec3 &e_phi)
+{
+    const double sine = std::sin(cone_angle_rad);
+    const double cosine = std::cos(cone_angle_rad);
+    e_theta = {cosine * std::cos(phase_rad), cosine * std::sin(phase_rad), -sine};
+    e_phi = {-std::sin(phase_rad), std::cos(phase_rad), 0.0};
+}
+
+Vec3 larmor_rhs(const Vec3 &magnetization, const Vec3 &field) noexcept
+{
+    return (-kGamma0) * cross(magnetization, field);
+}
+
+double larmor_phase_vector_relative_residual(
+    double cone_angle_rad,
+    bool subtract_connection)
+{
+    constexpr std::size_t sample_count = 32u;
+    constexpr double phase_step = 1.0e-4;
+    constexpr double difference_step = 1.0e-6;
+    constexpr double field_z_a_per_m = 2000.0;
+    const double omega = kGamma0 * field_z_a_per_m;
+    const Vec3 field{0.0, 0.0, field_z_a_per_m};
+    double maximum_relative_residual = 0.0;
+    for (std::size_t sample = 0u; sample < sample_count; ++sample) {
+        const double phase = kTwoPi * static_cast<double>(sample) /
+            static_cast<double>(sample_count);
+        const Vec3 m = larmor_magnetization(cone_angle_rad, phase);
+        const Vec3 rhs = larmor_rhs(m, field);
+        Vec3 e1{};
+        Vec3 e2{};
+        Vec3 e1_minus{};
+        Vec3 e2_minus{};
+        Vec3 e1_plus{};
+        Vec3 e2_plus{};
+        larmor_tangent_frame(cone_angle_rad, phase, e1, e2);
+        larmor_tangent_frame(cone_angle_rad, phase - phase_step, e1_minus, e2_minus);
+        larmor_tangent_frame(cone_angle_rad, phase + phase_step, e1_plus, e2_plus);
+        const Vec3 de1_dt = (omega / (2.0 * phase_step)) * (e1_plus - e1_minus);
+        const Vec3 de2_dt = (omega / (2.0 * phase_step)) * (e2_plus - e2_minus);
+        const double connection[2][2]{
+            {dot(e1, de1_dt), dot(e1, de2_dt)},
+            {dot(e2, de1_dt), dot(e2, de2_dt)},
+        };
+        const Vec3 basis[2]{e1, e2};
+        double generator[2][2]{};
+        for (std::size_t column = 0u; column < 2u; ++column) {
+            const Vec3 plus = larmor_rhs(m + difference_step * basis[column], field);
+            const Vec3 minus = larmor_rhs(m - difference_step * basis[column], field);
+            const Vec3 derivative = (1.0 / (2.0 * difference_step)) * (plus - minus);
+            generator[0][column] = dot(e1, derivative);
+            generator[1][column] = dot(e2, derivative);
+        }
+        const auto phase_vector = [&](double theta) {
+            const Vec3 state = larmor_magnetization(cone_angle_rad, theta);
+            const Vec3 state_rhs = larmor_rhs(state, field);
+            Vec3 first{};
+            Vec3 second{};
+            larmor_tangent_frame(cone_angle_rad, theta, first, second);
+            return std::array<double, 2>{dot(first, state_rhs), dot(second, state_rhs)};
+        };
+        const auto phase_minus = phase_vector(phase - phase_step);
+        const auto phase_plus = phase_vector(phase + phase_step);
+        const std::array<double, 2> phase_mode{
+            dot(e1, rhs), dot(e2, rhs)};
+        const std::array<double, 2> phase_derivative{
+            omega * (phase_plus[0] - phase_minus[0]) / (2.0 * phase_step),
+            omega * (phase_plus[1] - phase_minus[1]) / (2.0 * phase_step),
+        };
+        const double connection_sign = subtract_connection ? -1.0 : 1.0;
+        double residual_squared = 0.0;
+        for (std::size_t row = 0u; row < 2u; ++row) {
+            double predicted_derivative = 0.0;
+            for (std::size_t column = 0u; column < 2u; ++column) {
+                predicted_derivative +=
+                    (generator[row][column] + connection_sign * connection[row][column]) *
+                    phase_mode[column];
+            }
+            const double residual = phase_derivative[row] - predicted_derivative;
+            residual_squared += residual * residual;
+        }
+        const double phase_mode_norm = std::hypot(phase_mode[0], phase_mode[1]);
+        const double scale = omega * phase_mode_norm;
+        if (!(scale > 0.0) || !std::isfinite(scale)) {
+            return std::numeric_limits<double>::infinity();
+        }
+        maximum_relative_residual = std::max(
+            maximum_relative_residual, std::sqrt(residual_squared) / scale);
+    }
+    return maximum_relative_residual;
+}
+
+bool larmor_phase_vector_requires_connection_subtraction()
+{
+    constexpr double cone_angles[]{kTwoPi / 6.0, 53.0 * kTwoPi / 360.0};
+    bool passed = true;
+    for (const double cone_angle_rad : cone_angles) {
+        const double correct_residual =
+            larmor_phase_vector_relative_residual(cone_angle_rad, true);
+        const double inverted_residual =
+            larmor_phase_vector_relative_residual(cone_angle_rad, false);
+        passed &= check(correct_residual < 1.0e-8,
+                        "the independently assembled subtracted connection must preserve the phase vector");
+        passed &= check(inverted_residual > 0.9,
+                        "an inverted connection must fail the sampled phase-vector residual");
     }
     return passed;
 }
@@ -463,12 +599,18 @@ int main(int argc, char **argv)
         return 2;
     }
     const bool autonomous_passed = autonomous_orbit_has_explicit_goldstone_mode();
+    const bool phase_vector_passed = larmor_phase_vector_requires_connection_subtraction();
     const bool driven_passed = driven_lab_phase_orbit_does_not_claim_goldstone();
     const bool fixed_q_passed =
         fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma();
     const bool periodic_cell_passed =
         periodic_cell_driven_orbit_keeps_signed_q_and_never_claims_goldstone();
-    return autonomous_passed && driven_passed && fixed_q_passed && periodic_cell_passed ? 0 : 1;
+    const bool passed = autonomous_passed && phase_vector_passed && driven_passed &&
+        fixed_q_passed && periodic_cell_passed;
+    if (passed) {
+        std::fprintf(stdout, "PASS: fem_floquet_hill_phase_vector_and_multipliers\n");
+    }
+    return passed ? 0 : 1;
 #else
     (void)argc;
     (void)argv;

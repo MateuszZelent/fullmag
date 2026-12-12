@@ -247,6 +247,8 @@ implementacja przyjmuje stałe odstrojenie.
 | $\Delta_\perp$ | Laplasjan na przekroju. | $\mathrm{m^{-2}}$ |
 | $\ell$ | Całkowity indeks przesunięcia reprezentacji. | $1$ |
 | $W^\mathsf T\dot W$ | Koneksja czasowa okresowego repera. | $\mathrm{s^{-1}}$ |
+| $\mathbf v_{\rm phase}$ | Współrzędne styczne wektora przesunięcia fazy autonomicznej orbity. | $\mathrm{s^{-1}}$ |
+| $\dot{\mathbf v}_{\rm phase}$ | Pochodna czasowa współrzędnych wektora fazowego. | $\mathrm{s^{-2}}$ |
 | $\mathsf B$ | Generator rezonansowej pary po odjęciu wspólnego obrotu. | $\mathrm{s^{-1}}$ |
 | $\Gamma_1$ | Tłumienie amplitudy pierwszej wstęgi. | $\mathrm{s^{-1}}$ |
 | $\Gamma_2$ | Tłumienie amplitudy drugiej wstęgi. | $\mathrm{s^{-1}}$ |
@@ -330,18 +332,27 @@ Warunek zakłada rozdzieloną parę i stałe tłumienia. W pobliżu wielu
 pokrywających się rezonansów analizuje się widmo Hilla.
 
 `fullmag.analysis.floquet_stability_crossings(artifact_folder)` czyta
-zakończony artefakt `fullmag.floquet_stability.v1`. W każdym podpisanym
-sektorze $\mathbf Q$ porównuje wiodący wzrost z rozdzielczością znaku
-podaną przez solver. Zwraca oba końce każdego przedziału o przeciwnych
-rozstrzygniętych znakach, wraz z indeksami i certyfikatami oryginalnych
-punktów. Nierozstrzygnięte punkty mogą znaleźć się wewnątrz przedziału.
-Kolejność kontynuacji stosuje indeks przyjętego punktu. Na zagięciu
-częstość może maleć. Przedziały opisują przejścia w opublikowanych
-widmach, a dokładny próg wymaga gęstszych punktów źródłowych. Rozpoznanie
-procesu Suhla wymaga dodatkowo identyfikacji rezonansowej pary i jej
-sprzężenia. Przy certyfikowanej neutralnej modzie Goldstone'a
-nierozstrzygnięty znak pozostaje nierozstrzygnięty. Narzędzia analizy
-czytają wyniki po zakończeniu symulacji i działają poza `ProblemIR`.
+zakończony artefakt `fullmag.floquet_stability.v1`. Wymaga rozpoznanego
+`source_orbit_kind` i sprawdza w każdym rekordzie, że `max_growth_per_s`
+jest maksimum części rzeczywistych zapisanych `exponents_per_s` z tego
+samego sektora i punktu. Certyfikat Goldstone'a może dotyczyć tylko
+autonomicznego źródła przy $Q=0$; dla `driven_frc` i
+`periodic_driven_frc_2b` obecność certyfikatu przerywa analizę, również
+przy $Q=0$. `goldstone_policy` jest sprawdzane, jeśli pole występuje;
+jego brak pozostaje zgodny z zapisanymi artefaktami TW-Bloch-S2.
+
+W każdym podpisanym sektorze $\mathbf Q$ analizator porównuje wiodący
+wzrost z rozdzielczością znaku podaną przez solver. Zwraca oba końce
+każdego przedziału o przeciwnych rozstrzygniętych znakach, wraz z
+indeksami i certyfikatami oryginalnych punktów. Nierozstrzygnięte punkty
+mogą znaleźć się wewnątrz przedziału. Kolejność kontynuacji stosuje indeks
+przyjętego punktu. Na zagięciu częstość może maleć. Przedziały opisują
+przejścia w opublikowanych widmach, a dokładny próg wymaga gęstszych
+punktów źródłowych. Rozpoznanie procesu Suhla wymaga dodatkowo
+identyfikacji rezonansowej pary i jej sprzężenia. Przy certyfikowanej
+neutralnej modzie Goldstone'a nierozstrzygnięty znak pozostaje
+nierozstrzygnięty. Narzędzia analizy czytają wyniki po zakończeniu
+symulacji i działają poza `ProblemIR`.
 
 | Parametr | Typ | Domyślnie | SI | Walidacja | Znaczenie | Realizacja | IR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -382,6 +393,17 @@ assert abs(threshold - 0.01) < 1.0e-12
 
 Operator wariacyjny korzysta z tych samych aktywnych węzłów i jednostek co solver orbity. Pochodna ramy stycznej jest liczona spektralnie na siatce fazowej operatora. Koneksja jest częścią antysymetryczną $W^\top\dot W$. W skończonej domenie HBM reprezentacje mają środek masy współczynników Fouriera w przedziale od $-1/2$ do $1/2$ indeksu harmonicznej. Certyfikat porównuje wynik przy dwóch obcięciach i sprawdza obie repliki HBM przesunięte o jedną harmoniczną tej samej linii własnej. W falowodzie TW dobór i porównanie wektorów własnych są przeprowadzane przy ustalonym $Q$ z zachowaniem przestrzennych wstęg. Wynik obejmuje $\mu$, $\rho$ i rozdzielczość oceny znaku wzrostu. Obejmuje ona szerokość grupy bliskich wykładników przy obcięciu listy oraz oszacowanie błędu spektralnego. Dla 2B operator pola używa pełnego, laboratoryjnego prawa Gilberta i obu zapisanych quadratures RF. Przy niezerowym Q native tworzy dyskretne $C(Q)^\mathsf H K C(Q)$ oraz $C(Q)^\mathsf H M C(Q)$ z rzeczywistych P1 form źródłowego FEM; `use_consistent_mass=true` wybiera spójną masę $M_s$, a `false` lub brak ustawienia wybiera zważoną masę skupioną.
 
+Dla niestacjonarnej orbity autonomicznej wektor przesunięcia fazy w reperze stycznym to $\mathbf v_{\rm phase}=W^\mathsf T\dot{\mathbf m}_\star$. Różniczkując go w poruszającym się reperze dostajemy
+
+```{math}
+:label: floquet-phase-vector-transport
+\dot{\mathbf v}_{\rm phase}=
+\left(W^\mathsf T DF[\mathbf m_\star]W-W^\mathsf T\dot W\right)
+\mathbf v_{\rm phase}.
+```
+
+Test kontraktowy `larmor_phase_vector_requires_connection_subtraction` niezależnie składa pochodną pola, koneksję i wektor fazowy z próbek stożka Larmora; sprawdza równanie dla 60° i 53° oraz odrzuca przeciwny znak członu koneksji. Ten sam test C++ sprawdza mnożnik autonomicznej orbity przez solver przy 53°, 60° i 0,37 rad. Wektor nie jest odczytywany z publicznego interfejsu solvera, więc ten zakres kwalifikuje równanie i natywne mnożniki na analitycznej orbicie Larmora; nie stanowi dowodu runtime dla pełnej orbity FEM. Znak w produkcyjnej formule pozostaje $-W^\mathsf T\dot W$.
+
 (implementation-mapping)=
 
 Natywny wariant `fullmag_fem_backend_solve_periodic_floquet_hill_v1` przyjmuje istniejący `fullmag_fem_floquet_hill_request_v1` oraz signed `q_xyz_rad_per_m[3]`; layout request/certificate v1 pozostaje niezmieniony. Bit `PERIODIC_CELL_BLOCH` (bit 7) potwierdza tor. Bit `PERIODIC_BLOCH_DEMAG` (bit 8) potwierdza sprawdzony operator demagnetyzacji dla signed niezerowego Q. Certificate `active_node_count` zachowuje liczbę pełnych aktywnych węzłów maski, a `goldstone_multiplier_distance=-1` sygnalizuje brak kontroli Goldstone'a. Natywny wariant w `backends/fem/cpu/frequency_domain/nonlinear` wykorzystuje operator pola i maskę magnetyczną źródłowej orbity. Runner wiąże go z certyfikatem orbity i zgłasza przerwanie przez ten sam sygnał co pozostałe etapy FEM. Artefakt Floqueta publikuje `output_dir/floquet_stability/manifest.json` i `spectra.jsonl` ze źródłem `nonlinear_frc.zarr`.
@@ -416,12 +438,38 @@ Porównanie z analitycznym widmem skończonego stożka wymiany w falowodzie obej
 Próg pary porównano z niezależnymi wartościami własnymi macierzy $2\times2$ dla obu rzędów, nierównych tłumień i różnych odstrojeń. Weryfikacja obejmuje okno wzrostu przy zmiennym odstrojeniu oraz styczność jego granicy. Na zapisanym wyniku okresowej 2B analiza przedziałów wskazała w sektorze Γ przejścia między punktami 32–320 i 320–460. W sektorach $Q=\pm\pi/(2L)$ wszystkie trzy próbki pozostały po tej samej stronie granicy.
 
 Scenariusz [fem_forced_2b_bloch_demag.py](../../examples/validation/fem_forced_2b_bloch_demag.py)
-buduje okresową siatkę z otwartym airboxem Dirichleta. Sprawdzenie
-[check_fem_forced_2b_bloch_demag.py](../../examples/validation/check_fem_forced_2b_bloch_demag.py)
-porównuje zbiory mnożników dla przeciwnych $Q$ oraz dla małego $Q$
-i $\Gamma$. Potwierdzono przygotowanie siatki. Uruchomienie sprzężonej
-orbity, porównanie czterech natywnych widm i kwalifikacja przestrzenna
-oczekują potwierdzenia w zarządzanym runtime.
+buduje okresową komórkę P1 z otwartym airboxem Dirichleta. Dla
+kontynuacji PALC początek gałęzi ustawiono na 13,9 GHz, a Floquet wybiera
+jawnie `[0]`; checker wymaga tego punktu i porównuje jego częstość
+kątową z $2\pi\cdot13{,}9\,\mathrm{GHz}$ z tolerancją względną
+$10^{-12}$. Nie zakłada, że PALC zakończył na dokładnej częstości
+końcowej.
+
+Absolutny fixture widma pochodzi z niezależnego audytowego złożenia
+P1 magnetostatyki Dirichleta i całkowania monodromii dla tej samej
+geometrii oraz fizyki. Checker wiąże go z rozmiarem komórki
+$40\times8\times8\,\mathrm{nm^3}$, halo $8\,\mathrm{nm}$,
+$h_{\max}=14\,\mathrm{nm}$, planem materiału i pola, obiema
+kwadraturami RF, certyfikatem punktu zero oraz wszystkimi zapisanymi
+próbkami fazowymi. Kontrakt siatki wymaga 66 węzłów, 220 tet4, 60
+magnetycznych tet4 i 30 magnetycznych węzłów; nie przypina hasha zależnego
+od wersji Gmsh.
+
+| Sektor | Niezależny promień spektralny |
+| --- | ---: |
+| $Q=0$ | 0,917244672217 |
+| $Q=100\,\mathrm{rad/m}$ | 0,917244672233 |
+| $Q=+\pi/(2L)$ | 0,894639255042 |
+| $Q=-\pi/(2L)$ | 0,894639255042 |
+
+Checker wymaga błędu bezwzględnego nie większego niż $5\cdot10^{-4}$.
+Jest to około $3\cdot10^9$ razy więcej niż zmierzona różnica
+monodromia–Hill $1{,}68\cdot10^{-13}$, a zarazem około 19 razy mniej
+niż zmiana promienia $0{,}009762$ przy skali operatora demagnetyzacji 2.
+Testy regresji odrzucają skale 0, -1 i 2 na tym samym skonfigurowanym
+modelu. Są to dowody numeryczne fixture i checkerów; natywny assembler
+C++ i uruchomienie pełnej nowej gałęzi PALC wymagają zarządzanej
+kwalifikacji **NOT VERIFIED**.
 
 (limitations)=
 
@@ -453,6 +501,10 @@ FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A i 2B oraz wym
 | `packages/fullmag-py/tests/test_parametric_stability.py` | `test_lighthill_growth_matches_envelope_eigenvalues` | Sprawdza oba znaki modulacji i niezależną macierz wstęg. |
 | `packages/fullmag-py/tests/test_parametric_stability.py` | `test_lighthill_on_in_plane_film_uses_finite_amplitude_kerr_slope` | Sprawdza znak kryterium w dwóch kierunkach z krzywizny filmu oraz porównuje Kerra z pełnym LLG. |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `suhl_pair_threshold` | Oblicza próg z tłumienia, sprzężenia i odstrojenia pary. |
-| `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `floquet_stability_crossings` | Odczytuje przedziały zmiany znaku z certyfikowanego widma. |
+| `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `floquet_stability_crossings` | Waliduje pochodzenie artefaktu, spójność wzrostu z wykładnikami i wyłączne użycie Goldstone'a dla autonomicznego źródła. |
+| `packages/fullmag-py/tests/test_parametric_stability.py` | `test_forced_source_rejects_a_gamma_goldstone_certificate` | Odrzuca certyfikat Goldstone'a dla wymuszonej orbity przy Γ i sprawdza zgodność wzrostu z emitowanym widmem. |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `prepare_periodic_bloch_demag` | Redukuje źródło Poissona przez fazy węzłowe i certyfikuje odpowiedź dopełniacza. |
-| `examples/validation/check_fem_forced_2b_bloch_demag.py` | `check_bloch_demag` | Weryfikuje zapis czterech sektorów i granicę Gamma na tej samej orbicie. |
+| `examples/validation/fem_forced_2b_bloch_demag.py` | `study` | Ustawia początek PALC na 13,9 GHz i wybiera punkt zero do fixture Floqueta. |
+| `examples/validation/check_fem_forced_2b_bloch_demag.py` | `check_bloch_demag` | Sprawdza cztery sektory przeciwne, Γ, małe Q i absolutne promienie fixture powiązane z punktem zero źródła. |
+| `packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py` | `test_checker_rejects_the_three_audited_demag_operator_scale_mutations` | Odrzuca niezależnie obliczone mutacje skali operatora 0, -1 i 2 oraz weryfikuje częstość punktu źródłowego. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `larmor_phase_vector_requires_connection_subtraction` | Sprawdza transport wektora fazowego z poprawnym i odwróconym znakiem koneksji oraz mnożniki przy dwóch kątach. |

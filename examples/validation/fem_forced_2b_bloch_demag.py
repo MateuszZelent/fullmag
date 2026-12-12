@@ -45,8 +45,8 @@ study.build_domain_mesh()
 # %% A forced orbit and its signed-Q perturbations
 study.stages.add_nonlinear_frequency_response(
     stage_id="frc",
-    frequency_start_hz=14.0e9,
-    frequency_stop_hz=13.9e9,
+    frequency_start_hz=13.9e9,
+    frequency_stop_hz=14.0e9,
     excitation_field_a_per_m=(1.0e3, 0.0, 0.0),
     excitation_quadrature_field_a_per_m=(0.0, 1.0e3, 0.0),
     continuation=fm.PalcContinuationPolicy(
@@ -62,7 +62,7 @@ study.stages.add_nonlinear_frequency_response(
 study.stages.add_floquet_stability(
     stage_id="signed_q_stability",
     orbit_stage_id="frc",
-    arc_step_selector="last",
+    arc_step_selector=[0],
     modulation_q_grid=((0.0, 0.0, 0.0), (1e2, 0.0, 0.0), (q, 0.0, 0.0), (-q, 0.0, 0.0)),
     hill_harmonics=3,
     num_exponents=6,

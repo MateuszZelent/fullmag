@@ -210,7 +210,7 @@ def test_invalid_pair_input_fails_closed(bad):
         suhl_pair_threshold(**(options | bad))
 
 
-def write_test_spectra(folder: Path) -> list[dict]:
+def write_test_spectra(folder: Path, *, source_orbit_kind: str = "conservative_nnm") -> list[dict]:
     q_grid = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]
     records = []
     for index, frequency, signs in [
@@ -227,6 +227,11 @@ def write_test_spectra(folder: Path) -> list[dict]:
                 "modulation_q_rad_per_m": q,
                 "pump_angular_frequency_rad_s": frequency,
                 "analysis": {
+                    "exponents_per_s": [[growth, 0.0], [growth - 10.0, 0.0]],
+                    "multipliers": [
+                        [math.exp(growth * math.tau / frequency), 0.0],
+                        [math.exp((growth - 10.0) * math.tau / frequency), 0.0],
+                    ],
                     "max_growth_per_s": growth,
                     "growth_sign_resolution_per_s": 1.0,
                     "leading_exponent_sign": (
@@ -238,7 +243,8 @@ def write_test_spectra(folder: Path) -> list[dict]:
     manifest = {
         "schema_version": "fullmag.floquet_stability.v1", "state": "completed",
         "sample_count": len(records), "spectra": "spectra.jsonl",
-        "source_orbit_stage_id": "frc", "source_physics_sha256": "1" * 64,
+        "source_orbit_stage_id": "frc", "source_orbit_kind": source_orbit_kind,
+        "goldstone_policy": "autonomous_source_only", "source_physics_sha256": "1" * 64,
         "parameters": {"modulation_q_grid": q_grid},
     }
     (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -289,3 +295,42 @@ def test_goldstone_does_not_create_transverse_stability_claim(tmp_path):
     )
     crossings = floquet_stability_crossings(tmp_path)
     assert [event.modulation_q_rad_per_m for event in crossings] == [(1.0, 0.0, 0.0)]
+
+
+def test_forced_source_rejects_a_gamma_goldstone_certificate(tmp_path):
+    records = write_test_spectra(tmp_path, source_orbit_kind="periodic_driven_frc_2b")
+    manifest_path = tmp_path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["goldstone_policy"] = "not_applicable_for_driven_2b"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    for record in records:
+        if record["modulation_q_rad_per_m"] == [0.0, 0.0, 0.0]:
+            record["analysis"]["goldstone_multiplier_distance"] = 1e-8
+    spectra = tmp_path / "spectra.jsonl"
+    spectra.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="forced source.*Goldstone"):
+        floquet_stability_crossings(tmp_path)
+
+
+def test_aggregate_growth_must_match_the_emitted_exponents(tmp_path):
+    records = write_test_spectra(tmp_path)
+    records[0]["analysis"]["max_growth_per_s"] += 100.0
+    records[0]["analysis"]["leading_exponent_sign"] = "positive"
+    (tmp_path / "spectra.jsonl").write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="maximum growth.*exponents"):
+        floquet_stability_crossings(tmp_path)
+
+
+def test_actual_waveguide_artifact_without_optional_policy_stays_compatible(tmp_path):
+    write_test_spectra(tmp_path, source_orbit_kind="tw_bloch_s2_conservative_nnm")
+    manifest_path = tmp_path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest.pop("goldstone_policy")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    crossings = floquet_stability_crossings(tmp_path)
+    assert crossings

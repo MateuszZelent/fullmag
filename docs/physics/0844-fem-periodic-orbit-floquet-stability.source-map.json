@@ -219,6 +219,20 @@
         "lighthill-oracle",
         "lighthill-film-orbit"
       ]
+    },
+    {
+      "id": "floquet-phase-vector-transport",
+      "symbols": [
+        "v-phase",
+        "v-phase-dot",
+        "W",
+        "mstar",
+        "A"
+      ],
+      "sources": [
+        "hill-core",
+        "phase-vector-contract"
+      ]
     }
   ],
   "symbols": [
@@ -647,6 +661,18 @@
       "latex": "$\\lambda_{\\rm grow}$",
       "meaning": "Maksymalne wykładnicze tempo wzrostu modulacji.",
       "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "v-phase",
+      "latex": "$\\mathbf v_{\\rm phase}$",
+      "meaning": "Współrzędne styczne wektora przesunięcia fazy autonomicznej orbity.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "v-phase-dot",
+      "latex": "$\\dot{\\mathbf v}_{\\rm phase}$",
+      "meaning": "Pochodna czasowa współrzędnych wektora fazowego.",
+      "si_unit": "$\\mathrm{s^{-2}}$"
     }
   ],
   "sources": [
@@ -763,6 +789,30 @@
       "path": "packages/fullmag-py/tests/test_parametric_stability.py",
       "symbol": "test_lighthill_on_in_plane_film_uses_finite_amplitude_kerr_slope",
       "responsibility": "Sprawdza krzywiznę i Kerra w dwóch kierunkach filmu przez niezależną dyspersję Kittela i pełną orbitę LLG."
+    },
+    {
+      "id": "phase-vector-contract",
+      "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
+      "symbol": "larmor_phase_vector_requires_connection_subtraction",
+      "responsibility": "Niezależnie składa pole, koneksję i wektor fazowy dla stożka Larmora, sprawdza dwa kąty oraz odrzuca przeciwny znak koneksji."
+    },
+    {
+      "id": "crossing-regressions",
+      "path": "packages/fullmag-py/tests/test_parametric_stability.py",
+      "symbol": "test_forced_source_rejects_a_gamma_goldstone_certificate",
+      "responsibility": "Testuje źródło wymuszone, spójność wzrostu z wyemitowanymi wykładnikami i zgodność braku opcjonalnej polityki dla historycznego TW-Bloch-S2."
+    },
+    {
+      "id": "forced-2b-demag-source",
+      "path": "examples/validation/fem_forced_2b_bloch_demag.py",
+      "symbol": "study",
+      "responsibility": "Buduje model referencyjny 2B, zaczyna PALC przy 13,9 GHz i wybiera indeks punktu zero dla Floqueta."
+    },
+    {
+      "id": "forced-2b-demag-checker-regression",
+      "path": "packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py",
+      "symbol": "test_checker_rejects_the_three_audited_demag_operator_scale_mutations",
+      "responsibility": "Odrzuca skale demagnetyzacji 0, -1 i 2 oraz odchylenie częstotliwości przypiętego punktu źródłowego."
     }
   ],
   "public_api": {

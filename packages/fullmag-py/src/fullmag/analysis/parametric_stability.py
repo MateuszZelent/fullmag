@@ -137,7 +137,30 @@ def _digest(value: object) -> str:
     return value
 
 
-def _stability_sample(record: dict, q: Wavevector) -> FloquetStabilitySample:
+def _exponent_real_parts(spectrum: dict) -> list[float]:
+    exponents = spectrum["exponents_per_s"]
+    if not isinstance(exponents, list) or not exponents:
+        raise ValueError("Floquet spectrum must contain emitted exponents")
+    real_parts = []
+    for exponent in exponents:
+        if not isinstance(exponent, list) or len(exponent) != 2:
+            raise ValueError("Floquet exponents must be [real, imaginary] pairs")
+        real, imaginary = exponent
+        if any(
+            isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value)
+            for value in (real, imaginary)
+        ):
+            raise ValueError("Floquet exponents must be finite complex pairs")
+        real_parts.append(float(real))
+    return real_parts
+
+
+def _stability_sample(
+    record: dict,
+    q: Wavevector,
+    *,
+    goldstone_allowed: bool,
+) -> FloquetStabilitySample:
     index = record["source_point_index"]
     if type(index) is not int or index < 0:
         raise ValueError("Floquet source point index must be a nonnegative integer")
@@ -147,6 +170,9 @@ def _stability_sample(record: dict, q: Wavevector) -> FloquetStabilitySample:
     resolution = spectrum["growth_sign_resolution_per_s"]
     if not all(map(isfinite, (omega, growth, resolution))) or omega <= 0 or resolution <= 0:
         raise ValueError("invalid Floquet frequency, growth or sign resolution")
+    exponent_growth = max(_exponent_real_parts(spectrum))
+    if growth != exponent_growth:
+        raise ValueError("Floquet maximum growth disagrees with emitted exponents")
     if growth > resolution:
         sign = "positive"
     elif growth < -resolution:
@@ -158,7 +184,15 @@ def _stability_sample(record: dict, q: Wavevector) -> FloquetStabilitySample:
 
     goldstone_distance = spectrum.get("goldstone_multiplier_distance")
     if goldstone_distance is not None:
-        if q != (0.0, 0.0, 0.0) or not isfinite(goldstone_distance) or goldstone_distance < 0.0:
+        if not goldstone_allowed:
+            raise ValueError("forced source must not carry a Floquet Goldstone certificate")
+        if (
+            q != (0.0, 0.0, 0.0)
+            or isinstance(goldstone_distance, bool)
+            or not isinstance(goldstone_distance, (int, float))
+            or not isfinite(goldstone_distance)
+            or goldstone_distance < 0.0
+        ):
             raise ValueError("invalid Floquet Goldstone certificate")
         goldstone_growth_bound = log1p(goldstone_distance) * (omega / tau)
         if growth <= goldstone_growth_bound + resolution:
@@ -194,6 +228,27 @@ def floquet_stability_crossings(
         stage_id = manifest["source_orbit_stage_id"]
         if not isinstance(stage_id, str) or not stage_id:
             raise ValueError("Floquet source orbit stage ID must be nonempty")
+        source_orbit_kind = manifest["source_orbit_kind"]
+        if source_orbit_kind not in {
+            "conservative_nnm",
+            "driven_frc",
+            "periodic_driven_frc_2b",
+            "tw_bloch_s2_conservative_nnm",
+        }:
+            raise ValueError("unknown Floquet source orbit kind")
+        expected_goldstone_policy = (
+            "not_applicable_for_driven_2b"
+            if source_orbit_kind == "periodic_driven_frc_2b"
+            else "autonomous_source_only"
+        )
+        if (
+            "goldstone_policy" in manifest
+            and manifest["goldstone_policy"] != expected_goldstone_policy
+        ):
+            raise ValueError("Floquet Goldstone policy disagrees with the source orbit kind")
+        goldstone_allowed = source_orbit_kind in {
+            "conservative_nnm", "tw_bloch_s2_conservative_nnm"
+        }
         digest = _digest(manifest["source_physics_sha256"])
         sectors = [_wavevector(q) for q in manifest["parameters"]["modulation_q_grid"]]
         samples: dict[Wavevector, dict[int, FloquetStabilitySample]] = {q: {} for q in sectors}
@@ -204,7 +259,7 @@ def floquet_stability_crossings(
             for line in spectra:
                 record = json.loads(line)
                 q = _wavevector(record["modulation_q_rad_per_m"])
-                sample = _stability_sample(record, q)
+                sample = _stability_sample(record, q, goldstone_allowed=goldstone_allowed)
                 if q not in samples or sample.point_index in samples[q]:
                     raise ValueError("unexpected or repeated point in the Floquet Bloch sectors")
                 identity = (
