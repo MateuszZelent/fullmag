@@ -77,7 +77,7 @@ struct AutonomousOrbitTorqueCallback {
 struct AutonomousOrbitProblem {
     std::size_t spin_count = 0;
     // Seed grids passed to the public solve/continue functions have this count.
-    // It must equal output_phase_count.
+    // Seed and output grids independently resolve at least 2K+1 phases.
     std::size_t seed_phase_count = 0;
     std::size_t harmonics = 0;
     std::size_t phase_samples = 0;

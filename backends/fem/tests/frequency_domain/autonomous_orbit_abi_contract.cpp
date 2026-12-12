@@ -140,7 +140,6 @@ fullmag_fem_plan_desc macrospin_plan(
 
     if (torque == TorqueKind::cpp) {
         plan.has_slonczewski_stt = 1;
-        plan.stt_current_density_am2[2] = current_density;
         plan.stt_degree = 1.0;
         plan.stt_spin_polarization[2] = 1.0;
         plan.stt_lambda = 1.0;
@@ -148,7 +147,13 @@ fullmag_fem_plan_desc macrospin_plan(
         plan.stt_formula_version = FULLMAG_FEM_STT_FORMULA_SLONCZEWSKI_V2;
         plan.stt_realization_version =
             FULLMAG_FEM_STT_REALIZATION_SLONCZEWSKI_THIN_LAYER_V1;
-        plan.stt_stack_normal[2] = 1.0;
+        // The current follows the tilted stack normal. Its spin
+        // polarization remains +z, so the exact solution is unchanged.
+        const double n = 1.0 / std::sqrt(21.0);
+        for (unsigned int i = 0u; i < 3u; ++i) {
+            plan.stt_stack_normal[i] = n * (1u << i);
+            plan.stt_current_density_am2[i] = current_density * plan.stt_stack_normal[i];
+        }
         plan.stt_active_node_mask = kCppActiveNodeMask.data();
         plan.stt_active_node_mask_len = kCppActiveNodeMask.size();
         plan.stt_active_element_mask = kCppActiveElementMask.data();
@@ -327,6 +332,13 @@ void run_signed_torque_case(TorqueKind kind, double current_density) {
               accepted == reference,
           "autonomous orbit callbacks must not overwrite accepted magnetization");
 
+    const auto full_output = request.output_phase_count;
+    request.output_phase_count = 2 * request.harmonics;
+    check(fullmag_fem_backend_trace_autonomous_orbit_v1(
+              backend.get(), &request, accept_point, &trace, &summary) == FULLMAG_FEM_ERR_INVALID &&
+              trace.callbacks == 1u,
+          "undersampled output must be rejected before the callback");
+    request.output_phase_count = full_output;
     request.first_current_density_a_per_m2 *= 1.01;
     TraceState mismatch{};
     mismatch.expected_current = current_density;
@@ -400,6 +412,35 @@ void exercise_cpp_target_mask_contract() {
         check(!field.prepare_autonomous(error) &&
                   error.find("initialized FEM CPU P1 FP64") != std::string::npos,
               "partial CPP selection, air=false, and exact selected-element vertex union must pass mask validation");
+    }
+    {
+        Context context{};
+        make_context(context);
+        // Subtracting |J|^2 - (J.n)^2 spuriously reports a ~1e-8
+        // transverse fraction for this exactly aligned FP64 direction.
+        const double a = 1.0 / std::sqrt(21.0);
+        context.stt.stack_normal = {a, 2.0 * a, 4.0 * a};
+        for (double signed_j : {2.0e11, -2.0e11}) {
+            for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                context.stt.current_density_am2[axis] =
+                    signed_j * context.stt.stack_normal[axis];
+            }
+            FemOrbitField field(context);
+            std::string error;
+            check(!field.prepare_autonomous(error) &&
+                      error.find("initialized FEM CPU P1 FP64") != std::string::npos,
+                  "both signs of a collinear oblique CPP current must reach FEM setup");
+        }
+    }
+    {
+        Context context{};
+        make_context(context);
+        context.stt.current_density_am2[0] = 1.e-9 * kJCpp;
+        FemOrbitField field(context);
+        std::string error;
+        check(!field.prepare_autonomous(error) &&
+                  error.find("normalized stack normal") != std::string::npos,
+              "an actual transverse current must not disappear by cancellation");
     }
     {
         Context context{};

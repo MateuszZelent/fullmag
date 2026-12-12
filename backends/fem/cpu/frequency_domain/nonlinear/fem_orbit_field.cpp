@@ -440,28 +440,26 @@ bool FemOrbitField::prepare_autonomous(std::string &error) {
 
         const auto &current = ctx.stt.current_density_am2;
         const auto &normal = ctx.stt.stack_normal;
-        double normal_norm_sq = 0.0;
-        double current_norm_sq = 0.0;
-        double projection = 0.0;
-        for (std::size_t axis = 0u; axis < 3u; ++axis) {
-            if (!std::isfinite(current[axis]) || !std::isfinite(normal[axis])) {
-                error = "Autonomous FEM CPP current and stack normal must be finite";
-                return false;
-            }
-            normal_norm_sq += normal[axis] * normal[axis];
-            current_norm_sq += current[axis] * current[axis];
-        }
-        const double normal_norm = std::sqrt(normal_norm_sq);
-        if (!std::isfinite(normal_norm) || normal_norm <= 1e-30) {
-            error = "Autonomous FEM CPP stack normal must be finite and non-zero";
+        const double normal_norm = std::hypot(normal[0], normal[1], normal[2]);
+        const double current_norm = std::hypot(current[0], current[1], current[2]);
+        if (!std::isfinite(normal_norm) || normal_norm <= 1e-30 ||
+            !std::isfinite(current_norm) || current_norm == 0.0) {
+            error = "Autonomous FEM CPP current and stack normal must be finite and nonzero";
             return false;
         }
-        for (std::size_t axis = 0u; axis < 3u; ++axis) {
-            projection += current[axis] * (normal[axis] / normal_norm);
+        // Form J - (J.n)n componentwise. The difference of squared norms
+        // loses transverse components below sqrt(eps) and rejects some
+        // exactly collinear oblique currents with a spurious O(sqrt(eps)).
+        std::array<double, 3> axis{};
+        double projection = 0.0;
+        for (std::size_t k = 0u; k < axis.size(); ++k) {
+            axis[k] = normal[k] / normal_norm;
+            projection += current[k] * axis[k];
         }
-        const double current_norm = std::sqrt(current_norm_sq);
-        const double transverse = std::sqrt(std::max(0.0, current_norm_sq - projection * projection));
-        if (!std::isfinite(projection) || projection == 0.0 || !std::isfinite(current_norm) ||
+        const double transverse = std::hypot(
+            current[0] - projection * axis[0], current[1] - projection * axis[1],
+            current[2] - projection * axis[2]);
+        if (!std::isfinite(projection) || projection == 0.0 || !std::isfinite(transverse) ||
             transverse > 64.0 * std::numeric_limits<double>::epsilon() * current_norm) {
             error = "Autonomous FEM CPP current must equal signed J0 times the normalized stack normal";
             return false;

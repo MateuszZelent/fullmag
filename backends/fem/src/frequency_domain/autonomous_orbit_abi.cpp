@@ -58,8 +58,9 @@ bool validate_request(const fullmag_fem_autonomous_orbit_request_v1 &request) no
         request.precision != FULLMAG_FEM_PRECISION_DOUBLE ||
         !fullmag::fem::valid_orbit_phase_grid(
             request.harmonics, request.phase_samples, request.validation_samples) ||
-        request.seed_phase_count == 0u || request.phase_samples == 0u ||
-        request.validation_samples == 0u || request.output_phase_count == 0u ||
+        request.seed_phase_count < 2ull * request.harmonics + 1ull ||
+        request.output_phase_count < 2ull * request.harmonics + 1ull ||
+        request.phase_samples == 0u || request.validation_samples == 0u ||
         request.max_iterations == 0u || request.max_iterations > 200u ||
         request.node_count == 0u ||
         request.reference_m_xyz == nullptr ||
@@ -93,6 +94,7 @@ bool validate_request(const fullmag_fem_autonomous_orbit_request_v1 &request) no
         !finite_positive(request.initial_arc_step) ||
         !finite_positive(request.min_arc_step) ||
         !finite_positive(request.max_arc_step) ||
+        request.max_arc_step > 2.0 ||
         request.min_arc_step > request.initial_arc_step ||
         request.initial_arc_step > request.max_arc_step) {
         return false;
@@ -481,7 +483,7 @@ int fullmag_fem_backend_trace_autonomous_orbit_v1(
         problem.alpha_by_spin = field.alpha_by_spin().data();
         problem.gamma0_m_per_a_s = ctx.material_fields.material.gyromagnetic_ratio;
         problem.newton_rtol = request->newton_rtol;
-        problem.llgs_residual_rtol = request->llgs_residual_rtol;
+        problem.llg_residual_rtol = request->llgs_residual_rtol;
         problem.power_balance_rtol = request->power_balance_rtol;
         std::copy_n(request->physics_fingerprint_sha256,
                     problem.physics_fingerprint.size(),

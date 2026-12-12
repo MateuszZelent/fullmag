@@ -49,6 +49,7 @@ struct MacrospinModel {
     double radial_corruption = 0.0;
     std::size_t corrupted_spin = std::numeric_limits<std::size_t>::max();
     bool fail_field = false;
+    bool exchange_pair = false;
     bool saw_nonzero_phase = false;
 };
 
@@ -94,6 +95,13 @@ bool evaluate_field(
             h[0] = 0.0;
             h[1] = 0.0;
             h[2] = hz;
+            if (model->exchange_pair && spin_count == 2u) {
+                const double *other = magnetization_aos + 3u * (phase * 2u + 1u - spin);
+                const double coupling = spin == 0u ? 3.0e4 : 1.0e4;
+                for (std::size_t c = 0u; c < 3u; ++c) {
+                    h[c] += coupling * (other[c] - m[c]);
+                }
+            }
             if (model->torque_kind == TorqueKind::nonconservative_test) {
                 const double transverse = std::hypot(m[0], m[1]);
                 if (transverse <= 0.0) {
@@ -322,9 +330,11 @@ AutonomousOrbitProblem make_problem(
     const double *alpha,
     MacrospinModel *model)
 {
+    model->spin_count = spins;
+    model->alpha.assign(alpha, alpha + spins);
     AutonomousOrbitProblem problem{};
     problem.spin_count = spins;
-    problem.seed_phase_count = kPhases;
+    problem.seed_phase_count = seed.size() / (3u * spins);
     problem.harmonics = harmonics;
     problem.phase_samples = kPhases;
     problem.validation_samples = 2u * kPhases + 1u;
@@ -340,7 +350,6 @@ AutonomousOrbitProblem make_problem(
     problem.physics_fingerprint = fingerprint();
     problem.field = ConservativeOrbitFieldCallback{model, evaluate_field};
     problem.torque = AutonomousOrbitTorqueCallback{model, evaluate_torque};
-    (void)seed; // seed data is passed explicitly to the solve/continue ABI
     return problem;
 }
 
@@ -427,7 +436,9 @@ bool test_cpp_signed_current_and_field_like()
         const double current = cpp_current_for_cone(model, mz, alpha[0]);
         const double expected_omega =
             cpp_frequency_for_current(model, mz, current, alpha[0]);
-        std::vector<double> seed = cone_seed(kPhases, 1u, mz);
+        // Detune the shape as well as the frequency on one polarity.
+        // Adjusting only omega cannot certify that orbit.
+        std::vector<double> seed = cone_seed(kPhases, 1u, mz + (polarizer_sign > 0.0 ? 0.02 : 0.0));
         AutonomousOrbitProblem problem = make_problem(
             seed, 1u, 1u, reference, action, alpha, &model);
         AutonomousOrbitResult orbit{};
@@ -445,6 +456,8 @@ bool test_cpp_signed_current_and_field_like()
             !check(close_relative(
                        orbit.angular_frequency_rad_s, expected_omega, 2.0e-7),
                    "CPP field-like contribution has the wrong precession-frequency sign") ||
+            !check(std::abs(orbit.sampled_m_aos[2] - mz) < 2.0e-7,
+                   "the CPP corrector did not solve for the cone angle") ||
             !check(orbit.maximum_relative_tangency_tau <= 1.0e-10 &&
                        orbit.relative_llgs_residual <= 1.0e-8 &&
                        orbit.relative_power_imbalance <= 1.0e-6,
@@ -557,19 +570,30 @@ AutonomousOrbitBranchDecision capture_rotated_branch_point(
     std::size_t error_capacity) noexcept
 {
     auto *capture = static_cast<BranchCapture *>(user_context);
-    if (capture == nullptr || !orbit.certified ||
+    if (capture == nullptr || !orbit.certified || orbit.spin_count == 0u ||
         point.point_index != capture->current.size() ||
         orbit.spin_count != 1u ||
         point.accepted_palc_step != (point.kind == AutonomousOrbitPointKind::palc_corrector
             ? point.point_index - 1u : 0u) ||
         point.attempt_count == 0u || point.retry_count != point.attempt_count - 1u ||
-        orbit.sampled_m_aos.size() != orbit.output_phase_count * 3u) {
+        orbit.sampled_m_aos.size() != orbit.output_phase_count * orbit.spin_count * 3u) {
         write_error(error_message, error_capacity, "2C rotated-anchor callback layout is invalid");
         return AutonomousOrbitBranchDecision::callback_error;
     }
     double mean = 0.0;
     for (std::size_t phase = 0u; phase < orbit.output_phase_count; ++phase) {
-        mean += orbit.sampled_m_aos[3u * phase + 2u];
+        const std::size_t offset = phase * orbit.spin_count * 3u;
+        const double mz = orbit.sampled_m_aos[offset + 2u];
+        for (std::size_t spin = 1u; spin < orbit.spin_count; ++spin) {
+            for (std::size_t c = 0u; c < 3u; ++c) {
+                if (std::abs(orbit.sampled_m_aos[offset + c] -
+                             orbit.sampled_m_aos[offset + 3u * spin + c]) > 1.e-8) {
+                    write_error(error_message, error_capacity, "split spins lost the uniform orbit");
+                    return AutonomousOrbitBranchDecision::callback_error;
+                }
+            }
+        }
+        mean += mz;
     }
     mean /= static_cast<double>(orbit.output_phase_count);
     capture->current.push_back(orbit.current_density_a_per_m2);
@@ -666,17 +690,59 @@ bool test_cpp_fold_and_rotated_seed_orientation()
     if (!check(branch.accepted_palc_step_count == policy.max_steps &&
                    branch.accepted_point_count == policy.max_steps + 2u,
                "CPP PALC returned early or miscounted accepted points") ||
-        !check(capture.current.size() == policy.max_steps + 2u,
+        !check(capture.branch.current.size() == policy.max_steps + 2u,
                "CPP PALC callback did not receive every accepted point") ||
         !check(capture.aligned,
                "phase-rotated second anchor was not aligned before publication") ||
-        !check(capture.fold_count > 0u && !branch.current_fold_brackets.empty(),
+        !check(capture.branch.fold_count > 0u && !branch.current_fold_brackets.empty(),
                "CPP PALC failed to bracket the analytic current fold")) {
         return false;
     }
-    for (std::size_t i = 1u; i < capture.arc.size(); ++i) {
-        if (!check(capture.arc[i] > capture.arc[i - 1u],
+    for (std::size_t i = 1u; i < capture.branch.arc.size(); ++i) {
+        if (!check(capture.branch.arc[i] > capture.branch.arc[i - 1u],
                    "CPP PALC cumulative arclength did not preserve point orientation")) {
+            return false;
+        }
+    }
+    // On the circular invariant subspace with K=1 the PALC coordinates
+    // are (sqrt(2*(1-mz)/3), omega/omega_scale, J/J_scale). Intersecting
+    // the analytic CPP curve with the first secant plane gives this root.
+    if (!check(close_relative(capture.branch.mean_mz[2], 0.260503396326473, 2.e-8),
+               "the first corrector left the analytic weighted secant plane")) {
+        return false;
+    }
+
+    // Split the volume 1:3. Symmetric exchange locks the two angles and
+    // vanishes exactly on the uniform orbit. Neither the orbit nor the
+    // metric or the signed current may change with the number of copies.
+    const double two_reference[6] = {0., 0., 1., 0., 0., 1.};
+    const double two_action[2] = {0.25 * action[0], 0.75 * action[0]};
+    const double two_alpha[2] = {alpha[0], alpha[0]};
+    auto pair = model;
+    pair.exchange_pair = true;
+    const auto pair0 = cone_seed(kPhases, 2u, mz0);
+    const auto pair1 = cone_seed(kPhases, 2u, mz1, 2.2);
+    auto split = make_problem(
+        pair0, 2u, 1u, two_reference, two_action, two_alpha, &pair);
+    split.output_phase_count = 17u;
+    BranchCapture divided;
+    callbacks.user_context = &divided;
+    callbacks.on_certified_point = capture_rotated_branch_point;
+    const auto split_branch = continue_autonomous_current_branch(
+        split, pair0.data(), current0, omega0, pair1.data(), current1, omega1,
+        policy, callbacks);
+    if (!check(split_branch.status == AutonomousOrbitBranchStatus::completed &&
+                   divided.current.size() == capture.branch.current.size() &&
+                   divided.fold_indices == capture.branch.fold_indices,
+               "a 1:3 split of the spin changed the branch length or fold")) {
+        std::fprintf(stderr, "  split: %s\n", split_branch.message.data());
+        return false;
+    }
+    for (std::size_t i = 0u; i < divided.current.size(); ++i) {
+        if (!check(std::abs(divided.mean_mz[i] - capture.branch.mean_mz[i]) < 2.e-8 &&
+                       close_relative(divided.current[i], capture.branch.current[i], 2.e-8) &&
+                       std::abs(divided.arc[i] - capture.branch.arc[i]) < 1.e-10,
+                   "PALC depends on the number of equivalent spins or output phases")) {
             return false;
         }
     }
@@ -686,8 +752,6 @@ bool test_cpp_fold_and_rotated_seed_orientation()
 bool test_low_weight_radial_torque_rejection()
 {
     MacrospinModel model{};
-    model.spin_count = 2u;
-    model.alpha = {0.02, 0.02};
     model.corrupted_spin = 0u;
     model.radial_corruption = 0.05;
     model.h0_a_per_m = 90000.0;
@@ -782,6 +846,17 @@ bool test_stationary_zero_torque_and_cancellation()
         &orbit, error, sizeof(error));
     if (!check(status == AutonomousOrbitStatus::invalid_input,
                "stationary seed was allowed to define an autonomous phase gauge")) {
+        return false;
+    }
+
+    const auto undersampled = cone_seed(kPhases, 1u, 0.7);
+    auto insufficient = make_problem(
+        undersampled, 1u, 1u, reference, action, alpha, &model);
+    insufficient.validation_samples = 2u * insufficient.phase_samples;
+    status = solve_autonomous_orbit_at_current(
+        insufficient, undersampled.data(), 1.e10, 1.e10, &orbit, error, sizeof(error));
+    if (!check(status == AutonomousOrbitStatus::invalid_input,
+               "the core accepted fewer than 2M+1 off-grid validation samples")) {
         return false;
     }
 

@@ -98,6 +98,8 @@ typedef int (*fullmag_fem_autonomous_orbit_accepted_point_fn_v1)(
  * current is dot(J, stack_normal) for CPP v2 or the canonical signed scalar for
  * SOT v1. Exactly one such source must be active and have a unit constant
  * envelope. Request reference/seeds use full parent-mesh layouts.
+ * Seed and output phase counts are independent and must each be >= 2K+1.
+ * Projection requires M >= 4K+1 and independent validation >= 2M+1.
  *
  * max_branch_steps == 0 requests one fixed-current orbit: second seed must be
  * NULL with length zero, second current/frequency and all arc controls must be

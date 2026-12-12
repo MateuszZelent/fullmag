@@ -201,7 +201,7 @@ bool resolve_problem(
         return false;
     }
     if (input.spin_count == 0u || input.seed_phase_count == 0u ||
-        input.output_phase_count == 0u || input.seed_phase_count != input.output_phase_count ||
+        input.output_phase_count == 0u ||
         input.harmonics == 0u || input.reference_m_aos == nullptr ||
         input.spin_action_j_s == nullptr || input.alpha_by_spin == nullptr ||
         input.field.evaluate_batch == nullptr || input.torque.evaluate_batch == nullptr ||
@@ -267,9 +267,9 @@ bool resolve_problem(
     }
     resolved->validation_samples = input.validation_samples == 0u
         ? default_validation : input.validation_samples;
-    if (resolved->validation_samples < minimum_samples) {
+    if (resolved->validation_samples < default_validation) {
         write_message(error, error_capacity,
-            "autonomous orbit validation_samples must be at least 4K+1");
+            "autonomous orbit validation_samples must be at least 2M+1");
         return false;
     }
 
@@ -286,11 +286,11 @@ bool resolve_problem(
     std::size_t phase_spin = 0u;
     std::size_t output_values = 0u;
     if (!checked_product(resolved->phase_samples, input.spin_count, &phase_spin) ||
-        !checked_product(phase_spin, 3u, &output_values) ||
+        !checked_product(phase_spin, 6u, &output_values) ||
         !checked_product(resolved->validation_samples, input.spin_count, &phase_spin) ||
-        !checked_product(phase_spin, 3u, &output_values) ||
+        !checked_product(phase_spin, 6u, &output_values) ||
         !checked_product(resolved->output_phase_count, input.spin_count, &phase_spin) ||
-        !checked_product(phase_spin, 3u, &output_values)) {
+        !checked_product(phase_spin, 6u, &output_values)) {
         write_message(error, error_capacity,
             "autonomous orbit sample layout overflows size_t");
         return false;
@@ -390,14 +390,63 @@ bool resolve_problem(
     return true;
 }
 
+std::vector<double> spin_weights(const AutonomousOrbitProblem &problem)
+{
+    // All weights were checked for positivity before constructing the workspace.
+    const auto *raw = problem.spin_action_j_s;
+    const auto n = problem.spin_count;
+    const long double peak = *std::max_element(raw, raw + n);
+    long double sum = 0.0L;
+    for (std::size_t i = 0u; i < n; ++i) sum += raw[i] / peak;
+    std::vector<double> weights(n);
+    for (std::size_t i = 0u; i < n; ++i) {
+        weights[i] = static_cast<double>((raw[i] / peak) / sum);
+    }
+    return weights;
+}
+
+// PALC uses the same weighted root-mean-square coefficient metric for
+// anchor normalization, the corrector plane and orientation. The current
+// and frequency coordinates are already dimensionless.
+struct PalcMetric {
+    const std::vector<double> &weights;
+    std::size_t mode_count;
+
+    long double increment_product(
+        const double *state, const double *anchor, const double *tangent) const noexcept
+    {
+        const auto term = [&](std::size_t i) -> long double {
+            const long double delta = static_cast<long double>(state[i]) - anchor[i];
+            return delta * (tangent == nullptr ? delta : tangent[i]);
+        };
+        long double value = 0.0L;
+        const std::size_t spins = weights.size();
+        for (std::size_t mode = 0u; mode < mode_count; ++mode) {
+            for (std::size_t spin = 0u; spin < spins; ++spin) {
+                const auto i = orbit_chart::coefficient_index(mode, spin, 0u, spins);
+                value += static_cast<long double>(weights[spin]) * (term(i) + term(i + 1u));
+            }
+        }
+        const auto count = 2u * spins * mode_count;
+        return value / mode_count + term(count) + term(count + 1u);
+    }
+
+    double distance(const double *state, const double *anchor) const noexcept
+    {
+        return static_cast<double>(std::sqrt(increment_product(state, anchor, nullptr)));
+    }
+};
+
 struct PalcPlane {
-    const std::vector<double> *anchor_coefficients = nullptr;
-    const std::vector<double> *tangent_state = nullptr;
-    double frequency_scale = 0.0;
-    double current_scale = 0.0;
-    double anchor_frequency_scaled = 0.0;
-    double anchor_current_scaled = 0.0;
-    double step = 0.0;
+    const PalcMetric &metric;
+    const double *anchor;
+    const double *tangent;
+    double step;
+
+    double residual(const double *state) const noexcept
+    {
+        return static_cast<double>(metric.increment_product(state, anchor, tangent) - step);
+    }
 };
 
 struct AutonomousWorkspace {
@@ -485,19 +534,7 @@ struct AutonomousWorkspace {
             throw std::invalid_argument("failed to construct autonomous orbit tangent frames");
         }
 
-        double weight_max = 0.0;
-        for (std::size_t i = 0u; i < input.spin_count; ++i) {
-            weight_max = std::max(weight_max, input.spin_action_j_s[i]);
-        }
-        long double scaled_sum = 0.0L;
-        for (std::size_t i = 0u; i < input.spin_count; ++i) {
-            scaled_sum += static_cast<long double>(input.spin_action_j_s[i] / weight_max);
-        }
-        normalized_weights.resize(input.spin_count);
-        for (std::size_t i = 0u; i < input.spin_count; ++i) {
-            normalized_weights[i] = static_cast<double>(
-                static_cast<long double>(input.spin_action_j_s[i] / weight_max) / scaled_sum);
-        }
+        normalized_weights = spin_weights(input);
 
         make_uniform_phases(phase_rad, input.phase_samples);
         zero_phase_rad.assign(input.phase_samples, 0.0);
@@ -526,23 +563,13 @@ struct AutonomousWorkspace {
             make_fourier_basis(
                 seed_phases, input.harmonics, seed_basis, seed_basis_derivative);
             std::vector<double> q_seed(input.seed_phase_count * input.spin_count * 2u, 0.0);
-            std::vector<double> seed_reference(3u * input.spin_count, 0.0);
-            std::copy(input.reference_m_aos,
-                      input.reference_m_aos + seed_reference.size(),
-                      seed_reference.begin());
-            orbit_chart::normalize_reference(seed_reference);
-            std::vector<double> seed_frames;
-            if (!orbit_chart::make_tangent_frames(
-                    seed_reference.data(), input.spin_count, seed_frames)) {
-                throw std::invalid_argument("failed to construct seed tangent frames");
-            }
             for (std::size_t phase = 0u; phase < input.seed_phase_count; ++phase) {
                 for (std::size_t spin = 0u; spin < input.spin_count; ++spin) {
                     const double *sample = seed_m_aos +
                         3u * (phase * input.spin_count + spin);
                     orbit_chart::inverse_lambert(
-                        sample, seed_reference.data() + 3u * spin,
-                        seed_frames.data() + 6u * spin,
+                        sample, reference.data() + 3u * spin,
+                        frames.data() + 6u * spin,
                         q_seed.data() + q_index(phase, spin, 0u, input.spin_count));
                 }
             }
@@ -832,20 +859,26 @@ struct AutonomousWorkspace {
         return std::isfinite(result) ? result : std::numeric_limits<double>::quiet_NaN();
     }
 
-    double palc_plane(const double *state) const noexcept
+    // At fixed coefficients and DC current, the projected residual is
+    // affine in omega / frequency_scale, with slope d(q_seed)/d(tau).
+    // Remove its weighted least-squares component along that tangent once.
+    // A frequency error must not drive a weak orbit into the stationary root.
+    // Only the subsequent full LLGS and work tests can certify a point.
+    double fitted_seed_frequency_ratio() const noexcept
     {
-        const double frequency_scaled = state[coefficient_count];
-        const double current_scaled = state[coefficient_count + 1u];
-        long double plane = -static_cast<long double>(palc->step);
-        for (std::size_t i = 0u; i < coefficient_count; ++i) {
-            plane += static_cast<long double>((*palc->tangent_state)[i]) *
-                (state[i] - (*palc->anchor_coefficients)[i]);
+        long double slope_residual = 0.0L;
+        for (std::size_t mode = 0u; mode < mode_count; ++mode) {
+            for (std::size_t spin = 0u; spin < problem.spin_count; ++spin) {
+                for (std::size_t axis = 0u; axis < 2u; ++axis) {
+                    const auto i = orbit_chart::coefficient_index(
+                        mode, spin, axis, problem.spin_count);
+                    slope_residual += static_cast<long double>(normalized_weights[spin]) *
+                        phase_tangent_coefficients[i] * snes_residual[i];
+                }
+            }
         }
-        plane += static_cast<long double>((*palc->tangent_state)[coefficient_count]) *
-            (frequency_scaled - palc->anchor_frequency_scaled);
-        plane += static_cast<long double>((*palc->tangent_state)[coefficient_count + 1u]) *
-            (current_scaled - palc->anchor_current_scaled);
-        return static_cast<double>(plane);
+        const long double slope_norm = phase_reference_norm;
+        return static_cast<double>(1.0L - slope_residual / (slope_norm * slope_norm));
     }
 
     bool evaluate_harmonic_balance(const double *state, double *residual)
@@ -974,7 +1007,7 @@ struct AutonomousWorkspace {
             hb_residual / scaled_motion,
             std::abs(phase_residual) / scaled_motion);
         if (palc != nullptr) {
-            plane_residual = palc_plane(state);
+            plane_residual = palc->residual(state);
             if (!std::isfinite(plane_residual)) {
                 failure = EvaluationFailure::nonfinite;
                 write_message(failure_message.data(), failure_message.size(),
@@ -1796,41 +1829,6 @@ bool materialize_and_certify(
     return true;
 }
 
-
-
-
-bool seed_is_nonstationary(
-    const std::vector<double> &coefficients,
-    std::size_t harmonics,
-    std::size_t spin_count,
-    const std::vector<double> &weights) noexcept
-{
-    long double speed_sq = 0.0L;
-    double coefficient_scale = 0.0;
-    for (double value : coefficients) {
-        coefficient_scale = std::max(coefficient_scale, std::abs(value));
-    }
-    for (std::size_t h = 1u; h <= harmonics; ++h) {
-        const std::size_t cmode = 2u * h - 1u;
-        const std::size_t smode = 2u * h;
-        for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-            for (std::size_t component = 0u; component < 2u; ++component) {
-                const double c = coefficients[orbit_chart::coefficient_index(
-                    cmode, spin, component, spin_count)];
-                const double s = coefficients[orbit_chart::coefficient_index(
-                    smode, spin, component, spin_count)];
-                speed_sq += static_cast<long double>(weights[spin]) *
-                    h * h * (static_cast<long double>(c) * c +
-                             static_cast<long double>(s) * s);
-            }
-        }
-    }
-    const double speed = std::sqrt(static_cast<double>(speed_sq));
-    return std::isfinite(speed) &&
-        speed > 64.0 * std::numeric_limits<double>::epsilon() *
-            std::max(1.0, coefficient_scale);
-}
-
 AutonomousOrbitStatus solve_fixed_resolved(
     const AutonomousOrbitProblem &problem,
     const double *seed_m_aos,
@@ -1884,13 +1882,6 @@ AutonomousOrbitStatus solve_fixed_resolved(
             resolved, seed_m_aos, current, frequency_seed, std::abs(current),
             nullptr, nullptr, nullptr,
             additional_cancel_context, additional_cancel_requested);
-        if (!seed_is_nonstationary(
-                workspace.initial_coefficients_storage, resolved.harmonics,
-                resolved.spin_count, workspace.normalized_weights)) {
-            write_message(error, error_capacity,
-                "autonomous seed must contain a phase-resolvable nonstationary orbit");
-            return AutonomousOrbitStatus::invalid_input;
-        }
         std::vector<double> state(workspace.state_count, 0.0);
         std::copy(
             workspace.initial_coefficients_storage.begin(),
@@ -1903,6 +1894,18 @@ AutonomousOrbitStatus solve_fixed_resolved(
         }
 
         const double solve_tolerance = projected_tolerance(resolved);
+        if (workspace.projected_residual > solve_tolerance) {
+            const double fitted = workspace.fitted_seed_frequency_ratio();
+            if (std::isfinite(fitted) && fitted > 0.0 && fitted != 1.0 &&
+                std::isfinite(fitted * frequency_seed) && fitted * frequency_seed > 0.0) {
+                state[coefficient_count] = fitted;
+                if (!workspace.evaluate_harmonic_balance(
+                        state.data(), workspace.snes_residual.data())) {
+                    write_message(error, error_capacity, workspace.failure_message.data());
+                    return status_for_failure(workspace.failure);
+                }
+            }
+        }
         if (workspace.projected_residual <= solve_tolerance) {
             AutonomousOrbitResult seed_candidate{};
             char seed_error[512]{};
@@ -1997,64 +2000,6 @@ AutonomousOrbitStatus solve_fixed_resolved(
 #endif
 }
 
-double state_inner(
-    const double *a,
-    const double *b,
-    std::size_t coefficient_count,
-    std::size_t mode_count,
-    std::size_t spin_count,
-    const std::vector<double> &weights) noexcept
-{
-    long double value = 0.0L;
-    for (std::size_t mode = 0u; mode < mode_count; ++mode) {
-        for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-            const long double weight =
-                static_cast<long double>(weights[spin]) / mode_count;
-            for (std::size_t component = 0u; component < 2u; ++component) {
-                const std::size_t index = orbit_chart::coefficient_index(
-                    mode, spin, component, spin_count);
-                value += weight * a[index] * b[index];
-            }
-        }
-    }
-    value += static_cast<long double>(a[coefficient_count]) * b[coefficient_count];
-    value += static_cast<long double>(a[coefficient_count + 1u]) *
-        b[coefficient_count + 1u];
-    const double result = static_cast<double>(value);
-    return std::isfinite(result) ? result : std::numeric_limits<double>::quiet_NaN();
-}
-
-double state_distance(
-    const double *a,
-    const double *b,
-    std::size_t coefficient_count,
-    std::size_t mode_count,
-    std::size_t spin_count,
-    const std::vector<double> &weights) noexcept
-{
-    long double square = 0.0L;
-    for (std::size_t mode = 0u; mode < mode_count; ++mode) {
-        for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-            const long double weight =
-                static_cast<long double>(weights[spin]) / mode_count;
-            for (std::size_t component = 0u; component < 2u; ++component) {
-                const std::size_t index = orbit_chart::coefficient_index(
-                    mode, spin, component, spin_count);
-                const long double delta = static_cast<long double>(a[index]) - b[index];
-                square += weight * delta * delta;
-            }
-        }
-    }
-    const long double dw = static_cast<long double>(a[coefficient_count]) -
-        b[coefficient_count];
-    const long double dj = static_cast<long double>(a[coefficient_count + 1u]) -
-        b[coefficient_count + 1u];
-    square += dw * dw + dj * dj;
-    const double distance = std::sqrt(static_cast<double>(square));
-    return std::isfinite(distance) ? distance :
-        std::numeric_limits<double>::infinity();
-}
-
 std::int32_t direction_of(double delta) noexcept
 {
     return delta > 0.0 ? 1 : (delta < 0.0 ? -1 : 0);
@@ -2141,8 +2086,6 @@ AutonomousOrbitStatus refresh_anchor(
 }
 
 } // namespace
-
-
 
 AutonomousOrbitStatus solve_autonomous_orbit_at_current(
     const AutonomousOrbitProblem &problem,
@@ -2303,20 +2246,7 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
             return result;
         }
 
-        std::vector<double> weights(problem.spin_count, 0.0);
-        double weight_max = 0.0;
-        for (std::size_t spin = 0u; spin < problem.spin_count; ++spin) {
-            weight_max = std::max(weight_max, problem.spin_action_j_s[spin]);
-        }
-        long double weight_sum = 0.0L;
-        for (std::size_t spin = 0u; spin < problem.spin_count; ++spin) {
-            weight_sum += static_cast<long double>(problem.spin_action_j_s[spin] / weight_max);
-        }
-        for (std::size_t spin = 0u; spin < problem.spin_count; ++spin) {
-            weights[spin] = static_cast<double>(
-                static_cast<long double>(problem.spin_action_j_s[spin] / weight_max) /
-                weight_sum);
-        }
+        const auto weights = spin_weights(problem);
 
         std::vector<double> aligned_second;
         if (!orbit_chart::align_orbit_phase(
@@ -2378,9 +2308,8 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
         std::vector<double> older_state = make_state(first);
         std::vector<double> current_state = make_state(second);
         const std::size_t mode_count = 2u * resolved.harmonics + 1u;
-        const double anchor_distance = state_distance(
-            older_state.data(), current_state.data(), coefficient_count,
-            mode_count, resolved.spin_count, weights);
+        const PalcMetric metric{weights, mode_count};
+        const double anchor_distance = metric.distance(current_state.data(), older_state.data());
         if (!std::isfinite(anchor_distance) || anchor_distance <= 0.0) {
             set_branch_message(result,
                 "phase-aligned 2C anchors do not define a finite oriented PALC secant");
@@ -2504,14 +2433,8 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
                         std::vector<double> anchor_coefficients(
                             current_state.begin(),
                             current_state.begin() + static_cast<std::ptrdiff_t>(coefficient_count));
-                        PalcPlane plane{};
-                        plane.anchor_coefficients = &anchor_coefficients;
-                        plane.tangent_state = &tangent;
-                        plane.frequency_scale = omega_scale;
-                        plane.current_scale = current_scale;
-                        plane.anchor_frequency_scaled = current_state[coefficient_count];
-                        plane.anchor_current_scaled = current_state[coefficient_count + 1u];
-                        plane.step = trial_step;
+                        const PalcPlane plane{
+                            metric, current_state.data(), tangent.data(), trial_step};
 
                         std::unique_lock<std::mutex> process_lock(
                             fullmag::fem::runtime::petsc_slepc_process_mutex());
@@ -2624,6 +2547,20 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
                 return result;
             }
 
+            // Reject a reversed or degenerate step before exposing any data
+            // to the persistence callback. A certified step has positive
+            // projection onto the same secant used by the predictor.
+            const double accepted_distance = metric.distance(
+                accepted_state.data(), current_state.data());
+            const long double direction = metric.increment_product(
+                accepted_state.data(), current_state.data(), tangent.data());
+            if (!std::isfinite(direction) || direction <= 0.0L ||
+                !std::isfinite(accepted_distance) || accepted_distance <= 0.0) {
+                result.status = AutonomousOrbitBranchStatus::incomplete;
+                set_branch_message(result,
+                    "2C PALC lost the positive orientation of its weighted secant");
+                return result;
+            }
             const double cumulative = result.cumulative_arclength + trial_step;
             if (!(cumulative > result.cumulative_arclength) || !std::isfinite(cumulative)) {
                 result.status = AutonomousOrbitBranchStatus::incomplete;
@@ -2631,8 +2568,7 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
                     "2C PALC step cannot advance cumulative arclength in FP64");
                 return result;
             }
-            const double previous_current =
-                current_state[coefficient_count + 1u] * current_scale;
+            const double previous_current = history.back().current;
             AutonomousOrbitBranchPoint point{};
             point.point_index = result.accepted_point_count;
             point.accepted_palc_step = palc_step;
@@ -2674,34 +2610,9 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
                 result.current_fold_brackets.push_back(point.current_fold_bracket);
             }
 
-            std::vector<double> delta(branch_state_count, 0.0);
             for (std::size_t i = 0u; i < branch_state_count; ++i) {
-                delta[i] = accepted_state[i] - current_state[i];
+                tangent[i] = (accepted_state[i] - current_state[i]) / accepted_distance;
             }
-            double direction = state_inner(
-                delta.data(), tangent.data(), coefficient_count, mode_count,
-                resolved.spin_count, weights);
-            if (!std::isfinite(direction) || direction == 0.0) {
-                result.status = AutonomousOrbitBranchStatus::incomplete;
-                set_branch_message(result,
-                    "2C PALC corrector lost its orientation in the normalized state metric");
-                return result;
-            }
-            if (direction < 0.0) {
-                for (double &value : delta) value = -value;
-            }
-            const double accepted_distance = state_distance(
-                current_state.data(), accepted_state.data(), coefficient_count,
-                mode_count, resolved.spin_count, weights);
-            if (!std::isfinite(accepted_distance) || accepted_distance <= 0.0) {
-                result.status = AutonomousOrbitBranchStatus::incomplete;
-                set_branch_message(result, "2C PALC accepted a zero-length correction");
-                return result;
-            }
-            for (std::size_t i = 0u; i < branch_state_count; ++i) {
-                tangent[i] = delta[i] / accepted_distance;
-            }
-            older_state = std::move(current_state);
             current_state = std::move(accepted_state);
             next_step = std::min(policy.max_arc_step, trial_step * 1.25);
             result.next_arc_step = next_step;

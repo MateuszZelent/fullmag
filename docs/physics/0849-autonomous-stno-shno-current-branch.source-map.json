@@ -163,7 +163,8 @@
         "native-publication",
         "native-cpp-fold",
         "native-palc",
-        "native-core-test"
+        "native-core-test",
+        "native-palc-metric"
       ]
     },
     {
@@ -241,7 +242,9 @@
         "native-core",
         "native-weak-case",
         "native-palc",
-        "native-hb-check"
+        "native-hb-check",
+        "native-palc-metric",
+        "native-fit-omega"
       ]
     }
   ],
@@ -804,7 +807,7 @@
       "id": "native-core-test",
       "path": "backends/fem/tests/frequency_domain/autonomous_orbit_contract.cpp",
       "symbol": "test_cpp_fold_and_rotated_seed_orientation",
-      "responsibility": "Sprawdza przejście przez minimum prądu i odporność na zmianę fazy początkowej."
+      "responsibility": "Sprawdza położenie pierwszego korektora, punkt zwrotny, zmianę fazy oraz równoważny podział objętości w proporcji 1 do 3."
     },
     {
       "id": "native-c-header",
@@ -865,6 +868,18 @@
       "path": "crates/fullmag-plan/src/lib.rs",
       "symbol": "validate_resolved_auto_oscillator_plan",
       "responsibility": "Weryfikuje zrealizowane źródło momentu i dane na elementach magnetycznych i w powietrzu."
+    },
+    {
+      "id": "native-palc-metric",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp",
+      "symbol": "increment_product",
+      "responsibility": "Stosuje te same wagi do normalizacji stycznej, warunku PALC i kontroli orientacji przed zapisem."
+    },
+    {
+      "id": "native-fit-omega",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp",
+      "symbol": "fitted_seed_frequency_ratio",
+      "responsibility": "Dopasowuje częstość do ruchu początkowej orbity przed korektą kształtu."
     }
   ],
   "public_api": {
