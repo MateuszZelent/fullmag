@@ -160,6 +160,49 @@ try {
     }
 
     $script:wrapper = Join-Path $DataRoot "bin\run-server.ps1"
+    & {
+        $installAst = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PSScriptRoot "install-hub.ps1"), [ref]$tokens, [ref]$errors)
+        if ($errors.Count) { throw ($errors | Out-String) }
+        foreach ($statement in $installAst.EndBlock.Statements) {
+            if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $statement.Name -in @("Test-HubInstallProcess", "Invoke-NativeChecked", "Resolve-InstallQueue")) {
+                . ([scriptblock]::Create($statement.Extent.Text))
+            }
+        }
+        $api = [PSCustomObject]@{ Name="node.exe"; CommandLine='node --no-warnings "' + $appDir + '\portal\api\dist\main.js"' }
+        Assert-True (Test-HubInstallProcess $api $DataRoot) "Installer missed the Hub API"
+        Assert-True (Test-HubCommandPath $api.CommandLine (Join-Path $appDir "portal\api\dist\main.js")) "Updater missed the Hub API"
+        $api.CommandLine = 'node.exe C:\tools\lint.js "' + $appDir + '\portal\api\dist\main.js"'
+        Assert-True (-not (Test-HubInstallProcess $api $DataRoot)) "Matched a tool inspecting main.js"
+        Assert-True (-not (Test-HubCommandPath $api.CommandLine (Join-Path $appDir "portal\api\dist\main.js"))) "Updater matched a tool inspecting main.js"
+        $api.CommandLine = 'node "' + $DataRoot + '-other\app\portal\api\dist\main.js"'
+        Assert-True (-not (Test-HubInstallProcess $api $DataRoot)) "Matched another Hub by root prefix"
+        $api.CommandLine = 'node.exe npm-cli.js ci --cache "' + $stagingDir + '\npm-cache"'
+        Assert-True (-not (Test-HubInstallProcess $api $DataRoot)) "Matched an updater subprocess"
+        $proxy = [PSCustomObject]@{ Name="caddy.exe"; ExecutablePath=(Join-Path $DataRoot "bin\caddy.exe") }
+        Assert-True (Test-HubInstallProcess $proxy $DataRoot) "Installer missed the Hub proxy"
+        Assert-True (-not (Test-HubInstallProcess $proxy $appDir)) "Matched an unrelated proxy"
+        Invoke-NativeChecked { & $nodeExe -e "process.exit(7)" } "robocopy" -MaxOkExitCode 7
+        try {
+            Invoke-NativeChecked { & $nodeExe -e "process.exit(-1)" } "Interrupted installer helper"
+            throw "Installer accepted a failed helper"
+        } catch {
+            if ($_.Exception.Message -notmatch "Interrupted installer helper \(exit code -1\)") { throw }
+        }
+        # A previous portal can queue a request after installer preflight but before shutdown.
+        $statusPath = Join-Path $stagingDir "status.json"
+        $since = [DateTimeOffset]::UtcNow.AddSeconds(-5)
+        $pending = @{ state="queued"; started_at=[DateTime]::UtcNow.ToString("o"); target_sha=$new; failed_target_sha=$old }
+        [IO.File]::WriteAllText($statusPath, ($pending | ConvertTo-Json))
+        Resolve-InstallQueue $statusPath $since
+        $settled = Read-JsonSafe $statusPath
+        Assert-True ($settled.state -eq "idle" -and $settled.failed_target_sha -eq $old) "Misclassified an unattempted release"
+        $pending.state = "building"
+        [IO.File]::WriteAllText($statusPath, ($pending | ConvertTo-Json))
+        Resolve-InstallQueue $statusPath $since
+        Assert-True ((Read-JsonSafe $statusPath).state -eq "building") "Installer overwrote a real update phase"
+    }
     Assert-HubTask -TaskName "FullMagValid-Server" -Wrapper $wrapper
     try {
         Assert-HubTask -TaskName "FullMagValid-Server" -Wrapper "C:\other\bin\run-server.ps1"
@@ -168,17 +211,106 @@ try {
         if ($_.Exception.Message -notmatch "does not belong") { throw }
     }
     Assert-True (Test-HubCommandPath ('-File "' + $wrapper + '"') $wrapper) "Missing wrapper match"
+    Assert-True (-not (Test-HubCommandPath ('-File other.ps1 -Input "' + $wrapper + '"') $wrapper)) "Matched a wrapper passed as data"
     Assert-True (-not (Test-HubCommandPath '-File "C:\other\bin\run-server.ps1"' $wrapper)) "Matched another installation"
     Assert-True (-not (Test-HubCommandPath ($wrapper + ".old") $wrapper)) "Matched a filename prefix"
 
-    $lockPath = Join-Path $DataRoot "update.lock"
+    $dataDir = Join-Path $DataRoot "data"
+    [void][IO.Directory]::CreateDirectory($dataDir)
+    $lockPath = Join-Path $dataDir "update.lock"
+    $legacy = '{"pid":' + $PID + '}'
+    [IO.File]::WriteAllText($lockPath, $legacy)
+    Assert-True ($null -eq (Open-HubUpdateLock $lockPath)) "Ignored a live legacy updater"
+    Assert-True ([IO.File]::ReadAllText($lockPath) -ceq $legacy) "Replaced a live PID record"
     [IO.File]::WriteAllText($lockPath, '{"pid":2147483647}')
     $lock = Open-HubUpdateLock $lockPath
     try {
         Assert-True ($null -ne $lock) "Stale lock was not reclaimed"
         Assert-True ($null -eq (Open-HubUpdateLock $lockPath)) "Concurrent updater acquired the lock"
+        try {
+            Open-HubInstallLock $DataRoot
+            throw "An installer acquired the active updater's lock"
+        } catch {
+            if ($_.Exception.Message -notmatch "deployment is already active") { throw }
+        }
+        Assert-True (-not (Test-Path -LiteralPath $appDir)) "A blocked installer recreated app during a swap"
     } finally { $lock.Dispose() }
     Assert-True (-not (Test-Path -LiteralPath $lockPath)) "The lock outlived its owner"
+
+    & {
+        function Get-ScheduledTask { return @() }
+        $installLock = Open-HubInstallLock $DataRoot
+        try {
+            Assert-True ($installLock -is [IO.FileStream]) "Installer did not acquire the update lock"
+            Assert-True ($null -eq (Open-HubUpdateLock $lockPath)) "Updater entered an active installation"
+            & $nodeExe -e "const fs=require('node:fs'); if(JSON.parse(fs.readFileSync(process.argv[1])).operation!=='install') process.exit(1)" $lockPath
+            Assert-True ($LASTEXITCODE -eq 0) "The running portal cannot identify the installer"
+        } finally { $installLock.Dispose() }
+        $statusPath = Join-Path $dataDir "update-status.json"
+        $pending = @{ state="queued"; started_at=[DateTime]::UtcNow.ToString("o") } | ConvertTo-Json
+        [IO.File]::WriteAllText($statusPath, $pending)
+        try {
+            Open-HubInstallLock $DataRoot
+            throw "Installer overtook an already queued update"
+        } catch {
+            if ($_.Exception.Message -notmatch "already queued") { throw }
+        }
+        Assert-True ([IO.File]::ReadAllText($statusPath) -ceq $pending) "Installer changed the queued request"
+        [IO.File]::Delete($statusPath)
+        function Get-ScheduledTask {
+            return [PSCustomObject]@{
+                TaskPath="\"; TaskName="FullMagValid-Server"
+                Actions=@([PSCustomObject]@{ Arguments='-File "C:\other\bin\run-server.ps1"' })
+            }
+        }
+        try {
+            Open-HubInstallLock $DataRoot
+            throw "Installer would stop tasks from a different DataRoot"
+        } catch {
+            if ($_.Exception.Message -notmatch "does not belong") { throw }
+        }
+        Assert-True (-not (Test-Path -LiteralPath $lockPath)) "Failed preflight leaked the install lock"
+    }
+
+    # Simulate Task Scheduler terminating a separate owner without running finally.
+    # The child has only the lock functions and works inside this disposable fixture.
+    $holderFile = Join-Path $stagingDir "hold-lock.ps1"
+    $ready = Join-Path $stagingDir "owner-ready"
+    $definitions = foreach ($statement in $ast.EndBlock.Statements) {
+        if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            $statement.Name -in @("Clear-LegacyHubLock", "Open-HubUpdateLock")) {
+            $statement.Extent.Text
+        }
+    }
+    $hold = @'
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+$handle = Open-HubUpdateLock (Join-Path $root "data\update.lock") -Installer
+if (-not $handle) { throw "Cannot acquire test lock" }
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot "owner-ready"), [string]$PID)
+Start-Sleep -Seconds 60
+'@
+    Write-Utf8WithBom $holderFile (($definitions + $hold) -join [Environment]::NewLine)
+    $info = [Diagnostics.ProcessStartInfo]::new((Get-Command powershell.exe).Source, '-NoProfile -NonInteractive -File "' + $holderFile + '"')
+    $info.UseShellExecute = $false
+    $info.WorkingDirectory = $stagingDir
+    $holder = [Diagnostics.Process]::Start($info)
+    try {
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $holder.HasExited -and -not [IO.File]::Exists($ready) -and $wait.Elapsed.TotalSeconds -lt 15) {
+            Start-Sleep -Milliseconds 50
+        }
+        Assert-True ([IO.File]::Exists($ready)) "Child did not acquire the install lock"
+        Assert-True ($null -eq (Open-HubUpdateLock $lockPath)) "Updater entered an installation in another process"
+    } finally {
+        if (-not $holder.HasExited) { $holder.Kill() }
+        $holder.WaitForExit()
+        $holder.Dispose()
+    }
+    Assert-True (-not [IO.File]::Exists($lockPath)) "Aborted installer left a lock behind"
+    $recovered = Open-HubUpdateLock $lockPath
+    Assert-True ($null -ne $recovered) "Could not update after an interrupted installation"
+    $recovered.Dispose()
 
     # A scanner may still hold a staged file when the queue forces a deferral.
     # Cleanup can warn, but it must not turn that commit into a failed release.
@@ -211,6 +343,18 @@ try {
     } else {
         New-TestRelease $appNextDir $new
     }
+    # A legacy installer can still replace app without taking the deployment lock.
+    $stampPath = Join-Path $appDir ".hub-build.json"
+    [IO.File]::WriteAllText($stampPath, (@{commit_sha=$other} | ConvertTo-Json))
+    $oldProcess = $script:child.Id
+    $swapped = Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $new -InstalledSha $old
+    Assert-True (-not $swapped -and $script:child.Id -eq $oldProcess) "Overwrote a concurrent installation"
+    Assert-True ((Read-JsonSafe $stampPath).commit_sha -eq $other) "Replaced the installer's stamp"
+    [IO.File]::WriteAllText($stampPath, (@{commit_sha=$old;built_at="2026-12-12T10:15:00Z"} | ConvertTo-Json))
+    $swapped = Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $new -InstalledSha $old -InstalledBuiltAt "2026-12-12T08:00:00Z"
+    Assert-True (-not $swapped -and $script:child.Id -eq $oldProcess) "Overwrote a rebuild of the same commit"
+    [IO.File]::WriteAllText($stampPath, (@{commit_sha=$old} | ConvertTo-Json))
+
     # Work can arrive while npm builds the release. A deferred update must leave
     # both the current process and the staged release alone at the swap boundary.
     $queueDb = Join-Path $DataRoot "queue.sqlite"

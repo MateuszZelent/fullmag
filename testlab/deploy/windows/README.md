@@ -36,11 +36,16 @@ Skrypt wykonuje bezpieczną migawkę online (`VACUUM INTO`), kopiuje bazę i art
 
 ## 2. Instalacja lub aktualizacja Hubu
 
+Do zwykłej aktualizacji użyj panelu Hubu albo włącz automat z warunkiem pustej kolejki. Pełny instalator służy do konfiguracji hosta i zatrzymuje API oraz Caddy na czas budowania. Uruchamiaj go z aktualnego checkoutu po zakończeniu zadań.
+
+Instalator i aktualizator współdzielą blokadę `data\update.lock`. Gdy aktualizacja już działa lub czeka na uruchomienie, instalator przerywa pracę przed zmianą katalogu aplikacji i przed zatrzymaniem usług. Poczekaj na zakończenie operacji i sprawdź wersję przez `/api/health`. Windows zwalnia blokadę po zamknięciu procesu. Nie usuwaj jej ręcznie.
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File \\wsl.localhost\Ubuntu-22.04\home\kkingstoun\git\fullmag\testlab\deploy\windows\install-hub.ps1
 ```
 
-Skrypt jest idempotentny — można go ponownie uruchomić po każdym `git pull`:
+### Zakres pełnej instalacji
+
 - blokuje uprawnienia NTFS na `F:\FullMagValid\fullmagvalid.env` wyłącznie dla `SYSTEM`, `Administrators` i instalującego konta,
 - pobiera oficjalnego `caddy.exe` z modułem `dns.providers.cloudflare`,
 - kopiuje i buduje pakiety `testlab/` do `F:\FullMagValid\app` (bez pobierania przeglądarek Playwright),

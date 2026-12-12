@@ -18,6 +18,7 @@ const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 const SAFE_TASK_NAME_RE = /^[a-zA-Z0-9._-]+$/;
 const HUB_WATCH_PATHS = ["testlab/**"] as const;
 const MAX_LOG_TAIL_BYTES = 12 * 1024;
+const INSTALL_IN_PROGRESS = "Trwa instalacja Hubu w Windows. Poczekaj na jej zakończenie.";
 const ACTIVE_STATES = new Set<HubUpdaterState>([
   "queued",
   "checking",
@@ -111,7 +112,7 @@ async function defaultWindowsTaskTrigger(taskName: string): Promise<void> {
       "-NoProfile",
       "-NonInteractive",
       "-Command",
-      `Start-ScheduledTask -TaskName '${taskName}'`,
+      `Start-ScheduledTask -TaskPath '\\' -TaskName '${taskName}' -ErrorAction Stop`,
     ],
     { timeout: 15_000, windowsHide: true },
   );
@@ -212,6 +213,20 @@ export class HubUpdaterController {
 
   private readPersistedStatus(): PersistedUpdateStatusFile {
     return readJsonFileSafe<PersistedUpdateStatusFile>(this.config.statusFilePath) ?? {};
+  }
+
+  private isInstalling(): boolean {
+    if (this.platform !== "win32" || !this.config.dataRoot) return false;
+    const lock = readJsonFileSafe<{ operation?: string; pid?: number }>(
+      path.join(this.config.dataRoot, "data", "update.lock"),
+    );
+    if (lock?.operation !== "install" || !Number.isSafeInteger(lock.pid) || !lock.pid || lock.pid < 1) return false;
+    try {
+      process.kill(lock.pid, 0); // Probe only. A stale PID file must not disable self-update.
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "EPERM";
+    }
   }
 
   private isPersistedActive(persisted: PersistedUpdateStatusFile): boolean {
@@ -316,15 +331,18 @@ export class HubUpdaterController {
       }
     }
 
-    const inProgress = this.isPersistedActive(persisted);
+    const installing = this.isInstalling();
+    const inProgress = this.isPersistedActive(persisted) || installing;
+    if (installing) {
+      autoUpdateEligible = false;
+      updateReason = INSTALL_IN_PROGRESS;
+    }
     const staleActive = this.isPersistedStaleActive(persisted);
-    const updaterState: HubUpdaterState = inProgress
-      ? (persisted.state ?? "queued")
+    const updaterState: HubUpdaterState = installing
+      ? "verifying"
       : staleActive
         ? "failed"
-        : persisted.state && !ACTIVE_STATES.has(persisted.state)
-          ? persisted.state
-          : "idle";
+        : (persisted.state ?? "idle");
     const effectiveFailedTargetSha = staleActive
       ? (persisted.target_sha?.toLowerCase() ?? persisted.failed_target_sha ?? null)
       : (persisted.failed_target_sha ?? null);
@@ -378,6 +396,7 @@ export class HubUpdaterController {
     }
 
     const current = this.readPersistedStatus();
+    if (this.isInstalling()) throw new TestLabError(409, "HUB_UPDATE_IN_PROGRESS", INSTALL_IN_PROGRESS);
     if (this.isPersistedActive(current)) {
       throw new TestLabError(
         409,
@@ -400,6 +419,18 @@ export class HubUpdaterController {
       backup_path: current.backup_path ?? null,
     };
     writeJsonAtomic(this.config.statusFilePath, queuedState);
+    // The installer checks for queued requests after taking the lock. Check the
+    // other side of that race before dispatching a task that could never start.
+    if (this.isInstalling()) {
+      writeJsonAtomic(this.config.statusFilePath, current.state ? current : {
+        ...queuedState,
+        state: "idle",
+        triggered_by: null,
+        started_at: null,
+        target_sha: null,
+      });
+      throw new TestLabError(409, "HUB_UPDATE_IN_PROGRESS", INSTALL_IN_PROGRESS);
+    }
 
     try {
       await this.triggerTaskImpl(this.config.taskName);
@@ -433,6 +464,7 @@ export class HubUpdaterController {
    */
   async maybeAutoUpdate(): Promise<{ triggered: boolean; reason: string }> {
     if (!this.isSupported) return { triggered: false, reason: "unsupported" };
+    if (this.isInstalling()) return { triggered: false, reason: "in_progress" };
 
     const persisted = this.readPersistedStatus();
     if (this.isPersistedStaleActive(persisted)) {

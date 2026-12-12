@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -147,6 +147,35 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
 
       // Enable auto-update with only_when_idle=true
       fx.controller.updateSettings({ auto_update_enabled: true, auto_update_only_when_idle: true });
+
+      // The portal is already running while install-hub.ps1 still checks HTTPS.
+      // Queuing an update then could leave a phantom request for the next 35 minutes.
+      const lockFile = path.join(fx.dir, "data", "update.lock");
+      mkdirSync(path.dirname(lockFile), { recursive: true });
+      writeFileSync(lockFile, JSON.stringify({ operation: "install", pid: process.pid }));
+      assert.equal(fx.controller.getStatus().updater_state, "verifying");
+      assert.deepEqual(await fx.controller.maybeAutoUpdate(), { triggered: false, reason: "in_progress" });
+      await assert.rejects(fx.controller.triggerUpdate("admin"), { code: "HUB_UPDATE_IN_PROGRESS" });
+      assert.equal(existsSync(fx.statusFilePath), false);
+      assert.deepEqual(fx.triggeredTasks, []);
+      writeFileSync(lockFile, JSON.stringify({ operation: "install", pid: 2147483647 }));
+      assert.equal(fx.controller.getStatus().in_progress, false);
+      rmSync(lockFile);
+
+      // The installer can win between the initial check and the queued write.
+      const readRef = fx.store.getRemoteRef.bind(fx.store);
+      fx.store.getRemoteRef = (refName) => {
+        writeFileSync(lockFile, JSON.stringify({ operation: "install", pid: process.pid }));
+        return readRef(refName);
+      };
+      await assert.rejects(fx.controller.triggerUpdate("admin"), { code: "HUB_UPDATE_IN_PROGRESS" });
+      fx.store.getRemoteRef = readRef;
+      rmSync(lockFile);
+      const interrupted = fx.controller.getStatus();
+      assert.equal(interrupted.updater_state, "idle");
+      assert.equal(interrupted.last_target_sha, null);
+      assert.equal(interrupted.last_failed_target_sha, null);
+      assert.deepEqual(fx.triggeredTasks, []);
 
       // Queue a scenario run so queue_busy=true -> maybeAutoUpdate defers
       fx.store.createScenarioDraft({

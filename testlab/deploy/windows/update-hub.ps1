@@ -17,7 +17,8 @@
 [CmdletBinding()]
 param(
     [string]$DataRoot = "F:\FullMagValid",
-    [switch]$Force
+    [switch]$Force,
+    [switch]$AcquireInstallLock
 )
 
 $ErrorActionPreference = "Stop"
@@ -201,7 +202,11 @@ function Resolve-ToolPath([string]$Name, [string[]]$Fallbacks) {
 }
 
 function Test-HubCommandPath([string]$CommandLine, [string]$Path) {
-    return $CommandLine -match ('(?:^|[\s"])' + [regex]::Escape($Path) + '(?=$|[\s"])')
+    if ($Path -like "*.ps1") {
+        $file = [regex]::Match($CommandLine, '(?i)(?:^|\s)-File\s+("[^"]+"|\S+)')
+        return $file.Success -and $file.Groups[1].Value.Trim('"') -eq $Path
+    }
+    return $CommandLine -match ('^\s*(?:"[^"]+"|\S+)\s+(?:--no-warnings\s+)?"?' + [regex]::Escape($Path) + '"?\s*$')
 }
 
 function Assert-HubTask([string]$TaskName, [string]$Wrapper) {
@@ -606,9 +611,23 @@ try {
     return ($result -ceq "idle")
 }
 
+function Test-HubSwapSource([string]$LivePath, [string]$InstalledSha, [string]$InstalledBuiltAt) {
+    # Older installers can still replace app without participating in update.lock.
+    $stamp = Read-JsonSafe (Join-Path $LivePath ".hub-build.json")
+    $currentSha = if ($stamp -and $stamp.PSObject.Properties["commit_sha"]) {
+        ([string]$stamp.commit_sha).Trim()
+    } else { "" }
+    $builtAt = if ($stamp -and $stamp.PSObject.Properties["built_at"]) { [string]$stamp.built_at } else { "" }
+    if ($currentSha -ne $InstalledSha -or $builtAt -ne $InstalledBuiltAt) {
+        Write-UpdaterLog "Installed Hub changed during staging. Preserving the other installation."
+        return $false
+    }
+    return $true
+}
+
 function Switch-HubBuild(
     [string]$RootPath, [int]$Port, [string]$TargetSha, [string]$InstalledSha,
-    [string]$AutoUpdateDb, [string]$SettingsPath
+    [string]$AutoUpdateDb, [string]$SettingsPath, [string]$InstalledBuiltAt
 ) {
     $live = Join-Path $RootPath "app"
     $next = Join-Path $RootPath "app-next"
@@ -616,6 +635,7 @@ function Switch-HubBuild(
     $short = $TargetSha.Substring(0, 10)
     $script:RollbackVerified = $false
 
+    if (-not (Test-HubSwapSource $live $InstalledSha $InstalledBuiltAt)) { return $false }
     if (-not (Test-Path -LiteralPath (Join-Path $live "portal\api\dist\main.js"))) {
         throw "Missing installed Hub entrypoint. Preserving app-prev."
     }
@@ -631,6 +651,7 @@ function Switch-HubBuild(
 
     # Retiring the previous tree may itself take minutes on a busy NTFS disk.
     Confirm-SwapDeadline $updateClock.Elapsed
+    if (-not (Test-HubSwapSource $live $InstalledSha $InstalledBuiltAt)) { return $false }
     if ($AutoUpdateDb -and -not (Test-HubAutoSwap $AutoUpdateDb $SettingsPath)) { return $false }
     Save-UpdateStatus -State "swapping"
     $previousMoved = $false
@@ -671,27 +692,41 @@ function Switch-HubBuild(
     return $true
 }
 
-function Open-HubUpdateLock([string]$Path) {
-    # Respect the old updater's PID file during the first self-refresh.
-    $existing = Read-JsonSafe $Path
-    if ($existing -and $existing.PSObject.Properties["pid"] -and
-        (Get-Process -Id ([int]$existing.pid) -ErrorAction SilentlyContinue)) {
-        return $null
-    }
-
-    # The open handle, not the file's presence, arbitrates concurrent invocations.
-    # DeleteOnClose removes the lock even if Task Scheduler terminates this process.
+function Clear-LegacyHubLock([string]$Path) {
+    # A legacy updater closes its handle and leaves a PID. Deny writers while
+    # checking it. Active modern owners cause a sharing violation here.
     try {
-        $handle = [IO.FileStream]::new($Path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite,
+        $legacy = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Delete)
+    } catch [IO.FileNotFoundException] {
+        return $true
+    }
+    try {
+        $reader = [IO.StreamReader]::new($legacy)
+        $raw = $reader.ReadToEnd().Trim()
+        $existing = if ($raw) { $raw | ConvertFrom-Json } else { $null }
+        if ($existing -and $existing.PSObject.Properties["pid"] -and
+            (Get-Process -Id ([int]$existing.pid) -ErrorAction SilentlyContinue)) {
+            return $false
+        }
+        [IO.File]::Delete($Path)
+        return $true
+    } finally { $legacy.Dispose() }
+}
+
+function Open-HubUpdateLock([string]$Path, [switch]$Installer) {
+    try {
+        if ([IO.File]::Exists($Path) -and -not (Clear-LegacyHubLock $Path)) { return $null }
+        # Never overwrite a PID or another handle created after the check.
+        $handle = [IO.FileStream]::new($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite,
             [IO.FileShare]::Read, 4096, [IO.FileOptions]::DeleteOnClose)
     } catch [IO.IOException] {
-        if (($_.Exception.GetBaseException().HResult -band 0xffff) -in @(32, 33)) { return $null }
+        if (($_.Exception.GetBaseException().HResult -band 0xffff) -in @(32, 33, 80, 183)) { return $null }
         throw
     }
     try {
-        $record = @{ pid = $PID; started_at = [DateTime]::UtcNow.ToString("o") } | ConvertTo-Json -Compress
+        $operation = if ($Installer) { "install" } else { "update" }
+        $record = @{ pid = $PID; operation = $operation; started_at = [DateTime]::UtcNow.ToString("o") } | ConvertTo-Json -Compress
         $bytes = [Text.Encoding]::UTF8.GetBytes($record)
-        $handle.SetLength(0)
         $handle.Write($bytes, 0, $bytes.Length)
         $handle.Flush()
         return $handle
@@ -701,42 +736,34 @@ function Open-HubUpdateLock([string]$Path) {
     }
 }
 
-Assert-HubTask -TaskName "FullMagValid-Server" -Wrapper (Join-Path $DataRoot "bin\run-server.ps1")
-foreach ($d in @($stagingDir, $dataDir, $backupsDir, $logsDir)) {
-    if (-not (Test-Path -LiteralPath $d)) {
-        New-Item -ItemType Directory -Path $d -Force | Out-Null
-    }
-}
-
-$updateLock = Open-HubUpdateLock $lockPath
-if ($null -eq $updateLock) {
-    Write-UpdaterLog "Another updater is already active; exiting."
-    exit 0
-}
-
-# Rotate large updater log (>2 MiB) so logs stay bounded across years of operation.
-if ((Test-Path -LiteralPath $logPath) -and ((Get-Item -LiteralPath $logPath).Length -gt 2MB)) {
-    Move-Item -Force -LiteralPath $logPath -Destination "$logPath.prev" -ErrorAction SilentlyContinue
-}
-
-$existingStatus = Read-JsonSafe $statusPath
-$startedAtIso = if ($existingStatus -and $existingStatus.state -eq "queued" -and $existingStatus.started_at) {
-    [string]$existingStatus.started_at
-} else {
-    (Get-Date).ToUniversalTime().ToString("o")
-}
-$triggeredBy = if ($existingStatus -and $existingStatus.triggered_by) { [string]$existingStatus.triggered_by } else { "scheduled-task" }
-$script:TargetSha = $null
-$script:BackupPath = $null
-$script:ActiveZipPath = $null
-$script:RollbackVerified = $false
-$script:StagingCreated = $false
-$script:FailedTargetSha = if ($existingStatus -and $existingStatus.failed_target_sha) { [string]$existingStatus.failed_target_sha } else { $null }
-
-# Clean any orphaned staging archives or temp backup helpers left by previously terminated runs.
-foreach ($stalePattern in @("src-*.zip", "sqlite-backup-*.cjs")) {
-    Get-ChildItem -LiteralPath $stagingDir -Filter $stalePattern -File -ErrorAction SilentlyContinue | ForEach-Object {
-        Remove-Item -Force -LiteralPath $_.FullName -ErrorAction SilentlyContinue
+function Open-HubInstallLock([string]$RootPath) {
+    $dir = Join-Path $RootPath "data"
+    [void][IO.Directory]::CreateDirectory($dir)
+    $handle = Open-HubUpdateLock (Join-Path $dir "update.lock") -Installer
+    if ($null -eq $handle) { throw "A Hub deployment is already active. Wait for it to finish before installing." }
+    try {
+        # The portal records queued before asking Task Scheduler to start.
+        $status = Read-JsonSafe (Join-Path $dir "update-status.json")
+        if ($status -and $status.state -eq "queued" -and
+            ([DateTimeOffset]$status.started_at).AddMinutes(35) -gt [DateTimeOffset]::UtcNow) {
+            throw "A Hub update is already queued. Wait for it to finish before installing."
+        }
+        # Task names are machine-wide. A different DataRoot has a different lock.
+        $wrappers = @{
+            "FullMagValid-Server" = "bin\run-server.ps1"
+            "FullMagValid-Caddy" = "bin\run-caddy.ps1"
+            "FullMagValid-Updater" = "bin\update-hub.ps1"
+        }
+        # Filtering by name in the cmdlet throws when installing for the first time.
+        foreach ($task in (Get-ScheduledTask -ErrorAction Stop)) {
+            if ($task.TaskPath -eq "\" -and $wrappers.ContainsKey($task.TaskName)) {
+                Assert-HubTask -TaskName $task.TaskName -Wrapper (Join-Path $RootPath $wrappers[$task.TaskName])
+            }
+        }
+        return $handle
+    } catch {
+        $handle.Dispose()
+        throw
     }
 }
 
@@ -758,7 +785,59 @@ function Save-UpdateStatus([string]$State, [string]$ErrorText = $null, [bool]$Fi
     Move-Item -Force -LiteralPath $tmp -Destination $statusPath
 }
 
+# Keep the scheduled updater self-contained: old releases refresh only this file.
+if ($AcquireInstallLock) { return Open-HubInstallLock $DataRoot }
+
+Assert-HubTask -TaskName "FullMagValid-Server" -Wrapper (Join-Path $DataRoot "bin\run-server.ps1")
+foreach ($d in @($stagingDir, $dataDir, $backupsDir, $logsDir)) {
+    if (-not (Test-Path -LiteralPath $d)) {
+        New-Item -ItemType Directory -Path $d -Force | Out-Null
+    }
+}
+
+$updateLock = Open-HubUpdateLock $lockPath
+if ($null -eq $updateLock) {
+    $pending = Read-JsonSafe $statusPath
+    if ($pending -and $pending.state -eq "queued") {
+        # Let an installer observing the same queued request release its lock.
+        Start-Sleep -Seconds 1
+        $updateLock = Open-HubUpdateLock $lockPath
+    }
+}
+if ($null -eq $updateLock) {
+    Write-UpdaterLog "Another Hub deployment is already active; exiting."
+    exit 0
+}
+
+$statusReady = $false
 try {
+    # Rotate large updater log (>2 MiB) so logs stay bounded across years of operation.
+    if ((Test-Path -LiteralPath $logPath) -and ((Get-Item -LiteralPath $logPath).Length -gt 2MB)) {
+        Move-Item -Force -LiteralPath $logPath -Destination "$logPath.prev" -ErrorAction SilentlyContinue
+    }
+
+    $existingStatus = Read-JsonSafe $statusPath
+    $startedAtIso = if ($existingStatus -and $existingStatus.state -eq "queued" -and $existingStatus.started_at) {
+        [string]$existingStatus.started_at
+    } else {
+        (Get-Date).ToUniversalTime().ToString("o")
+    }
+    $triggeredBy = if ($existingStatus -and $existingStatus.triggered_by) { [string]$existingStatus.triggered_by } else { "scheduled-task" }
+    $script:TargetSha = $null
+    $script:BackupPath = $null
+    $script:ActiveZipPath = $null
+    $script:RollbackVerified = $false
+    $script:StagingCreated = $false
+    $script:FailedTargetSha = if ($existingStatus -and $existingStatus.failed_target_sha) { [string]$existingStatus.failed_target_sha } else { $null }
+
+    # Clean any orphaned staging archives or temp backup helpers left by previously terminated runs.
+    foreach ($stalePattern in @("src-*.zip", "sqlite-backup-*.cjs")) {
+        Get-ChildItem -LiteralPath $stagingDir -Filter $stalePattern -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Remove-Item -Force -LiteralPath $_.FullName -ErrorAction SilentlyContinue
+        }
+    }
+
+    $statusReady = $true
     Save-UpdateStatus -State "checking"
     Write-UpdaterLog "=== FullMagValid Hub self-update started (triggered_by=$triggeredBy) ==="
 
@@ -823,6 +902,9 @@ try {
     $shortSha = $targetSha.Substring(0, 10)
 
     $installedStamp = Read-JsonSafe $buildStampPath
+    $installedBuiltAt = if ($installedStamp -and $installedStamp.PSObject.Properties["built_at"]) {
+        [string]$installedStamp.built_at
+    } else { "" }
     $installedSha = if ($installedStamp -and $installedStamp.commit_sha) {
         ([string]$installedStamp.commit_sha).Trim().ToLower()
     } else {
@@ -962,18 +1044,19 @@ try {
             Join-Path (Split-Path -Parent $dbPath) "update-settings.json"
         }
     }
-    if (Switch-HubBuild -RootPath $DataRoot -Port $internalPort -TargetSha $targetSha -InstalledSha $installedSha @auto) {
+    if (Switch-HubBuild -RootPath $DataRoot -Port $internalPort -TargetSha $targetSha -InstalledSha $installedSha -InstalledBuiltAt $installedBuiltAt @auto) {
         Sync-InstalledUpdaterScript -AppDirPath $appDir -RootPath $DataRoot
         Write-UpdaterLog "SUCCESS: FullMagValid Hub updated to $branch @ $shortSha and passed loopback and HTTPS health checks."
         $script:FailedTargetSha = $null
         Save-UpdateStatus -State "succeeded" -Finished $true
     } else {
-        Write-UpdaterLog "Automatic update deferred because the queue or settings changed. The current Hub is still running."
+        Write-UpdaterLog "Update deferred because the installation, queue or settings changed. No swap was performed."
         Remove-HubTree -Path $appNextDir -BestEffort
         Save-UpdateStatus -State "idle" -Finished $true
     }
     exit 0
 } catch {
+    if (-not $statusReady) { throw }
     $msg = $_.Exception.Message
     $state = if ($script:RollbackVerified) { "rolled_back" } else { "failed" }
     Write-UpdaterLog "Update $state - $msg"
@@ -984,8 +1067,9 @@ try {
     Save-UpdateStatus -State $state -ErrorText $msg -Finished $true
     exit 1
 } finally {
-    if ($script:ActiveZipPath -and (Test-Path -LiteralPath $script:ActiveZipPath)) {
-        Remove-Item -Force -LiteralPath $script:ActiveZipPath -ErrorAction SilentlyContinue
-    }
-    $updateLock.Dispose()
+    try {
+        if ($statusReady -and $script:ActiveZipPath) {
+            Remove-Item -Force -LiteralPath $script:ActiveZipPath -ErrorAction SilentlyContinue
+        }
+    } finally { $updateLock.Dispose() }
 }
