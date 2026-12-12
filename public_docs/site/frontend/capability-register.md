@@ -7,80 +7,70 @@ owner: fullmag-public-docs
 ---
 
 (public-docs-frontend-capability-register)=
-# Control Room capability register
+# Control Room capabilities
 
-This register tracks which Control Room workflows are implemented for interactive browser authoring,
-which are read-only inspection views, and which remain Python-only. A capability supported in
-`packages/fullmag-py` or `ProblemIR` is listed as browser-authored only when a dedicated panel and
-commit transaction exist in `apps/control-room`.
+This page shows which workflows you can edit in the Control Room and which currently require
+Python. A Python API feature is browser-editable only when Control Room provides an editor for it.
 
-## 1. How to read the status
-
-| Status | Browser support |
+| Status | Meaning |
 |---|---|
-| `implemented` | Implemented in Control Room: the route, panel fields, and commit transaction exist in `apps/control-room/src`. |
-| `partial` | A dedicated panel or editor covers an explicit subset of the Python/API surface; unexposed options remain `Python-only`. |
-| `inspection-only` | Read-only view: the UI renders resolved runtime, mesh, or result artifacts without mutating the underlying model. |
-| `Python-only` | Not exposed for interactive UI authoring; configure this capability in Python (`packages/fullmag-py`). |
+| `implemented` | The Control Room provides an editor or results view for the listed workflow. |
+| `partial` | The editor covers part of the Python API. The table notes the main limits. |
+| `inspection-only` | The Control Room displays data but does not edit it. |
+| `Python-only` | Use the Python API to author this feature. |
 
-## 2. Current Control Room v2 routes
+## Workspace and model authoring
 
-| Capability area | Control Room route / shell surface | Current status | Source owner |
+| Area | Where to find it | Status and limits | Main source |
 |---|---|---|---|
-| Start Screen, templates, import, recent scripts and results & sibling instances | `/home` (`StartScreen` rail sections: `Overview`, `Templates`, `Import`, `Learn`, `Docs`, `Settings`, `About`, collapsible bottom `ComputeEnvironmentWidget` dock & `StartStatusBar`; `/instance/<port>`, `?port=`) | `implemented` (includes STL import & read-only script model preview; desktop `Open script…` gated on script host availability) | `StartScreen`, `LaunchTiles`, `OtherInstances`, `tabRoutes.ts` |
-| Workspace chrome, multi-instance tabs, Mocha/Latte themes, 7-tab Explorer & Command Palette | Top header (`AppMenuBar`, `InstanceTabStrip`, `ThemeSwitcher`, `Ctrl+Shift+P` Command search) & Explorer rail (`Model`, `Resources`, `Results`, `Jobs`, `Diagnostics`, `Helper`, `Errors`) | `implemented` (`Definitions` & `Automation` ribbon tabs remain hidden while preview-only) | `InstanceTabStrip`, `AppMenuBar`, `CommandPaletteModule`, `RibbonModule`, `EXPLORER_TABS` |
-| Parametric primitives, STL import, CSG booleans, Array 3D & Placement transforms | `Model Explorer -> Objects -> <object> -> Geometry` (Geometry / Placement tabs) & Ribbon `Geometry` (`Create`, `Boolean`, `Modify`, `Move` `W`) | `implemented` (9 shapes + `Import STL…`, live `Union`/`Subtract`/`Intersect`/`Imprint Regions`, `Duplicate`/`Array 3D`/`Split by Plane`/`Extract Operand`, Placement Euler XYZ rotation/pivot/scale/bake; ribbon `Rotate`/`Scale` buttons remain disabled) | `GeometryObjectInspectorPanel`, `GeometryStackEditor`, `Array3DLatticeTableSection` |
-| Materials (`ferromagnet`, `magnetoelastic`, `elastic_solid`), v2.1/v2.2 magnetoelastic, finite-strain & piezoelectric controls, ABL & topological charge | `Model Explorer -> Objects -> <object> -> Material`, **Material Library**, **Physics → Add ABL**, `Topological Charge` extension | `partial` (three material classes, 10 verified built-in SI materials plus 5 verified SI piezoelectric presets `YZ-LiNbO3`, `128YX-LiNbO3`, `YX-LiTaO3`, `AlN`, `ZnO` in `PiezoelectricModuleCard` / `piezoelectricPresets.ts` with editable $3\times 6$ `e_voigt_c_per_m2`, 6-entry `epsilon_s_upper_f_per_m` $\epsilon_r$/$\mathrm{F\,m^{-1}}$ toggle & live Sylvester SPD check `analyzePermittivitySpd`, all 7 elastic crystal symmetries including 21-constant `anisotropic` `voigt_21` via `Voigt21MatrixEditor`, exact $6\times 6$ Cholesky Born SPD validation via `elasticMath.ts`, $SO(3)$ crystal orientations via `CrystalOrientationEditor`, all 5 v2 mechanical damping models via `MechanicalDampingEditor`, v2.2 finite-strain Green–Lagrange `kinematics` & `constitutive_model` (`saint_venant_kirchhoff` / `neo_hookean`) with isotropic/spectral fail-closed guard `validateFiniteStrainElasticityCompatibility`, interactive v2.1 magnetoelastic controls for `include_barnett_gyromagnetic`, `include_shape_rotation`, and `shape_normal` via `ShapeNormalVectorEditor`, automatic Taylor–Hood `P2/P1` / mixed $u$–$p$ indicator via `IncompressibleMechanicsStatusBadge` when $\nu_{\mathrm{eff}} \ge 0.499$, role-filtered assignment, cubic/isotropic/hexagonal magnetostriction with Melcher rotation & atomic module commit, scalar $M_{\text{sat}}, A_{\text{ex}}, \alpha, K_{u1}$, ABL layers, topological charge; callable spatial material callbacks remain `Python-only`). See {doc}`/frontend/inspectors/objects-and-materials` and {doc}`/frontend/inspectors/absorbing-boundaries` | `ObjectMaterialInspectorPanel`, `MaterialLibraryDialog`, `Voigt21MatrixEditor`, `CrystalOrientationEditor`, `MechanicalDampingEditor`, `ShapeNormalVectorEditor`, `IncompressibleMechanicsStatusBadge`, `MagnetoelasticModuleCard`, `ElasticityModuleCard`, `PiezoelectricModuleCard`, `ObjectAbsorbingBoundaryInspectorPanel`, `TopologicalChargeExtensionPanel` |
-| Sub-object spatial regions & nested overrides | `Model Explorer -> Objects -> <object> -> Regions -> <region>` | `partial` (bounds-checked shapes, scalar material/mesh/texture overrides implemented across declarative region specs) | `RegionsCollectionInspectorPanel`, `ObjectRegionOverviewInspectorPanel`, `ObjectRegionMagneticParametersInspectorPanel`, `ObjectRegionMeshInspectorPanel` |
-| Initial magnetization textures, transforms & OVF/NPZ field import | `Model Explorer -> Objects -> <object> -> Magnetization` (or region texture) & Ribbon `Materials` (`More Presets`, `Load from field file…`, `Texture Transform`) | `implemented` for all 20 `MAGNETIZATION_TEXTURE_PRESETS` (`uniform`, `random`, `vortex`, `antivortex`, skyrmions, `bimeron`, `skyrmion_lattice`, domain walls, `artificial_spin_ice`, `helical`, `conical`, `spiral`, `hopfion*`, `bloch_point`), through-axis extent, `tile_period`, transforms & OVF/NPZ import; custom Python callable textures remain `Python-only` | `MagneticTextureInspectorPanel`, `texturePresets.ts` |
-| Local & global magnetic interactions, field drives, mask antennas & couplings | `Model Explorer -> Objects -> <object> -> Physics`, `Couplings`, `Field Drives` | `partial` (lane-gated exchange/DMI/anisotropy/Zeeman/RKKY/demag, `sinc`/`sinusoidal`/`piecewise_linear` field drives, `Mask Antenna`, coupling enable/delete) | `ObjectPhysicsInspectorPanel`, `FieldDriveInspectorPanel`, `CouplingInspectorPanel` |
-| Mechanical BCs (`mechanical_bcs`), acoustic drives (`acoustic_drives`), electric BCs (`electric_bcs`) & Schoenberg interfaces (`mechanical_interfaces`) | `Model Explorer -> Physics -> Mechanical BCs / Acoustic Drives / Electric BCs / Mechanical Interfaces` (`model:physics:mechanical-bcs`, `model:physics:acoustic-drives`, `model:physics:electric-bcs`, `model:physics:mechanical-interfaces`), Global Physics overview & Ribbon `Physics -> Mechanics & Acoustics` (`physics-mechanics`) | `implemented` for all 8 `mechanical_bcs` IR kinds, all 3 `acoustic_drives` IR kinds (`idt_surface_traction`, `picosecond_laser_strain`, `harmonic_surface_traction`), all 5 v2.2 `electric_bcs` IR kinds (`open_circuit`, `grounded`, `dirichlet_potential`, `floating_electrode`, `idt_voltage_drive`), and v2.2 `schoenberg_linear_slip` `mechanical_interfaces` (SPD $K > 0$, PSD $D \ge 0$, `object_a !== object_b`, non-collinear normal/tangent) with quick-create ribbon commands (`ribbon.physics.create-mechanical-bc`, `ribbon.physics.create-acoustic-drive`, `ribbon.physics.create-electric-bc`, `ribbon.physics.create-mechanical-interface`) and atomic `merge_patch` authoring. See {doc}`/frontend/inspectors/physics-antennas-and-transport` | `MechanicalBoundaryConditionsInspectorPanel`, `AcousticDrivesInspectorPanel`, `ElectricBoundaryConditionsInspectorPanel`, `MechanicalInterfacesInspectorPanel`, `mechanicsAuthoring.ts`, `electricBcAuthoring.ts`, `mechanicalInterfaceAuthoring.ts` |
-| Frozen spins constraints | `Model Explorer -> Objects -> <object> -> Constraints` (`Frozen Spins`) | `implemented` for selection expressions, membership/reference policy, 3D preview & activation | `FrozenSpinsInspectorPanel` |
-| RF antennas, conductors, ports & EM basis preview | `Model Explorer -> Objects -> <object> -> Antennas` (11 dedicated antenna spec routes) | `implemented` for canonical field drives (`sinc`, `sinusoidal`), conductor placement, terminals, port composition, piecewise tables & field-basis preview | `AntennaOverviewInspectorSpecPanel`, `inspectors/objects/antenna/*` |
-| Spin/current transport, STT/SOT, Oersted & spin interfaces | `Model Explorer -> Transport / Spin / Interfaces` & Ribbon `Physics` | `implemented` for `current_transport`, `spin_transport`, Zhang-Li/Slonczewski/Prescribed SOT, Oersted bindings, & `tet4` spin-interface normal verification | `CurrentTransportInspectorPanel`, `SpinTransportInspectorPanel`, `SpinTorqueInspectorPanel`, `OerstedFieldInspectorPanel`, `SpinInterfaceInspectorPanel` |
-| FEM object, airbox & region mesh policy authoring | `Model Explorer -> Mesh`, `Objects / Universe / Regions -> Mesh` & Ribbon `Mesh` | `implemented` for advertised presets, sizes, `swept_prism` layer counts, airbox grading/curvature/narrow-region & builds (`swept_hex` disabled) | `MeshRootInspectorSpecPanel`, `ObjectMeshInspectorSpecPanel`, `AirboxMeshParametersInspectorSpecPanel`, `ObjectRegionMeshInspectorPanel` |
-| FDM structured grid sizing, build & quality/history reports | `Model Explorer -> Mesh` (`Discretization & Mesh`), `Grid / Layer / Cell` & Footer `Operations` | `implemented` for interactive FDM cell size / cell count ($N_x,N_y,N_z$), Single 3D vs Multilayer Z-slices, live $l_{\mathrm{ex}}$ guard, 7-smooth FFT snap & `grid.build-fdm`; `FMRM`/`FMBM` masks and FEM quality/history histograms remain `inspection-only` | `MeshRootInspectorSpecPanel`, `FdmGridInspectorSpecPanel`, `MeshQualityInspectorSpecPanel`, `MeshQualityStatisticsView` |
-| Study profile, ordered stages & safe Apply + Re-Run | `Model Explorer -> Study`, `Execution`, `Stages -> <stage>`, `Recovery` | `partial` (global backend/device/precision, compute scopes, editable `relax`/`run`/`hysteresis`/`eigenmodes`/`frequency_response`/`fft_response`/`mask_field_drive`/`autosave*`/`save_state`/`change_device` with round-trip preservation of stage `mechanics` fields `displacement_order`/`use_taylor_hood_p2_p1`/`use_mixed_up_incompressible`/`mechanical_solver`, `executeStageAfterApply` pinning; complex Python closures read-only via `ActionStageFallbackInspectorPanel`) | `StudyRootInspectorPanel`, `StudyExecutionInspectorPanel`, `StudyStagesInspectorPanel`, `StudyStageDraftEditor`, `StudyStageAuthoringModel.ts`, `studyStageApplyAndRun` |
-| 3D WebGL viewport, clipping, studio HDRI, prepared preview & PNG export | `Viewport3DModule` & `Viewport3DSettingsDialog` | `implemented` (FDM/FEM adapters, projections, physics-grouped quantity catalog — Magnetic / Magnetoelastic incl. `sigma_edh` / Mechanical incl. `pressure`, `omega_lat_dot`, `gl_strain`, `pk2_stress`, `pk1_stress` / Piezoelectric `phi_e`, `e_field`, `d_field` / Transport — with automatic `"u"` default on `solid` / `elastic_solid` / `elastic_only` bodies, prepared-field preview without starting solver, instanced vectors, clipping, 5 quality profiles, offline softbox PMREM HDRI, `1×/2×/4×` transparent/view RGBA16F capture) | `Viewport3DModule`, `ObjectVisualizationController`, `Viewport3DSettingsDialog`, `viewport3dImageExport.ts` |
-| Planar monitors & interactive 2D Field Map | `Planar Monitors`, `FieldMapModule` & `PlanarToolbar` | `implemented` (draft plane creation with 3D gizmos, `XY`/`XZ`/`YZ`, zoom/crop/inspect/profile/measure tools, streamlines/contours, `PlanarFieldLayerList`, `PlanarMultisliceGrid`, `PlanarSnapshotNavigator`, PNG/CSV export) | `FieldMapModule`, `PlanarMonitorDraftTemplatePanel`, `PlanarMonitorTemplatePanel` |
-| Live ECharts, hysteresis playback, dispersion & FMR spectral plots | `LiveChartsModule`, `AnalysisPlotsModule`, `Results` Explorer, `Footer -> Quick Chart` | `implemented` (live traces, hysteresis snapshot cursor sync, $\Gamma$ FFT, $S(k,f)$ heatmap with cuts, eigenmode dispersion & FMR peaks + 3D phase-animated spatial overlays) | `LiveChartsView`, `AnalysisPlotsView`, `EigenDispersionInspectorPanel`, `FmrResponseSweepInspectorPanel`, `ModeVisualizationInspectorPanel` |
-| Saved SolutionSet browser & offline playback | `Explorer -> Results` (`SavedResultsBrowser`) & `SavedResultsPlaybackViewport` | `implemented` (`inspection-only` multi-run tables, materialized fields, playback timeline, comparison overlays) | `SavedResultsBrowser`, `MaterializedDatasetTemplateInspectorPanel` |
-| Runtime, provenance, logs, problems & diagnostic recording | `Model Explorer -> Runtime`, `Jobs`, `Diagnostics`, Footer Dock & `StatusBarModule` | `inspection-only` (displays requested vs. resolved backend/device, transport audit, `RunProgressPanel`, `ProblemsPanel`, telemetry `Overview`/`Antenna`/`Eigensolve`, preparation blockers) | `RuntimeResourceInspectorPanel`, `FooterModule`, `RunProgressPanel`, `StatusBarModule` |
+| Start screen, templates, imports and recent work | **Home** | `implemented`. STL import and read-only script preview are available. Opening a local script depends on the desktop script host. | `StartScreen`, `LaunchTiles` |
+| Workspace navigation | Top bar, ribbon, Explorer and Command Search (`Ctrl+Shift+P`) | `implemented`. The `Definitions` and `Automation` ribbon tabs remain hidden. | `AppMenuBar`, `RibbonModule`, `EXPLORER_TABS` |
+| Geometry | **Model → Objects → Geometry** | `implemented`. Create primitives, import STL, combine shapes, make arrays, and edit placement. Rotate and Scale ribbon buttons are disabled. | `GeometryObjectInspectorPanel`, `GeometryStackEditor` |
+| Materials and physics modules | Object **Material** and **Physics** inspectors; Material Library | `partial`. Common magnetic, elastic, magnetoelastic, finite-strain and piezoelectric settings have editors. Callable spatial fields remain Python-only. | `ObjectMaterialInspectorPanel`, `ElasticityModuleCard`, `PiezoelectricModuleCard` |
+| Regions | **Model → Objects → Regions** | `partial`. Region shapes and material, mesh and texture overrides are available. | `RegionsCollectionInspectorPanel`, `ObjectRegionOverviewInspectorPanel` |
+| Initial magnetization | Object or region **Magnetic Texture** inspector | `implemented` for built-in presets, transforms, and OVF/NPZ imports. Custom callable textures remain Python-only. | `MagneticTextureInspectorPanel`, `MAGNETIZATION_TEXTURE_PRESETS` |
+| Magnetic interactions and couplings | Object **Physics**, **Couplings**, and **Field Drives** | `partial`. Editors are gated by active solver capabilities. | `ObjectPhysicsInspectorPanel`, `FieldDriveInspectorPanel`, `CouplingInspectorPanel` |
+| Antennas and transport | Object **Antennas**, **Transport**, **Spin**, and **Interfaces** | `implemented` for the editors shown in the workspace. | `AntennaOverviewInspectorSpecPanel`, `CurrentTransportInspectorPanel`, `SpinTorqueInspectorPanel` |
+| Mechanics, acoustics and electric boundary conditions | **Model → Physics** or **Physics → Mechanics & Acoustics** | `implemented` for the available mechanical boundary, acoustic drive, electric boundary, and interface editors. | `MechanicalBoundaryConditionsInspectorPanel`, `AcousticDrivesInspectorPanel`, `ElectricBoundaryConditionsInspectorPanel` |
+| FEM mesh | **Model → Mesh**, object or region **Mesh**, and **Airbox** | `implemented` for the exposed policies and build actions. `swept_hex` is disabled. | `MeshRootInspectorSpecPanel`, `ObjectMeshInspectorSpecPanel`, `AirboxMeshParametersInspectorSpecPanel` |
+| FDM grid | **Model → Mesh** | `implemented` for grid sizing, build, and read-only cell and layer inspection. | `MeshRootInspectorSpecPanel`, `FdmGridInspectorSpecPanel` |
+| Study and stages | **Study**, **Execution**, **Stages**, and **Recovery** | `partial`. Common relaxation, dynamics, hysteresis, linear eigenmode, and frequency-response settings are editable. Custom Python stage closures are read-only. | `StudyRootInspectorPanel`, `StudyStageDraftEditor` |
 
-## 3. Python-only and gated capabilities
+## Results and visualization
 
-The following capabilities do not currently expose an authoring editor in `apps/control-room` and
-are authored through the Python DSL ({doc}`/python-api/index`):
+| Area | Where to find it | Status and limits | Main source |
+|---|---|---|---|
+| Analyze Studio | **Home → Analyze Studio** | `implemented` for saved runs, folders and trajectories. Available tools depend on the data. | `OpenSavedRunForm` |
+| Linear eigensolve | **Analyze → Eigensolve**, opened from an eigenmode result | `implemented` for published spectra and mode fields. Select modes, filter by wavevector, compare fields, and inspect overlap and stiffness diagnostics. This view does not run the solver. | `eigensolveAnalysisPlugin`, `EigenmodeSpectrumCard`, `OverlapMatrixCard` |
+| Dispersion, FMR and time-series analysis | **Analyze → Dispersion**, **FMR & Resonance**, **Hysteresis**, and charts | `implemented` for plots of time traces, Fourier-derived $S(k,f)$, modal dispersion and driven response results. | `dispersionAnalysisPlugin`, `AnalysisPlotsView`, `FmrResponseSweepInspectorPanel` |
+| 3D viewport | **3D View** and **Results** ribbon tabs | `implemented`. Shows fields, geometry, meshes, mode overlays, clipping, and PNG export. Rendering does not certify mesh quality. | `Viewport3DModule`, `ObjectVisualizationController` |
+| 2D Field Map | **Planar Monitors** and **Field Map** | `implemented` for slices, layers, profiles, measurements, and PNG/CSV export. | `FieldMapModule`, `PlanarMonitorTemplatePanel` |
+| Saved results | **Explorer → Results** | `inspection-only` for saved fields, tables, playback, and comparisons. | `SavedResultsBrowser`, `MaterializedDatasetTemplateInspectorPanel` |
+| Runtime and diagnostics | **Runtime**, **Jobs**, **Diagnostics**, and Footer | `inspection-only` for execution, provenance, logs, preparation blockers, and errors. | `RuntimeResourceInspectorPanel`, `RunProgressPanel`, `ProblemsPanel` |
 
-| Python / ProblemIR surface | Browser support |
+## Python-only features
+
+| Feature | Current Control Room support |
 |---|---|
-| Direct standalone `fm.Problem` / raw `ProblemIR` JSON authoring | `Python-only`: the Control Room authors session-backed studies rather than standalone IR documents. |
-| Ribbon `Rotate` / `Scale` 3D viewport gizmo buttons | Disabled on the Geometry Ribbon with `PROBLEM_IR_03_RIGID_TRANSFORM_REASON`; author Euler XYZ rotation, pivot, and scale/bake via the Geometry Inspector **Placement** tab or Python. |
-| Two-way in-UI Python script synchronization (`Automation` tab `Sync Script`) | `Python-only`: the `Automation` ribbon tab is hidden (`preview: true`); use `File -> Save canonical copy as…` or `fullmag.live` (`fm.connect()`). |
-| Arbitrary callable spatial material fields, callable magnetization textures & custom Python stage closures | `Python-only`: scalar, preset, and OVF/NPZ forms apply in the UI; functional Python expressions remain Python-authored (read-only stage summary via `ActionStageFallbackInspectorPanel`). |
-| `swept_hex` mesh strategy and unsupported exact layer counts | `Python-only`: disabled in `ObjectMeshInspectorSpecPanel` until backend and UI gating enable them. |
+| Nonlinear orbits, Floquet stability and dispersive eigenproblems | No dedicated stage editor. Use the Python API. |
+| Two-way editing of a Python script in Control Room | Not available. **File → Save canonical copy as…** exports an editable script, and `fm.connect()` connects a live Python session. |
+| Callable spatial material fields, callable textures, and custom stage closures | No authoring editor. Python-authored stage closures appear as read-only summaries. |
+| Standalone `fm.Problem` or raw `ProblemIR` editing | Not available. Control Room edits session-backed studies. |
+| `swept_hex` mesh strategy | Disabled in the current mesh editor. |
+
+For details, see the {doc}`inspector guides </frontend/inspectors/index>`,
+{doc}`study authoring </frontend/inspectors/studies-and-stages>`, and the
+{doc}`eigensolve tutorial </tutorials/eigensolve>`.
 
 ## Source-code index
 
 | Responsibility | Repository path | Stable symbol |
 |---|---|---|
-| Workspace start hub | `apps/control-room/src/modules/start/StartScreen.tsx` | `StartScreen` |
-| Ribbon commands & preview gate | `apps/control-room/src/modules/ribbon/ribbonContributions.tsx` | `stripRibbonPlaceholders` |
-| Seven-tab Explorer definitions | `apps/control-room/src/modules/explorer/explorerTabs.ts` | `EXPLORER_TABS` |
-| 175-route Inspector dispatcher | `apps/control-room/src/modules/inspector/inspectorRouteCatalog.tsx` | `resolveInspectorRoute` |
-| Geometry, CSG, Array 3D & Placement inspector | `apps/control-room/src/modules/inspector/inspectors/objects/geometry/ObjectGeometrySpec.tsx` | `GeometryObjectInspectorPanel` |
-| Material & absorbing boundary inspectors | `apps/control-room/src/modules/inspector/inspectors/objects/material/ObjectMaterialSpec.tsx` | `ObjectMaterialInspectorPanel` |
-| Region collection inspector | `apps/control-room/src/modules/inspector/inspectors/objects/regions/RegionsRootSpec.tsx` | `RegionsCollectionInspectorPanel` |
-| Magnetic texture inspector | `apps/control-room/src/modules/inspector/panels/magnetic-texture/MagneticTextureInspectorPanel.tsx` | `MagneticTextureInspectorPanel` |
-| Physics interaction inspector | `apps/control-room/src/modules/inspector/inspectors/objects/physics/ObjectPhysicsSpec.tsx` | `ObjectPhysicsInspectorPanel` |
-| Mechanical boundary condition inspectors | `apps/control-room/src/modules/inspector/inspectors/objects/mechanics/MechanicalBoundaryConditionsSpec.tsx` | `MechanicalBoundaryConditionsInspectorPanel`, `MechanicalBoundaryConditionInspectorPanel` |
-| Acoustic drive inspectors | `apps/control-room/src/modules/inspector/inspectors/objects/mechanics/AcousticDrivesSpec.tsx` | `AcousticDrivesInspectorPanel`, `AcousticDriveInspectorPanel` |
-| Antenna composition overview inspector | `apps/control-room/src/modules/inspector/inspectors/objects/antenna/AntennaOverviewSpec.tsx` | `AntennaOverviewInspectorSpecPanel` |
-| Study root & execution inspectors | `apps/control-room/src/modules/inspector/inspectors/study/StudyRootSpec.tsx` | `StudyRootInspectorPanel` |
-| Runtime resource inspector | `apps/control-room/src/modules/inspector/panels/RuntimeExplorerInspectorPanels.tsx` | `RuntimeResourceInspectorPanel` |
-| Mesh root (FDM sizing & FEM defaults) | `apps/control-room/src/modules/inspector/inspectors/mesh/MeshRootSpec.tsx` | `MeshRootInspectorSpecPanel` |
-| 3D viewport module | `apps/control-room/src/modules/viewport-3d/Viewport3DModule.tsx` | `Viewport3DModule` |
-| 2D planar field map module | `apps/control-room/src/modules/field-map/FieldMapModule.tsx` | `FieldMapModule` |
-| Live & analysis chart views | `apps/control-room/src/modules/live-charts/LiveChartsView.tsx` | `LiveChartsView` |
-| Analysis plots container | `apps/control-room/src/modules/analysis-plots/AnalysisPlotsView.tsx` | `AnalysisPlotsView` |
-| Saved SolutionSet browser | `apps/control-room/src/modules/results-navigator/SavedResultsBrowser.tsx` | `SavedResultsBrowser` |
+| Start screen | `apps/control-room/src/modules/start/StartScreen.tsx` | `StartScreen` |
+| Explorer tabs | `apps/control-room/src/modules/explorer/explorerTabs.ts` | `EXPLORER_TABS` |
+| Inspector routing | `apps/control-room/src/modules/inspector/inspectorRouteCatalog.tsx` | `resolveInspectorRoute` |
+| Study stage editing | `apps/control-room/src/modules/inspector/panels/StudyStageDraftEditor.tsx` | `StudyStageDraftEditor` |
+| Eigensolve results | `apps/control-room/src/modules/analysis-eigensolve/eigensolveAnalysisPlugin.tsx` | `eigensolveAnalysisPlugin` |
+| Dispersion analysis | `apps/control-room/src/modules/analysis-dispersion/dispersionAnalysisPlugin.tsx` | `dispersionAnalysisPlugin` |
+| 3D viewport | `apps/control-room/src/modules/viewport-3d/Viewport3DModule.tsx` | `Viewport3DModule` |
+| 2D field map | `apps/control-room/src/modules/field-map/FieldMapModule.tsx` | `FieldMapModule` |

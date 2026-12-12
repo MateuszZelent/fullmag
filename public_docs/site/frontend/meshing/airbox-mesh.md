@@ -9,12 +9,11 @@ owner: fullmag-public-docs
 (public-docs-frontend-meshing-airbox-mesh)=
 # FEM Airbox Mesh Panel
 
-The airbox panel edits the universe-owned exterior geometry and air-mesh policy. Its typed draft is
-defined in `airboxMeshPolicyDraft.ts`; the UI is implemented by
-`AirboxMeshParametersInspectorSpecPanel` (`AirboxMeshSizingSpecs.tsx`) and
-`AirboxMeshInspectorSpecPanel` (`AirboxMeshOverviewSpec.tsx`).
+Select **Airbox** to set the size and position of the surrounding
+domain. In FEM, you can also control how the mesh grows away from a
+magnet. FDM uses a regular grid and only shows the domain geometry.
 
-## Canonical controls
+## Airbox controls
 
 | UI field | Backend key | Unit |
 |---|---|---|
@@ -34,12 +33,9 @@ surfaces and across narrow air gaps) and require the maximum element size. They 
 exported to Python as `study.universe.mesh(curvature_factor=..., narrow_region_resolution=...)`.
 Exact-layer, swept and mixed air routes reject them.
 
-For FDM, FEM-only air-mesh keys are filtered; the panel exposes only structured-domain geometry.
-For FEM, **Apply Airbox Policy** stores authored intent and makes the realized shared-domain mesh
-stale. **Apply & Build Shared-Domain Mesh** then executes `mesh.build-shared-domain`.
-
-The read-only effective section comes from backend `effective_config`; it must not be inferred from
-the current text fields.
+**Apply Airbox Policy** saves the settings and marks the existing mesh
+as out of date. **Apply & Build Shared-Domain Mesh** also starts a
+rebuild. Read `effective_config` for the settings used by the backend.
 
 ```{image} /_static/images/ui/inspector-fem-mesh-and-airbox.png
 :alt: Airbox Mesh Overview inspector showing policy and manifest revision 4 match, carrier part_airbox, element size limits, and build growth rate

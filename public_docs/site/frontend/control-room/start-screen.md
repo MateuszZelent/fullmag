@@ -9,11 +9,8 @@ owner: fullmag-public-docs
 (public-docs-frontend-control-room-start-screen)=
 # Start Screen & Workspace Hub
 
-The Control Room Start Screen (`apps/control-room/src/modules/start/StartScreen.tsx`) is the
-non-blocking workspace hub served at `/home`. When an active session is already loaded in the
-same Control Room instance, opening **Home** overlays the workspace rather than closing or
-halting the running session, so switching back to the active session tab restores the live
-workspace immediately.
+Open **Home** to start a model, return to a running simulation or inspect
+saved data. Opening Home leaves your current simulation running.
 
 ```{image} /_static/images/ui/start-screen-hub-overview.png
 :alt: Control Room Start Screen overview with navigation rail, launch tiles, active simulations, and compute environment widget
@@ -21,33 +18,20 @@ workspace immediately.
 :width: 100%
 ```
 
-## Navigation Rail and Launch Tiles
+## Start a study
 
-The left `StartRail` (`apps/control-room/src/modules/start/rail/StartRail.tsx`) provides keyboard-navigable access (`ArrowUp`/`ArrowDown`, `Home`/`End`) across seven sections:
+| Tile | Shortcut | What it opens |
+|---|---|---|
+| **FDM simulation** | `Ctrl+N` | An empty model on a regular grid. |
+| **FEM simulation** | `Ctrl+Shift+N` | An empty model with a mesh that fits the geometry. |
+| **From template** | `Ctrl+T` | A collection of studies, including µMAG examples, dispersion and FMR. |
+| **Import** | `Ctrl+I` | The import options for models, archives and geometry. |
+| **Analyze Studio** | `Ctrl+Shift+A` | A workspace for saved data. You can use it without a live simulation. |
+| **Open script…** | | Adds a Python script to recent work. Requires a desktop script host. |
+| **Remote backend** | | A connection dialog for a FullMag backend over HTTP or HTTPS. |
 
-| Section ID | Rail label | Shortcut | Purpose |
-|---|---|---|---|
-| `home` | Overview | `Ctrl+1` | Primary launch tiles, interrupted checkpoint recovery, active sessions, recent projects, scripts, and results, and discovered instances |
-| `templates` | Templates | `Ctrl+2` | Curated template catalog (`STUDY_TEMPLATES`) saved as `.py` scripts or launched directly |
-| `import` | Import | `Ctrl+3` | Import workflows for `.mif`, `.mx3`, `.mph`, `.fms` archives, STL surfaces (`geometry.import-stl`), and read-only script previews |
-| `learn` | Learn | `Ctrl+4` | Guided onboarding and example workflows |
-| `docs` | Docs | `F1` | Embedded documentation search view |
-| `settings` | Settings | `Ctrl+,` | Workspace, recent-item filter, and compute-node policy settings |
-| `about` | About | — | Control Room build and environment summary |
-
-On the **Overview** screen, `LaunchTiles` (`apps/control-room/src/modules/start/home/LaunchTiles.tsx`) exposes five creation and entry tiles:
-
-- **FDM simulation** (`start.new-fdm`, `Ctrl+N`): empty structured finite-difference problem.
-- **FEM simulation** (`start.new-fem`, `Ctrl+Shift+N`): empty unstructured tetrahedral mesh problem.
-- **From template** (`start.templates`, `Ctrl+T`): opens the benchmark and study template catalog (`µMAG`, dispersion, FMR, skyrmion templates).
-- **Import** (`start.import`, `Ctrl+I`): imports external `.mif`, `.mx3`, `.mph`, or `.fms` models, imports STL surfaces (`geometry.import-stl`), or opens a concurrent read-only model preview (`api.sessions.previews.fromScript`) without mutating an active execution session.
-- **Open script…** (`start.open-script`): registers a Python `.py` script in the recent-work list with last-use and execution provenance (available when the desktop/script host exposes file picking).
-
-At the bottom of the Start Screen, a collapsible `ComputeEnvironmentWidget` dock (`fm-start__compute-dock`, collapsed by default while connected to a backend) and `StartStatusBar` report resolved host compute capabilities, node inventory, GPU availability (`useComputeProbe` and `useExecutionAvailability`), and active session status without crowding the left navigation rail.
-
-## Model Templates and Script Creation
-
-Selecting a card in the **Templates** section previews the template summary, estimated grid/mesh characteristics, and generated Python source in `TemplateDetails` (`apps/control-room/src/modules/start/inspector/TemplateDetails.tsx`). Users can export or save the `.py` script cleanly, or run the template script to create and activate a live workspace project via `createAndActivateScriptProject`.
+Choose a template to preview the model and its Python source. Check the
+grid spacing or mesh size before running a template on your device.
 
 ```{image} /_static/images/ui/start-screen-model-templates.png
 :alt: Control Room Start Screen Templates section showing benchmark presets and script inspection pane
@@ -55,14 +39,24 @@ Selecting a card in the **Templates** section previews the template summary, est
 :width: 100%
 ```
 
-## Continue, Active Simulations, Recent Work & Multi-Instance Discovery
+## Open a saved result
 
-Below the launch tiles, `StartScreen` surfaces four live operational panels:
+Choose **Analyze Studio**. Start with an empty workspace, enter a simulation
+folder, or select the batch option for a folder of sweep runs. For a single
+trajectory, the path field recognizes `.zarr`, `.zarr.zip`, `.h5` and
+`.hdf5`. The backend needs access to that path. The file contents determine
+which plots you can open.
 
-1. **Interrupted checkpoint recovery (`ContinueCard`)**: Checks the active checkpoint index against current build capabilities. When resumable, displays simulation time progress and offers one-click resume (`study.restore-checkpoint`) or two-step confirmed discard (`study.discard-checkpoint`); when incompatible or unopened, withholds broken actions and explains why.
-2. **Active simulations (`ActiveSessions`)**: Lists open sessions in the current instance—including external sessions created by Python scripts—with live lifecycle badges (`running`, `awaiting_command`, `waiting_for_compute`, `completed`, `failed`, `closed`) and a primary **Open simulation** button (`fm-start-continue`) for the current session.
-3. **Recent projects, scripts, and saved results (`RecentProjects`)**: Displays recently opened `.fms` / workspace projects, tracked `.py` scripts (with run-script execution and text preview in `ScriptInspector`), and materialized `SolutionSet` results (`ResultInspector`) with side-by-side detail inspection in `ProjectInspector`.
-4. **Other instances on this computer (`OtherInstances`)**: Queries host instance discovery (`useInstanceDiscovery`) and lists sibling FullMag instances (such as concurrent Docker DEV groups or local ports) with their active session status, port badge, and an **Open in tab** button (`tabRoutes` `/instance/<port>` or `?port=<port>`).
+For a run saved in a project, supply its project and run identifiers.
+See {doc}`../visualization/charts-and-playback` for the analysis tools.
+
+## Return to a simulation
+
+- **Active simulations** lists sessions on this backend, including sessions
+  controlled from Python. Select one to return to its workspace.
+- **Continue** offers recovery when a compatible checkpoint is available.
+- **Recent work** lists projects, scripts and saved results.
+- **Other instances on this computer** lists other local FullMag services.
 
 ```{image} /_static/images/ui/start-screen-recent-sessions.png
 :alt: Start Screen active simulations, recent projects and scripts, and sibling Control Room instances on the host
@@ -70,28 +64,24 @@ Below the launch tiles, `StartScreen` surfaces four live operational panels:
 :width: 100%
 ```
 
-## Connecting from Live Python (`fm.connect`)
+## Connect from Python
 
-Sessions initiated from Python via `fullmag.live` appear automatically inside **Active simulations** and in the top session tab strip without requiring a manual page reload. A connected Python script attaches with a unique `python-<hex>` client ID and maintains a periodic heartbeat (`/v2/sessions/current/clients/{client_id}`) while streaming scene transactions, stage launches, and field queries:
+With Control Room running, attach a Python shell to the instance. By
+default, `fm.connect()` uses `FULLMAG_URL` or `http://127.0.0.1:3197`.
 
 ```pycon
 >>> import fullmag as fm
 >>> session = fm.connect()
->>> # The attached session appears live in Start Screen -> Active simulations
 ```
+
+Check **Active simulations** to find the connected session. Follow
+{doc}`/getting-started/interactive-python` to create a film and read its field.
 
 ```{image} /_static/images/ui/start-screen-python-live-connect.png
 :alt: Control Room reflecting an active session driven by a connected Python live script
 :align: center
 :width: 100%
 ```
-
-## Routes, fallbacks, and Python interoperability
-
-- **Primary workspace route**: `/home` (`InstanceTabStrip` Home tab, or `workspace.home` from the menu bar).
-- **Primary components**: `StartScreen`, `StartRail`, `LaunchTiles`, `ContinueCard`, `ActiveSessions`, `RecentProjects`, `OtherInstances`, `TemplateDetails`, `ScriptInspector`, and `ProjectInspector`.
-- **Desktop script host fallback**: Desktop-only actions such as native OS file-picker `Open script…` or script launch from the browser fall back gracefully with an explicit disabled reason when no desktop script host is bound (`scriptRunHost.ts`).
-- **Live Python attachment & script export**: Interactive session attachment uses `fm.connect(...)` implemented by `LiveSession` (`packages/fullmag-py/src/fullmag/live/_session.py`). Start-screen template exports emit canonical `fullmag` study-and-stage Python scripts compatible with headless execution.
 
 ## Source-code index
 

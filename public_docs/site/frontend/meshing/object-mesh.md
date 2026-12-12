@@ -9,12 +9,11 @@ owner: fullmag-public-docs
 (public-docs-frontend-meshing-object-mesh)=
 # FEM Object Mesh Panel
 
-The object panel edits one object-owned mesh policy. It is implemented by
-`ObjectMeshInspectorSpecPanel` (`ObjectMeshSpecPanel.tsx`) and canonicalized by
-`ObjectMeshPolicyPanelModel.ts`, complementing global study sizing in `MeshRootInspectorSpecPanel`
-(`MeshRootSpec.tsx`).
+Select an object's **Mesh** panel to override the study defaults.
+For example, reduce the maximum element size in a thin magnetic layer
+without changing the target size for other objects.
 
-## Panel groups
+## Mesh settings
 
 | UI group | Main keys |
 |---|---|
@@ -29,13 +28,13 @@ The object panel edits one object-owned mesh policy. It is implemented by
 | Advanced JSON | complete canonical object-policy payload |
 | Quality / History tabs | realized report, quality distributions, raw resources |
 
-Selecting `swept_prism` canonicalizes the supported exact layered-prism fields: P1 order,
-triangular source faces, fixed distribution, exact layer count, prism family, and
-`pyramid_to_tetrahedra` transition. The current Control Room gate accepts only the layer counts
-advertised by `mesh.exact_layer_count`; unsupported `swept_hex` remains disabled.
+For a thin film, `swept_prism` uses first-order prisms with triangular
+source faces, a fixed layer distribution and a `pyramid_to_tetrahedra`
+transition. Choose one of the layer counts offered by the backend
+(`mesh.exact_layer_count`). The `swept_hex` option is disabled.
 
-**Apply Object Policy** writes the policy and invalidates current mesh resources. **Build Mesh**
-executes `mesh.build-selected`; if the draft is dirty, the panel applies it first.
+**Apply Object Policy** saves the changes and marks the previous mesh
+as out of date. **Build Mesh** applies any pending changes first.
 
 ```{image} /_static/images/ui/inspector-fem-mesh-and-airbox.png
 :alt: Airbox Mesh Overview inspector displaying FEM readiness badges, topology revision match, carrier part_airbox, and element size targets

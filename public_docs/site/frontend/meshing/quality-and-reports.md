@@ -9,28 +9,28 @@ owner: fullmag-public-docs
 (public-docs-frontend-meshing-quality-and-reports)=
 # Mesh Quality and Reports
 
-Quality views are evidence views, not editable policy.
+Start with the build revision. If a rebuild failed, the viewport may
+still show the last successful mesh.
 
-The frontend normalizes and presents:
-
-- element and boundary counts;
-- size, edge-length, and volume distributions;
-- minimum, mean, percentile, and histogram quality values;
-- inverted and degenerate counts;
-- region/object/airbox scopes;
-- topology and fallback status;
-- requested-versus-realized layer counts;
-- raw JSON report, quality, and size-field resources.
-
-Histogram hover is linked to the viewport by semantic scope, allowing the user to locate elements in
-a problematic size or quality bin. The current build and latest-successful build remain distinct so
-a failed rebuild does not erase the last successfully built mesh; success alone does not establish numerical qualification.
+1. Check element and boundary counts for each object, region and the airbox.
+   Compare the requested topology and layer count with the generated mesh.
+2. Check for inverted and degenerate elements. Review the minimum and lower
+   percentiles of the quality distribution as well as the mean.
+3. Hover over a histogram bin to locate the affected elements in the
+   viewport. Use the edge-length, volume and size distributions to find
+   unexpectedly small or large elements.
+4. Open the raw report for the exact values, size field and any change
+   of meshing strategy.
 
 ```{image} /_static/images/ui/explorer-jobs-and-diagnostics-tabs.png
 :alt: Explorer Diagnostics tab opened alongside the Jobs tab showing Problem, Health, Capabilities, Solver, Mesh, Frequency Domain, and Performance nodes
 :align: center
 :width: 100%
 ```
+
+A successful build tells you that the mesher completed. To check whether
+the mesh resolves the physics, refine it and compare the quantity you
+care about, such as a resonance frequency.
 
 ## Source-code index
 
