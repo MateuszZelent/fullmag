@@ -164,12 +164,14 @@ export class AuthController {
       const raw = authHeader.slice("Bearer ".length).trim();
       const token = this.store.resolveApiToken(raw);
       if (token) {
+        const ownerUser = this.store.getUser(token.owner_user_id);
+        const ownerIsViewer = ownerUser?.rbac_role === "viewer";
         return {
           kind: "api_token",
           actorLogin: token.owner_github_login ?? `token:${token.token_prefix}`,
           user: null,
           apiToken: token,
-          rbacRole: token.scopes.includes("operator") ? "member" : "viewer",
+          rbacRole: token.scopes.includes("operator") && !ownerIsViewer ? "member" : "viewer",
           // API tokens never inherit admin privilege for token/user administration.
           isAdmin: false,
         };
@@ -240,7 +242,7 @@ export class AuthController {
    */
   requireMemberPrincipal(req: IncomingMessage): AuthenticatedPrincipal {
     const principal = this.requireViewerPrincipal(req);
-    if (principal.kind === "user" && principal.rbacRole === "viewer") {
+    if (principal.rbacRole === "viewer") {
       throw new ForbiddenError(
         "Rola 'viewer' posiada wyłącznie uprawnienia tylko do odczytu (wymagana co najmniej rola 'member').",
       );

@@ -8897,6 +8897,35 @@ export class TestLabStore {
     return rows.map((r) => this.mapActivation(r));
   }
 
+  private hasIndependentCriteriaReview(
+    version: ScenarioVersionRecord,
+    diff: ScenarioVersionDiffRecord,
+  ): boolean {
+    const expectedDiffHash = computeCriteriaDiffHash(diff);
+    const authorUserId = this.resolveAuthorUserId(version.created_by);
+    const reviewRow = this.db
+      .prepare(
+        `SELECT r.review_id, r.reviewer_user_id, u.rbac_role, u.github_login
+           FROM scientific_reviews r
+           JOIN users u ON u.user_id = r.reviewer_user_id
+          WHERE r.scenario_id = ?
+            AND r.version_id = ?
+            AND r.review_kind = 'criteria_change_approval'
+            AND r.diff_hash = ?
+            AND r.reviewer_user_id <> ?
+            AND u.rbac_role IN ('scientific_reviewer', 'admin')
+          ORDER BY r.created_at DESC
+          LIMIT 1`,
+      )
+      .get(version.scenario_id, version.version_id, expectedDiffHash, authorUserId) as
+      | { review_id: string; reviewer_user_id: string; rbac_role: string; github_login: string }
+      | undefined;
+    return Boolean(
+      reviewRow &&
+        reviewRow.github_login.trim().toLowerCase() !== version.created_by.trim().toLowerCase(),
+    );
+  }
+
   activateScenarioVersion(
     versionId: string,
     input: {
@@ -8942,29 +8971,7 @@ export class TestLabStore {
       scenarioBefore.catalog_tier === "pr_gate" || scenarioBefore.catalog_tier === "release_gate";
 
     if (criteriaChanged && diff) {
-      const expectedDiffHash = computeCriteriaDiffHash(diff);
-      const authorUserId = this.resolveAuthorUserId(version.created_by);
-      const reviewRow = this.db
-        .prepare(
-          `SELECT r.review_id, r.reviewer_user_id, u.rbac_role, u.github_login
-             FROM scientific_reviews r
-             JOIN users u ON u.user_id = r.reviewer_user_id
-            WHERE r.scenario_id = ?
-              AND r.version_id = ?
-              AND r.review_kind = 'criteria_change_approval'
-              AND r.diff_hash = ?
-              AND r.reviewer_user_id <> ?
-              AND u.rbac_role IN ('scientific_reviewer', 'admin')
-            ORDER BY r.created_at DESC
-            LIMIT 1`,
-        )
-        .get(version.scenario_id, version.version_id, expectedDiffHash, authorUserId) as
-        | { review_id: string; reviewer_user_id: string; rbac_role: string; github_login: string }
-        | undefined;
-      const hasIndependentScientificReview = Boolean(
-        reviewRow &&
-          reviewRow.github_login.trim().toLowerCase() !== version.created_by.trim().toLowerCase(),
-      );
+      const hasIndependentScientificReview = this.hasIndependentCriteriaReview(version, diff);
 
       if (isProtectedGate) {
         if (!hasIndependentScientificReview) {
@@ -9102,9 +9109,9 @@ export class TestLabStore {
       );
     }
 
+    const history = this.listVersionActivations(scenarioId);
     let targetVersionId = input.target_version_id?.trim() || null;
     if (!targetVersionId) {
-      const history = this.listVersionActivations(scenarioId);
       const prev = history.find(
         (h) =>
           h.previous_version_id &&
@@ -9125,11 +9132,39 @@ export class TestLabStore {
     if (!targetVersion || targetVersion.scenario_id !== scenarioId) {
       throw new NotFoundError(`Wersja '${targetVersionId}' nie należy do scenariusza '${scenarioId}'.`);
     }
+    const wasPreviouslyActive = history.some(
+      (h) => h.version_id === targetVersionId || h.previous_version_id === targetVersionId,
+    );
+    if (!wasPreviouslyActive || targetVersionId === scenario.active_version_id) {
+      throw new ConflictError(
+        `Wersja '${targetVersionId}' nie była wcześniej aktywna (lub jest już aktywna) i nie stanowi prawidłowego celu rollbacku.`,
+        "INVALID_ROLLBACK_TARGET",
+      );
+    }
     if (targetVersion.qualification_status !== "qualified") {
       throw new ConflictError(
         `Docelowa wersja cofnięcia '${targetVersionId}' nie jest zakwalifikowana.`,
         "VERSION_NOT_QUALIFIED",
       );
+    }
+
+    const baseVersionId =
+      scenario.active_version_id && scenario.active_version_id !== targetVersion.version_id
+        ? scenario.active_version_id
+        : null;
+    const diff = baseVersionId
+      ? this.diffScenarioVersions(targetVersion.version_id, baseVersionId)
+      : null;
+    const criteriaChanged = diff?.criteria_changed ?? false;
+    const isProtectedGate =
+      scenario.catalog_tier === "pr_gate" || scenario.catalog_tier === "release_gate";
+    if (isProtectedGate && criteriaChanged && diff) {
+      if (!this.hasIndependentCriteriaReview(targetVersion, diff)) {
+        throw new ConflictError(
+          "Cofnięcie do wersji zmieniającej kryteria na bramce pr_gate/release_gate wymaga niezależnej recenzji naukowej w scientific_reviews (zasada dwóch par oczu: reviewer !== author).",
+          "FOUR_EYES_REVIEW_REQUIRED",
+        );
+      }
     }
 
     const actor =
@@ -9169,7 +9204,7 @@ export class TestLabStore {
           `INSERT INTO version_activations (
             activation_id, scenario_id, version_id, previous_version_id,
             action, actor, actor_role, criteria_changed, reason, created_at
-          ) VALUES (?, ?, ?, ?, 'rollback', ?, ?, 0, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, 'rollback', ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -9178,6 +9213,7 @@ export class TestLabStore {
           currentRow.active_version_id,
           actor,
           role,
+          criteriaChanged ? 1 : 0,
           input.reason ?? "Cofnięcie do poprzedniej zakwalifikowanej wersji",
           now,
         );
@@ -9192,6 +9228,7 @@ export class TestLabStore {
           activation_id: id,
           scenario_id: scenarioId,
           previous_version_id: currentRow.active_version_id,
+          criteria_changed: criteriaChanged,
         },
       });
       return id;
@@ -10809,6 +10846,15 @@ export class TestLabStore {
     return this.mapUser(created);
   }
 
+  getUser(userId: string): UserRecord | null {
+    const trimmed = typeof userId === "string" ? userId.trim() : "";
+    if (!trimmed) return null;
+    const row = this.db
+      .prepare("SELECT * FROM users WHERE user_id = ?")
+      .get(trimmed) as Record<string, unknown> | undefined;
+    return row ? this.mapUser(row) : null;
+  }
+
   listUsers(): UserRecord[] {
     const rows = this.db
       .prepare("SELECT * FROM users ORDER BY created_at ASC")
@@ -11023,49 +11069,52 @@ export class TestLabStore {
     const tokenHash = createHash("sha256").update(rawToken, "utf8").digest("hex");
     const allowedEnvs = (input.allowed_environment_ids ?? []).map((e) => e.trim()).filter(Boolean);
 
-    this.db
-      .prepare(
-        `INSERT INTO api_tokens (
-          token_id, owner_user_id, label, token_prefix, token_hash, scopes_json,
-          worker_id, worker_type, allowed_environments_json, expires_at, created_at, last_used_at, revoked_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
-      )
-      .run(
-        tokenId,
-        input.owner_user_id,
-        label,
-        tokenPrefix,
-        tokenHash,
-        JSON.stringify(scopes),
-        workerId,
-        workerType,
-        JSON.stringify(allowedEnvs),
-        expiresAt,
-        now,
-      );
+    const record = this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO api_tokens (
+            token_id, owner_user_id, label, token_prefix, token_hash, scopes_json,
+            worker_id, worker_type, allowed_environments_json, expires_at, created_at, last_used_at, revoked_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+        )
+        .run(
+          tokenId,
+          input.owner_user_id,
+          label,
+          tokenPrefix,
+          tokenHash,
+          JSON.stringify(scopes),
+          workerId,
+          workerType,
+          JSON.stringify(allowedEnvs),
+          expiresAt,
+          now,
+        );
 
-    const row = this.db
-      .prepare(
-        `SELECT t.*, u.github_login AS owner_github_login
-         FROM api_tokens t LEFT JOIN users u ON u.user_id = t.owner_user_id
-         WHERE t.token_id = ?`,
-      )
-      .get(tokenId) as Record<string, unknown>;
-    const record = this.mapApiToken(row);
-    this.appendSecurityAuditLog({
-      actor_kind: audit?.actor_kind ?? "user",
-      actor_id: audit?.actor_id ?? input.owner_user_id,
-      action: "api_token.created",
-      target_type: "api_token",
-      target_id: record.token_id,
-      ip_address: audit?.ip_address ?? null,
-      metadata: {
-        owner_user_id: record.owner_user_id,
-        label: record.label,
-        token_prefix: record.token_prefix,
-        scopes: record.scopes,
-        expires_at: record.expires_at,
-      },
+      const row = this.db
+        .prepare(
+          `SELECT t.*, u.github_login AS owner_github_login
+           FROM api_tokens t LEFT JOIN users u ON u.user_id = t.owner_user_id
+           WHERE t.token_id = ?`,
+        )
+        .get(tokenId) as Record<string, unknown>;
+      const created = this.mapApiToken(row);
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? input.owner_user_id,
+        action: "api_token.created",
+        target_type: "api_token",
+        target_id: created.token_id,
+        ip_address: audit?.ip_address ?? null,
+        metadata: {
+          owner_user_id: created.owner_user_id,
+          label: created.label,
+          token_prefix: created.token_prefix,
+          scopes: created.scopes,
+          expires_at: created.expires_at,
+        },
+      });
+      return created;
     });
     return { rawToken, token: record, record };
   }

@@ -519,4 +519,189 @@ describe("4-tier RBAC, Four-Eyes criteria approval, soft archive, security_audit
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("blocks Four-Eyes bypasses via POST /api/scenarios/:id/rollback on never-activated or criteria-changing gate targets and via operator API-token author spoofing", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-rbac-4e-bypass-"));
+    const store = new TestLabStore({
+      dbPath: path.join(dir, "hub.sqlite"),
+      artifactsDir: path.join(dir, "artifacts"),
+    });
+    const server = createPortalServer({
+      store,
+      authMode: "github_oauth",
+      publicOrigin: "https://valid.fullmag.mzelent.pl:8443",
+      trustProxy: true,
+      githubOAuth: {
+        clientId: "cid",
+        clientSecret: "csec",
+        repo: "MateuszZelent/fullmag",
+        allowedUsers: ["lead-admin", "peer-reviewer", "regular-dev"],
+        adminUsers: ["lead-admin"],
+        sessionSecret: "s".repeat(64),
+        sessionTtlSeconds: 3600,
+      },
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    try {
+      const admin = store.upsertGitHubUser({ github_id: 11, github_login: "lead-admin", is_bootstrap_admin: true });
+      const peerReviewer = store.upsertGitHubUser({ github_id: 12, github_login: "peer-reviewer" });
+      store.setUserRbacRole(peerReviewer.user_id, "scientific_reviewer");
+      const dev = store.upsertGitHubUser({ github_id: 13, github_login: "regular-dev" });
+
+      const hdr = (uid: string) => ({
+        "Content-Type": "application/json",
+        "X-Forwarded-Proto": "https",
+        Cookie: `__Host-fmv_session=${store.createUserSession(uid, 3600).rawToken}`,
+      });
+
+      store.syncDeclarativeCatalog([
+        {
+          scenario_id: "gate-no-bypass",
+          title: "Gate No Bypass",
+          goal: "Prevent rollback and API-token author-spoofing bypasses",
+          mode: "solver_headless",
+          target: "fullmag-repo-unit",
+          profile: "repo-unit-isolated",
+          catalog_tier: "pr_gate",
+          entrypoint_source: "print('v1')\n",
+          steps: [{ step_id: "s1", action: "run" }],
+          assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+        },
+      ]);
+
+      // Finding #2: Admin mints operator API token and tries to spoof `author: dev.user_id` on POST /api/scenarios/:id/versions
+      // and POST /api/scenarios so admin can self-approve via browser session.
+      const mintOp = await fetch(`${base}/api/auth/tokens`, {
+        method: "POST",
+        headers: hdr(admin.user_id),
+        body: JSON.stringify({ label: "admin-cli-op", scopes: ["operator"] }),
+      });
+      assert.equal(mintOp.status, 201);
+      const { token_plaintext: adminOpToken } = (await mintOp.json()) as { token_plaintext: string };
+
+      const spoofScenRes = await fetch(`${base}/api/scenarios`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminOpToken}`,
+        },
+        body: JSON.stringify({
+          scenario_id: "spoofed-gate-draft",
+          author: dev.user_id,
+          title: "Spoofed Draft",
+          goal: "Must bind author to token owner",
+          mode: "solver_headless",
+          target: "fullmag-repo-unit",
+          profile: "repo-unit-isolated",
+          catalog_tier: "pr_gate",
+          steps: [{ step_id: "s1", action: "run" }],
+          assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+        }),
+      });
+      assert.equal(spoofScenRes.status, 201);
+      assert.equal(store.getScenario("spoofed-gate-draft")?.author, admin.user_id);
+
+      const spoofVerRes = await fetch(`${base}/api/scenarios/gate-no-bypass/versions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminOpToken}`,
+        },
+        body: JSON.stringify({
+          author: dev.user_id,
+          title: "Spoofed v2 relaxing criteria",
+          goal: "Must bind created_by to admin.user_id",
+          steps: [{ step_id: "s1", action: "run" }],
+          assertions: [
+            { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+            {
+              assertion_id: "a2",
+              step_id: "s1",
+              kind: "numeric.close",
+              actual: { artifact: "observables.json", field: "mx" },
+              reference: { field: "mx" },
+              expected_value: 0,
+              atol: 0.25,
+              rtol: 0,
+              unit: "1",
+            },
+          ],
+        }),
+      });
+      assert.equal(spoofVerRes.status, 201);
+      const { version: v2Spoofed } = (await spoofVerRes.json()) as {
+        version: { version_id: string; created_by: string };
+      };
+      assert.equal(v2Spoofed.created_by, admin.user_id);
+      store.markVersionQualifiedForTest(v2Spoofed.version_id);
+
+      // Admin's browser session MUST be rejected (403) when trying to review v2Spoofed!
+      const adminSpoofSelfReview = await fetch(`${base}/api/versions/${v2Spoofed.version_id}/reviews`, {
+        method: "POST",
+        headers: hdr(admin.user_id),
+        body: JSON.stringify({ review_kind: "criteria_change_approval", rationale: "self review after token spoof" }),
+      });
+      assert.equal(adminSpoofSelfReview.status, 403);
+
+      // Finding #1a: Admin/reviewer CANNOT bypass /activate 409 by calling POST /api/scenarios/:id/rollback with never-activated v2Spoofed!
+      const bypassRollbackNeverActive = await fetch(`${base}/api/scenarios/gate-no-bypass/rollback`, {
+        method: "POST",
+        headers: hdr(admin.user_id),
+        body: JSON.stringify({ target_version_id: v2Spoofed.version_id }),
+      });
+      assert.equal(bypassRollbackNeverActive.status, 409);
+      assert.equal(store.getScenario("gate-no-bypass")?.active_version_id, "gate-no-bypass@v1");
+
+      // Peer reviewer approves v2Spoofed -> legitimate activation of v2Spoofed succeeds (200)
+      const peerRevV2 = await fetch(`${base}/api/versions/${v2Spoofed.version_id}/reviews`, {
+        method: "POST",
+        headers: hdr(peerReviewer.user_id),
+        body: JSON.stringify({ review_kind: "criteria_change_approval", rationale: "Peer approved v2" }),
+      });
+      assert.equal(peerRevV2.status, 201);
+
+      const actV2 = await fetch(`${base}/api/versions/${v2Spoofed.version_id}/activate`, {
+        method: "POST",
+        headers: hdr(admin.user_id),
+        body: JSON.stringify({}),
+      });
+      assert.equal(actV2.status, 200);
+      assert.equal(store.getScenario("gate-no-bypass")?.active_version_id, v2Spoofed.version_id);
+
+      // Finding #1b: Rolling back from v2Spoofed to previously-active v1 changes criteria on pr_gate ->
+      // MUST require Four-Eyes scientific_reviews against current active v2Spoofed and record criteria_changed = true!
+      const unreviewedCriteriaRollback = await fetch(`${base}/api/scenarios/gate-no-bypass/rollback`, {
+        method: "POST",
+        headers: hdr(admin.user_id),
+        body: JSON.stringify({ target_version_id: "gate-no-bypass@v1" }),
+      });
+      assert.equal(unreviewedCriteriaRollback.status, 409);
+
+      const revRollbackToV1 = await fetch(`${base}/api/versions/gate-no-bypass@v1/reviews`, {
+        method: "POST",
+        headers: hdr(peerReviewer.user_id),
+        body: JSON.stringify({ review_kind: "criteria_change_approval", rationale: "Restore strict v1 criteria" }),
+      });
+      assert.equal(revRollbackToV1.status, 201);
+
+      const reviewedRollback = await fetch(`${base}/api/scenarios/gate-no-bypass/rollback`, {
+        method: "POST",
+        headers: hdr(admin.user_id),
+        body: JSON.stringify({ target_version_id: "gate-no-bypass@v1" }),
+      });
+      assert.equal(reviewedRollback.status, 200);
+      const rbBody = (await reviewedRollback.json()) as {
+        scenario: { active_version_id: string };
+        activation: { criteria_changed: boolean };
+      };
+      assert.equal(rbBody.scenario.active_version_id, "gate-no-bypass@v1");
+      assert.equal(rbBody.activation.criteria_changed, true);
+    } finally {
+      server.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

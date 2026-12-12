@@ -355,6 +355,34 @@ function sanitizeDownloadFilename(relativePath: string): string {
   return base || "artifact.bin";
 }
 
+function drainUnreadRequestBounded(req: IncomingMessage, forceImmediateDestroy = false): Record<string, string> | undefined {
+  if (req.complete || req.destroyed) {
+    return undefined;
+  }
+  if (forceImmediateDestroy) {
+    return { Connection: "close" };
+  }
+  const clRaw = req.headers["content-length"];
+  const declaredLen = typeof clRaw === "string" ? Number(clRaw) : 0;
+  if (Number.isFinite(declaredLen) && declaredLen <= MAX_BODY_BYTES) {
+    let drained = 0;
+    const onChunk = (chunk: Buffer | string) => {
+      drained += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+      if (drained > MAX_BODY_BYTES) {
+        req.off("data", onChunk);
+        if (!req.destroyed) {
+          req.destroy();
+        }
+      }
+    };
+    req.on("data", onChunk);
+    req.once("end", () => req.off("data", onChunk));
+    req.once("close", () => req.off("data", onChunk));
+    req.resume();
+  }
+  return { Connection: "close" };
+}
+
 function writeJsonResponse(
   res: ServerResponse,
   statusCode: number,
@@ -768,6 +796,16 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
       return `token:${principal.apiToken.token_id}`;
     }
     return `ip:${extractClientIp(req, trustProxy)}`;
+  };
+  const resolveAuthenticatedAuthorId = (
+    principal: AuthenticatedPrincipal | null,
+  ): string | null => {
+    if (authMode !== "github_oauth" || !principal) return null;
+    return (
+      principal.user?.user_id ??
+      principal.apiToken?.owner_user_id ??
+      principal.actorLogin
+    );
   };
   const auth = new AuthController({
     store,
@@ -1239,6 +1277,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               resolvePrincipalRateKey(operatorPrincipal, req),
             );
             if (!syncDecision.allowed) {
+              const closeHdr = drainUnreadRequestBounded(req);
               replyJson(
                 429,
                 {
@@ -1246,7 +1285,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                   code: "RATE_LIMITED",
                   retry_after_s: syncDecision.retryAfterSeconds,
                 },
-                { "Retry-After": String(syncDecision.retryAfterSeconds) },
+                { "Retry-After": String(syncDecision.retryAfterSeconds), ...(closeHdr ?? {}) },
               );
               return;
             }
@@ -1865,10 +1904,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           if (method === "POST" && pathname === "/api/scenarios") {
             const body = await readJsonBody<ScenarioDraftInput>(req);
-            const effectiveDraft =
-              authMode === "github_oauth" && operatorPrincipal?.user
-                ? { ...body, author: operatorPrincipal.user.user_id }
-                : body;
+            const boundAuthor = resolveAuthenticatedAuthorId(operatorPrincipal);
+            const effectiveDraft = boundAuthor ? { ...body, author: boundAuthor } : body;
             const idemKey = readHeaderString(req, "idempotency-key");
             const scenario = store.createScenarioDraft(effectiveDraft, idemKey);
             const card_url = `/?scenario=${encodeURIComponent(scenario.scenario_id)}&version=${encodeURIComponent(scenario.latest_version_id)}`;
@@ -2026,10 +2063,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           const scenarioVersionsMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/versions$/);
           if (method === "POST" && scenarioVersionsMatch) {
             const body = await readJsonBody<Omit<ScenarioDraftInput, "scenario_id">>(req);
-            const effectiveBody =
-              authMode === "github_oauth" && operatorPrincipal?.user
-                ? { ...body, author: operatorPrincipal.user.user_id }
-                : body;
+            const boundAuthor = resolveAuthenticatedAuthorId(operatorPrincipal);
+            const effectiveBody = boundAuthor ? { ...body, author: boundAuthor } : body;
             const idemKey = readHeaderString(req, "idempotency-key");
             const { scenario, version, reused } = store.createScenarioVersion(
               scenarioVersionsMatch[1]!,
@@ -2102,8 +2137,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               max_actions?: number;
               timeout_s?: number;
             }>(req);
+            const boundAuthor = resolveAuthenticatedAuthorId(operatorPrincipal);
+            const effectiveSessionInput = boundAuthor ? { ...body, author: boundAuthor } : body;
             const session = store.startAuthoringSession(
-              body,
+              effectiveSessionInput,
               toSecurityAuditContext(operatorPrincipal, req, trustProxy),
             );
             sendJson(res, 201, { session });
@@ -2385,6 +2422,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               resolvePrincipalRateKey(operatorPrincipal, req),
             );
             if (!campaignDecision.allowed) {
+              const closeHdr = drainUnreadRequestBounded(req);
               replyJson(
                 429,
                 {
@@ -2392,7 +2430,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                   code: "RATE_LIMITED",
                   retry_after_s: campaignDecision.retryAfterSeconds,
                 },
-                { "Retry-After": String(campaignDecision.retryAfterSeconds) },
+                { "Retry-After": String(campaignDecision.retryAfterSeconds), ...(closeHdr ?? {}) },
               );
               return;
             }
@@ -4014,12 +4052,15 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           }
           return;
         }
-        const closeOnUnreadBody = !req.complete ? { Connection: "close" } : undefined;
-        if (!req.complete) {
+        const isOversizedPayload = error instanceof TestLabError && error.statusCode === 413;
+        const closeOnUnreadBody = drainUnreadRequestBounded(req, isOversizedPayload);
+        if (isOversizedPayload && !req.complete) {
           res.once("finish", () => {
-            if (!req.destroyed) {
-              req.destroy();
-            }
+            setTimeout(() => {
+              if (!req.destroyed) {
+                req.destroy();
+              }
+            }, 25).unref?.();
           });
         }
         if (error instanceof TestLabError) {
