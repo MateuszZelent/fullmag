@@ -191,3 +191,43 @@ def test_rejects_rank_loss_and_three_magnon_resonance():
         compute_kerr_bloch(
             resonant, equilibrium_m=[0.0, 0.0, 1.0], k_rad_per_m=k,
         )
+
+
+@pytest.mark.parametrize("signed_k", [0.0, 3.0e7, -3.0e7])
+def test_three_channel_kerr_predicts_slope_of_full_llg_orbit(signed_k):
+    from fullmag.analysis.nonlinear_eigenmodes import solve_conservative_orbit
+
+    ms, volume, gamma = 4e5, 1e-24, 2.21e5
+    angle, ku, exchange = 0.52, 2e5, 1.2e-11
+    axis = np.array([np.sin(angle), 0.0, np.cos(angle)])
+    bias = np.array([-2 * ku * axis[0] * axis[2] / (MU0 * ms), 0.0, 9e5])
+    model = QuadraticMicromagneticModel(
+        saturation_magnetization_a_per_m=ms, volume_m3=volume, gamma0_m_per_a_s=gamma,
+        bias_field_a_per_m=bias, exchange_stiffness_j_per_m=exchange,
+        uniaxial_anisotropy_j_per_m3=ku, easy_axis=axis,
+    )
+    equilibrium = [[0.0, 0.0, 1.0]]
+    prediction = compute_kerr_bloch(model, equilibrium_m=equilibrium[0], k_rad_per_m=signed_k)
+
+    def effective_field(m, phase):
+        harmonics = np.arange(len(phase) // 2 + 1)
+        exchange_symbol = -(2 * exchange / (MU0 * ms)) * (harmonics * signed_k) ** 2
+        exchange_field = np.fft.irfft(
+            exchange_symbol[:, None, None] * np.fft.rfft(m, axis=0), n=len(phase), axis=0,
+        )
+        return bias + 2 * ku / (MU0 * ms) * (m @ axis)[..., None] * axis + exchange_field
+
+    p = 2e-5
+    phases = np.linspace(0, 2 * np.pi, 81, endpoint=False)
+    q = 2 * np.sqrt(p) * np.real(np.exp(1j * phases[:, None]) * prediction.mode)
+    norm_squared = np.sum(q**2, axis=-1)
+    seed = np.column_stack((q * np.sqrt(1 - norm_squared[:, None] / 4), 1 - norm_squared / 2))
+    orbit = solve_conservative_orbit(
+        effective_field, seed[:, None, :], reference_m=equilibrium, gamma0_m_per_a_s=gamma,
+        spin_action_j_s=MU0 * ms * volume / gamma,
+        frequency_seed_rad_s=prediction.frequency_at_action(p),
+        action_j_s=p * prediction.action_normalization_j_s, harmonics=5,
+    )
+    measured_slope = (orbit.angular_frequency_rad_s - prediction.angular_frequency_rad_s) / p
+    assert orbit.relative_llg_residual < 1e-9
+    assert measured_slope == pytest.approx(prediction.kerr_coefficient_rad_s, rel=1e-5)

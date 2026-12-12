@@ -253,6 +253,13 @@ Dla współczynnika Fouriera $\mathbf m_h$ energia kwadratowa jest sumowana z he
 
 Wszystkie dowody dotyczą wyłącznie modelu makrospinowego w FP64 na CPU. Nie są walidacją `LayeredFilmField`, wielowarstwowej siatki, produkcyjnego FDM/FEM ani GPU.
 
+Dla anizotropii ukośnej dodatkowy test oblicza orbitę z pełnego
+równania LLG z zadanym działaniem $p=2\cdot10^{-5}$. Porównanie
+przy $k=0$ i $k=\pm3\cdot10^7\,\mathrm{rad\,m^{-1}}$ daje
+względną różnicę nachyleń Kerra do $2{,}6\cdot10^{-6}$.
+Pole wymiany w teście pełnej orbity używa oddzielnego operatora
+Fouriera.
+
 (limitations)=
 ## Ograniczenia i dalsze etapy
 
@@ -284,5 +291,7 @@ Nie ma cross-Kerra, wielu gałęzi, wymiany poprzecznej pomiędzy komórkami, pr
 | Trzy kanały $N^{\mathrm{eff}}$ i oba wymuszone solves | `packages/fullmag-py/src/fullmag/analysis/kerr_bloch.py::compute_kerr_bloch` | `test_kerr_bloch.py::test_oblique_uniaxial_state_exercises_both_dressing_channels` | Bez dopasowania; oba residuale mierzone. |
 | Sfera i amplituda kołowa | `packages/fullmag-py/src/fullmag/analysis/kerr_bloch.py::action_for_cone` | `test_kerr_bloch.py::test_exchange_matches_exact_circular_cone_law` | Dokładne dla kołowego modu; wiodący rząd dla modu eliptycznego. |
 | Przesunięcie pierwszego rzędu | `packages/fullmag-py/src/fullmag/analysis/kerr_bloch.py::frequency_at_action` | `test_kerr_bloch.py::test_exchange_matches_exact_circular_cone_law` | Wynik liniowy w $p$, bez wyższych rzędów. |
+
+| Porównanie Kerra z orbitą pełnego LLG dla trzech podpisanych sektorów | `packages/fullmag-py/tests/test_kerr_bloch.py::test_three_channel_kerr_predicts_slope_of_full_llg_orbit` | Niezależny operator pola w bazie Fouriera | Referencyjny CPU, błąd nachylenia do $2{,}6\cdot10^{-6}$. |
 
 Kod nie jest jeszcze kwalifikowany jako produkcyjny FDM/FEM ani GPU.

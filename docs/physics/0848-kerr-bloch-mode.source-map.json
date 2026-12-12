@@ -38,7 +38,8 @@
       ],
       "sources": [
         "kernel",
-        "dressing-test"
+        "dressing-test",
+        "full-orbit-slope-test"
       ]
     },
     {
@@ -103,7 +104,8 @@
       ],
       "sources": [
         "kernel",
-        "dressing-test"
+        "dressing-test",
+        "full-orbit-slope-test"
       ]
     },
     {
@@ -123,7 +125,8 @@
       ],
       "sources": [
         "kernel",
-        "dressing-test"
+        "dressing-test",
+        "full-orbit-slope-test"
       ]
     },
     {
@@ -394,6 +397,12 @@
       "path": "packages/fullmag-py/src/fullmag/analysis/kerr_bloch.py",
       "symbol": "frequency_at_action",
       "responsibility": "Zwrócenie liniowego przesunięcia częstotliwości dla zadanego bezwymiarowego działania."
+    },
+    {
+      "id": "full-orbit-slope-test",
+      "path": "packages/fullmag-py/tests/test_kerr_bloch.py",
+      "symbol": "test_three_channel_kerr_predicts_slope_of_full_llg_orbit",
+      "responsibility": "Porównuje współczynnik Kerra z nachyleniem dyskretnych orbit pełnego LLG w trzech sektorach k."
     }
   ],
   "public_api": {
