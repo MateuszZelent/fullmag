@@ -11,42 +11,31 @@ owner: fullmag-public-docs
 
 (python-api-meshing-fem-ferromagnet-swept-hex-symbols-and-si-units)=
 ## Symbols and SI units
-All geometric lengths use $\mathrm{m}$; dimensionless selectors use $1$.
+
+Mesh sizes use metres. The number of layers is dimensionless.
 
 (python-api-meshing-fem-ferromagnet-swept-hex-assumptions-and-validity)=
 ## Assumptions and validity
-Authoring validation does not prove mesh generation or solver qualification; the realized report is authoritative.
+
+Control Room disables this option. Use {doc}`swept-prism` for a supported layered film.
 
 (python-api-meshing-fem-ferromagnet-swept-hex-problem-statement)=
-## 1. What it is and when to use it
+## 1. When to use it
 
-`mesh_strategy="swept_hex"` represents a swept hexahedral mesh: quadrilateral
-source faces and the `hex` element family in an object recipe.
-
-When to use it: **never in production today.** Python representability is not a
-production qualification — Control Room exposes this option as unsupported, and
-both `"pyramid_to_tetrahedra"` and `"pure_prism"` transitions contradict the
-`hex` element family and are rejected immediately at authoring time.
-
-This page documents the API boundary: what is representable, what validation
-accepts, and what realization does not guarantee. For production thin-film FEM
-GPU and CPU meshes, see {doc}`swept-prism` and
-{ref}`numerical-methods-performance-fem-gpu-demag`.
+Use `mesh_strategy="swept_hex"` only to inspect a stored recipe.
+Python accepts the settings, but the shared-domain mesher cannot build
+the requested hexahedra.
 
 (python-api-meshing-fem-ferromagnet-swept-hex-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-No physical model of its own; this page describes only the topological contract of
-the recipe. Contradictory transition contracts (`"pyramid_to_tetrahedra"` and
-`"pure_prism"` for `hex`) are rejected by validation — no conforming realization
-of those transitions exists in the current shared-domain mesh pipeline.
+A hexahedral sweep starts from quadrilateral faces. The available prism
+transitions expect triangular faces, so they cannot connect this mesh
+to the surrounding air.
 
-## 3. Example — complete Python script
+## 3. Python example
 
-The block below is valid stage-first authoring that constructs a representable
-`swept_hex` recipe without calling `study.build_domain_mesh()`, because
-shared-domain realization for `swept_hex` currently fails closed (unsupported in
-production).
+This example checks the recipe without calling `study.build_domain_mesh()`.
 
 ```python
 # %% Non-production authoring contract: representable swept_hex intent only
@@ -100,7 +89,7 @@ study.stages.add_relax(stage_id="equilibrium", algorithm="projected_gradient_bb"
 For real thin-film scenarios use {doc}`swept-prism`.
 
 (python-api-meshing-fem-ferromagnet-swept-hex-python-api)=
-## 4. Exact API
+## 4. Python API
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -118,17 +107,25 @@ realization exists.
 
 (python-api-meshing-fem-ferromagnet-swept-hex-problem-ir)=
 ## ProblemIR
-The request lowers to the mesh-workflow or discretization subtree; requested intent remains distinct from the resolved mesh asset and provenance report.
+
+`mesh_workflow` can store a `swept_hex` object recipe with quadrilateral source faces.
 
 (python-api-meshing-fem-ferromagnet-swept-hex-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
-Requested intent is the Python policy; resolved execution is the realized mesh report. Validation errors identify the violated domain rule, and unsupported combinations fail explicitly without silent fallback.
+
+| Check | What to look for |
+|---|---|
+| Requested intent | The hexahedral element family and selected sweep direction. |
+| Resolved execution | No shared-domain hexahedral mesh is available. |
+| Validation errors | For a hex recipe the transition must be `reject`. |
+| Unsupported combinations | The prism transitions `pure_prism` and `pyramid_to_tetrahedra` are invalid for hex elements. |
 
 (python-api-meshing-fem-ferromagnet-swept-hex-discrete-realization)=
 ## Discrete realization
-The backend consumes the realized Cartesian or finite-element asset, including topology, markers, quality, and provenance where available.
 
-## 5. How to set it in Control Room
+The example stops at the recipe. No elements are generated.
+
+## 5. Control Room
 
 ```
 Model Explorer
@@ -147,20 +144,19 @@ The **Object Mesh Policy** inspector: the `swept_hex` option appears as
 | Solver | Device | Status | Notes |
 |---|---|---|---|
 | FEM | CPU | unsupported | no qualified realization |
-| FEM | GPU | unsupported | ditto |
+| FEM | GPU | unsupported | no qualified realization |
 | FDM | CPU/GPU | not applicable | use the FDM meshing API ({doc}`../../fdm/index`) |
 
 (python-api-meshing-fem-ferromagnet-swept-hex-validation)=
 ## Validation
-Focused constructor, lowering, and mesh-report tests are the evidence boundary for this page.
+
+Run the example to check that `to_ir()` preserves the transition. A successful assertion verifies only the stored settings.
 
 (python-api-meshing-fem-ferromagnet-swept-hex-limitations)=
-## 7. Limitations and known pitfalls
+## 7. Limitations
 
-- Do not assume "Python accepted it, so it works": representability ≠ production
-  qualification.
-- Bypassing through advanced recipe JSON ends in a validation error or an explicit
-  fallback recorded in the build report.
+Editing the recipe through **Advanced JSON** cannot enable this mesh.
+For a film with a fixed layer count, choose {doc}`swept-prism`.
 
 (python-api-meshing-fem-ferromagnet-swept-hex-scientific-bibliography)=
 ## 8. Scientific bibliography

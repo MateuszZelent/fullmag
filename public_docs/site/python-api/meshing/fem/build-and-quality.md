@@ -24,14 +24,16 @@ asset and provenance.
 
 (python-api-meshing-fem-build-and-quality-symbols-and-si-units)=
 ## Symbols and SI units
-All geometric lengths use $\mathrm{m}$; dimensionless selectors use $1$.
+
+Element lengths use metres. Shape quality metrics such as SICN are dimensionless.
 
 (python-api-meshing-fem-build-and-quality-assumptions-and-validity)=
 ## Assumptions and validity
-Authoring validation does not prove mesh generation or solver qualification; the realized report is authoritative.
+
+A change to the geometry or mesh policy requires a fresh build before you can assess its effect on quality.
 
 (python-api-meshing-fem-build-and-quality-problem-statement)=
-## 1. What it is and when to use it
+## 1. When to use it
 
 `study.build_domain_mesh()` materializes the shared FEM domain mesh from the
 authored universe, object, region, airbox, and quality policies. Use it before
@@ -40,11 +42,11 @@ solver execution when the mesh asset and quality/provenance report are needed.
 (python-api-meshing-fem-build-and-quality-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-Mesh quality is a discretization property, not a new physical interaction.
-The realized asset determines the finite-element space, element families,
-markers, layer structure, and quality distributions consumed by the solver.
+Element shapes and sizes determine how accurately the mesh can represent
+gradients. Inspect the distribution of quality values as well as the
+minimum, especially near interfaces.
 
-## 3. Example - complete Python script
+## 3. Python example
 
 ```python
 # %% Build a shared FEM mesh and request quality reports
@@ -68,7 +70,7 @@ study.stages.add_relax(stage_id="relax", algorithm="llg_overdamped", dt=5.0e-13,
 ```
 
 (python-api-meshing-fem-build-and-quality-python-api)=
-## 4. Exact API
+## 4. Python API
 
 ### Shared-domain build, persistence, interchange, and low-level helpers
 
@@ -114,17 +116,25 @@ kernel realization performance on the built mesh, see
 
 (python-api-meshing-fem-build-and-quality-problem-ir)=
 ## ProblemIR
-The request lowers to the mesh-workflow or discretization subtree; requested intent remains distinct from the resolved mesh asset and provenance report.
+
+`mesh_workflow` stores the build settings. Quality statistics describe the resulting elements.
 
 (python-api-meshing-fem-build-and-quality-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
-Requested intent is the Python policy; resolved execution is the realized mesh report. Validation errors identify the violated domain rule, and unsupported combinations fail explicitly without silent fallback.
+
+| Check | What to look for |
+|---|---|
+| Requested intent | The requested sizes, layer counts and quality controls. |
+| Resolved execution | Inspect the element types, markers and quality distribution in the build report. |
+| Validation errors | Review size bounds and any failed geometry or quality checks. |
+| Unsupported combinations | An ordered `operations` list has no shared-domain executor. Use the supported recipe fields. |
 
 (python-api-meshing-fem-build-and-quality-discrete-realization)=
 ## Discrete realization
-The backend consumes the realized finite-element asset, including topology, markers, quality, and provenance where available.
 
-## 5. How to set it in Control Room
+The solver uses the generated nodes and elements. A larger element count alone gives no information about the worst element.
+
+## 5. Control Room
 
 Route: `Model Explorer -> Objects -> <object> -> Mesh` (`apps/control-room/src/modules/inspector/panels/mesh-details/ObjectMeshSpecPanel.tsx` / Quality & History tabs) and
 `Model Explorer -> Universe / Airbox -> Mesh` (`apps/control-room/src/modules/inspector/inspectors/universe/AirboxMeshSizingSpecs.tsx` / `apps/control-room/src/modules/inspector/inspectors/universe/AirboxMeshBuildSpec.tsx`).
@@ -156,12 +166,13 @@ failed rebuild never erases the last good mesh. See {doc}`/frontend/meshing/obje
 
 (python-api-meshing-fem-build-and-quality-validation)=
 ## Validation
-Focused constructor, lowering, and mesh-report tests are the evidence boundary for this page.
+
+Locate the poorest elements. Check interfaces and thin regions first, then rebuild and compare quality and the observable of interest.
 
 (python-api-meshing-fem-build-and-quality-limitations)=
-## 7. Limitations and known pitfalls
+## 7. Limitations
 
-- A green policy draft is not a green mesh build.
+- Build the mesh before relying on the quality tab.
 - Do not synthesize quality distributions from authored sizes.
 - `GeometryMeshHandle.optimize()`, `.refine()`, and `.smooth()` append entries to `operations`, which currently fail closed at shared-domain realization with `mesh operation executor unavailable`; use `body.mesh(optimize=..., optimize_iterations=..., smoothing_steps=...)` instead.
 - CPU/GPU comparisons require the same mesh identity/digest.

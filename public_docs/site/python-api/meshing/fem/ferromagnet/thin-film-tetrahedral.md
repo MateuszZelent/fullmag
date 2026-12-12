@@ -11,49 +11,32 @@ owner: fullmag-public-docs
 
 (python-api-meshing-fem-ferromagnet-thin-film-tetrahedral-symbols-and-si-units)=
 ## Symbols and SI units
-All geometric lengths use $\mathrm{m}$; dimensionless selectors use $1$.
+
+Film thickness and target spacing are in metres. The layer count is dimensionless.
 
 (python-api-meshing-fem-ferromagnet-thin-film-tetrahedral-assumptions-and-validity)=
 ## Assumptions and validity
-Authoring validation does not prove mesh generation or solver qualification; the realized report is authoritative.
+
+Use this option to refine a thin film when the node planes can be irregular.
 
 (python-api-meshing-fem-ferromagnet-thin-film-tetrahedral-problem-statement)=
-## 1. What it is and when to use it
+## 1. When to use it
 
 `object.mesh.thin_film(...)` requests a thickness-aware tetrahedral mesh: the
 element size along the film normal is derived from the geometry thickness and the
 requested `layers` count, instead of being left to the generic `free_tetrahedral`
 algorithm.
 
-When to use it:
-
-- the object is clearly thin-film-like (thickness $\ll$ lateral dimensions),
-  e.g. a 5 nm film on a substrate,
-- you want thickness-controlled resolution (`layers`) without the full prismatic
-  topology,
-- you do not need guaranteed node planes or prisms.
-
-When to pick something else:
-
-| Need | Use |
-|---|---|
-| ordinary mesh without through-thickness control | {doc}`free-tetrahedral` |
-| exact prism layers through the thickness | {doc}`swept-prism` |
-| importing a prebuilt mesh | {doc}`imported-mesh` |
-
-Impact on the simulation: elements that are too coarse through the film thickness
-underestimate exchange energy and distort vertical magnetization profiles; the
-tetrahedral mode treats `layers` as a **resolution request**, not a guarantee —
-verify the realized subdivision in the mesh report
-({doc}`../../../../frontend/meshing/quality-and-reports`).
+Check the spacing in the {doc}`mesh report <../../../../frontend/meshing/quality-and-reports>`.
+A coarse mesh can miss changes in magnetization through the film.
+For exact layers see {doc}`swept-prism`. For an ordinary solid see
+{doc}`free-tetrahedral`.
 
 (python-api-meshing-fem-ferromagnet-thin-film-tetrahedral-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-This page introduces no physical equation of its own; it selects the discrete
-space of linear elements (`order=1`) for the exchange, demagnetization, and Zeeman
-operators. The only quantitative relation is the target element size along the
-normal:
+For a first-order mesh, estimate the target spacing normal to the film
+from the film thickness and the requested layer count.
 
 $$
 h_{\perp} \;\approx\; \frac{t_{\mathrm{film}}}{N_{\mathrm{layers}}},
@@ -71,7 +54,7 @@ after Gmsh adaptation.
 | $t_{\mathrm{film}}$ | object thickness (from geometry) | $\mathrm{m}$ |
 | $N_{\mathrm{layers}}$ | requested number of element layers | $1$ |
 
-## 3. Example — complete Python script
+## 3. Python example
 
 ```python
 # %% Thin-film tetrahedral mesh for a Permalloy film
@@ -114,7 +97,7 @@ study.stages.add_relax(stage_id="equilibrium", algorithm="projected_gradient_bb"
 ```
 
 (python-api-meshing-fem-ferromagnet-thin-film-tetrahedral-python-api)=
-## 4. Exact API
+## 4. Python API
 
 Signature: `object.mesh.thin_film(**kwargs)` — all arguments are keyword-only;
 defined in `packages/fullmag-py/src/fullmag/world.py`
@@ -156,17 +139,25 @@ potential; see {ref}`numerical-methods-performance-fem-gpu-demag`).
 
 (python-api-meshing-fem-ferromagnet-thin-film-tetrahedral-problem-ir)=
 ## ProblemIR
-The request lowers to the mesh-workflow or discretization subtree; requested intent remains distinct from the resolved mesh asset and provenance report.
+
+`mesh_workflow` records the requested through-thickness count with the tetrahedral object recipe.
 
 (python-api-meshing-fem-ferromagnet-thin-film-tetrahedral-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
-Requested intent is the Python policy; resolved execution is the realized mesh report. Validation errors identify the violated domain rule, and unsupported combinations fail explicitly without silent fallback.
+
+| Check | What to look for |
+|---|---|
+| Requested intent | The layer count used to estimate a target spacing. |
+| Resolved execution | Measure the spacing in several cross sections. |
+| Validation errors | Provide a positive number of layers. |
+| Unsupported combinations | An exact layer count requires prismatic topology. |
 
 (python-api-meshing-fem-ferromagnet-thin-film-tetrahedral-discrete-realization)=
 ## Discrete realization
-The backend consumes the realized Cartesian or finite-element asset, including topology, markers, quality, and provenance where available.
 
-## 5. How to set it in Control Room
+Tetrahedra can span different fractions of the film thickness. Their vertices need not lie on equally spaced planes.
+
+## 5. Control Room
 
 Path in the model explorer tree:
 
@@ -210,10 +201,11 @@ not keep exact node planes. Always check the build report.
 
 (python-api-meshing-fem-ferromagnet-thin-film-tetrahedral-validation)=
 ## Validation
-Focused constructor, lowering, and mesh-report tests are the evidence boundary for this page.
+
+In the example, 5 nm divided by four gives a target of 1.25 nm. Check whether the mesh resolves the variation of magnetization across the film.
 
 (python-api-meshing-fem-ferromagnet-thin-film-tetrahedral-limitations)=
-## 7. Limitations and known pitfalls
+## 7. Limitations
 
 - `layers` does not guarantee node planes in tetrahedral mode — the exact-layer
   contract applies only to `topology="prismatic"` with `exact_layers=True`.
