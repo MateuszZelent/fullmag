@@ -1964,12 +1964,21 @@ bool solve_dense_spectrum(
         realified[row + column * real_dimension_size] = static_cast<PetscScalar>(value);
     };
     const double matrix_norm = matrix_frobenius_norm(hill_matrix);
+    // At exactly Gamma the two channels describe the same real problem:
+    // reversing the Fourier blocks maps conj(L_0) back to L_0. A large
+    // imaginary shift here needlessly perturbs a defective neutral pair.
+    // Use exact zero so arbitrarily small *signed* sectors stay distinct.
+    const auto &cell_q = problem.periodic_cell_modulation_q_xyz_rad_per_m;
+    const bool split_channels = problem.fixed_q_bloch &&
+        (problem.periodic_cell_bloch
+            ? std::any_of(cell_q.begin(), cell_q.end(), [](double q) { return q != 0.0; })
+            : problem.modulation_q_rad_per_m != 0.0);
     std::vector<Complex> reflector;
     std::vector<Complex> reversed_reflector;
     if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a &&
         (!problem.fixed_q_bloch || problem.modulation_q_rad_per_m == 0.0)) {
         reflector = phase_reflector(orbit, frame, hill_matrix, matrix_norm, harmonics);
-        if (!reflector.empty() && !problem.fixed_q_bloch) {
+        if (!reflector.empty() && !split_channels) {
             // The second channel of the realification is already stored
             // in reverse harmonic order P. Its inverse map is P conj(H) P.
             reversed_reflector.resize(complex_dimension);
@@ -1987,7 +1996,7 @@ bool solve_dense_spectrum(
     // sector which still passes a residual check after normalization. Shift
     // the two channels into disjoint half-planes, including at a degeneracy.
     double separation = 0.0;
-    if (problem.fixed_q_bloch) {
+    if (split_channels) {
         double bound = omega;
         for (std::size_t row = 0u; row < complex_dimension; ++row) {
             double row_sum = 0.0;
@@ -2059,7 +2068,7 @@ bool solve_dense_spectrum(
     out = {};
     out.complex_dimension = complex_dimension;
     out.harmonics = harmonics;
-    out.raw_candidates.reserve(problem.fixed_q_bloch ? complex_dimension :
+    out.raw_candidates.reserve(split_channels ? complex_dimension :
                                static_cast<std::size_t>(converged));
     for (PetscInt index = 0; index < converged; ++index) {
         if (interrupted(problem)) {
@@ -2075,7 +2084,7 @@ bool solve_dense_spectrum(
             return false;
         }
         const double eigen_imag = static_cast<double>(PetscRealPart(ki));
-        if (problem.fixed_q_bloch) {
+        if (split_channels) {
             if (!std::isfinite(eigen_imag) || std::abs(eigen_imag) < 0.25 * separation) {
                 error = "fixed-Q Hill realification failed to separate the two channels";
                 return false;
@@ -2135,7 +2144,7 @@ bool solve_dense_spectrum(
         // allows independent vectors in a degenerate eigenspace even when one
         // valid projection has substantially smaller norm than the other.
         std::vector<Complex> mode_plus(complex_dimension);
-        std::vector<Complex> mode_minus(problem.fixed_q_bloch ? 0u : complex_dimension);
+        std::vector<Complex> mode_minus(split_channels ? 0u : complex_dimension);
         for (std::size_t mode = 0u; mode < mode_count; ++mode) {
             const std::size_t reversed_mode = mode_count - 1u - mode;
             for (std::size_t component = 0u; component < dof; ++component) {
@@ -2146,7 +2155,7 @@ bool solve_dense_spectrum(
                 // The second realification channel belongs to conjugate(L).
                 // For a real phase-domain generator L=P*conj(L)*P, so reverse
                 // its Fourier blocks before testing it against L at this same μ.
-                if (!problem.fixed_q_bloch) {
+                if (!split_channels) {
                     mode_minus[reversed_mode * dof + component] =
                         0.5 * (upper - Complex(0.0, 1.0) * lower);
                 }
@@ -2160,7 +2169,7 @@ bool solve_dense_spectrum(
             apply_reflector(reversed_reflector, mode_minus.data());
         }
         const double plus_norm = vector_norm(mode_plus);
-        const double minus_norm = problem.fixed_q_bloch
+        const double minus_norm = split_channels
             ? 0.0 : vector_norm(mode_minus);
         double plus_residual = std::numeric_limits<double>::infinity();
         double minus_residual = std::numeric_limits<double>::infinity();
@@ -2168,7 +2177,7 @@ bool solve_dense_spectrum(
             plus_residual = hill_relative_residual(
                 hill_matrix, matrix_norm, complex_dimension, mode_plus, eigenvalue);
         }
-        if (!problem.fixed_q_bloch && minus_norm > projection_floor) {
+        if (!split_channels && minus_norm > projection_floor) {
             minus_residual = hill_relative_residual(
                 hill_matrix, matrix_norm, complex_dimension, mode_minus, eigenvalue);
         }
@@ -2202,7 +2211,7 @@ bool solve_dense_spectrum(
             candidate.harmonic_second_moment = moments.second_moment;
             out.raw_candidates.push_back(std::move(candidate));
         };
-        if (problem.fixed_q_bloch) {
+        if (split_channels) {
             // The retained eigenspace has lower = -i*upper, so its physical
             // projection must have norm ||z||/sqrt(2), well above the floor.
             if (!plus_valid || plus_norm < 0.5 * realified_norm) {
@@ -2248,7 +2257,7 @@ bool solve_dense_spectrum(
         error = "PETSc error-handler cleanup failed after Floquet-Hill eigensolve";
         return false;
     }
-    if (problem.fixed_q_bloch && out.raw_candidates.size() != complex_dimension) {
+    if (split_channels && out.raw_candidates.size() != complex_dimension) {
         error = "fixed-Q Hill realification did not recover a complete physical spectrum";
         return false;
     }

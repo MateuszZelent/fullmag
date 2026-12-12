@@ -609,6 +609,18 @@ bool fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma()
                     "fixed-Q TW spectra must mark same-Q replica-shift certification inapplicable");
     passed &= check(gamma_result.goldstone_checked && gamma_result.goldstone_valid,
                     "fixed-Q 2A at Gamma must retain the autonomous Goldstone check");
+    // For this equatorial orbit the h=0 block at Gamma is a shear. Its
+    // two zero eigenvalues share one eigenvector. The next independent
+    // line comes from h=+/-1 and has |Im(mu)| = omega before folding.
+    const auto gamma_has_line = [&](double frequency) {
+        return std::any_of(gamma_result.exponents_s_inv.begin(), gamma_result.exponents_s_inv.end(),
+            [frequency](std::complex<double> mu) {
+                return std::abs(mu.real()) < 1.0e-6 &&
+                    std::abs(std::abs(mu.imag()) - frequency) < 1.0e-6;
+            });
+    };
+    passed &= check(gamma_has_line(0.0) && gamma_has_line(omega),
+                    "a defective neutral pair at Gamma cannot displace the next independent sideband");
     passed &= check(!finite_q_result.goldstone_checked,
                     "nonzero-Q fixed-Q modes must not receive the Gamma Goldstone check");
     passed &= check(gamma_result.field_sample_count == 99u &&
@@ -623,6 +635,7 @@ bool fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma()
                              expected_imaginary) < 1.0e-8,
                     "fixed-Q spectrum must retain the raw sideband-zero exponents at nonzero Q");
     if (!passed) {
+        report_diagnostics("Gamma TW-Bloch", gamma_status, gamma_result, gamma_error.data());
         report_diagnostics("fixed-Q TW-Bloch", finite_q_status,
                            finite_q_result, finite_q_error.data());
     }

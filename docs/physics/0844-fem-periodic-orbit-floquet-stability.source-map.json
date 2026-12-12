@@ -901,13 +901,19 @@
       "id": "signed-q-realification",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
       "symbol": "bool solve_dense_spectrum",
-      "responsibility": "Rozdziela widmo ustalonego Q od sprzężonej kopii w rzeczywistej macierzy i sprawdza każdą parę na pierwotnym operatorze."
+      "responsibility": "Rozdziela widmo niezerowego Q od sprzężonej kopii w rzeczywistej macierzy i sprawdza każdą parę na pierwotnym operatorze."
     },
     {
       "id": "test-signed-q-realification",
       "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
       "symbol": "near_gamma_preserves_signed_complex_bloch_exponents",
       "responsibility": "Sprawdza oba wykładniki dla analitycznego zespolonego pola przy małych dodatnich i ujemnych Q."
+    },
+    {
+      "id": "gamma-jordan-tw",
+      "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
+      "symbol": "bool fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma",
+      "responsibility": "Sprawdza niezależne wektory w punkcie Γ przy neutralnym bloku Jordana oraz surowe wykładniki dla niezerowego Q."
     }
   ],
   "public_api": {
