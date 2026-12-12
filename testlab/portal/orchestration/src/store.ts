@@ -538,6 +538,45 @@ const studyMetricSelect = `
     LEFT JOIN comparison_campaigns c ON c.campaign_id = a.campaign_id
    WHERE m.scenario_id = ?`;
 
+interface HistoryAttempt {
+  lab_run_id: string;
+  attempt_id: string;
+  attempt_number: number;
+  resolved_solver_spec_json: string | null;
+  confirmed_gpu_uuid: string | null;
+  confirmed_gpu_model: string | null;
+  resolved_profile: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  solver_duration_ms: number | null;
+  assertions_total: number | null;
+  assertions_failed: number | null;
+  cases_total: number | null;
+  cases_failed: number | null;
+}
+
+const historySortExpressions = new Map([
+  ["created_at", "created_at"],
+  ["commit", "COALESCE(executed_commit_sha, target_commit, requested_commit_sha, '')"],
+  ["lane", "COALESCE(resolved_lane, requested_lane, environment_id)"],
+  ["version", "(SELECT version_number FROM scenario_versions v WHERE v.version_id = lab_runs.version_id)"],
+  ["source", "COALESCE(external_source, trigger_source)"],
+  ["verdict", `CASE verdict WHEN 'failed' THEN 1 WHEN 'infra_error' THEN 2 WHEN 'timed_out' THEN 3
+    WHEN 'incomplete' THEN 4 WHEN 'cancelled' THEN 5 WHEN 'passed' THEN 6 ELSE 7 END`],
+  ["duration_ms", `COALESCE((SELECT COALESCE(a.solver_duration_ms,
+      MAX(0, ROUND((julianday(a.finished_at) - julianday(a.started_at)) * 86400000)))
+    FROM run_attempts a WHERE a.lab_run_id = lab_runs.lab_run_id
+    ORDER BY a.attempt_number DESC LIMIT 1), -1)`],
+]);
+
+function reportedGpuModel(resolved: ResolvedSolverSpec | null, confirmed: unknown): string | null {
+  if (resolved?.device === "cpu") return null;
+  for (const name of [confirmed, resolved?.gpu_model, resolved?.gpu_name]) {
+    if (typeof name === "string" && name.trim() && !/^(?:GPU-|MIG-)/i.test(name.trim())) return name.trim();
+  }
+  return null;
+}
+
 function metricIdentity(row: StudyMetricRow, revision: MetricRevision, mode: "trend" | "convergence") {
   const request = parseJsonObjectSafe<SolverExecutionSpec>(row.requested_solver_spec_json);
   const resolved = parseJsonObjectSafe<ResolvedSolverSpec>(row.resolved_solver_spec_json);
@@ -1940,16 +1979,46 @@ export class TestLabStore {
 
     const manifest = validation.manifest;
     const manifestYaml = validation.manifest_yaml;
-    const extraFiles = buildExtraPackageFiles(
+    const suppliedFiles = buildExtraPackageFiles(
       manifest.entrypoint,
       input.entrypoint_source,
       input.fixtures,
       input.package_files,
     );
     const isCandidatePublish = input.publish_candidate === true;
-    if (isCandidatePublish) {
-      validatePublishedCandidateFiles(manifest, extraFiles);
+    // Editing metadata may omit the package. Explicit bundles (including {}),
+    // candidate publications and catalog snapshots remain complete replacements.
+    const inheritFiles = input.package_files == null && !isCandidatePublish && !input.catalog_managed;
+    let extraFiles = suppliedFiles;
+    if (inheritFiles) {
+      const previousHash = existingScenario.latest_version.package_sha256;
+      const previous = this.readPackageBundle(previousHash);
+      const { "scenario.yaml": previousManifest, ...files } = previous?.files ?? {};
+      const matchesSnapshot = (candidate: Record<string, string>) =>
+        previousManifest && computePackageSha256(previousManifest, candidate) === previousHash;
+      let inherited = files;
+      if (!matchesSnapshot(inherited)) {
+        // Campaigns append execution scripts under variants/ after the original
+        // hash is fixed. A package can also contain authored variants there.
+        inherited = Object.fromEntries(Object.entries(files).filter(([key]) => !key.startsWith("variants/")));
+        if (!matchesSnapshot(inherited)) {
+          const jobs = this.db.prepare(`
+            SELECT DISTINCT json_extract(n.value, '$.spec.script_path') AS script
+              FROM comparison_campaigns c JOIN scenario_versions v ON v.version_id = c.version_id
+              JOIN json_each(c.plan_nodes_json) n
+             WHERE v.package_sha256 = ? AND json_extract(n.value, '$.lab_run_id') IS NOT NULL
+               AND json_extract(n.value, '$.spec.script_path') LIKE 'variants/%'
+          `).all(previousHash);
+          for (const job of jobs) delete files[String(job.script)];
+          if (!matchesSnapshot(files)) {
+            throw new ValidationError("Nie można odtworzyć pełnego pakietu poprzedniej wersji. Prześlij komplet plików.");
+          }
+          inherited = files;
+        }
+      }
+      extraFiles = { ...inherited, ...suppliedFiles };
     }
+    if (isCandidatePublish) validatePublishedCandidateFiles(manifest, extraFiles);
     const packageSha256 = computePackageSha256(manifestYaml, extraFiles);
     const author =
       typeof input.author === "string" && input.author.trim().length > 0
@@ -1983,7 +2052,8 @@ export class TestLabStore {
       scenarioId,
       manifest,
       author,
-      extraFiles,
+      extraFiles: suppliedFiles,
+      ...(inheritFiles ? { inheritFiles } : {}),
       isCandidatePublish,
       source_commit: sourceCommit,
       authoring_session_id: authoringSessionId,
@@ -4704,7 +4774,7 @@ export class TestLabStore {
 
   listAttemptLogs(
     attemptId: string,
-    options: { stageKey?: string | null; afterLogId?: number; limit?: number } = {},
+    options: { stageKey?: string | null; afterLogId?: number; limit?: number; tailStderr?: boolean } = {},
   ): AttemptLogEntry[] {
     const clauses: string[] = ["attempt_id = ?"];
     const params: Array<string | number> = [attemptId];
@@ -4716,16 +4786,18 @@ export class TestLabStore {
       clauses.push("log_id > ?");
       params.push(Math.floor(options.afterLogId));
     }
+    if (options.tailStderr) clauses.push("stream = 'stderr'");
     const bounded = Math.max(1, Math.min(2000, Math.floor(options.limit ?? 800)));
     params.push(bounded);
     const rows = this.db
       .prepare(
         `SELECT * FROM attempt_logs
           WHERE ${clauses.join(" AND ")}
-          ORDER BY log_id ASC
+          ORDER BY log_id ${options.tailStderr ? "DESC" : "ASC"}
           LIMIT ?`,
       )
       .all(...params) as Record<string, unknown>[];
+    if (options.tailStderr) rows.reverse();
     return rows.map((row) => ({
       log_id: Number(row.log_id),
       attempt_id: String(row.attempt_id),
@@ -10146,52 +10218,61 @@ export class TestLabStore {
 
   // ── Per-Scenario History, Regression Summary & Regression Matrix ──
 
-  private buildHistoryItemFromRow(row: Record<string, unknown>): ScenarioHistoryItem {
-    const labRunId = String(row.lab_run_id);
-    const attemptRow = this.db
-      .prepare(
-        `SELECT attempt_id, resolved_profile, started_at, finished_at, solver_duration_ms
-           FROM run_attempts
-          WHERE lab_run_id = ?
-          ORDER BY attempt_number DESC LIMIT 1`,
+  private regressionSeriesKey(row: Record<string, unknown>): string | null {
+    const request = parseJsonObjectSafe<SolverExecutionSpec>(row.requested_solver_spec_json);
+    const resolved = parseJsonObjectSafe<ResolvedSolverSpec>(row.resolved_solver_spec_json);
+    if (row.solver_engine === "mumax3" || request?.engine === "mumax3" ||
+        resolved?.engine === "mumax3" || /mumax3/i.test(String(row.requested_profile))) return null;
+    const ref = String(row.requested_ref || row.target_checkout || "");
+    // Keep an incomplete solver result visible but do not use it to establish a
+    // regression. Repository and UI tests legitimately have no solver spec.
+    const isolated = (request && !resolved) || (row.requested_solver_spec_json && !request) ||
+      (row.resolved_solver_spec_json && !resolved);
+    return JSON.stringify([
+      COMMIT_SHA_RE.test(ref) ? null : ref, row.environment_id, row.requested_profile,
+      row.resolved_lane ?? row.requested_lane, row.solver_engine, row.discretization, row.device, row.precision,
+      canonicalSolverSpecHash(request), canonicalSolverSpecHash(resolved, resolved?.script_sha256),
+      resolved?.fdm_precision_policy, isolated ? row.lab_run_id : null,
+    ]);
+  }
+
+  // Batch the latest attempts and both counts for the selected page. In
+  // particular, avoid scanning the evidence table once per visible run.
+  private historyAttempts(rows: readonly Record<string, unknown>[]): Map<string, HistoryAttempt> {
+    const ids = [...new Set(rows.map(row => String(row.lab_run_id)))];
+    if (!ids.length) return new Map();
+    const result = this.db.prepare(`
+      WITH latest AS (
+        SELECT lab_run_id, attempt_id, attempt_number, resolved_profile, started_at, finished_at,
+               solver_duration_ms, resolved_solver_spec_json, confirmed_gpu_uuid, confirmed_gpu_model
+          FROM run_attempts a WHERE a.lab_run_id IN (${ids.map(() => "?").join(",")})
+           AND a.attempt_number = (SELECT MAX(n.attempt_number) FROM run_attempts n WHERE n.lab_run_id = a.lab_run_id)
       )
-      .get(labRunId) as
-      | {
-          attempt_id: string;
-          resolved_profile: string | null;
-          started_at: string | null;
-          finished_at: string | null;
-          solver_duration_ms: number | null;
-        }
-      | undefined;
+      SELECT a.*, e.assertions_total, e.assertions_failed, c.cases_total, c.cases_failed
+        FROM latest a
+        LEFT JOIN (
+          SELECT attempt_id, COUNT(*) AS assertions_total, SUM(passed = 0) AS assertions_failed
+            FROM attempt_evidence WHERE attempt_id IN (SELECT attempt_id FROM latest) GROUP BY attempt_id
+        ) e ON a.attempt_id = e.attempt_id
+        LEFT JOIN (
+          SELECT attempt_id, COUNT(*) AS cases_total, SUM(status IN ('failed', 'error')) AS cases_failed
+            FROM attempt_test_cases WHERE attempt_id IN (SELECT attempt_id FROM latest) GROUP BY attempt_id
+        ) c ON a.attempt_id = c.attempt_id
+    `).all(...ids) as unknown as HistoryAttempt[];
+    return new Map(result.map(a => [a.lab_run_id, a]));
+  }
 
+  private buildHistoryItemFromRow(
+    row: Record<string, unknown>, attempts: ReadonlyMap<string, HistoryAttempt>,
+  ): ScenarioHistoryItem {
+    const labRunId = String(row.lab_run_id);
+    const attemptRow = attempts.get(labRunId);
     const attemptId = attemptRow?.attempt_id ?? null;
-    let assertionsTotal = 0;
-    let assertionsFailed = 0;
-    let casesTotal = 0;
-    let casesFailed = 0;
-    if (attemptId) {
-      const evCounts = this.db
-        .prepare(
-          `SELECT COUNT(*) AS total,
-                  SUM(CASE WHEN passed = 0 THEN 1 ELSE 0 END) AS failed
-             FROM attempt_evidence WHERE attempt_id = ?`,
-        )
-        .get(attemptId) as { total: number; failed: number | null };
-      assertionsTotal = Number(evCounts?.total ?? 0);
-      assertionsFailed = Number(evCounts?.failed ?? 0);
-
-      const tcCounts = this.db
-        .prepare(
-          `SELECT COUNT(*) AS total,
-                  SUM(CASE WHEN status IN ('failed', 'error') THEN 1 ELSE 0 END) AS failed
-             FROM attempt_test_cases WHERE attempt_id = ?`,
-        )
-        .get(attemptId) as { total: number; failed: number | null };
-      casesTotal = Number(tcCounts?.total ?? 0);
-      casesFailed = Number(tcCounts?.failed ?? 0);
-    }
-
+    const legacy = (attemptRow?.attempt_number ?? 0) <= 1 ? row : null;
+    const resolved = parseJsonObjectSafe<ResolvedSolverSpec>(
+      attemptRow?.resolved_solver_spec_json ?? legacy?.resolved_solver_spec_json,
+    );
+    const gpuUuid = attemptRow?.confirmed_gpu_uuid ?? legacy?.confirmed_gpu_uuid;
     let durationMs: number | null = attemptRow?.solver_duration_ms ?? null;
     if (durationMs === null && attemptRow?.started_at && attemptRow?.finished_at) {
       const start = Date.parse(attemptRow.started_at);
@@ -10297,21 +10378,21 @@ export class TestLabStore {
       requested_by: String(row.requested_by),
       machine_id:
         row.machine_id === null || row.machine_id === undefined ? null : String(row.machine_id),
-      host_node_id:
+      host_node_id: resolved?.host_node_id ?? (
         row.allocated_node_id !== null && row.allocated_node_id !== undefined
           ? String(row.allocated_node_id)
           : row.requested_node_id !== null && row.requested_node_id !== undefined
             ? String(row.requested_node_id)
             : row.machine_id !== null && row.machine_id !== undefined
               ? String(row.machine_id)
-              : null,
-      gpu_model: typeof row.confirmed_gpu_model === "string" ? row.confirmed_gpu_model : null,
-      gpu_uuid: typeof row.confirmed_gpu_uuid === "string" ? row.confirmed_gpu_uuid : null,
+              : null),
+      gpu_model: reportedGpuModel(resolved, attemptRow?.confirmed_gpu_model ?? legacy?.confirmed_gpu_model),
+      gpu_uuid: resolved?.device !== "cpu" && typeof gpuUuid === "string" ? gpuUuid : null,
       duration_ms: durationMs,
-      assertions_total: assertionsTotal,
-      assertions_failed: assertionsFailed,
-      cases_total: casesTotal,
-      cases_failed: casesFailed,
+      assertions_total: attemptRow?.assertions_total ?? 0,
+      assertions_failed: attemptRow?.assertions_failed ?? 0,
+      cases_total: attemptRow?.cases_total ?? 0,
+      cases_failed: attemptRow?.cases_failed ?? 0,
       created_at: String(row.created_at),
       finished_at: attemptRow?.finished_at ?? null,
     };
@@ -10320,6 +10401,8 @@ export class TestLabStore {
   listScenarioHistory(
     scenarioId: string,
     filter: {
+      readonly sort?: string | null;
+      readonly direction?: string | null;
       readonly branch?: string | null;
       readonly commit?: string | null;
       readonly verdict?: string | null;
@@ -10330,6 +10413,16 @@ export class TestLabStore {
       readonly offset?: number;
     } = {},
   ): ScenarioHistoryResponse {
+    const sort = historySortExpressions.get(filter.sort ?? "created_at");
+    const direction = filter.direction ?? "desc";
+    if (!sort || (direction !== "asc" && direction !== "desc")) {
+      throw new ValidationError("Nieprawidłowa kolumna lub kierunek sortowania historii.");
+    }
+    const limit = Math.min(200, filter.limit ?? 50);
+    const offset = filter.offset ?? 0;
+    if (!Number.isSafeInteger(filter.limit ?? 50) || limit < 1 || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new ValidationError("Nieprawidłowy rozmiar strony lub początek zakresu historii.");
+    }
     if (!this.getScenario(scenarioId)) {
       throw new NotFoundError(`Nie znaleziono scenariusza '${scenarioId}'.`);
     }
@@ -10367,19 +10460,20 @@ export class TestLabStore {
       .prepare(`SELECT COUNT(*) AS cnt FROM lab_runs ${where}`)
       .get(...params) as { cnt: number };
     const total = Number(countRow?.cnt ?? 0);
-    const limit = Math.max(1, Math.min(200, Math.floor(filter.limit ?? 50)));
-    const offset = Math.max(0, Math.floor(filter.offset ?? 0));
-
+    const order = direction === "asc" ? "ASC" : "DESC";
+    const secondary = sort === "created_at" ? "" : `, created_at ${order}`;
     const rows = this.db
-      .prepare(`SELECT * FROM lab_runs ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+      .prepare(`SELECT * FROM lab_runs ${where}
+        ORDER BY ${sort} ${order}${secondary}, rowid ${order} LIMIT ? OFFSET ?`)
       .all(...params, limit, offset) as Record<string, unknown>[];
+    const attempts = this.historyAttempts(rows);
 
     return {
       scenario_id: scenarioId,
       total,
       limit,
       offset,
-      items: rows.map((r) => this.buildHistoryItemFromRow(r)),
+      items: rows.map((r) => this.buildHistoryItemFromRow(r, attempts)),
     };
   }
 
@@ -10398,6 +10492,7 @@ export class TestLabStore {
       "scenario_id = ?",
       "status = 'completed'",
       "verdict IN ('passed', 'failed')",
+      "solver_engine IS NOT 'mumax3'",
       "target_dirty = 0",
       "commit_mismatch = 0",
     ];
@@ -10419,17 +10514,32 @@ export class TestLabStore {
       params.push(lane, lane);
     }
 
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM lab_runs
-          WHERE ${clauses.join(" AND ")}
-          ORDER BY created_at DESC
-          LIMIT 200`,
-      )
-      .all(...params) as Record<string, unknown>[];
-
-    const items = rows.map((r) => this.buildHistoryItemFromRow(r));
-    if (items.length === 0) {
+    // Read newest first, keeping the latest result per commit of one series.
+    // Other campaigns must not exhaust a fixed page before its last pass.
+    const rows = this.db.prepare(
+      `SELECT * FROM lab_runs WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC, rowid DESC`,
+    ).iterate(...params);
+    const seen = new Set<string>();
+    let seriesKey: string | null = null;
+    let newest: Record<string, unknown> | undefined;
+    let earliestFailure: Record<string, unknown> | undefined;
+    let previousPass: Record<string, unknown> | undefined;
+    for (const row of rows) {
+      const key = this.regressionSeriesKey(row);
+      if (!key || (seriesKey !== null && key !== seriesKey)) continue;
+      const commit = String(row.executed_commit_sha || row.target_commit || "").toLowerCase();
+      if (newest && (!COMMIT_SHA_RE.test(commit) || seen.has(commit))) continue;
+      seen.add(commit);
+      seriesKey = key;
+      newest ??= row;
+      if (row.verdict === "passed") {
+        previousPass = row;
+        break;
+      }
+      earliestFailure = row;
+      if (!COMMIT_SHA_RE.test(commit)) break;
+    }
+    if (!newest) {
       return {
         scenario_id: scenarioId,
         branch,
@@ -10445,7 +10555,8 @@ export class TestLabStore {
       };
     }
 
-    const latest = items[0]!;
+    const attempts = this.historyAttempts([newest, previousPass ?? newest, earliestFailure ?? newest]);
+    const latest = this.buildHistoryItemFromRow(newest, attempts);
     if (latest.verdict === "passed") {
       return {
         scenario_id: scenarioId,
@@ -10462,10 +10573,9 @@ export class TestLabStore {
       };
     }
 
-    const passIndex = items.findIndex((it) => it.verdict === "passed");
-    const lastPass = passIndex >= 0 ? items[passIndex]! : null;
-    // Earliest failing run after lastPass (items is newest-first)
-    const firstFailure = passIndex > 0 ? items[passIndex - 1]! : items[items.length - 1]!;
+    const lastPass = previousPass ? this.buildHistoryItemFromRow(previousPass, attempts) : null;
+    const firstFailure = earliestFailure && earliestFailure !== newest
+      ? this.buildHistoryItemFromRow(earliestFailure, attempts) : latest;
     const state = lastPass ? "regressed" : "initial_failure";
     const versionChanged = Boolean(lastPass && lastPass.version_id !== firstFailure.version_id);
 
@@ -10507,10 +10617,10 @@ export class TestLabStore {
       const passCaseMap = new Map<string, string>();
       if (lastPass?.attempt_id) {
         const passCaseRows = this.db
-          .prepare("SELECT name, status FROM attempt_test_cases WHERE attempt_id = ?")
-          .all(lastPass.attempt_id) as Array<{ name: string; status: string }>;
+          .prepare("SELECT suite_name, name, status FROM attempt_test_cases WHERE attempt_id = ?")
+          .all(lastPass.attempt_id) as Array<{ suite_name: string | null; name: string; status: string }>;
         for (const pc of passCaseRows) {
-          passCaseMap.set(pc.name, pc.status);
+          passCaseMap.set(JSON.stringify([pc.suite_name, pc.name]), pc.status);
         }
       }
       for (const fc of failCaseRows) {
@@ -10518,7 +10628,7 @@ export class TestLabStore {
         changedCases.push({
           name,
           suite_name: fc.suite_name === null || fc.suite_name === undefined ? null : String(fc.suite_name),
-          pass_status: passCaseMap.get(name) ?? null,
+          pass_status: passCaseMap.get(JSON.stringify([fc.suite_name, name])) ?? null,
           fail_status: String(fc.status),
           message: fc.message === null || fc.message === undefined ? null : String(fc.message),
         });
@@ -12164,6 +12274,7 @@ export class TestLabStore {
         return node;
       }
       const latestAttempt = run.attempts[run.attempts.length - 1] ?? null;
+      const execution = this.resultExecution(run);
       const runStatus: CampaignDagNodeRecord["status"] =
         run.status === "completed"
           ? run.verdict === "passed"
@@ -12239,7 +12350,7 @@ export class TestLabStore {
       return {
         ...node,
         attempt_id: latestAttempt?.attempt_id ?? node.attempt_id,
-        resolved_spec: run.resolved_solver_spec ?? node.resolved_spec,
+        resolved_spec: execution.resolved,
         status: runStatus,
         execution_status: execStatus,
         fidelity_status: fidStatus,
@@ -12247,16 +12358,9 @@ export class TestLabStore {
         verdict: run.verdict,
         progress_pct: progressPct,
         worker_id: latestAttempt?.claimed_by_worker_id ?? node.worker_id,
-        host_node_id:
-          latestAttempt?.allocated_node_id ??
-          run.allocated_node_id ??
-          run.resolved_solver_spec?.host_node_id ??
-          run.machine_id ??
-          run.requested_node_id ??
-          node.host_node_id ??
-          null,
-        gpu_model: latestAttempt?.confirmed_gpu_model ?? run.confirmed_gpu_model ?? null,
-        gpu_uuid: latestAttempt?.confirmed_gpu_uuid ?? run.confirmed_gpu_uuid ?? null,
+        host_node_id: execution.host_node_id,
+        gpu_model: execution.gpu_model,
+        gpu_uuid: execution.gpu_uuid,
         commit_sha:
           run.executed_commit_sha ??
           run.target_commit ??
@@ -12872,6 +12976,27 @@ export class TestLabStore {
     return null;
   }
 
+  private resultExecution(run: LabRunRecord) {
+    const attempt = run.attempts.at(-1);
+    // Older workers only populated the run. Never carry that execution proof
+    // forward to a different attempt after a retry.
+    const legacy = run.attempts.length <= 1 ? run : null;
+    const resolved = attempt?.resolved_solver_spec ?? legacy?.resolved_solver_spec ?? null;
+    const request = attempt?.requested_solver_spec ?? run.requested_solver_spec;
+    const gpuUuid = attempt?.confirmed_gpu_uuid ?? legacy?.confirmed_gpu_uuid ?? null;
+    const gpuModel = reportedGpuModel(resolved, attempt?.confirmed_gpu_model ?? legacy?.confirmed_gpu_model);
+    const device = resolved?.device ?? (isRealGpuUuid(gpuUuid) ? "gpu" : null);
+    return {
+      request, resolved, device,
+      precision: resolved?.precision ?? null,
+      requested_device: request?.device ?? attempt?.device ?? run.device ?? null,
+      requested_precision: request?.precision ?? attempt?.precision ?? run.precision ?? null,
+      host_node_id: resolved?.host_node_id ?? attempt?.allocated_node_id ?? legacy?.allocated_node_id ?? run.machine_id ?? null,
+      gpu_model: gpuModel,
+      gpu_uuid: device === "cpu" ? null : gpuUuid,
+    };
+  }
+
   compareStudyResults(params: {
     scenarioId: string;
     campaignId?: string | null;
@@ -12995,7 +13120,10 @@ export class TestLabStore {
       ? runs.find((r) => r.lab_run_id === preferredId)
       : runs.find((r) => r.solver_engine === "mumax3" && !unqualifiedRuns.has(r.lab_run_id) && hasMetric(r)) ??
         runs.find((r) => r.solver_engine === "mumax3") ??
-        runs.find((r) => r.discretization === "fdm" && r.device === "cpu" && hasMetric(r)) ??
+        runs.find((r) => {
+          const { resolved, device } = this.resultExecution(r);
+          return resolved?.discretization === "fdm" && device === "cpu" && hasMetric(r);
+        }) ??
         runs.find(hasMetric);
     const baselineRun = selectedBaseline && hasMetric(selectedBaseline) && !unqualifiedRuns.has(selectedBaseline.lab_run_id)
       && (selectedBaseline.solver_engine === "mumax3" || selectedBaseline.verdict === "passed")
@@ -13024,30 +13152,20 @@ export class TestLabStore {
       const attempt = run.attempts[run.attempts.length - 1] ?? null;
       const runSeries = parsedByRunId.get(run.lab_run_id);
       const runChan = runSeries?.columns[selectedMetric];
-      const engine: SolverEngineKind = run.solver_engine ?? "fullmag";
-      const disc: SolverDiscretization | null = run.discretization ?? null;
-      const dev: SolverDevice = run.device ?? "cpu";
-      const prec: SolverPrecision = run.precision ?? "double";
-      const label =
-        run.requested_solver_spec?.label ??
-        (engine === "mumax3"
-          ? "MuMax3 Oracle (CUDA FP32)"
-          : `${(disc ?? "fdm").toUpperCase()} ${dev.toUpperCase()} ${prec === "single" ? "FP32" : "FP64"}`);
+      const execution = this.resultExecution(run);
+      const { request, resolved, device, precision } = execution;
+      const engine = resolved?.engine ?? run.solver_engine ?? request?.engine ?? "fullmag";
+      const disc = resolved?.discretization ?? null;
+      const label = request?.label?.trim() || request?.variant_id?.trim() || [
+        engine === "mumax3" ? "MuMax3" : "Fullmag", disc?.toUpperCase(), device?.toUpperCase(),
+        precision === "single" ? "FP32" : precision === "double" ? "FP64" : null,
+      ].filter(Boolean).join(" ");
       const durationMs = attempt?.solver_duration_ms ?? null;
       const canCompare = baselineRun !== null && !unqualifiedRuns.has(run.lab_run_id);
       const runDisqualified =
         unqualifiedRuns.has(run.lab_run_id) || run.fidelity_status === "diverged" || run.verdict !== "passed";
       const channelCommitSha =
         run.executed_commit_sha ?? run.target_commit ?? run.requested_commit_sha ?? null;
-      const channelHostNodeId =
-        attempt?.allocated_node_id ??
-        run.allocated_node_id ??
-        run.resolved_solver_spec?.host_node_id ??
-        run.machine_id ??
-        run.requested_node_id ??
-        null;
-      const channelGpuModel = attempt?.confirmed_gpu_model ?? run.confirmed_gpu_model ?? null;
-      const channelGpuUuid = attempt?.confirmed_gpu_uuid ?? run.confirmed_gpu_uuid ?? null;
 
       const curve = axisSeries && runSeries && baselineChannel && runChan &&
         axisSeries.xKey === runSeries.xKey && axisSeries.xLabel === runSeries.xLabel &&
@@ -13075,14 +13193,16 @@ export class TestLabStore {
         label,
         solver_engine: engine,
         discretization: disc,
-        device: dev,
-        precision: prec,
+        device,
+        precision,
+        requested_device: execution.requested_device,
+        requested_precision: execution.requested_precision,
         is_baseline: run.lab_run_id === baselineRun?.lab_run_id,
         x_values: xs,
         commit_sha: channelCommitSha,
-        host_node_id: channelHostNodeId,
-        gpu_model: channelGpuModel,
-        gpu_uuid: channelGpuUuid,
+        host_node_id: execution.host_node_id,
+        gpu_model: execution.gpu_model,
+        gpu_uuid: execution.gpu_uuid,
         y_values: rawSeries?.y ?? comparison?.candidateY ?? (scalar ? [scalar.actual] : []),
         delta_values: comparison?.deltaValues ?? [],
         max_abs_error: comparison?.maxAbsError ?? null,
@@ -13261,7 +13381,9 @@ export class TestLabStore {
     ).all(params.scenarioId, selectedMetric) as unknown as StudyMetricRow[];
 
     const resolveRowGpuUuid = (r: StudyMetricRow) => r.gpu_uuid?.trim() || r.confirmed_gpu_uuid?.trim() || null;
-    const resolveRowGpuModel = (r: StudyMetricRow) => r.gpu_model?.trim() || r.confirmed_gpu_model?.trim() || null;
+    const resolveRowGpuModel = (r: StudyMetricRow) => reportedGpuModel(
+      parseJsonObjectSafe<ResolvedSolverSpec>(r.resolved_solver_spec_json), r.gpu_model?.trim() || r.confirmed_gpu_model,
+    );
     const resolveRowHostNode = (r: StudyMetricRow) => r.node_id?.trim() || r.allocated_node_id?.trim() || null;
 
     const availableGpuMap = new Map<

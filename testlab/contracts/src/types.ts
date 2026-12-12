@@ -2016,8 +2016,11 @@ export interface AlignedSeriesChannel {
   readonly label: string;
   readonly solver_engine: SolverEngineKind;
   readonly discretization: SolverDiscretization | null;
-  readonly device: SolverDevice;
-  readonly precision: SolverPrecision;
+  /** Execution reported by the worker. An unconfirmed request is not a measurement. */
+  readonly device: SolverDevice | null;
+  readonly precision: SolverPrecision | null;
+  readonly requested_device?: SolverDevice | null;
+  readonly requested_precision?: SolverPrecision | null;
   readonly is_baseline: boolean;
   /** Times for these trajectory and residual samples. Omitted by legacy responses. */
   readonly x_values?: readonly number[];

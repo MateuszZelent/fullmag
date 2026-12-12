@@ -62,6 +62,7 @@ import type {
   WorkerRegistrationRecord,
   WorkerType,
 } from "@testlab/contracts";
+import type { HistorySortKey, SortDirection } from "../model/v2Helpers";
 
 export interface RemoteSyncSummaryDto {
   readonly synced_at: string;
@@ -343,6 +344,8 @@ export const testlabApi = {
   getScenarioHistory(
     scenarioId: string,
     params?: {
+      sort?: HistorySortKey;
+      direction?: SortDirection;
       branch?: string;
       commit?: string;
       verdict?: string;
@@ -354,6 +357,8 @@ export const testlabApi = {
     },
   ): Promise<ScenarioHistoryResponse> {
     const search = new URLSearchParams();
+    if (params?.sort) search.set("sort", params.sort);
+    if (params?.direction) search.set("direction", params.direction);
     if (params?.branch) search.set("branch", params.branch);
     if (params?.commit) search.set("commit", params.commit);
     if (params?.verdict) search.set("verdict", params.verdict);
@@ -517,10 +522,11 @@ export const testlabApi = {
 
   async listAttemptLogs(
     attemptId: string,
-    options: { stage?: string; afterId?: number; limit?: number } = {},
+    options: { stage?: string; afterId?: number; limit?: number; tailStderr?: boolean } = {},
   ): Promise<AttemptLogEntry[]> {
     const search = new URLSearchParams();
     if (options.stage) search.set("stage", options.stage);
+    if (options.tailStderr) search.set("tail_stderr", "1");
     if (options.afterId) search.set("after_id", String(options.afterId));
     if (options.limit) search.set("limit", String(options.limit));
     const qs = search.toString();

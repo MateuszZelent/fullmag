@@ -1383,6 +1383,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const offsetParam = Number(url.searchParams.get("offset") ?? "0");
             const includeDirtyParam = url.searchParams.get("include_dirty");
             const history = store.listScenarioHistory(scenarioHistoryMatch[1]!, {
+              sort: url.searchParams.get("sort"),
+              direction: url.searchParams.get("direction"),
               branch: url.searchParams.get("branch"),
               commit: url.searchParams.get("commit"),
               verdict: url.searchParams.get("verdict"),
@@ -1390,8 +1392,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               environment_id: url.searchParams.get("environment_id"),
               include_dirty:
                 includeDirtyParam === "0" || includeDirtyParam === "false" ? false : true,
-              limit: Number.isFinite(limitParam) ? limitParam : 50,
-              offset: Number.isFinite(offsetParam) ? offsetParam : 0,
+              limit: limitParam,
+              offset: offsetParam,
             });
             sendJson(res, 200, history);
             return;
@@ -2072,6 +2074,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             sendJson(res, 200, {
               logs: store.listAttemptLogs(attemptLogsMatch[1]!, {
                 stageKey,
+                tailStderr: url.searchParams.get("tail_stderr") === "1",
                 afterLogId: Number.isFinite(afterRaw) ? afterRaw : 0,
                 limit: Number.isFinite(limitRaw) ? limitRaw : 1000,
               }),
