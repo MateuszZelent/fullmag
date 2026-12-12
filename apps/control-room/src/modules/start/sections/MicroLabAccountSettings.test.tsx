@@ -107,6 +107,19 @@ describe("MicroLab account in Home settings", () => {
     expect(input().value).toBe("");
   });
 
+  it("allows retry when Fullmag rejects its own bearer before reaching MicroLab", async () => {
+    await submit(token);
+    api.check.mockRejectedValueOnce(new ControlRoomApiError("denied", 401, null, "unauthorized"));
+    await click("Check access");
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Fullmag API");
+    expect(host.textContent).toContain("Access unconfirmed");
+    await click("Check access");
+    expect(api.check).toHaveBeenLastCalledWith(handle);
+    expect(api.signIn).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain("Signed in");
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+  });
+
   it("does not restore access after logout when a late check resolves", async () => {
     await submit(token);
     const pending = Promise.withResolvers<ReturnType<typeof identity>>();

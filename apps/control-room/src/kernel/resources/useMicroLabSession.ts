@@ -8,18 +8,18 @@ import type { MicroLabIdentityResource } from "../api/apiTypes";
 export type MicroLabClient = ControlRoomApi["microLab"];
 
 interface AccountState {
-  readonly account: MicroLabIdentityResource | null;
+  readonly account: (MicroLabIdentityResource & { readonly expiryLabel: string }) | null;
   readonly pending: "login" | "check" | "logout" | null;
   readonly error: string | null;
 }
 
 const signedOut: AccountState = { account: null, pending: null, error: null };
 const expired = "Your MicroLab session expired. Sign in again.";
-const invalidToken = "Enter the CLI token from MicroLab settings.";
+const formatHint = "Enter the CLI token from MicroLab settings.";
 
 function failureMessage(error: unknown, checking = false): string {
   if (error instanceof ControlRoomApiError) {
-    if (error.code === "unauthorized") return "Check your connection to the Fullmag API before signing in.";
+    if (error.code === "unauthorized") return "Check your connection to the Fullmag API and try again.";
     if (error.code === "API_INSTANCE_MISMATCH") return "The Fullmag API restarted. Reopen Fullmag to sign in.";
     if (error.code === "microlab_two_fa_setup_required") {
       return "Complete two-factor setup in MicroLab, then sign in again.";
@@ -27,7 +27,7 @@ function failureMessage(error: unknown, checking = false): string {
     if (error.code === "microlab_user_inactive") return "This MicroLab account is inactive.";
     if (error.status === 401) return checking ? expired : "Sign-in was rejected. Check your MicroLab CLI token.";
     if (error.status === 403) return "Access denied. Check your account in MicroLab.";
-    if (error.status === 400 && !checking) return invalidToken;
+    if (error.status === 400 && !checking) return formatHint;
     if (error.status === 429) return "Too many requests. Wait a moment and try again.";
     if (error.status === 404) return "This Fullmag API does not support MicroLab sign-in.";
   }
@@ -83,7 +83,11 @@ class AccountSession {
       return;
     }
     this.#handle = handle;
-    this.#publish({ account: { user_id, username, expires_at_ms }, pending: null, error: null });
+    const expiryLabel = new Date(expires_at_ms).toLocaleString(undefined, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    });
+    this.#publish({ account: { user_id, username, expires_at_ms, expiryLabel }, pending: null, error: null });
     this.#scheduleExpiry();
   }
 
@@ -91,7 +95,7 @@ class AccountSession {
     if (this.#state.pending || this.#handle) return;
     const token = value.trim();
     if (!/^[A-Za-z0-9_-]{16,512}$/.test(token)) {
-      this.#clear(invalidToken);
+      this.#clear(formatHint);
       return;
     }
     this.#publish({ ...signedOut, pending: "login" });
@@ -123,7 +127,9 @@ class AccountSession {
     } catch (error) {
       if (this.#handle !== handle) return;
       const message = failureMessage(error, true);
-      if (error instanceof ControlRoomApiError && [401, 403, 409].includes(error.status)) {
+      // A Fullmag bearer rejection happens before the MicroLab route runs.
+      if (error instanceof ControlRoomApiError && error.code !== "unauthorized" &&
+          [401, 403, 409].includes(error.status)) {
         this.#clear(message);
       } else {
         this.#publish({ account, pending: null, error: message });

@@ -44,30 +44,13 @@ function AccountPanel({ client }: { readonly client: MicroLabClient }) {
   return (
     <div className="fm-start-account__panel">
       {account ? (
-        <div className="fm-start-account__row">
-          <div className="fm-start-account__identity" role="status">
-            <div className="fm-start-account__label">
-              {!error && <CircleCheck aria-hidden="true" />}
-              <strong>{account.username}</strong>
-            </div>
-            <p className="fm-start-account__note">
-              {error ? "Access unconfirmed" : "Signed in"} · Expires{" "}
-              <time dateTime={new Date(account.expires_at_ms).toISOString()}>
-                {new Date(account.expires_at_ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
-              </time>
-            </p>
-          </div>
-          <div className="fm-start-account__actions">
-            <Button disabled={pending === "check"} onClick={() => void check()} size="sm" type="button">
-              <RefreshCw aria-hidden="true" data-icon="inline-start" />
-              {pending === "check" ? "Checking…" : "Check access"}
-            </Button>
-            <Button onClick={() => void signOut()} size="sm" type="button" variant="ghost">
-              <LogOut aria-hidden="true" data-icon="inline-start" />
-              Sign out
-            </Button>
-          </div>
-        </div>
+        <ConnectedAccount
+          account={account}
+          checking={pending === "check"}
+          error={error}
+          check={check}
+          signOut={signOut}
+        />
       ) : (
         <form autoComplete="off" className="fm-start-account__form" onSubmit={submit}>
           <div className="fm-start-account__row">
@@ -102,6 +85,43 @@ function AccountPanel({ client }: { readonly client: MicroLabClient }) {
         </form>
       )}
       {error && <p id="fm-microlab-error" role="alert">{error}</p>}
+    </div>
+  );
+}
+
+type Session = ReturnType<typeof useMicroLabSession>;
+
+function ConnectedAccount({ account, checking, error, check, signOut }: {
+  readonly account: NonNullable<Session["account"]>;
+  readonly checking: boolean;
+  readonly error: string | null;
+  readonly check: Session["check"];
+  readonly signOut: Session["signOut"];
+}) {
+  return (
+    <div className="fm-start-account__row">
+      <div className="fm-start-account__identity" role="status">
+        <div className="fm-start-account__label">
+          {!error && !checking && <CircleCheck aria-hidden="true" />}
+          <strong>{account.username}</strong>
+        </div>
+        <p className="fm-start-account__note">
+          {checking ? "Checking access…" : error ? "Access unconfirmed" : "Signed in"} · Expires{" "}
+          <time dateTime={new Date(account.expires_at_ms).toISOString()}>
+            {account.expiryLabel}
+          </time>
+        </p>
+      </div>
+      <div className="fm-start-account__actions">
+        <Button disabled={checking} onClick={() => void check()} size="sm" type="button">
+          <RefreshCw aria-hidden="true" data-icon="inline-start" />
+          {checking ? "Checking…" : "Check access"}
+        </Button>
+        <Button onClick={() => void signOut()} size="sm" type="button" variant="ghost">
+          <LogOut aria-hidden="true" data-icon="inline-start" />
+          Sign out
+        </Button>
+      </div>
     </div>
   );
 }
