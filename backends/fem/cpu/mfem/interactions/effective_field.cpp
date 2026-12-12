@@ -96,14 +96,18 @@ bool compute_effective_fields_for_magnetization(
     PhaseTimings *timings,
     std::string &error,
     uint64_t stage_identity,
-    DemagFieldEvaluation demag_evaluation)
+    DemagFieldEvaluation demag_evaluation,
+    EffectiveFieldScope field_scope)
 {
-    if (ctx.exchange.enabled) {
+    const bool include_nonlocal = field_scope == EffectiveFieldScope::All;
+    const bool compute_exchange = include_nonlocal && ctx.exchange.enabled;
+    const bool compute_demagnetization = include_nonlocal && ctx.demag.enabled;
+    if (compute_exchange) {
         h_ex_xyz.resize(m_xyz.size());
     } else {
         h_ex_xyz.assign(m_xyz.size(), 0.0);
     }
-    if (ctx.demag.enabled) {
+    if (compute_demagnetization) {
         h_demag_xyz.resize(m_xyz.size());
     } else {
         h_demag_xyz.assign(m_xyz.size(), 0.0);
@@ -111,7 +115,7 @@ bool compute_effective_fields_for_magnetization(
     h_eff_xyz.resize(m_xyz.size());
 
     double exchange = 0.0;
-    if (ctx.exchange.enabled) {
+    if (compute_exchange) {
         ScopedPhaseTimer timer(timings != nullptr ? &timings->exchange_wall_time_ns : nullptr);
         if (!compute_exchange_for_magnetization(
                 ctx,
@@ -130,7 +134,7 @@ bool compute_effective_fields_for_magnetization(
     }
 
     double demag = 0.0;
-    if (ctx.demag.enabled) {
+    if (compute_demagnetization) {
         ScopedPhaseTimer timer(timings != nullptr ? &timings->demag.wall_time_ns : nullptr);
         const auto compute_demag = demag_evaluation == DemagFieldEvaluation::Fresh
             ? compute_fresh_demag_field_for_magnetization
@@ -298,7 +302,9 @@ bool compute_effective_fields_for_magnetization(
         ctx.dmi.energy_joules = dmi + bulk_dmi;
     }
 
-    update_demag_poisson_visual_effective_field(ctx, h_eff_xyz, h_demag_xyz);
+    if (include_nonlocal) {
+        update_demag_poisson_visual_effective_field(ctx, h_eff_xyz, h_demag_xyz);
+    }
 
     if (exchange_energy != nullptr) {
         *exchange_energy = exchange;

@@ -84,9 +84,46 @@ C(\mathbf Q)_{i,r(i)}=e^{-\mathrm i\mathbf Q\cdot(\mathbf r_i-\mathbf r_{r(i)})}
 
 Wektor $\mathbf Q$ jest signed i należy do przestrzeni rozpiętej przez translacje rzeczywistych par period-pair. Dyskretny operator P1 wymiany jest składany jako $K_{\mathbf Q}=C(\mathbf Q)^\mathsf H K C(\mathbf Q)$; dla masy używanej przez projekcję pola analogicznie $M_{\mathbf Q}=C(\mathbf Q)^\mathsf H M C(\mathbf Q)$. Zapis przez kowariantną pochodną obwiedni $D_{\mathbf Q}=\nabla-\mathrm i\mathbf Q$ jest równoważny w ciągłej przestrzeni, lecz na skończonej siatce P1 może dać inną przestrzeń aproksymacji niż jawne dyskretne $C(\mathbf Q)^\mathsf H K C(\mathbf Q)$; oracle dla tej implementacji musi używać tego samego dyskretnego $C(\mathbf Q)$.
 
-Dla komórki wymuszonej każda harmoniczna czasowa $h$ używa tego samego $\mathbf Q$; nie występuje przesunięcie $\mathbf Q+h\mathbf k_0$. Wykładniki porównuje się w głównym pasie Floqueta, a repliki czasowe dopasowuje po przesunięciu indeksu harmonicznej przy niezmienionym $\mathbf Q$. Faza RF pozostaje ustalona, więc analiza wymuszonej 2B nie wymaga ani nie dopasowuje mnożnika Goldstone'a, także w sektorze $\mathbf Q=0$. Dla wymuszonego toru obsługiwane są tylko jawnie zaimplementowane operatory pola; skończone-$Q$ demagnetyzacja i okresowe DMI pozostają niedopuszczone do czasu niezależnego operatora P1 i walidacji. Te zasady różnią się od poprzedzającego toru TW-Bloch-S2 2A, gdzie $\kappa_h=Q+h k_0$ i surowy wykładnik jest zachowywany.
+Dla komórki wymuszonej każda harmoniczna czasowa $h$ używa tego samego $\mathbf Q$; nie występuje przesunięcie $\mathbf Q+h\mathbf k_0$. Wykładniki porównuje się w głównym pasie Floqueta, a repliki czasowe dopasowuje po przesunięciu indeksu harmonicznej przy niezmienionym $\mathbf Q$. Faza RF pozostaje ustalona, więc analiza wymuszonej 2B nie wymaga ani nie dopasowuje mnożnika Goldstone'a, także w sektorze $\mathbf Q=0$. Dla wymuszonego toru obsługiwane są tylko jawnie zaimplementowane operatory pola; Dla otwartego airboxu Dirichleta z jednolitym Ms ta gałąź dołącza przestrzenny przyrost demagnetyzacji. Okresowe DMI pozostaje niedopuszczone. Te zasady różnią się od poprzedzającego toru TW-Bloch-S2 2A, gdzie $\kappa_h=Q+h k_0$ i surowy wykładnik jest zachowywany.
 
 Przemnożenie amplitudy przez $\exp(\mathrm i\ell\theta)$ zachowuje pole fizyczne wraz z przekształceniem $(Q,\mu)\mapsto(Q-\ell k_0,\mu-\mathrm i\ell\omega_p)$ dla całkowitego $\ell$. Przy ustalonym $Q$ i $k_0\ne0$ przesunięcie harmonicznej oznacza inną przestrzenną wstęgę boczną. Certyfikacja porównuje widma przy tym samym $Q$ i dwóch obcięciach, zachowując położenie wstęgi w surowym wykładniku. Warunek Goldstone'a dotyczy autonomicznej orbity przy $Q=0$.
+
+
+### Dynamiczna demagnetyzacja okresowej orbity 2B
+
+Potencjał Poissona zachowuje rząd P1 lub P2 z orbity źródłowej,
+a magnetyzacja używa węzłów P1. $C_\phi(\mathbf Q)$ rozwija potencjał
+z pominięciem całych klas Dirichleta. $C_m(\mathbf Q)$ rozwija trzy
+składowe magnetyczne na węzłach magnetycznych. Oba używają fazy
+$e^{-\mathrm i\mathbf Q\cdot(\mathbf r-\mathbf r_{\mathrm{rep}})}$.
+Pełna sztywność potencjału $P$ i źródło ładunku $B$ pochodzą
+z operatora Poissona orbity. Dla każdej fazy stosujemy
+
+```{math}
+:label: floquet-periodic-cell-demag
+P_{\mathbf Q}=C_\phi^\dagger P C_\phi,\qquad
+B_{\mathbf Q}=C_\phi^\dagger B C_m,\qquad
+\delta\mathbf H_{\mathrm d,\mathbf Q}
+=-W_m^{-1}B_{\mathbf Q}^\dagger P_{\mathbf Q}^{-1}
+ B_{\mathbf Q}\widehat{\boldsymbol\xi}.
+```
+
+Macierz $W_m$ zawiera sumy mas skupionych ważonych $M_s$ na
+magnetycznych klasach periodycznych. Znak wynika z
+$\mathbf H_{\mathrm d}=-\nabla\phi$. Macierz $P_{\mathbf Q}$ jest
+dodatnio określona dla otwartego airboxu z jednorodnym warunkiem
+Dirichleta. Gałąź pola podstawowego i kontrola residuum orbity
+używają jej pierwotnego operatora przy $\Gamma$. W sektorze
+zaburzenia $\mathbf Q\ne0$ zastępujemy przyrost demagnetyzacji
+wyrażeniem {eq}`floquet-periodic-cell-demag`. Sztywność używa zwykłych
+gradientów funkcji bazowych potencjału, a faza pojawia się w macierzach rozszerzenia.
+
+Realizacja składa gęsty dopełniacz Schura dla najwyżej 1024 wolnych
+klas potencjału i sprawdza residuum Poissona dla każdej kolumny
+źródła. Stosuje się ten sam dopełniacz we wszystkich fazach danego
+wywołania. Zakres wymaga magnetyzacji P1, potencjału z klasami periodycznymi
+źródła, stałego $M_s$, jawnego airboxu Dirichleta i otwartej granicy.
+Klasy krawędzi P2 przejmują translacje z redukcji statycznej.
 
 ### Progi Suhla i przedziały utraty stabilności
 
@@ -188,6 +225,17 @@ implementacja przyjmuje stałe odstrojenie.
 | $V_3$ | Wierzchołek trójmagnonowy w normalizacji amplitudy. | $\mathrm{s^{-1}}$ |
 | $W_4$ | Wierzchołek czteromagnonowy w normalizacji amplitudy. | $\mathrm{s^{-1}}$ |
 | $d$ | Pochodna odstrojenia względem działania. | $\mathrm{rad\,s^{-1}}$ |
+| $P$ | Pełna sztywność Poissona. | $\mathrm{m}$ |
+| $B$ | Pełny operator źródła magnetycznego. | $\mathrm{A\,m}$ |
+| $P_{\mathbf Q}$ | Sztywność Poissona w sektorze Blocha. | $\mathrm{m}$ |
+| $B_{\mathbf Q}$ | Źródło magnetyczne w sektorze Blocha. | $\mathrm{A\,m}$ |
+| $C_\phi(\mathbf Q)$ | Rozwinięcie wolnego potencjału skalarnego. | $1$ |
+| $C_m(\mathbf Q)$ | Rozwinięcie magnetyzacji wektorowej. | $1$ |
+| $W_m$ | Skupiona masa magnetyczna klas periodycznych. | $\mathrm{A\,m^2}$ |
+| $\delta\mathbf H_{\mathrm d,\mathbf Q}$ | Przyrost pola demagnetyzacji. | $\mathrm{A\,m^{-1}}$ |
+| $\widehat{\boldsymbol\xi}$ | Kartezjańska amplituda zaburzenia w danej fazie. | $1$ |
+| $\phi$ | Potencjał magnetostatyczny. | $\mathrm{A}$ |
+| $M_s$ | Jednorodna magnetyzacja nasycenia. | $\mathrm{A\,m^{-1}}$ |
 
 (assumptions-and-validity)=
 
@@ -291,7 +339,7 @@ Operator wariacyjny korzysta z tych samych aktywnych węzłów i jednostek co so
 
 (implementation-mapping)=
 
-Natywny wariant `fullmag_fem_backend_solve_periodic_floquet_hill_v1` przyjmuje istniejący `fullmag_fem_floquet_hill_request_v1` oraz signed `q_xyz_rad_per_m[3]`; layout request/certificate v1 pozostaje niezmieniony. Bit certyfikatu `PERIODIC_CELL_BLOCH` (bit 7) potwierdza tor. Certificate `active_node_count` zachowuje liczbę pełnych aktywnych węzłów maski, a `goldstone_multiplier_distance=-1` sygnalizuje brak kontroli Goldstone'a. Natywny wariant w `backends/fem/cpu/frequency_domain/nonlinear` wykorzystuje operator pola i maskę magnetyczną źródłowej orbity. Runner wiąże go z certyfikatem orbity i zgłasza przerwanie przez ten sam sygnał co pozostałe etapy FEM. Artefakt Floqueta publikuje `output_dir/floquet_stability/manifest.json` i `spectra.jsonl` ze źródłem `nonlinear_frc.zarr`.
+Natywny wariant `fullmag_fem_backend_solve_periodic_floquet_hill_v1` przyjmuje istniejący `fullmag_fem_floquet_hill_request_v1` oraz signed `q_xyz_rad_per_m[3]`; layout request/certificate v1 pozostaje niezmieniony. Bit `PERIODIC_CELL_BLOCH` (bit 7) potwierdza tor. Bit `PERIODIC_BLOCH_DEMAG` (bit 8) potwierdza sprawdzony operator demagnetyzacji dla signed niezerowego Q. Certificate `active_node_count` zachowuje liczbę pełnych aktywnych węzłów maski, a `goldstone_multiplier_distance=-1` sygnalizuje brak kontroli Goldstone'a. Natywny wariant w `backends/fem/cpu/frequency_domain/nonlinear` wykorzystuje operator pola i maskę magnetyczną źródłowej orbity. Runner wiąże go z certyfikatem orbity i zgłasza przerwanie przez ten sam sygnał co pozostałe etapy FEM. Artefakt Floqueta publikuje `output_dir/floquet_stability/manifest.json` i `spectra.jsonl` ze źródłem `nonlinear_frc.zarr`.
 
 (validation)=
 
@@ -310,9 +358,17 @@ Porównanie z analitycznym widmem skończonego stożka wymiany w falowodzie obej
 
 Próg pary porównano z niezależnymi wartościami własnymi macierzy $2\times2$ dla obu rzędów, nierównych tłumień i różnych odstrojeń. Weryfikacja obejmuje okno wzrostu przy zmiennym odstrojeniu oraz styczność jego granicy. Na zapisanym wyniku okresowej 2B analiza przedziałów wskazała w sektorze Γ przejścia między punktami 32–320 i 320–460. W sektorach $Q=\pm\pi/(2L)$ wszystkie trzy próbki pozostały po tej samej stronie granicy.
 
+Scenariusz [fem_forced_2b_bloch_demag.py](../../examples/validation/fem_forced_2b_bloch_demag.py)
+buduje okresową siatkę z otwartym airboxem Dirichleta. Sprawdzenie
+[check_fem_forced_2b_bloch_demag.py](../../examples/validation/check_fem_forced_2b_bloch_demag.py)
+porównuje zbiory mnożników dla przeciwnych $Q$ oraz dla małego $Q$
+i $\Gamma$. Potwierdzono przygotowanie siatki. Uruchomienie sprzężonej
+orbity, porównanie czterech natywnych widm i kwalifikacja przestrzenna
+oczekują potwierdzenia w zarządzanym runtime.
+
 (limitations)=
 
-FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A i 2B oraz wymuszoną periodyczną orbitę 2B na tej samej P1-komórce źródła przy signed kartezjańskim Q w rozpiętości period-pair. Tor 2B dopuszcza przy $Q\ne0$ wymianę P1 i lokalne pola. Demagnetyzacja, DMI, wymiana międzywarstwowa i exchange bias przy $Q\ne0$ są jawnie odrzucane, dopóki nie powstanie bezpośrednio zweryfikowany operator Blocha. Wymuszona 2B nie wymaga Goldstone'a dla żadnego Q. Osiowe sektory Blocha należą też do konserwatywnego falowodu TW-Bloch-S2 2A z niezerową liczbą falową nośnej. Przestrzeń modulacji falowodu jest jednowymiarowa. Przy zerowej liczbie falowej nośnej przesunięcie harmonicznej dawałoby replikę czasową w tym samym sektorze. Dla wymuszonej 2B indeks harmonicznej czasowej nie przesuwa przestrzennego Q. Baza materiałowa i magnetostatyka dziedziczą ograniczenia właściwego operatora pola. Skończone obcięcie widma ogranicza wnioski do certyfikowanych wykładników. Gęsty solver dopuszcza do 512 zespolonych stopni swobody w obcięciu kontrolnym, do 128 próbek fazowych operatora i do 4096 próbek pola. FEM GPU, FDM CPU i FDM GPU wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
+FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A i 2B oraz wymuszoną periodyczną orbitę 2B na tej samej P1-komórce źródła przy signed kartezjańskim Q w rozpiętości period-pair. Tor 2B dopuszcza przy $Q\ne0$ wymianę P1, lokalne pola oraz ograniczony do airboxu Dirichleta operator demagnetyzacji. DMI, wymiana międzywarstwowa i exchange bias przy $Q\ne0$ są jawnie odrzucane. Wymuszona 2B nie wymaga Goldstone'a dla żadnego Q. Osiowe sektory Blocha należą też do konserwatywnego falowodu TW-Bloch-S2 2A z niezerową liczbą falową nośnej. Przestrzeń modulacji falowodu jest jednowymiarowa. Przy zerowej liczbie falowej nośnej przesunięcie harmonicznej dawałoby replikę czasową w tym samym sektorze. Dla wymuszonej 2B indeks harmonicznej czasowej nie przesuwa przestrzennego Q. Baza materiałowa i magnetostatyka dziedziczą ograniczenia właściwego operatora pola. Skończone obcięcie widma ogranicza wnioski do certyfikowanych wykładników. Gęsty solver dopuszcza do 512 zespolonych stopni swobody w obcięciu kontrolnym, do 128 próbek fazowych operatora i do 4096 próbek pola. FEM GPU, FDM CPU i FDM GPU wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 
 (scientific-bibliography)=
 
@@ -338,3 +394,5 @@ FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A i 2B oraz wym
 | `examples/validation/fem_floquet_waveguide_bloch_exchange.py` | `study` | Porównuje wstęgi fali biegnącej z widmem analitycznym. |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `suhl_pair_threshold` | Oblicza próg z tłumienia, sprzężenia i odstrojenia pary. |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `floquet_stability_crossings` | Odczytuje przedziały zmiany znaku z certyfikowanego widma. |
+| `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `prepare_periodic_bloch_demag` | Redukuje źródło Poissona przez fazy węzłowe i certyfikuje odpowiedź dopełniacza. |
+| `examples/validation/check_fem_forced_2b_bloch_demag.py` | `check_bloch_demag` | Weryfikuje zapis czterech sektorów i granicę Gamma na tej samej orbicie. |

@@ -181,6 +181,27 @@
       "sources": [
         "suhl-threshold"
       ]
+    },
+    {
+      "id": "floquet-periodic-cell-demag",
+      "symbols": [
+        "Q",
+        "demag-p",
+        "demag-b",
+        "demag-p-q",
+        "demag-b-q",
+        "demag-c-phi",
+        "demag-c-m",
+        "demag-w",
+        "demag-delta-h",
+        "demag-xi",
+        "demag-phi",
+        "demag-ms"
+      ],
+      "sources": [
+        "periodic-orbit-demag",
+        "fem-orbit-field"
+      ]
     }
   ],
   "symbols": [
@@ -507,6 +528,72 @@
       "latex": "$d$",
       "meaning": "Pochodna odstrojenia względem działania.",
       "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "demag-p",
+      "latex": "$P$",
+      "meaning": "Pełna sztywność Poissona.",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "demag-b",
+      "latex": "$B$",
+      "meaning": "Pełny operator źródła magnetycznego.",
+      "si_unit": "$\\mathrm{A\\,m}$"
+    },
+    {
+      "id": "demag-p-q",
+      "latex": "$P_{\\mathbf Q}$",
+      "meaning": "Sztywność Poissona w sektorze Blocha.",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "demag-b-q",
+      "latex": "$B_{\\mathbf Q}$",
+      "meaning": "Źródło magnetyczne w sektorze Blocha.",
+      "si_unit": "$\\mathrm{A\\,m}$"
+    },
+    {
+      "id": "demag-c-phi",
+      "latex": "$C_\\phi(\\mathbf Q)$",
+      "meaning": "Rozwinięcie wolnego potencjału skalarnego.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "demag-c-m",
+      "latex": "$C_m(\\mathbf Q)$",
+      "meaning": "Rozwinięcie magnetyzacji wektorowej.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "demag-w",
+      "latex": "$W_m$",
+      "meaning": "Skupiona masa magnetyczna klas periodycznych.",
+      "si_unit": "$\\mathrm{A\\,m^2}$"
+    },
+    {
+      "id": "demag-delta-h",
+      "latex": "$\\delta\\mathbf H_{\\mathrm d,\\mathbf Q}$",
+      "meaning": "Przyrost pola demagnetyzacji.",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "demag-xi",
+      "latex": "$\\widehat{\\boldsymbol\\xi}$",
+      "meaning": "Kartezjańska amplituda zaburzenia w danej fazie.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "demag-phi",
+      "latex": "$\\phi$",
+      "meaning": "Potencjał magnetostatyczny.",
+      "si_unit": "$\\mathrm{A}$"
+    },
+    {
+      "id": "demag-ms",
+      "latex": "$M_s$",
+      "meaning": "Jednorodna magnetyzacja nasycenia.",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
     }
   ],
   "sources": [
@@ -593,6 +680,18 @@
       "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
       "symbol": "floquet_stability_crossings",
       "responsibility": "Przedziały przeciwnych znaków w podpisanych sektorach Q."
+    },
+    {
+      "id": "periodic-orbit-demag",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
+      "symbol": "prepare_periodic_bloch_demag",
+      "responsibility": "Dopełniacz Poissona po projekcji fazy Blocha na źródłowej siatce 2B."
+    },
+    {
+      "id": "periodic-bloch-demag-checker",
+      "path": "examples/validation/check_fem_forced_2b_bloch_demag.py",
+      "symbol": "check_bloch_demag",
+      "responsibility": "Porównuje mnożniki w sektorach signed Q i granicę Gamma."
     }
   ],
   "public_api": {

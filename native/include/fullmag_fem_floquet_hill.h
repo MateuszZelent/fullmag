@@ -72,6 +72,7 @@ enum {
     FULLMAG_FEM_FLOQUET_HILL_CERT_GOLDSTONE_VALID = 1u << 5,
     FULLMAG_FEM_FLOQUET_HILL_CERT_FIXED_Q_SIDEBANDS = 1u << 6,
     FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_CELL_BLOCH = 1u << 7,
+    FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_BLOCH_DEMAG = 1u << 8,
 };
 
 /*
@@ -111,8 +112,9 @@ FULLMAG_FEM_API int fullmag_fem_backend_solve_floquet_hill_v1(
  * to evaluate the complete driven-2B LLG residual and complex perturbation.
  * This route performs principal-strip and same-Q temporal-replica
  * certification. Phase-locked 2B has no Goldstone multiplier check, including
- * at Q=0. Nonzero-Q demag, DMI, interlayer exchange, and exchange bias are
- * rejected until a verified Bloch operator is available.
+ * at Q=0. The nonzero-Q demag route uses the source Dirichlet airbox and
+ * the source potential's periodic DOF classes. Nonzero-Q DMI, interlayer
+ * exchange, and exchange bias require separate native operators.
  */
 FULLMAG_FEM_API int fullmag_fem_backend_solve_periodic_floquet_hill_v1(
     fullmag_fem_backend *handle,

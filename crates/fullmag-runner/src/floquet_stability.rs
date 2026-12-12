@@ -16,7 +16,7 @@ pub fn run_planned_floquet_stability(
     use crate::floquet_orbit_source::StoredOrbitSource;
     use crate::native_fem::{floquet_hill::FloquetOrbitOptions, NativeFemBackend};
     use crate::types::RunStatus;
-    use fullmag_ir::{BackendPlanIR, StageCompletionIR, StudyIR, StudyKindIR};
+    use fullmag_ir::{BackendPlanIR, ResolvedFemDemagIR, StageCompletionIR, StudyIR, StudyKindIR};
     use serde_json::json;
     use std::{
         fs,
@@ -103,6 +103,14 @@ pub fn run_planned_floquet_stability(
     if periodic_driven_2b && (source.fem.fe_order != 1 || carrier.fe_order != 1) {
         return Err(error(
             "periodic driven 2B Floquet currently requires the same FEM P1 source mesh".into(),
+        ));
+    }
+    if has_nonzero_q
+        && source.fem.enable_demag
+        && source.fem.demag_realization != Some(ResolvedFemDemagIR::PoissonDirichlet)
+    {
+        return Err(error(
+            "nonzero-Q driven Bloch demag requires a source Dirichlet airbox; fallback=none".into(),
         ));
     }
     let periodic_mesh_certificate = if periodic_driven_2b {
@@ -217,11 +225,15 @@ pub fn run_planned_floquet_stability(
                     num_exponents: stability.num_exponents,
                     goldstone_multiplier_tol: stability.goldstone_multiplier_tol,
                 };
+                let bloch_demag = periodic_driven_2b
+                    && source.fem.enable_demag
+                    && modulation_q.iter().any(|component| *component != 0.0);
                 let result = if periodic_driven_2b {
                     backend.solve_periodic_bloch_floquet_hill(
                         &samples,
                         &options,
                         *modulation_q,
+                        bloch_demag,
                         interrupt,
                     )?
                 } else {
@@ -241,6 +253,7 @@ pub fn run_planned_floquet_stability(
                     "pump_rf_cos_a_per_m": source.rf_cos,
                     "pump_rf_sin_a_per_m": source.rf_sin,
                     "modulation_q_rad_per_m": modulation_q,
+                    "spatial_bloch_demag": bloch_demag.then_some("source_dirichlet_poisson"),
                     "source_mesh_topology_fingerprint_v6": source_mesh_fingerprint,
                     "analysis": result,
                 });
