@@ -47,6 +47,8 @@ import {
   setApiUnauthorizedHandler,
   testlabApi,
 } from "./api/client";
+import { useRunQueue } from "./hooks/useRunQueue";
+import { ConfirmDialog } from "./components/ConfirmDialog";
 import { AppHeader } from "./components/AppHeader";
 import { ApiTokensModal, GitHubAuthGate } from "./components/AuthGateAndTokens";
 import { HubUpdateModal } from "./components/HubUpdateModal";
@@ -214,7 +216,6 @@ export function App() {
   const [environments, setEnvironments] = useState<EnvironmentRecord[]>([]);
   const [selectedEnvId, setSelectedEnvId] = useState<string>("");
   const [scenarios, setScenarios] = useState<ScenarioRecord[]>([]);
-  const [runs, setRuns] = useState<LabRunRecord[]>([]);
   const [events, setEvents] = useState<AttemptEventRecord[]>([]);
   const [workers, setWorkers] = useState<WorkerRegistrationRecord[]>([]);
   const [suites, setSuites] = useState<TestSuiteRecord[]>([]);
@@ -269,6 +270,13 @@ export function App() {
   );
   const campaignsReady = campaignLoad?.scenarioId === campaignScenario && campaignLoad?.versionId === campaignVersion;
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const isAuthLocked = Boolean(
+    authStatus && authStatus.auth_mode === "github_oauth" && !authStatus.authenticated,
+  );
+  const isAuthReady = !authLoading && !authInitFailed && Boolean(authStatus) && !isAuthLocked;
+  const queue = useRunQueue(isAuthReady, centerTab === "queue", filterBySection.runs, selectedRunId);
+  const { recent: runs, selected: selectedRun, onRunUpdated: patchRun, refresh: refreshRuns } = queue;
+  const [cancelRequest, setCancelRequest] = useState<string | null>(null);
   const [selectedRunVersion, setSelectedRunVersion] = useState<ScenarioVersionRecord | null>(null);
 
   // Draft form state
@@ -489,7 +497,8 @@ export function App() {
     }
   }, []);
 
-  const handleOpenRunInQueue = useCallback((labRunId: string) => {
+  const handleOpenRunInQueue = useCallback((labRunId: string | null) => {
+    selectLeftSection("runs");
     setSelectedRunId(labRunId);
     setCenterTab("queue");
     if (typeof window !== "undefined") {
@@ -497,18 +506,20 @@ export function App() {
       url.searchParams.delete("scenario");
       url.searchParams.delete("tab");
       url.searchParams.delete("version");
-      url.searchParams.set("run", labRunId);
+      url.searchParams.set("view", "queue");
+      if (labRunId) url.searchParams.set("run", labRunId);
+      else url.searchParams.delete("run");
       window.history.replaceState({}, "", url.toString());
     }
-  }, []);
+  }, [selectLeftSection]);
 
-  const refreshPortal = useCallback(async () => {
+  const refreshPortal = useCallback(async (initial = false) => {
+    if (!initial) refreshRuns();
     try {
       const [
         statusData,
         envData,
         scenarioData,
-        runData,
         eventData,
         workerData,
         suiteData,
@@ -523,7 +534,6 @@ export function App() {
         testlabApi.getStatus(),
         testlabApi.listEnvironments(),
         testlabApi.listScenarios({ include_freshness: true, ref_name: "master" }),
-        testlabApi.listRuns(),
         testlabApi.listEvents(80),
         testlabApi.listWorkers(),
         testlabApi.listSuites().catch(() => [] as TestSuiteRecord[]),
@@ -544,7 +554,6 @@ export function App() {
       setStatus(statusData);
       setEnvironments(envData);
       setScenarios(scenarioData);
-      setRuns(runData);
       setEvents(eventData);
       setWorkers(workerData);
       setSuites(suiteData);
@@ -582,7 +591,7 @@ export function App() {
       }
       setConnected(false);
     }
-  }, []);
+  }, [refreshRuns]);
 
   const markSessionExpired = useCallback(() => {
     setTokensModalOpen(false);
@@ -621,10 +630,6 @@ export function App() {
     }
   }, []);
 
-  const isAuthLocked = Boolean(
-    authStatus && authStatus.auth_mode === "github_oauth" && !authStatus.authenticated,
-  );
-  const isAuthReady = !authLoading && !authInitFailed && Boolean(authStatus) && !isAuthLocked;
 
   useEffect(() => {
     void checkAuthStatus();
@@ -637,7 +642,7 @@ export function App() {
 
   useEffect(() => {
     if (!isAuthReady) return;
-    void refreshPortal();
+    void refreshPortal(true);
   }, [isAuthReady, refreshPortal]);
 
   // Global live SSE subscription so queue, status bar, runs, events, and pipeline runs update automatically.
@@ -660,32 +665,20 @@ export function App() {
       }
     };
 
+    let statusTimer: number | undefined;
     const onRunUpdated = (ev: MessageEvent) => {
       try {
         const msg = JSON.parse(ev.data) as PortalStreamMessage;
         const updatedRun = (msg.payload as { run?: LabRunRecord }).run;
         if (!updatedRun) return;
-        setRuns((prev) => {
-          const exists = prev.some((r) => r.lab_run_id === updatedRun.lab_run_id);
-          return exists
-            ? prev.map((r) => (r.lab_run_id === updatedRun.lab_run_id ? updatedRun : r))
-            : [updatedRun, ...prev];
-        });
-        void testlabApi.getStatus().then(setStatus).catch(() => {});
-        if (updatedRun.status === "completed" || updatedRun.status === "cancelled") {
-          setHistoryRefreshNonce((n) => n + 1);
-          void testlabApi
-            .listScenarios({ include_freshness: true, ref_name: "master" })
-            .then((freshScenarios) => {
-              setScenarios(freshScenarios);
-              setSelectedScenario((prev) => {
-                if (!prev) return prev;
-                const match = freshScenarios.find((s) => s.scenario_id === prev.scenario_id);
-                return match ? { ...prev, freshness: match.freshness ?? prev.freshness } : prev;
-              });
-            })
-            .catch(() => {});
+        patchRun(updatedRun);
+        if (statusTimer === undefined) {
+          statusTimer = window.setTimeout(() => {
+            statusTimer = undefined;
+            void testlabApi.getStatus().then(data => { if (!disposed) setStatus(data); }).catch(() => {});
+          }, 350);
         }
+        if (updatedRun.status === "completed" || updatedRun.status === "cancelled") onRemoteUpdated();
       } catch {
         // Ignore.
       }
@@ -805,12 +798,13 @@ export function App() {
 
     return () => {
       disposed = true;
+      window.clearTimeout(statusTimer);
       if (remoteRefreshTimer !== null) {
         clearTimeout(remoteRefreshTimer);
       }
       es.close();
     };
-  }, [authStatus?.auth_mode, isAuthReady, markSessionExpired]);
+  }, [authStatus?.auth_mode, isAuthReady, markSessionExpired, patchRun]);
 
   // Honor deep-links returned by `testlab publish` (`/?scenario=<id>&version=<version_id>`)
   // and GitHub Issues reports (`/?run=<lab_run_id>`).
@@ -818,23 +812,12 @@ export function App() {
     if (!isAuthReady) return;
     const params = new URLSearchParams(window.location.search);
     const linkedRun = params.get("run");
-    if (linkedRun) {
-      void (async () => {
-        try {
-          const run = await testlabApi.getRun(linkedRun);
-          setRuns((prev) =>
-            prev.some((r) => r.lab_run_id === run.lab_run_id) ? prev : [run, ...prev],
-          );
-          selectLeftSection("runs");
-          setSelectedRunId(run.lab_run_id);
-          setCenterTab("queue");
-        } catch {
-          // Ignore stale deep-link run IDs.
-        }
-      })();
+    if (linkedRun || params.get("view") === "queue") {
+      selectLeftSection("runs");
+      setSelectedRunId(linkedRun);
+      setCenterTab("queue");
       return;
     }
-
     const linkedView = params.get("view");
     if (linkedView === "matrix") {
       selectLeftSection("matrix");
@@ -923,7 +906,6 @@ export function App() {
     setStatus(null);
     setEnvironments([]);
     setScenarios([]);
-    setRuns([]);
     setEvents([]);
     setWorkers([]);
     setSuites([]);
@@ -1324,9 +1306,8 @@ export function App() {
         });
 
         runIdemRef.current = null;
-        setRuns((prev) => [res.run, ...prev.filter((r) => r.lab_run_id !== res.lab_run_id)]);
-        setSelectedRunId(res.lab_run_id);
-        setCenterTab("queue");
+        patchRun(res.run);
+        handleOpenRunInQueue(res.lab_run_id);
         setBottomTab("events");
         const shaTag = res.run.requested_commit_sha ?? res.run.target_commit;
         if (res.dedup_status === "cache_hit") {
@@ -1359,6 +1340,8 @@ export function App() {
       checkouts,
       environments,
       provisionMode,
+      patchRun,
+      handleOpenRunInQueue,
       queueingRun,
       refreshPortal,
       selectedEnvId,
@@ -1618,19 +1601,15 @@ export function App() {
     window.addEventListener("pointerup", onUp);
   };
 
-  const selectedRun = useMemo(
-    () => runs.find((r) => r.lab_run_id === selectedRunId) ?? null,
-    [runs, selectedRunId],
-  );
-
+  const runVersionId = selectedRun?.version_id;
   // Load exact version for selectedRun.version_id so inspector never displays another scenario's manifest.
   useEffect(() => {
-    if (!selectedRun) {
+    if (!runVersionId) {
       setSelectedRunVersion(null);
       return;
     }
     const localMatch = selectedScenario?.versions.find(
-      (v) => v.version_id === selectedRun.version_id,
+      (v) => v.version_id === runVersionId,
     );
     if (localMatch) {
       setSelectedRunVersion(localMatch);
@@ -1639,7 +1618,7 @@ export function App() {
     let active = true;
     setSelectedRunVersion(null);
     void testlabApi
-      .getVersion(selectedRun.version_id)
+      .getVersion(runVersionId)
       .then((ver) => {
         if (active) setSelectedRunVersion(ver);
       })
@@ -1649,7 +1628,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [selectedRun, selectedScenario]);
+  }, [runVersionId, selectedScenario?.versions]);
   const activeCancelableRun =
     selectedRun && (selectedRun.status === "queued" || selectedRun.status === "running")
       ? selectedRun
@@ -1841,7 +1820,7 @@ export function App() {
               );
             }
           }}
-          onCancelRun={(id) => void handleCancelRun(id)}
+          onCancelRun={setCancelRequest}
           onOpenCommandPalette={() => setPaletteOpen(true)}
           onToggleTheme={toggleTheme}
           onToggleLeftPanel={() =>
@@ -1935,7 +1914,7 @@ export function App() {
                                 activeSection={leftSection}
                                 scenarios={scenarios}
                                 selectedScenarioId={selectedScenario?.scenario_id ?? null}
-                                runs={runs}
+                                runs={queue.data.runs}
                                 selectedRunId={selectedRunId}
                                 environments={environments}
                                 suites={suites}
@@ -2004,7 +1983,7 @@ export function App() {
                               ) : centerTab === "queue" ? (
                                 <>
                                   <ListChecks size={14} aria-hidden="true" />
-                                  <span className="tl-context-bar__crumb">Kolejka i uruchomienia ({runs.length})</span>
+                                  <span className="tl-context-bar__crumb">Kolejka i uruchomienia ({status?.counts.runs_total ?? "—"})</span>
                                 </>
                               ) : centerTab === "suites" ? (
                                 <>
@@ -2190,20 +2169,21 @@ export function App() {
                               />
                             ) : centerTab === "queue" ? (
                               <QueueView
-                                runs={runs}
+                                queue={queue}
+                                total={status?.counts.runs_total}
+                                search={filterBySection.runs}
+                                onSearch={(runs) => setFilterBySection(prev => ({ ...prev, runs }))}
                                 selectedRunId={selectedRunId}
-                                onSelectRun={setSelectedRunId}
-                                onCancelRun={(id) => void handleCancelRun(id)}
+                                onSelectRun={handleOpenRunInQueue}
+                                onCancelRun={setCancelRequest}
                                 onRerunRun={(run) => void handleRerunRun(run)}
                                 rerunBusy={queueingRun}
-                                onRunUpdated={(updatedRun) =>
-                                  setRuns((prev) =>
-                                    prev.map((r) =>
-                                      r.lab_run_id === updatedRun.lab_run_id ? updatedRun : r,
-                                    ),
-                                  )
-                                }
-                                onRefresh={() => void refreshPortal()}
+                                onReturn={studioOpen && selectedScenario && selectedCampaignId ? () => {
+                                  selectLeftSection(selectedScenario.mode);
+                                  setSelectedRunId(null);
+                                  setCenterTab("card");
+                                  handleSelectScenarioSubTab("dag");
+                                } : undefined}
                               />
                             ) : centerTab === "suites" ? (
                               <SuitesPipelinesView
@@ -2691,15 +2671,14 @@ export function App() {
                     activeTab={bottomTab}
                     events={events}
                     runs={runs}
+                    pendingCount={status?.counts.queue_pending}
+                    error={queue.recentError}
                     workers={workers}
                     onSelectTab={setBottomTab}
                     onToggleExpanded={() =>
                       setLayout((prev) => ({ ...prev, bottomExpanded: !prev.bottomExpanded }))
                     }
-                    onSelectRun={(runId) => {
-                      setSelectedRunId(runId);
-                      setCenterTab("queue");
-                    }}
+                    onSelectRun={handleOpenRunInQueue}
                   />
                 </section>
               </div>
@@ -2719,6 +2698,17 @@ export function App() {
           }}
         />
       </main>
+
+      <ConfirmDialog
+        open={cancelRequest !== null}
+        destructive
+        title="Anulować uruchomienie?"
+        message={`Wyślesz prośbę o zatrzymanie ${cancelRequest}. Niedokończone obliczenia mogą wymagać ponownego uruchomienia.`}
+        confirmLabel="Anuluj uruchomienie"
+        cancelLabel="Zostaw w kolejce"
+        onCancel={() => setCancelRequest(null)}
+        onConfirm={() => { if (cancelRequest) void handleCancelRun(cancelRequest); setCancelRequest(null); }}
+      />
 
       <CommandPalette
         open={paletteOpen}

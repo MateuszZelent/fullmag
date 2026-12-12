@@ -18,3 +18,4 @@
 @import "./control-room/footer.css" layer(fm-modules);
 
 @import "./testlab.css" layer(tl-overrides);
+@import "./queue.css" layer(tl-overrides);

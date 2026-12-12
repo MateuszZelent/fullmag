@@ -32,6 +32,7 @@ import {
   summarizeFreshnessCounts,
   testLevelLabel,
 } from "../model/v2Helpers";
+import { queueStatus } from "../model/runQueue";
 import { groupScenariosByFamily } from "../model/v3Helpers";
 import { FreshnessBadge } from "./FreshnessBadge";
 import type { LeftSectionId } from "./SideRail";
@@ -52,29 +53,6 @@ export interface LeftNavigationPanelProps {
   readonly onSelectRun: (runId: string) => void;
   readonly onNewDraft: (mode: ScenarioMode, uiScope?: UiScope) => void;
   readonly loading?: boolean;
-}
-
-function statusLabel(status: string): string {
-  switch (status) {
-    case "draft":
-      return "Szkic";
-    case "pending_verification":
-      return "Do weryfikacji";
-    case "active":
-      return "Aktywny";
-    case "queued":
-      return "W kolejce";
-    case "running":
-      return "W trakcie";
-    case "reconciling":
-      return "Uzgadnianie";
-    case "completed":
-      return "Zakończony";
-    case "cancelled":
-      return "Anulowany";
-    default:
-      return status;
-  }
 }
 
 export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
@@ -141,14 +119,7 @@ export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
     (s) => s.freshness?.status === "needs_rerun",
   );
 
-  const filteredRuns = props.runs.filter((run) => {
-    if (!query) return true;
-    return (
-      run.lab_run_id.toLowerCase().includes(query) ||
-      run.scenario_id.toLowerCase().includes(query) ||
-      run.version_id.toLowerCase().includes(query)
-    );
-  });
+  const filteredRuns = props.runs;
 
   return (
     <div className="fm-explorer" data-testid="left-navigation-panel" data-section={props.activeSection}>
@@ -199,6 +170,7 @@ export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
           <input
             type="search"
             aria-label="Filtruj listę"
+            maxLength={200}
             placeholder={
               isCatalogSection ? "Filtruj badania i testy…" : "Filtruj uruchomienia…"
             }
@@ -433,7 +405,7 @@ export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
         ) : props.activeSection === "runs" ? (
           filteredRuns.length === 0 ? (
             <p style={{ padding: 10, margin: 0, fontSize: 12, color: "var(--fm-text-muted)" }}>
-              Brak uruchomień w kolejce. Otwórz scenariusz i kliknij „Uruchom”.
+              Brak uruchomień do wyświetlenia.
             </p>
           ) : (
             filteredRuns.map((run) => (
@@ -461,7 +433,7 @@ export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
                             : ""
                     }`}
                   >
-                    {run.verdict ?? statusLabel(run.status)}
+                    {queueStatus(run).label}
                   </span>
                   {run.target_commit ? (
                     <span className="tl-pill tl-pill--mono">{run.target_commit.slice(0, 7)}</span>

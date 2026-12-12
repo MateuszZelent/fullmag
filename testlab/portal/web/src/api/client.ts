@@ -429,12 +429,18 @@ export const testlabApi = {
     return res.scenario;
   },
 
-  async listRuns(params?: { mode?: ScenarioMode }): Promise<LabRunRecord[]> {
-    const search = new URLSearchParams();
+  listRunPage(params: {
+    limit: number;
+    mode?: ScenarioMode;
+    query?: string;
+    cursor?: string | null;
+    signal?: AbortSignal;
+  }): Promise<{ runs: LabRunRecord[]; next_cursor: string | null }> {
+    const search = new URLSearchParams({ limit: String(params.limit) });
     if (params?.mode) search.set("mode", params.mode);
-    const qs = search.toString();
-    const res = await apiRequest<{ runs: LabRunRecord[] }>(`/api/runs${qs ? `?${qs}` : ""}`);
-    return res.runs;
+    if (params.query) search.set("q", params.query);
+    if (params.cursor) search.set("cursor", params.cursor);
+    return apiRequest(`/api/runs?${search}`, { signal: params.signal });
   },
 
   async enqueueRun(input: {
@@ -495,8 +501,8 @@ export const testlabApi = {
     });
   },
 
-  async getRun(labRunId: string): Promise<LabRunRecord> {
-    const res = await apiRequest<{ run: LabRunRecord }>(`/api/runs/${encodeURIComponent(labRunId)}`);
+  async getRun(labRunId: string, signal?: AbortSignal): Promise<LabRunRecord> {
+    const res = await apiRequest<{ run: LabRunRecord }>(`/api/runs/${encodeURIComponent(labRunId)}`, { signal });
     return res.run;
   },
 

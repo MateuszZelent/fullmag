@@ -318,11 +318,10 @@ export function RunPipelineView(props: RunPipelineViewProps) {
     };
   }, [props.run.lab_run_id]);
 
-  // Auto-scroll log console when new lines arrive
+  // Follow output inside the console without pulling the whole page down.
   useEffect(() => {
-    if (autoScroll && logEndRef.current) {
-      logEndRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    }
+    const scroller = logEndRef.current?.parentElement;
+    if (autoScroll && scroller) scroller.scrollTop = scroller.scrollHeight;
   }, [logs.length, autoScroll]);
 
   // Load telemetry.jsonl once uploaded for inline CPU/RAM/GPU sparkline charts
@@ -680,7 +679,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
         </div>
 
         {ghIssueError ? (
-          <div className="tl-alert tl-alert--danger" style={{ marginTop: 10 }}>
+          <div role="alert" className="tl-alert tl-alert--danger" style={{ marginTop: 10 }}>
             <strong>GitHub Issue:</strong> {ghIssueError}
           </div>
         ) : null}
@@ -991,9 +990,9 @@ export function RunPipelineView(props: RunPipelineViewProps) {
 
               {cpuSeries.length > 0 || ramSeries.length > 0 || gpuSeries.length > 0 ? (
                 <div className="tl-spark-grid" data-testid="telemetry-charts">
-                  <TelemetrySparkline title="Zużycie CPU" unit="%" points={cpuSeries} color="#38bdf8" />
-                  <TelemetrySparkline title="Pamięć RAM (RSS)" unit="MiB" points={ramSeries} color="#a78bfa" />
-                  <TelemetrySparkline title="Zajętość GPU" unit="%" points={gpuSeries} color="#34d399" />
+                  <TelemetrySparkline title="Zużycie CPU" unit="%" points={cpuSeries} color="var(--fm-accent-text)" />
+                  <TelemetrySparkline title="Pamięć RAM (RSS)" unit="MiB" points={ramSeries} color="var(--fm-mauve-text)" />
+                  <TelemetrySparkline title="Zajętość GPU" unit="%" points={gpuSeries} color="var(--fm-success-text)" />
                 </div>
               ) : null}
             </div>

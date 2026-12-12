@@ -12,10 +12,14 @@ import type {
   WorkerRegistrationRecord,
 } from "@testlab/contracts";
 
+import { queueStatus } from "../model/runQueue";
+
 export type BottomDockTabId = "events" | "queue" | "workers";
 
 export interface BottomDockProps {
   readonly expanded: boolean;
+  readonly pendingCount?: number;
+  readonly error?: string;
   readonly activeTab: BottomDockTabId;
   readonly events: readonly AttemptEventRecord[];
   readonly runs: readonly LabRunRecord[];
@@ -38,17 +42,17 @@ function formatTime(iso: string): string {
 }
 
 export function BottomDock(props: BottomDockProps) {
-  const pendingCount = props.runs.filter((r) => r.status === "queued").length;
+  const { pendingCount } = props;
 
   return (
     <div className="fm-footer" data-testid="bottom-dock">
       <div className="fm-footer__bar">
-        <div className="fm-footer__tabs" role="tablist" aria-label="Zakładki dolnego doku FullMagValid">
+        <div className="fm-footer__tabs" role="group" aria-label="Zakładki dolnego doku FullMagValid">
           <button
             type="button"
-            role="tab"
+            aria-expanded={props.expanded && props.activeTab === "events"}
             className="fm-button fm-button--ghost fm-footer__tab"
-            aria-selected={props.activeTab === "events"}
+            aria-pressed={props.activeTab === "events" && props.expanded}
             onClick={() => {
               props.onSelectTab("events");
               if (!props.expanded) props.onToggleExpanded();
@@ -61,36 +65,36 @@ export function BottomDock(props: BottomDockProps) {
 
           <button
             type="button"
-            role="tab"
+            aria-expanded={props.expanded && props.activeTab === "queue"}
             className="fm-button fm-button--ghost fm-footer__tab"
-            aria-selected={props.activeTab === "queue"}
+            aria-pressed={props.activeTab === "queue" && props.expanded}
             onClick={() => {
               props.onSelectTab("queue");
               if (!props.expanded) props.onToggleExpanded();
             }}
           >
             <ListChecks size={13} aria-hidden="true" />
-            <span className="fm-footer__tab-label">Kolejka prób</span>
+            <span className="fm-footer__tab-label">Kolejka</span>
             <span
               className="fm-footer__tab-badge"
-              data-tone={pendingCount > 0 ? "accent" : undefined}
+              data-tone={(pendingCount ?? 0) > 0 ? "accent" : undefined}
             >
-              {pendingCount}
+              {pendingCount ?? "—"}
             </span>
           </button>
 
           <button
             type="button"
-            role="tab"
+            aria-expanded={props.expanded && props.activeTab === "workers"}
             className="fm-button fm-button--ghost fm-footer__tab"
-            aria-selected={props.activeTab === "workers"}
+            aria-pressed={props.activeTab === "workers" && props.expanded}
             onClick={() => {
               props.onSelectTab("workers");
               if (!props.expanded) props.onToggleExpanded();
             }}
           >
             <Cpu size={13} aria-hidden="true" />
-            <span className="fm-footer__tab-label">Wykonawcy i protokół</span>
+            <span className="fm-footer__tab-label">Wykonawcy</span>
             <span className="fm-footer__tab-badge">{props.workers.length}</span>
           </button>
         </div>
@@ -139,12 +143,14 @@ export function BottomDock(props: BottomDockProps) {
               </div>
             )
           ) : props.activeTab === "queue" ? (
+            props.error ? <p role="alert">Nie udało się odświeżyć kolejki. {props.error}</p> :
             props.runs.length === 0 ? (
               <p style={{ margin: 0, fontSize: 12, color: "var(--fm-text-muted)" }}>
                 Kolejka jest pusta.
               </p>
             ) : (
               <table className="tl-table">
+                <caption>Ostatnie uruchomienia · {props.runs.length}</caption>
                 <thead>
                   <tr>
                     <th>ID uruchomienia</th>
@@ -159,16 +165,16 @@ export function BottomDock(props: BottomDockProps) {
                   {props.runs.map((run) => {
                     const attempt = run.attempts[run.attempts.length - 1];
                     return (
-                      <tr
-                        key={run.lab_run_id}
-                        style={{ cursor: "pointer" }}
-                        onClick={() => props.onSelectRun(run.lab_run_id)}
-                      >
-                        <td style={{ fontFamily: "var(--fm-font-mono)" }}>{run.lab_run_id}</td>
+                      <tr key={run.lab_run_id}>
+                        <td>
+                          <button type="button" className="tl-run-link" onClick={() => props.onSelectRun(run.lab_run_id)}>
+                            {run.lab_run_id}
+                          </button>
+                        </td>
                         <td style={{ fontFamily: "var(--fm-font-mono)" }}>{run.version_id}</td>
-                        <td>{run.mode === "solver_headless" ? "Solvery bez UI" : `UI (${run.ui_scope})`}</td>
+                        <td>{run.mode === "solver_headless" ? "Bez UI" : "Interfejs"}</td>
                         <td style={{ fontFamily: "var(--fm-font-mono)" }}>{run.environment_id}</td>
-                        <td>{run.status}</td>
+                        <td>{queueStatus(run).label}</td>
                         <td>{attempt?.wait_reason ?? "—"}</td>
                       </tr>
                     );
@@ -178,16 +184,9 @@ export function BottomDock(props: BottomDockProps) {
             )
           ) : (
             <div style={{ display: "grid", gap: 8 }}>
-              <p style={{ margin: 0, fontSize: 12, color: "var(--fm-text-secondary)" }}>
-                Wspólny protokół przydziału pracy: <code>POST /api/workers/register</code> ·{" "}
-                <code>POST /api/workers/claim</code> ·{" "}
-                <code>POST /api/workers/attempts/:id/heartbeat</code> ·{" "}
-                <code>POST /api/workers/attempts/:id/events</code> ·{" "}
-                <code>POST /api/workers/attempts/:id/complete</code>
-              </p>
               {props.workers.length === 0 ? (
                 <p style={{ margin: 0, fontSize: 12, color: "var(--fm-text-muted)" }}>
-                  Brak podłączonych workerów w Etapie 1 (usługi runner-solver i runner-ui uruchamiane są od Etapu 2).
+                  Brak połączonych wykonawców. Sprawdź dostępność środowisk.
                 </p>
               ) : (
                 <table className="tl-table">
