@@ -6,7 +6,7 @@
     min-block-size: 44px !important;
   }
   :is(button, .tl-icon-btn, .tl-account, .tl-header-search) {
-    min-inline-size: 44px;
+    min-inline-size: 44px !important;
   }
   :is(.tl-header, .fm-footer, .tl-sheet__head, .tl-tokens-dialog__head) .tl-icon-btn { width: 44px; }
   .tl-logo-link, .tl-inline-checkbox { display: inline-flex; align-items: center; }

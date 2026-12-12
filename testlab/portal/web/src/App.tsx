@@ -2045,17 +2045,18 @@ export function App() {
         onClose={() => setPaletteOpen(false)}
       />
 
-      <ApiTokensModal
-        open={tokensModalOpen}
-        isAdmin={Boolean(authStatus?.is_admin)}
-        environments={environments}
-        publicOrigin={authStatus?.public_origin ?? null}
-        onClose={handleCloseTokensModal}
-      />
+      {tokensModalOpen && (
+        <ApiTokensModal
+          isAdmin={Boolean(authStatus?.is_admin)}
+          environments={environments}
+          publicOrigin={authStatus?.public_origin ?? null}
+          onClose={handleCloseTokensModal}
+        />
+      )}
       {hubUpdateModalOpen && (
         <Suspense fallback={<LoadingView />}>
           <HubUpdateModal
-            open={hubUpdateModalOpen}
+            hasPendingEdits={editing || writing}
             isAdmin={Boolean(authStatus?.is_admin)}
             onClose={() => setHubUpdateModalOpen(false)}
             onStatusChange={setHubUpdateStatus}

@@ -19,6 +19,9 @@ import type {
 } from "@testlab/contracts";
 import { ApiClientError, testlabApi } from "../api/client";
 import { rememberLoginRoute } from "../model/portalRoutes";
+import { Brand } from "./Brand";
+import { PortalDialog } from "./PortalDialog";
+import { ConfirmDialog } from "./ConfirmDialog";
 import type { PortalTheme } from "../hooks/useTheme";
 
 export interface GitHubAuthGateProps {
@@ -31,22 +34,13 @@ export interface GitHubAuthGateProps {
 
 export function GitHubAuthGate(props: GitHubAuthGateProps) {
   return (
-    <div className="tl-auth-gate" data-testid="github-auth-gate">
+    <main className="tl-auth-gate" data-testid="github-auth-gate">
       <div className="tl-auth-card">
         <div className="tl-auth-card__top">
-          <div className="tl-auth-brand">
-            <div className="fm-header__logo tl-header-logo-mark" aria-hidden="true">
-              FV
-            </div>
-            <div>
-              <h1 className="tl-auth-title">FullMagValid</h1>
-              <p className="tl-auth-subtitle">Centralna platforma walidacji zespołu Fullmag</p>
-            </div>
-          </div>
-
+          <h1 className="tl-auth-title"><Brand /></h1>
           <button
             type="button"
-            className="fm-header__action-btn"
+            className="tl-icon-btn"
             aria-label={props.theme === "dark" ? "Przełącz na motyw jasny" : "Przełącz na motyw ciemny"}
             onClick={props.onToggleTheme}
           >
@@ -54,11 +48,13 @@ export function GitHubAuthGate(props: GitHubAuthGateProps) {
           </button>
         </div>
 
-        <p className="tl-auth-copy">
-          Dostęp do wyników walidacji, kolejki uruchomień oraz tokenów stacji roboczych wymaga
-          uwierzytelnienia kontem GitHub ze statusem współpracownika repozytorium{" "}
-          <code>{props.githubRepo ?? "MateuszZelent/fullmag"}</code>.
-        </p>
+        <div>
+          <h2 className="tl-auth-welcome">Zaloguj się do portalu walidacji</h2>
+          <p className="tl-auth-copy">
+            Użyj konta GitHub z dostępem do repozytorium{" "}
+            <code>{props.githubRepo ?? "MateuszZelent/fullmag"}</code>, aby otworzyć badania, wyniki i kolejkę zespołu.
+          </p>
+        </div>
 
         {props.errorMessage ? (
           <div className="tl-alert tl-alert--danger" role="alert">
@@ -73,15 +69,14 @@ export function GitHubAuthGate(props: GitHubAuthGateProps) {
           data-testid="github-login-button"
         >
           <ShieldCheck size={16} aria-hidden="true" />
-          <span>Zaloguj przez GitHub</span>
+          <span>Zaloguj się przez GitHub</span>
         </a>
 
         <div className="tl-auth-meta">
-          <span>Adres huba: <code>{props.publicOrigin ?? window.location.origin}</code></span>
-          <span>Ochrona sesji: HttpOnly + TLS 1.3 + sieć uczelniana</span>
+          <span>Hub zespołu</span> <code>{props.publicOrigin ?? window.location.origin}</code>
         </div>
       </div>
-    </div>
+    </main>
   );
 }
 
@@ -191,7 +186,6 @@ function formatIsoShort(iso: string | null): string {
 }
 
 export interface ApiTokensModalProps {
-  readonly open: boolean;
   readonly isAdmin: boolean;
   readonly environments: readonly EnvironmentRecord[];
   readonly publicOrigin: string | null;
@@ -222,10 +216,11 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
   } | null>(null);
   const [copiedField, setCopiedField] = useState<"token" | "env" | null>(null);
 
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
-  const onCloseRef = useRef(props.onClose);
-  onCloseRef.current = props.onClose;
+  const [revoking, setRevoking] = useState<ApiTokenRecord | null>(null);
+  const [confirmClose, setConfirmClose] = useState(false);
+  const [revokePending, setRevokePending] = useState(false);
+  const mintedRef = useRef<HTMLDivElement>(null);
+  const errorRef = useRef<HTMLDivElement>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const activePreset =
@@ -262,28 +257,17 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
     }
   }, []);
 
+  useEffect(() => { void loadTokens(); }, [loadTokens]);
   useEffect(() => {
-    if (!props.open) return;
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setMintedResult(null);
-    setError(null);
-    void loadTokens();
+    if (error) errorRef.current?.focus();
+    else if (mintedResult) mintedRef.current?.focus();
+  }, [mintedResult, error]);
 
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onCloseRef.current();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      previousFocusRef.current?.focus();
-    };
-  }, [props.open, loadTokens]);
-
-  if (!props.open) return null;
+  function dismiss() {
+    if (submitting || revokePending) return;
+    if (mintedResult) setConfirmClose(true);
+    else props.onClose();
+  }
 
   const handleSelectPreset = (nextId: TokenPresetId) => {
     setPresetId(nextId);
@@ -305,6 +289,7 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
 
   const handleCreate = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (submitting || mintedResult || revokePending) return;
     const trimmedLabel = label.trim();
     if (!trimmedLabel) {
       setError("Podaj czytelną etykietę stacji lub klienta (np. stacja-gpu-anna).");
@@ -340,6 +325,8 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
   };
 
   const handleRevoke = async (tokenId: string) => {
+    setRevoking(null);
+    setRevokePending(true);
     setError(null);
     try {
       await testlabApi.revokeApiToken(tokenId);
@@ -350,6 +337,8 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
           ? err.message
           : "Nie udało się unieważnić tokenu.",
       );
+    } finally {
+      setRevokePending(false);
     }
   };
 
@@ -393,24 +382,13 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedField(null), 1800);
     } catch {
-      // Ignore clipboard permission errors.
+      setError("Schowek jest niedostępny. Zaznacz i skopiuj tekst ręcznie.");
     }
   };
 
   return (
-    <div
-      className="tl-palette-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Stacje robocze i tokeny API FullMagValid"
-      data-testid="api-tokens-modal"
-      onClick={props.onClose}
-    >
-      <div
-        ref={dialogRef}
-        className="tl-tokens-dialog"
-        onClick={(e) => e.stopPropagation()}
-      >
+    <PortalDialog className="tl-management" label="Stacje robocze i tokeny API" testId="api-tokens-modal" onDismiss={dismiss}>
+      <div className="tl-tokens-dialog">
         <div className="tl-tokens-dialog__head">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <KeyRound size={16} aria-hidden="true" />
@@ -426,9 +404,10 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
 
           <button
             type="button"
-            className="fm-header__action-btn"
+            className="tl-icon-btn"
             aria-label="Zamknij okno tokenów"
-            onClick={props.onClose}
+            onClick={dismiss}
+            disabled={submitting || revokePending}
           >
             <X size={16} aria-hidden="true" />
           </button>
@@ -436,13 +415,13 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
 
         <div className="tl-tokens-dialog__body">
           {error ? (
-            <div className="tl-alert tl-alert--danger" role="alert">
+            <div ref={errorRef} tabIndex={-1} className="tl-alert tl-alert--danger" role="alert">
               {error}
             </div>
           ) : null}
 
           {mintedResult ? (
-            <div className="tl-minted-box" data-testid="minted-token-reveal">
+            <div ref={mintedRef} tabIndex={-1} className="tl-minted-box" data-testid="minted-token-reveal">
               <div className="tl-minted-box__head">
                 <strong>Wygenerowano nowy token dla „{mintedResult.token.label}”</strong>
                 <span className="tl-pill tl-pill--warn">Wyświetlany tylko raz</span>
@@ -489,7 +468,7 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
             </div>
           ) : null}
 
-          <form className="tl-tokens-form" onSubmit={(e) => void handleCreate(e)}>
+          <form className="tl-tokens-form" hidden={Boolean(mintedResult)} inert={submitting || revokePending} onSubmit={(e) => void handleCreate(e)}>
             <div className="tl-tokens-form__grid">
               <label className="tl-field">
                 <span className="tl-label">Typ klienta / rola</span>
@@ -554,7 +533,7 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
                         key={env.environment_id}
                         type="button"
                         className={`tl-pill ${checked ? "tl-pill--ok" : ""}`}
-                        style={{ cursor: "pointer" }}
+                        aria-pressed={checked}
                         onClick={() => toggleEnv(env.environment_id)}
                       >
                         {checked ? "✓ " : ""}
@@ -590,7 +569,7 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
                 Brak wygenerowanych tokenów. Utwórz pierwszy token dla zdalnej stacji powyżej.
               </p>
             ) : (
-              <div style={{ overflowX: "auto" }}>
+              <div className="tl-table-region" tabIndex={0} role="region" aria-label="Zarejestrowane tokeny">
                 <table className="tl-table">
                   <thead>
                     <tr>
@@ -606,7 +585,7 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
                     {tokens.map((tok) => {
                       const revoked = Boolean(tok.revoked_at);
                       return (
-                        <tr key={tok.token_id} style={{ opacity: revoked ? 0.55 : 1 }}>
+                        <tr key={tok.token_id}>
                           <td>
                             <div style={{ fontWeight: 600 }}>{tok.label}</div>
                             <code style={{ fontSize: 11, color: "var(--fm-text-muted)" }}>
@@ -647,7 +626,9 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
                                 type="button"
                                 className="fm-button fm-button--danger"
                                 style={{ minHeight: 24, paddingInline: 8, fontSize: 11 }}
-                                onClick={() => void handleRevoke(tok.token_id)}
+                                aria-label={"Unieważnij token „" + tok.label + "”"}
+                                disabled={submitting || revokePending}
+                                onClick={() => setRevoking(tok)}
                               >
                                 <Trash2 size={11} aria-hidden="true" />
                                 <span>Unieważnij</span>
@@ -666,6 +647,16 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
           </div>
         </div>
       </div>
-    </div>
+      {revoking && (
+        <ConfirmDialog open destructive title={"Unieważnić token „" + revoking.label + "”?"}
+          message="Klient korzystający z tego tokenu utraci dostęp do Hubu. Aby przywrócić dostęp, trzeba wygenerować nowy token."
+          confirmLabel="Unieważnij" onCancel={() => setRevoking(null)} onConfirm={() => void handleRevoke(revoking.token_id)} />
+      )}
+      {confirmClose && (
+        <ConfirmDialog open destructive title="Zamknąć podgląd tokenu?"
+          message="Po zamknięciu nie będzie już można odczytać tego tokenu. Upewnij się, że jego kopia jest bezpiecznie zapisana."
+          confirmLabel="Zamknij podgląd" cancelLabel="Wróć do tokenu" onCancel={() => setConfirmClose(false)} onConfirm={props.onClose} />
+      )}
+    </PortalDialog>
   );
 }
