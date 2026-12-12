@@ -129,18 +129,9 @@ export function parseMumaxTableText(raw: string): ParsedSeriesTable | null {
     const line = lines[i]!;
     if (line.startsWith("#")) continue;
     const parts = line.split(/\s+/);
-    if (parts.length < colDefs.length) continue;
-    const rowNums: number[] = [];
-    let valid = true;
-    for (let c = 0; c < colDefs.length; c += 1) {
-      const n = Number(parts[c]);
-      if (!Number.isFinite(n)) {
-        valid = false;
-        break;
-      }
-      rowNums.push(n);
-    }
-    if (!valid) continue;
+    if (parts.length !== colDefs.length) return null;
+    const rowNums = parts.map(Number);
+    if (!rowNums.every(Number.isFinite)) return null;
     for (let c = 0; c < colDefs.length; c += 1) {
       arrays[colDefs[c]!.key]!.push(rowNums[c]!);
     }
@@ -193,18 +184,9 @@ export function parseFullmagScalarsCsv(raw: string): ParsedSeriesTable | null {
 
   for (let i = 1; i < lines.length; i += 1) {
     const parts = lines[i]!.split(",");
-    if (parts.length < colDefs.length) continue;
-    const parsed: number[] = [];
-    let ok = true;
-    for (let c = 0; c < colDefs.length; c += 1) {
-      const n = Number(parts[c]);
-      if (!Number.isFinite(n)) {
-        ok = false;
-        break;
-      }
-      parsed.push(n);
-    }
-    if (!ok) continue;
+    if (parts.length !== colDefs.length || parts.some((value) => !value.trim())) return null;
+    const parsed = parts.map(Number);
+    if (!parsed.every(Number.isFinite)) return null;
     for (let c = 0; c < colDefs.length; c += 1) {
       arrays[colDefs[c]!.key]!.push(parsed[c]!);
     }
@@ -251,8 +233,8 @@ export function parseSeriesArtifact(raw: string, filename: string): ParsedSeries
                 ? obj.t
                 : null;
       if (!xRaw || xRaw.length === 0) return null;
-      const xValues = xRaw.map(Number);
-      if (xValues.some((v) => !Number.isFinite(v))) return null;
+      if (!xRaw.every(Number.isFinite)) return null;
+      const xValues: number[] = xRaw;
 
       const columns: Record<string, number[]> = {};
       const units: Record<string, string> = {};
@@ -261,64 +243,45 @@ export function parseSeriesArtifact(raw: string, filename: string): ParsedSeries
           ? (obj.units as Record<string, unknown>)
           : {};
 
-      // Support canonical { x, channels: { mz: { unit, values } } } as well as { x_values, series: { mz: [...] } }
+      const addChannel = (key: string, values: unknown, explicitUnit?: unknown) => {
+        if (!Array.isArray(values) || values.length !== xValues.length || !values.every(Number.isFinite)) return;
+        const unit = explicitUnit ?? rawUnits[key];
+        columns[key] = values;
+        units[key] = typeof unit === "string" && unit.trim() ? unit.trim() : CANONICAL_COLUMN_MAP[key]?.defaultUnit ?? "1";
+      };
+      // Accept channel objects, arrays under channels/series, and legacy flat arrays.
       if (obj.channels && typeof obj.channels === "object" && !Array.isArray(obj.channels)) {
-        for (const [k, rawChan] of Object.entries(obj.channels as Record<string, unknown>)) {
-          if (Array.isArray(rawChan) && rawChan.length === xValues.length) {
-            const nums = rawChan.map(Number);
-            if (nums.every((n) => Number.isFinite(n))) {
-              columns[k] = nums;
-              units[k] = CANONICAL_COLUMN_MAP[k]?.defaultUnit ?? "1";
-            }
-          } else if (rawChan && typeof rawChan === "object" && !Array.isArray(rawChan)) {
-            const chObj = rawChan as { values?: unknown; unit?: unknown };
-            if (Array.isArray(chObj.values) && chObj.values.length === xValues.length) {
-              const nums = chObj.values.map(Number);
-              if (nums.every((n) => Number.isFinite(n))) {
-                columns[k] = nums;
-                units[k] =
-                  typeof chObj.unit === "string" && chObj.unit.trim()
-                    ? chObj.unit.trim()
-                    : CANONICAL_COLUMN_MAP[k]?.defaultUnit ?? "1";
-              }
-            }
+        for (const [k, ch] of Object.entries(obj.channels)) {
+          if (Array.isArray(ch)) addChannel(k, ch);
+          else if (ch && typeof ch === "object") {
+            const { values, unit } = ch as { values?: unknown; unit?: unknown };
+            addChannel(k, values, unit);
           }
         }
       }
-
-      const seriesMap =
-        obj.series && typeof obj.series === "object" && !Array.isArray(obj.series)
-          ? (obj.series as Record<string, unknown>)
-          : obj;
-
+      const seriesMap = obj.series && typeof obj.series === "object" && !Array.isArray(obj.series)
+        ? obj.series : obj;
       for (const [k, v] of Object.entries(seriesMap)) {
-        if (
-          k === "x_values" ||
-          k === "x" ||
-          k === "x_label" ||
-          k === "x_unit" ||
-          k === "units" ||
-          k === "series" ||
-          k === "channels" ||
-          columns[k]
-        ) {
-          continue;
-        }
-        if (Array.isArray(v) && v.length === xValues.length) {
-          const nums = v.map(Number);
-          if (nums.every((n) => Number.isFinite(n))) {
-            columns[k] = nums;
-            const u = rawUnits[k];
-            units[k] = typeof u === "string" && u.trim() ? u.trim() : CANONICAL_COLUMN_MAP[k]?.defaultUnit ?? "1";
-          }
-        }
+        if (["x_values", "x", "units", "series", "channels", "stage_boundaries"].includes(k) ||
+            v === xRaw || Object.hasOwn(columns, k)) continue;
+        addChannel(k, v);
       }
 
       if (Object.keys(columns).length === 0) return null;
+      const axis = (key: string, alias: string, fallback: string) => {
+        const values = [obj[key], obj[alias]].filter(v => v !== undefined);
+        const value = values[0] ?? fallback;
+        if (typeof value !== "string" || !value.trim() || values.some(v => v !== value)) return null;
+        return value.trim();
+      };
+      const xKey = axis("x_key", "xKey", "time_s");
+      const xLabel = axis("x_label", "xLabel", "t");
+      const xUnit = axis("x_unit", "xUnit", "s");
+      if (!xKey || !xLabel || !xUnit) return null;
       return {
-        xKey: typeof obj.x_key === "string" ? obj.x_key : "time_s",
-        xLabel: typeof obj.x_label === "string" ? obj.x_label : "t",
-        xUnit: typeof obj.x_unit === "string" ? obj.x_unit : "s",
+        xKey,
+        xLabel,
+        xUnit,
         xValues,
         columns,
         units,
@@ -368,58 +331,41 @@ function interpolateLinear(
   return y0 + frac * (y1 - y0);
 }
 
-function sortAndDedupePairs(
-  xs: readonly number[],
-  ys: readonly number[],
-): { x: number[]; y: number[] } {
-  const n = Math.min(xs.length, ys.length);
-  const pairs: Array<{ x: number; y: number }> = [];
-  for (let i = 0; i < n; i += 1) {
-    const xv = xs[i]!;
-    const yv = ys[i]!;
-    if (Number.isFinite(xv) && Number.isFinite(yv)) {
-      pairs.push({ x: xv, y: yv });
-    }
-  }
-  pairs.sort((a, b) => a.x - b.x);
-  const outX: number[] = [];
-  const outY: number[] = [];
-  for (const p of pairs) {
-    if (outX.length > 0 && Math.abs(outX[outX.length - 1]! - p.x) <= 1e-18) {
-      outY[outY.length - 1] = p.y;
-    } else {
-      outX.push(p.x);
-      outY.push(p.y);
-    }
-  }
-  return { x: outX, y: outY };
+function validSamples({ x, y }: { readonly x: readonly number[]; readonly y: readonly number[] }): boolean {
+  return x.length > 0 && x.length === y.length && y.every(Number.isFinite) &&
+    x.every((v, i) => Number.isFinite(v) && (!i || v > x[i - 1]!));
 }
 
 /**
- * Aligns candidate series onto the baseline X grid (using linear interpolation on the
- * overlapping domain when adaptive timesteps differ), computing L_inf, L2, relative L2,
- * RMS error, and tolerance budget percentage.
+ * Compare on every knot of both piecewise-linear curves inside the common
+ * domain. A fine-grid extremum may occur between consecutive reference times.
  */
 export function alignAndCompareSeries(
   baseline: { readonly x: readonly number[]; readonly y: readonly number[] },
   candidate: { readonly x: readonly number[]; readonly y: readonly number[] },
   options: SeriesComparisonOptions = {},
 ): SeriesComparisonOutput | null {
-  const base = sortAndDedupePairs(baseline.x, baseline.y);
-  const cand = sortAndDedupePairs(candidate.x, candidate.y);
-  if (base.x.length === 0 || cand.x.length === 0) return null;
-
+  const base = baseline;
+  const cand = candidate;
+  if (!validSamples(base) || !validSamples(cand)) return null;
+  const atol = options.atol ?? null;
+  const rtol = options.rtol ?? 0;
+  if ((atol !== null && (!Number.isFinite(atol) || atol < 0)) || !Number.isFinite(rtol) || rtol < 0) return null;
   const domainStart = Math.max(base.x[0]!, cand.x[0]!);
-  const domainEnd = Math.min(base.x[base.x.length - 1]!, cand.x[cand.x.length - 1]!);
-  if (!Number.isFinite(domainStart) || !Number.isFinite(domainEnd) || domainEnd < domainStart) {
-    return null;
-  }
+  const domainEnd = Math.min(base.x.at(-1)!, cand.x.at(-1)!);
+  const scalar = base.x.length === 1 && cand.x.length === 1;
+  if (domainEnd < domainStart || (!scalar && domainEnd === domainStart)) return null;
 
-  // Evaluate norms, tolerance budget, worstIndex, and pass/fail over the FULL overlapping grid
-  // BEFORE downsampling points for chart display.
-  let fullXGrid = base.x.filter((x) => x >= domainStart - 1e-18 && x <= domainEnd + 1e-18);
-  if (fullXGrid.length === 0) {
-    fullXGrid = [domainStart];
+  // Linear merge preserves physically distinct times even below 1e-18 s.
+  const fullXGrid: number[] = [];
+  let iBase = 0;
+  let iCand = 0;
+  while (iBase < base.x.length || iCand < cand.x.length) {
+    const x = Math.min(base.x[iBase] ?? Infinity, cand.x[iCand] ?? Infinity);
+    if (x > domainEnd) break;
+    if (x >= domainStart) fullXGrid.push(x);
+    if (x === base.x[iBase]) iBase++;
+    if (x === cand.x[iCand]) iCand++;
   }
 
   const fullBaselineY: number[] = [];
@@ -428,20 +374,17 @@ export function alignAndCompareSeries(
 
   let maxAbsError = 0;
   let worstIndex: number | null = null;
-  let sumSqErr = 0;
-  let sumSqBase = 0;
+  let l2Error = 0;
+  let baseL2 = 0;
   let maxBudgetRatio: number | null = null;
-  let passed: boolean | null =
-    options.atol !== undefined && options.atol !== null ? true : null;
-
-  const atol = options.atol ?? null;
-  const rtol = options.rtol ?? 0;
+  let passed: boolean | null = atol === null ? null : true;
 
   for (let i = 0; i < fullXGrid.length; i += 1) {
     const x = fullXGrid[i]!;
     const by = interpolateLinear(base.x, base.y, x);
     const cy = interpolateLinear(cand.x, cand.y, x);
     const delta = cy - by;
+    if (!Number.isFinite(delta)) return null;
     const absErr = Math.abs(delta);
     fullBaselineY.push(by);
     fullCandidateY.push(cy);
@@ -451,11 +394,12 @@ export function alignAndCompareSeries(
       maxAbsError = absErr;
       worstIndex = i;
     }
-    sumSqErr += absErr * absErr;
-    sumSqBase += by * by;
+    l2Error = Math.hypot(l2Error, absErr);
+    baseL2 = Math.hypot(baseL2, by);
 
-    if (atol !== null && Number.isFinite(atol) && atol >= 0 && Number.isFinite(rtol) && rtol >= 0) {
+    if (atol !== null) {
       const allowed = atol + rtol * Math.abs(by);
+      if (!Number.isFinite(allowed)) return null;
       if (absErr > allowed) {
         passed = false;
       }
@@ -470,19 +414,14 @@ export function alignAndCompareSeries(
     }
   }
 
-  const l2Error = Math.sqrt(sumSqErr);
-  const baseL2 = Math.sqrt(sumSqBase);
-  const relL2Error = baseL2 > 0 ? l2Error / baseL2 : null;
-  const rmsError = Math.sqrt(sumSqErr / fullXGrid.length);
-  const toleranceBudgetPct =
-    maxBudgetRatio === null
-      ? null
-      : Number.isFinite(maxBudgetRatio)
-        ? Math.round(maxBudgetRatio * 1000) / 10
-        : 999.9;
+  if (!Number.isFinite(l2Error) || !Number.isFinite(baseL2)) return null;
+  const relL2Error = baseL2 > 0 && Number.isFinite(l2Error / baseL2) ? l2Error / baseL2 : null;
+  const rmsError = l2Error / Math.sqrt(fullXGrid.length);
+  const toleranceBudgetPct = maxBudgetRatio !== null && Number.isFinite(maxBudgetRatio * 1000)
+    ? Math.round(maxBudgetRatio * 1000) / 10 : null;
 
   // Downsample only the chart display arrays if the full grid exceeds maxPoints
-  const maxPoints = Math.max(2, options.maxPoints ?? 400);
+  const maxPoints = Math.max(2, Math.floor(options.maxPoints ?? 400));
   let xValues: number[] = fullXGrid;
   let baselineY: number[] = fullBaselineY;
   let candidateY: number[] = fullCandidateY;
@@ -536,68 +475,52 @@ export function alignAndCompareSeries(
 }
 
 /**
- * Computes observed convergence order p from (paramValue, error) points where smaller
- * paramValue represents finer resolution (e.g. dt = 40 -> 20 -> 10 fs or h = 1/8 -> 1/16 -> 1/32).
- * Uses least-squares slope in log10-log10 space and detects roundoff plateaus cleanly.
+ * Fit log(error) against log(step) with one median per resolution.
+ * Exact zeros are valid observations, but they have no logarithm.
  */
 export function computeObservedConvergenceOrder(
   points: readonly ConvergenceInputPoint[],
 ): ConvergenceOrderOutput {
-  const valid = points
-    .filter(
-      (p) =>
-        Number.isFinite(p.paramValue) &&
-        p.paramValue > 0 &&
-        Number.isFinite(p.error) &&
-        p.error >= 0,
-    )
-    .sort((a, b) => b.paramValue - a.paramValue); // Coarsest -> finest
-
-  if (valid.length < 2) {
-    return { observedOrderP: null, segmentOrders: [], plateauDetected: false };
+  const repeats = new Map<number, number[]>();
+  for (const { paramValue, error } of points) {
+    if (!Number.isFinite(paramValue) || paramValue <= 0 || !Number.isFinite(error) || error < 0) continue;
+    const values = repeats.get(paramValue) ?? [];
+    values.push(error);
+    repeats.set(paramValue, values);
   }
+  const resolutions = [...repeats].sort(([a], [b]) => b - a).map(([step, values]) => {
+    values.sort((a, b) => a - b);
+    const mid = Math.floor(values.length / 2);
+    const lower = values[Math.floor((values.length - 1) / 2)]!;
+    const error = lower + (values[mid]! - lower) / 2;
+    return { x: Math.log(step), y: error > 0 ? Math.log(error) : null };
+  });
 
-  const FLOOR = 1e-16;
   const segmentOrders: number[] = [];
-  for (let i = 0; i < valid.length - 1; i += 1) {
-    const coarse = valid[i]!;
-    const fine = valid[i + 1]!;
-    const logH = Math.log(coarse.paramValue / fine.paramValue);
-    if (logH <= 1e-12) continue;
-    const eCoarse = Math.max(coarse.error, FLOOR);
-    const eFine = Math.max(fine.error, FLOOR);
-    const p = Math.log(eCoarse / eFine) / logH;
-    if (Number.isFinite(p)) {
-      segmentOrders.push(Math.round(p * 1000) / 1000);
-    }
+  let lastSegment: number | null = null;
+  for (let i = 1; i < resolutions.length; i++) {
+    const coarse = resolutions[i - 1]!;
+    const fine = resolutions[i]!;
+    const logH = coarse.x - fine.x;
+    lastSegment = coarse.y !== null && fine.y !== null && logH > 1e-12
+      ? (coarse.y - fine.y) / logH : null;
+    if (lastSegment !== null) segmentOrders.push(Math.round(lastSegment * 1000) / 1000);
   }
 
-  // Ordinary least squares slope of log(error) vs log(paramValue)
-  const xs = valid.map((pt) => Math.log(pt.paramValue));
-  const ys = valid.map((pt) => Math.log(Math.max(pt.error, FLOOR)));
-  const meanX = xs.reduce((a, b) => a + b, 0) / xs.length;
-  const meanY = ys.reduce((a, b) => a + b, 0) / ys.length;
+  const positive = resolutions.filter((p): p is { x: number; y: number } => p.y !== null);
+  const meanX = positive.reduce((sum, p) => sum + p.x, 0) / (positive.length || 1);
+  const meanY = positive.reduce((sum, p) => sum + p.y, 0) / (positive.length || 1);
   let num = 0;
   let den = 0;
-  for (let i = 0; i < xs.length; i += 1) {
-    const dx = xs[i]! - meanX;
-    num += dx * (ys[i]! - meanY);
+  for (const p of positive) {
+    const dx = p.x - meanX;
+    num += dx * (p.y - meanY);
     den += dx * dx;
   }
-  const slope = den > 1e-15 ? num / den : null;
-  const observedOrderP =
-    slope !== null && Number.isFinite(slope) ? Math.round(slope * 1000) / 1000 : null;
-
-  const lastSeg = segmentOrders.length > 0 ? segmentOrders[segmentOrders.length - 1]! : null;
-  const plateauDetected =
-    lastSeg !== null &&
-    lastSeg < 0.35 &&
-    valid[valid.length - 1]!.error > FLOOR * 10;
-
   return {
-    observedOrderP,
+    observedOrderP: den > 1e-15 ? Math.round((num / den) * 1000) / 1000 : null,
     segmentOrders,
-    plateauDetected,
+    plateauDetected: lastSegment !== null && Math.abs(lastSegment) < 0.35,
   };
 }
 

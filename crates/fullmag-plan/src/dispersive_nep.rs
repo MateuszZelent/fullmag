@@ -1,12 +1,14 @@
 use fullmag_ir::{
     BackendPlanIR, BackendTarget, DispersiveNepEquilibriumIR, DispersiveNepParametersIR,
     DynamicsIR, EigenDampingPolicyIR, EigenNormalizationIR, EigenOperatorConfigIR, EigenOperatorIR,
-    EigenTargetIR, EquilibriumMechanicalStateIR, EquilibriumSourceIR, ExecutionPlanIR,
-    ExecutionPrecision, KSamplingIR, MechanicalBoundaryConditionIR, MeshIR, ProblemIR, SamplingIR,
-    SpinWaveBoundaryConditionIR, SpinWaveBoundaryConfigIR, SpinWaveBoundaryKindIR, StudyIR,
+    EigenTargetIR, EnergyTermIR, EquilibriumMechanicalStateIR, EquilibriumSourceIR,
+    ExecutionPlanIR, ExecutionPrecision, KSamplingIR, MagnetostaticBoundaryConditionIR,
+    MechanicalBoundaryConditionIR, MeshIR, ProblemIR, RequestedFemDemagIR, ResolvedFemDemagIR,
+    SamplingIR, SpinWaveBoundaryConditionIR, SpinWaveBoundaryConfigIR, SpinWaveBoundaryKindIR,
+    StudyIR,
 };
 
-use crate::{fem, PlanError};
+use crate::{PlanError, fem, mesh};
 use std::collections::BTreeSet;
 
 pub(crate) const RELAX_HANDOFF: &str = "stage_handoff:previous_relax";
@@ -83,26 +85,43 @@ pub(crate) fn plan_fem_dispersive_nep(
             producer: None,
         });
     }
-    let include_demag = problem
-        .energy_terms
-        .iter()
-        .any(|term| matches!(term, fullmag_ir::EnergyTermIR::Demag { .. }));
-    if !periodic_pairs.is_empty() && include_demag {
-        return Err(reject(
-            "periodic finite_elastic_slab requires demagnetization to be disabled",
-        ));
-    }
-    let spin_wave_bc = if periodic_pairs.is_empty() {
-        SpinWaveBoundaryConditionIR::default()
+    let demag_request = carrier.energy_terms.iter_mut().rev().find_map(|term| {
+        if let EnergyTermIR::Demag { realization } = term {
+            Some(realization)
+        } else {
+            None
+        }
+    });
+    let include_demag = demag_request.is_some();
+    let is_periodic = !periodic_pairs.is_empty();
+    let periodic_demag_request = if let Some(realization) = demag_request.filter(|_| is_periodic) {
+        let requested = *realization;
+        if !matches!(
+            requested,
+            RequestedFemDemagIR::Auto | RequestedFemDemagIR::PoissonDirichlet
+        ) {
+            return Err(reject(
+                "periodic finite_elastic_slab demagnetization requires auto or poisson_dirichlet on the outer airbox",
+            ));
+        }
+        *realization = RequestedFemDemagIR::PoissonDirichlet;
+        Some(requested)
     } else {
+        None
+    };
+    let (periodic_spin_wave_kind, magnetostatic_bc) =
+        periodic_nep_boundary(is_periodic && include_demag, nep.k_vector);
+    let spin_wave_bc = if is_periodic {
         SpinWaveBoundaryConditionIR::Config(SpinWaveBoundaryConfigIR {
-            kind: SpinWaveBoundaryKindIR::Floquet,
+            kind: periodic_spin_wave_kind,
             boundary_pair_id: None,
             pair_ids: periodic_pairs.clone(),
             phase_convention: Default::default(),
             surface_anisotropy_ks: None,
             surface_anisotropy_axis: None,
         })
+    } else {
+        SpinWaveBoundaryConditionIR::default()
     };
     carrier.study = StudyIR::Eigenmodes {
         dynamics: dynamics.clone(),
@@ -123,7 +142,7 @@ pub(crate) fn plan_fem_dispersive_nep(
         normalization: EigenNormalizationIR::UnitL2,
         damping_policy: EigenDampingPolicyIR::Include,
         spin_wave_bc,
-        magnetostatic_bc: Default::default(),
+        magnetostatic_bc,
         mode_tracking: None,
         include_mechanics: true,
         equilibrium_mechanics: None,
@@ -152,6 +171,20 @@ pub(crate) fn plan_fem_dispersive_nep(
     }
     let periodic_axes = validate_bloch_cell(&fem.mesh, &periodic_pairs, nep.k_vector)
         .map_err(|reason| reject(&reason))?;
+    if periodic_demag_request.is_some() {
+        if periodic_axes == 0x7 {
+            return Err(reject(
+                "requires a nonperiodic outer airbox boundary for demagnetization",
+            ));
+        }
+        if fem.demag_realization != Some(ResolvedFemDemagIR::PoissonDirichlet)
+            || fem.air_box_config.is_none()
+        {
+            return Err(reject(
+                "requires a resolved Dirichlet airbox for periodic demagnetization",
+            ));
+        }
+    }
     if mechanics.boundary_conditions.iter().any(|bc| {
         !matches!(
             bc,
@@ -189,7 +222,35 @@ pub(crate) fn plan_fem_dispersive_nep(
         "Dispersive NEP: requested_device={}, resolved_device=cpu, requested_engine={:?}, resolved_engine=slepc_real_eps_rational, provider=finite_elastic_slab, periodic_axis_mask={periodic_axes:#x}",
         crate::util::runtime_device_request(problem).unwrap_or("auto"), nep.engine
     ));
+    if let Some(requested) = periodic_demag_request {
+        plan.provenance.notes.push(format!(
+            "Dispersive NEP magnetostatics: requested_demag={requested:?}, resolved_demag=poisson_dirichlet, dynamic_boundary={magnetostatic_bc:?}, static_k=[0,0,0]"
+        ));
+    }
     Ok(plan)
+}
+
+fn periodic_nep_boundary(
+    periodic_demag: bool,
+    k: [f64; 3],
+) -> (SpinWaveBoundaryKindIR, MagnetostaticBoundaryConditionIR) {
+    if !periodic_demag {
+        return (
+            SpinWaveBoundaryKindIR::Floquet,
+            MagnetostaticBoundaryConditionIR::Open,
+        );
+    }
+    if k == [0.0; 3] {
+        (
+            SpinWaveBoundaryKindIR::Periodic,
+            MagnetostaticBoundaryConditionIR::PeriodicAirboxK0,
+        )
+    } else {
+        (
+            SpinWaveBoundaryKindIR::Floquet,
+            MagnetostaticBoundaryConditionIR::FloquetAirbox,
+        )
+    }
 }
 
 // The Cartesian seams used by the coupled pencil must also constrain the
@@ -206,35 +267,7 @@ fn validate_bloch_cell(mesh: &MeshIR, pair_ids: &[String], k: [f64; 3]) -> Resul
             "requires mechanical periodic pairs matching all realized magnetic mesh seams".into(),
         );
     }
-    let mut mask = 0u32;
-    for id in selected {
-        let translation = mesh
-            .periodic_boundary_pairs
-            .iter()
-            .find(|pair| pair.pair_id == id)
-            .and_then(|pair| pair.translation)
-            .ok_or_else(|| format!("periodic pair '{id}' has no lattice translation"))?;
-        let magnitude = translation.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
-        if magnitude == 0.0 || translation.iter().any(|x| !x.is_finite()) {
-            return Err(format!(
-                "periodic pair '{id}' has an invalid lattice translation"
-            ));
-        }
-        let tolerance = 1.0e-6 * magnitude;
-        let mut axes = translation
-            .iter()
-            .enumerate()
-            .filter(|(_, x)| x.abs() > tolerance);
-        let Some((axis, _)) = axes.next() else {
-            return Err(format!("periodic pair '{id}' has no Cartesian axis"));
-        };
-        if axes.next().is_some() || mask & (1 << axis) != 0 {
-            return Err(format!(
-                "periodic pair '{id}' must supply a distinct Cartesian axis"
-            ));
-        }
-        mask |= 1 << axis;
-    }
+    let mask = mesh::cartesian_periodic_axis_mask(mesh)?;
     if k.iter()
         .enumerate()
         .any(|(axis, component)| *component != 0.0 && mask & (1 << axis) == 0)
@@ -248,6 +281,33 @@ fn validate_bloch_cell(mesh: &MeshIR, pair_ids: &[String], k: [f64; 3]) -> Resul
 mod tests {
     use super::*;
     use fullmag_ir::{MeshPeriodicBoundaryPairIR, MeshPeriodicNodePairIR};
+
+    #[test]
+    fn dispersive_nep_uses_a_bloch_airbox_for_either_nonzero_sign() {
+        for kx in [-2.0e6, 2.0e6] {
+            assert_eq!(
+                periodic_nep_boundary(true, [kx, 0.0, 0.0]),
+                (
+                    SpinWaveBoundaryKindIR::Floquet,
+                    MagnetostaticBoundaryConditionIR::FloquetAirbox
+                )
+            );
+        }
+        assert_eq!(
+            periodic_nep_boundary(true, [0.0; 3]),
+            (
+                SpinWaveBoundaryKindIR::Periodic,
+                MagnetostaticBoundaryConditionIR::PeriodicAirboxK0
+            )
+        );
+        assert_eq!(
+            periodic_nep_boundary(false, [2.0e6, 0.0, 0.0]),
+            (
+                SpinWaveBoundaryKindIR::Floquet,
+                MagnetostaticBoundaryConditionIR::Open
+            )
+        );
+    }
 
     #[test]
     fn dispersive_nep_requires_matched_cartesian_bloch_seams() {

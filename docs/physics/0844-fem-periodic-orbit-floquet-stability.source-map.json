@@ -7,7 +7,7 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "documented",
-      "reason": "Ograniczony tor HBM S2 w sektorze Q=0."
+      "reason": "Native FEM CPU P1 FP64 dla HBM 2A/2B przy Γ, periodycznej wymuszonej 2B przy signed Q oraz TW-Bloch 2A z odrębnymi regułami harmonicznych."
     },
     {
       "solver": "FEM",
@@ -116,6 +116,39 @@
       "sources": [
         "hill-core",
         "tw-field"
+      ]
+    },
+    {
+      "id": "floquet-periodic-cell-bloch",
+      "symbols": [
+        "delta",
+        "mstar",
+        "Q",
+        "W",
+        "eta-h",
+        "r",
+        "t",
+        "h"
+      ],
+      "sources": [
+        "hill-core",
+        "fem-orbit-field"
+      ]
+    },
+    {
+      "id": "floquet-periodic-cell-seam",
+      "symbols": [
+        "Q",
+        "R",
+        "C-Q",
+        "xi-h",
+        "K-Q",
+        "M-Q"
+      ],
+      "sources": [
+        "fem-orbit-prepare",
+        "fem-orbit-field",
+        "native-floquet-abi"
       ]
     }
   ],
@@ -314,8 +347,8 @@
     },
     {
       "id": "Q",
-      "latex": "$Q$",
-      "meaning": "Osiowa liczba falowa modulacji.",
+      "latex": "$\\mathbf Q$",
+      "meaning": "Signed kartezjański wektor Blocha w rozpiętości aktywnych period-pair; w TW 2A osiowy.",
       "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
     },
     {
@@ -323,6 +356,42 @@
       "latex": "$k_0$",
       "meaning": "Osiowa liczba falowa nośnej.",
       "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "R",
+      "latex": "$\\mathbf R_a$",
+      "meaning": "Rzeczywista translacja pary period-pair komórki źródłowej.",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "C-Q",
+      "latex": "$C(\\mathbf Q)$",
+      "meaning": "Dyskretne nodalne rozszerzenie fazy Blocha od reprezentantów do pełnych węzłów P1.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "K-Q",
+      "latex": "$K_{\\mathbf Q}=C^H K C$",
+      "meaning": "Dyskretna P1 macierz wymiany po projekcji pełnego nodalnego operatora przez C(Q).",
+      "si_unit": "Zgodnie z formą źródłową"
+    },
+    {
+      "id": "M-Q",
+      "latex": "$M_{\\mathbf Q}=C^H M C$",
+      "meaning": "Dyskretna P1 masa Ms po projekcji pełnego nodalnego operatora przez C(Q).",
+      "si_unit": "Zgodnie z formą źródłową"
+    },
+    {
+      "id": "r",
+      "latex": "$\\mathbf r$",
+      "meaning": "Położenie węzła albo reprezentanta klasy period-pair.",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "D-Q",
+      "latex": "$D_{\\mathbf Q}$",
+      "meaning": "Ciągła kowariantna pochodna obwiedni $\\nabla-\\mathrm i\\mathbf Q$.",
+      "si_unit": "$\\mathrm{m^{-1}}$"
     }
   ],
   "sources": [
@@ -330,7 +399,7 @@
       "id": "hill-core",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
       "symbol": "solve_floquet_hill",
-      "responsibility": "Składa i certyfikuje operator wariacyjny i widmo Hilla."
+      "responsibility": "Składa full Gilbert variational operator i certyfikuje widmo Hilla; odróżnia niezależny Q periodycznej 2B od Q+h k0 fali TW 2A."
     },
     {
       "id": "fem-field",
@@ -373,6 +442,30 @@
       "path": "examples/validation/fem_floquet_waveguide_bloch_exchange.py",
       "symbol": "study",
       "responsibility": "Porównuje wstęgi fali biegnącej z widmem analitycznym."
+    },
+    {
+      "id": "fem-orbit-field",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
+      "symbol": "evaluate_periodic_cell_bloch",
+      "responsibility": "Buduje rzeczywiste dyskretne P1 C(Q)^H K C(Q) i C(Q)^H M C(Q), a dla lokalnych pól liczy wariację pełnego operatora źródła."
+    },
+    {
+      "id": "native-floquet-abi",
+      "path": "backends/fem/src/frequency_domain/floquet_hill_abi.cpp",
+      "symbol": "fullmag_fem_backend_solve_periodic_floquet_hill_v1",
+      "responsibility": "Wiąże request v1, pełną periodyczną orbitę 2B, signed Q i certyfikat bit7 na tym samym FEM handle."
+    },
+    {
+      "id": "native-driven-abi",
+      "path": "backends/fem/src/frequency_domain/driven_orbit_abi.cpp",
+      "symbol": "fullmag_fem_backend_trace_driven_orbit_v1",
+      "responsibility": "Rozwija zredukowane periodyczne klasy source HBM do pełnej próbki Gamma-seam-equal."
+    },
+    {
+      "id": "fem-orbit-prepare",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
+      "symbol": "prepare_periodic_cell_bloch",
+      "responsibility": "Waliduje signed Q względem translacji period-pair i składa dyskretne nodalne P1 C(Q)^H K C(Q) oraz C(Q)^H M C(Q)."
     }
   ],
   "public_api": {
@@ -382,8 +475,8 @@
         "type": "str",
         "default": "required",
         "si_unit": "$1$",
-        "validation": "Niepusty identyfikator wcześniejszego etapu HBM lub TW-Bloch-S2 2A.",
-        "meaning": "Źródło okresowego stanu FEM.",
+        "validation": "Niepusty identyfikator wcześniejszego etapu HBM, TW-Bloch-S2 2A albo wymuszonej periodycznej orbity HBM 2B.",
+        "meaning": "Źródło okresowego stanu FEM. Dla 2B natywny runner ponownie wiąże pełne RF quadratures, fingerprint fizyki, dokładną MeshIR i `periodic_mesh_certificate_v6`.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.orbit_stage_id"
       },
@@ -402,8 +495,8 @@
         "type": "Sequence[Sequence[float]]",
         "default": "[(0, 0, 0)]",
         "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
-        "validation": "Osiowe skończone wektory w geometrii TW. Skończona domena HBM przyjmuje jedną próbkę Q=0.",
-        "meaning": "Sektor zaburzenia.",
+        "validation": "2A TW: skończone osiowe Q w geometrii falowodu. Skończone HBM: pojedyncze Q=0. Wymuszona periodyczna 2B: skończone signed kartezjańskie Q w rozpiętości translacji aktywnego period-pair; każde Q używa pełnego nodalnego $C(Q)$ na tej samej komórce P1 co źródło.",
+        "meaning": "Niezależny sektor zaburzenia; w 2B Q pozostaje stałe dla wszystkich harmonicznych czasowych.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.modulation_q_grid"
       },
@@ -433,7 +526,7 @@
         "default": "1e-06",
         "si_unit": "$1$",
         "validation": "(0, 1e-2].",
-        "meaning": "Tolerancja neutralnej modulacji autonomicznej.",
+        "meaning": "Tolerancja neutralnego mnożnika wyłącznie dla autonomicznej 2A przy Q=0. Wymuszona 2B nigdy nie żąda mnożnika Goldstone'a, także w Γ.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.goldstone_multiplier_tol"
       }

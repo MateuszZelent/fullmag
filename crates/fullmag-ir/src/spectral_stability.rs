@@ -82,10 +82,14 @@ impl FloquetStabilityParametersIR {
             errors.push("floquet_stability requires a nonempty finite modulation_q_grid".into());
         }
         if self.modulation_q_grid.iter().flatten().any(|q| *q != 0.0)
-            && self.orbit_method != Some(crate::NonlinearOrbitMethodIR::TwBlochS2)
+            && !matches!(
+                self.orbit_method,
+                Some(crate::NonlinearOrbitMethodIR::HbmS2)
+                    | Some(crate::NonlinearOrbitMethodIR::TwBlochS2)
+            )
         {
             errors.push(
-                "floquet_stability nonzero modulation_q_grid requires a tw_bloch_s2 source orbit"
+                "floquet_stability nonzero modulation_q_grid requires an explicitly pinned hbm_s2 or tw_bloch_s2 source orbit"
                     .into(),
             );
         }
@@ -112,7 +116,7 @@ mod tests {
     use crate::NonlinearOrbitMethodIR;
 
     #[test]
-    fn floquet_q0_keeps_legacy_ir_and_nonzero_q_requires_tw_method() {
+    fn floquet_q0_keeps_legacy_ir_and_nonzero_q_requires_a_pinned_orbit_method() {
         let legacy: FloquetStabilityParametersIR = serde_json::from_value(serde_json::json!({
             "orbit_stage_id": "orbit",
             "modulation_q_grid": [[0.0, 0.0, 0.0]]
@@ -127,7 +131,7 @@ mod tests {
         }))
         .expect("finite Q vector is syntactically valid");
         assert!(nonzero.validate().unwrap_err().iter().any(|error| {
-            error.contains("nonzero modulation_q_grid requires a tw_bloch_s2 source orbit")
+            error.contains("nonzero modulation_q_grid requires an explicitly pinned")
         }));
 
         let tw: FloquetStabilityParametersIR = serde_json::from_value(serde_json::json!({
@@ -145,7 +149,8 @@ mod tests {
             "modulation_q_grid": [[1.0, 0.0, 0.0]]
         }))
         .expect("HBM method is part of the typed IR");
-        assert!(hbm.validate().is_err());
+        assert_eq!(hbm.orbit_method, Some(NonlinearOrbitMethodIR::HbmS2));
+        assert!(hbm.validate().is_ok());
     }
 }
 

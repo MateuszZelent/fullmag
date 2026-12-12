@@ -989,6 +989,13 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
   };
 }
 
+export function hasEnergyRatioAssertion(assertions: readonly ScenarioAssertion[]): boolean {
+  return assertions.some((assertion) =>
+    (assertion.kind === "numeric.close" || assertion.kind === "parity.close") &&
+    assertion.actual.artifact === "observables.json" && assertion.actual.field === "energy_ratio_R",
+  );
+}
+
 export function hasOracleParityAssertions(assertions: readonly ScenarioAssertion[]): boolean {
   return assertions.some(
     (assertion) =>

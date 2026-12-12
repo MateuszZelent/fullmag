@@ -122,7 +122,7 @@ siatki kończą planowanie błędem.
 
 | Tor | Zakres |
 | --- | --- |
-| FEM CPU | HBM-S2 i PALC po częstotliwości dla małej siatki FEM P1 w FP64. |
+| FEM CPU | HBM-S2 i PALC po częstotliwości na małej siatce FEM P1 w FP64, w skończonej geometrii lub komórce o zgodnych kartezjańskich szwach okresowych. |
 | FEM GPU | Niedostępny dla `driven_frc`. |
 | FDM CPU | Niedostępny dla `driven_frc`. |
 | FDM GPU | Niedostępny dla `driven_frc`. |
@@ -133,8 +133,8 @@ siatki kończą planowanie błędem.
 
 | Etap | FEM CPU | FEM GPU, FDM CPU, FDM GPU |
 | --- | --- | --- |
-| `floquet_stability` | Natywny P1 FP64, skończona domena HBM w sektorze $Q=0$ dla 2A i 2B oraz osiowe sektory Blocha dla ukończonego falowodu TW-Bloch-S2 2A. Rozmiar macierzy Hilla jest ograniczony. | Niedostępne. |
-| `dispersive_nep` | Natywny P1 FP64, skończona pasywna domena sprężysta oraz komórka okresowa bez demagnetyzacji z wektorem $\mathbf k$ na zgodnych osiach magnetycznych i sprężystych. Rozszerzenie wymierne SLEPc EPS i certyfikat operatora Schura. | Niedostępne. |
+| `floquet_stability` | Natywny P1 FP64, skończona domena HBM przy $Q=0$, osiowe sektory Blocha dla ukończonego falowodu TW-Bloch-S2 2A oraz sektory Blocha na osiach okresowych wymuszonej komórki HBM-S2 2B. W periodycznym sektorze $Q\ne0$ dla 2B obowiązuje zakres pól podany w nocie 0844. Rozmiar macierzy Hilla jest ograniczony. | Niedostępne. |
+| `dispersive_nep` | Natywny P1 FP64, skończona pasywna domena sprężysta oraz komórka okresowa z wektorem $\mathbf k$ na zgodnych osiach magnetycznych i sprężystych. Periodyczna demagnetyzacja korzysta z rozwiązania Poissona Blocha z warunkiem Dirichleta na nieperiodycznej granicy airboxu. Rozszerzenie wymierne SLEPc EPS i certyfikat operatora Schura. | Niedostępne. |
 
 Jawna intencja urządzenia i silnika pozostaje w planie i wynikach obu etapów.
 Wzory, warunki i przypadki weryfikacyjne zawierają

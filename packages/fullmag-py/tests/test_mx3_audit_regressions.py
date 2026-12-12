@@ -41,6 +41,93 @@ def _setup(extra: str) -> str:
     )
 
 
+class TestMx3StageUpdates(unittest.TestCase):
+    def test_equal_uniform_reset_and_damping_are_captured_at_the_second_run(self) -> None:
+        result = translate_mx3(_setup(
+            "m = Uniform(1, 0, 0.1)\nalpha = 1\nRun(1e-9)\n"
+            "m = Uniform(1, 0, 0.1)\nalpha = 0\nRun(1e-9)\n"
+        ))
+        self.assertTrue(result.runnable, result.blockers)
+        self.assertEqual(result.unsupported, [])
+        self.assertEqual(result.script.count("body.m = fm.texture.uniform("), 2)
+        if _HAS_IR_LOADER:
+            loaded = load_problem_from_script(
+                Path("energy_reset.py"), source_bytes=result.script.encode(), lightweight_assets=True,
+            )
+            first, second = loaded.stages
+            self.assertEqual([s.default_until_seconds for s in loaded.stages], [1e-9, 1e-9])
+            self.assertEqual([s.problem.magnets[0].material.alpha for s in loaded.stages], [1.0, 0.0])
+            self.assertEqual(first.magnetization_assignments, ())
+            reset, = second.magnetization_assignments
+            self.assertEqual(reset.object_id, "body")
+            self.assertEqual(reset.initializer, first.problem.magnets[0].m0)
+            self.assertEqual(reset.initializer.params["direction"], [1.0, 0.0, 0.1])
+            ir = loaded.to_ir(
+                requested_backend="fdm", execution_mode="extended", execution_precision="double",
+                include_geometry_assets=False,
+            )
+            nodes = ir["problem_meta"]["runtime_metadata"]["study_pipeline"]["nodes"]
+            payloads = [node["payload"] for node in nodes]
+            self.assertEqual(payloads[0]["gilbert_damping_by_object"], {"body": 1.0})
+            self.assertNotIn("magnetization_assignments", payloads[0])
+            self.assertEqual(
+                payloads[1]["magnetization_assignments"]["assignments"][0]["initializer"],
+                reset.initializer.to_ir(),
+            )
+
+    def test_damping_restoration_without_a_spurious_magnetization_reset(self) -> None:
+        result = translate_mx3(_setup(
+            "Run(1e-9)\nalpha = 0\nRun(1e-9)\n"
+            "m.Set(Uniform(0, 1, 0))\nTableSave()\nalpha = 0.02\nRun(1e-9)\nRun(1e-9)\n"
+        ))
+        self.assertEqual(
+            [(item["symbol"], item["status"]) for item in result.unsupported], [("TableSave", "partial")]
+        )
+        self.assertEqual(result.script.count("body.m = fm.texture.uniform("), 2)
+        self.assertEqual(result.script.count("body.alpha = "), 3)
+        if _HAS_IR_LOADER:
+            loaded = load_problem_from_script(
+                Path("restore_damping.py"), source_bytes=result.script.encode(), lightweight_assets=True,
+            )
+            self.assertEqual(
+                [s.problem.magnets[0].material.alpha for s in loaded.stages],
+                [0.02, 0.0, 0.02, 0.02],
+            )
+            self.assertEqual([len(s.magnetization_assignments) for s in loaded.stages], [0, 0, 1, 0])
+            reset, = loaded.stages[2].magnetization_assignments
+            self.assertEqual(reset.initializer.params["direction"], [0.0, 1.0, 0.0])
+
+    def test_save_cannot_capture_a_reset_before_the_next_physical_stage(self) -> None:
+        result = translate_mx3(_setup(
+            "Run(1e-9)\nSave(m)\nm = Uniform(0, 1, 0)\nSaveAs(m, \"pending\")\nRun(1e-9)\n"
+        ))
+        self.assertEqual([item["symbol"] for item in result.unsupported], ["SaveAs"])
+        self.assertEqual(result.script.count("study.stages.add_save_state("), 1)
+        self.assertNotIn("artifact_name='pending'", result.script)
+        self.assertEqual(result.script.count("body.m = fm.texture.uniform("), 2)
+
+    def test_partial_resets_do_not_overwrite_the_initial_magnetization(self) -> None:
+        for method, target in (("SetRegion", "0"), ("SetInShape", "Circle(2e-9)")):
+            with self.subTest(method=method):
+                result = translate_mx3(_setup(
+                    f"Run(1e-9)\nm.{method}({target}, Uniform(0, 1, 0))\nRun(1e-9)\n"
+                ))
+                self.assertIn(f"m.{method}", {item["symbol"] for item in result.unsupported})
+                self.assertNotIn("fm.texture.uniform(0.0, 1.0, 0.0)", result.script)
+
+    def test_unsupported_mid_stage_changes_still_report_diagnostics(self) -> None:
+        for update, symbol in (
+            ("m = RandomMag()", "m"),
+            ("m = Uniform(0, 0, 0)", "m"),
+            ("alpha = sin(t)", "alpha"),
+            ("alpha = -0.5", "alpha"),
+            ("alpha = 0.0\nMsat = 900e3", "msat"),
+        ):
+            with self.subTest(update=update):
+                result = translate_mx3(_setup(f"Run(1e-9)\n{update}\nRun(1e-9)\n"))
+                self.assertIn(symbol, {item["symbol"] for item in result.unsupported})
+
+
 class TestMx3AuditRegressions(unittest.TestCase):
     """Targeted regression checks for PR #611 audit findings 1..12."""
 

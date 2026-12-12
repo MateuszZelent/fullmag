@@ -39,7 +39,7 @@ RUN npm run build -w @testlab/contracts \
 
 FROM builder AS test
 COPY deploy/remote-runner/start-provisioner.mjs ./deploy/remote-runner/start-provisioner.mjs
-RUN python3 -B -m unittest discover -s workers/solver/python -p test_fullmagvalid_harness.py
+RUN python3 -B -m unittest discover -s workers/solver/python -p 'test_*.py'
 RUN npm run test:solver
 
 FROM node:24-slim AS runtime

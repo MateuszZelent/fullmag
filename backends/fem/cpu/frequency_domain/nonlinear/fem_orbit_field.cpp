@@ -3,11 +3,19 @@
 #include "context.hpp"
 #include "core/fem_material_runtime.hpp"
 #include "cpu/mfem/interactions/effective_field.hpp"
+#include "cpu/mfem/interactions/exchange_field.hpp"
 #include "cpu/mfem/runtime/mfem_device.hpp"
 #include "cpu/mfem/runtime/mpi_init.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
+#include <cstdint>
+#include <limits>
+
+#if FULLMAG_HAS_MFEM_STACK
+#include <mfem.hpp>
+#endif
 
 namespace fullmag::fem::nonlinear {
 
@@ -60,6 +68,8 @@ bool FemOrbitField::prepare(std::string &error) {
 
     constexpr double mu0 = 1.2566370614359173e-6;
     magnetic_nodes_.clear();
+    orbit_nodes_.clear();
+    orbit_spin_index_by_node_.assign(nodes, std::numeric_limits<std::size_t>::max());
     weights_.clear();
     for (std::size_t i = 0; i < nodes; ++i) {
         if (ctx.mesh.magnetic_node_mask[i] == 0) {
@@ -71,8 +81,12 @@ bool FemOrbitField::prepare(std::string &error) {
             return false;
         }
         magnetic_nodes_.push_back(i);
+        orbit_spin_index_by_node_[i] = orbit_nodes_.size();
+        orbit_nodes_.push_back(i);
         weights_.push_back(weight);
     }
+    periodic_cell_ = false;
+    periodic_bloch_operator_ready_ = false;
     if (magnetic_nodes_.empty()) {
         error = "Conservative FEM orbit needs at least one magnetic node";
         return false;
@@ -117,8 +131,8 @@ bool FemOrbitField::prepare_driven(std::string &error) {
         error = "Driven FEM orbit accepts only the request RF drive; extra drives, torques, and magnetomechanics are unavailable";
         return false;
     }
-    if (ctx.frozen_spins.enabled() || !ctx.mesh.periodic_node_pairs.empty()) {
-        error = "Driven FEM orbit constraints for frozen or periodic nodes are unavailable";
+    if (ctx.frozen_spins.enabled()) {
+        error = "Driven FEM orbit constraints for frozen spins are unavailable";
         return false;
     }
     if (!std::isfinite(material.gyromagnetic_ratio) || material.gyromagnetic_ratio <= 0.0) {
@@ -139,26 +153,123 @@ bool FemOrbitField::prepare_driven(std::string &error) {
 
     constexpr double mu0 = 1.2566370614359173e-6;
     magnetic_nodes_.clear();
+    orbit_nodes_.clear();
+    orbit_spin_index_by_node_.assign(nodes, std::numeric_limits<std::size_t>::max());
     weights_.clear();
     alpha_by_spin_.clear();
+    const bool has_periodic_pairs = !ctx.mesh.periodic_node_pairs.empty();
+    const std::size_t class_count = has_periodic_pairs
+        ? static_cast<std::size_t>(ctx.mesh.periodic_reduced_node_count) : nodes;
+    if (has_periodic_pairs &&
+        (ctx.mesh.periodic_reduced_node.size() != nodes ||
+         ctx.mesh.periodic_representative_nodes.size() != class_count ||
+         class_count == 0u || ctx.mesh.periodic_map_revision == 0u ||
+         ctx.mesh.periodic_node_pairs.size() % 2u != 0u)) {
+        error = "Driven FEM periodic orbit requires a complete, revisioned period-pair class map";
+        return false;
+    }
+    std::vector<std::uint8_t> class_is_magnetic(class_count, 0u);
+    std::vector<double> class_weight(class_count, 0.0);
+    std::vector<double> class_alpha(class_count, 0.0);
+    std::vector<std::size_t> class_to_spin(class_count, std::numeric_limits<std::size_t>::max());
     bool has_damped_active_spin = false;
-    for (std::size_t i = 0; i < nodes; ++i) {
-        if (ctx.mesh.magnetic_node_mask[i] == 0) {
-            continue;
-        }
-        const double weight = mu0 * nodal_ms_mass[i] / material.gyromagnetic_ratio;
-        const double alpha = ctx.material_fields.alpha_field.empty()
-            ? material.damping : ctx.material_fields.alpha_field[i];
-        if (!std::isfinite(weight) || weight <= 0.0 || !std::isfinite(alpha) || alpha < 0.0) {
-            error = "Driven FEM orbit requires positive Ms-weighted mass and finite non-negative alpha at every magnetic node";
+    std::vector<std::size_t> class_representative(class_count);
+    for (std::size_t c = 0; c < class_count; ++c) {
+        class_representative[c] = has_periodic_pairs
+            ? static_cast<std::size_t>(ctx.mesh.periodic_representative_nodes[c]) : c;
+        if (class_representative[c] >= nodes) {
+            error = "Driven FEM periodic orbit representative is outside the mesh";
             return false;
         }
-        magnetic_nodes_.push_back(i);
-        weights_.push_back(weight);
-        alpha_by_spin_.push_back(alpha);
-        has_damped_active_spin = has_damped_active_spin || alpha > 0.0;
     }
-    if (magnetic_nodes_.empty()) {
+    for (std::size_t i = 0; i < nodes; ++i) {
+        std::size_t c = i;
+        if (has_periodic_pairs) {
+            c = static_cast<std::size_t>(ctx.mesh.periodic_reduced_node[i]);
+            if (c >= class_count) {
+                error = "Driven FEM periodic orbit node class is outside the class map";
+                return false;
+            }
+        }
+        const bool active = ctx.mesh.magnetic_node_mask[i] != 0u;
+        if (active) {
+            const double alpha = ctx.material_fields.alpha_field.empty()
+                ? material.damping : ctx.material_fields.alpha_field[i];
+            if (!std::isfinite(alpha) || alpha < 0.0) {
+                error = "Driven FEM orbit requires finite non-negative alpha at every magnetic node";
+                return false;
+            }
+            const double weight = mu0 * nodal_ms_mass[i] / material.gyromagnetic_ratio;
+            if (!std::isfinite(weight) || weight <= 0.0) {
+                error = "Driven FEM orbit requires positive Ms-weighted mass at every magnetic node";
+                return false;
+            }
+            magnetic_nodes_.push_back(i);
+            if (class_is_magnetic[c] == 0u) {
+                class_is_magnetic[c] = 1u;
+                class_alpha[c] = alpha;
+                class_weight[c] = weight;
+            } else {
+                const double scale = std::max({1.0, std::abs(class_alpha[c]), std::abs(alpha)});
+                if (std::abs(class_alpha[c] - alpha) > 256.0 *
+                        std::numeric_limits<double>::epsilon() * scale) {
+                    error = "Driven FEM periodic orbit has inconsistent Gilbert alpha within a node class";
+                    return false;
+                }
+                class_weight[c] += weight;
+            }
+            if (!std::isfinite(class_weight[c])) {
+                error = "Driven FEM periodic orbit class action overflowed";
+                return false;
+            }
+        } else if (class_is_magnetic[c] != 0u) {
+            error = "Driven FEM periodic orbit period-pair class mixes magnetic and air nodes";
+            return false;
+        }
+    }
+    if (has_periodic_pairs) {
+        for (std::size_t i = 0; i < nodes; ++i) {
+            const std::size_t c = static_cast<std::size_t>(ctx.mesh.periodic_reduced_node[i]);
+            if ((ctx.mesh.magnetic_node_mask[i] != 0u) != (class_is_magnetic[c] != 0u)) {
+                error = "Driven FEM periodic orbit period-pair class mixes magnetic and air nodes";
+                return false;
+            }
+        }
+    }
+    for (std::size_t c = 0; c < class_count; ++c) {
+        if (class_is_magnetic[c] == 0u) {
+            continue;
+        }
+        const std::size_t representative = class_representative[c];
+        if (ctx.mesh.magnetic_node_mask[representative] == 0u ||
+            (has_periodic_pairs &&
+             ctx.mesh.periodic_reduced_node[representative] != c)) {
+            error = "Driven FEM periodic orbit representative is not an active member of its node class";
+            return false;
+        }
+        const std::size_t spin = orbit_nodes_.size();
+        class_to_spin[c] = spin;
+        orbit_nodes_.push_back(representative);
+        weights_.push_back(class_weight[c]);
+        alpha_by_spin_.push_back(class_alpha[c]);
+        has_damped_active_spin = has_damped_active_spin || class_alpha[c] > 0.0;
+    }
+    for (std::size_t i = 0; i < nodes; ++i) {
+        if (ctx.mesh.magnetic_node_mask[i] == 0u) {
+            continue;
+        }
+        const std::size_t c = has_periodic_pairs
+            ? static_cast<std::size_t>(ctx.mesh.periodic_reduced_node[i]) : i;
+        if (c >= class_to_spin.size() ||
+            class_to_spin[c] == std::numeric_limits<std::size_t>::max()) {
+            error = "Driven FEM periodic orbit magnetic node has no active class";
+            return false;
+        }
+        orbit_spin_index_by_node_[i] = class_to_spin[c];
+    }
+    periodic_cell_ = has_periodic_pairs;
+    periodic_bloch_operator_ready_ = false;
+    if (magnetic_nodes_.empty() || orbit_nodes_.empty()) {
         error = "Driven FEM orbit needs at least one magnetic node";
         return false;
     }
@@ -174,14 +285,570 @@ bool FemOrbitField::prepare_driven(std::string &error) {
     return true;
 }
 
+namespace {
+using BlochComplex = std::complex<double>;
+constexpr double kBlochMu0 = 1.2566370614359173e-6;
+
+bool finite_complex(const BlochComplex &value) noexcept {
+    return std::isfinite(value.real()) && std::isfinite(value.imag());
+}
+
+bool factor_hermitian_positive_definite(
+    std::vector<BlochComplex> &matrix, std::size_t n, std::string &error)
+{
+    if (n == 0u || matrix.size() != n * n) {
+        error = "periodic Bloch Ms mass has inconsistent dimensions";
+        return false;
+    }
+    double scale = 0.0;
+    double defect = 0.0;
+    for (std::size_t i = 0u; i < n; ++i) {
+        for (std::size_t j = 0u; j < n; ++j) {
+            const BlochComplex value = matrix[i * n + j];
+            if (!finite_complex(value)) {
+                error = "periodic Bloch Ms mass contains a non-finite entry";
+                return false;
+            }
+            scale = std::max(scale, std::abs(value));
+            defect = std::max(defect,
+                std::abs(value - std::conj(matrix[j * n + i])));
+        }
+    }
+    if (!(scale > 0.0) || defect > 1.0e-10 * scale) {
+        error = "periodic Bloch Ms mass is not Hermitian to assembly tolerance";
+        return false;
+    }
+    for (std::size_t i = 0u; i < n; ++i) {
+        if (std::abs(matrix[i * n + i].imag()) > 1.0e-10 * scale) {
+            error = "periodic Bloch Ms mass has a complex diagonal";
+            return false;
+        }
+        for (std::size_t j = i + 1u; j < n; ++j) {
+            const BlochComplex average = 0.5 *
+                (matrix[i * n + j] + std::conj(matrix[j * n + i]));
+            matrix[i * n + j] = average;
+            matrix[j * n + i] = std::conj(average);
+        }
+    }
+    for (std::size_t i = 0u; i < n; ++i) {
+        for (std::size_t j = 0u; j <= i; ++j) {
+            BlochComplex value = matrix[i * n + j];
+            for (std::size_t k = 0u; k < j; ++k) {
+                value -= matrix[i * n + k] * std::conj(matrix[j * n + k]);
+            }
+            if (i == j) {
+                const double diagonal_scale = std::max(scale, std::abs(value.real()));
+                if (std::abs(value.imag()) > 1.0e-10 * diagonal_scale ||
+                    !std::isfinite(value.real()) || value.real() <= 0.0) {
+                    error = "periodic Bloch Ms mass is not positive definite";
+                    return false;
+                }
+                matrix[i * n + i] = std::sqrt(value.real());
+            } else {
+                const BlochComplex diagonal = matrix[j * n + j];
+                if (!finite_complex(diagonal) || diagonal.real() <= 0.0 ||
+                    diagonal.imag() != 0.0) {
+                    error = "periodic Bloch Ms mass Cholesky pivot is invalid";
+                    return false;
+                }
+                matrix[i * n + j] = value / diagonal.real();
+            }
+        }
+        for (std::size_t j = i + 1u; j < n; ++j) {
+            matrix[i * n + j] = BlochComplex{};
+        }
+    }
+    return true;
+}
+
+bool solve_hermitian_factor(
+    const std::vector<BlochComplex> &factor,
+    std::size_t n,
+    const std::vector<BlochComplex> &rhs,
+    std::vector<BlochComplex> &solution,
+    std::string &error)
+{
+    if (n == 0u || factor.size() != n * n || rhs.size() != n) {
+        error = "periodic Bloch Ms solve received inconsistent dimensions";
+        return false;
+    }
+    std::vector<BlochComplex> work(rhs);
+    for (std::size_t i = 0u; i < n; ++i) {
+        for (std::size_t j = 0u; j < i; ++j) {
+            work[i] -= factor[i * n + j] * work[j];
+        }
+        const double diagonal = factor[i * n + i].real();
+        if (!finite_complex(work[i]) || !std::isfinite(diagonal) || diagonal <= 0.0) {
+            error = "periodic Bloch Ms forward solve failed";
+            return false;
+        }
+        work[i] /= diagonal;
+    }
+    solution.assign(n, BlochComplex{});
+    for (std::size_t reverse = 0u; reverse < n; ++reverse) {
+        const std::size_t i = n - 1u - reverse;
+        for (std::size_t j = i + 1u; j < n; ++j) {
+            work[i] -= std::conj(factor[j * n + i]) * solution[j];
+        }
+        const double diagonal = factor[i * n + i].real();
+        if (!finite_complex(work[i]) || !std::isfinite(diagonal) || diagonal <= 0.0) {
+            error = "periodic Bloch Ms backward solve failed";
+            return false;
+        }
+        solution[i] = work[i] / diagonal;
+    }
+    return std::all_of(solution.begin(), solution.end(), finite_complex);
+}
+} // namespace
+
+bool FemOrbitField::prepare_periodic_cell_bloch(
+    const double q_xyz_rad_per_m[3], std::string &error)
+{
+    auto &ctx = context_;
+    periodic_bloch_operator_ready_ = false;
+    periodic_bloch_exchange_.clear();
+    periodic_bloch_mass_cholesky_.clear();
+    if (!periodic_cell_ || q_xyz_rad_per_m == nullptr ||
+        ctx.mesh.periodic_node_pairs.empty() ||
+        ctx.mesh.periodic_node_pairs.size() % 2u != 0u ||
+        ctx.mesh.periodic_reduced_node.size() != ctx.mesh.n_nodes ||
+        ctx.mesh.nodes_xyz.size() != 3u * static_cast<std::size_t>(ctx.mesh.n_nodes)) {
+        error = "periodic-cell Bloch Floquet requires a complete P1 period-pair mesh";
+        return false;
+    }
+    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+        if (!std::isfinite(q_xyz_rad_per_m[axis])) {
+            error = "periodic-cell Bloch Q must be a finite signed Cartesian vector in rad/m";
+            return false;
+        }
+        periodic_bloch_q_xyz_rad_per_m_[axis] = q_xyz_rad_per_m[axis];
+    }
+
+    const auto &nodes = ctx.mesh.nodes_xyz;
+    std::array<double, 3> coordinate_min{
+        std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity()};
+    std::array<double, 3> coordinate_max{
+        -std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity()};
+    for (std::size_t node = 0u; node < ctx.mesh.n_nodes; ++node) {
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            const double coordinate = nodes[3u * node + axis];
+            if (!std::isfinite(coordinate)) {
+                error = "periodic-cell Bloch mesh coordinates contain a non-finite value";
+                return false;
+            }
+            coordinate_min[axis] = std::min(coordinate_min[axis], coordinate);
+            coordinate_max[axis] = std::max(coordinate_max[axis], coordinate);
+        }
+    }
+    double geometry_scale = 0.0;
+    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+        geometry_scale = std::max(geometry_scale,
+            coordinate_max[axis] - coordinate_min[axis]);
+    }
+    std::vector<std::array<double, 3>> translation_basis;
+    for (std::size_t pair = 0u; pair < ctx.mesh.periodic_node_pairs.size(); pair += 2u) {
+        const std::size_t a = ctx.mesh.periodic_node_pairs[pair];
+        const std::size_t b = ctx.mesh.periodic_node_pairs[pair + 1u];
+        if (a >= ctx.mesh.n_nodes || b >= ctx.mesh.n_nodes ||
+            ctx.mesh.periodic_reduced_node[a] != ctx.mesh.periodic_reduced_node[b]) {
+            error = "periodic-cell Bloch period-pair references an invalid node class";
+            return false;
+        }
+        std::array<double, 3> vector{};
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            vector[axis] = nodes[3u * b + axis] - nodes[3u * a + axis];
+        }
+        for (const auto &basis : translation_basis) {
+            double projection = 0.0;
+            for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                projection += vector[axis] * basis[axis];
+            }
+            for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                vector[axis] -= projection * basis[axis];
+            }
+        }
+        const double length = std::sqrt(vector[0] * vector[0] +
+            vector[1] * vector[1] + vector[2] * vector[2]);
+        if (length > 1.0e-12 * std::max(geometry_scale, 1.0e-12)) {
+            for (double &value : vector) {
+                value /= length;
+            }
+            translation_basis.push_back(vector);
+        }
+    }
+    if (translation_basis.empty()) {
+        error = "periodic-cell Bloch mesh has no nonzero period-pair translation";
+        return false;
+    }
+    const double q_norm = std::hypot(
+        q_xyz_rad_per_m[0], q_xyz_rad_per_m[1], q_xyz_rad_per_m[2]);
+    if (!std::isfinite(q_norm)) {
+        error = "periodic-cell Bloch Q norm is non-finite";
+        return false;
+    }
+    double q_projection[3]{0.0, 0.0, 0.0};
+    for (const auto &basis : translation_basis) {
+        double projection = 0.0;
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            projection += q_xyz_rad_per_m[axis] * basis[axis];
+        }
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            q_projection[axis] += projection * basis[axis];
+        }
+    }
+    const double q_residual_norm = std::hypot(
+        q_xyz_rad_per_m[0] - q_projection[0],
+        q_xyz_rad_per_m[1] - q_projection[1],
+        q_xyz_rad_per_m[2] - q_projection[2]);
+    if (!std::isfinite(q_residual_norm) ||
+        q_residual_norm > 1.0e-10 * q_norm + 1.0e-14) {
+        error = "periodic-cell Bloch Q has a component outside the period-pair translation span";
+        return false;
+    }
+    const bool q_zero = q_norm == 0.0;
+    if (!q_zero && (ctx.demag.enabled || ctx.dmi.interfacial_enabled ||
+                    ctx.dmi.rotated_interfacial_enabled || ctx.dmi.bulk_enabled ||
+                    ctx.interlayer_exchange.enabled || ctx.exchange_bias.enabled)) {
+        error = "nonzero-Q periodic-cell Floquet currently supports P1 exchange and local fields only; demag, DMI, interlayer exchange, and exchange bias need a verified Bloch operator";
+        return false;
+    }
+    periodic_bloch_operator_ready_ = true;
+    if (q_zero || !ctx.exchange.enabled) {
+        return true;
+    }
+#if !FULLMAG_HAS_MFEM_STACK
+    error = "nonzero-Q periodic-cell exchange requires the native MFEM stack";
+    periodic_bloch_operator_ready_ = false;
+    return false;
+#else
+    const std::size_t node_count = static_cast<std::size_t>(ctx.mesh.n_nodes);
+    const std::size_t spin_count = orbit_nodes_.size();
+    if (spin_count == 0u || spin_count > 256u ||
+        ctx.mesh.periodic_representative_nodes.size() !=
+            static_cast<std::size_t>(ctx.mesh.periodic_reduced_node_count)) {
+        error = "periodic-cell Bloch P1 operator exceeds the certified tangent dimension or has an invalid class map";
+        periodic_bloch_operator_ready_ = false;
+        return false;
+    }
+    auto *exchange_form = static_cast<mfem::BilinearForm *>(ctx.exchange.mfem.exchange_form);
+    auto *mass_form = static_cast<mfem::BilinearForm *>(ctx.exchange.mfem.mass_form);
+    if (exchange_form == nullptr ||
+        (ctx.exchange.mfem.use_consistent_mass && mass_form == nullptr)) {
+        error = "periodic-cell Bloch exchange requires the source handle's assembled P1 stiffness and selected Ms mass forms";
+        periodic_bloch_operator_ready_ = false;
+        return false;
+    }
+    const mfem::SparseMatrix &stiffness = exchange_form->SpMat();
+    if (stiffness.Height() != static_cast<int>(node_count) ||
+        stiffness.Width() != static_cast<int>(node_count)) {
+        error = "periodic-cell Bloch P1 stiffness dimensions do not match the mesh nodes";
+        periodic_bloch_operator_ready_ = false;
+        return false;
+    }
+    std::vector<BlochComplex> node_phase(node_count, BlochComplex(1.0, 0.0));
+    for (std::size_t node = 0u; node < node_count; ++node) {
+        const std::size_t class_index = ctx.mesh.periodic_reduced_node[node];
+        if (class_index >= ctx.mesh.periodic_representative_nodes.size()) {
+            error = "periodic-cell Bloch node class is outside the representative map";
+            periodic_bloch_operator_ready_ = false;
+            return false;
+        }
+        const std::size_t representative =
+            ctx.mesh.periodic_representative_nodes[class_index];
+        double phase = 0.0;
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            phase += q_xyz_rad_per_m[axis] *
+                (nodes[3u * node + axis] - nodes[3u * representative + axis]);
+        }
+        if (!std::isfinite(phase)) {
+            error = "periodic-cell Bloch nodal phase is non-finite";
+            periodic_bloch_operator_ready_ = false;
+            return false;
+        }
+        node_phase[node] = std::exp(BlochComplex(0.0, -phase));
+    }
+    const auto project_sparse_form = [&](const mfem::SparseMatrix &source,
+                                         std::vector<BlochComplex> &projected) {
+        if (source.Height() != static_cast<int>(node_count) ||
+            source.Width() != static_cast<int>(node_count)) {
+            error = "periodic-cell Bloch P1 form dimensions do not match the mesh nodes";
+            return false;
+        }
+        const int *row_offsets = source.GetI();
+        const int *columns = source.GetJ();
+        const double *values = source.GetData();
+        if (row_offsets == nullptr || columns == nullptr || values == nullptr) {
+            error = "periodic-cell Bloch P1 form has no assembled CSR data";
+            return false;
+        }
+        projected.assign(spin_count * spin_count, BlochComplex{});
+        for (std::size_t row = 0u; row < node_count; ++row) {
+            const std::size_t row_spin = orbit_spin_index_by_node_[row];
+            if (row_spin >= spin_count) {
+                continue;
+            }
+            for (int entry = row_offsets[row]; entry < row_offsets[row + 1u]; ++entry) {
+                const int column = columns[entry];
+                if (column < 0 || static_cast<std::size_t>(column) >= node_count ||
+                    !std::isfinite(values[entry])) {
+                    error = "periodic-cell Bloch P1 form CSR contains an invalid entry";
+                    return false;
+                }
+                const std::size_t col_spin =
+                    orbit_spin_index_by_node_[static_cast<std::size_t>(column)];
+                if (col_spin >= spin_count) {
+                    continue;
+                }
+                projected[row_spin * spin_count + col_spin] +=
+                    std::conj(node_phase[row]) * values[entry] *
+                    node_phase[static_cast<std::size_t>(column)];
+            }
+        }
+        double scale = 0.0;
+        double defect = 0.0;
+        for (std::size_t i = 0u; i < spin_count; ++i) {
+            for (std::size_t j = 0u; j < spin_count; ++j) {
+                const auto value = projected[i * spin_count + j];
+                scale = std::max(scale, std::abs(value));
+                defect = std::max(defect, std::abs(value -
+                    std::conj(projected[j * spin_count + i])));
+            }
+        }
+        if (!std::isfinite(scale) || defect > 1.0e-10 * std::max(scale, 1.0e-300)) {
+            error = "periodic-cell Bloch P1 form lost Hermitian symmetry under C(Q) projection";
+            return false;
+        }
+        for (std::size_t i = 0u; i < spin_count; ++i) {
+            for (std::size_t j = i + 1u; j < spin_count; ++j) {
+                const BlochComplex average = 0.5 *
+                    (projected[i * spin_count + j] +
+                     std::conj(projected[j * spin_count + i]));
+                projected[i * spin_count + j] = average;
+                projected[j * spin_count + i] = std::conj(average);
+            }
+            projected[i * spin_count + i] =
+                BlochComplex(projected[i * spin_count + i].real(), 0.0);
+        }
+        return true;
+    };
+    if (!project_sparse_form(stiffness, periodic_bloch_exchange_)) {
+        periodic_bloch_operator_ready_ = false;
+        return false;
+    }
+    if (ctx.exchange.mfem.use_consistent_mass) {
+        if (!project_sparse_form(mass_form->SpMat(), periodic_bloch_mass_cholesky_)) {
+            periodic_bloch_operator_ready_ = false;
+            return false;
+        }
+    } else {
+        std::vector<double> nodal_ms_mass;
+        if (!compute_ms_weighted_nodal_mass(ctx, nodal_ms_mass, error) ||
+            nodal_ms_mass.size() != node_count) {
+            if (error.empty()) {
+                error = "periodic-cell Bloch requires the source P1 Ms-weighted lumped mass";
+            }
+            periodic_bloch_operator_ready_ = false;
+            return false;
+        }
+        periodic_bloch_mass_cholesky_.assign(spin_count * spin_count, BlochComplex{});
+        for (std::size_t node = 0u; node < node_count; ++node) {
+            const std::size_t spin = orbit_spin_index_by_node_[node];
+            if (spin >= spin_count) {
+                continue;
+            }
+            const double value = nodal_ms_mass[node];
+            if (!std::isfinite(value) || value <= 0.0) {
+                error = "periodic-cell Bloch P1 Ms-weighted lumped mass is invalid";
+                periodic_bloch_operator_ready_ = false;
+                return false;
+            }
+            periodic_bloch_mass_cholesky_[spin * spin_count + spin] += value;
+        }
+    }
+    if (!factor_hermitian_positive_definite(
+            periodic_bloch_mass_cholesky_, spin_count, error)) {
+        periodic_bloch_operator_ready_ = false;
+        return false;
+    }
+    periodic_bloch_operator_ready_ = true;
+    return true;
+#endif
+}
+
+bool FemOrbitField::evaluate_periodic_cell_bloch(
+    const double q_xyz_rad_per_m[3],
+    std::size_t phase_count,
+    const double *phase_rad,
+    const double *base_magnetization_aos,
+    const std::complex<double> *delta_magnetization_aos,
+    std::complex<double> *delta_effective_field_aos,
+    std::string &error)
+{
+    const std::size_t spin_count = orbit_nodes_.size();
+    if (!periodic_bloch_operator_ready_ || q_xyz_rad_per_m == nullptr ||
+        phase_rad == nullptr || base_magnetization_aos == nullptr ||
+        delta_magnetization_aos == nullptr || delta_effective_field_aos == nullptr ||
+        phase_count == 0u || spin_count == 0u ||
+        phase_count > std::numeric_limits<std::size_t>::max() / spin_count / 3u) {
+        error = "periodic-cell Bloch field received invalid or unprepared buffers";
+        return false;
+    }
+    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+        if (q_xyz_rad_per_m[axis] != periodic_bloch_q_xyz_rad_per_m_[axis]) {
+            error = "periodic-cell Bloch field Q differs from its prepared signed Q vector";
+            return false;
+        }
+    }
+    const std::size_t value_count = phase_count * spin_count * 3u;
+    const std::size_t stride = spin_count * 3u;
+    std::fill_n(delta_effective_field_aos, value_count, BlochComplex{});
+    const double q_norm = std::hypot(
+        q_xyz_rad_per_m[0], q_xyz_rad_per_m[1], q_xyz_rad_per_m[2]);
+    const bool q_zero = q_norm == 0.0;
+    constexpr double difference_step = 1.0e-5;
+    std::vector<double> base(stride), direction(stride), plus(stride), minus(stride);
+    std::vector<double> h_plus, h_minus, ex_plus, ex_minus;
+    std::vector<BlochComplex> rhs(spin_count), solved;
+    const auto evaluate_exchange = [&](const std::vector<double> &active,
+                                       std::vector<double> &exchange_active) {
+        if (!context_.exchange.enabled) {
+            exchange_active.assign(stride, 0.0);
+            return true;
+        }
+        if (reference_m_xyz_.size() != 3u *
+                static_cast<std::size_t>(context_.mesh.n_nodes)) {
+            error = "periodic-cell Bloch exchange reference state does not match the mesh";
+            return false;
+        }
+        std::vector<double> full_m(reference_m_xyz_);
+        for (std::size_t i = 0u; i < magnetic_nodes_.size(); ++i) {
+            const std::size_t node = magnetic_nodes_[i];
+            const std::size_t spin = orbit_spin_index_by_node_[node];
+            if (spin >= spin_count) {
+                error = "periodic-cell Bloch exchange node has no active class";
+                return false;
+            }
+            std::copy_n(active.data() + 3u * spin, 3u,
+                        full_m.data() + 3u * node);
+        }
+        std::vector<double> full_exchange;
+        if (!compute_exchange_for_magnetization(
+                context_, full_m, full_exchange, nullptr, nullptr, false, error) ||
+            full_exchange.size() != full_m.size()) {
+            if (error.empty()) {
+                error = "periodic-cell Bloch q=0 exchange field evaluation failed";
+            }
+            return false;
+        }
+        exchange_active.resize(stride);
+        for (std::size_t spin = 0u; spin < spin_count; ++spin) {
+            std::copy_n(full_exchange.data() + 3u * orbit_nodes_[spin], 3u,
+                        exchange_active.data() + 3u * spin);
+        }
+        return true;
+    };
+    for (std::size_t phase = 0u; phase < phase_count; ++phase) {
+        if (!std::isfinite(phase_rad[phase])) {
+            error = "periodic-cell Bloch phase grid contains a non-finite value";
+            return false;
+        }
+        const std::size_t offset = phase * stride;
+        for (std::size_t i = 0u; i < stride; ++i) {
+            const double value = base_magnetization_aos[offset + i];
+            const BlochComplex delta = delta_magnetization_aos[offset + i];
+            if (!std::isfinite(value) || !finite_complex(delta)) {
+                error = "periodic-cell Bloch base orbit or perturbation is non-finite";
+                return false;
+            }
+            base[i] = value;
+        }
+        for (int part = 0; part < 2; ++part) {
+            bool nonzero_direction = false;
+            for (std::size_t i = 0u; i < stride; ++i) {
+                const BlochComplex delta = delta_magnetization_aos[offset + i];
+                direction[i] = part == 0 ? delta.real() : delta.imag();
+                nonzero_direction = nonzero_direction || direction[i] != 0.0;
+            }
+            if (!nonzero_direction) {
+                continue;
+            }
+            plus = base;
+            minus = base;
+            for (std::size_t i = 0u; i < stride; ++i) {
+                plus[i] += difference_step * direction[i];
+                minus[i] -= difference_step * direction[i];
+            }
+            if (!evaluate(plus, h_plus, error) || !evaluate(minus, h_minus, error)) {
+                if (error.empty()) {
+                    error = "periodic-cell Bloch local-field finite difference failed";
+                }
+                return false;
+            }
+            if (!q_zero && context_.exchange.enabled &&
+                (!evaluate_exchange(plus, ex_plus) || !evaluate_exchange(minus, ex_minus))) {
+                return false;
+            }
+            for (std::size_t i = 0u; i < stride; ++i) {
+                double derivative = (h_plus[i] - h_minus[i]) /
+                    (2.0 * difference_step);
+                if (!q_zero && context_.exchange.enabled) {
+                    derivative -= (ex_plus[i] - ex_minus[i]) /
+                        (2.0 * difference_step);
+                }
+                delta_effective_field_aos[offset + i] +=
+                    part == 0 ? BlochComplex(derivative, 0.0)
+                              : BlochComplex(0.0, derivative);
+            }
+        }
+        if (q_zero || !context_.exchange.enabled) {
+            continue;
+        }
+        const std::size_t matrix_size = spin_count * spin_count;
+        if (periodic_bloch_exchange_.size() != matrix_size ||
+            periodic_bloch_mass_cholesky_.size() != matrix_size) {
+            error = "periodic-cell Bloch exchange/mass matrices are not prepared";
+            return false;
+        }
+        for (std::size_t component = 0u; component < 3u; ++component) {
+            std::fill(rhs.begin(), rhs.end(), BlochComplex{});
+            for (std::size_t row = 0u; row < spin_count; ++row) {
+                for (std::size_t column = 0u; column < spin_count; ++column) {
+                    rhs[row] += periodic_bloch_exchange_[row * spin_count + column] *
+                        delta_magnetization_aos[offset + 3u * column + component];
+                }
+            }
+            if (!solve_hermitian_factor(
+                    periodic_bloch_mass_cholesky_, spin_count, rhs, solved, error)) {
+                return false;
+            }
+            for (std::size_t spin = 0u; spin < spin_count; ++spin) {
+                delta_effective_field_aos[offset + 3u * spin + component] +=
+                    (-2.0 / kBlochMu0) * solved[spin];
+            }
+        }
+    }
+    return true;
+}
+
 bool FemOrbitField::evaluate(
     const std::vector<double> &m_active, std::vector<double> &h_active, std::string &error) {
-    if (magnetic_nodes_.empty() || m_full_.empty() || m_active.size() != 3 * magnetic_nodes_.size()) {
-        error = "FEM orbit magnetization must match the prepared magnetic node ordering";
+    if (magnetic_nodes_.empty() || orbit_nodes_.empty() || m_full_.empty() ||
+        m_active.size() != 3u * orbit_nodes_.size()) {
+        error = "FEM orbit magnetization must match the prepared periodic representative ordering";
         return false;
     }
     for (std::size_t i = 0; i < magnetic_nodes_.size(); ++i) {
-        std::copy_n(m_active.data() + 3 * i, 3, m_full_.data() + 3 * magnetic_nodes_[i]);
+        const std::size_t node = magnetic_nodes_[i];
+        const std::size_t spin = orbit_spin_index_by_node_[node];
+        if (spin >= orbit_nodes_.size()) {
+            error = "FEM orbit magnetic node is missing its periodic representative";
+            return false;
+        }
+        std::copy_n(m_active.data() + 3u * spin, 3u, m_full_.data() + 3u * node);
     }
     if (!compute_effective_fields_for_magnetization(
             context_, m_full_, 0.0, h_exchange_, h_demag_, h_full_,
@@ -191,9 +858,9 @@ bool FemOrbitField::evaluate(
         }
         return false;
     }
-    h_active.resize(m_active.size());
-    for (std::size_t i = 0; i < magnetic_nodes_.size(); ++i) {
-        std::copy_n(h_full_.data() + 3 * magnetic_nodes_[i], 3, h_active.data() + 3 * i);
+    h_active.resize(3u * orbit_nodes_.size());
+    for (std::size_t i = 0; i < orbit_nodes_.size(); ++i) {
+        std::copy_n(h_full_.data() + 3u * orbit_nodes_[i], 3u, h_active.data() + 3u * i);
     }
     return true;
 }

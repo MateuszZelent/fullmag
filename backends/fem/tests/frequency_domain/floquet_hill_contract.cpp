@@ -335,6 +335,121 @@ bool driven_lab_phase_orbit_does_not_claim_goldstone()
     return passed;
 }
 
+struct PeriodicCellLinearizedField {
+    std::array<double, 3> expected_q{};
+    std::size_t calls = 0u;
+    bool q_matches = true;
+};
+
+bool evaluate_periodic_cell_linearized_field(
+    void *user_context,
+    const double q_xyz_rad_per_m[3],
+    std::size_t phase_count,
+    std::size_t spin_count,
+    const double *,
+    const double *,
+    const std::complex<double> *delta_magnetization_aos,
+    std::complex<double> *delta_effective_field_aos,
+    char *error_message,
+    std::size_t error_capacity) noexcept
+{
+    const auto fail = [&](const char *message) {
+        if (error_message != nullptr && error_capacity != 0u) {
+            std::snprintf(error_message, error_capacity, "%s", message);
+        }
+        return false;
+    };
+    auto *field = static_cast<PeriodicCellLinearizedField *>(user_context);
+    if (field == nullptr || q_xyz_rad_per_m == nullptr ||
+        delta_magnetization_aos == nullptr || delta_effective_field_aos == nullptr ||
+        phase_count == 0u || spin_count != 1u) {
+        return fail("periodic-cell linearized field received an invalid batch");
+    }
+    ++field->calls;
+    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+        field->q_matches = field->q_matches &&
+            q_xyz_rad_per_m[axis] == field->expected_q[axis];
+    }
+    const double q_squared = q_xyz_rad_per_m[0] * q_xyz_rad_per_m[0] +
+        q_xyz_rad_per_m[1] * q_xyz_rad_per_m[1] +
+        q_xyz_rad_per_m[2] * q_xyz_rad_per_m[2];
+    const double stiffness = 0.25 * q_squared;
+    const std::size_t value_count = phase_count * spin_count * 3u;
+    for (std::size_t value = 0u; value < value_count; ++value) {
+        delta_effective_field_aos[value] =
+            stiffness * delta_magnetization_aos[value];
+    }
+    return true;
+}
+
+bool periodic_cell_driven_orbit_keeps_signed_q_and_never_claims_goldstone()
+{
+    using namespace fullmag::fem::nonlinear;
+    constexpr double cone_angle_rad = 0.2;
+    constexpr double alpha_value = 0.08;
+    constexpr double omega_rad_s = 1.0e9;
+    const double sine = std::sin(cone_angle_rad);
+    const double cosine = std::cos(cone_angle_rad);
+    const double scale = omega_rad_s * sine / kGamma0;
+    const auto orbit = circular_orbit(cone_angle_rad);
+    std::array<double, kPhaseCount> phases{};
+    for (std::size_t phase = 0u; phase < kPhaseCount; ++phase) {
+        phases[phase] = kTwoPi * static_cast<double>(phase) /
+            static_cast<double>(kPhaseCount);
+    }
+    const double alpha[1]{alpha_value};
+    StaticField field{{0.0, 0.0, sine * scale}};
+    const double q_cases[][3]{{0.0, 0.0, 0.0}, {0.7, 0.0, 0.0}, {-0.7, 0.0, 0.0}};
+    const char *names[] = {"Gamma", "+Q", "-Q"};
+    bool passed = true;
+    for (std::size_t q_index = 0u; q_index < 3u; ++q_index) {
+        PeriodicCellLinearizedField bloch_field{{
+            q_cases[q_index][0], q_cases[q_index][1], q_cases[q_index][2]}};
+        FloquetHillProblem problem{};
+        problem.spin_count = 1u;
+        problem.phase_count = kPhaseCount;
+        problem.hill_harmonics = 2u;
+        problem.num_exponents = 2u;
+        problem.phase_rad = phases.data();
+        problem.orbit_m_aos = orbit.data();
+        problem.alpha_by_spin = alpha;
+        problem.gamma0_m_per_a_s = kGamma0;
+        problem.angular_frequency_rad_s = omega_rad_s;
+        problem.orbit_kind = FloquetHillOrbitKind::driven_2b;
+        problem.drive_cos_a_per_m_xyz = {-cosine * scale, alpha_value * scale, 0.0};
+        problem.drive_sin_a_per_m_xyz = {-alpha_value * scale, -cosine * scale, 0.0};
+        problem.field = {&field, evaluate_static_field};
+        problem.fixed_q_bloch = true;
+        problem.periodic_cell_bloch = true;
+        std::copy_n(q_cases[q_index], 3u,
+                    problem.periodic_cell_modulation_q_xyz_rad_per_m.begin());
+        problem.periodic_cell_bloch_field = {
+            &bloch_field, evaluate_periodic_cell_linearized_field};
+
+        FloquetHillResult result{};
+        std::array<char, 512> error{};
+        const auto status = solve_floquet_hill(problem, &result, error.data(), error.size());
+        passed &= check(status == FloquetHillStatus::success, error.data());
+        passed &= check(result.certified && result.orbit_residual_valid &&
+                        result.hill_residual_valid && result.replica_convergence_valid,
+                        "periodic-cell forced 2B must certify its full orbit and K/K+1 spectra");
+        passed &= check(result.replica_shift_valid,
+                        "periodic-cell 2B must certify temporal replicas at the same spatial Q");
+        passed &= check(!result.goldstone_checked && !result.goldstone_valid &&
+                        result.goldstone_multiplier_distance == -1.0,
+                        "forced 2B must never require or report a Goldstone multiplier, including Gamma");
+        passed &= check(bloch_field.calls == 2u && bloch_field.q_matches,
+                        "one signed-Q field JVP per tangent column must be reused for all temporal harmonics");
+        passed &= check(result.field_sample_count == 5u * result.operator_phase_count,
+                        "periodic-cell field-work certificate must count one base sample and two real JVP samples per tangent column");
+        if (!passed) {
+            report_diagnostics(names[q_index], status, result, error.data());
+            return false;
+        }
+    }
+    return passed;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -351,7 +466,9 @@ int main(int argc, char **argv)
     const bool driven_passed = driven_lab_phase_orbit_does_not_claim_goldstone();
     const bool fixed_q_passed =
         fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma();
-    return autonomous_passed && driven_passed && fixed_q_passed ? 0 : 1;
+    const bool periodic_cell_passed =
+        periodic_cell_driven_orbit_keeps_signed_q_and_never_claims_goldstone();
+    return autonomous_passed && driven_passed && fixed_q_passed && periodic_cell_passed ? 0 : 1;
 #else
     (void)argc;
     (void)argv;

@@ -892,6 +892,7 @@ async function executeProvisionJob(job) {
         result: {
           exit_code: exitCode,
           duration_ms: durationMs,
+          target_confirmed_stopped: !timedOut,
           stdout: stdoutAll,
           stderr: stderrAll,
           rusage: collected.rusage,

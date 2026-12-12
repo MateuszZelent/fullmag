@@ -926,7 +926,7 @@ damping-like and field-like terms are `xi_DL omega_i` and `xi_FL omega_i`.
 `Ms_i` is the nodal P1 value or the scalar. A node shared by two DG0 elements
 has no single `Ms_i`, and the mass projection does not compensate. A plan with
 `Ms_element_field` and prescribed SOT is therefore rejected. The planner
-(`first_unsupported_elementwise_ms_cpu_owner`) and the native context builder
+(`first_unsupported_elementwise_ms_owner`) and the native context builder
 (`validate_elementwise_ms_runtime_support`) both name the owner
 `prescribed SOT`, between Slonczewski STT and Oersted in the fixed order of
 section 3.2.1. Nodal P1 and scalar `Ms` with prescribed SOT stay legal. An
@@ -1491,6 +1491,28 @@ i wynosi <=0,005. Defekt normy <=1e-10, względny przyrost energii między
 krokami <=1e-10. To kryteria kwalifikacji, a nie deklaracja uzyskanego wyniku;
 zmierzone wartości i ewentualne odmowy należą do raportu audytu.
 
+Wariant FullMagValid z publicznego DSL zachowuje geometrię, parametry i rozwiązanie
+analityczne powyżej. W FDM `realization_policy="inherit"` wyznacza materiał
+w środkach komórek po obu stronach interfejsu. W FEM `realization_policy="conformal"`
+wymaga granicy na ścianach elementów. FEM stosuje diagonalną macierz masy P1
+(lumped moment). W obu przypadkach `material_transition(kind="sharp")`
+zachowuje skok parametrów, co sprawdzamy na wykonanych polach $A$ i $M_s$.
+W [scenariuszu pręta](../../testlab/adapters/fullmag-scenarios/regional-exchange-spatial-convergence/scenario.py)
+`NX` określa liczbę segmentów. Dla parzystego $N_x$ przekroje wypadają w
+$x_i=L(i/N_x-1/2)$ w metrach, a interfejs materiałów leży na przekroju $i=N_x/2$.
+Każdy segment dzieli się na sześć Tet4 o objętości $L w^2/(6N_x)$ w metrach
+sześciennych. Współrzędna rozwiązania analitycznego to $x_i+L/2$.
+Węzły na przeciwległych ścianach mają przesunięcia $(0,w,0)$ i $(0,0,w)$.
+
+`study.domain_mesh` wiąże marker 1 z geometrią pręta i marker 2 z identyfikatorem
+prawego regionu. W `geometry_assets.fem_domain_mesh_asset` sprawdzamy siatkę,
+obie mapy markerów i pary okresowe. Skrypt próbkuje `rod.m` w kolejności węzłów.
+[Test przejścia z Huba do ProblemIR](../../scripts/test_fullmagvalid_study_variants.py)
+sprawdza trzy rozdzielczości i obie deklaracje urządzenia. Przy obliczaniu
+[błędów](../../testlab/adapters/fullmag-scenarios/regional-exchange-spatial-convergence/observables.py)
+każdy węzeł otrzymuje jedną czwartą objętości każdego przyległego tetraedru.
+Wyniki publicznej ścieżki wymagają odrębnych pomiarów i potwierdzenia urządzenia.
+
 Uzupełniający test terminalnej relaksacji używa ośmiu komórek 2 nm,
 dwóch ostrych regionów Ms=400/800 kA/m i alpha=0,1/0,4, A=13 pJ/m, bez demag,
 Bz=0,05 T oraz początkowego m=+x. Dokładne minimum to m=+z oraz
@@ -1770,6 +1792,9 @@ must include:
 
 | Warstwa | Ścieżka | Symbol | Odpowiedzialność |
 |---|---|---|---|
+| FullMagValid | `testlab/adapters/fullmag-scenarios/regional-exchange-spatial-convergence/scenario.py` | `periodic_rod_mesh` | Six conformal P1 tetrahedra per segment with periodic transverse nodes. |
+| FullMagValid | `testlab/adapters/fullmag-scenarios/regional-exchange-spatial-convergence/observables.py` | `_fem_quadrature` | Volume weights and sharp material checks on the executed mesh. |
+| FullMagValid | `scripts/test_fullmagvalid_study_variants.py` | `class StudyVariantTests` | Lower generated FDM and FEM variants to ProblemIR and compare topology and samples. |
 | Python API | `packages/fullmag-py/src/fullmag/model/structure.py` | `class ObjectRegion` | owner-scoped region i `mesh_policy` |
 | ProblemIR | `crates/fullmag-ir/src/model.rs` | `RegionMeshPolicyIR` | typowane cztery pola polityki |
 | Walidacja IR | `crates/fullmag-ir/src/lib.rs` | `validate_region_mesh_policy` | skończoność, dodatniość i order |
@@ -1782,7 +1807,7 @@ must include:
 | Python function fields | `packages/fullmag-py/src/fullmag/model/field_function.py` | `function` | `fm.fields.function`: string and def forms, parameter values |
 | Python function evaluator | `packages/fullmag-py/src/fullmag/model/field_function.py` | `compile_field_function` | checked IEEE-754 evaluation of a stored field function |
 | Python alpha assignment | `packages/fullmag-py/src/fullmag/world.py` | `class MagnetHandle` | `film.alpha = <field>` as one object-wide assignment |
-| Python export | `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `class _FieldFunctionRenderer` | string or def form written back |
+| Python export | `packages/fullmag-py/src/fullmag/runtime/script_builder/domains/geometry_materials.py` | `class _FieldFunctionRenderer` | string or def form written back |
 | Formula engine | `crates/fullmag-expr/src/function.rs` | `eval_field` | value of a field-kind equation at a point |
 | ProblemIR function check | `crates/fullmag-ir/src/model.rs` | `compile_field_function` | checks and compilation of a function field |
 | Planner sampling | `crates/fullmag-plan/src/material.rs` | `evaluate_parameter_field` | per-point value in the frame of the field |
@@ -1811,7 +1836,7 @@ must include:
 | Magnetosprężystość CUDA | `backends/fdm/gpu/cuda/runtime/reductions_fp64.cu` | `reduce_magnetoelastic_energy_fp64` | $E_\mathrm{mel}$ w energii całkowitej toru CUDA. |
 | Średnie $\mathbf m$ | `crates/fullmag-runner/src/scalar_metrics.rs` | `apply_average_m_to_step_stats_with_active_mask` | Średnia ważona momentem $M_{s,i}V$ dla kolumn `mx`/`my`/`mz` na FDM CPU i CUDA. |
 | Bramka transportu GPU | `backends/fdm/api/c_api.cpp` | `fullmag_fdm_context_bind_gpu_transport_v1` | Odmowa późnego wiązania transportu przy komórkowym $M_s$/$\alpha$. |
-| FEM Ms owners | `crates/fullmag-plan/src/fem.rs` | `first_unsupported_elementwise_ms_cpu_owner` | Planner order of DG0 `Ms` owners, including the prescribed-SOT rejection. |
+| FEM Ms owners | `crates/fullmag-plan/src/fem.rs` | `first_unsupported_elementwise_ms_owner` | Planner order of DG0 `Ms` owners, including the prescribed-SOT rejection. |
 | FEM Ms owners | `backends/fem/core/fem_material_fields.cpp` | `validate_elementwise_ms_runtime_support` | Native create-time rejection of DG0 `Ms` with an unsupported owner, including prescribed SOT. |
 | FEM transport Ms | `crates/fullmag-plan/src/fem.rs` | `fem_spin_transport_ms_realization_error` | Planner rejection of DG0 or heterogeneous nodal `Ms` with the scalar-`M_s` transport descriptor. |
 | FEM transport Ms | `crates/fullmag-runner/src/native_fem/steady_transport/descriptor.rs` | `validate_transport_ms_realization` | Runner preflight of the same rule before any native transport call. |
@@ -1833,12 +1858,12 @@ must include:
 | CPU observation regression | `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `cpu_snapshot_reuses_observation_fft_workspace_across_states` | Fresh/reused field and density equality, current states, inactive cells and local Ms. |
 | Sharp parity fixture | `scripts/benchmarks/fdm_regions_parity_case.py` | `_half` | Explicit sharp intent instead of the smooth authoring default. |
 | Sharp parity authoring regression | `packages/fullmag-py/tests/test_regional_parity_fixture.py` | `test_heterogeneous_parity_cases_author_sharp_coefficients` | Public fixture to ProblemIR verification for both material-pair cases and grains. |
-| Material numeric export | `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `_render_material_parameter_field_expr` | Exact f64 parameter payloads through canonical Python. |
+| Material numeric export | `packages/fullmag-py/src/fullmag/runtime/script_builder/domains/geometry_materials.py` | `_render_material_parameter_field_expr` | Exact f64 parameter payloads through canonical Python. |
 | Material numeric regression | `packages/fullmag-py/tests/test_regional_material_precision.py` | `test_material_fields_and_interface_parameters_preserve_f64_values` | Direct and Scene exports preserve material values, metric widths and exchange strengths. |
-| Base material export | `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `_render_geometry_and_materials` | Exact material coefficients in direct export. |
-| Scene material export | `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `_render_geometries_from_override` | Exact material coefficients from scene overrides. |
-| Transition width export | `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `_render_material_transition_kwargs` | Exact metric transition width. |
-| Coupling strength export | `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `_render_couplings` | Exact exchange scale and coupling energy strengths. |
+| Base material export | `packages/fullmag-py/src/fullmag/runtime/script_builder/domains/geometry_materials.py` | `_render_geometry_and_materials` | Exact material coefficients in direct export. |
+| Scene material export | `packages/fullmag-py/src/fullmag/runtime/script_builder/domains/geometry_materials.py` | `_render_geometries_from_override` | Exact material coefficients from scene overrides. |
+| Transition width export | `packages/fullmag-py/src/fullmag/runtime/script_builder/domains/geometry_materials.py` | `_render_material_transition_kwargs` | Exact metric transition width. |
+| Coupling strength export | `packages/fullmag-py/src/fullmag/runtime/script_builder/domains/couplings_boundaries.py` | `_render_couplings` | Exact exchange scale and coupling energy strengths. |
 
 Całe liniowe Study z co najmniej dwoma aktywnymi Run/Relax korzysta z producenta
 v4 wiążącego źródło i profile wykonania. Kolejny etap wymaga artefaktu

@@ -770,32 +770,50 @@
   ],
   "sources": [
     {
+      "id": "fullmagvalid-rod-mesh",
+      "path": "testlab/adapters/fullmag-scenarios/regional-exchange-spatial-convergence/scenario.py",
+      "symbol": "periodic_rod_mesh",
+      "responsibility": "Six conformal P1 tetrahedra per segment with periodic transverse nodes."
+    },
+    {
+      "id": "fullmagvalid-rod-observables",
+      "path": "testlab/adapters/fullmag-scenarios/regional-exchange-spatial-convergence/observables.py",
+      "symbol": "_fem_quadrature",
+      "responsibility": "Volume weights and sharp material checks on the executed mesh."
+    },
+    {
+      "id": "fullmagvalid-rod-variants",
+      "path": "scripts/test_fullmagvalid_study_variants.py",
+      "symbol": "class StudyVariantTests",
+      "responsibility": "Lower generated FDM and FEM variants to ProblemIR and compare topology and samples."
+    },
+    {
       "id": "base-material-numeric-roundtrip",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/geometry_materials.py",
       "symbol": "_render_geometry_and_materials",
       "responsibility": "Preserve base material coefficient values in direct canonical Python export."
     },
     {
       "id": "scene-material-numeric-roundtrip",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/geometry_materials.py",
       "symbol": "_render_geometries_from_override",
       "responsibility": "Preserve base material coefficient values supplied through SceneDocument overrides."
     },
     {
       "id": "metric-material-transition-numeric-roundtrip",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/geometry_materials.py",
       "symbol": "_render_material_transition_kwargs",
       "responsibility": "Preserve metric material transition width without significant-digit truncation."
     },
     {
       "id": "interface-coupling-numeric-roundtrip",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/couplings_boundaries.py",
       "symbol": "_render_couplings",
       "responsibility": "Preserve authored exchange scales and coupling energy strengths in canonical Python."
     },
     {
       "id": "regional-material-numeric-roundtrip",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/geometry_materials.py",
       "symbol": "_render_material_parameter_field_expr",
       "responsibility": "Preserve exact f64 field payloads with the existing round-trip parameter literal renderer instead of display rounding."
     },
@@ -873,7 +891,7 @@
     },
     {
       "id": "canonical-region-shape-export",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/geometry_materials.py",
       "symbol": "_render_region_shape_expr_from_payload",
       "responsibility": "Preserve region center, cylinder axis and CSG support in canonical script export."
     },
@@ -1179,7 +1197,7 @@
     {
       "id": "fem-dg0-ms-owner-order",
       "path": "crates/fullmag-plan/src/fem.rs",
-      "symbol": "first_unsupported_elementwise_ms_cpu_owner",
+      "symbol": "first_unsupported_elementwise_ms_owner",
       "responsibility": "Planner order of DG0 Ms owners; prescribed SOT is rejected with Ms_element_field.",
       "evidence_status": "implemented"
     },
@@ -1282,7 +1300,7 @@
     },
     {
       "id": "thermal-script-export",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/runtime_solver.py",
       "symbol": "_render_thermal_noise",
       "responsibility": "Preserve thermal intent and temperature precision in direct and Scene Python exports."
     },
@@ -1378,7 +1396,7 @@
     },
     {
       "id": "capture_run_adaptive_policy",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/extractors/extract_stages.py",
       "symbol": "_export_stage_draft",
       "responsibility": "Preserve complete stage-local adaptive policies and reject malformed or ambiguous imported Run snapshots",
       "lane": "FDM/FEM authoring and planning",
@@ -1456,7 +1474,7 @@
     },
     {
       "id": "function-field-export",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/geometry_materials.py",
       "symbol": "class _FieldFunctionRenderer",
       "responsibility": "Writes a function field back as an equation string or a def."
     },

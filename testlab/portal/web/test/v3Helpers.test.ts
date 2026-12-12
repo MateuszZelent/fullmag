@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 
 import type { CampaignDagEdgeRecord, CampaignDagNodeRecord, ScenarioRecord } from "@testlab/contracts";
 
 import {
   autoAirboxIssue,
+  usesFemAirbox,
+  readWizardPreset,
+  buildAssertionsFromWizardCriteria,
   buildNumericAssertionsFromMx3Expects,
   buildNumericAssertionsFromWizardCriteria,
   computeDagLayout,
@@ -144,6 +148,7 @@ describe("v3Helpers", () => {
 
   it("provides default solver variants and formats scientific numbers, durations, and bytes cleanly", () => {
     const variants = createDefaultStudyVariants();
+    assert.equal(variants.filter(usesFemAirbox).length, 2);
     assert.ok(variants.some((v) => v.spec.discretization === "fem" && v.spec.fem_demag === "poisson_robin"));
     assert.ok(variants.some((v) => v.spec.discretization === "fem" && v.spec.fem_demag === "fredkin_koehler"));
     assert.equal(formatScientific(5.78e-7, 2), "5.78e-7");
@@ -190,6 +195,24 @@ describe("v3Helpers", () => {
     assert.equal(fdmCpu.enabled, false, "Catalog defaults not listed in savedVariants start disabled");
     assert.ok(merged.some((v) => v.variant_id === "fem-gpu-robin"));
     assert.ok(merged.some((v) => v.variant_id === "custom-fem-dirichlet"));
+  });
+
+  it("reopens body-only presets without adding Poisson or Fredkin-Koehler lanes", () => {
+    const catalog = readFileSync(new URL("../../../catalog/repo-suites.json", import.meta.url), "utf8");
+    for (const id of ["anisenergy-parity-convergence", "regional-exchange-spatial-convergence"]) {
+      const { variants, criteria } = readWizardPreset(catalog, id);
+      assert.equal(variants.some(usesFemAirbox), false);
+      const rules = buildAssertionsFromWizardCriteria(criteria, "run_study", ["solver_ok"]);
+      assert.deepEqual(rules.map(r => [r.actual.field, r.atol, r.rtol, r.unit]),
+        id.startsWith("regional") ? [["norm_error", 1e-10, 0, "1"]] : [["energy_ratio_R", 1e-6, 0, "1"]]);
+      const restored = mergeStudyVariantsWithDefaults(variants);
+      assert.equal(restored.some(usesFemAirbox), false);
+      const fem = restored.filter(v => v.spec.discretization === "fem");
+      assert.equal(fem.length, 2);
+      assert.deepEqual(new Set(fem.map(v => v.spec.device)), new Set(["cpu", "gpu"]));
+      assert.ok(fem.every(v => v.enabled && !v.spec.fem_demag && !v.spec.fem_airbox));
+      assert.deepEqual(mergeStudyVariantsWithDefaults(restored), restored);
+    }
   });
 
   it("deduplicates alias FEM variant_ids matching the same solver signature", () => {

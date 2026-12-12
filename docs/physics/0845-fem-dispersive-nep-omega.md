@@ -18,8 +18,15 @@ Z_u(\omega)=K_{uu}+\mathrm i\omega D_{uu}-\omega^2 M_{uu}.
 \end{aligned}
 ```
 
-Dla dynamicznego demagu w obsługiwanym airboksie $Z_m$ obejmuje także
-eliminację bloku Poissona na danej zespolonej amplitudzie własnej.
+Statyczne pole demagnetyzujące i jego podłużna poprawka stycznego hesjanu
+są obliczane dla dostarczonej równowagi w sektorze $\mathbf k=\mathbf 0$.
+
+```{math}
+:label: dispersive-demag-equilibrium
+\mathbf H_{\mathrm{demag},0}
+=\mathcal H_{\mathrm{demag}}(\mathbf m_0;\mathbf k=\mathbf 0,\Gamma_{\mathrm{out}}).
+```
+
 Gdy plan zawiera sprzężenia prędkościowe Barnetta, bloki $K_{qu}$ oraz
 $K_{uq}$ zawierają ich wkład proporcjonalny do $\mathrm i\omega$.
 
@@ -40,13 +47,49 @@ Dla komórki periodycznej wektor $\mathbf k$ jest rzeczywisty i leży w podprzes
 
 Zespolone sprzężenie funkcji testowych obowiązuje również w blokach mieszanych. Wszystkie bloki układu i operator Schura odnoszą się do tego samego $\mathbf k$. Statyczny stan $(\mathbf m_0,\mathbf u_0)$ jest stanem komórki w sektorze $\mathbf k=0$, a jego przemieszczenie jest przypięte do certyfikatu równowagi. Wybranie $\mathbf k$ dotyczy wyłącznie małych zaburzeń. Rzeczywista reprezentacja blokowa zachowuje zespolony ołówek. Wektory z EPS są rzutowane na fizyczny sektor zespolony przed oceną dodatniej częstości i certyfikacją Schura.
 
-Część urojona $\operatorname{Im}\omega>0$ oznacza zanik amplitudy. Rozwiązanie przy biegunie $Z_u^{-1}$ lub z zerowym śladem magnetycznym wymaga osobnego traktowania. Operator $T$ oraz zrekonstruowane sprzężone równania muszą przejść niezależne kontrole rezyduum. Rezyduum akustyczne normujemy przez sumę iloczynów norm bloków $K_{uu}$, $\omega D_{uu}$, $\omega^2 M_{uu}$ z normą $u$ oraz bloków sprzężenia z normą $\psi$. Taka skala obowiązuje również wtedy, gdy symetria modu sprawia, że $K_{uq}\psi$ znika.
+Dla dynamicznego potencjału obwiedni $\delta\phi_{\mathbf k}$ blok Poissona i jego sprzężenie do magnetyzowania są
+
+```{math}
+:label: dispersive-demag-schur
+\begin{aligned}
+P_{\phi}(\mathbf k)\,\delta\phi_{\mathbf k} + A_{\phi q}(\mathbf k)\,\psi &= 0,\\
+Z_m(\omega,\mathbf k) &= A_{qq}(\mathbf k) + \mathrm i\omega(G_{qq}+D_{qq})
+  - A_{q\phi}(\mathbf k) P_{\phi}(\mathbf k)^{-1} A_{\phi q}(\mathbf k),\\
+A_{q\phi}(\mathbf k) &= -\mu_0 A_{\phi q}(\mathbf k)^H.
+\end{aligned}
+```
+
+W zapisie słabym $P_{\phi,ij}(\mathbf k)=\int_{\Omega}
+(\mathcal D_{\mathbf k}\varphi_i)^*\cdot\mathcal D_{\mathbf k}\varphi_j\,dV$,
+a $A_{\phi q,i,(j,b)}(\mathbf k)=-\int_{\Omega_{\mathrm{FM}}}
+(\mathcal D_{\mathbf k}\varphi_i)^*\cdot(M_s N_j\mathbf e_{b,j})\,dV$.
+Testem jest sprzężony zespolenie wiersz; faza nie jest nakładana po montażu.
+Dla jawnego warunku Dirichleta $\delta\phi_{\mathbf k}=0$ na
+$\Gamma_{\mathrm{out}}$ macierz $P_{\phi}(\mathbf k)$ jest hermitowska dodatnio
+określona. Zatem
+$-A_{q\phi}P_{\phi}^{-1}A_{\phi q}=
+\mu_0 A_{\phi q}^{H}P_{\phi}^{-1}A_{\phi q}\succeq0$ jest wzajemną,
+samoadiungowaną projekcją dynamicznego pola demagnetyzującego.
+
+Dla rzeczywistych materiałów przeciwne sektory spełniają
+$P_{\phi}(-\mathbf k)=P_{\phi}(\mathbf k)^*$ oraz
+$A_{\phi q}(-\mathbf k)=A_{\phi q}(\mathbf k)^*$.
+Wkład Schura jest hermitowski w każdym sektorze. Jest to relacja operatorów,
+a nie założenie o identycznym przypisaniu identyfikatorów gałęzi.
+
+```{math}
+:label: dispersive-demag-reciprocity
+P_{\phi}(-\mathbf k)=P_{\phi}(\mathbf k)^*,\qquad
+A_{\phi q}(-\mathbf k)=A_{\phi q}(\mathbf k)^*.
+```
 
 Jeżeli $B$ jest numerycznym przybliżeniem $Z_u^{-1}$ i $\|I-Z_uB\|_F<1$,
 szereg Neumanna ogranicza normę odwrotności przez
 $\|B\|_F/(1-\|I-Z_uB\|_F)$. Użycie odwrotności tego ograniczenia daje
 dolną granicę $\sigma_{\min}(Z_u)$. Test dzieli ją przez $\|Z_u\|_F$
 i uwzględnia błąd zaokrąglenia FP64 przy odrzucaniu punktów blisko bieguna.
+
+Część urojona $\operatorname{Im}\omega>0$ oznacza zanik amplitudy. Rozwiązanie przy biegunie $Z_u^{-1}$ lub z zerowym śladem magnetycznym wymaga osobnego traktowania. Operator $T$ oraz zrekonstruowane sprzężone równania muszą przejść niezależne kontrole rezyduum. Rezyduum akustyczne normujemy przez sumę iloczynów norm bloków $K_{uu}$, $\omega D_{uu}$, $\omega^2 M_{uu}$ z normą $u$ oraz bloków sprzężenia z normą $\psi$. Taka skala obowiązuje również wtedy, gdy symetria modu sprawia, że $K_{uq}\psi$ znika.
 
 (symbols-and-si-units)=
 
@@ -72,10 +115,26 @@ i uwzględnia błąd zaokrąglenia FP64 przy odrzucaniu punktów blisko bieguna.
 | $K_{uu}$ | Sztywność sprężysta. | $\mathrm{N\,m^{-1}}$ |
 | $D_{uu}$ | Tłumienie mechaniczne. | $\mathrm{N\,s\,m^{-1}}$ |
 | $M_{uu}$ | Masa FEM. | $\mathrm{kg}$ |
+| $P_{\phi}(\mathbf k)$ | Hermitowska sztywność Poissona dla obwiedni Blocha. | $\mathrm m$ |
+| $\delta\phi_{\mathbf k}$ | Dynamiczna perturbacja potencjału magnetostatycznego. | $\mathrm A$ |
+| $A_{\phi q}(\mathbf k)$ | Sprzężenie źródła potencjału z perturbacją magnetyzowania. | $\mathrm{A\,m}$ |
+| $A_{q\phi}(\mathbf k)$ | Sprzężenie potencjału z równaniem magnetycznym równe $-\mu_0 A_{\phi q}^H$. | $\mathrm{J\,A^{-1}}$ |
+| $\mu_0$ | Przenikalność magnetyczna próżni. | $\mathrm{N\,A^{-2}}$ |
+| $\Gamma_{\mathrm{out}}$ | Oznaczona nieperiodyczna zewnętrzna granica obszaru Poissona. | $\mathrm{m^2}$ |
+| $M_s$ | Magnetyzacja nasycenia. | $\mathrm{A\,m^{-1}}$ |
+| $N_j$ | Skalarna funkcja bazowa dla stopnia swobody magnetycznego. | $1$ |
+| $\mathbf e_{b,j}$ | Wektor bazy stycznej $b$ w węźle $j$. | $1$ |
+| $\Omega$ | Dziedzina Poissona obejmująca próbkę i airbox. | $\mathrm{m^3}$ |
+| $\Omega_{\mathrm{FM}}$ | Ferromagnetyczna część dziedziny Poissona. | $\mathrm{m^3}$ |
+| $\varphi_i$ | Skalarna funkcja bazowa obwiedni potencjału. | $1$ |
+| $\mathbf H_{\mathrm{demag},0}$ | Statyczne pole demagnetyzujące obliczone dla dostarczonej równowagi w sektorze Gamma. | $\mathrm{A\,m^{-1}}$ |
+| $\mathcal H_{\mathrm{demag}}$ | Operator obliczający statyczne pole demagnetyzujące z konfiguracji magnetyzowania. | $\mathrm{A\,m^{-1}}$ |
+| $dV$ | Miara objętościowa w słabym zapisie trójwymiarowym. | $\mathrm{m^3}$ |
+| $t$ | Czas fizyczny w konwencji fazorowej. | $\mathrm s$ |
 
 (assumptions-and-validity)=
 
-Domena sprężysta jest dyskretyzowana na tej samej siatce FEM. Model może mieć skończoną geometrię w trzech osiach lub skończoną grubość i periodyczność na wybranych osiach kartezjańskich. Obowiązują warunki mechaniczne zapisane w studium, sprzężenie magnetosprężyste i statyczny stan równowagi. Małe amplitudy magnetyczne i sprężyste definiują ważność modelu.
+Domena sprężysta jest dyskretyzowana na tej samej siatce FEM. Model może mieć skończoną geometrię w trzech osiach lub skończoną grubość i periodyczność na wybranych osiach kartezjańskich. Obowiązują warunki mechaniczne zapisane w studium, sprzężenie magnetosprężyste i statyczny stan równowagi. Małe amplitudy magnetyczne i sprężyste definiują ważność modelu. Okresowy NEP v1 wymaga jawnego Dirichleta na oznaczonej `Gamma_out`; ta granica nie może zawierać szwów okresowych. Ten sam wybór realizacji stosuje się do statycznego pola równowagi w Γ i dynamicznego pola przy zadanym $\mathbf k$.
 
 (python-api)=
 
@@ -93,6 +152,10 @@ Domena sprężysta jest dyskretyzowana na tej samej siatce FEM. Model może mie�
 | StudyStagesBuilder.add_dispersive_nep.backward_error_tol | float | 1e-08 | $1$ | (0, 1e-3]. | Błąd wsteczny Schura i bloku sprężystego. | FEM CPU P1 FP64 | study.backward_error_tol |
 | StudyStagesBuilder.add_dispersive_nep.min_magnetic_participation | float | 1e-08 | $1$ | (0, 1]. | Minimalny udział energii magnetycznej. | FEM CPU P1 FP64 | study.min_magnetic_participation |
 | StudyStagesBuilder.add_dispersive_nep.equilibrium_mechanics | EquilibriumMechanicalState \| None | None | $1$ | Certyfikat u0 z SHA-256 dla provided. | Przypięty stan przemieszczeń. | FEM CPU P1 FP64 | equilibrium_mechanical_state |
+
+Dla komórki okresowej z demagnetyzacją `auto` rozwiązuje się do Poissona
+Dirichleta na jawnej `Gamma_out`; jawne Robin jest odrzucane dla tej ścieżki
+NEP. Izolowana ścieżka Γ zachowuje wcześniejszy wybór warunku airbox.
 
 Przykład skończonej geometrii [fem_dispersive_nep_slab.py](../../examples/fem_dispersive_nep_slab.py).
 W periodycznej geometrii użyj `study.pbc(x=True)` oraz `mechanical_bc.periodic(pair_id="x_faces")` przy szwie zgodnym z tą osią. Pakiet pól zawiera zespolone obwiednie w klasach periodycznych z odtworzeniem kolejności węzłów, wektor `k_vector_rad_per_m` i konwencję fazy.
@@ -176,7 +239,7 @@ study.stages.add_dispersive_nep(
 
 (problem-ir)=
 
-`StudyIR::DispersiveNep` zapisuje źródło równowagi, okno częstotliwości, wymagania wobec rezyduum oraz metodę i fizyczne źródło dyspersji. Plan przypina tor FEM CPU P1 FP64.
+`StudyIR::DispersiveNep` zapisuje źródło równowagi, okno częstotliwości, wymagania wobec rezyduum oraz metodę i fizyczne źródło dyspersji. Plan przypina tor FEM CPU P1 FP64. Żądany warunek magnetostatyczny zachowuje `auto` lub `poisson_dirichlet`; realizacja okresowego NEP zapisuje wybór Dirichleta oddzielnie dla Γ i signed nonzero $\mathbf k$.
 
 (round-trip-and-failure-semantics)=
 
@@ -186,7 +249,7 @@ Jawna równowaga wymaga pliku przemieszczeń przypiętego przez SHA-256, deklaro
 
 (discrete-realization)=
 
-Pola magnetyczne i mechaniczne dzielą istniejące bloki FEM magnonu-polaronu. Reprezentacja z pomocniczymi amplitudami sprężystymi rozwiązuje dokładne rozszerzenie wymierne przy użyciu rzeczywistego SLEPc EPS i zespolonych par własnych. Oryginalny zespolony operator po eliminacji służy do certyfikacji każdej zachowanej pary własnej.
+Pola statyczne i dynamiczne mają tę samą fizyczną `Gamma_out`, lecz odrębne przestrzenie potencjału. Istniejący `context_initialize_poisson` używa statycznej przestrzeni H1 P2 dla siatek bez piramid i redukcji tie; przy piramidach lub tie pozostaje przy P1. Dynamiczne $P_{\phi}(\mathbf k)$ NEP jest montowane w P1. Nie utożsamiamy więc macierzy ani projekcji statycznej i dynamicznej, a solver statyczny nie jest zmieniany. Statyczne $H_{\mathrm{demag},0}$ i podłużna poprawka hesjanu $A_{qq}$ są obliczane dla dostarczonej równowagi w sektorze $\mathbf k=\mathbf 0$. Dynamiczne zespolone bloki $P_{\phi}(\mathbf k)$, $A_{\phi q}(\mathbf k)$ i $A_{q\phi}(\mathbf k)$ używają tego samego operatora $\mathcal D_{\mathbf k}$ i quotientu węzłowego co magnetyzowanie i przemieszczenie. Jawny Dirichlet usuwa stopnie swobody tylko na oznaczonych zewnętrznych fasetach; atrybuty szwów są z nich wykluczone. Reprezentacja z pomocniczymi amplitudami potencjału i sprężystymi rozwiązuje rozszerzenie wymierne przy użyciu rzeczywistego SLEPc EPS w układzie real-split. Certyfikacja odtwarza oryginalny zespolony Schur i niezależnie sprawdza nieprzeskalowane równanie potencjału $P_{\phi}\delta\phi+A_{\phi q}\psi=0$.
 
 (implementation-mapping)=
 
@@ -196,11 +259,29 @@ Macierze pochodzą z `assemble_coupled_magnon_polaron_3d`. Niezależne rozwiąza
 
 Sprawdzamy częstości układu o znanych biegunach, wymuszając odrzucenie osobliwego bloku akustycznego i modów bez amplitudy magnetycznej. Dyskretyzacja FEM ma odtworzyć hybrydyzację i znak tłumienia. Test produkcyjny wiąże wynik z rzeczywistym planem, parametrami materiałów i przyjętą równowagą.
 
-W periodycznej płycie o skończonej grubości sprawdzamy rozszczepienie dwóch tłumionych modów z analitycznego równania magnetosprężystego w obu sektorach Blocha oraz rezonans przy Γ. Wszystkie próbki używają tego samego jawnego stanu równowagi. [fem_dispersive_nep_bloch_slab.py](../../examples/validation/fem_dispersive_nep_bloch_slab.py)
+W periodycznej płycie o skończonej grubości sprawdzamy rozszczepienie dwóch tłumionych modów z analitycznego równania magnetosprężystego w obu sektorach Blocha oraz rezonans przy Γ. Wszystkie próbki używają tego samego jawnego stanu równowagi. Kontrakt natywny dodatkowo sprawdza zespolone bloki Poissona dla $+k$ i $-k$, wzajemność sprzężenia oraz residual oryginalnego równania potencjału i Schura w FP64. Kontrakt nie zastępuje walidacji częstotliwości ani zbieżności airbox. [fem_dispersive_nep_bloch_slab.py](../../examples/validation/fem_dispersive_nep_bloch_slab.py)
+
+Dla dynamicznego demag okresowego test slabu używa tego samego przypiętego
+$\mathbf u_0$ przy $\Gamma$, $+k$ i $-k$, jawnego Dirichleta na wygenerowanym
+`Gamma_out` oraz wspólnego airboxa P1. Niezależny checker porównuje skończone
+kapsle Dirichleta z kwadraturą Greena, Kittela w $\Gamma$, tłumione korzenie
+hybrydowe i koniugację przeciwnych sektorów; sprawdza również mierzalne
+przesunięcie względem kontroli bez demagnetyzacji przy tym samym biasie.
+[Przykład](../../examples/validation/fem_dispersive_nep_bloch_slab_dynamic_demag.py),
+[niezależny checker](../../examples/validation/check_fem_periodic_demag_nep_oracle.py).
+
+W zarządzanym wykonaniu FEM CPU FP64 na siatce z 429 węzłami i 140 parami
+periodycznymi kontrola przeszła przy $\Gamma$ i dla
+$|k|=7{,}7570\times10^6\,\mathrm{rad/m}$. Częstotliwości hybrydowe w dodatnim
+sektorze wyniosły 7,661736 i 7,695036 GHz. Względna różnica względem modelu
+cienkiej warstwy nie przekroczyła $3{,}2\times10^{-5}$, a niedopasowanie
+koniugacji sektorów było poniżej $10^{-7}$. Maksymalny błąd wsteczny Schura
+wyniósł $7{,}31\times10^{-15}$. Są to wyniki dla tej siatki i zadanej
+wysokości kapsli Dirichleta.
 
 (limitations)=
 
-Periodyczny tor FEM CPU P1 FP64 przyjmuje zgodne szwy magnetyczne i sprężyste oraz osie kartezjańskie. Klasy węzłów użyte w obu blokach muszą pokrywać się z klasami wyznaczonymi przez jawne pary siatki. Rozdzielony węzeł mechaniczny na szwie podlega odrzuceniu, gdy jednej parze siatki odpowiada kilka wierzchołków mechanicznych. Dla tej komórki wymagamy wyłączonej demagnetyzacji. Periodyczny stan sprężysty trzeba dostarczyć z zewnątrz, ponieważ relaksacja quasistatyczna FEM CPU nie obsługuje mechanicznych szwów periodycznych. Skończona geometria przy $\mathbf k=0$ zachowuje obsługiwany airbox Poissona. Sprawdzenie stanu statycznego w periodycznej geometrii obejmuje zgodność magnetyzacji i przemieszczenia na każdym szwie. Używa tolerancji $10^{-8}$ dla magnetyzowania jednostkowego i względnej tolerancji $10^{-8}$ względem największej składowej przemieszczenia. W tej samej klasie periodycznej składowe baz stycznych magnetyzowania muszą być zgodne z tolerancją bezwzględną $10^{-7}$.
+Periodyczny tor FEM CPU P1 FP64 przyjmuje zgodne szwy magnetyczne i sprężyste oraz osie kartezjańskie. Klasy węzłów użyte w blokach magnetycznym, potencjałowym i mechanicznym muszą pokrywać się z klasami wyznaczonymi przez jawne pary siatki. Rozdzielony węzeł mechaniczny na szwie podlega odrzuceniu, gdy jednej parze siatki odpowiada kilka wierzchołków mechanicznych. Periodyczna demagnetyzacja NEP działa dla Γ i signed nonzero $\mathbf k$ z jawnym Dirichletem na oznaczonej `Gamma_out`, z wyłączeniem szwów. Robin jest odrzucany w tej ścieżce; izolowana ścieżka Γ zachowuje wcześniejsze obsługiwane warunki airbox. Periodyczny stan sprężysty trzeba dostarczyć z zewnątrz, ponieważ relaksacja quasistatyczna FEM CPU nie obsługuje mechanicznych szwów periodycznych. Sprawdzenie stanu statycznego w periodycznej geometrii obejmuje zgodność magnetyzacji i przemieszczenia na każdym szwie. Używa tolerancji $10^{-8}$ dla magnetyzowania jednostkowego i względnej tolerancji $10^{-8}$ względem największej składowej przemieszczenia. W tej samej klasie periodycznej składowe baz stycznych magnetyzowania muszą być zgodne z tolerancją bezwzględną $10^{-7}$.
 
 Liczba znalezionych kandydatów jest ograniczona deklarowanym oknem i budżetem solvera. Strumieniowa certyfikacja bieguna dopuszcza do 4096 swobodnych stopni przemieszczenia. Warunki dla separacji biegunów i rezyduum Schura dotyczą publikowanych modów. Pasywny model obejmuje skończoną domenę sprężystą. Analityczna impedancja DtN ciągłego podłoża, prądy wirowe i porty radiacyjne wymagają odrębnych operatorów. FEM GPU, FDM CPU i FDM GPU wymagają odrębnych realizacji oraz kwalifikacji.
 
@@ -208,16 +289,24 @@ Liczba znalezionych kandydatów jest ograniczona deklarowanym oknem i budżetem 
 
 - [Güttel i Tisseur, The nonlinear eigenvalue problem](https://doi.org/10.1017/S0962492917000034).
 - [SLEPc, EPS — Eigenvalue Problem Solver](https://slepc.upv.es/release/documentation/manual/eps.html).
+- [Körber et al., Finite-element dynamic-matrix approach for propagating spin waves](https://doi.org/10.1063/5.0107457). Kontekst dla zależności dipolarnego operatora od $\mathbf k$; nie jest źródłem realizacji obcięcia airbox Dirichletem używanej tutaj.
 
 (source-code-index)=
 
 | Plik | Symbol | Odpowiedzialność |
 | --- | --- | --- |
-| `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.hpp` | `assemble_coupled_magnon_polaron_3d` | Definiuje bloki magnetyczne i mechaniczne. |
+| `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.hpp` | `assemble_coupled_magnon_polaron_3d` | Definiuje bloki magnetyczne, mechaniczne i parametry Blocha. |
+| `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp` | `assemble_coupled_magnon_polaron_3d` | Montuje nieprzeskalowane bloki dynamicznego Poissona na wspólnej przestrzeni P1. |
+| `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp` | `unscale_and_certify_mode` | Sprawdza residual potencjału i descriptorowego ołówka w oryginalnych jednostkach. |
+| `backends/fem/cpu/frequency_domain/dispersive_nep/dispersive_nep.cpp` | `certify_original_schur_operator` | Certyfikuje zespolony Schur NEP i niezależne rozwiązanie potencjału. |
 | `backends/fem/cpu/frequency_domain/dispersive_nep/dispersive_nep.cpp` | `certify_original_schur_operator` | Rozwiązuje pomocniczą akustykę i mierzy rezyduum Schura. |
+| `backends/fem/cpu/mfem/interactions/demag.cpp` | `compute_fresh_demag_field_for_magnetization` | Oblicza pole równowagi w sektorze Gamma z bieżącą realizacją statycznego airbox Poissona. |
+| `backends/fem/cpu/mfem/interactions/demag_poisson_lifecycle.cpp` | `context_initialize_poisson` | Wybiera statyczną przestrzeń potencjału P2 albo P1 zależnie od geometrii i redukcji tie. |
 | `backends/fem/src/api.cpp` | `fullmag_fem_solve_dispersive_nep_v1` | Rozwiązuje wymierne rozszerzenie i stosuje bramki własne. |
 | `packages/fullmag-py/src/fullmag/world.py` | `add_dispersive_nep` | Parametryzuje okno fizyczne, równowagę i solver. |
 | `crates/fullmag-ir/src/spectral_stability.rs` | `DispersiveNepParametersIR` | Waliduje kanoniczne żądanie NEP. |
 | `examples/fem_dispersive_nep_slab.py` | `study` | Definiuje tłumiony benchmark YIG/GGG. |
 | `crates/fullmag-plan/src/dispersive_nep.rs` | `plan_fem_dispersive_nep` | Weryfikuje fazę i wspólne szwy komórki magnetosprężystej. |
 | `examples/validation/fem_dispersive_nep_bloch_slab.py` | `study` | Sprawdza rozszczepienie magnetosprężyste przy obu znakach k. |
+| `examples/validation/fem_dispersive_nep_bloch_slab_dynamic_demag.py` | `study` | Dostarcza wspólną równowagę i próbki Γ, +k, −k z dynamicznym demagiem. |
+| `examples/validation/check_fem_periodic_demag_nep_oracle.py` | `main` | Niezależnie sprawdza kapsle Dirichleta, dyspersję dipolową i koniugację sektorów. |

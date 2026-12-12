@@ -71,6 +71,7 @@ enum {
     FULLMAG_FEM_FLOQUET_HILL_CERT_GOLDSTONE_CHECKED = 1u << 4,
     FULLMAG_FEM_FLOQUET_HILL_CERT_GOLDSTONE_VALID = 1u << 5,
     FULLMAG_FEM_FLOQUET_HILL_CERT_FIXED_Q_SIDEBANDS = 1u << 6,
+    FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_CELL_BLOCH = 1u << 7,
 };
 
 /*
@@ -85,12 +86,38 @@ enum {
  * [real(mu_0),imag(mu_0),...] in s^-1 and [real(rho_0),imag(rho_0),...] in
  * dimensionless units. Both arrays and the certificate are committed only
  * after orbit, Hill, K-refinement, replica-shift, and (for 2A only) Goldstone
- * checks pass. This ABI is the bounded Q=0 dense reference path; finite-Q
- * traveling-wave stability requires its separate sideband-shifted operator.
+ * checks pass. This ABI is the bounded Q=0 dense reference path. Fixed-Q
+ * traveling-wave stability and signed-Q periodic-cell 2B stability use their
+ * separate Bloch operators and entrypoints below.
  */
 FULLMAG_FEM_API int fullmag_fem_backend_solve_floquet_hill_v1(
     fullmag_fem_backend *handle,
     const fullmag_fem_floquet_hill_request_v1 *request,
+    double *out_mu_s_inv_ri,
+    uint64_t out_mu_len,
+    double *out_multiplier_ri,
+    uint64_t out_multiplier_len,
+    fullmag_fem_floquet_hill_certificate_v1 *certificate
+);
+
+/*
+ * Solve signed-Q Bloch stability of a phase-locked 2B orbit on the exact
+ * periodic P1 source cell. The orbit is full dense [phase][node][xyz] data
+ * and must be equal on every period-pair class (the driven Gamma source).
+ * `q_xyz_rad_per_m` is a signed Cartesian vector in the span of the source
+ * period-pair translations. The native provider uses full nodal C(Q), with
+ * C_i=exp(-i Q dot (r_i-r_rep)), for every temporal Hill harmonic. The same
+ * source mesh, active mask, materials, and selected Ms mass operator are used
+ * to evaluate the complete driven-2B LLG residual and complex perturbation.
+ * This route performs principal-strip and same-Q temporal-replica
+ * certification. Phase-locked 2B has no Goldstone multiplier check, including
+ * at Q=0. Nonzero-Q demag, DMI, interlayer exchange, and exchange bias are
+ * rejected until a verified Bloch operator is available.
+ */
+FULLMAG_FEM_API int fullmag_fem_backend_solve_periodic_floquet_hill_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_floquet_hill_request_v1 *request,
+    const double q_xyz_rad_per_m[3],
     double *out_mu_s_inv_ri,
     uint64_t out_mu_len,
     double *out_multiplier_ri,

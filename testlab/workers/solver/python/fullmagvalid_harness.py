@@ -18,7 +18,9 @@ import re
 import runpy
 import struct
 import zlib
+from collections.abc import Mapping
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 FDM_CUDA_FP32_PRECISION_POLICY_ID = (
@@ -457,7 +459,42 @@ def _native_build_identity(metadata: dict[str, Any]) -> dict[str, str | None] | 
             "worktree_state": worktree if worktree in ("clean", "dirty", "unknown") else None}
 
 
-def _read_native_stage_provenance(result: Any, stage_dir: Path | None = None) -> dict[str, Any]:
+def _energy_mesh(metadata: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep the executed grid or the physical extent and identity of the FEM film."""
+    layout = metadata.get("artifact_layout")
+    if not isinstance(layout, dict) or layout.get("backend") != plan.get("kind"):
+        return None
+    if plan.get("kind") == "fdm":
+        grid = plan.get("grid")
+        if (isinstance(grid, dict) and grid.get("cells") == layout.get("grid_cells")
+                and plan.get("cell_size") == layout.get("cell_size")):
+            return {"cells": grid.get("cells"), "cell_m": plan.get("cell_size"),
+                    "active_cells": layout.get("active_cell_count")}
+    elif plan.get("kind") == "fem":
+        mesh = metadata.get("mesh")
+        key = layout.get("topology_fingerprint")
+        geometry = plan.get("mesh")
+        if (not isinstance(key, str) or not key.strip() or not isinstance(mesh, dict)
+                or mesh.get("topology_fingerprint") != key or not isinstance(geometry, dict)):
+            return None
+        nodes, markers = geometry.get("nodes"), geometry.get("element_markers")
+        if (not isinstance(nodes, list) or not nodes or not isinstance(markers, list) or not markers
+                or not len(nodes) == mesh.get("node_count") == layout.get("n_nodes")
+                or not len(markers) == mesh.get("element_count") == layout.get("n_elements")
+                or any(_finite_vector(node) is None for node in nodes)):
+            return None
+        size = [max(p[i] for p in nodes) - min(p[i] for p in nodes) for i in range(3)]
+        if not all(map(math.isfinite, size)):
+            return None
+        # Element marker zero denotes air in the native FEM mesh.
+        return {"topology_fingerprint": key, "size_m": size,
+                "magnetic_only": all(type(marker) is int and marker > 0 for marker in markers)}
+    return None
+
+
+def _read_native_stage_provenance(
+    result: Any, stage_dir: Path | None = None, *, energy_steps: list[Any] | None = None,
+) -> dict[str, Any]:
     """Use the final native metadata from the one directory selected by Simulation.run."""
     observed = dict.fromkeys(("backend", "device", "precision", "mode", "execution_engine", "integrator",
                               "fem_demag", "gpu_uuid", "gpu_model", "run_id", "fallback_reason"))
@@ -467,7 +504,11 @@ def _read_native_stage_provenance(result: Any, stage_dir: Path | None = None) ->
     if not isinstance(selected, (str, Path)) or not str(selected).strip():
         return observed
     root = Path(selected).resolve()
-    metadata = _read_json_dict(root / "metadata.json") or {}
+    # Direct native runs use a flat result. Managed Zarr sessions put final metadata under artifacts.
+    metadata_path = root / "metadata.json"
+    if not metadata_path.exists() and (root / "fullmag-run.json").is_file():
+        metadata_path = root / "artifacts" / "metadata.json"
+    metadata = _read_json_dict(metadata_path) or {}
     run_id, metadata_bound = _native_storage_identity(root, metadata)
     observed["run_id"] = run_id
     if metadata.get("status") not in (None, "completed"):
@@ -525,9 +566,29 @@ def _read_native_stage_provenance(result: Any, stage_dir: Path | None = None) ->
             fem_demag = "fredkin_koehler"
         elif demag.get("model") == "airbox" and demag.get("boundary_variant") in ("robin", "dirichlet"):
             fem_demag = "poisson_" + demag["boundary_variant"]
+    plan = metadata.get("execution_plan")
+    backend_plan = plan.get("backend_plan") if isinstance(plan, dict) else None
+    material = backend_plan.get("material") if isinstance(backend_plan, dict) else None
+    damping = material.get("damping") if isinstance(material, dict) else None
+    initial_sample = None
+    if (backend == "fem" and run_id and energy_steps
+            and (_extract_attr_float(energy_steps[0], "time", "t") or 0.) > 0):
+        initial_sample = _read_fem_initial_sample(metadata_path.parent, metadata, energy_steps)
     return {
+        "initial_sample": initial_sample,
+        "energy_mesh": _energy_mesh(metadata, backend_plan)
+        if energy_steps is not None and isinstance(backend_plan, dict) else None,
+        "planned_integrator": backend_plan.get("integrator") if isinstance(backend_plan, dict) else None,
+        "fixed_timestep": backend_plan.get("fixed_timestep") if isinstance(backend_plan, dict) else None,
+        "gamma": _extract_attr_float(backend_plan, "gyromagnetic_ratio"),
+        # Reference FDM and CUDA may omit llg_mode. Neither may select a relaxation plan.
+        "precessional": isinstance(backend_plan, dict) and backend_plan.get("relaxation") is None
+        and native.get("llg_mode") in (None, "precessional"),
+        "model": _native_energy_model(backend_plan) if isinstance(backend_plan, dict)
+        and backend_plan.get("kind") == backend else None,
+        "damping": damping if type(damping) in (float, int) and math.isfinite(damping) else None,
         "backend": backend, "device": device, "precision": precision, "mode": mode, "execution_engine": engine,
-        "integrator": native.get("resolved_integrator"), "fem_demag": fem_demag, "gpu_uuid": gpu_uuid,
+        "integrator": _enum_lower(native.get("resolved_integrator")) or None, "fem_demag": fem_demag, "gpu_uuid": gpu_uuid,
         "gpu_model": gpu_model, "run_id": run_id, "fallback_occurred": fallback_occurred, "fallback_reason": fallback_reason,
         "build_identity": _native_build_identity(metadata),
     }
@@ -615,6 +676,80 @@ def _read_zarr_chunk(path: Path, meta: dict[str, Any], count: int) -> memoryview
     except (OSError, zlib.error):
         return None
     return memoryview(raw) if len(raw) == count * int(dtype[-1]) else None
+
+
+def _read_fem_initial_sample(root: Path, metadata: dict[str, Any], steps: list[Any]) -> dict[str, float] | None:
+    """Bind the FEM initialization row to the direct run and its accepted trajectory."""
+    problem = metadata["problem_meta"]
+    runtime = problem["runtime_metadata"]
+    stage_id = runtime.get("active_stage_id", problem.get("entrypoint_kind"))
+    if (runtime["resolved_output_storage"].get("data_format") != "zarr"
+            or not isinstance(stage_id, str) or not re.fullmatch(r"[\w.-]+", stage_id)):
+        return None
+
+    # Simulation.run owns a fresh directory per stage, not a shared multistage store.
+    stage = root / "results.zarr" / "stages" / f"stage_0000_{stage_id}"
+    table = stage / "table"
+    aggregate_path = root / "results.autosave.json"
+    files = (aggregate_path, stage / "manifest.json", table / ".zattrs", table / ".zarray", table / "0.0")
+    try:
+        if any(path.resolve() != path for path in files):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    aggregate, manifest, attrs, array = (_read_json_dict(path) or {} for path in files[:-1])
+    policy = {"target": "results", "layout": "separate", "format": "zarr"}
+    identity = {"target": "results", "stage_id": stage_id, "stage_index": 0}
+    if (aggregate.get("schema_version") != "fullmag.stage_autosave.artifact.v1"
+            or manifest.get("schema_version") != "stage_autosave.v1"
+            or manifest.get("complete") is not True or aggregate.get("stages") != [manifest]
+            or any(record.get(k) != v for record in (aggregate, manifest) for k, v in policy.items())
+            or any(manifest.get(k) != v for k, v in identity.items())
+            or attrs.get("completion_stage_identity") != identity):
+        return None
+
+    native = metadata["execution_provenance"]
+    producer = {key: metadata.get(key) for key in ("problem_name", "ir_version", "source_hash", "build_identity")}
+    producer.update({key: native.get(key) for key in ("execution_engine", "precision", "execution_resolution", "gpu_selection")})
+    if not producer["problem_name"] or not producer["ir_version"] or not producer["build_identity"]:
+        return None
+    for record in (manifest, attrs):
+        observed = record.get("provenance")
+        if (not isinstance(observed, dict) or any(observed.get(k) != v for k, v in producer.items())
+                or record.get("completion") != metadata.get("completion")):
+            return None
+
+    columns = manifest.get("table_quantities")
+    count = manifest.get("table_sample_count")
+    if (type(count) is not int or not 2 <= count <= len(steps) + 1
+            or not isinstance(columns, list) or not all(isinstance(c, str) for c in columns)
+            or len(columns) != len(set(columns)) or not {"step", "t", "mx", "my", "mz", "e_total"} <= set(columns)
+            or attrs.get("dimension_order") != ["sample", "quantity"] or attrs.get("quantities") != columns
+            or array.get("shape") != [count, len(columns)] or array.get("chunks") != array["shape"]
+            or array.get("dtype") != "<f8" or array.get("compressor") is not None):
+        return None
+    data = _read_zarr_chunk(table / "0.0", array, count * len(columns))
+    if data is None:
+        return None
+
+    # StageAutosave carries no run ID of its own. Every later row must therefore
+    # agree with a measured step of this run, even if the last step was off cadence.
+    rows = struct.iter_unpack(f"<{len(columns)}d", data)
+    initial = dict(zip(columns, next(rows)))
+    if initial["step"] != 0 or initial["t"] != 0 or not all(map(math.isfinite, initial.values())):
+        return None
+    accepted = iter(steps)
+    for values in rows:
+        row = dict(zip(columns, values))
+        sample = next((s for s in accepted if _extract_attr_float(s, "step") == row["step"]), None)
+        if sample is None:
+            return None
+        for key in ("t", "mx", "my", "mz", "e_total"):
+            value = _extract_attr_float(sample, "time" if key == "t" else key)
+            if value is None or not math.isclose(value, row[key], rel_tol=1e-14):
+                return None
+    initial["time"] = initial.pop("t")
+    return initial
 
 
 def _read_native_field_mean(field: Path, final_step: Any) -> dict[str, Any] | None:
@@ -724,33 +859,117 @@ def _read_zarr_final_magnetization(stage_dir: Path, final_step: Any = None) -> t
     return (stats, dataset.relative_to(stage_dir).as_posix()) if stats is not None else None
 
 
+def _finite_vector(value: Any) -> tuple[float, float, float] | None:
+    if (isinstance(value, (tuple, list)) and len(value) == 3
+            and all(type(v) in (float, int) and math.isfinite(v) for v in value)):
+        return tuple(float(v) for v in value)
+    return None
+
+
 def _extract_problem_m0_vec(problem: Any) -> tuple[float, float, float] | None:
     magnets = getattr(problem, "magnets", ()) or ()
     if not magnets:
         return None
-    m0_obj = getattr(magnets[0], "m0", None)
-    m0_val = getattr(m0_obj, "value", None)
-    if isinstance(m0_val, (tuple, list)) and len(m0_val) == 3:
-        try:
-            vec = (float(m0_val[0]), float(m0_val[1]), float(m0_val[2]))
-            if all(math.isfinite(c) for c in vec):
-                return vec
-        except (TypeError, ValueError):
+    m0 = getattr(magnets[0], "m0", None)
+    if getattr(m0, "preset_kind", None) == "uniform":
+        params = getattr(m0, "params", None)
+        return _finite_vector(params.get("direction")) if isinstance(params, Mapping) else None
+    return _finite_vector(getattr(m0, "value", None))
+
+
+def _optional_coefficient(value: Any) -> float | None:
+    """An omitted optional coefficient is zero. Invalid values cannot certify a model."""
+    if value is None:
+        return 0.
+    return float(value) if type(value) in (float, int) and math.isfinite(value) else None
+
+
+def _native_energy_model(plan: dict[str, Any]) -> dict[str, Any] | None:
+    """Retain the scalar model parameters without copying mesh or field arrays."""
+    material = plan.get("material")
+    if not isinstance(material, dict):
+        return None
+    field = (0., 0., 0.) if plan.get("external_field") is None else _finite_vector(plan["external_field"])
+    if any(plan.get(k) for k in (
+        "field_drives", "regional_field_drive_bases", "antenna_zeeman_masks", "mask_field_term_bases",
+        "solved_antenna_drive_bases", "static_external_field_xyz", "has_oersted_cylinder", "oersted_field_xyz",
+    )):
+        field = None
+
+    def dmi(key: str) -> float | None:
+        # FDM and FEM can store a scalar on the material or on the plan. Check both.
+        values = [_optional_coefficient(source[key]) for source in (material, plan) if source.get(key) is not None]
+        if len(values) == 2 and values[0] != values[1]:
             return None
-    return None
+        return values[0] if values else 0.
+
+    current = plan.get("current_density")
+    spin_driven = (
+        (current is not None and _finite_vector(current) != (0., 0., 0.))
+        or any(_optional_coefficient(plan.get(k)) != 0. for k in ("sot_current_density", "oersted_current"))
+        or any(plan.get(k) is not None for k in ("sot_drive", "spin_torque_contract", "stt_degree", "stt_spin_polarization"))
+        or any(plan.get(k) for k in ("current_modules", "spin_transport_plans", "charge_transport_plans",
+                                     "fdm_gpu_charge_transports"))
+    )
+    return {
+        "Ms": material.get("saturation_magnetisation"),
+        "A": material.get("exchange_stiffness"),
+        "Ku1": material.get("uniaxial_anisotropy_ku1", material.get("uniaxial_anisotropy")),
+        "Ku2": _optional_coefficient(material.get("uniaxial_anisotropy_ku2", material.get("uniaxial_anisotropy_k2"))),
+        "Kc1": _optional_coefficient(material.get("cubic_anisotropy_kc1")),
+        "Kc2": _optional_coefficient(material.get("cubic_anisotropy_kc2")),
+        "Kc3": _optional_coefficient(material.get("cubic_anisotropy_kc3")),
+        "Dind": dmi("interfacial_dmi"),
+        "Dbulk": dmi("bulk_dmi"),
+        "rotated_interfacial_dmi": dmi("rotated_interfacial_dmi"),
+        "temperature_K": _optional_coefficient(plan.get("temperature")) if plan.get("thermal_seed_config") is None else None,
+        "spin_driven": spin_driven,
+        "frozen_spins": plan.get("frozen_spins") is not None,
+        "axis": _finite_vector(material.get("anisotropy_axis")),
+        "exchange": plan.get("enable_exchange"),
+        "demag": plan.get("enable_demag"),
+        "uniform": not any(v is not None for k, v in material.items() if k.endswith("_field"))
+        and not any(plan.get(k) for k in ("ms_element_field", "a_element_field", "anisotropy_axis_field", "region_materials"))
+        and plan.get("dind_field") is None and plan.get("dbulk_field") is None,
+        "field": field,
+    }
 
 
-def _extract_problem_b_ext(problem: Any) -> tuple[float, float, float]:
-    energies = getattr(problem, "energy", ()) or ()
-    for term in energies:
-        if type(term).__name__ == "Zeeman":
-            field = getattr(term, "field", None) or getattr(term, "B", None)
-            if isinstance(field, (tuple, list)) and len(field) == 3:
-                try:
-                    return (float(field[0]), float(field[1]), float(field[2]))
-                except (TypeError, ValueError):
-                    pass
-    return (0.0, 0.0, 0.0)
+def _authored_energy_model(magnet: Any, problem: Any) -> dict[str, Any]:
+    material = getattr(magnet, "material", None)
+    terms = getattr(problem, "energy", ()) or ()
+    fields = [term for term in terms if type(term).__name__ == "Zeeman"]
+    field = (0., 0., 0.) if not fields else _finite_vector(getattr(fields[0], "B", None))
+    if len(fields) > 1 or any(
+        getattr(drive, "enabled", True)
+        for name in ("field_drives", "mask_field_drives", "solved_antenna_drives")
+        for drive in getattr(problem, name, ()) or ()
+    ):
+        field = None
+    return {
+        "Ms": _extract_attr_float(material, "Ms"),
+        "A": _extract_attr_float(material, "A"),
+        "Ku1": _extract_attr_float(material, "Ku1"),
+        "Ku2": _optional_coefficient(getattr(material, "Ku2", None)),
+        "Kc1": _optional_coefficient(getattr(material, "Kc1", None)),
+        "Kc2": _optional_coefficient(getattr(material, "Kc2", None)),
+        "Kc3": _optional_coefficient(getattr(material, "Kc3", None)),
+        "Dind": _optional_coefficient(getattr(material, "Dind", None)),
+        "Dbulk": _optional_coefficient(getattr(material, "Dbulk", None)),
+        "rotated_interfacial_dmi": _optional_coefficient(next(
+            (getattr(term, "D", None) for term in terms if type(term).__name__ == "RotatedInterfacialDMI"), None)),
+        "temperature_K": _optional_coefficient(getattr(problem, "temperature", None)),
+        "spin_driven": getattr(problem, "spin_torque", None) is not None or any(
+            getattr(problem, k, None) for k in ("current_modules", "spin_torques", "spin_transports")),
+        "frozen_spins": bool(getattr(problem, "magnetization_constraints", None)),
+        "axis": _finite_vector(getattr(material, "anisU", None)),
+        "exchange": [type(t).__name__ for t in terms if type(t).__name__ != "Zeeman"] == ["Exchange"],
+        "demag": any(type(t).__name__ == "Demag" for t in terms),
+        "uniform": not any(getattr(material, k, None) is not None
+                           for k in ("Ms_field", "A_field", "alpha_field", "Ku_field", "Ku2_field",
+                                     "Kc1_field", "Kc2_field", "Kc3_field", "Dind_field", "Dbulk_field")),
+        "field": field,
+    }
 
 
 def _narrow_auto_runtime_if_explicit(
@@ -873,6 +1092,192 @@ def _invoke_observables_hook(
     return hook(stage_results)
 
 
+def _stage_boundary(stage: dict[str, Any]) -> dict[str, Any]:
+    """Keep both measurements at a reset, even though their global time is identical."""
+    def sample(step: Any) -> dict[str, float | None]:
+        return {
+            "time": _extract_attr_float(step, "time", "t"),
+            "e_total": _extract_attr_float(step, "e_total", "E_total"),
+            **{axis: _extract_attr_float(step, axis) for axis in ("mx", "my", "mz")},
+        }
+
+    steps = stage["steps"]
+    return {
+        "stage_id": stage["stage_id"],
+        "run_id": stage["provenance"]["run_id"],
+        "start_source": "stage_autosave" if stage["provenance"].get("initial_sample") else "steps",
+        "start": sample(steps[0]),
+        "end": sample(steps[-1]),
+    }
+
+
+def _energy_integration(stage: dict[str, Any]) -> dict[str, Any]:
+    study = getattr(stage["problem"], "study", None)
+    dynamics = getattr(study, "dynamics", None)
+    native = stage["provenance"]
+    return {
+        "authored_llg": type(study).__name__ == "TimeEvolution" and type(dynamics).__name__ == "LLG",
+        "precessional": native.get("precessional"),
+        "authored_gamma": _extract_attr_float(dynamics, "gamma"),
+        "gamma": native.get("gamma"),
+        "authored": _enum_lower(getattr(dynamics, "integrator", None)),
+        "planned": native.get("planned_integrator"),
+        "resolved": native.get("integrator"),
+        "authored_dt_s": getattr(dynamics, "fixed_timestep", None),
+        "dt_s": native.get("fixed_timestep"),
+    }
+
+
+def _matches_energy_integration(method: dict[str, Any], request: dict[str, Any]) -> bool:
+    if (method["authored_llg"] is not True or method["precessional"] is not True
+            or not all(g is not None and math.isclose(g, 1.7595e11 * 4e-7 * math.pi, rel_tol=1e-14)
+                       for g in (method["gamma"], method["authored_gamma"]))):
+        return False
+    name = method["resolved"]
+    if (name not in ("heun", "rk4", "rk23", "rk45", "abm3")
+            or method["authored"] != name or method["planned"] != name
+            or request.get("integrator") not in (None, name)):
+        return False
+    dt = method["dt_s"]
+    if dt != method["authored_dt_s"] or (dt is not None and
+            (type(dt) not in (float, int) or not math.isfinite(dt) or dt <= 0)):
+        return False
+    if _enum_lower(request.get("sweep_param_name")) not in ("dt", "fixdt", "fix_dt"):
+        return True
+    unit = _enum_lower(request.get("sweep_param_unit"))
+    value = request.get("sweep_param_numeric")
+    if unit and unit not in ("s", "ms", "us", "μs", "µs", "ns", "ps", "fs"):
+        return False
+    if type(value) in (float, int) and unit:
+        expected = value * _SI_UNIT_MULTIPLIERS[unit]
+    else:
+        expected = _parse_optional_float(request.get("sweep_param_value")) if not unit else None
+        if expected is None and not unit:
+            expected = value
+    return (dt is not None and type(expected) in (float, int)
+            and math.isclose(dt, expected, rel_tol=1e-12))
+
+
+def _anisenergy_evidence(
+    stages: list[dict[str, Any]], boundaries: list[dict[str, Any]], checks: list[dict[str, Any]], declared: int,
+    request: dict[str, Any],
+) -> dict[str, float]:
+    """Check the two independent runs required by the anisenergy benchmark before division."""
+    def check(key: str, label: str, expected: Any, observed: Any, passed: bool) -> None:
+        record_fidelity_check(checks, check_id=key, label=label, expected=expected, observed=observed, passed=passed)
+
+    check("energy_ratio_stages", "Two stages", 2, declared, declared == len(stages) == 2)
+    if len(stages) != 2:
+        return {}
+    ids = [boundary["run_id"] for boundary in boundaries]
+    check("energy_ratio_runs", "Distinct completed native executions", "two distinct run IDs", ids,
+          all(ids) and len(set(ids)) == 2 and stages[0]["stage_id"] != stages[1]["stage_id"])
+    check("stage_2_reset", "Explicit stage 2 magnetization reset", True, stages[1]["explicit_m_reset"],
+          stages[1]["explicit_m_reset"])
+
+    lanes = [(s["provenance"]["backend"], s["provenance"]["device"], s["provenance"]["precision"])
+             for s in stages]
+    check("energy_ratio_lane", "Same native lane and precision", "same lane", lanes,
+          lanes[0] == lanes[1] and None not in lanes[0])
+    meshes = [stage["provenance"].get("energy_mesh") for stage in stages]
+    expected_size = (32e-9, 20e-9, 6e-9)
+    grid = {"cells": [32, 10, 2], "cell_m": [1e-9, 2e-9, 3e-9], "active_cells": 640}
+    fdm = lanes[0][0] == "fdm"
+    mesh = meshes[0] or {}
+    reference_mesh = mesh == grid if fdm else (
+        mesh.get("magnetic_only") is True and math.dist(mesh["size_m"], expected_size) <= 1e-20
+    )
+    check("energy_ratio_mesh", "Reference FDM grid or common magnetic FEM film",
+          grid if fdm else {"size_m": expected_size, "magnetic_only": True, "topology_fingerprint": "same"},
+          meshes, meshes[0] == meshes[1] and reference_mesh)
+    methods = [_energy_integration(stage) for stage in stages]
+    check("energy_ratio_integration", "Precessional LLG, gamma (m/(A s)), method and time step (s)",
+          "same declared and executed method at the requested sweep point", methods,
+          methods[0] == methods[1] and _matches_energy_integration(methods[0], request))
+    direction = (1.0, 0.0, 0.1)
+    expected_m = [value / math.hypot(*direction) for value in direction]
+    energies: dict[str, float] = {}
+    max_rise = 0.0
+    for i, (stage, boundary) in enumerate(zip(stages, boundaries), 1):
+        problem = stage["problem"]
+        magnets = getattr(problem, "magnets", ())
+        material = getattr(magnets[0], "material", None) if len(magnets) == 1 else None
+        authored = _extract_attr_float(material, "alpha")
+        damping = stage["provenance"].get("damping")
+        expected_alpha = 1.0 if i == 1 else 0.0
+        check(f"stage_{i}_alpha", f"Stage {i} Gilbert damping", expected_alpha,
+              {"authored": authored, "native": damping}, authored == damping == expected_alpha)
+        m0 = _extract_problem_m0_vec(problem)
+        start, end = boundary["start"], boundary["end"]
+        measured = [start[axis] for axis in ("mx", "my", "mz")]
+        check(f"stage_{i}_m0", f"Stage {i} initial magnetization", expected_m,
+              {"authored": m0, "native": measured},
+              m0 is not None and math.hypot(*m0) > 0.0
+              and math.dist([v / math.hypot(*m0) for v in m0], expected_m) <= 1e-12
+              and None not in measured and math.dist(measured, expected_m) <= 1e-6)
+        magnet = magnets[0] if len(magnets) == 1 else None
+        size = _finite_vector(getattr(getattr(magnet, "geometry", None), "size", None))
+        expected_model = {"Ms": 1e6, "A": 1e-11, "Ku1": 1e6, "Ku2": 0., "Kc1": 0., "Kc2": 0., "Kc3": 0.,
+                          "Dind": 0., "Dbulk": 0., "rotated_interfacial_dmi": 0.,
+                          "temperature_K": 0., "spin_driven": False, "frozen_spins": False,
+                          "axis": (0., 0., 1.),
+                          "exchange": True, "demag": False, "uniform": True}
+        authored_model = _authored_energy_model(magnet, problem)
+        native_model = dict(stage["provenance"].get("model") or {})
+        fields = [authored_model.pop("field"), native_model.pop("field", None)]
+        check(f"stage_{i}_field", f"Stage {i} external field (T)", [0., 0., 0.], fields,
+              fields == [(0., 0., 0.)] * 2)
+        check(f"stage_{i}_model", f"Stage {i} geometry and magnetic parameters (SI)",
+              {"size": expected_size, **expected_model},
+              {"size": size, "authored": authored_model, "native": native_model},
+              size is not None and math.dist(size, expected_size) < 1e-20
+              and authored_model == native_model == expected_model)
+
+        steps = stage["steps"]
+        times = [_extract_attr_float(step, "time", "t") for step in steps]
+        totals = [_extract_attr_float(step, "e_total", "E_total") for step in steps]
+        complete = (len(times) >= 2 and None not in times and times[0] == 0.
+                    and math.isclose(times[-1], 1e-9, rel_tol=1e-9)
+                    and all(a < b for a, b in zip(times, times[1:]))
+                    and None not in totals)
+        check(f"stage_{i}_samples", f"Stage {i} ordered total energy samples (J)",
+              {"start_s": 0., "end_s": 1e-9, "minimum_count": 2},
+              {"start": start, "end": end, "count": len(steps)}, complete)
+        if complete:
+            energies[f"E{i}_0"] = start["e_total"]
+            energies[f"E{i}_1"] = end["e_total"]
+            if i == 1:
+                # Bound cumulative drift as well as a single anomalous step.
+                minimum = totals[0]
+                for energy in totals:
+                    max_rise = max(max_rise, energy - minimum)
+                    minimum = min(minimum, energy)
+
+    if len(energies) != 4:
+        return energies
+    e1, e2 = energies["E1_0"], energies["E2_0"]
+    d1, d0 = energies["E1_1"] - e1, energies["E2_1"] - e2
+    # Compare against a roundoff scale in joules. Ku1 * V is the anisotropy energy scale.
+    eps = 2.0 ** (-23 if stages[0]["provenance"]["precision"] == "single" else -52)
+    scale = max(abs(e1), abs(energies["E1_1"]), 1e6 * 32e-9 * 20e-9 * 6e-9)
+    floor = 64.0 * eps * scale
+    check("stage2_initial_energy_reset", "Identical initial total energy (J)", e1, e2,
+          math.isclose(e1, e2, rel_tol=1e-6, abs_tol=floor))
+    check("energy_ratio_dissipation", "Damped energy decrease above roundoff (J)", {"below": -floor},
+          d1 if math.isfinite(d1) else None, math.isfinite(d1) and d1 < -floor)
+    check("energy_ratio_monotonic", "Maximum damped energy rise from the running minimum (J)", {"max": floor},
+          max_rise if math.isfinite(max_rise) else None, math.isfinite(max_rise) and max_rise <= floor)
+    if math.isfinite(d1) and math.isfinite(d0):
+        energies.update(dE1=d1, dE0=d0)
+    if _compute_fidelity_status(checks) == "verified":
+        ratio = abs(d0 / d1)
+        check("energy_ratio_finite", "Finite undamped-to-damped energy ratio", "finite",
+              ratio if math.isfinite(ratio) else None, math.isfinite(ratio))
+        if math.isfinite(ratio):
+            energies["energy_ratio_R"] = ratio
+    return energies
+
+
 def execute_captured_study(
     *,
     fm_module: Any,
@@ -894,6 +1299,7 @@ def execute_captured_study(
     target_dir = Path(out_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
 
+    require_ratio = os.environ.get("FULLMAGVALID_ENERGY_RATIO") == "1"
     runnable_stages: list[tuple[str, Any, float | None, bool]] = []
     for idx, st in enumerate(captured_stages, start=1):
         action = getattr(st, "action", None)
@@ -906,6 +1312,15 @@ def execute_captured_study(
         until_s = getattr(st, "default_until_seconds", None)
         mag_assigns = getattr(st, "magnetization_assignments", None)
         has_explicit_m_reset = bool(mag_assigns)
+        if require_ratio and has_explicit_m_reset:
+            magnets = getattr(problem, "magnets", ()) or ()
+            magnet = magnets[0] if len(magnets) == 1 else None
+            object_id = getattr(magnet, "object_id", None) or getattr(magnet, "name", None)
+            has_explicit_m_reset = bool(
+                object_id and len(mag_assigns) == 1 and getattr(mag_assigns[0], "object_id", None) == object_id
+                and getattr(mag_assigns[0], "region_id", None) is None
+                and getattr(mag_assigns[0], "initializer", None) == getattr(magnet, "m0", None)
+            )
         runnable_stages.append(
             (
                 str(stage_id),
@@ -962,34 +1377,6 @@ def execute_captured_study(
         authored_disc = _normalize_backend_token(_enum_lower(getattr(authored_rt, "backend_target", None)))
         authored_prec = _enum_lower(getattr(authored_rt, "execution_precision", None))
 
-        # Record fidelity metadata from the actual Problem before execution.
-        magnets = getattr(problem, "magnets", ()) or ()
-        if magnets:
-            mag0 = magnets[0]
-            mat0 = getattr(mag0, "material", None)
-            alpha_val = _extract_attr_float(mat0, "alpha") if mat0 is not None else None
-            if alpha_val is not None:
-                record_fidelity_check(
-                    fidelity_checks,
-                    check_id=f"stage_{idx}_alpha",
-                    label=f"Stage {idx} ({stage_id}) Gilbert damping alpha",
-                    expected=alpha_val,
-                    observed=alpha_val,
-                    passed=True,
-                    severity="error",
-                )
-            m0_vec = _extract_problem_m0_vec(problem)
-            if m0_vec is not None:
-                record_fidelity_check(
-                    fidelity_checks,
-                    check_id=f"stage_{idx}_m0",
-                    label=f"Stage {idx} ({stage_id}) initial magnetization m0",
-                    expected=list(m0_vec),
-                    observed=list(m0_vec),
-                    passed=True,
-                    severity="error",
-                )
-
         stage_out_dir = target_dir / stage_id
         until_s = _resolve_stage_until_seconds(problem, raw_until_s)
         run_kwargs: dict[str, Any] = {"output_dir": str(stage_out_dir)}
@@ -1011,7 +1398,9 @@ def execute_captured_study(
                 "Silent fallback or synthetic results are strictly forbidden."
             )
 
-        native_prov = _read_native_stage_provenance(res, stage_out_dir)
+        native_prov = _read_native_stage_provenance(res, stage_out_dir, energy_steps=steps if require_ratio else None)
+        if native_prov.get("initial_sample") is not None:
+            steps.insert(0, SimpleNamespace(**native_prov["initial_sample"]))
         if native_prov["fallback_occurred"]:
             raise RuntimeError(
                 f"Silent fallback reported by native solver in stage '{stage_id}': "
@@ -1065,7 +1454,10 @@ def execute_captured_study(
         prev_final_m = getattr(res, "final_magnetization", None)
         last_native_prov = native_prov
 
-        for st in steps:
+        for step_index, st in enumerate(steps):
+            # The right limit at the reset is kept separately in stage_boundaries.
+            if require_ratio and idx == 2 and step_index == 0:
+                continue
             t_local = _extract_attr_float(st, "time", "t")
             if t_local is None:
                 continue
@@ -1149,50 +1541,6 @@ def execute_captured_study(
             summary["zarr_path"] = zarr_path
     (target_dir / "final_m_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
-    # Automatically compute two-stage energy conservation ratio when 2+ stages report E_total.
-    if len(stage_results) >= 2:
-        s1_steps = stage_results[0]["steps"]
-        s2_steps = stage_results[1]["steps"]
-        e1_0 = _extract_attr_float(s1_steps[0], "e_total", "E_total")
-        e1_1 = _extract_attr_float(s1_steps[-1], "e_total", "E_total")
-        e2_0 = _extract_attr_float(s2_steps[0], "e_total", "E_total")
-        e2_1 = _extract_attr_float(s2_steps[-1], "e_total", "E_total")
-        if None not in (e1_0, e1_1, e2_0, e2_1):
-            dE1 = e1_1 - e1_0  # type: ignore[operator]
-            dE0 = e2_1 - e2_0  # type: ignore[operator]
-            observables["E1_0"] = e1_0
-            observables["E1_1"] = e1_1
-            observables["E2_0"] = e2_0
-            observables["E2_1"] = e2_1
-            observables["dE1"] = dE1
-            observables["dE0"] = dE0
-            if abs(dE1) > 1.0e-30:
-                observables["energy_ratio_R"] = abs(dE0 / dE1)
-            # Only require E2_0 == E1_0 when Stage 2 explicitly reset m to the same initial state
-            # under the same external field (e.g. anisenergy), not for Relax -> B_ext -> Run sequences.
-            s1_m0 = _extract_problem_m0_vec(stage_results[0]["problem"])
-            s2_m0 = _extract_problem_m0_vec(stage_results[1]["problem"])
-            s1_bext = _extract_problem_b_ext(stage_results[0]["problem"])
-            s2_bext = _extract_problem_b_ext(stage_results[1]["problem"])
-            same_reset_state = (
-                s1_m0 is not None
-                and s2_m0 is not None
-                and all(abs(a - b) <= 1.0e-12 for a, b in zip(s1_m0, s2_m0))
-                and all(abs(a - b) <= 1.0e-12 for a, b in zip(s1_bext, s2_bext))
-            )
-            if same_reset_state:
-                e_reset_rel = abs(e2_0 - e1_0) / max(abs(e1_0), 1.0e-30)  # type: ignore[operator]
-                record_fidelity_check(
-                    fidelity_checks,
-                    check_id="stage2_initial_energy_reset",
-                    label="Stage 2 starts from identical initial total energy E2_0 == E1_0",
-                    expected=e1_0,
-                    observed=e2_0,
-                    passed=e_reset_rel <= 1.0e-6,
-                    severity="error",
-                    detail=f"|E2_0 - E1_0| / |E1_0| = {e_reset_rel:.3e}",
-                )
-
     channels: dict[str, dict[str, Any]] = {}
     for ch_name, unit, vals in (
         ("e_total", "J", e_total_vals),
@@ -1218,6 +1566,15 @@ def execute_captured_study(
         "channels": channels,
     }
 
+    # An explicit manifest assertion selects the benchmark. Other multistage studies
+    # have different initial conditions and cannot certify this protocol.
+    boundaries = [_stage_boundary(stage) for stage in stage_results]
+    energy_evidence = None
+    if require_ratio:
+        energy_evidence = _anisenergy_evidence(
+            stage_results, boundaries, fidelity_checks, len(captured_stages), explicit_req,
+        )
+
     # Optional clean post-processing hook in scenario.py or companion observables.py:
     # def compute_observables(results[, script_globals]): -> dict of observables (or {"observables": ..., "series": ..., "fidelity_checks": ...})
     hook = script_globals.get("compute_observables")
@@ -1229,12 +1586,21 @@ def execute_captured_study(
         if isinstance(hook_out, dict):
             if "observables" in hook_out and isinstance(hook_out["observables"], dict):
                 observables.update(hook_out["observables"])
-                if isinstance(hook_out.get("series"), dict):
+                if not require_ratio and isinstance(hook_out.get("series"), dict):
                     series = hook_out["series"]
                 if isinstance(hook_out.get("fidelity_checks"), list):
                     fidelity_checks.extend(hook_out["fidelity_checks"])
             else:
                 observables.update(hook_out)
+
+    series["stage_boundaries"] = boundaries
+    if energy_evidence is not None:
+        # Postprocessing may add observables but cannot supply or replace native evidence.
+        for key in ("E1_0", "E1_1", "E2_0", "E2_1", "dE1", "dE0", "energy_ratio_R", "e_total_final"):
+            observables.pop(key, None)
+        if boundaries[-1]["end"]["e_total"] is not None:
+            observables["e_total_final"] = boundaries[-1]["end"]["e_total"]
+        observables.update(energy_evidence)
 
     # The final stage describes the lane in the summary, but it does not attest previous stages.
     stage_builds = [stage["provenance"]["build_identity"] for stage in stage_results]

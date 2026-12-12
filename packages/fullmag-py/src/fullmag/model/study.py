@@ -2493,9 +2493,12 @@ class FloquetStability:
         )
         if self.orbit_method not in (None, "hbm_s2", "tw_bloch_s2"):
             raise ValueError("orbit_method must be 'hbm_s2' or 'tw_bloch_s2'")
-        if any(value != 0.0 for vector in self.modulation_q_grid for value in vector) and self.orbit_method != "tw_bloch_s2":
+        if any(value != 0.0 for vector in self.modulation_q_grid for value in vector) and self.orbit_method not in (
+            "hbm_s2",
+            "tw_bloch_s2",
+        ):
             raise ValueError(
-                "nonzero modulation_q_grid requires a conservative tw_bloch_s2 source orbit"
+                "nonzero modulation_q_grid requires an explicitly pinned hbm_s2 or tw_bloch_s2 source orbit"
             )
 
         hill_harmonics = parse_integer(self.hill_harmonics, "hill_harmonics", minimum=1)
@@ -2535,7 +2538,9 @@ class FloquetStability:
             "goldstone_multiplier_tol": self.goldstone_multiplier_tol,
             "sampling": {"outputs": []},
         }
-        if self.orbit_method == "tw_bloch_s2":
+        if self.orbit_method == "tw_bloch_s2" or any(
+            value != 0.0 for vector in self.modulation_q_grid for value in vector
+        ):
             payload["orbit_method"] = self.orbit_method
         return payload
 

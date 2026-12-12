@@ -305,18 +305,11 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         errors.push("automatic mesh preparation requires FEM execution".to_string());
     }
 
-    let tw_bloch_floquet = if let StudyIR::FloquetStability { stability, .. } = &problem.study {
-        let is_tw = stability.orbit_method
-            == Some(fullmag_ir::NonlinearOrbitMethodIR::TwBlochS2);
-        if stability.modulation_q_grid.iter().flatten().any(|q| *q != 0.0) && !is_tw {
-            errors.push(
-                "floquet_stability nonzero Q requires a tw_bloch_s2 source; fallback=none".into(),
-            );
-        }
-        is_tw
-    } else {
-        false
-    };
+    let tw_bloch_floquet = matches!(
+        &problem.study,
+        StudyIR::FloquetStability { stability, .. }
+            if stability.orbit_method == Some(fullmag_ir::NonlinearOrbitMethodIR::TwBlochS2)
+    );
     if floquet_stability || dispersive_nep {
         let study = if floquet_stability { "floquet_stability" } else { "dispersive_nep" };
         if resolved_backend != BackendTarget::Fem || util::runtime_requests_cuda(problem) {
@@ -480,17 +473,36 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         BackendTarget::Auto => unreachable!("auto backend should resolve before dispatch"),
     }?;
 
-    if floquet_stability {
+    if let StudyIR::FloquetStability { stability, .. } = &problem.study {
         let fullmag_ir::BackendPlanIR::Fem(fem) = &execution_plan.backend_plan else {
             unreachable!("Floquet stability requires a FEM carrier");
         };
-        if fem.fe_order != 1 || !fem.mesh.periodic_node_pairs.is_empty() {
-            return Err(PlanError { reasons: vec![
-                "floquet_stability requires a P1 FEM carrier without periodic node constraints".into()
-            ] });
+        let reject = |reason: &str| PlanError {
+            reasons: vec![format!("floquet_stability {reason}; fallback=none")],
+        };
+        if fem.fe_order != 1 {
+            return Err(reject("requires a P1 FEM carrier"));
+        }
+        let periodic_axes =
+            mesh::cartesian_periodic_axis_mask(&fem.mesh).map_err(|reason| reject(&reason))?;
+        if periodic_axes != 0
+            && stability
+                .orbit_method
+                .is_some_and(|method| method != fullmag_ir::NonlinearOrbitMethodIR::HbmS2)
+        {
+            return Err(reject("requires an hbm_s2 source for a periodic cell"));
+        }
+        if stability.modulation_q_grid.iter().any(|q| {
+            q.iter()
+                .enumerate()
+                .any(|(axis, component)| *component != 0.0 && periodic_axes & (1 << axis) == 0)
+        }) {
+            return Err(reject(
+                "requires nonzero Q components to lie in the realized periodic axes",
+            ));
         }
         execution_plan.provenance.notes.push(format!(
-            "Floquet stability: requested_device={}, resolved_device=cpu, operator=periodic_llg_variational",
+            "Floquet stability: requested_device={}, resolved_device=cpu, operator=periodic_llg_variational, periodic_axis_mask={periodic_axes:#x}",
             util::runtime_device_request(problem).unwrap_or("auto")
         ));
     }
@@ -502,8 +514,8 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             .unwrap_or_else(|| std::slice::from_ref(&fem.material.damping));
         let reason = if fem.fe_order != 1 || fem.precision != fullmag_ir::ExecutionPrecision::Double {
             Some("nonlinear_dispersion requires an FP64 FEM P1 carrier")
-        } else if !fem.mesh.periodic_node_pairs.is_empty() {
-            Some("nonlinear_dispersion hbm_s2 does not support periodic node constraints")
+        } else if !driven_frc && !fem.mesh.periodic_node_pairs.is_empty() {
+            Some("nonlinear_dispersion conservative hbm_s2 does not support periodic node constraints")
         } else if !driven_frc && (fem.material.damping != 0.0 || resolved_damping.iter().any(|&a| a != 0.0)) {
             Some("nonlinear_dispersion conservative_nnm resolved nonzero Gilbert damping")
         } else if driven_frc && (resolved_damping.iter().any(|&a| !a.is_finite() || a < 0.0)
@@ -524,8 +536,12 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         if let Some(reason) = reason {
             return Err(PlanError { reasons: vec![reason.into()] });
         }
+        let periodic_axes =
+            mesh::cartesian_periodic_axis_mask(&fem.mesh).map_err(|reason| PlanError {
+                reasons: vec![format!("nonlinear_dispersion {reason}; fallback=none")],
+            })?;
         execution_plan.provenance.notes.push(format!(
-            "Nonlinear LLG orbit: requested_device={}, resolved_device=cpu, projection=hbm_s2, regime={}",
+            "Nonlinear LLG orbit: requested_device={}, resolved_device=cpu, projection=hbm_s2, regime={}, periodic_axis_mask={periodic_axes:#x}",
             util::runtime_device_request(problem).unwrap_or("auto"),
             if driven_frc { "driven_frc" } else { "conservative_nnm" }
         ));

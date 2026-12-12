@@ -677,17 +677,27 @@ class TestMx3Mumax3Corpus(unittest.TestCase):
         self.assertEqual(failures, [], "\n".join(failures))
         self.assertTrue(result.runnable)
 
-    def test_external_solvers_176_corpus(self) -> None:
+    def test_external_solvers_pinned_corpus(self) -> None:
+        # Match the gitlink, including additions, instead of accepting a stale file count.
+        revision = subprocess.check_output(
+            ["git", "-C", str(STAGE_ROOT), "rev-parse", "HEAD:external_solvers/3"], text=True
+        ).strip()
+        tracked = subprocess.check_output(
+            ["git", "-C", str(MUMAX_ROOT), "ls-tree", "--name-only", f"{revision}:test"], text=True
+        ).splitlines()
+        expected = sorted(name for name in tracked if name.endswith(".mx3"))
+        self.assertIn("anisenergy.mx3", expected)
         files = sorted(MUMAX_TEST_DIR.glob("*.mx3"))
-        self.assertIn(
-            len(files),
-            (176, 177),
-            f"Expected 176 or 177 .mx3 files in {MUMAX_TEST_DIR}, found {len(files)}",
-        )
+        self.assertEqual([path.name for path in files], expected)
+        subprocess.run(["git", "-C", str(MUMAX_ROOT), "diff", "--quiet", revision, "--", "test/*.mx3"], check=True)
 
         all_failures: list[str] = []
         for path in files:
-            _, failures = self._verify_file(path, label=path.name)
+            result, failures = self._verify_file(path, label=path.name)
+            if path.name == "anisenergy.mx3" and result is not None:
+                self.assertTrue(result.runnable, result.blockers)
+                self.assertEqual(result.unsupported, [])
+                self.assertEqual(result.coverage_summary["stages_count"], 2)
             all_failures.extend(failures)
 
         self.assertEqual(all_failures, [], "Corpus failures:\n" + "\n".join(all_failures))

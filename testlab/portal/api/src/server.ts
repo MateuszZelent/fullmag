@@ -1712,6 +1712,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const campaigns = store.listScenarioCampaigns(
               scenarioId,
               Number.isFinite(limitParam) ? limitParam : 20,
+              url.searchParams.get("version_id")?.trim() || null,
             );
             sendJson(res, 200, { campaigns });
             return;

@@ -903,9 +903,11 @@ export const testlabApi = {
     return res.campaign;
   },
 
-  async listStudyCampaigns(scenarioId: string, limit = 20): Promise<ComparisonCampaignRecord[]> {
+  async listStudyCampaigns(scenarioId: string, limit = 20, versionId?: string): Promise<ComparisonCampaignRecord[]> {
+    const search = new URLSearchParams({ limit: String(limit) });
+    if (versionId) search.set("version_id", versionId);
     const res = await apiRequest<{ campaigns: ComparisonCampaignRecord[] }>(
-      `/api/studies/${encodeURIComponent(scenarioId)}/campaigns?limit=${limit}`,
+      `/api/studies/${encodeURIComponent(scenarioId)}/campaigns?${search}`,
     );
     return res.campaigns;
   },

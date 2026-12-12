@@ -804,6 +804,8 @@ export interface WorkerClaimRequest {
 }
 
 export interface WorkerClaimAssignment {
+  /** Validated binding for the ratio in the exact MuMax3 script handed to the worker. */
+  readonly energy_ratio_expect?: { readonly label: string; readonly script_sha256: string } | null;
   readonly attempt_id: string;
   readonly lab_run_id: string;
   readonly scenario_id: string;
@@ -2025,10 +2027,10 @@ export interface AlignedSeriesChannel {
   readonly gpu_uuid?: string | null;
   readonly y_values: readonly number[];
   readonly delta_values: readonly number[];
-  readonly max_abs_error: number;
-  readonly l2_error: number;
+  readonly max_abs_error: number | null;
+  readonly l2_error: number | null;
   readonly rel_l2_error: number | null;
-  readonly rms_error: number;
+  readonly rms_error: number | null;
   readonly tolerance_budget_pct: number | null;
   readonly passed: boolean | null;
   readonly duration_ms: number | null;
@@ -2069,18 +2071,29 @@ export interface StudyResultsComparisonResponse {
   }[];
 }
 
-export interface ConvergenceOrderSeries {
+export interface StudyMetricSeriesIdentity {
   readonly series_key: string;
   readonly label: string;
+  readonly version_id: string;
+  readonly version_number: number;
+  readonly variant_id: string | null;
   readonly solver_engine: SolverEngineKind;
   readonly discretization: SolverDiscretization | null;
   readonly device: SolverDevice;
   readonly precision: SolverPrecision;
+  readonly unit: string;
+  readonly sweep_param_name: string | null;
+  readonly sweep_param_unit: string | null;
+}
+
+export interface ConvergenceOrderSeries extends StudyMetricSeriesIdentity {
+  readonly commit_sha: string | null;
   readonly points: readonly {
     readonly run_id: string;
     readonly param_label: string;
     readonly param_value: number;
     readonly error: number;
+    readonly threshold: number | null;
     readonly passed: boolean | null;
   }[];
   readonly observed_order_p: number | null;
@@ -2095,9 +2108,23 @@ export interface StudyConvergenceResponse {
   readonly metric_key: string;
   readonly sweep_param_name: string;
   readonly sweep_param_unit: string;
+  readonly inverse_param: boolean;
+  readonly unit: string;
+  readonly available_metrics: readonly string[];
+  readonly excluded_attempt_count: number;
   readonly threshold: number | null;
   readonly target_order_p: number | null;
   readonly series: readonly ConvergenceOrderSeries[];
+}
+
+export interface CheckoutTrendSeries extends StudyMetricSeriesIdentity {
+  readonly sweep_param_numeric: number | null;
+  readonly sweep_param_value: string | null;
+  readonly effective_script_sha256: string | null;
+  readonly comparable: boolean;
+  readonly expected_value: number | null;
+  readonly threshold: number | null;
+  readonly points: readonly CheckoutTrendPoint[];
 }
 
 export interface CheckoutTrendPoint {
@@ -2118,6 +2145,7 @@ export interface CheckoutTrendPoint {
   readonly gpu_labels: readonly string[];
   readonly gpu_uuids?: readonly string[];
   readonly runs: readonly {
+    readonly attempt_id: string;
     readonly lab_run_id: string;
     readonly version_id: string;
     readonly actual_value: number;
@@ -2143,16 +2171,10 @@ export interface StudyCheckoutTrendsResponse {
     readonly host_node_id: string | null;
   }[];
   readonly selected_gpu_uuid?: string | null;
+  readonly excluded_attempt_count: number;
+  /** Shared absolute error allowance, only if every displayed point agrees. */
   readonly threshold: number | null;
-  readonly series: readonly {
-    readonly series_key: string;
-    readonly label: string;
-    readonly solver_engine: SolverEngineKind;
-    readonly discretization: SolverDiscretization | null;
-    readonly device: SolverDevice;
-    readonly precision: SolverPrecision;
-    readonly points: readonly CheckoutTrendPoint[];
-  }[];
+  readonly series: readonly CheckoutTrendSeries[];
 }
 
 export interface DraftCriteriaEvalRequest {

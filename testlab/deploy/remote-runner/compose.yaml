@@ -2,6 +2,8 @@ name: fullmagvalid-remote-runner
 
 services:
   runner-solver:
+    # Reap orphaned native solver children after a timed-out wrapper exits.
+    init: true
     profiles: ["solver", "all"]
     build:
       context: ../..

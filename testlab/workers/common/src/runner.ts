@@ -63,6 +63,7 @@ export interface BackendPythonExecResult {
   readonly durationMs: number;
   readonly stdout: string;
   readonly stderr: string;
+  readonly targetConfirmedStopped?: boolean;
   readonly rusage: { readonly cpuTimeS: number; readonly ramPeakBytes: number } | null;
   readonly outputFiles: ReadonlyArray<{ readonly path: string; readonly contentBase64: string }>;
 }
@@ -823,6 +824,8 @@ export class WorkerRunnerLoop {
               durationMs: Math.max(1, Number(evt.duration_ms ?? 1)),
               stdout: typeof evt.stdout === "string" ? evt.stdout : "",
               stderr: typeof evt.stderr === "string" ? evt.stderr : "",
+              targetConfirmedStopped:
+                typeof evt.target_confirmed_stopped === "boolean" ? evt.target_confirmed_stopped : undefined,
               rusage,
               outputFiles,
             };

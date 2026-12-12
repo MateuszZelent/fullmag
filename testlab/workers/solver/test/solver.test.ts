@@ -19,6 +19,36 @@ import {
   ProcessSolverTargetAdapter,
 } from "../dist/index.js";
 
+it("selects the native field writer for FEM and CUDA while preserving CPU-only FDM snapshots", async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "testlab-solver-field-storage-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const adapter = new ProcessSolverTargetAdapter({ gpuProbe: async () => ({ sample: null, unavailableReason: "TEST_NO_GPU_DEVICE" }) });
+  const noop = async () => {};
+  writeFileSync(path.join(root, "scenario.py"),
+    "import os\nprint('writer=' + os.environ.get('FULLMAG_ARTIFACT_FIELD_STORAGE', 'unset'), flush=True)\n");
+  for (const [discretization, device, expected] of [
+    ["fdm", "cpu", "json"], ["fdm", "gpu", "zarr"], ["fem", "cpu", "zarr"], ["fem", "gpu", "zarr"],
+  ] as const) {
+    const out = mkdtempSync(path.join(root, "attempt-"));
+    let writer = "";
+    const result = await adapter.executeAttempt({
+      workDir: out, packageDir: root, outputDir: out, signal: new AbortController().signal,
+      assignment: {
+        attempt_id: "attempt", scenario_id: "scenario", version_id: "v1", requested_profile: "solver-" + device,
+        environment: { capabilities: [] }, evidence_tier: "runtime_solver", manifest: { assertions: [] },
+        requested_solver_spec: { engine: "fullmag", discretization, device, precision: "double" },
+      },
+      appendLog: (_stage: string, line: string) => {
+        if (line.startsWith("writer=")) writer = line.slice(7).trim();
+      },
+      isCancelled: () => false, isTimedOut: () => false, updateStage: noop, flushLogs: noop, emitEvent: noop,
+      setTargetExecutionId: noop, uploadFile: noop, uploadArtifact: noop,
+    } as Parameters<ProcessSolverTargetAdapter["executeAttempt"]>[0]);
+    assert.equal(result.solverExitCode, 0);
+    assert.equal(writer, expected, discretization + "/" + device);
+  }
+});
+
 it("attributes a runtime solver's binary to its executed stages even when a different checkout is ready", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "testlab-solver-identity-"));
   const nativeBuild = {
@@ -35,6 +65,7 @@ it("attributes a runtime solver's binary to its executed stages even when a diff
       const out = mkdtempSync(path.join(root, "attempt-"));
       const receipt = { run_id: "native-run", resolved_lane: "fdm_cpu", build_identity: recorded };
       writeFileSync(path.join(root, "scenario.py"),
+        "import os\nassert os.environ.get('FULLMAGVALID_ENERGY_RATIO') == " + (recorded ? "'1'" : "None") + "\n" +
         "from pathlib import Path\nPath('fullmag_execution.json').write_text(" + JSON.stringify(JSON.stringify(receipt)) + ")\n");
       const noop = async () => {};
       const result = await adapter.executeAttempt({
@@ -42,6 +73,9 @@ it("attributes a runtime solver's binary to its executed stages even when a diff
         assignment: {
           attempt_id: "attempt", scenario_id: "scenario", version_id: "v1", requested_profile: "solver-cpu",
           environment: { capabilities: [] }, evidence_tier: tier, target_checkout: "selected-checkout",
+          manifest: { assertions: recorded ? [{
+            kind: "numeric.close", actual: { artifact: "observables.json", field: "energy_ratio_R" },
+          }] : [] },
         },
         provisionFullmagCheckout: async () => ({
           checkoutId: "selected-checkout", commitSha: provisionedBuild.git_commit, targetUrl: "http://backend",
@@ -380,6 +414,13 @@ if [ "$1" = "-v" ]; then
   echo "mumax3 3.10_mock CUDA 12.4"
   exit 0
 fi
+if [ "$1" = "-I" ]; then
+  shift 3
+  echo '[{"uuid":"GPU-MOCK-4090","name":"NVIDIA GeForce RTX 4090"}]' >&3
+  exec 3>&-
+  exec "$@"
+fi
+echo "//GPU info: NVIDIA GeForce RTX 4090 (24564MB)"
 OUT_DIR=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "-o" ]; then
@@ -522,7 +563,7 @@ save_study_results(
             exclusive: true,
           },
         }),
-        mumax3: { mumax3Bin: fakeMumaxBin, dockerImage: null },
+        mumax3: { mumax3Bin: fakeMumaxBin, dockerImage: null, pythonBin: fakeMumaxBin },
       });
       const loop = createSolverRunnerLoop({
         baseUrl: portal.baseUrl,
@@ -549,6 +590,8 @@ save_study_results(
       const { run: mxRun } = (await mxRes.json()) as { run: LabRunRecord };
       assert.equal(mxRun.verdict, "passed");
       assert.equal(mxRun.resolved_solver_spec?.engine, "mumax3");
+      assert.equal(mxRun.confirmed_gpu_uuid, "GPU-MOCK-4090");
+      assert.equal(mxRun.fidelity_checks?.find(c => c.check_id === "mumax3_compute_gpu")?.passed, true);
       assert.match(mxRun.resolved_solver_spec?.oracle_version ?? "", /mumax3/);
       const mxObsRes = await fetch(
         `${portal.baseUrl}/api/attempts/${mxRun.attempts[0]!.attempt_id}/artifacts/observables.json`,
@@ -808,11 +851,13 @@ with tempfile.TemporaryDirectory() as td:
     ser = json.loads((out_dir / "series.json").read_text(encoding="utf-8"))
     exe = json.loads((out_dir / "fullmag_execution.json").read_text(encoding="utf-8"))
     assert obs["stages_executed"] == 2, obs
-    assert abs(obs["energy_ratio_R"] - 1e-8) < 1e-12, obs
+    # Generic runs have no energy-ratio requirement or independent protocol evidence.
+    assert "energy_ratio_R" not in obs, obs
+    assert len(ser["stage_boundaries"]) == 2, ser
     assert len(ser["x"]) >= 3 and "e_total" in ser["channels"], ser
     assert exe["provenance_verified"] is True, exe
     assert exe["resolved_lane"] == "fdm_cpu", exe
-    assert exe["fidelity_status"] == "verified", exe
+    assert exe["fidelity_status"] == "not_applicable", exe
     # Regression B: Native solver run_id from output-storage.json MUST propagate as target_execution_id & run_id!
     assert exe["target_execution_id"] == "py-native-123456-1", exe
     assert exe["run_id"] == "py-native-123456-1", exe
@@ -1115,6 +1160,12 @@ if [ "$1" = "-v" ]; then
   echo "mumax3 3.10_failmock"
   exit 0
 fi
+if [ "$1" = "-I" ]; then
+  shift 3
+  echo '[{"uuid":"GPU-HARDEN","name":"NVIDIA GeForce RTX 4090"}]' >&3
+  exec 3>&-
+  exec "$@"
+fi
 echo "syntax error in study_oracle.mx3" >&2
 exit 1
 `,
@@ -1152,7 +1203,7 @@ exit 1
             exclusive: true,
           },
         }),
-        mumax3: { mumax3Bin: failingMumaxBin, dockerImage: null },
+        mumax3: { mumax3Bin: failingMumaxBin, dockerImage: null, pythonBin: failingMumaxBin },
       });
       const hardenedLoop = createSolverRunnerLoop({
         baseUrl: portal.baseUrl,
@@ -1229,6 +1280,15 @@ exit 1
         fakeDockerBin,
         `#!/bin/sh
 if [ "$1" = "rm" ]; then
+  exit 0
+fi
+if [ "$1" = "top" ]; then
+  echo PID
+  echo 9851
+  exit 0
+fi
+if [ "$1" = "--query-compute-apps=pid,gpu_uuid" ]; then
+  awk '{ for (i=1; i<=NF; i++) if ($i ~ /^device=/) print "9851, " substr($i, 8) }' ${JSON.stringify(dockerArgsFile)}
   exit 0
 fi
 printf '%s\\n' "$*" > ${JSON.stringify(dockerArgsFile)}
@@ -1401,6 +1461,7 @@ out_dir = Path(os.environ["TESTLAB_OUTPUT_DIR"])
         mumax3: {
           dockerImage: "mumax3-mock:latest",
           dockerBin: fakeDockerBin,
+          nvidiaSmiBin: fakeDockerBin,
           mumax3Bin: null,
         },
       });
@@ -1551,6 +1612,16 @@ out_dir = Path(os.environ["TESTLAB_OUTPUT_DIR"])
       ["GPU-bbbb-2222"],
     );
     assert.deepEqual(provMod.parseNvidiaSmiGpuList(csv, "none"), []);
+  });
+
+  it("binds the original MuMax3 ratio without accepting an unrelated label or duplicate", () => {
+    const label = "Relative energy non-conservation:";
+    const result = "//Relative energy non-conservation: : 5.783828128066662e-07 OK";
+    const spoof = "//energy_ratio_R : 0 OK";
+    assert.equal(parseExpectOutputs(result, label).observables.energy_ratio_R, 5.783828128066662e-7);
+    assert.equal(parseExpectOutputs(spoof, null).observables.energy_ratio_R, undefined);
+    assert.equal(parseExpectOutputs(spoof, label).observables.energy_ratio_R, undefined);
+    assert.equal(parseExpectOutputs(result + "\n" + result, label).observables.energy_ratio_R, undefined);
   });
 
   it("parseExpectOutputs handles MuMax3 3.10 expect(), expectv() brackets, spaced labels, named observations, and real failure lines", () => {

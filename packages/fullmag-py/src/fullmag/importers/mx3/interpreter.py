@@ -95,6 +95,7 @@ class _Interpreter(_InterpreterOpsMixin):
         self.max_loop_iterations = max_loop_iterations
         self.max_statements = max_statements
         self.stmt_count = 0
+        self._has_solver_stage = False
         self.scopes: list[dict[str, Any]] = [{}]
         self.rng_state: dict[str, Any] = {}
         self.start_wall = time.monotonic()
@@ -477,8 +478,10 @@ class _Interpreter(_InterpreterOpsMixin):
                 start_time_s=self.state.current_time_s if start_time_s is None else float(start_time_s),
             )
         )
-        self.state.m_dirty_since_stage = False
         if kind in {"relax", "minimize", "run", "steps", "run_while", "run_without_precession"}:
+            # A save or table event does not consume a pending solver-stage reset.
+            self._has_solver_stage = True
+            self.state.m_dirty_since_stage = False
             self.state.m_evolved = True
 
     def execute_program(self, program: Program) -> Mx3ModelState:
