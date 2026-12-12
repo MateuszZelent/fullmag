@@ -498,11 +498,19 @@ bool phase_band_endpoints_and_autonomous_shear()
     // monodromy is a Jordan block, with just one independent eigenline.
     StaticField field{{0.0, 0.0, bias}, 1000.0};
     bool passed = true;
-    for (const std::size_t n : {3u, 24u, 128u}) {
+    // At the largest truncation a change of time origin changes the
+    // floating-point perturbation of the defective eigenvalue, not its phase.
+    struct SampleGrid {
+        std::size_t n;
+        double origin;
+    };
+    for (const auto [n, origin] : {SampleGrid{3u, 0.37}, SampleGrid{24u, 0.37},
+                                   SampleGrid{128u, 0.37}, SampleGrid{128u, 0.0},
+                                   SampleGrid{128u, 1.24}}) {
         std::vector<double> phases(n);
         std::vector<double> orbit(3u * n);
         for (std::size_t j = 0u; j < n; ++j) {
-            phases[j] = 0.37 + kTwoPi * static_cast<double>(j) / static_cast<double>(n);
+            phases[j] = origin + kTwoPi * static_cast<double>(j) / static_cast<double>(n);
             orbit[3u * j] = std::cos(phases[j]);
             orbit[3u * j + 1u] = std::sin(phases[j]);
         }
@@ -511,6 +519,7 @@ bool phase_band_endpoints_and_autonomous_shear()
         problem.phase_count = n;
         problem.hill_harmonics = n == 128u ? 31u : 1u;
         problem.num_exponents = 1u;
+        problem.goldstone_multiplier_tol = 1.0e-11;
         problem.phase_rad = phases.data();
         problem.orbit_m_aos = orbit.data();
         problem.alpha_by_spin = alpha;
@@ -529,7 +538,10 @@ bool phase_band_endpoints_and_autonomous_shear()
             check(result.operator_phase_count == (n == 3u ? 9u : n + 1u),
                   "the refined operator must use an odd, dealiased grid");
         if (!ok) {
-            report_diagnostics("equatorial shear", status, result, error.data());
+            char case_name[96]{};
+            std::snprintf(case_name, sizeof(case_name),
+                          "equatorial shear n=%zu origin=%.17g", n, origin);
+            report_diagnostics(case_name, status, result, error.data());
         }
         passed &= ok;
         if (n == 24u) {

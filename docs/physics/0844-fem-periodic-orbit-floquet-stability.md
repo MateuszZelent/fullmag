@@ -493,6 +493,25 @@ wstęgi TW mają odrębne operatory.
 
 Dla autonomicznych orbit HBM i TW przy $Q=0$ kierunek zmiany fazy może należeć do bloku Jordana. Błędy zaokrągleń potrafią wtedy rozszczepić neutralną wartość własną i zmienić kolejność modów. Solver rzutuje pochodną orbity na okresowy reper i sprawdza energię zachowaną w paśmie według tożsamości Parsevala. Jeżeli względny ubytek energii i względne residuum kierunku dla zerowego wykładnika nie przekraczają 64-krotności epsilonu maszynowego FP64, solver wydziela ten kierunek odbiciem Householdera. Zachowuje obliczony element diagonalny i zeruje tylko część pierwszej kolumny poniżej przekątnej. Po odwróceniu transformacji sprawdza wektory własne na pierwotnej macierzy Hilla.
 
+Dla zachowawczego HBM 2A wydzielony blok skalarny daje parę własną
+$(B_{00}, H e_0)$ w pierwotnej bazie, gdzie $H$ jest odbiciem,
+a $B=H L_0 H$ po wyzerowaniu błędu zaokrąglenia w pierwszej kolumnie pod przekątną.
+Przy bloku Jordana dwie niemal równoległe kopie wektora mogą mieć
+małe residua i różne wykładniki. Po grupowaniu solver zachowuje wynik
+z bloku skalarnego tylko dla jednego jednoznacznie pasującego kierunku
+z EPS. Wymaga zgodności surowych wykładników w granicach tolerancji
+grupowania, zgodności wektorów bez przesunięcia harmonicznych oraz
+ponownej kontroli residuum na $L_0$. Wartość $B_{00}$ pochodzi z obliczeń.
+Surowe repliki pozostają dostępne do niezależnego sprawdzenia.
+
+Dla precesji na równiku w polu $H_z\hat{\mathbf z}-A\mathbf m_\perp$
+prędkość azymutu wynosi $\gamma_0(H_z+A m_z)$. Po jednym obrocie
+zmiana składowej osiowej daje przesunięcie fazy $2\pi A\,\delta m_z/H_z$.
+Przy $A/H_z=1/2$ współczynnik wynosi $\pi$. Mnożnik podwójny równy
+jedności ma tylko jeden niezależny kierunek własny. Regresja sprawdza
+odległość od jedności poniżej $10^{-11}$ dla 128 zapisanych faz i trzech
+początków czasu, przy obcięciach $K=31$ oraz $K+1=32$.
+
 W HBM oraz dla ustalonego $Q$ w TW oba obcięcia korzystają z tej samej siatki faz i tego samego operatora pola. Macierz dla $K$ jest środkowym blokiem głównym macierzy dla $K+1$. W TW po jednym próbkowaniu pola orbity wystarcza $2K+3$ wywołań operatora pola na każdą współrzędną styczną. Oba zagadnienia własne są rozwiązywane niezależnie.
 
 Przed publikacją widma warstwa Rust sprawdza zamówioną liczbę wykładników, rzędy, siatkę operatora i każdy związek $\rho=\exp(2\pi\mu/\omega_p)$. Macierz kontrolna ma $2(2K+3)$ wierszy na niezależny węzeł magnetyczny. W okresowej komórce o 30 węzłach magnetycznych i 25 niezależnych klasach przy $K=3$ jej wymiar wynosi 450. Rust oraz skrypt kontrolny niezależnie wyznaczają liczbę klas z par na szwie i maski magnetycznej. Każdy niezwiązany węzeł magnetyczny tworzy oddzielną klasę. W HBM obowiązuje $-\omega_p/2\leq\operatorname{Im}\mu<\omega_p/2$, ponieważ przesunięcie o całkowitą wielokrotność $\mathrm i\omega_p$ zachowuje mnożnik. W TW wykładniki pozostają w pierwotnych wstęgach. Odczyt starszych wyników TW uwzględnia też rzeczywistą liczbę próbek pola przy osobnym składaniu obu macierzy w ABI v1.
@@ -695,6 +714,8 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | --- | --- | --- |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `solve_floquet_hill` | Składa i certyfikuje operator wariacyjny i widmo Hilla; rozdziela raw Q+h k0 dla 2A TW od principal-strip i temporalnych replik przy tym samym Q dla 2B. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `phase_reflector` | Wydziela potwierdzony kierunek fazowy 2A przy Q=0 i zachowuje kontrolę residuum względem oryginalnego operatora. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `void recover_isolated_phase_line` | Odtwarza parę własną z wydzielonego bloku fazowego 2A po zgodnym dopasowaniu kierunku i wykładnika. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool phase_band_endpoints_and_autonomous_shear` | Sprawdza mnożnik fazowy bloku Jordana dla różnych początków czasu i odrzuca pole zależne od fazy. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `refine_autonomous_phase_jvp` | Sprawdza pochodną w kierunku fazy względem niezależnej różnicy centralnej z uwzględnieniem znoszenia składowych wymiany. |
 | `crates/fullmag-runner/src/native_fem/floquet_hill.rs` | `decode_floquet_spectrum` | Sprawdza rozmiar widma, siatkę, pracę operatora, residua oraz zgodność wykładników i mnożników. |
 | `examples/validation/_fem_spectral_certificates.py` | `check_hill_certificates` | Sprawdza spójność zapisanego widma i znaku wzrostu bez użycia biblioteki solvera. |

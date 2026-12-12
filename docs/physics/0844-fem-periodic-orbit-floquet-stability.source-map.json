@@ -732,6 +732,18 @@
       "responsibility": "Wydziela potwierdzony kierunek fazowy 2A przy Q=0 i zachowuje kontrolę residuum względem oryginalnego operatora."
     },
     {
+      "id": "hbm-phase-block",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "void recover_isolated_phase_line",
+      "responsibility": "Odtwarza parę własną z wydzielonego bloku fazowego 2A po zgodnym dopasowaniu kierunku i wykładnika."
+    },
+    {
+      "id": "hbm-equatorial-shear",
+      "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
+      "symbol": "bool phase_band_endpoints_and_autonomous_shear",
+      "responsibility": "Sprawdza mnożnik fazowy bloku Jordana dla różnych początków czasu i odrzuca pole zależne od fazy."
+    },
+    {
       "id": "phase-field-jvp",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
       "symbol": "refine_autonomous_phase_jvp",

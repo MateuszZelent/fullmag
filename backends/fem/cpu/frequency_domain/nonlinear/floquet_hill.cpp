@@ -2023,6 +2023,55 @@ std::vector<Complex> isolate_phase_mode(
     return result;
 }
 
+// In a conservative HBM orbit the phase line can have a Jordan chain.
+// The isolated scalar block already gives its eigenpair (B00, H e0).
+// Rediagonalizing the realified matrix and ranking nearly parallel copies
+// by Fourier moments can lose O(sqrt(epsilon)) in the exponent even when
+// the backward errors are tiny. Recover that block only for a unique match
+// to an existing EPS line. Leave all raw replicas and other lines intact.
+void recover_isolated_phase_line(
+    const std::vector<Complex> &matrix,
+    double matrix_norm,
+    const std::vector<Complex> &reflector,
+    Complex diagonal,
+    double omega,
+    double grouping_tolerance,
+    double residual_tolerance,
+    std::size_t dof,
+    std::size_t harmonics,
+    std::vector<EigenCandidate> &representatives)
+{
+    EigenCandidate phase{};
+    phase.raw_mu = diagonal;
+    phase.principal_mu = canonical_exponent(diagonal, omega);
+    phase.vector.assign(reflector.size(), Complex{});
+    phase.vector.front() = 1.0;
+    apply_reflector(reflector, phase.vector.data());
+    EigenCandidate *match = nullptr;
+    for (auto &candidate : representatives) {
+        if (std::abs(candidate.raw_mu - diagonal) <= grouping_tolerance &&
+            shifted_hill_vector_overlap(phase, candidate, dof, harmonics, 0)) {
+            if (match != nullptr) {
+                return;
+            }
+            match = &candidate;
+        }
+    }
+    if (match == nullptr) {
+        return;
+    }
+    phase.relative_residual = hill_relative_residual(
+        matrix, matrix_norm, reflector.size(), phase.vector, diagonal);
+    if (!(phase.relative_residual <= residual_tolerance)) {
+        return;
+    }
+    phase.outer_fraction = outer_harmonic_fraction(phase.vector, dof, harmonics);
+    const HarmonicMoments moments = harmonic_moments(phase.vector, dof, harmonics);
+    phase.harmonic_centroid = moments.centroid;
+    phase.harmonic_second_moment = moments.second_moment;
+    *match = std::move(phase);
+}
+
 bool solve_dense_spectrum(
     const std::vector<Complex> &hill_matrix,
     std::size_t complex_dimension,
@@ -2499,6 +2548,12 @@ bool solve_dense_spectrum(
                       candidate.relative_residual < found->relative_residual)))) {
             *found = candidate;
         }
+    }
+    if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a && !reflector.empty()) {
+        recover_isolated_phase_line(
+            hill_matrix, matrix_norm, reflector, isolated.front(), omega,
+            grouping_tolerance, problem.hill_residual_rtol, dof, harmonics,
+            out.unique_candidates);
     }
     std::sort(out.unique_candidates.begin(), out.unique_candidates.end(),
         [](const EigenCandidate &left, const EigenCandidate &right) {
