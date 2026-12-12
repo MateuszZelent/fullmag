@@ -174,11 +174,6 @@ Węzły trapezowe leżą po równo na czterech bokach prostokątnego konturu.
 Każdy kandydat jest poprawiany rzutowanym
 Newtonem i zwracany wyłącznie po przejściu skalowanego residuum
 wartości osobliwej. Używany wskaźnik jest zdefiniowany jako
-Próg zdegenerowanego kroku Newtona porównuje
-$|\mathbf u^\dagger F'(\omega)\mathbf v|$
-z normą spektralną $\|F'(\omega)\|_2$.
-Jednorodne przeskalowanie całej macierzy zachowuje to kryterium
-oraz zwrócony prosty biegun.
 
 ```{math}
 :label: hbar-scaled-residual
@@ -188,6 +183,12 @@ oraz zwrócony prosty biegun.
 \lVert F'(z)\rVert_2\,s_z\right)},\qquad
 s_z=\max\!\left(|z|,\Delta_R,\Delta_I,1\,\mathrm{s^{-1}}\right).
 ```
+
+Próg zdegenerowanego kroku Newtona porównuje
+$|\mathbf u^\dagger F'(\omega)\mathbf v|$
+z normą spektralną $\|F'(\omega)\|_2$.
+Jednorodne przeskalowanie całej macierzy zachowuje to kryterium
+oraz zwrócony prosty biegun.
 
 Pochodna jest przybliżana różnicą centralną. To lokalny, wymiarowo
 znormalizowany residual macierzy, a nie formalny błąd wsteczny względem
@@ -541,5 +542,6 @@ przypadków referencyjnych, nie do pełnej siatki FEM.
 | `packages/fullmag-py/src/fullmag/analysis/hbar_nep.py` | `class HBARSHLayer` | Dokładne transferowe DtN izotropowej warstwy SH dla swobodnego i utwierdzonego dna, z modułem Kelvina–Voigta i masą powierzchniową; CPU reference only. |
 | `packages/fullmag-py/src/fullmag/analysis/hbar_nep.py` | `class HBARHybridOscillatorPencil` | Zredukowany, dokładny względem warstwy test hybrydyzacji dwóch współrzędnych. |
 | `packages/fullmag-py/src/fullmag/analysis/hbar_nep.py` | `solve_beyn_contour` | Ogólny macierzowy solver NEP przez momenty Beyna, rzutowany Newton i skalowane residuum. |
+| `packages/fullmag-py/tests/test_hbar_nep.py` | `test_holomorphic_root_is_invariant_to_global_matrix_scale` | Testuje identyczny biegun dla trzech skal macierzy od $10^{-16}$ do $10^{16}$. |
 | `packages/fullmag-py/tests/test_hbar_nep.py` | `class HBARSHLayerTests` | Oracle analitycznego transferu, comb-spacing, tłumienia, masy powierzchniowej, antykrzyżowania i kontroli bieguna. |
 | `examples/validation/fem_dispersive_nep_hbar_cpu_reference.py` | `main` | Wykonywalny CPU-only przykład NEP HBAR, jawnie niezwiązany z natywnym FEM. |

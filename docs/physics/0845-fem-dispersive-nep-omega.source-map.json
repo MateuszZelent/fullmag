@@ -226,7 +226,8 @@
         "hbar-delta-i"
       ],
       "sources": [
-        "hbar-beyn"
+        "hbar-beyn",
+        "hbar-refinement-scale-test"
       ]
     }
   ],
@@ -766,6 +767,12 @@
       "path": "examples/validation/fem_dispersive_nep_hbar_cpu_reference.py",
       "symbol": "main",
       "responsibility": "Uruchamialny CPU-only przykład dokładnego HBAR reference NEP, poza native FEM."
+    },
+    {
+      "id": "hbar-refinement-scale-test",
+      "path": "packages/fullmag-py/tests/test_hbar_nep.py",
+      "symbol": "test_holomorphic_root_is_invariant_to_global_matrix_scale",
+      "responsibility": "Potwierdza niezmienniczość lokalnego korektora wobec skali funkcji macierzowej."
     }
   ],
   "public_api": {
