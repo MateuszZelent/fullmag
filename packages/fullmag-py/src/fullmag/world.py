@@ -1581,7 +1581,10 @@ class MagnetHandle:
             self._assert_active_context()
             assignment_id = f"{self._name}:object:alpha"
             replacement = MaterialParameterAssignment(
-                assignment_id=assignment_id, owner_object=self._name, parameter="alpha", value=value
+                assignment_id=assignment_id,
+                owner_object=self._object_id or self._name,
+                parameter="alpha",
+                value=value,
             )
             self._material_parameter_assignments = [
                 assignment
@@ -1927,7 +1930,7 @@ class MagnetHandle:
         self._material_parameter_assignments.append(
             MaterialParameterAssignment(
                 assignment_id=assignment_id,
-                owner_object=self._name,
+                owner_object=self._object_id or self._name,
                 region_id=region_id,
                 parameter=parameter,
                 value=field,
