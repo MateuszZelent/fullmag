@@ -1,9 +1,11 @@
+import type { CommandRegistry } from "@/kernel/commands/CommandRegistry";
 import type {
   CommandContext,
   CommandContribution,
   CommandResult,
 } from "@/kernel/commands/commandTypes";
 import { homeView } from "@/kernel/layout/homeView";
+import { microLabModule } from "@/kernel/remote/microLabModule";
 import { remoteBackends } from "@/kernel/remote/remoteBackends";
 
 import {
@@ -86,6 +88,29 @@ function navigationCommand(
       startScreenStore.setSection(section);
       return { status: "completed" };
     },
+  };
+}
+
+// Register only while Home can display the module. Disabled commands would
+// otherwise still show up in the global palette.
+export function registerMicroLabNavigation(commands: CommandRegistry) {
+  const command = navigationCommand("start.section.microlab", "Start: MicroLab", "microlab");
+  const detach = () => {
+    if (commands.get(command.id) === command) commands.unregister(command.id);
+  };
+  const sync = () => {
+    if (microLabModule.getSnapshot()) {
+      if (!commands.get(command.id)) commands.register(command);
+      return;
+    }
+    detach();
+    if (startScreenStore.getSnapshot().section === "microlab") startScreenStore.setSection("home");
+  };
+  const unsubscribe = microLabModule.subscribe(sync);
+  sync();
+  return () => {
+    unsubscribe();
+    detach();
   };
 }
 

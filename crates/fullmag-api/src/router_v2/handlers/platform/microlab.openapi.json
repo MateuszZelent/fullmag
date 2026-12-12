@@ -1,0 +1,103 @@
+{
+  "post": {
+    "tags": ["platform"],
+    "summary": "Sign in to MicroLab with a CLI token",
+    "requestBody": {
+      "required": true,
+      "content": {
+        "application/json": {
+          "schema": {
+            "type": "object", "additionalProperties": false, "required": ["cli_token"],
+            "properties": {
+              "cli_token": { "type": "string", "format": "password", "writeOnly": true, "pattern": "^[A-Za-z0-9_-]{16,512}$" }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "200": {
+        "description": "Verified identity and in-memory session handle",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object", "required": ["user_id", "username", "expires_at_ms", "session_handle"],
+              "properties": {
+                "user_id": { "type": "integer", "format": "int64" },
+                "username": { "type": "string" },
+                "expires_at_ms": { "type": "integer", "format": "int64" },
+                "session_handle": { "type": "string", "format": "uuid" }
+              }
+            }
+          }
+        }
+      },
+      "400": { "description": "Invalid CLI token format" },
+      "401": { "description": "Missing or rejected credentials", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } } },
+      "403": { "description": "Account inactive or two-factor setup required" },
+      "429": { "description": "Rate limit reached" },
+      "502": { "description": "Invalid MicroLab response" },
+      "503": { "description": "Service unavailable" },
+      "504": { "description": "MicroLab timed out" }
+    }
+  },
+  "get": {
+    "tags": ["platform"],
+    "summary": "Check the current MicroLab identity and access",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session", "in": "header", "required": true,
+        "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "responses": {
+      "200": {
+        "description": "Verified identity",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object", "required": ["user_id", "username", "expires_at_ms"],
+              "properties": {
+                "user_id": { "type": "integer", "format": "int64" },
+                "username": { "type": "string" },
+                "expires_at_ms": { "type": "integer", "format": "int64" }
+              }
+            }
+          }
+        }
+      },
+      "401": { "description": "Missing or rejected credentials", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } } },
+      "403": { "description": "Account inactive or two-factor setup required" },
+      "429": { "description": "Rate limit reached" },
+      "502": { "description": "Invalid MicroLab response" },
+      "503": { "description": "Service unavailable" },
+      "504": { "description": "MicroLab timed out" }
+    }
+  },
+  "delete": {
+    "tags": ["platform"],
+    "summary": "Discard the Fullmag session without revoking the MicroLab CLI token",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session", "in": "header", "required": true,
+        "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "responses": {
+      "200": {
+        "description": "Session discarded",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object", "required": ["signed_out"],
+              "properties": { "signed_out": { "type": "boolean" } }
+            }
+          }
+        }
+      },
+      "401": { "description": "Missing or rejected credentials", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } } }
+    }
+  }
+}

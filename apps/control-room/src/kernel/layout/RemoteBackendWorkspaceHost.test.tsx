@@ -1,6 +1,6 @@
 import { act, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
   PlatformCapabilitiesResource,
@@ -23,6 +23,7 @@ import {
   useSetLocalActivitySuspended,
 } from "../KernelProvider";
 import { sessionErrorStore } from "../diagnostics/sessionErrorStore";
+import { microLabModule } from "../remote/microLabModule";
 import {
   remoteBackends,
   useRemoteBackends,
@@ -133,11 +134,16 @@ async function settleAsyncEffects(rounds = 3): Promise<void> {
 }
 
 describe("RemoteBackendWorkspaceHost & remote session isolation", () => {
+  beforeEach(() => {
+    microLabModule.setEnabled(true);
+  });
+
   afterEach(() => {
     resetBridgedDesktopOriginForTests();
     shellProbeState.capturedKernel = null;
     sessionErrorStore.resetForTests();
     remoteBackends.resetForTests();
+    microLabModule.setEnabled(false);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });

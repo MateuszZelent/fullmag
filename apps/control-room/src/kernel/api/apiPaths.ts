@@ -40,6 +40,14 @@ export const PLATFORM_RUNTIME_SERVICE_PATH = openApiV2Path(
   "/v2/platform/runtime-service",
 );
 
+export const PLATFORM_MICROLAB_SESSION_PATH = openApiV2Path(
+  "/v2/platform/microlab/session",
+);
+
+export const PLATFORM_MICROLAB_WORKSPACE_PATH = openApiV2Path(
+  "/v2/platform/microlab/workspace",
+);
+
 export const PLATFORM_OPENAPI_PATH = openApiV2Path(
   "/v2/platform/openapi.json",
 );

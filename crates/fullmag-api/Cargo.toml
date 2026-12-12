@@ -113,6 +113,7 @@ fullmag-workspace = { path = "../fullmag-workspace" }
 fullmag-workspace-inspect = { path = "../fullmag-workspace-inspect", features = ["utoipa"] }
 fullmag-runtime-control = { path = "../fullmag-runtime-control" }
 png = "0.17"
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
 tiny-skia = "0.11"
 fontdue = "0.9"
 utoipa = { version = "5", features = ["axum_extras", "chrono"] }

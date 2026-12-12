@@ -1,5 +1,6 @@
 import type { CommandContext, CommandResult } from "@/kernel/commands/commandTypes";
 import { homeView } from "@/kernel/layout/homeView";
+import { microLabModule } from "@/kernel/remote/microLabModule";
 
 import type { WorkspaceItemId } from "./workspaceItems";
 
@@ -8,6 +9,7 @@ export type StartSection =
   | "templates"
   | "import"
   | "analyze"
+  | "microlab"
   | "learn"
   | "docs"
   | "settings"
@@ -84,6 +86,7 @@ class StartScreenStore {
   };
 
   setSection(section: StartSection): void {
+    if (section === "microlab" && !microLabModule.getSnapshot()) return;
     if (this.snapshot.section === section) return;
     this.publish({ ...this.snapshot, section });
   }

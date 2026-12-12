@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ControlRoomApi } from "../api/ControlRoomApi";
+import { microLabModule } from "./microLabModule";
 import {
   canonicalizeApiDiagnosticPath,
   canonicalizeSessionResourcePath,
@@ -109,9 +110,14 @@ describe("ControlRoomApi multi-session, auth, and credentials support", () => {
 });
 
 describe("remoteBackends store", () => {
+  beforeEach(() => {
+    microLabModule.setEnabled(true);
+  });
+
   afterEach(() => {
     resetBridgedDesktopOriginForTests();
     remoteBackends.resetForTests();
+    microLabModule.setEnabled(false);
   });
 
   it("manages remote connections and persists only to sessionStorage", () => {
@@ -502,5 +508,101 @@ describe("remoteBackends store", () => {
         Reflect.deleteProperty(globalThis, "window");
       }
     }
+  });
+});
+
+
+describe("MicroLab opt-in boundary", () => {
+  afterEach(() => {
+    remoteBackends.resetForTests();
+    microLabModule.setEnabled(false);
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps saved MicroLab connections hidden and inactive while disabled, then reveals without activating", () => {
+    const sessionValues = new Map<string, string>();
+    const localValues = new Map<string, string>();
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: {
+        localStorage: {
+          getItem: (key: string) => localValues.get(key) ?? null,
+          setItem: (key: string, value: string) => localValues.set(key, value),
+          removeItem: (key: string) => localValues.delete(key),
+        },
+        sessionStorage: {
+          getItem: (key: string) => sessionValues.get(key) ?? null,
+          setItem: (key: string, value: string) => sessionValues.set(key, value),
+          removeItem: (key: string) => sessionValues.delete(key),
+        },
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      },
+    });
+
+    microLabModule.setEnabled(true);
+    const connection = remoteBackends.connect({
+      kind: "microlab",
+      baseUrl: "https://hpc.example.org/backend_saved",
+      useCredentials: true,
+    });
+    const persistedBeforeDisable = sessionValues.get("fullmag.remoteBackends.v1");
+    expect(remoteBackends.getSnapshot().activeRemoteId).toBe(connection.id);
+
+    microLabModule.setEnabled(false);
+
+    expect(remoteBackends.getSnapshot()).toMatchObject({
+      activeRemoteId: null,
+      connections: [],
+    });
+    expect(sessionValues.get("fullmag.remoteBackends.v1")).toBe(persistedBeforeDisable);
+    expect(() => remoteBackends.connect({
+      kind: "microlab",
+      baseUrl: "https://hpc.example.org/backend_new",
+      useCredentials: true,
+    })).toThrow(/disabled/i);
+
+    microLabModule.setEnabled(true);
+    expect(remoteBackends.getSnapshot().connections.map((entry) => entry.id)).toEqual([
+      connection.id,
+    ]);
+    expect(remoteBackends.getSnapshot().activeRemoteId).toBeNull();
+  });
+
+  it("blocks MicroLab connection tests before any network request when disabled", async () => {
+    microLabModule.setEnabled(false);
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await testRemoteBackendConnection({
+      baseUrl: "https://hpc.example.org/backend_test",
+      kind: "microlab",
+      useCredentials: true,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/disabled/i);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps Direct connections visible and active when MicroLab is disabled", () => {
+    microLabModule.setEnabled(true);
+    const direct = remoteBackends.connect({
+      kind: "direct",
+      baseUrl: "https://hpc.example.org/backend_direct",
+      useCredentials: false,
+    });
+    remoteBackends.activate(null);
+    remoteBackends.activate(direct.id);
+
+    microLabModule.setEnabled(false);
+
+    expect(remoteBackends.getSnapshot().connections.map((entry) => entry.kind)).toEqual([
+      "direct",
+    ]);
+    expect(remoteBackends.getSnapshot().activeRemoteId).toBe(direct.id);
+    remoteBackends.activate(direct.id);
+    expect(remoteBackends.getSnapshot().activeRemoteId).toBe(direct.id);
   });
 });
