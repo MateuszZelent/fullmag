@@ -246,6 +246,14 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib spin_wave_response::tests::p1_lumped_volume_excludes_air_elements -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib spin_wave_response::tests::gamma_table_clock_coalesces_two_native_cadences_and_preserves_run_end -- --exact
 
+      - name: Check FEM 2C orbit selection and Floquet planning
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-ir --lib spectral_stability::tests::floquet_grid_rejects_repeated_vectors_but_preserves_q_sign_and_adjacent_values -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-ir --lib spectral_stability::tests::floquet_arc_step_selection_is_bounded_by_source_point_count -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::auto_oscillator_floquet_reuses_and_authenticates_the_accepted_fem_plan -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::auto_oscillator_cpp_and_sot_masks_exclude_marker_zero_air -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-cli --bin fullmag orchestrator::tests::cli_binds_hbm_floquet_to_only_an_earlier_auto_oscillator_source -- --exact
+
       - name: Check FEM CPU runner contracts
         # Type-check the CPU native lane independently of fem-gpu, including
         # its tests. This does not link or qualify the MFEM runtime.

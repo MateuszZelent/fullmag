@@ -82,6 +82,11 @@ jobs:
           packages/fullmag-py/tests/test_nonlinear_spin_wave_film.py
           packages/fullmag-py/tests/test_kerr_bloch.py
           packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py
+          packages/fullmag-py/tests/test_nonlinear_dispersion_stage.py
+          packages/fullmag-py/tests/test_fem_autonomous_2c_checker.py
+          packages/fullmag-py/tests/test_fem_autonomous_2c_floquet_checker.py
+          packages/fullmag-py/tests/test_fem_p1_p2_reference.py
+          scripts/test_fem_spectral_certificates.py
           packages/fullmag-py/tests/test_floquet_dispersive_stages.py
           packages/fullmag-py/tests/test_parametric_stability.py
           packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py
