@@ -181,6 +181,18 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
                 for bad_mesh in (None, {}, dict(s["authored_mesh"], element_markers=[99])):
                     with self.subTest(mesh=bad_mesh), self.assertRaisesRegex(ValueError, "FEM topology"):
                         self.observables["compute_observables"]([stage], dict(s, authored_mesh=bad_mesh))
+            artifacts = root / "artifacts"
+            artifacts.mkdir()
+            for name in ("metadata.json", "m_initial.json", "m_final.json", "fields"):
+                (root / name).rename(artifacts / name)
+            with self.assertRaises(FileNotFoundError):
+                self.observables["compute_observables"]([stage], s)
+            (root / "fullmag-run.json").write_text(json.dumps({"status": "completed"}))
+            self.assertEqual(self.observables["compute_observables"]([stage], s), data)
+            # Never complete an incomplete flat result with files from another directory.
+            (root / "metadata.json").write_text(json.dumps(metadata))
+            with self.assertRaises(FileNotFoundError):
+                self.observables["compute_observables"]([stage], s)
         self.assertAlmostEqual(data["observables"]["field_relative_l2"], 1.)
         self.assertLess(data["observables"]["amplitude_relative"], 1e-14)
         self.assertLess(data["observables"]["energy_relative"], 1e-14)

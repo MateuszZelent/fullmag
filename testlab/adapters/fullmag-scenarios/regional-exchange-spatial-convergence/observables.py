@@ -157,6 +157,10 @@ def compute_observables(results: list[dict], script_globals: dict) -> dict:
             or not np.isfinite(energies).all()):
         raise ValueError("Expected 100 accepted fixed physical RK4 steps at 10 fs")
     root = Path(result.output_dir)
+    # Select one native layout for the whole measurement, including all field frames.
+    if not (root / "metadata.json").exists() and (root / "fullmag-run.json").is_file():
+        root = root / "artifacts"
+
     def read(name):
         return json.loads((root / name).read_text(encoding="utf-8"))
 
