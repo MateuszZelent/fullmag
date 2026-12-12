@@ -1,4 +1,4 @@
-"""Resonant-pair thresholds and crossing brackets from certified Floquet spectra."""
+"""Envelope growth, resonant-pair thresholds and certified Floquet crossings."""
 
 from __future__ import annotations
 
@@ -33,6 +33,36 @@ class FloquetStabilityCrossing:
     modulation_q_rad_per_m: Wavevector
     before: FloquetStabilitySample
     after: FloquetStabilitySample
+
+
+def lighthill_sideband_growth(
+    *,
+    frequency_curvature_rad_m2_per_s: float,
+    kerr_coefficient_rad_per_s: float,
+    action: float,
+    q_rad_per_m: float,
+) -> float:
+    """Return exponential growth in s^-1 for a lossless narrowband envelope.
+
+    Use the axial or directional curvature at the carrier and the Kerr
+    coefficient in the same dimensionless action convention as the orbit.
+    The input q is a signed sideband offset from the carrier in rad/m.
+    """
+    if not isfinite(action) or action < 0.0:
+        raise ValueError("action must be finite and nonnegative")
+    if not all(map(isfinite, (
+        frequency_curvature_rad_m2_per_s, kerr_coefficient_rad_per_s, q_rad_per_m,
+    ))):
+        raise ValueError("curvature, Kerr coefficient and q must be finite")
+    dispersion = (0.5 * frequency_curvature_rad_m2_per_s * q_rad_per_m) * q_rad_per_m
+    coupled_dispersion = dispersion + 2.0 * (kerr_coefficient_rad_per_s * action)
+    if not isfinite(dispersion) or not isfinite(coupled_dispersion):
+        raise ValueError("sideband frequency shifts must be finite")
+    if dispersion == 0.0 or coupled_dispersion == 0.0:
+        return 0.0
+    if (dispersion > 0.0) == (coupled_dispersion > 0.0):
+        return 0.0
+    return sqrt(abs(dispersion)) * sqrt(abs(coupled_dispersion))
 
 
 def suhl_pair_threshold(

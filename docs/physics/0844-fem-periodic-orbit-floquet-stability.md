@@ -125,6 +125,36 @@ wywołania. Zakres wymaga magnetyzacji P1, potencjału z klasami periodycznymi
 źródła, stałego $M_s$, jawnego airboxu Dirichleta i otwartej granicy.
 Klasy krawędzi P2 przejmują translacje z redukcji statycznej.
 
+### Modulacja długofalowa według kryterium Lighthilla
+
+Dla pojedynczej, izolowanej gałęzi zachowawczej rozwijamy częstość
+liniową do drugiego rzędu wokół nośnej. Krzywizna $D$ jest drugą
+pochodną częstości kątowej w kierunku modulacji przy nośnej.
+Przesunięcie częstości doliczamy jako $N_{\rm eff}p$ w tej samej
+normalizacji działania co współczynnik Kerra. Równanie obwiedni
+w układzie poruszającym się z prędkością grupową ma postać
+$-\mathrm i\partial_t a=-(D/2)\partial_x^2 a+N_{\rm eff}|a|^2a$.
+Jednorodna obwiednia ma moduł $\sqrt p$ i obraca się z częstością
+$N_{\rm eff}p$. Linearyzacja w jej układzie obrotowym daje w
+składowych rzeczywistej i urojonej człony poza przekątną
+$-\varepsilon_q$ oraz $\varepsilon_q+2N_{\rm eff}p$. Wiodące tempo
+wzrostu dla podpisanej modulacji $q$ wynosi
+
+```{math}
+:label: floquet-lighthill-growth
+\varepsilon_q=\frac{Dq^2}{2},\qquad
+\lambda_{\rm grow}=\sqrt{\max\!\left(0,-\varepsilon_q
+(\varepsilon_q+2N_{\rm eff}p)\right)}.
+```
+
+Przy $D N_{\rm eff}<0$ i dodatnim $p$ istnieje przedział wzrostu
+$0<q^2<-4N_{\rm eff}p/D$. Maksimum wynosi $|N_{\rm eff}|p$ dla
+$q^2=-2N_{\rm eff}p/D$. Zero oznacza brak wykładniczego wzrostu
+w tym zachowawczym modelu obwiedni. Metoda wymaga małego działania,
+gładkiej krzywizny i modulacji w długofalowym zakresie rozwinięcia
+wokół nośnej. Tłumienie, RF, sąsiadujące gałęzie i dalekie wstęgi
+wymagają widma Floqueta odpowiedniej orbity. [Oryginalna praca Lighthilla](https://doi.org/10.1093/imamat/1.3.269).
+
 ### Progi Suhla i przedziały utraty stabilności
 
 W przybliżeniu rezonansowej pary modów o dodatnich tłumieniach $\Gamma_1$
@@ -170,6 +200,12 @@ implementacja przyjmuje stałe odstrojenie.
 
 | Symbol | Znaczenie | Jednostka SI |
 | --- | --- | --- |
+| $a$ | Wolna obwiednia o działaniu $p$. | $1$ |
+| $q$ | Podpisana liczba falowa modulacji wzdłuż zadanego kierunku. | $\mathrm{rad\,m^{-1}}$ |
+| $D$ | Kierunkowa krzywizna dyspersji kątowej w punkcie nośnej. | $\mathrm{rad\,m^2\,s^{-1}}$ |
+| $N_{\rm eff}$ | Współczynnik Kerra w normalizacji działania $p$. | $\mathrm{rad\,s^{-1}}$ |
+| $\varepsilon_q$ | Parzysta poprawka dyspersyjna wstęgi modulacji. | $\mathrm{rad\,s^{-1}}$ |
+| $\lambda_{\rm grow}$ | Maksymalne wykładnicze tempo wzrostu modulacji. | $\mathrm{s^{-1}}$ |
 | $\mathbf m$ | Magnetyzowanie jednostkowe. | $1$ |
 | $\mathbf m_\star$ | Zbieżna orbita jednostkowa. | $1$ |
 | $\delta\mathbf m$ | Zaburzenie styczne. | $1$ |
@@ -278,6 +314,11 @@ study.stages.add_floquet_stability(
 ```
 
 
+`fullmag.analysis.lighthill_sideband_growth` zwraca skalarne tempo
+wzrostu w $\mathrm{s^{-1}}$ dla jednego kierunku i podpisanego $q$.
+Wywołujący dostarcza krzywiznę dyspersji i współczynnik Kerra
+w tej samej normalizacji działania. Funkcja pracuje poza `ProblemIR`.
+
 `fullmag.analysis.suhl_pair_threshold` przyjmuje wymagane parametry
 nazwane `order` (1 albo 2), `damping_1_per_s` i
 `damping_2_per_s` (dodatnie, skończone), `detuning_rad_s`
@@ -299,11 +340,15 @@ częstość może maleć. Przedziały opisują przejścia w opublikowanych
 widmach, a dokładny próg wymaga gęstszych punktów źródłowych. Rozpoznanie
 procesu Suhla wymaga dodatkowo identyfikacji rezonansowej pary i jej
 sprzężenia. Przy certyfikowanej neutralnej modzie Goldstone'a
-nierozstrzygnięty znak pozostaje nierozstrzygnięty. Obie funkcje
+nierozstrzygnięty znak pozostaje nierozstrzygnięty. Narzędzia analizy
 czytają wyniki po zakończeniu symulacji i działają poza `ProblemIR`.
 
 | Parametr | Typ | Domyślnie | SI | Walidacja | Znaczenie | Realizacja | IR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| fullmag.analysis.lighthill_sideband_growth.frequency_curvature_rad_m2_per_s | float | required | $\mathrm{rad\,m^2\,s^{-1}}$ | Skończona. | Kierunkowa krzywizna częstości kątowej. | Analiza wyniku w Pythonie | Poza ProblemIR |
+| fullmag.analysis.lighthill_sideband_growth.kerr_coefficient_rad_per_s | float | required | $\mathrm{rad\,s^{-1}}$ | Skończony. | Współczynnik Kerra w normalizacji $p$. | Analiza wyniku w Pythonie | Poza ProblemIR |
+| fullmag.analysis.lighthill_sideband_growth.action | float | required | $1$ | Skończone i nieujemne. | Działanie obwiedni. | Analiza wyniku w Pythonie | Poza ProblemIR |
+| fullmag.analysis.lighthill_sideband_growth.q_rad_per_m | float | required | $\mathrm{rad\,m^{-1}}$ | Skończona wartość ze znakiem. | Liczba falowa modulacji. | Analiza wyniku w Pythonie | Poza ProblemIR |
 | fullmag.analysis.suhl_pair_threshold.order | int | required | $1$ | 1 albo 2. | Rząd procesu. | Analiza wyniku w Pythonie | Poza ProblemIR |
 | fullmag.analysis.suhl_pair_threshold.damping_1_per_s | float | required | $\mathrm{s^{-1}}$ | Skończone i dodatnie. | Tłumienie pierwszej wstęgi. | Analiza wyniku w Pythonie | Poza ProblemIR |
 | fullmag.analysis.suhl_pair_threshold.damping_2_per_s | float | required | $\mathrm{s^{-1}}$ | Skończone i dodatnie. | Tłumienie drugiej wstęgi. | Analiza wyniku w Pythonie | Poza ProblemIR |
@@ -392,6 +437,8 @@ FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A i 2B oraz wym
 | `examples/fem_floquet_frc_stability.py` | `study` | Definiuje trzy punkty kwalifikacyjne na gałęziach FRC. |
 | `backends/fem/cpu/frequency_domain/nonlinear/waveguide_orbit_field.hpp` | `evaluate_bloch_linearized_batch` | Używa operatorów pola przekroju dla wstęg fali biegnącej. |
 | `examples/validation/fem_floquet_waveguide_bloch_exchange.py` | `study` | Porównuje wstęgi fali biegnącej z widmem analitycznym. |
+| `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `lighthill_sideband_growth` | Oblicza wzrost wąskopasmowych modulacji zachowawczych. |
+| `packages/fullmag-py/tests/test_parametric_stability.py` | `test_lighthill_growth_matches_envelope_eigenvalues` | Sprawdza oba znaki modulacji i niezależną macierz wstęg. |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `suhl_pair_threshold` | Oblicza próg z tłumienia, sprzężenia i odstrojenia pary. |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `floquet_stability_crossings` | Odczytuje przedziały zmiany znaku z certyfikowanego widma. |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `prepare_periodic_bloch_demag` | Redukuje źródło Poissona przez fazy węzłowe i certyfikuje odpowiedź dopełniacza. |

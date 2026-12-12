@@ -202,6 +202,22 @@
         "periodic-orbit-demag",
         "fem-orbit-field"
       ]
+    },
+    {
+      "id": "floquet-lighthill-growth",
+      "symbols": [
+        "lighthill-envelope",
+        "lighthill-q",
+        "lighthill-curvature",
+        "lighthill-kerr",
+        "lighthill-detuning",
+        "lighthill-growth",
+        "suhl-action"
+      ],
+      "sources": [
+        "lighthill-rate",
+        "lighthill-oracle"
+      ]
     }
   ],
   "symbols": [
@@ -594,6 +610,42 @@
       "latex": "$M_s$",
       "meaning": "Jednorodna magnetyzacja nasycenia.",
       "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "lighthill-envelope",
+      "latex": "$a$",
+      "meaning": "Wolna obwiednia o działaniu $p$.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "lighthill-q",
+      "latex": "$q$",
+      "meaning": "Podpisana liczba falowa modulacji wzdłuż zadanego kierunku.",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "lighthill-curvature",
+      "latex": "$D$",
+      "meaning": "Kierunkowa krzywizna dyspersji kątowej w punkcie nośnej.",
+      "si_unit": "$\\mathrm{rad\\,m^2\\,s^{-1}}$"
+    },
+    {
+      "id": "lighthill-kerr",
+      "latex": "$N_{\\rm eff}$",
+      "meaning": "Współczynnik Kerra w normalizacji działania $p$.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "lighthill-detuning",
+      "latex": "$\\varepsilon_q$",
+      "meaning": "Parzysta poprawka dyspersyjna wstęgi modulacji.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "lighthill-growth",
+      "latex": "$\\lambda_{\\rm grow}$",
+      "meaning": "Maksymalne wykładnicze tempo wzrostu modulacji.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
     }
   ],
   "sources": [
@@ -692,6 +744,18 @@
       "path": "examples/validation/check_fem_forced_2b_bloch_demag.py",
       "symbol": "check_bloch_demag",
       "responsibility": "Porównuje mnożniki w sektorach signed Q i granicę Gamma."
+    },
+    {
+      "id": "lighthill-rate",
+      "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
+      "symbol": "lighthill_sideband_growth",
+      "responsibility": "Tempo wzrostu modulacji w zachowawczym modelu obwiedni."
+    },
+    {
+      "id": "lighthill-oracle",
+      "path": "packages/fullmag-py/tests/test_parametric_stability.py",
+      "symbol": "test_lighthill_growth_matches_envelope_eigenvalues",
+      "responsibility": "Porównuje wzrost z widmem niezależnie złożonej macierzy wstęg."
     }
   ],
   "public_api": {
@@ -823,6 +887,46 @@
         "si_unit": "$1$",
         "validation": "Katalog zakończonego artefaktu v1 z kompletem sektorów.",
         "meaning": "Zapis widm Floqueta.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.lighthill_sideband_growth.frequency_curvature_rad_m2_per_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,m^2\\,s^{-1}}$",
+        "validation": "Skończona.",
+        "meaning": "Kierunkowa krzywizna częstości kątowej.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.lighthill_sideband_growth.kerr_coefficient_rad_per_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
+        "validation": "Skończony.",
+        "meaning": "Współczynnik Kerra w normalizacji $p$.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.lighthill_sideband_growth.action",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "Skończone i nieujemne.",
+        "meaning": "Działanie obwiedni.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.lighthill_sideband_growth.q_rad_per_m",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
+        "validation": "Skończona wartość ze znakiem.",
+        "meaning": "Liczba falowa modulacji.",
         "backend_support": "Analiza wyniku w Pythonie",
         "problem_ir": "Poza ProblemIR"
       }

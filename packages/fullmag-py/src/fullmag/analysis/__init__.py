@@ -34,6 +34,7 @@ from fullmag.analysis.parametric_stability import (
     FloquetStabilityCrossing,
     FloquetStabilitySample,
     floquet_stability_crossings,
+    lighthill_sideband_growth,
     suhl_pair_threshold,
 )
 from fullmag.analysis.spatial_fft import (
@@ -115,6 +116,7 @@ __all__ = [
     "load_mumax_magnetization",
     "restrict_fem_magnetization",
     "sample_fem_tet4_cartesian_centers",
+    "lighthill_sideband_growth",
     "suhl_pair_threshold",
     "track_vortex_core",
     "track_vortex_core_subpixel",

@@ -5,9 +5,59 @@ import json
 import math
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-from fullmag.analysis import floquet_stability_crossings, suhl_pair_threshold
+from fullmag.analysis import (
+    floquet_stability_crossings,
+    lighthill_sideband_growth,
+    suhl_pair_threshold,
+)
+
+
+@pytest.mark.parametrize("curvature,kerr", [(2.5e-6, -6.0e9), (-2.5e-6, 6.0e9), (2.5e-6, 6.0e9)])
+def test_lighthill_growth_matches_envelope_eigenvalues(curvature, kerr):
+    action = 0.02
+    # The exact neutral Jordan block at q=0 is checked analytically below.
+    for q in (-2.0e7, -1.0e6, 1.0e6, 2.0e7):
+        kinetic = curvature * q**2 / 2.0
+        shift = kerr * action
+        # The conjugate-sideband frequency matrix in the rotating frame.
+        generator = 1j * np.asarray([[kinetic + shift, shift], [-shift, -kinetic - shift]])
+        expected = max(0.0, np.linalg.eigvals(generator).real.max())
+        actual = lighthill_sideband_growth(
+            frequency_curvature_rad_m2_per_s=curvature,
+            kerr_coefficient_rad_per_s=kerr,
+            action=action,
+            q_rad_per_m=q,
+        )
+        assert actual == pytest.approx(expected, rel=1e-12, abs=1e-7)
+
+
+def test_lighthill_growth_has_finite_band_and_expected_maximum():
+    options = dict(
+        frequency_curvature_rad_m2_per_s=0.5,
+        kerr_coefficient_rad_per_s=-8.0,
+        action=0.25,
+    )
+    assert lighthill_sideband_growth(q_rad_per_m=0, **options) == 0.0
+    assert lighthill_sideband_growth(q_rad_per_m=4, **options) == 0.0
+    assert lighthill_sideband_growth(q_rad_per_m=4.1, **options) == 0.0
+    assert lighthill_sideband_growth(q_rad_per_m=math.sqrt(8), **options) == pytest.approx(2.0)
+
+
+def test_lighthill_growth_preserves_zero_action_and_rejects_invalid_input():
+    options = dict(
+        frequency_curvature_rad_m2_per_s=1.0,
+        kerr_coefficient_rad_per_s=-2.0,
+        action=0.0,
+        q_rad_per_m=1.0,
+    )
+    assert lighthill_sideband_growth(**options) == 0.0
+    with pytest.raises(ValueError, match="action"):
+        lighthill_sideband_growth(**(options | {"action": -1.0}))
+    with pytest.raises(ValueError, match="finite"):
+        lighthill_sideband_growth(**(options | {"q_rad_per_m": math.inf}))
 
 
 def pair_growth(
