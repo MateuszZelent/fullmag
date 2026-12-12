@@ -53,12 +53,25 @@ Skrypt jest idempotentny — można go ponownie uruchomić po każdym `git pull`
 Po jednorazowym uruchomieniu `install-hub.ps1` w górnym pasku Hubu (widoczne wyłącznie dla zalogowanego administratora GitHub) pojawia się przycisk **Ustawienia i aktualizacja Hubu**:
 - **Aktualizuj Hub teraz (`origin/master`)** — uruchamia systemowe zadanie `FullMagValid-Updater` (`F:\FullMagValid\bin\update-hub.ps1`), które:
   1. pobiera z GitHub API wyłącznie scalony `origin/master` (dokładny 40-znakowy SHA) i rozpakowuje tylko `testlab/`,
-  2. buduje nową wersję w izolowanym katalogu `F:\FullMagValid\app-next` bez przerywania pracy działającego Hubu,
+  2. buduje wersję w `F:\FullMagValid\app-next`, przygotowuje przenośne pakiety `@testlab/*` i sprawdza importy API, gdy dotychczasowy Hub nadal działa,
   3. tworzy kopię zapasową SQLite (`VACUUM INTO`) w `F:\FullMagValid\data\backups\`,
-  4. wykonuje atomową podmianę `app` ↔ `app-next` (~2–3 s restartu) i sprawdza `/api/health`,
-  5. **automatycznie wycofuje zmianę** do `app-prev`, jeśli nowa wersja nie przejdzie healthchecku.
-- **Automatyczna aktualizacja** — opcjonalny przełącznik w UI: gdy na `origin/master` zmienią się pliki w `testlab/**` i kolejka uruchomień jest pusta, Hub automatycznie uruchamia `FullMagValid-Updater` (z blokadą pętli ponowień dla commita, który wcześniej nie przeszedł aktualizacji).
+  4. przenosi `app` do `app-prev` i `app-next` do `app`, uruchamia serwer i przez maksymalnie 30 sekund sprawdza w `/api/health` nazwę usługi, status, czas startu procesu i SHA wydania,
+  5. **automatycznie wycofuje zmianę** po błędzie podmiany, uruchomienia lub weryfikacji. Status `rolled_back` oznacza, że poprzedni Hub ponownie odpowiada.
+- **Automatyczna aktualizacja** uruchamia się po wykryciu zmian w `testlab/**` na docelowej gałęzi. Domyślnie czeka na pustą kolejkę. Po wycofaniu wersji Hub wymaga potwierdzonej zmiany w `testlab/**` także względem wycofanego commita. Przy braku pełnego porównania nadal można ponowić próbę ręcznie.
 - Z PowerShella można też wyzwolić aktualizację jednym poleceniem: `Start-ScheduledTask -TaskName "FullMagValid-Updater"`.
+
+### Pierwsza aktualizacja po błędzie `ERR_MODULE_NOT_FOUND`
+
+W Windows npm tworzy dowiązania katalogowe NTFS (junctions) z bezwzględnymi ścieżkami do `app-next`. Po zmianie nazwy katalogu Node tracił dostęp do pakietów, m.in. `@testlab/orchestration`. Końcowy krok `npm run build` w katalogu `app-next` na Windows zastępuje zweryfikowane dowiązania lokalnymi kopiami zbudowanych pakietów. Zwykła instalacja w `app` i środowiska deweloperskie zachowują dowiązania npm.
+
+Zainstalowany wcześniej aktualizator wykonuje ten krok już przy pobraniu pierwszego wydania z poprawką. Po udanym starcie sam odświeża `bin\update-hub.ps1`. Przy włączonej automatycznej aktualizacji wystarczy poczekać na synchronizację. Wynik można sprawdzić w PowerShellu.
+
+```powershell
+Get-Content 'F:\FullMagValid\data\update-status.json' -Raw | ConvertFrom-Json | Select-Object state, target_sha
+Invoke-RestMethod 'http://127.0.0.1:4180/api/health' | Select-Object service, status, hub_commit_sha, started_at
+```
+
+Po udanym wdrożeniu `state` ma wartość `succeeded`, a `hub_commit_sha` jest taki sam jak `target_sha`. Przy wycofaniu widoczny jest SHA przywróconej wersji. Podczas diagnostyki zachowaj `app-prev`, katalogi nieudanych prób w `staging` i kopie SQLite.
 
 ## Logi i diagnostyka
 

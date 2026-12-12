@@ -1,0 +1,198 @@
+# Run with Windows PowerShell 5.1. No service registration, admin rights or live data required.
+param([string]$PreparedBuild)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+
+# Only load function definitions. Never execute the updater entry point on a test host.
+$errors = $null
+$tokens = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $PSScriptRoot "update-hub.ps1"), [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw ($errors | Out-String) }
+foreach ($statement in $ast.EndBlock.Statements) {
+    if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
+        . ([scriptblock]::Create($statement.Extent.Text))
+    }
+}
+
+$nodeExe = (Get-Command node.exe).Source
+$DataRoot = Join-Path ([IO.Path]::GetTempPath()) ("FullMagValid swap " + [guid]::NewGuid())
+$appDir = Join-Path $DataRoot "app"
+$appNextDir = Join-Path $DataRoot "app-next"
+$appPrevDir = Join-Path $DataRoot "app-prev"
+$stagingDir = Join-Path $DataRoot "staging"
+$logsDir = Join-Path $DataRoot "logs"
+$script:child = $null
+$script:failStart = $false
+$script:RollbackVerified = $false
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$port = $listener.LocalEndpoint.Port
+$listener.Stop()
+
+function Assert-True([bool]$Condition, [string]$Message) {
+    if (-not $Condition) { throw $Message }
+}
+
+function New-TestRelease([string]$Dir, [string]$Sha) {
+    $out = Join-Path $Dir "portal\api\dist"
+    [void][IO.Directory]::CreateDirectory($out)
+    [IO.File]::WriteAllText((Join-Path $Dir ".hub-build.json"), (@{commit_sha=$Sha} | ConvertTo-Json))
+    [IO.File]::WriteAllText((Join-Path $out "main.js"), @'
+const fs = require("node:fs");
+const result = {
+  status: "ok", service: "fullmagvalid-portal", started_at: new Date().toISOString(),
+  hub_commit_sha: JSON.parse(fs.readFileSync(".hub-build.json", "utf8")).commit_sha
+};
+require("node:http").createServer((req, res) => {
+  res.setHeader("Content-Type", "application/json");
+  res.end(JSON.stringify(result));
+}).listen(Number(process.env.FULLMAGVALID_PORT), "127.0.0.1");
+'@
+    )
+}
+
+function Save-UpdateStatus([string]$State) { }
+function Write-UpdaterLog([string]$Message) { Write-Host $Message }
+function Get-ScheduledTask([string]$TaskName, [string]$TaskPath) {
+    Assert-True ($TaskName -eq "FullMagValid-Server" -and $TaskPath -eq "\") "Unexpected task lookup"
+    return [PSCustomObject]@{ Actions = @([PSCustomObject]@{ Arguments = '-File "' + $script:wrapper + '"' }) }
+}
+function Stop-HubServerProcess([string]$RootPath) {
+    Assert-True ($RootPath -eq $DataRoot) "Wrong stop target"
+    if ($script:child) {
+        if (-not $script:child.HasExited) { $script:child.Kill() }
+        $script:child.WaitForExit()
+        $script:child.Dispose()
+        $script:child = $null
+    }
+}
+function Start-ScheduledTask([string]$TaskName) {
+    Assert-True ($TaskName -eq "FullMagValid-Server") "Unexpected scheduled task"
+    if ($script:failStart) {
+        $script:failStart = $false
+        throw "Simulated scheduler failure"
+    }
+    $start = [Diagnostics.ProcessStartInfo]::new($nodeExe, "--no-warnings portal/api/dist/main.js")
+    $start.WorkingDirectory = $appDir
+    $start.UseShellExecute = $false
+    foreach ($key in @($start.EnvironmentVariables.Keys)) {
+        if ($key -match '^(FULLMAGVALID|TESTLAB)_') { $start.EnvironmentVariables.Remove($key) }
+    }
+    $start.EnvironmentVariables["FULLMAGVALID_HOST"] = "127.0.0.1"
+    $start.EnvironmentVariables["FULLMAGVALID_PORT"] = [string]$port
+    $start.EnvironmentVariables["FULLMAGVALID_APP_DIR"] = $appDir
+    $start.EnvironmentVariables["FULLMAGVALID_DATA_ROOT"] = $DataRoot
+    $start.EnvironmentVariables["FULLMAGVALID_DB_PATH"] = Join-Path $DataRoot "data\hub.sqlite"
+    $start.EnvironmentVariables["FULLMAGVALID_ARTIFACTS_DIR"] = Join-Path $DataRoot "artifacts"
+    $script:child = [Diagnostics.Process]::Start($start)
+}
+
+try {
+    [void][IO.Directory]::CreateDirectory($stagingDir)
+    [void][IO.Directory]::CreateDirectory($logsDir)
+    $old = "a" * 40
+    $new = "b" * 40
+    $other = "c" * 40
+
+    $queued = @{state="queued"; triggered_by="auto-updater"; target_sha=$new}
+    Assert-QueuedTarget $queued $new
+    try {
+        Assert-QueuedTarget $queued $other
+        throw "Installed an unchecked commit"
+    } catch {
+        if ($_.Exception.Message -notmatch "Remote HEAD changed") { throw }
+    }
+    $queued.triggered_by = "admin"
+    Assert-QueuedTarget $queued $other
+
+    $script:wrapper = Join-Path $DataRoot "bin\run-server.ps1"
+    Assert-HubTask -TaskName "FullMagValid-Server" -Wrapper $wrapper
+    try {
+        Assert-HubTask -TaskName "FullMagValid-Server" -Wrapper "C:\other\bin\run-server.ps1"
+        throw "Accepted an unrelated task"
+    } catch {
+        if ($_.Exception.Message -notmatch "does not belong") { throw }
+    }
+    Assert-True (Test-HubCommandPath ('-File "' + $wrapper + '"') $wrapper) "Missing wrapper match"
+    Assert-True (-not (Test-HubCommandPath '-File "C:\other\bin\run-server.ps1"' $wrapper)) "Matched another installation"
+    Assert-True (-not (Test-HubCommandPath ($wrapper + ".old") $wrapper)) "Matched a filename prefix"
+
+    $lockPath = Join-Path $DataRoot "update.lock"
+    [IO.File]::WriteAllText($lockPath, '{"pid":2147483647}')
+    $lock = Open-HubUpdateLock $lockPath
+    try {
+        Assert-True ($null -ne $lock) "Stale lock was not reclaimed"
+        Assert-True ($null -eq (Open-HubUpdateLock $lockPath)) "Concurrent updater acquired the lock"
+    } finally { $lock.Dispose() }
+    Assert-True (-not (Test-Path -LiteralPath $lockPath)) "The lock outlived its owner"
+
+    New-TestRelease $appDir $old
+    Start-ScheduledTask -TaskName "FullMagValid-Server"
+    Assert-True (Wait-LocalHealth -Port $port -MaxSeconds 15 -ExpectedSha $old) "Fixture did not start"
+    Assert-True (-not (Wait-LocalHealth -Port $port -MaxSeconds 1 -ExpectedSha $new)) "Accepted HTTP 200 from a different release"
+    Assert-True (-not (Wait-LocalHealth -Port $port -MaxSeconds 1 -ExpectedSha $old -MinStartedMs ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))) "Accepted the pre-swap process"
+
+    if ($PreparedBuild) {
+        & $nodeExe -e "require('node:fs').cpSync(process.argv[1],process.argv[2],{recursive:true})" $PreparedBuild $appNextDir
+        if ($LASTEXITCODE) { throw "Copy of the test build failed" }
+        Confirm-StagedHub -Path $appNextDir
+        [IO.File]::WriteAllText((Join-Path $appNextDir ".hub-build.json"), (@{commit_sha=$new} | ConvertTo-Json))
+    } else {
+        New-TestRelease $appNextDir $new
+    }
+    Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $new -InstalledSha $old
+    Assert-True (Wait-LocalHealth -Port $port -MaxSeconds 5 -ExpectedSha $new) "Swapped build failed"
+    if ($PreparedBuild) {
+        Assert-True (Test-Path -LiteralPath (Join-Path $DataRoot "data\hub.sqlite")) "The real API did not open its isolated database"
+    }
+
+    # Simulate the legacy installation's absolute workspace junction into what is now the live app.
+    [void](New-Item -ItemType Junction -Path (Join-Path $appPrevDir "old-link") -Target (Join-Path $appDir "portal"))
+    New-TestRelease $appNextDir $other
+    $script:failStart = $true
+    try {
+        Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $other -InstalledSha $new
+        throw "Accepted an unsuccessful server start"
+    } catch {
+        if ($_.Exception.Message -notmatch "Simulated scheduler failure") { throw }
+    }
+    Assert-True $script:RollbackVerified "The previous build was not restored"
+    Assert-True (Wait-LocalHealth -Port $port -MaxSeconds 5 -ExpectedSha $new) "Rollback did not restore the expected server"
+    Stop-HubServerProcess -RootPath $DataRoot
+    Move-Item -LiteralPath $appDir -Destination $appPrevDir
+    Restore-InterruptedHub -RootPath $DataRoot -Port $port
+    Assert-True (Wait-LocalHealth -Port $port -MaxSeconds 5 -ExpectedSha $new) "Interrupted swap lost its only release"
+
+    # A kill after both moves can leave an unverified stamp and no running server.
+    Stop-HubServerProcess -RootPath $DataRoot
+    Move-Item -LiteralPath $appDir -Destination $appPrevDir
+    New-TestRelease $appDir $other
+    $failedPath = Join-Path $stagingDir ("app-failed-" + $other.Substring(0, 10))
+    [IO.File]::WriteAllText((Join-Path $failedPath "keep.txt"), "previous failure")
+    try {
+        Restore-InterruptedHub -RootPath $DataRoot -Port $port -InterruptedTarget $other
+        throw "Did not flag an interrupted deployment"
+    } catch {
+        if ($_.Exception.Message -notmatch "interrupted swap") { throw }
+    }
+    Assert-True (Test-Path -LiteralPath (Join-Path $failedPath "keep.txt")) "Removed diagnostics from a previous failure"
+    Assert-True (Wait-LocalHealth -Port $port -MaxSeconds 5 -ExpectedSha $new) "Stopped candidate was marked up to date"
+
+    # A running but incorrect candidate must take the same recovery path as a failed start.
+    New-TestRelease $appNextDir $old
+    try {
+        Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $other -InstalledSha $new
+        throw "Accepted an incorrect Hub version"
+    } catch {
+        if ($_.Exception.Message -notmatch "healthcheck") { throw }
+    }
+    Assert-True $script:RollbackVerified "Incorrect release did not roll back"
+    Assert-True (Wait-LocalHealth -Port $port -MaxSeconds 5 -ExpectedSha $new) "Incorrect release survived rollback"
+    Write-Host "PASS: Windows Hub swap, health, lock ownership, junction cleanup and rollback"
+} finally {
+    Stop-HubServerProcess -RootPath $DataRoot
+    & $nodeExe -e "require('node:fs').rmSync(process.argv[1],{recursive:true,force:true,maxRetries:5})" $DataRoot
+    if ($LASTEXITCODE) { throw "Test cleanup failed" }
+}
