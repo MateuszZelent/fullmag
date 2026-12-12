@@ -169,7 +169,6 @@ pub struct BlochSlabOperator {
     layers: Vec<BlochLayer>,
     kx_rad_per_m: f64,
     ky_rad_per_m: f64,
-    k_rad_per_m: f64,
     tensors_dst_src: Vec<BlochTensor>,
 }
 
@@ -207,7 +206,6 @@ impl BlochSlabOperator {
             layers: layers.to_vec(),
             kx_rad_per_m,
             ky_rad_per_m,
-            k_rad_per_m,
             tensors_dst_src,
         })
     }

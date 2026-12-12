@@ -54,7 +54,7 @@ fn apply_demag_field_uses_negative_tensor_sign_for_complex_amplitudes() {
 #[test]
 fn self_tensor_matches_closed_form_thin_film_factor() {
     let thickness = 8.0e-9;
-    let (kx, ky) = (2.0e7, -3.0e7);
+    let (kx, ky) = (2.0e7_f64, -3.0e7);
     let k = kx.hypot(ky);
     let x = k * thickness;
     let p00 = 1.0 + (-x).exp_m1() / x;
@@ -76,7 +76,7 @@ fn self_tensor_matches_closed_form_thin_film_factor() {
 fn transfer_tensor_matches_exact_signed_layer_pair_formula() {
     let source = layer(-1.0e-9, 4.0e-9);
     let destination = layer(7.0e-9, 6.0e-9);
-    let (kx, ky) = (4.0e7, -3.0e7);
+    let (kx, ky) = (4.0e7_f64, -3.0e7);
     let k = kx.hypot(ky);
     let gap = (destination.center_z_m - source.center_z_m).abs()
         - 0.5 * (destination.thickness_z_m + source.thickness_z_m);
