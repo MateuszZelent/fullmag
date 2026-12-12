@@ -1126,6 +1126,13 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE attempt_numeric_metrics ADD COLUMN gpu_model TEXT;
     `,
   },
+  {
+    id: "012_queue_and_history_indexes",
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_created_id ON lab_runs(created_at DESC, lab_run_id DESC);
+      CREATE INDEX IF NOT EXISTS idx_evidence_attempt_passed ON attempt_evidence(attempt_id, passed);
+    `,
+  },
 ];
 
 export function applyMigrations(db: DatabaseSync): void {

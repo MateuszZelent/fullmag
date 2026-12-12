@@ -3602,7 +3602,13 @@ export class TestLabStore {
     return { run, reused: outcome.reused, dedup_status: outcome.dedupStatus };
   }
 
-  listRuns(filter: { mode?: string | null; status?: string | null; limit?: number | null } = {}): LabRunRecord[] {
+  listRuns(filter: {
+    mode?: string | null;
+    status?: string | null;
+    limit?: number | null;
+    query?: string;
+    before?: readonly [string, string];
+  } = {}): LabRunRecord[] {
     this.reconcileExpiredLeases();
     const clauses: string[] = [];
     const params: (string | number)[] = [];
@@ -3617,6 +3623,15 @@ export class TestLabStore {
       clauses.push("status = ?");
       params.push(filter.status);
     }
+    if (filter.query) {
+      const columns = ["lab_run_id", "scenario_id", "version_id", "environment_id", "target_commit", "executed_commit_sha"];
+      clauses.push("(" + columns.map(column => "instr(lower(" + column + "), ?) > 0").join(" OR ") + ")");
+      for (const _ of columns) params.push(filter.query.toLowerCase());
+    }
+    if (filter.before) {
+      clauses.push("(created_at, lab_run_id) < (?, ?)");
+      params.push(...filter.before);
+    }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const limitSql =
       typeof filter.limit === "number" && Number.isFinite(filter.limit) && filter.limit > 0
@@ -3626,7 +3641,7 @@ export class TestLabStore {
       params.push(Math.floor(filter.limit!));
     }
     const rows = this.db
-      .prepare(`SELECT * FROM lab_runs ${where} ORDER BY created_at DESC${limitSql}`)
+      .prepare(`SELECT * FROM lab_runs ${where} ORDER BY created_at DESC, lab_run_id DESC${limitSql}`)
       .all(...params) as Record<string, unknown>[];
     return rows.map((row) => this.mapRun(row));
   }

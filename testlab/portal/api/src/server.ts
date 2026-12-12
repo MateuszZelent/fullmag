@@ -210,6 +210,32 @@ const VALID_ASSERTION_KINDS = new Set([
   "parity.close",
 ]);
 
+function runPageParameters(params: URLSearchParams) {
+  const raw = params.get("limit");
+  const limit = raw === null ? null : Number(raw);
+  if (raw !== null && (!/^[1-9]\d{0,2}$/.test(raw) || Number(raw) > 100)) {
+    throw new ValidationError("Rozmiar strony musi być liczbą całkowitą od 1 do 100.");
+  }
+  const query = params.get("q")?.trim() ?? "";
+  if (query.length > 200) throw new ValidationError("Wyszukiwany tekst może mieć najwyżej 200 znaków.");
+  const token = params.get("cursor");
+  let before: [string, string] | undefined;
+  if (token !== null) {
+    const invalid = new ValidationError("Nieprawidłowy kursor strony uruchomień.");
+    if (!limit || !/^[\w-]{1,512}$/.test(token)) throw invalid;
+    let value: unknown;
+    try {
+      value = JSON.parse(Buffer.from(token, "base64url").toString("utf8"));
+    } catch {
+      throw invalid;
+    }
+    if (!Array.isArray(value) || value.length !== 2 ||
+        !value.every(part => typeof part === "string" && part.length > 0)) throw invalid;
+    before = [value[0], value[1]];
+  }
+  return { limit, query, before };
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -2103,11 +2129,23 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           // Queue & runs
           if (method === "GET" && pathname === "/api/runs") {
+            const { limit, query, before } = runPageParameters(url.searchParams);
             const runs = store.listRuns({
               mode: url.searchParams.get("mode"),
               status: url.searchParams.get("status"),
+              limit: limit && limit + 1,
+              query,
+              before,
             });
-            sendJson(res, 200, { runs });
+            if (!limit) {
+              sendJson(res, 200, { runs });
+              return;
+            }
+            const last = runs.length > limit ? runs[limit - 1] : undefined;
+            sendJson(res, 200, {
+              runs: runs.slice(0, limit),
+              next_cursor: last ? Buffer.from(JSON.stringify([last.created_at, last.lab_run_id])).toString("base64url") : null,
+            });
             return;
           }
 
