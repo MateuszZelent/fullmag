@@ -86,7 +86,7 @@ function Parse-EnvFile([string]$Path) {
     return $map
 }
 
-function Invoke-NativeChecked([scriptblock]$Command, [string]$FailureMessage, [int]$MaxOkExitCode = 0) {
+function Invoke-NativeChecked([scriptblock]$Command, [string]$FailureMessage) {
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
@@ -95,7 +95,7 @@ function Invoke-NativeChecked([scriptblock]$Command, [string]$FailureMessage, [i
     } finally {
         $ErrorActionPreference = $prevPref
     }
-    if ($code -gt $MaxOkExitCode) {
+    if ($code -ne 0) {
         $details = ($output | Out-String).Trim()
         if ($details.Length -gt 2000) {
             $details = $details.Substring($details.Length - 2000)
@@ -467,13 +467,19 @@ function Restore-InterruptedHub([string]$RootPath, [int]$Port, [string]$Interrup
     }
 }
 
-function Assert-QueuedTarget($Status, [string]$RemoteSha) {
+function Set-HubUpdateTarget($Status, [string]$RemoteSha) {
+    $observed = $RemoteSha.Trim().ToLowerInvariant()
+    if ($observed -notmatch '^[0-9a-f]{40}$') {
+        throw "GitHub API returned an invalid commit SHA."
+    }
     # Never deploy a different commit than the one the controller compared.
     # A manual trigger still uses the HEAD obtained directly from GitHub.
     if ($Status -and $Status.state -eq "queued" -and $Status.triggered_by -eq "auto-updater" -and
-        $Status.target_sha -ne $RemoteSha) {
+        $Status.target_sha -ne $observed) {
         throw "Remote HEAD changed after queuing the Hub update. Waiting for the next sync."
     }
+    # Only an accepted target may be recorded as attempted by the error handler.
+    $script:TargetSha = $observed
 }
 
 function Confirm-StagedHub([string]$Path) {
@@ -548,6 +554,10 @@ createBackup(...process.argv.slice(2)).catch((error) => {
         Invoke-NativeChecked {
             & $nodeExe --no-warnings $backupScriptPath $Source $Destination
         } "Online SQLite backup failed" | Out-Null
+        if (-not (Test-Path -LiteralPath $Destination -PathType Leaf) -or
+            (Get-Item -LiteralPath $Destination).Length -eq 0) {
+            throw "Online SQLite backup did not publish a non-empty snapshot."
+        }
     } finally {
         Remove-Item -Force -LiteralPath $backupScriptPath -ErrorAction SilentlyContinue
     }
@@ -766,12 +776,7 @@ try {
     $commitUrl = "https://api.github.com/repos/$repo/commits/$([Uri]::EscapeDataString($branch))"
     Write-UpdaterLog "Checking remote HEAD: $repo @ $branch"
     $commitInfo = Invoke-RestMethod -Uri $commitUrl -Headers $headers -TimeoutSec 20 -UseBasicParsing
-    $targetSha = ([string]$commitInfo.sha).Trim().ToLower()
-    if ($targetSha -notmatch '^[0-9a-f]{40}$') {
-        throw "GitHub API returned unexpected SHA for ${repo}@${branch}: '$targetSha'"
-    }
-    Assert-QueuedTarget -Status $existingStatus -RemoteSha $targetSha
-    $script:TargetSha = $targetSha
+    Set-HubUpdateTarget -Status $existingStatus -RemoteSha $commitInfo.sha
     $shortSha = $targetSha.Substring(0, 10)
 
     $installedStamp = Read-JsonSafe $buildStampPath

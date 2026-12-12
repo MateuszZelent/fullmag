@@ -121,15 +121,36 @@ try {
     $other = "c" * 40
 
     $queued = @{state="queued"; triggered_by="auto-updater"; target_sha=$new}
-    Assert-QueuedTarget $queued $new
+    $script:TargetSha = $null
     try {
-        Assert-QueuedTarget $queued $other
+        Set-HubUpdateTarget $queued $other
         throw "Installed an unchecked commit"
     } catch {
         if ($_.Exception.Message -notmatch "Remote HEAD changed") { throw }
     }
+    Assert-True ($null -eq $script:TargetSha) "An unattempted commit would be recorded as failed"
+    Set-HubUpdateTarget $queued $new.ToUpperInvariant()
+    Assert-True ($script:TargetSha -ceq $new) "Did not select the checked commit"
     $queued.triggered_by = "admin"
-    Assert-QueuedTarget $queued $other
+    Set-HubUpdateTarget $queued $other
+    Assert-True ($script:TargetSha -ceq $other) "Manual update did not select the remote commit"
+
+    try {
+        Invoke-NativeChecked { & $nodeExe -e "process.exit(-1)" } "Failed helper"
+        throw "Accepted a negative native exit code"
+    } catch {
+        if ($_.Exception.Message -notmatch "Failed helper \(exit code -1\)") { throw }
+    }
+    # A successful helper exit without a snapshot must also block the swap.
+    & {
+        function Invoke-NativeChecked { }
+        try {
+            New-HubBackup -Source "unused" -Destination (Join-Path $DataRoot "absent.sqlite") -Staging $stagingDir
+            throw "Accepted a missing backup"
+        } catch {
+            if ($_.Exception.Message -notmatch "did not publish") { throw }
+        }
+    }
     Confirm-SwapDeadline ([TimeSpan]::FromMinutes(10))
     try {
         Confirm-SwapDeadline ([TimeSpan]::FromMinutes(29))
