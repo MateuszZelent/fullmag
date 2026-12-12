@@ -4758,6 +4758,82 @@ pub(crate) struct NativeDispersiveNepCertificate {
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn nep_certificate_header_matches(
+    certificate: &ffi::fullmag_fem_dispersive_nep_certificate_v1,
+    expected_modes: *mut ffi::fullmag_fem_dispersive_nep_mode_certificate_v1,
+    expected_capacity: u64,
+) -> bool {
+    certificate.abi_version == ffi::FULLMAG_FEM_DISPERSIVE_NEP_V1_ABI_VERSION
+        && certificate.struct_size as usize
+            == std::mem::size_of::<ffi::fullmag_fem_dispersive_nep_certificate_v1>()
+        && certificate.mode_capacity == expected_capacity
+        && certificate.modes == expected_modes
+        && certificate.reserved == 0
+}
+
+#[cfg(all(test, any(feature = "fem-gpu", feature = "fem-native")))]
+mod dispersive_nep_certificate_tests {
+    use super::*;
+
+    #[test]
+    fn nep_certificate_must_preserve_abi_header_and_output_buffer() {
+        let mut modes = [ffi::fullmag_fem_dispersive_nep_mode_certificate_v1::default(); 2];
+        let expected_modes = modes.as_mut_ptr();
+        let mut certificate = ffi::fullmag_fem_dispersive_nep_certificate_v1 {
+            abi_version: ffi::FULLMAG_FEM_DISPERSIVE_NEP_V1_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_dispersive_nep_certificate_v1>()
+                as u32,
+            mode_capacity: modes.len() as u64,
+            modes: expected_modes,
+            modes_written: 0,
+            candidates_found: 0,
+            candidates_rejected: 0,
+            reserved: 0,
+            equilibrium_max_torque_apm: 0.0,
+            equilibrium_rms_torque_apm: 0.0,
+            equilibrium_rms_relative_torque: 0.0,
+        };
+        assert!(nep_certificate_header_matches(
+            &certificate,
+            expected_modes,
+            modes.len() as u64,
+        ));
+
+        certificate.abi_version += 1;
+        assert!(!nep_certificate_header_matches(
+            &certificate,
+            expected_modes,
+            modes.len() as u64,
+        ));
+        certificate.abi_version = ffi::FULLMAG_FEM_DISPERSIVE_NEP_V1_ABI_VERSION;
+
+        certificate.mode_capacity -= 1;
+        assert!(!nep_certificate_header_matches(
+            &certificate,
+            expected_modes,
+            modes.len() as u64,
+        ));
+        certificate.mode_capacity = modes.len() as u64;
+
+        certificate.reserved = 1;
+        assert!(!nep_certificate_header_matches(
+            &certificate,
+            expected_modes,
+            modes.len() as u64,
+        ));
+        certificate.reserved = 0;
+
+        let mut other_modes = [ffi::fullmag_fem_dispersive_nep_mode_certificate_v1::default(); 2];
+        certificate.modes = other_modes.as_mut_ptr();
+        assert!(!nep_certificate_header_matches(
+            &certificate,
+            expected_modes,
+            modes.len() as u64,
+        ));
+    }
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub(crate) struct NativeCoupledMagnonPolaronResponse {
     pub omega_re_rad_s: Vec<f64>,
     pub omega_im_rad_s: Vec<f64>,
@@ -7667,10 +7743,12 @@ impl NativeFemBackend {
         {
             return Err(RunError { message: "FEM dispersive NEP mode buffers exceed 128 MiB".into() });
         }
-        let mut out_omega_re = vec![0.0_f64; n_items];
-        let mut out_omega_im = vec![0.0_f64; n_items];
+        // A missing ABI write must not become a perfect residual or zero decay.
+        let unset = if nep.is_some() { f64::NAN } else { 0.0 };
+        let mut out_omega_re = vec![unset; n_items];
+        let mut out_omega_im = vec![unset; n_items];
         let mut out_chi_ph = vec![0.0_f64; n_items];
-        let mut out_max_res = vec![0.0_f64; n_items];
+        let mut out_max_res = vec![unset; n_items];
         let mut out_modes_q_u = vec![0.0_f64; n_items * stride_doubles];
         let mut out_absorbed = vec![0.0_f64; n_items];
         let mut out_disp_amp = vec![0.0_f64; n_items];
@@ -7828,15 +7906,21 @@ impl NativeFemBackend {
             interface_count: iface_v22_descs.len() as u64,
         };
         let mut nep_modes = if nep.is_some() {
-            vec![ffi::fullmag_fem_dispersive_nep_mode_certificate_v1::default(); n_items]
+            vec![ffi::fullmag_fem_dispersive_nep_mode_certificate_v1 {
+                backward_error: f64::NAN,
+                acoustic_backward_error: f64::NAN,
+                ..Default::default()
+            }; n_items]
         } else {
             Vec::new()
         };
+        let nep_mode_capacity = nep_modes.len() as u64;
+        let nep_modes_ptr = nep_modes.as_mut_ptr();
         let mut nep_cert = ffi::fullmag_fem_dispersive_nep_certificate_v1 {
             abi_version: ffi::FULLMAG_FEM_DISPERSIVE_NEP_V1_ABI_VERSION,
             struct_size: size_of::<ffi::fullmag_fem_dispersive_nep_certificate_v1>() as u32,
-            mode_capacity: nep_modes.len() as u64,
-            modes: nep_modes.as_mut_ptr(),
+            mode_capacity: nep_mode_capacity,
+            modes: nep_modes_ptr,
             modes_written: 0,
             candidates_found: 0,
             candidates_rejected: 0,
@@ -7947,7 +8031,8 @@ impl NativeFemBackend {
         }
         let dispersive_nep = if nep.is_some() {
             let count = nep_cert.modes_written as usize;
-            if count > nep_modes.len()
+            if !nep_certificate_header_matches(&nep_cert, nep_modes_ptr, nep_mode_capacity)
+                || count > nep_modes.len()
                 || out_mode_count_found != nep_cert.modes_written
                 || nep_cert.candidates_found.checked_sub(nep_cert.candidates_rejected)
                     != Some(nep_cert.modes_written)

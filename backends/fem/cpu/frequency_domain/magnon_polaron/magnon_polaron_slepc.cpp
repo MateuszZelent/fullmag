@@ -3704,7 +3704,7 @@ bool execute_coupled_magnon_polaron_api(
         }
         // A zero target leaves the characteristic scale to the assembled pencil.
         opts.target_omega_rad_s = use_window
-            ? (0.5 * (omega_min_rad_s + omega_max_rad_s))
+            ? omega_min_rad_s + 0.5 * (omega_max_rad_s - omega_min_rad_s)
             : (target_lowest ? 0.0 : desc.target_omega_rad_s);
 
         CoupledMagnonPolaronPencil pencil;
@@ -4433,6 +4433,25 @@ static ComplexCsrMatrix probe_zero_csr(int rows, int cols)
     return matrix;
 }
 
+static bool probe_dispersive_nep_poisson_factor_reuse(std::string &json, std::string &error)
+{
+    uint32_t candidate_count = 0u;
+    uint32_t factorization_count = 0u;
+    double max_potential_backward_error = 0.0;
+    if (!dispersive_nep::run_poisson_factor_reuse_probe(
+            candidate_count, factorization_count, max_potential_backward_error, error)) {
+        return false;
+    }
+    std::ostringstream stream;
+    stream << std::setprecision(16)
+           << "{\"ok\":true"
+           << ",\"candidate_count\":" << candidate_count
+           << ",\"poisson_factorizations\":" << factorization_count
+           << ",\"max_potential_backward_error\":" << max_potential_backward_error << "}";
+    json = stream.str();
+    return true;
+}
+
 static bool probe_dispersive_nep_synthetic(std::string &json, std::string &error)
 {
     constexpr double omega0 = 1.0e9;
@@ -5053,6 +5072,9 @@ bool run_fem_magnon_polaron_probe_json(
     }
     if (c == "dispersive_nep_synthetic") {
         return probe_dispersive_nep_synthetic(out_json, error);
+    }
+    if (c == "dispersive_nep_poisson_factor_reuse") {
+        return probe_dispersive_nep_poisson_factor_reuse(out_json, error);
     }
     if (c == "dispersive_nep_bloch_synthetic") {
         return probe_dispersive_nep_bloch_synthetic(out_json, error);

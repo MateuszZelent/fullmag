@@ -47,6 +47,7 @@
 #include "frequency_domain/mesh_symmetry_certificate.hpp"
 #include "frequency_domain/operator_terms.hpp"
 #include "frequency_domain/tangent_frame.hpp"
+#include "cpu/frequency_domain/dispersive_nep/frequency_window.hpp"
 #include "cpu/frequency_domain/operators/poisson_airbox_shared_domain.hpp"
 #if FULLMAG_HAS_MFEM_STACK && defined(FULLMAG_FEM_WITH_SLEPC) && FULLMAG_FEM_WITH_SLEPC
 #include "cpu/frequency_domain/magnon_polaron/magnon_polaron_slepc.hpp"
@@ -9887,15 +9888,18 @@ int fullmag_fem_solve_dispersive_nep_v1(
         return FULLMAG_FEM_ERR_INVALID;
     }
     if (options->abi_version != FULLMAG_FEM_DISPERSIVE_NEP_V1_ABI_VERSION ||
-        options->struct_size != sizeof(fullmag_fem_dispersive_nep_options_v1) || options->reserved != 0u ||
-        !std::isfinite(options->frequency_min_hz) || !(options->frequency_min_hz > 0.0) ||
-        !std::isfinite(options->frequency_max_hz) || !(options->frequency_max_hz > options->frequency_min_hz) ||
+        options->struct_size != sizeof(fullmag_fem_dispersive_nep_options_v1) || options->reserved != 0u) {
+        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " received invalid options ABI or reserved field");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const auto window = fullmag::fem::magnon_polaron::dispersive_nep::AngularFrequencyWindow::from_hz(
+        options->frequency_min_hz, options->frequency_max_hz);
+    if (!window.valid() ||
         !std::isfinite(options->backward_error_tol) || !(options->backward_error_tol > 0.0) ||
         options->backward_error_tol > 1.0e-3 ||
         !std::isfinite(options->min_magnetic_participation) ||
         !(options->min_magnetic_participation > 0.0 && options->min_magnetic_participation <= 1.0) ||
-        options->max_candidates == 0u || options->max_candidates > 256u ||
-        options->frequency_max_hz > std::numeric_limits<double>::max() / 6.28318530717958647692) {
+        options->max_candidates == 0u || options->max_candidates > 256u) {
         fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " received invalid options ABI, bounds, or reserved field");
         return FULLMAG_FEM_ERR_INVALID;
     }
@@ -10086,15 +10090,13 @@ int fullmag_fem_solve_dispersive_nep_v1(
     certificate->equilibrium_rms_relative_torque = 0.0;
 #if FULLMAG_HAS_MFEM_STACK && defined(FULLMAG_FEM_WITH_SLEPC) && FULLMAG_FEM_WITH_SLEPC
     std::array<fullmag::fem::magnon_polaron::Complex, 3> h_rf{};
-    const double omega_min = 2.0 * 3.14159265358979323846 * options->frequency_min_hz;
-    const double omega_max = 2.0 * 3.14159265358979323846 * options->frequency_max_hz;
     if (!fullmag::fem::magnon_polaron::execute_coupled_magnon_polaron_api(
             desc->backend_handle->context,
             *desc,
             ext->u0_value_count,
             h_rf,
-            omega_min,
-            omega_max,
+            window.min_rad_s,
+            window.max_rad_s,
             ext->include_damping != 0u,
             /*use_gpu=*/false,
             /*use_sylvester_inertia=*/false,

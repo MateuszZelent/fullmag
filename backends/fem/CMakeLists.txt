@@ -1523,7 +1523,8 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
         tests/frequency_domain/dispersive_nep_contract.cpp
     )
     target_link_libraries(fem_dispersive_nep_contract PRIVATE fullmag_fem)
-    target_include_directories(fem_dispersive_nep_contract PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_include_directories(fem_dispersive_nep_contract PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME fem_dispersive_nep_contract COMMAND fem_dispersive_nep_contract)
     set_tests_properties(fem_dispersive_nep_contract PROPERTIES SKIP_RETURN_CODE 77)
 endif()

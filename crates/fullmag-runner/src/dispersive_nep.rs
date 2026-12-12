@@ -4,6 +4,72 @@ use fullmag_ir::{ExecutionPlanIR, ProblemIR};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+#[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
+const STATIC_RELATIVE_TORQUE_TOL: f64 = 1.0e-6;
+
+#[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
+fn equilibrium_torque_certificate_is_valid(max_apm: f64, rms_apm: f64, relative_rms: f64) -> bool {
+    (0.0..=STATIC_RELATIVE_TORQUE_TOL).contains(&relative_rms)
+        && max_apm.is_finite()
+        && max_apm >= 0.0
+        && rms_apm.is_finite()
+        && rms_apm >= 0.0
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn nep_mode_certificate_is_valid(
+    parameters: &fullmag_ir::DispersiveNepParametersIR,
+    mode: &fullmag_fem_sys::fullmag_fem_dispersive_nep_mode_certificate_v1,
+    omega: [f64; 2],
+    block_residual: f64,
+) -> bool {
+    use std::f64::consts::TAU;
+
+    // Mirror solve_dispersive_nep's public v1 acceptance gates. Only at Gamma
+    // are the coefficients in this single Bloch sector necessarily real.
+    let flags = if parameters.k_vector == [0.0; 3] {
+        fullmag_fem_sys::FULLMAG_FEM_DISPERSIVE_NEP_CERT_ALL
+    } else {
+        fullmag_fem_sys::FULLMAG_FEM_DISPERSIVE_NEP_CERT_ALL
+            & !fullmag_fem_sys::FULLMAG_FEM_DISPERSIVE_NEP_CERT_REAL_SYMMETRY
+    };
+    let [re, im] = omega;
+    let tol = parameters.backward_error_tol;
+    (TAU * parameters.frequency_min_hz..=TAU * parameters.frequency_max_hz).contains(&re)
+        && im.is_finite()
+        && im >= -1.0e-12 * re.abs().max(1.0)
+        && (0.0..=tol).contains(&mode.backward_error)
+        && (0.0..=tol).contains(&mode.acoustic_backward_error)
+        && (0.0..=tol.min(1.0e-8)).contains(&block_residual)
+        && (1.0e-10..=1.0).contains(&mode.pole_separation)
+        && (parameters.min_magnetic_participation..=1.0).contains(&mode.magnetic_participation)
+        && mode.flags == flags
+        && mode.reserved == 0
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native", test))]
+fn nep_mode_fields_are_valid(
+    fields: &[f64],
+    nodes: usize,
+    pairs: &[fullmag_ir::MeshPeriodicNodePairIR],
+) -> bool {
+    if nodes.checked_mul(10) != Some(fields.len()) || fields.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let (q, u) = fields.split_at(4 * nodes);
+    // NEP exports the periodic envelopes. The carrier phase is already
+    // in the weak derivative and must not be applied again at a seam.
+    q.iter().any(|v| *v != 0.0)
+        && pairs.iter().all(|pair| {
+            let a = pair.node_a as usize;
+            let b = pair.node_b as usize;
+            a < nodes
+                && b < nodes
+                && q[4 * a..4 * a + 4] == q[4 * b..4 * b + 4]
+                && u[6 * a..6 * a + 6] == u[6 * b..6 * b + 6]
+        })
+}
+
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub fn run_dispersive_nep(
     problem: &ProblemIR,
@@ -23,6 +89,7 @@ pub fn run_dispersive_nep(
         MagnetostaticBoundaryConditionIR, ResolvedFemDemagIR, StageCompletionIR, StudyIR,
     };
     use serde_json::json;
+    use sha2::{Digest, Sha256};
     use std::{f64::consts::TAU, fs, sync::atomic::Ordering};
 
     let error = |message: String| RunError { message };
@@ -203,45 +270,37 @@ pub fn run_dispersive_nep(
         .dispersive_nep
         .as_ref()
         .ok_or_else(|| error("Missing original NEP certificate".into()))?;
-    const STATIC_RELATIVE_TORQUE_TOL: f64 = 1.0e-6;
-    if !(0.0..=STATIC_RELATIVE_TORQUE_TOL).contains(&cert.equilibrium_rms_relative_torque)
-        || !cert.equilibrium_max_torque_apm.is_finite()
-        || !cert.equilibrium_rms_torque_apm.is_finite()
-    {
+    if !equilibrium_torque_certificate_is_valid(
+        cert.equilibrium_max_torque_apm,
+        cert.equilibrium_rms_torque_apm,
+        cert.equilibrium_rms_relative_torque,
+    ) {
         return Err(error(format!(
-            "NEP equilibrium failed the coupled static torque gate: {} > {STATIC_RELATIVE_TORQUE_TOL}",
-            cert.equilibrium_rms_relative_torque
+            "Invalid NEP equilibrium torque certificate (max={} A/m, RMS={} A/m, relative RMS={}, limit={STATIC_RELATIVE_TORQUE_TOL})",
+            cert.equilibrium_max_torque_apm, cert.equilibrium_rms_torque_apm, cert.equilibrium_rms_relative_torque
         )));
     }
 
     let mut modes = Vec::with_capacity(cert.modes.len());
     let mut max_backward_error = 0.0_f64;
     let stride = solved.stride_doubles;
-    let gamma_sector = nep.k_vector == [0.0; 3];
-    let required_flags = if gamma_sector {
-        fullmag_fem_sys::FULLMAG_FEM_DISPERSIVE_NEP_CERT_ALL
+    if n_parent.checked_mul(10) != Some(stride) || stride == 0 {
+        return Err(error(
+            "Native FEM returned an invalid NEP mode stride".into(),
+        ));
+    }
+    let envelope_pairs = if periodic_axis_mask != 0 {
+        fem.mesh.periodic_node_pairs.as_slice()
     } else {
-        fullmag_fem_sys::FULLMAG_FEM_DISPERSIVE_NEP_CERT_ALL
-            & !fullmag_fem_sys::FULLMAG_FEM_DISPERSIVE_NEP_CERT_REAL_SYMMETRY
+        &[]
     };
     for (index, mode) in cert.modes.iter().enumerate() {
         let w_re = solved.omega_re_rad_s[index];
         let w_im = solved.omega_im_rad_s[index];
         let block_residual = solved.max_block_residual[index];
-        if !(omega_min..=omega_max).contains(&w_re)
-            || !w_im.is_finite()
-            || w_im < -1.0e-10 * w_re
-            || !(0.0..=nep.backward_error_tol).contains(&mode.backward_error)
-            || !(0.0..=nep.backward_error_tol).contains(&mode.acoustic_backward_error)
-            || !mode.pole_separation.is_finite()
-            || mode.pole_separation <= 0.0
-            || !(nep.min_magnetic_participation..=1.0).contains(&mode.magnetic_participation)
-            || !block_residual.is_finite()
-            || block_residual < 0.0
-            || mode.flags != required_flags
-            || solved.modes_q_u_re_im[index * stride..(index + 1) * stride]
-                .iter()
-                .any(|value| !value.is_finite())
+        let fields = &solved.modes_q_u_re_im[index * stride..(index + 1) * stride];
+        if !nep_mode_certificate_is_valid(nep, mode, [w_re, w_im], block_residual)
+            || !nep_mode_fields_are_valid(fields, n_parent, envelope_pairs)
         {
             return Err(error(format!(
                 "Native FEM returned an invalid original NEP certificate for mode {index}"
@@ -299,12 +358,16 @@ pub fn run_dispersive_nep(
             .collect();
         write_bytes_atomic(&fields.join(format!("{index}.0")), &bytes).map_err(error)?;
     }
-    let resolved_plan = serde_json::to_value(fem).map_err(|e| error(e.to_string()))?;
-    let resolved_plan_sha256 =
-        fullmag_ir::canonical_ir_json_sha256(&resolved_plan).map_err(|e| error(e.to_string()))?;
-    write_json_atomic(
+    // Persist the bytes used for the digest, as the orbit stages do.
+    // Previously a second serialization added whitespace to the descriptor.
+    let resolved_plan_bytes = fullmag_ir::canonical_ir_json_bytes(
+        &serde_json::to_value(fem).map_err(|e| error(e.to_string()))?,
+    )
+    .map_err(|e| error(e.to_string()))?;
+    let resolved_plan_sha256 = format!("{:x}", Sha256::digest(&resolved_plan_bytes));
+    write_bytes_atomic(
         &result_dir.join("resolved_fem_nep_plan.json"),
-        &resolved_plan,
+        &resolved_plan_bytes,
     )
     .map_err(error)?;
     write_json_atomic(&result_dir.join("spectrum.json"), &json!({
@@ -344,6 +407,112 @@ pub fn run_dispersive_nep(
             threshold: Some(nep.backward_error_tol),
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::equilibrium_torque_certificate_is_valid;
+
+    #[test]
+    fn dispersive_nep_uses_periodic_envelopes_for_both_complex_mode_fields() {
+        let pairs = [fullmag_ir::MeshPeriodicNodePairIR {
+            pair_id: "x".into(),
+            node_a: 0,
+            node_b: 1,
+        }];
+        let valid = |values: &[f64]| super::nep_mode_fields_are_valid(values, 3, &pairs);
+        let mut fields = [0.0; 30];
+        assert!(!valid(&fields));
+        fields[1] = 2.0;
+        fields[5] = 2.0;
+        fields[17] = 1.0e-12;
+        fields[23] = 1.0e-12;
+        assert!(valid(&fields));
+        assert!(!valid(&fields[..29]));
+        for (index, value) in [(1, -2.0), (23, -1.0e-12), (25, f64::NAN)] {
+            let mut corrupted = fields;
+            corrupted[index] = value;
+            assert!(!valid(&corrupted));
+        }
+    }
+
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    #[test]
+    fn dispersive_nep_modes_must_meet_the_native_thresholds() {
+        use fullmag_fem_sys::fullmag_fem_dispersive_nep_mode_certificate_v1 as Mode;
+
+        let mut params: fullmag_ir::DispersiveNepParametersIR = serde_json::from_value(
+            serde_json::json!({"frequency_min_hz": 1.0, "frequency_max_hz": 1.0e9}),
+        )
+        .unwrap();
+        let mode = Mode {
+            flags: fullmag_fem_sys::FULLMAG_FEM_DISPERSIVE_NEP_CERT_ALL,
+            magnetic_participation: 0.5,
+            pole_separation: 1.0e-10,
+            ..Mode::default()
+        };
+        let valid = |params: &_, mode: &_, im, residual| {
+            super::nep_mode_certificate_is_valid(params, mode, [1.0e9, im], residual)
+        };
+        assert!(valid(&params, &mode, -1.0e-3, 1.0e-8));
+        assert!(!valid(&params, &mode, -2.0e-3, 0.0));
+        for invalid in [
+            Mode {
+                pole_separation: 1.0e-12,
+                ..mode
+            },
+            Mode {
+                pole_separation: f64::INFINITY,
+                ..mode
+            },
+            Mode {
+                acoustic_backward_error: -1.0,
+                ..mode
+            },
+            Mode {
+                backward_error: f64::NAN,
+                ..mode
+            },
+            Mode {
+                magnetic_participation: 1.1,
+                ..mode
+            },
+            Mode {
+                reserved: 1,
+                ..mode
+            },
+        ] {
+            assert!(!valid(&params, &invalid, 0.0, 0.0));
+        }
+        params.backward_error_tol = 1.0e-4;
+        assert!(!valid(&params, &mode, 0.0, 2.0e-8));
+        params.backward_error_tol = 1.0e-10;
+        assert!(!valid(&params, &mode, 0.0, 2.0e-10));
+        params.k_vector[0] = -1.0e6;
+        assert!(!valid(&params, &mode, 0.0, 0.0));
+        let bloch = Mode {
+            flags: mode.flags & !fullmag_fem_sys::FULLMAG_FEM_DISPERSIVE_NEP_CERT_REAL_SYMMETRY,
+            ..mode
+        };
+        assert!(valid(&params, &bloch, 0.0, 0.0));
+    }
+
+    #[test]
+    fn nep_equilibrium_torque_certificate_rejects_negative_or_nonfinite_norms() {
+        assert!(equilibrium_torque_certificate_is_valid(0.0, 0.0, 1.0e-7));
+        assert!(!equilibrium_torque_certificate_is_valid(-1.0, 0.0, 1.0e-7));
+        assert!(!equilibrium_torque_certificate_is_valid(1.0, -1.0, 1.0e-7));
+        assert!(!equilibrium_torque_certificate_is_valid(
+            f64::NAN,
+            1.0,
+            1.0e-7
+        ));
+        assert!(!equilibrium_torque_certificate_is_valid(
+            1.0,
+            1.0,
+            f64::INFINITY
+        ));
+    }
 }
 
 #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]

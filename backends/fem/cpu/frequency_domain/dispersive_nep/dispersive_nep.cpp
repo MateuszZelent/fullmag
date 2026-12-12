@@ -1,4 +1,5 @@
 #include "cpu/frequency_domain/dispersive_nep/dispersive_nep.hpp"
+#include "cpu/frequency_domain/dispersive_nep/frequency_window.hpp"
 
 #include "cpu/mfem/mechanics/mkl_pardiso_solver.hpp"
 #include "cpu/mfem/runtime/mpi_init.hpp"
@@ -17,7 +18,6 @@ namespace {
 
 using Complex = magnon_polaron::Complex;
 
-constexpr double kTwoPi = magnon_polaron::kTwoPi;
 constexpr double kMinRelativePoleSeparation = 1.0e-10;
 constexpr int kMaxPoleCertificateDofs = 4096;
 constexpr double kMaxRelativeEquilibriumTorque = 1.0e-6;
@@ -226,6 +226,34 @@ private:
     fullmag::fem::CpuMklPardisoSolver solver_;
 };
 
+class PoissonFactorCache {
+public:
+    bool solve(
+        const ComplexCsrMatrix &matrix,
+        const std::vector<Complex> &rhs,
+        std::vector<Complex> &solution,
+        std::string &error)
+    {
+        if (matrix_ != nullptr && matrix_ != &matrix) {
+            error = "dispersive NEP Poisson factor cache was reused for a different matrix";
+            return false;
+        }
+        if (matrix_ == nullptr) {
+            if (!factor_.factorize(matrix, error)) return false;
+            matrix_ = &matrix;
+            ++factorization_count_;
+        }
+        return factor_.solve(rhs, solution, error);
+    }
+
+    uint32_t factorization_count() const noexcept { return factorization_count_; }
+
+private:
+    SparseComplexFactor factor_;
+    const ComplexCsrMatrix *matrix_ = nullptr;
+    uint32_t factorization_count_ = 0u;
+};
+
 bool verify_sparse_solver_available(std::string &error)
 {
     SparseComplexFactor factor;
@@ -381,6 +409,7 @@ bool certify_original_schur_operator(
     const CoupledMagnonPolaronPencil &pencil,
     const Options &options,
     const UnscaledModeCertification &mode,
+    PoissonFactorCache &poisson_factor_cache,
     ModeCertificate &certificate,
     std::string &error)
 {
@@ -469,12 +498,10 @@ bool certify_original_schur_operator(
             error = "dispersive NEP magnetic Poisson Schur blocks have inconsistent dimensions";
             return false;
         }
-        SparseComplexFactor phi_factor;
-        if (!phi_factor.factorize(pencil.P_phi_s, error)) return false;
         std::vector<Complex> rhs_phi;
         pencil.A_phiq_s.spmv(q, rhs_phi);
         for (Complex &value : rhs_phi) value = -value;
-        if (!phi_factor.solve(rhs_phi, phi, error)) return false;
+        if (!poisson_factor_cache.solve(pencil.P_phi_s, rhs_phi, phi, error)) return false;
         for (Complex &value : phi) value *= pencil.scales.phi_ref_a;
 
         // Independently certify the reconstructed potential against the
@@ -547,6 +574,90 @@ bool certify_original_schur_operator(
 
 } // namespace
 
+bool run_poisson_factor_reuse_probe(
+    uint32_t &candidate_count,
+    uint32_t &factorization_count,
+    double &max_potential_backward_error,
+    std::string &error)
+{
+    candidate_count = 0u;
+    factorization_count = 0u;
+    max_potential_backward_error = 0.0;
+    error.clear();
+
+    const auto scalar = [](Complex value) {
+        ComplexCsrBuilder builder(1, 1);
+        builder.add(0, 0, value);
+        return builder.finalize(true);
+    };
+    CoupledMagnonPolaronPencil pencil;
+    pencil.n_q = 1;
+    pencil.n_u = 1;
+    pencil.n_phi = 1;
+    pencil.n_phi_demag = 1;
+    pencil.scales.omega_ref_rad_s = 1.0;
+    pencil.scales.u_ref_m = 1.0;
+    pencil.scales.e_scale_j = 1.0;
+
+    const double mu0 = magnon_polaron::kMu0;
+    pencil.scales.phi_ref_a = 1.0 / std::sqrt(mu0);
+    pencil.A_qq = scalar({-mu0, 0.0});
+    pencil.G_qq = scalar({0.0, 0.0});
+    pencil.D_qq = scalar({0.0, 0.0});
+    pencil.A_qu = scalar({0.0, 0.0});
+    pencil.A_uq = scalar({0.0, 0.0});
+    pencil.D_qu_barnett = scalar({0.0, 0.0});
+    pencil.D_uq_barnett = scalar({0.0, 0.0});
+    pencil.K_uu = scalar({4.0, 0.0});
+    pencil.D_uu = scalar({0.0, 0.0});
+    pencil.M_uu = scalar({1.0, 0.0});
+    pencil.A_phiq = scalar({-1.0, 0.0});
+    pencil.A_qphi = scalar({mu0, 0.0});
+    pencil.P_phi = scalar({1.0, 0.0});
+    const double scaled_magnetostatic_coupling = mu0 * pencil.scales.phi_ref_a;
+    pencil.A_phiq_s = scalar({scaled_magnetostatic_coupling, 0.0});
+    pencil.A_qphi_s = scalar({scaled_magnetostatic_coupling, 0.0});
+    pencil.P_phi_s = scalar({-mu0 * pencil.scales.phi_ref_a * pencil.scales.phi_ref_a, 0.0});
+    pencil.A_qu_s = scalar({0.0, 0.0});
+    pencil.A_uq_s = scalar({0.0, 0.0});
+    pencil.D_qu_barnett_s = scalar({0.0, 0.0});
+    pencil.D_uq_barnett_s = scalar({0.0, 0.0});
+    pencil.K_uu_s = pencil.K_uu;
+    pencil.D_uu_s = pencil.D_uu;
+    pencil.M_uu_s = pencil.M_uu;
+
+    Options options;
+    PoissonFactorCache poisson_factor_cache;
+    constexpr std::array<double, 3> omegas{{1.2, 1.3, 1.4}};
+    for (double omega : omegas) {
+        UnscaledModeCertification mode;
+        mode.omega_rad_s = {omega, 0.0};
+        mode.e_mag_j = 1.0;
+        // Keep the operator fixed while exercising distinct complex right-hand sides.
+        mode.q = {{omega, omega - 1.0}};
+        mode.u = {{0.0, 0.0}};
+        ModeCertificate certificate{};
+        if (!certify_original_schur_operator(
+                pencil, options, mode, poisson_factor_cache, certificate, error)) {
+            return false;
+        }
+        if (!std::isfinite(certificate.potential_backward_error)) {
+            error = "dispersive NEP Poisson factor reuse probe produced a nonfinite residual";
+            return false;
+        }
+        ++candidate_count;
+        max_potential_backward_error = std::max(
+            max_potential_backward_error, certificate.potential_backward_error);
+    }
+    factorization_count = poisson_factor_cache.factorization_count();
+    if (candidate_count != omegas.size() || factorization_count != 1u ||
+        max_potential_backward_error > 1.0e-12) {
+        error = "dispersive NEP Poisson factor reuse probe did not certify three candidates with one accurate factorization";
+        return false;
+    }
+    return true;
+}
+
 bool solve(
     const CoupledMagnonPolaronPencil &pencil,
     const Options &options,
@@ -555,8 +666,8 @@ bool solve(
 {
     error.clear();
     out = {};
-    if (!(std::isfinite(options.frequency_min_hz) && options.frequency_min_hz > 0.0 &&
-          std::isfinite(options.frequency_max_hz) && options.frequency_max_hz > options.frequency_min_hz &&
+    const auto window = AngularFrequencyWindow::from_hz(options.frequency_min_hz, options.frequency_max_hz);
+    if (!(window.valid() &&
           std::isfinite(options.backward_error_tol) && options.backward_error_tol > 0.0 &&
           options.backward_error_tol <= 1.0e-3 &&
           std::isfinite(options.min_magnetic_participation) &&
@@ -595,6 +706,8 @@ bool solve(
         !std::isfinite(pencil.equilibrium_max_relative_torque) ||
         pencil.equilibrium_max_torque_a_m < 0.0 ||
         pencil.equilibrium_rms_torque_a_m < 0.0 ||
+        pencil.equilibrium_rms_relative_torque < 0.0 ||
+        pencil.equilibrium_rms_relative_torque > kMaxRelativeEquilibriumTorque ||
         pencil.equilibrium_max_relative_torque < 0.0 ||
         pencil.equilibrium_max_relative_torque > kMaxRelativeEquilibriumTorque) {
         error = "dispersive NEP requires a finite assembled static magnetic first variation with maximum pointwise relative torque <= 1e-6";
@@ -606,12 +719,8 @@ bool solve(
 #else
     if (!verify_sparse_solver_available(error)) return false;
 
-    const double omega_min = kTwoPi * options.frequency_min_hz;
-    const double omega_max = kTwoPi * options.frequency_max_hz;
-    if (!std::isfinite(omega_min) || !std::isfinite(omega_max)) {
-        error = "dispersive NEP frequency window overflows angular-frequency conversion";
-        return false;
-    }
+    const double omega_min = window.min_rad_s;
+    const double omega_max = window.max_rad_s;
     if (!(pencil.A_qu.frobenius_norm() > 0.0) || !(pencil.A_uq.frobenius_norm() > 0.0)) {
         error = "finite_elastic_slab dispersive NEP requires nonzero assembled magnetoelastic coupling";
         return false;
@@ -619,7 +728,7 @@ bool solve(
     if (poll_interruption(options, "before EPS", error)) return false;
     MagnonPolaronEigenOptions eigen_options{};
     eigen_options.requested_mode_count = static_cast<int>(options.max_candidates);
-    eigen_options.target_omega_rad_s = 0.5 * (omega_min + omega_max);
+    eigen_options.target_omega_rad_s = window.midpoint_rad_s();
     eigen_options.use_frequency_window = true;
     eigen_options.omega_min_rad_s = omega_min;
     eigen_options.omega_max_rad_s = omega_max;
@@ -643,6 +752,7 @@ bool solve(
 
     out.candidates_found = static_cast<uint32_t>(std::min<size_t>(
         raw.modes.size(), std::numeric_limits<uint32_t>::max()));
+    PoissonFactorCache poisson_factor_cache;
     for (UnscaledModeCertification &mode : raw.modes) {
         if (poll_interruption(options, "between candidate certifications", error)) return false;
         const double omega_real = mode.omega_rad_s.real();
@@ -652,7 +762,8 @@ bool solve(
             continue;
         }
         ModeCertificate certificate{};
-        if (!certify_original_schur_operator(pencil, options, mode, certificate, error)) {
+        if (!certify_original_schur_operator(
+                pencil, options, mode, poisson_factor_cache, certificate, error)) {
             if (is_zero_pivot_factorization_failure(error)) {
                 error.clear();
                 ++out.candidates_rejected;
