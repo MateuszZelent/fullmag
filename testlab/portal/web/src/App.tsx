@@ -4,7 +4,6 @@ import type {
   CampaignDagNodeRecord,
   ComparisonCampaignRecord,
   EnvironmentRecord,
-  ExecutionLane,
   HubUpdateStatusSnapshot,
   LabRunRecord,
   PipelineRunRecord,
@@ -18,7 +17,6 @@ import type {
   ScenarioVersionRecord,
   ScheduleRecord,
   SuiteRunRecord,
-  TargetRefKind,
   TestPipelineRecord,
   TestSuiteRecord,
   UiScope,
@@ -82,6 +80,7 @@ import {
 
 const EnvironmentsView = lazy(() => import("./components/EnvironmentsView").then(m => ({ default: m.EnvironmentsView })));
 const HubUpdateModal = lazy(() => import("./components/HubUpdateModal").then(m => ({ default: m.HubUpdateModal })));
+const RunRetryDialog = lazy(() => import("./components/RunRetryDialog").then(m => ({ default: m.RunRetryDialog })));
 const QueueView = lazy(() => import("./components/QueueView").then(m => ({ default: m.QueueView })));
 const RegressionMatrixView = lazy(() => import("./components/RegressionMatrixView").then(m => ({ default: m.RegressionMatrixView })));
 const RightInspectorPanel = lazy(() => import("./components/RightInspectorPanel").then(m => ({ default: m.RightInspectorPanel })));
@@ -256,6 +255,7 @@ export function App() {
     isAuthReady && studioOpen ? selectedScenario?.scenario_id ?? null : null, selectedVersionId,
   );
   const { refresh: refreshStudyRuns, onRunUpdated: patchStudyRun } = studyRuns;
+  const [retryId, setRetryId] = useState<string | null>(null);
   const [cancelRequest, setCancelRequest] = useState<string | null>(null);
   const [selectedRunVersion, setSelectedRunVersion] = useState<ScenarioVersionRecord | null>(null);
 
@@ -656,6 +656,8 @@ export function App() {
   }, [centerTab, isAuthReady, managementRevision]);
 
   const markSessionExpired = useCallback(() => {
+    setRetryId(null);
+    setCancelRequest(null);
     setTokensModalOpen(false);
     setHubUpdateModalOpen(false);
     setHubUpdateStatus(null);
@@ -913,6 +915,8 @@ export function App() {
     } catch {
       // Ignore logout transport errors and still refresh auth status.
     }
+    setRetryId(null);
+    setCancelRequest(null);
     setTokensModalOpen(false);
     setHubUpdateModalOpen(false);
     setHubUpdateStatus(null);
@@ -1059,181 +1063,78 @@ export function App() {
     [refreshPortal, rerunningImpacted],
   );
 
-  const handleEnqueueRun = useCallback(
-    async (
-      scenarioId: string,
-      versionId?: string,
-      overrides?: {
-        readonly environmentId?: string;
-        readonly targetRefKind?: TargetRefKind | null;
-        readonly targetRef?: string | null;
-        readonly targetNodeId?: string | null;
-        readonly targetCheckout?: string | null;
-        readonly targetCommit?: string | null;
-        readonly targetDirty?: boolean;
-        readonly requestedLane?: ExecutionLane | null;
-        readonly forceRerun?: boolean;
-        readonly provisionMode?: "reuse_or_build" | "rebuild" | "none" | null;
-      },
-    ) => {
-      if (queueingRun) return;
-      if (editing || definitionBusy || planBusy) {
-        notify("Zapisz lub odrzuć zmiany przed uruchomieniem zapisanej wersji.", "warn");
-        return;
+  async function submitRun(input: Parameters<typeof testlabApi.enqueueRun>[0]) {
+    if (writing) return;
+    if (editing) {
+      notify("Zapisz lub odrzuć zmiany przed uruchomieniem zapisanej wersji.", "warn");
+      return;
+    }
+    setQueueingRun(true);
+    notify(null);
+    try {
+      const request = { ...input, requested_by: authStatus?.actor ?? "operator" };
+      const signature = JSON.stringify(request);
+      if (runIdemRef.current?.signature !== signature) {
+        runIdemRef.current = { signature, key: createClientIdempotencyKey("run-" + input.scenario_id) };
       }
-      setQueueingRun(true);
-      notify(null);
-      try {
-        const detail =
-          selectedScenario?.scenario_id === scenarioId
-            ? selectedScenario
-            : await testlabApi.getScenario(scenarioId, "master");
-        const targetVer = versionId ? detail.versions.find(v => v.version_id === versionId) : detail.latest_version;
-        if (!targetVer) throw new Error("Nie znaleziono wybranej wersji scenariusza.");
-        const preferredEnvId = overrides?.environmentId ?? selectedEnvId;
-        const effectiveLane =
-          overrides?.requestedLane !== undefined
-            ? overrides.requestedLane
-            : targetRevision.requestedLane || targetVer.requested_lane || null;
-        const effectiveProfile =
-          effectiveLane === "fdm_gpu" || effectiveLane === "fem_gpu"
-            ? targetVer.profile.includes("gpu")
-              ? targetVer.profile
-              : "fullmag-solver-gpu"
-            : effectiveLane === "fdm_cpu" || effectiveLane === "fem_cpu"
-              ? targetVer.profile.includes("gpu")
-                ? "fullmag-solver"
-                : targetVer.profile
-              : targetVer.profile;
-
-        const compatibleEnv = resolveCompatibleEnvironment(
-          environments,
-          targetVer.mode,
-          effectiveProfile,
-          preferredEnvId,
-          targetVer.target,
-        );
-        if (!compatibleEnv) {
-          reportProblem(
-            `Brak zgodnego środowiska dla profilu '${effectiveProfile}' (tryb ${targetVer.mode}) — zlecenie wstrzymane bez fallbacku.`,
-          );
-          return;
-        }
-
-        if (compatibleEnv.environment_id !== selectedEnvId) {
-          setSelectedEnvId(compatibleEnv.environment_id);
-        }
-
-        const baseRev = buildTargetRevisionPayload(targetRevision, checkouts);
-        const targetRefKind =
-          overrides?.targetRefKind !== undefined ? overrides.targetRefKind : baseRev.target_ref_kind;
-        const targetRef =
-          overrides?.targetRef !== undefined ? overrides.targetRef : baseRev.target_ref;
-        const targetCommit =
-          overrides?.targetCommit !== undefined ? overrides.targetCommit : baseRev.target_commit;
-        const targetCheckout =
-          overrides?.targetCheckout !== undefined ? overrides.targetCheckout : baseRev.target_checkout;
-        const targetNodeId =
-          overrides?.targetNodeId !== undefined ? overrides.targetNodeId : baseRev.target_node_id;
-        const targetDirty =
-          overrides?.targetDirty !== undefined ? overrides.targetDirty : baseRev.target_dirty;
-        const forceRerun =
-          overrides?.forceRerun !== undefined ? overrides.forceRerun : baseRev.force_rerun;
-
-        const usesFullmagProvision = compatibleEnv.capabilities.includes("fullmag-checkout-provision");
-        const effectiveProvisionMode = usesFullmagProvision
-          ? (overrides?.provisionMode ?? provisionMode)
-          : null;
-
-        const signature = `${scenarioId}|${targetVer.version_id}|${compatibleEnv.environment_id}|${effectiveProfile}|${effectiveLane ?? ""}|${targetRefKind ?? ""}|${targetRef ?? ""}|${targetCommit ?? ""}|${targetCheckout ?? ""}|${targetNodeId ?? ""}|${forceRerun ? "force" : "dedup"}|${targetDirty}|${effectiveProvisionMode}`;
-        if (!runIdemRef.current || runIdemRef.current.signature !== signature) {
-          runIdemRef.current = {
-            signature,
-            key: createClientIdempotencyKey(`run-${scenarioId}`),
-          };
-        }
-
-        const res = await testlabApi.enqueueRun({
-          scenario_id: scenarioId,
-          version_id: targetVer.version_id,
-          environment_id: compatibleEnv.environment_id,
-          requested_profile: effectiveProfile,
-          requested_lane: effectiveLane,
-          target_ref_kind: targetRefKind,
-          target_ref: targetRef,
-          target_node_id: targetNodeId,
-          target_checkout: targetCheckout,
-          target_commit: targetCommit,
-          target_dirty: targetDirty,
-          force_rerun: forceRerun,
-          provision_mode: effectiveProvisionMode,
-          requested_by: authStatus?.actor ?? "operator",
-          idempotency_key: runIdemRef.current.key,
-        });
-
+      const res = await testlabApi.enqueueRun({ ...request, idempotency_key: runIdemRef.current.key });
+      runIdemRef.current = null;
+      patchRun(res.run);
+      void visitRef.current({ view: "queue", run: res.lab_run_id });
+      setBottomTab("events");
+      const sha = res.run.requested_commit_sha ?? res.run.target_commit;
+      const label = res.lab_run_id + (sha ? " · " + sha.slice(0, 8) : "");
+      if (res.dedup_status === "cache_hit") {
+        notify("Otworzono zapisany wynik " + label + ".");
+      } else if (res.dedup_status === "in_progress") {
+        notify("Otworzono trwające uruchomienie " + label + ".");
+      } else {
+        const env = environments.find(e => e.environment_id === res.run.environment_id);
+        notify(`Zlecono ${label} w środowisku ${env?.name ?? res.run.environment_id}.`);
+      }
+      await refreshPortal();
+    } catch (error) {
+      if (error instanceof ApiClientError && error.status >= 400 && error.status < 500) {
         runIdemRef.current = null;
-        patchRun(res.run);
-        void visitRef.current({ view: "queue", run: res.lab_run_id });
-        setBottomTab("events");
-        const shaTag = res.run.requested_commit_sha ?? res.run.target_commit;
-        if (res.dedup_status === "cache_hit") {
-          notify(
-            `Wynik pobrany z centralnego cache FullMagValid (${res.lab_run_id}${shaTag ? ` @ ${shaTag.slice(0, 8)}` : ""}) — commit został już czysto zweryfikowany.`,
-          );
-        } else if (res.dedup_status === "in_progress") {
-          notify(
-            `Podpięto do już trwającego uruchomienia ${res.lab_run_id} na tym samym commicie.`,
-          );
-        } else {
-          notify(
-            `Zlecono ${res.lab_run_id} w środowisku ${compatibleEnv.name}${shaTag ? ` @ ${shaTag.slice(0, 8)}` : ""}${res.run.requested_ref ? ` (${res.run.requested_ref})` : ""}.`,
-          );
-        }
-        await refreshPortal();
-      } catch (error) {
-        if (error instanceof ApiClientError && error.status >= 400 && error.status < 500) {
-          runIdemRef.current = null;
-        }
-        reportProblem(
-          error instanceof Error ? `Błąd kolejkowania: ${error.message}` : "Błąd kolejkowania.",
-        );
-      } finally {
-        setQueueingRun(false);
       }
-    },
-    [
-      authStatus?.actor,
-      checkouts,
-      environments,
-      provisionMode,
-      patchRun,
-      definitionBusy,
-      planBusy,
-      editing,
-      queueingRun,
-      refreshPortal,
-      selectedEnvId,
-      selectedScenario,
-      targetRevision,
-    ],
-  );
+      reportProblem(error instanceof Error ? `Błąd kolejkowania: ${error.message}` : "Błąd kolejkowania.");
+    } finally {
+      setQueueingRun(false);
+    }
+  }
 
-  const handleRerunRun = useCallback(
-    (run: LabRunRecord) =>
-      handleEnqueueRun(run.scenario_id, run.version_id, {
-        environmentId: run.environment_id,
-        targetRefKind: run.executed_commit_sha || run.target_commit ? "commit_sha" : run.requested_target_kind ?? null,
-        targetRef: run.requested_ref ?? null,
-        targetNodeId: run.requested_node_id ?? null,
-        targetCheckout: run.target_checkout,
-        targetCommit: run.executed_commit_sha ?? run.target_commit,
-        targetDirty: Boolean(run.target_dirty),
-        requestedLane: run.resolved_lane ?? run.requested_lane ?? null,
-        forceRerun: true,
-        provisionMode: run.provision_mode,
-      }),
-    [handleEnqueueRun],
-  );
+  function runStudy(versionId: string, branchHead = false) {
+    const version = selectedScenario?.versions.find(v => v.version_id === versionId);
+    if (!selectedScenario || !version) {
+      reportProblem("Nie znaleziono wybranej wersji scenariusza.");
+      return;
+    }
+    const rev = buildTargetRevisionPayload(branchHead ? {
+      ...createDefaultTargetRevision(),
+      kind: targetRevision.kind === "branch" ? "branch" : "latest_remote_master",
+      refName: targetRevision.refName,
+    } : targetRevision, checkouts);
+    const lane = targetRevision.requestedLane || version.requested_lane || null;
+    const profile = lane === "fdm_gpu" || lane === "fem_gpu"
+      ? version.profile.includes("gpu") ? version.profile : "fullmag-solver-gpu"
+      : (lane === "fdm_cpu" || lane === "fem_cpu") && version.profile.includes("gpu")
+        ? "fullmag-solver" : version.profile;
+    const env = resolveCompatibleEnvironment(environments, version.mode, profile, selectedEnvId, version.target);
+    if (!env) {
+      reportProblem(`Brak zgodnego środowiska dla profilu „${profile}”. Wybierz dostępne środowisko.`);
+      return;
+    }
+    setSelectedEnvId(env.environment_id);
+    void submitRun({
+      ...rev,
+      scenario_id: selectedScenario.scenario_id,
+      version_id: version.version_id,
+      environment_id: env.environment_id,
+      requested_profile: profile,
+      requested_lane: lane,
+      provision_mode: env.capabilities.includes("fullmag-checkout-provision") ? provisionMode : null,
+    });
+  }
 
   const handleCancelRun = useCallback(
     async (labRunId: string) => {
@@ -1739,7 +1640,7 @@ export function App() {
         selectedRunId={selectedRunId}
         onSelectRun={handleOpenRunInQueue}
         onCancelRun={setCancelRequest}
-        onRerunRun={(run) => void handleRerunRun(run)}
+        onRerunRun={setRetryId}
         rerunBusy={queueingRun}
         onReturn={studioOpen && selectedScenario && selectedCampaignId ? () => navigate({
           view: "scenario", scenario: selectedScenario.scenario_id, version: selectedVersionId,
@@ -1819,35 +1720,9 @@ export function App() {
         onSelectStudyFocus={handleSelectStudyFocus}
         onSelectVersion={handleSelectVersion}
         onEditAsNewVersion={handleEditAsNewVersion}
-        onEnqueueRun={(verId) =>
-          void handleEnqueueRun(selectedScenario.scenario_id, verId)
-        }
-        onRepeatCommit={(commitSha, verId) =>
-          void handleEnqueueRun(selectedScenario.scenario_id, verId, {
-            targetRefKind: "commit_sha",
-            targetRef: null,
-            targetCommit: commitSha,
-            targetCheckout: null,
-            targetDirty: false,
-            forceRerun: true,
-          })
-        }
-        onRunCurrentBranch={(verId) =>
-          void handleEnqueueRun(selectedScenario.scenario_id, verId, {
-            targetRefKind:
-              targetRevision.kind === "branch"
-                ? "branch"
-                : "latest_remote_master",
-            targetRef:
-              targetRevision.kind === "branch"
-                ? targetRevision.refName || "master"
-                : "master",
-            targetCommit: null,
-            targetCheckout: null,
-            targetDirty: false,
-            forceRerun: false,
-          })
-        }
+        onEnqueueRun={runStudy}
+        onRepeatRun={setRetryId}
+        onRunCurrentBranch={(versionId) => runStudy(versionId, true)}
         onOpenRun={handleOpenRunInQueue}
         onVerifyVersion={(verId) => void handleVerifyVersion(verId)}
         onActivateVersion={(verId, approved) =>
@@ -2026,6 +1901,22 @@ export function App() {
       </footer>
 
       <ConfirmDialog {...confirmation} />
+      {retryId && (
+        <Suspense fallback={<LoadingView />}>
+          <RunRetryDialog
+            runId={retryId}
+            onDismiss={() => setRetryId(null)}
+            onReview={(scenario, version) => {
+              setRetryId(null);
+              navigate({ view: "scenario", scenario, version });
+            }}
+            onRun={request => {
+              setRetryId(null);
+              void submitRun(request);
+            }}
+          />
+        </Suspense>
+      )}
       <ConfirmDialog
         open={cancelRequest !== null}
         destructive

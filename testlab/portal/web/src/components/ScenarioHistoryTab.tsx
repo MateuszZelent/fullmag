@@ -35,7 +35,7 @@ export interface ScenarioHistoryTabProps {
   readonly refreshNonce?: number;
   readonly busy?: boolean;
   readonly onOpenRun: (labRunId: string) => void;
-  readonly onRepeatCommit: (commitSha: string, versionId?: string) => void;
+  readonly onRepeatRun: (runId: string) => void;
   readonly onRunCurrentBranch: () => void;
 }
 
@@ -203,7 +203,6 @@ function ScenarioHistory(props: ScenarioHistoryTabProps) {
 
   const repeatTarget = summary?.first_failure ?? summary?.latest_run;
   const repeatTargetSha = repeatTarget?.executed_commit_sha ?? repeatTarget?.requested_commit_sha;
-  const repeatTargetVersion = repeatTarget?.version_id;
   const refresh = () => setManualRefresh(v => v + 1);
   const sortTitle = SORT_COLUMNS.find(column => column.key === sortKey)?.label;
 
@@ -253,13 +252,13 @@ function ScenarioHistory(props: ScenarioHistoryTabProps) {
             </div>
 
             <div className="tl-card-actions-row">
-              {repeatTargetSha ? (
+              {repeatTarget && repeatTargetSha ? (
                 <button
                   type="button"
                   className="fm-button fm-button--secondary"
                   style={{ minHeight: 28, paddingInline: 10, fontSize: 12 }}
                   disabled={props.busy}
-                  onClick={() => props.onRepeatCommit(repeatTargetSha, repeatTargetVersion)}
+                  onClick={() => props.onRepeatRun(repeatTarget.lab_run_id)}
                   data-testid="history-repeat-commit-btn"
                 >
                   <RotateCcw size={12} aria-hidden="true" />
@@ -676,7 +675,7 @@ function ScenarioHistory(props: ScenarioHistoryTabProps) {
                                 style={{ minHeight: 30, paddingInline: 6 }}
                                 disabled={props.busy}
                                 aria-label={`Powtórz próbę ${item.lab_run_id} na rewizji ${commitSha}`}
-                                onClick={() => props.onRepeatCommit(commitSha, item.version_id)}
+                                onClick={() => props.onRepeatRun(item.lab_run_id)}
                               >
                                 <RotateCcw size={11} aria-hidden="true" />
                                 <span>Powtórz</span>

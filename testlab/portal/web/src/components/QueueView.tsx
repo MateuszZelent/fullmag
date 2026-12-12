@@ -2,13 +2,12 @@ import {
   ArrowLeft, Ban, CheckCircle2, ChevronLeft, ChevronRight, CircleDashed, CircleX,
   Clock3, ExternalLink, GitCommitHorizontal, RefreshCw, RotateCcw, Search,
 } from "lucide-react";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense } from "react";
 
 import type { LabRunRecord, ScenarioMode } from "@testlab/contracts";
 import type { RunQueue } from "../hooks/useRunQueue";
 import { queueStatus } from "../model/runQueue";
 import { shortSha } from "../model/v2Helpers";
-import { ConfirmDialog } from "./ConfirmDialog";
 
 const RunPipelineView = lazy(() => import("./RunPipelineView").then(m => ({ default: m.RunPipelineView })));
 const dateTime = new Intl.DateTimeFormat("pl-PL", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
@@ -22,7 +21,7 @@ export interface QueueViewProps {
   readonly onSelectRun: (runId: string | null) => void;
   readonly onReturn?: () => void;
   readonly onCancelRun: (runId: string) => void;
-  readonly onRerunRun: (run: LabRunRecord) => void;
+  readonly onRerunRun: (runId: string) => void;
   readonly rerunBusy: boolean;
 }
 
@@ -36,18 +35,7 @@ export function RunStatusBadge({ run }: { run: LabRunRecord }) {
 export function QueueView(props: QueueViewProps) {
   const { queue, selectedRunId, onSelectRun, onSearch } = props;
   const { selected, pending, data, error, number } = queue;
-  const [rerun, setRerun] = useState<LabRunRecord | null>(null);
   const filtered = Boolean(queue.mode || props.search);
-  const confirmation = (
-    <ConfirmDialog
-      open={!!rerun}
-      title="Ponowić uruchomienie?"
-      message={`Dodasz do kolejki nową próbę dla ${rerun?.version_id} w środowisku ${rerun?.environment_id}. Poprzedni wynik pozostanie w historii.`}
-      confirmLabel="Uruchom ponownie"
-      onConfirm={() => { if (rerun) props.onRerunRun(rerun); setRerun(null); }}
-      onCancel={() => setRerun(null)}
-    />
-  );
   if (selectedRunId) {
     return (
       <section className="tl-queue" data-testid="queue-view" aria-label="Szczegóły uruchomienia">
@@ -67,7 +55,7 @@ export function QueueView(props: QueueViewProps) {
               key={selected.lab_run_id}
               run={selected}
               onCancelRun={props.onCancelRun}
-              onRerun={setRerun}
+              onRerun={run => props.onRerunRun(run.lab_run_id)}
               rerunBusy={props.rerunBusy}
               onRunUpdated={queue.onRunUpdated}
             />
@@ -78,7 +66,6 @@ export function QueueView(props: QueueViewProps) {
             <button type="button" className="fm-button fm-button--secondary" onClick={queue.refresh}>Spróbuj ponownie</button>
           </div>
         ) : <p role="status">Pobieranie uruchomienia…</p>}
-        {confirmation}
       </section>
     );
   }
@@ -167,7 +154,7 @@ export function QueueView(props: QueueViewProps) {
                     </button>
                   ) : run.status !== "reconciling" && (
                     <button type="button" className="fm-button fm-button--ghost" disabled={props.rerunBusy}
-                      aria-label={`Ponów uruchomienie ${run.lab_run_id}`} onClick={() => setRerun(run)}>
+                      aria-label={`Ponów uruchomienie ${run.lab_run_id}`} onClick={() => props.onRerunRun(run.lab_run_id)}>
                       <RotateCcw size={15} aria-hidden="true" /> Ponów
                     </button>
                   )}
@@ -177,7 +164,6 @@ export function QueueView(props: QueueViewProps) {
           })}
         </ol>
       )}
-      {confirmation}
     </section>
   );
 }

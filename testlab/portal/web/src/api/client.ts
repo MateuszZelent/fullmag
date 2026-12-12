@@ -45,6 +45,7 @@ import type {
   ScheduleInput,
   ScheduleOccurrenceRecord,
   ScheduleRecord,
+  SolverExecutionSpec,
   StudyCheckoutTrendsResponse,
   StudyConvergenceResponse,
   StudyResultsComparisonResponse,
@@ -449,7 +450,7 @@ export const testlabApi = {
     cursor?: string | null;
     signal?: AbortSignal;
   }): Promise<{ runs: LabRunRecord[]; next_cursor: string | null }> {
-    const search = new URLSearchParams({ limit: String(params.limit) });
+    const search = new URLSearchParams({ limit: String(params.limit), view: "full" });
     if (params?.mode) search.set("mode", params.mode);
     if (params.query) search.set("q", params.query);
     if (params.scenarioId) search.set("scenario_id", params.scenarioId);
@@ -464,6 +465,9 @@ export const testlabApi = {
     environment_id?: string;
     requested_profile?: string;
     requested_lane?: ExecutionLane | null;
+    requested_solver_spec?: SolverExecutionSpec | null;
+    sweep_param_name?: string | null;
+    sweep_param_value?: string | null;
     target_ref_kind?: TargetRefKind | null;
     target_ref?: string | null;
     target_node_id?: string | null;

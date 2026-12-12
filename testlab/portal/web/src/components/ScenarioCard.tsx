@@ -84,8 +84,8 @@ export interface ScenarioCardProps {
   readonly onSelectVersion: (versionId: string) => void;
   readonly onEditAsNewVersion: () => void;
   readonly onEnqueueRun: (versionId: string) => void;
-  readonly onRepeatCommit: (commitSha: string, versionId?: string) => void;
-  readonly onRunCurrentBranch: (versionId?: string) => void;
+  readonly onRepeatRun: (runId: string) => void;
+  readonly onRunCurrentBranch: (versionId: string) => void;
   readonly onOpenRun: (labRunId: string) => void;
   readonly onVerifyVersion?: (versionId: string) => void;
   readonly onActivateVersion?: (versionId: string, criteriaApproved: boolean) => void;
@@ -115,7 +115,7 @@ export interface ScenarioCardProps {
   readonly onSelectCampaignId?: (campaignId: string | null) => void;
   readonly onCampaignCreated?: (campaign: ComparisonCampaignRecord) => void;
   readonly onScenarioUpdated?: (updated: ScenarioDetailRecord, newVersionId: string) => void;
-  readonly onRerunCampaignOnCommit?: (commitSha: string) => void;
+  readonly onRerunCampaignOnCommit: (commitSha: string) => void;
   readonly targetRevision: TargetRevisionSelection;
   readonly onChangeTargetRevision: (next: TargetRevisionSelection) => void;
   readonly remoteStatus: RemoteStatusResponse | null;
@@ -623,13 +623,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
                   scenarioId={scenario.scenario_id}
                   refreshNonce={(props.campaignRefreshNonce ?? 0) + (props.historyRefreshNonce ?? 0)}
                   onOpenRun={props.onOpenRun}
-                  onRerunCampaignOnCommit={(sha) => {
-                    if (props.onRerunCampaignOnCommit) {
-                      props.onRerunCampaignOnCommit(sha);
-                    } else {
-                      props.onRepeatCommit(sha, version.version_id);
-                    }
-                  }}
+                  onRerunCampaignOnCommit={props.onRerunCampaignOnCommit}
                 />
               ) : null}
               <ScenarioHistoryTab
@@ -638,7 +632,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
                 refreshNonce={props.historyRefreshNonce}
                 busy={props.queueing}
                 onOpenRun={props.onOpenRun}
-                onRepeatCommit={props.onRepeatCommit}
+                onRepeatRun={props.onRepeatRun}
                 onRunCurrentBranch={() => props.onRunCurrentBranch(version.version_id)}
               />
             </>
@@ -794,7 +788,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
                 refreshNonce={props.historyRefreshNonce}
                 busy={props.queueing}
                 onOpenRun={props.onOpenRun}
-                onRepeatCommit={props.onRepeatCommit}
+                onRepeatRun={props.onRepeatRun}
                 onRunCurrentBranch={() => props.onRunCurrentBranch(version.version_id)}
               />
             </>

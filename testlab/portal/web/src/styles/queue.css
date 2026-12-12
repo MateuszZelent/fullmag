@@ -89,6 +89,18 @@
   text-decoration: underline;
   text-underline-offset: .2em;
 }
+.tl-run-retry { width: 470px; }
+.tl-run-retry__fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  margin: 0;
+  gap: 8px 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.tl-run-retry__fields dt { color: var(--fm-text-secondary); }
+.tl-run-retry__fields dd { margin: 0; font-weight: 560; }
+.tl-run-retry__fields code { font-size: 12px; }
 @container queue (max-width: 780px) {
   .tl-run-row__open { grid-template-columns: minmax(0, 1fr) minmax(108px, .6fr); }
   .tl-run-row__target { grid-row: 2; grid-column: 1/-1; display: flex; flex-wrap: wrap; gap: 6px 12px; }

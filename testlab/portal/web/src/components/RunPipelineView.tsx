@@ -596,7 +596,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                 disabled={props.rerunBusy}
                 onClick={() => props.onRerun?.(liveRun)}
                 data-testid="pipeline-rerun-button"
-                title="Uruchom ponownie tę wersję scenariusza na tym samym środowisku i checkoucie"
+                title="Sprawdź wersję i ustawienia przed ponownym uruchomieniem"
               >
                 <RotateCcw size={13} aria-hidden="true" />
                 <span>{props.rerunBusy ? "Kolejkowanie..." : "Uruchom ponownie"}</span>
