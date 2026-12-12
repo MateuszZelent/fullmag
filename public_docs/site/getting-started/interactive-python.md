@@ -97,7 +97,7 @@ component. In this example the first plane contains the whole film.
 ```
 
 When the server publishes a scalar table, use
-`fm.table("scalars", columns=("t", "mx")).column("t")` before disconnecting.
+`fm.table("default", columns=("t", "mx")).column("t")` before disconnecting.
 Some runs publish fields alone. In that case `run_until` can still test
 `step.mx` using the mean of the magnetization samples.
 

@@ -13,9 +13,10 @@ source_of_truth: packages/fullmag-py/src/fullmag/model/outputs.py, crates/fullma
 (python-api-outputs-modes-and-spectra-problem-statement)=
 ## 1. Contract and scope
 
-This page records the eigenmode (`fm.SaveMode`), eigenvalue spectrum (`fm.SaveSpectrum`), and
-eigensolver diagnostic (`fm.SaveEigenDiagnostics`) output descriptors attached to `fm.Eigenmodes`
-studies.
+Use `fm.SaveSpectrum` for frequencies and `fm.SaveMode` for spatial
+profiles. Add `fm.SaveEigenDiagnostics` to inspect solver diagnostics.
+For example, the script below requests eight modes and saves the first
+three profiles. See {doc}`../../tutorials/eigensolve` for a dispersion run.
 
 (python-api-outputs-modes-and-spectra-governing-equations)=
 ## 2. Governing equations
@@ -95,11 +96,12 @@ study.stages.add_eigenmodes(count=8, target="lowest", equilibrium_source="relax"
 (python-api-outputs-modes-and-spectra-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
 
-Requested intent is the value authored by Python and preserved in `ProblemIR`; resolved execution is
-the planner or realization result. Validation errors identify the violated domain rule, and
-unsupported combinations are rejected explicitly rather than silently substituted. Duplicate or
-negative mode/branch indices, an empty selection (without `all_modes=True`), and invalid scopes fail
-immediately.
+| Check | What to look for |
+|---|---|
+| Requested intent | The mode or branch indices and the wave-vector or bias-field samples to retain. |
+| Resolved execution | Compare the converged spectrum with the saved profiles. A mode can appear in the spectrum without a saved vector. |
+| Validation errors | Choose unique nonnegative indices. An empty selection needs `all_modes=True`. |
+| Unsupported combinations | A spatial profile requires a mode field from the solver. A frequency list alone cannot reconstruct it. |
 
 (python-api-outputs-modes-and-spectra-discrete-realization)=
 ## 8. Discrete realization
@@ -136,7 +138,10 @@ Mode and spectrum definitions belong to {doc}`../../numerical-methods/eigensolve
 
 ## Control Room support
 
-Status: Mode-field and spectrum inspection are `partial`; 3D modal overlays and planar monitor frequency projections are `implemented` (`inspection-only`), while unlisted stage output toggles remain Python-only.
+Open a spectrum in **Analyze → Eigensolve**. Select a wave vector and
+a mode with a saved profile to view the field. The output settings for
+a future run are in the stage editor. See
+{doc}`../../frontend/inspectors/analysis-and-frequency-domain`.
 
 | Python/API surface | Control Room path | Status | Transaction |
 | --- | --- | --- | --- |

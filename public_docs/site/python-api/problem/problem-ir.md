@@ -11,14 +11,15 @@ owner: fullmag-public-docs
 
 (python-api-problem-problem-ir-problem-statement)=
 ## Contract
-This page records the canonical `ProblemIR` schema emitted by FullMag's public Python lowering path
-(`ir_version` `"0.3.0"`); it does not redefine solver physics. Every stage-first script authored
-with `fm.study(...)` lowers into this versioned, SI-normalized JSON payload before planning or
-native execution.
+
+`ProblemIR` is the JSON representation of a study that the planner reads.
+Python converts the model to SI units and writes `ir_version` as `"0.3.0"`.
 
 (python-api-problem-problem-ir-governing-equations)=
 ## Governing equations
-This API page introduces no independent governing equation. Physical equations belong to interaction and solver-lane pages.
+
+The model records which interactions are active and their coefficients.
+For the energy and field conventions, see {doc}`../../physics/interactions/index`.
 
 (python-api-problem-problem-ir-symbols-and-si-units)=
 ## Symbols and SI units
@@ -33,7 +34,7 @@ Constructor checks run immediately. Lowering and planning additionally check mes
 
 (python-api-problem-problem-ir-python-api)=
 ## Python API
-No constructor parameters are owned by this conceptual page.
+Use `Problem.to_ir()` to inspect the generated data.
 
 ### Authoring-to-IR inspection
 
@@ -223,7 +224,13 @@ structure (with `problem_meta.runtime_metadata.model_builder` omitted here for b
 
 (python-api-problem-problem-ir-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
-Requested intent is preserved in Python and `ProblemIR`. Resolved execution is selected by the planner. Validation errors reject malformed values; unsupported combinations fail capability checks without silent fallback.
+
+| Check | What to look for |
+|---|---|
+| Requested intent | `ProblemIR` stores the model and requested solver settings, including `auto`. |
+| Resolved execution | The plan gives the concrete engine and device. Check the run record to confirm what ran. |
+| Validation errors | Check the input type, dimensions and units at the reported path. |
+| Unsupported combinations | A valid JSON document can still request physics unavailable on the chosen device. |
 
 (python-api-problem-problem-ir-discrete-realization)=
 ## Discrete realization
@@ -249,7 +256,7 @@ Representability does not prove every backend combination executable; planner ca
 
 (python-api-problem-problem-ir-scientific-bibliography)=
 ## Scientific bibliography
-No physical model is introduced. Primary references belong to consuming interaction pages.
+See {doc}`../../physics/interactions/index` for the equations and references behind each term.
 
 ## Control Room support
 

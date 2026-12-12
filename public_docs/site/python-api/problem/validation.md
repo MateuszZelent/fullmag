@@ -11,14 +11,18 @@ owner: fullmag-public-docs
 
 (python-api-problem-validation-problem-statement)=
 ## Contract
-Validation is the fail-closed set of authoring, lowering, capability, and backend-legality checks
-between the Python surface and execution. Structured authoring errors raise `TypedValidationError`
-(a `ValueError` subclass carrying a machine-readable `code`, JSON-pointer-like `pointer`, and
-offending `value`) or domain-specific exceptions such as `IncompletePhysicsError`.
+
+Check the exception at the point where it occurs. `TypedValidationError`
+is a `ValueError` with a machine-readable `code`, a `pointer` to the input
+and the offending `value`. An incomplete model can also raise a more
+specific exception such as `IncompletePhysicsError`.
 
 (python-api-problem-validation-governing-equations)=
 ## Governing equations
-This page introduces no governing equation.
+
+A parameter can be valid on its own and incompatible with the selected
+solver. For example, a nonzero Bloch wave vector needs an appropriate
+phase condition on the corresponding boundaries.
 
 (python-api-problem-validation-symbols-and-si-units)=
 ## Symbols and SI units
@@ -97,10 +101,12 @@ records capability decisions.
 (python-api-problem-validation-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-Requested intent is the value authored by Python and preserved in `ProblemIR`; resolved execution is the planner or realization result. Validation errors identify the violated domain rule (and for `TypedValidationError`, the exact field `pointer` and `code`), and unsupported combinations are rejected explicitly rather than silently substituted.
-
-Each rejection carries the failing constraint; nothing is silently converted to another
-interaction, backend, device, or precision.
+| Check | What to look for |
+|---|---|
+| Requested intent | Check the input value and its location in the original model. |
+| Resolved execution | Inspect the plan if validation reached solver selection. |
+| Validation errors | Use `code`, `pointer` and `value` to locate and correct an invalid parameter. |
+| Unsupported combinations | A rejected GPU request stops the calculation. Change the study explicitly before retrying. |
 
 (python-api-problem-validation-discrete-realization)=
 ## Discrete realization
@@ -128,7 +134,7 @@ not parity proof.
 
 (python-api-problem-validation-scientific-bibliography)=
 ## Scientific bibliography
-No physical model is introduced.
+See {doc}`../../physics/interactions/index` for the equations and references behind each term.
 
 ## Control Room support
 
