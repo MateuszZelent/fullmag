@@ -8074,7 +8074,11 @@ pub fn resolve_planned_runtime_engine(
     plan: &fullmag_ir::ExecutionPlanIR,
 ) -> Result<RuntimeEngineInfo, RunError> {
     require_supported_fem_topology(problem, plan)?;
-    if matches!(problem.study, fullmag_ir::StudyIR::FloquetStability { .. } | fullmag_ir::StudyIR::DispersiveNep { .. }) {
+    let is_nep = matches!(problem.study, fullmag_ir::StudyIR::DispersiveNep { .. });
+    if is_nep {
+        dispersive_nep::checked_plan(problem, plan)?;
+    }
+    if is_nep || matches!(problem.study, fullmag_ir::StudyIR::FloquetStability { .. }) {
         solver_runtime::registry::resolve_fem_nonlinear_orbit_runtime(problem, None)?;
         let (backend_family, engine_label) = match &problem.study {
             fullmag_ir::StudyIR::FloquetStability { .. } => ("fem_floquet_stability", "FEM CPU Fourier–Hill stability"),
@@ -8352,11 +8356,39 @@ fn fem_frequency_response_runtime_engine_info() -> (&'static str, &'static str, 
     }
 }
 
+fn fem_spectral_artifact_capabilities(profile: &str) -> BackendCapabilities {
+    BackendCapabilities {
+        engine_id: capabilities::RuntimeEngineId::FemCpuNative,
+        capability_profile_version: profile.into(),
+        supported_terms: Vec::new(),
+        term_scopes: Default::default(),
+        feature_capabilities: Default::default(),
+        supported_demag_realizations: Vec::new(),
+        preview_quantities: Vec::new(),
+        snapshot_quantities: Vec::new(),
+        scalar_outputs: Vec::new(),
+        resolved_quantity_registry: None,
+        approximate_operators: Vec::new(),
+        supports_frequency_response: false,
+        supports_coupled_magnetoelastic_quasistatic: false,
+        supports_coupled_magnetoelastic_elastodynamic: false,
+        supports_frequency_domain_elastodynamics: false,
+        supports_coupled_eigenmodes: false,
+        supports_lossy_fallback_override: false,
+    }
+}
+
 pub fn resolve_planned_runtime_capabilities(
     problem: &ProblemIR,
     plan: &fullmag_ir::ExecutionPlanIR,
 ) -> Result<BackendCapabilities, RunError> {
     require_supported_fem_topology(problem, plan)?;
+    if matches!(problem.study, fullmag_ir::StudyIR::DispersiveNep { .. }) {
+        dispersive_nep::checked_plan(problem, plan)?;
+        // Dedicated spectra and mode fields do not implement generic modal
+        // preview or the time-domain snapshot quantity providers.
+        return Ok(fem_spectral_artifact_capabilities("fem_dispersive_nep.v1"));
+    }
     match &plan.backend_plan {
         BackendPlanIR::AntennaFieldOnly(_)
         | BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)
@@ -8432,25 +8464,9 @@ pub fn resolve_planned_runtime_capabilities(
                 capabilities_for_fem_eigen_engine(engine),
             ))
         }
-        BackendPlanIR::FemWaveguideOrbit(_) => Ok(BackendCapabilities {
-            engine_id: capabilities::RuntimeEngineId::FemCpuNative,
-            capability_profile_version: "fem_waveguide_orbit.v1".into(),
-            supported_terms: Vec::new(),
-            term_scopes: Default::default(),
-            feature_capabilities: Default::default(),
-            supported_demag_realizations: Vec::new(),
-            preview_quantities: Vec::new(),
-            snapshot_quantities: Vec::new(),
-            scalar_outputs: Vec::new(),
-            resolved_quantity_registry: None,
-            approximate_operators: Vec::new(),
-            supports_frequency_response: false,
-            supports_coupled_magnetoelastic_quasistatic: false,
-            supports_coupled_magnetoelastic_elastodynamic: false,
-            supports_frequency_domain_elastodynamics: false,
-            supports_coupled_eigenmodes: false,
-            supports_lossy_fallback_override: false,
-        }),
+        BackendPlanIR::FemWaveguideOrbit(_) => {
+            Ok(fem_spectral_artifact_capabilities("fem_waveguide_orbit.v1"))
+        }
         BackendPlanIR::FemFrequencyResponse(_) => {
             Ok(mark_study_quantity_registry_as_resolved_plan(
                 capabilities_for_fem_frequency_response_validation_engine(
@@ -8604,6 +8620,7 @@ pub(crate) fn resolve_planned_session_runtime_with_registry_and_preview(
 ) -> Result<ResolvedSessionRuntime, RunError> {
     let resolved_cpu_threads = configured_cpu_threads(problem);
     let requested_cpu_threads = requested_cpu_threads(problem).map(|threads| threads as usize);
+    let is_nep = matches!(problem.study, fullmag_ir::StudyIR::DispersiveNep { .. });
     let effective_requested_device = match &plan.backend_plan {
         BackendPlanIR::AntennaExternalLeadInspection(inspection) => {
             match inspection.requested_execution.device {
@@ -8618,7 +8635,7 @@ pub(crate) fn resolve_planned_session_runtime_with_registry_and_preview(
         BackendPlanIR::FdmEigen(fdm) if fdm.elastodynamics.is_none() => {
             dispatch::requested_registry_device_for_fdm(problem)
         }
-        BackendPlanIR::FemEigen(fem) => {
+        BackendPlanIR::FemEigen(fem) if !is_nep => {
             match fem::eigen_execution_resolution::resolve_planned_fem_eigen_execution(plan, fem)? {
                 Some(execution) => match execution
                     .resolution()
@@ -8731,12 +8748,15 @@ pub(crate) fn resolve_planned_session_runtime_with_registry_and_preview(
                 fem_crossover_decision: None,
             })
         }
-        (BackendPlanIR::Fem(_), dispatch::DispatchEngine::Fem(engine))
-        | (BackendPlanIR::FemWaveguideOrbit(_), dispatch::DispatchEngine::Fem(engine))
-        | (
-            BackendPlanIR::AntennaExternalLeadInspection(_),
-            dispatch::DispatchEngine::Fem(engine),
-        ) => {
+        (backend, dispatch::DispatchEngine::Fem(engine))
+            if is_nep
+                || matches!(
+                    backend,
+                    BackendPlanIR::Fem(_)
+                        | BackendPlanIR::FemWaveguideOrbit(_)
+                        | BackendPlanIR::AntennaExternalLeadInspection(_)
+                ) =>
+        {
             let (default_family, engine_id, default_worker) = fem_session_runtime_defaults(engine);
             Ok(ResolvedSessionRuntime {
                 requested_device: effective_requested_device,

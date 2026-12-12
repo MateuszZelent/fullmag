@@ -447,6 +447,15 @@ Jawna równowaga wymaga pliku przemieszczeń przypiętego przez SHA-256, deklaro
 
 Żądanie urządzenia i metody (requested intent) pozostaje w metadanych. Zrealizowany tor (resolved execution) podaje backend, urządzenie i precyzję. Błędy walidacji (validation errors) wskazują wejście i przyczynę przerwania. Niedopuszczone kombinacje (unsupported combinations) są jawnie odrzucane.
 
+Plan `FemEigen` dostarcza bloki magnetosprężyste. Dla badania `dispersive_nep`
+sesja CLI wybiera natywny FEM CPU i zapisuje `resolved.engine_id = fem_cpu_native`
+w `fullmag-run.json`. Każde widmo `spectrum.json` podaje osobno algorytm
+`resolved_engine = slepc_real_eps_rational`. Przed wykonaniem runner sprawdza
+zgodność planu z oknem częstotliwości, wektorem falowym, liczbą kandydatów,
+pełnym operatorem z tłumieniem i wyborem demagnetyzacji. Dla równowagi
+z relaksacji CLI ustala wykonawcę etapu po przekazaniu pola $\mathbf u_0$.
+Znacznik oczekującej relaksacji w planie podglądu nie potwierdza równowagi.
+
 (discrete-realization)=
 
 Pola statyczne i dynamiczne mają tę samą fizyczną `Gamma_out`, lecz odrębne przestrzenie potencjału. Istniejący `context_initialize_poisson` używa statycznej przestrzeni H1 P2 dla siatek bez piramid i redukcji tie; przy piramidach lub tie pozostaje przy P1. Dynamiczne $P_{\phi}(\mathbf k)$ NEP jest montowane w P1. Nie utożsamiamy więc macierzy ani projekcji statycznej i dynamicznej, a solver statyczny nie jest zmieniany. Statyczne $H_{\mathrm{demag},0}$ i podłużna poprawka hesjanu $A_{qq}$ są obliczane dla dostarczonej równowagi w sektorze $\mathbf k=\mathbf 0$. Dynamiczne zespolone bloki $P_{\phi}(\mathbf k)$, $A_{\phi q}(\mathbf k)$ i $A_{q\phi}(\mathbf k)$ używają tego samego operatora $\mathcal D_{\mathbf k}$ i quotientu węzłowego co magnetyzowanie i przemieszczenie. Jawny Dirichlet usuwa stopnie swobody tylko na oznaczonych zewnętrznych fasetach; atrybuty szwów są z nich wykluczone. Reprezentacja z pomocniczymi amplitudami potencjału i sprężystymi rozwiązuje rozszerzenie wymierne przy użyciu rzeczywistego SLEPc EPS w układzie real-split. Certyfikacja odtwarza oryginalny zespolony Schur i niezależnie sprawdza nieprzeskalowane równanie potencjału $P_{\phi}\delta\phi+A_{\phi q}\psi=0$.
@@ -465,6 +474,16 @@ wymiernym rozszerzeniem.
 (validation)=
 
 Sprawdzamy częstości układu o znanych biegunach, wymuszając odrzucenie osobliwego bloku akustycznego i modów bez amplitudy magnetycznej. Dyskretyzacja FEM ma odtworzyć hybrydyzację i znak tłumienia. Test produkcyjny wiąże wynik z rzeczywistym planem, parametrami materiałów i przyjętą równowagą.
+
+Po wykonaniu przykładu w trybie `strict` poniższe polecenie sprawdza
+manifest sesji, zgodność każdego widma z wykonaniem FEM CPU FP64, skróty
+planów i certyfikaty modów. Dla przykładu po relaksacji weryfikuje także
+identyfikator przebiegu, który dostarczył pole przemieszczeń. Zmienna
+`RUN_ZARR` wskazuje katalog sesji zawierający `fullmag-run.json`.
+
+```bash
+PYTHONPATH=packages/fullmag-py/src python3 -B examples/validation/check_fem_bloch_oracles.py --nep-session "$RUN_ZARR"
+```
 
 W periodycznej płycie o skończonej grubości sprawdzamy rozszczepienie dwóch tłumionych modów z analitycznego równania magnetosprężystego w obu sektorach Blocha oraz rezonans przy Γ. Wszystkie próbki używają tego samego jawnego stanu równowagi. Kontrakt natywny dodatkowo sprawdza zespolone bloki Poissona dla $+k$ i $-k$, wzajemność sprzężenia oraz residual oryginalnego równania potencjału i Schura w FP64. Kontrakt nie zastępuje walidacji częstotliwości ani zbieżności airbox. [fem_dispersive_nep_bloch_slab.py](../../examples/validation/fem_dispersive_nep_bloch_slab.py)
 
@@ -561,6 +580,10 @@ przeznaczona do małych przypadków referencyjnych, nie do pełnej siatki FEM.
 | `crates/fullmag-ir/src/spectral_stability.rs` | `DispersiveNepParametersIR` | Waliduje kanoniczne żądanie NEP. |
 | `examples/fem_dispersive_nep_slab.py` | `study` | Definiuje tłumiony benchmark YIG/GGG. |
 | `crates/fullmag-plan/src/dispersive_nep.rs` | `plan_fem_dispersive_nep` | Weryfikuje fazę i wspólne szwy komórki magnetosprężystej. |
+| `crates/fullmag-runner/src/dispersive_nep.rs` | `checked_plan` | Wiąże parametry NEP z planem sprzężonego FEM CPU P1 FP64 przed wyborem wykonawcy i obliczeniem. |
+| `crates/fullmag-cli/src/orchestrator.rs` | `resolve_stage_runtime_selection` | Ustala wykonawcę etapu na podstawie planu z przekazanym stanem równowagi. |
+| `crates/fullmag-runner/src/dispatch.rs` | `dispersive_nep_session_uses_native_cpu_instead_of_the_modal_carrier` | Sprawdza wybór natywnego FEM i odrzucanie niekompletnego lub niespójnego planu. |
+| `examples/validation/check_fem_bloch_oracles.py` | `check_nep_session` | Porównuje manifest sesji z algorytmem, pochodzeniem równowagi i certyfikatami każdego widma NEP. |
 | `examples/validation/fem_dispersive_nep_bloch_slab.py` | `study` | Sprawdza rozszczepienie magnetosprężyste przy obu znakach k. |
 | `examples/validation/fem_dispersive_nep_bloch_slab_dynamic_demag.py` | `study` | Dostarcza wspólną równowagę i próbki Γ, +k, −k z dynamicznym demagiem. |
 | `crates/fullmag-runner/src/dispersive_nep.rs` | `nep_mode_certificate_is_valid` | Sprawdza pasywność, separację bieguna, uczestnictwo magnetyczne i normy błędów przed publikacją modu. |

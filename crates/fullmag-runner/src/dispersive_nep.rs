@@ -70,6 +70,60 @@ fn nep_mode_fields_are_valid(
         })
 }
 
+/// A NEP stage borrows the coupled FEM assembly, not the linear study's
+/// execution lane. Check the same carrier before selection and execution.
+pub(crate) fn checked_plan<'a>(
+    problem: &'a ProblemIR,
+    plan: &'a ExecutionPlanIR,
+) -> Result<
+    (
+        &'a fullmag_ir::DispersiveNepParametersIR,
+        &'a fullmag_ir::FemEigenPlanIR,
+    ),
+    RunError,
+> {
+    use fullmag_ir::{BackendPlanIR, EigenTargetIR, ExecutionPrecision, KSamplingIR, StudyIR};
+
+    let error = |message: String| RunError { message };
+    let StudyIR::DispersiveNep { nep, .. } = &problem.study else {
+        return Err(error(
+            "Dispersive NEP execution requires a dispersive_nep study".into(),
+        ));
+    };
+    nep.validate().map_err(|errors| error(errors.join("\n")))?;
+    let BackendPlanIR::FemEigen(fem) = &plan.backend_plan else {
+        return Err(error(
+            "Dispersive NEP requires the coupled FEM spectral plan".into(),
+        ));
+    };
+    if plan.common.resolved_backend != fullmag_ir::BackendTarget::Fem
+        || plan.provenance.fem_eigen_execution_resolution.is_some()
+        || problem.backend_policy.execution_precision != ExecutionPrecision::Double
+        || fem.precision != ExecutionPrecision::Double
+        || !fem.include_mechanics
+        || fem.mechanical_plan.is_none()
+        || fem.operator.kind != fullmag_ir::EigenOperatorIR::Full2x2
+        || fem.operator.include_demag != fem.enable_demag
+        || fem.damping_policy != fullmag_ir::EigenDampingPolicyIR::Include
+        || fem.target
+            != (EigenTargetIR::FrequencyWindow {
+                frequency_min_hz: nep.frequency_min_hz,
+                frequency_max_hz: nep.frequency_max_hz,
+            })
+        || !matches!(
+            fem.k_sampling.as_ref(),
+            Some(KSamplingIR::Single { k_vector }) if *k_vector == nep.k_vector
+        )
+        || fem.fe_order != 1
+        || fem.count != nep.max_candidates
+    {
+        return Err(error(
+            "Dispersive NEP requires a matching native FEM CPU P1 FP64 plan; fallback=none".into(),
+        ));
+    }
+    Ok((nep, fem))
+}
+
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub fn run_dispersive_nep(
     problem: &ProblemIR,
@@ -85,39 +139,20 @@ pub fn run_dispersive_nep(
     use crate::native_fem::{NativeCoupledMagnonPolaronRequest, NativeFemBackend};
     use crate::types::RunStatus;
     use fullmag_ir::{
-        BackendPlanIR, DispersiveNepEquilibriumIR, ExecutionPrecision, KSamplingIR,
-        MagnetostaticBoundaryConditionIR, ResolvedFemDemagIR, StageCompletionIR, StudyIR,
+        DispersiveNepEquilibriumIR, MagnetostaticBoundaryConditionIR, ResolvedFemDemagIR,
+        StageCompletionIR,
     };
     use serde_json::json;
     use sha2::{Digest, Sha256};
     use std::{f64::consts::TAU, fs, sync::atomic::Ordering};
 
     let error = |message: String| RunError { message };
-    let StudyIR::DispersiveNep { nep, .. } = &problem.study else {
-        return Err(error(
-            "Dispersive NEP execution requires a dispersive_nep study".into(),
-        ));
-    };
-    nep.validate().map_err(|errors| error(errors.join("\n")))?;
-    let BackendPlanIR::FemEigen(fem) = &plan.backend_plan else {
-        return Err(error(
-            "Dispersive NEP requires the coupled FEM spectral plan".into(),
-        ));
-    };
+    let (nep, fem) = checked_plan(problem, plan)?;
     let requested = crate::solver_runtime::selection::effective_fem_device_request(problem);
-    if !matches!(requested.as_str(), "auto" | "cpu")
-        || fem.precision != ExecutionPrecision::Double
-        || !fem.include_mechanics
-        || !matches!(
-            fem.k_sampling.as_ref(),
-            Some(KSamplingIR::Single { k_vector }) if *k_vector == nep.k_vector
-        )
-        || fem.fe_order != 1
-        || fem.count != nep.max_candidates
-    {
-        return Err(error(
-            "Dispersive NEP requires a matching native FEM CPU P1 FP64 plan; fallback=none".into(),
-        ));
+    if !matches!(requested.as_str(), "auto" | "cpu") {
+        return Err(error(format!(
+            "Dispersive NEP requires native FEM CPU, got '{requested}'; fallback=none"
+        )));
     }
     let stopped = || interrupt.is_some_and(|flag| flag.load(Ordering::Relaxed));
     let cancelled = || RunResult {

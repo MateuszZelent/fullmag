@@ -1,4 +1,4 @@
-"""Independent post-run checks for the two FEM spatial-Bloch examples.
+"""Independent post-run checks for FEM Bloch examples and strict CPU NEP sessions.
 
 This checker uses only Python's standard library. Point each argument at the
 published per-stage artifact path; no Fullmag or native solver module is loaded.
@@ -360,6 +360,54 @@ def check_nep(
     print("PASS Tier 4: Gamma Kittel root, coupled finite-slab roots, signed k and Schur/acoustic/pole certificates")
 
 
+def check_nep_session(root: Path) -> int:
+    """Check a strict CPU example, including the terminal runtime after relaxation."""
+    run = json.loads((root / "fullmag-run.json").read_bytes())
+    require(
+        run.get("schema") == "fullmag.run_manifest.v1" and run.get("status") == "completed"
+        and type(run.get("exit_code")) is int and run["exit_code"] == 0 and run.get("error") is None,
+        "expected a completed NEP script run",
+    )
+    run_id = run.get("run_id")
+    require(isinstance(run_id, str) and bool(run_id.strip()), "missing run identity")
+    resolved = run["resolved"]
+    for key, expected in {
+        "backend": "fem", "device": "cpu", "precision": "double", "mode": "strict",
+        "engine_id": "fem_cpu_native", "fallback": None,
+    }.items():
+        require(key in resolved and resolved[key] == expected, f"wrong NEP session {key}")
+    for key in ("worker", "runtime_family"):
+        require(isinstance(resolved.get(key), str) and bool(resolved[key].strip()), f"missing {key}")
+    stages = run["stages"]
+    require(stages and stages[-1]["id"] == "final", "NEP must be the final example stage")
+    folders = [root / "artifacts" / "dispersive_nep"]
+    for stage in stages[:-1]:
+        name = stage["id"]
+        require(name not in ("", ".", "..") and Path(name).name == name, "bad stage folder")
+        if stage["kind"] == "flat_dispersive_nep":
+            folders.append(root / "stages" / name / "dispersive_nep")
+    require(len(set(folders)) == len(folders), "duplicate NEP stage")
+    for folder in folders:
+        result = json.loads((folder / "spectrum.json").read_bytes())
+        require(
+            result.get("schema_version") == "fullmag.dispersive_nep.v1"
+            and result.get("state") == "completed"
+            and result.get("resolved_engine") == "slepc_real_eps_rational",
+            "wrong NEP stage solver or state",
+        )
+        for key in ("backend", "device", "precision"):
+            require(result.get(f"resolved_{key}") == resolved[key], f"NEP {key} mismatch")
+        if result["parameters"]["equilibrium_source"] == "relax":
+            producer = result["equilibrium"].get("producer") or {}
+            require(producer.get("run_id") == run_id, "stale NEP equilibrium producer")
+        k = result["parameters"]["k_vector"]
+        require(len(k) == 3 and all(type(x) in (float, int) and math.isfinite(x) for x in k),
+                "invalid NEP wave vector")
+        read_nep_plan(folder, result)
+        check_nep_certificates(result, gamma_sector=not any(k))
+    return len(folders)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--floquet-dir", type=Path, help="folder containing Floquet manifest.json and spectra.jsonl")
@@ -367,14 +415,22 @@ def main() -> None:
     parser.add_argument("--nep-plus", type=Path, help="+k-stage dispersive_nep/spectrum.json")
     parser.add_argument("--nep-minus", type=Path, help="-k-stage dispersive_nep/spectrum.json")
     parser.add_argument("--equilibrium-u0", type=Path, help="copy of the pinned u0 JSON for an archived NEP run")
+    parser.add_argument("--nep-session", type=Path, help="strict FEM CPU example root with fullmag-run.json")
     args = parser.parse_args()
+    if args.nep_session is not None:
+        count = check_nep_session(args.nep_session)
+        print(f"PASS NEP session: fem_cpu_native, slepc_real_eps_rational, {count} spectra")
     if args.floquet_dir is not None:
         check_floquet(args.floquet_dir)
     nep_values = (args.nep_gamma, args.nep_plus, args.nep_minus)
     if any(value is not None for value in nep_values):
         require(all(value is not None for value in nep_values), "provide all three --nep-* paths")
         check_nep(args.nep_gamma, args.nep_plus, args.nep_minus, args.equilibrium_u0)
-    require(args.floquet_dir is not None or any(value is not None for value in nep_values), "provide a Floquet directory or all three NEP spectra")
+    require(
+        args.floquet_dir is not None or args.nep_session is not None
+        or any(value is not None for value in nep_values),
+        "provide a Floquet directory, a NEP session or all three NEP spectra",
+    )
 
 
 if __name__ == "__main__":

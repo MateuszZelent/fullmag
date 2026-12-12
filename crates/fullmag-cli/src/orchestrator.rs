@@ -3626,6 +3626,23 @@ fn session_runtime_selection_for_problem(
     fallback_requested_mode: &str,
     fallback_requested_precision: &str,
 ) -> SessionRuntimeSelection {
+    let (mut selection, error) =
+        resolve_stage_runtime_selection(problem, plan, field_every_n);
+    if error.is_some() {
+        selection.requested_backend = fallback_requested_backend.to_string();
+        selection.requested_precision = fallback_requested_precision.to_string();
+        selection.requested_mode = fallback_requested_mode.to_string();
+    }
+    selection
+}
+
+// A preview may still be waiting for a previous stage's equilibrium. Keep
+// its unresolved request available, but retain the error for execution.
+fn resolve_stage_runtime_selection(
+    problem: &ProblemIR,
+    plan: Option<&ExecutionPlanIR>,
+    field_every_n: u64,
+) -> (SessionRuntimeSelection, Option<String>) {
     let requested_backend = backend_target_name(problem.backend_policy.requested_backend);
     let requested_mode = execution_mode_name(problem.validation_profile.execution_mode);
     let requested_precision = execution_precision_name(problem.backend_policy.execution_precision);
@@ -3643,7 +3660,7 @@ fn session_runtime_selection_for_problem(
     if plan.is_some_and(|plan| matches!(
         &plan.backend_plan, BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)
     )) {
-        return selection;
+        return (selection, None);
     }
     if plan.is_some_and(antenna_external_lead_inspection::is_carrier) {
         selection.resolved_backend = Some("fem".into());
@@ -3654,7 +3671,7 @@ fn session_runtime_selection_for_problem(
         let inspection_family = if closed_loop { "antenna_closed_loop_inspection" } else { "antenna_external_lead_inspection" };
         selection.resolved_runtime_family = Some(inspection_family.into());
         selection.resolved_engine_id = Some(inspection_family.into());
-        return selection;
+        return (selection, None);
     }
     let resolved_runtime = plan
         .map(|plan| {
@@ -3685,13 +3702,9 @@ fn session_runtime_selection_for_problem(
             selection.resolved_fallback = resolved.resolved_fallback;
             selection.fem_crossover_decision = resolved.fem_crossover_decision;
         }
-        Err(_) => {
-            selection.requested_backend = fallback_requested_backend.to_string();
-            selection.requested_precision = fallback_requested_precision.to_string();
-            selection.requested_mode = fallback_requested_mode.to_string();
-        }
+        Err(error) => return (selection, Some(error.message)),
     }
-    selection
+    (selection, None)
 }
 
 fn fem_mesh_payload_from_backend_plan(
@@ -12411,15 +12424,19 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 stage_initial_update.stats.time,
             )
         });
+        let (stage_runtime, runtime_error) =
+            resolve_stage_runtime_selection(&stage.ir, Some(&execution_plan), field_every_n);
+        if is_dispersive_nep {
+            if let Some(reason) = runtime_error {
+                bail!("cannot resolve the materialized dispersive NEP runtime: {reason}");
+            }
+            if is_final_stage {
+                // At launch, a relaxation handoff may have been a placeholder.
+                // Publish the runtime bound to the actual, certified equilibrium.
+                final_session_runtime = stage_runtime.clone();
+            }
+        }
         live_workspace.update(|state| {
-            let stage_runtime = session_runtime_selection_for_problem(
-                &stage.ir,
-                Some(&execution_plan),
-                field_every_n,
-                backend_target_name(stage.ir.backend_policy.requested_backend),
-                execution_mode_name(stage.ir.validation_profile.execution_mode),
-                execution_precision_name(stage.ir.backend_policy.execution_precision),
-            );
             state.session = build_session_manifest(
                 &session_id,
                 &run_id,

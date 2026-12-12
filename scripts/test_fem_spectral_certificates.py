@@ -21,6 +21,7 @@ from examples.validation._fem_spectral_certificates import (
     check_slab_fields,
     read_nep_plan,
 )
+from examples.validation.check_fem_bloch_oracles import check_nep_session
 from examples.validation.check_fem_forced_2b_oracle import check_branch_history, check_leading_multipliers
 from examples.validation.check_fem_periodic_demag_nep_oracle import check_hybrid_gap
 
@@ -55,6 +56,54 @@ def spectrum() -> dict:
 
 
 class SpectralCertificateTests(unittest.TestCase):
+    def test_nep_session_uses_the_native_runtime_and_the_stage_solver(self) -> None:
+        resolved = {
+            "backend": "fem", "device": "cpu", "precision": "double", "mode": "strict",
+            "engine_id": "fem_cpu_native", "runtime_family": "fem-cpu-native",
+            "worker": "../../bin/fullmag-bin", "fallback": None,
+        }
+        run = {
+            "schema": "fullmag.run_manifest.v1", "run_id": "a", "status": "completed",
+            "exit_code": 0, "error": None, "resolved": resolved,
+            "stages": [{"id": "stage_00_flat_relax", "kind": "flat_relax"}, {"id": "final"}],
+        }
+        data = spectrum()
+        data["parameters"].update(k_vector=[0.0] * 3, equilibrium_source="relax")
+        data["modes"][0]["certificate_flags"] = 0x3F
+        data.update(
+            schema_version="fullmag.dispersive_nep.v1", state="completed",
+            resolved_backend="fem", resolved_device="cpu", resolved_precision="double",
+            resolved_engine="slepc_real_eps_rational",
+            equilibrium={"producer": {"run_id": "a", "stage_id": "stage-000"}},
+            resolved_plan_descriptor="resolved_fem_nep_plan.json",
+            resolved_plan_sha256=hashlib.sha256(b"{}").hexdigest(),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out = root / "artifacts" / "dispersive_nep"
+            out.mkdir(parents=True)
+            (out / data["resolved_plan_descriptor"]).write_bytes(b"{}")
+
+            def check(manifest: dict, result: dict) -> int:
+                (root / "fullmag-run.json").write_text(json.dumps(manifest), encoding="utf-8")
+                (out / "spectrum.json").write_text(json.dumps(result), encoding="utf-8")
+                return check_nep_session(root)
+
+            self.assertEqual(check(run, data), 1)
+            for key, value in (
+                ("engine_id", None), ("engine_id", "fem_eigen_cpu_baseline"),
+                ("worker", ""), ("device", "gpu"), ("fallback", {}), ("precision", "single"),
+            ):
+                corrupt = dict(run, resolved={**resolved, key: value})
+                with self.subTest(key=key, value=value), self.assertRaises(AssertionError):
+                    check(corrupt, data)
+            for changes in (
+                {"resolved_engine": "fem_cpu_native"}, {"state": "running"},
+                {"equilibrium": {"producer": {"run_id": "b", "stage_id": "stage-000"}}},
+            ):
+                with self.subTest(changes=changes), self.assertRaises(AssertionError):
+                    check(run, dict(data, **changes))
+
     def test_nep_rejects_bad_modes_even_with_valid_flags(self) -> None:
         good = spectrum()
         check_nep_certificates(good, gamma_sector=False)

@@ -798,6 +798,30 @@
       "responsibility": "Weryfikuje fazę i wspólne szwy komórki magnetosprężystej."
     },
     {
+      "id": "nep-carrier",
+      "path": "crates/fullmag-runner/src/dispersive_nep.rs",
+      "symbol": "checked_plan",
+      "responsibility": "Wiąże parametry NEP z planem sprzężonego FEM CPU P1 FP64 przed wyborem wykonawcy i obliczeniem."
+    },
+    {
+      "id": "nep-session-cli",
+      "path": "crates/fullmag-cli/src/orchestrator.rs",
+      "symbol": "resolve_stage_runtime_selection",
+      "responsibility": "Ustala wykonawcę etapu na podstawie planu z przekazanym stanem równowagi."
+    },
+    {
+      "id": "nep-session-test",
+      "path": "crates/fullmag-runner/src/dispatch.rs",
+      "symbol": "dispersive_nep_session_uses_native_cpu_instead_of_the_modal_carrier",
+      "responsibility": "Sprawdza wybór natywnego FEM i odrzucanie niekompletnego lub niespójnego planu."
+    },
+    {
+      "id": "nep-session-oracle",
+      "path": "examples/validation/check_fem_bloch_oracles.py",
+      "symbol": "check_nep_session",
+      "responsibility": "Porównuje manifest sesji z algorytmem, pochodzeniem równowagi i certyfikatami każdego widma NEP."
+    },
+    {
       "id": "scenario-bloch",
       "path": "examples/validation/fem_dispersive_nep_bloch_slab.py",
       "symbol": "study",

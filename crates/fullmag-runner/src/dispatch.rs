@@ -1671,6 +1671,10 @@ pub(crate) fn resolve_with_registry_for_plan(
     preview_enabled: bool,
 ) -> Result<DispatchEngineResolution, RunError> {
     crate::validate_execution_plan_mechanics_support_for_device(problem, plan)?;
+    if matches!(problem.study, fullmag_ir::StudyIR::DispersiveNep { .. }) {
+        crate::dispersive_nep::checked_plan(problem, plan)?;
+        return resolve_fem_nonlinear_orbit_runtime(problem, registry);
+    }
     let resolved = match registry {
         Some(registry) => match &plan.backend_plan {
             BackendPlanIR::AntennaFieldOnly(_)
@@ -5940,6 +5944,138 @@ mod tests {
             equilibrium_mechanics: None,
             mechanical_damping_policy: None,
         }
+    }
+
+    #[test]
+    fn dispersive_nep_session_uses_native_cpu_instead_of_the_modal_carrier() {
+        use fullmag_ir::{DispersiveNepParametersIR, EigenTargetIR, KSamplingIR, StudyIR};
+
+        let _guard = env_lock().lock().expect("env mutex");
+        let temp = TempDirGuard::new();
+        let runtimes = temp.path.join("runtimes");
+        let pack = runtimes.join("fem-cpu");
+        fs::create_dir_all(&pack).unwrap();
+        fs::write(pack.join("worker"), b"stub").unwrap();
+        fs::write(
+            pack.join("manifest.json"),
+            r#"{
+                "family": "fem-cpu", "version": "0.1.0", "worker": "worker",
+                "engines": [{"backend":"fem","device":"cpu","precision":"double"}]
+            }"#,
+        )
+        .unwrap();
+        let registry = RuntimeRegistry::discover(&runtimes);
+        let empty = RuntimeRegistry::discover(&temp.path.join("empty"));
+        let u0 = temp.path.join("u0.json");
+        fs::write(&u0, "[0,0,0,0,0,0,0,0,0,0,0,0]").unwrap();
+
+        // Reuse a small assembled FEM carrier. No eigenvalue computation is
+        // performed: runtime selection must work before loading the native library.
+        let mut problem = fem_policy_problem();
+        problem.backend_policy.execution_precision = ExecutionPrecision::Double;
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".into(),
+            serde_json::json!({"backend":"fem","device":"cpu","precision":"double"}),
+        );
+        let nep: DispersiveNepParametersIR = serde_json::from_value(serde_json::json!({
+            "frequency_min_hz": 1.0e9, "frequency_max_hz": 2.0e9,
+            "equilibrium_source": "provided", "max_candidates": 4
+        }))
+        .unwrap();
+        let mut fem = tiny_fem_eigen_plan(Some(KSamplingIR::Single {
+            k_vector: nep.k_vector,
+        }));
+        fem.count = nep.max_candidates;
+        fem.operator.kind = fullmag_ir::EigenOperatorIR::Full2x2;
+        fem.damping_policy = fullmag_ir::EigenDampingPolicyIR::Include;
+        fem.target = EigenTargetIR::FrequencyWindow {
+            frequency_min_hz: nep.frequency_min_hz,
+            frequency_max_hz: nep.frequency_max_hz,
+        };
+        fem.include_mechanics = true;
+        fem.mechanical_plan = Some(serde_json::from_value(serde_json::json!({
+            "mode":"elastodynamics",
+            "body":{"name":"film","geometry":"unit_tet","elastic_material":"YIG"},
+            "elastic_material":{"name":"YIG","c11":269e9,"c12":107.7e9,"c44":76.4e9,"density":5170.0},
+            "magnetostriction_law":{"kind":"cubic","name":"me","b1":3e5,"b2":5e5}
+        })).unwrap());
+        fem.equilibrium_mechanics = Some(fullmag_ir::EquilibriumMechanicalStateIR {
+            u0_tensor_id: u0.to_string_lossy().into_owned(),
+            u0_sha256: Some(
+                "901ec97c904834add800efc99ed2a576546678983d5217690d6f1a3c759ac91f".into(),
+            ),
+            eps0_tensor_id: None,
+            elastic_residual_norm: 0.0,
+            producer: None,
+        });
+        problem.study = StudyIR::DispersiveNep {
+            dynamics: problem.study.dynamics().clone(),
+            sampling: problem.study.sampling().clone(),
+            nep,
+        };
+        let mut plan = fullmag_plan::plan(&ProblemIR::bootstrap_example()).unwrap();
+        plan.common.resolved_backend = BackendTarget::Fem;
+        plan.common.requested_backend = BackendTarget::Fem;
+        plan.backend_plan = BackendPlanIR::FemEigen(fem);
+
+        let resolve = |plan, registry| {
+            crate::resolve_planned_session_runtime_with_registry_and_preview(
+                &problem,
+                plan,
+                Some(registry),
+                true,
+            )
+        };
+        let session = resolve(&plan, &registry).expect("native CPU session");
+        assert_eq!(
+            session.resolved_engine_id.as_deref(),
+            Some("fem_cpu_native")
+        );
+        assert_eq!(session.resolved_runtime_family.as_deref(), Some("fem-cpu"));
+        assert_eq!(session.resolved_worker.as_deref(), Some("worker"));
+        assert_eq!(session.resolved_device, "cpu");
+        assert_eq!(session.resolved_precision, "double");
+        assert!(session.resolved_fallback.is_none());
+        assert!(resolve(&plan, &empty).is_err());
+        let registry_result = crate::solver_runtime::registry::resolve_with_registry(
+            &problem,
+            &plan,
+            Some(&registry),
+            true,
+            false,
+        )
+        .expect("registry must accept the same carrier");
+        assert_eq!(registry_result.resolved_device, "cpu");
+        assert!(registry_result.fallback.is_none());
+        let capabilities = crate::resolve_planned_runtime_capabilities(&problem, &plan).unwrap();
+        assert_eq!(
+            capabilities.engine_id,
+            crate::capabilities::RuntimeEngineId::FemCpuNative
+        );
+        assert!(capabilities.preview_quantities.is_empty());
+        assert!(!capabilities.supports_lossy_fallback_override);
+
+        // A preview marker is not a real equilibrium. It remains ineligible
+        // until execution binds the previous relaxation's displacement.
+        let mut preview = plan.clone();
+        let BackendPlanIR::FemEigen(fem) = &mut preview.backend_plan else {
+            unreachable!()
+        };
+        fem.equilibrium_mechanics.as_mut().unwrap().u0_tensor_id =
+            "stage_handoff:previous_relax".into();
+        assert!(resolve(&preview, &registry).is_err());
+
+        let mut inconsistent = plan.clone();
+        let BackendPlanIR::FemEigen(fem) = &mut inconsistent.backend_plan else {
+            unreachable!()
+        };
+        fem.damping_policy = fullmag_ir::EigenDampingPolicyIR::Ignore;
+        assert!(resolve(&inconsistent, &registry).is_err());
+        let BackendPlanIR::FemEigen(fem) = &mut plan.backend_plan else {
+            unreachable!()
+        };
+        fem.count += 1;
+        assert!(resolve(&plan, &registry).is_err());
     }
 
     #[test]

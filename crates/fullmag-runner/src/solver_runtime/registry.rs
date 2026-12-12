@@ -91,20 +91,25 @@ pub(crate) fn resolve_fem_nonlinear_orbit_runtime(
     problem: &ProblemIR,
     registry: Option<&RuntimeRegistry>,
 ) -> Result<DispatchEngineResolution, RunError> {
+    let study = match problem.study {
+        fullmag_ir::StudyIR::DispersiveNep { .. } => "dispersive NEP",
+        fullmag_ir::StudyIR::FloquetStability { .. } => "Floquet stability",
+        _ => "nonlinear orbit",
+    };
     let requested = effective_fem_device_request(problem);
     if !matches!(requested.as_str(), "auto" | "cpu") {
         return Err(RunError {
-            message: format!("FEM nonlinear orbit does not support requested device '{requested}'"),
+            message: format!("FEM {study} does not support requested device '{requested}'"),
         });
     }
     let entry = if let Some(registry) = registry {
         Some(registry.resolve("fem", "cpu", "double").ok_or_else(|| RunError {
-            message: "no registered native FEM CPU FP64 runtime for the nonlinear orbit".into(),
+            message: format!("no registered native FEM CPU FP64 runtime for the {study}"),
         })?)
     } else {
         if !crate::native_fem::is_cpu_available() {
             return Err(RunError {
-                message: "FEM nonlinear orbit requires the native FEM CPU/PETSc runtime".into(),
+                message: format!("FEM {study} requires the native FEM CPU/PETSc runtime"),
             });
         }
         None
@@ -392,6 +397,11 @@ pub(crate) fn resolve_with_registry(
     explicit_selection: bool,
     preview_enabled: bool,
 ) -> Result<DispatchEngineResolution, RunError> {
+    if matches!(problem.study, fullmag_ir::StudyIR::DispersiveNep { .. }) {
+        crate::dispersive_nep::checked_plan(problem, plan)?;
+        crate::validate_execution_plan_mechanics_support_for_device(problem, plan)?;
+        return resolve_fem_nonlinear_orbit_runtime(problem, registry);
+    }
     let resolved = match registry {
         Some(registry) => match &plan.backend_plan {
             BackendPlanIR::AntennaFieldOnly(_)
