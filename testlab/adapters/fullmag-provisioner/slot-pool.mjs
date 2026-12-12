@@ -1,0 +1,1140 @@
+/**
+ * Managed bounded worktree & Docker Compose slot pool (`valid-slot-1..K`) for FullMagValid v4.
+ *
+ * Governance & Zero-Leak Contract (`AGENTS.md`, `Spec §2.2, §7.1`):
+ * - Maintains a fixed bounded pool `valid-slot-1 .. valid-slot-K` (`K = clamp(maxSlots, 2, 6)`),
+ *   Compose project `fullmag-worktree-valid-slot-<k>`, under `<projectRoot>/worktrees/valid-slot-<k>`.
+ * - Registers every prepared worktree via `scripts/fullmag_storage.py register`.
+ * - Launches services exclusively via `scripts/docker_dev.py up` (`--headless` when `!needsUi`,
+ *   or full stack during UI runs and `WARM_IDLE -> PROMOTING_FRONTEND` promotion).
+ * - Enforces `< 20 GiB` / `>= 90%` disk headroom preflight before `EMPTY -> PREPARING`, evicting
+ *   `warm_idle` slots and running `scripts/worktree_lifecycle.py trim-cache --apply` before failing
+ *   closed with `DISK_PRESSURE_ABORT`.
+ * - Evicts slots exclusively via `scripts/worktree_lifecycle.py close --remove-worktree --allow-unmerged`
+ *   (NEVER `git worktree remove --force`), quarantining blocked slots as `quarantined_blocked`.
+ */
+import { execFile, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
+
+export const DEFAULT_MIN_FREE_BYTES = 20 * 1024 ** 3; // 20 GiB
+export const DEFAULT_MAX_USED_PCT = 90;
+export const DEFAULT_IDLE_TTL_MS = 45 * 60 * 1000; // 45 minutes
+
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+const MAX_CAPTURE_CHARS = 256 * 1024;
+
+export class SlotPoolError extends Error {
+  /**
+   * @param {string} code
+   * @param {string} message
+   */
+  constructor(code, message) {
+    super(`[${code}] ${message}`);
+    this.name = "SlotPoolError";
+    this.code = code;
+  }
+}
+
+/**
+ * Parses POSIX `df -Pk` output (including wrapped long filesystem lines) into `{ freeBytes, usedPct }`.
+ *
+ * @param {string} stdout
+ * @returns {{ freeBytes: number; usedPct: number }}
+ */
+export function parseDfPkOutput(stdout) {
+  const lines = String(stdout || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length < 2) {
+    throw new SlotPoolError("DISK_PROBE_PARSE_ERROR", "Brak wierszy danych w wyjściu 'df -Pk'.");
+  }
+
+  // POSIX `df -Pk` data columns end with: <1024-blocks> <Used> <Available> <Capacity>% <Mounted on>
+  const dataLines = lines.slice(1).join(" ");
+  const match = dataLines.match(/(\d+)\s+(\d+)\s+(\d+)\s+(\d+)%\s+\S+\s*$/);
+  if (!match) {
+    throw new SlotPoolError(
+      "DISK_PROBE_PARSE_ERROR",
+      `Nie udało się odczytać wolnego miejsca z wyjścia 'df -Pk': ${lines.at(-1)}`,
+    );
+  }
+
+  const availKb = Number(match[3]);
+  const usedPct = Number(match[4]);
+  if (!Number.isFinite(availKb) || !Number.isFinite(usedPct)) {
+    throw new SlotPoolError("DISK_PROBE_PARSE_ERROR", "Nieprawidłowe wartości liczbowe w wyjściu 'df -Pk'.");
+  }
+
+  return {
+    freeBytes: availKb * 1024,
+    usedPct,
+  };
+}
+
+function resolveExistingAncestor(targetPath) {
+  let current = path.resolve(targetPath);
+  while (!existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return current;
+}
+
+/**
+ * Default POSIX `df -Pk` disk headroom probe.
+ *
+ * @param {string} targetPath
+ * @returns {Promise<{ freeBytes: number; usedPct: number }>}
+ */
+export function defaultDiskProbe(targetPath) {
+  const probeTarget = resolveExistingAncestor(targetPath);
+  return new Promise((resolve, reject) => {
+    execFile("df", ["-Pk", probeTarget], { encoding: "utf8", timeout: 8000 }, (err, stdout, stderr) => {
+      if (err) {
+        reject(
+          new SlotPoolError(
+            "DISK_PROBE_FAILED",
+            `Błąd odczytu 'df -Pk ${probeTarget}': ${(stderr || err.message || "").trim()}`,
+          ),
+        );
+        return;
+      }
+      try {
+        resolve(parseDfPkOutput(stdout));
+      } catch (parseErr) {
+        reject(parseErr);
+      }
+    });
+  });
+}
+
+/**
+ * Default asynchronous subprocess runner without shell interpolation.
+ *
+ * @param {string} bin
+ * @param {string[]} args
+ * @param {{ cwd?: string; timeoutMs?: number; env?: Record<string, string> }} [opts]
+ * @returns {Promise<{ exitCode: number; stdout: string; stderr: string }>}
+ */
+export function defaultExecCommand(bin, args, opts = {}) {
+  const timeoutMs =
+    typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : 0;
+
+  return new Promise((resolve) => {
+    const child = spawn(bin, args, {
+      cwd: opts.cwd,
+      env: { ...process.env, PYTHONUNBUFFERED: "1", ...(opts.env ?? {}) },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let timer = null;
+
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        child.kill("SIGTERM");
+        setTimeout(() => child.kill("SIGKILL"), 3000).unref?.();
+      }, timeoutMs);
+      timer.unref?.();
+    }
+
+    child.stdout?.on("data", (chunk) => {
+      if (stdout.length < MAX_CAPTURE_CHARS) {
+        const text = chunk.toString("utf8");
+        stdout += text.slice(0, MAX_CAPTURE_CHARS - stdout.length);
+      }
+    });
+
+    child.stderr?.on("data", (chunk) => {
+      if (stderr.length < MAX_CAPTURE_CHARS) {
+        const text = chunk.toString("utf8");
+        stderr += text.slice(0, MAX_CAPTURE_CHARS - stderr.length);
+      }
+    });
+
+    child.on("close", (code) => {
+      if (timer) clearTimeout(timer);
+      resolve({
+        exitCode: timedOut ? 124 : (code ?? 1),
+        stdout,
+        stderr,
+      });
+    });
+
+    child.on("error", (err) => {
+      if (timer) clearTimeout(timer);
+      resolve({
+        exitCode: 1,
+        stdout,
+        stderr: stderr ? `${stderr}\n${err.message}` : err.message,
+      });
+    });
+  });
+}
+
+export class SlotPoolManager {
+  #slots = [];
+  #slotById = new Map();
+  #usageSeq = 0;
+  #allocationChain = Promise.resolve();
+
+  /**
+   * @param {{
+   *   mainRepo: string;
+   *   projectRoot?: string;
+   *   nodeId: string;
+   *   maxSlots?: number;
+   *   minFreeBytes?: number;
+   *   maxUsedPct?: number;
+   *   idleTtlMs?: number;
+   *   diskProbe?: () => Promise<{ freeBytes: number; usedPct: number }> | { freeBytes: number; usedPct: number };
+   *   execCommand?: (bin: string, args: string[], opts?: { cwd?: string; timeoutMs?: number; env?: Record<string, string> }) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+   *   checkReadiness?: (req: { slotId: string; worktreePath: string; composeProject: string; commitSha: string; needsUi: boolean }) => Promise<{ cleanGit: boolean; backendCommitSha: string | null; frontendHttpOk: boolean; backendApiUrl?: string; frontendUrl?: string | null }>;
+   *   resetSession?: (req: { slotId: string; worktreePath: string; composeProject: string; backendApiUrl: string }) => Promise<void> | void;
+   *   onSlotChange?: (slot: import("@testlab/contracts").ProvisionSlotRecord) => Promise<void> | void;
+   *   now?: () => number;
+   * }} options
+   */
+  constructor(options) {
+    if (!options || typeof options !== "object") {
+      throw new SlotPoolError("INVALID_SLOT_POOL_OPTIONS", "Opcje konstruktora SlotPoolManager są wymagane.");
+    }
+    const rawMainRepo = typeof options.mainRepo === "string" ? options.mainRepo.trim() : "";
+    if (!rawMainRepo) {
+      throw new SlotPoolError("INVALID_SLOT_POOL_OPTIONS", "Pole mainRepo jest wymagane.");
+    }
+    const nodeId = typeof options.nodeId === "string" ? options.nodeId.trim() : "";
+    if (!nodeId) {
+      throw new SlotPoolError("INVALID_SLOT_POOL_OPTIONS", "Pole nodeId jest wymagane.");
+    }
+
+    this.mainRepo = path.resolve(rawMainRepo);
+    const rawProjectRoot =
+      typeof options.projectRoot === "string" && options.projectRoot.trim().length > 0
+        ? options.projectRoot.trim()
+        : path.resolve(this.mainRepo, "..");
+    this.projectRoot = path.resolve(rawProjectRoot);
+    this.nodeId = nodeId;
+
+    const parsedMax = Number(options.maxSlots ?? 2);
+    const normalizedMax = Number.isFinite(parsedMax) ? Math.trunc(parsedMax) : 2;
+    this.maxSlots = Math.min(6, Math.max(2, normalizedMax));
+
+    this.minFreeBytes =
+      typeof options.minFreeBytes === "number" && Number.isFinite(options.minFreeBytes) && options.minFreeBytes >= 0
+        ? Math.trunc(options.minFreeBytes)
+        : DEFAULT_MIN_FREE_BYTES;
+    this.maxUsedPct =
+      typeof options.maxUsedPct === "number" && Number.isFinite(options.maxUsedPct) && options.maxUsedPct > 0
+        ? options.maxUsedPct
+        : DEFAULT_MAX_USED_PCT;
+    this.idleTtlMs =
+      typeof options.idleTtlMs === "number" && Number.isFinite(options.idleTtlMs) && options.idleTtlMs > 0
+        ? options.idleTtlMs
+        : DEFAULT_IDLE_TTL_MS;
+
+    this.now = typeof options.now === "function" ? options.now : () => Date.now();
+    this.execCommand = typeof options.execCommand === "function" ? options.execCommand : defaultExecCommand;
+    this.diskProbe =
+      typeof options.diskProbe === "function" ? options.diskProbe : () => defaultDiskProbe(this.projectRoot);
+    this.checkReadiness =
+      typeof options.checkReadiness === "function"
+        ? options.checkReadiness
+        : (req) => this.#defaultCheckReadiness(req);
+    this.resetSession = typeof options.resetSession === "function" ? options.resetSession : null;
+    this.onSlotChange = typeof options.onSlotChange === "function" ? options.onSlotChange : null;
+
+    const initialIso = new Date(this.now()).toISOString();
+    for (let k = 1; k <= this.maxSlots; k += 1) {
+      const slotId = `valid-slot-${k}`;
+      const slot = {
+        index: k,
+        slotId,
+        worktreePath: path.join(this.projectRoot, "worktrees", slotId),
+        composeProject: `fullmag-worktree-valid-slot-${k}`,
+        state: "empty",
+        currentCommitSha: null,
+        frontendReady: false,
+        leasedAttemptId: null,
+        leasedRecorderSessionId: null,
+        freeDiskBytes: null,
+        blockReason: null,
+        updatedAt: initialIso,
+        lastUsedSeq: 0,
+        idleSinceMs: null,
+      };
+      this.#slots.push(slot);
+      this.#slotById.set(slotId, slot);
+    }
+  }
+
+  /**
+   * Returns 1:1 `ProvisionSlotRecord` snapshots for all slots `valid-slot-1..K`.
+   *
+   * @returns {import("@testlab/contracts").ProvisionSlotRecord[]}
+   */
+  listSlots() {
+    return this.#slots.map((slot) => this.#toSlotRecord(slot));
+  }
+
+  /**
+   * Returns a single `ProvisionSlotRecord` snapshot or `null` if unknown.
+   *
+   * @param {string} slotId
+   * @returns {import("@testlab/contracts").ProvisionSlotRecord | null}
+   */
+  getSlot(slotId) {
+    const slot = this.#slotById.get(String(slotId || "").trim());
+    return slot ? this.#toSlotRecord(slot) : null;
+  }
+
+  /**
+   * Evicts any `warm_idle` slots whose idle duration has exceeded `idleTtlMs` (default 45m).
+   *
+   * @returns {Promise<import("@testlab/contracts").ProvisionSlotRecord[]>}
+   */
+  async reapExpiredIdleSlots() {
+    return this.#withAllocationLock(async () => {
+      const nowMs = this.now();
+      const expired = this.#slots
+        .filter(
+          (slot) =>
+            slot.state === "warm_idle" &&
+            typeof slot.idleSinceMs === "number" &&
+            nowMs - slot.idleSinceMs >= this.idleTtlMs,
+        )
+        .sort((a, b) => a.lastUsedSeq - b.lastUsedSeq);
+
+      const results = [];
+      for (const slot of expired) {
+        if (slot.state === "warm_idle") {
+          results.push(await this.#evictSlotInternal(slot, "idle_ttl_expired"));
+        }
+      }
+      return results;
+    });
+  }
+
+  /**
+   * Acquires a warm or freshly prepared `valid-slot-<k>` for `commitSha`.
+   *
+   * @param {{
+   *   attemptId?: string | null;
+   *   recorderSessionId?: string | null;
+   *   commitSha: string;
+   *   needsUi: boolean;
+   *   forceRebuild?: boolean;
+   * }} req
+   * @returns {Promise<{
+   *   slotId: string;
+   *   worktreePath: string;
+   *   composeProject: string;
+   *   backendApiUrl: string;
+   *   frontendUrl: string | null;
+   *   reusedWarmSlot: boolean;
+   *   promotedFrontend: boolean;
+   * }>}
+   */
+  async acquireSlot(req) {
+    const attemptId = typeof req?.attemptId === "string" && req.attemptId.trim() ? req.attemptId.trim() : null;
+    const recorderSessionId =
+      typeof req?.recorderSessionId === "string" && req.recorderSessionId.trim()
+        ? req.recorderSessionId.trim()
+        : null;
+    if (!attemptId && !recorderSessionId) {
+      throw new SlotPoolError(
+        "INVALID_SLOT_REQUEST",
+        "Wymagane jest podanie attemptId lub recorderSessionId podczas rezerwacji slotu.",
+      );
+    }
+    const rawSha = typeof req?.commitSha === "string" ? req.commitSha.trim().toLowerCase() : "";
+    if (!COMMIT_SHA_RE.test(rawSha)) {
+      throw new SlotPoolError(
+        "INVALID_COMMIT_SHA",
+        `Wymagany pełny 40-znakowy skrót SHA commita, otrzymano: '${String(req?.commitSha ?? "")}'.`,
+      );
+    }
+    const needsUi = Boolean(req?.needsUi);
+    const forceRebuild = Boolean(req?.forceRebuild);
+
+    // Serialize slot selection & disk preflight so concurrent acquireSlot calls never race on the same slot,
+    // while releasing the lock before running long `docker_dev.py up` builds.
+    const reservation = await this.#withAllocationLock(async () => {
+      if (forceRebuild) {
+        const matchingWarm = this.#slots.filter(
+          (slot) => slot.state === "warm_idle" && slot.currentCommitSha === rawSha,
+        );
+        for (const slot of matchingWarm) {
+          await this.#evictSlotInternal(slot, "force_rebuild");
+        }
+      } else {
+        const warmCandidates = this.#slots
+          .filter((slot) => slot.state === "warm_idle" && slot.currentCommitSha === rawSha)
+          .sort((a, b) => {
+            if (needsUi && a.frontendReady !== b.frontendReady) {
+              return a.frontendReady ? -1 : 1;
+            }
+            return b.lastUsedSeq - a.lastUsedSeq;
+          });
+
+        for (const candidate of warmCandidates) {
+          const probe = await this.#safeCheckReadiness({
+            slot: candidate,
+            commitSha: rawSha,
+            needsUi: candidate.frontendReady ? needsUi : false,
+          });
+          const backendMatches =
+            probe.cleanGit === true &&
+            typeof probe.backendCommitSha === "string" &&
+            probe.backendCommitSha.trim().toLowerCase() === rawSha;
+
+          if (!backendMatches) {
+            await this.#evictSlotInternal(candidate, "warm_slot_unhealthy");
+            continue;
+          }
+
+          if (!needsUi || (candidate.frontendReady && probe.frontendHttpOk)) {
+            const urls = this.#buildSlotUrls(candidate, probe, candidate.frontendReady);
+            if (this.resetSession) {
+              await this.resetSession({
+                slotId: candidate.slotId,
+                worktreePath: candidate.worktreePath,
+                composeProject: candidate.composeProject,
+                backendApiUrl: urls.backendApiUrl,
+              });
+            }
+            this.#touchSlot(candidate);
+            candidate.idleSinceMs = null;
+            await this.#transitionSlot(candidate, {
+              state: "leased",
+              leasedAttemptId: attemptId,
+              leasedRecorderSessionId: recorderSessionId,
+              blockReason: null,
+            });
+            return { kind: "leased_warm", slot: candidate, urls };
+          }
+
+          // needsUi === true && (!candidate.frontendReady || !probe.frontendHttpOk) -> PROMOTING_FRONTEND
+          candidate.idleSinceMs = null;
+          await this.#transitionSlot(candidate, {
+            state: "promoting_frontend",
+            leasedAttemptId: null,
+            leasedRecorderSessionId: null,
+            blockReason: null,
+          });
+          return { kind: "promote_frontend", slot: candidate };
+        }
+      }
+
+      // Need EMPTY -> PREPARING: always run disk preflight (< 20 GiB or >= 90%) first.
+      const diskAfterPreflight = await this.#ensureDiskHeadroomBeforePreparing();
+
+      let targetSlot = this.#slots.find((slot) => slot.state === "empty") ?? null;
+      if (!targetSlot) {
+        const lruWarmSlots = this.#slots
+          .filter((slot) => slot.state === "warm_idle")
+          .sort((a, b) => a.lastUsedSeq - b.lastUsedSeq);
+
+        for (const warmSlot of lruWarmSlots) {
+          const evictedRecord = await this.#evictSlotInternal(warmSlot, "lru_eviction");
+          if (evictedRecord.state === "empty") {
+            targetSlot = warmSlot;
+            break;
+          }
+        }
+      }
+
+      if (!targetSlot) {
+        throw new SlotPoolError(
+          "NO_AVAILABLE_PROVISION_SLOT",
+          `Brak wolnego slotu w puli valid-slot-1..${this.maxSlots} (wszystkie sloty są zajęte lub w stanie quarantined_blocked).`,
+        );
+      }
+
+      targetSlot.idleSinceMs = null;
+      await this.#transitionSlot(targetSlot, {
+        state: "preparing",
+        currentCommitSha: rawSha,
+        frontendReady: false,
+        leasedAttemptId: null,
+        leasedRecorderSessionId: null,
+        freeDiskBytes: diskAfterPreflight.freeBytes,
+        blockReason: null,
+      });
+      return { kind: "prepare_fresh", slot: targetSlot };
+    });
+
+    if (reservation.kind === "leased_warm") {
+      return {
+        slotId: reservation.slot.slotId,
+        worktreePath: reservation.slot.worktreePath,
+        composeProject: reservation.slot.composeProject,
+        backendApiUrl: reservation.urls.backendApiUrl,
+        frontendUrl: reservation.urls.frontendUrl,
+        reusedWarmSlot: true,
+        promotedFrontend: false,
+      };
+    }
+
+    if (reservation.kind === "promote_frontend") {
+      return this.#completeFrontendPromotion({
+        slot: reservation.slot,
+        commitSha: rawSha,
+        attemptId,
+        recorderSessionId,
+      });
+    }
+
+    return this.#completeFreshPreparation({
+      slot: reservation.slot,
+      commitSha: rawSha,
+      needsUi,
+      attemptId,
+      recorderSessionId,
+    });
+  }
+
+  /**
+   * Releases a leased slot through `RESETTING -> WARM_IDLE` (or `RESETTING -> EVICTING` if dirty,
+   * unhealthy, under disk pressure, or `forceEvict` is requested).
+   *
+   * @param {{
+   *   slotId: string;
+   *   attemptId?: string | null;
+   *   recorderSessionId?: string | null;
+   *   forceEvict?: boolean;
+   * }} req
+   * @returns {Promise<import("@testlab/contracts").ProvisionSlotRecord>}
+   */
+  async releaseSlot(req) {
+    const slot = this.#requireSlot(req?.slotId);
+    const attemptId = typeof req?.attemptId === "string" && req.attemptId.trim() ? req.attemptId.trim() : null;
+    const recorderSessionId =
+      typeof req?.recorderSessionId === "string" && req.recorderSessionId.trim()
+        ? req.recorderSessionId.trim()
+        : null;
+    const forceEvict = Boolean(req?.forceEvict);
+
+    if (slot.state === "leased") {
+      if (attemptId && slot.leasedAttemptId && slot.leasedAttemptId !== attemptId) {
+        throw new SlotPoolError(
+          "SLOT_LEASE_MISMATCH",
+          `Slot ${slot.slotId} jest dzierżawiony przez '${slot.leasedAttemptId}', odmowa zwolnienia przez '${attemptId}'.`,
+        );
+      }
+      if (
+        recorderSessionId &&
+        slot.leasedRecorderSessionId &&
+        slot.leasedRecorderSessionId !== recorderSessionId
+      ) {
+        throw new SlotPoolError(
+          "SLOT_LEASE_MISMATCH",
+          `Slot ${slot.slotId} jest dzierżawiony przez sesję '${slot.leasedRecorderSessionId}', odmowa zwolnienia przez '${recorderSessionId}'.`,
+        );
+      }
+    } else if (slot.state === "empty" || slot.state === "quarantined_blocked") {
+      return this.#toSlotRecord(slot);
+    } else if (slot.state === "warm_idle") {
+      if (forceEvict) {
+        return this.evictSlot(slot.slotId, "force_evict_on_release");
+      }
+      return this.#toSlotRecord(slot);
+    } else {
+      throw new SlotPoolError(
+        "INVALID_SLOT_STATE_TRANSITION",
+        `Nie można zwolnić slotu ${slot.slotId} będącego w stanie '${slot.state}'.`,
+      );
+    }
+
+    await this.#transitionSlot(slot, {
+      state: "resetting",
+      leasedAttemptId: null,
+      leasedRecorderSessionId: null,
+    });
+
+    if (forceEvict) {
+      return this.#evictSlotInternal(slot, "force_evict_on_release");
+    }
+
+    const baseUrls = this.#buildSlotUrls(slot, null, slot.frontendReady);
+    if (this.resetSession) {
+      try {
+        await this.resetSession({
+          slotId: slot.slotId,
+          worktreePath: slot.worktreePath,
+          composeProject: slot.composeProject,
+          backendApiUrl: baseUrls.backendApiUrl,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return this.#evictSlotInternal(slot, `session_reset_failed: ${msg}`);
+      }
+    }
+
+    const probe = await this.#safeCheckReadiness({
+      slot,
+      commitSha: slot.currentCommitSha || "",
+      needsUi: slot.frontendReady,
+    });
+    const healthyAfterRun =
+      probe.cleanGit === true &&
+      typeof probe.backendCommitSha === "string" &&
+      slot.currentCommitSha !== null &&
+      probe.backendCommitSha.trim().toLowerCase() === slot.currentCommitSha &&
+      (!slot.frontendReady || probe.frontendHttpOk === true);
+
+    if (!healthyAfterRun) {
+      const reason = !probe.cleanGit ? "dirty_worktree_after_attempt" : "container_unhealthy_after_attempt";
+      return this.#evictSlotInternal(slot, reason);
+    }
+
+    let freeDiskBytes = slot.freeDiskBytes;
+    try {
+      const disk = await this.diskProbe();
+      freeDiskBytes = disk.freeBytes;
+      if (this.#isDiskUnderPressure(disk)) {
+        slot.freeDiskBytes = freeDiskBytes;
+        return this.#evictSlotInternal(slot, "disk_pressure_after_attempt");
+      }
+    } catch {
+      // Keep previous disk telemetry if best-effort post-run probe fails.
+    }
+
+    this.#touchSlot(slot);
+    slot.idleSinceMs = this.now();
+    return this.#transitionSlot(slot, {
+      state: "warm_idle",
+      freeDiskBytes,
+      blockReason: null,
+    });
+  }
+
+  /**
+   * Explicitly evicts an unleased slot via `scripts/worktree_lifecycle.py close --remove-worktree --allow-unmerged`.
+   *
+   * @param {string} slotId
+   * @param {string} reason
+   * @returns {Promise<import("@testlab/contracts").ProvisionSlotRecord>}
+   */
+  async evictSlot(slotId, reason) {
+    return this.#withAllocationLock(async () => {
+      const slot = this.#requireSlot(slotId);
+      if (
+        slot.state === "leased" ||
+        slot.state === "preparing" ||
+        slot.state === "promoting_frontend" ||
+        slot.state === "resetting" ||
+        slot.state === "evicting"
+      ) {
+        throw new SlotPoolError(
+          "SLOT_CURRENTLY_LEASED",
+          `Nie można eksmitować aktywnego slotu ${slot.slotId} w stanie '${slot.state}'.`,
+        );
+      }
+      if (slot.state === "empty") {
+        return this.#toSlotRecord(slot);
+      }
+      return this.#evictSlotInternal(slot, String(reason || "manual_evict"));
+    });
+  }
+
+  async #completeFrontendPromotion({ slot, commitSha, attemptId, recorderSessionId }) {
+    const upRes = await this.execCommand(
+      "python3",
+      ["-B", "scripts/docker_dev.py", "--repo-root", this.mainRepo, "up", "--source-root", slot.worktreePath],
+      { cwd: this.mainRepo },
+    );
+    if (upRes.exitCode !== 0) {
+      const detail = (upRes.stderr || upRes.stdout || `exitCode=${upRes.exitCode}`).trim();
+      await this.#evictSlotInternal(slot, `frontend_promotion_failed: ${detail}`);
+      throw new SlotPoolError(
+        "FRONTEND_PROMOTION_FAILED",
+        `Nie udało się dogrzać frontendu na slocie ${slot.slotId}: ${detail}`,
+      );
+    }
+
+    const probe = await this.#safeCheckReadiness({
+      slot,
+      commitSha,
+      needsUi: true,
+    });
+    if (!probe.cleanGit) {
+      await this.#evictSlotInternal(slot, "dirty_git_during_frontend_promotion");
+      throw new SlotPoolError(
+        "DIRTY_SLOT_WORKTREE",
+        `Worktree slotu ${slot.slotId} przestało być czyste podczas PROMOTING_FRONTEND.`,
+      );
+    }
+    if (!probe.backendCommitSha || probe.backendCommitSha.trim().toLowerCase() !== commitSha) {
+      await this.#evictSlotInternal(slot, "binary_commit_mismatch_during_promotion");
+      throw new SlotPoolError(
+        "BINARY_COMMIT_MISMATCH",
+        `Niezgodność commita backendu na slocie ${slot.slotId}: oczekiwano ${commitSha}, otrzymano ${String(probe.backendCommitSha)}.`,
+      );
+    }
+    if (!probe.frontendHttpOk) {
+      await this.#evictSlotInternal(slot, "frontend_http_unhealthy_after_promotion");
+      throw new SlotPoolError(
+        "FRONTEND_READINESS_FAILED",
+        `Kontener frontend:8080 na slocie ${slot.slotId} nie przeszedł kontroli gotowości HTTP po PROMOTING_FRONTEND.`,
+      );
+    }
+
+    const urls = this.#buildSlotUrls(slot, probe, true);
+    if (this.resetSession) {
+      await this.resetSession({
+        slotId: slot.slotId,
+        worktreePath: slot.worktreePath,
+        composeProject: slot.composeProject,
+        backendApiUrl: urls.backendApiUrl,
+      });
+    }
+
+    this.#touchSlot(slot);
+    slot.idleSinceMs = null;
+    await this.#transitionSlot(slot, {
+      state: "leased",
+      frontendReady: true,
+      leasedAttemptId: attemptId,
+      leasedRecorderSessionId: recorderSessionId,
+      blockReason: null,
+    });
+
+    return {
+      slotId: slot.slotId,
+      worktreePath: slot.worktreePath,
+      composeProject: slot.composeProject,
+      backendApiUrl: urls.backendApiUrl,
+      frontendUrl: urls.frontendUrl,
+      reusedWarmSlot: true,
+      promotedFrontend: true,
+    };
+  }
+
+  async #completeFreshPreparation({ slot, commitSha, needsUi, attemptId, recorderSessionId }) {
+    let worktreeCreated = false;
+    let registeredInStorage = false;
+
+    try {
+      const catRes = await this.execCommand(
+        "git",
+        ["-C", this.mainRepo, "cat-file", "-e", `${commitSha}^{commit}`],
+        { cwd: this.mainRepo },
+      );
+      if (catRes.exitCode !== 0) {
+        const fetchRes = await this.execCommand("git", ["-C", this.mainRepo, "fetch", "origin"], {
+          cwd: this.mainRepo,
+        });
+        if (fetchRes.exitCode !== 0) {
+          throw new SlotPoolError(
+            "GIT_FETCH_FAILED",
+            `Nie udało się pobrać commita ${commitSha} z origin: ${(fetchRes.stderr || fetchRes.stdout).trim()}`,
+          );
+        }
+      }
+
+      const addRes = await this.execCommand(
+        "git",
+        ["-C", this.mainRepo, "worktree", "add", "--detach", slot.worktreePath, commitSha],
+        { cwd: this.mainRepo },
+      );
+      if (addRes.exitCode !== 0) {
+        throw new SlotPoolError(
+          "GIT_WORKTREE_ADD_FAILED",
+          `Nie udało się utworzyć worktree ${slot.worktreePath} @ ${commitSha}: ${(addRes.stderr || addRes.stdout).trim()}`,
+        );
+      }
+      worktreeCreated = true;
+
+      const regRes = await this.execCommand(
+        "python3",
+        [
+          "-B",
+          "scripts/fullmag_storage.py",
+          "register",
+          "--repo-root",
+          slot.worktreePath,
+          "--task-id",
+          slot.slotId,
+          "--owner",
+          "fullmagvalid",
+          "--purpose",
+          `fullmagvalid-${slot.slotId}`,
+        ],
+        { cwd: this.mainRepo },
+      );
+      if (regRes.exitCode !== 0) {
+        throw new SlotPoolError(
+          "STORAGE_REGISTER_FAILED",
+          `Rejestracja slotu ${slot.slotId} w fullmag_storage.py zakończyła się kodem ${regRes.exitCode}: ${(regRes.stderr || regRes.stdout).trim()}`,
+        );
+      }
+      registeredInStorage = true;
+
+      const upArgs = [
+        "-B",
+        "scripts/docker_dev.py",
+        "--repo-root",
+        this.mainRepo,
+        "up",
+        "--source-root",
+        slot.worktreePath,
+        ...(needsUi ? [] : ["--headless"]),
+      ];
+      const upRes = await this.execCommand("python3", upArgs, { cwd: this.mainRepo });
+      if (upRes.exitCode !== 0) {
+        throw new SlotPoolError(
+          "DOCKER_DEV_UP_FAILED",
+          `Launcher docker_dev.py up na slocie ${slot.slotId} zakończył się kodem ${upRes.exitCode}: ${(upRes.stderr || upRes.stdout).trim()}`,
+        );
+      }
+
+      const probe = await this.#safeCheckReadiness({
+        slot,
+        commitSha,
+        needsUi,
+      });
+      if (!probe.cleanGit) {
+        throw new SlotPoolError(
+          "DIRTY_SLOT_WORKTREE",
+          `Nowo przygotowane worktree slotu ${slot.slotId} nie jest czyste według git status --porcelain.`,
+        );
+      }
+      if (!probe.backendCommitSha || probe.backendCommitSha.trim().toLowerCase() !== commitSha) {
+        throw new SlotPoolError(
+          "BINARY_COMMIT_MISMATCH",
+          `Niezgodność commita backendu na slocie ${slot.slotId}: oczekiwano ${commitSha}, otrzymano ${String(probe.backendCommitSha)}.`,
+        );
+      }
+      if (needsUi && !probe.frontendHttpOk) {
+        throw new SlotPoolError(
+          "FRONTEND_READINESS_FAILED",
+          `Kontener frontend:8080 na slocie ${slot.slotId} nie przeszedł kontroli gotowości HTTP.`,
+        );
+      }
+
+      const urls = this.#buildSlotUrls(slot, probe, needsUi);
+      this.#touchSlot(slot);
+      slot.idleSinceMs = null;
+      await this.#transitionSlot(slot, {
+        state: "leased",
+        currentCommitSha: commitSha,
+        frontendReady: needsUi,
+        leasedAttemptId: attemptId,
+        leasedRecorderSessionId: recorderSessionId,
+        blockReason: null,
+      });
+
+      return {
+        slotId: slot.slotId,
+        worktreePath: slot.worktreePath,
+        composeProject: slot.composeProject,
+        backendApiUrl: urls.backendApiUrl,
+        frontendUrl: urls.frontendUrl,
+        reusedWarmSlot: false,
+        promotedFrontend: false,
+      };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      if (registeredInStorage) {
+        await this.#evictSlotInternal(slot, `prepare_rollback: ${reason}`);
+      } else if (worktreeCreated || existsSync(slot.worktreePath)) {
+        const removeRes = await this.execCommand(
+          "git",
+          ["-C", this.mainRepo, "worktree", "remove", slot.worktreePath],
+          { cwd: this.mainRepo },
+        );
+        if (removeRes.exitCode === 0 && !existsSync(slot.worktreePath)) {
+          await this.#transitionSlot(slot, {
+            state: "empty",
+            currentCommitSha: null,
+            frontendReady: false,
+            leasedAttemptId: null,
+            leasedRecorderSessionId: null,
+            blockReason: null,
+          });
+        } else {
+          await this.#transitionSlot(slot, {
+            state: "quarantined_blocked",
+            frontendReady: false,
+            leasedAttemptId: null,
+            leasedRecorderSessionId: null,
+            blockReason: reason,
+          });
+        }
+      } else {
+        await this.#transitionSlot(slot, {
+          state: "empty",
+          currentCommitSha: null,
+          frontendReady: false,
+          leasedAttemptId: null,
+          leasedRecorderSessionId: null,
+          blockReason: null,
+        });
+      }
+      throw err;
+    }
+  }
+
+  async #ensureDiskHeadroomBeforePreparing() {
+    const initial = await this.diskProbe();
+    this.#updateKnownFreeDiskBytes(initial.freeBytes);
+    if (!this.#isDiskUnderPressure(initial)) {
+      return initial;
+    }
+
+    const warmSlots = this.#slots
+      .filter((slot) => slot.state === "warm_idle")
+      .sort((a, b) => a.lastUsedSeq - b.lastUsedSeq);
+    for (const slot of warmSlots) {
+      await this.#evictSlotInternal(slot, "disk_pressure_preflight");
+    }
+
+    await this.execCommand(
+      "python3",
+      ["-B", "scripts/worktree_lifecycle.py", "trim-cache", "--repo-root", this.mainRepo, "--apply"],
+      { cwd: this.mainRepo },
+    );
+
+    const afterReclaim = await this.diskProbe();
+    this.#updateKnownFreeDiskBytes(afterReclaim.freeBytes);
+    if (this.#isDiskUnderPressure(afterReclaim)) {
+      const freeGib = (afterReclaim.freeBytes / 1024 ** 3).toFixed(2);
+      const minGib = (this.minFreeBytes / 1024 ** 3).toFixed(2);
+      throw new SlotPoolError(
+        "DISK_PRESSURE_ABORT",
+        `Zbyt mało wolnego miejsca na dysku po zwolnieniu slotów WARM_IDLE i trim-cache: ${freeGib} GiB wolne (wymagane >= ${minGib} GiB), zajętość ${afterReclaim.usedPct}% (limit < ${this.maxUsedPct}%).`,
+      );
+    }
+
+    return afterReclaim;
+  }
+
+  async #evictSlotInternal(slot, reason) {
+    slot.idleSinceMs = null;
+    await this.#transitionSlot(slot, {
+      state: "evicting",
+      leasedAttemptId: null,
+      leasedRecorderSessionId: null,
+    });
+
+    let closeRes;
+    try {
+      closeRes = await this.execCommand(
+        "python3",
+        [
+          "-B",
+          "scripts/worktree_lifecycle.py",
+          "close",
+          "--repo-root",
+          slot.worktreePath,
+          "--task-id",
+          slot.slotId,
+          "--owner",
+          "fullmagvalid",
+          "--purpose",
+          `fullmagvalid-${slot.slotId}`,
+          "--remove-worktree",
+          "--allow-unmerged",
+        ],
+        { cwd: this.mainRepo },
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      closeRes = { exitCode: 1, stdout: "", stderr: msg };
+    }
+
+    if (closeRes.exitCode !== 0) {
+      const detail = (
+        closeRes.stderr ||
+        closeRes.stdout ||
+        `worktree_lifecycle.py close zakończył się kodem ${closeRes.exitCode}`
+      ).trim();
+      const blockReason = reason ? `${reason}: ${detail}` : detail;
+      return this.#transitionSlot(slot, {
+        state: "quarantined_blocked",
+        frontendReady: false,
+        leasedAttemptId: null,
+        leasedRecorderSessionId: null,
+        blockReason,
+      });
+    }
+
+    return this.#transitionSlot(slot, {
+      state: "empty",
+      currentCommitSha: null,
+      frontendReady: false,
+      leasedAttemptId: null,
+      leasedRecorderSessionId: null,
+      blockReason: null,
+    });
+  }
+
+  async #safeCheckReadiness({ slot, commitSha, needsUi }) {
+    try {
+      const res = await this.checkReadiness({
+        slotId: slot.slotId,
+        worktreePath: slot.worktreePath,
+        composeProject: slot.composeProject,
+        commitSha,
+        needsUi,
+      });
+      return {
+        cleanGit: Boolean(res?.cleanGit),
+        backendCommitSha: typeof res?.backendCommitSha === "string" ? res.backendCommitSha : null,
+        frontendHttpOk: Boolean(res?.frontendHttpOk),
+        backendApiUrl: typeof res?.backendApiUrl === "string" ? res.backendApiUrl : undefined,
+        frontendUrl:
+          typeof res?.frontendUrl === "string" || res?.frontendUrl === null ? res.frontendUrl : undefined,
+      };
+    } catch {
+      return {
+        cleanGit: false,
+        backendCommitSha: null,
+        frontendHttpOk: false,
+      };
+    }
+  }
+
+  async #defaultCheckReadiness({ worktreePath, composeProject, commitSha, needsUi }) {
+    const statusRes = await this.execCommand("git", ["-C", worktreePath, "status", "--porcelain"], {
+      cwd: this.mainRepo,
+      timeoutMs: 8000,
+    });
+    const headRes = await this.execCommand("git", ["-C", worktreePath, "rev-parse", "HEAD"], {
+      cwd: this.mainRepo,
+      timeoutMs: 8000,
+    });
+    const cleanGit =
+      statusRes.exitCode === 0 &&
+      statusRes.stdout.trim().length === 0 &&
+      headRes.exitCode === 0 &&
+      headRes.stdout.trim().toLowerCase() === String(commitSha || "").toLowerCase();
+
+    const backendContainer = `${composeProject}-backend-1`;
+    const pyBackendProbe = [
+      "import json, urllib.request",
+      'with urllib.request.urlopen("http://127.0.0.1:8081/v2/platform/openapi.json", timeout=5) as resp:',
+      "    doc = json.loads(resp.read())",
+      'ident = doc.get("x-fullmag-build-identity") or (doc.get("info") or {}).get("x-fullmag-build-identity") or {}',
+      'print(ident.get("git_commit", ""))',
+    ].join("\n");
+    const backendProbe = await this.execCommand(
+      "docker",
+      ["exec", backendContainer, "python3", "-c", pyBackendProbe],
+      { cwd: this.mainRepo, timeoutMs: 10_000 },
+    );
+    const backendCommitSha =
+      backendProbe.exitCode === 0 && backendProbe.stdout.trim()
+        ? backendProbe.stdout.trim().toLowerCase()
+        : null;
+
+    let frontendHttpOk = false;
+    if (needsUi) {
+      const frontendContainer = `${composeProject}-frontend-1`;
+      const pyFrontendProbe = [
+        "import urllib.request",
+        'with urllib.request.urlopen("http://127.0.0.1:8080/", timeout=5) as resp:',
+        "    print(resp.status)",
+      ].join("\n");
+      const feProbe = await this.execCommand(
+        "docker",
+        ["exec", frontendContainer, "python3", "-c", pyFrontendProbe],
+        { cwd: this.mainRepo, timeoutMs: 10_000 },
+      );
+      const status = Number(feProbe.stdout.trim());
+      frontendHttpOk = feProbe.exitCode === 0 && status >= 200 && status < 400;
+    }
+
+    return {
+      cleanGit,
+      backendCommitSha,
+      frontendHttpOk,
+    };
+  }
+
+  #buildSlotUrls(slot, readiness, includeFrontend) {
+    const backendApiUrl =
+      typeof readiness?.backendApiUrl === "string" && readiness.backendApiUrl.trim()
+        ? readiness.backendApiUrl.trim()
+        : `http://${slot.composeProject}-backend-1:8081`;
+    const frontendUrl = includeFrontend
+      ? typeof readiness?.frontendUrl === "string" && readiness.frontendUrl.trim()
+        ? readiness.frontendUrl.trim()
+        : `http://${slot.composeProject}-frontend-1:8080`
+      : null;
+    return { backendApiUrl, frontendUrl };
+  }
+
+  #isDiskUnderPressure(disk) {
+    return disk.freeBytes < this.minFreeBytes || disk.usedPct >= this.maxUsedPct;
+  }
+
+  #updateKnownFreeDiskBytes(freeBytes) {
+    if (typeof freeBytes !== "number" || !Number.isFinite(freeBytes)) return;
+    const truncated = Math.trunc(freeBytes);
+    for (const slot of this.#slots) {
+      slot.freeDiskBytes = truncated;
+    }
+  }
+
+  #touchSlot(slot) {
+    this.#usageSeq += 1;
+    slot.lastUsedSeq = this.#usageSeq;
+  }
+
+  #requireSlot(slotId) {
+    const key = typeof slotId === "string" ? slotId.trim() : "";
+    const slot = this.#slotById.get(key);
+    if (!slot) {
+      throw new SlotPoolError("UNKNOWN_PROVISION_SLOT", `Nieznany slot provisionera: '${String(slotId ?? "")}'.`);
+    }
+    return slot;
+  }
+
+  async #transitionSlot(slot, patch) {
+    Object.assign(slot, patch);
+    slot.updatedAt = new Date(this.now()).toISOString();
+    const record = this.#toSlotRecord(slot);
+    if (this.onSlotChange) {
+      await this.onSlotChange(record);
+    }
+    return record;
+  }
+
+  #toSlotRecord(slot) {
+    return {
+      node_id: this.nodeId,
+      slot_id: slot.slotId,
+      compose_project: slot.composeProject,
+      state: slot.state,
+      current_commit_sha: slot.currentCommitSha,
+      frontend_ready: Boolean(slot.frontendReady),
+      leased_attempt_id: slot.leasedAttemptId,
+      leased_recorder_session_id: slot.leasedRecorderSessionId,
+      free_disk_bytes:
+        typeof slot.freeDiskBytes === "number" && Number.isFinite(slot.freeDiskBytes)
+          ? Math.trunc(slot.freeDiskBytes)
+          : null,
+      block_reason: slot.blockReason,
+      updated_at: slot.updatedAt,
+    };
+  }
+
+  #withAllocationLock(fn) {
+    const next = this.#allocationChain.then(fn, fn);
+    this.#allocationChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+}
