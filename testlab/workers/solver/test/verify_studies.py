@@ -95,14 +95,22 @@ class NativeStudyTests(unittest.TestCase):
         return execution, values, series
 
     def test_regional_native_exchange_fields(self):
+        results = {}
         for job in self._cpu(self.rod, "fdm", 3):
             with self.subTest(variant=job["label"]):
                 _, values, series = self._solve(ROD, job)
                 self.assertEqual(values["nx"], job["spec"]["sweep_param_numeric"])
                 self.assertAlmostEqual(series["x"][-1], 1e-12, delta=1e-24)
+                results[values["nx"]] = values
                 print("FDM CPU regional", values["nx"],
                       {k: values[k] for k in ("amplitude_relative", "energy_relative", "field_relative_l2")},
                       flush=True)
+        # Note 0104 sets separate refinement factors in addition to the NX=32 limits.
+        self.assertEqual(sorted(results), [8, 16, 32])
+        for coarse, fine in ((8, 16), (16, 32)):
+            for key, factor in (("energy_relative", 2), ("field_relative_l2", 1.5), ("amplitude_relative", 2)):
+                with self.subTest(metric=key, coarse=coarse, fine=fine):
+                    self.assertLessEqual(results[fine][key] * factor, results[coarse][key])
 
     def test_anisenergy_native_measurements_pass_the_portal_gate(self):
         for job in self._cpu(self.film, "fdm", 3):
