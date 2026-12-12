@@ -24,9 +24,11 @@ export function seedQueue(store) {
 export async function verifyQueue(page, origin, oldest, show) {
   const width = page.viewportSize().width;
   const requests = [];
+  const details = [];
   page.on("request", req => {
     const url = new URL(req.url());
     if (url.pathname === "/api/runs" && req.method() === "GET") requests.push(url);
+    if (url.pathname === "/api/runs/" + oldest && req.method() === "GET") details.push(url);
   });
   await page.goto(origin + "/?view=queue");
   const rows = page.getByTestId("queue-row");
@@ -45,17 +47,31 @@ export async function verifyQueue(page, origin, oldest, show) {
   assert.ok(requests.some(url => url.searchParams.has("cursor")));
   assert.ok(requests.some(url => url.searchParams.get("q") === oldest));
   assert.ok(requests.every(url => url.searchParams.get("limit") === "50"));
+  assert.ok(requests.every(url => url.searchParams.get("view") === "summary"),
+    "Queue pages must not load artifacts, evidence, cases or stages");
+  assert.equal(details.length, 0);
   const cancel = rows.first().getByRole("button", { name: /Anuluj uruchomienie/ });
   await cancel.click();
   await expect(page.getByRole("dialog")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(cancel).toBeFocused();
+  // A row summary must not masquerade as the full run when loading details fails.
+  await page.route("**/api/runs/" + oldest, route => route.fulfill({
+    status: 503, json: { error: "Przebieg chwilowo niedostępny" },
+  }), { times: 1 });
   await rows.first().locator(".tl-run-row__open").press("Enter");
+  const alert = page.getByTestId("queue-view").getByRole("alert");
+  await expect(alert).toContainText("Przebieg chwilowo niedostępny");
+  await expect(page.getByTestId("run-pipeline-view")).toHaveCount(0);
+  await alert.getByRole("button", { name: "Spróbuj ponownie" }).click();
   await expect(page.getByTestId("run-pipeline-view")).toHaveAttribute("data-run-id", oldest, { timeout: 15000 });
   assert.equal(new URL(page.url()).searchParams.get("run"), oldest);
+  assert.equal(details.length, 2);
+  const listRequests = requests.length;
   await page.reload();
   await expect(page.getByTestId("run-pipeline-view")).toHaveAttribute("data-run-id", oldest, { timeout: 15000 });
   await expect(page.getByTestId("pipeline-verdict-badge")).toHaveText("W kolejce");
+  assert.equal(requests.length, listRequests, "Deep links should fetch the selected run without the queue");
   const chrome = page.locator(".tl-browser-monitor__chrome");
   assert.ok(await chrome.evaluate(el => Array.from(el.children).every(child =>
     child.getBoundingClientRect().right <= el.getBoundingClientRect().right &&

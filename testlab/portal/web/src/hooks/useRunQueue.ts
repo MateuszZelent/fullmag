@@ -122,40 +122,42 @@ function latestRun(a: LabRunRecord | undefined | null, b: LabRunRecord | undefin
   return a && (!b || a.updated_at > b.updated_at) ? a : b ?? null;
 }
 
-export function useRunQueue(enabled: boolean, active: boolean, search: string, selectedId: string | null) {
+export function useRunQueue({ enabled, active, docked, search, selectedId }: {
+  enabled: boolean; active: boolean; docked: boolean; search: string; selectedId: string | null;
+}) {
   const [mode, setMode] = useState<ScenarioMode | undefined>();
   const query = search.trim();
   const position = usePagePosition(JSON.stringify([query, mode]));
   const [revision, setRevision] = useState(0);
-  const recent = usePage(enabled, {});
-  const browsing = active && !!(position.cursor || query || mode);
-  const filtered = usePage(enabled && browsing, { query, mode, cursor: position.cursor });
+  const listing = enabled && active && !selectedId;
+  const browsing = listing && !!(position.cursor || query || mode);
+  const recent = usePage((enabled && docked) || (listing && !browsing), {});
+  const filtered = usePage(browsing, { query, mode, cursor: position.cursor });
   const page = browsing ? filtered : recent;
   const [pinned, setPinned] = useState<LabRunRecord | null>(null);
   const [failure, setFailure] = useState<{ id: string; message: string } | null>(null);
-  const selectedInPage = selectedId ? latestRun(
-    recent.data.runs.find(row => row.lab_run_id === selectedId),
-    page.data.runs.find(row => row.lab_run_id === selectedId),
-  ) : null;
-  const selected = latestRun(pinned?.lab_run_id === selectedId ? pinned : null, selectedInPage);
-  const missing = enabled && active && selectedId && !selected ? selectedId : null;
+  // Page summaries deliberately omit stage, artifact and evidence details.
+  // Never feed them back into an open run, even at the same updated_at.
+  const activeId = enabled && active ? selectedId : null;
+  const selected = pinned?.lab_run_id === activeId ? pinned : null;
   useEffect(() => {
-    if (!enabled) setPinned(null);
+    setPinned(old => old?.lab_run_id === activeId ? old : null);
     setFailure(null);
-    if (!missing) return;
+    if (!activeId) return;
     const controller = new AbortController();
-    void testlabApi.getRun(missing, controller.signal).then(run => {
-      if (!controller.signal.aborted) setPinned(old => latestRun(old?.lab_run_id === missing ? old : null, run));
+    void testlabApi.getRun(activeId, controller.signal).then(run => {
+      if (run.lab_run_id !== activeId) throw new Error("Hub zwrócił inną próbę. Odśwież dane.");
+      if (!controller.signal.aborted) setPinned(old => latestRun(old?.lab_run_id === activeId ? old : null, run));
     }).catch(error => {
       if (!controller.signal.aborted) setFailure({
-        id: missing, message: error instanceof Error ? error.message : "Nie udało się odczytać uruchomienia.",
+        id: activeId, message: error instanceof Error ? error.message : "Nie udało się odczytać uruchomienia.",
       });
     });
     return () => controller.abort();
-  }, [enabled, missing, revision]);
+  }, [activeId, revision]);
 
   const selection = useRef<string | null>(null);
-  selection.current = enabled && active ? selectedId : null;
+  selection.current = activeId;
   const refreshRecent = recent.refresh;
   const refreshFiltered = filtered.refresh;
   const refresh = useCallback(() => {
@@ -177,8 +179,9 @@ export function useRunQueue(enabled: boolean, active: boolean, search: string, s
     ...page,
     recent: recent.data.runs,
     recentError: recent.error,
+    recentPending: recent.pending,
     selected,
-    selectedError: missing && failure?.id === missing ? failure.message : null,
+    selectedError: activeId && failure?.id === activeId ? failure.message : null,
     refresh,
     onRunUpdated,
     mode,

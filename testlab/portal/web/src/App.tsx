@@ -248,8 +248,10 @@ export function App() {
     authStatus && authStatus.auth_mode === "github_oauth" && !authStatus.authenticated,
   );
   const isAuthReady = !authLoading && !authInitFailed && Boolean(authStatus) && !isAuthLocked;
-  const needsRuns = centerTab === "queue" || (layout.bottomExpanded && bottomTab === "queue");
-  const queue = useRunQueue(isAuthReady && needsRuns, centerTab === "queue", runSearch, selectedRunId);
+  const queue = useRunQueue({
+    enabled: isAuthReady, active: centerTab === "queue", docked: layout.bottomExpanded && bottomTab === "queue",
+    search: runSearch, selectedId: selectedRunId,
+  });
   const { recent: runs, selected: selectedRun, onRunUpdated: patchRun, refresh: refreshRuns } = queue;
   const studyRuns = useStudyRuns(
     isAuthReady && studioOpen ? selectedScenario?.scenario_id ?? null : null, selectedVersionId,
@@ -1847,6 +1849,7 @@ export function App() {
           workersReady={workersReady}
           runs={runs}
           pendingCount={status?.counts.queue_pending}
+          runsPending={queue.recentPending}
           error={queue.recentError}
           workers={workers}
           onSelectTab={setBottomTab}

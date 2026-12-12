@@ -30,6 +30,7 @@ export interface BottomDockProps {
   readonly refreshRevision: number;
   readonly workersReady: boolean;
   readonly runs: readonly LabRunRecord[];
+  readonly runsPending: boolean;
   readonly workers: readonly WorkerRegistrationRecord[];
   readonly onSelectTab: (tab: BottomDockTabId) => void;
   readonly onToggleExpanded: () => void;
@@ -145,6 +146,7 @@ export function BottomDock(props: BottomDockProps) {
             <EventLog stream={props.stream} refreshRevision={props.refreshRevision} onSelectRun={props.onSelectRun} />
           ) : props.activeTab === "queue" ? (
             props.error ? <p role="alert">Nie udało się odświeżyć kolejki. {props.error}</p> :
+            props.runsPending && props.runs.length === 0 ? <p role="status">Pobieranie kolejki…</p> :
             props.runs.length === 0 ? (
               <p style={{ margin: 0, fontSize: 12, color: "var(--fm-text-muted)" }}>
                 Kolejka jest pusta.

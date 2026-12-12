@@ -34,7 +34,7 @@ Portal dostępny jest pod jednym wewnętrznym adresem:
 - Adres badania wskazuje scenariusz, wersję i widok. Można wrócić do nich przez historię przeglądarki lub po logowaniu. Szkic pozostaje lokalny do zapisu. Przed opuszczeniem edytowanego widoku portal pyta o odrzucenie zmian.
 - W Studio sprawdź źródła i kryteria. Przy tworzeniu wersji portal przenosi również pliki towarzyszące z pakietu. Jeśli zawartości poprzedniej wersji nie da się ustalić jednoznacznie, zapis zostaje zablokowany.
 - Przed startem wybierz cel rewizji. Lokalne źródła identyfikuje para złożona ze stacji oraz kopii roboczej. W widoku wariantów sprawdź plan i przyczyny zablokowania kombinacji. W macierzy regresji potwierdzenie dotyczy widocznych scenariuszy.
-- Kolejka pokazuje po 50 uruchomień. Wyszukiwanie obejmuje całą historię. Szczegóły uruchomienia można otworzyć też z dziennika w dolnym panelu. Inspektor pokazuje przypiętą wersję i rozróżnia rewizję docelową od potwierdzonej. Przed ponowieniem sprawdź parametry osobnej próby w oknie potwierdzenia.
+- Kolejka pobiera po 50 podsumowań. Wyszukiwanie obejmuje całą historię. Szczegóły etapów i dowody są pobierane po wybraniu uruchomienia. Szczegóły uruchomienia można otworzyć też z dziennika w dolnym panelu. Inspektor pokazuje przypiętą wersję i rozróżnia rewizję docelową od potwierdzonej. Przed ponowieniem sprawdź parametry osobnej próby w oknie potwierdzenia.
 
 ## Weryfikacja i testy
 

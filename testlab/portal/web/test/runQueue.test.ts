@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import type { LabRunRecord } from "@testlab/contracts";
+import { testlabApi } from "../src/api/client.ts";
 import { createRunPageFeed, patchRunPage, queueStatus, RUN_PAGE_SIZE } from "../src/model/runQueue.ts";
 
 function row(id: string, time = "10:00:00", state = "running"): LabRunRecord {
@@ -10,6 +11,25 @@ function row(id: string, time = "10:00:00", state = "running"): LabRunRecord {
     scenario_id: "study", version_id: "study@v1", mode: "solver_headless", environment_id: "worker-1",
   } as LabRunRecord;
 }
+
+test("the queue requests summaries and sends search, scope and opaque cursors unchanged", async t => {
+  const reply = { runs: [row("a")], next_cursor: null, limit: 50 };
+  const cursor = "2026-01-02T03:04:05.000Z|run_1";
+  const request = t.mock.method(globalThis, "fetch", async (input: string) => {
+    const url = new URL(input, "http://localhost");
+    assert.equal(url.pathname, "/api/runs");
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      view: "summary", limit: "50", cursor, mode: "solver_headless", q: "sha%_+",
+      scenario_id: "study", version_id: "study@v1",
+    });
+    return Response.json(reply);
+  });
+  const result = await testlabApi.listRunPage({
+    limit: RUN_PAGE_SIZE, query: "sha%_+", mode: "solver_headless", cursor, scenarioId: "study", versionId: "study@v1",
+  });
+  assert.equal(request.mock.callCount(), 1);
+  assert.deepEqual(result, reply);
+});
 
 test("a delayed GET cannot undo SSE, even on the first load or after a refresh", () => {
   const feed = createRunPageFeed({});

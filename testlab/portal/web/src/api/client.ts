@@ -19,6 +19,7 @@ import type {
   LabRunRecord,
   Mx3TranslateResponse,
   OracleReferenceResponse,
+  PaginatedRunsResponse,
   PipelineRunRecord,
   PlannerCapabilityCell,
   PortalStatusSnapshot,
@@ -449,8 +450,8 @@ export const testlabApi = {
     query?: string;
     cursor?: string | null;
     signal?: AbortSignal;
-  }): Promise<{ runs: LabRunRecord[]; next_cursor: string | null }> {
-    const search = new URLSearchParams({ limit: String(params.limit), view: "full" });
+  }): Promise<PaginatedRunsResponse> {
+    const search = new URLSearchParams({ limit: String(params.limit), view: "summary" });
     if (params?.mode) search.set("mode", params.mode);
     if (params.query) search.set("q", params.query);
     if (params.scenarioId) search.set("scenario_id", params.scenarioId);
