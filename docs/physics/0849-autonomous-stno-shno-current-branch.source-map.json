@@ -42,6 +42,8 @@
       ],
       "sources": [
         "llgs-rhs",
+        "orbit-certificate",
+        "radial-torque-test",
         "fixed-current",
         "p1-example"
       ]
@@ -69,7 +71,8 @@
       "sources": [
         "cpp-helper",
         "native-cpp-kernel",
-        "cpp-oracle-test"
+        "cpp-oracle-test",
+        "material-ms-test"
       ]
     },
     {
@@ -157,6 +160,7 @@
       "sources": [
         "orbit-certificate",
         "cpp-oracle-test",
+        "power-tolerance-test",
         "p1-example"
       ]
     },
@@ -493,7 +497,7 @@
       "id": "llgs-rhs",
       "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py",
       "symbol": "_gilbert_rhs",
-      "responsibility": "Jawna prawa strona LLGS i styczne rzutowanie wyniku na S2."
+      "responsibility": "Jawna trójskładowa prawa strona LLGS bez projekcji radialnej."
     },
     {
       "id": "sphere-chart",
@@ -511,7 +515,7 @@
       "id": "orbit-certificate",
       "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py",
       "symbol": "_certify_orbit",
-      "responsibility": "Pełny przesunięty residuum LLGS, fundamentalny okres i bilans mocy."
+      "responsibility": "Nieprojektowane trójskładowe residuum LLGS, styczność callbacku momentu, okres fundamentalny i bilans mocy."
     },
     {
       "id": "fixed-current",
@@ -541,7 +545,7 @@
       "id": "cpp-helper",
       "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py",
       "symbol": "class SlonczewskiCPP",
-      "responsibility": "Gilbert-converted CPP STT v2 z signed current i lokalnymi wagami napędu."
+      "responsibility": "Gilbert-converted CPP STT v2 z signed current, lokalnymi wagami napędu i stałymi zgodnymi z natywnym FEM."
     },
     {
       "id": "native-cpp-kernel",
@@ -553,7 +557,7 @@
       "id": "cpp-oracle-test",
       "path": "packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py",
       "symbol": "test_cpp_stno_oracle_has_expected_signed_current_frequency_and_power",
-      "responsibility": "Analityczna kotwica makrospinowa ze znakiem prądu, omega, LLGS i mocą."
+      "responsibility": "Analityczna kotwica makrospinowa ze znakiem prądu, omega, LLGS i mocą przy żądanym progu 1e-10."
     },
     {
       "id": "branch-test",
@@ -564,8 +568,26 @@
     {
       "id": "fold-test",
       "path": "packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py",
-      "symbol": "test_palc_crosses_current_fold_in_separate_axisymmetric_fixture",
-      "responsibility": "Przejście PALC przez fold podpisanego prądu w odrębnym polu osiowym."
+      "symbol": "test_palc_resolves_the_analytic_axisymmetric_current_fold",
+      "responsibility": "Monotoniczna współrzędna orbity, analityczne J(m_z) i zbieżność interpolowanego folda po zmniejszeniu kroku PALC."
+    },
+    {
+      "id": "radial-torque-test",
+      "path": "packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py",
+      "symbol": "test_certificate_rejects_radial_component_at_tiny_spin_volume_weight",
+      "responsibility": "Odrzuca radialny składnik callbacku w spinie o małej wadze MsV, którego średnia ważona mogłaby ukryć."
+    },
+    {
+      "id": "material-ms-test",
+      "path": "packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py",
+      "symbol": "test_builtin_cpp_and_sot_reject_saturation_magnetization_mismatch",
+      "responsibility": "Sprawdza zgodność Ms wbudowanego CPP/SOT z materiałem użytym w bilansie."
+    },
+    {
+      "id": "power-tolerance-test",
+      "path": "packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py",
+      "symbol": "test_power_tolerance_drives_the_cpp_corrector_to_requested_1e_10",
+      "responsibility": "Sprawdza, że tolerancja korektora respektuje żądany bilans mocy 1e-10."
     },
     {
       "id": "chart-step-test",
@@ -615,7 +637,7 @@
         "type": "Callable[[FloatArray, float, FloatArray, float, FloatArray], FloatArray]",
         "default": "required",
         "si_unit": "\\mathrm{s^{-1}}",
-        "validation": "Kształt magnetyzacji, skończone wartości i konwencja po konwersji Gilberta.",
+        "validation": "Kształt magnetyzacji, skończone wartości i konwencja po konwersji Gilberta; maksymalny po fazach i spinach stosunek $\\frac{\\lvert\\mathbf m\\cdot\\boldsymbol\\tau_J\\rvert}{\\lVert\\boldsymbol\\tau_J\\rVert}$ nie przekracza `max(128 * np.finfo(float).eps, min(1e-10, residual_rtol))`; dla zerowego momentu stosunek wynosi zero.",
         "meaning": "Bezpośredni moment STT/SOT jako wkład do dmdt.",
         "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
         "problem_ir": "None: offline analysis API, no simulation IR."
@@ -685,8 +707,8 @@
         "type": "float or FloatArray",
         "default": "required",
         "si_unit": "\\mathrm{A\\,m^{-1}}",
-        "validation": "Skalar albo wektor długości N; wartości skończone i dodatnie.",
-        "meaning": "Magnetyzacja nasycenia używana w bilansie mocy.",
+        "validation": "Skalar albo wektor długości N; wartości skończone i dodatnie. Wartości wbudowanego CPP/SOT muszą być zgodne po rozwinięciu skalarów.",
+        "meaning": "Magnetyzacja nasycenia używana w momentach wbudowanych i bilansie mocy.",
         "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
         "problem_ir": "None: offline analysis API, no simulation IR."
       },
@@ -746,7 +768,7 @@
         "default": "1e-6",
         "si_unit": "1",
         "validation": "Skończona wartość w (0,1).",
-        "meaning": "Próg względnej niezgodności średniego bilansu mocy.",
+        "meaning": "Żądany próg względnej niezgodności średniego bilansu; zaostrza tolerancję korektora i jest sprawdzany na pełnej orbicie.",
         "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
         "problem_ir": "None: offline analysis API, no simulation IR."
       },
@@ -825,7 +847,7 @@
         "type": "float or FloatArray",
         "default": "required",
         "si_unit": "\\mathrm{A\\,m^{-1}}",
-        "validation": "Dodatni, skończony skalar albo wektor spinów.",
+        "validation": "Dodatni, skończony skalar albo wektor spinów; zgodny z parametrem solvera po rozwinięciu.",
         "meaning": "Lokalna magnetyzacja nasycenia we współczynniku prądowym.",
         "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
         "problem_ir": "None: offline analysis API, no simulation IR."
@@ -905,7 +927,7 @@
         "type": "float or FloatArray",
         "default": "required",
         "si_unit": "\\mathrm{A\\,m^{-1}}",
-        "validation": "Dodatni, skończony skalar albo wektor spinów.",
+        "validation": "Dodatni, skończony skalar albo wektor spinów; zgodny z parametrem solvera po rozwinięciu.",
         "meaning": "Lokalna magnetyzacja nasycenia we współczynniku prądowym.",
         "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
         "problem_ir": "None: offline analysis API, no simulation IR."

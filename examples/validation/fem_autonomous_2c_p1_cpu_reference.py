@@ -4,12 +4,14 @@
 import json
 
 import numpy as np
-from scipy.constants import elementary_charge, hbar
 from scipy.integrate import solve_ivp
 
 from fullmag.analysis.nonlinear_autonomous_oscillators import solve_autonomous_current_orbit
 
-MU0 = 4e-7 * np.pi
+# Match the constants used by the native FEM CPP v2 and prescribed SOT kernels.
+MU0 = 1.2566370614359173e-6
+HBAR = 1.054571817e-34
+ELEMENTARY_CHARGE = 1.602176634e-19
 MS = 8.0e5
 AEX = 1.3e-11
 GAMMA = 2.211e5
@@ -47,7 +49,7 @@ def _efficiency(m: np.ndarray) -> np.ndarray:
 
 
 def cpp_torque(m, signed_current, alpha, gamma, _phase):
-    coefficient = signed_current * hbar * gamma / (elementary_charge * MU0 * MS * THICKNESS)
+    coefficient = signed_current * HBAR * gamma / (ELEMENTARY_CHARGE * MU0 * MS * THICKNESS)
     cross_p = np.cross(m, POLARIZER)
     return (coefficient * _efficiency(m) / (1.0 + alpha**2))[..., None] * (
         np.cross(m, cross_p) - alpha[..., None] * cross_p
@@ -69,8 +71,8 @@ def check_fem_p1_autonomous_orbit() -> dict[str, float]:
     seed = np.repeat(initial_cone[:, None, :], spins, axis=1)
     h_z = float(np.average(BIAS, weights=spin_volumes)) + H_K * np.cos(cone)
     nominal_current = (
-        -ALPHA * elementary_charge * MU0 * MS * THICKNESS * h_z
-        / (hbar * float(_efficiency(initial_cone[0])))
+        -ALPHA * ELEMENTARY_CHARGE * MU0 * MS * THICKNESS * h_z
+        / (HBAR * float(_efficiency(initial_cone[0])))
     )
 
     def effective_field(m, _phase):
@@ -94,8 +96,8 @@ def check_fem_p1_autonomous_orbit() -> dict[str, float]:
         field = effective_field(m, phase_at_time)
         # Invert the Gilbert operator directly using the precession and CPP
         # torque, independent of the HBM coordinates and torque mixing.
-        torque_scale = nominal_current * hbar * GAMMA / (
-            elementary_charge * MU0 * MS * THICKNESS
+        torque_scale = nominal_current * HBAR * GAMMA / (
+            ELEMENTARY_CHARGE * MU0 * MS * THICKNESS
         )
         torque = -GAMMA * np.cross(m, field) + (
             torque_scale * _efficiency(m)

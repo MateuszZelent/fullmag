@@ -8,10 +8,14 @@ from typing import Callable
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
-from scipy.constants import elementary_charge, hbar, mu_0
 from scipy.optimize import minimize_scalar
 
 from fullmag.analysis.nonlinear_eigenmodes import _project, _synthesize, _trig_basis
+
+# Match the constants used by the native FEM CPP v2 and prescribed SOT kernels.
+_ELEMENTARY_CHARGE_C = 1.602176634e-19
+_HBAR_J_S = 1.054571817e-34
+_MU0_H_PER_M = 1.2566370614359173e-6
 
 FloatArray = NDArray[np.float64]
 EffectiveField = Callable[[FloatArray, FloatArray], FloatArray]
@@ -135,8 +139,8 @@ class SlonczewskiCPP:
             (lam_sq + 1.0) + (lam_sq - 1.0) * m_dot_p
         )
         prefactor = (
-            current * drive_b * hbar * gamma0
-            / (elementary_charge * mu_0 * ms_b * self.free_layer_thickness_m)
+            current * drive_b * _HBAR_J_S * gamma0
+            / (_ELEMENTARY_CHARGE_C * _MU0_H_PER_M * ms_b * self.free_layer_thickness_m)
         )
         inv_gilbert = 1.0 / (1.0 + alpha_b**2)
         damping_like = prefactor * (
@@ -220,8 +224,8 @@ class SpinHallSOT:
         if not np.isfinite(current) or not np.isfinite(gamma0) or gamma0 <= 0.0:
             raise ValueError("current density must be finite and gamma0 must be positive")
 
-        prefactor = gamma0 * hbar * current * weights / (
-            2.0 * mu_0 * elementary_charge * ms * self.free_layer_thickness_m
+        prefactor = gamma0 * _HBAR_J_S * current * weights / (
+            2.0 * _MU0_H_PER_M * _ELEMENTARY_CHARGE_C * ms * self.free_layer_thickness_m
         )
         omega_dl = prefactor * self.damping_like_efficiency
         omega_fl = prefactor * self.field_like_efficiency
@@ -377,6 +381,18 @@ def _prepare_problem(
         spin_count, positive=True,
     )
     volumes = _spin_vector(spin_volumes_m3, "spin_volumes_m3", spin_count, positive=True)
+    if isinstance(direct_torque, (SlonczewskiCPP, SpinHallSOT)):
+        torque_ms = _spin_vector(
+            direct_torque.saturation_magnetization_a_per_m,
+            "direct_torque.saturation_magnetization_a_per_m",
+            spin_count,
+            positive=True,
+        )
+        if not np.array_equal(torque_ms, ms_values):
+            raise ValueError(
+                "built-in direct_torque saturation_magnetization_a_per_m must match "
+                "the solver value after scalar expansion"
+            )
     moment_weights = ms_values * volumes
     total_weight = float(np.sum(moment_weights))
     if not np.isfinite(total_weight) or total_weight <= 0.0:
@@ -450,16 +466,23 @@ def _evaluate_direct_torque(
     return torque
 
 
-def _gilbert_rhs(problem: _Problem, m: FloatArray, phase: FloatArray, current: float) -> FloatArray:
-    """Evaluate explicit LLG and the already Gilbert-converted current torque."""
-    field = _evaluate_field(problem, m, phase)
-    torque = _evaluate_direct_torque(problem, m, current, phase)
+def _gilbert_rhs_from_values(
+    problem: _Problem, m: FloatArray, field: FloatArray, torque: FloatArray,
+) -> FloatArray:
+    """Evaluate the unprojected three-component LLGS right-hand side."""
     alpha = problem.alpha[None, :, None]
     precession = np.cross(m, field)
-    rhs = -problem.gamma0_m_per_a_s / (1.0 + alpha**2) * (
+    return -problem.gamma0_m_per_a_s / (1.0 + alpha**2) * (
         precession + alpha * np.cross(m, precession)
     ) + torque
-    return rhs - np.sum(m * rhs, axis=-1, keepdims=True) * m
+
+
+def _gilbert_rhs(problem: _Problem, m: FloatArray, phase: FloatArray, current: float) -> FloatArray:
+    """Evaluate explicit LLG and the already Gilbert-converted current torque."""
+    return _gilbert_rhs_from_values(
+        problem, m, _evaluate_field(problem, m, phase),
+        _evaluate_direct_torque(problem, m, current, phase),
+    )
 
 
 def _phase_condition(q: FloatArray, gauge: FloatArray, problem: _Problem) -> float:
@@ -636,14 +659,37 @@ def _certify_orbit(
     m, differential = _chart_differential(q, problem.reference_m, problem.tangent_frame)
     m_phase_derivative = np.einsum("pnci,pni->pnc", differential, qp)
     velocity = frequency * m_phase_derivative
-    rhs = _gilbert_rhs(problem, m, problem.validation_phase_rad, current)
-    defect = velocity - rhs
 
     def weighted_rms(values: FloatArray) -> float:
         spin_sq = np.sum(values**2, axis=-1)
         phase_sq = np.sum(spin_sq * problem.spin_weights[None, :], axis=-1)
         return float(np.sqrt(np.mean(phase_sq)))
 
+    field = _evaluate_field(problem, m, problem.validation_phase_rad)
+    torque = _evaluate_direct_torque(problem, m, current, problem.validation_phase_rad)
+    torque_norm = np.linalg.norm(torque, axis=-1)
+    radial_torque = np.abs(np.sum(m * torque, axis=-1))
+    relative_radial_torque = np.divide(
+        radial_torque,
+        torque_norm,
+        out=np.zeros_like(radial_torque),
+        where=torque_norm > 0.0,
+    )
+    maximum_relative_radial_torque = float(np.max(relative_radial_torque))
+    tangency_rtol = max(
+        128.0 * np.finfo(float).eps, min(1e-10, problem.residual_rtol),
+    )
+    if (
+        not np.isfinite(maximum_relative_radial_torque)
+        or maximum_relative_radial_torque > tangency_rtol
+    ):
+        raise OrbitConvergenceError(
+            "direct_torque is not tangent to the unit-sphere constraint: "
+            f"maximum pointwise relative radial component "
+            f"{maximum_relative_radial_torque:.3e} exceeds {tangency_rtol:.3e}"
+        )
+    rhs = _gilbert_rhs_from_values(problem, m, field, torque)
+    defect = velocity - rhs
     relative_residual = weighted_rms(defect) / max(
         weighted_rms(velocity), weighted_rms(rhs), np.finfo(float).tiny,
     )
@@ -652,15 +698,13 @@ def _certify_orbit(
             f"full off-grid LLGS residual {relative_residual:.3e} exceeds "
             f"{problem.residual_rtol:.3e}"
         )
-    field = _evaluate_field(problem, m, problem.validation_phase_rad)
-    torque = _evaluate_direct_torque(problem, m, current, problem.validation_phase_rad)
     field_cross_sq = np.sum(np.cross(m, field) ** 2, axis=-1)
     damping = problem.gamma0_m_per_a_s * problem.alpha / (1.0 + problem.alpha**2)
     moment_volume = problem.saturation_magnetization * problem.spin_volumes
-    p_g = -mu_0 * np.mean(np.sum(
+    p_g = -_MU0_H_PER_M * np.mean(np.sum(
         field_cross_sq * (moment_volume * damping)[None, :], axis=1,
     ))
-    p_j = -mu_0 * np.mean(np.sum(
+    p_j = -_MU0_H_PER_M * np.mean(np.sum(
         np.sum(field * torque, axis=-1) * moment_volume[None, :], axis=1,
     ))
     power_scale = max(abs(float(p_g)), abs(float(p_j)), np.finfo(float).tiny)
@@ -699,7 +743,7 @@ def _solve_fixed_current(
     if not np.isfinite(frequency_scale) or frequency_scale <= 0.0:
         raise ValueError("frequency_seed_rad_s must be positive and finite")
     shape = seed_coefficients.shape
-    projected_tolerance = min(1e-10, 0.01 * problem.residual_rtol)
+    projected_tolerance = min(1e-10, 0.01 * problem.residual_rtol, 0.01 * problem.power_balance_rtol)
 
     def residual(state: FloatArray) -> FloatArray:
         frequency = float(state[-1] * frequency_scale)
@@ -913,7 +957,7 @@ def continue_autonomous_current_branch(
     x1 = _branch_state(anchor1, omega_scale, current_scale)
     tangent = _normalize_tangent(x1 - x0, shape, problem.spin_weights)
     points, accepted_steps = [anchor0, anchor1], []
-    tolerance = min(1e-10, 0.01 * problem.residual_rtol)
+    tolerance = min(1e-10, 0.01 * problem.residual_rtol, 0.01 * problem.power_balance_rtol)
 
     for _ in range(continuation_steps):
         step, accepted, accepted_state = requested_step, None, None

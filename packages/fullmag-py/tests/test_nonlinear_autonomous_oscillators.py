@@ -58,8 +58,7 @@ def cpp_torque(drive_weights=1.0):
     )
 
 
-def current_for_cone(theta, h0, h2, h4=0.0):
-    mz = np.cos(theta)
+def current_for_mz(mz, h0, h2, h4=0.0):
     hz = h0 + h2 * mz + h4 * mz**2
     g = POLARIZATION * LAMBDA**2 / (
         LAMBDA**2 + 1.0 - (LAMBDA**2 - 1.0) * mz
@@ -67,7 +66,14 @@ def current_for_cone(theta, h0, h2, h4=0.0):
     return -ALPHA * ELEMENTARY_CHARGE * MU0 * MS * THICKNESS * hz / (HBAR * g)
 
 
-def solve_anchor(theta, current, *, h0=6.0e4, h2=4.0e4, h4=0.0):
+def current_for_cone(theta, h0, h2, h4=0.0):
+    return current_for_mz(np.cos(theta), h0, h2, h4)
+
+
+def solve_anchor(
+    theta, current, *, h0=6.0e4, h2=4.0e4, h4=0.0,
+    power_balance_rtol=1e-6,
+):
     phase = 2.0 * np.pi * np.arange(64) / 64
     hz = h0 + h2 * np.cos(theta) + h4 * np.cos(theta) ** 2
     return solve_autonomous_current_orbit(
@@ -82,6 +88,7 @@ def solve_anchor(theta, current, *, h0=6.0e4, h2=4.0e4, h4=0.0):
         saturation_magnetization_a_per_m=MS,
         spin_volumes_m3=VOLUME,
         harmonics=1,
+        power_balance_rtol=power_balance_rtol,
     )
 
 
@@ -89,7 +96,7 @@ def test_cpp_stno_oracle_has_expected_signed_current_frequency_and_power():
     theta = np.deg2rad(30.0)
     h0, h2 = 6.0e4, 4.0e4
     current = current_for_cone(theta, h0, h2)
-    orbit = solve_anchor(theta, current, h0=h0, h2=h2)
+    orbit = solve_anchor(theta, current, h0=h0, h2=h2, power_balance_rtol=1e-10)
 
     assert current == pytest.approx(-7.8119e9, rel=2e-5)
     assert orbit.current_density_a_per_m2 == current
@@ -146,41 +153,158 @@ def test_two_independently_solved_anchors_continue_the_current_branch():
     assert all(point.relative_llgs_residual < 1e-8 for point in branch.points)
 
 
-def test_palc_crosses_current_fold_in_separate_axisymmetric_fixture():
+def test_palc_resolves_the_analytic_axisymmetric_current_fold():
     h0, h2, h4 = 6.0e4, 4.0e4, 1.0e4
     theta0, theta1 = np.deg2rad([60.0, 80.0])
     current0 = current_for_cone(theta0, h0, h2, h4)
     current1 = current_for_cone(theta1, h0, h2, h4)
     phase = 2.0 * np.pi * np.arange(64) / 64
-    branch = continue_autonomous_current_branch(
-        axial_field(h0, h2, h4),
-        cpp_torque(),
-        seed_m=cone_seed(theta0, phase),
-        second_seed_m=cone_seed(theta1, phase),
-        reference_m=[[0.0, 0.0, 1.0]],
-        gamma0_m_per_a_s=GAMMA0,
-        alpha=ALPHA,
-        current_density_a_per_m2=current0,
-        second_current_density_a_per_m2=current1,
-        frequency_seed_rad_s=GAMMA0 * (
-            h0 + h2 * np.cos(theta0) + h4 * np.cos(theta0) ** 2
-        ),
-        second_frequency_seed_rad_s=GAMMA0 * (
-            h0 + h2 * np.cos(theta1) + h4 * np.cos(theta1) ** 2
-        ),
-        saturation_magnetization_a_per_m=MS,
-        spin_volumes_m3=VOLUME,
-        harmonics=1,
-        continuation_steps=5,
-        arclength_step=0.08,
+
+    def continue_branch(step, count):
+        return continue_autonomous_current_branch(
+            axial_field(h0, h2, h4),
+            cpp_torque(),
+            seed_m=cone_seed(theta0, phase),
+            second_seed_m=cone_seed(theta1, phase),
+            reference_m=[[0.0, 0.0, 1.0]],
+            gamma0_m_per_a_s=GAMMA0,
+            alpha=ALPHA,
+            current_density_a_per_m2=current0,
+            second_current_density_a_per_m2=current1,
+            frequency_seed_rad_s=GAMMA0 * (
+                h0 + h2 * np.cos(theta0) + h4 * np.cos(theta0) ** 2
+            ),
+            second_frequency_seed_rad_s=GAMMA0 * (
+                h0 + h2 * np.cos(theta1) + h4 * np.cos(theta1) ** 2
+            ),
+            saturation_magnetization_a_per_m=MS,
+            spin_volumes_m3=VOLUME,
+            harmonics=1,
+            continuation_steps=count,
+            arclength_step=step,
+        )
+
+    def certify_branch_and_estimate_fold(branch):
+        orbit_coordinate = np.array([
+            np.mean(point.magnetization(0.0)[:, 2]) for point in branch.points
+        ])
+        signed_currents = np.array([point.current_density_a_per_m2 for point in branch.points])
+        assert np.all(np.diff(orbit_coordinate) < 0.0)
+        np.testing.assert_allclose(
+            signed_currents,
+            current_for_mz(orbit_coordinate, h0, h2, h4),
+            rtol=2e-9,
+            atol=1e-6,
+        )
+        increments = np.diff(signed_currents)
+        assert np.any(increments < 0.0)
+        assert np.any(increments > 0.0)
+        assert all(point.relative_llgs_residual < 1e-8 for point in branch.points)
+        assert all(point.relative_power_imbalance < 1e-6 for point in branch.points)
+
+        fold_index = int(np.argmin(signed_currents))
+        assert 0 < fold_index < len(branch.points) - 1
+        fit = np.polyfit(
+            orbit_coordinate[fold_index - 1:fold_index + 2] - orbit_coordinate[fold_index],
+            signed_currents[fold_index - 1:fold_index + 2],
+            deg=2,
+        )
+        assert fit[0] > 0.0
+        fold_mz = orbit_coordinate[fold_index] - fit[1] / (2.0 * fit[0])
+        fold_current = np.polyval(fit, fold_mz - orbit_coordinate[fold_index])
+        return float(fold_mz), float(fold_current)
+
+    lambda_sq = LAMBDA**2
+    current_numerator = np.polynomial.polynomial.polymul(
+        [h0, h2, h4], [lambda_sq + 1.0, -(lambda_sq - 1.0)],
+    )
+    derivative = np.polynomial.polynomial.polyder(current_numerator)
+    fold_roots = np.polynomial.polynomial.polyroots(derivative)
+    physical_roots = [root.real for root in fold_roots if abs(root.imag) < 1e-12 and -1.0 < root.real < 1.0]
+    assert len(physical_roots) == 1
+    analytic_fold_mz = float(physical_roots[0])
+    analytic_fold_current = float(current_for_mz(analytic_fold_mz, h0, h2, h4))
+
+    coarse_fold = certify_branch_and_estimate_fold(continue_branch(0.04, 10))
+    fine_fold = certify_branch_and_estimate_fold(continue_branch(0.02, 20))
+    assert abs(fine_fold[0] - analytic_fold_mz) < 0.25 * abs(coarse_fold[0] - analytic_fold_mz)
+    assert abs(fine_fold[1] - analytic_fold_current) < 0.25 * abs(coarse_fold[1] - analytic_fold_current)
+    assert abs(fine_fold[0] - analytic_fold_mz) < 1e-3
+    assert abs(fine_fold[1] - analytic_fold_current) / abs(analytic_fold_current) < 1e-5
+
+
+def test_power_tolerance_drives_the_cpp_corrector_to_requested_1e_10():
+    theta = np.deg2rad(30.0)
+    h0, h2 = 6.0e4, 4.0e4
+    current = current_for_cone(theta, h0, h2)
+    orbit = solve_anchor(
+        np.deg2rad(31.0), current, h0=h0, h2=h2,
+        power_balance_rtol=1e-10,
     )
 
-    signed_currents = np.array([point.current_density_a_per_m2 for point in branch.points])
-    increments = np.diff(signed_currents)
-    assert np.any(increments < 0.0)
-    assert np.any(increments > 0.0)
-    assert all(point.relative_llgs_residual < 1e-8 for point in branch.points)
-    assert all(point.relative_power_imbalance < 1e-6 for point in branch.points)
+    assert orbit.relative_power_imbalance <= 1e-10
+    phase = np.linspace(0.0, 2.0 * np.pi, 17, endpoint=False)
+    np.testing.assert_allclose(
+        orbit.magnetization(phase), cone_seed(theta, phase), rtol=0.0, atol=2e-9,
+    )
+
+
+def test_builtin_cpp_and_sot_reject_saturation_magnetization_mismatch():
+    phase = 2.0 * np.pi * np.arange(64) / 64
+    seed = cone_seed(np.deg2rad(30.0), phase)
+    torques = (
+        cpp_torque(),
+        SpinHallSOT(
+            saturation_magnetization_a_per_m=MS,
+            free_layer_thickness_m=THICKNESS,
+            spin_polarization=(0.0, 0.0, 1.0),
+            damping_like_efficiency=0.2,
+        ),
+    )
+    for torque in torques:
+        with pytest.raises(ValueError, match="must match the solver value"):
+            solve_autonomous_current_orbit(
+                axial_field(6.0e4, 4.0e4),
+                torque,
+                seed_m=seed,
+                reference_m=[[0.0, 0.0, 1.0]],
+                gamma0_m_per_a_s=GAMMA0,
+                alpha=ALPHA,
+                current_density_a_per_m2=-7.8e9,
+                frequency_seed_rad_s=2.1e10,
+                saturation_magnetization_a_per_m=[2.0 * MS],
+                spin_volumes_m3=VOLUME,
+                harmonics=1,
+            )
+
+
+def test_certificate_rejects_radial_component_at_tiny_spin_volume_weight():
+    theta = np.deg2rad(30.0)
+    h0, h2 = 6.0e4, 4.0e4
+    current = current_for_cone(theta, h0, h2)
+    phase = 2.0 * np.pi * np.arange(64) / 64
+    omega_seed = GAMMA0 * (h0 + h2 * np.cos(theta))
+    cpp = cpp_torque()
+
+    def radial_torque(m, j, alpha, gamma0, phase_rad):
+        result = cpp(m, j, alpha, gamma0, phase_rad)
+        result[..., 1, :] += omega_seed * m[..., 1, 0, None] * m[..., 1, :]
+        return result
+
+    with pytest.raises(OrbitConvergenceError, match="maximum pointwise relative radial component"):
+        solve_autonomous_current_orbit(
+            axial_field(h0, h2),
+            radial_torque,
+            seed_m=np.repeat(cone_seed(theta, phase), 2, axis=1),
+            reference_m=[[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+            gamma0_m_per_a_s=GAMMA0,
+            alpha=[ALPHA, ALPHA],
+            current_density_a_per_m2=current,
+            frequency_seed_rad_s=omega_seed,
+            saturation_magnetization_a_per_m=MS,
+            spin_volumes_m3=[VOLUME, VOLUME * 1e-24],
+            harmonics=1,
+        )
 
 
 def test_cpp_drive_weights_are_elementwise_and_per_spin_alpha_is_accepted():
