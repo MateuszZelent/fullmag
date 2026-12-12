@@ -1,0 +1,965 @@
+{
+  "document": {
+    "path": "docs/physics/0849-autonomous-stno-shno-current-branch.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "Referencyjny callback Python i mały operator P1 nie są produkcyjnym etapem natywnego FEM."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Brak solvera HB 2C, operatora GPU i kwalifikacji runtime."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "Brak integracji autonomicznego HB 2C z backendem FDM CPU."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Brak solvera HB 2C, kernela GPU i kwalifikacji urządzeniowej."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-autonomous-llgs",
+      "symbols": [
+        "symbol-001",
+        "symbol-003",
+        "symbol-005",
+        "symbol-006",
+        "symbol-007",
+        "symbol-009",
+        "symbol-010"
+      ],
+      "sources": [
+        "llgs-rhs",
+        "fixed-current",
+        "p1-example"
+      ]
+    },
+    {
+      "id": "eq-autonomous-cpp",
+      "symbols": [
+        "symbol-001",
+        "symbol-005",
+        "symbol-006",
+        "symbol-009",
+        "symbol-010",
+        "symbol-027",
+        "symbol-028",
+        "symbol-032",
+        "symbol-033",
+        "symbol-034",
+        "symbol-035",
+        "symbol-036",
+        "symbol-037",
+        "symbol-038",
+        "symbol-039",
+        "symbol-040"
+      ],
+      "sources": [
+        "cpp-helper",
+        "native-cpp-kernel",
+        "cpp-oracle-test"
+      ]
+    },
+    {
+      "id": "eq-autonomous-lambert",
+      "symbols": [
+        "symbol-001",
+        "symbol-012",
+        "symbol-013",
+        "symbol-014",
+        "symbol-015"
+      ],
+      "sources": [
+        "sphere-chart",
+        "chart-step-test"
+      ]
+    },
+    {
+      "id": "eq-autonomous-chart-differential",
+      "symbols": [
+        "symbol-012",
+        "symbol-013",
+        "symbol-014",
+        "symbol-015",
+        "symbol-016"
+      ],
+      "sources": [
+        "sphere-chart",
+        "chart-jacobian",
+        "chart-step-test"
+      ]
+    },
+    {
+      "id": "eq-autonomous-hb",
+      "symbols": [
+        "symbol-011",
+        "symbol-012",
+        "symbol-018",
+        "symbol-021",
+        "symbol-022",
+        "symbol-023",
+        "symbol-020",
+        "symbol-019",
+        "symbol-042",
+        "symbol-024"
+      ],
+      "sources": [
+        "hb-residual",
+        "fixed-current",
+        "p1-example"
+      ]
+    },
+    {
+      "id": "eq-autonomous-palc",
+      "symbols": [
+        "symbol-018",
+        "symbol-023",
+        "symbol-024",
+        "symbol-041",
+        "symbol-042",
+        "symbol-043",
+        "symbol-044",
+        "symbol-045"
+      ],
+      "sources": [
+        "palc-branch",
+        "branch-test",
+        "fold-test"
+      ]
+    },
+    {
+      "id": "eq-autonomous-power-balance",
+      "symbols": [
+        "symbol-001",
+        "symbol-005",
+        "symbol-006",
+        "symbol-007",
+        "symbol-009",
+        "symbol-026",
+        "symbol-027",
+        "symbol-028",
+        "symbol-029",
+        "symbol-030",
+        "symbol-031"
+      ],
+      "sources": [
+        "orbit-certificate",
+        "cpp-oracle-test",
+        "p1-example"
+      ]
+    },
+    {
+      "id": "eq-autonomous-sot",
+      "symbols": [
+        "symbol-001",
+        "symbol-005",
+        "symbol-006",
+        "symbol-010",
+        "symbol-027",
+        "symbol-028",
+        "symbol-032",
+        "symbol-033",
+        "symbol-034",
+        "symbol-038",
+        "sot-polarization",
+        "sot-profile",
+        "sot-efficiency",
+        "sot-omega",
+        "sot-torque"
+      ],
+      "sources": [
+        "sot-helper",
+        "sot-fem-kernel",
+        "sot-cone-test"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "symbol-001",
+      "latex": "\\mathbf m",
+      "meaning": "Zredukowana magnetyzacja pojedynczego spinu, $|\\mathbf m|=1$",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-002",
+      "latex": "t",
+      "meaning": "Czas laboratoryjny",
+      "si_unit": "\\mathrm s"
+    },
+    {
+      "id": "symbol-003",
+      "latex": "\\tau",
+      "meaning": "Faza orbitalna $\\omega t$",
+      "si_unit": "\\mathrm{rad}"
+    },
+    {
+      "id": "symbol-004",
+      "latex": "\\partial_t\\mathbf m",
+      "meaning": "Pochodna magnetyzacji po czasie",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "symbol-005",
+      "latex": "\\gamma_0",
+      "meaning": "Dodatni współczynnik żyromagnetyczny dla pola $H$",
+      "si_unit": "\\mathrm{m\\,A^{-1}\\,s^{-1}}"
+    },
+    {
+      "id": "symbol-006",
+      "latex": "\\alpha",
+      "meaning": "Współczynnik tłumienia Gilberta",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-007",
+      "latex": "\\mathbf H_{\\rm eff}",
+      "meaning": "Statyczne zachowawcze pole efektywne",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "symbol-008",
+      "latex": "\\mathbf F_{\\rm LLGS}",
+      "meaning": "Jawna prawa strona LLGS",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "symbol-009",
+      "latex": "\\boldsymbol\\tau_J",
+      "meaning": "Bezpośredni moment prądowy po konwersji Gilberta",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "symbol-010",
+      "latex": "J_{\\rm dc}",
+      "meaning": "Podpisana gęstość prądu stałego",
+      "si_unit": "\\mathrm{A\\,m^{-2}}"
+    },
+    {
+      "id": "symbol-011",
+      "latex": "\\omega",
+      "meaning": "Nieznana częstość kątowa autonomicznej orbity",
+      "si_unit": "\\mathrm{rad\\,s^{-1}}"
+    },
+    {
+      "id": "symbol-012",
+      "latex": "\\mathbf q",
+      "meaning": "Dwie styczne współrzędne mapy Lamberta",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-013",
+      "latex": "\\mathbf m_{\\rm ref}",
+      "meaning": "Kierunek odniesienia mapy sferycznej",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-014",
+      "latex": "\\mathbf E",
+      "meaning": "Ortonormalna rama styczna",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-015",
+      "latex": "s",
+      "meaning": "Skalarna składowa mapy Lamberta",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-016",
+      "latex": "\\mathbf J",
+      "meaning": "Jakobian $\\partial\\mathbf m/\\partial\\mathbf q$",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-017",
+      "latex": "\\Pi_{\\mathbf m}",
+      "meaning": "Rzut na płaszczyznę styczną do sfery",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-018",
+      "latex": "\\mathbf U",
+      "meaning": "Rzeczywiste współczynniki Fouriera pola $\\mathbf q$",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-019",
+      "latex": "K",
+      "meaning": "Najwyższy zachowany rząd harmoniczny",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-020",
+      "latex": "M_t",
+      "meaning": "Liczba próbek fazowych użytych w projekcji",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-021",
+      "latex": "b_n",
+      "meaning": "Funkcja bazowa harmonicznej Fouriera",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-022",
+      "latex": "\\mathbf r",
+      "meaning": "Punktowe residuum równania chart",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "symbol-023",
+      "latex": "\\mathbf R_{\\rm HB}",
+      "meaning": "Znormalizowane residuum harmonic balance",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-024",
+      "latex": "c_\\phi",
+      "meaning": "Znormalizowany warunek fazowy",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-025",
+      "latex": "\\eta_{\\rm LLGS}",
+      "meaning": "Względny pełny residuum LLGS poza siatką projekcji",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-026",
+      "latex": "V_i",
+      "meaning": "Objętość magnetyczna przypisana spinowi $i$",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "symbol-027",
+      "latex": "M_{s,i}",
+      "meaning": "Magnetyzacja nasycenia spinu $i$",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "symbol-028",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "\\mathrm{N\\,A^{-2}}"
+    },
+    {
+      "id": "symbol-029",
+      "latex": "P_G",
+      "meaning": "Ujemna średnia moc pracy tłumienia",
+      "si_unit": "\\mathrm W"
+    },
+    {
+      "id": "symbol-030",
+      "latex": "P_J",
+      "meaning": "Podpisana średnia moc pracy bezpośredniego momentu",
+      "si_unit": "\\mathrm W"
+    },
+    {
+      "id": "symbol-031",
+      "latex": "\\epsilon_P",
+      "meaning": "Względna niezgodność średniego bilansu mocy",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-032",
+      "latex": "\\hbar",
+      "meaning": "Zredukowana stała Plancka",
+      "si_unit": "\\mathrm{J\\,s}"
+    },
+    {
+      "id": "symbol-033",
+      "latex": "e",
+      "meaning": "Dodatnia wartość ładunku elementarnego",
+      "si_unit": "\\mathrm C"
+    },
+    {
+      "id": "symbol-034",
+      "latex": "P",
+      "meaning": "Efektywność polaryzacji CPP",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-035",
+      "latex": "\\lambda",
+      "meaning": "Bezwymiarowy parametr asymetrii Slonczewskiego",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-036",
+      "latex": "\\epsilon'",
+      "meaning": "Parametr składowej momentu field-like",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-037",
+      "latex": "t_{\\rm F}",
+      "meaning": "Grubość swobodnej warstwy CPP",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "symbol-038",
+      "latex": "\\mathbf p",
+      "meaning": "Jednostkowy kierunek polaryzacji spinu",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-039",
+      "latex": "g",
+      "meaning": "Kątowa sprawność Slonczewskiego",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-040",
+      "latex": "D,F",
+      "meaning": "Współczynniki momentu damping-like i field-like",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "symbol-041",
+      "latex": "J_{\\rm scale}",
+      "meaning": "Skala normalizująca gęstość prądu w PALC",
+      "si_unit": "\\mathrm{A\\,m^{-2}}"
+    },
+    {
+      "id": "symbol-042",
+      "latex": "\\omega_{\\rm scale}",
+      "meaning": "Skala normalizująca częstość w HBM/PALC",
+      "si_unit": "\\mathrm{rad\\,s^{-1}}"
+    },
+    {
+      "id": "symbol-043",
+      "latex": "\\Delta s",
+      "meaning": "Dodatni długościowy krok pseudołuku",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-044",
+      "latex": "\\mathbf x",
+      "meaning": "Znormalizowany stan PALC $(\\mathbf U,\\widehat\\omega,\\widehat J)$",
+      "si_unit": "1"
+    },
+    {
+      "id": "symbol-045",
+      "latex": "\\dot{\\mathbf x}",
+      "meaning": "Jednostkowa styczna gałęzi w metryce PALC",
+      "si_unit": "1"
+    },
+    {
+      "id": "sot-polarization",
+      "latex": "\\boldsymbol\\sigma",
+      "meaning": "Jednostkowa polaryzacja wstrzykiwanego spinu",
+      "si_unit": "1"
+    },
+    {
+      "id": "sot-profile",
+      "latex": "w_J",
+      "meaning": "Lokalna waga gęstości prądu",
+      "si_unit": "1"
+    },
+    {
+      "id": "sot-efficiency",
+      "latex": "\\xi_{\\mathrm{DL,FL}}",
+      "meaning": "Sprawności momentu damping-like i field-like",
+      "si_unit": "1"
+    },
+    {
+      "id": "sot-omega",
+      "latex": "\\Omega_{\\mathrm{DL,FL}}",
+      "meaning": "Częstości przed konwersją Gilberta",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "sot-torque",
+      "latex": "\\boldsymbol\\tau_{\\rm SOT}",
+      "meaning": "Bezpośredni moment spin–orbita po konwersji Gilberta",
+      "si_unit": "\\mathrm{s^{-1}}"
+    }
+  ],
+  "sources": [
+    {
+      "id": "llgs-rhs",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py",
+      "symbol": "_gilbert_rhs",
+      "responsibility": "Jawna prawa strona LLGS i styczne rzutowanie wyniku na S2."
+    },
+    {
+      "id": "sphere-chart",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py",
+      "symbol": "_chart_differential",
+      "responsibility": "Dokładna mapa Lamberta magnetyzacji i jej jakobian."
+    },
+    {
+      "id": "hb-residual",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py",
+      "symbol": "_harmonic_residual",
+      "responsibility": "Rzut pełnego LLGS na bazę Fouriera z autonomiczną częstością i warunkiem fazowym."
+    },
+    {
+      "id": "orbit-certificate",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py",
+      "symbol": "_certify_orbit",
+      "responsibility": "Pełny przesunięty residuum LLGS, fundamentalny okres i bilans mocy."
+    },
+    {
+      "id": "fixed-current",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py",
+      "symbol": "solve_autonomous_current_orbit",
+      "responsibility": "Rozwiązanie jednej kotwicy przy ustalonym signed current."
+    },
+    {
+      "id": "palc-branch",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py",
+      "symbol": "continue_autonomous_current_branch",
+      "responsibility": "Dwa niezależne anchory, wyrównanie faz i PALC w U, omega i signed current."
+    },
+    {
+      "id": "newton-corrector",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py",
+      "symbol": "_safeguarded_newton",
+      "responsibility": "Gęsty korektor Newtona z line search, który odrzuca triale poza mapą."
+    },
+    {
+      "id": "chart-jacobian",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py",
+      "symbol": "_central_difference_jacobian",
+      "responsibility": "Centralny jakobian z adaptacją sond do granicy mapy Lamberta."
+    },
+    {
+      "id": "cpp-helper",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py",
+      "symbol": "class SlonczewskiCPP",
+      "responsibility": "Gilbert-converted CPP STT v2 z signed current i lokalnymi wagami napędu."
+    },
+    {
+      "id": "native-cpp-kernel",
+      "path": "backends/fem/cpu/mfem/interactions/stt_slonczewski.cpp",
+      "symbol": "add_slonczewski_stt_rhs_aos",
+      "responsibility": "Istniejąca konwencja podpisanego prądu i mieszania damping-like/field-like CPP v2."
+    },
+    {
+      "id": "cpp-oracle-test",
+      "path": "packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py",
+      "symbol": "test_cpp_stno_oracle_has_expected_signed_current_frequency_and_power",
+      "responsibility": "Analityczna kotwica makrospinowa ze znakiem prądu, omega, LLGS i mocą."
+    },
+    {
+      "id": "branch-test",
+      "path": "packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py",
+      "symbol": "test_two_independently_solved_anchors_continue_the_current_branch",
+      "responsibility": "Kontynuacja gałęzi z dwóch niezależnych rozwiązań przy stałym prądzie."
+    },
+    {
+      "id": "fold-test",
+      "path": "packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py",
+      "symbol": "test_palc_crosses_current_fold_in_separate_axisymmetric_fixture",
+      "responsibility": "Przejście PALC przez fold podpisanego prądu w odrębnym polu osiowym."
+    },
+    {
+      "id": "chart-step-test",
+      "path": "packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py",
+      "symbol": "test_safeguarded_newton_damps_a_full_step_outside_the_lambert_chart",
+      "responsibility": "Regresja kroku Newtona wychodzącego poza chart i kontrolowanego powrotu do korzenia."
+    },
+    {
+      "id": "p1-example",
+      "path": "examples/validation/fem_autonomous_2c_p1_cpu_reference.py",
+      "symbol": "check_fem_p1_autonomous_orbit",
+      "responsibility": "Mały operator P1 z wymianą i lekko niejednorodnym polem, zamykany niezależną integracją LLGS."
+    },
+    {
+      "id": "sot-helper",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py",
+      "symbol": "class SpinHallSOT",
+      "responsibility": "Oblicza oba składniki lokalnego SOT po konwersji Gilberta."
+    },
+    {
+      "id": "sot-fem-kernel",
+      "path": "backends/fem/cpu/mfem/interactions/sot.cpp",
+      "symbol": "add_sot_rhs_aos",
+      "responsibility": "Istniejąca konwencja natywnego momentu SOT v1."
+    },
+    {
+      "id": "sot-cone-test",
+      "path": "packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py",
+      "symbol": "test_shape_anisotropy_shno_matches_signed_spin_hall_current_and_cone",
+      "responsibility": "Niezależna kontrola podpisanego prądu, częstości i przebiegu stożka SHNO."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "solve_autonomous_current_orbit.effective_field",
+        "type": "Callable[[FloatArray, FloatArray], FloatArray]",
+        "default": "required",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "Skończone pole tego samego kształtu co magnetyzacja; model statyczny i zachowawczy.",
+        "meaning": "Statyczne pole efektywne do jawnego LLGS.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "solve_autonomous_current_orbit.direct_torque",
+        "type": "Callable[[FloatArray, float, FloatArray, float, FloatArray], FloatArray]",
+        "default": "required",
+        "si_unit": "\\mathrm{s^{-1}}",
+        "validation": "Kształt magnetyzacji, skończone wartości i konwencja po konwersji Gilberta.",
+        "meaning": "Bezpośredni moment STT/SOT jako wkład do dmdt.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "solve_autonomous_current_orbit.seed_m",
+        "type": "FloatArray",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Kształt $(M_{\\rm seed},N,3)$, skończone jednostkowe wektory, co najmniej $2K+1$ faz.",
+        "meaning": "Seed harmonic balance; nie jest więzem amplitudy.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "solve_autonomous_current_orbit.reference_m",
+        "type": "FloatArray",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Kształt $(N,3)$ i wektory jednostkowe; bez antypodu w seedzie.",
+        "meaning": "Biegun exact chart $S^2$.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "solve_autonomous_current_orbit.gamma0_m_per_a_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{m\\,A^{-1}\\,s^{-1}}",
+        "validation": "Skończone i dodatnie.",
+        "meaning": "Dodatni współczynnik żyromagnetyczny dla pola H.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "solve_autonomous_current_orbit.alpha",
+        "type": "float or FloatArray",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Skalar albo wektor długości N; każdy aktywny element skończony i dodatni.",
+        "meaning": "Lokalny współczynnik tłumienia Gilberta.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "solve_autonomous_current_orbit.current_density_a_per_m2",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{A\\,m^{-2}}",
+        "validation": "Skończony podpisany prąd różny od zera.",
+        "meaning": "Parametr kotwicy 2C; znak jest zachowany.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "solve_autonomous_current_orbit.frequency_seed_rad_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{rad\\,s^{-1}}",
+        "validation": "Skończona i dodatnia skala inicjalizująca.",
+        "meaning": "Seed częstości; nie pozostaje więzem.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "solve_autonomous_current_orbit.saturation_magnetization_a_per_m",
+        "type": "float or FloatArray",
+        "default": "required",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "Skalar albo wektor długości N; wartości skończone i dodatnie.",
+        "meaning": "Magnetyzacja nasycenia używana w bilansie mocy.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "solve_autonomous_current_orbit.spin_volumes_m3",
+        "type": "float or FloatArray",
+        "default": "required",
+        "si_unit": "\\mathrm{m^3}",
+        "validation": "Skalar albo wektor długości N; wartości skończone i dodatnie.",
+        "meaning": "Objętości spinów do fizycznego bilansu mocy.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "solve_autonomous_current_orbit.harmonics",
+        "type": "int",
+        "default": "8",
+        "si_unit": "1",
+        "validation": "Dodatnia liczba całkowita K.",
+        "meaning": "Najwyższa harmoniczna Fouriera.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "solve_autonomous_current_orbit.phase_samples",
+        "type": "int or None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "None wybiera max(8K+1, 64); jawna liczba całkowita co najmniej 4K+1.",
+        "meaning": "Liczba równomiernych faz projekcji HBM.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "solve_autonomous_current_orbit.validation_samples",
+        "type": "int or None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "None wybiera co najmniej 2M+1; jawna liczba całkowita co najmniej 4K+1.",
+        "meaning": "Gęstość niezależnej, przesuniętej siatki certyfikacji.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "solve_autonomous_current_orbit.residual_rtol",
+        "type": "float",
+        "default": "1e-8",
+        "si_unit": "1",
+        "validation": "Skończona wartość w (0,1).",
+        "meaning": "Próg pełnego residuum LLGS poza siatką projekcji.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "solve_autonomous_current_orbit.power_balance_rtol",
+        "type": "float",
+        "default": "1e-6",
+        "si_unit": "1",
+        "validation": "Skończona wartość w (0,1).",
+        "meaning": "Próg względnej niezgodności średniego bilansu mocy.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "solve_autonomous_current_orbit.max_evaluations",
+        "type": "int",
+        "default": "2000",
+        "si_unit": "1",
+        "validation": "Dodatnia liczba całkowita.",
+        "meaning": "Limit ewaluacji residuum centralnego Jacobiana i line search.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "continue_autonomous_current_branch.second_seed_m",
+        "type": "ArrayLike",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Seed drugiego anchoru o tym samym N i co najmniej $2K+1$ fazach.",
+        "meaning": "Niezależnie rozwiązany drugi anchor gałęzi.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "continue_autonomous_current_branch.second_current_density_a_per_m2",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{A\\,m^{-2}}",
+        "validation": "Podpisany, skończony, niezerowy i różny od pierwszego prądu.",
+        "meaning": "Prąd drugiej niezależnej kotwicy.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "continue_autonomous_current_branch.second_frequency_seed_rad_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{rad\\,s^{-1}}",
+        "validation": "Dodatnia, skończona częstość startowa drugiej kotwicy.",
+        "meaning": "Niezależna skala inicjalizująca częstość drugiego anchoru.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "continue_autonomous_current_branch.continuation_steps",
+        "type": "int",
+        "default": "4",
+        "si_unit": "1",
+        "validation": "Nieujemna liczba całkowita.",
+        "meaning": "Liczba korektorów po dwóch anchorach.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "continue_autonomous_current_branch.arclength_step",
+        "type": "float",
+        "default": "0.1",
+        "si_unit": "1",
+        "validation": "Dodatni, skończony krok długościowy.",
+        "meaning": "Żądany krok predyktora PALC; może być dzielony po nieudanym korektorze.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "continue_autonomous_current_branch.current_scale_a_per_m2",
+        "type": "float or None",
+        "default": "None",
+        "si_unit": "\\mathrm{A\\,m^{-2}}",
+        "validation": "Gdy podane, dodatnie i skończone; None używa większej wartości bezwzględnej prądów kotwic.",
+        "meaning": "Skala normalizacji współrzędnej signed current w metryce PALC.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "SlonczewskiCPP.saturation_magnetization_a_per_m",
+        "type": "float or FloatArray",
+        "default": "required",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "Dodatni, skończony skalar albo wektor spinów.",
+        "meaning": "Lokalna magnetyzacja nasycenia we współczynniku prądowym.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "SlonczewskiCPP.free_layer_thickness_m",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm m",
+        "validation": "Dodatnia, skończona wartość.",
+        "meaning": "Grubość swobodnej warstwy CPP.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "SlonczewskiCPP.spin_polarization",
+        "type": "ArrayLike",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Jednostkowy, skończony wektor długości 3.",
+        "meaning": "Kierunek polaryzacji spinu $\\mathbf p$.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "SlonczewskiCPP.polarization_efficiency",
+        "type": "float",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Dodatnia, skończona wartość.",
+        "meaning": "Efektywność $P$ w kątkowej funkcji Slonczewskiego.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "SlonczewskiCPP.lambda_",
+        "type": "float",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Dodatnia, skończona wartość.",
+        "meaning": "Parametr asymetrii $\\lambda$.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "SlonczewskiCPP.epsilon_prime",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "1",
+        "validation": "Skończona wartość.",
+        "meaning": "Składnik field-like $\\epsilon'$.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "SlonczewskiCPP.degree",
+        "type": "float",
+        "default": "1.0",
+        "si_unit": "1",
+        "validation": "Dodatnia, skończona wartość.",
+        "meaning": "Mnożnik stopnia sprawności Slonczewskiego.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "SlonczewskiCPP.drive_weights",
+        "type": "float or FloatArray",
+        "default": "1.0",
+        "si_unit": "1",
+        "validation": "Skończone wartości z zakresu $[0,1]$, co najmniej jedna aktywna; bez normalizacji.",
+        "meaning": "Elementowy profil mnożący podpisany prąd.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "SpinHallSOT.saturation_magnetization_a_per_m",
+        "type": "float or FloatArray",
+        "default": "required",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "Dodatni, skończony skalar albo wektor spinów.",
+        "meaning": "Lokalna magnetyzacja nasycenia we współczynniku prądowym.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "SpinHallSOT.free_layer_thickness_m",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm m",
+        "validation": "Dodatnia, skończona wartość.",
+        "meaning": "Grubość swobodnej warstwy ferromagnetycznej.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "SpinHallSOT.spin_polarization",
+        "type": "ArrayLike",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Jednostkowy, skończony wektor długości 3.",
+        "meaning": "Kierunek polaryzacji spinu $\\boldsymbol\\sigma$.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "SpinHallSOT.drive_weights",
+        "type": "float or FloatArray",
+        "default": "1.0",
+        "si_unit": "1",
+        "validation": "Skończone wartości z zakresu $[0,1]$, co najmniej jedna aktywna; bez normalizacji.",
+        "meaning": "Elementowy profil mnożący podpisany prąd.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "SpinHallSOT.damping_like_efficiency",
+        "type": "float",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Skończona podpisana wartość.",
+        "meaning": "Współczynnik damping-like.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      },
+      {
+        "python": "SpinHallSOT.field_like_efficiency",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "1",
+        "validation": "Skończona podpisana wartość.",
+        "meaning": "Współczynnik field-like.",
+        "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
+        "problem_ir": "None: offline analysis API, no simulation IR."
+      }
+    ]
+  }
+}
