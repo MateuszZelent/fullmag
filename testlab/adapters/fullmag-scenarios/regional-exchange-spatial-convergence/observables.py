@@ -1,5 +1,6 @@
 """Evaluate the regional exchange Study using native fields and its executed topology."""
 
+import csv
 import json
 from math import cos, exp, isclose, sin
 from pathlib import Path
@@ -22,6 +23,28 @@ def exact_energy(t_s: float, parameters: dict) -> float:
     width, length, a1, a2, k = (parameters[name] for name in ("W", "L", "A1", "A2", "K"))
     a = exact_amplitude(t_s, parameters)
     return width * width * length / 4.0 * (a1 + a2) * a * a * k * k
+
+
+def validate_fem_mesh(mesh, authored_mesh):
+    """Compare the executed mesh to the Python topology used to sample m0."""
+    required = {"nodes", "cells", "element_markers", "periodic_boundary_pairs", "periodic_node_pairs"}
+    if (not isinstance(authored_mesh, dict) or not required <= authored_mesh.keys()
+            or not required <= mesh.keys()
+            or any(mesh[key] != authored_mesh[key] for key in ("cells", "element_markers", "periodic_node_pairs"))
+            or np.shape(mesh["nodes"]) != np.shape(authored_mesh["nodes"])
+            or not np.allclose(mesh["nodes"], authored_mesh["nodes"], rtol=2e-14, atol=1e-24)):
+        raise ValueError("Executed FEM topology differs from authored geometry")
+    # MeshPeriodicBoundaryPairIR accepts tolerance_m in Python and emits tolerance in metres.
+    boundaries = [dict(pair) for pair in authored_mesh["periodic_boundary_pairs"]]
+    for pair in boundaries:
+        if "tolerance_m" in pair:
+            if "tolerance" in pair:
+                raise ValueError("Ambiguous FEM topology pairing tolerance")
+            pair["tolerance"] = pair.pop("tolerance_m")
+    if (mesh["periodic_boundary_pairs"] != boundaries
+            or {pair["axis_hint"] for pair in boundaries} != {"y", "z"}
+            or {p["pair_id"] for p in mesh["periodic_node_pairs"]} != {p["pair_id"] for p in boundaries}):
+        raise ValueError("Executed FEM topology differs from the transverse periodic constraints")
 
 
 def _fem_quadrature(mesh, parts, ms_by_cell, a_by_cell, parameters):
@@ -81,6 +104,62 @@ def _fem_quadrature(mesh, parts, ms_by_cell, a_by_cell, parameters):
     weights = np.zeros(len(nodes))
     np.add.at(weights, active.ravel(), np.repeat(volumes / 4.0, 4))
     return nodes[:, 0] + L / 2.0, weights
+
+
+def _read_exchange_frame(root, step, dt, count, backend):
+    """Read the selected regular H_ex series, keeping legacy JSON results readable."""
+    descriptor = root / "field-storage.v1.json"
+    field = root / "fields/H_ex.zarr"
+    storage = "json_snapshot_files"
+    if descriptor.exists():
+        policy = json.loads(descriptor.read_text(encoding="utf-8"))
+        if policy.get("schema_version") != "fullmag_field_storage.v1" or policy.get("authoritative") is not True:
+            raise ValueError("Invalid native field storage descriptor")
+        storage = policy.get("storage")
+    elif field.exists():
+        raise ValueError("Native H_ex Zarr series requires a field storage descriptor")
+    if storage == "json_snapshot_files":
+        path = root / "fields/H_ex" / f"step_{step:06d}.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+    if storage != "zarr_v2_uncompressed":
+        raise ValueError("Unsupported native field storage")
+
+    attrs = json.loads((field / ".zattrs").read_text(encoding="utf-8"))
+    meta = json.loads((field / ".zarray").read_text(encoding="utf-8"))
+    shape, dtype = meta.get("shape"), meta.get("dtype")
+    if (attrs.get("axes") != ["sample", "component", "cell"]
+            or attrs.get("component_order") != ["x", "y", "z"]
+            or attrs.get("storage_layout") != "soa_component_major"
+            or attrs.get("sample_index_file") != "samples.csv" or attrs.get("scope") != "full"
+            or attrs.get("location") != ("node" if backend == "fem" else "sample")
+            or meta.get("zarr_format") != 2 or meta.get("order") != "C"
+            or meta.get("compressor") is not None or meta.get("filters") is not None
+            or meta.get("dimension_separator", ".") != "." or dtype not in ("<f4", "<f8")
+            or not isinstance(shape, list) or shape[1:] != [3, count]
+            or any(type(n) is not int or n <= 0 for n in shape) or meta.get("chunks") != [1, 3, count]):
+        raise ValueError("Invalid native H_ex Zarr layout")
+
+    # A missing chunk would look like zero field through a fill-value based reader.
+    width = np.dtype(dtype).itemsize
+    last_step, samples = -1, 0
+    with (field / "samples.csv").open(encoding="utf-8", newline="") as stream:
+        for sample, row in enumerate(csv.DictReader(stream)):
+            key = f"{sample}.0.0"
+            current, stamp = int(row["step"]), float(row["time"])
+            if (int(row["sample"]) != sample or row["chunk_key"] != key or row["dtype"] != dtype
+                    or int(row["scalar_bytes"]) != width or int(row["cell_count"]) != count
+                    or not last_step < current <= step
+                    or not isclose(stamp, current * dt, rel_tol=1e-12, abs_tol=1e-25)
+                    or (field / key).stat().st_size != 3 * count * width):
+                raise ValueError("Invalid native H_ex Zarr sample")
+            last_step, samples = current, sample + 1
+    if samples != shape[0] or last_step != step:
+        raise ValueError("Incomplete native H_ex Zarr series")
+    values = np.frombuffer((field / key).read_bytes(), dtype=dtype).reshape(3, count).T
+    # Preserve any frame identity in the attributes for the same checks as JSON.
+    attrs.setdefault("step", last_step)
+    attrs.setdefault("time", stamp)
+    return dict(attrs, component_order="xyz", values=values)
 
 
 def _vectors(frame, quantity, step, time_s, layout, metadata):
@@ -157,6 +236,10 @@ def compute_observables(results: list[dict], script_globals: dict) -> dict:
             or not np.isfinite(energies).all()):
         raise ValueError("Expected 100 accepted fixed physical RK4 steps at 10 fs")
     root = Path(result.output_dir)
+    # Select one native layout for the whole measurement, including all field frames.
+    if not (root / "metadata.json").exists() and (root / "fullmag-run.json").is_file():
+        root = root / "artifacts"
+
     def read(name):
         return json.loads((root / name).read_text(encoding="utf-8"))
 
@@ -177,28 +260,31 @@ def compute_observables(results: list[dict], script_globals: dict) -> dict:
             or metadata["pbc"]["axes"] != ["open", "periodic", "periodic"]):
         raise RuntimeError("Executed plan differs from the exchange-only pure-damping RK4 study")
     final = read("m_final.json")
-    initial = _vectors(read("m_initial.json"), "m", 0, 0.0, layout, metadata)
+    initial_frame = read("m_initial.json")
+    initial = _vectors(initial_frame, "m", 0, 0.0, layout, metadata)
     m = _vectors(final, "m", STEPS, T_END, layout, metadata)
-    h = _vectors(read(f"fields/H_ex/step_{STEPS:06d}.json"), "H_ex", STEPS, T_END, layout, metadata)
+    h = _vectors(_read_exchange_frame(root, STEPS, DT, len(m), backend), "H_ex", STEPS, T_END, layout, metadata)
     if backend == "fem":
         mesh = plan["mesh"]
-        if (authored_mesh is None or any(mesh[key] != authored_mesh[key] for key in ("cells", "element_markers"))
-                or np.shape(mesh["nodes"]) != np.shape(authored_mesh["nodes"])
-                or not np.allclose(mesh["nodes"], authored_mesh["nodes"], rtol=2e-14, atol=1e-24)
-                or metadata["mesh"]["topology_fingerprint"] != layout["topology_fingerprint"]
+        validate_fem_mesh(mesh, script_globals.get("authored_mesh"))
+        if (metadata["mesh"]["topology_fingerprint"] != layout["topology_fingerprint"]
                 or plan.get("use_consistent_mass") is True):
             raise ValueError("Executed FEM topology or exchange mass differs from authored geometry")
-        boundary_axes = {pair["axis_hint"] for pair in mesh["periodic_boundary_pairs"]}
-        node_pairs = {pair["pair_id"] for pair in mesh["periodic_node_pairs"]}
-        if boundary_axes != {"y", "z"} or node_pairs != {p["pair_id"] for p in mesh["periodic_boundary_pairs"]}:
-            raise ValueError("Executed FEM mesh lacks both transverse periodic constraints")
         x, weights = _fem_quadrature(mesh, plan["mesh_parts"], plan["ms_element_field"], plan["a_element_field"], script_globals)
-        if final["layout"]["field_semantics"]["active_node_mask"] != (weights > 0).tolist():
-            raise ValueError("Magnetization support differs from the magnetic FEM cells")
+        active_nodes = (weights > 0).tolist()
+        for frame in (initial_frame, final):
+            mask = frame["layout"].get("field_semantics", {}).get("active_node_mask")
+            if mask != active_nodes or not all(type(flag) is bool for flag in mask):
+                raise ValueError("Magnetization support differs from the magnetic FEM cells")
     elif backend == "fdm":
         origin, cell_size = layout["origin_m"], layout["cell_size"]
-        if (layout["grid_cells"] != [NX, 1, 1] or not np.allclose(cell_size, [DX, W, W], rtol=1e-12, atol=0)
-                or not isclose(origin[0], -L / 2.0, abs_tol=1e-15)
+        mask = plan.get("active_mask")
+        if (plan.get("periodicity") != metadata["pbc"] or plan["grid"]["cells"] != layout["grid_cells"]
+                or plan["origin_m"] != origin or plan["cell_size"] != cell_size
+                or layout["grid_cells"] != [NX, 1, 1] or not np.allclose(cell_size, [DX, W, W], rtol=1e-12, atol=0)
+                or not np.allclose(origin, [-L/2, -W/2, -W/2], rtol=1e-12, atol=1e-15)
+                or mask != layout.get("active_mask")
+                or (mask is not None and (len(mask) != NX or not all(flag is True for flag in mask)))
                 or layout["active_cell_count"] != NX):
             raise ValueError("Executed FDM grid differs from the rod")
         x = origin[0] + L / 2.0 + (np.arange(NX) + 0.5) * cell_size[0]

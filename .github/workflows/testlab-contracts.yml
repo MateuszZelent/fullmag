@@ -22,3 +22,42 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: docker build --target test --progress=plain -f "testlab/deploy/Dockerfile.$TARGET" testlab
+
+  native-studies:
+    name: TestLab FDM CPU and FEM planning
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.18.0
+          package-manager-cache: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: packages/fullmag-py/pyproject.toml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install the public DSL and pinned mesher
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libglu1-mesa
+          python -m pip install -e 'packages/fullmag-py[meshing]' 'gmsh==4.15.2'
+      - name: Check generated studies against the compiled Fullmag bridge
+        env:
+          FULLMAG_FDM_EXECUTION: cpu
+          FULLMAG_CPU_THREADS: "1"
+          RAYON_NUM_THREADS: "1"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -euo pipefail
+          layout="$(python -B scripts/fullmag_storage.py resolve --profile ci-rust-contracts --create)"
+          export FULLMAG_PROJECT_STORAGE_ROOT="$(jq -er '.storage_root' <<< "$layout")"
+          cargo build --locked --profile backend-dev -p fullmag-py-core
+          bridge="$(mktemp -d "$RUNNER_TEMP/fullmag-bridge.XXXXXX")"
+          ln -s "$PWD/target/backend-dev/lib_fullmag_core.so" "$bridge/_fullmag_core.so"
+          PYTHONPATH="$bridge" python -B -m unittest -v testlab.workers.solver.test.verify_studies

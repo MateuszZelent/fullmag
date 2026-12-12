@@ -431,11 +431,15 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
                 });
             }
             if let StudyIR::Eigenmodes {
-                include_mechanics, ..
+                include_mechanics,
+                ref spin_wave_bc,
+                ..
             } = problem.study
             {
                 if include_mechanics {
                     fdm::plan_fdm_eigen(problem, resolved_backend)
+                } else if spin_wave_bc.kind() == fullmag_ir::SpinWaveBoundaryKindIR::Floquet {
+                    fdm::plan_fdm_bloch_slab_eigen(problem, resolved_backend)
                 } else {
                     return Err(PlanError {
                         reasons: vec![

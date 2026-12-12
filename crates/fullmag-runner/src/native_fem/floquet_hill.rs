@@ -75,8 +75,13 @@ fn classify_growth_sign(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FloquetSector {
     Volume,
-    PeriodicCell { independent_nodes: u64 },
-    TravelingWave { gamma: bool },
+    PeriodicCell {
+        independent_nodes: u64,
+        bloch_demag: bool,
+    },
+    TravelingWave {
+        gamma: bool,
+    },
 }
 
 impl FloquetOrbitOptions {
@@ -161,8 +166,13 @@ fn decode_floquet_spectrum(
     };
     let sector_flag = match sector {
         FloquetSector::Volume => 0,
-        FloquetSector::PeriodicCell { .. } => {
+        FloquetSector::PeriodicCell { bloch_demag, .. } => {
             ffi::FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_CELL_BLOCH
+                | if bloch_demag {
+                    ffi::FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_BLOCH_DEMAG
+                } else {
+                    0
+                }
         }
         FloquetSector::TravelingWave { .. } => ffi::FULLMAG_FEM_FLOQUET_HILL_CERT_WAVEGUIDE_FIXED_Q,
     };
@@ -177,7 +187,9 @@ fn decode_floquet_spectrum(
     // The periodic ABI counts dense source nodes, but the operator has
     // two tangent coordinates per independent magnetic equivalence class.
     let independent_nodes = match sector {
-        FloquetSector::PeriodicCell { independent_nodes } => independent_nodes,
+        FloquetSector::PeriodicCell {
+            independent_nodes, ..
+        } => independent_nodes,
         _ => active_nodes,
     };
     if cert.abi_version != ffi::FULLMAG_FEM_FLOQUET_HILL_ABI_V1
@@ -467,11 +479,24 @@ mod tests {
         };
         let one_class = FloquetSector::PeriodicCell {
             independent_nodes: 1,
+            bloch_demag: false,
         };
         let two_classes = FloquetSector::PeriodicCell {
             independent_nodes: 2,
+            bloch_demag: false,
         };
         assert!(decode_floquet_spectrum(&driven, one_class, 2, &cell, &mu, &rho).is_ok());
+        let with_demag = FloquetSector::PeriodicCell {
+            independent_nodes: 1,
+            bloch_demag: true,
+        };
+        let poisson = Certificate {
+            flags: cell.flags | ffi::FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_BLOCH_DEMAG,
+            ..cell
+        };
+        assert!(decode_floquet_spectrum(&driven, with_demag, 2, &poisson, &mu, &rho).is_ok());
+        assert!(decode_floquet_spectrum(&driven, one_class, 2, &poisson, &mu, &rho).is_err());
+        assert!(decode_floquet_spectrum(&driven, with_demag, 2, &cell, &mu, &rho).is_err());
         assert!(decode_floquet_spectrum(&driven, one_class, 2, &cell, &shifted, &rho).is_err());
         assert!(decode_floquet_spectrum(&driven, two_classes, 2, &cell, &mu, &rho).is_err());
     }
@@ -510,6 +535,7 @@ impl NativeFemBackend {
         options: &FloquetOrbitOptions,
         modulation_q_xyz_rad_per_m: [f64; 3],
         independent_nodes: u64,
+        expected_bloch_demag: bool,
         interrupt: Option<&AtomicBool>,
     ) -> Result<FloquetSpectrum, RunError> {
         if options.autonomous
@@ -523,7 +549,11 @@ impl NativeFemBackend {
         self.solve_volume_floquet_hill(
             orbit,
             options,
-            Some((modulation_q_xyz_rad_per_m, independent_nodes)),
+            Some((
+                modulation_q_xyz_rad_per_m,
+                independent_nodes,
+                expected_bloch_demag,
+            )),
             interrupt,
         )
     }
@@ -541,7 +571,7 @@ impl NativeFemBackend {
         &mut self,
         orbit: &[[f64; 3]],
         options: &FloquetOrbitOptions,
-        periodic_cell: Option<([f64; 3], u64)>,
+        periodic_cell: Option<([f64; 3], u64, bool)>,
         interrupt: Option<&AtomicBool>,
     ) -> Result<FloquetSpectrum, RunError> {
         options.operator_phases()?;
@@ -602,7 +632,7 @@ impl NativeFemBackend {
             interrupt_user_data,
         };
         // The backend exclusively owns its field workspace during the call.
-        let (status, sector) = if let Some((q, independent_nodes)) = periodic_cell {
+        let (status, sector) = if let Some((q, independent_nodes, bloch_demag)) = periodic_cell {
             let status = unsafe {
                 ffi::fullmag_fem_backend_solve_periodic_floquet_hill_v1(
                     self.handle,
@@ -615,7 +645,13 @@ impl NativeFemBackend {
                     &mut cert,
                 )
             };
-            (status, FloquetSector::PeriodicCell { independent_nodes })
+            (
+                status,
+                FloquetSector::PeriodicCell {
+                    independent_nodes,
+                    bloch_demag,
+                },
+            )
         } else {
             let status = unsafe {
                 ffi::fullmag_fem_backend_solve_floquet_hill_v1(

@@ -318,7 +318,8 @@ static int solve_floquet_hill_impl(
                 set_error(handle, field_error.empty()
                     ? "Periodic-cell Bloch FEM field provider is unavailable"
                     : field_error);
-                return FULLMAG_FEM_ERR_UNAVAILABLE;
+                return context.interrupt.step_interrupted
+                    ? FULLMAG_FEM_ERR_INTERRUPTED : FULLMAG_FEM_ERR_UNAVAILABLE;
             }
         } else if (!conservative && field.has_periodic_cell()) {
             set_error(handle,
@@ -470,6 +471,9 @@ static int solve_floquet_hill_impl(
         output_certificate.flags = certificate_flags(result) |
             (periodic_cell_bloch
                 ? FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_CELL_BLOCH
+                : 0u) |
+            (field.uses_periodic_bloch_demag()
+                ? FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_BLOCH_DEMAG
                 : 0u);
         output_certificate.exponent_count = static_cast<std::uint32_t>(result.exponent_count);
         output_certificate.operator_phase_count =

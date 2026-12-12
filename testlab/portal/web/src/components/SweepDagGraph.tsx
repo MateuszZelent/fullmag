@@ -16,7 +16,7 @@ import {
   XCircle,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type {
   CampaignDagNodeRecord,
@@ -52,10 +52,11 @@ export interface SweepDagGraphProps {
   readonly onSelectCampaignId: (campaignId: string | null) => void;
   readonly selectedNodeIdOverride?: string | null;
   readonly onSelectNode?: (node: CampaignDagNodeRecord | null) => void;
-  readonly onCampaignsLoaded?: (campaigns: readonly ComparisonCampaignRecord[]) => void;
+  readonly campaigns: readonly ComparisonCampaignRecord[];
+  readonly loading: boolean;
+  readonly onRefresh: () => void;
   readonly targetRevision: TargetRevisionSelection;
   readonly checkouts: readonly ProvisionerCheckoutInfo[];
-  readonly refreshNonce?: number;
   readonly onOpenRun: (labRunId: string) => void;
   readonly onConfigureCampaign?: () => void;
   readonly onOpenDefinition?: () => void;
@@ -88,63 +89,13 @@ function nodeStatusStroke(node: CampaignDagNodeRecord): string {
 }
 
 export function SweepDagGraph(props: SweepDagGraphProps) {
-  const [campaigns, setCampaigns] = useState<ComparisonCampaignRecord[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { campaigns, loading } = props;
   const [launching, setLaunching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
 
-  const onSelectCampaignIdRef = useRef(props.onSelectCampaignId);
-  onSelectCampaignIdRef.current = props.onSelectCampaignId;
-  const onCampaignsLoadedRef = useRef(props.onCampaignsLoaded);
-  onCampaignsLoadedRef.current = props.onCampaignsLoaded;
   const onSelectNodeRef = useRef(props.onSelectNode);
   onSelectNodeRef.current = props.onSelectNode;
-  const selectedCampaignIdRef = useRef(props.selectedCampaignId);
-  selectedCampaignIdRef.current = props.selectedCampaignId;
-  const loadSeqRef = useRef(0);
-  const lastScenarioIdRef = useRef<string | null>(null);
-
-  const loadCampaigns = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
-    const isScenarioChange = lastScenarioIdRef.current !== props.scenario.scenario_id;
-    lastScenarioIdRef.current = props.scenario.scenario_id;
-    if (isScenarioChange) {
-      setCampaigns([]);
-      setSelectedNodeId(null);
-    }
-    setLoading(true);
-    setError(null);
-    try {
-      const list = await testlabApi.listStudyCampaigns(props.scenario.scenario_id, 20);
-      if (seq !== loadSeqRef.current) return;
-      setCampaigns(list);
-      onCampaignsLoadedRef.current?.(list);
-      const currentSelectedId = selectedCampaignIdRef.current;
-      if (
-        list.length > 0 &&
-        (!currentSelectedId || !list.some((c) => c.campaign_id === currentSelectedId))
-      ) {
-        onSelectCampaignIdRef.current(list[0]!.campaign_id);
-      } else if (list.length === 0 && currentSelectedId !== null) {
-        onSelectCampaignIdRef.current(null);
-      }
-    } catch (err) {
-      if (seq !== loadSeqRef.current) return;
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (seq === loadSeqRef.current) {
-        setLoading(false);
-      }
-    }
-  }, [props.scenario.scenario_id]);
-
-  useEffect(() => {
-    void loadCampaigns();
-    return () => {
-      loadSeqRef.current += 1;
-    };
-  }, [loadCampaigns, props.refreshNonce]);
 
   useEffect(() => {
     setSelectedNodeId(props.selectedNodeIdOverride ?? null);
@@ -206,8 +157,8 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
         baseline_mode: hasMx3 ? "oracle_mumax3" : "baseline_variant",
         variants,
       });
-      setCampaigns((prev) => [created, ...prev.filter((c) => c.campaign_id !== created.campaign_id)]);
       props.onSelectCampaignId(created.campaign_id);
+      props.onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -234,7 +185,7 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
               Graf sweepów i postęp wykonania (Live DAG)
             </h3>
             <p className="tl-surface-card__subtitle" style={{ marginTop: 4 }}>
-              To badanie nie ma jeszcze uruchomionej kampanii wielowariantowej. Wybierz warianty
+              Wersja v{props.version.version_number} nie ma jeszcze kampanii wielowariantowej. Wybierz warianty
               FDM / FEM / MuMax3, podejrzyj wygenerowane skrypty i uruchom kolejkę z zakładki
               „2. Warianty FDM/FEM i start”.
             </p>
@@ -331,7 +282,7 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
               type="button"
               className="fm-button fm-button--secondary"
               style={{ fontSize: 12, paddingInline: 10 }}
-              onClick={() => void loadCampaigns()}
+              onClick={props.onRefresh}
             >
               <RefreshCw size={12} aria-hidden="true" />
               <span>Odśwież</span>

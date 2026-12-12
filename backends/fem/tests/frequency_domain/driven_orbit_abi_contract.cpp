@@ -397,11 +397,13 @@ void test_periodic_demag_weak_form() {
         return (gradient[i][axis] * (node == 0 ? 2 : 1) +
                 gradient[0][axis] * (node == i ? 2 : 1)) / 5.0;
     };
-    for (double angle : {0.0}) {
+    for (double angle : {0.0, 1.0e-6, -0.74, 0.74, 0.0}) {
         const double q[3]{-0.5 * angle / kEdge, 0.5 * angle / kEdge, 0.0};
         const Complex lift[4]{1.0, 1.0, std::polar(1.0, -angle), 1.0};
         ok = field.prepare_periodic_cell_bloch(q, error);
         check(ok, error.c_str());
+        check(field.uses_periodic_bloch_demag() == (angle != 0.0),
+              "Bloch Poisson certificate must follow the current sector");
         std::array<Complex, 4> charge{}, phi{};
         for (std::size_t node = 0; node < 4; ++node) {
             for (std::size_t axis = 0; axis < 3; ++axis) {

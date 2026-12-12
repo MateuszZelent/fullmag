@@ -91,7 +91,10 @@ export interface ScenarioCardProps {
   readonly onOpenRevisionInspector?: () => void;
   readonly onLiveDraftChange?: (draft: StudyLiveScriptDraft | null) => void;
   readonly onOracleStatusChange?: (status: "ready" | "running" | "missing" | null) => void;
-  readonly onCampaignsLoaded?: (campaigns: readonly ComparisonCampaignRecord[]) => void;
+  readonly campaigns: readonly ComparisonCampaignRecord[];
+  readonly campaignsLoading: boolean;
+  readonly campaignsError: string | null;
+  readonly onRefreshCampaigns: () => void;
   readonly onSelectDagNode?: (node: CampaignDagNodeRecord | null) => void;
   readonly queueing: boolean;
   readonly historyRefreshNonce?: number;
@@ -838,8 +841,16 @@ export function ScenarioCard(props: ScenarioCardProps) {
             handleSelectFocus(hasMx3InStudy ? { kind: "source_mx3" } : { kind: "script_base" })
           }
         />
+      ) : (effectiveSubTab === "dag" || effectiveSubTab === "results") && props.campaignsError ? (
+        <div className="tl-surface-card">
+          <div className="tl-alert tl-alert--danger" role="alert">{props.campaignsError}</div>
+          <button type="button" className="fm-button fm-button--secondary" onClick={props.onRefreshCampaigns}>
+            Ponów pobieranie kampanii
+          </button>
+        </div>
       ) : effectiveSubTab === "dag" ? (
         <SweepDagGraph
+          key={version.version_id}
           scenario={scenario}
           version={version}
           selectedCampaignId={props.selectedCampaignId ?? null}
@@ -851,20 +862,33 @@ export function ScenarioCard(props: ScenarioCardProps) {
               props.onSelectStudyFocus?.({ kind: "dag", nodeId: node.node_id });
             }
           }}
-          onCampaignsLoaded={props.onCampaignsLoaded}
+          campaigns={props.campaigns}
+          loading={props.campaignsLoading}
+          onRefresh={props.onRefreshCampaigns}
           targetRevision={props.targetRevision}
           checkouts={props.checkouts ?? []}
-          refreshNonce={(props.campaignRefreshNonce ?? 0) + (props.historyRefreshNonce ?? 0)}
           onOpenRun={props.onOpenRun}
           onConfigureCampaign={() => handleSelectFocus({ kind: "variants" })}
           onOpenDefinition={() =>
             handleSelectFocus(hasMx3InStudy ? { kind: "source_mx3" } : { kind: "script_base" })
           }
         />
-      ) : effectiveSubTab === "results" ? (
+      ) : effectiveSubTab === "results" && !props.selectedCampaignId ? (
+        <div className="tl-surface-card" role="status">
+          {props.campaignsLoading ? "Ładowanie kampanii…" : (
+            <>
+              <p>Wersja v{version.version_number} nie ma kampanii. Pojedyncze próby znajdziesz w historii.</p>
+              <button type="button" className="fm-button fm-button--secondary" onClick={props.onRefreshCampaigns}>
+                Odśwież kampanie
+              </button>
+            </>
+          )}
+        </div>
+      ) : effectiveSubTab === "results" && props.selectedCampaignId ? (
         <ConvergenceChartsView
+          key={props.selectedCampaignId}
           scenarioId={scenario.scenario_id}
-          campaignId={props.selectedCampaignId ?? null}
+          campaignId={props.selectedCampaignId}
           initialSubView={activeFocus.kind === "results" ? activeFocus.subView : undefined}
           onSubViewChange={(next) => props.onSelectStudyFocus?.({ kind: "results", subView: next })}
           refreshNonce={(props.campaignRefreshNonce ?? 0) + (props.historyRefreshNonce ?? 0)}
@@ -898,6 +922,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
         <>
           {isPhysical ? (
             <CheckoutHistoryTab
+              key={scenario.scenario_id}
               scenarioId={scenario.scenario_id}
               refreshNonce={(props.campaignRefreshNonce ?? 0) + (props.historyRefreshNonce ?? 0)}
               onOpenRun={props.onOpenRun}

@@ -8,6 +8,7 @@ import {
   evaluateThreePartVerdict,
   parseFullmagScalarsCsv,
   parseMumaxTableText,
+  parseSeriesArtifact,
 } from "../dist/index.js";
 
 describe("FullMagValid v3 convergence, parsers & 3-part orthogonal verdict", () => {
@@ -47,6 +48,58 @@ describe("FullMagValid v3 convergence, parsers & 3-part orthogonal verdict", () 
     assert.equal(cmp.toleranceBudgetPct, 20);
   });
 
+  it("evaluates both grids without hiding a peak between reference samples", () => {
+    const coarse = { x: [0, 1], y: [0, 1] };
+    const fine = { x: [0, 0.25, 0.75, 1], y: [0, 0.25, 1.75, 1] };
+    const result = alignAndCompareSeries(coarse, fine, { atol: 0.05 });
+    assert.ok(result);
+    assert.equal(result.passed, false);
+    assert.equal(result.maxAbsError, 1);
+    assert.deepEqual(result.xValues, fine.x);
+    assert.deepEqual(result.deltaValues, [0, 0, 1, 0]);
+    assert.equal(alignAndCompareSeries(fine, coarse)?.maxAbsError, 1);
+    const tiny = { x: [0, 1e-20, 2e-20], y: [1, 3, 5] };
+    assert.equal(alignAndCompareSeries(tiny, tiny)?.fullPointCount, 3);
+  });
+
+  it("rejects malformed or unordered trajectories and isolated touching endpoints", () => {
+    const valid = { x: [0, 1], y: [0, 1] };
+    for (const other of [
+      { x: [0, 1, 1], y: [0, 123, 1] },
+      { x: [1, 0], y: [1, 0] },
+      { x: [0, 0.5, 1], y: [0, NaN, 1] },
+      { x: [0, 1], y: [0, 1, 2] },
+      { x: [1, 2], y: [1, 2] },
+      { x: [1], y: [1] },
+    ]) assert.equal(alignAndCompareSeries(valid, other, { atol: 0 }), null);
+    assert.equal(alignAndCompareSeries(valid, valid, { atol: -1 }), null);
+    assert.equal(alignAndCompareSeries(valid, valid, { rtol: NaN, atol: 0 }), null);
+  });
+
+  it("preserves the MuMax3 worker axis and rejects conflicting axis metadata", () => {
+    const data = { x: [0, 1], xLabel: "time", xUnit: "ns", channels: { mx: [0, 1] } };
+    const parsed = parseSeriesArtifact(JSON.stringify(data), "series.json");
+    assert.equal(parsed?.xUnit, "ns");
+    assert.equal(parsed?.xLabel, "time");
+    for (const extra of [{ x_unit: "s" }, { x_label: "x" }]) {
+      assert.equal(parseSeriesArtifact(JSON.stringify({ ...data, ...extra }), "series.json"), null);
+    }
+  });
+
+  it("never fills a missing or invalid observation with a numeric zero", () => {
+    const parse = (o: object) => parseSeriesArtifact(JSON.stringify(o), "series.json");
+    for (const invalid of [null, false, "0", ""]) {
+      assert.equal(parse({ x: [0, 1], channels: { mx: { values: [invalid, 1] } } }), null);
+      assert.equal(parse({ x: [0, 1], channels: { mx: [invalid, 1] } }), null);
+      assert.equal(parse({ x: [0, 1], series: { mx: [invalid, 1] } }), null);
+      assert.equal(parse({ x: [invalid, 1], channels: { mx: [0, 1] } }), null);
+    }
+    assert.equal(parseFullmagScalarsCsv("t,mx\n0,0\n0.5, \n1,1"), null);
+    assert.equal(parseMumaxTableText("# t (s)\tmx ()\n0\t0\n0.5\tNaN\n1\t1"), null);
+    const data = parse({ x: [0, 1], channels: { bias: [1, 2] }, units: { bias: "mT" } });
+    assert.equal(data?.units.bias, "mT");
+  });
+
   it("computes observed convergence order p (~2.0) and detects fp32 roundoff plateau", () => {
     const secondOrder = computeObservedConvergenceOrder([
       { paramValue: 40e-15, error: 1.6e-6 },
@@ -63,6 +116,43 @@ describe("FullMagValid v3 convergence, parsers & 3-part orthogonal verdict", () 
       { paramValue: 10e-15, error: 8.5e-7 },
     ]);
     assert.equal(fp32Plateau.plateauDetected, true);
+  });
+
+  it("preserves sub-1e-16 errors and never invents measurements for log(0)", () => {
+    const tiny = computeObservedConvergenceOrder([
+      { paramValue: 4, error: 16e-24 },
+      { paramValue: 2, error: 4e-24 },
+      { paramValue: 1, error: 1e-24 },
+    ]);
+    assert.equal(tiny.observedOrderP, 2);
+    assert.deepEqual(tiny.segmentOrders, [2, 2]);
+    const exact = computeObservedConvergenceOrder([
+      { paramValue: 4, error: 1e-24 },
+      { paramValue: 2, error: 0 },
+      { paramValue: 1, error: 0 },
+    ]);
+    assert.equal(exact.observedOrderP, null);
+    assert.deepEqual(exact.segmentOrders, []);
+    assert.equal(exact.plateauDetected, false);
+  });
+
+  it("uses one median per resolution and distinguishes increasing errors from a plateau", () => {
+    const repeated = computeObservedConvergenceOrder([
+      { paramValue: 4, error: 16 },
+      { paramValue: 2, error: 4 },
+      { paramValue: 1, error: 1 },
+      { paramValue: 1, error: 1 },
+      { paramValue: 1, error: 100 },
+    ]);
+    assert.equal(repeated.observedOrderP, 2);
+    assert.deepEqual(repeated.segmentOrders, [2, 2]);
+    const increasing = computeObservedConvergenceOrder([
+      { paramValue: 4, error: 1 },
+      { paramValue: 2, error: 2 },
+      { paramValue: 1, error: 4 },
+    ]);
+    assert.equal(increasing.observedOrderP, -1);
+    assert.equal(increasing.plateauDetected, false);
   });
 
   it("blocks false-green parity when experiment fidelity diverges or precision/device mismatches", () => {

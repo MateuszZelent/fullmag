@@ -31,6 +31,8 @@ services:
       - testlab-internal
 
   runner-solver:
+    # Reap orphaned native solver children after a timed-out wrapper exits.
+    init: true
     build:
       context: ..
       dockerfile: deploy/Dockerfile.solver

@@ -387,6 +387,40 @@ def _emit_shape_expr(
     return None
 
 
+def _emit_stage_magnetization_reset(
+    lines: list[str],
+    cfg: object,
+    state: Mx3ModelState,
+    world_size: tuple[float, float, float],
+    cell: tuple[float, float, float],
+    line: int,
+    unsupported: list[UnsupportedItem],
+) -> None:
+    """A repeated Uniform(...) is an explicit reset even when the direction matches."""
+    if (
+        isinstance(cfg, Mx3Config)
+        and cfg.kind == "Uniform"
+        and not cfg.transforms
+        and not cfg.overlays
+        and all(isinstance(v, (int, float)) and math.isfinite(v) for v in cfg.args)
+        and any(cfg.args)
+        and not state.m_in_shape_ops
+        and not any(region.texture is not None for region in state.regions.values())
+    ):
+        expr = _emit_texture_expr(cfg, world_size, cell, line=line, unsupported=unsupported)
+        lines.append(f"body.m = {expr}")
+        return
+    unsupported.append(
+        UnsupportedItem(
+            line,
+            "m = ... (between stages)",
+            "m",
+            "mid-pipeline reset requires a finite nonzero Uniform(...) without transforms or regional textures",
+            "unsupported",
+        )
+    )
+
+
 def _emit_texture_expr(
     cfg: Mx3Config,
     world_size: tuple[float, float, float],

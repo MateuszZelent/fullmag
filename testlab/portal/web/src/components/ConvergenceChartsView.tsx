@@ -7,19 +7,21 @@ import type {
 } from "@testlab/contracts";
 import { testlabApi } from "../api/client";
 import {
+  drawSeriesLine,
   fidelityStatusLabel,
   formatBytes,
   formatDurationMs,
   formatScientific,
   getSeriesColor,
   isInverseSweepParam,
+  matchesCampaignResult,
   physicsVerdictLabel,
   sampleTrajectoryAtX,
 } from "../model/v3Helpers";
 
 export interface ConvergenceChartsViewProps {
   readonly scenarioId: string;
-  readonly campaignId: string | null;
+  readonly campaignId: string;
   readonly initialSubView?: "trajectories" | "convergence";
   readonly onSubViewChange?: (subView: "trajectories" | "convergence") => void;
   readonly refreshNonce?: number;
@@ -57,7 +59,7 @@ function readThemePalette() {
 }
 
 export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
-  const scopeKey = `${props.scenarioId}::${props.campaignId ?? ""}`;
+  const scopeKey = `${props.scenarioId}::${props.campaignId}`;
   const [subView, setSubView] = useState<ResultsSubView>(props.initialSubView ?? "trajectories");
   useEffect(() => {
     if (props.initialSubView) {
@@ -68,8 +70,13 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
     setSubView(next);
     props.onSubViewChange?.(next);
   };
-  const [comparison, setComparison] = useState<StudyResultsComparisonResponse | null>(null);
-  const [convergence, setConvergence] = useState<StudyConvergenceResponse | null>(null);
+  const [results, setResults] = useState<{
+    comparison: StudyResultsComparisonResponse;
+    convergence: StudyConvergenceResponse;
+    baseline: string;
+  } | null>(null);
+  const [errorMetric, setErrorMetric] = useState({ scopeKey, metric: "" });
+  const selectedErrorMetric = errorMetric.scopeKey === scopeKey ? errorMetric.metric : "";
   const [selection, setSelection] = useState<{
     scopeKey: string;
     metric: string;
@@ -92,12 +99,17 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
   const trajCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const resCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const convCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const lastScopeKeyRef = useRef<string | null>(null);
 
   const activeMetric = selection.scopeKey === scopeKey ? selection.metric : "";
   const activeBaselineRunId = selection.scopeKey === scopeKey ? selection.baselineRunId : "";
   const activeHiddenRunIds =
     selection.scopeKey === scopeKey ? selection.hiddenRunIds : EMPTY_HIDDEN_RUN_IDS;
+  const comparison = !error && results && results.baseline === activeBaselineRunId &&
+    matchesCampaignResult(results.comparison, props.scenarioId, props.campaignId, activeMetric)
+    ? results.comparison : null;
+  const convergence = !error && results &&
+    matchesCampaignResult(results.convergence, props.scenarioId, props.campaignId, selectedErrorMetric)
+    ? results.convergence : null;
 
   // Observe panel resize and document data-theme changes to redraw Canvas 2D charts cleanly.
   useEffect(() => {
@@ -140,15 +152,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
 
   useEffect(() => {
     let cancelled = false;
-    const isScopeChange = lastScopeKeyRef.current !== scopeKey;
-    lastScopeKeyRef.current = scopeKey;
-    if (isScopeChange) {
-      setComparison(null);
-      setConvergence(null);
-      setHoverX(null);
-    }
     setLoading(true);
-    setError(null);
 
     void Promise.all([
       testlabApi.compareStudyResults(props.scenarioId, {
@@ -158,14 +162,18 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
       }),
       testlabApi.getStudyConvergence(props.scenarioId, {
         campaignId: props.campaignId,
-        metric: activeMetric || undefined,
+        metric: selectedErrorMetric || undefined,
       }),
     ])
       .then(([cmp, conv]) => {
         if (cancelled) return;
+        if (!matchesCampaignResult(cmp, props.scenarioId, props.campaignId, activeMetric) ||
+            !matchesCampaignResult(conv, props.scenarioId, props.campaignId, selectedErrorMetric)) {
+          throw new Error("Odpowiedź nie odpowiada wybranej kampanii i metrykom.");
+        }
         setHoverX(null);
-        setComparison(cmp);
-        setConvergence(conv);
+        setError(null);
+        setResults({ comparison: cmp, convergence: conv, baseline: activeBaselineRunId });
       })
       .catch((err) => {
         if (cancelled) return;
@@ -185,6 +193,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
     props.campaignId,
     scopeKey,
     activeMetric,
+    selectedErrorMetric,
     activeBaselineRunId,
     props.refreshNonce,
     manualRefreshTick,
@@ -208,6 +217,18 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
     }
     return Number.isFinite(min) && Number.isFinite(max) && min < max ? { min, max } : null;
   }, [comparison, visibleChannels]);
+
+  const residualChannels = visibleChannels.filter((ch) =>
+    !ch.is_baseline && (ch.x_values ?? comparison?.x_values ?? []).length > 0 && ch.delta_values.length > 0);
+  const hasResiduals = residualChannels.length > 0;
+  const showResiduals = hasResiduals && (residualScale === "linear" ||
+    residualChannels.some((ch) => ch.delta_values.some((delta) => delta !== 0)));
+  const constantTolerance = showResiduals && comparison && !comparison.rtol ? comparison.atol : null;
+  const isConvergence = subView === "convergence";
+  const menu = isConvergence ? results?.convergence : results?.comparison;
+  const displayedMetrics = menu?.available_metrics ?? [];
+  const displayedMetric = (isConvergence ? selectedErrorMetric : activeMetric) || menu?.metric_key || "";
+  const hasLogData = convergence?.series.some((series) => series.points.some((p) => p.error > 0));
 
   // Draw synchronized Trajectory & Residual Canvas 2D charts
   useEffect(() => {
@@ -239,32 +260,31 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
       const { min: xMin, max: xMax } = trajectoryDomain;
       const xSpan = Math.max(1e-30, xMax - xMin);
 
-      const allY: number[] = [];
+      let yMin = Infinity;
+      let yMax = -Infinity;
+      const include = (v: number) => {
+        if (!Number.isFinite(v)) return;
+        yMin = Math.min(v, yMin);
+        yMax = Math.max(v, yMax);
+      };
       for (const ch of visibleChannels) {
         if ((ch.x_values ?? comparison.x_values).length === 0) continue;
         const vals = mode === "trajectory" ? ch.y_values : ch.delta_values;
-        for (const v of vals) {
-          if (!Number.isFinite(v)) continue;
-          if (mode === "residual" && residualScale === "log10") {
-            allY.push(Math.log10(Math.max(1e-16, Math.abs(v))));
-          } else {
-            allY.push(v);
-          }
-        }
+        for (const v of vals) include(mode === "residual" && residualScale === "log10" ? Math.log10(Math.abs(v)) : v);
       }
-      if (mode === "residual" && comparison.atol && comparison.atol > 0) {
+      if (mode === "residual" && constantTolerance && constantTolerance > 0) {
         if (residualScale === "log10") {
-          allY.push(Math.log10(comparison.atol));
+          include(Math.log10(constantTolerance));
         } else {
-          allY.push(comparison.atol, -comparison.atol);
+          include(constantTolerance);
+          include(-constantTolerance);
         }
       }
-
-      let yMin = allY.length > 0 ? Math.min(...allY) : -1;
-      let yMax = allY.length > 0 ? Math.max(...allY) : 1;
-      if (Math.abs(yMax - yMin) < 1e-15) {
-        yMin -= 1;
-        yMax += 1;
+      if (!Number.isFinite(yMin)) return;
+      if (yMin === yMax) {
+        const extent = Math.abs(yMin) * 0.1 || 1;
+        yMin -= extent;
+        yMax += extent;
       }
       const yMargin = (yMax - yMin) * 0.1;
       yMin -= yMargin;
@@ -310,10 +330,10 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
       }
 
       // Tolerance band on residual chart
-      if (mode === "residual" && comparison.atol && comparison.atol > 0) {
+      if (mode === "residual" && constantTolerance && constantTolerance > 0) {
         if (residualScale === "linear") {
-          const yTop = Math.max(pad.top, toY(comparison.atol));
-          const yBot = Math.min(pad.top + plotH, toY(-comparison.atol));
+          const yTop = Math.max(pad.top, toY(constantTolerance));
+          const yBot = Math.min(pad.top + plotH, toY(-constantTolerance));
           ctx.fillStyle = palette.okBand;
           ctx.fillRect(pad.left, yTop, plotW, Math.max(2, yBot - yTop));
           ctx.strokeStyle = palette.okLine;
@@ -326,7 +346,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
           ctx.stroke();
           ctx.setLineDash([]);
         } else {
-          const yTol = toY(Math.log10(comparison.atol));
+          const yTol = toY(Math.log10(constantTolerance));
           if (yTol >= pad.top && yTol <= pad.top + plotH) {
             ctx.strokeStyle = palette.okLine;
             ctx.setLineDash([5, 4]);
@@ -349,25 +369,8 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
         ctx.strokeStyle = color;
         ctx.lineWidth = ch.is_baseline ? 2.6 : 1.9;
         if (ch.is_baseline) ctx.setLineDash([6, 3]);
-        ctx.beginPath();
-        let started = false;
-        for (let i = 0; i < Math.min(xs.length, vals.length); i += 1) {
-          const rawV = vals[i]!;
-          if (!Number.isFinite(rawV)) continue;
-          const yVal =
-            mode === "residual" && residualScale === "log10"
-              ? Math.log10(Math.max(1e-16, Math.abs(rawV)))
-              : rawV;
-          const px = toX(xs[i]!);
-          const py = toY(yVal);
-          if (!started) {
-            ctx.moveTo(px, py);
-            started = true;
-          } else {
-            ctx.lineTo(px, py);
-          }
-        }
-        ctx.stroke();
+        ctx.fillStyle = color;
+        drawSeriesLine(ctx, xs, vals, toX, toY, mode === "residual" && residualScale === "log10");
         ctx.setLineDash([]);
       });
 
@@ -397,7 +400,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
 
     drawLineChart(trajCanvasRef.current, "trajectory");
     drawLineChart(resCanvasRef.current, "residual");
-  }, [comparison, visibleChannels, activeHiddenRunIds, residualScale, hoverX, subView, renderTick, trajectoryDomain]);
+  }, [comparison, constantTolerance, visibleChannels, activeHiddenRunIds, residualScale, hoverX, subView, renderTick, trajectoryDomain]);
 
   const extConvergence = convergence as ExtendedConvergenceResponse | null;
   const convergenceUseInverse = extConvergence
@@ -443,36 +446,27 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
       return convergenceUseInverse && pt.param_value > 0 ? 1 / pt.param_value : pt.param_value;
     };
 
-    const logXs: number[] = [];
-    const logYs: number[] = [];
-    if (Array.isArray(extConvergence.x_values)) {
-      for (const xv of extConvergence.x_values) {
-        if (Number.isFinite(xv) && xv > 0) {
-          logXs.push(Math.log10(xv));
-        }
-      }
-    }
+    let xMin = Infinity;
+    let xMax = -Infinity;
+    let yMin = Infinity;
+    let yMax = -Infinity;
     for (const s of extConvergence.series) {
-      for (const pt of s.points as readonly ExtendedConvergencePoint[]) {
+      for (const pt of s.points) {
         const xVal = resolvePointX(pt);
-        if (xVal > 0 && pt.error >= 0) {
-          logXs.push(Math.log10(xVal));
-          logYs.push(Math.log10(Math.max(1e-16, pt.error)));
-        }
+        if (xVal <= 0 || pt.error <= 0) continue;
+        const lx = Math.log10(xVal);
+        const ly = Math.log10(pt.error);
+        xMin = Math.min(xMin, lx - 0.15);
+        xMax = Math.max(xMax, lx + 0.15);
+        yMin = Math.min(yMin, ly - 0.4);
+        yMax = Math.max(yMax, ly + 0.4);
       }
     }
+    if (!Number.isFinite(xMin)) return;
     if (extConvergence.threshold && extConvergence.threshold > 0) {
-      logYs.push(Math.log10(extConvergence.threshold));
-    }
-    if (logXs.length === 0 || logYs.length === 0) return;
-
-    let xMin = Math.min(...logXs) - 0.15;
-    let xMax = Math.max(...logXs) + 0.15;
-    let yMin = Math.min(...logYs) - 0.4;
-    let yMax = Math.max(...logYs) + 0.4;
-    if (xMax <= xMin) {
-      xMin -= 0.5;
-      xMax += 0.5;
+      const bound = Math.log10(extConvergence.threshold);
+      yMin = Math.min(yMin, bound - 0.4);
+      yMax = Math.max(yMax, bound + 0.4);
     }
 
     const toX = (lx: number) => pad.left + ((lx - xMin) / (xMax - xMin)) * plotW;
@@ -561,11 +555,11 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
       const pts = (s.points as readonly ExtendedConvergencePoint[])
         .map((pt) => {
           const xVal = resolvePointX(pt);
-          if (!(xVal > 0) || !(pt.error >= 0)) return null;
+          if (!(xVal > 0) || !(pt.error > 0)) return null;
           return {
             xVal,
-            px: toX(Math.log10(Math.max(1e-16, xVal))),
-            py: toY(Math.log10(Math.max(1e-16, pt.error))),
+            px: toX(Math.log10(xVal)),
+            py: toY(Math.log10(pt.error)),
           };
         })
         .filter((p): p is NonNullable<typeof p> => p !== null)
@@ -641,22 +635,27 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            {comparison && comparison.available_metrics.length > 0 ? (
+            {displayedMetrics.length > 0 ? (
               <label className="tl-inline-control">
                 <span>Metryka:</span>
                 <select
                   className="tl-select"
-                  value={activeMetric || comparison.metric_key}
-                  onChange={(e) =>
-                    setSelection((prev) => ({
+                  value={displayedMetric}
+                  onChange={(e) => {
+                    const metric = e.target.value;
+                    if (isConvergence) setErrorMetric({ scopeKey, metric });
+                    else setSelection((prev) => ({
                       scopeKey,
-                      metric: e.target.value,
+                      metric,
                       baselineRunId: prev.scopeKey === scopeKey ? prev.baselineRunId : "",
                       hiddenRunIds: prev.scopeKey === scopeKey ? prev.hiddenRunIds : {},
-                    }))
-                  }
+                    }));
+                  }}
                 >
-                  {comparison.available_metrics.map((m) => (
+                  {!displayedMetrics.includes(displayedMetric) ? (
+                    <option value={displayedMetric} disabled>Brak danych dla {displayedMetric}</option>
+                  ) : null}
+                  {displayedMetrics.map((m) => (
                     <option key={m} value={m}>
                       {m}
                     </option>
@@ -665,23 +664,27 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
               </label>
             ) : null}
 
-            {subView === "trajectories" && comparison && comparison.channels.length > 0 ? (
+            {subView === "trajectories" && results && results.comparison.channels.length > 0 ? (
               <>
                 <label className="tl-inline-control">
-                  <span>Baseline:</span>
+                  <span>Baza porównania</span>
                   <select
                     className="tl-select"
-                    value={activeBaselineRunId || comparison.baseline_run_id || ""}
-                    onChange={(e) =>
+                    value={comparison ? comparison.baseline_run_id ?? "" : activeBaselineRunId}
+                    onChange={(e) => {
+                      const baselineRunId = e.target.value;
                       setSelection((prev) => ({
                         scopeKey,
                         metric: prev.scopeKey === scopeKey ? prev.metric : "",
-                        baselineRunId: e.target.value,
+                        baselineRunId,
                         hiddenRunIds: prev.scopeKey === scopeKey ? prev.hiddenRunIds : {},
-                      }))
-                    }
+                      }));
+                    }}
                   >
-                    {comparison.channels.map((ch) => (
+                    {!comparison?.baseline_run_id ? (
+                      <option value="" disabled>Brak zakwalifikowanej bazy</option>
+                    ) : null}
+                    {results.comparison.channels.map((ch) => (
                       <option key={ch.run_id} value={ch.run_id}>
                         {ch.label} ({ch.run_id.slice(0, 10)})
                       </option>
@@ -693,6 +696,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                   type="button"
                   className="fm-button fm-button--secondary"
                   style={{ fontSize: 11.5, paddingInline: 10 }}
+                  disabled={!hasResiduals}
                   onClick={() =>
                     setResidualScale((prev) => (prev === "linear" ? "log10" : "linear"))
                   }
@@ -720,7 +724,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
         ) : null}
       </div>
 
-      {loading && !comparison ? (
+      {error ? null : loading && !(isConvergence ? convergence : comparison) ? (
         <div className="tl-surface-card" style={{ padding: 18 }}>
           <p style={{ margin: 0, fontSize: 12.5, color: "var(--fm-text-secondary)" }}>
             Ładowanie danych porównawczych i krzywych zbieżności…
@@ -765,6 +769,11 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                   })}
                 </div>
 
+                {comparison.baseline_run_id === null ? (
+                  <p className="tl-surface-card__subtitle" role="status">
+                    Brak zakwalifikowanej bazy dla tej metryki. Wybierz przebieg z wiarygodnym pomiarem.
+                  </p>
+                ) : null}
                 {trajectoryDomain ? (
                   <div className="tl-charts-stack">
                     <div>
@@ -794,6 +803,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                       </div>
                       <canvas
                         ref={trajCanvasRef}
+                        aria-label={`Przebieg ${comparison.metric_key} [${comparison.y_unit}]`}
                         className="tl-canvas-chart"
                         style={{ height: 220 }}
                         onPointerMove={handleCanvasPointerMove}
@@ -804,27 +814,36 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                     <div>
                       <div className="tl-chart-caption">
                         <strong>
-                          Rezyduum Δ = kandydat − baseline ({residualScale === "linear" ? "liniowo" : "log₁₀ |Δ|"})
+                          Różnica Δ = kandydat − baza ({residualScale === "linear" ? "liniowo" : "log₁₀ |Δ|"})
                         </strong>
-                        {comparison.atol ? (
-                          <span className="tl-pill tl-pill--ok tl-pill--mono">
-                            Pas tolerancji ±{formatScientific(comparison.atol, 1)}
+                        {showResiduals && comparison.atol !== null ? (
+                          <span className="tl-pill tl-pill--mono">
+                            Tolerancja {formatScientific(comparison.atol, 2)} {comparison.y_unit}
+                            {comparison.rtol ? ` + ${formatScientific(comparison.rtol, 2)} × |wartość odniesienia|` : ""}
                           </span>
                         ) : null}
+                        {showResiduals && residualScale === "log10" ? <span>Dokładne zera pominięto na osi logarytmicznej.</span> : null}
                       </div>
-                      <canvas
-                        ref={resCanvasRef}
-                        className="tl-canvas-chart"
-                        style={{ height: 185 }}
-                        onPointerMove={handleCanvasPointerMove}
-                        onPointerLeave={() => setHoverX(null)}
-                      />
+                      {showResiduals ? (
+                        <canvas
+                          ref={resCanvasRef}
+                          aria-label={`Różnica ${comparison.metric_key} względem bazy [${comparison.y_unit}]`}
+                          className="tl-canvas-chart"
+                          style={{ height: 185 }}
+                          onPointerMove={handleCanvasPointerMove}
+                          onPointerLeave={() => setHoverX(null)}
+                        />
+                      ) : (
+                        <p className="tl-surface-card__subtitle">
+                          {hasResiduals ? "Wszystkie różnice wynoszą zero. Wybierz skalę liniową." :
+                            "Brak widocznych próbek do porównania z bazą."}
+                        </p>
+                      )}
                     </div>
                   </div>
                 ) : (
                   <p style={{ margin: "6px 0 0", fontSize: 12, color: "var(--fm-text-secondary)" }}>
-                    Brak wielopunktowego artefaktu <code>series.json</code> / <code>table.txt</code>{" "}
-                    dla tej kampanii — poniżej tabela porównawcza obserwabli skalarnych.
+                    Brak widocznych przebiegów wielopunktowych. Tabela zawiera dostępne pomiary skalarne.
                   </p>
                 )}
               </div>
@@ -840,13 +859,13 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                       <tr>
                         <th scope="col">Realizacja</th>
                         <th scope="col">Host / GPU / SHA</th>
-                        <th scope="col">Max |Δ| (L∞)</th>
-                        <th scope="col">L₂ / RMS</th>
+                        <th scope="col">Max |Δ| (L∞) [{comparison.y_unit}]</th>
+                        <th scope="col">L₂ / RMS [{comparison.y_unit}]</th>
                         <th scope="col">Budżet tol.</th>
                         <th scope="col">Czas / Speedup</th>
                         <th scope="col">Peak VRAM</th>
                         <th scope="col">Wierność</th>
-                        <th scope="col">Werdykt fizyki</th>
+                        <th scope="col">Werdykt fizyki próby</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -854,15 +873,8 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                         const fid = fidelityStatusLabel(ch.fidelity_status);
                         const phys = physicsVerdictLabel(ch.physics_verdict);
                         const gpuSummary = ch.gpu_model || ch.gpu_uuid;
-                        const noMetrics =
-                          (ch.execution_status === "failed" ||
-                            ch.execution_status === "infra_error" ||
-                            ch.execution_status === "timed_out" ||
-                            ch.execution_status === "cancelled") &&
-                          ch.delta_values.length === 0 &&
-                          ch.max_abs_error === 0 &&
-                          ch.l2_error === 0 &&
-                          ch.rms_error === 0;
+                        const noMetrics = ch.delta_values.length === 0;
+                        const isScalar = ch.x_values?.length === 0 && ch.y_values.length === 1;
                         return (
                           <tr key={ch.run_id}>
                             <td>
@@ -877,9 +889,16 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                               <strong>{ch.label}</strong>
                               {ch.is_baseline ? (
                                 <span className="tl-pill" style={{ marginLeft: 6 }}>
-                                  Baseline
+                                  Baza
                                 </span>
                               ) : null}
+                              {isScalar ? (
+                                <div className="tl-mono">
+                                  {formatScientific(ch.y_values[0], 4)} {comparison.y_unit}
+                                  {!noMetrics ? ` · Δ ${formatScientific(ch.delta_values[0], 4)}` : null}
+                                </div>
+                              ) : null}
+                              {noMetrics ? <div>Brak porównywalnych próbek</div> : null}
                             </td>
                             <td style={{ fontSize: 11, lineHeight: 1.45 }}>
                               <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center" }}>
@@ -914,7 +933,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                                 </div>
                               ) : (
                                 <div className="tl-mono" style={{ fontSize: 10, color: "var(--fm-text-muted)", marginTop: 2 }}>
-                                  CPU
+                                  {ch.device === "cpu" ? "CPU" : "GPU bez identyfikatora"}
                                 </div>
                               )}
                             </td>
@@ -927,13 +946,13 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                                 : `${formatScientific(ch.l2_error, 2)} / ${formatScientific(ch.rms_error, 2)}`}
                             </td>
                             <td className="tl-mono">
-                              {ch.tolerance_budget_pct !== null
+                              {!noMetrics && ch.tolerance_budget_pct !== null
                                 ? `${ch.tolerance_budget_pct.toFixed(1)}%`
                                 : "—"}
                             </td>
                             <td className="tl-mono">
                               {formatDurationMs(ch.duration_ms)}
-                              {ch.speedup_vs_baseline !== null
+                              {!noMetrics && ch.speedup_vs_baseline !== null
                                 ? ` (${ch.speedup_vs_baseline.toFixed(2)}×)`
                                 : ""}
                             </td>
@@ -967,11 +986,12 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10, flexWrap: "wrap", gap: 8 }}>
             <div>
               <h4 style={{ margin: 0, fontSize: 13.5, fontWeight: 600 }}>
-                Wykres zbieżności log₁₀–log₁₀: błąd <code>{convergence?.metric_key ?? "—"}</code>{" "}
-                względem <code>{convergenceXAxisLabel}</code>
+                Błąd <code>{convergence?.metric_key ?? "—"}</code>{" "}
+                {convergence?.unit ? `[${convergence.unit}]` : ""} względem <code>{convergenceXAxisLabel}</code>
               </h4>
               <p className="tl-surface-card__subtitle" style={{ marginTop: 2 }}>
-                Rząd zbieżności obserwowany metodą najmniejszych kwadratów + wykrywanie plateau FP32.
+                Rząd p obliczamy z dodatnich median błędu dla kolejnych rozdzielczości w skali log–log.
+                Zera pozostają w tabeli.
               </p>
             </div>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -982,6 +1002,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                     style={{ background: getSeriesColor(idx, s.solver_engine) }}
                   />
                   <span>{s.label}</span>
+                  <code title={s.series_key}>{s.series_key.slice(0, 8)}</code>
                   <strong>
                     p = {s.observed_order_p !== null ? s.observed_order_p.toFixed(2) : "—"}
                   </strong>
@@ -995,33 +1016,47 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
             </div>
           </div>
 
+          {convergence && convergence.excluded_attempt_count > 0 ? (
+            <p className="tl-surface-card__subtitle" role="status">
+              Pominięte próby bez porównywalnego pomiaru ({convergence.excluded_attempt_count}).
+              Wyniki przekraczające tolerancję pozostają w obliczeniach.
+            </p>
+          ) : null}
           {convergence && convergence.series.length > 0 ? (
             <>
-              <canvas
-                ref={convCanvasRef}
-                className="tl-canvas-chart"
-                style={{ height: 280, marginBottom: 14 }}
-              />
+              {hasLogData ? (
+                <canvas
+                  ref={convCanvasRef}
+                  className="tl-canvas-chart"
+                  aria-label={`Błąd ${convergence.metric_key} [${convergence.unit}] względem ${convergenceXAxisLabel}`}
+                  style={{ height: 280, marginBottom: 14 }}
+                />
+              ) : (
+                <p className="tl-surface-card__subtitle">Wszystkie zmierzone błędy są równe zero. Brak danych do dopasowania log–log.</p>
+              )}
               <div className="tl-table-scroll" tabIndex={0} role="region" aria-label="Tabela punktów zbieżności">
                 <table className="tl-table">
                   <thead>
                     <tr>
                       <th scope="col">Solver</th>
-                      <th scope="col">Punkty ({convergence.sweep_param_name})</th>
+                      <th scope="col">{convergence.sweep_param_name} → błąd [{convergence.unit}]</th>
                       <th scope="col">Obserwowany rząd p</th>
                       <th scope="col">Rzędy segmentów</th>
-                      <th scope="col">Plateau FP32</th>
-                      <th scope="col">Bramka najgęstsza</th>
+                      <th scope="col">Plateau</th>
+                      <th scope="col">Próg na najdrobniejszym kroku</th>
                     </tr>
                   </thead>
                   <tbody>
                     {convergence.series.map((s) => (
                       <tr key={s.series_key}>
-                        <td><strong>{s.label}</strong></td>
+                        <td>
+                          <strong>{s.label}</strong>
+                          <div className="tl-mono" title={s.series_key}>Seria {s.series_key.slice(0, 8)}</div>
+                        </td>
                         <td className="tl-mono">
                           {s.points
-                            .map((p) => `${p.param_label}: ${formatScientific(p.error, 2)}`)
-                            .join(" → ")}
+                            .map((p) => `${p.param_label} → ${formatScientific(p.error, 2)}${p.threshold !== null ? " (próg " + formatScientific(p.threshold, 2) + ")" : ""}`)
+                            .join(" · ")}
                         </td>
                         <td className="tl-mono" style={{ fontWeight: 700 }}>
                           {s.observed_order_p !== null ? s.observed_order_p.toFixed(3) : "—"}
@@ -1035,7 +1070,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                           {s.plateau_detected ? (
                             <span className="tl-pill tl-pill--warn">Wykryto plateau</span>
                           ) : (
-                            <span className="tl-pill tl-pill--ok">Brak</span>
+                            <span>{s.segment_orders.length ? "Brak" : "—"}</span>
                           )}
                         </td>
                         <td>
@@ -1059,8 +1094,8 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
             </>
           ) : (
             <p style={{ margin: 0, fontSize: 12.5, color: "var(--fm-text-secondary)" }}>
-              Brak wielopunktowych wyników sweepu dla tego badania. Uruchom kampanię z wybranym
-              sweepem parametrów (np. Δt, nx, h_max), aby wyliczyć rząd zbieżności p.
+              Brak porównywalnych błędów. Wybierz metrykę z wartością odniesienia i uruchom
+              badanie dla kilku kroków czasu lub rozdzielczości siatki.
             </p>
           )}
         </div>

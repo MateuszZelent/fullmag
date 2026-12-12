@@ -44,6 +44,139 @@ node testlab/deploy/verify-stage2-e2e.mjs
 docker exec -i testlab-portal-1 env TESTLAB_URL=http://127.0.0.1:8080 TESTLAB_CLI_PATH=/app/authoring/cli/dist/cli.js node --input-type=module - < testlab/deploy/verify-stage3-e2e.mjs
 ```
 
+W GitHub Actions zadanie `TestLab FDM CPU and FEM planning` kompiluje
+`fullmag-py-core` z badanej rewizji. [Test wykonawcy](workers/solver/test/verify_studies.py)
+generuje skrypty z katalogu, uruchamia obie fazy `anisenergy` dla kroków 40, 20 i 10 fs
+oraz pręt przy 8, 16 i 32 komórkach na FDM CPU FP64. Odczytuje wyniki przez
+wykonawcę i przekazuje pomiary energii do weryfikatora portalu. Dla FEM sprawdza
+siatki zwrócone przez planer Rust. Obliczenia FEM i GPU wymagają osobnej kwalifikacji.
+
+## Odbiór przypadku anisenergy
+
+Katalog i kreator korzystają z jednego [pakietu](adapters/fullmag-scenarios/anisenergy-parity-convergence/).
+Punktem odniesienia jest `external_solvers/3/test/anisenergy.mx3` z podmodułu
+`899177ce99b1d2c24e8166f0f5a90bf7ab0f40a6`, od ustawienia siatki po końcowe `expect`.
+Obowiązują [energia anizotropii jednoosiowej](../docs/physics/0402-uniaxial-anisotropy.md)
+i [równanie LLG](../docs/physics/0200-llg-exchange-reference-engine.md).
+
+W obu etapach `scenario.py` definiuje w `study` ten sam prostopadłościan 32 × 20 × 6 nm.
+Siatka FDM ma 32 × 10 × 2 komórki o wymiarach 1 × 2 × 3 nm. FEM dyskretyzuje tę samą
+objętość. Pole rozmagnesowania i pole zewnętrzne są wyłączone. Wymiana jest aktywna.
+Jednorodny film ma zerowe `Ku2` i `Kc1`–`Kc3` w $\mathrm{J/m^3}$ oraz nie ma
+wymuszeń polowych. Węzły FEM muszą obejmować wszystkie trzy wymiary filmu,
+a wszystkie elementy muszą należeć do magnesu.
+
+Obie fazy rozwiązują równanie LLG z precesją. Domyślna wartość MuMax3
+$\Gamma_\mathrm{LL}=1{,}7595\times10^{11}\,\mathrm{rad/(T\,s)}$ pochodzi
+z `external_solvers/3/engine/torque.go`. Zgodnie z [importerem Python](../packages/fullmag-py/src/fullmag/importers/mx3/emitter_observables.py)
+skrypt przelicza ją na $\gamma=\mu_0\Gamma_\mathrm{LL}$, gdzie w tej konwencji
+$\mu_0=4\pi\times10^{-7}\,\mathrm{T\,m/A}$. W obu etapach wykonawca i Hub
+porównują deklarację i plan z tą wartością z tolerancją względną $10^{-14}$
+na zapis liczby. Wyłączone są DMI (współczynniki zerowe w $\mathrm{J/m^2}$),
+szum termiczny ($0\,\mathrm K$), wymuszenia prądowe i zamrożenie spinów.
+
+Dla izolowanego filmu bez powietrza [generator](portal/orchestration/src/study-codegen.ts)
+przyjmuje jako rozmiar docelowy Tet4 medianę trzech wymiarów komórki FDM, tutaj
+$2\times10^{-9}\,\mathrm{m}$. Siatka pozostaje stała w całej serii 40, 20 i 10 fs.
+Przy jednorodnej magnetyzacji i braku rozmagnesowania badamy błąd całkowania
+w czasie. Rzeczywistą najkrótszą krawędź $h_{\min}$ w metrach wykorzystuje
+[planer FEM](../crates/fullmag-plan/src/fem.rs) do sprawdzenia warunku
+$\Delta t \leq 0{,}1\,\mu_0 M_s h_{\min}^2/(2\gamma A)$ dla jawnego RK4.
+Tryb ścisły odrzuca zbyt duży krok. [Test natywny](workers/solver/test/verify_studies.py)
+sprawdza dopuszczenie przez planer oraz tożsamość węzłów i komórek obu etapów.
+Test `scripts/test_fullmagvalid_anisenergy.py` sprawdza `study.to_ir` dla obu etapów.
+
+| Wejście skalarne lub wektorowe DSL | Wartość w SI | ProblemIR |
+|---|---|---|
+| film.Ms | $10^6\,\mathrm{A\,m^{-1}}$ | materials[].saturation_magnetisation |
+| film.Aex | $10^{-11}\,\mathrm{J\,m^{-1}}$ | materials[].exchange_stiffness |
+| film.Ku1, film.anisU | $10^6\,\mathrm{J\,m^{-3}}$, $(0,0,1)$, jednostka $1$ | materials[].uniaxial_anisotropy, anisotropy_axis |
+| film.alpha | kolejno $1$ i $0$, jednostka $1$ | materials[].damping |
+| film.m | oba przypisania przez fm.texture.uniform, kierunek $(1,0,0.1)$ normalizowany do długości $1$ przed integracją | magnets[].initial_magnetization |
+| study.cell | $(1,2,3)\times10^{-9}\,\mathrm{m}$ | backend_policy.discretization_hints.fdm.cell |
+| study.solver(gamma=…) | $221105{,}29095964963\,\mathrm{m/(A\,s)}$ | study.dynamics.gyromagnetic_ratio |
+| study.solver, study.save | RK4, domyślnie $2\times10^{-14}\,\mathrm{s}$, energia co $10^{-12}\,\mathrm{s}$ | study.dynamics, study.sampling |
+| study.tableautosave | numer kroku, czas w s, składowe magnetyzacji o jednostce $1$ i energie w J co $10^{-12}\,\mathrm{s}$ | study.sampling.table_autosave |
+
+Kryterium `energy_ratio_R` wymaga dwóch odrębnych wykonań po $10^{-9}\,\mathrm{s}$
+i jawnego resetu. W każdym etapie porównaj tłumienie z planem natywnym, a stan początkowy
+z próbką magnetyzacji w czasie lokalnym zero. Zachowaj osobno koniec pierwszego etapu
+i początek drugiego. Cztery wartości `E1_0`, `E1_1`, `E2_0`, `E2_1` to skończone energie
+całkowite w $\mathrm{J}$ na początku i końcu kolejnych etapów.
+Różnice `dE1` i `dE0` oznaczają energię końcową pomniejszoną o początkową przy danym tłumieniu.
+
+Wszystkie zarejestrowane próbki energii muszą być skończone. W `series.json`
+oś czasu w sekundach obejmuje oba etapy, a kanał `e_total` zachowuje ich próbki
+w dżulach. Dla $n_1$ i $n_2$ pomiarów oś ma $n_1+n_2-1$ punktów. W chwili
+resetu wykres zachowuje koniec etapu pierwszego, a `stage_boundaries` przechowuje
+obie strony skoku. Hub sprawdza liczebność, kolejność i wartości brzegowe względem
+pomiarów wykonawcy. W etapie tłumionym energia nie może wzrosnąć powyżej
+dotychczasowego minimum o więcej niż opisany poniżej margines zaokrągleń.
+Skrypt obliczający dodatkowe wielkości nie zastępuje przebiegu użytego do kontroli.
+
+Oba etapy muszą używać tej samej siatki i metody całkowania. Plan FDM i zapis
+wyniku mają potwierdzać rozmiar komórek i wszystkie 640 aktywnych komórek.
+Dla FEM porównujemy identyfikatory topologii z metadanych siatki i pól.
+W serii czasowej wykonawca i Hub porównują krok z planu natywnego z wartością
+zadaną w skrypcie i współrzędną serii po przeliczeniu na sekundy.
+
+Gdy lista zaakceptowanych kroków FEM rozpoczyna się po chwili zero, wykonawca
+odczytuje pierwszy wiersz tabeli StageAutosave z katalogu wyników danego etapu.
+Sprawdza manifesty Zarr, pochodzenie danych, urządzenie i zgodność kolejnych
+wierszy z zaakceptowanymi krokami. Brak potwierdzonego pomiaru dla kroku zero
+wyklucza próbę. Pole `stage_boundaries[].start_source` wskazuje źródło próbki.
+
+Przed dzieleniem wymagaj spadku energii przy tłumieniu większego od progu zaokrągleń.
+Przyjęty margines wynosi 64 odstępy od jedności do następnej liczby w danej precyzji,
+pomnożone przez większą z energii bezwzględnych pierwszego etapu i skalę anizotropii
+$3.84\times10^{-18}\,\mathrm{J}$ (stała anizotropii razy objętość).
+Margines chroni przed dzieleniem przez resztę numeryczną przy niemal stałej energii.
+O zaliczeniu decyduje osobna asercja `abs(dE0/dE1) <= 1e-6` (jednostka $1$).
+Wierność wejść, błąd fazy i zbieżność czasowa to odrębne wyniki.
+
+Kandydatami są FDM CPU FP64, FDM GPU FP64 i FP32 oraz FEM CPU i GPU FP64.
+Każdy wariant wymaga potwierdzenia przez planner i własnego wyniku z urządzeniem,
+precyzją i identyfikatorem wykonania. Sam wpis w katalogu nie kwalifikuje żadnej ścieżki.
+
+## Porównania i historia wyników
+
+Wykres historii łączy powtórzenia tej samej wersji badania, wariantu, skryptu,
+konfiguracji solvera, wielkości i punktu serii z jednostką. Nie porównuje
+wybranych składowych wektora, gdy największy błąd może przypadać na różne indeksy.
+Filtrowanie GPU korzysta z danych próby, która wytworzyła pomiar.
+
+Dla zgodnych osi i jednostek różnica to kandydat minus referencja.
+Dla przebiegów używamy sumy zbiorów czasów obu pomiarów w części wspólnej,
+z interpolacją liniową i bez ekstrapolacji. Normy dyskretne i tolerancje
+obejmują wszystkie te punkty przed redukcją do wyświetlenia. Pusta wartość
+oznacza brak porównania. Rząd zbieżności wyznaczamy z median błędu
+dla różnych rozdzielczości przy jednej rewizji i konfiguracji. Na osi
+liczby komórek wzdłuż wymiaru krokiem względnym jest odwrotność tej liczby.
+Zmiana parametrów materiału nie wyznacza rzędu zbieżności. Dokładne zera
+pozostają w danych i nie są logarytmowane.
+
+## Dowody wykonania i rezerwacje GPU
+
+Hub przelicza `energy_ratio_R` z pomiarów granicznych obu etapów i porównuje
+`observables.json` z `series.json` oraz raportem wykonawcy. Potwierdzenie
+`portal_energy_ratio_v1` nadaje Hub. Starsze próby Fullmaga bez tego dowodu
+pozostają w historii uruchomień, ale nie dostarczają wyników do ponownego użycia.
+
+Dla fizycznego przydziału GPU natywny wykonawca MuMax3 sprawdza widoczność
+dokładnie jednego urządzenia przez CUDA Driver API w procesie uruchamiającym
+solver. Porównuje jego UUID z rezerwacją i model z komunikatem MuMax3.
+W trybie Docker wykonawca wiąże PID z kontenera zadania z kontekstem obliczeniowym
+w `nvidia-smi`. Źródło dowodu zapisuje w `oracle_execution.json`. Brak jednoznacznego
+potwierdzenia urządzenia wyklucza próbę jako referencję. WSL może ograniczać
+[dostępność informacji o procesach GPU](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#features-not-yet-supported).
+
+Po zamknięciu procesu nadrzędnego wykonawca Fullmaga i natywnego MuMax3
+sprawdza całą grupę procesów POSIX. Zatrzymuje pozostałych potomków także po
+awarii lub anulowaniu próby. W trybie Docker po przerwaniu MuMax3 potwierdza
+usunięcie konkretnego kontenera. Brak potwierdzenia pozostawia rezerwację w stanie
+`held_reconciling`. Przed zwolnieniem sprawdź stan tego samego zadania według
+`target_execution_id` i danych kontenera z raportu próby.
+
 ## Struktura katalogów
 
 - `contracts/` — schemat `scenario-v1.schema.json` (`testlab/v1`), walidacja `mode`/`ui_scope`, kanoniczny serializator `scenario.yaml`, typy pakietów, artefaktów, uzgodnień i `result.json`
