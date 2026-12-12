@@ -8190,7 +8190,7 @@ pub fn resolve_planned_runtime_engine(
                 }
                 return Ok(RuntimeEngineInfo {
                     backend_family: "fdm_eigen".into(),
-                    engine_id: fdm::spectral::FDM_BLOCH_SLAB_ENGINE_ID.into(),
+                    engine_id: capabilities::RuntimeEngineId::FdmCpuReference.as_str().into(),
                     engine_label: "CPU FDM Bloch slab (Hermitian reference)".into(),
                     accelerator: "cpu".into(),
                 });
@@ -9320,10 +9320,8 @@ mod tests {
         );
         let spectrum: serde_json::Value =
             serde_json::from_slice(&spectrum.expect("spectrum was published")).unwrap();
-        assert_eq!(
-            spectrum["backend_engine_id"],
-            "fdm_cpu_bloch_slab_reference"
-        );
+        assert_eq!(spectrum["backend_engine_id"], "fdm_cpu_reference");
+        assert_eq!(spectrum["solver_model"], "fdm_bloch_slab_hermitian");
         assert_eq!(spectrum["used_gpu"], false);
         let samples = spectrum["samples"].as_array().expect("signed path samples");
         assert_eq!(samples.len(), 3);

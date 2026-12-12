@@ -24,7 +24,10 @@ def check_fdm_bloch_slab(spectra: list[Path]) -> dict[str, float]:
         document = json.loads(path.read_text(encoding="utf-8"))
         if document["schema_version"] != "eigen_spectrum.v2" or document["used_gpu"]:
             raise ValueError(f"{path} lacks the requested CPU spectral artifact")
-        if document["backend_engine_id"] != "fdm_cpu_bloch_slab_reference":
+        if (
+            document["backend_engine_id"] != "fdm_cpu_reference"
+            or document["solver_model"] != "fdm_bloch_slab_hermitian"
+        ):
             raise ValueError(f"{path} was produced by a different solver")
         [sample] = document["samples"]
         [mode] = sample["modes"]

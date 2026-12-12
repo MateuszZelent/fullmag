@@ -204,7 +204,9 @@ i certyfikaty. Przekazanie modu do Kerr–Bloch wymaga osobnego adaptera.
 `k_sampling`, `operator.include_demag` i źródło równowagi.
 Na ścieżce FDM CPU pole `FdmEigenPlanIR.elastodynamics` przyjmuje
 `None`. Requested intent określa autora ustawienie urządzenia CPU.
-Resolved execution stosuje hermitowski solver warstwowy FP64.
+Resolved execution używa istniejącej tożsamości silnika
+`fdm_cpu_reference` i publikuje hermitowski algorytm warstwowy FP64
+jako `solver_model="fdm_bloch_slab_hermitian"`.
 Operator demagnetyzacji jest rozpoznawalny w provenance.
 Próbki z osobnych $\mathbf k$ mają lokalnie uporządkowane częstości.
 Identyfikacja gałęzi wzdłuż drogi wymaga śledzenia modów.

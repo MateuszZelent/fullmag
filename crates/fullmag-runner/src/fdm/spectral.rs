@@ -568,7 +568,7 @@ fn c_error_buf_to_string(buf: &[u8]) -> String {
     String::from_utf8_lossy(&buf[..end]).trim().to_string()
 }
 
-pub(crate) const FDM_BLOCH_SLAB_ENGINE_ID: &str = "fdm_cpu_bloch_slab_reference";
+const FDM_BLOCH_SLAB_SOLVER_MODEL: &str = "fdm_bloch_slab_hermitian";
 
 fn validate_fdm_bloch_slab_eigen(plan: &FdmEigenPlanIR) -> Result<(), RunError> {
     use super::bloch_slab_eigen::MAX_BLOCH_SLAB_EIGEN_LAYERS;
@@ -795,9 +795,11 @@ fn execute_fdm_bloch_slab_eigen(
         }));
     }
 
+    let engine_id = crate::capabilities::RuntimeEngineId::FdmCpuReference.as_str();
     let spectrum = json!({
         "schema_version": "eigen_spectrum.v2",
-        "backend_engine_id": FDM_BLOCH_SLAB_ENGINE_ID,
+        "backend_engine_id": engine_id,
+        "solver_model": FDM_BLOCH_SLAB_SOLVER_MODEL,
         "used_gpu": false,
         "coupled_mechanics": false,
         "mode_count": first_modes.len(),
@@ -807,7 +809,8 @@ fn execute_fdm_bloch_slab_eigen(
     let manifest = json!({
         "schema_version": "frequency_domain_manifest.v1",
         "solve_kind": "fdm_magnetic_bloch_slab_eigen",
-        "backend_engine_id": FDM_BLOCH_SLAB_ENGINE_ID,
+        "backend_engine_id": engine_id,
+        "solver_model": FDM_BLOCH_SLAB_SOLVER_MODEL,
         "artifacts": {
             "spectrum_v2_path": "eigen/spectrum.v2.json",
             "dispersion_csv_path": "eigen/dispersion.csv",
@@ -856,7 +859,7 @@ fn execute_fdm_bloch_slab_eigen(
         field_snapshot_count: 0,
         auxiliary_artifacts,
         provenance: ExecutionProvenance {
-            execution_engine: FDM_BLOCH_SLAB_ENGINE_ID.into(),
+            execution_engine: engine_id.into(),
             precision: "double".into(),
             resolved_linear_solver: Some("hermitian_cholesky".into()),
             demag_operator_kind: request.include_demag.then(|| "fdm_bloch_slab_exact".into()),
