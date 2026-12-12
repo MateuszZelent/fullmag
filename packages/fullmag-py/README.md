@@ -1,26 +1,20 @@
 # fullmag
 
-Python DSL and live HTTP/WebSocket API client for [Fullmag](https://github.com/MateuszZelent/fullmag),
-a finite-difference (FDM) and finite-element (FEM) micromagnetics platform with CPU and CUDA
-solvers plus an interactive browser Control Room.
+Use `fullmag` to write micromagnetic studies in Python or control a running
+[FullMag](https://github.com/MateuszZelent/fullmag) session. You can define a
+model and inspect its `ProblemIR` locally. The native FDM and FEM solvers and
+the browser interface run separately.
 
-- **PyPI**: <https://pypi.org/project/fullmag/>
-- **Documentation**: <https://fullmag.mzelent.pl>
-- **Interactive Live Python Guide**: <https://fullmag.mzelent.pl/getting-started/interactive-python.html>
-- **Source & Live Examples**: [MateuszZelent/fullmag](https://github.com/MateuszZelent/fullmag) ([`examples/live`](https://github.com/MateuszZelent/fullmag/tree/master/examples/live))
+[Installation](https://fullmag.mzelent.pl/getting-started/installation.html) ·
+[Python API](https://fullmag.mzelent.pl/python-api/index.html) ·
+[Live examples](https://github.com/MateuszZelent/fullmag/tree/master/examples/live)
 
 ![FullMag Control Room Workspace Overview](https://raw.githubusercontent.com/MateuszZelent/fullmag/master/public_docs/site/_static/images/ui/control-room-workspace-overview.png)
 
 ## Installation
 
-```bash
-pip install fullmag
-# or, with uv
-uv add fullmag            # in a uv project
-uv pip install fullmag    # in an existing environment
-```
-
-Optional extras:
+Use Python 3.10 or newer. Install with `python -m pip install fullmag` or
+`uv add fullmag` in a uv project. Choose extras for the tasks you need.
 
 | Extra | Adds | Use for |
 | --- | --- | --- |
@@ -32,119 +26,12 @@ Optional extras:
 pip install "fullmag[meshing,figures,jupyter]"
 ```
 
-Python 3.10 or newer is required. The package is pure Python.
+## Write a study
 
-## What this package provides
-
-`fullmag` is the public scripting surface of Fullmag: you author geometry, materials,
-interactions, and ordered stages in Python, and the library lowers them to canonical `ProblemIR`.
-The native FDM/FEM solvers (Rust, C++, CUDA, MFEM, hypre, libCEED) are **not** bundled in this
-wheel.
-
-Works directly with `pip install fullmag`:
-
-- stage-first authoring (`fm.study(...)`, geometry, materials, textures, stages) and `ProblemIR`
-  inspection;
-- FEM mesh authoring when installed with `fullmag[meshing]`;
-- the interactive live client (`fm.connect()`), driving a running Fullmag instance over HTTP and
-  WebSocket (`fullmag.live.v1`) with binary `FMVP`/`FMTB` field and table readback
-  (`.to_numpy()`, `.as_grid()`, `.to_pandas()`).
-
-Needs a Fullmag runtime (the Docker Compose DEV group in the repository):
-
-- executing solver stages (without `fm.connect()` and without the repository runtime, `fm.relax()` /
-  `fm.run()` return a `Result` with `status="not-executable"`, and `fm.connect()` against an
-  unreachable URL raises `FullmagConnectionError`);
-- the Control Room UI and Docker DEV script runner (`just docker-dev`, `just docker-dev-script`,
-  `just fullmag-dev-container`).
-
-## Published material versions
-
-Use a published catalog key to copy a material into a geometry:
-
-```python
-import fullmag as fm
-
-disc = fm.geometry(fm.Box(100e-9, 100e-9, 10e-9), name="disc")
-disc.material = fm.materials.yig.kuswik
-```
-
-The key must exist in the selected Fullmag instance. Managed script execution
-supplies a catalog snapshot. In standalone Python, bind a snapshot explicitly
-while authoring or loading the script:
-
-```python
-from fullmag.client import Client
-
-with Client("http://127.0.0.1:3197") as client, client.bind_material_catalog():
-    loaded = fm.load_problem_from_script("disc.py")
-```
-
-Archived versions resolve by key. Assigning a version preserves the geometry's
-DMI activation and leaves its coefficients editable. Canonical export embeds
-the effective coefficients and source snapshot for offline replay.
-
-## Interactive Live Python (`fm.connect()`)
-
-Start a Fullmag Docker Compose DEV group from a repository checkout (see
-[Installation](https://fullmag.mzelent.pl/getting-started/installation.html)):
-
-```bash
-python -B scripts/setup_docker.py
-just docker-dev-toolchain
-just docker-dev "$PWD"
-```
-
-Then attach from any Python terminal, script, or Jupyter notebook:
-
-```python
-import fullmag as fm
-
-fm.connect("http://127.0.0.1:3197")  # or omit url to read $FULLMAG_URL
-fm.engine("fdm")
-fm.device("cpu", precision="double")
-fm.cell(5e-9, 5e-9, 10e-9)
-fm.solver(fix_dt=1e-13)
-
-layer = fm.geometry(fm.Box(200e-9, 100e-9, 10e-9, name="layer"), name="layer")
-layer.Ms = 800e3
-layer.Aex = 13e-12
-layer.alpha = 0.5
-layer.m = fm.texture.uniform(1, 1, 0)
-
-result = fm.relax(dt=1e-13, tolT=1e-4, max_steps=1_000)
-
-with fm.transaction():
-    layer.alpha = 0.02
-    fm.b_ext(0.05, 0.0, 0.0)
-
-fm.run_until(
-    lambda sess: sess.table("scalars", columns=("mx",)).column("mx")[-1] < 0.5,
-    chunk_time=10e-12,
-    max_time=500e-12,
-)
-
-m = fm.field("m").to_numpy()      # NumPy array of shape (point_count, 3)
-grid = fm.field("m").as_grid()    # Structured FDM grid (nx, ny, nz, 3)
-df = fm.table("scalars").to_pandas()
-script_py = fm.export_script()    # Canonical reproducible script from server state
-fm.disconnect()
-```
-
-Live client capabilities include:
-
-- **Background client presence heartbeats** (`sessions.heartbeat` every 10 s) so active scripts
-  show up cleanly in Control Room Start Screen **Active simulations**.
-- **Atomic scene edits** (`fm.transaction()`), explicit sync (`fm.sync(reconcile=True)`), and
-  canonical round-trip export (`fm.export_script()`).
-- **WebSocket event callbacks** (`fm.on("scalar.sample", callback)`), **Jupyter live monitors**
-  (`fullmag.live.jupyter.monitor()`), and **multi-group sweeps** (`fm.sweep(fn, groups=[...], ...)`).
-
-![Control Room Start Screen Active Live Python Session](https://raw.githubusercontent.com/MateuszZelent/fullmag/master/public_docs/site/_static/images/ui/start-screen-python-live-connect.png)
-
-## Stage-first study authoring & Control Room
-
-For reproducible batch scripts and FEM studies, use `fm.study(...)` and ordered `study.stages`:
+This film relaxes before a 1 ns time integration. Running the code in ordinary
+Python prints `time_evolution`, the final stage in the model. To calculate
+the trajectory, save the script inside a configured checkout and run it
+with `just fullmag-dev-container film.py "$PWD"`.
 
 ```python
 import fullmag as fm
@@ -152,6 +39,7 @@ import fullmag as fm
 study = fm.study("permalloy_film")
 study.engine("fdm")
 study.device("cpu", precision="double")
+study.mode("strict")
 study.cell(5e-9, 5e-9, 10e-9)
 
 film = study.geometry(fm.Box((200e-9, 100e-9, 10e-9), name="film"), name="film")
@@ -166,11 +54,73 @@ study.solver(fix_dt=1e-13)
 study.stages.add_relax(algorithm="llg_overdamped", dt=1e-13, tolT=1e-5, max_steps=2_000)
 study.tableautosave(50e-12, quantities=["step", "t", "mx", "my", "mz"])
 study.stages.add_run(1e-9)
+print(study.to_ir()["study"]["kind"])
 ```
 
-| FEM Conformal Mesh & Poisson Airbox | Live Time-Series Telemetry |
-|---|---|
-| ![FEM Conformal Mesh and Poisson Airbox](https://raw.githubusercontent.com/MateuszZelent/fullmag/master/public_docs/site/_static/images/ui/viewport-3d-fem-mesh-airbox.png) | ![Control Room Live Time Series](https://raw.githubusercontent.com/MateuszZelent/fullmag/master/public_docs/site/_static/images/ui/charts-live-time-series.png) |
+## Find resonances
+
+For small oscillations around equilibrium, use `study.stages.add_eigenmodes`.
+For the response to a particular RF field, use `add_frequency_response`.
+The [FEM eigensolve tutorial](https://fullmag.mzelent.pl/tutorials/eigensolve.html)
+shows how to save mode profiles and plot dispersion.
+
+The current source checkout also includes `add_nonlinear_dispersion` for free
+periodic motion, `add_nonlinear_frequency_response` for driven motion,
+`add_floquet_stability` for perturbations and `add_dispersive_nep` for
+frequency-dependent coupling to an elastic substrate. These stages require a
+matching FEM CPU runtime in double precision.
+
+## Published material versions
+
+In a managed script, assign a published version with
+`film.material = fm.materials.yig.kuswik` if that key exists in your instance.
+To load a script that uses a catalog key from standalone Python, bind a snapshot
+from the same instance.
+
+```python
+import fullmag as fm
+from fullmag.client import Client
+
+with Client("http://127.0.0.1:3197") as client, client.bind_material_catalog():
+    loaded = fm.load_problem_from_script("film.py")
+```
+
+Archived versions resolve by key. Assigning a version preserves the geometry's
+DMI activation and leaves its coefficients editable. Canonical export embeds
+the effective coefficients and source snapshot for offline replay.
+
+## Control a running session
+
+Start [Control Room](https://fullmag.mzelent.pl/getting-started/installation.html)
+and use an empty session. Run this in a Python shell or notebook. `fm.connect()`
+uses `FULLMAG_URL` or the default `http://127.0.0.1:3197`.
+
+```python
+import fullmag as fm
+
+fm.connect()
+try:
+    fm.engine("fdm")
+    fm.device("cpu", precision="double")
+    fm.cell(5e-9, 5e-9, 10e-9)
+    fm.solver(fix_dt=1e-13)
+    layer = fm.geometry(fm.Box(200e-9, 100e-9, 10e-9), name="layer")
+    layer.Ms = 800e3
+    layer.Aex = 13e-12
+    layer.alpha = 0.5
+    layer.m = fm.texture.uniform(1, 1, 0)
+    result = fm.relax(dt=1e-13, tolT=1e-4, max_steps=1_000)
+    print(result.status)
+    field = fm.field("m")
+    if field is not None:
+        print(field.as_grid().shape)
+finally:
+    fm.disconnect()
+```
+
+The FDM array has shape `(nz, ny, nx, 3)`. The last axis holds the three
+magnetization components. The [live guide](https://fullmag.mzelent.pl/getting-started/interactive-python.html)
+covers transactions, tables, sweeps and exporting a script.
 
 ## Isolated authoring contexts
 

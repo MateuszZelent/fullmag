@@ -7,11 +7,7 @@
     <img src="docs/fullmag-logo-traced-optimized.svg" alt="FullMag logo" width="160" />
   </a>
 
-  <h2>FDM and FEM micromagnetics with Python, CPU/CUDA solvers, and an interactive Control Room</h2>
-
-  <p>
-    <strong>One study model · multiple numerical engines · interactive live Python (<code>fullmag.live</code>) · Control Room v2 · explicit provenance</strong>
-  </p>
+  <h2>Micromagnetic simulations in Python and Control Room</h2>
 
   <p>
     <a href="https://pypi.org/project/fullmag/"><img alt="PyPI fullmag" src="https://img.shields.io/badge/PyPI-pip_install_fullmag-3775A9?style=for-the-badge&amp;logo=pypi&amp;logoColor=white" /></a>
@@ -21,378 +17,166 @@
     <a href="LICENSE"><img alt="License GPL-3.0-or-later" src="https://img.shields.io/badge/License-GPL--3.0--or--later-40A02B?style=for-the-badge" /></a>
   </p>
 
-  <p>
-    <a href="https://fullmag.mzelent.pl/"><strong>Documentation</strong></a>
-    ·
-    <a href="https://pypi.org/project/fullmag/"><strong>PyPI (<code>fullmag</code>)</strong></a>
-    ·
-    <a href="https://fullmag.mzelent.pl/getting-started/interactive-python.html"><strong>Live Python (<code>fm.connect()</code>)</strong></a>
-    ·
-    <a href="https://fullmag.mzelent.pl/frontend/control-room/index.html"><strong>Control Room v2</strong></a>
-    ·
-    <a href="https://fullmag.mzelent.pl/python-api/index.html"><strong>Python API</strong></a>
-    ·
-    <a href="https://fullmag.mzelent.pl/acknowledgements/index.html"><strong>Acknowledgements &amp; EU Grant</strong></a>
-    ·
-    <a href="#quick-start">Quick start</a>
-    ·
-    <a href="docs/specs/capability-matrix-v0.md">Capability matrix</a>
-  </p>
 </div>
 
-## Overview
+FullMag simulates how magnetization changes in space and time. Build a model in
+Python or in the browser, relax it, then follow its dynamics or find its
+resonant modes. Control Room displays the mesh, fields and spectra and can
+export the model as an editable Python script.
 
-FullMag is active research software for finite-difference (FDM) and finite-element (FEM)
-micromagnetics. A model can be authored through the stage-oriented Python API or the Control Room,
-lowered to the canonical `ProblemIR`, checked against backend capabilities, and executed as an
-ordered study. The runtime records requested and resolved execution settings together with solver
-diagnostics and scientific artifacts.
+[Quick start](#quick-start) · [Eigenmodes and dispersion](#eigenmodes-and-dispersion) ·
+[Python API](https://fullmag.mzelent.pl/python-api/index.html) ·
+[Tutorials](https://fullmag.mzelent.pl/tutorials/index.html) ·
+[Validation](https://fullmag.mzelent.pl/validation/index.html)
 
-FullMag combines structured and conforming discretizations, CPU and CUDA implementations,
-time-domain dynamics, direct relaxation, hysteresis, FEM eigenmodes, driven frequency response,
-and interactive 2D/3D analysis in one workflow.
+[![Control Room with the model tree, viewport and inspector](public_docs/site/_static/images/ui/control-room-workspace-overview.png)](https://fullmag.mzelent.pl/frontend/control-room/index.html)
 
-> [!IMPORTANT]
-> Support is resolved for a complete execution lane: physics, discretization, device, precision,
-> solver, mesh class, and workload. Source code or an API object does not by itself imply
-> executable, validated, or production-qualified support. CPU/GPU and FDM/FEM parity is never
-> assumed; consult the [capability matrix](docs/specs/capability-matrix-v0.md).
+## Quick start
 
-<div align="center">
-  <a href="https://fullmag.mzelent.pl/frontend/control-room/index.html">
-    <img src="public_docs/site/_static/images/ui/control-room-workspace-overview.png" alt="FullMag Control Room v2 workspace overview" width="1200" />
-  </a>
-  <p><sub><strong>Control Room v2 (Catppuccin Mocha dark theme):</strong> unified FDM/FEM authoring, semantic explorer, interactive 3D Studio &amp; 2D planar field views, live spectral telemetry, and canonical Python script export.</sub></p>
-</div>
+The [Python package](https://pypi.org/project/fullmag/) lets you write and
+inspect studies with Python 3.10 or later. To run a solver or open Control
+Room, use a running FullMag instance or [start one locally](#docker-development-workspace).
 
-| Catppuccin Latte Light Theme | Start Screen Hub (`/home`) &amp; Compute Rail |
-|---|---|
-| ![Control Room Latte Light Theme](public_docs/site/_static/images/ui/control-room-light-latte-overview.png) | ![Start Screen Hub Overview](public_docs/site/_static/images/ui/start-screen-hub-overview.png) |
-| **Benchmark &amp; Study Template Library** | **Multi-Instance Session Tabs (`/session/<slug>`)** |
-| ![Start Screen Model Templates](public_docs/site/_static/images/ui/start-screen-model-templates.png) | ![Multi-Instance Session Tabs](public_docs/site/_static/images/ui/multi-instance-session-tabs.png) |
+```bash
+python -m pip install fullmag
+```
 
-## What's new in FullMag (2026)
+Try this in a fresh Python process. The script describes a Permalloy film
+and requests relaxation on a finite-difference grid. The last line prints
+`relaxation` so you can check the study before you run it.
 
-| Area | Highlights | Reference |
+```python
+# %% Film
+import fullmag as fm
+
+study = fm.study("film")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.mode("strict")
+study.cell(5e-9, 5e-9, 10e-9)
+film = study.geometry(fm.Box(200e-9, 100e-9, 10e-9), name="film")
+film.Ms = 800e3
+film.Aex = 13e-12
+film.alpha = 0.1
+film.m = fm.texture.uniform(1, 0.1, 0)
+
+# %% Relaxation
+study.exchange()
+study.demag()
+study.stages.add_relax(
+    algorithm="projected_gradient_bb", tolT=1e-5, max_steps=2000
+).tableautosave(every_steps=10, quantities=["step", "mx", "my", "mz", "E_total"])
+print(study.to_ir()["study"]["kind"])
+```
+
+Save the script as `film.py` in the checkout to run it with
+`just fullmag-dev-container film.py "$PWD"` after setup. In the results,
+check why relaxation stopped. Reaching the step limit can leave the film
+out of equilibrium.
+
+## Numerical engines
+
+| Start with | When you need | First example |
 |---|---|---|
-| **PyPI `fullmag` package** | Pure-Python DSL + HTTP/WebSocket live client installable via `pip install fullmag` or `uv add fullmag` with `[meshing]`, `[figures]`, `[jupyter]` extras | [PyPI `fullmag`](https://pypi.org/project/fullmag/) |
-| **Interactive Live Python (`fullmag.live`)** | Attach REPLs, scripts, or Jupyter notebooks with `fm.connect()` while Control Room updates live; transactional edits (`fm.transaction()`), conditional `fm.run_until()`, binary `FMVP`/`FMTB` field/table readback, and 10 s presence heartbeats | [Live Python guide](https://fullmag.mzelent.pl/getting-started/interactive-python.html) |
-| **Control Room v2 Workspace** | Unified Start Screen (`/home`), per-session tabs (`/session/<slug>`), domain Ribbon (`File -> Save canonical copy as...`), `Ctrl+Shift+P` Command Search, 5-tab Semantic Explorer, and Latte/Mocha themes | [Control Room v2](https://fullmag.mzelent.pl/frontend/control-room/index.html) |
-| **Dedicated Semantic Inspectors** | Draft/Apply isolation across purpose-built panels for CSG Geometry, Materials &amp; Regions, Magnetic Textures, Physics/Couplings/Frozen Spins, RF Antennas &amp; Sinc Waveforms, SOT/STT Spin Transport, FEM Airbox &amp; Study Stage re-execution | [Semantic Inspectors](https://fullmag.mzelent.pl/frontend/inspectors/index.html) |
-| **3D Studio, 2D Planar &amp; Spectral Views** | Three.js HDRI Studio PNG export, Poisson Airbox FEM mesh cutaway, reworked 2D Planar Field Map (streamlines, contours, line profiles, multi-slice), plus live ECharts time series, hysteresis playback, eigenmode dispersion, and FMR spectra | [Visualization UI](https://fullmag.mzelent.pl/frontend/visualization/index.html) |
+| Finite differences (FDM) | A regular grid for films, wires or multilayers, with FFT demagnetization | [Relax a film](https://fullmag.mzelent.pl/getting-started/first-fdm-simulation.html) |
+| Finite elements (FEM) | A mesh that follows curved boundaries, local refinement or a magnetic eigenmode calculation | [Mesh and relax the same film](https://fullmag.mzelent.pl/getting-started/first-fem-simulation.html) |
 
-<a id="quick-start"></a>
+Both engines have CPU and CUDA implementations. The available interactions,
+precision and solvers depend on the mesh and study. FullMag records the
+requested settings and the settings used for the run. An explicit GPU
+request cannot silently switch to CPU. Check the
+[solver guide](https://fullmag.mzelent.pl/getting-started/choosing-a-solver.html)
+and [capability matrix](docs/specs/capability-matrix-v0.md) for your case.
 
-## Quick start: PyPI package &amp; interactive Live Python (`fullmag.live`)
+## Eigenmodes and dispersion
 
-Install the public Python authoring library and live HTTP/WebSocket client directly from
-[PyPI (`fullmag`)](https://pypi.org/project/fullmag/):
+Use `study.stages.add_eigenmodes(...)` to find small oscillations around
+an equilibrium. A wave-vector path gives the dispersion. A driven calculation
+tells you which modes respond to a particular excitation.
 
-```bash
-pip install fullmag
-# or with uv
-uv add fullmag          # inside a uv project
-uv pip install fullmag  # into an active virtual environment
-```
+| What you want to calculate | Stage or method | Example |
+|---|---|---|
+| Mode frequencies and profiles along a path | `add_eigenmodes` with `KPath` | [FEM strip tutorial](https://fullmag.mzelent.pl/tutorials/eigensolve.html) |
+| Spin-wave spectrum after a pulse | Time integration and FFT | [FDM waveguide](https://fullmag.mzelent.pl/tutorials/control-room-spin-wave-dispersion.html) |
+| Linear susceptibility | `add_frequency_response` | [Small RF drive](examples/fem_frequency_response_cpu_free_smoke.py) |
+| Free oscillation at finite amplitude | `add_nonlinear_dispersion` | [Larmor orbit](examples/fem_conservative_larmor_orbit.py) |
+| Nonlinear response as drive frequency varies | `add_nonlinear_frequency_response` | [Foldover curve](examples/fem_driven_frc_foldover.py) |
+| Stability of an earlier periodic orbit | `add_floquet_stability` | [Three branches of a driven response](examples/fem_floquet_frc_stability.py) |
+| Complex frequencies in a coupled film and substrate | `add_dispersive_nep` | [YIG on GGG](examples/fem_dispersive_nep_slab.py) |
 
-Optional extras add FEM geometry and Gmsh/manifold/trimesh meshing (`meshing`), image-based
-textures (`figures`), and Jupyter notebook live monitoring (`jupyter`):
+The last four examples require **FEM CPU and double precision**. Use the
+matching Python package and solver from this checkout for new stages.
+For other studies, see [hysteresis](https://fullmag.mzelent.pl/python-api/studies/hysteresis.html),
+[spin transport in a magnetic tunnel junction](https://fullmag.mzelent.pl/tutorials/vortex-mtj-inl-vpw34.html)
+and [phonons and magnetoelastic coupling](https://fullmag.mzelent.pl/examples/magnetoelastic/index.html).
 
-```bash
-pip install "fullmag[meshing,figures,jupyter]"
-```
+| Mode profile | Spectrum |
+|---|---|
+| ![Spatial profile of an eigenmode](public_docs/site/_static/images/ui/viewport-3d-eigenmode-spatial-profile.png) | ![Dispersion and FMR spectrum](public_docs/site/_static/images/ui/charts-dispersion-and-fmr-spectrum.png) |
 
-The PyPI distribution provides `fm.study(...)`, `ProblemIR` lowering, FEM mesh authoring, and the
-live session client `fm.connect()`. Native FDM/FEM solver binaries execute inside the repository
-[Docker Compose development workspace](#docker-development-workspace). For editable development from source:
+<a id="docker-development-workspace"></a>
+<a id="quick-guide-working-with-the-containers-on-windows-and-wsl"></a>
+
+## Quick guide — working with the containers on Windows and WSL
+
+Install Git, Docker with a Linux engine, Python and `just`. On WSL2, enable
+Docker Desktop integration and clone onto the Linux filesystem. For a Windows
+checkout use PowerShell and the `desktop-linux` Docker context.
 
 ```bash
 git clone https://github.com/MateuszZelent/fullmag
 cd fullmag
-python -m pip install "./packages/fullmag-py[meshing,jupyter]"
-```
-
-### Interactive Live Python (`fm.connect()`)
-
-With a Docker Compose DEV group running (`just docker-dev "$PWD"`), drive the live workspace from a
-Python REPL, script, or Jupyter notebook and watch every scene edit, field update, and scalar sample
-in Control Room:
-
-```python
-import fullmag as fm
-
-fm.connect("http://127.0.0.1:3197")  # or read $FULLMAG_URL
-fm.engine("fdm")
-fm.device("cpu", precision="double")
-fm.cell(5e-9, 5e-9, 10e-9)
-fm.solver(fix_dt=1e-13)
-
-film = fm.geometry(fm.Box(200e-9, 100e-9, 10e-9, name="film"), name="film")
-film.Ms = 800e3
-film.Aex = 13e-12
-film.alpha = 0.5
-film.m = fm.texture.uniform(1, 1, 0)
-
-fm.relax(dt=1e-13, tolT=1e-4, max_steps=1_000)
-
-with fm.transaction():
-    film.alpha = 0.02
-    fm.b_ext(0.05, 0.0, 0.0)
-
-fm.run_until(
-    lambda s: s.table("scalars", columns=("mx",)).column("mx")[-1] < 0.5,
-    chunk_time=10e-12,
-    max_time=500e-12,
-)
-m = fm.field("m").to_numpy()       # (point_count, 3) binary FMVP readback
-grid = fm.field("m").as_grid()     # structured FDM grid readback
-script_py = fm.export_script()     # canonical reproducible script from live session
-fm.disconnect()
-```
-
-| Active Live Python Session (`fm.connect()` + Heartbeat) | Canonical Python Script Export (`File` Menu) |
-|---|---|
-| ![Start Screen Python Live Connect](public_docs/site/_static/images/ui/start-screen-python-live-connect.png) | ![Control Room File menu Save canonical copy as](public_docs/site/_static/images/ui/ribbon-tabs-automation-python.png) |
-
-See the [Interactive Live Python &amp; REPL guide](https://fullmag.mzelent.pl/getting-started/interactive-python.html),
-[`live-session` API reference](https://fullmag.mzelent.pl/python-api/runtime/live-session.html), and
-[`examples/live`](examples/live) (`fm.on`, `fullmag.live.jupyter.monitor`, `fm.sweep`).
-
-<details>
-<summary><strong>Show canonical stage-first batch study example (<code>fm.study(...)</code>)</strong></summary>
-
-```python
-import fullmag as fm
-
-study = fm.study("fdm_cpu_relax_smoke")
-study.engine("fdm")
-study.device("cpu", precision="double")
-study.universe(
-    mode="manual",
-    size=(80e-9, 160e-9, 10e-9),
-    center=(0.0, 0.0, 0.0),
-    padding=(0.0, 0.0, 0.0),
-)
-study.cell(5e-9, 5e-9, 5e-9)
-
-film = study.geometry(
-    fm.Box(size=(40e-9, 120e-9, 10e-9), name="smoke_box"),
-    name="smoke_box",
-)
-film.Ms = 752000.0
-film.Aex = 1.55e-11
-film.alpha = 0.1
-film.m = fm.texture.uniform(0.0, 1.0, 0.0)
-
-study.demag()
-study.b_ext(0.0, 0.0, 1e-3)
-study.solver(fix_dt=1e-13, g=2.115)
-study.stages.add_relax(
-    algorithm="llg_overdamped",
-    dt=1e-13,
-    tolA=1e-4,
-    max_steps=4,
-).tableautosave(
-    every_steps=1,
-    quantities=["step", "t", "dt", "mx", "my", "mz", "E_total"],
-)
-```
-
-Tracked source: [`examples/fdm_cpu_relax_smoke.py`](examples/fdm_cpu_relax_smoke.py). Run inside your
-Docker DEV group with `just fullmag-dev-container examples/fdm_cpu_relax_smoke.py` or `just docker-dev-script examples/fdm_cpu_relax_smoke.py`.
-
-</details>
-
-## Control Room v2 &amp; semantic inspectors
-
-Control Room v2 organizes authoring around a unified session workspace: domain **Ribbon** tabs,
-global **Command Search (`Ctrl+Shift+P`)**, a **5-tab Explorer** (`Model`, `Resources`, `Results`,
-`Jobs`, `Diagnostics`), and dedicated **Semantic Inspectors** with Draft/Apply transaction isolation.
-
-| Geometry Ribbon Tab | Physics &amp; Interactions Ribbon Tab |
-|---|---|
-| ![Geometry Ribbon Tab](public_docs/site/_static/images/ui/ribbon-tabs-geometry.png) | ![Physics Ribbon Tab](public_docs/site/_static/images/ui/ribbon-tabs-physics.png) |
-| **Command Search (`Ctrl+Shift+P`)** | **Semantic Model Explorer Tree** |
-| ![Command Search Palette](public_docs/site/_static/images/ui/command-palette-ctrl-k.png) | ![Explorer Tree Structure](public_docs/site/_static/images/ui/explorer-tree-structure.png) |
-| **Primitive Geometry &amp; CSG Inspector** | **Materials &amp; Regions Inspector** |
-| ![Primitive Geometry Inspector](public_docs/site/_static/images/ui/inspector-geometry-and-csg.png) | ![Materials and Regions Inspector](public_docs/site/_static/images/ui/inspector-material-and-regions.png) |
-| **Magnetic Texture Inspector** | **RF Antenna &amp; Sinc Waveforms Inspector** |
-| ![Magnetic Texture Inspector](public_docs/site/_static/images/ui/inspector-magnetic-texture.png) | ![RF Antenna and Waveforms Inspector](public_docs/site/_static/images/ui/inspector-antenna-rf-and-waveforms.png) |
-| **Spin Transport (`SOT` / `STT`) Inspector** | **Study Stages &amp; Interactive Re-Execution** |
-| ![Spin Transport SOT STT Inspector](public_docs/site/_static/images/ui/inspector-spin-transport-sot-stt.png) | ![Study Stages and Rerun Inspector](public_docs/site/_static/images/ui/inspector-study-stages-and-rerun.png) |
-| **Inspector Draft Isolation** | **Footer Telemetry &amp; Diagnostics Bar** |
-| ![Inspector Draft Mode](public_docs/site/_static/images/ui/inspector-panel-draft.png) | ![Footer Status Bar](public_docs/site/_static/images/ui/status-bar-footer.png) |
-
-## 3D Studio viewport, 2D planar field maps &amp; spectral analysis
-
-Real-time WebGL visualization pairs Three.js vector-field and conforming FEM airbox rendering with
-the reworked 2D planar section analyzer, live ECharts telemetry, hysteresis playback, linearized-LLG
-eigenmode dispersion, FMR spectra, and cross-run saved results comparison.
-
-| 3D Interactive Viewport &amp; Vector Glyphs | 3D Studio HDRI Lighting &amp; Publication Export |
-|---|---|
-| ![Interactive 3D Viewport](public_docs/site/_static/images/ui/viewport-3d-interactive.png) | ![Studio Rendering Mode](public_docs/site/_static/images/ui/viewport-3d-studio-rendering.png) |
-| **FEM Conformal Mesh &amp; Poisson Airbox** | **Spatial Eigenmode Profile Visualization** |
-| ![3D FEM Mesh and Airbox](public_docs/site/_static/images/ui/viewport-3d-fem-mesh-airbox.png) | ![Eigenmode Spatial Profile](public_docs/site/_static/images/ui/viewport-3d-eigenmode-spatial-profile.png) |
-| **2D Planar Field Map &amp; Section Plane** | **2D Streamlines, Contours &amp; Overlay Tools** |
-| ![2D Planar Field Map](public_docs/site/_static/images/ui/planar-2d-field-map-overview.png) | ![Planar 2D Streamlines and Contours](public_docs/site/_static/images/ui/planar-2d-streamlines-and-contours.png) |
-| **Live Time-Series Telemetry** | **Hysteresis Loop Interactive Playback** |
-| ![Live Time-Series Charts](public_docs/site/_static/images/ui/charts-live-time-series.png) | ![Hysteresis Loop Playback](public_docs/site/_static/images/ui/charts-hysteresis-loop-playback.png) |
-| **Spin-Wave Dispersion &amp; FMR Spectrum** | **Saved Results Navigator &amp; Comparison** |
-| ![Dispersion and FMR Spectrum](public_docs/site/_static/images/ui/charts-dispersion-and-fmr-spectrum.png) | ![Saved Results Navigator](public_docs/site/_static/images/ui/results-saved-navigator-comparison.png) |
-
-<a id="numerical-engines"></a>
-
-## Numerical engines
-
-| Engine | Best suited to | Main implementation |
-|---|---|---|
-| **FDM** | Regular films, nanowires, racetracks, disks, pillars, periodic cells, repeated time integration, and disconnected multilayers | Cell-centred Cartesian grids; Newell demagnetization tensors with zero-padded FFTs; Rust/RustFFT CPU paths; C++17/CUDA/cuFFT GPU paths; explicit finite-image PBC and multilayer contracts |
-| **FEM** | Curved or irregular 3D bodies, conforming multi-region structures, local refinement, magnetic-plus-air domains, and modal or driven-response studies | Gmsh conforming meshes; C++17/MFEM/hypre/libCEED operators; Poisson Airbox and CPU FEM/BEM demagnetization; bounded CUDA paths and optional PETSc/SLEPc spectral infrastructure |
-
-Each engine owns its mesh, operators, memory layout, dependencies, and validation evidence.
-Unsupported combinations fail in `strict` mode instead of being replaced by a hidden backend,
-device, or solver fallback.
-
-## Studies and physics
-
-| Area | Current public scope |
-|---|---|
-| **Time-domain dynamics** | Gilbert LLG with Heun, RK4, RK23, RK45, and bounded lane-specific ABM3/coupled paths |
-| **Relaxation** | `llg_overdamped`, tangent projected-gradient Barzilai–Borwein, and Polak–Ribière+ nonlinear conjugate gradient; availability is lane-specific |
-| **Hysteresis** | Ordered field schedules built from the same relaxation, stopping, artifact, and provenance contracts |
-| **Eigenmodes and dispersion** | Tangent-space linearized-LLG generalized eigenproblems; the public modal contract is FEM, not production FDM |
-| **Driven frequency response** | Complex linear response around equilibrium with dense, sparse, Schur, modal, and GPU-oriented planner families; the public response contract is FEM |
-| **Interactions** | Exchange, demagnetization, and Zeeman have public FDM and FEM paths. Anisotropy, DMI, thermal fields, STT/SOT, Oersted fields, magnetoelasticity, and transport have explicit lane-specific statuses |
-| **Periodic boundaries** | FDM finite-image kernels and bounded FEM periodic/Floquet formulations are separate capabilities with separate validation requirements |
-| **Parallel execution** | Current public execution is single-device. `gpu_count > 1` is rejected; CPU threading and GPU residency depend on the resolved lane |
-
-Detailed equations, discretizations, implementation mappings, and validation evidence are maintained
-in the [physics](https://fullmag.mzelent.pl/physics/index.html) and
-[numerical-methods](https://fullmag.mzelent.pl/numerical-methods/index.html) references.
-
-## Execution model
-
-```text
-Python study or Control Room
-            │
-            ▼
-         ProblemIR
-            │
-            ▼
-validation and capability planning
-            │
-            ▼
- session → run → ordered stages
-            │
-      ┌─────┴─────┐
-      ▼           ▼
-     FDM         FEM
-      └─────┬─────┘
-            ▼
-fields, observables, diagnostics, artifacts, and provenance
-```
-
-The public authoring contract is `fm.study(...)`. Requested intent and resolved execution remain
-separate in provenance. Automatic selection, where available, is recorded as a planner decision
-and is not treated as scientific validation.
-
-<a id="docker-development-workspace"></a>
-
-### Live control from Python and Jupyter
-
-A plain Python process, an interactive interpreter or a Jupyter kernel can drive a running
-Fullmag instance. After `fm.connect()` every DSL call that changes the model is committed to the
-current session of a [Docker DEV group](#docker-development-workspace) at once, the Control Room
-shows each change, and `fm.relax()` / `fm.run()` become runtime commands whose results come back
-as numpy arrays:
-
-```python
-import fullmag as fm
-
-fm.connect("http://127.0.0.1:3197")   # or set FULLMAG_URL
-fm.engine("fdm")
-fm.device("cpu")
-fm.cell(5e-9, 5e-9, 10e-9)
-fm.solver(fix_dt=1e-13)
-layer = fm.geometry(fm.Box(400e-9, 100e-9, 10e-9), name="layer")
-layer.Ms, layer.Aex, layer.alpha = 800e3, 13e-12, 0.02
-layer.m = fm.texture.uniform(1, 0.1, 0)
-fm.relax(dt=1e-13, tolT=1e-5, max_steps=20_000)
-print(fm.m.average())
-m = fm.field("m").to_numpy()
-```
-
-[`examples/live/`](examples/live/) holds runnable scripts, each with a matching Jupyter notebook
-(`.ipynb`): FDM relaxation and field readout, FEM Airbox demagnetizing fields, transactions and
-dynamics, a parameter sweep, and a live Jupyter monitor (`pip install "./packages/fullmag-py[jupyter]"`).
-Run one against a started group with
-`FULLMAG_URL=http://127.0.0.1:<port> python examples/live/01_fdm_relax_read_m.py`. The contract,
-parameters and failure semantics are documented in
-[Live Session](https://fullmag.mzelent.pl/python-api/runtime/live-session.html).
-
-## Docker development workspace
-
-FullMag builds and runs natively inside a per-checkout Docker Compose DEV group (`backend` +
-`frontend`, isolated per [ADR 0067](docs/adr/0067-docker-dev-group-isolation.md) and
-[ADR 0076](docs/adr/0076-single-private-volume-per-dev-group.md)):
-
-- **Recommended checkout location**: ext4 inside WSL2 (e.g. `~/git/fullmag/fullmag`) for native
-  `inotify` Next.js HMR and fast source capture; Windows NTFS checkouts work through Docker Desktop's
-  `desktop-linux` context (`just docker-dev`).
-- **One-time host storage &amp; port wizard**:
-
-```bash
-python3 -B scripts/setup_docker.py         # PowerShell: python -B scripts\setup_docker.py
+python3 -B scripts/setup_docker.py
 python3 -B scripts/setup_docker.py --check
+just docker-dev-toolchain
+just docker-dev "$PWD"
 ```
 
-- **Start the container toolchain, backend runtime, and Control Room v2**:
+In PowerShell use `python` in place of `python3`. The setup prompts for a
+host directory for projects and results, and a local port. Run both `just`
+commands from the same checkout. The first builds the dependency image.
+The second starts the backend and Control Room. Open the URL it prints.
 
-```bash
-just docker-dev-toolchain                  # prepare pinned C++/CUDA/MFEM/hypre/libCEED image
-just docker-dev "$PWD"                     # start backend + Control Room; prints hub URL (/home)
-just docker-dev-script examples/fdm_cpu_relax_smoke.py
+To try a short example in an empty workspace, run
+`just docker-dev-script examples/fdm_cpu_relax_smoke.py "$PWD"`.
+For local FEM mesh generation, install the matching Python extras with
+`python -m pip install "./packages/fullmag-py[meshing]"`.
+See [installation](https://fullmag.mzelent.pl/getting-started/installation.html)
+for more options.
+
+## Live Python
+
+Use a regular Python shell or notebook to work with the current session.
+Set `FULLMAG_URL` if your instance uses a different address from
+`http://127.0.0.1:3197`. After a run, read the magnetization and export the model.
+
+```python
+import fullmag as fm
+
+fm.connect()
+try:
+    field = fm.field("m")
+    if field is not None:
+        print(field.to_numpy().shape)
+    script = fm.export_script()
+finally:
+    fm.disconnect()
 ```
 
-- **Multi-instance routing**: `backend` serves the API on container port `8081`; `frontend` opens
-  the Start Screen at `/home` and per-instance workspaces at `/session/<slug>` (preserving `workspace.db`
-  and user runs in `FULLMAG_PROJECT_STORAGE_ROOT`, while build caches stay in Docker named volumes).
+The [live guide](https://fullmag.mzelent.pl/getting-started/interactive-python.html)
+shows how to edit the model, relax it and stop a run when a condition is met.
+[Example scripts and notebooks](examples/live/) also cover field sweeps and monitoring.
 
-See [`justfile`](justfile), [`compose.dev.yaml`](compose.dev.yaml),
-[Docker development architecture](docs/guides/docker-development-architecture.md),
-[Linux/WSL setup](docs/guides/docker-setup-linux-wsl.md),
-[Docker build and storage lifecycle](docs/guides/docker-build-storage-lifecycle.md), and
-[Installation guide](https://fullmag.mzelent.pl/getting-started/installation.html).
+## Explore the repository
 
-## Repository map
-
-| Path | Responsibility |
+| Directory | Contents |
 |---|---|
-| `packages/fullmag-py/` | Public PyPI Python API (`fullmag`), `fullmag.live`, geometry, materials, stages, and lowering |
-| `crates/fullmag-ir/` | Canonical backend-neutral `ProblemIR` |
-| `crates/fullmag-plan/` | Validation, capability checks, and execution-lane resolution |
-| `crates/fullmag-engine/` | Reference and public executable solver logic |
-| `backends/`, `native/` | Native FDM/FEM CPU and CUDA implementations and ABI |
-| `crates/fullmag-api/`, `crates/fullmag-runner/`, `crates/fullmag-cli/` | Sessions, runs, API, live WebSocket gateway, artifacts, and provenance |
-| `apps/control-room/` | Control Room v2 (Next.js / React / TypeScript / Three.js / ECharts) |
-| `public_docs/site/` | Sphinx/MyST public documentation (`fullmag.mzelent.pl`) |
-| `tests/`, `tests/standard_problems/` | Unit, regression, parity, benchmark, and `µMAG` standard-problem cases |
-| `external_solvers/` | Reference upstream solvers used for clean-room traceability and independent cross-validation |
-
-## Documentation and validation
-
-Use the public documentation as the user-facing and scientific reference:
-
-- [Getting started](https://fullmag.mzelent.pl/getting-started/index.html) &amp; [Interactive Live Python](https://fullmag.mzelent.pl/getting-started/interactive-python.html)
-- [Control Room v2 &amp; Semantic Inspectors](https://fullmag.mzelent.pl/frontend/index.html)
-- [Python API](https://fullmag.mzelent.pl/python-api/index.html)
-- [Physics](https://fullmag.mzelent.pl/physics/index.html) &amp; [Numerical methods](https://fullmag.mzelent.pl/numerical-methods/index.html)
-- [Validation](https://fullmag.mzelent.pl/validation/index.html)
-- [Acknowledgements, EU Grant &amp; Citations](https://fullmag.mzelent.pl/acknowledgements/index.html)
-
-Internal plans, audits, and engineering notes under `docs/` are not automatically part of the
-public contract.
+| [packages/fullmag-py](packages/fullmag-py/) | Python model builders and live client |
+| [apps/control-room](apps/control-room/) | Browser interface |
+| [crates/fullmag-ir](crates/fullmag-ir/) and [crates/fullmag-plan](crates/fullmag-plan/) | Physical model (`ProblemIR`) and solver selection |
+| [crates](crates/) and [backends](backends/) | Session API, runtime, native solvers and output |
+| [tests/standard_problems](tests/standard_problems/) | Reference cases and comparisons |
+| [public_docs/site](public_docs/site/) | Sphinx documentation, [physics](https://fullmag.mzelent.pl/physics/index.html) and [numerical methods](https://fullmag.mzelent.pl/numerical-methods/index.html) |
 
 <!-- fullmag-version-dashboard:start -->
 <a id="version-dashboard"></a>
@@ -464,10 +248,9 @@ python3 scripts/update_readme_version_dashboard.py --write
 
 ## Scientific heritage and related micromagnetic packages
 
-FullMag is an independent clean-room platform whose workflows, physical conventions, numerical
-abstractions, and cross-validation benchmarks draw direct inspiration from foundational open-source
-micromagnetics and spintronics software (reference repositories tracked under `external_solvers/` for
-traceability and independent comparison):
+The projects below informed FullMag's conventions and benchmarks.
+The [acknowledgements](https://fullmag.mzelent.pl/acknowledgements/index.html)
+include citations and details of the comparisons.
 
 | Package | Contribution &amp; how it informs FullMag | Key citation |
 |---|---|---|
