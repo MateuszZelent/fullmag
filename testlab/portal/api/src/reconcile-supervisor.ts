@@ -131,6 +131,7 @@ export interface ReconcileSupervisorLoopOptions {
   readonly intervalMs?: number;
   readonly masterFailureStreakThreshold?: number;
   readonly gpuHardwareFailureThreshold?: number;
+  readonly suppressPreexistingQuarantineAlerts?: boolean;
 }
 
 export interface ReconcileSupervisorTickResult {
@@ -182,6 +183,13 @@ export class ReconcileSupervisorLoop {
       options.gpuHardwareFailureThreshold >= 1
         ? Math.trunc(options.gpuHardwareFailureThreshold)
         : 3;
+    if (options.suppressPreexistingQuarantineAlerts) {
+      for (const existing of this.store.listQuarantinedGpus()) {
+        this.alertedQuarantinedGpuKeys.add(
+          `${existing.gpu_uuid.toLowerCase()}:${existing.quarantined_at}`,
+        );
+      }
+    }
   }
 
   start(): void {

@@ -124,6 +124,7 @@ const server = createPortalServer({
   provisionerToken: config.provisionerToken,
   releaseSigningSecret: config.releaseSigningSecret,
   alertWebhookUrl: config.alertWebhookUrl,
+  alertDispatcher: sharedAlertDispatcher,
   catalogFilePath: loadedCatalogFile,
   authMode: config.authMode,
   publicOrigin: config.publicOrigin,
@@ -140,6 +141,7 @@ const reconcileSupervisor = new ReconcileSupervisorLoop({
   store,
   alertDispatcher: sharedAlertDispatcher,
   intervalMs: 30_000,
+  suppressPreexistingQuarantineAlerts: true,
 });
 reconcileSupervisor.start();
 

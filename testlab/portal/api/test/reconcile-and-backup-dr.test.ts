@@ -529,6 +529,234 @@ describe("GPU held_reconciling auto-reconcile, 3-strike quarantine alerts, updat
       store = new TestLabStore({ dbPath, artifactsDir });
       assert.equal(store.isGpuQuarantined(badGpu.uuid), true);
       assert.equal(store.isGpuQuarantined(goodGpu.uuid), false);
+
+      // Release goodGpu's active claim before running unquarantine & streak-reset regression checks
+      if (healthyClaim) {
+        store.cancelRun(healthyClaim.lab_run_id, "cleanup before streak-reset regression check");
+        store.completeAttempt(healthyClaim.attempt_id, {
+          worker_id: "w-mgpu",
+          lease_token: healthyClaim.lease_token,
+          lease_generation: healthyClaim.lease_generation,
+          status: "cancelled",
+          target_confirmed_stopped: true,
+        });
+      }
+
+      // Regression #1a: clearGpuQuarantine -> supervisor.tickOnce() MUST NOT replay historical Xid/ECC attempts and re-quarantine!
+      assert.equal(store.clearGpuQuarantine(badGpu.uuid, "admin"), true);
+      assert.equal(store.isGpuQuarantined(badGpu.uuid), false);
+
+      const postClearSupervisor = new ReconcileSupervisorLoop({ store });
+      const postClearTick = await postClearSupervisor.tickOnce();
+      assert.equal(
+        postClearTick.quarantined_gpus.includes(badGpu.uuid),
+        false,
+        "tickOnce() after clearGpuQuarantine must not replay historical faults",
+      );
+      assert.equal(store.isGpuQuarantined(badGpu.uuid), false);
+
+      // Reopen store + start server again to verify unquarantined state + watermark also survive restart
+      store.close();
+      store = new TestLabStore({ dbPath, artifactsDir });
+      assert.equal(store.isGpuQuarantined(badGpu.uuid), false);
+
+      server = createPortalServer({
+        store,
+        provisionerToken: "prov-tok",
+        alertWebhookUrl: webhookUrl,
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      const reopenedBase = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      // Re-register worker heartbeat so w-mgpu is online
+      store.registerWorker({
+        worker_id: "w-mgpu",
+        worker_type: "runner-solver",
+        node_id: "eos",
+        environment_ids: ["env-fullmag-solver-gpu"],
+        gpu_devices: [badGpu, goodGpu],
+      });
+
+      const reopenedSupervisor = new ReconcileSupervisorLoop({ store });
+      await reopenedSupervisor.tickOnce();
+      assert.equal(store.isGpuQuarantined(badGpu.uuid), false);
+
+      // Regression #1b: 2 strikes -> 1 healthy completed GPU run -> 1 strike MUST reset consecutive streak to 1 (NOT quarantine!)
+      for (let preStrike = 1; preStrike <= 2; preStrike += 1) {
+        store.enqueueRun({
+          scenario_id: "multi-gpu-quarantine",
+          environment_id: "env-fullmag-solver-gpu",
+          force_rerun: true,
+          requested_solver_spec: {
+            engine: "fullmag",
+            discretization: "fdm",
+            device: "gpu",
+            precision: "double",
+          },
+        });
+        const c = store.claimNextAttempt({
+          worker_id: "w-mgpu",
+          worker_type: "runner-solver",
+          node_id: "eos",
+          environment_ids: ["env-fullmag-solver-gpu"],
+          gpu_devices: [badGpu],
+        })!;
+        assert.equal(c.allocated_gpu?.uuid, badGpu.uuid);
+        store.completeAttempt(c.attempt_id, {
+          worker_id: "w-mgpu",
+          lease_token: c.lease_token,
+          lease_generation: c.lease_generation,
+          status: "failed",
+          verdict: "infra_error",
+          target_confirmed_stopped: false,
+          message: `NVRM: Xid (PCI:0000:01:00): 79 transient strike ${preStrike}`,
+        });
+        const recRes = await fetch(
+          `${reopenedBase}/api/provisioner/reconcile/${c.attempt_id}/confirm-clean`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: "Bearer prov-tok" },
+            body: JSON.stringify({
+              node_id: "eos",
+              gpu_uuid: badGpu.uuid,
+              zero_active_compute_pids: true,
+              hardware_error: `NVRM: Xid (PCI:0000:01:00): 79 transient strike ${preStrike}`,
+            }),
+          },
+        );
+        assert.equal(recRes.status, 200);
+        const recBody = (await recRes.json()) as {
+          gpu_quarantined: boolean;
+          consecutive_hardware_failures: number;
+        };
+        assert.equal(recBody.consecutive_hardware_failures, preStrike);
+        assert.equal(recBody.gpu_quarantined, false);
+      }
+
+      // Healthy completed GPU run on badGpu resets consecutive streak back to 0
+      store.enqueueRun({
+        scenario_id: "multi-gpu-quarantine",
+        environment_id: "env-fullmag-solver-gpu",
+        force_rerun: true,
+        requested_solver_spec: {
+          engine: "fullmag",
+          discretization: "fdm",
+          device: "gpu",
+          precision: "double",
+        },
+      });
+      const passClaim = store.claimNextAttempt({
+        worker_id: "w-mgpu",
+        worker_type: "runner-solver",
+        node_id: "eos",
+        environment_ids: ["env-fullmag-solver-gpu"],
+        gpu_devices: [badGpu],
+      })!;
+      assert.equal(passClaim.allocated_gpu?.uuid, badGpu.uuid);
+      store.uploadAttemptArtifact(passClaim.attempt_id, {
+        worker_id: "w-mgpu",
+        lease_token: passClaim.lease_token,
+        lease_generation: passClaim.lease_generation,
+        relative_path: "observables.json",
+        content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ mx_final: 0 })).toString("base64"),
+      });
+      const healthyRun = store.completeAttempt(passClaim.attempt_id, {
+        worker_id: "w-mgpu",
+        lease_token: passClaim.lease_token,
+        lease_generation: passClaim.lease_generation,
+        status: "completed",
+        solver_completed: true,
+        solver_exit_code: 0,
+        solver_duration_ms: 50,
+        target_execution_id: passClaim.lab_run_id,
+        target_confirmed_stopped: true,
+        confirmed_gpu_uuid: badGpu.uuid,
+        resolved_profile: passClaim.requested_profile,
+        resolved_lane: "fdm_gpu",
+        resolved_solver_spec: {
+          engine: "fullmag",
+          discretization: "fdm",
+          device: "gpu",
+          precision: "double",
+          gpu_uuid: badGpu.uuid,
+        },
+        fidelity_status: "verified",
+        telemetry: {
+          requested_profile: passClaim.requested_profile,
+          resolved_profile: passClaim.requested_profile,
+          target_execution_id: passClaim.lab_run_id,
+          telemetry_profile_version: "telemetry/v1-gpu",
+          telemetry_complete: true,
+          missing_required_metrics: [],
+          cpu_time_s: 0.1,
+          cpu_avg_pct: 30,
+          cpu_peak_pct: 60,
+          ram_peak_bytes: 1024 * 1024,
+          gpu_device_id: badGpu.uuid,
+          gpu_driver_version: "560.35",
+          gpu_avg_util_pct: 55,
+          gpu_peak_util_pct: 85,
+          vram_peak_bytes: 64 * 1024 * 1024,
+          gpu_devices: [],
+          telemetry_jsonl_path: null,
+          telemetry_jsonl_sha256: null,
+        },
+      });
+      assert.equal(healthyRun.status, "completed");
+
+      await reopenedSupervisor.tickOnce();
+
+      // Now 1 new Xid failure after the healthy GPU run MUST be counted as strike 1 (NOT strike 3 quarantine!)
+      store.enqueueRun({
+        scenario_id: "multi-gpu-quarantine",
+        environment_id: "env-fullmag-solver-gpu",
+        force_rerun: true,
+        requested_solver_spec: {
+          engine: "fullmag",
+          discretization: "fdm",
+          device: "gpu",
+          precision: "double",
+        },
+      });
+      const postHealthyStrikeClaim = store.claimNextAttempt({
+        worker_id: "w-mgpu",
+        worker_type: "runner-solver",
+        node_id: "eos",
+        environment_ids: ["env-fullmag-solver-gpu"],
+        gpu_devices: [badGpu],
+      })!;
+      assert.equal(postHealthyStrikeClaim.allocated_gpu?.uuid, badGpu.uuid);
+      store.completeAttempt(postHealthyStrikeClaim.attempt_id, {
+        worker_id: "w-mgpu",
+        lease_token: postHealthyStrikeClaim.lease_token,
+        lease_generation: postHealthyStrikeClaim.lease_generation,
+        status: "failed",
+        verdict: "infra_error",
+        target_confirmed_stopped: false,
+        message: "CUDA_ERROR_ECC_UNCORRECTABLE: post-healthy single strike",
+      });
+      const postHealthyConfirm = await fetch(
+        `${reopenedBase}/api/provisioner/reconcile/${postHealthyStrikeClaim.attempt_id}/confirm-clean`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer prov-tok" },
+          body: JSON.stringify({
+            node_id: "eos",
+            gpu_uuid: badGpu.uuid,
+            zero_active_compute_pids: true,
+            hardware_error: "CUDA_ERROR_ECC_UNCORRECTABLE: post-healthy single strike",
+          }),
+        },
+      );
+      assert.equal(postHealthyConfirm.status, 200);
+      const postHealthyBody = (await postHealthyConfirm.json()) as {
+        gpu_quarantined: boolean;
+        consecutive_hardware_failures: number;
+      };
+      assert.equal(postHealthyBody.consecutive_hardware_failures, 1);
+      assert.equal(postHealthyBody.gpu_quarantined, false);
+      assert.equal(store.isGpuQuarantined(badGpu.uuid), false);
     } finally {
       try {
         server.close();

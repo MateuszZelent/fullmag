@@ -1231,6 +1231,9 @@ export class TestLabStore {
     }
   >();
   private readonly quarantinedGpus = new Map<string, GpuQuarantineRecord>();
+  private readonly evaluatedGpuHardwareFaultAttempts = new Set<string>();
+  private readonly gpuStreakResetRowIdByKey = new Map<string, number>();
+  private readonly gpuStreakResetAtByKey = new Map<string, string>();
   private liveFrameSeq = 0;
   private transactionDepth = 0;
   private deferredStreamMessages: PortalStreamMessage[] = [];
@@ -8069,6 +8072,19 @@ export class TestLabStore {
       });
 
       if (!needsReconciliation) {
+        const completedGpuUuid = confirmedGpuUuid ?? allocatedGpuUuid;
+        if (
+          req.status === "completed" &&
+          completedGpuUuid &&
+          !this.detectAttemptHardwareFaultInternal(attemptId)
+        ) {
+          this.recordGpuHardwareOutcome({
+            gpu_uuid: completedGpuUuid,
+            node_id: allocatedNodeId,
+            attempt_id: attemptId,
+            hardware_error: null,
+          });
+        }
         this.updateQualificationsForRunInternal(String(attempt.lab_run_id), finalVerdict, now);
       }
 
@@ -16623,9 +16639,19 @@ export class TestLabStore {
     });
   }
 
+  private getMaxRunAttemptRowIdInternal(): number {
+    const row = this.db
+      .prepare("SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM run_attempts")
+      .get() as { max_rowid: number } | undefined;
+    return Number(row?.max_rowid ?? 0);
+  }
+
   private hydrateGpuQuarantineStateFromAuditLog(): void {
     this.gpuHardwareFailureStreaks.clear();
     this.quarantinedGpus.clear();
+    this.evaluatedGpuHardwareFaultAttempts.clear();
+    this.gpuStreakResetRowIdByKey.clear();
+    this.gpuStreakResetAtByKey.clear();
     const rows = this.db
       .prepare(
         `SELECT action, target_id, metadata_json, created_at
@@ -16681,10 +16707,18 @@ export class TestLabStore {
         if (attemptId) {
           streak.last_attempt_id = attemptId;
           streak.counted_attempts.add(attemptId);
+          this.evaluatedGpuHardwareFaultAttempts.add(`${key}::${attemptId}`);
         }
       } else if (row.action === "gpu.hardware_healthy") {
         if (!this.quarantinedGpus.has(key)) {
           this.gpuHardwareFailureStreaks.delete(key);
+        }
+        this.gpuStreakResetAtByKey.set(key, row.created_at);
+        if (
+          typeof meta.reset_at_attempt_rowid === "number" &&
+          Number.isFinite(meta.reset_at_attempt_rowid)
+        ) {
+          this.gpuStreakResetRowIdByKey.set(key, Math.trunc(meta.reset_at_attempt_rowid));
         }
       } else if (row.action === "gpu.quarantined") {
         const streak = this.gpuHardwareFailureStreaks.get(key);
@@ -16706,6 +16740,13 @@ export class TestLabStore {
       } else if (row.action === "gpu.unquarantined") {
         this.quarantinedGpus.delete(key);
         this.gpuHardwareFailureStreaks.delete(key);
+        this.gpuStreakResetAtByKey.set(key, row.created_at);
+        if (
+          typeof meta.reset_at_attempt_rowid === "number" &&
+          Number.isFinite(meta.reset_at_attempt_rowid)
+        ) {
+          this.gpuStreakResetRowIdByKey.set(key, Math.trunc(meta.reset_at_attempt_rowid));
+        }
       }
     }
   }
@@ -16728,17 +16769,24 @@ export class TestLabStore {
     const existing = this.quarantinedGpus.get(key);
     if (!existing) return false;
     this.runInTransaction(() => {
+      const resetRowId = this.getMaxRunAttemptRowIdInternal();
       this.quarantinedGpus.delete(key);
       this.gpuHardwareFailureStreaks.delete(key);
-      this.appendSecurityAuditLog({
+      const entry = this.appendSecurityAuditLog({
         actor_kind: audit?.actor_kind ?? "user",
         actor_id: audit?.actor_id ?? actor,
         action: "gpu.unquarantined",
         target_type: "gpu_device",
         target_id: existing.gpu_uuid,
         ip_address: audit?.ip_address ?? null,
-        metadata: { gpu_uuid: existing.gpu_uuid, node_id: existing.node_id },
+        metadata: {
+          gpu_uuid: existing.gpu_uuid,
+          node_id: existing.node_id,
+          reset_at_attempt_rowid: resetRowId,
+        },
       });
+      this.gpuStreakResetRowIdByKey.set(key, resetRowId);
+      this.gpuStreakResetAtByKey.set(key, entry.created_at);
     });
     return true;
   }
@@ -16829,8 +16877,9 @@ export class TestLabStore {
         }
         const prevStreak = this.gpuHardwareFailureStreaks.get(key);
         if (prevStreak && prevStreak.count > 0) {
+          const resetRowId = this.getMaxRunAttemptRowIdInternal();
           this.gpuHardwareFailureStreaks.delete(key);
-          this.appendSecurityAuditLog({
+          const entry = this.appendSecurityAuditLog({
             actor_kind: "system",
             actor_id: "reconcile-supervisor",
             action: "gpu.hardware_healthy",
@@ -16840,8 +16889,11 @@ export class TestLabStore {
               gpu_uuid: prevStreak.gpu_uuid,
               node_id: nodeId ?? prevStreak.node_id,
               attempt_id: attemptId,
+              reset_at_attempt_rowid: resetRowId,
             },
           });
+          this.gpuStreakResetRowIdByKey.set(key, resetRowId);
+          this.gpuStreakResetAtByKey.set(key, entry.created_at);
         }
         return {
           gpu_uuid: rawUuid,
@@ -16869,7 +16921,10 @@ export class TestLabStore {
       }
 
       const alreadyCountedForAttempt =
-        !input.force_new_strike && attemptId !== null && streak.counted_attempts.has(attemptId);
+        !input.force_new_strike &&
+        attemptId !== null &&
+        (streak.counted_attempts.has(attemptId) ||
+          this.evaluatedGpuHardwareFaultAttempts.has(`${key}::${attemptId}`));
 
       if (!alreadyCountedForAttempt) {
         streak.count += 1;
@@ -16877,6 +16932,7 @@ export class TestLabStore {
         if (attemptId) {
           streak.last_attempt_id = attemptId;
           streak.counted_attempts.add(attemptId);
+          this.evaluatedGpuHardwareFaultAttempts.add(`${key}::${attemptId}`);
         }
         this.appendSecurityAuditLog({
           actor_kind: "system",
@@ -17292,7 +17348,7 @@ export class TestLabStore {
     const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit)));
     const rows = this.db
       .prepare(
-        `SELECT attempt_id, allocated_gpu_uuid, allocated_node_id
+        `SELECT rowid AS attempt_rowid, attempt_id, allocated_gpu_uuid, allocated_node_id, updated_at
            FROM run_attempts
           WHERE allocated_gpu_uuid IS NOT NULL
             AND status IN ('reconciling', 'failed')
@@ -17301,9 +17357,11 @@ export class TestLabStore {
           LIMIT ?`,
       )
       .all(safeLimit) as Array<{
+      attempt_rowid: number;
       attempt_id: string;
       allocated_gpu_uuid: string;
       allocated_node_id: string | null;
+      updated_at: string;
     }>;
 
     const out: Array<{
@@ -17313,6 +17371,18 @@ export class TestLabStore {
       readonly hardware_error: string;
     }> = [];
     for (const row of rows) {
+      const gpuKey = row.allocated_gpu_uuid.trim().toLowerCase();
+      if (this.evaluatedGpuHardwareFaultAttempts.has(`${gpuKey}::${row.attempt_id}`)) {
+        continue;
+      }
+      const resetRowId = this.gpuStreakResetRowIdByKey.get(gpuKey);
+      if (resetRowId !== undefined && Number(row.attempt_rowid) <= resetRowId) {
+        continue;
+      }
+      const resetAt = this.gpuStreakResetAtByKey.get(gpuKey);
+      if (resetRowId === undefined && resetAt !== undefined && row.updated_at < resetAt) {
+        continue;
+      }
       const fault = this.detectAttemptHardwareFaultInternal(row.attempt_id);
       if (fault) {
         out.push({

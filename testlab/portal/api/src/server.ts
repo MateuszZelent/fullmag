@@ -104,6 +104,7 @@ export interface PortalServerOptions {
   readonly releaseSigningSecret?: string | null;
   readonly alertWebhookUrl?: string | null;
   readonly alertDispatchImpl?: (payload: unknown) => Promise<void>;
+  readonly alertDispatcher?: WebhookAlertDispatcher | null;
   readonly catalogFilePath?: string | null;
   readonly authMode?: PortalAuthMode;
   readonly publicOrigin?: string | null;
@@ -778,15 +779,17 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     options.provisionerToken?.trim() ||
     (authMode === "disabled" ? "testlab-local-provisioner-token-v1" : null);
   const releaseSigningSecret = options.releaseSigningSecret?.trim() || null;
-  const alertDispatcher = new WebhookAlertDispatcher({
-    webhookUrl: options.alertWebhookUrl ?? null,
-    dispatchImpl: options.alertDispatchImpl
-      ? async (payload) => {
-          await options.alertDispatchImpl!(payload);
-        }
-      : null,
-    fetchImpl: options.fetchImpl,
-  });
+  const alertDispatcher =
+    options.alertDispatcher ??
+    new WebhookAlertDispatcher({
+      webhookUrl: options.alertWebhookUrl ?? null,
+      dispatchImpl: options.alertDispatchImpl
+        ? async (payload) => {
+            await options.alertDispatchImpl!(payload);
+          }
+        : null,
+      fetchImpl: options.fetchImpl,
+    });
   const authStartLimiter = new TokenBucketRateLimiter({
     burst: options.rateLimits?.authStartBurst ?? 20,
     refillPerSec: options.rateLimits?.authStartRefillPerSec ?? 0.5,

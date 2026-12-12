@@ -458,7 +458,6 @@ $refreshWslFirewallScript = @"
 Get-NetFirewallRule -DisplayName `$ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 `$wslAdapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { `$_.Name -like 'vEthernet (WSL*' })
 foreach (`$wslNic in `$wslAdapters) {
-    `$ipAddresses = @(Get-NetIPAddress -InterfaceIndex `$wslNic.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty IPAddress)
     New-NetFirewallRule -DisplayName `$ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $HttpsPort -InterfaceAlias `$wslNic.Name -Profile Any | Out-Null
 }
 "@

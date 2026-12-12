@@ -834,6 +834,8 @@ function Open-HubInstallLock([string]$RootPath) {
             "FullMagValid-Server" = "bin\run-server.ps1"
             "FullMagValid-Caddy" = "bin\run-caddy.ps1"
             "FullMagValid-Updater" = "bin\update-hub.ps1"
+            "FullMagValid-Backup" = "bin\run-backup.ps1"
+            "FullMagValid-WSL-Firewall" = "bin\refresh-wsl-firewall.ps1"
         }
         # Filtering by name in the cmdlet throws when installing for the first time.
         foreach ($task in (Get-ScheduledTask -ErrorAction Stop)) {

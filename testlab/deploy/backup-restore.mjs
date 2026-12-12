@@ -294,17 +294,25 @@ if (args.cmd === "backup") {
       throw swapErr;
     }
 
-    // 5. Purge -wal / -shm / -journal and atomically swap SQLite file
-    for (const suffix of ["-wal", "-shm", "-journal"]) {
-      if (existsSync(`${dbDest}${suffix}`)) {
-        rmSync(`${dbDest}${suffix}`, { force: true });
+    // 5. Purge -wal / -shm / -journal and atomically swap SQLite file (rolling back artifactsDest if DB swap throws)
+    try {
+      for (const suffix of ["-wal", "-shm", "-journal"]) {
+        if (existsSync(`${dbDest}${suffix}`)) {
+          rmSync(`${dbDest}${suffix}`, { force: true });
+        }
       }
-    }
-    renameSync(stagingDbPath, dbDest);
-    for (const suffix of ["-wal", "-shm", "-journal"]) {
-      if (existsSync(`${dbDest}${suffix}`)) {
-        rmSync(`${dbDest}${suffix}`, { force: true });
+      renameSync(stagingDbPath, dbDest);
+      for (const suffix of ["-wal", "-shm", "-journal"]) {
+        if (existsSync(`${dbDest}${suffix}`)) {
+          rmSync(`${dbDest}${suffix}`, { force: true });
+        }
       }
+    } catch (dbSwapErr) {
+      if (hadExistingArtifacts && existsSync(prevArtifactsDir)) {
+        rmSync(artifactsDest, { recursive: true, force: true });
+        renameSync(prevArtifactsDir, artifactsDest);
+      }
+      throw dbSwapErr;
     }
     rmSync(prevArtifactsDir, { recursive: true, force: true });
 
