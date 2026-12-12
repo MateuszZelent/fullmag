@@ -45,6 +45,77 @@ def test_open_film_demag_is_reciprocal_in_volume_metric():
     )
 
 
+@pytest.mark.parametrize("samples", [31, 32])
+@pytest.mark.parametrize("signed_k", [-1.0, 1.0])
+def test_nonuniform_stack_matches_direct_pairwise_green_function(samples, signed_k) -> None:
+    # Direct pairwise integrals, independent of any recursive propagation.
+    rng = np.random.default_rng(216)
+    widths = rng.uniform(0.3e-9, 3e-9, 37)
+    gaps = rng.uniform(0, 2e-9, len(widths) - 1)
+    gaps[::3] = 0.0
+    bounds = []
+    start = 0.0
+    for i, width in enumerate(widths):
+        bounds.append((start, start + width))
+        if i < len(gaps):
+            start = bounds[-1][1] + gaps[i]
+    lower, upper = np.asarray(bounds).T
+    ms = rng.uniform(3e5, 1.0e6, len(widths))
+    k = signed_k * np.array([3e7, -4e7])
+    unit_k = k / np.linalg.norm(k)
+    film = LayeredFilmField(bounds, ms, k_rad_per_m=k)
+    phase = 2 * np.pi * np.arange(samples) / samples
+    m = rng.normal(size=(samples, len(widths), 3))
+    coefficients = np.fft.rfft(m * ms[:, None], axis=0)
+    expected = np.zeros_like(coefficients)
+    expected[0, :, 2] = -coefficients[0, :, 2]
+    distance = np.maximum(lower[:, None] - upper, lower - upper[:, None])
+    orientation = np.sign(lower[:, None] - lower)
+    for h in range(1, len(coefficients)):
+        q = h * np.linalg.norm(k)
+        x = q * widths
+        factor = -np.expm1(-x)
+        tensor = np.outer(factor / (2 * x), factor) * np.exp(-q * distance)
+        np.fill_diagonal(tensor, 1 - factor / x)
+        skew = tensor * orientation if 2 * h != samples else np.zeros_like(tensor)
+        longitudinal = coefficients[h, :, :2] @ unit_k
+        normal = coefficients[h, :, 2]
+        expected[h, :, :2] = (
+            -(tensor @ longitudinal) + 1j * (skew @ normal)
+        )[:, None] * unit_k
+        expected[h, :, 2] = tensor @ normal - normal + 1j * (skew @ longitudinal)
+    np.testing.assert_allclose(
+        film(m, phase), np.fft.irfft(expected, n=samples, axis=0), rtol=2e-12, atol=6e-9,
+    )
+
+
+def test_small_normal_self_field_does_not_cancel_at_large_k_thickness() -> None:
+    # N_zz = (1 - exp(-x))/x should not be reconstructed as 1 - N_ll.
+    x = 1e5
+    ms = 731253.7
+    film = LayeredFilmField([[0, 1e-4]], ms, k_rad_per_m=[1e9, 0])
+    phase = 2 * np.pi * np.arange(4) / 4
+    m = np.zeros((4, 1, 3))
+    m[:, 0, 2] = [1, 0, -1, 0]
+    expected = -(ms / x) * m
+    np.testing.assert_allclose(film(m, phase), expected, rtol=1e-14, atol=0)
+
+
+def test_unequal_exchange_fluxes_balance_and_stop_at_a_spacer() -> None:
+    bounds = [[0, 1e-9], [1e-9, 3e-9], [4e-9, 5e-9]]
+    ms = np.array([8e5, 3e5, 5e5])
+    exchange = np.array([8e-12, 4e-12, 6e-12])
+    film = LayeredFilmField(bounds, ms, exchange_j_per_m=exchange, include_demag=False)
+    phase = 2 * np.pi * np.arange(5) / 5
+    m = np.broadcast_to(np.eye(3), (5, 3, 3))
+    field = film(m, phase)
+    flux = 2 * (m[:, 1] - m[:, 0]) / (1e-9 / exchange[0] + 2e-9 / exchange[1])
+    weighted_field = field * (MU0 * ms * np.diff(bounds).ravel() / 2)[:, None]
+    np.testing.assert_allclose(weighted_field[:, 0], flux, rtol=1e-14)
+    np.testing.assert_allclose(weighted_field[:, 1], -flux, rtol=1e-14)
+    np.testing.assert_array_equal(field[:, 2], 0)
+
+
 def test_film_out_of_plane_finite_angle_kittel() -> None:
     phase = 2 * np.pi * np.arange(64) / 64
     theta, ms, bias = np.pi / 3, 5e5, 7e5

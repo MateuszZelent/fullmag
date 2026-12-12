@@ -108,6 +108,19 @@ Wymiana wzdłuż grubości używa strumieni na wspólnych ściankach z harmonicz
 
 `LayeredFilmField` przyjmuje przedziały komórek w $\mathrm m$, $M_s$ i statyczne pole polaryzujące w $\mathrm{A\,m^{-1}}$, $\mathbf k$ w $\mathrm{rad\,m^{-1}}$, $A_{\rm ex}$ w $\mathrm{J\,m^{-1}}$ oraz $D_{\rm ind}$ w $\mathrm{J\,m^{-2}}$. Realizacja obejmuje jednorodne parametry wewnątrz komórki, wymianę, pole Zeemana, demagnetyzację i DMI. Pole zwracane jest w $\mathrm{A\,m^{-1}}$ i może być przekazane do `solve_conservative_orbit`.
 
+Dla składowej normalnej pola własnego komórki o grubości $d$ stosujemy
+bezpośrednio czynnik $(1-\exp(-ad))/(ad)$ z granicą równą jeden przy $ad=0$.
+Pozwala to zachować dokładność małego pola normalnego przy dużym $ad$.
+Składowa podłużna ma czynnik dopełniający, dla którego przy małym $ad$
+używamy rozwinięcia w szereg. Odległość od sąsiedniej komórki tłumi
+przekazywane pole tym samym jądrem wykładniczym co cała droga przez stos.
+Z tego powodu sumujemy wkłady z dołu i z góry w dwóch przebiegach,
+uwzględniając oddzielnie grubość komórki i szczelinę. Dla każdej
+harmonicznej liczba operacji i pamięć rosną liniowo z liczbą warstw.
+Kontrola numeryczna porównuje wynik z bezpośrednim sumowaniem wszystkich
+par w niejednorodnym stosie 37 warstw dla obu znaków wektora falowego
+oraz parzystej i nieparzystej liczby faz.
+
 ### Przekrojowe FEM dla fali biegnącej
 
 W modelu przekrojowym $\tau=\omega t-\mathbf k\cdot\mathbf r$ i $\kappa_h=hk$. Współrzędne siatki przekroju zapisuje się w prawoskrętnym układzie $(\mathbf e_u,\mathbf e_v,\mathbf a)$. Stan magnetyczny i pole zachowują trzy składowe globalne. Wymianę wzdłuż $\mathbf a$ opisuje symbol $-\kappa_h^2$. Magnetostatykę opisuje równanie Helmholtza z masą $\kappa_h^2$ i źródłem $\nabla_\perp\cdot\mathbf M_{\perp,h}-i\kappa_h M_{\parallel,h}$. Dla $h=0$ masa osiowa jest dokładnie zerowa. Przy włączonej demagnetyzacji pierwsza realizacja obejmuje jawnie ucięty obszar powietrza z $\phi=0$ na jego zewnętrznym brzegu. Zbliżenie do domeny otwartej wymaga osobnego sprawdzenia zbieżności względem jej rozmiaru.
@@ -241,6 +254,8 @@ Wykorzystany korektor gęsty jest przeznaczony dla małych układów. Pojedynczy
 | `packages/fullmag-py/tests/test_nonlinear_eigenmodes.py` | `test_anharmonic_travelling_wave_closes_on_ring` | Porównanie pełnej trajektorii fali z integracją czasową. |
 | `packages/fullmag-py/tests/test_nonlinear_eigenmodes.py` | `test_larmor_action_and_frequency_are_relative_constraints` | Kontrola względna działania i częstości dla małych i dużych kątów. |
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_spin_wave_film.py` | `class LayeredFilmField` | Pola we wszystkich sektorach harmonicznych filmu. |
+| `packages/fullmag-py/src/fullmag/analysis/nonlinear_spin_wave_film.py` | `_propagate` | Sumowanie pól dipolowych z tłumieniem między warstwami. |
+| `packages/fullmag-py/tests/test_nonlinear_spin_wave_film.py` | `test_nonuniform_stack_matches_direct_pairwise_green_function` | Niezależne sumowanie par komórek dla obu znaków wektora falowego. |
 | `backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp` | `solve_conservative_orbit` | Natywny korektor PETSc SNES i niezależna weryfikacja całej orbity. |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `FemOrbitField::evaluate` | Pełne pole FEM dla aktualnej fazy ze świeżą demagnetyzacją. |
 | `native/include/fullmag_fem_nonlinear_orbit.h` | `fullmag_fem_backend_solve_conservative_orbit_v1` | Przekazanie warunków startowych i wyników orbity przez C ABI. |
