@@ -57,6 +57,9 @@ jobs:
                   f"FULLMAG_PROJECT_STORAGE_ROOT={layout['storage_root']}\n"
               )
           PY
+      - name: Test FDM Bloch slab demagnetization and exchange
+        run: cargo test --locked -p fullmag-fdm-demag --test bloch_slab
+
       - name: Check native harmonic susceptibility ABI
         run: |
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-fdm-sys --features build-native-cpu --lib tests::susceptibility_abi_v1_preserves_the_original_descriptor_for_existing_requests -- --exact

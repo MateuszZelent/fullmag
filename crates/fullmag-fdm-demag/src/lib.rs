@@ -14,6 +14,7 @@
 //! - [`transfer`] — Native ↔ convolution grid transfer operators
 //! - [`descriptors`] — Serializable multilayer layout and kernel-pair ABI
 
+pub mod bloch_slab;
 pub mod descriptors;
 pub mod multiply;
 pub mod newell;
@@ -21,6 +22,11 @@ pub mod self_kernel;
 pub mod shifted_kernel;
 pub mod transfer;
 pub mod types;
+
+pub use bloch_slab::{
+    BlochExchangeLayer, BlochExchangeOperator, BlochLayer, BlochOperatorError, BlochSlabOperator,
+    BlochTensor,
+};
 
 pub use descriptors::{
     ActiveMaskIdentity, BoundaryPolicy, CommonTransformLayout, ConvolutionMode, CropWindow,

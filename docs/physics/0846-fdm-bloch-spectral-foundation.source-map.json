@@ -1,0 +1,450 @@
+{
+  "document": {
+    "path": "docs/physics/0846-fdm-bloch-spectral-foundation.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "documented",
+      "reason": "Źródłowy, mały operator FP64 w fullmag-fdm-demag; brak jeszcze integracji solvera i dowodu runtime."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Brak realizacji CUDA dla tego operatora; CPU nie stanowi dowodu parytetu GPU."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "Nota opisuje dyskretny, warstwowy operator FDM; nie definiuje realizacji FEM."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "Nota opisuje dyskretny, warstwowy operator FDM; nie definiuje realizacji FEM."
+    }
+  ],
+  "equations": [
+    {
+      "id": "fdm-bloch-wavevector",
+      "symbols": [
+        "k",
+        "kx",
+        "ky",
+        "khatx",
+        "khaty"
+      ],
+      "sources": [
+        "slab-pair",
+        "p00"
+      ]
+    },
+    {
+      "id": "fdm-bloch-p00",
+      "symbols": [
+        "P00",
+        "xi",
+        "expm1"
+      ],
+      "sources": [
+        "p00",
+        "self-limit-test"
+      ]
+    },
+    {
+      "id": "fdm-bloch-self",
+      "symbols": [
+        "P00",
+        "k",
+        "h",
+        "khatx",
+        "khaty",
+        "N"
+      ],
+      "sources": [
+        "slab-pair",
+        "self-test"
+      ]
+    },
+    {
+      "id": "fdm-bloch-transfer-factor",
+      "symbols": [
+        "f",
+        "k",
+        "hs",
+        "hd",
+        "g"
+      ],
+      "sources": [
+        "slab-pair",
+        "transfer-test"
+      ]
+    },
+    {
+      "id": "fdm-bloch-transfer",
+      "symbols": [
+        "f",
+        "khatx",
+        "khaty",
+        "delta_z",
+        "N"
+      ],
+      "sources": [
+        "slab-pair",
+        "transfer-test",
+        "reciprocity-test"
+      ]
+    },
+    {
+      "id": "fdm-bloch-gamma",
+      "symbols": [
+        "Nzz",
+        "zd",
+        "zs",
+        "hd",
+        "hs"
+      ],
+      "sources": [
+        "slab-pair",
+        "gamma-test"
+      ]
+    },
+    {
+      "id": "fdm-bloch-demag-field",
+      "symbols": [
+        "Hd",
+        "N",
+        "M"
+      ],
+      "sources": [
+        "slab-operator",
+        "gamma-test",
+        "demag-apply-test"
+      ]
+    },
+    {
+      "id": "fdm-bloch-exchange-symbol",
+      "symbols": [
+        "zeta",
+        "kalpha",
+        "dxalpha",
+        "Dalpha"
+      ],
+      "sources": [
+        "exchange-operator",
+        "exchange-symbol-test"
+      ]
+    },
+    {
+      "id": "fdm-bloch-exchange-z",
+      "symbols": [
+        "Hexz",
+        "Aface",
+        "mu0",
+        "Msi",
+        "hi",
+        "dij",
+        "uj",
+        "ui"
+      ],
+      "sources": [
+        "exchange-operator",
+        "exchange-face-test",
+        "exchange-reciprocity-test"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "k",
+      "latex": "$k$",
+      "meaning": "Norma in-plane wektora falowego",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "kx",
+      "latex": "$k_x$",
+      "meaning": "Składowa wektora falowego w osi x",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "ky",
+      "latex": "$k_y$",
+      "meaning": "Składowa wektora falowego w osi y",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "khatx",
+      "latex": "$\\widehat k_x$",
+      "meaning": "Kierunkowa składowa wektora falowego",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "khaty",
+      "latex": "$\\widehat k_y$",
+      "meaning": "Kierunkowa składowa wektora falowego",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "P00",
+      "latex": "$P_{00}$",
+      "meaning": "Czynnik średniego własnego tensora cienkiej warstwy",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "xi",
+      "latex": "$\\xi$",
+      "meaning": "Bezwymiarowy argument $kh$ funkcji $P_{00}$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "expm1",
+      "latex": "$\\operatorname{expm1}$",
+      "meaning": "Stabilna funkcja $\\exp(x)-1$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "h",
+      "latex": "$h$",
+      "meaning": "Grubość warstwy własnej",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "hs",
+      "latex": "$h_s$",
+      "meaning": "Grubość warstwy źródłowej",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "hd",
+      "latex": "$h_d$",
+      "meaning": "Grubość warstwy docelowej",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "g",
+      "latex": "$g$",
+      "meaning": "Odstęp próżni między warstwami",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "f",
+      "latex": "$f_{d\\leftarrow s}$",
+      "meaning": "Czynnik transferu demagnetyzacji",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "N",
+      "latex": "$\\mathsf N$",
+      "meaning": "Bezwymiarowy tensor demagnetyzacji",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "delta_z",
+      "latex": "$\\delta_z$",
+      "meaning": "Różnica położeń środków $z_d-z_s$",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "zd",
+      "latex": "$z_d$",
+      "meaning": "Środek warstwy docelowej",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "zs",
+      "latex": "$z_s$",
+      "meaning": "Środek warstwy źródłowej",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "Nzz",
+      "latex": "$\\widetilde N_{zz,d\\leftarrow s}$",
+      "meaning": "Normalna składowa tensora transferowego",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "Hd",
+      "latex": "$\\mathbf H_{d,\\mathbf k}$",
+      "meaning": "Zespolona amplituda pola demagnetyzującego",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "M",
+      "latex": "$\\mathbf M_{\\mathbf k}$",
+      "meaning": "Zespolona amplituda magnetyzacji źródłowej",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "zeta",
+      "latex": "$\\zeta_\\alpha^{(\\pm)}$",
+      "meaning": "Faza sąsiada Blocha w osi $\\alpha$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "kalpha",
+      "latex": "$k_\\alpha$",
+      "meaning": "Składowa wektora falowego w osi $\\alpha$",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "dxalpha",
+      "latex": "$\\Delta x_\\alpha$",
+      "meaning": "Rozmiar komórki w osi in-plane $\\alpha$",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "Dalpha",
+      "latex": "$D_\\alpha$",
+      "meaning": "Symbol Laplasjanu różnicowego w osi $\\alpha$",
+      "si_unit": "$\\mathrm{m^{-2}}$"
+    },
+    {
+      "id": "Hexz",
+      "latex": "$\\mathbf H_{{\\rm ex},i}^{(z)}$",
+      "meaning": "Wkład pola wymiany przez ścianę z",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "Aface",
+      "latex": "$A_{f,ij}$",
+      "meaning": "Harmonicznie uśredniona sztywność ściany $i,j$",
+      "si_unit": "$\\mathrm{J\\,m^{-1}}$"
+    },
+    {
+      "id": "mu0",
+      "latex": "$\\mu_0$",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "$\\mathrm{N\\,A^{-2}}$"
+    },
+    {
+      "id": "Msi",
+      "latex": "$M_{s,i}$",
+      "meaning": "Magnetyzacja nasycenia warstwy $i$",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "hi",
+      "latex": "$h_i$",
+      "meaning": "Grubość warstwy $i$",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "dij",
+      "latex": "$d_{ij}$",
+      "meaning": "Odległość środków warstw sąsiadujących",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "uj",
+      "latex": "$\\mathbf u_j$",
+      "meaning": "Zespolona amplituda magnetyzacji warstwy $j$",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "ui",
+      "latex": "$\\mathbf u_i$",
+      "meaning": "Zespolona amplituda magnetyzacji warstwy $i$",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    }
+  ],
+  "sources": [
+    {
+      "id": "slab-operator",
+      "path": "crates/fullmag-fdm-demag/src/bloch_slab.rs",
+      "symbol": "BlochSlabOperator",
+      "responsibility": "Waliduje geometrię i stosuje blokową demagnetyzację do zespolonych amplitud warstw."
+    },
+    {
+      "id": "slab-pair",
+      "path": "crates/fullmag-fdm-demag/src/bloch_slab.rs",
+      "symbol": "slab_pair_tensor",
+      "responsibility": "Buduje własny i transferowy tensor warstwowy dla ciągłego wektora k."
+    },
+    {
+      "id": "p00",
+      "path": "crates/fullmag-fdm-demag/src/bloch_slab.rs",
+      "symbol": "thin_film_p00",
+      "responsibility": "Oblicza stabilny czynnik cienkiej warstwy przy kh bliskim zeru."
+    },
+    {
+      "id": "exchange-operator",
+      "path": "crates/fullmag-fdm-demag/src/bloch_slab.rs",
+      "symbol": "BlochExchangeOperator",
+      "responsibility": "Buduje dyskretny symbol Blocha i aktywne ściany wymiany w z."
+    },
+    {
+      "id": "exchange-apply",
+      "path": "crates/fullmag-fdm-demag/src/bloch_slab.rs",
+      "symbol": "apply_exchange_field",
+      "responsibility": "Stosuje pole wymiany do zespolonych amplitud warstw."
+    },
+    {
+      "id": "self-test",
+      "path": "crates/fullmag-fdm-demag/tests/bloch_slab.rs",
+      "symbol": "self_tensor_matches_closed_form_thin_film_factor",
+      "responsibility": "Porównuje tensor własny z niezależnym wzorem analitycznym."
+    },
+    {
+      "id": "self-limit-test",
+      "path": "crates/fullmag-fdm-demag/tests/bloch_slab.rs",
+      "symbol": "near_zero_and_large_k_limits_remain_finite",
+      "responsibility": "Sprawdza małe i duże bezwymiarowe grubości kh."
+    },
+    {
+      "id": "transfer-test",
+      "path": "crates/fullmag-fdm-demag/tests/bloch_slab.rs",
+      "symbol": "transfer_tensor_matches_exact_signed_layer_pair_formula",
+      "responsibility": "Porównuje transfer ze wzorem i znakiem składowych xz/yz."
+    },
+    {
+      "id": "reciprocity-test",
+      "path": "crates/fullmag-fdm-demag/tests/bloch_slab.rs",
+      "symbol": "transfer_blocks_are_thickness_weighted_hermitian",
+      "responsibility": "Sprawdza hermitowską wzajemność ważoną grubością."
+    },
+    {
+      "id": "gamma-test",
+      "path": "crates/fullmag-fdm-demag/tests/bloch_slab.rs",
+      "symbol": "gamma_has_only_exact_local_normal_demagnetization",
+      "responsibility": "Sprawdza dokładną granicę k=0 dla własnej i transferowej pary."
+    },
+    {
+      "id": "exchange-symbol-test",
+      "path": "crates/fullmag-fdm-demag/tests/bloch_slab.rs",
+      "symbol": "one_cell_seam_uses_the_periodic_discrete_exchange_symbol",
+      "responsibility": "Sprawdza fazy szwu jednej komórki i okresowość symbolu wymiany."
+    },
+    {
+      "id": "exchange-face-test",
+      "path": "crates/fullmag-fdm-demag/tests/bloch_slab.rs",
+      "symbol": "open_z_missing_faces_and_inactive_gaps_do_not_couple",
+      "responsibility": "Sprawdza Neumanna na brzegach i wykluczenie nieaktywnych szczelin."
+    },
+    {
+      "id": "exchange-reciprocity-test",
+      "path": "crates/fullmag-fdm-demag/tests/bloch_slab.rs",
+      "symbol": "exchange_face_operator_is_volume_weighted_hermitian",
+      "responsibility": "Sprawdza hermitowskość operatora wymiany w wadze Ms h."
+    },
+    {
+      "id": "fdm-eigen-plan",
+      "path": "crates/fullmag-plan/src/lib.rs",
+      "symbol": "plan",
+      "responsibility": "Planuje FDM i obecnie odrzuca StudyIR::Eigenmodes bez mechaniki."
+    },
+    {
+      "id": "demag-apply-test",
+      "path": "crates/fullmag-fdm-demag/tests/bloch_slab.rs",
+      "symbol": "apply_demag_field_uses_negative_tensor_sign_for_complex_amplitudes",
+      "responsibility": "Sprawdza znak H=-NM oraz aplikację do zespolonego wektora."
+    }
+  ],
+  "public_api": {
+    "parameters": []
+  }
+}
