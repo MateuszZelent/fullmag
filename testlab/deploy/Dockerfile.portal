@@ -25,12 +25,15 @@ COPY adapters/fullmag-scenarios ./adapters/fullmag-scenarios
 COPY portal ./portal
 COPY workers ./workers
 COPY authoring ./authoring
+COPY deploy/windows/prepare-hub.mjs ./deploy/windows/prepare-hub.mjs
 
 RUN npm run build
 
 FROM builder AS test
 COPY deploy/windows/install-hub.ps1 ./deploy/windows/install-hub.ps1
 COPY deploy/windows/update-hub.ps1 ./deploy/windows/update-hub.ps1
+COPY deploy/windows/prepare-hub.test.mjs ./deploy/windows/prepare-hub.test.mjs
+RUN node --test deploy/windows/prepare-hub.test.mjs
 RUN npm run typecheck && npm test
 
 FROM node:24-slim AS runtime
