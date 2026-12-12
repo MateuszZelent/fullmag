@@ -288,6 +288,37 @@ DEV_CUDA_TARGET_ENV = "FULLMAG_DEV_CUDA_ARCHITECTURES"
 _DEV_CUDA_TARGET_RE = re.compile(r"([1-9][0-9]{1,2})-real")
 
 
+def _parse_dev_cuda_targets(value, *, require_canonical=False):
+    if not isinstance(value, str) or not value:
+        raise BuildControlError(
+            f"{DEV_CUDA_TARGET_ENV} must be one or more semicolon-separated real targets, "
+            "such as 86-real or 75-real;86-real"
+        )
+    capabilities = []
+    seen = set()
+    for part in value.split(";"):
+        match = _DEV_CUDA_TARGET_RE.fullmatch(part)
+        if match is None:
+            raise BuildControlError(
+                f"{DEV_CUDA_TARGET_ENV} must be one or more semicolon-separated real targets, "
+                "such as 86-real or 75-real;86-real"
+            )
+        capability = match.group(1)
+        if capability in seen:
+            raise BuildControlError(
+                f"{DEV_CUDA_TARGET_ENV} contains duplicate CUDA architecture target: {part}"
+            )
+        seen.add(capability)
+        capabilities.append(capability)
+    ordered = tuple(sorted(capabilities, key=int))
+    canonical_target = ";".join(f"{cap}-real" for cap in ordered)
+    if require_canonical and value != canonical_target:
+        raise BuildControlError(
+            f"Docker DEV CUDA target list must be canonical ({canonical_target}), got {value!r}"
+        )
+    return canonical_target, ordered
+
+
 def _host_cuda_targets():
     executable = shutil.which("nvidia-smi")
     if executable is None and sys.platform == "linux":
@@ -315,34 +346,40 @@ def _host_cuda_targets():
 
 
 def _selected_dev_cuda_target(environment):
-    explicit = environment.get(DEV_CUDA_TARGET_ENV)
-    if explicit and _DEV_CUDA_TARGET_RE.fullmatch(explicit) is None:
-        raise BuildControlError(f"{DEV_CUDA_TARGET_ENV} must be one real target, such as 86-real")
+    explicit = (environment.get(DEV_CUDA_TARGET_ENV) or "").strip()
     found = _host_cuda_targets()
     if explicit:
-        if found and explicit not in found:
-            raise BuildControlError(f"{DEV_CUDA_TARGET_ENV}={explicit} is not among the detected "
-                                    "host CUDA targets: " + ", ".join(sorted(found)))
-        return explicit
-    if len(found) > 1:
-        raise BuildControlError(f"Docker DEV detected multiple host targets; set {DEV_CUDA_TARGET_ENV} "
-                                "to one of: " + ", ".join(sorted(found)))
+        canonical_target, capabilities = _parse_dev_cuda_targets(explicit)
+        requested = {f"{cap}-real" for cap in capabilities}
+        if found:
+            missing = sorted(requested - found, key=lambda item: int(item.removesuffix("-real")))
+            if missing:
+                detected = ", ".join(sorted(found, key=lambda item: int(item.removesuffix("-real"))))
+                raise BuildControlError(
+                    f"{DEV_CUDA_TARGET_ENV}={explicit} includes target(s) not among the detected "
+                    f"host CUDA targets ({detected}): " + ", ".join(missing)
+                )
+        return canonical_target
     if found:
-        return next(iter(found))
-    raise BuildControlError("Could not verify a host CUDA target; confirm the GPU compute capability "
-                            f"and set {DEV_CUDA_TARGET_ENV} to one real target, such as 86-real")
+        ordered = sorted(found, key=lambda item: int(item.removesuffix("-real")))
+        canonical_target, _ = _parse_dev_cuda_targets(";".join(ordered))
+        return canonical_target
+    raise BuildControlError(
+        "Could not verify a host CUDA target; confirm the GPU compute capability "
+        f"and set {DEV_CUDA_TARGET_ENV} to one or more real targets, such as 86-real or 75-real;86-real"
+    )
 
 
 def _dev_cuda_build_args(target):
-    match = _DEV_CUDA_TARGET_RE.fullmatch(target)
-    if match is None:
-        raise BuildControlError(f"Invalid Docker DEV CUDA target: {target!r}")
-    capability = match.group(1)
+    try:
+        canonical_target, capabilities = _parse_dev_cuda_targets(target, require_canonical=True)
+    except BuildControlError as error:
+        raise BuildControlError(f"Invalid Docker DEV CUDA target: {target!r}") from error
     return {
-        "FULLMAG_CUDA_ARCHITECTURES": target,
-        "FULLMAG_HYPRE_GPU_ARCHITECTURES": capability,
-        "FULLMAG_PETSC_CUDA_ARCHITECTURES": capability,
-        "FULLMAG_LIBCEED_CUDA_ARCHITECTURE": capability,
+        "FULLMAG_CUDA_ARCHITECTURES": canonical_target,
+        "FULLMAG_HYPRE_GPU_ARCHITECTURES": " ".join(capabilities),
+        "FULLMAG_PETSC_CUDA_ARCHITECTURES": ",".join(capabilities),
+        "FULLMAG_LIBCEED_CUDA_ARCHITECTURE": ";".join(capabilities),
     }
 
 
@@ -360,13 +397,17 @@ def receipt_dev_cuda_target(receipt, *, required=False):
     if not isinstance(args, Mapping):
         raise BuildControlError("Toolchain CUDA build arguments are malformed")
     target = args.get("FULLMAG_CUDA_ARCHITECTURES", "")
-    if (args.get("FULLMAG_LIBCEED_CUDA_ARCHITECTURE")
-            and isinstance(target, str) and _DEV_CUDA_TARGET_RE.fullmatch(target)):
-        _require_cuda_build_args(args, _dev_cuda_build_args(target))
-        return target
+    if args.get("FULLMAG_LIBCEED_CUDA_ARCHITECTURE") and isinstance(target, str):
+        try:
+            canonical_target, _ = _parse_dev_cuda_targets(target, require_canonical=True)
+        except BuildControlError:
+            canonical_target = None
+        if canonical_target is not None:
+            _require_cuda_build_args(args, _dev_cuda_build_args(canonical_target))
+            return canonical_target
     if required or args.get("FULLMAG_LIBCEED_CUDA_ARCHITECTURE"):
-        raise BuildControlError("Docker DEV toolchain receipt lacks a single verified CUDA target")
-    # Historical multi-target images remain inspectable during recovery.
+        raise BuildControlError("Docker DEV toolchain receipt lacks a verified CUDA target")
+    # Historical multi-target images without a pinned libCEED target remain inspectable during recovery.
     return None
 
 
