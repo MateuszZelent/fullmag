@@ -459,6 +459,25 @@ def _native_build_identity(metadata: dict[str, Any]) -> dict[str, str | None] | 
             "worktree_state": worktree if worktree in ("clean", "dirty", "unknown") else None}
 
 
+def _energy_mesh(metadata: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep only the executed grid or topology shared by the plan and the output layout."""
+    layout = metadata.get("artifact_layout")
+    if not isinstance(layout, dict) or layout.get("backend") != plan.get("kind"):
+        return None
+    if plan.get("kind") == "fdm":
+        grid = plan.get("grid")
+        if (isinstance(grid, dict) and grid.get("cells") == layout.get("grid_cells")
+                and plan.get("cell_size") == layout.get("cell_size")):
+            return {"cells": grid.get("cells"), "cell_m": plan.get("cell_size"),
+                    "active_cells": layout.get("active_cell_count")}
+    elif plan.get("kind") == "fem":
+        mesh = metadata.get("mesh")
+        key = layout.get("topology_fingerprint")
+        if isinstance(key, str) and key.strip() and isinstance(mesh, dict) and mesh.get("topology_fingerprint") == key:
+            return {"topology_fingerprint": key}
+    return None
+
+
 def _read_native_stage_provenance(
     result: Any, stage_dir: Path | None = None, *, energy_steps: list[Any] | None = None,
 ) -> dict[str, Any]:
@@ -543,11 +562,14 @@ def _read_native_stage_provenance(
         initial_sample = _read_fem_initial_sample(metadata_path.parent, metadata, energy_steps)
     return {
         "initial_sample": initial_sample,
+        "energy_mesh": _energy_mesh(metadata, backend_plan) if isinstance(backend_plan, dict) else None,
+        "planned_integrator": backend_plan.get("integrator") if isinstance(backend_plan, dict) else None,
+        "fixed_timestep": backend_plan.get("fixed_timestep") if isinstance(backend_plan, dict) else None,
         "model": _native_energy_model(backend_plan) if isinstance(backend_plan, dict)
         and backend_plan.get("kind") == backend else None,
         "damping": damping if type(damping) in (float, int) and math.isfinite(damping) else None,
         "backend": backend, "device": device, "precision": precision, "mode": mode, "execution_engine": engine,
-        "integrator": native.get("resolved_integrator"), "fem_demag": fem_demag, "gpu_uuid": gpu_uuid,
+        "integrator": _enum_lower(native.get("resolved_integrator")) or None, "fem_demag": fem_demag, "gpu_uuid": gpu_uuid,
         "gpu_model": gpu_model, "run_id": run_id, "fallback_occurred": fallback_occurred, "fallback_reason": fallback_reason,
         "build_identity": _native_build_identity(metadata),
     }
@@ -1011,8 +1033,47 @@ def _stage_boundary(stage: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _energy_integration(stage: dict[str, Any]) -> dict[str, Any]:
+    dynamics = getattr(getattr(stage["problem"], "study", None), "dynamics", None)
+    native = stage["provenance"]
+    return {
+        "authored": _enum_lower(getattr(dynamics, "integrator", None)),
+        "planned": native.get("planned_integrator"),
+        "resolved": native.get("integrator"),
+        "authored_dt_s": getattr(dynamics, "fixed_timestep", None),
+        "dt_s": native.get("fixed_timestep"),
+    }
+
+
+def _matches_energy_integration(method: dict[str, Any], request: dict[str, Any]) -> bool:
+    name = method["resolved"]
+    if (name not in ("heun", "rk4", "rk23", "rk45", "abm3")
+            or method["authored"] != name or method["planned"] != name
+            or request.get("integrator") not in (None, name)):
+        return False
+    dt = method["dt_s"]
+    if dt != method["authored_dt_s"] or (dt is not None and
+            (type(dt) not in (float, int) or not math.isfinite(dt) or dt <= 0)):
+        return False
+    if _enum_lower(request.get("sweep_param_name")) not in ("dt", "fixdt", "fix_dt"):
+        return True
+    unit = _enum_lower(request.get("sweep_param_unit"))
+    value = request.get("sweep_param_numeric")
+    if unit and unit not in ("s", "ms", "us", "μs", "µs", "ns", "ps", "fs"):
+        return False
+    if type(value) in (float, int) and unit:
+        expected = value * _SI_UNIT_MULTIPLIERS[unit]
+    else:
+        expected = _parse_optional_float(request.get("sweep_param_value")) if not unit else None
+        if expected is None and not unit:
+            expected = value
+    return (dt is not None and type(expected) in (float, int)
+            and math.isclose(dt, expected, rel_tol=1e-12))
+
+
 def _anisenergy_evidence(
     stages: list[dict[str, Any]], boundaries: list[dict[str, Any]], checks: list[dict[str, Any]], declared: int,
+    request: dict[str, Any],
 ) -> dict[str, float]:
     """Check the two independent runs required by the anisenergy benchmark before division."""
     def check(key: str, label: str, expected: Any, observed: Any, passed: bool) -> None:
@@ -1031,6 +1092,16 @@ def _anisenergy_evidence(
              for s in stages]
     check("energy_ratio_lane", "Same native lane and precision", "same lane", lanes,
           lanes[0] == lanes[1] and None not in lanes[0])
+    meshes = [stage["provenance"].get("energy_mesh") for stage in stages]
+    grid = {"cells": [32, 10, 2], "cell_m": [1e-9, 2e-9, 3e-9], "active_cells": 640}
+    fdm = lanes[0][0] == "fdm"
+    check("energy_ratio_mesh", "Reference FDM grid or common FEM topology",
+          grid if fdm else "same topology fingerprint", meshes,
+          meshes[0] is not None and meshes[0] == meshes[1] and (not fdm or meshes[0] == grid))
+    methods = [_energy_integration(stage) for stage in stages]
+    check("energy_ratio_integration", "Integration method and time step (s)",
+          "same declared and executed method at the requested sweep point", methods,
+          methods[0] == methods[1] and _matches_energy_integration(methods[0], request))
     direction = (1.0, 0.0, 0.1)
     expected_m = [value / math.hypot(*direction) for value in direction]
     energies: dict[str, float] = {}
@@ -1393,7 +1464,9 @@ def execute_captured_study(
     boundaries = [_stage_boundary(stage) for stage in stage_results]
     energy_evidence = None
     if require_ratio:
-        energy_evidence = _anisenergy_evidence(stage_results, boundaries, fidelity_checks, len(captured_stages))
+        energy_evidence = _anisenergy_evidence(
+            stage_results, boundaries, fidelity_checks, len(captured_stages), explicit_req,
+        )
 
     # Optional clean post-processing hook in scenario.py or companion observables.py:
     # def compute_observables(results[, script_globals]): -> dict of observables (or {"observables": ..., "series": ..., "fidelity_checks": ...})

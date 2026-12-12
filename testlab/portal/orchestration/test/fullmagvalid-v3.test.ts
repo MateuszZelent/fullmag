@@ -444,7 +444,7 @@ test("End-to-end v3 campaign, fidelity gate, oracle cache isolation, convergence
         environment_ids: ["env-fullmag-solver"],
       });
       assert.ok(assign);
-      const proof = energyEvidence("fullmag-cpu-" + i, sweepErrors[i]!);
+      const proof = energyEvidence("fullmag-cpu-" + i, sweepErrors[i]!, [40, 20, 10][i]!);
       uploadJson(assign.attempt_id, "w-cpu", assign.lease_token, assign.lease_generation, "observables.json", {
         ...proof.observables,
         mz_final: 0.998 - sweepErrors[i]!,
@@ -496,6 +496,7 @@ test("End-to-end v3 campaign, fidelity gate, oracle cache isolation, convergence
           discretization: "fdm",
           device: "cpu",
           precision: "double",
+          integrator: "rk4",
           fdm_precision_policy: "full_double.v1",
         },
         fidelity_status: "verified",

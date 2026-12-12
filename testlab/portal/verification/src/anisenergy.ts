@@ -22,6 +22,8 @@ function matchesModel(value: unknown) {
 interface EnergyEvidence {
   readonly target: string | null;
   readonly resolved: ResolvedSolverSpec | null;
+  readonly requestedIntegrator: string | null;
+  readonly requestedStepSeconds: number | null;
   readonly checks: readonly FidelityCheckRecord[];
   readonly observables: JsonRecord | null;
   readonly series: JsonRecord | null;
@@ -30,7 +32,8 @@ interface EnergyEvidence {
 // Neither the worker's expected values nor a green worker verdict define the protocol.
 // Check the independent observations against the uploaded samples before applying the
 // study's numeric tolerance, which is deliberately separate from this fidelity check.
-function invalidMeasurement({ target, resolved, checks, observables: obs, series }: EnergyEvidence): string | null {
+function invalidMeasurement(evidence: EnergyEvidence): string | null {
+  const { target, resolved, checks, observables: obs, series, requestedIntegrator, requestedStepSeconds } = evidence;
   const observed = (id: string) => {
     const matches = checks.filter(c => c?.check_id === id);
     const c = matches.length === 1 ? matches[0] : null;
@@ -51,6 +54,30 @@ function invalidMeasurement({ target, resolved, checks, observables: obs, series
     return "energy_ratio_lane";
   }
   if (observed("stage_2_reset") !== true) return "stage_2_reset";
+  const meshes = observed("energy_ratio_mesh");
+  if (!Array.isArray(meshes) || meshes.length !== 2) return "energy_ratio_mesh";
+  if (resolved.discretization === "fdm") {
+    for (const mesh of meshes.map(object)) {
+      if (!vector(mesh.cells, [32, 10, 2]) || !vector(mesh.cell_m, [1e-9, 2e-9, 3e-9])
+          || mesh.active_cells !== 640) return "energy_ratio_mesh";
+    }
+  } else {
+    const key = object(meshes[0]).topology_fingerprint;
+    if (typeof key !== "string" || !key.trim() || object(meshes[1]).topology_fingerprint !== key) return "energy_ratio_mesh";
+  }
+  const methods = observed("energy_ratio_integration");
+  const name = resolved.integrator;
+  if (!name || !["heun", "rk4", "rk23", "rk45", "abm3"].includes(name) ||
+      (requestedIntegrator != null && name !== requestedIntegrator) ||
+      !Array.isArray(methods) || methods.length !== 2) return "energy_ratio_integration";
+  for (const method of methods.map(object)) {
+    const dt = method.dt_s;
+    if (method.authored !== name || method.planned !== name || method.resolved !== name ||
+        dt !== method.authored_dt_s || dt !== object(methods[0]).dt_s ||
+        (dt !== null && (typeof dt !== "number" || !Number.isFinite(dt) || dt <= 0)) ||
+        (requestedStepSeconds != null && (typeof dt !== "number" || !Number.isFinite(requestedStepSeconds)
+          || Math.abs(dt - requestedStepSeconds) > 1e-12 * dt))) return "energy_ratio_integration";
+  }
   const initial = [1, 0, 0.1].map(x => x / Math.hypot(1, 0, 0.1));
   for (let i = 0; i < 2; i++) {
     const prefix = "stage_" + (i + 1) + "_";

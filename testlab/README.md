@@ -75,6 +75,12 @@ i początek drugiego. Cztery wartości `E1_0`, `E1_1`, `E2_0`, `E2_1` to skończ
 całkowite w $\mathrm{J}$ na początku i końcu kolejnych etapów.
 Różnice `dE1` i `dE0` oznaczają energię końcową pomniejszoną o początkową przy danym tłumieniu.
 
+Oba etapy muszą używać tej samej siatki i metody całkowania. Plan FDM i zapis
+wyniku mają potwierdzać rozmiar komórek i wszystkie 640 aktywnych komórek.
+Dla FEM porównujemy identyfikatory topologii z metadanych siatki i pól.
+W serii czasowej wykonawca i Hub porównują krok z planu natywnego z wartością
+zadaną w skrypcie i współrzędną serii po przeliczeniu na sekundy.
+
 Gdy lista zaakceptowanych kroków FEM rozpoczyna się po chwili zero, wykonawca
 odczytuje pierwszy wiersz tabeli StageAutosave z katalogu wyników danego etapu.
 Sprawdza manifesty Zarr, pochodzenie danych, urządzenie i zgodność kolejnych

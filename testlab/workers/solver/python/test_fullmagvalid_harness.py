@@ -56,20 +56,24 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
             mag = SimpleNamespace(name="film", geometry=SimpleNamespace(size=(32e-9, 20e-9, 6e-9)),
                                   material=SimpleNamespace(alpha=alpha, Ms=1e6, A=1e-11, Ku1=1e6, anisU=(0, 0, 1)),
                                   m0=SimpleNamespace(value=direction))
-            problem = SimpleNamespace(magnets=[mag], energy=[type("Exchange", (), {})()])
+            dynamics = SimpleNamespace(integrator="rk4", fixed_timestep=20e-15)
+            problem = SimpleNamespace(magnets=[mag], energy=[type("Exchange", (), {})()],
+                                      study=SimpleNamespace(dynamics=dynamics))
             self.reset = (SimpleNamespace(object_id="film", region_id=None, initializer=mag.m0),)
             self.stages.append(SimpleNamespace(stage_id=f"run_{i}", problem=problem,
                                                default_until_seconds=1e-9, magnetization_assignments=self.reset if i else ()))
             material = {"damping": alpha, "saturation_magnetisation": 1e6, "exchange_stiffness": 1e-11,
                         "uniaxial_anisotropy_ku1": 1e6, "anisotropy_axis": [0., 0., 1.]}
             self.plans.append({"backend_plan": {"kind": "fdm", "material": material,
+                                                "grid": {"cells": [32, 10, 2]}, "cell_size": [1e-9, 2e-9, 3e-9],
+                                                "integrator": "rk4", "fixed_timestep": 20e-15,
                                                 "enable_exchange": True, "enable_demag": False}})
             self.steps.append([
                 dict(time=0., e_total=-1e-19, mx=m[0], my=m[1], mz=m[2]),
                 dict(time=1e-9, e_total=-2e-19 if not i else -1e-19 + 1e-27, mx=0., my=0., mz=1.),
             ])
 
-    def execute(self, *, require_ratio=True, hook=None):
+    def execute(self, *, require_ratio=True, hook=None, spec=None, edit_metadata=None):
         fixture = self
 
         class Simulation:
@@ -81,10 +85,17 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
                 index = int(root.name[-1])
                 meta, receipt = native_records(root, run_id=fixture.ids[index], gpu=fixture.gpu)
                 meta["execution_plan"] = fixture.plans[index]
+                meta["execution_provenance"]["resolved_integrator"] = "Rk4"
+                meta["artifact_layout"] = dict(backend="fdm", grid_cells=[32, 10, 2],
+                                               cell_size=[1e-9, 2e-9, 3e-9], active_cell_count=640)
                 if fixture.plans[index].get("backend_plan", {}).get("kind") == "fem":
                     native = meta["execution_provenance"]
                     native["execution_engine"] = "fem_native_gpu" if fixture.gpu else "fem_cpu_native"
                     native["execution_resolution"]["resolved_execution"]["backend"] = "fem"
+                    meta["artifact_layout"] = dict(backend="fem", topology_fingerprint="film-v6")
+                    meta["mesh"] = dict(topology_fingerprint="film-v6")
+                if edit_metadata:
+                    edit_metadata(meta, index)
                 artifact_root = root / "artifacts" if fixture.managed else root
                 if fixture.tables:
                     fixture.write_fem_table(artifact_root, index, meta)
@@ -98,7 +109,7 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True):
             output = execute_captured_study(
                 fm_module=SimpleNamespace(Simulation=Simulation), captured_stages=self.stages,
-                workspace_problem=None, script_globals={"compute_observables": hook}, out_dir=tmp, spec={},
+                workspace_problem=None, script_globals={"compute_observables": hook}, out_dir=tmp, spec=spec or {},
             )
             execution = json.loads(output.read_text())
             obs = json.loads((output.parent / "observables.json").read_text())
@@ -144,6 +155,34 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
         self.assert_rejected("stage_2_alpha")
         self.stages[0].problem.magnets[0].material.alpha = 0.
         self.assert_rejected("stage_1_alpha")
+
+    def test_requires_the_reference_grid_in_the_native_plan_and_artifacts(self):
+        for key, wrong in (("grid", {"cells": [64, 10, 2]}), ("cell_size", [2e-9, 1e-9, 3e-9])):
+            with self.subTest(key=key), patch.dict(self.plans[1]["backend_plan"], {key: wrong}):
+                self.assert_rejected("energy_ratio_mesh")
+        for change in ({"grid_cells": [32, 10, 1]}, {"active_cell_count": 639}, {"cell_size": [2e-9] * 3}):
+            self.assert_rejected("energy_ratio_mesh", edit_metadata=lambda m, i: m["artifact_layout"].update(change))
+        self.use_fem_table()
+        def changed_mesh(meta, index):
+            if index:
+                for key in ("mesh", "artifact_layout"):
+                    meta[key]["topology_fingerprint"] = "other"
+        self.assert_rejected("energy_ratio_mesh", edit_metadata=changed_mesh)
+
+    def test_integrator_and_time_step_match_both_stages_and_sweep_coordinate(self):
+        spec = dict(sweep_param_name="dt", sweep_param_numeric=20, sweep_param_unit="fs", integrator="rk4")
+        execution, _, _ = self.execute(spec=spec)
+        self.assertEqual(execution["fidelity_status"], "verified")
+        self.assertEqual(execution["resolved_solver_spec"]["integrator"], "rk4")
+        for change in ({"sweep_param_numeric": 40}, {"sweep_param_unit": "ps"}, {"integrator": "heun"}):
+            self.assert_rejected("energy_ratio_integration", spec={**spec, **change})
+        for change in ({"fixed_timestep": 10e-15}, {"integrator": "heun"}):
+            with patch.dict(self.plans[1]["backend_plan"], change):
+                self.assert_rejected("energy_ratio_integration")
+        self.assert_rejected("energy_ratio_integration", edit_metadata=lambda m, i:
+                             m["execution_provenance"].update(resolved_integrator="Heun"))
+        with patch.object(self.stages[0].problem.study.dynamics, "fixed_timestep", 40e-15):
+            self.assert_rejected("energy_ratio_integration")
 
     def test_imported_uniform_texture_is_the_same_direction_as_the_catalog_initializer(self):
         preset = SimpleNamespace(preset_kind="uniform", params={"direction": [1., 0., 0.1]})

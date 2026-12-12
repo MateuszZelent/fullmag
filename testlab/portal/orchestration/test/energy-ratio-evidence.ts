@@ -1,7 +1,7 @@
 import type { FidelityCheckRecord } from "@testlab/contracts";
 
 // Two independent 1 ns runs, with a known energy loss and controlled drift.
-export function energyEvidence(target: string, drift = 1e-8) {
+export function energyEvidence(target: string, drift = 1e-8, dtFs = 20) {
   const checks: FidelityCheckRecord[] = [];
   function check(check_id: string, observed: unknown) {
     checks.push({ check_id, label: check_id, expected: observed, observed, passed: true, severity: "error" });
@@ -18,6 +18,12 @@ export function energyEvidence(target: string, drift = 1e-8) {
   check("energy_ratio_runs", ids);
   check("stage_2_reset", true);
   check("energy_ratio_lane", [lane, lane]);
+  check("energy_ratio_mesh", ids.map(() => ({
+    cells: [32, 10, 2], cell_m: [1e-9, 2e-9, 3e-9], active_cells: 640,
+  })));
+  check("energy_ratio_integration", ids.map(() => ({
+    planned: "rk4", authored: "rk4", resolved: "rk4", dt_s: dtFs * 1e-15, authored_dt_s: dtFs * 1e-15,
+  })));
   const stage_boundaries = ids.map((run_id, i) => {
     const stage_id = "stage_" + (i + 1);
     const start = { time: 0, mx, my, mz, e_total: 0 };

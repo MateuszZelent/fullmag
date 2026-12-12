@@ -1052,6 +1052,15 @@ function resolveSweepNumericSi(spec: SolverExecutionSpec): number | null {
   return parseSiNumberWithOptionalUnit(rawVal);
 }
 
+// null means there is no time sweep. An invalid time coordinate must fail
+// verification instead of silently turning into an unswept measurement.
+export function requestedStudyTimestepSeconds(spec: SolverExecutionSpec | null): number | null {
+  if (!spec || !/^(?:dt|fixdt|fix_dt)$/i.test(spec.sweep_param_name?.trim() ?? "")) return null;
+  const unit = spec.sweep_param_unit?.trim() || extractTrailingUnitSuffix(spec.sweep_param_value);
+  if (unit && !/^(?:[fpnuµμm]?s)$/i.test(unit)) return Number.NaN;
+  return resolveSweepNumericSi(spec) ?? Number.NaN;
+}
+
 function findPythonPrologueEndLine(lines: readonly string[]): number {
   let idx = 0;
   let commitIdx = 0;

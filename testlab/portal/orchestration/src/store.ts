@@ -194,6 +194,7 @@ import {
   canonicalSolverSpecHash,
   checkSolverSpecLegality,
   renderVariantPlan,
+  requestedStudyTimestepSeconds,
   solverSpecToEnvironmentId,
   solverSpecToLane,
   solverSpecToProfileKey,
@@ -6306,6 +6307,8 @@ export class TestLabStore {
         };
         fidelityChecks.push(verifyEnergyRatio({
           checks: fidelityChecks, target: targetExecutionId, resolved: req.resolved_solver_spec ?? null,
+          requestedIntegrator: requestedSpecObj?.integrator ?? null,
+          requestedStepSeconds: requestedStudyTimestepSeconds(requestedSpecObj),
           observables: readProof("observables.json"), series: readProof("series.json"),
         }));
       }

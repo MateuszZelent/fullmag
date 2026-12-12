@@ -25,8 +25,10 @@ test("the portal independently verifies the energy protocol before accepting or 
     steps: [{ step_id: "solve", action: "Measure" }],
     assertions: [{ assertion_id: "completed", step_id: "solve", kind: "solver.completed" }, rule],
   });
-  const spec = { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" } as const;
-  const request = { scenario_id, target_commit: "a".repeat(40), requested_solver_spec: spec };
+  const spec = { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double", integrator: "rk4" } as const;
+  const request = { scenario_id, target_commit: "a".repeat(40), requested_solver_spec: {
+    ...spec, sweep_param_name: "dt", sweep_param_numeric: 20, sweep_param_unit: "fs", sweep_param_value: "20 fs",
+  } };
   const complete = (alter: (e: ReturnType<typeof energyEvidence>) => void) => {
     store.enqueueRun({ ...request, force_rerun: true });
     const job = store.claimNextAttempt({
@@ -66,6 +68,18 @@ test("the portal independently verifies the energy protocol before accepting or 
         severity: "error", expected: true, observed: true });
     },
     duplicate: e => { e.checks.push(e.checks[0]!); },
+    grid: e => {
+      const mesh = e.checks.find(c => c.check_id === "energy_ratio_mesh")!.observed as object[];
+      Object.assign(mesh[1]!, { cells: [32, 32, 1] });
+    },
+    method: e => {
+      const methods = e.checks.find(c => c.check_id === "energy_ratio_integration")!.observed as object[];
+      Object.assign(methods[0]!, { planned: "heun" });
+    },
+    wrongSweepCoordinate: e => {
+      const methods = e.checks.find(c => c.check_id === "energy_ratio_integration")!.observed as object[];
+      for (const stage of methods) Object.assign(stage, { dt_s: 40e-15, authored_dt_s: 40e-15 });
+    },
     unrelated: e => { e.stage_boundaries[1]!.run_id = "other"; },
     forged: e => { e.observables.energy_ratio_R = 0; },
     damping: e => { Object.assign(e.checks.find(c => c.check_id === "stage_2_alpha")!.observed, { native: 1 }); },
