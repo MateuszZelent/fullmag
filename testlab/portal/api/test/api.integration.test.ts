@@ -696,4 +696,30 @@ describe("TestLab Portal API integration (validation, persistence across restart
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("configures HTTP keepAliveTimeout strictly above Caddy idle pool to avoid loopback 502 races", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "testlab-keepalive-"));
+    const store = new TestLabStore({
+      dbPath: path.join(dir, "db.sqlite"),
+      artifactsDir: path.join(dir, "artifacts"),
+    });
+    try {
+      const server = createPortalServer({ store });
+      assert.ok(
+        server.keepAliveTimeout >= 125_000,
+        `Expected keepAliveTimeout >= 125000ms (above Caddy 2m default), got ${server.keepAliveTimeout}`,
+      );
+      assert.ok(
+        server.headersTimeout > server.keepAliveTimeout,
+        `Expected headersTimeout (${server.headersTimeout}) > keepAliveTimeout (${server.keepAliveTimeout})`,
+      );
+      assert.ok(
+        server.requestTimeout >= 300_000,
+        `Expected requestTimeout >= 300000ms, got ${server.requestTimeout}`,
+      );
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

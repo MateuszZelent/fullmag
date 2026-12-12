@@ -325,3 +325,92 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
     rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test("commitsHaveEquivalentSolverRuntime reuses only solver-neutral diffs and fails closed otherwise", async () => {
+  const mod = (await import(server.href)) as {
+    isSolverNeutralRepoPath: (p: string) => boolean;
+    commitsHaveEquivalentSolverRuntime: (
+      live: string,
+      target: string,
+      opts?: { repoPath?: string; listChangedFiles?: (a: string, b: string) => string[] },
+    ) => { equivalent: boolean; exact: boolean; changedFiles: string[]; impactingFiles: string[] };
+    canReuseBackendContainer: (opts: {
+      target: { running: boolean; backend_healthy: boolean; commit_sha: string; path?: string };
+      backendContainer: string | null;
+      frontendNetwork: string | null;
+      gpuAccess: string;
+      checkGpu?: (c: string) => boolean;
+      checkCommit?: (
+        c: string,
+        n: string | null,
+        sha: string,
+        opts?: { repoPath?: string },
+      ) => Promise<boolean | { matches: boolean; note?: string | null }>;
+    }) => Promise<{ reusable: boolean; reason: string | null; note?: string | null }>;
+  };
+
+  assert.equal(mod.isSolverNeutralRepoPath("testlab/portal/api/src/server.ts"), true);
+  assert.equal(mod.isSolverNeutralRepoPath("docs/plans/roadmap.md"), true);
+  assert.equal(mod.isSolverNeutralRepoPath("AGENTS.md"), true);
+  assert.equal(mod.isSolverNeutralRepoPath("crates/fullmag-runner/src/lib.rs"), false);
+  assert.equal(mod.isSolverNeutralRepoPath("packages/fullmag-py/src/fullmag/study.py"), false);
+  assert.equal(mod.isSolverNeutralRepoPath("backends/fem/src/mfem_bridge.cpp"), false);
+  assert.equal(mod.isSolverNeutralRepoPath("apps/control-room/src/app/page.tsx"), false);
+  assert.equal(mod.isSolverNeutralRepoPath("Cargo.toml"), false);
+  assert.equal(mod.isSolverNeutralRepoPath("Makefile"), false);
+  assert.equal(mod.isSolverNeutralRepoPath("docker/all-in-one/entrypoint.py"), false);
+  assert.equal(mod.isSolverNeutralRepoPath("testlab/../crates/lib.rs"), false);
+
+  const shaA = "4cf8db237b7db8ff26bca10408ec57f0b981dc90";
+  const shaB = "e9ef8e07877bb368540464046b3ac9ec998882bc";
+
+  const exact = mod.commitsHaveEquivalentSolverRuntime(shaA, shaA);
+  assert.equal(exact.equivalent, true);
+  assert.equal(exact.exact, true);
+
+  const neutral = mod.commitsHaveEquivalentSolverRuntime(shaA, shaB, {
+    listChangedFiles: () => [
+      "testlab/portal/api/src/server.ts",
+      "docs/plans/2026-12-12-fullmagvalid.md",
+      "AGENTS.md",
+    ],
+  });
+  assert.equal(neutral.equivalent, true);
+  assert.equal(neutral.exact, false);
+  assert.deepEqual(neutral.impactingFiles, []);
+
+  const solverImpact = mod.commitsHaveEquivalentSolverRuntime(shaA, shaB, {
+    listChangedFiles: () => [
+      "testlab/portal/api/src/server.ts",
+      "packages/fullmag-py/src/fullmag/study.py",
+    ],
+  });
+  assert.equal(solverImpact.equivalent, false);
+  assert.deepEqual(solverImpact.impactingFiles, ["packages/fullmag-py/src/fullmag/study.py"]);
+
+  const gitFailure = mod.commitsHaveEquivalentSolverRuntime(shaA, shaB, {
+    listChangedFiles: () => {
+      throw new Error("unknown revision");
+    },
+  });
+  assert.equal(gitFailure.equivalent, false);
+
+  const invalidSha = mod.commitsHaveEquivalentSolverRuntime("not-a-sha", shaB, {
+    listChangedFiles: () => [],
+  });
+  assert.equal(invalidSha.equivalent, false);
+
+  const reuseWithNote = await mod.canReuseBackendContainer({
+    target: { running: true, backend_healthy: true, commit_sha: shaB, path: "/tmp/repo" },
+    backendContainer: "fullmag-master-backend-1",
+    frontendNetwork: "fullmag-master_default",
+    gpuAccess: "required",
+    checkGpu: () => true,
+    checkCommit: async () => ({
+      matches: true,
+      note: "binaria z 4cf8db237b7d są równoważne e9ef8e07877b",
+    }),
+  });
+  assert.equal(reuseWithNote.reusable, true);
+  assert.match(reuseWithNote.note ?? "", /równoważne/);
+});

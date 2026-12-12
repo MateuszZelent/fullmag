@@ -793,7 +793,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     return { environment_ids: bodyEnvironmentIds };
   };
 
-  return http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     void (async () => {
       const isHttps = isRequestHttps(req, trustProxy, publicOrigin);
       const replyJson = (
@@ -2940,4 +2940,12 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
       }
     })();
   });
+
+  // Keep upstream HTTP/1.1 keep-alive connections open strictly longer than
+  // Caddy's reverse_proxy idle pool (default 2m) so POST requests never race
+  // a 5s Node.js half-close (wsarecv / HTTP 502 on Windows loopback).
+  server.keepAliveTimeout = 130_000;
+  server.headersTimeout = 135_000;
+  server.requestTimeout = 300_000;
+  return server;
 }
