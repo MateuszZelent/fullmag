@@ -101,6 +101,7 @@ impl NativeFemBackend {
         orbit: &[[f64; 3]],
         options: &FloquetOrbitOptions,
         modulation_q_xyz_rad_per_m: [f64; 3],
+        expected_bloch_demag: bool,
         interrupt: Option<&AtomicBool>,
     ) -> Result<FloquetSpectrum, RunError> {
         let invalid = |message: &str| RunError {
@@ -179,8 +180,13 @@ impl NativeFemBackend {
             ));
         }
         let count = cert.exponent_count as usize;
+        let demag_flag = if expected_bloch_demag {
+            ffi::FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_BLOCH_DEMAG
+        } else {
+            0
+        };
         let required_flags =
-            0x0f | ffi::FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_CELL_BLOCH;
+            0x0f | ffi::FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_CELL_BLOCH | demag_flag;
         if cert.abi_version != ffi::FULLMAG_FEM_FLOQUET_HILL_ABI_V1
             || cert.struct_size as usize
                 != size_of::<ffi::fullmag_fem_floquet_hill_certificate_v1>()

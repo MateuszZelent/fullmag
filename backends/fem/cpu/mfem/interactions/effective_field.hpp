@@ -63,6 +63,8 @@ bool refresh_initial_effective_field_from_plan(
 
 // Implicit solvers evaluate a fresh field for each trial magnetization.
 enum class DemagFieldEvaluation { FollowRefreshPolicy, Fresh };
+// A Bloch perturbation applies prepared spatial operators after local-field assembly.
+enum class EffectiveFieldScope { All, WithoutExchangeAndDemag };
 
 bool compute_effective_fields_for_magnetization(
     Context &ctx,
@@ -77,7 +79,8 @@ bool compute_effective_fields_for_magnetization(
     PhaseTimings *timings,
     std::string &error,
     uint64_t stage_identity = 0,
-    DemagFieldEvaluation demag_evaluation = DemagFieldEvaluation::FollowRefreshPolicy);
+    DemagFieldEvaluation demag_evaluation = DemagFieldEvaluation::FollowRefreshPolicy,
+    EffectiveFieldScope field_scope = EffectiveFieldScope::All);
 #endif
 
 } // namespace fullmag::fem

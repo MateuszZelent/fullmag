@@ -134,3 +134,118 @@ def test_anharmonic_travelling_wave_closes_on_ring() -> None:
         rtol=0, atol=2e-8,
     )
     assert np.ptp(seed[:, 0, 2]) > 0.01
+
+
+def _solve_uniform_modal_pair(modes, *, bias_by_spin=(1.0, 1.0)):
+    phase = 2 * np.pi * np.arange(48) / 48
+    angle = 1.15
+    seed = np.repeat(cone(phase, angle)[:, None, :], 2, axis=1)
+    weights = np.array([1.0, 2.0])
+    frequency = np.dot(weights, bias_by_spin) / np.sum(weights) + 0.6 * np.cos(angle)
+
+    def effective_field(m, _):
+        return (np.asarray(bias_by_spin) + 0.6 * m[..., 2])[..., None] * [0, 0, 1]
+
+    orbit = solve_conservative_orbit(
+        effective_field, seed, reference_m=[[0, 0, 1], [0, 0, 1]], gamma0_m_per_a_s=1.0,
+        spin_action_j_s=weights, frequency_seed_rad_s=0.93 * frequency, harmonics=2,
+        tangent_modes=modes,
+    )
+    return orbit, frequency, np.sum(weights) * (1 - np.cos(angle))
+
+
+def test_modal_rom_recovers_nonlinear_frequency_and_full_spin_action():
+    modes = [
+        [[2.0, 1.0, 0.0], [2.0, 1.0, 0.0]],
+        [[0.0, -3.0, 0.0], [0.0, -3.0, 0.0]],
+    ]
+    orbit, frequency, action = _solve_uniform_modal_pair(modes)
+    assert orbit.reduced_tangent_dimension == 2
+    assert orbit.angular_frequency_rad_s == pytest.approx(frequency, rel=1e-12)
+    assert orbit.action_j_s == pytest.approx(action, rel=1e-12)
+    phase = np.linspace(0.0, 2 * np.pi, 137)
+    expected = np.repeat(cone(phase, 1.15)[:, None, :], 2, axis=1)
+    np.testing.assert_allclose(orbit.magnetization(phase), expected, atol=1e-10)
+    assert orbit.relative_llg_residual < 1e-10
+
+
+def test_modal_rom_preserves_full_seed_action_and_reports_projection_delta():
+    phase = 2 * np.pi * np.arange(48) / 48
+    seed = np.repeat(cone(phase, np.pi / 3)[:, None, :], 2, axis=1)
+    weights = [1.0, 1.0]
+
+    def effective_field(m, _phase):
+        return np.broadcast_to([0.0, 0.0, 1.0], m.shape)
+
+    common = dict(
+        reference_m=[[0, 0, 1], [0, 0, 1]], gamma0_m_per_a_s=1.0,
+        spin_action_j_s=weights, frequency_seed_rad_s=1.0, harmonics=2,
+    )
+    full = solve_conservative_orbit(effective_field, seed, **common)
+    first_spin_modes = np.zeros((2, 2, 3))
+    first_spin_modes[0, 0, 0] = 1.0
+    first_spin_modes[1, 0, 1] = 1.0
+    rom = solve_conservative_orbit(
+        effective_field, seed, tangent_modes=first_spin_modes, **common,
+    )
+
+    assert full.action_j_s == pytest.approx(1.0, rel=1e-12)
+    assert rom.action_j_s == pytest.approx(full.action_j_s, rel=1e-12)
+    assert rom.seed_action_projection_delta_j_s == pytest.approx(0.5, rel=1e-12)
+    assert rom.relative_llg_residual < 1e-10
+
+
+def test_modal_rom_reports_when_projection_removes_all_seed_motion():
+    phase = 2 * np.pi * np.arange(48) / 48
+    seed = np.repeat(cone(phase, np.pi / 3)[:, None, :], 2, axis=1)
+    seed[:, 0, :] = [0.0, 0.0, 1.0]
+
+    def effective_field(m, _phase):
+        return np.broadcast_to([0.0, 0.0, 1.0], m.shape)
+
+    first_spin_modes = np.zeros((2, 2, 3))
+    first_spin_modes[0, 0, 0] = 1.0
+    first_spin_modes[1, 0, 1] = 1.0
+    with pytest.raises(OrbitConvergenceError, match="modal ROM removed all seed motion.*target action"):
+        solve_conservative_orbit(
+            effective_field, seed, reference_m=[[0, 0, 1], [0, 0, 1]],
+            gamma0_m_per_a_s=1.0, spin_action_j_s=[1.0, 1.0],
+            frequency_seed_rad_s=1.0, harmonics=2, tangent_modes=first_spin_modes,
+        )
+
+
+def test_modal_rom_fails_clearly_when_target_action_exceeds_its_chart():
+    phase = 2 * np.pi * np.arange(48) / 48
+    seed = np.repeat(cone(phase, np.pi / 3)[:, None, :], 2, axis=1)
+
+    def effective_field(m, _phase):
+        return np.broadcast_to([0.0, 0.0, 1.0], m.shape)
+
+    first_spin_modes = np.zeros((2, 2, 3))
+    first_spin_modes[0, 0, 0] = 1.0
+    first_spin_modes[1, 0, 1] = 1.0
+    with pytest.raises(OrbitConvergenceError, match="modal ROM left the Lambert chart.*target action"):
+        solve_conservative_orbit(
+            effective_field, seed, reference_m=[[0, 0, 1], [0, 0, 1]],
+            gamma0_m_per_a_s=1.0, spin_action_j_s=[0.1, 0.9],
+            frequency_seed_rad_s=1.0, harmonics=2, tangent_modes=first_spin_modes,
+        )
+
+
+def test_modal_rom_rejects_an_orbit_that_leaks_into_discarded_modes():
+    modes = [[[1.0, 0.0, 0.0]] * 2, [[0.0, 1.0, 0.0]] * 2]
+    with pytest.raises(OrbitConvergenceError, match="unprojected LLG residual"):
+        _solve_uniform_modal_pair(modes, bias_by_spin=(1.0, 2.0))
+
+
+@pytest.mark.parametrize(
+    ("modes", "message"),
+    [
+        ([[[1, 0, 0], [0, 0, 0]], [[0, 0, 0], [1, 0, 0]]], "symplectic"),
+        ([[[1, 0, 0], [1, 0, 0]], [[2, 0, 0], [2, 0, 0]]], "independent"),
+        ([[[1, 0, 0], [1, 0, 0]], [[0, 1, 1], [0, 1, 0]]], "tangent"),
+    ],
+)
+def test_modal_rom_rejects_invalid_trial_spaces(modes, message):
+    with pytest.raises(ValueError, match=message):
+        _solve_uniform_modal_pair(modes)

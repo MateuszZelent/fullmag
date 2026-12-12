@@ -22,6 +22,7 @@ public:
     const std::vector<std::size_t> &orbit_nodes() const noexcept { return orbit_nodes_; }
     const std::vector<std::size_t> &orbit_spin_index_by_node() const noexcept { return orbit_spin_index_by_node_; }
     bool has_periodic_cell() const noexcept { return periodic_cell_; }
+    bool uses_periodic_bloch_demag() const noexcept { return !periodic_bloch_demag_.empty(); }
     const std::vector<double> &spin_weights_j_s() const noexcept { return weights_; }
     const std::vector<double> &alpha_by_spin() const noexcept { return alpha_by_spin_; }
     const std::vector<double> &reference_m_xyz() const noexcept { return reference_m_xyz_; }
@@ -50,6 +51,10 @@ public:
         const std::vector<double> &m_active, std::vector<double> &h_active, std::string &error);
 
 private:
+    bool evaluate_field(
+        const std::vector<double> &m_active, std::vector<double> &h_active,
+        bool omit_nonlocal, std::string &error);
+
     Context &context_;
     std::vector<std::size_t> magnetic_nodes_;
     std::vector<std::size_t> orbit_nodes_;
@@ -62,6 +67,7 @@ private:
     std::array<double, 3> periodic_bloch_q_xyz_rad_per_m_{};
     bool periodic_bloch_operator_ready_ = false;
     std::vector<std::complex<double>> periodic_bloch_exchange_;
+    std::vector<std::complex<double>> periodic_bloch_demag_;
     std::vector<std::complex<double>> periodic_bloch_mass_cholesky_;
 };
 

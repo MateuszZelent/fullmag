@@ -38,6 +38,35 @@ W modelu dyskretnym ze spinowymi wagami $s_j$ działanie orbity i warunek własn
 \delta(\overline{\mathcal E}-\omega\mathcal I)=0.
 ```
 
+
+### Modal-ROM-NL dla zachowawczej orbity
+
+Jeżeli zadano rzeczywistą bazę styczną $\Phi$, odtwarzamy
+$\mathbf Q(\tau)=\Phi\mathbf z(\tau)$ przed każdym wywołaniem operatora
+pola. Pary rzeczywistej i urojonej części modów liniowych mogą posłużyć
+jako baza. Równanie dynamiki wciąż używa pola skończonej konfiguracji
+magnetyzacji. Macierz wag $W$ zawiera $s_j/\sum_j s_j$ dla obu
+współrzędnych każdego spinu. Baza spełnia warunki
+
+```{math}
+:label: nonlinear-modal-rom
+\mathbf Q=\Phi\mathbf z,\qquad
+\Phi^{\mathsf T}W\Phi=I_r,\qquad
+\Phi^{\mathsf T}W\mathbf R=0,\qquad
+\det(\Phi^{\mathsf T} W J\Phi)\ne 0.
+```
+
+Macierz $J$ w każdej płaszczyźnie stycznej odwzorowuje
+$(u_1,u_2)$ na $(u_2,-u_1)$. Warunek na wyznacznik określa
+niezdegenerowanie formy symplektycznej na podprzestrzeni. Program
+sprawdza najmniejszą wartość osobliwą po ortonormalizacji.
+Rzutowanie kowektora równania zachowuje wariacyjne pochodzenie
+z {eq}`nonlinear-orbit-action`. Liczba współczynników
+przestrzennych na harmoniczną spada do $r$. Pole nadal wymaga
+obliczeń na całej dyskretyzacji. Rozwiązanie zredukowane przyjmuje
+się wyłącznie po sprawdzeniu pełnego residuum LLG poza siatką korektora.
+Wymagany wymiar bazy zależy od działania i wybranej gałęzi.
+
 (symbols-and-si-units)=
 ## Symbole i jednostki SI
 
@@ -62,6 +91,15 @@ W modelu dyskretnym ze spinowymi wagami $s_j$ działanie orbity i warunek własn
 | $M_{s,j}$ | Magnetyzacja nasycenia spinu $j$ | $\mathrm{A\,m^{-1}}$ |
 | $V_j$ | Objętość przypisana do spinu $j$ | $\mathrm{m^3}$ |
 | $\mu_0$ | Przenikalność magnetyczna próżni | $\mathrm{N\,A^{-2}}$ |
+| $\Phi$ | Ortonormalizowana rzeczywista baza mapy Lamberta | $1$ |
+| $\mathbf z$ | Czasowe współrzędne w bazie modalnej | $1$ |
+| $W$ | Diagonala ze znormalizowanych spinowych wag działania | $1$ |
+| $I_r$ | Macierz tożsamości w przestrzeni modalnej | $1$ |
+| $J$ | Antysymetryczna macierz składowych stycznych | $1$ |
+| $\mathbf R$ | Bezwymiarowy kowektor residuum korektora | $1$ |
+| $r$ | Liczba rzeczywistych wektorów bazowych | $1$ |
+| $u_1$ | Pierwsza składowa dowolnego wektora stycznego | $1$ |
+| $u_2$ | Druga składowa dowolnego wektora stycznego | $1$ |
 
 (assumptions-and-validity)=
 ## Założenia
@@ -174,6 +212,49 @@ Wykonywalny przykład autorski [fem_conservative_larmor_orbit.py](../../examples
 
 Przykład [fem_conservative_exchange_waveguide_orbit.py](../../examples/fem_conservative_exchange_waveguide_orbit.py) opisuje falę wymienną o skończonym kącie $\theta$ i podpisanym $k$. Dla jednorodnej precesji w przekroju oczekiwana częstość to $\omega=\gamma_0[H_0+2A_{\rm ex}k^2\cos\theta/(\mu_0M_s)]$. Jednostkę $\mathrm{J\,s/m}$ i wartość $\mathcal I_\perp$ ustala wewnętrzny parametr `waveguide.action_target_j_s_per_m`. Zarr zawiera fazę w radianach i geometrię w `waveguide_section.json`. Wariant [fem_conservative_exchange_waveguide_sweep.py](../../examples/fem_conservative_exchange_waveguide_sweep.py) zadaje trzy punkty o dwóch znakach $k$ i dwóch kątach. Każdy punkt korzysta z własnej referencji przekroju i tworzy osobny zapis fazowy.
 
+Przekazanie `tangent_modes` włącza redukcję modalną dla tego samego
+wywołania. Domyślne działanie docelowe pozostaje działaniem seeda po projekcji
+Fouriera, obliczonym przed redukcją przestrzenną; ROM rozwiązuje więc przy tym
+samym $\mathcal I$ co pełny korektor. Wynik zawiera
+`seed_action_projection_delta_j_s`, równy
+$\mathcal I_{\mathrm{seed}}^{\mathrm{FOM}}-\mathcal I_{\mathrm{seed}}^{\mathrm{ROM}}$;
+wartość dodatnia raportuje działanie usunięte przez rzut modalny. Parametr
+`reduced_tangent_dimension` zapisuje użyty wymiar przestrzenny, a dla
+niezredukowanego korektora ma wartość `None`. Jeśli wybrany ROM nie potrafi
+osiągnąć ani certyfikować działania w swojej mapie Lamberta lub nie przechodzi
+pełnego residuum LLG, solver zgłasza `OrbitConvergenceError`; nie zmienia po
+cichu działania docelowego na działanie zredukowanego seeda.
+
+| Parametr | Typ | Domyślny | SI | Walidacja | Znaczenie | Wykonanie | ProblemIR |
+|---|---|---|---|---|---|---|---|
+| tangent_modes | ArrayLike lub None | None | $1$ | Skończone rzeczywiste wektory [wektor, spin, xyz] styczne do biegunów. Parzysty pełny rząd i niezdegenerowana forma symplektyczna. | Opcjonalna podprzestrzeń przestrzenna dla korektora Galerkina. | Referencja CPU | Wywołanie lokalne poza ProblemIR |
+
+
+
+```python
+# %% Mod koherentny dwóch spinów o różnych wagach
+phases = 2 * np.pi * np.arange(48) / 48
+theta = 1.15
+spin = np.column_stack((
+    np.sin(theta) * np.cos(phases),
+    np.sin(theta) * np.sin(phases),
+    np.full_like(phases, np.cos(theta)),
+))
+seed = np.repeat(spin[:, None, :], 2, axis=1)
+
+def axial_field(m, phase):
+    return (1.0 + 0.6 * m[..., 2])[..., None] * np.array([0.0, 0.0, 1.0])
+
+orbit_rom = solve_conservative_orbit(
+    axial_field, seed, reference_m=[[0, 0, 1]] * 2, gamma0_m_per_a_s=2.21e5,
+    spin_action_j_s=[1e-26, 2e-26], frequency_seed_rad_s=2.7e5, harmonics=2,
+    tangent_modes=[[[1, 0, 0]] * 2, [[0, 1, 0]] * 2],
+)
+assert orbit_rom.reduced_tangent_dimension == 2
+assert np.isclose(orbit_rom.angular_frequency_rad_s, 2.21e5 * (1 + 0.6 * np.cos(theta)))
+assert orbit_rom.relative_llg_residual < 1e-10
+```
+
 (problem-ir)=
 ## ProblemIR
 
@@ -188,6 +269,14 @@ Requested intent określa model zachowawczy, działanie i rozdzielczość fazow�
 ## Weryfikacja
 
 Testy obejmują stożek Larmora, niezależne całkowanie anizotropowej orbity makrospinu, odrzucenie fałszywej zbieżności przy $K=2$, falę wymienną o niezerowym $k$ oraz niezależną integrację wszystkich 24 spinów anharmonicznej fali biegnącej. Dla warstw sprawdzono granicę Kittela, harmoniczne demagnetyzacji i odwrócenie wektora falowego z DMI.
+
+Testy Modal-ROM potwierdzają częstość i działanie koherentnej
+precesji dwóch spinów o różnych wagach oraz zachowanie tego samego $\mathcal I$
+między pełnym korektorem a ROM, raportując działanie utracone przy projekcji.
+ROM odrzuca również działanie przekraczające zakres swojej mapy. Osobny
+przypadek ze zróżnicowanym polem polaryzującym przechodzi warunek rzutu
+modalnego, lecz odpada na pełnym residuum. Testy odrzucają także bazy zależne,
+niestyczne i o zdegenerowanej formie symplektycznej.
 
 Próba FEM CPU w zarządzanym backendzie dla stożka $65^\circ$ z częstością startową równą 96% wartości Larmora zakończyła się z wynikiem $3.167024213\cdot10^9\,\mathrm{rad\,s^{-1}}$. Niezależne różniczkowanie 24 klatek Zarr dało względne residuum pełnego LLG $2.59\cdot10^{-15}$ na 45 węzłach magnetycznych.
 
@@ -207,6 +296,8 @@ Wykorzystany korektor gęsty jest przeznaczony dla małych układów. Pojedynczy
 - F. J. Muñoz-Almaraz i in., *Continuation of periodic orbits in conservative and Hamiltonian systems*, [Physica D 181, 1–38](https://doi.org/10.1016/S0167-2789(03)00097-6).
 
 
+- L. Peng, K. Mohseni, [Symplectic Model Reduction of Hamiltonian Systems](https://doi.org/10.1137/140978922).
+
 (source-code-index)=
 ## Mapa kodu
 
@@ -216,6 +307,7 @@ Wykorzystany korektor gęsty jest przeznaczony dla małych układów. Pojedynczy
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py` | `_lambert` | Dokładna rekonstrukcja magnetyzacji w otwartej mapie. |
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py` | `_action_density` | Wyznaczenie działania okresowej orbity. |
 | `packages/fullmag-py/tests/test_nonlinear_eigenmodes.py` | `test_anharmonic_travelling_wave_closes_on_ring` | Porównanie pełnej trajektorii fali z integracją czasową. |
+| `packages/fullmag-py/tests/test_nonlinear_eigenmodes.py` | `test_modal_rom_preserves_full_seed_action_and_reports_projection_delta` | Porównanie FOM i Modal-ROM przy tym samym działaniu oraz raport różnicy po projekcji. |
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_spin_wave_film.py` | `class LayeredFilmField` | Pola we wszystkich sektorach harmonicznych filmu. |
 | `backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp` | `solve_conservative_orbit` | Natywny korektor PETSc SNES i niezależna weryfikacja całej orbity. |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `FemOrbitField::evaluate` | Pełne pole FEM dla aktualnej fazy ze świeżą demagnetyzacją. |
