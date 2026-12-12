@@ -44,6 +44,13 @@ const ASSERTION_LABELS: Record<AssertionKind, string> = {
   "solver.completed": "solver.completed — potwierdzenie wykonania solvera",
   "numeric.close": "numeric.close — porównanie liczbowe ze wzorcem",
   "parity.close": "parity.close — parytet względem solvera referencyjnego / MuMax3",
+  "series.close": "series.close — zgodność trajektorii czasowej",
+  "field3d.close": "field3d.close — porównanie przestrzenne pól 3D (OVF 2.0 ↔ Zarr)",
+  "convergence.order": "convergence.order — obserwowany rząd zbieżności",
+  "spectrum.peaks": "spectrum.peaks — położenie i szerokość pików widmowych FMR",
+  "hysteresis.metrics": "hysteresis.metrics — koercja i remanencja pętli histerezy",
+  "stochastic.ensemble": "stochastic.ensemble — zgodność statystyczna zespołu termicznego",
+  "perf.regression": "perf.regression — budżet wydajności kroku i pamięci VRAM",
 };
 
 export function ScenarioDraftForm(props: ScenarioDraftFormProps) {

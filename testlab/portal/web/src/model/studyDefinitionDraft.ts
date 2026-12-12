@@ -85,7 +85,7 @@ export function toEditableRows(assertions: readonly ScenarioAssertion[]): Editab
     }
     return {
       assertion_id: a.assertion_id,
-      step_id: a.step_id,
+      step_id: a.step_id ?? "solve",
       kind: a.kind,
       artifact: "",
       field: "",

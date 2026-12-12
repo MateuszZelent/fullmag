@@ -1,9 +1,13 @@
+import YAML from "yaml";
+
 import type {
   EvidenceTier,
   ExecutionAdapter,
   ExecutionLane,
+  Field3dInvarianceKind,
   NumericCloseAssertion,
   ParityCloseAssertion,
+  PhysicsBaselineSource,
   ProductArea,
   ResourceKind,
   ScenarioAssertion,
@@ -12,10 +16,13 @@ import type {
   ScenarioInputRef,
   ScenarioManifestV1,
   ScenarioMode,
+  ScenarioSchemaVersion,
   ScenarioStep,
   ScenarioTestLayout,
+  SweepApplicationScope,
   TargetRefKind,
   TestLevel,
+  ToleranceProfileId,
   UiLocator,
   UiScope,
   ValidationIssue,
@@ -91,6 +98,62 @@ export const VALID_TARGET_REF_KINDS: readonly TargetRefKind[] = [
   "commit_sha",
   "worktree",
 ];
+export const VALID_SCHEMA_VERSIONS: readonly ScenarioSchemaVersion[] = [
+  "testlab/v1",
+  "testlab/scenario-v1",
+];
+export const VALID_TOLERANCE_PROFILES: readonly ToleranceProfileId[] = [
+  "same_disc_fp64_cpu_gpu",
+  "fdm_fp64_vs_fp32",
+  "fdm_vs_mumax3_fp32",
+  "fdm_vs_fem_converged",
+];
+export const VALID_SWEEP_APPLICATION_SCOPES: readonly SweepApplicationScope[] = [
+  "all",
+  "finest_only",
+];
+export const VALID_FIELD3D_INVARIANCES: readonly Field3dInvarianceKind[] = [
+  "none",
+  "collective_shift",
+  "discrete_group",
+  "zero_mean_gauge",
+  "u1_complex_phase",
+];
+export const VALID_PHYSICS_BASELINE_SOURCES: readonly PhysicsBaselineSource[] = [
+  "oracle_mumax3",
+  "baseline_variant",
+  "analytical",
+];
+
+export function isScenarioSchemaVersion(value: unknown): value is ScenarioSchemaVersion {
+  return typeof value === "string" && (VALID_SCHEMA_VERSIONS as readonly string[]).includes(value);
+}
+
+export function isToleranceProfileId(value: unknown): value is ToleranceProfileId {
+  return (
+    typeof value === "string" && (VALID_TOLERANCE_PROFILES as readonly string[]).includes(value)
+  );
+}
+
+export function isSweepApplicationScope(value: unknown): value is SweepApplicationScope {
+  return (
+    typeof value === "string" &&
+    (VALID_SWEEP_APPLICATION_SCOPES as readonly string[]).includes(value)
+  );
+}
+
+export function isField3dInvarianceKind(value: unknown): value is Field3dInvarianceKind {
+  return (
+    typeof value === "string" && (VALID_FIELD3D_INVARIANCES as readonly string[]).includes(value)
+  );
+}
+
+export function isPhysicsBaselineSource(value: unknown): value is PhysicsBaselineSource {
+  return (
+    typeof value === "string" &&
+    (VALID_PHYSICS_BASELINE_SOURCES as readonly string[]).includes(value)
+  );
+}
 
 export function isTestLevel(value: unknown): value is TestLevel {
   return typeof value === "string" && (VALID_TEST_LEVELS as readonly string[]).includes(value);
@@ -174,12 +237,13 @@ export function validateModeAndScope(
   uiScope: unknown,
 ): ModeScopeValidationResult {
   const errors: ValidationIssue[] = [];
+  const normalizedMode = mode === "solver" ? "solver_headless" : mode;
 
-  if (!isScenarioMode(mode)) {
+  if (!isScenarioMode(normalizedMode)) {
     errors.push({
       field: "mode",
       code: "INVALID_MODE",
-      message: "Tryb musi mieć wartość 'solver_headless' albo 'ui'.",
+      message: "Tryb musi mieć wartość 'solver_headless' ('solver') albo 'ui'.",
     });
     return { ok: false, ui_scope: null, errors };
   }
@@ -189,26 +253,26 @@ export function validateModeAndScope(
     uiScope !== null &&
     !(typeof uiScope === "string" && uiScope.trim() === "");
 
-  if (mode === "solver_headless") {
+  if (normalizedMode === "solver_headless") {
     if (hasScope) {
       errors.push({
         field: "ui_scope",
         code: "UI_SCOPE_FORBIDDEN_FOR_SOLVER_HEADLESS",
         message: "Dla trybu 'solver_headless' pole 'ui_scope' musi pozostać puste.",
       });
-      return { ok: false, mode, ui_scope: null, errors };
+      return { ok: false, mode: normalizedMode, ui_scope: null, errors };
     }
-    return { ok: true, mode, ui_scope: null, errors: [] };
+    return { ok: true, mode: normalizedMode, ui_scope: null, errors: [] };
   }
 
-  // mode === "ui"
+  // normalizedMode === "ui"
   if (!hasScope) {
     errors.push({
       field: "ui_scope",
       code: "UI_SCOPE_REQUIRED_FOR_UI",
       message: "Dla trybu 'ui' wymagane jest pole 'ui_scope' ('interface_only' albo 'interface_and_solver').",
     });
-    return { ok: false, mode, ui_scope: null, errors };
+    return { ok: false, mode: normalizedMode, ui_scope: null, errors };
   }
 
   if (!isUiScope(uiScope)) {
@@ -217,10 +281,10 @@ export function validateModeAndScope(
       code: "INVALID_UI_SCOPE",
       message: "Pole 'ui_scope' musi mieć wartość 'interface_only' albo 'interface_and_solver'.",
     });
-    return { ok: false, mode, ui_scope: null, errors };
+    return { ok: false, mode: normalizedMode, ui_scope: null, errors };
   }
 
-  return { ok: true, mode, ui_scope: uiScope, errors: [] };
+  return { ok: true, mode: normalizedMode, ui_scope: uiScope, errors: [] };
 }
 
 function validateUiLocator(locator: unknown, fieldPrefix: string, errors: ValidationIssue[]): UiLocator | null {
@@ -304,6 +368,14 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
     };
   }
 
+  if (input.schema_version !== undefined && !isScenarioSchemaVersion(input.schema_version)) {
+    errors.push({
+      field: "schema_version",
+      code: "UNSUPPORTED_SCHEMA_VERSION",
+      message: "Manifest musi deklarować schema_version: 'testlab/v1' albo 'testlab/scenario-v1'.",
+    });
+  }
+
   const scenarioId = typeof input.scenario_id === "string" ? input.scenario_id.trim() : "";
   if (!SCENARIO_ID_RE.test(scenarioId)) {
     errors.push({
@@ -323,7 +395,13 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
     });
   }
 
-  const goal = typeof input.goal === "string" ? input.goal.trim() : "";
+  const fallbackGoal = title.length >= 3 ? title : scenarioId ? `Scenario ${scenarioId}` : title;
+  const goal =
+    input.goal === undefined || input.goal === null
+      ? fallbackGoal
+      : typeof input.goal === "string"
+        ? input.goal.trim()
+        : "";
   if (goal.length < 3 || goal.length > 2000) {
     errors.push({
       field: "goal",
@@ -461,7 +539,10 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
 
   const normalizedSteps: ScenarioStep[] = [];
   const stepIds = new Set<string>();
-  if (!Array.isArray(input.steps) || input.steps.length === 0) {
+  if ((input.steps === undefined || input.steps === null) && mode === "solver_headless") {
+    normalizedSteps.push({ step_id: "solve", action: "Execute solver scenario" });
+    stepIds.add("solve");
+  } else if (!Array.isArray(input.steps) || input.steps.length === 0) {
     errors.push({
       field: "steps",
       code: "STEPS_REQUIRED",
@@ -526,7 +607,13 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
       }
       const assertionId =
         typeof rawAssertion.assertion_id === "string" ? rawAssertion.assertion_id.trim() : "";
-      const stepId = typeof rawAssertion.step_id === "string" ? rawAssertion.step_id.trim() : "";
+      const hasExplicitStepId =
+        rawAssertion.step_id !== undefined && rawAssertion.step_id !== null;
+      const stepId = hasExplicitStepId
+        ? typeof rawAssertion.step_id === "string"
+          ? rawAssertion.step_id.trim()
+          : ""
+        : (normalizedSteps[0]?.step_id ?? "solve");
       const kind = rawAssertion.kind;
       const description =
         typeof rawAssertion.description === "string" && rawAssertion.description.trim().length > 0
@@ -549,7 +636,7 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
         assertionIds.add(assertionId);
       }
 
-      if (!stepId || !stepIds.has(stepId)) {
+      if (hasExplicitStepId && (!stepId || !stepIds.has(stepId))) {
         errors.push({
           field: `${prefix}.step_id`,
           code: "UNKNOWN_STEP_REF",
@@ -636,8 +723,34 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
           typeof numAssertion.actual?.artifact === "string" ? numAssertion.actual.artifact.trim() : "";
         const actualField =
           typeof numAssertion.actual?.field === "string" ? numAssertion.actual.field.trim() : "";
-        const refField =
+
+        const rawExpectedVal = (numAssertion as { expected_value?: unknown }).expected_value;
+        let expectedValue: number | readonly number[] | undefined;
+        if (rawExpectedVal !== undefined && rawExpectedVal !== null) {
+          if (typeof rawExpectedVal === "number" && Number.isFinite(rawExpectedVal)) {
+            expectedValue = rawExpectedVal;
+          } else if (
+            Array.isArray(rawExpectedVal) &&
+            rawExpectedVal.length > 0 &&
+            rawExpectedVal.every((v) => typeof v === "number" && Number.isFinite(v))
+          ) {
+            expectedValue = [...(rawExpectedVal as number[])];
+          } else {
+            errors.push({
+              field: `${prefix}.expected_value`,
+              code: "INVALID_EXPECTED_VALUE",
+              message:
+                "expected_value w numeric.close musi być skończoną liczbą albo niepustą tablicą skończonych liczb.",
+            });
+          }
+        }
+
+        const hasExplicitReference =
+          rawAssertion.reference !== undefined && rawAssertion.reference !== null;
+        const rawRefField =
           typeof numAssertion.reference?.field === "string" ? numAssertion.reference.field.trim() : "";
+        const refField =
+          !hasExplicitReference && expectedValue !== undefined ? actualField : rawRefField;
         const refSha =
           typeof numAssertion.reference?.sha256 === "string" &&
           numAssertion.reference.sha256.trim().length > 0
@@ -657,10 +770,47 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
         const oracleArtifactSha = typeof rawOracleArtifactSha === "string"
           ? rawOracleArtifactSha.trim().toLowerCase() : undefined;
         const unit = typeof numAssertion.unit === "string" ? numAssertion.unit.trim() : "";
+
+        const rawToleranceProfile = (numAssertion as { tolerance_profile?: unknown }).tolerance_profile;
+        let toleranceProfile: ToleranceProfileId | undefined;
+        if (rawToleranceProfile !== undefined && rawToleranceProfile !== null) {
+          if (isToleranceProfileId(rawToleranceProfile)) {
+            toleranceProfile = rawToleranceProfile;
+          } else {
+            errors.push({
+              field: `${prefix}.tolerance_profile`,
+              code: "INVALID_TOLERANCE_PROFILE",
+              message: `Nieznany profil tolerancji '${String(rawToleranceProfile)}'.`,
+            });
+          }
+        }
+
+        const rawApplyOnSweep = (numAssertion as { apply_on_sweep?: unknown }).apply_on_sweep;
+        let applyOnSweep: SweepApplicationScope | undefined;
+        if (rawApplyOnSweep !== undefined && rawApplyOnSweep !== null) {
+          if (isSweepApplicationScope(rawApplyOnSweep)) {
+            applyOnSweep = rawApplyOnSweep;
+          } else {
+            errors.push({
+              field: `${prefix}.apply_on_sweep`,
+              code: "INVALID_APPLY_ON_SWEEP",
+              message: "apply_on_sweep musi mieć wartość 'all' albo 'finest_only'.",
+            });
+          }
+        }
+
         const rawAtol = (numAssertion as { atol?: unknown }).atol;
         const rawRtol = (numAssertion as { rtol?: unknown }).rtol;
-        const validAtol = typeof rawAtol === "number" && Number.isFinite(rawAtol) && rawAtol >= 0;
-        const validRtol = typeof rawRtol === "number" && Number.isFinite(rawRtol) && rawRtol >= 0;
+        const explicitValidAtol =
+          typeof rawAtol === "number" && Number.isFinite(rawAtol) && rawAtol >= 0;
+        const explicitValidRtol =
+          typeof rawRtol === "number" && Number.isFinite(rawRtol) && rawRtol >= 0;
+        const validAtol =
+          explicitValidAtol ||
+          (rawAtol === undefined && (explicitValidRtol || toleranceProfile !== undefined));
+        const validRtol =
+          explicitValidRtol ||
+          (rawRtol === undefined && (explicitValidAtol || toleranceProfile !== undefined));
 
         if (!actualArtifact || !isSafeRelativePath(actualArtifact)) {
           errors.push({
@@ -680,7 +830,7 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
           errors.push({
             field: `${prefix}.reference.field`,
             code: "INVALID_NUMERIC_REFERENCE",
-            message: "numeric.close wymaga nazwy pola reference.field.",
+            message: "numeric.close wymaga nazwy pola reference.field albo inline expected_value.",
           });
         }
         if (refSha !== undefined && !SHA256_RE.test(refSha)) {
@@ -739,12 +889,21 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
           });
         }
 
-        const rawExpectedVal = (numAssertion as { expected_value?: unknown }).expected_value;
-        const expectedValue =
-          typeof rawExpectedVal === "number" && Number.isFinite(rawExpectedVal)
-            ? rawExpectedVal
-            : undefined;
         const rawNorm = (numAssertion as { norm?: unknown }).norm;
+        if (
+          rawNorm !== undefined &&
+          rawNorm !== null &&
+          rawNorm !== "abs" &&
+          rawNorm !== "rel" &&
+          rawNorm !== "l2" &&
+          rawNorm !== "linf"
+        ) {
+          errors.push({
+            field: `${prefix}.norm`,
+            code: "INVALID_NORM",
+            message: "norm w numeric.close musi mieć wartość 'abs', 'rel', 'l2' albo 'linf'.",
+          });
+        }
         const norm =
           rawNorm === "abs" || rawNorm === "rel" || rawNorm === "l2" || rawNorm === "linf"
             ? rawNorm
@@ -770,10 +929,12 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
           },
           ...(expectedValue !== undefined ? { expected_value: expectedValue } : {}),
           ...(norm ? { norm } : {}),
+          ...(toleranceProfile ? { tolerance_profile: toleranceProfile } : {}),
+          ...(applyOnSweep ? { apply_on_sweep: applyOnSweep } : {}),
           ...(sourceLine !== undefined ? { source_line: sourceLine } : {}),
           unit,
-          atol: validAtol ? rawAtol : 0,
-          rtol: validRtol ? rawRtol : 0,
+          atol: explicitValidAtol ? rawAtol : 0,
+          rtol: explicitValidRtol ? rawRtol : 0,
           ...(description ? { description } : {}),
         });
       } else if (kind === "parity.close") {
@@ -797,11 +958,63 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
             ? parityAssertion.baseline.variant_id.trim()
             : undefined;
         const unit = typeof parityAssertion.unit === "string" ? parityAssertion.unit.trim() : "";
+
+        const rawToleranceProfile = (parityAssertion as { tolerance_profile?: unknown }).tolerance_profile;
+        let toleranceProfile: ToleranceProfileId | undefined;
+        if (rawToleranceProfile !== undefined && rawToleranceProfile !== null) {
+          if (isToleranceProfileId(rawToleranceProfile)) {
+            toleranceProfile = rawToleranceProfile;
+          } else {
+            errors.push({
+              field: `${prefix}.tolerance_profile`,
+              code: "INVALID_TOLERANCE_PROFILE",
+              message: `Nieznany profil tolerancji '${String(rawToleranceProfile)}'.`,
+            });
+          }
+        }
+
+        const rawApplyOnSweep = (parityAssertion as { apply_on_sweep?: unknown }).apply_on_sweep;
+        let applyOnSweep: SweepApplicationScope | undefined;
+        if (rawApplyOnSweep !== undefined && rawApplyOnSweep !== null) {
+          if (isSweepApplicationScope(rawApplyOnSweep)) {
+            applyOnSweep = rawApplyOnSweep;
+          } else {
+            errors.push({
+              field: `${prefix}.apply_on_sweep`,
+              code: "INVALID_APPLY_ON_SWEEP",
+              message: "apply_on_sweep musi mieć wartość 'all' albo 'finest_only'.",
+            });
+          }
+        }
+
         const rawAtol = (parityAssertion as { atol?: unknown }).atol;
         const rawRtol = (parityAssertion as { rtol?: unknown }).rtol;
-        const validAtol = typeof rawAtol === "number" && Number.isFinite(rawAtol) && rawAtol >= 0;
-        const validRtol = typeof rawRtol === "number" && Number.isFinite(rawRtol) && rawRtol >= 0;
+        const explicitValidAtol =
+          typeof rawAtol === "number" && Number.isFinite(rawAtol) && rawAtol >= 0;
+        const explicitValidRtol =
+          typeof rawRtol === "number" && Number.isFinite(rawRtol) && rawRtol >= 0;
+        const validAtol =
+          explicitValidAtol ||
+          (rawAtol === undefined && (explicitValidRtol || toleranceProfile !== undefined));
+        const validRtol =
+          explicitValidRtol ||
+          (rawRtol === undefined && (explicitValidAtol || toleranceProfile !== undefined));
+
         const rawNorm = (parityAssertion as { norm?: unknown }).norm;
+        if (
+          rawNorm !== undefined &&
+          rawNorm !== null &&
+          rawNorm !== "abs" &&
+          rawNorm !== "rel" &&
+          rawNorm !== "l2" &&
+          rawNorm !== "linf"
+        ) {
+          errors.push({
+            field: `${prefix}.norm`,
+            code: "INVALID_NORM",
+            message: "norm w parity.close musi mieć wartość 'abs', 'rel', 'l2' albo 'linf'.",
+          });
+        }
         const norm =
           rawNorm === "abs" || rawNorm === "rel" || rawNorm === "l2" || rawNorm === "linf"
             ? rawNorm
@@ -826,11 +1039,7 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
             message: "parity.close wymaga nazwy pola actual.field.",
           });
         }
-        if (
-          baselineSource !== "oracle_mumax3" &&
-          baselineSource !== "baseline_variant" &&
-          baselineSource !== "analytical"
-        ) {
+        if (!isPhysicsBaselineSource(baselineSource)) {
           errors.push({
             field: `${prefix}.baseline.source`,
             code: "INVALID_PARITY_BASELINE",
@@ -873,20 +1082,883 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
           kind,
           actual: { artifact: actualArtifact, field: actualField },
           baseline: {
-            source:
-              baselineSource === "oracle_mumax3" ||
-              baselineSource === "baseline_variant" ||
-              baselineSource === "analytical"
-                ? baselineSource
-                : "oracle_mumax3",
+            source: isPhysicsBaselineSource(baselineSource) ? baselineSource : "oracle_mumax3",
             ...(baselineVariantId ? { variant_id: baselineVariantId } : {}),
             field: baselineField,
           },
           norm,
+          ...(toleranceProfile ? { tolerance_profile: toleranceProfile } : {}),
+          ...(applyOnSweep ? { apply_on_sweep: applyOnSweep } : {}),
           ...(sourceLine !== undefined ? { source_line: sourceLine } : {}),
           unit,
-          atol: validAtol ? rawAtol : 0,
-          rtol: validRtol ? rawRtol : 0,
+          atol: explicitValidAtol ? rawAtol : 0,
+          rtol: explicitValidRtol ? rawRtol : 0,
+          ...(description ? { description } : {}),
+        });
+      } else if (kind === "series.close") {
+        const metric = typeof rawAssertion.metric === "string" ? rawAssertion.metric.trim() : "";
+        const unit = typeof rawAssertion.unit === "string" ? rawAssertion.unit.trim() : "";
+        const rawArtifact = rawAssertion.artifact;
+        const artifact =
+          typeof rawArtifact === "string" && rawArtifact.trim().length > 0
+            ? rawArtifact.trim()
+            : undefined;
+        const baselineSource = rawAssertion.baseline_source;
+        const baselineVariantId =
+          typeof rawAssertion.baseline_variant_id === "string" &&
+          rawAssertion.baseline_variant_id.trim().length > 0
+            ? rawAssertion.baseline_variant_id.trim()
+            : undefined;
+        const maxRelL2 = rawAssertion.max_rel_l2;
+        const maxLinf = rawAssertion.max_linf;
+        const maxLagS = rawAssertion.max_lag_s;
+        const maxSwitchTimeErrS = rawAssertion.max_switch_time_err_s;
+        const minDomainCoverage = rawAssertion.min_domain_coverage;
+
+        if (!metric) {
+          errors.push({
+            field: `${prefix}.metric`,
+            code: "INVALID_SERIES_METRIC",
+            message: "series.close wymaga niepustej nazwy metryki (np. 'mx').",
+          });
+        }
+        if (!unit) {
+          errors.push({
+            field: `${prefix}.unit`,
+            code: "INVALID_UNIT",
+            message: "series.close wymaga określenia jednostki SI.",
+          });
+        }
+        if (rawArtifact !== undefined && rawArtifact !== null && (!artifact || !isSafeRelativePath(artifact))) {
+          errors.push({
+            field: `${prefix}.artifact`,
+            code: "INVALID_SERIES_ARTIFACT",
+            message: "series.close.artifact musi być bezpieczną ścieżką względną.",
+          });
+        }
+        if (!isPhysicsBaselineSource(baselineSource)) {
+          errors.push({
+            field: `${prefix}.baseline_source`,
+            code: "INVALID_SERIES_BASELINE",
+            message:
+              "series.close wymaga baseline_source ('oracle_mumax3', 'baseline_variant' lub 'analytical').",
+          });
+        }
+        const validMaxRelL2 =
+          typeof maxRelL2 === "number" && Number.isFinite(maxRelL2) && maxRelL2 >= 0;
+        if (!validMaxRelL2) {
+          errors.push({
+            field: `${prefix}.max_rel_l2`,
+            code: "INVALID_TOLERANCE",
+            message: "series.close.max_rel_l2 musi być skończoną liczbą nieujemną.",
+          });
+        }
+        const validMaxLinf =
+          typeof maxLinf === "number" && Number.isFinite(maxLinf) && maxLinf >= 0;
+        if (!validMaxLinf) {
+          errors.push({
+            field: `${prefix}.max_linf`,
+            code: "INVALID_TOLERANCE",
+            message: "series.close.max_linf musi być skończoną liczbą nieujemną.",
+          });
+        }
+        if (
+          maxLagS !== undefined &&
+          maxLagS !== null &&
+          !(typeof maxLagS === "number" && Number.isFinite(maxLagS) && maxLagS >= 0)
+        ) {
+          errors.push({
+            field: `${prefix}.max_lag_s`,
+            code: "INVALID_TOLERANCE",
+            message: "series.close.max_lag_s musi być skończoną liczbą nieujemną.",
+          });
+        }
+        if (
+          maxSwitchTimeErrS !== undefined &&
+          maxSwitchTimeErrS !== null &&
+          !(
+            typeof maxSwitchTimeErrS === "number" &&
+            Number.isFinite(maxSwitchTimeErrS) &&
+            maxSwitchTimeErrS >= 0
+          )
+        ) {
+          errors.push({
+            field: `${prefix}.max_switch_time_err_s`,
+            code: "INVALID_TOLERANCE",
+            message: "series.close.max_switch_time_err_s musi być skończoną liczbą nieujemną.",
+          });
+        }
+        if (
+          minDomainCoverage !== undefined &&
+          minDomainCoverage !== null &&
+          !(
+            typeof minDomainCoverage === "number" &&
+            Number.isFinite(minDomainCoverage) &&
+            minDomainCoverage > 0 &&
+            minDomainCoverage <= 1
+          )
+        ) {
+          errors.push({
+            field: `${prefix}.min_domain_coverage`,
+            code: "INVALID_SERIES_COVERAGE",
+            message: "series.close.min_domain_coverage musi należeć do przedziału (0, 1].",
+          });
+        }
+
+        const rawToleranceProfile = rawAssertion.tolerance_profile;
+        if (
+          rawToleranceProfile !== undefined &&
+          rawToleranceProfile !== null &&
+          !isToleranceProfileId(rawToleranceProfile)
+        ) {
+          errors.push({
+            field: `${prefix}.tolerance_profile`,
+            code: "INVALID_TOLERANCE_PROFILE",
+            message: `Nieznany profil tolerancji '${String(rawToleranceProfile)}'.`,
+          });
+        }
+        const rawApplyOnSweep = rawAssertion.apply_on_sweep;
+        if (
+          rawApplyOnSweep !== undefined &&
+          rawApplyOnSweep !== null &&
+          !isSweepApplicationScope(rawApplyOnSweep)
+        ) {
+          errors.push({
+            field: `${prefix}.apply_on_sweep`,
+            code: "INVALID_APPLY_ON_SWEEP",
+            message: "apply_on_sweep musi mieć wartość 'all' albo 'finest_only'.",
+          });
+        }
+
+        normalizedAssertions.push({
+          assertion_id: assertionId,
+          step_id: stepId,
+          kind,
+          metric,
+          unit,
+          ...(artifact ? { artifact } : {}),
+          baseline_source: isPhysicsBaselineSource(baselineSource)
+            ? baselineSource
+            : "oracle_mumax3",
+          ...(baselineVariantId ? { baseline_variant_id: baselineVariantId } : {}),
+          max_rel_l2: validMaxRelL2 ? maxRelL2 : 0,
+          max_linf: validMaxLinf ? maxLinf : 0,
+          ...(typeof maxLagS === "number" && Number.isFinite(maxLagS) && maxLagS >= 0
+            ? { max_lag_s: maxLagS }
+            : {}),
+          ...(typeof maxSwitchTimeErrS === "number" &&
+          Number.isFinite(maxSwitchTimeErrS) &&
+          maxSwitchTimeErrS >= 0
+            ? { max_switch_time_err_s: maxSwitchTimeErrS }
+            : {}),
+          ...(typeof minDomainCoverage === "number" &&
+          Number.isFinite(minDomainCoverage) &&
+          minDomainCoverage > 0 &&
+          minDomainCoverage <= 1
+            ? { min_domain_coverage: minDomainCoverage }
+            : {}),
+          ...(isToleranceProfileId(rawToleranceProfile)
+            ? { tolerance_profile: rawToleranceProfile }
+            : {}),
+          ...(isSweepApplicationScope(rawApplyOnSweep) ? { apply_on_sweep: rawApplyOnSweep } : {}),
+          ...(description ? { description } : {}),
+        });
+      } else if (kind === "field3d.close") {
+        const quantity =
+          typeof rawAssertion.quantity === "string" ? rawAssertion.quantity.trim() : "";
+        const baselineSource = rawAssertion.baseline_source;
+        const baselineVariantId =
+          typeof rawAssertion.baseline_variant_id === "string" &&
+          rawAssertion.baseline_variant_id.trim().length > 0
+            ? rawAssertion.baseline_variant_id.trim()
+            : undefined;
+        const rawArtifact = rawAssertion.artifact;
+        const artifact =
+          typeof rawArtifact === "string" && rawArtifact.trim().length > 0
+            ? rawArtifact.trim()
+            : undefined;
+        const stageId =
+          typeof rawAssertion.stage_id === "string" && rawAssertion.stage_id.trim().length > 0
+            ? rawAssertion.stage_id.trim()
+            : undefined;
+        const rawInvariance = rawAssertion.invariance ?? "none";
+
+        if (!quantity) {
+          errors.push({
+            field: `${prefix}.quantity`,
+            code: "INVALID_FIELD3D_QUANTITY",
+            message: "field3d.close wymaga określenia pola fizycznego quantity (np. 'm').",
+          });
+        }
+        if (!isPhysicsBaselineSource(baselineSource)) {
+          errors.push({
+            field: `${prefix}.baseline_source`,
+            code: "INVALID_FIELD3D_BASELINE",
+            message:
+              "field3d.close wymaga baseline_source ('oracle_mumax3', 'baseline_variant' lub 'analytical').",
+          });
+        }
+        if (rawArtifact !== undefined && rawArtifact !== null && (!artifact || !isSafeRelativePath(artifact))) {
+          errors.push({
+            field: `${prefix}.artifact`,
+            code: "INVALID_FIELD3D_ARTIFACT",
+            message: "field3d.close.artifact musi być bezpieczną ścieżką względną.",
+          });
+        }
+        if (!isField3dInvarianceKind(rawInvariance)) {
+          errors.push({
+            field: `${prefix}.invariance`,
+            code: "INVALID_FIELD3D_INVARIANCE",
+            message: `Nieznany tryb niezmienniczości field3d.close '${String(rawInvariance)}'.`,
+          });
+        }
+
+        const toleranceFields = [
+          "max_rel_l2_global",
+          "max_linf_global",
+          "max_rel_l2_interior",
+          "max_linf_interior",
+          "max_core_shift_nm",
+          "max_skyrmion_charge_err",
+          "max_unit_norm_defect",
+        ] as const;
+        const parsedTolerances: Partial<Record<(typeof toleranceFields)[number], number>> = {};
+        let hasAnyField3dThreshold = false;
+
+        for (const key of toleranceFields) {
+          const val = rawAssertion[key];
+          if (val === undefined || val === null) continue;
+          hasAnyField3dThreshold = true;
+          if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+            parsedTolerances[key] = val;
+          } else {
+            errors.push({
+              field: `${prefix}.${key}`,
+              code: "INVALID_TOLERANCE",
+              message: `field3d.close.${key} musi być skończoną liczbą nieujemną.`,
+            });
+          }
+        }
+
+        if (!hasAnyField3dThreshold) {
+          errors.push({
+            field: prefix,
+            code: "INVALID_TOLERANCE",
+            message: "field3d.close wymaga co najmniej jednego progu błędu (np. max_rel_l2_interior).",
+          });
+        }
+
+        const minOverlap = rawAssertion.min_volume_overlap_ratio;
+        if (
+          minOverlap !== undefined &&
+          minOverlap !== null &&
+          !(typeof minOverlap === "number" && Number.isFinite(minOverlap) && minOverlap > 0 && minOverlap <= 1)
+        ) {
+          errors.push({
+            field: `${prefix}.min_volume_overlap_ratio`,
+            code: "INVALID_FIELD3D_OVERLAP",
+            message: "min_volume_overlap_ratio musi należeć do przedziału (0, 1].",
+          });
+        }
+
+        const interiorMargin = rawAssertion.interior_margin_cells;
+        if (
+          interiorMargin !== undefined &&
+          interiorMargin !== null &&
+          !(typeof interiorMargin === "number" && Number.isFinite(interiorMargin) && interiorMargin >= 0)
+        ) {
+          errors.push({
+            field: `${prefix}.interior_margin_cells`,
+            code: "INVALID_FIELD3D_MARGIN",
+            message: "interior_margin_cells musi być skończoną liczbą nieujemną.",
+          });
+        }
+
+        const retainArchive = rawAssertion.retain_raw_field_archive;
+        if (
+          retainArchive !== undefined &&
+          retainArchive !== null &&
+          retainArchive !== "on_failure" &&
+          retainArchive !== "always" &&
+          retainArchive !== "never"
+        ) {
+          errors.push({
+            field: `${prefix}.retain_raw_field_archive`,
+            code: "INVALID_FIELD3D_ARCHIVE_POLICY",
+            message: "retain_raw_field_archive musi mieć wartość 'on_failure', 'always' albo 'never'.",
+          });
+        }
+
+        const rawToleranceProfile = rawAssertion.tolerance_profile;
+        if (
+          rawToleranceProfile !== undefined &&
+          rawToleranceProfile !== null &&
+          !isToleranceProfileId(rawToleranceProfile)
+        ) {
+          errors.push({
+            field: `${prefix}.tolerance_profile`,
+            code: "INVALID_TOLERANCE_PROFILE",
+            message: `Nieznany profil tolerancji '${String(rawToleranceProfile)}'.`,
+          });
+        }
+        const rawApplyOnSweep = rawAssertion.apply_on_sweep;
+        if (
+          rawApplyOnSweep !== undefined &&
+          rawApplyOnSweep !== null &&
+          !isSweepApplicationScope(rawApplyOnSweep)
+        ) {
+          errors.push({
+            field: `${prefix}.apply_on_sweep`,
+            code: "INVALID_APPLY_ON_SWEEP",
+            message: "apply_on_sweep musi mieć wartość 'all' albo 'finest_only'.",
+          });
+        }
+
+        normalizedAssertions.push({
+          assertion_id: assertionId,
+          step_id: stepId,
+          kind,
+          quantity,
+          baseline_source: isPhysicsBaselineSource(baselineSource)
+            ? baselineSource
+            : "oracle_mumax3",
+          ...(baselineVariantId ? { baseline_variant_id: baselineVariantId } : {}),
+          ...(artifact ? { artifact } : {}),
+          ...(stageId ? { stage_id: stageId } : {}),
+          invariance: isField3dInvarianceKind(rawInvariance) ? rawInvariance : "none",
+          ...parsedTolerances,
+          ...(typeof minOverlap === "number" &&
+          Number.isFinite(minOverlap) &&
+          minOverlap > 0 &&
+          minOverlap <= 1
+            ? { min_volume_overlap_ratio: minOverlap }
+            : {}),
+          ...(typeof interiorMargin === "number" &&
+          Number.isFinite(interiorMargin) &&
+          interiorMargin >= 0
+            ? { interior_margin_cells: interiorMargin }
+            : {}),
+          ...(retainArchive === "on_failure" ||
+          retainArchive === "always" ||
+          retainArchive === "never"
+            ? { retain_raw_field_archive: retainArchive }
+            : {}),
+          ...(isToleranceProfileId(rawToleranceProfile)
+            ? { tolerance_profile: rawToleranceProfile }
+            : {}),
+          ...(isSweepApplicationScope(rawApplyOnSweep) ? { apply_on_sweep: rawApplyOnSweep } : {}),
+          ...(description ? { description } : {}),
+        });
+      } else if (kind === "convergence.order") {
+        const metric = typeof rawAssertion.metric === "string" ? rawAssertion.metric.trim() : "";
+        const rawArtifact = rawAssertion.artifact;
+        const artifact =
+          typeof rawArtifact === "string" && rawArtifact.trim().length > 0
+            ? rawArtifact.trim()
+            : undefined;
+        const minOrderP = rawAssertion.min_order_p;
+        const rawMinR2 = rawAssertion.min_r2;
+        const rawRequireMonotonic = rawAssertion.require_monotonic_tail;
+        const noiseFloor = rawAssertion.noise_floor;
+        const maxFinestError = rawAssertion.max_finest_error;
+        const maxGciFine = rawAssertion.max_gci_fine;
+
+        if (!metric) {
+          errors.push({
+            field: `${prefix}.metric`,
+            code: "INVALID_CONVERGENCE_METRIC",
+            message: "convergence.order wymaga niepustej nazwy metryki błędu (np. 'l2_error').",
+          });
+        }
+        if (rawArtifact !== undefined && rawArtifact !== null && (!artifact || !isSafeRelativePath(artifact))) {
+          errors.push({
+            field: `${prefix}.artifact`,
+            code: "INVALID_CONVERGENCE_ARTIFACT",
+            message: "convergence.order.artifact musi być bezpieczną ścieżką względną.",
+          });
+        }
+        const validMinOrderP =
+          typeof minOrderP === "number" && Number.isFinite(minOrderP) && minOrderP > 0;
+        if (!validMinOrderP) {
+          errors.push({
+            field: `${prefix}.min_order_p`,
+            code: "INVALID_MIN_ORDER_P",
+            message: "convergence.order.min_order_p musi być dodatnią liczbą skończoną.",
+          });
+        }
+        if (
+          rawMinR2 !== undefined &&
+          !(typeof rawMinR2 === "number" && Number.isFinite(rawMinR2) && rawMinR2 > 0 && rawMinR2 <= 1)
+        ) {
+          errors.push({
+            field: `${prefix}.min_r2`,
+            code: "INVALID_MIN_R2",
+            message: "convergence.order.min_r2 musi należeć do przedziału (0, 1].",
+          });
+        }
+        if (rawRequireMonotonic !== undefined && typeof rawRequireMonotonic !== "boolean") {
+          errors.push({
+            field: `${prefix}.require_monotonic_tail`,
+            code: "INVALID_CONVERGENCE_MONOTONIC_TAIL",
+            message: "convergence.order.require_monotonic_tail musi być wartością logiczną.",
+          });
+        }
+        for (const [key, val] of [
+          ["noise_floor", noiseFloor],
+          ["max_finest_error", maxFinestError],
+          ["max_gci_fine", maxGciFine],
+        ] as const) {
+          if (
+            val !== undefined &&
+            val !== null &&
+            !(typeof val === "number" && Number.isFinite(val) && val >= 0)
+          ) {
+            errors.push({
+              field: `${prefix}.${key}`,
+              code: "INVALID_TOLERANCE",
+              message: `convergence.order.${key} musi być skończoną liczbą nieujemną.`,
+            });
+          }
+        }
+
+        normalizedAssertions.push({
+          assertion_id: assertionId,
+          step_id: stepId,
+          kind,
+          metric,
+          ...(artifact ? { artifact } : {}),
+          min_order_p: validMinOrderP ? minOrderP : 1,
+          ...(typeof rawMinR2 === "number" &&
+          Number.isFinite(rawMinR2) &&
+          rawMinR2 > 0 &&
+          rawMinR2 <= 1
+            ? { min_r2: rawMinR2 }
+            : {}),
+          ...(typeof rawRequireMonotonic === "boolean"
+            ? { require_monotonic_tail: rawRequireMonotonic }
+            : {}),
+          ...(typeof noiseFloor === "number" && Number.isFinite(noiseFloor) && noiseFloor >= 0
+            ? { noise_floor: noiseFloor }
+            : {}),
+          ...(typeof maxFinestError === "number" &&
+          Number.isFinite(maxFinestError) &&
+          maxFinestError >= 0
+            ? { max_finest_error: maxFinestError }
+            : {}),
+          ...(typeof maxGciFine === "number" && Number.isFinite(maxGciFine) && maxGciFine >= 0
+            ? { max_gci_fine: maxGciFine }
+            : {}),
+          ...(description ? { description } : {}),
+        });
+      } else if (kind === "spectrum.peaks") {
+        const rawArtifact = rawAssertion.artifact ?? "spectrum.json";
+        const artifact = typeof rawArtifact === "string" ? rawArtifact.trim() : "";
+        const maxFreqErrGhz = rawAssertion.max_freq_err_ghz;
+        const maxFwhmRelErr = rawAssertion.max_fwhm_rel_err;
+        const maxDampingRelErr = rawAssertion.max_damping_rel_err;
+        const rawExpectedPeaks = rawAssertion.expected_peaks_ghz;
+        const baselineSource = rawAssertion.baseline_source;
+        const baselineVariantId =
+          typeof rawAssertion.baseline_variant_id === "string" &&
+          rawAssertion.baseline_variant_id.trim().length > 0
+            ? rawAssertion.baseline_variant_id.trim()
+            : undefined;
+        const dispersionRelation = rawAssertion.dispersion_relation;
+
+        if (!artifact || !isSafeRelativePath(artifact)) {
+          errors.push({
+            field: `${prefix}.artifact`,
+            code: "INVALID_SPECTRUM_ARTIFACT",
+            message: "spectrum.peaks wymaga bezpiecznej ścieżki względnej artifact (np. 'spectrum.json').",
+          });
+        }
+        const validMaxFreq =
+          typeof maxFreqErrGhz === "number" &&
+          Number.isFinite(maxFreqErrGhz) &&
+          maxFreqErrGhz >= 0;
+        if (!validMaxFreq) {
+          errors.push({
+            field: `${prefix}.max_freq_err_ghz`,
+            code: "INVALID_TOLERANCE",
+            message: "spectrum.peaks.max_freq_err_ghz musi być skończoną liczbą nieujemną.",
+          });
+        }
+        if (
+          maxFwhmRelErr !== undefined &&
+          maxFwhmRelErr !== null &&
+          !(typeof maxFwhmRelErr === "number" && Number.isFinite(maxFwhmRelErr) && maxFwhmRelErr >= 0)
+        ) {
+          errors.push({
+            field: `${prefix}.max_fwhm_rel_err`,
+            code: "INVALID_TOLERANCE",
+            message: "spectrum.peaks.max_fwhm_rel_err musi być skończoną liczbą nieujemną.",
+          });
+        }
+        if (
+          maxDampingRelErr !== undefined &&
+          maxDampingRelErr !== null &&
+          !(
+            typeof maxDampingRelErr === "number" &&
+            Number.isFinite(maxDampingRelErr) &&
+            maxDampingRelErr >= 0
+          )
+        ) {
+          errors.push({
+            field: `${prefix}.max_damping_rel_err`,
+            code: "INVALID_TOLERANCE",
+            message: "spectrum.peaks.max_damping_rel_err musi być skończoną liczbą nieujemną.",
+          });
+        }
+        if (
+          rawExpectedPeaks !== undefined &&
+          rawExpectedPeaks !== null &&
+          !(
+            Array.isArray(rawExpectedPeaks) &&
+            rawExpectedPeaks.length > 0 &&
+            rawExpectedPeaks.every((v) => typeof v === "number" && Number.isFinite(v) && v >= 0)
+          )
+        ) {
+          errors.push({
+            field: `${prefix}.expected_peaks_ghz`,
+            code: "INVALID_SPECTRUM_PEAKS",
+            message: "expected_peaks_ghz musi być niepustą tablicą nieujemnych częstotliwości GHz.",
+          });
+        }
+        if (
+          baselineSource !== undefined &&
+          baselineSource !== null &&
+          !isPhysicsBaselineSource(baselineSource)
+        ) {
+          errors.push({
+            field: `${prefix}.baseline_source`,
+            code: "INVALID_SPECTRUM_BASELINE",
+            message:
+              "baseline_source w spectrum.peaks musi mieć wartość 'oracle_mumax3', 'baseline_variant' lub 'analytical'.",
+          });
+        }
+        if (
+          dispersionRelation !== undefined &&
+          dispersionRelation !== null &&
+          dispersionRelation !== "kittel" &&
+          dispersionRelation !== "kalinikos_slavin"
+        ) {
+          errors.push({
+            field: `${prefix}.dispersion_relation`,
+            code: "INVALID_DISPERSION_RELATION",
+            message: "dispersion_relation musi mieć wartość 'kittel' albo 'kalinikos_slavin'.",
+          });
+        }
+        const rawApplyOnSweep = rawAssertion.apply_on_sweep;
+        if (
+          rawApplyOnSweep !== undefined &&
+          rawApplyOnSweep !== null &&
+          !isSweepApplicationScope(rawApplyOnSweep)
+        ) {
+          errors.push({
+            field: `${prefix}.apply_on_sweep`,
+            code: "INVALID_APPLY_ON_SWEEP",
+            message: "apply_on_sweep musi mieć wartość 'all' albo 'finest_only'.",
+          });
+        }
+
+        normalizedAssertions.push({
+          assertion_id: assertionId,
+          step_id: stepId,
+          kind,
+          artifact,
+          ...(Array.isArray(rawExpectedPeaks) && rawExpectedPeaks.length > 0
+            ? { expected_peaks_ghz: [...(rawExpectedPeaks as number[])] }
+            : {}),
+          ...(isPhysicsBaselineSource(baselineSource) ? { baseline_source: baselineSource } : {}),
+          ...(baselineVariantId ? { baseline_variant_id: baselineVariantId } : {}),
+          ...(dispersionRelation === "kittel" || dispersionRelation === "kalinikos_slavin"
+            ? { dispersion_relation: dispersionRelation }
+            : {}),
+          max_freq_err_ghz: validMaxFreq ? maxFreqErrGhz : 0,
+          ...(typeof maxFwhmRelErr === "number" &&
+          Number.isFinite(maxFwhmRelErr) &&
+          maxFwhmRelErr >= 0
+            ? { max_fwhm_rel_err: maxFwhmRelErr }
+            : {}),
+          ...(typeof maxDampingRelErr === "number" &&
+          Number.isFinite(maxDampingRelErr) &&
+          maxDampingRelErr >= 0
+            ? { max_damping_rel_err: maxDampingRelErr }
+            : {}),
+          ...(isSweepApplicationScope(rawApplyOnSweep) ? { apply_on_sweep: rawApplyOnSweep } : {}),
+          ...(description ? { description } : {}),
+        });
+      } else if (kind === "hysteresis.metrics") {
+        const rawArtifact = rawAssertion.artifact ?? "hysteresis.json";
+        const artifact = typeof rawArtifact === "string" ? rawArtifact.trim() : "";
+        const baselineSource = rawAssertion.baseline_source;
+
+        if (!artifact || !isSafeRelativePath(artifact)) {
+          errors.push({
+            field: `${prefix}.artifact`,
+            code: "INVALID_HYSTERESIS_ARTIFACT",
+            message: "hysteresis.metrics wymaga bezpiecznej ścieżki względnej artifact (np. 'hysteresis.json').",
+          });
+        }
+        if (
+          baselineSource !== undefined &&
+          baselineSource !== null &&
+          !isPhysicsBaselineSource(baselineSource)
+        ) {
+          errors.push({
+            field: `${prefix}.baseline_source`,
+            code: "INVALID_HYSTERESIS_BASELINE",
+            message:
+              "baseline_source w hysteresis.metrics musi mieć wartość 'oracle_mumax3', 'baseline_variant' lub 'analytical'.",
+          });
+        }
+
+        const expectedKeys = [
+          "hc_expected_t",
+          "mr_expected",
+          "ms_sat_expected",
+          "loop_area_expected",
+          "heb_expected_t",
+        ] as const;
+        const toleranceKeys = [
+          "hc_atol_t",
+          "mr_atol",
+          "ms_sat_atol",
+          "loop_area_rtol",
+          "heb_atol_t",
+          "max_branch_asymmetry",
+        ] as const;
+
+        const parsedExpected: Partial<Record<(typeof expectedKeys)[number], number>> = {};
+        const parsedTol: Partial<Record<(typeof toleranceKeys)[number], number>> = {};
+        let hasAnyHysteresisTol = false;
+
+        for (const key of expectedKeys) {
+          const val = rawAssertion[key];
+          if (val === undefined || val === null) continue;
+          if (typeof val === "number" && Number.isFinite(val)) {
+            parsedExpected[key] = val;
+          } else {
+            errors.push({
+              field: `${prefix}.${key}`,
+              code: "INVALID_EXPECTED_VALUE",
+              message: `hysteresis.metrics.${key} musi być skończoną liczbą.`,
+            });
+          }
+        }
+        for (const key of toleranceKeys) {
+          const val = rawAssertion[key];
+          if (val === undefined || val === null) continue;
+          hasAnyHysteresisTol = true;
+          if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+            parsedTol[key] = val;
+          } else {
+            errors.push({
+              field: `${prefix}.${key}`,
+              code: "INVALID_TOLERANCE",
+              message: `hysteresis.metrics.${key} musi być skończoną liczbą nieujemną.`,
+            });
+          }
+        }
+        if (!hasAnyHysteresisTol) {
+          errors.push({
+            field: prefix,
+            code: "INVALID_TOLERANCE",
+            message: "hysteresis.metrics wymaga co najmniej jednej nieujemnej tolerancji (np. hc_atol_t, mr_atol).",
+          });
+        }
+
+        const rawApplyOnSweep = rawAssertion.apply_on_sweep;
+        if (
+          rawApplyOnSweep !== undefined &&
+          rawApplyOnSweep !== null &&
+          !isSweepApplicationScope(rawApplyOnSweep)
+        ) {
+          errors.push({
+            field: `${prefix}.apply_on_sweep`,
+            code: "INVALID_APPLY_ON_SWEEP",
+            message: "apply_on_sweep musi mieć wartość 'all' albo 'finest_only'.",
+          });
+        }
+
+        normalizedAssertions.push({
+          assertion_id: assertionId,
+          step_id: stepId,
+          kind,
+          artifact,
+          ...(isPhysicsBaselineSource(baselineSource) ? { baseline_source: baselineSource } : {}),
+          ...parsedExpected,
+          ...parsedTol,
+          ...(isSweepApplicationScope(rawApplyOnSweep) ? { apply_on_sweep: rawApplyOnSweep } : {}),
+          ...(description ? { description } : {}),
+        });
+      } else if (kind === "stochastic.ensemble") {
+        const rawArtifact = rawAssertion.artifact ?? "ensemble_summary.json";
+        const artifact = typeof rawArtifact === "string" ? rawArtifact.trim() : "";
+        const confidenceLevel = rawAssertion.confidence_level;
+        const maxKsStat = rawAssertion.max_ks_stat;
+        const meanExpected = rawAssertion.mean_expected;
+        const meanAtol = rawAssertion.mean_atol;
+        const varianceExpected = rawAssertion.variance_expected;
+        const varianceRtol = rawAssertion.variance_rtol;
+        const minSamples = rawAssertion.min_samples;
+
+        if (!artifact || !isSafeRelativePath(artifact)) {
+          errors.push({
+            field: `${prefix}.artifact`,
+            code: "INVALID_STOCHASTIC_ARTIFACT",
+            message:
+              "stochastic.ensemble wymaga bezpiecznej ścieżki względnej artifact (np. 'ensemble_summary.json').",
+          });
+        }
+        const validConfidence =
+          typeof confidenceLevel === "number" &&
+          Number.isFinite(confidenceLevel) &&
+          confidenceLevel > 0 &&
+          confidenceLevel < 1;
+        if (!validConfidence) {
+          errors.push({
+            field: `${prefix}.confidence_level`,
+            code: "INVALID_CONFIDENCE_LEVEL",
+            message: "stochastic.ensemble.confidence_level musi należeć do przedziału (0, 1).",
+          });
+        }
+
+        let hasAnyStochasticTol = false;
+        for (const [key, val] of [
+          ["max_ks_stat", maxKsStat],
+          ["mean_atol", meanAtol],
+          ["variance_rtol", varianceRtol],
+        ] as const) {
+          if (val === undefined || val === null) continue;
+          hasAnyStochasticTol = true;
+          if (!(typeof val === "number" && Number.isFinite(val) && val >= 0)) {
+            errors.push({
+              field: `${prefix}.${key}`,
+              code: "INVALID_TOLERANCE",
+              message: `stochastic.ensemble.${key} musi być skończoną liczbą nieujemną.`,
+            });
+          }
+        }
+        if (!hasAnyStochasticTol) {
+          errors.push({
+            field: prefix,
+            code: "INVALID_TOLERANCE",
+            message:
+              "stochastic.ensemble wymaga co najmniej jednego progu (max_ks_stat, mean_atol lub variance_rtol).",
+          });
+        }
+        for (const [key, val] of [
+          ["mean_expected", meanExpected],
+          ["variance_expected", varianceExpected],
+        ] as const) {
+          if (val !== undefined && val !== null && !(typeof val === "number" && Number.isFinite(val))) {
+            errors.push({
+              field: `${prefix}.${key}`,
+              code: "INVALID_EXPECTED_VALUE",
+              message: `stochastic.ensemble.${key} musi być skończoną liczbą.`,
+            });
+          }
+        }
+        if (
+          minSamples !== undefined &&
+          minSamples !== null &&
+          !(typeof minSamples === "number" && Number.isInteger(minSamples) && minSamples >= 1)
+        ) {
+          errors.push({
+            field: `${prefix}.min_samples`,
+            code: "INVALID_MIN_SAMPLES",
+            message: "stochastic.ensemble.min_samples musi być dodatnią liczbą całkowitą.",
+          });
+        }
+
+        normalizedAssertions.push({
+          assertion_id: assertionId,
+          step_id: stepId,
+          kind,
+          artifact,
+          confidence_level: validConfidence ? confidenceLevel : 0.99,
+          ...(typeof maxKsStat === "number" && Number.isFinite(maxKsStat) && maxKsStat >= 0
+            ? { max_ks_stat: maxKsStat }
+            : {}),
+          ...(typeof meanExpected === "number" && Number.isFinite(meanExpected)
+            ? { mean_expected: meanExpected }
+            : {}),
+          ...(typeof meanAtol === "number" && Number.isFinite(meanAtol) && meanAtol >= 0
+            ? { mean_atol: meanAtol }
+            : {}),
+          ...(typeof varianceExpected === "number" && Number.isFinite(varianceExpected)
+            ? { variance_expected: varianceExpected }
+            : {}),
+          ...(typeof varianceRtol === "number" && Number.isFinite(varianceRtol) && varianceRtol >= 0
+            ? { variance_rtol: varianceRtol }
+            : {}),
+          ...(typeof minSamples === "number" && Number.isInteger(minSamples) && minSamples >= 1
+            ? { min_samples: minSamples }
+            : {}),
+          ...(description ? { description } : {}),
+        });
+      } else if (kind === "perf.regression") {
+        const msPerStepMaxRatio = rawAssertion.ms_per_step_max_ratio;
+        const vramMaxRatio = rawAssertion.vram_max_ratio;
+        const maxMsPerStep = rawAssertion.max_ms_per_step;
+        const maxVramBytes = rawAssertion.max_vram_bytes;
+        const requireSameGpuUuid = rawAssertion.require_same_gpu_uuid;
+
+        let hasAnyPerfBound = false;
+        for (const [key, val] of [
+          ["ms_per_step_max_ratio", msPerStepMaxRatio],
+          ["vram_max_ratio", vramMaxRatio],
+          ["max_ms_per_step", maxMsPerStep],
+          ["max_vram_bytes", maxVramBytes],
+        ] as const) {
+          if (val === undefined || val === null) continue;
+          hasAnyPerfBound = true;
+          if (!(typeof val === "number" && Number.isFinite(val) && val > 0)) {
+            errors.push({
+              field: `${prefix}.${key}`,
+              code: "INVALID_TOLERANCE",
+              message: `perf.regression.${key} musi być dodatnią liczbą skończoną.`,
+            });
+          }
+        }
+        if (!hasAnyPerfBound) {
+          errors.push({
+            field: prefix,
+            code: "INVALID_TOLERANCE",
+            message:
+              "perf.regression wymaga co najmniej jednego limitu (np. ms_per_step_max_ratio lub vram_max_ratio).",
+          });
+        }
+        if (requireSameGpuUuid !== undefined && typeof requireSameGpuUuid !== "boolean") {
+          errors.push({
+            field: `${prefix}.require_same_gpu_uuid`,
+            code: "INVALID_PERF_GPU_POLICY",
+            message: "perf.regression.require_same_gpu_uuid musi być wartością logiczną.",
+          });
+        }
+
+        normalizedAssertions.push({
+          assertion_id: assertionId,
+          step_id: stepId,
+          kind,
+          ...(typeof msPerStepMaxRatio === "number" &&
+          Number.isFinite(msPerStepMaxRatio) &&
+          msPerStepMaxRatio > 0
+            ? { ms_per_step_max_ratio: msPerStepMaxRatio }
+            : {}),
+          ...(typeof vramMaxRatio === "number" && Number.isFinite(vramMaxRatio) && vramMaxRatio > 0
+            ? { vram_max_ratio: vramMaxRatio }
+            : {}),
+          ...(typeof maxMsPerStep === "number" && Number.isFinite(maxMsPerStep) && maxMsPerStep > 0
+            ? { max_ms_per_step: maxMsPerStep }
+            : {}),
+          ...(typeof maxVramBytes === "number" && Number.isFinite(maxVramBytes) && maxVramBytes > 0
+            ? { max_vram_bytes: maxVramBytes }
+            : {}),
+          ...(typeof requireSameGpuUuid === "boolean"
+            ? { require_same_gpu_uuid: requireSameGpuUuid }
+            : {}),
           ...(description ? { description } : {}),
         });
       } else {
@@ -894,20 +1966,29 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
           field: `${prefix}.kind`,
           code: "INVALID_ASSERTION_KIND",
           message:
-            "Dozwolone typy asercji testlab/v1: ui.visible, ui.text, ui.value, solver.completed, numeric.close, parity.close.",
+            "Dozwolone typy asercji: ui.visible, ui.text, ui.value, solver.completed, numeric.close, parity.close, series.close, field3d.close, convergence.order, spectrum.peaks, hysteresis.metrics, stochastic.ensemble, perf.regression.",
         });
       }
     });
   }
 
-  // Cross-mode assertion requirements from Section 4 of the TestLab v3.2 specification.
+  // Cross-mode assertion requirements from Section 4 of the TestLab v3.2 / v4 specification.
   if (mode && normalizedAssertions.length > 0) {
     const hasUiAssertion = normalizedAssertions.some(
       (a) => a.kind === "ui.visible" || a.kind === "ui.text" || a.kind === "ui.value",
     );
     const hasSolverCompleted = normalizedAssertions.some((a) => a.kind === "solver.completed");
-    const hasNumericClose = normalizedAssertions.some(
-      (a) => a.kind === "numeric.close" || a.kind === "parity.close",
+    const hasPhysicsAssertion = normalizedAssertions.some(
+      (a) =>
+        a.kind === "numeric.close" ||
+        a.kind === "parity.close" ||
+        a.kind === "series.close" ||
+        a.kind === "field3d.close" ||
+        a.kind === "convergence.order" ||
+        a.kind === "spectrum.peaks" ||
+        a.kind === "hysteresis.metrics" ||
+        a.kind === "stochastic.ensemble" ||
+        a.kind === "perf.regression",
     );
 
     if (mode === "ui" && uiScope === "interface_only") {
@@ -918,7 +1999,7 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
           message: "Zakres 'interface_only' wymaga co najmniej jednej asercji UI (ui.visible, ui.text lub ui.value).",
         });
       }
-      if (hasSolverCompleted || hasNumericClose) {
+      if (hasSolverCompleted || hasPhysicsAssertion) {
         errors.push({
           field: "assertions",
           code: "SOLVER_ASSERTION_FORBIDDEN_FOR_INTERFACE_ONLY",
@@ -945,13 +2026,13 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
       }
       const isSourceSuiteAdapter =
         input.execution_adapter === "repo_command" || input.execution_adapter === "external_ci";
-      if (!hasSolverCompleted || (!isSourceSuiteAdapter && !hasNumericClose)) {
+      if (isSourceSuiteAdapter ? !hasSolverCompleted && !hasPhysicsAssertion : !hasPhysicsAssertion) {
         errors.push({
           field: "assertions",
           code: "SOLVER_AND_NUMERIC_ASSERTIONS_REQUIRED",
           message: isSourceSuiteAdapter
             ? "Scenariusz repo_command / external_ci wymaga co najmniej asercji 'solver.completed'."
-            : "Scenariusz 'solver_headless' wymaga asercji 'solver.completed' oraz co najmniej jednej 'numeric.close'.",
+            : "Scenariusz 'solver_headless' wymaga co najmniej jednej asercji fizycznej / liczbowej.",
         });
       }
     }
@@ -989,6 +2070,83 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
   };
 }
 
+export const validateScenarioDraft = validateScenarioDraftInput;
+
+export function validateScenarioManifestYaml(yamlText: string): DraftValidationResult {
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = YAML.parse(yamlText);
+  } catch (err) {
+    return {
+      ok: false,
+      errors: [
+        {
+          field: "scenario.yaml",
+          code: "INVALID_YAML",
+          message: `Błąd parsowania YAML: ${err instanceof Error ? err.message : String(err)}`,
+        },
+      ],
+    };
+  }
+
+  if (!isPlainObject(parsedRaw)) {
+    return {
+      ok: false,
+      errors: [
+        {
+          field: "scenario.yaml",
+          code: "INVALID_MANIFEST_ROOT",
+          message: "Manifest YAML musi być obiektem mapującym pola scenariusza.",
+        },
+      ],
+    };
+  }
+
+  if (!isScenarioSchemaVersion(parsedRaw.schema_version)) {
+    return {
+      ok: false,
+      errors: [
+        {
+          field: "schema_version",
+          code: "UNSUPPORTED_SCHEMA_VERSION",
+          message: "Manifest musi deklarować schema_version: 'testlab/v1' albo 'testlab/scenario-v1'.",
+        },
+      ],
+    };
+  }
+
+  return validateScenarioDraftInput({
+    schema_version: parsedRaw.schema_version,
+    scenario_id: typeof parsedRaw.scenario_id === "string" ? parsedRaw.scenario_id : "",
+    title: typeof parsedRaw.title === "string" ? parsedRaw.title : "",
+    ...(parsedRaw.goal !== undefined ? { goal: String(parsedRaw.goal) } : {}),
+    mode: parsedRaw.mode,
+    ui_scope: parsedRaw.ui_scope,
+    entrypoint: parsedRaw.entrypoint,
+    target: typeof parsedRaw.target === "string" ? parsedRaw.target : undefined,
+    profile: typeof parsedRaw.profile === "string" ? parsedRaw.profile : undefined,
+    timeout_s: typeof parsedRaw.timeout_s === "number" ? parsedRaw.timeout_s : undefined,
+    ...(parsedRaw.inputs !== undefined
+      ? { inputs: parsedRaw.inputs as ScenarioDraftInput["inputs"] }
+      : {}),
+    ...(parsedRaw.steps !== undefined
+      ? { steps: parsedRaw.steps as ScenarioDraftInput["steps"] }
+      : {}),
+    assertions: (parsedRaw.assertions as ScenarioDraftInput["assertions"]) ?? [],
+  });
+}
+
+export function parseScenarioManifestYaml(yamlText: string): ScenarioManifestV1 {
+  const result = validateScenarioManifestYaml(yamlText);
+  if (!result.ok || !result.manifest) {
+    const details = result.errors
+      .map((err) => `${err.field} [${err.code}]: ${err.message}`)
+      .join("; ");
+    throw new Error(`Invalid scenario manifest YAML: ${details}`);
+  }
+  return result.manifest;
+}
+
 export function hasEnergyRatioAssertion(assertions: readonly ScenarioAssertion[]): boolean {
   return assertions.some((assertion) =>
     (assertion.kind === "numeric.close" || assertion.kind === "parity.close") &&
@@ -999,6 +2157,11 @@ export function hasEnergyRatioAssertion(assertions: readonly ScenarioAssertion[]
 export function hasOracleParityAssertions(assertions: readonly ScenarioAssertion[]): boolean {
   return assertions.some(
     (assertion) =>
-      assertion.kind === "parity.close" && assertion.baseline.source === "oracle_mumax3",
+      (assertion.kind === "parity.close" && assertion.baseline.source === "oracle_mumax3") ||
+      ((assertion.kind === "series.close" ||
+        assertion.kind === "field3d.close" ||
+        assertion.kind === "spectrum.peaks" ||
+        assertion.kind === "hysteresis.metrics") &&
+        assertion.baseline_source === "oracle_mumax3"),
   );
 }

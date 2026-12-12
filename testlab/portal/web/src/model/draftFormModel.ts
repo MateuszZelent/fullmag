@@ -30,6 +30,7 @@ export interface DraftAssertionFormRow {
   referenceSource: string;
   referenceSha256: string;
   originalComparison?: NumericCloseAssertion | ParityCloseAssertion;
+  originalAssertion?: ScenarioAssertion;
   unit: string;
   atol: string;
   rtol: string;
@@ -156,9 +157,10 @@ export function createNeutralDraftState(
 
 export function formStateFromVersion(version: ScenarioVersionRecord, author: string): DraftFormState {
   const assertions: DraftAssertionFormRow[] = version.manifest.assertions.map((a, idx) => {
-    const base = createDefaultAssertionRow(a.kind, idx + 1, a.step_id);
+    const base = createDefaultAssertionRow(a.kind, idx + 1, a.step_id ?? "solve");
     base.assertion_id = a.assertion_id;
     base.description = a.description ?? "";
+    base.originalAssertion = a;
 
     if (a.kind === "ui.visible") {
       base.expectedBool = a.expected;
@@ -347,6 +349,22 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
           unit: row.unit.trim(),
           atol: Number(row.atol),
           rtol: Number(row.rtol),
+          ...desc,
+        };
+      }
+      default: {
+        if (row.originalAssertion && row.originalAssertion.kind === row.kind) {
+          return {
+            ...row.originalAssertion,
+            assertion_id: row.assertion_id.trim(),
+            step_id: row.step_id.trim(),
+            ...desc,
+          };
+        }
+        return {
+          assertion_id: row.assertion_id.trim(),
+          step_id: row.step_id.trim(),
+          kind: "solver.completed",
           ...desc,
         };
       }

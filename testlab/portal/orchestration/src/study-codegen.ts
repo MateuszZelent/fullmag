@@ -1795,10 +1795,10 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       message: "Reset magnetyzacji po ostatnim etapie nie ma odpowiadającego mu wyniku Fullmaga.",
     });
   }
-  diagnostics.sort((left, right) => left.line - right.line);
+  diagnostics.sort((left, right) => (left.line ?? 0) - (right.line ?? 0));
   const lastStage = stages.at(-1);
   const unappliedStateChange = lastStage && diagnostics.find((diagnostic) =>
-    diagnostic.line > lastStage.line &&
+    (diagnostic.line ?? 0) > lastStage.line &&
       (diagnostic.construct === "mid_stage_state_reset" || diagnostic.construct === "mid_stage_field_change"),
   );
   const assessedExpects = extractedExpects.map((expectation): Mx3ExpectExpression => {
@@ -1810,7 +1810,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     if (sampledAt < lastStage.line) {
       return { ...expectation, comparison_issue: "Odczyt pochodzi sprzed ostatniego etapu i wymaga wyniku z tamtego etapu." };
     }
-    if (unappliedStateChange && sampledAt > unappliedStateChange.line) {
+    if (unappliedStateChange && sampledAt > (unappliedStateChange.line ?? 0)) {
       return { ...expectation, comparison_issue: "Odczyt następuje po zmianie stanu, której nie obejmuje ostatni wynik Fullmaga." };
     }
     return omittedPhysicsIssue ? { ...expectation, comparison_issue: omittedPhysicsIssue } : expectation;

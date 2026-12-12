@@ -548,6 +548,7 @@ const FIDELITY_STATUS_RANK: Readonly<Record<FidelityStatusKind, number>> = {
   verified: 1,
   warning: 2,
   diverged: 3,
+  blocked_by_fidelity: 4,
 };
 
 /**
@@ -772,9 +773,7 @@ export function evaluateDraftCriteriaOnMetrics(
       assertion.kind === "numeric.close" ? assertion.reference.field : assertion.baseline.field;
     const refEntry = referenceValues[refField];
     const expectedVal =
-      assertion.kind === "numeric.close" &&
-      assertion.expected_value !== undefined &&
-      assertion.expected_value !== null
+      assertion.kind === "numeric.close" && typeof assertion.expected_value === "number"
         ? assertion.expected_value
         : (refEntry?.value ?? null);
     const refUnit = refEntry?.unit ?? assertion.unit;

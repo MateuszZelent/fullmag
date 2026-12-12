@@ -755,6 +755,8 @@ export function fidelityStatusLabel(status: FidelityStatusKind | null | undefine
       return { label: "Ostrzeżenie wierności", tone: "warn" };
     case "diverged":
       return { label: "Rozbieżność eksperymentu!", tone: "danger" };
+    case "blocked_by_fidelity":
+      return { label: "Zablokowane przez wierność", tone: "danger" };
     default:
       return { label: "Nie dotyczy", tone: "muted" };
   }

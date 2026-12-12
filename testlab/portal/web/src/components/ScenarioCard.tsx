@@ -165,6 +165,20 @@ function summarizeAssertion(a: ScenarioAssertion): string {
       return `${a.actual.artifact}:${a.actual.field} vs ${a.reference.field} [${a.unit}] (atol=${a.atol}, rtol=${a.rtol})`;
     case "parity.close":
       return `${a.actual.artifact}:${a.actual.field} vs ${a.baseline.source}:${a.baseline.field} [${a.unit}] (atol=${a.atol}, rtol=${a.rtol})`;
+    case "series.close":
+      return `${a.metric} vs ${a.baseline_source} [${a.unit}] (rel_L2<=${a.max_rel_l2}, Linf<=${a.max_linf})`;
+    case "field3d.close":
+      return `3D ${a.quantity} vs ${a.baseline_source} (invariance=${a.invariance})`;
+    case "convergence.order":
+      return `${a.metric}: p >= ${a.min_order_p}${a.min_r2 !== undefined ? `, R² >= ${a.min_r2}` : ""}`;
+    case "spectrum.peaks":
+      return `${a.artifact}: Δf <= ${a.max_freq_err_ghz} GHz`;
+    case "hysteresis.metrics":
+      return `${a.artifact}: metryki pętli histerezy`;
+    case "stochastic.ensemble":
+      return `${a.artifact}: zespół termiczny (CL=${a.confidence_level})`;
+    case "perf.regression":
+      return `Budżet wydajności (krok<=${a.ms_per_step_max_ratio ?? "—"}x, VRAM<=${a.vram_max_ratio ?? "—"}x)`;
   }
 }
 
