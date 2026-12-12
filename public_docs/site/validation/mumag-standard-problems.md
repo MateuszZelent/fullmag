@@ -166,7 +166,7 @@ A companion **14-run `mixed_p1` ($P_1$ scalar potential, `L = 1`, `native`)** 2-
 - **Why $P_2$ is required for thin-film SP4 accuracy (`P1` vs `P2`):** Across both meshes and airboxes, `mixed_p1` ($P_1$) exhibits a persistent ~15% thin-film demagnetization energy deficit ($E_{\mathrm{total}} = 5.33\text{–}5.40 \times 10^{-19}\;\mathrm{J}$ vs $6.23\text{–}6.24 \times 10^{-19}\;\mathrm{J}$ for `all_tet` $P_2$ and $6.298 \times 10^{-19}\;\mathrm{J}$ for FDM/MuMax3; expanding the airbox shifts $E_{\mathrm{total}}$ by `-1.76%` to `-1.83%` and crossings by `-0.38` to `-0.67 ps`), causing `3.15–4.42 ps` early switching (`134.8–134.0 ps` `case-a`, `132.3–131.8 ps` `case-b`) and `max_norm_rms = 4.66–7.93`. Additionally, `coarse` `mixed_p1` CPU (`cpu_poisson_hypre/cg`) fails closed because FullMag's independent Euclidean residual certifier measures `3.536e-12 > rtol = 1e-12`, whereas `coarse` `all_tet` $P_2$ CPU passes `rtol = 1e-12` cleanly.
 
 FDM S-state relaxation matches MuMax3 to $0.03\%$ in total energy. Full FEM time-domain SP4
-qualification (`just verify-fem-standard-problem-4 --qualifying`) remains
+qualification (`just verify-fem-standard-problem-4`) remains
 **`unvalidated` / `partial`**: Field 2 (`case-b`) on the `baseline` airbox retains a `0.13–0.20 ps`
 phase lead relative to NIST across `coarse` and `medium`, and closing the full 16-run `5 ns` matrix
 across `fine` ($1.5\;\mathrm{nm}$), $P_2$ `expanded` airbox, `5.0 ns` equilibrium tail, zero-crossing

@@ -622,34 +622,40 @@ study.stages.add_run(until=1.0e-9, stage_id="reversal_field1")
 
 ## 8. Provenance, Qualification Scope, and Source Index
 
-### Explicit scope boundary
+### What the runs covered
 
-Under FullMag's fail-closed validation governance ({doc}`qualification-status`), the results
-presented in this comparative study establish:
+The reported runs used an RTX 4080 SUPER in strict double precision.
+See {doc}`qualification-status` for the status of the other tests.
 
-- **Executed & verified (`PASS`):** FullMag FDM GPU (`200 × 50 × 1`, `2.5 nm`) on S-state, Field 1
-  (`1.0 ns`), and Field 2 (`1.0 ns`), and FullMag FEM GPU `all_tet` $P_2$ (`3.0 nm` and `2.0 nm`,
-  `baseline` airbox) on S-state (including `coarse` CPU↔GPU parity `1.24e-9`) and Field 1 (`1.0 ns`
-  envelope and midplane spatial textures) on RTX 4080 SUPER in `FP64 Strict` mode.
-- **Explicitly still open:** Closing the full multi-resolution, multi-airbox `5.0 ns` qualifying
-  matrix (`just verify-fem-standard-problem-4 --qualifying`), specifically `fine` ($1.5\;\mathrm{nm}$),
-  `expanded` $P_2$ airbox for Field 2 phase-lead closure, `5.0 ns` equilibrium tails, and strict
-  CPU↔GPU dynamic reversal parity.
+- **FDM GPU** used a `200 × 50 × 1` grid with 2.5 nm in-plane spacing.
+  The tests covered the S-state and 1 ns of dynamics for each field.
+- **FEM GPU** used `all_tet` $P_2$ meshes at 3.0 nm and 2.0 nm with the
+  `baseline` airbox. The tests covered the S-state and 1 ns of Field 1
+  dynamics, including the reference envelope and midplane textures. The
+  coarse S-state CPU–GPU comparison gave `1.24e-9`.
+- **Still open** are the 5 ns runs across mesh and airbox sizes,
+  including the fine 1.5 nm mesh, the expanded $P_2$ airbox for Field 2,
+  the long-time approach to equilibrium and CPU–GPU agreement during
+  reversal. The full test command is
+  `just verify-fem-standard-problem-4`.
 
 ### Repository source-code index
 
-- **NIST SP4 immutable reference corpus & SHA-256 manifest:**
-  [`tests/standard_problems/mumag/sp4/references/manifest.json`](https://github.com/MateuszZelent/fullmag/blob/daba0e03ff0e42f1074284e51b1a40a97cb3b38d/tests/standard_problems/mumag/sp4/references/manifest.json)
-- **Reference corpus parsers & metric evaluators (`Trajectory`, `parse_oommf_odt`, `parse_ovf2_rectangular`, `reference_envelope_metrics`):**
-  [`tests/standard_problems/mumag/sp4/common/references.py`](https://github.com/MateuszZelent/fullmag/blob/daba0e03ff0e42f1074284e51b1a40a97cb3b38d/tests/standard_problems/mumag/sp4/common/references.py),
-  [`tests/standard_problems/mumag/sp4/common/metrics.py`](https://github.com/MateuszZelent/fullmag/blob/daba0e03ff0e42f1074284e51b1a40a97cb3b38d/tests/standard_problems/mumag/sp4/common/metrics.py)
-- **Canonical SP4 contract & strict FEM study generator (`MUMAX3_DEMAG_ACCURACY_CONTRACT`, `build_study`):**
-  [`tests/standard_problems/mumag/sp4/common/contract.py`](https://github.com/MateuszZelent/fullmag/blob/daba0e03ff0e42f1074284e51b1a40a97cb3b38d/tests/standard_problems/mumag/sp4/common/contract.py),
-  [`tests/standard_problems/mumag/sp4/fem/problem.py`](https://github.com/MateuszZelent/fullmag/blob/daba0e03ff0e42f1074284e51b1a40a97cb3b38d/tests/standard_problems/mumag/sp4/fem/problem.py),
-  [`tests/standard_problems/mumag/sp4/fem/mumax3_compatibility_reference.v1.json`](https://github.com/MateuszZelent/fullmag/blob/daba0e03ff0e42f1074284e51b1a40a97cb3b38d/tests/standard_problems/mumag/sp4/fem/mumax3_compatibility_reference.v1.json)
-- **Related validation & performance pages:** {doc}`mumag-standard-problems`,
-  {doc}`fem-fdm-comparison`, {doc}`cpu-gpu-parity`, {doc}`analytical-cases`, and
-  {ref}`numerical-methods-performance-fem-gpu-demag`.
+The links below point to the reference data and comparison tools in
+the reviewed checkout. They do not identify the binaries used for the runs.
+
+| What to inspect | File |
+|---|---|
+| NIST reference datasets and SHA-256 checksums | [Reference manifest](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/tests/standard_problems/mumag/sp4/references/manifest.json) |
+| `Trajectory`, `parse_oommf_odt` and `parse_ovf2_rectangular` | [Reference parsers](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/tests/standard_problems/mumag/sp4/common/references.py) |
+| `reference_envelope_metrics` | [Comparison metrics](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/tests/standard_problems/mumag/sp4/common/metrics.py) |
+| SP4 dimensions, material and field cases | [Benchmark definition](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/tests/standard_problems/mumag/sp4/common/contract.py) |
+| `MUMAX3_DEMAG_ACCURACY_CONTRACT` and `build_study` | [FEM study generator](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/tests/standard_problems/mumag/sp4/fem/problem.py) |
+| MuMax3 compatibility settings | [Compatibility reference](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/tests/standard_problems/mumag/sp4/fem/mumax3_compatibility_reference.v1.json) |
+
+See also {doc}`mumag-standard-problems`, {doc}`fem-fdm-comparison`,
+{doc}`cpu-gpu-parity`, {doc}`analytical-cases` and
+{ref}`numerical-methods-performance-fem-gpu-demag`.
 
 ---
 
