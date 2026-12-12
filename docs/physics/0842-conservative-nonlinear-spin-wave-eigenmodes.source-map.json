@@ -74,7 +74,8 @@
       "sources": [
         "action",
         "solver",
-        "native-palc"
+        "native-palc",
+        "modal-action-test"
       ]
     },
     {
@@ -92,7 +93,8 @@
         "rom-u2"
       ],
       "sources": [
-        "solver"
+        "solver",
+        "modal-action-test"
       ]
     }
   ],
@@ -344,6 +346,12 @@
       "path": "backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp",
       "symbol": "correct_conservative_orbit_palc",
       "responsibility": "Predyktor i korektor pseudołukowy z zachowaniem certyfikatu pełnego LLG."
+    },
+    {
+      "id": "modal-action-test",
+      "path": "packages/fullmag-py/tests/test_nonlinear_eigenmodes.py",
+      "symbol": "test_modal_rom_preserves_full_seed_action_and_reports_projection_delta",
+      "responsibility": "Porównanie FOM i Modal-ROM przy tym samym działaniu po projekcji Fouriera oraz raport różnicy wywołanej projekcją przestrzenną."
     }
   ],
   "public_api": {

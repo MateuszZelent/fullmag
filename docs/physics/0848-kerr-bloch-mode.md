@@ -62,7 +62,7 @@ Do drugiego rzędu magnetyzacja zawiera redukcję podłużną $\Delta m_\paralle
 :label: kerr-bloch-forced-sectors
 \mathcal H^{(2)}(0)\,\delta\mathbf q_{\rm dc}=-\mathbf f_{\rm dc},
 \qquad
-[\mathcal H^{(2)}$2k$-2i\omega_0(k)\mathcal J] \,\delta\mathbf q_2=-\mathbf f_2,
+[\mathcal H^{(2)}(2k)-2i\omega_0(k)\mathcal J] \,\delta\mathbf q_2=-\mathbf f_2,
 ```
 
 z $\langle\boldsymbol\eta,\mathbf f_{\rm dc}\rangle=\mathcal E_3[\boldsymbol\varphi_k,\boldsymbol\varphi_k^*,\boldsymbol\eta]$ oraz $\langle\boldsymbol\eta,\mathbf f_2\rangle=\mathcal E_3[\boldsymbol\varphi_k,\boldsymbol\varphi_k,\boldsymbol\eta^*]/2$. Pierwszy układ opisuje statyczne przechylenie i zmianę pola od redukcji podłużnej; drugi sumuje pełną przestrzeń dyskretną sektora $(2k,2\omega_0)$, bez obcięcia do kilku dodatkowych modów.
@@ -78,7 +78,7 @@ N_{\mathrm{dc}}^{(0)}=\frac{B_0^{\parallel}(\Delta m_{\parallel,\mathrm{dc}},\De
 N_{2\omega}^{(3\mathrm M)}=\frac{2\,\mathrm{Re}(\mathbf f_2^{\mathsf H}\delta\mathbf q_2)}{\mathcal J_{\mathrm{ref}}}.
 ```
 
-Kod wylicza bezpośredni wkład czwartego rzędu wraz z dokładnymi wkładami podłużnymi DC i $2k$ z wielomianu energii w mapie sferycznej; dołącza następnie $\mathbf f_{\rm dc}^{\mathsf T}\delta\mathbf q_{\rm dc}$ oraz $2\,\mathrm{Re}(\mathbf f_2^{\mathsf H}\delta\mathbf q_2)$. Odrzuca osobliwy statyczny hesjan, nieizolowany mod oraz rezonans trójmagnonowy wykryty małą wartością singularną operatora w sektorze $2k$. Oba rozwiązania liniowe przechodzą kontrolę residuum.
+Kod wylicza bezpośredni wkład czwartego rzędu wraz z dokładnymi wkładami podłużnymi DC i $2k$ z wielomianu energii w mapie sferycznej; dołącza następnie $\mathbf f_{\rm dc}^{\mathsf T}\delta\mathbf q_{\rm dc}$ oraz $2\,\mathrm{Re}(\mathbf f_2^{\mathsf H}\delta\mathbf q_2)$. Wymaga ścisłego lokalnego minimum w DC: osobliwy statyczny hesjan zachowuje błąd rzędu/Goldstone'a, a ujemna krzywizna jest odrzucana. Wybrany mod przy $k$ musi mieć dodatnią częstotliwość i działanie. Dla DC, $k$ i $2k$ najmniejsza krzywizna musi przekraczać próg FP64 proporcjonalny do normy hesjanu; sektor $2k$ jest sprawdzany po teście rezonansu, aby zachować `KerrBlochResonanceError` dla układu $(2k,2\omega_0)$. Oba rozwiązania liniowe przechodzą kontrolę residuum.
 
 Dla jednorodnego modu kołowego w polu prostopadłym i czystej wymiany otrzymujemy niezależny wzorzec:
 
@@ -137,7 +137,7 @@ Jest to pochodna dokładnego prawa $\omega(k,\theta)=\gamma_0[H_{\mathrm b}+2A_{
 - Energia jest kwadratowa względem kartezjańskiej magnetyzacji; anizotropia zawiera wyłącznie $K_{u1}$. Mapa sferyczna jest rozwinięta do dokładnego stopnia potrzebnego dla pochodnych energii trzeciego i czwartego rzędu.
 - Model ma jeden efektywny spin, jednorodne $M_s,V,\gamma_0$, jedną gałąź dodatniego modu oraz signed wave number w jednym kierunku. Nie reprezentuje rozkładu profilu przez grubość ani wielopasmowej struktury FEM/FDM.
 - Demagnetyzacja jest opcjonalną samosprzężoną macierzą Fouriera. Musi spełniać $\mathsf N(-k)=\mathsf N(k)^*$; kod weryfikuje tożsamość i nie zastępuje signed $k$ przez $|k|$.
-- Wynik dotyczy małego działania i wymaga separacji od rezonansu $2\omega_0(k)=\omega_\mu$2k$$. W pobliżu rezonansu perturbacja jednomodowa nie jest miarodajna i kernel zgłasza błąd.
+- Wynik dotyczy małego działania i wymaga krzywizn dodatnich z marginesem na błąd zaokrągleń FP64 w sektorach $0$, $k$ i $2k$, a także separacji od rezonansu $2\omega_0(k)=\omega_\mu(2k)$. W pobliżu rezonansu perturbacja jednomodowa nie jest miarodajna i kernel zgłasza `KerrBlochResonanceError`; siodło w DC lub niepewna krzywizna przy $2k$ są odrzucane.
 - Brak tłumienia Gilberta, DMI, wyższych anizotropii, sprzężenia międzyspinowego, niejednorodnej tekstury, pól dynamicznych i nieliniowości materiałowych.
 
 ## Interpretacja solverów
@@ -174,7 +174,7 @@ API jest jawnie niskopoziomowym modułem analitycznym `fullmag.analysis.kerr_blo
 | KerrBlochResult.action_for_cone.theta_rad | float | wymagane | $\\mathrm{rad}$ | skończone w $[0,\pi]$ | Maksymalny kąt stożka używany do wyznaczenia wiodącego działania p | referencyjny CPU | None; analysis utility |
 | KerrBlochResult.frequency_at_action.action | float | wymagane | $1$ | skończone i nieujemne | Bezwymiarowe działanie p dla przesunięcia częstotliwości w pierwszym rzędzie | referencyjny CPU | None; analysis utility |
 
-Funkcja `compute_kerr_bloch(model, *, equilibrium_m, k_rad_per_m, rank_rtol=1e-12, resonance_rtol=1e-10, residual_rtol=1e-10)` zwraca `KerrBlochResult`. Wektor równowagi musi być skończony i niezerowy; funkcja normalizuje go i sprawdza stacjonarność; `k_rad_per_m` jest dowolnym skończonym signed wave number. Tolerancje muszą być dodatnie. Funkcja odrzuca brak dodatniego stabilnego modu, osobliwy hesjan DC, nieizolowaną drugą harmoniczną i niezgodność residuum; nie dopasowuje danych.
+Funkcja `compute_kerr_bloch(model, *, equilibrium_m, k_rad_per_m, rank_rtol=1e-12, resonance_rtol=1e-10, residual_rtol=1e-10)` zwraca `KerrBlochResult`. Wektor równowagi musi być skończony i niezerowy; funkcja normalizuje go i sprawdza stacjonarność; `k_rad_per_m` jest dowolnym skończonym signed wave number. Tolerancje muszą być dodatnie. Funkcja wymaga dodatnio określonego hesjanu stycznego w sektorach $0$, $k$ i $2k$ do rozdzielczości FP64, a dla wybranego $k$ także rzeczywistego dodatniego modu o dodatnim działaniu. Osobliwość DC zgłasza istniejący błąd rzędu, rezonans harmoniczny — `KerrBlochResonanceError`, a siodło w $0$, $k$ lub $2k$ — `KerrBlochError`; odrzucane są też niezgodne residua. Kernel nie dopasowuje danych.
 
 Wynik zawiera $\omega_0,N^{\mathrm{eff}}$, znormalizowany $\boldsymbol\varphi_k$, $\mathcal J_{\mathrm{ref}}$, trzy wkłady Kerra, $\mathbf f_{\rm dc},\mathbf f_2$, obie odpowiedzi, najmniejszą wartość singularną układu dynamicznego i względne residua. `action_for_cone(theta_rad)` przelicza maksymalny kąt na $p$ przez półosi modalnej; `frequency_at_action(action)` zwraca liniowe przybliżenie $\omega_0+N^{\mathrm{eff}}p$. Dla kołowej precesji stosuje się dokładnie $p=(1-\cos\theta)/2$.
 
@@ -291,6 +291,11 @@ Nie ma cross-Kerra, wielu gałęzi, wymiany poprzecznej pomiędzy komórkami, pr
 | Trzy kanały $N^{\mathrm{eff}}$ i oba wymuszone solves | `packages/fullmag-py/src/fullmag/analysis/kerr_bloch.py::compute_kerr_bloch` | `test_kerr_bloch.py::test_oblique_uniaxial_state_exercises_both_dressing_channels` | Bez dopasowania; oba residuale mierzone. |
 | Sfera i amplituda kołowa | `packages/fullmag-py/src/fullmag/analysis/kerr_bloch.py::action_for_cone` | `test_kerr_bloch.py::test_exchange_matches_exact_circular_cone_law` | Dokładne dla kołowego modu; wiodący rząd dla modu eliptycznego. |
 | Przesunięcie pierwszego rzędu | `packages/fullmag-py/src/fullmag/analysis/kerr_bloch.py::frequency_at_action` | `test_kerr_bloch.py::test_exchange_matches_exact_circular_cone_law` | Wynik liniowy w $p$, bez wyższych rzędów. |
+| Stabilność DC i sektora $2k$ | `packages/fullmag-py/src/fullmag/analysis/kerr_bloch.py::compute_kerr_bloch` | `test_kerr_bloch.py::test_rejects_dc_saddle_even_when_requested_k_mode_is_stable`, `test_kerr_bloch.py::test_rejects_unstable_second_harmonic_hessian` | Odrzucenie siodła DC i ujemnej krzywizny w $2k$. |
+| Test stabilności DC i $2k$ | `packages/fullmag-py/tests/test_kerr_bloch.py` | `test_rejects_dc_saddle_even_when_requested_k_mode_is_stable` | Regresja siodła DC i kontrola dodatniego hesjanu harmonicznego. |
+| Dodatnia określoność sektora $k$ | `packages/fullmag-py/tests/test_kerr_bloch.py` | `test_rejects_nonminimum_k_sector_with_chiral_positive_frequencies` | Odrzucenie chiralnego widma o dwóch dodatnich częstościach i przeciwnych działaniach, gdy hesjan jest nieokreślony. |
+| Krzywizna $2k$ przy granicy FP64 | `packages/fullmag-py/tests/test_kerr_bloch.py` | `test_rejects_unresolved_zero_curvature_at_two_k` | Odrzucenie zerowej krzywizny nierozróżnialnej od błędu zaokrągleń. |
+| Ujemna krzywizna $2k$ | `packages/fullmag-py/tests/test_kerr_bloch.py` | `test_rejects_unstable_second_harmonic_hessian` | Odrzucenie siodła w sektorze drugiej harmonicznej. |
 
 | Porównanie Kerra z orbitą pełnego LLG dla trzech podpisanych sektorów | `packages/fullmag-py/tests/test_kerr_bloch.py::test_three_channel_kerr_predicts_slope_of_full_llg_orbit` | Niezależny operator pola w bazie Fouriera | Referencyjny CPU, błąd nachylenia do $2{,}6\cdot10^{-6}$. |
 

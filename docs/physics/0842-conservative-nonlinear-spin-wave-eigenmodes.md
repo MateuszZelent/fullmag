@@ -213,8 +213,17 @@ Wykonywalny przykład autorski [fem_conservative_larmor_orbit.py](../../examples
 Przykład [fem_conservative_exchange_waveguide_orbit.py](../../examples/fem_conservative_exchange_waveguide_orbit.py) opisuje falę wymienną o skończonym kącie $\theta$ i podpisanym $k$. Dla jednorodnej precesji w przekroju oczekiwana częstość to $\omega=\gamma_0[H_0+2A_{\rm ex}k^2\cos\theta/(\mu_0M_s)]$. Jednostkę $\mathrm{J\,s/m}$ i wartość $\mathcal I_\perp$ ustala wewnętrzny parametr `waveguide.action_target_j_s_per_m`. Zarr zawiera fazę w radianach i geometrię w `waveguide_section.json`. Wariant [fem_conservative_exchange_waveguide_sweep.py](../../examples/fem_conservative_exchange_waveguide_sweep.py) zadaje trzy punkty o dwóch znakach $k$ i dwóch kątach. Każdy punkt korzysta z własnej referencji przekroju i tworzy osobny zapis fazowy.
 
 Przekazanie `tangent_modes` włącza redukcję modalną dla tego samego
-wywołania. Parametr `reduced_tangent_dimension` wyniku zapisuje użyty
-wymiar przestrzenny. Dla niezredukowanego korektora pole ma wartość `None`.
+wywołania. Domyślne działanie docelowe pozostaje działaniem seeda po projekcji
+Fouriera, obliczonym przed redukcją przestrzenną; ROM rozwiązuje więc przy tym
+samym $\mathcal I$ co pełny korektor. Wynik zawiera
+`seed_action_projection_delta_j_s`, równy
+$\mathcal I_{\mathrm{seed}}^{\mathrm{FOM}}-\mathcal I_{\mathrm{seed}}^{\mathrm{ROM}}$;
+wartość dodatnia raportuje działanie usunięte przez rzut modalny. Parametr
+`reduced_tangent_dimension` zapisuje użyty wymiar przestrzenny, a dla
+niezredukowanego korektora ma wartość `None`. Jeśli wybrany ROM nie potrafi
+osiągnąć ani certyfikować działania w swojej mapie Lamberta lub nie przechodzi
+pełnego residuum LLG, solver zgłasza `OrbitConvergenceError`; nie zmienia po
+cichu działania docelowego na działanie zredukowanego seeda.
 
 | Parametr | Typ | Domyślny | SI | Walidacja | Znaczenie | Wykonanie | ProblemIR |
 |---|---|---|---|---|---|---|---|
@@ -262,10 +271,12 @@ Requested intent określa model zachowawczy, działanie i rozdzielczość fazow�
 Testy obejmują stożek Larmora, niezależne całkowanie anizotropowej orbity makrospinu, odrzucenie fałszywej zbieżności przy $K=2$, falę wymienną o niezerowym $k$ oraz niezależną integrację wszystkich 24 spinów anharmonicznej fali biegnącej. Dla warstw sprawdzono granicę Kittela, harmoniczne demagnetyzacji i odwrócenie wektora falowego z DMI.
 
 Testy Modal-ROM potwierdzają częstość i działanie koherentnej
-precesji dwóch spinów o różnych wagach. Osobny przypadek ze zróżnicowanym
-polem polaryzującym przechodzi warunek rzutu modalnego, lecz odpada na
-pełnym residuum. Testy odrzucają także bazy zależne, niestyczne i
-o zdegenerowanej formie symplektycznej.
+precesji dwóch spinów o różnych wagach oraz zachowanie tego samego $\mathcal I$
+między pełnym korektorem a ROM, raportując działanie utracone przy projekcji.
+ROM odrzuca również działanie przekraczające zakres swojej mapy. Osobny
+przypadek ze zróżnicowanym polem polaryzującym przechodzi warunek rzutu
+modalnego, lecz odpada na pełnym residuum. Testy odrzucają także bazy zależne,
+niestyczne i o zdegenerowanej formie symplektycznej.
 
 Próba FEM CPU w zarządzanym backendzie dla stożka $65^\circ$ z częstością startową równą 96% wartości Larmora zakończyła się z wynikiem $3.167024213\cdot10^9\,\mathrm{rad\,s^{-1}}$. Niezależne różniczkowanie 24 klatek Zarr dało względne residuum pełnego LLG $2.59\cdot10^{-15}$ na 45 węzłach magnetycznych.
 
@@ -296,6 +307,7 @@ Wykorzystany korektor gęsty jest przeznaczony dla małych układów. Pojedynczy
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py` | `_lambert` | Dokładna rekonstrukcja magnetyzacji w otwartej mapie. |
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py` | `_action_density` | Wyznaczenie działania okresowej orbity. |
 | `packages/fullmag-py/tests/test_nonlinear_eigenmodes.py` | `test_anharmonic_travelling_wave_closes_on_ring` | Porównanie pełnej trajektorii fali z integracją czasową. |
+| `packages/fullmag-py/tests/test_nonlinear_eigenmodes.py` | `test_modal_rom_preserves_full_seed_action_and_reports_projection_delta` | Porównanie FOM i Modal-ROM przy tym samym działaniu oraz raport różnicy po projekcji. |
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_spin_wave_film.py` | `class LayeredFilmField` | Pola we wszystkich sektorach harmonicznych filmu. |
 | `backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp` | `solve_conservative_orbit` | Natywny korektor PETSc SNES i niezależna weryfikacja całej orbity. |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `FemOrbitField::evaluate` | Pełne pole FEM dla aktualnej fazy ze świeżą demagnetyzacją. |

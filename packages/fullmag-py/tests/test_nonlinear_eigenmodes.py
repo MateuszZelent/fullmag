@@ -169,6 +169,69 @@ def test_modal_rom_recovers_nonlinear_frequency_and_full_spin_action():
     assert orbit.relative_llg_residual < 1e-10
 
 
+def test_modal_rom_preserves_full_seed_action_and_reports_projection_delta():
+    phase = 2 * np.pi * np.arange(48) / 48
+    seed = np.repeat(cone(phase, np.pi / 3)[:, None, :], 2, axis=1)
+    weights = [1.0, 1.0]
+
+    def effective_field(m, _phase):
+        return np.broadcast_to([0.0, 0.0, 1.0], m.shape)
+
+    common = dict(
+        reference_m=[[0, 0, 1], [0, 0, 1]], gamma0_m_per_a_s=1.0,
+        spin_action_j_s=weights, frequency_seed_rad_s=1.0, harmonics=2,
+    )
+    full = solve_conservative_orbit(effective_field, seed, **common)
+    first_spin_modes = np.zeros((2, 2, 3))
+    first_spin_modes[0, 0, 0] = 1.0
+    first_spin_modes[1, 0, 1] = 1.0
+    rom = solve_conservative_orbit(
+        effective_field, seed, tangent_modes=first_spin_modes, **common,
+    )
+
+    assert full.action_j_s == pytest.approx(1.0, rel=1e-12)
+    assert rom.action_j_s == pytest.approx(full.action_j_s, rel=1e-12)
+    assert rom.seed_action_projection_delta_j_s == pytest.approx(0.5, rel=1e-12)
+    assert rom.relative_llg_residual < 1e-10
+
+
+def test_modal_rom_reports_when_projection_removes_all_seed_motion():
+    phase = 2 * np.pi * np.arange(48) / 48
+    seed = np.repeat(cone(phase, np.pi / 3)[:, None, :], 2, axis=1)
+    seed[:, 0, :] = [0.0, 0.0, 1.0]
+
+    def effective_field(m, _phase):
+        return np.broadcast_to([0.0, 0.0, 1.0], m.shape)
+
+    first_spin_modes = np.zeros((2, 2, 3))
+    first_spin_modes[0, 0, 0] = 1.0
+    first_spin_modes[1, 0, 1] = 1.0
+    with pytest.raises(OrbitConvergenceError, match="modal ROM removed all seed motion.*target action"):
+        solve_conservative_orbit(
+            effective_field, seed, reference_m=[[0, 0, 1], [0, 0, 1]],
+            gamma0_m_per_a_s=1.0, spin_action_j_s=[1.0, 1.0],
+            frequency_seed_rad_s=1.0, harmonics=2, tangent_modes=first_spin_modes,
+        )
+
+
+def test_modal_rom_fails_clearly_when_target_action_exceeds_its_chart():
+    phase = 2 * np.pi * np.arange(48) / 48
+    seed = np.repeat(cone(phase, np.pi / 3)[:, None, :], 2, axis=1)
+
+    def effective_field(m, _phase):
+        return np.broadcast_to([0.0, 0.0, 1.0], m.shape)
+
+    first_spin_modes = np.zeros((2, 2, 3))
+    first_spin_modes[0, 0, 0] = 1.0
+    first_spin_modes[1, 0, 1] = 1.0
+    with pytest.raises(OrbitConvergenceError, match="modal ROM left the Lambert chart.*target action"):
+        solve_conservative_orbit(
+            effective_field, seed, reference_m=[[0, 0, 1], [0, 0, 1]],
+            gamma0_m_per_a_s=1.0, spin_action_j_s=[0.1, 0.9],
+            frequency_seed_rad_s=1.0, harmonics=2, tangent_modes=first_spin_modes,
+        )
+
+
 def test_modal_rom_rejects_an_orbit_that_leaks_into_discarded_modes():
     modes = [[[1.0, 0.0, 0.0]] * 2, [[0.0, 1.0, 0.0]] * 2]
     with pytest.raises(OrbitConvergenceError, match="unprojected LLG residual"):

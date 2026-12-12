@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from scipy.linalg import eig
 
 from fullmag.analysis.kerr_bloch import (
     MU0,
@@ -49,9 +50,9 @@ def test_exchange_matches_exact_circular_cone_law(signed_k):
         expected_frequency + 0.1 * expected_kerr, rel=3e-14,
     )
     metric = 1j * model.spin_action_j_s * np.array([[0.0, 1.0], [-1.0, 0.0]])
-    assert np.vdot(result.mode, metric @ result.mode) == pytest.approx(
-        result.action_normalization_j_s, rel=3e-14,
-    )
+    action_ratio = np.vdot(result.mode, metric @ result.mode) / result.action_normalization_j_s
+    assert action_ratio.real == pytest.approx(1.0, rel=3e-14, abs=0.0)
+    assert action_ratio.imag == pytest.approx(0.0, abs=3e-14)
     assert result.equilibrium_relative_residual < 1e-14
     assert result.dc_relative_residual < 1e-14
     assert result.second_harmonic_relative_residual < 1e-14
@@ -161,6 +162,122 @@ def test_rejects_nonstationary_state_and_invalid_signed_demag():
 
     with pytest.raises(ValueError, match=r"N\(-k\)"):
         _exchange_model(demag=invalid_demag).quadratic_hessian(1.0e8)
+
+
+def test_rejects_dc_saddle_even_when_requested_k_mode_is_stable():
+    ms, volume, gamma = 4.0e5, 1.0e-24, 2.21e5
+    model = QuadraticMicromagneticModel(
+        ms, volume, gamma, [0.0, 0.0, 1.0e5],
+        exchange_stiffness_j_per_m=1.6e-11,
+        uniaxial_anisotropy_j_per_m3=1.0e5,
+        easy_axis=[1.0, 0.0, 0.0],
+    )
+    equilibrium = np.array([0.0, 0.0, 1.0])
+    frame = np.array([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]])
+    zeeman_gradient = MU0 * ms * volume * np.array([0.0, 0.0, 1.0e5])
+    gradient = model.quadratic_hessian(0.0) @ equilibrium - zeeman_gradient
+    curvature = float(np.real(np.vdot(equilibrium, gradient)))
+    hessians = [
+        frame.T @ model.quadratic_hessian(sector) @ frame - curvature * np.eye(2)
+        for sector in (0.0, 1.0e8, 2.0e8)
+    ]
+    dc_eigenvalues = np.linalg.eigvalsh(hessians[0])
+    assert dc_eigenvalues[0] < 0.0 < dc_eigenvalues[1]
+    assert np.all(np.linalg.eigvalsh(hessians[1]) > 0.0)
+    assert np.all(np.linalg.eigvalsh(hessians[2]) > 0.0)
+    growth_rate = np.sqrt(-np.linalg.det(hessians[0])) / model.spin_action_j_s
+    assert growth_rate == pytest.approx(3.814330405e10, rel=1e-10)
+    with pytest.raises(KerrBlochError, match="not a strict local minimum"):
+        compute_kerr_bloch(model, equilibrium_m=equilibrium, k_rad_per_m=1.0e8)
+
+
+def test_rejects_nonminimum_k_sector_with_chiral_positive_frequencies():
+    ms, volume, gamma = 4.0e5, 1.0e-24, 2.21e5
+
+    def demag(signed_k):
+        odd = 0.1 * np.tanh(signed_k * 1.0e-8)
+        return np.array([
+            [1.0, 1j * odd, 0.0],
+            [-1j * odd, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ])
+
+    model = QuadraticMicromagneticModel(
+        ms, volume, gamma, [0.0, 0.0, 1.0e3], demag_tensor=demag,
+    )
+    equilibrium = np.array([0.0, 0.0, 1.0])
+    frame = np.array([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]])
+    zeeman_gradient = MU0 * ms * volume * np.array([0.0, 0.0, 1.0e3])
+    gradient = model.quadratic_hessian(0.0) @ equilibrium - zeeman_gradient
+    curvature = float(np.real(np.vdot(equilibrium, gradient)))
+    h0 = frame.T @ model.quadratic_hessian(0.0) @ frame - curvature * np.eye(2)
+    h_k = frame.T @ model.quadratic_hessian(1.0e8) @ frame - curvature * np.eye(2)
+    assert np.all(np.linalg.eigvalsh(h0) > 0.0)
+    assert np.linalg.eigvalsh(h_k)[0] < 0.0
+
+    gyrotropic = model.spin_action_j_s * np.array([[0.0, 1.0], [-1.0, 0.0]])
+    eigenvalues, eigenvectors = eig(h_k, 1j * gyrotropic)
+    assert np.all(eigenvalues.real > 0.0)
+    assert np.all(np.abs(eigenvalues.imag) < 1e-8 * eigenvalues.real)
+    signatures = [
+        float(np.real(np.vdot(vector, (1j * gyrotropic) @ vector)))
+        for vector in eigenvectors.T
+    ]
+    assert signatures[0] * signatures[1] < 0.0
+    with pytest.raises(KerrBlochError, match="k tangent Hessian is not positive definite"):
+        compute_kerr_bloch(model, equilibrium_m=equilibrium, k_rad_per_m=1.0e8)
+
+
+def test_rejects_unstable_second_harmonic_hessian():
+    ms, volume, gamma = 4.0e5, 1.0e-24, 2.21e5
+    model = QuadraticMicromagneticModel(
+        ms, volume, gamma, [0.0, 0.0, 3.5e5],
+        demag_tensor=lambda signed_k: np.diag([
+            np.exp(-(abs(signed_k) / 1.0e8) ** 4), 1.0, 1.0,
+        ]),
+    )
+    equilibrium = np.array([0.0, 0.0, 1.0])
+    frame = np.array([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]])
+    zeeman_gradient = MU0 * ms * volume * np.array([0.0, 0.0, 3.5e5])
+    gradient = model.quadratic_hessian(0.0) @ equilibrium - zeeman_gradient
+    curvature = float(np.real(np.vdot(equilibrium, gradient)))
+    hessians = [
+        frame.T @ model.quadratic_hessian(sector) @ frame - curvature * np.eye(2)
+        for sector in (0.0, 1.0e8, 2.0e8)
+    ]
+    assert np.all(np.linalg.eigvalsh(hessians[0]) > 0.0)
+    assert np.all(np.linalg.eigvalsh(hessians[1]) > 0.0)
+    assert np.linalg.eigvalsh(hessians[2])[0] < 0.0
+    with pytest.raises(KerrBlochError, match="2k tangent Hessian is not positive definite"):
+        compute_kerr_bloch(model, equilibrium_m=equilibrium, k_rad_per_m=1.0e8)
+
+
+def test_rejects_unresolved_zero_curvature_at_two_k():
+    ms, volume, gamma = 4.0e5, 1.0e-24, 2.21e5
+
+    def demag(signed_k):
+        nxx = 1.0 if abs(signed_k) < 1.5e8 else 0.125
+        return np.diag([nxx, 1.0, 1.0])
+
+    model = QuadraticMicromagneticModel(
+        ms, volume, gamma, [0.0, 0.0, 3.5e5], demag_tensor=demag,
+    )
+    equilibrium = np.array([0.0, 0.0, 1.0])
+    frame = np.array([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]])
+    zeeman_gradient = MU0 * ms * volume * np.array([0.0, 0.0, 3.5e5])
+    gradient = model.quadratic_hessian(0.0) @ equilibrium - zeeman_gradient
+    curvature = float(np.real(np.vdot(equilibrium, gradient)))
+    hessians = [
+        frame.T @ model.quadratic_hessian(sector) @ frame - curvature * np.eye(2)
+        for sector in (0.0, 1.0e8, 2.0e8)
+    ]
+    assert np.all(np.linalg.eigvalsh(hessians[0]) > 0.0)
+    assert np.all(np.linalg.eigvalsh(hessians[1]) > 0.0)
+    assert abs(np.linalg.eigvalsh(hessians[2])[0]) <= (
+        32 * np.finfo(float).eps * np.linalg.norm(hessians[2], ord=2)
+    )
+    with pytest.raises(KerrBlochError, match="2k tangent Hessian is not positive definite at FP64 resolution"):
+        compute_kerr_bloch(model, equilibrium_m=equilibrium, k_rad_per_m=1.0e8)
 
 
 def test_rejects_rank_loss_and_three_magnon_resonance():

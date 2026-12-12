@@ -326,6 +326,28 @@ class KerrBlochResult:
         return self.angular_frequency_rad_s + self.kerr_coefficient_rad_s * p
 
 
+def _require_resolvable_positive_curvature(
+    hessian: ComplexArray, sector: str,
+) -> NDArray[np.float64]:
+    """Reject non-positive curvature that cannot be distinguished from FP64 roundoff."""
+    curvatures = np.linalg.eigvalsh(hessian)
+    if not np.isfinite(curvatures).all():
+        raise KerrBlochError(f"{sector} tangent Hessian has non-finite curvature")
+    scale = max(float(np.linalg.norm(hessian, ord=2)), np.finfo(float).tiny)
+    roundoff_floor = 32.0 * np.finfo(float).eps * scale
+    if curvatures[0] <= roundoff_floor:
+        message = (
+            "zero-wave-number equilibrium is not a strict local minimum"
+            if sector == "DC" else f"{sector} tangent Hessian is not positive definite"
+        )
+        raise KerrBlochError(
+            f"{message} at FP64 resolution "
+            f"(minimum curvature {curvatures[0]:.3e} J, "
+            f"roundoff floor {roundoff_floor:.3e} J)"
+        )
+    return curvatures
+
+
 def _relative_residual(matrix: ComplexArray, solution: ComplexArray,
                        rhs: ComplexArray) -> float:
     numerator = float(np.linalg.norm(matrix @ solution - rhs))
@@ -399,7 +421,25 @@ def compute_kerr_bloch(
             value = np.asarray(value.real, dtype=np.complex128)
         return value
 
+    h0 = tangent_hessian(0.0)
+    if np.linalg.norm(h0.imag, ord=2) > 3e-11 * max(
+        float(np.linalg.norm(h0, ord=2)), np.finfo(float).tiny,
+    ):
+        raise KerrBlochError("the DC tangent Hessian must be real")
+    h0 = np.asarray(h0.real, dtype=np.complex128)
+    dc_singular_values = np.linalg.svd(h0, compute_uv=False)
+    dc_rank_ratio = float(
+        dc_singular_values[-1] / max(float(dc_singular_values[0]), np.finfo(float).tiny)
+    )
+    if dc_rank_ratio <= rank_rtol:
+        raise KerrBlochError(
+            "DC tangent Hessian is rank deficient at the requested rank_rtol "
+            f"(singular-value ratio {dc_rank_ratio:.3e})"
+        )
+    _require_resolvable_positive_curvature(h0, "DC")
+
     h_k = tangent_hessian(k)
+    _require_resolvable_positive_curvature(h_k, "k")
     try:
         eigenvalues, eigenvectors = eig(h_k, metric, check_finite=False)
     except Exception as exc:  # LAPACK may report a singular generalized pencil.
@@ -427,22 +467,6 @@ def compute_kerr_bloch(
     mode = mode * np.exp(-1j * np.angle(mode[pivot]))
     if np.real(np.vdot(mode, metric @ mode)) <= 0.0:
         raise KerrBlochError("selected mode has a non-positive action norm")
-
-    h0 = tangent_hessian(0.0)
-    if np.linalg.norm(h0.imag, ord=2) > 3e-11 * max(
-        float(np.linalg.norm(h0, ord=2)), np.finfo(float).tiny,
-    ):
-        raise KerrBlochError("the DC tangent Hessian must be real")
-    h0 = np.asarray(h0.real, dtype=np.complex128)
-    dc_singular_values = np.linalg.svd(h0, compute_uv=False)
-    dc_rank_ratio = float(
-        dc_singular_values[-1] / max(float(dc_singular_values[0]), np.finfo(float).tiny)
-    )
-    if dc_rank_ratio <= rank_rtol:
-        raise KerrBlochError(
-            "DC tangent Hessian is rank deficient at the requested rank_rtol "
-            f"(singular-value ratio {dc_rank_ratio:.3e})"
-        )
 
     base_modes = {1: mode.copy(), -1: mode.conj().copy()}
 
@@ -491,6 +515,7 @@ def compute_kerr_bloch(
             "2k, 2omega pencil is singular or too close to a three-magnon "
             f"resonance (singular-value ratio {two_k_detuning:.3e})"
         )
+    _require_resolvable_positive_curvature(h_2k, "2k")
     try:
         second_response = np.linalg.solve(two_k_operator, -second_forcing)
     except np.linalg.LinAlgError as exc:

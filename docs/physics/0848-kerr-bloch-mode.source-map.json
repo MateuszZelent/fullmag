@@ -58,7 +58,11 @@
         "Hbias"
       ],
       "sources": [
-        "kernel"
+        "kernel",
+        "minimum-test",
+        "k-sector-minimum-test",
+        "two-k-saddle-test",
+        "two-k-roundoff-test"
       ]
     },
     {
@@ -87,7 +91,9 @@
       ],
       "sources": [
         "kernel",
-        "exchange-test"
+        "exchange-test",
+        "minimum-test",
+        "k-sector-minimum-test"
       ]
     },
     {
@@ -105,7 +111,10 @@
       "sources": [
         "kernel",
         "dressing-test",
-        "full-orbit-slope-test"
+        "full-orbit-slope-test",
+        "minimum-test",
+        "two-k-saddle-test",
+        "two-k-roundoff-test"
       ]
     },
     {
@@ -403,6 +412,30 @@
       "path": "packages/fullmag-py/tests/test_kerr_bloch.py",
       "symbol": "test_three_channel_kerr_predicts_slope_of_full_llg_orbit",
       "responsibility": "Porównuje współczynnik Kerra z nachyleniem dyskretnych orbit pełnego LLG w trzech sektorach k."
+    },
+    {
+      "id": "minimum-test",
+      "path": "packages/fullmag-py/tests/test_kerr_bloch.py",
+      "symbol": "test_rejects_dc_saddle_even_when_requested_k_mode_is_stable",
+      "responsibility": "Odrzucenie siodła DC mimo stabilnego modu przy żądanym k."
+    },
+    {
+      "id": "k-sector-minimum-test",
+      "path": "packages/fullmag-py/tests/test_kerr_bloch.py",
+      "symbol": "test_rejects_nonminimum_k_sector_with_chiral_positive_frequencies",
+      "responsibility": "Odrzucenie nieokreślonego hesjanu przy k mimo dwóch rzeczywistych dodatnich częstotliwości o przeciwnych działaniach."
+    },
+    {
+      "id": "two-k-saddle-test",
+      "path": "packages/fullmag-py/tests/test_kerr_bloch.py",
+      "symbol": "test_rejects_unstable_second_harmonic_hessian",
+      "responsibility": "Odrzucenie ujemnej krzywizny stycznej w sektorze 2k."
+    },
+    {
+      "id": "two-k-roundoff-test",
+      "path": "packages/fullmag-py/tests/test_kerr_bloch.py",
+      "symbol": "test_rejects_unresolved_zero_curvature_at_two_k",
+      "responsibility": "Odrzucenie krzywizny 2k leżącej w granicy błędu zaokrągleń FP64."
     }
   ],
   "public_api": {
