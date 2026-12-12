@@ -44,6 +44,13 @@ node testlab/deploy/verify-stage2-e2e.mjs
 docker exec -i testlab-portal-1 env TESTLAB_URL=http://127.0.0.1:8080 TESTLAB_CLI_PATH=/app/authoring/cli/dist/cli.js node --input-type=module - < testlab/deploy/verify-stage3-e2e.mjs
 ```
 
+W GitHub Actions zadanie `TestLab FDM CPU and FEM planning` kompiluje
+`fullmag-py-core` z badanej rewizji. [Test wykonawcy](workers/solver/test/verify_studies.py)
+generuje skrypty z katalogu, uruchamia dwie fazy `anisenergy` z krokiem 40 fs
+oraz pręt przy 8, 16 i 32 komórkach na FDM CPU FP64. Odczytuje wyniki przez
+wykonawcę i przekazuje pomiary energii do weryfikatora portalu. Dla FEM sprawdza
+siatki zwrócone przez planer Rust. Obliczenia FEM i GPU wymagają osobnej kwalifikacji.
+
 ## Odbiór przypadku anisenergy
 
 Katalog i kreator korzystają z jednego [pakietu](adapters/fullmag-scenarios/anisenergy-parity-convergence/).
