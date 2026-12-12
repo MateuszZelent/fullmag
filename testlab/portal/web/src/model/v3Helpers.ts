@@ -14,6 +14,8 @@ import type {
   RenderVariantsRequest,
   ScenarioRecord,
   SolverEngineKind,
+  StudyCheckoutTrendsResponse,
+  StudyResultsComparisonResponse,
   StudySourceKind,
   StudyVariantConfigRecord,
 } from "@testlab/contracts";
@@ -608,6 +610,81 @@ const CHART_PALETTE = [
   "#f97316", // orange
   "#06b6d4", // cyan
 ];
+
+/** Campaign lists are newest first. Never fall back to another version. */
+export function selectVersionCampaigns<T extends Pick<ComparisonCampaignRecord, "scenario_id" | "version_id" | "campaign_id">>(
+  list: readonly T[], scenarioId: string | null, versionId: string | null, preferredId: string | null,
+) {
+  const campaigns = list.filter((c) => c.scenario_id === scenarioId && c.version_id === versionId);
+  const selected = campaigns.find((c) => c.campaign_id === preferredId) ?? campaigns[0];
+  return { campaigns, campaignId: selected?.campaign_id ?? null };
+}
+
+export function matchesCampaignResult(
+  result: Pick<StudyResultsComparisonResponse, "scenario_id" | "campaign_id" | "metric_key">,
+  scenarioId: string, campaignId: string, metric: string,
+): boolean {
+  return result.scenario_id === scenarioId && result.campaign_id === campaignId &&
+    (!metric || result.metric_key === metric);
+}
+
+// Keep filter choices available after an error, without rendering stale data.
+export function trendControlState<T extends Pick<StudyCheckoutTrendsResponse,
+  "scenario_id" | "metric_key" | "selected_gpu_uuid" | "available_metrics" | "available_gpus">>(
+  previous: T | null, scenarioId: string, filter: { metric: string; gpuUuid: string }, error: string | null,
+) {
+  const scoped = previous?.scenario_id === scenarioId ? previous : null;
+  const metric = filter.metric || scoped?.metric_key || "";
+  const matches = scoped?.metric_key === metric;
+  const gpus = matches ? scoped?.available_gpus ?? [] : [];
+  return {
+    metric,
+    metrics: scoped?.available_metrics ?? [],
+    gpus,
+    missingGpu: Boolean(filter.gpuUuid) && !gpus.some((g) => g.gpu_uuid === filter.gpuUuid),
+    data: !error && matches && (scoped?.selected_gpu_uuid ?? "") === filter.gpuUuid ? scoped : null,
+  };
+}
+
+/** A zero breaks a log line. Draw a dot when the adjacent samples are both gaps. */
+export function drawSeriesLine(
+  ctx: Pick<CanvasRenderingContext2D, "beginPath" | "stroke" | "moveTo" | "lineTo" | "arc" | "fill">,
+  xs: readonly number[], values: readonly number[],
+  toX: (x: number) => number, toY: (y: number) => number, logMagnitude: boolean,
+) {
+  let length = 0;
+  let startX = 0;
+  let startY = 0;
+  const finishSegment = () => {
+    if (length === 1) {
+      ctx.beginPath();
+      ctx.arc(startX, startY, 3, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (length > 1) {
+      ctx.stroke();
+    }
+    length = 0;
+  };
+  for (let i = 0; i < Math.min(xs.length, values.length); i++) {
+    const y = logMagnitude ? Math.log10(Math.abs(values[i]!)) : values[i]!;
+    if (!Number.isFinite(y) || !Number.isFinite(xs[i])) {
+      finishSegment();
+      continue;
+    }
+    const px = toX(xs[i]!);
+    const py = toY(y);
+    if (length === 0) {
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      startX = px;
+      startY = py;
+    } else {
+      ctx.lineTo(px, py);
+    }
+    length++;
+  }
+  finishSegment();
+}
 
 export function getSeriesColor(index: number, engine?: SolverEngineKind): string {
   if (engine === "mumax3") return CHART_PALETTE[0]!;

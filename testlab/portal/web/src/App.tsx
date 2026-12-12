@@ -99,6 +99,7 @@ import {
   createDefaultStudyVariants,
   groupScenariosByFamily,
   isPhysicalSolverStudy,
+  selectVersionCampaigns,
 } from "./model/v3Helpers";
 import { FreshnessBadge } from "./components/FreshnessBadge";
 
@@ -227,7 +228,7 @@ export function App() {
   const [rerunningImpacted, setRerunningImpacted] = useState(false);
   const [historyRefreshNonce, setHistoryRefreshNonce] = useState(0);
   const [campaignRefreshNonce, setCampaignRefreshNonce] = useState(0);
-  const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
+  const [preferredCampaignId, setSelectedCampaignId] = useState<string | null>(null);
   const [targetRevision, setTargetRevision] = useState<TargetRevisionSelection>(
     createDefaultTargetRevision,
   );
@@ -247,11 +248,26 @@ export function App() {
   });
   const [studyLeftTool, setStudyLeftTool] = useState<StudyLeftToolId>("tree");
   const [studyFocus, setStudyFocus] = useState<StudyNodeFocus>({ kind: "source_mx3" });
-  const [studyCampaigns, setStudyCampaigns] = useState<readonly ComparisonCampaignRecord[]>([]);
+  const [listedCampaigns, setStudyCampaigns] = useState<readonly ComparisonCampaignRecord[]>([]);
+  const [campaignLoad, setCampaignLoad] = useState<{
+    scenarioId: string; versionId: string; error: string | null;
+  } | null>(null);
   const [selectedDagNode, setSelectedDagNode] = useState<CampaignDagNodeRecord | null>(null);
   const [studyLiveDraft, setStudyLiveDraft] = useState<StudyLiveScriptDraft | null>(null);
   const [studyOracleStatus, setStudyOracleStatus] = useState<"ready" | "running" | "missing" | null>(null);
   const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
+  const selectedVersionObj = selectedScenario
+    ? (selectedScenario.versions.find((v) => v.version_id === selectedVersionId) ??
+      selectedScenario.latest_version)
+    : null;
+  const campaignScenario = studioOpen && selectedScenario && isPhysicalSolverStudy(selectedScenario)
+    ? selectedScenario.scenario_id : null;
+  const campaignVersion = selectedVersionObj?.version_id ?? null;
+  const { campaigns: studyCampaigns, campaignId: selectedCampaignId } = useMemo(
+    () => selectVersionCampaigns(listedCampaigns, campaignScenario, campaignVersion, preferredCampaignId),
+    [listedCampaigns, campaignScenario, campaignVersion, preferredCampaignId],
+  );
+  const campaignsReady = campaignLoad?.scenarioId === campaignScenario && campaignLoad?.versionId === campaignVersion;
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [selectedRunVersion, setSelectedRunVersion] = useState<ScenarioVersionRecord | null>(null);
 
@@ -381,7 +397,6 @@ export function App() {
         setSelectedDagNode(null);
         setStudyLiveDraft(null);
         setStudyOracleStatus(null);
-        setStudyCampaigns([]);
         setScenarioCardSubTab(nextSubTab);
         setStudyFocus(defaultStudyFocusForSubTab(nextSubTab, physical, hasMx3));
         setStudyLeftTool("tree");
@@ -399,21 +414,6 @@ export function App() {
         }
         if (options?.openCardTab !== false) {
           setCenterTab("card");
-        }
-        if (physical) {
-          void testlabApi
-            .listStudyCampaigns(detail.scenario_id, 20)
-            .then((list) => {
-              if (seq === detailRequestSeqRef.current) {
-                setStudyCampaigns(list);
-                if (list.length > 0) {
-                  setSelectedCampaignId((prev) =>
-                    prev && list.some((c) => c.campaign_id === prev) ? prev : list[0]!.campaign_id,
-                  );
-                }
-              }
-            })
-            .catch(() => {});
         }
       } catch {
         // Keep previous selection on transient error.
@@ -846,9 +846,11 @@ export function App() {
     const linkedVersion = params.get("version");
     const linkedTab = params.get("tab");
     if (!linkedScenario) return;
+    const seq = ++detailRequestSeqRef.current;
     void (async () => {
       try {
         const detail = await testlabApi.getScenario(linkedScenario, "master");
+        if (seq !== detailRequestSeqRef.current) return;
         selectLeftSection(detail.mode);
         setSelectedScenario(detail);
         setSelectedVersionId(linkedVersion || detail.latest_version_id);
@@ -875,20 +877,33 @@ export function App() {
         setStudioOpen(true);
         setStudyLeftTool("tree");
         setCenterTab("card");
-        if (physical) {
-          void testlabApi
-            .listStudyCampaigns(detail.scenario_id, 20)
-            .then((list) => {
-              setStudyCampaigns(list);
-              if (list.length > 0) setSelectedCampaignId(list[0]!.campaign_id);
-            })
-            .catch(() => {});
-        }
+        setSelectedCampaignId(null);
       } catch {
         // Ignore stale deep-link IDs.
       }
     })();
+    return () => { detailRequestSeqRef.current += 1; };
   }, [isAuthReady, selectLeftSection]);
+
+  // One revision-scoped list feeds the tree, DAG and both results views.
+  useEffect(() => {
+    if (!isAuthReady || !campaignScenario || !campaignVersion) return;
+    let cancelled = false;
+    const scope = { scenarioId: campaignScenario, versionId: campaignVersion };
+    void testlabApi.listStudyCampaigns(campaignScenario, 20, campaignVersion)
+      .then((list) => {
+        if (cancelled) return;
+        setStudyCampaigns(list);
+        setSelectedCampaignId((prev) => selectVersionCampaigns(list, campaignScenario, campaignVersion, prev).campaignId);
+        setCampaignLoad({ ...scope, error: null });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setStudyCampaigns([]);
+        setCampaignLoad({ ...scope, error: err instanceof Error ? err.message : String(err) });
+      });
+    return () => { cancelled = true; };
+  }, [isAuthReady, campaignScenario, campaignVersion, campaignRefreshNonce, historyRefreshNonce]);
 
   const handleCloseTokensModal = useCallback(() => {
     setTokensModalOpen(false);
@@ -1505,7 +1520,9 @@ export function App() {
           variants,
           include_mumax3_oracle: activeVer.source_kind === "mx3",
         });
+        setStudyCampaigns((prev) => [campaign, ...prev.filter((c) => c.campaign_id !== campaign.campaign_id)]);
         setSelectedCampaignId(campaign.campaign_id);
+        setStudyFocus({ kind: "dag", nodeId: null });
         setScenarioCardSubTab("dag");
         setCampaignRefreshNonce((n) => n + 1);
         setBannerNotice(
@@ -1726,11 +1743,6 @@ export function App() {
     () => summarizeFreshnessCounts(scenarios),
     [scenarios],
   );
-
-  const selectedVersionObj = selectedScenario
-    ? (selectedScenario.versions.find((v) => v.version_id === selectedVersionId) ??
-      selectedScenario.latest_version)
-    : null;
 
   // Automatically align selected environment with the currently viewed scenario's target_key & profile.
   useEffect(() => {
@@ -2323,7 +2335,10 @@ export function App() {
                                 }}
                                 onLiveDraftChange={setStudyLiveDraft}
                                 onOracleStatusChange={setStudyOracleStatus}
-                                onCampaignsLoaded={setStudyCampaigns}
+                                campaigns={studyCampaigns}
+                                campaignsLoading={!campaignsReady}
+                                campaignsError={campaignsReady ? campaignLoad?.error ?? null : null}
+                                onRefreshCampaigns={() => setCampaignRefreshNonce((n) => n + 1)}
                                 onSelectDagNode={setSelectedDagNode}
                                 queueing={queueingRun}
                                 historyRefreshNonce={historyRefreshNonce}
