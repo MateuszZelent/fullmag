@@ -540,7 +540,7 @@ def _read_native_stage_provenance(
     initial_sample = None
     if (backend == "fem" and run_id and energy_steps
             and (_extract_attr_float(energy_steps[0], "time", "t") or 0.) > 0):
-        initial_sample = _read_fem_initial_sample(root, metadata, energy_steps)
+        initial_sample = _read_fem_initial_sample(metadata_path.parent, metadata, energy_steps)
     return {
         "initial_sample": initial_sample,
         "model": _native_energy_model(backend_plan) if isinstance(backend_plan, dict)

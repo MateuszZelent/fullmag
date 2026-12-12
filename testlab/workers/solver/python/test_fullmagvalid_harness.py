@@ -46,6 +46,7 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
         m = [v / math.hypot(*direction) for v in direction]
         self.tables = None
         self.edit_table = None
+        self.managed = False
         self.gpu = None
         self.stages = []
         self.plans = []
@@ -84,9 +85,13 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
                     native = meta["execution_provenance"]
                     native["execution_engine"] = "fem_native_gpu" if fixture.gpu else "fem_cpu_native"
                     native["execution_resolution"]["resolved_execution"]["backend"] = "fem"
+                artifact_root = root / "artifacts" if fixture.managed else root
                 if fixture.tables:
-                    fixture.write_fem_table(root, index, meta)
-                write_records(root, meta, receipt)
+                    fixture.write_fem_table(artifact_root, index, meta)
+                write_records(root, None, receipt)
+                if fixture.managed:
+                    (root / "fullmag-run.json").write_text(json.dumps({"run_id": fixture.ids[index]}))
+                write_records(artifact_root, meta, None)
                 return SimpleNamespace(status="completed", output_dir=output_dir, steps=fixture.steps[index])
 
         env = {"FULLMAGVALID_ENERGY_RATIO": "1"} if require_ratio else {}
@@ -213,6 +218,22 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
             self.assertEqual(boundary["start"]["my"], 0.)
             self.assertEqual(boundary["end"]["e_total"], self.steps[i][-1]["e_total"])
         self.assertEqual(self.execute(require_ratio=False)[2]["x"][0], 2e-14)
+
+    def test_managed_fem_measurements_are_beside_the_bound_metadata(self):
+        self.use_fem_table()
+        self.managed = True
+        execution, _, series = self.execute()
+        self.assertEqual(execution["fidelity_status"], "verified")
+        for boundary in series["stage_boundaries"]:
+            self.assertEqual(boundary["start_source"], "stage_autosave")
+        # A stray table outside the selected artifact directory must not be used.
+        def move_table(table):
+            artifacts = table.parents[3]
+            for name in ("results.zarr", "results.autosave.json"):
+                (artifacts / name).rename(artifacts.parent / name)
+
+        self.edit_table = move_table
+        self.assert_rejected("stage_2_samples")
 
     def test_fem_gpu_table_must_come_from_the_same_gpu(self):
         self.use_fem_table()
