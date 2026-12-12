@@ -11,7 +11,13 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (public-docs-python-api-current-and-excitations-root)=
 # Current and Excitations
 
-Current and excitation pages cover charge-current transport (solved Ohmic/magnetoresistive Poisson, structured closures, external leads, and prescribed uniform current densities), regional and arbitrary-mask field drives, radio-frequency temporal waveforms, and 2.5D/3D conductor-backed microstrip, coplanar-waveguide, meander, inductive-loop, and 3D piecewise-path antennas.
+If you know the current density, use {doc}`prescribed-current`.
+To calculate how current flows between contacts, use {doc}`current-transport`.
+
+For an applied field, choose the area with {doc}`regional-field-drive`
+and the waveform with {doc}`rf-drive`. To model the field from a conductor,
+start with a {doc}`microstrip <microstrip-antenna>` or a
+{doc}`coplanar waveguide <cpw-antenna>`.
 
 ```{toctree}
 :maxdepth: 1
