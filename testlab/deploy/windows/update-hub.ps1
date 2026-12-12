@@ -12,7 +12,8 @@
   - Builds in an isolated staging directory (F:\FullMagValid\app-next) while the live Hub keeps serving.
   - Takes an online SQLite backup (VACUUM INTO) before swapping directories.
   - Performs an atomic directory swap (app -> app-prev, app-next -> app), restarts FullMagValid-Server,
-    verifies http://127.0.0.1:<port>/api/health, and AUTOMATICALLY ROLLS BACK to app-prev on failure.
+    verifies both the loopback API and configured Caddy HTTPS health endpoint,
+    and automatically rolls back to app-prev when the new build fails readiness.
 #>
 [CmdletBinding()]
 param(
@@ -242,54 +243,54 @@ function Stop-HubServerProcess([string]$RootPath) {
     }
 }
 
+function Restart-HubCaddy([string]$RootPath) {
+    $taskName = "FullMagValid-Caddy"
+    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction Stop
+    if (-not $task) { throw "Missing scheduled task: $taskName" }
+    if ($task.State -eq "Running") {
+        Stop-ScheduledTask -TaskName $taskName -ErrorAction Stop
+    }
+    $wrapper = Join-Path $RootPath "bin\run-caddy.ps1"
+    $executable = Join-Path $RootPath "bin\caddy.exe"
+    $lingering = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+        $_.ProcessId -ne $PID -and $_.CommandLine -and (
+            ($_.Name -eq "caddy.exe" -and $_.ExecutablePath -eq $executable) -or
+            ($_.Name -eq "powershell.exe" -and $_.CommandLine.IndexOf($wrapper, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+        )
+    })
+    foreach ($process in $lingering) {
+        $running = Get-Process -Id $process.ProcessId -ErrorAction SilentlyContinue
+        if ($running) {
+            Stop-Process -InputObject $running -Force -ErrorAction Stop
+            if (-not $running.WaitForExit(10000)) { throw "Caddy did not stop (PID $($process.ProcessId))." }
+        }
+    }
+    Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
+}
+
 function Repair-CaddyWorkingDirectory([string]$RootPath, [string]$AppDirPath) {
     $runCaddyPath = Join-Path $RootPath "bin\run-caddy.ps1"
     if (-not (Test-Path -LiteralPath $runCaddyPath)) { return }
+    $content = [System.IO.File]::ReadAllText($runCaddyPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+    $escapedAppDir = [regex]::Escape($AppDirPath.Replace("'", "''"))
+    $pattern = "-WorkingDirectory\s+'$escapedAppDir'"
+    if ($content -notmatch $pattern) { return }
+    $safeRoot = $RootPath.Replace("'", "''").Replace('$', '$$')
+    $updated = [regex]::Replace($content, $pattern, "-WorkingDirectory '$safeRoot'", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ($updated -ceq $content) { return }
+    $parseErrs = $null
+    $parseToks = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($updated, [ref]$parseToks, [ref]$parseErrs)
+    if ($parseErrs -and $parseErrs.Count -gt 0) { throw "Invalid repaired run-caddy.ps1." }
+    $tmpFile = "$runCaddyPath.tmp-$PID"
     try {
-        $content = [System.IO.File]::ReadAllText($runCaddyPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
-        $escapedAppDir = [regex]::Escape($AppDirPath.Replace("'", "''"))
-        $pattern = "-WorkingDirectory\s+'$escapedAppDir'"
-        if ($content -notmatch $pattern) { return }
-        $safeRoot = $RootPath.Replace("'", "''").Replace('$', '$$')
-        $updated = [regex]::Replace($content, $pattern, "-WorkingDirectory '$safeRoot'", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-        if ($updated -ceq $content) { return }
-        $parseErrs = $null
-        $parseToks = $null
-        [void][System.Management.Automation.Language.Parser]::ParseInput($updated, [ref]$parseToks, [ref]$parseErrs)
-        if ($parseErrs -and $parseErrs.Count -gt 0) {
-            Write-UpdaterLog "WARN: Skipping self-heal of bin\run-caddy.ps1 due to PS parse error."
-            return
-        }
-        $tmpFile = "$runCaddyPath.tmp-$PID"
         Write-Utf8WithBom -Path $tmpFile -Content $updated
         Move-Item -Force -LiteralPath $tmpFile -Destination $runCaddyPath
-        Write-UpdaterLog "Repaired bin\run-caddy.ps1 WorkingDirectory ($AppDirPath -> $RootPath); restarting FullMagValid-Caddy to release directory lock..."
-        $caddyTask = Get-ScheduledTask -TaskName "FullMagValid-Caddy" -ErrorAction SilentlyContinue
-        if ($caddyTask) {
-            Stop-ScheduledTask -TaskName "FullMagValid-Caddy" -ErrorAction SilentlyContinue
-        }
-        Start-Sleep -Seconds 2
-        try {
-            $lingeringCaddy = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-                $_.ProcessId -ne $PID -and
-                $_.CommandLine -and (
-                    ($_.Name -eq "caddy.exe" -and $_.CommandLine.IndexOf($RootPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-                    ($_.Name -eq "powershell.exe" -and $_.CommandLine.IndexOf("run-caddy.ps1", [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
-                )
-            })
-            foreach ($p in $lingeringCaddy) {
-                Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
-                try { Wait-Process -Id $p.ProcessId -Timeout 10 -ErrorAction SilentlyContinue } catch { }
-            }
-        } catch { }
-        Start-Sleep -Seconds 1
-        if ($caddyTask) {
-            Start-ScheduledTask -TaskName "FullMagValid-Caddy"
-        }
-        Start-Sleep -Seconds 2
-    } catch {
-        Write-UpdaterLog "WARN: Could not self-heal bin\run-caddy.ps1: $($_.Exception.Message)"
+    } finally {
+        if (Test-Path -LiteralPath $tmpFile) { Remove-Item -Force -LiteralPath $tmpFile -ErrorAction SilentlyContinue }
     }
+    Write-UpdaterLog "Repaired bin\run-caddy.ps1 WorkingDirectory; restarting FullMagValid-Caddy to release the app directory lock."
+    Restart-HubCaddy -RootPath $RootPath
 }
 
 function Invoke-DirectorySwapOpWithRetry(
@@ -330,6 +331,50 @@ function Wait-LocalHealth([int]$Port, [int]$MaxSeconds) {
     return $false
 }
 
+function Get-HubHttpsHealthUri([string]$RootPath) {
+    # install-hub.ps1 renders one explicit HTTPS site into the ACL-protected Caddyfile.
+    # Read that resolved address so already-installed Hubs need no new env settings.
+    $path = Join-Path $RootPath "config\Caddyfile"
+    $content = [System.IO.File]::ReadAllText($path)
+    $sites = [regex]::Matches($content, '(?m)^\s*(https://[a-zA-Z0-9.-]+:[0-9]{1,5})[ \t]+\{')
+    if ($sites.Count -ne 1) { throw "Expected one configured HTTPS site in $path." }
+    return [uri]($sites[0].Groups[1].Value + "/api/health")
+}
+
+function Wait-HubHttpsHealth([uri]$Uri, [int]$MaxSeconds) {
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    do {
+        try {
+            $resp = Invoke-WebRequest -Uri $Uri -UseBasicParsing -TimeoutSec 3 -MaximumRedirection 0
+            if ($resp.StatusCode -eq 200) { return $true }
+        } catch { }
+        Start-Sleep -Seconds 1
+    } while ($timer.Elapsed.TotalSeconds -lt $MaxSeconds)
+    return $false
+}
+
+function Confirm-HubReadiness([string]$RootPath, [int]$InternalPort, [uri]$HttpsUri, [int]$MaxSeconds) {
+    if (-not (Wait-LocalHealth -Port $InternalPort -MaxSeconds $MaxSeconds)) {
+        Write-UpdaterLog "ERROR: Hub loopback health did not return HTTP 200 on port $InternalPort."
+        return $false
+    }
+    Write-UpdaterLog "Hub loopback health returned HTTP 200; verifying $HttpsUri."
+    if (-not (Wait-HubHttpsHealth -Uri $HttpsUri -MaxSeconds 5)) {
+        try {
+            Restart-HubCaddy -RootPath $RootPath
+        } catch {
+            Write-UpdaterLog "ERROR: Could not restart FullMagValid-Caddy: $($_.Exception.Message)"
+            return $false
+        }
+        if (-not (Wait-HubHttpsHealth -Uri $HttpsUri -MaxSeconds $MaxSeconds)) {
+            Write-UpdaterLog "ERROR: Hub HTTPS health did not return HTTP 200 after restarting Caddy."
+            return $false
+        }
+    }
+    Write-UpdaterLog "Hub HTTPS health returned HTTP 200: $HttpsUri."
+    return $true
+}
+
 # Rotate large updater log (>2 MiB) so logs stay bounded across years of operation.
 if ((Test-Path -LiteralPath $logPath) -and ((Get-Item -LiteralPath $logPath).Length -gt 2MB)) {
     Move-Item -Force -LiteralPath $logPath -Destination "$logPath.prev" -ErrorAction SilentlyContinue
@@ -367,6 +412,7 @@ $script:ActiveBackupScript = $null
 $script:ServerStoppedForSwap = $false
 $script:SwappedPrevDir = $false
 $script:InternalPort = 4180
+$script:HttpsUri = $null
 $script:FailedTargetSha = if ($existingStatus -and $existingStatus.failed_target_sha) { [string]$existingStatus.failed_target_sha } else { $null }
 
 # Clean any orphaned staging archives or temp backup helpers left by previously terminated runs.
@@ -421,6 +467,7 @@ try {
         4180
     }
     $script:InternalPort = $internalPort
+    $script:HttpsUri = Get-HubHttpsHealthUri -RootPath $DataRoot
     $dbPath = if ($envMap.ContainsKey("FULLMAGVALID_DB_PATH") -and $envMap["FULLMAGVALID_DB_PATH"]) {
         $envMap["FULLMAGVALID_DB_PATH"].Trim()
     } else {
@@ -466,7 +513,11 @@ try {
     }
 
     if (-not $Force -and $installedSha -and ($installedSha -eq $targetSha)) {
-        Write-UpdaterLog "Hub is already running $branch @ $shortSha; nothing to update."
+        Repair-CaddyWorkingDirectory -RootPath $DataRoot -AppDirPath $appDir
+        if (-not (Confirm-HubReadiness -RootPath $DataRoot -InternalPort $internalPort -HttpsUri $script:HttpsUri -MaxSeconds 25)) {
+            throw "Installed build $shortSha matches remote HEAD but Hub loopback/HTTPS readiness failed."
+        }
+        Write-UpdaterLog "Hub is already running $branch @ $shortSha and both health checks passed."
         $script:FailedTargetSha = $null
         Save-UpdateStatus -State "up_to_date" -Finished $true
         exit 0
@@ -642,8 +693,7 @@ try {
 
     # 6. Verify health and auto-rollback if new version fails to start cleanly
     Save-UpdateStatus -State "verifying"
-    Write-UpdaterLog "Waiting for http://127.0.0.1:$internalPort/api/health..."
-    $healthy = Wait-LocalHealth -Port $internalPort -MaxSeconds 30
+    $healthy = Confirm-HubReadiness -RootPath $DataRoot -InternalPort $internalPort -HttpsUri $script:HttpsUri -MaxSeconds 30
 
     if ($healthy) {
         Sync-InstalledUpdaterScript -AppDirPath $appDir -RootPath $DataRoot
@@ -659,7 +709,7 @@ try {
     if (Test-Path -LiteralPath $serverErrLog) {
         $errSnippet = (Get-Content -LiteralPath $serverErrLog -Tail 25 -ErrorAction SilentlyContinue) -join "`n"
     }
-    Write-UpdaterLog "ERROR: New build ($shortSha) failed healthcheck within 30s! Initiating automatic rollback..."
+    Write-UpdaterLog "ERROR: New build ($shortSha) failed loopback/HTTPS readiness! Initiating automatic rollback..."
 
     if ($hasPrev -and (Test-Path -LiteralPath $appPrevDir)) {
         $script:ServerStoppedForSwap = $true
@@ -676,10 +726,10 @@ try {
         }
         Start-ScheduledTask -TaskName "FullMagValid-Server"
         $script:ServerStoppedForSwap = $false
-        $restoredOk = Wait-LocalHealth -Port $internalPort -MaxSeconds 25
+        $restoredOk = Confirm-HubReadiness -RootPath $DataRoot -InternalPort $internalPort -HttpsUri $script:HttpsUri -MaxSeconds 25
         $script:FailedTargetSha = $targetSha
         $rbMsg = if ($restoredOk) {
-            "Nowa wersja ($shortSha) nie przeszla healthchecku w 30s - automatycznie przywrocono poprzednia dzialajaca wersje."
+            "Nowa wersja ($shortSha) nie przeszla kontroli loopback/HTTPS - automatycznie przywrocono poprzednia dzialajaca wersje."
         } else {
             "Nowa wersja ($shortSha) nie przeszla healthchecku i przywrocona wersja rowniez wymaga sprawdzenia logow."
         }
@@ -709,7 +759,7 @@ try {
         try {
             Write-UpdaterLog "Restarting FullMagValid-Server after failed update so Hub stays online..."
             Start-ScheduledTask -TaskName "FullMagValid-Server"
-            $recoveredOk = Wait-LocalHealth -Port $script:InternalPort -MaxSeconds 20
+            $recoveredOk = Confirm-HubReadiness -RootPath $DataRoot -InternalPort $script:InternalPort -HttpsUri $script:HttpsUri -MaxSeconds 20
             Write-UpdaterLog "Post-failure FullMagValid-Server recovery healthcheck: recoveredOk=$recoveredOk"
         } catch {
             Write-UpdaterLog "ERROR: Could not restart FullMagValid-Server after failure: $($_.Exception.Message)"
