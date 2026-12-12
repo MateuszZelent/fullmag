@@ -477,6 +477,19 @@ W HBM oraz dla ustalonego $Q$ w TW oba obcięcia korzystają z tej samej siatki 
 
 Przed publikacją widma warstwa Rust sprawdza zamówioną liczbę wykładników, rzędy, siatkę operatora i każdy związek $\rho=\exp(2\pi\mu/\omega_p)$. Macierz kontrolna ma $2(2K+3)$ wierszy na niezależny węzeł magnetyczny. W okresowej komórce o 30 węzłach magnetycznych i 25 niezależnych klasach przy $K=3$ jej wymiar wynosi 450. Rust oraz skrypt kontrolny niezależnie wyznaczają liczbę klas z par na szwie i maski magnetycznej. Każdy niezwiązany węzeł magnetyczny tworzy oddzielną klasę. W HBM obowiązuje $-\omega_p/2\leq\operatorname{Im}\mu<\omega_p/2$, ponieważ przesunięcie o całkowitą wielokrotność $\mathrm i\omega_p$ zachowuje mnożnik. W TW wykładniki pozostają w pierwotnych wstęgach. Odczyt starszych wyników TW uwzględnia też rzeczywistą liczbę próbek pola przy osobnym składaniu obu macierzy w ABI v1.
 
+Dla 2C odległość $d$ od mnożnika fazowego do jedności jest liczona
+w pełnym widmie. Do pliku mogą trafić tylko mody wiodące. Ponieważ
+$1-d\leq|\rho|\leq1+d$, tempo wzrostu tego modu mieści się między
+$\omega\log(1-d)/(2\pi)$ i $\omega\log(1+d)/(2\pi)$. Mnożnika fazowego
+wymagamy także w pliku, jeżeli zapisano wszystkie $2N$ kierunków
+stycznych lub którykolwiek zwrócony mod zanika szybciej, niż pozwala
+dolna granica z uwzględnieniem rozdzielczości widma. Gdy zwracane są
+tylko najszybciej rosnące zaburzenia, faza może pozostać poza tą listą.
+Górna granica pozwala wykryć wzrost przekraczający rozdzielczość również
+wtedy, gdy niestabilny mnożnik wpada w tolerancję akceptacji fazy.
+Rozstrzygnięcie o zaniku poprzecznym wymaga pojedynczego rozpoznanego
+modu fazowego.
+
 Dla niestacjonarnej orbity autonomicznej wektor przesunięcia fazy w reperze stycznym to $\mathbf v_{\rm phase}=W^\mathsf T\dot{\mathbf m}_\star$. Różniczkując go w poruszającym się reperze dostajemy
 
 ```{math}
@@ -665,7 +678,7 @@ FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A, 2B i 2C oraz
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `auto_oscillator_checks_full_llgs_before_linearizing` | Sprawdza kierunek fazowy, znak wzrostu przy minimum prądu oraz błędną pochodną momentu. |
 | `examples/validation/check_fem_autonomous_2c_floquet.py` | `reference_spectrum` | Porównuje niezależny jakobian w obracającym się układzie z całkowaniem przez okres dla jednorodnej orbity osiowej. |
 | `packages/fullmag-py/tests/test_fem_autonomous_2c_floquet_checker.py` | `test_cartesian_jacobian_includes_spin_efficiency_and_damping` | Weryfikuje analityczną pochodną momentu CPP i SOT krokiem zespolonym. |
-| `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `_dc_sample` | Określa znak wzrostu poprzecznego z uwzględnieniem modu przesunięcia czasu. |
+| `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `_dc_sample` | Weryfikuje położenie modu przesunięcia czasu w zwróconym widmie i określa znak wzrostu poprzecznego. |
 | `backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp` | `local_relative_defect` | Mierzy względny błąd pełnego równania ruchu osobno dla każdej pary węzła i fazy. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool reject_local_orbit_error_before_linearization` | Wykrywa błąd lokalny przed wyznaczeniem pochodnej pola. |
 | `backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp` | `relative_radial_torque` | Wyznacza względną składową radialną po przeskalowaniu momentu prądowego. |

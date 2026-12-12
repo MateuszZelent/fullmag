@@ -348,10 +348,13 @@ def _dc_sample(
     phase_tol = scalar(controls["goldstone_multiplier_tol"])
     exponents = result["exponents_per_s"]
     multipliers = result["multipliers"]
+    active_nodes = result["active_node_count"]
     if (
         not 0.0 < phase_tol <= 1.0e-2
         or not 0.0 <= goldstone <= phase_tol
         or type(controls["num_exponents"]) is not int
+        or type(active_nodes) is not int
+        or len(exponents) > 2 * active_nodes
         or len(exponents) != controls["num_exponents"]
         or not isinstance(multipliers, list)
         or len(multipliers) != len(exponents)
@@ -370,29 +373,32 @@ def _dc_sample(
         if not cmath.isfinite(target) or abs(value - target) > 128 * ulp(abs(target)):
             raise ValueError("2C multipliers disagree with their exponents")
         distances.append(abs(value - 1))
-    phases = [i for i, d in enumerate(distances) if d <= phase_tol]
+    # The diagnostic covers the full spectrum, whereas the file may carry
+    # only its leading modes. A multiplier at distance d from 1 has modulus
+    # in [1-d, 1+d]. It must rank ahead of every clearly slower mode.
     resolution = sample.growth_sign_resolution_per_s
-    if phases:
-        if abs(min(distances) - goldstone) > 128 * ulp(1.0):
-            raise ValueError(
-                "2C phase certificate disagrees with the published multiplier"
-            )
-    elif sample.max_growth_per_s <= resolution + log1p(goldstone) * omega / tau:
-        raise ValueError("no neutral phase mode in the leading 2C spectrum")
-    # When a second multiplier coalesces with the phase mode, neither line
-    # can establish transverse decay. A separately resolved instability
-    # remains observable even when the phase is below the requested cutoff.
+    lower = log1p(-goldstone) * (omega / tau) - resolution
+    upper = log1p(goldstone) * (omega / tau) + resolution
+    nearest = min(distances)
+    required = len(exponents) == 2 * active_nodes or min(x for x, _ in exponents) < lower
+    matches = nearest <= phase_tol and abs(nearest - goldstone) <= 128 * ulp(1.0)
+    if nearest + 128 * ulp(1.0) < goldstone or (required and not matches):
+        raise ValueError("the leading spectrum contradicts the 2C phase certificate")
+    # The phase tolerance is an acceptance threshold, not a frequency
+    # resolution. A distinct unstable mode can also lie inside that disk.
     rates = [
-        real for (real, _), d in zip(exponents, distances, strict=True) if d > phase_tol
+        real for (real, _), d in zip(exponents, distances, strict=True)
+        if d > phase_tol or real > upper
     ]
+    phases = len(exponents) - len(rates)
     transverse = max(rates, default=None)
-    if len(phases) > 1 and (transverse is None or transverse <= resolution):
+    if (not matches or phases != 1) and (transverse is None or transverse <= resolution):
         transverse = None
     sign = "near_neutral"
     if transverse is not None:
         if transverse > resolution:
             sign = "positive"
-        elif transverse < -resolution and len(phases) == 1:
+        elif transverse < -resolution:
             sign = "negative"
     return replace(
         sample,

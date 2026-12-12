@@ -398,6 +398,7 @@ def _write_dc_branch(folder):
             leading_exponent_sign="positive" if mu > 0 else "near_neutral",
             goldstone_multiplier_distance=0.0,
             orbit_relative_gilbert_residual=1e-10,
+            active_node_count=2,
         )
     (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     (folder / "spectra.jsonl").write_text(
@@ -494,6 +495,51 @@ def test_dc_stability_rejects_mismatched_orbit_and_phase_data(tmp_path, change):
     )
     with pytest.raises(ValueError):
         floquet_stability_crossings(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("second", "nodes", "accepted"),
+    [
+        (-2.0e7, 2, False),  # A decaying mode could not rank above the phase mode.
+        (1.0e6, 1, False),  # A complete two-mode spectrum must contain the phase.
+        (1.0e6, 2, True),  # The leading pair can both be unstable in four dimensions.
+        (120.0, 2, True),  # A resolved positive rate inside the user's phase tolerance.
+    ],
+)
+def test_dc_phase_may_only_fall_below_a_truncated_leading_set(tmp_path, second, nodes, accepted):
+    records = _write_dc_branch(tmp_path)
+    row = records[-1]
+    result = row["analysis"]
+    w = row["pump_angular_frequency_rad_s"]
+    result["active_node_count"] = nodes
+    result["exponents_per_s"][1] = [second, 0.0]
+    result["multipliers"][1] = [math.exp(second * math.tau / w), 0.0]
+    (tmp_path / "spectra.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8"
+    )
+    if accepted:
+        (event,) = floquet_stability_crossings(tmp_path)
+        assert event.after.transverse_growth_per_s == 1.0e7
+    else:
+        with pytest.raises(ValueError, match="phase"):
+            floquet_stability_crossings(tmp_path)
+
+
+def test_dc_resolved_growth_remains_visible_inside_phase_acceptance_disk(tmp_path):
+    records = _write_dc_branch(tmp_path)
+    row = records[-1]
+    result = row["analysis"]
+    w = row["pump_angular_frequency_rad_s"]
+    growth = 120.0
+    rho = math.exp(growth * math.tau / w)
+    assert 0.0 < rho - 1.0 < 1e-6 and growth > result["growth_sign_resolution_per_s"]
+    result["exponents_per_s"][0][0] = result["max_growth_per_s"] = growth
+    result["multipliers"][0][0] = rho
+    (tmp_path / "spectra.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8"
+    )
+    (event,) = floquet_stability_crossings(tmp_path)
+    assert event.after.transverse_growth_per_s == growth
 
 
 def test_dc_crossing_honors_explicit_sparse_last_and_single_selection(tmp_path):

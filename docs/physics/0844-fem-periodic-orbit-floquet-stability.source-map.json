@@ -987,7 +987,7 @@
       "id": "dc-growth",
       "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
       "symbol": "_dc_sample",
-      "responsibility": "Określa znak wzrostu poprzecznego z uwzględnieniem modu przesunięcia czasu."
+      "responsibility": "Weryfikuje położenie modu przesunięcia czasu w zwróconym widmie i określa znak wzrostu poprzecznego."
     },
     {
       "id": "peak-residual",

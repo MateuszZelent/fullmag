@@ -323,6 +323,30 @@ fn decode_floquet_spectrum(
         .max(cert.relative_gilbert_residual);
     let (leading_exponent_sign, growth_sign_resolution_per_s) =
         classify_growth_sign(max_growth_per_s, options.angular_frequency_rad_s, error);
+    if matches!(options.kind, FloquetOrbitKind::AutoOscillator { .. }) {
+        let phase_distance = cert.goldstone_multiplier_distance;
+        // The certificate takes the minimum over the full spectrum. It
+        // may fall outside a truncated set of unstable modes, but must be
+        // present if even the slowest rate compatible with |rho - 1|
+        // exceeds the last emitted rate by more than the sign resolution.
+        let lower = (-phase_distance).ln_1p()
+            * (options.angular_frequency_rad_s / std::f64::consts::TAU)
+            - growth_sign_resolution_per_s;
+        let required = u64::from(options.num_exponents) == tangent_dof
+            || exponents_per_s.iter().any(|pair| pair[0] < lower);
+        let nearest = rho
+            .chunks_exact(2)
+            .map(|pair| (pair[0] - 1.0).hypot(pair[1]))
+            .fold(f64::INFINITY, f64::min);
+        let tolerance = 128.0 * f64::EPSILON;
+        let matches = nearest <= options.goldstone_multiplier_tol
+            && (nearest - phase_distance).abs() <= tolerance;
+        if nearest + tolerance < phase_distance || (required && !matches) {
+            return Err(floquet_error(
+                "Leading native 2C spectrum contradicts its phase certificate",
+            ));
+        }
+    }
     Ok(FloquetSpectrum {
         exponents_per_s,
         multipliers,
@@ -418,6 +442,36 @@ mod tests {
             decode_floquet_spectrum(input, FloquetSector::Volume, 1, c, &mu, &rho)
         };
         assert!(dc_decode(&dc, &with_torque).is_ok());
+        // A complete spectrum must include the phase. A leading subset
+        // can omit it only if no clearly slower mode has been returned.
+        let check_phase = |second: f64, nodes: u64| {
+            let certificate = Certificate {
+                active_node_count: nodes,
+                complex_matrix_dimension: 10 * nodes,
+                field_sample_count: 9 * (1 + 4 * nodes),
+                ..with_torque
+            };
+            decode_floquet_spectrum(
+                &dc,
+                FloquetSector::Volume,
+                nodes,
+                &certificate,
+                &[0.2, 0.0, second, 0.0],
+                &[0.2_f64.exp(), 0.0, second.exp(), 0.0],
+            )
+        };
+        assert!(check_phase(-0.15, 2).is_err());
+        assert!(check_phase(0.1, 1).is_err());
+        assert!(check_phase(0.1, 2).is_ok());
+        assert!(check_phase(2.0e-7, 2).is_ok());
+        assert!(dc_decode(
+            &dc,
+            &Certificate {
+                goldstone_multiplier_distance: 1.0e-7,
+                ..with_torque
+            }
+        )
+        .is_err());
         assert!(dc_decode(&dc, &cert).is_err());
         assert!(dc_decode(&options, &with_torque).is_err());
         assert!(dc_decode(
