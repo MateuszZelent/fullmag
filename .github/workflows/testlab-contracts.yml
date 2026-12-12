@@ -23,6 +23,18 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: docker build --target test --progress=plain -f "testlab/deploy/Dockerfile.$TARGET" testlab
 
+  windows-hub-readiness:
+    name: TestLab Windows Hub readiness
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Exercise Windows PowerShell updater readiness and retry
+        shell: powershell
+        run: ./testlab/deploy/windows/test-hub-readiness.ps1
+
   native-studies:
     name: TestLab FDM CPU and FEM planning
     runs-on: ubuntu-24.04
