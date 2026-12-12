@@ -15,7 +15,7 @@
  *   `build_up` = K) so `cleanup` and `fast_rpc` (`git_diff_files`, `translate_mx3`) never block behind
  *   long `docker_dev.py up` builds.
  */
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import os from "node:os";
@@ -865,7 +865,7 @@ function extractAttemptKey(job) {
   return null;
 }
 
-async function executeFastRpcJob(job, ctx) {
+export async function executeFastRpcJob(job, ctx) {
   const payload = job?.payload && typeof job.payload === "object" ? job.payload : job;
   const rpcKind = String(payload?.rpc_kind ?? job?.rpc_kind ?? "").trim();
   const claimedBy = typeof job?.claimed_by === "string" && job.claimed_by.trim() ? job.claimed_by.trim() : ctx.claimedBy;
@@ -922,37 +922,54 @@ async function executeFastRpcJob(job, ctx) {
       };
     } else if (rpcKind === "translate_mx3") {
       const mx3Source = String(payload?.mx3_source ?? "");
-      const pyPath = path.join(ctx.repoDir, "packages", "fullmag-py", "src");
-      const existingPyPath = process.env.PYTHONPATH ? `${pyPath}${path.delimiter}${process.env.PYTHONPATH}` : pyPath;
-      const bridgeRes = await new Promise((resolve) => {
-        const child = spawn("python3", ["-B", "-m", "fullmag.importers.mx3.valid_bridge"], {
-          cwd: ctx.repoDir,
-          env: { ...process.env, PYTHONPATH: existingPyPath, PYTHONUNBUFFERED: "1" },
-          stdio: ["pipe", "pipe", "pipe"],
+      const rawStudyName = payload?.study_name ?? payload?.options?.study_name;
+      const studyName =
+        typeof rawStudyName === "string" && rawStudyName.trim().length > 0
+          ? rawStudyName.trim()
+          : "mx3_import";
+      const importersPath = path.join(ctx.repoDir, "packages", "fullmag-py", "src", "fullmag", "importers");
+      const srcPath = path.join(ctx.repoDir, "packages", "fullmag-py", "src");
+      const pyPaths = [];
+      if (existsSync(importersPath)) pyPaths.push(importersPath);
+      if (existsSync(srcPath)) pyPaths.push(srcPath);
+      if (process.env.PYTHONPATH) pyPaths.push(process.env.PYTHONPATH);
+      const pythonPathEnv = pyPaths.join(path.delimiter);
+
+      const runBridgeModule = (moduleName) =>
+        new Promise((resolve) => {
+          const child = execFile(
+            "python3",
+            ["-B", "-m", moduleName, "--study-name", studyName],
+            {
+              cwd: ctx.repoDir,
+              env: {
+                ...process.env,
+                ...(pythonPathEnv ? { PYTHONPATH: pythonPathEnv } : {}),
+                PYTHONUNBUFFERED: "1",
+              },
+              timeout: 12_000,
+              maxBuffer: 4 * 1024 * 1024,
+            },
+            (err, stdout, stderr) => {
+              if (err) {
+                const code = typeof err.code === "number" ? err.code : 1;
+                resolve({
+                  exitCode: code,
+                  stdout: String(stdout || ""),
+                  stderr: String(stderr || err.message || ""),
+                });
+                return;
+              }
+              resolve({ exitCode: 0, stdout: String(stdout || ""), stderr: String(stderr || "") });
+            },
+          );
+          child.stdin?.end(mx3Source, "utf8");
         });
-        let stdout = "";
-        let stderr = "";
-        const timer = setTimeout(() => {
-          child.kill("SIGTERM");
-          setTimeout(() => child.kill("SIGKILL"), 1500).unref?.();
-        }, 14_000);
-        timer.unref?.();
-        child.stdout?.on("data", (c) => {
-          stdout += c.toString("utf8");
-        });
-        child.stderr?.on("data", (c) => {
-          stderr += c.toString("utf8");
-        });
-        child.on("close", (code) => {
-          clearTimeout(timer);
-          resolve({ exitCode: code ?? 1, stdout, stderr });
-        });
-        child.on("error", (err) => {
-          clearTimeout(timer);
-          resolve({ exitCode: 1, stdout, stderr: err.message });
-        });
-        child.stdin?.end(JSON.stringify({ mx3_source: mx3Source, options: payload?.options ?? {} }));
-      });
+
+      let bridgeRes = await runBridgeModule("mx3.valid_bridge");
+      if (bridgeRes.exitCode !== 0 && /No module named/i.test(bridgeRes.stderr)) {
+        bridgeRes = await runBridgeModule("fullmag.importers.mx3.valid_bridge");
+      }
       if (bridgeRes.exitCode !== 0) {
         throw new Error(
           `[FAST_RPC_TRANSLATE_MX3_FAILED] ${(bridgeRes.stderr || bridgeRes.stdout || `exitCode=${bridgeRes.exitCode}`).trim()}`,

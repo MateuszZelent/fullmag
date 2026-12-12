@@ -1,11 +1,20 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   ExecutionLane,
   FemAirboxConfig,
   FidelityStatusKind,
   ImporterDiagnosticItem,
+  LlgIntegratorChoice,
+  Mx3CharacteristicLengthsNm,
   Mx3ExpectExpression,
   Mx3TranslateResponse,
+  Mx3ValidBridgeOutput,
+  NumericCloseAssertion,
+  ParityCloseAssertion,
   PlannerCapabilityCell,
   RenderedVariantJobPreview,
   RenderVariantsRequest,
@@ -1300,20 +1309,35 @@ function injectMumax3SweepParam(mx3Input: string, spec: SolverExecutionSpec): st
   return `${mx3}\n`;
 }
 
-export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
+export interface AnalyzeMx3SourceOptions {
+  readonly studyName?: string;
+  readonly includeFallbackUnverifiedDiagnostic?: boolean;
+}
+
+interface AnalyzeMx3DetailedResult {
+  readonly response: Mx3TranslateResponse;
+  readonly characteristicLengthsNm: Mx3CharacteristicLengthsNm;
+}
+
+function analyzeMx3SourceDetailed(
+  mx3Source: string,
+  opts: AnalyzeMx3SourceOptions = {},
+): AnalyzeMx3DetailedResult {
   const lines = mx3Source.split(/\r?\n/);
   let grid: [number, number, number] | null = null;
   let cell: [number, number, number] | null = null;
   let msatVal = 800e3;
-  let aexVal = 13e-12;
+  let aexVal = 0.0;
   let ku1Val = 0.0;
   let anisUVal: [number, number, number] = [0, 0, 1];
   let dindVal = 0.0;
   let dbulkVal = 0.0;
+  let gammaLLVal = 1.7595e11;
+  let solverCode: number | null = null;
   let initialBExt: [number, number, number] | null = null;
   let pendingBExt: [number, number, number] | null = null;
   let enableDemag = true;
-  let initialAlpha = 0.02;
+  let initialAlpha = 0.0;
   let fixDtVal: number | null = null;
   const adaptiveRk4Issue = "FixDt=0 wymaga kroku adaptacyjnego. Wygenerowany RK4 Fullmaga obsługuje wyłącznie krok stały.";
   let stepIssue: string | null = null;
@@ -1498,7 +1522,11 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     }
     if (/^SetSolver\s*\(/i.test(stripped)) {
       const mode = extractCallInner(stripped.replace(/;$/, ""), /^SetSolver\s*\(/i);
-      if (mode && parseSimpleNumberExpr(mode, scalarVars) === 4 && fixDtVal === null && !stepIssue) {
+      const parsedMode = mode ? parseSimpleNumberExpr(mode, scalarVars) : null;
+      if (parsedMode !== null && Number.isFinite(parsedMode)) {
+        solverCode = Math.round(parsedMode);
+      }
+      if (parsedMode === 4 && fixDtVal === null && !stepIssue) {
         stepIssue = adaptiveRk4Issue;
       }
       continue;
@@ -1543,6 +1571,13 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
           scalarVars.set(lhsLower, parsed);
         } else {
           recordUnsupportedExpr(lineNo, "Aex", "unsupported_numeric_expression", rhs, `${aexVal}`);
+        }
+      } else if (op === "=" && lhsLower === "gammall") {
+        if (numVal !== null && numVal > 0) {
+          gammaLLVal = numVal;
+          scalarVars.set(lhsLower, numVal);
+        } else {
+          recordUnsupportedExpr(lineNo, "GammaLL", "unsupported_numeric_expression", rhs, `${gammaLLVal}`);
         }
       } else if (op === "=" && lhsLower === "ku1") {
         const parsed = numVal;
@@ -1821,6 +1856,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
 
   const expectKeys = new Set(assessedExpects.filter((e) => !e.comparison_issue).map((e) => e.observable_key));
   const anisenergy = expectKeys.has("energy_ratio_R");
+  const studySlug = opts.studyName?.trim() || "mx3_translated_study";
   const outLines: string[] = [
     '"""Auto-translated Fullmag physical study from MuMax3 (.mx3).',
     "",
@@ -1828,10 +1864,10 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     `domain: ${formatScaledNumber(lx)} x ${formatScaledNumber(ly)} x ${formatScaledNumber(lz)} m.`,
     '"""',
     "",
-    ...(anisenergy ? ["import math"] : []),
+    "import math",
     "import fullmag as fm",
     "",
-    'study = fm.study("mx3_translated_study")',
+    `study = fm.study(${pyStringLiteral(studySlug)})`,
     'study.engine("fdm")',
     'study.device("auto", precision="double")',
     'study.mode("strict")',
@@ -1846,7 +1882,9 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     "",
     `film = study.geometry(fm.Box(${formatScaledNumber(lx)}, ${formatScaledNumber(ly)}, ${formatScaledNumber(lz)}), name="film")`,
     `film.Ms = ${formatScaledNumber(msatVal)}`,
-    `film.Aex = ${formatScaledNumber(aexVal)}`,
+    aexVal > 0
+      ? `film.Aex = ${formatScaledNumber(aexVal)}`
+      : "film.Aex = 1e-12  # placeholder required by Material; exchange disabled",
   ];
 
   if (ku1Val !== 0.0) {
@@ -1870,18 +1908,43 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       `study.b_ext(${formatScaledNumber(initialBExt[0])}, ${formatScaledNumber(initialBExt[1])}, ${formatScaledNumber(initialBExt[2])})`,
     );
   }
-  outLines.push("study.exchange()");
+  if (aexVal > 0) {
+    outLines.push("study.exchange()");
+  } else {
+    outLines.push("study.disable_exchange()");
+  }
   if (enableDemag) {
     outLines.push("study.demag()");
   } else {
     outLines.push("study.disable_demag()");
   }
 
-  // Use the reference study's RK4 step only when MuMax3 leaves the step unspecified.
+  // Use the reference study's RK4 step only when anisenergy leaves the step unspecified.
   let configuredFixDt = effectiveStages[0]!.fixDt ?? (anisenergy ? 20e-15 : null);
-  const initialTimestep = configuredFixDt === null ? "" : ", fix_dt=" + formatScaledNumber(configuredFixDt);
-  const gamma = anisenergy ? ", gamma=1.7595e11 * 4e-7 * math.pi" : "";
-  outLines.push('study.solver(integrator="rk4"' + initialTimestep + gamma + ')');
+  const resolvedIntegrator: LlgIntegratorChoice =
+    solverCode === 2
+      ? configuredFixDt !== null
+        ? "heun"
+        : "rk23"
+      : solverCode === 3
+        ? "rk23"
+        : solverCode === 4
+          ? "rk4"
+          : solverCode === 5
+            ? "rk45"
+            : anisenergy && effectiveStages[0]!.fixDt === null
+              ? "rk4"
+              : "rk45";
+  const initialTimestep =
+    configuredFixDt !== null
+      ? ", fix_dt=" + formatScaledNumber(configuredFixDt)
+      : resolvedIntegrator === "rk45" || resolvedIntegrator === "rk23"
+        ? ", max_err=1e-5, dt_max=1e-11"
+        : "";
+  const gammaLLText =
+    Math.abs(gammaLLVal - 1.7595e11) <= 1e-3 ? "1.7595e11" : formatScaledNumber(gammaLLVal);
+  const gamma = `, gamma=${gammaLLText} * 4e-7 * math.pi`;
+  outLines.push(`study.solver(integrator="${resolvedIntegrator}"${initialTimestep}${gamma})`);
 
   const saveEvery = tableAutoSaveS ?? (anisenergy ? 1e-12 : 20.0e-12);
   outLines.push("");
@@ -1889,7 +1952,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   if (ku1Val !== 0.0 || expectKeys.has("e_ani_final")) {
     outLines.push(`study.save("E_ani", every=${formatScaledNumber(saveEvery)})`);
   }
-  if (expectKeys.has("e_ex_final")) {
+  if (aexVal > 0 && expectKeys.has("e_ex_final")) {
     outLines.push(`study.save("E_ex", every=${formatScaledNumber(saveEvery)})`);
   }
   if (enableDemag && expectKeys.has("e_demag_final")) {
@@ -1956,6 +2019,16 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     }
   }
 
+  if (opts.includeFallbackUnverifiedDiagnostic) {
+    diagnostics.push({
+      code: "STATIC_FALLBACK_UNVERIFIED",
+      construct: "static_analyzer_fallback",
+      message:
+        "Translacja wykonana w trybie podglądu offline (static_analyzer) bez natywnego mostka AST Pythona fullmag.importers.mx3 — zablokowana przed kwalifikacją.",
+      severity: "unsupported",
+    });
+  }
+
   const studyPy = `${outLines.join("\n")}\n`;
   const femStudyPy = generateVariantScript(studyPy, {
     engine: "fullmag",
@@ -1965,23 +2038,407 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     execution_mode: "strict",
     fem_demag: enableDemag ? "poisson_robin" : "auto",
     fem_airbox: enableDemag ? { ...DEFAULT_AIRBOX, mode: "auto" } : null,
-    integrator: "rk4",
+    integrator: resolvedIntegrator,
   });
 
-  const fidelityStatus: FidelityStatusKind =
-    diagnostics.length > 0 ? "warning" : "verified";
+  const fidelityStatus: FidelityStatusKind = opts.includeFallbackUnverifiedDiagnostic
+    ? "blocked_by_fidelity"
+    : diagnostics.length > 0
+      ? "warning"
+      : "verified";
+
+  const mu0 = 4 * Math.PI * 1e-7;
+  const lExNm =
+    msatVal > 0 && aexVal > 0 ? Math.sqrt((2 * aexVal) / (mu0 * msatVal * msatVal)) * 1e9 : null;
+  const deltaWNm = Math.abs(ku1Val) > 0 && aexVal > 0 ? Math.sqrt(aexVal / Math.abs(ku1Val)) * 1e9 : null;
 
   return {
-    translator_source: "static_analyzer",
-    study_py: studyPy,
-    fem_study_py: femStudyPy,
-    diagnostics,
-    fidelity_status: fidelityStatus,
-    extracted_expects: assessedExpects,
-    detected_grid: grid,
-    detected_cell_m: cell,
-    stages_detected: effectiveStages.length,
+    response: {
+      translator_source: "static_analyzer",
+      study_py: studyPy,
+      fem_study_py: femStudyPy,
+      diagnostics,
+      fidelity_status: fidelityStatus,
+      extracted_expects: assessedExpects,
+      detected_grid: grid,
+      detected_cell_m: cell,
+      stages_detected: effectiveStages.length,
+    },
+    characteristicLengthsNm: {
+      l_ex_nm: lExNm,
+      delta_w_nm: deltaWNm,
+    },
   };
+}
+
+export function analyzeMx3Source(
+  mx3Source: string,
+  opts: AnalyzeMx3SourceOptions = {},
+): Mx3TranslateResponse {
+  return analyzeMx3SourceDetailed(mx3Source, opts).response;
+}
+
+const HETEROGENEOUS_MS_OBSERVABLE_REMAP: Readonly<Record<string, string>> = {
+  mx_final: "mx_volume_weighted",
+  my_final: "my_volume_weighted",
+  mz_final: "mz_volume_weighted",
+};
+
+function remapHeterogeneousMsObservableKey(key: string, heterogeneousMs: boolean): string {
+  if (!heterogeneousMs) return key;
+  return HETEROGENEOUS_MS_OBSERVABLE_REMAP[key] ?? key;
+}
+
+function generateFemPreviewFromCanonicalScript(canonicalStudyPy: string): string | null {
+  if (!/\bfm\.study\s*\(/.test(canonicalStudyPy)) return null;
+  const studyMatch = canonicalStudyPy.match(/^\s*([A-Za-z_]\w*)\s*=\s*fm\.study\s*\(/m);
+  const studyVar = studyMatch?.[1] ?? "study";
+  const demagDisabled = isDemagExplicitlyDisabled(canonicalStudyPy, studyVar);
+  return generateVariantScript(canonicalStudyPy, {
+    engine: "fullmag",
+    discretization: "fem",
+    device: "gpu",
+    precision: "double",
+    execution_mode: "strict",
+    fem_demag: demagDisabled ? "auto" : "poisson_robin",
+    fem_airbox: demagDisabled ? null : { ...DEFAULT_AIRBOX, mode: "auto" },
+  });
+}
+
+function deriveBridgeFidelityStatus(
+  diagnostics: readonly ImporterDiagnosticItem[],
+): FidelityStatusKind {
+  if (diagnostics.some((d) => d.severity === "unsupported" || d.severity === "diverged")) {
+    return "blocked_by_fidelity";
+  }
+  if (diagnostics.length > 0) {
+    return "warning";
+  }
+  return "verified";
+}
+
+function normalizeMx3BridgeOutput(raw: Mx3ValidBridgeOutput): Mx3ValidBridgeOutput {
+  const heterogeneousMs = Boolean(raw.heterogeneous_ms);
+  const diagnostics = Array.isArray(raw.fidelity_diagnostics) ? raw.fidelity_diagnostics : [];
+  const extractedExpects = (Array.isArray(raw.extracted_expects) ? raw.extracted_expects : []).map(
+    (ex): Mx3ExpectExpression => {
+      if (!ex.observable_key || !heterogeneousMs) return ex;
+      const mappedKey = remapHeterogeneousMsObservableKey(ex.observable_key, true);
+      return mappedKey === ex.observable_key ? ex : { ...ex, observable_key: mappedKey };
+    },
+  );
+  const femScript =
+    raw.fem_python_script !== undefined
+      ? raw.fem_python_script
+      : generateFemPreviewFromCanonicalScript(raw.canonical_python_script);
+  return {
+    ...raw,
+    fem_python_script: femScript,
+    extracted_expects: extractedExpects,
+    fidelity_diagnostics: diagnostics,
+    fidelity_status: raw.fidelity_status ?? deriveBridgeFidelityStatus(diagnostics),
+    heterogeneous_ms: heterogeneousMs,
+  };
+}
+
+function resolveFullmagRepoRootForBridge(explicitRoot?: string | null): string | null {
+  const candidates: string[] = [];
+  if (explicitRoot && explicitRoot.trim()) {
+    candidates.push(path.resolve(explicitRoot.trim()));
+  }
+  if (process.env.FULLMAG_MAIN_REPO && process.env.FULLMAG_MAIN_REPO.trim()) {
+    candidates.push(path.resolve(process.env.FULLMAG_MAIN_REPO.trim()));
+  }
+  let cursor = path.dirname(fileURLToPath(import.meta.url));
+  for (let depth = 0; depth < 7; depth += 1) {
+    candidates.push(cursor);
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  for (const cand of candidates) {
+    if (
+      existsSync(
+        path.join(cand, "packages", "fullmag-py", "src", "fullmag", "importers", "mx3", "valid_bridge.py"),
+      )
+    ) {
+      return cand;
+    }
+  }
+  return null;
+}
+
+function execLocalPythonBridgeModule(params: {
+  readonly pythonBin: string;
+  readonly moduleName: string;
+  readonly studyName: string;
+  readonly mx3Source: string;
+  readonly cwd: string;
+  readonly pythonPath: string;
+}): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
+  return new Promise((resolve) => {
+    const child = execFile(
+      params.pythonBin,
+      ["-B", "-m", params.moduleName, "--study-name", params.studyName],
+      {
+        cwd: params.cwd,
+        env: {
+          ...process.env,
+          ...(params.pythonPath ? { PYTHONPATH: params.pythonPath } : {}),
+          PYTHONUNBUFFERED: "1",
+        },
+        timeout: 12_000,
+        maxBuffer: 4 * 1024 * 1024,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const code = typeof (err as NodeJS.ErrnoException).code === "number" ? Number(err.code) : 1;
+          resolve({
+            exitCode: code,
+            stdout: String(stdout ?? ""),
+            stderr: String(stderr ?? err.message ?? ""),
+          });
+          return;
+        }
+        resolve({
+          exitCode: 0,
+          stdout: String(stdout ?? ""),
+          stderr: String(stderr ?? ""),
+        });
+      },
+    );
+    child.stdin?.end(params.mx3Source, "utf8");
+  });
+}
+
+export interface TranslateMx3AstBridgeOptions {
+  readonly studyName?: string;
+  readonly dispatchFastRpc?: (payload: {
+    rpc_kind: "translate_mx3";
+    mx3_source: string;
+    study_name?: string;
+  }) => Promise<Mx3ValidBridgeOutput | null>;
+  readonly pythonExecutable?: string | null;
+  readonly repoRoot?: string | null;
+}
+
+export async function translateMx3WithAstBridge(
+  mx3Source: string,
+  opts: TranslateMx3AstBridgeOptions = {},
+): Promise<Mx3ValidBridgeOutput> {
+  const studyName = opts.studyName?.trim() || "mx3_import";
+
+  // 1. Local Python AST bridge (`mx3.valid_bridge` for stdlib-only hosts, falling back to installed `fullmag.importers.mx3.valid_bridge`)
+  if (opts.pythonExecutable !== null) {
+    const pythonBin = opts.pythonExecutable?.trim() || "python3";
+    const repoRoot = resolveFullmagRepoRootForBridge(opts.repoRoot);
+    const pyPaths: string[] = [];
+    if (repoRoot) {
+      const importersDir = path.join(repoRoot, "packages", "fullmag-py", "src", "fullmag", "importers");
+      const srcDir = path.join(repoRoot, "packages", "fullmag-py", "src");
+      if (existsSync(importersDir)) pyPaths.push(importersDir);
+      if (existsSync(srcDir)) pyPaths.push(srcDir);
+    }
+    if (process.env.PYTHONPATH) {
+      pyPaths.push(process.env.PYTHONPATH);
+    }
+    const pythonPath = pyPaths.join(path.delimiter);
+    const cwd = repoRoot ?? process.cwd();
+
+    let localRes = await execLocalPythonBridgeModule({
+      pythonBin,
+      moduleName: "mx3.valid_bridge",
+      studyName,
+      mx3Source,
+      cwd,
+      pythonPath,
+    });
+    if (localRes.exitCode !== 0 && /No module named/i.test(localRes.stderr)) {
+      localRes = await execLocalPythonBridgeModule({
+        pythonBin,
+        moduleName: "fullmag.importers.mx3.valid_bridge",
+        studyName,
+        mx3Source,
+        cwd,
+        pythonPath,
+      });
+    }
+    if (localRes.exitCode === 0 && localRes.stdout.trim()) {
+      try {
+        const parsed = JSON.parse(localRes.stdout) as Mx3ValidBridgeOutput;
+        if (parsed && typeof parsed.canonical_python_script === "string") {
+          return normalizeMx3BridgeOutput(parsed);
+        }
+      } catch {
+        // Fall through to fast_rpc / static fallback
+      }
+    }
+  }
+
+  // 2. Provisioner outbound long-poll `fast_rpc` (`rpc_kind: "translate_mx3"`)
+  if (typeof opts.dispatchFastRpc === "function") {
+    try {
+      const rpcRes = await opts.dispatchFastRpc({
+        rpc_kind: "translate_mx3",
+        mx3_source: mx3Source,
+        ...(opts.studyName ? { study_name: studyName } : {}),
+      });
+      if (rpcRes && typeof rpcRes.canonical_python_script === "string") {
+        return normalizeMx3BridgeOutput(rpcRes);
+      }
+    } catch {
+      // Fall through to offline static fallback
+    }
+  }
+
+  // 3. Offline static analyzer fallback (explicitly marked `STATIC_FALLBACK_UNVERIFIED` -> `blocked_by_fidelity`)
+  const detailed = analyzeMx3SourceDetailed(mx3Source, {
+    ...(opts.studyName ? { studyName } : {}),
+    includeFallbackUnverifiedDiagnostic: true,
+  });
+  return {
+    translator_source: "static_analyzer",
+    canonical_python_script: detailed.response.study_py,
+    fem_python_script: detailed.response.fem_study_py ?? null,
+    extracted_expects: detailed.response.extracted_expects,
+    fidelity_diagnostics: detailed.response.diagnostics,
+    fidelity_status: detailed.response.fidelity_status,
+    geometry_summary: {
+      grid_size: detailed.response.detected_grid,
+      cell_size_m: detailed.response.detected_cell_m,
+      stages_detected: detailed.response.stages_detected,
+    },
+    characteristic_lengths_nm: detailed.characteristicLengthsNm,
+    heterogeneous_ms: false,
+  };
+}
+
+function asNumericTriple(val: unknown): readonly [number, number, number] | null {
+  if (
+    Array.isArray(val) &&
+    val.length === 3 &&
+    val.every((item) => typeof item === "number" && Number.isFinite(item))
+  ) {
+    return [val[0] as number, val[1] as number, val[2] as number];
+  }
+  return null;
+}
+
+export function bridgeOutputToTranslateResponse(
+  bridge: Mx3ValidBridgeOutput,
+): Mx3TranslateResponse {
+  const normalized = normalizeMx3BridgeOutput(bridge);
+  const geom = (normalized.geometry_summary ?? {}) as Record<string, unknown>;
+  const stagesDetected =
+    typeof geom.stages_detected === "number" && Number.isFinite(geom.stages_detected)
+      ? Math.max(0, Math.round(geom.stages_detected))
+      : 0;
+  return {
+    translator_source: normalized.translator_source,
+    study_py: normalized.canonical_python_script,
+    ...(normalized.fem_python_script ? { fem_study_py: normalized.fem_python_script } : {}),
+    diagnostics: normalized.fidelity_diagnostics,
+    fidelity_status:
+      normalized.fidelity_status ?? deriveBridgeFidelityStatus(normalized.fidelity_diagnostics),
+    extracted_expects: normalized.extracted_expects,
+    detected_grid: asNumericTriple(geom.grid_size),
+    detected_cell_m: asNumericTriple(geom.cell_size_m),
+    stages_detected: stagesDetected,
+  };
+}
+
+export function buildAssertionsFromMx3BridgeOutput(
+  bridge: Pick<Mx3ValidBridgeOutput, "extracted_expects" | "heterogeneous_ms">,
+  opts: {
+    readonly stepId?: string;
+    readonly mode?: "numeric" | "oracle_mumax3";
+  } = {},
+): (NumericCloseAssertion | ParityCloseAssertion)[] {
+  const stepId = opts.stepId?.trim() || "solve";
+  const mode = opts.mode ?? "numeric";
+  const heterogeneousMs = Boolean(bridge.heterogeneous_ms);
+  const usedIds = new Set<string>();
+
+  const allocateId = (base: string, line?: number | null, idx = 0): string => {
+    const clean = base.replace(/[^a-zA-Z0-9_.-]+/g, "_").replace(/^_+|_+$/g, "") || "metric";
+    if (!usedIds.has(clean)) {
+      usedIds.add(clean);
+      return clean;
+    }
+    if (line != null && Number.isFinite(line)) {
+      const withLine = `${clean}_l${Math.round(line)}`;
+      if (!usedIds.has(withLine)) {
+        usedIds.add(withLine);
+        return withLine;
+      }
+    }
+    let n = idx + 1;
+    while (usedIds.has(`${clean}_${n}`)) n += 1;
+    const id = `${clean}_${n}`;
+    usedIds.add(id);
+    return id;
+  };
+
+  const validExpects = (bridge.extracted_expects ?? []).filter((ex) => {
+    if (ex.comparison_issue) return false;
+    if (!ex.observable_key?.trim() || !ex.unit?.trim()) return false;
+    if (ex.tolerance == null || !Number.isFinite(ex.tolerance) || ex.tolerance < 0) return false;
+    if (mode === "numeric" && (ex.expected_value == null || !Number.isFinite(ex.expected_value))) {
+      return false;
+    }
+    return true;
+  });
+
+  if (validExpects.length === 0 && mode === "oracle_mumax3") {
+    const magFields = heterogeneousMs
+      ? (["mx_volume_weighted", "my_volume_weighted", "mz_volume_weighted"] as const)
+      : (["mx_final", "my_final", "mz_final"] as const);
+    return magFields.map((field) => ({
+      assertion_id: allocateId(field),
+      step_id: stepId,
+      kind: "parity.close" as const,
+      actual: { artifact: "observables.json", field },
+      baseline: { source: "oracle_mumax3" as const, field },
+      atol: 1e-3,
+      rtol: 0,
+      unit: "1",
+      description: `Parytet ${field} względem MuMax3 Oracle`,
+    }));
+  }
+
+  return validExpects.map((ex, index) => {
+    const field = remapHeterogeneousMsObservableKey(ex.observable_key!.trim(), heterogeneousMs);
+    const assertionId = allocateId(field, ex.line, index);
+    const atol = Number(ex.tolerance);
+    const unit = ex.unit!.trim();
+    if (mode === "oracle_mumax3") {
+      return {
+        assertion_id: assertionId,
+        step_id: stepId,
+        kind: "parity.close" as const,
+        actual: { artifact: "observables.json", field },
+        baseline: { source: "oracle_mumax3" as const, field },
+        atol,
+        rtol: 0,
+        unit,
+        ...(ex.line != null ? { source_line: ex.line } : {}),
+        description: `Parytet ${field} względem MuMax3 Oracle`,
+      };
+    }
+    return {
+      assertion_id: assertionId,
+      step_id: stepId,
+      kind: "numeric.close" as const,
+      actual: { artifact: "observables.json", field },
+      reference: { field },
+      expected_value: Number(ex.expected_value),
+      atol,
+      rtol: 0,
+      unit,
+      ...(ex.line != null ? { source_line: ex.line } : {}),
+      description: `Wykryto z reference.mx3:${ex.line} (${ex.label})`,
+    };
+  });
 }
 
 function stripPythonInlineComment(line: string): string {
@@ -2758,12 +3215,15 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
       }
 
       const realization = airbox.boundary ?? demagStrategy ?? "poisson_robin";
+      const hasExplicitExchange = new RegExp(`^\\s*${studyVar}\\.exchange\\s*\\(`, "m").test(code);
       code = replaceOrInsertCall(
         code,
         new RegExp(`^\\s*${studyVar}\\.demag\\s*\\(`),
         `${studyVar}.demag(realization=${pyStringLiteral(realization)})`,
-        new RegExp(`^\\s*${studyVar}\\.exchange\\s*\\(`),
-        "after",
+        hasExplicitExchange
+          ? new RegExp(`^\\s*${studyVar}\\.exchange\\s*\\(`)
+          : new RegExp(`^\\s*${studyVar}\\.solver\\s*\\(`),
+        hasExplicitExchange ? "after" : "before",
       );
       code = replaceOrInsertCall(
         code,
@@ -2934,12 +3394,15 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
           demagStrategy === "fredkin_koehler"
             ? "fredkin_koehler"
             : (airbox?.boundary ?? demagStrategy ?? "poisson_robin");
+        const hasExplicitExchange = new RegExp(`^\\s*${studyVar}\\.exchange\\s*\\(`, "m").test(code);
         code = replaceOrInsertCall(
           code,
           new RegExp(`^\\s*${studyVar}\\.demag\\s*\\(`),
           `${studyVar}.demag(realization=${pyStringLiteral(realization)})`,
-          new RegExp(`^\\s*${studyVar}\\.exchange\\s*\\(`),
-          "after",
+          hasExplicitExchange
+            ? new RegExp(`^\\s*${studyVar}\\.exchange\\s*\\(`)
+            : new RegExp(`^\\s*${studyVar}\\.solver\\s*\\(`),
+          hasExplicitExchange ? "after" : "before",
         );
         if (airbox) {
           code = replaceOrInsertCall(

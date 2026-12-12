@@ -15,6 +15,7 @@ import {
   type DeclarativeCatalogEntry,
   type DraftCriteriaEvalRequest,
   type ExecutionLane,
+  type Mx3ValidBridgeOutput,
   type PortalStreamMessage,
   type ProvisionerCheckoutInfo,
   type ProvisionJobLane,
@@ -46,6 +47,7 @@ import {
 } from "@testlab/contracts";
 import {
   analyzeMx3Source,
+  bridgeOutputToTranslateResponse,
   evaluateReleaseQualification,
   ForbiddenError,
   getPlannerCapabilityMatrix,
@@ -56,6 +58,7 @@ import {
   signReleaseQualificationReceipt,
   TestLabError,
   TestLabStore,
+  translateMx3WithAstBridge,
   ValidationError,
   type EnqueueRunInput,
 } from "@testlab/orchestration";
@@ -2411,7 +2414,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           }
 
           if (method === "POST" && pathname === "/api/studies/translate-mx3") {
-            const body = await readJsonBody<{ mx3_source?: unknown }>(req);
+            const body = await readJsonBody<{ mx3_source?: unknown; study_name?: unknown }>(req);
             if (typeof body.mx3_source !== "string" || body.mx3_source.trim().length === 0) {
               throw new ValidationError("Pole mx3_source musi być niepustym tekstem skryptu MuMax3.", [
                 { field: "mx3_source", code: "EMPTY_MX3_SOURCE", message: "Wklej treść skryptu .mx3." },
@@ -2420,8 +2423,26 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             if (Buffer.byteLength(body.mx3_source, "utf8") > 512 * 1024) {
               throw new ValidationError("Skrypt .mx3 przekracza limit 512 KiB.");
             }
-            const translation = analyzeMx3Source(body.mx3_source);
-            sendJson(res, 200, { translation });
+            const studyName =
+              typeof body.study_name === "string" && body.study_name.trim().length > 0
+                ? body.study_name.trim()
+                : undefined;
+            const bridgeOutput = await translateMx3WithAstBridge(body.mx3_source, {
+              ...(studyName ? { studyName } : {}),
+              dispatchFastRpc: async (rpcPayload) => {
+                const onlineNode = store.listRunnerNodes().find((n) => n.status === "online");
+                if (!onlineNode) return null;
+                const raw = await dispatchFastRpcToProvisioner(store, {
+                  nodeId: onlineNode.node_id,
+                  rpcKind: "translate_mx3",
+                  payload: rpcPayload,
+                  timeoutMs: 15_000,
+                });
+                return raw as unknown as Mx3ValidBridgeOutput;
+              },
+            });
+            const translation = bridgeOutputToTranslateResponse(bridgeOutput);
+            sendJson(res, 200, { translation, bridge: bridgeOutput });
             return;
           }
 

@@ -64,19 +64,23 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       assert.equal(trRes.status, 200);
       const trBody = (await trRes.json()) as {
         translation: {
+          translator_source?: string;
           study_py: string;
           fem_study_py?: string;
-          diagnostics: Array<{ symbol: string; line: number }>;
+          diagnostics: Array<{ symbol?: string; line?: number; severity: string }>;
           fidelity_status: string;
         };
       };
-      assert.equal(trBody.translation.fidelity_status, "verified");
-      assert.deepEqual(trBody.translation.diagnostics, []);
-      assert.match(trBody.translation.study_py, /FIDELITY FIX/);
+      assert.equal(trBody.translation.translator_source, "fullmag_importer");
+      assert.ok(
+        !trBody.translation.diagnostics.some((d) => d.severity === "unsupported"),
+        `unexpected unsupported diagnostics: ${JSON.stringify(trBody.translation.diagnostics)}`,
+      );
+      assert.match(trBody.translation.study_py, /body\.alpha = 1\.0[\s\S]*body\.alpha = 0\.0/);
       assert.ok(trBody.translation.fem_study_py, "expected fem_study_py from /api/studies/translate-mx3");
       assert.match(trBody.translation.fem_study_py!, /study\.engine\("fem"\)/);
       assert.match(trBody.translation.fem_study_py!, /study\.airbox\.auto\(True\)/);
-      assert.match(trBody.translation.fem_study_py!, /film\.mesh\.auto\(True\)/);
+      assert.match(trBody.translation.fem_study_py!, /(?:body|film)\.mesh\.auto\(True\)/);
 
       // Preserve saved manual airboxes and allow new variants to opt into automesh.
       const savedAirbox = {
@@ -129,7 +133,7 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       assert.equal(renderBody.plan.runnable_simulations, 5);
       assert.match(renderBody.plan.jobs[1]!.effective_script, /study\.engine\("fem"\)/);
       assert.match(renderBody.plan.jobs[1]!.effective_script, /study\.universe\(mode="auto"\)/);
-      assert.match(renderBody.plan.jobs[1]!.effective_script, /film\.mesh\.auto\(True\)/);
+      assert.match(renderBody.plan.jobs[1]!.effective_script, /(?:body|film)\.mesh\.auto\(True\)/);
       assert.match(renderBody.plan.jobs[1]!.effective_script, /study\.airbox\.auto\(True\)/);
       assert.doesNotMatch(renderBody.plan.jobs[1]!.effective_script, /study\.build_domain_mesh\(/);
       const legacyScript = renderBody.plan.jobs[3]!.effective_script;
