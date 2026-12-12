@@ -228,7 +228,7 @@ Kernel przyjmuje rozwiązaną geometrię i materiał, a nie ProblemIR; nie dodaj
 
 Wynik wewnętrzny zachowuje wavevector_rad_per_m bez zmiany i zwraca mody w rosnącej dodatniej częstości kątowej. Nie dopasowuje tożsamości modów pomiędzy próbkami k; śledzenie gałęzi jest osobnym algorytmem.
 
-Validation errors (błędy walidacji) odrzucają pustą albo za dużą listę warstw, złą geometrię lub materiał, nienormalizowaną równowagę, niedozwolone k albo pole przyłożone oraz niepoprawne wagi metryki. Kernel odrzuca też równowagę, której moment styczny przekracza tolerancję, sztywność bez certyfikowanej dodatniości, niehermitowskość powyżej progu zaokrągleń, nieudany rozkład Schura, nierzeczywiste widmo operatora hermitowskiego albo nierozstrzygnięty znak dodatniej częstości. Unsupported combinations obejmują GPU, FEM, anizotropię, tłumienie, DMI i siatki inne niż kształt warstwowy. Nie ma fallbacku. Wywołujący planner/runner mapuje te błędy na komunikat etapu.
+Validation errors (błędy walidacji) odrzucają pustą albo za dużą listę warstw, złą geometrię lub materiał, nienormalizowaną równowagę, niedozwolone k albo pole przyłożone oraz niepoprawne wagi metryki. Kernel odrzuca też równowagę, której moment styczny przekracza tolerancję, sztywność bez certyfikowanej dodatniości, niehermitowskość powyżej progu zaokrągleń, brak zbieżności diagonalizacji hermitowskiej, niefinitywne wartości własne albo nierozstrzygnięty znak dodatniej częstości. Unsupported combinations obejmują GPU, FEM, anizotropię, tłumienie, DMI i siatki inne niż kształt warstwowy. Nie ma fallbacku. Wywołujący planner/runner mapuje te błędy na komunikat etapu.
 
 (discrete-realization)=
 ## Realizacja dyskretna
@@ -237,7 +237,7 @@ Dla N komórek z macierze styczne mają wymiar 2N. Moduł składa kolumny jakobi
 
 Przekształcona macierz K=W^(1/2) Hlin W^(-1/2) musi być hermitowska. Defekt jest mierzony i zwracany; dopiero po przejściu skalowanego progu FP64 są sprzężone wpisy górne i dolne uśredniane. Koercywność sprawdzamy po rozkładzie Cholesky. Od ograniczenia wynikającego z odwróconego czynnika odejmujemy normę błędu rekonstrukcji i margines zaokrąglenia.
 
-Hermitowski operator częstości jest diagonalizowany zespolonym rozkładem Schura nalgebra. Wektory dodatnich częstości są przenoszone rozwiązaniem trójkątnym przez L^H, następnie przez W^(-1/2) i bazę styczną. Residuum operatora hermitowskiego i oryginalnego pencil ewolucji liczone są osobno. Ograniczenie błędu częstości wynosi ||S y - omega y||_2 / ||y||_2 dla operatora dokładnie hermitowskiego.
+Operator częstości diagonalizuje algorytm hermitowski nalgebra z redukcją trójprzekątniową i ograniczoną liczbą iteracji QR. Częstości są rzeczywiste, a residua sprawdzamy na oryginalnym operatorze zespolonym. Wektory dodatnich częstości są przenoszone rozwiązaniem trójkątnym przez L^H, następnie przez W^(-1/2) i bazę styczną. Residuum operatora hermitowskiego i oryginalnego pencil ewolucji liczone są osobno. Ograniczenie błędu częstości wynosi ||S y - omega y||_2 / ||y||_2 dla operatora dokładnie hermitowskiego.
 
 Asemblacja i pełne widmo są gęste: pamięć O(N²), praca O(N³). Dla N=128 największa macierz styczna ma wymiar 256 × 256; większe układy wymagają solvera rzadkiego lub bezmacierzowego i są odrzucane.
 

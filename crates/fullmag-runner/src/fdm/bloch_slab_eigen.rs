@@ -6,13 +6,13 @@
 use fullmag_fdm_demag::{
     BlochExchangeLayer, BlochExchangeOperator, BlochLayer, BlochOperatorError, BlochSlabOperator,
 };
-use nalgebra::{linalg::Schur, Cholesky, DMatrix, DVector};
+use nalgebra::{Cholesky, DMatrix, DVector, SymmetricEigen};
 use num_complex::Complex;
 use std::fmt;
 
 const HERMITIAN_TOLERANCE_FACTOR: f64 = 1024.0;
-const SCHUR_TOLERANCE_FACTOR: f64 = 8.0;
-const SCHUR_ITERATION_FACTOR: usize = 64;
+const EIGEN_TOLERANCE_FACTOR: f64 = 8.0;
+const EIGEN_ITERATIONS_PER_DIMENSION: usize = 64;
 const RELATIVE_MODE_RESIDUAL_LIMIT: f64 = 1.0e-9;
 
 /// Maximum active z cells handled by the dense reference eigensolver.
@@ -105,10 +105,6 @@ pub(crate) enum BlochSlabEigenError {
     EigensolverDidNotConverge {
         operator: &'static str,
     },
-    NonRealSpectrum {
-        operator: &'static str,
-        imaginary_part: f64,
-    },
     UnresolvedPositiveSpectrum {
         positive_modes: usize,
         expected: usize,
@@ -139,8 +135,7 @@ impl fmt::Display for BlochSlabEigenError {
             Self::NonHermitianStiffness { defect, tolerance } => write!(formatter, "weighted conservative Bloch stiffness is not Hermitian: defect {defect} exceeds tolerance {tolerance}"),
             Self::NonHermitianFrequencyOperator { defect, tolerance } => write!(formatter, "reduced gyrotropic frequency operator is not Hermitian: defect {defect} exceeds tolerance {tolerance}"),
             Self::NonPositiveStiffness { lower_bound_a_per_m } => write!(formatter, "conservative Bloch stiffness is not certified positive definite: lower bound {lower_bound_a_per_m} A/m"),
-            Self::EigensolverDidNotConverge { operator } => write!(formatter, "complex Schur eigensolver did not converge for {operator}"),
-            Self::NonRealSpectrum { operator, imaginary_part } => write!(formatter, "Hermitian operator {operator} produced an eigenvalue with imaginary part {imaginary_part}"),
+            Self::EigensolverDidNotConverge { operator } => write!(formatter, "Hermitian eigensolver did not converge for {operator}"),
             Self::UnresolvedPositiveSpectrum { positive_modes, expected } => write!(formatter, "stable conservative tangent spectrum has {positive_modes} resolved positive modes; expected {expected}"),
             Self::UnresolvedFrequencySign { frequency_rad_per_s, error_bound_rad_per_s } => write!(formatter, "positive-frequency sign is unresolved for {frequency_rad_per_s} ± {error_bound_rad_per_s} rad/s"),
             Self::InaccurateMode { frequency_rad_per_s, relative_error_bound, relative_pencil_residual } => write!(
@@ -407,27 +402,28 @@ pub(crate) fn solve_fdm_bloch_slab(
         });
     }
     symmetrize_hermitian(&mut frequency_operator);
-    let (schur_vectors, schur_form) =
-        hermitian_schur(&frequency_operator, "gyrotropic frequency operator")?;
+    let eigen = SymmetricEigen::try_new(
+        frequency_operator.clone(),
+        EIGEN_TOLERANCE_FACTOR * f64::EPSILON,
+        (EIGEN_ITERATIONS_PER_DIMENSION * dimension).max(256),
+    )
+    .ok_or(BlochSlabEigenError::EigensolverDidNotConverge {
+        operator: "gyrotropic frequency operator",
+    })?;
 
-    let eigenvalue_tolerance = HERMITIAN_TOLERANCE_FACTOR
-        * f64::EPSILON
-        * dimension as f64
-        * frequency_scale.max(f64::MIN_POSITIVE);
-    let mut positive_indices = Vec::new();
-    for index in 0..dimension {
-        let value = schur_form[(index, index)];
-        if value.im.abs() > eigenvalue_tolerance {
-            return Err(BlochSlabEigenError::NonRealSpectrum {
-                operator: "gyrotropic frequency operator",
-                imaginary_part: value.im,
-            });
-        }
-        if value.re > 0.0 {
-            positive_indices.push((index, value));
-        }
+    if eigen.eigenvalues.iter().any(|value| !value.is_finite()) {
+        return Err(BlochSlabEigenError::NonFiniteDerivedValue {
+            parameter: "gyrotropic frequency eigenvalue",
+        });
     }
-    positive_indices.sort_by(|left, right| left.1.re.total_cmp(&right.1.re));
+    let mut positive_indices = eigen
+        .eigenvalues
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, frequency)| frequency > 0.0)
+        .collect::<Vec<_>>();
+    positive_indices.sort_by(|left, right| left.1.total_cmp(&right.1));
     if positive_indices.len() != request.layers.len() {
         return Err(BlochSlabEigenError::UnresolvedPositiveSpectrum {
             positive_modes: positive_indices.len(),
@@ -436,28 +432,17 @@ pub(crate) fn solve_fdm_bloch_slab(
     }
 
     let mut modes = Vec::with_capacity(positive_indices.len());
-    for (eigen_index, eigenvalue) in positive_indices {
-        let frequency = eigenvalue.re;
-        let mut y = DVector::<Complex<f64>>::zeros(dimension);
-        for row in 0..dimension {
-            y[row] = schur_vectors[(row, eigen_index)];
-        }
-        let schur_product = &frequency_operator * &y;
-        let schur_residual = DVector::from_iterator(
-            dimension,
-            schur_product
-                .iter()
-                .zip(y.iter())
-                .map(|(product, eigenvector)| *product - *eigenvector * frequency),
-        );
-        let schur_residual_norm = vector_norm(&schur_residual);
+    for (eigen_index, frequency) in positive_indices {
+        let y = eigen.eigenvectors.column(eigen_index).into_owned();
+        let frequency_residual = &frequency_operator * &y - &y * Complex::new(frequency, 0.0);
+        let frequency_residual_norm = vector_norm(&frequency_residual);
         let y_norm = vector_norm(&y);
-        if !frequency.is_finite() || !schur_residual_norm.is_finite() || y_norm <= 0.0 {
+        if !frequency_residual_norm.is_finite() || !y_norm.is_finite() || y_norm <= 0.0 {
             return Err(BlochSlabEigenError::NonFiniteDerivedValue {
                 parameter: "frequency eigensolution or residual",
             });
         }
-        let frequency_error_bound = schur_residual_norm / y_norm;
+        let frequency_error_bound = frequency_residual_norm / y_norm;
         if frequency <= frequency_error_bound {
             return Err(BlochSlabEigenError::UnresolvedFrequencySign {
                 frequency_rad_per_s: frequency,
@@ -684,22 +669,6 @@ fn cholesky_inverse_frobenius_lower_bound(lower: &DMatrix<Complex<f64>>) -> f64 
     }
     let rounding_inflation = 1.0 + 64.0 * f64::EPSILON * dimension as f64;
     1.0 / (inverse_norm_squared * rounding_inflation)
-}
-
-fn hermitian_schur(
-    matrix: &DMatrix<Complex<f64>>,
-    operator: &'static str,
-) -> Result<(DMatrix<Complex<f64>>, DMatrix<Complex<f64>>), BlochSlabEigenError> {
-    let dimension = matrix.nrows();
-    let max_niter = SCHUR_ITERATION_FACTOR
-        .saturating_mul(dimension)
-        .saturating_mul(dimension)
-        .max(256);
-    let tolerance = SCHUR_TOLERANCE_FACTOR * f64::EPSILON;
-    match Schur::try_new(matrix.clone(), tolerance, max_niter) {
-        Some(decomposition) => Ok(decomposition.unpack()),
-        None => Err(BlochSlabEigenError::EigensolverDidNotConverge { operator }),
-    }
 }
 
 fn solve_lower_adjoint(
