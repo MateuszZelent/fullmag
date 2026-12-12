@@ -10,17 +10,23 @@ owner: fullmag-public-docs
 # Hysteresis
 
 (python-api-studies-hysteresis-problem-statement)=
-## Contract
-This page records the public Python authoring contract and canonical lowering for the field-sweep
-hysteresis study type (`fm.Hysteresis`, `study.stages.add_hysteresis_sweep(...)`, and
-`study.stages.add_hysteresis_branch(...)`); magnetization dynamics and settle semantics are owned by
-the dynamics and relaxation pages.
+## Sweep the applied field
+
+Use `study.stages.add_hysteresis_sweep(...)` to trace a loop or
+`add_hysteresis_branch(...)` for one branch. Choose the starting
+magnetization, field sequence and settling rule. Near a switching field,
+reduce the field step and check whether the switching point moves.
+
+For a magnetic tunnel junction, `record_electrical` and
+`per_layer_magnetization` let you compare an electrical change with the
+reversal of an individual layer. Set `dc_bias_current` in amperes. See
+{doc}`../interactions/mtj-interfaces` for the junction and circuit.
 
 (python-api-studies-hysteresis-governing-equations)=
 ## Governing equations
-Hysteresis sweeps an external field and settles the system between field points; it introduces no
-independent governing equation. Field-to-H mapping and settle physics are owned by Zeeman and
-relaxation/dynamics contracts.
+At each point, the {doc}`Zeeman term <../interactions/zeeman>` changes
+with the field. The next point starts from the previous state. See
+{doc}`relaxation` for the stopping rules at a fixed field.
 
 (python-api-studies-hysteresis-symbols-and-si-units)=
 ## Symbols and SI units
@@ -59,6 +65,10 @@ legality.
 | `Hysteresis.field_schedule` | `PiecewiseFieldSchedule \| None` | `None` | $\mathrm{mT}$ | Non-empty `FieldSegment` sequence | Piecewise multi-resolution field schedule | FEM/FDM CPU/GPU | `field_schedule` |
 | `Hysteresis.schedule_refinements` | `Sequence[FieldWindow] \| None` | `None` | $\mathrm{mT}$ | Validated `FieldWindow` list | Local static field-grid refinement windows | FEM/FDM CPU/GPU | `schedule_refinements` |
 | `Hysteresis.adaptive_refinement` | `AdaptiveRefinement \| None` | `None` | mixed | Positive pass/insertion limits and step bounds | Adaptive susceptibility/coercivity refinement | FEM/FDM CPU/GPU | `adaptive_refinement` |
+| `Hysteresis.record_electrical` | `bool` | `False` | $1$ | Boolean | Record electrical observables at field points | MTJ studies | `record_electrical` |
+| `Hysteresis.per_layer_magnetization` | `bool` | `False` | $1$ | Boolean | Record magnetization for each layer | MTJ studies | `per_layer_magnetization` |
+| `Hysteresis.dc_bias_current` | `float` | `0.0` | $\mathrm{A}$ | Finite | DC bias current during the sweep | MTJ studies | `dc_bias_current` |
+| `Hysteresis.circuit_id` | `str \| None` | `None` | $1$ | Nonempty when set | Select an external circuit | MTJ studies | `circuit_id` |
 | `Hysteresis.minor_loops` | `Sequence[MinorLoop] \| None` | `None` | $\mathrm{mT}$ | Required/validated reversal loops when `branch_mode="major_with_minor_loops"` | Minor/recoil reversal loop specifications | FEM/FDM CPU/GPU | `minor_loops` |
 
 ### Companion schedule, settle, and storage schemas
@@ -136,9 +146,9 @@ fallback.
 
 (python-api-studies-hysteresis-discrete-realization)=
 ## Discrete realization
-This page owns authoring and lowering only. Settle and dynamics realizations are documented in the
-relaxation and dynamics numerical pages, and GPU acceleration of per-point minimization is detailed
-in {ref}`numerical-methods-performance-fdm-core` and {ref}`numerical-methods-performance-fem-gpu-kernels`.
+Each field point runs the selected settling steps. For GPU minimization,
+see {ref}`numerical-methods-performance-fdm-core` and
+{ref}`numerical-methods-performance-fem-gpu-kernels`.
 
 (python-api-studies-hysteresis-implementation-mapping)=
 ## Implementation mapping
@@ -152,12 +162,11 @@ in {ref}`numerical-methods-performance-fdm-core` and {ref}`numerical-methods-per
 
 (python-api-studies-hysteresis-validation)=
 ## Validation
-Ownership tests compare this inventory with live Python signatures.
+Compare the two branches at matching fields. Check why each settling step stopped before reading off the coercive field.
 
 (python-api-studies-hysteresis-limitations)=
 ## Limitations
-Settle and storage policies are authoring contracts; executed qualification is backend-dependent
-and must be reported per lane.
+A saved loop can include points that reached the step limit. Inspect warnings at those points before interpreting a jump as switching.
 
 (python-api-studies-hysteresis-scientific-bibliography)=
 ## Scientific bibliography

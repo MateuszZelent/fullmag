@@ -1,0 +1,621 @@
+{
+  "document": {
+    "path": "public_docs/site/python-api/studies/nonlinear-orbits.md",
+    "reviewed_revision": "eba164348cbbba34bd65b6484a5f83444b19bffc",
+    "source_of_truth": "docs/physics/0842-conservative-nonlinear-spin-wave-eigenmodes.md, docs/physics/0843-driven-nonlinear-frequency-response-frc.md, docs/physics/0844-fem-periodic-orbit-floquet-stability.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "implemented",
+      "reason": "Native nonlinear orbit and Floquet stages use FEM CPU FP64."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "The planner requires FEM CPU and does not fall back from GPU."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "No native FDM periodic-orbit or Floquet plan exists."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "No native FDM periodic-orbit or Floquet plan exists."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-nonlinear-orbit-llg",
+      "symbols": [
+        "omega_drive",
+        "tau_phase",
+        "m",
+        "gamma0",
+        "H_fields"
+      ],
+      "sources": [
+        "conservative"
+      ]
+    },
+    {
+      "id": "eq-nonlinear-orbit-action",
+      "symbols": [
+        "I_action",
+        "Q_tangent",
+        "s_action",
+        "E_average"
+      ],
+      "sources": [
+        "conservative"
+      ]
+    },
+    {
+      "id": "eq-nonlinear-driven-llg",
+      "symbols": [
+        "t_period",
+        "omega_drive",
+        "m",
+        "gamma0",
+        "alpha",
+        "H_fields",
+        "h_rf",
+        "freq_phase"
+      ],
+      "sources": [
+        "driven"
+      ]
+    },
+    {
+      "id": "eq-nonlinear-floquet",
+      "symbols": [
+        "eta",
+        "A_t",
+        "mu",
+        "h_index",
+        "omega_drive",
+        "t_period",
+        "rho"
+      ],
+      "sources": [
+        "floquet"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "m",
+      "latex": "$\\mathbf m$",
+      "meaning": "Unit magnetization field",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "H_fields",
+      "latex": "$\\mathbf H_{\\mathrm{eff}}$, $\\mathbf H_{\\mathrm{stat}}$",
+      "meaning": "Effective and static magnetic field",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "h_rf",
+      "latex": "$\\mathbf h_{\\mathrm c}$, $\\mathbf h_{\\mathrm s}$",
+      "meaning": "Cosine and sine RF-field amplitudes",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "gamma0",
+      "latex": "$\\gamma_0$",
+      "meaning": "Positive gyromagnetic ratio for fields in A/m",
+      "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"
+    },
+    {
+      "id": "alpha",
+      "latex": "$\\alpha$",
+      "meaning": "Gilbert damping",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "t_period",
+      "latex": "$t$, $T$",
+      "meaning": "Time and orbit period",
+      "si_unit": "$\\mathrm{s}$"
+    },
+    {
+      "id": "tau_phase",
+      "latex": "$\\tau$, $\\phi$",
+      "meaning": "Orbit phase and RF phase",
+      "si_unit": "$\\mathrm{rad}$"
+    },
+    {
+      "id": "freq_phase",
+      "latex": "$f$, $f_{\\mathrm{start}}$, $f_{\\mathrm{stop}}$",
+      "meaning": "Drive frequency and continuation endpoints",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "omega_drive",
+      "latex": "$\\omega$, $\\omega_p$",
+      "meaning": "Orbit angular frequency",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "Q_tangent",
+      "latex": "$\\mathbf Q$",
+      "meaning": "Two tangent coordinates in the spherical chart",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "s_action",
+      "latex": "$s_j$",
+      "meaning": "Spin-action weight for node $j$",
+      "si_unit": "$\\mathrm{J\\,s}$"
+    },
+    {
+      "id": "h_index",
+      "latex": "$j$, $h$, $K$, $K_F$",
+      "meaning": "Spatial index, harmonic index, and Fourier truncations",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "E_average",
+      "latex": "$\\overline{\\mathcal E}$",
+      "meaning": "Period-averaged energy",
+      "si_unit": "$\\mathrm{J}$"
+    },
+    {
+      "id": "I_action",
+      "latex": "$\\mathcal I$",
+      "meaning": "Orbit action",
+      "si_unit": "$\\mathrm{J\\,s}$"
+    },
+    {
+      "id": "eta",
+      "latex": "$\\boldsymbol\\eta$",
+      "meaning": "Floquet perturbation coordinates",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "A_t",
+      "latex": "$A(t)$",
+      "meaning": "Linearized tangent-plane generator",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "mu",
+      "latex": "$\\mu$",
+      "meaning": "Complex Floquet exponent",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "rho",
+      "latex": "$\\rho$",
+      "meaning": "Floquet multiplier",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "wave_vectors",
+      "latex": "$\\mathbf k$, $\\mathbf q$",
+      "meaning": "Travelling-wave carrier and modulation wave vectors",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    }
+  ],
+  "sources": [
+    {
+      "id": "stage",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_nonlinear_dispersion",
+      "responsibility": "Defines the public stage-first nonlinear orbit, driven-response, and Floquet authoring methods."
+    },
+    {
+      "id": "model",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class NonlinearDispersion",
+      "responsibility": "Validates and serializes conservative orbit parameters."
+    },
+    {
+      "id": "planner",
+      "path": "crates/fullmag-plan/src/lib.rs",
+      "symbol": "plan",
+      "responsibility": "Selects the execution lane and rejects unsupported configurations."
+    },
+    {
+      "id": "conservative",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp",
+      "symbol": "solve_conservative_orbit",
+      "responsibility": "Solves and certifies the conservative periodic orbit."
+    },
+    {
+      "id": "driven",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.hpp",
+      "symbol": "correct_driven_orbit_palc",
+      "responsibility": "Corrects the driven response branch with pseudo-arclength continuation."
+    },
+    {
+      "id": "floquet",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.hpp",
+      "symbol": "solve_floquet_hill",
+      "responsibility": "Computes the truncated Fourier-Hill stability spectrum."
+    },
+    {
+      "id": "orbit_output",
+      "path": "crates/fullmag-runner/src/nonlinear_orbit.rs",
+      "symbol": "publish_orbit",
+      "responsibility": "Publishes phase-resolved orbit samples and descriptors."
+    },
+    {
+      "id": "json_output",
+      "path": "crates/fullmag-runner/src/autosave_zarr.rs",
+      "symbol": "write_json_atomic",
+      "responsibility": "Writes result metadata atomically."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "`add_nonlinear_dispersion.stage_id`",
+        "type": "`str | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Non-empty when supplied; otherwise Fullmag assigns a stage ID",
+        "meaning": "Optional identifier for the conservative orbit stage",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`pipeline.stages[*].stage_id`"
+      },
+      {
+        "python": "`add_nonlinear_frequency_response.stage_id`",
+        "type": "`str | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Non-empty when supplied; otherwise Fullmag assigns a stage ID",
+        "meaning": "Optional identifier for the driven-response stage",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`pipeline.stages[*].stage_id`"
+      },
+      {
+        "python": "`add_floquet_stability.stage_id`",
+        "type": "`str | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Non-empty when supplied; otherwise Fullmag assigns a stage ID",
+        "meaning": "Optional identifier for the Floquet stage",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`pipeline.stages[*].stage_id`"
+      },
+      {
+        "python": "`add_nonlinear_dispersion.seed_angle_rad`",
+        "type": "`float`",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad}$",
+        "validation": "Finite and $0<\\theta<\\pi$",
+        "meaning": "Initial cone angle around the reference magnetization",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.seed_angle_rad`"
+      },
+      {
+        "python": "`add_nonlinear_dispersion.frequency_seed_rad_s`",
+        "type": "`float`",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
+        "validation": "Finite and positive",
+        "meaning": "Initial angular-frequency guess for the conservative orbit",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.frequency_seed_rad_s`"
+      },
+      {
+        "python": "`add_nonlinear_dispersion.action_target_j_s`",
+        "type": "`float | None`",
+        "default": "`None`",
+        "si_unit": "$\\mathrm{J\\,s}$",
+        "validation": "Finite and positive; use the per-length target in `waveguide` instead",
+        "meaning": "Optional total spin-action target for the orbit",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.action_target_j_s`"
+      },
+      {
+        "python": "`add_nonlinear_dispersion.harmonics`",
+        "type": "`int`",
+        "default": "`8`",
+        "si_unit": "$1$",
+        "validation": "Integer $\\ge1$",
+        "meaning": "Fourier harmonics retained for the orbit",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.harmonics`"
+      },
+      {
+        "python": "`add_nonlinear_dispersion.phase_samples`",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "If set, integer $\\ge4K+1$",
+        "meaning": "Phase samples used to project the orbit",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.phase_samples`"
+      },
+      {
+        "python": "`add_nonlinear_dispersion.validation_samples`",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "If set, at least twice the projection count plus one",
+        "meaning": "Independent phase samples used for residual validation",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.validation_samples`"
+      },
+      {
+        "python": "`add_nonlinear_dispersion.output_phase_count`",
+        "type": "`int`",
+        "default": "`64`",
+        "si_unit": "$1$",
+        "validation": "Integer $\\ge2K+1$",
+        "meaning": "Number of phase samples written to the result",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.output_phase_count`"
+      },
+      {
+        "python": "`add_nonlinear_dispersion.llg_residual_rtol`",
+        "type": "`float`",
+        "default": "`1\\times10^{-8}`",
+        "si_unit": "$1$",
+        "validation": "Finite and $0<r<1$",
+        "meaning": "Relative tolerance for the full LLG residual",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.llg_residual_rtol`"
+      },
+      {
+        "python": "`add_nonlinear_dispersion.waveguide`",
+        "type": "`WaveguideOrbit | Mapping | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Strict v1 cross-section, frame, wave vector, and reference magnetization schema",
+        "meaning": "Optional cross-section model for a travelling-wave orbit",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.waveguide`"
+      },
+      {
+        "python": "`add_nonlinear_frequency_response.method`",
+        "type": "`Literal[\"hbm_s2\"]`",
+        "default": "`\"hbm_s2\"`",
+        "si_unit": "$1$",
+        "validation": "Any other method raises `ValueError`",
+        "meaning": "Harmonic-balance method used for the driven branch",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.method`"
+      },
+      {
+        "python": "`add_nonlinear_frequency_response.frequency_start_hz`",
+        "type": "`float`",
+        "default": "required",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "Finite and positive; endpoints must differ after conversion to angular frequency",
+        "meaning": "First frequency endpoint for continuation",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.driven_response.frequency_start_hz`"
+      },
+      {
+        "python": "`add_nonlinear_frequency_response.frequency_stop_hz`",
+        "type": "`float`",
+        "default": "required",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "Finite and positive; endpoints may descend",
+        "meaning": "Last frequency endpoint for continuation",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.driven_response.frequency_stop_hz`"
+      },
+      {
+        "python": "`add_nonlinear_frequency_response.excitation_field_a_per_m`",
+        "type": "`tuple[float, float, float]`",
+        "default": "required",
+        "si_unit": "$\\mathrm{A\\,m^{-1}}$",
+        "validation": "Three finite values",
+        "meaning": "Cosine RF-field amplitude",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.driven_response.excitation_field_a_per_m`"
+      },
+      {
+        "python": "`add_nonlinear_frequency_response.excitation_quadrature_field_a_per_m`",
+        "type": "`tuple[float, float, float] | None`",
+        "default": "`None` (normalized to zero)",
+        "si_unit": "$\\mathrm{A\\,m^{-1}}$",
+        "validation": "If set, three finite values; cosine and sine fields cannot both be zero",
+        "meaning": "Sine-quadrature RF-field amplitude",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.driven_response.excitation_quadrature_field_a_per_m`"
+      },
+      {
+        "python": "`add_nonlinear_frequency_response.excitation_phase_rad`",
+        "type": "`float`",
+        "default": "`0`",
+        "si_unit": "$\\mathrm{rad}$",
+        "validation": "Finite",
+        "meaning": "Shared phase offset of the RF field",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.driven_response.excitation_phase_rad`"
+      },
+      {
+        "python": "`add_nonlinear_frequency_response.continuation`",
+        "type": "`PalcContinuationPolicy | Mapping | None`",
+        "default": "`None` (default policy)",
+        "si_unit": "$1$",
+        "validation": "Allowed fields only; see next table",
+        "meaning": "Pseudo-arclength continuation controls",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.driven_response.continuation`"
+      },
+      {
+        "python": "`add_nonlinear_frequency_response.harmonics`",
+        "type": "`int`",
+        "default": "`5`",
+        "si_unit": "$1$",
+        "validation": "Integer $\\ge1$",
+        "meaning": "Fourier harmonics retained for the driven response",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.harmonics`"
+      },
+      {
+        "python": "`add_nonlinear_frequency_response.phase_samples`",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "If set, integer $\\ge4K+1$",
+        "meaning": "Phase samples used to project the driven response",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.phase_samples`"
+      },
+      {
+        "python": "`add_nonlinear_frequency_response.validation_samples`",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "If set, at least twice the projection count plus one",
+        "meaning": "Independent phase samples for residual validation",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.validation_samples`"
+      },
+      {
+        "python": "`add_nonlinear_frequency_response.output_phase_count`",
+        "type": "`int`",
+        "default": "`64`",
+        "si_unit": "$1$",
+        "validation": "Integer $\\ge2K+1$",
+        "meaning": "Number of phase samples written to the result",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.output_phase_count`"
+      },
+      {
+        "python": "`add_nonlinear_frequency_response.llg_residual_rtol`",
+        "type": "`float`",
+        "default": "`1\\times10^{-8}`",
+        "si_unit": "$1$",
+        "validation": "Finite and $0<r<1$",
+        "meaning": "Relative tolerance for the full LLG residual",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.llg_residual_rtol`"
+      },
+      {
+        "python": "`add_floquet_stability.orbit_stage_id`",
+        "type": "`str`",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "Non-empty ID of an earlier conservative or driven orbit stage",
+        "meaning": "Earlier conservative or driven orbit to analyze",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.orbit_stage_id`"
+      },
+      {
+        "python": "`add_floquet_stability.arc_step_selector`",
+        "type": "`\"last\" | \"all\" | Sequence[int]`",
+        "default": "`\"last\"`",
+        "si_unit": "$1$",
+        "validation": "Non-empty, distinct, ascending non-negative integer indices",
+        "meaning": "Continuation point or points to analyze",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.arc_step_selector`"
+      },
+      {
+        "python": "`add_floquet_stability.modulation_q_grid`",
+        "type": "`Sequence[Sequence[float]]`",
+        "default": "`[(0, 0, 0)]`",
+        "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
+        "validation": "Non-empty list of finite three-vectors, in rad/m",
+        "meaning": "Bloch modulation vectors for stability analysis",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.modulation_q_grid`"
+      },
+      {
+        "python": "`add_floquet_stability.hill_harmonics`",
+        "type": "`int`",
+        "default": "`5`",
+        "si_unit": "$1$",
+        "validation": "Integer in $[1,31]$",
+        "meaning": "Fourier-Hill truncation order",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.hill_harmonics`"
+      },
+      {
+        "python": "`add_floquet_stability.num_exponents`",
+        "type": "`int`",
+        "default": "`12`",
+        "si_unit": "$1$",
+        "validation": "Integer in $[1,256]$",
+        "meaning": "Number of Floquet exponents requested",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.num_exponents`"
+      },
+      {
+        "python": "`add_floquet_stability.goldstone_multiplier_tol`",
+        "type": "`float`",
+        "default": "`1\\times10^{-6}`",
+        "si_unit": "$1$",
+        "validation": "Finite and $0<r\\le10^{-2}$",
+        "meaning": "Tolerance for identifying neutral multipliers",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.goldstone_multiplier_tol`"
+      },
+      {
+        "python": "`PalcContinuationPolicy.initial_arc_step`",
+        "type": "`float`",
+        "default": "`0.01`",
+        "si_unit": "$1$",
+        "validation": "$0<\\text{min}\\le\\text{initial}\\le\\text{max}\\le2$",
+        "meaning": "First pseudo-arclength step along the response branch",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.driven_response.continuation.initial_arc_step`"
+      },
+      {
+        "python": "`PalcContinuationPolicy.min_arc_step`",
+        "type": "`float`",
+        "default": "`1\\times10^{-5}`",
+        "si_unit": "$1$",
+        "validation": "Same ordering constraint",
+        "meaning": "Smallest allowed pseudo-arclength step",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.driven_response.continuation.min_arc_step`"
+      },
+      {
+        "python": "`PalcContinuationPolicy.max_arc_step`",
+        "type": "`float`",
+        "default": "`0.05`",
+        "si_unit": "$1$",
+        "validation": "Same ordering constraint",
+        "meaning": "Largest allowed pseudo-arclength step",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.driven_response.continuation.max_arc_step`"
+      },
+      {
+        "python": "`PalcContinuationPolicy.max_steps`",
+        "type": "`int`",
+        "default": "`160`",
+        "si_unit": "$1$",
+        "validation": "Integer in `[1,10000]`",
+        "meaning": "Maximum continuation steps",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.driven_response.continuation.max_steps`"
+      },
+      {
+        "python": "`PalcContinuationPolicy.newton_rtol`",
+        "type": "`float`",
+        "default": "`1\\times10^{-10}`",
+        "si_unit": "$1$",
+        "validation": "Finite and in $(0,1)$",
+        "meaning": "Newton corrector relative tolerance",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.driven_response.continuation.newton_rtol`"
+      },
+      {
+        "python": "`PalcContinuationPolicy.max_newton_iterations`",
+        "type": "`int`",
+        "default": "`20`",
+        "si_unit": "$1$",
+        "validation": "Integer in `[1,200]`",
+        "meaning": "Maximum Newton corrector iterations per step",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.driven_response.continuation.max_newton_iterations`"
+      }
+    ]
+  }
+}

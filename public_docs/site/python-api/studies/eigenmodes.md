@@ -11,23 +11,22 @@ source_of_truth: packages/fullmag-py/src/fullmag/model/study.py, crates/fullmag-
 # Eigenmodes
 
 (python-api-studies-eigenmodes-problem-statement)=
-## 1. Contract and scope
+## 1. Choose what to calculate
 
-`fm.Eigenmodes` and `study.stages.add_eigenmodes(...)` define the public Python authoring contract
-for linearized spin-wave eigenmode studies around a verified micromagnetic equilibrium
-$\mathbf m_0(\mathbf x)$. Together with the companion schemas `fm.FemEigenSolverPolicy`,
-`fm.KPoint`, `fm.KPath`, `fm.KVector`, `fm.BiasFieldSweep`, `fm.ModeTracking`, and analytic
-validation descriptors (`fm.K0KittelFieldSweepValidation`, `fm.K0KittelFieldSample`,
-`fm.ThinFilmDEBVDispersionValidation`, `fm.DispersionValidationScenario`), this study type
-configures single-$\mathbf k$ resonances, Brillouin-zone magnonic dispersion relations
-$f_n(\mathbf k)$, and static bias-field ferromagnetic resonance sweeps $f_n(\mathbf B_0)$.
+Use `study.stages.add_eigenmodes(...)` to find small oscillations around
+an equilibrium magnetization $\mathbf m_0$. For a first calculation, follow
+the {doc}`FEM strip tutorial <../../tutorials/eigensolve>`.
 
-Full mathematical derivations of the tangent-plane projection, coupled $(q,\phi)$ Poisson-airbox
-Schur complement, exact augmented shift-and-invert (`MUMPS`/`FGMRES` on CPU and guarded `cuDSS` on
-GPU), and consistent-$P_1$ mass-weighted Hungarian branch tracking are given in
-{doc}`/numerical-methods/eigensolvers/linearized-llg`,
-{doc}`/numerical-methods/eigensolvers/modal-validation`, and
-{ref}`numerical-methods-performance-fem-spectral-multiphysics`.
+| Question | What to set |
+|---|---|
+| Which modes are near a measured resonance? | Use `target="nearest"` and set `target_frequency` in Hz. |
+| How does frequency change with wave vector? | Pass a `KPath` to `k_sampling` and save the dispersion. |
+| How does a resonance shift with the bias field? | Use `BiasFieldSweep` and check the equilibrium for each field. |
+| Which modes respond to my antenna? | Use a {doc}`driven response <frequency-response>` for the chosen excitation. |
+
+See the {doc}`linearized equations </numerical-methods/eigensolvers/linearized-llg>`
+for the tangent-plane projection and the magnetostatic coupling. For finite
+amplitudes, see {doc}`nonlinear-orbits`.
 
 (python-api-studies-eigenmodes-governing-equations)=
 ## 2. Governing equations
@@ -68,75 +67,89 @@ vectors ($\mathbf k \neq \mathbf 0$).
 * `count` must be a positive integer ($K \ge 1$).
 * `target="nearest"` requires a positive `target_frequency` (in $\mathrm{Hz}$).
 * `target="frequency_window"` requires both `frequency_min` and `frequency_max` with
-  $0 < f_{\min} < f_{\max}$.
+  $0 \leq f_{\min} < f_{\max}$.
 * `outputs` must include at least one modal output (`SaveMode`, `SaveSpectrum`, `SaveDispersion`,
   or `SaveEigenDiagnostics`); driven `SaveResponse` outputs are rejected on `Eigenmodes`.
-* `magnetostatic_bc="open_airbox_k0"` (used by the guarded FEM GPU `cuDSS` open-airbox eigensolver)
-  enforces `include_demag=True`, `spin_wave_bc="free"`, `k_vector=(0.0, 0.0, 0.0)`, and
-  `damping_policy="ignore"`.
+* A nonzero wave vector in `k_sampling` requires `bc=fm.FloquetBC(...)`
+  with matching periodic pair IDs; the default `"free"` condition is for
+  the zero-wave-vector case.
+* For `magnetostatic_bc="open_airbox_k0"`, set `include_demag=True` and
+  `k_vector=(0.0, 0.0, 0.0)` explicitly. Python accepts `free` or
+  `surface_anisotropy` at the magnetic boundary. Check the device limits
+  before choosing the latter. The {doc}`mode output example <../outputs/modes-and-spectra>`
+  uses a free boundary.
 
 (python-api-studies-eigenmodes-python-api)=
 ## 5. Python API and complete parameter reference
 
-### Complete stage-first example
+### Dispersion in a periodic film
+
+The example requests modes near 2 GHz in a film magnetized along $x$.
+It follows the [thin-film calculation](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_eigenmodes_dispersion_de_bv_low_k.py)
+with a shorter path. Set `bc` on the stage builder. The separate
+`fm.Eigenmodes` object at the end uses `spin_wave_bc` for the same
+boundary condition. Creating that object does not add another stage.
 
 ```python
-# %% Stage-first FEM modal study with k-path dispersion and solver policy
+# %% Periodic film and static field
 import fullmag as fm
 
-nm = 1.0e-9
+nm = 1e-9
 study = fm.study("eigenmodes_api_example")
 study.engine("fem")
 study.device("cpu", precision="double")
 study.mode("strict")
-study.universe(mode="manual", size=(400 * nm, 150 * nm, 100 * nm))
+study.universe(mode="auto", size=(80 * nm, 80 * nm, 4.02e-6))
+study.universe.mesh(maximum_element_size=40 * nm)
 
-film = study.geometry(fm.Box(size=(100 * nm, 20 * nm, 5 * nm), name="film"), name="film")
-film.Ms = 800.0e3
-film.Aex = 13.0e-12
-film.alpha = 0.01
-film.m = fm.texture.uniform(1.0, 0.0, 0.0)
+film = study.geometry(fm.Box(80 * nm, 80 * nm, 20 * nm), name="film")
+film.Ms = 140e3
+film.Aex = 3.5e-12
+film.alpha = 0.001
+film.m = fm.texture.uniform(1, 0, 0)
+film.mesh(maximum_element_size=40 * nm, order=1)
+study.pbc(x=True, y=True, demag="periodic_airbox_k0")
+study.demag(model="airbox", variant="dirichlet")
+study.build_domain_mesh()
+study.b_ext(0.05, 0.0, 0.0)
 
-study.exchange()
-study.b_ext(5.0e4 * 4.0e-7 * 3.141592653589793, 0.0, 0.0)
-study.demag(model="airbox", variant="robin")
-study.stages.add_relax(stage_id="relax", algorithm="nonlinear_cg", max_steps=2000, tolT=1e-7)
-
-# %% Add eigenmodes stage with k-path sampling and residual/iteration policy
+# %% Sample wave vectors parallel to the magnetization
 k_path = fm.KPath(
-    points=[
-        fm.KPoint("Gamma", (0.0, 0.0, 0.0)),
-        fm.KPoint("X", (3.14159265e7, 0.0, 0.0)),
-    ],
-    samples_per_segment=[12],
+    points=[fm.KPoint("G", (0.0, 0.0, 0.0)), fm.KPoint("BV", (3e6, 0.0, 0.0))],
+    samples_per_segment=[2],
 )
+phase = fm.FloquetBC(["x_faces", "y_faces"])
+study.save("spectrum")
+study.save("dispersion")
+study.save("mode", indices=(0,))
 study.stages.add_eigenmodes(
     stage_id="eigen_dispersion",
-    count=8,
+    count=2,
     target="nearest",
-    target_frequency=8.0e9,
+    target_frequency=2e9,
     operator="full_2x2",
     include_demag=True,
-    equilibrium_source="relax",
-    normalization="unit_l2",
-    damping_policy="ignore",
-    magnetostatic_bc="open",
+    equilibrium_source="provided",
+    magnetostatic_bc="floquet_airbox",
     k_sampling=k_path,
-    solver_rtol=1.0e-8,
+    bc=phase,
+    solver_rtol=1e-8,
     solver_max_outer_iterations=250,
     solver_max_linear_iterations=1000,
 )
 
-# %% Direct schema verification for ModeTracking and FemEigenSolverPolicy
+# %% Inspect the equivalent boundary condition and a tracking policy
 eigen_spec = fm.Eigenmodes(
-    outputs=[fm.SaveSpectrum(), fm.SaveMode(indices=[0, 1]), fm.SaveDispersion()],
-    count=8,
+    outputs=[fm.SaveSpectrum(), fm.SaveMode(indices=[0]), fm.SaveDispersion()],
+    count=2,
     target="nearest",
-    target_frequency=8.0e9,
+    target_frequency=2e9,
     operator="full_2x2",
-    equilibrium_source="relax",
+    equilibrium_source="provided",
     include_demag=True,
     k_sampling=k_path,
+    spin_wave_bc=phase,
+    magnetostatic_bc="floquet_airbox",
     mode_tracking=fm.ModeTracking(
         method="overlap_hungarian",
         frequency_window_hz=1.0e6,
@@ -153,6 +166,12 @@ assert eigen_spec.to_ir()["kind"] == "eigenmodes"
 assert eigen_spec.to_ir()["solver_policy"]["residual_tolerance"] == 1.0e-8
 ```
 
+The static field uses periodic magnetostatics at $k=0$. The oscillating
+field follows the Bloch phase at each point along the path. For a textured
+sample, relax the magnet and use `equilibrium_source="relax"`. Keep
+`equilibrium_acceptance="certified"` for physical results. Using `"force"`
+after an unconverged relaxation is a diagnostic.
+
 ### `Eigenmodes` parameters
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
@@ -161,7 +180,7 @@ assert eigen_spec.to_ir()["solver_policy"]["residual_tolerance"] == 1.0e-8
 | `Eigenmodes.count` | `int` | `20` | $1$ | Positive integer | Number of eigenvectors requested | FEM CPU/GPU | `count` |
 | `Eigenmodes.target` | `str` | `"lowest"` | $1$ | `lowest`, `nearest`, or `frequency_window` | Eigenvalue selection policy | FEM CPU/GPU | `target` |
 | `Eigenmodes.target_frequency` | `float \| None` | `None` | $\mathrm{Hz}$ | Positive; required for `nearest` | Frequency target for nearest modes | FEM CPU/GPU | `target.frequency_hz` |
-| `Eigenmodes.frequency_min` | `float \| None` | `None` | $\mathrm{Hz}$ | Positive lower bound; required with `frequency_window` | Lower frequency-window bound | FEM CPU/GPU | `target.frequency_min_hz` |
+| `Eigenmodes.frequency_min` | `float \| None` | `None` | $\mathrm{Hz}$ | Nonnegative lower bound, required with `frequency_window` | Lower frequency-window bound | FEM CPU/GPU | `target.frequency_min_hz` |
 | `Eigenmodes.frequency_max` | `float \| None` | `None` | $\mathrm{Hz}$ | Positive upper bound; `min < max`; required with `frequency_window` | Upper frequency-window bound | FEM CPU/GPU | `target.frequency_max_hz` |
 | `Eigenmodes.operator` | `str` | `"linearized_llg"` | $1$ | `linearized_llg` or `full_2x2` | Linearized operator | FEM CPU/GPU | `operator.kind` |
 | `Eigenmodes.equilibrium_source` | `str` | `"provided"` (`"relax"` in `add_eigenmodes`) | $1$ | `provided`, `relax`, or `artifact` | Equilibrium acquisition | FEM CPU/GPU | `equilibrium` |
@@ -177,6 +196,9 @@ assert eigen_spec.to_ir()["solver_policy"]["residual_tolerance"] == 1.0e-8
 | `Eigenmodes.magnetostatic_bc` | `str` | `"open"` | $1$ | `open`, `periodic_airbox_k0`, `floquet_airbox`, or `open_airbox_k0` | Magnetostatic closure for modal demag (`open_airbox_k0` enables guarded GPU `cuDSS` $k=0$ airbox) | FEM CPU/GPU | `magnetostatic_bc` |
 | `Eigenmodes.solver_policy` | `FemEigenSolverPolicy \| None` | `None` | $1$ | Validated `FemEigenSolverPolicy` | Residual and iteration limits for native eigensolver | FEM modal lane | `solver_policy` |
 | `Eigenmodes.equilibrium_acceptance` | `str` | `"certified"` | $1$ | Supported equilibrium acceptance policy | Equilibrium certification policy before linearization | FEM modal lane | `equilibrium_acceptance` |
+| `Eigenmodes.include_mechanics` | `bool` | `False` | $1$ | Boolean | Couple magnetization to mechanical motion | Coupled FEM | `include_mechanics` |
+| `Eigenmodes.equilibrium_mechanics` | `EquilibriumMechanicalState \| None` | `None` | $1$ | Requires `include_mechanics=True` | Equilibrium displacement and strain for the coupled calculation | Coupled FEM | `equilibrium_mechanics` |
+| `Eigenmodes.mechanical_damping_policy` | `str \| None` | `None` | $1$ | `ignore` or `include` with `include_mechanics=True` | Treatment of mechanical damping | Coupled FEM | `mechanical_damping_policy` |
 | `Eigenmodes.dynamics` | `LLG` | `LLG()` | mixed | Typed `LLG` dynamics contract (supplies $\gamma_0$) | Gyromagnetic ratio and reference dynamics contract | FEM CPU/GPU | `dynamics` |
 
 ### Companion policy and sampling schemas
@@ -208,22 +230,29 @@ and `equilibrium_acceptance`.
 (python-api-studies-eigenmodes-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
 
-Requested intent is the value authored by Python and preserved in `ProblemIR`; resolved execution is
-the planner or realization result (`FemEigenPlanIR`). Validation errors identify the violated domain
-rule (including `open_airbox_k0` preconditions), and unsupported combinations are rejected explicitly
-rather than silently substituted.
+| Check | What to look for |
+|---|---|
+| Requested intent | Inspect `study.to_ir()` for the sampling, boundary conditions and target. |
+| Resolved execution | `FemEigenPlanIR` records the solver chosen for this problem. |
+| Validation errors | Check the target frequency or window and the equilibrium source. |
+| Unsupported combinations | An open $k=0$ airbox cannot represent a nonzero Bloch phase. Use matched periodic faces and `floquet_airbox` for the dynamic demagnetizing field. |
 
 (python-api-studies-eigenmodes-discrete-realization)=
 ## 8. Discrete realization
 
-Solver execution follows {doc}`/numerical-methods/eigensolvers/linearized-llg` and
-{ref}`numerical-methods-performance-fem-spectral-multiphysics`: `plan_fem_eigen` resolves
-`FemEigenPlanIR`, `EigenKProcessPool` isolates PETSc/SLEPc worker processes across $\mathbf k$-points,
-CPU shift-and-invert uses exact augmented `(q, phi)` MUMPS/FGMRES or Schur-MatShell solves, GPU
-supports guarded `cuDSS` augmented shift-and-invert with VRAM preflight for `open_airbox_k0` and
-single-$k$ `floquet_airbox`, `evaluate_poisson_airbox_modal_residuals` certifies coupled
-$(q,\phi)$ residuals, and `track_branches` / `mass_weighted_subspace_transport` track branches across
-$\mathbf k$ or bias-field sweeps.
+`plan_fem_eigen` selects the operator and solver. On CPU,
+`EigenKProcessPool` can distribute wave vectors among PETSc/SLEPc
+processes. Coupled calculations check residuals in both the magnetic
+and scalar-potential equations. Branch tracking uses mode overlaps to
+match neighbouring points, including nearly degenerate groups.
+
+For nonzero wave vectors with dynamic demagnetization, use
+`operator="full_2x2"`, `magnetostatic_bc="floquet_airbox"` and
+`target="nearest"` or `"frequency_window"`. The GPU planner accepts
+a single vector or a path containing a nonzero vector in strict mode
+with P1 elements and double precision. Check the
+{doc}`tested cases <../../validation/qualification-status>` for device
+and memory limits.
 
 (python-api-studies-eigenmodes-implementation-mapping)=
 ## 9. Implementation mapping
@@ -231,22 +260,24 @@ $\mathbf k$ or bias-field sweeps.
 | Solver | Device | Status | Notes |
 | --- | --- | --- | --- |
 | FEM | CPU | `implemented` | Shared-domain $(q,\phi)$ PETSc/SLEPc augmented MUMPS/FGMRES & Schur shift-invert, $k$-pool, and consistent-$P_1$ tracking. |
-| FEM | GPU | `partial` | Guarded `cuDSS` augmented shift-invert for `open_airbox_k0` and single-$k$ `floquet_airbox` with VRAM preflight and inertia cache. |
+| FEM | GPU | `partial` | `cuDSS` checks device memory before the solve. Supported configurations include `open_airbox_k0` and single-vector or path sampling with `floquet_airbox`. |
 | FDM | CPU | `unsupported` | Native linearized modal eigensolve is FEM-only; planner rejects FDM modal requests. |
 | FDM | GPU | `unsupported` | Native linearized modal eigensolve is FEM-only; planner rejects FDM GPU modal requests. |
 
 (python-api-studies-eigenmodes-validation)=
 ## 10. Validation
 
-Constructor and round-trip tests verify `Eigenmodes`, `FemEigenSolverPolicy`, `KPath`,
-`BiasFieldSweep`, and `ModeTracking` serialization, while scientific qualification follows
-{doc}`/numerical-methods/eigensolvers/modal-validation`.
+Check convergence and the residual for each mode. Compare equivalent
+wave vectors and refine the mesh before interpreting a gap. The
+{doc}`modal validation guide </numerical-methods/eigensolvers/modal-validation>`
+covers field sweeps and thin-film reference cases.
 
 (python-api-studies-eigenmodes-limitations)=
 ## 11. Limitations
 
-Authoring support is broader than any single backend's resolved modal capability; the planner rejects
-unsupported combinations (`plan_fem_eigen`) without silent fallback.
+A mode can be absent from an experimental spectrum if its overlap with
+the drive or detector is small. A normalized mode profile alone cannot
+predict the measured signal.
 
 (python-api-studies-eigenmodes-scientific-bibliography)=
 ## 12. Scientific bibliography
@@ -256,7 +287,8 @@ unsupported combinations (`plan_fem_eigen`) without silent fallback.
 
 ## Control Room support
 
-Status: Eigenmode stage creation, dispersion inspection, and 3D spatial mode playback are `partial`; low-level `FemEigenSolverPolicy` iteration/residual tuning and arbitrary $k$-path builders without matching fields remain Python-only.
+Use Control Room to set up a stage and inspect dispersion curves and
+mode profiles. Set the solver tolerance and iteration limits in Python.
 
 | Python/API surface | Control Room path | Status | Transaction |
 | --- | --- | --- | --- |

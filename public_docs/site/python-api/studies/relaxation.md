@@ -12,7 +12,15 @@ owner: fullmag-public-docs
 (python-api-studies-relaxation-problem-statement)=
 ## 1. Physical problem and overview
 
-`fm.Relaxation` (together with `fm.RelaxStop` and the stage-workflow builders `study.stages.add_relax(...)`, `study.stages.add_minimize(...)`, `fm.relax_stage(...)`, `fm.relax(...)`, and `fm.Minimize` / `fm.minimize(...)`) defines a micromagnetic equilibrium relaxation study or stage. It drives the magnetization field $\mathbf{m}(\mathbf{x})$ to a local minimum of the total micromagnetic energy $E[\mathbf{m}]$ where the local torque residual $\|\mathbf{m}_i \times \mathbf{H}_{\mathrm{eff},i}\|_2$ falls below the canonical stopping threshold $\varepsilon_{\tau}$ across at least three consecutive accepted states.
+Use `study.stages.add_relax(...)` to find a local equilibrium. Start
+from the magnetization you expect and check the final torque. When
+several states are possible, try a second initial condition and compare
+the energies.
+
+For a {doc}`magnetoelastic sample </physics/interactions/magnetoelastic/index>`,
+`mechanics="quasistatic"` lets the elastic displacement adjust as the
+magnetization changes. Use `"prescribed_strain"` when the strain is given.
+Elastic and magnetic convergence have separate tolerances.
 
 Fullmag supports four relaxation algorithm families (`Relaxation.algorithm`):
 
@@ -145,6 +153,14 @@ study.stages.add_minimize(
 | `Relaxation.max_relaxation_time_s` | `float \| None` | `None` | $\mathrm{s}$ | Positive finite; mutually exclusive with `max_pseudotime_s`/`max_physical_time_s` | Relaxation time cap (legacy alias) | FEM/FDM CPU/GPU | `stop.max_relaxation_time_s` |
 | `Relaxation.max_pseudotime_s` | `float \| None` | `None` | $\mathrm{s}$ | Positive finite; mutually exclusive with other time bounds | Pseudotime horizon for overdamped LLG relaxation | FEM/FDM CPU/GPU | `stop.max_pseudotime_s` |
 | `Relaxation.max_physical_time_s` | `float \| None` | `None` | $\mathrm{s}$ | Positive finite; mutually exclusive with other time bounds | Physical time cap for relaxation | FEM/FDM CPU/GPU | `stop.max_physical_time_s` |
+| `Relaxation.mechanics` | `str \| None` | `None` | $1$ | `none`, `prescribed_strain` or `quasistatic` | Mechanical coupling during relaxation | Depends on the mechanical solver | `study.mechanics` |
+| `Relaxation.elastic_rtol` | `float` | `1e-10` | $1$ | Positive | Relative Picard tolerance for quasistatic elasticity | Depends on the mechanical solver | `study.mechanics.picard_tolerance` |
+| `Relaxation.mechanical_solver` | `str` | `"auto"` | $1$ | `auto`, `direct` or `iterative` | Linear solver for elasticity | Depends on the mechanical solver | `problem_meta.runtime_metadata.mechanical_policy.mechanical_solver` |
+| `Relaxation.kinematics` | `str \| None` | `None` | $1$ | `small_strain` or `green_lagrange` | Override the strain measure | Depends on the mechanical solver | `problem_meta.runtime_metadata.mechanical_policy.kinematics` |
+| `Relaxation.newton_max_iterations` | `int \| None` | `None` | $1$ | Positive integer | Newton iteration limit per load step | Depends on the mechanical solver | `problem_meta.runtime_metadata.mechanical_policy.newton_max_iterations` |
+| `Relaxation.newton_rtol` | `float \| None` | `None` | $1$ | Positive | Relative Newton residual tolerance | Depends on the mechanical solver | `problem_meta.runtime_metadata.mechanical_policy.newton_rtol` |
+| `Relaxation.newton_atol` | `float \| None` | `None` | $\mathrm{N}$ | Nonnegative | Absolute Newton residual tolerance | Depends on the mechanical solver | `problem_meta.runtime_metadata.mechanical_policy.newton_atol` |
+| `Relaxation.load_steps` | `int \| None` | `None` | $1$ | Positive integer | Number of load increments for finite strain | Depends on the mechanical solver | `problem_meta.runtime_metadata.mechanical_policy.load_steps` |
 | `Relaxation.dynamics` | `LLG \| None` | `None` | mixed | Allowed by `llg_overdamped` only; direct minimizers reject it | LLG parameters for the overdamped lane | FDM/FEM CPU/GPU | `dynamics` |
 | `Relaxation.constraints` | `Sequence[FrozenSpins]` | `()` | $1$ | Typed `FrozenSpins` constraints | Stage-applicable frozen-spin constraints | Capability-gated by target and lane | `constraints` |
 | `Relaxation.table_autosave` | `TableAutosave \| None` | `None` | mixed | See {doc}`../outputs/autosave` | Tabular autosave policy | FEM/FDM CPU/GPU | `sampling.table_autosave` |

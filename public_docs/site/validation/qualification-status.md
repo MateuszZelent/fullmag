@@ -134,6 +134,11 @@ worked examples.
 
 ### Spectral, frequency-domain, and specialized capabilities
 
+Start with the {doc}`FEM strip tutorial <../tutorials/eigensolve>` for a linear
+mode calculation. The {doc}`periodic orbit <../python-api/studies/nonlinear-orbits>`
+and {doc}`magnetoelastic resonance <../python-api/studies/dispersive-nep>`
+examples need FEM CPU, first-order elements and double precision.
+
 | Capability / workload | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Test conditions and limits |
 |---|---|---|---|---|---|
 | FEM driven frequency response (`StudyIR::FrequencyResponse`) | `semantic_only` | `semantic_only` | `partial_production_executable` | `partial_production_executable` | **PR #578 Track 3:** GPU `cuDSS` A/B PASS (`151.3×–454×` vs CPU GMRES open-airbox, `2.89×–4.22×` vs GPU GMRES `periodic_airbox_k0`, `rel_l2 <= 5.32e-10`, `0` perturbed pivots, up to `42 907` DOFs). Nonzero-$k$ `demag-k` & Floquet DMI assembly remain open |
