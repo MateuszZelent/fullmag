@@ -2990,6 +2990,10 @@ pub struct ProvenancePlanIR {
     /// Present only for the bounded K0 periodic-airbox FEM eigen planner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_eigen_execution_resolution: Option<FemEigenExecutionResolutionIR>,
+    /// SHA-256 of the prepared NEP stage and its coupled FEM operator.
+    /// Absent for other studies and for legacy, unbound plans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispersive_nep_binding_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physics_graph: Option<PhysicsGraphRuntimeProvenanceIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

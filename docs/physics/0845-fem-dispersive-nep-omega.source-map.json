@@ -804,6 +804,18 @@
       "responsibility": "Zapisuje cele rozmiaru elementów w kolejności nazw obiektów, aby zachować powtarzalność skrótu źródła relaksacji."
     },
     {
+      "id": "nep-binding",
+      "path": "crates/fullmag-plan/src/dispersive_nep.rs",
+      "symbol": "binding_sha256",
+      "responsibility": "Wiąże wejściowy problem z pełnym operatorem FEM i stanem równowagi."
+    },
+    {
+      "id": "nep-binding-test",
+      "path": "crates/fullmag-runner/src/dispatch.rs",
+      "symbol": "dispersive_nep_rejects_a_valid_plan_from_another_problem",
+      "responsibility": "Sprawdza odrzucenie planu innej próbki o tym samym oknie i wektorze falowym."
+    },
+    {
       "id": "nep-carrier",
       "path": "crates/fullmag-runner/src/dispersive_nep.rs",
       "symbol": "checked_plan",

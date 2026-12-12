@@ -452,8 +452,20 @@ sesja CLI wybiera natywny FEM CPU i zapisuje `resolved.engine_id = fem_cpu_nativ
 w `fullmag-run.json`. Każde widmo `spectrum.json` podaje osobno algorytm
 `resolved_engine = slepc_real_eps_rational`. Przed wykonaniem runner sprawdza
 zgodność planu z oknem częstotliwości, wektorem falowym, liczbą kandydatów,
-pełnym operatorem z tłumieniem i wyborem demagnetyzacji. Dla równowagi
-z relaksacji CLI ustala wykonawcę etapu po przekazaniu pola $\mathbf u_0$.
+pełnym operatorem z tłumieniem i wyborem demagnetyzacji. Ten sam zakres
+częstotliwości i wektor falowy mogą wystąpić w różnych próbkach.
+
+Planer oblicza `provenance.dispersive_nep_binding_sha256` z danych
+`ProblemIR`, wspólnych ustawień planu i całego operatora `FemEigen`.
+Wybór wykonawcy i wejście do obliczeń sprawdzają ten skrót strumieniowo,
+bez ponownego składania siatki. Obejmuje on materiały, dynamikę, równowagę
+magnetyczną i mechaniczną oraz identyfikator relaksacji, która dostarczyła
+$\mathbf u_0$. CLI ustala wykonawcę po przekazaniu tego pola.
+W bieżącym etapie pomija się tylko dopisywane po planowaniu etykiety wykonania
+`producer_run_id`, `producer_stage_id` i `producer_stage_kind` z
+`problem_meta.runtime_metadata`. Stary plan bez skrótu wymaga ponownego
+planowania. Sprawdzenie wykrywa omyłkową zamianę planów lub modyfikację
+danych. Nie zastępuje walidacji fizycznej stanu równowagi.
 Znacznik oczekującej relaksacji w planie podglądu nie potwierdza równowagi.
 
 W przypadku przekazania stanu po relaksacji `static_source_sha256` obejmuje
@@ -589,6 +601,8 @@ przeznaczona do małych przypadków referencyjnych, nie do pełnej siatki FEM.
 | `examples/fem_dispersive_nep_slab.py` | `study` | Definiuje tłumiony benchmark YIG/GGG. |
 | `crates/fullmag-plan/src/dispersive_nep.rs` | `plan_fem_dispersive_nep` | Weryfikuje fazę i wspólne szwy komórki magnetosprężystej. |
 | `crates/fullmag-ir/src/mesh_assets.rs` | `serialize_ordered_mesh_targets` | Zapisuje cele rozmiaru elementów w kolejności nazw obiektów, aby zachować powtarzalność skrótu źródła relaksacji. |
+| `crates/fullmag-plan/src/dispersive_nep.rs` | `binding_sha256` | Wiąże wejściowy problem z pełnym operatorem FEM i stanem równowagi. |
+| `crates/fullmag-runner/src/dispatch.rs` | `dispersive_nep_rejects_a_valid_plan_from_another_problem` | Sprawdza odrzucenie planu innej próbki o tym samym oknie i wektorze falowym. |
 | `crates/fullmag-runner/src/dispersive_nep.rs` | `checked_plan` | Wiąże parametry NEP z planem sprzężonego FEM CPU P1 FP64 przed wyborem wykonawcy i obliczeniem. |
 | `crates/fullmag-cli/src/orchestrator.rs` | `resolve_stage_runtime_selection` | Ustala wykonawcę etapu na podstawie planu z przekazanym stanem równowagi. |
 | `crates/fullmag-runner/src/dispatch.rs` | `dispersive_nep_session_uses_native_cpu_instead_of_the_modal_carrier` | Sprawdza wybór natywnego FEM i odrzucanie niekompletnego lub niespójnego planu. |

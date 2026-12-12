@@ -76,6 +76,7 @@ pub use antenna_validity::{
     antenna_validity_notes, antenna_waveform_bandwidth_aggregate_note,
     antenna_waveform_bandwidth_notes, classify_antenna_waveform_bandwidth,
 };
+pub use dispersive_nep::dispersive_nep_binding_matches;
 pub use error::PlanError;
 pub use fem::{damping_on_geometry_mesh, eigen_policy_floquet_phase_is_nontrivial};
 pub use material::validate_absorbing_region_boundary;
@@ -1021,6 +1022,11 @@ fn finalize_execution_plan(
 
     execution_plan.provenance.gpu_selection =
         extract_gpu_selection_provenance(problem, compute_resources);
+
+    if matches!(problem.study, StudyIR::DispersiveNep { .. }) {
+        execution_plan.provenance.dispersive_nep_binding_sha256 =
+            Some(dispersive_nep::binding_sha256(problem, &execution_plan)?);
+    }
 
     Ok(execution_plan)
 }

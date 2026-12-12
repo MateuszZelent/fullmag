@@ -116,6 +116,7 @@ pub(crate) fn checked_plan<'a>(
         )
         || fem.fe_order != 1
         || fem.count != nep.max_candidates
+        || !fullmag_plan::dispersive_nep_binding_matches(problem, plan)?
     {
         return Err(error(
             "Dispersive NEP requires a matching native FEM CPU P1 FP64 plan; fallback=none".into(),
