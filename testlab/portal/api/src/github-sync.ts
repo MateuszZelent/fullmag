@@ -26,6 +26,7 @@ export interface GitHubRemoteSyncOptions {
   readonly config: GitHubRemoteSyncConfig;
   readonly fetchImpl?: typeof fetch;
   readonly onIngestedRun?: (run: LabRunRecord) => Promise<void> | void;
+  readonly extraDiffRefName?: string;
   readonly getExtraDiffBaseShas?: () => readonly string[];
 }
 
@@ -173,6 +174,7 @@ export class GitHubRemoteSync {
   private readonly config: GitHubRemoteSyncConfig;
   private readonly fetchImpl: typeof fetch;
   private onIngestedRunCb: ((run: LabRunRecord) => Promise<void> | void) | null;
+  private readonly extraDiffRefName?: string;
   private readonly getExtraDiffBaseShas: (() => readonly string[]) | null;
   private readonly processedArtifactIds = new Set<number>();
   private readonly checkedCompletedRuns = new Set<string>();
@@ -184,6 +186,7 @@ export class GitHubRemoteSync {
     this.config = options.config;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.onIngestedRunCb = options.onIngestedRun ?? null;
+    this.extraDiffRefName = options.extraDiffRefName;
     this.getExtraDiffBaseShas = options.getExtraDiffBaseShas ?? null;
   }
 
@@ -401,7 +404,7 @@ export class GitHubRemoteSync {
       return { diffsSynced: 0, errors };
     }
     const pairs = [...this.store.getMissingDiffPairs(refName)];
-    const remoteRef = this.store.getRemoteRef(refName);
+    const remoteRef = this.store.getRemoteRef(this.extraDiffRefName ?? refName);
     if (remoteRef && this.getExtraDiffBaseShas) {
       const headSha = remoteRef.commit_sha.toLowerCase();
       const existingKeys = new Set(pairs.map((p) => `${p.base_sha}..${p.head_sha}`));

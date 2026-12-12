@@ -44,6 +44,13 @@ interface PersistedUpdateStatusFile {
   backup_path?: string | null;
 }
 
+function rolledBackCommit(status: PersistedUpdateStatusFile): string | null {
+  const sha = status.failed_target_sha ?? status.target_sha;
+  return status.state === "rolled_back" && typeof sha === "string" && COMMIT_SHA_RE.test(sha)
+    ? sha.toLowerCase()
+    : null;
+}
+
 export type TriggerTaskFn = (taskName: string) => Promise<void>;
 
 export interface HubUpdaterControllerOptions {
@@ -166,6 +173,12 @@ export class HubUpdaterController {
     return this.readInstalledBuild().commit_sha;
   }
 
+  getUpdateDiffBaseShas(): string[] {
+    return [this.getInstalledCommitSha(), rolledBackCommit(this.readPersistedStatus())].filter(
+      (sha) => sha !== null,
+    );
+  }
+
   readSettings(): HubUpdateSettings {
     const parsed = readJsonFileSafe<Partial<HubUpdateSettings>>(this.config.settingsFilePath);
     return {
@@ -280,6 +293,19 @@ export class HubUpdaterController {
           autoUpdateEligible = false;
           updateReason = `Wykryto dużą różnicę (${diff.ahead_by} commitów) na origin/${this.config.targetBranch} — kliknij ręczną aktualizację Hubu, aby pobrać najnowszą wersję.`;
         }
+      }
+    }
+
+    // The installed-to-head diff still includes the rejected build after a rollback.
+    // Require a second, complete comparison before automatically deploying again.
+    const rolledBackSha = rolledBackCommit(persisted);
+    if (autoUpdateEligible && remoteSha && rolledBackSha) {
+      const sinceRollback = this.store.getCommitDiff(rolledBackSha, remoteSha);
+      autoUpdateEligible =
+        sinceRollback?.status === "ahead" &&
+        findImpactingFiles(sinceRollback.changed_files, HUB_WATCH_PATHS).length > 0;
+      if (!autoUpdateEligible) {
+        updateReason = `Po wycofaniu wersji ${rolledBackSha.slice(0, 8)} Hub czeka na potwierdzoną zmianę w testlab/. Możesz ponowić aktualizację ręcznie.`;
       }
     }
 
@@ -404,7 +430,7 @@ export class HubUpdaterController {
   /**
    * Called after each completed remote sync cycle. Triggers automatic Hub self-update ONLY when:
    * - updater is supported and auto_update_enabled is explicitly turned on by admin,
-   * - origin/master is strictly ahead of installed SHA with changes under testlab/**,
+   * - the target branch has testlab changes since installation and any last rollback,
    * - no update is currently running,
    * - queue is idle (when auto_update_only_when_idle=true),
    * - this exact target SHA has not already failed/rolled back (prevents retry loops).
@@ -440,19 +466,15 @@ export class HubUpdaterController {
     if (!snap.supported) return { triggered: false, reason: "unsupported" };
     if (!snap.auto_update_enabled) return { triggered: false, reason: "disabled" };
     if (snap.in_progress) return { triggered: false, reason: "in_progress" };
+    if (snap.last_failed_target_sha && snap.last_failed_target_sha.toLowerCase() === snap.remote_commit_sha) {
+      return { triggered: false, reason: "previously_failed_sha" };
+    }
     if (!snap.auto_update_eligible || !snap.remote_commit_sha) {
       return { triggered: false, reason: "not_eligible" };
     }
     if (snap.auto_update_only_when_idle && snap.queue_busy) {
       return { triggered: false, reason: "queue_busy" };
     }
-    if (
-      snap.last_failed_target_sha &&
-      snap.last_failed_target_sha.toLowerCase() === snap.remote_commit_sha.toLowerCase()
-    ) {
-      return { triggered: false, reason: "previously_failed_sha" };
-    }
-
     await this.triggerUpdate("auto-updater");
     return { triggered: true, reason: `triggered:${snap.remote_commit_sha.slice(0, 8)}` };
   }

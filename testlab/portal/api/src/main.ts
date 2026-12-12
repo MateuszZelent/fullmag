@@ -65,10 +65,8 @@ const hubUpdater = new HubUpdaterController({
 const remoteSync = new GitHubRemoteSync({
   store,
   config: config.githubRemote,
-  getExtraDiffBaseShas: () => {
-    const sha = hubUpdater.getInstalledCommitSha();
-    return sha ? [sha] : [];
-  },
+  extraDiffRefName: config.hubUpdater.targetBranch,
+  getExtraDiffBaseShas: () => hubUpdater.getUpdateDiffBaseShas(),
 });
 
 const server = createPortalServer({

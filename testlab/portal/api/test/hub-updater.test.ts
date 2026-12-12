@@ -10,10 +10,11 @@ import { fileURLToPath } from "node:url";
 
 import { TestLabStore } from "@testlab/orchestration";
 
+import { GitHubRemoteSync } from "../dist/github-sync.js";
 import { HubUpdaterController } from "../dist/hub-updater.js";
 import { createPortalServer } from "../dist/server.js";
 
-function createTestHubFixture(options?: { readonly nowMs?: () => number }) {
+function createTestHubFixture(options?: { readonly nowMs?: () => number; readonly targetBranch?: string }) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "fullmagvalid-updater-test-"));
   const store = new TestLabStore({
     dbPath: path.join(dir, "hub.sqlite"),
@@ -39,7 +40,7 @@ function createTestHubFixture(options?: { readonly nowMs?: () => number }) {
       taskName: "FullMagValid-Updater",
       dataRoot: dir,
       appDir: dir,
-      targetBranch: "master",
+      targetBranch: options?.targetBranch ?? "master",
       buildFilePath,
       statusFilePath,
       settingsFilePath,
@@ -218,7 +219,7 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       });
       assert.equal(fx.triggeredTasks.length, 1);
 
-      // Once a newer commit lands on master -> auto-update triggers again
+      // The first commit that changes testlab since the rollback triggers another attempt.
       fx.store.upsertRemoteRef({
         ref_name: "master",
         ref_kind: "branch",
@@ -231,6 +232,15 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
         head_sha: shaTestlabNext,
         status: "ahead",
         ahead_by: 3,
+        behind_by: 0,
+        changed_files: ["testlab/portal/api/src/main.ts"],
+        source: "github_api",
+      });
+      fx.store.upsertCommitDiff({
+        base_sha: shaTestlabFix,
+        head_sha: shaTestlabNext,
+        status: "ahead",
+        ahead_by: 1,
         behind_by: 0,
         changed_files: ["testlab/portal/api/src/main.ts"],
         source: "github_api",
@@ -253,6 +263,71 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       const devBranchSnap = fx.controller.getStatus();
       assert.equal(devBranchSnap.update_available, false);
       assert.equal(devBranchSnap.auto_update_eligible, false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("does not automatically redeploy a rolled-back Hub after unrelated commits", async () => {
+    const targetBranch = "hub-release";
+    const fx = createTestHubFixture({ targetBranch });
+    try {
+      const installed = "a".repeat(40);
+      const rolledBack = "b".repeat(40);
+      const head = "c".repeat(40);
+      writeFileSync(fx.buildFilePath, JSON.stringify({ commit_sha: installed, branch: targetBranch }));
+      writeFileSync(fx.statusFilePath, JSON.stringify({ state: "rolled_back", failed_target_sha: rolledBack }));
+      fx.controller.updateSettings({ auto_update_enabled: true });
+      fx.store.upsertRemoteRef({
+        ref_name: targetBranch,
+        ref_kind: "branch",
+        commit_sha: head,
+        source: "github_api",
+      });
+      fx.store.upsertCommitDiff({
+        base_sha: installed,
+        head_sha: head,
+        status: "ahead",
+        ahead_by: 2,
+        behind_by: 0,
+        changed_files: ["testlab/portal/api/src/main.ts", "src/solver.cpp"],
+        source: "github_api",
+      });
+
+      // The installed-to-head comparison alone cannot establish that the package changed.
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
+      const requests: string[] = [];
+      const sync = new GitHubRemoteSync({
+        store: fx.store,
+        config: { repo: "MateuszZelent/fullmag", token: "fixture", syncIntervalS: 60 },
+        extraDiffRefName: targetBranch,
+        getExtraDiffBaseShas: () => fx.controller.getUpdateDiffBaseShas(),
+        fetchImpl: async (url) => {
+          requests.push(String(url));
+          return Response.json({ status: "ahead", ahead_by: 1, behind_by: 0, files: [{ filename: "src/solver.cpp" }] });
+        },
+      });
+      await sync.syncMissingDiffs();
+      assert.deepEqual(requests, [`https://api.github.com/repos/MateuszZelent/fullmag/compare/${rolledBack}...${head}`]);
+      const snap = fx.controller.getStatus();
+      assert.equal(snap.update_available, true);
+      assert.equal(snap.auto_update_eligible, false);
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
+
+      // A partial comparison also cannot authorize an automatic retry.
+      fx.store.upsertCommitDiff({
+        base_sha: rolledBack,
+        head_sha: head,
+        status: "unknown",
+        ahead_by: 1,
+        behind_by: 0,
+        changed_files: ["testlab/portal/api/src/main.ts"],
+        source: "github_api",
+      });
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
+      assert.deepEqual(fx.triggeredTasks, []);
+      await fx.controller.triggerUpdate("MateuszZelent");
+      assert.deepEqual(fx.triggeredTasks, ["FullMagValid-Updater"]);
     } finally {
       fx.cleanup();
     }
