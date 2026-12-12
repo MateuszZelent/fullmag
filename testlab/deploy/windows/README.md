@@ -57,7 +57,7 @@ Po jednorazowym uruchomieniu `install-hub.ps1` w górnym pasku Hubu (widoczne wy
   3. sprawdza migawkę utworzoną przez [SQLite Online Backup API](https://www.sqlite.org/backup.html) za pomocą `PRAGMA quick_check` i publikuje samodzielny plik w `F:\FullMagValid\data\backups\`,
   4. przenosi `app` do `app-prev` i `app-next` do `app`, uruchamia serwer i sprawdza w `/api/health` nazwę usługi, status, czas startu procesu i SHA wydania. API lokalne i HTTPS z konfiguracji Caddy muszą wskazywać ten sam nowy proces,
   5. **automatycznie wycofuje zmianę** po błędzie podmiany, uruchomienia lub weryfikacji. Status `rolled_back` oznacza, że poprzedni Hub ponownie odpowiada lokalnie i przez HTTPS.
-- **Automatyczna aktualizacja** uruchamia się po wykryciu zmian w `testlab/**` na docelowej gałęzi. Domyślnie czeka na pustą kolejkę. Po wycofaniu wersji Hub wymaga potwierdzonej zmiany w `testlab/**` także względem wycofanego commita. Przy braku pełnego porównania nadal można ponowić próbę ręcznie.
+- **Automatyczna aktualizacja** uruchamia się po wykryciu zmian w `testlab/**` na docelowej gałęzi. Domyślnie czeka na pustą kolejkę, także na zakończenie uzgadniania wyników. Po instalacji nowego skryptu ponownie sprawdza kolejkę i ustawienia przed zatrzymaniem serwera. Jeśli w czasie budowania pojawi się zadanie, Hub działa dalej i może ponowić próbę po opróżnieniu kolejki. Po wycofaniu wersji Hub wymaga potwierdzonej zmiany w `testlab/**` także względem wycofanego commita. Przy braku pełnego porównania nadal można ponowić próbę ręcznie.
 - Z PowerShella można też wyzwolić aktualizację jednym poleceniem: `Start-ScheduledTask -TaskName "FullMagValid-Updater"`.
 
 ### Pierwsza aktualizacja po błędzie `ERR_MODULE_NOT_FOUND`

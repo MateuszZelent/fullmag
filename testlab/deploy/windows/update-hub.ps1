@@ -573,7 +573,37 @@ function Confirm-SwapDeadline([TimeSpan]$Elapsed) {
     }
 }
 
-function Switch-HubBuild([string]$RootPath, [int]$Port, [string]$TargetSha, [string]$InstalledSha) {
+function Test-HubAutoSwap([string]$AutoUpdateDb, [string]$SettingsPath) {
+    $settings = Read-JsonSafe $SettingsPath
+    if (-not $settings -or -not $settings.PSObject.Properties["auto_update_enabled"] -or
+        $settings.auto_update_enabled -isnot [bool] -or -not $settings.auto_update_enabled) {
+        return $false
+    }
+    if ($settings.PSObject.Properties["auto_update_only_when_idle"] -and
+        $settings.auto_update_only_when_idle -is [bool] -and -not $settings.auto_update_only_when_idle) {
+        return $true
+    }
+    # Keep this read-only query in sync with the controller's active attempt states.
+    $checkQueue = @'
+const db = new (require('node:sqlite').DatabaseSync)(process.argv[1], { readOnly: true, timeout: 3000 });
+try {
+  const active = db.prepare('SELECT 1 FROM run_attempts WHERE status IN (?, ?, ?, ?) LIMIT 1')
+    .get('queued', 'claimed', 'running', 'reconciling');
+  process.stdout.write(active ? 'busy' : 'idle');
+} finally {
+  db.close();
+}
+'@
+    $result = Invoke-NativeChecked {
+        & $nodeExe --no-warnings -e $checkQueue $AutoUpdateDb
+    } "Cannot confirm Hub queue state"
+    return ($result -ceq "idle")
+}
+
+function Switch-HubBuild(
+    [string]$RootPath, [int]$Port, [string]$TargetSha, [string]$InstalledSha,
+    [string]$AutoUpdateDb, [string]$SettingsPath
+) {
     $live = Join-Path $RootPath "app"
     $next = Join-Path $RootPath "app-next"
     $previous = Join-Path $RootPath "app-prev"
@@ -583,6 +613,9 @@ function Switch-HubBuild([string]$RootPath, [int]$Port, [string]$TargetSha, [str
     if (-not (Test-Path -LiteralPath (Join-Path $live "portal\api\dist\main.js"))) {
         throw "Missing installed Hub entrypoint. Preserving app-prev."
     }
+    Confirm-SwapDeadline $updateClock.Elapsed
+    if ($AutoUpdateDb -and -not (Test-HubAutoSwap $AutoUpdateDb $SettingsPath)) { return $false }
+    Repair-CaddyWorkingDirectory -RootPath $RootPath -AppDirPath $live
     if (Test-Path -LiteralPath $previous) {
         if (-not (Confirm-HubReadiness -RootPath $RootPath -InternalPort $Port -HttpsUri $script:HttpsUri -ExpectedSha $InstalledSha -MaxSeconds 10)) {
             throw "Cannot verify the current Hub. Preserving app-prev."
@@ -590,7 +623,10 @@ function Switch-HubBuild([string]$RootPath, [int]$Port, [string]$TargetSha, [str
         Remove-HubTree -Path $previous
     }
 
+    # Retiring the previous tree may itself take minutes on a busy NTFS disk.
     Confirm-SwapDeadline $updateClock.Elapsed
+    if ($AutoUpdateDb -and -not (Test-HubAutoSwap $AutoUpdateDb $SettingsPath)) { return $false }
+    Save-UpdateStatus -State "swapping"
     $previousMoved = $false
     $candidateMoved = $false
     try {
@@ -626,6 +662,7 @@ function Switch-HubBuild([string]$RootPath, [int]$Port, [string]$TargetSha, [str
         }
         throw "$reason$([Environment]::NewLine)Przywrocono i sprawdzono poprzednia wersje Hubu."
     }
+    return $true
 }
 
 function Open-HubUpdateLock([string]$Path) {
@@ -910,13 +947,25 @@ try {
     }
 
     # 5. Switch only after the staging checks and backup are complete.
-    Save-UpdateStatus -State "swapping"
-    Repair-CaddyWorkingDirectory -RootPath $DataRoot -AppDirPath $appDir
-    Switch-HubBuild -RootPath $DataRoot -Port $internalPort -TargetSha $targetSha -InstalledSha $installedSha
-    Sync-InstalledUpdaterScript -AppDirPath $appDir -RootPath $DataRoot
-    Write-UpdaterLog "SUCCESS: FullMagValid Hub updated to $branch @ $shortSha and passed loopback and HTTPS health checks."
-    $script:FailedTargetSha = $null
-    Save-UpdateStatus -State "succeeded" -Finished $true
+    $auto = @{}
+    if ($existingStatus -and $existingStatus.state -eq "queued" -and $triggeredBy -eq "auto-updater") {
+        $auto.AutoUpdateDb = $dbPath
+        $auto.SettingsPath = if ($envMap["FULLMAGVALID_HUB_UPDATE_SETTINGS_FILE"]) {
+            $envMap["FULLMAGVALID_HUB_UPDATE_SETTINGS_FILE"]
+        } else {
+            Join-Path (Split-Path -Parent $dbPath) "update-settings.json"
+        }
+    }
+    if (Switch-HubBuild -RootPath $DataRoot -Port $internalPort -TargetSha $targetSha -InstalledSha $installedSha @auto) {
+        Sync-InstalledUpdaterScript -AppDirPath $appDir -RootPath $DataRoot
+        Write-UpdaterLog "SUCCESS: FullMagValid Hub updated to $branch @ $shortSha and passed loopback and HTTPS health checks."
+        $script:FailedTargetSha = $null
+        Save-UpdateStatus -State "succeeded" -Finished $true
+    } else {
+        Write-UpdaterLog "Automatic update deferred because the queue or settings changed. The current Hub is still running."
+        Remove-HubTree -Path $appNextDir
+        Save-UpdateStatus -State "idle" -Finished $true
+    }
     exit 0
 } catch {
     $msg = $_.Exception.Message

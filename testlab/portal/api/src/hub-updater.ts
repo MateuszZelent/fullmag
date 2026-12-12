@@ -234,7 +234,7 @@ export class HubUpdaterController {
     const persisted = this.readPersistedStatus();
     const statusSnap = this.store.getStatusSnapshot(this.serverStartedAt);
     const queuePending = statusSnap.counts.queue_pending;
-    const queueRunning = statusSnap.counts.queue_running;
+    const queueRunning = statusSnap.counts.queue_running + statusSnap.counts.queue_reconciling;
     const queueBusy = queuePending > 0 || queueRunning > 0;
 
     const remoteRef = this.store.getRemoteRef(this.config.targetBranch);

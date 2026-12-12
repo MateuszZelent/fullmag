@@ -182,6 +182,20 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       });
       assert.equal(fx.triggeredTasks.length, 0);
 
+      // Reconciliation retains the worker lease until the attempt is resolved.
+      const fixtureDb = new DatabaseSync(path.join(fx.dir, "hub.sqlite"));
+      try {
+        fixtureDb.exec("UPDATE run_attempts SET status = 'reconciling' WHERE status = 'queued'");
+        assert.deepEqual(await fx.controller.maybeAutoUpdate(), {
+          triggered: false,
+          reason: "queue_busy",
+        });
+        assert.equal(fx.controller.getStatus().queue_running, 1);
+        fixtureDb.exec("UPDATE run_attempts SET status = 'queued' WHERE status = 'reconciling'");
+      } finally {
+        fixtureDb.close();
+      }
+
       // Cancel run -> queue idle -> maybeAutoUpdate triggers FullMagValid-Updater once!
       fx.store.cancelRun(enq.run.lab_run_id, "clear queue");
       const autoRes = await fx.controller.maybeAutoUpdate();

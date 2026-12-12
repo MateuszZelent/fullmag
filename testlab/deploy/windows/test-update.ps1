@@ -194,7 +194,27 @@ try {
     } else {
         New-TestRelease $appNextDir $new
     }
-    Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $new -InstalledSha $old
+    # Work can arrive while npm builds the release. A deferred update must leave
+    # both the current process and the staged release alone at the swap boundary.
+    $queueDb = Join-Path $DataRoot "queue.sqlite"
+    $settings = Join-Path $DataRoot "update-settings.json"
+    $auto = @{AutoUpdateDb=$queueDb; SettingsPath=$settings}
+    Write-Utf8NoBom $settings '{"auto_update_enabled":true,"auto_update_only_when_idle":true}'
+    & $nodeExe --no-warnings -e "const db=new (require('node:sqlite').DatabaseSync)(process.argv[1]); db.exec('CREATE TABLE run_attempts (status TEXT)'); db.prepare('INSERT INTO run_attempts VALUES (?)').run('running'); db.close()" $queueDb
+    Assert-True ($LASTEXITCODE -eq 0) "Queue setup failed"
+    $oldProcess = $script:child.Id
+    $swapped = Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $new -InstalledSha $old @auto
+    Assert-True ($script:child.Id -eq $oldProcess -and -not $swapped) "Automatic swap interrupted a busy Hub"
+    Write-Utf8NoBom $settings '{"auto_update_enabled":false,"auto_update_only_when_idle":false}'
+    Assert-True (-not (Test-HubAutoSwap @auto)) "Ignored an administrator disabling updates during the build"
+    Write-Utf8NoBom $settings '{"auto_update_enabled":true,"auto_update_only_when_idle":false}'
+    Assert-True (Test-HubAutoSwap @auto) "Ignored the configured opt-out of the idle guard"
+    Write-Utf8NoBom $settings '{"auto_update_enabled":true}'
+    Assert-True (-not (Test-HubAutoSwap @auto)) "Missing idle setting did not default to true"
+    & $nodeExe --no-warnings -e "const db=new (require('node:sqlite').DatabaseSync)(process.argv[1]); db.exec('DELETE FROM run_attempts'); db.close()" $queueDb
+    Assert-True ($LASTEXITCODE -eq 0) "Queue cleanup failed"
+    $swapped = Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $new -InstalledSha $old @auto
+    Assert-True ($swapped -eq $true) "Idle update was not resumed"
     Assert-True ($script:proxyRequests -gt 0) "Swap skipped HTTPS verification"
     Assert-True (Wait-LocalHealth -Port $port -MaxSeconds 5 -ExpectedSha $new) "Swapped build failed"
     if ($PreparedBuild) {
