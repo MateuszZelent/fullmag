@@ -1727,4 +1727,258 @@ out_dir = Path(os.environ["TESTLAB_OUTPUT_DIR"])
       await portal.stop();
     }
   });
+
+  it("delegates Fullmag script execution to backend container via provisioner exec_solver and enforces server-owned binding", async () => {
+    const provToken = "prov-secret-exec-solver-test";
+    const workerToken = "worker-secret-exec-solver-test";
+    const workerId = "solver-container-exec-test";
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fullmagvalid-exec-e2e-"));
+    const store = new TestLabStore({
+      dbPath: path.join(dir, "db", "testlab.sqlite"),
+      artifactsDir: path.join(dir, "artifacts"),
+    });
+    const server = createPortalServer({
+      store,
+      provisionerToken: provToken,
+      workerCredentials: [
+        {
+          token: workerToken,
+          worker_id: workerId,
+          worker_type: "runner-solver",
+          allowed_environment_ids: ["env-fullmag-solver-gpu", "env-fullmag-solver"],
+        },
+      ],
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const workerHeaders = { "Content-Type": "application/json" };
+    const provHeaders = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${provToken}`,
+    };
+    try {
+      // Bring host provisioner node online
+      const hbRes = await fetch(`${baseUrl}/api/provisioner/heartbeat`, {
+        method: "POST",
+        headers: provHeaders,
+        body: JSON.stringify({
+          node_id: "eos-test",
+          hostname: "eos-test",
+          capabilities: ["fullmag-checkout-provision", "gpu"],
+          gpu_available: true,
+          gpu_devices: [{ uuid: "GPU-aaaa-1111", model: "RTX Test", index: 0, vram_total_mb: 10240 }],
+          checkouts: [{ checkout_id: "master", path: "/repo", branch: "master", commit_sha: "02b0677fe8948a34e779397dd723da22021d971f", running: true, healthy: true }],
+        }),
+      });
+      assert.equal(hbRes.status, 200);
+
+      // Register scenario targeting Fullmag solver checkout
+      const scenRes = await fetch(`${baseUrl}/api/scenarios`, {
+        method: "POST",
+        headers: workerHeaders,
+        body: JSON.stringify({
+          scenario_id: "container-exec-demag-test",
+          title: "Container Exec Demag Test",
+          goal: "Verify Fullmag script delegates into backendContainer via exec_solver.",
+          mode: "solver_headless",
+          profile: "fullmag-fem-gpu",
+          target_checkout: "master",
+          entrypoint_source: "import fullmag as fm\nstudy = fm.study('container_exec')\n",
+          steps: [{ step_id: "s1", action: "Run inside backend container" }],
+          assertions: [
+            { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+            {
+              assertion_id: "a2",
+              step_id: "s1",
+              kind: "numeric.close",
+              actual: { artifact: "observables.json", field: "kxx" },
+              reference: { field: "kxx" },
+              expected_value: -0.3333333333,
+              atol: 5e-4,
+              rtol: 0,
+              unit: "T",
+            },
+          ],
+        }),
+      });
+      assert.equal(scenRes.status, 201);
+
+      const runRes = await fetch(`${baseUrl}/api/runs`, {
+        method: "POST",
+        headers: workerHeaders,
+        body: JSON.stringify({
+          scenario_id: "container-exec-demag-test",
+          environment_id: "env-fullmag-solver-gpu",
+          requested_node_id: "eos-test",
+          requested_solver_spec: {
+            engine: "fullmag",
+            discretization: "fem",
+            device: "gpu",
+            precision: "double",
+            fem_demag: "poisson_robin",
+          },
+        }),
+      });
+      assert.equal(runRes.status, 202);
+      const enq = (await runRes.json()) as { lab_run_id: string; attempt_id: string };
+
+      // Background fake provisioner handling provision -> exec_solver -> cleanup
+      const seenModes: string[] = [];
+      let seenExecPayload: {
+        script_rel_path: string;
+        files: Array<{ path: string; content_base64: string }>;
+        env: Record<string, string>;
+      } | null = null;
+      let seenContainerForExec: string | null = null;
+      let stopProv = false;
+      const provLoop = (async () => {
+        while (!stopProv) {
+          const claimRes = await fetch(`${baseUrl}/api/provisioner/claim`, {
+            method: "POST",
+            headers: provHeaders,
+            body: JSON.stringify({ node_id: "eos-test" }),
+          });
+          if (claimRes.status === 200) {
+            const { job } = (await claimRes.json()) as { job: Record<string, unknown> };
+            const mode = String(job.mode);
+            seenModes.push(mode);
+            if (mode === "reuse_or_build" || mode === "rebuild") {
+              await fetch(`${baseUrl}/api/provisioner/jobs/${job.job_id}/complete`, {
+                method: "POST",
+                headers: provHeaders,
+                body: JSON.stringify({
+                  status: "ready",
+                  result: {
+                    checkout_id: "master",
+                    branch: "master",
+                    commit_sha: "02b0677fe8948a34e779397dd723da22021d971f",
+                    compose_project: "fullmag-master",
+                    target_url: "http://127.0.0.1:18081",
+                    backend_api_url: "http://127.0.0.1:18081",
+                    reused_running_group: true,
+                    backend_container: "fullmag-master-backend-1",
+                    ephemeral_dir: `/tmp/testlab-ephemeral-${job.attempt_id}`,
+                    attached_network: "fullmag-master_default",
+                    attached_container: "runner-solver-1",
+                  },
+                }),
+              });
+            } else if (mode === "exec_solver") {
+              seenContainerForExec = String(job.backend_container);
+              seenExecPayload = job.exec_payload as typeof seenExecPayload;
+              const obs = JSON.stringify({ kxx: -0.3333333333, e_demag_final: 1.06e-21 });
+              const execManifest = JSON.stringify({
+                run_id: "native_run_fem_gpu_001",
+                resolved_lane: "fem_gpu",
+                resolved_backend: "fem",
+                resolved_device: "gpu",
+                confirmed_gpu_uuid: "GPU-aaaa-1111",
+                confirmed_gpu_model: "RTX Test",
+                fidelity_status: "verified",
+                build_identity: {
+                  git_commit: "02b0677fe8948a34e779397dd723da22021d971f",
+                  source_snapshot_sha256: "a".repeat(64),
+                  worktree_state: "clean",
+                  built_at_utc: "2026-12-11T23:00:00Z",
+                },
+                resolved_solver_spec: {
+                  engine: "fullmag",
+                  discretization: "fem",
+                  device: "gpu",
+                  precision: "double",
+                  fem_demag: "poisson_robin",
+                  gpu_uuid: "GPU-aaaa-1111",
+                  gpu_model: "RTX Test",
+                },
+              });
+              await fetch(`${baseUrl}/api/provisioner/jobs/${job.job_id}/complete`, {
+                method: "POST",
+                headers: provHeaders,
+                body: JSON.stringify({
+                  status: "ready",
+                  result: {
+                    exit_code: 0,
+                    duration_ms: 420,
+                    stdout: "FEM GPU container execution succeeded\n",
+                    stderr: "",
+                    rusage: { cpu_time_s: 0.35, ram_peak_bytes: 32_000_000 },
+                    output_files: [
+                      { path: "observables.json", content_base64: Buffer.from(obs).toString("base64") },
+                      { path: "fullmag_execution.json", content_base64: Buffer.from(execManifest).toString("base64") },
+                      { path: "../escape.txt", content_base64: Buffer.from("blocked").toString("base64") },
+                    ],
+                  },
+                }),
+              });
+            } else if (mode === "cleanup") {
+              await fetch(`${baseUrl}/api/provisioner/jobs/${job.job_id}/complete`, {
+                method: "POST",
+                headers: provHeaders,
+                body: JSON.stringify({ status: "ready", result: { cleaned: true, detached_network: true } }),
+              });
+            }
+          }
+          await delay(30);
+        }
+      })();
+
+      try {
+        const worker = createSolverRunnerLoop({
+          baseUrl,
+          workerId,
+          workerToken,
+          nodeId: "eos-test",
+          environmentIds: ["env-fullmag-solver-gpu", "env-fullmag-solver"],
+          gpuDevices: [{ uuid: "GPU-aaaa-1111", model: "RTX Test", index: 0, vram_total_mb: 10240 }],
+          pollIntervalMs: 50,
+          adapter: new ProcessSolverTargetAdapter({
+            samplePeriodMs: 40,
+            gpuProbe: async () => ({
+              samples: [
+                {
+                  deviceId: "GPU-aaaa-1111",
+                  model: "RTX Test",
+                  driverVersion: "560.94",
+                  gpuUtilPct: 45,
+                  vramUsedBytes: 512 * 1024 * 1024,
+                  exclusive: true,
+                },
+              ],
+            }),
+          }),
+        });
+        const processed = await worker.runOnce();
+        assert.equal(processed, true);
+      } finally {
+        stopProv = true;
+        await provLoop;
+      }
+
+      assert.deepEqual(seenModes, ["reuse_or_build", "exec_solver", "cleanup"]);
+      assert.equal(seenContainerForExec, "fullmag-master-backend-1");
+      assert.ok(seenExecPayload, "expected exec_payload delivered to provisioner");
+      assert.equal(seenExecPayload!.script_rel_path, "scenario.py");
+      const stagedPaths = seenExecPayload!.files.map((f) => f.path);
+      assert.ok(stagedPaths.includes("_testlab_supervisor.py"));
+      assert.ok(stagedPaths.includes("harness/fullmagvalid_harness.py"));
+      assert.ok(stagedPaths.includes("package/scenario.py"));
+      assert.equal(seenExecPayload!.env.CUDA_VISIBLE_DEVICES, "GPU-aaaa-1111");
+
+      const finalRunRes = await fetch(`${baseUrl}/api/runs/${enq.lab_run_id}`);
+      const finalRun = (await finalRunRes.json()) as {
+        run: { verdict: string; status: string; attempts: Array<{ resolved_lane: string | null; artifacts: Array<{ relative_path: string }> }> };
+      };
+      assert.equal(finalRun.run.status, "completed");
+      assert.equal(finalRun.run.verdict, "passed");
+      const att = finalRun.run.attempts[0]!;
+      assert.equal(att.resolved_lane, "fem_gpu");
+      assert.ok(!att.artifacts.some((a) => a.relative_path.includes("escape.txt")));
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
