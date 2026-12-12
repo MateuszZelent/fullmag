@@ -109,7 +109,8 @@
         "sym_049"
       ],
       "sources": [
-        "llg-certificate"
+        "llg-certificate",
+        "static-ramp-contract"
       ]
     },
     {
@@ -820,6 +821,12 @@
       "path": "backends/fem/tests/frequency_domain/driven_orbit_contract.cpp",
       "symbol": "phase_local_jacobian_matches_full_differences",
       "responsibility": "Compares the phase-local and full finite-difference correctors for coupled spins."
+    },
+    {
+      "id": "static-ramp-contract",
+      "path": "backends/fem/tests/frequency_domain/driven_orbit_contract.cpp",
+      "symbol": "zero_rf_ramp_checks_equilibrium_without_dividing_by_the_torque",
+      "responsibility": "Sprawdza skalę błędu statycznego i odrzucenie momentu niezgodnego z równowagą."
     },
     {
       "id": "llg-certificate",

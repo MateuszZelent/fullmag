@@ -26,6 +26,9 @@ struct MacrospinField {
     bool fail = false;
     std::size_t missing_component_phases = 0u;
     std::size_t calls = 0u;
+    double transverse_field = 0.0;
+    std::size_t validation_phases = 0u;
+    double validation_transverse_field = 0.0;
 };
 
 bool evaluate_macrospin_field(
@@ -57,7 +60,8 @@ bool evaluate_macrospin_field(
         for (std::size_t spin = 0u; spin < spin_count; ++spin) {
             const std::size_t offset = 3u * (phase * spin_count + spin);
             if (phase_count != field->missing_component_phases) {
-                effective_field_aos[offset] = 0.0;
+                effective_field_aos[offset] = field->transverse_field +
+                    (phase_count == field->validation_phases ? field->validation_transverse_field : 0.0);
             }
             effective_field_aos[offset + 1u] = 0.0;
             // H_z = 60 kA/m + H_k m_z, with H_k = 40 kA/m.
@@ -362,6 +366,54 @@ bool fixed_frequency_macrospin_has_full_gilbert_residual()
     passed &= check(max_oracle_sample_error(orbit) < 2.0e-5,
         "phase-locked orbit must match the analytic rotating macrospin solution");
     return passed;
+}
+
+bool zero_rf_ramp_checks_equilibrium_without_dividing_by_the_torque()
+{
+    using namespace fullmag::fem::fd;
+    constexpr double weight[] = {3.0e-26};
+    constexpr double alpha[] = {kAlpha};
+    constexpr double reference[] = {0.0, 0.0, 1.0};
+    const auto seed = equilibrium_seed(64u);
+    MacrospinField field{};
+    auto problem = make_problem(seed, reference, weight, alpha, &field);
+    const double omega = kStartW * kGamma0 * kHref;
+    DrivenOrbitResult orbit{};
+    char error[512]{};
+
+    // A transverse solve error on the independent grid is tiny compared to
+    // H_z. Dividing by the torque itself would report exactly one at rest.
+    field.validation_phases = problem.validation_samples;
+    field.validation_transverse_field = 2.0e-9;
+    const auto static_status = solve_driven_orbit_at_frequency(
+        problem, omega, 0.0, &orbit, error, sizeof(error));
+    bool ok = check(static_status == DrivenOrbitStatus::success, error);
+    ok &= check(orbit.certified && field.calls == 2u &&
+                std::abs(orbit.relative_gilbert_residual / 2.0e-14 - 1.0) < 1.0e-12,
+                "zero-drive equilibrium must retain the small nonzero torque certificate");
+
+    field.validation_transverse_field = 1.0;
+    const auto unbalanced = solve_driven_orbit_at_frequency(
+        problem, omega, 0.0, &orbit, error, sizeof(error));
+    ok &= check(unbalanced != DrivenOrbitStatus::success && !orbit.certified,
+                "a projected equilibrium with a resolvable dense torque must fail");
+
+    // A genuine static tilt needs a correction. For H_z = 60 kA/m +
+    // 40 kA/m m_z the final state must align with the self-consistent field.
+    field.validation_transverse_field = 0.0;
+    field.transverse_field = 300.0;
+    const auto tilted = solve_driven_orbit_at_frequency(
+        problem, omega, 0.0, &orbit, error, sizeof(error));
+    ok &= check(tilted == DrivenOrbitStatus::success, error);
+    if (!check(orbit.certified && orbit.sampled_m_aos.size() == 3u * problem.output_phase_count,
+               "static ramp must reach the tilted-field equilibrium")) return false;
+    for (std::size_t phase = 0u; phase < orbit.output_phase_count; ++phase) {
+        const double *m = orbit.sampled_m_aos.data() + 3u * phase;
+        ok &= check(m[0] > 0.0029 && m[0] < 0.0031 && std::abs(m[1]) < 1.0e-11 &&
+                    std::abs(300.0 * m[2] - (60000.0 + 40000.0 * m[2]) * m[0]) < 1.0e-6,
+                    "the zero-drive solution must be stationary and torque-free at every phase");
+    }
+    return ok;
 }
 
 bool weak_resolvable_rf_is_not_lost_to_an_absolute_newton_tolerance()
@@ -732,6 +784,7 @@ int main()
 {
     bool passed = true;
     passed &= fixed_frequency_macrospin_has_full_gilbert_residual();
+    passed &= zero_rf_ramp_checks_equilibrium_without_dividing_by_the_torque();
     passed &= weak_resolvable_rf_is_not_lost_to_an_absolute_newton_tolerance();
     passed &= near_antipode_newton_stays_inside_the_chart(false);
     passed &= near_antipode_newton_stays_inside_the_chart(true);

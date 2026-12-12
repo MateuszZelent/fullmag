@@ -34,8 +34,9 @@ constexpr double kKspRelativeTolerance = 1.0e-3;
 constexpr std::size_t kDenseJacobianMaxUnknowns = 128u;
 // A periodic exchange quotient can exhaust unpreconditioned matrix-free GMRES
 // in the RF ramp on small cells. Give these cells the centered Jacobian up
-// to a bounded 512 KiB matrix while retaining the residual admission gates.
-constexpr std::size_t kPeriodicDenseJacobianMaxUnknowns = 256u;
+// to 1.125 MiB in FP64. A 25-spin cell at K=3 needs 350 coefficients
+// and one PALC frequency. Keep the same independent residual gates.
+constexpr std::size_t kPeriodicDenseJacobianMaxUnknowns = 384u;
 
 enum class EvaluationFailure {
     none,
@@ -1301,6 +1302,8 @@ bool certify_dense_full_gilbert(
     ScaledEuclideanNorm damping_norm{};
     ScaledEuclideanNorm torque_norm{};
     ScaledEuclideanNorm roundoff_norm{};
+    ScaledEuclideanNorm static_field_norm{};
+    ScaledEuclideanNorm static_phase_speed_norm{};
     const double epsilon = std::numeric_limits<double>::epsilon();
     for (std::size_t phase = 0u; phase < workspace.validation_count; ++phase) {
         const double cosine = std::cos(phases[phase]);
@@ -1376,6 +1379,10 @@ bool certify_dense_full_gilbert(
                 damping_norm.add(weight * damping_component[component]);
                 torque_norm.add(weight * torque_component[component]);
                 roundoff_norm.add(weight * roundoff_component[component]);
+                if (drive_scale == 0.0) {
+                    static_field_norm.add(weight * applied[component]);
+                    static_phase_speed_norm.add(weight * derivative[component]);
+                }
             }
         }
     }
@@ -1390,6 +1397,25 @@ bool certify_dense_full_gilbert(
             "dense full-vector Gilbert residual norm is non-finite");
         workspace.failure = EvaluationFailure::nonfinite;
         return false;
+    }
+    if (drive_scale == 0.0) {
+        // Only the unpublished, zero-RF ramp seed is an equilibrium. At
+        // rest the dynamic ratio is |m x H| / |m x H| for any nonzero
+        // roundoff in the field solve. Scale by gamma |H| here and require
+        // the rates themselves to vanish, even if they cancel in the LLG.
+        const double scale = workspace.problem.gamma0_m_per_a_s * static_field_norm.value();
+        const double phase_speed = static_phase_speed_norm.value();
+        if (!std::isfinite(scale) || !std::isfinite(phase_speed)) {
+            write_message(error, error_capacity, "static Gilbert field or phase speed is non-finite");
+            workspace.failure = EvaluationFailure::nonfinite;
+            return false;
+        }
+        const double defect = std::max(numerator, denominator);
+        const double relative = scale > 0.0 ? defect / scale :
+            (defect == 0.0 ? 0.0 : std::numeric_limits<double>::max());
+        *out_relative_residual = std::isfinite(relative)
+            ? std::max(relative, phase_speed) : std::numeric_limits<double>::max();
+        return true;
     }
     if (denominator <= roundoff_bound && numerator <= roundoff_bound) {
         // A torque-free orbit can have no natural rate scale. Treat only a

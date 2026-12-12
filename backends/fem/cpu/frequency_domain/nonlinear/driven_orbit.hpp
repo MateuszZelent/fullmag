@@ -68,6 +68,8 @@ struct DrivenOrbitResult {
     double angular_frequency_rad_s = 0.0;
     double frequency_scale_rad_s = 0.0;
     double drive_scale = 0.0;
+    // At zero ramp scale this also tests stationarity using gamma ||H||.
+    // Every nonzero drive uses the relative three-rate Gilbert residual.
     double relative_gilbert_residual = 0.0;
     double projected_residual = 0.0;
     ConservativeOrbitPhysicsFingerprint physics_fingerprint{};
