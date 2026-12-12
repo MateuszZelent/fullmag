@@ -1,0 +1,171 @@
+{
+  "document": {
+    "path": "public_docs/site/numerical-methods/eigensolvers/nonlinear-orbits.md",
+    "reviewed_revision": "eba164348cbbba34bd65b6484a5f83444b19bffc",
+    "source_of_truth": "docs/physics/0842-conservative-nonlinear-spin-wave-eigenmodes.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "implemented"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "The planner requires native FEM CPU."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "No FDM nonlinear-orbit plan exists."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "No FDM nonlinear-orbit plan exists."
+    }
+  ],
+  "sources": [
+    {
+      "id": "stage",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_nonlinear_dispersion",
+      "responsibility": "Builds the public nonlinear-orbit stage and serializes its study model."
+    },
+    {
+      "id": "model",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class NonlinearDispersion",
+      "responsibility": "Validates and serializes conservative nonlinear-orbit parameters."
+    },
+    {
+      "id": "planner",
+      "path": "crates/fullmag-plan/src/lib.rs",
+      "symbol": "plan",
+      "responsibility": "Rejects unsupported nonlinear-orbit execution lanes and records the resolved FEM CPU plan."
+    },
+    {
+      "id": "solver",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp",
+      "symbol": "solve_conservative_orbit",
+      "responsibility": "Solves the conservative 3D orbit and checks the LLG residual."
+    }
+  ],
+  "symbols": [
+    {
+      "id": "m",
+      "latex": "$\\mathbf m$",
+      "meaning": "Reduced magnetization with unit norm",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "tau",
+      "latex": "$\\tau$",
+      "meaning": "Dimensionless phase around the periodic orbit",
+      "si_unit": "$\\mathrm{rad}$"
+    },
+    {
+      "id": "omega",
+      "latex": "$\\omega$",
+      "meaning": "Angular frequency of the periodic orbit",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "gamma0",
+      "latex": "$\\gamma_0$",
+      "meaning": "Gyromagnetic factor for an effective field in A/m",
+      "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"
+    },
+    {
+      "id": "Heff",
+      "latex": "$\\mathbf H_{\\mathrm{eff}}$",
+      "meaning": "Effective magnetic field",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    }
+  ],
+  "equations": [
+    {
+      "id": "nonlinear-orbit-llg",
+      "symbols": [
+        "omega",
+        "tau",
+        "m",
+        "gamma0",
+        "Heff"
+      ],
+      "sources": [
+        "model",
+        "planner",
+        "solver"
+      ]
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "`seed_angle_rad`",
+        "type": "`float`",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad}$",
+        "validation": "Finite and $0<\\theta<\\pi$",
+        "meaning": "Initial cone angle around the reference magnetization",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.seed_angle_rad`"
+      },
+      {
+        "python": "`action_target_j_s`",
+        "type": "`float | None`",
+        "default": "`None`",
+        "si_unit": "$\\mathrm{J\\,s}$",
+        "validation": "Finite and positive. use the per-length target in `waveguide` instead",
+        "meaning": "Optional total spin-action target for the orbit",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.action_target_j_s`"
+      },
+      {
+        "python": "`harmonics`",
+        "type": "`int`",
+        "default": "`8`",
+        "si_unit": "$1$",
+        "validation": "Integer $\\ge1$",
+        "meaning": "Fourier harmonics retained for the orbit",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.harmonics`"
+      },
+      {
+        "python": "`phase_samples`",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "If set, integer $\\ge4K+1$",
+        "meaning": "Phase samples used to project the orbit",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.phase_samples`"
+      },
+      {
+        "python": "`validation_samples`",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "If set, at least twice the projection count plus one",
+        "meaning": "Independent phase samples used for residual validation",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.validation_samples`"
+      },
+      {
+        "python": "`llg_residual_rtol`",
+        "type": "`float`",
+        "default": "`1e-8`",
+        "si_unit": "$1$",
+        "validation": "Finite and $0<r<1$",
+        "meaning": "Relative tolerance for the full LLG residual",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.llg_residual_rtol`"
+      }
+    ]
+  }
+}

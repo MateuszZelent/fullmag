@@ -383,7 +383,7 @@ Floquet data; they are not exposed as direct attributes on the `Result` object.
 ## Scientific bibliography
 
 - F. J. Muñoz-Almaraz et al., “Continuation of periodic orbits in conservative and Hamiltonian systems,” *Physica D* **181**, 1–38 (2003), [doi:10.1016/S0167-2789(03)00097-6](https://doi.org/10.1016/S0167-2789(03)00097-6).
-- K. Deconinck and J. N. Kutz, “Computing spectra of linear operators using the Floquet–Fourier–Hill method,” *Journal of Computational Physics* **219**, 296–321 (2006), [doi:10.1016/j.jcp.2006.03.020](https://doi.org/10.1016/j.jcp.2006.03.020).
+- B. Deconinck and J. N. Kutz, “Computing spectra of linear operators using the Floquet–Fourier–Hill method,” *Journal of Computational Physics* **219**, 296–321 (2006), [doi:10.1016/j.jcp.2006.03.020](https://doi.org/10.1016/j.jcp.2006.03.020).
 - K. I. Dickson et al., “Condition estimates for pseudo-arclength continuation,” [arXiv:math/0603716](https://arxiv.org/abs/math/0603716).
 
 (python-api-studies-nonlinear-orbits-source-code-index)=

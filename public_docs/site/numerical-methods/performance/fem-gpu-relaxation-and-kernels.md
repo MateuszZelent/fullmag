@@ -12,11 +12,9 @@ owner: fullmag-public-docs
 (perf-fem-gpu-kernels-problem-statement)=
 ## Scope and purpose
 
-Once direct `cuDSS` demagnetization shrinks scalar-potential solves from hundreds of milliseconds
-to single-digit milliseconds, relaxation iteration counts and short-range kernel/transfer overhead
-dominate `FEM GPU` wall time. This page documents the qualified Wave 1 and Wave 3 optimizations
-that address those remaining bottlenecks while preserving discrete variational derivatives and
-energy monotonicity:
+FEM GPU relaxation time depends on demagnetization, iteration count, field kernels and data transfers.
+This page describes the implemented preconditioner and kernel changes, with their parity and
+performance evidence. Energy and its discrete derivatives remain the acceptance checks.
 
 1. **Qualified cooperative-PCG exchange-mass preconditioning (`bb_exchange_mass`)** for `FEM GPU`
    projected-gradient Barzilai--Borwein (`PG-BB`), promoted to default under `policy="auto"` when

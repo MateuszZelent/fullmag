@@ -15,7 +15,10 @@ source_of_truth: "Relaxation validation, relax-stage lowering, and native FEM CP
 (numerical-methods-time-integration-tangent-plane-methods-problem-statement)=
 ## Scope and purpose
 
-This chapter documents the tangent-plane projection formalism and the native FEM linearly implicit tangent-plane relaxation method (`tangent_plane_implicit` in `backends/fem/cpu/mfem/relaxation/tangent_plane_implicit.cpp`). Because the reduced magnetization $\mu_i \in \mathbb{S}^2$ evolves on the unit sphere, any physically admissible velocity or search direction $\mathbf{w}_i$ must lie in the local tangent space $T_{\mu_i}\mathbb{S}^2$. `tangent_plane_implicit` solves a global $2N_{\mathcal{A}}$-dimensional tangent-space mass-plus-exchange linear system (optionally augmented by local anisotropy/Zeeman curvature and matrix-free non-exchange tangent terms), retracts $\mu_i + \tau \mathbf{w}_i$ back onto $\mathbb{S}^2$, and enforces a strict Armijo energy-decrease gate with roundoff bounds.
+`tangent_plane_implicit` is a linearly implicit FEM CPU relaxation method. It computes each update in
+the tangent plane, solves a global system for the update, then normalizes magnetization back to the
+unit sphere. An Armijo test accepts only steps that reduce energy. The equations and implementation
+limits are described below.
 
 (numerical-methods-time-integration-tangent-plane-methods-governing-equations)=
 ## Scientific and numerical model

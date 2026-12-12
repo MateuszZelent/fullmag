@@ -110,10 +110,10 @@ before interpreting a gap or slope. The {doc}`magnonic crystal example <control-
 |---|---|---|
 | Which small oscillations exist near equilibrium? | `add_eigenmodes` | [Dispersion along a path](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_eigenmodes_dispersion_k_path.py) |
 | What is the linear response to an RF field? | `add_frequency_response` | [Susceptibility at 1 GHz](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_frequency_response_cpu_free_smoke.py) |
-| What is the free precession frequency at a finite cone angle? | `add_nonlinear_dispersion` | [Conservative Larmor orbit](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_conservative_larmor_orbit.py) |
-| How does a damped oscillator respond as the drive frequency changes? | `add_nonlinear_frequency_response` | [Foldover in a rotating field](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_driven_frc_foldover.py) |
-| Will a perturbation grow over successive periods? | `add_floquet_stability` | [Stability along the driven curve](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_floquet_frc_stability.py) |
-| Where are the complex resonances of a magnet coupled to a finite elastic substrate? | `add_dispersive_nep` | [YIG film on GGG](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_dispersive_nep_slab.py) |
+| How does {doc}`free precession <../numerical-methods/eigensolvers/nonlinear-orbits>` depend on cone angle? | `add_nonlinear_dispersion` | [Conservative Larmor orbit](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_conservative_larmor_orbit.py) |
+| How does the {doc}`driven response <../numerical-methods/frequency-domain/nonlinear-frequency-response>` change with frequency? | `add_nonlinear_frequency_response` | [Foldover in a rotating field](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_driven_frc_foldover.py) |
+| Is the {doc}`periodic orbit stable <../numerical-methods/eigensolvers/floquet-stability>`? | `add_floquet_stability` | [Stability along the driven curve](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_floquet_frc_stability.py) |
+| Where are the {doc}`resonances of a magnet on an elastic substrate <../numerical-methods/frequency-domain/dispersive-nep>`? | `add_dispersive_nep` | [YIG film on GGG](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_dispersive_nep_slab.py) |
 
 The last four examples use **FEM CPU in double precision**. Use the Python
 package and runtime from the same checkout. The planner rejects GPU and FDM
@@ -127,9 +127,12 @@ nothing conclusive about stability. Pass the earlier orbit's `stage_id` as
 `orbit_stage_id` to analyse a specific branch. This Floquet analysis follows
 perturbations in time. `FloquetBC` in the strip example sets a spatial phase.
 
-See the {doc}`eigenmode parameters <../python-api/studies/eigenmodes>`,
+For the Python arguments, see {doc}`linear modes <../python-api/studies/eigenmodes>`,
+{doc}`nonlinear orbits and stability <../python-api/studies/nonlinear-orbits>`
+and {doc}`the dispersive eigenproblem <../python-api/studies/dispersive-nep>`.
+To check the strip calculation, compare the
 {doc}`linearized equations <../numerical-methods/eigensolvers/linearized-llg>`
-and {doc}`validation cases <../validation/exchange-spin-waves/index>`.
+with the {doc}`exchange spin-wave tests <../validation/exchange-spin-waves/index>`.
 
 ## Source-code index
 

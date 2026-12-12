@@ -313,9 +313,9 @@ folder; `Result` does not expose a dedicated NEP attribute.
 ## Scientific bibliography
 
 - S. Güttel and F. Tisseur, “The nonlinear eigenvalue problem,” *Acta Numerica* **26**, 1–94 (2017), [doi:10.1017/S0962492917000034](https://doi.org/10.1017/S0962492917000034).
-- V. Mehrmann and H. Voss, “Nonlinear eigenvalue problems: a challenge for modern eigenvalue methods,” *GAMM-Mitteilungen* **27**, 121–152 (2004), [doi:10.1002/gamm.201490006](https://doi.org/10.1002/gamm.201490006).
+- V. Mehrmann and H. Voss, “Nonlinear eigenvalue problems: a challenge for modern eigenvalue methods,” *GAMM-Mitteilungen* **27**, 121–152 (2004), [doi:10.1002/gamm.201490007](https://doi.org/10.1002/gamm.201490007).
 - [SLEPc EPS documentation](https://slepc.upv.es/release/documentation/manual/eps.html).
-- A. Körber et al., “Finite-element dynamic-matrix approach for propagating spin waves,” *Journal of Applied Physics* **133**, 013901 (2023), [doi:10.1063/5.0107457](https://doi.org/10.1063/5.0107457). This provides context for wave-vector-dependent dipolar operators; it does not describe the finite-airbox closure used here.
+- L. Körber et al., “Finite-element dynamic-matrix approach for propagating spin waves: Extension to mono- and multi-layers of arbitrary spacing and thickness,” *AIP Advances* **12**, 115206 (2022), [doi:10.1063/5.0107457](https://doi.org/10.1063/5.0107457). This paper describes wave-vector-dependent dipolar operators. FullMag uses a finite airbox here.
 
 (python-api-studies-dispersive-nep-source-code-index)=
 ## Source-code index

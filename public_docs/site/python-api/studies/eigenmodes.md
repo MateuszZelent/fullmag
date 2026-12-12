@@ -250,9 +250,10 @@ For nonzero wave vectors with dynamic demagnetization, use
 `operator="full_2x2"`, `magnetostatic_bc="floquet_airbox"` and
 `target="nearest"` or `"frequency_window"`. The GPU planner accepts
 a single vector or a path containing a nonzero vector in strict mode
-with P1 elements and double precision. Check the
-{doc}`tested cases <../../validation/qualification-status>` for device
-and memory limits.
+with P1 elements and double precision. The
+{doc}`reported GPU test <../../validation/qualification-status>` covers
+one five-point path. For a new geometry, check convergence and compare
+the modes with a CPU calculation at the same wave vectors.
 
 (python-api-studies-eigenmodes-implementation-mapping)=
 ## 9. Implementation mapping

@@ -11,21 +11,21 @@ source_of_truth: /physics/interactions/demagnetization/periodic-demag, /physics/
 (numerical-methods-frequency-domain-floquet-response)=
 # Floquet frequency-domain response
 
-This chapter specifies how Bloch–Floquet phase boundary conditions ($\mathbf k \neq \mathbf 0$) are
-incorporated into the driven frequency-response solver on a periodic unit cell or 2.5D waveguide
-cross-section, and clarifies the solver boundary against GPU `cuDSS` direct driven response and the
-narrow single-$\mathbf k$ GPU Floquet modal slice.
+Use Bloch–Floquet boundaries for a periodic sample driven at a nonzero
+wave vector. The complex phase couples opposite faces. The GPU direct
+solver rejects this driven case. For a free oscillation at the same
+wave vector, see {doc}`Floquet eigenmodes <../eigensolvers/linearized-llg>`.
 
 (floquet-response-problem-statement)=
 ## 1. Physical problem and Bloch–Floquet boundary closure
 
-In a spatially periodic magnonic crystal or translationally invariant waveguide with static periodic
-equilibrium $\mathbf m_0(\mathbf r + \Delta\mathbf r) = \mathbf m_0(\mathbf r)$, a spatially
-modulated harmonic excitation field $\widehat{\mathbf h}_{\mathrm{ext}}(\mathbf r)\propto \mathrm e^{\mathrm i\mathbf k\cdot\mathbf r}$
-excites Bloch spin waves at wave vector $\mathbf k$ and angular frequency $\omega = 2\pi f$. Solving
-the driven response on a single unit cell requires coupling periodic master/slave boundary node
-pairs with a complex Bloch phase factor for both the tangent magnetization perturbation
-$\widehat{\mathbf q}$ and the dynamic magnetostatic scalar potential $\widehat{\phi}$.
+Consider a unit cell with periodic equilibrium
+$\mathbf m_0(\mathbf r + \Delta\mathbf r) = \mathbf m_0(\mathbf r)$.
+A harmonic drive at $\omega = 2\pi f$ can vary in space as
+$\widehat{\mathbf h}_{\mathrm{ext}}(\mathbf r)\propto \mathrm e^{-\mathrm i\mathbf k\cdot\mathbf r}$.
+For this drive, apply the same Bloch phase to the tangent magnetization
+$\widehat{\mathbf q}$ and the dynamic scalar potential $\widehat{\phi}$
+at each pair of matching boundary nodes.
 
 (floquet-response-governing-equations)=
 ## 2. Governing equations
@@ -45,7 +45,7 @@ complex magnetization and magnetostatic scalar potential amplitudes satisfy:
 ```
 
 where the sign in the exponent follows `FloquetBC.phase_convention` (default
-`"exp_minus_i_k_dot_delta_r"`) and $C(\mathbf k)$ is the complex unitary boundary-prolongation
+`"exp_minus_i_k_dot_delta_r"`) and $C(\mathbf k)$ is the complex boundary-prolongation
 matrix mapping reduced master degrees of freedom $\widehat{\mathbf q}$ to full mesh degrees of
 freedom $\widehat{\mathbf q}_{\mathrm{full}}$.
 
@@ -97,7 +97,7 @@ its real-split $2\times 2$ block representation.
 | `FloquetBC(pair_ids=...)` | Applies $\mathrm e^{\pm\mathrm i\mathbf k\cdot\Delta\mathbf r}$ across conforming master/slave face nodes. | Partner faces must have matching node topology certified by the V6 seam map. |
 | `magnetostatic_bc="floquet_airbox"` | Applies the same Bloch phase factor to $\widehat{\phi}$ on lateral airbox boundaries while retaining Robin/Dirichlet closure on open top/bottom airbox faces. | Required when `include_demag=True` at $\mathbf k \neq \mathbf 0$; using `magnetostatic_bc="open"` at $\mathbf k \neq \mathbf 0$ breaks Bloch translational invariance. |
 | `solver_method="gpu_sparse_direct"` | GPU `cuDSS` general complex LU for driven frequency response ({doc}`response-solver`). | **Explicitly rejected** by [`frequency_response_solver_method_rejection_reason`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/frequency_response.rs#L223) on nonzero-$\mathbf k$ Floquet boundaries (`floquet_airbox` or nonzero-$\mathbf k$ `spin_wave_bc="floquet"`); under `solver_method="auto"`, GPU sweeps fall back explicitly to `gpu_operator_host_krylov` with `solver_fallback_reason="nonzero_k_floquet_unsupported"`. |
-| Single-$\mathbf k$ GPU Floquet modal slice | Source-visible `cuDSS` Hermitian augmented shift slice (`solve_gpu_floquet_shared_domain`, `augmented_floquet_cudss_cuda`). | Scoped strictly to `StudyIR::Eigenmodes` with a single `KPoint` and `alpha = 0` ({doc}`/numerical-methods/eigensolvers/linearized-llg`); does not enable GPU direct driven response at nonzero $\mathbf k$. |
+| GPU Floquet eigenmodes | `solve_gpu_floquet_shared_domain` uses `cuDSS` for the augmented eigenproblem. | A supported eigenmode calculation does not enable a direct GPU solve for a driven field. |
 
 (floquet-response-python-api)=
 ## 5. Python API and complete parameter reference
@@ -205,7 +205,7 @@ study.stages.add_frequency_response(
 | Solver | Device | Status | Realization |
 |---|---|---|---|
 | FEM | CPU | partial | Projected Floquet response (`FloquetReducedMagneticOperator`, real-split 3D Floquet and 2.5D waveguide blocks, `solve_driven_response_contract`); dynamic demag at nonzero $\mathbf k$ is capability-gated |
-| FEM | GPU | partial | `gpu_sparse_direct` (`cuDSS`) is explicitly rejected for nonzero-$\mathbf k$ Floquet driven response (`auto` falls back to `gpu_operator_host_krylov` with `nonzero_k_floquet_unsupported`); the narrow single-$\mathbf k$ GPU Floquet `cuDSS` slice (`solve_gpu_floquet_shared_domain`, `augmented_floquet_cudss_cuda`) applies only to conservative modal eigenmodes ({doc}`/numerical-methods/eigensolvers/linearized-llg`) |
+| FEM | GPU | partial | For nonzero wave vectors, `gpu_sparse_direct` is unavailable. With `auto` the solver selects `gpu_operator_host_krylov` and records `nonzero_k_floquet_unsupported`. |
 | FDM | CPU | unsupported | No native FDM Floquet driven-response lane exists |
 | FDM | GPU | unsupported | No public FDM CUDA Floquet driven-response lane exists |
 
@@ -228,7 +228,7 @@ study.stages.add_frequency_response(
 |---|---|---|
 | Boundary authoring, planner constraints, and method gate | `FloquetBC` and `frequency_response_periodic_constraint_sets` | `validate_driven_frequency_response_request` and `frequency_response_solver_method_rejection_reason` |
 | Bloch magnetic and magnetostatic $\mathbf k$-operators | `FrequencyResponseStageSpec` | `FloquetReducedMagneticOperator`, `build_floquet_dynamic_demag_k_real_split`, and `build_floquet_waveguide_demag_k_real_split` |
-| Projected response solve & modal GPU slice cross-boundary | `FrequencyResponse` | `solve_driven_response_contract` (driven response) and `solve_gpu_floquet_shared_domain` (modal-only narrow single-$\mathbf k$ GPU slice) |
+| Driven and free oscillations | `FrequencyResponse` | `solve_driven_response_contract` (driven response) and `solve_gpu_floquet_shared_domain` (eigenmodes only) |
 
 (floquet-response-validation)=
 ## 10. Validation and qualification
@@ -268,7 +268,7 @@ study.stages.add_frequency_response(
 | [`backends/fem/include/frequency_domain/floquet_waveguide_demag_k.hpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/include/frequency_domain/floquet_waveguide_demag_k.hpp#L63) | [`build_floquet_waveguide_demag_k_real_split`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/include/frequency_domain/floquet_waveguide_demag_k.hpp#L63) | 2.5D waveguide shifted-gradient dynamic demagnetization operator. |
 | [`backends/fem/src/frequency_domain/operator_contract.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/operator_contract.cpp#L107) | [`validate_driven_frequency_response_request`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/operator_contract.cpp#L107) | Floquet legality and dynamic-demag gate. |
 | [`backends/fem/src/frequency_domain/modal_eigen_solver.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/modal_eigen_solver.cpp#L3608) | [`solve_driven_response_contract`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/modal_eigen_solver.cpp#L3608) | Projected response contract and diagnostics. |
-| [`backends/fem/src/frequency_domain/modal_eigen_solver.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/modal_eigen_solver.cpp#L2168) | [`solve_gpu_floquet_shared_domain`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/modal_eigen_solver.cpp#L2168) | Modal-only narrow single-k GPU Floquet cuDSS slice (`augmented_floquet_cudss_cuda`). |
+| [`backends/fem/src/frequency_domain/modal_eigen_solver.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/modal_eigen_solver.cpp#L2168) | [`solve_gpu_floquet_shared_domain`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/modal_eigen_solver.cpp#L2168) | GPU Floquet cuDSS eigensolver (`augmented_floquet_cudss_cuda`). |
 
 ## Cross-links
 
