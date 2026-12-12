@@ -60,6 +60,79 @@ def test_lighthill_growth_preserves_zero_action_and_rejects_invalid_input():
         lighthill_sideband_growth(**(options | {"q_rad_per_m": math.inf}))
 
 
+@pytest.mark.parametrize("axis,expect_growth", [(0, True), (1, False)])
+def test_lighthill_on_in_plane_film_uses_finite_amplitude_kerr_slope(axis, expect_growth):
+    from fullmag.analysis.kerr_bloch import QuadraticMicromagneticModel, compute_kerr_bloch
+    from fullmag.analysis.nonlinear_eigenmodes import solve_conservative_orbit
+    from fullmag.analysis.nonlinear_spin_wave_film import LayeredFilmField
+
+    mu0 = 4e-7 * math.pi
+    ms, exchange, gamma, field_bias = 140e3, 3.7e-12, 2.211e5, 80e3
+    thickness, area, action = 60e-9, 1e-16, 2e-5
+    k, step = 1e7, 4e4
+    m0 = np.eye(3)[axis]
+    bias = field_bias * m0
+
+    def film_factor(wavenumber):
+        x = abs(wavenumber) * thickness
+        return 0.0 if x == 0.0 else 1.0 + math.expm1(-x) / x
+
+    def demag_tensor(wavenumber):
+        factor = film_factor(wavenumber)
+        return np.diag((factor, 0.0, 1.0 - factor))
+
+    def kittel_frequency(wavenumber):
+        stiffness = field_bias + 2 * exchange * wavenumber**2 / (mu0 * ms)
+        dipole = ms * film_factor(wavenumber)
+        in_plane = stiffness + (dipole if axis == 1 else 0.0)
+        normal = stiffness + ms - dipole
+        return gamma * math.sqrt(in_plane * normal)
+
+    model = QuadraticMicromagneticModel(
+        saturation_magnetization_a_per_m=ms,
+        volume_m3=thickness * area,
+        gamma0_m_per_a_s=gamma,
+        bias_field_a_per_m=bias,
+        exchange_stiffness_j_per_m=exchange,
+        demag_tensor=demag_tensor,
+    )
+    kerr = compute_kerr_bloch(model, equilibrium_m=m0, k_rad_per_m=k)
+    frequency = kittel_frequency(k)
+    curvature = (kittel_frequency(k - step) - 2 * frequency + kittel_frequency(k + step)) / step**2
+    assert kerr.angular_frequency_rad_s == pytest.approx(frequency, rel=1e-14)
+    assert (curvature * kerr.kerr_coefficient_rad_s < 0.0) is expect_growth
+
+    e1 = np.eye(3)[1 - axis]
+    e2 = np.cross(m0, e1)
+    phases = 2 * np.pi * np.arange(64) / 64
+    q = 2 * np.sqrt(action) * np.real(np.exp(1j * phases[:, None]) * kerr.mode)
+    norm_squared = np.sum(q**2, axis=1, keepdims=True)
+    seed = (
+        (1 - norm_squared / 2) * m0
+        + np.sqrt(1 - norm_squared / 4) * (q[:, :1] * e1 + q[:, 1:] * e2)
+    )
+    field = LayeredFilmField(
+        [[0.0, thickness]], ms, k_rad_per_m=(k, 0.0),
+        bias_a_per_m=bias, exchange_j_per_m=exchange,
+    )
+    orbit = solve_conservative_orbit(
+        field, seed[:, None, :], reference_m=m0[None, :], gamma0_m_per_a_s=gamma,
+        spin_action_j_s=field.spin_action_j_s(area, gamma),
+        frequency_seed_rad_s=kerr.frequency_at_action(action),
+        action_j_s=action * kerr.action_normalization_j_s, harmonics=5,
+    )
+    slope = (orbit.angular_frequency_rad_s - frequency) / action
+    assert orbit.relative_llg_residual < 1e-9
+    assert slope == pytest.approx(kerr.kerr_coefficient_rad_s, rel=2e-5)
+    growth = lighthill_sideband_growth(
+        frequency_curvature_rad_m2_per_s=curvature,
+        kerr_coefficient_rad_per_s=kerr.kerr_coefficient_rad_s,
+        action=action,
+        q_rad_per_m=1e4,
+    )
+    assert (growth > 0.0) is expect_growth
+
+
 def pair_growth(
     order: int, action: float, damping_1: float, damping_2: float,
     detuning: float, coupling: complex,

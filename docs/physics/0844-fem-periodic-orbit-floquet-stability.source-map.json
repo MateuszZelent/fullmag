@@ -216,7 +216,8 @@
       ],
       "sources": [
         "lighthill-rate",
-        "lighthill-oracle"
+        "lighthill-oracle",
+        "lighthill-film-orbit"
       ]
     }
   ],
@@ -756,6 +757,12 @@
       "path": "packages/fullmag-py/tests/test_parametric_stability.py",
       "symbol": "test_lighthill_growth_matches_envelope_eigenvalues",
       "responsibility": "Porównuje wzrost z widmem niezależnie złożonej macierzy wstęg."
+    },
+    {
+      "id": "lighthill-film-orbit",
+      "path": "packages/fullmag-py/tests/test_parametric_stability.py",
+      "symbol": "test_lighthill_on_in_plane_film_uses_finite_amplitude_kerr_slope",
+      "responsibility": "Sprawdza krzywiznę i Kerra w dwóch kierunkach filmu przez niezależną dyspersję Kittela i pełną orbitę LLG."
     }
   ],
   "public_api": {

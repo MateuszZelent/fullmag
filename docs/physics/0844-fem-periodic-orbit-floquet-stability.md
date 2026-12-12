@@ -390,6 +390,18 @@ Natywny wariant `fullmag_fem_backend_solve_periodic_floquet_hill_v1` przyjmuje i
 
 Kontrole obejmują autonomiczną precesję w polu jednorodnym oraz stabilne i niestabilne rozwiązania na zagiętej krzywej RF. Niezależne złożenie operatora wymiany P1 i generatora wariacyjnego w układzie obracającym się pozwala porównać czołowe mnożniki wymuszonej precesji. Walidacja wymuszonej komórki 2B sprawdza sektor Γ oraz signed $Q=\pm\pi/(2L)$ na tej samej periodycznej siatce i porównuje widma z niezależnym pełnym RHS/rotating-frame oracle; checker: [check_fem_forced_2b_oracle.py](../../examples/validation/check_fem_forced_2b_oracle.py), przypadek: [fem_forced_2b_periodic_q.py](../../examples/validation/fem_forced_2b_periodic_q.py).
 
+Dla jednowarstwowego filmu odniesienia o grubości $60\,\mathrm{nm}$,
+$M_s=140\,\mathrm{kA\,m^{-1}}$, $A_{\rm ex}=3.7\,\mathrm{pJ\,m^{-1}}$
+i polu w płaszczyźnie $80\,\mathrm{kA\,m^{-1}}$ test porównuje
+kierunki równoległy i poprzeczny przy $k_0=10^7\,\mathrm{rad\,m^{-1}}$.
+Krzywiznę oblicza z niezależnej dyspersji dipolo-wymiennej,
+a nachylenie Kerra sprawdza na orbicie pełnego LLG dla
+$p=2\cdot10^{-5}$. Różnica nachyleń wynosi poniżej $10^{-5}$
+względnie. Przy $q=10^4\,\mathrm{rad\,m^{-1}}$ model obwiedni daje
+tempo wzrostu $2.56\cdot10^4\,\mathrm{s^{-1}}$ w przypadku
+równoległym i zero w przypadku poprzecznym. To przypadki
+referencyjne CPU z lokalną krzywizną i uśrednieniem przez grubość.
+
 W zarządzanym wykonaniu FEM CPU obcięcia $K=3$ i $K+1$ porównano dla
 trzech punktów gałęzi i trzech sektorów. Układ kontrolny miał 450 zespolonych
 niewiadomych. Maksymalny błąd wsteczny Hilla wyniósł $3{,}97\times10^{-15}$.
@@ -439,6 +451,7 @@ FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A i 2B oraz wym
 | `examples/validation/fem_floquet_waveguide_bloch_exchange.py` | `study` | Porównuje wstęgi fali biegnącej z widmem analitycznym. |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `lighthill_sideband_growth` | Oblicza wzrost wąskopasmowych modulacji zachowawczych. |
 | `packages/fullmag-py/tests/test_parametric_stability.py` | `test_lighthill_growth_matches_envelope_eigenvalues` | Sprawdza oba znaki modulacji i niezależną macierz wstęg. |
+| `packages/fullmag-py/tests/test_parametric_stability.py` | `test_lighthill_on_in_plane_film_uses_finite_amplitude_kerr_slope` | Sprawdza znak kryterium w dwóch kierunkach z krzywizny filmu oraz porównuje Kerra z pełnym LLG. |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `suhl_pair_threshold` | Oblicza próg z tłumienia, sprzężenia i odstrojenia pary. |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `floquet_stability_crossings` | Odczytuje przedziały zmiany znaku z certyfikowanego widma. |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `prepare_periodic_bloch_demag` | Redukuje źródło Poissona przez fazy węzłowe i certyfikuje odpowiedź dopełniacza. |
