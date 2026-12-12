@@ -17,7 +17,7 @@ export interface RunPageFilter {
   readonly cursor?: RunCursor;
 }
 
-// Match the keyset order used by listRuns without decoding the opaque cursor.
+// Match the keyset order used by listRunsPage without decoding the opaque cursor.
 function olderThan(run: RunOrder, boundary: RunOrder) {
   return run.created_at === boundary.created_at
     ? run.lab_run_id < boundary.lab_run_id

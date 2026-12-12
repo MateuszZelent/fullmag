@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { TestLabStore } from "@testlab/orchestration";
 import { createPortalServer } from "../dist/index.js";
 
-test("the queue pages by stable time and id, searches the full history and keeps legacy requests", async t => {
+test("the queue pages by stable time and id, searches the full history and preserves the summary and full page contract", async t => {
   const dir = mkdtempSync(path.join(tmpdir(), "portal-pages-"));
   const store = new TestLabStore({ dbPath: ":memory:", artifactsDir: dir });
   const server = createPortalServer({ store });
@@ -22,7 +22,7 @@ test("the queue pages by stable time and id, searches the full history and keeps
   const page = async (query: string) => {
     const res = await fetch(endpoint + query);
     assert.equal(res.status, 200);
-    return await res.json() as { runs: Array<{ lab_run_id: string }>; next_cursor?: string | null };
+    return await res.json() as { runs: Array<{ lab_run_id: string }>; next_cursor: string | null; limit: number };
   };
 
   const id = "queue-page-ui";
@@ -52,9 +52,12 @@ test("the queue pages by stable time and id, searches the full history and keeps
   assert.equal((await page("?limit=2&q=%25")).runs.length, 0);
   assert.equal((await page("?mode=solver_headless&limit=2")).runs.length, 0);
   assert.equal((await page("")).runs.length, 6);
+  assert.equal((await page("")).limit, 50);
+  assert.equal((await page("?limit=501")).limit, 200);
+  assert.deepEqual((await page("?cursor=" + encodeURIComponent(first.next_cursor))).runs.map(row => row.lab_run_id), ids.slice(2));
   for (const invalid of [
-    "limit=0", "limit=-3", "limit=2.5", "limit=101", "q=" + "a".repeat(201),
-    "cursor=" + first.next_cursor, "limit=2&cursor=wrong", "limit=2&cursor=e30",
+    "limit=0", "limit=-3", "limit=2.5", "q=" + "a".repeat(201),
+    "limit=2&cursor=wrong", "limit=2&cursor=e30",
   ]) {
     assert.equal((await fetch(endpoint + "?" + invalid)).status, 400, invalid);
   }
@@ -99,6 +102,13 @@ test("the queue pages by stable time and id, searches the full history and keeps
   assert.equal((await page("?limit=2&scenario_id=" + id.slice(1))).runs.length, 0);
   assert.equal((await page("?limit=2&version_id=" + encodeURIComponent(id + "@v2"))).runs[0]?.lab_run_id, unrelated.lab_run_id);
 
+  const filtered = await page("?limit=2&view=full&scenario_id=" + id +
+    "&mode=ui&version_id=" + encodeURIComponent(id + "@v1") +
+    "&q=ENV-APP-UI&cursor=" + encodeURIComponent(scoped.next_cursor));
+  assert.deepEqual(filtered.runs.map(row => row.lab_run_id), ids.slice(1, 3));
+  assert.equal((await page("?version_id=" + encodeURIComponent(id + "@v1") +
+    "&q=" + unrelated.lab_run_id)).runs.length, 0);
+
   async function firstStreamChunk(query: string) {
     const controller = new AbortController();
     try {
@@ -113,7 +123,7 @@ test("the queue pages by stable time and id, searches the full history and keeps
     }
   }
   assert.match(await firstStreamChunk(""), /^event: snapshot/);
-  const legacyList = t.mock.method(store, "listRuns");
+  const listPage = t.mock.method(store, "listRunsPage");
   assert.equal(await firstStreamChunk("?snapshot=0"), ": connected\n\n");
-  assert.equal(legacyList.mock.callCount(), 0, "limited clients never request the legacy run snapshot");
+  assert.equal(listPage.mock.callCount(), 0, "clients opting out of snapshots never query the queue");
 });

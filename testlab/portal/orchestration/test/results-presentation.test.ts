@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, rmSync, unlinkSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -91,7 +91,12 @@ test("legacy snapshots retain authored variants and exclude generated job script
   });
   const scriptPath = campaign.nodes.find(node => node.kind === "variant_run")?.spec?.script_path;
   assert.ok(scriptPath);
-  assert.ok(store.readPackageBundle(published.version.package_sha256)!.files[scriptPath]);
+  const hash = published.version.package_sha256;
+  assert.equal(store.readPackageBundle(hash)!.files[scriptPath], undefined);
+  const generated = store.readCampaignScriptFile(campaign.campaign_id, scriptPath);
+  assert.ok(generated);
+  // Recreate a pre-overlay package in the fixture. Current campaigns never append to it.
+  writeFileSync(path.join(artifactsDir, "packages", hash, scriptPath), generated.content, { flag: "wx" });
   unlinkSync(store["snapshotIndexPath"](published.version.package_sha256));
   assert.deepEqual(store.listVersionPackageFiles(published.version.version_id), published.version.package_files);
   const edited = store.createScenarioVersion(scenarioId, {
@@ -111,7 +116,7 @@ test("legacy snapshots retain authored variants and exclude generated job script
 });
 
 for (const legacy of [false, true]) {
-  test(`the ${legacy ? "legacy" : "new"} snapshot keeps reused A and hides appended B only from editing`, t => {
+  test(`the ${legacy ? "legacy" : "new"} snapshot keeps authored A separate from both campaign scripts`, t => {
     checkCampaignSnapshot(t, legacy);
   });
 }
@@ -128,13 +133,19 @@ function checkCampaignSnapshot(t: TestContext, legacy: boolean) {
       variant_id: id, label: id, enabled: true, spec, override_script: "# " + id + "\n",
     })),
   });
-  assert.deepEqual(campaign.nodes.filter(n => n.kind === "variant_run").map(n => n.spec?.script_path),
-    ["variants/A.py", "variants/B.py"]);
+  const nodes = campaign.nodes.filter(n => n.kind === "variant_run");
+  assert.equal(nodes.length, 2);
+  for (const [index, node] of nodes.entries()) {
+    const script = node.spec?.script_path;
+    assert.ok(script && node.attempt_id);
+    const overlay = store.readAttemptPackageBundle(node.attempt_id, hash);
+    assert.equal(overlay?.files[script], index === 0 ? "# A\n" : "# B\n");
+    assert.equal(store.readPackageBundle(hash)?.files[script], undefined);
+  }
   assert.deepEqual(store.listPackageFiles(hash), version.package_files);
   assert.deepEqual(store.listVersionPackageFiles(versionId), version.package_files);
   assert.deepEqual(store.getVersion(versionId)?.package_files, version.package_files);
-  assert.equal(store.readVersionPackageFile(versionId, "variants/B.py")?.content, "# B\n");
-  assert.equal(store.readPackageBundle(hash)?.files["variants/B.py"], "# B\n");
+  assert.equal(store.readVersionPackageFile(versionId, "variants/A.py")?.content, "# A\n");
   // Verify that the list is durable even without this store's in-memory cache.
   const reader = new TestLabStore({ artifactsDir, dbPath: ":memory:" });
   try {
@@ -152,15 +163,22 @@ function checkCampaignSnapshot(t: TestContext, legacy: boolean) {
 }
 
 test("ambiguous legacy A+B remains visible for explicit recovery without guessing the original subset", t => {
-  const { store } = fixture(t);
+  const { store, db, artifactsDir } = fixture(t);
   const authored = { ...draft.package_files, "variants/A.py": "# A\n" };
   const { version } = store.createScenarioVersion(scenarioId, { ...draft, package_files: authored });
-  store.createComparisonCampaign(scenarioId, {
+  const campaign = store.createComparisonCampaign(scenarioId, {
     version_id: version.version_id, target_commit: "a".repeat(40),
     variants: ["A", "B"].map(id => ({
       variant_id: id, label: id, enabled: true, spec, override_script: "# " + id + "\n",
     })),
   });
+  // The old layout reused A and appended B without recording which files it had created.
+  const legacyNodes = campaign.nodes.map(node => node.kind !== "variant_run" ? node : {
+    ...node, spec: { ...node.spec, script_path: "variants/" + node.spec?.variant_id + ".py" },
+  });
+  db.prepare("UPDATE comparison_campaigns SET plan_nodes_json=? WHERE campaign_id=?")
+    .run(JSON.stringify(legacyNodes), campaign.campaign_id);
+  writeFileSync(path.join(artifactsDir, "packages", version.package_sha256, "variants/B.py"), "# B\n", { flag: "wx" });
   unlinkSync(store["snapshotIndexPath"](version.package_sha256));
   const files = store.listVersionPackageFiles(version.version_id);
   assert.ok(files.includes("variants/A.py") && files.includes("variants/B.py"));
@@ -168,6 +186,36 @@ test("ambiguous legacy A+B remains visible for explicit recovery without guessin
   assert.equal(store.getScenario(scenarioId)?.latest_version_id, version.version_id);
   const restored = store.createScenarioVersion(scenarioId, { ...draft, package_files: authored });
   assert.deepEqual(restored.version.package_files, version.package_files);
+});
+
+test("an independent retry keeps the original script across same-named campaign overlays", t => {
+  const { store, artifactsDir, original } = fixture(t);
+  const version = original.latest_version;
+  const launch = (source: string) => store.createComparisonCampaign(scenarioId, {
+    version_id: version.version_id, target_commit: "a".repeat(40), force_rerun: true,
+    variants: [{ variant_id: "field", label: "Field", enabled: true, spec, override_script: source }],
+  });
+  const first = launch("# first\n");
+  const second = launch("# second\n");
+  const variant = first.nodes.find(n => n.kind === "variant_run");
+  const script = variant?.spec?.script_path;
+  assert.ok(script && variant.spec?.effective_script_sha256);
+  assert.equal(second.nodes.find(n => n.kind === "variant_run")?.spec?.script_path, script);
+  const input = {
+    scenario_id: scenarioId, version_id: version.version_id, target_commit: "a".repeat(40),
+    requested_solver_spec: variant.spec, force_rerun: true,
+  };
+  const again = store.enqueueRun(input).run;
+  assert.equal(again.campaign_id, null);
+  const attempt = again.attempts.at(-1)!;
+  const bundle = () => store.readAttemptPackageBundle(attempt.attempt_id, version.package_sha256);
+  assert.equal(bundle()?.files[script], "# first\n");
+  assert.equal(store.readPackageBundle(version.package_sha256)?.files[script], undefined);
+  const other = store.createScenarioVersion(scenarioId, { ...draft, title: "Other" });
+  assert.throws(() => store.enqueueRun({ ...input, version_id: other.version_id }), /skrypt/i);
+  unlinkSync(path.join(artifactsDir, "campaigns", first.campaign_id, script));
+  assert.throws(bundle, /skrypt/i);
+  assert.throws(() => store.enqueueRun(input), /skrypt/i);
 });
 
 test("metadata replay does not derive a package from a later revision, even if it is incomplete", t => {
@@ -183,6 +231,7 @@ test("metadata replay does not derive a package from a later revision, even if i
   const replay = store.createScenarioVersion(scenarioId, edit, "metadata-key");
   assert.equal(replay.reused, true);
   assert.equal(replay.version.version_id, kept.version.version_id);
+  assert.equal(replay.version_id, kept.version_id);
   assert.equal(replay.scenario.latest_version_id, later.version.version_id);
   assert.throws(() => store.createScenarioVersion(scenarioId, { ...edit, title: "Different" }, "metadata-key"),
     { code: "IDEMPOTENCY_CONFLICT" });
