@@ -28,6 +28,10 @@ export interface GitHubRemoteSyncOptions {
   readonly onIngestedRun?: (run: LabRunRecord) => Promise<void> | void;
   readonly extraDiffRefName?: string;
   readonly getExtraDiffBaseShas?: () => readonly string[];
+  readonly resolveTruncatedDiffViaFastRpc?: (
+    baseSha: string,
+    headSha: string,
+  ) => Promise<readonly string[] | null>;
 }
 
 export interface ResolvedTargetRevision {
@@ -176,6 +180,9 @@ export class GitHubRemoteSync {
   private onIngestedRunCb: ((run: LabRunRecord) => Promise<void> | void) | null;
   private readonly extraDiffRefName?: string;
   private readonly getExtraDiffBaseShas: (() => readonly string[]) | null;
+  private readonly resolveTruncatedDiffViaFastRpc:
+    | ((baseSha: string, headSha: string) => Promise<readonly string[] | null>)
+    | null;
   private readonly processedArtifactIds = new Set<number>();
   private readonly checkedCompletedRuns = new Set<string>();
   private lastSyncSummary: RemoteSyncSummary | null = null;
@@ -188,6 +195,7 @@ export class GitHubRemoteSync {
     this.onIngestedRunCb = options.onIngestedRun ?? null;
     this.extraDiffRefName = options.extraDiffRefName;
     this.getExtraDiffBaseShas = options.getExtraDiffBaseShas ?? null;
+    this.resolveTruncatedDiffViaFastRpc = options.resolveTruncatedDiffViaFastRpc ?? null;
   }
 
   setOnIngestedRun(cb: ((run: LabRunRecord) => Promise<void> | void) | null): void {
@@ -373,12 +381,26 @@ export class GitHubRemoteSync {
         files?: Array<{ filename?: string }>;
       }>(`/repos/${this.config.repo}/compare/${base}...${head}`);
 
-      const changedFiles = Array.isArray(data.files)
+      let changedFiles = Array.isArray(data.files)
         ? data.files.map((f) => String(f.filename ?? "").trim()).filter(Boolean)
         : [];
-      // GitHub compare API truncates `files` at 300 entries; fail closed to "unknown" when truncated so
+      // GitHub compare API truncates `files` at 300 entries; delegate `git_diff_files` over `fast_rpc`
+      // when an outbound provisioner is online, and fail closed to "unknown" if unavailable so
       // impacted scenarios are never misclassified as `stale_unrelated`.
-      const filesTruncated = changedFiles.length >= 300;
+      let filesTruncated = changedFiles.length >= 300;
+      let diffSource: CommitDiffRecord["source"] = "github_api";
+      if (filesTruncated && this.resolveTruncatedDiffViaFastRpc) {
+        try {
+          const rpcFiles = await this.resolveTruncatedDiffViaFastRpc(base, head);
+          if (Array.isArray(rpcFiles)) {
+            changedFiles = rpcFiles.map((f) => String(f ?? "").trim()).filter(Boolean);
+            filesTruncated = false;
+            diffSource = "provisioner_git";
+          }
+        } catch {
+          // Fail closed to "unknown" when no provisioner is online or fast_rpc errors
+        }
+      }
       const status: CommitDiffRecord["status"] = filesTruncated
         ? "unknown"
         : data.status === "ahead" ||
@@ -394,7 +416,7 @@ export class GitHubRemoteSync {
         ahead_by: Number(data.ahead_by ?? 0),
         behind_by: Number(data.behind_by ?? 0),
         changed_files: changedFiles,
-        source: "github_api",
+        source: diffSource,
       });
     } catch {
       return null;

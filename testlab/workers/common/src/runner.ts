@@ -1,4 +1,13 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -499,8 +508,11 @@ export class WorkerRunnerLoop {
     try {
       await sendHeartbeat();
 
-      // Stage pinned package read-only
-      const pkg = await this.options.client.fetchPackage(assignment.package_sha256);
+      // Stage pinned package read-only (including campaign overlay script for this attempt if any)
+      const pkg = await this.options.client.fetchPackage(
+        assignment.package_sha256,
+        assignment.attempt_id,
+      );
       for (const [relPath, content] of Object.entries(pkg.files)) {
         const clean = path.posix.normalize(relPath.replace(/\\/g, "/"));
         if (!clean || clean.startsWith("..") || clean.startsWith("/")) {
@@ -546,14 +558,48 @@ export class WorkerRunnerLoop {
         });
       };
 
+      const LEGACY_BASE64_FALLBACK_MAX_BYTES = 96 * 1024 * 1024;
+
       const uploadFile = async (
         relativePath: string,
         sourcePath: string,
         contentType?: string,
         producer: "worker" | "observer" = "worker",
       ): Promise<AttemptArtifactRecord> => {
-        const buf = readFileSync(sourcePath);
-        return await uploadArtifact(relativePath, buf, contentType, producer);
+        try {
+          return await this.options.client.uploadArtifactStream({
+            attemptId: assignment.attempt_id,
+            workerId: this.options.workerId,
+            leaseToken: assignment.lease_token,
+            leaseGeneration: assignment.lease_generation,
+            relativePath,
+            filePath: sourcePath,
+            contentType: contentType ?? guessContentType(relativePath),
+            role: producer,
+          });
+        } catch (err) {
+          const status =
+            err && typeof err === "object" && "status" in err
+              ? (err as { status?: unknown }).status
+              : undefined;
+          const bodyObj =
+            err && typeof err === "object" && "body" in err
+              ? (err as { body?: unknown }).body
+              : undefined;
+          const errCode =
+            bodyObj && typeof bodyObj === "object" && "code" in bodyObj
+              ? (bodyObj as { code?: unknown }).code
+              : undefined;
+          if (
+            status === 404 &&
+            errCode === "ENDPOINT_NOT_FOUND" &&
+            statSync(sourcePath).size <= LEGACY_BASE64_FALLBACK_MAX_BYTES
+          ) {
+            const buf = readFileSync(sourcePath);
+            return await uploadArtifact(relativePath, buf, contentType, producer);
+          }
+          throw err;
+        }
       };
 
       const setTargetExecutionId = async (targetExecutionId: string): Promise<void> => {

@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -31,6 +32,7 @@ import {
   resolveTestRepositoryLayout,
   validateModeAndScope,
   validateScenarioDraftInput,
+  VALID_TOKEN_SCOPES,
   workerTypeForMode,
   type ActorRole,
   type AlignedSeriesChannel,
@@ -56,6 +58,7 @@ import {
   type BuildIdentitySnapshot,
   type CampaignDagEdgeRecord,
   type CampaignDagNodeRecord,
+  type CatalogTier,
   type CertifiedAttemptResult,
   type CheckoutTrendPoint,
   type CiIngestRunRequest,
@@ -63,6 +66,7 @@ import {
   type CommitDiffRecord,
   type ComparisonCampaignRecord,
   type ConvergenceOrderSeries,
+  type CreateApiTokenInput,
   type CreateCampaignInput,
   type DeclarativeCatalogEntry,
   type DraftCriteriaEvalRequest,
@@ -86,6 +90,7 @@ import {
   type OracleReferenceResponse,
   type OvfSummaryRecord,
   type PackageBundleRecord,
+  type PaginatedRunsResponse,
   type ParityCloseAssertion,
   type PhysicsVerdictKind,
   type PipelineRunRecord,
@@ -96,6 +101,12 @@ import {
   type ProductArea,
   type ProvenanceCompleteness,
   type ProvisionerCheckoutInfo,
+  type ProvisionJobLane,
+  type ProvisionJobRecord,
+  type ProvisionJobStatus,
+  type ProvisionSlotRecord,
+  type ProvisionSlotState,
+  type RbacRole,
   type ReconcileAttemptInput,
   type ReferenceArtifactInput,
   type ReferenceArtifactRecord,
@@ -125,6 +136,11 @@ import {
   type ScenarioVersionRecord,
   type ScheduleInput,
   type ScheduleOccurrenceRecord,
+  type ScheduleTickResult,
+  type ScientificReviewKind,
+  type ScientificReviewRecord,
+  type SecurityAuditActorKind,
+  type SecurityAuditLogEntry,
   type SolverDevice,
   type SolverDiscretization,
   type SolverEngineKind,
@@ -145,11 +161,13 @@ import {
   type TestSuiteInput,
   type TestSuiteRecord,
   type UiScope,
+  type UserRecord,
   type UserSessionRecord,
   type ValidationCacheLookupResult,
   type Verdict,
   type VersionActivationRecord,
   type VersionQualificationRecord,
+  type VisualHygieneVerdict,
   type WorkerArtifactUploadRequest,
   type WorkerClaimAssignment,
   type WorkerClaimRequest,
@@ -179,12 +197,14 @@ import {
   type ParsedSeriesTable,
 } from "@testlab/verification";
 
-import { buildScenarioVersionDiff } from "./diff.js";
+import { ActivityTouchBuffer, type ActivityTouchFlushResult } from "./activity-touch-buffer.js";
+import { buildScenarioVersionDiff, computeCriteriaDiffHash } from "./diff.js";
 import {
   ConflictError,
   ForbiddenError,
   LeaseMismatchError,
   NotFoundError,
+  TestLabError,
   ValidationError,
 } from "./errors.js";
 import { evaluateScenarioFreshness } from "./impact.js";
@@ -370,7 +390,14 @@ function resolveScenarioTaxonomy(
 export interface CreateScenarioVersionResult {
   readonly scenario: ScenarioDetailRecord;
   readonly version: ScenarioVersionRecord;
+  readonly version_id: string;
   readonly reused: boolean;
+}
+
+export interface SecurityAuditContext {
+  readonly actor_kind?: SecurityAuditActorKind;
+  readonly actor_id?: string;
+  readonly ip_address?: string | null;
 }
 
 const VALID_VERDICTS: ReadonlySet<Verdict> = new Set<Verdict>([
@@ -381,6 +408,27 @@ const VALID_VERDICTS: ReadonlySet<Verdict> = new Set<Verdict>([
   "timed_out",
   "cancelled",
 ]);
+
+const VALID_RBAC_ROLES: ReadonlySet<RbacRole> = new Set<RbacRole>([
+  "viewer",
+  "member",
+  "scientific_reviewer",
+  "admin",
+]);
+
+function isRbacRole(value: unknown): value is RbacRole {
+  return typeof value === "string" && VALID_RBAC_ROLES.has(value as RbacRole);
+}
+
+const VALID_CATALOG_TIERS: ReadonlySet<CatalogTier> = new Set<CatalogTier>([
+  "exploratory",
+  "pr_gate",
+  "release_gate",
+]);
+
+export function isCatalogTier(value: unknown): value is CatalogTier {
+  return typeof value === "string" && VALID_CATALOG_TIERS.has(value as CatalogTier);
+}
 
 function parseLeaseTtlSeconds(raw: unknown): number {
   if (raw === undefined) {
@@ -419,7 +467,105 @@ export function computePackageSha256(
 }
 
 const MAX_ARTIFACT_BYTES = 96 * 1024 * 1024;
+export const STREAM_TEXT_REPORT_MAX_BYTES = 64 * 1024 * 1024;
+export const STREAM_BINARY_ARCHIVE_MAX_BYTES = 512 * 1024 * 1024;
 const SHA256_RE = /^[a-f0-9]{64}$/;
+const SAFE_CAMPAIGN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+
+const STREAM_TEXT_REPORT_EXTENSIONS = new Set([
+  ".json",
+  ".jsonl",
+  ".ndjson",
+  ".txt",
+  ".log",
+  ".csv",
+  ".tsv",
+  ".yaml",
+  ".yml",
+  ".xml",
+  ".md",
+  ".html",
+  ".py",
+  ".ts",
+  ".js",
+  ".mx3",
+]);
+
+const STREAM_BINARY_ARCHIVE_EXTENSIONS = new Set([
+  ".bin",
+  ".zst",
+  ".zip",
+  ".gz",
+  ".tgz",
+  ".tar",
+  ".xz",
+  ".bz2",
+  ".7z",
+  ".ovf",
+  ".npz",
+  ".npy",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".gif",
+  ".webm",
+  ".mp4",
+  ".sqlite",
+  ".db",
+  ".wasm",
+  ".pdf",
+]);
+
+export function resolveStreamArtifactMaxBytes(relativePath: string, contentType?: string): number {
+  const lowerPath = relativePath.trim().toLowerCase();
+  const ext = path.posix.extname(lowerPath);
+  if (STREAM_BINARY_ARCHIVE_EXTENSIONS.has(ext)) {
+    return STREAM_BINARY_ARCHIVE_MAX_BYTES;
+  }
+  if (STREAM_TEXT_REPORT_EXTENSIONS.has(ext)) {
+    return STREAM_TEXT_REPORT_MAX_BYTES;
+  }
+  const normalizedCt = (contentType ?? "").split(";")[0]!.trim().toLowerCase();
+  if (
+    normalizedCt.startsWith("text/") ||
+    normalizedCt === "application/json" ||
+    normalizedCt === "application/x-ndjson" ||
+    normalizedCt === "application/yaml" ||
+    normalizedCt === "application/xml"
+  ) {
+    return STREAM_TEXT_REPORT_MAX_BYTES;
+  }
+  return STREAM_BINARY_ARCHIVE_MAX_BYTES;
+}
+
+export interface RegisterStreamedAttemptArtifactInput {
+  readonly attempt_id: string;
+  readonly worker_id: string;
+  readonly lease_token: string;
+  readonly lease_generation: number;
+  readonly relative_path: string;
+  readonly role: "worker" | "observer";
+  readonly content_type: string;
+  readonly staging_file_path: string;
+  readonly expected_sha256: string;
+  readonly computed_sha256: string;
+  readonly byte_length: number;
+}
+
+export interface RetentionGcAttemptCandidateRow {
+  readonly attempt_id: string;
+  readonly lab_run_id: string;
+  readonly scenario_id: string;
+  readonly catalog_tier: CatalogTier;
+  readonly pinned: boolean;
+  readonly has_open_github_issue: boolean;
+  readonly has_artifacts_or_logs: boolean;
+  readonly already_purged: boolean;
+  readonly finished_at: string | null;
+  readonly updated_at: string;
+  readonly created_at: string;
+}
 function isInverseGridSweepParam(paramName: string, unit: string): boolean {
   return /^(?:n[xyz]?|n_?(?:cells|grid|pts|points)|cells|mesh_?n|grid_?size|resolution)$/i.test(paramName.trim()) &&
     /^(?:cells|elements|nodes|points|count|1)?$/i.test(unit.trim());
@@ -876,6 +1022,57 @@ export interface StoredLiveFrame {
   readonly buffer: Buffer;
 }
 
+export interface HeldReconcilingReservationRow {
+  readonly reservation_id: string;
+  readonly attempt_id: string;
+  readonly lab_run_id: string;
+  readonly environment_id: string;
+  readonly resource_kind: ResourceReservationRecord["resource_kind"];
+  readonly node_id: string | null;
+  readonly allocated_node_id: string | null;
+  readonly gpu_uuid: string | null;
+  readonly gpu_model: string | null;
+  readonly holder_worker_id: string;
+  readonly target_execution_id: string | null;
+  readonly requested_commit_sha: string | null;
+}
+
+export interface GpuQuarantineRecord {
+  readonly gpu_uuid: string;
+  readonly node_id: string | null;
+  readonly consecutive_failures: number;
+  readonly last_error: string;
+  readonly quarantined_at: string;
+  readonly last_attempt_id: string | null;
+}
+
+export interface ConfirmProvisionerReconcileCleanInput {
+  readonly node_id?: string | null;
+  readonly gpu_uuid?: string | null;
+  readonly zero_active_compute_pids: boolean;
+  readonly active_compute_pids?: readonly number[];
+  readonly hardware_error?: string | null;
+  readonly target_execution_id?: string | null;
+  readonly note?: string | null;
+}
+
+export interface ConfirmProvisionerReconcileCleanResult {
+  readonly attempt_id: string;
+  readonly lab_run_id: string;
+  readonly released: boolean;
+  readonly already_reconciled: boolean;
+  readonly gpu_uuid: string | null;
+  readonly node_id: string | null;
+  readonly consecutive_hardware_failures: number;
+  readonly gpu_quarantined: boolean;
+  readonly newly_quarantined: boolean;
+  readonly quarantine_record: GpuQuarantineRecord | null;
+  readonly run: LabRunRecord;
+}
+
+const GPU_HARDWARE_FAULT_RE =
+  /\b(?:Xid\b[^\r\n]*|CUDA_ERROR_ECC[A-Z0-9_]*[^\r\n]*|uncorrectable\s+ECC[^\r\n]*|ECC\s+error[^\r\n]*|GPU\s+has\s+fallen\s+off\s+the\s+bus[^\r\n]*|GPU\s+is\s+lost[^\r\n]*|driver\s+hang[^\r\n]*)/i;
+
 const MAX_CACHED_LIVE_FRAMES = 32;
 const MAX_LIVE_FRAME_BYTES = 2 * 1024 * 1024;
 const VALID_STAGE_STATUSES: ReadonlySet<AttemptStageStatus> = new Set([
@@ -894,13 +1091,149 @@ const VALID_LOG_STREAMS: ReadonlySet<AttemptLogStream> = new Set([
   "stderr",
   "verify",
 ]);
+const VALID_PROVISION_JOB_LANES: ReadonlySet<ProvisionJobLane> = new Set([
+  "build_up",
+  "cleanup",
+  "reconcile",
+  "fast_rpc",
+]);
+const VALID_PROVISION_SLOT_STATES: ReadonlySet<ProvisionSlotState> = new Set([
+  "empty",
+  "preparing",
+  "warm_idle",
+  "promoting_frontend",
+  "leased",
+  "resetting",
+  "evicting",
+  "quarantined_blocked",
+]);
+
+function defaultProvisionJobPriority(lane: ProvisionJobLane): number {
+  switch (lane) {
+    case "fast_rpc":
+      return 200;
+    case "cleanup":
+    case "reconcile":
+      return 100;
+    case "build_up":
+      return 50;
+  }
+}
+
+function defaultProvisionLeaseTtlSeconds(lane: ProvisionJobLane): number {
+  switch (lane) {
+    case "fast_rpc":
+      return 15;
+    case "cleanup":
+    case "reconcile":
+      return 60;
+    case "build_up":
+      return 120;
+  }
+}
+
+function parsePlainJsonObject(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== "string" || raw.trim().length === 0) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+function parsePlainJsonObjectOrNull(raw: unknown): Record<string, unknown> | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== "string" || raw.trim().length === 0) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function mapProvisionJobRow(row: Record<string, unknown>): ProvisionJobRecord {
+  return {
+    job_id: String(row.job_id),
+    attempt_id: row.attempt_id === null || row.attempt_id === undefined ? null : String(row.attempt_id),
+    node_id: String(row.node_id),
+    lane: String(row.lane) as ProvisionJobLane,
+    priority: Number(row.priority),
+    status: String(row.status) as ProvisionJobStatus,
+    slot_id: row.slot_id === null || row.slot_id === undefined ? null : String(row.slot_id),
+    requested_commit_sha:
+      row.requested_commit_sha === null || row.requested_commit_sha === undefined
+        ? null
+        : String(row.requested_commit_sha),
+    payload: parsePlainJsonObject(row.payload_json),
+    result: parsePlainJsonObjectOrNull(row.result_json),
+    error_code: row.error_code === null || row.error_code === undefined ? null : String(row.error_code),
+    error_detail: row.error_detail === null || row.error_detail === undefined ? null : String(row.error_detail),
+    claimed_by: row.claimed_by === null || row.claimed_by === undefined ? null : String(row.claimed_by),
+    lease_expires_at:
+      row.lease_expires_at === null || row.lease_expires_at === undefined ? null : String(row.lease_expires_at),
+    attempt_count: Number(row.attempt_count ?? 0),
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+    finished_at: row.finished_at === null || row.finished_at === undefined ? null : String(row.finished_at),
+  };
+}
+
+function mapProvisionSlotRow(row: Record<string, unknown>): ProvisionSlotRecord {
+  return {
+    node_id: String(row.node_id),
+    slot_id: String(row.slot_id),
+    compose_project: String(row.compose_project),
+    state: String(row.state) as ProvisionSlotState,
+    current_commit_sha:
+      row.current_commit_sha === null || row.current_commit_sha === undefined
+        ? null
+        : String(row.current_commit_sha),
+    frontend_ready: Number(row.frontend_ready) === 1,
+    leased_attempt_id:
+      row.leased_attempt_id === null || row.leased_attempt_id === undefined
+        ? null
+        : String(row.leased_attempt_id),
+    leased_recorder_session_id:
+      row.leased_recorder_session_id === null || row.leased_recorder_session_id === undefined
+        ? null
+        : String(row.leased_recorder_session_id),
+    free_disk_bytes:
+      row.free_disk_bytes === null || row.free_disk_bytes === undefined ? null : Number(row.free_disk_bytes),
+    block_reason: row.block_reason === null || row.block_reason === undefined ? null : String(row.block_reason),
+    updated_at: String(row.updated_at),
+  };
+}
 
 export class TestLabStore {
   readonly dbPath: string;
   readonly artifactsDir: string;
   private readonly db: DatabaseSync;
+  private readonly activityTouchBuffer: ActivityTouchBuffer;
   private readonly streamBus = new EventEmitter();
   private readonly liveFrames = new Map<string, StoredLiveFrame>();
+  private readonly gpuHardwareFailureStreaks = new Map<
+    string,
+    {
+      gpu_uuid: string;
+      node_id: string | null;
+      count: number;
+      last_error: string;
+      last_attempt_id: string | null;
+      counted_attempts: Set<string>;
+    }
+  >();
+  private readonly quarantinedGpus = new Map<string, GpuQuarantineRecord>();
+  private readonly evaluatedGpuHardwareFaultAttempts = new Set<string>();
+  private readonly gpuStreakResetRowIdByKey = new Map<string, number>();
+  private readonly gpuStreakResetAtByKey = new Map<string, string>();
   private liveFrameSeq = 0;
   private transactionDepth = 0;
   private deferredStreamMessages: PortalStreamMessage[] = [];
@@ -916,10 +1249,15 @@ export class TestLabStore {
     mkdirSync(path.join(options.artifactsDir, "packages"), { recursive: true });
     mkdirSync(path.join(options.artifactsDir, "attempts"), { recursive: true });
     mkdirSync(path.join(options.artifactsDir, "references"), { recursive: true });
+    mkdirSync(path.join(options.artifactsDir, "oracle-cache"), { recursive: true });
 
     this.db = new DatabaseSync(options.dbPath);
     applyMigrations(this.db);
     seedDefaultEnvironments(this.db);
+    this.hydrateGpuQuarantineStateFromAuditLog();
+    this.activityTouchBuffer = new ActivityTouchBuffer(this.db, {
+      runInTransaction: (fn) => this.runInTransaction(fn),
+    });
   }
 
   subscribe(listener: (message: PortalStreamMessage) => void): () => void {
@@ -948,7 +1286,12 @@ export class TestLabStore {
     this.streamBus.emit("message", message);
   }
 
+  flushActivityTouches(): ActivityTouchFlushResult {
+    return this.activityTouchBuffer.flushNow();
+  }
+
   close(): void {
+    this.activityTouchBuffer.close();
     this.streamBus.removeAllListeners();
     this.liveFrames.clear();
     this.deferredStreamMessages = [];
@@ -1177,19 +1520,217 @@ export class TestLabStore {
         sha256: sha256Buffer(buf),
       };
     }
+    if (safeRel.startsWith("variants/")) {
+      const campaignRows = this.db
+        .prepare(
+          `SELECT campaign_id FROM comparison_campaigns
+            WHERE version_id = ?
+            ORDER BY created_at DESC, rowid DESC`,
+        )
+        .all(version.version_id) as Array<{ campaign_id: string }>;
+      for (const row of campaignRows) {
+        const overlay = this.readCampaignScriptFile(String(row.campaign_id), safeRel);
+        if (overlay) {
+          return overlay;
+        }
+      }
+    }
     return null;
   }
 
-  private persistCampaignScriptInternal(
+  readCampaignScriptFile(
+    campaignId: string,
+    relativePath: string,
+  ): { readonly relative_path: string; readonly content: string; readonly sha256: string } | null {
+    const cleanCampaignId = typeof campaignId === "string" ? campaignId.trim() : "";
+    if (!SAFE_CAMPAIGN_ID_RE.test(cleanCampaignId)) {
+      throw new ValidationError(`Nieprawidłowy identyfikator kampanii '${campaignId}'.`);
+    }
+    if (!isSafeRelativePath(relativePath)) {
+      throw new ValidationError(`Nieprawidłowa ścieżka pliku kampanii '${relativePath}'.`, [
+        {
+          field: "path",
+          code: "INVALID_RELATIVE_PATH",
+          message: "Ścieżka pliku musi być bezpieczną ścieżką względną wewnątrz nakładki kampanii.",
+        },
+      ]);
+    }
+    const safeRel = sanitizeRelativePath(relativePath, "path");
+    const campaignDir = path.resolve(this.artifactsDir, "campaigns", cleanCampaignId);
+    const fullPath = path.resolve(campaignDir, safeRel);
+    if (!fullPath.startsWith(`${campaignDir}${path.sep}`)) {
+      throw new ValidationError(`Ścieżka '${relativePath}' wychodzi poza katalog kampanii.`);
+    }
+    if (!existsSync(campaignDir)) {
+      return null;
+    }
+    let dirStat: ReturnType<typeof lstatSync>;
+    try {
+      dirStat = lstatSync(campaignDir);
+    } catch {
+      return null;
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new ValidationError("Katalog kampanii nie może być dowiązaniem symbolicznym.");
+    }
+    let st: ReturnType<typeof lstatSync> | null = null;
+    try {
+      st = lstatSync(fullPath);
+    } catch {
+      st = null;
+    }
+    if (!st) return null;
+    if (st.isSymbolicLink()) {
+      throw new ValidationError(`Dowiązanie symboliczne '${relativePath}' jest zabronione w katalogu kampanii.`, [
+        {
+          field: "path",
+          code: "SYMLINK_FORBIDDEN",
+          message: "Pliki kampanii nie mogą być dowiązaniami symbolicznymi.",
+        },
+      ]);
+    }
+    if (!st.isFile()) return null;
+    const realCampaignDir = realpathSync(campaignDir);
+    const realFullPath = realpathSync(fullPath);
+    if (!realFullPath.startsWith(`${realCampaignDir}${path.sep}`)) {
+      throw new ValidationError(`Ścieżka '${relativePath}' wychodzi poza katalog kampanii.`);
+    }
+    const buf = readFileSync(realFullPath);
+    return {
+      relative_path: safeRel,
+      content: buf.toString("utf8"),
+      sha256: sha256Buffer(buf),
+    };
+  }
+
+  readAttemptPackageBundle(
+    attemptId: string,
     packageSha256: string,
+    workerId?: string | null,
+  ): PackageBundleRecord | null {
+    if (!SHA256_RE.test(packageSha256)) return null;
+    const cleanAttemptId = typeof attemptId === "string" ? attemptId.trim() : "";
+    if (!cleanAttemptId) return null;
+    const attempt = this.db
+      .prepare(
+        `SELECT version_id, campaign_id, claimed_by_worker_id, requested_solver_spec_json
+           FROM run_attempts
+          WHERE attempt_id = ?`,
+      )
+      .get(cleanAttemptId) as
+      | {
+          version_id: string;
+          campaign_id: string | null;
+          claimed_by_worker_id: string | null;
+          requested_solver_spec_json: string | null;
+        }
+      | undefined;
+    if (!attempt) return null;
+    if (
+      workerId &&
+      attempt.claimed_by_worker_id !== null &&
+      String(attempt.claimed_by_worker_id) !== workerId
+    ) {
+      throw new ForbiddenError(
+        `Próba '${cleanAttemptId}' nie należy do wykonawcy '${workerId}'.`,
+      );
+    }
+    const version = this.getVersion(String(attempt.version_id));
+    if (!version || version.package_sha256 !== packageSha256) {
+      return null;
+    }
+    const basePkg = this.readPackageBundle(packageSha256);
+    if (!basePkg) return null;
+
+    const campaignId =
+      typeof attempt.campaign_id === "string" && attempt.campaign_id.trim().length > 0
+        ? attempt.campaign_id.trim()
+        : null;
+    if (!campaignId) {
+      return basePkg;
+    }
+
+    const spec =
+      typeof attempt.requested_solver_spec_json === "string" &&
+      attempt.requested_solver_spec_json.trim().length > 0
+        ? parseJsonObjectSafe<SolverExecutionSpec>(attempt.requested_solver_spec_json)
+        : null;
+    const scriptPath = typeof spec?.script_path === "string" ? spec.script_path.trim() : "";
+    if (!scriptPath || !isSafeRelativePath(scriptPath)) {
+      return basePkg;
+    }
+
+    const overlay = this.readCampaignScriptFile(campaignId, scriptPath);
+    if (!overlay) {
+      return basePkg;
+    }
+    if (
+      typeof spec?.effective_script_sha256 === "string" &&
+      spec.effective_script_sha256.length === 64 &&
+      overlay.sha256 !== spec.effective_script_sha256
+    ) {
+      throw new ValidationError(
+        `Niezgodność skrótu SHA-256 skryptu wariantu kampanii '${overlay.relative_path}'.`,
+      );
+    }
+
+    const mergedFiles = Object.create(null) as Record<string, string>;
+    for (const [rel, text] of Object.entries(basePkg.files)) {
+      mergedFiles[rel] = text;
+    }
+    mergedFiles[overlay.relative_path] = overlay.content;
+    return {
+      package_sha256: packageSha256,
+      files: mergedFiles,
+    };
+  }
+
+  private persistCampaignScriptInternal(
+    campaignId: string,
+    nodeId: string,
     preferredRelPath: string,
     content: string,
+    jobIndex?: number,
   ): { readonly scriptPath: string; readonly scriptSha: string } {
-    if (!SHA256_RE.test(packageSha256)) {
-      throw new ValidationError(`Nieprawidłowy skrót pakietu '${packageSha256}'.`);
+    const cleanCampaignId = typeof campaignId === "string" ? campaignId.trim() : "";
+    if (!SAFE_CAMPAIGN_ID_RE.test(cleanCampaignId)) {
+      throw new ValidationError(`Nieprawidłowy identyfikator kampanii '${campaignId}'.`);
     }
-    if (!isSafeRelativePath(preferredRelPath)) {
-      throw new ValidationError(`Nieprawidłowa ścieżka skryptu kampanii '${preferredRelPath}'.`, [
+    const rawSanitized = (typeof nodeId === "string" ? nodeId.trim() : "").replace(
+      /[^a-zA-Z0-9_-]/g,
+      "_",
+    );
+    if (!rawSanitized) {
+      throw new ValidationError(`Nieprawidłowy identyfikator węzła kampanii '${nodeId}'.`);
+    }
+    const explicitSuffix =
+      typeof jobIndex === "number" && Number.isInteger(jobIndex) && jobIndex >= 0
+        ? `-${jobIndex}`
+        : null;
+    let safeNodeStem: string;
+    if (explicitSuffix) {
+      const baseStem = rawSanitized.endsWith(explicitSuffix)
+        ? rawSanitized.slice(0, -explicitSuffix.length)
+        : rawSanitized;
+      const maxStemLen = Math.max(1, 96 - explicitSuffix.length);
+      safeNodeStem = `${(baseStem || "node").slice(0, maxStemLen)}${explicitSuffix}`;
+    } else {
+      const trailingIdxMatch = rawSanitized.match(/^(.+?)(-\d+)$/);
+      if (trailingIdxMatch && rawSanitized.length > 96) {
+        const [, stemPart, suffixPart] = trailingIdxMatch;
+        const maxStemLen = Math.max(1, 96 - suffixPart!.length);
+        safeNodeStem = `${stemPart!.slice(0, maxStemLen)}${suffixPart!}`;
+      } else {
+        safeNodeStem = rawSanitized.slice(0, 96);
+      }
+    }
+    const ext =
+      typeof preferredRelPath === "string" && preferredRelPath.trim().toLowerCase().endsWith(".mx3")
+        ? ".mx3"
+        : ".py";
+    const scriptPath = `variants/${safeNodeStem}${ext}`;
+    if (!isSafeRelativePath(scriptPath)) {
+      throw new ValidationError(`Nieprawidłowa ścieżka skryptu kampanii '${scriptPath}'.`, [
         {
           field: "script_path",
           code: "INVALID_RELATIVE_PATH",
@@ -1197,104 +1738,79 @@ export class TestLabStore {
         },
       ]);
     }
-    const safePreferred = sanitizeRelativePath(preferredRelPath, "script_path");
+
     const contentBuf = Buffer.from(content, "utf8");
     const scriptSha = sha256Buffer(contentBuf);
 
-    const pkgDir = path.resolve(this.artifactsDir, "packages", packageSha256);
-    mkdirSync(pkgDir, { recursive: true });
-    const realPkgDir = realpathSync(pkgDir);
+    const campaignsRoot = path.resolve(this.artifactsDir, "campaigns");
+    mkdirSync(campaignsRoot, { recursive: true });
+    const campaignDir = path.resolve(campaignsRoot, cleanCampaignId);
+    if (!campaignDir.startsWith(`${campaignsRoot}${path.sep}`)) {
+      throw new ValidationError("Ścieżka kampanii wychodzi poza katalog artifacts/campaigns.");
+    }
+    mkdirSync(campaignDir, { recursive: true });
+    const dirStat = lstatSync(campaignDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new ValidationError("Niedozwolone dowiązanie symboliczne w katalogu kampanii.");
+    }
+    const realCampaignDir = realpathSync(campaignDir);
 
-    const tryPersistAt = (relPath: string): "same" | "written" | "conflict" => {
-      const safeRel = sanitizeRelativePath(relPath, "script_path");
-      const targetPath = path.resolve(pkgDir, safeRel);
-      if (!targetPath.startsWith(`${pkgDir}${path.sep}`)) {
-        throw new ValidationError(`Ścieżka skryptu '${relPath}' wychodzi poza katalog pakietu.`);
+    const variantsDir = path.join(campaignDir, "variants");
+    if (existsSync(variantsDir)) {
+      const vStat = lstatSync(variantsDir);
+      if (vStat.isSymbolicLink() || !vStat.isDirectory()) {
+        throw new ValidationError("Niedozwolone dowiązanie symboliczne w katalogu variants kampanii.");
       }
-      // Verify and create parent directories without following symlinks.
-      const relSegments = safeRel.split("/");
-      let walkDir = pkgDir;
-      for (let i = 0; i < relSegments.length - 1; i += 1) {
-        walkDir = path.join(walkDir, relSegments[i]!);
-        let dirStat: ReturnType<typeof lstatSync> | null = null;
-        try {
-          dirStat = lstatSync(walkDir);
-        } catch {
-          dirStat = null;
-        }
-        if (dirStat) {
-          if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-            throw new ValidationError(`Niedozwolony katalog lub symlink w ścieżce '${relPath}'.`);
-          }
-        } else {
-          mkdirSync(walkDir);
-        }
-      }
-      const parentReal = realpathSync(path.dirname(targetPath));
-      if (parentReal !== realPkgDir && !parentReal.startsWith(`${realPkgDir}${path.sep}`)) {
-        throw new ValidationError(`Ścieżka skryptu '${relPath}' wychodzi poza katalog pakietu.`);
-      }
+    } else {
+      mkdirSync(variantsDir);
+    }
+    const realVariantsDir = realpathSync(variantsDir);
+    if (!realVariantsDir.startsWith(`${realCampaignDir}${path.sep}`)) {
+      throw new ValidationError("Ścieżka variants wychodzi poza katalog kampanii.");
+    }
 
-      let existingStat: ReturnType<typeof lstatSync> | null = null;
+    const targetPath = path.resolve(campaignDir, scriptPath);
+    if (!targetPath.startsWith(`${campaignDir}${path.sep}`)) {
+      throw new ValidationError(`Ścieżka skryptu '${scriptPath}' wychodzi poza katalog kampanii.`);
+    }
+
+    if (existsSync(targetPath)) {
+      const existingStat = lstatSync(targetPath);
+      if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+        throw new ValidationError(`Ścieżka skryptu '${scriptPath}' wskazuje na niedozwolony wpis.`);
+      }
+      const realExisting = realpathSync(targetPath);
+      if (!realExisting.startsWith(`${realCampaignDir}${path.sep}`)) {
+        throw new ValidationError(`Ścieżka skryptu '${scriptPath}' wychodzi poza katalog kampanii.`);
+      }
+      const existingSha = sha256Buffer(readFileSync(realExisting));
+      if (existingSha === scriptSha) {
+        return { scriptPath, scriptSha };
+      }
+      throw new ConflictError(`Kolizja pliku skryptu kampanii '${scriptPath}'.`, "SCRIPT_HASH_COLLISION");
+    }
+
+    const tmpPath = path.join(
+      realVariantsDir,
+      `.tmp-${scriptSha.slice(0, 12)}-${randomUUID().slice(0, 8)}`,
+    );
+    try {
+      writeFileSync(tmpPath, contentBuf);
+      renameSync(tmpPath, targetPath);
+    } catch (err) {
       try {
-        existingStat = lstatSync(targetPath);
+        rmSync(tmpPath, { force: true });
       } catch {
-        existingStat = null;
+        // Ignore cleanup error
       }
-      if (existingStat) {
-        if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
-          throw new ValidationError(`Ścieżka skryptu '${relPath}' wskazuje na niedozwolony wpis.`);
-        }
-        const realExisting = realpathSync(targetPath);
-        if (!realExisting.startsWith(`${realPkgDir}${path.sep}`)) {
-          throw new ValidationError(`Ścieżka skryptu '${relPath}' wychodzi poza katalog pakietu.`);
-        }
-        const existingSha = sha256Buffer(readFileSync(realExisting));
-        return existingSha === scriptSha ? "same" : "conflict";
-      }
-
-      const tmpPath = path.join(
-        parentReal,
-        `.tmp-${scriptSha.slice(0, 12)}-${randomUUID().slice(0, 8)}`,
-      );
-      try {
-        writeFileSync(tmpPath, contentBuf);
-        renameSync(tmpPath, targetPath);
-      } catch (err) {
-        try {
-          rmSync(tmpPath, { force: true });
-        } catch {
-          // Ignore cleanup error
-        }
-        throw err;
-      }
-      const realWritten = realpathSync(targetPath);
-      if (!realWritten.startsWith(`${realPkgDir}${path.sep}`)) {
-        throw new ValidationError(`Ścieżka skryptu '${relPath}' wychodzi poza katalog pakietu.`);
-      }
-      return "written";
-    };
-
-    const initialRel =
-      safePreferred === "scenario.yaml"
-        ? `variants/script_${scriptSha.slice(0, 12)}.py`
-        : safePreferred;
-    const outcome = tryPersistAt(initialRel);
-    if (outcome === "same" || outcome === "written") {
-      return { scriptPath: initialRel, scriptSha };
+      throw err;
     }
 
-    // Content differs from an existing file at initialRel (e.g., user override or another campaign):
-    // preserve immutability of the existing file by writing under a content-addressed path in variants/.
-    const parsed = path.posix.parse(initialRel);
-    const ext = parsed.ext && /^\.[a-zA-Z0-9]+$/.test(parsed.ext) ? parsed.ext : ".py";
-    const stem = (parsed.name || "variant").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "variant";
-    const uniqueRel = `variants/${stem}_${scriptSha.slice(0, 12)}${ext}`;
-    const uniqueOutcome = tryPersistAt(uniqueRel);
-    if (uniqueOutcome === "conflict") {
-      throw new ConflictError(`Kolizja pliku skryptu kampanii '${uniqueRel}'.`, "SCRIPT_HASH_COLLISION");
+    const realWritten = realpathSync(targetPath);
+    if (!realWritten.startsWith(`${realCampaignDir}${path.sep}`)) {
+      throw new ValidationError(`Ścieżka skryptu '${scriptPath}' wychodzi poza katalog kampanii.`);
     }
-    return { scriptPath: uniqueRel, scriptSha };
+    return { scriptPath, scriptSha };
   }
 
   private mapEnvironment(row: Record<string, unknown>): EnvironmentRecord {
@@ -1424,6 +1940,11 @@ export class TestLabStore {
           : String(row.repo_suite_key),
       watch_paths: parsedWatch,
       catalog_managed: Boolean(Number(row.catalog_managed ?? 0)),
+      catalog_tier: isCatalogTier(row.catalog_tier) ? row.catalog_tier : "exploratory",
+      archived_at:
+        row.archived_at === null || row.archived_at === undefined ? null : String(row.archived_at),
+      archived_by:
+        row.archived_by === null || row.archived_by === undefined ? null : String(row.archived_by),
       source_kind:
         row.source_kind === "mx3" || row.source_kind === "fullmag_python"
           ? (row.source_kind as StudySourceKind)
@@ -1462,12 +1983,23 @@ export class TestLabStore {
       evidence_tier?: string | null;
       execution_adapter?: string | null;
       requested_lane?: string | null;
+      catalog_tier?: string | null;
+      include_archived?: boolean;
       include_freshness?: boolean;
       ref_name?: string | null;
     } = {},
   ): ScenarioRecord[] {
     const clauses: string[] = [];
     const params: (string | number | null)[] = [];
+
+    if (filter.include_archived === false) {
+      clauses.push("archived_at IS NULL AND status <> 'archived'");
+    }
+
+    if (filter.catalog_tier) {
+      clauses.push("catalog_tier = ?");
+      params.push(filter.catalog_tier);
+    }
 
     if (filter.mode) {
       if (!isScenarioMode(filter.mode)) {
@@ -1572,10 +2104,15 @@ export class TestLabStore {
     return row ? this.mapVersion(row) : null;
   }
 
-  deleteScenario(scenarioId: string): { deleted: boolean; scenario_id: string; removed_runs: number } {
+  deleteScenario(
+    scenarioId: string,
+    audit?: SecurityAuditContext,
+  ): { deleted: boolean; scenario_id: string; removed_runs: number } {
     const existing = this.db
-      .prepare("SELECT scenario_id FROM scenarios WHERE scenario_id = ?")
-      .get(scenarioId) as { scenario_id: string } | undefined;
+      .prepare("SELECT scenario_id, catalog_managed, catalog_tier FROM scenarios WHERE scenario_id = ?")
+      .get(scenarioId) as
+      | { scenario_id: string; catalog_managed?: number | null; catalog_tier?: string | null }
+      | undefined;
     if (!existing) {
       throw new NotFoundError(`Scenariusz '${scenarioId}' nie istnieje.`);
     }
@@ -1594,12 +2131,58 @@ export class TestLabStore {
       );
     }
 
+    const catalogManaged = Boolean(Number(existing.catalog_managed ?? 0));
+    const catalogTier: CatalogTier = isCatalogTier(existing.catalog_tier)
+      ? existing.catalog_tier
+      : "exploratory";
+    const hasQualifiedVersion = Boolean(
+      this.db
+        .prepare(
+          "SELECT 1 FROM scenario_versions WHERE scenario_id = ? AND qualification_status = 'qualified' LIMIT 1",
+        )
+        .get(scenarioId),
+    );
+    const hasQualificationHistory = Boolean(
+      this.db
+        .prepare("SELECT 1 FROM version_qualifications WHERE scenario_id = ? LIMIT 1")
+        .get(scenarioId),
+    );
+    const hasActivationHistory = Boolean(
+      this.db
+        .prepare("SELECT 1 FROM version_activations WHERE scenario_id = ? LIMIT 1")
+        .get(scenarioId),
+    );
+    const hasExecutedRunHistory = Boolean(
+      this.db
+        .prepare(
+          `SELECT 1 FROM lab_runs WHERE scenario_id = ? AND status = 'completed'
+           UNION ALL
+           SELECT 1 FROM run_attempts WHERE scenario_id = ? AND (status = 'completed' OR started_at IS NOT NULL)
+           LIMIT 1`,
+        )
+        .get(scenarioId, scenarioId),
+    );
+    if (
+      catalogManaged ||
+      catalogTier !== "exploratory" ||
+      hasQualifiedVersion ||
+      hasQualificationHistory ||
+      hasActivationHistory ||
+      hasExecutedRunHistory
+    ) {
+      throw new ConflictError(
+        `Nie można trwale usunąć scenariusza '${scenarioId}' posiadającego historię kwalifikacyjną lub należącego do bramek katalogowych. Użyj miękkiej archiwizacji (POST /api/scenarios/${scenarioId}/archive).`,
+        "SCENARIO_HISTORY_PROTECTED",
+      );
+    }
+
     const attemptRows = this.db
       .prepare("SELECT attempt_id FROM run_attempts WHERE scenario_id = ?")
       .all(scenarioId) as Array<{ attempt_id: string }>;
     const runCountRow = this.db
       .prepare("SELECT COUNT(*) AS cnt FROM lab_runs WHERE scenario_id = ?")
       .get(scenarioId) as { cnt: number };
+    const removedRuns = Number(runCountRow?.cnt ?? 0);
 
     this.runInTransaction(() => {
       this.db.prepare("DELETE FROM version_activations WHERE scenario_id = ?").run(scenarioId);
@@ -1611,6 +2194,15 @@ export class TestLabStore {
         .prepare("DELETE FROM schedules WHERE target_kind = 'scenario' AND target_id = ?")
         .run(scenarioId);
       this.db.prepare("DELETE FROM scenarios WHERE scenario_id = ?").run(scenarioId);
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "system",
+        actor_id: audit?.actor_id ?? "system",
+        action: "scenario.deleted",
+        target_type: "scenario",
+        target_id: scenarioId,
+        ip_address: audit?.ip_address ?? null,
+        metadata: { removed_runs: removedRuns },
+      });
     });
 
     for (const row of attemptRows) {
@@ -1626,14 +2218,58 @@ export class TestLabStore {
     return {
       deleted: true,
       scenario_id: scenarioId,
-      removed_runs: Number(runCountRow?.cnt ?? 0),
+      removed_runs: removedRuns,
     };
   }
 
+  archiveScenario(
+    scenarioId: string,
+    archivedBy: string,
+    audit?: SecurityAuditContext,
+  ): ScenarioRecord {
+    const existing = this.db
+      .prepare("SELECT scenario_id FROM scenarios WHERE scenario_id = ?")
+      .get(scenarioId) as { scenario_id: string } | undefined;
+    if (!existing) {
+      throw new NotFoundError(`Scenariusz '${scenarioId}' nie istnieje.`);
+    }
+    const actor = typeof archivedBy === "string" && archivedBy.trim().length > 0 ? archivedBy.trim() : "admin";
+    const now = nowIso();
+    this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `UPDATE scenarios
+              SET status = 'archived', archived_at = ?, archived_by = ?, updated_at = ?
+            WHERE scenario_id = ?`,
+        )
+        .run(now, actor, now, scenarioId);
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? actor,
+        action: "scenario.archived",
+        target_type: "scenario",
+        target_id: scenarioId,
+        ip_address: audit?.ip_address ?? null,
+        metadata: { archived_by: actor, archived_at: now },
+      });
+    });
+    const updated = this.getScenario(scenarioId);
+    if (!updated) {
+      throw new NotFoundError(`Scenariusz '${scenarioId}' nie istnieje.`);
+    }
+    return updated;
+  }
+
   private prepareDraftWithInlineReferences(
-    input: ScenarioDraftInput,
+    rawInput: ScenarioDraftInput,
     fallbackAuthor: string,
   ): ScenarioDraftInput {
+    const input: ScenarioDraftInput =
+      rawInput.execution_adapter === undefined && rawInput.target === "fullmag-repo-unit"
+        ? { ...rawInput, execution_adapter: "repo_command" }
+        : rawInput.execution_adapter === undefined && rawInput.target === "github-actions"
+          ? { ...rawInput, execution_adapter: "external_ci" }
+          : rawInput;
     const inlineRefs = Array.isArray(input.inline_references) ? input.inline_references : [];
     const registeredByName = new Map<string, ReferenceArtifactRecord>();
     for (const ref of inlineRefs) {
@@ -1710,6 +2346,7 @@ export class TestLabStore {
   createScenarioDraft(
     rawInput: ScenarioDraftInput,
     idempotencyKey?: string | null,
+    options?: { readonly audit?: SecurityAuditContext },
   ): ScenarioDetailRecord {
     const input = this.prepareDraftWithInlineReferences(rawInput, "operator");
     const validation = validateScenarioDraftInput(input);
@@ -1734,6 +2371,12 @@ export class TestLabStore {
       typeof input.author === "string" && input.author.trim().length > 0
         ? input.author.trim()
         : "operator";
+    if (input.catalog_tier !== undefined && !isCatalogTier(input.catalog_tier)) {
+      throw new ValidationError(
+        "Nieprawidłowa wartość catalog_tier (dozwolone: exploratory, pr_gate, release_gate).",
+      );
+    }
+    const catalogTier: CatalogTier = input.catalog_tier ?? "exploratory";
     const sourceKind: StudySourceKind | null =
       input.source_kind === "mx3" || input.source_kind === "fullmag_python"
         ? input.source_kind
@@ -1764,6 +2407,7 @@ export class TestLabStore {
       source_commit: sourceCommit,
       authoring_session_id: authoringSessionId,
       client_id: clientId,
+      ...(input.catalog_tier ? { catalog_tier: catalogTier } : {}),
       ...(sourceKind ? { source_kind: sourceKind } : {}),
       ...(studyFamily ? { study_family: studyFamily } : {}),
     });
@@ -1810,8 +2454,8 @@ export class TestLabStore {
             active_version_id, latest_version_id, latest_version_number,
             test_level, purposes_json, product_area, evidence_tier,
             execution_adapter, requested_lane, repo_suite_key, watch_paths_json,
-            catalog_managed, source_kind, study_family, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            catalog_managed, catalog_tier, source_kind, study_family, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           manifest.scenario_id,
@@ -1831,6 +2475,7 @@ export class TestLabStore {
           taxonomy.repo_suite_key,
           JSON.stringify(taxonomy.watch_paths),
           taxonomy.catalog_managed ? 1 : 0,
+          catalogTier,
           sourceKind,
           studyFamily,
           now,
@@ -1888,6 +2533,22 @@ export class TestLabStore {
           now,
         );
 
+      if (options?.audit && (catalogTier === "pr_gate" || catalogTier === "release_gate")) {
+        this.appendSecurityAuditLog({
+          actor_kind: options.audit.actor_kind ?? "system",
+          actor_id: options.audit.actor_id ?? author,
+          action: "scenario.catalog_tier_updated",
+          target_type: "scenario",
+          target_id: manifest.scenario_id,
+          ip_address: options.audit.ip_address ?? null,
+          metadata: {
+            previous_catalog_tier: null,
+            catalog_tier: catalogTier,
+            version_id: versionId,
+          },
+        });
+      }
+
       return manifest.scenario_id;
     });
 
@@ -1902,16 +2563,56 @@ export class TestLabStore {
     scenarioId: string,
     rawInput: Omit<ScenarioDraftInput, "scenario_id"> & { scenario_id?: string },
     idempotencyKey?: string | null,
+    options?: {
+      readonly actor_rbac_role?: RbacRole;
+      readonly audit?: SecurityAuditContext;
+      readonly internalCatalogSync?: boolean;
+    },
   ): CreateScenarioVersionResult {
     const existingScenario = this.getScenario(scenarioId);
     if (!existingScenario) {
       throw new NotFoundError(`Nie znaleziono scenariusza '${scenarioId}'.`);
     }
 
+    if (rawInput.catalog_tier !== undefined && !isCatalogTier(rawInput.catalog_tier)) {
+      throw new ValidationError(
+        "Nieprawidłowa wartość catalog_tier (dozwolone: exploratory, pr_gate, release_gate).",
+      );
+    }
+
     const input = this.prepareDraftWithInlineReferences(
       { ...rawInput, scenario_id: scenarioId },
       existingScenario.author,
     );
+
+    if (input.catalog_tier !== undefined && !isCatalogTier(input.catalog_tier)) {
+      throw new ValidationError(
+        "Nieprawidłowa wartość catalog_tier (dozwolone: exploratory, pr_gate, release_gate).",
+      );
+    }
+
+    const requestedCatalogTier: CatalogTier | undefined = input.catalog_tier;
+    const tierChanged =
+      requestedCatalogTier !== undefined && requestedCatalogTier !== existingScenario.catalog_tier;
+    if (tierChanged && options?.internalCatalogSync !== true && options?.actor_rbac_role !== "admin") {
+      this.appendSecurityAuditLog({
+        actor_kind: options?.audit?.actor_kind ?? "system",
+        actor_id: options?.audit?.actor_id ?? "system",
+        action: "scenario.catalog_tier_mutation_denied",
+        target_type: "scenario",
+        target_id: scenarioId,
+        ip_address: options?.audit?.ip_address ?? null,
+        metadata: {
+          operation: "create_version",
+          previous_catalog_tier: existingScenario.catalog_tier,
+          requested_catalog_tier: requestedCatalogTier,
+          actor_rbac_role: options?.actor_rbac_role ?? null,
+        },
+      });
+      throw new ForbiddenError(
+        `Zmiana warstwy catalog_tier scenariusza '${scenarioId}' (${existingScenario.catalog_tier} -> ${requestedCatalogTier}) wymaga autoryzacji administratora ('admin').`,
+      );
+    }
 
     const modeCandidate = input.mode ?? existingScenario.mode;
     const modeCheck = validateModeAndScope(modeCandidate, input.ui_scope);
@@ -1988,6 +2689,7 @@ export class TestLabStore {
       source_commit: sourceCommit,
       authoring_session_id: authoringSessionId,
       client_id: clientId,
+      ...(requestedCatalogTier !== undefined ? { catalog_tier: requestedCatalogTier } : {}),
     });
     const nextQualStatus = isCandidatePublish ? "pending_verification" : "draft";
 
@@ -2039,7 +2741,7 @@ export class TestLabStore {
           repo_suite_key:
             input.repo_suite_key !== undefined ? input.repo_suite_key : existingScenario.repo_suite_key,
           watch_paths: input.watch_paths ?? existingScenario.watch_paths,
-          catalog_managed: input.catalog_managed ?? existingScenario.catalog_managed,
+          catalog_managed: existingScenario.catalog_managed,
         },
         manifest,
       );
@@ -2103,6 +2805,11 @@ export class TestLabStore {
             ? "pending_verification"
             : existingScenario.status;
 
+      const nextCatalogTier: CatalogTier =
+        tierChanged && (options?.internalCatalogSync === true || options?.actor_rbac_role === "admin")
+          ? requestedCatalogTier!
+          : existingScenario.catalog_tier;
+
       this.db
         .prepare(
           `UPDATE scenarios
@@ -2110,7 +2817,7 @@ export class TestLabStore {
                  latest_version_number = ?, test_level = ?, purposes_json = ?,
                  product_area = ?, evidence_tier = ?, execution_adapter = ?,
                  requested_lane = ?, repo_suite_key = ?, watch_paths_json = ?,
-                 catalog_managed = ?, source_kind = ?, study_family = ?, updated_at = ?
+                 catalog_tier = ?, source_kind = ?, study_family = ?, updated_at = ?
            WHERE scenario_id = ?`,
         )
         .run(
@@ -2128,12 +2835,28 @@ export class TestLabStore {
           taxonomy.requested_lane,
           taxonomy.repo_suite_key,
           JSON.stringify(taxonomy.watch_paths),
-          taxonomy.catalog_managed ? 1 : 0,
+          nextCatalogTier,
           sourceKind,
           studyFamily,
           now,
           scenarioId,
         );
+
+      if (nextCatalogTier !== existingScenario.catalog_tier && options?.internalCatalogSync !== true) {
+        this.appendSecurityAuditLog({
+          actor_kind: options?.audit?.actor_kind ?? "system",
+          actor_id: options?.audit?.actor_id ?? author,
+          action: "scenario.catalog_tier_updated",
+          target_type: "scenario",
+          target_id: scenarioId,
+          ip_address: options?.audit?.ip_address ?? null,
+          metadata: {
+            previous_catalog_tier: existingScenario.catalog_tier,
+            catalog_tier: nextCatalogTier,
+            version_id: versionId,
+          },
+        });
+      }
 
       return { versionId, reused: false };
     });
@@ -2146,6 +2869,7 @@ export class TestLabStore {
     return {
       scenario: updated,
       version,
+      version_id: version.version_id,
       reused: outcome.reused,
     };
   }
@@ -2357,6 +3081,236 @@ export class TestLabStore {
     });
   }
 
+  assertActiveAttemptLease(
+    attemptId: string,
+    workerId: string,
+    leaseToken: string,
+    leaseGeneration: number,
+  ): void {
+    this.reconcileExpiredLeases();
+    this.assertValidLease(attemptId, workerId, leaseToken, leaseGeneration, nowIso());
+  }
+
+  createArtifactStreamStagingPath(attemptId: string): string {
+    const safeAttemptTag = attemptId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "attempt";
+    const stagingRoot = path.resolve(this.artifactsDir, ".stream-staging");
+    mkdirSync(stagingRoot, { recursive: true });
+    return path.join(stagingRoot, `${safeAttemptTag}-${randomUUID()}.tmp`);
+  }
+
+  registerStreamedAttemptArtifact(input: RegisterStreamedAttemptArtifactInput): AttemptArtifactRecord {
+    const cleanupStaging = () => {
+      if (typeof input.staging_file_path === "string" && input.staging_file_path.length > 0) {
+        try {
+          rmSync(input.staging_file_path, { force: true });
+        } catch {
+          // Best-effort cleanup of staging file on rejection.
+        }
+      }
+    };
+
+    try {
+      if (!isSafeRelativePath(input.relative_path)) {
+        throw new ValidationError(`Nieprawidłowa ścieżka artefaktu '${input.relative_path}'.`, [
+          {
+            field: "path",
+            code: "INVALID_RELATIVE_PATH",
+            message: "Ścieżka artefaktu musi być bezpieczną ścieżką względną bez '..'.",
+          },
+        ]);
+      }
+      const safeRel = sanitizeRelativePath(input.relative_path, "relative_path");
+
+      if (input.role !== "worker" && input.role !== "observer") {
+        throw new ValidationError(`Nieprawidłowa rola producenta artefaktu '${String(input.role)}'.`, [
+          {
+            field: "role",
+            code: "INVALID_ARTIFACT_ROLE",
+            message: "Dozwolone wartości role to 'worker' albo 'observer'.",
+          },
+        ]);
+      }
+
+      const rawContentType =
+        typeof input.content_type === "string" && input.content_type.trim().length > 0
+          ? input.content_type.trim()
+          : "application/octet-stream";
+      if (/[\r\n]/.test(rawContentType)) {
+        throw new ValidationError("Pole content_type nie może zawierać znaków nowej linii.");
+      }
+
+      const expectedSha =
+        typeof input.expected_sha256 === "string" ? input.expected_sha256.trim().toLowerCase() : "";
+      const computedSha =
+        typeof input.computed_sha256 === "string" ? input.computed_sha256.trim().toLowerCase() : "";
+      if (!SHA256_RE.test(expectedSha)) {
+        throw new ValidationError("Nagłówek X-Content-Sha256 musi być 64-znakowym skrótem hex SHA-256.", [
+          {
+            field: "X-Content-Sha256",
+            code: "INVALID_SHA256_HEADER",
+            message: "Oczekiwano 64 znaków szesnastkowych SHA-256.",
+          },
+        ]);
+      }
+      if (!SHA256_RE.test(computedSha) || computedSha !== expectedSha) {
+        throw new ValidationError(
+          `Niezgodność skrótu SHA-256 strumienia dla '${safeRel}' (oczekiwano ${expectedSha}, obliczono ${computedSha || "brak"}).`,
+          [
+            {
+              field: "X-Content-Sha256",
+              code: "ARTIFACT_SHA256_MISMATCH",
+              message: "Obliczony skrót SHA-256 nie zgadza się z X-Content-Sha256.",
+            },
+          ],
+        );
+      }
+
+      if (
+        typeof input.byte_length !== "number" ||
+        !Number.isInteger(input.byte_length) ||
+        input.byte_length < 0
+      ) {
+        throw new ValidationError("Nieprawidłowa długość strumienia byte_length.");
+      }
+      const maxAllowedBytes = resolveStreamArtifactMaxBytes(safeRel, rawContentType);
+      if (input.byte_length > maxAllowedBytes) {
+        throw new TestLabError(
+          413,
+          "PAYLOAD_TOO_LARGE",
+          `Rozmiar artefaktu '${safeRel}' przekracza limit ${Math.round(maxAllowedBytes / (1024 * 1024))} MiB.`,
+        );
+      }
+
+      let stagingStat: ReturnType<typeof lstatSync>;
+      try {
+        stagingStat = lstatSync(input.staging_file_path);
+      } catch {
+        throw new ValidationError("Brak pliku tymczasowego przesłanego strumienia artefaktu.");
+      }
+      if (stagingStat.isSymbolicLink() || !stagingStat.isFile()) {
+        throw new ValidationError("Plik tymczasowy artefaktu musi być zwykłym plikiem.");
+      }
+      if (stagingStat.size !== input.byte_length) {
+        throw new ValidationError(
+          `Niezgodność rozmiaru pliku tymczasowego (${stagingStat.size} B vs ${input.byte_length} B).`,
+        );
+      }
+
+      this.reconcileExpiredLeases();
+      return this.runInTransaction(() => {
+        const now = nowIso();
+        this.assertValidLease(
+          input.attempt_id,
+          input.worker_id,
+          input.lease_token,
+          input.lease_generation,
+          now,
+        );
+
+        const attemptsRoot = path.resolve(this.artifactsDir, "attempts");
+        mkdirSync(attemptsRoot, { recursive: true });
+        const attemptDir = path.resolve(attemptsRoot, input.attempt_id);
+        if (!attemptDir.startsWith(`${attemptsRoot}${path.sep}`)) {
+          throw new ValidationError("Nieprawidłowy identyfikator próby dla ścieżki artefaktu.");
+        }
+        const finalPath = path.resolve(attemptDir, safeRel);
+        if (!finalPath.startsWith(`${attemptDir}${path.sep}`)) {
+          throw new ValidationError("Ścieżka artefaktu wychodzi poza katalog próby.");
+        }
+
+        const relSegments = safeRel.split("/");
+        let walkDir = attemptDir;
+        mkdirSync(walkDir, { recursive: true });
+        if (lstatSync(walkDir).isSymbolicLink()) {
+          throw new ValidationError("Katalog próby nie może być dowiązaniem symbolicznym.");
+        }
+        for (let i = 0; i < relSegments.length - 1; i += 1) {
+          walkDir = path.join(walkDir, relSegments[i]!);
+          if (existsSync(walkDir)) {
+            const st = lstatSync(walkDir);
+            if (st.isSymbolicLink() || !st.isDirectory()) {
+              throw new ValidationError("Niedozwolony katalog lub dowiązanie symboliczne w ścieżce artefaktu.");
+            }
+          } else {
+            mkdirSync(walkDir);
+          }
+        }
+        if (existsSync(finalPath) && lstatSync(finalPath).isSymbolicLink()) {
+          throw new ValidationError("Docelowa ścieżka artefaktu nie może być dowiązaniem symbolicznym.");
+        }
+
+        try {
+          renameSync(input.staging_file_path, finalPath);
+        } catch (renameErr) {
+          const code = (renameErr as NodeJS.ErrnoException | undefined)?.code;
+          if (code === "EXDEV") {
+            copyFileSync(input.staging_file_path, finalPath);
+            rmSync(input.staging_file_path, { force: true });
+          } else {
+            throw renameErr;
+          }
+        }
+
+        const existing = this.db
+          .prepare(
+            "SELECT artifact_id FROM attempt_artifacts WHERE attempt_id = ? AND relative_path = ?",
+          )
+          .get(input.attempt_id, safeRel) as { artifact_id: string } | undefined;
+
+        const artifactId =
+          existing?.artifact_id ?? `art_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+        if (existing) {
+          this.db
+            .prepare(
+              `UPDATE attempt_artifacts
+                  SET content_type = ?, size_bytes = ?, sha256 = ?, producer = ?, created_at = ?
+                WHERE artifact_id = ?`,
+            )
+            .run(
+              rawContentType,
+              input.byte_length,
+              computedSha,
+              input.role,
+              now,
+              artifactId,
+            );
+        } else {
+          this.db
+            .prepare(
+              `INSERT INTO attempt_artifacts (
+                artifact_id, attempt_id, relative_path, content_type,
+                size_bytes, sha256, producer, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              artifactId,
+              input.attempt_id,
+              safeRel,
+              rawContentType,
+              input.byte_length,
+              computedSha,
+              input.role,
+              now,
+            );
+        }
+
+        return {
+          artifact_id: artifactId,
+          attempt_id: input.attempt_id,
+          relative_path: safeRel,
+          content_type: rawContentType,
+          size_bytes: input.byte_length,
+          sha256: computedSha,
+          producer: input.role,
+          created_at: now,
+        };
+      });
+    } catch (err) {
+      cleanupStaging();
+      throw err;
+    }
+  }
+
   listAttemptArtifacts(attemptId: string): AttemptArtifactRecord[] {
     const rows = this.db
       .prepare("SELECT * FROM attempt_artifacts WHERE attempt_id = ? ORDER BY created_at ASC, relative_path ASC")
@@ -2445,41 +3399,82 @@ export class TestLabStore {
     labRunId: string,
     cancelRequestedAt: string | null,
   ): RunAttemptRecord[] {
-    const attemptRows = this.db
-      .prepare("SELECT * FROM run_attempts WHERE lab_run_id = ? ORDER BY attempt_number ASC")
-      .all(labRunId) as Record<string, unknown>[];
+    return (
+      this.hydrateAttemptsBatch(
+        [{ lab_run_id: labRunId, cancel_requested_at: cancelRequestedAt }],
+        "full",
+      ).get(labRunId) ?? []
+    );
+  }
 
-    return attemptRows.map((row) => {
-      const attemptId = String(row.attempt_id);
-      const reservationRows = this.db
-        .prepare("SELECT * FROM resource_reservations WHERE attempt_id = ? ORDER BY acquired_at ASC")
-        .all(attemptId) as Record<string, unknown>[];
-      const evidenceRows = this.db
-        .prepare("SELECT * FROM attempt_evidence WHERE attempt_id = ? ORDER BY observed_at ASC")
-        .all(attemptId) as Record<string, unknown>[];
-      const telemetryRow = this.db
-        .prepare("SELECT * FROM attempt_telemetry_summary WHERE attempt_id = ?")
-        .get(attemptId) as Record<string, unknown> | undefined;
-      const artifactRows = this.db
-        .prepare(
-          "SELECT * FROM attempt_artifacts WHERE attempt_id = ? ORDER BY created_at ASC, relative_path ASC",
-        )
-        .all(attemptId) as Record<string, unknown>[];
-      const stageRows = this.db
-        .prepare(
-          "SELECT * FROM attempt_stages WHERE attempt_id = ? ORDER BY position ASC, stage_id ASC",
-        )
-        .all(attemptId) as Record<string, unknown>[];
-      const stages: AttemptStageRecord[] = stageRows.map((s) => this.mapAttemptStage(s));
-      const artifacts = artifactRows.map((a) => this.mapAttemptArtifact(a));
-      const parsedResult =
-        typeof row.result_json === "string" && row.result_json.length > 0
-          ? (JSON.parse(row.result_json) as CertifiedAttemptResult)
-          : null;
+  private queryInChunks(
+    ids: readonly string[],
+    buildSql: (placeholders: string) => string,
+  ): Record<string, unknown>[] {
+    if (ids.length === 0) return [];
+    const CHUNK = 500;
+    if (ids.length <= CHUNK) {
+      const ph = ids.map(() => "?").join(",");
+      return this.db.prepare(buildSql(ph)).all(...ids) as Record<string, unknown>[];
+    }
+    const acc: Record<string, unknown>[] = [];
+    for (let offset = 0; offset < ids.length; offset += CHUNK) {
+      const slice = ids.slice(offset, offset + CHUNK);
+      const ph = slice.map(() => "?").join(",");
+      const part = this.db.prepare(buildSql(ph)).all(...slice) as Record<string, unknown>[];
+      acc.push(...part);
+    }
+    return acc;
+  }
 
-      const reservations: ResourceReservationRecord[] = reservationRows.map((r) => ({
+  private hydrateAttemptsBatch(
+    runsMeta: ReadonlyArray<{
+      readonly lab_run_id: string;
+      readonly cancel_requested_at: string | null;
+    }>,
+    view: "summary" | "full",
+  ): Map<string, RunAttemptRecord[]> {
+    const out = new Map<string, RunAttemptRecord[]>();
+    if (runsMeta.length === 0) return out;
+
+    const cancelByRunId = new Map<string, string | null>();
+    for (const meta of runsMeta) {
+      out.set(meta.lab_run_id, []);
+      cancelByRunId.set(meta.lab_run_id, meta.cancel_requested_at);
+    }
+    const runIds = Array.from(cancelByRunId.keys());
+
+    const attemptRows = this.queryInChunks(
+      runIds,
+      (ph) =>
+        `SELECT * FROM run_attempts WHERE lab_run_id IN (${ph}) ORDER BY lab_run_id ASC, attempt_number ASC`,
+    );
+    if (attemptRows.length === 0) {
+      return out;
+    }
+
+    const attemptIds = attemptRows.map((r) => String(r.attempt_id));
+    const reservationRows = this.queryInChunks(
+      attemptIds,
+      (ph) =>
+        `SELECT * FROM resource_reservations WHERE attempt_id IN (${ph}) ORDER BY acquired_at ASC`,
+    );
+    const telemetryRows = this.queryInChunks(
+      attemptIds,
+      (ph) => `SELECT * FROM attempt_telemetry_summary WHERE attempt_id IN (${ph})`,
+    );
+
+    const reservationsByAttempt = new Map<string, ResourceReservationRecord[]>();
+    for (const r of reservationRows) {
+      const attId = String(r.attempt_id);
+      let bucket = reservationsByAttempt.get(attId);
+      if (!bucket) {
+        bucket = [];
+        reservationsByAttempt.set(attId, bucket);
+      }
+      bucket.push({
         reservation_id: String(r.reservation_id),
-        attempt_id: String(r.attempt_id),
+        attempt_id: attId,
         environment_id: String(r.environment_id),
         resource_kind: r.resource_kind as ResourceReservationRecord["resource_kind"],
         node_id: r.node_id === null || r.node_id === undefined ? null : String(r.node_id),
@@ -2491,98 +3486,164 @@ export class TestLabStore {
         acquired_at: String(r.acquired_at),
         expires_at: String(r.expires_at),
         released_at: r.released_at === null ? null : String(r.released_at),
-      }));
+      });
+    }
 
-      const evidence: AttemptEvidenceRecord[] = evidenceRows.map((e) => ({
-        evidence_id: String(e.evidence_id),
-        attempt_id: String(e.attempt_id),
-        assertion_id: String(e.assertion_id),
-        producer_id: String(e.producer_id),
+    const telemetryByAttempt = new Map<string, AttemptTelemetrySummary>();
+    for (const telemetryRow of telemetryRows) {
+      const attId = String(telemetryRow.attempt_id);
+      telemetryByAttempt.set(attId, {
+        attempt_id: attId,
         target_execution_id:
-          e.target_execution_id === null ? null : String(e.target_execution_id),
-        kind: e.kind as AttemptEvidenceRecord["kind"],
-        artifact_path: e.artifact_path === null ? null : String(e.artifact_path),
-        artifact_sha256: e.artifact_sha256 === null ? null : String(e.artifact_sha256),
-        reference_id: e.reference_id === null ? null : String(e.reference_id),
-        expected: e.expected_json ? JSON.parse(String(e.expected_json)) : null,
-        observed: e.observed_json ? JSON.parse(String(e.observed_json)) : null,
-        deviation: e.deviation_json ? JSON.parse(String(e.deviation_json)) : null,
-        passed: Number(e.passed) === 1,
-        observed_at: String(e.observed_at),
-      }));
+          telemetryRow.target_execution_id === null
+            ? null
+            : String(telemetryRow.target_execution_id),
+        requested_profile: String(telemetryRow.requested_profile),
+        resolved_profile:
+          telemetryRow.resolved_profile === null ? null : String(telemetryRow.resolved_profile),
+        telemetry_profile_version: String(telemetryRow.telemetry_profile_version),
+        telemetry_complete: Number(telemetryRow.telemetry_complete) === 1,
+        missing_required_metrics: JSON.parse(
+          String(telemetryRow.missing_required_metrics_json),
+        ) as string[],
+        cpu_time_s: telemetryRow.cpu_time_s === null ? null : Number(telemetryRow.cpu_time_s),
+        cpu_avg_pct: telemetryRow.cpu_avg_pct === null ? null : Number(telemetryRow.cpu_avg_pct),
+        cpu_peak_pct:
+          telemetryRow.cpu_peak_pct === null ? null : Number(telemetryRow.cpu_peak_pct),
+        ram_peak_bytes:
+          telemetryRow.ram_peak_bytes === null ? null : Number(telemetryRow.ram_peak_bytes),
+        gpu_device_id:
+          telemetryRow.gpu_device_id === null ? null : String(telemetryRow.gpu_device_id),
+        gpu_driver_version:
+          telemetryRow.gpu_driver_version === null
+            ? null
+            : String(telemetryRow.gpu_driver_version),
+        gpu_avg_util_pct:
+          telemetryRow.gpu_avg_util_pct === null ? null : Number(telemetryRow.gpu_avg_util_pct),
+        gpu_peak_util_pct:
+          telemetryRow.gpu_peak_util_pct === null ? null : Number(telemetryRow.gpu_peak_util_pct),
+        vram_peak_bytes:
+          telemetryRow.vram_peak_bytes === null ? null : Number(telemetryRow.vram_peak_bytes),
+        gpu_devices: telemetryRow.gpu_devices_json
+          ? (JSON.parse(String(telemetryRow.gpu_devices_json)) as GpuDeviceTelemetrySummary[])
+          : [],
+        telemetry_jsonl_path:
+          telemetryRow.telemetry_jsonl_path === null
+            ? null
+            : String(telemetryRow.telemetry_jsonl_path),
+        telemetry_jsonl_sha256:
+          telemetryRow.telemetry_jsonl_sha256 === null
+            ? null
+            : String(telemetryRow.telemetry_jsonl_sha256),
+        recorded_at: String(telemetryRow.recorded_at),
+      });
+    }
 
-      const telemetry: AttemptTelemetrySummary | null = telemetryRow
-        ? {
-            attempt_id: String(telemetryRow.attempt_id),
-            target_execution_id:
-              telemetryRow.target_execution_id === null
-                ? null
-                : String(telemetryRow.target_execution_id),
-            requested_profile: String(telemetryRow.requested_profile),
-            resolved_profile:
-              telemetryRow.resolved_profile === null
-                ? null
-                : String(telemetryRow.resolved_profile),
-            telemetry_profile_version: String(telemetryRow.telemetry_profile_version),
-            telemetry_complete: Number(telemetryRow.telemetry_complete) === 1,
-            missing_required_metrics: JSON.parse(
-              String(telemetryRow.missing_required_metrics_json),
-            ) as string[],
-            cpu_time_s: telemetryRow.cpu_time_s === null ? null : Number(telemetryRow.cpu_time_s),
-            cpu_avg_pct: telemetryRow.cpu_avg_pct === null ? null : Number(telemetryRow.cpu_avg_pct),
-            cpu_peak_pct:
-              telemetryRow.cpu_peak_pct === null ? null : Number(telemetryRow.cpu_peak_pct),
-            ram_peak_bytes:
-              telemetryRow.ram_peak_bytes === null ? null : Number(telemetryRow.ram_peak_bytes),
-            gpu_device_id:
-              telemetryRow.gpu_device_id === null ? null : String(telemetryRow.gpu_device_id),
-            gpu_driver_version:
-              telemetryRow.gpu_driver_version === null
-                ? null
-                : String(telemetryRow.gpu_driver_version),
-            gpu_avg_util_pct:
-              telemetryRow.gpu_avg_util_pct === null
-                ? null
-                : Number(telemetryRow.gpu_avg_util_pct),
-            gpu_peak_util_pct:
-              telemetryRow.gpu_peak_util_pct === null
-                ? null
-                : Number(telemetryRow.gpu_peak_util_pct),
-            vram_peak_bytes:
-              telemetryRow.vram_peak_bytes === null ? null : Number(telemetryRow.vram_peak_bytes),
-            gpu_devices: telemetryRow.gpu_devices_json
-              ? (JSON.parse(String(telemetryRow.gpu_devices_json)) as GpuDeviceTelemetrySummary[])
-              : [],
-            telemetry_jsonl_path:
-              telemetryRow.telemetry_jsonl_path === null
-                ? null
-                : String(telemetryRow.telemetry_jsonl_path),
-            telemetry_jsonl_sha256:
-              telemetryRow.telemetry_jsonl_sha256 === null
-                ? null
-                : String(telemetryRow.telemetry_jsonl_sha256),
-            recorded_at: String(telemetryRow.recorded_at),
-          }
-        : null;
+    const evidenceByAttempt = new Map<string, AttemptEvidenceRecord[]>();
+    const artifactsByAttempt = new Map<string, AttemptArtifactRecord[]>();
+    const stagesByAttempt = new Map<string, AttemptStageRecord[]>();
+    const casesByAttempt = new Map<string, AttemptTestCaseRecord[]>();
 
-      const caseRows = this.db
-        .prepare("SELECT * FROM attempt_test_cases WHERE attempt_id = ? ORDER BY created_at ASC, name ASC")
-        .all(attemptId) as Record<string, unknown>[];
-      const cases: AttemptTestCaseRecord[] = caseRows.map((c) => ({
-        case_id: String(c.case_id),
-        attempt_id: String(c.attempt_id),
-        name: String(c.name),
-        suite_name: c.suite_name === null || c.suite_name === undefined ? null : String(c.suite_name),
-        status: c.status as AttemptTestCaseRecord["status"],
-        duration_ms:
-          c.duration_ms === null || c.duration_ms === undefined ? null : Number(c.duration_ms),
-        message: c.message === null || c.message === undefined ? null : String(c.message),
-        created_at: String(c.created_at),
-      }));
+    if (view === "full") {
+      const evidenceRows = this.queryInChunks(
+        attemptIds,
+        (ph) => `SELECT * FROM attempt_evidence WHERE attempt_id IN (${ph}) ORDER BY observed_at ASC`,
+      );
+      for (const e of evidenceRows) {
+        const attId = String(e.attempt_id);
+        let bucket = evidenceByAttempt.get(attId);
+        if (!bucket) {
+          bucket = [];
+          evidenceByAttempt.set(attId, bucket);
+        }
+        bucket.push({
+          evidence_id: String(e.evidence_id),
+          attempt_id: attId,
+          assertion_id: String(e.assertion_id),
+          producer_id: String(e.producer_id),
+          target_execution_id:
+            e.target_execution_id === null ? null : String(e.target_execution_id),
+          kind: e.kind as AttemptEvidenceRecord["kind"],
+          artifact_path: e.artifact_path === null ? null : String(e.artifact_path),
+          artifact_sha256: e.artifact_sha256 === null ? null : String(e.artifact_sha256),
+          reference_id: e.reference_id === null ? null : String(e.reference_id),
+          expected: e.expected_json ? JSON.parse(String(e.expected_json)) : null,
+          observed: e.observed_json ? JSON.parse(String(e.observed_json)) : null,
+          deviation: e.deviation_json ? JSON.parse(String(e.deviation_json)) : null,
+          passed: Number(e.passed) === 1,
+          observed_at: String(e.observed_at),
+        });
+      }
 
-      return {
+      const artifactRows = this.queryInChunks(
+        attemptIds,
+        (ph) =>
+          `SELECT * FROM attempt_artifacts WHERE attempt_id IN (${ph}) ORDER BY created_at ASC, relative_path ASC`,
+      );
+      for (const a of artifactRows) {
+        const attId = String(a.attempt_id);
+        let bucket = artifactsByAttempt.get(attId);
+        if (!bucket) {
+          bucket = [];
+          artifactsByAttempt.set(attId, bucket);
+        }
+        bucket.push(this.mapAttemptArtifact(a));
+      }
+
+      const stageRows = this.queryInChunks(
+        attemptIds,
+        (ph) =>
+          `SELECT * FROM attempt_stages WHERE attempt_id IN (${ph}) ORDER BY position ASC, stage_id ASC`,
+      );
+      for (const s of stageRows) {
+        const attId = String(s.attempt_id);
+        let bucket = stagesByAttempt.get(attId);
+        if (!bucket) {
+          bucket = [];
+          stagesByAttempt.set(attId, bucket);
+        }
+        bucket.push(this.mapAttemptStage(s));
+      }
+
+      const caseRows = this.queryInChunks(
+        attemptIds,
+        (ph) =>
+          `SELECT * FROM attempt_test_cases WHERE attempt_id IN (${ph}) ORDER BY created_at ASC, name ASC`,
+      );
+      for (const c of caseRows) {
+        const attId = String(c.attempt_id);
+        let bucket = casesByAttempt.get(attId);
+        if (!bucket) {
+          bucket = [];
+          casesByAttempt.set(attId, bucket);
+        }
+        bucket.push({
+          case_id: String(c.case_id),
+          attempt_id: attId,
+          name: String(c.name),
+          suite_name:
+            c.suite_name === null || c.suite_name === undefined ? null : String(c.suite_name),
+          status: c.status as AttemptTestCaseRecord["status"],
+          duration_ms:
+            c.duration_ms === null || c.duration_ms === undefined ? null : Number(c.duration_ms),
+          message: c.message === null || c.message === undefined ? null : String(c.message),
+          created_at: String(c.created_at),
+        });
+      }
+    }
+
+    for (const row of attemptRows) {
+      const attemptId = String(row.attempt_id);
+      const labRunId = String(row.lab_run_id);
+      const cancelRequestedAt = cancelByRunId.get(labRunId) ?? null;
+      const parsedResult =
+        typeof row.result_json === "string" && row.result_json.length > 0
+          ? (JSON.parse(row.result_json) as CertifiedAttemptResult)
+          : null;
+
+      const attemptRecord: RunAttemptRecord = {
         attempt_id: attemptId,
-        lab_run_id: String(row.lab_run_id),
+        lab_run_id: labRunId,
         attempt_number: Number(row.attempt_number),
         scenario_id: String(row.scenario_id),
         version_id: String(row.version_id),
@@ -2781,15 +3842,77 @@ export class TestLabStore {
         finished_at: row.finished_at === null ? null : String(row.finished_at),
         solver_duration_ms:
           row.solver_duration_ms === null ? null : Number(row.solver_duration_ms),
-        stages,
-        reservations,
-        evidence,
-        cases,
-        telemetry,
-        artifacts,
+        stages: stagesByAttempt.get(attemptId) ?? [],
+        reservations: reservationsByAttempt.get(attemptId) ?? [],
+        evidence: evidenceByAttempt.get(attemptId) ?? [],
+        cases: casesByAttempt.get(attemptId) ?? [],
+        telemetry: telemetryByAttempt.get(attemptId) ?? null,
+        artifacts: artifactsByAttempt.get(attemptId) ?? [],
+        functional_verdict:
+          row.functional_verdict === null || row.functional_verdict === undefined
+            ? null
+            : String(row.functional_verdict),
+        visual_hygiene:
+          row.visual_hygiene === "clean" ||
+          row.visual_hygiene === "warning" ||
+          row.visual_hygiene === "failed" ||
+          row.visual_hygiene === "not_applicable"
+            ? (row.visual_hygiene as VisualHygieneVerdict)
+            : null,
+        guardian_summary:
+          typeof row.guardian_summary_json === "string" && row.guardian_summary_json.trim()
+            ? (JSON.parse(row.guardian_summary_json) as Record<string, unknown>)
+            : null,
         result: parsedResult,
       };
-    });
+
+      const runBucket = out.get(labRunId);
+      if (runBucket) {
+        runBucket.push(attemptRecord);
+      } else {
+        out.set(labRunId, [attemptRecord]);
+      }
+    }
+
+    return out;
+  }
+
+  private hydrateRunsBatch(
+    rows: readonly Record<string, unknown>[],
+    view: "summary" | "full",
+  ): LabRunRecord[] {
+    if (rows.length === 0) return [];
+    const runsMeta = rows.map((row) => ({
+      lab_run_id: String(row.lab_run_id),
+      cancel_requested_at:
+        row.cancel_requested_at === null || row.cancel_requested_at === undefined
+          ? null
+          : String(row.cancel_requested_at),
+    }));
+    const attemptsByRun = this.hydrateAttemptsBatch(runsMeta, view);
+    return rows.map((row) =>
+      this.mapRun(row, attemptsByRun.get(String(row.lab_run_id)) ?? []),
+    );
+  }
+
+  private hydrateRunsByIdsBatch(
+    runIds: readonly string[],
+    view: "summary" | "full",
+  ): Map<string, LabRunRecord> {
+    const out = new Map<string, LabRunRecord>();
+    const uniqueIds = Array.from(
+      new Set(runIds.map((id) => (typeof id === "string" ? id.trim() : "")).filter(Boolean)),
+    );
+    if (uniqueIds.length === 0) return out;
+    const rows = this.queryInChunks(
+      uniqueIds,
+      (ph) => `SELECT * FROM lab_runs WHERE lab_run_id IN (${ph})`,
+    );
+    const hydrated = this.hydrateRunsBatch(rows, view);
+    for (const run of hydrated) {
+      out.set(run.lab_run_id, run);
+    }
+    return out;
   }
 
   private mapAttemptStage(row: Record<string, unknown>): AttemptStageRecord {
@@ -2809,7 +3932,10 @@ export class TestLabStore {
     };
   }
 
-  private mapRun(row: Record<string, unknown>): LabRunRecord {
+  private mapRun(
+    row: Record<string, unknown>,
+    prehydratedAttempts?: RunAttemptRecord[],
+  ): LabRunRecord {
     const labRunId = String(row.lab_run_id);
     const cancelRequestedAt =
       row.cancel_requested_at === null ? null : String(row.cancel_requested_at);
@@ -3019,9 +4145,24 @@ export class TestLabStore {
       idempotency_key: row.idempotency_key === null ? null : String(row.idempotency_key),
       requested_by: String(row.requested_by),
       cancel_requested_at: cancelRequestedAt,
+      functional_verdict:
+        row.functional_verdict === null || row.functional_verdict === undefined
+          ? null
+          : String(row.functional_verdict),
+      visual_hygiene:
+        row.visual_hygiene === "clean" ||
+        row.visual_hygiene === "warning" ||
+        row.visual_hygiene === "failed" ||
+        row.visual_hygiene === "not_applicable"
+          ? (row.visual_hygiene as VisualHygieneVerdict)
+          : null,
+      guardian_summary:
+        typeof row.guardian_summary_json === "string" && row.guardian_summary_json.trim()
+          ? (JSON.parse(row.guardian_summary_json) as Record<string, unknown>)
+          : null,
       created_at: String(row.created_at),
       updated_at: String(row.updated_at),
-      attempts: this.hydrateAttemptsForRun(labRunId, cancelRequestedAt),
+      attempts: prehydratedAttempts ?? this.hydrateAttemptsForRun(labRunId, cancelRequestedAt),
     };
   }
 
@@ -3338,7 +4479,12 @@ export class TestLabStore {
         if (!oracleScriptSha) {
           const scriptPath = requestedSolverSpec?.script_path || "reference.mx3";
           try {
-            const fileRec = this.readVersionPackageFile(version.version_id, scriptPath);
+            const campaignFile =
+              input.campaign_id && input.campaign_id.trim().length > 0
+                ? this.readCampaignScriptFile(input.campaign_id.trim(), scriptPath)
+                : null;
+            const fileRec =
+              campaignFile ?? this.readVersionPackageFile(version.version_id, scriptPath);
             if (fileRec) oracleScriptSha = fileRec.sha256;
           } catch {
             oracleScriptSha = null;
@@ -3626,9 +4772,232 @@ export class TestLabStore {
       params.push(Math.floor(filter.limit!));
     }
     const rows = this.db
-      .prepare(`SELECT * FROM lab_runs ${where} ORDER BY created_at DESC${limitSql}`)
+      .prepare(`SELECT * FROM lab_runs ${where} ORDER BY created_at DESC, lab_run_id DESC${limitSql}`)
       .all(...params) as Record<string, unknown>[];
-    return rows.map((row) => this.mapRun(row));
+    return this.hydrateRunsBatch(rows, "full");
+  }
+
+  listRunsPage(options?: {
+    limit?: number;
+    cursor?: string | null;
+    scenario_id?: string | null;
+    campaign_id?: string | null;
+    status?: string | null;
+    mode?: string | null;
+    view?: "summary" | "full";
+  }): PaginatedRunsResponse {
+    const safeLimit =
+      typeof options?.limit === "number" && Number.isFinite(options.limit)
+        ? Math.max(1, Math.min(200, Math.floor(options.limit)))
+        : 50;
+    const view: "summary" | "full" = options?.view === "full" ? "full" : "summary";
+    if (view === "full") {
+      this.reconcileExpiredLeases();
+    }
+
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+
+    const scenarioId = options?.scenario_id?.trim() || "";
+    if (scenarioId) {
+      clauses.push("scenario_id = ?");
+      params.push(scenarioId);
+    }
+    const campaignId = options?.campaign_id?.trim() || "";
+    if (campaignId) {
+      clauses.push("campaign_id = ?");
+      params.push(campaignId);
+    }
+    const status = options?.status?.trim() || "";
+    if (status) {
+      clauses.push("status = ?");
+      params.push(status);
+    }
+    const mode = options?.mode?.trim() || "";
+    if (mode) {
+      if (!isScenarioMode(mode)) {
+        throw new ValidationError("Nieprawidłowy filtr mode.");
+      }
+      clauses.push("mode = ?");
+      params.push(mode);
+    }
+
+    const rawCursor = options?.cursor?.trim() || "";
+    if (rawCursor) {
+      const sepIdx = rawCursor.indexOf("|");
+      if (sepIdx <= 0 || sepIdx === rawCursor.length - 1) {
+        throw new ValidationError(
+          "Nieprawidłowy kursor paginacji (oczekiwano '<created_at>|<lab_run_id>').",
+        );
+      }
+      const cursorCreatedAt = rawCursor.slice(0, sepIdx);
+      const cursorRunId = rawCursor.slice(sepIdx + 1);
+      clauses.push("(created_at < ? OR (created_at = ? AND lab_run_id < ?))");
+      params.push(cursorCreatedAt, cursorCreatedAt, cursorRunId);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM lab_runs ${where} ORDER BY created_at DESC, lab_run_id DESC LIMIT ?`,
+      )
+      .all(...params, safeLimit + 1) as Record<string, unknown>[];
+
+    const hasMore = rows.length > safeLimit;
+    const pageRows = hasMore ? rows.slice(0, safeLimit) : rows;
+    const lastRow = pageRows[pageRows.length - 1];
+    const nextCursor =
+      hasMore && lastRow ? `${String(lastRow.created_at)}|${String(lastRow.lab_run_id)}` : null;
+
+    return {
+      runs: this.hydrateRunsBatch(pageRows, view),
+      next_cursor: nextCursor,
+      limit: safeLimit,
+    };
+  }
+
+  listCompletedRunsForScenarioCommit(scenarioId: string, commitSha: string): LabRunRecord[] {
+    const trimmedScenario = typeof scenarioId === "string" ? scenarioId.trim() : "";
+    const trimmedSha = typeof commitSha === "string" ? commitSha.trim().toLowerCase() : "";
+    if (!trimmedScenario || !trimmedSha) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM lab_runs
+          WHERE scenario_id = ?
+            AND status = 'completed'
+            AND (executed_commit_sha = ? OR (executed_commit_sha IS NULL AND target_commit = ?))
+          ORDER BY created_at DESC, lab_run_id DESC`,
+      )
+      .all(trimmedScenario, trimmedSha, trimmedSha) as Record<string, unknown>[];
+    return this.hydrateRunsBatch(rows, "summary");
+  }
+
+  seedSyntheticRunsForBenchmark(scenarioId: string, count: number): void {
+    const trimmedId = typeof scenarioId === "string" ? scenarioId.trim() : "";
+    if (!trimmedId) {
+      throw new ValidationError("Pole scenario_id jest wymagane.");
+    }
+    const safeCount = Math.max(0, Math.floor(count));
+    if (safeCount === 0) return;
+
+    const scenario = this.getScenario(trimmedId);
+    if (!scenario) {
+      throw new NotFoundError(`Nie znaleziono scenariusza '${trimmedId}'.`);
+    }
+    const versionId = scenario.active_version_id ?? scenario.latest_version_id;
+    const version = this.getVersion(versionId);
+    if (!version) {
+      throw new NotFoundError(`Nie znaleziono wersji '${versionId}' scenariusza '${trimmedId}'.`);
+    }
+    const matchedEnv = this.listEnvironments().find((e) =>
+      e.supported_modes.includes(version.mode),
+    );
+    const environmentId =
+      matchedEnv?.environment_id ??
+      (version.mode === "ui" ? "env-app-ui" : "env-solver-cpu");
+    const resourceKind = version.mode === "ui" ? "browser_session" : "solver_compute";
+
+    this.runInTransaction(() => {
+      const insertRun = this.db.prepare(
+        `INSERT INTO lab_runs (
+          lab_run_id, trigger_source, scenario_id, version_id, mode, ui_scope,
+          environment_id, requested_profile, status, verdict, requested_by, created_at, updated_at
+        ) VALUES (?, 'portal', ?, ?, ?, ?, ?, ?, 'completed', 'passed', 'benchmark-seed', ?, ?)`,
+      );
+      const insertAttempt = this.db.prepare(
+        `INSERT INTO run_attempts (
+          attempt_id, lab_run_id, attempt_number, scenario_id, version_id, mode, ui_scope,
+          environment_id, requested_profile, resolved_profile, target_execution_id,
+          status, verdict, claimed_by_worker_id, lease_generation,
+          queued_at, started_at, finished_at, solver_duration_ms, created_at, updated_at
+        ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', 'passed', 'worker-bench', 1, ?, ?, ?, 42, ?, ?)`,
+      );
+      const insertReservation = this.db.prepare(
+        `INSERT INTO resource_reservations (
+          reservation_id, attempt_id, environment_id, resource_kind,
+          lease_generation, holder_worker_id, status, acquired_at, expires_at, released_at
+        ) VALUES (?, ?, ?, ?, 1, 'worker-bench', 'released', ?, ?, ?)`,
+      );
+      const insertTelemetry = this.db.prepare(
+        `INSERT INTO attempt_telemetry_summary (
+          attempt_id, target_execution_id, requested_profile, resolved_profile,
+          telemetry_profile_version, telemetry_complete, missing_required_metrics_json,
+          cpu_time_s, cpu_avg_pct, cpu_peak_pct, ram_peak_bytes, gpu_devices_json, recorded_at
+        ) VALUES (?, ?, ?, ?, 'telemetry/v1', 1, '[]', 0.04, 25.0, 50.0, 33554432, '[]', ?)`,
+      );
+      const insertArtifact = this.db.prepare(
+        `INSERT INTO attempt_artifacts (
+          artifact_id, attempt_id, relative_path, content_type,
+          size_bytes, sha256, producer, created_at
+        ) VALUES (?, ?, ?, 'application/json', 32, ?, 'worker', ?)`,
+      );
+
+      const baseMs = Date.UTC(2026, 11, 1, 0, 0, 0);
+      const dummySha = "0".repeat(64);
+      for (let i = 0; i < safeCount; i += 1) {
+        const pad = String(i + 1).padStart(6, "0");
+        const labRunId = `run_bench_${scenario.scenario_id}_${pad}`;
+        const attemptId = `att_bench_${scenario.scenario_id}_${pad}`;
+        const reservationId = `res_bench_${scenario.scenario_id}_${pad}`;
+        const execId = `bench-exec-${pad}`;
+        // Pair timestamps so cursor tie-breaking (created_at = ? AND lab_run_id < ?) is exercised
+        const createdAt = new Date(baseMs + Math.floor(i / 2) * 1000).toISOString();
+
+        insertRun.run(
+          labRunId,
+          scenario.scenario_id,
+          version.version_id,
+          version.mode,
+          version.ui_scope,
+          environmentId,
+          version.profile,
+          createdAt,
+          createdAt,
+        );
+        insertAttempt.run(
+          attemptId,
+          labRunId,
+          scenario.scenario_id,
+          version.version_id,
+          version.mode,
+          version.ui_scope,
+          environmentId,
+          version.profile,
+          version.profile,
+          execId,
+          createdAt,
+          createdAt,
+          createdAt,
+          createdAt,
+          createdAt,
+        );
+        insertReservation.run(
+          reservationId,
+          attemptId,
+          environmentId,
+          resourceKind,
+          createdAt,
+          createdAt,
+          createdAt,
+        );
+        insertTelemetry.run(
+          attemptId,
+          execId,
+          version.profile,
+          version.profile,
+          createdAt,
+        );
+        if (i >= safeCount - 64) {
+          insertArtifact.run(
+            `art_bench_${scenario.scenario_id}_${pad}`,
+            attemptId,
+            "observables.json",
+            dummySha,
+            createdAt,
+          );
+        }
+      }
+    });
   }
 
   getRun(labRunId: string): LabRunRecord | null {
@@ -3636,7 +5005,7 @@ export class TestLabStore {
     const row = this.db
       .prepare("SELECT * FROM lab_runs WHERE lab_run_id = ?")
       .get(labRunId) as Record<string, unknown> | undefined;
-    return row ? this.mapRun(row) : null;
+    return row ? (this.hydrateRunsBatch([row], "full")[0] ?? null) : null;
   }
 
   getRunEvents(labRunId: string): AttemptEventRecord[] {
@@ -3911,60 +5280,73 @@ export class TestLabStore {
       )
       .get(now);
     if (!hasExpired) return;
-    this.runInTransaction(() => {
-      this.transitionExpiredLeasesToReconciling(now);
-    });
+    this.transitionExpiredLeasesToReconciling(now);
   }
 
-  private transitionExpiredLeasesToReconciling(now: string): void {
-    const expired = this.db
-      .prepare(
-        `SELECT attempt_id, lab_run_id, claimed_by_worker_id, lease_generation
-           FROM run_attempts
-          WHERE status IN ('claimed', 'running')
-            AND lease_expires_at IS NOT NULL
-            AND lease_expires_at < ?`,
-      )
-      .all(now) as Array<{
-      attempt_id: string;
-      lab_run_id: string;
-      claimed_by_worker_id: string | null;
-      lease_generation: number;
-    }>;
-
-    for (const row of expired) {
-      this.db
-        .prepare(
-          `UPDATE run_attempts
-              SET status = 'reconciling',
-                  wait_reason = 'Utracono kontakt z wykonawcą — wymagane uzgodnienie stanu próby',
-                  updated_at = ?
-            WHERE attempt_id = ?`,
-        )
-        .run(now, row.attempt_id);
-      this.db
-        .prepare("UPDATE lab_runs SET status = 'reconciling', updated_at = ? WHERE lab_run_id = ?")
-        .run(now, row.lab_run_id);
-      this.db
-        .prepare(
-          `UPDATE resource_reservations
-              SET status = 'held_reconciling'
-            WHERE attempt_id = ? AND status = 'active'`,
-        )
-        .run(row.attempt_id);
-      this.appendEventInternal({
-        lab_run_id: row.lab_run_id,
-        attempt_id: row.attempt_id,
-        level: "warn",
-        source: "portal",
-        event_type: "attempt.reconciling",
-        message: `Wygasła dzierżawa próby ${row.attempt_id} (worker ${row.claimed_by_worker_id ?? "unknown"}, gen ${row.lease_generation}). Rezerwacja zasobu utrzymana do uzgodnienia.`,
-        payload: {
-          worker_id: row.claimed_by_worker_id,
-          lease_generation: row.lease_generation,
-        },
-      });
+  transitionExpiredLeasesToReconciling(referenceNowIso?: string): number {
+    let now: string;
+    if (referenceNowIso !== undefined) {
+      const parsed = Date.parse(referenceNowIso);
+      if (Number.isNaN(parsed)) {
+        throw new ValidationError("Parametr nowIso musi być prawidłowym znacznikiem czasu ISO-8601.");
+      }
+      now = new Date(parsed).toISOString();
+    } else {
+      now = nowIso();
     }
+
+    return this.runInTransaction(() => {
+      const expired = this.db
+        .prepare(
+          `SELECT attempt_id, lab_run_id, claimed_by_worker_id, lease_generation
+             FROM run_attempts
+            WHERE status IN ('claimed', 'running')
+              AND lease_expires_at IS NOT NULL
+              AND lease_expires_at < ?`,
+        )
+        .all(now) as Array<{
+        attempt_id: string;
+        lab_run_id: string;
+        claimed_by_worker_id: string | null;
+        lease_generation: number;
+      }>;
+
+      for (const row of expired) {
+        this.db
+          .prepare(
+            `UPDATE run_attempts
+                SET status = 'reconciling',
+                    wait_reason = 'Utracono kontakt z wykonawcą — wymagane uzgodnienie stanu próby',
+                    updated_at = ?
+              WHERE attempt_id = ?`,
+          )
+          .run(now, row.attempt_id);
+        this.db
+          .prepare("UPDATE lab_runs SET status = 'reconciling', updated_at = ? WHERE lab_run_id = ?")
+          .run(now, row.lab_run_id);
+        this.db
+          .prepare(
+            `UPDATE resource_reservations
+                SET status = 'held_reconciling'
+              WHERE attempt_id = ? AND status = 'active'`,
+          )
+          .run(row.attempt_id);
+        this.appendEventInternal({
+          lab_run_id: row.lab_run_id,
+          attempt_id: row.attempt_id,
+          level: "warn",
+          source: "portal",
+          event_type: "attempt.reconciling",
+          message: `Wygasła dzierżawa próby ${row.attempt_id} (worker ${row.claimed_by_worker_id ?? "unknown"}, gen ${row.lease_generation}). Rezerwacja zasobu utrzymana do uzgodnienia.`,
+          payload: {
+            worker_id: row.claimed_by_worker_id,
+            lease_generation: row.lease_generation,
+          },
+        });
+      }
+
+      return expired.length;
+    });
   }
 
   claimNextAttempt(request: WorkerClaimRequest): WorkerClaimAssignment | null {
@@ -4276,9 +5658,24 @@ export class TestLabStore {
               break;
             }
             const holders = new Map(busyGpuRows.map((row) => [row.gpu_uuid.toLowerCase(), row]));
-            const freeGpu = workerVisibleGpus.find((gpu) => !holders.has(gpu.uuid.toLowerCase()));
+            const eligibleGpus = workerVisibleGpus.filter(
+              (gpu) => !this.quarantinedGpus.has(gpu.uuid.toLowerCase()),
+            );
+            if (eligibleGpus.length === 0) {
+              const quarantinedList = workerVisibleGpus.map(({ uuid }) => {
+                const q = this.quarantinedGpus.get(uuid.toLowerCase());
+                return q ? `${q.gpu_uuid} (gpu_quarantined)` : uuid;
+              });
+              blockedResource = `GPU na węźle ${resolvedNodeId} (wszystkie karty w kwarantannie sprzętowej: ${quarantinedList.join(", ")})`;
+              break;
+            }
+            const freeGpu = eligibleGpus.find((gpu) => !holders.has(gpu.uuid.toLowerCase()));
             if (!freeGpu) {
               const occupied = workerVisibleGpus.map(({ uuid }) => {
+                const q = this.quarantinedGpus.get(uuid.toLowerCase());
+                if (q) {
+                  return `${uuid} (gpu_quarantined)`;
+                }
                 const holder = holders.get(uuid.toLowerCase())!;
                 return `${uuid}→${holder.attempt_id} (${holder.status})`;
               });
@@ -4509,7 +5906,11 @@ export class TestLabStore {
       // Resolve outside the reservation transaction. A label, by itself, is not an observable.
       const scriptPath = assignment.requested_solver_spec?.script_path || "reference.mx3";
       try {
-        const script = this.readVersionPackageFile(assignment.version_id, scriptPath);
+        const campaignScript = assignment.campaign_id
+          ? this.readCampaignScriptFile(assignment.campaign_id, scriptPath)
+          : null;
+        const script =
+          campaignScript ?? this.readVersionPackageFile(assignment.version_id, scriptPath);
         if (script) {
           const expects = analyzeMx3Source(script.content).extracted_expects;
           const ratios = expects.filter(e => !e.comparison_issue && e.observable_key === "energy_ratio_R");
@@ -6797,6 +8198,19 @@ export class TestLabStore {
       });
 
       if (!needsReconciliation) {
+        const completedGpuUuid = confirmedGpuUuid ?? allocatedGpuUuid;
+        if (
+          req.status === "completed" &&
+          completedGpuUuid &&
+          !this.detectAttemptHardwareFaultInternal(attemptId)
+        ) {
+          this.recordGpuHardwareOutcome({
+            gpu_uuid: completedGpuUuid,
+            node_id: allocatedNodeId,
+            attempt_id: attemptId,
+            hardware_error: null,
+          });
+        }
         this.updateQualificationsForRunInternal(String(attempt.lab_run_id), finalVerdict, now);
       }
 
@@ -6822,7 +8236,11 @@ export class TestLabStore {
     return run;
   }
 
-  reconcileAttempt(attemptId: string, input: ReconcileAttemptInput): LabRunRecord {
+  reconcileAttempt(
+    attemptId: string,
+    input: ReconcileAttemptInput,
+    audit?: SecurityAuditContext,
+  ): LabRunRecord {
     const allowedStates = new Set(["stopped", "completed", "failed", "not_started"]);
     if (!allowedStates.has(input.confirmed_target_state)) {
       throw new ValidationError(
@@ -6955,6 +8373,19 @@ export class TestLabStore {
       });
 
       this.updateQualificationsForRunInternal(String(attempt.lab_run_id), finalVerdict, now);
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? actor,
+        action: "attempt.reconciled",
+        target_type: "run_attempt",
+        target_id: attemptId,
+        ip_address: audit?.ip_address ?? null,
+        metadata: {
+          lab_run_id: String(attempt.lab_run_id),
+          confirmed_target_state: input.confirmed_target_state,
+          verdict: finalVerdict,
+        },
+      });
       return String(attempt.lab_run_id);
     });
 
@@ -7096,14 +8527,17 @@ export class TestLabStore {
     };
   }
 
-  startAuthoringSession(input: {
-    readonly scenario_id: string;
-    readonly environment_id?: string | null;
-    readonly client_id?: AuthoringClientId;
-    readonly author?: string;
-    readonly max_actions?: number;
-    readonly timeout_s?: number;
-  }): AuthoringSessionRecord {
+  startAuthoringSession(
+    input: {
+      readonly scenario_id: string;
+      readonly environment_id?: string | null;
+      readonly client_id?: AuthoringClientId;
+      readonly author?: string;
+      readonly max_actions?: number;
+      readonly timeout_s?: number;
+    },
+    audit?: SecurityAuditContext,
+  ): AuthoringSessionRecord {
     const scenario = this.getScenario(input.scenario_id);
     if (!scenario) {
       throw new NotFoundError(`Nie znaleziono scenariusza '${input.scenario_id}'.`);
@@ -7193,6 +8627,19 @@ export class TestLabStore {
           expiresAt,
           now,
         );
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? author,
+        action: "authoring_session.started",
+        target_type: "authoring_session",
+        target_id: id,
+        ip_address: audit?.ip_address ?? null,
+        metadata: {
+          scenario_id: scenario.scenario_id,
+          environment_id: resolvedEnv.environment_id,
+          client_id: clientId,
+        },
+      });
       return id;
     });
 
@@ -7490,6 +8937,177 @@ export class TestLabStore {
     return rows.map((r) => this.mapQualification(r));
   }
 
+  markVersionQualifiedForTest(versionId: string): void {
+    const version = this.getVersion(versionId);
+    if (!version) {
+      throw new NotFoundError(`Nie znaleziono wersji '${versionId}'.`);
+    }
+    this.db
+      .prepare("UPDATE scenario_versions SET qualification_status = 'qualified' WHERE version_id = ?")
+      .run(version.version_id);
+  }
+
+  private resolveAuthorUserId(rawCreatedBy: string): string {
+    const trimmed = typeof rawCreatedBy === "string" ? rawCreatedBy.trim() : "";
+    if (!trimmed) return "unknown";
+    const row = this.db
+      .prepare(
+        `SELECT user_id FROM users
+          WHERE user_id = ? OR LOWER(github_login) = LOWER(?)
+          LIMIT 1`,
+      )
+      .get(trimmed, trimmed) as { user_id: string } | undefined;
+    return row ? String(row.user_id) : trimmed;
+  }
+
+  private mapScientificReview(row: Record<string, unknown>): ScientificReviewRecord {
+    return {
+      review_id: String(row.review_id),
+      scenario_id: String(row.scenario_id),
+      version_id: String(row.version_id),
+      review_kind: row.review_kind as ScientificReviewKind,
+      author_user_id: String(row.author_user_id),
+      reviewer_user_id: String(row.reviewer_user_id),
+      rationale: String(row.rationale),
+      diff_hash: String(row.diff_hash),
+      created_at: String(row.created_at),
+    };
+  }
+
+  listScientificReviews(versionId: string): ScientificReviewRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM scientific_reviews WHERE version_id = ? ORDER BY created_at DESC, review_id DESC",
+      )
+      .all(versionId) as Record<string, unknown>[];
+    return rows.map((row) => this.mapScientificReview(row));
+  }
+
+  createScientificReview(
+    input: {
+      readonly scenario_id?: string;
+      readonly version_id: string;
+      readonly review_kind: ScientificReviewKind;
+      readonly reviewer_user_id: string;
+      readonly rationale: string;
+    },
+    audit?: SecurityAuditContext,
+  ): ScientificReviewRecord {
+    if (
+      input.review_kind !== "criteria_change_approval" &&
+      input.review_kind !== "exploratory_fidelity_waiver"
+    ) {
+      throw new ValidationError(
+        "Nieprawidłowa wartość review_kind (dozwolone: criteria_change_approval, exploratory_fidelity_waiver).",
+      );
+    }
+    const rationale = typeof input.rationale === "string" ? input.rationale.trim() : "";
+    if (!rationale) {
+      throw new ValidationError("Pole rationale recenzji naukowej jest wymagane.");
+    }
+    const version = this.getVersion(input.version_id);
+    if (!version) {
+      throw new NotFoundError(`Nie znaleziono wersji '${input.version_id}'.`);
+    }
+    if (
+      typeof input.scenario_id === "string" &&
+      input.scenario_id.trim().length > 0 &&
+      input.scenario_id.trim() !== version.scenario_id
+    ) {
+      throw new ValidationError(
+        `Wersja '${version.version_id}' nie należy do scenariusza '${input.scenario_id}'.`,
+      );
+    }
+    const scenario = this.getScenario(version.scenario_id);
+    if (!scenario) {
+      throw new NotFoundError(`Nie znaleziono scenariusza '${version.scenario_id}'.`);
+    }
+
+    const reviewerKey = typeof input.reviewer_user_id === "string" ? input.reviewer_user_id.trim() : "";
+    if (!reviewerKey) {
+      throw new ForbiddenError("Recenzja naukowa wymaga zidentyfikowanego recenzenta.");
+    }
+    const reviewerRow = this.db
+      .prepare(
+        `SELECT * FROM users
+          WHERE user_id = ? OR LOWER(github_login) = LOWER(?)
+          LIMIT 1`,
+      )
+      .get(reviewerKey, reviewerKey) as Record<string, unknown> | undefined;
+    if (!reviewerRow) {
+      throw new ForbiddenError("Recenzent naukowy musi być zarejestrowanym użytkownikiem Huba.");
+    }
+    const reviewer = this.mapUser(reviewerRow);
+    if (reviewer.rbac_role !== "scientific_reviewer" && reviewer.rbac_role !== "admin") {
+      throw new ForbiddenError(
+        `Rola '${reviewer.rbac_role}' nie posiada uprawnień do wystawiania recenzji naukowych (wymagana: scientific_reviewer lub admin).`,
+      );
+    }
+
+    const authorUserId = this.resolveAuthorUserId(version.created_by);
+    if (
+      reviewer.user_id === authorUserId ||
+      reviewer.github_login.toLowerCase() === version.created_by.trim().toLowerCase()
+    ) {
+      throw new ForbiddenError(
+        "Zasada dwóch par oczu zabrania zatwierdzania własnej wersji badania (reviewer_user_id !== author_user_id).",
+      );
+    }
+
+    const baseVersionId =
+      scenario.active_version_id && scenario.active_version_id !== version.version_id
+        ? scenario.active_version_id
+        : null;
+    const diff = baseVersionId
+      ? this.diffScenarioVersions(version.version_id, baseVersionId)
+      : this.diffScenarioVersions(version.version_id);
+    const diffHash = computeCriteriaDiffHash(diff);
+    const reviewId = `rev_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const now = nowIso();
+
+    this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO scientific_reviews (
+            review_id, scenario_id, version_id, review_kind,
+            author_user_id, reviewer_user_id, rationale, diff_hash, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          reviewId,
+          version.scenario_id,
+          version.version_id,
+          input.review_kind,
+          authorUserId,
+          reviewer.user_id,
+          rationale,
+          diffHash,
+          now,
+        );
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? reviewer.user_id,
+        action: "version.scientific_review_created",
+        target_type: "scenario_version",
+        target_id: version.version_id,
+        ip_address: audit?.ip_address ?? null,
+        metadata: {
+          review_id: reviewId,
+          scenario_id: version.scenario_id,
+          review_kind: input.review_kind,
+          author_user_id: authorUserId,
+          reviewer_user_id: reviewer.user_id,
+          diff_hash: diffHash,
+        },
+      });
+    });
+
+    const created = this.db
+      .prepare("SELECT * FROM scientific_reviews WHERE review_id = ?")
+      .get(reviewId) as Record<string, unknown>;
+    return this.mapScientificReview(created);
+  }
+
   private mapActivation(row: Record<string, unknown>): VersionActivationRecord {
     return {
       activation_id: String(row.activation_id),
@@ -7513,15 +9131,46 @@ export class TestLabStore {
     return rows.map((r) => this.mapActivation(r));
   }
 
+  private hasIndependentCriteriaReview(
+    version: ScenarioVersionRecord,
+    diff: ScenarioVersionDiffRecord,
+  ): boolean {
+    const expectedDiffHash = computeCriteriaDiffHash(diff);
+    const authorUserId = this.resolveAuthorUserId(version.created_by);
+    const reviewRow = this.db
+      .prepare(
+        `SELECT r.review_id, r.reviewer_user_id, u.rbac_role, u.github_login
+           FROM scientific_reviews r
+           JOIN users u ON u.user_id = r.reviewer_user_id
+          WHERE r.scenario_id = ?
+            AND r.version_id = ?
+            AND r.review_kind = 'criteria_change_approval'
+            AND r.diff_hash = ?
+            AND r.reviewer_user_id <> ?
+            AND u.rbac_role IN ('scientific_reviewer', 'admin')
+          ORDER BY r.created_at DESC
+          LIMIT 1`,
+      )
+      .get(version.scenario_id, version.version_id, expectedDiffHash, authorUserId) as
+      | { review_id: string; reviewer_user_id: string; rbac_role: string; github_login: string }
+      | undefined;
+    return Boolean(
+      reviewRow &&
+        reviewRow.github_login.trim().toLowerCase() !== version.created_by.trim().toLowerCase(),
+    );
+  }
+
   activateScenarioVersion(
     versionId: string,
     input: {
       readonly actor?: string;
       readonly actor_role?: ActorRole;
+      readonly actor_rbac_role?: RbacRole;
       readonly expected_previous_version_id?: string | null;
       readonly criteria_review_approved?: boolean;
       readonly reason?: string | null;
     } = {},
+    audit?: SecurityAuditContext,
   ): { scenario: ScenarioDetailRecord; activation: VersionActivationRecord } {
     const role: ActorRole = input.actor_role ?? "activator";
     if (role !== "activator" && role !== "admin") {
@@ -7546,15 +9195,41 @@ export class TestLabStore {
       throw new NotFoundError(`Nie znaleziono scenariusza '${version.scenario_id}'.`);
     }
 
-    const diff = scenarioBefore.active_version_id
-      ? this.diffScenarioVersions(versionId, scenarioBefore.active_version_id)
-      : null;
+    const baseVersionId =
+      scenarioBefore.active_version_id && scenarioBefore.active_version_id !== versionId
+        ? scenarioBefore.active_version_id
+        : null;
+    const diff = baseVersionId ? this.diffScenarioVersions(versionId, baseVersionId) : null;
     const criteriaChanged = diff?.criteria_changed ?? false;
+    const isProtectedGate =
+      scenarioBefore.catalog_tier === "pr_gate" || scenarioBefore.catalog_tier === "release_gate";
 
-    if (criteriaChanged && input.criteria_review_approved !== true) {
-      throw new ConflictError(
-        "Zmiana kryteriów, wzorca lub tolerancji wymaga jawnego zatwierdzenia przeglądu merytorycznego (criteria_review_approved: true).",
-        "CRITERIA_REVIEW_REQUIRED",
+    if (criteriaChanged && diff) {
+      const hasIndependentScientificReview = this.hasIndependentCriteriaReview(version, diff);
+
+      if (isProtectedGate) {
+        if (!hasIndependentScientificReview) {
+          throw new ConflictError(
+            "Zmiana kryteriów, wzorca lub tolerancji na bramce pr_gate/release_gate wymaga niezależnej recenzji naukowej w scientific_reviews (zasada dwóch par oczu: reviewer !== author).",
+            "FOUR_EYES_REVIEW_REQUIRED",
+          );
+        }
+      } else if (!hasIndependentScientificReview && input.criteria_review_approved !== true) {
+        throw new ConflictError(
+          "Zmiana kryteriów, wzorca lub tolerancji wymaga jawnego zatwierdzenia przeglądu merytorycznego (criteria_review_approved: true).",
+          "CRITERIA_REVIEW_REQUIRED",
+        );
+      }
+    }
+
+    if (
+      isProtectedGate &&
+      input.actor_rbac_role !== undefined &&
+      input.actor_rbac_role !== "scientific_reviewer" &&
+      input.actor_rbac_role !== "admin"
+    ) {
+      throw new ForbiddenError(
+        `Aktywacja wersji na bramce '${scenarioBefore.catalog_tier}' wymaga roli 'scientific_reviewer' lub 'admin'.`,
       );
     }
 
@@ -7586,7 +9261,7 @@ export class TestLabStore {
       this.db
         .prepare(
           `UPDATE scenarios
-              SET active_version_id = ?, status = 'active', updated_at = ?
+              SET active_version_id = ?, status = 'active', archived_at = NULL, archived_by = NULL, updated_at = ?
             WHERE scenario_id = ?`,
         )
         .run(version.version_id, now, version.scenario_id);
@@ -7609,6 +9284,20 @@ export class TestLabStore {
           input.reason ?? null,
           now,
         );
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? actor,
+        action: "version.activated",
+        target_type: "scenario_version",
+        target_id: version.version_id,
+        ip_address: audit?.ip_address ?? null,
+        metadata: {
+          activation_id: id,
+          scenario_id: version.scenario_id,
+          previous_version_id: currentRow.active_version_id,
+          criteria_changed: criteriaChanged,
+        },
+      });
       return id;
     });
 
@@ -7626,8 +9315,10 @@ export class TestLabStore {
       readonly expected_previous_version_id?: string | null;
       readonly actor?: string;
       readonly actor_role?: ActorRole;
+      readonly actor_rbac_role?: RbacRole;
       readonly reason?: string | null;
     } = {},
+    audit?: SecurityAuditContext,
   ): { scenario: ScenarioDetailRecord; activation: VersionActivationRecord } {
     const role: ActorRole = input.actor_role ?? "activator";
     if (role !== "activator" && role !== "admin") {
@@ -7641,9 +9332,20 @@ export class TestLabStore {
       throw new NotFoundError(`Nie znaleziono scenariusza '${scenarioId}'.`);
     }
 
+    if (
+      (scenario.catalog_tier === "pr_gate" || scenario.catalog_tier === "release_gate") &&
+      input.actor_rbac_role !== undefined &&
+      input.actor_rbac_role !== "scientific_reviewer" &&
+      input.actor_rbac_role !== "admin"
+    ) {
+      throw new ForbiddenError(
+        `Cofnięcie wersji na bramce '${scenario.catalog_tier}' wymaga roli 'scientific_reviewer' lub 'admin'.`,
+      );
+    }
+
+    const history = this.listVersionActivations(scenarioId);
     let targetVersionId = input.target_version_id?.trim() || null;
     if (!targetVersionId) {
-      const history = this.listVersionActivations(scenarioId);
       const prev = history.find(
         (h) =>
           h.previous_version_id &&
@@ -7664,11 +9366,39 @@ export class TestLabStore {
     if (!targetVersion || targetVersion.scenario_id !== scenarioId) {
       throw new NotFoundError(`Wersja '${targetVersionId}' nie należy do scenariusza '${scenarioId}'.`);
     }
+    const wasPreviouslyActive = history.some(
+      (h) => h.version_id === targetVersionId || h.previous_version_id === targetVersionId,
+    );
+    if (!wasPreviouslyActive || targetVersionId === scenario.active_version_id) {
+      throw new ConflictError(
+        `Wersja '${targetVersionId}' nie była wcześniej aktywna (lub jest już aktywna) i nie stanowi prawidłowego celu rollbacku.`,
+        "INVALID_ROLLBACK_TARGET",
+      );
+    }
     if (targetVersion.qualification_status !== "qualified") {
       throw new ConflictError(
         `Docelowa wersja cofnięcia '${targetVersionId}' nie jest zakwalifikowana.`,
         "VERSION_NOT_QUALIFIED",
       );
+    }
+
+    const baseVersionId =
+      scenario.active_version_id && scenario.active_version_id !== targetVersion.version_id
+        ? scenario.active_version_id
+        : null;
+    const diff = baseVersionId
+      ? this.diffScenarioVersions(targetVersion.version_id, baseVersionId)
+      : null;
+    const criteriaChanged = diff?.criteria_changed ?? false;
+    const isProtectedGate =
+      scenario.catalog_tier === "pr_gate" || scenario.catalog_tier === "release_gate";
+    if (isProtectedGate && criteriaChanged && diff) {
+      if (!this.hasIndependentCriteriaReview(targetVersion, diff)) {
+        throw new ConflictError(
+          "Cofnięcie do wersji zmieniającej kryteria na bramce pr_gate/release_gate wymaga niezależnej recenzji naukowej w scientific_reviews (zasada dwóch par oczu: reviewer !== author).",
+          "FOUR_EYES_REVIEW_REQUIRED",
+        );
+      }
     }
 
     const actor =
@@ -7698,7 +9428,7 @@ export class TestLabStore {
       this.db
         .prepare(
           `UPDATE scenarios
-              SET active_version_id = ?, status = 'active', updated_at = ?
+              SET active_version_id = ?, status = 'active', archived_at = NULL, archived_by = NULL, updated_at = ?
             WHERE scenario_id = ?`,
         )
         .run(targetVersion.version_id, now, scenarioId);
@@ -7708,7 +9438,7 @@ export class TestLabStore {
           `INSERT INTO version_activations (
             activation_id, scenario_id, version_id, previous_version_id,
             action, actor, actor_role, criteria_changed, reason, created_at
-          ) VALUES (?, ?, ?, ?, 'rollback', ?, ?, 0, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, 'rollback', ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -7717,9 +9447,24 @@ export class TestLabStore {
           currentRow.active_version_id,
           actor,
           role,
+          criteriaChanged ? 1 : 0,
           input.reason ?? "Cofnięcie do poprzedniej zakwalifikowanej wersji",
           now,
         );
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? actor,
+        action: "version.rolled_back",
+        target_type: "scenario_version",
+        target_id: targetVersion.version_id,
+        ip_address: audit?.ip_address ?? null,
+        metadata: {
+          activation_id: id,
+          scenario_id: scenarioId,
+          previous_version_id: currentRow.active_version_id,
+          criteria_changed: criteriaChanged,
+        },
+      });
       return id;
     });
 
@@ -7835,7 +9580,13 @@ export class TestLabStore {
   }
 
   createSuite(input: TestSuiteInput): TestSuiteRecord {
-    const name = typeof input.name === "string" ? input.name.trim() : "";
+    const rawName =
+      typeof input.name === "string" && input.name.trim()
+        ? input.name
+        : typeof input.title === "string"
+          ? input.title
+          : "";
+    const name = rawName.trim();
     if (!name) throw new ValidationError("Nazwa zestawu jest wymagana.");
     const scenarioIds = Array.isArray(input.scenario_ids)
       ? Array.from(new Set(input.scenario_ids.map((s) => String(s).trim()).filter(Boolean)))
@@ -7883,7 +9634,11 @@ export class TestLabStore {
     const existing = this.getSuite(suiteId);
     if (!existing) throw new NotFoundError(`Nie znaleziono zestawu '${suiteId}'.`);
     const nextName =
-      typeof patch.name === "string" && patch.name.trim() ? patch.name.trim() : existing.name;
+      typeof patch.name === "string" && patch.name.trim()
+        ? patch.name.trim()
+        : typeof patch.title === "string" && patch.title.trim()
+          ? patch.title.trim()
+          : existing.name;
     const nextDesc =
       typeof patch.description === "string" ? patch.description.trim() : existing.description;
     const nextScenarioIds = Array.isArray(patch.scenario_ids)
@@ -8816,6 +10571,13 @@ export class TestLabStore {
       target_id: String(row.target_id),
       environment_id: row.environment_id === null ? null : String(row.environment_id),
       target_checkout: row.target_checkout === null ? null : String(row.target_checkout),
+      target_ref_kind: isTargetRefKind(row.target_ref_kind) ? row.target_ref_kind : null,
+      target_ref:
+        row.target_ref === null || row.target_ref === undefined ? null : String(row.target_ref),
+      target_node_id:
+        row.target_node_id === null || row.target_node_id === undefined
+          ? null
+          : String(row.target_node_id),
       version_policy: row.version_policy as ScheduleRecord["version_policy"],
       interval_minutes: Number(row.interval_minutes),
       timezone: String(row.timezone),
@@ -8826,6 +10588,40 @@ export class TestLabStore {
       created_at: String(row.created_at),
       updated_at: String(row.updated_at),
     };
+  }
+
+  private deriveIntervalMinutesFromCron(cronExpr: string): number {
+    const parts = cronExpr.trim().split(/\s+/);
+    if (parts.length !== 5) {
+      throw new ValidationError(
+        "Pole cron_expr musi być poprawnym 5-polowym wyrażeniem cron (np. '0 2 * * *').",
+      );
+    }
+    const [minField, hourField, domField, , dowField] = parts as [
+      string,
+      string,
+      string,
+      string,
+      string,
+    ];
+    if (minField === "*" && hourField === "*") {
+      return 1;
+    }
+    const stepMin = minField.match(/^\*\/(\d+)$/);
+    if (stepMin && hourField === "*") {
+      return Math.max(1, Math.min(43200, Number(stepMin[1])));
+    }
+    const stepHour = hourField.match(/^\*\/(\d+)$/);
+    if (stepHour) {
+      return Math.max(1, Math.min(43200, Number(stepHour[1]) * 60));
+    }
+    if (hourField === "*") {
+      return 60;
+    }
+    if (dowField !== "*" && domField === "*") {
+      return 10080;
+    }
+    return 1440;
   }
 
   listSchedules(): ScheduleRecord[] {
@@ -8860,7 +10656,13 @@ export class TestLabStore {
   }
 
   createSchedule(input: ScheduleInput): ScheduleRecord {
-    const name = typeof input.name === "string" ? input.name.trim() : "";
+    const rawName =
+      typeof input.name === "string" && input.name.trim()
+        ? input.name
+        : typeof input.title === "string"
+          ? input.title
+          : "";
+    const name = rawName.trim();
     if (!name) throw new ValidationError("Nazwa harmonogramu jest wymagana.");
     if (input.target_kind !== "scenario" && input.target_kind !== "suite" && input.target_kind !== "pipeline") {
       throw new ValidationError("target_kind musi być 'scenario', 'suite' albo 'pipeline'.");
@@ -8876,19 +10678,45 @@ export class TestLabStore {
     if (input.target_kind === "pipeline" && !this.getPipeline(targetId)) {
       throw new NotFoundError(`Nie znaleziono pipeline'u '${targetId}'.`);
     }
-    if (!Number.isInteger(input.interval_minutes) || input.interval_minutes < 1 || input.interval_minutes > 43200) {
+    const resolvedInterval =
+      input.interval_minutes !== undefined
+        ? input.interval_minutes
+        : typeof input.cron_expr === "string" && input.cron_expr.trim()
+          ? this.deriveIntervalMinutesFromCron(input.cron_expr)
+          : NaN;
+    if (!Number.isInteger(resolvedInterval) || resolvedInterval < 1 || resolvedInterval > 43200) {
       throw new ValidationError("interval_minutes musi być liczbą całkowitą z zakresu 1..43200.");
     }
+    const targetCheckout =
+      typeof input.target_checkout === "string" && input.target_checkout.trim()
+        ? input.target_checkout.trim()
+        : null;
+    const targetRefKind: TargetRefKind | null = isTargetRefKind(input.target_ref_kind)
+      ? input.target_ref_kind
+      : targetCheckout
+        ? null
+        : "latest_remote_master";
+    const targetRef =
+      typeof input.target_ref === "string" && input.target_ref.trim()
+        ? input.target_ref.trim()
+        : targetRefKind === "latest_remote_master"
+          ? "master"
+          : null;
+    const targetNodeId =
+      typeof input.target_node_id === "string" && input.target_node_id.trim()
+        ? input.target_node_id.trim()
+        : null;
     const now = nowIso();
-    const nextRunAt = new Date(Date.now() + input.interval_minutes * 60_000).toISOString();
+    const nextRunAt = new Date(Date.now() + resolvedInterval * 60_000).toISOString();
     const scheduleId = `sch_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     this.db
       .prepare(
         `INSERT INTO schedules (
           schedule_id, name, target_kind, target_id, environment_id, target_checkout,
+          target_ref_kind, target_ref, target_node_id,
           version_policy, interval_minutes, timezone, enabled,
           last_triggered_at, next_run_at, created_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
       )
       .run(
         scheduleId,
@@ -8896,9 +10724,12 @@ export class TestLabStore {
         input.target_kind,
         targetId,
         input.environment_id ?? null,
-        input.target_checkout ?? null,
+        targetCheckout,
+        targetRefKind,
+        targetRef,
+        targetNodeId,
         input.version_policy === "latest" ? "latest" : "active",
-        input.interval_minutes,
+        resolvedInterval,
         input.timezone?.trim() || "Europe/Warsaw",
         input.enabled === false ? 0 : 1,
         nextRunAt,
@@ -8941,7 +10772,7 @@ export class TestLabStore {
     return this.getSchedule(scheduleId)!;
   }
 
-  tickSchedules(referenceTimeIso = nowIso()): ScheduleOccurrenceRecord[] {
+  tickSchedules(referenceTimeIso = nowIso()): ScheduleTickResult {
     const dueRows = this.db
       .prepare("SELECT * FROM schedules WHERE enabled = 1 AND next_run_at <= ?")
       .all(referenceTimeIso) as Record<string, unknown>[];
@@ -8966,6 +10797,26 @@ export class TestLabStore {
       let status: ScheduleOccurrenceRecord["status"] = "triggered";
       let detail: string | null = null;
 
+      const effectiveRefKind: TargetRefKind | null =
+        sched.target_ref_kind ?? (sched.target_checkout ? null : "latest_remote_master");
+      const effectiveRef: string | null =
+        sched.target_ref ?? (effectiveRefKind === "latest_remote_master" ? "master" : null);
+      let resolvedCommitSha: string | null = null;
+      if (effectiveRefKind === "latest_remote_master") {
+        resolvedCommitSha =
+          this.getRemoteRef(effectiveRef || "master")?.commit_sha?.trim().toLowerCase() ?? null;
+      } else if (effectiveRefKind === "branch" && effectiveRef) {
+        resolvedCommitSha = this.getRemoteRef(effectiveRef)?.commit_sha?.trim().toLowerCase() ?? null;
+      } else if (
+        effectiveRefKind === "commit_sha" &&
+        effectiveRef &&
+        COMMIT_SHA_RE.test(effectiveRef.trim())
+      ) {
+        resolvedCommitSha = effectiveRef.trim().toLowerCase();
+      }
+      const pinnedRefKind: TargetRefKind | null = resolvedCommitSha ? effectiveRefKind : null;
+      const pinnedRef: string | null = resolvedCommitSha ? effectiveRef : null;
+
       try {
         if (sched.target_kind === "scenario") {
           const scenario = this.getScenario(sched.target_id);
@@ -8976,7 +10827,7 @@ export class TestLabStore {
               : scenario.latest_version_id;
           const activeOverlap = this.db
             .prepare(
-              "SELECT lab_run_id FROM lab_runs WHERE scenario_id = ? AND status IN ('queued', 'running', 'reconciling') LIMIT 1",
+              "SELECT lab_run_id FROM lab_runs WHERE scenario_id = ? AND trigger_source = 'schedule' AND status IN ('queued', 'running', 'reconciling') LIMIT 1",
             )
             .get(sched.target_id) as { lab_run_id: string } | undefined;
           if (activeOverlap) {
@@ -8988,6 +10839,10 @@ export class TestLabStore {
               version_id: versionId,
               environment_id: sched.environment_id,
               target_checkout: sched.target_checkout,
+              target_commit: resolvedCommitSha,
+              requested_target_kind: pinnedRefKind,
+              requested_ref: pinnedRef,
+              requested_node_id: sched.target_node_id ?? null,
               trigger_source: "schedule",
               requested_by: `schedule:${sched.schedule_id}`,
               idempotency_key: `sched:${logicalKey}`,
@@ -8999,6 +10854,10 @@ export class TestLabStore {
           const res = this.runSuite(sched.target_id, {
             environment_id: sched.environment_id,
             target_checkout: sched.target_checkout,
+            target_commit: resolvedCommitSha,
+            target_ref_kind: pinnedRefKind,
+            target_ref: pinnedRef,
+            target_node_id: sched.target_node_id ?? null,
             trigger_source: "schedule",
             requested_by: `schedule:${sched.schedule_id}`,
             idempotency_key: `sched:${logicalKey}`,
@@ -9018,6 +10877,10 @@ export class TestLabStore {
             const res = this.startPipelineRun(sched.target_id, {
               environment_id: sched.environment_id,
               target_checkout: sched.target_checkout,
+              target_commit: resolvedCommitSha,
+              target_ref_kind: pinnedRefKind,
+              target_ref: pinnedRef,
+              target_node_id: sched.target_node_id ?? null,
               trigger_source: "schedule",
               requested_by: `schedule:${sched.schedule_id}`,
               idempotency_key: `sched:${logicalKey}`,
@@ -9056,7 +10919,11 @@ export class TestLabStore {
         created_at: now,
       });
     }
-    return triggered;
+    return Object.assign(triggered, {
+      triggered: triggered.filter((occ) => occ.status === "triggered").length,
+      skipped_overlap: triggered.filter((occ) => occ.status === "skipped_overlap").length,
+      failed: triggered.filter((occ) => occ.status === "failed").length,
+    });
   }
 
   exportSqliteBackup(destFilePath: string): { path: string; size_bytes: number; sha256: string } {
@@ -9079,13 +10946,19 @@ export class TestLabStore {
   // ── FullMagValid Hub: Users, Sessions, Machine API Tokens, Dedup Lookup & GitHub Issues ──
 
   private mapUser(row: Record<string, unknown>): AuthUserRecord {
+    const rbacRole: RbacRole = isRbacRole(row.rbac_role)
+      ? row.rbac_role
+      : row.role === "admin"
+        ? "admin"
+        : "member";
     return {
       user_id: String(row.user_id),
       github_id: Number(row.github_id),
       github_login: String(row.github_login),
       display_name: row.display_name === null || row.display_name === undefined ? null : String(row.display_name),
       avatar_url: row.avatar_url === null || row.avatar_url === undefined ? null : String(row.avatar_url),
-      role: row.role === "admin" ? "admin" : "member",
+      role: rbacRole === "admin" || row.role === "admin" ? "admin" : "member",
+      rbac_role: rbacRole,
       created_at: String(row.created_at),
       updated_at: String(row.updated_at),
       last_login_at: String(row.last_login_at),
@@ -9107,6 +10980,7 @@ export class TestLabStore {
       worker_type:
         row.worker_type === "runner-solver" || row.worker_type === "runner-ui" ? row.worker_type : null,
       allowed_environment_ids: JSON.parse(String(row.allowed_environments_json || "[]")) as string[],
+      expires_at: row.expires_at === null || row.expires_at === undefined ? null : String(row.expires_at),
       created_at: String(row.created_at),
       last_used_at: row.last_used_at === null || row.last_used_at === undefined ? null : String(row.last_used_at),
       revoked_at: row.revoked_at === null || row.revoked_at === undefined ? null : String(row.revoked_at),
@@ -9137,22 +11011,30 @@ export class TestLabStore {
     readonly display_name?: string | null;
     readonly avatar_url?: string | null;
     readonly role?: HubUserRole;
-  }): AuthUserRecord {
+    readonly is_bootstrap_admin?: boolean;
+  }): UserRecord {
     const now = nowIso();
     const login = input.github_login.trim();
-    if (!login || !Number.isInteger(input.github_id) || input.github_id <= 0) {
+    if (!login || !Number.isInteger(input.github_id) || input.github_id === 0 || input.github_id < -1) {
       throw new ValidationError("Nieprawidłowe dane użytkownika GitHub.");
     }
+    const isBootstrapAdmin = input.is_bootstrap_admin === true || input.role === "admin";
     const existing = this.db
       .prepare("SELECT * FROM users WHERE github_id = ?")
       .get(input.github_id) as Record<string, unknown> | undefined;
 
     if (existing) {
-      const nextRole: HubUserRole = input.role ?? (existing.role === "admin" ? "admin" : "member");
+      const existingRbacRole: RbacRole = isRbacRole(existing.rbac_role)
+        ? existing.rbac_role
+        : existing.role === "admin"
+          ? "admin"
+          : "member";
+      const nextRbacRole: RbacRole = isBootstrapAdmin ? "admin" : existingRbacRole;
+      const nextRole: HubUserRole = nextRbacRole === "admin" ? "admin" : "member";
       this.db
         .prepare(
           `UPDATE users
-           SET github_login = ?, display_name = ?, avatar_url = ?, role = ?, updated_at = ?, last_login_at = ?
+           SET github_login = ?, display_name = ?, avatar_url = ?, role = ?, rbac_role = ?, updated_at = ?, last_login_at = ?
            WHERE user_id = ?`,
         )
         .run(
@@ -9160,6 +11042,7 @@ export class TestLabStore {
           input.display_name ?? null,
           input.avatar_url ?? null,
           nextRole,
+          nextRbacRole,
           now,
           now,
           String(existing.user_id),
@@ -9171,12 +11054,13 @@ export class TestLabStore {
     }
 
     const userId = `usr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-    const role: HubUserRole = input.role ?? "member";
+    const rbacRole: RbacRole = isBootstrapAdmin ? "admin" : "member";
+    const role: HubUserRole = rbacRole === "admin" ? "admin" : "member";
     this.db
       .prepare(
         `INSERT INTO users (
-          user_id, github_id, github_login, display_name, avatar_url, role, created_at, updated_at, last_login_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          user_id, github_id, github_login, display_name, avatar_url, role, rbac_role, created_at, updated_at, last_login_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         userId,
@@ -9185,6 +11069,7 @@ export class TestLabStore {
         input.display_name ?? null,
         input.avatar_url ?? null,
         role,
+        rbacRole,
         now,
         now,
         now,
@@ -9193,6 +11078,68 @@ export class TestLabStore {
       .prepare("SELECT * FROM users WHERE user_id = ?")
       .get(userId) as Record<string, unknown>;
     return this.mapUser(created);
+  }
+
+  getUser(userId: string): UserRecord | null {
+    const trimmed = typeof userId === "string" ? userId.trim() : "";
+    if (!trimmed) return null;
+    const row = this.db
+      .prepare("SELECT * FROM users WHERE user_id = ?")
+      .get(trimmed) as Record<string, unknown> | undefined;
+    return row ? this.mapUser(row) : null;
+  }
+
+  listUsers(): UserRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM users ORDER BY created_at ASC")
+      .all() as Record<string, unknown>[];
+    return rows.map((row) => this.mapUser(row));
+  }
+
+  setUserRbacRole(
+    userId: string,
+    rbacRole: RbacRole,
+    audit?: SecurityAuditContext,
+  ): UserRecord {
+    if (!isRbacRole(rbacRole)) {
+      throw new ValidationError(
+        "Nieprawidłowa rola RBAC (dozwolone: viewer, member, scientific_reviewer, admin).",
+      );
+    }
+    const existing = this.db
+      .prepare("SELECT * FROM users WHERE user_id = ?")
+      .get(userId) as Record<string, unknown> | undefined;
+    if (!existing) {
+      throw new NotFoundError(`Nie znaleziono użytkownika '${userId}'.`);
+    }
+    const previousRbacRole: RbacRole = isRbacRole(existing.rbac_role)
+      ? existing.rbac_role
+      : existing.role === "admin"
+        ? "admin"
+        : "member";
+    const legacyRole: HubUserRole = rbacRole === "admin" ? "admin" : "member";
+    const now = nowIso();
+    this.runInTransaction(() => {
+      this.db
+        .prepare("UPDATE users SET rbac_role = ?, role = ?, updated_at = ? WHERE user_id = ?")
+        .run(rbacRole, legacyRole, now, userId);
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "system",
+        actor_id: audit?.actor_id ?? "system",
+        action: "user.role_updated",
+        target_type: "user",
+        target_id: userId,
+        ip_address: audit?.ip_address ?? null,
+        metadata: {
+          previous_rbac_role: previousRbacRole,
+          rbac_role: rbacRole,
+        },
+      });
+    });
+    const updated = this.db
+      .prepare("SELECT * FROM users WHERE user_id = ?")
+      .get(userId) as Record<string, unknown>;
+    return this.mapUser(updated);
   }
 
   createUserSession(
@@ -9236,7 +11183,7 @@ export class TestLabStore {
     const row = this.db
       .prepare(
         `SELECT s.session_id, s.user_id, s.expires_at, s.revoked_at, s.created_at AS session_created_at, s.last_seen_at,
-                u.github_id, u.github_login, u.display_name, u.avatar_url, u.role,
+                u.github_id, u.github_login, u.display_name, u.avatar_url, u.role, u.rbac_role,
                 u.created_at AS user_created_at, u.updated_at AS user_updated_at, u.last_login_at
          FROM user_sessions s
          JOIN users u ON u.user_id = s.user_id
@@ -9248,7 +11195,13 @@ export class TestLabStore {
     if (Date.parse(String(row.expires_at)) <= Date.now()) return null;
 
     const now = nowIso();
-    this.db.prepare("UPDATE user_sessions SET last_seen_at = ? WHERE session_id = ?").run(now, String(row.session_id));
+    this.activityTouchBuffer.recordSessionSeen(String(row.session_id), now);
+
+    const rbacRole: RbacRole = isRbacRole(row.rbac_role)
+      ? row.rbac_role
+      : row.role === "admin"
+        ? "admin"
+        : "member";
 
     return {
       user: {
@@ -9257,7 +11210,8 @@ export class TestLabStore {
         github_login: String(row.github_login),
         display_name: row.display_name === null ? null : String(row.display_name),
         avatar_url: row.avatar_url === null ? null : String(row.avatar_url),
-        role: row.role === "admin" ? "admin" : "member",
+        role: rbacRole === "admin" || row.role === "admin" ? "admin" : "member",
+        rbac_role: rbacRole,
         created_at: String(row.user_created_at),
         updated_at: String(row.user_updated_at),
         last_login_at: String(row.last_login_at),
@@ -9300,29 +11254,24 @@ export class TestLabStore {
     }
   }
 
-  createApiToken(input: {
-    readonly owner_user_id: string;
-    readonly label: string;
-    readonly scopes: readonly ApiTokenScope[];
-    readonly worker_id?: string | null;
-    readonly worker_type?: "runner-solver" | "runner-ui" | null;
-    readonly allowed_environment_ids?: readonly string[];
-  }): { readonly rawToken: string; readonly token: ApiTokenRecord } {
+  createApiToken(
+    input: CreateApiTokenInput,
+    audit?: SecurityAuditContext,
+  ): { readonly rawToken: string; readonly token: ApiTokenRecord; readonly record: ApiTokenRecord } {
     const label = typeof input.label === "string" ? input.label.trim() : "";
     if (!label) {
       throw new ValidationError("Pole label tokenu jest wymagane.");
     }
-    const validScopes = new Set<ApiTokenScope>([
-      "worker:solver",
-      "worker:ui",
-      "provisioner",
-      "reporter",
-      "operator",
-    ]);
-    const scopes = Array.from(new Set(input.scopes.filter((s): s is ApiTokenScope => validScopes.has(s))));
-    if (scopes.length === 0) {
+    const validScopes = new Set<string>(VALID_TOKEN_SCOPES);
+    if (!Array.isArray(input.scopes) || input.scopes.length === 0) {
       throw new ValidationError("Token musi posiadać co najmniej jeden zakres uprawnień (scope).");
     }
+    for (const s of input.scopes) {
+      if (typeof s !== "string" || !validScopes.has(s)) {
+        throw new ValidationError(`Nieprawidłowy zakres tokenu API: '${String(s)}'.`);
+      }
+    }
+    const scopes = Array.from(new Set(input.scopes));
     const workerId = input.worker_id?.trim() || null;
     const workerType = input.worker_type ?? null;
     if (workerType !== null && workerType !== "runner-solver" && workerType !== "runner-ui") {
@@ -9332,40 +11281,76 @@ export class TestLabStore {
       throw new ValidationError("Token workera wymaga worker_id oraz worker_type.");
     }
     const now = nowIso();
+    let expiresAt: string | null;
+    if (input.expires_at === undefined) {
+      expiresAt = new Date(Date.parse(now) + 90 * 86_400_000).toISOString();
+    } else if (input.expires_at === null) {
+      expiresAt = null;
+    } else if (typeof input.expires_at === "string") {
+      const trimmedExp = input.expires_at.trim();
+      const parsedExp = Date.parse(trimmedExp);
+      if (!trimmedExp || Number.isNaN(parsedExp)) {
+        throw new ValidationError("Pole expires_at musi być prawidłowym znacznikiem czasu ISO-8601 lub null.");
+      }
+      expiresAt = new Date(parsedExp).toISOString();
+    } else {
+      throw new ValidationError("Pole expires_at musi być prawidłowym znacznikiem czasu ISO-8601 lub null.");
+    }
+
     const tokenId = `tok_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const rawToken = `fmv_${randomBytes(32).toString("base64url")}`;
     const tokenPrefix = rawToken.slice(0, 12);
     const tokenHash = createHash("sha256").update(rawToken, "utf8").digest("hex");
     const allowedEnvs = (input.allowed_environment_ids ?? []).map((e) => e.trim()).filter(Boolean);
 
-    this.db
-      .prepare(
-        `INSERT INTO api_tokens (
-          token_id, owner_user_id, label, token_prefix, token_hash, scopes_json,
-          worker_id, worker_type, allowed_environments_json, created_at, last_used_at, revoked_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
-      )
-      .run(
-        tokenId,
-        input.owner_user_id,
-        label,
-        tokenPrefix,
-        tokenHash,
-        JSON.stringify(scopes),
-        workerId,
-        workerType,
-        JSON.stringify(allowedEnvs),
-        now,
-      );
+    const record = this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO api_tokens (
+            token_id, owner_user_id, label, token_prefix, token_hash, scopes_json,
+            worker_id, worker_type, allowed_environments_json, expires_at, created_at, last_used_at, revoked_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+        )
+        .run(
+          tokenId,
+          input.owner_user_id,
+          label,
+          tokenPrefix,
+          tokenHash,
+          JSON.stringify(scopes),
+          workerId,
+          workerType,
+          JSON.stringify(allowedEnvs),
+          expiresAt,
+          now,
+        );
 
-    const row = this.db
-      .prepare(
-        `SELECT t.*, u.github_login AS owner_github_login
-         FROM api_tokens t LEFT JOIN users u ON u.user_id = t.owner_user_id
-         WHERE t.token_id = ?`,
-      )
-      .get(tokenId) as Record<string, unknown>;
-    return { rawToken, token: this.mapApiToken(row) };
+      const row = this.db
+        .prepare(
+          `SELECT t.*, u.github_login AS owner_github_login
+           FROM api_tokens t LEFT JOIN users u ON u.user_id = t.owner_user_id
+           WHERE t.token_id = ?`,
+        )
+        .get(tokenId) as Record<string, unknown>;
+      const created = this.mapApiToken(row);
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? input.owner_user_id,
+        action: "api_token.created",
+        target_type: "api_token",
+        target_id: created.token_id,
+        ip_address: audit?.ip_address ?? null,
+        metadata: {
+          owner_user_id: created.owner_user_id,
+          label: created.label,
+          token_prefix: created.token_prefix,
+          scopes: created.scopes,
+          expires_at: created.expires_at,
+        },
+      });
+      return created;
+    });
+    return { rawToken, token: record, record };
   }
 
   listApiTokens(ownerUserId?: string): ApiTokenRecord[] {
@@ -9385,7 +11370,10 @@ export class TestLabStore {
              ORDER BY t.created_at DESC`,
           )
           .all() as Record<string, unknown>[]);
-    return rows.map((r) => this.mapApiToken(r));
+    return rows.map((r) => {
+      const pendingUsedAt = this.activityTouchBuffer.getPendingTokenTouch(String(r.token_id));
+      return this.mapApiToken(pendingUsedAt ? { ...r, last_used_at: pendingUsedAt } : r);
+    });
   }
 
   resolveApiToken(rawToken: string): ApiTokenRecord | null {
@@ -9400,19 +11388,128 @@ export class TestLabStore {
       )
       .get(tokenHash) as Record<string, unknown> | undefined;
     if (!row) return null;
+    if (row.expires_at !== null && row.expires_at !== undefined) {
+      const expiresAtMs = Date.parse(String(row.expires_at));
+      if (Number.isNaN(expiresAtMs) || expiresAtMs <= Date.now()) {
+        return null;
+      }
+    }
     const now = nowIso();
-    this.db.prepare("UPDATE api_tokens SET last_used_at = ? WHERE token_id = ?").run(now, String(row.token_id));
+    this.activityTouchBuffer.recordTokenUsed(String(row.token_id), now);
     return this.mapApiToken({ ...row, last_used_at: now });
   }
 
-  revokeApiToken(tokenId: string, actorUserId: string, isAdmin: boolean): boolean {
+  revokeApiToken(
+    tokenId: string,
+    actorUserId: string,
+    isAdmin: boolean,
+    audit?: SecurityAuditContext,
+  ): boolean {
     const existing = this.db
       .prepare("SELECT token_id, owner_user_id, revoked_at FROM api_tokens WHERE token_id = ?")
       .get(tokenId) as { token_id: string; owner_user_id: string; revoked_at: string | null } | undefined;
     if (!existing || existing.revoked_at !== null) return false;
     if (!isAdmin && existing.owner_user_id !== actorUserId) return false;
-    this.db.prepare("UPDATE api_tokens SET revoked_at = ? WHERE token_id = ?").run(nowIso(), tokenId);
+    this.runInTransaction(() => {
+      this.db.prepare("UPDATE api_tokens SET revoked_at = ? WHERE token_id = ?").run(nowIso(), tokenId);
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? actorUserId,
+        action: "api_token.revoked",
+        target_type: "api_token",
+        target_id: tokenId,
+        ip_address: audit?.ip_address ?? null,
+        metadata: { owner_user_id: existing.owner_user_id },
+      });
+    });
     return true;
+  }
+
+  appendSecurityAuditLog(
+    entry: Omit<SecurityAuditLogEntry, "audit_id" | "created_at">,
+  ): SecurityAuditLogEntry {
+    const actorKind: SecurityAuditActorKind =
+      entry.actor_kind === "user" || entry.actor_kind === "api_token" || entry.actor_kind === "system"
+        ? entry.actor_kind
+        : "system";
+    const actorId =
+      typeof entry.actor_id === "string" && entry.actor_id.trim().length > 0
+        ? entry.actor_id.trim()
+        : "system";
+    const action = typeof entry.action === "string" ? entry.action.trim() : "";
+    const targetType = typeof entry.target_type === "string" ? entry.target_type.trim() : "";
+    if (!action || !targetType) {
+      throw new ValidationError("Wpis security_audit_log wymaga pól action oraz target_type.");
+    }
+    const targetId =
+      typeof entry.target_id === "string" && entry.target_id.trim().length > 0
+        ? entry.target_id.trim()
+        : null;
+    const ipAddress =
+      typeof entry.ip_address === "string" && entry.ip_address.trim().length > 0
+        ? entry.ip_address.trim()
+        : null;
+    const metadata =
+      entry.metadata && typeof entry.metadata === "object" && !Array.isArray(entry.metadata)
+        ? entry.metadata
+        : {};
+    const now = nowIso();
+    const res = this.db
+      .prepare(
+        `INSERT INTO security_audit_log (
+          actor_kind, actor_id, action, target_type, target_id, ip_address, metadata_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        actorKind,
+        actorId,
+        action,
+        targetType,
+        targetId,
+        ipAddress,
+        JSON.stringify(metadata),
+        now,
+      );
+    return {
+      audit_id: Number(res.lastInsertRowid),
+      actor_kind: actorKind,
+      actor_id: actorId,
+      action,
+      target_type: targetType,
+      target_id: targetId,
+      ip_address: ipAddress,
+      metadata,
+      created_at: now,
+    };
+  }
+
+  listSecurityAuditLog(options: { readonly limit?: number } = {}): SecurityAuditLogEntry[] {
+    const rawLimit = options.limit ?? 100;
+    const limit =
+      typeof rawLimit === "number" && Number.isFinite(rawLimit)
+        ? Math.min(1000, Math.max(1, Math.trunc(rawLimit)))
+        : 100;
+    const rows = this.db
+      .prepare(
+        `SELECT audit_id, actor_kind, actor_id, action, target_type, target_id, ip_address, metadata_json, created_at
+           FROM security_audit_log
+          ORDER BY audit_id DESC
+          LIMIT ?`,
+      )
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      audit_id: Number(row.audit_id),
+      actor_kind: (
+        row.actor_kind === "user" || row.actor_kind === "api_token" ? row.actor_kind : "system"
+      ) as SecurityAuditActorKind,
+      actor_id: String(row.actor_id),
+      action: String(row.action),
+      target_type: String(row.target_type),
+      target_id: row.target_id === null || row.target_id === undefined ? null : String(row.target_id),
+      ip_address: row.ip_address === null || row.ip_address === undefined ? null : String(row.ip_address),
+      metadata: parseJsonObjectSafe<Record<string, unknown>>(String(row.metadata_json || "{}")) ?? {},
+      created_at: String(row.created_at),
+    }));
   }
 
   lookupValidationCache(input: {
@@ -11335,13 +13432,13 @@ export class TestLabStore {
     const observablesFile = this.readOracleObservables(params.attemptId);
     if (!observablesFile) return;
     const observablesJson = observablesFile.content.toString("utf8");
-    let seriesJson: string | null = null;
+    let seriesBuffer: Buffer | null = null;
     let captureVersion = "v1";
     for (const art of params.uploadedArtifacts) {
       const lower = art.relative_path.toLowerCase();
       if (lower === "series.json" || lower === "output/series.json") {
         const file = this.readAttemptArtifactFile(params.attemptId, art.relative_path);
-        if (file) seriesJson = file.content.toString("utf8");
+        if (file) seriesBuffer = file.content;
       } else if (lower === "oracle_execution.json" || lower === "output/oracle_execution.json") {
         const file = this.readAttemptArtifactFile(params.attemptId, art.relative_path);
         if (file) {
@@ -11368,6 +13465,26 @@ export class TestLabStore {
       capture_version: captureVersion,
     });
 
+    let seriesColumnValue: string | null = null;
+    if (seriesBuffer !== null) {
+      const oracleCacheRoot = path.resolve(this.artifactsDir, "oracle-cache");
+      const relSeriesPath = `oracle-cache/${cacheKey}/series.json`;
+      const targetSeriesPath = path.resolve(this.artifactsDir, relSeriesPath);
+      if (!targetSeriesPath.startsWith(`${oracleCacheRoot}${path.sep}`)) {
+        throw new ValidationError("Ścieżka cache'u wyroczni wychodzi poza katalog oracle-cache.");
+      }
+      mkdirSync(path.dirname(targetSeriesPath), { recursive: true });
+      const tmpSeriesPath = `${targetSeriesPath}.tmp-${randomBytes(4).toString("hex")}`;
+      writeFileSync(tmpSeriesPath, seriesBuffer);
+      renameSync(tmpSeriesPath, targetSeriesPath);
+      seriesColumnValue = JSON.stringify({
+        __disk_ref_v1: true,
+        relative_path: relSeriesPath,
+        sha256: sha256Buffer(seriesBuffer),
+        size_bytes: seriesBuffer.length,
+      });
+    }
+
     this.db
       .prepare(
         `INSERT OR REPLACE INTO oracle_result_cache (
@@ -11383,9 +13500,57 @@ export class TestLabStore {
         params.labRunId,
         params.attemptId,
         observablesJson,
-        seriesJson,
+        seriesColumnValue,
         params.now,
       );
+  }
+
+  private resolveOracleSeriesColumn(seriesJsonCol: string | null): string | null {
+    if (typeof seriesJsonCol !== "string" || !seriesJsonCol.trim()) {
+      return null;
+    }
+    const trimmed = seriesJsonCol.trim();
+    if (trimmed.startsWith('{"__disk_ref_v1":')) {
+      try {
+        const parsed = parseJsonObjectSafe<{
+          __disk_ref_v1?: boolean;
+          relative_path?: string;
+          sha256?: string;
+        }>(trimmed);
+        if (
+          parsed?.__disk_ref_v1 !== true ||
+          typeof parsed.relative_path !== "string" ||
+          typeof parsed.sha256 !== "string"
+        ) {
+          return null;
+        }
+        const safeRel = sanitizeRelativePath(parsed.relative_path, "relative_path");
+        const oracleCacheRoot = path.resolve(this.artifactsDir, "oracle-cache");
+        const fullPath = path.resolve(this.artifactsDir, safeRel);
+        if (!fullPath.startsWith(`${oracleCacheRoot}${path.sep}`) || !existsSync(fullPath)) {
+          return null;
+        }
+        const bytes = readFileSync(fullPath);
+        if (sha256Buffer(bytes) !== parsed.sha256) {
+          return null;
+        }
+        return bytes.toString("utf8");
+      } catch {
+        return null;
+      }
+    }
+    // Backward-compatible fallback for older inline series_json rows
+    return seriesJsonCol;
+  }
+
+  readOracleCacheSeries(oracleCacheKey: string): string | null {
+    const trimmedKey = typeof oracleCacheKey === "string" ? oracleCacheKey.trim() : "";
+    if (!trimmedKey) return null;
+    const row = this.db
+      .prepare("SELECT series_json FROM oracle_result_cache WHERE oracle_cache_key = ?")
+      .get(trimmedKey) as { series_json: string | null } | undefined;
+    if (!row) return null;
+    return this.resolveOracleSeriesColumn(row.series_json);
   }
 
   private getCampaignMembershipInternal(campaignId: string): {
@@ -12054,7 +14219,10 @@ export class TestLabStore {
     return Array.from(reevaluatedRuns);
   }
 
-  private hydrateCampaignRow(row: Record<string, unknown>): ComparisonCampaignRecord {
+  private hydrateCampaignRow(
+    row: Record<string, unknown>,
+    preloadedRunsById?: ReadonlyMap<string, LabRunRecord>,
+  ): ComparisonCampaignRecord {
     const campaignId = String(row.campaign_id);
     const planNodes = (
       typeof row.plan_nodes_json === "string" && row.plan_nodes_json.trim()
@@ -12072,11 +14240,8 @@ export class TestLabStore {
         : []
     ) as string[];
 
-    const runsById = new Map<string, LabRunRecord>();
-    for (const rid of runIds) {
-      const run = this.getRun(rid);
-      if (run) runsById.set(rid, run);
-    }
+    const runsById: ReadonlyMap<string, LabRunRecord> =
+      preloadedRunsById ?? this.hydrateRunsByIdsBatch(runIds, "summary");
 
     const metricRows = this.db
       .prepare(
@@ -12536,6 +14701,9 @@ export class TestLabStore {
 
         const campaignId = `cmp_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
         const now = nowIso();
+        mkdirSync(path.resolve(this.artifactsDir, "campaigns", campaignId, "variants"), {
+          recursive: true,
+        });
 
         const planNodes: CampaignDagNodeRecord[] = [
           {
@@ -12614,11 +14782,18 @@ export class TestLabStore {
               tolerance_budget_pct: null,
             });
           } else {
-            const persistedScript = this.persistCampaignScriptInternal(
-              version.package_sha256,
-              job.script_filename,
-              job.effective_script,
-            );
+            const persistedScript =
+              job.script_filename === "reference.mx3" &&
+              refMx3File !== null &&
+              refMx3File.content === job.effective_script
+                ? { scriptPath: "reference.mx3", scriptSha: refMx3File.sha256 }
+                : this.persistCampaignScriptInternal(
+                    campaignId,
+                    job.node_id,
+                    job.script_filename,
+                    job.effective_script,
+                    job.job_index,
+                  );
             const enrichedSpec: SolverExecutionSpec = {
               ...job.spec,
               script_path: persistedScript.scriptPath,
@@ -12801,7 +14976,18 @@ export class TestLabStore {
     return campaign;
   }
 
+  createScenarioCampaign(
+    input: CreateCampaignInput & { readonly scenario_id: string; readonly target_dirty?: boolean },
+  ): ComparisonCampaignRecord {
+    const scenarioId = typeof input?.scenario_id === "string" ? input.scenario_id.trim() : "";
+    if (!scenarioId) {
+      throw new ValidationError("Pole scenario_id jest wymagane do utworzenia kampanii.");
+    }
+    return this.createComparisonCampaign(scenarioId, input);
+  }
+
   listScenarioCampaigns(scenarioId: string, limit = 20, versionId: string | null = null): ComparisonCampaignRecord[] {
+    this.reconcileExpiredLeases();
     const safeLimit = Math.max(1, Math.min(100, Math.round(limit)));
     const rows = this.db
       .prepare(
@@ -12811,10 +14997,31 @@ export class TestLabStore {
           LIMIT ?`,
       )
       .all(scenarioId, versionId, versionId, safeLimit) as Record<string, unknown>[];
-    return rows.map((row) => this.hydrateCampaignRow(row));
+    if (rows.length === 0) return [];
+
+    const allRunIds: string[] = [];
+    for (const row of rows) {
+      if (typeof row.run_ids_json === "string" && row.run_ids_json.trim()) {
+        try {
+          const parsed = JSON.parse(row.run_ids_json) as unknown;
+          if (Array.isArray(parsed)) {
+            for (const rid of parsed) {
+              if (typeof rid === "string" && rid.trim()) {
+                allRunIds.push(rid.trim());
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed run_ids_json
+        }
+      }
+    }
+    const preloadedRunsById = this.hydrateRunsByIdsBatch(allRunIds, "summary");
+    return rows.map((row) => this.hydrateCampaignRow(row, preloadedRunsById));
   }
 
   getCampaignDetail(campaignId: string): ComparisonCampaignRecord | null {
+    this.reconcileExpiredLeases();
     const row = this.db
       .prepare("SELECT * FROM comparison_campaigns WHERE campaign_id = ?")
       .get(campaignId) as Record<string, unknown> | undefined;
@@ -13676,6 +15883,12 @@ export class TestLabStore {
         entry.entrypoint_source ??
         entry.package_files?.[expectedEntrypoint] ??
         "# Managed by declarative FullMagValid catalog\n";
+      if (entry.catalog_tier !== undefined && !isCatalogTier(entry.catalog_tier)) {
+        throw new ValidationError(
+          `Nieprawidłowa wartość catalog_tier w katalogu deklaratywnym dla '${entry.scenario_id}'.`,
+        );
+      }
+      const catalogTier: CatalogTier = entry.catalog_tier ?? "pr_gate";
       const draft: ScenarioDraftInput = {
         scenario_id: entry.scenario_id,
         title: entry.title,
@@ -13703,6 +15916,7 @@ export class TestLabStore {
         repo_suite_key: entry.repo_suite_key ?? null,
         watch_paths: entry.watch_paths ?? [],
         catalog_managed: true,
+        catalog_tier: catalogTier,
       };
 
       const existing = this.getScenario(entry.scenario_id);
@@ -13716,10 +15930,10 @@ export class TestLabStore {
           this.db
             .prepare(
               `UPDATE scenarios
-                  SET status = 'active', active_version_id = ?, catalog_managed = 1, updated_at = ?
+                  SET status = 'active', active_version_id = ?, catalog_managed = 1, catalog_tier = ?, updated_at = ?
                 WHERE scenario_id = ?`,
             )
-            .run(createdDetail.latest_version_id, now, createdDetail.scenario_id);
+            .run(createdDetail.latest_version_id, catalogTier, now, createdDetail.scenario_id);
         });
         created += 1;
         continue;
@@ -13735,26 +15949,30 @@ export class TestLabStore {
         resolvedDraft.package_files,
       );
       const nextPkgSha = computePackageSha256(validation.manifest_yaml, extraFiles);
+      const nextTaxonomy = resolveScenarioTaxonomy(resolvedDraft, validation.manifest!);
       const metadataSame =
-        existing.test_level === entry.test_level &&
-        existing.product_area === entry.product_area &&
-        existing.evidence_tier === entry.evidence_tier &&
-        existing.execution_adapter === entry.execution_adapter &&
-        existing.requested_lane === (entry.requested_lane ?? null) &&
-        existing.repo_suite_key === (entry.repo_suite_key ?? null) &&
+        existing.catalog_tier === catalogTier &&
+        existing.test_level === nextTaxonomy.test_level &&
+        existing.product_area === nextTaxonomy.product_area &&
+        existing.evidence_tier === nextTaxonomy.evidence_tier &&
+        existing.execution_adapter === nextTaxonomy.execution_adapter &&
+        existing.requested_lane === nextTaxonomy.requested_lane &&
+        existing.repo_suite_key === nextTaxonomy.repo_suite_key &&
         (existing.source_kind ?? null) === (entry.source_kind ?? null) &&
         (existing.study_family ?? null) === (entry.study_family ?? null) &&
         JSON.stringify(existing.latest_version.default_variants ?? []) ===
           JSON.stringify(entry.default_variants ?? []) &&
-        JSON.stringify(existing.purposes) === JSON.stringify(entry.purposes) &&
-        JSON.stringify(existing.watch_paths) === JSON.stringify(entry.watch_paths ?? []);
+        JSON.stringify(existing.purposes) === JSON.stringify(nextTaxonomy.purposes) &&
+        JSON.stringify(existing.watch_paths) === JSON.stringify(nextTaxonomy.watch_paths);
 
       if (existing.latest_version.package_sha256 === nextPkgSha && metadataSame) {
         unchanged += 1;
         continue;
       }
 
-      const res = this.createScenarioVersion(entry.scenario_id, draft);
+      const res = this.createScenarioVersion(entry.scenario_id, draft, undefined, {
+        internalCatalogSync: true,
+      });
       const now = nowIso();
       this.runInTransaction(() => {
         this.db
@@ -13763,15 +15981,1597 @@ export class TestLabStore {
         this.db
           .prepare(
             `UPDATE scenarios
-                SET status = 'active', active_version_id = ?, catalog_managed = 1, updated_at = ?
+                SET status = 'active', active_version_id = ?, catalog_managed = 1, catalog_tier = ?, updated_at = ?
               WHERE scenario_id = ?`,
           )
-          .run(res.version.version_id, now, entry.scenario_id);
+          .run(res.version.version_id, catalogTier, now, entry.scenario_id);
       });
       updated += 1;
     }
 
     return { created, updated, unchanged };
+  }
+
+  // ── FullMagValid v4: SQLite-persisted 4-lane provision_jobs queue & provision_slots registry ──
+
+  enqueueProvisionJob(input: {
+    attempt_id?: string | null;
+    node_id: string;
+    lane: ProvisionJobLane;
+    priority?: number;
+    slot_id?: string | null;
+    requested_commit_sha?: string | null;
+    payload: Record<string, unknown>;
+  }): ProvisionJobRecord {
+    const nodeId = typeof input.node_id === "string" ? input.node_id.trim() : "";
+    if (!nodeId) {
+      throw new ValidationError("Pole node_id zadania provisionera jest wymagane.");
+    }
+    if (!VALID_PROVISION_JOB_LANES.has(input.lane)) {
+      throw new ValidationError(`Nieprawidłowy pas zadania provisionera: '${String(input.lane)}'.`);
+    }
+    if (typeof input.payload !== "object" || input.payload === null || Array.isArray(input.payload)) {
+      throw new ValidationError("Pole payload zadania provisionera musi być obiektem JSON.");
+    }
+    let priority = defaultProvisionJobPriority(input.lane);
+    if (input.priority !== undefined) {
+      if (typeof input.priority !== "number" || !Number.isFinite(input.priority)) {
+        throw new ValidationError("Pole priority musi być skończoną liczbą całkowitą.");
+      }
+      priority = Math.trunc(input.priority);
+    }
+    const attemptId =
+      typeof input.attempt_id === "string" && input.attempt_id.trim().length > 0
+        ? input.attempt_id.trim()
+        : null;
+    const slotId =
+      typeof input.slot_id === "string" && input.slot_id.trim().length > 0 ? input.slot_id.trim() : null;
+    const requestedCommitSha =
+      typeof input.requested_commit_sha === "string" && input.requested_commit_sha.trim().length > 0
+        ? input.requested_commit_sha.trim().toLowerCase()
+        : null;
+    const payloadJson = JSON.stringify(input.payload);
+    const jobId = `prov_${Date.now().toString(36)}_${randomBytes(6).toString("hex")}`;
+    const now = nowIso();
+
+    return this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO provision_jobs (
+            job_id, attempt_id, node_id, lane, priority, status, slot_id,
+            requested_commit_sha, payload_json, result_json, error_code, error_detail,
+            claimed_by, lease_expires_at, attempt_count, created_at, updated_at, finished_at
+          ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, NULL, NULL, NULL, NULL, NULL, 0, ?, ?, NULL)`,
+        )
+        .run(jobId, attemptId, nodeId, input.lane, priority, slotId, requestedCommitSha, payloadJson, now, now);
+
+      const row = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(jobId) as Record<string, unknown>;
+      const record = mapProvisionJobRow(row);
+      this.emitStream(
+        "worker.updated",
+        { kind: "provision_job.updated", job: record },
+        attemptId ? { attempt_id: attemptId } : undefined,
+      );
+      return record;
+    });
+  }
+
+  createCompletedNoopProvisionJob(input: {
+    attempt_id?: string | null;
+    node_id: string;
+    lane: ProvisionJobLane;
+    priority?: number;
+    payload: Record<string, unknown>;
+    result: Record<string, unknown>;
+  }): ProvisionJobRecord {
+    const nodeId = typeof input.node_id === "string" ? input.node_id.trim() : "";
+    if (!nodeId) {
+      throw new ValidationError("Pole node_id zadania provisionera jest wymagane.");
+    }
+    if (!VALID_PROVISION_JOB_LANES.has(input.lane)) {
+      throw new ValidationError(`Nieprawidłowy pas zadania provisionera: '${String(input.lane)}'.`);
+    }
+    const attemptId =
+      typeof input.attempt_id === "string" && input.attempt_id.trim().length > 0
+        ? input.attempt_id.trim()
+        : null;
+    const priority =
+      typeof input.priority === "number" && Number.isFinite(input.priority)
+        ? Math.trunc(input.priority)
+        : defaultProvisionJobPriority(input.lane);
+    const jobId = `prov_${Date.now().toString(36)}_${randomBytes(6).toString("hex")}`;
+    const now = nowIso();
+    const payloadJson = JSON.stringify(input.payload);
+    const resultJson = JSON.stringify(input.result);
+
+    return this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO provision_jobs (
+            job_id, attempt_id, node_id, lane, priority, status, slot_id,
+            requested_commit_sha, payload_json, result_json, error_code, error_detail,
+            claimed_by, lease_expires_at, attempt_count, created_at, updated_at, finished_at
+          ) VALUES (?, ?, ?, ?, ?, 'completed', NULL, NULL, ?, ?, NULL, NULL, 'hub-noop', NULL, 0, ?, ?, ?)`,
+        )
+        .run(jobId, attemptId, nodeId, input.lane, priority, payloadJson, resultJson, now, now, now);
+
+      const row = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(jobId) as Record<string, unknown>;
+      return mapProvisionJobRow(row);
+    });
+  }
+
+  getProvisionJob(jobId: string): ProvisionJobRecord | null {
+    const trimmed = typeof jobId === "string" ? jobId.trim() : "";
+    if (!trimmed) return null;
+    const row = this.db
+      .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+      .get(trimmed) as Record<string, unknown> | undefined;
+    return row ? mapProvisionJobRow(row) : null;
+  }
+
+  claimNextProvisionJob(input: {
+    node_id: string;
+    lanes: readonly ProvisionJobLane[];
+    claimed_by: string;
+    lease_ttl_s?: number;
+  }): ProvisionJobRecord | null {
+    const nodeId = typeof input.node_id === "string" ? input.node_id.trim() : "";
+    if (!nodeId) {
+      throw new ValidationError("Pole node_id jest wymagane przy pobieraniu zadania provisionera.");
+    }
+    const claimedBy = typeof input.claimed_by === "string" ? input.claimed_by.trim() : "";
+    if (!claimedBy) {
+      throw new ValidationError("Pole claimed_by jest wymagane przy pobieraniu zadania provisionera.");
+    }
+    if (!Array.isArray(input.lanes)) {
+      throw new ValidationError("Pole lanes musi być tablicą pasów provisionera.");
+    }
+    if (input.lanes.length === 0) {
+      return null;
+    }
+    const uniqueLanes: ProvisionJobLane[] = [];
+    for (const lane of input.lanes) {
+      if (!VALID_PROVISION_JOB_LANES.has(lane)) {
+        throw new ValidationError(`Nieprawidłowy pas zadania provisionera: '${String(lane)}'.`);
+      }
+      if (!uniqueLanes.includes(lane)) {
+        uniqueLanes.push(lane);
+      }
+    }
+    let explicitTtlS: number | undefined;
+    if (input.lease_ttl_s !== undefined) {
+      if (typeof input.lease_ttl_s !== "number" || !Number.isFinite(input.lease_ttl_s) || input.lease_ttl_s <= 0) {
+        throw new ValidationError("Pole lease_ttl_s musi być dodatnią liczbą sekund.");
+      }
+      explicitTtlS = Math.max(1, Math.trunc(input.lease_ttl_s));
+    }
+
+    return this.runInTransaction(() => {
+      const placeholders = uniqueLanes.map(() => "?").join(", ");
+      const candidate = this.db
+        .prepare(
+          `SELECT *
+             FROM provision_jobs
+            WHERE node_id = ?
+              AND status = 'queued'
+              AND lane IN (${placeholders})
+            ORDER BY priority DESC, created_at ASC, rowid ASC
+            LIMIT 1`,
+        )
+        .get(nodeId, ...uniqueLanes) as Record<string, unknown> | undefined;
+      if (!candidate) {
+        return null;
+      }
+
+      const jobId = String(candidate.job_id);
+      const lane = String(candidate.lane) as ProvisionJobLane;
+      const now = nowIso();
+      const ttlS = explicitTtlS ?? defaultProvisionLeaseTtlSeconds(lane);
+      const leaseExpiresAt = new Date(Date.parse(now) + ttlS * 1000).toISOString();
+
+      this.db
+        .prepare(
+          `UPDATE provision_jobs
+              SET status = 'claimed',
+                  claimed_by = ?,
+                  lease_expires_at = ?,
+                  attempt_count = attempt_count + 1,
+                  updated_at = ?
+            WHERE job_id = ? AND status = 'queued'`,
+        )
+        .run(claimedBy, leaseExpiresAt, now, jobId);
+
+      const updated = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(jobId) as Record<string, unknown>;
+      const record = mapProvisionJobRow(updated);
+      this.emitStream(
+        "worker.updated",
+        { kind: "provision_job.updated", job: record },
+        record.attempt_id ? { attempt_id: record.attempt_id } : undefined,
+      );
+      return record;
+    });
+  }
+
+  heartbeatProvisionJob(input: {
+    job_id: string;
+    claimed_by: string;
+    lease_ttl_s?: number;
+    log_lines?: readonly string[];
+  }): ProvisionJobRecord {
+    const jobId = typeof input.job_id === "string" ? input.job_id.trim() : "";
+    if (!jobId) {
+      throw new ValidationError("Pole job_id jest wymagane.");
+    }
+    const claimedBy = typeof input.claimed_by === "string" ? input.claimed_by.trim() : "";
+    if (!claimedBy) {
+      throw new ValidationError("Pole claimed_by jest wymagane.");
+    }
+    let explicitTtlS: number | undefined;
+    if (input.lease_ttl_s !== undefined) {
+      if (typeof input.lease_ttl_s !== "number" || !Number.isFinite(input.lease_ttl_s) || input.lease_ttl_s <= 0) {
+        throw new ValidationError("Pole lease_ttl_s musi być dodatnią liczbą sekund.");
+      }
+      explicitTtlS = Math.max(1, Math.trunc(input.lease_ttl_s));
+    }
+
+    return this.runInTransaction(() => {
+      const existingRow = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(jobId) as Record<string, unknown> | undefined;
+      if (!existingRow) {
+        throw new NotFoundError(`Nie znaleziono zadania provisionera '${jobId}'.`);
+      }
+      const current = mapProvisionJobRow(existingRow);
+      if (current.status !== "claimed") {
+        throw new ConflictError(
+          `Zadanie provisionera '${jobId}' nie posiada aktywnej dzierżawy (stan: '${current.status}').`,
+        );
+      }
+      if (current.claimed_by !== claimedBy) {
+        throw new LeaseMismatchError(
+          `Zadanie provisionera '${jobId}' jest dzierżawione przez '${current.claimed_by ?? ""}', nie '${claimedBy}'.`,
+        );
+      }
+
+      const now = nowIso();
+      const ttlS = explicitTtlS ?? defaultProvisionLeaseTtlSeconds(current.lane);
+      const leaseExpiresAt = new Date(Date.parse(now) + ttlS * 1000).toISOString();
+
+      this.db
+        .prepare(
+          `UPDATE provision_jobs
+              SET lease_expires_at = ?,
+                  updated_at = ?
+            WHERE job_id = ?`,
+        )
+        .run(leaseExpiresAt, now, jobId);
+
+      if (Array.isArray(input.log_lines) && input.log_lines.length > 0 && current.attempt_id) {
+        this.appendProvisionerLogs(
+          current.attempt_id,
+          input.log_lines.map((line) => ({
+            stream: "build" as const,
+            line: String(line ?? ""),
+          })),
+        );
+      }
+
+      const updated = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(jobId) as Record<string, unknown>;
+      const record = mapProvisionJobRow(updated);
+      this.emitStream(
+        "worker.updated",
+        { kind: "provision_job.updated", job: record },
+        record.attempt_id ? { attempt_id: record.attempt_id } : undefined,
+      );
+      return record;
+    });
+  }
+
+  completeProvisionJob(input: {
+    job_id: string;
+    claimed_by: string;
+    status: "completed" | "failed";
+    result?: Record<string, unknown> | null;
+    error_code?: string | null;
+    error_detail?: string | null;
+  }): ProvisionJobRecord {
+    const jobId = typeof input.job_id === "string" ? input.job_id.trim() : "";
+    if (!jobId) {
+      throw new ValidationError("Pole job_id jest wymagane.");
+    }
+    const claimedBy = typeof input.claimed_by === "string" ? input.claimed_by.trim() : "";
+    if (!claimedBy) {
+      throw new ValidationError("Pole claimed_by jest wymagane.");
+    }
+    if (input.status !== "completed" && input.status !== "failed") {
+      throw new ValidationError("Pole status musi mieć wartość 'completed' albo 'failed'.");
+    }
+    if (
+      input.result !== undefined &&
+      input.result !== null &&
+      (typeof input.result !== "object" || Array.isArray(input.result))
+    ) {
+      throw new ValidationError("Pole result musi być obiektem JSON lub null.");
+    }
+
+    return this.runInTransaction(() => {
+      const existingRow = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(jobId) as Record<string, unknown> | undefined;
+      if (!existingRow) {
+        throw new NotFoundError(`Nie znaleziono zadania provisionera '${jobId}'.`);
+      }
+      const current = mapProvisionJobRow(existingRow);
+      if (current.status !== "claimed") {
+        throw new ConflictError(
+          `Zadanie provisionera '${jobId}' nie może zostać zakończone ze stanu '${current.status}'.`,
+        );
+      }
+      if (current.claimed_by !== claimedBy) {
+        throw new LeaseMismatchError(
+          `Zadanie provisionera '${jobId}' jest dzierżawione przez '${current.claimed_by ?? ""}', nie '${claimedBy}'.`,
+        );
+      }
+
+      const now = nowIso();
+      const resultJson = input.result ? JSON.stringify(input.result) : null;
+      const errorCode =
+        input.status === "failed"
+          ? typeof input.error_code === "string" && input.error_code.trim().length > 0
+            ? input.error_code.trim()
+            : "PROVISIONER_JOB_FAILED"
+          : null;
+      const errorDetail =
+        input.status === "failed"
+          ? typeof input.error_detail === "string" && input.error_detail.trim().length > 0
+            ? input.error_detail.trim()
+            : null
+          : null;
+
+      this.db
+        .prepare(
+          `UPDATE provision_jobs
+              SET status = ?,
+                  result_json = ?,
+                  error_code = ?,
+                  error_detail = ?,
+                  lease_expires_at = NULL,
+                  updated_at = ?,
+                  finished_at = ?
+            WHERE job_id = ?`,
+        )
+        .run(input.status, resultJson, errorCode, errorDetail, now, now, jobId);
+
+      const updated = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(jobId) as Record<string, unknown>;
+      const record = mapProvisionJobRow(updated);
+      this.emitStream(
+        "worker.updated",
+        { kind: "provision_job.updated", job: record },
+        record.attempt_id ? { attempt_id: record.attempt_id } : undefined,
+      );
+      return record;
+    });
+  }
+
+  cancelProvisionJob(
+    jobId: string,
+    errorCode = "PROVISIONER_JOB_CANCELLED",
+    errorDetail: string | null = null,
+  ): ProvisionJobRecord | null {
+    const trimmed = typeof jobId === "string" ? jobId.trim() : "";
+    if (!trimmed) return null;
+    return this.runInTransaction(() => {
+      const existingRow = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(trimmed) as Record<string, unknown> | undefined;
+      if (!existingRow) return null;
+      const current = mapProvisionJobRow(existingRow);
+      if (current.status !== "queued" && current.status !== "claimed") {
+        return current;
+      }
+      const now = nowIso();
+      this.db
+        .prepare(
+          `UPDATE provision_jobs
+              SET status = 'cancelled',
+                  error_code = ?,
+                  error_detail = ?,
+                  lease_expires_at = NULL,
+                  updated_at = ?,
+                  finished_at = ?
+            WHERE job_id = ?`,
+        )
+        .run(errorCode, errorDetail, now, now, trimmed);
+      const updated = this.db
+        .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+        .get(trimmed) as Record<string, unknown>;
+      const record = mapProvisionJobRow(updated);
+      this.emitStream(
+        "worker.updated",
+        { kind: "provision_job.updated", job: record },
+        record.attempt_id ? { attempt_id: record.attempt_id } : undefined,
+      );
+      return record;
+    });
+  }
+
+  getActiveAttemptProvisionTarget(attemptId: string): {
+    readonly node_id: string;
+    readonly slot_id: string | null;
+    readonly backend_container: string | null;
+    readonly ephemeral_dir: string | null;
+    readonly attached_network: string | null;
+    readonly attached_container: string | null;
+  } | null {
+    const trimmed = typeof attemptId === "string" ? attemptId.trim() : "";
+    if (!trimmed) return null;
+    const rows = this.db
+      .prepare(
+        `SELECT *
+           FROM provision_jobs
+          WHERE attempt_id = ?
+            AND status = 'completed'
+          ORDER BY rowid DESC`,
+      )
+      .all(trimmed) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const rec = mapProvisionJobRow(row);
+      const mode = typeof rec.payload.mode === "string" ? rec.payload.mode : "";
+      if (rec.lane === "cleanup" || mode === "cleanup") {
+        if (rec.result?.noop === true) {
+          continue;
+        }
+        return null;
+      }
+      if ((mode === "reuse_or_build" || mode === "rebuild") && rec.result) {
+        const r = rec.result;
+        const resultSlotId =
+          typeof r.slot_id === "string" && r.slot_id.trim() ? r.slot_id.trim() : null;
+        return {
+          node_id: rec.node_id,
+          slot_id: rec.slot_id ?? resultSlotId,
+          backend_container:
+            typeof r.backend_container === "string" && r.backend_container.trim()
+              ? r.backend_container.trim()
+              : null,
+          ephemeral_dir:
+            typeof r.ephemeral_dir === "string" && r.ephemeral_dir.trim() ? r.ephemeral_dir.trim() : null,
+          attached_network:
+            typeof r.attached_network === "string" && r.attached_network.trim()
+              ? r.attached_network.trim()
+              : null,
+          attached_container:
+            typeof r.attached_container === "string" && r.attached_container.trim()
+              ? r.attached_container.trim()
+              : null,
+        };
+      }
+    }
+    return null;
+  }
+
+  getAttemptVerifiedBinaryTrust(attemptId: string): {
+    readonly binary_commit_sha: string;
+    readonly checkout_commit_sha: string;
+  } | null {
+    const trimmed = typeof attemptId === "string" ? attemptId.trim() : "";
+    if (!trimmed) return null;
+    const rows = this.db
+      .prepare(
+        `SELECT *
+           FROM provision_jobs
+          WHERE attempt_id = ?
+            AND status = 'completed'
+          ORDER BY rowid DESC`,
+      )
+      .all(trimmed) as Array<Record<string, unknown>>;
+    const commitShaHexRe = /^[0-9a-f]{7,40}$/i;
+    for (const row of rows) {
+      const rec = mapProvisionJobRow(row);
+      const mode = typeof rec.payload.mode === "string" ? rec.payload.mode : "";
+      if (mode !== "reuse_or_build" && mode !== "rebuild") {
+        continue;
+      }
+      const r = rec.result;
+      if (!r) return null;
+      const verifiedBinSha =
+        typeof r.binary_commit_sha === "string" && commitShaHexRe.test(r.binary_commit_sha.trim())
+          ? r.binary_commit_sha.trim().toLowerCase()
+          : null;
+      const verifiedEquivCheckoutSha =
+        typeof r.solver_equivalent_checkout_sha === "string" &&
+        commitShaHexRe.test(r.solver_equivalent_checkout_sha.trim())
+          ? r.solver_equivalent_checkout_sha.trim().toLowerCase()
+          : null;
+      if (verifiedBinSha && verifiedEquivCheckoutSha && r.dirty !== true) {
+        return {
+          binary_commit_sha: verifiedBinSha,
+          checkout_commit_sha: verifiedEquivCheckoutSha,
+        };
+      }
+      return null;
+    }
+    return null;
+  }
+
+  expireStaleProvisionLeases(referenceNowIso?: string): {
+    expired_jobs: ProvisionJobRecord[];
+    spawned_reconcile_jobs: ProvisionJobRecord[];
+  } {
+    let effectiveNow: string;
+    if (referenceNowIso !== undefined) {
+      const parsed = Date.parse(referenceNowIso);
+      if (Number.isNaN(parsed)) {
+        throw new ValidationError("Parametr nowIso musi być prawidłowym znacznikiem czasu ISO-8601.");
+      }
+      effectiveNow = new Date(parsed).toISOString();
+    } else {
+      effectiveNow = nowIso();
+    }
+
+    return this.runInTransaction(() => {
+      const staleRows = this.db
+        .prepare(
+          `SELECT *
+             FROM provision_jobs
+            WHERE status = 'claimed'
+              AND lease_expires_at IS NOT NULL
+              AND lease_expires_at <= ?
+            ORDER BY created_at ASC, rowid ASC`,
+        )
+        .all(effectiveNow) as Array<Record<string, unknown>>;
+
+      const expired_jobs: ProvisionJobRecord[] = [];
+      const spawned_reconcile_jobs: ProvisionJobRecord[] = [];
+
+      for (const row of staleRows) {
+        const prev = mapProvisionJobRow(row);
+        const detail = `Wygasła dzierżawa zadania provisionera '${prev.job_id}' (${prev.lease_expires_at ?? ""} <= ${effectiveNow}).`;
+        this.db
+          .prepare(
+            `UPDATE provision_jobs
+                SET status = 'failed',
+                    error_code = 'PROVISIONER_LEASE_EXPIRED',
+                    error_detail = ?,
+                    lease_expires_at = NULL,
+                    updated_at = ?,
+                    finished_at = ?
+              WHERE job_id = ? AND status = 'claimed'`,
+          )
+          .run(detail, effectiveNow, effectiveNow, prev.job_id);
+
+        const updatedRow = this.db
+          .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
+          .get(prev.job_id) as Record<string, unknown>;
+        const expiredRecord = mapProvisionJobRow(updatedRow);
+        expired_jobs.push(expiredRecord);
+        this.emitStream(
+          "worker.updated",
+          { kind: "provision_job.updated", job: expiredRecord },
+          expiredRecord.attempt_id ? { attempt_id: expiredRecord.attempt_id } : undefined,
+        );
+
+        if (
+          prev.lane !== "fast_rpc" &&
+          prev.lane !== "reconcile" &&
+          (prev.slot_id !== null || prev.attempt_id !== null || prev.lane === "build_up")
+        ) {
+          const reconcileJob = this.enqueueProvisionJob({
+            attempt_id: prev.attempt_id,
+            node_id: prev.node_id,
+            lane: "reconcile",
+            priority: 100,
+            slot_id: prev.slot_id,
+            requested_commit_sha: prev.requested_commit_sha,
+            payload: {
+              mode: "reconcile",
+              reason: "PROVISIONER_LEASE_EXPIRED",
+              expired_job_id: prev.job_id,
+              expired_lane: prev.lane,
+              slot_id: prev.slot_id,
+              attempt_id: prev.attempt_id,
+            },
+          });
+          spawned_reconcile_jobs.push(reconcileJob);
+        }
+      }
+
+      return { expired_jobs, spawned_reconcile_jobs };
+    });
+  }
+
+  upsertProvisionSlot(slot: ProvisionSlotRecord): ProvisionSlotRecord {
+    const nodeId = typeof slot.node_id === "string" ? slot.node_id.trim() : "";
+    if (!nodeId) {
+      throw new ValidationError("Pole node_id slotu provisionera jest wymagane.");
+    }
+    const slotId = typeof slot.slot_id === "string" ? slot.slot_id.trim() : "";
+    if (!slotId) {
+      throw new ValidationError("Pole slot_id slotu provisionera jest wymagane.");
+    }
+    const composeProject = typeof slot.compose_project === "string" ? slot.compose_project.trim() : "";
+    if (!composeProject) {
+      throw new ValidationError("Pole compose_project slotu provisionera jest wymagane.");
+    }
+    if (!VALID_PROVISION_SLOT_STATES.has(slot.state)) {
+      throw new ValidationError(`Nieprawidłowy stan slotu provisionera: '${String(slot.state)}'.`);
+    }
+    const currentCommitSha =
+      typeof slot.current_commit_sha === "string" && slot.current_commit_sha.trim().length > 0
+        ? slot.current_commit_sha.trim().toLowerCase()
+        : null;
+    const frontendReadyInt = slot.frontend_ready ? 1 : 0;
+    const leasedAttemptId =
+      typeof slot.leased_attempt_id === "string" && slot.leased_attempt_id.trim().length > 0
+        ? slot.leased_attempt_id.trim()
+        : null;
+    const leasedRecorderSessionId =
+      typeof slot.leased_recorder_session_id === "string" && slot.leased_recorder_session_id.trim().length > 0
+        ? slot.leased_recorder_session_id.trim()
+        : null;
+    const freeDiskBytes =
+      typeof slot.free_disk_bytes === "number" && Number.isFinite(slot.free_disk_bytes)
+        ? Math.trunc(slot.free_disk_bytes)
+        : null;
+    const blockReason =
+      typeof slot.block_reason === "string" && slot.block_reason.trim().length > 0
+        ? slot.block_reason.trim()
+        : null;
+    let updatedAt = nowIso();
+    if (typeof slot.updated_at === "string" && slot.updated_at.trim().length > 0) {
+      const parsed = Date.parse(slot.updated_at);
+      if (Number.isNaN(parsed)) {
+        throw new ValidationError("Pole updated_at slotu musi być prawidłowym znacznikiem czasu ISO-8601.");
+      }
+      updatedAt = new Date(parsed).toISOString();
+    }
+
+    return this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO provision_slots (
+            node_id, slot_id, compose_project, state, current_commit_sha,
+            frontend_ready, leased_attempt_id, leased_recorder_session_id,
+            free_disk_bytes, block_reason, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(node_id, slot_id) DO UPDATE SET
+            compose_project = excluded.compose_project,
+            state = excluded.state,
+            current_commit_sha = excluded.current_commit_sha,
+            frontend_ready = excluded.frontend_ready,
+            leased_attempt_id = excluded.leased_attempt_id,
+            leased_recorder_session_id = excluded.leased_recorder_session_id,
+            free_disk_bytes = excluded.free_disk_bytes,
+            block_reason = excluded.block_reason,
+            updated_at = excluded.updated_at`,
+        )
+        .run(
+          nodeId,
+          slotId,
+          composeProject,
+          slot.state,
+          currentCommitSha,
+          frontendReadyInt,
+          leasedAttemptId,
+          leasedRecorderSessionId,
+          freeDiskBytes,
+          blockReason,
+          updatedAt,
+        );
+
+      const row = this.db
+        .prepare("SELECT * FROM provision_slots WHERE node_id = ? AND slot_id = ?")
+        .get(nodeId, slotId) as Record<string, unknown>;
+      const record = mapProvisionSlotRow(row);
+      this.emitStream("worker.updated", { kind: "provision_slot.updated", slot: record });
+      return record;
+    });
+  }
+
+  listProvisionSlots(nodeId?: string): ProvisionSlotRecord[] {
+    if (typeof nodeId === "string" && nodeId.trim().length > 0) {
+      const rows = this.db
+        .prepare("SELECT * FROM provision_slots WHERE node_id = ? ORDER BY slot_id ASC")
+        .all(nodeId.trim()) as Array<Record<string, unknown>>;
+      return rows.map(mapProvisionSlotRow);
+    }
+    const rows = this.db
+      .prepare("SELECT * FROM provision_slots ORDER BY node_id ASC, slot_id ASC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map(mapProvisionSlotRow);
+  }
+
+  private hasTableColumn(tableName: "lab_runs" | "run_attempts", columnName: string): boolean {
+    const cols = this.db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
+    return cols.some((c) => c.name === columnName);
+  }
+
+  setRunPinned(labRunId: string, pinned = true): void {
+    const existing = this.db
+      .prepare("SELECT lab_run_id FROM lab_runs WHERE lab_run_id = ?")
+      .get(labRunId) as { lab_run_id: string } | undefined;
+    if (!existing) {
+      throw new NotFoundError(`Nie znaleziono uruchomienia '${labRunId}'.`);
+    }
+    if (this.hasTableColumn("lab_runs", "pinned")) {
+      this.db
+        .prepare("UPDATE lab_runs SET pinned = ?, updated_at = ? WHERE lab_run_id = ?")
+        .run(pinned ? 1 : 0, nowIso(), labRunId);
+    }
+  }
+
+  setAttemptPinned(attemptId: string, pinned = true): void {
+    const existing = this.db
+      .prepare("SELECT attempt_id FROM run_attempts WHERE attempt_id = ?")
+      .get(attemptId) as { attempt_id: string } | undefined;
+    if (!existing) {
+      throw new NotFoundError(`Nie znaleziono próby '${attemptId}'.`);
+    }
+    if (this.hasTableColumn("run_attempts", "pinned")) {
+      this.db
+        .prepare("UPDATE run_attempts SET pinned = ?, updated_at = ? WHERE attempt_id = ?")
+        .run(pinned ? 1 : 0, nowIso(), attemptId);
+    }
+  }
+
+  listTerminalAttemptsForRetentionGc(): RetentionGcAttemptCandidateRow[] {
+    const hasAttemptPinned = this.hasTableColumn("run_attempts", "pinned");
+    const hasRunPinned = this.hasTableColumn("lab_runs", "pinned");
+    const attemptPinnedExpr = hasAttemptPinned ? "COALESCE(a.pinned, 0)" : "0";
+    const runPinnedExpr = hasRunPinned ? "COALESCE(r.pinned, 0)" : "0";
+
+    const rows = this.db
+      .prepare(
+        `SELECT
+           a.attempt_id,
+           a.lab_run_id,
+           a.scenario_id,
+           COALESCE(s.catalog_tier, 'exploratory') AS catalog_tier,
+           (${attemptPinnedExpr} = 1 OR ${runPinnedExpr} = 1) AS is_pinned,
+           EXISTS (
+             SELECT 1 FROM github_issue_links ghl
+              WHERE ghl.state = 'open'
+                AND (
+                  ghl.last_lab_run_id = r.lab_run_id
+                  OR (r.github_issue_number IS NOT NULL AND ghl.scenario_id = r.scenario_id AND ghl.issue_number = r.github_issue_number)
+                  OR (ghl.scenario_id = r.scenario_id AND ghl.profile = r.requested_profile)
+                )
+           ) AS has_open_github_issue,
+           (
+             EXISTS (SELECT 1 FROM attempt_artifacts art WHERE art.attempt_id = a.attempt_id)
+             OR EXISTS (SELECT 1 FROM attempt_logs lg WHERE lg.attempt_id = a.attempt_id)
+           ) AS has_artifacts_or_logs,
+           EXISTS (
+             SELECT 1 FROM attempt_events ev
+              WHERE ev.attempt_id = a.attempt_id
+                AND ev.event_type = 'attempt.retention_purged'
+           ) AS already_purged,
+           a.finished_at,
+           a.updated_at,
+           a.created_at
+         FROM run_attempts a
+         JOIN lab_runs r ON r.lab_run_id = a.lab_run_id
+         JOIN scenarios s ON s.scenario_id = a.scenario_id
+         WHERE a.status IN ('completed', 'failed', 'cancelled')
+           AND r.status IN ('completed', 'cancelled')
+         ORDER BY a.created_at ASC, a.attempt_id ASC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    return rows.map((row) => ({
+      attempt_id: String(row.attempt_id),
+      lab_run_id: String(row.lab_run_id),
+      scenario_id: String(row.scenario_id),
+      catalog_tier: isCatalogTier(row.catalog_tier) ? row.catalog_tier : "exploratory",
+      pinned: Number(row.is_pinned) === 1,
+      has_open_github_issue: Number(row.has_open_github_issue) === 1,
+      has_artifacts_or_logs: Number(row.has_artifacts_or_logs) === 1,
+      already_purged: Number(row.already_purged) === 1,
+      finished_at:
+        row.finished_at === null || row.finished_at === undefined ? null : String(row.finished_at),
+      updated_at: String(row.updated_at),
+      created_at: String(row.created_at),
+    }));
+  }
+
+  purgeAttemptArtifactsAndLogsForRetentionGc(attemptId: string, diskDeletedBytes: number): number {
+    this.liveFrames.delete(attemptId);
+    return this.runInTransaction(() => {
+      const attemptRow = this.db
+        .prepare("SELECT lab_run_id FROM run_attempts WHERE attempt_id = ?")
+        .get(attemptId) as { lab_run_id: string } | undefined;
+      if (!attemptRow) return 0;
+
+      const logSizeRow = this.db
+        .prepare("SELECT COALESCE(SUM(LENGTH(CAST(line AS BLOB))), 0) AS total_bytes FROM attempt_logs WHERE attempt_id = ?")
+        .get(attemptId) as { total_bytes: number } | undefined;
+      const logBytes = Number(logSizeRow?.total_bytes ?? 0);
+
+      this.db.prepare("DELETE FROM attempt_artifacts WHERE attempt_id = ?").run(attemptId);
+      this.db.prepare("DELETE FROM attempt_logs WHERE attempt_id = ?").run(attemptId);
+
+      this.appendEventInternal({
+        lab_run_id: attemptRow.lab_run_id,
+        attempt_id: attemptId,
+        level: "info",
+        source: "portal",
+        event_type: "attempt.retention_purged",
+        message: `Zrotowano artefakty i logi próby ${attemptId} (zwolniono ${diskDeletedBytes + logBytes} B; zachowano metryki numeryczne).`,
+        payload: {
+          disk_deleted_bytes: diskDeletedBytes,
+          log_deleted_bytes: logBytes,
+        },
+      });
+
+      return logBytes;
+    });
+  }
+
+  private getMaxRunAttemptRowIdInternal(): number {
+    const row = this.db
+      .prepare("SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM run_attempts")
+      .get() as { max_rowid: number } | undefined;
+    return Number(row?.max_rowid ?? 0);
+  }
+
+  private hydrateGpuQuarantineStateFromAuditLog(): void {
+    this.gpuHardwareFailureStreaks.clear();
+    this.quarantinedGpus.clear();
+    this.evaluatedGpuHardwareFaultAttempts.clear();
+    this.gpuStreakResetRowIdByKey.clear();
+    this.gpuStreakResetAtByKey.clear();
+    const rows = this.db
+      .prepare(
+        `SELECT action, target_id, metadata_json, created_at
+           FROM security_audit_log
+          WHERE target_type = 'gpu_device'
+          ORDER BY audit_id ASC`,
+      )
+      .all() as Array<{
+      action: string;
+      target_id: string | null;
+      metadata_json: string;
+      created_at: string;
+    }>;
+
+    for (const row of rows) {
+      const meta = parsePlainJsonObject(row.metadata_json);
+      const rawUuid =
+        (typeof meta.gpu_uuid === "string" && meta.gpu_uuid.trim()) ||
+        (typeof row.target_id === "string" && row.target_id.trim()) ||
+        "";
+      if (!rawUuid) continue;
+      const key = rawUuid.toLowerCase();
+      const nodeId = typeof meta.node_id === "string" && meta.node_id.trim() ? meta.node_id.trim() : null;
+      const attemptId =
+        typeof meta.attempt_id === "string" && meta.attempt_id.trim() ? meta.attempt_id.trim() : null;
+      const hwError =
+        typeof meta.hardware_error === "string" && meta.hardware_error.trim()
+          ? meta.hardware_error.trim()
+          : typeof meta.last_error === "string" && meta.last_error.trim()
+            ? meta.last_error.trim()
+            : "GPU hardware fault";
+
+      if (row.action === "gpu.hardware_failure") {
+        let streak = this.gpuHardwareFailureStreaks.get(key);
+        if (!streak) {
+          streak = {
+            gpu_uuid: rawUuid,
+            node_id: nodeId,
+            count: 0,
+            last_error: hwError,
+            last_attempt_id: attemptId,
+            counted_attempts: new Set<string>(),
+          };
+          this.gpuHardwareFailureStreaks.set(key, streak);
+        }
+        streak.gpu_uuid = rawUuid;
+        if (nodeId) streak.node_id = nodeId;
+        streak.count =
+          typeof meta.consecutive_failures === "number" && Number.isFinite(meta.consecutive_failures)
+            ? Math.max(1, Math.trunc(meta.consecutive_failures))
+            : streak.count + 1;
+        streak.last_error = hwError;
+        if (attemptId) {
+          streak.last_attempt_id = attemptId;
+          streak.counted_attempts.add(attemptId);
+          this.evaluatedGpuHardwareFaultAttempts.add(`${key}::${attemptId}`);
+        }
+      } else if (row.action === "gpu.hardware_healthy") {
+        if (!this.quarantinedGpus.has(key)) {
+          this.gpuHardwareFailureStreaks.delete(key);
+        }
+        this.gpuStreakResetAtByKey.set(key, row.created_at);
+        if (
+          typeof meta.reset_at_attempt_rowid === "number" &&
+          Number.isFinite(meta.reset_at_attempt_rowid)
+        ) {
+          this.gpuStreakResetRowIdByKey.set(key, Math.trunc(meta.reset_at_attempt_rowid));
+        }
+      } else if (row.action === "gpu.quarantined") {
+        const streak = this.gpuHardwareFailureStreaks.get(key);
+        const count =
+          typeof meta.consecutive_failures === "number" && Number.isFinite(meta.consecutive_failures)
+            ? Math.max(1, Math.trunc(meta.consecutive_failures))
+            : (streak?.count ?? 3);
+        this.quarantinedGpus.set(key, {
+          gpu_uuid: rawUuid,
+          node_id: nodeId ?? streak?.node_id ?? null,
+          consecutive_failures: count,
+          last_error: hwError,
+          quarantined_at:
+            typeof meta.quarantined_at === "string" && meta.quarantined_at.trim()
+              ? meta.quarantined_at.trim()
+              : row.created_at,
+          last_attempt_id: attemptId ?? streak?.last_attempt_id ?? null,
+        });
+      } else if (row.action === "gpu.unquarantined") {
+        this.quarantinedGpus.delete(key);
+        this.gpuHardwareFailureStreaks.delete(key);
+        this.gpuStreakResetAtByKey.set(key, row.created_at);
+        if (
+          typeof meta.reset_at_attempt_rowid === "number" &&
+          Number.isFinite(meta.reset_at_attempt_rowid)
+        ) {
+          this.gpuStreakResetRowIdByKey.set(key, Math.trunc(meta.reset_at_attempt_rowid));
+        }
+      }
+    }
+  }
+
+  listQuarantinedGpus(): GpuQuarantineRecord[] {
+    return Array.from(this.quarantinedGpus.values()).sort((a, b) =>
+      a.gpu_uuid.localeCompare(b.gpu_uuid),
+    );
+  }
+
+  isGpuQuarantined(gpuUuid: string): boolean {
+    if (typeof gpuUuid !== "string" || !gpuUuid.trim()) return false;
+    return this.quarantinedGpus.has(gpuUuid.trim().toLowerCase());
+  }
+
+  clearGpuQuarantine(gpuUuid: string, actor = "admin", audit?: SecurityAuditContext): boolean {
+    const trimmed = typeof gpuUuid === "string" ? gpuUuid.trim() : "";
+    if (!trimmed) return false;
+    const key = trimmed.toLowerCase();
+    const existing = this.quarantinedGpus.get(key);
+    if (!existing) return false;
+    this.runInTransaction(() => {
+      const resetRowId = this.getMaxRunAttemptRowIdInternal();
+      this.quarantinedGpus.delete(key);
+      this.gpuHardwareFailureStreaks.delete(key);
+      const entry = this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? actor,
+        action: "gpu.unquarantined",
+        target_type: "gpu_device",
+        target_id: existing.gpu_uuid,
+        ip_address: audit?.ip_address ?? null,
+        metadata: {
+          gpu_uuid: existing.gpu_uuid,
+          node_id: existing.node_id,
+          reset_at_attempt_rowid: resetRowId,
+        },
+      });
+      this.gpuStreakResetRowIdByKey.set(key, resetRowId);
+      this.gpuStreakResetAtByKey.set(key, entry.created_at);
+    });
+    return true;
+  }
+
+  private detectAttemptHardwareFaultInternal(attemptId: string): string | null {
+    const events = this.db
+      .prepare(
+        `SELECT message FROM attempt_events
+          WHERE attempt_id = ?
+          ORDER BY seq DESC
+          LIMIT 20`,
+      )
+      .all(attemptId) as Array<{ message: string }>;
+    for (const ev of events) {
+      const m = ev.message.match(GPU_HARDWARE_FAULT_RE);
+      if (m?.[0]) return m[0].trim().slice(0, 240);
+    }
+
+    const logs = this.db
+      .prepare(
+        `SELECT line FROM attempt_logs
+          WHERE attempt_id = ?
+          ORDER BY log_id DESC
+          LIMIT 60`,
+      )
+      .all(attemptId) as Array<{ line: string }>;
+    for (const lg of logs) {
+      const m = lg.line.match(GPU_HARDWARE_FAULT_RE);
+      if (m?.[0]) return m[0].trim().slice(0, 240);
+    }
+
+    const attemptRow = this.db
+      .prepare("SELECT result_json FROM run_attempts WHERE attempt_id = ?")
+      .get(attemptId) as { result_json: string | null } | undefined;
+    if (attemptRow?.result_json) {
+      const m = attemptRow.result_json.match(GPU_HARDWARE_FAULT_RE);
+      if (m?.[0]) return m[0].trim().slice(0, 240);
+    }
+
+    return null;
+  }
+
+  recordGpuHardwareOutcome(input: {
+    gpu_uuid: string;
+    node_id?: string | null;
+    attempt_id?: string | null;
+    hardware_error?: string | null;
+    threshold?: number;
+    force_new_strike?: boolean;
+  }): {
+    gpu_uuid: string;
+    consecutive_failures: number;
+    quarantined: boolean;
+    newly_quarantined: boolean;
+    quarantine_record: GpuQuarantineRecord | null;
+  } {
+    const rawUuid = typeof input.gpu_uuid === "string" ? input.gpu_uuid.trim() : "";
+    if (!rawUuid) {
+      throw new ValidationError("Pole gpu_uuid jest wymagane do śledzenia stanu karty GPU.");
+    }
+    const key = rawUuid.toLowerCase();
+    const nodeId =
+      typeof input.node_id === "string" && input.node_id.trim().length > 0 ? input.node_id.trim() : null;
+    const attemptId =
+      typeof input.attempt_id === "string" && input.attempt_id.trim().length > 0
+        ? input.attempt_id.trim()
+        : null;
+    const hwError =
+      typeof input.hardware_error === "string" && input.hardware_error.trim().length > 0
+        ? input.hardware_error.trim().slice(0, 500)
+        : null;
+    const threshold =
+      typeof input.threshold === "number" && Number.isFinite(input.threshold) && input.threshold >= 1
+        ? Math.trunc(input.threshold)
+        : 3;
+
+    return this.runInTransaction(() => {
+      if (!hwError) {
+        const existingQuarantine = this.quarantinedGpus.get(key) ?? null;
+        if (existingQuarantine) {
+          return {
+            gpu_uuid: existingQuarantine.gpu_uuid,
+            consecutive_failures: existingQuarantine.consecutive_failures,
+            quarantined: true,
+            newly_quarantined: false,
+            quarantine_record: existingQuarantine,
+          };
+        }
+        const prevStreak = this.gpuHardwareFailureStreaks.get(key);
+        if (prevStreak && prevStreak.count > 0) {
+          const resetRowId = this.getMaxRunAttemptRowIdInternal();
+          this.gpuHardwareFailureStreaks.delete(key);
+          const entry = this.appendSecurityAuditLog({
+            actor_kind: "system",
+            actor_id: "reconcile-supervisor",
+            action: "gpu.hardware_healthy",
+            target_type: "gpu_device",
+            target_id: prevStreak.gpu_uuid,
+            metadata: {
+              gpu_uuid: prevStreak.gpu_uuid,
+              node_id: nodeId ?? prevStreak.node_id,
+              attempt_id: attemptId,
+              reset_at_attempt_rowid: resetRowId,
+            },
+          });
+          this.gpuStreakResetRowIdByKey.set(key, resetRowId);
+          this.gpuStreakResetAtByKey.set(key, entry.created_at);
+        }
+        return {
+          gpu_uuid: rawUuid,
+          consecutive_failures: 0,
+          quarantined: false,
+          newly_quarantined: false,
+          quarantine_record: null,
+        };
+      }
+
+      let streak = this.gpuHardwareFailureStreaks.get(key);
+      if (!streak) {
+        streak = {
+          gpu_uuid: rawUuid,
+          node_id: nodeId,
+          count: 0,
+          last_error: hwError,
+          last_attempt_id: attemptId,
+          counted_attempts: new Set<string>(),
+        };
+        this.gpuHardwareFailureStreaks.set(key, streak);
+      }
+      if (nodeId) {
+        streak.node_id = nodeId;
+      }
+
+      const alreadyCountedForAttempt =
+        !input.force_new_strike &&
+        attemptId !== null &&
+        (streak.counted_attempts.has(attemptId) ||
+          this.evaluatedGpuHardwareFaultAttempts.has(`${key}::${attemptId}`));
+
+      if (!alreadyCountedForAttempt) {
+        streak.count += 1;
+        streak.last_error = hwError;
+        if (attemptId) {
+          streak.last_attempt_id = attemptId;
+          streak.counted_attempts.add(attemptId);
+          this.evaluatedGpuHardwareFaultAttempts.add(`${key}::${attemptId}`);
+        }
+        this.appendSecurityAuditLog({
+          actor_kind: "system",
+          actor_id: "reconcile-supervisor",
+          action: "gpu.hardware_failure",
+          target_type: "gpu_device",
+          target_id: streak.gpu_uuid,
+          metadata: {
+            gpu_uuid: streak.gpu_uuid,
+            node_id: streak.node_id,
+            attempt_id: attemptId,
+            consecutive_failures: streak.count,
+            hardware_error: hwError,
+          },
+        });
+      }
+
+      let newlyQuarantined = false;
+      let quarantineRecord = this.quarantinedGpus.get(key) ?? null;
+      if (!quarantineRecord && streak.count >= threshold) {
+        const quarantinedAt = nowIso();
+        quarantineRecord = {
+          gpu_uuid: streak.gpu_uuid,
+          node_id: streak.node_id,
+          consecutive_failures: streak.count,
+          last_error: streak.last_error,
+          quarantined_at: quarantinedAt,
+          last_attempt_id: streak.last_attempt_id,
+        };
+        this.quarantinedGpus.set(key, quarantineRecord);
+        newlyQuarantined = true;
+        this.appendSecurityAuditLog({
+          actor_kind: "system",
+          actor_id: "reconcile-supervisor",
+          action: "gpu.quarantined",
+          target_type: "gpu_device",
+          target_id: streak.gpu_uuid,
+          metadata: {
+            gpu_uuid: quarantineRecord.gpu_uuid,
+            node_id: quarantineRecord.node_id,
+            attempt_id: quarantineRecord.last_attempt_id,
+            consecutive_failures: quarantineRecord.consecutive_failures,
+            last_error: quarantineRecord.last_error,
+            quarantined_at: quarantinedAt,
+          },
+        });
+        this.emitStream("worker.updated", {
+          kind: "gpu.quarantined",
+          quarantine: quarantineRecord,
+        });
+      } else if (quarantineRecord && !alreadyCountedForAttempt) {
+        quarantineRecord = {
+          ...quarantineRecord,
+          consecutive_failures: streak.count,
+          last_error: streak.last_error,
+          last_attempt_id: streak.last_attempt_id,
+        };
+        this.quarantinedGpus.set(key, quarantineRecord);
+      }
+
+      return {
+        gpu_uuid: streak.gpu_uuid,
+        consecutive_failures: streak.count,
+        quarantined: Boolean(quarantineRecord),
+        newly_quarantined: newlyQuarantined,
+        quarantine_record: quarantineRecord,
+      };
+    });
+  }
+
+  confirmProvisionerReconcileClean(
+    attemptId: string,
+    input: ConfirmProvisionerReconcileCleanInput,
+  ): ConfirmProvisionerReconcileCleanResult {
+    const trimmedAttemptId = typeof attemptId === "string" ? attemptId.trim() : "";
+    if (!trimmedAttemptId) {
+      throw new ValidationError("Identyfikator attempt_id jest wymagany.");
+    }
+
+    const attempt = this.db
+      .prepare("SELECT * FROM run_attempts WHERE attempt_id = ?")
+      .get(trimmedAttemptId) as Record<string, unknown> | undefined;
+    if (!attempt) {
+      throw new NotFoundError(`Nie znaleziono próby '${trimmedAttemptId}'.`);
+    }
+
+    const reservations = this.db
+      .prepare(
+        `SELECT reservation_id, resource_kind, node_id, gpu_uuid, gpu_model, status
+           FROM resource_reservations
+          WHERE attempt_id = ?
+          ORDER BY acquired_at ASC`,
+      )
+      .all(trimmedAttemptId) as Array<{
+      reservation_id: string;
+      resource_kind: ResourceReservationRecord["resource_kind"];
+      node_id: string | null;
+      gpu_uuid: string | null;
+      gpu_model: string | null;
+      status: string;
+    }>;
+
+    const heldGpuRes =
+      reservations.find((r) => r.gpu_uuid !== null && r.status === "held_reconciling") ??
+      reservations.find((r) => r.gpu_uuid !== null) ??
+      null;
+
+    const reservedGpuUuid =
+      heldGpuRes?.gpu_uuid ??
+      (typeof attempt.allocated_gpu_uuid === "string" && attempt.allocated_gpu_uuid.trim()
+        ? attempt.allocated_gpu_uuid.trim()
+        : null);
+    const requestedGpuUuid =
+      typeof input.gpu_uuid === "string" && input.gpu_uuid.trim().length > 0
+        ? input.gpu_uuid.trim()
+        : null;
+
+    if (
+      reservedGpuUuid &&
+      requestedGpuUuid &&
+      reservedGpuUuid.toLowerCase() !== requestedGpuUuid.toLowerCase()
+    ) {
+      throw new ConflictError(
+        `Potwierdzenie dotyczy innej karty GPU ('${requestedGpuUuid}') niż zarezerwowana przez próbę ('${reservedGpuUuid}').`,
+        "GPU_UUID_MISMATCH",
+      );
+    }
+
+    const effectiveGpuUuid = reservedGpuUuid ?? requestedGpuUuid;
+    const effectiveNodeId =
+      (typeof input.node_id === "string" && input.node_id.trim().length > 0
+        ? input.node_id.trim()
+        : null) ??
+      heldGpuRes?.node_id ??
+      (typeof attempt.allocated_node_id === "string" && attempt.allocated_node_id.trim()
+        ? attempt.allocated_node_id.trim()
+        : null);
+
+    const explicitHardwareError =
+      typeof input.hardware_error === "string" && input.hardware_error.trim().length > 0
+        ? input.hardware_error.trim()
+        : null;
+    const detectedHardwareError =
+      explicitHardwareError ?? this.detectAttemptHardwareFaultInternal(trimmedAttemptId);
+
+    if (input.zero_active_compute_pids !== true) {
+      if (effectiveGpuUuid && detectedHardwareError) {
+        this.recordGpuHardwareOutcome({
+          gpu_uuid: effectiveGpuUuid,
+          node_id: effectiveNodeId,
+          attempt_id: trimmedAttemptId,
+          hardware_error: detectedHardwareError,
+          force_new_strike: true,
+        });
+      }
+      const pidsList =
+        Array.isArray(input.active_compute_pids) && input.active_compute_pids.length > 0
+          ? ` (aktywne PID: ${input.active_compute_pids.join(", ")})`
+          : "";
+      throw new ConflictError(
+        `Odmowa zwolnienia rezerwacji held_reconciling dla próby '${trimmedAttemptId}': wymagane zero_active_compute_pids === true${pidsList}.`,
+        "GPU_COMPUTE_PIDS_ACTIVE",
+      );
+    }
+
+    let hwOutcome = {
+      gpu_uuid: effectiveGpuUuid ?? "",
+      consecutive_failures: 0,
+      quarantined: effectiveGpuUuid ? this.isGpuQuarantined(effectiveGpuUuid) : false,
+      newly_quarantined: false,
+      quarantine_record: effectiveGpuUuid
+        ? (this.quarantinedGpus.get(effectiveGpuUuid.toLowerCase()) ?? null)
+        : null,
+    };
+
+    if (effectiveGpuUuid) {
+      hwOutcome = this.recordGpuHardwareOutcome({
+        gpu_uuid: effectiveGpuUuid,
+        node_id: effectiveNodeId,
+        attempt_id: trimmedAttemptId,
+        hardware_error: detectedHardwareError,
+      });
+    }
+
+    const attemptStatus = String(attempt.status);
+    const hasHeldReservation = reservations.some((r) => r.status === "held_reconciling");
+    let run: LabRunRecord;
+    let released = false;
+    let alreadyReconciled = false;
+
+    if (attemptStatus === "reconciling") {
+      const actorId = `provisioner:${effectiveNodeId ?? "host"}`;
+      run = this.reconcileAttempt(
+        trimmedAttemptId,
+        {
+          confirmed_target_state: "stopped",
+          actor: actorId,
+          actor_role: "operator",
+          target_execution_id: input.target_execution_id ?? undefined,
+          note:
+            input.note ??
+            (detectedHardwareError
+              ? `Auto-reconcile (nvidia-smi zero compute PIDs; hardware fault: ${detectedHardwareError})`
+              : "Auto-reconcile: nvidia-smi potwierdziło zero aktywnych procesów obliczeniowych"),
+        },
+        { actor_kind: "system", actor_id: actorId },
+      );
+      released = true;
+    } else if (hasHeldReservation) {
+      const now = nowIso();
+      this.runInTransaction(() => {
+        this.db
+          .prepare(
+            `UPDATE resource_reservations
+                SET status = 'released', released_at = ?
+              WHERE attempt_id = ? AND status = 'held_reconciling'`,
+          )
+          .run(now, trimmedAttemptId);
+        this.appendSecurityAuditLog({
+          actor_kind: "system",
+          actor_id: `provisioner:${effectiveNodeId ?? "host"}`,
+          action: "attempt.reconciled",
+          target_type: "run_attempt",
+          target_id: trimmedAttemptId,
+          metadata: {
+            lab_run_id: String(attempt.lab_run_id),
+            gpu_uuid: effectiveGpuUuid,
+            zero_active_compute_pids: true,
+          },
+        });
+      });
+      const loaded = this.getRun(String(attempt.lab_run_id));
+      if (!loaded) {
+        throw new NotFoundError(`Nie znaleziono uruchomienia '${String(attempt.lab_run_id)}'.`);
+      }
+      run = loaded;
+      released = true;
+    } else if (
+      attemptStatus === "completed" ||
+      attemptStatus === "failed" ||
+      attemptStatus === "cancelled"
+    ) {
+      const loaded = this.getRun(String(attempt.lab_run_id));
+      if (!loaded) {
+        throw new NotFoundError(`Nie znaleziono uruchomienia '${String(attempt.lab_run_id)}'.`);
+      }
+      run = loaded;
+      alreadyReconciled = true;
+    } else {
+      throw new ConflictError(
+        `Próba '${trimmedAttemptId}' nie znajduje się w stanie uzgadniania (bieżący stan: '${attemptStatus}').`,
+        "ATTEMPT_NOT_RECONCILING",
+      );
+    }
+
+    return {
+      attempt_id: trimmedAttemptId,
+      lab_run_id: String(attempt.lab_run_id),
+      released,
+      already_reconciled: alreadyReconciled,
+      gpu_uuid: effectiveGpuUuid,
+      node_id: effectiveNodeId,
+      consecutive_hardware_failures: hwOutcome.consecutive_failures,
+      gpu_quarantined: hwOutcome.quarantined,
+      newly_quarantined: hwOutcome.newly_quarantined,
+      quarantine_record: hwOutcome.quarantine_record,
+      run,
+    };
+  }
+
+  listHeldReconcilingReservations(): HeldReconcilingReservationRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT
+           r.reservation_id,
+           r.attempt_id,
+           a.lab_run_id,
+           r.environment_id,
+           r.resource_kind,
+           r.node_id,
+           a.allocated_node_id,
+           COALESCE(r.gpu_uuid, a.allocated_gpu_uuid) AS effective_gpu_uuid,
+           COALESCE(r.gpu_model, a.allocated_gpu_model) AS effective_gpu_model,
+           r.holder_worker_id,
+           a.target_execution_id,
+           COALESCE(a.requested_commit_sha, a.target_commit) AS effective_commit_sha
+         FROM resource_reservations r
+         JOIN run_attempts a ON a.attempt_id = r.attempt_id
+         WHERE r.status = 'held_reconciling'
+         ORDER BY r.acquired_at ASC, r.reservation_id ASC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    return rows.map((row) => ({
+      reservation_id: String(row.reservation_id),
+      attempt_id: String(row.attempt_id),
+      lab_run_id: String(row.lab_run_id),
+      environment_id: String(row.environment_id),
+      resource_kind: String(row.resource_kind) as ResourceReservationRecord["resource_kind"],
+      node_id: row.node_id === null || row.node_id === undefined ? null : String(row.node_id),
+      allocated_node_id:
+        row.allocated_node_id === null || row.allocated_node_id === undefined
+          ? null
+          : String(row.allocated_node_id),
+      gpu_uuid:
+        row.effective_gpu_uuid === null || row.effective_gpu_uuid === undefined
+          ? null
+          : String(row.effective_gpu_uuid),
+      gpu_model:
+        row.effective_gpu_model === null || row.effective_gpu_model === undefined
+          ? null
+          : String(row.effective_gpu_model),
+      holder_worker_id: String(row.holder_worker_id),
+      target_execution_id:
+        row.target_execution_id === null || row.target_execution_id === undefined
+          ? null
+          : String(row.target_execution_id),
+      requested_commit_sha:
+        row.effective_commit_sha === null || row.effective_commit_sha === undefined
+          ? null
+          : String(row.effective_commit_sha),
+    }));
+  }
+
+  hasActiveReconcileProvisionJob(attemptId: string, gpuUuid?: string | null): boolean {
+    const trimmedAttemptId = typeof attemptId === "string" ? attemptId.trim() : "";
+    if (trimmedAttemptId) {
+      const direct = this.db
+        .prepare(
+          `SELECT 1 FROM provision_jobs
+            WHERE lane = 'reconcile'
+              AND status IN ('queued', 'claimed')
+              AND attempt_id = ?
+            LIMIT 1`,
+        )
+        .get(trimmedAttemptId);
+      if (direct) return true;
+    }
+
+    const normalizedGpu =
+      typeof gpuUuid === "string" && gpuUuid.trim().length > 0 ? gpuUuid.trim().toLowerCase() : null;
+    if (!normalizedGpu && !trimmedAttemptId) {
+      return false;
+    }
+
+    const activeRows = this.db
+      .prepare(
+        `SELECT attempt_id, payload_json
+           FROM provision_jobs
+          WHERE lane = 'reconcile'
+            AND status IN ('queued', 'claimed')`,
+      )
+      .all() as Array<{ attempt_id: string | null; payload_json: string }>;
+
+    for (const row of activeRows) {
+      const payload = parsePlainJsonObject(row.payload_json);
+      if (
+        trimmedAttemptId &&
+        (row.attempt_id === trimmedAttemptId || payload.attempt_id === trimmedAttemptId)
+      ) {
+        return true;
+      }
+      if (
+        normalizedGpu &&
+        typeof payload.gpu_uuid === "string" &&
+        payload.gpu_uuid.trim().toLowerCase() === normalizedGpu
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  listRecentMasterRunOutcomes(limit = 5): Array<{
+    readonly lab_run_id: string;
+    readonly scenario_id: string;
+    readonly status: string;
+    readonly verdict: Verdict | null;
+    readonly updated_at: string;
+  }> {
+    const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT lab_run_id, scenario_id, status, verdict, updated_at
+           FROM lab_runs
+          WHERE status IN ('completed', 'reconciling')
+            AND verdict IS NOT NULL
+            AND (
+              target_checkout = 'master'
+              OR requested_ref IN ('master', 'refs/heads/master', 'origin/master')
+              OR requested_target_kind = 'latest_remote_master'
+            )
+          ORDER BY created_at DESC, rowid DESC
+          LIMIT ?`,
+      )
+      .all(safeLimit) as Array<Record<string, unknown>>;
+
+    return rows.map((row) => ({
+      lab_run_id: String(row.lab_run_id),
+      scenario_id: String(row.scenario_id),
+      status: String(row.status),
+      verdict: row.verdict === null || row.verdict === undefined ? null : (String(row.verdict) as Verdict),
+      updated_at: String(row.updated_at),
+    }));
+  }
+
+  listRecentGpuHardwareFaultAttempts(limit = 20): Array<{
+    readonly attempt_id: string;
+    readonly gpu_uuid: string;
+    readonly node_id: string | null;
+    readonly hardware_error: string;
+  }> {
+    const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT rowid AS attempt_rowid, attempt_id, allocated_gpu_uuid, allocated_node_id, updated_at
+           FROM run_attempts
+          WHERE allocated_gpu_uuid IS NOT NULL
+            AND status IN ('reconciling', 'failed')
+            AND verdict IN ('infra_error', 'timed_out', 'failed', 'incomplete')
+          ORDER BY updated_at DESC, rowid DESC
+          LIMIT ?`,
+      )
+      .all(safeLimit) as Array<{
+      attempt_rowid: number;
+      attempt_id: string;
+      allocated_gpu_uuid: string;
+      allocated_node_id: string | null;
+      updated_at: string;
+    }>;
+
+    const out: Array<{
+      readonly attempt_id: string;
+      readonly gpu_uuid: string;
+      readonly node_id: string | null;
+      readonly hardware_error: string;
+    }> = [];
+    for (const row of rows) {
+      const gpuKey = row.allocated_gpu_uuid.trim().toLowerCase();
+      if (this.evaluatedGpuHardwareFaultAttempts.has(`${gpuKey}::${row.attempt_id}`)) {
+        continue;
+      }
+      const resetRowId = this.gpuStreakResetRowIdByKey.get(gpuKey);
+      if (resetRowId !== undefined && Number(row.attempt_rowid) <= resetRowId) {
+        continue;
+      }
+      const resetAt = this.gpuStreakResetAtByKey.get(gpuKey);
+      if (resetRowId === undefined && resetAt !== undefined && row.updated_at < resetAt) {
+        continue;
+      }
+      const fault = this.detectAttemptHardwareFaultInternal(row.attempt_id);
+      if (fault) {
+        out.push({
+          attempt_id: row.attempt_id,
+          gpu_uuid: row.allocated_gpu_uuid,
+          node_id: row.allocated_node_id,
+          hardware_error: fault,
+        });
+      }
+    }
+    return out.reverse();
   }
 }
 
