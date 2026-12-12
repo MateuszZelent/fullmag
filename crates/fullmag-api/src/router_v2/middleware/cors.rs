@@ -87,6 +87,7 @@ pub(crate) fn cors_layer_with_origins(
         HeaderName::from_static("x-fullmag-api-instance"),
         HeaderName::from_static("x-fullmag-operator-token"),
         HeaderName::from_static("x-fullmag-compute-operator-token"),
+        HeaderName::from_static("x-fullmag-microlab-session"),
         HeaderName::from_static("x-fullmag-expected-observation-frame-id"),
         HeaderName::from_static("x-fullmag-expected-field-generation-id"),
         HeaderName::from_static("x-fullmag-expected-domain-generation-id"),
@@ -193,7 +194,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn default_cors_preflight_explicitly_allows_authorization_and_operator_token_headers() {
+    async fn default_cors_preflight_explicitly_allows_authentication_and_operator_headers() {
         let response = Router::new()
             .route("/v2/sessions", get(|| async { "ok" }))
             .layer(super::cors_layer())
@@ -205,7 +206,7 @@ mod tests {
                     .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
                     .header(
                         header::ACCESS_CONTROL_REQUEST_HEADERS,
-                        "authorization, x-fullmag-operator-token, content-type",
+                        "authorization, x-fullmag-operator-token, x-fullmag-microlab-session, content-type",
                     )
                     .body(Body::empty())
                     .unwrap(),
@@ -234,6 +235,7 @@ mod tests {
             "if-none-match",
             "accept",
             "x-fullmag-operator-token",
+            "x-fullmag-microlab-session",
             "x-fullmag-session-scope",
             "x-request-id",
             "x-fullmag-api-instance",

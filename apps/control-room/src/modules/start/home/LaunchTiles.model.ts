@@ -97,9 +97,8 @@ export const LAUNCH_TILES: readonly LaunchTile[] = [
   },
   {
     commandId: "start.connect-remote",
-    description:
-      "Connect directly to a remote Microlab or TCP/IP Fullmag API server without iframes.",
-    foot: "Microlab · HTTPS · Bearer",
+    description: "Connect to a Fullmag backend over HTTP or HTTPS.",
+    foot: "Direct · HTTP · HTTPS",
     icon: Globe,
     id: "remote",
     name: "Remote backend",

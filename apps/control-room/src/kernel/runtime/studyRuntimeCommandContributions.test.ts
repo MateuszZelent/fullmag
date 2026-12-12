@@ -53,6 +53,7 @@ import {
   consumePendingTabSessionReplacement,
 } from "../layout/tabRoutes";
 import { AuthoringHistoryController } from "../authoring/AuthoringHistoryController";
+import { microLabModule } from "../remote/microLabModule";
 import { remoteBackends } from "../remote/remoteBackends";
 import { ResourceInvalidationController } from "../resources/ResourceInvalidationController";
 import { SelectionController } from "../selection/SelectionController";
@@ -4088,6 +4089,7 @@ describe("study runtime command contributions", () => {
   it("cancels study.import-state and does not apply ui_state when switching remote -> local -> same remote during GET B/status", async () => {
     clearPendingTabSessionReplacement();
     remoteBackends.resetForTests();
+    microLabModule.setEnabled(true);
     const registry = registryWithStudyRuntimeCommands();
     const bus = new EventBus<KernelEventMap>();
     const layout = new LayoutController(bus);
@@ -4188,6 +4190,7 @@ describe("study runtime command contributions", () => {
       expect(resources.getRevision(PERSISTENCE_IMPORTS_PATH)).toBeNull();
     } finally {
       remoteBackends.resetForTests();
+      microLabModule.setEnabled(false);
       clearPendingTabSessionReplacement();
     }
   });
@@ -4195,6 +4198,7 @@ describe("study runtime command contributions", () => {
   it("cancels study.import-state and does not apply ui_state when switching local -> remote -> local during GET B/status", async () => {
     clearPendingTabSessionReplacement();
     remoteBackends.resetForTests();
+    microLabModule.setEnabled(true);
     const registry = registryWithStudyRuntimeCommands();
     const bus = new EventBus<KernelEventMap>();
     const layout = new LayoutController(bus);
@@ -4296,6 +4300,7 @@ describe("study runtime command contributions", () => {
       expect(resources.getRevision(PERSISTENCE_IMPORTS_PATH)).toBeNull();
     } finally {
       remoteBackends.resetForTests();
+      microLabModule.setEnabled(false);
       clearPendingTabSessionReplacement();
     }
   });

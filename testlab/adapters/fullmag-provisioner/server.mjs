@@ -735,9 +735,90 @@ function backendContainerHasGpu(containerName) {
   }
 }
 
-async function backendContainerMatchesCommit(containerName, _networkName, expectedCommitSha) {
-  if (!expectedCommitSha || !COMMIT_SHA_RE.test(expectedCommitSha)) return true;
-  if (!ALLOWED_BACKEND_CONTAINER_RE.test(containerName)) return false;
+const SOLVER_NEUTRAL_PREFIXES = [
+  "testlab/",
+  "docs/",
+  "public_docs/",
+  "wiki/",
+  ".agents/",
+  ".github/",
+  ".superpowers/",
+];
+const SOLVER_NEUTRAL_EXACT_FILES = new Set([
+  "AGENTS.md",
+  "CLAUDE.md",
+  "README.md",
+  "readme.md",
+  "CITATION.cff",
+  "CITATION.bib",
+  ".zenodo.json",
+  "SECURITY.md",
+  "NOTICE",
+  "LICENSE",
+]);
+
+export function isSolverNeutralRepoPath(rawPath) {
+  const normalized = String(rawPath || "").replace(/\\/g, "/").replace(/^\/+/, "").trim();
+  if (!normalized || normalized.includes("\0")) return false;
+  const segments = normalized.split("/");
+  if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) return false;
+  if (SOLVER_NEUTRAL_EXACT_FILES.has(normalized)) return true;
+  return SOLVER_NEUTRAL_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
+export function commitsHaveEquivalentSolverRuntime(
+  liveCommitSha,
+  expectedCommitSha,
+  { repoPath = mainRepo, listChangedFiles } = {},
+) {
+  const live = String(liveCommitSha || "").trim().toLowerCase();
+  const expected = String(expectedCommitSha || "").trim().toLowerCase();
+  if (!COMMIT_SHA_RE.test(live) || !COMMIT_SHA_RE.test(expected)) {
+    return { equivalent: false, exact: false, changedFiles: [], impactingFiles: [] };
+  }
+  if (live === expected) {
+    return { equivalent: true, exact: true, changedFiles: [], impactingFiles: [] };
+  }
+  let changedFiles;
+  try {
+    if (typeof listChangedFiles === "function") {
+      changedFiles = listChangedFiles(live, expected);
+    } else {
+      if (!repoPath) {
+        return { equivalent: false, exact: false, changedFiles: [], impactingFiles: [] };
+      }
+      const rawDiff = execFileSync(
+        "git",
+        ["-C", repoPath, "-c", "core.quotepath=false", "diff", "--name-only", `${live}..${expected}`, "--"],
+        { encoding: "utf8", timeout: 8000, stdio: ["ignore", "pipe", "ignore"] },
+      );
+      changedFiles = rawDiff
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+    }
+  } catch {
+    return { equivalent: false, exact: false, changedFiles: [], impactingFiles: [] };
+  }
+  if (!Array.isArray(changedFiles)) {
+    return { equivalent: false, exact: false, changedFiles: [], impactingFiles: [] };
+  }
+  const impactingFiles = changedFiles.filter((file) => !isSolverNeutralRepoPath(file));
+  return {
+    equivalent: impactingFiles.length === 0,
+    exact: false,
+    changedFiles,
+    impactingFiles,
+  };
+}
+
+async function backendContainerMatchesCommit(containerName, _networkName, expectedCommitSha, opts = {}) {
+  if (!expectedCommitSha || !COMMIT_SHA_RE.test(expectedCommitSha)) {
+    return { matches: true, exact: true, liveCommit: null, note: null };
+  }
+  if (!ALLOWED_BACKEND_CONTAINER_RE.test(containerName)) {
+    return { matches: false, exact: false, liveCommit: null, note: null };
+  }
   try {
     const raw = execFileSync(
       "docker",
@@ -750,10 +831,31 @@ async function backendContainerMatchesCommit(containerName, _networkName, expect
       ],
       { encoding: "utf8", timeout: 8000, stdio: ["ignore", "pipe", "ignore"] },
     ).trim().toLowerCase();
-    if (!raw) return true;
-    return raw.startsWith(expectedCommitSha.slice(0, 12).toLowerCase());
+    if (!raw) return { matches: true, exact: true, liveCommit: null, note: null };
+    if (raw.startsWith(expectedCommitSha.slice(0, 12).toLowerCase())) {
+      return { matches: true, exact: true, liveCommit: raw, note: null };
+    }
+    if (opts.allowEquivalent === false) {
+      return { matches: false, exact: false, liveCommit: raw, note: null };
+    }
+    const equiv = commitsHaveEquivalentSolverRuntime(raw, expectedCommitSha, {
+      repoPath: opts.repoPath || mainRepo,
+      listChangedFiles: opts.listChangedFiles,
+    });
+    if (equiv.equivalent) {
+      const sample = equiv.changedFiles.slice(0, 3).join(", ");
+      const more = equiv.changedFiles.length > 3 ? ` (+${equiv.changedFiles.length - 3})` : "";
+      const diffSummary = equiv.changedFiles.length > 0 ? `${sample}${more}` : "identyczne drzewo";
+      return {
+        matches: true,
+        exact: false,
+        liveCommit: raw,
+        note: `binaria z ${raw.slice(0, 12)} są równoważne ${expectedCommitSha.slice(0, 12)} (zmiany wyłącznie poza kodem solvera: ${diffSummary})`,
+      };
+    }
+    return { matches: false, exact: false, liveCommit: raw, note: null };
   } catch {
-    return false;
+    return { matches: false, exact: false, liveCommit: null, note: null };
   }
 }
 
@@ -766,19 +868,44 @@ export async function canReuseBackendContainer({
   checkCommit = backendContainerMatchesCommit,
 }) {
   if (!target?.running || !backendContainer || !target.backend_healthy) {
-    return { reusable: false, reason: "kontener backendu nie jest zdrowy (healthy)" };
+    return {
+      reusable: false,
+      reason: "kontener backendu nie jest zdrowy (healthy)",
+      note: null,
+      liveCommit: null,
+      exact: false,
+    };
   }
   if (gpuAccess === "required" && !checkGpu(backendContainer)) {
-    return { reusable: false, reason: "kontener backendu nie ma podpiętego GPU (--gpu-access required)" };
+    return {
+      reusable: false,
+      reason: "kontener backendu nie ma podpiętego GPU (--gpu-access required)",
+      note: null,
+      liveCommit: null,
+      exact: false,
+    };
   }
-  const commitOk = await checkCommit(backendContainer, frontendNetwork, target.commit_sha);
+  const commitCheck = await checkCommit(backendContainer, frontendNetwork, target.commit_sha, {
+    repoPath: target.path || mainRepo,
+    allowEquivalent: !target.dirty,
+  });
+  const commitOk = typeof commitCheck === "boolean" ? commitCheck : Boolean(commitCheck?.matches);
+  const commitNote = typeof commitCheck === "object" && commitCheck ? (commitCheck.note ?? null) : null;
+  const liveCommit =
+    typeof commitCheck === "object" && commitCheck && typeof commitCheck.liveCommit === "string"
+      ? commitCheck.liveCommit.trim().toLowerCase()
+      : null;
+  const exactMatch = typeof commitCheck === "boolean" ? commitCheck : Boolean(commitCheck?.exact);
   if (!commitOk) {
     return {
       reusable: false,
       reason: `binaria w kontenerze ${backendContainer} nie odpowiadają docelowemu commitowi ${String(target.commit_sha || "").slice(0, 12)}`,
+      note: null,
+      liveCommit,
+      exact: false,
     };
   }
-  return { reusable: true, reason: null };
+  return { reusable: true, reason: null, note: commitNote, liveCommit, exact: exactMatch };
 }
 
 function buildEphemeralDir(attemptId) {
@@ -1814,6 +1941,8 @@ async function executeBuildUpOrExecJob(job, ctx) {
     );
 
     let reused = false;
+    let verifiedBinaryCommitSha = null;
+    let solverEquivalentCheckoutSha = null;
     let frontendPort = target.frontend_port;
     let frontendContainer = target.frontend_container;
     let backendContainer = target.backend_container;
@@ -1833,8 +1962,13 @@ async function executeBuildUpOrExecJob(job, ctx) {
         });
         if (reuseCheck.reusable) {
           reused = true;
+          verifiedBinaryCommitSha = reuseCheck.liveCommit ?? null;
+          if (!reuseCheck.exact && !target.dirty && verifiedBinaryCommitSha && target.commit_sha) {
+            solverEquivalentCheckoutSha = String(target.commit_sha).trim().toLowerCase();
+          }
+          const equivNote = reuseCheck.note ? ` (${reuseCheck.note})` : "";
           pushLog(
-            `[PROVISIONER] Tryb headless — ponowne użycie zdrowego backendu ${backendContainer} w grupie ${target.compose_project}.`,
+            `[PROVISIONER] Tryb headless — ponowne użycie zdrowego backendu ${backendContainer} w grupie ${target.compose_project}${equivNote}.`,
             "build",
           );
         } else {
@@ -1971,6 +2105,8 @@ async function executeBuildUpOrExecJob(job, ctx) {
       target_url: targetUrl,
       backend_api_url: backendApiUrl,
       reused_running_group: reused,
+      binary_commit_sha: verifiedBinaryCommitSha,
+      solver_equivalent_checkout_sha: solverEquivalentCheckoutSha,
       backend_container: backendContainer ?? null,
       ephemeral_dir: ephemeralDir,
       results_dir: ephemeralDir ? `${ephemeralDir}/results` : null,

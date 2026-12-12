@@ -2,6 +2,8 @@
 
 import { useRef, type KeyboardEvent, type Ref } from "react";
 
+import { useMicroLabEnabled } from "@/kernel/remote/microLabModule";
+
 import type { StartSection } from "../model/startScreenState";
 
 import { RAIL_SECTIONS } from "./StartRail.model";
@@ -17,16 +19,18 @@ export function StartRail({
   ref,
   section,
 }: StartRailProps) {
+  const microLabEnabled = useMicroLabEnabled();
+  const sections = RAIL_SECTIONS.filter((entry) => entry.id !== "microlab" || microLabEnabled);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   // One tab stop for the whole rail: arrows move focus, Enter or click navigates.
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-    const last = RAIL_SECTIONS.length - 1;
+    const last = sections.length - 1;
     const next =
       event.key === "ArrowDown"
-        ? (index + 1) % RAIL_SECTIONS.length
+        ? (index + 1) % sections.length
         : event.key === "ArrowUp"
-          ? (index + last) % RAIL_SECTIONS.length
+          ? (index + last) % sections.length
           : event.key === "Home"
             ? 0
             : event.key === "End"
@@ -41,7 +45,7 @@ export function StartRail({
     <div className="fm-start__rail" ref={ref}>
       <nav aria-label="Start screen sections">
         <ul className="fm-start-rail__nav">
-          {RAIL_SECTIONS.map((entry, index) => {
+          {sections.map((entry, index) => {
             const Icon = entry.icon;
             const active = entry.id === section;
             return (

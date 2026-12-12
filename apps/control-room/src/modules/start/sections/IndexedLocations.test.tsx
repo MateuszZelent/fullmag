@@ -148,6 +148,15 @@ describe("SettingsSection", () => {
     forget: vi.fn(async () => undefined),
   };
 
+  it("shows only the MicroLab opt-in before compute preferences during server rendering", () => {
+    const microLab = { available: () => true, workspace: vi.fn(), check: vi.fn(), signIn: vi.fn(), signOut: vi.fn() };
+    const html = renderToStaticMarkup(<SettingsSection recent={recent} microLab={microLab} />);
+    expect(html).toContain("Enable MicroLab");
+    expect(html).not.toContain("MicroLab CLI token");
+    expect(html).not.toContain("amucontainers");
+    expect(html.indexOf("Enable MicroLab")).toBeLessThan(html.indexOf("Compute settings sections"));
+  });
+
   it("shows Indexed locations when the backend serves the database", () => {
     const html = renderToStaticMarkup(<SettingsSection recent={recent} workspace={workspace()} />);
     expect(html).toContain("Indexed locations");

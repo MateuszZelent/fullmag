@@ -24,6 +24,7 @@ const PROJECT_WORKSPACE_COMMAND_IDS = new Set([
   "start.section.templates",
   "start.section.import",
   "start.section.analyze",
+  "start.section.microlab",
   "start.section.learn",
   "start.section.docs",
   "workspace.search-docs",
