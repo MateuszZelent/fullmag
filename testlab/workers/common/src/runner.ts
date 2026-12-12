@@ -58,6 +58,15 @@ export interface RepoSuiteExecutionResult {
   readonly cases: readonly AttemptTestCaseInput[];
 }
 
+export interface BackendPythonExecResult {
+  readonly exitCode: number;
+  readonly durationMs: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly rusage: { readonly cpuTimeS: number; readonly ramPeakBytes: number } | null;
+  readonly outputFiles: ReadonlyArray<{ readonly path: string; readonly contentBase64: string }>;
+}
+
 export interface AttemptExecutionContext {
   readonly assignment: WorkerClaimAssignment;
   readonly workDir: string;
@@ -112,6 +121,14 @@ export interface AttemptExecutionContext {
     nodeId?: string | null;
     stageKey?: AttemptStageKey;
   }) => Promise<RepoSuiteExecutionResult>;
+  readonly executeFullmagBackendPython?: (options: {
+    checkoutId: string;
+    nodeId?: string | null;
+    scriptRelPath: string;
+    files: ReadonlyArray<{ path: string; contentBase64: string }>;
+    env: Readonly<Record<string, string>>;
+    timeoutS: number;
+  }) => Promise<BackendPythonExecResult>;
   readonly fetchFullmagBuildIdentity: (apiBaseUrl: string) => Promise<BuildIdentitySnapshot | null>;
   readonly cleanupFullmagEphemeralDir: (options: {
     checkoutId: string;
@@ -753,6 +770,68 @@ export class WorkerRunnerLoop {
         throw new Error("Anulowano lub przekroczono czas oczekiwania na wykonanie zestawu repo.");
       };
 
+      const executeFullmagBackendPython: NonNullable<
+        AttemptExecutionContext["executeFullmagBackendPython"]
+      > = async (options) => {
+        const job = await this.options.client.requestProvision(assignment.attempt_id, {
+          worker_id: this.options.workerId,
+          node_id: options.nodeId ?? assignment.requested_node_id ?? this.effectiveNodeId,
+          checkout_id: options.checkoutId,
+          needs_frontend: false,
+          mode: "exec_solver",
+          exec_payload: {
+            script_rel_path: options.scriptRelPath,
+            files: options.files.map((f) => ({ path: f.path, content_base64: f.contentBase64 })),
+            env: options.env,
+            timeout_s: options.timeoutS,
+          },
+        });
+
+        while (!abortController.signal.aborted) {
+          const state = await this.options.client.getProvisionJob(assignment.attempt_id, job.job_id);
+          if (state.status === "failed") {
+            throw new Error(state.error || "Wykonanie skryptu Fullmag w kontenerze backendu nie powiodło się.");
+          }
+          if (state.status === "ready" && state.result) {
+            const evt = state.result;
+            const rawRusage = evt.rusage as { cpu_time_s?: unknown; ram_peak_bytes?: unknown } | null | undefined;
+            const rusage =
+              rawRusage &&
+              typeof rawRusage.cpu_time_s === "number" &&
+              Number.isFinite(rawRusage.cpu_time_s) &&
+              typeof rawRusage.ram_peak_bytes === "number" &&
+              Number.isFinite(rawRusage.ram_peak_bytes)
+                ? { cpuTimeS: rawRusage.cpu_time_s, ramPeakBytes: rawRusage.ram_peak_bytes }
+                : null;
+            const rawFiles = Array.isArray(evt.output_files) ? evt.output_files : [];
+            const outputFiles: Array<{ path: string; contentBase64: string }> = [];
+            for (const entry of rawFiles) {
+              if (
+                entry &&
+                typeof entry === "object" &&
+                typeof (entry as { path?: unknown }).path === "string" &&
+                typeof (entry as { content_base64?: unknown }).content_base64 === "string"
+              ) {
+                outputFiles.push({
+                  path: (entry as { path: string }).path,
+                  contentBase64: (entry as { content_base64: string }).content_base64,
+                });
+              }
+            }
+            return {
+              exitCode: Number(evt.exit_code ?? 1),
+              durationMs: Math.max(1, Number(evt.duration_ms ?? 1)),
+              stdout: typeof evt.stdout === "string" ? evt.stdout : "",
+              stderr: typeof evt.stderr === "string" ? evt.stderr : "",
+              rusage,
+              outputFiles,
+            };
+          }
+          await new Promise((r) => setTimeout(r, 350));
+        }
+        throw new Error("Anulowano lub przekroczono czas oczekiwania na wykonanie skryptu w kontenerze Fullmag.");
+      };
+
       const fetchFullmagBuildIdentity: AttemptExecutionContext["fetchFullmagBuildIdentity"] = async (
         apiBaseUrl,
       ) => {
@@ -839,6 +918,7 @@ export class WorkerRunnerLoop {
         pushLiveFrame,
         provisionFullmagCheckout,
         runRepoSuite,
+        executeFullmagBackendPython,
         fetchFullmagBuildIdentity,
         cleanupFullmagEphemeralDir,
         uploadArtifact,

@@ -193,8 +193,14 @@ export class WorkerProtocolClient {
       checkout_id: string;
       target_commit?: string | null;
       needs_frontend?: boolean;
-      mode?: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite";
+      mode?: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite" | "exec_solver";
       repo_suite_key?: string | null;
+      exec_payload?: {
+        script_rel_path: string;
+        files: ReadonlyArray<{ path: string; content_base64: string }>;
+        env: Readonly<Record<string, string>>;
+        timeout_s: number;
+      } | null;
       gpu_access?: "auto" | "disabled" | "required";
       ephemeral_dir?: string | null;
       backend_container?: string | null;

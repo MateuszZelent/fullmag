@@ -573,6 +573,16 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
   }
 
   // Outbound-pull host Provisioner hub (zero inbound firewall or docker.sock needed inside containers!)
+  interface ProvisionExecFile {
+    readonly path: string;
+    readonly content_base64: string;
+  }
+  interface ProvisionExecPayload {
+    readonly script_rel_path: string;
+    readonly files: readonly ProvisionExecFile[];
+    readonly env: Readonly<Record<string, string>>;
+    readonly timeout_s: number;
+  }
   interface ProvisionJob {
     job_id: string;
     attempt_id: string;
@@ -581,11 +591,12 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     checkout_id: string;
     target_commit: string | null;
     needs_frontend: boolean;
-    mode: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite";
+    mode: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite" | "exec_solver";
     gpu_access: "auto" | "disabled" | "required";
     repo_suite_key: string | null;
     repo_suite_command: readonly string[] | null;
     repo_suite_image: string | null;
+    exec_payload: ProvisionExecPayload | null;
     ephemeral_dir: string | null;
     backend_container: string | null;
     attached_network: string | null;
@@ -596,6 +607,15 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     created_at: string;
     updated_at: string;
   }
+  const EXEC_SOLVER_SAFE_ENV_RE =
+    /^(?:FULLMAGVALID_[A-Z0-9_]+|TESTLAB_[A-Z0-9_]+|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|PYTHONUNBUFFERED)$/;
+  const isSafeExecRelPath = (rel: string): boolean => {
+    if (!rel || rel.length > 260 || rel.includes("\0") || rel.includes("\\") || rel.startsWith("/")) {
+      return false;
+    }
+    const parts = rel.split("/");
+    return parts.every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
+  };
   interface AttemptProvisionRecord {
     readonly node_id: string | null;
     readonly backend_container: string | null;
@@ -1209,7 +1229,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               status: "ready" | "failed";
               result?: Record<string, unknown>;
               error?: string;
-            }>(req);
+            }>(req, 16 * 1024 * 1024);
             job.status = body.status === "ready" ? "ready" : "failed";
             job.result = body.result ?? null;
             job.error = body.error ?? null;
@@ -2623,14 +2643,20 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               checkout_id: string;
               target_commit?: string | null;
               needs_frontend?: boolean;
-              mode?: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite";
+              mode?: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite" | "exec_solver";
               repo_suite_key?: string | null;
+              exec_payload?: {
+                script_rel_path?: string;
+                files?: Array<{ path?: string; content_base64?: string }>;
+                env?: Record<string, unknown>;
+                timeout_s?: number;
+              } | null;
               gpu_access?: "auto" | "disabled" | "required";
               ephemeral_dir?: string | null;
               backend_container?: string | null;
               attached_network?: string | null;
               attached_container?: string | null;
-            }>(req);
+            }>(req, 16 * 1024 * 1024);
             assertBoundWorkerIdentity(binding, body.worker_id);
             store.assertWorkerOwnsActiveAttempt(workerProvisionCreateMatch[1]!, binding.worker_id);
             const onlineNodes = store.listRunnerNodes().filter((n) => n.status === "online");
@@ -2648,7 +2674,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               );
             }
             const provMode =
-              body.mode === "rebuild" || body.mode === "cleanup" || body.mode === "repo_suite"
+              body.mode === "rebuild" ||
+              body.mode === "cleanup" ||
+              body.mode === "repo_suite" ||
+              body.mode === "exec_solver"
                 ? body.mode
                 : "reuse_or_build";
             let repoSuiteKey: string | null = null;
@@ -2665,10 +2694,60 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               repoSuiteCommand = catalogEntry.command;
               repoSuiteImage = catalogEntry.docker_image ?? "python:3.12-slim";
             }
-            // Server-owned cleanup enforcement: never trust worker-supplied container/network/path targets.
-            // Only clean up exact resources recorded by the trusted host provisioner for this attempt.
+            // Server-owned container/workspace enforcement: never trust worker-supplied container/network/path targets.
+            // Both cleanup and exec_solver are bound strictly to exact resources recorded by the host provisioner for this attempt.
             const recordedProvision =
-              provMode === "cleanup" ? attemptProvisionRecords.get(workerProvisionCreateMatch[1]!) ?? null : null;
+              provMode === "cleanup" || provMode === "exec_solver"
+                ? attemptProvisionRecords.get(workerProvisionCreateMatch[1]!) ?? null
+                : null;
+            let execPayload: ProvisionExecPayload | null = null;
+            if (provMode === "exec_solver") {
+              if (!recordedProvision?.backend_container || !recordedProvision?.ephemeral_dir) {
+                throw new ValidationError(
+                  "Próba exec_solver wymaga wcześniej utworzonego backend_container i ephemeral_dir dla tego attempt_id.",
+                );
+              }
+              const rawExec = body.exec_payload;
+              const scriptRel = typeof rawExec?.script_rel_path === "string" ? rawExec.script_rel_path.trim() : "";
+              if (!isSafeExecRelPath(scriptRel)) {
+                throw new ValidationError(`Nieprawidłowa ścieżka script_rel_path: '${scriptRel}'.`);
+              }
+              const rawFiles = Array.isArray(rawExec?.files) ? rawExec.files : [];
+              if (rawFiles.length === 0 || rawFiles.length > 256) {
+                throw new ValidationError(`exec_payload.files musi zawierać 1..256 plików (otrzymano ${rawFiles.length}).`);
+              }
+              const cleanFiles: ProvisionExecFile[] = [];
+              let totalDecodedBytes = 0;
+              for (const entry of rawFiles) {
+                const relPath = typeof entry?.path === "string" ? entry.path.trim() : "";
+                const b64 = typeof entry?.content_base64 === "string" ? entry.content_base64 : "";
+                if (!isSafeExecRelPath(relPath)) {
+                  throw new ValidationError(`Odrzucono niebezpieczną ścieżkę pliku w exec_payload: '${relPath}'.`);
+                }
+                const decoded = Buffer.from(b64, "base64");
+                totalDecodedBytes += decoded.byteLength;
+                if (totalDecodedBytes > 10 * 1024 * 1024) {
+                  throw new ValidationError("Łączny rozmiar plików w exec_payload przekracza 10 MiB.");
+                }
+                cleanFiles.push({ path: relPath, content_base64: b64 });
+              }
+              const cleanEnv: Record<string, string> = {};
+              if (rawExec?.env && typeof rawExec.env === "object" && !Array.isArray(rawExec.env)) {
+                for (const [k, v] of Object.entries(rawExec.env)) {
+                  if (!EXEC_SOLVER_SAFE_ENV_RE.test(k)) continue;
+                  if (typeof v !== "string" || v.length > 8192 || v.includes("\0")) continue;
+                  cleanEnv[k] = v;
+                }
+              }
+              const rawTimeout = Number(rawExec?.timeout_s ?? 600);
+              const timeoutS = Number.isFinite(rawTimeout) ? Math.min(7200, Math.max(10, Math.round(rawTimeout))) : 600;
+              execPayload = {
+                script_rel_path: scriptRel,
+                files: cleanFiles,
+                env: cleanEnv,
+                timeout_s: timeoutS,
+              };
+            }
             if (provMode === "cleanup" && !recordedProvision) {
               const jobId = `prov_${Date.now().toString(36)}_${++provisionSeq}`;
               const now = new Date().toISOString();
@@ -2685,6 +2764,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 repo_suite_key: null,
                 repo_suite_command: null,
                 repo_suite_image: null,
+                exec_payload: null,
                 ephemeral_dir: null,
                 backend_container: null,
                 attached_network: null,
@@ -2702,17 +2782,18 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             }
             const jobId = `prov_${Date.now().toString(36)}_${++provisionSeq}`;
             const now = new Date().toISOString();
+            const usesRecordedTarget = provMode === "cleanup" || provMode === "exec_solver";
             const job: ProvisionJob = {
               job_id: jobId,
               attempt_id: workerProvisionCreateMatch[1]!,
               worker_id: binding.worker_id,
-              node_id: provMode === "cleanup" ? (recordedProvision?.node_id ?? requestedNodeId) : requestedNodeId,
+              node_id: usesRecordedTarget ? (recordedProvision?.node_id ?? requestedNodeId) : requestedNodeId,
               checkout_id: String(body.checkout_id || "master").trim(),
               target_commit:
                 typeof body.target_commit === "string" && body.target_commit.trim()
                   ? body.target_commit.trim().toLowerCase()
                   : null,
-              needs_frontend: body.needs_frontend !== false,
+              needs_frontend: provMode === "exec_solver" ? false : body.needs_frontend !== false,
               mode: provMode,
               gpu_access:
                 body.gpu_access === "disabled" || body.gpu_access === "required"
@@ -2721,8 +2802,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               repo_suite_key: repoSuiteKey,
               repo_suite_command: repoSuiteCommand,
               repo_suite_image: repoSuiteImage,
-              ephemeral_dir: provMode === "cleanup" ? (recordedProvision?.ephemeral_dir ?? null) : null,
-              backend_container: provMode === "cleanup" ? (recordedProvision?.backend_container ?? null) : null,
+              exec_payload: execPayload,
+              ephemeral_dir: usesRecordedTarget ? (recordedProvision?.ephemeral_dir ?? null) : null,
+              backend_container: usesRecordedTarget ? (recordedProvision?.backend_container ?? null) : null,
               attached_network: provMode === "cleanup" ? (recordedProvision?.attached_network ?? null) : null,
               attached_container: provMode === "cleanup" ? (recordedProvision?.attached_container ?? null) : null,
               status: "pending",

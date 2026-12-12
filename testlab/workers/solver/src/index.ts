@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   existsSync,
   lstatSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -65,6 +66,10 @@ export interface ProcessSolverAdapterOptions {
 
 const PYTHON_SUPERVISOR_WRAPPER = `
 import json, os, resource, runpy, sys, traceback
+
+_harness_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness")
+if os.path.isdir(_harness_dir) and _harness_dir not in sys.path:
+    sys.path.insert(0, _harness_dir)
 
 script_path = sys.argv[1]
 rusage_path = sys.argv[2]
@@ -489,8 +494,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
           assignment.requested_profile.toLowerCase().includes("gpu") ||
           assignment.requested_lane === "fdm_gpu" ||
           assignment.requested_lane === "fem_gpu";
-        const gpuAccess: "auto" | "disabled" | "required" =
-          requestedSpec?.device === "cpu" ? "disabled" : wantsGpu ? "required" : "auto";
+        const gpuAccess: "auto" | "disabled" | "required" = wantsGpu ? "required" : "auto";
         const provisioned = await ctx.provisionFullmagCheckout({
           checkoutId,
           targetCommit: assignment.requested_commit_sha ?? null,
@@ -677,62 +681,151 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     );
 
     let exitCode: number | null = null;
+    let containerRusage: { cpuTimeS: number; ramPeakBytes: number } | null = null;
+    const useContainerBackendExec = Boolean(
+      ephemeralBackendContainer && ephemeralDir && ctx.executeFullmagBackendPython,
+    );
     try {
-      exitCode = await new Promise<number | null>((resolve, reject) => {
-        const child = spawn(this.pythonBin, [wrapperPath, scriptPath, rusagePath], {
-          cwd: ctx.outputDir,
-          env: childEnv,
-          detached: process.platform !== "win32",
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-
-        if (child.pid) {
-          telemetry.start(child.pid);
+      if (useContainerBackendExec && ctx.executeFullmagBackendPython) {
+        const scriptRelPath = path.relative(ctx.packageDir, scriptPath).replace(/\\/g, "/");
+        if (!isSafeRelativePath(scriptRelPath)) {
+          throw new Error(`Nieprawidłowa ścieżka skryptu względem pakietu: ${scriptRelPath}`);
+        }
+        const stagedFiles: Array<{ path: string; contentBase64: string }> = [
+          {
+            path: "_testlab_supervisor.py",
+            contentBase64: Buffer.from(PYTHON_SUPERVISOR_WRAPPER, "utf8").toString("base64"),
+          },
+        ];
+        const harnessFile = path.join(HARNESS_PYTHON_DIR, "fullmagvalid_harness.py");
+        if (existsSync(harnessFile)) {
+          stagedFiles.push({
+            path: "harness/fullmagvalid_harness.py",
+            contentBase64: readFileSync(harnessFile).toString("base64"),
+          });
+        }
+        for (const rel of walkRelativeFiles(ctx.packageDir)) {
+          const normRel = rel.replace(/\\/g, "/");
+          if (!isSafeRelativePath(normRel)) continue;
+          stagedFiles.push({
+            path: `package/${normRel}`,
+            contentBase64: readFileSync(path.join(ctx.packageDir, rel)).toString("base64"),
+          });
         }
 
-        child.stdout?.on("data", (chunk: Buffer) => {
-          stdoutChunks.push(chunk);
-          stdoutPartial += chunk.toString("utf8");
-          const lines = stdoutPartial.split(/\r?\n/);
-          stdoutPartial = lines.pop() ?? "";
-          for (const l of lines) {
-            if (l.length > 0) ctx.appendLog("execution", l, "stdout");
+        const safeContainerEnv: Record<string, string> = {};
+        for (const [k, v] of Object.entries(childEnv)) {
+          if (typeof v !== "string") continue;
+          if (
+            k === "CUDA_VISIBLE_DEVICES" ||
+            k === "NVIDIA_VISIBLE_DEVICES" ||
+            k === "PYTHONUNBUFFERED" ||
+            k.startsWith("FULLMAGVALID_") ||
+            k.startsWith("TESTLAB_")
+          ) {
+            safeContainerEnv[k] = v;
           }
-        });
-        child.stderr?.on("data", (chunk: Buffer) => {
-          stderrChunks.push(chunk);
-          stderrPartial += chunk.toString("utf8");
-          const lines = stderrPartial.split(/\r?\n/);
-          stderrPartial = lines.pop() ?? "";
-          for (const l of lines) {
-            if (l.length > 0) ctx.appendLog("execution", l, "stderr");
-          }
-        });
-
-        const onAbort = () => {
-          killProcessGroup(child.pid, "SIGTERM");
-          const forceKill = setTimeout(() => {
-            killProcessGroup(child.pid, "SIGKILL");
-          }, 2500);
-          forceKill.unref();
-        };
-
-        if (ctx.signal.aborted) {
-          onAbort();
-        } else {
-          ctx.signal.addEventListener("abort", onAbort, { once: true });
+        }
+        if (isExplicitCpuRun) {
+          safeContainerEnv.CUDA_VISIBLE_DEVICES = "";
+          safeContainerEnv.NVIDIA_VISIBLE_DEVICES = "";
         }
 
-        child.on("error", (err) => {
-          ctx.signal.removeEventListener("abort", onAbort);
-          reject(err);
-        });
+        ctx.appendLog(
+          "execution",
+          `[CONTAINER] Delegowanie wykonania Python/Fullmag do kontenera ${ephemeralBackendContainer} (${scriptRelPath})...`,
+          "system",
+        );
+        await ctx.flushLogs();
 
-        child.on("close", (code) => {
-          ctx.signal.removeEventListener("abort", onAbort);
-          resolve(code);
+        if (realGpuUuid && !isExplicitCpuRun) {
+          telemetry.start(process.pid);
+        }
+
+        const execRes = await ctx.executeFullmagBackendPython({
+          checkoutId: provisionedCheckoutId || assignment.target_checkout || "master",
+          nodeId: executionNodeId ?? assignment.requested_node_id ?? null,
+          scriptRelPath,
+          files: stagedFiles,
+          env: safeContainerEnv,
+          timeoutS: assignment.timeout_s,
         });
-      });
+        exitCode = execRes.exitCode;
+        containerRusage = execRes.rusage;
+        if (execRes.stdout) {
+          stdoutChunks.push(Buffer.from(execRes.stdout, "utf8"));
+        }
+        if (execRes.stderr) {
+          stderrChunks.push(Buffer.from(execRes.stderr, "utf8"));
+        }
+
+        const outReal = realpathSync(ctx.outputDir);
+        const outPrefix = outReal.endsWith(path.sep) ? outReal : `${outReal}${path.sep}`;
+        for (const outFile of execRes.outputFiles) {
+          const normPath = outFile.path.replace(/\\/g, "/");
+          if (!isSafeRelativePath(normPath)) continue;
+          const destPath = path.resolve(ctx.outputDir, normPath);
+          if (!destPath.startsWith(outPrefix)) continue;
+          mkdirSync(path.dirname(destPath), { recursive: true });
+          writeFileSync(destPath, Buffer.from(outFile.contentBase64, "base64"));
+        }
+      } else {
+        exitCode = await new Promise<number | null>((resolve, reject) => {
+          const child = spawn(this.pythonBin, [wrapperPath, scriptPath, rusagePath], {
+            cwd: ctx.outputDir,
+            env: childEnv,
+            detached: process.platform !== "win32",
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+
+          if (child.pid) {
+            telemetry.start(child.pid);
+          }
+
+          child.stdout?.on("data", (chunk: Buffer) => {
+            stdoutChunks.push(chunk);
+            stdoutPartial += chunk.toString("utf8");
+            const lines = stdoutPartial.split(/\r?\n/);
+            stdoutPartial = lines.pop() ?? "";
+            for (const l of lines) {
+              if (l.length > 0) ctx.appendLog("execution", l, "stdout");
+            }
+          });
+          child.stderr?.on("data", (chunk: Buffer) => {
+            stderrChunks.push(chunk);
+            stderrPartial += chunk.toString("utf8");
+            const lines = stderrPartial.split(/\r?\n/);
+            stderrPartial = lines.pop() ?? "";
+            for (const l of lines) {
+              if (l.length > 0) ctx.appendLog("execution", l, "stderr");
+            }
+          });
+
+          const onAbort = () => {
+            killProcessGroup(child.pid, "SIGTERM");
+            const forceKill = setTimeout(() => {
+              killProcessGroup(child.pid, "SIGKILL");
+            }, 2500);
+            forceKill.unref();
+          };
+
+          if (ctx.signal.aborted) {
+            onAbort();
+          } else {
+            ctx.signal.addEventListener("abort", onAbort, { once: true });
+          }
+
+          child.on("error", (err) => {
+            ctx.signal.removeEventListener("abort", onAbort);
+            reject(err);
+          });
+
+          child.on("close", (code) => {
+            ctx.signal.removeEventListener("abort", onAbort);
+            resolve(code);
+          });
+        });
+      }
     } finally {
       await cleanupFullmagIfAllocated();
     }
@@ -751,8 +844,8 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     );
     await ctx.flushLogs();
 
-    let fallbackRusage: { cpuTimeS: number; ramPeakBytes: number } | null = null;
-    if (existsSync(rusagePath)) {
+    let fallbackRusage: { cpuTimeS: number; ramPeakBytes: number } | null = containerRusage;
+    if (!fallbackRusage && existsSync(rusagePath)) {
       try {
         const parsed = JSON.parse(readFileSync(rusagePath, "utf8")) as {
           cpu_time_s?: number;

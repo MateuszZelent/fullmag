@@ -396,6 +396,7 @@ function discoverRegisteredCheckouts() {
       is_main: isMain,
       running: Boolean(matchedFrontend?.running || matchedBackend?.running),
       healthy: Boolean((matchedFrontend ? matchedFrontend.healthy : true) && (!matchedBackend || matchedBackend.healthy)),
+      backend_healthy: Boolean(matchedBackend?.running && matchedBackend?.healthy),
       frontend_port: matchedFrontend?.frontendPort ?? null,
       frontend_container: matchedFrontend?.name ?? null,
       backend_container: matchedBackend?.name ?? null,
@@ -493,6 +494,129 @@ async function checkLocalFullmagReady(port) {
 
 const SAFE_EPHEMERAL_DIR_RE = /^\/tmp\/testlab-ephemeral-[a-zA-Z0-9_-]+$/;
 const SAFE_CONTAINER_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/;
+const EXEC_SOLVER_SAFE_ENV_RE =
+  /^(?:FULLMAGVALID_[A-Z0-9_]+|TESTLAB_[A-Z0-9_]+|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|PYTHONUNBUFFERED)$/;
+const EXEC_SOLVER_MAX_STDOUT_CHARS = 512 * 1024;
+const EXEC_SOLVER_STAGE_SCRIPT = `
+import base64, json, pathlib, sys
+root = pathlib.Path(sys.argv[1]).resolve()
+payload = json.loads(sys.stdin.read())
+for item in payload.get("files", []):
+    rel = str(item.get("path", "")).strip()
+    if not rel or rel.startswith("/") or "\\\\" in rel or "\\x00" in rel:
+        raise SystemExit(f"Unsafe path: {rel}")
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise SystemExit(f"Unsafe path segments: {rel}")
+    dest = (root / rel).resolve()
+    if not str(dest).startswith(str(root) + "/"):
+        raise SystemExit(f"Path escapes ephemeral root: {rel}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(base64.b64decode(item.get("content_base64", "")))
+(root / "output").mkdir(parents=True, exist_ok=True)
+(root / "temp").mkdir(parents=True, exist_ok=True)
+`.trim();
+const EXEC_SOLVER_COLLECT_SCRIPT = `
+import base64, json, pathlib, sys
+root = pathlib.Path(sys.argv[1]).resolve()
+out_dir = (root / "output").resolve()
+rusage_path = (root / "_rusage.json").resolve()
+rusage = None
+if rusage_path.is_file():
+    try:
+        rusage = json.loads(rusage_path.read_text(encoding="utf-8"))
+    except Exception:
+        rusage = None
+files = []
+total_bytes = 0
+max_total = 8 * 1024 * 1024
+max_single = 2 * 1024 * 1024
+if out_dir.is_dir():
+    for p in sorted(out_dir.rglob("*")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        rel = p.relative_to(out_dir).as_posix()
+        parts = rel.split("/")
+        if any(part.endswith(".zarr") for part in parts):
+            continue
+        if len(parts) > 1 and p.suffix.lower() not in (".json", ".csv", ".txt", ".log", ".png", ".svg"):
+            continue
+        try:
+            data = p.read_bytes()
+        except Exception:
+            continue
+        if len(data) > max_single or total_bytes + len(data) > max_total:
+            continue
+        total_bytes += len(data)
+        files.append({"path": rel, "content_base64": base64.b64encode(data).decode("ascii")})
+print(json.dumps({"rusage": rusage, "output_files": files}))
+`.trim();
+
+function isSafeExecRelPath(rel) {
+  if (!rel || typeof rel !== "string" || rel.length > 260 || rel.includes("\0") || rel.includes("\\") || rel.startsWith("/")) {
+    return false;
+  }
+  return rel.split("/").every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
+}
+
+function backendContainerHasGpu(containerName) {
+  try {
+    const container = inspectGpuContainer(containerName);
+    const reqs = container?.HostConfig?.DeviceRequests ?? [];
+    if (!Array.isArray(reqs)) return false;
+    return reqs.some(
+      (r) => Array.isArray(r?.Capabilities) && r.Capabilities.flat().some((cap) => cap === "gpu"),
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function backendContainerMatchesCommit(containerName, _networkName, expectedCommitSha) {
+  if (!expectedCommitSha || !COMMIT_SHA_RE.test(expectedCommitSha)) return true;
+  if (!ALLOWED_BACKEND_CONTAINER_RE.test(containerName)) return false;
+  try {
+    const raw = execFileSync(
+      "docker",
+      [
+        "exec",
+        containerName,
+        "/usr/local/bin/python3",
+        "-c",
+        'import json, urllib.request; d = json.loads(urllib.request.urlopen("http://127.0.0.1:8081/v2/platform/openapi.json", timeout=3).read()); print(d.get("x-fullmag-build-identity", {}).get("git_commit", ""))',
+      ],
+      { encoding: "utf8", timeout: 8000, stdio: ["ignore", "pipe", "ignore"] },
+    ).trim().toLowerCase();
+    if (!raw) return true;
+    return raw.startsWith(expectedCommitSha.slice(0, 12).toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export async function canReuseBackendContainer({
+  target,
+  backendContainer,
+  frontendNetwork,
+  gpuAccess,
+  checkGpu = backendContainerHasGpu,
+  checkCommit = backendContainerMatchesCommit,
+}) {
+  if (!target?.running || !backendContainer || !target.backend_healthy) {
+    return { reusable: false, reason: "kontener backendu nie jest zdrowy (healthy)" };
+  }
+  if (gpuAccess === "required" && !checkGpu(backendContainer)) {
+    return { reusable: false, reason: "kontener backendu nie ma podpiętego GPU (--gpu-access required)" };
+  }
+  const commitOk = await checkCommit(backendContainer, frontendNetwork, target.commit_sha);
+  if (!commitOk) {
+    return {
+      reusable: false,
+      reason: `binaria w kontenerze ${backendContainer} nie odpowiadają docelowemu commitowi ${String(target.commit_sha || "").slice(0, 12)}`,
+    };
+  }
+  return { reusable: true, reason: null };
+}
 
 function buildEphemeralDir(attemptId) {
   const safeId = String(attemptId || "run").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
@@ -528,7 +652,8 @@ function cleanupEphemeralWorkspaceInContainer(containerName, ephemeralDir) {
 
 async function executeProvisionJob(job) {
   const isCleanup = job.mode === "cleanup";
-  const defaultStage = isCleanup ? "execution" : "checkout_build";
+  const isExecSolver = job.mode === "exec_solver";
+  const defaultStage = isCleanup || isExecSolver ? "execution" : "checkout_build";
   const logQueue = [];
   const pushLog = (line, stream = "build", stageKey = defaultStage) => {
     logQueue.push({ stage_key: stageKey, stream, line, created_at: new Date().toISOString() });
@@ -613,6 +738,164 @@ async function executeProvisionJob(job) {
           backend_container: containerName || null,
           attached_network: attachedNetwork || null,
           attached_container: attachedContainer || null,
+        },
+      });
+      return;
+    }
+
+    if (isExecSolver) {
+      const containerName = String(job.backend_container || "").trim();
+      const ephemeralDir = String(job.ephemeral_dir || "").trim();
+      const payload = job.exec_payload;
+      if (!ALLOWED_BACKEND_CONTAINER_RE.test(containerName)) {
+        throw new Error(`Odrzucono nieautoryzowaną nazwę kontenera backendu: '${containerName}'`);
+      }
+      if (!SAFE_EPHEMERAL_DIR_RE.test(ephemeralDir)) {
+        throw new Error(`Niebezpieczna ścieżka katalogu izolowanego: '${ephemeralDir}'`);
+      }
+      const scriptRel = String(payload?.script_rel_path || "").trim();
+      if (!isSafeExecRelPath(scriptRel)) {
+        throw new Error(`Nieprawidłowa ścieżka skryptu: '${scriptRel}'`);
+      }
+      const files = Array.isArray(payload?.files) ? payload.files : [];
+      if (files.length === 0) {
+        throw new Error("Brak plików w exec_payload.");
+      }
+
+      // Stage package files, harness, and supervisor wrapper cleanly inside the container's ephemeral workspace.
+      execFileSync(
+        "docker",
+        ["exec", "-i", containerName, "/usr/local/bin/python3", "-c", EXEC_SOLVER_STAGE_SCRIPT, ephemeralDir],
+        {
+          input: JSON.stringify({ files }),
+          encoding: "utf8",
+          timeout: 30_000,
+          maxBuffer: 16 * 1024 * 1024,
+        },
+      );
+
+      const dockerArgs = ["exec", "-w", `${ephemeralDir}/output`];
+      const safeEnv = payload?.env && typeof payload.env === "object" ? payload.env : {};
+      for (const [k, v] of Object.entries(safeEnv)) {
+        if (!EXEC_SOLVER_SAFE_ENV_RE.test(k) || typeof v !== "string" || v.includes("\0")) continue;
+        if (
+          k === "TESTLAB_OUTPUT_DIR" ||
+          k === "TESTLAB_PACKAGE_DIR" ||
+          k === "TESTLAB_FIXTURES_DIR"
+        ) {
+          continue;
+        }
+        dockerArgs.push("-e", `${k}=${v}`);
+      }
+      dockerArgs.push(
+        "-e",
+        `HOME=${ephemeralDir}`,
+        "-e",
+        `TMPDIR=${ephemeralDir}/temp`,
+        "-e",
+        `TESTLAB_OUTPUT_DIR=${ephemeralDir}/output`,
+        "-e",
+        `TESTLAB_PACKAGE_DIR=${ephemeralDir}/package`,
+        "-e",
+        `TESTLAB_FIXTURES_DIR=${ephemeralDir}/package/fixtures`,
+        "-e",
+        "PYTHONUNBUFFERED=1",
+        containerName,
+        "/usr/local/bin/python3",
+        `${ephemeralDir}/_testlab_supervisor.py`,
+        `${ephemeralDir}/package/${scriptRel}`,
+        `${ephemeralDir}/_rusage.json`,
+      );
+
+      const timeoutMs = Math.min(7200, Math.max(10, Number(payload?.timeout_s || 600))) * 1000;
+      const startedAt = Date.now();
+      let stdoutAll = "";
+      let stderrAll = "";
+      let timedOut = false;
+
+      const exitCode = await new Promise((resolve) => {
+        const child = spawn("docker", dockerArgs, {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let outRem = "";
+        let errRem = "";
+        const timer = setTimeout(() => {
+          timedOut = true;
+          pushLog(`[CONTAINER] Przekroczono limit czasu (${Math.round(timeoutMs / 1000)} s) — przerywanie...`, "stderr", "execution");
+          child.kill("SIGTERM");
+          setTimeout(() => child.kill("SIGKILL"), 3000).unref();
+        }, timeoutMs);
+        timer.unref();
+
+        child.stdout.on("data", (chunk) => {
+          const text = chunk.toString("utf8");
+          if (stdoutAll.length < EXEC_SOLVER_MAX_STDOUT_CHARS) {
+            stdoutAll += text.slice(0, EXEC_SOLVER_MAX_STDOUT_CHARS - stdoutAll.length);
+          }
+          const parts = (outRem + text).split(/\r?\n/);
+          outRem = parts.pop() ?? "";
+          for (const line of parts) {
+            if (line.length > 0) pushLog(line, "stdout", "execution");
+          }
+        });
+        child.stderr.on("data", (chunk) => {
+          const text = chunk.toString("utf8");
+          if (stderrAll.length < EXEC_SOLVER_MAX_STDOUT_CHARS) {
+            stderrAll += text.slice(0, EXEC_SOLVER_MAX_STDOUT_CHARS - stderrAll.length);
+          }
+          const parts = (errRem + text).split(/\r?\n/);
+          errRem = parts.pop() ?? "";
+          for (const line of parts) {
+            if (line.length > 0) pushLog(line, "stderr", "execution");
+          }
+        });
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          if (outRem.trim()) pushLog(outRem, "stdout", "execution");
+          if (errRem.trim()) pushLog(errRem, "stderr", "execution");
+          resolve(timedOut ? 124 : (code ?? 1));
+        });
+        child.on("error", (err) => {
+          clearTimeout(timer);
+          stderrAll += `\n${err.message}`;
+          pushLog(`[CONTAINER] Błąd uruchamiania docker exec: ${err.message}`, "stderr", "execution");
+          resolve(1);
+        });
+      });
+
+      const durationMs = Math.max(1, Date.now() - startedAt);
+      let collected = { rusage: null, output_files: [] };
+      try {
+        const rawOut = execFileSync(
+          "docker",
+          ["exec", containerName, "/usr/local/bin/python3", "-c", EXEC_SOLVER_COLLECT_SCRIPT, ephemeralDir],
+          { encoding: "utf8", timeout: 30_000, maxBuffer: 16 * 1024 * 1024 },
+        );
+        const parsed = JSON.parse(rawOut);
+        if (parsed && typeof parsed === "object") {
+          collected = {
+            rusage: parsed.rusage ?? null,
+            output_files: Array.isArray(parsed.output_files) ? parsed.output_files : [],
+          };
+        }
+      } catch (err) {
+        pushLog(
+          `[CONTAINER] Ostrzeżenie: nie udało się zebrać plików wynikowych z ${ephemeralDir}/output: ${err instanceof Error ? err.message : String(err)}`,
+          "stderr",
+          "execution",
+        );
+      }
+
+      await flushLogs();
+      await portalFetch(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+        status: "ready",
+        result: {
+          exit_code: exitCode,
+          duration_ms: durationMs,
+          stdout: stdoutAll,
+          stderr: stderrAll,
+          rusage: collected.rusage,
+          output_files: collected.output_files,
         },
       });
       return;
@@ -775,11 +1058,24 @@ async function executeProvisionJob(job) {
     const needsFrontend = job.needs_frontend !== false;
     if (job.mode === "reuse_or_build" && target.running && (!needsFrontend ? Boolean(backendContainer) : Boolean(frontendPort && frontendContainer))) {
       if (!needsFrontend && backendContainer) {
-        reused = true;
-        pushLog(
-          `[PROVISIONER] Tryb headless — ponowne użycie aktywnego backendu ${backendContainer} w grupie ${target.compose_project}.`,
-          "build",
-        );
+        const reuseCheck = await canReuseBackendContainer({
+          target,
+          backendContainer,
+          frontendNetwork,
+          gpuAccess: job.gpu_access || "auto",
+        });
+        if (reuseCheck.reusable) {
+          reused = true;
+          pushLog(
+            `[PROVISIONER] Tryb headless — ponowne użycie zdrowego backendu ${backendContainer} w grupie ${target.compose_project}.`,
+            "build",
+          );
+        } else {
+          pushLog(
+            `[PROVISIONER] Pomijam ponowne użycie ${backendContainer} (${reuseCheck.reason}) — uruchamiam docker_dev.py up --headless...`,
+            "build",
+          );
+        }
       } else if (frontendPort && (await checkLocalFullmagReady(frontendPort))) {
         reused = true;
         pushLog(
@@ -1043,7 +1339,13 @@ export async function runProvisioner() {
         lastGpuProbe = now;
       }
       const checkouts = discoverRegisteredCheckouts().map(
-        ({ frontend_container: _fc, backend_container: _bc, frontend_network: _fn, ...pub }) => pub,
+        ({
+          frontend_container: _fc,
+          backend_container: _bc,
+          backend_healthy: _bh,
+          frontend_network: _fn,
+          ...pub
+        }) => pub,
       );
       await portalFetch("/api/provisioner/heartbeat", {
         node_id: NODE_ID,
@@ -1090,6 +1392,54 @@ export async function runProvisioner() {
 
   // Send initial heartbeat immediately before claiming jobs.
   let initialHeartbeatDone = false;
+  const activeBackgroundJobs = new Set();
+  const checkoutProvisionQueues = new Map();
+  const MAX_CONCURRENT_BACKGROUND_JOBS = 8;
+
+  const scheduleProvisionJob = (job) => {
+    const mode = job.mode || "reuse_or_build";
+    const isBuildJob = mode === "reuse_or_build" || mode === "rebuild";
+    const runTask = async () => {
+      try {
+        await executeProvisionJob(job);
+        if (isBuildJob) {
+          await sendHeartbeat({ force: true });
+        }
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: "testlab.fullmag_provisioner.job_error",
+            job_id: job.job_id,
+            mode,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
+    };
+
+    let taskPromise;
+    if (isBuildJob) {
+      // Serialize builds for the same checkout/commit so concurrent campaign nodes build once and reuse cleanly.
+      const queueKey = String(job.target_commit || job.checkout_id || "master");
+      const prev = checkoutProvisionQueues.get(queueKey) ?? Promise.resolve();
+      const chained = prev.catch(() => {}).then(runTask);
+      checkoutProvisionQueues.set(queueKey, chained);
+      taskPromise = chained.finally(() => {
+        if (checkoutProvisionQueues.get(queueKey) === chained) {
+          checkoutProvisionQueues.delete(queueKey);
+        }
+      });
+    } else {
+      // Execute exec_solver, cleanup, and repo_suite jobs concurrently across GPUs/CPU without blocking claims.
+      taskPromise = runTask();
+    }
+
+    activeBackgroundJobs.add(taskPromise);
+    taskPromise.finally(() => {
+      activeBackgroundJobs.delete(taskPromise);
+    });
+  };
+
   try {
     while (true) {
       try {
@@ -1104,11 +1454,12 @@ export async function runProvisioner() {
           lastRemoteSync = now;
         }
 
-        const claimed = await portalFetch("/api/provisioner/claim", { node_id: NODE_ID });
-        if (claimed.status === 200 && claimed.data?.job) {
-          await executeProvisionJob(claimed.data.job);
-          await sendHeartbeat({ force: true }); // Immediately refresh checkout statuses after provision finishes
-          continue;
+        if (activeBackgroundJobs.size < MAX_CONCURRENT_BACKGROUND_JOBS) {
+          const claimed = await portalFetch("/api/provisioner/claim", { node_id: NODE_ID });
+          if (claimed.status === 200 && claimed.data?.job) {
+            scheduleProvisionJob(claimed.data.job);
+            continue;
+          }
         }
       } catch (err) {
         console.error(
