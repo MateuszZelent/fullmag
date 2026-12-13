@@ -2261,17 +2261,17 @@ fn resolve_applied_script_execution(
     let Some(applied) = applied_script else {
         return Ok(AppliedScriptResolution::None);
     };
+    if applied.generated_canonical {
+        // Untouched Fullmag-generated starter/canonical script is strictly a
+        // projection of SceneDocument (never user-edited Python). Compute uses
+        // the canonical SceneDocument directly so it never raises a spurious
+        // 409 script_scene_unpatched_conflict when behind and never bypasses
+        // live CAS mesh reuse via ExecuteDirectly when synchronized.
+        return Ok(AppliedScriptResolution::None);
+    }
 
     let revision_mismatch = applied.scene_revision != scene.revision;
     if applied.unpatched_scene_drift || revision_mismatch {
-        if applied.generated_canonical {
-            // Untouched Fullmag-generated starter/canonical script fell behind
-            // GUI authoring (e.g. while physics was incomplete or before the
-            // frontend auto-sync finished). Because the user never applied custom
-            // Python, Compute uses the canonical SceneDocument directly instead
-            // of raising a spurious 409 script_scene_unpatched_conflict.
-            return Ok(AppliedScriptResolution::None);
-        }
         let drift_reason = match (applied.unpatched_scene_drift, revision_mismatch) {
             (true, true) => format!(
                 "unpatched_scene_drift=true and applied scene_revision {} != current scene revision {}",
@@ -7851,6 +7851,59 @@ study.stages.add_run(until=1e-12)
                 .and_then(|m| m.get("accepted_preparation"))
                 .is_none(),
             "clear_accepted_preparation_failure must remove latched accepted_preparation metadata"
+        );
+    }
+
+    #[test]
+    fn mo11b_synced_generated_canonical_script_returns_none_while_user_applied_executes_directly() {
+        let mut scene = fullmag_authoring::SceneDocument::default();
+        scene.revision = 13;
+        let source = "import fullmag as fm\n".to_string();
+        let source_sha256 = crate::script::sha256_hex(source.as_bytes());
+        let workspace_root = PathBuf::from("/tmp/mo11b-addendum-9e");
+        let script_path = workspace_root.join("scene_document.py");
+
+        let mut applied = crate::types::AppliedScriptSnapshot {
+            source,
+            source_sha256,
+            disk_sha256_at_apply: None,
+            scene_revision: 13,
+            bindings: Vec::new(),
+            runtime_trace: Vec::new(),
+            unpatched_scene_drift: false,
+            dependency_fingerprints: BTreeMap::new(),
+            generated_canonical: true,
+            generated_scene_sha256: None,
+        };
+
+        let synced_generated = resolve_applied_script_execution(
+            Some(&applied),
+            &scene,
+            Some(&script_path),
+            None,
+            &workspace_root,
+            false,
+        )
+        .expect("synchronized generated_canonical script should resolve cleanly");
+        assert!(
+            matches!(synced_generated, AppliedScriptResolution::None),
+            "synchronized auto-generated scene_document.py (generated_canonical=true) must return AppliedScriptResolution::None so Compute uses canonical SceneDocument and CAS mesh reuse"
+        );
+
+        // User-applied script (generated_canonical=false) at the same synced revision keeps verbatim ADR 0091 Option 1A ExecuteDirectly.
+        applied.generated_canonical = false;
+        let user_applied = resolve_applied_script_execution(
+            Some(&applied),
+            &scene,
+            Some(&script_path),
+            None,
+            &workspace_root,
+            false,
+        )
+        .expect("synchronized user-applied script should resolve cleanly");
+        assert!(
+            matches!(user_applied, AppliedScriptResolution::ExecuteDirectly { .. }),
+            "explicit user-applied script (generated_canonical=false) must continue returning AppliedScriptResolution::ExecuteDirectly"
         );
     }
 }
