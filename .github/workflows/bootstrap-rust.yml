@@ -254,6 +254,9 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::auto_oscillator_cpp_and_sot_masks_exclude_marker_zero_air -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-cli --bin fullmag orchestrator::tests::cli_binds_hbm_floquet_to_only_an_earlier_auto_oscillator_source -- --exact
 
+      - name: Verify the native Floquet spectrum and phase certificate decoder
+        run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-native --lib native_fem::floquet_hill::tests::native_spectrum_must_bind_the_requested_grid_band_and_multipliers -- --exact
+
       - name: Check FEM CPU runner contracts
         # Type-check the CPU native lane independently of fem-gpu, including
         # its tests. This does not link or qualify the MFEM runtime.

@@ -244,7 +244,8 @@ def check_hill_certificates(
     if bounded(omega, "pump angular frequency", math.inf) == 0.0:
         raise AssertionError("zero pump angular frequency")
     exponents = pairs("exponents_per_s")
-    for mu, rho in zip(exponents, pairs("multipliers")):
+    multipliers = pairs("multipliers")
+    for mu, rho in zip(exponents, multipliers, strict=True):
         if temporal_replicas and not -0.5 * omega <= mu.imag < 0.5 * omega:
             raise AssertionError("exponent lies outside the principal Floquet strip")
         try:
@@ -266,3 +267,20 @@ def check_hill_certificates(
     sign = "near_neutral" if abs(growth) <= reported else "positive" if growth > 0 else "negative"
     if analysis["leading_exponent_sign"] != sign:
         raise AssertionError("leading growth sign disagrees with the resolved spectrum")
+    if goldstone:
+        # Fixed-Q traveling waves do not identify modes modulo i*omega.
+        # An omitted phase line must not outrank a published decaying mode.
+        nearest = min(
+            (abs(rho - 1.0) for mu, rho in zip(exponents, multipliers, strict=True)
+             if temporal_replicas or abs(mu.imag) < 0.5 * omega),
+            default=math.inf,
+        )
+        lower = math.log1p(-distance) * (omega / math.tau) - resolution
+        required = (temporal_replicas and num_exponents == tangent) or min(
+            mu.real for mu in exponents
+        ) < lower
+        tolerance = 128.0 * math.ulp(1.0)
+        if nearest + tolerance < distance or (
+            required and (nearest > 1.0e-6 or abs(nearest - distance) > tolerance)
+        ):
+            raise AssertionError("leading spectrum contradicts the Goldstone certificate")

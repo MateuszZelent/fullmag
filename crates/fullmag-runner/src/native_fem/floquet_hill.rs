@@ -323,8 +323,7 @@ fn decode_floquet_spectrum(
         .max(cert.relative_gilbert_residual);
     let (leading_exponent_sign, growth_sign_resolution_per_s) =
         classify_growth_sign(max_growth_per_s, options.angular_frequency_rad_s, error);
-    if matches!(options.kind, FloquetOrbitKind::AutoOscillator { .. }) {
-        let phase_distance = cert.goldstone_multiplier_distance;
+    if let Some(phase_distance) = distance {
         // The certificate takes the minimum over the full spectrum. It
         // may fall outside a truncated set of unstable modes, but must be
         // present if even the slowest rate compatible with |rho - 1|
@@ -332,18 +331,22 @@ fn decode_floquet_spectrum(
         let lower = (-phase_distance).ln_1p()
             * (options.angular_frequency_rad_s / std::f64::consts::TAU)
             - growth_sign_resolution_per_s;
-        let required = u64::from(options.num_exponents) == tangent_dof
+        // TW retains raw sidebands. Even 2N leading lines can omit the
+        // phase, and only the central strip enters the native diagnostic.
+        let required = (temporal_replicas && u64::from(options.num_exponents) == tangent_dof)
             || exponents_per_s.iter().any(|pair| pair[0] < lower);
         let nearest = rho
             .chunks_exact(2)
-            .map(|pair| (pair[0] - 1.0).hypot(pair[1]))
+            .zip(&exponents_per_s)
+            .filter(|(_, mu)| temporal_replicas || mu[1].abs() < half_band)
+            .map(|(pair, _)| (pair[0] - 1.0).hypot(pair[1]))
             .fold(f64::INFINITY, f64::min);
         let tolerance = 128.0 * f64::EPSILON;
         let matches = nearest <= options.goldstone_multiplier_tol
             && (nearest - phase_distance).abs() <= tolerance;
         if nearest + tolerance < phase_distance || (required && !matches) {
             return Err(floquet_error(
-                "Leading native 2C spectrum contradicts its phase certificate",
+                "Leading native Floquet spectrum contradicts its phase certificate",
             ));
         }
     }
@@ -497,8 +500,20 @@ mod tests {
             decode_floquet_spectrum(&options, FloquetSector::Volume, 1, &cert, &shifted, &rho)
                 .is_err()
         );
-        let endpoint_rho = [-1.0, 0.0, 0.0, 2.0];
-        let mut endpoint = mu;
+        // The complete HBM spectrum cannot omit its certified phase line.
+        let mut missing_phase = mu;
+        missing_phase[1] = -std::f64::consts::PI;
+        assert!(decode_floquet_spectrum(
+            &options,
+            FloquetSector::Volume,
+            1,
+            &cert,
+            &missing_phase,
+            &[-1.0, 0.0, 0.0, 2.0]
+        )
+        .is_err());
+        let endpoint_rho = [-1.0, 0.0, 1.0, 0.0];
+        let mut endpoint = [0.0; 4];
         endpoint[1] = -std::f64::consts::PI;
         assert!(decode_floquet_spectrum(
             &options,
@@ -565,6 +580,29 @@ mod tests {
             goldstone_multiplier_distance: -1.0,
             ..cert
         };
+        let gamma = FloquetSector::TravelingWave { gamma: true };
+        let at_gamma = Certificate {
+            flags: tw.flags | 0x30,
+            goldstone_multiplier_distance: 1.0e-7,
+            ..tw
+        };
+        // At fixed Q the raw band index matters. The exact unit multiplier
+        // at i*omega need not realize the phase in the central band.
+        assert!(decode_floquet_spectrum(&options, gamma, 1, &at_gamma, &shifted, &rho).is_ok());
+        assert!(decode_floquet_spectrum(&options, gamma, 1, &at_gamma, &mu, &rho).is_err());
+        // A clearly decaying line cannot precede an omitted neutral phase.
+        assert!(decode_floquet_spectrum(
+            &options,
+            gamma,
+            1,
+            &Certificate {
+                goldstone_multiplier_distance: 0.0,
+                ..at_gamma
+            },
+            &[0.0, std::f64::consts::TAU, -0.5, 0.0],
+            &[1.0, 0.0, (-0.5_f64).exp(), 0.0]
+        )
+        .is_err());
         let sector = FloquetSector::TravelingWave { gamma: false };
         assert!(decode_floquet_spectrum(&options, sector, 1, &tw, &mu, &rho).is_ok());
         assert!(decode_floquet_spectrum(&options, sector, 1, &tw, &shifted, &rho).is_ok());

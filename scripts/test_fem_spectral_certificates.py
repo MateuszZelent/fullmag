@@ -306,7 +306,7 @@ class SpectralCertificateTests(unittest.TestCase):
             "leading_exponent_sign": "near_neutral",
         }
         forced = dict(base, replica_shift_relative_error=1.0e-5, field_evaluations=125)
-        gamma = dict(base, goldstone_multiplier_distance=1.0e-6)
+        gamma = dict(base, goldstone_multiplier_distance=0.0)
 
         def verify(row: dict, temporal: bool, neutral: bool, reduced: int | None = None) -> None:
             check_hill_certificates(
@@ -323,6 +323,23 @@ class SpectralCertificateTests(unittest.TestCase):
             verify(dict(forced, exponents_per_s=shifted), True, False)
         verify(dict(forced, active_node_count=2), True, False, 1)
         verify(gamma, False, True)
+        with self.assertRaisesRegex(AssertionError, "Goldstone"):
+            verify(dict(gamma, goldstone_multiplier_distance=1.0e-6), False, True)
+        # Both requested lines can come from other sidebands. Neither an
+        # exact unit multiplier at mu=i*omega nor a growing mode rules out
+        # an omitted phase direction in the central band.
+        outside = dict(gamma, goldstone_multiplier_distance=1.0e-7,
+                       exponents_per_s=[[0.0, math.tau], [0.0, math.pi]],
+                       multipliers=[[1.0, 0.0], [-1.0, 0.0]])
+        verify(outside, False, True)
+        with self.assertRaisesRegex(AssertionError, "Goldstone"):
+            verify(dict(outside, exponents_per_s=[[0.0, math.tau], [-0.5, 0.0]],
+                        multipliers=[[1.0, 0.0], [math.exp(-0.5), 0.0]]), False, True)
+        # A complete HBM spectrum must include the certified phase line.
+        with self.assertRaisesRegex(AssertionError, "Goldstone"):
+            verify(dict(forced, goldstone_multiplier_distance=0.0,
+                        exponents_per_s=[[0.0, -math.pi], [0.0, math.pi / 2]],
+                        multipliers=[[-1.0, 0.0], [0.0, 1.0]]), True, True)
         for data, replicas, goldstone in [(forced, True, False), (gamma, False, True)]:
             for field in data:
                 with self.subTest(field=field), self.assertRaises(AssertionError):

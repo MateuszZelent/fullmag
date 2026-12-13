@@ -524,15 +524,19 @@ W HBM oraz dla ustalonego $Q$ w TW oba obcięcia korzystają z tej samej siatki 
 
 Przed publikacją widma warstwa Rust sprawdza zamówioną liczbę wykładników, rzędy, siatkę operatora i każdy związek $\rho=\exp(2\pi\mu/\omega_p)$. Macierz kontrolna ma $2(2K+3)$ wierszy na niezależny węzeł magnetyczny. W okresowej komórce o 30 węzłach magnetycznych i 25 niezależnych klasach przy $K=3$ jej wymiar wynosi 450. Rust oraz skrypt kontrolny niezależnie wyznaczają liczbę klas z par na szwie i maski magnetycznej. Każdy niezwiązany węzeł magnetyczny tworzy oddzielną klasę. W HBM obowiązuje $-\omega_p/2\leq\operatorname{Im}\mu<\omega_p/2$, ponieważ przesunięcie o całkowitą wielokrotność $\mathrm i\omega_p$ zachowuje mnożnik. W TW wykładniki pozostają w pierwotnych wstęgach. Odczyt starszych wyników TW uwzględnia też rzeczywistą liczbę próbek pola przy osobnym składaniu obu macierzy w ABI v1.
 
-Dla 2C odległość $d$ od mnożnika fazowego do jedności jest liczona
-w pełnym widmie. Do pliku mogą trafić tylko mody wiodące. Ponieważ
+Dla autonomicznych 2A i 2C w $\Gamma$ odległość $d$ od mnożnika
+fazowego do jedności jest wyznaczana w pełnym widmie z uwzględnieniem
+ograniczenia do centralnej wstęgi dla TW. W żadnym z zapisanych
+modów tej wstęgi odległość od jedności nie może być mniejsza niż $d$
+z dokładnością do błędów zaokrągleń. Do pliku mogą trafić tylko mody wiodące. Ponieważ
 $1-d\leq|\rho|\leq1+d$, tempo wzrostu tego modu mieści się między
 $\omega\log(1-d)/(2\pi)$ i $\omega\log(1+d)/(2\pi)$. Mnożnika fazowego
 wymagamy także w pliku, jeżeli zapisano wszystkie $2N$ kierunków
-stycznych lub którykolwiek zwrócony mod zanika szybciej, niż pozwala
+stycznych HBM lub którykolwiek zwrócony mod zanika szybciej, niż pozwala
 dolna granica z uwzględnieniem rozdzielczości widma. Gdy zwracane są
 tylko najszybciej rosnące zaburzenia, faza może pozostać poza tą listą.
-Górna granica pozwala wykryć wzrost przekraczający rozdzielczość również
+W TW limit $2N$ nadal może pominąć część widma surowych wstęg.
+W 2C górna granica pozwala wykryć wzrost przekraczający rozdzielczość również
 wtedy, gdy niestabilny mnożnik wpada w tolerancję akceptacji fazy.
 Rozstrzygnięcie o zaniku poprzecznym wymaga pojedynczego rozpoznanego
 modu fazowego.
@@ -734,8 +738,10 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `void recover_isolated_phase_line` | Odtwarza parę własną z wydzielonego bloku fazowego 2A po zgodnym dopasowaniu kierunku i wykładnika. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool phase_band_endpoints_and_autonomous_shear` | Sprawdza blok Jordana przy różnych początkach czasu i odrzuca fałszywą neutralność pochodzącą z innego kierunku. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `refine_autonomous_phase_jvp` | Sprawdza pochodną w kierunku fazy względem niezależnej różnicy centralnej z uwzględnieniem znoszenia składowych wymiany. |
-| `crates/fullmag-runner/src/native_fem/floquet_hill.rs` | `decode_floquet_spectrum` | Sprawdza rozmiar widma, siatkę, pracę operatora, residua oraz zgodność wykładników i mnożników. |
+| `crates/fullmag-runner/src/native_fem/floquet_hill.rs` | `decode_floquet_spectrum` | Sprawdza rozmiar widma, siatkę, pracę operatora, residua, pary wykładników i mnożników oraz zgodność fazy w zapisanym podzbiorze widma. |
+| `crates/fullmag-runner/src/native_fem/floquet_hill.rs` | `native_spectrum_must_bind_the_requested_grid_band_and_multipliers` | Odrzuca brak fazy w pełnym widmie HBM i sprzeczne odległości od jedności. W TW odróżnia wstęgę centralną od pozostałych. |
 | `examples/validation/_fem_spectral_certificates.py` | `check_hill_certificates` | Sprawdza spójność zapisanego widma i znaku wzrostu bez użycia biblioteki solvera. |
+| `scripts/test_fem_spectral_certificates.py` | `test_hill_certificates_distinguish_fixed_q_and_forced_response` | Sprawdza niezależny odczyt certyfikatu fazy w pełnym i obciętym widmie oraz przypadek wymuszonej orbity. |
 | `examples/validation/check_fem_forced_2b_oracle.py` | `p1_bloch_exchange_eigenvalues` | Odtwarza wszystkie pasma wymiany P1 dla zadanego sektora Blocha. |
 | `examples/validation/check_fem_forced_2b_oracle.py` | `check_leading_multipliers` | Sprawdza kolejność według modułu i krotność wszystkich publikowanych mnożników. |
 | `examples/validation/fem_forced_2b_periodic_q.py` | `Q_LONG_RAD_PER_M` | Dodaje zaburzenia o długości 480 nm oraz punkt 140 stabilny w sektorze jednorodnym. |

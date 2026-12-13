@@ -240,6 +240,8 @@
       ],
       "sources": [
         "hill-core",
+        "hill-receipt",
+        "hill-oracle",
         "tw-phase-reflector",
         "hbm-equatorial-shear",
         "phase-vector-contract"
@@ -755,13 +757,25 @@
       "id": "hill-receipt",
       "path": "crates/fullmag-runner/src/native_fem/floquet_hill.rs",
       "symbol": "decode_floquet_spectrum",
-      "responsibility": "Sprawdza rozmiar widma, siatkę, pracę operatora, residua oraz zgodność wykładników i mnożników."
+      "responsibility": "Sprawdza rozmiar widma, siatkę, pracę operatora, residua, pary wykładników i mnożników oraz zgodność fazy w zapisanym podzbiorze widma."
+    },
+    {
+      "id": "hill-receipt-regression",
+      "path": "crates/fullmag-runner/src/native_fem/floquet_hill.rs",
+      "symbol": "native_spectrum_must_bind_the_requested_grid_band_and_multipliers",
+      "responsibility": "Odrzuca brak fazy w pełnym widmie HBM i sprzeczne odległości od jedności. W TW odróżnia wstęgę centralną od pozostałych."
     },
     {
       "id": "hill-oracle",
       "path": "examples/validation/_fem_spectral_certificates.py",
       "symbol": "check_hill_certificates",
       "responsibility": "Sprawdza spójność zapisanego widma i znaku wzrostu bez użycia biblioteki solvera."
+    },
+    {
+      "id": "hill-oracle-regression",
+      "path": "scripts/test_fem_spectral_certificates.py",
+      "symbol": "test_hill_certificates_distinguish_fixed_q_and_forced_response",
+      "responsibility": "Sprawdza niezależny odczyt certyfikatu fazy w pełnym i obciętym widmie oraz przypadek wymuszonej orbity."
     },
     {
       "id": "bloch-exchange-oracle",
