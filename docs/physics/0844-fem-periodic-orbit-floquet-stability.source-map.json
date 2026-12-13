@@ -79,7 +79,8 @@
         "kf"
       ],
       "sources": [
-        "hill-core"
+        "hill-core",
+        "larmor-exchange-abi"
       ]
     },
     {
@@ -860,6 +861,12 @@
       "path": "backends/fem/cpu/mfem/interactions/local_anisotropy_jacobian.hpp",
       "symbol": "add_cubic_anisotropy_jacobian",
       "responsibility": "Oblicza pochodną pola kubicznego dla trzech stałych materiałowych."
+    },
+    {
+      "id": "larmor-exchange-abi",
+      "path": "backends/fem/tests/frequency_domain/autonomous_orbit_abi_contract.cpp",
+      "symbol": "void verify_larmor_exchange_spectrum",
+      "responsibility": "Porównuje osiem mnożników precesji na czworościanie z analitycznym widmem wymiany P1."
     },
     {
       "id": "local-tangent-contract",

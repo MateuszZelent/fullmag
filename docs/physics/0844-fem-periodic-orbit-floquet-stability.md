@@ -590,7 +590,27 @@ Natywny wariant `fullmag_fem_backend_solve_periodic_floquet_hill_v1` przyjmuje i
 
 Test `fem_periodic_orbit_field_contract` porównuje pochodną z niezależnym różniczkowaniem pól węzłowych dla osi zmiennych w przestrzeni. Sprawdza liniowość zespoloną przy skalach od $10^{-15}$ do $10^4$, zgodność osi na granicy komórki oraz odrzucenie powierzchniowego operatora IPMA przy $\mathbf Q\ne0$. Test `fem_floquet_hill_contract` obejmuje obrót bazy zdegenerowanego dubletu, zmianę wymiaru podprzestrzeni, wymuszenie podłużne, odrzucenie stacjonarnej 2A i analityczne widmo równikowej precesji wymiennej. Dodatkowy test przykłada pole zależne jawnie od fazy, które znika na orbicie i zmienia pochodną poza nią. Ten przypadek musi utracić certyfikat neutralności.
 
-W drugim teście ujemnym pole osiowe otrzymuje przyrost
+Test `verify_larmor_exchange_spectrum` porównuje wynik ABI FEM CPU z pełnym
+widmem wymiany na jednym magnetycznym czworościanie P1. Trzy wzajemnie
+prostopadłe krawędzie wychodzące z jednego wierzchołka mają długość
+$a=12\,\mathrm{nm}$. Sąsiedni czworościan powietrza nie wnosi masy
+magnetycznej. Po podzieleniu macierzy sztywności przez masę skupioną
+otrzymujemy laplasjan grafu gwiazdowego pomnożony przez $4/a^2$.
+Jego bezwymiarowe wartości własne to $s\in\{0,1,1,4\}$.
+
+Przy $M_s=8\cdot10^5\,\mathrm{A\,m^{-1}}$, sztywności wymiany
+$A_\mathrm{ex}=13\,\mathrm{pJ\,m^{-1}}$ i zerowym tłumieniu
+jednorodny stożek o kącie $0{,}83$ rad obraca się z częstością
+$\omega=\gamma_0 H_0$. W układzie obracającym się pole $H_0$ znosi
+się z członem związanym z obrotem bazy. Każdy mod daje parę mnożników
+$\rho_{s,\pm}=\exp(\pm2\pi\mathrm i\,s r)$,
+gdzie $r=8A_\mathrm{ex}/(\mu_0 M_s a^2 H_0)$.
+Dla $r=1000{,}1$ oraz $r=50000{,}1$ test sprawdza osiem wartości wraz
+z krotnościami, w tym dwa kierunki neutralne. Dopuszczalny błąd
+$|\operatorname{Re}\mu|/\omega$ wynosi $10^{-8}$, a odległość
+zespolonego mnożnika od wzorca ma być mniejsza niż $2\pi\cdot10^{-8}$.
+
+W teście ujemnym pole osiowe otrzymuje przyrost
 $80\,\mathrm{A\,m^{-1}}(m_x\sin\theta-m_y\cos\theta)$ przy polu
 stałym $2000\,\mathrm{A\,m^{-1}}$. Na równiku przyrost znika dla
 azymutu równego $\theta$. Pochodna przyrostu po azymucie wynosi
@@ -779,6 +799,7 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `prepare_periodic_cell_bloch` | Waliduje signed Q względem translacji period-pair i składa dyskretne nodalne P1 C(Q)^H K C(Q) oraz wybraną masę. |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `evaluate_periodic_cell_bloch` | Dołącza Blochową wymianę i wariację lokalnego pola do zespolonego zaburzenia każdej fazy. |
 | `backends/fem/cpu/mfem/interactions/local_anisotropy_jacobian.hpp` | `add_uniaxial_anisotropy_jacobian`, `add_cubic_anisotropy_jacobian` | Obliczają pochodne pól węzłowych używane przez relaksację i operator Floqueta. |
+| `backends/fem/tests/frequency_domain/autonomous_orbit_abi_contract.cpp` | `void verify_larmor_exchange_spectrum` | Porównuje osiem mnożników precesji na czworościanie z analitycznym widmem wymiany P1. |
 | `backends/fem/tests/frequency_domain/periodic_orbit_field_contract.cpp` | `main` | Sprawdza skalowanie zespolonej pochodnej względem niezależnej próby różnicowej i spójność osi anizotropii. |
 | `backends/fem/src/frequency_domain/driven_orbit_abi.cpp` | `fullmag_fem_backend_trace_driven_orbit_v1` | Rozwija zredukowane klasy periodyczne do pełnej, Γ-seam-equal orbity źródłowej. |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.hpp` | `FemOrbitField` | Ewaluuje aktualne pole efektywne modelu źródłowego FEM. |

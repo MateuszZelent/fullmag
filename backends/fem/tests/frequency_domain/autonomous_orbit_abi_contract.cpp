@@ -84,7 +84,7 @@ void check(bool condition, const char *message) {
         std::exit(1);
     }
 }
-enum class TorqueKind { cpp, sot };
+enum class TorqueKind { none, cpp, sot };
 
 fullmag_fem_plan_desc macrospin_plan(
     TorqueKind torque,
@@ -159,7 +159,7 @@ fullmag_fem_plan_desc macrospin_plan(
         plan.stt_active_node_mask_len = kCppActiveNodeMask.size();
         plan.stt_active_element_mask = kCppActiveElementMask.data();
         plan.stt_active_element_mask_len = kCppActiveElementMask.size();
-    } else {
+    } else if (torque == TorqueKind::sot) {
         plan.has_prescribed_sot = 1;
         plan.sot_formula_version = FULLMAG_FEM_SOT_FORMULA_PRESCRIBED_V1;
         plan.sot_current_density_am2 = current_density;
@@ -276,22 +276,20 @@ int interrupt_now(void *user_data) {
     return 1;
 }
 
-void verify_autonomous_linearization(
-    fullmag_fem_backend *backend, const TraceState &trace, double current, double omega) {
-    // At lambda=1 with no anisotropy the gain balances Gilbert loss for
-    // every cone angle. Time shift and cone angle are both neutral. The
-    // spatial exchange modes retain strictly negative growth.
+fullmag_fem_floquet_hill_request_v1 hill_request(
+    fullmag_fem_floquet_hill_orbit_kind_v1 kind, const double *orbit,
+    std::size_t phase_count, double omega) {
     fullmag_fem_floquet_hill_request_v1 request{};
     request.abi_version = FULLMAG_FEM_FLOQUET_HILL_ABI_V1;
     request.struct_size = sizeof(request);
-    request.orbit_kind = FULLMAG_FEM_FLOQUET_HILL_ORBIT_AUTO_OSCILLATOR_2C;
+    request.orbit_kind = kind;
     request.hill_harmonics = 3;
     request.num_exponents = 2;
-    request.phase_count = kOutputPhases;
+    request.phase_count = phase_count;
     request.node_count = kNodeCount;
     request.active_node_count = kActiveSpinCount;
-    request.orbit_m_xyz = trace.frames.data();
-    request.orbit_len = trace.frames.size();
+    request.orbit_m_xyz = orbit;
+    request.orbit_len = phase_count * kFieldLength;
     request.angular_frequency_rad_s = omega;
     request.orbit_residual_rtol = 1.e-8;
     request.hill_residual_rtol = 1.e-8;
@@ -299,6 +297,80 @@ void verify_autonomous_linearization(
     request.replica_shift_rtol = 1.e-5;
     request.max_outer_harmonic_fraction = 1.e-3;
     request.goldstone_multiplier_tol = 1.e-6;
+    return request;
+}
+
+void verify_larmor_exchange_spectrum(double ratio) {
+    std::array<double, kFieldLength> reference{};
+    for (std::size_t node = 0; node < kActiveSpinCount; ++node) {
+        reference[3u * node + 2u] = 1.0;
+    }
+    auto plan = macrospin_plan(TorqueKind::none, reference, 0.0);
+    plan.material.damping = 0.0;
+    // The right tetrahedron with lumped mass has the spectrum
+    // (4 / a^2) * {0, 1, 1, 4}. The adjacent air cell contributes no mass.
+    plan.external_field_am[2] = 8.0 * plan.material.exchange_stiffness /
+        (kMu0 * kMs * kEdge * kEdge * ratio);
+    const double omega = kGamma * plan.external_field_am[2];
+    std::unique_ptr<fullmag_fem_backend, decltype(&fullmag_fem_backend_destroy)> backend(
+        fullmag_fem_backend_create(&plan), fullmag_fem_backend_destroy);
+    check(backend != nullptr, fullmag_fem_backend_last_error(nullptr));
+
+    std::vector<double> orbit;
+    make_seed(orbit, reference);
+    auto request = hill_request(FULLMAG_FEM_FLOQUET_HILL_ORBIT_CONSERVATIVE_2A,
+                                orbit.data(), kSeedPhases, omega);
+    constexpr std::size_t count = 2u * kActiveSpinCount;
+    request.num_exponents = count;
+    std::array<double, 2u * count> exponents{}, multipliers{};
+    fullmag_fem_floquet_hill_certificate_v1 result{};
+    const int status = fullmag_fem_backend_solve_floquet_hill_v1(
+        backend.get(), &request, exponents.data(), exponents.size(),
+        multipliers.data(), multipliers.size(), &result);
+    check(status == FULLMAG_FEM_OK, fullmag_fem_backend_last_error(backend.get()));
+    check(result.exponent_count == count &&
+              (result.flags & FULLMAG_FEM_FLOQUET_HILL_CERT_GOLDSTONE_VALID) != 0u,
+          "the full 2A tetrahedron spectrum must include the phase mode");
+
+    // In the co-rotating frame only the exchange rotation remains. Sort
+    // by principal frequency to check multiplicities independently of rank.
+    std::array<std::size_t, count> order{};
+    for (std::size_t i = 0; i < count; ++i) {
+        order[i] = i;
+        check(std::isfinite(exponents[2*i]) && std::isfinite(exponents[2*i+1]) &&
+                  std::isfinite(multipliers[2*i]) && std::isfinite(multipliers[2*i+1]),
+              "non-finite Larmor spectrum");
+    }
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return exponents[2*a+1] < exponents[2*b+1];
+    });
+    const double r = std::remainder(ratio, 1.0);
+    const std::array<double, count> frequencies{-4*r, -r, -r, 0.0, 0.0, r, r, 4*r};
+    double max_rate = 0.0;
+    double max_error = 0.0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto j = order[i];
+        const double angle = 2.0 * kPi * frequencies[i];
+        max_rate = std::max(max_rate, std::abs(exponents[2*j]) / omega);
+        max_error = std::max(max_error, std::hypot(multipliers[2*j] - std::cos(angle),
+                                                  multipliers[2*j+1] - std::sin(angle)));
+    }
+    std::printf("Larmor P1 r=%.1f max_abs_re_over_omega=%.12e max_multiplier_error=%.12e "
+                "refinement=%.12e shift=%.12e\n",
+                ratio, max_rate, max_error, result.spectrum_refinement_relative_error,
+                result.replica_shift_relative_error);
+    check(max_rate < 1.e-8, "undamped exchange acquired a resolved Floquet growth or decay");
+    check(max_error < 2.0 * kPi * 1.e-8,
+          "the P1 exchange multipliers disagree with the rotating-frame solution");
+}
+
+void verify_autonomous_linearization(
+    fullmag_fem_backend *backend, const TraceState &trace, double current, double omega) {
+    // At lambda=1 with no anisotropy the gain balances Gilbert loss for
+    // every cone angle. Time shift and cone angle are both neutral. The
+    // spatial exchange modes retain strictly negative growth.
+    auto request = hill_request(FULLMAG_FEM_FLOQUET_HILL_ORBIT_AUTO_OSCILLATOR_2C,
+                                trace.frames.data(), kOutputPhases, omega);
     std::array<double, 4> exponents{}, multipliers{};
     fullmag_fem_floquet_hill_certificate_v1 result{};
     auto solve = [&](double signed_j) {
@@ -557,6 +629,8 @@ int main() {
     run_signed_torque_case(TorqueKind::cpp, kJCpp);
     run_signed_torque_case(TorqueKind::sot, kJSot);
     exercise_cpp_target_mask_contract();
+    verify_larmor_exchange_spectrum(1000.1);
+    verify_larmor_exchange_spectrum(50000.1);
     std::puts("PASS: fem_autonomous_llgs_orbit_abi");
     return 0;
 }
