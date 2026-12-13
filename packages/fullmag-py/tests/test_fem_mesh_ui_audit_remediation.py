@@ -1800,6 +1800,107 @@ class TestFemMeshUiAuditRemediation(unittest.TestCase):
                 f"real-scene automatic_mesh variant '{label}' must qualify for CAS reuse",
             )
 
+    def test_mo11b_realize_automatic_domain_mesh_remaps_region_markers_to_object_ids(
+        self,
+    ) -> None:
+        """Addendum 9d: realize_automatic_domain_mesh_from_scene must emit canonical object_ids, not lowered *_geom names."""
+        from fullmag.runtime.airbox_estimate import realize_automatic_domain_mesh_from_scene
+
+        scene = {
+            "version": "scene.v2",
+            "revision": 25,
+            "study": {
+                "requested_backend": "fem",
+                "backend": "fem",
+                "requested_device": "cpu",
+                "demag_enabled": True,
+                "exchange_enabled": True,
+                "shared_domain_mesh": {
+                    "hmax": 8e-9,
+                    "maximum_element_size": 8e-9,
+                    "order": 1,
+                },
+                "mesh_defaults": {
+                    "hmax": 8e-9,
+                    "maximum_element_size": 8e-9,
+                    "order": 1,
+                },
+                "universe_mesh": {"mode": "auto"},
+                "automatic_mesh": {
+                    "airbox": {
+                        "field_atol": 50000.0,
+                        "field_rtol": 0.25,
+                        "max_dofs": 20000,
+                    },
+                    "body_object_ids": [],
+                },
+                "stages": [],
+            },
+            "universe": {"mode": "auto"},
+            "materials": [
+                {
+                    "id": "mat-1",
+                    "name": "Permalloy",
+                    "properties": {"Ms": 400e3, "Aex": 20e-12, "alpha": 0.5},
+                }
+            ],
+            "magnetization_assets": [
+                {
+                    "id": "mag-1",
+                    "name": "UniformX",
+                    "kind": "uniform",
+                    "direction": [1.0, 0.0, 0.0],
+                }
+            ],
+            "objects": [
+                {
+                    "id": "thin-film-pad-mxmebic5",
+                    "name": "thin_film_pad",
+                    "role": "magnet",
+                    "enabled": True,
+                    "material_ref": "mat-1",
+                    "magnetization_ref": "mag-1",
+                    "geometry": {
+                        "geometry_kind": "Box",
+                        "geometry_params": {"size": [12e-9, 10e-9, 8e-9]},
+                    },
+                    "transform": {"translation": [0.0, 0.0, -8e-9]},
+                },
+                {
+                    "id": "bulk-pillar-mxmedncv",
+                    "name": "bulk_pillar",
+                    "role": "magnet",
+                    "enabled": True,
+                    "material_ref": "mat-1",
+                    "magnetization_ref": "mag-1",
+                    "geometry": {
+                        "geometry_kind": "Box",
+                        "geometry_params": {"size": [10e-9, 10e-9, 8e-9]},
+                    },
+                    "transform": {"translation": [0.0, 0.0, 8e-9]},
+                },
+            ],
+        }
+
+        _mesh, region_markers, report_payload = realize_automatic_domain_mesh_from_scene(scene)
+        expected_ids = {"thin-film-pad-mxmebic5", "bulk-pillar-mxmedncv"}
+        emitted_names = {entry["geometry_name"] for entry in region_markers}
+        self.assertEqual(
+            emitted_names,
+            expected_ids,
+            f"region_markers must use canonical object_ids, got {region_markers!r}",
+        )
+        self.assertNotIn("thin_film_pad_geom", emitted_names)
+        self.assertNotIn("bulk_pillar_geom", emitted_names)
+        report_markers = report_payload.get("region_markers")
+        if isinstance(report_markers, list) and report_markers:
+            report_names = {entry["geometry_name"] for entry in report_markers}
+            self.assertEqual(
+                report_names,
+                expected_ids,
+                f"report_payload['region_markers'] must use canonical object_ids, got {report_markers!r}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -125,6 +125,23 @@ def estimate_airbox_from_scene(
     return _validate_result(result)
 
 
+def _remap_region_markers_to_object_ids(
+    markers: Any,
+    geom_to_object_id: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    remapped: list[dict[str, Any]] = []
+    for entry in markers:
+        if isinstance(entry, Mapping):
+            item = dict(entry)
+            name = item.get("geometry_name")
+            if isinstance(name, str) and name in geom_to_object_id:
+                item["geometry_name"] = geom_to_object_id[name]
+            remapped.append(item)
+        else:
+            remapped.append(entry)
+    return remapped
+
+
 def realize_automatic_domain_mesh_from_scene(
     scene_document: Mapping[str, Any],
     *,
@@ -160,4 +177,14 @@ def realize_automatic_domain_mesh_from_scene(
         if callable(getattr(build_report, "to_dict", None))
         else dict(build_report)
     )
-    return domain_mesh, list(region_markers), report_payload
+    geom_to_object_id = loaded.problem._geometry_object_ids()
+    remapped_region_markers = _remap_region_markers_to_object_ids(
+        region_markers,
+        geom_to_object_id,
+    )
+    if isinstance(report_payload.get("region_markers"), list):
+        report_payload["region_markers"] = _remap_region_markers_to_object_ids(
+            report_payload["region_markers"],
+            geom_to_object_id,
+        )
+    return domain_mesh, remapped_region_markers, report_payload
