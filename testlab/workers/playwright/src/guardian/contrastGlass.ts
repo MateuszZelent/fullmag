@@ -7,7 +7,7 @@ import type {
   VisualHygieneStatus,
 } from "@testlab/contracts";
 
-import { decodePngRgba } from "./pngCodec.js";
+import { cropPngRgba, decodePngRgba, type DecodedPngImage } from "./pngCodec.js";
 
 export interface GlassTextAuditTarget {
   readonly selector: string;
@@ -33,6 +33,8 @@ export interface ContrastEngineContext {
   readonly iframeOffsetRect?: GuardianBoundingBox | null;
   readonly iframeSelector?: string | null;
   readonly skipAxeScan?: boolean;
+  readonly preCapturedTargetImage?: DecodedPngImage | null;
+  readonly expectedTargetViewport?: { readonly width: number; readonly height: number } | null;
 }
 
 export const GUARDIAN_WCAG_AXE_RULES: readonly string[] = [
@@ -146,13 +148,8 @@ function rgbDistanceSquared(
   return dr * dr + dg * dg + db * db;
 }
 
-/**
- * Decodes a PNG screenshot clip of a glass text bounding box, masks out thin foreground glyph pixels
- * near `fgRgb` (while preserving contiguous `>= 3x3` bright background blocks even if they match `fgRgb`),
- * and evaluates `p10/p90` worst-case contrast across the composited backdrop.
- */
-export function sampleGlassContrastFromPng(
-  pngBuffer: Uint8Array | Buffer,
+export function sampleGlassContrastFromDecodedImage(
+  decoded: DecodedPngImage,
   fgRgb: [number, number, number],
   options: {
     readonly isLargeText?: boolean;
@@ -160,7 +157,6 @@ export function sampleGlassContrastFromPng(
     readonly fgMaskDistanceThreshold?: number;
   } = {},
 ): SampledGlassContrastResult {
-  const decoded = decodePngRgba(pngBuffer);
   const { width, height, data } = decoded;
   const isLargeText = options.isLargeText === true;
   const isSolidBackground = options.isSolidBackground === true;
@@ -177,22 +173,72 @@ export function sampleGlassContrastFromPng(
     }
   }
 
-  const isContiguousSameColorPatch = (x: number, y: number): boolean => {
-    if (x <= 0 || y <= 0 || x >= width - 1 || y >= height - 1) {
-      return false;
-    }
-    for (let dy = -1; dy <= 1; dy += 1) {
-      const rowOffset = (y + dy) * width;
-      for (let dx = -1; dx <= 1; dx += 1) {
-        if (nearFg[rowOffset + (x + dx)] === 0) {
-          return false;
+  // Mark all 9 pixels of every contiguous >= 3x3 near-fg patch so solid bright WebGL glare
+  // blocks matching fgRgb are preserved as background rather than treated as glyph strokes.
+  const inContiguousPatch = new Uint8Array(totalPixels);
+  for (let y = 1; y < height - 1; y += 1) {
+    for (let x = 1; x < width - 1; x += 1) {
+      let allNine = true;
+      for (let dy = -1; dy <= 1 && allNine; dy += 1) {
+        const rowOff = (y + dy) * width;
+        for (let dx = -1; dx <= 1; dx += 1) {
+          if (nearFg[rowOff + (x + dx)] === 0) {
+            allNine = false;
+            break;
+          }
+        }
+      }
+      if (allNine) {
+        for (let dy = -1; dy <= 1; dy += 1) {
+          const rowOff = (y + dy) * width;
+          for (let dx = -1; dx <= 1; dx += 1) {
+            inContiguousPatch[rowOff + (x + dx)] = 1;
+          }
         }
       }
     }
-    return true;
-  };
+  }
 
-  const maskedBgSamples: Array<[number, number, number]> = [];
+  const isGlyphCore = new Uint8Array(totalPixels);
+  for (let p = 0; p < totalPixels; p += 1) {
+    if (nearFg[p] === 1 && inContiguousPatch[p] === 0) {
+      isGlyphCore[p] = 1;
+    }
+  }
+
+  // Dilate non-patch glyph core pixels by 1 px (8-connected) so anti-aliased glyph fringes
+  // do not skew p10Lum/p90Lum on tight single-word glass labels.
+  const isMaskedGlyphOrFringe = new Uint8Array(totalPixels);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const p = y * width + x;
+      if (inContiguousPatch[p] === 1) continue;
+      if (isGlyphCore[p] === 1) {
+        isMaskedGlyphOrFringe[p] = 1;
+        continue;
+      }
+      let touchesGlyphCore = false;
+      const y0 = Math.max(0, y - 1);
+      const y1 = Math.min(height - 1, y + 1);
+      const x0 = Math.max(0, x - 1);
+      const x1 = Math.min(width - 1, x + 1);
+      for (let ny = y0; ny <= y1 && !touchesGlyphCore; ny += 1) {
+        const rowOff = ny * width;
+        for (let nx = x0; nx <= x1; nx += 1) {
+          if (isGlyphCore[rowOff + nx] === 1) {
+            touchesGlyphCore = true;
+            break;
+          }
+        }
+      }
+      if (touchesGlyphCore) {
+        isMaskedGlyphOrFringe[p] = 1;
+      }
+    }
+  }
+
+  const dilatedBgSamples: Array<[number, number, number]> = [];
+  const coreOnlyBgSamples: Array<[number, number, number]> = [];
   const allOpaqueSamples: Array<[number, number, number]> = [];
   // Subsample stride on very large clips to stay well within <180 ms quick-pass budget.
   const stride = totalPixels > 8192 ? Math.ceil(totalPixels / 4096) : 1;
@@ -206,14 +252,20 @@ export function sampleGlassContrastFromPng(
     const b = data[idx + 2]!;
     const sample: [number, number, number] = [r, g, b];
     allOpaqueSamples.push(sample);
-    const x = p % width;
-    const y = Math.floor(p / width);
-    if (nearFg[p] === 0 || isContiguousSameColorPatch(x, y)) {
-      maskedBgSamples.push(sample);
+    if (isGlyphCore[p] === 0) {
+      coreOnlyBgSamples.push(sample);
+    }
+    if (isMaskedGlyphOrFringe[p] === 0) {
+      dilatedBgSamples.push(sample);
     }
   }
 
-  const effectiveSamples = maskedBgSamples.length >= 4 ? maskedBgSamples : allOpaqueSamples;
+  const effectiveSamples =
+    dilatedBgSamples.length >= 4
+      ? dilatedBgSamples
+      : coreOnlyBgSamples.length >= 4
+        ? coreOnlyBgSamples
+        : allOpaqueSamples;
   const { crWorst, p10Lum, p90Lum } = computeGlassWorstCaseContrast(fgRgb, effectiveSamples);
   const status = classifyGlassTextContrast(crWorst, isLargeText, isSolidBackground);
 
@@ -224,6 +276,23 @@ export function sampleGlassContrastFromPng(
     status,
     sampleCount: effectiveSamples.length,
   };
+}
+
+/**
+ * Decodes a PNG screenshot clip of a glass text bounding box, masks out thin foreground glyph pixels
+ * plus their 1 px anti-aliased fringe (while preserving contiguous `>= 3x3` bright background blocks
+ * even if they match `fgRgb`), and evaluates `p10/p90` worst-case contrast across the composited backdrop.
+ */
+export function sampleGlassContrastFromPng(
+  pngBuffer: Uint8Array | Buffer,
+  fgRgb: [number, number, number],
+  options: {
+    readonly isLargeText?: boolean;
+    readonly isSolidBackground?: boolean;
+    readonly fgMaskDistanceThreshold?: number;
+  } = {},
+): SampledGlassContrastResult {
+  return sampleGlassContrastFromDecodedImage(decodePngRgba(pngBuffer), fgRgb, options);
 }
 
 export function offsetClipByIframeRect(
@@ -317,25 +386,66 @@ export async function runContrastAndGlassEngine(
   }
 
   const viewportSize = page.viewportSize();
-  const cappedTargets = glassTargets.slice(0, 24);
+  const preCaptured = ctx.preCapturedTargetImage ?? null;
+  const expectedTargetVp = ctx.expectedTargetViewport ?? null;
+  const canSliceFromPreCaptured =
+    preCaptured !== null &&
+    expectedTargetVp !== null &&
+    expectedTargetVp.width > 0 &&
+    expectedTargetVp.height > 0 &&
+    preCaptured.width >= expectedTargetVp.width &&
+    preCaptured.height >= expectedTargetVp.height;
+
+  const scaleX =
+    canSliceFromPreCaptured && preCaptured && expectedTargetVp
+      ? preCaptured.width / expectedTargetVp.width
+      : 1;
+  const scaleY =
+    canSliceFromPreCaptured && preCaptured && expectedTargetVp
+      ? preCaptured.height / expectedTargetVp.height
+      : 1;
+
+  const cappedTargets = canSliceFromPreCaptured ? glassTargets : glassTargets.slice(0, 24);
 
   for (const item of cappedTargets) {
     const rawClip = offsetClipByIframeRect(item.rect, ctx.iframeOffsetRect);
     const safeClip = clampScreenshotClipToViewport(rawClip, viewportSize);
     if (!safeClip) continue;
 
-    let clipPng: Buffer;
-    try {
-      clipPng = await page.screenshot({ clip: safeClip });
-    } catch {
-      continue;
+    const isSolid = item.isSolidBackground === true || ctx.reducedTransparency === true;
+    let sampled: SampledGlassContrastResult | null = null;
+
+    if (canSliceFromPreCaptured && preCaptured && expectedTargetVp) {
+      const localX = Math.max(0, Math.round(item.rect.x * scaleX));
+      const localY = Math.max(0, Math.round(item.rect.y * scaleY));
+      const localW = Math.min(preCaptured.width - localX, Math.round(item.rect.width * scaleX));
+      const localH = Math.min(preCaptured.height - localY, Math.round(item.rect.height * scaleY));
+      if (localW >= 2 && localH >= 2) {
+        const cropped = cropPngRgba(preCaptured, {
+          x: localX,
+          y: localY,
+          width: localW,
+          height: localH,
+        });
+        sampled = sampleGlassContrastFromDecodedImage(cropped, item.fgRgb, {
+          isLargeText: item.isLargeText,
+          isSolidBackground: isSolid,
+        });
+      }
     }
 
-    const isSolid = item.isSolidBackground === true || ctx.reducedTransparency === true;
-    const sampled = sampleGlassContrastFromPng(clipPng, item.fgRgb, {
-      isLargeText: item.isLargeText,
-      isSolidBackground: isSolid,
-    });
+    if (!sampled) {
+      let clipPng: Buffer;
+      try {
+        clipPng = await page.screenshot({ clip: safeClip });
+      } catch {
+        continue;
+      }
+      sampled = sampleGlassContrastFromPng(clipPng, item.fgRgb, {
+        isLargeText: item.isLargeText,
+        isSolidBackground: isSolid,
+      });
+    }
 
     if (sampled.status === "failed" || sampled.status === "warning") {
       const roundedCr = Number(sampled.crWorst.toFixed(2));

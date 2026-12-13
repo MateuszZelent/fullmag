@@ -795,3 +795,415 @@ test("runContrastAndGlassEngine integrates @axe-core/playwright AxeBuilder scope
   assert.ok((capturedAxeOptions as any)?.runOnly?.values?.includes("button-name"));
 });
 
+// ── 5. Fix Round 1 Regression Tests (#281 / #282) ──
+
+test("Fix Round 1 (Important #1): 2D ECharts <canvas> view without mounted [data-testid='viewport-3d'] does not probe WebGL or emit false WEBGL_ZERO_DRAWING_BUFFER", async () => {
+  const artifactDir = mkdtempSync(path.join(tmpdir(), "fmv-fix1-2d-"));
+  const savedGlobalDoc = (globalThis as any).document;
+  const savedGlobalComputedStyle = (globalThis as any).getComputedStyle;
+  const savedGlobalInnerWidth = (globalThis as any).innerWidth;
+  const savedGlobalInnerHeight = (globalThis as any).innerHeight;
+
+  let echarts2dWebglProbed = false;
+
+  const echarts2dCanvas = {
+    tagName: "CANVAS",
+    className: "zr-canvas",
+    childNodes: [],
+    children: [],
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    closest: () => null,
+    addEventListener: () => {},
+    getBoundingClientRect: () => ({ left: 40, top: 80, right: 840, bottom: 480, width: 800, height: 400 }),
+    getContext: (kind: string) => {
+      if (kind === "webgl2" || kind === "webgl") {
+        echarts2dWebglProbed = true;
+        return null; // Already bound to "2d" context per HTML Canvas spec!
+      }
+      return {};
+    },
+  };
+
+  const echartsContainer = {
+    tagName: "DIV",
+    className: "echarts-surface",
+    childNodes: [],
+    children: [echarts2dCanvas],
+    getAttribute: (name: string) => {
+      if (name === "data-testid") return "analysis-energy-chart";
+      if (name === "data-has-series") return "true";
+      return null;
+    },
+    hasAttribute: (name: string) => name === "_echarts_instance_",
+    closest: () => null,
+    querySelector: (sel: string) => (sel.includes("canvas") ? echarts2dCanvas : null),
+    getBoundingClientRect: () => ({ left: 40, top: 80, right: 840, bottom: 480, width: 800, height: 400 }),
+  };
+
+  const structuralEmptyExplorerNode = {
+    tagName: "DIV",
+    className: "fm-tree-header",
+    childNodes: [],
+    children: [],
+    getAttribute: (name: string) => (name === "data-node-id" ? "model:objects" : null),
+    hasAttribute: (name: string) => name === "data-node-id",
+    closest: () => null,
+    getBoundingClientRect: () => ({ left: 0, top: 40, right: 240, bottom: 68, width: 240, height: 28 }),
+  };
+
+  try {
+    (globalThis as any).innerWidth = 1440;
+    (globalThis as any).innerHeight = 900;
+    (globalThis as any).getComputedStyle = () => ({
+      display: "block",
+      visibility: "visible",
+      opacity: "1",
+      overflow: "visible",
+      overflowX: "visible",
+      overflowY: "visible",
+      backdropFilter: "none",
+      backgroundColor: "rgb(24, 24, 37)",
+      color: "rgb(205, 214, 244)",
+    });
+    (globalThis as any).document = {
+      documentElement: {
+        clientWidth: 1440,
+        clientHeight: 900,
+        scrollWidth: 1440,
+        getAttribute: (name: string) => (name === "data-theme" ? "dark" : null),
+        setAttribute: () => {},
+        removeAttribute: () => {},
+      },
+      body: {
+        querySelectorAll: () => [echartsContainer, echarts2dCanvas, structuralEmptyExplorerNode],
+      },
+      querySelector: (sel: string) => {
+        if (sel === '[data-testid="viewport-3d"] canvas' || sel === '[data-testid="viewport-3d"]') {
+          return null; // 3D viewport is unmounted on this 2D Analysis tab!
+        }
+        if (sel === "canvas") {
+          return echarts2dCanvas;
+        }
+        return null;
+      },
+      querySelectorAll: (sel: string) => {
+        if (sel.includes("_echarts_instance_")) return [echartsContainer];
+        if (sel === "[data-node-id]") return [structuralEmptyExplorerNode];
+        if (sel === '[data-node-id^="model:object:"]') return [];
+        return [];
+      },
+    };
+
+    const pageWithRealDomEval = {
+      on: () => {},
+      off: () => {},
+      viewportSize: () => ({ width: 1440, height: 900 }),
+      setViewportSize: async () => {},
+      emulateMedia: async () => {},
+      screenshot: async () =>
+        createSolidOrTwoTonePng({ width: 160, height: 100, fillPixel: () => [24, 24, 37, 255] }),
+      evaluate: async (fn: any, arg: any) => await fn(arg),
+      mainFrame: () => ({}),
+    };
+
+    const report = await GuardianSuite.run(pageWithRealDomEval as any, {
+      stageId: "stage_3",
+      mode: "quick",
+      artifactDir,
+      seedKind: "python_script",
+      skipAxeScan: true,
+    });
+
+    assert.equal(echarts2dWebglProbed, false, "Must never probe WebGL context on a 2D ECharts canvas");
+    assert.equal(
+      report.findings.some((f) => f.code === "WEBGL_ZERO_DRAWING_BUFFER"),
+      false,
+    );
+    assert.equal(report.status, "clean");
+  } finally {
+    (globalThis as any).document = savedGlobalDoc;
+    (globalThis as any).getComputedStyle = savedGlobalComputedStyle;
+    (globalThis as any).innerWidth = savedGlobalInnerWidth;
+    (globalThis as any).innerHeight = savedGlobalInnerHeight;
+    rmSync(artifactDir, { recursive: true, force: true });
+  }
+});
+
+test("Fix Round 1 (Important #2): Mode A Frame (1440x900 inside 1760x900 shell) reports 1440x900 in quick mode, resizes/restores frameElement + outer shell in full_matrix, and catches post-restore WebGL context loss", async () => {
+  const artifactDir = mkdtempSync(path.join(tmpdir(), "fmv-fix1-modea-"));
+  try {
+    let outerViewport = { width: 1760, height: 900 }; // 1440px iframe + 320px StageRecorderRail
+    let iframeBox = { x: 0, y: 0, width: 1440, height: 900 };
+    let theme: "dark" | "light" = "dark";
+    let loseWebglOnFinalRestore = false;
+    let webglLostNow = false;
+    const seenFrameSizes: Array<{ frameW: number; frameH: number; outerW: number; outerH: number }> = [];
+
+    const frameElementMock = {
+      boundingBox: async () => ({ ...iframeBox }),
+      evaluate: async (fn: any, arg?: any) => {
+        if (arg && typeof arg === "object" && "guardianFrameResizeOp" in arg) {
+          if (arg.guardianFrameResizeOp === "captureAndResize") {
+            const prev = { width: iframeBox.width, height: iframeBox.height };
+            iframeBox = { ...iframeBox, width: arg.width, height: arg.height };
+            return prev;
+          }
+          if (arg.guardianFrameResizeOp === "resize") {
+            iframeBox = { ...iframeBox, width: arg.width, height: arg.height };
+            return null;
+          }
+          if (arg.guardianFrameResizeOp === "restore" && arg.snapshot) {
+            iframeBox = { ...iframeBox, width: arg.snapshot.width, height: arg.snapshot.height };
+            return null;
+          }
+        }
+        // Fallback when real DOM callback runs on a minimal element double
+        const elDouble: any = {
+          id: "fmv-target-frame",
+          width: String(iframeBox.width),
+          height: String(iframeBox.height),
+          style: { width: `${iframeBox.width}px`, height: `${iframeBox.height}px` },
+          getAttribute: (k: string) =>
+            k === "width" ? String(iframeBox.width) : k === "height" ? String(iframeBox.height) : null,
+          setAttribute: (k: string, v: string) => {
+            if (k === "width") iframeBox = { ...iframeBox, width: Number.parseInt(v, 10) };
+            if (k === "height") iframeBox = { ...iframeBox, height: Number.parseInt(v, 10) };
+          },
+          removeAttribute: () => {},
+        };
+        const res = fn(elDouble, arg);
+        if (elDouble.style.width) {
+          const parsedW = Number.parseInt(elDouble.style.width, 10);
+          if (Number.isFinite(parsedW) && parsedW > 0) iframeBox = { ...iframeBox, width: parsedW };
+        }
+        if (elDouble.style.height) {
+          const parsedH = Number.parseInt(elDouble.style.height, 10);
+          if (Number.isFinite(parsedH) && parsedH > 0) iframeBox = { ...iframeBox, height: parsedH };
+        }
+        return res;
+      },
+    };
+
+    const pageMock = {
+      on: () => {},
+      off: () => {},
+      viewportSize: () => ({ ...outerViewport }),
+      setViewportSize: async (size: { width: number; height: number }) => {
+        outerViewport = { ...size };
+        if (loseWebglOnFinalRestore && size.width === 1760 && size.height === 900) {
+          webglLostNow = true;
+        }
+      },
+      emulateMedia: async () => {},
+      screenshot: async (opts?: { clip?: { x: number; y: number; width: number; height: number } }) => {
+        const w = Math.min(80, opts?.clip?.width ?? outerViewport.width);
+        const h = Math.min(50, opts?.clip?.height ?? outerViewport.height);
+        return createSolidOrTwoTonePng({
+          width: w,
+          height: h,
+          fillPixel: (x, y) => [30 + ((x * 7) % 120), 40 + ((y * 5) % 120), 70, 255],
+        });
+      },
+      mainFrame: () => ({}),
+    };
+
+    const frameMock = {
+      page: () => pageMock,
+      parentFrame: () => pageMock.mainFrame(),
+      frameElement: async () => frameElementMock,
+      evaluate: async (_fn: unknown, arg?: any) => {
+        if (arg?.guardianOp === "getState") {
+          return { theme, reducedTransparency: false };
+        }
+        if (arg?.guardianOp === "setState") {
+          if (arg.theme) theme = arg.theme;
+          return { theme, reducedTransparency: Boolean(arg.reducedTransparency) };
+        }
+        if (arg?.guardianOp === "collectDomAudit") {
+          seenFrameSizes.push({
+            frameW: iframeBox.width,
+            frameH: iframeBox.height,
+            outerW: outerViewport.width,
+            outerH: outerViewport.height,
+          });
+          return {
+            innerWidth: iframeBox.width,
+            innerHeight: iframeBox.height,
+            scrollWidth: iframeBox.width,
+            isCoarsePointer: iframeBox.width <= 1024,
+            theme,
+            reducedTransparency: false,
+            glassTextTargets: [],
+            corruptedTexts: [],
+            overflowCandidates: [],
+            siblingGroups: [],
+            landmarks: [],
+            controls: [],
+            hasNonEmptyScene: true,
+            webglContextLostCount: webglLostNow ? 1 : 0,
+            webglHealth: {
+              hasContext: true,
+              isContextLost: webglLostNow,
+              renderer: "ANGLE (SwiftShader)",
+              drawingBuffer: [iframeBox.width, iframeBox.height] as [number, number],
+            },
+            canvasRect: { x: 0, y: 0, width: 160, height: 100 },
+            charts: [],
+            frameDeltasMs: [16, 16],
+            stuckLoadingSelectors: [],
+          };
+        }
+        return null;
+      },
+    };
+
+    // 1. Quick mode on Mode A Frame must report Frame's 1440x900, NOT outer shell's 1760x900!
+    const quickReport = await GuardianSuite.run(frameMock as any, {
+      stageId: "stage_1",
+      mode: "quick",
+      artifactDir,
+      skipAxeScan: true,
+    });
+    assert.equal(quickReport.matrix[0]?.viewport, "1440x900");
+
+    // 2. Full matrix mode must resize both frameElement (1280x800, 720x1000) and outer shell (+320px rail),
+    // restore both to 1440x900 and 1760x900, and catch post-restore WebGL context loss!
+    seenFrameSizes.length = 0;
+    loseWebglOnFinalRestore = true;
+    const matrixReport = await GuardianSuite.run(frameMock as any, {
+      stageId: "stage_2",
+      mode: "full_matrix",
+      policy: {
+        viewports: ["1280x800", "720x1000"],
+        themes: ["dark"],
+        check_reduced_transparency: false,
+      },
+      artifactDir,
+      skipAxeScan: true,
+    });
+
+    assert.deepEqual(seenFrameSizes.slice(0, 2), [
+      { frameW: 1280, frameH: 800, outerW: 1600, outerH: 800 },
+      { frameW: 720, frameH: 1000, outerW: 1040, outerH: 1000 },
+    ]);
+    assert.equal(iframeBox.width, 1440);
+    assert.equal(iframeBox.height, 900);
+    assert.deepEqual(outerViewport, { width: 1760, height: 900 });
+    assert.equal(
+      matrixReport.findings.some((f) => f.code === "WEBGL_CONTEXT_LOST_AFTER_MATRIX_RESTORE"),
+      true,
+    );
+    assert.equal(matrixReport.status, "failed");
+  } finally {
+    rmSync(artifactDir, { recursive: true, force: true });
+  }
+});
+
+test("Fix Round 1 (Minor #1 & #2): 1px glyph fringe dilation prevents anti-aliased p90 skew, full-res pass slices glass clips via cropPngRgba in 1 screenshot, and PRIMARY_WORKSPACE_STARVED gates h < 240 on innerHeight >= 768", async () => {
+  // 1. Anti-aliased glyph fringe dilation test:
+  // White glyph core [245, 246, 250] at x=5,10,15 (y=3..6) with bright anti-aliased fringes [195, 198, 210]
+  // at x=4,6,9,11,14,16 over dark glass [24, 24, 37]. Without 1px dilation, >20% of unmasked pixels are [195, 198, 210]
+  // causing false p90 failure; with 1px dilation, fringes around thin glyph cores are masked cleanly!
+  const fgWhite: [number, number, number] = [245, 246, 250];
+  const aaGlassPng = createSolidOrTwoTonePng({
+    width: 20,
+    height: 10,
+    fillPixel: (x, y) => {
+      if (y >= 3 && y <= 6) {
+        if (x === 5 || x === 10 || x === 15) return [245, 246, 250, 255];
+        if (x === 4 || x === 6 || x === 9 || x === 11 || x === 14 || x === 16) {
+          return [195, 198, 210, 255];
+        }
+      }
+      return [24, 24, 37, 255];
+    },
+  });
+  const aaSampled = sampleGlassContrastFromPng(aaGlassPng, fgWhite, { isLargeText: false });
+  assert.ok(aaSampled.crWorst >= 4.5, `Expected clean contrast >= 4.5 after AA fringe dilation, got ${aaSampled.crWorst}`);
+  assert.equal(aaSampled.status, "clean");
+
+  // 2. Single-screenshot cropPngRgba slicing test:
+  const artifactDir = mkdtempSync(path.join(tmpdir(), "fmv-fix1-crop-"));
+  try {
+    let screenshotCount = 0;
+    const fullResPng = createSolidOrTwoTonePng({
+      width: 320,
+      height: 240,
+      fillPixel: (x, y) => [24 + (x % 8), 26 + (y % 8), 38, 255],
+    });
+    const fastPageMock = {
+      on: () => {},
+      off: () => {},
+      viewportSize: () => ({ width: 320, height: 240 }),
+      setViewportSize: async () => {},
+      emulateMedia: async () => {},
+      screenshot: async () => {
+        screenshotCount += 1;
+        return fullResPng;
+      },
+      evaluate: async (_fn: unknown, arg?: any) => {
+        if (arg?.guardianOp === "getState") return { theme: "dark", reducedTransparency: false };
+        if (arg?.guardianOp === "collectDomAudit") {
+          return {
+            innerWidth: 320,
+            innerHeight: 240,
+            scrollWidth: 320,
+            isCoarsePointer: false,
+            theme: "dark",
+            reducedTransparency: false,
+            glassTextTargets: [
+              { selector: ".g1", fgRgb: [245, 246, 250], isLargeText: false, rect: { x: 10, y: 10, width: 80, height: 20 } },
+              { selector: ".g2", fgRgb: [245, 246, 250], isLargeText: false, rect: { x: 10, y: 40, width: 80, height: 20 } },
+              { selector: ".g3", fgRgb: [245, 246, 250], isLargeText: false, rect: { x: 10, y: 70, width: 80, height: 20 } },
+            ],
+            corruptedTexts: [],
+            overflowCandidates: [],
+            siblingGroups: [],
+            landmarks: [],
+            controls: [],
+            hasNonEmptyScene: true,
+            webglContextLostCount: 0,
+            webglHealth: { hasContext: true, isContextLost: false, renderer: "SwiftShader", drawingBuffer: [320, 240] },
+            canvasRect: { x: 100, y: 20, width: 180, height: 160 },
+            charts: [],
+            frameDeltasMs: [16],
+            stuckLoadingSelectors: [],
+          };
+        }
+        return null;
+      },
+      mainFrame: () => ({}),
+    };
+
+    const rep = await GuardianSuite.run(fastPageMock as any, {
+      stageId: "stage_fast",
+      mode: "quick",
+      artifactDir,
+      skipAxeScan: true,
+    });
+    assert.equal(rep.status, "clean");
+    assert.equal(screenshotCount, 1, "Expected 1 full-pass screenshot sliced in memory via cropPngRgba");
+  } finally {
+    rmSync(artifactDir, { recursive: true, force: true });
+  }
+
+  // 3. Minor #2: PRIMARY_WORKSPACE_STARVED height < 240 check gated on innerHeight >= 768
+  const shortScreenFindings = evaluateLayoutOcclusionSnapshot(
+    {
+      innerWidth: 1024,
+      innerHeight: 600,
+      scrollWidth: 1024,
+      isCoarsePointer: false,
+      landmarks: [{ selector: "main", rect: { x: 0, y: 40, width: 800, height: 210 }, collapsed: false }],
+      controls: [],
+    },
+    { stageId: "stage_1", viewport: "1024x600", theme: "dark" },
+  );
+  assert.equal(
+    shortScreenFindings.some((f) => f.code === "PRIMARY_WORKSPACE_STARVED"),
+    false,
+  );
+});
+
+

@@ -109,7 +109,8 @@ export function evaluateLayoutOcclusionSnapshot(
       continue;
     }
 
-    if (w < 180 || h < 240) {
+    const isStarvedHeight = snapshot.innerHeight >= 768 && h < 240;
+    if (w < 180 || isStarvedHeight) {
       findings.push({
         engine: "layout_occlusion",
         code: "PRIMARY_WORKSPACE_STARVED",
@@ -123,8 +124,8 @@ export function evaluateLayoutOcclusionSnapshot(
         selector: landmark.selector,
         bounding_box: offsetBox(landmark.rect, ctx.iframeOffsetRect),
         measured_value: `${w}x${h}`,
-        threshold_value: "180x240",
-        message: `Primary landmark ${landmark.selector} is starved (${w}×${h}px < 180×240px)`,
+        threshold_value: snapshot.innerHeight >= 768 ? "180x240" : "180px width",
+        message: `Primary landmark ${landmark.selector} is starved (${w}×${h}px)`,
       });
     }
   }

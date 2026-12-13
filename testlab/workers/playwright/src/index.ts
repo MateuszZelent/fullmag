@@ -566,6 +566,7 @@ export {
   computeRelativeLuminance,
   GUARDIAN_WCAG_AXE_RULES,
   runContrastAndGlassEngine,
+  sampleGlassContrastFromDecodedImage,
   sampleGlassContrastFromPng,
   type ContrastEngineContext,
   type GlassTextAuditTarget,

@@ -5,7 +5,7 @@ import type {
   VisualHygieneStatus,
 } from "@testlab/contracts";
 
-import { decodePngRgba } from "./pngCodec.js";
+import { decodePngRgba, type DecodedPngImage } from "./pngCodec.js";
 
 export interface WebGlHealthProbeSnapshot {
   readonly hasContext: boolean;
@@ -27,6 +27,7 @@ export interface ViewportHealthAuditSnapshot {
   readonly webglHealth: WebGlHealthProbeSnapshot | null;
   readonly canvasRect?: GuardianBoundingBox | null;
   readonly canvasPngBuffer?: Uint8Array | Buffer | null;
+  readonly canvasDecodedImage?: DecodedPngImage | null;
   readonly charts: readonly ScientificChartHealthEntry[];
   readonly frameDeltasMs: readonly number[];
 }
@@ -46,12 +47,7 @@ export interface FrameTimeBudgetEvaluation {
   readonly code: string | null;
 }
 
-/**
- * Computes the 8-bit perceptual luminance Shannon entropy (in bits, `[0, 8]`) of a PNG buffer.
- * Returns `0` when 100% of pixels are uniform or transparent (`alpha === 0`).
- */
-export function computeCanvasLuminanceEntropyBits(pngBuffer: Uint8Array | Buffer): number {
-  const decoded = decodePngRgba(pngBuffer);
+export function computeCanvasLuminanceEntropyFromImage(decoded: DecodedPngImage): number {
   const totalPixels = decoded.width * decoded.height;
   if (totalPixels === 0) return 0;
 
@@ -94,6 +90,14 @@ export function computeCanvasLuminanceEntropyBits(pngBuffer: Uint8Array | Buffer
   }
 
   return entropy <= 1e-12 ? 0 : entropy;
+}
+
+/**
+ * Computes the 8-bit perceptual luminance Shannon entropy (in bits, `[0, 8]`) of a PNG buffer.
+ * Returns `0` when 100% of pixels are uniform or transparent (`alpha === 0`).
+ */
+export function computeCanvasLuminanceEntropyBits(pngBuffer: Uint8Array | Buffer): number {
+  return computeCanvasLuminanceEntropyFromImage(decodePngRgba(pngBuffer));
 }
 
 /**
@@ -190,8 +194,10 @@ export function evaluateViewportHealthSnapshot(
     }
   }
 
-  if (snapshot.hasNonEmptyScene && snapshot.canvasPngBuffer) {
-    const entropyBits = computeCanvasLuminanceEntropyBits(snapshot.canvasPngBuffer);
+  if (snapshot.hasNonEmptyScene && (snapshot.canvasDecodedImage || snapshot.canvasPngBuffer)) {
+    const entropyBits = snapshot.canvasDecodedImage
+      ? computeCanvasLuminanceEntropyFromImage(snapshot.canvasDecodedImage)
+      : computeCanvasLuminanceEntropyBits(snapshot.canvasPngBuffer!);
     const roundedEntropy = Number(entropyBits.toFixed(4));
     if (entropyBits === 0) {
       findings.push({

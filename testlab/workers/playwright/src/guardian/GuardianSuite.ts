@@ -24,6 +24,7 @@ import {
   type InteractiveControlLayoutEntry,
   type LandmarkGeometryEntry,
 } from "./layoutOcclusion.js";
+import { cropPngRgba, decodePngRgba, type DecodedPngImage } from "./pngCodec.js";
 import { RuntimeHygieneCollector } from "./runtimeHygiene.js";
 import {
   evaluateTextCollisionSnapshot,
@@ -508,7 +509,7 @@ async function collectDomAuditFromTarget(
 
         if (
           directText.length > 0 &&
-          glassTextTargets.length < 24 &&
+          glassTextTargets.length < 256 &&
           rect.right > 0 &&
           rect.bottom > 0 &&
           rect.left < innerWidth &&
@@ -679,10 +680,11 @@ async function collectDomAuditFromTarget(
       }
 
       // Engine 4: WebGL2 canvas + ECharts 2D health
-      const canvas =
-        doc.querySelector?.('[data-testid="viewport-3d"] canvas') ??
-        doc.querySelector?.("canvas") ??
-        null;
+      // Strictly scope WebGL canvas probing to [data-testid="viewport-3d"] canvas so 2D ECharts /
+      // Planar canvases are never probed with getContext("webgl2") (which returns null on "2d"
+      // canvases or permanently locks uninitialized canvases away from "2d").
+      const viewport3dEl = doc.querySelector?.('[data-testid="viewport-3d"]') ?? null;
+      const canvas = doc.querySelector?.('[data-testid="viewport-3d"] canvas') ?? null;
       if (canvas && !canvas.__fmvLostListenerAttached && typeof canvas.addEventListener === "function") {
         canvas.__fmvLostListenerAttached = true;
         canvas.addEventListener("webglcontextlost", () => {
@@ -723,10 +725,25 @@ async function collectDomAuditFromTarget(
         }
       }
 
+      const primitiveObjCount = Number(
+        viewport3dEl?.getAttribute?.("data-primitive-object-count") ?? "0",
+      );
+      const fdmModelCount = Number(
+        viewport3dEl?.getAttribute?.("data-fdm-model-count") ?? "0",
+      );
+      const hasViewportBounds =
+        Boolean((viewport3dEl?.getAttribute?.("data-viewport-bounds") ?? "").trim()) ||
+        Boolean((viewport3dEl?.getAttribute?.("data-fdm-domain-bounds") ?? "").trim());
+      const hasExplorerModelObjects =
+        (doc.querySelectorAll?.('[data-node-id^="model:object:"]').length ?? 0) > 0;
+
       const hasNonEmptyScene =
         canvasRect !== null &&
         !doc.querySelector?.('[data-state="no-session"]') &&
-        (doc.querySelectorAll?.("[data-node-id]").length ?? 0) > 0;
+        ((Number.isFinite(primitiveObjCount) && primitiveObjCount > 0) ||
+          (Number.isFinite(fdmModelCount) && fdmModelCount > 0) ||
+          hasViewportBounds ||
+          hasExplorerModelObjects);
 
       const chartContainers = Array.from(
         doc.querySelectorAll?.(
@@ -886,6 +903,170 @@ function persistCumulativeGuardianReport(
   writeFileSync(reportPath, `${JSON.stringify(mergedReport, null, 2)}\n`, "utf8");
 }
 
+interface SavedFrameElementSizing {
+  readonly width: number;
+  readonly height: number;
+  readonly attrWidth: string | null;
+  readonly attrHeight: string | null;
+  readonly styleWidth: string;
+  readonly styleHeight: string;
+  readonly styleMinWidth: string;
+  readonly styleMaxWidth: string;
+  readonly styleMinHeight: string;
+  readonly styleMaxHeight: string;
+}
+
+async function captureFrameElementSizing(
+  target: Page | Frame,
+  fallback: { readonly width: number; readonly height: number },
+): Promise<SavedFrameElementSizing | null> {
+  if (!isFrameTarget(target)) return null;
+  try {
+    const handle = await target.frameElement();
+    const evaluable = handle as unknown as {
+      evaluate?: (
+        fn: (el: unknown, arg: unknown) => SavedFrameElementSizing,
+        arg: unknown,
+      ) => Promise<SavedFrameElementSizing>;
+    };
+    if (typeof evaluable.evaluate !== "function") {
+      return {
+        width: fallback.width,
+        height: fallback.height,
+        attrWidth: String(fallback.width),
+        attrHeight: String(fallback.height),
+        styleWidth: "",
+        styleHeight: "",
+        styleMinWidth: "",
+        styleMaxWidth: "",
+        styleMinHeight: "",
+        styleMaxHeight: "",
+      };
+    }
+    const captured = await evaluable.evaluate(
+      (rawEl) => {
+        const el = rawEl as {
+          getAttribute?: (k: string) => string | null;
+          style?: Record<string, string>;
+        };
+        return {
+          width: 0,
+          height: 0,
+          attrWidth: el?.getAttribute?.("width") ?? null,
+          attrHeight: el?.getAttribute?.("height") ?? null,
+          styleWidth: el?.style?.width ?? "",
+          styleHeight: el?.style?.height ?? "",
+          styleMinWidth: el?.style?.minWidth ?? "",
+          styleMaxWidth: el?.style?.maxWidth ?? "",
+          styleMinHeight: el?.style?.minHeight ?? "",
+          styleMaxHeight: el?.style?.maxHeight ?? "",
+        };
+      },
+      { guardianFrameResizeOp: "inspect" },
+    );
+    return {
+      ...(captured ?? {
+        attrWidth: null,
+        attrHeight: null,
+        styleWidth: "",
+        styleHeight: "",
+        styleMinWidth: "",
+        styleMaxWidth: "",
+        styleMinHeight: "",
+        styleMaxHeight: "",
+      }),
+      width: fallback.width,
+      height: fallback.height,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function resizeModeAFrameElement(
+  target: Page | Frame,
+  width: number,
+  height: number,
+): Promise<void> {
+  if (!isFrameTarget(target)) return;
+  try {
+    const handle = await target.frameElement();
+    const evaluable = handle as unknown as {
+      evaluate?: (fn: (el: unknown, arg: { width: number; height: number }) => void, arg: unknown) => Promise<unknown>;
+    };
+    if (typeof evaluable.evaluate !== "function") return;
+    await evaluable.evaluate(
+      (rawEl, dims) => {
+        const el = rawEl as {
+          setAttribute?: (k: string, v: string) => void;
+          style?: Record<string, string>;
+        };
+        el?.setAttribute?.("width", String(dims.width));
+        el?.setAttribute?.("height", String(dims.height));
+        if (el?.style) {
+          el.style.width = `${dims.width}px`;
+          el.style.height = `${dims.height}px`;
+          el.style.minWidth = `${dims.width}px`;
+          el.style.maxWidth = `${dims.width}px`;
+          el.style.minHeight = `${dims.height}px`;
+          el.style.maxHeight = `${dims.height}px`;
+        }
+      },
+      { guardianFrameResizeOp: "resize", width, height },
+    );
+  } catch {
+    // Non-fatal if frame detached.
+  }
+}
+
+async function restoreModeAFrameElement(
+  target: Page | Frame,
+  snapshot: SavedFrameElementSizing | null,
+): Promise<void> {
+  if (!isFrameTarget(target) || !snapshot) return;
+  try {
+    const handle = await target.frameElement();
+    const evaluable = handle as unknown as {
+      evaluate?: (
+        fn: (el: unknown, arg: { snapshot: SavedFrameElementSizing }) => void,
+        arg: unknown,
+      ) => Promise<unknown>;
+    };
+    if (typeof evaluable.evaluate !== "function") return;
+    await evaluable.evaluate(
+      (rawEl, payload) => {
+        const snap = payload.snapshot;
+        const el = rawEl as {
+          setAttribute?: (k: string, v: string) => void;
+          removeAttribute?: (k: string) => void;
+          style?: Record<string, string>;
+        };
+        if (snap.attrWidth !== null) {
+          el?.setAttribute?.("width", snap.attrWidth);
+        } else {
+          el?.removeAttribute?.("width");
+        }
+        if (snap.attrHeight !== null) {
+          el?.setAttribute?.("height", snap.attrHeight);
+        } else {
+          el?.removeAttribute?.("height");
+        }
+        if (el?.style) {
+          el.style.width = snap.styleWidth;
+          el.style.height = snap.styleHeight;
+          el.style.minWidth = snap.styleMinWidth;
+          el.style.maxWidth = snap.styleMaxWidth;
+          el.style.minHeight = snap.styleMinHeight;
+          el.style.maxHeight = snap.styleMaxHeight;
+        }
+      },
+      { guardianFrameResizeOp: "restore", snapshot },
+    );
+  } catch {
+    // Non-fatal during teardown.
+  }
+}
+
 export class GuardianSuite {
   static async run(
     target: Page | Frame,
@@ -894,7 +1075,32 @@ export class GuardianSuite {
     const page: Page = isFrameTarget(target) ? target.page() : target;
     mkdirSync(options.artifactDir, { recursive: true });
 
-    const initialViewport = page.viewportSize() ?? { width: 1440, height: 900 };
+    const initialOuterViewport = page.viewportSize() ?? { width: 1440, height: 900 };
+    const initialIframeCtx = await resolveIframeContext(page, target);
+    const isChildFrame = isFrameTarget(target) && initialIframeCtx.iframeOffsetRect !== null;
+    const initialTargetViewport =
+      isChildFrame && initialIframeCtx.iframeOffsetRect
+        ? {
+            width: Math.max(1, Math.round(initialIframeCtx.iframeOffsetRect.width)),
+            height: Math.max(1, Math.round(initialIframeCtx.iframeOffsetRect.height)),
+          }
+        : {
+            width: initialOuterViewport.width,
+            height: initialOuterViewport.height,
+          };
+
+    const extraChromeWidth = isChildFrame
+      ? Math.max(0, initialOuterViewport.width - initialTargetViewport.width)
+      : 0;
+    const extraChromeHeight = isChildFrame
+      ? Math.max(0, initialOuterViewport.height - initialTargetViewport.height)
+      : 0;
+
+    const savedFrameSizing =
+      isChildFrame && options.mode === "full_matrix"
+        ? await captureFrameElementSizing(target, initialTargetViewport)
+        : null;
+
     const initialState = await readTargetState(target);
 
     let ephemeralCollector: RuntimeHygieneCollector | null = null;
@@ -920,9 +1126,9 @@ export class GuardianSuite {
     const cells: SweepCell[] = [];
     if (options.mode === "quick") {
       cells.push({
-        viewportLabel: `${initialViewport.width}x${initialViewport.height}`,
-        width: initialViewport.width,
-        height: initialViewport.height,
+        viewportLabel: `${initialTargetViewport.width}x${initialTargetViewport.height}`,
+        width: initialTargetViewport.width,
+        height: initialTargetViewport.height,
         theme: initialState.theme,
         reducedTransparency: initialState.reducedTransparency,
       });
@@ -992,15 +1198,22 @@ export class GuardianSuite {
     const matrixEntries: GuardianStageMatrixEntry[] = [];
     const annotatedScreenshots: string[] = [];
     const writtenHeatmapPaths = new Set<string>();
+    let sawHealthyWebGlContext = false;
+    let sweepCompletedWithoutThrow = false;
 
     try {
       for (const cell of cells) {
         const passStartMs = Date.now();
 
         if (options.mode === "full_matrix") {
+          const desiredOuterW = cell.width + extraChromeWidth;
+          const desiredOuterH = cell.height + extraChromeHeight;
           const curVp = page.viewportSize();
-          if (!curVp || curVp.width !== cell.width || curVp.height !== cell.height) {
-            await page.setViewportSize({ width: cell.width, height: cell.height });
+          if (!curVp || curVp.width !== desiredOuterW || curVp.height !== desiredOuterH) {
+            await page.setViewportSize({ width: desiredOuterW, height: desiredOuterH });
+          }
+          if (isChildFrame) {
+            await resizeModeAFrameElement(target, cell.width, cell.height);
           }
           if (mutationViolationError) {
             throw mutationViolationError;
@@ -1021,8 +1234,56 @@ export class GuardianSuite {
           { theme: cell.theme, reducedTransparency: cell.reducedTransparency },
         );
 
+        if (
+          domAudit.webglHealth?.hasContext === true &&
+          domAudit.webglHealth.isContextLost === false &&
+          domAudit.webglContextLostCount === 0
+        ) {
+          sawHealthyWebGlContext = true;
+        }
+
         if (mutationViolationError) {
           throw mutationViolationError;
+        }
+
+        // Capture a single target-scoped screenshot per pass when pixel sampling (glass contrast or
+        // 3D canvas entropy) is needed, slicing regions in memory via cropPngRgba (`Minor #1`).
+        const needsPixelSampling =
+          domAudit.glassTextTargets.length > 0 ||
+          (domAudit.hasNonEmptyScene && domAudit.canvasRect !== null);
+
+        let passBasePng: Buffer | null = null;
+        let passBaseOrigin: { readonly x: number; readonly y: number } | null = null;
+        let preCapturedTargetImage: DecodedPngImage | null = null;
+
+        if (needsPixelSampling) {
+          const outerVp = page.viewportSize() ?? {
+            width: cell.width + extraChromeWidth,
+            height: cell.height + extraChromeHeight,
+          };
+          let targetShotClip: GuardianBoundingBox | undefined;
+          if (iframeOffsetRect) {
+            const clipX = Math.max(0, Math.round(iframeOffsetRect.x));
+            const clipY = Math.max(0, Math.round(iframeOffsetRect.y));
+            const clipW = Math.min(outerVp.width - clipX, Math.round(iframeOffsetRect.width));
+            const clipH = Math.min(outerVp.height - clipY, Math.round(iframeOffsetRect.height));
+            if (clipW >= 2 && clipH >= 2) {
+              targetShotClip = { x: clipX, y: clipY, width: clipW, height: clipH };
+              passBaseOrigin = { x: clipX, y: clipY };
+            }
+          }
+          try {
+            passBasePng = await page.screenshot(
+              targetShotClip ? { clip: targetShotClip } : undefined,
+            );
+            const decoded = decodePngRgba(passBasePng);
+            if (decoded.width >= cell.width && decoded.height >= cell.height) {
+              preCapturedTargetImage = decoded;
+            }
+          } catch {
+            passBasePng = null;
+            preCapturedTargetImage = null;
+          }
         }
 
         // Engine 1: WCAG 2.2 AA + Glass p10/p90 Contrast
@@ -1038,6 +1299,8 @@ export class GuardianSuite {
             iframeOffsetRect,
             iframeSelector,
             skipAxeScan: options.skipAxeScan,
+            preCapturedTargetImage,
+            expectedTargetViewport: { width: cell.width, height: cell.height },
           },
         );
 
@@ -1078,20 +1341,49 @@ export class GuardianSuite {
 
         // Engine 4: WebGL2 Context/Buffer/Entropy, ECharts & Frame-Time Stall Budget
         let canvasPngBuffer: Buffer | null = null;
+        let canvasDecodedImage: DecodedPngImage | null = null;
         if (domAudit.hasNonEmptyScene && domAudit.canvasRect) {
-          const rawCanvasClip = resolveTargetScreenshotClip(domAudit.canvasRect, iframeOffsetRect);
-          const vp = page.viewportSize() ?? { width: cell.width, height: cell.height };
-          const clipX = Math.max(0, Math.round(rawCanvasClip.x));
-          const clipY = Math.max(0, Math.round(rawCanvasClip.y));
-          const clipW = Math.min(vp.width - clipX, Math.round(rawCanvasClip.width));
-          const clipH = Math.min(vp.height - clipY, Math.round(rawCanvasClip.height));
-          if (clipW >= 2 && clipH >= 2) {
-            try {
-              canvasPngBuffer = await page.screenshot({
-                clip: { x: clipX, y: clipY, width: clipW, height: clipH },
+          if (preCapturedTargetImage && cell.width > 0 && cell.height > 0) {
+            const scaleX = preCapturedTargetImage.width / cell.width;
+            const scaleY = preCapturedTargetImage.height / cell.height;
+            const cx = Math.max(0, Math.round(domAudit.canvasRect.x * scaleX));
+            const cy = Math.max(0, Math.round(domAudit.canvasRect.y * scaleY));
+            const cw = Math.min(
+              preCapturedTargetImage.width - cx,
+              Math.round(domAudit.canvasRect.width * scaleX),
+            );
+            const ch = Math.min(
+              preCapturedTargetImage.height - cy,
+              Math.round(domAudit.canvasRect.height * scaleY),
+            );
+            if (cw >= 2 && ch >= 2) {
+              canvasDecodedImage = cropPngRgba(preCapturedTargetImage, {
+                x: cx,
+                y: cy,
+                width: cw,
+                height: ch,
               });
-            } catch {
-              canvasPngBuffer = null;
+            }
+          }
+
+          if (!canvasDecodedImage) {
+            const rawCanvasClip = resolveTargetScreenshotClip(domAudit.canvasRect, iframeOffsetRect);
+            const vp = page.viewportSize() ?? {
+              width: cell.width + extraChromeWidth,
+              height: cell.height + extraChromeHeight,
+            };
+            const clipX = Math.max(0, Math.round(rawCanvasClip.x));
+            const clipY = Math.max(0, Math.round(rawCanvasClip.y));
+            const clipW = Math.min(vp.width - clipX, Math.round(rawCanvasClip.width));
+            const clipH = Math.min(vp.height - clipY, Math.round(rawCanvasClip.height));
+            if (clipW >= 2 && clipH >= 2) {
+              try {
+                canvasPngBuffer = await page.screenshot({
+                  clip: { x: clipX, y: clipY, width: clipW, height: clipH },
+                });
+              } catch {
+                canvasPngBuffer = null;
+              }
             }
           }
         }
@@ -1103,6 +1395,7 @@ export class GuardianSuite {
             webglHealth: domAudit.webglHealth,
             canvasRect: domAudit.canvasRect,
             canvasPngBuffer,
+            canvasDecodedImage,
             charts: domAudit.charts,
             frameDeltasMs: domAudit.frameDeltasMs,
           },
@@ -1155,8 +1448,35 @@ export class GuardianSuite {
           const outPath = path.join(options.artifactDir, fileName);
 
           try {
-            const fullPng = await page.screenshot();
-            const heatmapPng = renderGuardianHeatmapPng(fullPng, annotatedPassFindings);
+            let baseShotForHeatmap = passBasePng;
+            let originForHeatmap = passBaseOrigin;
+            if (!baseShotForHeatmap) {
+              if (iframeOffsetRect) {
+                const outerVp = page.viewportSize() ?? {
+                  width: cell.width + extraChromeWidth,
+                  height: cell.height + extraChromeHeight,
+                };
+                const clipX = Math.max(0, Math.round(iframeOffsetRect.x));
+                const clipY = Math.max(0, Math.round(iframeOffsetRect.y));
+                const clipW = Math.min(outerVp.width - clipX, Math.round(iframeOffsetRect.width));
+                const clipH = Math.min(outerVp.height - clipY, Math.round(iframeOffsetRect.height));
+                if (clipW >= 2 && clipH >= 2) {
+                  baseShotForHeatmap = await page.screenshot({
+                    clip: { x: clipX, y: clipY, width: clipW, height: clipH },
+                  });
+                  originForHeatmap = { x: clipX, y: clipY };
+                }
+              }
+              if (!baseShotForHeatmap) {
+                baseShotForHeatmap = await page.screenshot();
+                originForHeatmap = null;
+              }
+            }
+            const heatmapPng = renderGuardianHeatmapPng(
+              baseShotForHeatmap,
+              annotatedPassFindings,
+              { coordinateOrigin: originForHeatmap },
+            );
             writeFileSync(outPath, heatmapPng);
             writtenHeatmapPaths.add(fileName);
             annotatedScreenshots.push(fileName);
@@ -1187,18 +1507,55 @@ export class GuardianSuite {
           annotated_screenshot_path: heatmapRelName,
         });
       }
+      sweepCompletedWithoutThrow = true;
     } finally {
       if (options.mode === "full_matrix") {
         const remove = emitter.off?.bind(emitter) ?? emitter.removeListener?.bind(emitter);
         remove?.("request", onMatrixRequest);
 
+        if (isChildFrame) {
+          await restoreModeAFrameElement(target, savedFrameSizing).catch(() => {});
+        }
         await page
           .setViewportSize({
-            width: initialViewport.width,
-            height: initialViewport.height,
+            width: initialOuterViewport.width,
+            height: initialOuterViewport.height,
           })
           .catch(() => {});
         await applyTargetState(page, target, initialState).catch(() => {});
+
+        if (sweepCompletedWithoutThrow && sawHealthyWebGlContext) {
+          try {
+            const restoredAudit = await collectDomAuditFromTarget(
+              target,
+              initialTargetViewport,
+              initialState,
+            );
+            if (
+              restoredAudit.webglContextLostCount > 0 ||
+              restoredAudit.webglHealth?.isContextLost === true
+            ) {
+              allFindings.push({
+                engine: "viewport_health",
+                code: "WEBGL_CONTEXT_LOST_AFTER_MATRIX_RESTORE",
+                severity: "failed",
+                viewport: `${initialTargetViewport.width}x${initialTargetViewport.height}`,
+                theme: initialState.theme,
+                reduced_transparency: initialState.reducedTransparency,
+                stage_id: options.stageId,
+                selector: "[data-testid='viewport-3d'] canvas",
+                bounding_box: null,
+                measured_value: "isContextLost=true",
+                threshold_value: "isContextLost=false",
+                message:
+                  "WebGL2 context was lost when restoring original viewport and theme after Guardian full_matrix sweep",
+                screenshot_annotation_id: null,
+              });
+            }
+          } catch {
+            // Ignore teardown probe error if page closed externally.
+          }
+        }
       }
       ephemeralCollector?.detach();
     }

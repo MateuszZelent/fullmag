@@ -194,8 +194,11 @@ function drawBadgeLabel(
 export function renderGuardianHeatmapPng(
   screenshotPngBuffer: Uint8Array | Buffer,
   findings: readonly GuardianFinding[],
+  options: { readonly coordinateOrigin?: { readonly x: number; readonly y: number } | null } = {},
 ): Buffer {
   const decoded = decodePngRgba(screenshotPngBuffer);
+  const originX = options.coordinateOrigin?.x ?? 0;
+  const originY = options.coordinateOrigin?.y ?? 0;
   const working: DecodedPngImage = {
     width: decoded.width,
     height: decoded.height,
@@ -216,12 +219,19 @@ export function renderGuardianHeatmapPng(
     const shortCode = finding.code.replace(/_/g, "-").slice(0, 18);
     const label = `${annotationId} ${shortCode}`;
 
-    const box = finding.bounding_box ?? {
-      x: 4,
-      y: 4 + fallbackBannerIndex * 16,
-      width: Math.min(220, Math.max(24, working.width - 8)),
-      height: 14,
-    };
+    const box = finding.bounding_box
+      ? {
+          x: finding.bounding_box.x - originX,
+          y: finding.bounding_box.y - originY,
+          width: finding.bounding_box.width,
+          height: finding.bounding_box.height,
+        }
+      : {
+          x: 4,
+          y: 4 + fallbackBannerIndex * 16,
+          width: Math.min(220, Math.max(24, working.width - 8)),
+          height: 14,
+        };
     if (!finding.bounding_box) {
       fallbackBannerIndex += 1;
     }
