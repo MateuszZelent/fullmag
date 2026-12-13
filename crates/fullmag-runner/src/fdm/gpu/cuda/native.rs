@@ -6395,6 +6395,7 @@ mod tests {
         plan.grid = GridDimensions { cells: [2, 1, 1] };
         plan.initial_magnetization = vec![[1.0, 0.0, 0.0]; 2];
         plan.time_stage = fullmag_ir::TimeStageContextIR {
+            static_field_probe: None,
             active_stage_id: None,
             start_time_s: 0.25,
             waveform_origin_time_s: None,
@@ -9310,6 +9311,132 @@ mod tests {
             "single-layer FDM device qualification requires the native CUDA backend"
         );
         available
+    }
+
+    #[test]
+    fn static_demag_cube_proves_device_fields_at_stage_origin_without_stepping() {
+        if !single_layer_cuda_available() {
+            eprintln!("skipping static FDM field test: CUDA is unavailable");
+            return;
+        }
+        for precision in [ExecutionPrecision::Double, ExecutionPrecision::Single] {
+            let mut plan = make_masked_test_plan(true, precision);
+            plan.grid.cells = [2; 3];
+            plan.cell_size = [1e-9; 3];
+            plan.material.saturation_magnetisation = 1.0 / crate::MU0;
+            plan.enable_exchange = false;
+            plan.external_field = None;
+            plan.region_mask = vec![0; 8];
+            plan.active_mask = None;
+            plan.time_stage.start_time_s = 3.5e-9;
+            plan.time_stage.static_field_probe = Some(fullmag_ir::StaticFieldProbeIR {
+                quantity: fullmag_ir::StaticFieldQuantityIR::Demag,
+            });
+            for axis in 0..3 {
+                let mut m = [0.0; 3];
+                m[axis] = 1.0;
+                plan.initial_magnetization = vec![m; 8];
+                let run = crate::fdm::gpu::cuda::execute::execute_cuda_fdm(
+                    fullmag_ir::BackendTarget::Fdm,
+                    "gpu",
+                    fullmag_ir::ExecutionMode::Strict,
+                    &plan,
+                    0.0,
+                    &[],
+                    None,
+                    None,
+                    None,
+                )
+                .expect("static strict CUDA observation");
+                assert_eq!(run.result.steps.len(), 1);
+                let row = &run.result.steps[0];
+                assert_eq!((row.step, row.time, row.dt), (0, plan.time_stage.start_time_s, 0.0));
+                assert_eq!(run.result.final_magnetization, plan.initial_magnetization);
+                let accepted = run.auxiliary_artifacts.iter().find(|artifact| {
+                    artifact.relative_path == crate::FDM_GPU_ACCEPTED_STATE_SNAPSHOT_FILE
+                }).expect("accepted-state observation");
+                let snapshot: crate::FdmGpuAcceptedStateSnapshotV1 =
+                    serde_json::from_slice(&accepted.bytes).unwrap();
+                snapshot.validate().unwrap();
+                let clock = crate::ObservationClock {
+                    accepted_step: 0,
+                    time_seconds: plan.time_stage.start_time_s,
+                    dt_seconds: None,
+                };
+                assert_eq!(
+                    snapshot,
+                    crate::FdmGpuAcceptedStateSnapshotV1::from_final_magnetization(
+                        clock, &plan.initial_magnetization,
+                    ).unwrap()
+                );
+                let sample = crate::static_field_probe::measurement(&run).unwrap().unwrap();
+                let sample = serde_json::to_value(sample).unwrap();
+                assert_eq!(sample["unit"], "A/m");
+                assert_eq!(sample["time_s"], row.time);
+                for component in 0..3 {
+                    let flux = crate::MU0 * sample["average"][component].as_f64().unwrap();
+                    let expected = if axis == component { -1.0 / 3.0 } else { 0.0 };
+                    assert!((flux - expected).abs() <= 5e-4, "{precision:?} [{axis},{component}] = {flux} T");
+                }
+                let receipt = run.provenance.fdm_gpu_execution_receipt.unwrap();
+                assert_eq!(receipt.validation_state, "validated");
+                assert_eq!(receipt.executed, "cuda_fdm");
+                assert_eq!(receipt.fallback_count, 0);
+                assert_eq!(receipt.executed_device_operator_mask, receipt.required_operator_mask);
+                assert_eq!(receipt.executed_unknown_operator_mask | receipt.executed_host_operator_mask, 0);
+                assert_eq!(receipt.required_operator_mask & ffi::FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR, 0);
+                assert_ne!(receipt.required_operator_mask & ffi::FULLMAG_FDM_OPERATOR_DEMAG, 0);
+                assert_ne!(receipt.required_operator_mask & ffi::FULLMAG_FDM_OPERATOR_REDUCTION, 0);
+                assert_eq!(receipt.gpu_workspace.unwrap().observed_step_count, 0);
+            }
+            let mut backend = NativeFdmBackend::create(&plan).unwrap();
+            let setup = backend.execution_receipt("gpu", fullmag_ir::ExecutionMode::Strict).unwrap();
+            assert_eq!(setup.executed_device_operator_mask, 0);
+            assert!(backend.step(1e-15).is_err(), "probe handles cannot integrate");
+        }
+    }
+
+    #[test]
+    fn static_cuda_fields_use_solver_values_and_active_cell_volumes() {
+        if !single_layer_cuda_available() {
+            eprintln!("skipping masked static field test: CUDA is unavailable");
+            return;
+        }
+        use fullmag_ir::StaticFieldQuantityIR::{Effective, Exchange, External};
+        for precision in [ExecutionPrecision::Double, ExecutionPrecision::Single] {
+            let mut plan = make_masked_test_plan(false, precision);
+            plan.initial_magnetization = vec![[1.0, 0.0, 0.0]; 9];
+            plan.external_field = Some([3.0, -4.0, 5.0]);
+            let mut profile = vec![[-3.0, 4.0, -5.0]; 9];
+            profile[0] = [4.0, -10.0, 16.0];
+            profile[4] = [100.0; 3]; // excluded air
+            plan.static_external_field_xyz = Some(profile);
+            for quantity in [External, Exchange, Effective] {
+                plan.time_stage.static_field_probe = Some(fullmag_ir::StaticFieldProbeIR { quantity });
+                let run = crate::fdm::gpu::cuda::execute::execute_cuda_fdm(
+                    fullmag_ir::BackendTarget::Fdm,
+                    "gpu",
+                    fullmag_ir::ExecutionMode::Strict,
+                    &plan,
+                    0.0,
+                    &[],
+                    None,
+                    None,
+                    None,
+                )
+                .expect("static masked field on CUDA");
+                let sample = crate::static_field_probe::measurement(&run).unwrap().unwrap();
+                let sample = serde_json::to_value(sample).unwrap();
+                let expected = if quantity == Exchange { [0.0; 3] } else { [1.0, -2.0, 3.0] };
+                for (i, value) in expected.into_iter().enumerate() {
+                    assert!((sample["average"][i].as_f64().unwrap() - value).abs() < 1e-5);
+                }
+                let receipt = run.provenance.fdm_gpu_execution_receipt.unwrap();
+                assert_eq!(receipt.validation_state, "validated");
+                assert_ne!(receipt.required_operator_mask & ffi::FULLMAG_FDM_OPERATOR_EXTERNAL_FIELD, 0);
+                assert_ne!(receipt.required_operator_mask & ffi::FULLMAG_FDM_OPERATOR_MASKS, 0);
+            }
+        }
     }
 
     #[test]

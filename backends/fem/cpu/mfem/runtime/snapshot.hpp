@@ -20,6 +20,11 @@ struct Context;
  * metrics, or field-refresh policy.
  */
 #if FULLMAG_HAS_MFEM_STACK
+bool context_static_field_probe_mfem(
+    Context &ctx,
+    fullmag_fem_step_stats &stats,
+    std::string &error);
+
 bool context_snapshot_stats_mfem(
     Context &ctx,
     fullmag_fem_step_stats &stats,

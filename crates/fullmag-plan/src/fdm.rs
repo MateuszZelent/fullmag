@@ -2729,7 +2729,7 @@ fn plan_fdm_elastic_only(
     .with_object_ids(grid_object_ids)
     .with_region_legend(grid_legend);
 
-    let time_stage = crate::util::time_stage_context(problem);
+    let time_stage = crate::util::time_stage_context(problem)?;
     let realized_size = [
         grid_cells[0] as f64 * cell_size[0],
         grid_cells[1] as f64 * cell_size[1],
@@ -4105,7 +4105,7 @@ pub(crate) fn plan_fdm(
             cell_size,
             &problem.geometry.entries,
         )?;
-    let time_stage = crate::util::time_stage_context(problem);
+    let time_stage = crate::util::time_stage_context(problem)?;
     let mask_field_term_bases = crate::mask_field::resolve_fdm_mask_field_terms(
         problem,
         &crate::mask_field::FdmMaskFieldDomain {

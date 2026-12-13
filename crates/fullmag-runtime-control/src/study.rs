@@ -1169,6 +1169,7 @@ fn prevalidate_accepted_worker_step(
     if !inspection
         && matches!(&problem.study, fullmag_ir::StudyIR::TimeEvolution { .. })
         && execution_step.until_seconds.is_none()
+        && problem.static_field_probe().map_err(anyhow::Error::msg)?.is_none()
     {
         bail!("accepted TimeEvolution worker step has no pinned until_seconds");
     }

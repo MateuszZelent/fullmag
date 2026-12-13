@@ -6346,7 +6346,7 @@ pub(crate) fn plan_fem(
         solved_antenna_drive_bases: Vec::new(),
         mask_field_term_bases: Vec::new(),
         field_drive_geometry_masks,
-        time_stage: crate::util::time_stage_context(problem),
+        time_stage: crate::util::time_stage_context(problem)?,
         current_modules: problem.current_modules.clone(),
         charge_transport_plans,
         spin_transport_plans,

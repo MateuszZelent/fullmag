@@ -7754,6 +7754,31 @@ int fullmag_fem_backend_snapshot_stats(
 #endif
 }
 
+int fullmag_fem_backend_static_field_probe_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_step_stats *out_stats)
+{
+    if (handle == nullptr || out_stats == nullptr) {
+        fullmag_fem_set_handle_error(handle, "static field probe requires handle and output");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_MFEM_STACK
+    handle->last_error.clear();
+    const auto completion = handle->context.stage_completion;
+    const bool available = fullmag::fem::context_static_field_probe_mfem(
+        handle->context, *out_stats, handle->last_error);
+    handle->context.stage_completion = completion;
+    if (!available) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
+    apply_demag_solver_policy_to_step_stats(handle->context, *out_stats);
+    return FULLMAG_FEM_OK;
+#else
+    fullmag_fem_set_handle_error(handle, kUnavailableMessage);
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
+}
+
 int fullmag_fem_backend_snapshot_cpu_fixed_coupling_v1(
     fullmag_fem_backend *handle,
     fullmag_fem_cpu_fixed_coupling_v1 *out_telemetry)

@@ -5,6 +5,7 @@
 //! the runner; it never reconstructs native identity from a plan or a trace.
 
 use fullmag_application::MagnetizationStateArtifact;
+use fullmag_ir::{FemPlanIR, ProblemIR, StaticFieldQuantityIR};
 use fullmag_quantities::{
     accepted_state_digests, AcceptedPrimaryCarrier, AcceptedStateGeneration, AcceptedStateId,
     AcceptedStateRef, ObservationClock,
@@ -28,12 +29,102 @@ const FEM_CPU_PRIMARY_CARRIERS: [&str; 3] = [
     FEM_CPU_NATIVE_INDEXED_GEOMETRY_CARRIER,
 ];
 
-/// Preserve native solver time steps, while representing direct minimization
-/// as having no physical time increment. Callers must first validate the
-/// native snapshot receipt against the artifact's exact raw clock bits.
+/// A zero-step endpoint requires an explicit observation in both immutable
+/// inputs. A receipt, an observation file, or a zero clock alone cannot opt in.
+pub(crate) struct AcceptedFemStaticProbe {
+    pub(crate) quantity: StaticFieldQuantityIR,
+    pub(crate) start_time_s: f64,
+    geometry_sha256: String,
+}
+
+impl AcceptedFemStaticProbe {
+    pub(crate) fn from_plan(
+        problem: &ProblemIR,
+        plan: &FemPlanIR,
+        until_seconds: Option<f64>,
+    ) -> Result<Option<Self>, String> {
+        let request = problem.static_field_probe()?;
+        if request != plan.time_stage.static_field_probe {
+            return Err("accepted FEM probe differs between problem and execution plan".into());
+        }
+        let Some(probe) = request else {
+            return Ok(None);
+        };
+        let start_time_s = plan.time_stage.start_time_s;
+        let requested_time = problem.problem_meta.runtime_metadata.get("stage_start_time_s")
+            .map_or(Some(0.0), Value::as_f64);
+        if until_seconds.is_some()
+            || plan.fe_order != 1
+            || plan.relaxation.is_some()
+            || plan.time_stage.study_kind != problem.study.kind()
+            || !start_time_s.is_finite()
+            || start_time_s < 0.0
+            || requested_time.map(f64::to_bits) != Some(start_time_s.to_bits())
+            || (probe.quantity == StaticFieldQuantityIR::Demag && !plan.enable_demag)
+            || (probe.quantity == StaticFieldQuantityIR::Exchange && !plan.enable_exchange)
+        {
+            return Err("accepted FEM probe has an incompatible clock, operator or study".into());
+        }
+        let geometry_sha256 = fullmag_ir::native_indexed_geometry::fem_native_indexed_geometry_sha256(
+            &plan.mesh.nodes,
+            &plan.mesh.cells,
+        )?;
+        Ok(Some(Self { quantity: probe.quantity, start_time_s, geometry_sha256 }))
+    }
+
+    pub(crate) fn validate_sample(&self, bytes: &[u8]) -> Result<(), String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct FieldSample {
+            quantity: StaticFieldQuantityIR,
+            unit: String,
+            average: [f64; 3],
+            magnetic_volume_m3: f64,
+            time_s: f64,
+            step: u64,
+        }
+        let sample: FieldSample = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        if sample.quantity != self.quantity
+            || sample.unit != "A/m"
+            || sample.step != 0
+            || sample.time_s.to_bits() != self.start_time_s.to_bits()
+            || !sample.magnetic_volume_m3.is_finite()
+            || sample.magnetic_volume_m3 <= 0.0
+            || sample.average.iter().any(|value| !value.is_finite())
+        {
+            return Err("static field observation differs from the accepted FEM request".into());
+        }
+        Ok(())
+    }
+}
+
+/// Preserve native solver time steps. Direct minimization and an explicit
+/// observation have no physical increment. The native receipt is validated
+/// against the artifact's exact clock bits before this check.
 pub(crate) fn accepted_fem_clock_dt_seconds(
     state: &MagnetizationStateArtifact,
+    probe: Option<&AcceptedFemStaticProbe>,
 ) -> Result<Option<f64>, String> {
+    if let Some(probe) = probe {
+        let geometry = state.native_state_snapshot.as_ref()
+            .and_then(|native| native.native_indexed_geometry_sha256.as_deref());
+        if state.step != 0
+            || state.time_s.to_bits() != probe.start_time_s.to_bits()
+            || state.solver_dt_s.to_bits() != 0
+            || geometry != Some(probe.geometry_sha256.as_str())
+            || state.provenance.get("execution_mode").and_then(Value::as_str) != Some("strict")
+            || [
+                "timestep_policy",
+                "requested_energy_minimizer",
+                "resolved_energy_minimizer",
+                "energy_minimizer_realization",
+                "fem_gpu_minimizer_execution_receipt",
+            ].iter().any(|key| state.provenance.get(*key).is_some_and(|v| !v.is_null()))
+        {
+            return Err("accepted FEM probe differs from its native initial state".into());
+        }
+        return Ok(None);
+    }
     if state.step == 0
         || !state.time_s.is_finite()
         || state.time_s < 0.0
@@ -104,6 +195,7 @@ impl FemCpuAcceptedStateSnapshotV1 {
     /// field. All producer-owned receipts and map digests are mandatory.
     pub(crate) fn from_magnetization_state(
         state: &MagnetizationStateArtifact,
+        probe: Option<&AcceptedFemStaticProbe>,
     ) -> Result<Self, String> {
         if state.layout.get("backend").and_then(Value::as_str) != Some("fem")
             || state.layout.get("fe_order").and_then(Value::as_u64) != Some(1)
@@ -146,6 +238,11 @@ impl FemCpuAcceptedStateSnapshotV1 {
         {
             return Err("accepted FEM CPU state has non-native or fallback provenance".into());
         }
+        if probe.is_some() && state.provenance.get("fem_gpu_execution_receipt")
+            .is_some_and(|receipt| !receipt.is_null())
+        {
+            return Err("accepted FEM CPU probe cannot carry a GPU execution receipt".into());
+        }
 
         let receipt = state
             .native_state_snapshot
@@ -165,11 +262,8 @@ impl FemCpuAcceptedStateSnapshotV1 {
             .native_indexed_geometry_sha256
             .as_deref()
             .ok_or_else(|| "native snapshot receipt has no indexed-geometry digest".to_string())?;
-        let dt_seconds = accepted_fem_clock_dt_seconds(state)?;
-        if state.step == 0
-            || !state.time_s.is_finite()
-            || state.time_s < 0.0
-            || !receipt.snapshot_solver_dt_s.is_finite()
+        let dt_seconds = accepted_fem_clock_dt_seconds(state, probe)?;
+        if !receipt.snapshot_solver_dt_s.is_finite()
             || !fullmag_quantities::is_canonical_sha256(&receipt.values_sha256)
             || !fullmag_quantities::is_canonical_sha256(native_node_map_sha256)
             || !fullmag_quantities::is_canonical_sha256(native_indexed_geometry_sha256)

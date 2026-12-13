@@ -270,6 +270,20 @@ int main() {
                fixture.family) != 0,
               "each of 19 operator families has a minimal required configuration");
     }
+    fullmag::fdm::Context probe{};
+    probe.static_field_probe = true;
+    probe.enable_demag = true;
+    probe.enable_exchange = false;
+    probe.stats_mode = FULLMAG_FDM_STATS_NONE;
+    check(fullmag::fdm::fullmag_fdm_required_operator_mask(probe) ==
+              (FULLMAG_FDM_OPERATOR_DEMAG | FULLMAG_FDM_OPERATOR_REDUCTION),
+          "static probes require the actual field and reduction, never the integrator");
+    probe.has_active_mask = true;
+    probe.enable_exchange = true;
+    check(fullmag::fdm::fullmag_fdm_required_operator_mask(probe) ==
+              (FULLMAG_FDM_OPERATOR_DEMAG | FULLMAG_FDM_OPERATOR_REDUCTION |
+               FULLMAG_FDM_OPERATOR_MASKS | FULLMAG_FDM_OPERATOR_EXCHANGE),
+          "static probes retain all configured spatial operators");
     fullmag::fdm::Context demag_off_multilayer{};
     demag_off_multilayer.enable_exchange = false;
     demag_off_multilayer.enable_demag = false;
@@ -444,6 +458,37 @@ int main() {
     plan.base.initial_magnetization_xyz = m;
     plan.base.initial_magnetization_len = 3;
     plan.time_policy.adaptive_enabled = 0;
+
+    fullmag_fdm_backend *static_handle = nullptr;
+    check(fullmag_fdm_backend_create_static_probe_v1_checked(&plan, &static_handle) ==
+              FULLMAG_FDM_OK && static_handle != nullptr &&
+              fullmag_fdm_backend_last_error(static_handle) == nullptr,
+          "static CUDA handle accepts a fresh single-grid plan");
+    fullmag_fdm_step_stats initial{};
+    check(fullmag_fdm_backend_snapshot_stats(static_handle, &initial) == FULLMAG_FDM_OK &&
+              initial.step == 0 && initial.time_seconds == 0.0,
+          "static handle measures the initial state");
+    const double replacement_f64[3] = {0.0, 1.0, 0.0};
+    const float replacement_f32[3] = {0.0f, 0.0f, 1.0f};
+    check(fullmag_fdm_backend_upload_magnetization_f64(static_handle, replacement_f64, 3) ==
+              FULLMAG_FDM_ERR_INVALID &&
+              fullmag_fdm_backend_upload_magnetization_f32(static_handle, replacement_f32, 3) ==
+              FULLMAG_FDM_ERR_INVALID,
+          "static handles refuse replacement of the measured magnetization");
+    fullmag_fdm_llg_checkpoint_info_v4 checkpoint{};
+    check(fullmag_fdm_backend_llg_checkpoint_import_v4(
+              static_handle, &checkpoint, sizeof(checkpoint), &checkpoint) == FULLMAG_FDM_ERR_INVALID,
+          "static handles reject checkpoint restore before inspecting the payload");
+    check(fullmag_fdm_backend_step_mech_only_v1(static_handle, 0.0, 1e-15) == FULLMAG_FDM_ERR_INVALID,
+          "mechanical stepping cannot advance a static handle");
+    const auto *probe_error = fullmag_fdm_backend_last_error(static_handle);
+    check(probe_error && std::strstr(probe_error, "static field probe"),
+          "the static contract rejects mechanical stepping before workspace access");
+    double measured[3]{};
+    check(fullmag_fdm_backend_copy_field_f64(static_handle, FULLMAG_FDM_OBSERVABLE_M, measured, 3) ==
+              FULLMAG_FDM_OK && measured[0] == m[0] && measured[1] == m[1] && measured[2] == m[2],
+          "refused mutations preserve the prescribed magnetization");
+    fullmag_fdm_backend_destroy(static_handle);
 
     fullmag_fdm_backend *handle = nullptr;
     const int create_status =

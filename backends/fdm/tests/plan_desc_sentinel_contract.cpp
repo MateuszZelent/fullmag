@@ -653,7 +653,8 @@ void incompatible_version_and_size_fail_before_backend_allocation() {
 
 #if FULLMAG_FDM_CONTRACT_HAS_CUDA
     for (auto create : {fullmag_fdm_backend_create_time_policy_v2_checked,
-                        fullmag_fdm_backend_create_time_policy_v2_without_async_preview_checked}) {
+                        fullmag_fdm_backend_create_time_policy_v2_without_async_preview_checked,
+                        fullmag_fdm_backend_create_static_probe_v1_checked}) {
         fullmag_fdm_backend *handle =
             reinterpret_cast<fullmag_fdm_backend *>(static_cast<std::uintptr_t>(0x1));
         status = create(&plan, &handle);

@@ -23,7 +23,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use crate::accepted_fem_state::FemCpuAcceptedStateSnapshotV1;
+use crate::accepted_fem_state::{AcceptedFemStaticProbe, FemCpuAcceptedStateSnapshotV1};
 use crate::accepted_fem_gpu_state::FemGpuAcceptedStateSnapshotV1;
 
 /// Result returned before the common worker publishes typed outputs and emits
@@ -247,6 +247,19 @@ pub(crate) fn execute_accepted_fem_attempt(
         bail!("accepted FEM {} runner did not complete successfully", prepared.resolved_device);
     }
     let terminal_stats = result.steps.last().cloned();
+    let probe = verified_static_probe(accepted_step, attempt_output_dir)?;
+    if let Some(request) = &probe {
+        let [row] = result.steps.as_slice() else {
+            bail!("accepted FEM static probe requires exactly one initial observation");
+        };
+        if row.step != 0
+            || !row.is_physical_observation()
+            || row.time.to_bits() != request.start_time_s.to_bits()
+            || row.dt.to_bits() != 0
+        {
+            bail!("accepted FEM static observation differs from its stage origin");
+        }
+    }
 
     // The shared output collector performs the metadata-size preflight before
     // allocating each explicit artifact. Reuse its owned state bytes instead
@@ -311,7 +324,9 @@ pub(crate) fn execute_accepted_fem_attempt(
             .gpu_uuid
             .as_deref()
             .context("accepted FEM GPU execution has no authoritative device UUID")?;
-        let snapshot = FemGpuAcceptedStateSnapshotV1::from_magnetization_state(&state, gpu_uuid)
+        let snapshot = FemGpuAcceptedStateSnapshotV1::from_magnetization_state(
+            &state, gpu_uuid, probe.as_ref(),
+        )
             .map_err(anyhow::Error::msg)
             .context("construct accepted FEM GPU state identity")?;
         let accepted_state_ref = snapshot
@@ -332,7 +347,7 @@ pub(crate) fn execute_accepted_fem_attempt(
         )?;
         accepted_state_ref
     } else {
-        let snapshot = FemCpuAcceptedStateSnapshotV1::from_magnetization_state(&state)
+        let snapshot = FemCpuAcceptedStateSnapshotV1::from_magnetization_state(&state, probe.as_ref())
             .map_err(anyhow::Error::msg)
             .context("construct accepted FEM CPU state identity")?;
         let accepted_state_ref = snapshot
@@ -367,6 +382,29 @@ pub(crate) fn execute_accepted_fem_attempt(
     ))
 }
 
+/// Both publication and recovery use the claim's immutable inputs. A file in
+/// an attempt directory cannot identify an ordinary run as a static probe.
+fn verified_static_probe(
+    accepted_step: &AcceptedWorkerStep,
+    attempt_output_dir: &Path,
+) -> Result<Option<AcceptedFemStaticProbe>> {
+    let BackendPlanIR::Fem(plan) = &accepted_step.execution_plan.backend_plan else {
+        bail!("accepted FEM state requires a time-domain FEM plan");
+    };
+    let probe = AcceptedFemStaticProbe::from_plan(
+        &accepted_step.problem, plan, accepted_step.until_seconds,
+    ).map_err(anyhow::Error::msg)?;
+    if let Some(request) = &probe {
+        let sample = crate::accepted_study_worker::read_explicit_runner_artifact(
+            attempt_output_dir,
+            "observations/static_field_probe.v1.json",
+            accepted_step.claim.lease.budget.storage_bytes.min(4096),
+        ).context("read bounded accepted FEM static observation")?;
+        request.validate_sample(&sample).map_err(anyhow::Error::msg)?;
+    }
+    Ok(probe)
+}
+
 /// Recover the exact FEM accepted-state reference from the immutable snapshot
 /// in a previously started attempt. The common worker calls this before any
 /// second solver side effect when the started directory already exists.
@@ -386,6 +424,27 @@ pub(crate) fn accepted_state_ref_from_attempt_snapshot(
         64 * 1024,
     )
     .context("read bounded accepted FEM state snapshot for recovery")?;
+    let probe = verified_static_probe(accepted_step, attempt_output_dir)?;
+    let read_final_state = || -> Result<fullmag_application::MagnetizationStateArtifact> {
+        let final_state_bytes = crate::accepted_study_worker::read_explicit_runner_artifact(
+            attempt_output_dir,
+            crate::accepted_study_worker::RUNNER_FINAL_STATE_FILE,
+            accepted_step.claim.lease.budget.storage_bytes,
+        )
+        .context("read accepted FEM final state for recovery")?;
+        let decoded = fullmag_application::decode_study_artifact_bytes(
+            "state",
+            fullmag_application::STUDY_MAGNETIZATION_CODEC_ID,
+            fullmag_application::STUDY_MAGNETIZATION_CODEC_VERSION,
+            &final_state_bytes,
+        )
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
+        .context("decode accepted FEM final state for recovery")?;
+        let DecodedStudyArtifact::MagnetizationState(state) = decoded else {
+            bail!("accepted FEM recovery final state is not a magnetization artifact");
+        };
+        Ok(state)
+    };
 
     if runtime.resolved_device == "gpu" {
         let snapshot: FemGpuAcceptedStateSnapshotV1 = serde_json::from_slice(&bytes)
@@ -401,29 +460,15 @@ pub(crate) fn accepted_state_ref_from_attempt_snapshot(
         if snapshot.gpu_uuid != gpu_uuid {
             bail!("accepted FEM GPU state snapshot UUID differs from the authoritative lease");
         }
-        let final_state_bytes = crate::accepted_study_worker::read_explicit_runner_artifact(
-            attempt_output_dir,
-            crate::accepted_study_worker::RUNNER_FINAL_STATE_FILE,
-            accepted_step.claim.lease.budget.storage_bytes,
-        )
-        .context("read accepted FEM GPU final state for recovery")?;
-        let decoded = fullmag_application::decode_study_artifact_bytes(
-            "state",
-            fullmag_application::STUDY_MAGNETIZATION_CODEC_ID,
-            fullmag_application::STUDY_MAGNETIZATION_CODEC_VERSION,
-            &final_state_bytes,
-        )
-        .map_err(|error| anyhow::anyhow!(error.to_string()))
-        .context("decode accepted FEM GPU final state for recovery")?;
-        let DecodedStudyArtifact::MagnetizationState(state) = decoded else {
-            bail!("accepted FEM GPU recovery final state is not a magnetization artifact");
-        };
+        let state = read_final_state()?;
         let algorithm = match &accepted_step.problem.study {
             StudyIR::Relaxation { algorithm, .. } => *algorithm,
             _ => RelaxationAlgorithmIR::LlgOverdamped,
         };
         validate_projected_gradient_bb_receipt(algorithm, &state.provenance)?;
-        let rebuilt = FemGpuAcceptedStateSnapshotV1::from_magnetization_state(&state, gpu_uuid)
+        let rebuilt = FemGpuAcceptedStateSnapshotV1::from_magnetization_state(
+            &state, gpu_uuid, probe.as_ref(),
+        )
             .map_err(anyhow::Error::msg)
             .context("rebuild accepted FEM GPU state identity during recovery")?;
         if rebuilt != snapshot {
@@ -446,6 +491,17 @@ pub(crate) fn accepted_state_ref_from_attempt_snapshot(
             .validate()
             .map_err(anyhow::Error::msg)
             .context("validate accepted FEM CPU state snapshot for recovery")?;
+        if probe.is_some() {
+            let state = read_final_state()?;
+            let rebuilt = FemCpuAcceptedStateSnapshotV1::from_magnetization_state(&state, probe.as_ref())
+                .map_err(anyhow::Error::msg)
+                .context("rebuild accepted FEM CPU static state during recovery")?;
+            if rebuilt != snapshot {
+                bail!("accepted FEM CPU probe snapshot differs from the immutable final state receipt");
+            }
+        } else if snapshot.clock.accepted_step == 0 {
+            bail!("accepted FEM CPU recovery requires an explicit probe for a zero-step snapshot");
+        }
         snapshot
             .to_accepted_state_ref(
                 accepted_step.claim.run_id.as_str(),
@@ -498,6 +554,11 @@ fn validate_fem_request(
     };
     if fem_plan.fe_order != 1 {
         bail!("accepted FEM producer currently requires FEM H1/P1");
+    }
+    if accepted_step.problem.static_field_probe().map_err(anyhow::Error::msg)?
+        != fem_plan.time_stage.static_field_probe
+    {
+        bail!("accepted FEM probe differs between problem and execution plan");
     }
     if runtime.resolved_device == "gpu" {
         validate_gpu_study_scope(&accepted_step.problem)?;

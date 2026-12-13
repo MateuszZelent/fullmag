@@ -107,7 +107,8 @@ pub(crate) fn supports_step_recovery(plan: &FdmPlanIR, outputs: &[OutputIR]) -> 
         _ => false,
     };
 
-    outputs.is_empty()
+    plan.time_stage.static_field_probe.is_none()
+        && outputs.is_empty()
         && plan.precision == fullmag_ir::ExecutionPrecision::Double
         && plan.relaxation.is_none()
         && plan.elastodynamics.is_none()
@@ -1240,6 +1241,21 @@ fn resolve_observation_policy(
     outputs: &[OutputIR],
     live: bool,
 ) -> ResolvedObservationPolicy {
+    if let Some(request) = plan.time_stage.static_field_probe {
+        use fullmag_ir::StaticFieldQuantityIR as Quantity;
+        let name = match request.quantity {
+            Quantity::Demag => "H_demag",
+            Quantity::Exchange => "H_ex",
+            Quantity::External => "H_ext",
+            Quantity::Effective => "H_eff",
+        };
+        return ResolvedObservationPolicy {
+            native: NativeStatsPolicy::full(1),
+            requested_contract: "static_field_probe".into(),
+            requested_quantity_ids: vec![name.into()],
+            requested_min_period_s: None,
+        };
+    }
     if direct_minimizer_control(plan.relaxation.as_ref()).is_some() {
         return ResolvedObservationPolicy {
             native: NativeStatsPolicy::full(1),
@@ -1877,6 +1893,23 @@ pub(crate) fn execute_cuda_fdm_with_terminal_vortex(
 }
 
 #[cfg(feature = "cuda")]
+fn accepted_state_artifact(
+    clock: ObservationClock,
+    magnetization: &[[f64; 3]],
+) -> Result<crate::types::AuxiliaryArtifact, RunError> {
+    let snapshot = FdmGpuAcceptedStateSnapshotV1::from_final_magnetization(clock, magnetization)
+        .map_err(|error| RunError {
+            message: format!("materializing FDM GPU accepted state snapshot: {error}"),
+        })?;
+    Ok(crate::types::AuxiliaryArtifact {
+        relative_path: FDM_GPU_ACCEPTED_STATE_SNAPSHOT_FILE.into(),
+        bytes: serde_json::to_vec_pretty(&snapshot).map_err(|error| RunError {
+            message: format!("serializing FDM GPU accepted state snapshot: {error}"),
+        })?,
+    })
+}
+
+#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn execute_cuda_fdm_impl(
     requested_backend: fullmag_ir::BackendTarget,
@@ -1891,6 +1924,22 @@ fn execute_cuda_fdm_impl(
     mut persistent_session: Option<&mut PersistentCudaFdmSession>,
     terminal_vortex: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
 ) -> Result<ExecutedRun, RunError> {
+    let static_probe = crate::static_field_probe::check_horizon(&plan.time_stage, until_seconds)?;
+    if static_probe
+        && (plan.is_elastic_only()
+            || plan.elastodynamics.is_some()
+            || plan.relaxation.is_some()
+            || plan.temperature.unwrap_or(0.0) != 0.0
+            || plan.thermal_seed_config.is_some()
+            || !plan.spin_transport_plans.is_empty()
+            || !plan.fdm_gpu_charge_transports.is_empty()
+            || terminal.is_some()
+            || !outputs.is_empty())
+    {
+        return Err(RunError {
+            message: "static_field_probe requires a deterministic magnetic CUDA FDM state without mechanics, transport, terminal replay or output schedules".into(),
+        });
+    }
     if plan.is_elastic_only() {
         let _ = requested_backend;
         if live.is_some() {
@@ -1978,7 +2027,7 @@ fn execute_cuda_fdm_impl(
             message: "frozen_spins_cuda_direct_minimizer_unqualified: native CUDA BB/NCG does not yet consume the resolved frozen reference during trial retractions".to_string(),
         });
     }
-    if until_seconds <= 0.0 {
+    if until_seconds <= 0.0 && !static_probe {
         return Err(RunError {
             message: "until_seconds must be positive".to_string(),
         });
@@ -2033,7 +2082,7 @@ fn execute_cuda_fdm_impl(
             message: "FDM CUDA step recovery cannot combine with persistent, terminal, autosave, or vortex state".to_string(),
         });
     }
-    let use_adaptive_batch = solver_recovery.is_none()
+    let use_adaptive_batch = !static_probe && solver_recovery.is_none()
         && adaptive_batch_execution_eligible(
             plan,
             live.is_some(),
@@ -2041,7 +2090,7 @@ fn execute_cuda_fdm_impl(
         );
     let cuda_device_index = crate::solver_runtime::selection::fallback_runtime_gpu_index("fdm");
     crate::solver_runtime::selection::sync_native_fdm_thread_cuda_device(cuda_device_index);
-    let persistent_eligible = persistent_session.is_some()
+    let persistent_eligible = !static_probe && persistent_session.is_some()
         && !has_dynamic_drive
         && plan.spin_transport_plans.is_empty()
         && plan.fdm_gpu_charge_transports.is_empty()
@@ -2271,7 +2320,7 @@ fn execute_cuda_fdm_impl(
             })
         }).transpose()?
     };
-    let timestep_policy = if direct_minimizer_control(plan.relaxation.as_ref()).is_some() {
+    let timestep_policy = if static_probe || direct_minimizer_control(plan.relaxation.as_ref()).is_some() {
         None
     } else {
         Some(crate::resolve_timestep_policy(
@@ -2410,6 +2459,34 @@ fn execute_cuda_fdm_impl(
         let vc = backend.snapshot_mtj_observables_v1(false, true)?.1;
         current_stats.vortex_core = vc.clone();
         initial_scalar_stats.vortex_core = vc;
+    }
+    if let Some(request) = plan.time_stage.static_field_probe {
+        use fullmag_ir::StaticFieldQuantityIR as Quantity;
+        let measurement = match request.quantity {
+            Quantity::Demag => backend.copy_h_demag(cell_count),
+            Quantity::Exchange => backend.copy_h_ex(cell_count),
+            Quantity::External => backend.copy_h_ext(cell_count),
+            Quantity::Effective => backend.copy_h_eff(cell_count),
+        }.and_then(|values| crate::static_field_probe::fdm(plan, &values));
+        let measurement = receipt_lifecycle.finalize_after_outcome(
+            &backend, &mut provenance, Some(&mut artifacts), measurement,
+        )?;
+        // The native clock is stage-local. Publish exactly one observation at
+        // the physical origin, with no accepted integrator interval.
+        let stats = super::canonical_fdm_publication_stats(plan, initial_scalar_stats);
+        let snapshot = accepted_state_artifact(
+            ObservationClock {
+                accepted_step: stats.step,
+                time_seconds: stats.time,
+                dt_seconds: None,
+            },
+            &initial_magnetization,
+        )?;
+        let mut run = crate::static_field_probe::finish(
+            measurement, stats, initial_magnetization, artifacts,
+        )?;
+        run.auxiliary_artifacts.push(snapshot);
+        return Ok(run);
     }
     record_cuda_initial_scalar(
         plan,
@@ -3111,15 +3188,10 @@ fn execute_cuda_fdm_impl(
         let stats = latest_stats.as_ref().ok_or_else(|| RunError {
             message: "completed CUDA FDM run has no accepted terminal clock".to_string(),
         })?;
-        Some(
-            FdmGpuAcceptedStateSnapshotV1::from_final_magnetization(
-                super::canonical_fdm_publication_clock(plan, stats),
-                &final_magnetization,
-            )
-            .map_err(|error| RunError {
-                message: format!("materializing FDM GPU accepted state snapshot: {error}"),
-            })?,
-        )
+        Some(accepted_state_artifact(
+            super::canonical_fdm_publication_clock(plan, stats),
+            &final_magnetization,
+        )?)
     } else {
         None
     };
@@ -3450,12 +3522,7 @@ fn execute_cuda_fdm_impl(
         })
         .transpose()?);
     if let Some(snapshot) = accepted_state_snapshot {
-        auxiliary_artifacts.push(crate::types::AuxiliaryArtifact {
-            relative_path: FDM_GPU_ACCEPTED_STATE_SNAPSHOT_FILE.to_string(),
-            bytes: serde_json::to_vec_pretty(&snapshot).map_err(|error| RunError {
-                message: format!("serializing FDM GPU accepted state snapshot: {error}"),
-            })?,
-        });
+        auxiliary_artifacts.push(snapshot);
     }
 
     if let (Some(session), Some(key)) = (persistent_session, persistent_key) {
@@ -3611,6 +3678,16 @@ mod adaptive_batch_tests {
         plan.integrator = Some(IntegratorChoice::Heun);
         plan.fixed_timestep = Some(1.0e-15);
         assert!(supports_step_recovery(&plan, &[]));
+
+        let mut probe = plan.clone();
+        probe.time_stage.static_field_probe = Some(fullmag_ir::StaticFieldProbeIR {
+            quantity: fullmag_ir::StaticFieldQuantityIR::Effective,
+        });
+        assert!(!supports_step_recovery(&probe, &[]));
+        let policy = resolve_observation_policy(&probe, &[], false);
+        assert_eq!(policy.native.mode, NativeStatsMode::Full);
+        assert_eq!(policy.requested_contract, "static_field_probe");
+        assert_eq!(policy.requested_quantity_ids, ["H_eff"]);
 
         let periodic_output = [OutputIR::Scalar {
             name: "E_total".to_string(),

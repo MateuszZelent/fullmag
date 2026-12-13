@@ -196,6 +196,14 @@ impl<'de> Deserialize<'de> for StudyExecutionPlan {
     }
 }
 
+fn planned_static_probe(plan: &ExecutionPlanIR) -> Option<fullmag_ir::StaticFieldProbeIR> {
+    match &plan.backend_plan {
+        fullmag_ir::BackendPlanIR::Fdm(fdm) => fdm.time_stage.static_field_probe,
+        fullmag_ir::BackendPlanIR::Fem(fem) => fem.time_stage.static_field_probe,
+        _ => None,
+    }
+}
+
 impl StudyExecutionPlan {
     pub fn validate(&self) -> Result<(), StudyLoweringError> {
         let is_legacy_v1 = self.schema_version == STUDY_EXECUTION_PLAN_SCHEMA_V1;
@@ -339,6 +347,16 @@ impl StudyExecutionPlan {
                 }
                 _ => {}
             }
+            if step.execution_plan.as_ref().and_then(planned_static_probe).is_some()
+                && (step.until_seconds.is_some() || !matches!(step.kind, StudyStepKind::Primitive {
+                    stage_kind: fullmag_authoring::StudyPrimitiveStageKind::Run,
+                }))
+            {
+                return Err(StudyLoweringError::Contract(format!(
+                    "static field probe `{}` requires a Run without an integration horizon",
+                    step.step_id
+                )));
+            }
             if let Some(until_seconds) = step.until_seconds {
                 if !until_seconds.is_finite() || until_seconds <= 0.0 {
                     return Err(StudyLoweringError::Contract(format!(
@@ -434,8 +452,10 @@ where
                 }
                 _ => {}
             }
+            let probe = problem.static_field_probe().map_err(StudyLoweringError::Contract)?;
             if matches!(problem.study, fullmag_ir::StudyIR::TimeEvolution { .. })
                 && step.until_seconds.is_none()
+                && probe.is_none()
             {
                 return Err(StudyLoweringError::Contract(format!(
                     "time-evolution step `{}` requires an accepted positive until_seconds in study_plan.v2",
@@ -446,6 +466,11 @@ where
                 step_id: step.step_id.clone(),
                 reasons: error.reasons,
             })?;
+            if planned_static_probe(&execution) != probe {
+                return Err(StudyLoweringError::Contract(format!(
+                    "study step `{}` did not preserve the static field request", step.step_id
+                )));
+            }
             if let Some(overlay) = &step.initial_state_overlay {
                 crate::study_magnetization_overlay_mask(&problem, &execution, overlay.scopes())
                     .map_err(|error| StudyLoweringError::Planner {
@@ -731,6 +756,37 @@ mod tests {
         assert!(error
             .to_string()
             .contains("requires an accepted positive until_seconds"));
+    }
+
+    #[test]
+    fn static_field_probe_requires_a_run_without_an_integration_horizon() {
+        let mut study = study();
+        study.steps[0].until_seconds = None;
+        study.steps[0].legacy_payload = None;
+        let mut problem = ProblemIR::bootstrap_example();
+        problem.study.sampling_mut().outputs.clear();
+        problem.problem_meta.runtime_metadata.insert(
+            fullmag_ir::STATIC_FIELD_PROBE_KEY.into(),
+            json!({"quantity": "H_ex"}),
+        );
+        let resolve = |_: &StudyStep| Ok::<_, &'static str>(problem.clone());
+        let lowered = lower_study_plan(&study, resolve).expect("static observation should lower");
+        let step = &lowered.steps[0];
+        assert_eq!(step.until_seconds, None);
+        let fullmag_ir::BackendPlanIR::Fdm(plan) =
+            &step.execution_plan.as_ref().unwrap().backend_plan else { panic!() };
+        assert_eq!(plan.time_stage.static_field_probe, problem.static_field_probe().unwrap());
+        let mut restored: StudyExecutionPlan =
+            serde_json::from_value(serde_json::to_value(&lowered).unwrap()).unwrap();
+        restored.validate().unwrap();
+        restored.steps[0].until_seconds = Some(1e-9);
+        assert!(restored.validate().is_err());
+
+        study.steps[0].until_seconds = Some(1e-9);
+        assert!(lower_study_plan(&study, resolve).is_err());
+        study.steps[0].until_seconds = None;
+        study.steps[0].kind = StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::Relax };
+        assert!(lower_study_plan(&study, resolve).is_err());
     }
 
     #[test]

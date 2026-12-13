@@ -104,6 +104,13 @@ impl StageMagnetizationAssignments {
         Self { ordered: independent, independent_count }
     }
 
+    pub(crate) fn static_probe_full_reset(&self, problem: &ProblemIR) -> anyhow::Result<Option<bool>> {
+        if !problem.problem_meta.runtime_metadata.contains_key(fullmag_ir::STATIC_FIELD_PROBE_KEY) {
+            return Ok(None);
+        }
+        ScriptMagnetizationAssignment::captures_full_reset(&self.ordered, problem).map(Some)
+    }
+
     pub(crate) fn independent(&self) -> &[ScriptMagnetizationAssignment] {
         &self.ordered[..self.independent_count]
     }
@@ -673,6 +680,8 @@ pub struct ResolvedScriptStage {
     pub action: Option<ResolvedScriptStageAction>,
     pub incoming_transition: Option<StageTransitionMetadata>,
     pub provenance: Option<ScriptStageProvenance>,
+    /// None means no probe assignment. A partial assignment requires a scoped overlay.
+    pub static_probe_full_reset: Option<bool>,
 }
 
 impl ResolvedScriptStage {
@@ -684,6 +693,7 @@ impl ResolvedScriptStage {
             action: None,
             incoming_transition: None,
             provenance: None,
+            static_probe_full_reset: None,
         }
     }
 
@@ -699,6 +709,7 @@ impl ResolvedScriptStage {
             action: Some(action),
             incoming_transition: None,
             provenance: None,
+            static_probe_full_reset: None,
         }
     }
 }

@@ -565,8 +565,14 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex(
     // Modal certification covers a narrower static physics contract than
     // time-domain execution. Keep that gate on the certificate itself; a
     // legal driven/current/thermal run must still publish its accepted state.
-    let certification_unavailable = crate::fem::equilibrium_identity::validate_supported_relax_source(plan)
-        .err().map(|error| error.message);
+    let certification_unavailable = if plan.time_stage.static_field_probe.is_some() {
+        // A single prescribed-state measurement supplies no independent
+        // equilibrium recomputation and cannot certify a modal source.
+        Some("static field observation without equilibrium certification".into())
+    } else {
+        crate::fem::equilibrium_identity::validate_supported_relax_source(plan)
+            .err().map(|error| error.message)
+    };
     let mut artifacts = artifacts;
     let mut final_stats = finalization.latest_stats.unwrap_or(StepStats {
         step: 0,
@@ -658,6 +664,12 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex(
                     })?;
                 }
                 final_provenance.fem_gpu_minimizer_execution_receipt = Some(receipt);
+            } else if let Some(probe) = plan.time_stage.static_field_probe {
+                let mut receipt = native_receipt.into_static_probe_provenance(
+                    receipt_request, probe.quantity,
+                )?;
+                receipt.cuda_wait_mode = Some(cuda_wait_mode);
+                final_provenance.fem_gpu_execution_receipt = Some(receipt);
             } else {
                 let mut receipt = native_receipt.into_provenance(receipt_request);
                 receipt.cuda_wait_mode = Some(cuda_wait_mode);
@@ -712,7 +724,12 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex(
     // Refresh device-resident component fields at the accepted final state
     // before any synchronous or asynchronous field snapshot selects H_eff.
     // This is required for strict GPU runs without device Poisson demag too.
-    let _refreshed_final_snapshot_stats = backend.snapshot_step_stats(node_count)?;
+    let _refreshed_final_snapshot_stats = if plan.time_stage.static_field_probe.is_some() {
+        // The probe just refreshed this same state and its device receipt.
+        final_stats.clone()
+    } else {
+        backend.snapshot_step_stats(node_count)?
+    };
     if let Some(tracker) = vortex_terminal {
         let missing_final = final_stats.vortex_core.is_none();
         let missing_last = steps

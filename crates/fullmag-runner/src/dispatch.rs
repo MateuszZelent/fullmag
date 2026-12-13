@@ -4209,7 +4209,8 @@ fn execute_native_fem(
         crate::native_fem::plan_requests_stage_transport_callback(plan);
     let coupled_stage_provider = crate::native_fem::StageM2CoupledProvider::from_plan(plan)?;
     let fem_mesh_generation_id = stage_context.generation_id();
-    if until_seconds <= 0.0 {
+    let static_probe = crate::static_field_probe::check_horizon(&plan.time_stage, until_seconds)?;
+    if until_seconds <= 0.0 && !static_probe {
         return Err(RunError {
             message: "until_seconds must be positive".to_string(),
         });
@@ -4285,7 +4286,7 @@ fn execute_native_fem(
         plan.time_stage.start_time_s,
     );
     let needs_initial_snapshot = !is_resuming_solver_state
-        && native_fem_requires_initial_snapshot(
+        && (static_probe || native_fem_requires_initial_snapshot(
             live.as_ref()
                 .is_some_and(|consumer| consumer.initial_snapshot),
             native_relaxation_step.is_some(),
@@ -4294,7 +4295,7 @@ fn execute_native_fem(
                     .as_ref()
                     .is_some_and(ArtifactPipelineSender::has_accepted_step_fields),
             stage_autosave_initial_table_requested,
-        );
+        ));
 
     let eager_initial_effective_field = needs_initial_snapshot
         && plan.time_stage.waveform_origin_time_s() == plan.time_stage.start_time_s;
@@ -4402,7 +4403,7 @@ fn execute_native_fem(
     let node_count = plan.mesh.nodes.len();
     let initial_magnetization = backend.copy_m(node_count)?;
     let timestep_policy =
-        if crate::fem::relax::algorithm::native_step_control(plan.relaxation.as_ref()).is_some() {
+        if static_probe || crate::fem::relax::algorithm::native_step_control(plan.relaxation.as_ref()).is_some() {
             None
         } else {
             Some(crate::resolve_timestep_policy(
@@ -4444,7 +4445,11 @@ fn execute_native_fem(
     });
     let mut steps = Vec::new();
     let current_stats = if needs_initial_snapshot {
-        let mut stats = backend.snapshot_step_stats(node_count)?;
+        let mut stats = if static_probe {
+            backend.static_field_probe_stats()?
+        } else {
+            backend.snapshot_step_stats(node_count)?
+        };
         ensure_fem_object_scalars(&mut stats, plan);
         if let Some(tracker) = vortex_during_run.as_ref() {
             stats.vortex_core = backend.evaluate_vortex_core(plan, tracker)?;
@@ -4623,7 +4628,18 @@ fn execute_native_fem(
         || native_relaxation_step.is_some_and(|control| {
             crate::fem::relax::algorithm::is_direct_minimizer(control.algorithm)
         });
-    if let Some(native_step_control) = native_relaxation_step {
+    let mut observation = None;
+    if static_probe {
+        let sample = crate::static_field_probe::fem(plan, &backend)?;
+        let stats = sample.initial_row(current_stats)?;
+        observation = Some(sample.into_artifact()?);
+        latest_stats = Some(stats.clone());
+        terminal_stats = Some(stats);
+        backend_completion = None;
+        cancelled = false;
+        paused = false;
+        preview_handoff = Default::default();
+    } else if let Some(native_step_control) = native_relaxation_step {
         let outcome = crate::fem::relax::direct_minimizer::execute_direct_minimizer_with_vortex(
             &mut backend,
             engine,
@@ -4713,6 +4729,9 @@ fn execute_native_fem(
         vortex_terminal.as_ref(),
         requests_vortex_during_run,
     )?;
+    if let Some(observation) = observation {
+        executed.auxiliary_artifacts.push(observation);
+    }
     if let Some(capture) = thermal_spectrum.filter(|_| executed.result.status == crate::types::RunStatus::Completed) {
         executed.auxiliary_artifacts.push(capture.artifact()?);
     }

@@ -4582,6 +4582,15 @@ impl FemGpuExecutionReceipt {
         crate::fem::execution_receipt::validate_strict_fem_gpu_execution_receipt(self)
             .map_err(|error| error.token())
     }
+
+    /// Validate a zero-step field evaluation separately from time integration.
+    pub fn validate_strict_static_probe(
+        &self,
+        quantity: fullmag_ir::StaticFieldQuantityIR,
+    ) -> Result<(), &'static str> {
+        crate::fem::execution_receipt::validate_static_probe_receipt(self, quantity)
+            .map_err(|error| error.token())
+    }
 }
 
 /// Native direct-minimizer accounting, distinct from an RK time integrator.

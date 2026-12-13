@@ -215,6 +215,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 metadata = ir.get("problem_meta", {}).get("runtime_metadata", {})
                 automatic_mesh = "automatic_mesh_result" in metadata
+                if ("static_field_probe" in metadata and final_magnetization is not None
+                        and stage.magnetization_assignments):
+                    # An explicitly reinitialized probe observes its captured model.
+                    reset_ids = {
+                        assignment.object_id for assignment in stage.magnetization_assignments
+                        if assignment.region_id is None
+                    }
+                    if not all((m.object_id or m.name) in reset_ids for m in stage.problem.magnets):
+                        raise ValueError("Python CLI cannot apply a partial probe magnetization reset")
+                    final_magnetization = None
                 if final_magnetization is not None:
                     # Check for cross-backend FEM→FDM state transfer.
                     if previous_fem_mesh_ir is not None:
