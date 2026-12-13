@@ -594,9 +594,10 @@ To kryterium sprawdza krotność geometryczną z dokładnością numeryczną.
 Wyznaczenie długości łańcuchów Jordana wymaga osobnej analizy.
 
 Przypisanie modów pomiędzy obcięciami $K_F$ i $K_F+1$ obejmuje po
-obu stronach tę samą liczbę wiodących wykładników. W okresowej komórce
-2B solver minimalizuje sumę bezwymiarowych kosztów przy przypisaniu
-jeden do jednego. Dla pary o indeksach $i,j$ koszt wynosi
+obu stronach tę samą liczbę wiodących wykładników. W geometrii skończonej
+2A, 2B i 2C oraz w komórce okresowej 2B używamy tej samej miary
+polaryzacji. Solver minimalizuje sumę bezwymiarowych kosztów przy
+przypisaniu jeden do jednego. Dla pary o indeksach $i,j$ koszt wynosi
 
 ```{math}
 :label: floquet-cell-matching
@@ -606,8 +607,10 @@ c_{ij}=\frac{1}{\omega_p}\min_{\ell\in\mathbb Z}
 
 Podzielenie odległości wykładników przez $\omega_p$ zapewnia zgodność
 jednostek z miarą kierunku. W TW przy ustalonym $Q$ dopuszczamy jedynie
-$\ell=0$. Dla HBM w skończonym obszarze o przypisaniu decyduje sama
-odległość wykładników w strefie głównej.
+$\ell=0$. W geometrii skończonej i w komórce okresowej 2B zmiana
+reprezentanta o $\mathrm i\ell\omega_p$ wymaga przesunięcia indeksów
+współczynników Fouriera o $-\ell$. Samo porównanie wykładników
+w strefie głównej może pominąć zamianę dwóch polaryzacji.
 
 Szerokość grupy zespolonych wykładników przy porównaniu podprzestrzeni
 wynosi $10^{-8}\omega_p$. Również w końcowym teście zbieżności różnicę
@@ -628,6 +631,14 @@ wymiarze $r_{\rm pol}>1$ stosuje
 :label: floquet-cell-cluster-cost
 d_{ij}=1-\frac{\left\|U_{\rm c}^{\dagger} U_{\rm f}\right\|_F^2}{r_{\rm pol}}.
 ```
+
+Każdy kierunek wnosi własne pasmo harmonicznych w tej samej strefie
+odniesienia. Po każdej stronie bierzemy sumę mnogościową tych pasm,
+a następnie część wspólną obu zbiorów. Pokrywające się harmoniczne
+liczymy raz. Rozłączne przedziały są wzajemnie ortogonalne, nawet
+gdy po sprowadzeniu do strefy głównej wykładniki są równe.
+Liczba przechowywanych współczynników zależy od szerokości pasm
+i krotności grupy, niezależnie od odległości między przedziałami.
 
 Niezgodność wymiarów, utrata rzędu po ograniczeniu pasma lub zachowanie
 mniej niż połowy kwadratu normy daje $d_{ij}=1$. W każdej parze grup
@@ -831,9 +842,11 @@ maleje o czynnik $\exp(-2\pi\,80/2000)\simeq 0{,}777768$.
 Składowa osiowa jest zachowana i daje niezależny mnożnik równy
 jedności. Solver ma odrzucić taką linearyzację orbity 2A.
 
-W teście `periodic_cell_refinement_preserves_polarization_under_time_rescaling`
-wymuszenie okresowe działa w pochodnej pola przy ustalonym niezerowym
-$\mathbf Q$. Jest to zadany operator testowy. Pełne LLG z tłumieniem ma
+W teście `refinement_preserves_polarization_under_time_rescaling`
+porównujemy ten sam zadany operator w dwóch geometriach.
+W skończonej próbce różniczkujemy rzeczywiste pole działające na
+namagnesowanie. W komórce okresowej stosujemy jego zespoloną pochodną
+przy ustalonym niezerowym $\mathbf Q$. Pełne LLG z tłumieniem ma
 stacjonarne rozwiązanie $\mathbf m_\star=(0,0,1)$ w polu osiowym
 $H_0=u_0\omega_p/\gamma_0$. W płaszczyźnie poprzecznej pochodna pola
 działa na zaburzenie przez macierz o wierszach
@@ -885,6 +898,16 @@ $d_{ij}$ wynosi wtedy $0$, $1/2$ i $1$. Tylko pierwszy przypadek
 spełnia tolerancję $10^{-4}$. Przy żądaniu wszystkich czterech modów
 i wymuszeniu obu spinów solver może zamienić kolejność dubletów,
 zachować obie polaryzacje i uzyskać błąd $2u_0/(1+\alpha^2)$.
+
+W kolejnym wariancie trzeci, niewymuszany spin ma taką samą szybkość
+zaniku i częstość precesji większą o $50\,000\omega_p$. Dla
+$u=u_0/(1+\alpha^2)$ wybieramy tłumienie $\alpha u/(50\,000+u)$
+i pole osiowe równe $(50\,000+u)\omega_p/\gamma_0$ pomnożone przez
+jeden plus kwadrat tego tłumienia. Jego wykładniki w strefie głównej
+pokrywają się z wykładnikami pierwszych dwóch spinów. Fizycznie
+jest to trzeci niezależny kierunek, odległy w indeksach Fouriera.
+Przy żądaniu jednej linii trzy zachowane kierunki dają $d_{ij}=0$,
+a zamiana polaryzacji jednego z nich daje $d_{ij}=1/3$.
 
 Kontrole obejmują autonomiczną precesję w polu jednorodnym oraz stabilne i niestabilne rozwiązania na zagiętej krzywej RF. Dla [periodycznej komórki 2B](../../examples/validation/fem_forced_2b_periodic_q.py) o okresie 40 nm badamy cztery punkty PALC (32, 140, 320, 460). W każdym z nich źródłem jest ta sama orbita przy $\Gamma$. Dla zaburzeń uwzględniamy sektor $\Gamma$ oraz oba znaki $Q$ dla długości fali 480 nm i 160 nm. Odpowiada to pierwszej i trzeciej harmonicznej przestrzennej pierścienia złożonego z 12 komórek. Znak w warunku na granicy komórki jest zgodny z fazą $\exp(-\mathrm i\mathbf Q\cdot\mathbf R_a)$.
 
@@ -1100,7 +1123,7 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `backends/fem/src/frequency_domain/floquet_hill_abi.cpp` | `static int solve_floquet_hill_impl` | Włącza dokładną różnicę pola afinicznego wyłącznie dla skończonego HBM 2A. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `bool assemble_tangent_generators` | Oblicza pochodną pola oraz momentu Gilberta w bazie stycznej do orbity. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `void retain_independent_gamma_modes` | Sprawdza niezależność rzutów wektorów własnych po wyrównaniu replik w punkcie Γ. |
-| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool periodic_cell_refinement_preserves_polarization_under_time_rescaling` | Sprawdza przypisanie polaryzacji przy jednym i dwóch żądanych modach dla czterech skal czasu. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool refinement_preserves_polarization_under_time_rescaling` | Sprawdza polaryzacje w obu geometriach dla czterech skal czasu, dubletu i trzech kierunków o wspólnym mnożniku. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `minimum_cost_spectrum_matching` | Dopasowuje mody między kolejnymi obcięciami Hilla z zachowaniem przypisania jeden do jednego. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double fixed_q_vector_mismatch` | Mierzy różnicę kierunków po wyrównaniu indeksów harmonicznych na wspólnym paśmie. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `fixed_q_spectral_cluster_indices` | Grupuje zespolone wykładniki w skali częstości orbity niezależnie od progu oceny znaku wzrostu. |

@@ -70,7 +70,7 @@
       "id": "match",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
       "symbol": "minimum_cost_spectrum_matching",
-      "responsibility": "Matches leading modes and compares degenerate Bloch subspaces."
+      "responsibility": "Matches leading modes and compares degenerate subspaces in finite samples and Bloch sectors."
     },
     {
       "id": "dc_test",
@@ -81,7 +81,7 @@
     {
       "id": "slow_test",
       "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
-      "symbol": "bool periodic_cell_refinement_preserves_polarization_under_time_rescaling",
+      "symbol": "bool refinement_preserves_polarization_under_time_rescaling",
       "responsibility": "Tests polarization matching for slow and fast driven orbits."
     },
     {

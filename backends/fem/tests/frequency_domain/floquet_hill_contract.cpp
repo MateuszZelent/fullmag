@@ -916,17 +916,42 @@ bool periodic_cell_driven_orbit_keeps_signed_q_and_never_claims_goldstone()
     return passed;
 }
 
-bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
+struct PolarizationField {
+    std::size_t pumped = 1u;
+    std::array<double, 3> bias{};
+
+    template <typename Scalar>
+    bool evaluate(std::size_t count, std::size_t spins, const double *theta,
+                  const Scalar *m, Scalar *h, bool derivative) const noexcept
+    {
+        constexpr double pump = 3.0e-3;
+        if (pumped > spins || spins > bias.size()) {
+            return false;
+        }
+        for (std::size_t p = 0u; p < count; ++p) {
+            const double c = pump * std::cos(3.0 * theta[p]);
+            const double s = pump * std::sin(3.0 * theta[p]);
+            for (std::size_t j = 0u; j < spins; ++j) {
+                const auto i = 3u * (p * spins + j);
+                h[i] = j < pumped ? c * m[i] - s * m[i + 1u] : Scalar{};
+                h[i + 1u] = j < pumped ? -s * m[i] - c * m[i + 1u] : Scalar{};
+                h[i + 2u] = derivative ? 0.0 : bias[j];
+            }
+        }
+        return true;
+    }
+};
+
+bool refinement_preserves_polarization_under_time_rescaling(bool periodic)
 {
     using namespace fullmag::fem::nonlinear;
     using C = std::complex<double>;
-    // Manufactured periodic Hessian at one nonzero Q. The base m=z is
+    // The same Hessian in a finite sample and at nonzero Q. The base m=z is
     // stationary. In circular coordinates the h=0 (+) component couples
     // only to h=3 (-). With pump^2 = 6*bias, the central exponent
     // divided by omega changes from (-alpha+i) to (-alpha-i) times
     // bias/(1+alpha^2). The opposite polarization is its conjugate.
     constexpr double bias = 1.5e-6;
-    constexpr double pump = 3.0e-3;
     constexpr double alpha = 0.02;
     constexpr double scaled_bias = bias / (1.0 + alpha * alpha);
     const auto orbit = circular_orbit(0.0);
@@ -934,7 +959,9 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
     for (std::size_t i = 0u; i < phases.size(); ++i) {
         phases[i] = kTwoPi * static_cast<double>(i) / phases.size();
     }
-    StaticField field{{0.0, 0.0, bias}};
+    const char *geometry = periodic ? "periodic" : "finite";
+    PolarizationField field{};
+    field.bias.fill(bias);
     FloquetHillProblem problem{};
     problem.spin_count = 1u;
     problem.phase_count = phases.size();
@@ -943,33 +970,26 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
     problem.orbit_m_aos = orbit.data();
     problem.alpha_by_spin = &alpha;
     problem.orbit_kind = FloquetHillOrbitKind::driven_2b;
-    problem.field = {&field, evaluate_static_field};
-    problem.fixed_q_bloch = true;
-    problem.periodic_cell_bloch = true;
-    problem.periodic_cell_modulation_q_xyz_rad_per_m = {1.0, 0.0, 0.0};
+    problem.field = {
+        &field, [](void *user, double, std::size_t count, std::size_t spins,
+                   const double *theta, const double *m, double *h, char *, std::size_t) noexcept {
+            return static_cast<const PolarizationField *>(user)->evaluate(
+                count, spins, theta, m, h, false);
+        }};
     problem.replica_convergence_rtol = 1.e-4;
     problem.replica_shift_rtol = 1.e-4;
-    std::size_t pumped_spins = 1u;
-    problem.periodic_cell_bloch_field = {
-        &pumped_spins, [](void *user, const double *, std::size_t count, std::size_t spins,
-                    const double *theta, const double *, const C *dm, C *dh,
-                    char *, std::size_t) noexcept {
-            const auto pumped = *static_cast<const std::size_t *>(user);
-            if (pumped > spins) {
-                return false;
-            }
-            for (std::size_t p = 0u; p < count; ++p) {
-                const double c = pump * std::cos(3.0 * theta[p]);
-                const double s = pump * std::sin(3.0 * theta[p]);
-                for (std::size_t j = 0u; j < spins; ++j) {
-                    const auto i = 3u * (p * spins + j);
-                    dh[i] = j < pumped ? c * dm[i] - s * dm[i + 1u] : C{};
-                    dh[i + 1u] = j < pumped ? -s * dm[i] - c * dm[i + 1u] : C{};
-                    dh[i + 2u] = 0.0;
-                }
-            }
-            return true;
-        }};
+    if (periodic) {
+        problem.fixed_q_bloch = true;
+        problem.periodic_cell_bloch = true;
+        problem.periodic_cell_modulation_q_xyz_rad_per_m = {1.0, 0.0, 0.0};
+        problem.periodic_cell_bloch_field = {
+            &field, [](void *user, const double *, std::size_t count, std::size_t spins,
+                       const double *theta, const double *, const C *dm, C *dh,
+                       char *, std::size_t) noexcept {
+                return static_cast<const PolarizationField *>(user)->evaluate(
+                    count, spins, theta, dm, dh, true);
+            }};
+    }
     bool passed = true;
     for (double omega : {1.0e-3, 0.5, 1.0, 1.0e9}) {
         problem.angular_frequency_rad_s = omega;
@@ -983,8 +1003,8 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
         std::array<char, 512> single_error{};
         const auto single_status = solve_floquet_hill(
             problem, &single, single_error.data(), single_error.size());
-        std::printf("Polarization cutoff omega=%.2e refinement=%.12e certified=%d\n",
-                    omega, single.spectrum_refinement_relative_error,
+        std::printf("Polarization cutoff %s omega=%.2e refinement=%.12e certified=%d\n",
+                    geometry, omega, single.spectrum_refinement_relative_error,
                     static_cast<int>(single.certified));
         if (!check(single_status == FloquetHillStatus::convergence_rejected &&
                    !single.certified && single.hill_residual_valid &&
@@ -998,13 +1018,13 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
         FloquetHillResult result{};
         std::array<char, 512> error{};
         const auto status = solve_floquet_hill(problem, &result, error.data(), error.size());
-        std::printf("Polarization crossing omega=%.2e refinement=%.12e shift=%.12e\n",
-                    omega, result.spectrum_refinement_relative_error,
+        std::printf("Polarization crossing %s omega=%.2e refinement=%.12e shift=%.12e\n",
+                    geometry, omega, result.spectrum_refinement_relative_error,
                     result.replica_shift_relative_error);
         if (!check(status == FloquetHillStatus::success && result.certified &&
                    !result.goldstone_checked && result.exponents_s_inv.size() == 2u &&
                    std::abs(result.spectrum_refinement_relative_error - 2.0 * scaled_bias) < 1.e-11,
-                   "time rescaling must preserve the periodic-cell polarization match")) {
+                   "time rescaling must preserve the polarization match")) {
             report_diagnostics("2B polarization crossing", status, result, error.data());
             passed = false;
             continue;
@@ -1021,22 +1041,30 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
     // Request just one member of a doublet. The common subspace still
     // contains both spins. Every polarization that changes sign removes
     // one common direction; modes below the requested cutoff cannot help.
-    const std::array<double, 2> damping{alpha, alpha};
-    std::vector<double> pair_orbit(6u * phases.size(), 0.0);
-    for (std::size_t i = 2u; i < pair_orbit.size(); i += 3u) {
-        pair_orbit[i] = 1.0;
-    }
-    problem.spin_count = 2u;
-    problem.orbit_m_aos = pair_orbit.data();
+    // A third spin can have the same decay and folded frequency despite
+    // a disjoint Fourier band. Keep it even when the requested list cuts
+    // through the multiplet, without requiring 50000 intervening slots.
+    constexpr double far_frequency = 50000.0 + scaled_bias;
+    constexpr double far_alpha = alpha * scaled_bias / far_frequency;
+    field.bias[2] = far_frequency * (1.0 + far_alpha * far_alpha);
+    const std::array<double, 3> damping{alpha, alpha, far_alpha};
     problem.alpha_by_spin = damping.data();
     struct Case {
+        std::size_t spins;
         std::size_t pumped;
         std::size_t requested;
         double expected;
     };
-    for (const Case sample : {Case{0u, 1u, 0.0}, Case{1u, 1u, 0.5},
-                              Case{2u, 1u, 1.0}, Case{2u, 4u, 2.0 * scaled_bias}}) {
-        pumped_spins = sample.pumped;
+    for (const Case sample : {Case{2u, 0u, 1u, 0.0}, Case{2u, 1u, 1u, 0.5},
+                              Case{2u, 2u, 1u, 1.0}, Case{2u, 2u, 4u, 2.0 * scaled_bias},
+                              Case{3u, 0u, 1u, 0.0}, Case{3u, 1u, 1u, 1.0 / 3.0}}) {
+        std::vector<double> spins(3u * sample.spins * phases.size(), 0.0);
+        for (std::size_t i = 2u; i < spins.size(); i += 3u) {
+            spins[i] = 1.0;
+        }
+        problem.spin_count = sample.spins;
+        problem.orbit_m_aos = spins.data();
+        field.pumped = sample.pumped;
         problem.num_exponents = sample.requested;
         FloquetHillResult result{};
         std::array<char, 512> error{};
@@ -1044,13 +1072,16 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
         const bool valid = sample.expected <= problem.replica_convergence_rtol;
         const auto expected_status = valid ? FloquetHillStatus::success
                                            : FloquetHillStatus::convergence_rejected;
-        std::printf("Polarization doublet pumped=%zu requested=%zu refinement=%.12e\n",
-                    sample.pumped, sample.requested, result.spectrum_refinement_relative_error);
+        std::printf("Polarization %s spins=%zu pumped=%zu requested=%zu refinement=%.12e certified=%d\n",
+                    geometry, sample.spins, sample.pumped, sample.requested,
+                    result.spectrum_refinement_relative_error, static_cast<int>(result.certified));
+        const double tolerance = sample.spins == 3u ? 1.e-7 : 1.e-10;
         if (!check(status == expected_status && result.certified == valid &&
-                   std::abs(result.spectrum_refinement_relative_error - sample.expected) < 1.e-10,
-                   "the full doublet must be compared even across the leading-mode cutoff")) {
-            report_diagnostics("2B polarization doublet", status, result, error.data());
-            return false;
+                   result.hill_residual_valid && result.replica_shift_valid &&
+                   std::abs(result.spectrum_refinement_relative_error - sample.expected) < tolerance,
+                   "the full multiplet must be compared even across the leading-mode cutoff")) {
+            report_diagnostics("2B polarization multiplet", status, result, error.data());
+            passed = false;
         }
     }
     return passed;
@@ -1388,12 +1419,14 @@ int main(int argc, char **argv)
     const bool local_passed = reject_local_orbit_error_before_linearization();
     const bool auto_passed = auto_oscillator_checks_full_llgs_before_linearizing();
     const bool near_gamma_passed = near_gamma_preserves_signed_complex_bloch_exponents();
-    const bool crossing_passed =
-        periodic_cell_refinement_preserves_polarization_under_time_rescaling();
+    const bool periodic_crossing_passed =
+        refinement_preserves_polarization_under_time_rescaling(true);
+    const bool finite_crossing_passed =
+        refinement_preserves_polarization_under_time_rescaling(false);
     const bool passed = subspace_passed && autonomous_passed && shear_passed &&
         phase_vector_passed && driven_passed && stationary_passed &&
         fixed_q_passed && periodic_cell_passed && near_gamma_passed &&
-        crossing_passed && local_passed && auto_passed;
+        periodic_crossing_passed && finite_crossing_passed && local_passed && auto_passed;
     if (passed) {
         std::fprintf(stdout, "PASS: fem_floquet_hill_phase_vector_and_multipliers\n");
     }

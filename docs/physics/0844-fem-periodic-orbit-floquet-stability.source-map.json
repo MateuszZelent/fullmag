@@ -1399,8 +1399,8 @@
     {
       "id": "polarization-test",
       "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
-      "symbol": "bool periodic_cell_refinement_preserves_polarization_under_time_rescaling",
-      "responsibility": "Sprawdza przypisanie polaryzacji przy jednym i dwóch żądanych modach dla czterech skal czasu."
+      "symbol": "bool refinement_preserves_polarization_under_time_rescaling",
+      "responsibility": "Sprawdza polaryzacje w obu geometriach dla czterech skal czasu, dubletu i trzech kierunków o wspólnym mnożniku."
     },
     {
       "id": "mode-matching",
