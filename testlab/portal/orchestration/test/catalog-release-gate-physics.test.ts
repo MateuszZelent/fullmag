@@ -773,3 +773,323 @@ test("demag-sphere-analytic scales body-only fem-cpu-fk across s_k and excises F
     unit: "J",
   });
 });
+
+test("mumag-sp4 comparison campaign passes MuMax3 Oracle and Fullmag runs end-to-end and impact.ts bounds multi-brace patterns", () => {
+  const catalog = loadAndVerifyRepoSuitesCatalog();
+  withTempStore((store) => {
+    store.syncDeclarativeCatalog([...catalog.scenarios]);
+
+    const commitSha = "d".repeat(40);
+    const campaign = store.createComparisonCampaign("mumag-sp4", {
+      include_mumax3_oracle: true,
+      target_commit: commitSha,
+      force_rerun: true,
+      variants: [
+        {
+          variant_id: "fdm-cpu-fp64",
+          label: "FDM CPU FP64",
+          enabled: true,
+          spec: {
+            engine: "fullmag",
+            variant_id: "fdm-cpu-fp64",
+            label: "FDM CPU FP64",
+            discretization: "fdm",
+            device: "cpu",
+            precision: "double",
+            execution_mode: "strict",
+            integrator: "rk45",
+          },
+        },
+      ],
+    });
+
+    const tGrid = Array.from({ length: 21 }, (_, k) => k * 5.0e-11);
+    const mxOracle = tGrid.map((t) => Math.cos((Math.PI * t) / 2.768e-10));
+    const myOracle = tGrid.map((t) => 0.73 * Math.sin((Math.PI * t) / 2.768e-10));
+
+    // 1. Complete mandatory MuMax3 Oracle run (produces observables.json, series.json, final_m.ovf — NO field3d_comparison.json)
+    const oracleClaim = store.claimNextAttempt({
+      worker_id: "w-mumax3-sp4",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "gpu", "mumax3", "nvidia-telemetry"],
+      environment_ids: ["env-mumax3-oracle"],
+    });
+    assert.ok(oracleClaim, "Expected MuMax3 Oracle attempt for mumag-sp4 campaign");
+    store.uploadAttemptArtifact(oracleClaim.attempt_id, {
+      worker_id: "w-mumax3-sp4",
+      lease_token: oracleClaim.lease_token,
+      lease_generation: oracleClaim.lease_generation,
+      relative_path: "observables.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(
+        JSON.stringify({ mx_final: mxOracle[mxOracle.length - 1], my_final: myOracle[myOracle.length - 1] }),
+        "utf8",
+      ).toString("base64"),
+    });
+    store.uploadAttemptArtifact(oracleClaim.attempt_id, {
+      worker_id: "w-mumax3-sp4",
+      lease_token: oracleClaim.lease_token,
+      lease_generation: oracleClaim.lease_generation,
+      relative_path: "series.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(
+        JSON.stringify({
+          x_label: "t",
+          x_unit: "s",
+          x: tGrid,
+          channels: {
+            mx: { unit: "1", values: mxOracle },
+            my: { unit: "1", values: myOracle },
+          },
+        }),
+        "utf8",
+      ).toString("base64"),
+    });
+    store.uploadAttemptArtifact(oracleClaim.attempt_id, {
+      worker_id: "w-mumax3-sp4",
+      lease_token: oracleClaim.lease_token,
+      lease_generation: oracleClaim.lease_generation,
+      relative_path: "final_m.ovf",
+      content_type: "application/octet-stream",
+      content_base64: Buffer.from("# OOMMF OVF 2.0\n# terminal switched OVF\n", "utf8").toString("base64"),
+    });
+    const oracleDone = store.completeAttempt(oracleClaim.attempt_id, {
+      worker_id: "w-mumax3-sp4",
+      lease_token: oracleClaim.lease_token,
+      lease_generation: oracleClaim.lease_generation,
+      status: "completed",
+      resolved_profile: "mumax3-cuda-fp32",
+      target_execution_id: "mumax3-sp4-exec-1",
+      solver_completed: true,
+      solver_duration_ms: 250,
+      telemetry: {
+        target_execution_id: "mumax3-sp4-exec-1",
+        requested_profile: "mumax3-cuda-fp32",
+        resolved_profile: "mumax3-cuda-fp32",
+        telemetry_profile_version: "telemetry/v1-gpu",
+        telemetry_complete: true,
+        missing_required_metrics: [],
+        cpu_time_s: 0.2,
+        cpu_avg_pct: 25,
+        cpu_peak_pct: 40,
+        ram_peak_bytes: 128 * 1024 * 1024,
+        gpu_device_id: "GPU-0",
+        gpu_driver_version: "560.0",
+        gpu_avg_util_pct: 75,
+        gpu_peak_util_pct: 90,
+        vram_peak_bytes: 256 * 1024 * 1024,
+        telemetry_jsonl_path: null,
+        telemetry_jsonl_sha256: null,
+      },
+      resolved_solver_spec: {
+        engine: "mumax3",
+        discretization: "fdm",
+        device: "gpu",
+        precision: "single",
+        oracle_version: "mumax3.10",
+        gpu_name: "RTX 4090",
+      },
+      fidelity_status: "verified",
+    });
+    assert.equal(
+      oracleDone.verdict,
+      "passed",
+      `Expected MuMax3 Oracle run verdict=passed, got ${oracleDone.verdict} (${JSON.stringify(oracleDone.attempts[0]?.result?.verification_reasons)})`,
+    );
+
+    // 2. Complete Fullmag fdm-cpu-fp64 variant run (uploads observables.json, series.json, AND field3d_comparison.json)
+    const fmClaim = store.claimNextAttempt({
+      worker_id: "w-fm-cpu-sp4",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu", "fullmag-checkout-provision"],
+      environment_ids: ["env-fullmag-solver", "env-fullmag-solver-gpu"],
+    });
+    assert.ok(fmClaim, "Expected Fullmag fdm-cpu-fp64 attempt for mumag-sp4 campaign");
+    store.uploadAttemptArtifact(fmClaim.attempt_id, {
+      worker_id: "w-fm-cpu-sp4",
+      lease_token: fmClaim.lease_token,
+      lease_generation: fmClaim.lease_generation,
+      relative_path: "observables.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(
+        JSON.stringify({
+          t_mx_zero_s: 1.384e-10,
+          mx_final: mxOracle[mxOracle.length - 1],
+          my_final: myOracle[myOracle.length - 1],
+        }),
+        "utf8",
+      ).toString("base64"),
+    });
+    store.uploadAttemptArtifact(fmClaim.attempt_id, {
+      worker_id: "w-fm-cpu-sp4",
+      lease_token: fmClaim.lease_token,
+      lease_generation: fmClaim.lease_generation,
+      relative_path: "series.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(
+        JSON.stringify({
+          x_label: "t",
+          x_unit: "s",
+          x: tGrid,
+          channels: {
+            mx: { unit: "1", values: mxOracle.map((v) => v * 0.998) },
+            my: { unit: "1", values: myOracle.map((v) => v * 0.998) },
+          },
+        }),
+        "utf8",
+      ).toString("base64"),
+    });
+    store.uploadAttemptArtifact(fmClaim.attempt_id, {
+      worker_id: "w-fm-cpu-sp4",
+      lease_token: fmClaim.lease_token,
+      lease_generation: fmClaim.lease_generation,
+      relative_path: "field3d_comparison.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(
+        JSON.stringify({
+          quantity: "m",
+          invariance: "none",
+          interior_margin_cells: 1,
+          rel_l2_global: 0.004,
+          linf_global: 0.012,
+          rel_l2_interior: 0.003,
+          linf_interior: 0.009,
+          rel_l2_boundary: 0.008,
+          linf_boundary: 0.012,
+          core_shift_nm: 0.0,
+          skyrmion_charge_q: 0.0,
+          skyrmion_charge_ref: 0.0,
+          skyrmion_charge_err: 0.0,
+          max_unit_norm_defect: 1.0e-12,
+          volume_overlap_ratio: 1.0,
+          assertions: {
+            s_state_field3d: {
+              quantity: "m",
+              invariance: "none",
+              interior_margin_cells: 1,
+              rel_l2_global: 0.004,
+              linf_global: 0.012,
+              rel_l2_interior: 0.003,
+              linf_interior: 0.009,
+              rel_l2_boundary: 0.008,
+              linf_boundary: 0.012,
+              core_shift_nm: 0.0,
+              skyrmion_charge_q: 0.0,
+              skyrmion_charge_ref: 0.0,
+              skyrmion_charge_err: 0.0,
+              max_unit_norm_defect: 1.0e-12,
+              volume_overlap_ratio: 1.0,
+            },
+          },
+        }),
+        "utf8",
+      ).toString("base64"),
+    });
+    const fmDone = store.completeAttempt(fmClaim.attempt_id, {
+      worker_id: "w-fm-cpu-sp4",
+      lease_token: fmClaim.lease_token,
+      lease_generation: fmClaim.lease_generation,
+      status: "completed",
+      resolved_profile: "fullmag-fdm-cpu-fp64",
+      executed_commit_sha: commitSha,
+      target_execution_id: "fm-sp4-cpu-1",
+      solver_completed: true,
+      solver_duration_ms: 420,
+      resolved_lane: "fdm_cpu",
+      build_identity: {
+        built_at_utc: "2026-12-13T08:00:00Z",
+        git_commit: commitSha,
+        worktree_state: "clean",
+        source_snapshot_sha256: "f".repeat(64),
+      },
+      telemetry: {
+        target_execution_id: "fm-sp4-cpu-1",
+        requested_profile: "fullmag-fdm-cpu-fp64",
+        resolved_profile: "fullmag-fdm-cpu-fp64",
+        telemetry_profile_version: "telemetry/v1-cpu",
+        telemetry_complete: true,
+        missing_required_metrics: [],
+        cpu_time_s: 0.4,
+        cpu_avg_pct: 85,
+        cpu_peak_pct: 95,
+        ram_peak_bytes: 128 * 1024 * 1024,
+        gpu_device_id: null,
+        gpu_driver_version: null,
+        gpu_avg_util_pct: null,
+        gpu_peak_util_pct: null,
+        vram_peak_bytes: null,
+        telemetry_jsonl_path: null,
+        telemetry_jsonl_sha256: null,
+      },
+      resolved_solver_spec: {
+        engine: "fullmag",
+        variant_id: "fdm-cpu-fp64",
+        label: "FDM CPU FP64",
+        discretization: "fdm",
+        device: "cpu",
+        precision: "double",
+        execution_mode: "strict",
+        integrator: "rk45",
+      },
+      stages_provenance: [
+        {
+          stage_index: 1,
+          stage_id: "stage_1_s_state",
+          study_kind: "Relaxation",
+          discretization: "fdm",
+          device: "cpu",
+          precision: "double",
+          execution_mode: "strict",
+          integrator: "rk45",
+          fallback_occurred: false,
+          gpu_uuid: null,
+        },
+        {
+          stage_index: 2,
+          stage_id: "stage_2_switch_h1",
+          study_kind: "TimeEvolution",
+          discretization: "fdm",
+          device: "cpu",
+          precision: "double",
+          execution_mode: "strict",
+          integrator: "rk45",
+          fallback_occurred: false,
+          gpu_uuid: null,
+        },
+      ],
+      fidelity_status: "verified",
+    });
+    assert.equal(
+      fmDone.verdict,
+      "passed",
+      `Expected Fullmag fdm-cpu-fp64 run verdict=passed, got ${fmDone.verdict} (${JSON.stringify(fmDone.attempts[0]?.result?.verification_reasons)})`,
+    );
+    assert.equal(fmDone.physics_verdict, "passed");
+
+    const updatedCampaign = store.getCampaignDetail(campaign.campaign_id);
+    assert.ok(updatedCampaign);
+    assert.equal(updatedCampaign.status, "completed");
+    const aggNode = updatedCampaign.nodes.find((n) => n.kind === "aggregation");
+    assert.equal(
+      aggNode?.physics_verdict,
+      "passed",
+      `Expected campaign aggregation physics_verdict=passed, got ${JSON.stringify(aggNode)}`,
+    );
+  });
+
+  // Normal 2-group brace expansion (2 * 2 = 4 <= 32) expands cleanly, while pathological 25-group
+  // brace pattern (2^25 = 33.5M naive combinations) stays O(1) bounded (< 20 ms)
+  assert.deepEqual(
+    findImpactingFiles(["docs/b/d.md", "docs/c/d.md"], ["docs/{a,b}/{c,d}.md"]),
+    ["docs/b/d.md"],
+  );
+  const pathologicalPattern = `docs/${"{a,b}".repeat(25)}/readme.md`;
+  const t0 = performance.now();
+  const res = findImpactingFiles(["docs/other/readme.md"], [pathologicalPattern]);
+  const elapsedMs = performance.now() - t0;
+  assert.deepEqual(res, []);
+  assert.ok(
+    elapsedMs < 20,
+    `Expected bounded brace expansion (< 20 ms) on 25-brace pattern, took ${elapsedMs.toFixed(1)} ms`,
+  );
+});

@@ -744,6 +744,13 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     };
 
     const findPackageOvfFile = (): string | null => {
+      if (
+        typeof assertion.artifact === "string" &&
+        assertion.artifact.toLowerCase().endsWith(".ovf")
+      ) {
+        const explicitOvf = isSafePkgFile(assertion.artifact);
+        if (explicitOvf) return explicitOvf;
+      }
       for (const inp of assignment.manifest?.inputs ?? []) {
         if (typeof inp?.path === "string" && inp.path.toLowerCase().endsWith(".ovf")) {
           const found = isSafePkgFile(inp.path);

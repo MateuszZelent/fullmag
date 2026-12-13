@@ -7673,7 +7673,10 @@ export class TestLabStore {
               continue;
             }
 
-            const declaredPath = assertion.artifact ?? "field3d_comparison.json";
+            const declaredPath =
+              assertion.artifact && !assertion.artifact.toLowerCase().endsWith(".ovf")
+                ? assertion.artifact
+                : "field3d_comparison.json";
             let loadedReport = this.readCachedAttemptJsonArtifactInternal(
               attemptId,
               declaredPath,
@@ -7693,7 +7696,10 @@ export class TestLabStore {
               );
             }
 
-            if (loadedReport.status === "missing" && isCurrentBaseline) {
+            if (
+              loadedReport.status === "missing" &&
+              (isCurrentBaseline || attemptSolverEngine === "mumax3")
+            ) {
               finalEvidenceItems.push({
                 assertion_id: assertion.assertion_id,
                 producer_id: "portal-verifier",
