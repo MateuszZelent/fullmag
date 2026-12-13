@@ -236,6 +236,35 @@ function defaultLogger(entry: Record<string, unknown>): void {
   console.log(JSON.stringify(entry));
 }
 
+export function materializePackageFile(
+  packageDir: string,
+  relPath: string,
+  content: string,
+): string {
+  const clean = path.posix.normalize(relPath.replace(/\\/g, "/"));
+  if (!clean || clean === "." || clean.startsWith("..") || clean.startsWith("/")) {
+    throw new Error(`Invalid package path '${relPath}'`);
+  }
+  const resolvedRoot = path.resolve(packageDir);
+  const target = path.resolve(resolvedRoot, clean);
+  if (!target.startsWith(`${resolvedRoot}${path.sep}`)) {
+    throw new Error(`Package path escapes sandbox: '${relPath}'`);
+  }
+  mkdirSync(path.dirname(target), { recursive: true });
+  if (clean.toLowerCase().endsWith(".fms") && content.startsWith("base64:")) {
+    const rawBytes = Buffer.from(content.slice("base64:".length).trim(), "base64");
+    writeFileSync(target, rawBytes);
+  } else {
+    writeFileSync(target, content, "utf8");
+  }
+  try {
+    chmodSync(target, 0o444);
+  } catch {
+    // Best-effort read-only flag.
+  }
+  return target;
+}
+
 export class WorkerRunnerLoop {
   private readonly options: WorkerRunnerLoopOptions;
   private readonly log: (entry: Record<string, unknown>) => void;
@@ -523,21 +552,7 @@ export class WorkerRunnerLoop {
         assignment.attempt_id,
       );
       for (const [relPath, content] of Object.entries(pkg.files)) {
-        const clean = path.posix.normalize(relPath.replace(/\\/g, "/"));
-        if (!clean || clean.startsWith("..") || clean.startsWith("/")) {
-          throw new Error(`Invalid package path '${relPath}'`);
-        }
-        const target = path.resolve(packageDir, clean);
-        if (!target.startsWith(`${path.resolve(packageDir)}${path.sep}`)) {
-          throw new Error(`Package path escapes sandbox: '${relPath}'`);
-        }
-        mkdirSync(path.dirname(target), { recursive: true });
-        writeFileSync(target, content, "utf8");
-        try {
-          chmodSync(target, 0o444);
-        } catch {
-          // Best-effort read-only flag.
-        }
+        materializePackageFile(packageDir, relPath, content);
       }
 
       const emitEvent = async (event: WorkerEventInput): Promise<void> => {

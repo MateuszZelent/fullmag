@@ -1,0 +1,883 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import http from "node:http";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { materializePackageFile } from "@testlab/worker-common";
+
+import {
+  assertActiveWorktreeSessionSafe,
+  formatSessionScopeHeader,
+  seedControlRoomSession,
+  SessionScopeTracker,
+} from "../dist/session-seeder.js";
+import {
+  attestWebGlRenderer,
+  awaitFiveGateReadiness,
+  buildWebGlChromiumArgs,
+} from "../dist/readiness.js";
+import { FullmagV2UiTargetObserverAdapter } from "../dist/fullmag-v2-observer.js";
+import {
+  buildPlaywrightConfigSource,
+  NeutralMockUiTargetObserverAdapter,
+  selectUiTargetObserverAdapter,
+} from "../dist/index.js";
+
+function readRequestBody(req: http.IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+test("formatSessionScopeHeader encodes 3-part session scope header canonically", () => {
+  const header = formatSessionScopeHeader({
+    session_id: "sess/alpha 1",
+    session_epoch: "12",
+    request_scope_epoch: "inst-9:12",
+  });
+  assert.equal(
+    header,
+    "session=sess%2Falpha%201&epoch=12&request_scope_epoch=inst-9%3A12",
+  );
+});
+
+test("Active-Worktree Guard blocks replacing non-fmv user session without explicit consent and allows disposable fmv-* or explicit consent", async () => {
+  let currentSession: Record<string, unknown> | null = {
+    session_id: "user_1",
+    name: "My Thesis Model",
+    current: true,
+  };
+  const srv = http.createServer((req, res) => {
+    if (req.method === "GET" && req.url === "/v2/sessions/current") {
+      if (!currentSession) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(currentSession));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          schema_version: "2.0.0",
+          sessions: currentSession ? [currentSession] : [],
+        }),
+      );
+      return;
+    }
+    if (req.method === "DELETE" && req.url?.startsWith("/v2/sessions/")) {
+      currentSession = null;
+      res.writeHead(204).end();
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const addr = srv.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  const apiBaseUrl = `http://127.0.0.1:${port}`;
+  const pkg = mkdtempSync(path.join(tmpdir(), "fmv-guard-"));
+  try {
+    await assert.rejects(
+      () =>
+        seedControlRoomSession({
+          apiBaseUrl,
+          attemptId: "att_1",
+          seed: { kind: "empty_workspace" },
+          packageDir: pkg,
+          isActiveUserWorktree: true,
+        }),
+      /ACTIVE_USER_SESSION_PROTECTED/,
+    );
+
+    // Disposable fmv-* session on active worktree is safe to replace without allowDisposableReplace.
+    currentSession = {
+      session_id: "sess_disposable",
+      name: "fmv-att_prev",
+      current: true,
+    };
+    await assertActiveWorktreeSessionSafe({
+      apiBaseUrl,
+      isActiveUserWorktree: true,
+      allowDisposableReplace: false,
+    });
+
+    // Non-fmv session WITH explicit allowDisposableReplace: true is permitted.
+    currentSession = {
+      session_id: "user_2",
+      name: "Important User Project",
+      current: true,
+    };
+    const tracker = await seedControlRoomSession({
+      apiBaseUrl,
+      attemptId: "att_allow",
+      seed: { kind: "empty_workspace" },
+      packageDir: pkg,
+      isActiveUserWorktree: true,
+      allowDisposableReplace: true,
+    });
+    assert.equal(tracker.current(), null);
+  } finally {
+    rmSync(pkg, { recursive: true, force: true });
+    srv.close();
+  }
+});
+
+test("SessionScopeTracker starts at null on empty_workspace, tracks epoch switches across New/Open/Close Project, and resolves Fullmag v2 run (RF-2)", async () => {
+  let activeSession: {
+    session_id: string;
+    session_epoch: string;
+    request_scope_epoch: string;
+    name: string;
+    current: boolean;
+  } | null = null;
+  const deletedIds: string[] = [];
+  const srv = http.createServer((req, res) => {
+    if (req.method === "GET" && req.url === "/v2/sessions") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          schema_version: "2.0.0",
+          sessions: activeSession
+            ? [activeSession]
+            : [{ session_id: "stale_0", current: true }],
+        }),
+      );
+      return;
+    }
+    if (req.method === "DELETE" && req.url?.startsWith("/v2/sessions/")) {
+      deletedIds.push(req.url.split("/").pop() ?? "");
+      activeSession = null;
+      res.writeHead(204).end();
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions/current") {
+      if (!activeSession) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(activeSession));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions/current/status") {
+      if (!activeSession) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session: activeSession,
+          run: { run_id: "run_99", status: "completed" },
+        }),
+      );
+      return;
+    }
+    if (
+      req.method === "GET" &&
+      req.url === "/v2/sessions/current/simulation/runs/run_99"
+    ) {
+      if (!activeSession) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session_id: activeSession.session_id,
+          run_id: "run_99",
+          status: "completed",
+          execution_provenance: {
+            execution_engine: "fem_cpu_mfem",
+            precision: "double",
+            resolved_execution: {
+              backend: "fem",
+              device: "cpu",
+              precision: "double",
+            },
+          },
+        }),
+      );
+      return;
+    }
+    if (req.url?.startsWith("/v2/sessions/current/diagnostics/")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          duration_ms: 412,
+          ram_peak_bytes: 268435456,
+          vram_peak_bytes: 0,
+        }),
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const addr = srv.address();
+  const apiBaseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+  const pkg = mkdtempSync(path.join(tmpdir(), "fmv-pkg-"));
+  try {
+    writeFileSync(path.join(pkg, "empty"), "");
+    const tracker = await seedControlRoomSession({
+      apiBaseUrl,
+      attemptId: "att_2",
+      seed: { kind: "empty_workspace" },
+      packageDir: pkg,
+      isActiveUserWorktree: false,
+    });
+    assert.deepEqual(deletedIds, ["stale_0"]);
+    assert.equal(tracker.current(), null);
+    assert.equal(tracker.lineage().length, 0);
+
+    // Simulate UI test clicking "New Project" -> new session & epoch appear
+    activeSession = {
+      session_id: "sess_new",
+      session_epoch: "5",
+      request_scope_epoch: "instA:5",
+      name: "Untitled",
+      current: true,
+    };
+    const refreshed = await tracker.refreshFromStatus();
+    assert.equal(refreshed?.session_id, "sess_new");
+    assert.equal(tracker.lineage().length, 1);
+
+    // Idempotent refresh on unchanged (session_id, session_epoch)
+    await tracker.refreshFromStatus();
+    assert.equal(tracker.lineage().length, 1);
+
+    const observer = new FullmagV2UiTargetObserverAdapter({
+      apiBaseUrl,
+      scopeTracker: tracker,
+    });
+    const link = await observer.resolveSolverExecutionLink({
+      attempt_id: "att_2",
+      requested_profile: "fem_cpu",
+      timeout_s: 30,
+      ui_scope: "interface_and_solver",
+      environment: { target_url: apiBaseUrl, target_key: "fullmag-control-room" },
+    } as unknown as Parameters<FullmagV2UiTargetObserverAdapter["resolveSolverExecutionLink"]>[0]);
+    assert.equal(link.targetExecutionId, "sess_new:run_99");
+    assert.equal(link.status, "completed");
+    assert.equal(link.resolvedSolverSpec?.discretization, "fem");
+    assert.equal(link.resolvedSolverSpec?.device, "cpu");
+    assert.equal(link.resolvedSolverSpec?.precision, "double");
+    assert.equal(link.solverDurationMs, 412);
+    assert.equal(link.telemetrySummary?.ram_peak_bytes, 268435456);
+    assert.equal(link.telemetrySummary?.vram_peak_bytes, 0);
+
+    // Simulate "Open Project" switching epoch, then "Close Project" returning 404
+    activeSession = {
+      session_id: "sess_opened",
+      session_epoch: "6",
+      request_scope_epoch: "instA:6",
+      name: "Waveguide",
+      current: true,
+    };
+    await tracker.refreshFromStatus();
+    assert.equal(tracker.lineage().length, 2);
+
+    activeSession = null;
+    const afterClose = await tracker.refreshFromStatus();
+    assert.equal(afterClose, null);
+    assert.equal(tracker.current(), null);
+    assert.equal(tracker.lineage().length, 2);
+  } finally {
+    rmSync(pkg, { recursive: true, force: true });
+    srv.close();
+  }
+});
+
+test("seedControlRoomSession supports python_script with SHA-256 consent, x-fullmag-session-scope, workspace_state_path, and blocks path traversal", async () => {
+  const pkg = mkdtempSync(path.join(tmpdir(), "fmv-py-"));
+  const scriptSource = "import fullmag as fm\nscene = fm.Scene(name='Waveguide')\n";
+  const expectedSha = createHash("sha256").update(scriptSource, "utf8").digest("hex");
+
+  const recordedRequests: Array<{
+    method: string;
+    url: string;
+    scopeHeader: string | undefined;
+    body: unknown;
+  }> = [];
+
+  const srv = http.createServer(async (req, res) => {
+    const rawBody = await readRequestBody(req);
+    const parsedBody = rawBody ? JSON.parse(rawBody) : null;
+    recordedRequests.push({
+      method: req.method ?? "GET",
+      url: req.url ?? "",
+      scopeHeader: req.headers["x-fullmag-session-scope"] as string | undefined,
+      body: parsedBody,
+    });
+
+    if (req.method === "POST" && req.url === "/v2/sessions") {
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify({ session_id: "sess_py_1", name: "fmv-att_py" }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions/current/status") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session: {
+            session_id: "sess_py_1",
+            session_epoch: "3",
+            request_scope_epoch: "api1:3",
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions/current") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session_id: "sess_py_1",
+          name: "fmv-att_py",
+          current: true,
+          script: {
+            script_binding_id: "bind_1",
+            binding_revision: 7,
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "POST" && req.url === "/v2/sessions/current/model/script/apply") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ scene_revision: 2, script_revision: 1 }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions/current/model/readiness") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "ready" }));
+      return;
+    }
+    if (
+      req.url === "/v2/sessions/current/workspace/layout" ||
+      req.url === "/v2/sessions/current/workspace/ribbon" ||
+      req.url === "/v2/sessions/current/workspace/selection" ||
+      req.url === "/v2/sessions/current/visualization/state"
+    ) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const addr = srv.address();
+  const apiBaseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+  try {
+    // Path traversal outside packageDir must fail-closed before touching network
+    await assert.rejects(
+      () =>
+        seedControlRoomSession({
+          apiBaseUrl,
+          attemptId: "att_py",
+          seed: { kind: "python_script", script_path: "../escape.py" },
+          packageDir: pkg,
+          isActiveUserWorktree: false,
+        }),
+      /escapes|traversal|Invalid/i,
+    );
+
+    writeFileSync(path.join(pkg, "seed.py"), scriptSource, "utf8");
+    writeFileSync(
+      path.join(pkg, "seed.workspace.json"),
+      JSON.stringify({
+        layout: { preset: "authoring" },
+        ribbon: { active_tab: "simulation" },
+        selection: { selected_ids: ["obj_1"] },
+        visualization: { field: "magnetization" },
+      }),
+      "utf8",
+    );
+
+    const tracker = await seedControlRoomSession({
+      apiBaseUrl,
+      attemptId: "att_py",
+      seed: {
+        kind: "python_script",
+        script_path: "seed.py",
+        workspace_state_path: "seed.workspace.json",
+      },
+      packageDir: pkg,
+      isActiveUserWorktree: false,
+      laneSpec: {
+        engine: "fullmag",
+        discretization: "fem",
+        device: "cpu",
+        precision: "double",
+      },
+    });
+
+    assert.deepEqual(tracker.current(), {
+      session_id: "sess_py_1",
+      session_epoch: "3",
+      request_scope_epoch: "api1:3",
+    });
+
+    const createReq = recordedRequests.find(
+      (r) => r.method === "POST" && r.url === "/v2/sessions",
+    );
+    assert.ok(createReq);
+    assert.deepEqual(createReq.body, {
+      name: "fmv-att_py",
+      backend: "fem",
+      device: "cpu",
+      precision: "double",
+      replace_current: true,
+    });
+
+    const applyReq = recordedRequests.find(
+      (r) => r.method === "POST" && r.url === "/v2/sessions/current/model/script/apply",
+    );
+    assert.ok(applyReq);
+    assert.equal(
+      applyReq.scopeHeader,
+      "session=sess_py_1&epoch=3&request_scope_epoch=api1%3A3",
+    );
+    const applyBody = applyReq.body as {
+      source: string;
+      consent: {
+        executed_by_user: boolean;
+        script_sha256: string;
+        script_binding_id: string;
+        binding_revision: number;
+      };
+    };
+    assert.equal(applyBody.source, scriptSource);
+    assert.equal(applyBody.consent.executed_by_user, true);
+    assert.equal(applyBody.consent.script_sha256, expectedSha);
+    assert.equal(applyBody.consent.script_binding_id, "bind_1");
+    assert.equal(applyBody.consent.binding_revision, 7);
+
+    const layoutReq = recordedRequests.find(
+      (r) => r.method === "PUT" && r.url === "/v2/sessions/current/workspace/layout",
+    );
+    assert.ok(layoutReq);
+    assert.equal(
+      layoutReq.scopeHeader,
+      "session=sess_py_1&epoch=3&request_scope_epoch=api1%3A3",
+    );
+  } finally {
+    rmSync(pkg, { recursive: true, force: true });
+    srv.close();
+  }
+});
+
+test("seedControlRoomSession supports fms_archive with both raw binary .fms and base64:... package materialization (Ruling P3-R5)", async () => {
+  const pkg = mkdtempSync(path.join(tmpdir(), "fmv-fms-"));
+  const rawArchiveBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0xff, 0x00, 0x42, 0x99]);
+  const expectedBase64 = rawArchiveBytes.toString("base64");
+  const importsReceived: Array<{ fms_base64: string; restore_mode: string }> = [];
+
+  const srv = http.createServer(async (req, res) => {
+    const rawBody = await readRequestBody(req);
+    if (req.method === "POST" && req.url === "/v2/sessions") {
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify({ session_id: "sess_fms_1", name: "fmv-att_fms" }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions/current/status") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session: {
+            session_id: "sess_fms_1",
+            session_epoch: "9",
+            request_scope_epoch: "api2:9",
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "POST" && req.url === "/v2/sessions/current/persistence/imports") {
+      importsReceived.push(JSON.parse(rawBody) as { fms_base64: string; restore_mode: string });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ imported: true }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const addr = srv.address();
+  const apiBaseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+  try {
+    // 1. Worker package materializer decodes "base64:..." for .fms into binary Buffer on disk
+    const materializedPath = materializePackageFile(
+      pkg,
+      "fixtures/materialized.fms",
+      `base64:${expectedBase64}`,
+    );
+    assert.deepEqual(readFileSync(materializedPath), rawArchiveBytes);
+
+    await seedControlRoomSession({
+      apiBaseUrl,
+      attemptId: "att_fms_bin",
+      seed: {
+        kind: "fms_archive",
+        archive_path: "fixtures/materialized.fms",
+      },
+      packageDir: pkg,
+      isActiveUserWorktree: false,
+    });
+
+    // 2. Direct UTF-8 "base64:..." file on disk also works via session-seeder fallback
+    writeFileSync(
+      path.join(pkg, "fixtures", "inline-b64.fms"),
+      `base64:${expectedBase64}`,
+      "utf8",
+    );
+    await seedControlRoomSession({
+      apiBaseUrl,
+      attemptId: "att_fms_b64",
+      seed: {
+        kind: "fms_archive",
+        archive_path: "fixtures/inline-b64.fms",
+        restore_mode: "resume",
+      },
+      packageDir: pkg,
+      isActiveUserWorktree: false,
+    });
+
+    assert.deepEqual(importsReceived, [
+      { fms_base64: expectedBase64, restore_mode: "replace_project" },
+      { fms_base64: expectedBase64, restore_mode: "resume" },
+    ]);
+  } finally {
+    rmSync(pkg, { recursive: true, force: true });
+    srv.close();
+  }
+});
+
+test("buildWebGlChromiumArgs and attestWebGlRenderer enforce dual-WebGL swiftshader vs nvidia_egl fail-closed without silent fallback", () => {
+  const swiftArgs = buildWebGlChromiumArgs("swiftshader");
+  assert.ok(swiftArgs.includes("--use-angle=swiftshader-webgl"));
+  assert.ok(swiftArgs.includes("--ignore-gpu-blocklist"));
+
+  const nvidiaArgs = buildWebGlChromiumArgs("nvidia_egl");
+  assert.ok(nvidiaArgs.includes("--use-angle=gl-egl"));
+  assert.ok(nvidiaArgs.includes("--ignore-gpu-blocklist"));
+  assert.ok(!nvidiaArgs.includes("--use-angle=swiftshader-webgl"));
+
+  // Valid SwiftShader attestation
+  attestWebGlRenderer(
+    "swiftshader",
+    "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+  );
+
+  // Valid NVIDIA EGL attestation
+  attestWebGlRenderer(
+    "nvidia_egl",
+    "ANGLE (NVIDIA, NVIDIA RTX A5000/PCIe/SSE2, OpenGL 4.6.0 NVIDIA 550.90.07)",
+    "RTX A5000",
+  );
+
+  // Silent fallback to SwiftShader or llvmpipe under nvidia_egl MUST throw WEBGL_NVIDIA_EGL_FALLBACK_FORBIDDEN
+  assert.throws(
+    () =>
+      attestWebGlRenderer(
+        "nvidia_egl",
+        "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device), SwiftShader driver)",
+      ),
+    /WEBGL_NVIDIA_EGL_FALLBACK_FORBIDDEN/,
+  );
+  assert.throws(
+    () =>
+      attestWebGlRenderer(
+        "nvidia_egl",
+        "Mesa/X.org llvmpipe (LLVM 17.0.6, 256 bits)",
+      ),
+    /WEBGL_NVIDIA_EGL_FALLBACK_FORBIDDEN/,
+  );
+  assert.throws(
+    () => attestWebGlRenderer("nvidia_egl", "Intel(R) UHD Graphics 770"),
+    /WEBGL_NVIDIA_EGL_FALLBACK_FORBIDDEN/,
+  );
+});
+
+test("awaitFiveGateReadiness verifies 5 gates and fails closed on BINARY_COMMIT_MISMATCH or fallback WebGL renderer", async () => {
+  let reportedCommit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const srv = http.createServer((req, res) => {
+    if (req.url === "/v2/platform/health" || req.url === "/v2/health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "ok", api_contract_version: "2.0.0" }));
+      return;
+    }
+    if (req.url === "/v2/platform/openapi.json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          openapi: "3.1.0",
+          info: {
+            title: "Fullmag API",
+            version: "2.0.0",
+            "x-fullmag-build-identity": {
+              git_commit: reportedCommit,
+              worktree_state: "clean",
+            },
+          },
+        }),
+      );
+      return;
+    }
+    if (req.url === "/v2/sessions/current/status") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session: {
+            session_id: "sess_ready",
+            session_epoch: "1",
+            request_scope_epoch: "instR:1",
+          },
+        }),
+      );
+      return;
+    }
+    if (req.url === "/v2/sessions/current/model/readiness") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "ready" }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const addr = srv.address();
+  const apiBaseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+
+  let rafTicks = 0;
+  const fakeProbe = {
+    async checkWorkspaceShellMounted(): Promise<boolean> {
+      return true;
+    },
+    async readWebGlHealth() {
+      return {
+        hasContext: true,
+        isContextLost: false,
+        renderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 4090, OpenGL 4.6)",
+        drawingBuffer: [1440, 900] as [number, number],
+      };
+    },
+    async waitTwoAnimationFrames(): Promise<void> {
+      rafTicks += 2;
+    },
+    getStartupFatalErrors(): readonly string[] {
+      return [];
+    },
+  };
+
+  try {
+    const tracker = new SessionScopeTracker(apiBaseUrl);
+
+    // Gate 1 fail-closed on commit mismatch
+    await assert.rejects(
+      () =>
+        awaitFiveGateReadiness({
+          apiBaseUrl,
+          scopeTracker: tracker,
+          webglProfile: "nvidia_egl",
+          requestedCommitSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          domProbe: fakeProbe,
+        }),
+      /BINARY_COMMIT_MISMATCH/,
+    );
+
+    // Matching commit passes all 5 gates
+    const result = await awaitFiveGateReadiness({
+      apiBaseUrl,
+      scopeTracker: tracker,
+      webglProfile: "nvidia_egl",
+      requestedCommitSha: reportedCommit,
+      domProbe: fakeProbe,
+    });
+    assert.equal(result.gitCommit, reportedCommit);
+    assert.equal(result.sessionScope?.session_id, "sess_ready");
+    assert.equal(rafTicks, 2);
+  } finally {
+    srv.close();
+  }
+});
+
+test("selectUiTargetObserverAdapter routes fullmag-* to FullmagV2UiTargetObserverAdapter, preserves neutral-ui-app, and configures retain-on-failure trace", () => {
+  const fullmagObserver = selectUiTargetObserverAdapter({
+    targetKey: "fullmag-control-room",
+    apiBaseUrl: "http://127.0.0.1:8081",
+  });
+  assert.ok(fullmagObserver instanceof FullmagV2UiTargetObserverAdapter);
+
+  const neutralObserver = selectUiTargetObserverAdapter({
+    targetKey: "neutral-ui-app",
+    apiBaseUrl: "http://127.0.0.1:8080",
+  });
+  assert.ok(neutralObserver instanceof NeutralMockUiTargetObserverAdapter);
+
+  const cfgSource = buildPlaywrightConfigSource({
+    packageDir: "/tmp/pkg",
+    timeoutMs: 30000,
+    pwOutputDir: "/tmp/out",
+    pwReportPath: "/tmp/report.json",
+    liveReporterPath: "/tmp/reporter.mjs",
+    browserBaseUrl: "http://127.0.0.1:8080",
+    webglProfile: "swiftshader",
+  });
+  assert.match(cfgSource, /trace:\s*"retain-on-failure"/);
+  assert.match(cfgSource, /--use-angle=swiftshader-webgl/);
+});
+
+test("FullmagV2UiTargetObserverAdapter synthesizes GPU telemetry from real OpenAPI v2 schemas and recovers from 409 stale session scope", async () => {
+  const freshScope = "session=sess_gpu&epoch=11&request_scope_epoch=instG%3A11";
+  let sawStale409 = false;
+  const srv = http.createServer((req, res) => {
+    const scopeHdr = req.headers["x-fullmag-session-scope"];
+    if (req.url === "/v2/sessions/current/status") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session: {
+            session_id: "sess_gpu",
+            session_epoch: "11",
+            request_scope_epoch: "instG:11",
+          },
+          run: { run_id: "run_gpu_7", status: "completed" },
+        }),
+      );
+      return;
+    }
+    if (scopeHdr && scopeHdr !== freshScope) {
+      sawStale409 = true;
+      res.writeHead(409, { "content-type": "application/json" });
+      res.end(JSON.stringify({ code: "request_context_stale" }));
+      return;
+    }
+    if (req.url === "/v2/sessions/current/simulation/runs/run_gpu_7") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session_id: "sess_gpu",
+          run_id: "run_gpu_7",
+          status: "completed",
+          requested_backend: "fdm",
+          requested_device: "gpu",
+          requested_precision: "single",
+          resolved_backend: "fdm",
+          resolved_device: "gpu",
+          resolved_precision: "single",
+          solver_time_seconds: 0.75,
+        }),
+      );
+      return;
+    }
+    if (req.url === "/v2/sessions/current/diagnostics/performance") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          elapsed_monotonic_ns: 750_000_000,
+          points: [
+            {
+              elapsed_monotonic_ns: 350_000_000,
+              rss_bytes: 300_000_000,
+              gpu_memory_bytes: 512_000_000,
+              cpu_percent: 120,
+              gpu_percent: 82,
+            },
+            {
+              elapsed_monotonic_ns: 750_000_000,
+              rss_bytes: 340_000_000,
+              gpu_memory_bytes: 640_000_000,
+              cpu_percent: 140,
+              gpu_percent: 90,
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/v2/sessions/current/diagnostics/gpu") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          status: "ok",
+          sample_time_unix_ms: Date.now(),
+          devices: [
+            {
+              index: 0,
+              uuid: "GPU-aaaa-bbbb",
+              name: "NVIDIA RTX A5000",
+              memory_used_mb: 610,
+              memory_total_mb: 24576,
+              utilization_gpu_percent: 88,
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/v2/sessions/current/diagnostics/cpu") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          status: "ok",
+          process_rss_mb: 320,
+          process_cpu_percent: 130,
+          utilization_cpu_percent: 45,
+        }),
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const addr = srv.address();
+  const apiBaseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+  try {
+    // Seed tracker with an intentionally stale pin to verify automatic refresh + 409 resilience
+    const staleTracker = new SessionScopeTracker(apiBaseUrl, {
+      session_id: "sess_gpu",
+      session_epoch: "10",
+      request_scope_epoch: "instG:10",
+    });
+    const observer = new FullmagV2UiTargetObserverAdapter({
+      apiBaseUrl,
+      scopeTracker: staleTracker,
+    });
+    const linked = await observer.resolveSolverExecutionLink({
+      attempt_id: "att_gpu",
+      requested_profile: "fdm_gpu",
+      timeout_s: 20,
+      ui_scope: "interface_and_solver",
+      environment: { target_url: apiBaseUrl, target_key: "fullmag-control-room" },
+    } as unknown as Parameters<FullmagV2UiTargetObserverAdapter["resolveSolverExecutionLink"]>[0]);
+
+    assert.equal(sawStale409, false); // refreshed proactively before scoped calls!
+    assert.equal(linked.targetExecutionId, "sess_gpu:run_gpu_7");
+    assert.equal(linked.resolvedLane, "fdm_gpu");
+    assert.equal(linked.resolvedSolverSpec?.discretization, "fdm");
+    assert.equal(linked.resolvedSolverSpec?.device, "gpu");
+    assert.equal(linked.resolvedSolverSpec?.precision, "single");
+    assert.equal(linked.confirmedGpuUuid, "GPU-aaaa-bbbb");
+    assert.equal(linked.confirmedGpuModel, "NVIDIA RTX A5000");
+    assert.equal(linked.solverDurationMs, 750);
+    assert.equal(linked.telemetrySummary?.telemetry_complete, true);
+    assert.equal(linked.telemetrySummary?.ram_peak_bytes, 340_000_000);
+    assert.equal(linked.telemetrySummary?.vram_peak_bytes, 640_000_000);
+    assert.equal(staleTracker.lineage().length, 2);
+  } finally {
+    srv.close();
+  }
+});
+

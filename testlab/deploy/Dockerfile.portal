@@ -60,7 +60,7 @@ COPY portal/web ./portal/web
 RUN npm run build -w @testlab/web
 
 # Test the production bundle against a fresh local API. Nothing is published or mounted.
-FROM mcr.microsoft.com/playwright:v1.52.0-noble AS browser
+FROM mcr.microsoft.com/playwright:v1.65.2-noble AS browser
 WORKDIR /app
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 COPY --from=browser-server /usr/local/bin/node /usr/local/bin/node

@@ -55,10 +55,11 @@ services:
       - testlab-internal
 
   runner-ui:
+    init: true
+    shm_size: "2gb"
     build:
       context: ..
       dockerfile: deploy/Dockerfile.runner-ui
-    ipc: host
     depends_on:
       portal:
         condition: service_healthy

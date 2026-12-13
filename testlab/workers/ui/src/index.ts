@@ -17,7 +17,12 @@ import type {
   AttemptEvidenceRecord,
   AttemptTelemetrySummary,
   BuildIdentitySnapshot,
+  ExecutionLane,
+  FdmGpuExecutionReceiptV2,
+  FemGpuExecutionReceiptV1,
+  ResolvedSolverSpec,
   TelemetrySampleRow,
+  WebGlProfile,
   WorkerClaimAssignment,
 } from "@testlab/contracts";
 import {
@@ -27,10 +32,66 @@ import {
   type AttemptExecutionResult,
 } from "@testlab/worker-common";
 
+import {
+  FullmagV2UiTargetObserverAdapter,
+  type FullmagV2UiTargetObserverOptions,
+} from "./fullmag-v2-observer.js";
+import {
+  attestWebGlRenderer,
+  awaitFiveGateReadiness,
+  buildWebGlChromiumArgs,
+  createPlaywrightDomReadinessProbe,
+  type AwaitFiveGateReadinessOptions,
+  type FiveGateDomReadinessProbe,
+  type FiveGateReadinessResult,
+  type PlaywrightPageReadinessTarget,
+  type WebGlContextHealthSnapshot,
+} from "./readiness.js";
+import {
+  assertActiveWorktreeSessionSafe,
+  decodeFmsFixtureToBase64,
+  formatSessionScopeHeader,
+  resolveSafePackageFile,
+  seedControlRoomSession,
+  SessionScopeTracker,
+  type ActiveWorktreeGuardOptions,
+  type SeedControlRoomSessionOptions,
+  type SessionScopePin,
+} from "./session-seeder.js";
+
+export {
+  assertActiveWorktreeSessionSafe,
+  attestWebGlRenderer,
+  awaitFiveGateReadiness,
+  buildWebGlChromiumArgs,
+  createPlaywrightDomReadinessProbe,
+  decodeFmsFixtureToBase64,
+  formatSessionScopeHeader,
+  FullmagV2UiTargetObserverAdapter,
+  resolveSafePackageFile,
+  seedControlRoomSession,
+  SessionScopeTracker,
+  type ActiveWorktreeGuardOptions,
+  type AwaitFiveGateReadinessOptions,
+  type FiveGateDomReadinessProbe,
+  type FiveGateReadinessResult,
+  type FullmagV2UiTargetObserverOptions,
+  type PlaywrightPageReadinessTarget,
+  type SeedControlRoomSessionOptions,
+  type SessionScopePin,
+  type WebGlContextHealthSnapshot,
+};
+
 export interface ObservedSolverExecution {
   readonly targetExecutionId: string | null;
   readonly status: string;
   readonly resolvedProfile: string | null;
+  readonly resolvedLane?: ExecutionLane | null;
+  readonly resolvedSolverSpec?: ResolvedSolverSpec | null;
+  readonly confirmedGpuUuid?: string | null;
+  readonly confirmedGpuModel?: string | null;
+  readonly femGpuReceipt?: FemGpuExecutionReceiptV1 | null;
+  readonly fdmGpuReceipt?: FdmGpuExecutionReceiptV2 | null;
   readonly solverDurationMs: number | null;
   readonly resultSummary: Record<string, unknown> | null;
   readonly telemetryJsonl: string | null;
@@ -364,19 +425,83 @@ async function startLoopbackTargetProxy(upstreamUrl: string): Promise<LoopbackTa
   };
 }
 
+export { HttpUiTargetObserverAdapter as NeutralMockUiTargetObserverAdapter };
+
+export function selectUiTargetObserverAdapter(options: {
+  readonly targetKey?: string | null;
+  readonly apiBaseUrl?: string;
+  readonly overrideTargetUrl?: string;
+  readonly scopeTracker?: SessionScopeTracker;
+  readonly authToken?: string;
+}): UiTargetObserverAdapter {
+  const key = (options.targetKey ?? "").trim();
+  if (key.startsWith("fullmag-")) {
+    return new FullmagV2UiTargetObserverAdapter({
+      apiBaseUrl: options.apiBaseUrl,
+      overrideTargetUrl: options.overrideTargetUrl,
+      scopeTracker: options.scopeTracker,
+      authToken: options.authToken,
+    });
+  }
+  return new HttpUiTargetObserverAdapter({
+    overrideTargetUrl: options.overrideTargetUrl ?? options.apiBaseUrl,
+  });
+}
+
+export function buildPlaywrightConfigSource(options: {
+  readonly packageDir: string;
+  readonly timeoutMs: number;
+  readonly pwOutputDir: string;
+  readonly pwReportPath: string;
+  readonly liveReporterPath: string;
+  readonly browserBaseUrl: string;
+  readonly webglProfile?: WebGlProfile;
+}): string {
+  const chromiumArgs = buildWebGlChromiumArgs(options.webglProfile ?? "swiftshader");
+  return `
+export default {
+  testDir: ${JSON.stringify(options.packageDir)},
+  testMatch: ["scenario.spec.ts"],
+  retries: 0,
+  workers: 1,
+  timeout: ${Math.max(5000, options.timeoutMs)},
+  outputDir: ${JSON.stringify(options.pwOutputDir)},
+  reporter: [
+    ["json", { outputFile: ${JSON.stringify(options.pwReportPath)} }],
+    [${JSON.stringify(options.liveReporterPath)}],
+    ["list"]
+  ],
+  use: {
+    baseURL: ${JSON.stringify(options.browserBaseUrl)},
+    headless: true,
+    trace: "retain-on-failure",
+    screenshot: "only-on-failure",
+    viewport: { width: 1920, height: 1080 },
+    launchOptions: {
+      args: ${JSON.stringify(chromiumArgs)}
+    }
+  },
+  projects: [
+    {
+      name: "chromium",
+      use: { browserName: "chromium" }
+    }
+  ]
+};
+`.trimStart();
+}
+
 export interface PlaywrightUiExecutorOptions {
   readonly observer?: UiTargetObserverAdapter;
   readonly overrideTargetUrl?: string;
 }
 
 export class PlaywrightUiExecutor {
-  private readonly observer: UiTargetObserverAdapter;
+  private readonly explicitObserver?: UiTargetObserverAdapter;
   private readonly overrideTargetUrl?: string;
 
   constructor(options: PlaywrightUiExecutorOptions = {}) {
-    this.observer =
-      options.observer ??
-      new HttpUiTargetObserverAdapter({ overrideTargetUrl: options.overrideTargetUrl });
+    this.explicitObserver = options.observer;
     this.overrideTargetUrl = options.overrideTargetUrl;
   }
 
@@ -534,12 +659,22 @@ export class PlaywrightUiExecutor {
       summary: `Sprawdzanie dostępności ${targetUrl}...`,
     });
     ctx.appendLog("readiness", `Sprawdzanie gotowości celu HTTP pod adresem ${targetUrl}...`, "system");
-    let appVersion = await this.observer.readApplicationVersion(targetUrl);
+    const targetKey = assignment.environment?.target_key || assignment.manifest?.target || "";
+    let scopeTracker: SessionScopeTracker | undefined;
+    let attemptObserver: UiTargetObserverAdapter =
+      this.explicitObserver ??
+      selectUiTargetObserverAdapter({
+        targetKey,
+        apiBaseUrl: targetUrl,
+        overrideTargetUrl: this.overrideTargetUrl,
+      });
+
+    let appVersion = await attemptObserver.readApplicationVersion(targetUrl);
     if (!appVersion && provisionedLabel) {
       // Allow a brief warmup window when Fullmag frontend/backend just came up.
       for (let attempt = 0; attempt < 15 && !appVersion && !ctx.signal.aborted; attempt += 1) {
         await new Promise((r) => setTimeout(r, 1000));
-        appVersion = await this.observer.readApplicationVersion(targetUrl);
+        appVersion = await attemptObserver.readApplicationVersion(targetUrl);
       }
     }
     const effectiveSoftwareVersion = provisionedLabel
@@ -572,6 +707,49 @@ export class PlaywrightUiExecutor {
     detectedBuildIdentity = await ctx.fetchFullmagBuildIdentity(targetUrl);
     if (detectedBuildIdentity?.git_commit && !resolvedCommitSha) {
       resolvedCommitSha = detectedBuildIdentity.git_commit;
+    }
+
+    if (!this.explicitObserver && targetKey.startsWith("fullmag-") && assignment.manifest.ui_seed) {
+      const checkoutLabel = String(assignment.target_checkout ?? "");
+      const isActiveUserWorktree =
+        assignment.requested_target_kind === "worktree" &&
+        !checkoutLabel.startsWith("valid-slot-");
+      try {
+        scopeTracker = await seedControlRoomSession({
+          apiBaseUrl: targetUrl,
+          attemptId: assignment.attempt_id,
+          seed: assignment.manifest.ui_seed,
+          packageDir: ctx.packageDir,
+          isActiveUserWorktree,
+          laneSpec: assignment.requested_solver_spec ?? null,
+          allocatedGpuUuid: assignment.allocated_gpu?.uuid ?? null,
+        });
+        attemptObserver = selectUiTargetObserverAdapter({
+          targetKey,
+          apiBaseUrl: targetUrl,
+          overrideTargetUrl: this.overrideTargetUrl,
+          scopeTracker,
+        });
+      } catch (seedErr) {
+        const detail = seedErr instanceof Error ? seedErr.message : String(seedErr);
+        ctx.appendLog("readiness", `Błąd seedowania sesji OpenAPI v2: ${detail}`, "stderr");
+        await ctx.updateStage("readiness", "failed", { summary: detail.slice(0, 240) });
+        await ctx.updateStage("execution", "skipped", {
+          summary: "Pominięto po błędzie seedowania sesji UI.",
+        });
+        await cleanupEphemeralIfAllocated();
+        await ctx.flushLogs();
+        return {
+          status: "failed",
+          verdict: "infra_error",
+          verifyArtifacts: true,
+          message: `Błąd seedowania sesji OpenAPI v2: ${detail}`,
+        };
+      }
+    }
+
+    if (attemptObserver instanceof FullmagV2UiTargetObserverAdapter) {
+      await attemptObserver.beforeScenario(targetUrl);
     }
 
     ctx.appendLog(
@@ -661,34 +839,16 @@ export default class TestLabLiveReporter {
       );
     }
 
-    const configSource = `
-export default {
-  testDir: ${JSON.stringify(ctx.packageDir)},
-  testMatch: ["scenario.spec.ts"],
-  retries: 0,
-  workers: 1,
-  timeout: ${Math.max(5000, assignment.timeout_s * 1000)},
-  outputDir: ${JSON.stringify(pwOutputDir)},
-  reporter: [
-    ["json", { outputFile: ${JSON.stringify(pwReportPath)} }],
-    [${JSON.stringify(liveReporterPath)}],
-    ["list"]
-  ],
-  use: {
-    baseURL: ${JSON.stringify(browserBaseUrl)},
-    headless: true,
-    trace: "on",
-    screenshot: "only-on-failure",
-    viewport: { width: 1920, height: 1080 }
-  },
-  projects: [
-    {
-      name: "chromium",
-      use: { browserName: "chromium" }
-    }
-  ]
-};
-`.trimStart();
+    const webglProfile: WebGlProfile = assignment.manifest.webgl_profile ?? "swiftshader";
+    const configSource = buildPlaywrightConfigSource({
+      packageDir: ctx.packageDir,
+      timeoutMs: assignment.timeout_s * 1000,
+      pwOutputDir,
+      pwReportPath,
+      liveReporterPath,
+      browserBaseUrl,
+      webglProfile,
+    });
     writeFileSync(pwConfigPath, configSource, "utf8");
 
     const sessionId = assignment.attempt_id;
@@ -722,7 +882,11 @@ export default {
       TESTLAB_BROWSER_SESSION_ID: sessionId,
       TESTLAB_ATTEMPT_ID: assignment.attempt_id,
       TESTLAB_TARGET_OBSERVER_URL: targetUrl,
+      TESTLAB_WEBGL_PROFILE: webglProfile,
       TESTLAB_ASSERTION_TIMEOUT_MS: String(Math.min(15_000, assignment.timeout_s * 500)),
+      ...(assignment.allocated_gpu?.model
+        ? { TESTLAB_ALLOCATED_GPU_MODEL: assignment.allocated_gpu.model }
+        : {}),
       ...(ephemeralDir ? { TESTLAB_FULLMAG_EPHEMERAL_DIR: ephemeralDir } : {}),
       ...(ephemeralResultsDir ? { TESTLAB_FULLMAG_RESULTS_DIR: ephemeralResultsDir } : {}),
       ...(ephemeralTempDir ? { TESTLAB_FULLMAG_TEMP_DIR: ephemeralTempDir } : {}),
@@ -968,16 +1132,28 @@ export default {
     let solverCompleted = false;
     let solverDurationMs: number | null = null;
     let resolvedProfile: string = assignment.requested_profile;
+    let resolvedLane: ExecutionLane | null = null;
+    let resolvedSolverSpec: ResolvedSolverSpec | null = null;
+    let confirmedGpuUuid: string | null = null;
+    let confirmedGpuModel: string | null = null;
+    let femGpuReceipt: FemGpuExecutionReceiptV1 | null = null;
+    let fdmGpuReceipt: FdmGpuExecutionReceiptV2 | null = null;
     let telemetrySummary: Omit<AttemptTelemetrySummary, "attempt_id" | "recorded_at"> | null = null;
 
     if (assignment.ui_scope === "interface_and_solver") {
-      const linked = await this.observer.resolveSolverExecutionLink(assignment, sessionId);
+      const linked = await attemptObserver.resolveSolverExecutionLink(assignment, sessionId);
       targetExecutionId = linked.targetExecutionId;
       solverCompleted = linked.status === "completed" && Boolean(targetExecutionId);
       solverDurationMs = linked.solverDurationMs;
       if (linked.resolvedProfile) {
         resolvedProfile = linked.resolvedProfile;
       }
+      resolvedLane = linked.resolvedLane ?? null;
+      resolvedSolverSpec = linked.resolvedSolverSpec ?? null;
+      confirmedGpuUuid = linked.confirmedGpuUuid ?? null;
+      confirmedGpuModel = linked.confirmedGpuModel ?? null;
+      femGpuReceipt = linked.femGpuReceipt ?? null;
+      fdmGpuReceipt = linked.fdmGpuReceipt ?? null;
       if (targetExecutionId) {
         await ctx.setTargetExecutionId(targetExecutionId);
       }
@@ -1057,6 +1233,12 @@ export default {
       verifyArtifacts: true,
       solverCompleted,
       resolvedProfile,
+      resolvedLane,
+      resolvedSolverSpec,
+      confirmedGpuUuid,
+      confirmedGpuModel,
+      femGpuReceipt,
+      fdmGpuReceipt,
       targetSoftwareVersion: effectiveSoftwareVersion ?? undefined,
       // Report checkout Git SHA separately from binary buildIdentity.git_commit so Hub can detect BINARY_COMMIT_MISMATCH.
       executedCommitSha: resolvedCommitSha ?? detectedBuildIdentity?.git_commit ?? null,

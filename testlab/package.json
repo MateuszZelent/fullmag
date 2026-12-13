@@ -29,7 +29,9 @@
     "test:api": "npm test -w @testlab/api",
     "test:web": "npm test -w @testlab/web",
     "test:solver": "npm test -w @testlab/worker-solver",
-    "test": "npm run test:contracts && npm run test:cli && npm run test:verification && npm run test:orchestration && npm run test:api && npm run test:web"
+    "test:playwright": "npm test -w @testlab/playwright",
+    "test:ui": "npm test -w @testlab/worker-ui",
+    "test": "npm run test:contracts && npm run test:cli && npm run test:verification && npm run test:orchestration && npm run test:playwright && npm run test:ui && npm run test:api && npm run test:web"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
