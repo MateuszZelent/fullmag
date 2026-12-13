@@ -922,13 +922,13 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
     using C = std::complex<double>;
     // Manufactured periodic Hessian at one nonzero Q. The base m=z is
     // stationary. In circular coordinates the h=0 (+) component couples
-    // only to h=3 (-). Its block divided by i*omega is
-    // [[bias, -pump], [pump, -3-bias]], with pump^2 = 6*bias.
-    // The central frequency changes from +bias at K=2 to -bias at K=3;
-    // the opposite polarization crosses in the other direction.
+    // only to h=3 (-). With pump^2 = 6*bias, the central exponent
+    // divided by omega changes from (-alpha+i) to (-alpha-i) times
+    // bias/(1+alpha^2). The opposite polarization is its conjugate.
     constexpr double bias = 1.5e-6;
     constexpr double pump = 3.0e-3;
-    constexpr double alpha = 0.0;
+    constexpr double alpha = 0.02;
+    constexpr double scaled_bias = bias / (1.0 + alpha * alpha);
     const auto orbit = circular_orbit(0.0);
     std::array<double, kPhaseCount> phases{};
     for (std::size_t i = 0u; i < phases.size(); ++i) {
@@ -982,13 +982,13 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
                     result.replica_shift_relative_error);
         if (!check(status == FloquetHillStatus::success && result.certified &&
                    !result.goldstone_checked && result.exponents_s_inv.size() == 2u &&
-                   std::abs(result.spectrum_refinement_relative_error - 2.0 * bias) < 1.e-11,
+                   std::abs(result.spectrum_refinement_relative_error - 2.0 * scaled_bias) < 1.e-11,
                    "time rescaling must preserve the periodic-cell polarization match")) {
             report_diagnostics("2B polarization crossing", status, result, error.data());
             return false;
         }
         for (const double sign : {-1.0, 1.0}) {
-            const C expected(0.0, sign * bias);
+            const C expected(-alpha * scaled_bias, sign * scaled_bias);
             if (!check(std::any_of(result.exponents_s_inv.begin(), result.exponents_s_inv.end(),
                            [=](C mu) { return std::abs(mu / omega - expected) < 1.e-11; }),
                        "the rotating field must reproduce both opposite circular eigenvalues")) {
@@ -999,7 +999,7 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
     // Request just one member of a doublet. The common subspace still
     // contains both spins. Every polarization that changes sign removes
     // one common direction; modes below the requested cutoff cannot help.
-    const std::array<double, 2> damping{};
+    const std::array<double, 2> damping{alpha, alpha};
     std::vector<double> pair_orbit(6u * phases.size(), 0.0);
     for (std::size_t i = 2u; i < pair_orbit.size(); i += 3u) {
         pair_orbit[i] = 1.0;
@@ -1013,7 +1013,7 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
         double expected;
     };
     for (const Case sample : {Case{0u, 1u, 0.0}, Case{1u, 1u, 0.5},
-                              Case{2u, 1u, 1.0}, Case{2u, 4u, 2.0 * bias}}) {
+                              Case{2u, 1u, 1.0}, Case{2u, 4u, 2.0 * scaled_bias}}) {
         pumped_spins = sample.pumped;
         problem.num_exponents = sample.requested;
         FloquetHillResult result{};

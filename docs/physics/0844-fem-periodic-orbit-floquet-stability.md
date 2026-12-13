@@ -754,7 +754,7 @@ jedności. Solver ma odrzucić taką linearyzację orbity 2A.
 
 W teście `periodic_cell_refinement_preserves_polarization_under_time_rescaling`
 wymuszenie okresowe działa w pochodnej pola przy ustalonym niezerowym
-$\mathbf Q$. Jest to zadany operator testowy. Pełne LLG bez tłumienia ma
+$\mathbf Q$. Jest to zadany operator testowy. Pełne LLG z tłumieniem ma
 stacjonarne rozwiązanie $\mathbf m_\star=(0,0,1)$ w polu osiowym
 $H_0=u_0\omega_p/\gamma_0$. W płaszczyźnie poprzecznej pochodna pola
 działa na zaburzenie przez macierz o wierszach
@@ -763,22 +763,26 @@ pomnożoną przez $u_3\omega_p/\gamma_0$.
 
 W bazie kołowej składowa o indeksie $h=0$ sprzęga się tylko z przeciwną
 polaryzacją przy $h=3$. Dla $u_0=1{,}5\cdot 10^{-6}$ i
-$u_3=3\cdot 10^{-3}$ zachodzi $u_3^2=6u_0$. Odpowiedni blok ma postać
+$u_3=3\cdot 10^{-3}$ zachodzi $u_3^2=6u_0$. Po uwzględnieniu
+tłumienia Gilberta $\alpha=0{,}02$ blok ma postać
 
 ```{math}
 :label: floquet-polarization-crossing
-\mathsf L_{\rm pol}=\mathrm i\omega_p
+\mathsf L_{\rm pol}=\frac{\omega_p}{1+\alpha^2}
 \begin{pmatrix}
-u_0 & -u_3\\
-u_3 & -3-u_0
+(\mathrm i-\alpha)u_0 & -(\mathrm i-\alpha)u_3\\
+(\mathrm i+\alpha)u_3 & -(\mathrm i+\alpha)u_0-3\mathrm i(1+\alpha^2)
 \end{pmatrix}.
 ```
 
-Przy $K_F=2$ pozostaje tylko element diagonalny $\mathrm i\omega_p u_0$.
+Przy $K_F=2$ pozostaje tylko element diagonalny
+$(\mathrm i-\alpha)\omega_p u_0/(1+\alpha^2)$.
 Przy $K_F=3$ bliski zeru wykładnik tego bloku wynosi
-$-\mathrm i\omega_p u_0$. Druga polaryzacja zmienia znak w przeciwnym
-kierunku. Zbiór częstości pozostaje taki sam, a względna różnica dla
-każdej zachowanej polaryzacji wynosi $2u_0=3\cdot10^{-6}$.
+$(-\mathrm i-\alpha)\omega_p u_0/(1+\alpha^2)$.
+W drugiej polaryzacji część urojona zmienia znak w przeciwnym kierunku.
+Obie polaryzacje zanikają w tym samym tempie. Zbiór wykładników pozostaje
+taki sam, a względna różnica dla każdej zachowanej polaryzacji wynosi
+$2u_0/(1+\alpha^2)\simeq 2{,}99880048\cdot10^{-6}$.
 Test wymaga tego wyniku dla $\omega_p=1$ i $10^9\,\mathrm{s^{-1}}$
 przy tym samym stosunku $\omega_p/\gamma_0=1\,\mathrm{A\,m^{-1}}$.
 
@@ -791,7 +795,7 @@ odpowiednio dwa, jeden lub zero wspólnych kierunków. Oczekiwane
 $d_{ij}$ wynosi wtedy $0$, $1/2$ i $1$. Tylko pierwszy przypadek
 spełnia tolerancję $10^{-4}$. Przy żądaniu wszystkich czterech modów
 i wymuszeniu obu spinów solver może zamienić kolejność dubletów,
-zachować obie polaryzacje i uzyskać błąd $3\cdot10^{-6}$.
+zachować obie polaryzacje i uzyskać błąd $2u_0/(1+\alpha^2)$.
 
 Kontrole obejmują autonomiczną precesję w polu jednorodnym oraz stabilne i niestabilne rozwiązania na zagiętej krzywej RF. Dla [periodycznej komórki 2B](../../examples/validation/fem_forced_2b_periodic_q.py) o okresie 40 nm badamy cztery punkty PALC (32, 140, 320, 460). W każdym z nich źródłem jest ta sama orbita przy $\Gamma$. Dla zaburzeń uwzględniamy sektor $\Gamma$ oraz oba znaki $Q$ dla długości fali 480 nm i 160 nm. Odpowiada to pierwszej i trzeciej harmonicznej przestrzennej pierścienia złożonego z 12 komórek. Znak w warunku na granicy komórki jest zgodny z fazą $\exp(-\mathrm i\mathbf Q\cdot\mathbf R_a)$.
 
