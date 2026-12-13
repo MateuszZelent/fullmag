@@ -35,6 +35,7 @@ constexpr std::size_t kMaximumOperatorPhases = kMaximumSavedPhases + 1u;
 constexpr std::size_t kMaximumCenteredFieldSamples = 2048u;
 constexpr std::size_t kMaximumFieldSamples = 4096u;
 constexpr double kRealifiedEigenTolerance = 1.0e-12;
+constexpr double kRelativeSpectralTolerance = 1.0e-8;
 
 struct Vec3 {
     double x = 0.0;
@@ -245,6 +246,11 @@ bool validate_problem(
         error = "only autonomous 2C at Q=0 can use a DC torque provider and a nonzero signed current";
         return false;
     }
+    if (problem.affine_2a_field &&
+        (problem.orbit_kind != FloquetHillOrbitKind::conservative_2a || problem.fixed_q_bloch)) {
+        error = "An affine field probe requires a finite conservative 2A orbit";
+        return false;
+    }
     if (problem.fixed_q_bloch && !problem.periodic_cell_bloch &&
         (problem.bloch_field.evaluate_batch == nullptr ||
          !std::isfinite(problem.modulation_q_rad_per_m) ||
@@ -272,7 +278,7 @@ bool validate_problem(
         !finite_positive(problem.replica_convergence_rtol) ||
         ((!problem.fixed_q_bloch || problem.periodic_cell_bloch) &&
          (!finite_positive(problem.replica_shift_rtol) ||
-          !finite_positive(problem.field_difference_step))) ||
+          !finite_positive(problem.field_probe_step()))) ||
         ((is_autonomous(problem) &&
           (!problem.fixed_q_bloch || problem.modulation_q_rad_per_m == 0.0)) &&
          !finite_positive(problem.goldstone_multiplier_tol)) ||
@@ -923,11 +929,12 @@ bool refine_autonomous_phase_jvp(
     const std::size_t n = orbit.phase_count;
     const std::size_t dof = 2u * orbit.spin_count;
     const auto weights = odd_phase_derivative_weights(n);
-    const double h = problem.field_difference_step;
+    const double h = problem.field_probe_step();
     const double probe_roundoff = std::min(problem.hill_residual_rtol,
         8.0 * std::numeric_limits<double>::epsilon() / h);
+    const double truncation = problem.affine_2a_field ? 0.0 : 8.0 * h * h;
     const double tolerance = std::min(problem.hill_residual_rtol,
-        8.0 * h * h + probe_roundoff);
+        truncation + probe_roundoff);
     std::vector<double> direction(dof);
     std::vector<double> correction(dof);
     for (std::size_t phase = 0u; phase < n; ++phase) {
@@ -1038,6 +1045,9 @@ bool assemble_tangent_generators(
     std::vector<double> torque_plus;
     std::vector<double> torque_minus;
     std::vector<double> delta_field(orbit_value_count, 0.0);
+    // For affine H, [H(m+v)-H(m-v)]/2 is exactly DH v. Avoid
+    // amplifying exchange roundoff by a small difference denominator.
+    const double step = problem.field_probe_step();
     for (std::size_t column = 0u; column < dof; ++column) {
         if (interrupted(problem)) {
             error = "Floquet-Hill tangent assembly interrupted";
@@ -1055,12 +1065,12 @@ bool assemble_tangent_generators(
                 3u * (phase * spin_count + column_spin);
             double *minus_spin = minus.data() +
                 3u * (phase * spin_count + column_spin);
-            plus_spin[0] += problem.field_difference_step * basis.x;
-            plus_spin[1] += problem.field_difference_step * basis.y;
-            plus_spin[2] += problem.field_difference_step * basis.z;
-            minus_spin[0] -= problem.field_difference_step * basis.x;
-            minus_spin[1] -= problem.field_difference_step * basis.y;
-            minus_spin[2] -= problem.field_difference_step * basis.z;
+            plus_spin[0] += step * basis.x;
+            plus_spin[1] += step * basis.y;
+            plus_spin[2] += step * basis.z;
+            minus_spin[0] -= step * basis.x;
+            minus_spin[1] -= step * basis.y;
+            minus_spin[2] -= step * basis.z;
             if (!base_torque.empty()) {
                 // Both probes evaluate the same current and unit-spin model.
                 write_vec3(plus_spin, normalized(read_vec3(plus_spin)));
@@ -1073,7 +1083,7 @@ bool assemble_tangent_generators(
         }
         for (std::size_t index = 0u; index < orbit_value_count; ++index) {
             delta_field[index] = (field_plus[index] - field_minus[index]) /
-                (2.0 * problem.field_difference_step);
+                (2.0 * step);
             if (!std::isfinite(delta_field[index])) {
                 error = "Floquet-Hill centered effective-field JVP is non-finite";
                 return false;
@@ -1095,7 +1105,7 @@ bool assemble_tangent_generators(
                     m, h, delta_m, delta_h, problem.alpha_by_spin[row_spin],
                     problem.gamma0_m_per_a_s);
                 if (!base_torque.empty()) {
-                    const Vec3 delta_tau = (0.5 / problem.field_difference_step) *
+                    const Vec3 delta_tau = (0.5 / step) *
                         (read_vec3(torque_plus.data() + index) -
                          read_vec3(torque_minus.data() + index));
                     if (!finite(delta_tau)) {
@@ -1481,6 +1491,53 @@ bool shifted_hill_vector_overlap(
         correlation_squared >= 1.0L - correlation_tolerance;
 }
 
+// Two passes of modified Gram-Schmidt. A squared residual below the
+// zero-shift overlap tolerance carries no resolved independent direction.
+bool append_independent_column(
+    std::vector<std::vector<Complex>> &basis,
+    std::vector<Complex> column)
+{
+    constexpr long double minimum_fraction_squared = 1.0e-12L;
+    long double norm_squared = 0.0L;
+    for (const Complex &value : column) {
+        norm_squared += std::norm(value);
+    }
+    if (!std::isfinite(norm_squared) || !(norm_squared > 0.0L)) {
+        return false;
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const auto &direction : basis) {
+            Complex coefficient{};
+            for (std::size_t i = 0u; i < column.size(); ++i) {
+                coefficient += std::conj(direction[i]) * column[i];
+            }
+            for (std::size_t i = 0u; i < column.size(); ++i) {
+                column[i] -= coefficient * direction[i];
+            }
+        }
+    }
+    long double residual_squared = 0.0L;
+    for (const Complex &value : column) {
+        residual_squared += std::norm(value);
+    }
+    if (!std::isfinite(residual_squared) ||
+        residual_squared <= minimum_fraction_squared * norm_squared) {
+        return false;
+    }
+    const double scale = 1.0 / std::sqrt(static_cast<double>(residual_squared));
+    if (!finite_positive(scale)) {
+        return false;
+    }
+    for (Complex &value : column) {
+        value *= scale;
+        if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
+            return false;
+        }
+    }
+    basis.push_back(std::move(column));
+    return true;
+}
+
 bool shifted_hill_vector_in_subspace(
     const EigenCandidate &reference,
     const std::vector<const EigenCandidate *> &candidates,
@@ -1537,7 +1594,6 @@ bool shifted_hill_vector_in_subspace(
     // lie almost entirely in their shared-harmonic span.
     std::vector<std::vector<Complex>> orthonormal_basis;
     orthonormal_basis.reserve(candidates.size());
-    constexpr long double kMinimumIndependentFractionSquared = 1.0e-12L;
     for (const EigenCandidate *candidate : candidates) {
         if (candidate == nullptr || candidate->vector.size() != dof * mode_count) {
             continue;
@@ -1557,31 +1613,7 @@ bool shifted_hill_vector_in_subspace(
             overlap_norm_squared / full_norm_squared < 0.5L) {
             continue;
         }
-        const long double column_norm_squared = overlap_norm_squared;
-        for (int pass = 0; pass < 2; ++pass) {
-            for (const std::vector<Complex> &basis_vector : orthonormal_basis) {
-                Complex coefficient{};
-                for (std::size_t index = 0u; index < column.size(); ++index) {
-                    coefficient += std::conj(basis_vector[index]) * column[index];
-                }
-                for (std::size_t index = 0u; index < column.size(); ++index) {
-                    column[index] -= coefficient * basis_vector[index];
-                }
-            }
-        }
-        long double residual_norm_squared = 0.0L;
-        for (const Complex &value : column) {
-            residual_norm_squared += std::norm(value);
-        }
-        if (residual_norm_squared <=
-            kMinimumIndependentFractionSquared * column_norm_squared) {
-            continue;
-        }
-        const double inverse_norm = 1.0 / std::sqrt(static_cast<double>(residual_norm_squared));
-        for (Complex &value : column) {
-            value *= inverse_norm;
-        }
-        orthonormal_basis.push_back(std::move(column));
+        append_independent_column(orthonormal_basis, std::move(column));
         if (orthonormal_basis.size() >= target.size()) {
             break;
         }
@@ -1625,10 +1657,78 @@ bool same_shifted_hill_vector(
     const long long shift = std::llround(shift_value);
     const Complex aligned_exponent = candidate.raw_mu -
         Complex(0.0, static_cast<double>(shift) * omega);
-    if (relative_complex_distance(aligned_exponent, reference.raw_mu, omega) > 1.0e-8) {
+    if (std::abs(aligned_exponent - reference.raw_mu) > kRelativeSpectralTolerance * omega) {
         return false;
     }
     return shifted_hill_vector_overlap(reference, candidate, dof, harmonics, shift);
+}
+
+// Realification at Gamma may give several rotated bases of the same
+// eigenspace. Pairwise overlap misses a linear combination of two or more
+// independent vectors. Count their rank after aligning temporal replicas;
+// never replace a certified eigenvector by an orthogonalized combination.
+void retain_independent_gamma_modes(
+    std::vector<EigenCandidate> &modes,
+    std::size_t dof,
+    std::size_t harmonics,
+    double omega,
+    bool temporal_replicas)
+{
+    if (modes.size() < 3u) {
+        return;
+    }
+    const auto max_shift = static_cast<long long>(temporal_replicas ? 2u * harmonics : 0u);
+    const double tolerance = kRelativeSpectralTolerance * omega;
+    std::vector<bool> assigned(modes.size(), false);
+    std::vector<bool> redundant(modes.size(), false);
+    std::vector<std::pair<std::size_t, long long>> cluster;
+    for (std::size_t first = 0u; first < modes.size(); ++first) {
+        if (assigned[first]) {
+            continue;
+        }
+        cluster.clear();
+        for (std::size_t j = first; j < modes.size(); ++j) {
+            if (assigned[j]) {
+                continue;
+            }
+            const Complex delta = modes[j].raw_mu - modes[first].raw_mu;
+            const double offset = delta.imag() / omega;
+            if (!(std::abs(offset) <= static_cast<double>(max_shift) + 0.25)) {
+                continue;
+            }
+            const long long shift = std::llround(offset);
+            if (std::abs(delta - Complex(0.0, static_cast<double>(shift) * omega)) <= tolerance) {
+                assigned[j] = true;
+                cluster.emplace_back(j, shift);
+            }
+        }
+        if (cluster.size() < 3u) {
+            continue; // Collinear pairs were already compared directly.
+        }
+        // Zero-extend both ends. Truncating a shifted vector to the original
+        // band can hide its only independent component at the edge.
+        const std::size_t dimension = dof * (2u * harmonics + 1u +
+            2u * static_cast<std::size_t>(max_shift));
+        std::vector<std::vector<Complex>> basis;
+        basis.reserve(cluster.size());
+        for (const auto &[index, shift] : cluster) {
+            std::vector<Complex> column(dimension);
+            const auto offset = static_cast<std::size_t>(max_shift + shift) * dof;
+            const auto &v = modes[index].vector;
+            std::copy(v.begin(), v.end(), column.begin() + static_cast<std::ptrdiff_t>(offset));
+            redundant[index] = !append_independent_column(basis, std::move(column));
+        }
+    }
+    std::size_t kept = 0u;
+    for (std::size_t i = 0u; i < modes.size(); ++i) {
+        if (!redundant[i]) {
+            if (kept != i) {
+                modes[kept] = std::move(modes[i]);
+            }
+            ++kept;
+        }
+    }
+    modes.resize(kept);
 }
 
 double vector_norm(const std::vector<Complex> &values) noexcept
@@ -2268,6 +2368,11 @@ FloquetHillStatus solve_dense_spectrum(
     out.harmonics = harmonics;
     out.raw_candidates.reserve(split_channels ? complex_dimension :
                                static_cast<std::size_t>(converged));
+    const auto centered = [](const EigenCandidate &candidate) {
+        return std::abs(candidate.harmonic_centroid) <= 0.5 + 1.0e-8;
+    };
+    const double spectral_tolerance = kRelativeSpectralTolerance * omega;
+    std::size_t realified_phase_count = 0u;
     for (PetscInt index = 0; index < converged; ++index) {
         if (interrupted(problem)) {
             error = "Floquet-Hill solve interrupted while extracting dense EPS eigenpairs";
@@ -2438,6 +2543,7 @@ FloquetHillStatus solve_dense_spectrum(
             error = diagnostic;
             return FloquetHillStatus::residual_rejected;
         }
+        const std::size_t first_projection = out.raw_candidates.size();
         if (plus_valid) {
             append_projected_candidate(
                 std::move(mode_plus), plus_norm, plus_residual);
@@ -2445,6 +2551,16 @@ FloquetHillStatus solve_dense_spectrum(
         if (minus_valid) {
             append_projected_candidate(
                 std::move(mode_minus), minus_norm, minus_residual);
+        }
+        // Count an EPS eigenvalue once, even if both projections survived.
+        // Use the raw frequency so temporal copies at +/-i*omega cannot
+        // inflate the algebraic count around the autonomous phase.
+        if (problem.orbit_kind == FloquetHillOrbitKind::auto_oscillator_2c &&
+            std::abs(eigenvalue) <= spectral_tolerance &&
+            std::all_of(out.raw_candidates.begin() +
+                            static_cast<std::ptrdiff_t>(first_projection),
+                        out.raw_candidates.end(), centered)) {
+            ++realified_phase_count;
         }
     }
     if (!resources.close()) {
@@ -2471,21 +2587,23 @@ FloquetHillStatus solve_dense_spectrum(
             }
             return left.principal_mu.imag() < right.principal_mu.imag();
         });
-    const double grouping_scale = std::max(omega, 1.0);
+    // Only growth ordering uses the runner's 1/s floor. Equal decay
+    // rates need not imply equal frequencies or a common eigenspace.
+    const double growth_tolerance = 1.0e-8 * std::max(omega, 1.0);
     if (problem.fixed_q_bloch && !problem.periodic_cell_bloch) {
-        const double raw_grouping_tolerance = 1.0e-8 * grouping_scale;
         for (const EigenCandidate &candidate : out.raw_candidates) {
             const auto found = std::find_if(out.unique_candidates.begin(),
                 out.unique_candidates.end(), [&](const EigenCandidate &current) {
-                    return relative_complex_distance(
-                               current.raw_mu, candidate.raw_mu, grouping_scale) <=
-                               raw_grouping_tolerance / grouping_scale &&
+                    return std::abs(current.raw_mu - candidate.raw_mu) <= spectral_tolerance &&
                         shifted_hill_vector_overlap(
                             current, candidate, dof, harmonics, 0);
                 });
             if (found == out.unique_candidates.end()) {
                 out.unique_candidates.push_back(candidate);
             }
+        }
+        if (!split_channels) {
+            retain_independent_gamma_modes(out.unique_candidates, dof, harmonics, omega, false);
         }
         std::sort(out.unique_candidates.begin(), out.unique_candidates.end(),
             [](const EigenCandidate &left, const EigenCandidate &right) {
@@ -2494,7 +2612,6 @@ FloquetHillStatus solve_dense_spectrum(
                 }
                 return left.raw_mu.imag() < right.raw_mu.imag();
             });
-        const double fixed_q_growth_tolerance = 1.0e-8 * grouping_scale;
         for (std::size_t cluster_begin = 0u;
              cluster_begin < out.unique_candidates.size();) {
             const double cluster_max_growth =
@@ -2503,25 +2620,26 @@ FloquetHillStatus solve_dense_spectrum(
             while (cluster_end < out.unique_candidates.size() &&
                    cluster_max_growth -
                        out.unique_candidates[cluster_end].raw_mu.real() <=
-                       fixed_q_growth_tolerance) {
+                       growth_tolerance) {
                 ++cluster_end;
             }
             std::sort(out.unique_candidates.begin() +
                           static_cast<std::ptrdiff_t>(cluster_begin),
                       out.unique_candidates.begin() +
                           static_cast<std::ptrdiff_t>(cluster_end),
-                [fixed_q_growth_tolerance](
+                [omega](
                     const EigenCandidate &left, const EigenCandidate &right) {
                     // Ignore roundoff in the harmonic moments when comparing
                     // growth ties at K and K+1.
-                    const auto rank = [fixed_q_growth_tolerance](
+                    const auto rank = [omega](
                         const EigenCandidate &candidate) {
                         constexpr double harmonic_resolution = 1.0e-8;
                         return std::array<double, 6>{
                             std::round(candidate.harmonic_second_moment / harmonic_resolution),
                             std::round(candidate.outer_fraction / harmonic_resolution),
                             std::round(std::abs(candidate.harmonic_centroid) / harmonic_resolution),
-                            std::round(std::abs(candidate.raw_mu.imag()) / fixed_q_growth_tolerance),
+                            std::round(std::abs(candidate.raw_mu.imag()) / omega /
+                                       kRelativeSpectralTolerance),
                             candidate.raw_mu.imag(), -candidate.raw_mu.real()};
                     };
                     return rank(left) < rank(right);
@@ -2534,20 +2652,17 @@ FloquetHillStatus solve_dense_spectrum(
         }
         return FloquetHillStatus::success;
     }
-    const double grouping_tolerance = 1.0e-8 * grouping_scale;
-    constexpr double kCenteringTolerance = 1.0e-8;
     for (const EigenCandidate &candidate : out.raw_candidates) {
         // Integer Floquet shifts move the energy centroid by an integer. Rank
         // only representatives in the centered cell |<h>| <= 1/2; retain all
         // raw candidates above for the separate +/- replica certification.
-        if (!std::isfinite(candidate.harmonic_centroid) ||
-            std::abs(candidate.harmonic_centroid) > 0.5 + kCenteringTolerance) {
+        if (!centered(candidate)) {
             continue;
         }
         auto found = std::find_if(out.unique_candidates.begin(), out.unique_candidates.end(),
             [&](const EigenCandidate &current) {
                 return floquet_distance(current.principal_mu, candidate.principal_mu, omega) <=
-                           grouping_tolerance &&
+                           spectral_tolerance &&
                     same_shifted_hill_vector(current, candidate, dof, harmonics, omega);
             });
         if (found == out.unique_candidates.end()) {
@@ -2563,10 +2678,39 @@ FloquetHillStatus solve_dense_spectrum(
             *found = candidate;
         }
     }
+    if (!split_channels) {
+        retain_independent_gamma_modes(out.unique_candidates, dof, harmonics, omega, true);
+    }
+    if (realified_phase_count > 2u) {
+        // A second multiplier can coalesce with the neutral phase at a
+        // fold of cycles. Realification contributes two copies per root.
+        // If the rank test lost a direction, never substitute a faster
+        // decaying mode and thereby certify transverse stability.
+        std::size_t phase_modes = 0u;
+        std::size_t at_or_above_phase = 0u;
+        for (const auto &candidate : out.unique_candidates) {
+            if (std::abs(candidate.principal_mu) <= spectral_tolerance) {
+                ++phase_modes;
+            }
+            if (candidate.principal_mu.real() >= -spectral_tolerance) {
+                ++at_or_above_phase;
+            }
+        }
+        if (realified_phase_count > 2u * phase_modes &&
+            at_or_above_phase < problem.num_exponents) {
+            char diagnostic[256]{};
+            std::snprintf(diagnostic, sizeof(diagnostic),
+                "2C phase multiplicity unresolved at K=%zu: %zu realified roots, "
+                "%zu independent modes within %.6e s^-1 of zero",
+                harmonics, realified_phase_count, phase_modes, spectral_tolerance);
+            error = diagnostic;
+            return FloquetHillStatus::convergence_rejected;
+        }
+    }
     if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a && !reflector.empty()) {
         recover_isolated_phase_line(
             hill_matrix, matrix_norm, reflector, isolated.front(), omega,
-            grouping_tolerance, problem.hill_residual_rtol, dof, harmonics,
+            spectral_tolerance, problem.hill_residual_rtol, dof, harmonics,
             out.unique_candidates);
     }
     std::sort(out.unique_candidates.begin(), out.unique_candidates.end(),
@@ -2576,7 +2720,6 @@ FloquetHillStatus solve_dense_spectrum(
             }
             return left.principal_mu.imag() < right.principal_mu.imag();
         });
-    const double growth_tolerance = 1.0e-8 * std::max(omega, 1.0);
     for (std::size_t cluster_begin = 0u;
          cluster_begin < out.unique_candidates.size();) {
         const double cluster_max_growth =
@@ -2733,61 +2876,13 @@ double basis_invariant_subspace_mismatch(
         const std::vector<std::vector<Complex>> &basis) {
         std::vector<std::vector<Complex>> orthonormal;
         orthonormal.reserve(basis.size());
-        constexpr long double kMinimumIndependentFractionSquared = 1.0e-12L;
-        for (const std::vector<Complex> &input : basis) {
-            if (input.size() != dimension) {
+        for (const auto &input : basis) {
+            // Every previously selected direction must remain independent
+            // after restriction to the common K and K+1 Fourier band.
+            if (input.size() != dimension ||
+                !append_independent_column(orthonormal, input)) {
                 return std::vector<std::vector<Complex>>{};
             }
-            std::vector<Complex> column = input;
-            long double original_norm_squared = 0.0L;
-            for (const Complex &value : column) {
-                if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
-                    return std::vector<std::vector<Complex>>{};
-                }
-                original_norm_squared += std::norm(value);
-            }
-            if (!std::isfinite(original_norm_squared) ||
-                !(original_norm_squared > 0.0L)) {
-                return std::vector<std::vector<Complex>>{};
-            }
-            for (int pass = 0; pass < 2; ++pass) {
-                for (const std::vector<Complex> &basis_vector : orthonormal) {
-                    Complex coefficient{};
-                    for (std::size_t index = 0u; index < dimension; ++index) {
-                        coefficient += std::conj(basis_vector[index]) * column[index];
-                    }
-                    for (std::size_t index = 0u; index < dimension; ++index) {
-                        column[index] -= coefficient * basis_vector[index];
-                    }
-                }
-            }
-            long double residual_norm_squared = 0.0L;
-            for (const Complex &value : column) {
-                if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
-                    return std::vector<std::vector<Complex>>{};
-                }
-                residual_norm_squared += std::norm(value);
-            }
-            if (!std::isfinite(residual_norm_squared) ||
-                residual_norm_squared <=
-                    kMinimumIndependentFractionSquared * original_norm_squared) {
-                // Every raw cluster candidate must remain independent after
-                // common-harmonic restriction; do not certify a projected
-                // subspace after truncation has collapsed one of its modes.
-                return std::vector<std::vector<Complex>>{};
-            }
-            const double inverse_norm =
-                1.0 / std::sqrt(static_cast<double>(residual_norm_squared));
-            if (!std::isfinite(inverse_norm) || !(inverse_norm > 0.0)) {
-                return std::vector<std::vector<Complex>>{};
-            }
-            for (Complex &value : column) {
-                value *= inverse_norm;
-                if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
-                    return std::vector<std::vector<Complex>>{};
-                }
-            }
-            orthonormal.push_back(std::move(column));
         }
         return orthonormal;
     };
@@ -2831,7 +2926,7 @@ std::vector<std::size_t> fixed_q_spectral_cluster_indices(
     double omega,
     bool periodic_cell_bloch)
 {
-    const double spectral_tolerance = 1.0e-8 * std::max(omega, 1.0);
+    const double spectral_tolerance = kRelativeSpectralTolerance * omega;
     std::vector<std::size_t> indices;
     for (std::size_t index = 0u; index < spectrum.unique_candidates.size(); ++index) {
         const EigenCandidate &candidate = spectrum.unique_candidates[index];
@@ -2846,6 +2941,24 @@ std::vector<std::size_t> fixed_q_spectral_cluster_indices(
     return indices;
 }
 
+// Only shifts that leave a common harmonic can contribute to the
+// overlap. Check the bound before converting an arbitrary frequency
+// difference to an integer, including for very small drive frequencies.
+bool common_harmonic_shift(
+    Complex reference,
+    Complex candidate,
+    double omega,
+    std::size_t maximum,
+    long long &shift)
+{
+    const double offset = std::round((candidate.imag() - reference.imag()) / omega);
+    if (!(std::abs(offset) <= static_cast<double>(maximum))) {
+        return false;
+    }
+    shift = static_cast<long long>(offset);
+    return true;
+}
+
 double fixed_q_degenerate_cluster_mismatch(
     const Spectrum &coarse,
     const std::vector<std::size_t> &coarse_indices,
@@ -2856,57 +2969,46 @@ double fixed_q_degenerate_cluster_mismatch(
     bool periodic_cell_bloch)
 {
     if (coarse_indices.empty() || coarse_indices.size() != refined_indices.size() ||
-        coarse_indices.front() >= coarse.unique_candidates.size()) {
+        coarse_indices.front() >= coarse.unique_candidates.size() ||
+        refined_indices.front() >= refined.unique_candidates.size()) {
         return 1.0;
     }
-    std::vector<const EigenCandidate *> coarse_cluster;
-    std::vector<const EigenCandidate *> refined_cluster;
-    coarse_cluster.reserve(coarse_indices.size());
-    refined_cluster.reserve(refined_indices.size());
-    for (const std::size_t index : coarse_indices) {
-        if (index >= coarse.unique_candidates.size()) {
+    const auto &first = coarse.unique_candidates[coarse_indices.front()];
+    if (coarse_indices.size() == 1u) {
+        const auto &second = refined.unique_candidates[refined_indices.front()];
+        long long shift = 0;
+        if (periodic_cell_bloch && !common_harmonic_shift(first.raw_mu, second.raw_mu,
+                omega, coarse.harmonics + refined.harmonics, shift)) {
             return 1.0;
         }
-        coarse_cluster.push_back(&coarse.unique_candidates[index]);
-    }
-    for (const std::size_t index : refined_indices) {
-        if (index >= refined.unique_candidates.size()) {
-            return 1.0;
-        }
-        refined_cluster.push_back(&refined.unique_candidates[index]);
-    }
-    if (coarse_cluster.size() == 1u) {
-        const long long shift = periodic_cell_bloch
-            ? std::llround((refined_cluster.front()->raw_mu.imag() -
-                            coarse_cluster.front()->raw_mu.imag()) / omega)
-            : 0;
         return fixed_q_vector_mismatch(
-            *coarse_cluster.front(), *refined_cluster.front(), dof,
-            coarse.harmonics, refined.harmonics, shift);
+            first, second, dof, coarse.harmonics, refined.harmonics, shift);
     }
 
     const std::size_t common_harmonics =
         std::min(coarse.harmonics, refined.harmonics);
     const std::size_t common_dimension = dof * (2u * common_harmonics + 1u);
-    const Complex alignment_exponent = coarse_cluster.front()->raw_mu;
     const auto aligned_basis = [&](
-        const std::vector<const EigenCandidate *> &cluster,
-        std::size_t harmonics) {
+        const Spectrum &spectrum,
+        const std::vector<std::size_t> &indices) {
+        const std::size_t harmonics = spectrum.harmonics;
         std::vector<std::vector<Complex>> basis;
-        basis.reserve(cluster.size());
-        for (const EigenCandidate *candidate : cluster) {
-            if (candidate == nullptr ||
-                candidate->vector.size() != dof * (2u * harmonics + 1u)) {
+        basis.reserve(indices.size());
+        for (const std::size_t index : indices) {
+            if (index >= spectrum.unique_candidates.size()) {
                 return std::vector<std::vector<Complex>>{};
             }
-            const long long shift = periodic_cell_bloch
-                ? std::llround((candidate->raw_mu.imag() -
-                                alignment_exponent.imag()) / omega)
-                : 0;
+            const auto &candidate = spectrum.unique_candidates[index];
+            long long shift = 0;
+            if (candidate.vector.size() != dof * (2u * harmonics + 1u) ||
+                (periodic_cell_bloch && !common_harmonic_shift(first.raw_mu, candidate.raw_mu,
+                    omega, common_harmonics + harmonics, shift))) {
+                return std::vector<std::vector<Complex>>{};
+            }
             std::vector<Complex> aligned(common_dimension, Complex{});
             long double full_norm_squared = 0.0L;
             long double common_norm_squared = 0.0L;
-            for (const Complex &value : candidate->vector) {
+            for (const Complex &value : candidate.vector) {
                 full_norm_squared += std::norm(value);
             }
             for (int harmonic = -static_cast<int>(common_harmonics);
@@ -2922,7 +3024,7 @@ double fixed_q_degenerate_cluster_mismatch(
                 const std::size_t source_mode = static_cast<std::size_t>(
                     candidate_harmonic + static_cast<long long>(harmonics));
                 for (std::size_t component = 0u; component < dof; ++component) {
-                    const Complex value = candidate->vector[source_mode * dof + component];
+                    const Complex value = candidate.vector[source_mode * dof + component];
                     aligned[target_mode * dof + component] = value;
                     common_norm_squared += std::norm(value);
                 }
@@ -2935,16 +3037,53 @@ double fixed_q_degenerate_cluster_mismatch(
         }
         return basis;
     };
-    const auto coarse_basis = aligned_basis(coarse_cluster, coarse.harmonics);
-    const auto refined_basis = aligned_basis(refined_cluster, refined.harmonics);
-    if (coarse_basis.size() != coarse_cluster.size() ||
-        refined_basis.size() != refined_cluster.size()) {
+    const auto coarse_basis = aligned_basis(coarse, coarse_indices);
+    const auto refined_basis = aligned_basis(refined, refined_indices);
+    if (coarse_basis.size() != coarse_indices.size() ||
+        refined_basis.size() != refined_indices.size()) {
         return 1.0;
     }
     return basis_invariant_subspace_mismatch(coarse_basis, refined_basis);
 }
 
-std::vector<std::size_t> minimum_cost_spectrum_matching(
+struct FixedQCluster {
+    // All neighbors enter the subspace comparison, including the rest of
+    // a multiplet cut by the leading-N boundary. Only leading modes can
+    // participate in the assignment.
+    std::vector<std::size_t> members;
+    std::vector<std::size_t> leading;
+};
+
+std::vector<FixedQCluster> leading_fixed_q_clusters(
+    const Spectrum &spectrum,
+    std::size_t count,
+    double omega,
+    bool periodic_cell_bloch)
+{
+    std::vector<FixedQCluster> clusters;
+    clusters.reserve(count);
+    for (std::size_t i = 0u; i < count; ++i) {
+        auto members = fixed_q_spectral_cluster_indices(spectrum,
+            spectrum.unique_candidates[i], omega, periodic_cell_bloch);
+        // Tolerance neighborhoods can overlap without being identical.
+        // Reuse a result only when both index sets agree exactly.
+        auto found = std::find_if(clusters.begin(), clusters.end(),
+            [&](const FixedQCluster &cluster) { return cluster.members == members; });
+        if (found == clusters.end()) {
+            clusters.push_back({std::move(members), {i}});
+        } else {
+            found->leading.push_back(i);
+        }
+    }
+    return clusters;
+}
+
+struct SpectrumMatch {
+    std::size_t refined_index;
+    double refinement_error;
+};
+
+std::vector<SpectrumMatch> minimum_cost_spectrum_matching(
     const Spectrum &coarse,
     const Spectrum &refined,
     std::size_t count,
@@ -2952,6 +3091,46 @@ std::vector<std::size_t> minimum_cost_spectrum_matching(
     bool fixed_q_bloch = false,
     bool periodic_cell_bloch = false)
 {
+    // Each augmenting path can revisit many pairs. Evaluate the physical
+    // costs once. The assignment uses a sum, the certificate a maximum.
+    // The refined dense limit (2*K+3)*dof <= 512 bounds count by 102.
+    struct Cost {
+        double total;
+        double refinement_error;
+    };
+    std::vector<Cost> costs(count * count);
+    for (std::size_t i = 0u; i < count; ++i) {
+        const auto &a = coarse.unique_candidates[i];
+        for (std::size_t j = 0u; j < count; ++j) {
+            const auto &b = refined.unique_candidates[j];
+            const double distance = fixed_q_bloch && !periodic_cell_bloch
+                ? std::abs(a.raw_mu - b.raw_mu)
+                : floquet_distance(a.principal_mu, b.principal_mu, omega);
+            // Normalize by the actual rate, even for slow orbits. Without
+            // Bloch directions the assignment is purely spectral.
+            const double relative = distance / omega;
+            costs[i * count + j] = {fixed_q_bloch ? relative : distance, relative};
+        }
+    }
+    if (fixed_q_bloch) {
+        const auto left = leading_fixed_q_clusters(coarse, count, omega, periodic_cell_bloch);
+        const auto right = leading_fixed_q_clusters(refined, count, omega, periodic_cell_bloch);
+        const std::size_t dof = coarse.complex_dimension / (2u * coarse.harmonics + 1u);
+        for (const auto &a : left) {
+            for (const auto &b : right) {
+                const double mismatch = fixed_q_degenerate_cluster_mismatch(
+                    coarse, a.members, refined, b.members, dof, omega, periodic_cell_bloch);
+                for (std::size_t i : a.leading) {
+                    for (std::size_t j : b.leading) {
+                        auto &cost = costs[i * count + j];
+                        cost.total += mismatch;
+                        cost.refinement_error = std::max(cost.refinement_error, mismatch);
+                    }
+                }
+            }
+        }
+    }
+
     // Hungarian assignment over the same leading-N sets. This permits
     // numerical ordering changes inside a close cluster without allowing a
     // coarse mode to match a refined candidate below the requested boundary.
@@ -2974,32 +3153,8 @@ std::vector<std::size_t> minimum_cost_spectrum_matching(
                 if (column_used[column]) {
                     continue;
                 }
-                const EigenCandidate &coarse_candidate =
-                    coarse.unique_candidates[current_row - 1u];
-                const EigenCandidate &refined_candidate =
-                    refined.unique_candidates[column - 1u];
-                double distance = 0.0;
-                if (fixed_q_bloch && !periodic_cell_bloch) {
-                    distance = relative_complex_distance(
-                        coarse_candidate.raw_mu, refined_candidate.raw_mu, omega) +
-                        fixed_q_vector_mismatch(
-                            coarse_candidate, refined_candidate,
-                            coarse.complex_dimension / (2u * coarse.harmonics + 1u),
-                            coarse.harmonics, refined.harmonics);
-                } else {
-                    distance = floquet_distance(coarse_candidate.principal_mu,
-                        refined_candidate.principal_mu, omega);
-                    if (periodic_cell_bloch) {
-                        const long long shift = std::llround(
-                            (refined_candidate.raw_mu.imag() -
-                             coarse_candidate.raw_mu.imag()) / omega);
-                        distance = distance + fixed_q_vector_mismatch(
-                            coarse_candidate, refined_candidate,
-                            coarse.complex_dimension / (2u * coarse.harmonics + 1u),
-                            coarse.harmonics, refined.harmonics, shift);
-                    }
-                }
-                const double reduced_cost = distance - row_potential[current_row] -
+                const auto &cost = costs[(current_row - 1u) * count + column - 1u];
+                const double reduced_cost = cost.total - row_potential[current_row] -
                     column_potential[column];
                 if (reduced_cost < best_delta[column]) {
                     best_delta[column] = reduced_cost;
@@ -3031,15 +3186,14 @@ std::vector<std::size_t> minimum_cost_spectrum_matching(
         } while (current_column != 0u);
     }
 
-    std::vector<std::size_t> matching(count, count);
+    std::vector<SpectrumMatch> matching(count, {count, 0.0});
     for (std::size_t column = 1u; column <= count; ++column) {
-        if (row_at_column[column] == 0u) {
+        const std::size_t row = row_at_column[column];
+        if (row == 0u || row > count || matching[row - 1u].refined_index != count) {
             return {};
         }
-        matching[row_at_column[column] - 1u] = column - 1u;
-    }
-    if (std::find(matching.begin(), matching.end(), count) != matching.end()) {
-        return {};
+        const auto &cost = costs[(row - 1u) * count + column - 1u];
+        matching[row - 1u] = {column - 1u, cost.refinement_error};
     }
     return matching;
 }
@@ -3240,7 +3394,8 @@ FloquetHillStatus solve_floquet_hill(
         }
         if (status != FloquetHillStatus::success) {
             write_error(error_message, error_capacity, error);
-            if (status == FloquetHillStatus::residual_rejected) {
+            if (status == FloquetHillStatus::residual_rejected ||
+                status == FloquetHillStatus::convergence_rejected) {
                 *out_result = result;
             }
             return status;
@@ -3258,7 +3413,6 @@ FloquetHillStatus solve_floquet_hill(
             *out_result = result;
             return FloquetHillStatus::convergence_rejected;
         }
-        const double spectral_scale = std::max(problem.angular_frequency_rad_s, 1.0);
         // Both spectra group near-equal growth rates using the same numeric
         // tolerance and order each whole cluster by principal Im(mu), then Re
         // for exact ties. One-to-one K+1 assignment uses only these leading-N
@@ -3268,7 +3422,7 @@ FloquetHillStatus solve_floquet_hill(
         result.spectrum_refinement_relative_error = 0.0;
         const bool raw_q_bloch = problem.fixed_q_bloch && !problem.periodic_cell_bloch;
         result.replica_shift_relative_error = raw_q_bloch ? -1.0 : 0.0;
-        const std::vector<std::size_t> refined_matching = minimum_cost_spectrum_matching(
+        const auto refined_matching = minimum_cost_spectrum_matching(
             requested_spectrum, refined_spectrum, problem.num_exponents,
             problem.angular_frequency_rad_s, problem.fixed_q_bloch,
             problem.periodic_cell_bloch);
@@ -3278,15 +3432,8 @@ FloquetHillStatus solve_floquet_hill(
             return FloquetHillStatus::convergence_rejected;
         }
         std::vector<bool> refined_candidate_used(problem.num_exponents, false);
-        struct ClusterMismatchCacheEntry {
-            std::vector<std::size_t> coarse_indices;
-            std::vector<std::size_t> refined_indices;
-            double mismatch = 1.0;
-        };
-        std::vector<ClusterMismatchCacheEntry> cluster_mismatch_cache;
         for (std::size_t index = 0u; index < problem.num_exponents; ++index) {
-            const EigenCandidate &coarse = requested_spectrum.unique_candidates[index];
-            const std::size_t refined_index = refined_matching[index];
+            const std::size_t refined_index = refined_matching[index].refined_index;
             if (refined_index >= problem.num_exponents ||
                 refined_candidate_used[refined_index]) {
                 write_error(error_message, error_capacity,
@@ -3296,37 +3443,9 @@ FloquetHillStatus solve_floquet_hill(
             refined_candidate_used[refined_index] = true;
             const EigenCandidate &refined =
                 refined_spectrum.unique_candidates[refined_index];
-            const double eigenvalue_refinement = raw_q_bloch
-                ? std::abs(refined.raw_mu - coarse.raw_mu) / spectral_scale
-                : floquet_distance(refined.principal_mu, coarse.principal_mu,
-                    problem.angular_frequency_rad_s) / spectral_scale;
-            double vector_refinement = 0.0;
-            if (problem.fixed_q_bloch) {
-                const std::vector<std::size_t> coarse_cluster =
-                    fixed_q_spectral_cluster_indices(requested_spectrum, coarse,
-                        problem.angular_frequency_rad_s, problem.periodic_cell_bloch);
-                const std::vector<std::size_t> refined_cluster =
-                    fixed_q_spectral_cluster_indices(refined_spectrum, refined,
-                        problem.angular_frequency_rad_s, problem.periodic_cell_bloch);
-                const auto cached = std::find_if(cluster_mismatch_cache.begin(),
-                    cluster_mismatch_cache.end(), [&](const ClusterMismatchCacheEntry &entry) {
-                        return entry.coarse_indices == coarse_cluster &&
-                            entry.refined_indices == refined_cluster;
-                    });
-                if (cached != cluster_mismatch_cache.end()) {
-                    vector_refinement = cached->mismatch;
-                } else {
-                    vector_refinement = fixed_q_degenerate_cluster_mismatch(
-                        requested_spectrum, coarse_cluster, refined_spectrum,
-                        refined_cluster, dof, problem.angular_frequency_rad_s,
-                        problem.periodic_cell_bloch);
-                    cluster_mismatch_cache.push_back({
-                        coarse_cluster, refined_cluster, vector_refinement});
-                }
-            }
             result.spectrum_refinement_relative_error = std::max(
                 result.spectrum_refinement_relative_error,
-                std::max(eigenvalue_refinement, vector_refinement));
+                refined_matching[index].refinement_error);
             result.maximum_hill_relative_residual = std::max(
                 result.maximum_hill_relative_residual, refined.relative_residual);
             result.maximum_outer_harmonic_fraction = std::max(

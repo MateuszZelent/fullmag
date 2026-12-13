@@ -79,7 +79,9 @@
         "kf"
       ],
       "sources": [
-        "hill-core"
+        "hill-core",
+        "larmor-exchange-abi",
+        "gamma-rank"
       ]
     },
     {
@@ -267,6 +269,104 @@
         "dc-independent-derivative",
         "dc-growth",
         "torque-direction"
+      ]
+    },
+    {
+      "id": "floquet-dc-cpp-fold",
+      "symbols": [
+        "mu",
+        "alpha",
+        "tet-mz",
+        "omega"
+      ],
+      "sources": [
+        "dc-hill-contract",
+        "hill-core",
+        "dc-growth",
+        "signed-q-realification",
+        "gamma-rank"
+      ]
+    },
+    {
+      "id": "floquet-larmor-tetrahedron",
+      "symbols": [
+        "tet-edge",
+        "tet-mode",
+        "tet-exchange",
+        "tet-bias",
+        "permeability",
+        "tet-ratio",
+        "tet-multiplier",
+        "demag-ms"
+      ],
+      "sources": [
+        "hill-core",
+        "larmor-exchange-abi",
+        "tet-ku2-field"
+      ]
+    },
+    {
+      "id": "floquet-affine-field",
+      "symbols": [
+        "He",
+        "delta",
+        "mstar",
+        "m"
+      ],
+      "sources": [
+        "affine-exchange-only",
+        "affine-field-abi",
+        "field-derivative",
+        "larmor-exchange-abi"
+      ]
+    },
+    {
+      "id": "floquet-polarization-crossing",
+      "symbols": [
+        "match-block",
+        "omega",
+        "alpha",
+        "match-bias",
+        "match-amplitude"
+      ],
+      "sources": [
+        "hill-core",
+        "polarization-test",
+        "mode-matching",
+        "mode-overlap"
+      ]
+    },
+    {
+      "id": "floquet-cell-matching",
+      "symbols": [
+        "mode-cost",
+        "mode-error",
+        "omega",
+        "shift-index",
+        "mu",
+        "kf"
+      ],
+      "sources": [
+        "mode-matching",
+        "mode-overlap",
+        "mode-members",
+        "mode-cluster",
+        "polarization-test"
+      ]
+    },
+    {
+      "id": "floquet-cell-cluster-cost",
+      "symbols": [
+        "mode-error",
+        "mode-rank",
+        "mode-coarse",
+        "mode-refined"
+      ],
+      "sources": [
+        "mode-matching",
+        "mode-cluster",
+        "mode-basis",
+        "mode-basis-test"
       ]
     }
   ],
@@ -720,6 +820,108 @@
       "latex": "$\\mathbf T_J$",
       "meaning": "Jawny moment prądowy po przeliczeniu Gilberta.",
       "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "tet-edge",
+      "latex": "$a_{\\rm tet}$",
+      "meaning": "Długość każdej z trzech prostopadłych krawędzi w teście P1.",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "tet-mode",
+      "latex": "$s_{\\rm tet}$",
+      "meaning": "Wartość własna laplasjanu gwiazdy czterowęzłowej.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "tet-exchange",
+      "latex": "$A_{\\rm ex}$",
+      "meaning": "Sztywność wymiany w jednorodnym czworościanie.",
+      "si_unit": "$\\mathrm{J\\,m^{-1}}$"
+    },
+    {
+      "id": "tet-bias",
+      "latex": "$H_0$",
+      "meaning": "Dodatnie pole statyczne wzdłuż osi precesji.",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "permeability",
+      "latex": "$\\mu_0$",
+      "meaning": "Przenikalność magnetyczna próżni.",
+      "si_unit": "$\\mathrm{H\\,m^{-1}}$"
+    },
+    {
+      "id": "tet-ratio",
+      "latex": "$r_{\\rm ex}$",
+      "meaning": "Stosunek częstości pierwszego niejednorodnego modu wymiany do częstości Larmora.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "tet-multiplier",
+      "latex": "$\\rho_{s_{\\rm tet},\\pm}$",
+      "meaning": "Para mnożników dla przestrzennego modu wymiany w teście P1.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "tet-ku2",
+      "latex": "$K_{u2}$",
+      "meaning": "Stała anizotropii jednoosiowej czwartego rzędu w teście równikowym.",
+      "si_unit": "$\\mathrm{J\\,m^{-3}}$"
+    },
+    {
+      "id": "tet-mz",
+      "latex": "$m_z$",
+      "meaning": "Składowa jednostkowego namagnesowania wzdłuż osi precesji.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "match-bias",
+      "latex": "$u_0$",
+      "meaning": "Stosunek częstości precesji w polu osiowym do częstości podstawowej w teście polaryzacji.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "match-amplitude",
+      "latex": "$u_3$",
+      "meaning": "Bezwymiarowa amplituda trzeciej harmonicznej pochodnej pola w teście polaryzacji.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "match-block",
+      "latex": "$\\mathsf L_{\\rm pol}$",
+      "meaning": "Blok Hilla dla pary przeciwnych polaryzacji kołowych w teście dopasowania.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "mode-cost",
+      "latex": "$c_{ij}$",
+      "meaning": "Bezwymiarowy koszt przypisania dwóch modów między obcięciami.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "mode-error",
+      "latex": "$d_{ij}$",
+      "meaning": "Niezgodność kierunków lub podprzestrzeni po wyrównaniu harmonicznych.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "mode-rank",
+      "latex": "$r_{\\rm pol}$",
+      "meaning": "Liczba niezależnych kierunków w porównywanej podprzestrzeni.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "mode-coarse",
+      "latex": "$U_{\\rm c}$",
+      "meaning": "Baza ortonormalna grupy modów z mniejszego obcięcia po ograniczeniu do wspólnego pasma.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "mode-refined",
+      "latex": "$U_{\\rm f}$",
+      "meaning": "Baza ortonormalna grupy modów z większego obcięcia po ograniczeniu do wspólnego pasma.",
+      "si_unit": "$1$"
     }
   ],
   "sources": [
@@ -860,6 +1062,12 @@
       "path": "backends/fem/cpu/mfem/interactions/local_anisotropy_jacobian.hpp",
       "symbol": "add_cubic_anisotropy_jacobian",
       "responsibility": "Oblicza pochodną pola kubicznego dla trzech stałych materiałowych."
+    },
+    {
+      "id": "larmor-exchange-abi",
+      "path": "backends/fem/tests/frequency_domain/autonomous_orbit_abi_contract.cpp",
+      "symbol": "void verify_larmor_exchange_spectrum",
+      "responsibility": "Porównuje osiem wykładników w strefie głównej i odpowiadające im mnożniki z analitycznym widmem wymiany P1 na czworościanie."
     },
     {
       "id": "local-tangent-contract",
@@ -1009,7 +1217,7 @@
       "id": "signed-q-realification",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
       "symbol": "FloquetHillStatus solve_dense_spectrum",
-      "responsibility": "Rozdziela widmo niezerowego Q od sprzężonej kopii w rzeczywistej macierzy i sprawdza każdą parę na pierwotnym operatorze."
+      "responsibility": "Rozdziela sprzężone kopie dla niezerowego Q, weryfikuje pary na pierwotnym operatorze i sprawdza krotność wokół fazy 2C."
     },
     {
       "id": "test-signed-q-realification",
@@ -1039,7 +1247,7 @@
       "id": "dc-hill-contract",
       "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
       "symbol": "auto_oscillator_checks_full_llgs_before_linearizing",
-      "responsibility": "Sprawdza kierunek fazowy, znak wzrostu przy minimum prądu oraz błędną pochodną momentu."
+      "responsibility": "Sprawdza kierunek fazowy, współistnienie dwóch mnożników przy minimum prądu CPP, zmianę znaku wzrostu oraz błędną pochodną momentu."
     },
     {
       "id": "dc-reference-spectrum",
@@ -1088,6 +1296,78 @@
       "path": "backends/fem/cpu/mfem/interactions/demag.cpp",
       "symbol": "bool compute_fresh_demag_field_for_magnetization",
       "responsibility": "Wyznacza pole dla podanego źródła bez użycia zamrożonego pola."
+    },
+    {
+      "id": "affine-exchange-only",
+      "path": "backends/fem/cpu/mfem/interactions/effective_field.cpp",
+      "symbol": "bool has_only_lumped_exchange_and_static_bias",
+      "responsibility": "Rozpoznaje wymianę o masie skupionej z opcjonalnym statycznym polem Zeemana."
+    },
+    {
+      "id": "affine-field-abi",
+      "path": "backends/fem/src/frequency_domain/floquet_hill_abi.cpp",
+      "symbol": "static int solve_floquet_hill_impl",
+      "responsibility": "Włącza dokładną różnicę pola afinicznego wyłącznie dla skończonego HBM 2A."
+    },
+    {
+      "id": "field-derivative",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "bool assemble_tangent_generators",
+      "responsibility": "Oblicza pochodną pola oraz momentu Gilberta w bazie stycznej do orbity."
+    },
+    {
+      "id": "gamma-rank",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "void retain_independent_gamma_modes",
+      "responsibility": "Sprawdza niezależność rzutów wektorów własnych po wyrównaniu replik w punkcie Γ."
+    },
+    {
+      "id": "tet-ku2-field",
+      "path": "backends/fem/cpu/mfem/interactions/anisotropy_uniaxial.cpp",
+      "symbol": "void compute_uniaxial_anisotropy_field",
+      "responsibility": "Oblicza pole anizotropii czwartego rzędu użyte w teście równikowym."
+    },
+    {
+      "id": "polarization-test",
+      "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
+      "symbol": "bool periodic_cell_refinement_preserves_polarization_under_time_rescaling",
+      "responsibility": "Sprawdza przypisanie polaryzacji przy jednym i dwóch żądanych modach dla czterech skal czasu."
+    },
+    {
+      "id": "mode-matching",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "minimum_cost_spectrum_matching",
+      "responsibility": "Dopasowuje mody między kolejnymi obcięciami Hilla z zachowaniem przypisania jeden do jednego."
+    },
+    {
+      "id": "mode-overlap",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "double fixed_q_vector_mismatch",
+      "responsibility": "Mierzy różnicę kierunków po wyrównaniu indeksów harmonicznych na wspólnym paśmie."
+    },
+    {
+      "id": "mode-members",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "fixed_q_spectral_cluster_indices",
+      "responsibility": "Grupuje zespolone wykładniki w skali częstości orbity niezależnie od progu oceny znaku wzrostu."
+    },
+    {
+      "id": "mode-cluster",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "double fixed_q_degenerate_cluster_mismatch",
+      "responsibility": "Sprawdza wspólne pasmo i zachowanie wymiaru grupy zdegenerowanych modów."
+    },
+    {
+      "id": "mode-basis",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "double basis_invariant_subspace_mismatch",
+      "responsibility": "Oblicza błąd między podprzestrzeniami na podstawie iloczynów skalarnych baz ortonormalnych."
+    },
+    {
+      "id": "mode-basis-test",
+      "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
+      "symbol": "bool degenerate_eigenspace_matching_is_basis_invariant",
+      "responsibility": "Sprawdza obrót bazy, utratę kierunku i różnicę między podprzestrzeniami."
     }
   ],
   "public_api": {

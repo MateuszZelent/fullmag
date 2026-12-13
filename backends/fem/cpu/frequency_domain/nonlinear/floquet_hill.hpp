@@ -122,6 +122,13 @@ struct FloquetHillProblem {
     double max_outer_harmonic_fraction = 0.2;
     double goldstone_multiplier_tol = 1.0e-5;
     double field_difference_step = 1.0e-5;
+    // Only the finite 2A FEM binding can certify that H is affine in
+    // Cartesian spin coordinates. Generic callbacks keep the small step.
+    bool affine_2a_field = false;
+
+    double field_probe_step() const noexcept {
+        return affine_2a_field ? 1.0 : field_difference_step;
+    }
 
     void *interrupt_user_context = nullptr;
     bool (*should_interrupt)(void *user_context) noexcept = nullptr;

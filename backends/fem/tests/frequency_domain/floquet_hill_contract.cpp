@@ -14,6 +14,7 @@
 #include <complex>
 #include <exception>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -915,6 +916,146 @@ bool periodic_cell_driven_orbit_keeps_signed_q_and_never_claims_goldstone()
     return passed;
 }
 
+bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
+{
+    using namespace fullmag::fem::nonlinear;
+    using C = std::complex<double>;
+    // Manufactured periodic Hessian at one nonzero Q. The base m=z is
+    // stationary. In circular coordinates the h=0 (+) component couples
+    // only to h=3 (-). With pump^2 = 6*bias, the central exponent
+    // divided by omega changes from (-alpha+i) to (-alpha-i) times
+    // bias/(1+alpha^2). The opposite polarization is its conjugate.
+    constexpr double bias = 1.5e-6;
+    constexpr double pump = 3.0e-3;
+    constexpr double alpha = 0.02;
+    constexpr double scaled_bias = bias / (1.0 + alpha * alpha);
+    const auto orbit = circular_orbit(0.0);
+    std::array<double, kPhaseCount> phases{};
+    for (std::size_t i = 0u; i < phases.size(); ++i) {
+        phases[i] = kTwoPi * static_cast<double>(i) / phases.size();
+    }
+    StaticField field{{0.0, 0.0, bias}};
+    FloquetHillProblem problem{};
+    problem.spin_count = 1u;
+    problem.phase_count = phases.size();
+    problem.hill_harmonics = 2u;
+    problem.phase_rad = phases.data();
+    problem.orbit_m_aos = orbit.data();
+    problem.alpha_by_spin = &alpha;
+    problem.orbit_kind = FloquetHillOrbitKind::driven_2b;
+    problem.field = {&field, evaluate_static_field};
+    problem.fixed_q_bloch = true;
+    problem.periodic_cell_bloch = true;
+    problem.periodic_cell_modulation_q_xyz_rad_per_m = {1.0, 0.0, 0.0};
+    problem.replica_convergence_rtol = 1.e-4;
+    problem.replica_shift_rtol = 1.e-4;
+    std::size_t pumped_spins = 1u;
+    problem.periodic_cell_bloch_field = {
+        &pumped_spins, [](void *user, const double *, std::size_t count, std::size_t spins,
+                    const double *theta, const double *, const C *dm, C *dh,
+                    char *, std::size_t) noexcept {
+            const auto pumped = *static_cast<const std::size_t *>(user);
+            if (pumped > spins) {
+                return false;
+            }
+            for (std::size_t p = 0u; p < count; ++p) {
+                const double c = pump * std::cos(3.0 * theta[p]);
+                const double s = pump * std::sin(3.0 * theta[p]);
+                for (std::size_t j = 0u; j < spins; ++j) {
+                    const auto i = 3u * (p * spins + j);
+                    dh[i] = j < pumped ? c * dm[i] - s * dm[i + 1u] : C{};
+                    dh[i + 1u] = j < pumped ? -s * dm[i] - c * dm[i + 1u] : C{};
+                    dh[i + 2u] = 0.0;
+                }
+            }
+            return true;
+        }};
+    bool passed = true;
+    for (double omega : {1.0e-3, 0.5, 1.0, 1.0e9}) {
+        problem.angular_frequency_rad_s = omega;
+        problem.gamma0_m_per_a_s = omega;
+        // The real growth rates tie. With one requested line the negative
+        // frequency wins in both bands but changes polarization. The other
+        // frequency is separated by nearly 300 spectral tolerances, even
+        // when the gap in SI units falls below 1e-8 per second.
+        problem.num_exponents = 1u;
+        FloquetHillResult single{};
+        std::array<char, 512> single_error{};
+        const auto single_status = solve_floquet_hill(
+            problem, &single, single_error.data(), single_error.size());
+        std::printf("Polarization cutoff omega=%.2e refinement=%.12e certified=%d\n",
+                    omega, single.spectrum_refinement_relative_error,
+                    static_cast<int>(single.certified));
+        if (!check(single_status == FloquetHillStatus::convergence_rejected &&
+                   !single.certified && single.hill_residual_valid &&
+                   single.replica_shift_valid && !single.replica_convergence_valid &&
+                   std::abs(single.spectrum_refinement_relative_error - 1.0) < 1.e-5,
+                   "a growth tie cannot admit the other circular polarization below the cutoff")) {
+            report_diagnostics("2B polarization cutoff", single_status, single, single_error.data());
+            passed = false;
+        }
+        problem.num_exponents = 2u;
+        FloquetHillResult result{};
+        std::array<char, 512> error{};
+        const auto status = solve_floquet_hill(problem, &result, error.data(), error.size());
+        std::printf("Polarization crossing omega=%.2e refinement=%.12e shift=%.12e\n",
+                    omega, result.spectrum_refinement_relative_error,
+                    result.replica_shift_relative_error);
+        if (!check(status == FloquetHillStatus::success && result.certified &&
+                   !result.goldstone_checked && result.exponents_s_inv.size() == 2u &&
+                   std::abs(result.spectrum_refinement_relative_error - 2.0 * scaled_bias) < 1.e-11,
+                   "time rescaling must preserve the periodic-cell polarization match")) {
+            report_diagnostics("2B polarization crossing", status, result, error.data());
+            passed = false;
+            continue;
+        }
+        for (const double sign : {-1.0, 1.0}) {
+            const C expected(-alpha * scaled_bias, sign * scaled_bias);
+            if (!check(std::any_of(result.exponents_s_inv.begin(), result.exponents_s_inv.end(),
+                           [=](C mu) { return std::abs(mu / omega - expected) < 1.e-11; }),
+                       "the rotating field must reproduce both opposite circular eigenvalues")) {
+                return false;
+            }
+        }
+    }
+    // Request just one member of a doublet. The common subspace still
+    // contains both spins. Every polarization that changes sign removes
+    // one common direction; modes below the requested cutoff cannot help.
+    const std::array<double, 2> damping{alpha, alpha};
+    std::vector<double> pair_orbit(6u * phases.size(), 0.0);
+    for (std::size_t i = 2u; i < pair_orbit.size(); i += 3u) {
+        pair_orbit[i] = 1.0;
+    }
+    problem.spin_count = 2u;
+    problem.orbit_m_aos = pair_orbit.data();
+    problem.alpha_by_spin = damping.data();
+    struct Case {
+        std::size_t pumped;
+        std::size_t requested;
+        double expected;
+    };
+    for (const Case sample : {Case{0u, 1u, 0.0}, Case{1u, 1u, 0.5},
+                              Case{2u, 1u, 1.0}, Case{2u, 4u, 2.0 * scaled_bias}}) {
+        pumped_spins = sample.pumped;
+        problem.num_exponents = sample.requested;
+        FloquetHillResult result{};
+        std::array<char, 512> error{};
+        const auto status = solve_floquet_hill(problem, &result, error.data(), error.size());
+        const bool valid = sample.expected <= problem.replica_convergence_rtol;
+        const auto expected_status = valid ? FloquetHillStatus::success
+                                           : FloquetHillStatus::convergence_rejected;
+        std::printf("Polarization doublet pumped=%zu requested=%zu refinement=%.12e\n",
+                    sample.pumped, sample.requested, result.spectrum_refinement_relative_error);
+        if (!check(status == expected_status && result.certified == valid &&
+                   std::abs(result.spectrum_refinement_relative_error - sample.expected) < 1.e-10,
+                   "the full doublet must be compared even across the leading-mode cutoff")) {
+            report_diagnostics("2B polarization doublet", status, result, error.data());
+            return false;
+        }
+    }
+    return passed;
+}
+
 bool near_gamma_preserves_signed_complex_bloch_exponents()
 {
     using namespace fullmag::fem::nonlinear;
@@ -1008,7 +1149,7 @@ bool auto_oscillator_checks_full_llgs_before_linearizing()
                          const double *m, double *h, double *torque,
                          char *, std::size_t) noexcept {
         const auto &par = *static_cast<Model *>(user);
-        if (spins != (par.exchange > 0.0 ? 4u : 1u)) {
+        if (par.exchange > 0.0 ? spins != 4u : (spins != 1u && spins != 2u)) {
             return false;
         }
         for (std::size_t i = 0u; i < 3u * count * spins; i += 3u) {
@@ -1044,13 +1185,16 @@ bool auto_oscillator_checks_full_llgs_before_linearizing()
     for (std::size_t i = 0u; i < kPhaseCount; ++i) {
         phases[i] = kTwoPi * static_cast<double>(i) / static_cast<double>(kPhaseCount);
     }
-    struct Case { double u; double exchange; };
-    for (const Case sample : {Case{0.25, 0.0}, Case{0.02, 0.0},
-                              Case{0.0965, 60.0}, Case{0.0755, 60.0}}) {
+    struct Case { double u; double exchange; std::size_t spins; };
+    for (const Case sample : {Case{0.25, 0.0, 1u}, Case{0.02, 0.0, 1u},
+                              Case{0.25, 0.0, 2u},
+                              Case{0.0965, 60.0, 4u}, Case{0.0755, 60.0, 4u},
+                              Case{1.0 / 12.0, 60.0, 4u}, Case{1.0 / 12.0 + 1.0e-7, 60.0, 4u},
+                              Case{1.0 / 12.0 - 1.0e-7, 60.0, 4u}}) {
         const double u = sample.u;
         model.reference = u;
         model.exchange = sample.exchange;
-        const std::size_t spins = model.exchange > 0.0 ? 4u : 1u;
+        const std::size_t spins = sample.spins;
         const double omega = model.base + model.anisotropy * u;
         const auto cone = circular_orbit(std::acos(u));
         std::vector<double> orbit(3u * kPhaseCount * spins);
@@ -1062,7 +1206,7 @@ bool auto_oscillator_checks_full_llgs_before_linearizing()
         problem.spin_count = spins;
         problem.phase_count = kPhaseCount;
         problem.hill_harmonics = 3u;
-        problem.num_exponents = 2u;
+        problem.num_exponents = spins == 2u ? 4u : 2u;
         problem.phase_rad = phases.data();
         problem.orbit_m_aos = orbit.data();
         problem.alpha_by_spin = damping.data();
@@ -1078,12 +1222,56 @@ bool auto_oscillator_checks_full_llgs_before_linearizing()
             return solve_floquet_hill(problem, &result, error.data(), error.size());
         };
         const double factor = model.alpha * (1.0 - u * u) / (1.0 + model.alpha * model.alpha);
-        const auto has = [&](double mu) {
-            return std::any_of(result.exponents_s_inv.begin(), result.exponents_s_inv.end(),
+        const auto count = [&](double mu) {
+            return std::count_if(result.exponents_s_inv.begin(), result.exponents_s_inv.end(),
                 [mu](std::complex<double> value) { return std::abs(value - mu) < 1.0e-8; });
         };
+        const auto has = [&](double mu) { return count(mu) != 0; };
         const double predicted = factor * (model.anisotropy - 3.0 * omega / (5.0 - 3.0 * u));
         const auto status = solve();
+        if (spins == 2u) {
+            // Two disconnected cycles have independent phase directions at
+            // the same exponent. Their repeated amplitude rate is also real.
+            if (!check(status == FloquetHillStatus::success && result.certified &&
+                       result.goldstone_valid && result.exponents_s_inv.size() == 4u &&
+                       count(0.0) == 2 && count(predicted) == 2,
+                       "2C must keep two independent phases and both amplitude modes")) {
+                report_diagnostics("2C independent CPP phases", status, result, error.data());
+                return false;
+            }
+            continue;
+        }
+        if (std::abs(predicted) <= 1.0e-8 * omega) {
+            // At the fold, the common phase and amplitude span a Jordan
+            // block. Requesting two leading exponents must not replace its
+            // unresolved second member by a strongly damped exchange mode.
+            const bool neutral_pair = status == FloquetHillStatus::success &&
+                result.certified && result.goldstone_checked && result.goldstone_valid &&
+                result.exponents_s_inv.size() == 2u &&
+                std::all_of(result.exponents_s_inv.begin(), result.exponents_s_inv.end(),
+                    [](std::complex<double> mu) { return std::abs(mu) < 1.0e-8; });
+            const bool unresolved = status == FloquetHillStatus::convergence_rejected &&
+                !result.certified && std::strstr(error.data(), "2C phase multiplicity") != nullptr;
+            std::fprintf(stdout,
+                "CPP fold u=%.12f expected=%.12e status=%d certified=%d "
+                "first_re=%.12e second_re=%.12e reason=%s\n",
+                u, predicted, static_cast<int>(status), static_cast<int>(result.certified),
+                result.exponents_s_inv.empty() ? 0.0 : result.exponents_s_inv[0].real(),
+                result.exponents_s_inv.size() < 2u ? 0.0 : result.exponents_s_inv[1].real(),
+                error.data());
+            if (!check(neutral_pair || unresolved,
+                       "2C must not certify exchange decay for a coalescing CPP phase pair")) {
+                report_diagnostics("2C CPP fold", status, result, error.data());
+                return false;
+            }
+            problem.num_exponents = 1u;
+            if (!check(solve() == FloquetHillStatus::success && result.certified &&
+                       result.exponents_s_inv.size() == 1u && has(0.0),
+                       "a leading phase alone never substitutes a decaying exchange mode")) {
+                return false;
+            }
+            continue;
+        }
         if (!check(status == FloquetHillStatus::success && result.certified &&
                    result.goldstone_checked && result.goldstone_valid &&
                    result.exponents_s_inv.size() == 2u && has(0.0) && has(predicted),
@@ -1170,10 +1358,12 @@ int main(int argc, char **argv)
     const bool local_passed = reject_local_orbit_error_before_linearization();
     const bool auto_passed = auto_oscillator_checks_full_llgs_before_linearizing();
     const bool near_gamma_passed = near_gamma_preserves_signed_complex_bloch_exponents();
+    const bool crossing_passed =
+        periodic_cell_refinement_preserves_polarization_under_time_rescaling();
     const bool passed = subspace_passed && autonomous_passed && shear_passed &&
         phase_vector_passed && driven_passed && stationary_passed &&
         fixed_q_passed && periodic_cell_passed && near_gamma_passed &&
-        local_passed && auto_passed;
+        crossing_passed && local_passed && auto_passed;
     if (passed) {
         std::fprintf(stdout, "PASS: fem_floquet_hill_phase_vector_and_multipliers\n");
     }

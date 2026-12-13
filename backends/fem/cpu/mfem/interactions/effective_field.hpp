@@ -32,6 +32,10 @@ struct EffectiveFieldRuntimeState {
  */
 bool has_any_field_or_direct_torque_term(const Context &ctx);
 
+// Pure lumped exchange, optionally with a static Zeeman field. Its
+// Cartesian derivative is exact at any nonzero centered probe step.
+bool has_only_lumped_exchange_and_static_bias(const Context &ctx);
+
 /*
  * Assemble all enabled native FEM field contributors for a magnetization state.
  *

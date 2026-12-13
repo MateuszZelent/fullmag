@@ -95,6 +95,30 @@ Moment $\mathbf T_J$ zawiera już przeliczenie Gilberta. Dwa znormalizowane odch
 
 Mnożnik równy jedności wynika z dowolności początku czasu. Do oceny zaniku zaburzeń poprzecznych pomijamy tylko jeden odizolowany mod fazowy. Przy zlewaniu się dwóch mnożników blisko jedności znak zaniku pozostaje nierozstrzygnięty. Inny wykładnik o wyraźnie dodatniej części rzeczywistej nadal stwierdza niestabilność. Punkty po dwóch stronach minimum prądu mają różne indeksy kontynuacji, również wtedy, gdy wartości prądu są identyczne.
 
+W teście osiowego CPP na czworościanie wszystkie cztery spiny wykonują
+ten sam obrót. Częstość wynosi $\omega_p=(0{,}6+0{,}4m_z)\,\mathrm{s^{-1}}$,
+a sprawność momentu jest proporcjonalna do $1/(5-3m_z)$. Współczynnik
+momentu w równaniu dla $m_z$ przy ustalonym prądzie dobieramy tak,
+aby zrównoważyć tłumienie $\alpha=0{,}018$ na wybranym stożku.
+Po zróżniczkowaniu przy **stałym** prądzie jednorodny mod amplitudowy
+ma wykładnik
+
+```{math}
+:label: floquet-dc-cpp-fold
+\mu =
+\frac{\alpha(1-m_z^2)}{1+\alpha^2}
+\left(0{,}4\,\mathrm{s^{-1}}-\frac{3\omega_p}{5-3m_z}\right).
+```
+
+Przy $m_z=1/12$ ten wykładnik znika. Szybkość obrotu zależy od
+$m_z$, więc przyrost amplitudy powoduje liniowo narastające przesunięcie
+fazy. Dwa mnożniki równe jedności mają wspólny wektor własny. Na każdą
+z sześciu krawędzi przypada wymiana o częstości $60\,\mathrm{s^{-1}}$.
+Pozostałe sześć mnożników ma wtedy moduł około $2{,}47\cdot 10^{-19}$.
+Test przy $m_z=1/12$ i po obu stronach w odległości $10^{-7}$ sprawdza,
+czy żądanie dwóch wiodących wykładników nie prowadzi do zastąpienia
+nierozdzielonego modu amplitudowego silnie tłumionym modem wymiennym.
+
 ### 2.1. Niezależny przestrzenny $Q$ dla wymuszonej komórki 2B
 
 Dla wymuszonej 2B orbity na jawnie periodycznej P1-komórce zaburzenie ma niezależny od harmonicznej czasowej Blochowski wektor przestrzenny $\mathbf Q$:
@@ -334,6 +358,23 @@ implementacja przyjmuje stałe odstrojenie.
 | $M_s$ | Jednorodna magnetyzacja nasycenia. | $\mathrm{A\,m^{-1}}$ |
 | $J_{\rm dc}$ | Podpisana gęstość prądu wybranego punktu orbity. | $\mathrm{A\,m^{-2}}$ |
 | $\mathbf T_J$ | Jawny moment prądowy po przeliczeniu Gilberta. | $\mathrm{s^{-1}}$ |
+| $a_{\rm tet}$ | Długość każdej z trzech prostopadłych krawędzi w teście P1. | $\mathrm{m}$ |
+| $s_{\rm tet}$ | Wartość własna laplasjanu gwiazdy czterowęzłowej. | $1$ |
+| $A_{\rm ex}$ | Sztywność wymiany w jednorodnym czworościanie. | $\mathrm{J\,m^{-1}}$ |
+| $H_0$ | Dodatnie pole statyczne wzdłuż osi precesji. | $\mathrm{A\,m^{-1}}$ |
+| $\mu_0$ | Przenikalność magnetyczna próżni. | $\mathrm{H\,m^{-1}}$ |
+| $r_{\rm ex}$ | Stosunek częstości pierwszego niejednorodnego modu wymiany do częstości Larmora. | $1$ |
+| $\rho_{s_{\rm tet},\pm}$ | Para mnożników dla przestrzennego modu wymiany w teście P1. | $1$ |
+| $K_{u2}$ | Stała anizotropii jednoosiowej czwartego rzędu w teście równikowym. | $\mathrm{J\,m^{-3}}$ |
+| $m_z$ | Składowa jednostkowego namagnesowania wzdłuż osi precesji. | $1$ |
+| $u_0$ | Stosunek częstości precesji w polu osiowym do częstości podstawowej w teście polaryzacji. | $1$ |
+| $u_3$ | Bezwymiarowa amplituda trzeciej harmonicznej pochodnej pola w teście polaryzacji. | $1$ |
+| $c_{ij}$ | Bezwymiarowy koszt przypisania dwóch modów między obcięciami. | $1$ |
+| $d_{ij}$ | Niezgodność kierunków lub podprzestrzeni po wyrównaniu harmonicznych. | $1$ |
+| $r_{\rm pol}$ | Liczba niezależnych kierunków w porównywanej podprzestrzeni. | $1$ |
+| $U_{\rm c}$ | Baza ortonormalna grupy modów z mniejszego obcięcia po ograniczeniu do wspólnego pasma. | $1$ |
+| $U_{\rm f}$ | Baza ortonormalna grupy modów z większego obcięcia po ograniczeniu do wspólnego pasma. | $1$ |
+| $\mathsf L_{\rm pol}$ | Blok Hilla dla pary przeciwnych polaryzacji kołowych w teście dopasowania. | $\mathrm{s^{-1}}$ |
 
 (assumptions-and-validity)=
 
@@ -482,7 +523,66 @@ Przy ustalonym $Q\ne 0$ zespolona macierz Hilla $L_Q$ i jej sprzężenie mogą m
 
 Dokładnie w punkcie $\Gamma$ zachodzi $P\overline{L_0}P=L_0$, gdzie $P$ odwraca kolejność harmonicznych. Solver zachowuje macierz bez przesunięcia, odwraca harmoniczne drugiej kopii i sprawdza oba rzuty na macierzy $L_0$. Pozwala to uniknąć sztucznego rozszczepienia neutralnego bloku Jordana przez błędy zaokrągleń. W teście równikowej fali biegnącej blok $h=0$ ma dwie zerowe wartości własne i jeden niezależny wektor. Kolejny niezależny mod pochodzi z $|h|=1$ i przed redukcją do pasma podstawowego ma $|\operatorname{Im}\mu|=\omega$.
 
-Przy porównaniu obcięć $K$ i $K+1$ solver śledzi podprzestrzeń bliskich wykładników. Zmiana bazy w obrębie wielokrotnej wartości własnej zachowuje tę podprzestrzeń. Utrata jej wymiaru lub zmiana podprzestrzeni podlega kontroli zbieżności.
+W punkcie $\Gamma$ oba rzuty mogą dać różne kombinacje tych samych
+wektorów przy wielokrotnej wartości własnej. Po sprawdzeniu zgodności
+parami solver wyznacza liczbę niezależnych kierunków w grupie.
+Dla HBM najpierw wyrównuje wykładniki o całkowitą wielokrotność
+$\mathrm i\omega_p$. Przy przesunięciu wykładnika o $+\mathrm i\ell\omega_p$
+współczynniki trzeba przesunąć o $-\ell$ indeksów. Rozszerzenie zakresu
+harmonicznych zerami pozwala zachować również współczynniki brzegowe.
+Dla TW przy ustalonym $Q$ porównanie obejmuje wyłącznie surowe
+wykładniki bez przesunięcia.
+
+Względna tolerancja grupowania wynosi $10^{-8}$ w skali częstości orbity.
+Po dwukrotnej ortogonalizacji względem zachowanych kierunków nowy wektor
+wnosi niezależny mod, jeśli zachował ponad $10^{-12}$ kwadratu normy.
+Do widma wchodzi pierwotna para własna sprawdzona na macierzy Hilla.
+Ortogonalizacja służy wyłącznie do pomiaru wymiaru podprzestrzeni.
+To kryterium sprawdza krotność geometryczną z dokładnością numeryczną.
+Wyznaczenie długości łańcuchów Jordana wymaga osobnej analizy.
+
+Przypisanie modów pomiędzy obcięciami $K_F$ i $K_F+1$ obejmuje po
+obu stronach tę samą liczbę wiodących wykładników. W okresowej komórce
+2B solver minimalizuje sumę bezwymiarowych kosztów przy przypisaniu
+jeden do jednego. Dla pary o indeksach $i,j$ koszt wynosi
+
+```{math}
+:label: floquet-cell-matching
+c_{ij}=\frac{1}{\omega_p}\min_{\ell\in\mathbb Z}
+\left|\mu_j^{(K_F+1)}-\mu_i^{(K_F)}-\mathrm i\ell\omega_p\right|+d_{ij}.
+```
+
+Podzielenie odległości wykładników przez $\omega_p$ zapewnia zgodność
+jednostek z miarą kierunku. W TW przy ustalonym $Q$ dopuszczamy jedynie
+$\ell=0$. Dla HBM w skończonym obszarze o przypisaniu decyduje sama
+odległość wykładników w strefie głównej.
+
+Szerokość grupy zespolonych wykładników przy porównaniu podprzestrzeni
+wynosi $10^{-8}\omega_p$. Również w końcowym teście zbieżności różnicę
+wykładników dzielimy przez $\omega_p$. Dotyczy to każdej dodatniej
+częstości. Dolna granica $1\,\mathrm{s^{-1}}$ w skali oceny znaku wzrostu
+służy do porządkowania bliskich części rzeczywistych i do określenia
+rozdzielczości ich znaku. Przy równych częściach rzeczywistych różne
+częstości mogą nadal odpowiadać dwóm rozdzielonym polaryzacjom.
+
+Po wyrównaniu indeksów harmonicznych i ograniczeniu do wspólnego pasma
+dla pojedynczego modu $d_{ij}$ jest równe jedności pomniejszonej o moduł
+iloczynu skalarnego unormowanych wektorów. Dla wielokrotnej wartości
+własnej solver porównuje całe podprzestrzenie, również gdy granica listy
+wiodących modów przecina grupę. Dla dwóch baz ortonormalnych o wspólnym
+wymiarze $r_{\rm pol}>1$ stosuje
+
+```{math}
+:label: floquet-cell-cluster-cost
+d_{ij}=1-\frac{\left\|U_{\rm c}^{\dagger} U_{\rm f}\right\|_F^2}{r_{\rm pol}}.
+```
+
+Niezgodność wymiarów, utrata rzędu po ograniczeniu pasma lub zachowanie
+mniej niż połowy kwadratu normy daje $d_{ij}=1$. W każdej parze grup
+solver liczy tę miarę raz i używa jej zarówno przy wyborze przypisania,
+jak i w późniejszym teście zbieżności. Zmiana bazy w podprzestrzeni nie
+zmienia kosztu. Ostateczny błąd zbieżności jest maksimum błędu
+wykładników i błędu kierunków. Suma służy wyłącznie do wyboru par.
 
 Przed interpolacją solver odejmuje pierwszą próbkę każdej składowej. Dzięki temu stałe namagnesowanie ma dokładnie zerową pochodną fazową. Rozwiązanie stacjonarne może opisywać wymuszenie podłużne w 2B. Autonomiczna orbita 2A musi mieć niezerową styczną fazową. Sam mnożnik równy jedności w punkcie równowagi nie dowodzi istnienia takiej orbity.
 
@@ -491,7 +591,30 @@ Reguła łańcuchowa daje $D_{\mathbf m}\mathbf H_{\rm eff}\,\partial_\theta\mat
 W 2C ta sama tożsamość dotyczy momentu prądowego przy ustalonym prądzie
 danego punktu. Solver różniczkuje próbki obu wielkości na nieparzystej
 siatce faz i porównuje otrzymaną wariację prawej strony równania ruchu
-z niezależnymi różnicami centralnymi o kroku `field_difference_step`.
+z niezależnymi różnicami centralnymi. Domyślny krok
+`field_difference_step` wynosi $10^{-5}$.
+
+Dla zachowawczego HBM 2A z samą wymianą o masie skupionej
+i ewentualnym statycznym polem Zeemana odwzorowanie namagnesowania
+w pole efektywne jest afiniczne. Wyrazy stałe znoszą się w różnicy,
+a część liniowa daje dokładną pochodną dla dowolnego niezerowego kroku.
+Dla jednostkowego kierunku stycznego przyjmujemy krok równy jeden.
+
+```{math}
+:label: floquet-affine-field
+D_{\mathbf m}\mathbf H_{\rm eff}(\mathbf m_\star)\,\delta\mathbf m
+=\frac{\mathbf H_{\rm eff}(\mathbf m_\star+\delta\mathbf m)
+       -\mathbf H_{\rm eff}(\mathbf m_\star-\delta\mathbf m)}{2}.
+```
+
+Oba argumenty służą wyłącznie do obliczenia pola w przestrzeni
+kartezjańskiej. Orbita pozostaje na sferze. Solver oblicza pochodną
+momentu Gilberta w punkcie orbity, włącznie z wpływem stałego pola
+na moment. Dzięki temu błędy zaokrąglenia w obliczeniu pola wymiany
+nie są wzmacniane przez dzielenie przez mały krok. Przy kontroli
+stycznej fazowej znika też składnik błędu obcięcia różnicy centralnej.
+Masa spójna z iteracyjnym rozwiązaniem układu, dodatkowe oddziaływania,
+orbita wymuszona 2B i momenty prądowe 2C pozostają poza tym przypadkiem.
 
 Przy wspólnym obrocie spinów sprzężonych wymianą duże składniki
 pochodnej mogą się znosić. Dla unormowanego kierunku fazowego $v$
@@ -500,7 +623,8 @@ błąd zaokrąglenia wiersza $i$ względem sumy $\sum_j |J_{ij}v_j|$.
 Współczynnik tej sumy to mniejsza z wartości $8\epsilon_{\rm FP64}/h$
 i tolerancji residuum Hilla, gdzie $h$ jest krokiem różnicowania.
 Normę pozostałej rozbieżności kontrolujemy względem częstości orbity
-i normy wariacji spektralnej z uwzględnieniem błędu rzędu $h^2$.
+i normy wariacji spektralnej. Dla ogólnego pola uwzględniamy także
+błąd obcięcia rzędu $h^2$.
 Po pozytywnej weryfikacji solver stosuje pochodną spektralną wzdłuż
 stycznej do orbity. Działanie operatora na kierunkach prostopadłych
 pozostaje bez zmian. Przy zerowej szybkości fazowej lub niespójnych
@@ -571,6 +695,25 @@ wtedy, gdy niestabilny mnożnik wpada w tolerancję akceptacji fazy.
 Rozstrzygnięcie o zaniku poprzecznym wymaga pojedynczego rozpoznanego
 modu fazowego.
 
+Dla 2C w obu obcięciach solver liczy surowe wartości własne spełniające
+$|\mu|\leq 10^{-8}\omega_p$. Uwzględnia tylko wartości, których wszystkie
+przyjęte rzuty są wycentrowane w paśmie harmonicznych. Jeden indeks
+rzeczywistego problemu własnego liczymy raz, nawet jeśli oba rzuty są
+niezerowe. Przed sprowadzeniem do pasma głównego obszar wokół zera
+nie zawiera przesuniętych o $\pm\mathrm i\omega_p$ kopii modu fazowego.
+W rzeczywistej reprezentacji macierzy zespolonej każdej wartości
+odpowiada także sprzężona kopia. Liczba indeksów w tym dysku powinna
+więc wynosić najwyżej dwukrotność liczby zachowanych w nim niezależnych
+modów fizycznych.
+
+Przekroczenie tej granicy oznacza nierozdzieloną krotność. Jeżeli do
+zapełnienia żądanej listy trzeba byłoby włączyć mod o
+$\operatorname{Re}\mu<-10^{-8}\omega_p$, solver odrzuca certyfikację.
+Krótsza lista może kończyć się w grupie neutralnej. Test dwóch niezależnych
+oscylatorów z $m_z=1/4$ bez wymiany wymaga zachowania obu kierunków
+fazowych i obu wykładników amplitudowych. Kontrola dotyczy rozdzielczości
+numerycznej. Nie wyznacza długości łańcucha Jordana.
+
 Dla niestacjonarnej orbity autonomicznej wektor przesunięcia fazy w reperze stycznym to $\mathbf v_{\rm phase}=W^\mathsf T\dot{\mathbf m}_\star$. Różniczkując go w poruszającym się reperze dostajemy
 
 ```{math}
@@ -590,7 +733,44 @@ Natywny wariant `fullmag_fem_backend_solve_periodic_floquet_hill_v1` przyjmuje i
 
 Test `fem_periodic_orbit_field_contract` porównuje pochodną z niezależnym różniczkowaniem pól węzłowych dla osi zmiennych w przestrzeni. Sprawdza liniowość zespoloną przy skalach od $10^{-15}$ do $10^4$, zgodność osi na granicy komórki oraz odrzucenie powierzchniowego operatora IPMA przy $\mathbf Q\ne0$. Test `fem_floquet_hill_contract` obejmuje obrót bazy zdegenerowanego dubletu, zmianę wymiaru podprzestrzeni, wymuszenie podłużne, odrzucenie stacjonarnej 2A i analityczne widmo równikowej precesji wymiennej. Dodatkowy test przykłada pole zależne jawnie od fazy, które znika na orbicie i zmienia pochodną poza nią. Ten przypadek musi utracić certyfikat neutralności.
 
-W drugim teście ujemnym pole osiowe otrzymuje przyrost
+Test `verify_larmor_exchange_spectrum` porównuje wynik ABI FEM CPU z pełnym
+widmem wymiany na jednym magnetycznym czworościanie P1. Trzy wzajemnie
+prostopadłe krawędzie wychodzące z jednego wierzchołka mają długość
+$a_{\rm tet}=12\,\mathrm{nm}$. Sąsiedni czworościan powietrza nie wnosi
+masy magnetycznej. Przy swobodnym warunku brzegowym dla wymiany,
+po podzieleniu macierzy sztywności geometrycznej przez masę skupioną
+otrzymujemy laplasjan grafu gwiazdowego pomnożony przez $4/a_{\rm tet}^2$.
+Laplasjan gwiazdy ma wartości własne $s_{\rm tet}=0,1,1,4$.
+
+Przy $M_s=8\cdot10^5\,\mathrm{A\,m^{-1}}$, sztywności wymiany
+$A_{\rm ex}=13\,\mathrm{pJ\,m^{-1}}$ i zerowym tłumieniu
+jednorodny stożek o kącie $0{,}83$ rad obraca się z częstością
+$\omega_p=\gamma_0 H_0$. W układzie obracającym się wkład pola $H_0$
+znosi się z członem związanym z obrotem bazy. Każdy mod daje parę mnożników
+
+```{math}
+:label: floquet-larmor-tetrahedron
+r_{\rm ex}=\frac{8 A_{\rm ex}}{\mu_0 M_s a_{\rm tet}^2 H_0},
+\qquad \rho_{s_{\rm tet},\pm}=\exp(\pm2\pi\mathrm i\,s_{\rm tet} r_{\rm ex}).
+```
+
+Dla $r_{\rm ex}=1000{,}1$ oraz $r_{\rm ex}=50000{,}1$ test sprawdza
+osiem wartości wraz z krotnościami, w tym dwa kierunki neutralne.
+Zarówno $|\operatorname{Re}\mu|/\omega_p$, jak i błąd częstości
+w strefie głównej w jednostkach $\omega_p$ mają być mniejsze niż
+$10^{-8}$. Odległość zespolonego mnożnika od wzorca ma być mniejsza
+niż $2\pi\cdot10^{-8}$. Kontrola częstości wykrywa również przesunięcie
+o całą strefę, które pozostawiłoby mnożnik bez zmian.
+
+Trzeci przypadek sprawdza ograniczenie metody do pól afinicznych.
+Dla $r_{\rm ex}=1{,}1$ orbita biegnie po równiku. Do energii dodajemy
+$-K_{u2}m_z^4$ z $K_{u2}=0{,}05\,\mu_0 M_s H_0$. Wkład do pola
+wzdłuż osi precesji wynosi $0{,}2 H_0 m_z^3$. Przy $m_z=0$ znikają
+zarówno to pole, jak i jego pochodna. Dokładne widmo pozostaje więc
+takie samo. Różnica centralna o jednostkowym kroku wzdłuż osi dałaby
+pozorną pochodną $0{,}2 H_0$.
+
+W teście ujemnym pole osiowe otrzymuje przyrost
 $80\,\mathrm{A\,m^{-1}}(m_x\sin\theta-m_y\cos\theta)$ przy polu
 stałym $2000\,\mathrm{A\,m^{-1}}$. Na równiku przyrost znika dla
 azymutu równego $\theta$. Pochodna przyrostu po azymucie wynosi
@@ -598,6 +778,61 @@ $-80\,\mathrm{A\,m^{-1}}$, więc zaburzenie fazy po jednym okresie
 maleje o czynnik $\exp(-2\pi\,80/2000)\simeq 0{,}777768$.
 Składowa osiowa jest zachowana i daje niezależny mnożnik równy
 jedności. Solver ma odrzucić taką linearyzację orbity 2A.
+
+W teście `periodic_cell_refinement_preserves_polarization_under_time_rescaling`
+wymuszenie okresowe działa w pochodnej pola przy ustalonym niezerowym
+$\mathbf Q$. Jest to zadany operator testowy. Pełne LLG z tłumieniem ma
+stacjonarne rozwiązanie $\mathbf m_\star=(0,0,1)$ w polu osiowym
+$H_0=u_0\omega_p/\gamma_0$. W płaszczyźnie poprzecznej pochodna pola
+działa na zaburzenie przez macierz o wierszach
+$(\cos 3\theta,-\sin 3\theta)$ i $(-\sin 3\theta,-\cos 3\theta)$
+pomnożoną przez $u_3\omega_p/\gamma_0$.
+
+W bazie kołowej składowa o indeksie $h=0$ sprzęga się tylko z przeciwną
+polaryzacją przy $h=3$. Dla $u_0=1{,}5\cdot 10^{-6}$ i
+$u_3=3\cdot 10^{-3}$ zachodzi $u_3^2=6u_0$. Po uwzględnieniu
+tłumienia Gilberta $\alpha=0{,}02$ blok ma postać
+
+```{math}
+:label: floquet-polarization-crossing
+\mathsf L_{\rm pol}=\frac{\omega_p}{1+\alpha^2}
+\begin{pmatrix}
+(\mathrm i-\alpha)u_0 & -(\mathrm i-\alpha)u_3\\
+(\mathrm i+\alpha)u_3 & -(\mathrm i+\alpha)u_0-3\mathrm i(1+\alpha^2)
+\end{pmatrix}.
+```
+
+Przy $K_F=2$ pozostaje tylko element diagonalny
+$(\mathrm i-\alpha)\omega_p u_0/(1+\alpha^2)$.
+Przy $K_F=3$ bliski zeru wykładnik tego bloku wynosi
+$(-\mathrm i-\alpha)\omega_p u_0/(1+\alpha^2)$.
+W drugiej polaryzacji część urojona zmienia znak w przeciwnym kierunku.
+Obie polaryzacje zanikają w tym samym tempie. Zbiór wykładników pozostaje
+taki sam, a względna różnica dla każdej zachowanej polaryzacji wynosi
+$2u_0/(1+\alpha^2)\simeq 2{,}99880048\cdot10^{-6}$.
+Przy żądaniu obu modów test wymaga tego wyniku dla $\omega_p$ równego
+kolejno $10^{-3}$, $0{,}5$, $1$ i $10^9\,\mathrm{s^{-1}}$ przy tym samym
+stosunku $\omega_p/\gamma_0=1\,\mathrm{A\,m^{-1}}$.
+
+Przy żądaniu jednego modu w obu obcięciach pierwszeństwo ma ujemna
+część urojona. Zmiana polaryzacji daje wtedy $d_{ij}=1$. Solver powinien
+odrzucić certyfikat w każdej z czterech skal czasu. Dla
+$\omega_p=10^{-3}\,\mathrm{s^{-1}}$ odległość obu wykładników wynosi
+około $3\cdot10^{-9}\,\mathrm{s^{-1}}$, czyli około 300 razy więcej
+niż szerokość grupy $10^{-11}\,\mathrm{s^{-1}}$. Przyjęcie stałego
+progu $10^{-8}\,\mathrm{s^{-1}}$ połączyłoby obie polaryzacje.
+Porównanie całych płaszczyzn pominęłoby utratę wybranego kierunku.
+
+Druga część testu powtarza układ dla dwóch niezależnych spinów.
+Każdy z dwóch wykładników ma wówczas krotność dwa. Przy żądaniu
+jednego modu w teście zbieżności nadal biorą udział oba kierunki
+pierwszego dubletu. Gdy trzecia harmoniczna działa kolejno na zero,
+jeden lub dwa spiny, w porównywanych podprzestrzeniach pozostają
+odpowiednio dwa, jeden lub zero wspólnych kierunków. Oczekiwane
+$d_{ij}$ wynosi wtedy $0$, $1/2$ i $1$. Tylko pierwszy przypadek
+spełnia tolerancję $10^{-4}$. Przy żądaniu wszystkich czterech modów
+i wymuszeniu obu spinów solver może zamienić kolejność dubletów,
+zachować obie polaryzacje i uzyskać błąd $2u_0/(1+\alpha^2)$.
 
 Kontrole obejmują autonomiczną precesję w polu jednorodnym oraz stabilne i niestabilne rozwiązania na zagiętej krzywej RF. Dla [periodycznej komórki 2B](../../examples/validation/fem_forced_2b_periodic_q.py) o okresie 40 nm badamy cztery punkty PALC (32, 140, 320, 460). W każdym z nich źródłem jest ta sama orbita przy $\Gamma$. Dla zaburzeń uwzględniamy sektor $\Gamma$ oraz oba znaki $Q$ dla długości fali 480 nm i 160 nm. Odpowiada to pierwszej i trzeciej harmonicznej przestrzennej pierścienia złożonego z 12 komórek. Znak w warunku na granicy komórki jest zgodny z fazą $\exp(-\mathrm i\mathbf Q\cdot\mathbf R_a)$.
 
@@ -767,6 +1002,18 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `phase_reflector` | Sprawdza ubytek energii i defekt fazy w skali częstości orbity. Wydzielenie bloku wymaga dodatkowo małego błędu wstecznego. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `void recover_isolated_phase_line` | Odtwarza parę własną z wydzielonego bloku fazowego 2A po zgodnym dopasowaniu kierunku i wykładnika. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool phase_band_endpoints_and_autonomous_shear` | Sprawdza blok Jordana przy różnych początkach czasu i odrzuca zanik fazy maskowany przez inny neutralny kierunek przy K = 1 i K = 31. |
+| `backends/fem/cpu/mfem/interactions/effective_field.cpp` | `bool has_only_lumped_exchange_and_static_bias` | Rozpoznaje wymianę o masie skupionej z opcjonalnym statycznym polem Zeemana. |
+| `backends/fem/src/frequency_domain/floquet_hill_abi.cpp` | `static int solve_floquet_hill_impl` | Włącza dokładną różnicę pola afinicznego wyłącznie dla skończonego HBM 2A. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `bool assemble_tangent_generators` | Oblicza pochodną pola oraz momentu Gilberta w bazie stycznej do orbity. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `void retain_independent_gamma_modes` | Sprawdza niezależność rzutów wektorów własnych po wyrównaniu replik w punkcie Γ. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool periodic_cell_refinement_preserves_polarization_under_time_rescaling` | Sprawdza przypisanie polaryzacji przy jednym i dwóch żądanych modach dla czterech skal czasu. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `minimum_cost_spectrum_matching` | Dopasowuje mody między kolejnymi obcięciami Hilla z zachowaniem przypisania jeden do jednego. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double fixed_q_vector_mismatch` | Mierzy różnicę kierunków po wyrównaniu indeksów harmonicznych na wspólnym paśmie. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `fixed_q_spectral_cluster_indices` | Grupuje zespolone wykładniki w skali częstości orbity niezależnie od progu oceny znaku wzrostu. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double fixed_q_degenerate_cluster_mismatch` | Sprawdza wspólne pasmo i zachowanie wymiaru grupy zdegenerowanych modów. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double basis_invariant_subspace_mismatch` | Oblicza błąd między podprzestrzeniami na podstawie iloczynów skalarnych baz ortonormalnych. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool degenerate_eigenspace_matching_is_basis_invariant` | Sprawdza obrót bazy, utratę kierunku i różnicę między podprzestrzeniami. |
+| `backends/fem/cpu/mfem/interactions/anisotropy_uniaxial.cpp` | `void compute_uniaxial_anisotropy_field` | Oblicza pole anizotropii czwartego rzędu użyte w teście równikowym. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `refine_autonomous_phase_jvp` | Sprawdza pochodną w kierunku fazy względem niezależnej różnicy centralnej z uwzględnieniem znoszenia składowych wymiany. |
 | `crates/fullmag-runner/src/native_fem/floquet_hill.rs` | `decode_floquet_spectrum` | Sprawdza rozmiar widma, siatkę, pracę operatora, residua, pary wykładników i mnożników oraz zgodność fazy w zapisanym podzbiorze widma. |
 | `crates/fullmag-runner/src/native_fem/floquet_hill.rs` | `native_spectrum_must_bind_the_requested_grid_band_and_multipliers` | Odrzuca brak fazy w pełnym widmie HBM i sprzeczne odległości od jedności. W TW odróżnia wstęgę centralną od pozostałych. |
@@ -779,6 +1026,7 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `prepare_periodic_cell_bloch` | Waliduje signed Q względem translacji period-pair i składa dyskretne nodalne P1 C(Q)^H K C(Q) oraz wybraną masę. |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `evaluate_periodic_cell_bloch` | Dołącza Blochową wymianę i wariację lokalnego pola do zespolonego zaburzenia każdej fazy. |
 | `backends/fem/cpu/mfem/interactions/local_anisotropy_jacobian.hpp` | `add_uniaxial_anisotropy_jacobian`, `add_cubic_anisotropy_jacobian` | Obliczają pochodne pól węzłowych używane przez relaksację i operator Floqueta. |
+| `backends/fem/tests/frequency_domain/autonomous_orbit_abi_contract.cpp` | `void verify_larmor_exchange_spectrum` | Porównuje osiem wykładników w strefie głównej i odpowiadające im mnożniki z analitycznym widmem wymiany P1 na czworościanie. |
 | `backends/fem/tests/frequency_domain/periodic_orbit_field_contract.cpp` | `main` | Sprawdza skalowanie zespolonej pochodnej względem niezależnej próby różnicowej i spójność osi anizotropii. |
 | `backends/fem/src/frequency_domain/driven_orbit_abi.cpp` | `fullmag_fem_backend_trace_driven_orbit_v1` | Rozwija zredukowane klasy periodyczne do pełnej, Γ-seam-equal orbity źródłowej. |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.hpp` | `FemOrbitField` | Ewaluuje aktualne pole efektywne modelu źródłowego FEM. |
@@ -809,12 +1057,12 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py` | `test_checker_rejects_the_three_audited_demag_operator_scale_mutations` | Odrzuca niezależnie obliczone mutacje skali operatora 0, -1 i 2 oraz weryfikuje częstość punktu źródłowego. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `larmor_phase_vector_requires_connection_subtraction` | Sprawdza transport wektora fazowego z poprawnym i odwróconym znakiem koneksji oraz mnożniki przy dwóch kątach. |
 | `backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp` | `void test_periodic_demag_weak_form` | Sprawdza przyrost pola P1 i P2 z dokładnych całek elementowych dla Γ, małego Q i obu znaków Q. |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `FloquetHillStatus solve_dense_spectrum` | Rozdziela widmo niezerowego Q od sprzężonej kopii w rzeczywistej macierzy i sprawdza każdą parę na pierwotnym operatorze. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `FloquetHillStatus solve_dense_spectrum` | Rozdziela sprzężone kopie dla niezerowego Q, weryfikuje pary na pierwotnym operatorze i sprawdza krotność wokół fazy 2C. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `near_gamma_preserves_signed_complex_bloch_exponents` | Sprawdza oba wykładniki dla analitycznego zespolonego pola przy małych dodatnich i ujemnych Q. |
 | `crates/fullmag-runner/src/orbit_branch.rs` | `phase_samples_sha256` | Wiąże punkt kontynuacji z próbkami namagnesowania za pomocą SHA-256. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma` | Sprawdza blok Jordana w Γ, odrzuca błędną pochodną wymiany w kierunku fazy i zachowuje surowe wykładniki dla niezerowego Q. |
 | `backends/fem/src/frequency_domain/floquet_hill_abi.cpp` | `fullmag_fem_backend_solve_dc_floquet_hill_v1` | Wiąże perturbacje z prądem wybranego punktu i jawnym momentem LLGS. |
-| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `auto_oscillator_checks_full_llgs_before_linearizing` | Sprawdza kierunek fazowy, znak wzrostu przy minimum prądu oraz błędną pochodną momentu. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `auto_oscillator_checks_full_llgs_before_linearizing` | Sprawdza kierunek fazowy, współistnienie dwóch mnożników przy minimum prądu CPP, zmianę znaku wzrostu oraz błędną pochodną momentu. |
 | `examples/validation/check_fem_autonomous_2c_floquet.py` | `reference_spectrum` | Porównuje niezależny jakobian w obracającym się układzie z całkowaniem przez okres dla jednorodnej orbity osiowej. |
 | `packages/fullmag-py/tests/test_fem_autonomous_2c_floquet_checker.py` | `test_cartesian_jacobian_includes_spin_efficiency_and_damping` | Weryfikuje analityczną pochodną momentu CPP i SOT krokiem zespolonym. |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `_dc_sample` | Weryfikuje położenie modu przesunięcia czasu w zwróconym widmie i określa znak wzrostu poprzecznego. |

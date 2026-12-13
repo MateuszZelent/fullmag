@@ -18,6 +18,7 @@ void fullmag_fem_set_handle_error(fullmag_fem_backend *handle, const std::string
 #if FULLMAG_HAS_MFEM_STACK && FULLMAG_FEM_WITH_SLEPC
 #include "cpu/frequency_domain/nonlinear/fem_orbit_field.hpp"
 #include "cpu/frequency_domain/nonlinear/floquet_hill.hpp"
+#include "cpu/mfem/interactions/effective_field.hpp"
 #include "cpu/mfem/runtime/interrupt.hpp"
 
 #include <cstdint>
@@ -460,6 +461,8 @@ static int solve_floquet_hill_impl(
             problem.field = {&workspace, nullptr, evaluate_volume_fields};
         } else {
             problem.field = {&workspace, evaluate_fem_fields};
+            problem.affine_2a_field = conservative &&
+                has_only_lumped_exchange_and_static_bias(context);
         }
         problem.fixed_q_bloch = periodic_cell_bloch;
         problem.periodic_cell_bloch = periodic_cell_bloch;
