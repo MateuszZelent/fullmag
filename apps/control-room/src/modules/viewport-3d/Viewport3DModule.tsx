@@ -49,6 +49,13 @@ import {
   type SemanticRenderTargetCatalog,
 } from "@/kernel/selection/semanticRenderTargetCatalog";
 import { WorkspaceRenderProfiler } from "@/kernel/performance/reactRenderProfiler";
+import {
+  extractWebGLContextHealth,
+  registerTestHookViewport3D,
+  waitForTwoAnimationFrames,
+  type Viewport3DCameraPoseInput,
+  type Viewport3DCameraSnapshot,
+} from "@/kernel/testing/installFullmagTestHooks";
 import { useObjectEditSelector } from "@/kernel/authoring/object-edit/useObjectEditSelector";
 import type { ModuleProps } from "@/kernel/types";
 import { AIRBOX_VISUALIZATION_TARGET, type VisualizationTargetRef } from "@/kernel/visualization/ObjectVisualizationController";
@@ -1903,6 +1910,7 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
     <section
       aria-label="3D viewport"
       className="fm-viewport-3d"
+      data-testid="viewport-3d"
       data-view-source={savedViewportActive ? "saved" : "current"}
       data-camera-position={sceneProps.cameraState.position.join(" ")}
       data-camera-projection={sceneProps.cameraProjection}
@@ -2287,6 +2295,13 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
             colouring={resolveViewport3DThumbnailColouring(sceneProps.fdmSettings)}
             slotId={slotId}
           />
+          <Viewport3DTestHooksBridge
+            cameraProjection={sceneProps.cameraProjection}
+            cameraState={sceneProps.cameraState}
+            onCameraPatch={onCameraPatch}
+            slotId={slotId}
+            tracker={sceneProps.tracker}
+          />
           <Viewport3DFrameCommitQueueProvider queue={visualizationFrameCommitQueue}>
           <Viewport3DScene
             {...sceneProps}
@@ -2495,6 +2510,167 @@ function Viewport3DThumbnailBridge({
       ),
     [getState, slotId],
   );
+  return null;
+}
+
+function Viewport3DTestHooksBridge({
+  cameraProjection,
+  cameraState,
+  onCameraPatch,
+  slotId,
+  tracker,
+}: {
+  cameraProjection: "perspective" | "orthographic";
+  cameraState: {
+    position: [number, number, number];
+    target: [number, number, number];
+    up: [number, number, number];
+  };
+  onCameraPatch: (
+    patch: NonNullable<VisualizationStatePatch["camera"]>,
+  ) => void;
+  slotId: string;
+  tracker: Viewport3DSceneProps["tracker"];
+}) {
+  const getState = useThree((state) => state.get);
+  const latestRef = useRef({
+    cameraProjection,
+    cameraState,
+    onCameraPatch,
+    tracker,
+  });
+  useEffect(() => {
+    latestRef.current = {
+      cameraProjection,
+      cameraState,
+      onCameraPatch,
+      tracker,
+    };
+  }, [cameraProjection, cameraState, onCameraPatch, tracker]);
+
+  useEffect(
+    () =>
+      registerTestHookViewport3D(slotId, {
+        getCamera: (): Viewport3DCameraSnapshot => {
+          const { camera, controls } = getState();
+          const current = latestRef.current;
+          const diagnostics =
+            typeof window !== "undefined"
+              ? window.__FULLMAG_READ_VIEWPORT_3D_CAMERA_CONTROLS__?.()
+              : undefined;
+          const position: [number, number, number] =
+            diagnostics?.cameraPosition ?? [
+              camera.position.x,
+              camera.position.y,
+              camera.position.z,
+            ];
+          const up: [number, number, number] =
+            diagnostics?.cameraUp ?? [camera.up.x, camera.up.y, camera.up.z];
+          const orbitTarget = (
+            controls as {
+              target?: { x: number; y: number; z: number };
+            } | null
+          )?.target;
+          const target: [number, number, number] =
+            diagnostics?.controlTarget ??
+            (orbitTarget
+              ? [orbitTarget.x, orbitTarget.y, orbitTarget.z]
+              : [...current.cameraState.target]);
+          const rawZoom = (camera as { zoom?: unknown }).zoom;
+          const zoom =
+            typeof rawZoom === "number" &&
+            Number.isFinite(rawZoom) &&
+            rawZoom > 0
+              ? rawZoom
+              : 1;
+          const projection = (camera as { isOrthographicCamera?: boolean })
+            .isOrthographicCamera
+            ? "orthographic"
+            : current.cameraProjection;
+          return {
+            position,
+            target,
+            up,
+            zoom,
+            projection,
+          };
+        },
+        setCamera: async (pose: Viewport3DCameraPoseInput): Promise<void> => {
+          const current = latestRef.current;
+          const position: [number, number, number] = [
+            pose.position[0],
+            pose.position[1],
+            pose.position[2],
+          ];
+          const target: [number, number, number] = [
+            pose.target[0],
+            pose.target[1],
+            pose.target[2],
+          ];
+          const up: [number, number, number] = pose.up
+            ? [pose.up[0], pose.up[1], pose.up[2]]
+            : [...current.cameraState.up];
+          const projection = pose.projection ?? current.cameraProjection;
+          const zoom =
+            typeof pose.zoom === "number" &&
+            Number.isFinite(pose.zoom) &&
+            pose.zoom > 0
+              ? pose.zoom
+              : undefined;
+
+          const stateBefore = getState();
+          current.onCameraPatch({
+            position,
+            target,
+            up,
+            projection,
+            ...(projection === "orthographic" &&
+            zoom !== undefined &&
+            stateBefore.size.height > 0
+              ? { orthographic_scale: stateBefore.size.height / zoom }
+              : {}),
+          });
+
+          const applyLiveCameraPose = () => {
+            const { camera, controls, invalidate } = getState();
+            camera.up.set(...up);
+            camera.position.set(...position);
+            if (zoom !== undefined && "zoom" in camera) {
+              (camera as { zoom: number }).zoom = zoom;
+            }
+            camera.lookAt(...target);
+            camera.updateProjectionMatrix();
+            const orbitControls = controls as {
+              target?: { set: (x: number, y: number, z: number) => void };
+              update?: () => void;
+            } | null;
+            if (orbitControls?.target?.set) {
+              orbitControls.target.set(...target);
+              orbitControls.update?.();
+            }
+            invalidate();
+            current.tracker.recordDirtyFrame("camera");
+          };
+
+          applyLiveCameraPose();
+          await waitForTwoAnimationFrames(
+            typeof window === "undefined" ? null : window,
+            applyLiveCameraPose,
+          );
+        },
+        getWebGLHealth: () => {
+          const { gl } = getState();
+          const rawContext =
+            gl.getContext?.() ??
+            gl.domElement?.getContext("webgl2") ??
+            gl.domElement?.getContext("webgl") ??
+            null;
+          return extractWebGLContextHealth(rawContext);
+        },
+      }),
+    [getState, slotId],
+  );
+
   return null;
 }
 

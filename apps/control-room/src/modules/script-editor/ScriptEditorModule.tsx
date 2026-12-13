@@ -47,6 +47,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { isScriptCursorSelectionKind } from "@/kernel/selection/selectionTypes";
+import { registerTestHookCodeMirrorView } from "@/kernel/testing/installFullmagTestHooks";
 import type { ModuleProps } from "@/kernel/types";
 import { Button } from "@/shared/ui/Button";
 import { cn } from "@/shared/utils/className";
@@ -326,6 +327,8 @@ function buildEditorExtensions(
 
 export function ScriptEditorModule({
   kernel,
+  moduleId,
+  slotId,
   hostActions,
   onCursorChange,
   className,
@@ -639,6 +642,16 @@ export function ScriptEditorModule({
       view.destroy();
     };
   }, []);
+
+  useEffect(() => {
+    const view = editorViewRef.current;
+    if (!view) return;
+    return registerTestHookCodeMirrorView(
+      slotId ?? "script-editor",
+      view,
+      [moduleId ?? "script-editor", "script-editor"],
+    );
+  }, [moduleId, slotId]);
 
   // Sync external buffer updates (atomic inspector.patch queue, hydration, surgical patches) into CM6.
   useEffect(() => {
