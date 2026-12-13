@@ -349,6 +349,7 @@
       "sources": [
         "mode-matching",
         "mode-overlap",
+        "mode-members",
         "mode-cluster",
         "polarization-test"
       ]
@@ -1330,7 +1331,7 @@
       "id": "polarization-test",
       "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
       "symbol": "bool periodic_cell_refinement_preserves_polarization_under_time_rescaling",
-      "responsibility": "Sprawdza przypisanie obu polaryzacji między obcięciami 2 i 3 przy dwóch skalach czasu."
+      "responsibility": "Sprawdza przypisanie polaryzacji przy jednym i dwóch żądanych modach dla czterech skal czasu."
     },
     {
       "id": "mode-matching",
@@ -1343,6 +1344,12 @@
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
       "symbol": "double fixed_q_vector_mismatch",
       "responsibility": "Mierzy różnicę kierunków po wyrównaniu indeksów harmonicznych na wspólnym paśmie."
+    },
+    {
+      "id": "mode-members",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "fixed_q_spectral_cluster_indices",
+      "responsibility": "Grupuje zespolone wykładniki w skali częstości orbity niezależnie od progu oceny znaku wzrostu."
     },
     {
       "id": "mode-cluster",

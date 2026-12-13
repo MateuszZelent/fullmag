@@ -557,6 +557,14 @@ jednostek z miarą kierunku. W TW przy ustalonym $Q$ dopuszczamy jedynie
 $\ell=0$. Dla HBM w skończonym obszarze o przypisaniu decyduje sama
 odległość wykładników w strefie głównej.
 
+Szerokość grupy zespolonych wykładników przy porównaniu podprzestrzeni
+wynosi $10^{-8}\omega_p$. Również w końcowym teście zbieżności różnicę
+wykładników dzielimy przez $\omega_p$. Dotyczy to każdej dodatniej
+częstości. Dolna granica $1\,\mathrm{s^{-1}}$ w skali oceny znaku wzrostu
+służy do porządkowania bliskich części rzeczywistych i do określenia
+rozdzielczości ich znaku. Przy równych częściach rzeczywistych różne
+częstości mogą nadal odpowiadać dwóm rozdzielonym polaryzacjom.
+
 Po wyrównaniu indeksów harmonicznych i ograniczeniu do wspólnego pasma
 dla pojedynczego modu $d_{ij}$ jest równe jedności pomniejszonej o moduł
 iloczynu skalarnego unormowanych wektorów. Dla wielokrotnej wartości
@@ -802,8 +810,18 @@ W drugiej polaryzacji część urojona zmienia znak w przeciwnym kierunku.
 Obie polaryzacje zanikają w tym samym tempie. Zbiór wykładników pozostaje
 taki sam, a względna różnica dla każdej zachowanej polaryzacji wynosi
 $2u_0/(1+\alpha^2)\simeq 2{,}99880048\cdot10^{-6}$.
-Test wymaga tego wyniku dla $\omega_p=1$ i $10^9\,\mathrm{s^{-1}}$
-przy tym samym stosunku $\omega_p/\gamma_0=1\,\mathrm{A\,m^{-1}}$.
+Przy żądaniu obu modów test wymaga tego wyniku dla $\omega_p$ równego
+kolejno $10^{-3}$, $0{,}5$, $1$ i $10^9\,\mathrm{s^{-1}}$ przy tym samym
+stosunku $\omega_p/\gamma_0=1\,\mathrm{A\,m^{-1}}$.
+
+Przy żądaniu jednego modu w obu obcięciach pierwszeństwo ma ujemna
+część urojona. Zmiana polaryzacji daje wtedy $d_{ij}=1$. Solver powinien
+odrzucić certyfikat w każdej z czterech skal czasu. Dla
+$\omega_p=10^{-3}\,\mathrm{s^{-1}}$ odległość obu wykładników wynosi
+około $3\cdot10^{-9}\,\mathrm{s^{-1}}$, czyli około 300 razy więcej
+niż szerokość grupy $10^{-11}\,\mathrm{s^{-1}}$. Przyjęcie stałego
+progu $10^{-8}\,\mathrm{s^{-1}}$ połączyłoby obie polaryzacje.
+Porównanie całych płaszczyzn pominęłoby utratę wybranego kierunku.
 
 Druga część testu powtarza układ dla dwóch niezależnych spinów.
 Każdy z dwóch wykładników ma wówczas krotność dwa. Przy żądaniu
@@ -988,9 +1006,10 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `backends/fem/src/frequency_domain/floquet_hill_abi.cpp` | `static int solve_floquet_hill_impl` | Włącza dokładną różnicę pola afinicznego wyłącznie dla skończonego HBM 2A. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `bool assemble_tangent_generators` | Oblicza pochodną pola oraz momentu Gilberta w bazie stycznej do orbity. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `void retain_independent_gamma_modes` | Sprawdza niezależność rzutów wektorów własnych po wyrównaniu replik w punkcie Γ. |
-| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool periodic_cell_refinement_preserves_polarization_under_time_rescaling` | Sprawdza przypisanie obu polaryzacji między obcięciami 2 i 3 przy dwóch skalach czasu. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool periodic_cell_refinement_preserves_polarization_under_time_rescaling` | Sprawdza przypisanie polaryzacji przy jednym i dwóch żądanych modach dla czterech skal czasu. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `minimum_cost_spectrum_matching` | Dopasowuje mody między kolejnymi obcięciami Hilla z zachowaniem przypisania jeden do jednego. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double fixed_q_vector_mismatch` | Mierzy różnicę kierunków po wyrównaniu indeksów harmonicznych na wspólnym paśmie. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `fixed_q_spectral_cluster_indices` | Grupuje zespolone wykładniki w skali częstości orbity niezależnie od progu oceny znaku wzrostu. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double fixed_q_degenerate_cluster_mismatch` | Sprawdza wspólne pasmo i zachowanie wymiaru grupy zdegenerowanych modów. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double basis_invariant_subspace_mismatch` | Oblicza błąd między podprzestrzeniami na podstawie iloczynów skalarnych baz ortonormalnych. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool degenerate_eigenspace_matching_is_basis_invariant` | Sprawdza obrót bazy, utratę kierunku i różnicę między podprzestrzeniami. |

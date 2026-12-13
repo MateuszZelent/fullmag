@@ -939,7 +939,6 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
     problem.spin_count = 1u;
     problem.phase_count = phases.size();
     problem.hill_harmonics = 2u;
-    problem.num_exponents = 2u;
     problem.phase_rad = phases.data();
     problem.orbit_m_aos = orbit.data();
     problem.alpha_by_spin = &alpha;
@@ -971,9 +970,29 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
             }
             return true;
         }};
-    for (double omega : {1.0, 1.0e9}) {
+    bool passed = true;
+    for (double omega : {1.0e-3, 0.5, 1.0, 1.0e9}) {
         problem.angular_frequency_rad_s = omega;
         problem.gamma0_m_per_a_s = omega;
+        // The real growth rates tie. With one requested line the negative
+        // frequency wins in both bands but changes polarization. The other
+        // frequency is separated by nearly 300 spectral tolerances, even
+        // when the gap in SI units falls below 1e-8 per second.
+        problem.num_exponents = 1u;
+        FloquetHillResult single{};
+        std::array<char, 512> single_error{};
+        const auto single_status = solve_floquet_hill(
+            problem, &single, single_error.data(), single_error.size());
+        std::printf("Polarization cutoff omega=%.2e refinement=%.12e certified=%d\n",
+                    omega, single.spectrum_refinement_relative_error,
+                    static_cast<int>(single.certified));
+        if (!check(single_status == FloquetHillStatus::convergence_rejected &&
+                   !single.certified && single.spectrum_refinement_relative_error > 0.99999,
+                   "a growth tie cannot admit the other circular polarization below the cutoff")) {
+            report_diagnostics("2B polarization cutoff", single_status, single, single_error.data());
+            passed = false;
+        }
+        problem.num_exponents = 2u;
         FloquetHillResult result{};
         std::array<char, 512> error{};
         const auto status = solve_floquet_hill(problem, &result, error.data(), error.size());
@@ -985,7 +1004,8 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
                    std::abs(result.spectrum_refinement_relative_error - 2.0 * scaled_bias) < 1.e-11,
                    "time rescaling must preserve the periodic-cell polarization match")) {
             report_diagnostics("2B polarization crossing", status, result, error.data());
-            return false;
+            passed = false;
+            continue;
         }
         for (const double sign : {-1.0, 1.0}) {
             const C expected(-alpha * scaled_bias, sign * scaled_bias);
@@ -1031,7 +1051,7 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
             return false;
         }
     }
-    return true;
+    return passed;
 }
 
 bool near_gamma_preserves_signed_complex_bloch_exponents()
