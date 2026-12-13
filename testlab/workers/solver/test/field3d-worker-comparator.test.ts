@@ -1,0 +1,668 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import type { WorkerCompleteAttemptRequest } from "@testlab/contracts";
+import {
+  createSolverRunnerLoop,
+  ProcessSolverTargetAdapter,
+} from "../dist/index.js";
+
+function vortexField(
+  xRel: number,
+  yRel: number,
+  zRel: number,
+  polarity = 1.0,
+  chirality = 1.0,
+): [number, number, number] {
+  const coreR = 10.0e-9;
+  const r2 = xRel * xRel + yRel * yRel;
+  const denom = r2 + coreR * coreR;
+  const mx = (chirality * (-2.0 * coreR * yRel)) / denom;
+  const my = (chirality * (2.0 * coreR * xRel)) / denom;
+  const mz = (polarity * (coreR * coreR - r2)) / denom;
+  const twist = 0.04 * (zRel / 2.5e-9) * (r2 / denom);
+  const ct = Math.cos(twist);
+  const st = Math.sin(twist);
+  const rx = mx * ct - my * st;
+  const ry = mx * st + my * ct;
+  const norm = Math.hypot(rx, ry, mz);
+  return [rx / norm, ry / norm, mz / norm];
+}
+
+function makeVortexOvf2Binary8(params: {
+  nx: number;
+  ny: number;
+  nz: number;
+  lx: number;
+  ly: number;
+  lz: number;
+  origin?: [number, number, number];
+  polarity?: number;
+  chirality?: number;
+}): Buffer {
+  const { nx, ny, nz, lx, ly, lz } = params;
+  const [ox, oy, oz] = params.origin ?? [0.0, 0.0, 0.0];
+  const dx = lx / nx;
+  const dy = ly / ny;
+  const dz = lz / nz;
+  const cx = ox + 0.5 * lx;
+  const cy = oy + 0.5 * ly;
+  const cz = oz + 0.5 * lz;
+  const totalCells = nx * ny * nz;
+
+  const header = [
+    "# OOMMF OVF 2.0",
+    "# Segment count: 1",
+    "# Begin: Segment",
+    "# Begin: Header",
+    "# Title: m",
+    "# meshtype: rectangular",
+    "# meshunit: m",
+    `# xmin: ${ox}`,
+    `# ymin: ${oy}`,
+    `# zmin: ${oz}`,
+    `# xmax: ${ox + lx}`,
+    `# ymax: ${oy + ly}`,
+    `# zmax: ${oz + lz}`,
+    `# xbase: ${ox + 0.5 * dx}`,
+    `# ybase: ${oy + 0.5 * dy}`,
+    `# zbase: ${oz + 0.5 * dz}`,
+    "# valuedim: 3",
+    "# valuelabels: m_x m_y m_z",
+    "# valueunits: 1 1 1",
+    `# xnodes: ${nx}`,
+    `# ynodes: ${ny}`,
+    `# znodes: ${nz}`,
+    `# xstepsize: ${dx}`,
+    `# ystepsize: ${dy}`,
+    `# zstepsize: ${dz}`,
+    "# End: Header",
+    "# Begin: Data Binary 8",
+    "",
+  ].join("\n");
+
+  const headerBuf = Buffer.from(header, "utf8");
+  const payload = Buffer.alloc(8 * (1 + totalCells * 3));
+  payload.writeDoubleLE(123456789012345.0, 0);
+  let offset = 8;
+  for (let iz = 0; iz < nz; iz += 1) {
+    const z = oz + (iz + 0.5) * dz;
+    for (let iy = 0; iy < ny; iy += 1) {
+      const y = oy + (iy + 0.5) * dy;
+      for (let ix = 0; ix < nx; ix += 1) {
+        const x = ox + (ix + 0.5) * dx;
+        const [mx, my, mz] = vortexField(
+          x - cx,
+          y - cy,
+          z - cz,
+          params.polarity ?? 1.0,
+          params.chirality ?? 1.0,
+        );
+        payload.writeDoubleLE(mx, offset);
+        payload.writeDoubleLE(my, offset + 8);
+        payload.writeDoubleLE(mz, offset + 16);
+        offset += 24;
+      }
+    }
+  }
+  const trailer = Buffer.from("\n# End: Data Binary 8\n# End: Segment\n", "utf8");
+  return Buffer.concat([headerBuf, payload, trailer]);
+}
+
+function buildFemVortexScenarioScript(polarity = 1.0, chirality = 1.0): string {
+  return [
+    "import hashlib, json, math, os, struct, zlib",
+    "from pathlib import Path",
+    "",
+    "out_dir = Path(os.environ['TESTLAB_OUTPUT_DIR']).resolve()",
+    "scratch_dir = Path(os.environ['TESTLAB_SCRATCH_DIR']).resolve()",
+    "stage_dir = scratch_dir / 'stage_0000'",
+    "art_dir = stage_dir / 'artifacts'",
+    "m_zarr = art_dir / 'fields' / 'm.zarr'",
+    "m_zarr.mkdir(parents=True, exist_ok=True)",
+    "",
+    "nx, ny, nz = 20, 10, 2",
+    "lx, ly, lz = 40.0e-9, 20.0e-9, 5.0e-9",
+    "dx, dy, dz = lx / nx, ly / ny, lz / nz",
+    "x0, y0, z0 = -0.5 * lx, -0.5 * ly, -0.5 * lz",
+    "",
+    "nodes = []",
+    "idx_map = {}",
+    "for iz in range(nz + 1):",
+    "    for iy in range(ny + 1):",
+    "        for ix in range(nx + 1):",
+    "            idx_map[(ix, iy, iz)] = len(nodes)",
+    "            nodes.append([x0 + ix * dx, y0 + iy * dy, z0 + iz * dz])",
+    "",
+    "cell_types, cell_offsets, cell_nodes, mesh_parts, markers = [], [0], [], [], []",
+    "def add_tet(verts, mk, part):",
+    "    cell_types.append('tet4')",
+    "    cell_nodes.extend(verts)",
+    "    cell_offsets.append(len(cell_nodes))",
+    "    markers.append(mk)",
+    "    mesh_parts.append(part)",
+    "",
+    "for iz in range(nz):",
+    "    for iy in range(ny):",
+    "        for ix in range(nx):",
+    "            v000 = idx_map[(ix, iy, iz)]",
+    "            v100 = idx_map[(ix + 1, iy, iz)]",
+    "            v110 = idx_map[(ix + 1, iy + 1, iz)]",
+    "            v010 = idx_map[(ix, iy + 1, iz)]",
+    "            v001 = idx_map[(ix, iy, iz + 1)]",
+    "            v101 = idx_map[(ix + 1, iy, iz + 1)]",
+    "            v111 = idx_map[(ix + 1, iy + 1, iz + 1)]",
+    "            v011 = idx_map[(ix, iy + 1, iz + 1)]",
+    "            add_tet([v000, v100, v010, v001], 1, 'magnetic')",
+    "            add_tet([v100, v110, v010, v111], 1, 'magnetic')",
+    "            add_tet([v100, v010, v001, v111], 1, 'magnetic')",
+    "            add_tet([v100, v001, v101, v111], 1, 'magnetic')",
+    "            add_tet([v010, v001, v111, v011], 1, 'magnetic')",
+    "",
+    "mag_nodes = len(nodes)",
+    "nodes.extend([[120e-9, 0.0, 0.0], [0.0, 60e-9, 0.0], [0.0, 0.0, 20e-9], [0.0, 0.0, -20e-9]])",
+    "add_tet([mag_nodes, mag_nodes + 1, mag_nodes + 2, mag_nodes + 3], 0, 'far_air')",
+    "",
+    "n_elems = len(markers)",
+    "payload = {",
+    "    'nodes': nodes,",
+    "    'cells': {",
+    "        'types': cell_types,",
+    "        'offsets': cell_offsets,",
+    "        'nodes': cell_nodes,",
+    "        'global_ordinals': list(range(n_elems)),",
+    "        'mesh_parts': mesh_parts,",
+    "    },",
+    "    'element_markers': markers,",
+    "    'facets': {'types': [], 'roles': [], 'offsets': [0], 'nodes': [], 'global_ordinals': []},",
+    "    'boundary_markers': [],",
+    "    'periodic_boundary_pairs': [],",
+    "    'periodic_node_pairs': [],",
+    "}",
+    "enc = json.dumps(payload, separators=(',', ':'), ensure_ascii=False)",
+    "fp = 'sha256:' + hashlib.sha256(b'fullmag:fem-mesh-topology-fingerprint:v2' + enc.encode()).hexdigest()",
+    "mesh_doc = dict(payload, mesh_name='fem_vortex', topology_fingerprint=fp, region_ms_by_marker={'0': 0.0, '1': 8e5})",
+    "(stage_dir / 'fem_mesh_ir.json').write_text(json.dumps(mesh_doc))",
+    "meta = {",
+    "    'status': 'completed',",
+    "    'mesh': {'topology_fingerprint': fp, 'node_count': len(nodes), 'element_count': n_elems},",
+    "    'artifact_layout': {'backend': 'fem', 'fe_order': 1, 'topology_fingerprint': fp, 'n_nodes': len(nodes), 'n_elements': n_elems},",
+    "}",
+    "(art_dir / 'metadata.json').write_text(json.dumps(meta))",
+    "",
+    `polarity = ${polarity}`,
+    `chirality = ${chirality}`,
+    "core_r = 10.0e-9",
+    "xs, ys, zs = [], [], []",
+    "for i, (px, py, pz) in enumerate(nodes):",
+    "    if i >= mag_nodes:",
+    "        xs.append(0.0); ys.append(0.0); zs.append(0.0)",
+    "        continue",
+    "    r2 = px * px + py * py",
+    "    denom = r2 + core_r * core_r",
+    "    mx = chirality * (-2.0 * core_r * py) / denom",
+    "    my = chirality * (2.0 * core_r * px) / denom",
+    "    mz = polarity * (core_r * core_r - r2) / denom",
+    "    tw = 0.04 * (pz / 2.5e-9) * (r2 / denom)",
+    "    rx = mx * math.cos(tw) - my * math.sin(tw)",
+    "    ry = mx * math.sin(tw) + my * math.cos(tw)",
+    "    nrm = math.hypot(rx, ry, mz)",
+    "    xs.append(rx / nrm); ys.append(ry / nrm); zs.append(mz / nrm)",
+    "",
+    "(m_zarr / '.zattrs').write_text(json.dumps({'observable': 'm', 'unit': '1', 'axes': ['sample', 'component', 'cell'], 'component_order': ['x', 'y', 'z'], 'storage_layout': 'soa_component_major'}))",
+    "(m_zarr / '.zarray').write_text(json.dumps({'zarr_format': 2, 'shape': [1, 3, len(nodes)], 'chunks': [1, 3, len(nodes)], 'dtype': '<f8', 'compressor': {'id': 'zlib', 'level': 6}, 'filters': None, 'order': 'C', 'dimension_separator': '.'}))",
+    "(m_zarr / '0.0.0').write_bytes(zlib.compress(struct.pack(f'<{3 * len(nodes)}d', *(xs + ys + zs))))",
+    "(out_dir / 'observables.json').write_text(json.dumps({'mx_final': 0.0, 'my_final': 0.0, 'mz_final': 0.1}))",
+    "(out_dir / 'fullmag_execution.json').write_text(json.dumps({'run_id': 'run-fem-field3d-1', 'target_execution_id': 'run-fem-field3d-1', 'resolved_lane': 'fem_cpu', 'resolved_solver_spec': {'engine': 'fullmag', 'discretization': 'fem', 'device': 'cpu', 'precision': 'double'}, 'fidelity_status': 'verified', 'fidelity_checks': []}))",
+  ].join("\n");
+}
+
+test("ProcessSolverTargetAdapter invokes fullmagvalid_field3d when field3d.close is present (local oracle-ovf-cache, Hub download fallback, and package reference OVF)", async () => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "fmv-worker-field3d-"));
+  const cacheDir = path.join(tmpRoot, "oracle-ovf-cache");
+  mkdirSync(cacheDir, { recursive: true });
+
+  const mx3CacheHit = "SetGridsize(40, 20, 5)\nSetCellsize(1e-9, 1e-9, 1e-9)\n// local cache hit\n";
+  const mx3CacheHitSha = createHash("sha256").update(mx3CacheHit, "utf8").digest("hex");
+
+  const mx3HubDownload = "SetGridsize(40, 20, 5)\nSetCellsize(1e-9, 1e-9, 1e-9)\n// hub download\n";
+  const mx3HubDownloadSha = createHash("sha256").update(mx3HubDownload, "utf8").digest("hex");
+
+  const refOvfBuf = makeVortexOvf2Binary8({
+    nx: 40,
+    ny: 20,
+    nz: 5,
+    lx: 40.0e-9,
+    ly: 20.0e-9,
+    lz: 5.0e-9,
+    origin: [0.0, 0.0, 0.0],
+  });
+  const refOvfSha = createHash("sha256").update(refOvfBuf).digest("hex");
+
+  // Populate ONLY mx3CacheHit in local oracle-ovf-cache; leave mx3HubDownload absent so worker must fetch from Hub!
+  const localCachedOvf = path.join(cacheDir, mx3CacheHitSha, "final_m.ovf");
+  mkdirSync(path.dirname(localCachedOvf), { recursive: true });
+  writeFileSync(localCachedOvf, refOvfBuf);
+
+  const uploadedByAttempt = new Map<string, Map<string, Buffer>>();
+  const completions = new Map<string, WorkerCompleteAttemptRequest>();
+  let hubOvfDownloadCount = 0;
+
+  type AttemptCase = {
+    attemptId: string;
+    scenarioId: string;
+    pkgSha: string;
+    assertions: unknown[];
+    inputs?: Array<{ path: string; sha256: string }>;
+  };
+
+  const queue: AttemptCase[] = [
+    {
+      attemptId: "att_local_cache",
+      scenarioId: "sc-local-ovf-cache",
+      pkgSha: "1".repeat(64),
+      assertions: [
+        {
+          assertion_id: "f3d_vortex",
+          kind: "field3d.close",
+          quantity: "m",
+          baseline_source: "oracle_mumax3",
+          invariance: "none",
+          interior_margin_cells: 2.0,
+        },
+      ],
+    },
+    {
+      attemptId: "att_hub_download",
+      scenarioId: "sc-hub-ovf-download",
+      pkgSha: "2".repeat(64),
+      assertions: [
+        {
+          assertion_id: "f3d_strict_fail",
+          kind: "field3d.close",
+          quantity: "m",
+          baseline_source: "oracle_mumax3",
+          invariance: "none",
+          interior_margin_cells: 2.0,
+        },
+        {
+          assertion_id: "f3d_discrete_pass",
+          kind: "field3d.close",
+          quantity: "m",
+          baseline_source: "oracle_mumax3",
+          invariance: "discrete_group",
+          interior_margin_cells: 2.0,
+        },
+      ],
+    },
+    {
+      attemptId: "att_pkg_ref",
+      scenarioId: "sc-pkg-analytic-ovf",
+      pkgSha: "3".repeat(64),
+      inputs: [{ path: "references/analytic_vortex.ovf", sha256: refOvfSha }],
+      assertions: [
+        {
+          assertion_id: "f3d_analytic",
+          kind: "field3d.close",
+          quantity: "m",
+          baseline_source: "analytical",
+          invariance: "none",
+          interior_margin_cells: 2.0,
+        },
+      ],
+    },
+  ];
+
+  // Build a text OVF for package string transport test (`pkg.files` carries UTF-8 text files)
+  const textOvfLines = [
+    "# OOMMF OVF 2.0",
+    "# Segment count: 1",
+    "# Begin: Segment",
+    "# Begin: Header",
+    "# Title: m",
+    "# meshtype: rectangular",
+    "# meshunit: nm",
+    "# xmin: 0",
+    "# ymin: 0",
+    "# zmin: 0",
+    "# xmax: 40",
+    "# ymax: 20",
+    "# zmax: 5",
+    "# valuedim: 3",
+    "# valuelabels: m_x m_y m_z",
+    "# valueunits: 1 1 1",
+    "# xnodes: 40",
+    "# ynodes: 20",
+    "# znodes: 5",
+    "# xstepsize: 1",
+    "# ystepsize: 1",
+    "# zstepsize: 1",
+    "# End: Header",
+    "# Begin: Data Text",
+  ];
+  for (let iz = 0; iz < 5; iz += 1) {
+    const z = (iz + 0.5) * 1e-9 - 2.5e-9;
+    for (let iy = 0; iy < 20; iy += 1) {
+      const y = (iy + 0.5) * 1e-9 - 10e-9;
+      for (let ix = 0; ix < 40; ix += 1) {
+        const x = (ix + 0.5) * 1e-9 - 20e-9;
+        const [mx, my, mz] = vortexField(x, y, z);
+        textOvfLines.push(`${mx} ${my} ${mz}`);
+      }
+    }
+  }
+  textOvfLines.push("# End: Data Text", "# End: Segment", "");
+  const textOvfContent = textOvfLines.join("\n");
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    const rawBody = Buffer.concat(chunks);
+
+    if (req.method === "POST" && url.pathname === "/api/workers/register") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ worker: { worker_id: "w-field3d" } }));
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/workers/claim") {
+      const next = queue.shift();
+      if (!next) {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          assignment: {
+            attempt_id: next.attemptId,
+            lab_run_id: `run_${next.attemptId}`,
+            scenario_id: next.scenarioId,
+            version_id: "v1",
+            mode: "solver_headless",
+            ui_scope: null,
+            environment: {
+              environment_id: "env-local",
+              label: "Local",
+              worker_type: "runner-solver",
+              capabilities: ["python3", "cpu"],
+            },
+            requested_profile: "fullmag-fem-cpu",
+            requested_solver_spec: {
+              engine: "fullmag",
+              discretization: "fem",
+              device: "cpu",
+              precision: "double",
+            },
+            timeout_s: 30,
+            manifest: {
+              schema_version: "testlab/v1",
+              scenario_id: next.scenarioId,
+              title: "Field3D Comparator Test",
+              mode: "solver_headless",
+              entrypoint: "scenario.py",
+              target: "local",
+              profile: "fullmag-fem-cpu",
+              timeout_s: 30,
+              inputs: next.inputs ?? [],
+              steps: [{ step_id: "s1", action: "Run" }],
+              assertions: next.assertions,
+            },
+            manifest_yaml: "",
+            package_sha256: next.pkgSha,
+            layout: "flat",
+            required_resources: ["solver_compute"],
+            lease_token: "lease_tok",
+            lease_generation: 1,
+            lease_expires_at: new Date(Date.now() + 120_000).toISOString(),
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && url.pathname.startsWith("/api/workers/packages/")) {
+      if (url.pathname.endsWith("1".repeat(64))) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            package: {
+              package_sha256: "1".repeat(64),
+              files: {
+                "scenario.py": buildFemVortexScenarioScript(1.0, 1.0),
+                "reference.mx3": mx3CacheHit,
+              },
+            },
+          }),
+        );
+        return;
+      }
+      if (url.pathname.endsWith("2".repeat(64))) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            package: {
+              package_sha256: "2".repeat(64),
+              files: {
+                // Opposite polarity & chirality to verify discrete_group vs none in multi-assertion report
+                "scenario.py": buildFemVortexScenarioScript(-1.0, -1.0),
+                "reference.mx3": mx3HubDownload,
+              },
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          package: {
+            package_sha256: "3".repeat(64),
+            files: {
+              "scenario.py": buildFemVortexScenarioScript(1.0, 1.0),
+              "references/analytic_vortex.ovf": textOvfContent,
+            },
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/api/studies/sc-hub-ovf-download/oracle-reference") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          scenario_id: "sc-hub-ovf-download",
+          version_id: "v1",
+          script_sha256: mx3HubDownloadSha,
+          found: true,
+          lab_run_id: "run_oracle_99",
+          attempt_id: "att_oracle_99",
+          status: "completed",
+          verdict: "passed",
+          observables: {},
+          observable_artifact: null,
+          ovf_summary: {
+            file: "final_m.ovf",
+            sha256: refOvfSha,
+            format: "Binary 8",
+            valuedim: 3,
+            grid_nodes: [40, 20, 5],
+            cell_size_m: [1e-9, 1e-9, 1e-9],
+            total_cells: 4000,
+            active_cells: 4000,
+            active_fraction: 1,
+            ovf_masked_geometry: false,
+            ovf_mx_final: 0,
+            ovf_my_final: 0,
+            ovf_mz_final: 0,
+            ovf_m_norm_final: 0,
+            ovf_grid_mx_final: 0,
+            ovf_grid_my_final: 0,
+            ovf_grid_mz_final: 0,
+            ovf_m_rms_x: 0,
+            ovf_m_rms_y: 0,
+            ovf_m_rms_z: 0,
+            ovf_m_norm_max_err: 0,
+          },
+          inflight_run: null,
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/api/attempts/att_oracle_99/artifacts/final_m.ovf") {
+      hubOvfDownloadCount += 1;
+      res.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": refOvfBuf.length,
+        ETag: `"${refOvfSha}"`,
+      });
+      res.end(refOvfBuf);
+      return;
+    }
+
+    const streamMatch = url.pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/artifacts-stream$/);
+    if (req.method === "PUT" && streamMatch) {
+      const attemptId = decodeURIComponent(streamMatch[1]!);
+      const relPath = url.searchParams.get("path") ?? "";
+      if (!uploadedByAttempt.has(attemptId)) uploadedByAttempt.set(attemptId, new Map());
+      uploadedByAttempt.get(attemptId)!.set(relPath, rawBody);
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          artifact: {
+            artifact_id: `art_${relPath}`,
+            attempt_id: attemptId,
+            relative_path: relPath,
+            size_bytes: rawBody.length,
+            sha256: createHash("sha256").update(rawBody).digest("hex"),
+          },
+        }),
+      );
+      return;
+    }
+    const artMatch = url.pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/artifacts$/);
+    if (req.method === "POST" && artMatch) {
+      const attemptId = decodeURIComponent(artMatch[1]!);
+      const parsed = JSON.parse(rawBody.toString("utf8")) as {
+        relative_path: string;
+        content_base64: string;
+      };
+      if (!uploadedByAttempt.has(attemptId)) uploadedByAttempt.set(attemptId, new Map());
+      uploadedByAttempt
+        .get(attemptId)!
+        .set(parsed.relative_path, Buffer.from(parsed.content_base64, "base64"));
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ artifact: { relative_path: parsed.relative_path } }));
+      return;
+    }
+    const completeMatch = url.pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/complete$/);
+    if (req.method === "POST" && completeMatch) {
+      const attemptId = decodeURIComponent(completeMatch[1]!);
+      completions.set(attemptId, JSON.parse(rawBody.toString("utf8")) as WorkerCompleteAttemptRequest);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ run: { lab_run_id: `run_${attemptId}` } }));
+      return;
+    }
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ attempt: { cancel_requested: false }, events: [], logs: [], stage: {} }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const port = (server.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const adapter = new ProcessSolverTargetAdapter({
+      samplePeriodMs: 50,
+      mumax3: { oracleOvfCacheDir: cacheDir },
+    });
+    const loop = createSolverRunnerLoop({
+      baseUrl,
+      workerId: "w-field3d",
+      gpuDevices: [],
+      adapter,
+    });
+
+    while (await loop.runOnce()) {
+      // drain all 3 attempts
+    }
+
+    // 1. Verify local oracle-ovf-cache attempt
+    const localFiles = uploadedByAttempt.get("att_local_cache")!;
+    assert.ok(localFiles, "Expected artifacts for att_local_cache");
+    assert.equal(completions.get("att_local_cache")?.status, "completed");
+    for (const reqFile of [
+      "field3d_comparison.json",
+      "field3d_slice_xy.png",
+      "field3d_slice_xz.png",
+      "field3d_slice_yz.png",
+    ]) {
+      assert.equal(localFiles.has(reqFile), true, `Missing ${reqFile} on att_local_cache`);
+    }
+    for (const rel of localFiles.keys()) {
+      assert.equal(rel.includes(".zarr"), false, `Raw Zarr leaked: ${rel}`);
+    }
+
+    const totalField3dBytes =
+      localFiles.get("field3d_comparison.json")!.length +
+      localFiles.get("field3d_slice_xy.png")!.length +
+      localFiles.get("field3d_slice_xz.png")!.length +
+      localFiles.get("field3d_slice_yz.png")!.length;
+    assert.ok(totalField3dBytes < 500 * 1024, `Expected < 500 KiB, got ${totalField3dBytes}`);
+
+    for (const sliceName of ["field3d_slice_xy.png", "field3d_slice_xz.png", "field3d_slice_yz.png"]) {
+      const pngBuf = localFiles.get(sliceName)!;
+      assert.deepEqual(pngBuf.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    }
+
+    const localReport = JSON.parse(
+      localFiles.get("field3d_comparison.json")!.toString("utf8"),
+    ) as Record<string, unknown>;
+    assert.ok((localReport.volume_overlap_ratio as number) > 0.999);
+    assert.ok((localReport.rel_l2_global as number) < 0.02);
+    assert.ok((localReport.rel_l2_interior as number) < 0.01);
+    assert.ok((localReport.max_unit_norm_defect as number) < 1e-10);
+
+    // 2. Verify Hub download fallback + multi-assertion keying
+    assert.equal(hubOvfDownloadCount, 1, "Expected Hub final_m.ovf download on cache miss");
+    assert.equal(
+      existsSync(path.join(cacheDir, mx3HubDownloadSha, "final_m.ovf")),
+      true,
+      "Expected downloaded OVF to be persisted in local oracle-ovf-cache",
+    );
+    const hubFiles = uploadedByAttempt.get("att_hub_download")!;
+    assert.equal(hubFiles.has("field3d_comparison.json"), true);
+    const hubReport = JSON.parse(hubFiles.get("field3d_comparison.json")!.toString("utf8")) as {
+      by_assertion: Record<string, { rel_l2_global: number }>;
+    };
+    assert.ok(hubReport.by_assertion.f3d_strict_fail!.rel_l2_global > 1.0);
+    assert.ok(hubReport.by_assertion.f3d_discrete_pass!.rel_l2_global < 0.02);
+
+    // 3. Verify package reference OVF resolution (`references/analytic_vortex.ovf`)
+    const pkgFiles = uploadedByAttempt.get("att_pkg_ref")!;
+    assert.equal(pkgFiles.has("field3d_comparison.json"), true);
+    const pkgReport = JSON.parse(pkgFiles.get("field3d_comparison.json")!.toString("utf8")) as {
+      rel_l2_global: number;
+      volume_overlap_ratio: number;
+    };
+    assert.ok(pkgReport.volume_overlap_ratio > 0.999);
+    assert.ok(pkgReport.rel_l2_global < 0.02);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

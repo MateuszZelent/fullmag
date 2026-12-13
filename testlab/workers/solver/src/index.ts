@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   createWriteStream,
   existsSync,
@@ -8,10 +8,12 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
   type Stats,
 } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
@@ -26,9 +28,11 @@ import {
   type ExecutionLane,
   type FdmGpuExecutionReceiptV2,
   type FemGpuExecutionReceiptV1,
+  type Field3dCloseAssertion,
   type FidelityCheckRecord,
   type FidelityStatusKind,
   type GpuDeviceDescriptor,
+  type OracleReferenceResponse,
   type ResolvedSolverSpec,
   type StageProvenanceRecord,
   type WorkerClaimAssignment,
@@ -45,7 +49,11 @@ import {
 } from "@testlab/worker-common";
 
 import { bindGroupCancellation, drainNativeGroup } from "./process-group.js";
-import { Mumax3OracleAdapter, type Mumax3OracleAdapterOptions } from "./mumax3-oracle.js";
+import {
+  Mumax3OracleAdapter,
+  resolveOracleOvfCachePath,
+  type Mumax3OracleAdapterOptions,
+} from "./mumax3-oracle.js";
 
 const __solverDirname = path.dirname(fileURLToPath(import.meta.url));
 const HARNESS_PYTHON_DIR = path.resolve(__solverDirname, "../python");
@@ -70,6 +78,10 @@ export interface ProcessSolverAdapterOptions {
   readonly samplePeriodMs?: number;
   readonly gpuProbe?: GpuProbeFn;
   readonly targetSoftwareVersion?: string;
+  readonly hubBaseUrl?: string | null;
+  readonly workerToken?: string | null;
+  readonly oracleOvfCacheDir?: string | null;
+  readonly baselineScratchDir?: string | null;
   readonly mumax3?: Mumax3OracleAdapterOptions;
 }
 
@@ -89,10 +101,24 @@ try:
         from fullmagvalid_harness import run_script_under_supervisor
     except ImportError:
         run_script_under_supervisor = None
+    out_dir = os.environ.get("TESTLAB_OUTPUT_DIR") or os.getcwd()
     if run_script_under_supervisor is not None:
-        run_script_under_supervisor(script_path, os.environ.get("TESTLAB_OUTPUT_DIR") or os.getcwd())
+        run_script_under_supervisor(script_path, out_dir)
     else:
         runpy.run_path(script_path, run_name="__main__")
+    _f3d_ref_rel = os.environ.get("FULLMAGVALID_FIELD3D_REF_REL_PATH", "").strip()
+    _f3d_spec_raw = os.environ.get("FULLMAGVALID_FIELD3D_SPEC_JSON", "").strip()
+    _f3d_scratch = os.environ.get("TESTLAB_SCRATCH_DIR", "").strip()
+    if _f3d_ref_rel and _f3d_spec_raw and _f3d_scratch:
+        _f3d_ref_abs = os.path.join(os.path.dirname(os.path.abspath(__file__)), _f3d_ref_rel)
+        if os.path.exists(_f3d_ref_abs):
+            from fullmagvalid_field3d import run_field3d_comparison_to_dir
+            run_field3d_comparison_to_dir(
+                candidate_scratch=_f3d_scratch,
+                reference_path=_f3d_ref_abs,
+                spec=json.loads(_f3d_spec_raw),
+                out_dir=out_dir,
+            )
 except SystemExit as exc:
     code = exc.code
     if code is None:
@@ -340,12 +366,30 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
   private readonly samplePeriodMs: number;
   private readonly gpuProbe?: GpuProbeFn;
   private readonly mumax3Adapter: Mumax3OracleAdapter;
+  private readonly oracleOvfCacheDir: string | null;
+  private readonly baselineScratchDir: string | null;
+  private hubBaseUrl: string | null;
+  private workerToken: string | null;
   private cachedSoftwareVersion: string | null;
 
   constructor(options: ProcessSolverAdapterOptions = {}) {
     this.pythonBin = options.pythonBin ?? process.env.TESTLAB_PYTHON_BIN ?? "python3";
     this.samplePeriodMs = options.samplePeriodMs ?? 200;
     this.gpuProbe = options.gpuProbe;
+    this.oracleOvfCacheDir =
+      options.oracleOvfCacheDir !== undefined
+        ? options.oracleOvfCacheDir?.trim() || null
+        : options.mumax3?.oracleOvfCacheDir !== undefined
+          ? options.mumax3.oracleOvfCacheDir?.trim() || null
+          : process.env.FULLMAGVALID_ORACLE_OVF_CACHE_DIR?.trim() ||
+            process.env.TESTLAB_ORACLE_OVF_CACHE_DIR?.trim() ||
+            path.join(os.tmpdir(), "oracle-ovf-cache");
+    this.baselineScratchDir =
+      options.baselineScratchDir !== undefined
+        ? options.baselineScratchDir?.trim() || null
+        : process.env.FULLMAGVALID_BASELINE_SCRATCH_DIR?.trim() || null;
+    this.hubBaseUrl = options.hubBaseUrl?.trim().replace(/\/+$/, "") || null;
+    this.workerToken = options.workerToken?.trim() || null;
     this.mumax3Adapter = new Mumax3OracleAdapter({
       pythonBin: this.pythonBin,
       samplePeriodMs: this.samplePeriodMs,
@@ -353,6 +397,200 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       ...(options.mumax3 ?? {}),
     });
     this.cachedSoftwareVersion = options.targetSoftwareVersion ?? null;
+  }
+
+  bindHubConnection(baseUrl: string, workerToken?: string): void {
+    if (!this.hubBaseUrl && baseUrl.trim().length > 0) {
+      this.hubBaseUrl = baseUrl.trim().replace(/\/+$/, "");
+    }
+    if (!this.workerToken && workerToken && workerToken.trim().length > 0) {
+      this.workerToken = workerToken.trim();
+    }
+  }
+
+  private async resolveField3dReferencePath(
+    ctx: AttemptExecutionContext,
+    assertion: Field3dCloseAssertion,
+    packagePrefix: string,
+  ): Promise<string | null> {
+    const { assignment } = ctx;
+    const isSafePkgFile = (rel: string): string | null => {
+      if (!isSafeRelativePath(rel)) return null;
+      const full = path.resolve(ctx.packageDir, rel);
+      try {
+        if (!existsSync(full)) return null;
+        const st = lstatSync(full);
+        if (st.isSymbolicLink() || !st.isFile()) return null;
+        const real = realpathSync(full);
+        return real.startsWith(packagePrefix) ? real : null;
+      } catch {
+        return null;
+      }
+    };
+    const isSafePkgDir = (rel: string): string | null => {
+      if (!isSafeRelativePath(rel)) return null;
+      const full = path.resolve(ctx.packageDir, rel);
+      try {
+        if (!existsSync(full)) return null;
+        const st = lstatSync(full);
+        if (st.isSymbolicLink() || !st.isDirectory()) return null;
+        const real = realpathSync(full);
+        return real.startsWith(packagePrefix) ? real : null;
+      } catch {
+        return null;
+      }
+    };
+
+    // 1. Oracle MuMax3 OVF resolution: local oracle-ovf-cache/<script_sha256>/final_m.ovf, then Hub download
+    if (assertion.baseline_source === "oracle_mumax3") {
+      const mx3RelCandidates: string[] = ["reference.mx3"];
+      for (const rel of walkRelativeFiles(ctx.packageDir)) {
+        if (rel.toLowerCase().endsWith(".mx3") && !mx3RelCandidates.includes(rel)) {
+          mx3RelCandidates.push(rel);
+        }
+      }
+      const discoveredShas: string[] = [];
+      for (const relMx3 of mx3RelCandidates) {
+        const mx3Abs = isSafePkgFile(relMx3);
+        if (!mx3Abs) continue;
+        const sha = createHash("sha256").update(readFileSync(mx3Abs)).digest("hex");
+        discoveredShas.push(sha);
+        if (this.oracleOvfCacheDir) {
+          const cachedPath = resolveOracleOvfCachePath(sha, this.oracleOvfCacheDir);
+          try {
+            if (existsSync(cachedPath)) {
+              const st = lstatSync(cachedPath);
+              if (!st.isSymbolicLink() && st.isFile()) {
+                return cachedPath;
+              }
+            }
+          } catch {
+            // Continue to Hub download fallback.
+          }
+        }
+      }
+
+      if (this.hubBaseUrl) {
+        try {
+          const headers: Record<string, string> = { Accept: "application/json" };
+          if (this.workerToken) {
+            headers.Authorization = `Bearer ${this.workerToken}`;
+          }
+          const refUrl = `${this.hubBaseUrl}/api/studies/${encodeURIComponent(assignment.scenario_id)}/oracle-reference?version_id=${encodeURIComponent(assignment.version_id)}`;
+          const refRes = await fetch(refUrl, {
+            headers,
+            signal: AbortSignal.timeout(15_000),
+          });
+          if (refRes.ok) {
+            const oracleRef = (await refRes.json()) as Partial<OracleReferenceResponse>;
+            if (
+              oracleRef &&
+              oracleRef.found === true &&
+              typeof oracleRef.attempt_id === "string" &&
+              oracleRef.attempt_id.trim().length > 0
+            ) {
+              const ovfUrl = `${this.hubBaseUrl}/api/attempts/${encodeURIComponent(oracleRef.attempt_id.trim())}/artifacts/final_m.ovf`;
+              const ovfRes = await fetch(ovfUrl, {
+                headers: this.workerToken ? { Authorization: `Bearer ${this.workerToken}` } : {},
+                signal: AbortSignal.timeout(60_000),
+              });
+              if (ovfRes.ok) {
+                const ovfBuf = Buffer.from(await ovfRes.arrayBuffer());
+                const expectedSha = oracleRef.ovf_summary?.sha256?.trim().toLowerCase();
+                if (expectedSha && /^[a-f0-9]{64}$/.test(expectedSha)) {
+                  const actualSha = createHash("sha256").update(ovfBuf).digest("hex");
+                  if (actualSha !== expectedSha) {
+                    throw new Error(
+                      `SHA-256 pobranego final_m.ovf (${actualSha}) nie zgadza się z ovf_summary (${expectedSha}).`,
+                    );
+                  }
+                }
+                const targetSha =
+                  (typeof oracleRef.script_sha256 === "string" &&
+                  /^[a-f0-9]{64}$/i.test(oracleRef.script_sha256.trim())
+                    ? oracleRef.script_sha256.trim().toLowerCase()
+                    : discoveredShas[0]) ?? null;
+                if (targetSha && this.oracleOvfCacheDir) {
+                  const targetCachePath = resolveOracleOvfCachePath(
+                    targetSha,
+                    this.oracleOvfCacheDir,
+                  );
+                  mkdirSync(path.dirname(targetCachePath), { recursive: true });
+                  const tmpPath = `${targetCachePath}.tmp.${process.pid}.${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+                  try {
+                    writeFileSync(tmpPath, ovfBuf);
+                    renameSync(tmpPath, targetCachePath);
+                    return targetCachePath;
+                  } catch {
+                    rmSync(tmpPath, { force: true });
+                  }
+                }
+                const fallbackDest = path.join(ctx.workDir, `_oracle_${assertion.assertion_id}_final_m.ovf`);
+                writeFileSync(fallbackDest, ovfBuf);
+                return fallbackDest;
+              }
+            }
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          ctx.appendLog(
+            "execution",
+            `[FIELD3D] Ostrzeżenie pobierania referencji OVF z Huba: ${msg}`,
+            "stderr",
+          );
+        }
+      }
+    }
+
+    // 2. Explicit baseline scratch directory (for baseline_variant / local multi-lane comparisons)
+    if (this.baselineScratchDir && existsSync(this.baselineScratchDir)) {
+      try {
+        const st = lstatSync(this.baselineScratchDir);
+        if (!st.isSymbolicLink() && (st.isDirectory() || st.isFile())) {
+          return this.baselineScratchDir;
+        }
+      } catch {
+        // Fall through to package inspection.
+      }
+    }
+
+    // 3. Scenario manifest inputs & package reference OVF / baseline scratch directories
+    for (const inp of assignment.manifest?.inputs ?? []) {
+      if (typeof inp?.path === "string" && inp.path.toLowerCase().endsWith(".ovf")) {
+        const found = isSafePkgFile(inp.path);
+        if (found) return found;
+      }
+    }
+    for (const stdRel of [
+      "references/final_m.ovf",
+      "references/reference.ovf",
+      "fixtures/final_m.ovf",
+      "fixtures/reference.ovf",
+      "final_m.ovf",
+    ]) {
+      const found = isSafePkgFile(stdRel);
+      if (found) return found;
+    }
+    for (const rel of walkRelativeFiles(ctx.packageDir)) {
+      if (
+        rel.toLowerCase().endsWith(".ovf") &&
+        (rel.startsWith("references/") || rel.startsWith("fixtures/"))
+      ) {
+        const found = isSafePkgFile(rel);
+        if (found) return found;
+      }
+    }
+    for (const dirRel of [
+      "references/baseline_scratch",
+      "references/baseline_field3d",
+      "fixtures/baseline_scratch",
+      "fixtures/baseline_field3d",
+    ]) {
+      const foundDir = isSafePkgDir(dirRel);
+      if (foundDir) return foundDir;
+    }
+
+    return null;
   }
 
   async checkReady(): Promise<{ ready: boolean; detail: string }> {
@@ -764,9 +1002,13 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         (assignment.requested_lane === "fdm_cpu" ||
           assignment.requested_lane === "fem_cpu" ||
           assignment.requested_profile.toLowerCase().includes("cpu")));
-    // Native FEM and CUDA enqueue component-major Zarr chunks. The runner must
-    // finalize that index, whereas CPU-only FDM builds support JSON snapshots.
-    const nativeFieldWriter = reqSpec?.discretization === "fem" ||
+    const field3dAssertions = (assignment.manifest?.assertions ?? []).filter(
+      (a): a is Field3dCloseAssertion =>
+        Boolean(a && typeof a === "object" && a.kind === "field3d.close"),
+    );
+    // Native FEM, CUDA, and 3D field comparator runs require Zarr spatial outputs.
+    const nativeFieldWriter = field3dAssertions.length > 0 ||
+      reqSpec?.discretization === "fem" ||
       assignment.requested_lane === "fem_cpu" || assignment.requested_lane === "fem_gpu" ||
       reqSpec?.device === "gpu" || assignment.requested_lane === "fdm_gpu" ||
       (!isExplicitCpuRun && realGpuUuid !== null);
@@ -873,6 +1115,35 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
             contentBase64: readFileSync(harnessFile).toString("base64"),
           });
         }
+        const field3dFile = path.join(HARNESS_PYTHON_DIR, "fullmagvalid_field3d.py");
+        if (existsSync(field3dFile)) {
+          stagedFiles.push({
+            path: "harness/fullmagvalid_field3d.py",
+            contentBase64: readFileSync(field3dFile).toString("base64"),
+          });
+        }
+        let stagedContainerField3dRefRel: string | null = null;
+        if (field3dAssertions.length > 0) {
+          const resolvedContainerRef = await this.resolveField3dReferencePath(
+            ctx,
+            field3dAssertions[0]!,
+            packagePrefix,
+          );
+          if (resolvedContainerRef) {
+            try {
+              const refSt = lstatSync(resolvedContainerRef);
+              if (!refSt.isSymbolicLink() && refSt.isFile()) {
+                stagedContainerField3dRefRel = "_field3d_ref/reference.ovf";
+                stagedFiles.push({
+                  path: stagedContainerField3dRefRel,
+                  contentBase64: readFileSync(resolvedContainerRef).toString("base64"),
+                });
+              }
+            } catch {
+              stagedContainerField3dRefRel = null;
+            }
+          }
+        }
         for (const rel of walkRelativeFiles(ctx.packageDir)) {
           const normRel = rel.replace(/\\/g, "/");
           if (!isSafeRelativePath(normRel)) continue;
@@ -897,6 +1168,12 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         }
         if (ephemeralDir) {
           safeContainerEnv.TESTLAB_SCRATCH_DIR = `${ephemeralDir}/scratch_stages`;
+        }
+        if (stagedContainerField3dRefRel && field3dAssertions.length > 0) {
+          safeContainerEnv.FULLMAGVALID_FIELD3D_REF_REL_PATH = stagedContainerField3dRefRel;
+          safeContainerEnv.FULLMAGVALID_FIELD3D_SPEC_JSON = JSON.stringify({
+            assertions: field3dAssertions,
+          });
         }
         if (isExplicitCpuRun) {
           safeContainerEnv.CUDA_VISIBLE_DEVICES = "";
@@ -1174,6 +1451,94 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       }
     }
 
+    let field3dFailureCheck: FidelityCheckRecord | null = null;
+    if (
+      !useContainerBackendExec &&
+      field3dAssertions.length > 0 &&
+      exitCode === 0 &&
+      !ctx.isCancelled() &&
+      !ctx.isTimedOut() &&
+      !existsSync(path.join(ctx.outputDir, "field3d_comparison.json"))
+    ) {
+      const preparedSpecs: Array<Field3dCloseAssertion & { readonly reference_path: string }> = [];
+      for (const assertion of field3dAssertions) {
+        const refPath = await this.resolveField3dReferencePath(ctx, assertion, packagePrefix);
+        if (refPath) {
+          preparedSpecs.push({ ...assertion, reference_path: refPath });
+        }
+      }
+
+      if (preparedSpecs.length > 0) {
+        const primaryRef = preparedSpecs[0]!.reference_path;
+        const specJson = JSON.stringify({ assertions: preparedSpecs });
+        ctx.appendLog(
+          "execution",
+          `▶ Redukcja przestrzenna 3D fullmagvalid_field3d (${preparedSpecs.length} asercji field3d.close)...`,
+          "step",
+        );
+        try {
+          const { stdout: f3dOut, stderr: f3dErr } = await execFileAsync(
+            this.pythonBin,
+            [
+              "-B",
+              "-m",
+              "fullmagvalid_field3d",
+              "--candidate-scratch",
+              scratchDir,
+              "--reference",
+              primaryRef,
+              "--spec-json",
+              specJson,
+              "--out-dir",
+              ctx.outputDir,
+            ],
+            {
+              cwd: ctx.workDir,
+              env: childEnv,
+              timeout: Math.max(15_000, assignment.timeout_s * 1000),
+              encoding: "utf8",
+            },
+          );
+          if (f3dOut.trim()) {
+            stdoutChunks.push(Buffer.from(f3dOut, "utf8"));
+            for (const ln of f3dOut.split(/\r?\n/)) {
+              if (ln.trim()) ctx.appendLog("execution", ln, "stdout");
+            }
+          }
+          if (f3dErr.trim()) {
+            stderrChunks.push(Buffer.from(f3dErr, "utf8"));
+            for (const ln of f3dErr.split(/\r?\n/)) {
+              if (ln.trim()) ctx.appendLog("execution", ln, "stderr");
+            }
+          }
+        } catch (f3dError) {
+          const detail = f3dError instanceof Error ? f3dError.message : String(f3dError);
+          stderrChunks.push(Buffer.from(`${detail}\n`, "utf8"));
+          ctx.appendLog("execution", `[FIELD3D] BŁĄD komparatora 3D: ${detail}`, "stderr");
+          field3dFailureCheck = {
+            check_id: "FIELD3D_COMPARATOR_FAILED",
+            label: "Komparator przestrzenny 3D (OVF 2.0 <-> Zarr)",
+            expected: "field3d_comparison.json + 3 przekroje PNG (< 500 KiB)",
+            observed: detail.slice(0, 400),
+            passed: false,
+            severity: "error",
+            detail,
+          };
+        }
+      } else {
+        ctx.appendLog(
+          "execution",
+          "[FIELD3D] Brak lokalnej lub zdalnej referencji OVF/Zarr dla asercji field3d.close — pominięto redukcję po stronie workera.",
+          "stderr",
+        );
+      }
+      await ctx.flushLogs();
+    }
+    if (field3dFailureCheck) {
+      fidelityChecks = [...fidelityChecks, field3dFailureCheck];
+      fidelityStatus = "diverged";
+    }
+
     const collectedTelemetry = await telemetry.stop(
       solverDurationMs,
       fallbackRusage,
@@ -1382,7 +1747,15 @@ export function createSolverRunnerLoop(options: {
   readonly adapter?: SolverTargetAdapter;
 }): WorkerRunnerLoop {
   const client = createSolverWorkerClient(options.baseUrl, options.workerToken);
-  const adapter = options.adapter ?? new ProcessSolverTargetAdapter();
+  const adapter =
+    options.adapter ??
+    new ProcessSolverTargetAdapter({
+      hubBaseUrl: options.baseUrl,
+      workerToken: options.workerToken,
+    });
+  if (adapter instanceof ProcessSolverTargetAdapter) {
+    adapter.bindHubConnection(options.baseUrl, options.workerToken);
+  }
   const mumaxConfigured = Boolean(
     process.env.FULLMAGVALID_MUMAX3_DOCKER_IMAGE?.trim() ||
       process.env.FULLMAGVALID_MUMAX3_BIN?.trim() ||
