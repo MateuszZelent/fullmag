@@ -215,6 +215,39 @@ odebranie pakietu. Kolejne odczyty tego samego wpisu nie wydłużają czasu.
 Jawny limit i operacje odzyskiwania zachowują jeden wspólny budżet czasu.
 Po przekroczeniu limitu launcher zachowuje usługi, wolumeny i dzierżawę.
 
+### Utrata obserwacji pierwszego startu przed przyjęciem pakietu na Linuxie
+
+Jeżeli początkowa próba `development` zakończyła się błędem
+`Backend publication observation timed out`, najpierw sprawdź stan backendu.
+Trwająca kompilacja i działające API wykluczają tę procedurę. Poniższe
+polecenie obsługuje przypadek, w którym Make zakończył się pomyślnie, ale
+backend sam zakończył pracę z kodem 2 po upływie czasu oczekiwania na
+`linux-native-v1`. Pierwotny kontroler musi nadal posiadać blokadę, frontend
+musi być zdrowy, a magazyn uruchomień pusty.
+
+```bash
+python3 -B scripts/docker_volume_publication_timeout.py --source-root "$PWD" \
+  --attempt "$attempt" --engine-id "$engine_id" \
+  --receipt-sha256 "$receipt_sha256" --compose-sha256 "$compose_sha256"
+```
+
+Wskaż identyfikator silnika i sumy SHA-256 dokładnych bajtów plików
+`receipt.json` i `compose.json` z katalogu `development/attempts/<attempt>`
+w wolumenie grupy. Podgląd niczego nie zapisuje. Po sprawdzeniu planu powtórz
+polecenie z `--apply --expected-plan-sha256 "$plan_sha256"`. Kontroler zachowa
+oryginał, zapisze dowód i wynik `failed-confirmed`. Blokadę zwalnia pierwotny
+proces. Wznowienie przez `just docker-dev-resume` wymaga pola `config_sha256`
+z podglądu, które dotyczy kanonicznego JSON, oraz `restart_backend=true`.
+Start nadal wymaga pełnej kontroli źródeł, mountów, pakietu i usług.
+
+Jeżeli przerwany podgląd pozostawił czytnik `namespaces/current.json` w stanie
+`Created`, przy kolejnym podglądzie dodaj `--pending-namespace-read <pełny ID>`
+dla każdego takiego czytnika. Kontroler weryfikuje grupę, obraz, komendę,
+uprawnienia i montowanie, kończy pierwotny odczyt i sprawdza automatyczne
+usunięcie kontenera przez Dockera. Opcja jest niedostępna przy `--apply`.
+
+### Publikacja po nieudanej próbie
+
 Gotowy kandydat pakietu po nieudanej publikacji jest odrębny od działającego
 pakietu. Backend najpierw sprawdza jego kompletność i dowody Make oraz
 zachowuje oryginalny manifest przed następnym capture źródeł. Dopiero świeże

@@ -34,6 +34,7 @@ from docker_volume_activation_reconcile import (
 from docker_volume_reconcile import digest, fingerprint, read_raw, require
 
 SCHEMA = "fullmag.docker-development-network-failure-reconciliation.v1"
+PUBLICATION_TIMEOUT_SCHEMA = "fullmag.docker-development-publication-timeout.v1"
 TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 MAX_CONTAINERS = 4096
@@ -535,7 +536,7 @@ def _failure_result(original_raw: bytes, proof_raw: bytes, observation: dict[str
     return canonical(result) + b"\n"
 
 
-def _publication_paths(attempt: str, recovery_id: str | None = None) -> dict[str, str]:
+def _publication_paths(attempt: str, recovery_id: str | None = None, *, schema=SCHEMA) -> dict[str, str]:
     require(isinstance(attempt, str) and TOKEN.fullmatch(attempt) is not None,
             "Invalid publication attempt")
     root = "development/attempts/" + attempt + "/reconciliation"
@@ -543,7 +544,9 @@ def _publication_paths(attempt: str, recovery_id: str | None = None) -> dict[str
         require(isinstance(recovery_id, str) and TOKEN.fullmatch(recovery_id) is not None,
                 "Recovery identity must be a complete lowercase token")
         root += "/recoveries/" + recovery_id
-    return {"proof": root + "/network-failure-proof.json",
+    require(schema in (SCHEMA, PUBLICATION_TIMEOUT_SCHEMA), "Unknown failure publication")
+    name = "network-failure" if schema == SCHEMA else "publication-timeout"
+    return {"proof": root + "/" + name + "-proof.json",
             "result": root + "/result.json", "prepared": root + "/prepared.json"}
 
 
@@ -638,6 +641,7 @@ def _retained_record_checks(control, records):
 
 def _cas_script(control: BuildControl, attempt: str, original_sha: str, compose_sha: str,
                 proof_sha: str, result_sha: str, prepared_sha: str, *,
+                schema=SCHEMA,
                 recover_absent_helper: bool = False, operation_lock_identity: str | None = None,
                 prepared_documents: dict[str, bytes] | None = None,
                 recovery: dict[str, object] | None = None,
@@ -650,7 +654,10 @@ def _cas_script(control: BuildControl, attempt: str, original_sha: str, compose_
     terminal = root + "/terminal.json"
     archive = root + "/unknown-receipt.json"
     compose = root + "/compose.json"
-    paths = _publication_paths(attempt, recovery["recovery_id"] if recovery else None)
+    if schema == PUBLICATION_TIMEOUT_SCHEMA:
+        require(not recover_absent_helper and recovery is None and retained_records is None
+                and prepared_documents is not None, "A publication timeout requires the original live helper")
+    paths = _publication_paths(attempt, recovery["recovery_id"] if recovery else None, schema=schema)
     proof, result, prepared = (control.path(paths[key]) for key in ("proof", "result", "prepared"))
     previous_files = recovery["previous_files"] if recovery else {}
     lock = root + "/network-failure-reconcile.lock"
@@ -788,7 +795,7 @@ def _cas_script(control: BuildControl, attempt: str, original_sha: str, compose_
     return script
 
 
-def _identity_and_control(source_root: str) -> tuple[Path, dict[str, str], BuildControl]:
+def _identity_and_control(source_root: str, *, pending_reader=None) -> tuple[Path, dict[str, str], BuildControl]:
     from docker_development_inputs import select_checkout
     from docker_dev import STORAGE_PROFILE, _compose_identity
     from fullmag_storage import resolve_layout
@@ -798,9 +805,10 @@ def _identity_and_control(source_root: str) -> tuple[Path, dict[str, str], Build
     require(selected.is_dir() and not selected.is_symlink(), "Selected source is not a registered checkout")
     layout = resolve_layout(selected, STORAGE_PROFILE)
     identity = _compose_identity(layout)
+    require(identity["source_root"] == str(selected), "Selected checkout identity is not canonical")
     configured = toolchain_configuration(selected, identity)
     helper_image = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
-    control = BuildControl(identity, helper_image)
+    control = BuildControl(identity, helper_image, **({"pending_namespace_read": pending_reader} if pending_reader else {}))
     require(not control.namespace, "Initial network recovery does not support retained namespaces")
     return selected, identity, control
 
@@ -855,10 +863,23 @@ def reconcile(args: argparse.Namespace) -> dict[str, object]:
         result["reconciliation"].update(recovery_id=recovery["recovery_id"],
             previous_prepared_sha256=recovery["prepared_sha256"])
         result_raw = canonical(result) + b"\n"
-    paths = _publication_paths(args.attempt, recovery["recovery_id"] if recovery else None)
+    return publish_failure(
+        control, identity, args, second, original_raw, proof_raw, result_raw,
+        observe=lambda: _observe(control, identity, args, allowed_archive=original_raw if recovery else None),
+        schema=SCHEMA, recovery=recovery, recreated=recreated,
+    )
+
+
+def publish_failure(control, identity, args, second, original_raw, proof_raw, result_raw, *,
+                    observe, schema, recovery=None, recreated=False):
+    """Share the journal/terminal transaction. Admission is specific to each failure."""
+    root = "development/attempts/" + args.attempt
+    require(digest(original_raw) == args.receipt_sha256 and json.loads(result_raw)["state"] == "failed-confirmed",
+            "Failure result or retained receipt differs")
+    paths = _publication_paths(args.attempt, recovery["recovery_id"] if recovery else None, schema=schema)
     proof_relative, result_relative, prepared_relative = (paths[key] for key in ("proof", "result", "prepared"))
     prepared_raw = canonical({
-        "schema": SCHEMA,
+        "schema": schema,
         "attempt": args.attempt,
         "original_receipt_sha256": args.receipt_sha256,
         "compose_sha256": args.compose_sha256,
@@ -898,12 +919,13 @@ def reconcile(args: argparse.Namespace) -> dict[str, object]:
     prepared_documents = {control.path(relative): payload for relative, payload in publication_documents}
 
     # Re-observe the exact group resources before the single journal/publication transaction.
-    final_observation = _observe(control, identity, args, allowed_archive=original_raw if recovery else None)
+    final_observation = observe()
     require(canonical(final_observation) == canonical(second),
             "Resources or ownership changed immediately before failure publication")
     committed = bounded_capture(control.helper_args(_cas_script(
         control, args.attempt, args.receipt_sha256, args.compose_sha256,
         digest(proof_raw), digest(result_raw), digest(prepared_raw),
+        schema=schema,
         recover_absent_helper=absent_helper,
         operation_lock_identity=second.get("operation_lock_identity"),
         prepared_documents=prepared_documents,

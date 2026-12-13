@@ -1,0 +1,177 @@
+"""Initial backend observation expired before Linux host admission."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from docker_build_control import BuildControlError, canonical
+import docker_volume_publication_timeout as timeout
+import docker_volume_network_failure_reconcile as journal
+from docker_volume_reconcile import digest
+
+
+class PublicationTimeoutTests(unittest.TestCase):
+    def setUp(self):
+        self.attempt = '9' * 32
+        self.control = SimpleNamespace(project='project', volume='private')
+        self.identity = dict(source_root='/repo', project_id='p', worktree_id='w', checkout_kind='worktree')
+        self.receipt = {
+            'schema': 'fullmag.docker-build-operation.v1', 'phase': 'development',
+            'state': 'outcome-unknown-resources-retained', 'error': timeout.ERROR,
+            'attempt': self.attempt, 'compose_project': 'project', 'control_volume': 'private',
+            'helper_container': 'fullmag-control-' + self.attempt,
+            'private_group_storage': 'group-volume-v1', 'ui_mode': 'gui',
+            'backend_container': 'a' * 64, 'frontend_container': 'b' * 64,
+            'backend_started_at': 'boot', 'frontend_started_at': 'frontend',
+            'inputs': dict(source_root='/repo', source_project_id='p', source_worktree_id='w',
+                           source_checkout_kind='worktree', image_id='image'),
+        }
+        self.document = {'name': 'project', 'services': {
+            'frontend': {}, 'backend': {'image': 'image', 'environment': {
+                'FULLMAG_SESSION_STORAGE_PROFILE': 'linux-native-v1'}}}}
+        self.exit = dict(Status='exited', Running=False, Pid=0, ExitCode=2, OOMKilled=False,
+                         Paused=False, Restarting=False, Error='', StartedAt='boot', FinishedAt='end')
+
+    def validate(self, **diff):
+        timeout.validate_receipt({**self.receipt, **diff}, self.document, self.control,
+                                 self.identity, self.attempt)
+
+    def test_only_initial_publication_timeout_before_admission_is_eligible(self):
+        self.validate()
+        for key, value in (
+            ('state', 'succeeded'), ('phase', 'resume'), ('control_volume', 'another'),
+            ('error', 'Docker went away'), ('worker_cgroup', {'state': 'ready'}),
+            ('inputs', {**self.receipt['inputs'], 'source_root': '/foreign'}),
+            ('backend_container', 'short'), ('frontend_container', 'a' * 64),
+            ('backend_started_at', None), ('frontend_started_at', None),
+        ):
+            with self.subTest(key=key), self.assertRaises(BuildControlError):
+                self.validate(**{key: value})
+        self.document['services']['backend']['environment']['FULLMAG_STARTUP_ENABLED'] = '1'
+        with self.assertRaises(BuildControlError):
+            self.validate()
+
+    def test_never_reconcile_a_build_in_flight_or_a_different_incarnation(self):
+        timeout.validate_exit(self.exit, 'boot')
+        for key, value in (
+            ('Status', 'running'), ('Running', True), ('StartedAt', 'later'), ('Pid', 99),
+            ('ExitCode', 0), ('ExitCode', 137), ('OOMKilled', True), ('Paused', True),
+            ('Restarting', True), ('Error', 'error'), ('FinishedAt', None),
+        ):
+            with self.subTest(key=key), self.assertRaises(BuildControlError):
+                timeout.validate_exit({**self.exit, key: value}, 'boot')
+
+    def test_cannot_substitute_or_release_an_absent_helper(self):
+        for opts in ({'recover_absent_helper': True}, {'retained_records': {}},
+                     {'recovery': {'recovery_id': 'b' * 32}}):
+            with self.subTest(opts=opts), self.assertRaises(BuildControlError):
+                journal._cas_script(SimpleNamespace(path=lambda p: '/control/' + p),
+                                    self.attempt, *(['a' * 64] * 5), schema=timeout.SCHEMA,
+                                    prepared_documents={}, **opts)
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux BuildControl helper')
+    def test_linux_failure_only_transaction_requires_the_original_lease(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = base / 'development' / 'attempts' / self.attempt
+            root.mkdir(parents=True)
+            control = SimpleNamespace(path=lambda path: str(base / path))
+            marker = (self.attempt + '\n').encode()
+            (base / 'active').write_bytes(marker)
+            (root / 'receipt.json').write_bytes(b'original')
+            (root / 'compose.json').write_bytes(b'compose')
+            result = b'{"state":"failed-confirmed"}\n'
+            docs = {
+                str(root / 'unknown-receipt.json'): b'original',
+                str(root / 'reconciliation/publication-timeout-proof.json'): b'proof',
+                str(root / 'reconciliation/result.json'): result,
+                str(root / 'reconciliation/prepared.json'): b'prepared',
+            }
+            script = journal._cas_script(
+                control, self.attempt, digest(b'original'), digest(b'compose'),
+                digest(b'proof'), digest(result), digest(b'prepared'),
+                schema=timeout.SCHEMA, prepared_documents=docs,
+            )
+
+            def publish():
+                return subprocess.run(['bash', '-euo', 'pipefail', '-c', script],
+                                      input=journal._prepared_input(docs), capture_output=True, timeout=30)
+
+            with (base / 'operation.lock').open('xb') as owner:
+                self.assertNotEqual(publish().returncode, 0)
+                self.assertFalse((root / 'unknown-receipt.json').exists())
+                fcntl.flock(owner, fcntl.LOCK_EX)
+                locked = publish()
+                self.assertEqual(locked.returncode, 0, locked.stderr)
+                self.assertEqual((base / 'active').read_bytes(), marker)
+                self.assertEqual((root / 'unknown-receipt.json').read_bytes(), b'original')
+                self.assertEqual((root / 'terminal.json').read_bytes(), result)
+                self.assertEqual((base / 'development/current.json').read_bytes(), result)
+                self.assertFalse((base / 'development/verified.json').exists())
+                self.assertNotEqual(publish().returncode, 0)
+
+    def test_refuse_noncanonical_checkout_or_missing_engine_before_docker_observation(self):
+        args = SimpleNamespace(source_root='/repo', attempt=self.attempt, receipt_sha256='1' * 64,
+                               compose_sha256='2' * 64, engine_id='engine', apply=False)
+        with patch.object(journal, '_identity_and_control') as resolve, \
+                patch.object(timeout, 'observe') as observe:
+            for checkout, engine in (('/foreign', 'engine'), ('/repo', ''), ('/repo', 'a' * 257)):
+                resolve.return_value = (checkout, self.identity, self.control)
+                args.engine_id = engine
+                with self.subTest(checkout=checkout, engine=engine), self.assertRaises(BuildControlError):
+                    timeout.reconcile(args)
+                observe.assert_not_called()
+
+    def test_interrupted_namespace_reads_are_exact_preview_inputs_only(self):
+        readers = ['1' * 64, '2' * 64]
+        args = SimpleNamespace(source_root='/repo', engine_id='engine', apply=False,
+                               pending_namespace_read=readers)
+        with patch.object(journal, '_identity_and_control') as resolve, \
+                patch.object(timeout, 'docker_capture', return_value=SimpleNamespace(stdout=b'engine\n')):
+            resolve.return_value = ('/repo', self.identity, self.control)
+            for pending, apply, engine in ((readers, True, 'engine'), (readers * 2, False, 'engine'),
+                                           (['short'], False, 'engine'), (readers, False, 'other')):
+                args.pending_namespace_read, args.apply, args.engine_id = pending, apply, engine
+                with self.subTest(pending=pending, apply=apply, engine=engine), self.assertRaises(BuildControlError):
+                    timeout.resolve_controller(args)
+                resolve.assert_not_called()
+            args.engine_id = 'engine'
+            self.assertEqual(timeout.resolve_controller(args), (self.identity, self.control))
+            self.assertEqual([call.kwargs['pending_reader'] for call in resolve.call_args_list], readers)
+
+    def test_preview_pins_failure_only_and_apply_rejects_drift(self):
+        original = canonical(self.receipt)
+        args = SimpleNamespace(
+            source_root='/repo', attempt=self.attempt, receipt_sha256=digest(original),
+            compose_sha256='5' * 64, engine_id='engine', expected_plan_sha256=None, apply=False)
+        plan = dict(backend_log_sha256='4' * 64, service_fingerprints={'backend': 'pinned'},
+                    config_sha256='3' * 64, package_commit='5' * 40)
+        with patch.object(journal, '_identity_and_control', return_value=('/repo', self.identity, self.control)), \
+                patch.object(timeout, 'observe', return_value=(original, plan)) as observe, \
+                patch.object(journal, 'publish_failure', return_value={'state': 'validated-only'}) as publish:
+            preview = timeout.reconcile(args)
+            self.assertEqual(preview['plan_sha256'], digest(canonical(plan)))
+            saved = json.loads(publish.call_args.args[6])
+            self.assertEqual(saved['state'], 'failed-confirmed')
+            self.assertEqual(saved['build_data_qualification'], 'NOT VERIFIED')
+            self.assertEqual(saved['error'], timeout.ERROR)
+            self.assertEqual(saved['reconciliation']['proof_sha256'], digest(publish.call_args.args[5]))
+            self.assertFalse(args.apply)
+            publish.reset_mock()
+            args.apply = True
+            with self.assertRaises(BuildControlError):
+                timeout.reconcile(args)
+            args.expected_plan_sha256 = preview['plan_sha256']
+            observe.return_value = (original, {**plan, 'backend_log_sha256': 'c' * 64})
+            with self.assertRaises(BuildControlError):
+                timeout.reconcile(args)
+            observe.side_effect = [(original, plan), (original, {**plan, 'package_commit': 'd' * 40})]
+            with self.assertRaises(BuildControlError):
+                timeout.reconcile(args)
+            publish.assert_not_called()
