@@ -141,6 +141,35 @@
       ]
     },
     {
+      "id": "floquet-tw-exchange-bands",
+      "symbols": [
+        "gamma",
+        "tet-exchange",
+        "permeability",
+        "demag-ms",
+        "omega",
+        "tet-bias",
+        "k0",
+        "kappa",
+        "h",
+        "Q",
+        "kf",
+        "tw-edge",
+        "tw-angle",
+        "tw-coeff",
+        "tw-transverse",
+        "tw-total",
+        "tw-line"
+      ],
+      "sources": [
+        "scenario-tw",
+        "tw-field",
+        "hill-core",
+        "tw-exchange-oracle",
+        "tw-exchange-regression"
+      ]
+    },
+    {
       "id": "floquet-periodic-cell-bloch",
       "symbols": [
         "delta",
@@ -611,6 +640,42 @@
       "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
     },
     {
+      "id": "tw-edge",
+      "latex": "$L_\\perp$",
+      "meaning": "Długość przyprostokątnej przekroju falowodu.",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "tw-angle",
+      "latex": "$\\beta$",
+      "meaning": "Kąt między magnetyzacją stożka a osią falowodu.",
+      "si_unit": "$\\mathrm{rad}$"
+    },
+    {
+      "id": "tw-coeff",
+      "latex": "$D_\\omega$",
+      "meaning": "Współczynnik dyspersji wymiany w jednostkach częstości kątowej.",
+      "si_unit": "$\\mathrm{m^2\\,s^{-1}}$"
+    },
+    {
+      "id": "tw-transverse",
+      "latex": "$\\lambda_j$",
+      "meaning": "Wartość własna ujemnego laplasjanu P1 dla modu przekroju o indeksie $j$.",
+      "si_unit": "$\\mathrm{m^{-2}}$"
+    },
+    {
+      "id": "tw-total",
+      "latex": "$a_{jh}$",
+      "meaning": "Suma poprzecznej wartości własnej i kwadratu osiowej liczby falowej wstęgi.",
+      "si_unit": "$\\mathrm{m^{-2}}$"
+    },
+    {
+      "id": "tw-line",
+      "latex": "$\\mu_{jh,\\pm}$",
+      "meaning": "Surowy wykładnik dla modu przekroju, wstęgi i jednej z dwóch gałęzi.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
       "id": "field-bloch",
       "latex": "$\\mathcal B(\\kappa_h)$",
       "meaning": "Pochodna pola FEM w sektorze wstęgi.",
@@ -925,7 +990,7 @@
     {
       "id": "tet-exchange",
       "latex": "$A_{\\rm ex}$",
-      "meaning": "Sztywność wymiany w jednorodnym czworościanie.",
+      "meaning": "Sztywność wymiany jednorodnego materiału magnetycznego.",
       "si_unit": "$\\mathrm{J\\,m^{-1}}$"
     },
     {
@@ -1132,7 +1197,19 @@
       "id": "scenario-tw",
       "path": "examples/validation/fem_floquet_waveguide_bloch_exchange.py",
       "symbol": "study",
-      "responsibility": "Porównuje wstęgi fali biegnącej z widmem analitycznym."
+      "responsibility": "Definiuje stożek wymiany, przekrój P1 i pięć sektorów osiowych 2A."
+    },
+    {
+      "id": "tw-exchange-oracle",
+      "path": "examples/validation/check_fem_bloch_oracles.py",
+      "symbol": "check_floquet",
+      "responsibility": "Wiąże sektory z jedną orbitą i przyporządkowuje oba wykładniki niezależnym modom wymiany."
+    },
+    {
+      "id": "tw-exchange-regression",
+      "path": "scripts/test_fem_spectral_certificates.py",
+      "symbol": "class WaveguideExchangeTests",
+      "responsibility": "Sprawdza linie neutralne, wzrost, krotność i zgodność sektorów z żądaniem dla falowodu."
     },
     {
       "id": "fem-orbit-field",
