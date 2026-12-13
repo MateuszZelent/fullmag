@@ -1075,6 +1075,8 @@ export function evaluateDraftCriteriaOnMetrics(
       reference: expectedVal,
       atol: assertion.atol,
       rtol: assertion.rtol,
+      norm: assertion.norm,
+      toleranceProfile: assertion.tolerance_profile ?? null,
       actualUnit: obs.unit,
       referenceUnit: refUnit,
       expectedUnit: assertion.unit,

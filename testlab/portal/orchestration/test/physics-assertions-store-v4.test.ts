@@ -1,0 +1,906 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import type {
+  FemGpuExecutionReceiptV1,
+  StageProvenanceRecord,
+  WorkerCompleteAttemptRequest,
+} from "@testlab/contracts";
+import { TestLabStore } from "../dist/index.js";
+
+function createTempHubStore() {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-store-v4-assertions-"));
+  const dbPath = path.join(dir, "hub.sqlite");
+  const artifactsDir = path.join(dir, "artifacts");
+  const store = new TestLabStore({ dbPath, artifactsDir });
+  return {
+    dir,
+    store,
+    cleanup: () => {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function makeTelemetry(
+  requestedProfile: string,
+  targetExecutionId: string,
+  opts: { isGpu?: boolean; gpuUuid?: string | null; vramBytes?: number | null } = {},
+): NonNullable<WorkerCompleteAttemptRequest["telemetry"]> {
+  const isGpu = opts.isGpu ?? false;
+  return {
+    target_execution_id: targetExecutionId,
+    requested_profile: requestedProfile,
+    resolved_profile: requestedProfile,
+    telemetry_profile_version: isGpu ? "telemetry/v1-gpu" : "telemetry/v1-cpu",
+    telemetry_complete: true,
+    missing_required_metrics: [],
+    cpu_time_s: 0.2,
+    cpu_avg_pct: 55,
+    cpu_peak_pct: 90,
+    ram_peak_bytes: 128 * 1024 * 1024,
+    gpu_device_id: isGpu ? (opts.gpuUuid ?? "GPU-11112222-3333-4444-5555-666677778888") : null,
+    gpu_driver_version: isGpu ? "560.35.03" : null,
+    gpu_avg_util_pct: isGpu ? 75 : null,
+    gpu_peak_util_pct: isGpu ? 96 : null,
+    vram_peak_bytes: isGpu ? (opts.vramBytes ?? 200 * 1024 * 1024) : null,
+    gpu_devices: [],
+    telemetry_jsonl_path: null,
+    telemetry_jsonl_sha256: null,
+  };
+}
+
+function uploadJsonArtifact(
+  store: TestLabStore,
+  attemptId: string,
+  workerId: string,
+  leaseToken: string,
+  leaseGeneration: number,
+  relativePath: string,
+  payload: unknown,
+): void {
+  store.uploadAttemptArtifact(attemptId, {
+    worker_id: workerId,
+    lease_token: leaseToken,
+    lease_generation: leaseGeneration,
+    relative_path: relativePath,
+    content_type: "application/json",
+    content_base64: Buffer.from(JSON.stringify(payload), "utf8").toString("base64"),
+  });
+}
+
+test("completeWorkerAttempt certifies vector numeric.close (l2), field3d.close, spectrum.peaks, hysteresis.metrics, and stochastic.ensemble while preserving blocked_by_fidelity & stagesProvenance gates", () => {
+  const { store, cleanup } = createTempHubStore();
+  try {
+    const study = store.createScenarioDraft({
+      scenario_id: "v4-all-single-run-assertions",
+      title: "All v4 Single-Run Physics Assertions",
+      goal: "Verify Hub store certifies all new first-class assertion engines fail-closed.",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-solver-cpu",
+      evidence_tier: "legacy_compat",
+      package_files: {
+        "scenario.py": "print('v4 physics')\n",
+      },
+      steps: [{ step_id: "solve", action: "Run study" }],
+      assertions: [
+        { assertion_id: "done", step_id: "solve", kind: "solver.completed" },
+        {
+          assertion_id: "vec_l2",
+          step_id: "solve",
+          kind: "numeric.close",
+          norm: "l2",
+          actual: { artifact: "observables.json", field: "m_vec" },
+          reference: { field: "m_vec" },
+          expected_value: [0.0, 0.0, 1.0],
+          atol: 4.5e-4,
+          rtol: 0,
+          unit: "1",
+        },
+        {
+          assertion_id: "s_state_3d",
+          step_id: "solve",
+          kind: "field3d.close",
+          quantity: "m",
+          baseline_source: "analytical",
+          invariance: "collective_shift",
+          max_rel_l2_interior: 0.008,
+          max_core_shift_nm: 1.5,
+        },
+        {
+          assertion_id: "fmr_peak",
+          step_id: "solve",
+          kind: "spectrum.peaks",
+          artifact: "spectrum.json",
+          expected_peaks_ghz: [9.31],
+          max_freq_err_ghz: 0.03,
+        },
+        {
+          assertion_id: "hyst_loop",
+          step_id: "solve",
+          kind: "hysteresis.metrics",
+          artifact: "hysteresis.json",
+          hc_expected_t: 0.045,
+          hc_atol_t: 0.002,
+          mr_expected: 0.92,
+          mr_atol: 0.02,
+        },
+        {
+          assertion_id: "thermal_ks",
+          step_id: "solve",
+          kind: "stochastic.ensemble",
+          artifact: "ensemble_summary.json",
+          confidence_level: 0.99,
+          max_ks_stat: 0.06,
+          min_samples: 500,
+        },
+      ],
+    });
+
+    const testGpuUuid = "GPU-11112222-3333-4444-5555-666677778888";
+    const runScenarioOnce = (opts: {
+      mVec: readonly number[];
+      relL2Interior: number;
+      fidelityStatus?: "verified" | "blocked_by_fidelity";
+      stagesProvenance?: readonly StageProvenanceRecord[];
+      requestedSpec?: {
+        engine: "fullmag";
+        discretization: "fem";
+        device: "gpu";
+        precision: "double";
+        execution_mode: "strict";
+      };
+    }) => {
+      const isGpu = Boolean(opts.requestedSpec);
+      const workerId = isGpu ? "w-v4-gpu" : "w-v4-1";
+      const enq = store.enqueueRun({
+        scenario_id: study.scenario_id,
+        force_rerun: true,
+        ...(opts.requestedSpec
+          ? {
+              environment_id: "env-fullmag-solver-gpu",
+              requested_profile: "fullmag-fem-gpu-fp64",
+              requested_lane: "fem_gpu",
+              requested_solver_spec: opts.requestedSpec,
+            }
+          : {}),
+      });
+      const claim = store.claimNextAttempt({
+        worker_id: workerId,
+        worker_type: "runner-solver",
+        capabilities: isGpu ? ["python3", "cpu", "gpu"] : ["python3", "cpu"],
+        environment_ids: [enq.run.environment_id],
+        ...(isGpu
+          ? { gpu_devices: [{ uuid: testGpuUuid, model: "NVIDIA Test GPU" }] }
+          : {}),
+      });
+      assert.ok(claim);
+
+      uploadJsonArtifact(
+        store,
+        claim.attempt_id,
+        workerId,
+        claim.lease_token,
+        claim.lease_generation,
+        "observables.json",
+        { m_vec: opts.mVec },
+      );
+      uploadJsonArtifact(
+        store,
+        claim.attempt_id,
+        workerId,
+        claim.lease_token,
+        claim.lease_generation,
+        "field3d_comparison.json",
+        {
+          schema_version: "fullmagvalid.field3d_comparison.v1",
+          by_assertion: {
+            s_state_3d: {
+              assertion_id: "s_state_3d",
+              quantity: "m",
+              invariance: "collective_shift",
+              rel_l2_global: 0.012,
+              linf_global: 0.03,
+              rel_l2_interior: opts.relL2Interior,
+              linf_interior: 0.02,
+              core_shift_nm: 0.6,
+              volume_overlap_ratio: 0.995,
+            },
+          },
+        },
+      );
+      uploadJsonArtifact(
+        store,
+        claim.attempt_id,
+        workerId,
+        claim.lease_token,
+        claim.lease_generation,
+        "spectrum.json",
+        {
+          schema_version: "fullmagvalid.spectrum.v1",
+          modes: [{ mode_index: 0, frequency_hz: 9.315e9, frequency_ghz: 9.315 }],
+          frequencies_ghz: [9.315],
+        },
+      );
+      uploadJsonArtifact(
+        store,
+        claim.attempt_id,
+        workerId,
+        claim.lease_token,
+        claim.lease_generation,
+        "hysteresis.json",
+        {
+          schema_version: "fullmagvalid.hysteresis.v1",
+          hc_t: 0.0454,
+          mr: 0.918,
+        },
+      );
+      uploadJsonArtifact(
+        store,
+        claim.attempt_id,
+        workerId,
+        claim.lease_token,
+        claim.lease_generation,
+        "ensemble_summary.json",
+        {
+          sample_count: 1000,
+          ks_stat: 0.035,
+        },
+      );
+
+      return store.completeWorkerAttempt(claim.attempt_id, {
+        worker_id: workerId,
+        lease_token: claim.lease_token,
+        lease_generation: claim.lease_generation,
+        status: "completed",
+        ...(isGpu
+          ? {
+              target_confirmed_stopped: true,
+              confirmed_gpu_uuid: testGpuUuid,
+              confirmed_gpu_model: "NVIDIA Test GPU",
+            }
+          : {}),
+        resolved_profile: isGpu ? "fullmag-fem-gpu-fp64" : "fullmag-solver-cpu",
+        target_execution_id: `exec_${claim.attempt_id}`,
+        solver_completed: true,
+        solver_duration_ms: 80,
+        ...(opts.fidelityStatus ? { fidelity_status: opts.fidelityStatus } : {}),
+        resolved_solver_spec: opts.requestedSpec
+          ? { ...opts.requestedSpec, gpu_uuid: testGpuUuid }
+          : {
+              engine: "fullmag",
+              discretization: "fdm",
+              device: "cpu",
+              precision: "double",
+            },
+        stages_provenance: opts.stagesProvenance ?? null,
+        telemetry: makeTelemetry(
+          isGpu ? "fullmag-fem-gpu-fp64" : "fullmag-solver-cpu",
+          `exec_${claim.attempt_id}`,
+          { isGpu, gpuUuid: testGpuUuid },
+        ),
+      });
+    };
+
+    // 1. All 6 assertions pass -> certified passed
+    const passing = runScenarioOnce({
+      mVec: [2e-4, 2e-4, 1.0], // l2 = 2.828e-4 <= 4.5e-4
+      relL2Interior: 0.005,
+    });
+    assert.equal(passing.run.verdict, "passed");
+    assert.equal(passing.run.physics_verdict, "passed");
+    assert.equal(passing.result?.physical_verification_passed, true);
+
+    // 2. Vector L2 norm fails even though L_inf (4e-4 <= 4.5e-4) would pass!
+    const l2Fail = runScenarioOnce({
+      mVec: [3e-4, 4e-4, 1.0], // linf = 4e-4, l2 = 5e-4 > 4.5e-4
+      relL2Interior: 0.005,
+    });
+    assert.equal(l2Fail.run.verdict, "failed");
+    assert.equal(l2Fail.run.physics_verdict, "failed");
+    assert.equal(l2Fail.result?.physical_verification_passed, false);
+
+    // 3. field3d.close threshold exceeded -> certified failed
+    const field3dFail = runScenarioOnce({
+      mVec: [2e-4, 2e-4, 1.0],
+      relL2Interior: 0.015, // > 0.008
+    });
+    assert.equal(field3dFail.run.verdict, "failed");
+    assert.equal(field3dFail.run.physics_verdict, "failed");
+
+    // 4. Task 5 blocked_by_fidelity gate still blocks a passing assertion suite
+    const fidBlocked = runScenarioOnce({
+      mVec: [2e-4, 2e-4, 1.0],
+      relL2Interior: 0.005,
+      fidelityStatus: "blocked_by_fidelity",
+    });
+    assert.equal(fidBlocked.run.verdict, "incomplete");
+    assert.equal(fidBlocked.run.fidelity_status, "blocked_by_fidelity");
+    assert.equal(fidBlocked.run.physics_verdict, "blocked_by_fidelity");
+    assert.equal(fidBlocked.result?.physical_verification_passed, false);
+
+    // 5. Stage 1 hybrid_cpu_poisson receipt violation still blocks passed via stagesProvenance gate (Task 3)
+    const badReceipt: FemGpuExecutionReceiptV1 = {
+      execution_class: "hybrid_cpu_poisson",
+      resolved_host_operator_mask: 1,
+      executed_host_operator_mask: 1,
+      fallback_count: 0,
+      hot_loop_compute_h2d_bytes: 0,
+      hot_loop_compute_d2h_bytes: 0,
+      accounting_valid: true,
+    };
+    const stageBlocked = runScenarioOnce({
+      mVec: [2e-4, 2e-4, 1.0],
+      relL2Interior: 0.005,
+      requestedSpec: {
+        engine: "fullmag",
+        discretization: "fem",
+        device: "gpu",
+        precision: "double",
+        execution_mode: "strict",
+      },
+      stagesProvenance: [
+        {
+          stage_index: 0,
+          stage_id: "relax",
+          study_kind: "relaxation",
+          discretization: "fem",
+          device: "gpu",
+          precision: "double",
+          execution_mode: "strict",
+          fallback_occurred: false,
+          fem_gpu_receipt: badReceipt,
+        },
+      ],
+    });
+    assert.equal(stageBlocked.run.verdict, "failed");
+    assert.equal(stageBlocked.run.physics_verdict, "blocked_by_fidelity");
+  } finally {
+    cleanup();
+  }
+});
+
+test("campaign re-evaluates pending series.close and vector parity.close when MuMax3 Oracle completes later", () => {
+  const { store, cleanup } = createTempHubStore();
+  try {
+    const t = Array.from({ length: 201 }, (_, i) => i * 5e-12); // 0..1 ns
+    const refMx = t.map((x) => Math.tanh((0.25e-9 - x) / 0.05e-9));
+    const goodCandMx = t.map((x) => Math.tanh((0.258e-9 - x) / 0.05e-9)); // 8 ps switch shift <= 20 ps
+    const badChiralityMy = t.map((x) => -Math.exp(-5e9 * x) * Math.sin(2 * Math.PI * 8e9 * x));
+    const refMy = t.map((x) => Math.exp(-5e9 * x) * Math.sin(2 * Math.PI * 8e9 * x));
+
+    const study = store.createScenarioDraft({
+      scenario_id: "sp4-series-parity-campaign",
+      title: "SP4 Series & Vector Parity Re-evaluation",
+      goal: "Verify series.close and vector parity.close stay pending before Oracle and re-evaluate upon Oracle completion.",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-fdm-cpu-fp64",
+      evidence_tier: "legacy_compat",
+      source_kind: "mx3",
+      package_files: {
+        "scenario.py": "print('sp4')\n",
+        "reference.mx3": "SetGridsize(64, 16, 1)\nSetCellsize(4e-9, 4e-9, 3e-9)\nRun(1e-9)\n",
+      },
+      steps: [{ step_id: "solve", action: "Run SP4" }],
+      assertions: [
+        { assertion_id: "done", step_id: "solve", kind: "solver.completed" },
+        {
+          assertion_id: "mx_switch_series",
+          step_id: "solve",
+          kind: "series.close",
+          metric: "mx",
+          unit: "1",
+          baseline_source: "oracle_mumax3",
+          max_rel_l2: 0.15,
+          max_linf: 0.35,
+          max_switch_time_err_s: 20e-12,
+        },
+        {
+          assertion_id: "my_chirality_series",
+          step_id: "solve",
+          kind: "series.close",
+          metric: "my",
+          unit: "1",
+          baseline_source: "oracle_mumax3",
+          max_rel_l2: 0.05,
+          max_linf: 0.1,
+        },
+        {
+          assertion_id: "final_vec_parity",
+          step_id: "solve",
+          kind: "parity.close",
+          norm: "l2",
+          actual: { artifact: "observables.json", field: "m_final_vec" },
+          baseline: { source: "oracle_mumax3", field: "m_final_vec" },
+          unit: "1",
+          atol: 4.5e-4,
+          rtol: 0,
+        },
+      ],
+    });
+
+    const campaign = store.createComparisonCampaign(study.scenario_id, {
+      include_mumax3_oracle: true,
+      baseline_mode: "oracle_mumax3",
+      target_commit: "a".repeat(40),
+      variants: [
+        {
+          variant_id: "fdm-cpu-good",
+          label: "FDM CPU Good",
+          enabled: true,
+          spec: {
+            engine: "fullmag",
+            variant_id: "fdm-cpu-good",
+            discretization: "fdm",
+            device: "cpu",
+            precision: "double",
+          },
+        },
+        {
+          variant_id: "fem-cpu-bad-chirality",
+          label: "FEM CPU Bad Chirality",
+          enabled: true,
+          spec: {
+            engine: "fullmag",
+            variant_id: "fem-cpu-bad-chirality",
+            discretization: "fem",
+            device: "cpu",
+            precision: "double",
+          },
+        },
+      ],
+    });
+
+    // Claim and complete both Fullmag CPU variants BEFORE MuMax3 Oracle runs!
+    const claimGood = store.claimNextAttempt({
+      worker_id: "w-cpu-1",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver"],
+    });
+    assert.ok(claimGood);
+    uploadJsonArtifact(store, claimGood.attempt_id, "w-cpu-1", claimGood.lease_token, claimGood.lease_generation, "observables.json", {
+      m_final_vec: [-0.96, 0.0002, 0.0],
+    });
+    uploadJsonArtifact(store, claimGood.attempt_id, "w-cpu-1", claimGood.lease_token, claimGood.lease_generation, "series.json", {
+      x_values: t,
+      x_key: "time_s",
+      x_label: "t",
+      x_unit: "s",
+      channels: {
+        mx: { unit: "1", values: goodCandMx },
+        my: { unit: "1", values: refMy },
+      },
+    });
+    const pendingGood = store.completeWorkerAttempt(claimGood.attempt_id, {
+      worker_id: "w-cpu-1",
+      lease_token: claimGood.lease_token,
+      lease_generation: claimGood.lease_generation,
+      status: "completed",
+      resolved_profile: claimGood.requested_profile,
+      target_execution_id: "exec_good",
+      solver_completed: true,
+      executed_commit_sha: "a".repeat(40),
+      solver_duration_ms: 120,
+      resolved_solver_spec: {
+        engine: "fullmag",
+        discretization: "fdm",
+        device: "cpu",
+        precision: "double",
+      },
+      telemetry: makeTelemetry(claimGood.requested_profile, "exec_good"),
+    });
+    assert.equal(pendingGood.run.verdict, "incomplete");
+
+    const claimBad = store.claimNextAttempt({
+      worker_id: "w-cpu-1",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver"],
+    });
+    assert.ok(claimBad);
+    uploadJsonArtifact(store, claimBad.attempt_id, "w-cpu-1", claimBad.lease_token, claimBad.lease_generation, "observables.json", {
+      m_final_vec: [-0.96, 0.0001, 0.0],
+    });
+    uploadJsonArtifact(store, claimBad.attempt_id, "w-cpu-1", claimBad.lease_token, claimBad.lease_generation, "series.json", {
+      x_values: t,
+      x_key: "time_s",
+      x_label: "t",
+      x_unit: "s",
+      channels: {
+        mx: { unit: "1", values: goodCandMx },
+        my: { unit: "1", values: badChiralityMy }, // opposite precession chirality!
+      },
+    });
+    const pendingBad = store.completeWorkerAttempt(claimBad.attempt_id, {
+      worker_id: "w-cpu-1",
+      lease_token: claimBad.lease_token,
+      lease_generation: claimBad.lease_generation,
+      status: "completed",
+      resolved_profile: claimBad.requested_profile,
+      target_execution_id: "exec_bad",
+      solver_completed: true,
+      executed_commit_sha: "a".repeat(40),
+      solver_duration_ms: 140,
+      resolved_solver_spec: {
+        engine: "fullmag",
+        discretization: "fem",
+        device: "cpu",
+        precision: "double",
+      },
+      telemetry: makeTelemetry(claimBad.requested_profile, "exec_bad"),
+    });
+    assert.equal(pendingBad.run.verdict, "incomplete");
+
+    // Now complete MuMax3 Oracle LAST
+    const claimOracle = store.claimNextAttempt({
+      worker_id: "w-mumax3-1",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "gpu", "mumax3"],
+      environment_ids: ["env-mumax3-oracle"],
+    });
+    assert.ok(claimOracle);
+    uploadJsonArtifact(store, claimOracle.attempt_id, "w-mumax3-1", claimOracle.lease_token, claimOracle.lease_generation, "observables.json", {
+      m_final_vec: [-0.96, 0.0, 0.0],
+      mx_final: -0.96,
+    });
+    uploadJsonArtifact(store, claimOracle.attempt_id, "w-mumax3-1", claimOracle.lease_token, claimOracle.lease_generation, "series.json", {
+      x_values: t,
+      x_key: "time_s",
+      x_label: "t",
+      x_unit: "s",
+      channels: {
+        mx: { unit: "1", values: refMx },
+        my: { unit: "1", values: refMy },
+      },
+    });
+    const oracleDone = store.completeWorkerAttempt(claimOracle.attempt_id, {
+      worker_id: "w-mumax3-1",
+      lease_token: claimOracle.lease_token,
+      lease_generation: claimOracle.lease_generation,
+      status: "completed",
+      resolved_profile: claimOracle.requested_profile,
+      target_execution_id: "exec_oracle",
+      solver_completed: true,
+      executed_commit_sha: "a".repeat(40),
+      solver_duration_ms: 95,
+      resolved_solver_spec: {
+        engine: "mumax3",
+        discretization: "fdm",
+        device: "gpu",
+        precision: "single",
+        oracle_version: "mumax3.10",
+        gpu_arch: "sm_89",
+        epilogue_version: "fmv-epilogue-v2",
+      },
+      telemetry: makeTelemetry(claimOracle.requested_profile, "exec_oracle", { isGpu: true }),
+    });
+    assert.equal(oracleDone.run.verdict, "passed");
+
+    // Verify re-evaluation updated both candidate runs accurately!
+    const refreshedGood = store.getRun(pendingGood.run.lab_run_id);
+    const refreshedBad = store.getRun(pendingBad.run.lab_run_id);
+    assert.equal(refreshedGood?.verdict, "passed");
+    assert.equal(refreshedGood?.physics_verdict, "passed");
+    assert.equal(refreshedBad?.verdict, "failed");
+    assert.equal(refreshedBad?.physics_verdict, "failed");
+
+    const campDetail = store.getCampaignDetail(campaign.campaign_id);
+    assert.equal(campDetail?.physics_summary.passed, 2); // Oracle + FDM CPU Good
+    assert.equal(campDetail?.physics_summary.failed, 1); // FEM CPU Bad Chirality
+  } finally {
+    cleanup();
+  }
+});
+
+test("campaign sweep honors apply_on_sweep=finest_only, certifies convergence.order across sweep points, generalizes metricError, and sets target_order_p", () => {
+  const { store, cleanup } = createTempHubStore();
+  try {
+    const commitSha = "c".repeat(40);
+    const study = store.createScenarioDraft({
+      scenario_id: "demag-sphere-convergence-v4",
+      title: "Demag Sphere Analytic Convergence",
+      goal: "Verify apply_on_sweep=finest_only and convergence.order certification without exchange_convergence hardcoding.",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-solver-cpu",
+      study_family: "magnetostatics_analytic",
+      evidence_tier: "legacy_compat",
+      package_files: {
+        "scenario.py": "print('sphere')\n",
+      },
+      steps: [{ step_id: "solve", action: "Solve demag sphere" }],
+      assertions: [
+        { assertion_id: "done", step_id: "solve", kind: "solver.completed" },
+        {
+          assertion_id: "finest_edemag",
+          step_id: "solve",
+          kind: "numeric.close",
+          apply_on_sweep: "finest_only",
+          actual: { artifact: "observables.json", field: "e_demag_rel_err" },
+          reference: { field: "e_demag_rel_err" },
+          expected_value: 0,
+          atol: 5e-4,
+          rtol: 0,
+          unit: "1",
+        },
+        {
+          assertion_id: "demag_order_p2",
+          step_id: "solve",
+          kind: "convergence.order",
+          metric: "h_demag_l2_err",
+          min_order_p: 1.8,
+          min_r2: 0.98,
+          require_monotonic_tail: true,
+        },
+      ],
+    });
+
+    const campaign = store.createComparisonCampaign(study.scenario_id, {
+      include_mumax3_oracle: false,
+      target_commit: commitSha,
+      sweep_param_name: "nx",
+      sweep_param_unit: "cells",
+      sweep_points: [
+        { label: "8 cells", value: 8 },
+        { label: "16 cells", value: 16 },
+        { label: "32 cells", value: 32 },
+        { label: "64 cells", value: 64 },
+      ],
+      variants: [
+        {
+          variant_id: "fem-cpu-order2",
+          label: "FEM CPU Order 2",
+          enabled: true,
+          spec: {
+            engine: "fullmag",
+            variant_id: "fem-cpu-order2",
+            discretization: "fem",
+            device: "cpu",
+            precision: "double",
+          },
+        },
+        {
+          variant_id: "fdm-cpu-plateau",
+          label: "FDM CPU Plateau",
+          enabled: true,
+          spec: {
+            engine: "fullmag",
+            variant_id: "fdm-cpu-plateau",
+            discretization: "fdm",
+            device: "cpu",
+            precision: "double",
+          },
+        },
+      ],
+    });
+
+    // Order-2 errors: nx=8 -> 1.6e-2, nx=16 -> 4.0e-3, nx=32 -> 1.0e-3, nx=64 -> 8e-16 (noise floor!)
+    // Note: coarse points nx=8,16,32 have e_demag_rel_err > 5e-4, which MUST pass because apply_on_sweep="finest_only"!
+    const order2ByNx: Record<number, { hErr: number; eErr: number }> = {
+      8: { hErr: 1.6e-2, eErr: 1.6e-2 },
+      16: { hErr: 4.0e-3, eErr: 4.0e-3 },
+      32: { hErr: 1.0e-3, eErr: 1.0e-3 },
+      64: { hErr: 8.0e-16, eErr: 2.0e-4 },
+    };
+    const plateauByNx: Record<number, { hErr: number; eErr: number }> = {
+      8: { hErr: 1.6e-2, eErr: 2.0e-4 },
+      16: { hErr: 1.52e-2, eErr: 2.0e-4 },
+      32: { hErr: 1.49e-2, eErr: 2.0e-4 },
+      64: { hErr: 1.48e-2, eErr: 2.0e-4 },
+    };
+
+    const order2RunIds: string[] = [];
+    const plateauRunIds: string[] = [];
+
+    for (let stepIdx = 0; stepIdx < 8; stepIdx += 1) {
+      const claim = store.claimNextAttempt({
+        worker_id: "w-sweep",
+        worker_type: "runner-solver",
+        capabilities: ["python3", "cpu"],
+        environment_ids: ["env-fullmag-solver"],
+      });
+      assert.ok(claim);
+      const nx = Number(claim.requested_solver_spec?.sweep_param_numeric);
+      const variantId = claim.requested_solver_spec?.variant_id;
+      const vals = variantId === "fem-cpu-order2" ? order2ByNx[nx]! : plateauByNx[nx]!;
+
+      uploadJsonArtifact(store, claim.attempt_id, "w-sweep", claim.lease_token, claim.lease_generation, "observables.json", {
+        h_demag_l2_err: vals.hErr,
+        e_demag_rel_err: vals.eErr,
+      });
+
+      const done = store.completeWorkerAttempt(claim.attempt_id, {
+        worker_id: "w-sweep",
+        lease_token: claim.lease_token,
+        lease_generation: claim.lease_generation,
+        status: "completed",
+        resolved_profile: claim.requested_profile,
+        target_execution_id: `exec_${claim.attempt_id}`,
+        solver_completed: true,
+        executed_commit_sha: commitSha,
+        solver_duration_ms: 60,
+        resolved_solver_spec: {
+          engine: "fullmag",
+          discretization: variantId === "fem-cpu-order2" ? "fem" : "fdm",
+          device: "cpu",
+          precision: "double",
+        },
+        telemetry: makeTelemetry(claim.requested_profile, `exec_${claim.attempt_id}`),
+      });
+
+      if (variantId === "fem-cpu-order2") {
+        order2RunIds.push(done.run.lab_run_id);
+      } else {
+        plateauRunIds.push(done.run.lab_run_id);
+      }
+    }
+
+    // All 4 runs of fem-cpu-order2 must now be certified 'passed', and all 4 runs of fdm-cpu-plateau 'failed'!
+    for (const runId of order2RunIds) {
+      const r = store.getRun(runId);
+      assert.equal(r?.verdict, "passed");
+      assert.equal(r?.physics_verdict, "passed");
+    }
+    for (const runId of plateauRunIds) {
+      const r = store.getRun(runId);
+      assert.equal(r?.verdict, "failed");
+      assert.equal(r?.physics_verdict, "failed");
+    }
+
+    // Verify getStudyConvergence generalizes metricError beyond exchange_convergence and exposes target_order_p = 1.8
+    const conv = store.getStudyConvergence({
+      scenarioId: study.scenario_id,
+      campaignId: campaign.campaign_id,
+      metricKey: "h_demag_l2_err",
+    });
+    assert.equal(conv.target_order_p, 1.8);
+    assert.ok(conv.available_metrics.includes("h_demag_l2_err"));
+    assert.equal(conv.series.length, 2);
+  } finally {
+    cleanup();
+  }
+});
+
+test("perf.regression compares ms_per_step and VRAM strictly against prior passed baselines on the same (host_node_id, gpu_uuid)", () => {
+  const { store, cleanup } = createTempHubStore();
+  try {
+    const gpuFast = "GPU-11111111-2222-3333-4444-555555555555";
+    const gpuSlow = "GPU-99999999-8888-7777-6666-555555555555";
+
+    const study = store.createScenarioDraft({
+      scenario_id: "fdm-gpu-perf-guard",
+      title: "FDM GPU Throughput & VRAM Regression Guard",
+      goal: "Verify perf.regression isolates baselines strictly per (host_node_id, gpu_uuid).",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-fdm-gpu-fp64",
+      evidence_tier: "legacy_compat",
+      package_files: {
+        "scenario.py": "print('perf')\n",
+      },
+      steps: [{ step_id: "solve", action: "Benchmark 100 steps" }],
+      assertions: [
+        { assertion_id: "done", step_id: "solve", kind: "solver.completed" },
+        {
+          assertion_id: "perf_guard",
+          step_id: "solve",
+          kind: "perf.regression",
+          ms_per_step_max_ratio: 1.2,
+          vram_max_ratio: 1.2,
+          require_same_gpu_uuid: true,
+        },
+      ],
+    });
+
+    const executeOnGpu = (params: {
+      workerId: string;
+      nodeId: string;
+      gpuUuid: string;
+      durationMs: number;
+      stepCount: number;
+      vramBytes: number;
+    }) => {
+      const enq = store.enqueueRun({
+        scenario_id: study.scenario_id,
+        requested_profile: "fullmag-fdm-gpu-fp64",
+        requested_lane: "fdm_gpu",
+        force_rerun: true,
+      });
+      const claim = store.claimNextAttempt({
+        worker_id: params.workerId,
+        worker_type: "runner-solver",
+        node_id: params.nodeId,
+        capabilities: ["python3", "gpu"],
+        environment_ids: [enq.run.environment_id],
+        gpu_devices: [{ uuid: params.gpuUuid, model: "NVIDIA Test GPU" }],
+      });
+      assert.ok(claim);
+
+      uploadJsonArtifact(store, claim.attempt_id, params.workerId, claim.lease_token, claim.lease_generation, "observables.json", {
+        step_count: params.stepCount,
+      });
+
+      return store.completeWorkerAttempt(claim.attempt_id, {
+        worker_id: params.workerId,
+        lease_token: claim.lease_token,
+        lease_generation: claim.lease_generation,
+        status: "completed",
+        target_confirmed_stopped: true,
+        resolved_profile: "fullmag-fdm-gpu-fp64",
+        target_execution_id: `exec_${claim.attempt_id}`,
+        solver_completed: true,
+        solver_duration_ms: params.durationMs,
+        execution_node_id: params.nodeId,
+        confirmed_gpu_uuid: params.gpuUuid,
+        confirmed_gpu_model: "NVIDIA Test GPU",
+        resolved_solver_spec: {
+          engine: "fullmag",
+          discretization: "fdm",
+          device: "gpu",
+          precision: "double",
+          host_node_id: params.nodeId,
+          gpu_uuid: params.gpuUuid,
+        },
+        telemetry: makeTelemetry("fullmag-fdm-gpu-fp64", `exec_${claim.attempt_id}`, {
+          isGpu: true,
+          gpuUuid: params.gpuUuid,
+          vramBytes: params.vramBytes,
+        }),
+      });
+    };
+
+    // 1. Establish baseline on (node-a, gpuFast): 100 ms / 100 steps = 1.0 ms/step, 200 MiB VRAM
+    const baseFast = executeOnGpu({
+      workerId: "w-gpu-fast",
+      nodeId: "node-a",
+      gpuUuid: gpuFast,
+      durationMs: 100,
+      stepCount: 100,
+      vramBytes: 200 * 1024 * 1024,
+    });
+    assert.equal(baseFast.run.verdict, "passed");
+
+    // 2. Run on slower card (node-a, gpuSlow): 250 ms / 100 steps = 2.5 ms/step -> MUST NOT compare against gpuFast!
+    const baseSlow = executeOnGpu({
+      workerId: "w-gpu-slow",
+      nodeId: "node-a",
+      gpuUuid: gpuSlow,
+      durationMs: 250,
+      stepCount: 100,
+      vramBytes: 200 * 1024 * 1024,
+    });
+    assert.equal(baseSlow.run.verdict, "passed");
+
+    // 3. Regression on (node-a, gpuFast): 135 ms / 100 steps = 1.35 ms/step (> 1.20x of 1.0) -> FAILS!
+    const regFast = executeOnGpu({
+      workerId: "w-gpu-fast",
+      nodeId: "node-a",
+      gpuUuid: gpuFast,
+      durationMs: 135,
+      stepCount: 100,
+      vramBytes: 200 * 1024 * 1024,
+    });
+    assert.equal(regFast.run.verdict, "failed");
+    assert.equal(regFast.run.physics_verdict, "failed");
+
+    // 4. Non-regressing run on (node-a, gpuSlow): 275 ms / 100 steps = 2.75 ms/step (1.10x <= 1.20x of 2.5) -> PASSES!
+    const okSlow = executeOnGpu({
+      workerId: "w-gpu-slow",
+      nodeId: "node-a",
+      gpuUuid: gpuSlow,
+      durationMs: 275,
+      stepCount: 100,
+      vramBytes: 210 * 1024 * 1024,
+    });
+    assert.equal(okSlow.run.verdict, "passed");
+  } finally {
+    cleanup();
+  }
+});
