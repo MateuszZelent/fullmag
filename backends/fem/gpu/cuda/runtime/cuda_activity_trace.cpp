@@ -1335,23 +1335,25 @@ void writer_loop(ActivityTrace &trace) {
     trace.changed.notify_all();
 }
 
+constexpr CUpti_ActivityKind kKinds[] = {
+    CUPTI_ACTIVITY_KIND_DRIVER,
+    CUPTI_ACTIVITY_KIND_RUNTIME,
+    CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL,
+    CUPTI_ACTIVITY_KIND_MEMCPY,
+    CUPTI_ACTIVITY_KIND_MEMSET,
+    CUPTI_ACTIVITY_KIND_SYNCHRONIZATION,
+    CUPTI_ACTIVITY_KIND_MEMORY2,
+    CUPTI_ACTIVITY_KIND_CUDA_EVENT,
+};
+// API 28 decouples event metadata from synchronization: enable both explicitly.
+
 void disable_and_flush(ActivityTrace &trace) {
     trace.callbacks_accepting.store(false, std::memory_order_release);
-    static constexpr CUpti_ActivityKind kinds[] = {
-        CUPTI_ACTIVITY_KIND_DRIVER,
-        CUPTI_ACTIVITY_KIND_RUNTIME,
-        CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL,
-        CUPTI_ACTIVITY_KIND_MEMCPY,
-        CUPTI_ACTIVITY_KIND_MEMSET,
-        CUPTI_ACTIVITY_KIND_SYNCHRONIZATION,
-        CUPTI_ACTIVITY_KIND_MEMORY2,
-        CUPTI_ACTIVITY_KIND_CUDA_EVENT,
-    };
     {
         std::lock_guard<std::mutex> flush_lock(trace.flush_mutex);
-        for (size_t index = 0; index < std::size(kinds); ++index) {
+        for (size_t index = 0; index < std::size(kKinds); ++index) {
             if (trace.enabled[index]) {
-                const CUptiResult result = g_cupti.cuptiActivityDisable(kinds[index]);
+                const CUptiResult result = g_cupti.cuptiActivityDisable(kKinds[index]);
                 if (result != CUPTI_SUCCESS) {
                     increment(trace.counts.api_errors);
                     trace.collector_poisoned.store(true, std::memory_order_release);
@@ -1488,7 +1490,11 @@ bool slots_idle(ActivityTrace &trace) {
     return true;
 }
 
-bool append_header(ActivityTrace &trace, uint64_t max_bytes, uint32_t duration_ms) {
+bool append_header(ActivityTrace &trace, uint64_t max_bytes, uint32_t duration_ms, bool device_only) {
+    const char *activities = device_only
+        ? "\"kernel\",\"memcpy\",\"memset\",\"memory\""
+        : "\"driver_api\",\"runtime_api\",\"kernel\",\"memcpy\","
+          "\"memset\",\"synchronization\",\"memory\",\"cuda_event_metadata\"";
     char header[512]{};
     const int length = std::snprintf(
         header, sizeof(header),
@@ -1496,9 +1502,8 @@ bool append_header(ActivityTrace &trace, uint64_t max_bytes, uint32_t duration_m
         "\"timestamp_domain\":\"cupti_activity_ns\",\"cupti_api_version\":%u,"
         "\"clock_source\":\"clock_monotonic\",\"timestamp_callback_registered\":true,"
         "\"max_bytes\":%llu,\"max_duration_ms\":%u,"
-        "\"activity_kinds\":[\"driver_api\",\"runtime_api\",\"kernel\",\"memcpy\","
-        "\"memset\",\"synchronization\",\"memory\",\"cuda_event_metadata\"]}\n",
-        g_cupti.version, static_cast<unsigned long long>(max_bytes), duration_ms);
+        "\"activity_kinds\":[%s]}\n",
+        g_cupti.version, static_cast<unsigned long long>(max_bytes), duration_ms, activities);
     if (length <= 0 || static_cast<size_t>(length) >= sizeof(header) ||
         static_cast<uint64_t>(length) > max_bytes) return false;
     size_t written = 0;
@@ -1575,18 +1580,6 @@ void report_buffer_pressure(const ActivityTrace &trace) {
                  static_cast<unsigned long long>(read_count(trace.normal_flush_errors)),
                  static_cast<unsigned long long>(read_count(trace.normal_flush_ns)));
 }
-
-constexpr CUpti_ActivityKind kKinds[] = {
-    CUPTI_ACTIVITY_KIND_DRIVER,
-    CUPTI_ACTIVITY_KIND_RUNTIME,
-    CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL,
-    CUPTI_ACTIVITY_KIND_MEMCPY,
-    CUPTI_ACTIVITY_KIND_MEMSET,
-    CUPTI_ACTIVITY_KIND_SYNCHRONIZATION,
-    CUPTI_ACTIVITY_KIND_MEMORY2,
-    CUPTI_ACTIVITY_KIND_CUDA_EVENT,
-};
-// API 28 decouples event metadata from synchronization: enable both explicitly.
 
 void terminate_failed_start(ActivityTrace &trace) {
     request_stop(trace);
@@ -1862,7 +1855,7 @@ extern "C" int fullmag_fem_cuda_trace_available_v1(void) {
 
 static int start_cuda_activity_trace(
     int fd, uint64_t max_bytes, uint32_t max_duration_ms, uint64_t *token,
-    TraceLimitScope limit_scope) {
+    TraceLimitScope limit_scope, bool device_only = false) {
     if (token == nullptr) return FULLMAG_FEM_ERR_INVALID;
     *token = 0;
     std::lock_guard<std::mutex> api_lock(g_api_mutex);
@@ -1898,7 +1891,7 @@ static int start_cuda_activity_trace(
         return FULLMAG_FEM_ERR_INTERNAL;
     }
 
-    if (!append_header(g_trace, max_bytes, max_duration_ms)) {
+    if (!append_header(g_trace, max_bytes, max_duration_ms, device_only)) {
         ::close(duplicate);
         g_trace.output_fd.store(-1);
         return FULLMAG_FEM_ERR_INTERNAL;
@@ -1926,7 +1919,11 @@ static int start_cuda_activity_trace(
     }
 
     for (size_t index = 0; index < std::size(kKinds); ++index) {
-        const CUptiResult result = g_cupti.cuptiActivityEnable(kKinds[index]);
+        const auto kind = kKinds[index];
+        if (device_only && kind != CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL &&
+            kind != CUPTI_ACTIVITY_KIND_MEMCPY && kind != CUPTI_ACTIVITY_KIND_MEMSET &&
+            kind != CUPTI_ACTIVITY_KIND_MEMORY2) continue;
+        const CUptiResult result = g_cupti.cuptiActivityEnable(kind);
         if (result != CUPTI_SUCCESS) {
             std::fprintf(stderr, "cuda_activity_trace: enable kind=%u failed: CUPTI result=%u\n",
                          static_cast<unsigned>(kKinds[index]), static_cast<unsigned>(result));
@@ -1954,6 +1951,12 @@ static int start_cuda_activity_trace(
 extern "C" int fullmag_fem_cuda_trace_start_v1(
     int fd, uint64_t max_bytes, uint32_t max_duration_ms, uint64_t *token) {
     return start_cuda_activity_trace(fd, max_bytes, max_duration_ms, token, TraceLimitScope::Capture);
+}
+
+extern "C" int fullmag_fem_cuda_trace_start_device_v1(
+    int fd, uint64_t max_bytes, uint32_t max_duration_ms, uint64_t *token) {
+    return start_cuda_activity_trace(fd, max_bytes, max_duration_ms, token,
+                                     TraceLimitScope::Capture, true);
 }
 
 extern "C" int fullmag_fem_cuda_trace_start_modal_v1(
@@ -2025,6 +2028,11 @@ extern "C" int fullmag_fem_cuda_trace_start_v1(
     int, uint64_t, uint32_t, uint64_t *token) {
     if (token != nullptr) *token = 0;
     return FULLMAG_FEM_ERR_UNAVAILABLE;
+}
+
+extern "C" int fullmag_fem_cuda_trace_start_device_v1(
+    int fd, uint64_t max_bytes, uint32_t max_duration_ms, uint64_t *token) {
+    return fullmag_fem_cuda_trace_start_v1(fd, max_bytes, max_duration_ms, token);
 }
 
 extern "C" int fullmag_fem_cuda_trace_start_modal_v1(

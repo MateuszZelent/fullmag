@@ -23,11 +23,18 @@ else:
 
 
 FILE = "nonlinear-cuda-activity"
-MAX_BYTES = 256 << 20
+MAX_BYTES = 512 << 20
+LEGACY_MAX_BYTES = 256 << 20
 MAX_MS = 120_000
 ORBIT = "mfem_cuda_conservative_orbit_hbm_v1"
 HILL = "mfem_cuda_fourier_hill_v1"
+DRIVEN = "mfem_cuda_driven_orbit_hbm_v1"
+PERIODIC = "mfem_cuda_periodic_fourier_hill_v1"
 EXPECTED = {
+    DRIVEN: ("evaluate_batch_kernel", "driven_residual", "driven_certificate"),
+    PERIODIC: ("periodic_cell_tangent_directions_kernel", "assemble_periodic_cell_generator_chunk_kernel",
+               "apply_periodic_cell_tangent_connection_kernel", "add_rf_kernel",
+               "build_periodic_cell_hill_matrix_kernel", "eigen_metrics_kernel"),
     ORBIT: ("evaluate_batch_kernel", "conservative_residual", "conservative_certificate"),
     HILL: ("evaluate_jvp_batch_kernel", "tangent_connection_kernel",
            "assemble_generator_chunk_kernel", "build_hill_matrix_kernel", "eigen_metrics_kernel"),
@@ -106,9 +113,16 @@ def _scan(path: Path, receipt: dict, device: int) -> dict:
         _check(header["type"] == "header" and header["schema"] == "worker_cuda_trace.v1"
                and header["cupti_api_version"] == stats["cupti_version"]
                and header["timestamp_domain"] == "cupti_activity_ns"
-               and header["max_bytes"] == receipt["max_bytes"] == MAX_BYTES
+               and header["max_bytes"] == receipt["max_bytes"] == (
+                   MAX_BYTES if receipt["limits_apply_to"] == "device_activity" else LEGACY_MAX_BYTES)
                and header["max_duration_ms"] == receipt["max_duration_ms"] == MAX_MS,
                "inconsistent CUPTI header or capture budget")
+        kinds = set(header["activity_kinds"])
+        _check(receipt["limits_apply_to"] in {"device_activity", "ndjson_sample"}
+               and {"kernel", "memory", "memcpy"}.issubset(kinds)
+               and (receipt["limits_apply_to"] != "device_activity" or
+                    kinds == {"kernel", "memcpy", "memset", "memory"}),
+               "invalid CUDA activity coverage")
         while raw := stream.readline(16385):
             _check(len(raw) <= 16384 and raw.endswith(b"\n"), "broken CUDA activity record")
             digest.update(raw)
@@ -155,20 +169,36 @@ def _scan(path: Path, receipt: dict, device: int) -> dict:
     }
 
 
-def check_stage(directory: Path, run_id: str, stage_index: int, payloads: list[dict]) -> dict:
+def check_stage(directory: Path, run_id: str, stage_index: int, payloads: list[dict],
+                *, palc: bool = False, driven_hill: bool = False) -> dict:
     """Compare one CUPTI stage with the ABI receipts for its individual solves."""
     trace = _document(directory / f"{FILE}.json")
     _check(trace["schema"] == "fullmag.headless.nonlinear_cuda_activity.v1"
            and trace["run_id"] == run_id and trace["stage_id"] == f"stage-{stage_index:03d}"
            and trace["activity_filename"] == f"{FILE}.ndjson", "wrong CUDA stage or run identity")
     _check(bool(payloads), "no native receipts in the selected stage")
-    for payload in payloads:
-        require_fem_execution(payload, expected_device="gpu", expected_host_solver_fallback=False)
+    _check(all(isinstance(p.get("execution"), dict) and
+               isinstance(p["execution"].get("resolved_execution"), dict) for p in payloads),
+           "missing native execution")
     calls = [p["execution"] for p in payloads]
-    resolved = calls[0]["resolved_execution"]
-    _check(all(c["resolved_execution"] == resolved for c in calls), "inconsistent native call identities")
+    # The direct Poisson factorization and its maximum residual can
+    # differ between Gamma and signed Q. Keep them per call.
+    identities = [{k: v for k, v in call["resolved_execution"].items() if not k.startswith("poisson_")}
+                  for call in calls]
+    resolved = identities[0]
+    _check(all(identity == resolved for identity in identities), "inconsistent native call identities")
+    poisson = [{k: v for k, v in call["resolved_execution"].items() if k.startswith("poisson_")}
+               for call in calls]
     executor = resolved["executor"]
     _check(executor in EXPECTED, "unknown nonlinear CUDA executor")
+    is_hill = executor in {HILL, PERIODIC}
+    for payload in payloads:
+        require_fem_execution(
+            payload, expected_device="gpu", expected_host_solver_fallback=False,
+            expected_linear_solver="cusolverDnXgeev" if is_hill else "cusolverDnDgetrf_getrs",
+            expected_linear_solver_execution="cuda_with_host_workspace" if is_hill else "cuda",
+            minimum_linear_solve_count=2 if is_hill else 0,
+        )
     report = _scan(directory / f"{FILE}.ndjson", trace, resolved["device_ordinal"])
     names = report.pop("native_names")
     receipts = [c["receipt"] for c in calls]
@@ -179,15 +209,37 @@ def check_stage(directory: Path, run_id: str, stage_index: int, payloads: list[d
     required = list(EXPECTED[executor])
     if executor == ORBIT and totals["linear_solve_count"]:
         required.extend(("evaluate_jvp_batch_kernel", "project_jacobian"))
+    if executor == DRIVEN:
+        _check(totals["linear_solve_count"] > 0, "driven branch has no Newton solves")
+        required.extend(("driven_jacobian", "project_jacobian"))
+    if palc:
+        required.extend(("secant_predictor", "arclength_plane"))
+    if driven_hill:
+        required.append("add_rf_kernel")
+        _check(not any(s in k for k in names for s in (
+            "phase_vector_kernel", "phase_residual_kernel", "isolate_phase_block_kernel",
+            "phase_eigenvector_kernel",
+        )), "driven Hill execution attempted phase isolation")
+    real, complex_ = "cusolverDnDgetrf_getrs", "cusolverDnZgetrf_getrs"
+    for row in poisson:
+        _check(row.get("poisson_solver") in (None, real, [real, complex_]),
+               "invalid Poisson solver mask for this orbit")
+    for solver, symbol in ((real, "residual_real_kernel"), (complex_, "residual_complex_kernel")):
+        claimed = sum(row.get("poisson_solver") in (solver, [real, complex_]) for row in poisson)
+        seen = sum(count for key, count in names.items() if symbol in key)
+        _check(seen >= claimed and bool(seen) == bool(claimed),
+               f"Poisson solver activity mismatch for {symbol}")
     for symbol in required:
-        _check(any(symbol in key for key in names), f"missing native kernel {symbol}")
+        _check(sum(count for key, count in names.items() if symbol in key) >= len(calls),
+               f"missing native kernel {symbol}")
     for short, name in (("h2d_bytes", "host_to_device"), ("d2h_bytes", "device_to_host")):
         _check(report["transfers_bytes"].get(name, 0) >= totals[short] > 0,
                f"CUPTI accounts for fewer {short} than the solver")
     peak = max(r["peak_workspace_bytes"] for r in receipts)
     _check(report["peak_new_device_bytes"] >= peak > 0, "CUPTI memory below solver workspace")
     return {**report, "stage_id": trace["stage_id"], "resolved_execution": resolved,
-            "solves": len(calls), "native": {**totals, "peak_workspace_bytes": peak}}
+            "solves": len(calls), "poisson": poisson if any(poisson) else [],
+            "native": {**totals, "peak_workspace_bytes": peak}}
 
 
 def check_run(root: Path) -> dict:
@@ -210,24 +262,57 @@ def check_run(root: Path) -> dict:
                "expected a strict FEM GPU FP64 session")
     _check(resolved["fallback"] is None, "session reports fallback")
     reports = []
+    source = None
+    manifests = {
+        "flat_nonlinear_dispersion": (ORBIT, "nonlinear_orbit.zarr/stages/stage_0000_orbit/manifest.json"),
+        "flat_nonlinear_frequency_response": (DRIVEN, "nonlinear_frc.zarr/frc_manifest.json"),
+    }
     for index, stage in enumerate(metadata["stages"]):
         name = stage["id"]
         _check(re.fullmatch(r"[a-z0-9_]+", name) is not None, "invalid CLI stage")
         directory = root / "artifacts" if name == "final" else root / "stages" / name
         spectra = directory / "floquet_stability" / "spectra.jsonl"
+        has_palc = False
         if spectra.exists():
+            _check(source is not None and spectra.is_file() and not spectra.is_symlink(),
+                   "Hill stage lacks a prior source orbit")
+            hill = _document(spectra.with_name("manifest.json"))
+            _check(hill["state"] == "completed" and hill["stage_id"] == f"stage-{index:03d}" and
+                   hill["source_orbit_manifest_sha256"] == source["hash"] and
+                   hill["source_physics_sha256"] == source["physics"] and
+                   hill["source_orbit_stage_id"] == source["id"], "wrong Hill source identity")
             with spectra.open("rb") as stream:
                 payloads = [json.loads(row) for row in stream]
-        elif stage["kind"] == "flat_nonlinear_dispersion":
-            manifest = directory / "nonlinear_orbit.zarr" / "stages" / "stage_0000_orbit" / "manifest.json"
-            payloads = [_document(manifest)["provenance"]]
+            allowed = {HILL, PERIODIC} if source["executor"] == DRIVEN else {HILL}
+        elif stage["kind"] in manifests:
+            _check(source is None, "ambiguous orbit stage")
+            executor, suffix = manifests[stage["kind"]]
+            manifest = directory / suffix
+            document = _document(manifest)
+            provenance = document["provenance"]
+            if executor == DRIVEN:
+                points = manifest.with_name("points.jsonl")
+                _check(document["state"] == "completed" and document["points"] == points.name and
+                       points.is_file() and not points.is_symlink(), "invalid driven branch layout")
+                with points.open("rb") as stream:
+                    indices = [json.loads(row)["index"] for row in stream]
+                _check(_uint(document["point_count"], "FRC point count") == len(indices) >= 2
+                       and indices == list(range(len(indices))), "incomplete driven branch")
+                has_palc = document["point_count"] > 2
+            source = {"executor": executor, "hash": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                      "physics": provenance["resolved_physics_sha256"], "id": provenance["active_stage_id"]}
+            _check(re.fullmatch(r"[0-9a-f]{64}", source["physics"]) is not None and source["id"],
+                   "invalid orbit physics identity")
+            payloads = [provenance]
+            allowed = {executor}
         else:
             _check(not (directory / f"{FILE}.json").exists(), "unexpected CUDA activity stage")
             continue
-        reports.append(check_stage(directory, metadata["run_id"], index, payloads))
-    _check(len(reports) >= 2 and reports[0]["resolved_execution"]["executor"] == ORBIT
-           and all(r["resolved_execution"]["executor"] == HILL for r in reports[1:]),
-           "both nonlinear orbit and Hill coverage are required")
+        report = check_stage(directory, metadata["run_id"], index, payloads, palc=has_palc,
+                             driven_hill=spectra.exists() and source["executor"] == DRIVEN)
+        _check(report["resolved_execution"]["executor"] in allowed, "wrong executor for nonlinear stage")
+        reports.append(report)
+    _check(len(reports) >= 2 and source is not None, "both nonlinear orbit and Hill coverage are required")
     for field in ("device_ordinal", "device_uuid", "compute_capability"):
         _check(all(r["resolved_execution"][field] == reports[0]["resolved_execution"][field]
                    for r in reports), f"CUDA {field} changed across stages")

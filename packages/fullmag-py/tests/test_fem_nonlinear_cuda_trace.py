@@ -6,7 +6,7 @@ import json
 import pytest
 
 from examples.validation.check_fem_nonlinear_cuda_trace import (
-    EXPECTED, FILE, HILL, MAX_BYTES, MAX_MS, ORBIT, STATS,
+    DRIVEN, EXPECTED, FILE, HILL, MAX_BYTES, MAX_MS, ORBIT, PERIODIC, STATS,
     _live_device_bytes, check_run,
 )
 
@@ -20,7 +20,7 @@ def _stage(directory, index, executor, *, symbols=None):
     names = list(EXPECTED[executor]) if symbols is None else symbols
     header = dict(type="header", schema="worker_cuda_trace.v1", cupti_api_version=28,
                   max_bytes=MAX_BYTES, max_duration_ms=MAX_MS,
-                  activity_kinds=["kernel", "memory", "memcpy"], timestamp_domain="cupti_activity_ns")
+                  activity_kinds=["kernel", "memory", "memcpy", "memset"], timestamp_domain="cupti_activity_ns")
     events = []
 
     def add(kind, name, **details):
@@ -45,16 +45,18 @@ def _stage(directory, index, executor, *, symbols=None):
     _write(directory / f"{FILE}.json",
            dict(schema="fullmag.headless.nonlinear_cuda_activity.v1", run_id="run1",
                 stage_id=f"stage-{index:03d}", activity_filename=f"{FILE}.ndjson",
-                activity_bytes=len(raw), max_bytes=MAX_BYTES, max_duration_ms=MAX_MS,
+                activity_bytes=len(raw), limits_apply_to="device_activity", max_bytes=MAX_BYTES, max_duration_ms=MAX_MS,
                 activity_sha256=hashlib.sha256(raw).hexdigest(), end=dict(status_code=0, stats=stats)))
     (directory / f"{FILE}.ndjson").write_bytes(raw)
     lane = dict(device="gpu", precision="double", mode="strict")
     identity = dict(device_ordinal=0, device_uuid="10" * 16)
+    hill = executor in {HILL, PERIODIC}
     return dict(execution=dict(
         requested_execution=lane,
         resolved_execution=dict(**lane, **identity, backend="fem", compute_capability=[7, 5],
                                 fallback=None, host_solver_fallback=False, executor=executor,
-                                linear_solver="solver", linear_solver_execution="cuda"),
+                                linear_solver="cusolverDnXgeev" if hill else "cusolverDnDgetrf_getrs",
+                                linear_solver_execution="cuda_with_host_workspace" if hill else "cuda"),
         receipt=dict(**identity, precision="double", compute_major=7, compute_minor=5, fallback_count=0,
                      kernel_count=len(names), linear_solve_count=0 if executor == ORBIT else 2,
                      h2d_bytes=36, d2h_bytes=16, peak_workspace_bytes=80, preparation_seconds=0.1,
@@ -62,7 +64,7 @@ def _stage(directory, index, executor, *, symbols=None):
     ))
 
 
-def _case(tmp_path, *, hill_symbols=None):
+def _case(tmp_path, *, hill_symbols=None, driven=False, omit=None):
     root = tmp_path / "example.zarr"
     source = b"# input\n"
     root.with_suffix(".py").write_bytes(source)
@@ -73,15 +75,35 @@ def _case(tmp_path, *, hill_symbols=None):
                 script_sha256=digest, script_sha256_after=digest, container_script=path, cli_seconds=4.0,
                 mode="exec", exit_code=0, np=1, nonlinear_cuda_trace=True))
     lane = dict(backend="fem", device="gpu", mode="strict", precision="double")
+    kind = "flat_nonlinear_frequency_response" if driven else "flat_nonlinear_dispersion"
     _write(root / "fullmag-run.json",
            dict(status="completed", exit_code=0, run_id="run1", source=dict(path=path, sha256=digest),
                 resolved=dict(**lane, requested_effective=lane, fallback=None),
-                stages=[dict(id="stage_00", kind="flat_nonlinear_dispersion"), dict(id="final", kind=None)]))
+                stages=[dict(id="stage_00", kind=kind), dict(id="final", kind=None)]))
     first = root / "stages" / "stage_00"
-    _write(first / "nonlinear_orbit.zarr" / "stages" / "stage_0000_orbit" / "manifest.json",
-           dict(provenance=_stage(first, 0, ORBIT)))
+    if driven:
+        source_manifest = first / "nonlinear_frc.zarr" / "frc_manifest.json"
+        symbols = [*EXPECTED[DRIVEN], "driven_jacobian", "project_jacobian",
+                   "secant_predictor", "arclength_plane"]
+        if omit:
+            symbols.remove(omit)
+        source_manifest.parent.mkdir(parents=True, exist_ok=True)
+        source_manifest.with_name("points.jsonl").write_text(
+            "".join(json.dumps({"index": i}) + "\n" for i in range(3)))
+        result = dict(state="completed", point_count=3, points="points.jsonl",
+                      provenance=_stage(first, 0, DRIVEN, symbols=symbols))
+    else:
+        source_manifest = first / "nonlinear_orbit.zarr" / "stages" / "stage_0000_orbit" / "manifest.json"
+        result = dict(provenance=_stage(first, 0, ORBIT))
+    result["provenance"].update(active_stage_id="orbit", resolved_physics_sha256="b" * 64)
+    _write(source_manifest, result)
     final = root / "artifacts"
-    _write(final / "floquet_stability" / "spectra.jsonl", _stage(final, 1, HILL, symbols=hill_symbols))
+    _write(final / "floquet_stability" / "manifest.json",
+           dict(state="completed", stage_id="stage-001", source_orbit_stage_id="orbit",
+                source_orbit_manifest_sha256=hashlib.sha256(source_manifest.read_bytes()).hexdigest(),
+                source_physics_sha256="b" * 64))
+    _write(final / "floquet_stability" / "spectra.jsonl",
+           _stage(final, 1, PERIODIC if driven else HILL, symbols=hill_symbols))
     return root
 
 
@@ -146,4 +168,68 @@ def test_changed_script_rejected(tmp_path):
     root = _case(tmp_path)
     root.with_suffix(".py").write_bytes(b"# other\n")
     with pytest.raises(ValueError, match="snapshot"):
+        check_run(root)
+
+
+def test_driven_branch_and_signed_hill_operator_are_visible(tmp_path):
+    result = check_run(_case(tmp_path, driven=True))
+    assert [r["resolved_execution"]["executor"] for r in result["stages"]] == [DRIVEN, PERIODIC]
+
+
+@pytest.mark.parametrize("symbol", ["driven_jacobian", "secant_predictor", "arclength_plane"])
+def test_claimed_branch_requires_device_correctors(tmp_path, symbol):
+    with pytest.raises(ValueError, match=symbol):
+        check_run(_case(tmp_path, driven=True, omit=symbol))
+
+
+@pytest.mark.parametrize("field", ["source_orbit_stage_id", "source_orbit_manifest_sha256",
+                                   "source_physics_sha256"])
+def test_hill_must_identify_the_orbit_that_was_traced(tmp_path, field):
+    root = _case(tmp_path, driven=True)
+    path = root / "artifacts" / "floquet_stability" / "manifest.json"
+    manifest = json.loads(path.read_bytes())
+    manifest[field] = "c" * 64
+    _write(path, manifest)
+    with pytest.raises(ValueError, match="source identity"):
+        check_run(root)
+
+
+def test_periodic_hill_requires_the_complex_generator(tmp_path):
+    with pytest.raises(ValueError, match="periodic_cell"):
+        check_run(_case(tmp_path, driven=True, hill_symbols=EXPECTED[HILL]))
+
+
+@pytest.mark.parametrize("symbol", [
+    "phase_vector_kernel", "phase_residual_kernel", "phase_eigenvector_kernel",
+    "isolate_phase_block_kernel",
+])
+def test_driven_pump_must_not_isolate_a_phase_mode(tmp_path, symbol):
+    with pytest.raises(ValueError, match="phase isolation"):
+        check_run(_case(tmp_path, driven=True, hill_symbols=[*EXPECTED[PERIODIC], symbol]))
+
+
+@pytest.mark.parametrize("missing", ["real", "complex", "claim", None])
+def test_both_poisson_residual_kernels_are_bound_to_the_solver_mask(tmp_path, missing):
+    symbols = [*EXPECTED[PERIODIC], *(f"residual_{part}_kernel" for part in ("real", "complex")
+                                     if part != missing)]
+    root = _case(tmp_path, driven=True, hill_symbols=symbols)
+    path = root / "artifacts" / "floquet_stability" / "spectra.jsonl"
+    row = json.loads(path.read_bytes())
+    if missing != "claim":
+        row["execution"]["resolved_execution"]["poisson_solver"] = [
+            "cusolverDnDgetrf_getrs", "cusolverDnZgetrf_getrs",
+        ]
+        _write(path, row)
+    if missing is None:
+        assert check_run(root)["stages"][1]["poisson"]
+    else:
+        with pytest.raises(ValueError, match="Poisson solver activity mismatch"):
+            check_run(root)
+
+
+def test_branch_rejects_repeated_index_before_counting_kernel_evidence(tmp_path):
+    root = _case(tmp_path, driven=True)
+    path = root / "stages" / "stage_00" / "nonlinear_frc.zarr" / "points.jsonl"
+    path.write_text('{"index":0}\n{"index":1}\n{"index":1}\n')
+    with pytest.raises(ValueError, match="incomplete driven branch"):
         check_run(root)

@@ -32,7 +32,7 @@ const NONLINEAR: Capture = Capture {
     activity: "nonlinear-cuda-activity.ndjson",
     receipt: "nonlinear-cuda-activity.json",
     schema: "fullmag.headless.nonlinear_cuda_activity.v1",
-    max_bytes: 256 * 1024 * 1024,
+    max_bytes: 512 * 1024 * 1024,
     keep_modal_counters: false,
 };
 
@@ -103,7 +103,7 @@ impl StageCudaTrace {
                 MAX_DURATION_MS,
             )
         } else {
-            fullmag_runner::FemCudaTrace::start(&activity, target.max_bytes, MAX_DURATION_MS)
+            fullmag_runner::FemCudaTrace::start_device(&activity, target.max_bytes, MAX_DURATION_MS)
         }
         .map_err(anyhow::Error::msg)?;
         Ok(Some(Self {
@@ -136,7 +136,7 @@ impl StageCudaTrace {
                 "activity_filename": self.target.activity,
                 "activity_sha256": format!("{:x}", hasher.finalize()),
                 "activity_bytes": self.activity.metadata()?.len(),
-                "limits_apply_to": "ndjson_sample",
+                "limits_apply_to": if self.target.keep_modal_counters { "ndjson_sample" } else { "device_activity" },
                 "max_bytes": self.target.max_bytes,
                 "max_duration_ms": MAX_DURATION_MS,
                 "end": end,

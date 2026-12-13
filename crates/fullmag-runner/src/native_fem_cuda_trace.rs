@@ -41,17 +41,28 @@ pub struct FemCudaTrace {
     token: Option<u64>,
 }
 
+enum TraceMode {
+    Standard,
+    Device,
+    ModalSample,
+}
+
 impl FemCudaTrace {
     pub fn start(file: &File, max_bytes: u64, max_duration_ms: u32) -> Result<Self, String> {
-        Self::start_capture(file, max_bytes, max_duration_ms, false)
+        Self::start_capture(file, max_bytes, max_duration_ms, TraceMode::Standard)
+    }
+
+    /// Bound a full device activity capture without recording host API events.
+    pub fn start_device(file: &File, max_bytes: u64, max_duration_ms: u32) -> Result<Self, String> {
+        Self::start_capture(file, max_bytes, max_duration_ms, TraceMode::Device)
     }
 
     /// Keep the tagged native solve measurements active after the file sample fills.
     pub fn start_modal_sample(file: &File, max_bytes: u64, max_duration_ms: u32) -> Result<Self, String> {
-        Self::start_capture(file, max_bytes, max_duration_ms, true)
+        Self::start_capture(file, max_bytes, max_duration_ms, TraceMode::ModalSample)
     }
 
-    fn start_capture(file: &File, max_bytes: u64, max_duration_ms: u32, modal: bool) -> Result<Self, String> {
+    fn start_capture(file: &File, max_bytes: u64, max_duration_ms: u32, mode: TraceMode) -> Result<Self, String> {
         if !(4096..=536870912).contains(&max_bytes) || !(1..=120000).contains(&max_duration_ms) {
             return Err("CUDA trace byte/time budget is invalid".into());
         }
@@ -59,10 +70,11 @@ impl FemCudaTrace {
         {
             use std::os::fd::AsRawFd;
             let mut token = 0;
-            let start = if modal {
-                fullmag_fem_sys::cuda_trace::fullmag_fem_cuda_trace_start_modal_v1
-            } else {
-                fullmag_fem_sys::cuda_trace::fullmag_fem_cuda_trace_start_v1
+            use fullmag_fem_sys::cuda_trace as native;
+            let start = match mode {
+                TraceMode::Standard => native::fullmag_fem_cuda_trace_start_v1,
+                TraceMode::Device => native::fullmag_fem_cuda_trace_start_device_v1,
+                TraceMode::ModalSample => native::fullmag_fem_cuda_trace_start_modal_v1,
             };
             let status = unsafe { start(file.as_raw_fd(), max_bytes, max_duration_ms, &mut token) };
             if status != fullmag_fem_sys::FULLMAG_FEM_OK || token == 0 {
@@ -72,7 +84,7 @@ impl FemCudaTrace {
         }
         #[cfg(not(all(unix, any(feature = "fem-native", feature = "fem-gpu"))))]
         {
-            let _ = (file, modal);
+            let _ = (file, mode);
             Err("CUDA activity tracing is unavailable in this runtime".into())
         }
     }

@@ -38,6 +38,13 @@ FULLMAG_FEM_API int fullmag_fem_cuda_trace_start_v1(
     uint64_t max_bytes,
     uint32_t max_duration_ms,
     uint64_t *token);
+// Capture device kernels, copies, memsets and allocations. Skip host API
+// callbacks and synchronization metadata on long continuation branches.
+FULLMAG_FEM_API int fullmag_fem_cuda_trace_start_device_v1(
+    int fd,
+    uint64_t max_bytes,
+    uint32_t max_duration_ms,
+    uint64_t *token);
 // The limits bound the NDJSON sample. Tagged modal phases keep collecting
 // until stop, with real collector loss still reported in dropped_records.
 FULLMAG_FEM_API int fullmag_fem_cuda_trace_start_modal_v1(
