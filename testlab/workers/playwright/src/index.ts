@@ -620,3 +620,42 @@ export {
   resolveTargetScreenshotClip,
   type GuardianSuiteRunOptions,
 } from "./guardian/GuardianSuite.js";
+export {
+  buildLocatorDescriptor,
+  escapeRegExp,
+  normalizeScopeSelector,
+  quoteCssAttributeValue,
+  resolveSemanticLocator,
+  type LocatorDescriptor,
+} from "./stages/locators.js";
+export {
+  attachStageMutationTracker,
+  captureStageBaseline,
+  checkSceneRevisionBarrier,
+  computeMeshSuccessFingerprint,
+  fetchStageApiV2Json,
+  formatStageSessionScopeHeader,
+  resolveOwnerPage,
+  resolveStageApiBaseUrl,
+  waitForAnimationFrames,
+  waitForApiV2Barrier,
+  type SceneRevisionBarrierCheckInput,
+  type StageBaselineSnapshot,
+  type StageExecutionContext,
+  type StageMutationActivityTracker,
+  type StageScopeTrackerLike,
+  type StageSessionScopePin,
+} from "./stages/barriers.js";
+export {
+  commitInspectorStagedEdit,
+  commitNumericDraftInput,
+  evaluateUiStageAssertion,
+  executeUiAction,
+  executeUiStage,
+  pickViewport3D,
+  replaceCodeMirrorRange,
+  setCodeMirrorContent,
+  verifyInspectorDomRootIdentity,
+  type CommitInspectorStagedEditOptions,
+  type PickViewport3DInput,
+} from "./stages/actions.js";
