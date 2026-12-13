@@ -900,6 +900,332 @@ test("perf.regression compares ms_per_step and VRAM strictly against prior passe
       vramBytes: 210 * 1024 * 1024,
     });
     assert.equal(okSlow.run.verdict, "passed");
+
+    // 5. Step count from fullmag_execution.json (without observables.json) is parsed BEFORE deferredPerfAssertions!
+    const enqExecManifest = store.enqueueRun({
+      scenario_id: study.scenario_id,
+      requested_profile: "fullmag-fdm-gpu-fp64",
+      requested_lane: "fdm_gpu",
+      force_rerun: true,
+    });
+    const claimExecManifest = store.claimNextAttempt({
+      worker_id: "w-gpu-manifest",
+      worker_type: "runner-solver",
+      node_id: "node-a",
+      capabilities: ["python3", "gpu"],
+      environment_ids: [enqExecManifest.run.environment_id],
+      gpu_devices: [{ uuid: gpuFast, model: "NVIDIA Test GPU" }],
+    });
+    assert.ok(claimExecManifest);
+    uploadJsonArtifact(
+      store,
+      claimExecManifest.attempt_id,
+      "w-gpu-manifest",
+      claimExecManifest.lease_token,
+      claimExecManifest.lease_generation,
+      "fullmag_execution.json",
+      {
+        fem_gpu_receipt: {
+          execution_class: "device_resident",
+          resolved_host_operator_mask: 0,
+          executed_host_operator_mask: 0,
+          fallback_count: 0,
+          hot_loop_compute_h2d_bytes: 0,
+          hot_loop_compute_d2h_bytes: 0,
+          accounting_valid: true,
+          accepted_step_count: 100,
+        },
+      },
+    );
+    const doneExecManifest = store.completeWorkerAttempt(claimExecManifest.attempt_id, {
+      worker_id: "w-gpu-manifest",
+      lease_token: claimExecManifest.lease_token,
+      lease_generation: claimExecManifest.lease_generation,
+      status: "completed",
+      target_confirmed_stopped: true,
+      resolved_profile: "fullmag-fdm-gpu-fp64",
+      target_execution_id: `exec_${claimExecManifest.attempt_id}`,
+      solver_completed: true,
+      solver_duration_ms: 140, // 1.40 ms/step > 1.20x of 1.0 ms/step on (node-a, gpuFast) -> FAILS!
+      execution_node_id: "node-a",
+      confirmed_gpu_uuid: gpuFast,
+      confirmed_gpu_model: "NVIDIA Test GPU",
+      resolved_solver_spec: {
+        engine: "fullmag",
+        discretization: "fdm",
+        device: "gpu",
+        precision: "double",
+        host_node_id: "node-a",
+        gpu_uuid: gpuFast,
+      },
+      telemetry: makeTelemetry("fullmag-fdm-gpu-fp64", `exec_${claimExecManifest.attempt_id}`, {
+        isGpu: true,
+        gpuUuid: gpuFast,
+        vramBytes: 200 * 1024 * 1024,
+      }),
+    });
+    assert.equal(doneExecManifest.run.verdict, "failed");
+
+    // 6. Missing host_node_id (attempt with null allocated_node_id and no execution_node_id/host_node_id) fails closed (incomplete)!
+    const enqNoNode = store.enqueueRun({
+      scenario_id: study.scenario_id,
+      requested_profile: "fullmag-fdm-gpu-fp64",
+      requested_lane: "fdm_gpu",
+      force_rerun: true,
+    });
+    const claimNoNode = store.claimNextAttempt({
+      worker_id: "w-gpu-nonode",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "gpu"],
+      environment_ids: [enqNoNode.run.environment_id],
+      gpu_devices: [{ uuid: gpuFast, model: "NVIDIA Test GPU" }],
+    });
+    assert.ok(claimNoNode);
+    (store as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } }).db
+      .prepare("UPDATE run_attempts SET allocated_node_id = NULL WHERE attempt_id = ?")
+      .run(claimNoNode.attempt_id);
+    uploadJsonArtifact(
+      store,
+      claimNoNode.attempt_id,
+      "w-gpu-nonode",
+      claimNoNode.lease_token,
+      claimNoNode.lease_generation,
+      "observables.json",
+      { step_count: 100 },
+    );
+    const doneNoNode = store.completeWorkerAttempt(claimNoNode.attempt_id, {
+      worker_id: "w-gpu-nonode",
+      lease_token: claimNoNode.lease_token,
+      lease_generation: claimNoNode.lease_generation,
+      status: "completed",
+      target_confirmed_stopped: true,
+      resolved_profile: "fullmag-fdm-gpu-fp64",
+      target_execution_id: `exec_${claimNoNode.attempt_id}`,
+      solver_completed: true,
+      solver_duration_ms: 100,
+      confirmed_gpu_uuid: gpuFast,
+      confirmed_gpu_model: "NVIDIA Test GPU",
+      resolved_solver_spec: {
+        engine: "fullmag",
+        discretization: "fdm",
+        device: "gpu",
+        precision: "double",
+        gpu_uuid: gpuFast,
+      },
+      telemetry: makeTelemetry("fullmag-fdm-gpu-fp64", `exec_${claimNoNode.attempt_id}`, {
+        isGpu: true,
+        gpuUuid: gpuFast,
+        vramBytes: 200 * 1024 * 1024,
+      }),
+    });
+    assert.equal(doneNoNode.run.verdict, "incomplete");
+    assert.ok(
+      doneNoNode.result?.verification_reasons.includes("MISSING_HOST_NODE_ID:perf_guard"),
+      `expected MISSING_HOST_NODE_ID:perf_guard in ${JSON.stringify(doneNoNode.result?.verification_reasons)}`,
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test("Fix Round 1 #2 & #4: store wires E_scale = mu0 * Ms^2 * V_mag on unit='J' tolerance_profile and fails closed when any convergence.order sweep sibling diverges or fails", () => {
+  const { store, cleanup } = createTempHubStore();
+  try {
+    // Part A: E_scale = mu0 * Ms^2 * V_mag on unit="J" with tolerance_profile="fdm_vs_mumax3_fp32"
+    const energyStudy = store.createScenarioDraft({
+      scenario_id: "v4-energy-scale-profile",
+      title: "Micromagnetic Energy Scale Profile Certification",
+      goal: "Ensure unit='J' tolerance_profile uses mu0 * Ms^2 * V_mag rather than 1.0 J.",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-solver-cpu",
+      evidence_tier: "legacy_compat",
+      package_files: { "scenario.py": "print('energy')\n" },
+      steps: [{ step_id: "solve", action: "Compute energy" }],
+      assertions: [
+        { assertion_id: "done", step_id: "solve", kind: "solver.completed" },
+        {
+          assertion_id: "e_tot_close",
+          step_id: "solve",
+          kind: "numeric.close",
+          tolerance_profile: "fdm_vs_mumax3_fp32",
+          actual: { artifact: "observables.json", field: "e_total_j" },
+          reference: { field: "e_total_j" },
+          expected_value: -1.50e-16,
+          atol: 0,
+          rtol: 0,
+          unit: "J",
+        },
+      ],
+    });
+
+    const runEnergyAttempt = (eActualJ: number, withSeriesModel: boolean) => {
+      const enq = store.enqueueRun({ scenario_id: energyStudy.scenario_id, force_rerun: true });
+      const claim = store.claimNextAttempt({
+        worker_id: "w-es-1",
+        worker_type: "runner-solver",
+        capabilities: ["python3", "cpu"],
+        environment_ids: [enq.run.environment_id],
+      });
+      assert.ok(claim);
+      uploadJsonArtifact(store, claim.attempt_id, "w-es-1", claim.lease_token, claim.lease_generation, "observables.json", {
+        e_total_j: eActualJ,
+      });
+      if (withSeriesModel) {
+        uploadJsonArtifact(store, claim.attempt_id, "w-es-1", claim.lease_token, claim.lease_generation, "series.json", {
+          x_values: [0, 1e-9],
+          x_unit: "s",
+          channels: { mx: { unit: "1", values: [1, 1] } },
+          stage_boundaries: [
+            {
+              stage_id: "relax",
+              start: { time: 0, e_total: -1.50e-16 },
+              end: { time: 1e-9, e_total: eActualJ },
+              model: {
+                alpha: 0.02,
+                ms_max_a_per_m: 8.0e5,
+                v_mag_m3: 500e-9 * 125e-9 * 3e-9, // E_scale = mu0 * Ms^2 * V_mag ~= 1.508e-16 J
+              },
+            },
+          ],
+        });
+      }
+      return store.completeWorkerAttempt(claim.attempt_id, {
+        worker_id: "w-es-1",
+        lease_token: claim.lease_token,
+        lease_generation: claim.lease_generation,
+        status: "completed",
+        resolved_profile: "fullmag-solver-cpu",
+        target_execution_id: `exec_${claim.attempt_id}`,
+        solver_completed: true,
+        solver_duration_ms: 40,
+        resolved_solver_spec: {
+          engine: "fullmag",
+          discretization: "fdm",
+          device: "cpu",
+          precision: "double",
+        },
+        telemetry: makeTelemetry("fullmag-solver-cpu", `exec_${claim.attempt_id}`),
+      });
+    };
+
+    // 1. Broken micromagnetic energy (-1.40e-16 J vs -1.50e-16 J = 1e-17 J error) MUST FAIL (not pass under 5e-4 J)!
+    const brokenE = runEnergyAttempt(-1.40e-16, true);
+    assert.equal(brokenE.run.verdict, "failed");
+
+    // 2. Accurate micromagnetic energy (-1.5000003e-16 J vs -1.50e-16 J = 3e-23 J error) PASSES!
+    const goodE = runEnergyAttempt(-1.5000003e-16, true);
+    assert.equal(goodE.run.verdict, "passed");
+
+    // 3. Missing energy scale metadata on unit="J" tolerance_profile MUST FAIL CLOSED (never default to 1.0 J)!
+    const noScaleE = runEnergyAttempt(-1.40e-16, false);
+    assert.notEqual(noScaleE.run.verdict, "passed");
+
+    // Part B: 4-grid convergence.order sweep where finest point nx=64 finishes LAST with fidelity_status="diverged"
+    const sweepStudy = store.createScenarioDraft({
+      scenario_id: "v4-sweep-diverged-finest",
+      title: "Sweep Diverged Finest Grid Fail-Closed",
+      goal: "Ensure diverged finest sweep point neither strands siblings in SWEEP_PENDING nor passes on 3 coarse grids.",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-solver-cpu",
+      evidence_tier: "legacy_compat",
+      package_files: { "scenario.py": "print('sweep')\n" },
+      steps: [{ step_id: "solve", action: "Sweep" }],
+      assertions: [
+        { assertion_id: "done", step_id: "solve", kind: "solver.completed" },
+        {
+          assertion_id: "conv_p2",
+          step_id: "solve",
+          kind: "convergence.order",
+          metric: "l2_err",
+          min_order_p: 1.8,
+          min_r2: 0.98,
+        },
+      ],
+    });
+
+    const camp = store.createComparisonCampaign(sweepStudy.scenario_id, {
+      include_mumax3_oracle: false,
+      target_commit: "d".repeat(40),
+      sweep_param_name: "nx",
+      sweep_param_unit: "cells",
+      sweep_points: [
+        { label: "8", value: 8 },
+        { label: "16", value: 16 },
+        { label: "32", value: 32 },
+        { label: "64", value: 64 },
+      ],
+      variants: [
+        {
+          variant_id: "fem-cpu",
+          label: "FEM CPU",
+          enabled: true,
+          spec: {
+            engine: "fullmag",
+            variant_id: "fem-cpu",
+            discretization: "fem",
+            device: "cpu",
+            precision: "double",
+          },
+        },
+      ],
+    });
+
+    const errByNx: Record<number, number> = { 8: 1.6e-2, 16: 4.0e-3, 32: 1.0e-3, 64: 2.5e-4 };
+    // Claim and complete sequentially (CPU environment reservation is exclusive per active attempt):
+    // nx=8, 16, 32 complete cleanly -> start in SWEEP_PENDING ('incomplete'); nx=64 completes LAST with fidelity_status='diverged'!
+    for (let i = 0; i < 4; i += 1) {
+      const c = store.claimNextAttempt({
+        worker_id: "w-sw-seq",
+        worker_type: "runner-solver",
+        capabilities: ["python3", "cpu"],
+        environment_ids: ["env-fullmag-solver"],
+      });
+      assert.ok(c);
+      const nx = Number(c.requested_solver_spec?.sweep_param_numeric);
+      uploadJsonArtifact(store, c.attempt_id, "w-sw-seq", c.lease_token, c.lease_generation, "observables.json", {
+        l2_err: errByNx[nx],
+      });
+      const isFinestDiverged = nx === 64;
+      const res = store.completeWorkerAttempt(c.attempt_id, {
+        worker_id: "w-sw-seq",
+        lease_token: c.lease_token,
+        lease_generation: c.lease_generation,
+        status: "completed",
+        ...(isFinestDiverged ? { fidelity_status: "diverged" as const } : {}),
+        resolved_profile: c.requested_profile,
+        target_execution_id: `exec_${c.attempt_id}`,
+        solver_completed: true,
+        executed_commit_sha: "d".repeat(40),
+        solver_duration_ms: 50,
+        resolved_solver_spec: {
+          engine: "fullmag",
+          discretization: "fem",
+          device: "cpu",
+          precision: "double",
+        },
+        telemetry: makeTelemetry(c.requested_profile, `exec_${c.attempt_id}`),
+      });
+      if (!isFinestDiverged) {
+        assert.equal(res.run.verdict, "incomplete");
+      } else {
+        assert.equal(res.run.verdict, "failed");
+      }
+    }
+
+    // None of the 4 runs may be 'passed' OR stranded in 'SWEEP_PENDING'!
+    const refreshedCamp = store.getCampaignDetail(camp.campaign_id);
+    assert.ok(refreshedCamp);
+    for (const runId of refreshedCamp.run_ids) {
+      const r = store.getRun(runId);
+      assert.equal(r?.verdict, "failed", `expected run ${runId} to settle to failed when nx=64 diverged, got ${r?.verdict}`);
+      const latestAtt = r?.attempts[r.attempts.length - 1];
+      const hasSweepPending = (latestAtt?.result?.verification_reasons ?? []).some((x) =>
+        x.startsWith("SWEEP_PENDING:"),
+      );
+      assert.equal(hasSweepPending, false, `run ${runId} must not remain stranded in SWEEP_PENDING`);
+    }
   } finally {
     cleanup();
   }

@@ -209,11 +209,13 @@ import {
   evaluateTelemetryCompleteness,
   evaluateThreePartVerdict,
   ENERGY_RATIO_CERTIFICATE,
-  resolveNumericTolerances,
-  verifyEnergyRatio,
+  extractMicromagneticEnergyScaleInUnit,
   extractNumericPayloadField,
+  isDimensionalEnergyUnit,
   parseSeriesArtifact,
   profileRequiresGpu,
+  resolveNumericTolerances,
+  verifyEnergyRatio,
   type ConvergencePoint,
   type EnsembleArtifact,
   type Field3dComparisonReport,
@@ -623,6 +625,11 @@ type MetricRevision = {
   readonly assertions: ScenarioManifestV1["assertions"];
 };
 
+type CachedJsonArtifactLoadResult =
+  | { readonly status: "missing" }
+  | { readonly status: "invalid_json"; readonly record: AttemptArtifactRecord }
+  | { readonly status: "ok"; readonly record: AttemptArtifactRecord; readonly value: unknown };
+
 // A pre-upgrade worker could certify an energy ratio without ever measuring a reset.
 const energyProofSql = `EXISTS (
   SELECT 1 FROM json_each(a.fidelity_checks_json) proof
@@ -804,6 +811,15 @@ function isDeferredPendingEvidence(e: {
   return reason === "BASELINE_PENDING" || reason === "SWEEP_PENDING";
 }
 
+function isSweepIncompleteEvidence(e: {
+  readonly passed: boolean;
+  readonly deviation: unknown;
+}): boolean {
+  if (e.passed) return false;
+  const reason = (e.deviation as Record<string, unknown> | null)?.reason;
+  return reason === "SWEEP_POINT_INCOMPLETE";
+}
+
 function isValidInlineExpectedNumericValue(
   value: unknown,
 ): value is number | readonly number[] {
@@ -857,15 +873,25 @@ function metricError(row: StudyMetricRow, revision: MetricRevision) {
       atol: criterion.atol,
       rtol: criterion.rtol,
       toleranceProfile: criterion.tolerance_profile ?? null,
+      unit: criterion.unit,
     });
+    const recoveredCertifiedThreshold =
+      !resolved.valid &&
+      resolved.reason === "MISSING_ENERGY_SCALE" &&
+      typeof row.tolerance_budget_pct === "number" &&
+      Number.isFinite(row.tolerance_budget_pct) &&
+      row.tolerance_budget_pct > 0 &&
+      row.abs_error > 0
+        ? (row.abs_error * 100) / row.tolerance_budget_pct
+        : null;
     const threshold = resolved.valid
       ? criterion.norm === "abs"
         ? resolved.atol
         : criterion.norm === "rel"
           ? resolved.rtol * Math.abs(row.expected_value)
           : resolved.atol + resolved.rtol * Math.abs(row.expected_value)
-      : criterion.atol + criterion.rtol * Math.abs(row.expected_value);
-    return { error: row.abs_error, threshold: Number.isFinite(threshold) ? threshold : null };
+      : recoveredCertifiedThreshold;
+    return { error: row.abs_error, threshold: threshold !== null && Number.isFinite(threshold) ? threshold : null };
   }
   const convRules = revision.assertions.filter(
     (a): a is ConvergenceOrderAssertion =>
@@ -5274,6 +5300,7 @@ export class TestLabStore {
           message: `Anulowano oczekujące zlecenie ${labRunId} przez ${requestedBy}.`,
           payload: { requested_by: requestedBy },
         });
+        this.reevaluatePendingParityForCampaignsInternal(labRunId, now, false);
       } else if (runRow.cancel_requested_at === null) {
         this.db
           .prepare(
@@ -6801,41 +6828,77 @@ export class TestLabStore {
         return null;
       };
 
+      const attemptJsonCache = new Map<string, CachedJsonArtifactLoadResult>();
+      const attemptSeriesCache = new Map<
+        string,
+        { readonly parsed: ParsedSeriesTable; readonly record: AttemptArtifactRecord } | null
+      >();
+
+      let executionManifest: {
+        stages_provenance?: readonly StageProvenanceRecord[] | null;
+        fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
+      } | null = null;
+      if (req.stages_provenance === undefined || req.fem_gpu_receipt === undefined) {
+        const manifestArt =
+          findAttemptArtifact("fullmag_execution.json") ??
+          findAttemptArtifact("execution_manifest.json");
+        if (manifestArt && manifestArt.producer === "worker") {
+          const manifestFile = this.readAttemptArtifactFile(attemptId, manifestArt.relative_path);
+          if (manifestFile && sha256Buffer(manifestFile.content) === manifestArt.sha256) {
+            executionManifest = parseJsonObjectSafe<{
+              stages_provenance?: readonly StageProvenanceRecord[] | null;
+              fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
+            }>(manifestFile.content.toString("utf8"));
+          }
+        }
+      }
+      const stagesProvenance: readonly StageProvenanceRecord[] | null = Array.isArray(
+        req.stages_provenance,
+      )
+        ? req.stages_provenance
+        : Array.isArray(executionManifest?.stages_provenance)
+          ? executionManifest.stages_provenance
+          : null;
+      const femGpuReceipt: FemGpuExecutionReceiptV1 | null =
+        req.fem_gpu_receipt !== undefined
+          ? (req.fem_gpu_receipt ?? null)
+          : executionManifest?.fem_gpu_receipt &&
+              typeof executionManifest.fem_gpu_receipt === "object" &&
+              !Array.isArray(executionManifest.fem_gpu_receipt)
+            ? executionManifest.fem_gpu_receipt
+            : null;
+      const stagesProvenanceJson = stagesProvenance ? JSON.stringify(stagesProvenance) : null;
+      const femGpuReceiptJson = femGpuReceipt ? JSON.stringify(femGpuReceipt) : null;
+
       const evaluateNumericAssertionFromArtifacts = (
         assertion: NumericCloseAssertion,
       ): {
         evidence: Omit<AttemptEvidenceRecord, "evidence_id" | "attempt_id"> | null;
         incompleteReason: string | null;
       } => {
-        const actualArtifact = findAttemptArtifact(assertion.actual.artifact);
-        if (!actualArtifact) {
+        const loadedActual = this.readCachedAttemptJsonArtifactInternal(
+          attemptId,
+          assertion.actual.artifact,
+          {
+            uploadedArtifacts,
+            jsonCache: attemptJsonCache,
+          },
+        );
+        if (loadedActual.status === "missing") {
           return {
             evidence: null,
             incompleteReason: `MISSING_ACTUAL_ARTIFACT:${assertion.assertion_id}:${assertion.actual.artifact}`,
           };
         }
-
-        const refSha = assertion.reference.sha256?.trim().toLowerCase() ?? "";
-        const actualFile = this.readAttemptArtifactFile(attemptId, actualArtifact.relative_path);
-        if (!actualFile) {
-          return {
-            evidence: null,
-            incompleteReason: `MISSING_ACTUAL_ARTIFACT:${assertion.assertion_id}:${assertion.actual.artifact}`,
-          };
-        }
-
-        let actualJson: unknown;
-        try {
-          actualJson = JSON.parse(actualFile.content.toString("utf8"));
-        } catch {
+        if (loadedActual.status === "invalid_json") {
           return {
             evidence: {
               assertion_id: assertion.assertion_id,
               producer_id: "portal-verifier",
               target_execution_id: targetExecutionId,
               kind: "numeric.close",
-              artifact_path: actualArtifact.relative_path,
-              artifact_sha256: actualArtifact.sha256,
+              artifact_path: loadedActual.record.relative_path,
+              artifact_sha256: loadedActual.record.sha256,
               reference_id: null,
               expected: null,
               observed: null,
@@ -6846,6 +6909,10 @@ export class TestLabStore {
             incompleteReason: null,
           };
         }
+
+        const actualArtifact = loadedActual.record;
+        const actualJson = loadedActual.value;
+        const refSha = assertion.reference.sha256?.trim().toLowerCase() ?? "";
 
         const extractedActual = extractNumericPayloadField(
           actualJson,
@@ -6863,6 +6930,13 @@ export class TestLabStore {
 
         // Support inline expected_value (scalar or vector) when no external reference artifact SHA is pinned.
         if (!refSha && isValidInlineExpectedNumericValue(assertion.expected_value)) {
+          const scaleFloor = this.resolveAttemptEnergyScaleForUnitInternal({
+            attemptId,
+            unit: assertion.unit,
+            actualPayload: actualJson,
+            uploadedArtifacts,
+            jsonCache: attemptJsonCache,
+          });
           const comparison = evaluateNumericClose({
             actual: extractedActual.value,
             reference: assertion.expected_value,
@@ -6870,6 +6944,7 @@ export class TestLabStore {
             rtol: assertion.rtol,
             norm: assertion.norm,
             toleranceProfile: assertion.tolerance_profile ?? null,
+            scaleFloor,
             actualUnit,
             referenceUnit: assertion.unit,
             expectedUnit: assertion.unit,
@@ -6974,6 +7049,15 @@ export class TestLabStore {
           ? `${refPayloadUnit}!=${refRecordUnit}`
           : (refPayloadUnit ?? refRecordUnit);
 
+        const scaleFloor = this.resolveAttemptEnergyScaleForUnitInternal({
+          attemptId,
+          unit: assertion.unit,
+          actualPayload: actualJson,
+          referencePayload: refJson,
+          uploadedArtifacts,
+          jsonCache: attemptJsonCache,
+        });
+
         const comparison = evaluateNumericClose({
           actual: extractedActual.value,
           reference: extractedRef.value,
@@ -6981,6 +7065,7 @@ export class TestLabStore {
           rtol: assertion.rtol,
           norm: assertion.norm,
           toleranceProfile: assertion.tolerance_profile ?? null,
+          scaleFloor,
           actualUnit,
           referenceUnit,
           expectedUnit: assertion.unit,
@@ -7051,43 +7136,11 @@ export class TestLabStore {
       const readParsedAttemptSeries = (
         targetAttemptId: string,
         preferredArtifact?: string,
-      ): { parsed: ParsedSeriesTable; record: AttemptArtifactRecord } | null => {
-        const candidates = [
-          ...(preferredArtifact ? [preferredArtifact] : []),
-          "series.json",
-          "output/series.json",
-          "table.txt",
-          "output/table.txt",
-          "scalars.csv",
-          "output/scalars.csv",
-          "table.csv",
-          "output/table.csv",
-        ];
-        const targetArtifacts =
-          targetAttemptId === attemptId
-            ? uploadedArtifacts
-            : this.listAttemptArtifacts(targetAttemptId);
-        const byRel = new Map(targetArtifacts.map((a) => [a.relative_path.toLowerCase(), a]));
-        const seen = new Set<string>();
-        for (const rawPath of candidates) {
-          const cleaned = rawPath.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
-          if (!cleaned || seen.has(cleaned)) continue;
-          seen.add(cleaned);
-          const art =
-            byRel.get(cleaned) ??
-            (cleaned.startsWith("output/")
-              ? byRel.get(cleaned.slice("output/".length))
-              : byRel.get(`output/${cleaned}`));
-          if (!art) continue;
-          const file = this.readAttemptArtifactFile(targetAttemptId, art.relative_path);
-          if (!file) continue;
-          const parsed = parseSeriesArtifact(file.content.toString("utf8"), art.relative_path);
-          if (parsed && parsed.xValues.length > 0) {
-            return { parsed, record: art };
-          }
-        }
-        return null;
-      };
+      ): { readonly parsed: ParsedSeriesTable; readonly record: AttemptArtifactRecord } | null =>
+        this.readParsedAttemptSeriesInternal(targetAttemptId, preferredArtifact, {
+          seriesCache: attemptSeriesCache,
+          uploadedArtifacts: targetAttemptId === attemptId ? uploadedArtifacts : undefined,
+        });
 
       const deferredPerfAssertions: PerfRegressionAssertion[] = [];
 
@@ -7178,26 +7231,22 @@ export class TestLabStore {
                 });
                 continue;
               }
-              const actualArtifact = findAttemptArtifact(parityAssertion.actual.artifact);
-              if (!actualArtifact) {
+              const loadedActual = this.readCachedAttemptJsonArtifactInternal(
+                attemptId,
+                parityAssertion.actual.artifact,
+                {
+                  uploadedArtifacts,
+                  jsonCache: attemptJsonCache,
+                },
+              );
+              if (loadedActual.status === "missing") {
                 portalIncompleteReasons.push(
                   `MISSING_ACTUAL_ARTIFACT:${parityAssertion.assertion_id}:${parityAssertion.actual.artifact}`,
                 );
                 continue;
               }
-              const actualFile = this.readAttemptArtifactFile(attemptId, actualArtifact.relative_path);
-              if (!actualFile) {
-                portalIncompleteReasons.push(
-                  `MISSING_ACTUAL_ARTIFACT:${parityAssertion.assertion_id}:${parityAssertion.actual.artifact}`,
-                );
-                continue;
-              }
-              let actualJson: unknown = null;
-              try {
-                actualJson = JSON.parse(actualFile.content.toString("utf8"));
-              } catch {
-                actualJson = null;
-              }
+              const actualArtifact = loadedActual.record;
+              const actualJson = loadedActual.status === "ok" ? loadedActual.value : null;
               const campId = attemptCampId;
               const attemptReqSpec = attemptReqSpecForAssertions;
               const targetField = isCurrentBaseline
@@ -7254,6 +7303,15 @@ export class TestLabStore {
                   sweepSpec: attemptReqSpec,
                 });
                 if (baselineMatch) {
+                  const scaleFloor = this.resolveAttemptEnergyScaleForUnitInternal({
+                    attemptId,
+                    unit: parityAssertion.unit,
+                    actualPayload: actualJson,
+                    referencePayload: baselineMatch.baselinePayload,
+                    baselineAttemptId: baselineMatch.baselineAttemptId,
+                    uploadedArtifacts,
+                    jsonCache: attemptJsonCache,
+                  });
                   const cmp = evaluateNumericClose({
                     actual: extractedActual.value,
                     reference: baselineMatch.value,
@@ -7261,6 +7319,7 @@ export class TestLabStore {
                     rtol: parityAssertion.rtol,
                     norm: parityAssertion.norm,
                     toleranceProfile: parityAssertion.tolerance_profile ?? null,
+                    scaleFloor,
                     actualUnit: extractedActual.unit ?? parityAssertion.unit,
                     referenceUnit: baselineMatch.unit,
                     expectedUnit: parityAssertion.unit,
@@ -7300,6 +7359,13 @@ export class TestLabStore {
                   });
                 } else {
                   // Never emit false-green before baseline completes: mark pending so verdict is incomplete until baseline completes.
+                  const pendingScaleFloor = this.resolveAttemptEnergyScaleForUnitInternal({
+                    attemptId,
+                    unit: parityAssertion.unit,
+                    actualPayload: actualJson,
+                    uploadedArtifacts,
+                    jsonCache: attemptJsonCache,
+                  });
                   portalIncompleteReasons.push(`BASELINE_PENDING:${parityAssertion.assertion_id}`);
                   finalEvidenceItems.push({
                     assertion_id: parityAssertion.assertion_id,
@@ -7318,6 +7384,7 @@ export class TestLabStore {
                       value: extractedActual.value,
                       unit: extractedActual.unit ?? parityAssertion.unit,
                       field: parityAssertion.actual.field,
+                      ...(pendingScaleFloor !== null ? { scale_floor: pendingScaleFloor } : {}),
                     },
                     deviation: { reason: "BASELINE_PENDING" },
                     passed: false,
@@ -7417,6 +7484,7 @@ export class TestLabStore {
               candidateSeries: seriesLoaded.parsed,
               sweepParamValue: currentSweepValueForAssertions,
               sweepSpec: attemptReqSpecForAssertions,
+              seriesCache: attemptSeriesCache,
             });
             if (baselineSeries) {
               const outcome = evaluateSeriesClose(
@@ -7504,13 +7572,26 @@ export class TestLabStore {
             }
 
             const declaredPath = assertion.artifact ?? "field3d_comparison.json";
-            const reportArt =
-              findAttemptArtifact(declaredPath) ??
-              (declaredPath !== "field3d_comparison.json"
-                ? findAttemptArtifact("field3d_comparison.json")
-                : null);
+            let loadedReport = this.readCachedAttemptJsonArtifactInternal(
+              attemptId,
+              declaredPath,
+              {
+                uploadedArtifacts,
+                jsonCache: attemptJsonCache,
+              },
+            );
+            if (loadedReport.status === "missing" && declaredPath !== "field3d_comparison.json") {
+              loadedReport = this.readCachedAttemptJsonArtifactInternal(
+                attemptId,
+                "field3d_comparison.json",
+                {
+                  uploadedArtifacts,
+                  jsonCache: attemptJsonCache,
+                },
+              );
+            }
 
-            if (!reportArt && isCurrentBaseline) {
+            if (loadedReport.status === "missing" && isCurrentBaseline) {
               finalEvidenceItems.push({
                 assertion_id: assertion.assertion_id,
                 producer_id: "portal-verifier",
@@ -7531,22 +7612,20 @@ export class TestLabStore {
               continue;
             }
 
-            if (!reportArt) {
+            if (loadedReport.status === "missing") {
               portalIncompleteReasons.push(
                 `MISSING_FIELD3D_REPORT:${assertion.assertion_id}:${declaredPath}`,
               );
               continue;
             }
-            const reportFile = this.readAttemptArtifactFile(attemptId, reportArt.relative_path);
-            if (!reportFile) {
-              portalIncompleteReasons.push(
-                `MISSING_FIELD3D_REPORT:${assertion.assertion_id}:${declaredPath}`,
-              );
-              continue;
-            }
-            const reportJson = parseJsonObjectSafe<Field3dComparisonReport>(
-              reportFile.content.toString("utf8"),
-            );
+            const reportArt = loadedReport.record;
+            const reportJson =
+              loadedReport.status === "ok" &&
+              loadedReport.value &&
+              typeof loadedReport.value === "object" &&
+              !Array.isArray(loadedReport.value)
+                ? (loadedReport.value as Field3dComparisonReport)
+                : null;
             if (!reportJson) {
               finalEvidenceItems.push({
                 assertion_id: assertion.assertion_id,
@@ -7625,17 +7704,24 @@ export class TestLabStore {
             }
 
             const specPath = assertion.artifact || "spectrum.json";
-            const specArt = findAttemptArtifact(specPath);
-            if (!specArt) {
+            const loadedSpec = this.readCachedAttemptJsonArtifactInternal(attemptId, specPath, {
+              uploadedArtifacts,
+              jsonCache: attemptJsonCache,
+            });
+            if (loadedSpec.status === "missing") {
               portalIncompleteReasons.push(
                 `MISSING_SPECTRUM_ARTIFACT:${assertion.assertion_id}:${specPath}`,
               );
               continue;
             }
-            const specFile = this.readAttemptArtifactFile(attemptId, specArt.relative_path);
-            const specJson = specFile
-              ? parseJsonObjectSafe<SpectrumArtifact>(specFile.content.toString("utf8"))
-              : null;
+            const specArt = loadedSpec.record;
+            const specJson =
+              loadedSpec.status === "ok" &&
+              loadedSpec.value &&
+              typeof loadedSpec.value === "object" &&
+              !Array.isArray(loadedSpec.value)
+                ? (loadedSpec.value as SpectrumArtifact)
+                : null;
             if (!specJson) {
               finalEvidenceItems.push({
                 assertion_id: assertion.assertion_id,
@@ -7683,6 +7769,7 @@ export class TestLabStore {
                 artifactPath: specPath,
                 sweepParamValue: currentSweepValueForAssertions,
                 sweepSpec: attemptReqSpecForAssertions,
+                jsonCache: attemptJsonCache,
               });
               if (!baselineSpectrum) {
                 portalIncompleteReasons.push(`BASELINE_PENDING:${assertion.assertion_id}`);
@@ -7769,17 +7856,24 @@ export class TestLabStore {
             }
 
             const hystPath = assertion.artifact || "hysteresis.json";
-            const hystArt = findAttemptArtifact(hystPath);
-            if (!hystArt) {
+            const loadedHyst = this.readCachedAttemptJsonArtifactInternal(attemptId, hystPath, {
+              uploadedArtifacts,
+              jsonCache: attemptJsonCache,
+            });
+            if (loadedHyst.status === "missing") {
               portalIncompleteReasons.push(
                 `MISSING_HYSTERESIS_ARTIFACT:${assertion.assertion_id}:${hystPath}`,
               );
               continue;
             }
-            const hystFile = this.readAttemptArtifactFile(attemptId, hystArt.relative_path);
-            const hystJson = hystFile
-              ? parseJsonObjectSafe<HysteresisArtifact>(hystFile.content.toString("utf8"))
-              : null;
+            const hystArt = loadedHyst.record;
+            const hystJson =
+              loadedHyst.status === "ok" &&
+              loadedHyst.value &&
+              typeof loadedHyst.value === "object" &&
+              !Array.isArray(loadedHyst.value)
+                ? (loadedHyst.value as HysteresisArtifact)
+                : null;
             if (!hystJson) {
               finalEvidenceItems.push({
                 assertion_id: assertion.assertion_id,
@@ -7827,6 +7921,7 @@ export class TestLabStore {
                 artifactPath: hystPath,
                 sweepParamValue: currentSweepValueForAssertions,
                 sweepSpec: attemptReqSpecForAssertions,
+                jsonCache: attemptJsonCache,
               });
               if (!baselineHyst) {
                 portalIncompleteReasons.push(`BASELINE_PENDING:${assertion.assertion_id}`);
@@ -7867,17 +7962,24 @@ export class TestLabStore {
           } else if (assertion.kind === "stochastic.ensemble" && req.status === "completed") {
             handledIds.add(assertion.assertion_id);
             const ensPath = assertion.artifact || "ensemble_summary.json";
-            const ensArt = findAttemptArtifact(ensPath);
-            if (!ensArt) {
+            const loadedEns = this.readCachedAttemptJsonArtifactInternal(attemptId, ensPath, {
+              uploadedArtifacts,
+              jsonCache: attemptJsonCache,
+            });
+            if (loadedEns.status === "missing") {
               portalIncompleteReasons.push(
                 `MISSING_ENSEMBLE_ARTIFACT:${assertion.assertion_id}:${ensPath}`,
               );
               continue;
             }
-            const ensFile = this.readAttemptArtifactFile(attemptId, ensArt.relative_path);
-            const ensJson = ensFile
-              ? parseJsonObjectSafe<EnsembleArtifact>(ensFile.content.toString("utf8"))
-              : null;
+            const ensArt = loadedEns.record;
+            const ensJson =
+              loadedEns.status === "ok" &&
+              loadedEns.value &&
+              typeof loadedEns.value === "object" &&
+              !Array.isArray(loadedEns.value)
+                ? (loadedEns.value as EnsembleArtifact)
+                : null;
             if (!ensJson) {
               finalEvidenceItems.push({
                 assertion_id: assertion.assertion_id,
@@ -7943,6 +8045,7 @@ export class TestLabStore {
                 assertion,
                 uploadedArtifacts,
                 pendingEvidence: finalEvidenceItems,
+                jsonCache: attemptJsonCache,
               });
               if (currentMetricPoint.baselinePending) {
                 portalIncompleteReasons.push(`SWEEP_PENDING:${assertion.assertion_id}`);
@@ -7968,12 +8071,33 @@ export class TestLabStore {
                 );
                 continue;
               }
+              const preThreePart = evaluateThreePartVerdict({
+                baseExecutionStatus: "completed",
+                basePhysicsVerdict: "passed",
+                requestedSpec: attemptReqSpecForAssertions,
+                resolvedSpec: req.resolved_solver_spec ?? null,
+                fidelityChecks: Array.isArray(req.fidelity_checks) ? req.fidelity_checks : [],
+                stagesProvenance,
+                explicitFidelityStatus: req.fidelity_status ?? null,
+                unsupportedReason: req.unsupported_reason ?? null,
+              });
+              const currentFailureKind: "failed" | "incomplete" | null =
+                preThreePart.fidelityStatus === "diverged" || req.verdict === "failed"
+                  ? "failed"
+                  : preThreePart.fidelityStatus === "blocked_by_fidelity" ||
+                      req.verdict === "infra_error" ||
+                      req.verdict === "timed_out" ||
+                      req.verdict === "incomplete"
+                    ? "incomplete"
+                    : null;
               const sweepStatus = this.collectCampaignVariantSweepPointsInternal({
                 campaignId: attemptCampId,
                 assertion,
                 currentLabRunId: String(attempt.lab_run_id),
                 requestedSpec: attemptReqSpecForAssertions,
                 currentError: currentMetricPoint.error,
+                currentFailureKind,
+                jsonCache: attemptJsonCache,
               });
               if (sweepStatus.state === "pending") {
                 portalIncompleteReasons.push(`SWEEP_PENDING:${assertion.assertion_id}`);
@@ -7990,6 +8114,59 @@ export class TestLabStore {
                   deviation: {
                     reason: "SWEEP_PENDING",
                     completed_points: sweepStatus.points.length,
+                    planned_points: sweepStatus.plannedCount,
+                  },
+                  passed: false,
+                  observed_at: now,
+                });
+                continue;
+              }
+              if (sweepStatus.state === "failed") {
+                finalEvidenceItems.push({
+                  assertion_id: assertion.assertion_id,
+                  producer_id: "portal-verifier",
+                  target_execution_id: targetExecutionId,
+                  kind: "convergence.order",
+                  artifact_path: currentMetricPoint.artifactPath,
+                  artifact_sha256: currentMetricPoint.artifactSha256,
+                  reference_id: null,
+                  expected: { metric: assertion.metric, min_order_p: assertion.min_order_p },
+                  observed: {
+                    point_error: currentMetricPoint.error,
+                    completed_points: sweepStatus.points.length,
+                    planned_points: sweepStatus.plannedCount,
+                  },
+                  deviation: {
+                    reason: "SWEEP_POINT_FAILED",
+                    detail: sweepStatus.detail,
+                    failed_run_id: sweepStatus.failedRunId,
+                    planned_points: sweepStatus.plannedCount,
+                  },
+                  passed: false,
+                  observed_at: now,
+                });
+                continue;
+              }
+              if (sweepStatus.state === "incomplete") {
+                portalIncompleteReasons.push(`SWEEP_INCOMPLETE:${assertion.assertion_id}`);
+                finalEvidenceItems.push({
+                  assertion_id: assertion.assertion_id,
+                  producer_id: "portal-verifier",
+                  target_execution_id: targetExecutionId,
+                  kind: "convergence.order",
+                  artifact_path: currentMetricPoint.artifactPath,
+                  artifact_sha256: currentMetricPoint.artifactSha256,
+                  reference_id: null,
+                  expected: { metric: assertion.metric, min_order_p: assertion.min_order_p },
+                  observed: {
+                    point_error: currentMetricPoint.error,
+                    completed_points: sweepStatus.points.length,
+                    planned_points: sweepStatus.plannedCount,
+                  },
+                  deviation: {
+                    reason: "SWEEP_POINT_INCOMPLETE",
+                    detail: sweepStatus.detail,
+                    failed_run_id: sweepStatus.failedRunId,
                     planned_points: sweepStatus.plannedCount,
                   },
                   passed: false,
@@ -8782,8 +8959,8 @@ export class TestLabStore {
             requestedProfile: String(attempt.requested_profile),
             telemetry: persistedTelemetry,
             solverDurationMs: effSolverDurationMs,
-            stagesProvenance: Array.isArray(req.stages_provenance) ? req.stages_provenance : null,
-            femGpuReceipt: req.fem_gpu_receipt ?? null,
+            stagesProvenance,
+            femGpuReceipt,
             hostNodeId: allocatedNodeId,
             gpuUuid: confirmedGpuUuid,
             solverEngine: effEngine,
@@ -8880,7 +9057,9 @@ export class TestLabStore {
           finalVerdict = "passed";
         }
       } else if (version) {
-        const verdictEvidence = persistedEvidence.filter((e) => !isDeferredPendingEvidence(e));
+        const verdictEvidence = persistedEvidence.filter(
+          (e) => !isDeferredPendingEvidence(e) && !isSweepIncompleteEvidence(e),
+        );
         const evaluation = evaluateAttemptVerdict({
           mode: version.mode,
           uiScope: version.ui_scope,
@@ -8956,42 +9135,6 @@ export class TestLabStore {
           observables: readProof("observables.json"), series: readProof("series.json"),
         }));
       }
-
-      let executionManifest: {
-        stages_provenance?: readonly StageProvenanceRecord[] | null;
-        fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
-      } | null = null;
-      if (req.stages_provenance === undefined || req.fem_gpu_receipt === undefined) {
-        const manifestArt =
-          findAttemptArtifact("fullmag_execution.json") ??
-          findAttemptArtifact("execution_manifest.json");
-        if (manifestArt && manifestArt.producer === "worker") {
-          const manifestFile = this.readAttemptArtifactFile(attemptId, manifestArt.relative_path);
-          if (manifestFile && sha256Buffer(manifestFile.content) === manifestArt.sha256) {
-            executionManifest = parseJsonObjectSafe<{
-              stages_provenance?: readonly StageProvenanceRecord[] | null;
-              fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
-            }>(manifestFile.content.toString("utf8"));
-          }
-        }
-      }
-      const stagesProvenance: readonly StageProvenanceRecord[] | null = Array.isArray(
-        req.stages_provenance,
-      )
-        ? req.stages_provenance
-        : Array.isArray(executionManifest?.stages_provenance)
-          ? executionManifest.stages_provenance
-          : null;
-      const femGpuReceipt: FemGpuExecutionReceiptV1 | null =
-        req.fem_gpu_receipt !== undefined
-          ? (req.fem_gpu_receipt ?? null)
-          : executionManifest?.fem_gpu_receipt &&
-              typeof executionManifest.fem_gpu_receipt === "object" &&
-              !Array.isArray(executionManifest.fem_gpu_receipt)
-            ? executionManifest.fem_gpu_receipt
-            : null;
-      const stagesProvenanceJson = stagesProvenance ? JSON.stringify(stagesProvenance) : null;
-      const femGpuReceiptJson = femGpuReceipt ? JSON.stringify(femGpuReceipt) : null;
 
       const isMumaxOracleAttempt =
         attempt.solver_engine === "mumax3" ||
@@ -9366,15 +9509,18 @@ export class TestLabStore {
       }
 
       // Re-evaluate sibling campaign attempts waiting on BASELINE_PENDING (when this run can supply a baseline)
-      // and SWEEP_PENDING convergence.order assertions once a variant's campaign sweep completes.
-      const reevaluatedRunIds =
-        req.status === "completed" && threePart.fidelityStatus !== "diverged"
-          ? this.reevaluatePendingParityForCampaignsInternal(
-              String(attempt.lab_run_id),
-              now,
-              finalVerdict === "passed" || isOracleBaselineEligible,
-            )
-          : [];
+      // and SWEEP_PENDING convergence.order assertions whenever a campaign sweep attempt reaches any terminal state.
+      const canSupplyBaseline =
+        req.status === "completed" &&
+        threePart.fidelityStatus !== "diverged" &&
+        (finalVerdict === "passed" || isOracleBaselineEligible);
+      const reevaluatedRunIds = !needsReconciliation
+        ? this.reevaluatePendingParityForCampaignsInternal(
+            String(attempt.lab_run_id),
+            now,
+            canSupplyBaseline,
+          )
+        : [];
 
       if (needsReconciliation) {
         this.db
@@ -15408,10 +15554,148 @@ export class TestLabStore {
     };
   }
 
+  private readCachedAttemptJsonArtifactInternal(
+    targetAttemptId: string,
+    declaredArtifactPath: string,
+    options?: {
+      readonly jsonCache?: Map<string, CachedJsonArtifactLoadResult>;
+      readonly uploadedArtifacts?: readonly AttemptArtifactRecord[];
+    },
+  ): CachedJsonArtifactLoadResult {
+    const cleaned = declaredArtifactPath
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^\.\//, "");
+    const cacheKey = `${targetAttemptId}\0${cleaned.toLowerCase()}`;
+    const cached = options?.jsonCache?.get(cacheKey);
+    if (cached) return cached;
+
+    const targetArtifacts = options?.uploadedArtifacts ?? this.listAttemptArtifacts(targetAttemptId);
+    const byLower = new Map(targetArtifacts.map((a) => [a.relative_path.toLowerCase(), a]));
+    const lower = cleaned.toLowerCase();
+    const art =
+      byLower.get(lower) ??
+      (lower.startsWith("output/")
+        ? byLower.get(lower.slice("output/".length))
+        : byLower.get(`output/${lower}`)) ??
+      null;
+    if (!art) {
+      const miss: CachedJsonArtifactLoadResult = { status: "missing" };
+      options?.jsonCache?.set(cacheKey, miss);
+      return miss;
+    }
+
+    const realKey = `${targetAttemptId}\0${art.relative_path.toLowerCase()}`;
+    const cachedReal = options?.jsonCache?.get(realKey);
+    if (cachedReal) {
+      options?.jsonCache?.set(cacheKey, cachedReal);
+      return cachedReal;
+    }
+
+    const file = this.readAttemptArtifactFile(targetAttemptId, art.relative_path);
+    if (!file) {
+      const miss: CachedJsonArtifactLoadResult = { status: "missing" };
+      options?.jsonCache?.set(realKey, miss);
+      options?.jsonCache?.set(cacheKey, miss);
+      return miss;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(file.content.toString("utf8"));
+    } catch {
+      const invalid: CachedJsonArtifactLoadResult = { status: "invalid_json", record: art };
+      options?.jsonCache?.set(realKey, invalid);
+      options?.jsonCache?.set(cacheKey, invalid);
+      return invalid;
+    }
+
+    const ok: CachedJsonArtifactLoadResult = { status: "ok", record: art, value: parsed };
+    options?.jsonCache?.set(realKey, ok);
+    options?.jsonCache?.set(cacheKey, ok);
+    return ok;
+  }
+
+  private resolveAttemptEnergyScaleForUnitInternal(params: {
+    readonly attemptId: string;
+    readonly unit: string;
+    readonly actualPayload?: unknown;
+    readonly referencePayload?: unknown;
+    readonly baselineAttemptId?: string | null;
+    readonly uploadedArtifacts?: readonly AttemptArtifactRecord[];
+    readonly jsonCache?: Map<string, CachedJsonArtifactLoadResult>;
+  }): number | null {
+    if (!isDimensionalEnergyUnit(params.unit)) {
+      return null;
+    }
+    const candObs = this.readCachedAttemptJsonArtifactInternal(
+      params.attemptId,
+      "observables.json",
+      {
+        uploadedArtifacts: params.uploadedArtifacts,
+        jsonCache: params.jsonCache,
+      },
+    );
+    const candSeries = this.readCachedAttemptJsonArtifactInternal(params.attemptId, "series.json", {
+      uploadedArtifacts: params.uploadedArtifacts,
+      jsonCache: params.jsonCache,
+    });
+
+    const fromCandidate = extractMicromagneticEnergyScaleInUnit(params.unit, {
+      observables:
+        candObs.status === "ok"
+          ? candObs.value
+          : (params.actualPayload ?? undefined),
+      series: candSeries.status === "ok" ? candSeries.value : undefined,
+      referencePayload: params.actualPayload ?? params.referencePayload,
+    });
+    if (fromCandidate !== null) {
+      return fromCandidate;
+    }
+
+    if (params.baselineAttemptId && params.baselineAttemptId !== params.attemptId) {
+      const baseObs = this.readCachedAttemptJsonArtifactInternal(
+        params.baselineAttemptId,
+        "observables.json",
+        { jsonCache: params.jsonCache },
+      );
+      const baseSeries = this.readCachedAttemptJsonArtifactInternal(
+        params.baselineAttemptId,
+        "series.json",
+        { jsonCache: params.jsonCache },
+      );
+      const fromBaseline = extractMicromagneticEnergyScaleInUnit(params.unit, {
+        observables: baseObs.status === "ok" ? baseObs.value : undefined,
+        series: baseSeries.status === "ok" ? baseSeries.value : undefined,
+        referencePayload: params.referencePayload,
+      });
+      if (fromBaseline !== null) {
+        return fromBaseline;
+      }
+    }
+
+    return params.referencePayload !== undefined
+      ? extractMicromagneticEnergyScaleInUnit(params.unit, {
+          referencePayload: params.referencePayload,
+        })
+      : null;
+  }
+
   private readParsedAttemptSeriesInternal(
     targetAttemptId: string,
     preferredArtifact?: string,
+    options?: {
+      readonly seriesCache?: Map<
+        string,
+        { readonly parsed: ParsedSeriesTable; readonly record: AttemptArtifactRecord } | null
+      >;
+      readonly uploadedArtifacts?: readonly AttemptArtifactRecord[];
+    },
   ): { readonly parsed: ParsedSeriesTable; readonly record: AttemptArtifactRecord } | null {
+    const cacheKey = `${targetAttemptId}\0${(preferredArtifact ?? "").trim().toLowerCase()}`;
+    if (options?.seriesCache?.has(cacheKey)) {
+      return options.seriesCache.get(cacheKey) ?? null;
+    }
     const candidates = [
       ...(preferredArtifact ? [preferredArtifact] : []),
       "series.json",
@@ -15423,7 +15707,7 @@ export class TestLabStore {
       "table.csv",
       "output/table.csv",
     ];
-    const targetArtifacts = this.listAttemptArtifacts(targetAttemptId);
+    const targetArtifacts = options?.uploadedArtifacts ?? this.listAttemptArtifacts(targetAttemptId);
     const byRel = new Map(targetArtifacts.map((a) => [a.relative_path.toLowerCase(), a]));
     const seen = new Set<string>();
     for (const rawPath of candidates) {
@@ -15436,13 +15720,26 @@ export class TestLabStore {
           ? byRel.get(cleaned.slice("output/".length))
           : byRel.get(`output/${cleaned}`));
       if (!art) continue;
+      const realKey = `${targetAttemptId}\0${art.relative_path.toLowerCase()}`;
+      if (options?.seriesCache?.has(realKey)) {
+        const hit = options.seriesCache.get(realKey) ?? null;
+        if (hit) {
+          options.seriesCache.set(cacheKey, hit);
+          return hit;
+        }
+        continue;
+      }
       const file = this.readAttemptArtifactFile(targetAttemptId, art.relative_path);
       if (!file) continue;
       const parsed = parseSeriesArtifact(file.content.toString("utf8"), art.relative_path);
       if (parsed && parsed.xValues.length > 0) {
-        return { parsed, record: art };
+        const loaded = { parsed, record: art };
+        options?.seriesCache?.set(realKey, loaded);
+        options?.seriesCache?.set(cacheKey, loaded);
+        return loaded;
       }
     }
+    options?.seriesCache?.set(cacheKey, null);
     return null;
   }
 
@@ -15454,6 +15751,10 @@ export class TestLabStore {
     readonly candidateSeries: ParsedSeriesTable;
     readonly sweepParamValue: string | null;
     readonly sweepSpec: SolverExecutionSpec | null;
+    readonly seriesCache?: Map<
+      string,
+      { readonly parsed: ParsedSeriesTable; readonly record: AttemptArtifactRecord } | null
+    >;
   }): {
     readonly curve: SeriesCurve;
     readonly label: string;
@@ -15549,6 +15850,7 @@ export class TestLabStore {
     const baseSeries = this.readParsedAttemptSeriesInternal(
       baseAttempt.attemptId,
       params.assertion.artifact,
+      { seriesCache: params.seriesCache },
     );
     const col = baseSeries?.parsed.columns[metric];
     if (!baseSeries || !col || col.length === 0) return null;
@@ -15573,6 +15875,7 @@ export class TestLabStore {
     readonly artifactPath: string;
     readonly sweepParamValue: string | null;
     readonly sweepSpec: SolverExecutionSpec | null;
+    readonly jsonCache?: Map<string, CachedJsonArtifactLoadResult>;
   }): T | null {
     if (params.baselineSource === "analytical") {
       const pkgFile =
@@ -15590,19 +15893,27 @@ export class TestLabStore {
       sweepSpec: params.sweepSpec,
     });
     if (!baseAttempt) return null;
-    const cleaned = params.artifactPath.trim().replace(/\\/g, "/").replace(/^\.\//, "");
-    const file =
-      this.readAttemptArtifactFile(baseAttempt.attemptId, cleaned) ??
-      (cleaned.startsWith("output/")
-        ? this.readAttemptArtifactFile(baseAttempt.attemptId, cleaned.slice("output/".length))
-        : this.readAttemptArtifactFile(baseAttempt.attemptId, `output/${cleaned}`));
-    return file ? parseJsonObjectSafe<T>(file.content.toString("utf8")) : null;
+    const loaded = this.readCachedAttemptJsonArtifactInternal(
+      baseAttempt.attemptId,
+      params.artifactPath,
+      { jsonCache: params.jsonCache },
+    );
+    if (
+      loaded.status === "ok" &&
+      loaded.value &&
+      typeof loaded.value === "object" &&
+      !Array.isArray(loaded.value)
+    ) {
+      return loaded.value as T;
+    }
+    return null;
   }
 
   private extractAttemptConvergencePointErrorInternal(params: {
     readonly attemptId: string;
     readonly assertion: ConvergenceOrderAssertion;
     readonly uploadedArtifacts?: readonly AttemptArtifactRecord[];
+    readonly jsonCache?: Map<string, CachedJsonArtifactLoadResult>;
     readonly pendingEvidence: ReadonlyArray<{
       readonly kind: AssertionKind;
       readonly observed: unknown;
@@ -15643,24 +15954,25 @@ export class TestLabStore {
       }
     }
 
-    const targetPath = (params.assertion.artifact ?? "observables.json")
-      .trim()
-      .replace(/\\/g, "/")
-      .replace(/^\.\//, "");
-    const artifacts = params.uploadedArtifacts ?? this.listAttemptArtifacts(params.attemptId);
-    const byLower = new Map(artifacts.map((a) => [a.relative_path.toLowerCase(), a]));
-    const art =
-      byLower.get(targetPath.toLowerCase()) ??
-      byLower.get(`output/${targetPath.toLowerCase()}`) ??
-      null;
-    if (!art) {
+    const loaded = this.readCachedAttemptJsonArtifactInternal(
+      params.attemptId,
+      params.assertion.artifact ?? "observables.json",
+      {
+        uploadedArtifacts: params.uploadedArtifacts,
+        jsonCache: params.jsonCache,
+      },
+    );
+    if (loaded.status === "missing") {
       return { error: null, baselinePending: false, artifactPath: null, artifactSha256: null };
     }
-    const file = this.readAttemptArtifactFile(params.attemptId, art.relative_path);
-    if (!file) {
-      return { error: null, baselinePending: false, artifactPath: null, artifactSha256: null };
-    }
-    const payload = parseJsonObjectSafe<Record<string, unknown>>(file.content.toString("utf8"));
+    const art = loaded.record;
+    const payload =
+      loaded.status === "ok" &&
+      loaded.value &&
+      typeof loaded.value === "object" &&
+      !Array.isArray(loaded.value)
+        ? (loaded.value as Record<string, unknown>)
+        : null;
     const extracted = payload ? extractNumericPayloadField(payload, params.assertion.metric) : null;
     if (
       extracted &&
@@ -15689,11 +16001,21 @@ export class TestLabStore {
     readonly currentLabRunId: string;
     readonly requestedSpec: SolverExecutionSpec;
     readonly currentError: number;
-  }): {
-    readonly state: "pending" | "ready";
-    readonly points: readonly ConvergencePoint[];
-    readonly plannedCount: number;
-  } {
+    readonly currentFailureKind?: "failed" | "incomplete" | null;
+    readonly jsonCache?: Map<string, CachedJsonArtifactLoadResult>;
+  }):
+    | {
+        readonly state: "pending" | "ready";
+        readonly points: readonly ConvergencePoint[];
+        readonly plannedCount: number;
+      }
+    | {
+        readonly state: "failed" | "incomplete";
+        readonly points: readonly ConvergencePoint[];
+        readonly plannedCount: number;
+        readonly failedRunId: string | null;
+        readonly detail: string;
+      } {
     const campRow = this.db
       .prepare(
         "SELECT plan_nodes_json, sweep_param_name, sweep_param_unit FROM comparison_campaigns WHERE campaign_id = ?",
@@ -15735,15 +16057,33 @@ export class TestLabStore {
     const plannedCount = variantNodes.length;
     const points: ConvergencePoint[] = [];
     let anyPending = false;
+    let firstFailed: { readonly runId: string | null; readonly detail: string } | null = null;
+    let firstIncomplete: { readonly runId: string | null; readonly detail: string } | null = null;
 
     for (const node of variantNodes) {
       const sweepNum = node.spec?.sweep_param_numeric;
       if (typeof sweepNum !== "number" || !Number.isFinite(sweepNum) || sweepNum <= 0) {
+        firstIncomplete ??= {
+          runId: node.lab_run_id ?? null,
+          detail: "INVALID_SWEEP_COORDINATE",
+        };
         continue;
       }
       const hVal = step(sweepNum);
       if (node.lab_run_id === params.currentLabRunId) {
-        points.push({ h: hVal, error: params.currentError });
+        if (params.currentFailureKind === "failed") {
+          firstFailed ??= {
+            runId: params.currentLabRunId,
+            detail: "CURRENT_SWEEP_POINT_FAILED_OR_DIVERGED",
+          };
+        } else if (params.currentFailureKind === "incomplete") {
+          firstIncomplete ??= {
+            runId: params.currentLabRunId,
+            detail: "CURRENT_SWEEP_POINT_INCOMPLETE",
+          };
+        } else {
+          points.push({ h: hVal, error: params.currentError });
+        }
         continue;
       }
       if (!node.lab_run_id) {
@@ -15753,7 +16093,7 @@ export class TestLabStore {
       const sibRow = this.db
         .prepare(
           `SELECT r.status AS run_status, a.attempt_id, a.status AS attempt_status,
-                  a.verdict, a.fidelity_status
+                  a.execution_status, a.verdict, a.fidelity_status, a.commit_mismatch
              FROM lab_runs r
              LEFT JOIN run_attempts a ON a.lab_run_id = r.lab_run_id
                AND a.attempt_number = (SELECT MAX(last.attempt_number) FROM run_attempts last WHERE last.lab_run_id = r.lab_run_id)
@@ -15764,8 +16104,10 @@ export class TestLabStore {
             run_status: string;
             attempt_id: string | null;
             attempt_status: string | null;
+            execution_status: string | null;
             verdict: string | null;
             fidelity_status: string | null;
+            commit_mismatch: number | null;
           }
         | undefined;
       if (
@@ -15773,19 +16115,54 @@ export class TestLabStore {
         sibRow.run_status === "queued" ||
         sibRow.run_status === "running" ||
         sibRow.run_status === "reconciling" ||
-        !sibRow.attempt_id ||
-        sibRow.attempt_status !== "completed"
+        (!sibRow.attempt_id && sibRow.run_status !== "cancelled") ||
+        sibRow.attempt_status === "queued" ||
+        sibRow.attempt_status === "claimed" ||
+        sibRow.attempt_status === "running" ||
+        sibRow.attempt_status === "reconciling"
       ) {
         anyPending = true;
         continue;
       }
       if (
         sibRow.run_status === "cancelled" ||
+        sibRow.attempt_status === "cancelled" ||
+        sibRow.execution_status === "cancelled"
+      ) {
+        firstIncomplete ??= {
+          runId: node.lab_run_id,
+          detail: "SWEEP_POINT_CANCELLED",
+        };
+        continue;
+      }
+      if (
         sibRow.fidelity_status === "diverged" ||
+        sibRow.attempt_status === "failed" ||
+        sibRow.execution_status === "failed"
+      ) {
+        firstFailed ??= {
+          runId: node.lab_run_id,
+          detail:
+            sibRow.fidelity_status === "diverged"
+              ? "FIDELITY_DIVERGED"
+              : "EXECUTION_FAILED",
+        };
+        continue;
+      }
+      if (
+        !sibRow.attempt_id ||
         sibRow.fidelity_status === "blocked_by_fidelity" ||
         sibRow.verdict === "infra_error" ||
-        sibRow.verdict === "timed_out"
+        sibRow.verdict === "timed_out" ||
+        Number(sibRow.commit_mismatch ?? 0) === 1
       ) {
+        firstIncomplete ??= {
+          runId: node.lab_run_id,
+          detail:
+            sibRow.fidelity_status === "blocked_by_fidelity"
+              ? "BLOCKED_BY_FIDELITY"
+              : String(sibRow.verdict ?? "SWEEP_POINT_INCOMPLETE"),
+        };
         continue;
       }
 
@@ -15805,6 +16182,7 @@ export class TestLabStore {
       const sibExtracted = this.extractAttemptConvergencePointErrorInternal({
         attemptId: sibRow.attempt_id,
         assertion: params.assertion,
+        jsonCache: params.jsonCache,
         pendingEvidence: sibEvRows.map((e) => ({
           kind: e.kind,
           observed: parseJsonObjectSafe(e.observed_json),
@@ -15817,13 +16195,43 @@ export class TestLabStore {
         anyPending = true;
         continue;
       }
-      if (sibExtracted.error !== null) {
-        points.push({ h: hVal, error: sibExtracted.error });
+      if (sibExtracted.error === null) {
+        firstIncomplete ??= {
+          runId: node.lab_run_id,
+          detail: "MISSING_CONVERGENCE_METRIC",
+        };
+        continue;
       }
+      points.push({ h: hVal, error: sibExtracted.error });
     }
 
+    if (anyPending) {
+      return {
+        state: "pending",
+        points,
+        plannedCount,
+      };
+    }
+    if (firstFailed) {
+      return {
+        state: "failed",
+        points,
+        plannedCount,
+        failedRunId: firstFailed.runId,
+        detail: firstFailed.detail,
+      };
+    }
+    if (firstIncomplete || points.length < plannedCount) {
+      return {
+        state: "incomplete",
+        points,
+        plannedCount,
+        failedRunId: firstIncomplete?.runId ?? null,
+        detail: firstIncomplete?.detail ?? "MISSING_SWEEP_POINTS",
+      };
+    }
     return {
-      state: anyPending ? "pending" : "ready",
+      state: "ready",
       points,
       plannedCount,
     };
@@ -15943,6 +16351,21 @@ export class TestLabStore {
       };
     }
 
+    const needsBaselineComparison =
+      params.assertion.ms_per_step_max_ratio !== undefined ||
+      params.assertion.vram_max_ratio !== undefined;
+
+    const normalizedHostNodeId =
+      typeof params.hostNodeId === "string" && params.hostNodeId.trim().length > 0
+        ? params.hostNodeId.trim()
+        : null;
+    if (needsBaselineComparison && !normalizedHostNodeId) {
+      return {
+        evidence: null,
+        incompleteReason: `MISSING_HOST_NODE_ID:${params.assertion.assertion_id}`,
+      };
+    }
+
     const extractedCurrent = this.extractAttemptMsPerStepInternal({
       attemptId: params.attemptId,
       solverDurationMs: params.solverDurationMs,
@@ -15950,7 +16373,7 @@ export class TestLabStore {
       femGpuReceipt: params.femGpuReceipt,
     });
 
-    const nodeKey = params.hostNodeId ?? "";
+    const nodeKey = normalizedHostNodeId ?? "";
     const gpuKey = requireSameGpu ? (effectiveGpuUuid ?? "") : "";
 
     let baselineMsPerStep: number | null = null;
@@ -15959,20 +16382,21 @@ export class TestLabStore {
     let baselineHostNodeId: string | null = null;
     let baselineGpuUuid: string | null = null;
 
-    const needsBaselineComparison =
-      params.assertion.ms_per_step_max_ratio !== undefined ||
-      params.assertion.vram_max_ratio !== undefined;
-
     if (needsBaselineComparison) {
       const priorRow = this.db
         .prepare(
           `SELECT a.attempt_id, a.solver_duration_ms,
+                  a.stages_provenance_json, a.fem_gpu_receipt_json,
                   COALESCE(a.allocated_node_id, json_extract(a.resolved_solver_spec_json, '$.host_node_id'), '') AS eff_node_id,
                   COALESCE(a.confirmed_gpu_uuid, '') AS eff_gpu_uuid,
                   t.vram_peak_bytes
-             FROM run_attempts a
+             FROM lab_runs r
+             JOIN run_attempts a ON a.lab_run_id = r.lab_run_id
+               AND a.attempt_number = (SELECT MAX(last.attempt_number) FROM run_attempts last WHERE last.lab_run_id = r.lab_run_id)
              LEFT JOIN attempt_telemetry_summary t ON t.attempt_id = a.attempt_id
-            WHERE a.scenario_id = ?
+            WHERE r.scenario_id = ?
+              AND r.status = 'completed'
+              AND r.verdict = 'passed'
               AND a.attempt_id <> ?
               AND a.status = 'completed'
               AND a.verdict = 'passed'
@@ -16004,6 +16428,8 @@ export class TestLabStore {
         | {
             attempt_id: string;
             solver_duration_ms: number | null;
+            stages_provenance_json: string | null;
+            fem_gpu_receipt_json: string | null;
             eff_node_id: string;
             eff_gpu_uuid: string;
             vram_peak_bytes: number | null;
@@ -16018,10 +16444,21 @@ export class TestLabStore {
           typeof priorRow.vram_peak_bytes === "number" && Number.isFinite(priorRow.vram_peak_bytes)
             ? priorRow.vram_peak_bytes
             : null;
+        const priorStages =
+          typeof priorRow.stages_provenance_json === "string" &&
+          priorRow.stages_provenance_json.trim()
+            ? parseJsonObjectSafe<StageProvenanceRecord[]>(priorRow.stages_provenance_json)
+            : null;
+        const priorReceipt =
+          typeof priorRow.fem_gpu_receipt_json === "string" && priorRow.fem_gpu_receipt_json.trim()
+            ? parseJsonObjectSafe<FemGpuExecutionReceiptV1>(priorRow.fem_gpu_receipt_json)
+            : null;
         const priorExtracted = this.extractAttemptMsPerStepInternal({
           attemptId: priorRow.attempt_id,
           solverDurationMs:
             typeof priorRow.solver_duration_ms === "number" ? priorRow.solver_duration_ms : null,
+          stagesProvenance: Array.isArray(priorStages) ? priorStages : null,
+          femGpuReceipt: priorReceipt,
         });
         baselineMsPerStep = priorExtracted.msPerStep;
         if (baselineMsPerStep === null) {
@@ -16119,6 +16556,8 @@ export class TestLabStore {
     readonly unit: string;
     readonly label: string;
     readonly baselineRunId: string;
+    readonly baselineAttemptId: string | null;
+    readonly baselinePayload: unknown;
   } | null {
     if (!params.campaignId) {
       // Standalone runs (verifyVersion, schedules, suites, rerunImpactedScenarios):
@@ -16155,6 +16594,8 @@ export class TestLabStore {
         unit: extracted.unit ?? params.assertion.unit,
         label: `MuMax3 Oracle (${cacheRow.oracle_version})`,
         baselineRunId: cacheRow.lab_run_id,
+        baselineAttemptId: cacheRow.attempt_id ?? null,
+        baselinePayload: cacheRow.payload,
       };
     }
     const membership = this.getCampaignMembershipInternal(params.campaignId);
@@ -16234,11 +16675,13 @@ export class TestLabStore {
     if (chosen) {
       let value: number | readonly number[] = Number(chosen.actual_value);
       let unit = chosen.unit || params.assertion.unit;
+      let observationsPayload: unknown = null;
       if (baselineSource === "oracle_mumax3" && chosen.solver_engine === "mumax3") {
         // The trends index assigns "1" to bare scalars. Resolve the measurement
         // from its owning attempt using the same unit contract as standalone parity.
         const file = this.readOracleObservables(chosen.attempt_id);
         const observations = file && parseOraclePayload(file.content.toString("utf8"));
+        observationsPayload = observations ?? null;
         const metric = observations && extractNumericPayloadField(observations, params.assertion.baseline.field, params.assertion.unit);
         if (!metric || !isValidInlineExpectedNumericValue(metric.value)) return null;
         value = metric.value;
@@ -16249,6 +16692,8 @@ export class TestLabStore {
         unit,
         label: chosen.variant_label || targetVariantId || baselineSource,
         baselineRunId: chosen.lab_run_id,
+        baselineAttemptId: chosen.attempt_id,
+        baselinePayload: observationsPayload,
       };
     }
 
@@ -16292,6 +16737,8 @@ export class TestLabStore {
       unit: extractedVec.unit ?? params.assertion.unit,
       label: baseAttempt.label,
       baselineRunId: baseAttempt.labRunId,
+      baselineAttemptId: baseAttempt.attemptId,
+      baselinePayload: basePayload ?? null,
     };
   }
 
@@ -16302,6 +16749,12 @@ export class TestLabStore {
   ): string[] {
     const campaignIds = this.findCampaignIdsReferencingRunInternal(completedLabRunId);
     if (campaignIds.length === 0) return [];
+
+    const reevalJsonCache = new Map<string, CachedJsonArtifactLoadResult>();
+    const reevalSeriesCache = new Map<
+      string,
+      { readonly parsed: ParsedSeriesTable; readonly record: AttemptArtifactRecord } | null
+    >();
 
     const reevaluatedRuns = new Set<string>();
     const recomputedReasonSet = new Set([
@@ -16357,8 +16810,13 @@ export class TestLabStore {
           stillPendingReasons.push(
             `${reason === "SWEEP_PENDING" ? "SWEEP_PENDING" : "BASELINE_PENDING"}:${e.assertion_id}`,
           );
+          return false;
         }
-        return !pending;
+        if (isSweepIncompleteEvidence(e)) {
+          stillPendingReasons.push(`SWEEP_INCOMPLETE:${e.assertion_id}`);
+          return false;
+        }
+        return true;
       });
 
       const telemetryRow = this.db
@@ -16376,6 +16834,7 @@ export class TestLabStore {
         (r) =>
           !r.startsWith("BASELINE_PENDING:") &&
           !r.startsWith("SWEEP_PENDING:") &&
+          !r.startsWith("SWEEP_INCOMPLETE:") &&
           !r.startsWith("BLOCKED_BY_FIDELITY_DIAGNOSTIC:") &&
           !recomputedReasonSet.has(r),
       );
@@ -16686,6 +17145,7 @@ export class TestLabStore {
                 value?: number | readonly number[];
                 unit?: string;
                 field?: string;
+                scale_floor?: number;
               }>(evRow.observed_json);
               const actualVal = observedObj?.value;
               if (
@@ -16698,6 +17158,18 @@ export class TestLabStore {
                 typeof observedObj?.unit === "string" && observedObj.unit.trim()
                   ? observedObj.unit.trim()
                   : assertion.unit;
+              const scaleFloor =
+                typeof observedObj?.scale_floor === "number" &&
+                Number.isFinite(observedObj.scale_floor) &&
+                observedObj.scale_floor > 0
+                  ? observedObj.scale_floor
+                  : this.resolveAttemptEnergyScaleForUnitInternal({
+                      attemptId: sibAttemptId,
+                      unit: assertion.unit,
+                      referencePayload: baselineMatch.baselinePayload,
+                      baselineAttemptId: baselineMatch.baselineAttemptId,
+                      jsonCache: reevalJsonCache,
+                    });
 
               const cmp = evaluateNumericClose({
                 actual: actualVal,
@@ -16706,6 +17178,7 @@ export class TestLabStore {
                 rtol: assertion.rtol,
                 norm: assertion.norm,
                 toleranceProfile: assertion.tolerance_profile ?? null,
+                scaleFloor,
                 actualUnit,
                 referenceUnit: baselineMatch.unit,
                 expectedUnit: assertion.unit,
@@ -16781,6 +17254,7 @@ export class TestLabStore {
               const sibSeries = this.readParsedAttemptSeriesInternal(
                 sibAttemptId,
                 assertion.artifact,
+                { seriesCache: reevalSeriesCache },
               );
               const candCol = sibSeries?.parsed.columns[assertion.metric];
               if (!sibSeries || !candCol) continue;
@@ -16792,6 +17266,7 @@ export class TestLabStore {
                 candidateSeries: sibSeries.parsed,
                 sweepParamValue: sibSweepValue,
                 sweepSpec: sibReqSpec,
+                seriesCache: reevalSeriesCache,
               });
               if (!baselineSeries) continue;
               const candidateCurve: SeriesCurve = {
@@ -16835,15 +17310,21 @@ export class TestLabStore {
                 artifactPath: specPath,
                 sweepParamValue: sibSweepValue,
                 sweepSpec: sibReqSpec,
+                jsonCache: reevalJsonCache,
               });
               if (!baselineSpectrum) continue;
-              const specFile = this.readAttemptArtifactFile(
+              const loadedSpec = this.readCachedAttemptJsonArtifactInternal(
                 sibAttemptId,
                 typeof evRow.artifact_path === "string" ? evRow.artifact_path : specPath,
+                { jsonCache: reevalJsonCache },
               );
-              const specJson = specFile
-                ? parseJsonObjectSafe<SpectrumArtifact>(specFile.content.toString("utf8"))
-                : null;
+              const specJson =
+                loadedSpec.status === "ok" &&
+                loadedSpec.value &&
+                typeof loadedSpec.value === "object" &&
+                !Array.isArray(loadedSpec.value)
+                  ? (loadedSpec.value as SpectrumArtifact)
+                  : null;
               if (!specJson) continue;
               const outcome = evaluateSpectrumPeaks(specJson, assertion, baselineSpectrum);
               this.db
@@ -16872,15 +17353,21 @@ export class TestLabStore {
                 artifactPath: hystPath,
                 sweepParamValue: sibSweepValue,
                 sweepSpec: sibReqSpec,
+                jsonCache: reevalJsonCache,
               });
               if (!baselineHyst) continue;
-              const hystFile = this.readAttemptArtifactFile(
+              const loadedHyst = this.readCachedAttemptJsonArtifactInternal(
                 sibAttemptId,
                 typeof evRow.artifact_path === "string" ? evRow.artifact_path : hystPath,
+                { jsonCache: reevalJsonCache },
               );
-              const hystJson = hystFile
-                ? parseJsonObjectSafe<HysteresisArtifact>(hystFile.content.toString("utf8"))
-                : null;
+              const hystJson =
+                loadedHyst.status === "ok" &&
+                loadedHyst.value &&
+                typeof loadedHyst.value === "object" &&
+                !Array.isArray(loadedHyst.value)
+                  ? (loadedHyst.value as HysteresisArtifact)
+                  : null;
               if (!hystJson) continue;
               const outcome = evaluateHysteresisMetrics(hystJson, assertion, baselineHyst);
               this.db
@@ -16914,7 +17401,8 @@ export class TestLabStore {
         }
       }
 
-      // Pass 2: Resolve SWEEP_PENDING convergence.order assertions once all sweep points for a variant have completed.
+      // Pass 2: Resolve SWEEP_PENDING (or re-evaluate SWEEP_POINT_FAILED / SWEEP_POINT_INCOMPLETE after retry)
+      // convergence.order assertions once all sweep points for a variant have reached a terminal state.
       const pendingSweepAttempts = this.db
         .prepare(
           `SELECT DISTINCT a.attempt_id, a.lab_run_id
@@ -16924,7 +17412,11 @@ export class TestLabStore {
               AND a.status = 'completed'
               AND e.kind = 'convergence.order'
               AND e.passed = 0
-              AND e.deviation_json LIKE '%"SWEEP_PENDING"%'`,
+              AND (
+                e.deviation_json LIKE '%"SWEEP_PENDING"%'
+                OR e.deviation_json LIKE '%"SWEEP_POINT_FAILED"%'
+                OR e.deviation_json LIKE '%"SWEEP_POINT_INCOMPLETE"%'
+              )`,
         )
         .all(...siblingRunIds) as Array<{ attempt_id: string; lab_run_id: string }>;
 
@@ -16963,7 +17455,11 @@ export class TestLabStore {
               WHERE attempt_id = ?
                 AND kind = 'convergence.order'
                 AND passed = 0
-                AND deviation_json LIKE '%"SWEEP_PENDING"%'`,
+                AND (
+                  deviation_json LIKE '%"SWEEP_PENDING"%'
+                  OR deviation_json LIKE '%"SWEEP_POINT_FAILED"%'
+                  OR deviation_json LIKE '%"SWEEP_POINT_INCOMPLETE"%'
+                )`,
           )
           .all(sibAttemptId) as Record<string, unknown>[];
 
@@ -16988,14 +17484,28 @@ export class TestLabStore {
           artifact_sha256: e.artifact_sha256,
         }));
 
+        const sibFidStatus = attempt.fidelity_status;
+        const sibCurrentFailureKind: "failed" | "incomplete" | null =
+          sibFidStatus === "diverged"
+            ? "failed"
+            : sibFidStatus === "blocked_by_fidelity" ||
+                attempt.verdict === "infra_error" ||
+                attempt.verdict === "timed_out" ||
+                Boolean(Number(attempt.commit_mismatch ?? 0))
+              ? "incomplete"
+              : null;
+
         let resolvedAnyConv = false;
         for (const evRow of pendingConvRows) {
           const convAssertion = convAssertionsById.get(String(evRow.assertion_id));
           if (!convAssertion) continue;
+          const prevDev = parseJsonObjectSafe<{ reason?: string }>(evRow.deviation_json);
+          const prevReason = prevDev?.reason ?? null;
           const ptErr = this.extractAttemptConvergencePointErrorInternal({
             attemptId: sibAttemptId,
             assertion: convAssertion,
             pendingEvidence: parsedNumEv,
+            jsonCache: reevalJsonCache,
           });
           if (ptErr.baselinePending || ptErr.error === null) continue;
           const sweepStatus = this.collectCampaignVariantSweepPointsInternal({
@@ -17004,8 +17514,63 @@ export class TestLabStore {
             currentLabRunId: sibLabRunId,
             requestedSpec: sibReqSpec,
             currentError: ptErr.error,
+            currentFailureKind: sibCurrentFailureKind,
+            jsonCache: reevalJsonCache,
           });
-          if (sweepStatus.state !== "ready") continue;
+          if (sweepStatus.state === "pending") {
+            if (prevReason !== "SWEEP_PENDING") {
+              this.db
+                .prepare(
+                  `UPDATE attempt_evidence
+                      SET observed_json = ?, deviation_json = ?, passed = 0, observed_at = ?
+                    WHERE evidence_id = ?`,
+                )
+                .run(
+                  JSON.stringify({ point_error: ptErr.error }),
+                  JSON.stringify({
+                    reason: "SWEEP_PENDING",
+                    completed_points: sweepStatus.points.length,
+                    planned_points: sweepStatus.plannedCount,
+                  }),
+                  now,
+                  String(evRow.evidence_id),
+                );
+              resolvedAnyConv = true;
+            }
+            continue;
+          }
+          if (sweepStatus.state === "failed" || sweepStatus.state === "incomplete") {
+            const targetReason =
+              sweepStatus.state === "failed" ? "SWEEP_POINT_FAILED" : "SWEEP_POINT_INCOMPLETE";
+            if (prevReason === targetReason) continue;
+            this.db
+              .prepare(
+                `UPDATE attempt_evidence
+                    SET expected_json = ?, observed_json = ?, deviation_json = ?, passed = 0, observed_at = ?
+                  WHERE evidence_id = ?`,
+              )
+              .run(
+                JSON.stringify({
+                  metric: convAssertion.metric,
+                  min_order_p: convAssertion.min_order_p,
+                }),
+                JSON.stringify({
+                  point_error: ptErr.error,
+                  completed_points: sweepStatus.points.length,
+                  planned_points: sweepStatus.plannedCount,
+                }),
+                JSON.stringify({
+                  reason: targetReason,
+                  detail: sweepStatus.detail,
+                  failed_run_id: sweepStatus.failedRunId,
+                  planned_points: sweepStatus.plannedCount,
+                }),
+                now,
+                String(evRow.evidence_id),
+              );
+            resolvedAnyConv = true;
+            continue;
+          }
           const outcome = evaluateConvergenceOrder(sweepStatus.points, convAssertion);
           this.db
             .prepare(
@@ -18585,10 +19150,38 @@ export class TestLabStore {
       }
     }
 
+    let draftEnergySources:
+      | { readonly observables?: unknown; readonly series?: unknown }
+      | undefined;
+    if (
+      req.assertions.some(
+        (a) =>
+          (a.kind === "numeric.close" || a.kind === "parity.close") &&
+          isDimensionalEnergyUnit(a.unit),
+      )
+    ) {
+      const draftCache = new Map<string, CachedJsonArtifactLoadResult>();
+      const obsLoaded = this.readCachedAttemptJsonArtifactInternal(
+        latestAttempt.attempt_id,
+        "observables.json",
+        { uploadedArtifacts: latestAttempt.artifacts, jsonCache: draftCache },
+      );
+      const serLoaded = this.readCachedAttemptJsonArtifactInternal(
+        latestAttempt.attempt_id,
+        "series.json",
+        { uploadedArtifacts: latestAttempt.artifacts, jsonCache: draftCache },
+      );
+      draftEnergySources = {
+        observables: obsLoaded.status === "ok" ? obsLoaded.value : undefined,
+        series: serLoaded.status === "ok" ? serLoaded.value : undefined,
+      };
+    }
+
     const evalResult = evaluateDraftCriteriaOnMetrics(
       req.assertions,
       observedMetrics,
       referenceValues,
+      draftEnergySources ? { energyScaleSources: draftEnergySources } : undefined,
     );
 
     return {

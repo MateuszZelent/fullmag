@@ -353,6 +353,10 @@ test("evaluateSpectrumPeaks validates FMR modes, FWHM/damping errors, and Kittel
         mode_index: 1,
         frequency_hz: 14.21e9,
         frequency_ghz: 14.21,
+        fwhm_ghz: 0.312,
+        expected_fwhm_ghz: 0.31,
+        damping: 0.0102,
+        expected_damping: 0.01,
       },
     ],
     frequencies_ghz: [9.312, 14.21],
@@ -537,4 +541,386 @@ test("evaluatePerfRegression enforces ms_per_step and VRAM ratios strictly on ma
     vram_max_ratio: 1.2,
   });
   assert.equal(bootstrapPerf.passed, true);
+});
+
+test("Fix Round 1 #1: evaluateField3dClose fails closed when by_assertion omits assertion_id (even with top-level primary spread) and checks stage_id", () => {
+  // Mirrors fullmagvalid_field3d.py: primary_res.to_dict() spread at top level without top-level assertion_id
+  const multiReport = {
+    schema_version: "fullmagvalid.field3d_comparison.v1",
+    quantity: "m",
+    invariance: "collective_shift",
+    rel_l2_global: 0.002,
+    linf_global: 0.005,
+    rel_l2_interior: 0.001,
+    linf_interior: 0.004,
+    core_shift_nm: 0.2,
+    volume_overlap_ratio: 0.999,
+    by_assertion: {
+      primary_3d: {
+        assertion_id: "primary_3d",
+        stage_id: "relax",
+        quantity: "m",
+        invariance: "collective_shift",
+        rel_l2_global: 0.002,
+        linf_global: 0.005,
+        rel_l2_interior: 0.001,
+        linf_interior: 0.004,
+        core_shift_nm: 0.2,
+        volume_overlap_ratio: 0.999,
+      },
+    },
+  };
+
+  const missingEntry = evaluateField3dClose(multiReport, {
+    assertion_id: "second_stage_3d",
+    kind: "field3d.close",
+    quantity: "m",
+    baseline_source: "oracle_mumax3",
+    invariance: "collective_shift",
+    max_rel_l2_interior: 0.01,
+  });
+  assert.equal(missingEntry.passed, false);
+  assert.equal(missingEntry.reason, "MISSING_ASSERTION_ENTRY");
+
+  const stageMismatch = evaluateField3dClose(multiReport, {
+    assertion_id: "primary_3d",
+    stage_id: "dynamics",
+    kind: "field3d.close",
+    quantity: "m",
+    baseline_source: "oracle_mumax3",
+    invariance: "collective_shift",
+    max_rel_l2_interior: 0.01,
+  });
+  assert.equal(stageMismatch.passed, false);
+  assert.equal(stageMismatch.reason, "STAGE_MISMATCH");
+});
+
+test("Fix Round 1 #2: evaluateNumericClose fails closed on unit='J' tolerance_profile without energy scale and scales atol by mu0 * Ms^2 * V_mag", async () => {
+  const verifMod = (await import("../dist/index.js")) as Record<string, unknown>;
+  const computeScale = verifMod.computeMicromagneticEnergyScaleJ as
+    | ((ms: number, vMag: number) => number | null)
+    | undefined;
+  assert.equal(typeof computeScale, "function");
+
+  const ms = 8.0e5;
+  const vMag = 500e-9 * 125e-9 * 3e-9; // 1.875e-22 m^3
+  const expectedEScale = 4e-7 * Math.PI * ms * ms * vMag; // ~1.50796e-16 J
+  const eScale = computeScale!(ms, vMag);
+  assert.ok(eScale !== null && Math.abs(eScale - expectedEScale) < 1e-28);
+
+  // Without scaleFloor on dimensional energy unit "J", tolerance_profile MUST fail closed (never default to 5e-4 J!)
+  const missingScaleRes = evaluateNumericClose({
+    actual: -1.40e-16,
+    reference: -1.50e-16, // 1e-17 J error (~6.7% of E_scale!)
+    atol: 0,
+    rtol: 0,
+    toleranceProfile: "fdm_vs_mumax3_fp32",
+    actualUnit: "J",
+    referenceUnit: "J",
+    expectedUnit: "J",
+  });
+  assert.equal(missingScaleRes.passed, false);
+  assert.equal(missingScaleRes.reason, "MISSING_ENERGY_SCALE");
+
+  // With E_scale, 1e-17 J error exceeds 5e-4 * E_scale (~7.54e-20 J) + 5e-4 * |ref| (~7.5e-20 J) -> FAILS!
+  const brokenEnergyRes = evaluateNumericClose({
+    actual: -1.40e-16,
+    reference: -1.50e-16,
+    atol: 0,
+    rtol: 0,
+    toleranceProfile: "fdm_vs_mumax3_fp32",
+    scaleFloor: eScale,
+    actualUnit: "J",
+    referenceUnit: "J",
+    expectedUnit: "J",
+  });
+  assert.equal(brokenEnergyRes.passed, false);
+  assert.equal(brokenEnergyRes.reason, "TOLERANCE_EXCEEDED");
+
+  // Even near zero total energy (ref = 0 J), E_scale provides physical floor 5e-4 * E_scale (~7.54e-20 J)
+  const nearZeroPass = evaluateNumericClose({
+    actual: 3.0e-20,
+    reference: 0.0,
+    atol: 0,
+    rtol: 0,
+    toleranceProfile: "fdm_vs_mumax3_fp32",
+    scaleFloor: eScale,
+    actualUnit: "J",
+    referenceUnit: "J",
+    expectedUnit: "J",
+  });
+  assert.equal(nearZeroPass.passed, true);
+});
+
+test("Fix Round 1 #3: evaluateSeriesClose recovers unbiased 30 ps lag on tanh switching and damped ringdown in < 15 ms", () => {
+  const n = 501;
+  const t = Array.from({ length: n }, (_, i) => i * 2e-12); // 0 .. 1 ns
+  const trueLagS = 30e-12; // 30 ps
+
+  // 1. tanh switching trajectory with nonzero +/-1 boundaries
+  const baseTanh: SeriesCurve = {
+    x: t,
+    y: t.map((x) => Math.tanh((0.5e-9 - x) / 0.05e-9)),
+    unit: "1",
+    xUnit: "s",
+  };
+  const laggedTanh: SeriesCurve = {
+    x: t,
+    y: t.map((x) => Math.tanh((0.5e-9 - (x - trueLagS)) / 0.05e-9)),
+    unit: "1",
+    xUnit: "s",
+  };
+  const tanhRes = evaluateSeriesClose(baseTanh, laggedTanh, {
+    assertion_id: "tanh_lag_30ps",
+    kind: "series.close",
+    metric: "mx",
+    unit: "1",
+    baseline_source: "oracle_mumax3",
+    max_rel_l2: 1.0,
+    max_linf: 2.0,
+    max_lag_s: 15e-12,
+  });
+  assert.equal(tanhRes.passed, false);
+  assert.equal(tanhRes.reason, "PHASE_LAG_EXCEEDED");
+  assert.ok(
+    Math.abs(tanhRes.absLagSeconds - trueLagS) < 1.5e-12,
+    `expected ~30 ps lag on tanh switching, got ${tanhRes.absLagSeconds} s`,
+  );
+
+  // 2. Damped ringdown exp(-3 * t_ns) * cos(2*pi * 2.5 * t_ns) with 30 ps lag
+  const ringFn = (timeS: number) => {
+    const u = timeS * 1e9;
+    return Math.exp(-3 * u) * Math.cos(2 * Math.PI * 2.5 * u);
+  };
+  const baseRing: SeriesCurve = {
+    x: t,
+    y: t.map((x) => ringFn(x)),
+    unit: "1",
+    xUnit: "s",
+  };
+  const laggedRing: SeriesCurve = {
+    x: t,
+    y: t.map((x) => ringFn(x - trueLagS)),
+    unit: "1",
+    xUnit: "s",
+  };
+  const ringRes = evaluateSeriesClose(baseRing, laggedRing, {
+    assertion_id: "ring_lag_30ps",
+    kind: "series.close",
+    metric: "my",
+    unit: "1",
+    baseline_source: "oracle_mumax3",
+    max_rel_l2: 1.0,
+    max_linf: 2.0,
+    max_lag_s: 15e-12,
+  });
+  assert.equal(ringRes.passed, false);
+  assert.equal(ringRes.reason, "PHASE_LAG_EXCEEDED");
+  assert.ok(
+    Math.abs(ringRes.absLagSeconds - trueLagS) < 1.5e-12,
+    `expected ~30 ps lag on damped ringdown, got ${ringRes.absLagSeconds} s`,
+  );
+
+  // 3. Performance budget: 12 consecutive trajectory evaluations must complete in < 15 ms (after V8 JIT warmup)
+  for (let warm = 0; warm < 4; warm += 1) {
+    evaluateSeriesClose(baseRing, laggedRing, {
+      assertion_id: `warm_${warm}`,
+      kind: "series.close",
+      metric: "my",
+      unit: "1",
+      baseline_source: "oracle_mumax3",
+      max_rel_l2: 1.0,
+      max_linf: 2.0,
+      max_lag_s: 15e-12,
+    });
+  }
+  const t0 = performance.now();
+  for (let iter = 0; iter < 12; iter += 1) {
+    evaluateSeriesClose(baseRing, laggedRing, {
+      assertion_id: `perf_series_${iter}`,
+      kind: "series.close",
+      metric: "my",
+      unit: "1",
+      baseline_source: "oracle_mumax3",
+      max_rel_l2: 1.0,
+      max_linf: 2.0,
+      max_lag_s: 15e-12,
+    });
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 15, `expected 12 evaluateSeriesClose calls < 15 ms, took ${elapsedMs.toFixed(2)} ms`);
+});
+
+test("Fix Round 1 #5: evaluateSpectrumPeaks and evaluateHysteresisMetrics support native Fullmag runner schemas and multi-mode FWHM/damping checks", () => {
+  // Native eigen/spectrum.v3.json schema: linewidth_fwhm_hz & damping_rate_hz / frequency_imag_hz
+  const baseNativeSpec = {
+    modes: [
+      {
+        index: 0,
+        frequency_hz: 9.2e9,
+        linewidth_fwhm_hz: 280e6,
+        damping_rate_hz: 140e6,
+      },
+      {
+        index: 1,
+        frequency_hz: 14.5e9,
+        linewidth_fwhm_hz: 420e6,
+        damping_rate_hz: 210e6,
+      },
+    ],
+  };
+  const candNativeSpecOk = {
+    modes: [
+      {
+        index: 0,
+        frequency_hz: 9.205e9,
+        linewidth_fwhm_hz: 283e6,
+        frequency_imag_hz: 141.5e6,
+      },
+      {
+        index: 1,
+        frequency_hz: 14.508e9,
+        linewidth_fwhm_hz: 424e6,
+        frequency_imag_hz: 212e6,
+      },
+    ],
+  };
+  const nativeSpecPass = evaluateSpectrumPeaks(
+    candNativeSpecOk,
+    {
+      assertion_id: "native_spec_ok",
+      kind: "spectrum.peaks",
+      artifact: "spectrum.json",
+      max_freq_err_ghz: 0.02,
+      max_fwhm_rel_err: 0.03,
+      max_damping_rel_err: 0.03,
+    },
+    baseNativeSpec,
+  );
+  assert.equal(nativeSpecPass.passed, true);
+
+  // Missing FWHM on second mode (j = 1) MUST fail closed with MISSING_FWHM_METRIC
+  const candMissingMode1Fwhm = {
+    modes: [
+      {
+        index: 0,
+        frequency_hz: 9.205e9,
+        linewidth_fwhm_hz: 283e6,
+        damping_rate_hz: 141.5e6,
+      },
+      {
+        index: 1,
+        frequency_hz: 14.508e9,
+        damping_rate_hz: 212e6,
+      },
+    ],
+  };
+  const missingMode1Res = evaluateSpectrumPeaks(
+    candMissingMode1Fwhm,
+    {
+      assertion_id: "native_spec_missing_m1_fwhm",
+      kind: "spectrum.peaks",
+      artifact: "spectrum.json",
+      max_freq_err_ghz: 0.02,
+      max_fwhm_rel_err: 0.03,
+      max_damping_rel_err: 0.03,
+    },
+    baseNativeSpec,
+  );
+  assert.equal(missingMode1Res.passed, false);
+  assert.ok(missingMode1Res.reasons.includes("MISSING_FWHM_METRIC"));
+
+  // Negative max_fwhm_rel_err MUST fail with INVALID_TOLERANCE
+  const badTolSpec = evaluateSpectrumPeaks(
+    candNativeSpecOk,
+    {
+      assertion_id: "native_spec_bad_tol",
+      kind: "spectrum.peaks",
+      artifact: "spectrum.json",
+      max_freq_err_ghz: 0.02,
+      max_fwhm_rel_err: -0.1,
+    },
+    baseNativeSpec,
+  );
+  assert.equal(badTolSpec.passed, false);
+  assert.ok(badTolSpec.reasons.includes("INVALID_TOLERANCE"));
+
+  // Native hysteresis.rs metrics: H_c_plus & H_c_minus in mT inside metrics
+  const nativeHyst = {
+    schema_version: "fullmagvalid.hysteresis.v1",
+    metrics: {
+      H_c_plus: 44.0, // +44 mT = +0.044 T
+      H_c_minus: -48.0, // -48 mT = -0.048 T -> hc_t = 0.046 T, heb_t = -0.002 T
+      M_r_plus: 0.90,
+      M_r_minus: -0.90,
+      loop_area: 150.0, // 150 mT = 0.150 T
+    },
+  };
+  const nativeHystPass = evaluateHysteresisMetrics(nativeHyst, {
+    assertion_id: "native_hyst_ok",
+    kind: "hysteresis.metrics",
+    artifact: "hysteresis.json",
+    hc_expected_t: 0.046,
+    hc_atol_t: 0.001,
+    heb_expected_t: -0.002,
+    heb_atol_t: 0.0005,
+    max_branch_asymmetry: 0.1,
+  });
+  assert.equal(nativeHystPass.passed, true);
+});
+
+test("Fix Round 1 #6: evaluateStochasticEnsemble enforces ksCriticalValue from confidence_level, p_value, and two-sample KS factor", () => {
+  // N = 2000, confidence_level = 0.99 -> D_crit = 1.62762 / sqrt(2000) = 0.03639
+  // ks_stat = 0.045 exceeds D_crit (0.03639) even though max_ks_stat = 0.06!
+  const critFail = evaluateStochasticEnsemble(
+    {
+      sample_count: 2000,
+      ks_stat: 0.045,
+    },
+    {
+      assertion_id: "ks_crit_enforced",
+      kind: "stochastic.ensemble",
+      artifact: "ensemble_summary.json",
+      confidence_level: 0.99,
+      max_ks_stat: 0.06,
+    },
+  );
+  assert.equal(critFail.passed, false);
+  assert.equal(critFail.reason, "KS_CRITICAL_VALUE_EXCEEDED");
+
+  // p_value < 1 - confidence_level fails closed
+  const pValFail = evaluateStochasticEnsemble(
+    {
+      sample_count: 2000,
+      ks_stat: 0.02,
+      p_value: 0.003, // < 0.01
+    },
+    {
+      assertion_id: "ks_pval_enforced",
+      kind: "stochastic.ensemble",
+      artifact: "ensemble_summary.json",
+      confidence_level: 0.99,
+    },
+  );
+  assert.equal(pValFail.passed, false);
+  assert.equal(pValFail.reason, "KS_P_VALUE_BELOW_ALPHA");
+
+  // Two-sample KS (n_a = 400, n_b = 400) uses sqrt((400+400)/(400*400)) = sqrt(2/400) -> D_crit ~= 0.11509
+  const samplesA = Array.from({ length: 400 }, (_, i) => (i + 0.5) / 400);
+  const samplesB = Array.from({ length: 400 }, (_, i) => Math.min(1, (i + 0.5) / 400 + 0.09)); // D_ks ~= 0.09
+  // Notice 0.09 > one-sample D_crit (1.62762/20 = 0.08138), so incorrect 1/sqrt(n_a) would FAIL,
+  // whereas exact two-sample D_crit (0.11509) PASSES!
+  const twoSamplePass = evaluateStochasticEnsemble(
+    {
+      samples: samplesA,
+      reference_samples: samplesB,
+    },
+    {
+      assertion_id: "two_sample_ks_factor",
+      kind: "stochastic.ensemble",
+      artifact: "ensemble_summary.json",
+      confidence_level: 0.99,
+    },
+  );
+  assert.equal(twoSamplePass.passed, true);
 });

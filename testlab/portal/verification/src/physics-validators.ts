@@ -10,11 +10,24 @@ import type {
 } from "@testlab/contracts";
 import {
   TOLERANCE_PROFILES,
+  computeMicromagneticEnergyScaleJ,
+  energyUnitFactorToJoules,
   evaluateNumericClose,
+  extractMicromagneticEnergyScaleInUnit,
+  extractMicromagneticEnergyScaleJ,
+  isDimensionalEnergyUnit,
   resolveNumericTolerances,
 } from "./index.js";
 
-export { TOLERANCE_PROFILES, evaluateNumericClose };
+export {
+  TOLERANCE_PROFILES,
+  computeMicromagneticEnergyScaleJ,
+  energyUnitFactorToJoules,
+  evaluateNumericClose,
+  extractMicromagneticEnergyScaleInUnit,
+  extractMicromagneticEnergyScaleJ,
+  isDimensionalEnergyUnit,
+};
 
 const MU0_SI = 4 * Math.PI * 1e-7;
 const DEFAULT_GAMMA_RAD_S_PER_T = 1.7595e11;
@@ -95,19 +108,30 @@ export interface ConvergenceOrderOutcome extends AssertionOutcome {
 
 export interface SpectrumModeEntry {
   readonly mode_index?: number;
+  readonly index?: number;
   readonly frequency_ghz?: number;
   readonly frequency_hz?: number;
+  readonly frequency_real_hz?: number;
+  readonly frequency_imag_hz?: number;
+  readonly omega_rad_s?: number;
+  readonly angular_frequency_rad_per_s?: number;
+  readonly angular_frequency_imag_rad_per_s?: number;
   readonly freq_ghz?: number;
   readonly fwhm_ghz?: number;
   readonly fwhm_hz?: number;
+  readonly linewidth_fwhm_hz?: number;
+  readonly linewidth_fwhm_ghz?: number;
   readonly linewidth_ghz?: number;
   readonly expected_frequency_ghz?: number;
   readonly expected_fwhm_ghz?: number;
   readonly damping?: number;
   readonly damping_alpha?: number;
   readonly alpha_eff?: number;
+  readonly effective_alpha?: number;
+  readonly damping_rate_hz?: number;
   readonly damping_rate_per_s?: number;
   readonly expected_damping?: number;
+  readonly expected_damping_rate_hz?: number;
   readonly amplitude?: number;
   readonly peak_amplitude?: number;
   readonly [key: string]: unknown;
@@ -168,10 +192,14 @@ export interface HysteresisArtifact {
   readonly study_kind?: string;
   readonly point_count?: number;
   readonly points?: readonly HysteresisPointEntry[];
+  readonly ascending?: readonly HysteresisPointEntry[];
+  readonly descending?: readonly HysteresisPointEntry[];
   readonly metrics?: Readonly<Record<string, unknown>>;
   readonly hc_t?: number;
   readonly hc_plus_t?: number;
   readonly hc_minus_t?: number;
+  readonly hc_left_t?: number;
+  readonly hc_right_t?: number;
   readonly heb_t?: number;
   readonly mr?: number;
   readonly mr_plus?: number;
@@ -180,6 +208,7 @@ export interface HysteresisArtifact {
   readonly loop_area_t?: number;
   readonly loop_area?: number;
   readonly branch_asymmetry?: number;
+  readonly branch_symmetry_linf?: number;
   readonly [key: string]: unknown;
 }
 
@@ -187,12 +216,14 @@ export interface EnsembleArtifact {
   readonly schema_version?: string;
   readonly sample_count?: number;
   readonly n_samples?: number;
+  readonly reference_sample_count?: number;
   readonly samples?: readonly number[];
   readonly reference_samples?: readonly number[];
   readonly ks_stat?: number;
   readonly ks_statistic?: number;
   readonly d_ks?: number;
   readonly p_value?: number;
+  readonly ks_p_value?: number;
   readonly mean?: number;
   readonly sample_mean?: number;
   readonly expected_mean?: number;
@@ -252,14 +283,24 @@ function interpolateLinearCurve(
 }
 
 function isStrictlyIncreasingCurve(curve: SeriesCurve): boolean {
-  return (
-    Array.isArray(curve.x) &&
-    Array.isArray(curve.y) &&
-    curve.x.length >= 2 &&
-    curve.x.length === curve.y.length &&
-    curve.y.every(Number.isFinite) &&
-    curve.x.every((v, idx) => Number.isFinite(v) && (idx === 0 || v > curve.x[idx - 1]!))
-  );
+  const xs = curve.x;
+  const ys = curve.y;
+  if (!Array.isArray(xs) || !Array.isArray(ys) || xs.length < 2 || xs.length !== ys.length) {
+    return false;
+  }
+  let prevX = xs[0]!;
+  if (!Number.isFinite(prevX) || !Number.isFinite(ys[0]!)) {
+    return false;
+  }
+  for (let i = 1; i < xs.length; i += 1) {
+    const x = xs[i]!;
+    const y = ys[i]!;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !(x > prevX)) {
+      return false;
+    }
+    prevX = x;
+  }
+  return true;
 }
 
 function findZeroCrossingsInDomain(
@@ -310,84 +351,315 @@ function findZeroCrossingsInDomain(
   return crossings;
 }
 
+const LAG_MAX_SAMPLES = 256;
+const LAG_MAX_FFT = 512;
+const FFT_BITREV = new Uint16Array(LAG_MAX_FFT);
+{
+  for (let i = 1, j = 0; i < LAG_MAX_FFT; i += 1) {
+    let bit = LAG_MAX_FFT >> 1;
+    while (j & bit) {
+      j ^= bit;
+      bit >>= 1;
+    }
+    j ^= bit;
+    FFT_BITREV[i] = j;
+  }
+}
+
+const FFT_COS_STAGE = new Float64Array(12);
+const FFT_SIN_STAGE = new Float64Array(12);
+{
+  let stage = 0;
+  for (let len = 2; len <= LAG_MAX_FFT; len <<= 1) {
+    stage += 1;
+    const ang = (2 * Math.PI) / len;
+    FFT_COS_STAGE[stage] = Math.cos(ang);
+    FFT_SIN_STAGE[stage] = Math.sin(ang);
+  }
+}
+
+function fftInPlaceFixed(re: Float64Array, im: Float64Array, inverse: boolean): void {
+  const n = LAG_MAX_FFT;
+  for (let i = 1; i < n; i += 1) {
+    const j = FFT_BITREV[i]!;
+    if (i < j) {
+      const tr = re[i]!;
+      re[i] = re[j]!;
+      re[j] = tr;
+      const ti = im[i]!;
+      im[i] = im[j]!;
+      im[j] = ti;
+    }
+  }
+  const sign = inverse ? 1 : -1;
+  let stage = 0;
+  for (let len = 2; len <= n; len <<= 1) {
+    stage += 1;
+    const half = len >> 1;
+    const wLenCos = FFT_COS_STAGE[stage]!;
+    const wLenSin = sign * FFT_SIN_STAGE[stage]!;
+    for (let i = 0; i < n; i += len) {
+      let wRe = 1;
+      let wIm = 0;
+      for (let j = 0; j < half; j += 1) {
+        const uIdx = i + j;
+        const vIdx = uIdx + half;
+        const vr = re[vIdx]! * wRe - im[vIdx]! * wIm;
+        const vi = re[vIdx]! * wIm + im[vIdx]! * wRe;
+        const ur = re[uIdx]!;
+        const ui = im[uIdx]!;
+        re[uIdx] = ur + vr;
+        im[uIdx] = ui + vi;
+        re[vIdx] = ur - vr;
+        im[vIdx] = ui - vi;
+        const nextWRe = wRe * wLenCos - wIm * wLenSin;
+        wIm = wRe * wLenSin + wIm * wLenCos;
+        wRe = nextWRe;
+      }
+    }
+  }
+  if (inverse) {
+    const invN = 1 / n;
+    for (let i = 0; i < n; i += 1) {
+      re[i] = re[i]! * invN;
+      im[i] = im[i]! * invN;
+    }
+  }
+}
+
+function sampleMonotonicCurveInto(
+  xs: readonly number[],
+  ys: readonly number[],
+  targetX: Float64Array,
+  targetLen: number,
+  out: Float64Array,
+): void {
+  const n = xs.length;
+  const xFirst = xs[0]!;
+  const xLast = xs[n - 1]!;
+  let seg = 0;
+  for (let i = 0; i < targetLen; i += 1) {
+    const x = targetX[i]!;
+    if (x <= xFirst) {
+      out[i] = ys[0]!;
+      continue;
+    }
+    if (x >= xLast) {
+      out[i] = ys[n - 1]!;
+      continue;
+    }
+    while (seg + 1 < n - 1 && xs[seg + 1]! < x) {
+      seg += 1;
+    }
+    const x0 = xs[seg]!;
+    const x1 = xs[seg + 1]!;
+    const span = x1 - x0;
+    out[i] = span <= 0 ? ys[seg]! : ys[seg]! + ((x - x0) / span) * (ys[seg + 1]! - ys[seg]!);
+  }
+}
+
+function evalWindowPearsonCorrelation(
+  k: number,
+  sampleCount: number,
+  fftLen: number,
+  prefB: Float64Array,
+  prefB2: Float64Array,
+  prefC: Float64Array,
+  prefC2: Float64Array,
+  crossRe: Float64Array,
+  minWinVarB: number,
+  minWinVarC: number,
+): number {
+  const i0 = k < 0 ? -k : 0;
+  const i1 = k > 0 ? sampleCount - 1 - k : sampleCount - 1;
+  const m = i1 - i0 + 1;
+  if (m < 8) return Number.NaN;
+  const j0 = i0 + k;
+  const j1 = i1 + k;
+
+  const sumB = prefB[i1 + 1]! - prefB[i0]!;
+  const sumB2 = prefB2[i1 + 1]! - prefB2[i0]!;
+  const sumC = prefC[j1 + 1]! - prefC[j0]!;
+  const sumC2 = prefC2[j1 + 1]! - prefC2[j0]!;
+
+  const sBB = sumB2 - (sumB * sumB) / m;
+  const sCC = sumC2 - (sumC * sumC) / m;
+  if (!(sBB > minWinVarB) || !(sCC > minWinVarC)) {
+    return Number.NaN;
+  }
+  const crossBC = crossRe[k >= 0 ? k : fftLen + k]!;
+  const sBC = crossBC - (sumB * sumC) / m;
+  const denom = Math.sqrt(sBB * sCC);
+  return denom > 0 ? sBC / denom : Number.NaN;
+}
+
+const lagGridBuf = new Float64Array(LAG_MAX_SAMPLES);
+const lagBSamplesBuf = new Float64Array(LAG_MAX_SAMPLES);
+const lagCSamplesBuf = new Float64Array(LAG_MAX_SAMPLES);
+const lagPrefBBuf = new Float64Array(LAG_MAX_SAMPLES + 1);
+const lagPrefB2Buf = new Float64Array(LAG_MAX_SAMPLES + 1);
+const lagPrefCBuf = new Float64Array(LAG_MAX_SAMPLES + 1);
+const lagPrefC2Buf = new Float64Array(LAG_MAX_SAMPLES + 1);
+const lagReZBuf = new Float64Array(LAG_MAX_FFT);
+const lagImZBuf = new Float64Array(LAG_MAX_FFT);
+const lagCrossReBuf = new Float64Array(LAG_MAX_FFT);
+const lagCrossImBuf = new Float64Array(LAG_MAX_FFT);
+const lagRValuesBuf = new Float64Array(LAG_MAX_SAMPLES * 2 + 1);
+
 function estimateCrossCorrelationLagSeconds(
   baseline: SeriesCurve,
   candidate: SeriesCurve,
   domainStart: number,
   domainEnd: number,
-  mergedKnotCount: number,
+  hasLagConstraint: boolean,
 ): number {
+  if (!hasLagConstraint) return 0;
   const span = domainEnd - domainStart;
   if (!(span > 0)) return 0;
 
-  const sampleCount = Math.min(4096, Math.max(513, mergedKnotCount * 2 + 1));
+  const sampleCount = LAG_MAX_SAMPLES;
+  const fftLen = LAG_MAX_FFT;
   const dt = span / (sampleCount - 1);
-  const bSamples = new Float64Array(sampleCount);
-  const cSamples = new Float64Array(sampleCount);
-
-  let meanB = 0;
-  let meanC = 0;
   for (let i = 0; i < sampleCount; i += 1) {
-    const t = i === sampleCount - 1 ? domainEnd : domainStart + i * dt;
-    const vb = interpolateLinearCurve(baseline.x, baseline.y, t);
-    const vc = interpolateLinearCurve(candidate.x, candidate.y, t);
-    bSamples[i] = vb;
-    cSamples[i] = vc;
-    meanB += vb;
-    meanC += vc;
+    lagGridBuf[i] = i === sampleCount - 1 ? domainEnd : domainStart + i * dt;
   }
-  meanB /= sampleCount;
-  meanC /= sampleCount;
+  sampleMonotonicCurveInto(baseline.x, baseline.y, lagGridBuf, sampleCount, lagBSamplesBuf);
+  sampleMonotonicCurveInto(candidate.x, candidate.y, lagGridBuf, sampleCount, lagCSamplesBuf);
 
-  let energyB = 0;
-  let energyC = 0;
+  lagPrefBBuf[0] = 0;
+  lagPrefB2Buf[0] = 0;
+  lagPrefCBuf[0] = 0;
+  lagPrefC2Buf[0] = 0;
+  lagReZBuf.fill(0);
+  lagImZBuf.fill(0);
+
   for (let i = 0; i < sampleCount; i += 1) {
-    const db = bSamples[i]! - meanB;
-    const dc = cSamples[i]! - meanC;
-    bSamples[i] = db;
-    cSamples[i] = dc;
-    energyB += db * db;
-    energyC += dc * dc;
+    const vb = lagBSamplesBuf[i]!;
+    const vc = lagCSamplesBuf[i]!;
+    lagPrefBBuf[i + 1] = lagPrefBBuf[i]! + vb;
+    lagPrefB2Buf[i + 1] = lagPrefB2Buf[i]! + vb * vb;
+    lagPrefCBuf[i + 1] = lagPrefCBuf[i]! + vc;
+    lagPrefC2Buf[i + 1] = lagPrefC2Buf[i]! + vc * vc;
+    // Pack two real signals into one complex signal Z[i] = b[i] + i * c[i]
+    lagReZBuf[i] = vb;
+    lagImZBuf[i] = vc;
   }
-  if (energyB <= 0 || energyC <= 0) {
+
+  const totalSumB = lagPrefBBuf[sampleCount]!;
+  const totalSumC = lagPrefCBuf[sampleCount]!;
+  const varB0 = lagPrefB2Buf[sampleCount]! - (totalSumB * totalSumB) / sampleCount;
+  const varC0 = lagPrefC2Buf[sampleCount]! - (totalSumC * totalSumC) / sampleCount;
+  if (!(varB0 > 0) || !(varC0 > 0)) {
     return 0;
   }
+  const minWinVarB = 1e-10 * varB0;
+  const minWinVarC = 1e-10 * varC0;
 
-  const maxLagIdx = Math.floor((sampleCount - 1) / 2);
-  const corrAt = (k: number): number => {
-    const iStart = Math.max(0, -k);
-    const iEnd = Math.min(sampleCount - 1, sampleCount - 1 - k);
-    let sum = 0;
-    for (let i = iStart; i <= iEnd; i += 1) {
-      sum += bSamples[i]! * cSamples[i + k]!;
+  // Single forward FFT extracts both B[w] and C[w] via conjugate symmetry!
+  fftInPlaceFixed(lagReZBuf, lagImZBuf, false);
+  for (let w = 0; w < fftLen; w += 1) {
+    const mIdx = w === 0 ? 0 : fftLen - w;
+    const zr = lagReZBuf[w]!;
+    const zi = lagImZBuf[w]!;
+    const zmr = lagReZBuf[mIdx]!;
+    const zmi = lagImZBuf[mIdx]!;
+    const br = 0.5 * (zr + zmr);
+    const bi = 0.5 * (zi - zmi);
+    const cr = 0.5 * (zi + zmi);
+    const ci = 0.5 * (zmr - zr);
+    // conj(B) * C
+    lagCrossReBuf[w] = br * cr + bi * ci;
+    lagCrossImBuf[w] = br * ci - bi * cr;
+  }
+  fftInPlaceFixed(lagCrossReBuf, lagCrossImBuf, true);
+
+  const maxLagIdx = Math.floor((sampleCount - 1) * 0.45);
+  const centerOffset = maxLagIdx;
+  let globalMaxR = -Infinity;
+
+  for (let k = -maxLagIdx; k <= maxLagIdx; k += 1) {
+    const r = evalWindowPearsonCorrelation(
+      k,
+      sampleCount,
+      fftLen,
+      lagPrefBBuf,
+      lagPrefB2Buf,
+      lagPrefCBuf,
+      lagPrefC2Buf,
+      lagCrossReBuf,
+      minWinVarB,
+      minWinVarC,
+    );
+    lagRValuesBuf[k + centerOffset] = r;
+    if (!Number.isNaN(r) && r > globalMaxR) {
+      globalMaxR = r;
     }
-    return sum;
-  };
+  }
+  if (!Number.isFinite(globalMaxR)) return 0;
 
+  // Select the principal (smallest |k|) local maximum within 2e-3 of globalMaxR
+  // so periodic trajectories select the fundamental phase lag rather than lag +/- T_period.
+  const nearPeakFloor = globalMaxR - 2e-3;
   let bestK = 0;
-  let bestCorr = corrAt(0);
-  for (let k = 1; k <= maxLagIdx; k += 1) {
-    const cPos = corrAt(k);
-    if (cPos > bestCorr) {
-      bestCorr = cPos;
-      bestK = k;
+  let foundLocalPeak = false;
+  const checkLocalPeak = (k: number): boolean => {
+    const r = lagRValuesBuf[k + centerOffset]!;
+    if (Number.isNaN(r) || r < nearPeakFloor) return false;
+    const rLeft = k > -maxLagIdx ? lagRValuesBuf[k - 1 + centerOffset]! : -Infinity;
+    const rRight = k < maxLagIdx ? lagRValuesBuf[k + 1 + centerOffset]! : -Infinity;
+    return (Number.isNaN(rLeft) || r >= rLeft) && (Number.isNaN(rRight) || r >= rRight);
+  };
+  for (let absK = 0; absK <= maxLagIdx; absK += 1) {
+    if (absK === 0) {
+      if (checkLocalPeak(0)) {
+        bestK = 0;
+        foundLocalPeak = true;
+        break;
+      }
+      continue;
     }
-    const cNeg = corrAt(-k);
-    if (cNeg > bestCorr) {
-      bestCorr = cNeg;
-      bestK = -k;
+    const okPos = checkLocalPeak(absK);
+    const okNeg = checkLocalPeak(-absK);
+    if (okPos && okNeg) {
+      bestK =
+        lagRValuesBuf[absK + centerOffset]! >= lagRValuesBuf[-absK + centerOffset]!
+          ? absK
+          : -absK;
+      foundLocalPeak = true;
+      break;
+    }
+    if (okPos) {
+      bestK = absK;
+      foundLocalPeak = true;
+      break;
+    }
+    if (okNeg) {
+      bestK = -absK;
+      foundLocalPeak = true;
+      break;
+    }
+  }
+  if (!foundLocalPeak) {
+    for (let k = -maxLagIdx; k <= maxLagIdx; k += 1) {
+      if (lagRValuesBuf[k + centerOffset] === globalMaxR) {
+        bestK = k;
+        break;
+      }
     }
   }
 
   let subSampleShift = 0;
   if (bestK > -maxLagIdx && bestK < maxLagIdx) {
-    const left = corrAt(bestK - 1);
-    const right = corrAt(bestK + 1);
-    const denom = 2 * (left - 2 * bestCorr + right);
-    if (denom < 0 && Number.isFinite(denom)) {
-      const delta = (left - right) / -denom;
-      if (delta >= -0.5 && delta <= 0.5) {
-        subSampleShift = delta;
+    const bestR = lagRValuesBuf[bestK + centerOffset]!;
+    const left = lagRValuesBuf[bestK - 1 + centerOffset]!;
+    const right = lagRValuesBuf[bestK + 1 + centerOffset]!;
+    if (!Number.isNaN(left) && !Number.isNaN(right)) {
+      const denom = 2 * (left - 2 * bestR + right);
+      if (denom < 0 && Number.isFinite(denom)) {
+        const delta = (left - right) / denom;
+        if (delta >= -0.5 && delta <= 0.5) {
+          subSampleShift = delta;
+        }
       }
     }
   }
@@ -492,52 +764,83 @@ export function evaluateSeriesClose(
     };
   }
 
-  const mergedX: number[] = [];
-  let iBase = 0;
-  let iCand = 0;
-  while (iBase < baseline.x.length || iCand < candidate.x.length) {
-    const x = Math.min(baseline.x[iBase] ?? Infinity, candidate.x[iCand] ?? Infinity);
-    if (x > domainEnd) break;
-    if (x >= domainStart && (mergedX.length === 0 || x > mergedX[mergedX.length - 1]!)) {
-      mergedX.push(x);
-    }
-    if (x === baseline.x[iBase]) iBase += 1;
-    if (x === candidate.x[iCand]) iCand += 1;
-  }
-  if (mergedX[0] !== domainStart) {
-    mergedX.unshift(domainStart);
-  }
-  if (mergedX[mergedX.length - 1] !== domainEnd) {
-    mergedX.push(domainEnd);
-  }
-
-  const baseVals = new Float64Array(mergedX.length);
-  const diffVals = new Float64Array(mergedX.length);
   let linfError = 0;
-  for (let i = 0; i < mergedX.length; i += 1) {
-    const x = mergedX[i]!;
-    const by = interpolateLinearCurve(baseline.x, baseline.y, x);
-    const cy = interpolateLinearCurve(candidate.x, candidate.y, x);
-    const d = cy - by;
-    baseVals[i] = by;
-    diffVals[i] = d;
-    const absD = Math.abs(d);
-    if (absD > linfError) {
-      linfError = absD;
-    }
-  }
-
-  // Exact continuous L2 integral of piecewise-linear curves on [domainStart, domainEnd]
   let diffSqIntegral = 0;
   let baseSqIntegral = 0;
-  for (let i = 0; i < mergedX.length - 1; i += 1) {
-    const dx = mergedX[i + 1]! - mergedX[i]!;
-    const d0 = diffVals[i]!;
-    const d1 = diffVals[i + 1]!;
-    const b0 = baseVals[i]!;
-    const b1 = baseVals[i + 1]!;
-    diffSqIntegral += (dx / 3) * (d0 * d0 + d0 * d1 + d1 * d1);
-    baseSqIntegral += (dx / 3) * (b0 * b0 + b0 * b1 + b1 * b1);
+  let sharedGrid = baseline.x.length === candidate.x.length;
+  if (sharedGrid) {
+    for (let i = 0; i < baseline.x.length; i += 1) {
+      if (baseline.x[i] !== candidate.x[i]) {
+        sharedGrid = false;
+        break;
+      }
+    }
+  }
+
+  if (sharedGrid) {
+    const xs = baseline.x;
+    const bys = baseline.y;
+    const cys = candidate.y;
+    for (let i = 0; i < xs.length; i += 1) {
+      const absD = Math.abs(cys[i]! - bys[i]!);
+      if (absD > linfError) linfError = absD;
+    }
+    for (let i = 0; i < xs.length - 1; i += 1) {
+      const dx = xs[i + 1]! - xs[i]!;
+      const b0 = bys[i]!;
+      const b1 = bys[i + 1]!;
+      const d0 = cys[i]! - b0;
+      const d1 = cys[i + 1]! - b1;
+      diffSqIntegral += (dx / 3) * (d0 * d0 + d0 * d1 + d1 * d1);
+      baseSqIntegral += (dx / 3) * (b0 * b0 + b0 * b1 + b1 * b1);
+    }
+  } else {
+    const maxMergedCap = baseline.x.length + candidate.x.length + 2;
+    const mergedXBuf = new Float64Array(maxMergedCap);
+    let mergedLen = 0;
+    let iBase = 0;
+    let iCand = 0;
+    while (iBase < baseline.x.length && baseline.x[iBase]! < domainStart) iBase += 1;
+    while (iCand < candidate.x.length && candidate.x[iCand]! < domainStart) iCand += 1;
+    mergedXBuf[mergedLen++] = domainStart;
+    while (iBase < baseline.x.length || iCand < candidate.x.length) {
+      const xb = iBase < baseline.x.length ? baseline.x[iBase]! : Infinity;
+      const xc = iCand < candidate.x.length ? candidate.x[iCand]! : Infinity;
+      const x = xb <= xc ? xb : xc;
+      if (x > domainEnd) break;
+      if (x > mergedXBuf[mergedLen - 1]!) {
+        mergedXBuf[mergedLen++] = x;
+      }
+      if (x === xb) iBase += 1;
+      if (x === xc) iCand += 1;
+    }
+    if (mergedXBuf[mergedLen - 1]! < domainEnd) {
+      mergedXBuf[mergedLen++] = domainEnd;
+    }
+
+    const baseVals = new Float64Array(mergedLen);
+    const candVals = new Float64Array(mergedLen);
+    const diffVals = new Float64Array(mergedLen);
+    sampleMonotonicCurveInto(baseline.x, baseline.y, mergedXBuf, mergedLen, baseVals);
+    sampleMonotonicCurveInto(candidate.x, candidate.y, mergedXBuf, mergedLen, candVals);
+    for (let i = 0; i < mergedLen; i += 1) {
+      const d = candVals[i]! - baseVals[i]!;
+      diffVals[i] = d;
+      const absD = Math.abs(d);
+      if (absD > linfError) {
+        linfError = absD;
+      }
+    }
+
+    for (let i = 0; i < mergedLen - 1; i += 1) {
+      const dx = mergedXBuf[i + 1]! - mergedXBuf[i]!;
+      const d0 = diffVals[i]!;
+      const d1 = diffVals[i + 1]!;
+      const b0 = baseVals[i]!;
+      const b1 = baseVals[i + 1]!;
+      diffSqIntegral += (dx / 3) * (d0 * d0 + d0 * d1 + d1 * d1);
+      baseSqIntegral += (dx / 3) * (b0 * b0 + b0 * b1 + b1 * b1);
+    }
   }
 
   const l2Error = Math.sqrt(Math.max(0, diffSqIntegral));
@@ -550,14 +853,22 @@ export function evaluateSeriesClose(
     candidate,
     domainStart,
     domainEnd,
-    mergedX.length,
+    rule.max_lag_s !== undefined && rule.max_lag_s !== null,
   );
   const absLagSeconds = Math.abs(lagSeconds);
 
-  const baseCrossings = findZeroCrossingsInDomain(baseline.x, baseline.y, domainStart, domainEnd);
-  const candCrossings = findZeroCrossingsInDomain(candidate.x, candidate.y, domainStart, domainEnd);
-  const switchTimeBaselineS = baseCrossings.length > 0 ? baseCrossings[0]! : null;
-  const switchTimeCandidateS = candCrossings.length > 0 ? candCrossings[0]! : null;
+  const needsSwitchCheck =
+    rule.max_switch_time_err_s !== undefined && rule.max_switch_time_err_s !== null;
+  const baseCrossings = needsSwitchCheck
+    ? findZeroCrossingsInDomain(baseline.x, baseline.y, domainStart, domainEnd)
+    : null;
+  const candCrossings = needsSwitchCheck
+    ? findZeroCrossingsInDomain(candidate.x, candidate.y, domainStart, domainEnd)
+    : null;
+  const switchTimeBaselineS =
+    baseCrossings && baseCrossings.length > 0 ? baseCrossings[0]! : null;
+  const switchTimeCandidateS =
+    candCrossings && candCrossings.length > 0 ? candCrossings[0]! : null;
   const switchTimeErrorS =
     switchTimeBaselineS !== null && switchTimeCandidateS !== null
       ? Math.abs(switchTimeCandidateS - switchTimeBaselineS)
@@ -701,13 +1012,14 @@ export function evaluateField3dClose(
         : null;
 
   let entry: Field3dComparisonEntry | null = null;
-  if (byAssertion && Object.prototype.hasOwnProperty.call(byAssertion, rule.assertion_id)) {
-    entry = byAssertion[rule.assertion_id] ?? null;
+  if (byAssertion !== null) {
+    entry = Object.prototype.hasOwnProperty.call(byAssertion, rule.assertion_id)
+      ? (byAssertion[rule.assertion_id] ?? null)
+      : null;
   } else if (
-    byAssertion &&
-    Object.keys(byAssertion).length > 0 &&
     typeof report.assertion_id === "string" &&
-    report.assertion_id !== rule.assertion_id
+    report.assertion_id.trim().length > 0 &&
+    report.assertion_id.trim() !== rule.assertion_id.trim()
   ) {
     entry = null;
   } else {
@@ -727,6 +1039,15 @@ export function evaluateField3dClose(
   }
 
   const reasons: string[] = [];
+  if (
+    typeof rule.stage_id === "string" &&
+    rule.stage_id.trim().length > 0 &&
+    typeof entry.stage_id === "string" &&
+    entry.stage_id.trim().length > 0 &&
+    entry.stage_id.trim() !== rule.stage_id.trim()
+  ) {
+    reasons.push("STAGE_MISMATCH");
+  }
   if (
     typeof entry.quantity === "string" &&
     entry.quantity.trim().length > 0 &&
@@ -1126,10 +1447,12 @@ export function evaluateConvergenceOrder(
 interface NormalizedSpectrumMode {
   readonly freqGhz: number;
   readonly fwhmGhz: number | null;
-  readonly damping: number | null;
+  readonly dampingAlpha: number | null;
+  readonly dampingRateHz: number | null;
   readonly expectedFreqGhz: number | null;
   readonly expectedFwhmGhz: number | null;
-  readonly expectedDamping: number | null;
+  readonly expectedDampingAlpha: number | null;
+  readonly expectedDampingRateHz: number | null;
 }
 
 function extractNormalizedSpectrumModes(payload: SpectrumArtifact): NormalizedSpectrumMode[] {
@@ -1137,6 +1460,24 @@ function extractNormalizedSpectrumModes(payload: SpectrumArtifact): NormalizedSp
     ? payload.modes
     : Array.isArray(payload.peaks)
       ? payload.peaks
+      : null;
+
+  const payloadFwhmGhz = isFiniteNumber(payload.fwhm_ghz)
+    ? payload.fwhm_ghz
+    : isFiniteNumber(payload.linewidth_fwhm_hz)
+      ? payload.linewidth_fwhm_hz * 1e-9
+      : null;
+  const payloadDampingAlpha = isFiniteNumber(payload.damping)
+    ? payload.damping
+    : isFiniteNumber(payload.alpha_eff)
+      ? payload.alpha_eff
+      : isFiniteNumber(payload.effective_alpha)
+        ? payload.effective_alpha
+        : null;
+  const payloadDampingRateHz = isFiniteNumber(payload.damping_rate_hz)
+    ? payload.damping_rate_hz
+    : isFiniteNumber(payload.frequency_imag_hz)
+      ? payload.frequency_imag_hz
       : null;
 
   const modes: NormalizedSpectrumMode[] = [];
@@ -1149,31 +1490,47 @@ function extractNormalizedSpectrumModes(payload: SpectrumArtifact): NormalizedSp
           ? item.freq_ghz
           : isFiniteNumber(item.frequency_hz)
             ? item.frequency_hz * 1e-9
-            : null;
+            : isFiniteNumber(item.frequency_real_hz)
+              ? item.frequency_real_hz * 1e-9
+              : isFiniteNumber(item.omega_rad_s)
+                ? (Math.abs(item.omega_rad_s) / (2 * Math.PI)) * 1e-9
+                : isFiniteNumber(item.angular_frequency_rad_per_s)
+                  ? (Math.abs(item.angular_frequency_rad_per_s) / (2 * Math.PI)) * 1e-9
+                  : null;
       if (freqGhz === null || freqGhz < 0) continue;
 
       const fwhmGhz = isFiniteNumber(item.fwhm_ghz)
         ? item.fwhm_ghz
-        : isFiniteNumber(item.linewidth_ghz)
-          ? item.linewidth_ghz
-          : isFiniteNumber(item.fwhm_hz)
-            ? item.fwhm_hz * 1e-9
-            : isFiniteNumber(payload.fwhm_ghz)
-              ? payload.fwhm_ghz
-              : null;
-      const damping = isFiniteNumber(item.damping)
+        : isFiniteNumber(item.linewidth_fwhm_ghz)
+          ? item.linewidth_fwhm_ghz
+          : isFiniteNumber(item.linewidth_ghz)
+            ? item.linewidth_ghz
+            : isFiniteNumber(item.fwhm_hz)
+              ? item.fwhm_hz * 1e-9
+              : isFiniteNumber(item.linewidth_fwhm_hz)
+                ? item.linewidth_fwhm_hz * 1e-9
+                : payloadFwhmGhz;
+
+      const dampingAlpha = isFiniteNumber(item.damping)
         ? item.damping
         : isFiniteNumber(item.damping_alpha)
           ? item.damping_alpha
           : isFiniteNumber(item.alpha_eff)
             ? item.alpha_eff
-            : isFiniteNumber(item.damping_rate_per_s)
-              ? item.damping_rate_per_s
-              : isFiniteNumber(payload.damping)
-                ? payload.damping
-                : isFiniteNumber(payload.alpha_eff)
-                  ? payload.alpha_eff
-                  : null;
+            : isFiniteNumber(item.effective_alpha)
+              ? item.effective_alpha
+              : payloadDampingAlpha;
+
+      const dampingRateHz = isFiniteNumber(item.damping_rate_hz)
+        ? item.damping_rate_hz
+        : isFiniteNumber(item.frequency_imag_hz)
+          ? item.frequency_imag_hz
+          : isFiniteNumber(item.damping_rate_per_s)
+            ? item.damping_rate_per_s
+            : isFiniteNumber(item.angular_frequency_imag_rad_per_s)
+              ? item.angular_frequency_imag_rad_per_s / (2 * Math.PI)
+              : payloadDampingRateHz;
+
       const expectedFreqGhz = isFiniteNumber(item.expected_frequency_ghz)
         ? item.expected_frequency_ghz
         : null;
@@ -1182,21 +1539,28 @@ function extractNormalizedSpectrumModes(payload: SpectrumArtifact): NormalizedSp
         : isFiniteNumber(payload.expected_fwhm_ghz)
           ? payload.expected_fwhm_ghz
           : null;
-      const expectedDamping = isFiniteNumber(item.expected_damping)
+      const expectedDampingAlpha = isFiniteNumber(item.expected_damping)
         ? item.expected_damping
         : isFiniteNumber(payload.expected_damping)
           ? payload.expected_damping
           : isFiniteNumber(payload.dispersion_params?.alpha)
             ? payload.dispersion_params.alpha
             : null;
+      const expectedDampingRateHz = isFiniteNumber(item.expected_damping_rate_hz)
+        ? item.expected_damping_rate_hz
+        : isFiniteNumber(payload.expected_damping_rate_hz)
+          ? payload.expected_damping_rate_hz
+          : null;
 
       modes.push({
         freqGhz,
         fwhmGhz,
-        damping,
+        dampingAlpha,
+        dampingRateHz,
         expectedFreqGhz,
         expectedFwhmGhz,
-        expectedDamping,
+        expectedDampingAlpha,
+        expectedDampingRateHz,
       });
     }
   }
@@ -1213,18 +1577,20 @@ function extractNormalizedSpectrumModes(payload: SpectrumArtifact): NormalizedSp
       if (isFiniteNumber(f) && f >= 0) {
         modes.push({
           freqGhz: f,
-          fwhmGhz: isFiniteNumber(payload.fwhm_ghz) ? payload.fwhm_ghz : null,
-          damping: isFiniteNumber(payload.damping)
-            ? payload.damping
-            : isFiniteNumber(payload.alpha_eff)
-              ? payload.alpha_eff
-              : null,
+          fwhmGhz: payloadFwhmGhz,
+          dampingAlpha: payloadDampingAlpha,
+          dampingRateHz: payloadDampingRateHz,
           expectedFreqGhz: null,
           expectedFwhmGhz: isFiniteNumber(payload.expected_fwhm_ghz)
             ? payload.expected_fwhm_ghz
             : null,
-          expectedDamping: isFiniteNumber(payload.expected_damping)
+          expectedDampingAlpha: isFiniteNumber(payload.expected_damping)
             ? payload.expected_damping
+            : isFiniteNumber(payload.dispersion_params?.alpha)
+              ? payload.dispersion_params.alpha
+              : null,
+          expectedDampingRateHz: isFiniteNumber(payload.expected_damping_rate_hz)
+            ? payload.expected_damping_rate_hz
             : null,
         });
       }
@@ -1379,6 +1745,20 @@ export function evaluateSpectrumPeaks(
   if (!isFiniteNumber(rule.max_freq_err_ghz) || rule.max_freq_err_ghz < 0) {
     reasons.push("INVALID_TOLERANCE");
   }
+  const fwhmTolValid =
+    rule.max_fwhm_rel_err === undefined ||
+    rule.max_fwhm_rel_err === null ||
+    (isFiniteNumber(rule.max_fwhm_rel_err) && rule.max_fwhm_rel_err >= 0);
+  if (!fwhmTolValid) {
+    reasons.push("INVALID_TOLERANCE");
+  }
+  const dampingTolValid =
+    rule.max_damping_rel_err === undefined ||
+    rule.max_damping_rel_err === null ||
+    (isFiniteNumber(rule.max_damping_rel_err) && rule.max_damping_rel_err >= 0);
+  if (!dampingTolValid) {
+    reasons.push("INVALID_TOLERANCE");
+  }
 
   // Distinct 1-to-1 peak matching
   const usedIndices = new Set<number>();
@@ -1421,42 +1801,65 @@ export function evaluateSpectrumPeaks(
       }
     }
 
-    if (rule.max_fwhm_rel_err !== undefined && rule.max_fwhm_rel_err !== null) {
+    if (rule.max_fwhm_rel_err !== undefined && rule.max_fwhm_rel_err !== null && fwhmTolValid) {
       const refFwhm = baselineModes[j]?.fwhmGhz ?? matched.expectedFwhmGhz;
-      if (matched.fwhmGhz !== null || refFwhm !== null || j === 0) {
-        if (matched.fwhmGhz === null || refFwhm === null || refFwhm <= 0) {
-          if (j === 0 && maxFwhmRelErr === null) {
-            reasons.push("MISSING_FWHM_METRIC");
-          }
-        } else {
-          const relErr = Math.abs(matched.fwhmGhz - refFwhm) / refFwhm;
-          maxFwhmRelErr = maxFwhmRelErr === null ? relErr : Math.max(maxFwhmRelErr, relErr);
-          if (relErr > rule.max_fwhm_rel_err) {
-            reasons.push("FWHM_REL_ERROR_EXCEEDED");
-          }
-          if (rule.max_fwhm_rel_err > 0) {
-            maxBudgetRatio = Math.max(maxBudgetRatio, relErr / rule.max_fwhm_rel_err);
-          }
+      if (matched.fwhmGhz === null || refFwhm === null || refFwhm <= 0) {
+        reasons.push("MISSING_FWHM_METRIC");
+      } else {
+        const relErr = Math.abs(matched.fwhmGhz - refFwhm) / refFwhm;
+        maxFwhmRelErr = maxFwhmRelErr === null ? relErr : Math.max(maxFwhmRelErr, relErr);
+        if (relErr > rule.max_fwhm_rel_err) {
+          reasons.push("FWHM_REL_ERROR_EXCEEDED");
+        }
+        if (rule.max_fwhm_rel_err > 0) {
+          maxBudgetRatio = Math.max(maxBudgetRatio, relErr / rule.max_fwhm_rel_err);
+        } else if (relErr > 0) {
+          maxBudgetRatio = Infinity;
         }
       }
     }
 
-    if (rule.max_damping_rel_err !== undefined && rule.max_damping_rel_err !== null) {
-      const refDamp = baselineModes[j]?.damping ?? matched.expectedDamping;
-      if (matched.damping !== null || refDamp !== null || j === 0) {
-        if (matched.damping === null || refDamp === null || Math.abs(refDamp) <= 0) {
-          if (j === 0 && maxDampingRelErr === null) {
-            reasons.push("MISSING_DAMPING_METRIC");
-          }
-        } else {
-          const relErr = Math.abs(matched.damping - refDamp) / Math.abs(refDamp);
-          maxDampingRelErr = maxDampingRelErr === null ? relErr : Math.max(maxDampingRelErr, relErr);
-          if (relErr > rule.max_damping_rel_err) {
-            reasons.push("DAMPING_REL_ERROR_EXCEEDED");
-          }
-          if (rule.max_damping_rel_err > 0) {
-            maxBudgetRatio = Math.max(maxBudgetRatio, relErr / rule.max_damping_rel_err);
-          }
+    if (
+      rule.max_damping_rel_err !== undefined &&
+      rule.max_damping_rel_err !== null &&
+      dampingTolValid
+    ) {
+      const baseMode = baselineModes[j];
+      let obsDamp: number | null = null;
+      let refDamp: number | null = null;
+      if (
+        matched.dampingAlpha !== null &&
+        (baseMode?.dampingAlpha ?? matched.expectedDampingAlpha) !== null
+      ) {
+        obsDamp = matched.dampingAlpha;
+        refDamp = baseMode?.dampingAlpha ?? matched.expectedDampingAlpha;
+      } else if (
+        matched.dampingRateHz !== null &&
+        (baseMode?.dampingRateHz ?? matched.expectedDampingRateHz) !== null
+      ) {
+        obsDamp = matched.dampingRateHz;
+        refDamp = baseMode?.dampingRateHz ?? matched.expectedDampingRateHz;
+      } else if (
+        matched.dampingRateHz !== null &&
+        matched.expectedDampingAlpha !== null &&
+        matched.freqGhz > 0
+      ) {
+        obsDamp = Math.abs(matched.dampingRateHz) / (matched.freqGhz * 1e9);
+        refDamp = matched.expectedDampingAlpha;
+      }
+
+      if (obsDamp === null || refDamp === null || Math.abs(refDamp) <= 0) {
+        reasons.push("MISSING_DAMPING_METRIC");
+      } else {
+        const relErr = Math.abs(obsDamp - refDamp) / Math.abs(refDamp);
+        maxDampingRelErr = maxDampingRelErr === null ? relErr : Math.max(maxDampingRelErr, relErr);
+        if (relErr > rule.max_damping_rel_err) {
+          reasons.push("DAMPING_REL_ERROR_EXCEEDED");
+        }
+        if (rule.max_damping_rel_err > 0) {
+          maxBudgetRatio = Math.max(maxBudgetRatio, relErr / rule.max_damping_rel_err);
+        } else if (relErr > 0) {
+          maxBudgetRatio = Infinity;
         }
       }
     }
@@ -1503,6 +1906,29 @@ function extractHysteresisMetrics(payload: HysteresisArtifact): {
   const met =
     payload.metrics && typeof payload.metrics === "object" ? payload.metrics : {};
 
+  const hcPlusT: number | null = isFiniteNumber(payload.hc_plus_t)
+    ? payload.hc_plus_t
+    : isFiniteNumber(payload.hc_right_t)
+      ? payload.hc_right_t
+      : isFiniteNumber(met.hc_plus_t)
+        ? met.hc_plus_t
+        : isFiniteNumber(met.H_c_plus)
+          ? met.H_c_plus * 1e-3
+          : isFiniteNumber(met.hc_plus_mT)
+            ? met.hc_plus_mT * 1e-3
+            : null;
+  const hcMinusT: number | null = isFiniteNumber(payload.hc_minus_t)
+    ? payload.hc_minus_t
+    : isFiniteNumber(payload.hc_left_t)
+      ? payload.hc_left_t
+      : isFiniteNumber(met.hc_minus_t)
+        ? met.hc_minus_t
+        : isFiniteNumber(met.H_c_minus)
+          ? met.H_c_minus * 1e-3
+          : isFiniteNumber(met.hc_minus_mT)
+            ? met.hc_minus_mT * 1e-3
+            : null;
+
   let hcT: number | null = isFiniteNumber(payload.hc_t)
     ? payload.hc_t
     : isFiniteNumber(met.hc_t)
@@ -1512,8 +1938,8 @@ function extractHysteresisMetrics(payload: HysteresisArtifact): {
         : isFiniteNumber(met.hc_mT)
           ? Math.abs(met.hc_mT) * 1e-3
           : null;
-  if (hcT === null && isFiniteNumber(payload.hc_plus_t) && isFiniteNumber(payload.hc_minus_t)) {
-    hcT = 0.5 * (Math.abs(payload.hc_plus_t) + Math.abs(payload.hc_minus_t));
+  if (hcT === null && hcPlusT !== null && hcMinusT !== null) {
+    hcT = 0.5 * (Math.abs(hcPlusT) + Math.abs(hcMinusT));
   }
 
   const mrPlus = isFiniteNumber(payload.mr_plus)
@@ -1540,8 +1966,14 @@ function extractHysteresisMetrics(payload: HysteresisArtifact): {
     : isFiniteNumber(met.ms_sat)
       ? met.ms_sat
       : null;
-  if (msSat === null && Array.isArray(payload.points) && payload.points.length > 0) {
-    const vals = payload.points
+  const allPts = Array.isArray(payload.points)
+    ? payload.points
+    : [
+        ...(Array.isArray(payload.ascending) ? payload.ascending : []),
+        ...(Array.isArray(payload.descending) ? payload.descending : []),
+      ];
+  if (msSat === null && allPts.length > 0) {
+    const vals = allPts
       .map((p) =>
         isFiniteNumber(p.m_parallel)
           ? Math.abs(p.m_parallel)
@@ -1574,27 +2006,47 @@ function extractHysteresisMetrics(payload: HysteresisArtifact): {
         : isFiniteNumber(met.heb_mT)
           ? met.heb_mT * 1e-3
           : null;
-  if (hebT === null && isFiniteNumber(payload.hc_plus_t) && isFiniteNumber(payload.hc_minus_t)) {
-    hebT = 0.5 * (payload.hc_plus_t + payload.hc_minus_t);
+  if (hebT === null && hcPlusT !== null && hcMinusT !== null) {
+    hebT = 0.5 * (hcPlusT + hcMinusT);
   }
 
   let branchAsymmetry: number | null = isFiniteNumber(payload.branch_asymmetry)
     ? payload.branch_asymmetry
-    : isFiniteNumber(met.branch_asymmetry)
-      ? met.branch_asymmetry
-      : null;
+    : isFiniteNumber(payload.branch_symmetry_linf)
+      ? payload.branch_symmetry_linf
+      : isFiniteNumber(met.branch_asymmetry)
+        ? met.branch_asymmetry
+        : isFiniteNumber(met.branch_symmetry_linf)
+          ? met.branch_symmetry_linf
+          : null;
   if (branchAsymmetry === null && mrPlus !== null && mrMinus !== null) {
     branchAsymmetry = Math.abs(mrPlus + mrMinus);
-    if (
-      isFiniteNumber(payload.hc_plus_t) &&
-      isFiniteNumber(payload.hc_minus_t) &&
-      hcT !== null &&
-      hcT > 0
-    ) {
-      branchAsymmetry = Math.max(
-        branchAsymmetry,
-        Math.abs(payload.hc_plus_t + payload.hc_minus_t) / hcT,
-      );
+    if (hcPlusT !== null && hcMinusT !== null && hcT !== null && hcT > 0) {
+      branchAsymmetry = Math.max(branchAsymmetry, Math.abs(hcPlusT + hcMinusT) / hcT);
+    }
+  }
+  if (
+    branchAsymmetry === null &&
+    Array.isArray(payload.ascending) &&
+    Array.isArray(payload.descending) &&
+    payload.ascending.length > 0 &&
+    payload.ascending.length === payload.descending.length
+  ) {
+    let maxBranchDiff = 0;
+    let validPairs = 0;
+    const len = payload.ascending.length;
+    for (let i = 0; i < len; i += 1) {
+      const a = payload.ascending[i];
+      const d = payload.descending[len - 1 - i];
+      const ma = isFiniteNumber(a?.m_parallel) ? a.m_parallel : isFiniteNumber(a?.m) ? a.m : null;
+      const md = isFiniteNumber(d?.m_parallel) ? d.m_parallel : isFiniteNumber(d?.m) ? d.m : null;
+      if (ma !== null && md !== null) {
+        validPairs += 1;
+        maxBranchDiff = Math.max(maxBranchDiff, Math.abs(ma + md));
+      }
+    }
+    if (validPairs > 0) {
+      branchAsymmetry = maxBranchDiff;
     }
   }
 
@@ -1880,6 +2332,16 @@ export function evaluateStochasticEnsemble(
     }
   }
 
+  const refSamples =
+    Array.isArray(payload.reference_samples) && payload.reference_samples.every(Number.isFinite)
+      ? payload.reference_samples
+      : null;
+  const refSampleCount = isFiniteNumber(payload.reference_sample_count)
+    ? Math.trunc(payload.reference_sample_count)
+    : refSamples
+      ? refSamples.length
+      : null;
+
   let ksStat: number | null = isFiniteNumber(payload.ks_stat)
     ? payload.ks_stat
     : isFiniteNumber(payload.ks_statistic)
@@ -1887,14 +2349,20 @@ export function evaluateStochasticEnsemble(
       : isFiniteNumber(payload.d_ks)
         ? payload.d_ks
         : null;
-  if (ksStat === null && rawSamples && Array.isArray(payload.reference_samples)) {
-    ksStat = computeTwoSampleKsStatistic(rawSamples, payload.reference_samples);
+  if (ksStat === null && rawSamples && refSamples) {
+    ksStat = computeTwoSampleKsStatistic(rawSamples, refSamples);
   }
 
   const alpha = isFiniteNumber(rule.confidence_level) ? 1 - rule.confidence_level : 0.01;
+  const sampleScaleFactor =
+    sampleCount && sampleCount > 0
+      ? refSampleCount && refSampleCount > 0
+        ? Math.sqrt((sampleCount + refSampleCount) / (sampleCount * refSampleCount))
+        : 1 / Math.sqrt(sampleCount)
+      : null;
   const ksCriticalValue =
-    sampleCount && sampleCount > 0 && alpha > 0 && alpha < 1
-      ? Math.sqrt(-0.5 * Math.log(alpha / 2)) / Math.sqrt(sampleCount)
+    sampleScaleFactor !== null && alpha > 0 && alpha < 1
+      ? Math.sqrt(-0.5 * Math.log(alpha / 2)) * sampleScaleFactor
       : null;
 
   let checksEvaluated = 0;
@@ -1915,6 +2383,36 @@ export function evaluateStochasticEnsemble(
       } else if (ksStat > 0) {
         maxBudgetRatio = Infinity;
       }
+    }
+  }
+
+  if (ksStat !== null && Number.isFinite(ksStat) && ksStat >= 0) {
+    checksEvaluated += 1;
+    if (ksCriticalValue === null) {
+      if (alpha > 0 && alpha < 1) {
+        reasons.push("MISSING_ENSEMBLE_METRIC:sample_count");
+      }
+    } else {
+      if (ksStat > ksCriticalValue) {
+        reasons.push("KS_CRITICAL_VALUE_EXCEEDED");
+      }
+      if (ksCriticalValue > 0) {
+        maxBudgetRatio = Math.max(maxBudgetRatio, ksStat / ksCriticalValue);
+      }
+    }
+  }
+
+  const obsPValue = isFiniteNumber(payload.p_value)
+    ? payload.p_value
+    : isFiniteNumber(payload.ks_p_value)
+      ? payload.ks_p_value
+      : null;
+  if (obsPValue !== null) {
+    checksEvaluated += 1;
+    if (obsPValue < 0 || obsPValue > 1) {
+      reasons.push("INVALID_ENSEMBLE_METRIC:p_value");
+    } else if (alpha > 0 && alpha < 1 && obsPValue < alpha) {
+      reasons.push("KS_P_VALUE_BELOW_ALPHA");
     }
   }
 
@@ -2041,6 +2539,14 @@ export function evaluatePerfRegression(
 
   if (rule.require_same_gpu_uuid === true && !candGpu) {
     reasons.push("MISSING_GPU_UUID");
+  }
+  if (
+    options !== undefined &&
+    (options.hostNodeId !== undefined || options.baselineHostNodeId !== undefined) &&
+    (baselineMsPerStep !== null || baselineVramBytes !== null) &&
+    (!candNode || !baseNode)
+  ) {
+    reasons.push("MISSING_HOST_NODE_ID");
   }
   if (
     (baselineMsPerStep !== null || baselineVramBytes !== null) &&

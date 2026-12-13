@@ -11,7 +11,7 @@ import type {
   StageProvenanceRecord,
   Verdict,
 } from "@testlab/contracts";
-import { evaluateNumericClose } from "./index.js";
+import { evaluateNumericClose, extractMicromagneticEnergyScaleInUnit } from "./index.js";
 
 export interface ParsedSeriesTable {
   readonly xKey: string;
@@ -1017,6 +1017,13 @@ export function evaluateDraftCriteriaOnMetrics(
   assertions: readonly ScenarioAssertion[],
   observedByKey: Readonly<Record<string, { readonly value: number; readonly unit: string }>>,
   referenceValues: Readonly<Record<string, { readonly value: number; readonly unit: string }>>,
+  options?: {
+    readonly energyScaleSources?: {
+      readonly observables?: unknown;
+      readonly series?: unknown;
+      readonly referencePayload?: unknown;
+    };
+  },
 ): { readonly wouldPass: boolean; readonly results: readonly DraftCriteriaEvalItem[] } {
   const results: DraftCriteriaEvalItem[] = [];
   let wouldPass = true;
@@ -1070,6 +1077,10 @@ export function evaluateDraftCriteriaOnMetrics(
       continue;
     }
 
+    const scaleFloor = options?.energyScaleSources
+      ? extractMicromagneticEnergyScaleInUnit(assertion.unit, options.energyScaleSources)
+      : null;
+
     const res = evaluateNumericClose({
       actual: obs.value,
       reference: expectedVal,
@@ -1077,6 +1088,7 @@ export function evaluateDraftCriteriaOnMetrics(
       rtol: assertion.rtol,
       norm: assertion.norm,
       toleranceProfile: assertion.tolerance_profile ?? null,
+      scaleFloor,
       actualUnit: obs.unit,
       referenceUnit: refUnit,
       expectedUnit: assertion.unit,
