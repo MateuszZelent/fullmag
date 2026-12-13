@@ -284,6 +284,33 @@ def check_stage(directory: Path, run_id: str, stage_index: int, payloads: list[d
             "native": {**totals, "peak_workspace_bytes": peak}}
 
 
+def _check_runtime(cli: dict, metadata: dict) -> None:
+    if not {"runtime", "runtime_verified_after", "runtime_error"}.intersection(cli):
+        # Legacy traces only store the original DEV activation. They require
+        # a separately retained package proof to identify the build.
+        return
+    runtime = cli.get("runtime")
+    _check(isinstance(runtime, dict) and cli.get("runtime_verified_after") is True
+           and "runtime_error" not in cli, "unverified CLI runtime")
+    phase = runtime.get("phase")
+    attempt = runtime.get("attempt")
+    _check(phase in ("development", "resume", "iteration")
+           and isinstance(attempt, str) and re.fullmatch(r"[a-f0-9]{32}", attempt) is not None
+           and (phase == "development") == (attempt == cli["attempt"]),
+           "inconsistent CLI runtime attempt")
+    for field in ("cli_sha256", "fem_sha256", "backend_build_receipt_sha256", "source_snapshot_sha256"):
+        digest = runtime.get(field)
+        _check(isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest) is not None,
+               f"invalid runtime {field}")
+    commit = runtime.get("source_commit")
+    version = metadata.get("fullmag_version")
+    stamp = re.search(r"\.g([a-f0-9]{12})(?:\.dirty\.s([a-f0-9]{12}))?\+\d+$", version) if isinstance(version, str) else None
+    _check(isinstance(commit, str) and re.fullmatch(r"[a-f0-9]{40}", commit) is not None
+           and stamp is not None and stamp[1] == commit[:12]
+           and (stamp[2] is None or stamp[2] == runtime["source_snapshot_sha256"][:12]),
+           "CLI runtime does not match the recorded Fullmag version")
+
+
 def check_run(root: Path) -> dict:
     root = root.resolve(strict=True)
     metadata = _document(root / "fullmag-run.json")
@@ -297,6 +324,7 @@ def check_run(root: Path) -> dict:
     _check(re.fullmatch(r"[a-f0-9]{64}", cli["backend_container_id"]) is not None
            and re.fullmatch(r"[a-f0-9]{64}", cli["config_sha256"]) is not None
            and re.fullmatch(r"[a-f0-9]{32}", cli["attempt"]) is not None, "invalid Compose pins")
+    _check_runtime(cli, metadata)
     resolved = metadata["resolved"]
     for lane in (resolved, resolved["requested_effective"]):
         _check(all(lane[key] == expected for key, expected in
@@ -366,7 +394,7 @@ def check_run(root: Path) -> dict:
                    for r in reports), f"CUDA {field} changed across stages")
     return {"run_id": metadata["run_id"], "script_sha256": script_hash, "attempt": cli["attempt"],
             "config_sha256": cli["config_sha256"], "backend_container_id": cli["backend_container_id"],
-            "cli_seconds": cli["cli_seconds"], "stages": reports}
+            "runtime": cli.get("runtime"), "cli_seconds": cli["cli_seconds"], "stages": reports}
 
 
 if __name__ == "__main__":

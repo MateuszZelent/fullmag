@@ -12,7 +12,9 @@ State, workspace history, output and scratch default to ``/tmp/fullmag-mpi-<id>`
 For a single rank, ``--output-group`` reserves a fresh user-data subdirectory
 for the exact input script, a CLI record and the sibling Zarr. The executable
 still reads the original source mount. The runner compares the script hashes
-before and after execution and never replaces an existing result.
+and package hashes before and after execution. It never replaces an existing
+result. The activation attempt and the publication of a newer package after
+an in-place restart have distinct identities.
 
 This runner never mutates Compose services, control volumes, or
 ``docker_group_ledger_bootstrap.py`` ledger/lock files.
@@ -31,7 +33,7 @@ import time
 from typing import Any
 import uuid
 
-from docker_build_control import BuildControlError
+from docker_build_control import BuildControlError, bounded_capture
 from docker_dev_defaults import DiscoveryError, ScriptPins, _discover_pins, resolve_defaults
 from docker_dev_host import docker_argv
 from fullmag_storage import StorageError
@@ -331,6 +333,55 @@ def build_docker_exec_mpi_args(
     return args
 
 
+def _verified_package(pins: ScriptPins, cli_binary: str, *, require_fem: bool) -> dict[str, str]:
+    """Bind a saved run to the actual linked iteration, even if the container ID is unchanged."""
+    runtime = pins.runtime
+    if runtime is None or (runtime.phase == "development") != (runtime.attempt == pins.attempt):
+        raise DiscoveryError("no unambiguous active package receipt for this saved session")
+    root = "/opt/fullmag/package/"
+    receipt = root + "backend-build-receipt.json"
+    if cli_binary not in CONTAINER_CLI_CANDIDATES:
+        raise DiscoveryError("unrecognized packaged CLI path")
+    prefix = ("exec", pins.backend_container_id)
+    captured = bounded_capture(docker_argv(*prefix, "cat", receipt), timeout=30)
+    if (captured.returncode or
+            hashlib.sha256(captured.stdout).hexdigest() != runtime.backend_build_receipt_sha256):
+        raise DiscoveryError("live package receipt differs from the verified runtime")
+    build = json.loads(captured.stdout)
+    if not isinstance(build, dict):
+        raise DiscoveryError("package receipt is not an object")
+    source = build.get("source")
+    if (build.get("state") != "succeeded" or not isinstance(source, dict)
+            or source.get("resolved_commit") != runtime.source_commit
+            or source.get("source_snapshot_sha256") != runtime.source_snapshot_sha256):
+        raise DiscoveryError("package sources differ from the verified runtime")
+    artifacts = build.get("artifacts")
+    if not isinstance(artifacts, list) or not all(isinstance(row, dict) for row in artifacts):
+        raise DiscoveryError("package has no artifact inventory")
+
+    result = {
+        "phase": runtime.phase,
+        "attempt": runtime.attempt,
+        "source_commit": runtime.source_commit,
+        "source_snapshot_sha256": runtime.source_snapshot_sha256,
+        "backend_build_receipt_sha256": runtime.backend_build_receipt_sha256,
+    }
+    expected = {receipt: runtime.backend_build_receipt_sha256}
+    for path, key in [(cli_binary, "cli_sha256"), (root + "lib/libfullmag_fem.so", "fem_sha256")]:
+        matches = [row.get("sha256") for row in artifacts if row.get("path") == path.removeprefix(root)]
+        if not matches and key == "fem_sha256" and not require_fem:
+            continue
+        if (len(matches) != 1 or not isinstance(matches[0], str)
+                or re.fullmatch(r"[a-f0-9]{64}", matches[0]) is None):
+            raise DiscoveryError(f"missing or ambiguous package identity for {path}")
+        expected[path] = result[key] = matches[0]
+    observed = bounded_capture(docker_argv(*prefix, "sha256sum", *expected), maximum=4096, timeout=60)
+    lines = [f"{value}  {path}" for path, value in expected.items()]
+    if observed.returncode or observed.stdout.decode("utf-8").splitlines() != lines:
+        raise DiscoveryError("live files differ from the verified package")
+    return result
+
+
 def _session_root(source_root: Path) -> Path:
     from docker_dev import STORAGE_PROFILE, _compose_identity, _workspace_state_root
     from fullmag_storage import resolve_layout
@@ -419,6 +470,7 @@ def run_mpi_script(
 
     saved = None
     if output_group is not None:
+        runtime = _verified_package(pins, cli_binary, require_fem=nonlinear_cuda_trace)
         saved = _save_session_input(pins.source_root, container_script, output_group)
     start = time.monotonic()
     completed = subprocess.run(command, check=False)
@@ -441,7 +493,14 @@ def run_mpi_script(
     if saved is not None:
         session, source, script_digest = saved
         after = hashlib.sha256(source.read_bytes()).hexdigest()
+        try:
+            verified = _verified_package(pins, cli_binary, require_fem=nonlinear_cuda_trace) == runtime
+        except (BuildControlError, OSError, ValueError, subprocess.SubprocessError) as error:
+            verified = False
+            result["runtime_error"] = str(error)
         result.update(
+            runtime=runtime,
+            runtime_verified_after=verified,
             script_sha256=script_digest,
             script_sha256_after=after,
             output_group=output_group,
@@ -451,6 +510,8 @@ def run_mpi_script(
         with (session / f"{source.stem}.cli.json").open("x", encoding="utf-8") as handle:
             json.dump(result, handle, ensure_ascii=False, sort_keys=True, indent=2)
             handle.write("\n")
+        if not verified:
+            raise DiscoveryError("the live package changed or could not be verified after the CLI session")
         if after != script_digest:
             raise ValueError("the live script changed during the CLI session")
     return result

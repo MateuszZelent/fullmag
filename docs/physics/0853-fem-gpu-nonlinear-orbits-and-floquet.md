@@ -994,6 +994,20 @@ pamięć hosta i zarządzaną. Wynik nie obejmuje rezerwacji sprzed początku
 śladu. Próbki zajętości zewnętrznej całej karty zawierają także pozostałe
 procesy, a pomiędzy próbkami mogą wystąpić krótsze maksima.
 
+Kolejne kompilacje w tej samej grupie DEV mogą zachować identyfikator
+kontenera. W pliku `.cli.json` pole `attempt` wskazuje uruchomienie grupy,
+a `runtime.attempt` i `runtime.phase` identyfikują ostatnią zweryfikowaną
+publikację pakietu. Dla zapisywanej sesji porównujemy skróty SHA-256
+potwierdzenia budowy i programu CLI oraz dołączonej biblioteki FEM
+przed i po wywołaniu. Ślad nieliniowego FEM wymaga tej biblioteki.
+Wynik końcowej kontroli zapisuje `runtime_verified_after`.
+Identyfikator commita i skrót źródeł odnoszą się do publikacji pakietu.
+Zestawiamy je z prefiksami w wersji Fullmaga zapisanej w Zarr, która
+zawiera skrót źródeł przy lokalnych zmianach. Starsze sesje bez `runtime`
+wymagają osobnego dowodu identyfikacji pakietu. W każdym pomiarze
+kwalifikującym dodatkowo sprawdzamy ścieżkę rozwiązania zależności
+`libfullmag_fem.so` przez linker dynamiczny i skrót wskazanego pliku.
+
 Po uruchomieniu grupy DEV sesję profilowaną 2A można odtworzyć w jej
 worktree. Zmienna `port` wskazuje port grupy, a `group` nową nazwę próby
 w jej katalogu danych użytkownika. Polecenie kończy się błędem przy kolizji.
@@ -1784,3 +1798,5 @@ bifurkacji i generalizacja na falowody.
 | `packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py` | `test_checker_rejects_resealed_spectra_from_an_inconsistent_frc_point` | Podmiana skrótu próbek lub tożsamości w źródle mimo ponownego przeliczenia skrótu punktu w widmach |
 | `crates/fullmag-runner/src/floquet_orbit_source.rs` | `validate_gpu_publication` | Sprawdzenie liczby punktów, czasu wywołania GPU i publikacji przy otwieraniu źródła przez analizę Hilla |
 | `crates/fullmag-runner/src/floquet_orbit_source.rs` | `validate_branch_attributes` | Powiązanie atrybutów zapisu z pierwotną tożsamością punktów przed odczytem próbek |
+| `scripts/docker_dev_mpi.py` | `_verified_package` | Porównanie plików CLI i FEM z pakietem przypisanym do uruchomienia przed zapisem sesji i po nim |
+| `examples/validation/check_fem_nonlinear_cuda_trace.py` | `_check_runtime` | Zgodność tożsamości pakietu z metadanymi sesji i zapisem kontroli po obliczeniach |

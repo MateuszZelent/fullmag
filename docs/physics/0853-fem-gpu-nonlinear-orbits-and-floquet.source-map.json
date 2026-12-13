@@ -157,7 +157,8 @@
         "prec-2b",
         "prec-2b-test",
         "prec-gmres",
-        "dc-torque-action"
+        "dc-torque-action",
+        "cli-package"
       ]
     },
     {
@@ -416,7 +417,8 @@
         "gpu-point-snapshot",
         "gpu-point-integrity-test",
         "gpu-hill-point-time",
-        "gpu-hill-point-store"
+        "gpu-hill-point-store",
+        "cli-runtime"
       ]
     }
   ],
@@ -1772,6 +1774,18 @@
       "path": "crates/fullmag-runner/src/floquet_orbit_source.rs",
       "symbol": "validate_branch_attributes",
       "responsibility": "Powiązanie atrybutów zapisu z pierwotną tożsamością punktów przed odczytem próbek"
+    },
+    {
+      "id": "cli-package",
+      "path": "scripts/docker_dev_mpi.py",
+      "symbol": "_verified_package",
+      "responsibility": "Porównanie plików CLI i FEM z pakietem przypisanym do uruchomienia przed zapisem sesji i po nim"
+    },
+    {
+      "id": "cli-runtime",
+      "path": "examples/validation/check_fem_nonlinear_cuda_trace.py",
+      "symbol": "_check_runtime",
+      "responsibility": "Zgodność tożsamości pakietu z metadanymi sesji i zapisem kontroli po obliczeniach"
     }
   ],
   "public_api": {

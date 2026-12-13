@@ -332,6 +332,7 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
             with (mock.patch.object(module, "discover_backend_pins", return_value=fake_pins),
                   mock.patch.object(module, "resolve_container_cli_binary", return_value=module.CONTAINER_CLI_BINARY),
                   mock.patch.object(module, "_session_root", return_value=user_data),
+                  mock.patch.object(module, "_verified_package", return_value={"attempt": "e" * 32}) as verify,
                   mock.patch.object(module.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)) as run):
                 case = dict(repo_root=source_root, np=1, script=example_script, output_group="gpu.2a-01")
                 module.run_mpi_script(**case, dry_run=True)
@@ -345,6 +346,9 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
                 self.assertEqual(record["script_sha256"], module.hashlib.sha256(example_script.read_bytes()).hexdigest())
                 self.assertEqual(record["script_sha256_after"], record["script_sha256"])
                 self.assertEqual(record["config_sha256"], fake_pins.config_sha256)
+                self.assertEqual(record["runtime"]["attempt"], "e" * 32)
+                self.assertIs(record["runtime_verified_after"], True)
+                self.assertEqual(verify.call_count, 2)
                 self.assertTrue(record["nonlinear_cuda_trace"])
                 with self.assertRaises(FileExistsError):
                     module.run_mpi_script(**case)
@@ -357,6 +361,12 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
                 run.side_effect = mutate_source
                 with self.assertRaisesRegex(ValueError, "script changed"):
                     module.run_mpi_script(**{**case, "output_group": "mutated"})
+                run.side_effect = None
+                verify.side_effect = [{"attempt": "e" * 32}, {"attempt": "f" * 32}]
+                with self.assertRaisesRegex(module.DiscoveryError, "package changed"):
+                    module.run_mpi_script(**{**case, "output_group": "switched"})
+                rejected = module.json.loads((user_data / "switched/demo_mpi.cli.json").read_text())
+                self.assertIs(rejected["runtime_verified_after"], False)
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("setfacl"),
                          "requires Linux POSIX ACLs")
@@ -381,6 +391,60 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
             self.assertEqual(case.stat().st_mode & 0o777, 0o770)
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable shell fixture")
+    def test_persistent_session_checks_the_linked_publication_and_live_package(self) -> None:
+        from dataclasses import replace
+
+        import docker_dev_mpi as module
+        from docker_dev_defaults import RuntimePins, ScriptPins
+
+        root = "/opt/fullmag/package/"
+        cli = module.CONTAINER_CLI_BINARY
+        fem = root + "lib/libfullmag_fem.so"
+        receipt = root + "backend-build-receipt.json"
+        source = {"resolved_commit": "c" * 40, "source_snapshot_sha256": "d" * 64}
+        artifacts = [{"path": p.removeprefix(root), "sha256": digest}
+                     for p, digest in [(cli, "e" * 64), (fem, "f" * 64)]]
+        raw = json.dumps(dict(state="succeeded", artifacts=artifacts, source=source)).encode()
+        digest = module.hashlib.sha256(raw).hexdigest()
+        runtime = RuntimePins("iteration", "8" * 32, "c" * 40, "d" * 64, digest)
+        pins = ScriptPins("1" * 32, "2" * 64, REPO_ROOT, 3379, "a" * 64, "b" * 64, runtime)
+        checksums = {receipt: digest, cli: "e" * 64, fem: "f" * 64}
+
+        def read_only(command, **kwargs):
+            self.assertIn(pins.backend_container_id, command)
+            tail = command[command.index(pins.backend_container_id) + 1:]
+            if tail == ["cat", receipt]:
+                return subprocess.CompletedProcess(command, 0, raw, b"")
+            self.assertEqual(tail[0], "sha256sum")
+            self.assertEqual(set(tail[1:]), set(checksums))
+            output = "".join(f"{checksums[p]}  {p}\n" for p in tail[1:])
+            return subprocess.CompletedProcess(command, 0, output.encode(), b"")
+
+        with (mock.patch.object(module, "bounded_capture", side_effect=read_only),
+              mock.patch.object(module, "docker_argv", side_effect=lambda *args: list(args))):
+            record = module._verified_package(pins, cli, require_fem=True)
+            self.assertEqual(record["attempt"], runtime.attempt)
+            self.assertNotEqual(record["attempt"], pins.attempt)
+            self.assertEqual(record["cli_sha256"], "e" * 64)
+            self.assertEqual(record["fem_sha256"], "f" * 64)
+            for path in checksums:
+                previous = checksums[path]
+                checksums[path] = "0" * 64
+                with self.subTest(path=path), self.assertRaises(module.DiscoveryError):
+                    module._verified_package(pins, cli, require_fem=True)
+                checksums[path] = previous
+            for key, value in [("source_commit", "9" * 40), ("source_snapshot_sha256", "9" * 64),
+                               ("backend_build_receipt_sha256", "9" * 64)]:
+                wrong = replace(pins, runtime=replace(runtime, **{key: value}))
+                with self.subTest(key=key), self.assertRaises(module.DiscoveryError):
+                    module._verified_package(wrong, cli, require_fem=True)
+            with self.assertRaises(module.DiscoveryError):
+                module._verified_package(replace(pins, runtime=None), cli, require_fem=True)
+            raw = b"[]"
+            bad = replace(runtime, backend_build_receipt_sha256=module.hashlib.sha256(raw).hexdigest())
+            with self.assertRaises(module.DiscoveryError):
+                module._verified_package(replace(pins, runtime=bad), cli, require_fem=True)
+
     def test_just_storage_shell_dispatches_docker_dev_mpi_script_directly_and_fails_closed(self) -> None:
         shell = REPO_ROOT / "scripts" / "just_storage_shell.sh"
         with tempfile.TemporaryDirectory(prefix="fullmag-mpi-shell-") as tmp:

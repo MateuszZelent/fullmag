@@ -334,3 +334,43 @@ def test_a_substring_in_a_different_kernel_cannot_attest_for_the_generator(tmp_p
 def test_dc_hill_forbids_an_rf_pump(tmp_path):
     with pytest.raises(ValueError, match="unexpected RF"):
         check_run(_case(tmp_path, autonomous=True, hill_symbols=[*EXPECTED[DC_HILL], "add_rf_kernel"]))
+
+
+@pytest.mark.parametrize("dirty", [True, False])
+def test_cli_keeps_the_retained_attempt_and_binds_the_active_build(tmp_path, dirty):
+    root = _case(tmp_path)
+    cli_path = root.with_suffix(".cli.json")
+    cli = json.loads(cli_path.read_bytes())
+    runtime = dict(phase="iteration", attempt="3" * 32, source_commit="4" * 40,
+                   source_snapshot_sha256="5" * 64, backend_build_receipt_sha256="6" * 64,
+                   cli_sha256="7" * 64, fem_sha256="8" * 64)
+    cli.update(runtime=runtime, runtime_verified_after=True)
+    metadata_path = root / "fullmag-run.json"
+    metadata = json.loads(metadata_path.read_bytes())
+    stamp = ".dirty.s" + "5" * 12 if dirty else ""
+    metadata["fullmag_version"] = "0.1.0-dev.20261213.g" + "4" * 12 + stamp + "+9843"
+    _write(metadata_path, metadata)
+    _write(cli_path, cli)
+    result = check_run(root)
+    assert result["attempt"] == "2" * 32
+    assert result["runtime"] == runtime
+    for mutation in (
+        {"runtime": None}, {"runtime_verified_after": False}, {"runtime_verified_after": 1},
+        {"runtime": dict(runtime, phase="development")},
+        {"runtime": dict(runtime, attempt=cli["attempt"])},
+        {"runtime": dict(runtime, source_commit="a" * 40)},
+        {"runtime": dict(runtime, fem_sha256="not-a-digest")},
+        {"runtime": dict(runtime, cli_sha256=None)},
+        {"runtime": dict(runtime, backend_build_receipt_sha256="b" * 63)},
+    ):
+        _write(cli_path, {**cli, **mutation})
+        with pytest.raises(ValueError, match="runtime"):
+            check_run(root)
+    if dirty:
+        _write(cli_path, {**cli, "runtime": dict(runtime, source_snapshot_sha256="6" * 64)})
+        with pytest.raises(ValueError, match="runtime"):
+            check_run(root)
+    del cli["runtime"], cli["runtime_verified_after"]
+    _write(cli_path, {**cli, "runtime_error": "package changed"})
+    with pytest.raises(ValueError, match="runtime"):
+        check_run(root)
