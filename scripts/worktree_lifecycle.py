@@ -126,6 +126,21 @@ def _base_ref(main_repo: Path) -> str:
     raise LifecycleError("Cannot resolve origin/master or master base ref")
 
 
+def _check_close_owner(layout, task_id: str, owner: str, purpose: str) -> None:
+    root = Path(layout["storage_root"])
+    key = layout["worktree_id"]
+    registry = root / "index" / f"{key}.json"
+    storage.validate_path(registry, root, "worktree registry")
+    if registry.is_symlink() or not registry.is_file():
+        raise LifecycleError("Closing a worktree requires its registry record")
+    record = json.loads(registry.read_text(encoding="utf-8"))
+    expected = {"task_id": task_id, "owner": owner, "worktree_id": key, "repo_root": layout["repo_root"]}
+    if not isinstance(record, dict) or any(record.get(k) != v for k, v in expected.items()):
+        raise LifecycleError("Closing requires the registered task, owner and worktree")
+    if not purpose.strip():
+        raise LifecycleError("Closing requires a reason")
+
+
 def close_worktree(
     repo_root: str | Path,
     task_id: str,
@@ -149,47 +164,53 @@ def close_worktree(
     compose_project = identity["project_name"]
     disk_before = storage.disk_headroom(layout["storage_root"])
 
-    container_cleanup = None
-    if remove_containers:
-        container_cleanup = _stop_and_remove_group_containers(compose_project)
-        from docker_result_archive import stop_workspace_archive
+    # Keep the check, service shutdown and retirement under the same lock.
+    # register() and cleanup_worktree_ephemera() re-enter it for this worktree.
+    with storage.build_lock(layout):
+        _check_close_owner(layout, task_id, owner, purpose)
+        if cleanup_ephemera:
+            storage.cleanup_worktree_ephemera(layout, dry_run=True)
+        container_cleanup = None
+        if remove_containers:
+            container_cleanup = _stop_and_remove_group_containers(compose_project)
+            from docker_result_archive import stop_workspace_archive
 
-        stop_workspace_archive(compose_project)
+            stop_workspace_archive(compose_project)
 
-    record = storage.register(
-        layout,
-        task_id,
-        owner,
-        purpose,
-        state="completed",
-        retirement_resume=retirement_resume,
-        retirement_helper_image=retirement_helper_image,
-        cleanup_ephemera=cleanup_ephemera,
-    )
+        record = storage.register(
+            layout,
+            task_id,
+            owner,
+            purpose,
+            state="completed",
+            retirement_resume=retirement_resume,
+            retirement_helper_image=retirement_helper_image,
+            cleanup_ephemera=cleanup_ephemera,
+        )
 
-    worktree_removed = False
-    branch_deleted: str | None = None
-    if remove_worktree:
-        main_repo = _find_main_repo(layout["repo_root"])
-        wt_path = Path(layout["repo_root"]).resolve()
-        status_out = _git(wt_path, "status", "--porcelain").stdout.strip()
-        if status_out:
-            raise LifecycleError(f"Refusing to remove dirty worktree {wt_path}; commit or clean first")
-        branch = _git(wt_path, "branch", "--show-current").stdout.strip()
-        if not allow_unmerged:
-            base = _base_ref(main_repo)
-            ahead_out = _git(wt_path, "rev-list", "--count", f"{base}..HEAD").stdout.strip()
-            if int(ahead_out or "0") > 0:
-                raise LifecycleError(
-                    f"Refusing to remove worktree {wt_path} with {ahead_out} commit(s) not merged into {base}"
-                )
-        _git(main_repo, "worktree", "remove", str(wt_path))
-        worktree_removed = True
-        if branch:
-            del_flag = "-D" if allow_unmerged else "-d"
-            del_res = _git(main_repo, "branch", del_flag, branch, allow_failure=True)
-            if del_res.returncode == 0:
-                branch_deleted = branch
+        worktree_removed = False
+        branch_deleted: str | None = None
+        if remove_worktree:
+            main_repo = _find_main_repo(layout["repo_root"])
+            wt_path = Path(layout["repo_root"]).resolve()
+            status_out = _git(wt_path, "status", "--porcelain").stdout.strip()
+            if status_out:
+                raise LifecycleError(f"Refusing to remove dirty worktree {wt_path}; commit or clean first")
+            branch = _git(wt_path, "branch", "--show-current").stdout.strip()
+            if not allow_unmerged:
+                base = _base_ref(main_repo)
+                ahead_out = _git(wt_path, "rev-list", "--count", f"{base}..HEAD").stdout.strip()
+                if int(ahead_out or "0") > 0:
+                    raise LifecycleError(
+                        f"Refusing to remove worktree {wt_path} with {ahead_out} commit(s) not merged into {base}"
+                    )
+            _git(main_repo, "worktree", "remove", str(wt_path))
+            worktree_removed = True
+            if branch:
+                del_flag = "-D" if allow_unmerged else "-d"
+                del_res = _git(main_repo, "branch", del_flag, branch, allow_failure=True)
+                if del_res.returncode == 0:
+                    branch_deleted = branch
 
     disk_after = storage.disk_headroom(layout["storage_root"])
     return {

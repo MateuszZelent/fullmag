@@ -442,6 +442,16 @@ Aby zapobiegać zapychaniu dysku WSL2 i Docker Desktop:
    łączy w jednym poleceniu zatrzymanie i usunięcie wszystkich kontenerów grupy
    `fullmag-worktree-<worktree_id>` (łącznie z `Exited`) oraz wywołanie
    `scripts/fullmag_storage.py finish --state completed --cleanup-ephemera`.
+   Polecenia `worktree-register`, `worktree-finish` i `worktree-close`
+   korzystają z blokady rejestru dla danego worktree. Uruchomienie ich przez
+   `just` nie uruchamia kompilacji, nie tworzy dowiązań `.fullmag` ani
+   `target` i nie zapisuje `build-status.json`. Przed pierwszym zatrzymaniem
+   usługi `worktree-close` sprawdza właściciela, identyfikator zadania,
+   ścieżkę checkoutu i plan usuwania danych tymczasowych. Dowiązanie
+   `target` pozostawione przez starszy skrypt wstrzymuje operację.
+   Sprawdź jego cel, wpis w `storage/index/<worktree_id>.links.json`
+   i konsumentów przed odłączeniem samego dowiązania. Nie usuwaj jego
+   celu przez dowiązanie.
    Dla worktree czysto źródłowych (bez żadnych kontenerów, wolumenów ani obrazów
    w Dockerze) `docker_worktree_finish.py` korzysta z szybkiej ścieżki
    `no-docker-state` bez zakładania nowego wolumenu `fullmag-build-control-*`.

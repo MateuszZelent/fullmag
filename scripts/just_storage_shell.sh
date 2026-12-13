@@ -85,6 +85,14 @@ if is_windows_shell && command -v cygpath >/dev/null 2>&1; then
   fi
 fi
 
+# Worktree administration owns its storage lock and lifecycle receipt. The
+# generic build runner would create a target link before cleanup and rewrite
+# build-status.json after the build directory had already been retired.
+worktree_recipe='^python3? "[^"]+/scripts/(fullmag_storage[.]py|worktree_lifecycle[.]py)" (register|finish|close) '
+if [[ "${recipe}" =~ ${worktree_recipe} ]]; then
+  exec "${python_cmd}" -B "${script_dir}/just_worktree.py" "${recipe}"
+fi
+
 # Closed continuation for one explicitly verified ledger migration.
 case "${recipe}" in
   *"scripts/docker_group_ledger_finish_host.py"*)
