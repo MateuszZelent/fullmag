@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { parseScenarioManifestYaml } from "@testlab/contracts";
+import {
+  parseScenarioManifestYaml,
+  type NumericCloseAssertion,
+  type ParityCloseAssertion,
+} from "@testlab/contracts";
+import { evaluateNumericClose, extractNumericPayloadField } from "@testlab/verification";
 import {
   CatalogIntegrityError,
   DEFAULT_WATCH_PATHS_BY_AREA,
@@ -304,5 +311,465 @@ test("loads all Release Gate v1 4-lane physics scenarios from disk with valid sh
     assert.notEqual(smokeStored.status, "active");
     assert.equal(smokeStored.active_version_id, null);
     assert.notEqual(smokeStored.latest_version.qualification_status, "qualified");
+  });
+});
+
+test("all Release Gate v1 numeric.close and parity.close assertions match scenario.yaml and accept realistic 0.5% deviations", () => {
+  const catalog = loadAndVerifyRepoSuitesCatalog();
+  assert.ok(catalog.scenarios_dir);
+
+  const sampleBaselines: Record<string, number | readonly number[]> = {
+    e_demag_final: 1.08e-16,
+    e_demag_j: 7.018385351885765e-17,
+    e_total_final: 1.15e-16,
+    mz_final: 0.871,
+    mx_final: -0.958,
+    h_demag_vec_apm: [0.0, 0.0, -266666.6666666666],
+    t_mx_zero_s: 1.3841947434177254e-10,
+  };
+
+  for (const id of ["mx3-demagcube", "demag-sphere-analytic", "mumag-sp4"] as const) {
+    const entry = catalog.scenarios.find((s) => s.scenario_id === id);
+    assert.ok(entry);
+    const yamlManifest = parseScenarioManifestYaml(
+      readFileSync(path.join(catalog.scenarios_dir!, id, "scenario.yaml"), "utf8"),
+    );
+
+    const jsonAssertions = entry.assertions ?? [];
+    assert.deepEqual(
+      jsonAssertions.map((a) => `${a.assertion_id}:${a.kind}`),
+      yamlManifest.assertions.map((a) => `${a.assertion_id}:${a.kind}`),
+      `Assertion list mismatch between repo-suites.json and scenario.yaml for ${id}`,
+    );
+
+    for (let i = 0; i < jsonAssertions.length; i += 1) {
+      const ja = jsonAssertions[i]!;
+      const ya = yamlManifest.assertions[i]!;
+      if (ja.kind !== "numeric.close" && ja.kind !== "parity.close") continue;
+      assert.equal(
+        (ja as NumericCloseAssertion | ParityCloseAssertion).norm,
+        (ya as NumericCloseAssertion | ParityCloseAssertion).norm,
+        `Norm mismatch on ${id}:${ja.assertion_id}`,
+      );
+
+      const a = ja as NumericCloseAssertion | ParityCloseAssertion;
+      const refField = a.kind === "numeric.close" ? a.reference.field : a.baseline.field;
+      const baseVal = sampleBaselines[refField];
+      assert.notEqual(baseVal, undefined, `Missing sample baseline for ${id}:${refField}`);
+
+      // Realistic 0.5% deviation (or +5 ps on switching time) MUST pass with positive allowedTolerance
+      const realisticActual = Array.isArray(baseVal)
+        ? baseVal.map((v, idx) => (idx === 2 ? v * 1.005 : 250.0))
+        : refField === "t_mx_zero_s"
+          ? (baseVal as number) + 5.0e-12
+          : (baseVal as number) * 1.005;
+
+      const scaleFloor = a.unit === "J" ? 4.211031211131459e-16 : null;
+      const passRes = evaluateNumericClose({
+        actual: realisticActual,
+        reference: baseVal,
+        norm: a.norm,
+        atol: a.atol,
+        rtol: a.rtol,
+        toleranceProfile: a.tolerance_profile ?? null,
+        scaleFloor,
+        actualUnit: a.unit,
+        referenceUnit: a.unit,
+        expectedUnit: a.unit,
+      });
+      assert.equal(
+        passRes.passed,
+        true,
+        `Expected realistic 0.5% deviation to pass ${id}:${a.assertion_id}, got ${JSON.stringify(passRes)}`,
+      );
+      assert.ok(
+        typeof passRes.allowedTolerance === "number" && passRes.allowedTolerance > 0,
+        `Expected positive allowedTolerance for ${id}:${a.assertion_id}`,
+      );
+
+      // Out-of-tolerance deviation (25% of effective scale or +80 ps on switching time) MUST fail
+      const badActual = Array.isArray(baseVal)
+        ? baseVal.map((v, idx) => (idx === 2 ? v * 1.25 : 0.0))
+        : refField === "t_mx_zero_s"
+          ? (baseVal as number) + 8.0e-11
+          : (baseVal as number) + 0.25 * Math.max(Math.abs(baseVal as number), scaleFloor ?? 0);
+
+      const failRes = evaluateNumericClose({
+        actual: badActual,
+        reference: baseVal,
+        norm: a.norm,
+        atol: a.atol,
+        rtol: a.rtol,
+        toleranceProfile: a.tolerance_profile ?? null,
+        scaleFloor,
+        actualUnit: a.unit,
+        referenceUnit: a.unit,
+        expectedUnit: a.unit,
+      });
+      assert.equal(failRes.passed, false, `Expected out-of-tolerance deviation to fail ${id}:${a.assertion_id}`);
+    }
+  }
+});
+
+test("mumag-sp4 pins UTF-8-safe OVF 2.0 Stage 1 S-state reference and normalizes Stage 2 switching time", () => {
+  const catalog = loadAndVerifyRepoSuitesCatalog();
+  const sp4 = catalog.scenarios.find((s) => s.scenario_id === "mumag-sp4");
+  assert.ok(sp4);
+
+  const sStateAssertion = (sp4.assertions ?? []).find((a) => a.assertion_id === "s_state_field3d");
+  assert.ok(sStateAssertion && sStateAssertion.kind === "field3d.close");
+  assert.equal(sStateAssertion.stage_id, "stage_1_s_state");
+  assert.equal(sStateAssertion.baseline_source, "analytical");
+
+  const ovfInput = (sp4.inputs ?? []).find((inp) => inp.path === "references/sp4_s_state.ovf");
+  assert.ok(ovfInput, "Expected references/sp4_s_state.ovf in mumag-sp4 inputs");
+
+  withTempStore((store, rootDir) => {
+    store.syncDeclarativeCatalog([...catalog.scenarios]);
+    const storedSp4 = store.getScenario("mumag-sp4");
+    assert.ok(storedSp4);
+    const pkgOvf = store.readVersionPackageFile(
+      storedSp4.latest_version_id,
+      "references/sp4_s_state.ovf",
+    );
+    assert.ok(pkgOvf, "Expected references/sp4_s_state.ovf stored in package_files");
+
+    // Simulate worker-common runner.ts:535 UTF-8 staging and verify SHA-256 + fullmagvalid_field3d parsing
+    const stagedOvfPath = path.join(rootDir, "staged_sp4_s_state.ovf");
+    writeFileSync(stagedOvfPath, pkgOvf.content, "utf8");
+    const stagedSha = createHash("sha256").update(readFileSync(stagedOvfPath)).digest("hex");
+    assert.equal(stagedSha, ovfInput.sha256);
+
+    const repoRoot = path.resolve(catalog.catalog_file, "../../..");
+    const pyOut = execFileSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        [
+          "import json, sys, types",
+          "from pathlib import Path",
+          "from fullmagvalid_field3d import load_ovf2_dataset",
+          "ds = load_ovf2_dataset(sys.argv[1])",
+          "n = len(ds.values)",
+          "mx = sum(v[0] for v in ds.values) / n",
+          "my = sum(v[1] for v in ds.values) / n",
+          "defect = ds.max_unit_norm_defect()",
+          // Also verify mumag-sp4/observables.py shifts Stage 2 time to [0, 1e-9] and extracts Stage 2 t_mx_zero_s
+          "import importlib.util",
+          "spec = importlib.util.spec_from_file_location('sp4_obs', sys.argv[2])",
+          "mod = importlib.util.module_from_spec(spec)",
+          "spec.loader.exec_module(mod)",
+          "mk_step = lambda t, mx_v, my_v: types.SimpleNamespace(time=t, mx=mx_v, my=my_v, mz=0.0, e_total=1e-18, e_ex=5e-19, e_demag=5e-19, e_ext=0.0)",
+          "res = [",
+          "  {'stage_id': 'stage_1_s_state', 'steps': [mk_step(0.0, 0.99, 0.1), mk_step(2.4e-9, 0.9666, 0.126)], 'result': types.SimpleNamespace()},",
+          "  {'stage_id': 'stage_2_switch_h1', 'steps': [mk_step(0.0, 0.9666, 0.126), mk_step(1.0e-10, 0.30, 0.65), mk_step(1.5e-10, -0.10, 0.75), mk_step(1.0e-9, -0.96, -0.12)], 'result': types.SimpleNamespace()},",
+          "]",
+          "hook_out = mod.compute_observables(res, {})",
+          "print(json.dumps({'grid': ds.grid_nodes, 'mx': mx, 'my': my, 'defect': defect, 'x': hook_out['series']['x'], 't_zero': hook_out['observables']['t_mx_zero_s']}))",
+        ].join("\n"),
+        stagedOvfPath,
+        path.join(catalog.scenarios_dir!, "mumag-sp4", "observables.py"),
+      ],
+      {
+        cwd: repoRoot,
+        env: {
+          ...process.env,
+          PYTHONPATH: path.join(repoRoot, "testlab/workers/solver/python"),
+        },
+        encoding: "utf8",
+      },
+    );
+    const parsed = JSON.parse(pyOut.trim()) as {
+      grid: [number, number, number];
+      mx: number;
+      my: number;
+      defect: number;
+      x: number[];
+      t_zero: number;
+    };
+    assert.deepEqual(parsed.grid, [128, 32, 1]);
+    assert.ok(Math.abs(parsed.mx - 0.96658) < 0.005, `Unexpected S-state <mx>=${parsed.mx}`);
+    assert.ok(Math.abs(parsed.my - 0.126) < 0.005, `Unexpected S-state <my>=${parsed.my}`);
+    assert.ok(parsed.defect < 1.0e-5, `Unexpected S-state unit norm defect=${parsed.defect}`);
+    assert.deepEqual(parsed.x, [0, 1.0e-10, 1.5e-10, 1.0e-9]);
+    // Linear crossing between (1.0e-10, +0.30) and (1.5e-10, -0.10) is 1.375e-10 s (NOT 2.4e-9 + 1.375e-10)
+    assert.ok(Math.abs(parsed.t_zero - 1.375e-10) < 1.0e-15);
+
+    // Also verify store.ts fallback t_mx_zero_s extraction subtracts Stage 1 T_relax from stage_boundaries
+    // AND previewDraftCriteria resolves multi-unit sp4_reference.json without UNIT_MISMATCH
+    store.createScenarioDraft({
+      scenario_id: "sp4-fallback-crossing-check",
+      title: "SP4 Fallback Multi-Stage Crossing Check",
+      goal: "Verify store.ts stage_boundaries T_relax subtraction and multi-unit previewDraftCriteria.",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-solver-cpu",
+      evidence_tier: "legacy_compat",
+      steps: [{ step_id: "solve", action: "Run" }],
+      assertions: [
+        { assertion_id: "ok", step_id: "solve", kind: "solver.completed" },
+        {
+          assertion_id: "mx_zero_crossing_nist",
+          step_id: "solve",
+          kind: "numeric.close",
+          actual: { artifact: "observables.json", field: "t_mx_zero_s" },
+          reference: {
+            sha256: "ce345df4a4326863335b3ae4f00b7f76d2080f5639d1c58a1cae6d14cf45923c",
+            field: "t_mx_zero_s",
+          },
+          norm: "abs",
+          unit: "s",
+          atol: 2.5e-11,
+          rtol: 0,
+        },
+      ],
+    });
+    const enqueued = store.enqueueRun({ scenario_id: "sp4-fallback-crossing-check" });
+    const claim = store.claimNextAttempt({
+      worker_id: "w-solver-sp4",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu", "fullmag-checkout-provision"],
+      environment_ids: [enqueued.run.environment_id],
+    });
+    assert.ok(claim);
+    store.uploadAttemptArtifact(claim.attempt_id, {
+      worker_id: "w-solver-sp4",
+      lease_token: claim.lease_token,
+      lease_generation: claim.lease_generation,
+      relative_path: "observables.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(JSON.stringify({ mx_final: -0.96 }), "utf8").toString("base64"),
+    });
+    store.uploadAttemptArtifact(claim.attempt_id, {
+      worker_id: "w-solver-sp4",
+      lease_token: claim.lease_token,
+      lease_generation: claim.lease_generation,
+      relative_path: "series.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(
+        JSON.stringify({
+          x_label: "t",
+          x_unit: "s",
+          x: [0.0, 2.4e-9, 2.5e-9, 2.55e-9, 3.4e-9],
+          channels: {
+            mx: { unit: "1", values: [0.99, 0.9666, 0.3, -0.1, -0.96] },
+          },
+          stage_boundaries: [
+            { stage_id: "stage_1_s_state", start: { time: 0.0 }, end: { time: 2.4e-9 } },
+            { stage_id: "stage_2_switch_h1", start: { time: 0.0 }, end: { time: 1.0e-9 } },
+          ],
+        }),
+        "utf8",
+      ).toString("base64"),
+    });
+    const doneRun = store.completeWorkerAttempt(claim.attempt_id, {
+      worker_id: "w-solver-sp4",
+      lease_token: claim.lease_token,
+      lease_generation: claim.lease_generation,
+      status: "completed",
+      resolved_profile: "fullmag-solver-cpu",
+      target_execution_id: "fm_run_sp4_fallback",
+      solver_completed: true,
+      solver_duration_ms: 25,
+      resolved_solver_spec: {
+        engine: "fullmag",
+        discretization: "fdm",
+        device: "cpu",
+        precision: "double",
+      },
+      telemetry: {
+        target_execution_id: "fm_run_sp4_fallback",
+        requested_profile: "fullmag-solver-cpu",
+        resolved_profile: "fullmag-solver-cpu",
+        telemetry_profile_version: "telemetry/v1-cpu",
+        telemetry_complete: true,
+        missing_required_metrics: [],
+        cpu_time_s: 0.05,
+        cpu_avg_pct: 30,
+        cpu_peak_pct: 45,
+        ram_peak_bytes: 32_000_000,
+        gpu_device_id: null,
+        gpu_driver_version: null,
+        gpu_avg_util_pct: null,
+        gpu_peak_util_pct: null,
+        vram_peak_bytes: null,
+        telemetry_jsonl_path: null,
+        telemetry_jsonl_sha256: null,
+      },
+    });
+    assert.equal(doneRun.run.verdict, "passed");
+    const crossingEv = doneRun.run.attempts[0]?.evidence.find(
+      (ev) => ev.assertion_id === "mx_zero_crossing_nist",
+    );
+    assert.ok(crossingEv);
+    assert.equal(crossingEv.passed, true);
+
+    const preview = store.evaluateDraftCriteria("sp4-fallback-crossing-check", {
+      lab_run_id: enqueued.run.lab_run_id,
+      assertions: [
+        {
+          assertion_id: "mx_zero_crossing_nist",
+          step_id: "solve",
+          kind: "numeric.close",
+          actual: { artifact: "observables.json", field: "t_mx_zero_s" },
+          reference: {
+            sha256: "ce345df4a4326863335b3ae4f00b7f76d2080f5639d1c58a1cae6d14cf45923c",
+            field: "t_mx_zero_s",
+          },
+          norm: "abs",
+          unit: "s",
+          atol: 2.5e-11,
+          rtol: 0,
+        },
+      ],
+    });
+    assert.equal(preview.would_pass, true, `Expected previewDraftCriteria would_pass=true, got ${JSON.stringify(preview)}`);
+  });
+});
+
+test("demag-sphere-analytic scales body-only fem-cpu-fk across s_k and excises FDM staircase boundary shell", () => {
+  const catalog = loadAndVerifyRepoSuitesCatalog();
+  assert.ok(catalog.scenarios_dir);
+  const sphere = catalog.scenarios.find((s) => s.scenario_id === "demag-sphere-analytic");
+  assert.ok(sphere);
+
+  const rendered = renderVariantPlan({
+    study_py: String(sphere.entrypoint_source),
+    variants: [...(sphere.default_variants ?? [])],
+    include_mumax3_oracle: false,
+    sweep_param_name: "s_k",
+    sweep_points: [
+      { label: "1.0", value: 1.0 },
+      { label: "1.5", value: 1.5 },
+      { label: "2.0", value: 2.0 },
+    ],
+  });
+  assert.equal(rendered.blocked_simulations, 0);
+
+  for (const femVariantId of ["fem-cpu-robin", "fem-cpu-fk", "fem-gpu-robin"]) {
+    const scripts = rendered.jobs.filter((sim) => sim.variant_id === femVariantId);
+    assert.equal(scripts.length, 3, `Expected 3 sweep scripts for ${femVariantId}`);
+    const hMaxValues = scripts.map((sim) => {
+      const m = /sphere\.mesh\([\s\S]*?maximum_element_size\s*=\s*([0-9.eE+-]+)/.exec(
+        sim.effective_script,
+      );
+      assert.ok(m, `Expected sphere.mesh(maximum_element_size=...) in ${femVariantId}`);
+      return Number(m[1]);
+    });
+    assert.ok(
+      hMaxValues[0]! > hMaxValues[1]! && hMaxValues[1]! > hMaxValues[2]!,
+      `Expected strictly decreasing maximum_element_size across s_k for ${femVariantId}, got ${JSON.stringify(hMaxValues)}`,
+    );
+  }
+
+  // Verify observables.py excises O(1) FDM staircase boundary anomalies on r in [0.85 R, R]
+  // while preserving p >= 1.95 second-order interior convergence across h = 5 nm, 3.33 nm, 2.5 nm
+  const repoRoot = path.resolve(catalog.catalog_file, "../../..");
+  const tmpSphereRoot = mkdtempSync(path.join(os.tmpdir(), "fmv-t10-sphere-obs-"));
+  try {
+    const pyOut = execFileSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        [
+          "import importlib.util, json, math, struct, sys, types",
+          "from pathlib import Path",
+          "spec = importlib.util.spec_from_file_location('sphere_obs', sys.argv[1])",
+          "mod = importlib.util.module_from_spec(spec)",
+          "spec.loader.exec_module(mod)",
+          "base_dir = Path(sys.argv[2])",
+          "R = 50.0e-9",
+          "MS = 800.0e3",
+          "MU0 = 4.0e-7 * math.pi",
+          "exact_hz = -MS / 3.0",
+          "exact_v = (4.0 / 3.0) * math.pi * (R ** 3)",
+          "exact_e = (1.0 / 6.0) * MU0 * (MS ** 2) * exact_v",
+          "errs = []",
+          "for idx, n in enumerate((20, 30, 40)):",
+          "    h = (2.0 * R) / n",
+          "    run_dir = base_dir / f'run_{idx}'",
+          "    zdir = run_dir / 'fields' / 'H_demag.zarr'",
+          "    zdir.mkdir(parents=True, exist_ok=True)",
+          "    mask = []",
+          "    hx, hy, hz = [], [], []",
+          "    for iz in range(n):",
+          "        z = -R + (iz + 0.5) * h",
+          "        for iy in range(n):",
+          "            y = -R + (iy + 0.5) * h",
+          "            for ix in range(n):",
+          "                x = -R + (ix + 0.5) * h",
+          "                r = math.sqrt(x*x + y*y + z*z)",
+          "                inside = r <= R",
+          "                mask.append(inside)",
+          "                if not inside:",
+          "                    hx.append(0.0); hy.append(0.0); hz.append(0.0)",
+          "                elif r > 0.82 * R:",
+          "                    # Un-smoothed O(1) staircase boundary anomaly (independent of h)",
+          "                    hx.append(0.0); hy.append(0.0); hz.append(exact_hz * 1.35)",
+          "                else:",
+          "                    # Clean O(h^2) interior discretization error",
+          "                    err = 0.04 * ((h / (5.0e-9)) ** 2)",
+          "                    hx.append(0.0); hy.append(0.0); hz.append(exact_hz * (1.0 + err))",
+          "    cnt = n * n * n",
+          "    (run_dir / 'metadata.json').write_text(json.dumps({",
+          "        'artifact_layout': {'backend': 'fdm', 'origin_m': [-R, -R, -R], 'grid_cells': [n, n, n], 'cell_size': [h, h, h], 'active_mask': mask},",
+          "        'execution_plan': {'backend_plan': {'kind': 'fdm', 'grid': {'cells': [n, n, n]}, 'cell_size': [h, h, h]}},",
+          "    }), encoding='utf-8')",
+          "    (zdir / '.zarray').write_text(json.dumps({'dtype': '<f8', 'shape': [1, 3, n, n, n]}), encoding='utf-8')",
+          "    (zdir / '0.0.0').write_bytes(struct.pack(f'<{3*cnt}d', *(hx + hy + hz)))",
+          "    res = [{'result': types.SimpleNamespace(output_dir=str(run_dir)), 'steps': [types.SimpleNamespace(e_demag=exact_e)]}]",
+          "    out = mod.compute_observables(res, {'MU0': MU0, 'RADIUS': R, 'MS': MS})",
+          "    errs.append(out['observables']['h_demag_rel_l2_err'])",
+          "p_tail = math.log(errs[1] / errs[2]) / math.log((100e-9 / 30) / (100e-9 / 40))",
+          "print(json.dumps({'errs': errs, 'p_tail': p_tail}))",
+        ].join("\n"),
+        path.join(catalog.scenarios_dir!, "demag-sphere-analytic", "observables.py"),
+        tmpSphereRoot,
+      ],
+      { cwd: repoRoot, encoding: "utf8" },
+    );
+    const parsed = JSON.parse(pyOut.trim()) as { errs: number[]; p_tail: number };
+    assert.ok(
+      parsed.errs[0]! > parsed.errs[1]! && parsed.errs[1]! > parsed.errs[2]!,
+      `Expected monotonically decreasing interior h_demag_rel_l2_err, got ${JSON.stringify(parsed)}`,
+    );
+    assert.ok(
+      parsed.p_tail >= 1.9,
+      `Expected interior convergence order p >= 1.9 despite staircase shell, got p=${parsed.p_tail}`,
+    );
+  } finally {
+    rmSync(tmpSphereRoot, { recursive: true, force: true });
+  }
+
+  // Also verify top-level physics DSL modules trigger fdm & fem watch_paths while live/workspace do not
+  const topLevelPhysicsDsl = [
+    "packages/fullmag-py/src/fullmag/shapes.py",
+    "packages/fullmag-py/src/fullmag/select.py",
+    "packages/fullmag-py/src/fullmag/fields.py",
+    "packages/fullmag-py/src/fullmag/couplings.py",
+    "packages/fullmag-py/src/fullmag/units.py",
+  ];
+  assert.deepEqual(findImpactingFiles(topLevelPhysicsDsl, DEFAULT_WATCH_PATHS_BY_AREA.fdm), topLevelPhysicsDsl);
+  assert.deepEqual(findImpactingFiles(topLevelPhysicsDsl, DEFAULT_WATCH_PATHS_BY_AREA.fem), topLevelPhysicsDsl);
+  assert.deepEqual(
+    findImpactingFiles(
+      ["packages/fullmag-py/src/fullmag/workspace.py", "packages/fullmag-py/src/fullmag/live/stream.py"],
+      DEFAULT_WATCH_PATHS_BY_AREA.fdm,
+    ),
+    [],
+  );
+
+  // Verify extractNumericPayloadField handles multi-unit reference JSON smoothly
+  const sphereRefJson = JSON.parse(
+    readFileSync(
+      path.join(catalog.scenarios_dir!, "demag-sphere-analytic", "references", "analytic_sphere.json"),
+      "utf8",
+    ),
+  ) as unknown;
+  assert.deepEqual(extractNumericPayloadField(sphereRefJson, "e_demag_j"), {
+    value: 7.018385351885765e-17,
+    unit: "J",
   });
 });

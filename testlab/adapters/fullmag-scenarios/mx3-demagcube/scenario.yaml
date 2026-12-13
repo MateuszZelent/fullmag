@@ -25,7 +25,7 @@ assertions:
     baseline:
       source: oracle_mumax3
       field: e_demag_final
-    norm: abs
+    norm: rel
     tolerance_profile: fdm_vs_fem_converged
     unit: J
     atol: 0
@@ -40,7 +40,7 @@ assertions:
     baseline:
       source: oracle_mumax3
       field: e_total_final
-    norm: abs
+    norm: rel
     tolerance_profile: fdm_vs_fem_converged
     unit: J
     atol: 0
@@ -55,7 +55,7 @@ assertions:
     baseline:
       source: oracle_mumax3
       field: mz_final
-    norm: abs
+    norm: linf
     unit: "1"
     atol: 0.005
     rtol: 0.005

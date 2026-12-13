@@ -6938,9 +6938,70 @@ export class TestLabStore {
             const xs = seriesForCrossing.parsed.xValues;
             const ys = mxCurve;
             const nPts = Math.min(xs.length, ys.length);
+
+            let stageStartOffsetS = 0;
+            const rawSeriesLoaded = this.readCachedAttemptJsonArtifactInternal(
+              attemptId,
+              "series.json",
+              { uploadedArtifacts, jsonCache: attemptJsonCache },
+            );
+            if (
+              rawSeriesLoaded.status === "ok" &&
+              rawSeriesLoaded.value &&
+              typeof rawSeriesLoaded.value === "object" &&
+              !Array.isArray(rawSeriesLoaded.value)
+            ) {
+              const boundaries = (rawSeriesLoaded.value as Record<string, unknown>)
+                .stage_boundaries;
+              if (Array.isArray(boundaries) && boundaries.length >= 2 && nPts >= 2) {
+                const lastBnd = boundaries[boundaries.length - 1] as
+                  | Record<string, unknown>
+                  | undefined;
+                const explicitStart =
+                  typeof lastBnd?.t_start === "number" && Number.isFinite(lastBnd.t_start)
+                    ? lastBnd.t_start
+                    : typeof lastBnd?.t_start_s === "number" && Number.isFinite(lastBnd.t_start_s)
+                      ? lastBnd.t_start_s
+                      : null;
+                let priorDurationS = 0;
+                for (let bIdx = 0; bIdx < boundaries.length - 1; bIdx += 1) {
+                  const bnd = boundaries[bIdx] as Record<string, unknown> | undefined;
+                  const endObj = bnd?.end as Record<string, unknown> | undefined;
+                  const startObj = bnd?.start as Record<string, unknown> | undefined;
+                  const endT =
+                    typeof endObj?.time === "number" && Number.isFinite(endObj.time)
+                      ? endObj.time
+                      : 0;
+                  const startT =
+                    typeof startObj?.time === "number" && Number.isFinite(startObj.time)
+                      ? startObj.time
+                      : 0;
+                  priorDurationS += Math.max(0, endT - Math.min(0, startT));
+                }
+                const lastEndObj = lastBnd?.end as Record<string, unknown> | undefined;
+                const lastSpanS =
+                  typeof lastEndObj?.time === "number" && Number.isFinite(lastEndObj.time)
+                    ? lastEndObj.time
+                    : 0;
+                const candidateOffsetS =
+                  explicitStart !== null && explicitStart > 0 ? explicitStart : priorDurationS;
+                const lastX = xs[nPts - 1]!;
+                if (
+                  candidateOffsetS > 0 &&
+                  lastX > candidateOffsetS + 1.0e-15 &&
+                  (lastSpanS <= 0 || lastX > lastSpanS * 1.05)
+                ) {
+                  stageStartOffsetS = candidateOffsetS;
+                }
+              }
+            }
+
             for (let k = 1; k < nPts; k += 1) {
               const t0 = xs[k - 1]!;
               const t1 = xs[k]!;
+              if (stageStartOffsetS > 0 && t0 < stageStartOffsetS - 1.0e-15) {
+                continue;
+              }
               const v0 = ys[k - 1]!;
               const v1 = ys[k]!;
               if (
@@ -6952,8 +7013,9 @@ export class TestLabStore {
                 ((v0 > 0 && v1 <= 0) || (v0 < 0 && v1 >= 0))
               ) {
                 const denom = v0 - v1;
-                const crossingS = t0 + (denom !== 0 ? v0 / denom : 0) * (t1 - t0);
-                extractedActual = { value: crossingS, unit: "s" };
+                const crossingS =
+                  t0 + (denom !== 0 ? v0 / denom : 0) * (t1 - t0) - stageStartOffsetS;
+                extractedActual = { value: Math.max(0, crossingS), unit: "s" };
                 break;
               }
             }
@@ -19144,10 +19206,34 @@ export class TestLabStore {
         if (!existsSync(fullPath)) continue;
         try {
           const refJson = JSON.parse(readFileSync(fullPath, "utf8")) as Record<string, unknown>;
-          for (const [k, v] of Object.entries(refJson)) {
-            if (typeof v === "number" && Number.isFinite(v)) {
-              referenceValues[k] = { value: v, unit: refRec.unit };
+          for (const k of Object.keys(refJson)) {
+            if (k === "units" || k === "unit" || k === "source") continue;
+            const extractedField = extractNumericPayloadField(
+              refJson,
+              k,
+              refRec.unit || undefined,
+            );
+            if (
+              extractedField &&
+              typeof extractedField.value === "number" &&
+              Number.isFinite(extractedField.value)
+            ) {
+              referenceValues[k] = {
+                value: extractedField.value,
+                unit: extractedField.unit ?? (refRec.unit || assertion.unit),
+              };
             }
+          }
+          const directRef = extractNumericPayloadField(
+            refJson,
+            assertion.reference.field,
+            refRec.unit || assertion.unit,
+          );
+          if (directRef && typeof directRef.value === "number" && Number.isFinite(directRef.value)) {
+            referenceValues[assertion.reference.field] = {
+              value: directRef.value,
+              unit: directRef.unit ?? (refRec.unit || assertion.unit),
+            };
           }
         } catch {
           // Ignore malformed ref.

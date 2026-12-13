@@ -12,6 +12,10 @@ inputs:
     path: references/sp4_reference.json
     sha256: "ce345df4a4326863335b3ae4f00b7f76d2080f5639d1c58a1cae6d14cf45923c"
     description: "NIST muMAG Standard Problem #4 Field 1 OOMMF reference zero-crossing time and equilibrium S-state averages."
+  - input_id: sp4_s_state_ovf
+    path: references/sp4_s_state.ovf
+    sha256: "d5061183fac16d9c34a1d368299a9489437da6559a4ca4bbd4d80615a454b3cd"
+    description: "NIST muMAG Standard Problem #4 equilibrium Stage 1 S-state 3D unit magnetization field (OVF 2.0, 128x32x1)."
 steps:
   - step_id: solve
     action: "Run Stage 1 zero-field relaxation to equilibrium S-state followed by Stage 2 1 ns LLG switching under mu0 H1 = (-24.6, 4.3, 0.0) mT across FDM/FEM CPU/GPU lanes and MuMax3 Oracle."
@@ -24,14 +28,15 @@ assertions:
     step_id: solve
     kind: field3d.close
     quantity: m
-    baseline_source: oracle_mumax3
+    baseline_source: analytical
+    artifact: references/sp4_s_state.ovf
     stage_id: stage_1_s_state
     invariance: none
     max_rel_l2_interior: 0.015
     max_linf_interior: 0.05
     interior_margin_cells: 1
     retain_raw_field_archive: on_failure
-    description: "Equilibrium Stage 1 S-state 3D magnetization texture matches MuMax3 reference within 1.5% interior L2."
+    description: "Equilibrium Stage 1 S-state 3D magnetization texture matches NIST OOMMF S-state reference within 1.5% interior L2."
   - assertion_id: mx_switching_trajectory
     step_id: solve
     kind: series.close

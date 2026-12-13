@@ -651,7 +651,7 @@
           "kind": "parity.close",
           "actual": { "artifact": "observables.json", "field": "e_demag_final" },
           "baseline": { "source": "oracle_mumax3", "field": "e_demag_final" },
-          "norm": "abs",
+          "norm": "rel",
           "tolerance_profile": "fdm_vs_fem_converged",
           "unit": "J",
           "atol": 0,
@@ -664,7 +664,7 @@
           "kind": "parity.close",
           "actual": { "artifact": "observables.json", "field": "e_total_final" },
           "baseline": { "source": "oracle_mumax3", "field": "e_total_final" },
-          "norm": "abs",
+          "norm": "rel",
           "tolerance_profile": "fdm_vs_fem_converged",
           "unit": "J",
           "atol": 0,
@@ -677,7 +677,7 @@
           "kind": "parity.close",
           "actual": { "artifact": "observables.json", "field": "mz_final" },
           "baseline": { "source": "oracle_mumax3", "field": "mz_final" },
-          "norm": "abs",
+          "norm": "linf",
           "unit": "1",
           "atol": 0.005,
           "rtol": 0.005,
@@ -845,6 +845,14 @@
         "packages/fullmag-py/src/fullmag/meshing/**",
         "testlab/adapters/fullmag-scenarios/demag-sphere-analytic/**"
       ],
+      "inputs": [
+        {
+          "input_id": "analytic_sphere_ref",
+          "path": "references/analytic_sphere.json",
+          "sha256": "25b3540ac4e4eaf284e874beaea46ef4ec0c245f068fe4e53b4555f466107962",
+          "description": "Exact Osborn (1945) analytical demagnetizing field and energy for a uniformly magnetized R = 50 nm, Ms = 800 kA/m sphere."
+        }
+      ],
       "steps": [
         {
           "step_id": "solve",
@@ -885,7 +893,7 @@
             "field": "e_demag_j",
             "source": "osborn-1945-sphere"
           },
-          "norm": "abs",
+          "norm": "rel",
           "apply_on_sweep": "finest_only",
           "unit": "J",
           "atol": 0,
@@ -1035,6 +1043,20 @@
         "packages/fullmag-py/src/fullmag/importers/**",
         "testlab/adapters/fullmag-scenarios/mumag-sp4/**"
       ],
+      "inputs": [
+        {
+          "input_id": "sp4_nist_ref",
+          "path": "references/sp4_reference.json",
+          "sha256": "ce345df4a4326863335b3ae4f00b7f76d2080f5639d1c58a1cae6d14cf45923c",
+          "description": "NIST muMAG Standard Problem #4 Field 1 OOMMF reference zero-crossing time and equilibrium S-state averages."
+        },
+        {
+          "input_id": "sp4_s_state_ovf",
+          "path": "references/sp4_s_state.ovf",
+          "sha256": "d5061183fac16d9c34a1d368299a9489437da6559a4ca4bbd4d80615a454b3cd",
+          "description": "NIST muMAG Standard Problem #4 equilibrium Stage 1 S-state 3D unit magnetization field (OVF 2.0, 128x32x1)."
+        }
+      ],
       "steps": [
         {
           "step_id": "solve",
@@ -1053,14 +1075,15 @@
           "step_id": "solve",
           "kind": "field3d.close",
           "quantity": "m",
-          "baseline_source": "oracle_mumax3",
+          "baseline_source": "analytical",
+          "artifact": "references/sp4_s_state.ovf",
           "stage_id": "stage_1_s_state",
           "invariance": "none",
           "max_rel_l2_interior": 0.015,
           "max_linf_interior": 0.05,
           "interior_margin_cells": 1,
           "retain_raw_field_archive": "on_failure",
-          "description": "Equilibrium Stage 1 S-state 3D magnetization texture matches MuMax3 reference within 1.5% interior L2."
+          "description": "Equilibrium Stage 1 S-state 3D magnetization texture matches NIST OOMMF S-state reference within 1.5% interior L2."
         },
         {
           "assertion_id": "mx_switching_trajectory",

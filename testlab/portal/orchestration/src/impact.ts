@@ -21,6 +21,7 @@ export const DEFAULT_WATCH_PATHS_BY_AREA: Record<ProductArea, readonly string[]>
     "backends/fdm/**",
     "packages/fullmag-py/src/fullmag/world.py",
     "packages/fullmag-py/src/fullmag/_core.py",
+    "packages/fullmag-py/src/fullmag/{shapes,select,antennas,fields,couplings,units}.py",
     "packages/fullmag-py/src/fullmag/world/**",
     "packages/fullmag-py/src/fullmag/model/**",
     "packages/fullmag-py/src/fullmag/init/**",
@@ -37,6 +38,7 @@ export const DEFAULT_WATCH_PATHS_BY_AREA: Record<ProductArea, readonly string[]>
     "backends/fem/**",
     "packages/fullmag-py/src/fullmag/world.py",
     "packages/fullmag-py/src/fullmag/_core.py",
+    "packages/fullmag-py/src/fullmag/{shapes,select,antennas,fields,couplings,units}.py",
     "packages/fullmag-py/src/fullmag/world/**",
     "packages/fullmag-py/src/fullmag/model/**",
     "packages/fullmag-py/src/fullmag/init/**",
@@ -117,15 +119,19 @@ function normalizeRepoPath(raw: string): string {
 
 function matchSingleSegment(segment: string, pattern: string): boolean {
   if (pattern === "*") return true;
+  const openBrace = pattern.indexOf("{");
+  const closeBrace = openBrace !== -1 ? pattern.indexOf("}", openBrace + 1) : -1;
   if (
-    pattern.startsWith("{") &&
-    pattern.endsWith("}") &&
-    !pattern.slice(1, -1).includes("{")
+    openBrace !== -1 &&
+    closeBrace !== -1 &&
+    !pattern.slice(openBrace + 1, closeBrace).includes("{")
   ) {
+    const pre = pattern.slice(0, openBrace);
+    const post = pattern.slice(closeBrace + 1);
     return pattern
-      .slice(1, -1)
+      .slice(openBrace + 1, closeBrace)
       .split(",")
-      .some((alt) => alt.length > 0 && matchSingleSegment(segment, alt));
+      .some((alt) => alt.length > 0 && matchSingleSegment(segment, `${pre}${alt}${post}`));
   }
   if (!pattern.includes("*") && !pattern.includes("?")) {
     return segment === pattern;
@@ -173,9 +179,29 @@ function compileGlobMatcher(pattern: string): CompiledGlobMatcher {
   if (cached) return cached;
 
   let matcher: CompiledGlobMatcher;
-  const hasBraceGroup = patNorm.includes("{") && patNorm.includes("}");
-  const hasWildcard = patNorm.includes("*") || patNorm.includes("?") || hasBraceGroup;
-  if (!hasWildcard) {
+  const openBrace = patNorm.indexOf("{");
+  const closeBrace = openBrace !== -1 ? patNorm.indexOf("}", openBrace + 1) : -1;
+  const hasSimpleBraceGroup =
+    openBrace !== -1 &&
+    closeBrace !== -1 &&
+    !patNorm.slice(openBrace + 1, closeBrace).includes("{") &&
+    !patNorm.slice(openBrace + 1, closeBrace).includes("/");
+  const hasWildcard = patNorm.includes("*") || patNorm.includes("?") || hasSimpleBraceGroup;
+  if (hasSimpleBraceGroup) {
+    const pre = patNorm.slice(0, openBrace);
+    const post = patNorm.slice(closeBrace + 1);
+    const subMatchers = patNorm
+      .slice(openBrace + 1, closeBrace)
+      .split(",")
+      .filter((alt) => alt.length > 0)
+      .map((alt) => compileGlobMatcher(`${pre}${alt}${post}`));
+    matcher = (p) => {
+      for (let idx = 0; idx < subMatchers.length; idx += 1) {
+        if (subMatchers[idx]!(p)) return true;
+      }
+      return false;
+    };
+  } else if (!hasWildcard) {
     matcher = (p) => p === patNorm;
   } else if (patNorm === "**") {
     matcher = (p) => p.length > 0;

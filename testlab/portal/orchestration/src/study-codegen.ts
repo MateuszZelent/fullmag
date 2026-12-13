@@ -4263,18 +4263,18 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
     let bodyHmaxM: number;
     let bodyHminM: number;
     if (demagDisabled || coupled === null) {
-      bodyHmaxM =
-        sweepMeshH !== null && sweepMeshH > 0
-          ? sweepMeshH
-          : airbox
-            ? airboxHmaxM
-            : cellDims
-              ? bodyOnlySize ?? Math.min(cellDims[0], cellDims[1])
-              : airboxHmaxM;
-      bodyHminM =
-        sweepMeshH !== null && sweepMeshH > 0
-          ? Math.min(airboxHminM, bodyHmaxM * 0.5)
-          : Math.min(airboxHminM, bodyHmaxM);
+      if (sweepMeshH !== null && sweepMeshH > 0) {
+        bodyHmaxM = sweepMeshH;
+        bodyHminM = Math.min(airboxHminM, bodyHmaxM * 0.5);
+      } else {
+        const unscaledBodyHmaxM = airbox
+          ? airboxHmaxM
+          : cellDims
+            ? bodyOnlySize ?? Math.min(cellDims[0], cellDims[1])
+            : airboxHmaxM;
+        bodyHmaxM = unscaledBodyHmaxM / effectiveSk;
+        bodyHminM = Math.min(airboxHminM / effectiveSk, bodyHmaxM);
+      }
     } else {
       bodyHmaxM =
         sweepMeshH !== null && sweepMeshH > 0

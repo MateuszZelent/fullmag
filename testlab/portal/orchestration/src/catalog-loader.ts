@@ -104,6 +104,7 @@ function resolveDefaultCatalogFile(explicitCatalogFile?: string | null): string 
   const candidates = [
     explicitCatalogFile,
     path.resolve(__dirname, "../../../catalog/repo-suites.json"),
+    path.resolve(__dirname, "../../../../catalog/repo-suites.json"),
     path.resolve(process.cwd(), "testlab/catalog/repo-suites.json"),
     path.resolve(process.cwd(), "catalog/repo-suites.json"),
   ].filter((p): p is string => typeof p === "string" && p.trim().length > 0);
@@ -149,6 +150,7 @@ export function resolveScenariosRootDir(
   const candidates = [
     catalogFile ? path.resolve(path.dirname(catalogFile), "../adapters/fullmag-scenarios") : null,
     path.resolve(__dirname, "../../../adapters/fullmag-scenarios"),
+    path.resolve(__dirname, "../../../../adapters/fullmag-scenarios"),
     path.resolve(process.cwd(), "testlab/adapters/fullmag-scenarios"),
     path.resolve(process.cwd(), "adapters/fullmag-scenarios"),
   ].filter((p): p is string => typeof p === "string" && p.trim().length > 0);

@@ -46,7 +46,7 @@ assertions:
       sha256: "25b3540ac4e4eaf284e874beaea46ef4ec0c245f068fe4e53b4555f466107962"
       field: e_demag_j
       source: osborn-1945-sphere
-    norm: abs
+    norm: rel
     apply_on_sweep: finest_only
     unit: J
     atol: 0
