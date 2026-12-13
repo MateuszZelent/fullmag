@@ -298,6 +298,7 @@ fn topology_fingerprint(mesh: &fullmag_ir::MeshIR) -> Result<String, String> {
     digest.add_bytes("nodes_xyz_be", &nodes);
     let cell_types = mesh.cells.types.iter().map(|kind| match kind {
         fullmag_ir::FemCellTypeIR::Tet4 => ffi::FULLMAG_FEM_CELL_TET4,
+        fullmag_ir::FemCellTypeIR::Tet10 => 5,
         fullmag_ir::FemCellTypeIR::Prism6 => ffi::FULLMAG_FEM_CELL_PRISM6,
         fullmag_ir::FemCellTypeIR::Pyramid5 => ffi::FULLMAG_FEM_CELL_PYRAMID5,
         fullmag_ir::FemCellTypeIR::Hex8 => ffi::FULLMAG_FEM_CELL_HEX8,
@@ -317,6 +318,7 @@ fn topology_fingerprint(mesh: &fullmag_ir::MeshIR) -> Result<String, String> {
     );
     let facet_types = mesh.facets.types.iter().map(|kind| match kind {
         fullmag_ir::FemFacetTypeIR::Tri3 => ffi::FULLMAG_FEM_FACET_TRI3,
+        fullmag_ir::FemFacetTypeIR::Tri6 => 3,
         fullmag_ir::FemFacetTypeIR::Quad4 => ffi::FULLMAG_FEM_FACET_QUAD4,
     });
     digest.add_bytes("facet_types_be", &packed_u32(facet_types));

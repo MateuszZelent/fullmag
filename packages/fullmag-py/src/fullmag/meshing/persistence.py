@@ -2044,7 +2044,7 @@ def import_comsol_mesh(
         if comsol_kind in _COMSOL_IGNORED_LOWER_DIMENSIONAL_ARITIES:
             continue
         kind = _COMSOL_TO_FULLMAG_TYPES[comsol_kind]
-        if kind in {"tri3", "quad4"}:
+        if kind in {"tri3", "quad4", "tri6"}:
             for row, marker in zip(rows, markers, strict=True):
                 facet_types.append(kind)
                 facet_nodes.extend(row)

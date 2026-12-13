@@ -1924,7 +1924,13 @@ fn preserve_existing_scene_identities_for_sync(
     lowered.analysis = existing.analysis.clone();
     let compute_resources_overridden = overrides_has_key(overrides, "compute_resources");
     if !compute_resources_overridden && lowered.study.compute_resources.is_none() {
-        lowered.study.compute_resources = existing.study.compute_resources.clone();
+        let mut inherited = existing.study.compute_resources.clone();
+        if lowered.study.requested_device.eq_ignore_ascii_case("cpu") {
+            if let Some(resources) = inherited.as_mut() {
+                resources.gpu = None;
+            }
+        }
+        lowered.study.compute_resources = inherited;
     }
 
     // Build stable `id` lookup first and unambiguous `name` lookup as fallback.
@@ -5212,6 +5218,7 @@ enum PythonHelperOutputPolicy<'a> {
     },
     BoundedAirboxEstimate {
         workspace_root: &'a Path,
+        cancel: Option<&'a PythonHelperCancelHandle>,
     },
     BoundedAppliedRunConfig {
         workspace_root: &'a Path,
@@ -5250,12 +5257,38 @@ pub(crate) fn run_python_helper_bounded(
 }
 
 /// Run the read-only pilot from a server-owned scene, never from editor source.
+#[allow(dead_code)]
 pub(crate) fn estimate_airbox_for_scene(
     repo_root: &Path,
     asset_root: &Path,
     scene: &SceneDocument,
     include_mesh_proposal: bool,
 ) -> Result<Output, ApiError> {
+    let cancel = PythonHelperCancelHandle::new();
+    estimate_airbox_for_scene_cancellable(
+        repo_root,
+        asset_root,
+        scene,
+        include_mesh_proposal,
+        &cancel,
+    )
+}
+
+/// Cancellable variant of `estimate_airbox_for_scene` that kills the Python
+/// helper subprocess immediately when `cancel` is triggered (e.g. client abort).
+pub(crate) fn estimate_airbox_for_scene_cancellable(
+    repo_root: &Path,
+    asset_root: &Path,
+    scene: &SceneDocument,
+    include_mesh_proposal: bool,
+    cancel: &PythonHelperCancelHandle,
+) -> Result<Output, ApiError> {
+    if cancel.is_cancelled() {
+        return Err(ApiError::conflict_with_code(
+            PYTHON_HELPER_CANCELLED_CODE,
+            "Airbox estimate cancelled.",
+        ));
+    }
     let directory = tempfile::Builder::new()
         .prefix("fullmag-airbox-")
         .tempdir()
@@ -5282,6 +5315,7 @@ pub(crate) fn estimate_airbox_for_scene(
         &args,
         PythonHelperOutputPolicy::BoundedAirboxEstimate {
             workspace_root: directory.path(),
+            cancel: Some(cancel),
         },
     )
 }
@@ -5419,14 +5453,34 @@ fn run_python_helper_with_policy_and_extra_pythonpath(
                 ))
             }),
             PythonHelperOutputPolicy::Bounded { workspace_root }
-            | PythonHelperOutputPolicy::BoundedAirboxEstimate { workspace_root }
             | PythonHelperOutputPolicy::BoundedAppliedRunConfig { workspace_root } => {
                 let (maximum, deadline) = bounded_output_budget(policy);
-                match run_bounded_python_helper_with_budget(
+                match run_bounded_python_helper_with_budget_cancellable(
                     command,
                     workspace_root,
                     maximum,
                     deadline,
+                    None,
+                ) {
+                    Ok(output) => Ok(output),
+                    Err(BoundedHelperError::Spawn(error)) => Err(ApiError::internal(format!(
+                        "failed to spawn python helper ({}): {error}",
+                        interpreter.path.display()
+                    ))),
+                    Err(BoundedHelperError::Started(error)) => Err(error),
+                }
+            }
+            PythonHelperOutputPolicy::BoundedAirboxEstimate {
+                workspace_root,
+                cancel,
+            } => {
+                let (maximum, deadline) = bounded_output_budget(policy);
+                match run_bounded_python_helper_with_budget_cancellable(
+                    command,
+                    workspace_root,
+                    maximum,
+                    deadline,
+                    cancel,
                 ) {
                     Ok(output) => Ok(output),
                     Err(BoundedHelperError::Spawn(error)) => Err(ApiError::internal(format!(
@@ -5783,9 +5837,9 @@ struct BoundedHelperLogGuard {
 }
 
 fn bounded_output_budget(policy: PythonHelperOutputPolicy<'_>) -> (u64, Duration) {
-    // The pilot builds a source mesh and solves two harmonic corrections per box.
+    // The pilot builds a coarse source mesh and evaluates harmonic extent bounds.
     if matches!(policy, PythonHelperOutputPolicy::BoundedAirboxEstimate { .. }) {
-        return (BOUNDED_PYTHON_HELPER_LOG_LIMIT, Duration::from_secs(180));
+        return (BOUNDED_PYTHON_HELPER_LOG_LIMIT, Duration::from_secs(45));
     }
     if matches!(
         policy,
@@ -5810,9 +5864,26 @@ impl Drop for BoundedHelperLogGuard {
     }
 }
 
+#[allow(dead_code)]
 fn run_bounded_python_helper_with_budget(
-    mut command: ProcessCommand, workspace_root: &Path, maximum: u64, budget: Duration,
+    command: ProcessCommand, workspace_root: &Path, maximum: u64, budget: Duration,
 ) -> Result<Output, BoundedHelperError> {
+    run_bounded_python_helper_with_budget_cancellable(command, workspace_root, maximum, budget, None)
+}
+
+fn run_bounded_python_helper_with_budget_cancellable(
+    mut command: ProcessCommand,
+    workspace_root: &Path,
+    maximum: u64,
+    budget: Duration,
+    cancel: Option<&PythonHelperCancelHandle>,
+) -> Result<Output, BoundedHelperError> {
+    if cancel.is_some_and(PythonHelperCancelHandle::is_cancelled) {
+        return Err(BoundedHelperError::Started(ApiError::conflict_with_code(
+            PYTHON_HELPER_CANCELLED_CODE,
+            "Python helper cancelled",
+        )));
+    }
     let (stdout, stderr, logs) = match create_bounded_helper_logs(workspace_root) {
         Ok(logs) => logs,
         Err(error) => return Err(BoundedHelperError::Started(error)),
@@ -5824,8 +5895,16 @@ fn run_bounded_python_helper_with_budget(
         Ok(child) => child,
         Err(error) => return Err(BoundedHelperError::Spawn(error)),
     };
+    let _pid_guard = cancel.map(|handle| ChildPidGuard::new(Arc::clone(&handle.child_pid), child.id()));
     let deadline = Instant::now() + budget;
     let status = loop {
+        if cancel.is_some_and(PythonHelperCancelHandle::is_cancelled) {
+            let _ = stop_bounded_helper(&mut child);
+            return Err(BoundedHelperError::Started(ApiError::conflict_with_code(
+                PYTHON_HELPER_CANCELLED_CODE,
+                "Python helper cancelled",
+            )));
+        }
         if let Err(error) = bounded_helper_log_size_with_limit(&stdout_path, &stderr_path, maximum) {
             let cleanup = stop_bounded_helper(&mut child);
             return Err(BoundedHelperError::Started(combine_bounded_error(
@@ -5851,10 +5930,16 @@ fn run_bounded_python_helper_with_budget(
                     return Err(BoundedHelperError::Started(error));
                 }
                 let remaining = deadline.saturating_duration_since(now);
-                thread::sleep(std::cmp::min(
-                    BOUNDED_PYTHON_HELPER_POLL_INTERVAL,
-                    remaining,
-                ));
+                let sleep_duration = std::cmp::min(BOUNDED_PYTHON_HELPER_POLL_INTERVAL, remaining);
+                if let Some(handle) = cancel {
+                    let (lock, cvar) = &*handle.cancel_notify;
+                    let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if !*guard {
+                        let _ = cvar.wait_timeout(guard, sleep_duration);
+                    }
+                } else {
+                    thread::sleep(sleep_duration);
+                }
             }
             Err(error) => {
                 let cleanup = stop_bounded_helper(&mut child);

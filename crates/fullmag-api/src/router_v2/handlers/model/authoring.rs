@@ -1583,13 +1583,21 @@ pub async fn get_authoring_region_diagnostics(
             .await?;
     let revisions =
         current_region_realization_revisions_for_context(&state, &request_context).await?;
+    let mesh_current_for_scene = {
+        let guard = state.current_live_state.read().await;
+        guard.as_ref().is_some_and(|snapshot| {
+            crate::router_v2::handlers::meshing::mesh::shared_domain_mesh_is_current(
+                snapshot, &scene,
+            )
+        })
+    };
     Ok(Json(RegionDiagnosticsResource {
         scene_revision: scene.revision,
         region_topology_revision: Some(revisions.topology),
         region_membership_revision: Some(revisions.membership),
         region_coefficients_revision: Some(revisions.coefficients),
         region_initial_state_revision: Some(revisions.initial_state),
-        diagnostics: authored_region_diagnostics(&scene),
+        diagnostics: authored_region_diagnostics(&scene, mesh_current_for_scene),
     }))
 }
 
@@ -2211,7 +2219,10 @@ fn realized_region_resources(
         .collect()
 }
 
-fn authored_region_diagnostics(scene: &SceneDocument) -> Vec<RegionDiagnosticResource> {
+fn authored_region_diagnostics(
+    scene: &SceneDocument,
+    mesh_current_for_scene: bool,
+) -> Vec<RegionDiagnosticResource> {
     let mut diagnostics = Vec::new();
     for region in authored_region_resources(scene) {
         let owner = region
@@ -2258,7 +2269,7 @@ fn authored_region_diagnostics(scene: &SceneDocument) -> Vec<RegionDiagnosticRes
                 capability_gate: Some("regions.realized_materialization".to_string()),
             });
         }
-        if region.mesh_policy.is_some() {
+        if region.mesh_policy.is_some() && !mesh_current_for_scene {
             diagnostics.push(RegionDiagnosticResource {
                 diagnostic_id: format!("region:{}:mesh-policy-pending", region.region_id),
                 severity: "warning".to_string(),
@@ -3094,6 +3105,14 @@ pub async fn patch_authoring_study_runtime(
     if let Some(value) = req.requested_backend {
         scene.study.requested_backend = value;
     }
+    let requested_device_changed_to_cpu = req
+        .requested_device
+        .as_deref()
+        .is_some_and(|value| value.eq_ignore_ascii_case("cpu"));
+    let explicit_gpu_selection = matches!(
+        req.gpu_selection,
+        Some(crate::schemas::authoring::NullableGpuSelectionPatchValue::Value(_))
+    );
     if let Some(value) = req.requested_device {
         scene.study.requested_device = value;
     }
@@ -3133,7 +3152,12 @@ pub async fn patch_authoring_study_runtime(
                 }
             }
         }
+    } else if requested_device_changed_to_cpu {
+        if let Some(resources) = scene.study.compute_resources.as_mut() {
+            resources.gpu = None;
+        }
     }
+    let _ = explicit_gpu_selection;
 
     let committed =
         crate::commit_current_live_scene_document_for_context(&state, &request_context, scene)
@@ -4108,6 +4132,20 @@ fn apply_scene_merge_patch(
     merge_patch_value(&mut scene_value, merge_patch);
     let mut patched: SceneDocument = serde_json::from_value(scene_value)
         .map_err(|error| ApiError::bad_request(format!("invalid scene patch payload: {error}")))?;
+    let patch_sets_cpu_device = patch_study
+        .and_then(|study| study.get("requested_device"))
+        .and_then(Value::as_str)
+        .is_some_and(|value| value.eq_ignore_ascii_case("cpu"));
+    let patch_sets_explicit_gpu = patch_study
+        .and_then(|study| study.get("compute_resources"))
+        .and_then(Value::as_object)
+        .and_then(|resources| resources.get("gpu"))
+        .is_some_and(Value::is_object);
+    if patch_sets_cpu_device && !patch_sets_explicit_gpu {
+        if let Some(resources) = patched.study.compute_resources.as_mut() {
+            resources.gpu = None;
+        }
+    }
     if !inheriting_run_stage_indices.is_empty() {
         for idx in inheriting_run_stage_indices {
             if let Some(stage) = patched.study.stages.get_mut(idx) {
@@ -9468,5 +9506,111 @@ mod boolean_operand_identity_tests {
         let operands = extract_boolean_operands(&geometry, "Target").expect("legacy array");
         let ids: Vec<_> = operands.iter().map(|entry| entry.operand_id.as_str()).collect();
         assert_eq!(ids, vec!["op:1", "op:2"]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schemas::authoring::StudyRuntimePatchRequest;
+
+    #[test]
+    fn switching_requested_device_to_cpu_clears_stale_gpu_compute_resources() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("live snapshot");
+            let mut scene = fullmag_authoring::SceneDocument::default();
+            scene.study.requested_backend = "fem".to_string();
+            scene.study.requested_device = "gpu".to_string();
+            scene.study.compute_resources = Some(fullmag_ir::ComputeResourcesIR {
+                gpu: Some(fullmag_ir::GpuResourcesIR {
+                    selector: fullmag_ir::GpuSelectorIR::AnyCompatible,
+                    devices_per_task: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            snapshot.scene_document = Some(scene);
+        }
+
+        let req: StudyRuntimePatchRequest = serde_json::from_value(serde_json::json!({
+            "requested_device": "cpu"
+        }))
+        .expect("cpu patch request should deserialize");
+
+        let Json(updated) = patch_authoring_study_runtime(State(Arc::clone(&state)), Json(req))
+            .await
+            .expect("switching requested_device to cpu must succeed");
+        assert_eq!(updated.requested_device, "cpu");
+        assert!(
+            updated.gpu_selection.is_none(),
+            "switching requested_device to cpu must clear stale compute_resources.gpu"
+        );
+
+        let guard = state.current_live_state.read().await;
+        let scene = guard
+            .as_ref()
+            .and_then(|s| s.scene_document.as_ref())
+            .expect("committed scene");
+        assert!(
+            scene
+                .study
+                .compute_resources
+                .as_ref()
+                .and_then(|res| res.gpu.as_ref())
+                .is_none(),
+            "committed SceneDocument must not retain stale GPU resources on CPU device"
+        );
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn apply_scene_merge_patch_switching_requested_device_to_cpu_clears_stale_gpu_compute_resources() {
+        let mut scene = fullmag_authoring::SceneDocument::default();
+        scene.study.requested_backend = "fem".to_string();
+        scene.study.requested_device = "gpu".to_string();
+        scene.study.compute_resources = Some(fullmag_ir::ComputeResourcesIR {
+            gpu: Some(fullmag_ir::GpuResourcesIR {
+                selector: fullmag_ir::GpuSelectorIR::AnyCompatible,
+                devices_per_task: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        // Typical transaction merge_patch from StudyGlobalAuthoringModel switching device to CPU
+        // without explicitly patching compute_resources.gpu.
+        let patched = apply_scene_merge_patch(
+            &scene,
+            &serde_json::json!({
+                "study": {
+                    "requested_device": "cpu"
+                }
+            }),
+        )
+        .expect("merge_patch switching to cpu must succeed");
+        assert_eq!(patched.study.requested_device, "cpu");
+        assert!(
+            patched
+                .study
+                .compute_resources
+                .as_ref()
+                .and_then(|res| res.gpu.as_ref())
+                .is_none(),
+            "apply_scene_merge_patch must defensively clear stale compute_resources.gpu when switching to cpu"
+        );
     }
 }

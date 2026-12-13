@@ -266,6 +266,7 @@ fn is_sha256_digest(value: &str) -> bool {
 fn family_name(value: FemCellTypeIR) -> &'static str {
     match value {
         FemCellTypeIR::Tet4 => "tet4",
+        FemCellTypeIR::Tet10 => "tet10",
         FemCellTypeIR::Prism6 => "prism6",
         FemCellTypeIR::Pyramid5 => "pyramid5",
         FemCellTypeIR::Hex8 => "hex8",
@@ -282,7 +283,9 @@ fn part_name(value: FemCellMeshPartIR) -> &'static str {
 
 fn local_faces(value: FemCellTypeIR) -> &'static [&'static [usize]] {
     match value {
-        FemCellTypeIR::Tet4 => &[&[0, 1, 2], &[0, 1, 3], &[0, 2, 3], &[1, 2, 3]],
+        FemCellTypeIR::Tet4 | FemCellTypeIR::Tet10 => {
+            &[&[0, 1, 2], &[0, 1, 3], &[0, 2, 3], &[1, 2, 3]]
+        }
         FemCellTypeIR::Prism6 => &[
             &[0, 1, 2],
             &[3, 5, 4],
@@ -411,6 +414,9 @@ pub fn cell_volume(cell_type: FemCellTypeIR, points: &[[f64; 3]]) -> Result<f64,
             })))
         }
         FemCellTypeIR::Hex8 => Err("mixed v3 certificate does not qualify hex8 cells".to_string()),
+        FemCellTypeIR::Tet10 => {
+            Err("mixed v3 certificate does not qualify tet10 cells".to_string())
+        }
     }
 }
 
@@ -1775,6 +1781,7 @@ pub fn validate_mixed_layer_topology_certificate_v3_against_mesh(
         key.sort_unstable();
         let family = match mesh.facets.types[ordinal] {
             FemFacetTypeIR::Tri3 => "tri3",
+            FemFacetTypeIR::Tri6 => "tri6",
             FemFacetTypeIR::Quad4 => "quad4",
         };
         let role = mesh.facets.roles[ordinal];

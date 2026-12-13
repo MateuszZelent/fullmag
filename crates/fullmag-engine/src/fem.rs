@@ -1323,6 +1323,11 @@ impl MeshTopology {
                 }
                 v
             }
+            fullmag_ir::FemCellTypeIR::Tet10 => {
+                return Err(EngineError::new(
+                    "Second-order (P2 / Tet10) elements are not supported by P1 lumped volume integration",
+                ));
+            }
         };
         Ok((vol, local_weights))
     }

@@ -719,6 +719,16 @@ fn accepted_preparation_recovery_error(
     {
         return None;
     }
+    if let (Some(failed_rev), Some(current_rev)) = (
+        startup
+            .get("scene_revision")
+            .and_then(serde_json::Value::as_u64),
+        snapshot.scene_document.as_ref().map(|scene| scene.revision),
+    ) {
+        if current_rev > failed_rev {
+            return None;
+        }
+    }
     let run_id = snapshot
         .run
         .as_ref()
@@ -1603,12 +1613,51 @@ fn accepted_preparation_failure_metadata(
             "status": "failed",
             "run_id": run_id,
             "step_ids": step_ids,
+            "scene_revision": snapshot.scene_document.as_ref().map(|scene| scene.revision),
             "preparation_status": "failed",
             "preparation_error_code": preparation_error.code.clone(),
             "preparation_error": preparation_error.message.clone(),
         }),
     );
     metadata
+}
+
+/// Clears any latched preparation-failure state so a newer scene edit, mesh
+/// rebuild, or explicit runtime restore unblocks `Prepare` and `Compute`.
+pub(crate) fn clear_accepted_preparation_failure(snapshot: &mut SessionStateResponse) {
+    if let Some(metadata) = snapshot.metadata.as_mut() {
+        if let Some(object) = metadata.as_object_mut() {
+            if object
+                .get("accepted_preparation")
+                .and_then(|record| record.get("preparation_status"))
+                .and_then(serde_json::Value::as_str)
+                == Some("failed")
+            {
+                object.remove("accepted_preparation");
+            }
+            if let Some(startup) = object
+                .get_mut("docker_startup")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                if startup
+                    .get("preparation_status")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("failed")
+                {
+                    startup.remove("preparation_status");
+                    startup.remove("preparation_error_code");
+                    startup.remove("preparation_error");
+                }
+            }
+        }
+    }
+    if snapshot
+        .simulation_preparation
+        .as_ref()
+        .is_some_and(|prep| prep.status == "failed")
+    {
+        snapshot.simulation_preparation = None;
+    }
 }
 
 async fn publish_preparation_failure_realtime(
@@ -7761,6 +7810,47 @@ study.stages.add_run(until=1e-12)
         assert_eq!(
             held_supersession_wait_timeout_from_raw(Some("22500")),
             std::time::Duration::from_millis(22_500),
+        );
+    }
+
+    #[test]
+    fn failed_preparation_clears_when_scene_updates_or_mesh_rebuilds() {
+        let request = serde_json::from_value(json!({"session_id": "b5-2-recovery"})).unwrap();
+        let mut snapshot = crate::session::default_current_live_state(&request);
+        let mut scene = fullmag_authoring::SceneDocument::default();
+        scene.revision = 10;
+        snapshot.scene_document = Some(scene.clone());
+
+        let err = AcceptedLiveStudyPreparationError {
+            code: "execution_intent_conflict".to_string(),
+            message: "GPU resources contradict runtime_selection.device=cpu".to_string(),
+        };
+        snapshot.metadata = Some(
+            accepted_preparation_failure_metadata(&snapshot, "run-failed-1", &["step-1".into()], &err)
+                .into(),
+        );
+        assert!(
+            accepted_preparation_recovery_error(&snapshot).is_some(),
+            "preparation failure at same scene_revision should report recovery error"
+        );
+
+        // Advancing scene_revision immediately supersedes the stale preparation failure.
+        scene.revision = 11;
+        snapshot.scene_document = Some(scene);
+        assert!(
+            accepted_preparation_recovery_error(&snapshot).is_none(),
+            "advancing scene_revision must unblock Compute/Prepare from older failed preparation"
+        );
+
+        // Explicit clear_accepted_preparation_failure (called on scene commit & mesh rebuild) removes latched metadata.
+        clear_accepted_preparation_failure(&mut snapshot);
+        assert!(
+            snapshot
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("accepted_preparation"))
+                .is_none(),
+            "clear_accepted_preparation_failure must remove latched accepted_preparation metadata"
         );
     }
 }

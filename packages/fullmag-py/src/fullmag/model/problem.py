@@ -1063,6 +1063,7 @@ def build_geometry_assets_for_request(
     _automatic_mesh_inputs: dict[str, object] | None = None,
     _airbox_estimate_only: bool = False,
     _airbox_mesh_proposal: bool = False,
+    _realize_automatic_mesh_only: bool = False,
 ) -> dict[str, Any] | None:
     if discretization is None:
         if any(isinstance(entry, Mapping) and entry.get("source") is not None
@@ -1139,7 +1140,7 @@ def build_geometry_assets_for_request(
     if _coincident_closures:
         from fullmag.runtime.transport_identity import tagged_json_digest
         asset_cache_key += tagged_json_digest({name: closure.to_ir() for name, closure in _coincident_closures.items()})
-    if (not _airbox_estimate_only and not explicit_object_sources and _realized_object_mesh_sink is None
+    if (not _airbox_estimate_only and not _realize_automatic_mesh_only and not explicit_object_sources and _realized_object_mesh_sink is None
             and asset_cache is not None and asset_cache_key in asset_cache):
         cached = asset_cache[asset_cache_key]
         return copy.deepcopy(cached) if _copy_cached_assets else cached
@@ -1211,7 +1212,7 @@ def build_geometry_assets_for_request(
                         {"geometry_name": geometry_name, "marker": marker}
                     )
 
-    if discretization.fdm is not None and not _airbox_estimate_only:
+    if discretization.fdm is not None and not _airbox_estimate_only and not _realize_automatic_mesh_only:
         from fullmag.model.geometry import (
             CPWAntennaLayout,
             Cylinder,
@@ -1304,6 +1305,29 @@ def build_geometry_assets_for_request(
                 include_mesh_proposal=_airbox_mesh_proposal,
             )
             return {"airbox_estimate": result}
+
+        if _realize_automatic_mesh_only:
+            from fullmag.meshing._automatic_mesh import realize_automatic_mesh
+
+            if _automatic_mesh_inputs is None:
+                raise ValueError(
+                    "Enable Poisson demagnetization and assign a magnetic material before "
+                    "building an automatic FEM mesh."
+                )
+            domain_mesh, region_markers, build_report = realize_automatic_mesh(
+                list(geometries),
+                discretization.fem,
+                universe=study_universe,
+                workflow=mesh_workflow,
+                source_inputs=_automatic_mesh_inputs,
+                materials=body_material_fields or {},
+                object_ids=geometry_object_ids or {},
+                build=build_shared_domain,
+                per_object_recipes=per_object_recipes,
+            )
+            return {
+                "automatic_mesh_bundle": (domain_mesh, region_markers, build_report),
+            }
 
         fem_mesh_cache_dir: Path | None = None
         has_shared_domain_mesh_asset = (
@@ -4070,6 +4094,7 @@ class Problem:
           _accepted_preparation: dict[str, object] | None = None,
           _airbox_estimate_only: bool = False,
           _airbox_mesh_proposal: bool = False,
+          _realize_automatic_mesh_only: bool = False,
     ) -> dict[str, object]:
         if isinstance(self.study, NonlinearDispersion) and self.study.waveguide is not None:
             # The authored waveguide cross section is already the solver mesh.
@@ -4361,6 +4386,7 @@ class Problem:
                 _automatic_mesh_inputs=automatic_inputs,
                 _airbox_estimate_only=_airbox_estimate_only,
                 _airbox_mesh_proposal=_airbox_mesh_proposal,
+                _realize_automatic_mesh_only=_realize_automatic_mesh_only,
             )
             if _airbox_estimate_only:
                 if not isinstance(geometry_assets, dict) or not isinstance(
@@ -4368,6 +4394,10 @@ class Problem:
                 ):
                     raise ValueError("airbox estimate did not produce dimension bounds")
                 return geometry_assets["airbox_estimate"]
+            if _realize_automatic_mesh_only:
+                if not isinstance(geometry_assets, dict) or "automatic_mesh_bundle" not in geometry_assets:
+                    raise ValueError("automatic FEM mesh build did not produce a domain mesh")
+                return geometry_assets["automatic_mesh_bundle"]
             if automatic_inputs is not None and geometry_assets is not None:
                 operations = geometry_assets["fem_domain_mesh_asset"]["build_report"]["operation_statuses"]
                 report = next(operation["details"] for operation in operations

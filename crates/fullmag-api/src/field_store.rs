@@ -851,6 +851,7 @@ fn fem_cell_type_code(cell_type: fullmag_ir::FemCellTypeIR) -> u32 {
         fullmag_ir::FemCellTypeIR::Prism6 => 2,
         fullmag_ir::FemCellTypeIR::Pyramid5 => 3,
         fullmag_ir::FemCellTypeIR::Hex8 => 4,
+        fullmag_ir::FemCellTypeIR::Tet10 => 5,
     }
 }
 
@@ -858,6 +859,7 @@ fn fem_facet_type_code(facet_type: fullmag_ir::FemFacetTypeIR) -> u32 {
     match facet_type {
         fullmag_ir::FemFacetTypeIR::Tri3 => 1,
         fullmag_ir::FemFacetTypeIR::Quad4 => 2,
+        fullmag_ir::FemFacetTypeIR::Tri6 => 3,
     }
 }
 

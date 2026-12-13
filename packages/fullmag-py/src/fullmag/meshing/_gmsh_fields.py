@@ -196,12 +196,10 @@ def _apply_mesh_options(
         else hmax
     )
     gmsh.option.setNumber("Mesh.CharacteristicLengthMax", effective_hmax)
-    # The exported mesh asset is intentionally first-order topology.
-    # Higher-order FEM lives in the solver space (`fe_order`), not in the
-    # geometric mesh connectivity. Generating quadratic Gmsh elements here
-    # introduces mid-edge nodes that are not part of our MeshIR contract and
-    # has produced unstable/degenerate tetrahedra for imported STL cases.
-    gmsh.option.setNumber("Mesh.ElementOrder", 1)
+    resolved_order = int(order) if order is not None else 1
+    if resolved_order not in (1, 2):
+        raise ValueError(f"unsupported FEM mesh element order: {resolved_order} (expected 1 or 2)")
+    gmsh.option.setNumber("Mesh.ElementOrder", resolved_order)
     gmsh.option.setNumber("Mesh.Algorithm", opts.algorithm_2d)
     gmsh.option.setNumber("Mesh.Algorithm3D", algorithm_3d)
     gmsh.option.setNumber("Mesh.RandomSeed", 1)
@@ -366,6 +364,23 @@ def _apply_post_mesh_options(gmsh: Any, opts: MeshOptions) -> None:
     if opts.optimize is not None:
         method = opts.optimize
         niter = opts.optimize_iters
+        try:
+            element_order = int(round(float(gmsh.option.getNumber("Mesh.ElementOrder"))))
+        except Exception:  # noqa: BLE001
+            element_order = 1
+        if method == "HighOrder" and element_order < 2:
+            emit_progress(
+                "Gmsh: HighOrder optimizer requires P2 (order=2); skipping on P1 mesh — use Netgen for P1 topological optimization"
+            )
+            return
+        if method == "HighOrder" and element_order >= 2:
+            emit_progress(f"Gmsh: optimizing P2 mesh (method='Netgen' pre-pass + 'HighOrder', iters={niter})")
+            try:
+                gmsh.model.mesh.optimize("Netgen", niter=max(1, min(niter, 2)))
+            except Exception:  # noqa: BLE001
+                pass
+            gmsh.model.mesh.optimize("HighOrder", niter=niter)
+            return
         emit_progress(f"Gmsh: optimizing mesh (method={method!r}, iters={niter})")
         gmsh.model.mesh.optimize(method, niter=niter)
 

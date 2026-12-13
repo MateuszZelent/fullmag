@@ -34,6 +34,7 @@ from fullmag.model.discretization import PerObjectMeshRecipe, SharedMeshAssembly
 from fullmag.model.domain_frame import geometry_bounds
 from fullmag.model.geometry import ArchWaveguide, Box, Geometry, Translate
 
+from ._gmsh_types import mesh_size_preset_scale
 from .gmsh_bridge import MeshOptions
 
 from ._mesh_targets import (
@@ -728,28 +729,58 @@ def _build_object_bulk_fields(
     override_by_name: dict[str, Mapping[str, object]],
     bounds_by_name: dict[str, tuple] | None = None,
     component_aware: bool = False,
+    base_body_hmax: float | None = None,
 ) -> list[dict[str, object]]:
     """Build per-object bulk refinement fields."""
     fields: list[dict[str, object]] = []
+    reference_body_hmax = (
+        float(base_body_hmax)
+        if base_body_hmax is not None and base_body_hmax > 0.0
+        else float(default_hmax)
+    )
     for geometry in geometries:
         entry = override_by_name.get(geometry.geometry_name)
-        bulk_hmax = _coerce_positive_float(
-            _first_defined(entry, "bulk_hmax", "hmax") if entry else None
+        explicit_bulk_hmax = _coerce_positive_float(
+            _first_defined(entry, "bulk_hmax", "hmax", "maximum_element_size") if entry else None
         )
-        if bulk_hmax is None:
+        raw_preset = entry.get("size_preset") if entry else None
+        preset_scale = (
+            mesh_size_preset_scale(str(raw_preset))
+            if isinstance(raw_preset, str) and raw_preset.strip()
+            else 1.0
+        )
+        raw_factor = _coerce_positive_float(entry.get("size_factor") if entry else None)
+        size_factor = float(raw_factor) if raw_factor is not None else 1.0
+        scaled_by_preset_or_factor = (
+            entry is not None
+            and (
+                (isinstance(raw_preset, str) and raw_preset.strip() != "")
+                or (raw_factor is not None and not math.isclose(size_factor, 1.0))
+            )
+        )
+        if explicit_bulk_hmax is not None:
+            bulk_hmax = explicit_bulk_hmax * size_factor
+            source = "per_geometry_hmax"
+        elif scaled_by_preset_or_factor:
+            bulk_hmax = reference_body_hmax * preset_scale * size_factor
+            source = "per_geometry_size_preset"
+        else:
             bulk_hmax = default_hmax
+            source = "default"
 
-        if bulk_hmax >= default_hmax:
+        if bulk_hmax >= default_hmax and not scaled_by_preset_or_factor:
             continue
 
+        effective_bulk_hmax = min(float(bulk_hmax), float(default_hmax)) if not scaled_by_preset_or_factor else float(bulk_hmax)
         if component_aware:
             fields.append(
                 {
                     "kind": "ComponentVolumeConstant",
                     "params": {
                         "GeometryName": geometry.geometry_name,
-                        "VIn": float(bulk_hmax),
+                        "VIn": effective_bulk_hmax,
                         "VOut": float(_NO_OP_FIELD_SIZE),
+                        "Source": source,
                     },
                 }
             )
@@ -769,7 +800,7 @@ def _build_object_bulk_fields(
             {
                 "kind": "Box",
                 "params": {
-                    "VIn": float(bulk_hmax),
+                    "VIn": effective_bulk_hmax,
                     "VOut": float(_NO_OP_FIELD_SIZE),
                     "XMin": float(bounds_min[0]),
                     "XMax": float(bounds_max[0]),
@@ -777,6 +808,7 @@ def _build_object_bulk_fields(
                     "YMax": float(bounds_max[1]),
                     "ZMin": float(bounds_min[2]),
                     "ZMax": float(bounds_max[2]),
+                    "Source": source,
                 },
             }
         )
@@ -1050,6 +1082,9 @@ def _build_transition_fields(
 
 def _build_manual_hotspot_fields(
     per_geometry: object,
+    *,
+    object_name_aliases: Mapping[str, str] | None = None,
+    owner_names: Sequence[str] | None = None,
 ) -> list[dict[str, object]]:
     """Extract manually declared size fields from per_geometry entries."""
     if not isinstance(per_geometry, list):
@@ -1064,7 +1099,14 @@ def _build_manual_hotspot_fields(
         for sf in extra:
             if isinstance(sf, dict) and "kind" in sf:
                 if sf.get("kind") == "ObjectCoreRelaxation":
-                    fields.extend(_expand_object_core_relaxation(entry, sf))
+                    fields.extend(
+                        _expand_object_core_relaxation(
+                            entry,
+                            sf,
+                            object_name_aliases=object_name_aliases,
+                            owner_names=owner_names,
+                        )
+                    )
                 else:
                     fields.append(sf)
     return fields
@@ -1073,18 +1115,40 @@ def _build_manual_hotspot_fields(
 def _expand_object_core_relaxation(
     entry: Mapping[str, object],
     field: Mapping[str, object],
+    *,
+    object_name_aliases: Mapping[str, str] | None = None,
+    owner_names: Sequence[str] | None = None,
 ) -> list[dict[str, object]]:
     params = field.get("params")
     if not isinstance(params, Mapping):
         params = field
-    geometry_name = (
-        params.get("GeometryName")
-        or params.get("object_id")
-        or params.get("target")
-        or entry.get("geometry")
+    entry_owner = (
+        entry.get("geometry")
         or entry.get("geometry_name")
         or entry.get("object_id")
     )
+    raw_name = (
+        params.get("GeometryName")
+        or params.get("object_id")
+        or params.get("target")
+    )
+    geometry_name = raw_name if isinstance(raw_name, str) and raw_name.strip() else entry_owner
+    if isinstance(geometry_name, str):
+        stripped = geometry_name.strip()
+        if object_name_aliases and stripped in object_name_aliases:
+            geometry_name = object_name_aliases[stripped]
+        elif (
+            isinstance(entry_owner, str)
+            and entry_owner.strip()
+            and (
+                (owner_names and stripped not in owner_names and entry_owner in owner_names)
+                or stripped == str(entry.get("object_name") or "").strip()
+                or stripped == str(entry.get("name") or "").strip()
+            )
+        ):
+            geometry_name = entry_owner.strip()
+        else:
+            geometry_name = stripped
     if not isinstance(geometry_name, str) or not geometry_name.strip():
         return []
     core_hmax = _coerce_positive_float(
@@ -1198,6 +1262,8 @@ def _build_field_stack(
     airbox_bounds: tuple[Sequence[float], Sequence[float]] | None = None,
     component_aware: bool = False,
     object_regions: list[dict] | None = None,
+    base_body_hmax: float | None = None,
+    object_name_aliases: Mapping[str, str] | None = None,
 ) -> list[dict[str, object]]:
     """Full field stack: bulk + interface + transition + manual hotspots.
 
@@ -1284,6 +1350,7 @@ def _build_field_stack(
         override_by_name=override_by_geometry_name,
         bounds_by_name=bounds_by_name,
         component_aware=component_aware,
+        base_body_hmax=base_body_hmax,
     )
 
     # Layer 2: Interface refinement (BoundsSurfaceThreshold)
@@ -1321,7 +1388,11 @@ def _build_field_stack(
         fields.extend(perimeter_fields)
 
     # Layer 4: Manual hotspot fields
-    hotspot_fields = _build_manual_hotspot_fields(scoped_per_geometry)
+    hotspot_fields = _build_manual_hotspot_fields(
+        scoped_per_geometry,
+        object_name_aliases=object_name_aliases,
+        owner_names=owner_names,
+    )
     if hotspot_fields:
         fields.extend(hotspot_fields)
 
@@ -1656,17 +1727,23 @@ def _validate_region_mesh_policy_order(
     raw_order = mesh_policy.get("order")
     if raw_order is None:
         return None
+    if isinstance(raw_order, bool):
+        raise ValueError(
+            "region_mesh_policy_order_unsupported: "
+            f"region='{region_id}' requested_order={raw_order}; "
+            "FEM polynomial order must be 1 (P1) or 2 (P2)"
+        )
     try:
         order = int(raw_order)
     except (TypeError, ValueError, OverflowError):
         order = raw_order
-    if order != 1:
+    if order not in (1, 2):
         raise ValueError(
             "region_mesh_policy_order_unsupported: "
             f"region='{region_id}' requested_order={order}; "
-            "only first-order mesh extraction is supported"
+            "FEM polynomial order must be 1 (P1) or 2 (P2)"
         )
-    return 1
+    return int(order)
 
 
 def _build_scoped_lower_bound_fields(
@@ -1961,10 +2038,61 @@ def _mesh_options_from_runtime_metadata(
             raise ValueError(f"per-object {keys[0]} values must match for shared-domain meshing")
         return first
 
+    _PER_GEOMETRY_OVERRIDE_KEYS = frozenset({
+        "calibrate_for",
+        "size_preset",
+        "size_factor",
+        "size_from_curvature",
+        "curvature_factor",
+        "growth_rate",
+        "maximum_element_growth_rate",
+        "narrow_regions",
+        "narrow_region_resolution",
+        "algorithm_2d",
+        "algorithm_3d",
+        "smoothing_steps",
+        "optimize",
+        "optimize_iterations",
+        "optimize_iters",
+        "compute_quality",
+        "per_element_quality",
+        "mesh_strategy",
+        "through_thickness_elements",
+        "through_thickness_distribution",
+        "through_thickness_element_ratio",
+        "through_thickness_symmetric",
+        "sweep_face_meshing",
+        "sweep_direction",
+    })
+
+    def _custom_per_geometry_value(*keys: str) -> object | None:
+        values: list[object] = []
+        for entry in raw_per_geometry:
+            if not isinstance(entry, Mapping):
+                continue
+            if entry.get("mode") == "inherit":
+                continue
+            for key in keys:
+                val = entry.get(key)
+                if val is None or (isinstance(val, str) and not val.strip()):
+                    continue
+                values.append(val)
+                break
+        if not values:
+            return None
+        first = values[0]
+        if all(value == first for value in values[1:]):
+            return first
+        return first
+
     def _mesh_option_value(*keys: str, reducer: str = "unique") -> object | None:
         value = _recipe_value(*keys, reducer=reducer)
         if value is not None:
             return value
+        if any(key in _PER_GEOMETRY_OVERRIDE_KEYS for key in keys):
+            custom_value = _custom_per_geometry_value(*keys)
+            if custom_value is not None:
+                return custom_value
         for key in keys:
             value = raw_mesh_options.get(key)
             if value is not None:
@@ -2029,6 +2157,15 @@ def _mesh_options_from_runtime_metadata(
             if isinstance(raw_mesh_options.get("size_fields"), list)
             else []
         )
+        raw_aliases = raw_mesh_options.get("object_name_aliases")
+        object_name_aliases = (
+            {str(k): str(v) for k, v in raw_aliases.items()}
+            if isinstance(raw_aliases, Mapping)
+            else None
+        )
+        base_body_hmax = _coerce_positive_float(
+            _first_defined(raw_mesh_options, "hmax", "maximum_element_size")
+        )
         size_fields.extend(
             _build_field_stack(
                 geometries,
@@ -2040,33 +2177,38 @@ def _mesh_options_from_runtime_metadata(
                 airbox_bounds=airbox_bounds,
                 component_aware=component_aware,
                 object_regions=effective_object_regions,
+                base_body_hmax=base_body_hmax,
+                object_name_aliases=object_name_aliases,
             )
         )
     optimize = _mesh_option_value("optimize")
     raw_mesh_strategy = _first_non_none(
+        _custom_per_geometry_value("mesh_strategy"),
         raw_mesh_options.get("mesh_strategy"),
         _single_geometry_value("mesh_strategy"),
     )
-    raw_through_thickness_elements = (
-        raw_mesh_options.get("through_thickness_elements")
-        if raw_mesh_options.get("through_thickness_elements") is not None
-        else _single_geometry_value("through_thickness_elements")
+    raw_through_thickness_elements = _first_non_none(
+        _custom_per_geometry_value("through_thickness_elements"),
+        raw_mesh_options.get("through_thickness_elements"),
+        _single_geometry_value("through_thickness_elements"),
     )
     raw_through_thickness_distribution = _first_non_none(
+        _custom_per_geometry_value("through_thickness_distribution"),
         raw_mesh_options.get("through_thickness_distribution"),
         _single_geometry_value("through_thickness_distribution"),
     )
-    raw_through_thickness_element_ratio = (
-        raw_mesh_options.get("through_thickness_element_ratio")
-        if raw_mesh_options.get("through_thickness_element_ratio") is not None
-        else _single_geometry_value("through_thickness_element_ratio")
+    raw_through_thickness_element_ratio = _first_non_none(
+        _custom_per_geometry_value("through_thickness_element_ratio"),
+        raw_mesh_options.get("through_thickness_element_ratio"),
+        _single_geometry_value("through_thickness_element_ratio"),
     )
-    raw_through_thickness_symmetric = (
-        raw_mesh_options.get("through_thickness_symmetric")
-        if raw_mesh_options.get("through_thickness_symmetric") is not None
-        else _single_geometry_value("through_thickness_symmetric")
+    raw_through_thickness_symmetric = _first_non_none(
+        _custom_per_geometry_value("through_thickness_symmetric"),
+        raw_mesh_options.get("through_thickness_symmetric"),
+        _single_geometry_value("through_thickness_symmetric"),
     )
     raw_sweep_face_meshing = _first_non_none(
+        _custom_per_geometry_value("sweep_face_meshing"),
         raw_mesh_options.get("sweep_face_meshing"),
         _single_geometry_value("sweep_face_meshing"),
     )

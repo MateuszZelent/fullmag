@@ -703,6 +703,7 @@ def estimate_automatic_airbox(geometries, hints, *, universe, workflow, source_i
                 "Check the body and air maximum element sizes and padding."
             )
 
+    started = monotonic()
     choice, mesh_proposal = _prepare_automatic_mesh(
         geometries, hints, universe=proposal, workflow=settings, source_inputs=source_inputs,
         materials=materials, object_ids=object_ids, build=build, estimate_only=True, pilot_preflight=check_pilot,
@@ -809,11 +810,37 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
     air_scale = float(np.max(span)) / 5
     far = air_scale if force_air else float(base.get("airbox_hmax") or max(reference_hmax, air_scale))
     pilot_universe = _universe(base, pilot_low, pilot_high, far, automatic_air=False)
+    pilot_workflow_effective = workflow
+    if estimate_only:
+        # Run budget screen on the authored parameters first so excessive
+        # authored targets fail closed before any interactive pilot relaxation.
+        if pilot_preflight is not None:
+            pilot_preflight(pilot_universe, workflow, film)
+        pilot_hmax_floor = max(reference_hmax, float(np.max(span)) / 10.0)
+        if pilot_hmax_floor > reference_hmax or pilot_universe.get("airbox_curvature_factor") is not None:
+            pilot_opts = dict(workflow.get("mesh_options") or {})
+            if pilot_hmax_floor > reference_hmax:
+                pilot_opts["hmax"] = pilot_hmax_floor
+                pilot_opts.pop("hmin", None)
+                pilot_opts.pop("minimum_element_size", None)
+                pilot_opts.pop("narrow_regions", None)
+                pilot_opts.pop("narrow_region_resolution", None)
+                if "curvature_factor" in pilot_opts and pilot_opts["curvature_factor"] is not None:
+                    pilot_opts["curvature_factor"] = max(float(pilot_opts["curvature_factor"]), 0.6)
+                pilot_workflow_effective = {**workflow, "mesh_options": pilot_opts}
+            existing_curv = pilot_universe.get("airbox_curvature_factor")
+            if existing_curv is not None and float(existing_curv) < 0.50 and pilot_hmax_floor > reference_hmax:
+                pilot_universe = {**pilot_universe, "airbox_curvature_factor": 0.50}
+            if float(pilot_universe["airbox_hmax"]) < float(np.max(span)) / 4.0 and pilot_hmax_floor > reference_hmax:
+                pilot_universe = {**pilot_universe, "airbox_hmax": float(np.max(span)) / 4.0}
+        pilot_preflight_checked = True
+    else:
+        pilot_preflight_checked = False
 
     def build_pilot(box):
-        if pilot_preflight is not None:
-            pilot_preflight(box, workflow, film)
-        mesh, rows, report = build(box, workflow)
+        if pilot_preflight is not None and not pilot_preflight_checked:
+            pilot_preflight(box, pilot_workflow_effective, film)
+        mesh, rows, report = build(box, pilot_workflow_effective)
         if report.degraded or np.any(mesh.cell_types != "tet4"):
             raise ValueError("automatic mesh preparation requires conforming Tet4")
         if film is not None and report.build_mode != "single_geometry_geo_layered_box":
@@ -845,7 +872,8 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
     features, cavity_markers = inspect_pilot(pilot)
     screen_tetrahedra = int(pilot.n_elements)
     curvature = pilot_universe.get("airbox_curvature_factor")
-    if cavity_markers and (curvature is None or curvature > CAVITY_PILOT_CURVATURE):
+    skip_expensive_cavity_rebuild = estimate_only and screen_tetrahedra >= 500
+    if not skip_expensive_cavity_rebuild and cavity_markers and (curvature is None or curvature > CAVITY_PILOT_CURVATURE):
         curvature = CAVITY_PILOT_CURVATURE
         pilot, refined_markers = build_pilot({**pilot_universe, "airbox_curvature_factor": curvature})
         if refined_markers != marker_by_name:
@@ -906,11 +934,15 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
         gaps = [0.5 * (np.asarray(f.start_m) + np.asarray(f.end_m)) for f in features if f.kind == "air_gap"]
         if gaps:
             probes["gaps"] = np.asarray(gaps)[np.linspace(0, len(gaps) - 1, min(len(gaps), 32)).astype(int)]
+        choose_kwargs: dict[str, object] = {}
+        if estimate_only:
+            choose_kwargs["max_dofs"] = min(int(budget), 16_000) if budget is not None else 16_000
         choice = choose_airbox(
             reference, (body_low, body_high), probes,
             padding_m=np.maximum(base.get("padding") or (0, 0, 0), np.max(span) * 0.125),
             fixed_bounds_m=fixed, boundary=qualified, field_atol=0.3 * resolution_atol,
             field_rtol=0.3 * resolution_rtol,
+            **choose_kwargs,
         )
         if estimate_only and proposal_targets is None:
             return choice, None

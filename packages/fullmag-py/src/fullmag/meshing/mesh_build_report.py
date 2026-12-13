@@ -49,6 +49,7 @@ def _build_shared_domain_build_report(
     algorithm_3d_requested: int | None = None,
     algorithm_3d_effective: int | None = None,
     algorithm_3d_fallback_reason: str | None = None,
+    object_regions: list[dict[str, object]] | None = None,
 ) -> SharedDomainBuildReport:
     resolved = resolve_shared_domain_targets(
         geometries, hints,
@@ -132,28 +133,31 @@ def _build_shared_domain_build_report(
         airbox=airbox,
         operation_statuses=operation_statuses,
     )
-    authored_regions_count = 0
-    if isinstance(mesh_workflow, Mapping):
+    effective_regions: list[object] = []
+    if isinstance(object_regions, list) and object_regions:
+        effective_regions = list(object_regions)
+    elif isinstance(mesh_workflow, Mapping):
         raw_mesh_opts = mesh_workflow.get("mesh_options")
         if isinstance(raw_mesh_opts, Mapping):
             patch = raw_mesh_opts.get("scene_problem_patch")
-            if isinstance(patch, Mapping):
-                object_regions = patch.get("object_regions")
-                if isinstance(object_regions, list):
-                    for region in object_regions:
-                        if not region.get("enabled", True):
-                            continue
-                        mesh_policy = region.get("mesh_policy")
-                        if not mesh_policy or not any(
-                            mesh_policy.get(key) is not None
-                            for key in (
-                                "maximum_element_size",
-                                "minimum_element_size",
-                                "hmin",
-                            )
-                        ):
-                            continue
-                        authored_regions_count += 1
+            if isinstance(patch, Mapping) and isinstance(patch.get("object_regions"), list):
+                effective_regions = list(patch["object_regions"])
+
+    authored_regions_count = 0
+    for region in effective_regions:
+        if not isinstance(region, Mapping) or not region.get("enabled", True):
+            continue
+        mesh_policy = region.get("mesh_policy")
+        if not isinstance(mesh_policy, Mapping) or not any(
+            mesh_policy.get(key) is not None
+            for key in (
+                "maximum_element_size",
+                "minimum_element_size",
+                "hmin",
+            )
+        ):
+            continue
+        authored_regions_count += 1
 
     region_outcomes: dict[str, dict[str, bool]] = {}
     for role, descriptors in (
@@ -174,36 +178,31 @@ def _build_shared_domain_build_report(
             )
 
     realized_regions_count = 0
-    if isinstance(mesh_workflow, Mapping):
-        raw_mesh_opts = mesh_workflow.get("mesh_options")
-        patch = raw_mesh_opts.get("scene_problem_patch") if isinstance(raw_mesh_opts, Mapping) else None
-        object_regions = patch.get("object_regions") if isinstance(patch, Mapping) else None
-        if isinstance(object_regions, list):
-            for index, region in enumerate(object_regions):
-                if not isinstance(region, Mapping) or not region.get("enabled", True):
-                    continue
-                mesh_policy = region.get("mesh_policy")
-                if not isinstance(mesh_policy, Mapping):
-                    continue
-                has_upper = mesh_policy.get("maximum_element_size") is not None
-                has_lower = any(
-                    mesh_policy.get(key) is not None
-                    for key in ("minimum_element_size", "hmin")
-                )
-                if not (has_upper or has_lower):
-                    continue
-                owner = region.get("owner_object")
-                region_id = str(
-                    region.get("region_id")
-                    or region.get("name")
-                    or f"{owner}:{index}"
-                )
-                outcomes = region_outcomes.get(region_id, {})
-                if (
-                    (not has_upper or outcomes.get("upper_target", False))
-                    and (not has_lower or outcomes.get("lower_bound", False))
-                ):
-                    realized_regions_count += 1
+    for index, region in enumerate(effective_regions):
+        if not isinstance(region, Mapping) or not region.get("enabled", True):
+            continue
+        mesh_policy = region.get("mesh_policy")
+        if not isinstance(mesh_policy, Mapping):
+            continue
+        has_upper = mesh_policy.get("maximum_element_size") is not None
+        has_lower = any(
+            mesh_policy.get(key) is not None
+            for key in ("minimum_element_size", "hmin")
+        )
+        if not (has_upper or has_lower):
+            continue
+        owner = region.get("owner_object")
+        region_id = str(
+            region.get("region_id")
+            or region.get("name")
+            or f"{owner}:{index}"
+        )
+        outcomes = region_outcomes.get(region_id, {})
+        if (
+            (not has_upper or outcomes.get("upper_target", False))
+            and (not has_lower or outcomes.get("lower_bound", False))
+        ):
+            realized_regions_count += 1
 
     size_fields_realized = _realized_size_field_report(
         size_fields,
@@ -253,8 +252,14 @@ def _realized_size_field_report(
             continue
         kind = field_desc.get("kind")
         params = field_desc.get("params")
-        if not isinstance(kind, str) or not isinstance(params, dict):
+        if not isinstance(kind, str):
             continue
+        if not isinstance(params, dict):
+            params = {
+                k: v
+                for k, v in field_desc.items()
+                if k not in {"kind", "source"} and not k.startswith("_")
+            }
         target = (
             params.get("GeometryName")
             or params.get("target")

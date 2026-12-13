@@ -183,7 +183,54 @@ pub fn pack_geometry_only_shared_domain_mesh(
     ),
     String,
 > {
-    mesh::reorder_shared_domain_mesh(mesh, region_markers, true)
+    pack_geometry_only_shared_domain_mesh_with_regions(
+        mesh,
+        region_markers,
+        &[],
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+/// Packs a geometry-only shared-domain mesh that may also carry conformal
+/// object-region element markers owned by scene objects.
+pub fn pack_geometry_only_shared_domain_mesh_with_regions(
+    mesh: &fullmag_ir::MeshIR,
+    region_markers: &[fullmag_ir::FemDomainRegionMarkerIR],
+    object_region_markers: &[fullmag_ir::FemDomainRegionMarkerIR],
+    region_owners: &std::collections::BTreeMap<String, String>,
+) -> Result<
+    (
+        fullmag_ir::MeshIR,
+        Vec<fullmag_ir::FemObjectSegmentIR>,
+        Vec<fullmag_ir::FemMeshPartIR>,
+    ),
+    String,
+> {
+    let mut entries: Vec<mesh::SharedDomainRegionEntry> = region_markers
+        .iter()
+        .map(|region| mesh::SharedDomainRegionEntry {
+            object_id: region.geometry_name.clone(),
+            geometry_id: region.geometry_name.clone(),
+            marker: region.marker,
+        })
+        .collect();
+    let active_markers: std::collections::BTreeSet<u32> =
+        mesh.element_markers.iter().copied().collect();
+    for region_marker in object_region_markers {
+        if !active_markers.contains(&region_marker.marker) {
+            continue;
+        }
+        let owner_object_id = region_owners
+            .get(&region_marker.geometry_name)
+            .cloned()
+            .unwrap_or_else(|| region_marker.geometry_name.clone());
+        entries.push(mesh::SharedDomainRegionEntry {
+            object_id: owner_object_id,
+            geometry_id: region_marker.geometry_name.clone(),
+            marker: region_marker.marker,
+        });
+    }
+    mesh::reorder_shared_domain_mesh_with_entries(mesh, entries, true)
 }
 
 /// Plans a `ProblemIR` into an `ExecutionPlanIR`.

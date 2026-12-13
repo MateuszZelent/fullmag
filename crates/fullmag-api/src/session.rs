@@ -1567,9 +1567,29 @@ fn apply_mesh_workspace_update(current: &mut SessionStateResponse, mut mesh_work
     if mesh_workspace["schema_version"].as_str()
         == Some(crate::live_scene_preparation::LIVE_SCENE_PREPARATION_READ_MODEL_SCHEMA)
     {
-        let key = crate::live_geometry_mesh_build::GEOMETRY_REUSE_KEY;
-        if let Some(reference) = current.mesh_workspace.as_ref().and_then(|workspace| workspace.get(key)) {
-            mesh_workspace[key] = reference.clone();
+        for key in [
+            crate::live_geometry_mesh_build::GEOMETRY_REUSE_KEY,
+            "geometry_input_binding",
+        ] {
+            if mesh_workspace.get(key).is_none() {
+                if let Some(reference) =
+                    current.mesh_workspace.as_ref().and_then(|workspace| workspace.get(key))
+                {
+                    mesh_workspace[key] = reference.clone();
+                }
+            }
+        }
+        if mesh_workspace.get("authored_mesh_input_sha256").is_none() {
+            if let Some(scene) = current.scene_document.as_ref() {
+                let source_rev = mesh_workspace
+                    .get("source_scene_revision")
+                    .and_then(Value::as_u64);
+                if source_rev == Some(scene.revision) {
+                    mesh_workspace["authored_mesh_input_sha256"] = json!(
+                        fullmag_session::canonical_json_sha256(&crate::scene_mesh_signature(scene))
+                    );
+                }
+            }
         }
         if mesh_workspace.get("last_build_summary").is_none() {
             if let Some(previous) = current.mesh_workspace.as_ref().filter(|previous| {
@@ -2593,14 +2613,34 @@ impl LiveDomainPublicationFence {
     }
 
     fn retire_previous_fields(self, current: &mut SessionStateResponse) {
+        let mut removed_quantities = Vec::new();
         for (quantity, previous) in self.latest_fields.entries() {
-            if previous.get("artifact_field_locator").is_none()
-                && current.latest_fields.get(quantity).is_some_and(|field| std::ptr::eq(previous, field))
+            let keep_explicit_historical = previous
+                .get("materialization_reason_code")
+                .and_then(Value::as_str)
+                == Some("historical_inspection_read_only")
+                && previous.get("state").and_then(Value::as_str) == Some("stale_complete");
+            if !keep_explicit_historical
+                && current
+                    .latest_fields
+                    .get(quantity)
+                    .is_some_and(|field| std::ptr::eq(previous, field))
             {
                 current.latest_fields.remove(quantity);
+                removed_quantities.push(quantity.to_string());
             }
         }
-        current.field_publication_bundles.retain(|_, bundle| bundle.field.artifact_field_locator.is_some());
+        let bundles_before = current.field_publication_bundles.len();
+        current.field_publication_bundles.retain(|quantity, bundle| {
+            current.latest_fields.get(quantity).is_some()
+                && bundle.field.artifact_field_locator.is_some()
+        });
+        for quantity in &removed_quantities {
+            bump_field_sample_revision(current, quantity, None);
+        }
+        if !removed_quantities.is_empty() || current.field_publication_bundles.len() != bundles_before {
+            bump_field_catalog_revision(current);
+        }
         current.preview_cache.retire_domain_payloads();
         current.authored_initial_state = None;
         current.preview = None;

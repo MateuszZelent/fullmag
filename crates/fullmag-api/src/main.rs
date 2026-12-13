@@ -10117,6 +10117,7 @@ where
         }
         snapshot.record_scene_history(scene_document.clone());
         snapshot.scene_document = Some(scene_document.clone());
+        crate::live_accepted_execution::clear_accepted_preparation_failure(snapshot);
         snapshot.region_realization_revisions =
             snapshot.region_realization_revisions.advance(region_impact);
 

@@ -123,3 +123,41 @@ def estimate_airbox_from_scene(
         _airbox_mesh_proposal=include_mesh_proposal,
     )
     return _validate_result(result)
+
+
+def realize_automatic_domain_mesh_from_scene(
+    scene_document: Mapping[str, Any],
+    *,
+    source_root: str | Path | None = None,
+) -> tuple[Any, list[dict[str, Any]], dict[str, Any]]:
+    """Build the shared-domain FEM mesh via ``realize_automatic_mesh`` from a SceneDocument."""
+    if not isinstance(scene_document, Mapping):
+        raise ValueError("SceneDocument must be a JSON object")
+    scene = deepcopy(dict(scene_document))
+    study_value = scene.get("study")
+    study = dict(study_value) if isinstance(study_value, Mapping) else {}
+    requested_backend = str(
+        study.get("requested_backend", study.get("backend", "auto"))
+    ).strip().lower()
+    if requested_backend in {BackendTarget.FDM.value, BackendTarget.HYBRID.value}:
+        raise ValueError("automatic FEM mesh requires an FEM-compatible backend")
+    resolved_root = Path(source_root).resolve() if source_root is not None else Path.cwd().resolve()
+    loaded = materialize_loaded_problem(
+        scene,
+        source_root=resolved_root,
+        lightweight_assets=True,
+        include_authored_stages=False,
+        include_legacy_relax_stages=False,
+        load_pinned_mesh=False,
+    )
+    domain_mesh, region_markers, build_report = loaded.problem.to_ir(
+        requested_backend=BackendTarget.FEM,
+        source_root=resolved_root,
+        _realize_automatic_mesh_only=True,
+    )
+    report_payload = (
+        dict(build_report.to_dict())
+        if callable(getattr(build_report, "to_dict", None))
+        else dict(build_report)
+    )
+    return domain_mesh, list(region_markers), report_payload

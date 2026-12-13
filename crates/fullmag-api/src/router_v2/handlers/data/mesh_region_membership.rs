@@ -69,11 +69,14 @@ pub async fn get_mesh_region_membership(
 
     let owner_object_id =
         resolve_mesh_region_owner(scene, &region_id, query.owner_object_id.as_deref())?;
+    let mesh_is_current =
+        crate::router_v2::handlers::meshing::mesh::shared_domain_mesh_is_current(snapshot, scene);
     let membership = build_mesh_region_membership_for_owner(
         scene,
         mesh,
         snapshot.mesh_revision,
         snapshot.region_realization_revisions.membership,
+        mesh_is_current,
         &owner_object_id,
         &region_id,
     )
@@ -119,12 +122,15 @@ pub async fn get_mesh_region_memberships(
 
     let mut memberships = Vec::new();
     let mut unresolved_regions = Vec::new();
+    let mesh_is_current =
+        crate::router_v2::handlers::meshing::mesh::shared_domain_mesh_is_current(snapshot, scene);
     for (owner_object_id, region_id) in enabled_authored_region_keys(scene) {
         match build_mesh_region_membership_for_owner(
             scene,
             mesh,
             snapshot.mesh_revision,
             snapshot.region_realization_revisions.membership,
+            mesh_is_current,
             &owner_object_id,
             &region_id,
         ) {
@@ -158,6 +164,7 @@ pub(crate) fn build_mesh_region_membership(
         mesh,
         mesh_revision,
         region_membership_revision,
+        true,
         &owner_object_id,
         region_id,
     )
@@ -169,6 +176,7 @@ fn build_mesh_region_membership_for_owner(
     mesh: &FemMeshPayload,
     mesh_revision: u64,
     region_membership_revision: u64,
+    mesh_is_current: bool,
     owner_object_id: &str,
     region_id: &str,
 ) -> Result<Option<MeshRegionMembershipResource>, SelectionError> {
@@ -236,8 +244,17 @@ fn build_mesh_region_membership_for_owner(
     let has_marker_certificate = mesh.build_report.as_ref().is_some_and(|report| {
         !report.region_markers.is_empty() || !report.object_region_markers.is_empty()
     });
-    let realized_current = projection.is_none() && has_generation && has_marker_certificate;
-    let mut realization_warnings = if projection.is_some() {
+    let realized_current =
+        projection.is_none() && has_generation && has_marker_certificate && mesh_is_current;
+    let conformal_requested = find_enabled_object_region(scene, owner_object_id, region_id)
+        .is_some_and(|(_, region)| {
+            matches!(
+                region.realization_policy,
+                fullmag_authoring::SceneRegionRealizationPolicy::Conformal
+            )
+        });
+    let projected_current = projection.is_some() && !conformal_requested && mesh_is_current;
+    let mut realization_warnings = if projection.is_some() && !projected_current {
         vec![
             "geometry_projection uses node and centroid membership; it is not a conformal mesh part"
                 .to_string(),
@@ -252,24 +269,25 @@ fn build_mesh_region_membership_for_owner(
         );
     }
 
+    let (freshness, realization) = if projection.is_none() {
+        (
+            if realized_current { "current" } else { "stale" }.to_string(),
+            "conformal".to_string(),
+        )
+    } else if projected_current {
+        ("current".to_string(), "projected".to_string())
+    } else {
+        ("preview".to_string(), "analytic_preview".to_string())
+    };
+
     Ok(Some(MeshRegionMembershipResource {
         mesh_id: mesh.mesh_id.clone(),
         mesh_revision,
         topology_fingerprint: Some(fullmag_runner::fem_mesh_topology_fingerprint(mesh)),
         mesh_generation_id: mesh.generation_id.clone(),
         region_membership_revision,
-        freshness: if projection.is_some() {
-            "preview".to_string()
-        } else if realized_current {
-            "current".to_string()
-        } else {
-            "stale".to_string()
-        },
-        realization: if projection.is_some() {
-            "analytic_preview".to_string()
-        } else {
-            "realized".to_string()
-        },
+        freshness,
+        realization,
         owner_object_id: owner_object_id.to_string(),
         region_id: region_id.to_string(),
         source: if projection.is_some() {
@@ -412,32 +430,34 @@ fn mesh_region_membership_geometry_projection(
         node_indices: Vec::new(),
         boundary_face_indices: Vec::new(),
     };
-    let Ok(elements) = mesh.require_tet4_elements() else {
-        return Ok(None);
-    };
-    let Ok(boundary_faces) = mesh.require_tri3_boundary_faces() else {
-        return Ok(None);
-    };
 
     for (index, node) in mesh.nodes.iter().enumerate() {
         if evaluate_geometry_predicate(&predicate, *node)? {
             push_unique(&mut membership.node_indices, index as u32);
         }
     }
-    for (index, element) in elements.iter().enumerate() {
-        let Some(centroid) = tetra_centroid(mesh, element) else {
+    for cell in mesh.cells.iter() {
+        let primary_nodes = match cell.cell_type {
+            fullmag_ir::FemCellTypeIR::Tet10 if cell.nodes.len() >= 4 => &cell.nodes[..4],
+            _ => cell.nodes,
+        };
+        let Some(centroid) = nodes_centroid(mesh, primary_nodes) else {
             continue;
         };
         if evaluate_geometry_predicate(&predicate, centroid)? {
-            push_unique(&mut membership.element_indices, index as u32);
+            push_unique(&mut membership.element_indices, cell.ordinal as u32);
         }
     }
-    for (index, face) in boundary_faces.iter().enumerate() {
-        let Some(centroid) = triangle_centroid(mesh, face) else {
+    for facet in mesh.facets.iter() {
+        let primary_nodes = match facet.facet_type {
+            fullmag_ir::FemFacetTypeIR::Tri6 if facet.nodes.len() >= 3 => &facet.nodes[..3],
+            _ => facet.nodes,
+        };
+        let Some(centroid) = nodes_centroid(mesh, primary_nodes) else {
             continue;
         };
         if evaluate_geometry_predicate(&predicate, centroid)? {
-            push_unique(&mut membership.boundary_face_indices, index as u32);
+            push_unique(&mut membership.boundary_face_indices, facet.ordinal as u32);
         }
     }
 
@@ -528,24 +548,20 @@ fn selection_api_error(error: SelectionError) -> ApiError {
     ApiError::unprocessable(error.to_string())
 }
 
-fn tetra_centroid(mesh: &FemMeshPayload, element: &[u32; 4]) -> Option<[f64; 3]> {
+fn nodes_centroid(mesh: &FemMeshPayload, indices: &[u32]) -> Option<[f64; 3]> {
+    if indices.is_empty() {
+        return None;
+    }
     let mut centroid = [0.0; 3];
-    for node_index in element {
+    for node_index in indices {
         let node = mesh.nodes.get(*node_index as usize)?;
         for axis in 0..3 {
-            centroid[axis] += node[axis] * 0.25;
+            centroid[axis] += node[axis];
         }
     }
-    Some(centroid)
-}
-
-fn triangle_centroid(mesh: &FemMeshPayload, face: &[u32; 3]) -> Option<[f64; 3]> {
-    let mut centroid = [0.0; 3];
-    for node_index in face {
-        let node = mesh.nodes.get(*node_index as usize)?;
-        for axis in 0..3 {
-            centroid[axis] += node[axis] / 3.0;
-        }
+    let inv = 1.0 / (indices.len() as f64);
+    for axis in 0..3 {
+        centroid[axis] *= inv;
     }
     Some(centroid)
 }
@@ -600,5 +616,164 @@ fn push_unique_values(values: &mut Vec<u32>, incoming: &[u32]) {
 fn push_unique(values: &mut Vec<u32>, value: u32) {
     if !values.contains(&value) {
         values.push(value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn scene_with_projected_region() -> SceneDocument {
+        serde_json::from_value(serde_json::json!({
+            "version": "scene.v2",
+            "objects": [{
+                "id": "obj-1",
+                "name": "Slab",
+                "role": "magnet",
+                "geometry": {
+                    "geometry_kind": "Box",
+                    "geometry_params": { "size": [2.0, 2.0, 2.0] }
+                },
+                "material_ref": "",
+                "regions": [{
+                    "region_id": "reg-1",
+                    "owner_object": "obj-1",
+                    "name": "CenterBox",
+                    "shape": {
+                        "kind": "box",
+                        "size": [2.0, 2.0, 2.0],
+                        "center": [0.5, 0.5, 0.5]
+                    },
+                    "frame": "object",
+                    "enabled": true,
+                    "priority": 1,
+                    "realization_policy": "inherit"
+                }]
+            }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn region_membership_and_quality_work_on_mixed_prism_hex_and_p2_tet10_meshes() {
+        let scene = scene_with_projected_region();
+
+        // Mixed Hex8 + Prism6 mesh with Quad4 + Tri3 boundary facets
+        let mixed_mesh = FemMeshPayload {
+            mesh_name: "mixed".into(),
+            mesh_id: "mixed:1".into(),
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ],
+            cells: fullmag_ir::FemConnectivityIR {
+                types: vec![fullmag_ir::FemCellTypeIR::Hex8, fullmag_ir::FemCellTypeIR::Prism6],
+                offsets: vec![0, 8, 14],
+                nodes: vec![0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 4, 5, 6],
+                global_ordinals: vec![0, 1],
+                mesh_parts: Vec::new(),
+            },
+            element_markers: vec![1, 1],
+            facets: fullmag_ir::FemFacetConnectivityIR {
+                types: vec![fullmag_ir::FemFacetTypeIR::Quad4, fullmag_ir::FemFacetTypeIR::Tri3],
+                roles: vec![
+                    fullmag_ir::FemFacetRoleIR::Exterior,
+                    fullmag_ir::FemFacetRoleIR::Exterior,
+                ],
+                offsets: vec![0, 4, 7],
+                nodes: vec![0, 1, 2, 3, 0, 1, 2],
+                global_ordinals: vec![0, 1],
+            },
+            boundary_markers: vec![1, 1],
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            object_segments: Vec::new(),
+            mesh_parts: Vec::new(),
+            domain_mesh_mode: None,
+            domain_frame: None,
+            generation_id: Some("gen-mixed".into()),
+            per_domain_quality: HashMap::new(),
+            build_report: None,
+        };
+        let mixed_membership = build_mesh_region_membership_for_owner(
+            &scene,
+            &mixed_mesh,
+            1,
+            1,
+            true,
+            "obj-1",
+            "reg-1",
+        )
+        .expect("mixed membership should not error")
+        .expect("mixed membership must resolve non-tet4 cells");
+        assert_eq!(mixed_membership.element_indices, vec![0, 1]);
+        assert_eq!(mixed_membership.boundary_face_indices, vec![0, 1]);
+        assert_eq!(mixed_membership.realization, "projected");
+        assert_eq!(mixed_membership.freshness, "current");
+
+        // P2 Tet10 mesh with Tri6 facet
+        let p2_mesh = FemMeshPayload {
+            mesh_name: "p2".into(),
+            mesh_id: "p2:1".into(),
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.5, 0.0, 0.0],
+                [0.5, 0.5, 0.0],
+                [0.0, 0.5, 0.0],
+                [0.0, 0.0, 0.5],
+                [0.5, 0.0, 0.5],
+                [0.0, 0.5, 0.5],
+            ],
+            cells: fullmag_ir::FemConnectivityIR {
+                types: vec![fullmag_ir::FemCellTypeIR::Tet10],
+                offsets: vec![0, 10],
+                nodes: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+                global_ordinals: vec![0],
+                mesh_parts: Vec::new(),
+            },
+            element_markers: vec![1],
+            facets: fullmag_ir::FemFacetConnectivityIR {
+                types: vec![fullmag_ir::FemFacetTypeIR::Tri6],
+                roles: vec![fullmag_ir::FemFacetRoleIR::Exterior],
+                offsets: vec![0, 6],
+                nodes: vec![0, 1, 2, 4, 5, 6],
+                global_ordinals: vec![0],
+            },
+            boundary_markers: vec![1],
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            object_segments: Vec::new(),
+            mesh_parts: Vec::new(),
+            domain_mesh_mode: None,
+            domain_frame: None,
+            generation_id: Some("gen-p2".into()),
+            per_domain_quality: HashMap::new(),
+            build_report: None,
+        };
+        let p2_membership = build_mesh_region_membership_for_owner(
+            &scene,
+            &p2_mesh,
+            1,
+            1,
+            true,
+            "obj-1",
+            "reg-1",
+        )
+        .expect("p2 membership should not error")
+        .expect("p2 membership must resolve Tet10/Tri6");
+        assert_eq!(p2_membership.element_indices, vec![0]);
+        assert_eq!(p2_membership.boundary_face_indices, vec![0]);
+        assert_eq!(p2_membership.realization, "projected");
+        assert_eq!(p2_membership.freshness, "current");
     }
 }

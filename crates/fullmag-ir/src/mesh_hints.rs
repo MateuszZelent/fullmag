@@ -1803,6 +1803,7 @@ pub struct MeshQualityIR {
 #[serde(rename_all = "snake_case")]
 pub enum FemCellTypeIR {
     Tet4,
+    Tet10,
     Prism6,
     Pyramid5,
     Hex8,
@@ -1812,6 +1813,7 @@ impl FemCellTypeIR {
     pub const fn arity(self) -> usize {
         match self {
             Self::Tet4 => 4,
+            Self::Tet10 => 10,
             Self::Prism6 => 6,
             Self::Pyramid5 => 5,
             Self::Hex8 => 8,
@@ -1823,6 +1825,7 @@ impl FemCellTypeIR {
 #[serde(rename_all = "snake_case")]
 pub enum FemFacetTypeIR {
     Tri3,
+    Tri6,
     Quad4,
 }
 
@@ -1830,6 +1833,7 @@ impl FemFacetTypeIR {
     pub const fn arity(self) -> usize {
         match self {
             Self::Tri3 => 3,
+            Self::Tri6 => 6,
             Self::Quad4 => 4,
         }
     }
@@ -2547,6 +2551,7 @@ pub fn fem_mesh_topology_fingerprint_v3(
             FemCellTypeIR::Prism6 => 2,
             FemCellTypeIR::Pyramid5 => 3,
             FemCellTypeIR::Hex8 => 4,
+            FemCellTypeIR::Tet10 => 5,
         });
     }
     writer.u64(cells.offsets.len() as u64);
@@ -2578,6 +2583,7 @@ pub fn fem_mesh_topology_fingerprint_v3(
         writer.u8(match facet_type {
             FemFacetTypeIR::Tri3 => 1,
             FemFacetTypeIR::Quad4 => 2,
+            FemFacetTypeIR::Tri6 => 3,
         });
     }
     writer.u64(facets.roles.len() as u64);
@@ -4385,7 +4391,7 @@ pub fn cell_jacobian_determinants(
 ) -> Vec<f64> {
     let q = 1.0 / 3.0_f64.sqrt();
     match cell_type {
-        FemCellTypeIR::Tet4 => vec![determinant3([
+        FemCellTypeIR::Tet4 | FemCellTypeIR::Tet10 => vec![determinant3([
             [
                 coordinates[1][0] - coordinates[0][0],
                 coordinates[2][0] - coordinates[0][0],
@@ -4506,14 +4512,17 @@ pub fn cell_scaled_jacobians(
 ) -> Vec<f64> {
     let q = 1.0 / 3.0_f64.sqrt();
     match cell_type {
-        FemCellTypeIR::Tet4 => {
+        FemCellTypeIR::Tet4 | FemCellTypeIR::Tet10 => {
             let derivatives = [
                 [-1.0, -1.0, -1.0],
                 [1.0, 0.0, 0.0],
                 [0.0, 1.0, 0.0],
                 [0.0, 0.0, 1.0],
             ];
-            vec![mapped_jacobian_scaled_jacobian(coordinates, &derivatives)]
+            vec![mapped_jacobian_scaled_jacobian(
+                &coordinates[..4],
+                &derivatives,
+            )]
         }
         FemCellTypeIR::Prism6 => [
             (1.0 / 6.0, 1.0 / 6.0, -q),

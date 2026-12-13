@@ -73,6 +73,7 @@ struct EvidenceContext {
 fn cell_family(cell_type: FemCellTypeIR) -> &'static str {
     match cell_type {
         FemCellTypeIR::Tet4 => "tet4",
+        FemCellTypeIR::Tet10 => "tet10",
         FemCellTypeIR::Prism6 => "prism6",
         FemCellTypeIR::Pyramid5 => "pyramid5",
         FemCellTypeIR::Hex8 => "hex8",
@@ -89,7 +90,9 @@ fn mesh_part_name(mesh_part: FemCellMeshPartIR) -> &'static str {
 
 fn mixed_local_facets(cell_type: FemCellTypeIR) -> &'static [&'static [usize]] {
     match cell_type {
-        FemCellTypeIR::Tet4 => &[&[0, 1, 2], &[0, 1, 3], &[0, 2, 3], &[1, 2, 3]],
+        FemCellTypeIR::Tet4 | FemCellTypeIR::Tet10 => {
+            &[&[0, 1, 2], &[0, 1, 3], &[0, 2, 3], &[1, 2, 3]]
+        }
         FemCellTypeIR::Prism6 => &[
             &[0, 1, 2],
             &[3, 5, 4],
@@ -153,6 +156,7 @@ fn mixed_tets(cell_type: FemCellTypeIR) -> Result<&'static [[usize; 4]], String>
         FemCellTypeIR::Prism6 => Ok(&[[0, 1, 2, 3], [1, 2, 3, 4], [2, 3, 4, 5]]),
         FemCellTypeIR::Pyramid5 => Ok(&[[0, 1, 2, 4], [0, 2, 3, 4]]),
         FemCellTypeIR::Hex8 => Err("mixed certificate does not qualify hex8 cells".to_string()),
+        FemCellTypeIR::Tet10 => Err("mixed certificate does not qualify tet10 cells".to_string()),
     }
 }
 
@@ -903,6 +907,7 @@ fn count_evidence(
     {
         let family = match facet_type {
             FemFacetTypeIR::Tri3 => "tri3",
+            FemFacetTypeIR::Tri6 => "tri6",
             FemFacetTypeIR::Quad4 => "quad4",
         };
         let role = match role {

@@ -60,10 +60,15 @@ from ._gmsh_swept import (
     generate_disconnected_mixed_p1_mesh,
     generate_pure_prism_box_airbox_mesh,
     generate_swept_frustum_stack_mesh,
+    generate_swept_hex_shared_domain_mesh,
     _supports_scoped_layer_partitioned_box,
 )
 from ._gmsh_extraction import recertify_tet4_quality_reports
-from ._gmsh_types import MeshQualityReport, _MIXED_CELL_LOCAL_FACETS
+from ._gmsh_types import (
+    MeshQualityReport,
+    _MIXED_CELL_LOCAL_FACETS,
+    mesh_size_preset_scale,
+)
 from .surface_assets import _geometry_to_trimesh, _import_trimesh, build_surface_preview_payload
 from .voxelization import VoxelMaskData, voxelize_geometry
 
@@ -2341,6 +2346,7 @@ def _study_default_body_clamp_fields(
     size_field_default_hmax: float,
     per_object_recipes: Mapping[str, object] | None,
     existing_fields: Sequence[object],
+    mesh_options: MeshOptions | None = None,
 ) -> list[dict[str, object]]:
     """Keep bodies on the study target when the air policy raised the background.
 
@@ -2351,7 +2357,17 @@ def _study_default_body_clamp_fields(
     records the study default as its target (docs/physics/0102: the air policy
     is never a magnetic clamp).
     """
-    body_hmax = float(hints.hmax)
+    preset_scale = (
+        mesh_size_preset_scale(mesh_options.size_preset)
+        if mesh_options is not None and mesh_options.size_preset
+        else 1.0
+    )
+    factor = (
+        float(mesh_options.size_factor)
+        if mesh_options is not None and mesh_options.size_factor > 0.0
+        else 1.0
+    )
+    body_hmax = float(hints.hmax) * preset_scale * factor
     if not body_hmax < float(size_field_default_hmax):
         return []
     clamped_names = {
@@ -2734,7 +2750,11 @@ def _qualified_mixed_per_geometry_body_hmax(
 
     allowed_keys = {
         "geometry",
+        "geometry_name",
+        "object_id",
+        "object_name",
         "mode",
+        "size_mode",
         "hmax",
         "maximum_element_size",
         "hmin",
@@ -2744,24 +2764,50 @@ def _qualified_mixed_per_geometry_body_hmax(
         "interface_thickness",
         "transition_distance",
         "edge_hmax",
+        "edge_maximum_element_size",
         "edge_thickness",
         "edge_transition_distance",
         "corner_hmax",
+        "corner_maximum_element_size",
         "corner_extent",
         "corner_transition_distance",
         "mesh_strategy",
         "through_thickness_elements",
         "through_thickness_distribution",
+        "through_thickness_element_ratio",
+        "through_thickness_symmetric",
         "sweep_face_meshing",
         "topology",
         "sweep_direction",
         "element_family",
         "transition_policy",
         "exact_layer_count",
+        "build_requested",
+        "compute_quality",
+        "per_element_quality",
+        "algorithm_2d",
+        "algorithm_3d",
+        "smoothing_steps",
     }
-    unsupported = sorted(str(key) for key in recipe if key not in allowed_keys)
-    body_hmax = _coerce_positive_float(recipe.get("maximum_element_size"))
-    alias_hmax = _coerce_positive_float(recipe.get("hmax"))
+    unsupported = sorted(
+        str(key)
+        for key, val in recipe.items()
+        if key not in allowed_keys and val not in (None, "", [], False)
+    )
+    body_hmax = _coerce_positive_float(
+        recipe.get("maximum_element_size") if recipe.get("maximum_element_size") not in (None, "") else recipe.get("hmax")
+    )
+    raw_max = recipe.get("maximum_element_size")
+    raw_alias = recipe.get("hmax")
+    hmax_is_canonical = (
+        (raw_max in (None, "") and raw_alias in (None, ""))
+        or (raw_max in (None, "") and _coerce_positive_float(raw_alias) is not None)
+        or (raw_alias in (None, "") and _coerce_positive_float(raw_max) is not None)
+        or (
+            _coerce_positive_float(raw_max) is not None
+            and _coerce_positive_float(raw_alias) == _coerce_positive_float(raw_max)
+        )
+    )
     optional_size_keys = (
         "interface_hmax",
         "interface_thickness",
@@ -2776,47 +2822,74 @@ def _qualified_mixed_per_geometry_body_hmax(
     invalid_size_keys = [
         key
         for key in optional_size_keys
-        if recipe.get(key) is not None
+        if recipe.get(key) not in (None, "")
         and _coerce_positive_float(recipe.get(key)) is None
     ]
     body_hmin = _coerce_positive_float(recipe.get("minimum_element_size"))
     alias_hmin = _coerce_positive_float(recipe.get("hmin"))
     hmin_is_canonical = (
-        recipe.get("minimum_element_size") is None
-        and recipe.get("hmin") is None
-    ) or (body_hmin is not None and alias_hmin == body_hmin)
+        recipe.get("minimum_element_size") in (None, "")
+        and recipe.get("hmin") in (None, "")
+    ) or (
+        (recipe.get("minimum_element_size") in (None, "") and alias_hmin is not None)
+        or (recipe.get("hmin") in (None, "") and body_hmin is not None)
+        or (body_hmin is not None and alias_hmin == body_hmin)
+    )
     geometry_names = _geometry_name_aliases(geometries[0].geometry_name)
+    strategy = recipe.get("mesh_strategy")
     transition_policy = recipe.get("transition_policy")
+    is_swept_hex = strategy == "swept_hex"
     is_pure_prism = transition_policy == "pure_prism"
     raw_layers = recipe.get("through_thickness_elements")
     layers_valid = (
-        raw_layers is not None
-        and not isinstance(raw_layers, bool)
-        and isinstance(raw_layers, int)
-        and (int(raw_layers) >= 1 if is_pure_prism else int(raw_layers) in (1, 2, 3))
+        raw_layers is None
+        or (
+            not isinstance(raw_layers, bool)
+            and isinstance(raw_layers, int)
+            and (
+                int(raw_layers) >= 1
+                if (is_pure_prism or is_swept_hex)
+                else int(raw_layers) in (1, 2, 3)
+            )
+        )
     )
+    raw_dir = recipe.get("sweep_direction")
     sweep_direction_valid = (
-        recipe.get("sweep_direction") in {"auto", "x", "y", "z"}
-        if is_pure_prism
-        else recipe.get("sweep_direction") == "auto"
+        raw_dir in (None, "auto", "x", "y", "z")
+        if (is_pure_prism or is_swept_hex)
+        else raw_dir in (None, "auto")
     )
+    raw_order = recipe.get("order")
+    order_valid = raw_order in (None, 1)
+    if is_swept_hex:
+        strategy_valid = (
+            recipe.get("through_thickness_distribution") in (None, "fixed", "linear", "exponential")
+            and recipe.get("sweep_face_meshing") in (None, "quadrilateral")
+            and recipe.get("topology") in (None, "hexahedral")
+            and recipe.get("element_family") in (None, "hex")
+            and transition_policy in (None, "pure_hex", "pyramid_to_tetrahedra")
+            and recipe.get("exact_layer_count") in (None, True)
+        )
+    else:
+        strategy_valid = (
+            strategy == "swept_prism"
+            and recipe.get("through_thickness_distribution") in (None, "fixed")
+            and recipe.get("sweep_face_meshing") in (None, "triangular")
+            and recipe.get("topology") in (None, "prismatic")
+            and recipe.get("element_family") in (None, "prism")
+            and transition_policy in (None, "pyramid_to_tetrahedra", "pure_prism")
+            and recipe.get("exact_layer_count") in (None, True)
+        )
     canonical = (
         recipe.get("geometry") in geometry_names
-        and recipe.get("mode") == "custom"
-        and body_hmax is not None
-        and alias_hmax == body_hmax
+        and recipe.get("mode") in (None, "custom", "inherit")
+        and hmax_is_canonical
         and hmin_is_canonical
         and not invalid_size_keys
-        and recipe.get("order") == 1
-        and recipe.get("mesh_strategy") == "swept_prism"
+        and order_valid
         and layers_valid
-        and recipe.get("through_thickness_distribution") == "fixed"
-        and recipe.get("sweep_face_meshing") == "triangular"
-        and recipe.get("topology") in (None, "prismatic")
         and sweep_direction_valid
-        and recipe.get("element_family") == "prism"
-        and transition_policy in {"pyramid_to_tetrahedra", "pure_prism"}
-        and recipe.get("exact_layer_count") is True
+        and strategy_valid
     )
     if unsupported or not canonical:
         rejected = unsupported + invalid_size_keys
@@ -3476,6 +3549,55 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
         else None
     )
     coaxial_swept_v3_direct = coaxial_stack is not None
+    swept_inherited_defaults_adapted = False
+    if (
+        surface_mesh_options.mesh_strategy in {"swept_prism", "swept_hex"}
+        and not mixed_v2_candidate
+        and not coaxial_swept_v3_direct
+    ):
+        # When MeshRootSpec leaves default tetrahedral optimize="Netgen" or global hmin
+        # while the object explicitly requests swept_prism/swept_hex without authoring
+        # an object-level optimize/hmin, strip the inherited tetrahedral defaults instead
+        # of rejecting the build.
+        per_geo_entries = (
+            mesh_workflow.get("per_geometry")
+            if isinstance(mesh_workflow, Mapping) and isinstance(mesh_workflow.get("per_geometry"), list)
+            else []
+        )
+        custom_entries = [
+            e for e in per_geo_entries if isinstance(e, Mapping) and e.get("mode") != "inherit"
+        ]
+        object_authored_optimize = any(
+            isinstance(e.get("optimize"), str) and e.get("optimize").strip()
+            for e in custom_entries
+        )
+        object_authored_hmin = any(
+            _coerce_positive_float(e.get("hmin") or e.get("minimum_element_size")) is not None
+            for e in custom_entries
+        )
+        if not object_authored_optimize and surface_mesh_options.optimize is not None:
+            surface_mesh_options = _dc_replace(surface_mesh_options, optimize=None)
+            swept_inherited_defaults_adapted = True
+        if not object_authored_hmin and surface_mesh_options.hmin is not None:
+            surface_mesh_options = _dc_replace(surface_mesh_options, hmin=None)
+            swept_inherited_defaults_adapted = True
+
+    if surface_mesh_options.mesh_strategy == "swept_hex":
+        if len(geometries) != 1 or not isinstance(geometries[0], Box):
+            raise ValueError(
+                "swept_hex requires an axis-aligned Box geometry; "
+                "use free_tetrahedral for curved CSG or imported STL geometries."
+            )
+        if hints.order != 1:
+            raise ValueError(
+                "swept_hex currently supports first-order (P1 / hex8) elements; "
+                "switch FEM polynomial order to 1."
+            )
+        qualified_mixed_body_hmax = _qualified_mixed_per_geometry_body_hmax(
+            mesh_workflow,
+            geometries,
+        )
+
     if surface_mesh_options.mesh_strategy == "swept_prism" and not mixed_v2_candidate and not coaxial_swept_v3_direct:
         qualified_mixed_body_hmax = _qualified_mixed_per_geometry_body_hmax(
             mesh_workflow,
@@ -3502,6 +3624,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                 reasons.append("local/size fields")
             if (
                 not is_pure_prism_policy
+                and surface_mesh_options.hmin is not None
                 and (
                     raw_mesh_options.get("hmin") is not None
                     or raw_mesh_options.get("minimum_element_size") is not None
@@ -3588,6 +3711,12 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             raise ValueError(
                 "coaxial swept frustum stack v3 route rejects: " + ", ".join(coaxial_reasons)
             )
+    swept_hex_shared_geo_direct = (
+        len(geometries) == 1
+        and isinstance(geometries[0], Box)
+        and airbox is not None
+        and surface_mesh_options.mesh_strategy == "swept_hex"
+    )
     pure_prism_shared_geo_direct = (
         len(geometries) == 1
         and isinstance(geometries[0], Box)
@@ -3614,15 +3743,18 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
     box_layered_geo_direct = (
         len(geometries) == 1 and isinstance(geometries[0], Box)
         and airbox is not None
-        and airbox.grading_mode == "geometric"
+        and str(airbox.grading_mode).strip().lower() in {"geometric", "auto", "default"}
         and surface_mesh_options.mesh_strategy == "thin_film_tetrahedral"
         and not per_object_recipes and not object_regions
         # Layered GEO supports exact-cell periodic airboxes and strictly
         # containing lateral+vertical airboxes around a single Box.
         and _layered_box_airbox_bounds(geometries[0], airbox) is not None
     )
+    if box_layered_geo_direct and airbox is not None and str(airbox.grading_mode).strip().lower() in {"auto", "default"}:
+        airbox = _dc_replace(airbox, grading_mode="geometric")
     single_geometry_occ_direct = (
         coaxial_swept_v3_direct
+        or swept_hex_shared_geo_direct
         or pure_prism_shared_geo_direct
         or mixed_shared_geo_direct
         or ring_shared_geo_direct
@@ -3783,6 +3915,12 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             planned_build_mode = "multi_geometry_geo_mixed_v2"
         elif coaxial_swept_v3_direct:
             planned_build_mode = "coaxial_swept_frustum_stack_v3"
+        elif swept_hex_shared_geo_direct:
+            planned_build_mode = (
+                "swept_hex_mixed_shared_domain"
+                if resolved_transition_policy == "pyramid_to_tetrahedra"
+                else "swept_hex_pure_shared_domain"
+            )
         elif pure_prism_shared_geo_direct:
             planned_build_mode = "pure_prism_extruded_shared_domain"
         elif mixed_shared_geo_direct:
@@ -3806,6 +3944,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                 size_field_default_hmax=size_field_default_hmax,
                 per_object_recipes=per_object_recipes,
                 existing_fields=mesh_options.size_fields,
+                mesh_options=mesh_options,
             )
             if body_clamp_fields:
                 mesh_options = _dc_replace(
@@ -3899,7 +4038,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                 if mixed_v2_direct and mixed_v2_hmaxes is not None
                 else (
                     qualified_mixed_body_hmax
-                    if (mixed_shared_geo_direct or pure_prism_shared_geo_direct)
+                    if (mixed_shared_geo_direct or pure_prism_shared_geo_direct or swept_hex_shared_geo_direct)
                     and qualified_mixed_body_hmax is not None
                     else float(hints.hmax)
                 )
@@ -3947,6 +4086,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                 not (
                     mixed_v2_direct
                     or coaxial_swept_v3_direct
+                    or swept_hex_shared_geo_direct
                     or pure_prism_shared_geo_direct
                     or mixed_shared_geo_direct
                     or ring_shared_geo_direct
@@ -3960,6 +4100,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             if not (
                 mixed_v2_direct
                 or coaxial_swept_v3_direct
+                or swept_hex_shared_geo_direct
                 or pure_prism_shared_geo_direct
                 or mixed_shared_geo_direct
                 or ring_shared_geo_direct
@@ -4229,6 +4370,48 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                     geometry_name=box_geom.geometry_name,
                     requested_direction=pure_prism_options.sweep_direction,
                 )
+            elif swept_hex_shared_geo_direct:
+                box_geom = geometries[0]
+                assert isinstance(box_geom, Box)
+                box_dims = tuple(float(v) for v in box_geom.size)
+                default_thin_axis = int(np.argmin(np.asarray(box_dims, dtype=np.float64)))
+                hex_policy = (
+                    "pyramid_to_tetrahedra"
+                    if resolved_transition_policy == "pyramid_to_tetrahedra"
+                    else "pure_hex"
+                )
+                build_mode = (
+                    "swept_hex_mixed_shared_domain"
+                    if hex_policy == "pyramid_to_tetrahedra"
+                    else "swept_hex_pure_shared_domain"
+                )
+                hex_options = _dc_replace(
+                    mesh_options,
+                    optimize=None,
+                    hmin=None if swept_inherited_defaults_adapted else mesh_options.hmin,
+                )
+                emit_progress_event(
+                    {
+                        "kind": "mesh_build_phase",
+                        "phase": "meshing",
+                        "message": f"Generating swept hexahedral ({hex_policy}) shared-domain mesh",
+                    }
+                )
+                mesh = generate_swept_hex_shared_domain_mesh(
+                    box_dims,
+                    hmax=effective_hmax,
+                    n_layers=int(hex_options.through_thickness_elements or 1),
+                    airbox=airbox,
+                    thin_axis=default_thin_axis,
+                    order=hints.order,
+                    distribution=hex_options.through_thickness_distribution or "fixed",
+                    element_ratio=float(hex_options.through_thickness_element_ratio or 1.0),
+                    symmetric=bool(hex_options.through_thickness_symmetric),
+                    transition_policy=hex_policy,
+                    options=hex_options,
+                    geometry_name=box_geom.geometry_name,
+                    requested_direction=hex_options.sweep_direction,
+                )
             elif single_geometry_occ_direct:
                 build_mode = (
                     "single_geometry_geo_mixed"
@@ -4287,12 +4470,21 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                         )
                     )
                 )
+                effective_single_options = (
+                    _dc_replace(
+                        mesh_options,
+                        optimize=None,
+                        hmin=None if swept_inherited_defaults_adapted else mesh_options.hmin,
+                    )
+                    if mixed_shared_geo_direct and swept_inherited_defaults_adapted
+                    else mesh_options
+                )
                 mesh = generate_mesh(
                     geometries[0],
                     hmax=effective_hmax,
                     order=hints.order,
                     airbox=airbox,
-                    options=mesh_options,
+                    options=effective_single_options,
                 )
             else:
                 # Decide between native OCC-conformal pipeline or single-pass STL pipeline
@@ -4801,7 +4993,24 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                 result.algorithm_3d_fallback_reason if result is not None else None
             ),
             magnetic_submesh_signatures=magnetic_submesh_signatures,
+            object_regions=object_regions,
         )
+        if swept_inherited_defaults_adapted:
+            from ._mesh_targets import MeshOperationStatus
+
+            report = _dc_replace(
+                report,
+                operation_statuses=[
+                    *report.operation_statuses,
+                    MeshOperationStatus(
+                        kind="swept_inherited_defaults_adapted",
+                        scope="global",
+                        requested=True,
+                        status="applied",
+                        reason="inherited tetrahedral optimizer/hmin skipped for swept topology",
+                    ),
+                ],
+            )
         if classified_mesh.mixed_layer_topology_certificate is not None:
             certificate_payload = classified_mesh.mixed_layer_topology_certificate.to_dict()
             schema_version = certificate_payload.get("schema_version")

@@ -34,6 +34,12 @@ pub fn fem_native_indexed_geometry_sha256(
             FemCellTypeIR::Prism6 => 2,
             FemCellTypeIR::Pyramid5 => 3,
             FemCellTypeIR::Hex8 => 4,
+            FemCellTypeIR::Tet10 => {
+                return Err(
+                    "canonical native indexed geometry projection is P1-only; Tet10 cells are not supported"
+                        .into(),
+                );
+            }
         };
         record[1..=cell_nodes.len()].copy_from_slice(cell_nodes);
         records.push(record);

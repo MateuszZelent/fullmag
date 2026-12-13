@@ -5201,7 +5201,7 @@ fn fem_accumulate_cell_nodal_moment_weights(
             }
             Some(())
         }
-        fullmag_ir::FemCellTypeIR::Hex8 => None,
+        fullmag_ir::FemCellTypeIR::Hex8 | fullmag_ir::FemCellTypeIR::Tet10 => None,
     }
 }
 

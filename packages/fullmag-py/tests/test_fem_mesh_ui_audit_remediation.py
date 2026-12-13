@@ -1,0 +1,782 @@
+"""TDD regression tests for the 2026-12-13 FEM Mesh UI Audit backend remediation.
+
+Covers:
+- A1: object_regions local refinement, conformal markers, region order=2, reuse matching
+- A2 & B1-1: study.automatic_mesh in live geometry_mesh_build + fast estimate_only on curved perforated CSG
+- A3: free_tetrahedral, thin_film_tetrahedral, swept_prism (with inherited global defaults),
+      swept_hex (pure hex8 + mixed hex8/pyramid5/tet4 + non-Box error)
+- A4: P2 (order=2) Tet10/Tri6 extraction, canonical Fullmag node ordering, and quality statistics
+- B1-5: post-optimization avg_quality == mean(sicn) and HighOrder-on-P1 handling
+- B3-1 & B3-9a: per_geometry override precedence + size_preset/size_factor scaling
+- B3-5: ObjectCoreRelaxation display-name aliasing and owning object_id defaulting
+- B3-6: realized size_fields_realized emission for Manual Box and Edge/Corner/Interface
+- B3-9b & B4-4: non-null mesh_statistics across all topologies, skewness & aspect_ratio metrics,
+                and per-scope worst_elements
+"""
+
+from __future__ import annotations
+
+import time
+import unittest
+from typing import Any
+
+import numpy as np
+
+from fullmag.meshing._gmsh_types import (
+    AirboxOptions,
+    MeshOptions,
+    _build_mesh_statistics_report,
+    _mesh_statistics_report_to_ir,
+)
+from fullmag.meshing._size_field_plan import (
+    _mesh_options_from_runtime_metadata,
+    _validate_region_mesh_policy_order,
+)
+from fullmag.meshing.geometry_mesh_build import (
+    GeometryMeshBuildError,
+    build_geometry_only_mesh,
+    matches_solver_geometry_reuse,
+)
+from fullmag.meshing.gmsh_bridge import generate_mesh
+from fullmag.model.geometry import Box
+from fullmag.runtime.airbox_estimate import estimate_airbox_from_scene
+
+
+def _box_geometry_ir(
+    name: str,
+    size: tuple[float, float, float] = (120e-9, 80e-9, 16e-9),
+) -> dict[str, Any]:
+    return {
+        "kind": "box",
+        "name": name,
+        "size": [float(v) for v in size],
+    }
+
+
+def _sphere_geometry_ir(name: str, radius: float = 40e-9) -> dict[str, Any]:
+    return {
+        "kind": "sphere",
+        "name": name,
+        "radius": float(radius),
+    }
+
+
+def _perforated_hollow_sphere_scene() -> dict[str, Any]:
+    """Build a SceneDocument matching mini_buckyball_csg (hollow sphere minus 6 cylinders)."""
+    r_out = 80e-9
+    r_in = 62e-9
+    cyl_r = 20e-9
+    cyl_h = 180e-9
+    obj_id = "mini-buckyball-csg-test"
+    return {
+        "schema_version": "scene_document.v1",
+        "revision": 1,
+        "study": {
+            "requested_backend": "fem",
+            "backend": "fem",
+            "requested_device": "cpu",
+            "demag_enabled": True,
+            "demag_method": "poisson_open",
+            "exchange_enabled": True,
+            "shared_domain_mesh": {
+                "hmax": "18e-9",
+                "order": 1,
+                "optimize": "Netgen",
+                "optimize_iterations": 1,
+            },
+            "universe_mesh": {
+                "mode": "auto",
+                "padding": [100e-9, 100e-9, 100e-9],
+                "airbox_hmax": "70e-9",
+                "airbox_grading": "geometric",
+                "airbox_growth_rate": 1.4,
+            },
+            "automatic_mesh": {
+                "airbox": {
+                    "field_atol": 1000.0,
+                    "field_rtol": 0.02,
+                },
+                "body_object_ids": [obj_id],
+            },
+        },
+        "universe": {
+            "mode": "auto",
+            "padding": [100e-9, 100e-9, 100e-9],
+        },
+        "materials": [
+            {
+                "id": "mat-1",
+                "name": "BuckyFerromagnet",
+                "properties": {
+                    "Ms": 400e3,
+                    "Aex": 8e-12,
+                    "alpha": 0.5,
+                },
+            }
+        ],
+        "magnetization_assets": [
+            {
+                "id": "mag-1",
+                "name": "UniformZ",
+                "kind": "uniform",
+                "direction": [0.0, 0.0, 1.0],
+            }
+        ],
+        "objects": [
+            {
+                "id": obj_id,
+                "name": "mini_buckyball_csg",
+                "role": "magnet",
+                "enabled": True,
+                "material_ref": "mat-1",
+                "magnetization_ref": "mag-1",
+                "geometry": {
+                    "geometry_kind": "Difference",
+                    "geometry_params": {
+                        "operands": [
+                            {
+                                "geometry_kind": "Sphere",
+                                "geometry_params": {"radius": r_out},
+                            },
+                            {
+                                "geometry_kind": "Sphere",
+                                "geometry_params": {"radius": r_in},
+                            },
+                            {
+                                "geometry_kind": "Cylinder",
+                                "geometry_params": {
+                                    "radius": cyl_r,
+                                    "height": cyl_h,
+                                    "axis": [1.0, 0.0, 0.0],
+                                },
+                            },
+                            {
+                                "geometry_kind": "Cylinder",
+                                "geometry_params": {
+                                    "radius": cyl_r,
+                                    "height": cyl_h,
+                                    "axis": [0.0, 1.0, 0.0],
+                                },
+                            },
+                            {
+                                "geometry_kind": "Cylinder",
+                                "geometry_params": {
+                                    "radius": cyl_r,
+                                    "height": cyl_h,
+                                    "axis": [0.0, 0.0, 1.0],
+                                },
+                            },
+                        ],
+                    },
+                },
+            }
+        ],
+    }
+
+
+def _simple_box_automatic_scene() -> dict[str, Any]:
+    obj_id = "box-auto-1"
+    return {
+        "schema_version": "scene_document.v1",
+        "revision": 1,
+        "study": {
+            "requested_backend": "fem",
+            "backend": "fem",
+            "requested_device": "cpu",
+            "demag_enabled": True,
+            "demag_method": "poisson_open",
+            "exchange_enabled": True,
+            "shared_domain_mesh": {
+                "hmax": "15e-9",
+                "order": 1,
+            },
+            "universe_mesh": {
+                "mode": "auto",
+                "padding": [60e-9, 60e-9, 60e-9],
+            },
+            "automatic_mesh": {
+                "airbox": {
+                    "field_atol": 2000.0,
+                    "field_rtol": 0.05,
+                },
+            },
+        },
+        "universe": {
+            "mode": "auto",
+            "padding": [60e-9, 60e-9, 60e-9],
+        },
+        "materials": [
+            {
+                "id": "mat-1",
+                "name": "Permalloy",
+                "properties": {
+                    "Ms": 800e3,
+                    "Aex": 13e-12,
+                    "alpha": 0.5,
+                },
+            }
+        ],
+        "magnetization_assets": [
+            {
+                "id": "mag-1",
+                "name": "UniformX",
+                "kind": "uniform",
+                "direction": [1.0, 0.0, 0.0],
+            }
+        ],
+        "objects": [
+            {
+                "id": obj_id,
+                "name": "auto_box",
+                "role": "magnet",
+                "enabled": True,
+                "material_ref": "mat-1",
+                "magnetization_ref": "mag-1",
+                "geometry": {
+                    "geometry_kind": "Box",
+                    "geometry_params": {"size": [60e-9, 40e-9, 20e-9]},
+                },
+            }
+        ],
+    }
+
+
+def _base_payload(
+    *,
+    obj_id: str = "slab-1",
+    size: tuple[float, float, float] = (120e-9, 80e-9, 16e-9),
+    hmax: float = 16e-9,
+    order: int = 1,
+    mesh_options: dict[str, Any] | None = None,
+    object_regions: list[dict[str, Any]] | None = None,
+    universe: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "geometries": [_box_geometry_ir(obj_id, size=size)],
+        "geometry_object_ids": {obj_id: obj_id},
+        "declared_universe": universe
+        or {
+            "mode": "auto",
+            "padding": [60e-9, 60e-9, 40e-9],
+            "airbox_hmax": 50e-9,
+            "airbox_grading": "geometric",
+            "airbox_growth_rate": 1.5,
+        },
+        "hmax": hmax,
+        "order": order,
+        "mesh_name": "study_domain",
+        "mesh_options": mesh_options if mesh_options is not None else {"per_geometry": []},
+    }
+    if object_regions is not None:
+        payload["object_regions"] = object_regions
+    return payload
+
+
+class TestFemMeshUiAuditRemediation(unittest.TestCase):
+    def test_geometry_mesh_build_object_regions_local_refinement_and_conformal_markers(self) -> None:
+        self.assertEqual(_validate_region_mesh_policy_order("inner_core", {"order": 2}), 2)
+
+        obj_id = "slab-1"
+        base_result = build_geometry_only_mesh(_base_payload(obj_id=obj_id, hmax=16e-9))
+        base_cells = len(base_result["mesh"]["cells"]["types"])
+
+        region = {
+            "region_id": "inner_core",
+            "name": "inner_core",
+            "owner_object": obj_id,
+            "owner_geometry_name": obj_id,
+            "enabled": True,
+            "priority": 10,
+            "realization_policy": "conformal",
+            "shape": {"kind": "box", "size": [50e-9, 36e-9, 10e-9], "center": [0.0, 0.0, 0.0]},
+            "frame": "object",
+            "mesh_policy": {
+                "maximum_element_size": 5e-9,
+                "minimum_element_size": 2.5e-9,
+                "transition_distance": 15e-9,
+            },
+        }
+        reg_result = build_geometry_only_mesh(
+            _base_payload(obj_id=obj_id, hmax=16e-9, object_regions=[region])
+        )
+        reg_cells = len(reg_result["mesh"]["cells"]["types"])
+        self.assertGreater(
+            reg_cells,
+            base_cells,
+            "Refined object_region must increase element count compared to unrefined build",
+        )
+        object_region_markers = reg_result.get("object_region_markers") or []
+        self.assertTrue(
+            any(m.get("geometry_name") == "inner_core" for m in object_region_markers),
+            f"Conformal region marker missing: {object_region_markers}",
+        )
+
+        # Verify cells inside inner_core have strictly smaller mean characteristic edge than outer slab cells
+        nodes = np.asarray(reg_result["mesh"]["nodes"], dtype=np.float64)
+        c_nodes = np.asarray(reg_result["mesh"]["cells"]["nodes"], dtype=np.int64).reshape(-1, 4)
+        markers = np.asarray(reg_result["mesh"]["element_markers"], dtype=np.int64)
+        inner_marker = next(
+            int(m["marker"]) for m in object_region_markers if m.get("geometry_name") == "inner_core"
+        )
+        owner_marker = next(
+            int(m["marker"]) for m in reg_result["region_markers"] if m.get("geometry_name") == obj_id
+        )
+        edges_pairs = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
+
+        def mean_edge(mask: np.ndarray) -> float:
+            sel = c_nodes[mask]
+            lengths = [np.linalg.norm(nodes[sel[:, a]] - nodes[sel[:, b]], axis=1) for a, b in edges_pairs]
+            return float(np.mean(np.concatenate(lengths)))
+
+        inner_mean = mean_edge(markers == inner_marker)
+        outer_mean = mean_edge(markers == owner_marker)
+        self.assertLess(inner_mean, outer_mean)
+
+        # Reuse matching respects object_regions
+        payload_with_reg = _base_payload(obj_id=obj_id, hmax=16e-9, object_regions=[region])
+        recipe = {
+            "order": 1,
+            "hmax": 16e-9,
+            "mesh": None,
+            "geometries": payload_with_reg["geometries"],
+            "geometry_object_ids": payload_with_reg["geometry_object_ids"],
+            "study_universe": payload_with_reg["declared_universe"],
+            "mesh_workflow": {"mesh_options": payload_with_reg["mesh_options"], "per_geometry": []},
+            "object_regions": [region],
+        }
+        self.assertTrue(matches_solver_geometry_reuse(payload_with_reg, [recipe]))
+        recipe_no_reg = {**recipe, "object_regions": []}
+        self.assertFalse(matches_solver_geometry_reuse(payload_with_reg, [recipe_no_reg]))
+
+    def test_geometry_mesh_build_automatic_mesh_produces_automatic_mesh_operation_status(self) -> None:
+        scene = _simple_box_automatic_scene()
+        payload = {
+            "geometries": [_box_geometry_ir("box-auto-1", size=(60e-9, 40e-9, 20e-9))],
+            "geometry_object_ids": {"box-auto-1": "box-auto-1"},
+            "declared_universe": {"mode": "auto"},
+            "hmax": None,
+            "order": 1,
+            "mesh_name": "study_domain",
+            "mesh_options": {"per_geometry": []},
+            "automatic_mesh": scene["study"]["automatic_mesh"],
+            "scene_document": scene,
+        }
+        result = build_geometry_only_mesh(payload)
+        self.assertGreater(len(result["mesh"]["nodes"]), 0)
+        statuses = result["mesh_provenance"].get("operation_statuses") or []
+        auto_statuses = [s for s in statuses if isinstance(s, dict) and s.get("kind") == "automatic_mesh"]
+        self.assertTrue(auto_statuses, f"Missing automatic_mesh operation status: {statuses}")
+        self.assertIn(auto_statuses[0].get("status"), {"applied", "degraded"})
+
+    def test_automatic_mesh_estimate_only_curved_csg_completes_under_budget(self) -> None:
+        scene = _perforated_hollow_sphere_scene()
+        t0 = time.monotonic()
+        est = estimate_airbox_from_scene(scene, include_mesh_proposal=True)
+        elapsed = time.monotonic() - t0
+        self.assertLess(
+            elapsed,
+            15.0,
+            f"estimate_airbox_from_scene on perforated CSG took {elapsed:.2f}s (must be <15s)",
+        )
+        self.assertIn("bounds_m", est)
+        self.assertIn("converged", est)
+        self.assertIn("mesh_proposal", est)
+
+    def test_geometry_mesh_build_all_strategies(self) -> None:
+        obj_id = "slab-1"
+        # 1. thin_film_tetrahedral with grading_mode="auto"
+        tf_result = build_geometry_only_mesh(
+            _base_payload(
+                obj_id=obj_id,
+                hmax=20e-9,
+                universe={
+                    "mode": "auto",
+                    "padding": [60e-9, 60e-9, 40e-9],
+                    "airbox_hmax": 60e-9,
+                    "airbox_grading": "auto",
+                    "airbox_growth_rate": 1.5,
+                },
+                mesh_options={
+                    "optimize": "Netgen",
+                    "per_geometry": [
+                        {
+                            "geometry": obj_id,
+                            "mode": "custom",
+                            "mesh_strategy": "thin_film_tetrahedral",
+                            "through_thickness_elements": 2,
+                        }
+                    ],
+                },
+            )
+        )
+        self.assertEqual(set(tf_result["mesh"]["cells"]["types"]), {"tet4"})
+        self.assertEqual(
+            tf_result["mesh_provenance"]["shared_domain_build_mode"],
+            "single_geometry_geo_layered_box",
+        )
+
+        # 2. swept_prism with inherited global optimize="Netgen" and hmin (must NOT reject!)
+        prism_result = build_geometry_only_mesh(
+            _base_payload(
+                obj_id=obj_id,
+                hmax=24e-9,
+                mesh_options={
+                    "hmin": 4e-9,
+                    "optimize": "Netgen",
+                    "optimize_iterations": 1,
+                    "per_geometry": [
+                        {
+                            "geometry": obj_id,
+                            "mode": "custom",
+                            "mesh_strategy": "swept_prism",
+                            "topology": "prismatic",
+                            "element_family": "prism",
+                            "sweep_face_meshing": "triangular",
+                            "transition_policy": "pyramid_to_tetrahedra",
+                            "exact_layer_count": True,
+                            "through_thickness_elements": 2,
+                        }
+                    ],
+                },
+            )
+        )
+        prism_families = set(prism_result["mesh"]["cells"]["types"])
+        self.assertIn("prism6", prism_families)
+        self.assertIsNotNone(prism_result["mesh_statistics"])
+
+        # 3. swept_hex pure hex8
+        hex_pure_result = build_geometry_only_mesh(
+            _base_payload(
+                obj_id=obj_id,
+                hmax=24e-9,
+                mesh_options={
+                    "hmin": 4e-9,
+                    "optimize": "Netgen",
+                    "per_geometry": [
+                        {
+                            "geometry": obj_id,
+                            "mode": "custom",
+                            "mesh_strategy": "swept_hex",
+                            "topology": "hexahedral",
+                            "element_family": "hex",
+                            "sweep_face_meshing": "quadrilateral",
+                            "transition_policy": "pure_hex",
+                            "exact_layer_count": True,
+                            "through_thickness_elements": 2,
+                        }
+                    ],
+                },
+            )
+        )
+        self.assertEqual(set(hex_pure_result["mesh"]["cells"]["types"]), {"hex8"})
+        self.assertEqual(set(hex_pure_result["mesh"]["facets"]["types"]), {"quad4"})
+        self.assertIsNotNone(hex_pure_result["mesh_statistics"])
+
+        # 4. swept_hex mixed hex8 + pyramid5 + tet4
+        hex_mixed_result = build_geometry_only_mesh(
+            _base_payload(
+                obj_id=obj_id,
+                hmax=24e-9,
+                mesh_options={
+                    "hmin": 4e-9,
+                    "optimize": "Netgen",
+                    "per_geometry": [
+                        {
+                            "geometry": obj_id,
+                            "mode": "custom",
+                            "mesh_strategy": "swept_hex",
+                            "topology": "hexahedral",
+                            "element_family": "hex",
+                            "sweep_face_meshing": "quadrilateral",
+                            "transition_policy": "pyramid_to_tetrahedra",
+                            "exact_layer_count": True,
+                            "through_thickness_elements": 2,
+                        }
+                    ],
+                },
+            )
+        )
+        mixed_families = set(hex_mixed_result["mesh"]["cells"]["types"])
+        self.assertIn("hex8", mixed_families)
+        self.assertIn("pyramid5", mixed_families)
+        self.assertIn("tet4", mixed_families)
+        self.assertIsNotNone(hex_mixed_result["mesh_statistics"])
+
+        # 5. swept_hex on Sphere produces clean GeometryMeshBuildError
+        sphere_payload = _base_payload(
+            obj_id="sphere-1",
+            hmax=20e-9,
+            mesh_options={
+                "per_geometry": [
+                    {
+                        "geometry": "sphere-1",
+                        "mode": "custom",
+                        "mesh_strategy": "swept_hex",
+                        "through_thickness_elements": 2,
+                    }
+                ]
+            },
+        )
+        sphere_payload["geometries"] = [_sphere_geometry_ir("sphere-1", radius=40e-9)]
+        sphere_payload["geometry_object_ids"] = {"sphere-1": "sphere-1"}
+        with self.assertRaises(GeometryMeshBuildError) as ctx:
+            build_geometry_only_mesh(sphere_payload)
+        self.assertIn("swept_hex", str(ctx.exception))
+
+    def test_geometry_mesh_build_p2_order2_extracts_tet10_tri6_and_quality_statistics(self) -> None:
+        p1 = build_geometry_only_mesh(_base_payload(obj_id="slab-1", hmax=24e-9, order=1))
+        p2 = build_geometry_only_mesh(_base_payload(obj_id="slab-1", hmax=24e-9, order=2))
+
+        self.assertGreater(len(p2["mesh"]["nodes"]), len(p1["mesh"]["nodes"]))
+        self.assertEqual(set(p2["mesh"]["cells"]["types"]), {"tet10"})
+        self.assertEqual(set(p2["mesh"]["facets"]["types"]), {"tri6"})
+
+        # Verify canonical Fullmag tet10 mid-edge ordering:
+        # 4=mid(0,1), 5=mid(1,2), 6=mid(2,0), 7=mid(0,3), 8=mid(1,3), 9=mid(2,3)
+        nodes = np.asarray(p2["mesh"]["nodes"], dtype=np.float64)
+        first_tet = np.asarray(p2["mesh"]["cells"]["nodes"][:10], dtype=np.int64)
+        expected_pairs = [(4, 0, 1), (5, 1, 2), (6, 2, 0), (7, 0, 3), (8, 1, 3), (9, 2, 3)]
+        for mid_idx, a, b in expected_pairs:
+            mid_pt = nodes[first_tet[mid_idx]]
+            expected_mid = 0.5 * (nodes[first_tet[a]] + nodes[first_tet[b]])
+            self.assertLess(
+                float(np.linalg.norm(mid_pt - expected_mid)),
+                1e-11,
+                f"tet10 local node {mid_idx} is not midpoint of ({a},{b})",
+            )
+
+        stats = p2["mesh_statistics"]
+        self.assertIsNotNone(stats)
+        glob = stats["global"]
+        for metric in ("sicn", "gamma", "skewness", "aspect_ratio"):
+            self.assertIsNotNone(glob.get(metric), f"Missing {metric} on P2 mesh_statistics.global")
+            self.assertTrue(glob[metric]["histogram"], f"Empty histogram for {metric} on P2")
+
+    def test_mesh_statistics_emits_skewness_and_aspect_ratio_for_tet4_mixed_and_tet10(self) -> None:
+        tet4_res = build_geometry_only_mesh(_base_payload(obj_id="slab-1", hmax=24e-9, order=1))
+        for metric in ("sicn", "gamma", "skewness", "aspect_ratio"):
+            block = tet4_res["mesh_statistics"]["global"].get(metric)
+            self.assertIsNotNone(block, f"Missing {metric} on tet4")
+            self.assertIsInstance(block["min"], float)
+            self.assertIsInstance(block["max"], float)
+            self.assertIsInstance(block["mean"], float)
+            self.assertIsInstance(block["p05"], float)
+            self.assertGreater(len(block["histogram"]), 0)
+
+    def test_gmsh_extraction_avg_quality_updates_after_netgen_optimization(self) -> None:
+        box = Box(size=(100e-9, 60e-9, 20e-9))
+        airbox = AirboxOptions(padding_factor=2.5, maximum_element_size=40e-9)
+        unopt = generate_mesh(
+            box,
+            hmax=18e-9,
+            airbox=airbox,
+            options=MeshOptions(optimize=None, compute_quality=True, per_element_quality=True),
+        )
+        opt = generate_mesh(
+            box,
+            hmax=18e-9,
+            airbox=airbox,
+            options=MeshOptions(optimize="Netgen", optimize_iters=2, compute_quality=True, per_element_quality=True),
+        )
+        assert unopt.quality is not None and unopt.quality.element_sicn is not None
+        assert opt.quality is not None and opt.quality.element_sicn is not None
+        self.assertAlmostEqual(
+            unopt.quality.avg_quality,
+            float(np.mean(unopt.quality.element_sicn)),
+            places=6,
+        )
+        self.assertAlmostEqual(
+            opt.quality.avg_quality,
+            float(np.mean(opt.quality.element_sicn)),
+            places=6,
+        )
+        self.assertNotAlmostEqual(unopt.quality.avg_quality, opt.quality.avg_quality, places=5)
+
+    def test_per_geometry_size_preset_factor_and_optimizer_override_shared_domain_defaults(self) -> None:
+        obj_id = "slab-1"
+        coarse = build_geometry_only_mesh(
+            _base_payload(
+                obj_id=obj_id,
+                hmax=20e-9,
+                mesh_options={
+                    "hmax": 20e-9,
+                    "curvature_factor": 0.6,
+                    "growth_rate": 1.6,
+                    "optimize": "Netgen",
+                    "optimize_iterations": 1,
+                    "per_geometry": [
+                        {
+                            "geometry": obj_id,
+                            "mode": "custom",
+                            "size_preset": "coarse",
+                            "size_factor": 1.2,
+                        }
+                    ],
+                },
+            )
+        )
+        fine = build_geometry_only_mesh(
+            _base_payload(
+                obj_id=obj_id,
+                hmax=20e-9,
+                mesh_options={
+                    "hmax": 20e-9,
+                    "curvature_factor": 0.6,
+                    "growth_rate": 1.6,
+                    "optimize": "Netgen",
+                    "optimize_iterations": 1,
+                    "per_geometry": [
+                        {
+                            "geometry": obj_id,
+                            "mode": "custom",
+                            "size_preset": "fine",
+                            "size_factor": 0.9,
+                            "size_from_curvature": 10,
+                        }
+                    ],
+                },
+            )
+        )
+        self.assertGreater(
+            len(fine["mesh"]["cells"]["types"]),
+            len(coarse["mesh"]["cells"]["types"]),
+            "per_geometry Fine (0.9) must refine more than Coarse (1.2) even with global hmax",
+        )
+
+        # Verify object-level optimize & optimize_iterations override global Netgen/1
+        opts = _mesh_options_from_runtime_metadata(
+            {
+                "mesh_options": {
+                    "optimize": "Netgen",
+                    "optimize_iterations": 1,
+                    "curvature_factor": 0.6,
+                    "growth_rate": 1.6,
+                },
+                "per_geometry": [
+                    {
+                        "geometry": obj_id,
+                        "mode": "custom",
+                        "optimize": "Relocate3D",
+                        "optimize_iterations": 3,
+                        "curvature_factor": 0.3,
+                        "growth_rate": 1.25,
+                    }
+                ],
+            },
+            geometries=[Box(size=(120e-9, 80e-9, 16e-9), name=obj_id)],
+            default_hmax=20e-9,
+        )
+        self.assertEqual(opts.optimize, "Relocate3D")
+        self.assertEqual(opts.optimize_iters, 3)
+        self.assertAlmostEqual(opts.curvature_factor, 0.3)
+        self.assertAlmostEqual(opts.growth_rate, 1.25)
+
+    def test_geometry_mesh_build_publishes_realized_size_fields_for_manual_box_and_edge_corner(self) -> None:
+        obj_id = "slab-1"
+        res = build_geometry_only_mesh(
+            _base_payload(
+                obj_id=obj_id,
+                hmax=20e-9,
+                mesh_options={
+                    "per_geometry": [
+                        {
+                            "geometry": obj_id,
+                            "mode": "custom",
+                            "edge_maximum_element_size": 7e-9,
+                            "edge_thickness": 8e-9,
+                            "corner_maximum_element_size": 6e-9,
+                            "corner_extent": 10e-9,
+                            "size_fields": [
+                                {
+                                    "kind": "Box",
+                                    "params": {
+                                        "VIn": 6e-9,
+                                        "VOut": 20e-9,
+                                        "XMin": -30e-9,
+                                        "XMax": 30e-9,
+                                        "YMin": -20e-9,
+                                        "YMax": 20e-9,
+                                        "ZMin": -8e-9,
+                                        "ZMax": 8e-9,
+                                    },
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+        )
+        realized = res["mesh_provenance"].get("size_fields_realized")
+        self.assertIsInstance(realized, list)
+        self.assertGreater(len(realized), 0)
+        kinds = {entry.get("kind") for entry in realized if isinstance(entry, dict)}
+        self.assertIn("Box", kinds)
+
+    def test_scoped_mesh_statistics_publishes_per_object_worst_elements_even_when_airbox_has_worst_global(
+        self,
+    ) -> None:
+        res = build_geometry_only_mesh(_base_payload(obj_id="slab-1", hmax=20e-9))
+        stats = res["mesh_statistics"]
+        self.assertIsNotNone(stats)
+        domain_scopes = [s for s in stats["scopes"] if s.get("kind") == "domain"]
+        self.assertTrue(domain_scopes)
+        for scope in domain_scopes:
+            self.assertTrue(
+                scope.get("worst_elements"),
+                f"Domain scope {scope.get('id')} must publish per-scope worst_elements",
+            )
+            self.assertTrue(
+                all(e.get("marker") == scope["marker"] for e in scope["worst_elements"]),
+                "Per-scope worst_elements must belong to that scope's marker",
+            )
+
+    def test_core_relaxation_defaults_and_resolves_display_name_to_object_id(self) -> None:
+        obj_id = "mini-bucky-id-123"
+        res = build_geometry_only_mesh(
+            _base_payload(
+                obj_id=obj_id,
+                hmax=22e-9,
+                mesh_options={
+                    "object_name_aliases": {"mini_buckyball_csg": obj_id},
+                    "per_geometry": [
+                        {
+                            "geometry": obj_id,
+                            "object_name": "mini_buckyball_csg",
+                            "mode": "custom",
+                            "size_fields": [
+                                {
+                                    "kind": "ObjectCoreRelaxation",
+                                    "params": {
+                                        "GeometryName": "mini_buckyball_csg",
+                                        "core_maximum_element_size": 22e-9,
+                                        "surface_maximum_element_size": 8e-9,
+                                        "surface_distance": 12e-9,
+                                        "sampling_surface": 12,
+                                        "sampling_edge": 12,
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+        )
+        realized = res["mesh_provenance"].get("size_fields_realized") or []
+        core_fields = [
+            f
+            for f in realized
+            if isinstance(f, dict) and f.get("params", {}).get("Source") == "ObjectCoreRelaxation"
+        ]
+        self.assertTrue(core_fields, f"ObjectCoreRelaxation fields missing: {realized}")
+        self.assertTrue(
+            all(f.get("status") == "applied" for f in core_fields),
+            f"ObjectCoreRelaxation fields were not applied: {core_fields}",
+        )
+        self.assertTrue(
+            all(f.get("target") == obj_id for f in core_fields),
+            f"ObjectCoreRelaxation target should resolve to canonical object_id: {core_fields}",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

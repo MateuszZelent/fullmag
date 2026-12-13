@@ -1185,6 +1185,20 @@ pub struct ScriptBuilderPerGeometryMeshState {
     pub transition_distance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition_growth: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_layer_thickness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_layer_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_layer_stretching: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_layer_target_surface_selectors: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_layer_target_surface_tags: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_layer_target_curve_selectors: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_layer_target_curve_tags: Vec<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub size_fields: Vec<ScriptBuilderMeshSizeFieldState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1246,6 +1260,13 @@ impl Default for ScriptBuilderPerGeometryMeshState {
             corner_transition_distance: None,
             transition_distance: None,
             transition_growth: None,
+            boundary_layer_thickness: None,
+            boundary_layer_count: None,
+            boundary_layer_stretching: None,
+            boundary_layer_target_surface_selectors: Vec::new(),
+            boundary_layer_target_surface_tags: Vec::new(),
+            boundary_layer_target_curve_selectors: Vec::new(),
+            boundary_layer_target_curve_tags: Vec::new(),
             size_fields: Vec::new(),
             operations: Vec::new(),
             build_requested: false,

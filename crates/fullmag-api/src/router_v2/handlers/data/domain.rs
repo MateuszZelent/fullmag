@@ -1663,6 +1663,7 @@ fn fem_element_type(mesh: &fullmag_runner::FemMeshPayload) -> Option<String> {
     Some(
         match first {
             fullmag_ir::FemCellTypeIR::Tet4 => "tetrahedron",
+            fullmag_ir::FemCellTypeIR::Tet10 => "tetrahedron_p2",
             fullmag_ir::FemCellTypeIR::Prism6 => "prism",
             fullmag_ir::FemCellTypeIR::Pyramid5 => "pyramid",
             fullmag_ir::FemCellTypeIR::Hex8 => "hexahedron",

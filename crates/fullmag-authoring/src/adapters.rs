@@ -1856,6 +1856,45 @@ fn geometry_mesh_override_value(mesh: &ScriptBuilderPerGeometryMeshState) -> Val
         "transition_growth".to_string(),
         serde_json::to_value(mesh.transition_growth).unwrap_or(Value::Null),
     );
+    if let Some(thickness) = mesh.boundary_layer_thickness.as_deref() {
+        map.insert(
+            "boundary_layer_thickness".to_string(),
+            parse_optional_text_f64(thickness),
+        );
+    }
+    if let Some(count) = mesh.boundary_layer_count {
+        map.insert("boundary_layer_count".to_string(), Value::from(count));
+    }
+    if let Some(stretching) = mesh.boundary_layer_stretching {
+        map.insert(
+            "boundary_layer_stretching".to_string(),
+            serde_json::to_value(stretching).unwrap_or(Value::Null),
+        );
+    }
+    if !mesh.boundary_layer_target_surface_selectors.is_empty() {
+        map.insert(
+            "boundary_layer_target_surface_selectors".to_string(),
+            Value::Array(mesh.boundary_layer_target_surface_selectors.clone()),
+        );
+    }
+    if !mesh.boundary_layer_target_surface_tags.is_empty() {
+        map.insert(
+            "boundary_layer_target_surface_tags".to_string(),
+            serde_json::to_value(&mesh.boundary_layer_target_surface_tags).unwrap_or(Value::Null),
+        );
+    }
+    if !mesh.boundary_layer_target_curve_selectors.is_empty() {
+        map.insert(
+            "boundary_layer_target_curve_selectors".to_string(),
+            Value::Array(mesh.boundary_layer_target_curve_selectors.clone()),
+        );
+    }
+    if !mesh.boundary_layer_target_curve_tags.is_empty() {
+        map.insert(
+            "boundary_layer_target_curve_tags".to_string(),
+            serde_json::to_value(&mesh.boundary_layer_target_curve_tags).unwrap_or(Value::Null),
+        );
+    }
     map.insert(
         "size_fields".to_string(),
         Value::Array(
@@ -3710,6 +3749,7 @@ mod tests {
                         params: serde_json::json!({ "iterations": 2 }),
                     }],
                     build_requested: true,
+                    ..Default::default()
                 }),
                 object_regions: vec![crate::SceneObjectRegion {
                     region_id: "flower:r1".to_string(),
@@ -3799,6 +3839,7 @@ mod tests {
                     size_fields: Vec::new(),
                     operations: Vec::new(),
                     build_requested: false,
+                    ..Default::default()
                 },
             }],
             field_drives: Vec::new(),

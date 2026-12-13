@@ -873,6 +873,9 @@ fn fem_active_physical_volume_m3(mesh: &MeshIR, mesh_parts: &[fullmag_ir::FemMes
             fullmag_ir::FemCellTypeIR::Tet4 if v.len() == 4 => {
                 tet4_volume_m3(&mesh.nodes, v[0], v[1], v[2], v[3])
             }
+            fullmag_ir::FemCellTypeIR::Tet10 if v.len() >= 4 => {
+                tet4_volume_m3(&mesh.nodes, v[0], v[1], v[2], v[3])
+            }
             fullmag_ir::FemCellTypeIR::Pyramid5 if v.len() == 5 => {
                 tet4_volume_m3(&mesh.nodes, v[0], v[1], v[2], v[4])
                     + tet4_volume_m3(&mesh.nodes, v[0], v[2], v[3], v[4])
