@@ -220,7 +220,10 @@ def _write_fixture(
         "goldstone_policy": "not_applicable_for_driven_2b",
         "source_rf_cos_a_per_m": RF_COS_A_PER_M,
         "source_rf_sin_a_per_m": RF_SIN_A_PER_M,
-        "parameters": {"arc_step_selector": [0]},
+        "parameters": {
+            "arc_step_selector": [0],
+            "modulation_q_grid": [[q, 0.0, 0.0] for q in q_radius],
+        },
         "periodic_pairs": [
             {"pair_id": "x_faces", "axis_hint": "x", "marker_a": a, "marker_b": b,
              "translation_m": [CELL_LENGTH_M, 0.0, 0.0]}
@@ -356,4 +359,55 @@ def test_checker_binds_both_periodic_boundary_pairs_to_one_signed_period(tmp_pat
         pairs[0]["marker_b"] = 240
     path.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="period"):
+        check_bloch_demag(artifact, source)
+
+
+@pytest.mark.parametrize("fault", ["gamma", "near", "swap", "reverse", "leading_pair", "demag_only"])
+def test_checker_distinguishes_near_gamma_bloch_sectors(tmp_path, fault):
+    artifact, source = _write_fixture(tmp_path)
+    path = artifact / "spectra.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    sectors = {row["modulation_q_rad_per_m"][0]: row["analysis"] for row in rows}
+    gamma, near = sectors[0.0], sectors[100.0]
+    if fault == "gamma":
+        near["multipliers"] = gamma["multipliers"]
+    elif fault == "near":
+        gamma["multipliers"] = near["multipliers"]
+    elif fault == "swap":
+        gamma["multipliers"], near["multipliers"] = near["multipliers"], gamma["multipliers"]
+    elif fault == "reverse":
+        near["multipliers"] = [[x, -y] for x, y in near["multipliers"]]
+    elif fault == "leading_pair":
+        near["multipliers"][:2] = gamma["multipliers"][:2]
+    else:
+        # Direct monodromy on the reference cell with exchange at Q=100 rad/m
+        # and only the Poisson derivative replaced by its Gamma value.
+        near["multipliers"] = [
+            [-0.8338942912319006, -0.382044630694246],
+            [-0.833894289637586, 0.38204463396161825],
+            [0.47513104881836066, 0.4066431081790647],
+            [0.47513043324269444, -0.4066437930538517],
+            [0.45707268671848467, -0.42591007595274943],
+            [0.4570720439368466, 0.4259107330297546],
+        ]
+
+    # Keep both the exponent and growth certificates consistent with the
+    # wrong operator so that only the independent complex spectrum can reject it.
+    for analysis in (gamma, near):
+        mu = np.log([complex(x, y) for x, y in analysis["multipliers"]]) * 13.9e9
+        analysis["exponents_per_s"] = [[z.real, z.imag] for z in mu]
+        analysis["max_growth_per_s"] = float(max(mu.real))
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="monodromy"):
+        check_bloch_demag(artifact, source)
+
+
+@pytest.mark.parametrize("wrong_q", [[0, 0, 0], [-100, 0, 0], [100, 1, 0], ["100", 0, 0], [100, 0]])
+def test_checker_binds_published_sectors_to_requested_grid(tmp_path, wrong_q):
+    artifact, source = _write_fixture(tmp_path)
+    path = artifact / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["parameters"]["modulation_q_grid"][1] = wrong_q
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="modulation"):
         check_bloch_demag(artifact, source)
