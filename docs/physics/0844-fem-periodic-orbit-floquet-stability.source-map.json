@@ -210,6 +210,7 @@
         "periodic-orbit-demag",
         "fem-orbit-field",
         "test-periodic-p2-demag",
+        "test-forced-bloch-demag-abi",
         "periodic-gamma-demag",
         "gamma-fresh-solve"
       ]
@@ -1212,6 +1213,24 @@
       "path": "packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py",
       "symbol": "test_checker_rejects_the_three_audited_demag_operator_scale_mutations",
       "responsibility": "Odrzuca skale demagnetyzacji 0, -1 i 2 oraz odchylenie częstotliwości przypiętego punktu źródłowego."
+    },
+    {
+      "id": "test-forced-bloch-demag-abi",
+      "path": "backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp",
+      "symbol": "void test_periodic_demag_branch_spectra",
+      "responsibility": "Wyznacza gałąź PALC z pełnego LLG i porównuje widma czterech sektorów z monodromią."
+    },
+    {
+      "id": "export-forced-bloch-demag",
+      "path": "examples/validation/export_fem_forced_2b_fixture.py",
+      "symbol": "render_fixture",
+      "responsibility": "Sprawdza siatkę, domknięcie orbity i monodromię przed zapisaniem danych testu ABI."
+    },
+    {
+      "id": "test-forced-bloch-demag-ci",
+      "path": "scripts/ci/run_fem_positive_mass_contract.py",
+      "symbol": "CONTRACT_PROFILES",
+      "responsibility": "Dołącza test ABI wymuszonej orbity do profilu MFEM/SLEPc i wymaga potwierdzenia po sprawdzeniu wszystkich sektorów."
     },
     {
       "id": "test-periodic-p2-demag",

@@ -951,6 +951,27 @@ stycznych po całym okresie. Linearyzacja w tym kroku dotyczy
 perturbacji wokół znalezionej orbity. Wynik referencyjny jest niezależny
 od macierzy Hilla i od przyjętej w solverze bazy Fouriera.
 
+Profil `floquet-modal-slepc` obejmuje też natywny test
+`fem_driven_orbit_abi_contract`. Zaczyna on od jednorodnego
+namagnesowania wzdłuż osi $z$ i rozwiązuje pełne LLG z obiema
+kwadraturami pompy aż do przekroczenia 14 GHz na gałęzi PALC.
+Z punktu 0 przy 13,9 GHz pobiera 32 fazy, sprawdza długość
+namagnesowania, ciągłość na szwie i zerowe próbki w powietrzu.
+Dopiero wtedy wywołuje rozwiązanie Hilla w czterech sektorach.
+Porównanie obejmuje wszystkie 24 mnożniki z powyższą tolerancją
+oraz ich związek z wykładnikami. Wymuszona orbita 2B nie może
+otrzymać certyfikatu Goldstone’a.
+
+Dane do testu można odtworzyć poleceniem
+`OPENBLAS_NUM_THREADS=1 python3 examples/validation/export_fem_forced_2b_fixture.py <plan> --check`,
+gdzie `<plan>` wskazuje `resolved_fem_orbit_plan.json` w grupie
+`nonlinear_frc.zarr` tego przykładu. Eksporter odczytuje geometrię
+i topologię siatki. Zanim zapisze stałe z referencji Pythona,
+niezależnie oblicza orbitę i monodromię. Nagłówek
+`backends/fem/tests/frequency_domain/forced_bloch_demag_fixture.hpp`
+zawiera siatkę i tabelę mnożników. Test natywny nie wczytuje
+próbek orbity ani widm z przebiegu CLI.
+
 Pierwszy pełny przebieg przeszedł na wersji `1fc06969ca11395bd1e37497c06e4275801651e2`.
 Wyniki w tabeli pochodzą z powtórzenia na wersji `a2cf038d17d40eca28c101799b9665cb36918f5d`
 w zarządzanym środowisku MFEM/SLEPc 12 grudnia 2026 r. Ponownie sprawdziliśmy
@@ -1078,6 +1099,9 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py` | `test_checker_distinguishes_near_gamma_bloch_sectors` | Odrzuca podmianę widma między Γ a małym Q, odwrócenie znaku Q oraz użycie samego Poissona z Γ. |
 | `packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py` | `test_checker_rejects_the_three_audited_demag_operator_scale_mutations` | Odrzuca niezależnie obliczone mutacje skali operatora 0, -1 i 2 oraz weryfikuje częstość punktu źródłowego. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `larmor_phase_vector_requires_connection_subtraction` | Sprawdza transport wektora fazowego z poprawnym i odwróconym znakiem koneksji oraz mnożniki przy dwóch kątach. |
+| `backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp` | `void test_periodic_demag_branch_spectra` | Wyznacza gałąź PALC z pełnego LLG i porównuje widma czterech sektorów z monodromią. |
+| `examples/validation/export_fem_forced_2b_fixture.py` | `render_fixture` | Sprawdza siatkę, domknięcie orbity i monodromię przed zapisaniem danych testu ABI. |
+| `scripts/ci/run_fem_positive_mass_contract.py` | `CONTRACT_PROFILES` | Dołącza test ABI wymuszonej orbity do profilu MFEM/SLEPc i wymaga potwierdzenia po sprawdzeniu wszystkich sektorów. |
 | `backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp` | `void test_periodic_demag_weak_form` | Sprawdza przyrost pola P1 i P2 z dokładnych całek elementowych dla Γ, małego Q i obu znaków Q. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `FloquetHillStatus solve_dense_spectrum` | Rozdziela sprzężone kopie dla niezerowego Q, weryfikuje pary na pierwotnym operatorze i sprawdza krotność wokół fazy 2C. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `near_gamma_preserves_signed_complex_bloch_exponents` | Sprawdza oba wykładniki dla analitycznego zespolonego pola przy małych dodatnich i ujemnych Q. |
