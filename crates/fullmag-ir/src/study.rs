@@ -2509,6 +2509,149 @@ fn get_default_dynamics() -> &'static DynamicsIR {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonlinearFemGpuStage {
+    ConservativeOrbit2A,
+    DrivenOrbit2B,
+    FloquetHill,
+}
+
+/// Classify the nonlinear FEM GPU stage shape shared by planning and runtime
+/// admission. Resolved mesh, precision, and source-orbit checks remain at the
+/// plan and execution boundaries.
+pub fn nonlinear_fem_gpu_stage(study: &StudyIR) -> Option<NonlinearFemGpuStage> {
+    match study {
+        StudyIR::NonlinearDispersion { orbit, .. }
+            if orbit.method == NonlinearOrbitMethodIR::HbmS2
+                && orbit.waveguide.is_none()
+                && orbit.auto_oscillator.is_none() =>
+        {
+            match orbit.regime {
+                NonlinearOrbitRegimeIR::ConservativeNnm if orbit.driven_response.is_none() => {
+                    Some(NonlinearFemGpuStage::ConservativeOrbit2A)
+                }
+                NonlinearOrbitRegimeIR::DrivenFrc if orbit.driven_response.is_some() => {
+                    Some(NonlinearFemGpuStage::DrivenOrbit2B)
+                }
+                _ => None,
+            }
+        }
+        StudyIR::FloquetStability { stability, .. }
+            if stability.orbit_method == Some(NonlinearOrbitMethodIR::HbmS2)
+                || (stability.orbit_method.is_none()
+                    && stability.modulation_q_grid.as_slice() == &[[0.0; 3]]) =>
+        {
+            Some(NonlinearFemGpuStage::FloquetHill)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod nonlinear_fem_gpu_stage_tests {
+    use super::*;
+
+    fn context() -> (DynamicsIR, SamplingIR) {
+        let problem = crate::ProblemIR::bootstrap_example();
+        match problem.study {
+            StudyIR::TimeEvolution {
+                dynamics, sampling, ..
+            } => (dynamics, sampling),
+            _ => unreachable!("bootstrap study must provide nonlinear-stage context"),
+        }
+    }
+
+    fn orbit_study(method: &str, regime: &str, driven: bool) -> StudyIR {
+        let (dynamics, sampling) = context();
+        let mut orbit = serde_json::json!({
+            "method": method,
+            "regime": regime,
+            "seed_angle_rad": 0.2,
+            "frequency_seed_rad_s": 1.0e9,
+            "harmonics": 1,
+            "output_phase_count": 3,
+            "llg_residual_rtol": 1.0e-8,
+        });
+        if driven {
+            orbit["driven_response"] = serde_json::json!({
+                "frequency_start_hz": 1.0e9,
+                "frequency_stop_hz": 1.1e9,
+                "excitation_field_a_per_m": [1.0, 0.0, 0.0],
+            });
+        }
+        let orbit = serde_json::from_value(orbit).unwrap();
+        StudyIR::NonlinearDispersion {
+            dynamics,
+            orbit,
+            sampling,
+        }
+    }
+
+    fn floquet_study(method: Option<&str>, q: [f64; 3]) -> StudyIR {
+        let (dynamics, sampling) = context();
+        let mut stability = serde_json::json!({
+            "orbit_stage_id": "orbit",
+            "modulation_q_grid": [q],
+        });
+        if let Some(method) = method {
+            stability["orbit_method"] = serde_json::json!(method);
+        }
+        let stability = serde_json::from_value(stability).unwrap();
+        StudyIR::FloquetStability {
+            dynamics,
+            stability,
+            sampling,
+        }
+    }
+
+    #[test]
+    fn nonlinear_gpu_stage_classifier_admits_2a_2b_and_hbm_q_but_rejects_2c_nep_and_tw() {
+        assert_eq!(
+            nonlinear_fem_gpu_stage(&orbit_study("hbm_s2", "conservative_nnm", false)),
+            Some(NonlinearFemGpuStage::ConservativeOrbit2A)
+        );
+        assert_eq!(
+            nonlinear_fem_gpu_stage(&orbit_study("hbm_s2", "driven_frc", true)),
+            Some(NonlinearFemGpuStage::DrivenOrbit2B)
+        );
+        assert_eq!(
+            nonlinear_fem_gpu_stage(&orbit_study("hbm_s2", "auto_oscillator", false)),
+            None
+        );
+        assert_eq!(
+            nonlinear_fem_gpu_stage(&orbit_study("tw_bloch_s2", "conservative_nnm", false)),
+            None
+        );
+        let (dynamics, sampling) = context();
+        let nep = StudyIR::DispersiveNep {
+            dynamics,
+            sampling,
+            nep: serde_json::from_value(serde_json::json!({
+                "frequency_min_hz": 1.0e9,
+                "frequency_max_hz": 2.0e9,
+            }))
+            .unwrap(),
+        };
+        assert_eq!(nonlinear_fem_gpu_stage(&nep), None);
+        assert_eq!(
+            nonlinear_fem_gpu_stage(&floquet_study(None, [0.0; 3])),
+            Some(NonlinearFemGpuStage::FloquetHill)
+        );
+        assert_eq!(
+            nonlinear_fem_gpu_stage(&floquet_study(None, [0.0, 0.0, 1.0])),
+            None
+        );
+        assert_eq!(
+            nonlinear_fem_gpu_stage(&floquet_study(Some("hbm_s2"), [0.0, 0.0, -1.0])),
+            Some(NonlinearFemGpuStage::FloquetHill)
+        );
+        assert_eq!(
+            nonlinear_fem_gpu_stage(&floquet_study(Some("tw_bloch_s2"), [0.0, 0.0, -1.0])),
+            None
+        );
+    }
+}
+
 impl StudyIR {
     pub(crate) fn validate_antenna_selection(&self, stages: &[crate::AntennaFieldSolveStageIR]) -> Result<(), String> {
         let Self::AntennaFieldSolve { selection: Some(selection), .. } = self else { return Ok(()) };

@@ -6,9 +6,24 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+int fem_driven_orbit_contract_main();
+int fem_driven_orbit_abi_contract_main();
+int fem_floquet_hill_contract_main(int, char **);
+
+namespace {
+int floquet()
+{
+    char name[] = "fem_floquet_hill_contract";
+    char *args[]{name, nullptr};
+    return fem_floquet_hill_contract_main(1, args);
+}
+
+} // namespace
+
 #if defined(FULLMAG_GPU_NONLINEAR_SUITE)
 int fem_gpu_orbit_field_main();
 int fem_gpu_harmonic_balance_main();
+int fem_gpu_driven_orbit_main();
 int fem_gpu_floquet_hill_main();
 
 namespace {
@@ -19,31 +34,25 @@ constexpr struct Case {
 } cases[]{
     {"orbit-field", fem_gpu_orbit_field_main},
     {"harmonic-balance", fem_gpu_harmonic_balance_main},
+    {"driven-orbit", fem_gpu_driven_orbit_main},
     {"floquet-hill", fem_gpu_floquet_hill_main},
+    {"cpu-driven-orbit", fem_driven_orbit_contract_main},
+    {"cpu-driven-abi", fem_driven_orbit_abi_contract_main},
+    {"cpu-floquet-hill", floquet},
 };
 #else
 int fem_conservative_orbit_contract_main();
 int fem_conservative_orbit_branch_contract_main();
 int fem_conservative_orbit_abi_contract_main();
-int fem_driven_orbit_contract_main();
-int fem_driven_orbit_abi_contract_main();
 int fem_autonomous_orbit_contract_main();
 int fem_autonomous_orbit_abi_contract_main();
 int fem_periodic_orbit_field_contract_main();
 int fem_waveguide_orbit_field_contract_main();
 int fem_waveguide_orbit_abi_contract_main();
-int fem_floquet_hill_contract_main(int, char **);
 int fem_dispersive_nep_contract_main();
 
 namespace {
 constexpr const char *suite = "fem-cpu-nonlinear";
-int floquet()
-{
-    char name[] = "fem_floquet_hill_contract";
-    char *args[]{name, nullptr};
-    return fem_floquet_hill_contract_main(1, args);
-}
-
 constexpr struct Case {
     const char *name;
     int (*run)();

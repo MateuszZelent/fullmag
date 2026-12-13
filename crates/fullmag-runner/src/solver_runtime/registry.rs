@@ -104,27 +104,16 @@ pub(crate) fn resolve_fem_nonlinear_orbit_runtime(
         _ => "nonlinear orbit",
     };
     let requested = crate::solver_runtime::selection::nonlinear_fem_device_request(problem)?;
-    let nonlinear_gpu_2a = matches!(&problem.study,
-        fullmag_ir::StudyIR::NonlinearDispersion { orbit, .. }
-            if orbit.method == fullmag_ir::NonlinearOrbitMethodIR::HbmS2
-                && orbit.regime == fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
-                && orbit.waveguide.is_none()
-                && orbit.driven_response.is_none()
-                && orbit.auto_oscillator.is_none());
-    let floquet_gpu_2a = matches!(&problem.study,
-        fullmag_ir::StudyIR::FloquetStability { stability, .. }
-            if stability.modulation_q_grid.as_slice() == &[[0.0; 3]]
-                && stability.orbit_method.is_none_or(|method|
-                    method == fullmag_ir::NonlinearOrbitMethodIR::HbmS2));
+    let gpu_stage = fullmag_ir::nonlinear_fem_gpu_stage(&problem.study);
+    let gpu_supported = gpu_stage.is_some();
     let gpu_requested = matches!(requested.as_str(), "gpu" | "cuda");
-    let gpu_supported = nonlinear_gpu_2a || floquet_gpu_2a;
     if gpu_requested && !gpu_supported {
         return Err(RunError {
             message: if study == "dispersive NEP" {
                 "dispersive NEP is CPU-only; forced FEM GPU is unsupported; fallback=none".into()
             } else {
                 format!(
-                    "FEM {study} forced GPU currently supports only finite conservative 2A HBM_S2 at Q=0; fallback=none"
+                    "FEM {study} forced GPU supports strict FP64 2A/2B HBM_S2 and HBM Hill for Γ or pinned periodic 2B Q; fallback=none"
                 )
             },
         });

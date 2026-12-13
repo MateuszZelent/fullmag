@@ -21,6 +21,10 @@ pub(crate) struct ValidatedGpuExecution {
 }
 
 impl ValidatedGpuExecution {
+    pub(super) fn attests_executor(&self, executor: &str) -> bool {
+        self.value["resolved_execution"]["executor"].as_str() == Some(executor)
+    }
+
     fn into_json(self) -> Value {
         self.value
     }
@@ -72,10 +76,10 @@ pub(crate) fn validate_execution(
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let (linear_solver, linear_solver_execution) = match executor {
-        "mfem_cuda_conservative_orbit_hbm_v1" => {
+        "mfem_cuda_conservative_orbit_hbm_v1" | "mfem_cuda_driven_orbit_hbm_v1" => {
             ("cusolverDnDgetrf_getrs", "cuda")
         }
-        "mfem_cuda_fourier_hill_v1" => {
+        "mfem_cuda_fourier_hill_v1" | "mfem_cuda_periodic_fourier_hill_v1" => {
             ("cusolverDnXgeev", "cuda_with_host_workspace")
         }
         _ => return Err(invalid(format!("unsupported GPU executor ID {executor:?}"))),
@@ -125,6 +129,89 @@ pub(crate) fn validate_execution(
     })
 }
 
+pub(crate) fn attach_poisson_receipt(
+    execution: &mut Value,
+    receipt: &ffi::fullmag_fem_nonlinear_gpu_poisson_v1,
+    expected_solver: u32,
+    requested_policy: Option<&fullmag_ir::FemLinearSolverPolicy>,
+) -> Result<(), RunError> {
+    let bad = || invalid("Poisson receipt does not attest the requested operator solve");
+    if receipt.abi_version != ffi::FULLMAG_FEM_NONLINEAR_GPU_POISSON_ABI_V1
+        || receipt.struct_size as usize != size_of::<ffi::fullmag_fem_nonlinear_gpu_poisson_v1>()
+        || receipt.reserved != 0
+        || receipt.solver != expected_solver
+    {
+        return Err(bad());
+    }
+    if expected_solver == ffi::FULLMAG_FEM_GPU_POISSON_NONE {
+        if receipt.rhs_count != 0
+            || receipt.max_relative_residual != 0.0
+            || receipt.residual_tolerance != 0.0
+        {
+            return Err(bad());
+        }
+    } else if !matches!(expected_solver, 1..=3)
+        || receipt.rhs_count == 0
+        || !receipt.max_relative_residual.is_finite()
+        || receipt.max_relative_residual < 0.0
+        || receipt.residual_tolerance != 1.0e-8
+        || receipt.max_relative_residual > receipt.residual_tolerance
+    {
+        return Err(bad());
+    }
+    let solver = match expected_solver {
+        0 => Value::Null,
+        1 => json!("cusolverDnDgetrf_getrs"),
+        2 => json!("cusolverDnZgetrf_getrs"),
+        3 => json!(["cusolverDnDgetrf_getrs", "cusolverDnZgetrf_getrs"]),
+        _ => return Err(bad()),
+    };
+    let requested = execution["requested_execution"]
+        .as_object_mut()
+        .ok_or_else(bad)?;
+    if let Some(policy) = requested_policy {
+        requested.insert("demag_solver".into(), json!(policy.solver));
+        requested.insert("demag_preconditioner".into(), json!(policy.preconditioner));
+        requested.insert("demag_relative_tolerance".into(), json!(policy.rtol));
+        requested.insert(
+            "demag_has_absolute_tolerance".into(),
+            json!(policy.atol.is_some()),
+        );
+        requested.insert("demag_absolute_tolerance".into(), json!(policy.atol));
+        requested.insert("demag_max_iterations".into(), json!(policy.max_iterations));
+    }
+    let resolved = execution["resolved_execution"]
+        .as_object_mut()
+        .ok_or_else(bad)?;
+    resolved.insert("poisson_solver".into(), solver);
+    resolved.insert(
+        "poisson_solver_execution".into(),
+        json!(if expected_solver == 0 { "none" } else { "cuda" }),
+    );
+    resolved.insert(
+        "poisson_solver_kind".into(),
+        json!(if expected_solver == 0 {
+            "none"
+        } else {
+            "dense_direct"
+        }),
+    );
+    resolved.insert(
+        "poisson_requested_policy_honored".into(),
+        json!(requested_policy.is_none_or(|_| expected_solver == 0)),
+    );
+    resolved.insert("poisson_rhs_count".into(), json!(receipt.rhs_count));
+    resolved.insert(
+        "poisson_max_relative_residual".into(),
+        json!(receipt.max_relative_residual),
+    );
+    resolved.insert(
+        "poisson_residual_tolerance".into(),
+        json!(receipt.residual_tolerance),
+    );
+    Ok(())
+}
+
 pub(crate) fn execution_json(
     receipt: &ffi::fullmag_fem_nonlinear_gpu_receipt_v1,
     requested_device: &str,
@@ -142,6 +229,53 @@ pub(crate) fn execution_json(
         minimum_linear_solve_count,
     )
     .map(ValidatedGpuExecution::into_json)
+}
+
+/// Bind both records from one v2 call to its admitted source and operator.
+/// A nonzero Bloch perturbation uses Z in addition to the real base field.
+pub(crate) fn execution_with_poisson(
+    requested_device: &str,
+    executor: &str,
+    receipt: Option<&ffi::fullmag_fem_nonlinear_gpu_receipt_v1>,
+    poisson: Option<&ffi::fullmag_fem_nonlinear_gpu_poisson_v1>,
+    policy: Option<&fullmag_ir::FemLinearSolverPolicy>,
+    bloch_demag: bool,
+) -> Result<Option<Value>, RunError> {
+    if matches!(requested_device, "auto" | "cpu") {
+        return if receipt.is_some() || poisson.is_some() {
+            Err(invalid("unexpected GPU records on a CPU stage"))
+        } else {
+            Ok(None)
+        };
+    }
+    let receipt = receipt.ok_or_else(|| invalid("missing GPU device receipt"))?;
+    let poisson = poisson.ok_or_else(|| invalid("missing Poisson diagnostics"))?;
+    let eigensolves: u64 = match executor {
+        "mfem_cuda_driven_orbit_hbm_v1" => 0,
+        "mfem_cuda_fourier_hill_v1" | "mfem_cuda_periodic_fourier_hill_v1" => 2,
+        _ => return Err(invalid("unsupported GPU v2 executor")),
+    };
+    let minimum = eigensolves
+        .checked_add(poisson.rhs_count)
+        .ok_or_else(|| invalid("inconsistent aggregate linear solve count"))?;
+    let mut execution = execution_json(
+        receipt,
+        requested_device,
+        "double",
+        "strict",
+        executor,
+        minimum,
+    )?;
+    let expected = match (policy.is_some(), bloch_demag) {
+        (false, false) => ffi::FULLMAG_FEM_GPU_POISSON_NONE,
+        (true, false) => ffi::FULLMAG_FEM_GPU_POISSON_DGETRF_GETRS,
+        (true, true) if executor == "mfem_cuda_periodic_fourier_hill_v1" => {
+            ffi::FULLMAG_FEM_GPU_POISSON_DGETRF_GETRS | ffi::FULLMAG_FEM_GPU_POISSON_ZGETRF_GETRS
+        }
+        _ => return Err(invalid("Bloch demag requires a periodic Poisson source")),
+    };
+    attach_poisson_receipt(&mut execution, poisson, expected, policy)?;
+    Ok(Some(execution))
 }
 
 #[cfg(test)]
@@ -196,17 +330,190 @@ mod tests {
             value["resolved_execution"]["linear_solver"],
             "cusolverDnDgetrf_getrs"
         );
-        assert_eq!(value["resolved_execution"]["linear_solver_execution"], "cuda");
+        assert_eq!(
+            value["resolved_execution"]["linear_solver_execution"],
+            "cuda"
+        );
+        let driven = execution_json(
+            &receipt(),
+            "gpu",
+            "double",
+            "strict",
+            "mfem_cuda_driven_orbit_hbm_v1",
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            driven["resolved_execution"]["executor"],
+            "mfem_cuda_driven_orbit_hbm_v1"
+        );
+        assert_eq!(
+            driven["resolved_execution"]["linear_solver"],
+            "cusolverDnDgetrf_getrs"
+        );
+        let mut hill = receipt();
+        hill.linear_solve_count = 2;
+        let periodic = execution_json(
+            &hill,
+            "gpu",
+            "double",
+            "strict",
+            "mfem_cuda_periodic_fourier_hill_v1",
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            periodic["resolved_execution"]["linear_solver"],
+            "cusolverDnXgeev"
+        );
 
         let mut bad = receipt();
         bad.kernel_count = 0;
-        assert!(execution_json(&bad, "gpu", "double", "strict", "executor", 0).is_err());
+        assert!(execution_json(
+            &bad,
+            "gpu",
+            "double",
+            "strict",
+            "mfem_cuda_conservative_orbit_hbm_v1",
+            0,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn gpu_hill_counts_both_eigensolves_in_addition_to_poisson() {
+        let executor = "mfem_cuda_periodic_fourier_hill_v1";
+        let policy = fullmag_ir::FemLinearSolverPolicy::default();
+        let mut main = receipt();
+        let mut poisson = ffi::fullmag_fem_nonlinear_gpu_poisson_v1 {
+            abi_version: ffi::FULLMAG_FEM_NONLINEAR_GPU_POISSON_ABI_V1,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_nonlinear_gpu_poisson_v1>() as u32,
+            solver: ffi::FULLMAG_FEM_GPU_POISSON_DGETRF_GETRS
+                | ffi::FULLMAG_FEM_GPU_POISSON_ZGETRF_GETRS,
+            rhs_count: 7,
+            residual_tolerance: 1.0e-8,
+            ..Default::default()
+        };
+        let report = |device: &str,
+                      m: Option<&ffi::fullmag_fem_nonlinear_gpu_receipt_v1>,
+                      p: Option<&ffi::fullmag_fem_nonlinear_gpu_poisson_v1>| {
+            super::execution_with_poisson(device, executor, m, p, Some(&policy), true)
+        };
+        assert!(report("gpu", None, Some(&poisson)).is_err());
+        assert!(report("cpu", None, Some(&poisson)).is_err());
+        assert!(report("auto", None, None).unwrap().is_none());
+        main.linear_solve_count = 8;
+        assert!(report("gpu", Some(&main), Some(&poisson)).is_err());
+        main.linear_solve_count = 9;
+        assert!(report("gpu", Some(&main), None).is_err());
+        assert!(report("gpu", Some(&main), Some(&poisson))
+            .unwrap()
+            .is_some());
+        poisson.rhs_count = u64::MAX;
+        main.linear_solve_count = u64::MAX;
+        assert!(report("gpu", Some(&main), Some(&poisson)).is_err());
+    }
+
+    #[test]
+    fn poisson_receipt_requires_matching_solver_mask_and_residual_gate() {
+        let mut execution = execution_json(
+            &receipt(),
+            "gpu",
+            "double",
+            "strict",
+            "mfem_cuda_driven_orbit_hbm_v1",
+            0,
+        )
+        .unwrap();
+        let policy = fullmag_ir::FemLinearSolverPolicy::default();
+        let valid = ffi::fullmag_fem_nonlinear_gpu_poisson_v1 {
+            abi_version: ffi::FULLMAG_FEM_NONLINEAR_GPU_POISSON_ABI_V1,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_nonlinear_gpu_poisson_v1>() as u32,
+            solver: ffi::FULLMAG_FEM_GPU_POISSON_DGETRF_GETRS,
+            rhs_count: 7,
+            max_relative_residual: 5.0e-9,
+            residual_tolerance: 1.0e-8,
+            ..Default::default()
+        };
+        super::attach_poisson_receipt(
+            &mut execution,
+            &valid,
+            ffi::FULLMAG_FEM_GPU_POISSON_DGETRF_GETRS,
+            Some(&policy),
+        )
+        .unwrap();
+        assert_eq!(
+            execution["requested_execution"]["demag_solver"],
+            policy.solver
+        );
+        assert_eq!(
+            execution["resolved_execution"]["poisson_solver"],
+            "cusolverDnDgetrf_getrs"
+        );
+        assert_eq!(execution["resolved_execution"]["poisson_rhs_count"], 7);
+        let z_valid = ffi::fullmag_fem_nonlinear_gpu_poisson_v1 {
+            solver: ffi::FULLMAG_FEM_GPU_POISSON_ZGETRF_GETRS,
+            ..valid
+        };
+        super::attach_poisson_receipt(
+            &mut execution,
+            &z_valid,
+            ffi::FULLMAG_FEM_GPU_POISSON_ZGETRF_GETRS,
+            Some(&policy),
+        )
+        .unwrap();
+        let both = valid.solver | z_valid.solver;
+        for partial in [&valid, &z_valid] {
+            assert!(
+                super::attach_poisson_receipt(&mut execution, partial, both, Some(&policy))
+                    .is_err()
+            );
+        }
+        let signed_q = ffi::fullmag_fem_nonlinear_gpu_poisson_v1 {
+            solver: both,
+            ..valid
+        };
+        super::attach_poisson_receipt(&mut execution, &signed_q, both, Some(&policy)).unwrap();
+        assert_eq!(
+            execution["resolved_execution"]["poisson_solver"],
+            serde_json::json!(["cusolverDnDgetrf_getrs", "cusolverDnZgetrf_getrs"])
+        );
+        let mut bad = valid;
+        bad.solver = ffi::FULLMAG_FEM_GPU_POISSON_ZGETRF_GETRS;
+        assert!(super::attach_poisson_receipt(
+            &mut execution,
+            &bad,
+            ffi::FULLMAG_FEM_GPU_POISSON_DGETRF_GETRS,
+            Some(&policy)
+        )
+        .is_err());
+        bad = valid;
+        bad.rhs_count = 0;
+        assert!(super::attach_poisson_receipt(
+            &mut execution,
+            &bad,
+            ffi::FULLMAG_FEM_GPU_POISSON_DGETRF_GETRS,
+            Some(&policy)
+        )
+        .is_err());
+        bad = valid;
+        bad.max_relative_residual = 2.0e-8;
+        assert!(super::attach_poisson_receipt(
+            &mut execution,
+            &bad,
+            ffi::FULLMAG_FEM_GPU_POISSON_DGETRF_GETRS,
+            Some(&policy)
+        )
+        .is_err());
     }
 
     #[test]
     fn rejects_non_strict_requests_and_hill_receipts_without_linear_solves() {
-        let valid = receipt();
-        assert!(execution_json(&valid, "gpu", "double", "extended", "executor", 0).is_err());
-        assert!(execution_json(&valid, "gpu", "double", "strict", "executor", 2).is_err());
+        let mut valid = receipt();
+        let executor = "mfem_cuda_periodic_fourier_hill_v1";
+        valid.linear_solve_count = 2;
+        assert!(execution_json(&valid, "gpu", "double", "extended", executor, 2).is_err());
+        valid.linear_solve_count = 1;
+        assert!(execution_json(&valid, "gpu", "double", "strict", executor, 2).is_err());
     }
 }

@@ -50,6 +50,10 @@ public:
     const std::vector<double> &reference_m_xyz() const noexcept;
     bool has_periodic_cell() const noexcept;
     bool uses_periodic_bloch_demag() const noexcept;
+    bool periodic_cell_q_matches(const double q_xyz_rad_per_m[3]) const noexcept;
+    std::uint64_t poisson_rhs_count() const noexcept;
+    double poisson_max_relative_residual() const noexcept;
+    std::uint32_t poisson_solver_mask() const noexcept;
     double autonomous_reference_current_a_per_m2() const noexcept;
     const double *spin_weights_j_s_device() const noexcept;
     const double *reference_m_xyz_device() const noexcept;

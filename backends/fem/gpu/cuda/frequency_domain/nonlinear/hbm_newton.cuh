@@ -42,11 +42,11 @@ static __global__ void project_jacobian(Grid g, int n, const double2 *local, dou
     jac[static_cast<std::size_t>(col)*n + row] = sum / g.phases;
 }
 
-static __global__ void trial_update(int n, const double *x, const double *step,
+static __global__ void trial_update(int n, int capacity, const double *x, const double *step,
                                     double damping, double *trial, unsigned long long *counter) {
     mark_kernel(counter);
     const int i = static_cast<int>(index());
-    if (i < n) trial[i] = x[i] - damping * step[i];
+    if (i < capacity) trial[i] = i < n ? x[i] - damping * step[i] : x[i];
 }
 
 static __global__ void measure_residual(int n, const double *r, double *out,
@@ -79,11 +79,16 @@ struct Corrector {
           residual(ws, x.size()), step(ws, x.size()),
           jacobian(ws, checked_product(x.size(), x.size())), scratch(ws, 8),
           pivots(ws, x.size()), info(ws, 1) {
-        const int n = static_cast<int>(x.size());
+        // Fixed and bordered correctors reuse the same allocation. Do not
+        // assume that a library's workspace size is monotone across blocks.
         int count = 0;
-        check_solver(cusolverDnDgetrf_bufferSize(ws.solver(), n, n, jacobian.data(), n,
-                                                  &count), "query HBM LU workspace");
-        if (count < 0) throw std::overflow_error("HBM LU workspace exceeds cuSOLVER capacity");
+        for (int n = shape.coefficients(); n <= static_cast<int>(x.size()); ++n) {
+            int need = 0;
+            check_solver(cusolverDnDgetrf_bufferSize(ws.solver(), n, n, jacobian.data(), n,
+                                                      &need), "query HBM LU workspace");
+            if (need < 0) throw std::overflow_error("HBM LU workspace exceeds cuSOLVER capacity");
+            count = std::max(count, need);
+        }
         StorageEstimate storage;
         storage.add<double>(static_cast<std::size_t>(count));
         storage.require_available("GPU HBM LU workspace");
@@ -110,6 +115,7 @@ struct Corrector {
     double newton(Equations &equations, int n, double tolerance, int limit) {
         ScopedTimer timer(ws, ws.stats().iteration_seconds);
         const auto evaluate = [&](const Buffer<double> &point) -> double {
+            ws.check_interrupt();
             if (!equations.evaluate(point)) return std::numeric_limits<double>::infinity();
             measure_residual<<<1, threads, 0, ws.stream()>>>(
                 n, residual.data(), scratch.data(), ws.counter());
@@ -128,11 +134,12 @@ struct Corrector {
                 ScopedTimer assembly(ws, ws.stats().assembly_seconds);
                 equations.assemble();
             }
+            ws.check_interrupt();
             linear_solve(n);
             bool accepted = false;
             for (double damping = 1.0; damping >= 1.0/65536.0; damping *= 0.5) {
-                trial_update<<<blocks(n), threads, 0, ws.stream()>>>(
-                    n, x.data(), step.data(), damping, trial.data(), ws.counter());
+                trial_update<<<blocks(trial.size()), threads, 0, ws.stream()>>>(
+                    n, static_cast<int>(trial.size()), x.data(), step.data(), damping, trial.data(), ws.counter());
                 ws.launched("HBM backtracking step");
                 const double next = evaluate(trial);
                 if (next <= tolerance || next < norm * (1.0 - 1.e-4*damping)) {

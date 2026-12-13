@@ -78,13 +78,15 @@ pub fn run_planned_floquet_stability(
         )));
     }
     if gpu_requested
-        && (crate::solver_runtime::selection::runtime_precision(problem) != "double"
+        && (!matches!(
+            fullmag_ir::nonlinear_fem_gpu_stage(&problem.study),
+            Some(fullmag_ir::NonlinearFemGpuStage::FloquetHill)
+        ) || crate::solver_runtime::selection::runtime_precision(problem) != "double"
             || !crate::solver_runtime::selection::runtime_execution_mode_is_strict(problem)
-            || problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double
-            || stability.modulation_q_grid.as_slice() != &[[0.0; 3]])
+            || problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double)
     {
         return Err(error(
-            "forced FEM GPU Floquet requires strict FP64 conservative 2A at exactly Q=0; fallback=none"
+            "forced FEM GPU Floquet requires strict FP64 HBM_S2; nonzero Q requires a pinned periodic 2B source; fallback=none"
                 .into(),
         ));
     }
@@ -106,12 +108,14 @@ pub fn run_planned_floquet_stability(
     if gpu_requested != source.execution.is_some()
         || (gpu_requested
             && (source.parameters.method != fullmag_ir::NonlinearOrbitMethodIR::HbmS2
-                || source.parameters.regime != fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
-                || !source.fem.mesh.periodic_node_pairs.is_empty()
-                || !source.fem.mesh.periodic_boundary_pairs.is_empty()))
+                || !matches!(
+                    source.parameters.regime,
+                    fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
+                        | fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc
+                )))
     {
         return Err(error(
-            "forced FEM GPU Hill requires an attested finite 2A HBM_S2 orbit produced on the same GPU lane; fallback=none"
+            "forced FEM GPU Hill requires an attested 2A or driven 2B HBM_S2 orbit produced on the same GPU lane; fallback=none"
                 .into(),
         ));
     }
@@ -141,11 +145,9 @@ pub fn run_planned_floquet_stability(
             ));
         }
         if dc || gpu_requested {
-            // The plan belongs to this analysis stage. The stored trajectory
-            // was produced by its earlier, independently authenticated orbit
-            // stage, on CPU, from that stage's own initial magnetization.
-            // Every term in the LLGS vector field must still match, including
-            // the signed current anchor and both resolved torque masks.
+            // The plan belongs to this analysis stage. Its physics must match
+            // the separately authenticated orbit source; the device lane is
+            // checked independently through the source receipt and ordinal.
             if gpu_requested {
                 expected = crate::native_fem::fem_plan_for_engine_session(
                     crate::dispatch::FemEngine::NativeGpu,
@@ -305,7 +307,7 @@ pub fn run_planned_floquet_stability(
             "run_id": problem.problem_meta.runtime_metadata.get("producer_run_id"),
             "stage_id": problem.problem_meta.runtime_metadata.get("producer_stage_id"),
             "authored_stage_id": problem.problem_meta.runtime_metadata.get("active_stage_id"),
-            "engine": if gpu_requested { "mfem_cuda_fourier_hill_v1" } else if periodic_driven_2b { "fem_cpu_periodic_cell_driven_2b_fourier_hill" } else if dc { "fem_cpu_llgs_fourier_hill" } else { "fem_cpu_fourier_hill" },
+            "engine": if gpu_requested && periodic_driven_2b { "mfem_cuda_periodic_fourier_hill_v1" } else if gpu_requested { "mfem_cuda_fourier_hill_v1" } else if periodic_driven_2b { "fem_cpu_periodic_cell_driven_2b_fourier_hill" } else if dc { "fem_cpu_llgs_fourier_hill" } else { "fem_cpu_fourier_hill" },
             "fourier_convention": if periodic_driven_2b { "exp(mu*t) exp(-i*Q dot (r-r_rep)) sum_h eta_h exp(+i*h*omega_p*t)" } else { "exp(mu*t) sum_h eta_h exp(+i*h*omega_p*t)" },
             "bloch_phase_convention": periodic_driven_2b.then_some("exp_minus_i_q_dot_delta_r"),
             "goldstone_policy": if periodic_driven_2b { "not_applicable_for_driven_2b" } else { "autonomous_source_only" }
@@ -363,23 +365,23 @@ pub fn run_planned_floquet_stability(
                     break;
                 }
                 max_backward_error = max_backward_error.max(result.max_backward_error);
-                let execution = result
-                    .gpu_receipt
-                    .as_ref()
-                    .map(|receipt| {
-                        crate::native_fem::nonlinear_gpu_execution::execution_json(
-                            receipt,
-                            requested_device,
-                            "double",
-                            "strict",
-                            "mfem_cuda_fourier_hill_v1",
-                            2,
-                        )
-                    })
-                    .transpose()?;
-                if gpu_requested && execution.is_none() {
-                    return Err(error("GPU Hill solve returned no device receipt".into()));
-                }
+                let hill_executor = if periodic_nodes.is_some() {
+                    "mfem_cuda_periodic_fourier_hill_v1"
+                } else {
+                    "mfem_cuda_fourier_hill_v1"
+                };
+                let demag_policy = source
+                    .fem
+                    .enable_demag
+                    .then(|| source.fem.demag_solver_policy.clone().unwrap_or_default());
+                let execution = crate::native_fem::nonlinear_gpu_execution::execution_with_poisson(
+                    requested_device,
+                    hill_executor,
+                    result.gpu_receipt.as_ref(),
+                    result.gpu_poisson_receipt.as_ref(),
+                    demag_policy.as_ref(),
+                    bloch_demag,
+                )?;
                 if let (Some(source_execution), Some(execution)) =
                     (source.execution.as_ref(), execution.as_ref())
                 {

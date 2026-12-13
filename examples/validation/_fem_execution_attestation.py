@@ -177,6 +177,32 @@ def require_fem_execution(
     _require(receipt["total_seconds"] > 0.0, "native GPU receipt has no elapsed execution time")
 
 
+def require_hill_device(
+    source: dict[str, Any],
+    records: list[dict[str, Any]],
+    *,
+    expected_device: str = "cpu",
+) -> None:
+    """Bind all individually checked Hill receipts to the source orbit's device."""
+    _require(expected_device in {"cpu", "gpu"}, "expected device must be cpu or gpu")
+
+    def identity(row: dict[str, Any]) -> tuple:
+        execution = row.get("execution")
+        _require(isinstance(execution, dict), "GPU artifact is missing execution")
+        resolved = execution.get("resolved_execution")
+        _require(isinstance(resolved, dict), "GPU artifact is missing resolved_execution")
+        return tuple(resolved.get(key) for key in ("device_uuid", "device_ordinal", "compute_capability"))
+
+    _require(isinstance(source, dict), "missing source orbit provenance")
+    source_identity = identity(source) if expected_device == "gpu" else None
+    for record in records:
+        _require(isinstance(record, dict), "malformed Hill spectrum record")
+        if expected_device == "cpu":
+            _require(record.get("execution") is None, "CPU Hill spectrum carries an unexpected execution receipt")
+        else:
+            _require(identity(record) == source_identity, "Hill GPU differs from the source orbit device")
+
+
 def require_source_manifest_pin(hill_manifest: dict[str, Any], source_manifest_bytes: bytes) -> str:
     """Check the Hill result's exact source-orbit manifest digest."""
     import hashlib

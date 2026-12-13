@@ -1386,7 +1386,7 @@
     },
     {
       "id": "gamma-rank",
-      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "path": "backends/fem/shared/frequency_domain/nonlinear/floquet_hill_spectral.hpp",
       "symbol": "void retain_independent_gamma_modes",
       "responsibility": "Sprawdza niezależność rzutów wektorów własnych po wyrównaniu replik w punkcie Γ."
     },

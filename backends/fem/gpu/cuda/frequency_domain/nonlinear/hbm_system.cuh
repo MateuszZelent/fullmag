@@ -17,7 +17,8 @@ struct Layout {
     std::size_t capacity() const { return std::max({phases, validation, output, seed}); }
 
     static Layout make(std::size_t spins, std::size_t k, std::size_t phases,
-                       std::size_t validation, std::size_t output, std::size_t seed) {
+                       std::size_t validation, std::size_t output, std::size_t seed,
+                       int continuation = 0) {
         constexpr auto max32 = std::numeric_limits<std::uint32_t>::max();
         if (!spins || k > max32 || phases > max32 || validation > max32 ||
             !valid_orbit_phase_grid(k, phases, validation)) {
@@ -38,6 +39,10 @@ struct Layout {
         StorageEstimate storage;
         storage.add<double>(checked_product(n, n));   // bordered Newton matrix
         storage.add<double>(checked_product(5, n));   // state, trial, residual, step, seed
+        if (continuation) {
+            storage.add<double>(checked_product(3, n));  // accepted endpoints and PALC normal
+            storage.add<double>(spins); // Gilbert alpha
+        }
         storage.add<double>(8 + k);
         storage.add<int>(n + 2);
         storage.add<Frame>(spins);

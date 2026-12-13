@@ -3,8 +3,10 @@
 #include "cpu/frequency_domain/nonlinear/fem_orbit_field.hpp"
 #include "cpu/frequency_domain/nonlinear/floquet_hill.hpp"
 #include "gpu/cuda/frequency_domain/nonlinear/workspace.cuh"
+#include "gpu/cuda/frequency_domain/nonlinear/floquet_hill_internal.cuh"
 #include "gpu/frequency_domain/nonlinear/floquet_hill.hpp"
 #include "gpu/frequency_domain/nonlinear/orbit_field.hpp"
+#include "shared/frequency_domain/nonlinear/floquet_hill_spectral.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -334,6 +337,344 @@ void compare_2a_device_spectrum_to_cpu_reference(
         "PASS: fem_gpu_floquet_hill_contract_2a_larmor_p1 ratio=%.1f equatorial_ku2=%d\n",
         exchange_ratio, equatorial_ku2 ? 1 : 0);
 }
+
+struct SyntheticGpuSpectrum {
+    std::size_t harmonics = 0u;
+    std::vector<std::complex<double>> eigenvalues;
+    // cuSOLVER Xgeev stores each eigenvector as one column.
+    std::vector<std::complex<double>> eigenvectors;
+};
+
+SyntheticGpuSpectrum run_synthetic_periodic_hill_gpu(
+    fullmag::fem::nonlinear::gpu::Workspace &workspace,
+    double omega, std::size_t harmonics, double pump_rotation_sign)
+{
+    using namespace fullmag::fem::nonlinear::gpu;
+    constexpr std::size_t phases = 32u;
+    constexpr std::size_t spins = 1u;
+    constexpr std::size_t dof = 2u;
+    constexpr double bias = 1.5e-6;
+    constexpr double pump = 3.0e-3;
+    constexpr double alpha = 0.02;
+    std::vector<double> magnetization(phases * spins * 3u, 0.0);
+    std::vector<double> field(phases * spins * 3u, 0.0);
+    std::vector<double> e1(phases * spins * 3u, 0.0);
+    std::vector<double> e2(phases * spins * 3u, 0.0);
+    std::vector<double> damping{alpha};
+    std::vector<double> phase(phases);
+    std::vector<double> connection(phases * spins, 0.0);
+    std::vector<Complex64> delta_h(phases * dof * spins * 3u, Complex64{0.0, 0.0});
+    for (std::size_t p = 0u; p < phases; ++p) {
+        phase[p] = 2.0 * kPi * static_cast<double>(p) / static_cast<double>(phases);
+        const std::size_t i = 3u * p;
+        magnetization[i + 2u] = 1.0;
+        field[i + 2u] = bias;
+        e1[i] = 1.0;
+        e2[i + 1u] = 1.0;
+        const double c = pump * std::cos(3.0 * phase[p]);
+        const double s = pump_rotation_sign * pump * std::sin(3.0 * phase[p]);
+        // This manufactures opposite pump rotations; it does not represent a
+        // change of spatial Bloch Q. The LLG generator, Hill assembly, and Xgeev
+        // remain GPU work.
+        const std::size_t x = (p * dof) * 3u;
+        const std::size_t y = (p * dof + 1u) * 3u;
+        delta_h[x] = {c, 0.0};
+        delta_h[x + 1u] = {-s, 0.0};
+        delta_h[y] = {-s, 0.0};
+        delta_h[y + 1u] = {-c, 0.0};
+    }
+
+    Buffer<double> d_m(workspace, magnetization.size());
+    Buffer<double> d_h(workspace, field.size());
+    Buffer<double> d_e1(workspace, e1.size());
+    Buffer<double> d_e2(workspace, e2.size());
+    Buffer<double> d_alpha(workspace, damping.size());
+    Buffer<double> d_phase(workspace, phase.size());
+    Buffer<double> d_connection(workspace, connection.size());
+    Buffer<Complex64> d_dm(workspace, phases * dof * spins * 3u);
+    Buffer<Complex64> d_dh(workspace, delta_h.size());
+    Buffer<Complex64> d_generators(workspace, phases * dof * dof);
+    d_m.upload(magnetization.data(), magnetization.size());
+    d_h.upload(field.data(), field.size());
+    d_e1.upload(e1.data(), e1.size());
+    d_e2.upload(e2.data(), e2.size());
+    d_alpha.upload(damping.data(), damping.size());
+    d_phase.upload(phase.data(), phase.size());
+    d_connection.upload(connection.data(), connection.size());
+    d_dh.upload(delta_h.data(), delta_h.size());
+    launch_periodic_cell_tangent_directions(
+        workspace, d_e1.data(), d_e2.data(), phases, spins, 0u, dof, d_dm.data());
+    launch_periodic_cell_generator_chunk(
+        workspace, d_m.data(), d_h.data(), d_dm.data(), d_dh.data(),
+        d_e1.data(), d_e2.data(), d_alpha.data(), phases, spins, dof,
+        0u, dof, omega, d_generators.data());
+    launch_periodic_cell_tangent_connection(
+        workspace, d_connection.data(), phases, spins, dof, d_generators.data());
+
+    const std::size_t dimension = dof * (2u * harmonics + 1u);
+    Buffer<Complex64> d_matrix(workspace, dimension * dimension);
+    Buffer<Complex64> d_values(workspace, dimension);
+    Buffer<Complex64> d_vectors(workspace, dimension * dimension);
+    Buffer<int> d_info(workspace, 1u);
+    launch_periodic_cell_hill_matrix(workspace, d_generators.data(), d_phase.data(),
+        phases, dof, harmonics, omega, d_matrix.data());
+    solve_fp64_hill_xgeev(workspace, static_cast<int>(dimension), d_matrix.data(),
+        d_values.data(), d_vectors.data(), d_info.data(), 256u * 1024u * 1024u);
+    int info = -1;
+    d_info.download(&info, 1u);
+    check(info == 0, "synthetic periodic GPU Xgeev returned a nonzero info code");
+    std::vector<Complex64> values(dimension), vectors(dimension * dimension);
+    d_values.download(values.data(), values.size());
+    d_vectors.download(vectors.data(), vectors.size());
+    SyntheticGpuSpectrum result;
+    result.harmonics = harmonics;
+    result.eigenvalues.resize(dimension);
+    result.eigenvectors.resize(dimension * dimension);
+    for (std::size_t i = 0u; i < dimension; ++i) {
+        result.eigenvalues[i] = {values[i].real, values[i].imag};
+    }
+    for (std::size_t i = 0u; i < dimension * dimension; ++i) {
+        result.eigenvectors[i] = {vectors[i].real, vectors[i].imag};
+    }
+    return result;
+}
+
+fullmag::fem::nonlinear::gpu::HillSpectrum select_and_order_synthetic_spectrum(
+    const SyntheticGpuSpectrum &source, std::size_t requested, double omega)
+{
+    using namespace fullmag::fem::nonlinear::gpu;
+    constexpr std::size_t dof = 2u;
+    const std::size_t dimension = source.eigenvalues.size();
+    std::vector<Complex64> eigenvalues(dimension);
+    std::vector<std::size_t> valid(dimension), centered;
+    std::vector<HillHostCandidate> candidates(dimension);
+    std::iota(valid.begin(), valid.end(), 0u);
+    centered.reserve(dimension);
+    for (std::size_t i = 0u; i < dimension; ++i) {
+        eigenvalues[i] = {source.eigenvalues[i].real(), source.eigenvalues[i].imag()};
+        HillHostCandidate &candidate = candidates[i];
+        candidate.raw_mu = source.eigenvalues[i];
+        candidate.relative_residual = 0.0;
+        candidate.vector.resize(dimension);
+        double total = 0.0, outer = 0.0, first = 0.0, second = 0.0;
+        for (std::size_t row = 0u; row < dimension; ++row) {
+            const auto value = source.eigenvectors[i * dimension + row];
+            candidate.vector[row] = value;
+            const long long harmonic = static_cast<long long>(row / dof) -
+                static_cast<long long>(source.harmonics);
+            const double energy = std::norm(value);
+            total += energy;
+            first += harmonic * energy;
+            second += harmonic * harmonic * energy;
+            if (row / dof == 0u || row / dof == 2u * source.harmonics) outer += energy;
+        }
+        candidate.outer_fraction = total > 0.0
+            ? std::sqrt(outer / total) : 1.0;
+        candidate.harmonic_centroid = total > 0.0
+            ? first / total : std::numeric_limits<double>::infinity();
+        candidate.harmonic_second_moment = total > 0.0
+            ? second / total : std::numeric_limits<double>::infinity();
+        if (std::isfinite(candidate.harmonic_centroid) &&
+            std::abs(candidate.harmonic_centroid) <= 0.5 + 1.0e-8) {
+            centered.push_back(i);
+        }
+    }
+    const auto selected = select_gpu_hill_mode_indices(
+        eigenvalues, valid, centered, requested, omega, 1.0e-4, true);
+    HillSpectrum spectrum;
+    spectrum.dimension = dimension;
+    spectrum.dof = dof;
+    spectrum.harmonics = source.harmonics;
+    spectrum.periodic_cell_bloch = true;
+    for (const std::size_t index : selected) {
+        spectrum.raw_candidates.push_back(std::move(candidates[index]));
+    }
+    order_gpu_hill_spectrum(spectrum, omega);
+    return spectrum;
+}
+
+using SyntheticComplex = std::complex<double>;
+
+std::array<SyntheticComplex, 2u> analytic_synthetic_modes(
+    double pump_rotation_sign, bool include_pump)
+{
+    constexpr double bias = 1.5e-6;
+    constexpr double pump = 3.0e-3;
+    constexpr double alpha = 0.02;
+    constexpr double d = 1.0 + alpha * alpha;
+    const double bias_over_d = bias / d;
+    double frequency = bias_over_d;
+    if (include_pump) {
+        const double center = 1.5 * pump_rotation_sign + bias_over_d;
+        const double discriminant = center * center - pump * pump / d;
+        check(discriminant > 0.0, "synthetic 2x2 polarization discriminant must be positive");
+        const double root = std::sqrt(discriminant);
+        // Rationalize sqrt(discriminant) - 1.5 to retain the O(1e-6)
+        // frequency shift accurately beside the O(1) rotating-frame term.
+        frequency = pump_rotation_sign * ((discriminant - 2.25) / (root + 1.5));
+    }
+    const double growth = -alpha * bias_over_d;
+    const double magnitude = std::abs(frequency);
+    return {SyntheticComplex(growth, -magnitude),
+            SyntheticComplex(growth, magnitude)};
+}
+
+double central_polarization_sign(
+    const fullmag::fem::nonlinear::gpu::HillHostCandidate &candidate,
+    std::size_t dof, std::size_t harmonics)
+{
+    const std::size_t center = harmonics * dof;
+    if (dof < 2u || candidate.vector.size() < center + dof) return 0.0;
+    const SyntheticComplex x = candidate.vector[center];
+    const SyntheticComplex y = candidate.vector[center + 1u];
+    const double norm = std::norm(x) + std::norm(y);
+    if (!(norm > 0.0) || !std::isfinite(norm)) return 0.0;
+    return 2.0 * (std::conj(x) * y).imag() / norm;
+}
+
+void print_synthetic_selection(
+    const char *label, double pump_rotation_sign, double omega,
+    std::size_t requested,
+    const fullmag::fem::nonlinear::gpu::HillSpectrum &spectrum)
+{
+    std::printf("GPU synthetic %s pump_rotation=%+.0f omega=%.2e requested=%zu "
+                "available=%zu\n", label, pump_rotation_sign, omega, requested,
+                spectrum.unique_candidates.size());
+    const std::size_t count = std::min(requested, spectrum.unique_candidates.size());
+    for (std::size_t rank = 0u; rank < count; ++rank) {
+        const auto &candidate = spectrum.unique_candidates[rank];
+        const double helicity = central_polarization_sign(
+            candidate, spectrum.dof, spectrum.harmonics);
+        const auto h0 = candidate.vector[spectrum.harmonics * spectrum.dof];
+        const auto h0_next = candidate.vector[spectrum.harmonics * spectrum.dof + 1u];
+        std::printf("  rank=%zu raw_mu/omega=(%+.15e,%+.15e) "
+                    "principal_mu/omega=(%+.15e,%+.15e) "
+                    "h0=(%+.9e,%+.9e) helicity=%+.12e\n",
+            rank, candidate.raw_mu.real() / omega, candidate.raw_mu.imag() / omega,
+            candidate.principal_mu.real() / omega, candidate.principal_mu.imag() / omega,
+            h0.real(), h0_next.real(), helicity);
+    }
+}
+
+bool matches_analytic_synthetic_modes(
+    const char *label, double pump_rotation_sign, double omega,
+    const fullmag::fem::nonlinear::gpu::HillSpectrum &spectrum,
+    bool include_pump)
+{
+    const auto expected = analytic_synthetic_modes(pump_rotation_sign, include_pump);
+    if (spectrum.unique_candidates.size() < expected.size()) {
+        std::printf("GPU synthetic %s pump_rotation=%+.0f has only %zu centered modes\n",
+            label, pump_rotation_sign, spectrum.unique_candidates.size());
+        return false;
+    }
+    double maximum_error = 0.0;
+    for (const SyntheticComplex expected_mode : expected) {
+        std::size_t best_rank = spectrum.unique_candidates.size();
+        SyntheticComplex best_actual{};
+        double error = std::numeric_limits<double>::infinity();
+        for (std::size_t rank = 0u; rank < spectrum.unique_candidates.size(); ++rank) {
+            const SyntheticComplex actual = spectrum.unique_candidates[rank].principal_mu / omega;
+            const double candidate_error = std::abs(actual - expected_mode);
+            if (candidate_error < error) {
+                best_rank = rank;
+                best_actual = actual;
+                error = candidate_error;
+            }
+        }
+        maximum_error = std::max(maximum_error, error);
+        std::printf("GPU synthetic analytic %s pump_rotation=%+.0f omega=%.2e rank=%zu "
+                    "actual=(%+.15e,%+.15e) expected=(%+.15e,%+.15e) "
+                    "error=%.12e\n",
+            label, pump_rotation_sign, omega, best_rank, best_actual.real(), best_actual.imag(),
+            expected_mode.real(), expected_mode.imag(), error);
+    }
+    return maximum_error <= 1.0e-11;
+}
+
+bool periodic_gpu_operator_preserves_polarization_under_time_rescaling()
+{
+    using namespace fullmag::fem::nonlinear::gpu;
+    constexpr double bias = 1.5e-6;
+    constexpr double alpha = 0.02;
+    const double scaled_bias = bias / (1.0 + alpha * alpha);
+    const auto initial = initial_magnetization(kCone);
+    auto gpu_plan = plan(true, 1000.1, kCone, initial);
+    std::unique_ptr<fullmag_fem_backend, decltype(&fullmag_fem_backend_destroy)> backend(
+        fullmag_fem_backend_create(&gpu_plan), fullmag_fem_backend_destroy);
+    check(backend != nullptr, fullmag_fem_backend_last_error(nullptr));
+    Workspace workspace(backend->context.mfem_context.selected_device_index);
+    for (double pump_rotation_sign : {1.0, -1.0}) {
+        for (double omega : {1.0e-3, 0.5, 1.0, 1.0e9}) {
+            const auto coarse_raw = run_synthetic_periodic_hill_gpu(
+                workspace, omega, 2u, pump_rotation_sign);
+            const auto refined_raw = run_synthetic_periodic_hill_gpu(
+                workspace, omega, 3u, pump_rotation_sign);
+            const auto coarse_one = select_and_order_synthetic_spectrum(coarse_raw, 1u, omega);
+            const auto refined_one = select_and_order_synthetic_spectrum(refined_raw, 1u, omega);
+            print_synthetic_selection("coarse K=2", pump_rotation_sign, omega, 1u, coarse_one);
+            print_synthetic_selection("refined K=3", pump_rotation_sign, omega, 1u, refined_one);
+            check(matches_analytic_synthetic_modes(
+                      "coarse K=2", pump_rotation_sign, omega, coarse_one, false),
+                  "coarse GPU synthetic spectrum must match the independent 2x2 roots");
+            check(matches_analytic_synthetic_modes(
+                      "refined K=3", pump_rotation_sign, omega, refined_one, true),
+                  "refined GPU synthetic spectrum must match the independent 2x2 roots");
+            double one_mode_error = 0.0;
+            const auto one_match = match_gpu_hill_spectra(
+                coarse_one, refined_one, 1u, omega, one_mode_error);
+            check(one_match.size() == 1u, "production GPU matcher rejected the one-mode spectrum");
+            const auto coarse_modes = analytic_synthetic_modes(pump_rotation_sign, false);
+            const auto refined_modes = analytic_synthetic_modes(pump_rotation_sign, true);
+            const double frequency_drift = std::abs(
+                std::abs(refined_modes[0].imag()) - std::abs(coarse_modes[0].imag()));
+            const double expected_one_error = pump_rotation_sign > 0.0
+                ? 1.0 : frequency_drift;
+            const double coarse_helicity = central_polarization_sign(
+                coarse_one.unique_candidates.front(), coarse_one.dof, coarse_one.harmonics);
+            const double refined_helicity = central_polarization_sign(
+                refined_one.unique_candidates.front(), refined_one.dof, refined_one.harmonics);
+            std::printf("GPU synthetic pump_rotation=%+.0f omega=%.2e modes=1 "
+                        "production_match_error=%.15e expected=%.15e "
+                        "helicity_product=%+.12e\n",
+                pump_rotation_sign, omega, one_mode_error, expected_one_error,
+                coarse_helicity * refined_helicity);
+            check(std::abs(coarse_helicity) > 0.9 && std::abs(refined_helicity) > 0.9 &&
+                  (pump_rotation_sign > 0.0
+                      ? coarse_helicity * refined_helicity < -0.9
+                      : coarse_helicity * refined_helicity > 0.9),
+                  "K/K+1 one-mode eigenvectors must show the analytic polarization relation");
+            if (pump_rotation_sign > 0.0) {
+                check(std::abs(one_mode_error - 1.0) < 1.0e-5,
+                      "CPU-orientation one-mode control must detect the polarization switch");
+            } else {
+                check(std::abs(one_mode_error - expected_one_error) <= 1.0e-11,
+                      "reversed-pump one-mode control must match the analytic 2x2 frequency drift");
+            }
+
+            const auto coarse_two = select_and_order_synthetic_spectrum(coarse_raw, 2u, omega);
+            const auto refined_two = select_and_order_synthetic_spectrum(refined_raw, 2u, omega);
+            print_synthetic_selection("coarse K=2", pump_rotation_sign, omega, 2u, coarse_two);
+            print_synthetic_selection("refined K=3", pump_rotation_sign, omega, 2u, refined_two);
+            double two_mode_error = 0.0;
+            const auto two_match = match_gpu_hill_spectra(
+                coarse_two, refined_two, 2u, omega, two_mode_error);
+            check(two_match.size() == 2u, "production GPU matcher rejected the two-mode spectrum");
+            const double expected_two_error = pump_rotation_sign > 0.0
+                ? 2.0 * scaled_bias : frequency_drift;
+            std::printf("GPU synthetic pump_rotation=%+.0f omega=%.2e modes=2 "
+                        "production_match_error=%.15e expected=%.15e\n",
+                pump_rotation_sign, omega, two_mode_error, expected_two_error);
+            check(std::abs(two_mode_error - expected_two_error) <= 1.0e-11,
+                  "two requested GPU modes must match the analytic K/K+1 refinement error");
+        }
+    }
+    const auto receipt = workspace.finish();
+    check(receipt.linear_solve_count == 16u,
+          "synthetic periodic regression must execute both GPU eigensolves at every scale and pump rotation");
+    std::printf("PASS: GPU synthetic periodic operator/Xgeev scales=4 pump_rotations=2 modes=1,2 solves=%llu\n",
+        static_cast<unsigned long long>(receipt.linear_solve_count));
+    return true;
+}
 } // namespace
 
 int main()
@@ -343,5 +684,7 @@ int main()
     // multiplicities when the Zeeman scale is small relative to exchange.
     compare_2a_device_spectrum_to_cpu_reference(50000.1, false, 0.37);
     compare_2a_device_spectrum_to_cpu_reference(1.1, true);
+    check(periodic_gpu_operator_preserves_polarization_under_time_rescaling(),
+          "GPU periodic-cell polarization time-rescaling regression failed");
     return 0;
 }

@@ -133,12 +133,10 @@ fn validate_gpu_execution(value: &Value, expected_executor: &str) -> Result<(), 
     let bad = || invalid("GPU orbit source has a malformed or incomplete execution receipt");
     let (expected_solver, expected_solver_execution, minimum_linear_solve_count) =
         match expected_executor {
-            "mfem_cuda_conservative_orbit_hbm_v1" => {
+            "mfem_cuda_conservative_orbit_hbm_v1" | "mfem_cuda_driven_orbit_hbm_v1" => {
                 ("cusolverDnDgetrf_getrs", "cuda", 0)
             }
-            "mfem_cuda_fourier_hill_v1" => {
-                ("cusolverDnXgeev", "cuda_with_host_workspace", 2)
-            }
+            "mfem_cuda_fourier_hill_v1" => ("cusolverDnXgeev", "cuda_with_host_workspace", 2),
             _ => return Err(bad()),
         };
     let requested = value.get("requested_execution").ok_or_else(bad)?;
@@ -203,6 +201,86 @@ fn validate_gpu_execution(value: &Value, expected_executor: &str) -> Result<(), 
             .get("total_seconds")
             .and_then(Value::as_f64)
             .is_none_or(|value| value <= 0.0)
+    {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+fn validate_gpu_poisson_execution(value: &Value, plan: &FemPlanIR) -> Result<(), RunError> {
+    let bad = || invalid("GPU FRC Poisson execution provenance is malformed or incomplete");
+    let requested = value.get("requested_execution").ok_or_else(bad)?;
+    let resolved = value.get("resolved_execution").ok_or_else(bad)?;
+    let rhs = resolved
+        .get("poisson_rhs_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(bad)?;
+    let residual = resolved
+        .get("poisson_max_relative_residual")
+        .and_then(Value::as_f64)
+        .ok_or_else(bad)?;
+    let tolerance = resolved
+        .get("poisson_residual_tolerance")
+        .and_then(Value::as_f64)
+        .ok_or_else(bad)?;
+    let aggregate_solves = value
+        .pointer("/receipt/linear_solve_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(bad)?;
+    if !plan.enable_demag {
+        if resolved.get("poisson_solver") != Some(&Value::Null)
+            || resolved
+                .get("poisson_solver_execution")
+                .and_then(Value::as_str)
+                != Some("none")
+            || resolved.get("poisson_solver_kind").and_then(Value::as_str) != Some("none")
+            || resolved
+                .get("poisson_requested_policy_honored")
+                .and_then(Value::as_bool)
+                != Some(true)
+            || rhs != 0
+            || residual != 0.0
+            || tolerance != 0.0
+            || requested.get("demag_solver").is_some()
+        {
+            return Err(bad());
+        }
+        return Ok(());
+    }
+    let policy = plan.demag_solver_policy.clone().unwrap_or_default();
+    if requested.get("demag_solver").and_then(Value::as_str) != Some(policy.solver.as_str())
+        || requested
+            .get("demag_preconditioner")
+            .and_then(Value::as_str)
+            != Some(policy.preconditioner.as_str())
+        || requested
+            .get("demag_relative_tolerance")
+            .and_then(Value::as_f64)
+            != Some(policy.rtol)
+        || requested
+            .get("demag_has_absolute_tolerance")
+            .and_then(Value::as_bool)
+            != Some(policy.atol.is_some())
+        || requested.get("demag_absolute_tolerance") != Some(&json!(policy.atol))
+        || requested
+            .get("demag_max_iterations")
+            .and_then(Value::as_u64)
+            != Some(u64::from(policy.max_iterations))
+        || resolved.get("poisson_solver").and_then(Value::as_str) != Some("cusolverDnDgetrf_getrs")
+        || resolved
+            .get("poisson_solver_execution")
+            .and_then(Value::as_str)
+            != Some("cuda")
+        || resolved.get("poisson_solver_kind").and_then(Value::as_str) != Some("dense_direct")
+        || resolved
+            .get("poisson_requested_policy_honored")
+            .and_then(Value::as_bool)
+            != Some(false)
+        || rhs == 0
+        || aggregate_solves < rhs
+        || tolerance != 1.0e-8
+        || !residual.is_finite()
+        || !(0.0..=tolerance).contains(&residual)
     {
         return Err(bad());
     }
@@ -392,6 +470,11 @@ fn open_branch(
         branch.point_count,
         source.parameters.output_phase_count as usize,
     )?;
+    let mut point_provenance = branch.provenance.clone();
+    point_provenance
+        .as_object_mut()
+        .ok_or_else(|| invalid("orbit branch provenance must be an object"))?
+        .remove("execution");
     let file = File::open(store.join(crate::orbit_branch::INDEX_FILE)).map_err(invalid)?;
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
@@ -399,7 +482,7 @@ fn open_branch(
     let mut statistics = BranchStatistics::default();
     for stage in stages {
         let index = stage.stage_index;
-        if stage.provenance.as_ref() != Some(&branch.provenance) {
+        if stage.provenance.as_ref() != Some(&point_provenance) {
             return Err(invalid(
                 "orbit point provenance disagrees with the certified branch",
             ));
@@ -646,7 +729,7 @@ impl StoredOrbitSource {
         }
         let execution = provenance.execution.clone();
         if let Some(execution) = execution.as_ref() {
-            if regime != ConservativeNnm
+            if !matches!(regime, ConservativeNnm | DrivenFrc)
                 || provenance.requested_device.as_deref() != Some("gpu")
                 || provenance.resolved_device.as_deref() != Some("gpu")
                 || provenance.resolved_backend.as_deref() != Some("fem")
@@ -655,7 +738,15 @@ impl StoredOrbitSource {
             {
                 return Err(invalid("GPU orbit provenance and resolved FEM device disagree"));
             }
-            validate_gpu_execution(execution, "mfem_cuda_conservative_orbit_hbm_v1")?;
+            let expected_executor = if regime == DrivenFrc {
+                "mfem_cuda_driven_orbit_hbm_v1"
+            } else {
+                "mfem_cuda_conservative_orbit_hbm_v1"
+            };
+            validate_gpu_execution(execution, expected_executor)?;
+            if regime == DrivenFrc {
+                validate_gpu_poisson_execution(execution, &fem)?;
+            }
             if fem.gpu_device_index.is_some_and(|index| {
                 execution
                     .get("resolved_execution")

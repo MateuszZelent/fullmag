@@ -14939,7 +14939,7 @@ fn fem_eigen_surface_anisotropy_requires_positive_ks_and_axis() {
 }
 
 #[test]
-fn driven_frc_plans_damped_fem_p1_and_rejects_gpu_and_zero_damping() {
+fn driven_frc_plans_damped_fem_p1_on_cpu_and_strict_gpu_only() {
     let mut ir = fem_frequency_response_mesh_asset_problem();
     ir.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Double;
     for material in &mut ir.materials {
@@ -14967,19 +14967,56 @@ fn driven_frc_plans_damped_fem_p1_and_rejects_gpu_and_zero_damping() {
     assert_eq!(fem.material.damping, 0.02);
     assert!(planned.provenance.notes.iter().any(|note| note.contains("regime=driven_frc")));
 
+    ir.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Strict;
     ir.problem_meta.runtime_metadata.insert(
         "runtime_selection".into(), serde_json::json!({
             "device": "gpu", "execution_precision": "double", "execution_mode": "strict"
         }),
     );
-    assert!(plan(&ir).unwrap_err().reasons.iter().any(|message| {
-        message.contains("only finite conservative 2A")
+    let planned = plan(&ir).expect("strict GPU 2B requires a native FEM P1 plan");
+    assert!(planned.provenance.notes.iter().any(|note| {
+        note.contains("requested_device=gpu")
+            && note.contains("resolved_device=gpu")
+            && note.contains("regime=driven_frc")
     }));
-    ir.problem_meta.runtime_metadata.remove("runtime_selection");
+    let mut invalid = ir.clone();
+    invalid.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Extended;
+    assert!(plan(&invalid)
+        .unwrap_err()
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("strict")));
+    let mut single = ir.clone();
+    single.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Single;
+    assert!(plan(&single)
+        .unwrap_err()
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("conflicts with backend_policy.execution_precision")));
+    single.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({
+            "device": "gpu", "execution_precision": "single", "execution_mode": "strict"
+        }),
+    );
+    assert!(plan(&single)
+        .unwrap_err()
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("nonlinear_dispersion FEM GPU requires strict FP64")));
     for material in &mut ir.materials {
         material.damping = 0.0;
     }
-    assert!(plan(&ir).unwrap_err().reasons.iter().any(|message| message.contains("positive value")));
+    assert!(plan(&ir)
+        .unwrap_err()
+        .reasons
+        .iter()
+        .any(|message| message.contains("positive value")));
+    ir.problem_meta.runtime_metadata.remove("runtime_selection");
+    assert!(plan(&ir)
+        .unwrap_err()
+        .reasons
+        .iter()
+        .any(|message| message.contains("positive value")));
 }
 
 #[test]

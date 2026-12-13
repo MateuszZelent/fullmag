@@ -75,6 +75,8 @@ pub(crate) struct FloquetSpectrum {
     field_evaluations: u64,
     #[serde(skip_serializing)]
     pub gpu_receipt: Option<ffi::fullmag_fem_nonlinear_gpu_receipt_v1>,
+    #[serde(skip_serializing)]
+    pub gpu_poisson_receipt: Option<ffi::fullmag_fem_nonlinear_gpu_poisson_v1>,
 }
 
 fn classify_growth_sign(
@@ -198,13 +200,25 @@ fn decode_floquet_spectrum_with_gpu_execution(
     gpu_execution: Option<&super::nonlinear_gpu_execution::ValidatedGpuExecution>,
 ) -> Result<FloquetSpectrum, RunError> {
     let gpu_attested = gpu_execution.is_some();
-    if gpu_attested
-        && (sector != FloquetSector::Volume
-            || !matches!(options.kind, FloquetOrbitKind::Conservative))
-    {
-        return Err(floquet_error(
-            "validated GPU Hill receipts are admitted only for finite conservative 2A at Q=0",
-        ));
+    if let Some(execution) = gpu_execution {
+        let executor = match (sector, options.kind) {
+            (FloquetSector::Volume, FloquetOrbitKind::Conservative | FloquetOrbitKind::Driven) => {
+                "mfem_cuda_fourier_hill_v1"
+            }
+            (FloquetSector::PeriodicCell { .. }, FloquetOrbitKind::Driven) => {
+                "mfem_cuda_periodic_fourier_hill_v1"
+            }
+            _ => {
+                return Err(floquet_error(
+                    "unsupported orbit or sector in GPU Hill receipt",
+                ))
+            }
+        };
+        if !execution.attests_executor(executor) {
+            return Err(floquet_error(
+                "GPU Hill executor does not match the orbit and sector",
+            ));
+        }
     }
     let phases = options.operator_phases()?;
     let refined = options.hill_harmonics + 1;
@@ -420,6 +434,7 @@ fn decode_floquet_spectrum_with_gpu_execution(
         complex_matrix_dimension: dimension,
         field_evaluations: work,
         gpu_receipt: None,
+        gpu_poisson_receipt: None,
     })
 }
 
@@ -518,6 +533,64 @@ mod tests {
         )
         .is_err());
         assert!(decode_floquet_spectrum(&options, FloquetSector::Volume, 14, &certificate, &mu, &rho).is_err());
+
+        // A driven source has no Goldstone certificate. Check both lane IDs
+        // and the independent-node dimension before accepting the GPU work count.
+        let driven = FloquetOrbitOptions {
+            kind: FloquetOrbitKind::Driven,
+            rf_cos_a_per_m: [1.0, 0.0, 0.0],
+            ..options
+        };
+        let mut cell = Certificate {
+            flags: 0x0f,
+            goldstone_multiplier_distance: -1.0,
+            ..certificate
+        };
+        let finite = decode_floquet_spectrum_with_gpu_execution(
+            &driven,
+            FloquetSector::Volume,
+            14,
+            &cell,
+            &mu,
+            &rho,
+            Some(&execution),
+        )
+        .expect("driven finite spectra use the same GPU field work formula");
+        assert!(finite.goldstone_multiplier_distance.is_none());
+        let periodic = FloquetSector::PeriodicCell {
+            independent_nodes: 14,
+            bloch_demag: true,
+        };
+        cell.active_node_count = 18;
+        cell.flags |= ffi::FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_CELL_BLOCH
+            | ffi::FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_BLOCH_DEMAG;
+        let periodic_execution = super::super::nonlinear_gpu_execution::validate_execution(
+            &receipt,
+            "gpu",
+            "double",
+            "strict",
+            "mfem_cuda_periodic_fourier_hill_v1",
+            2,
+        )
+        .unwrap();
+        let decode_cell = |cert: &Certificate, proof| {
+            decode_floquet_spectrum_with_gpu_execution(
+                &driven,
+                periodic,
+                18,
+                cert,
+                &mu,
+                &rho,
+                Some(proof),
+            )
+        };
+        assert!(decode_cell(&cell, &execution).is_err());
+        assert!(decode_cell(&cell, &periodic_execution).is_ok());
+        cell.goldstone_multiplier_distance = 0.0;
+        assert!(decode_cell(&cell, &periodic_execution).is_err());
+        cell.goldstone_multiplier_distance = -1.0;
+        cell.flags |= 0x30;
+        assert!(decode_cell(&cell, &periodic_execution).is_err());
 
         let mut invalid_receipt = receipt;
         invalid_receipt.kernel_count = 0;
@@ -907,11 +980,13 @@ impl NativeFemBackend {
             ));
         }
         if self.is_gpu_device
-            && (!matches!(options.kind, FloquetOrbitKind::Conservative)
-                || periodic_cell.is_some())
+            && !matches!(
+                options.kind,
+                FloquetOrbitKind::Conservative | FloquetOrbitKind::Driven
+            )
         {
             return Err(floquet_error(
-                "the strict FEM GPU Hill lane currently supports finite conservative 2A at Q=0 only",
+                "the strict FEM GPU Hill lane supports conservative 2A and driven 2B HBM only",
             ));
         }
         let size = 2 * options.num_exponents as usize;
@@ -919,6 +994,7 @@ impl NativeFemBackend {
         let mut rho = vec![f64::NAN; size];
         let mut cert = ffi::fullmag_fem_floquet_hill_certificate_v1::default();
         let mut gpu_receipt = ffi::fullmag_fem_nonlinear_gpu_receipt_v1::default();
+        let mut gpu_poisson_receipt = ffi::fullmag_fem_nonlinear_gpu_poisson_v1::default();
         let (interrupt_poll, interrupt_user_data) =
             interrupt.map_or((None, std::ptr::null_mut()), |flag| {
                 (
@@ -956,16 +1032,31 @@ impl NativeFemBackend {
         // The backend exclusively owns its field workspace during the call.
         let (status, sector) = if let Some((q, independent_nodes, bloch_demag)) = periodic_cell {
             let status = unsafe {
-                ffi::fullmag_fem_backend_solve_periodic_floquet_hill_v1(
-                    self.handle,
-                    &request,
-                    q.as_ptr(),
-                    mu.as_mut_ptr(),
-                    mu.len() as u64,
-                    rho.as_mut_ptr(),
-                    rho.len() as u64,
-                    &mut cert,
-                )
+                if self.is_gpu_device {
+                    ffi::fullmag_fem_backend_solve_periodic_floquet_hill_gpu_v2(
+                        self.handle,
+                        &request,
+                        q.as_ptr(),
+                        mu.as_mut_ptr(),
+                        mu.len() as u64,
+                        rho.as_mut_ptr(),
+                        rho.len() as u64,
+                        &mut cert,
+                        &mut gpu_receipt,
+                        &mut gpu_poisson_receipt,
+                    )
+                } else {
+                    ffi::fullmag_fem_backend_solve_periodic_floquet_hill_v1(
+                        self.handle,
+                        &request,
+                        q.as_ptr(),
+                        mu.as_mut_ptr(),
+                        mu.len() as u64,
+                        rho.as_mut_ptr(),
+                        rho.len() as u64,
+                        &mut cert,
+                    )
+                }
             };
             (
                 status,
@@ -979,21 +1070,36 @@ impl NativeFemBackend {
         } = options.kind
         {
             let status = unsafe {
-                ffi::fullmag_fem_backend_solve_dc_floquet_hill_v1(
-                    self.handle,
-                    &request,
-                    current_density_a_per_m2,
-                    mu.as_mut_ptr(),
-                    mu.len() as u64,
-                    rho.as_mut_ptr(),
-                    rho.len() as u64,
-                    &mut cert,
-                )
+                if self.is_gpu_device {
+                    ffi::fullmag_fem_backend_solve_dc_floquet_hill_gpu_v2(
+                        self.handle,
+                        &request,
+                        current_density_a_per_m2,
+                        mu.as_mut_ptr(),
+                        mu.len() as u64,
+                        rho.as_mut_ptr(),
+                        rho.len() as u64,
+                        &mut cert,
+                        &mut gpu_receipt,
+                        &mut gpu_poisson_receipt,
+                    )
+                } else {
+                    ffi::fullmag_fem_backend_solve_dc_floquet_hill_v1(
+                        self.handle,
+                        &request,
+                        current_density_a_per_m2,
+                        mu.as_mut_ptr(),
+                        mu.len() as u64,
+                        rho.as_mut_ptr(),
+                        rho.len() as u64,
+                        &mut cert,
+                    )
+                }
             };
             (status, FloquetSector::Volume)
         } else if self.is_gpu_device {
             let status = unsafe {
-                ffi::fullmag_fem_backend_solve_floquet_hill_gpu_v1(
+                ffi::fullmag_fem_backend_solve_floquet_hill_gpu_v2(
                     self.handle,
                     &request,
                     mu.as_mut_ptr(),
@@ -1002,6 +1108,7 @@ impl NativeFemBackend {
                     rho.len() as u64,
                     &mut cert,
                     &mut gpu_receipt,
+                    &mut gpu_poisson_receipt,
                 )
             };
             (status, FloquetSector::Volume)
@@ -1028,7 +1135,11 @@ impl NativeFemBackend {
                 "gpu",
                 "double",
                 "strict",
-                "mfem_cuda_fourier_hill_v1",
+                if periodic_cell.is_some() {
+                    "mfem_cuda_periodic_fourier_hill_v1"
+                } else {
+                    "mfem_cuda_fourier_hill_v1"
+                },
                 2,
             )?)
         } else {
@@ -1045,6 +1156,7 @@ impl NativeFemBackend {
         )?;
         if gpu_execution.is_some() {
             spectrum.gpu_receipt = Some(gpu_receipt);
+            spectrum.gpu_poisson_receipt = Some(gpu_poisson_receipt);
         }
         Ok(spectrum)
     }

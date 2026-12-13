@@ -83,6 +83,10 @@ __device__ inline void mark_kernel(unsigned long long *counter) {
 }
 #endif
 
+struct Interrupted final : std::runtime_error {
+    Interrupted() : std::runtime_error("nonlinear FEM GPU execution interrupted") {}
+};
+
 // One call owns its stream, handles, live-byte ledger and device-side progress.
 // External libraries have their own internal allocations and kernel launches.
 struct Workspace final {
@@ -138,6 +142,14 @@ struct Workspace final {
     Receipt &stats() noexcept { return stats_; }
     const Receipt &stats() const noexcept { return stats_; }
 
+    void set_interrupt(bool (*poll)(void *) noexcept, void *owner) noexcept {
+        poll_ = poll;
+        interrupt_owner_ = owner;
+    }
+    void check_interrupt() const {
+        if (poll_ && poll_(interrupt_owner_)) throw Interrupted{};
+    }
+
     void launched(const char *name) {
         check_cuda(cudaGetLastError(), name);
         ++expected_;
@@ -191,6 +203,8 @@ private:
     std::uint64_t active_ = 0;
     std::uint64_t expected_ = 0;
     Receipt stats_{};
+    void *interrupt_owner_ = nullptr;
+    bool (*poll_)(void *) noexcept = nullptr;
 };
 
 class ScopedTimer final {

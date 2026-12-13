@@ -266,7 +266,8 @@ static int solve_floquet_hill_impl(
     double *out_multiplier_ri,
     uint64_t out_multiplier_len,
     fullmag_fem_floquet_hill_certificate_v1 *certificate,
-    fullmag_fem_nonlinear_gpu_receipt_v1 *receipt)
+    fullmag_fem_nonlinear_gpu_receipt_v1 *receipt,
+    fullmag_fem_nonlinear_gpu_poisson_v1 *poisson = nullptr)
 {
     if (handle == nullptr) {
         set_error(nullptr, "FEM Floquet-Hill requires an exclusively owned backend handle");
@@ -563,7 +564,7 @@ static int solve_floquet_hill_impl(
             result.maximum_outer_harmonic_fraction;
         output_certificate.goldstone_multiplier_distance =
             result.goldstone_multiplier_distance;
-        execution.finish(receipt);
+        execution.finish(receipt, poisson);
         std::copy(mu_ri.begin(), mu_ri.end(), out_mu_s_inv_ri);
         std::copy(multiplier_ri.begin(), multiplier_ri.end(), out_multiplier_ri);
         *certificate = output_certificate;
@@ -582,6 +583,7 @@ static int solve_floquet_hill_impl(
     (void)out_multiplier_len;
     (void)certificate;
     (void)receipt;
+    (void)poisson;
     set_error(handle,
         "FEM Floquet-Hill requires the native MFEM stack and real PETSc/SLEPc build");
     return FULLMAG_FEM_ERR_UNAVAILABLE;
@@ -641,10 +643,26 @@ int fullmag_fem_backend_solve_floquet_hill_gpu_v1(
     uint64_t out_multiplier_len,
     fullmag_fem_floquet_hill_certificate_v1 *certificate,
     fullmag_fem_nonlinear_gpu_receipt_v1 *receipt) {
-    return fullmag::fem::nonlinear::abi::invoke_gpu(handle, receipt, [&](auto device) {
+    fullmag_fem_nonlinear_gpu_poisson_v1 poisson{};
+    return fullmag_fem_backend_solve_floquet_hill_gpu_v2(
+        handle, request, out_mu_s_inv_ri, out_mu_len, out_multiplier_ri, out_multiplier_len,
+        certificate, receipt, &poisson);
+}
+
+int fullmag_fem_backend_solve_floquet_hill_gpu_v2(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_floquet_hill_request_v1 *request,
+    double *out_mu_s_inv_ri,
+    uint64_t out_mu_len,
+    double *out_multiplier_ri,
+    uint64_t out_multiplier_len,
+    fullmag_fem_floquet_hill_certificate_v1 *certificate,
+    fullmag_fem_nonlinear_gpu_receipt_v1 *receipt,
+    fullmag_fem_nonlinear_gpu_poisson_v1 *poisson) {
+    return fullmag::fem::nonlinear::abi::invoke_gpu(handle, receipt, poisson, [&](auto device) {
         return solve_floquet_hill_impl<decltype(device)::value>(
             handle, request, nullptr, false, nullptr,
-            out_mu_s_inv_ri, out_mu_len, out_multiplier_ri, out_multiplier_len, certificate, receipt);
+            out_mu_s_inv_ri, out_mu_len, out_multiplier_ri, out_multiplier_len, certificate, receipt, poisson);
     });
 }
 
@@ -658,10 +676,27 @@ int fullmag_fem_backend_solve_dc_floquet_hill_gpu_v1(
     uint64_t out_multiplier_len,
     fullmag_fem_floquet_hill_certificate_v1 *certificate,
     fullmag_fem_nonlinear_gpu_receipt_v1 *receipt) {
-    return fullmag::fem::nonlinear::abi::invoke_gpu(handle, receipt, [&](auto device) {
+    fullmag_fem_nonlinear_gpu_poisson_v1 poisson{};
+    return fullmag_fem_backend_solve_dc_floquet_hill_gpu_v2(
+        handle, request, current_density_a_per_m2, out_mu_s_inv_ri, out_mu_len,
+        out_multiplier_ri, out_multiplier_len, certificate, receipt, &poisson);
+}
+
+int fullmag_fem_backend_solve_dc_floquet_hill_gpu_v2(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_floquet_hill_request_v1 *request,
+    double current_density_a_per_m2,
+    double *out_mu_s_inv_ri,
+    uint64_t out_mu_len,
+    double *out_multiplier_ri,
+    uint64_t out_multiplier_len,
+    fullmag_fem_floquet_hill_certificate_v1 *certificate,
+    fullmag_fem_nonlinear_gpu_receipt_v1 *receipt,
+    fullmag_fem_nonlinear_gpu_poisson_v1 *poisson) {
+    return fullmag::fem::nonlinear::abi::invoke_gpu(handle, receipt, poisson, [&](auto device) {
         return solve_floquet_hill_impl<decltype(device)::value>(
             handle, request, nullptr, false, &current_density_a_per_m2,
-            out_mu_s_inv_ri, out_mu_len, out_multiplier_ri, out_multiplier_len, certificate, receipt);
+            out_mu_s_inv_ri, out_mu_len, out_multiplier_ri, out_multiplier_len, certificate, receipt, poisson);
     });
 }
 
@@ -675,9 +710,26 @@ int fullmag_fem_backend_solve_periodic_floquet_hill_gpu_v1(
     uint64_t out_multiplier_len,
     fullmag_fem_floquet_hill_certificate_v1 *certificate,
     fullmag_fem_nonlinear_gpu_receipt_v1 *receipt) {
-    return fullmag::fem::nonlinear::abi::invoke_gpu(handle, receipt, [&](auto device) {
+    fullmag_fem_nonlinear_gpu_poisson_v1 poisson{};
+    return fullmag_fem_backend_solve_periodic_floquet_hill_gpu_v2(
+        handle, request, q_xyz_rad_per_m, out_mu_s_inv_ri, out_mu_len, out_multiplier_ri,
+        out_multiplier_len, certificate, receipt, &poisson);
+}
+
+int fullmag_fem_backend_solve_periodic_floquet_hill_gpu_v2(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_floquet_hill_request_v1 *request,
+    const double q_xyz_rad_per_m[3],
+    double *out_mu_s_inv_ri,
+    uint64_t out_mu_len,
+    double *out_multiplier_ri,
+    uint64_t out_multiplier_len,
+    fullmag_fem_floquet_hill_certificate_v1 *certificate,
+    fullmag_fem_nonlinear_gpu_receipt_v1 *receipt,
+    fullmag_fem_nonlinear_gpu_poisson_v1 *poisson) {
+    return fullmag::fem::nonlinear::abi::invoke_gpu(handle, receipt, poisson, [&](auto device) {
         return solve_floquet_hill_impl<decltype(device)::value>(
             handle, request, q_xyz_rad_per_m, true, nullptr,
-            out_mu_s_inv_ri, out_mu_len, out_multiplier_ri, out_multiplier_len, certificate, receipt);
+            out_mu_s_inv_ri, out_mu_len, out_multiplier_ri, out_multiplier_len, certificate, receipt, poisson);
     });
 }

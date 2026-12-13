@@ -296,18 +296,18 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         .and_then(serde_json::Value::as_object)
         .and_then(|selection| selection.get("execution_mode"))
         .is_none_or(|mode| mode.as_str() == Some("strict"));
-    let gpu_2a_orbit = matches!(&problem.study,
-        StudyIR::NonlinearDispersion { orbit, .. }
-            if orbit.method == fullmag_ir::NonlinearOrbitMethodIR::HbmS2
-                && orbit.regime == fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
-                && orbit.waveguide.is_none()
-                && orbit.driven_response.is_none()
-                && orbit.auto_oscillator.is_none());
-    let gpu_2a_floquet = matches!(&problem.study,
-        StudyIR::FloquetStability { stability, .. }
-            if stability.modulation_q_grid.as_slice() == &[[0.0; 3]]
-                && stability.orbit_method.is_none_or(|method|
-                    method == fullmag_ir::NonlinearOrbitMethodIR::HbmS2));
+    let gpu_stage = fullmag_ir::nonlinear_fem_gpu_stage(&problem.study);
+    let gpu_nonlinear_orbit = matches!(
+        gpu_stage,
+        Some(
+            fullmag_ir::NonlinearFemGpuStage::ConservativeOrbit2A
+                | fullmag_ir::NonlinearFemGpuStage::DrivenOrbit2B
+        )
+    );
+    let gpu_floquet_hill = matches!(
+        gpu_stage,
+        Some(fullmag_ir::NonlinearFemGpuStage::FloquetHill)
+    );
     let resolved_backend = match problem.backend_policy.requested_backend {
         BackendTarget::Auto if nonlinear_orbit || floquet_stability || dispersive_nep => BackendTarget::Fem,
         BackendTarget::Fdm => BackendTarget::Fdm,
@@ -346,12 +346,12 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
     if floquet_stability || dispersive_nep {
         let study = if floquet_stability { "floquet_stability" } else { "dispersive_nep" };
         if resolved_backend != BackendTarget::Fem
-            || (gpu_requested && (dispersive_nep || !gpu_2a_floquet))
+            || (gpu_requested && (dispersive_nep || !gpu_floquet_hill))
         {
             errors.push(if gpu_requested && dispersive_nep {
                 "dispersive_nep is CPU-only; forced FEM GPU is unsupported; fallback=none".into()
             } else if gpu_requested {
-                format!("{study} forced FEM GPU currently supports only finite conservative 2A HBM_S2 at Q=0; fallback=none")
+                format!("{study} forced FEM GPU supports strict FP64 HBM_S2 Hill for Γ and pinned periodic 2B Q; fallback=none")
             } else {
                 format!("{study} requires native FEM; fallback=none")
             });
@@ -368,9 +368,9 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         }
     }
     if nonlinear_orbit {
-        if resolved_backend != BackendTarget::Fem || (gpu_requested && !gpu_2a_orbit) {
+        if resolved_backend != BackendTarget::Fem || (gpu_requested && !gpu_nonlinear_orbit) {
             errors.push(if gpu_requested {
-                "nonlinear_dispersion forced FEM GPU currently supports only finite conservative 2A HBM_S2; fallback=none".into()
+                "nonlinear_dispersion forced FEM GPU supports strict FP64 finite conservative 2A or driven 2B HBM_S2; fallback=none".into()
             } else {
                 "nonlinear_dispersion requires native FEM; fallback=none".into()
             });
@@ -595,10 +595,21 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         let reason = if fem.fe_order != 1 || fem.precision != fullmag_ir::ExecutionPrecision::Double {
             Some("nonlinear_dispersion requires an FP64 FEM P1 carrier")
         } else if gpu_requested
+            && gpu_stage == Some(fullmag_ir::NonlinearFemGpuStage::ConservativeOrbit2A)
             && (!fem.mesh.periodic_node_pairs.is_empty()
                 || !fem.mesh.periodic_boundary_pairs.is_empty())
         {
             Some("forced FEM GPU conservative 2A requires a finite nonperiodic carrier")
+        } else if gpu_requested
+            && fem.enable_demag
+            && gpu_stage == Some(fullmag_ir::NonlinearFemGpuStage::ConservativeOrbit2A)
+        {
+            Some("forced FEM GPU conservative 2A does not support demag; fallback=none")
+        } else if gpu_requested
+            && fem.enable_demag
+            && fem.demag_realization != Some(fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet)
+        {
+            Some("forced nonlinear FEM GPU demag requires a Dirichlet airbox; fallback=none")
         } else if auto_oscillator && !fem.mesh.periodic_node_pairs.is_empty() {
             Some("nonlinear_dispersion auto_oscillator does not support periodic node constraints")
         } else if !driven_frc && !fem.mesh.periodic_node_pairs.is_empty() {

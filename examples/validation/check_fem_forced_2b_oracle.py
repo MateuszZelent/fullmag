@@ -23,8 +23,18 @@ from scipy.linalg import eigvalsh
 from scipy.optimize import linear_sum_assignment
 
 if __package__:
+    from ._fem_execution_attestation import (
+        require_fem_execution,
+        require_hill_device,
+        require_source_manifest_pin,
+    )
     from ._fem_spectral_certificates import bounded, check_hill_certificates
 else:
+    from _fem_execution_attestation import (
+        require_fem_execution,
+        require_hill_device,
+        require_source_manifest_pin,
+    )
     from _fem_spectral_certificates import bounded, check_hill_certificates
 
 MU0 = 4.0e-7 * math.pi
@@ -146,13 +156,26 @@ def read_frc_frames(
     point_index: int,
     expected_nodes: int,
     active: set[int],
+    *,
+    expected_backend: str = "fem",
+    expected_device: str = "cpu",
 ) -> tuple[list[list[list[float]]], str]:
     require(manifest.get("schema_version") == "fullmag.driven_frc.v1", "wrong FRC schema")
     require(manifest.get("state") == "completed", "source FRC branch is not completed")
     provenance = manifest["provenance"]
-    require(provenance.get("resolved_backend") == "fem", "source orbit is not FEM")
-    require(provenance.get("resolved_device") == "cpu", "source orbit is not CPU")
+    require(provenance.get("resolved_backend") == expected_backend, "source orbit backend differs from expectation")
+    require(provenance.get("resolved_device") == expected_device, "source orbit device differs from expectation")
     require(provenance.get("resolved_precision") == "double", "source orbit is not FP64")
+    require_fem_execution(
+        provenance,
+        expected_backend=expected_backend,
+        expected_device=expected_device,
+        expected_executor="mfem_cuda_driven_orbit_hbm_v1" if expected_device == "gpu" else None,
+        expected_linear_solver="cusolverDnDgetrf_getrs" if expected_device == "gpu" else None,
+        expected_linear_solver_execution="cuda" if expected_device == "gpu" else None,
+        expected_host_solver_fallback=False if expected_device == "gpu" else None,
+        minimum_linear_solve_count=1 if expected_device == "gpu" else 0,
+    )
     require(provenance.get("method") == "hbm_s2", "source orbit is not HBM S2")
     require(provenance.get("regime") == "driven_frc", "source orbit is not driven FRC")
     require(provenance.get("magnetization_layout") == "phase-major, then node-major interleaved xyz", "unexpected FRC field layout")
@@ -441,12 +464,29 @@ def _decode_pairs(values: list[list[float]]) -> list[complex]:
     return [complex(float(pair[0]), float(pair[1])) for pair in values]
 
 
-def _check_spectrum_identity(manifest: dict[str, Any], records: list[dict[str, Any]], expected_count: int) -> None:
+def _check_spectrum_identity(
+    manifest: dict[str, Any],
+    records: list[dict[str, Any]],
+    expected_count: int,
+    *,
+    expected_backend: str,
+    expected_device: str,
+) -> None:
     require(manifest.get("schema_version") == "fullmag.floquet_stability.v1", "wrong Floquet artifact schema")
     require(manifest.get("state") == "completed", "periodic driven 2B Floquet artifact is not completed")
     require(manifest.get("source_orbit_kind") == "periodic_driven_frc_2b", "source orbit was not classified as driven 2B")
-    require(manifest.get("resolved_backend") == "fem" and manifest.get("resolved_device") == "cpu", "result is not FEM CPU")
+    require(
+        manifest.get("resolved_backend") == expected_backend
+        and manifest.get("resolved_device") == expected_device,
+        f"result is not FEM {expected_device.upper()}",
+    )
     require(manifest.get("resolved_precision") == "double", "result is not FP64")
+    if expected_device == "gpu":
+        require(manifest.get("requested_device") == "gpu", "Hill manifest lost the explicit GPU request")
+        require(
+            manifest.get("engine") == "mfem_cuda_periodic_fourier_hill_v1",
+            "periodic Hill manifest reports the wrong GPU executor",
+        )
     require(manifest.get("bloch_phase_convention") == "exp_minus_i_q_dot_delta_r", "wrong Bloch phase convention")
     require(manifest.get("goldstone_policy") == "not_applicable_for_driven_2b", "driven 2B incorrectly requests a Goldstone mode")
     require(manifest.get("sample_count") == len(records) == expected_count, "wrong number of point/Q Floquet records")
@@ -464,7 +504,14 @@ def _check_spectrum_identity(manifest: dict[str, Any], records: list[dict[str, A
     require(isinstance(certificate, dict) and certificate.get("certificate_status") == "accepted", "periodic mesh certificate is missing/unaccepted")
 
 
-def check(floquet_dir: Path, frc_dir: Path, *, original_grid: bool = False) -> None:
+def check(
+    floquet_dir: Path,
+    frc_dir: Path,
+    *,
+    original_grid: bool = False,
+    expected_backend: str = "fem",
+    expected_device: str = "cpu",
+) -> dict[str, Any]:
     selected = BRANCH_POINTS if original_grid else tuple(sorted((*BRANCH_POINTS, SPATIAL_POINT)))
     signed = (QX,) if original_grid else (QX, Q_LONG)
     sectors = (0.0, *(sign * wave for wave in signed for sign in (+1, -1)))
@@ -472,10 +519,29 @@ def check(floquet_dir: Path, frc_dir: Path, *, original_grid: bool = False) -> N
     manifest = read_json(floquet_dir / "manifest.json")
     records = [json.loads(line) for line in (floquet_dir / "spectra.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     expected_count = len(selected) * len(grid)
-    _check_spectrum_identity(manifest, records, expected_count)
+    _check_spectrum_identity(
+        manifest,
+        records,
+        expected_count,
+        expected_backend=expected_backend,
+        expected_device=expected_device,
+    )
+    if expected_device == "gpu":
+        for record in records:
+            require_fem_execution(
+                record,
+                expected_backend=expected_backend,
+                expected_device=expected_device,
+                expected_executor="mfem_cuda_periodic_fourier_hill_v1",
+                minimum_linear_solve_count=2,
+            )
 
     plan_bytes = (frc_dir / "resolved_fem_orbit_plan.json").read_bytes()
-    frc_manifest = read_json(frc_dir / "frc_manifest.json")
+    frc_manifest_bytes = (frc_dir / "frc_manifest.json").read_bytes()
+    frc_manifest = json.loads(frc_manifest_bytes)
+    if expected_device == "gpu":
+        require_source_manifest_pin(manifest, frc_manifest_bytes)
+    require_hill_device(frc_manifest.get("provenance"), records, expected_device=expected_device)
     require(frc_manifest.get("points") == "points.jsonl", "unexpected FRC index")
     raw_rows = (frc_dir / "points.jsonl").read_bytes().splitlines(keepends=True)
     require(all(line.endswith(b"\n") for line in raw_rows), "unsealed FRC point index")
@@ -542,7 +608,15 @@ def check(floquet_dir: Path, frc_dir: Path, *, original_grid: bool = False) -> N
     maximum_multiplier_error = 0.0
     spectral_radii: dict[tuple[int, float], float] = {}
     for point_index in selected:
-        frames, phase_digest = read_frc_frames(frc_dir, frc_manifest, point_index, len(nodes), magnetic_set)
+        frames, phase_digest = read_frc_frames(
+            frc_dir,
+            frc_manifest,
+            point_index,
+            len(nodes),
+            magnetic_set,
+            expected_backend=expected_backend,
+            expected_device=expected_device,
+        )
         point = rows[point_index]
         point_hash = hashlib.sha256(raw_rows[point_index]).hexdigest()
         omega = float(point["angular_frequency_rad_s"])
@@ -561,6 +635,13 @@ def check(floquet_dir: Path, frc_dir: Path, *, original_grid: bool = False) -> N
             check_hill_certificates(
                 analysis, temporal_replicas=True, goldstone=False, omega=omega,
                 num_exponents=6, saved_phases=len(frames), reduced_nodes=reduction_count,
+                expected_device=expected_device,
+                execution_row=record if expected_device == "gpu" else None,
+                expected_executor=(
+                    "mfem_cuda_periodic_fourier_hill_v1"
+                    if expected_device == "gpu"
+                    else None
+                ),
             )
             maximum_hill_error = max(maximum_hill_error, analysis["max_backward_error"])
             require(analysis["active_node_count"] == len(active_nodes), "magnetic P1 node count differs")
@@ -639,7 +720,7 @@ def check(floquet_dir: Path, frc_dir: Path, *, original_grid: bool = False) -> N
         all(spectral_radii[(index, q)] < 1.0 for index in selected for q in (+QX, -QX)),
         "unexpected instability for the 160 nm modulation",
     )
-    spatial_result = ""
+    spatial_metrics: dict[str, float] | None = None
     if not original_grid:
         for index in selected:
             grows = index in (SPATIAL_POINT, BRANCH_POINTS[1])
@@ -647,24 +728,26 @@ def check(floquet_dir: Path, frc_dir: Path, *, original_grid: bool = False) -> N
                 radius = spectral_radii[(index, q)]
                 require(radius > 1.0 if grows else radius < 1.0,
                         f"wrong 480 nm stability at point {index}, Q={q}")
-        spatial_result = (
-            f"point {SPATIAL_POINT} radii (Gamma, 480 nm, 160 nm)="
-            f"{[round(spectral_radii[SPATIAL_POINT, q], 8) for q in (0.0, Q_LONG, QX)]}, "
-        )
+        spatial_metrics = {
+            "gamma": spectral_radii[SPATIAL_POINT, 0.0],
+            "q_480nm": spectral_radii[SPATIAL_POINT, Q_LONG],
+            "q_160nm": spectral_radii[SPATIAL_POINT, QX],
+        }
     mass_name = exchange_by_q[0.0][2]
     exchange_ratio = exchange_by_q[+QX][0][0] / (QX * QX)
-    print(
-        "PASS forced 2B oracle: "
-        f"active_nodes={len(active_nodes)}, N_reduced={reduction_count}, "
-        f"K+1 dimension={2 * reduction_count * 9}, Ms mass={mass_name}, "
-        f"lambda_min(Q)/Q^2={exchange_ratio:.6g}, "
-        f"max Hill backward error={maximum_hill_error:.4e}, "
-        f"max relative tangent multiplier error={maximum_multiplier_error:.4e}, "
-        f"Gamma spectral radii={[round(radius, 8) for radius in gamma_radii]}, "
-        f"matched multipliers={6 * len(records)}, {spatial_result}"
-        "pinned Gamma pump, signed seam phases, exact full-LLG tangent, "
-        "K/K+1 and no-Goldstone certificate"
-    )
+    return {
+        "active_nodes": len(active_nodes),
+        "reduced_nodes": reduction_count,
+        "k_plus_1_complex_dimension": 2 * reduction_count * 9,
+        "mass_method": mass_name,
+        "lambda_min_q_over_q_squared": float(exchange_ratio),
+        "max_hill_backward_error": maximum_hill_error,
+        "max_relative_tangent_multiplier_error": maximum_multiplier_error,
+        "gamma_spectral_radii": [float(radius) for radius in gamma_radii],
+        "matched_multipliers": 6 * len(records),
+        "goldstone_certified": False,
+        "spatial_point_radii": spatial_metrics,
+    }
 
 
 def main() -> None:
@@ -675,8 +758,15 @@ def main() -> None:
         "--original-grid", action="store_true",
         help="check the archived three-point, three-sector case without the 480 nm regression",
     )
+    parser.add_argument("--expected-device", choices=("cpu", "gpu"), default="cpu")
     args = parser.parse_args()
-    check(args.floquet_dir, args.frc_dir, original_grid=args.original_grid)
+    result = check(
+        args.floquet_dir,
+        args.frc_dir,
+        original_grid=args.original_grid,
+        expected_device=args.expected_device,
+    )
+    print("PASS forced 2B oracle: " + json.dumps(result, sort_keys=True, allow_nan=False))
 
 
 if __name__ == "__main__":

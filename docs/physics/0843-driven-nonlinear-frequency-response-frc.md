@@ -1,4 +1,4 @@
-# Wymuszona nieliniowa odpowiedź częstotliwościowa FRC — FEM CPU
+# Wymuszona nieliniowa odpowiedź częstotliwościowa FRC w FEM
 
 - Status: kwalifikacja FEM CPU P1 FP64 na wzorcu makrospinowym z wymianą. Natywne CTest 4/4, pełny przebieg CLI i niezależna weryfikacja zapisanych orbit zakończone.
 - Właściciel kontraktu: dynamika magnetyzacji, reżim Driven-FRC (Tier 2B)
@@ -10,7 +10,7 @@
 
 Reżim 2B wyznacza okresową odpowiedź magnetyzacji na jawnie zadane pole RF z dwiema laboratoryjnymi kwadraturami w obecności tłumienia Gilberta. Dla każdej zaakceptowanej wartości częstości napędu szukamy całego okresowego stanu na sferze jednostkowej, a następnie śledzimy jego gałąź po częstotliwości przez punkty zwrotne. Jest to nieliniowe zagadnienie brzegowe dla dokładnego LLG, a nie rozwinięcie małego kąta wokół równowagi ani liniowy solver frequency-domain. Skrypt demonstracyjny używa kołowego napędu.
 
-Zakres obecnej realizacji jest ograniczony do pełnej geometrii 3D FEM P1, FP64, CPU i jawnych statycznych pól zachowawczych oraz jednego przestrzennie jednorodnego pola RF. FDM i GPU pozostają poza zakresem. Przykład [`fem_driven_frc_foldover.py`](../../examples/fem_driven_frc_foldover.py) używa małego sześcianu z siatką tetraedryczną, jednorodnego stanu początkowego i nie włącza demagnetyzacji; daje to niezależny wzorzec makrospinowy bez przybliżenia małego kąta.
+Model obejmuje pełną geometrię 3D FEM P1, FP64, jawne statyczne pola zachowawcze i jedno przestrzennie jednorodne pole RF. Warunki użycia GPU i niezależne wyniki prób przedstawia [nota 0853](0853-fem-gpu-nonlinear-orbits-and-floquet.md). FDM nie obsługuje tego etapu. Przykład [`fem_driven_frc_foldover.py`](../../examples/fem_driven_frc_foldover.py) używa małego sześcianu z siatką tetraedryczną, jednorodnego stanu początkowego i nie włącza demagnetyzacji; daje to niezależny wzorzec makrospinowy bez przybliżenia małego kąta.
 
 (governing-equations)=
 ## 2. Równania rządzące i dyskretyzacja harmoniczna
@@ -176,7 +176,7 @@ Macierz $C(\mathbf 0)$ rozszerza niezależne nodalne stopnie swobody komórki do
 
 Wartości węzłowe materiału muszą zgadzać się w klasie periodycznej. Względna tolerancja $10^{-12}$ jest odniesiona do większego z modułów obu porównywanych wartości. Dla pary zer wymaga dokładnej równości. Dla stałej wymiany rzędu $10^{-11}\,\mathrm{J/m}$ próg ten ma rząd $10^{-23}\,\mathrm{J/m}$. Taka kontrola wykrywa skok o kilka procent na szwie również dla wielkości małych w jednostkach SI.
 
-Pary węzłów, ich translacje, klasy równoważności, komórka P1, materiały oraz RF należą do fingerprintu źródła. Nie dodaje się warunku fazowego: zewnętrzne RF nadal kotwiczy fazę odpowiedzi także dla okresowej komórki. Ta realizacja dotyczy FEM CPU P1 FP64; wymuszony tor GPU oraz FDM nie korzystają z tej numeryki.
+Pary węzłów, ich translacje, klasy równoważności, komórka P1, materiały oraz RF należą do fingerprintu źródła. Nie dodaje się warunku fazowego: zewnętrzne RF nadal kotwiczy fazę odpowiedzi także dla okresowej komórki. W obu torach FEM obowiązuje P1 FP64. Wymuszone GPU korzysta z osobnych kerneli pola, projekcji i korektora.
 
 Wymuszenie łamie ciągłą symetrię przesunięcia czasu, więc faza orbity jest już wyznaczona przez $\phi_{\rm rf}$: **nie dodajemy warunku fazowego**. Tłumienie i praca RF usuwają całkę energii, więc **nie dodajemy sztucznego tłumienia ani niezależnego więzu amplitudy**. W tej publicznej wersji pole RF jest stałe podczas kontynuacji, a parametrem łuku jest częstotliwość $\omega_{\rm rf}$.
 
@@ -452,22 +452,22 @@ study.stages.add_nonlinear_frequency_response(
 
 | Parametr | Typ | Domyślnie | Jednostka SI | Walidacja | Znaczenie | Obsługa | `ProblemIR` |
 |---|---|---|---|---|---|---|---|
-| `stage_id` | `str \| None` | automatyczny identyfikator etapu | $1$ | Jeśli podano: niepusty i unikalny w studium | Tożsamość etapu i jego artefaktów | FEM CPU | Metadane etapu |
-| `method` | `Literal["hbm_s2"]` | `"hbm_s2"` | $1$ | Jedyna dozwolona wartość to `"hbm_s2"` | Harmonic-balance method w mapie sferycznej | FEM CPU | `study.method` |
-| `frequency_start_hz`, `frequency_stop_hz` | `float` | wymagane | $\mathrm{Hz}$ | Skończone, dodatnie, różne; także $2\pi f$ musi być skończone; kolejność wyznacza kierunek gałęzi | Dwa stałoczęstotliwościowe anchory startowe i orientacja śledzenia częstotliwości | FEM CPU | `study.driven_response.{frequency_start_hz,frequency_stop_hz}` |
-| `excitation_field_a_per_m` | `tuple[float,float,float]` | wymagane | $\mathrm{A\,m^{-1}}$ | Skończone składowe; razem z wektorem sinusowym pole nie może być zerowe | Kosinusowy wektor pola RF w osiach laboratoryjnych | FEM CPU | `study.driven_response.excitation_field_a_per_m` |
-| `excitation_quadrature_field_a_per_m` | `tuple[float,float,float] \| None` | None (normalizowane do (0,0,0)) | $\mathrm{A\,m^{-1}}$ | Skończone składowe | Sinusowy wektor RF; razem z kosinusem definiuje polaryzację | FEM CPU | `study.driven_response.excitation_quadrature_field_a_per_m` |
-| `excitation_phase_rad` | `float` | `0.0` | $\mathrm{rad}$ | Skończona wartość | Wspólne przesunięcie fazy obu kwadratur RF | FEM CPU | `study.driven_response.excitation_phase_rad` |
-| `continuation` | `fm.PalcContinuationPolicy \| Mapping[str, object] \| None` | `None` (polityka domyślna) | pola zgodnie z wierszami niżej | `0 < min_arc_step <= initial_arc_step <= max_arc_step <= 2`; `max_steps` 1–10000; `newton_rtol` $(0,1)$; iteracje 1–200 | Predyktor-korektor PALC | FEM CPU | `study.driven_response.continuation` |
-| `continuation.initial_arc_step`, `min_arc_step`, `max_arc_step` | `float` | `0.01`, `1e-5`, `0.05` | $1$ | Skończone; spełniają wspólny porządek i górny limit 2 | Początkowa, minimalna i maksymalna długość łuku | FEM CPU | `study.driven_response.continuation.*` |
-| `continuation.max_steps` | `int` | `160` | $1$ | Liczba całkowita 1–10000 | Górna granica zaakceptowanych kroków kontynuacji | FEM CPU | `study.driven_response.continuation.max_steps` |
-| `continuation.newton_rtol` | `float` | `1e-10` | $1$ | Skończone w $(0,1)$ | Względna tolerancja korektora Newtona | FEM CPU | `study.driven_response.continuation.newton_rtol` |
-| `continuation.max_newton_iterations` | `int` | `20` | $1$ | Liczba całkowita 1–200 | Limit iteracji korektora | FEM CPU | `study.driven_response.continuation.max_newton_iterations` |
-| `harmonics` | `int` | `5` | $1$ | Dodatnia liczba całkowita wspierana przez solver | Najwyższy rząd współczynników harmonicznych | FEM CPU | `study.harmonics` |
-| `phase_samples` | `int \| None` | `None` (domyślnie $\max(8K+1,64)$) | $1$ | Jeśli jawne: co najmniej $4K+1$ | Siatka fazowa projekcji harmonicznej | FEM CPU | `study.phase_samples` |
-| `validation_samples` | `int \| None` | `None` (domyślnie $2M_t+1$) | $1$ | Jeśli jawne: gęsta niezależna siatka, co najmniej $2M_t+1$ z przesunięciem fazy | Niezależny audyt pełnego LLG | FEM CPU | `study.validation_samples` |
-| `output_phase_count` | `int` | `64` | $1$ | Co najmniej $2K+1$ | Liczba faz zapisywanych dla orbity każdego zaakceptowanego punktu | FEM CPU | `study.output_phase_count` |
-| `llg_residual_rtol` | `float` | `1e-8` | $1$ | Skończone w $(0,1)$ | Próg certyfikacji względnego pełnego residuum LLG | FEM CPU | `study.llg_residual_rtol` |
+| `stage_id` | `str \| None` | automatyczny identyfikator etapu | $1$ | Jeśli podano: niepusty i unikalny w studium | Tożsamość etapu i jego artefaktów | FEM CPU i GPU | Metadane etapu |
+| `method` | `Literal["hbm_s2"]` | `"hbm_s2"` | $1$ | Jedyna dozwolona wartość to `"hbm_s2"` | Harmonic-balance method w mapie sferycznej | FEM CPU i GPU | `study.method` |
+| `frequency_start_hz`, `frequency_stop_hz` | `float` | wymagane | $\mathrm{Hz}$ | Skończone, dodatnie, różne; także $2\pi f$ musi być skończone; kolejność wyznacza kierunek gałęzi | Dwa stałoczęstotliwościowe anchory startowe i orientacja śledzenia częstotliwości | FEM CPU i GPU | `study.driven_response.{frequency_start_hz,frequency_stop_hz}` |
+| `excitation_field_a_per_m` | `tuple[float,float,float]` | wymagane | $\mathrm{A\,m^{-1}}$ | Skończone składowe; razem z wektorem sinusowym pole nie może być zerowe | Kosinusowy wektor pola RF w osiach laboratoryjnych | FEM CPU i GPU | `study.driven_response.excitation_field_a_per_m` |
+| `excitation_quadrature_field_a_per_m` | `tuple[float,float,float] \| None` | None (normalizowane do (0,0,0)) | $\mathrm{A\,m^{-1}}$ | Skończone składowe | Sinusowy wektor RF; razem z kosinusem definiuje polaryzację | FEM CPU i GPU | `study.driven_response.excitation_quadrature_field_a_per_m` |
+| `excitation_phase_rad` | `float` | `0.0` | $\mathrm{rad}$ | Skończona wartość | Wspólne przesunięcie fazy obu kwadratur RF | FEM CPU i GPU | `study.driven_response.excitation_phase_rad` |
+| `continuation` | `fm.PalcContinuationPolicy \| Mapping[str, object] \| None` | `None` (polityka domyślna) | pola zgodnie z wierszami niżej | `0 < min_arc_step <= initial_arc_step <= max_arc_step <= 2`; `max_steps` 1–10000; `newton_rtol` $(0,1)$; iteracje 1–200 | Predyktor-korektor PALC | FEM CPU i GPU | `study.driven_response.continuation` |
+| `continuation.initial_arc_step`, `min_arc_step`, `max_arc_step` | `float` | `0.01`, `1e-5`, `0.05` | $1$ | Skończone; spełniają wspólny porządek i górny limit 2 | Początkowa, minimalna i maksymalna długość łuku | FEM CPU i GPU | `study.driven_response.continuation.*` |
+| `continuation.max_steps` | `int` | `160` | $1$ | Liczba całkowita 1–10000 | Górna granica zaakceptowanych kroków kontynuacji | FEM CPU i GPU | `study.driven_response.continuation.max_steps` |
+| `continuation.newton_rtol` | `float` | `1e-10` | $1$ | Skończone w $(0,1)$ | Względna tolerancja korektora Newtona | FEM CPU i GPU | `study.driven_response.continuation.newton_rtol` |
+| `continuation.max_newton_iterations` | `int` | `20` | $1$ | Liczba całkowita 1–200 | Limit iteracji korektora | FEM CPU i GPU | `study.driven_response.continuation.max_newton_iterations` |
+| `harmonics` | `int` | `5` | $1$ | Dodatnia liczba całkowita wspierana przez solver | Najwyższy rząd współczynników harmonicznych | FEM CPU i GPU | `study.harmonics` |
+| `phase_samples` | `int \| None` | `None` (domyślnie $\max(8K+1,64)$) | $1$ | Jeśli jawne: co najmniej $4K+1$ | Siatka fazowa projekcji harmonicznej | FEM CPU i GPU | `study.phase_samples` |
+| `validation_samples` | `int \| None` | `None` (domyślnie $2M_t+1$) | $1$ | Jeśli jawne: gęsta niezależna siatka, co najmniej $2M_t+1$ z przesunięciem fazy | Niezależny audyt pełnego LLG | FEM CPU i GPU | `study.validation_samples` |
+| `output_phase_count` | `int` | `64` | $1$ | Co najmniej $2K+1$ | Liczba faz zapisywanych dla orbity każdego zaakceptowanego punktu | FEM CPU i GPU | `study.output_phase_count` |
+| `llg_residual_rtol` | `float` | `1e-8` | $1$ | Skończone w $(0,1)$ | Próg certyfikacji względnego pełnego residuum LLG | FEM CPU i GPU | `study.llg_residual_rtol` |
 
 Kanoniczny `study` payload FRC w `ProblemIR` ma postać poniżej; wartości liczbowe odpowiadają przykładowemu skryptowi, a kolejność częstotliwości zachowuje kierunek zejścia po gałęzi.
 
@@ -504,7 +504,7 @@ Wymuszenie i kontynuacja są zagnieżdżone pod `driven_response`; wspólne para
 (problem-ir)=
 ## 6. ProblemIR, walidacja i provenance
 
-`DrivenResponseParametersIR` waliduje skończone i różne dodatnie częstotliwości, skończone kwadratury i fazę RF oraz dopuszczalny zakres polityki PALC. `NonlinearOrbitParametersIR` wymaga `method=hbm_s2` i obecności `driven_response` dokładnie dla `regime=driven_frc`; odrzuca parametry stożka, działania i geometrii fali biegnącej. Planer wymaga FEM CPU, FP64 i P1, co najmniej jednego dodatniego tłumienia Gilberta, poprawnej revisioned period-pair klasyfikacji przy aktywnej komórce periodycznej oraz braku nieobsługiwanych czasowych źródeł, prądów lub momentów. Brak GPU nie powoduje fallbacku do CPU.
+`DrivenResponseParametersIR` waliduje skończone i różne dodatnie częstotliwości, skończone kwadratury i fazę RF oraz dopuszczalny zakres polityki PALC. `NonlinearOrbitParametersIR` wymaga `method=hbm_s2` i obecności `driven_response` dokładnie dla `regime=driven_frc`; odrzuca parametry stożka, działania i geometrii fali biegnącej. Planer wymaga FEM, FP64 i P1, co najmniej jednego dodatniego tłumienia Gilberta, poprawnej revisioned period-pair klasyfikacji przy aktywnej komórce periodycznej oraz braku nieobsługiwanych czasowych źródeł, prądów lub momentów. Brak GPU nie powoduje fallbacku do CPU.
 
 Provenance zachowuje `requested_device`, `resolved_backend=fem`, `resolved_device=cpu`, `resolved_precision=double`, metodę, parametry napędu, częstotliwości, fazę, aktywny `stage_id`, próbkowanie faz i residua. `resolved_plan_sha256` jest SHA-256 kanonicznych bajtów planu zapisanego bez zmian w `resolved_fem_orbit_plan.json`. `resolved_physics_sha256` hashuje kanoniczny kontekst zawierający digest planu oraz kosinusową i sinusową kwadraturę RF po zastosowaniu wspólnej fazy; te same 32 bajty trafiają do natywnego fingerprintu fizyki.
 
@@ -517,7 +517,7 @@ Przed obliczeniem obserwabli program sprawdza każdą próbkę. Odchylenie kwadr
 (round-trip-and-failure-semantics)=
 ## 7. Round-trip, błędy i rozdzielenie intencji od wykonania
 
-Eksport skryptu zachowuje publiczną kolejność `study.stages.add_relax(...)` → `study.stages.add_nonlinear_frequency_response(...)` oraz wszystkie kwadratury RF, fazę, okna częstotliwości, kroki PALC i ustawienia residuum. `requested` oznacza żądanie FEM/CPU lub jawne `auto`; `resolved` jest zawsze FEM CPU FP64. Żądanie GPU, FDM, nieobsługiwanego wejścia albo niewspieranego współczynnika/mesh kończy się walidacją przed solve. Requested intent zachowuje żądany device, również jawne auto; resolved execution zapisuje FEM CPU FP64. Validation errors są raportowane przed solve, a unsupported combinations są odrzucane bez fallbacku.
+Eksport skryptu zachowuje publiczną kolejność `study.stages.add_relax(...)` → `study.stages.add_nonlinear_frequency_response(...)` oraz wszystkie kwadratury RF, fazę, okna częstotliwości, kroki PALC i ustawienia residuum. **Requested intent** zachowuje zadane urządzenie, także jawne `auto`. **Resolved execution** zapisuje FEM CPU FP64 dla urządzeń `cpu` i `auto`. Jawny wybór `gpu` wymaga trybu `strict` i `double`. Wynik zawiera identyfikator karty i wykonawcę etapu. **Validation errors** obejmują nieprawidłowe wejścia, a **unsupported combinations** obejmują FDM i składniki pola bez realizacji na wybranym urządzeniu. Solver odrzuca te żądania bez przejścia na inny tor.
 
 Brak zbieżności punktu nie jest sukcesem gałęzi. Solver adaptacyjnie zmniejsza krok pseudołuku tylko dla retryable failure i zachowuje ostatni certyfikowany punkt; dojście do `min_arc_step` lub `max_steps` bez jawnego zakończenia daje stan niekompletny. `Cancelled`, `Failed` i `Completed` są rozróżniane w manifeście, a niepotwierdzony punkt nie trafia do `points.jsonl` jako zaakceptowany. Bracket folda nie dowodzi stabilności ani dokładnej lokalizacji bifurkacji.
 
@@ -527,7 +527,7 @@ Brak zbieżności punktu nie jest sukcesem gałęzi. Solver adaptacyjnie zmniejs
 | Solver | Urządzenie | Status | Granica realizacji |
 |---|---|---|---|
 | FEM | CPU | kwalifikacja wzorca w §10.3 | Nodalny FEM P1 FP64 na pełnej geometrii. Natywny korektor HBM-S2 i niezależna certyfikacja LLG. Wzorzec obejmuje wymianę i ma wyłączoną demagnetyzację. |
-| FEM | GPU | nieobsługiwane w tym przyroście | Nie ma natywnego solvera Driven-FRC GPU; strict plan odrzuca żądanie urządzenia GPU. |
+| FEM | GPU | Udokumentowany zakres HBM-S2 i PALC | Jawne `gpu`, `strict` i `double`. Skończony P1 lub okresowa baza w Γ z obsługiwanym polem. Dowody i ograniczenia zebrano w nocie 0853. |
 | FDM | CPU | nieobsługiwane w tym przyroście | Nie ma solvera Driven-FRC FDM; źródła Fouriera lub klasyczny solver odpowiedzi liniowej nie są zamiennikiem HBM. |
 | FDM | GPU | nieobsługiwane w tym przyroście | Brak osobnej implementacji, planu i dowodu runtime GPU. |
 
@@ -542,7 +542,7 @@ W FEM CPU pole magnetyzacji jest nodalne P1; aktywne węzły magnetyczne tworzą
 | Domyślna polityka PALC | packages/fullmag-py/src/fullmag/model/study.py + PalcContinuationPolicy | Sześć parametrów kontynuacji i walidacja zakresów |
 | Python → stage payload | packages/fullmag-py/src/fullmag/model/study.py + NonlinearFrequencyResponseStageSpec | Nested driven_response oraz pola wspólne etapu |
 | Materializacja payloadu CLI | crates/fullmag-application/src/script_stage_materialization.rs + parse_nonlinear_orbit_payload | Walidacja pól Driven-FRC i odrzucenie pól 2A |
-| Planner i żądany/rozwiązany tor | crates/fullmag-plan/src/lib.rs + plan | Fail-closed FEM CPU FP64 P1 bez cichego fallbacku |
+| Planner i żądany/rozwiązany tor | crates/fullmag-plan/src/lib.rs + plan | FEM P1 FP64 z kontrolą etapu i urządzenia przed wykonaniem |
 | Residuum Gilberta i AFT | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp + evaluate_harmonic_balance | Pełne LLG, jakobian mapy, dzielenie przez częstość i rzut harmoniczny |
 | Niezależny certyfikat | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp + certify_dense_full_gilbert | Siatka przesunięta o 0,37 komórki i norma trzech członów szybkości w równaniu Gilberta |
 | PALC i śledzenie gałęzi | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.hpp + correct_driven_orbit_palc, continue_driven_orbit_branch | Spin-action weights wyłącznie w metryce łuku, rampowanie napędu i fold brackets |
@@ -595,7 +595,7 @@ Przykład przechodzi od $w=1.05$ do $w=0.90$ i używa $K=1$, co jest wystarczaj�
 | ProblemIR | Publiczny konstruktor mapuje pola RF do nested `driven_response`, wspólne parametry pozostają w `study`, pola 2A są pomijane | 130 testów Pythona, 101 podtestów i 3 testy Rust. Parser, planer i wykonanie potwierdzone także w przebiegu CLI |
 | Oracle makrospinowy | Analityczne równanie, stan obracający i foldy są podane w §10.1 | CTest 4/4. Dwa testy 2B sprawdzają oba zagięcia. Test ABI używa pola FEM z wymianą na tetraedrze. Niezależne porównanie końcowego Zarr w §10.3 |
 | Foldover | PALC śledzi gałąź i zachowuje trójpunktowe bracket-y w `frc_manifest.json` | CLI zapisał 492 certyfikowane orbity i dwa trójpunktowe przedziały zagięć. Niezależny audyt w §10.3 |
-| Cztery tory | Planner fail-closed dla FEM GPU i FDM CPU/GPU; FEM CPU jest jawnym resolved targetem | Planner widoczny w źródłach; pozostałe lane'y niekwalifikowane |
+| Cztery tory | Oba tory FEM P1 FP64 mają osobne punkty wejścia w ABI. Oba tory FDM są odrzucane. | Testy CPU poniżej. Próby GPU opisuje nota 0853. |
 
 ### 10.3. Wyniki
 
@@ -643,13 +643,14 @@ Maksymalne względne residuum pełnego LLG wyniosło $3{,}81\times10^{-14}$.
 | Driven response IR fields | crates/fullmag-ir/src/study.rs + DrivenResponseParametersIR | Nested drive fields and continuation policy in ProblemIR. | IR | source-visible |
 | Shared nonlinear orbit IR variant | crates/fullmag-ir/src/study.rs + NonlinearOrbitParametersIR | Method, regime, and shared harmonic-orbit controls. | IR | source-visible |
 | CLI stage materialization | crates/fullmag-application/src/script_stage_materialization.rs + parse_nonlinear_orbit_payload | Materializes the authorized driven_response stage payload and rejects incompatible fields. | CLI | source-visible |
-| Resolved execution planning | crates/fullmag-plan/src/lib.rs + plan | Resolves supported FEM CPU execution and rejects unsupported combinations. | Planner | source-visible |
+| Resolved execution planning | crates/fullmag-plan/src/lib.rs + plan | Resolves supported FEM execution and rejects unsupported combinations. | Planner | source-visible |
 | Harmonic-balance residual | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp + evaluate_harmonic_balance | Projects the full Gilbert residual through the spherical chart in the real Fourier basis. | FEM CPU | managed native contract tests passed |
 | Phase-local harmonic Jacobian | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp + phase_local_column | Reuses the DC derivative across Fourier modes and includes the Gilbert rate term. | FEM CPU | derived in §2 |
 | Driven corrector regression | backends/fem/tests/frequency_domain/driven_orbit_contract.cpp + phase_local_jacobian_matches_full_differences | Compares the phase-local and full finite-difference correctors for coupled spins. | FEM CPU | managed native contract |
 | Równowaga przy zerowym RF | backends/fem/tests/frequency_domain/driven_orbit_contract.cpp + zero_rf_ramp_checks_equilibrium_without_dividing_by_the_torque | Sprawdza skalę błędu statycznego i odrzucenie momentu niezgodnego z równowagą. | FEM CPU | test kontraktowy |
 | Independent full LLG certificate | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp + certify_dense_full_gilbert | Independently certifies the full vector LLG residual on a shifted phase grid. | FEM CPU | CTest i niezależny audyt publikacji w §10.3 |
 | Pseudo-arclength corrector | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.hpp + correct_driven_orbit_palc | Checks both anchors and keeps the initial frequency scale fixed along the spin-action-weighted continuation. | FEM CPU | managed native contract tests passed |
+| Sterowanie korektorem | backends/fem/src/frequency_domain/driven_branch.hpp + DrivenOrbitBranchResult run | Rozruch, ponowienia i wykrywanie nawrotów na zaakceptowanych punktach. | FEM CPU i GPU | oddzielne testy kontraktowe |
 | Początek i kontynuacja gałęzi | backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp + continue_driven_orbit_branch | Rozruch RF, zagięcia gałęzi i ponowienie korekcji aż do minimalnego kroku. | FEM CPU | test kontraktowy |
 | Minimalny krok PALC | backends/fem/tests/frequency_domain/driven_orbit_contract.cpp + retry_attempts_the_configured_minimum_step | Sprawdza przyjęcie dopuszczalnego minimum i zakończenie gałęzi po nieudanej próbie z tym minimum. | FEM CPU | test kontraktowy |
 | Inverse Lambert map | backends/fem/cpu/frequency_domain/nonlinear/orbit_chart.hpp + inverse_lambert | Computes tangent coordinates with a stable radius on both hemispheres. | FEM CPU | source-visible |

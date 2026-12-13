@@ -14,12 +14,14 @@ import numpy as np
 try:
     from ._fem_execution_attestation import (
         require_fem_execution,
+        require_hill_device,
         require_source_manifest_pin,
     )
     from ._fem_spectral_certificates import check_hill_certificates
 except ImportError:
     from _fem_execution_attestation import (
         require_fem_execution,
+        require_hill_device,
         require_source_manifest_pin,
     )
     from _fem_spectral_certificates import check_hill_certificates
@@ -645,6 +647,7 @@ def _validate_hill(
         )
     else:
         require_source_manifest_pin(hill_manifest, orbit_manifest_path.read_bytes())
+    require_hill_device(provenance, [record], expected_device=expected_device)
     try:
         check_hill_certificates(
             analysis,

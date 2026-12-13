@@ -12,8 +12,8 @@
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "unsupported",
-      "reason": "No Driven-FRC GPU implementation or execution plan exists in this increment."
+      "status": "documented",
+      "reason": "The strict FP64 HBM-S2 CUDA branch and its separate execution evidence are documented in 0853."
     },
     {
       "solver": "FDM",
@@ -141,7 +141,8 @@
       ],
       "sources": [
         "palc",
-        "branch"
+        "branch",
+        "shared-driven-branch"
       ]
     },
     {
@@ -842,7 +843,7 @@
       "id": "planner",
       "path": "crates/fullmag-plan/src/lib.rs",
       "symbol": "plan",
-      "responsibility": "Resolves supported FEM CPU execution and rejects unsupported combinations."
+      "responsibility": "Resolves supported FEM execution and rejects unsupported combinations."
     },
     {
       "id": "hb-residual",
@@ -969,6 +970,12 @@
       "path": "backends/fem/tests/frequency_domain/driven_orbit_contract.cpp",
       "symbol": "bool small_volume_cannot_hide_local_fourfold_error",
       "responsibility": "Bada odrzucenie odpowiedzi z nierozwiązaną składową od anizotropii czterokrotnej."
+    },
+    {
+      "id": "shared-driven-branch",
+      "path": "backends/fem/src/frequency_domain/driven_branch.hpp",
+      "symbol": "DrivenOrbitBranchResult run",
+      "responsibility": "Wspólny cykl rozruchu, odmów, powtórzeń i wykrywania nawrotów po zatwierdzeniu punktów."
     }
   ],
   "public_api": {
@@ -990,7 +997,7 @@
         "si_unit": "$1$",
         "validation": "Jeśli podano: niepusty i unikalny w studium",
         "meaning": "Tożsamość etapu i jego artefaktów",
-        "backend_support": "FEM CPU",
+        "backend_support": "FEM CPU i GPU",
         "problem_ir": "Metadane etapu"
       },
       {
@@ -1000,7 +1007,7 @@
         "si_unit": "$1$",
         "validation": "Jedyna dozwolona wartość to `\"hbm_s2\"`",
         "meaning": "Harmonic-balance method w mapie sferycznej",
-        "backend_support": "FEM CPU",
+        "backend_support": "FEM CPU i GPU",
         "problem_ir": "study.method"
       },
       {
@@ -1010,7 +1017,7 @@
         "si_unit": "$\\mathrm{Hz}$",
         "validation": "Skończone, dodatnie, różne; także $2\\pi f$ musi być skończone; kolejność wyznacza kierunek gałęzi",
         "meaning": "Dwa stałoczęstotliwościowe anchory startowe i orientacja śledzenia częstotliwości",
-        "backend_support": "FEM CPU",
+        "backend_support": "FEM CPU i GPU",
         "problem_ir": "study.driven_response.{frequency_start_hz,frequency_stop_hz}"
       },
       {
@@ -1020,7 +1027,7 @@
         "si_unit": "$\\mathrm{A\\,m^{-1}}$",
         "validation": "Skończone składowe; razem z wektorem sinusowym pole nie może być zerowe",
         "meaning": "Kosinusowy wektor pola RF w osiach laboratoryjnych",
-        "backend_support": "FEM CPU",
+        "backend_support": "FEM CPU i GPU",
         "problem_ir": "study.driven_response.excitation_field_a_per_m"
       },
       {
@@ -1030,7 +1037,7 @@
         "si_unit": "$\\mathrm{A\\,m^{-1}}$",
         "validation": "Skończone składowe",
         "meaning": "Sinusowy wektor RF; razem z kosinusem definiuje polaryzację",
-        "backend_support": "FEM CPU",
+        "backend_support": "FEM CPU i GPU",
         "problem_ir": "study.driven_response.excitation_quadrature_field_a_per_m"
       },
       {
@@ -1040,7 +1047,7 @@
         "si_unit": "$\\mathrm{rad}$",
         "validation": "Skończona wartość",
         "meaning": "Wspólne przesunięcie fazy obu kwadratur RF",
-        "backend_support": "FEM CPU",
+        "backend_support": "FEM CPU i GPU",
         "problem_ir": "study.driven_response.excitation_phase_rad"
       },
       {
@@ -1050,7 +1057,7 @@
         "si_unit": "pola zgodnie z wierszami niżej",
         "validation": "`0 < min_arc_step <= initial_arc_step <= max_arc_step <= 2`; `max_steps` 1–10000; `newton_rtol` $(0,1)$; iteracje 1–200",
         "meaning": "Predyktor-korektor PALC",
-        "backend_support": "FEM CPU",
+        "backend_support": "FEM CPU i GPU",
         "problem_ir": "study.driven_response.continuation"
       },
       {
@@ -1060,7 +1067,7 @@
         "si_unit": "$1$",
         "validation": "Skończone; spełniają wspólny porządek i górny limit 2",
         "meaning": "Początkowa, minimalna i maksymalna długość łuku",
-        "backend_support": "FEM CPU",
+        "backend_support": "FEM CPU i GPU",
         "problem_ir": "study.driven_response.continuation.*"
       },
       {
@@ -1070,7 +1077,7 @@
         "si_unit": "$1$",
         "validation": "Liczba całkowita 1–10000",
         "meaning": "Górna granica zaakceptowanych kroków kontynuacji",
-        "backend_support": "FEM CPU",
+        "backend_support": "FEM CPU i GPU",
         "problem_ir": "study.driven_response.continuation.max_steps"
       },
       {
@@ -1080,7 +1087,7 @@
         "si_unit": "$1$",
         "validation": "Skończone w $(0,1)$",
         "meaning": "Względna tolerancja korektora Newtona",
-        "backend_support": "FEM CPU",
+        "backend_support": "FEM CPU i GPU",
         "problem_ir": "study.driven_response.continuation.newton_rtol"
       },
       {
@@ -1090,7 +1097,7 @@
         "si_unit": "$1$",
         "validation": "Liczba całkowita 1–200",
         "meaning": "Limit iteracji korektora",
-        "backend_support": "FEM CPU",
+        "backend_support": "FEM CPU i GPU",
         "problem_ir": "study.driven_response.continuation.max_newton_iterations"
       },
       {
@@ -1100,7 +1107,7 @@
         "si_unit": "$1$",
         "validation": "Dodatnia liczba całkowita wspierana przez solver",
         "meaning": "Najwyższy rząd współczynników harmonicznych",
-        "backend_support": "FEM CPU",
+        "backend_support": "FEM CPU i GPU",
         "problem_ir": "study.harmonics"
       },
       {
@@ -1110,7 +1117,7 @@
         "si_unit": "$1$",
         "validation": "Jeśli jawne: co najmniej $4K+1$",
         "meaning": "Siatka fazowa projekcji harmonicznej",
-        "backend_support": "FEM CPU",
+        "backend_support": "FEM CPU i GPU",
         "problem_ir": "study.phase_samples"
       },
       {
@@ -1120,7 +1127,7 @@
         "si_unit": "$1$",
         "validation": "Jeśli jawne: gęsta niezależna siatka, co najmniej $2M_t+1$ z przesunięciem fazy",
         "meaning": "Niezależny audyt pełnego LLG",
-        "backend_support": "FEM CPU",
+        "backend_support": "FEM CPU i GPU",
         "problem_ir": "study.validation_samples"
       },
       {
@@ -1130,7 +1137,7 @@
         "si_unit": "$1$",
         "validation": "Co najmniej $2K+1$",
         "meaning": "Liczba faz zapisywanych dla orbity każdego zaakceptowanego punktu",
-        "backend_support": "FEM CPU",
+        "backend_support": "FEM CPU i GPU",
         "problem_ir": "study.output_phase_count"
       },
       {
@@ -1140,7 +1147,7 @@
         "si_unit": "$1$",
         "validation": "Skończone w $(0,1)$",
         "meaning": "Próg certyfikacji względnego pełnego residuum LLG",
-        "backend_support": "FEM CPU",
+        "backend_support": "FEM CPU i GPU",
         "problem_ir": "study.llg_residual_rtol"
       }
     ]

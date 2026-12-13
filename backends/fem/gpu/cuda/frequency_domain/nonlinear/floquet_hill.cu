@@ -1,7 +1,9 @@
 #include "gpu/frequency_domain/nonlinear/floquet_hill.hpp"
 
 #include "gpu/cuda/frequency_domain/nonlinear/orbit_field.cuh"
+#include "gpu/cuda/frequency_domain/nonlinear/floquet_hill_internal.cuh"
 #include "gpu/cuda/frequency_domain/nonlinear/workspace.cuh"
+#include "shared/frequency_domain/nonlinear/floquet_hill_spectral.hpp"
 
 #include <cuComplex.h>
 #include <cuda_runtime.h>
@@ -85,40 +87,56 @@ bool validate_problem(const FloquetHillProblem &problem, const OrbitField &field
         error = "GPU Floquet-Hill scales and certification tolerances must be finite and positive";
         return false;
     }
-    if (problem.fixed_q_bloch || problem.periodic_cell_bloch ||
+    if (problem.fixed_q_bloch != problem.periodic_cell_bloch ||
         problem.modulation_q_rad_per_m != 0.0 ||
         std::any_of(problem.periodic_cell_modulation_q_xyz_rad_per_m.begin(),
                     problem.periodic_cell_modulation_q_xyz_rad_per_m.end(),
+                    [](double q) { return !std::isfinite(q); })) {
+        error = "GPU Floquet-Hill supports only a finite signed periodic-cell Q vector";
+        return false;
+    }
+    if (!problem.periodic_cell_bloch &&
+        std::any_of(problem.periodic_cell_modulation_q_xyz_rad_per_m.begin(),
+                    problem.periodic_cell_modulation_q_xyz_rad_per_m.end(),
                     [](double q) { return q != 0.0; })) {
-        error = "GPU Floquet-Hill Q-sector realization is not available in this solver entry";
+        error = "GPU Floquet-Hill cannot ignore a nonzero periodic-cell Q request";
         return false;
     }
     if (problem.orbit_kind != FloquetHillOrbitKind::conservative_2a &&
-        problem.orbit_kind != FloquetHillOrbitKind::driven_2b &&
-        problem.orbit_kind != FloquetHillOrbitKind::auto_oscillator_2c) {
-        error = "GPU Floquet-Hill orbit kind must be conservative 2A, driven 2B, or autonomous 2C";
+        problem.orbit_kind != FloquetHillOrbitKind::driven_2b) {
+        error = "GPU Floquet-Hill orbit kind must be conservative 2A or phase-locked 2B";
         return false;
     }
-    const bool autonomous = problem.orbit_kind != FloquetHillOrbitKind::driven_2b;
-    const bool dc = problem.orbit_kind == FloquetHillOrbitKind::auto_oscillator_2c;
+    if (problem.periodic_cell_bloch &&
+        (problem.orbit_kind != FloquetHillOrbitKind::driven_2b ||
+         !field.has_periodic_cell() ||
+         !field.periodic_cell_q_matches(problem.periodic_cell_modulation_q_xyz_rad_per_m.data()))) {
+        error = "GPU periodic-cell 2B requires an OrbitField prepared for the same signed Q vector";
+        return false;
+    }
+    const bool conservative = problem.orbit_kind == FloquetHillOrbitKind::conservative_2a;
+    if (problem.affine_2a_field && (!conservative || problem.periodic_cell_bloch)) {
+        error = "the affine-field declaration applies only to finite conservative 2A";
+        return false;
+    }
     if ((problem.orbit_kind == FloquetHillOrbitKind::conservative_2a &&
          (problem.current_density_a_per_m2 != 0.0 ||
           std::any_of(problem.alpha_by_spin, problem.alpha_by_spin + problem.spin_count,
                       [](double alpha) { return alpha != 0.0; }))) ||
         (problem.orbit_kind == FloquetHillOrbitKind::driven_2b &&
          (!std::isfinite(problem.current_density_a_per_m2) ||
-          problem.current_density_a_per_m2 != 0.0)) ||
-        (dc && (!std::isfinite(problem.current_density_a_per_m2) ||
-                problem.current_density_a_per_m2 == 0.0))) {
+          problem.current_density_a_per_m2 != 0.0 ||
+          std::none_of(problem.alpha_by_spin, problem.alpha_by_spin + problem.spin_count,
+                       [](double alpha) { return alpha > 0.0; })))) {
         error = "GPU Floquet-Hill lane has incompatible damping or current parameters";
         return false;
     }
-    if (autonomous &&
+    if (conservative &&
         (std::any_of(problem.drive_cos_a_per_m_xyz.begin(),
                      problem.drive_cos_a_per_m_xyz.end(), [](double value) { return value != 0.0; }) ||
          std::any_of(problem.drive_sin_a_per_m_xyz.begin(),
                      problem.drive_sin_a_per_m_xyz.end(), [](double value) { return value != 0.0; }))) {
-        error = "autonomous GPU Floquet-Hill requires exactly zero RF quadratures";
+        error = "conservative GPU Floquet-Hill requires exactly zero RF quadratures";
         return false;
     }
     if (!std::all_of(problem.drive_cos_a_per_m_xyz.begin(),
@@ -158,8 +176,8 @@ bool validate_problem(const FloquetHillProblem &problem, const OrbitField &field
     bool has_positive_damping = false;
     for (std::size_t spin = 0u; spin < problem.spin_count; ++spin) {
         const double alpha = problem.alpha_by_spin[spin];
-        if (!std::isfinite(alpha) || alpha < 0.0 || (dc && alpha == 0.0)) {
-            error = "GPU Floquet-Hill damping must be finite and non-negative, and strictly positive in 2C";
+        if (!std::isfinite(alpha) || alpha < 0.0) {
+            error = "GPU Floquet-Hill damping must be finite and non-negative";
             return false;
         }
         has_positive_damping = has_positive_damping || alpha > 0.0;
@@ -468,6 +486,16 @@ __global__ void orbit_diagnostics_kernel(
             return;
         }
         const DeviceVec3 mxh = vec_cross(m, h);
+        if (!has_torque && dhdt.x == 0.0 && dhdt.y == 0.0 && dhdt.z == 0.0) {
+            const double eps = 4.0 * DBL_EPSILON;
+            const bool x_cancelled = fabs(m.y * h.z - m.z * h.y) <=
+                eps * (fabs(m.y * h.z) + fabs(m.z * h.y));
+            const bool y_cancelled = fabs(m.z * h.x - m.x * h.z) <=
+                eps * (fabs(m.z * h.x) + fabs(m.x * h.z));
+            const bool z_cancelled = fabs(m.x * h.y - m.y * h.x) <=
+                eps * (fabs(m.x * h.y) + fabs(m.y * h.x));
+            if (x_cancelled && y_cancelled && z_cancelled) continue;
+        }
         const DeviceVec3 damp = vec_cross(m, mxh);
         const double a = alpha[index % spins];
         DeviceVec3 rhs = vec_scale(-gamma / (1.0 + a * a),
@@ -666,30 +694,19 @@ __global__ void phase_vector_kernel(
 }
 
 __global__ void phase_residual_kernel(
-    unsigned long long *counter, const Complex64 *matrix, const Complex64 *vector,
-    std::size_t dimension, std::size_t phases, const double *phase_energy, double omega,
-    double *diagnostics)
+    unsigned long long *counter, std::size_t phases, const double *phase_energy,
+    double vector_norm, double action_norm, double omega, double *diagnostics)
 {
     mark_kernel(counter);
     if (blockIdx.x != 0u || threadIdx.x != 0u) return;
-    double vector_norm = 0.0;
-    for (std::size_t i = 0u; i < dimension; ++i) vector_norm = hypot(vector_norm, sqrt(c_abs2(vector[i])));
     double total_energy = *phase_energy;
-    double defect = 0.0;
-    for (std::size_t row = 0u; row < dimension; ++row) {
-        Complex64 action{0.0, 0.0};
-        for (std::size_t column = 0u; column < dimension; ++column) {
-            action = c_add(action, c_mul(matrix[row + column * dimension], vector[column]));
-        }
-        defect = hypot(defect, sqrt(c_abs2(action)));
-    }
     const double band_loss = total_energy > 0.0
         ? fabs(vector_norm * vector_norm / (total_energy * static_cast<double>(phases)) - 1.0)
         : INFINITY;
     diagnostics[0] = band_loss;
-    diagnostics[1] = vector_norm > 0.0 ? defect / vector_norm / omega : INFINITY;
+    diagnostics[1] = vector_norm > 0.0 ? action_norm / vector_norm / omega : INFINITY;
     diagnostics[2] = vector_norm;
-    diagnostics[3] = defect;
+    diagnostics[3] = action_norm;
 }
 
 __global__ void form_reflector_kernel(
@@ -837,53 +854,24 @@ __global__ void phase_eigenvector_kernel(
         c_scale(2.0, c_mul(reflector[row], u0_conj)));
 }
 
-__global__ void isolated_phase_residual_kernel(
-    unsigned long long *counter, const Complex64 *original,
-    const Complex64 *phase_vector, std::size_t dimension,
-    Complex64 eigenvalue, double matrix_norm, double *relative_residual)
+__global__ void form_isolated_phase_residual_kernel(
+    unsigned long long *counter, const Complex64 *action, const Complex64 *phase_vector,
+    std::size_t dimension, Complex64 eigenvalue, Complex64 *residual)
 {
     mark_kernel(counter);
-    if (blockIdx.x != 0u || threadIdx.x != 0u) return;
-    double vector_norm = 0.0;
-    double residual_norm = 0.0;
-    for (std::size_t row = 0u; row < dimension; ++row) {
-        Complex64 action{0.0, 0.0};
-        for (std::size_t column = 0u; column < dimension; ++column) {
-            action = c_add(action,
-                c_mul(original[row + column * dimension], phase_vector[column]));
-        }
-        const Complex64 residual = c_sub(action, c_mul(eigenvalue, phase_vector[row]));
-        vector_norm = hypot(vector_norm, sqrt(c_abs2(phase_vector[row])));
-        residual_norm = hypot(residual_norm, sqrt(c_abs2(residual)));
-    }
-    const double denominator = matrix_norm * vector_norm +
-        hypot(eigenvalue.real, eigenvalue.imag) * vector_norm;
-    *relative_residual = residual_norm / fmax(denominator, DBL_MIN);
+    const std::size_t row = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= dimension) return;
+    residual[row] = c_sub(action[row], c_mul(eigenvalue, phase_vector[row]));
 }
 
 using HostComplex = std::complex<double>;
-
-struct HostCandidate {
-    HostComplex raw_mu{};
-    HostComplex principal_mu{};
-    double relative_residual = INFINITY;
-    double outer_fraction = INFINITY;
-    double harmonic_centroid = INFINITY;
-    double harmonic_second_moment = INFINITY;
-    std::vector<HostComplex> vector;
-};
-
-struct GpuSpectrum {
-    std::size_t dimension = 0u;
-    std::size_t dof = 0u;
-    std::size_t harmonics = 0u;
-    std::vector<HostCandidate> raw_candidates;
-    std::vector<HostCandidate> unique_candidates;
-    bool phase_isolated = false;
-    HostComplex phase_eigenvalue{};
-    double phase_band_loss = INFINITY;
-    double phase_residual = INFINITY;
-};
+using HostCandidate = HillHostCandidate;
+using GpuSpectrum = HillSpectrum;
+using spectral::append_independent_column;
+using spectral::retain_independent_gamma_modes;
+using spectral::same_shifted_hill_vector;
+using spectral::shifted_hill_vector_in_subspace;
+using spectral::shifted_hill_vector_overlap;
 
 HostComplex canonical_exponent(HostComplex value, double omega) noexcept
 {
@@ -899,129 +887,6 @@ double floquet_distance(HostComplex left, HostComplex right, double omega) noexc
                       std::remainder(left.imag() - right.imag(), omega));
 }
 
-bool shifted_vector_overlap(const HostCandidate &reference,
-                            const HostCandidate &candidate,
-                            std::size_t dof, std::size_t harmonics,
-                            long long shift)
-{
-    const std::size_t modes = 2u * harmonics + 1u;
-    const std::size_t dimension = dof * modes;
-    if (reference.vector.size() != dimension || candidate.vector.size() != dimension) return false;
-    long double ref_full = 0.0L;
-    long double cand_full = 0.0L;
-    long double ref_common = 0.0L;
-    long double cand_common = 0.0L;
-    HostComplex overlap{};
-    for (std::size_t i = 0u; i < dimension; ++i) {
-        ref_full += std::norm(reference.vector[i]);
-        cand_full += std::norm(candidate.vector[i]);
-    }
-    for (long long h = -static_cast<long long>(harmonics);
-         h <= static_cast<long long>(harmonics); ++h) {
-        const long long shifted = h - shift;
-        if (shifted < -static_cast<long long>(harmonics) ||
-            shifted > static_cast<long long>(harmonics)) continue;
-        const std::size_t rm = static_cast<std::size_t>(h + static_cast<long long>(harmonics));
-        const std::size_t cm = static_cast<std::size_t>(shifted + static_cast<long long>(harmonics));
-        for (std::size_t c = 0u; c < dof; ++c) {
-            const HostComplex a = reference.vector[rm * dof + c];
-            const HostComplex b = candidate.vector[cm * dof + c];
-            ref_common += std::norm(a);
-            cand_common += std::norm(b);
-            overlap += std::conj(a) * b;
-        }
-    }
-    if (!(ref_full > 0.0L) || !(cand_full > 0.0L) ||
-        !(ref_common > 0.0L) || !(cand_common > 0.0L) ||
-        std::min(ref_common / ref_full, cand_common / cand_full) < 0.5L) return false;
-    const long double correlation = std::norm(overlap) / (ref_common * cand_common);
-    const long double tolerance = shift == 0 ? 1.0e-12L : 1.0e-8L;
-    return correlation >= 1.0L - tolerance;
-}
-
-bool same_shifted_hill_vector(const HostCandidate &reference,
-                              const HostCandidate &candidate,
-                              std::size_t dof, std::size_t harmonics,
-                              double omega)
-{
-    const double shift_value =
-        (candidate.raw_mu.imag() - reference.raw_mu.imag()) / omega;
-    if (!std::isfinite(shift_value) ||
-        std::abs(shift_value) > static_cast<double>(2u * harmonics) + 0.25) return false;
-    const long long shift = std::llround(shift_value);
-    const HostComplex aligned = candidate.raw_mu -
-        HostComplex(0.0, static_cast<double>(shift) * omega);
-    return std::abs(aligned - reference.raw_mu) <= kSpectralTolerance * omega &&
-        shifted_vector_overlap(reference, candidate, dof, harmonics, shift);
-}
-
-bool append_independent_column(std::vector<std::vector<HostComplex>> &basis,
-                               std::vector<HostComplex> column)
-{
-    long double original = 0.0L;
-    for (const HostComplex value : column) original += std::norm(value);
-    if (!(original > 0.0L)) return false;
-    for (int pass = 0; pass < 2; ++pass) {
-        for (const auto &direction : basis) {
-            HostComplex coefficient{};
-            for (std::size_t i = 0u; i < column.size(); ++i)
-                coefficient += std::conj(direction[i]) * column[i];
-            for (std::size_t i = 0u; i < column.size(); ++i)
-                column[i] -= coefficient * direction[i];
-        }
-    }
-    long double remaining = 0.0L;
-    for (const HostComplex value : column) remaining += std::norm(value);
-    if (!(remaining > 1.0e-12L * original)) return false;
-    const double scale = 1.0 / std::sqrt(static_cast<double>(remaining));
-    for (HostComplex &value : column) value *= scale;
-    basis.push_back(std::move(column));
-    return true;
-}
-
-void retain_independent_gamma_modes(std::vector<HostCandidate> &modes,
-                                   std::size_t dof, std::size_t harmonics,
-                                   double omega)
-{
-    if (modes.size() < 3u) return;
-    const auto max_shift = static_cast<long long>(2u * harmonics);
-    const double tolerance = kSpectralTolerance * omega;
-    std::vector<bool> assigned(modes.size(), false), redundant(modes.size(), false);
-    std::vector<std::pair<std::size_t, long long>> cluster;
-    for (std::size_t first = 0u; first < modes.size(); ++first) {
-        if (assigned[first]) continue;
-        cluster.clear();
-        for (std::size_t j = first; j < modes.size(); ++j) {
-            if (assigned[j]) continue;
-            const HostComplex delta = modes[j].raw_mu - modes[first].raw_mu;
-            const double offset = delta.imag() / omega;
-            if (std::abs(offset) > static_cast<double>(max_shift) + 0.25) continue;
-            const long long shift = std::llround(offset);
-            if (std::abs(delta - HostComplex(0.0, static_cast<double>(shift) * omega)) <= tolerance) {
-                assigned[j] = true;
-                cluster.emplace_back(j, shift);
-            }
-        }
-        if (cluster.size() < 3u) continue;
-        const std::size_t dimension = checked_product(
-            dof, 2u * harmonics + 1u + 2u * static_cast<std::size_t>(max_shift));
-        std::vector<std::vector<HostComplex>> basis;
-        for (const auto &[index, shift] : cluster) {
-            std::vector<HostComplex> column(dimension);
-            const auto offset = static_cast<std::size_t>(max_shift + shift) * dof;
-            std::copy(modes[index].vector.begin(), modes[index].vector.end(),
-                      column.begin() + static_cast<std::ptrdiff_t>(offset));
-            redundant[index] = !append_independent_column(basis, std::move(column));
-        }
-    }
-    std::size_t kept = 0u;
-    for (std::size_t i = 0u; i < modes.size(); ++i) {
-        if (redundant[i]) continue;
-        if (kept != i) modes[kept] = std::move(modes[i]);
-        ++kept;
-    }
-    modes.resize(kept);
-}
 
 void sort_spectrum(GpuSpectrum &spectrum, double omega)
 {
@@ -1079,78 +944,6 @@ void sort_spectrum(GpuSpectrum &spectrum, double omega)
     }
 }
 
-bool shifted_vector_in_span(const HostCandidate &reference,
-                            const std::vector<const HostCandidate *> &candidates,
-                            std::size_t dof, std::size_t harmonics,
-                            long long shift)
-{
-    if (candidates.empty()) return false;
-    std::vector<std::size_t> reference_indices;
-    std::vector<std::size_t> candidate_indices;
-    for (long long h = -static_cast<long long>(harmonics);
-         h <= static_cast<long long>(harmonics); ++h) {
-        const long long shifted = h - shift;
-        if (shifted < -static_cast<long long>(harmonics) ||
-            shifted > static_cast<long long>(harmonics)) continue;
-        const std::size_t rm = static_cast<std::size_t>(h + static_cast<long long>(harmonics));
-        const std::size_t cm = static_cast<std::size_t>(shifted + static_cast<long long>(harmonics));
-        for (std::size_t c = 0u; c < dof; ++c) {
-            reference_indices.push_back(rm * dof + c);
-            candidate_indices.push_back(cm * dof + c);
-        }
-    }
-    long double reference_full = 0.0L;
-    long double reference_common = 0.0L;
-    std::vector<HostComplex> target;
-    target.reserve(reference_indices.size());
-    for (const HostComplex value : reference.vector) reference_full += std::norm(value);
-    for (const std::size_t index : reference_indices) {
-        target.push_back(reference.vector[index]);
-        reference_common += std::norm(reference.vector[index]);
-    }
-    if (!(reference_full > 0.0L) || !(reference_common > 0.0L) ||
-        reference_common / reference_full < 0.5L) return false;
-
-    std::vector<std::vector<HostComplex>> basis;
-    for (const HostCandidate *candidate : candidates) {
-        if (candidate == nullptr || candidate->vector.size() != reference.vector.size()) continue;
-        std::vector<HostComplex> column;
-        column.reserve(candidate_indices.size());
-        long double full = 0.0L;
-        long double common = 0.0L;
-        for (const HostComplex value : candidate->vector) full += std::norm(value);
-        for (const std::size_t index : candidate_indices) {
-            column.push_back(candidate->vector[index]);
-            common += std::norm(candidate->vector[index]);
-        }
-        if (!(full > 0.0L) || !(common > 0.0L) || common / full < 0.5L) continue;
-        const long double original = common;
-        for (int pass = 0; pass < 2; ++pass) {
-            for (const auto &direction : basis) {
-                HostComplex coefficient{};
-                for (std::size_t i = 0u; i < column.size(); ++i)
-                    coefficient += std::conj(direction[i]) * column[i];
-                for (std::size_t i = 0u; i < column.size(); ++i)
-                    column[i] -= coefficient * direction[i];
-            }
-        }
-        long double norm_squared = 0.0L;
-        for (const HostComplex value : column) norm_squared += std::norm(value);
-        if (norm_squared <= 1.0e-12L * original) continue;
-        const double inverse = 1.0 / std::sqrt(static_cast<double>(norm_squared));
-        for (HostComplex &value : column) value *= inverse;
-        basis.push_back(std::move(column));
-    }
-    if (basis.empty()) return false;
-    long double projected_squared = 0.0L;
-    for (const auto &direction : basis) {
-        HostComplex coefficient{};
-        for (std::size_t i = 0u; i < target.size(); ++i)
-            coefficient += std::conj(direction[i]) * target[i];
-        projected_squared += std::norm(coefficient);
-    }
-    return projected_squared / reference_common >= 1.0L - 1.0e-8L;
-}
 
 double replica_shift_error(const GpuSpectrum &spectrum,
                            const HostCandidate &candidate,
@@ -1165,7 +958,7 @@ double replica_shift_error(const GpuSpectrum &spectrum,
     for (const HostCandidate &replica : spectrum.raw_candidates) {
         const double plus_error = std::abs(replica.raw_mu -
             (candidate.raw_mu + HostComplex(0.0, omega))) / omega;
-        if (plus_error < plus && shifted_vector_overlap(candidate, replica,
+        if (plus_error < plus && shifted_hill_vector_overlap(candidate, replica,
                 spectrum.dof, spectrum.harmonics, 1)) plus = plus_error;
         if (plus_error <= tolerance) {
             plus_span.push_back(&replica);
@@ -1173,18 +966,88 @@ double replica_shift_error(const GpuSpectrum &spectrum,
         }
         const double minus_error = std::abs(replica.raw_mu -
             (candidate.raw_mu - HostComplex(0.0, omega))) / omega;
-        if (minus_error < minus && shifted_vector_overlap(candidate, replica,
+        if (minus_error < minus && shifted_hill_vector_overlap(candidate, replica,
                 spectrum.dof, spectrum.harmonics, -1)) minus = minus_error;
         if (minus_error <= tolerance) {
             minus_span.push_back(&replica);
             minus_span_error = std::max(minus_span_error, minus_error);
         }
     }
-    if (plus > tolerance && shifted_vector_in_span(candidate, plus_span,
+    if (plus > tolerance && shifted_hill_vector_in_subspace(candidate, plus_span,
             spectrum.dof, spectrum.harmonics, 1)) plus = plus_span_error;
-    if (minus > tolerance && shifted_vector_in_span(candidate, minus_span,
+    if (minus > tolerance && shifted_hill_vector_in_subspace(candidate, minus_span,
             spectrum.dof, spectrum.harmonics, -1)) minus = minus_span_error;
     return std::max(plus, minus);
+}
+
+std::vector<std::size_t> periodic_cluster_indices(
+    const GpuSpectrum &spectrum, const HostCandidate &center, double omega)
+{
+    std::vector<std::size_t> indices;
+    const double tolerance = kSpectralTolerance * omega;
+    for (std::size_t i = 0u; i < spectrum.unique_candidates.size(); ++i) {
+        if (floquet_distance(spectrum.unique_candidates[i].principal_mu,
+                center.principal_mu, omega) <= tolerance) indices.push_back(i);
+    }
+    return indices;
+}
+
+std::vector<std::vector<HostComplex>> periodic_cluster_basis(
+    const GpuSpectrum &spectrum, const std::vector<std::size_t> &indices,
+    HostComplex reference_mu, std::size_t common_harmonics, double omega)
+{
+    const std::size_t common_dimension = spectrum.dof * (2u * common_harmonics + 1u);
+    std::vector<std::vector<HostComplex>> basis;
+    basis.reserve(indices.size());
+    for (const std::size_t index : indices) {
+        if (index >= spectrum.unique_candidates.size()) return {};
+        const HostCandidate &candidate = spectrum.unique_candidates[index];
+        const std::size_t expected_dimension = spectrum.dof * (2u * spectrum.harmonics + 1u);
+        if (candidate.vector.size() != expected_dimension) return {};
+        const double offset = std::round((candidate.raw_mu.imag() - reference_mu.imag()) / omega);
+        if (!std::isfinite(offset) || std::abs(offset) >
+                static_cast<double>(spectrum.harmonics + common_harmonics)) return {};
+        const long long shift = static_cast<long long>(offset);
+        std::vector<HostComplex> aligned(common_dimension, HostComplex{});
+        long double full_norm = 0.0L, common_norm = 0.0L;
+        for (const HostComplex value : candidate.vector) full_norm += std::norm(value);
+        for (long long h = -static_cast<long long>(common_harmonics);
+             h <= static_cast<long long>(common_harmonics); ++h) {
+            const long long source_h = h - shift;
+            if (source_h < -static_cast<long long>(spectrum.harmonics) ||
+                source_h > static_cast<long long>(spectrum.harmonics)) continue;
+            const std::size_t target = static_cast<std::size_t>(h +
+                static_cast<long long>(common_harmonics)) * spectrum.dof;
+            const std::size_t source = static_cast<std::size_t>(source_h +
+                static_cast<long long>(spectrum.harmonics)) * spectrum.dof;
+            for (std::size_t component = 0u; component < spectrum.dof; ++component) {
+                aligned[target + component] = candidate.vector[source + component];
+                common_norm += std::norm(aligned[target + component]);
+            }
+        }
+        if (!(full_norm > 0.0L) || !(common_norm > 0.0L) || common_norm / full_norm < 0.5L)
+            return {};
+        basis.push_back(std::move(aligned));
+    }
+    return basis;
+}
+
+double periodic_degenerate_cluster_mismatch(
+    const GpuSpectrum &coarse, const std::vector<std::size_t> &coarse_indices,
+    const GpuSpectrum &refined, const std::vector<std::size_t> &refined_indices,
+    double omega)
+{
+    if (coarse_indices.empty() || coarse_indices.size() != refined_indices.size() ||
+        coarse_indices.front() >= coarse.unique_candidates.size() ||
+        refined_indices.front() >= refined.unique_candidates.size()) return 1.0;
+    const std::size_t common_harmonics = std::min(coarse.harmonics, refined.harmonics);
+    const HostComplex reference_mu = coarse.unique_candidates[coarse_indices.front()].raw_mu;
+    const auto left = periodic_cluster_basis(
+        coarse, coarse_indices, reference_mu, common_harmonics, omega);
+    const auto right = periodic_cluster_basis(
+        refined, refined_indices, reference_mu, common_harmonics, omega);
+    if (left.size() != coarse_indices.size() || right.size() != refined_indices.size()) return 1.0;
+    return spectral::basis_invariant_subspace_mismatch(left, right);
 }
 
 std::vector<std::size_t> minimum_cost_matching(
@@ -1200,6 +1063,21 @@ std::vector<std::size_t> minimum_cost_matching(
             cost[i * count + j] = floquet_distance(
                 coarse.unique_candidates[i].principal_mu,
                 refined.unique_candidates[j].principal_mu, omega) / omega;
+        }
+    }
+    std::vector<double> subspace_cost(count * count, 0.0);
+    if (coarse.periodic_cell_bloch && refined.periodic_cell_bloch) {
+        std::vector<std::vector<std::size_t>> left_groups(count), right_groups(count);
+        for (std::size_t i = 0u; i < count; ++i) {
+            left_groups[i] = periodic_cluster_indices(coarse, coarse.unique_candidates[i], omega);
+            right_groups[i] = periodic_cluster_indices(refined, refined.unique_candidates[i], omega);
+        }
+        for (std::size_t i = 0u; i < count; ++i) {
+            for (std::size_t j = 0u; j < count; ++j) {
+                subspace_cost[i * count + j] = periodic_degenerate_cluster_mismatch(
+                    coarse, left_groups[i], refined, right_groups[j], omega);
+                cost[i * count + j] += subspace_cost[i * count + j];
+            }
         }
     }
     std::vector<double> row_potential(count + 1u, 0.0);
@@ -1252,32 +1130,27 @@ std::vector<std::size_t> minimum_cost_matching(
         if (row == 0u || row > count || matching[row - 1u] != count) return {};
         matching[row - 1u] = column - 1u;
         maximum_error = std::max(maximum_error,
-            cost[(row - 1u) * count + column - 1u]);
+            cost[(row - 1u) * count + column - 1u] -
+            subspace_cost[(row - 1u) * count + column - 1u]);
+    }
+    if (coarse.periodic_cell_bloch && refined.periodic_cell_bloch) {
+        std::vector<std::pair<std::vector<std::size_t>, std::vector<std::size_t>>> compared;
+        for (std::size_t i = 0u; i < count; ++i) {
+            const auto left = periodic_cluster_indices(
+                coarse, coarse.unique_candidates[i], omega);
+            const auto right = periodic_cluster_indices(
+                refined, refined.unique_candidates[matching[i]], omega);
+            const auto already = std::find_if(compared.begin(), compared.end(), [&](const auto &entry) {
+                return entry.first == left && entry.second == right;
+            });
+            if (already != compared.end()) continue;
+            compared.emplace_back(left, right);
+            maximum_error = std::max(maximum_error,
+                periodic_degenerate_cluster_mismatch(coarse, left, refined, right, omega));
+        }
     }
     return matching;
 }
-
-struct SolverParams final {
-    cusolverDnParams_t value = nullptr;
-    SolverParams() { check_solver(cusolverDnCreateParams(&value), "create Xgeev parameters"); }
-    ~SolverParams() { if (value) cusolverDnDestroyParams(value); }
-    SolverParams(const SolverParams &) = delete;
-    SolverParams &operator=(const SolverParams &) = delete;
-};
-
-struct PinnedHostWorkspace final {
-    void *data = nullptr;
-    std::size_t size = 0u;
-    PinnedHostWorkspace(std::size_t bytes, std::size_t limit) : size(bytes)
-    {
-        if (bytes > limit) throw std::runtime_error("Xgeev host workspace exceeds its configured bound");
-        if (bytes != 0u) check_cuda(cudaHostAlloc(&data, bytes, cudaHostAllocPortable),
-                                   "allocate pinned Xgeev host workspace");
-    }
-    ~PinnedHostWorkspace() { if (data) cudaFreeHost(data); }
-    PinnedHostWorkspace(const PinnedHostWorkspace &) = delete;
-    PinnedHostWorkspace &operator=(const PinnedHostWorkspace &) = delete;
-};
 
 bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
                   const double *phase_rad, const double *phase_derivative,
@@ -1323,6 +1196,7 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
     double phase_diag[4] = {INFINITY, INFINITY, 0.0, INFINITY};
     if (problem.orbit_kind != FloquetHillOrbitKind::driven_2b) {
         Buffer<Complex64> phase_vector(workspace, dimension);
+        Buffer<Complex64> phase_action(workspace, dimension);
         Buffer<double> phase_energy(workspace, 1u);
         Buffer<double> phase_quality(workspace, 4u);
         const unsigned int blocks = static_cast<unsigned int>((dimension + 255u) / 256u);
@@ -1330,10 +1204,24 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
             workspace.counter(), phase_rad, phase_derivative, e1_data, e2_data,
             phases, dof / 2u, harmonics, phase_vector.data(), phase_energy.data());
         workspace.launched("GPU Floquet phase vector");
+        const cuDoubleComplex one = make_cuDoubleComplex(1.0, 0.0);
+        const cuDoubleComplex zero = make_cuDoubleComplex(0.0, 0.0);
+        check_blas(cublasZgemv(workspace.blas(), CUBLAS_OP_N, n, n, &one,
+            reinterpret_cast<const cuDoubleComplex *>(original_matrix.data()), n,
+            reinterpret_cast<const cuDoubleComplex *>(phase_vector.data()), 1, &zero,
+            reinterpret_cast<cuDoubleComplex *>(phase_action.data()), 1),
+            "apply GPU Hill matrix to autonomous phase direction");
+        double phase_vector_norm = 0.0;
+        double phase_action_norm = 0.0;
+        check_blas(cublasDznrm2(workspace.blas(), n,
+            reinterpret_cast<const cuDoubleComplex *>(phase_vector.data()), 1,
+            &phase_vector_norm), "measure autonomous phase-vector norm");
+        check_blas(cublasDznrm2(workspace.blas(), n,
+            reinterpret_cast<const cuDoubleComplex *>(phase_action.data()), 1,
+            &phase_action_norm), "measure autonomous phase residual norm");
         phase_residual_kernel<<<1u, 1u, 0u, workspace.stream()>>>(
-            workspace.counter(), original_matrix.data(), phase_vector.data(),
-            dimension, phases, phase_energy.data(), problem.angular_frequency_rad_s,
-            phase_quality.data());
+            workspace.counter(), phases, phase_energy.data(), phase_vector_norm,
+            phase_action_norm, problem.angular_frequency_rad_s, phase_quality.data());
         workspace.launched("GPU Floquet phase residual");
         phase_quality.download(phase_diag, 4u);
         if (!(phase_diag[0] <= problem.max_outer_harmonic_fraction) ||
@@ -1401,14 +1289,29 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
             phase_eigenvector_kernel<<<blocks, 256u, 0u, workspace.stream()>>>(
                 workspace.counter(), reflector.data(), dimension, phase_mode_device.data());
             workspace.launched("GPU Floquet isolated phase vector");
-            Buffer<double> phase_eigen_residual(workspace, 1u);
-            isolated_phase_residual_kernel<<<1u, 1u, 0u, workspace.stream()>>>(
-                workspace.counter(), original_matrix.data(), phase_mode_device.data(),
+            Buffer<Complex64> phase_mode_action(workspace, dimension);
+            Buffer<Complex64> phase_eigen_residual(workspace, dimension);
+            check_blas(cublasZgemv(workspace.blas(), CUBLAS_OP_N, n, n, &one,
+                reinterpret_cast<const cuDoubleComplex *>(original_matrix.data()), n,
+                reinterpret_cast<const cuDoubleComplex *>(phase_mode_device.data()), 1, &zero,
+                reinterpret_cast<cuDoubleComplex *>(phase_mode_action.data()), 1),
+                "apply original GPU Hill matrix to isolated phase eigenvector");
+            form_isolated_phase_residual_kernel<<<blocks, 256u, 0u, workspace.stream()>>>(
+                workspace.counter(), phase_mode_action.data(), phase_mode_device.data(),
                 dimension, {isolated_eigenvalue.real(), isolated_eigenvalue.imag()},
-                matrix_norm, phase_eigen_residual.data());
-            workspace.launched("GPU Floquet isolated phase eigenpair residual");
-            double exact_phase_residual = INFINITY;
-            phase_eigen_residual.download(&exact_phase_residual, 1u);
+                phase_eigen_residual.data());
+            workspace.launched("form_isolated_phase_residual_kernel");
+            double exact_phase_residual = 0.0;
+            double isolated_vector_norm = 0.0;
+            check_blas(cublasDznrm2(workspace.blas(), n,
+                reinterpret_cast<const cuDoubleComplex *>(phase_eigen_residual.data()), 1,
+                &exact_phase_residual), "measure isolated phase eigenpair defect");
+            check_blas(cublasDznrm2(workspace.blas(), n,
+                reinterpret_cast<const cuDoubleComplex *>(phase_mode_device.data()), 1,
+                &isolated_vector_norm), "measure isolated phase vector norm");
+            exact_phase_residual /= fmax(matrix_norm * isolated_vector_norm +
+                hypot(isolated_eigenvalue.real(), isolated_eigenvalue.imag()) * isolated_vector_norm,
+                DBL_MIN);
             isolated_phase_relative_residual = exact_phase_residual;
             if (std::isfinite(exact_phase_residual) &&
                 exact_phase_residual <= problem.hill_residual_rtol) {
@@ -1432,36 +1335,8 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
     // CUDA 12.6 exposes only Xgeev's default CUSOLVER_ALG_0. It has no ALG_1
     // mixed-precision option; the default parameters therefore pin this solve
     // to the documented FP64 algorithm without a CPU eigensolver fallback.
-    SolverParams params;
-    std::size_t device_workspace_bytes = 0u;
-    std::size_t host_workspace_bytes = 0u;
-    check_solver(cusolverDnXgeev_bufferSize(workspace.solver(), params.value,
-        CUSOLVER_EIG_MODE_NOVECTOR, CUSOLVER_EIG_MODE_VECTOR, n, CUDA_C_64F,
-        solver_matrix.data(), n, CUDA_C_64F, eigenvalues.data(), CUDA_C_64F,
-        nullptr, 1, CUDA_C_64F, eigenvectors.data(), n, CUDA_C_64F,
-        &device_workspace_bytes, &host_workspace_bytes),
-        "query FP64 Xgeev workspace");
-    if (device_workspace_bytes > kHostCertificateByteLimit) {
-        error = "GPU Xgeev device workspace exceeds the 256 MiB configured bound";
-        status = FloquetHillStatus::eigenproblem_failed;
-        return false;
-    }
-    StorageEstimate xgeev_estimate;
-    xgeev_estimate.add<unsigned char>(device_workspace_bytes);
-    xgeev_estimate.require_available("GPU Xgeev additional device workspace");
-    Buffer<unsigned char> device_workspace(workspace, device_workspace_bytes);
-    PinnedHostWorkspace host_workspace(host_workspace_bytes, kHostCertificateByteLimit);
-    {
-        ScopedTimer timer(workspace, workspace.stats().linear_solve_seconds);
-        check_solver(cusolverDnXgeev(workspace.solver(), params.value,
-            CUSOLVER_EIG_MODE_NOVECTOR, CUSOLVER_EIG_MODE_VECTOR, n,
-            CUDA_C_64F, solver_matrix.data(), n, CUDA_C_64F, eigenvalues.data(),
-            CUDA_C_64F, nullptr, 1, CUDA_C_64F, eigenvectors.data(), n,
-            CUDA_C_64F, device_workspace.data(), device_workspace_bytes,
-            host_workspace.data, host_workspace.size, info.data()),
-            "run default ALG_0 FP64 Xgeev on GPU Hill matrix");
-        ++workspace.stats().linear_solve_count;
-    }
+    solve_fp64_hill_xgeev(workspace, n, solver_matrix.data(), eigenvalues.data(),
+                          eigenvectors.data(), info.data(), kHostCertificateByteLimit);
     int info_value = -1;
     info.download(&info_value, 1u);
     if (info_value != 0) {
@@ -1498,10 +1373,7 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
     metrics.download(host_metrics.data(), dimension);
     std::vector<std::size_t> valid_indices;
     std::vector<std::size_t> centered_indices;
-    std::vector<bool> selected_mask(dimension, false);
     valid_indices.reserve(dimension);
-    std::vector<std::uint64_t> selected_indices;
-    selected_indices.reserve(dimension);
     for (std::size_t i = 0u; i < dimension; ++i) {
         const Complex64 mu = host_eigenvalues[i];
         const EigenMetrics metric = host_metrics[i];
@@ -1512,35 +1384,20 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
             valid_indices.push_back(i);
             if (std::abs(metric.harmonic_centroid) <= 0.5 + 1.0e-8) {
                 centered_indices.push_back(i);
-                selected_mask[i] = true;
             }
         }
     }
     std::sort(valid_indices.begin(), valid_indices.end(), [&](std::size_t a, std::size_t b) {
         return host_eigenvalues[a].imag < host_eigenvalues[b].imag;
     });
-    // Keep shifted eigenspaces even when a valid basis vector has a centroid
-    // outside the old ad-hoc +/-1.5 window. Degenerate Fourier bases can put
-    // that vector at h=-2 while its shifted subspace completes the h=0/1 line.
-    const double replica_window = problem.replica_shift_rtol * problem.angular_frequency_rad_s;
-    for (const std::size_t center : centered_indices) {
-        const Complex64 base = host_eigenvalues[center];
-        for (const double sign : {-1.0, 1.0}) {
-            const double target_imag = base.imag + sign * problem.angular_frequency_rad_s;
-            auto it = std::lower_bound(valid_indices.begin(), valid_indices.end(),
-                target_imag - replica_window, [&](std::size_t index, double value) {
-                    return host_eigenvalues[index].imag < value;
-                });
-            for (; it != valid_indices.end() &&
-                   host_eigenvalues[*it].imag <= target_imag + replica_window; ++it) {
-                const Complex64 mu = host_eigenvalues[*it];
-                if (std::hypot(mu.real - base.real, mu.imag - target_imag) <= replica_window)
-                    selected_mask[*it] = true;
-            }
-        }
-    }
-    for (std::size_t i = 0u; i < dimension; ++i)
-        if (selected_mask[i]) selected_indices.push_back(static_cast<std::uint64_t>(i));
+    const std::vector<std::size_t> selected_modes = select_gpu_hill_mode_indices(
+        host_eigenvalues, valid_indices, centered_indices, problem.num_exponents,
+        problem.angular_frequency_rad_s, problem.replica_shift_rtol,
+        problem.orbit_kind == FloquetHillOrbitKind::driven_2b);
+    std::vector<std::uint64_t> selected_indices;
+    selected_indices.reserve(selected_modes.size());
+    for (const std::size_t index : selected_modes)
+        selected_indices.push_back(static_cast<std::uint64_t>(index));
     const std::size_t selected_values = checked_product(dimension, selected_indices.size());
     const std::size_t selected_bytes = checked_product(selected_values, sizeof(Complex64));
     if (selected_bytes > kHostCertificateByteLimit) {
@@ -1569,6 +1426,7 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
     spectrum.dimension = dimension;
     spectrum.dof = dof;
     spectrum.harmonics = harmonics;
+    spectrum.periodic_cell_bloch = problem.periodic_cell_bloch;
     spectrum.phase_band_loss = phase_diag[0];
     spectrum.phase_residual = phase_diag[1];
     spectrum.phase_isolated = isolated;
@@ -1626,7 +1484,7 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
              it != spectrum.raw_candidates.end(); ++it) {
             if (std::abs(it->raw_mu - phase.raw_mu) <=
                     kSpectralTolerance * problem.angular_frequency_rad_s &&
-                shifted_vector_overlap(phase, *it, dof, harmonics, 0)) {
+                shifted_hill_vector_overlap(phase, *it, dof, harmonics, 0)) {
                 matching = it;
                 ++matches;
             }
@@ -1636,11 +1494,85 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
     }
     // The isolated phase vector can rotate a degenerate Floquet basis. Always
     // rebuild the centered spectrum and rank shifted Jordan/replica clusters.
-    sort_spectrum(spectrum, problem.angular_frequency_rad_s);
+    order_gpu_hill_spectrum(spectrum, problem.angular_frequency_rad_s);
     return true;
 }
 
 } // namespace
+
+std::vector<std::size_t> select_gpu_hill_mode_indices(
+    const std::vector<Complex64> &eigenvalues,
+    const std::vector<std::size_t> &valid_indices,
+    const std::vector<std::size_t> &centered_indices,
+    std::size_t requested, double omega, double replica_shift_rtol,
+    bool forced_growth_cut)
+{
+    std::vector<bool> selected(eigenvalues.size(), false);
+    std::vector<std::size_t> valid = valid_indices;
+    std::sort(valid.begin(), valid.end(), [&](std::size_t a, std::size_t b) {
+        return eigenvalues[a].imag < eigenvalues[b].imag;
+    });
+    std::vector<std::size_t> centered = centered_indices;
+    if (forced_growth_cut && !centered.empty()) {
+        std::sort(centered.begin(), centered.end(), [&](std::size_t a, std::size_t b) {
+            const HostComplex ap = canonical_exponent(
+                HostComplex(eigenvalues[a].real, eigenvalues[a].imag), omega);
+            const HostComplex bp = canonical_exponent(
+                HostComplex(eigenvalues[b].real, eigenvalues[b].imag), omega);
+            if (ap.real() != bp.real()) return ap.real() > bp.real();
+            return ap.imag() < bp.imag();
+        });
+        const std::size_t count = std::min(requested, centered.size());
+        if (count != 0u) {
+            const double tolerance = 1.0e-8 * std::max(omega, 1.0);
+            const double cutoff = eigenvalues[centered[count - 1u]].real;
+            for (const std::size_t index : centered)
+                if (eigenvalues[index].real >= cutoff - tolerance) selected[index] = true;
+        }
+    } else {
+        for (const std::size_t index : centered) selected[index] = true;
+    }
+    // Both supported HBM lanes certify +/- replicas. Autonomous 2A/2C keep
+    // every centered eigenline, independent of the requested output count,
+    // so a phase/Goldstone mode outside the leading cut remains available.
+    {
+        const double replica_window = replica_shift_rtol * omega;
+        for (const std::size_t center : centered) {
+            if (!selected[center]) continue;
+            const Complex64 base = eigenvalues[center];
+            for (const double sign : {-1.0, 1.0}) {
+                const double target = base.imag + sign * omega;
+                auto it = std::lower_bound(valid.begin(), valid.end(), target - replica_window,
+                    [&](std::size_t index, double value) {
+                        return eigenvalues[index].imag < value;
+                    });
+                for (; it != valid.end() && eigenvalues[*it].imag <= target + replica_window; ++it) {
+                    const Complex64 candidate = eigenvalues[*it];
+                    if (std::hypot(candidate.real - base.real, candidate.imag - target) <=
+                        replica_window) selected[*it] = true;
+                }
+            }
+        }
+    }
+    std::vector<std::size_t> result;
+    for (std::size_t i = 0u; i < selected.size(); ++i)
+        if (selected[i]) result.push_back(i);
+    return result;
+}
+
+void order_gpu_hill_spectrum(HillSpectrum &spectrum, double omega)
+{
+    for (HillHostCandidate &candidate : spectrum.raw_candidates)
+        candidate.principal_mu = canonical_exponent(candidate.raw_mu, omega);
+    sort_spectrum(spectrum, omega);
+}
+
+std::vector<std::size_t> match_gpu_hill_spectra(
+    const HillSpectrum &coarse, const HillSpectrum &refined,
+    std::size_t count, double omega, double &maximum_error)
+{
+    return minimum_cost_matching(coarse, refined, count, omega, maximum_error);
+}
 
 FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
                                      OrbitField &field,
@@ -1662,11 +1594,6 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
     try {
         Dimensions dimensions{};
         std::string error;
-        if (problem.orbit_kind != FloquetHillOrbitKind::conservative_2a) {
-            write_error(error_message, error_capacity,
-                "GPU Floquet-Hill currently accepts only finite autonomous 2A; 2B/2C are not enabled before the 2A CLI gate");
-            return FloquetHillStatus::invalid_input;
-        }
         if (!validate_problem(problem, field, dimensions, error)) {
             write_error(error_message, error_capacity, error);
             return FloquetHillStatus::invalid_input;
@@ -1700,12 +1627,20 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
         base_estimate.add<Complex64>(coefficient_values);
         base_estimate.add<double>(checked_product(frame_values, 5u));
         base_estimate.add<double>(checked_product(dimensions.phases, problem.spin_count));
-        base_estimate.add<double>(dimensions.generator_values);
+        if (problem.periodic_cell_bloch) {
+            base_estimate.add<Complex64>(dimensions.generator_values);
+        } else {
+            base_estimate.add<double>(dimensions.generator_values);
+        }
         base_estimate.add<OrbitDiagnostics>(1u);
         base_estimate.add<int>(1u);
         StorageEstimate jvp_estimate;
         jvp_estimate.bytes = base_estimate.bytes;
-        jvp_estimate.add<double>(checked_product(jvp_values, 2u));
+        if (problem.periodic_cell_bloch) {
+            jvp_estimate.add<Complex64>(checked_product(jvp_values, 2u));
+        } else {
+            jvp_estimate.add<double>(checked_product(jvp_values, 2u));
+        }
         StorageEstimate dense_estimate;
         dense_estimate.bytes = base_estimate.bytes;
         dense_estimate.add<Complex64>(refined_matrix_values);
@@ -1734,7 +1669,13 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
         Buffer<double> e1(workspace, frame_values);
         Buffer<double> e2(workspace, frame_values);
         Buffer<double> connection(workspace, checked_product(dimensions.phases, problem.spin_count));
-        Buffer<double> generators(workspace, dimensions.generator_values);
+        Buffer<double> generators;
+        Buffer<Complex64> periodic_generators;
+        if (problem.periodic_cell_bloch) {
+            periodic_generators = Buffer<Complex64>(workspace, dimensions.generator_values);
+        } else {
+            generators = Buffer<double>(workspace, dimensions.generator_values);
+        }
         Buffer<OrbitDiagnostics> orbit_diagnostics(workspace, 1u);
 
         source_orbit.upload(problem.orbit_m_aos, source_values);
@@ -1808,7 +1749,8 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
             return FloquetHillStatus::residual_rejected;
         }
 
-        generators.zero();
+        if (problem.periodic_cell_bloch) periodic_generators.zero();
+        else generators.zero();
         for (std::size_t first_direction = 0u;
              first_direction < dimensions.dof;
              first_direction += kJvpDirectionBatch) {
@@ -1820,39 +1762,70 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
                 dimensions.dof - first_direction);
             const std::size_t jvp_values = checked_product(
                 checked_product(dimensions.phases, directions), stride);
-            Buffer<double> delta_m(workspace, jvp_values);
-            Buffer<double> delta_h(workspace, jvp_values);
-            build_tangent_directions_kernel<<<
-                static_cast<unsigned>((jvp_values + 255u) / 256u), 256u, 0u,
-                workspace.stream()>>>(
-                    workspace.counter(), e1.data(), e2.data(), dimensions.phases,
+            const std::size_t generator_values = checked_product(
+                checked_product(dimensions.phases, dimensions.dof), directions);
+            if (problem.periodic_cell_bloch) {
+                Buffer<Complex64> delta_m(workspace, jvp_values);
+                Buffer<Complex64> delta_h(workspace, jvp_values);
+                launch_periodic_cell_tangent_directions(
+                    workspace, e1.data(), e2.data(), dimensions.phases,
                     problem.spin_count, first_direction, directions, delta_m.data());
-            workspace.launched("GPU Floquet tangent right-hand sides");
-            field.evaluate_jvp_batch(magnetization.data(), delta_m.data(),
-                dimensions.phases, directions, delta_h.data(), nullptr, 0.0);
-            assemble_generator_chunk_kernel<<<
-                static_cast<unsigned>((dimensions.phases * dimensions.dof * directions + 255u) / 256u),
-                256u, 0u, workspace.stream()>>>(
-                    workspace.counter(), magnetization.data(), effective_field.data(),
-                    nullptr, delta_m.data(), delta_h.data(), nullptr, e1.data(), e2.data(),
-                    alpha.data(), dimensions.phases, problem.spin_count, dimensions.dof,
-                    first_direction, directions, problem.gamma0_m_per_a_s,
-                    false, generators.data());
-            workspace.launched("GPU Floquet full LLG JVP assembly");
+                field.evaluate_periodic_cell_bloch_jvp_batch(
+                    magnetization.data(), delta_m.data(), dimensions.phases,
+                    directions, delta_h.data());
+                launch_periodic_cell_generator_chunk(
+                    workspace, magnetization.data(), effective_field.data(), delta_m.data(),
+                    delta_h.data(), e1.data(), e2.data(), alpha.data(), dimensions.phases,
+                    problem.spin_count, dimensions.dof, first_direction, directions,
+                    problem.gamma0_m_per_a_s, periodic_generators.data());
+            } else {
+                Buffer<double> delta_m(workspace, jvp_values);
+                Buffer<double> delta_h(workspace, jvp_values);
+                build_tangent_directions_kernel<<<
+                    static_cast<unsigned>((jvp_values + 255u) / 256u), 256u, 0u,
+                    workspace.stream()>>>(
+                        workspace.counter(), e1.data(), e2.data(), dimensions.phases,
+                        problem.spin_count, first_direction, directions, delta_m.data());
+                workspace.launched("GPU Floquet tangent right-hand sides");
+                field.evaluate_jvp_batch(magnetization.data(), delta_m.data(),
+                    dimensions.phases, directions, delta_h.data(), nullptr, 0.0);
+                assemble_generator_chunk_kernel<<<
+                    static_cast<unsigned>((generator_values + 255u) / 256u),
+                    256u, 0u, workspace.stream()>>>(
+                        workspace.counter(), magnetization.data(), effective_field.data(),
+                        nullptr, delta_m.data(), delta_h.data(), nullptr, e1.data(), e2.data(),
+                        alpha.data(), dimensions.phases, problem.spin_count, dimensions.dof,
+                        first_direction, directions, problem.gamma0_m_per_a_s,
+                        false, generators.data());
+                workspace.launched("GPU Floquet full LLG JVP assembly");
+            }
         }
-        apply_tangent_connection_kernel<<<sample_blocks, 256u, 0u, workspace.stream()>>>(
-            workspace.counter(), connection.data(), dimensions.phases,
-            problem.spin_count, dimensions.dof, generators.data());
-        workspace.launched("GPU Floquet covariant tangent generator");
+        if (problem.periodic_cell_bloch) {
+            launch_periodic_cell_tangent_connection(
+                workspace, connection.data(), dimensions.phases,
+                problem.spin_count, dimensions.dof, periodic_generators.data());
+        } else {
+            apply_tangent_connection_kernel<<<sample_blocks, 256u, 0u, workspace.stream()>>>(
+                workspace.counter(), connection.data(), dimensions.phases,
+                problem.spin_count, dimensions.dof, generators.data());
+            workspace.launched("GPU Floquet covariant tangent generator");
+        }
 
         Buffer<Complex64> refined_matrix(workspace, refined_matrix_values);
-        build_hill_matrix_kernel<<<
-            static_cast<unsigned>((refined_matrix_values + 255u) / 256u), 256u, 0u,
-            workspace.stream()>>>(
-                workspace.counter(), generators.data(), phase_rad.data(),
-                dimensions.phases, dimensions.dof, dimensions.refined_harmonics,
+        if (problem.periodic_cell_bloch) {
+            launch_periodic_cell_hill_matrix(
+                workspace, periodic_generators.data(), phase_rad.data(), dimensions.phases,
+                dimensions.dof, dimensions.refined_harmonics,
                 problem.angular_frequency_rad_s, refined_matrix.data());
-        workspace.launched("GPU Floquet K+1 Hill matrix assembly");
+        } else {
+            build_hill_matrix_kernel<<<
+                static_cast<unsigned>((refined_matrix_values + 255u) / 256u), 256u, 0u,
+                workspace.stream()>>>(
+                    workspace.counter(), generators.data(), phase_rad.data(),
+                    dimensions.phases, dimensions.dof, dimensions.refined_harmonics,
+                    problem.angular_frequency_rad_s, refined_matrix.data());
+            workspace.launched("GPU Floquet K+1 Hill matrix assembly");
+        }
         Buffer<Complex64> coarse_matrix(workspace,
             checked_product(dimensions.coarse_dimension, dimensions.coarse_dimension));
         const std::size_t coarse_values = coarse_matrix.size();
@@ -1893,7 +1866,7 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
             return FloquetHillStatus::convergence_rejected;
         }
         double refinement_error = 0.0;
-        const std::vector<std::size_t> matching = minimum_cost_matching(
+        const std::vector<std::size_t> matching = match_gpu_hill_spectra(
             coarse_spectrum, refined_spectrum, problem.num_exponents,
             problem.angular_frequency_rad_s, refinement_error);
         if (matching.size() != problem.num_exponents) {
@@ -1940,18 +1913,22 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
             result.maximum_outer_harmonic_fraction <= problem.max_outer_harmonic_fraction;
         result.replica_shift_valid = std::isfinite(result.replica_shift_relative_error) &&
             result.replica_shift_relative_error <= problem.replica_shift_rtol;
-        result.goldstone_checked = true;
-        result.goldstone_multiplier_distance = INFINITY;
-        for (const HostCandidate &candidate : refined_spectrum.unique_candidates) {
-            const HostComplex mu = candidate.principal_mu;
-            if (kTwoPi * mu.real() / problem.angular_frequency_rad_s > 700.0) continue;
-            const HostComplex multiplier = std::exp(kTwoPi * mu /
-                problem.angular_frequency_rad_s);
-            result.goldstone_multiplier_distance = std::min(
-                result.goldstone_multiplier_distance, std::abs(multiplier - HostComplex(1.0, 0.0)));
+        const bool conservative = problem.orbit_kind == FloquetHillOrbitKind::conservative_2a;
+        if (conservative) {
+            result.goldstone_checked = true;
+            result.goldstone_multiplier_distance = INFINITY;
+            for (const HostCandidate &candidate : refined_spectrum.unique_candidates) {
+                const HostComplex mu = candidate.principal_mu;
+                if (kTwoPi * mu.real() / problem.angular_frequency_rad_s > 700.0) continue;
+                const HostComplex multiplier = std::exp(kTwoPi * mu /
+                    problem.angular_frequency_rad_s);
+                result.goldstone_multiplier_distance = std::min(
+                    result.goldstone_multiplier_distance,
+                    std::abs(multiplier - HostComplex(1.0, 0.0)));
+            }
+            result.goldstone_valid = std::isfinite(result.goldstone_multiplier_distance) &&
+                result.goldstone_multiplier_distance <= problem.goldstone_multiplier_tol;
         }
-        result.goldstone_valid = std::isfinite(result.goldstone_multiplier_distance) &&
-            result.goldstone_multiplier_distance <= problem.goldstone_multiplier_tol;
         if (!result.hill_residual_valid) {
             *out_result = result;
             write_error(error_message, error_capacity,
@@ -1959,7 +1936,7 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
             return FloquetHillStatus::residual_rejected;
         }
         if (!result.replica_convergence_valid || !result.replica_shift_valid ||
-            !result.goldstone_valid) {
+            (conservative && !result.goldstone_valid)) {
             char diagnostic[1024]{};
             const HostComplex phase_mu = refined_spectrum.phase_eigenvalue;
             *out_result = result;

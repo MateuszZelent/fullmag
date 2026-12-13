@@ -41,18 +41,19 @@ pub(crate) fn run_nonlinear_dispersion(
     let requested = crate::solver_runtime::selection::nonlinear_fem_device_request(problem)?;
     let gpu_requested = matches!(requested.as_str(), "gpu" | "cuda");
     if gpu_requested
-        && (orbit.method != fullmag_ir::NonlinearOrbitMethodIR::HbmS2
-            || orbit.regime != fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
-            || orbit.waveguide.is_some()
-            || orbit.driven_response.is_some()
-            || orbit.auto_oscillator.is_some()
-            || crate::solver_runtime::selection::runtime_precision(problem) != "double"
+        && (!matches!(
+            fullmag_ir::nonlinear_fem_gpu_stage(&problem.study),
+            Some(
+                fullmag_ir::NonlinearFemGpuStage::ConservativeOrbit2A
+                    | fullmag_ir::NonlinearFemGpuStage::DrivenOrbit2B
+            )
+        ) || crate::solver_runtime::selection::runtime_precision(problem) != "double"
             || !crate::solver_runtime::selection::runtime_execution_mode_is_strict(problem)
             || problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double
             )
     {
         return Err(err(
-            "forced FEM GPU currently supports strict FP64 finite conservative 2A HBM_S2 only; fallback=none"
+            "forced FEM GPU supports strict FP64 finite conservative 2A or driven 2B HBM_S2 only; fallback=none"
                 .into(),
         ));
     }

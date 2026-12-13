@@ -35,7 +35,7 @@ void solve(double cone, double origin, double ratio, bool perturb_seed, bool cha
     plan.external_field_am[2] = 8.0 * material.exchange_stiffness / (mu0*ms*kEdge*kEdge*ratio);
     const double expected = gamma * plan.external_field_am[2];
     const double target_angle = change_action ? 1.04 : cone;
-    const double action = mu0 * ms * (kEdge*kEdge*kEdge/6.0) * (1.0 - std::cos(target_angle)) / gamma;
+    const double action = mu0 * ms * (kEdge*kEdge*kEdge/6.0) * (2.0 * std::pow(std::sin(0.5 * target_angle), 2)) / gamma;
     std::unique_ptr<fullmag_fem_backend, decltype(&fullmag_fem_backend_destroy)> backend(
         fullmag_fem_backend_create(&plan), fullmag_fem_backend_destroy);
     check(backend != nullptr, fullmag_fem_backend_last_error(nullptr));
@@ -125,6 +125,17 @@ void solve(double cone, double origin, double ratio, bool perturb_seed, bool cha
           after.data(), after.size()) == FULLMAG_FEM_OK && after == reference,
           "HBM changed the accepted magnetization");
     const auto accepted = result;
+    if (perturb_seed) {
+        int polls = 0;
+        check(fullmag_fem_backend_set_interrupt_poll(backend.get(), [](void *user) -> int {
+            return ++*static_cast<int *>(user) == 4;
+        }, &polls) == FULLMAG_FEM_OK, "could not install GPU Newton interruption");
+        check(run() == FULLMAG_FEM_ERR_INTERRUPTED && polls == 4 &&
+              !receipt.kernel_count && result == accepted,
+              "an in-flight interrupted GPU Newton step was not discarded");
+        check(fullmag_fem_backend_set_interrupt_poll(backend.get(), nullptr, nullptr) == FULLMAG_FEM_OK,
+              "could not clear GPU Newton interruption");
+    }
     request.phase_samples = 1u << 31u;
     check(run() == FULLMAG_FEM_ERR_INVALID && receipt.kernel_count == 0 && result == accepted,
           "invalid quadrature returned a stale execution receipt or modified the output");
@@ -146,6 +157,7 @@ int main() {
     solve(0.65, 0.0, 7.3, false, false);
     solve(0.65, 0.81, 7.3, true, true);
     solve(0.65, -1.2, 7.3, false, true);
+    solve(1.e-9, 0.42, 7.3, false, false);
     solve(0.5 * fullmag::fem::test::tetrahedron::pi, 0.3, 1.1, false, false);
     solve(0.65, 0.71, 50000.1, false, false);
     return 0;

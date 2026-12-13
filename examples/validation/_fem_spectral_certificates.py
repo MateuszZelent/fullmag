@@ -191,20 +191,30 @@ def check_hill_certificates(
     reduced_nodes: int | None = None,
     expected_device: str = "cpu",
     execution_row: dict[str, Any] | None = None,
+    expected_executor: str | None = None,
+    uses_periodic_bloch_demag: bool = False,
 ) -> None:
     if expected_device not in {"cpu", "gpu"}:
         raise AssertionError("expected Hill device must be cpu or gpu")
     if expected_device == "gpu":
-        if not temporal_replicas or not goldstone or reduced_nodes is not None:
-            raise AssertionError("GPU Hill execution validation is currently limited to 2A")
+        if not temporal_replicas:
+            raise AssertionError("GPU Hill execution requires both temporal replica certificates")
         if not isinstance(execution_row, dict) or execution_row.get("analysis") != analysis:
             raise AssertionError("GPU Hill validation requires an execution row with the same analysis")
+        executor = expected_executor or (
+            "mfem_cuda_periodic_fourier_hill_v1"
+            if reduced_nodes is not None
+            else "mfem_cuda_fourier_hill_v1"
+        )
+        periodic = executor == "mfem_cuda_periodic_fourier_hill_v1"
+        if periodic != (reduced_nodes is not None) or (periodic and goldstone):
+            raise AssertionError("incorrect GPU Hill executor for this orbit and sector")
         try:
             require_fem_execution(
                 execution_row,
                 expected_backend="fem",
                 expected_device="gpu",
-                expected_executor="mfem_cuda_fourier_hill_v1",
+                expected_executor=executor,
                 expected_linear_solver="cusolverDnXgeev",
                 expected_linear_solver_execution="cuda_with_host_workspace",
                 expected_host_solver_fallback=False,
@@ -254,8 +264,8 @@ def check_hill_certificates(
     if expected_device == "cpu" and dimension > 512:
         raise AssertionError("CPU Hill K+1 dimension exceeds the volume limit")
     if expected_device == "gpu":
-        # The strict 2A CUDA executor evaluates one analytic field JVP per
-        # tangent direction; its receipt was validated before relaxing CPU caps.
+        # Count one analytic field JVP per tangent direction. A complex
+        # direction also counts as one JVP when split across two real solves.
         expected = {phases * (1 + tangent)}
     elif temporal_replicas:
         expected = {phases * (1 + 2 * tangent)}
@@ -269,6 +279,12 @@ def check_hill_certificates(
         }
     if samples not in expected or (expected_device == "cpu" and samples > 4096):
         raise AssertionError("Hill field work is inconsistent with its sector and band")
+    if expected_device == "gpu" and uses_periodic_bloch_demag:
+        if reduced_nodes is None or not executor.startswith("mfem_cuda_periodic_"):
+            raise AssertionError("periodic Bloch demag requires a periodic-cell GPU executor and reduced mesh")
+        minimum_solves = 2 + phases * (1 + tangent)
+        if execution_row["execution"]["receipt"]["linear_solve_count"] < minimum_solves:
+            raise AssertionError("periodic Bloch demag receipt omits certified Poisson right-hand sides")
 
     def pairs(name: str) -> list[complex]:
         values = analysis[name]

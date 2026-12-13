@@ -7,6 +7,9 @@
 #include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #include "cpu/mfem/runtime/mfem_device.hpp"
 #include "gpu/cuda/frequency_domain/nonlinear/orbit_field.cuh"
+#include "gpu/cuda/frequency_domain/nonlinear/orbit_field_linear.cuh"
+#include "gpu/frequency_domain/nonlinear/orbit_field_linear.hpp"
+#include "cpu/mfem/interactions/local_anisotropy_jacobian.hpp"
 #include "gpu/cuda/mechanics/mechanical_state.hpp"
 #include "gpu/cuda/frequency_domain/nonlinear/workspace.cuh"
 #include "gpu/cuda/runtime/gpu_state_runtime.hpp"
@@ -17,6 +20,7 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -80,6 +84,9 @@ struct OrbitField::Impl {
     Buffer<double> inverse_exchange_ms_mass_buffer;
     Buffer<double> reference_compact_buffer;
     Buffer<double> reference_full_buffer;
+    std::unique_ptr<OrbitFieldLinearOps> linear_ops;
+    Buffer<double> bloch_delta_real, bloch_delta_imag, bloch_dh_real, bloch_dh_imag;
+    std::size_t bloch_scratch_capacity = 0u;
 
     Impl(Context &ctx, Workspace &ws) : context(&ctx), workspace(&ws) {}
 
@@ -104,6 +111,12 @@ struct OrbitField::Impl {
         inverse_exchange_ms_mass_buffer = Buffer<double>{};
         reference_compact_buffer = Buffer<double>{};
         reference_full_buffer = Buffer<double>{};
+        linear_ops.reset();
+        bloch_delta_real = Buffer<double>{};
+        bloch_delta_imag = Buffer<double>{};
+        bloch_dh_real = Buffer<double>{};
+        bloch_dh_imag = Buffer<double>{};
+        bloch_scratch_capacity = 0u;
     }
 
     bool validate_and_bind(Mode mode, std::string &error)
@@ -111,6 +124,8 @@ struct OrbitField::Impl {
         reset();
         auto &ctx = *context;
         auto &gpu = ctx.gpu_state.device;
+        const bool has_periodic_mesh = !ctx.mesh.periodic_node_pairs.empty();
+        const bool periodic = mode == Mode::driven && has_periodic_mesh;
         std::size_t full_values = 0u;
         if (!ctx.mfem_context.ready || !mfem_device_requests_gpu(ctx) ||
             ctx.mfem_context.selected_device_index < 0 ||
@@ -157,15 +172,13 @@ struct OrbitField::Impl {
                 error = "Conservative FEM GPU orbit requires zero Gilbert damping at every magnetic node";
                 return false;
             }
-        } else {
-            if (!std::isfinite(material.damping) || material.damping < 0.0 ||
-                (!ctx.material_fields.alpha_field.empty() &&
-                 ctx.material_fields.alpha_field.size() != static_cast<std::size_t>(ctx.mesh.n_nodes)) ||
-                std::any_of(ctx.material_fields.alpha_field.begin(), ctx.material_fields.alpha_field.end(),
-                            [](double x) { return !std::isfinite(x) || x < 0.0; })) {
-                error = "Driven FEM GPU orbit requires finite non-negative nodal Gilbert damping";
-                return false;
-            }
+        } else if (!std::isfinite(material.damping) || material.damping < 0.0 ||
+                   (!ctx.material_fields.alpha_field.empty() &&
+                    ctx.material_fields.alpha_field.size() != static_cast<std::size_t>(ctx.mesh.n_nodes)) ||
+                   std::any_of(ctx.material_fields.alpha_field.begin(), ctx.material_fields.alpha_field.end(),
+                               [](double x) { return !std::isfinite(x) || x < 0.0; })) {
+            error = "Driven FEM GPU orbit requires finite non-negative nodal Gilbert damping";
+            return false;
         }
         const auto drive_extent = static_cast<std::size_t>(ctx.mesh.n_nodes) * 3u;
         const bool materialized_drive_is_invalid = ctx.zeeman.h_drive_materialized &&
@@ -175,25 +188,25 @@ struct OrbitField::Impl {
             std::any_of(ctx.zeeman.h_drive_xyz.begin(), ctx.zeeman.h_drive_xyz.end(),
                         [](double x) { return x != 0.0; });
         if (!ctx.zeeman.regional_drives.empty() || materialized_drive_is_invalid ||
-            materialized_drive_is_nonzero ||
-            ctx.stt.zhang_li_enabled || ctx.stt.slonczewski_enabled || ctx.sot.enabled ||
-            ctx.thermal_brown.temperature != 0.0 || ctx.oersted.has_cylinder ||
-            ctx.oersted.has_explicit_field || ctx.oersted.has_scaled_basis_field ||
-            ctx.oersted.has_stage_callback || ctx.stage_transport.has_stage_callback ||
-            ctx.tunnel_transport.enabled || ctx.tier2_spin_transport.enabled ||
-            ctx.magnetoelastic.enabled ||
+            materialized_drive_is_nonzero || ctx.stt.zhang_li_enabled ||
+            ctx.stt.slonczewski_enabled || ctx.sot.enabled || ctx.thermal_brown.temperature != 0.0 ||
+            ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field ||
+            ctx.oersted.has_scaled_basis_field || ctx.oersted.has_stage_callback ||
+            ctx.stage_transport.has_stage_callback || ctx.tunnel_transport.enabled ||
+            ctx.tier2_spin_transport.enabled || ctx.magnetoelastic.enabled ||
             (ctx.cpu_mechanics != nullptr && ctx.cpu_mechanics->active) || gpu_mechanics_is_active(ctx) ||
             ctx.interlayer_exchange.enabled || ctx.exchange_bias.enabled ||
             ctx.interfacial_anisotropy.enabled || ctx.dmi.interfacial_enabled ||
             ctx.dmi.rotated_interfacial_enabled || ctx.dmi.bulk_enabled) {
-            error = "FEM GPU orbit supports only static Zeeman, exchange, and local uniaxial/cubic anisotropy fields";
+            error = "FEM GPU orbit supports static Zeeman, exchange, local uniaxial/cubic anisotropy, and P2 airbox demag only";
             return false;
         }
-        if (ctx.demag.enabled) {
-            error = "FEM GPU orbit demagnetization requires the P2 Poisson orbit operator, which is not prepared for this context";
+        if (ctx.demag.enabled && (mode != Mode::driven ||
+            ctx.demag.realization != FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET)) {
+            error = "FEM GPU conservative orbit has no demag; driven orbit requires Dirichlet airbox P2 demag";
             return false;
         }
-        if (ctx.frozen_spins.enabled() || !ctx.mesh.periodic_node_pairs.empty()) {
+        if (ctx.frozen_spins.enabled() || (mode == Mode::conservative && has_periodic_mesh)) {
             error = "FEM GPU orbit constraints for frozen or periodic nodes are unavailable in the finite 2A operator";
             return false;
         }
@@ -211,96 +224,188 @@ struct OrbitField::Impl {
         }
 
         const auto nodes = static_cast<std::size_t>(ctx.mesh.n_nodes);
+        std::vector<double> nodal_ms_mass;
+        if (!compute_ms_weighted_nodal_mass(ctx, nodal_ms_mass, error) || nodal_ms_mass.size() != nodes) {
+            if (error.empty()) error = "FEM GPU orbit could not assemble positive P1 Ms-weighted nodal masses";
+            return false;
+        }
         magnetic_nodes.clear();
         orbit_nodes.clear();
         orbit_spin_index_by_node.assign(nodes, std::numeric_limits<std::size_t>::max());
         std::vector<std::uint32_t> spin_to_node;
         std::vector<std::uint32_t> node_to_spin(nodes, UINT32_MAX);
-        for (std::size_t node = 0u; node < nodes; ++node) {
-            if (ctx.mesh.magnetic_node_mask[node] == 0u) continue;
-            if (spin_to_node.size() >= std::numeric_limits<std::uint32_t>::max()) {
-                error = "FEM GPU orbit magnetic spin count exceeds the supported 32-bit device map";
-                return false;
-            }
-            const auto spin = spin_to_node.size();
-            magnetic_nodes.push_back(node);
-            orbit_nodes.push_back(node);
-            orbit_spin_index_by_node[node] = spin;
-            spin_to_node.push_back(static_cast<std::uint32_t>(node));
-            node_to_spin[node] = static_cast<std::uint32_t>(spin);
-        }
-        if (spin_to_node.empty()) {
-            error = "FEM GPU orbit requires at least one active magnetic P1 node";
-            return false;
-        }
+        weights.clear();
+        alpha_by_spin.clear();
 
-        std::vector<double> nodal_ms_mass;
-        if (!compute_ms_weighted_nodal_mass(ctx, nodal_ms_mass, error) ||
-            nodal_ms_mass.size() != nodes) {
-            if (error.empty()) error = "FEM GPU orbit could not assemble positive P1 Ms-weighted nodal masses";
-            return false;
-        }
         std::vector<double> inverse_exchange_ms_mass(nodes, 0.0);
-        if (ctx.exchange.enabled) {
+        if (ctx.exchange.enabled && !periodic) {
             const bool has_elementwise_ms = !ctx.material_fields.Ms_element_field.empty();
             const auto &volume_mass = ctx.integration_weights.mfem_lumped_mass;
             if (!has_elementwise_ms && volume_mass.size() != nodes) {
                 error = "FEM GPU exchange requires the MFEM P1 lumped-volume mass matching the mesh";
                 return false;
             }
-            for (std::size_t node = 0u; node < nodes; ++node) {
+            for (std::size_t node = 0; node < nodes; ++node) {
                 if (ctx.mesh.magnetic_node_mask[node] == 0u) continue;
                 double row_mass = nodal_ms_mass[node];
                 if (!has_elementwise_ms) {
                     const double ms = ctx.material_fields.Ms_field.empty()
-                        ? material.saturation_magnetisation
-                        : ctx.material_fields.Ms_field[node];
+                        ? material.saturation_magnetisation : ctx.material_fields.Ms_field[node];
                     row_mass = ms * volume_mass[node];
                 }
-                if (!std::isfinite(row_mass) || row_mass <= 0.0 ||
-                    !std::isfinite(1.0 / row_mass)) {
+                if (!std::isfinite(row_mass) || row_mass <= 0.0 || !std::isfinite(1.0 / row_mass)) {
                     error = "FEM GPU exchange requires a positive finite CPU-equivalent Ms lumped row mass";
                     return false;
                 }
                 inverse_exchange_ms_mass[node] = 1.0 / row_mass;
             }
         }
-        weights.clear();
-        alpha_by_spin.clear();
-        weights.reserve(spin_to_node.size());
-        alpha_by_spin.reserve(spin_to_node.size());
-        reference_full = ctx.state.m_xyz;
-        std::vector<double> reference_compact(3u * spin_to_node.size());
-        for (std::size_t spin = 0u; spin < spin_to_node.size(); ++spin) {
-            const auto node = static_cast<std::size_t>(spin_to_node[spin]);
-            const double mass = nodal_ms_mass[node];
-            const double weight = kMu0 * mass / material.gyromagnetic_ratio;
-            if (!std::isfinite(mass) || mass <= 0.0 || !std::isfinite(weight) || weight <= 0.0) {
-                error = "FEM GPU orbit requires a positive finite Ms-weighted mass at every active node";
+
+        const bool has_periodic_pairs = periodic;
+        const std::size_t class_count = has_periodic_pairs
+            ? static_cast<std::size_t>(ctx.mesh.periodic_reduced_node_count) : nodes;
+        if (has_periodic_pairs &&
+            (ctx.mesh.periodic_reduced_node.size() != nodes ||
+             ctx.mesh.periodic_representative_nodes.size() != class_count || class_count == 0u ||
+             ctx.mesh.periodic_map_revision == 0u || ctx.mesh.periodic_node_pairs.size() % 2u != 0u ||
+             ctx.mesh.nodes_xyz.size() != 3u * nodes)) {
+            error = "Driven FEM periodic orbit requires a complete, revisioned period-pair class map";
+            return false;
+        }
+        std::vector<std::size_t> representative(class_count);
+        std::vector<std::size_t> class_to_spin(class_count, std::numeric_limits<std::size_t>::max());
+        std::vector<std::uint8_t> class_is_magnetic(class_count, 0u);
+        std::vector<double> class_weight(class_count, 0.0), class_alpha(class_count, 0.0);
+        const auto &anisotropy = ctx.anisotropy;
+        const bool check_easy_axes = has_periodic_pairs && anisotropy.uniaxial_enabled &&
+            (!anisotropy.uniaxial_axis_x_field.empty() || !anisotropy.uniaxial_axis_y_field.empty() ||
+             !anisotropy.uniaxial_axis_z_field.empty());
+        if (check_easy_axes && (anisotropy.uniaxial_axis_x_field.size() != nodes ||
+                                anisotropy.uniaxial_axis_y_field.size() != nodes ||
+                                anisotropy.uniaxial_axis_z_field.size() != nodes)) {
+            error = "Driven FEM periodic orbit anisotropy axis fields must match the mesh";
+            return false;
+        }
+        for (std::size_t cls = 0; cls < class_count; ++cls) {
+            representative[cls] = has_periodic_pairs
+                ? static_cast<std::size_t>(ctx.mesh.periodic_representative_nodes[cls]) : cls;
+            if (representative[cls] >= nodes) {
+                error = "Driven FEM periodic orbit representative is outside the mesh";
                 return false;
             }
-            weights.push_back(weight);
-            const double alpha = ctx.material_fields.alpha_field.empty()
-                ? material.damping : ctx.material_fields.alpha_field[node];
-            alpha_by_spin.push_back(alpha);
-            std::copy_n(reference_full.data() + 3u * node, 3u, reference_compact.data() + 3u * spin);
+        }
+        for (std::size_t node = 0; node < nodes; ++node) {
+            const auto cls = has_periodic_pairs
+                ? static_cast<std::size_t>(ctx.mesh.periodic_reduced_node[node]) : node;
+            if (cls >= class_count) {
+                error = "Driven FEM periodic orbit node class is outside the class map";
+                return false;
+            }
+            const bool active = ctx.mesh.magnetic_node_mask[node] != 0u;
+            if (active) {
+                const double alpha = ctx.material_fields.alpha_field.empty()
+                    ? material.damping : ctx.material_fields.alpha_field[node];
+                const double weight = kMu0 * nodal_ms_mass[node] / material.gyromagnetic_ratio;
+                if (!std::isfinite(alpha) || alpha < 0.0 || !std::isfinite(weight) || weight <= 0.0) {
+                    error = "Driven FEM orbit requires finite damping and positive Ms-weighted mass at each active node";
+                    return false;
+                }
+                if (check_easy_axes && node != representative[cls] &&
+                    (scalar_field_value(ctx.material_fields.Ku_field, node, anisotropy.uniaxial_Ku) != 0.0 ||
+                     scalar_field_value(ctx.material_fields.Ku2_field, node, anisotropy.uniaxial_Ku2) != 0.0)) {
+                    const auto axis = local_anisotropy::easy_axis(ctx, node);
+                    const auto ref = local_anisotropy::easy_axis(ctx, representative[cls]);
+                    const double sign = local_anisotropy::dot_array3(axis, ref) < 0.0 ? -1.0 : 1.0;
+                    for (std::size_t c = 0; c < 3u; ++c) {
+                        if (std::abs(axis[c] - sign * ref[c]) > 1.0e-12) {
+                            error = "Driven FEM periodic orbit has inconsistent uniaxial axes within a node class";
+                            return false;
+                        }
+                    }
+                }
+                magnetic_nodes.push_back(node);
+                if (class_is_magnetic[cls] == 0u) {
+                    class_is_magnetic[cls] = 1u;
+                    class_alpha[cls] = alpha;
+                } else {
+                    const double scale = std::max({1.0, std::abs(class_alpha[cls]), std::abs(alpha)});
+                    if (std::abs(class_alpha[cls] - alpha) > 256.0 *
+                        std::numeric_limits<double>::epsilon() * scale) {
+                        error = "Driven FEM periodic orbit has inconsistent Gilbert alpha within a node class";
+                        return false;
+                    }
+                }
+                class_weight[cls] += weight;
+                if (!std::isfinite(class_weight[cls])) {
+                    error = "Driven FEM periodic orbit class action overflowed";
+                    return false;
+                }
+            }
+        }
+        if (has_periodic_pairs) {
+            for (std::size_t node = 0; node < nodes; ++node) {
+                const auto cls = static_cast<std::size_t>(ctx.mesh.periodic_reduced_node[node]);
+                if ((ctx.mesh.magnetic_node_mask[node] != 0u) != (class_is_magnetic[cls] != 0u)) {
+                    error = "Driven FEM periodic orbit period-pair class mixes magnetic and air nodes";
+                    return false;
+                }
+            }
+        }
+        bool has_damped_spin = false;
+        for (std::size_t cls = 0; cls < class_count; ++cls) {
+            if (!class_is_magnetic[cls]) continue;
+            const auto rep = representative[cls];
+            if (ctx.mesh.magnetic_node_mask[rep] == 0u ||
+                (has_periodic_pairs && ctx.mesh.periodic_reduced_node[rep] != cls)) {
+                error = "Driven FEM periodic orbit representative is not an active member of its node class";
+                return false;
+            }
+            class_to_spin[cls] = orbit_nodes.size();
+            orbit_nodes.push_back(rep);
+            spin_to_node.push_back(static_cast<std::uint32_t>(rep));
+            weights.push_back(class_weight[cls]);
+            alpha_by_spin.push_back(class_alpha[cls]);
+            has_damped_spin = has_damped_spin || class_alpha[cls] > 0.0;
+        }
+        for (std::size_t node = 0; node < nodes; ++node) {
+            if (ctx.mesh.magnetic_node_mask[node] == 0u) continue;
+            const auto cls = has_periodic_pairs
+                ? static_cast<std::size_t>(ctx.mesh.periodic_reduced_node[node]) : node;
+            const auto spin = class_to_spin[cls];
+            if (spin == std::numeric_limits<std::size_t>::max() || spin >= UINT32_MAX) {
+                error = "Driven FEM periodic orbit magnetic node has no valid compact spin";
+                return false;
+            }
+            orbit_spin_index_by_node[node] = spin;
+            node_to_spin[node] = static_cast<std::uint32_t>(spin);
+        }
+        if (magnetic_nodes.empty() || orbit_nodes.empty()) {
+            error = "FEM GPU orbit needs at least one magnetic P1 spin";
+            return false;
+        }
+        if (mode == Mode::driven && !has_damped_spin) {
+            error = "Driven FEM GPU orbit requires positive Gilbert damping on an active spin";
+            return false;
+        }
+        if (spin_to_node.size() >= UINT32_MAX) {
+            error = "FEM GPU orbit spin count exceeds the supported 32-bit device map";
+            return false;
         }
 
-        if (gpu.mesh_regions.node_count != ctx.mesh.n_nodes ||
-            gpu.mesh_regions.magnetic_node_mask == nullptr) {
+        if (gpu.mesh_regions.node_count != ctx.mesh.n_nodes || gpu.mesh_regions.magnetic_node_mask == nullptr) {
             error = "FEM GPU orbit requires an uploaded device magnetic-node mask";
             return false;
         }
-        if (ctx.exchange.enabled) {
-            if (ctx.exchange.mfem.use_consistent_mass || !ctx.gpu_state.legacy_exchange.legacy_sparse_metadata_ready ||
-                !ctx.gpu_state.legacy_exchange.lumped_mass_ready || !gpu.legacy_exchange.uploaded ||
-                gpu.legacy_exchange.rows != ctx.mesh.n_nodes || gpu.legacy_exchange.cols != ctx.mesh.n_nodes ||
-                gpu.legacy_exchange.csr_row_offsets == nullptr || gpu.legacy_exchange.csr_col_indices == nullptr ||
-                gpu.legacy_exchange.csr_values == nullptr || gpu.materials.ms == nullptr ||
-                gpu.materials.node_count != ctx.mesh.n_nodes) {
-                error = "FEM GPU nonlinear orbit requires the uploaded lumped-mass CSR exchange operator and device Ms";
-                return false;
-            }
+        if (ctx.exchange.enabled && !periodic &&
+            (ctx.exchange.mfem.use_consistent_mass ||
+             !ctx.gpu_state.legacy_exchange.legacy_sparse_metadata_ready ||
+              !ctx.gpu_state.legacy_exchange.lumped_mass_ready || !gpu.legacy_exchange.uploaded ||
+              gpu.legacy_exchange.rows != ctx.mesh.n_nodes || gpu.legacy_exchange.cols != ctx.mesh.n_nodes ||
+              gpu.legacy_exchange.csr_row_offsets == nullptr || gpu.legacy_exchange.csr_col_indices == nullptr ||
+              gpu.legacy_exchange.csr_values == nullptr || gpu.materials.ms == nullptr ||
+              gpu.materials.node_count != ctx.mesh.n_nodes)) {
+            error = "FEM GPU nonlinear orbit requires the uploaded lumped-mass CSR exchange operator and device Ms";
+            return false;
         }
         if (gpu.materials.ms == nullptr || gpu.materials.alpha == nullptr ||
             gpu.materials.node_count != ctx.mesh.n_nodes) {
@@ -324,52 +429,71 @@ struct OrbitField::Impl {
             return false;
         }
 
+        std::vector<double> reference_compact(checked_product(orbit_nodes.size(), 3u));
+        reference_full = ctx.state.m_xyz;
+        for (std::size_t spin = 0; spin < orbit_nodes.size(); ++spin) {
+            const auto node = orbit_nodes[spin];
+            std::copy_n(reference_full.data() + 3u * node, 3u, reference_compact.data() + 3u * spin);
+        }
+        if (ctx.exchange.enabled && !periodic) {
+            const bool element_ms = !ctx.material_fields.Ms_element_field.empty();
+            const auto &volume_mass = ctx.integration_weights.mfem_lumped_mass;
+            for (const auto node : magnetic_nodes) {
+                const double row_mass = element_ms ? nodal_ms_mass[node] :
+                    (ctx.material_fields.Ms_field.empty() ? material.saturation_magnetisation :
+                     ctx.material_fields.Ms_field[node]) * volume_mass[node];
+                if (!std::isfinite(row_mass) || row_mass <= 0.0) {
+                    error = "FEM GPU finite exchange source row mass is invalid";
+                    return false;
+                }
+                inverse_exchange_ms_mass[node] = 1.0 / row_mass;
+            }
+        }
+
         auto &ws = *workspace;
         spin_to_node_buffer = Buffer<std::uint32_t>(ws, spin_to_node.size());
         node_to_spin_buffer = Buffer<std::uint32_t>(ws, node_to_spin.size());
         spin_weights_buffer = Buffer<double>(ws, weights.size());
-        if (ctx.exchange.enabled) {
+        if (ctx.exchange.enabled && !periodic)
             inverse_exchange_ms_mass_buffer = Buffer<double>(ws, inverse_exchange_ms_mass.size());
-        }
         reference_compact_buffer = Buffer<double>(ws, reference_compact.size());
         reference_full_buffer = Buffer<double>(ws, reference_full.size());
         spin_to_node_buffer.upload(spin_to_node.data(), spin_to_node.size());
         node_to_spin_buffer.upload(node_to_spin.data(), node_to_spin.size());
         spin_weights_buffer.upload(weights.data(), weights.size());
-        if (ctx.exchange.enabled) {
-            inverse_exchange_ms_mass_buffer.upload(
-                inverse_exchange_ms_mass.data(), inverse_exchange_ms_mass.size());
-        }
+        if (ctx.exchange.enabled && !periodic)
+            inverse_exchange_ms_mass_buffer.upload(inverse_exchange_ms_mass.data(), inverse_exchange_ms_mass.size());
         reference_compact_buffer.upload(reference_compact.data(), reference_compact.size());
         reference_full_buffer.upload(reference_full.data(), reference_full.size());
 
         view = {};
         view.full_node_count = nodes;
-        view.spin_count = spin_to_node.size();
+        view.spin_count = orbit_nodes.size();
         view.spin_to_node = spin_to_node_buffer.data();
         view.node_to_spin = node_to_spin_buffer.data();
         view.magnetic_node_mask = gpu.mesh_regions.magnetic_node_mask;
-        view.exchange = {
-            gpu.legacy_exchange.rows,
-            gpu.legacy_exchange.nnz,
-            gpu.legacy_exchange.csr_row_offsets,
-            gpu.legacy_exchange.csr_col_indices,
-            gpu.legacy_exchange.csr_values,
-        };
-        view.inverse_exchange_ms_mass = inverse_exchange_ms_mass_buffer.data();
+        if (!periodic) {
+            view.exchange = {gpu.legacy_exchange.rows, gpu.legacy_exchange.nnz,
+                gpu.legacy_exchange.csr_row_offsets, gpu.legacy_exchange.csr_col_indices,
+                gpu.legacy_exchange.csr_values};
+            view.inverse_exchange_ms_mass = inverse_exchange_ms_mass_buffer.data();
+        }
         view.saturation_magnetisation = gpu.materials.ms;
         view.gilbert_damping = gpu.materials.alpha;
         view.spin_weights_j_s = spin_weights_buffer.data();
         view.reference_m_xyz = reference_compact_buffer.data();
         view.reference_full_m_xyz = reference_full_buffer.data();
-        view.uniaxial_ku = gpu.materials.ku;
-        view.uniaxial_ku2 = gpu.materials.ku2;
+        // The device runtime always allocates these arrays and zero-fills an
+        // absent nodal realization. Keep null in the view for absent fields so
+        // the kernels use the scalar coefficients from the plan, matching CPU.
+        view.uniaxial_ku = ctx.material_fields.Ku_field.empty() ? nullptr : gpu.materials.ku;
+        view.uniaxial_ku2 = ctx.material_fields.Ku2_field.empty() ? nullptr : gpu.materials.ku2;
         view.uniaxial_axis_x = gpu.materials.anisotropy_axis_x;
         view.uniaxial_axis_y = gpu.materials.anisotropy_axis_y;
         view.uniaxial_axis_z = gpu.materials.anisotropy_axis_z;
-        view.cubic_kc1 = gpu.materials.kc1;
-        view.cubic_kc2 = gpu.materials.kc2;
-        view.cubic_kc3 = gpu.materials.kc3;
+        view.cubic_kc1 = ctx.material_fields.Kc1_field.empty() ? nullptr : gpu.materials.kc1;
+        view.cubic_kc2 = ctx.material_fields.Kc2_field.empty() ? nullptr : gpu.materials.kc2;
+        view.cubic_kc3 = ctx.material_fields.Kc3_field.empty() ? nullptr : gpu.materials.kc3;
         view.gamma0_m_per_a_s = material.gyromagnetic_ratio;
         view.uniform_ms_a_per_m = material.saturation_magnetisation;
         view.uniform_alpha = material.damping;
@@ -378,17 +502,26 @@ struct OrbitField::Impl {
         view.uniform_kc1_j_per_m3 = ctx.anisotropy.cubic_Kc1;
         view.uniform_kc2_j_per_m3 = ctx.anisotropy.cubic_Kc2;
         view.uniform_kc3_j_per_m3 = ctx.anisotropy.cubic_Kc3;
-        if (ctx.zeeman.has_external_field) {
+        if (ctx.zeeman.has_external_field)
             std::copy(ctx.zeeman.external_field_am.begin(), ctx.zeeman.external_field_am.end(), view.external_h_xyz_a_per_m);
-        }
         std::copy(ctx.anisotropy.uniaxial_axis.begin(), ctx.anisotropy.uniaxial_axis.end(), view.uniaxial_axis);
         std::copy(ctx.anisotropy.cubic_axis1.begin(), ctx.anisotropy.cubic_axis1.end(), view.cubic_axis1);
         std::copy(ctx.anisotropy.cubic_axis2.begin(), ctx.anisotropy.cubic_axis2.end(), view.cubic_axis2);
-        if (ctx.exchange.enabled) view.flags |= orbit_field_exchange;
+        if (ctx.exchange.enabled && !periodic) view.flags |= orbit_field_exchange;
         if (ctx.anisotropy.uniaxial_enabled) view.flags |= orbit_field_uniaxial;
         if (ctx.anisotropy.cubic_enabled) view.flags |= orbit_field_cubic;
+        if (ctx.demag.enabled) view.flags |= orbit_field_demag;
+        if (periodic) view.flags |= orbit_field_periodic_cell;
         prepared = true;
-        periodic_cell = false;
+        periodic_cell = periodic;
+        if (mode == Mode::driven) {
+            linear_ops = std::make_unique<OrbitFieldLinearOps>(ws, orbit_nodes.size());
+            if (!linear_ops->prepare_base(ctx, periodic_cell, nodal_ms_mass, magnetic_nodes, orbit_nodes,
+                                          orbit_spin_index_by_node, error)) {
+                reset();
+                return false;
+            }
+        }
         return true;
     }
 };
@@ -427,13 +560,122 @@ bool OrbitField::prepare_autonomous(std::string &error)
 }
 bool OrbitField::prepare_periodic_cell_bloch(const double q[3], std::string &error)
 {
-    if (impl_ == nullptr || q == nullptr || !finite_values(q, 3u)) {
+    error.clear();
+    if (impl_ == nullptr) {
+        error = "FEM GPU orbit field is moved from";
+        return false;
+    }
+    impl_->periodic_bloch_ready = false;
+    impl_->prepared_q = {};
+    impl_->view.flags &= ~static_cast<std::uint32_t>(orbit_field_periodic_demag);
+    if (q == nullptr || !finite_values(q, 3u)) {
         error = "FEM GPU periodic-cell Bloch preparation received an invalid Q vector";
         return false;
     }
-    impl_->reset();
-    error = "FEM GPU periodic-cell complex M_Q/K_Q and P2 Poisson operators are not prepared";
-    return false;
+    if (!impl_->prepared || !impl_->periodic_cell || !impl_->linear_ops ||
+        impl_->orbit_nodes.empty()) {
+        error = "FEM GPU Bloch preparation requires a successfully prepared periodic driven field";
+        return false;
+    }
+    auto &ctx = *impl_->context;
+    const auto &nodes = ctx.mesh.nodes_xyz;
+    const auto node_count = static_cast<std::size_t>(ctx.mesh.n_nodes);
+    if (nodes.size() != 3u * node_count || ctx.mesh.periodic_node_pairs.empty() ||
+        ctx.mesh.periodic_node_pairs.size() % 2u != 0u ||
+        ctx.mesh.periodic_reduced_node.size() != node_count) {
+        error = "FEM GPU Bloch preparation requires the complete source P1 period-pair mesh";
+        return false;
+    }
+    std::array<double, 3> lower{
+        std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity()};
+    std::array<double, 3> upper{
+        -std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity()};
+    for (std::size_t node = 0; node < node_count; ++node) {
+        for (std::size_t axis = 0; axis < 3u; ++axis) {
+            const double x = nodes[3u * node + axis];
+            if (!std::isfinite(x)) {
+                error = "FEM GPU Bloch mesh coordinates contain a non-finite value";
+                return false;
+            }
+            lower[axis] = std::min(lower[axis], x);
+            upper[axis] = std::max(upper[axis], x);
+        }
+    }
+    double geometry_scale = 0.0;
+    for (std::size_t axis = 0; axis < 3u; ++axis)
+        geometry_scale = std::max(geometry_scale, upper[axis] - lower[axis]);
+    std::vector<std::array<double, 3>> translation_basis;
+    for (std::size_t pair = 0; pair < ctx.mesh.periodic_node_pairs.size(); pair += 2u) {
+        const auto a = static_cast<std::size_t>(ctx.mesh.periodic_node_pairs[pair]);
+        const auto b = static_cast<std::size_t>(ctx.mesh.periodic_node_pairs[pair + 1u]);
+        if (a >= node_count || b >= node_count || a == b ||
+            ctx.mesh.periodic_reduced_node[a] != ctx.mesh.periodic_reduced_node[b]) {
+            error = "FEM GPU Bloch period-pair references an invalid node class";
+            return false;
+        }
+        std::array<double, 3> v{};
+        for (std::size_t axis = 0; axis < 3u; ++axis)
+            v[axis] = nodes[3u * b + axis] - nodes[3u * a + axis];
+        for (const auto &basis : translation_basis) {
+            double projection = 0.0;
+            for (std::size_t axis = 0; axis < 3u; ++axis) projection += v[axis] * basis[axis];
+            for (std::size_t axis = 0; axis < 3u; ++axis) v[axis] -= projection * basis[axis];
+        }
+        const double length = std::hypot(v[0], v[1], v[2]);
+        if (length > 1.0e-12 * std::max(geometry_scale, 1.0e-12)) {
+            for (double &x : v) x /= length;
+            translation_basis.push_back(v);
+        }
+    }
+    if (translation_basis.empty()) {
+        error = "FEM GPU periodic-cell mesh has no nonzero period-pair translation";
+        return false;
+    }
+    const double q_norm = std::hypot(q[0], q[1], q[2]);
+    double q_projected[3]{0.0, 0.0, 0.0};
+    for (const auto &basis : translation_basis) {
+        double projection = 0.0;
+        for (std::size_t axis = 0; axis < 3u; ++axis) projection += q[axis] * basis[axis];
+        for (std::size_t axis = 0; axis < 3u; ++axis) q_projected[axis] += projection * basis[axis];
+    }
+    const double q_residual = std::hypot(q[0] - q_projected[0], q[1] - q_projected[1], q[2] - q_projected[2]);
+    if (!std::isfinite(q_norm) || !std::isfinite(q_residual) ||
+        q_residual > 1.0e-10 * q_norm + 1.0e-14) {
+        error = "FEM GPU signed Bloch Q has a component outside the period-pair translation span";
+        return false;
+    }
+    const bool q_zero = q_norm == 0.0;
+    const bool unsupported_nonlocal = ctx.dmi.interfacial_enabled || ctx.dmi.rotated_interfacial_enabled ||
+        ctx.dmi.bulk_enabled || ctx.interlayer_exchange.enabled || ctx.exchange_bias.enabled ||
+        ctx.interfacial_anisotropy.enabled;
+    if (!q_zero && unsupported_nonlocal) {
+        error = "nonzero-Q GPU Floquet does not support DMI, interlayer exchange, exchange bias, or interfacial anisotropy";
+        return false;
+    }
+    if (!q_zero && ctx.demag.enabled && translation_basis.size() >= 3u) {
+        error = "periodic GPU Bloch demag requires an open outer Dirichlet boundary";
+        return false;
+    }
+    try {
+        if (!impl_->linear_ops->prepare_periodic_bloch(ctx, impl_->orbit_spin_index_by_node, q, error)) {
+            impl_->workspace->synchronize_noexcept();
+            impl_->periodic_bloch_ready = false;
+            return false;
+        }
+        impl_->workspace->synchronize();
+        impl_->prepared_q = {q[0], q[1], q[2]};
+        impl_->periodic_bloch_ready = true;
+        impl_->view.flags |= orbit_field_periodic_cell;
+        if (ctx.demag.enabled) impl_->view.flags |= orbit_field_periodic_demag;
+        return true;
+    } catch (const std::exception &e) {
+        impl_->workspace->synchronize_noexcept();
+        impl_->periodic_bloch_ready = false;
+        error = e.what();
+        return false;
+    }
 }
 
 std::size_t OrbitField::spin_count() const noexcept { return impl_ != nullptr ? impl_->orbit_nodes.size() : 0u; }
@@ -444,7 +686,30 @@ const std::vector<double> &OrbitField::spin_weights_j_s() const noexcept { retur
 const std::vector<double> &OrbitField::alpha_by_spin() const noexcept { return impl_ != nullptr ? impl_->alpha_by_spin : empty_doubles(); }
 const std::vector<double> &OrbitField::reference_m_xyz() const noexcept { return impl_ != nullptr ? impl_->reference_full : empty_doubles(); }
 bool OrbitField::has_periodic_cell() const noexcept { return impl_ != nullptr && impl_->periodic_cell; }
-bool OrbitField::uses_periodic_bloch_demag() const noexcept { return impl_ != nullptr && impl_->periodic_bloch_ready; }
+bool OrbitField::uses_periodic_bloch_demag() const noexcept
+{
+    return impl_ != nullptr && impl_->periodic_bloch_ready && impl_->linear_ops &&
+        impl_->linear_ops->has_periodic_demag() &&
+        (impl_->prepared_q[0] != 0.0 || impl_->prepared_q[1] != 0.0 || impl_->prepared_q[2] != 0.0);
+}
+bool OrbitField::periodic_cell_q_matches(const double q[3]) const noexcept
+{
+    return impl_ != nullptr && impl_->periodic_bloch_ready && q != nullptr &&
+        finite_values(q, 3u) && q[0] == impl_->prepared_q[0] &&
+        q[1] == impl_->prepared_q[1] && q[2] == impl_->prepared_q[2];
+}
+std::uint64_t OrbitField::poisson_rhs_count() const noexcept
+{
+    return impl_ != nullptr && impl_->linear_ops ? impl_->linear_ops->poisson_rhs_count() : 0u;
+}
+double OrbitField::poisson_max_relative_residual() const noexcept
+{
+    return impl_ != nullptr && impl_->linear_ops ? impl_->linear_ops->poisson_max_relative_residual() : 0.0;
+}
+std::uint32_t OrbitField::poisson_solver_mask() const noexcept
+{
+    return impl_ != nullptr && impl_->linear_ops ? impl_->linear_ops->poisson_solver_mask() : 0u;
+}
 double OrbitField::autonomous_reference_current_a_per_m2() const noexcept { return impl_ != nullptr ? impl_->autonomous_reference_current : 0.0; }
 const double *OrbitField::spin_weights_j_s_device() const noexcept { return impl_ != nullptr && impl_->prepared ? impl_->view.spin_weights_j_s : nullptr; }
 const double *OrbitField::reference_m_xyz_device() const noexcept { return impl_ != nullptr && impl_->prepared ? impl_->view.reference_m_xyz : nullptr; }
@@ -467,6 +732,7 @@ void OrbitField::evaluate_batch(
     try {
         (void)checked_product(checked_product(phases, impl_->view.spin_count), 3u);
         orbit_field_launch_batch(impl_->view, m, phases, h, tau, current, *impl_->workspace);
+        if (impl_->linear_ops) impl_->linear_ops->add_base_field(m, phases, h);
     } catch (...) {
         impl_->workspace->synchronize_noexcept();
         throw;
@@ -484,6 +750,7 @@ void OrbitField::evaluate_jvp_batch(
     try {
         (void)checked_product(checked_product(checked_product(phases, directions), impl_->view.spin_count), 3u);
         orbit_field_launch_jvp_batch(impl_->view, m, dm, phases, directions, dh, dtau, current, *impl_->workspace);
+        if (impl_->linear_ops) impl_->linear_ops->add_base_jvp(m, dm, phases, directions, dh);
     } catch (...) {
         impl_->workspace->synchronize_noexcept();
         throw;
@@ -491,12 +758,51 @@ void OrbitField::evaluate_jvp_batch(
 }
 
 void OrbitField::evaluate_periodic_cell_bloch_jvp_batch(
-    const double *, const Complex64 *, std::size_t, std::size_t, Complex64 *)
+    const double *base_m, const Complex64 *delta_m, std::size_t phases,
+    std::size_t directions, Complex64 *delta_h)
 {
-    if (impl_ == nullptr || !impl_->periodic_bloch_ready) {
-        throw std::runtime_error("FEM GPU periodic-cell Bloch JVP requires a prepared Q operator");
+    if (impl_ == nullptr || !impl_->prepared || !impl_->periodic_bloch_ready ||
+        !impl_->linear_ops || base_m == nullptr || delta_m == nullptr || delta_h == nullptr ||
+        phases == 0u || directions == 0u) {
+        throw std::runtime_error("FEM GPU periodic-cell Bloch JVP requires valid buffers and a prepared Q operator");
     }
-    throw std::runtime_error("FEM GPU periodic-cell Bloch JVP kernel is not available");
+    const auto columns = checked_product(phases, directions);
+    const auto values = checked_product(checked_product(columns, impl_->view.spin_count), 3u);
+    if (values > impl_->bloch_scratch_capacity) {
+        impl_->bloch_delta_real = Buffer<double>(*impl_->workspace, values);
+        impl_->bloch_delta_imag = Buffer<double>(*impl_->workspace, values);
+        impl_->bloch_dh_real = Buffer<double>(*impl_->workspace, values);
+        impl_->bloch_dh_imag = Buffer<double>(*impl_->workspace, values);
+        impl_->bloch_scratch_capacity = values;
+    }
+    try {
+        linear_cuda::split_complex(delta_m, values,
+            impl_->bloch_delta_real.data(), impl_->bloch_delta_imag.data(), *impl_->workspace);
+        OrbitFieldView local_view = impl_->view;
+        local_view.flags &= ~static_cast<std::uint32_t>(orbit_field_exchange);
+        orbit_field_launch_jvp_batch(local_view, base_m, impl_->bloch_delta_real.data(),
+            phases, directions, impl_->bloch_dh_real.data(), nullptr, 0.0, *impl_->workspace);
+        orbit_field_launch_jvp_batch(local_view, base_m, impl_->bloch_delta_imag.data(),
+            phases, directions, impl_->bloch_dh_imag.data(), nullptr, 0.0, *impl_->workspace);
+        const double q[3] = {impl_->prepared_q[0], impl_->prepared_q[1], impl_->prepared_q[2]};
+        if (!impl_->linear_ops->periodic_q_matches(q)) {
+            throw std::runtime_error("FEM GPU Bloch field Q differs from the prepared linear operator");
+        }
+        if (q[0] == 0.0 && q[1] == 0.0 && q[2] == 0.0) {
+            impl_->linear_ops->add_base_jvp(base_m, impl_->bloch_delta_real.data(),
+                phases, directions, impl_->bloch_dh_real.data());
+            impl_->linear_ops->add_base_jvp(base_m, impl_->bloch_delta_imag.data(),
+                phases, directions, impl_->bloch_dh_imag.data());
+        }
+        linear_cuda::combine_complex(impl_->bloch_dh_real.data(), impl_->bloch_dh_imag.data(),
+                                     values, delta_h, *impl_->workspace);
+        if (!(q[0] == 0.0 && q[1] == 0.0 && q[2] == 0.0)) {
+            impl_->linear_ops->add_periodic_bloch_jvp(delta_m, phases, directions, delta_h);
+        }
+    } catch (...) {
+        impl_->workspace->synchronize_noexcept();
+        throw;
+    }
 }
 
 } // namespace fullmag::fem::nonlinear::gpu

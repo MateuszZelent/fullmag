@@ -4277,6 +4277,16 @@ extern "C" {
         receipt: *mut fullmag_fem_nonlinear_gpu_receipt_v1,
     ) -> i32;
 
+    pub fn fullmag_fem_backend_trace_driven_orbit_gpu_v2(
+        handle: *mut fullmag_fem_backend,
+        request: *const fullmag_fem_driven_orbit_request_v1,
+        on_accepted_point: fullmag_fem_driven_orbit_accepted_point_fn_v1,
+        callback_user_data: *mut c_void,
+        summary: *mut fullmag_fem_driven_orbit_summary_v1,
+        receipt: *mut fullmag_fem_nonlinear_gpu_receipt_v1,
+        poisson: *mut fullmag_fem_nonlinear_gpu_poisson_v1,
+    ) -> i32;
+
     pub fn fullmag_fem_backend_upload_magnetization_f64(
         handle: *mut fullmag_fem_backend,
         m_xyz: *const f64,
@@ -8393,6 +8403,26 @@ mod tests {
             *mut fullmag_fem_driven_orbit_summary_v1,
             *mut Receipt,
         ) -> i32 = fullmag_fem_backend_trace_driven_orbit_gpu_v1;
+        type Poisson = fullmag_fem_nonlinear_gpu_poisson_v1;
+        assert_eq!(FULLMAG_FEM_NONLINEAR_GPU_POISSON_ABI_V1, 1);
+        assert_eq!(size_of::<Poisson>(), 40);
+        assert_eq!(align_of::<Poisson>(), 8);
+        assert_eq!(offset_of!(Poisson, abi_version), 0);
+        assert_eq!(offset_of!(Poisson, struct_size), 4);
+        assert_eq!(offset_of!(Poisson, solver), 8);
+        assert_eq!(offset_of!(Poisson, reserved), 12);
+        assert_eq!(offset_of!(Poisson, rhs_count), 16);
+        assert_eq!(offset_of!(Poisson, max_relative_residual), 24);
+        assert_eq!(offset_of!(Poisson, residual_tolerance), 32);
+        let _driven_v2: unsafe extern "C" fn(
+            *mut fullmag_fem_backend,
+            *const fullmag_fem_driven_orbit_request_v1,
+            fullmag_fem_driven_orbit_accepted_point_fn_v1,
+            *mut c_void,
+            *mut fullmag_fem_driven_orbit_summary_v1,
+            *mut Receipt,
+            *mut Poisson,
+        ) -> i32 = fullmag_fem_backend_trace_driven_orbit_gpu_v2;
         let _autonomous: unsafe extern "C" fn(
             *mut fullmag_fem_backend,
             *const fullmag_fem_autonomous_orbit_request_v1,
@@ -8433,6 +8463,41 @@ mod tests {
             *mut fullmag_fem_floquet_hill_certificate_v1,
             *mut Receipt,
         ) -> i32 = fullmag_fem_backend_solve_periodic_floquet_hill_gpu_v1;
+        let _periodic_hill_v2: unsafe extern "C" fn(
+            *mut fullmag_fem_backend,
+            *const fullmag_fem_floquet_hill_request_v1,
+            *const f64,
+            *mut f64,
+            u64,
+            *mut f64,
+            u64,
+            *mut fullmag_fem_floquet_hill_certificate_v1,
+            *mut Receipt,
+            *mut Poisson,
+        ) -> i32 = fullmag_fem_backend_solve_periodic_floquet_hill_gpu_v2;
+        let _hill_v2: unsafe extern "C" fn(
+            *mut fullmag_fem_backend,
+            *const fullmag_fem_floquet_hill_request_v1,
+            *mut f64,
+            u64,
+            *mut f64,
+            u64,
+            *mut fullmag_fem_floquet_hill_certificate_v1,
+            *mut Receipt,
+            *mut Poisson,
+        ) -> i32 = fullmag_fem_backend_solve_floquet_hill_gpu_v2;
+        let _dc_hill_v2: unsafe extern "C" fn(
+            *mut fullmag_fem_backend,
+            *const fullmag_fem_floquet_hill_request_v1,
+            f64,
+            *mut f64,
+            u64,
+            *mut f64,
+            u64,
+            *mut fullmag_fem_floquet_hill_certificate_v1,
+            *mut Receipt,
+            *mut Poisson,
+        ) -> i32 = fullmag_fem_backend_solve_dc_floquet_hill_gpu_v2;
     }
 
     #[test]
@@ -9850,6 +9915,33 @@ pub struct fullmag_fem_nonlinear_gpu_receipt_v1 {
 
 pub const FULLMAG_FEM_NONLINEAR_GPU_RECEIPT_ABI_V1: u32 = 1;
 
+/// Poisson operator evidence returned alongside nonlinear GPU v2 receipts.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct fullmag_fem_nonlinear_gpu_poisson_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub solver: u32,
+    pub reserved: u32,
+    pub rhs_count: u64,
+    pub max_relative_residual: f64,
+    pub residual_tolerance: f64,
+}
+
+pub const FULLMAG_FEM_NONLINEAR_GPU_POISSON_ABI_V1: u32 = 1;
+pub const FULLMAG_FEM_GPU_POISSON_NONE: u32 = 0;
+pub const FULLMAG_FEM_GPU_POISSON_DGETRF_GETRS: u32 = 1;
+pub const FULLMAG_FEM_GPU_POISSON_ZGETRF_GETRS: u32 = 2;
+
+const _: () = {
+    assert!(std::mem::size_of::<fullmag_fem_nonlinear_gpu_receipt_v1>() == 128);
+    assert!(std::mem::offset_of!(fullmag_fem_nonlinear_gpu_receipt_v1, kernel_count) == 40);
+    assert!(std::mem::offset_of!(fullmag_fem_nonlinear_gpu_receipt_v1, total_seconds) == 120);
+    assert!(std::mem::size_of::<fullmag_fem_nonlinear_gpu_poisson_v1>() == 40);
+    assert!(std::mem::offset_of!(fullmag_fem_nonlinear_gpu_poisson_v1, rhs_count) == 16);
+    assert!(std::mem::offset_of!(fullmag_fem_nonlinear_gpu_poisson_v1, residual_tolerance) == 32);
+};
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct fullmag_fem_floquet_hill_request_v1 {
@@ -9965,6 +10057,44 @@ extern "C" {
         out_multiplier_len: u64,
         certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
         receipt: *mut fullmag_fem_nonlinear_gpu_receipt_v1,
+    ) -> i32;
+
+    pub fn fullmag_fem_backend_solve_floquet_hill_gpu_v2(
+        handle: *mut fullmag_fem_backend,
+        request: *const fullmag_fem_floquet_hill_request_v1,
+        out_mu_s_inv_ri: *mut f64,
+        out_mu_len: u64,
+        out_multiplier_ri: *mut f64,
+        out_multiplier_len: u64,
+        certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
+        receipt: *mut fullmag_fem_nonlinear_gpu_receipt_v1,
+        poisson: *mut fullmag_fem_nonlinear_gpu_poisson_v1,
+    ) -> i32;
+
+    pub fn fullmag_fem_backend_solve_dc_floquet_hill_gpu_v2(
+        handle: *mut fullmag_fem_backend,
+        request: *const fullmag_fem_floquet_hill_request_v1,
+        current_density_a_per_m2: f64,
+        out_mu_s_inv_ri: *mut f64,
+        out_mu_len: u64,
+        out_multiplier_ri: *mut f64,
+        out_multiplier_len: u64,
+        certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
+        receipt: *mut fullmag_fem_nonlinear_gpu_receipt_v1,
+        poisson: *mut fullmag_fem_nonlinear_gpu_poisson_v1,
+    ) -> i32;
+
+    pub fn fullmag_fem_backend_solve_periodic_floquet_hill_gpu_v2(
+        handle: *mut fullmag_fem_backend,
+        request: *const fullmag_fem_floquet_hill_request_v1,
+        q_xyz_rad_per_m: *const f64,
+        out_mu_s_inv_ri: *mut f64,
+        out_mu_len: u64,
+        out_multiplier_ri: *mut f64,
+        out_multiplier_len: u64,
+        certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
+        receipt: *mut fullmag_fem_nonlinear_gpu_receipt_v1,
+        poisson: *mut fullmag_fem_nonlinear_gpu_poisson_v1,
     ) -> i32;
 
     pub fn fullmag_fem_solve_waveguide_floquet_hill_v1(

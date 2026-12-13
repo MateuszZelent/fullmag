@@ -50,7 +50,14 @@
         "2C",
         "cuda_cert",
         "cuda_field",
-        "gpu_2a_oracle"
+        "gpu_2a_oracle",
+        "gpu-rf-residual",
+        "gpu-rf-jacobian",
+        "gpu-rf-validation",
+        "gpu-rf-test",
+        "gpu-frc-oracle",
+        "analysis-2c-dimensions",
+        "analysis-2c-regression"
       ]
     },
     {
@@ -68,7 +75,9 @@
         "2B",
         "2C",
         "cuda_chart",
-        "matrix-free-uniform-regression"
+        "matrix-free-uniform-regression",
+        "gpu-rf-jacobian",
+        "gpu-rf-derivative-test"
       ]
     },
     {
@@ -103,7 +112,17 @@
         "cuda_allocations",
         "gpu_trace_check",
         "matrix-free-uniform-probe",
-        "matrix-free-uniform-regression"
+        "matrix-free-uniform-regression",
+        "gpu-rf",
+        "gpu-rf-residual",
+        "gpu-rf-jacobian",
+        "gpu-rf-validation",
+        "gpu-rf-derivative-test",
+        "cuda-device-trace",
+        "test-central-derivative",
+        "gpu-field-gamma",
+        "gpu-nonlinear-stage",
+        "gpu-frc-example"
       ]
     },
     {
@@ -145,7 +164,24 @@
       ],
       "sources": [
         "2B",
-        "palc"
+        "palc",
+        "cuda-palc",
+        "cuda-palc-plane",
+        "branch-rf",
+        "gpu-rf-branch",
+        "gpu-rf",
+        "gpu-rf-abi",
+        "gpu-rf-derivative-test",
+        "gpu-rf-test",
+        "test-central-derivative",
+        "gpu-frc-artifacts",
+        "gpu-frc-example",
+        "gpu-q-example",
+        "gpu-q-oracle",
+        "gpu-cpu-orbits",
+        "cell-harness",
+        "cell-seed",
+        "cell-static-reference"
       ]
     },
     {
@@ -189,7 +225,32 @@
         "adj"
       ],
       "sources": [
-        "field"
+        "field",
+        "gpu-rf-abi",
+        "gpu-poisson-proof",
+        "gpu-potential-map",
+        "gpu-field-gamma",
+        "gpu-field-q",
+        "gpu-poisson-d",
+        "gpu-poisson-z",
+        "gpu-bloch-hill-jvp",
+        "gpu-poisson-abi",
+        "gpu-q-example",
+        "gpu-q-p2-example",
+        "gpu-q-p2-oracle",
+        "gpu-q-operator-test",
+        "gpu-v2-receipt",
+        "mass-cholesky-d",
+        "mass-cholesky-z",
+        "test-mass-spd",
+        "cell-harness",
+        "cell-gpu",
+        "operator-mutations",
+        "cell-seed",
+        "cell-static-reference",
+        "physical-ms-mass",
+        "real-demag-source",
+        "complex-demag-source"
       ]
     },
     {
@@ -222,7 +283,38 @@
         "gpu_cli_session",
         "cuda_allocations",
         "gpu_trace_check",
-        "gpu-full-larmor"
+        "gpu-full-larmor",
+        "cuda-device-trace",
+        "gpu-bloch-hill-probe",
+        "gpu-bloch-hill-jvp",
+        "gpu-bloch-hill-matrix",
+        "gpu-hill-xgeev",
+        "hill-rank-column",
+        "hill-replica-overlap",
+        "hill-independent",
+        "gpu-nonlinear-stage",
+        "gpu-frc-example",
+        "gpu-q-example",
+        "gpu-q-p2-example",
+        "gpu-frc-oracle",
+        "gpu-q-oracle",
+        "gpu-q-p2-oracle",
+        "gpu-cpu-orbits",
+        "gpu-q-scale-test",
+        "gpu-q-spectral-match",
+        "gpu-q-degenerate",
+        "gpu-v2-receipt",
+        "execution-device-binding",
+        "execution-device-test",
+        "analysis-2c-dimensions",
+        "analysis-gpu-identity",
+        "analysis-2c-regression",
+        "dc-phase-reading",
+        "dc-phase-test",
+        "pump-rotation-reference",
+        "cell-harness",
+        "cell-gpu",
+        "operator-mutations"
       ]
     }
   ],
@@ -816,6 +908,366 @@
       "path": "examples/validation/fem_floquet_larmor_full_gpu.py",
       "symbol": "study",
       "responsibility": "Pełne widmo 28 mnożników przy 14 aktywnych węzłach oraz próba obcięcia K=9 i K+1=10."
+    },
+    {
+      "id": "cuda-palc",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_continuation.cuh",
+      "symbol": "secant_predictor",
+      "responsibility": "Sieczna na dwóch zaakceptowanych stanach i błąd kroku po powrocie do SI"
+    },
+    {
+      "id": "cuda-palc-plane",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_continuation.cuh",
+      "symbol": "arclength_plane",
+      "responsibility": "Znormalizowane równanie hiperpłaszczyzny i jego wiersz jakobianu"
+    },
+    {
+      "id": "branch-rf",
+      "path": "backends/fem/src/frequency_domain/driven_branch.hpp",
+      "symbol": "DrivenOrbitBranchResult run",
+      "responsibility": "Wspólny cykl sterowania amplitudą, krokami PALC, anulowaniem i nawrotami"
+    },
+    {
+      "id": "gpu-rf-branch",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/driven_orbit.cu",
+      "symbol": "continue_driven_orbit_branch",
+      "responsibility": "Odrębne wywołanie korektora CUDA i rozdzielenie awarii od odmowy numerycznej"
+    },
+    {
+      "id": "gpu-rf",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_driven.cuh",
+      "symbol": "DrivenSystem",
+      "responsibility": "Stan współczynników na urządzeniu, stała częstość i korektor pseudołukowy"
+    },
+    {
+      "id": "gpu-rf-residual",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_driven_kernels.cuh",
+      "symbol": "driven_residual",
+      "responsibility": "Pełne równanie Gilberta z obiema kwadraturami pompy"
+    },
+    {
+      "id": "gpu-rf-jacobian",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_driven_kernels.cuh",
+      "symbol": "driven_jacobian",
+      "responsibility": "Pochodna projekcji, prędkości i pola przy zadanej fazie RF"
+    },
+    {
+      "id": "gpu-rf-validation",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_driven_kernels.cuh",
+      "symbol": "driven_certificate",
+      "responsibility": "Lokalny i globalny defekt trójskładowy na przesuniętej siatce"
+    },
+    {
+      "id": "gpu-rf-abi",
+      "path": "backends/fem/src/frequency_domain/driven_orbit_abi.cpp",
+      "symbol": "trace_driven_orbit_impl",
+      "responsibility": "Mapy klas i zapis przyjętych punktów 2B przy rozdzielonych dostawcach pola"
+    },
+    {
+      "id": "gpu-poisson-proof",
+      "path": "native/include/fullmag_fem_nonlinear_gpu.h",
+      "symbol": "fullmag_fem_backend_trace_driven_orbit_gpu_v2",
+      "responsibility": "Rodzaj faktoryzacji, liczba prawych stron, tolerancja i największe residuum"
+    },
+    {
+      "id": "gpu-rf-derivative-test",
+      "path": "backends/fem/tests/frequency_domain/gpu_driven_linearization.cu",
+      "symbol": "verify_gpu_driven_linearization",
+      "responsibility": "Porównanie pochodnych dla RF, częstości i łuku oraz powtórzenie predyktora"
+    },
+    {
+      "id": "gpu-rf-test",
+      "path": "backends/fem/tests/frequency_domain/gpu_driven_orbit_contract.cpp",
+      "symbol": "observe",
+      "responsibility": "Niezależna kontrola trzech składowych przy obu zwrotach rotacji i różnych fazach"
+    },
+    {
+      "id": "cuda-device-trace",
+      "path": "backends/fem/gpu/cuda/runtime/cuda_activity_trace.cpp",
+      "symbol": "start_cuda_activity_trace",
+      "responsibility": "Zdarzenia urządzenia przy długiej gałęzi RF oraz wielu analizach Hilla"
+    },
+    {
+      "id": "test-central-derivative",
+      "path": "backends/fem/tests/frequency_domain/gpu_hbm_derivatives.cuh",
+      "symbol": "check_hbm_derivatives",
+      "responsibility": "Różnice centralne dla czterech kierunków, w tym osobnej ostatniej kolumny"
+    },
+    {
+      "id": "gpu-potential-map",
+      "path": "backends/fem/gpu/frequency_domain/nonlinear/orbit_field_linear.cpp",
+      "symbol": "build_potential_map",
+      "responsibility": "Klasy Dirichleta i translacje potencjału z zachowaniem środków krawędzi P2"
+    },
+    {
+      "id": "gpu-field-gamma",
+      "path": "backends/fem/gpu/frequency_domain/nonlinear/orbit_field_linear.cpp",
+      "symbol": "OrbitFieldLinearOps::prepare_base",
+      "responsibility": "Operator pola okresowej orbity w Γ i przygotowanie rzeczywistej faktoryzacji Poissona"
+    },
+    {
+      "id": "gpu-field-q",
+      "path": "backends/fem/gpu/frequency_domain/nonlinear/orbit_field_linear.cpp",
+      "symbol": "OrbitFieldLinearOps::prepare_periodic_bloch",
+      "responsibility": "Złożenie operatorów P1 i P2 z zespolonymi fazami ze znakiem Q"
+    },
+    {
+      "id": "gpu-poisson-d",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/orbit_field_linear.cu",
+      "symbol": "__global__ void residual_real_kernel",
+      "responsibility": "Niezależna kontrola rzeczywistych rozwiązań dla każdej prawej strony"
+    },
+    {
+      "id": "gpu-poisson-z",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/orbit_field_linear.cu",
+      "symbol": "__global__ void residual_complex_kernel",
+      "responsibility": "Kontrola zespolonych rozwiązań Poissona na urządzeniu"
+    },
+    {
+      "id": "gpu-bloch-hill-probe",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill_internal.cuh",
+      "symbol": "launch_periodic_cell_tangent_directions",
+      "responsibility": "Partie wektorów stycznych na aktywnych klasach magnetycznych"
+    },
+    {
+      "id": "gpu-bloch-hill-jvp",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill_operator.cu",
+      "symbol": "__global__ void assemble_periodic_cell_generator_chunk_kernel",
+      "responsibility": "Zespolona wariacja we współrzędnych ruchomej bazy"
+    },
+    {
+      "id": "gpu-bloch-hill-matrix",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill_operator.cu",
+      "symbol": "__global__ void build_periodic_cell_hill_matrix_kernel",
+      "responsibility": "Wszystkie harmoniczne czasowe z jednym sektorem przestrzennym Q"
+    },
+    {
+      "id": "gpu-hill-xgeev",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill_eigensolver.cu",
+      "symbol": "solve_fp64_hill_xgeev",
+      "responsibility": "Wariant zespolony z prawymi wektorami własnymi oraz budżetem pamięci GPU i hosta"
+    },
+    {
+      "id": "hill-rank-column",
+      "path": "backends/fem/shared/frequency_domain/nonlinear/floquet_hill_spectral.hpp",
+      "symbol": "append_independent_column",
+      "responsibility": "Próba rzędu przy dokładaniu niezależnej kolumny do bazy"
+    },
+    {
+      "id": "hill-replica-overlap",
+      "path": "backends/fem/shared/frequency_domain/nonlinear/floquet_hill_spectral.hpp",
+      "symbol": "shifted_hill_vector_in_subspace",
+      "responsibility": "Wyrównanie przesuniętych replik i rzut na pełną przestrzeń klastra"
+    },
+    {
+      "id": "hill-independent",
+      "path": "backends/fem/shared/frequency_domain/nonlinear/floquet_hill_spectral.hpp",
+      "symbol": "retain_independent_gamma_modes",
+      "responsibility": "Wspólna kontrola rang wektorów po przesunięciu częstotliwościowym"
+    },
+    {
+      "id": "gpu-nonlinear-stage",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "nonlinear_fem_gpu_stage",
+      "responsibility": "Rozróżnienie metody i reżimu przed wyborem wykonawcy"
+    },
+    {
+      "id": "gpu-frc-artifacts",
+      "path": "crates/fullmag-runner/src/driven_frc.rs",
+      "symbol": "run_driven_frc",
+      "responsibility": "Publikacja historii gałęzi RF oraz dowodu wykonania"
+    },
+    {
+      "id": "gpu-poisson-abi",
+      "path": "crates/fullmag-runner/src/native_fem/nonlinear_gpu_execution.rs",
+      "symbol": "attach_poisson_receipt",
+      "responsibility": "Porównanie oczekiwanych i faktycznych rozwiązań Poissona z kontrolą residuum"
+    },
+    {
+      "id": "gpu-frc-example",
+      "path": "examples/fem_floquet_frc_stability_gpu.py",
+      "symbol": "study",
+      "responsibility": "Gałąź wymuszona i stabilność na trzech odcinkach"
+    },
+    {
+      "id": "gpu-q-example",
+      "path": "examples/validation/fem_forced_2b_periodic_q_gpu.py",
+      "symbol": "study",
+      "responsibility": "Okresowa gałąź RF ze stabilnością Blocha bez demagnetyzacji"
+    },
+    {
+      "id": "gpu-q-p2-example",
+      "path": "examples/validation/fem_forced_2b_bloch_demag_gpu.py",
+      "symbol": "study",
+      "responsibility": "Cztery sektory perturbacji wokół orbity przy 13,9 GHz z potencjałem P2"
+    },
+    {
+      "id": "gpu-frc-oracle",
+      "path": "examples/validation/check_fem_finite_frc_stability.py",
+      "symbol": "check_finite_frc_stability",
+      "responsibility": "Niezależne całkowanie równania wariacyjnego dla skończonego FRC"
+    },
+    {
+      "id": "gpu-q-oracle",
+      "path": "examples/validation/check_fem_forced_2b_oracle.py",
+      "symbol": "check",
+      "responsibility": "Porównanie historii PALC i pełnych wielozbiorów zwracanych mnożników"
+    },
+    {
+      "id": "gpu-q-p2-oracle",
+      "path": "examples/validation/check_fem_forced_2b_bloch_demag.py",
+      "symbol": "check_bloch_demag",
+      "responsibility": "Kontrola siatki, operatora i wszystkich 24 mnożników z niezależnym Poissonem"
+    },
+    {
+      "id": "gpu-cpu-orbits",
+      "path": "examples/validation/compare_fem_nonlinear_branches.py",
+      "symbol": "compare_branches",
+      "responsibility": "Porównanie pełnych próbek na tej samej siatce oraz dopasowanie z krotnościami"
+    },
+    {
+      "id": "gpu-q-operator-test",
+      "path": "backends/fem/tests/frequency_domain/gpu_orbit_field_contract.cpp",
+      "symbol": "void run_periodic_poisson_contract",
+      "responsibility": "Złożenie i odtworzenie sektora, obie części wariacji, kontrola stanu po odmowie"
+    },
+    {
+      "id": "gpu-q-scale-test",
+      "path": "backends/fem/tests/frequency_domain/gpu_floquet_hill_contract.cpp",
+      "symbol": "periodic_gpu_operator_preserves_polarization_under_time_rescaling",
+      "responsibility": "Złożenie macierzy Hilla i porównanie K=2 i 3 dla obu znaków oraz czterech skal czasu"
+    },
+    {
+      "id": "gpu-q-spectral-match",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu",
+      "symbol": "std::vector<std::size_t> match_gpu_hill_spectra",
+      "responsibility": "Dopasowanie linii na obu obcięciach, sprawdzenie polaryzacji oraz rzędu"
+    },
+    {
+      "id": "gpu-q-degenerate",
+      "path": "backends/fem/shared/frequency_domain/nonlinear/floquet_hill_spectral.hpp",
+      "symbol": "basis_invariant_subspace_mismatch",
+      "responsibility": "Obustronny błąd rzutu po ortonormalizacji bazy klastra"
+    },
+    {
+      "id": "gpu-v2-receipt",
+      "path": "crates/fullmag-runner/src/native_fem/nonlinear_gpu_execution.rs",
+      "symbol": "execution_with_poisson",
+      "responsibility": "Kontrola liczby prawych stron oraz obu rozwiązań widmowych przed publikacją"
+    },
+    {
+      "id": "mass-cholesky-d",
+      "path": "backends/fem/gpu/frequency_domain/nonlinear/orbit_field_linear.cpp",
+      "symbol": "void factor_spd_real",
+      "responsibility": "Sprawdzenie dodatniej określoności masy w sektorze Γ"
+    },
+    {
+      "id": "mass-cholesky-z",
+      "path": "backends/fem/gpu/frequency_domain/nonlinear/orbit_field_linear.cpp",
+      "symbol": "void factor_spd_complex",
+      "responsibility": "Hermitowska macierz masy przy ustalonym niezerowym Q"
+    },
+    {
+      "id": "test-mass-spd",
+      "path": "backends/fem/tests/frequency_domain/gpu_orbit_field_contract.cpp",
+      "symbol": "void run_consistent_mass_positive_definite_rejection_contract",
+      "responsibility": "Ujemna forma masy w niezależnych kontekstach rzeczywistym i zespolonym"
+    },
+    {
+      "id": "execution-device-binding",
+      "path": "examples/validation/_fem_execution_attestation.py",
+      "symbol": "require_hill_device",
+      "responsibility": "Tożsamość urządzenia każdego widma względem źródła gałęzi"
+    },
+    {
+      "id": "execution-device-test",
+      "path": "packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py",
+      "symbol": "test_checker_rejects_an_individually_valid_spectrum_from_another_gpu",
+      "responsibility": "Odrzucenie pojedynczego widma z innej karty mimo wewnętrznie zgodnego rekordu"
+    },
+    {
+      "id": "analysis-2c-dimensions",
+      "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
+      "symbol": "_dc_hill_dimensions",
+      "responsibility": "Zgodność pasma i pracy pola z siatką faz, wymiarem i ścieżką wykonania pełnego 2C"
+    },
+    {
+      "id": "analysis-gpu-identity",
+      "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
+      "symbol": "_gpu_hill_identity",
+      "responsibility": "Zgodność urządzenia, wykonawcy i rodzaju orbity przed wykrywaniem zmiany stabilności"
+    },
+    {
+      "id": "analysis-2c-regression",
+      "path": "packages/fullmag-py/tests/test_parametric_stability.py",
+      "symbol": "test_complete_dc_spectrum_binds_band_and_field_work",
+      "responsibility": "Kontrola parametrów pełnego widma, błędnych liczników oraz starszego formatu CPU"
+    },
+    {
+      "id": "dc-phase-reading",
+      "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
+      "symbol": "_dc_sample",
+      "responsibility": "Rozdzielczość wzrostu i zaniku względem zmierzonej odległości fazy od jedności"
+    },
+    {
+      "id": "dc-phase-test",
+      "path": "packages/fullmag-py/tests/test_parametric_stability.py",
+      "symbol": "test_dc_resolved_decay_survives_phase_tolerance_and_a_repeated_neutral_pair",
+      "responsibility": "Niezależność zaniku od progu akceptacji z zachowaniem nierozdzielonej podwójnej fazy"
+    },
+    {
+      "id": "pump-rotation-reference",
+      "path": "backends/fem/tests/frequency_domain/gpu_floquet_hill_contract.cpp",
+      "symbol": "analytic_synthetic_modes",
+      "responsibility": "Dokładne rozwiązanie dwóch składowych kołowych przy obu kierunkach obrotu pompy"
+    },
+    {
+      "id": "cell-harness",
+      "path": "backends/fem/tests/frequency_domain/forced_bloch_demag_contract.hpp",
+      "symbol": "void check_periodic_demag_branch",
+      "responsibility": "Identyczna siatka, źródło PALC i cztery niezależne sektory w testach obu ABI"
+    },
+    {
+      "id": "cell-gpu",
+      "path": "backends/fem/tests/frequency_domain/gpu_driven_orbit_contract.cpp",
+      "symbol": "static void verify",
+      "responsibility": "Wykonanie wymuszonej gałęzi i obu pasm Hilla na GPU z kontrolą prawej strony każdej fazy"
+    },
+    {
+      "id": "operator-mutations",
+      "path": "examples/validation/check_fem_forced_2b_operator_mutations.py",
+      "symbol": "check_operator_mutations",
+      "responsibility": "Powtórne całkowanie przy trzech błędnych skalach demagnetyzacji oraz błędnym wyborze sektora"
+    },
+    {
+      "id": "cell-seed",
+      "path": "backends/fem/tests/frequency_domain/gpu_driven_linearization.cu",
+      "symbol": "bool verify_gpu_driven_cell_seed",
+      "responsibility": "Niezależna kontrola pola, jakobianu i pierwszego kroku w zerze amplitudy RF na siatce 66 węzłów"
+    },
+    {
+      "id": "cell-static-reference",
+      "path": "examples/validation/check_fem_forced_2b_operator_mutations.py",
+      "symbol": "zero_pump_metrics",
+      "responsibility": "Niezależna rekonstrukcja jakobianu i poprawki 350 współczynników z operatorów elementowych"
+    },
+    {
+      "id": "physical-ms-mass",
+      "path": "backends/fem/core/fem_material_runtime.cpp",
+      "symbol": "bool compute_ms_weighted_nodal_mass",
+      "responsibility": "Skupione masy magnetyczne przed zsumowaniem klas, wspólne dla orbit i sektorów"
+    },
+    {
+      "id": "real-demag-source",
+      "path": "backends/fem/gpu/frequency_domain/nonlinear/orbit_field_linear.cpp",
+      "symbol": "void build_real_poisson",
+      "responsibility": "Synchronizacja źródła MFEM i odzysk pola przez sprzężenie z masą lub kwadraturę materiałową"
+    },
+    {
+      "id": "complex-demag-source",
+      "path": "backends/fem/gpu/frequency_domain/nonlinear/orbit_field_linear.cpp",
+      "symbol": "void build_complex_poisson",
+      "responsibility": "Ważenie fazą źródła P2 przy niezerowym Q i kontrola jednorodności aktywnego materiału"
     }
   ],
   "public_api": {

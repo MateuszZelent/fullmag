@@ -135,15 +135,15 @@ ani wydania.
 ### Nieliniowa odpowiedź wymuszona `driven_frc`
 
 `study.stages.add_nonlinear_frequency_response` jest etapem skryptów w
-zarządzanym FEM CPU P1 FP64. Dopuszcza dodatnie tłumienie w co najmniej
+zarządzanym FEM P1 FP64. Dopuszcza dodatnie tłumienie w co najmniej
 jednym aktywnym węźle i jawny jednorodny napęd RF. `auto` zachowuje
-intencję w metadanych. Wymuszone GPU, FDM, FP32 i niespójny nośnik
+intencję w metadanych i wybiera CPU. FDM, FP32 i niespójny nośnik
 siatki kończą planowanie błędem.
 
 | Tor | Zakres |
 | --- | --- |
 | FEM CPU | HBM-S2 i PALC po częstotliwości na małej siatce FEM P1 w FP64, w skończonej geometrii lub komórce o zgodnych kartezjańskich szwach okresowych. |
-| FEM GPU | Niedostępny dla `driven_frc`. |
+| FEM GPU | HBM-S2 i PALC po częstotliwości dla jawnego GPU w FP64. Obie kwadratury RF w skończonym P1 albo na okresowej komórce w Γ. Dopuszczalny operator Poissona z warunkiem Dirichleta opisano w nocie 0853. |
 | FDM CPU | Niedostępny dla `driven_frc`. |
 | FDM GPU | Niedostępny dla `driven_frc`. |
 
@@ -153,7 +153,7 @@ siatki kończą planowanie błędem.
 
 | Etap | FEM CPU | FEM GPU | FDM CPU i GPU |
 | --- | --- | --- | --- |
-| `floquet_stability` | Natywny P1 FP64, skończona domena HBM przy $Q=0$, osiowe sektory Blocha dla ukończonego falowodu TW-Bloch-S2 2A oraz sektory Blocha na osiach okresowych wymuszonej komórki HBM-S2 2B. W periodycznym sektorze $Q\ne0$ dla 2B obowiązuje zakres pól podany w nocie 0844. Rozmiar macierzy Hilla jest ograniczony. | Skończone źródło HBM-S2 2A w sektorze $Q=0$. Gęsta macierz Hilla w zespolonej podwójnej precyzji. | Niedostępne. |
+| `floquet_stability` | Natywny P1 FP64, skończona domena HBM przy $Q=0$, osiowe sektory Blocha dla ukończonego falowodu TW-Bloch-S2 2A oraz sektory Blocha na osiach okresowych wymuszonej komórki HBM-S2 2B. W periodycznym sektorze $Q\ne0$ dla 2B obowiązuje zakres pól podany w nocie 0844. Rozmiar macierzy Hilla jest ograniczony. | Skończone źródło HBM-S2 2A lub 2B przy $Q=0$. Dla okresowego 2B także sektory Blocha ze stałym $Q$ na każdym rzędzie czasowym. Gęsta macierz Hilla w zespolonej podwójnej precyzji. | Niedostępne. |
 | `dispersive_nep` | Natywny P1 FP64, skończona pasywna domena sprężysta oraz komórka okresowa z wektorem $\mathbf k$ na zgodnych osiach magnetycznych i sprężystych. Periodyczna demagnetyzacja korzysta z rozwiązania Poissona Blocha z warunkiem Dirichleta na nieperiodycznej granicy airboxu. Rozszerzenie wymierne SLEPc EPS i certyfikat operatora Schura. | Niedostępne. | Niedostępne. |
 
 Jawna intencja urządzenia i silnika pozostaje w planie i wynikach obu etapów.

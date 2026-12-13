@@ -209,6 +209,11 @@ pub(crate) fn run_driven_frc(
         &plan_sha,
         &format!("{physics_digest:x}"),
         requested_device,
+        if requested_device == "gpu" {
+            "gpu"
+        } else {
+            "cpu"
+        },
         fem.time_stage.active_stage_id.as_deref(),
     )?;
 
@@ -223,21 +228,41 @@ pub(crate) fn run_driven_frc(
     );
     backend.set_interrupt_signal(None)?;
 
-    let (status, detail) = match native {
-        Ok(true) if branch.files.count() >= 2 => (RunStatus::Completed, None),
-        Ok(true) => (
+    let (status, detail, execution) = match native {
+        Ok(trace) if trace.completed && branch.files.count() >= 2 => {
+            let policy = fem
+                .enable_demag
+                .then(|| fem.demag_solver_policy.clone().unwrap_or_default());
+            match crate::native_fem::nonlinear_gpu_execution::execution_with_poisson(
+                requested_device,
+                "mfem_cuda_driven_orbit_hbm_v1",
+                trace.gpu_receipt.as_ref(),
+                trace.gpu_poisson_receipt.as_ref(),
+                policy.as_ref(),
+                false,
+            ) {
+                Ok(execution) => (RunStatus::Completed, None, execution),
+                Err(failure) => (RunStatus::Failed, Some(failure.message), None),
+            }
+        }
+        Ok(trace) if trace.completed => (
             RunStatus::Failed,
             Some("FRC solver returned an incomplete branch".to_string()),
+            None,
         ),
-        Ok(false) => (RunStatus::Cancelled, Some("user_cancelled".to_string())),
-        Err(failure) => (RunStatus::Failed, Some(failure.message)),
+        Ok(_) => (
+            RunStatus::Cancelled,
+            Some("user_cancelled".to_string()),
+            None,
+        ),
+        Err(failure) => (RunStatus::Failed, Some(failure.message), None),
     };
     let (status_name, reason) = match status {
         RunStatus::Completed => ("completed", None),
         RunStatus::Cancelled => ("cancelled", Some(StageStopReason::UserCancelled)),
         _ => ("failed", Some(StageStopReason::BackendError)),
     };
-    branch.seal(status_name, detail.as_deref())?;
+    branch.seal(status_name, detail.as_deref(), execution.as_ref())?;
     let completion = StageCompletionIR {
         status: status_name.into(),
         converged: status == RunStatus::Completed,
@@ -280,6 +305,7 @@ impl FrcPublication {
         plan_sha: &str,
         physics_sha: &str,
         requested_device: &str,
+        resolved_device: &str,
         stage_id: Option<&str>,
     ) -> Result<Self, RunError> {
         let active_node_count = magnetic_node_mask.iter().filter(|&&active| active).count();
@@ -300,7 +326,7 @@ impl FrcPublication {
             "active_stage_id": stage_id,
             "requested_device": requested_device,
             "resolved_backend": "fem",
-            "resolved_device": "cpu",
+            "resolved_device": resolved_device,
             "resolved_precision": "double",
             "resolved_plan_descriptor": PLAN_FILE,
             "resolved_plan_sha256": plan_sha,
@@ -333,7 +359,7 @@ impl FrcPublication {
             cosine,
             sine,
         };
-        branch.seal("running", None)?;
+        branch.seal("running", None, None)?;
         Ok(branch)
     }
 
@@ -380,7 +406,7 @@ impl FrcPublication {
         }
         self.recent = [self.recent[1], Some(certificate)];
         self.maximum_residual = self.maximum_residual.max(certificate.relative_llg_residual);
-        self.seal("running", None)
+        self.seal("running", None, None)
     }
 
     fn fundamental(&self, frames: &[f64], width: usize) -> (f64, [f64; 3], [f64; 3], Option<f64>) {
@@ -410,7 +436,19 @@ impl FrcPublication {
         ((0.5 * sum_sq / count).sqrt(), mean_cos, mean_sin, lag)
     }
 
-    fn seal(&self, status: &str, reason: Option<&str>) -> Result<(), RunError> {
+    fn seal(
+        &self,
+        status: &str,
+        reason: Option<&str>,
+        execution: Option<&serde_json::Value>,
+    ) -> Result<(), RunError> {
+        let mut provenance = self.files.provenance().clone();
+        if let Some(execution) = execution {
+            provenance
+                .as_object_mut()
+                .ok_or_else(|| error("FRC provenance must be a JSON object"))?
+                .insert("execution".into(), execution.clone());
+        }
         self.files.seal("frc_manifest.json",
             &json!({
                 "schema_version": "fullmag.driven_frc.v1",
@@ -421,7 +459,7 @@ impl FrcPublication {
                 "coordinate": "frequency and branch order with a per-point orbital phase grid",
                 "fold_brackets": self.folds,
                 "max_relative_llg_residual": (self.files.count() > 0).then_some(self.maximum_residual),
-                "provenance": self.files.provenance(),
+                "provenance": provenance,
             }),
         )
     }
@@ -457,6 +495,7 @@ mod tests {
             b"{}",
             &"a".repeat(64),
             &"b".repeat(64),
+            "cpu",
             "cpu",
             None,
         )
@@ -525,6 +564,34 @@ mod tests {
         c.frequency_direction = 1;
         c.accepted_arc_step = 0.0625;
         assert!(c.verify_continuation(&history).is_err());
+    }
+
+    #[test]
+    fn final_gpu_execution_receipt_lives_only_in_the_sealed_branch_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let mut branch = publication(root.path()).unwrap();
+        let frames = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0].repeat(9);
+        branch.publish_point(first_point(), &frames).unwrap();
+        let store = root.path().join("nonlinear_frc.zarr");
+        let stage_path = store.join("stages/stage_0000_orbit/manifest.json");
+        let stage: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&stage_path).unwrap()).unwrap();
+        assert!(stage["provenance"]["execution"].is_null());
+
+        let execution = serde_json::json!({
+            "requested_execution": {"device": "gpu", "precision": "double", "mode": "strict"},
+            "resolved_execution": {"executor": "mfem_cuda_driven_orbit_hbm_v1"},
+            "receipt": {"kernel_count": 1}
+        });
+        branch.seal("completed", None, Some(&execution)).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.join("frc_manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["state"], "completed");
+        assert_eq!(manifest["provenance"]["execution"], execution);
+        let stage_after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(stage_path).unwrap()).unwrap();
+        assert!(stage_after["provenance"]["execution"].is_null());
     }
 
     #[test]

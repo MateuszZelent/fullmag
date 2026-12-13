@@ -713,6 +713,16 @@ cuSOLVER. Niesymetryczny solver `cusolverDnXgeev` korzysta z urządzenia
 i pamięci roboczej hosta. Host steruje zbieżnością, weryfikuje powiązania
 i publikuje wyniki. Zakres włączenia dla 2A obejmuje skończoną orbitę
 z warunkami fazy i działania oraz widmo przy $Q=0$.
+
+Dla 2B CPU i GPU współdzielą kolejność rozruchu, reguły zmiany kroku
+PALC i wykrywanie nawrotów. Korektor CUDA wyznacza stan w obu kwadraturach
+pompy. Faza wynika z RF. W okresowej komórce pole bazowe obowiązuje
+w $\Gamma$. Pole wariacji używa tego samego wektora ze znakiem $Q$ dla
+każdej harmonicznej czasowej. Łączność siatki, klasy P1 i P2 oraz złożone
+operatory FEM przygotowuje host. Faktoryzacja Poissona, partie prawych
+stron i kontrola residuum działają na GPU. Osobny rekord ABI v2 zachowuje
+użyte faktoryzacje i maksymalny błąd, także gdy różnią się od statycznej
+polityki solvera w planie.
 [Nota 0853](../physics/0853-fem-gpu-nonlinear-orbits-and-floquet.md)
 wiąże warunki odmowy, równania, pomiary i mapę źródeł.
 
