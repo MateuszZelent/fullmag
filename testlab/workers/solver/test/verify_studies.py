@@ -1,4 +1,5 @@
-"""Pass generated Study jobs through the compiled planner and the CPU FDM runner."""
+"""Pass generated Study jobs through the compiled planner and strict FDM runners."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,16 +25,22 @@ console.log(JSON.stringify(verifyEnergyRatio(evidence)));
 
 RENDER_CUBE = """
 import {readFileSync} from "node:fs";
-import {analyzeMx3Source, bridgeOutputToTranslateResponse, generateVariantScript, translateMx3WithAstBridge}
+import {analyzeMx3Source, bridgeOutputToTranslateResponse, renderVariantPlan, translateMx3WithAstBridge}
   from "./portal/orchestration/src/study-codegen.ts";
-const source = readFileSync(0, "utf8");
+const {source, device, precision} = JSON.parse(readFileSync(0, "utf8"));
 const translation = bridgeOutputToTranslateResponse(await translateMx3WithAstBridge(source));
 if (translation.translator_source !== "fullmag_importer" || translation.fidelity_status !== "verified") {
   throw new Error(JSON.stringify(translation.diagnostics));
 }
-const spec = {engine:"fullmag", discretization:"fdm", device:"cpu", precision:"double", execution_mode:"strict"};
-const code = generateVariantScript(translation.study_py, spec);
-console.log(JSON.stringify({spec, script_filename:"cube.py", effective_script:code,
+const spec = {engine:"fullmag", discretization:"fdm", device, precision, execution_mode:"strict"};
+const variant_id = device === "cpu" ? "fdm-cpu-fp64" : "fdm-gpu-fp32";
+const label = device === "cpu" ? "FDM CPU FP64" : "FDM GPU FP32 (mixed-red.)";
+const plan = renderVariantPlan({study_py: translation.study_py, reference_mx3: source,
+  variants: [{variant_id, label, enabled: true, spec}], include_mumax3_oracle: false});
+if (plan.runnable_simulations !== 1 || plan.jobs.length !== 1 || plan.jobs[0].blocked) {
+  throw new Error(JSON.stringify(plan.jobs));
+}
+console.log(JSON.stringify({...plan.jobs[0],
   bindings:analyzeMx3Source(source).static_demag_bindings}));
 """
 CHECK_CUBE = """
@@ -43,18 +50,24 @@ console.log(JSON.stringify(verifyStaticDemag(JSON.parse(readFileSync(0, "utf8"))
 """
 
 
-def _cube_job():
-    # Rotate the probe order. Neither the stage index nor a single final
-    # magnetization is a valid substitute for the state at each expect().
-    source = ["SetGridSize(2, 2, 2)", "SetCellSize(1e-9, 1e-9, 1e-9)", "Msat = 1 / mu0"]
-    for direction in "yzx":
+def _cube_job(order, device, precision):
+    # Keep the source lines of demagcube.mx3 so the generated observation
+    # hooks, including their provenance comments, match the imported study.
+    source = [
+        "/*", "Static demag tensor of a cube.", "Three independent uniform initial states.", "*/", "",
+        "N := 2", "c := 1e-9", "", "SetGridSize(N, N, N)", "SetCellSize(c, c, c)", "",
+        "Msat = 1 / mu0", "tol := 5e-4", "",
+    ]
+    for direction in order:
         components = ", ".join(str(int(axis == direction)) for axis in "xyz")
         source.append(f"m = uniform({components})")
         for i, axis in enumerate("xyz"):
             expected = "-1./3." if axis == direction else "0"
-            source.append(f'expect("k{direction}{axis}", B_demag.Average()[{i}], {expected}, 5e-4)')
+            source.append(f'expect("k{direction}{axis}", B_demag.Average()[{i}], {expected}, tol)')
+        source.append("")
+    request = {"source": "\n".join(source), "device": device, "precision": precision}
     return json.loads(subprocess.check_output(
-        ["node", "--input-type=module", "-e", RENDER_CUBE], cwd=ROOT, input="\n".join(source), text=True,
+        ["node", "--input-type=module", "-e", RENDER_CUBE], cwd=ROOT, input=json.dumps(request), text=True,
     ))
 
 
@@ -102,7 +115,7 @@ class NativeStudyTests(unittest.TestCase):
                     self.assertEqual(reference["cells"], mesh["cells"])
                     self.assertEqual(reference["nodes"], mesh["nodes"])
 
-    def _solve(self, scenario, job):
+    def _solve(self, scenario, job, *, lane="fdm_cpu", precision="double"):
         spec = job["spec"]
         path = self.root / job["script_filename"]
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -124,17 +137,27 @@ class NativeStudyTests(unittest.TestCase):
             for name in ("fullmag_execution.json", "observables.json", "series.json")
         ]
         self.assertTrue(execution["run_id"])
-        self.assertEqual(execution["resolved_lane"], "fdm_cpu")
-        self.assertEqual(execution["resolved_solver_spec"]["precision"], "double")
+        self.assertEqual(execution["resolved_lane"], lane)
+        self.assertEqual(execution["resolved_solver_spec"]["precision"], precision)
         failed = [check for check in execution["fidelity_checks"] if not check["passed"]]
         self.assertEqual(execution["fidelity_status"], "verified", failed)
         return execution, values, series
 
     def test_static_demag_cube(self):
-        job = _cube_job()
+        # CI rotates the probes to catch hard-coded stage indices. Managed
+        # checks also replay the original XYZ order on both selected devices.
+        selected = os.environ.get("FULLMAG_TEST_STATIC_PROBE_LANE")
+        order = "xyz" if selected else "yzx"
+        lane = selected or "fdm_cpu"
+        device, precision = {"fdm_cpu": ("cpu", "double"), "fdm_gpu": ("gpu", "single")}[lane]
+        if selected:
+            import _fullmag_core
+
+            self.assertTrue(Path(_fullmag_core.__file__).samefile("/opt/fullmag/package/_fullmag_core.so"))
+        job = _cube_job(order, device, precision)
         self.assertEqual(job["effective_script"].count(".add_static_probe("), 3)
         self.assertNotIn(".add_run(", job["effective_script"])
-        execution, values, series = self._solve("static-demag-cube", job)
+        execution, values, series = self._solve("static-demag-cube", job, lane=lane, precision=precision)
         evidence = {"bindings": job["bindings"], "checks": execution["fidelity_checks"],
                     "target": execution["run_id"], "observables": values, "series": series}
         certificate = json.loads(subprocess.check_output(
@@ -145,7 +168,7 @@ class NativeStudyTests(unittest.TestCase):
         boundaries = series["stage_boundaries"]
         self.assertEqual(len(boundaries), 3)
         self.assertEqual(len({s["run_id"] for s in boundaries}), 3)
-        for stage, direction in zip(boundaries, "yzx"):
+        for stage, direction in zip(boundaries, order):
             self.assertEqual(stage["start"], stage["end"])
             self.assertEqual(stage["start"]["time"], 0.)
             self.assertEqual(stage["static_field_probe"]["step"], 0)
@@ -154,6 +177,11 @@ class NativeStudyTests(unittest.TestCase):
                 self.assertAlmostEqual(stage["start"]["m" + axis], float(direction == axis))
                 expected = -1 / 3 if direction == axis else 0
                 self.assertAlmostEqual(values["k" + direction + axis], expected, delta=5e-4)
+        print("Static FDM demagcube", json.dumps({
+            "lane": execution["resolved_lane"], "precision": execution["resolved_solver_spec"]["precision"],
+            "script_sha256": hashlib.sha256(job["effective_script"].encode("utf-8")).hexdigest(),
+            "field_T": {k: values[k] for k in ("k" + a + b for a in "xyz" for b in "xyz")},
+        }), flush=True)
 
     def test_regional_native_exchange_fields(self):
         results = {}

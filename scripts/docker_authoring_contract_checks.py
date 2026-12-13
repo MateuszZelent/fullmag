@@ -37,7 +37,7 @@ sys.exit(result)
 '''
 
 
-def _source_hashes(selected: Path) -> dict[str, str]:
+def _source_hashes(selected: Path, *, static_probes: bool = False) -> dict[str, str]:
     paths = [selected / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
                                          'scripts/docker_authoring_contract_checks.py',
                                          'scripts/docker_diagnostic_source_checks.py',
@@ -48,6 +48,18 @@ def _source_hashes(selected: Path) -> dict[str, str]:
                      if path.is_file() and path.suffix in ('.rs', '.toml'))
     for directory in ('packages/fullmag-py/src', 'packages/fullmag-py/tests'):
         paths.extend(path for path in (selected / directory).rglob('*.py') if path.is_file())
+    if static_probes:
+        paths.extend(selected / name for name in (
+            'scripts/test_fullmagvalid_study_variants.py',
+            'testlab/portal/orchestration/src/study-codegen.ts',
+            'testlab/portal/verification/src/static-demag.ts',
+            'testlab/workers/solver/python/fullmagvalid_harness.py',
+            'testlab/workers/solver/test/verify_studies.py',
+            'testlab/catalog/repo-suites.json',
+        ))
+        for scenario in ('regional-exchange-spatial-convergence', 'anisenergy-parity-convergence'):
+            paths.extend((selected / 'testlab/adapters/fullmag-scenarios' / scenario).glob('*.py'))
+        paths.extend((selected / 'testlab/workers/solver/python/mx3').glob('*.py'))
     return {str(path.relative_to(selected)): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in sorted(paths)}
 
@@ -61,17 +73,21 @@ def _fdm_cuda_build(backend: str, selected: Path, *, include_fem: bool = False) 
         raise BuildControlError('FDM CUDA verification requires the clean selected commit and matching package')
     # The linker opens .so and the ELF loader resolves its .so.0 SONAME.
     libraries = ('fdm', 'fem') if include_fem else ('fdm',)
-    names = tuple(f'lib/libfullmag_{lib}.so{suffix}' for lib in libraries for suffix in ('', '.0'))
+    link_names = tuple(f'lib/libfullmag_{lib}.so' for lib in libraries)
+    names = tuple(name + suffix for name in link_names for suffix in ('', '.0'))
+    if include_fem:
+        names += ('_fullmag_core.so',)
     artifacts = {item['path']: item['sha256'] for item in receipt['artifacts'] if item.get('path') in names}
     package_root = '/opt/fullmag/package/'
     hashes = docker_capture('exec', backend, 'sha256sum', '--', *(package_root + name for name in names))
     actual = {name.replace(package_root, '', 1): digest
               for digest, name in (line.split() for line in hashes.stdout.decode().splitlines())}
     if (set(artifacts) != set(names) or actual != artifacts
-            or any(actual[name] != actual[name + '.0'] for name in names[::2])):
-        raise BuildControlError('Installed solver linker library and SONAME must match the package receipt')
+            or any(actual[name] != actual[name + '.0'] for name in link_names)):
+        raise BuildControlError('Solver library, SONAME and requested native modules must match the package receipt')
     return {'commit': package['commit'], 'snapshot': package['snapshot'],
             **{f'{lib}_library_sha256': actual[f'lib/libfullmag_{lib}.so'] for lib in libraries},
+            **({'python_core_sha256': actual['_fullmag_core.so']} if include_fem else {}),
             'package_receipt_sha256': receipt_sha}
 
 
@@ -102,7 +118,15 @@ def _static_probe_tests():
         (('fullmag-api', '--bin', 'fullmag-api-accepted-worker'), (
             'accepted_fem_gpu_state::tests::static_fem_state_requires_a_matching_plan_sample_clock_and_native_proofs',)),
     )
-    return (('nvidia-smi', '--query-gpu=index,name,uuid,compute_cap', '--format=csv,noheader'),) + tuple(
+    worker = tuple(
+        ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+         'PYTHONPATH=/opt/fullmag/package:/opt/fullmag/source/packages/fullmag-py/src',
+         f'FULLMAG_TEST_STATIC_PROBE_LANE={lane}', 'PYTHONDONTWRITEBYTECODE=1',
+         '/usr/local/bin/python3', '-B', '-m', 'unittest', '-v',
+         'testlab.workers.solver.test.verify_studies.NativeStudyTests.test_static_demag_cube')
+        for lane in ('fdm_cpu', 'fdm_gpu')
+    )
+    return (('nvidia-smi', '--query-gpu=index,name,uuid,compute_cap', '--format=csv,noheader'),) + worker + tuple(
         ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
          'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0', 'FULLMAG_REQUIRE_CUDA_TESTS=1',
          'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'FULLMAG_FEM_LIB_DIR=/opt/fullmag/package/lib',
@@ -301,12 +325,12 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
            or mounts[destination].get('Name') != control.volume
            for destination in ('/build', '/opt/fullmag/control')):
         raise BuildControlError('Authoring checks require the selected private build/control volume')
-    before = _source_hashes(selected)
+    probes = scope == 'static-field-probes'
+    before = _source_hashes(selected, static_probes=probes)
     inputs = {'scope': scope, 'container_id': backend,
               'image_id': document['Image'], 'source_hashes': before,
               'commands': [list(command) for command in commands],
               'diagnostic_source_admission': diagnostic, 'runtime_qualification': 'NOT VERIFIED'}
-    probes = scope == 'static-field-probes'
     native_checks = probes or scope == 'fdm-cuda-single-layer'
     if native_checks:
         inputs['fdm_cuda_package'] = _fdm_cuda_build(backend, selected, include_fem=probes)
@@ -343,6 +367,10 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     break
             if 'unittest' in command:
                 test_diagnostic = result.stderr.decode('utf-8', 'replace')
+                if probes and ('Ran 1 test in ' not in test_diagnostic
+                               or 'skipped' in test_diagnostic or not test_diagnostic.rstrip().endswith('OK')):
+                    harness_error = 'The generated static FDM worker job must run and pass'
+                    break
                 if 'Ran ' not in test_diagnostic or 'Ran 0 tests' in test_diagnostic:
                     harness_error = 'Selected Python test harness did not execute tests'
                     break
@@ -355,7 +383,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             raise BuildControlError('Diagnostic source-check authority changed during tests')
         if native_checks and _fdm_cuda_build(backend, selected, include_fem=probes) != inputs['fdm_cuda_package']:
             raise BuildControlError('Native solver package changed during the device regressions')
-        if _source_hashes(selected) != before:
+        if _source_hashes(selected, static_probes=probes) != before:
             raise BuildControlError('Authoring inputs changed during tests')
         for stdout, stderr in outputs:
             print(stdout.decode('utf-8', 'replace')[-24000:] + stderr.decode('utf-8', 'replace')[-8000:])

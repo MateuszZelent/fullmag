@@ -8,12 +8,24 @@ import docker_volume_checks as checks
 
 
 class FdmCudaPackageBindingTests(unittest.TestCase):
+    def test_static_probe_runs_both_generated_worker_variants_against_the_admitted_core(self):
+        import docker_authoring_contract_checks as authoring
+
+        worker = [command for command in authoring._static_probe_tests() if 'unittest' in command]
+        self.assertEqual(len(worker), 2)
+        for lane, command in zip(('fdm_cpu', 'fdm_gpu'), worker):
+            self.assertIn(f'FULLMAG_TEST_STATIC_PROBE_LANE={lane}', command)
+            self.assertIn('PYTHONPATH=/opt/fullmag/package:/opt/fullmag/source/packages/fullmag-py/src', command)
+            self.assertIn('testlab.workers.solver.test.verify_studies.NativeStudyTests.test_static_demag_cube',
+                          command)
+
     def test_static_probes_bind_both_solver_libraries_and_reject_a_stale_fem_soname(self):
         from unittest.mock import patch
         import docker_authoring_contract_checks as authoring
 
         digests = {f'lib/libfullmag_{backend}.so{suffix}': char * 64
                    for backend, char in [('fdm', 'a'), ('fem', 'b')] for suffix in ('', '.0')}
+        digests['_fullmag_core.so'] = 'e' * 64
         receipt = {'artifacts': [{'path': name, 'sha256': sha} for name, sha in digests.items()]}
         package = {'commit': 'b' * 40, 'snapshot': 'c' * 64, 'worktree_state': 'clean'}
         with patch.object(authoring.codegen, '_backend_documents', return_value=(receipt, {}, 'd'*64, '')), \
@@ -22,11 +34,10 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
                 patch.object(authoring.codegen, '_source_matches', return_value=True), \
                 patch.object(authoring, 'git', return_value=package['commit']), \
                 patch.object(authoring, 'docker_capture') as capture:
-            for stale in (False, True):
-                if stale:
-                    digests['lib/libfullmag_fem.so.0'] = 'f' * 64
+            for stale in (None, 'lib/libfullmag_fem.so.0', '_fullmag_core.so'):
+                actual = digests if not stale else {**digests, stale: 'f' * 64}
                 capture.return_value.stdout = ''.join(
-                    f'{sha}  /opt/fullmag/package/{name}\n' for name, sha in digests.items()
+                    f'{sha}  /opt/fullmag/package/{name}\n' for name, sha in actual.items()
                 ).encode()
                 if stale:
                     with self.assertRaisesRegex(authoring.BuildControlError, 'SONAME'):
@@ -34,6 +45,7 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
                 else:
                     binding = authoring._fdm_cuda_build('backend', Path('src'), include_fem=True)
                     self.assertEqual(binding['fem_library_sha256'], 'b' * 64)
+                    self.assertEqual(binding['python_core_sha256'], 'e' * 64)
 
     def test_requires_matching_link_and_runtime_libraries(self):
         from unittest.mock import patch

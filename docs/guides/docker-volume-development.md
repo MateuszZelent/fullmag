@@ -1193,8 +1193,12 @@ zapisuje tożsamość pakietu, urządzenia i wyniki w wolumenie grupy.
 
 Zakres `just docker-dev-control-checks <source> static-field-probes` sprawdza
 odczyty w zadanym stanie bez kroku integratora. Weryfikuje tożsamość bibliotek
-FDM i FEM oraz wykonuje wskazane testy Rust, w tym dziewięć składowych pola
-sześcianu FDM i porównanie pól FEM na siatce z dwóch czworościanów. Wymaga
+FDM i FEM oraz modułu `_fullmag_core.so`. Dla sześcianu 2×2×2 uruchamia
+importer, generator wariantów i wykonawcę FullMagValid z FDM CPU FP64 oraz
+FDM GPU FP32 w trybie ścisłym. Weryfikator portalu sprawdza dziewięć składowych
+pola względem próbek solvera. Log zawiera skróty SHA-256 wygenerowanych skryptów,
+urządzenie, precyzję i wartości w teslach. Osobne testy Rust kontrolują wykonanie
+operatorów na GPU i porównują pola FEM na siatce z dwóch czworościanów. Zakres wymaga
 czystego commita, zgodnego pakietu, CUDA i natywnego rozwiązywania problemu
 Poissona na GPU. Porównanie FEM na małej siatce nie dowodzi zbieżności dla
 sześcianu z otwartą granicą.
