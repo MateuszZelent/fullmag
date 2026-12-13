@@ -491,23 +491,198 @@ def _max_positive_triple(seq: Any) -> float | None:
     return max(v for v in vals if v is not None)
 
 
+def _is_energy_term_kind(term: Any, expected_kind: str) -> bool:
+    if isinstance(term, str):
+        return _enum_lower(term) == expected_kind
+    if isinstance(term, Mapping):
+        if term.get("enabled") is False:
+            return False
+        term_kind = _enum_lower(term.get("kind") or term.get("type") or term.get("name"))
+        return term_kind == expected_kind
+    if getattr(term, "enabled", None) is False:
+        return False
+    return (
+        expected_kind in type(term).__name__.lower()
+        or _enum_lower(getattr(term, "kind", None)) == expected_kind
+    )
+
+
+def _matches_energy_term_disabled(term: Any, expected_kind: str) -> bool:
+    if isinstance(term, Mapping):
+        term_kind = _enum_lower(term.get("kind") or term.get("type") or term.get("name"))
+        return term_kind == expected_kind and term.get("enabled") is False
+    if getattr(term, "enabled", None) is False:
+        return (
+            expected_kind in type(term).__name__.lower()
+            or _enum_lower(getattr(term, "kind", None)) == expected_kind
+        )
+    return False
+
+
+def _metadata_model_builder_energy_terms(container: Any) -> Sequence[Any] | None:
+    if not isinstance(container, Mapping):
+        return None
+    pmeta = container.get("problem_meta")
+    rt_meta = pmeta.get("runtime_metadata") if isinstance(pmeta, Mapping) else None
+    mb = rt_meta.get("model_builder") if isinstance(rt_meta, Mapping) else None
+    mb_prob = mb.get("problem") if isinstance(mb, Mapping) else None
+    if isinstance(mb_prob, Mapping) and isinstance(mb_prob.get("energy_terms"), (list, tuple)):
+        return mb_prob["energy_terms"]
+    return None
+
+
+def _is_interaction_enabled_on_problem(problem: Any, kind: str) -> bool:
+    if problem is None:
+        return True
+    if (
+        not isinstance(problem, Mapping)
+        and not hasattr(problem, "energy")
+        and callable(getattr(problem, "to_problem", None))
+    ):
+        try:
+            problem = problem.to_problem()
+        except Exception:
+            pass
+
+    def _get_field(name: str) -> Any:
+        return problem.get(name) if isinstance(problem, Mapping) else getattr(problem, name, None)
+
+    if (
+        _get_field(f"enable_{kind}") is False
+        or _get_field(f"{kind}_enabled") is False
+        or _get_field(f"_{kind}_enabled") is False
+        or _get_field(f"disable_{kind}") is True
+    ):
+        return False
+
+    if kind == "demag":
+        study_obj = _get_field("study")
+        if isinstance(study_obj, Mapping) and study_obj.get("include_demag") is False:
+            return False
+        if (
+            study_obj is not None
+            and not isinstance(study_obj, Mapping)
+            and getattr(study_obj, "include_demag", None) is False
+        ):
+            return False
+
+    interactions = _get_field("interactions")
+    if isinstance(interactions, Mapping):
+        if kind in interactions:
+            entry = interactions[kind]
+            if entry is False:
+                return False
+            if isinstance(entry, Mapping) and entry.get("enabled") is False:
+                return False
+            if (
+                entry is not None
+                and not isinstance(entry, (Mapping, bool))
+                and getattr(entry, "enabled", None) is False
+            ):
+                return False
+        elif len(interactions) > 0:
+            return False
+    elif isinstance(interactions, (list, tuple)):
+        if any(_matches_energy_term_disabled(item, kind) for item in interactions):
+            return False
+        if len(interactions) > 0 and not any(_is_energy_term_kind(item, kind) for item in interactions):
+            return False
+
+    energy_terms = _get_field("energy_terms")
+    if energy_terms is None:
+        energy_terms = _metadata_model_builder_energy_terms(problem)
+    if isinstance(energy_terms, (list, tuple)):
+        return any(_is_energy_term_kind(term, kind) for term in energy_terms)
+
+    has_energy_attr = ("energy" in problem) if isinstance(problem, Mapping) else hasattr(problem, "energy")
+    energy = _get_field("energy") if has_energy_attr else None
+    if isinstance(energy, (list, tuple)):
+        if any(_matches_energy_term_disabled(term, kind) for term in energy):
+            return False
+        is_full_problem = (
+            not isinstance(problem, Mapping)
+            and (
+                callable(getattr(problem, "to_ir", None))
+                or type(problem).__module__.startswith("fullmag")
+            )
+        )
+        if len(energy) > 0 or is_full_problem:
+            if not any(_is_energy_term_kind(term, kind) for term in energy):
+                return False
+
+    return True
+
+
 def _is_exchange_enabled(
     backend_plan: Mapping[str, Any] | None,
     problem: Any = None,
+    *,
+    metadata: Mapping[str, Any] | None = None,
 ) -> bool:
-    if isinstance(backend_plan, Mapping) and backend_plan.get("enable_exchange") is False:
-        return False
-    if problem is not None:
-        energy = getattr(problem, "energy", None)
-        if isinstance(energy, (list, tuple)) and len(energy) > 0:
-            has_ex = any(
-                "exchange" in type(term).__name__.lower()
-                or _enum_lower(getattr(term, "kind", None)) == "exchange"
-                for term in energy
-            )
-            if not has_ex:
-                return False
-    return True
+    if isinstance(backend_plan, Mapping):
+        if (
+            backend_plan.get("enable_exchange") is False
+            or backend_plan.get("exchange_enabled") is False
+            or backend_plan.get("disable_exchange") is True
+        ):
+            return False
+    if isinstance(metadata, Mapping):
+        if (
+            metadata.get("enable_exchange") is False
+            or metadata.get("exchange_enabled") is False
+            or metadata.get("disable_exchange") is True
+        ):
+            return False
+        exec_plan = metadata.get("execution_plan")
+        raw_bp = exec_plan.get("backend_plan") if isinstance(exec_plan, Mapping) else None
+        if isinstance(raw_bp, Mapping) and (
+            raw_bp.get("enable_exchange") is False
+            or raw_bp.get("exchange_enabled") is False
+            or raw_bp.get("disable_exchange") is True
+        ):
+            return False
+        mb_terms = _metadata_model_builder_energy_terms(metadata)
+        if isinstance(mb_terms, (list, tuple)) and not any(
+            _is_energy_term_kind(term, "exchange") for term in mb_terms
+        ):
+            return False
+    return _is_interaction_enabled_on_problem(problem, "exchange")
+
+
+def _is_demag_enabled(
+    problem: Any = None,
+    backend_plan: Mapping[str, Any] | None = None,
+    *,
+    metadata: Mapping[str, Any] | None = None,
+) -> bool:
+    if isinstance(backend_plan, Mapping):
+        if (
+            backend_plan.get("enable_demag") is False
+            or backend_plan.get("demag_enabled") is False
+            or backend_plan.get("disable_demag") is True
+        ):
+            return False
+    if isinstance(metadata, Mapping):
+        if (
+            metadata.get("enable_demag") is False
+            or metadata.get("demag_enabled") is False
+            or metadata.get("disable_demag") is True
+        ):
+            return False
+        exec_plan = metadata.get("execution_plan")
+        raw_bp = exec_plan.get("backend_plan") if isinstance(exec_plan, Mapping) else None
+        if isinstance(raw_bp, Mapping) and (
+            raw_bp.get("enable_demag") is False
+            or raw_bp.get("demag_enabled") is False
+            or raw_bp.get("disable_demag") is True
+        ):
+            return False
+        mb_terms = _metadata_model_builder_energy_terms(metadata)
+        if isinstance(mb_terms, (list, tuple)) and not any(
+            _is_energy_term_kind(term, "demag") for term in mb_terms
+        ):
+            return False
+    return _is_interaction_enabled_on_problem(problem, "demag")
 
 
 def _extract_characteristic_lengths_nm(
@@ -517,7 +692,7 @@ def _extract_characteristic_lengths_nm(
     problem: Any = None,
     spec: Mapping[str, Any] | None = None,
 ) -> tuple[float | None, float | None]:
-    if not _is_exchange_enabled(backend_plan, problem):
+    if not _is_exchange_enabled(backend_plan, problem, metadata=metadata):
         return None, None
 
     for container in (spec, metadata):
@@ -568,26 +743,45 @@ def _extract_characteristic_lengths_nm(
                     _collect_from_mat_mapping(item.get("material", item))
 
     if not material_tuples and problem is not None:
-        for mag in getattr(problem, "magnets", ()) or ():
-            mat_obj = getattr(mag, "material", None)
-            if mat_obj is None:
-                continue
-            ms = _positive_finite_float(getattr(mat_obj, "Ms", None))
-            aex = _positive_finite_float(
-                getattr(mat_obj, "A", None) or getattr(mat_obj, "Aex", None)
-            )
-            ku1_raw = _finite_float(getattr(mat_obj, "Ku1", None))
-            if ms is not None and aex is not None:
-                material_tuples.append((ms, aex, ku1_raw if ku1_raw is not None else 0.0))
+        if isinstance(problem, Mapping):
+            mats_ir = problem.get("materials")
+            if isinstance(mats_ir, (list, tuple)):
+                for item in mats_ir:
+                    _collect_from_mat_mapping(item)
+            mags_ir = problem.get("magnets")
+            if isinstance(mags_ir, (list, tuple)):
+                for item in mags_ir:
+                    if isinstance(item, Mapping):
+                        _collect_from_mat_mapping(item.get("material", item))
+        else:
+            for mag in getattr(problem, "magnets", ()) or ():
+                mat_obj = getattr(mag, "material", None)
+                if mat_obj is None:
+                    continue
+                if isinstance(mat_obj, Mapping):
+                    _collect_from_mat_mapping(mat_obj)
+                    continue
+                ms = _positive_finite_float(getattr(mat_obj, "Ms", None))
+                aex = _positive_finite_float(
+                    getattr(mat_obj, "A", None) or getattr(mat_obj, "Aex", None)
+                )
+                ku1_raw = _finite_float(getattr(mat_obj, "Ku1", None))
+                if ms is not None and aex is not None:
+                    material_tuples.append((ms, aex, ku1_raw if ku1_raw is not None else 0.0))
 
     if not material_tuples:
         return None, None
 
-    lex_candidates = [
-        math.sqrt((2.0 * aex) / (_MU0_SI * ms * ms)) * 1.0e9
-        for (ms, aex, _ku1) in material_tuples
-        if ms > 0.0 and aex > 0.0
-    ]
+    demag_enabled = _is_demag_enabled(problem, backend_plan=backend_plan, metadata=metadata)
+    lex_candidates = (
+        [
+            math.sqrt((2.0 * aex) / (_MU0_SI * ms * ms)) * 1.0e9
+            for (ms, aex, _ku1) in material_tuples
+            if ms > 0.0 and aex > 0.0
+        ]
+        if demag_enabled
+        else []
+    )
     dw_candidates = [
         math.sqrt(aex / abs(ku1)) * 1.0e9
         for (_ms, aex, ku1) in material_tuples
@@ -732,24 +926,50 @@ def _extract_body_hmax_nm(
                 return body_hmax * 1.0e9
 
     if problem is not None:
-        disc_hints = getattr(problem, "discretization", None)
-        if disc in ("fdm", "fdm_multilayer", "") and disc_hints is not None:
-            fdm_hint = getattr(disc_hints, "fdm", None)
-            if fdm_hint is not None:
-                c_max = _max_positive_triple(
-                    getattr(fdm_hint, "default_cell", None) or getattr(fdm_hint, "cell", None)
+        if isinstance(problem, Mapping):
+            bp = problem.get("backend_policy")
+            disc_hints_map = (
+                bp.get("discretization_hints")
+                if isinstance(bp, Mapping) and isinstance(bp.get("discretization_hints"), Mapping)
+                else (
+                    problem.get("discretization")
+                    if isinstance(problem.get("discretization"), Mapping)
+                    else None
                 )
-                if c_max is not None:
-                    return c_max * 1.0e9
-        if disc in ("fem", "") and disc_hints is not None:
-            fem_hint = getattr(disc_hints, "fem", None)
-            if fem_hint is not None:
-                f_hmax = _positive_finite_float(
-                    getattr(fem_hint, "maximum_element_size", None)
-                    or getattr(fem_hint, "hmax", None)
-                )
-                if f_hmax is not None:
-                    return f_hmax * 1.0e9
+            )
+            if disc in ("fdm", "fdm_multilayer", "") and isinstance(disc_hints_map, Mapping):
+                fdm_map = disc_hints_map.get("fdm")
+                if isinstance(fdm_map, Mapping):
+                    c_max = _max_positive_triple(fdm_map.get("default_cell") or fdm_map.get("cell"))
+                    if c_max is not None:
+                        return c_max * 1.0e9
+            if disc in ("fem", "") and isinstance(disc_hints_map, Mapping):
+                fem_map = disc_hints_map.get("fem")
+                if isinstance(fem_map, Mapping):
+                    f_hmax = _positive_finite_float(
+                        fem_map.get("maximum_element_size") or fem_map.get("hmax")
+                    )
+                    if f_hmax is not None:
+                        return f_hmax * 1.0e9
+        else:
+            disc_hints = getattr(problem, "discretization", None)
+            if disc in ("fdm", "fdm_multilayer", "") and disc_hints is not None:
+                fdm_hint = getattr(disc_hints, "fdm", None)
+                if fdm_hint is not None:
+                    c_max = _max_positive_triple(
+                        getattr(fdm_hint, "default_cell", None) or getattr(fdm_hint, "cell", None)
+                    )
+                    if c_max is not None:
+                        return c_max * 1.0e9
+            if disc in ("fem", "") and disc_hints is not None:
+                fem_hint = getattr(disc_hints, "fem", None)
+                if fem_hint is not None:
+                    f_hmax = _positive_finite_float(
+                        getattr(fem_hint, "maximum_element_size", None)
+                        or getattr(fem_hint, "hmax", None)
+                    )
+                    if f_hmax is not None:
+                        return f_hmax * 1.0e9
 
     return None
 
@@ -1646,10 +1866,10 @@ def verify_multistage_provenance(
                 else None
             )
             lex_nm, dw_nm = _extract_characteristic_lengths_nm(
-                entry, raw_bplan, spec=req
+                entry, raw_bplan, problem=entry.get("problem"), spec=req
             )
             h_body_nm = _extract_body_hmax_nm(
-                entry, raw_bplan, discretization=rec["discretization"]
+                entry, raw_bplan, problem=entry.get("problem"), discretization=rec["discretization"]
             )
             _maybe_record_exchange_length_warning(
                 checks,
@@ -1668,11 +1888,14 @@ def _read_native_stage_provenance(
     *,
     energy_steps: list[Any] | None = None,
     requested_mode: str | None = None,
+    problem: Any = None,
+    spec: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Use the final native metadata from the one directory selected by Simulation.run."""
     observed = dict.fromkeys(("backend", "device", "precision", "mode", "execution_engine", "integrator",
                               "relaxation", "study_kind", "fem_demag", "gpu_uuid", "gpu_model", "run_id",
-                              "fallback_reason", "fem_gpu_receipt", "fdm_gpu_receipt"))
+                              "fallback_reason", "fem_gpu_receipt", "fdm_gpu_receipt",
+                              "h_max_body_nm", "l_ex_nm", "delta_w_nm", "exchange_enabled", "demag_enabled"))
     observed["build_identity"] = None
     observed["fallback_occurred"] = False
     selected = getattr(result, "output_dir", None) if result is not None else stage_dir
@@ -1775,15 +1998,26 @@ def _read_native_stage_provenance(
         requested_mode=requested_mode,
     )
     obs_lex_nm, obs_dw_nm = _extract_characteristic_lengths_nm(
-        metadata, backend_plan if isinstance(backend_plan, Mapping) else None
+        metadata,
+        backend_plan if isinstance(backend_plan, Mapping) else None,
+        problem=problem,
+        spec=spec,
     )
     obs_h_body_nm = _extract_body_hmax_nm(
         metadata,
         backend_plan if isinstance(backend_plan, Mapping) else None,
+        problem=problem,
         discretization=resolved_discretization,
     )
     obs_exchange_enabled = _is_exchange_enabled(
-        backend_plan if isinstance(backend_plan, Mapping) else None
+        backend_plan if isinstance(backend_plan, Mapping) else None,
+        problem,
+        metadata=metadata,
+    )
+    obs_demag_enabled = _is_demag_enabled(
+        problem,
+        backend_plan if isinstance(backend_plan, Mapping) else None,
+        metadata=metadata,
     )
     return {
         "initial_sample": initial_sample,
@@ -1809,6 +2043,7 @@ def _read_native_stage_provenance(
         "l_ex_nm": obs_lex_nm,
         "delta_w_nm": obs_dw_nm,
         "exchange_enabled": obs_exchange_enabled,
+        "demag_enabled": obs_demag_enabled,
         "backend_plan": backend_plan if isinstance(backend_plan, dict) else None,
         "artifact_dir": str(metadata_path.parent),
         "raw_metadata": metadata,
@@ -5383,6 +5618,8 @@ def _execute_captured_study_with_scratch(
             stage_out_dir,
             energy_steps=steps if (require_ratio or energy_cons_spec is not None) else None,
             requested_mode=req_mode_for_stage,
+            problem=problem,
+            spec=explicit_req,
         )
         if native_prov.get("initial_sample") is not None:
             steps.insert(0, SimpleNamespace(**native_prov["initial_sample"]))
@@ -5930,24 +6167,23 @@ def _execute_captured_study_with_scratch(
 
     for stage_rec in stage_results:
         prov = stage_rec["provenance"]
+        stage_bplan = prov.get("backend_plan") if isinstance(prov.get("backend_plan"), Mapping) else None
+        stage_meta = prov.get("raw_metadata") if isinstance(prov.get("raw_metadata"), Mapping) else None
         if prov.get("exchange_enabled") is False or not _is_exchange_enabled(
-            None, stage_rec["problem"]
+            stage_bplan, stage_rec["problem"], metadata=stage_meta
         ):
             continue
-        stage_lex_nm = prov.get("l_ex_nm")
-        stage_dw_nm = prov.get("delta_w_nm")
-        if stage_lex_nm is None and stage_dw_nm is None:
-            stage_lex_nm, stage_dw_nm = _extract_characteristic_lengths_nm(
-                None,
-                None,
-                problem=stage_rec["problem"],
-                spec=explicit_req,
-            )
+        stage_lex_nm, stage_dw_nm = _extract_characteristic_lengths_nm(
+            stage_meta,
+            stage_bplan,
+            problem=stage_rec["problem"],
+            spec=explicit_req,
+        )
         stage_h_body_nm = prov.get("h_max_body_nm")
         if stage_h_body_nm is None:
             stage_h_body_nm = _extract_body_hmax_nm(
-                None,
-                None,
+                stage_meta,
+                stage_bplan,
                 problem=stage_rec["problem"],
                 discretization=prov.get("backend"),
             )
