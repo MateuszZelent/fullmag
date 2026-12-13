@@ -720,6 +720,40 @@ def test_dc_resolved_growth_remains_visible_inside_phase_acceptance_disk(tmp_pat
     assert event.after.transverse_growth_per_s == growth
 
 
+@pytest.mark.parametrize("gpu", [False, True])
+@pytest.mark.parametrize("tolerance", [1.0e-8, 1.0e-6, 2.0e-3, 1.0e-2])
+def test_dc_resolved_decay_survives_phase_tolerance_and_a_repeated_neutral_pair(
+    tmp_path, gpu, tolerance
+):
+    if gpu:
+        manifest, rows = _write_gpu_spectra(tmp_path, dc=True)
+    else:
+        rows = _write_dc_branch(tmp_path)
+        manifest = json.loads((tmp_path / "manifest.json").read_bytes())
+    manifest["parameters"]["goldstone_multiplier_tol"] = tolerance
+    manifest["parameters"]["num_exponents"] = 3
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    # At index one both leading directions are neutral. A third, strongly
+    # damped mode cannot stand in for the unresolved amplitude direction.
+    for row in rows:
+        exponent = -1.0e8
+        omega = row["pump_angular_frequency_rad_s"]
+        row["analysis"]["exponents_per_s"].append([exponent, 0.0])
+        row["analysis"]["multipliers"].append([math.exp(exponent * math.tau / omega), 0.0])
+    before = rows[0]
+    decay = -120.0
+    rho = math.exp(decay * math.tau / before["pump_angular_frequency_rad_s"])
+    assert 0.0 < 1.0 - rho < 1e-6
+    assert decay < -before["analysis"]["growth_sign_resolution_per_s"]
+    before["analysis"]["exponents_per_s"][0][0] = decay
+    before["analysis"]["multipliers"][0][0] = rho
+    _write_rows(tmp_path, rows)
+    (event,) = floquet_stability_crossings(tmp_path)
+    assert (event.before.point_index, event.after.point_index) == (0, 2)
+    assert event.before.transverse_growth_per_s == decay
+    assert event.before.transverse_exponent_sign == "negative"
+
+
 def test_dc_growth_resolution_is_recomputed_from_spectral_error_certificates(tmp_path):
     records = _write_dc_branch(tmp_path)
     records[0]["analysis"]["growth_sign_resolution_per_s"] = 1.0

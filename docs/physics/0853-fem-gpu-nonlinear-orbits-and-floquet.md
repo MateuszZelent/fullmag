@@ -105,6 +105,18 @@ jest nieujemna. Prawidłowa orbita równoważy obie średnie.
  \langle\|\mathbf m_j\times\mathbf H_j\|^2\rangle,\qquad P_J=P_\alpha .
 ```
 
+Przy odczycie widma 2C rozróżniamy tolerancję przyjęcia mnożnika
+fazowego i rozdzielczość jego tempa wzrostu. Dla zmierzonej odległości
+$\delta=|\rho_{\rm faza}-1|$ nierówność trójkąta daje
+$1-\delta\le|\rho_{\rm faza}|\le1+\delta$. Po przeliczeniu na
+$\mathrm{s^{-1}}$ poszerzamy oba krańce o zapisaną rozdzielczość
+$\epsilon_g$. Mod o tempie mniejszym od
+$(\omega/2\pi)\log(1-\delta)-\epsilon_g$ albo większym od
+$(\omega/2\pi)\log(1+\delta)+\epsilon_g$ jest rozdzielony od fazy,
+także gdy mieści się w zadanym dysku tolerancji wokół jedności.
+Przy kilku nierozróżnialnych kierunkach neutralnych silnie tłumiony
+mod nie może posłużyć do potwierdzenia stabilności poprzecznej.
+
 ### Perturbacja w jednym sektorze przestrzennym
 
 Przy ustalonym prądzie i fazie RF pochodna obejmuje zmianę obu czynników

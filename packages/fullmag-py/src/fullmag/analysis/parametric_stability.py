@@ -352,8 +352,8 @@ def _stability_sample(
                 "Goldstone phase certificate requires a phase line in the emitted spectrum"
             )
 
-        goldstone_growth_bound = log1p(distance) * (omega / tau)
-        if growth <= goldstone_growth_bound + resolution:
+        upper_growth_bound = log1p(distance) * (omega / tau) + resolution
+        if growth <= upper_growth_bound:
             sign = "near_neutral"
 
     sample = FloquetStabilitySample(
@@ -368,7 +368,10 @@ def _stability_sample(
     if is_dc and goldstone_distance is not None:
         # All 2C modes use the principal HBM strip, so distances and
         # exponents remain in the same order, including repeated values.
-        return _dc_sample(manifest, record, sample, phase_candidates, phase_is_present)
+        return _dc_sample(
+            manifest, record, sample, phase_candidates, phase_is_present,
+            (lower_growth_bound, upper_growth_bound),
+        )
     if record.get("dc_torque_linearized") is not None:
         raise ValueError("unexpected DC torque certificate for this source")
     return sample
@@ -593,6 +596,7 @@ def _dc_sample(
     sample: FloquetStabilitySample,
     distances: list[float],
     matches: bool,
+    phase_growth_bounds: tuple[float, float],
 ) -> FloquetStabilitySample:
     """Resolve growth transverse to one isolated time-translation mode."""
 
@@ -637,16 +641,15 @@ def _dc_sample(
         or not 0.0 <= scalar(result["orbit_relative_gilbert_residual"]) <= tolerance
     ):
         raise ValueError("the 2C orbit failed independent full LLGS certification")
-    goldstone = scalar(result["goldstone_multiplier_distance"])
     phase_tol = scalar(controls["goldstone_multiplier_tol"])
     exponents = result["exponents_per_s"]
     resolution = sample.growth_sign_resolution_per_s
-    upper = log1p(goldstone) * (omega / tau) + resolution
-    # The phase tolerance is an acceptance threshold, not a frequency
-    # resolution. A distinct unstable mode can also lie inside that disk.
+    # The acceptance disk can contain a distinct decaying or growing mode.
+    # Bound phase growth on both sides using the measured phase distance.
+    lower, upper = phase_growth_bounds
     rates = [
         real for (real, _), d in zip(exponents, distances, strict=True)
-        if d > phase_tol or real > upper
+        if d > phase_tol or real < lower or real > upper
     ]
     phases = len(exponents) - len(rates)
     transverse = max(rates, default=None)
