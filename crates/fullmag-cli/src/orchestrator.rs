@@ -12952,8 +12952,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 None
             }
         } else { None };
-        let modal_cuda_trace = crate::modal_cuda_trace::ModalCudaTrace::start(
+        let stage_cuda_trace = crate::stage_cuda_trace::StageCudaTrace::start(
             args.headless,
+            &stage.ir,
             &execution_plan,
             &current_stage_artifact_dir,
         )?;
@@ -13166,7 +13167,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 Some(&current_stage_id),
             )
         };
-        if let Some(trace) = modal_cuda_trace {
+        if let Some(trace) = stage_cuda_trace {
             if let Err(error) = trace.finish(&run_id, &current_stage_id) {
                 if stage_execution_result.is_ok() {
                     return Err(error);

@@ -953,6 +953,26 @@ void encode_modal_eps_phase_digest(ActivityTrace &trace,
     report->native_trace_sha256[64] = '\0';
 }
 
+// CUDA reports pinned and pageable host allocations alongside device memory.
+// Preserve the distinction in the trace, including allocations made by libraries.
+const char *memory_space_field(const Event &event) {
+    if (!event.has_memory_kind) return "";
+    switch (event.memory_kind) {
+        case CUPTI_ACTIVITY_MEMORY_KIND_DEVICE:
+        case CUPTI_ACTIVITY_MEMORY_KIND_ARRAY:
+        case CUPTI_ACTIVITY_MEMORY_KIND_DEVICE_STATIC:
+            return "\"memory_space\":\"device\",";
+        case CUPTI_ACTIVITY_MEMORY_KIND_MANAGED:
+        case CUPTI_ACTIVITY_MEMORY_KIND_MANAGED_STATIC:
+            return "\"memory_space\":\"managed\",";
+        case CUPTI_ACTIVITY_MEMORY_KIND_PAGEABLE:
+        case CUPTI_ACTIVITY_MEMORY_KIND_PINNED:
+            return "\"memory_space\":\"host\",";
+        default:
+            return "\"memory_space\":\"unknown\",";
+    }
+}
+
 void write_event(ActivityTrace &trace, const Event &event) {
     if (trace.limit_scope == TraceLimitScope::Sample &&
         read_count(trace.counts.limit_flags) != 0) return;
@@ -1015,7 +1035,7 @@ void write_event(ActivityTrace &trace, const Event &event) {
         "\"start_ns\":%llu,\"end_ns\":%llu,\"duration_ns\":%llu,\"timestamps_valid\":%s,\"timestamp_status\":\"%s\","
         "\"correlation_id\":%llu,\"runtime_correlation_id\":%llu,\"event_id\":%s,\"process_id\":%s,"
         "\"thread_id\":%s,\"device_id\":%s,\"context_id\":%s,\"stream_id\":%s,"
-        "\"bytes\":%s,\"address\":%s,\"return_value\":%s,"
+        "%s\"bytes\":%s,\"address\":%s,\"return_value\":%s,"
         "\"activity_kind\":%s,\"operation_kind\":%s,\"name\":%s,\"name_truncated\":%s}\n",
         event.kind,
         static_cast<unsigned long long>(event.start_ns),
@@ -1026,7 +1046,7 @@ void write_event(ActivityTrace &trace, const Event &event) {
         static_cast<unsigned long long>(event.correlation_id),
         static_cast<unsigned long long>(event.runtime_correlation_id),
         event_id, process_id, thread_id, device_id, context_id, stream_id,
-        bytes, address, return_value,
+        memory_space_field(event), bytes, address, return_value,
         activity_kind, operation_kind, quoted_name,
         name_truncated ? "true" : "false");
     if (length <= 0 || static_cast<size_t>(length) >= sizeof(line)) {
