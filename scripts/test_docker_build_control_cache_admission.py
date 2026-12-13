@@ -130,9 +130,11 @@ def _toolchain_config(repo):
 
 class BuildSpaceAdmissionTests(unittest.TestCase):
     def _run_toolchain(self, fake, *, base_present=True, inspected_image=IMAGE,
-                       pull_events=None):
+                       pull_events=None, cuda_args=None, installed_manifest=MANIFEST):
         repo = Path(__file__).resolve().parent
         configured = _toolchain_config(repo)
+        if cuda_args is not None:
+            configured["services"]["fem-gpu-toolchain"]["build"]["args"].update(cuda_args)
         tracked = [Path("docker/fem-gpu/Dockerfile")]
         source_bytes = {tracked[0].as_posix(): b"FROM pinned\n"}
 
@@ -191,7 +193,7 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
              mock.patch.object(control, "docker_capture", side_effect=capture), \
              mock.patch.object(control, "compose_capture", side_effect=pull) as compose, \
              mock.patch.object(control, "bounded_capture", return_value=subprocess.CompletedProcess(
-                 [], 0, json.dumps(MANIFEST).encode(), b"")), \
+                 [], 0, json.dumps(installed_manifest).encode(), b"")), \
              mock.patch.object(control, "BuildControl", new=build_control_factory), \
              mock.patch.object(storage, "resolve_layout", side_effect=AssertionError("Image-only build must not resolve host storage")), \
              mock.patch.object(compose_identity, "compose_source_identity", return_value={
@@ -304,6 +306,38 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
             "minimum_free_bytes": control.MIN_FREE_CONTROL_BYTES,
         })
         compose.assert_not_called()
+
+    def test_mixed_gpu_manifest_requires_the_exact_target_list_for_each_dependency(self):
+        args = {
+            "FULLMAG_CUDA_ARCHITECTURES": "75-real;86-real",
+            "FULLMAG_HYPRE_GPU_ARCHITECTURES": "75 86",
+            "FULLMAG_PETSC_CUDA_ARCHITECTURES": "75,86",
+            "FULLMAG_LIBCEED_CUDA_ARCHITECTURE": "75;86",
+        }
+        declared = {
+            "cuda": {"architectures": "75-real;86-real"},
+            "hypre": {"gpu_architectures": "75 86"},
+            "petsc": {"cuda_architectures": "75,86"},
+            "libceed": {"cuda_architecture": "75;86"},
+        }
+
+        def verify(libraries):
+            cached = FakeControl(receipt={
+                "state": "succeeded", "source_digest": "MATCH",
+                "compose_project": "fullmag-cache-test", "image_id": IMAGE,
+            })
+            result, _ = self._run_toolchain(
+                cached, cuda_args=args, installed_manifest={**MANIFEST, "declared": libraries},
+            )
+            return result
+
+        self.assertEqual(verify(declared)["state"], "succeeded")
+        for library, values in declared.items():
+            field = next(iter(values))
+            for wrong in ("86", "75-real;86", ""):
+                with self.subTest(library=library, wrong=wrong), \
+                        self.assertRaisesRegex(control.BuildControlError, "DEV CUDA target"):
+                    verify({**declared, library: {field: wrong}})
 
     def test_image_id_drift_requires_full_guard_even_when_inspect_succeeds(self):
         fake = FakeControl(receipt={

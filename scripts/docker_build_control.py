@@ -1132,12 +1132,15 @@ def build_volume_toolchain(repo):
                 or not installed.get("actual", {}).get("source_commits")):
             raise BuildControlError("Built dependency manifest is incomplete")
         declared = installed.get("declared", {})
-        capability = cuda_target.removesuffix("-real")
-        if (declared.get("cuda", {}).get("architectures") != cuda_target
-                or declared.get("hypre", {}).get("gpu_architectures") != capability
-                or declared.get("petsc", {}).get("cuda_architectures") != capability
-                or declared.get("libceed", {}).get("cuda_architecture") != capability):
-            raise BuildControlError("Built dependency manifest does not attest the selected DEV CUDA target")
+        # CMake, hypre, PETSc and libCEED each encode a list of targets
+        # differently. Attest every list against the same pins used by Compose.
+        observed_targets = {
+            "FULLMAG_CUDA_ARCHITECTURES": declared.get("cuda", {}).get("architectures"),
+            "FULLMAG_HYPRE_GPU_ARCHITECTURES": declared.get("hypre", {}).get("gpu_architectures"),
+            "FULLMAG_PETSC_CUDA_ARCHITECTURES": declared.get("petsc", {}).get("cuda_architectures"),
+            "FULLMAG_LIBCEED_CUDA_ARCHITECTURE": declared.get("libceed", {}).get("cuda_architecture"),
+        }
+        _require_cuda_build_args(observed_targets, _dev_cuda_build_args(cuda_target))
         control.write("toolchain/dependency-versions.json", installed)
         operation["receipt"].update(state="succeeded", image=service["image"], image_id=image[0]["Id"],
                                     installed_manifest_sha256=hashlib.sha256(installed_run.stdout).hexdigest(),
