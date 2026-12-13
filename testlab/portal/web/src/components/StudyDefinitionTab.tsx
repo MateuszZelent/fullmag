@@ -15,19 +15,22 @@ import {
   Wand2,
   XCircle,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import type {
   DraftCriteriaEvalResponse,
-  LabRunRecord,
   Mx3TranslateResponse,
   NumericCloseAssertion,
   OracleReferenceResponse,
   ScenarioDetailRecord,
+  ScenarioDraftInput,
   ScenarioVersionRecord,
 } from "@testlab/contracts";
+import { StudyRunPages, type StudyRuns } from "./StudyRunPages";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
+import { createSubmissionKey } from "../model/draftFormModel";
 import { testlabApi } from "../api/client";
-import { inferEditorLanguageFromFilename } from "../editor/cmLanguages";
+import { FEM_AUTOMESH_PREVIEW_KEY, inferEditorLanguageFromFilename, resolveFileFocus } from "../editor/fileSelection";
 import {
   buildNumericAssertionsFromMx3Expects,
   createFemPreviewRequest,
@@ -42,6 +45,7 @@ import {
   type FemPreviewResult,
 } from "../model/v3Helpers";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
+import { ConfirmDialog } from "./ConfirmDialog";
 import {
   appendOraclePresetRows,
   applyOracleCalibrationSelection,
@@ -54,6 +58,7 @@ import {
   oracleObservableArtifact,
   oracleReferenceForSource,
   savedOracleScriptSha,
+  refreshDefinitionCriteria,
   retainedDefinitionRows,
   switchEditableRowKind,
   toEditableRows,
@@ -69,8 +74,6 @@ import type {
   StudyNodeFocus,
 } from "../model/studyStudioModel";
 
-const FEM_AUTOMESH_PREVIEW_KEY = "__fem_automesh_preview__";
-
 const DEFAULT_ATTACHED_MX3_TEMPLATE = `// Wklej skrypt MuMax3 (.mx3), aby porównać go z Fullmagiem lub kliknąć „Parsuj .mx3 → Fullmag”
 SetGridsize(32, 32, 1)
 SetCellsize(4e-9, 4e-9, 4e-9)
@@ -85,7 +88,7 @@ Run(1e-9)
 export interface StudyDefinitionTabProps {
   readonly scenario: ScenarioDetailRecord;
   readonly version: ScenarioVersionRecord;
-  readonly recentRuns: readonly LabRunRecord[];
+  readonly studyRuns: StudyRuns;
   readonly liveDraft?: StudyLiveScriptDraft | null;
   readonly studyFocus?: StudyNodeFocus;
   readonly sectionMode?: StudyDefinitionSectionMode;
@@ -95,11 +98,21 @@ export interface StudyDefinitionTabProps {
   readonly onOracleCalibrationStarted: (versionId: string) => void;
   readonly onVersionCreated: (updated: ScenarioDetailRecord, newVersionId: string) => void;
   readonly onDraftScriptsChange?: (draft: StudyLiveScriptDraft | null) => void;
+  readonly onDirtyChange?: (dirty: boolean) => void;
+  readonly onBusyChange?: (busy: boolean) => void;
+  readonly planDirty?: boolean;
   readonly onProceedToVariants?: () => void;
 }
 
 export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
+  const readOnly = usePortalReadOnly();
   const { scenario, version } = props;
+  const isSolver = version.mode === "solver_headless";
+  const fileTabsId = useId();
+  const activeFileTab = useRef<HTMLButtonElement>(null);
+  const [confirmation, setConfirmation] = useState<{
+    title: string; message: string; confirmLabel: string; apply: () => void;
+  } | null>(null);
   const [filesState, setFilesState] = useState<{ versionId: string; files: string[] }>({
     versionId: "",
     files: [],
@@ -109,19 +122,31 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const [dirtyFiles, setDirtyFiles] = useState<Record<string, boolean>>({});
   const [loadingFile, setLoadingFile] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
+  const [retryRead, setRetryRead] = useState(0);
+  const [fileError, setFileError] = useState<string | null>(null);
   const loadedFilesRef = useRef<Set<string>>(new Set());
+  const originalFilesRef = useRef(new Map<string, string>());
 
   const [assertionRows, setAssertionRows] = useState<EditableAssertionRow[]>(() =>
     toEditableRows(version.manifest.assertions),
   );
   const [assertionsDirty, setAssertionsDirty] = useState(false);
+  const pendingRowFocus = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!pendingRowFocus.current) return;
+    document.getElementById(`${fileTabsId}-criterion-${pendingRowFocus.current}`)?.focus();
+    pendingRowFocus.current = null;
+  }, [assertionRows, fileTabsId]);
+  const [criteriaSource, setCriteriaSource] = useState<string | null>(null);
 
   // Dry-run draft criteria evaluator state
   const [dryRunLabRunId, setDryRunLabRunId] = useState<string>("");
   const [evaluatingDry, setEvaluatingDry] = useState(false);
   const [dryResult, setDryResult] = useState<DraftCriteriaEvalResponse | null>(null);
+  const dryRunRevision = useRef(0);
 
   // Save new version state
+  const [submissionKey] = useState(createSubmissionKey);
   const [savingVersion, setSavingVersion] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -135,13 +160,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const [savedMx3, setSavedMx3] = useState<SavedOracleScript | null>(null);
 
   // Side-by-side .mx3 -> Fullmag translator & multi-file compare state
-  const [editorLayout, setEditorLayout] = useState<"split" | "files">(() =>
-    version.source_kind === "mx3" ||
-    (version.package_files ?? []).includes("reference.mx3") ||
-    Boolean(props.liveDraft?.versionId === version.version_id && props.liveDraft.mx3Source !== null)
-      ? "split"
-      : "files",
-  );
+  const [editorLayout, setEditorLayout] = useState<"split" | "files">("files");
   const [leftCompareFile, setLeftCompareFile] = useState<string>("");
   const [rightCompareFile, setRightCompareFile] = useState<string>("");
   const [translating, setTranslating] = useState(false);
@@ -153,6 +172,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     readonly wasDirty: boolean;
     readonly assertionRows: readonly EditableAssertionRow[];
     readonly assertionsWereDirty: boolean;
+    readonly criteriaSource: string | null;
     readonly translation: Mx3TranslateResponse | null;
   } | null>(null);
 
@@ -162,42 +182,46 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   liveDraftRef.current = props.liveDraft;
   const skipDraftHydrateOnReloadRef = useRef(false);
 
-  const files = filesState.versionId === version.version_id ? filesState.files : [];
+  const filesReady = filesState.versionId === version.version_id;
+  const files = filesReady ? filesState.files : [];
   const effectiveFiles = Array.from(
     new Set([
+      ...(filesReady && !files.includes(version.entrypoint) ? [version.entrypoint] : []),
       ...(fileContents["reference.mx3"] !== undefined && !files.includes("reference.mx3")
         ? ["reference.mx3"]
         : []),
       ...files,
     ]),
   );
-  const hasMx3File =
-    version.source_kind === "mx3" ||
-    effectiveFiles.includes("reference.mx3") ||
-    fileContents["reference.mx3"] !== undefined;
+  const hasMx3File = isSolver && effectiveFiles.includes("reference.mx3");
   const isDraftAttachedMx3 =
-    fileContents["reference.mx3"] !== undefined && !files.includes("reference.mx3");
-  const mx3Source = fileContents["reference.mx3"];
+    isSolver && fileContents["reference.mx3"] !== undefined && !files.includes("reference.mx3");
+  const mx3Source = isSolver ? fileContents["reference.mx3"] : undefined;
+  const stepId = version.manifest.steps[0]?.step_id ?? "run_study";
+  const sourceCriteriaStale = filesReady && hasMx3File && mx3Source !== (criteriaSource ?? savedMx3?.content)
+    && retainedDefinitionRows(assertionRows, stepId).length !== assertionRows.length;
+  const entrypointMissing = filesReady && !fileContents[version.entrypoint]?.trim();
+  const saveBlocked = readOnly || props.planDirty || !filesReady || entrypointMissing || sourceCriteriaStale || savingVersion || translating;
   const oracleScriptSha = savedOracleScriptSha(version.version_id, mx3Source, savedMx3);
   const oracleRef = oracleReferenceForSource(receivedOracleRef, {
     scenarioId: scenario.scenario_id, versionId: version.version_id, scriptSha256: oracleScriptSha,
   });
   const freezeArtifact = oracleObservableArtifact(oracleRef);
-  const supportsFemPreview = version.mode === "solver_headless" && isPhysicalSolverStudy(scenario)
+  const supportsFemPreview = !readOnly && version.mode === "solver_headless" && isPhysicalSolverStudy(scenario)
     && version.entrypoint.endsWith(".py");
   const isTranslatedFdm = liveTranslation != null && fileContents[version.entrypoint] === liveTranslation.study_py;
-  const baseLabel = isTranslatedFdm ? "Fullmag FDM" : "Skrypt bazowy Fullmag";
+  const baseLabel = !isSolver ? "Test Playwright" : isTranslatedFdm ? "Fullmag FDM" : "Skrypt bazowy Fullmag";
   const canSplitCompare = effectiveFiles.length >= 2 || hasMx3File || supportsFemPreview;
 
   const compareOptions = [
     ...effectiveFiles.map((relPath) => ({
       key: relPath,
       label:
-        relPath === "reference.mx3"
+        isSolver && relPath === "reference.mx3"
           ? "MuMax3 (reference.mx3)"
           : relPath === version.entrypoint
             ? `${baseLabel} (${relPath})`
-            : relPath === "observables.py"
+            : isSolver && relPath === "observables.py"
               ? "Analiza i obserwable (observables.py)"
               : relPath,
     })),
@@ -205,7 +229,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       ? [{ key: FEM_AUTOMESH_PREVIEW_KEY, label: "Fullmag FEM" }]
       : []),
   ];
-  const preferredLeftFile = effectiveFiles.includes("reference.mx3")
+  const preferredLeftFile = isSolver && effectiveFiles.includes("reference.mx3")
     ? "reference.mx3"
     : effectiveFiles.includes(version.entrypoint)
       ? version.entrypoint
@@ -230,40 +254,32 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setRightCompareFile(key);
   };
 
-  // Sync editor layout & active file when user clicks nodes in the Left Study Tree.
-  const studyFocusKind = props.studyFocus?.kind;
-  const studyFocusFile = props.studyFocus?.kind === "file" ? props.studyFocus.path : null;
-  useEffect(() => {
-    if (!studyFocusKind) return;
-    if (studyFocusKind === "source_mx3") {
+  const selection = resolveFileFocus({
+    focus: props.studyFocus,
+    files: filesReady ? effectiveFiles : [],
+    entrypoint: version.entrypoint,
+    solver: isSolver,
+    supportsFem: supportsFemPreview,
+  });
+  const selectedFile = selection?.file;
+  const selectedRight = selection?.layout === "split" ? selection.right : undefined;
+  useLayoutEffect(() => {
+    if (!selectedFile) return;
+    if (selectedRight) {
       setEditorLayout("split");
-      if (effectiveFiles.includes("reference.mx3")) setLeftCompareFile("reference.mx3");
-      if (effectiveFiles.includes(version.entrypoint)) setRightCompareFile(version.entrypoint);
-    } else if (studyFocusKind === "script_fdm") {
-      setEditorLayout("split");
-      if (effectiveFiles.includes("reference.mx3")) setLeftCompareFile("reference.mx3");
-      if (effectiveFiles.includes(version.entrypoint)) setRightCompareFile(version.entrypoint);
-    } else if (studyFocusKind === "script_fem") {
-      setEditorLayout("split");
-      setLeftCompareFile(
-        effectiveFiles.includes("reference.mx3") ? "reference.mx3" : version.entrypoint,
-      );
-      setRightCompareFile(FEM_AUTOMESH_PREVIEW_KEY);
-    } else if (studyFocusKind === "script_base") {
-      if (hasMx3File) {
-        setEditorLayout("split");
-        setLeftCompareFile("reference.mx3");
-        setRightCompareFile(version.entrypoint);
-      } else {
-        setEditorLayout("files");
-        setActiveFile(version.entrypoint);
-      }
-    } else if (studyFocusKind === "file" && studyFocusFile) {
+      setLeftCompareFile(selectedFile);
+      setRightCompareFile(selectedRight);
+    } else {
       setEditorLayout("files");
-      setActiveFile(studyFocusFile);
+      setActiveFile(selectedFile);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [studyFocusKind, studyFocusFile, version.version_id]);
+  }, [selectedFile, selectedRight]);
+
+  useEffect(() => {
+    if (props.studyFocus?.kind === "file" && editorLayout === "files" && activeFile === selectedFile) {
+      activeFileTab.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [activeFile, selectedFile, editorLayout, props.studyFocus?.kind]);
 
   // Publish live MuMax3 Oracle calibration status up to Left Study Tree badges.
   const onOracleStatusChangeRef = useRef(props.onOracleStatusChange);
@@ -295,11 +311,15 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     if (draftForVersion?.studyPy != null) pendingFiles[version.entrypoint] = draftForVersion.studyPy;
     if (draftForVersion?.mx3Source != null) pendingFiles["reference.mx3"] = draftForVersion.mx3Source;
     loadedFilesRef.current = new Set(Object.keys(pendingFiles).map(p => `${version.version_id}::${p}`));
+    originalFilesRef.current = new Map(Object.entries(pendingFiles).filter(([p]) => !draftForVersion?.dirtyFiles?.[p]));
     setFilesState({ versionId: "", files: [] });
     setActiveFile("");
     setFileContents(pendingFiles);
     setDirtyFiles({ ...draftForVersion?.dirtyFiles });
-    setLoadingFile(false);
+    setLoadingFile(true);
+    setFileError(null);
+    setConfirmation(null);
+    setCriteriaSource(draftForVersion?.criteriaSource ?? null);
     setAssertionRows(draftForVersion ? [...draftForVersion.assertionRows] : toEditableRows(version.manifest.assertions));
     setAssertionsDirty(draftForVersion?.assertionsDirty ?? false);
     setTranslating(false);
@@ -315,72 +335,44 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     lastOracleAttemptRef.current = null;
     setLeftCompareFile("");
     setRightCompareFile("");
-    setEditorLayout(
-      version.source_kind === "mx3" ||
-        (version.package_files ?? []).includes("reference.mx3") ||
-        Boolean(draftForVersion?.mx3Source !== null && draftForVersion?.mx3Source !== undefined)
-        ? "split"
-        : "files",
-    );
 
     void testlabApi
       .listVersionFiles(version.version_id)
-      .then(async (list) => {
+      .then(async (listedPaths) => {
         if (cancelled) return;
-        setFilesState({ versionId: version.version_id, files: list });
-        const hasMx3InPkg =
-          list.includes("reference.mx3") ||
-          (draftForVersion?.mx3Source !== null && draftForVersion?.mx3Source !== undefined);
-        if (hasMx3InPkg) {
-          setEditorLayout("split");
-        }
-        const preferred =
-          list.find((f) => f === "reference.mx3") ??
-          list.find((f) => f === version.entrypoint) ??
-          list[0] ??
-          "";
-        setActiveFile(preferred);
+        const list = [...new Set([...listedPaths, ...version.package_files])];
+        const hasMx3InPkg = isSolver && (list.includes("reference.mx3") || draftForVersion?.mx3Source != null);
 
-        // Preload reference.mx3, entrypoint (scenario.py), and companion observables.py in parallel.
-        const preloadPaths = Array.from(
-          new Set(
-            [
-              list.includes("reference.mx3") ? "reference.mx3" : null,
-              list.includes(version.entrypoint) ? version.entrypoint : null,
-              list.includes("observables.py") ? "observables.py" : null,
-            ].filter((p): p is string => p !== null && (pendingFiles[p] === undefined || p === "reference.mx3")),
-          ),
+        // A dirty restored file still needs its original bytes for exact undo detection.
+        const preloadPaths = list.filter(path =>
+          (path === "reference.mx3" && isSolver) ||
+          draftForVersion?.dirtyFiles?.[path] ||
+          (pendingFiles[path] === undefined && (path === version.entrypoint || (isSolver && path === "observables.py"))),
         );
-        const nextMap: Record<string, string> = {};
-        if (preloadPaths.length > 0) {
-          setLoadingFile(true);
-          try {
-            const loadedPairs = await Promise.all(
-              preloadPaths.map(async (p) => {
-                const res = await testlabApi.readVersionFile(version.version_id, p);
-                return [p, res] as const;
-              }),
-            );
-            if (!cancelled) {
-              for (const [p, file] of loadedPairs) {
-                loadedFilesRef.current.add(`${version.version_id}::${p}`);
-                nextMap[p] = file.content;
-                if (p === "reference.mx3") {
-                  setSavedMx3({ versionId: version.version_id, content: file.content, sha256: file.sha256 });
-                }
-              }
-            }
-          } finally {
-            if (!cancelled) setLoadingFile(false);
+        const loaded = await Promise.all(preloadPaths.map(async path =>
+          [path, await testlabApi.readVersionFile(version.version_id, path)] as const,
+        ));
+        if (cancelled) return;
+        const nextMap: Record<string, string> = Object.create(null);
+        if (!list.includes(version.entrypoint)) nextMap[version.entrypoint] = "";
+        for (const [path, file] of loaded) {
+          loadedFilesRef.current.add(`${version.version_id}::${path}`);
+          originalFilesRef.current.set(path, file.content);
+          nextMap[path] = file.content;
+          if (path === "reference.mx3" && isSolver) {
+            setSavedMx3({ versionId: version.version_id, content: file.content, sha256: file.sha256 });
           }
         }
-        if (!cancelled) {
-          setFileContents(prev => ({ ...nextMap, ...prev }));
-        }
+        setLoadingFile(false);
+        setFilesState({ versionId: version.version_id, files: list });
+        setEditorLayout(hasMx3InPkg ? "split" : "files");
+        setActiveFile(hasMx3InPkg ? "reference.mx3" : version.entrypoint);
+        setFileContents(prev => ({ ...nextMap, ...prev }));
       })
       .catch((err) => {
         if (!cancelled) {
-          setErrorMessage(err instanceof Error ? err.message : String(err));
+          setLoadingFile(false);
+          setFileError(err instanceof Error ? err.message : String(err));
         }
       });
 
@@ -388,11 +380,11 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       cancelled = true;
       translationScope.invalidate();
     };
-  }, [scenario.scenario_id, version.version_id, reloadTick, translationScope]);
+  }, [scenario.scenario_id, version.version_id, reloadTick, translationScope, isSolver]);
 
-  // Propagate live edited/translated scripts (including attached reference.mx3 & observables.py) to ScenarioCard / Tab 2
+  // Publish only a hydrated package so a mount cannot clear a pending draft.
   useEffect(() => {
-    if (filesState.versionId !== version.version_id && !assertionsDirty) return;
+    if (filesState.versionId !== version.version_id) return;
     const py = fileContents[version.entrypoint];
     const mx3 = fileContents["reference.mx3"];
     const extraFiles: Record<string, string> = {};
@@ -412,17 +404,22 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         dirtyFiles: { ...dirtyFiles },
         assertionRows,
         assertionsDirty,
+        sourceCriteriaStale,
+        criteriaSource,
         translation: liveTranslation,
       });
     }
-  }, [fileContents, dirtyFiles, filesState.versionId, version.version_id, version.entrypoint, assertionRows, assertionsDirty, liveTranslation]);
+  }, [fileContents, dirtyFiles, filesState.versionId, version.version_id, version.entrypoint, assertionRows, assertionsDirty, sourceCriteriaStale, criteriaSource, liveTranslation]);
 
   const studyPy = fileContents[version.entrypoint] ?? "";
   const referenceMx3 = fileContents["reference.mx3"] ?? null;
+  const showScripts = !isSolver || !props.sectionMode || props.sectionMode === "all" || props.sectionMode === "scripts";
+  const showFemPreview = supportsFemPreview && showScripts && editorLayout === "split" &&
+    (comparePair.leftKey === FEM_AUTOMESH_PREVIEW_KEY || comparePair.rightKey === FEM_AUTOMESH_PREVIEW_KEY);
   const femPreviewRequest = useMemo(() => {
-    if (!supportsFemPreview || filesState.versionId !== version.version_id) return null;
+    if (!showFemPreview || filesState.versionId !== version.version_id) return null;
     return createFemPreviewRequest(studyPy, referenceMx3, DEFAULT_STUDY_AIRBOX, liveTranslation);
-  }, [supportsFemPreview, filesState.versionId, version.version_id, studyPy, referenceMx3, liveTranslation]);
+  }, [showFemPreview, filesState.versionId, version.version_id, studyPy, referenceMx3, liveTranslation]);
   useEffect(() => watchFemPreview(femPreviewRequest, testlabApi.renderStudyVariants, setFemPreviewResult), [femPreviewRequest]);
   const femPreview = presentFemPreview(femPreviewRequest, femPreviewResult);
 
@@ -443,7 +440,11 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         ),
       ),
     );
-    if (toFetch.length === 0) return;
+    setFileError(null);
+    if (toFetch.length === 0) {
+      setLoadingFile(false);
+      return;
+    }
 
     let cancelled = false;
     setLoadingFile(true);
@@ -458,6 +459,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           const patch: Record<string, string> = {};
           for (const [relPath, content] of pairs) {
             loadedFilesRef.current.add(`${version.version_id}::${relPath}`);
+            originalFilesRef.current.set(relPath, content);
             patch[relPath] = content;
           }
           setFileContents((prev) => ({ ...patch, ...prev }));
@@ -465,7 +467,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       })
       .catch((err) => {
         if (!cancelled) {
-          setErrorMessage(err instanceof Error ? err.message : String(err));
+          setFileError(err instanceof Error ? err.message : String(err));
         }
       })
       .finally(() => {
@@ -474,19 +476,24 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     return () => {
       cancelled = true;
     };
-  }, [activeFile, editorLayout, comparePair.leftKey, comparePair.rightKey, filesState.versionId, filesState.files, version.version_id, reloadTick]);
+  }, [activeFile, editorLayout, comparePair.leftKey, comparePair.rightKey, filesState.versionId, filesState.files, version.version_id, retryRead]);
 
   useEffect(() => {
-    const scenarioRuns = props.recentRuns.filter((r) => r.scenario_id === scenario.scenario_id);
+    const scenarioRuns = props.studyRuns.runs;
     setDryRunLabRunId((prev) => {
       if (prev && scenarioRuns.some((r) => r.lab_run_id === prev)) {
         return prev;
       }
       return scenarioRuns[0]?.lab_run_id ?? "";
     });
-  }, [props.recentRuns, scenario.scenario_id]);
+  }, [props.studyRuns.runs]);
 
-  const stepId = version.manifest.steps[0]?.step_id ?? "run_study";
+  useEffect(() => {
+    setDryResult(null);
+    setEvaluatingDry(false);
+    return () => { dryRunRevision.current++; };
+  }, [dryRunLabRunId, assertionRows, sourceCriteriaStale, version.version_id]);
+
   const invalidateTranslation = () => {
     translationScope.invalidate();
     setTranslating(false);
@@ -504,6 +511,8 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const handleEditFile = (relPath: string, nextText: string) => {
     if (
       !relPath ||
+      savingVersion ||
+      fileContents[relPath] === undefined ||
       relPath === "scenario.yaml" ||
       relPath === FEM_AUTOMESH_PREVIEW_KEY ||
       fileContents[relPath] === nextText
@@ -511,9 +520,10 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       return;
     }
     if (relPath === "reference.mx3" || relPath === version.entrypoint) invalidateTranslation();
-    if (relPath === "reference.mx3") discardSourceCriteria();
+    if (isSolver && relPath === "reference.mx3") setLiveTranslation(null);
+    setStatusMessage(null);
     setFileContents((prev) => ({ ...prev, [relPath]: nextText }));
-    setDirtyFiles((prev) => ({ ...prev, [relPath]: true }));
+    setDirtyFiles((prev) => ({ ...prev, [relPath]: originalFilesRef.current.get(relPath) !== nextText }));
   };
 
   const handleEditActiveFile = (nextText: string) => {
@@ -539,6 +549,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     if (!isDraftAttachedMx3) return;
     invalidateTranslation();
     discardSourceCriteria();
+    setCriteriaSource(null);
     setFileContents((prev) => {
       const next = { ...prev };
       delete next["reference.mx3"];
@@ -556,20 +567,58 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setStatusMessage(null);
   };
 
-  const mergeExtractedExpectsIntoRows = (expects: Mx3TranslateResponse["extracted_expects"]): number => {
+  const applyTranslation = (result: Mx3TranslateResponse, updateScript: boolean) => {
     const independent = retainedDefinitionRows(assertionRows, stepId);
-    const imported = buildNumericAssertionsFromMx3Expects(expects, stepId, independent.map(row => row.assertion_id));
-    if (independent.length !== assertionRows.length || imported.length > 0) {
-      setAssertionRows([...independent, ...toEditableRows(imported)]);
-      setAssertionsDirty(true);
+    const imported = buildNumericAssertionsFromMx3Expects(result.extracted_expects, stepId, independent.map(row => row.assertion_id));
+    const next = refreshDefinitionCriteria(assertionRows, stepId, imported);
+    const keptKeys = new Set(next.map(row => row.rowKey));
+    const removed = assertionRows.filter(row => !keptKeys.has(row.rowKey));
+    const apply = () => {
+      const priorPy = fileContents[version.entrypoint];
+      if (priorPy !== undefined) {
+        setPreviousEntrypointBeforeTranslate({
+          content: priorPy,
+          wasDirty: Boolean(dirtyFiles[version.entrypoint]),
+          assertionRows,
+          assertionsWereDirty: assertionsDirty,
+          criteriaSource,
+          translation: liveTranslation,
+        });
+      }
+      setLiveTranslation(result);
+      setCriteriaSource(mx3Source ?? null);
+      if (independent.length !== assertionRows.length || imported.length > 0) {
+        setAssertionRows(next);
+        setAssertionsDirty(true);
+      }
+      if (updateScript) {
+        setFileContents(prev => ({ ...prev, [version.entrypoint]: result.study_py }));
+        setDirtyFiles(prev => ({ ...prev, [version.entrypoint]: true }));
+        setLeftCompareFile("reference.mx3");
+        setRightCompareFile(version.entrypoint);
+        setEditorLayout("split");
+      }
+      setStatusMessage(
+        updateScript
+          ? `Zaktualizowano ${version.entrypoint}. Liczba kryteriów z pliku .mx3 wynosi ${imported.length}.`
+          : `Odświeżono kryteria z reference.mx3. Kod ${version.entrypoint} pozostał bez zmian.`,
+      );
+    };
+    if (removed.length > 0) {
+      setConfirmation({
+        title: "Zastąpić niedopasowane kryteria?",
+        message: `Po zmianie źródła poniższe kryteria stracą ręczne ustawienia lub znikną z tabeli. ${removed.map(row => row.assertion_id).join(", ")}`,
+        confirmLabel: "Zastosuj zmiany",
+        apply,
+      });
+    } else {
+      apply();
     }
-    return imported.length;
   };
 
-  const handleTranslateMx3 = async () => {
-    const mx3 = (fileContents["reference.mx3"] ?? "").trim();
-    if (!mx3) {
-      setErrorMessage("Brak kodu MuMax3 w pliku reference.mx3 do przetłumaczenia.");
+  const handleTranslateMx3 = async (updateScript = true) => {
+    if (!mx3Source?.trim()) {
+      setErrorMessage("Uzupełnij kod w pliku reference.mx3.");
       return;
     }
     const current = translationScope.begin();
@@ -577,34 +626,8 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setErrorMessage(null);
     setStatusMessage(null);
     try {
-      const result = await testlabApi.translateMx3(fileContents["reference.mx3"] ?? "");
-      if (!current()) return;
-      const priorPy = fileContents[version.entrypoint];
-      if (priorPy !== undefined) {
-        setPreviousEntrypointBeforeTranslate({
-          content: priorPy,
-          wasDirty: Boolean(dirtyFiles[version.entrypoint]),
-          assertionRows: [...assertionRows],
-          assertionsWereDirty: assertionsDirty,
-          translation: liveTranslation,
-        });
-      }
-      setLiveTranslation(result);
-      setFileContents((prev) => ({ ...prev, [version.entrypoint]: result.study_py }));
-      setDirtyFiles((prev) => ({ ...prev, [version.entrypoint]: true }));
-      const autoAppliedCount = mergeExtractedExpectsIntoRows(result.extracted_expects);
-      setLeftCompareFile("reference.mx3");
-      setRightCompareFile(version.entrypoint);
-      setEditorLayout("split");
-      setStatusMessage(
-        `Przetłumaczono reference.mx3 → ${version.entrypoint} (etapów: ${result.stages_detected}${
-          result.detected_grid ? `, siatka ${result.detected_grid.join("×")}` : ""
-        }${
-          autoAppliedCount > 0
-            ? `, automatycznie załadowano ${autoAppliedCount} kryteriów z expect()/expectv()`
-            : ""
-        }). Oba skrypty pozostają widoczne obok siebie; możesz też przywrócić poprzedni ${version.entrypoint} lub przejść do zakładki „2. Warianty FDM/FEM i start”.`,
-      );
+      const result = await testlabApi.translateMx3(mx3Source);
+      if (current()) applyTranslation(result, updateScript);
     } catch (err) {
       if (current()) setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -629,6 +652,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     });
     setAssertionRows([...previousEntrypointBeforeTranslate.assertionRows]);
     setAssertionsDirty(previousEntrypointBeforeTranslate.assertionsWereDirty);
+    setCriteriaSource(previousEntrypointBeforeTranslate.criteriaSource);
     setLiveTranslation(previousEntrypointBeforeTranslate.translation);
     setPreviousEntrypointBeforeTranslate(null);
     setStatusMessage(
@@ -639,10 +663,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const handleApplyExtractedExpects = () => {
     if (!liveTranslation || liveTranslation.extracted_expects.length === 0) return;
     invalidateTranslation();
-    const count = mergeExtractedExpectsIntoRows(liveTranslation.extracted_expects);
-    setStatusMessage(
-      `Zaktualizowano tabelę kryteriów na podstawie ${count} wykrytych wywołań expect()/expectv() z reference.mx3.`,
-    );
+    applyTranslation(liveTranslation, false);
   };
 
   const handleUpdateAssertion = (idx: number, patch: Partial<EditableAssertionRow>) => {
@@ -670,7 +691,10 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const handleAddNumericAssertion = () => {
     invalidateTranslation();
     const stepId = version.manifest.steps[0]?.step_id ?? "s1";
-    const id = `metric_${assertionRows.length + 1}`;
+    let index = 1;
+    const ids = new Set(assertionRows.map(row => row.assertion_id.trim()));
+    while (ids.has(`metric_${index}`)) index++;
+    const id = `metric_${index}`;
     const nextRaw: NumericCloseAssertion = {
       assertion_id: id,
       step_id: stepId,
@@ -682,6 +706,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       unit: "1",
     };
     const [row] = toEditableRows([nextRaw]);
+    pendingRowFocus.current = row!.rowKey;
     setAssertionRows((prev) => [...prev, { ...row!, atol: "" }]);
     setAssertionsDirty(true);
   };
@@ -698,6 +723,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       unit: "1",
       existingIds,
     });
+    pendingRowFocus.current = nextRow.rowKey;
     setAssertionRows((prev) => [...prev, nextRow]);
     setAssertionsDirty(true);
   };
@@ -721,6 +747,9 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
 
   const handleRemoveAssertion = (idx: number) => {
     invalidateTranslation();
+    const editable = (row: EditableAssertionRow) => row.kind === "numeric.close" || row.kind === "parity.close";
+    const next = assertionRows.slice(idx + 1).find(editable) ?? assertionRows.slice(0, idx).findLast(editable);
+    pendingRowFocus.current = next?.rowKey ?? null;
     setAssertionRows((prev) => prev.filter((_, i) => i !== idx));
     setAssertionsDirty(true);
   };
@@ -768,7 +797,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setStatusMessage(
       mode === "parity"
         ? `Ustawiono ${selectedCalibFields.length} obserwabli jako dynamiczne kryteria MuMax3 Oracle (parity.close). Zapisz nową wersję, aby utrwalić.`
-        : `Zamrożono ${selectedCalibFields.length} zmierzonych wartości z MuMax3 Oracle jako stałe kryteria (numeric.close) z provenance. Zapisz nową wersję, aby utrwalić.`,
+        : `Zapisz nową wersję, aby zachować stałe wartości z MuMax3 Oracle wraz z ich źródłem.`,
     );
   };
 
@@ -804,7 +833,9 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   };
 
   const handleEvaluateDryRun = async () => {
-    if (!dryRunLabRunId) return;
+    if (!dryRunLabRunId || sourceCriteriaStale) return;
+    const revision = ++dryRunRevision.current;
+    setDryResult(null);
     setEvaluatingDry(true);
     setErrorMessage(null);
     try {
@@ -813,36 +844,38 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         lab_run_id: dryRunLabRunId,
         assertions: built,
       });
-      setDryResult(res);
+      if (revision === dryRunRevision.current) setDryResult(res);
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
+      if (revision === dryRunRevision.current) setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
-      setEvaluatingDry(false);
+      if (revision === dryRunRevision.current) setEvaluatingDry(false);
     }
   };
 
   const handleSaveNewVersion = async (): Promise<string | null> => {
+    if (saveBlocked) return null;
     setSavingVersion(true);
+    props.onBusyChange?.(true);
     setErrorMessage(null);
     setStatusMessage(null);
     try {
       // Fetch all existing package files + any newly edited/attached files so nothing is lost in v(N+1)
       const allKnownFiles = Array.from(new Set([...files, ...Object.keys(fileContents)]));
-      const fullFiles: Record<string, string> = {};
+      const fullFiles: Record<string, string> = Object.create(null);
       for (const f of allKnownFiles) {
         if (f === "scenario.yaml") continue;
         if (fileContents[f] !== undefined) {
-          if (f === "reference.mx3" && !fileContents[f]!.trim()) continue;
           fullFiles[f] = fileContents[f]!;
         } else {
           const loaded = await testlabApi.readVersionFile(version.version_id, f);
           fullFiles[f] = loaded.content;
         }
       }
-      const entrySource = fullFiles[version.entrypoint] ?? undefined;
+      const entrySource = fullFiles[version.entrypoint];
+      delete fullFiles[version.entrypoint];
       const builtAssertions = assertionsDirty ? buildAssertionsFromEditable(assertionRows) : version.manifest.assertions;
 
-      const res = await testlabApi.createScenarioVersion(scenario.scenario_id, {
+      const payload: Omit<ScenarioDraftInput, "scenario_id"> = {
         title: version.manifest.title,
         goal: version.goal,
         mode: version.mode,
@@ -855,7 +888,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         assertions: builtAssertions,
         entrypoint_source: entrySource,
         package_files: fullFiles,
-        source_kind: fullFiles["reference.mx3"]?.trim() ? "mx3" : (version.source_kind ?? undefined),
+        source_kind: isSolver && fullFiles["reference.mx3"]?.trim() ? "mx3" : (version.source_kind ?? undefined),
         study_family: version.study_family ?? null,
         default_variants: version.default_variants,
         fidelity_diagnostics: liveTranslation?.diagnostics ?? version.fidelity_diagnostics,
@@ -865,27 +898,144 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         evidence_tier: version.evidence_tier,
         execution_adapter: version.execution_adapter,
         requested_lane: version.requested_lane,
+        repo_suite_key: version.repo_suite_key,
         watch_paths: version.watch_paths,
-      });
+      };
+      const res = await testlabApi.createScenarioVersion(scenario.scenario_id, payload, submissionKey(payload));
       setDirtyFiles({});
       setAssertionsDirty(false);
-      setStatusMessage(`Zapisano nową rewizję pakietu: ${res.latest_version_id}`);
-      props.onVersionCreated(res, res.latest_version_id);
-      return res.latest_version_id;
+      props.onDirtyChange?.(false);
+      setStatusMessage(`Zapisano wersję ${res.version.version_id}.`);
+      props.onVersionCreated(res.scenario, res.version.version_id);
+      return res.version.version_id;
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
       return null;
     } finally {
       setSavingVersion(false);
+      props.onBusyChange?.(false);
     }
   };
 
   const comparableCount = liveTranslation?.extracted_expects.filter(ex => !mx3ComparisonIssue(ex)).length ?? 0;
   const hasAnyUnsaved = assertionsDirty || Object.values(dirtyFiles).some(Boolean);
-  const scenarioRuns = props.recentRuns.filter((r) => r.scenario_id === scenario.scenario_id);
+  const changedVariants = supportsFemPreview && Object.entries(dirtyFiles)
+    .some(([path, dirty]) => dirty && path.startsWith("variants/"));
+  const scenarioRuns = props.studyRuns.runs;
+
+  const { onDirtyChange } = props;
+  useEffect(() => {
+    if (filesReady) onDirtyChange?.(hasAnyUnsaved);
+  }, [filesReady, hasAnyUnsaved, onDirtyChange]);
+
+  const fileWarning = fileError && (
+    <div className="tl-alert tl-definition-notice" role="alert">
+      <span>Nie udało się odczytać plików. {fileError}</span>
+      <button type="button" className="fm-button fm-button--secondary"
+        onClick={() => filesReady ? setRetryRead(n => n + 1) : setReloadTick(n => n + 1)}>
+        Spróbuj ponownie
+      </button>
+    </div>
+  );
+
+  if (!filesReady) {
+    return (
+      <div className="tl-definition-workspace" data-testid="study-definition-tab">
+        {fileWarning || <p role="status" className="tl-surface-card__subtitle">Wczytywanie plików scenariusza…</p>}
+      </div>
+    );
+  }
+
+  const discardChanges = () => setConfirmation({
+    title: "Odrzucić wszystkie zmiany?",
+    message: "Edytor przywróci zapisane pliki i kryteria tej wersji.",
+    confirmLabel: "Odrzuć zmiany",
+    apply: () => {
+      invalidateTranslation();
+      onDraftScriptsChangeRef.current?.(null);
+      onDirtyChange?.(false);
+      skipDraftHydrateOnReloadRef.current = true;
+      setReloadTick(n => n + 1);
+    },
+  });
+  const saveButton = (
+    <button type="button" className={`fm-button fm-button--${hasAnyUnsaved ? "primary" : "secondary"}`}
+      disabled={saveBlocked || !hasAnyUnsaved}
+      onClick={() => void handleSaveNewVersion()}
+      data-testid="definition-save-new-version-btn">
+      <Save size={13} aria-hidden="true" />
+      {savingVersion ? "Zapisywanie…" : `Zapisz jako v${scenario.latest_version_number + 1}`}
+    </button>
+  );
+  const discardButton = hasAnyUnsaved && (
+    <button type="button" className="fm-button fm-button--ghost" disabled={savingVersion}
+      onClick={discardChanges} data-testid="definition-discard-changes">
+      <RotateCcw size={12} aria-hidden="true" />
+      Odrzuć zmiany
+    </button>
+  );
+  const variantsButton = isSolver && props.onProceedToVariants && (
+    <button type="button" className="fm-button fm-button--secondary"
+      onClick={props.onProceedToVariants} data-testid="def-proceed-variants-btn">
+      Warianty
+      <ArrowRight size={13} aria-hidden="true" />
+    </button>
+  );
 
   return (
-    <div className="tl-definition-workspace" data-testid="study-definition-tab">
+    <div className="tl-definition-workspace" data-testid="study-definition-tab" aria-busy={savingVersion}>
+      <ConfirmDialog
+        open={!readOnly && confirmation !== null}
+        title={confirmation?.title ?? ""}
+        message={confirmation?.message ?? ""}
+        confirmLabel={confirmation?.confirmLabel}
+        destructive
+        onCancel={() => setConfirmation(null)}
+        onConfirm={() => {
+          confirmation?.apply();
+          setConfirmation(null);
+        }}
+      />
+      {fileWarning}
+      {!readOnly && entrypointMissing && (
+        <div className="tl-alert tl-definition-notice" role="alert">
+          <span>Uzupełnij kod w pliku <code>{version.entrypoint}</code>, aby zapisać tę wersję.</span>
+          <button type="button" className="fm-button fm-button--secondary" onClick={() => {
+            setActiveFile(version.entrypoint);
+            setEditorLayout("files");
+            props.onSelectStudyFocus?.({ kind: "file", path: version.entrypoint });
+          }}>Otwórz plik</button>
+        </div>
+      )}
+      {!readOnly && props.planDirty && (
+        <div className="tl-alert tl-alert--info" role="status">
+          Warianty mają niezapisane zmiany. Zapisz cały plan razem ze skryptami w sekcji „Warianty”.
+          <button type="button" className="fm-button fm-button--secondary" onClick={props.onProceedToVariants}>
+            Przejdź do wariantów
+          </button>
+        </div>
+      )}
+      {!readOnly && sourceCriteriaStale && (
+        <div className="tl-fidelity-banner tl-fidelity-banner--warn tl-definition-notice"
+          data-testid="definition-stale-criteria" role="status">
+          <span>
+            <strong>Kryteria wymagają odświeżenia.</strong>{" "}
+            Zmieniono <code>reference.mx3</code>. Zachowamy dopasowane tolerancje i bieżący kod <code>{version.entrypoint}</code>.
+          </span>
+          <button type="button" className="fm-button fm-button--secondary"
+            disabled={translating || savingVersion}
+            data-testid="definition-refresh-criteria"
+            onClick={() => void handleTranslateMx3(false)}>
+            <RefreshCw size={13} aria-hidden="true" />
+            {translating ? "Odświeżanie…" : "Odśwież kryteria"}
+          </button>
+        </div>
+      )}
+      {!readOnly && changedVariants && (
+        <div className="tl-fidelity-banner tl-fidelity-banner--warn" role="status">
+          Generowanie wariantów zastępuje pliki w <code>variants/</code>. Zapisz tutaj nową wersję lub przenieś zmiany do edytora wariantów.
+        </div>
+      )}
       {errorMessage ? (
         <div className="tl-alert tl-alert--danger" role="alert">
           {errorMessage}
@@ -897,67 +1047,40 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         </div>
       ) : null}
 
-      {/* Compact Sticky Unsaved Changes Strip when focused on Oracle or Criteria */}
-      {hasAnyUnsaved && (props.sectionMode === "oracle" || props.sectionMode === "criteria") ? (
+      {!readOnly && isSolver && hasAnyUnsaved && (props.sectionMode === "oracle" || props.sectionMode === "criteria") ? (
         <div className="tl-unsaved-strip" data-testid="definition-unsaved-strip">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <span className="tl-pill tl-pill--warn">Niezapisane zmiany w kryteriach / skryptach</span>
-            <span style={{ fontSize: 12, color: "var(--fm-text-secondary)" }}>
-              Zapisz jako <code>v{scenario.latest_version_number + 1}</code> przed uruchomieniem nowej kampanii.
-            </span>
-          </div>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="fm-button fm-button--primary"
-              style={{ fontSize: 12, paddingInline: 12 }}
-              disabled={savingVersion}
-              onClick={() => void handleSaveNewVersion()}
-              data-testid="definition-save-new-version-btn"
-            >
-              <Save size={13} aria-hidden="true" />
-              <span>
-                {savingVersion ? "Zapisywanie…" : `Zapisz jako v${scenario.latest_version_number + 1}`}
-              </span>
-            </button>
-            {props.onProceedToVariants ? (
-              <button
-                type="button"
-                className="fm-button fm-button--secondary"
-                style={{ fontSize: 12, paddingInline: 10 }}
-                onClick={props.onProceedToVariants}
-              >
-                <span>Dalej: Warianty</span>
-                <ArrowRight size={12} aria-hidden="true" />
-              </button>
-            ) : null}
+          <span className="tl-pill tl-pill--warn">Niezapisane zmiany</span>
+          <div className="tl-definition-actions">
+            {discardButton}
+            {saveButton}
+            {variantsButton}
           </div>
         </div>
       ) : null}
 
       {/* Side-by-Side Translator & Multi-File Script Editor */}
-      {(!props.sectionMode || props.sectionMode === "all" || props.sectionMode === "scripts") ? (
-      <div className="tl-surface-card">
+      {showScripts ? (
+      <div className="tl-surface-card" inert={savingVersion}>
         <div className="tl-surface-card__header" style={{ marginBottom: 10 }}>
           <div>
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <FileCode2 size={15} style={{ color: "var(--fm-hue-physics)" }} aria-hidden="true" />
               <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
-                {hasMx3File
-                  ? "Skrypt MuMax3 (.mx3) i translacja na Fullmaga (scenario.py)"
-                  : `Skrypt badania (${version.entrypoint}) i pliki pakietu`}
+                {!isSolver ? "Test Playwright" : hasMx3File ? "MuMax3 i Fullmag" : "Skrypt badania"}
               </h3>
               {hasAnyUnsaved ? (
                 <span className="tl-pill tl-pill--warn">Niezapisane zmiany</span>
               ) : null}
             </div>
             <p className="tl-surface-card__subtitle" style={{ marginTop: 2 }}>
-              {hasMx3File
-                ? "Edytuj reference.mx3 i kliknij „Parsuj .mx3 → Fullmag”, aby odświeżyć skrypt bazowy Fullmaga, a następnie w zakładce 2 wygeneruj warianty FDM/FEM i uruchom kampanię."
-                : "Bezpośredni podgląd i edycja skryptu bazowego. Warianty FDM/FEM i Airbox konfigurujesz w zakładce „2. Warianty FDM/FEM i start”."}
+              {readOnly ? <>Podgląd plików na podstawie wersji v{version.version_number}.</> : !isSolver
+                ? <>Sprawdź, czy <code>test.step</code> i <code>lab.check</code> używają identyfikatorów z zakładki „Kroki i asercje”.</>
+                : hasMx3File
+                  ? <>Translacja z <code>reference.mx3</code> zastąpi kod <code>{version.entrypoint}</code> i odświeży kryteria.</>
+                  : <>Edytuj <code>{version.entrypoint}</code> i pozostałe pliki scenariusza.</>}
             </p>
           </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          {!readOnly && <div className="tl-definition-actions">
             {hasMx3File ? (
               <>
                 <button
@@ -980,7 +1103,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                     type="button"
                     className="fm-button fm-button--ghost"
                     style={{ fontSize: 12 }}
-                    onClick={handleDetachDraftMx3}
+                    onClick={() => setConfirmation({
+                      title: "Usunąć dołączony skrypt MuMax3?",
+                      message: "Edytor usunie szkic reference.mx3 i pobrane z niego kryteria.",
+                      confirmLabel: "Usuń szkic",
+                      apply: handleDetachDraftMx3,
+                    })}
                     data-testid="def-detach-mx3-btn"
                   >
                     <Trash2 size={12} aria-hidden="true" />
@@ -988,7 +1116,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   </button>
                 ) : null}
               </>
-            ) : (
+            ) : isSolver ? (
               <button
                 type="button"
                 className="fm-button fm-button--secondary"
@@ -998,57 +1126,17 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 data-testid="def-attach-mx3-btn"
               >
                 <Plus size={13} aria-hidden="true" />
-                <span>Dołącz / porównaj z MuMax3 (.mx3)</span>
-              </button>
-            )}
-            {hasAnyUnsaved ? (
-              <button
-                type="button"
-                className="fm-button fm-button--ghost"
-                style={{ fontSize: 12 }}
-                onClick={() => {
-                  invalidateTranslation();
-                  onDraftScriptsChangeRef.current?.(null);
-                  skipDraftHydrateOnReloadRef.current = true;
-                  setReloadTick((n) => n + 1);
-                }}
-              >
-                <RotateCcw size={12} aria-hidden="true" />
-                <span>Cofnij</span>
+                <span>Dołącz skrypt MuMax3</span>
               </button>
             ) : null}
-            <button
-              type="button"
-              className="fm-button fm-button--secondary"
-              style={{ fontSize: 12, paddingInline: 12 }}
-              disabled={savingVersion || !hasAnyUnsaved}
-              onClick={() => void handleSaveNewVersion()}
-              data-testid="definition-save-new-version-btn"
-            >
-              <Save size={13} aria-hidden="true" />
-              <span>
-                {savingVersion
-                  ? "Zapisywanie…"
-                  : `Zapisz jako v${scenario.latest_version_number + 1}`}
-              </span>
-            </button>
-            {props.onProceedToVariants ? (
-              <button
-                type="button"
-                className="fm-button fm-button--primary"
-                style={{ fontSize: 12, paddingInline: 12 }}
-                onClick={props.onProceedToVariants}
-                data-testid="def-proceed-variants-btn"
-              >
-                <span>Dalej: Warianty FDM/FEM i start</span>
-                <ArrowRight size={13} aria-hidden="true" />
-              </button>
-            ) : null}
-          </div>
+            {discardButton}
+            {saveButton}
+            {variantsButton}
+          </div>}
         </div>
 
         {/* Translation summary & fidelity diagnostics right above editors */}
-        {liveTranslation ? (
+        {!readOnly && isSolver && liveTranslation ? (
           <div
             className={`tl-fidelity-banner ${
               liveTranslation.diagnostics.length > 0 ? "tl-fidelity-banner--warn" : ""
@@ -1058,11 +1146,11 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           >
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <strong>Wynik translacji .mx3 → Fullmag:</strong>
-                <span className="tl-pill tl-pill--solver">Etapów: {liveTranslation.stages_detected}</span>
+                <strong>Analiza pliku .mx3</strong>
+                <span className="tl-pill tl-pill--solver">Etapy · {liveTranslation.stages_detected}</span>
                 {liveTranslation.detected_grid ? (
                   <span className="tl-pill tl-pill--mono">
-                    Siatka: {liveTranslation.detected_grid.join("×")}
+                    Siatka · {liveTranslation.detected_grid.join("×")}
                   </span>
                 ) : null}
                 <span
@@ -1071,12 +1159,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   }`}
                 >
                   {liveTranslation.diagnostics.length > 0
-                    ? `Uwagi wierności: ${liveTranslation.diagnostics.length}`
-                    : "Czysta translacja 1:1"}
+                    ? `Uwagi · ${liveTranslation.diagnostics.length}`
+                    : "Bez uwag importera"}
                 </span>
                 {liveTranslation.extracted_expects.length > 0 ? (
                   <span className="tl-pill" data-testid="def-extracted-expects-pill">
-                    Wykryte: {liveTranslation.extracted_expects.length} · porównywalne: {comparableCount}
+                    Porównywalne kryteria · {comparableCount} z {liveTranslation.extracted_expects.length}
                   </span>
                 ) : null}
               </div>
@@ -1090,7 +1178,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                     data-testid="def-undo-translation-btn"
                   >
                     <RotateCcw size={11} aria-hidden="true" />
-                    <span>Cofnij translację skryptu i kryteriów</span>
+                    <span>Cofnij ostatnią aktualizację</span>
                   </button>
                 ) : null}
                 {comparableCount > 0 ? (
@@ -1101,7 +1189,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                     onClick={handleApplyExtractedExpects}
                     data-testid="def-reapply-expects-btn"
                   >
-                    Ponownie zastosuj porównywalne kryteria ({comparableCount})
+                    Zastosuj kryteria ({comparableCount})
                   </button>
                 ) : null}
               </div>
@@ -1121,59 +1209,20 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           </div>
         ) : null}
 
-        {/* Layout switch: Side-by-side comparison vs All Package Files */}
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            flexWrap: "wrap",
-            gap: 8,
-            marginBottom: 8,
-          }}
-        >
-          {canSplitCompare ? (
-            <div className="tl-segmented" role="group" aria-label="Tryb widoku plików">
-              <button
-                type="button"
-                className="tl-segmented__btn"
-                aria-pressed={editorLayout === "split"}
-                onClick={() => setEditorLayout("split")}
-                data-testid="def-layout-split"
-              >
-                <Columns2 size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} aria-hidden="true" />
-                {hasMx3File ? "Obok siebie (.mx3 ↔ Fullmag)" : "Porównaj obok siebie"}
-              </button>
-              <button
-                type="button"
-                className="tl-segmented__btn"
-                aria-pressed={editorLayout === "files"}
-                onClick={() => setEditorLayout("files")}
-                data-testid="def-layout-files"
-              >
-                <Files size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} aria-hidden="true" />
-                Wszystkie pliki pakietu ({effectiveFiles.length})
-              </button>
-            </div>
-          ) : (
-            <div className="tl-variant-script-tabs" role="tablist" aria-label="Pliki pakietu badania" style={{ marginBottom: 0 }}>
-              {effectiveFiles.map((relPath) => (
-                <button
-                  key={relPath}
-                  type="button"
-                  role="tab"
-                  aria-selected={activeFile === relPath}
-                  className="tl-center-tab"
-                  onClick={() => setActiveFile(relPath)}
-                  data-testid={`def-file-tab-${relPath}`}
-                >
-                  <span className="tl-mono">{relPath}</span>
-                  {dirtyFiles[relPath] ? <span className="tl-pill tl-pill--warn">●</span> : null}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
+        {canSplitCompare && (
+          <div className="tl-segmented tl-definition-layout" role="group" aria-label="Tryb widoku plików">
+            <button type="button" className="tl-segmented__btn" aria-pressed={editorLayout === "files"}
+              onClick={() => setEditorLayout("files")} data-testid="def-layout-files">
+              <Files size={13} aria-hidden="true" />
+              Pliki ({effectiveFiles.length})
+            </button>
+            <button type="button" className="tl-segmented__btn" aria-pressed={editorLayout === "split"}
+              onClick={() => setEditorLayout("split")} data-testid="def-layout-split">
+              <Columns2 size={13} aria-hidden="true" />
+              Porównaj pliki
+            </button>
+          </div>
+        )}
 
         {canSplitCompare && editorLayout === "split" ? (
           <div className="tl-split-editor" data-testid="def-split-editor">
@@ -1195,7 +1244,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   </select>
                 ) : (
                   <span className="tl-label" style={{ margin: 0 }}>
-                    {comparePair.leftKey === "reference.mx3" ? (
+                    {isSolver && comparePair.leftKey === "reference.mx3" ? (
                       <>
                         Oryginał MuMax3 (<code>reference.mx3</code>)
                       </>
@@ -1208,6 +1257,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 )}
               </div>
               <FullmagCodeEditor
+                key={comparePair.leftKey}
                 id="def-left-editor"
                 language={
                   comparePair.leftKey === FEM_AUTOMESH_PREVIEW_KEY
@@ -1227,10 +1277,11 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                       : null
                 }
                 readOnly={
+                  readOnly || savingVersion || fileContents[comparePair.leftKey] === undefined ||
                   comparePair.leftKey === "scenario.yaml" ||
                   comparePair.leftKey === FEM_AUTOMESH_PREVIEW_KEY
                 }
-                ariaLabel={`Zawartość pliku ${comparePair.leftKey}`}
+                ariaLabel={comparePair.leftKey === FEM_AUTOMESH_PREVIEW_KEY ? "Podgląd wariantu FEM" : `Zawartość pliku ${comparePair.leftKey}`}
                 value={
                   comparePair.leftKey === FEM_AUTOMESH_PREVIEW_KEY
                     ? femPreview.text
@@ -1305,6 +1356,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 ) : null}
               </div>
               <FullmagCodeEditor
+                key={comparePair.rightKey}
                 id="def-right-editor"
                 language={
                   comparePair.rightKey === FEM_AUTOMESH_PREVIEW_KEY
@@ -1324,10 +1376,11 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                       : null
                 }
                 readOnly={
+                  readOnly || savingVersion || fileContents[comparePair.rightKey] === undefined ||
                   comparePair.rightKey === "scenario.yaml" ||
                   comparePair.rightKey === FEM_AUTOMESH_PREVIEW_KEY
                 }
-                ariaLabel={`Zawartość pliku ${comparePair.rightKey}`}
+                ariaLabel={comparePair.rightKey === FEM_AUTOMESH_PREVIEW_KEY ? "Podgląd wariantu FEM" : `Zawartość pliku ${comparePair.rightKey}`}
                 value={
                   comparePair.rightKey === FEM_AUTOMESH_PREVIEW_KEY
                     ? femPreview.text
@@ -1346,34 +1399,53 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           </div>
         ) : (
           <>
-            {canSplitCompare ? (
-              <div className="tl-variant-script-tabs" role="tablist" aria-label="Pliki pakietu badania">
-                {effectiveFiles.map((relPath) => (
-                  <button
-                    key={relPath}
-                    type="button"
-                    role="tab"
-                    aria-selected={activeFile === relPath}
-                    className="tl-center-tab"
-                    onClick={() => setActiveFile(relPath)}
-                    data-testid={`def-file-tab-${relPath}`}
-                  >
-                    <span className="tl-mono">{relPath}</span>
-                    {dirtyFiles[relPath] ? <span className="tl-pill tl-pill--warn">●</span> : null}
-                  </button>
-                ))}
-              </div>
-            ) : null}
+            <div className="tl-variant-script-tabs" role="tablist" aria-label="Pliki scenariusza">
+              {effectiveFiles.map((relPath, index) => (
+                <button
+                  key={relPath}
+                  type="button"
+                  role="tab"
+                  id={`${fileTabsId}-tab-${index}`}
+                  ref={activeFile === relPath ? activeFileTab : null}
+                  aria-selected={activeFile === relPath}
+                  aria-controls={`${fileTabsId}-panel`}
+                  tabIndex={activeFile === relPath ? 0 : -1}
+                  className="tl-center-tab"
+                  onClick={() => {
+                    setActiveFile(relPath);
+                    props.onSelectStudyFocus?.({ kind: "file", path: relPath });
+                  }}
+                  onKeyDown={event => {
+                    const tabs = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+                    if (!tabs?.length) return;
+                    const next = event.key === "ArrowRight" ? (index + 1) % tabs.length
+                      : event.key === "ArrowLeft" ? (index - 1 + tabs.length) % tabs.length
+                      : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : null;
+                    if (next === null) return;
+                    event.preventDefault();
+                    tabs[next]?.focus();
+                    tabs[next]?.click();
+                  }}
+                  data-testid={`def-file-tab-${relPath}`}
+                >
+                  <span className="tl-mono">{relPath}</span>
+                  {dirtyFiles[relPath] && <span className="tl-pill tl-pill--warn">Zmieniony</span>}
+                </button>
+              ))}
+            </div>
 
-            <div style={{ marginTop: 8 }}>
-              {loadingFile && fileContents[activeFile] === undefined ? (
-                <p style={{ fontSize: 12, color: "var(--fm-text-secondary)" }}>Wczytywanie pliku…</p>
+            <div role="tabpanel" className="tl-definition-file-panel"
+              id={`${fileTabsId}-panel`}
+              aria-labelledby={`${fileTabsId}-tab-${effectiveFiles.indexOf(activeFile)}`}>
+              {fileContents[activeFile] === undefined ? (
+                !fileError && <p className="tl-surface-card__subtitle" role="status">Wczytywanie pliku…</p>
               ) : (
                 <FullmagCodeEditor
+                  key={activeFile}
                   language={inferEditorLanguageFromFilename(activeFile)}
                   fileLabel={activeFile}
                   statusBadge={dirtyFiles[activeFile] ? "zmieniony" : null}
-                  readOnly={activeFile === "scenario.yaml"}
+                  readOnly={readOnly || savingVersion || activeFile === "scenario.yaml"}
                   ariaLabel={`Zawartość pliku ${activeFile}`}
                   value={fileContents[activeFile] ?? ""}
                   onChange={handleEditActiveFile}
@@ -1384,7 +1456,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               )}
               {activeFile === "scenario.yaml" ? (
                 <p style={{ margin: "4px 0 0", fontSize: 11, color: "var(--fm-text-muted)" }}>
-                  Plik <code>scenario.yaml</code> jest generowany automatycznie z poniższej tabeli kryteriów.
+                  Plik <code>scenario.yaml</code> powstaje automatycznie przy zapisie wersji.
                 </p>
               ) : null}
             </div>
@@ -1394,7 +1466,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       ) : null}
 
       {/* Quick Context Footer when in focused Scripts view */}
-      {props.sectionMode === "scripts" && props.onSelectStudyFocus ? (
+      {isSolver && props.sectionMode === "scripts" && props.onSelectStudyFocus ? (
         <div className="tl-studio-quick-links">
           {hasMx3File ? (
             <button
@@ -1408,7 +1480,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 <span>
                   {oracleRef?.found
                     ? `Gotowy (OVF ${oracleRef.ovf_summary?.grid_nodes.join("×") ?? "OK"})`
-                    : "Uruchom MuMax3, aby wyznaczyć wartości końcowe"}
+                    : readOnly ? "Sprawdź zapisany wzorzec" : "Uruchom MuMax3, aby wyznaczyć wartości końcowe"}
                 </span>
               </div>
               <ArrowRight size={13} aria-hidden="true" />
@@ -1422,7 +1494,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
             <CheckCircle2 size={15} style={{ color: "var(--fm-success, #a6e3a1)" }} aria-hidden="true" />
             <div>
               <strong>Kryteria i tolerancje ({assertionRows.length})</strong>
-              <span>Wartości oczekiwane, tolerancje atol/rtol oraz symulacja dry-run</span>
+              <span>{readOnly ? "Zobacz oczekiwane wartości" : "Oceń wyniki zapisanej próby bez ponownego uruchamiania obliczeń"}</span>
             </div>
             <ArrowRight size={13} aria-hidden="true" />
           </button>
@@ -1431,7 +1503,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
 
       {/* MuMax3 Oracle Calibration & Reference Card (when reference.mx3 is present) */}
       {hasMx3File && (!props.sectionMode || props.sectionMode === "all" || props.sectionMode === "oracle") ? (
-        <div className="tl-surface-card" data-testid="definition-oracle-calibration-card">
+        <div className="tl-surface-card" inert={savingVersion} data-testid="definition-oracle-calibration-card">
           <div className="tl-surface-card__header" style={{ marginBottom: 8 }}>
             <div>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -1450,20 +1522,20 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 ) : (
                   <span className="tl-pill">
                     {loadingOracleRef ? "Sprawdzanie…" : !oracleScriptSha && dirtyFiles["reference.mx3"]
-                      ? "Zmodyfikowany skrypt — uruchom kalibrację tej wersji" : "Brak zapisanego wyniku dla bieżącego .mx3"}
+                      ? "Uruchom kalibrację zmienionego skryptu" : "Brak zapisanego wyniku dla bieżącego .mx3"}
                   </span>
                 )}
               </div>
               <p className="tl-surface-card__subtitle" style={{ marginTop: 2 }}>
                 {oracleRef?.found ? (
                   <>
-                    Wartości: <code>observables.json</code>
+                    Wartości z <code>observables.json</code>
                     {oracleRef.ovf_summary
                       ? ` · OVF: ${oracleRef.ovf_summary.file} (${oracleRef.ovf_summary.grid_nodes.join("×")}, ${oracleRef.ovf_summary.format})`
                       : ""}
                     {oracleRef.lab_run_id ? ` · bieg ${oracleRef.lab_run_id}` : ""}
                   </>
-                ) : (
+                ) : readOnly ? null : (
                   "Nie znasz wartości oczekiwanych? Uruchom samo MuMax3, aby automatycznie zmierzyć końcowe m.average() z pliku .ovf oraz energie, a następnie użyj ich jako wzorzec dla Fullmaga."
                 )}
               </p>
@@ -1472,17 +1544,17 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   Wykryto geometrię z maską (aktywne komórki:{" "}
                   {(oracleRef.ovf_summary.active_fraction * 100).toFixed(1)}%). Kanoniczne{" "}
                   <code>mx_final/my_final/mz_final</code> odpowiadają średniej po aktywnych komórkach
-                  magnetycznych (zgodnej z Fullmagiem); pełna średnia siatki z próżnią jest zapisana pod{" "}
+                  magnetycznych zgodnie z konwencją Fullmaga. Pełną średnią siatki z próżnią znajdziesz pod{" "}
                   <code>ovf_grid_*</code>.
                 </p>
               ) : null}
             </div>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {!readOnly && <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
               <button
                 type="button"
                 className="fm-button fm-button--primary"
                 style={{ fontSize: 12, paddingInline: 11 }}
-                disabled={!mx3Source?.trim() || runningOracleCalibration || savingVersion || Boolean(oracleRef?.inflight_run)}
+                disabled={!mx3Source?.trim() || runningOracleCalibration || saveBlocked || Boolean(oracleRef?.inflight_run)}
                 onClick={() => void handleRunMumaxCalibration(Boolean(oracleRef?.found))}
                 data-testid="definition-run-mumax-calibration-btn"
               >
@@ -1497,7 +1569,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                     : "Uruchom MuMax3, aby wyznaczyć wartości końcowe"}
                 </span>
               </button>
-            </div>
+            </div>}
           </div>
 
           {oracleRef?.found ? (
@@ -1508,7 +1580,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 ).map((item) => {
                   const val = oracleRef.observables[item.field]!;
                   const isZeroEnergy = item.isEnergy && Math.abs(val) <= 1e-30;
-                  const checked = selectedCalibFields.includes(item.field);
+                  const checked = !readOnly && selectedCalibFields.includes(item.field);
                   return (
                     <label
                       key={item.field}
@@ -1521,15 +1593,15 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                         border: "1px solid var(--fm-border-subtle)",
                         background: checked ? "var(--fm-bg-selected)" : "var(--fm-field-bg)",
                         fontSize: 11.5,
-                        cursor: "pointer",
+                        cursor: readOnly ? "text" : "pointer",
                       }}
                     >
-                      <input
+                      {!readOnly && <input
                         type="checkbox"
                         checked={checked}
                         onChange={() => handleToggleCalibField(item.field)}
                         data-testid={`calib-check-${item.field}`}
-                      />
+                      />}
                       <code style={{ fontWeight: 600 }}>{item.field}</code>
                       <span className="tl-mono">
                         = {formatScientific(val, 5)} {item.unit !== "1" ? item.unit : ""}
@@ -1543,7 +1615,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   );
                 })}
               </div>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              {!readOnly && <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                 <button
                   type="button"
                   className="fm-button fm-button--secondary"
@@ -1565,26 +1637,27 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   Zamroź wybrane ({selectedCalibFields.length}) jako stałe wartości (numeric.close)
                 </button>
                 {!freezeArtifact ? <span className="tl-field-help">Zamrożenie wymaga potwierdzonego pliku observables.json tej próby.</span> : null}
-              </div>
+              </div>}
             </div>
           ) : null}
         </div>
       ) : null}
 
       {/* Explicit Expected Values & Tolerances Table + Dry-run Evaluator */}
-      {(!props.sectionMode || props.sectionMode === "all" || props.sectionMode === "criteria") ? (
-      <div className="tl-surface-card">
+      {(!readOnly || assertionsDirty) && isSolver && (!props.sectionMode || props.sectionMode === "all" || props.sectionMode === "criteria") ? (
+      <div className="tl-surface-card" inert={savingVersion}>
         <div className="tl-surface-card__header" style={{ marginBottom: 10 }}>
           <div>
             <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
               Oczekiwane wyniki, wzorce i tolerancje ({assertionRows.length})
             </h3>
             <p className="tl-surface-card__subtitle" style={{ marginTop: 2 }}>
-              Wybierz dla każdego kryterium stałą wartość (<code>numeric.close</code>) albo dynamiczny
-              wzorzec z <strong>MuMax3 Oracle</strong> (<code>parity.close</code>) oraz tolerancje (<code>atol</code> / <code>rtol</code>).
+              {readOnly ? "Niezapisane kryteria. Możesz zaznaczyć i skopiować wartości ze szkicu." : (
+                <>Porównaj wartości z wynikiem odniesienia. Ustaw tolerancję bezwzględną (<code>atol</code>) i względną (<code>rtol</code>).</>
+              )}
             </p>
           </div>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+          {!readOnly && <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
             {hasMx3File ? (
               <>
                 <button
@@ -1629,7 +1702,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               <Plus size={12} aria-hidden="true" />
               <span>Dodaj stałe kryterium</span>
             </button>
-          </div>
+          </div>}
         </div>
 
         <div className="tl-table-scroll tl-criteria-table-wrap" tabIndex={0} role="region" aria-label="Tabela asercji i wartości oczekiwanych">
@@ -1637,13 +1710,13 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
             <thead>
               <tr>
                 <th scope="col" className="tl-crit-col-id">ID</th>
-                <th scope="col" className="tl-crit-col-source">Źródło / Rodzaj</th>
-                <th scope="col" className="tl-crit-col-field">Artefakt : Obserwabla</th>
-                <th scope="col" className="tl-crit-col-expected">Oczekiwana wartość / Baza</th>
+                <th scope="col" className="tl-crit-col-source">Źródło</th>
+                <th scope="col" className="tl-crit-col-field">Plik i pole wyniku</th>
+                <th scope="col" className="tl-crit-col-expected">Wartość lub wzorzec</th>
                 <th scope="col" className="tl-crit-col-tol">atol</th>
                 <th scope="col" className="tl-crit-col-tol">rtol</th>
                 <th scope="col" className="tl-crit-col-unit">Jedn.</th>
-                <th scope="col" className="tl-crit-col-act" aria-label="Akcje" />
+                {!readOnly && <th scope="col" className="tl-crit-col-act" aria-label="Akcje" />}
               </tr>
             </thead>
             <tbody>
@@ -1653,11 +1726,14 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 const oracleObservedVal = baseline === "oracle_mumax3"
                   ? oracleRef?.observables[row.referenceField || row.field] : undefined;
                 return (
-                <tr key={`${row.assertion_id}-${idx}`}>
+                <tr key={row.rowKey}>
                   <td data-label="ID" className="tl-crit-col-id">
                     <input
+                      readOnly={readOnly}
                       className="tl-input tl-input--mono"
                       style={{ height: 30, fontSize: 12 }}
+                      id={`${fileTabsId}-criterion-${row.rowKey}`}
+                      aria-label={`ID kryterium ${idx + 1}`}
                       value={row.assertion_id}
                       disabled={row.kind !== "numeric.close" && row.kind !== "parity.close"}
                       onChange={(e) => handleUpdateAssertion(idx, { assertion_id: e.target.value })}
@@ -1666,6 +1742,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   <td data-label="Źródło" className="tl-crit-col-source">
                     {hasMx3File && (row.kind === "numeric.close" || row.kind === "parity.close") ? (
                       <select
+                        disabled={readOnly}
                         className="tl-select"
                         style={{ height: 30, fontSize: 12 }}
                         aria-label={`Źródło wartości oczekiwanej dla ${row.assertion_id}`}
@@ -1686,35 +1763,41 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                       <span className="tl-pill tl-pill--mono">{row.kind}</span>
                     )}
                   </td>
-                  <td data-label="Artefakt : Obserwabla" className="tl-crit-col-field">
+                  <td data-label="Plik i pole wyniku" className="tl-crit-col-field">
                     {row.kind === "numeric.close" || row.kind === "parity.close" ? (
                       <div className="tl-crit-artifact-pair">
                         <input
+                          readOnly={readOnly}
                           className="tl-input tl-input--mono"
                           style={{ height: 30, fontSize: 12 }}
+                          aria-label={`Plik wyniku dla kryterium ${idx + 1}`}
                           value={row.artifact}
                           onChange={(e) => handleUpdateAssertion(idx, { artifact: e.target.value })}
                         />
                         <input
+                          readOnly={readOnly}
                           className="tl-input tl-input--mono"
                           style={{ height: 30, fontSize: 12 }}
+                          aria-label={`Pole wyniku dla kryterium ${idx + 1}`}
                           value={row.field}
                           onChange={(e) => handleUpdateAssertion(idx, { field: e.target.value })}
                         />
                       </div>
                     ) : (
                       <span style={{ fontSize: 12, color: "var(--fm-text-secondary)" }}>
-                        {row.description || "Potwierdzenie wykonania bez cichego fallbacku"}
+                        {row.description || "Potwierdzenie wykonania solvera"}
                       </span>
                     )}
                   </td>
-                  <td data-label="Wartość / Baza" className="tl-crit-col-expected">
+                  <td data-label="Wartość lub wzorzec" className="tl-crit-col-expected">
                     {row.kind === "numeric.close" ? (
                       <div>
                         <input
+                          readOnly={readOnly}
                           className="tl-input tl-input--mono tl-input--numeric"
                           style={{ height: 30, fontSize: 12 }}
                           placeholder={row.referenceSha256 ? `sha:${row.referenceSha256.slice(0, 6)}` : "np. 0"}
+                          aria-label={`Wartość oczekiwana dla kryterium ${idx + 1}`}
                           value={row.expectedValue}
                           onChange={(e) => handleUpdateAssertion(idx, { expectedValue: e.target.value })}
                           data-testid={`def-expected-val-${idx}`}
@@ -1734,6 +1817,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                             : otherBaseline === "baseline_variant" ? "Z wariantu bazowego" : otherBaseline === "analytical" ? "Ze wzorca analitycznego" : "Z MuMax3 Oracle"}
                         </span>
                         <input
+                          readOnly={readOnly}
                           className="tl-input tl-input--mono"
                           style={{ height: 24, fontSize: 11 }}
                           aria-label={`Pole bazowe dla ${row.assertion_id}`}
@@ -1750,8 +1834,10 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   <td data-label="atol" className="tl-crit-col-tol">
                     {row.kind === "numeric.close" || row.kind === "parity.close" ? (
                       <input
+                        readOnly={readOnly}
                         className="tl-input tl-input--mono tl-input--numeric"
                         style={{ height: 30, fontSize: 12 }}
+                        aria-label={`Tolerancja bezwzględna (atol) dla kryterium ${idx + 1}`}
                         value={row.atol}
                         onChange={(e) => handleUpdateAssertion(idx, { atol: e.target.value })}
                         data-testid={`def-atol-${idx}`}
@@ -1763,8 +1849,10 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   <td data-label="rtol" className="tl-crit-col-tol">
                     {row.kind === "numeric.close" || row.kind === "parity.close" ? (
                       <input
+                        readOnly={readOnly}
                         className="tl-input tl-input--mono tl-input--numeric"
                         style={{ height: 30, fontSize: 12 }}
+                        aria-label={`Tolerancja względna (rtol) dla kryterium ${idx + 1}`}
                         value={row.rtol}
                         onChange={(e) => handleUpdateAssertion(idx, { rtol: e.target.value })}
                       />
@@ -1775,8 +1863,10 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   <td data-label="Jedn." className="tl-crit-col-unit">
                     {row.kind === "numeric.close" || row.kind === "parity.close" ? (
                       <input
+                        readOnly={readOnly}
                         className="tl-input tl-input--mono"
                         style={{ height: 30, fontSize: 12 }}
+                        aria-label={`Jednostka dla kryterium ${idx + 1}`}
                         value={row.unit}
                         onChange={(e) => handleUpdateAssertion(idx, { unit: e.target.value })}
                       />
@@ -1784,19 +1874,24 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                       "—"
                     )}
                   </td>
-                  <td data-label="Akcje" className="tl-crit-col-act">
+                  {!readOnly && <td data-label="Akcje" className="tl-crit-col-act">
                     {row.kind === "numeric.close" || row.kind === "parity.close" ? (
                       <button
                         type="button"
                         className="fm-button fm-button--ghost"
                         style={{ padding: 4, minHeight: 28 }}
                         aria-label={`Usuń asercję ${row.assertion_id}`}
-                        onClick={() => handleRemoveAssertion(idx)}
+                        onClick={() => setConfirmation({
+                          title: "Usunąć kryterium?",
+                          message: `Scenariusz przestanie sprawdzać warunek „${row.assertion_id}”.`,
+                          confirmLabel: "Usuń kryterium",
+                          apply: () => handleRemoveAssertion(idx),
+                        })}
                       >
                         <Trash2 size={13} aria-hidden="true" />
                       </button>
                     ) : null}
-                  </td>
+                  </td>}
                 </tr>
                 );
               })}
@@ -1805,19 +1900,21 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         </div>
 
         {/* Dry-run Evaluator Bar */}
-        <div className="tl-dryrun-bar" data-testid="definition-dryrun-bar">
+        {!readOnly && <div className="tl-dryrun-bar" data-testid="definition-dryrun-bar">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <FlaskConical size={14} style={{ color: "var(--fm-hue-physics)" }} aria-hidden="true" />
-            <strong style={{ fontSize: 12 }}>Sprawdź zmienione kryterium na zapisanej próbie (dry-run):</strong>
+            <strong style={{ fontSize: 12 }}>Próba do oceny</strong>
             <select
               className="tl-select"
               style={{ width: "auto", minWidth: 200, height: 28, fontSize: 11.5 }}
               aria-label="Wybierz zapisane uruchomienie do symulacji kryteriów"
+              disabled={evaluatingDry || props.studyRuns.pending || !scenarioRuns.length}
               value={dryRunLabRunId}
               onChange={(e) => setDryRunLabRunId(e.target.value)}
             >
               {scenarioRuns.length === 0 ? (
-                <option value="">Brak zapisanych prób dla tego badania</option>
+                <option value="">{props.studyRuns.pending ? "Wczytywanie…" : props.studyRuns.error
+                  ? "Błąd odczytu prób" : "Brak prób tej wersji"}</option>
               ) : (
                 scenarioRuns.map((r) => (
                   <option key={r.lab_run_id} value={r.lab_run_id}>
@@ -1830,25 +1927,27 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               type="button"
               className="fm-button fm-button--secondary"
               style={{ fontSize: 11.5, paddingInline: 10 }}
-              disabled={!dryRunLabRunId || evaluatingDry}
+              disabled={!dryRunLabRunId || !scenarioRuns.length || props.studyRuns.pending || evaluatingDry || sourceCriteriaStale || savingVersion}
               onClick={() => void handleEvaluateDryRun()}
               data-testid="definition-run-dry-eval-btn"
             >
               <Play size={12} aria-hidden="true" />
-              <span>{evaluatingDry ? "Sprawdzanie…" : "Oceń bez ponownego uruchomienia"}</span>
+              <span>{evaluatingDry ? "Sprawdzanie…" : "Oceń kryteria"}</span>
             </button>
           </div>
 
+          <StudyRunPages page={props.studyRuns} />
+
           {dryResult ? (
-            <div style={{ marginTop: 10 }} data-testid="definition-dryrun-results">
+            <div className="tl-dryrun-results" role="status" data-testid="definition-dryrun-results">
               <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
                 {dryResult.would_pass ? (
                   <span className="tl-pill tl-pill--ok">
-                    <CheckCircle2 size={12} aria-hidden="true" /> Nowe kryterium ZALICZYŁOBY próbę {dryResult.lab_run_id}
+                    <CheckCircle2 size={12} aria-hidden="true" /> Kryteria są spełnione w próbie {dryResult.lab_run_id}
                   </span>
                 ) : (
                   <span className="tl-pill tl-pill--danger">
-                    <XCircle size={12} aria-hidden="true" /> Nowe kryterium ODRZUCIŁOBY próbę {dryResult.lab_run_id}
+                    <XCircle size={12} aria-hidden="true" /> Kryteria nie są spełnione w próbie {dryResult.lab_run_id}
                   </span>
                 )}
               </div>
@@ -1864,12 +1963,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               ))}
             </div>
           ) : null}
-        </div>
+        </div>}
       </div>
       ) : null}
 
       {/* Importer Fidelity Diagnostics History if present */}
-      {(!props.sectionMode || props.sectionMode === "all" || props.sectionMode === "scripts") &&
+      {isSolver && (!props.sectionMode || props.sectionMode === "all" || props.sectionMode === "scripts") &&
       version.fidelity_diagnostics &&
       version.fidelity_diagnostics.length > 0 ? (
         <div className="tl-surface-card">

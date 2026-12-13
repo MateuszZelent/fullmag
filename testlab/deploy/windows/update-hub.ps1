@@ -652,8 +652,12 @@ function Confirm-SwapDeadline([TimeSpan]$Elapsed) {
     if (-not $task -or -not $task.Settings.ExecutionTimeLimit) { return }
     $limit = [Xml.XmlConvert]::ToTimeSpan($task.Settings.ExecutionTimeLimit)
     # Reserve loopback + HTTPS for startup and rollback, Caddy recovery and four retried moves.
-    if ($limit -gt [TimeSpan]::Zero -and ($limit - $Elapsed).TotalSeconds -lt 300) {
-        throw "Task Scheduler leaves insufficient time to switch and roll back safely. The current Hub is still running."
+    $reserve = [TimeSpan]::FromMinutes(5)
+    $remaining = $limit - $Elapsed
+    if ($limit -gt [TimeSpan]::Zero -and $remaining -lt $reserve) {
+        $seconds = [Math]::Max(0.0, [Math]::Floor($remaining.TotalSeconds))
+        $hint = if ($limit -lt [TimeSpan]::FromMinutes(60)) { " Zalecany limit w Windows (ExecutionTimeLimit) to 60 min." } else { "" }
+        throw "Hub nadal pracuje. Do limitu zadania FullMagValid-Updater ($limit) pozostaje $seconds s. Podmiana wymaga $($reserve.TotalMinutes) min rezerwy na wycofanie zmian.$hint"
     }
 }
 
@@ -826,7 +830,7 @@ function Open-HubInstallLock([string]$RootPath) {
         # The portal records queued before asking Task Scheduler to start.
         $status = Read-JsonSafe (Join-Path $dir "update-status.json")
         if ($status -and $status.state -eq "queued" -and
-            ([DateTimeOffset]$status.started_at).AddMinutes(35) -gt [DateTimeOffset]::UtcNow) {
+            ([DateTimeOffset]$status.started_at).AddMinutes(65) -gt [DateTimeOffset]::UtcNow) {
             throw "A Hub update is already queued. Wait for it to finish before installing."
         }
         # Task names are machine-wide. A different DataRoot has a different lock.

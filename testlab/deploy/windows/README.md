@@ -63,6 +63,7 @@ Po jednorazowym uruchomieniu `install-hub.ps1` w górnym pasku Hubu (widoczne wy
   4. przenosi `app` do `app-prev` i `app-next` do `app`, uruchamia serwer i sprawdza w `/api/health` nazwę usługi, status, czas startu procesu i SHA wydania. API lokalne i HTTPS z konfiguracji Caddy muszą wskazywać ten sam nowy proces,
   5. **automatycznie wycofuje zmianę** po błędzie podmiany, uruchomienia lub weryfikacji. Status `rolled_back` oznacza, że poprzedni Hub ponownie odpowiada lokalnie i przez HTTPS.
 - **Automatyczna aktualizacja** uruchamia się po wykryciu zmian w `testlab/**` na docelowej gałęzi. Domyślnie czeka na pustą kolejkę, także na zakończenie uzgadniania wyników. Po instalacji nowego skryptu ponownie sprawdza kolejkę i ustawienia przed zatrzymaniem serwera. Jeśli w czasie budowania pojawi się zadanie, Hub działa dalej i może ponowić próbę po opróżnieniu kolejki. Po wycofaniu wersji Hub wymaga potwierdzonej zmiany w `testlab/**` także względem wycofanego commita. Przy braku pełnego porównania nadal można ponowić próbę ręcznie.
+- **Oczekiwanie na porównanie Git** oznacza, że Hub nie ma jeszcze pełnej listy zmian. Przy 300 plikach w odpowiedzi GitHub lista może być ucięta. Hub zleca wtedy porównanie stacji obsługującej `fast-rpc`. Jeśli nie uzyska wyniku, poprosi o niego ponownie przy synchronizacji Git ze stacji. Po wycofaniu wydania sprawdza również zmiany względem odrzuconej wersji. Do czasu potwierdzenia zmian automat czeka. Jeśli ten stan się utrzymuje, sprawdź usługę `fullmagvalid-provisioner` oraz dostępność obu commitów w lokalnym repozytorium stacji.
 - Z PowerShella można też wyzwolić aktualizację jednym poleceniem: `Start-ScheduledTask -TaskName "FullMagValid-Updater"`.
 
 ### Pierwsza aktualizacja po błędzie `ERR_MODULE_NOT_FOUND`
@@ -79,9 +80,17 @@ Invoke-RestMethod 'https://valid.fullmag.mzelent.pl:8443/api/health' | Select-Ob
 
 Po udanym wdrożeniu `state` ma wartość `succeeded`, a `hub_commit_sha` jest taki sam jak `target_sha`. Przy wycofaniu widoczny jest SHA przywróconej wersji. Podczas diagnostyki zachowaj `app-prev`, katalogi nieudanych prób w `staging` i kopie SQLite.
 
-### Przerwanie zadania podczas tworzenia kopii
+### Limit czasu aktualizacji w Windows
 
-Harmonogram ogranicza czas całej aktualizacji do 30 minut. Przed zatrzymaniem serwera aktualizator sprawdza, czy pozostało co najmniej pięć minut na podmianę, obie próby uruchomienia i ewentualny powrót. Hub rozlicza limit 35 minut na rozpoznanie przerwanej próby od jej początku, niezależnie od ostatniej zmiany etapu.
+Pełny instalator ustawia limit **60 minut** dla zadania `FullMagValid-Updater`. Zadania `FullMagValid-Backup` i `FullMagValid-WSL-Firewall` zachowują limit 30 minut. Aktualizacja z panelu odświeża skrypt, ale pozostawia ustawienia Harmonogramu zadań bez zmian.
+
+Przed zatrzymaniem serwera aktualizator sprawdza, czy do faktycznego limitu pozostało co najmniej **5 minut** na podmianę, weryfikację i ewentualne wycofanie zmian. Przy limicie 30 minut przygotowanie wersji może zająć najwyżej 25 minut, a przy 60 minutach do 55 minut. Jeśli zabraknie czasu, bieżący Hub działa dalej. W panelu i w `updater.log` znajdziesz limit oraz liczbę pozostałych sekund.
+
+Na starszym hoście sprawdź limit poleceniem `(Get-ScheduledTask -TaskName 'FullMagValid-Updater' -TaskPath '\').Settings.ExecutionTimeLimit`. Jeśli wynosi 30 minut (`PT30M`), administrator Windows może po zakończeniu bieżącej próby ustawić 1 godzinę w ustawieniach tego zadania i ponowić aktualizację ręcznie przy pustej kolejce.
+
+Hub uznaje niedokończoną próbę za przerwaną po **65 minutach** od jej rozpoczęcia. Zmiana etapu nie zeruje tego czasu. Ten sam próg chroni oczekującą aktualizację przed równoległą instalacją.
+
+### Przerwanie zadania podczas tworzenia kopii
 
 Nowy skrypt zapisuje kopię w katalogu roboczym z członem `.partial-` w nazwie. Do pięciu ostatnich kopii wlicza tylko opublikowane pliki bez towarzyszącego dziennika. Po zatrzymaniu starszego aktualizatora plik z sąsiednim `-journal` może być niekompletny. Przed użyciem kopii do odzyskiwania sprawdź jej spójność.
 

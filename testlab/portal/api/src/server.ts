@@ -224,12 +224,14 @@ export async function dispatchFastRpcToProvisioner(
   const explicitNodeId =
     typeof options.nodeId === "string" && options.nodeId.trim().length > 0 ? options.nodeId.trim() : null;
   const targetNodeId =
-    explicitNodeId ?? store.listRunnerNodes().find((n) => n.status === "online")?.node_id ?? null;
+    explicitNodeId ??
+    store.listRunnerNodes().find((n) => n.status === "online" && n.capabilities.includes("fast-rpc"))?.node_id ??
+    null;
   if (!targetNodeId) {
     throw new TestLabError(
       503,
       "PROVISIONER_OFFLINE",
-      "Brak aktywnego węzła provisionera do obsługi wywołania fast_rpc.",
+      "Żadna z połączonych stacji nie zgłasza obsługi fast RPC.",
     );
   }
 
@@ -944,6 +946,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     filterRunId: string | null,
     isHttps: boolean,
     onClose?: () => void,
+    includeSnapshot = true,
   ): void => {
     res.writeHead(200, {
       ...buildSecurityHeaders({ isHttps }),
@@ -970,7 +973,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         payload: { run, logs, live_frame: liveFrame },
         emitted_at: new Date().toISOString(),
       });
-    } else {
+    } else if (includeSnapshot) {
       writeEvent("snapshot", {
         type: "snapshot",
         payload: {
@@ -982,6 +985,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         },
         emitted_at: new Date().toISOString(),
       });
+    } else {
+      // The portal fetches its own bounded views. Flush headers for EventSource
+      // without querying all the runs and their attempt histories again.
+      res.write(": connected\n\n");
     }
 
     const unsubscribe = store.subscribe((msg: PortalStreamMessage) => {
@@ -1235,7 +1242,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               );
               return;
             }
-            openSseStream(req, res, null, isHttps, sseLease.release);
+            openSseStream(req, res, null, isHttps, sseLease.release, url.searchParams.get("snapshot") !== "0");
             return;
           }
 
@@ -1353,11 +1360,23 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               ref_name?: string;
               include_never_run?: boolean;
               force_rerun?: boolean;
+              scenario_ids?: string[];
+              expected_head_sha?: string | null;
             }>(req);
+            if (body.scenario_ids !== undefined && (!Array.isArray(body.scenario_ids) ||
+                !body.scenario_ids.length || body.scenario_ids.some(id => typeof id !== "string" || !id.trim()))) {
+              throw new ValidationError("Wybierz co najmniej jeden scenariusz do ponowienia.");
+            }
+            if (body.expected_head_sha != null && (typeof body.expected_head_sha !== "string" ||
+                !/^[0-9a-f]{40}$/i.test(body.expected_head_sha))) {
+              throw new ValidationError("Nieprawidłowa rewizja macierzy.");
+            }
             const statuses: Array<"needs_rerun" | "never_run"> = body.include_never_run
               ? ["needs_rerun", "never_run"]
               : ["needs_rerun"];
             const out = store.enqueueImpactedScenarios({
+              scenario_ids: body.scenario_ids,
+              expected_head_sha: body.expected_head_sha,
               ref_name: body.ref_name ?? "master",
               statuses,
               requested_by: operatorPrincipal?.actorLogin ?? "operator",
@@ -1510,31 +1529,18 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 source: "provisioner_git",
               });
             }
-            const missingDiffs = [...store.getMissingDiffPairs("master")];
-            const installedHubSha = hubUpdater.getInstalledCommitSha();
-            const masterRef = store.getRemoteRef("master");
-            if (
-              installedHubSha &&
-              masterRef &&
-              installedHubSha !== masterRef.commit_sha.toLowerCase() &&
-              !store.getCommitDiff(installedHubSha, masterRef.commit_sha) &&
-              !missingDiffs.some(
-                (p) =>
-                  p.base_sha === installedHubSha &&
-                  p.head_sha === masterRef.commit_sha.toLowerCase(),
-              )
-            ) {
-              missingDiffs.unshift({
-                base_sha: installedHubSha,
-                head_sha: masterRef.commit_sha.toLowerCase(),
-              });
-            }
+            // The agent takes only the first ten pairs. Keep both Hub comparisons ahead
+            // of scenario history, including when a partial GitHub response is cached.
+            const hubDiffs = hubUpdater.getPendingGitComparisons();
+            const history = store.getMissingDiffPairs("master").filter(pair =>
+              !hubDiffs.some(hub => hub.base_sha === pair.base_sha && hub.head_sha === pair.head_sha),
+            );
             sendJson(res, 200, {
               ok: true,
               refs_upserted: refsUpserted,
               refs_changed: batchRes.changed,
               diffs_upserted: diffsUpserted,
-              missing_diffs: missingDiffs,
+              missing_diffs: [...hubDiffs, ...history],
             });
             return;
           }
@@ -2035,8 +2041,12 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const effectiveDraft: ScenarioDraftInput = boundAuthor ? { ...body, author: boundAuthor } : body;
             const idemKey = readHeaderString(req, "idempotency-key");
             const scenario = store.createScenarioDraft(effectiveDraft, idemKey, { audit: auditCtx });
-            const card_url = `/?scenario=${encodeURIComponent(scenario.scenario_id)}&version=${encodeURIComponent(scenario.latest_version_id)}`;
-            sendJson(res, 201, { scenario, card_url });
+            // A replay of this request still created v1 even when other authors
+            // have since added versions to the same scenario.
+            const version = scenario.versions.find(item => item.version_number === 1);
+            if (!version) throw new Error("Brak pierwszej wersji utworzonego scenariusza.");
+            const card_url = `/?scenario=${encodeURIComponent(scenario.scenario_id)}&version=${encodeURIComponent(version.version_id)}`;
+            sendJson(res, 201, { scenario, version, card_url });
             return;
           }
 
@@ -2046,6 +2056,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const offsetParam = Number(url.searchParams.get("offset") ?? "0");
             const includeDirtyParam = url.searchParams.get("include_dirty");
             const history = store.listScenarioHistory(scenarioHistoryMatch[1]!, {
+              sort: url.searchParams.get("sort"),
+              direction: url.searchParams.get("direction"),
               branch: url.searchParams.get("branch"),
               commit: url.searchParams.get("commit"),
               verdict: url.searchParams.get("verdict"),
@@ -2053,8 +2065,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               environment_id: url.searchParams.get("environment_id"),
               include_dirty:
                 includeDirtyParam === "0" || includeDirtyParam === "false" ? false : true,
-              limit: Number.isFinite(limitParam) ? limitParam : 50,
-              offset: Number.isFinite(offsetParam) ? offsetParam : 0,
+              limit: limitParam,
+              offset: offsetParam,
             });
             sendJson(res, 200, history);
             return;
@@ -2958,6 +2970,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             sendJson(res, 200, {
               logs: store.listAttemptLogs(attemptLogsMatch[1]!, {
                 stageKey,
+                tailStderr: url.searchParams.get("tail_stderr") === "1",
                 afterLogId: Number.isFinite(afterRaw) ? afterRaw : 0,
                 limit: Number.isFinite(limitRaw) ? limitRaw : 1000,
               }),
@@ -3043,7 +3056,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const page = store.listRunsPage({
               limit: limitParsed,
               cursor: url.searchParams.get("cursor"),
+              query: url.searchParams.get("q"),
               scenario_id: url.searchParams.get("scenario_id"),
+              version_id: url.searchParams.get("version_id"),
               campaign_id: url.searchParams.get("campaign_id"),
               status: url.searchParams.get("status"),
               mode: url.searchParams.get("mode"),

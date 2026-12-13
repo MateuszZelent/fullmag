@@ -785,18 +785,6 @@ describe("GPU held_reconciling auto-reconcile, 3-strike quarantine alerts, updat
   });
 
   it("executes provisioner reconcile lane with nvidia-smi PID verification, protects newly leased / Multi-GPU slots from late reconcile eviction, rolls back failed post-acquire slot leases, and verifies Restore-PreUpdateSqliteDatabase", async () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-prov-reconcile-e2e-"));
-    const mainRepo = path.join(dir, "fullmag");
-    mkdirSync(path.join(mainRepo, "scripts"), { recursive: true });
-    writeFileSync(path.join(mainRepo, "scripts", "docker_dev.py"), "# stub\n");
-    const dbPath = path.join(dir, "hub.sqlite");
-    const artifactsDir = path.join(dir, "artifacts");
-    const store = new TestLabStore({ dbPath, artifactsDir });
-    const server = createPortalServer({ store, provisionerToken: "prov-tok" });
-    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-    const portalUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    const abortController = new AbortController();
-
     const { runConcurrentProvisionerLoops } = (await import(provisionerServerUrl.href)) as {
       runConcurrentProvisionerLoops: (cfg: Record<string, unknown>) => Promise<void>;
     };
@@ -814,35 +802,47 @@ describe("GPU held_reconciling auto-reconcile, 3-strike quarantine alerts, updat
       };
     };
 
-    const gpuUuid = "GPU-99999999-8888-7777-6666-555555555555";
-    const shaA = "a".repeat(40);
-    const execCalls: string[][] = [];
-    let failMkdirOnce = false;
-
-    const networkRegistry = new RefcountedNetworkRegistry({
-      stateFile: path.join(dir, "network-attachments.json"),
-      dockerExec: async () => ({ exitCode: 0, stdout: JSON.stringify([{ Containers: {} }]), stderr: "" }),
-    });
-
-    const slotPool = new SlotPoolManager({
-      mainRepo,
-      projectRoot: dir,
-      nodeId: "eos",
-      maxSlots: 2,
-      diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
-      execCommand: async (bin: string, args: string[]) => {
-        execCalls.push([bin, ...args]);
-        return { exitCode: 0, stdout: "", stderr: "" };
-      },
-      checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
-        cleanGit: true,
-        backendCommitSha: commitSha,
-        frontendHttpOk: needsUi,
-      }),
-    });
-
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-prov-reconcile-e2e-"));
+    const mainRepo = path.join(dir, "fullmag");
+    mkdirSync(path.join(mainRepo, "scripts"), { recursive: true });
+    writeFileSync(path.join(mainRepo, "scripts", "docker_dev.py"), "# stub\n");
+    const dbPath = path.join(dir, "hub.sqlite");
+    const artifactsDir = path.join(dir, "artifacts");
+    const store = new TestLabStore({ dbPath, artifactsDir });
+    const server = createPortalServer({ store, provisionerToken: "prov-tok" });
+    const abortController = new AbortController();
     let loopsPromise: Promise<void> | null = null;
     try {
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      const portalUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      const gpuUuid = "GPU-99999999-8888-7777-6666-555555555555";
+      const shaA = "a".repeat(40);
+      const execCalls: string[][] = [];
+      let failMkdirOnce = false;
+
+      const networkRegistry = new RefcountedNetworkRegistry({
+        stateFile: path.join(dir, "network-attachments.json"),
+        dockerExec: async () => ({ exitCode: 0, stdout: JSON.stringify([{ Containers: {} }]), stderr: "" }),
+      });
+
+      const slotPool = new SlotPoolManager({
+        mainRepo,
+        projectRoot: dir,
+        nodeId: "eos",
+        maxSlots: 2,
+        diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
+        execCommand: async (bin: string, args: string[]) => {
+          execCalls.push([bin, ...args]);
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+        checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
+          cleanGit: true,
+          backendCommitSha: commitSha,
+          frontendHttpOk: needsUi,
+        }),
+      });
+
       store.createScenarioDraft({
         scenario_id: "prov-rec-e2e",
         title: "Provisioner Reconcile E2E",

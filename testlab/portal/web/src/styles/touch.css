@@ -1,0 +1,24 @@
+/* Legacy compact buttons also use inline heights. Keep the hit area large
+   on touch screens without changing the dense desktop layout. */
+@media (pointer: coarse) {
+  :is(button, summary, select, textarea, input:not([type="checkbox"], [type="radio"], [type="hidden"]),
+      .tl-command-list [role="option"], .tl-inline-checkbox, .tl-logo-link, .tl-auth-cta) {
+    min-block-size: 44px !important;
+  }
+  :is(button, .tl-icon-btn, .tl-account, .tl-header-search) {
+    min-inline-size: 44px !important;
+  }
+  :is(.tl-header, .fm-footer, .tl-sheet__head, .tl-tokens-dialog__head) .tl-icon-btn { width: 44px; }
+  .tl-logo-link, .tl-inline-checkbox { display: inline-flex; align-items: center; }
+  .tl-family summary { display: flex; align-items: center; }
+  .fm-footer__tabs, .fm-footer__bar, .tl-dock-bottom { min-height: 45px; }
+  .tl-study-tabs button, .tl-variant-script-tabs button { scroll-margin-inline: 5px; }
+  :where(.tl-inspector-section, .tl-studio-tree details) > summary { align-content: center; }
+  :is(button, summary) { touch-action: manipulation; }
+}
+@media (max-width: 355px) {
+  .tl-header { padding-inline: 5px; gap: 2px; }
+  .tl-header-brand, .tl-header-options { gap: 0; }
+  .tl-header .tl-brand { font-size: 14px; gap: 4px; }
+  .tl-header .tl-mark { height: 23px; width: 23px; }
+}

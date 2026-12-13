@@ -6,7 +6,7 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import type { FormEvent } from "react";
+import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 
 import type {
   AssertionKind,
@@ -19,11 +19,15 @@ import {
   allowedAssertionKindsForMode,
   createDefaultAssertionRow,
   createNeutralDraftState,
+  draftEntrypointSource,
   removeDraftStep,
   updateDraftStep,
   type DraftAssertionFormRow,
   type DraftFormState,
 } from "../model/draftFormModel";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
+import { ConfirmDialog } from "./ConfirmDialog";
+import { FullmagCodeEditor } from "./FullmagCodeEditor";
 
 export interface ScenarioDraftFormProps {
   readonly state: DraftFormState;
@@ -38,30 +42,60 @@ export interface ScenarioDraftFormProps {
 }
 
 const ASSERTION_LABELS: Record<AssertionKind, string> = {
-  "ui.visible": "ui.visible — widoczność elementu",
-  "ui.text": "ui.text — tekst elementu",
-  "ui.value": "ui.value — wartość pola",
-  "solver.completed": "solver.completed — potwierdzenie wykonania solvera",
-  "numeric.close": "numeric.close — porównanie liczbowe ze wzorcem",
-  "parity.close": "parity.close — parytet względem solvera referencyjnego / MuMax3",
+  "ui.visible": "Widoczność elementu · ui.visible",
+  "ui.text": "Tekst elementu · ui.text",
+  "ui.value": "Wartość pola · ui.value",
+  "solver.completed": "Zakończenie obliczeń · solver.completed",
+  "numeric.close": "Porównanie ze wzorcem · numeric.close",
+  "parity.close": "Parytet wyników · parity.close",
 };
 
+function nextFreeIndex(prefix: string, ids: string[]): number {
+  const taken = new Set(ids.map(id => id.trim()));
+  let index = 1;
+  while (taken.has(prefix + index)) index++;
+  return index;
+}
+
 export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
+  const readOnly = usePortalReadOnly();
   const { state } = props;
   const allowedKinds = allowedAssertionKindsForMode(state.mode, state.ui_scope);
+  const isUi = state.mode === "ui";
+  const entrypoint = isUi ? "scenario.spec.ts" : "scenario.py";
+  const source = draftEntrypointSource(state);
+  const sourceMissing = !source.trim();
+  const files = Object.keys(state.packageFiles ?? {});
+  const [confirmation, setConfirmation] = useState<{
+    title: string; message: string; confirmLabel: string; next: DraftFormState;
+    focusAfter?: string;
+  } | null>(null);
 
-  const handleModeChange = (nextMode: ScenarioMode) => {
-    // Clicking the already-active mode tile must not wipe typed draft fields.
-    if (props.editingScenarioId || nextMode === state.mode) return;
-    const preset = createNeutralDraftState(
-      nextMode,
-      nextMode === "ui" ? state.ui_scope : "interface_only",
-    );
-    props.onChange({
-      ...preset,
-      author: state.author || "operator",
+  const pendingFocus = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!pendingFocus.current) return;
+    document.getElementById(pendingFocus.current)?.focus();
+    pendingFocus.current = null;
+  }, [state.steps.length, state.assertions.length]);
+
+  const applyPreset = (nextMode: ScenarioMode) => {
+    if (props.editingScenarioId) return;
+    const preset = createNeutralDraftState(nextMode, nextMode === "ui" ? state.ui_scope : "interface_only");
+    const next = { ...preset, author: state.author || "operator" };
+    const original = createNeutralDraftState(state.mode, state.ui_scope);
+    if (JSON.stringify({ ...original, author: state.author }) === JSON.stringify(state)) {
+      if (nextMode !== state.mode) props.onChange(next);
+      return;
+    }
+    setConfirmation({
+      title: nextMode === state.mode ? "Przywrócić szablon?" : "Zmienić tryb scenariusza?",
+      message: "Szablon zastąpi bieżące pola, kroki, asercje i kod. Zachowasz nazwę autora.",
+      confirmLabel: "Zastosuj szablon",
+      next,
     });
   };
+
+  const nextAssertionIndex = () => nextFreeIndex("a", state.assertions.map(row => row.assertion_id));
 
   const handleUiScopeChange = (nextScope: UiScope) => {
     const nextAssertions = [...state.assertions];
@@ -70,7 +104,7 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
         nextAssertions.push(
           createDefaultAssertionRow(
             "solver.completed",
-            nextAssertions.length + 1,
+            nextAssertionIndex(),
             state.steps[0]?.step_id ?? "s1",
           ),
         );
@@ -84,10 +118,11 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
           createDefaultAssertionRow("ui.visible", 1, state.steps[0]?.step_id ?? "s1"),
         );
       }
-      props.onChange({
-        ...state,
-        ui_scope: nextScope,
-        assertions: filtered,
+      setConfirmation({
+        title: "Ograniczyć zakres do interfejsu?",
+        message: "Z formularza znikną asercje solvera. Sprawdź też wywołania w ręcznie edytowanym kodzie.",
+        confirmLabel: "Zmień zakres",
+        next: { ...state, ui_scope: nextScope, assertions: filtered },
       });
       return;
     }
@@ -104,7 +139,8 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
   };
 
   const addStep = () => {
-    const nextIdx = state.steps.length + 1;
+    const nextIdx = nextFreeIndex("s", state.steps.map(step => step.step_id));
+    pendingFocus.current = `tl-step-${state.steps.length}-action`;
     props.onChange({
       ...state,
       steps: [...state.steps, { step_id: `s${nextIdx}`, action: "" }],
@@ -113,7 +149,13 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
 
   const removeStep = (index: number) => {
     if (state.steps.length <= 1) return;
-    props.onChange(removeDraftStep(state, index));
+    setConfirmation({
+      title: "Usunąć krok?",
+      message: "Powiązane asercje przejdą do pierwszego pozostałego kroku.",
+      confirmLabel: "Usuń krok",
+      next: removeDraftStep(state, index),
+      focusAfter: `tl-step-${Math.min(index, state.steps.length - 2)}-action`,
+    });
   };
 
   const updateAssertion = (index: number, patch: Partial<DraftAssertionFormRow>) => {
@@ -124,7 +166,8 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
   const addAssertion = () => {
     const defaultKind: AssertionKind =
       state.mode === "solver_headless" ? "numeric.close" : "ui.visible";
-    const nextIdx = state.assertions.length + 1;
+    const nextIdx = nextAssertionIndex();
+    pendingFocus.current = `tl-draft-${state.assertions.length}-kind`;
     props.onChange({
       ...state,
       assertions: [
@@ -136,14 +179,18 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
 
   const removeAssertion = (index: number) => {
     if (state.assertions.length <= 1) return;
-    props.onChange({
-      ...state,
-      assertions: state.assertions.filter((_, i) => i !== index),
+    setConfirmation({
+      title: "Usunąć asercję?",
+      message: `Scenariusz przestanie sprawdzać warunek „${state.assertions[index]?.assertion_id}”.`,
+      confirmLabel: "Usuń asercję",
+      focusAfter: `tl-draft-${Math.min(index, state.assertions.length - 2)}-kind`,
+      next: { ...state, assertions: state.assertions.filter((_, i) => i !== index) },
     });
   };
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
+    if (readOnly || props.saving || sourceMissing) return;
     props.onSubmit();
   };
 
@@ -152,18 +199,34 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
   );
 
   return (
-    <form onSubmit={handleSubmit} data-testid="scenario-draft-form">
-      <div className="tl-surface-card">
+    <form className="tl-draft-form" onSubmit={handleSubmit} data-testid="scenario-draft-form" aria-busy={props.saving}>
+      <ConfirmDialog
+        open={confirmation !== null}
+        title={confirmation?.title ?? ""}
+        message={confirmation?.message ?? ""}
+        confirmLabel={confirmation?.confirmLabel}
+        destructive
+        onCancel={() => setConfirmation(null)}
+        onConfirm={() => {
+          if (confirmation) {
+            pendingFocus.current = confirmation.focusAfter ?? null;
+            props.onChange(confirmation.next);
+          }
+          setConfirmation(null);
+        }}
+      />
+      <div className="tl-surface-card" inert={props.saving}>
         <div className="tl-surface-card__header">
           <div>
             <h2 className="tl-surface-card__title">
               {props.editingScenarioId
-                ? `Nowa wersja scenariusza: ${props.editingScenarioId}`
-                : "Nowy szkic scenariusza (testlab/v1)"}
+                ? `Nowa wersja · ${props.editingScenarioId}`
+                : "Nowy szkic scenariusza"}
             </h2>
             <p className="tl-surface-card__subtitle">
-              Zapis tworzy niezmienną wersję w SQLite oraz kanoniczny manifest{" "}
-              <code>scenario.yaml</code> gotowy do dalszej pracy w Codexie lub Gemini.
+              {props.editingScenarioId
+                ? "Zapis utworzy osobną wersję. Poprzedni kod i wyniki pozostaną dostępne."
+                : "Określ cel testu, opisz kroki i sprawdź kod przed zapisem."}
             </p>
           </div>
 
@@ -172,17 +235,10 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
               type="button"
               className="fm-button fm-button--secondary"
               style={{ paddingInline: 10 }}
-              onClick={() =>
-                props.onChange(
-                  createNeutralDraftState(
-                    state.mode,
-                    state.mode === "ui" ? state.ui_scope : "interface_only",
-                  ),
-                )
-              }
+              onClick={() => applyPreset(state.mode)}
             >
               <Sparkles size={13} aria-hidden="true" />
-              <span>Neutralny szablon</span>
+              <span>Przywróć szablon</span>
             </button>
           ) : null}
         </div>
@@ -196,15 +252,15 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
             aria-pressed={state.mode === "solver_headless"}
             disabled={Boolean(props.editingScenarioId && state.mode !== "solver_headless")}
             data-testid="draft-mode-solver_headless"
-            onClick={() => handleModeChange("solver_headless")}
+            onClick={() => { if (isUi) applyPreset("solver_headless"); }}
           >
             <span className="tl-mode-tile__icon" aria-hidden="true">
               <Cpu size={18} />
             </span>
             <span>
-              <span className="tl-mode-tile__title">Solvery bez UI</span>
+              <span className="tl-mode-tile__title">Solver bez interfejsu</span>
               <span className="tl-mode-tile__desc">
-                Tryb <code>solver_headless</code> · <code>scenario.py</code> · brak <code>ui_scope</code>
+                Python · <code>scenario.py</code>
               </span>
             </span>
           </button>
@@ -216,39 +272,24 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
             aria-pressed={state.mode === "ui"}
             disabled={Boolean(props.editingScenarioId && state.mode !== "ui")}
             data-testid="draft-mode-ui"
-            onClick={() => handleModeChange("ui")}
+            onClick={() => { if (!isUi) applyPreset("ui"); }}
           >
             <span className="tl-mode-tile__icon" aria-hidden="true">
               <MonitorPlay size={18} />
             </span>
             <span>
-              <span className="tl-mode-tile__title">UI i solvery przez UI</span>
+              <span className="tl-mode-tile__title">Interfejs w przeglądarce</span>
               <span className="tl-mode-tile__desc">
-                Tryb <code>ui</code> · <code>scenario.spec.ts</code> · Playwright Chromium
+                Playwright · <code>scenario.spec.ts</code>
               </span>
             </span>
           </button>
         </div>
 
-        {props.errorMessage ? (
-          <div className="tl-alert" role="alert" style={{ marginBottom: 12 }}>
-            <strong>{props.errorMessage}</strong>
-            {props.validationIssues.length > 0 ? (
-              <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
-                {props.validationIssues.map((issue, idx) => (
-                  <li key={`${issue.field}-${idx}`}>
-                    <code>{issue.field}</code>: {issue.message}
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-          </div>
-        ) : null}
-
         <div className="tl-form-grid">
           <div className="tl-field">
             <label className="tl-label" htmlFor="tl-draft-id">
-              Identyfikator katalogu (scenario_id)
+              ID scenariusza
             </label>
             <input
               id="tl-draft-id"
@@ -293,7 +334,7 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
           {state.mode === "ui" ? (
             <div className="tl-field">
               <label className="tl-label" htmlFor="tl-draft-ui-scope">
-                Zakres UI (ui_scope)
+                Zakres testu
               </label>
               <select
                 id="tl-draft-ui-scope"
@@ -302,29 +343,17 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
                 value={state.ui_scope}
                 onChange={(e) => handleUiScopeChange(e.target.value as UiScope)}
               >
-                <option value="interface_only">interface_only — tylko interfejs</option>
+                <option value="interface_only">Tylko interfejs</option>
                 <option value="interface_and_solver">
-                  interface_and_solver — interfejs + obliczenie solvera
+                  Interfejs i obliczenia solvera
                 </option>
               </select>
             </div>
-          ) : (
-            <div className="tl-field">
-              <label className="tl-label" htmlFor="tl-draft-ui-scope-disabled">
-                Zakres UI (ui_scope)
-              </label>
-              <input
-                id="tl-draft-ui-scope-disabled"
-                className="tl-input tl-input--mono"
-                value="(pominięte dla solver_headless)"
-                disabled
-              />
-            </div>
-          )}
+          ) : null}
 
           <div className="tl-field">
             <label className="tl-label" htmlFor="tl-draft-target">
-              Logiczny cel (target)
+              Aplikacja docelowa
             </label>
             <input
               id="tl-draft-target"
@@ -362,7 +391,7 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
 
           <div className="tl-field">
             <label className="tl-label" htmlFor="tl-draft-timeout">
-              Limit czasu (timeout_s)
+              Limit czasu (s)
             </label>
             <input
               id="tl-draft-timeout"
@@ -406,13 +435,12 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
       </div>
 
       {/* Steps Editor */}
-      <div className="tl-surface-card">
+      <div className="tl-surface-card" inert={props.saving}>
         <div className="tl-surface-card__header" style={{ marginBottom: 10 }}>
           <div>
-            <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>Kroki (steps)</h3>
+            <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>Kroki testu</h3>
             <p className="tl-surface-card__subtitle">
-              Każdy krok ma trwały identyfikator <code>step_id</code> używany w asercjach oraz w{" "}
-              <code>test.step()</code> / skrypcie.
+              Identyfikator łączy krok z asercjami. Opis pomaga zrozumieć działanie skryptu.
             </p>
           </div>
           <button
@@ -429,23 +457,31 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           {state.steps.map((step, index) => (
             <div key={index} className="tl-sublist-row">
-              <input
-                className="tl-input tl-input--mono"
-                aria-label={`Identyfikator kroku ${index + 1}`}
-                value={step.step_id}
-                onChange={(e) => handleStepChange(index, { step_id: e.target.value })}
-                placeholder="s1"
-                required
-              />
-              <input
-                className="tl-input"
-                aria-label={`Opis kroku ${index + 1}`}
-                data-testid={`draft-step-action-${index}`}
-                value={step.action}
-                onChange={(e) => handleStepChange(index, { action: e.target.value })}
-                placeholder="Opisz działanie operatora lub skryptu solvera…"
-                required
-              />
+              <div className="tl-field">
+                <label className="tl-label" htmlFor={`tl-step-${index}-id`}>ID kroku</label>
+                <input
+                  id={`tl-step-${index}-id`}
+                  className="tl-input tl-input--mono"
+                  aria-label={`ID kroku ${index + 1}`}
+                  value={step.step_id}
+                  onChange={(e) => handleStepChange(index, { step_id: e.target.value })}
+                  placeholder="s1"
+                  required
+                />
+              </div>
+              <div className="tl-field">
+                <label className="tl-label" htmlFor={`tl-step-${index}-action`}>Opis kroku</label>
+                <input
+                  id={`tl-step-${index}-action`}
+                  className="tl-input"
+                  aria-label={`Opis kroku ${index + 1}`}
+                  data-testid={`draft-step-action-${index}`}
+                  value={step.action}
+                  onChange={(e) => handleStepChange(index, { action: e.target.value })}
+                  placeholder="Opisz działanie operatora lub skryptu solvera…"
+                  required
+                />
+              </div>
               <button
                 type="button"
                 className="fm-button fm-button--ghost"
@@ -462,18 +498,18 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
       </div>
 
       {/* Assertions / Expected Results Editor */}
-      <div className="tl-surface-card">
+      <div className="tl-surface-card" inert={props.saving}>
         <div className="tl-surface-card__header" style={{ marginBottom: 10 }}>
           <div>
             <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
-              Oczekiwane wyniki / Asercje (assertions)
+              Asercje
             </h3>
             <p className="tl-surface-card__subtitle">
               {state.mode === "solver_headless"
-                ? "Tryb solver_headless wymaga solver.completed oraz co najmniej jednej asercji numeric.close."
+                ? "Sprawdź zakończenie obliczeń i porównaj co najmniej jeden wynik ze wzorcem."
                 : state.ui_scope === "interface_and_solver"
-                  ? "Zakres interface_and_solver wymaga asercji UI oraz solver.completed."
-                  : "Zakres interface_only wymaga co najmniej jednej asercji UI (ui.visible, ui.text lub ui.value)."}
+                  ? "Sprawdź interfejs i zakończenie obliczeń."
+                  : "Sprawdź widoczność, tekst lub wartość co najmniej jednego elementu."}
             </p>
           </div>
           <button
@@ -489,42 +525,54 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
 
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           {state.assertions.map((row, index) => (
-            <div key={index} className="tl-assertion-row">
+            <div key={index} className="tl-assertion-row" role="group" aria-label={`Asercja ${index + 1}`}>
               <div className="tl-assertion-head">
-                <input
-                  className="tl-input tl-input--mono"
-                  aria-label={`ID asercji ${index + 1}`}
-                  value={row.assertion_id}
-                  onChange={(e) => updateAssertion(index, { assertion_id: e.target.value })}
-                  placeholder="a1"
-                  required
-                />
-                <select
-                  className="tl-select tl-input--mono"
-                  aria-label={`Krok dla asercji ${index + 1}`}
-                  value={row.step_id}
-                  onChange={(e) => updateAssertion(index, { step_id: e.target.value })}
-                >
-                  {state.steps.map((s, stepIdx) => (
-                    <option key={`${stepIdx}-${s.step_id}`} value={s.step_id}>
-                      {s.step_id}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  className="tl-select"
-                  aria-label={`Typ asercji ${index + 1}`}
-                  value={row.kind}
-                  onChange={(e) =>
-                    updateAssertion(index, { kind: e.target.value as AssertionKind })
-                  }
-                >
-                  {allowedKinds.map((kind) => (
-                    <option key={kind} value={kind}>
-                      {ASSERTION_LABELS[kind]}
-                    </option>
-                  ))}
-                </select>
+                <div className="tl-field">
+                  <label className="tl-label" htmlFor={`tl-draft-${index}-id`}>ID asercji</label>
+                  <input
+                    id={`tl-draft-${index}-id`}
+                    className="tl-input tl-input--mono"
+                    aria-label={`ID asercji ${index + 1}`}
+                    value={row.assertion_id}
+                    onChange={(e) => updateAssertion(index, { assertion_id: e.target.value })}
+                    placeholder="a1"
+                    required
+                  />
+                </div>
+                <div className="tl-field">
+                  <label className="tl-label" htmlFor={`tl-draft-${index}-step`}>Krok</label>
+                  <select
+                    id={`tl-draft-${index}-step`}
+                    className="tl-select tl-input--mono"
+                    aria-label={`Krok dla asercji ${index + 1}`}
+                    value={row.step_id}
+                    onChange={(e) => updateAssertion(index, { step_id: e.target.value })}
+                  >
+                    {state.steps.map((s, stepIdx) => (
+                      <option key={`${stepIdx}-${s.step_id}`} value={s.step_id}>
+                        {s.step_id}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="tl-field">
+                  <label className="tl-label" htmlFor={`tl-draft-${index}-kind`}>Typ asercji</label>
+                  <select
+                    id={`tl-draft-${index}-kind`}
+                    className="tl-select"
+                    aria-label={`Typ asercji ${index + 1}`}
+                    value={row.kind}
+                    onChange={(e) =>
+                      updateAssertion(index, { kind: e.target.value as AssertionKind })
+                    }
+                  >
+                    {allowedKinds.map((kind) => (
+                      <option key={kind} value={kind}>
+                        {ASSERTION_LABELS[kind]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
                 <button
                   type="button"
                   className="fm-button fm-button--ghost"
@@ -540,9 +588,10 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
               {row.kind === "ui.visible" || row.kind === "ui.text" || row.kind === "ui.value" ? (
                 <div className="tl-form-grid">
                   <div className="tl-field">
-                    <label className="tl-label">Typ lokalizatora</label>
+                    <label className="tl-label" htmlFor={`tl-draft-${index}-locatorType`}>Typ lokalizatora</label>
                     <select
                       className="tl-select"
+                      id={`tl-draft-${index}-locatorType`}
                       value={row.locatorType}
                       onChange={(e) =>
                         updateAssertion(index, {
@@ -550,16 +599,17 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
                         })
                       }
                     >
-                      <option value="test_id">test_id</option>
-                      <option value="role">role (+ opcjonalna nazwa)</option>
+                      <option value="test_id">ID testowe</option>
+                      <option value="role">Rola i nazwa</option>
                     </select>
                   </div>
                   <div className="tl-field">
-                    <label className="tl-label">
-                      {row.locatorType === "test_id" ? "test_id" : "role"}
+                    <label className="tl-label" htmlFor={`tl-draft-${index}-locatorValue`}>
+                      {row.locatorType === "test_id" ? "ID testowe" : "Rola elementu"}
                     </label>
                     <input
                       className="tl-input tl-input--mono"
+                      id={`tl-draft-${index}-locatorValue`}
                       value={row.locatorValue}
                       onChange={(e) => updateAssertion(index, { locatorValue: e.target.value })}
                       placeholder={row.locatorType === "test_id" ? "observed-result" : "status"}
@@ -568,26 +618,28 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
                   </div>
                   {row.locatorType === "role" ? (
                     <div className="tl-field">
-                      <label className="tl-label">Dostępna nazwa (name)</label>
+                      <label className="tl-label" htmlFor={`tl-draft-${index}-locatorName`}>Nazwa dostępności</label>
                       <input
                         className="tl-input"
+                        id={`tl-draft-${index}-locatorName`}
                         value={row.locatorName}
                         onChange={(e) => updateAssertion(index, { locatorName: e.target.value })}
                       />
                     </div>
                   ) : null}
                   <div className="tl-field">
-                    <label className="tl-label">Oczekiwana wartość (expected)</label>
+                    <label className="tl-label" htmlFor={`tl-draft-${index}-expected`}>Oczekiwana wartość</label>
                     {row.kind === "ui.visible" ? (
                       <select
                         className="tl-select"
+                        id={`tl-draft-${index}-expected`}
                         value={row.expectedBool ? "true" : "false"}
                         onChange={(e) =>
                           updateAssertion(index, { expectedBool: e.target.value === "true" })
                         }
                       >
-                        <option value="true">true (widoczny)</option>
-                        <option value="false">false (ukryty)</option>
+                        <option value="true">Widoczny</option>
+                        <option value="false">Ukryty</option>
                       </select>
                     ) : row.kind === "ui.value" ? (
                       <div style={{ display: "flex", gap: 6 }}>
@@ -609,6 +661,7 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
                           className="tl-input"
                           type={row.expectedValueType === "number" ? "number" : "text"}
                           step="any"
+                          id={`tl-draft-${index}-expected`}
                           value={row.expectedText}
                           onChange={(e) => updateAssertion(index, { expectedText: e.target.value })}
                           required
@@ -617,6 +670,7 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
                     ) : (
                       <input
                         className="tl-input"
+                        id={`tl-draft-${index}-expected`}
                         value={row.expectedText}
                         onChange={(e) => updateAssertion(index, { expectedText: e.target.value })}
                         required
@@ -627,9 +681,10 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
               ) : row.kind === "solver.completed" ? (
                 <div className="tl-form-grid">
                   <div className="tl-field">
-                    <label className="tl-label">Oczekiwany profil (opcjonalnie)</label>
+                    <label className="tl-label" htmlFor={`tl-draft-${index}-expectedProfile`}>Oczekiwany profil (opcjonalnie)</label>
                     <input
                       className="tl-input tl-input--mono"
+                      id={`tl-draft-${index}-expectedProfile`}
                       value={row.expectedProfile}
                       onChange={(e) => updateAssertion(index, { expectedProfile: e.target.value })}
                     />
@@ -638,62 +693,69 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
               ) : (
                 <div className="tl-form-grid">
                   <div className="tl-field">
-                    <label className="tl-label">Artefakt wyniku (actual.artifact)</label>
+                    <label className="tl-label" htmlFor={`tl-draft-${index}-actualArtifact`}>Plik wyniku</label>
                     <input
                       className="tl-input tl-input--mono"
+                      id={`tl-draft-${index}-actualArtifact`}
                       value={row.actualArtifact}
                       onChange={(e) => updateAssertion(index, { actualArtifact: e.target.value })}
                       required
                     />
                   </div>
                   <div className="tl-field">
-                    <label className="tl-label">Pole wyniku (actual.field)</label>
+                    <label className="tl-label" htmlFor={`tl-draft-${index}-actualField`}>Pole wyniku</label>
                     <input
                       className="tl-input tl-input--mono"
+                      id={`tl-draft-${index}-actualField`}
                       value={row.actualField}
                       onChange={(e) => updateAssertion(index, { actualField: e.target.value })}
                       required
                     />
                   </div>
                   <div className="tl-field">
-                    <label className="tl-label">Pole wzorca (reference.field)</label>
+                    <label className="tl-label" htmlFor={`tl-draft-${index}-referenceField`}>Pole wzorca</label>
                     <input
                       className="tl-input tl-input--mono"
+                      id={`tl-draft-${index}-referenceField`}
                       value={row.referenceField}
                       onChange={(e) => updateAssertion(index, { referenceField: e.target.value })}
                       required
                     />
                   </div>
                   <div className="tl-field">
-                    <label className="tl-label">Źródło wzorca (reference.source)</label>
+                    <label className="tl-label" htmlFor={`tl-draft-${index}-referenceSource`}>Źródło wzorca</label>
                     <input
                       className="tl-input"
+                      id={`tl-draft-${index}-referenceSource`}
                       value={row.referenceSource}
                       onChange={(e) => updateAssertion(index, { referenceSource: e.target.value })}
                     />
                   </div>
                   <div className="tl-field">
-                    <label className="tl-label">Jednostka (unit)</label>
+                    <label className="tl-label" htmlFor={`tl-draft-${index}-unit`}>Jednostka</label>
                     <input
                       className="tl-input tl-input--mono"
+                      id={`tl-draft-${index}-unit`}
                       value={row.unit}
                       onChange={(e) => updateAssertion(index, { unit: e.target.value })}
                       required
                     />
                   </div>
                   <div className="tl-field">
-                    <label className="tl-label">atol (&ge; 0)</label>
+                    <label className="tl-label" htmlFor={`tl-draft-${index}-atol`}>Tolerancja bezwzględna (atol)</label>
                     <input
                       className="tl-input tl-input--mono"
+                      id={`tl-draft-${index}-atol`}
                       value={row.atol}
                       onChange={(e) => updateAssertion(index, { atol: e.target.value })}
                       required
                     />
                   </div>
                   <div className="tl-field">
-                    <label className="tl-label">rtol (&ge; 0)</label>
+                    <label className="tl-label" htmlFor={`tl-draft-${index}-rtol`}>Tolerancja względna (rtol)</label>
                     <input
                       className="tl-input tl-input--mono"
+                      id={`tl-draft-${index}-rtol`}
                       value={row.rtol}
                       onChange={(e) => updateAssertion(index, { rtol: e.target.value })}
                       required
@@ -706,11 +768,83 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
         </div>
       </div>
 
-      <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+      <section className="tl-surface-card" aria-labelledby="tl-draft-code-title" inert={props.saving}>
+        <div className="tl-surface-card__header">
+          <div>
+            <h3 id="tl-draft-code-title" className="tl-surface-card__title">
+              {isUi ? "Kod testu Playwright" : "Kod scenariusza"}
+            </h3>
+            <p className="tl-surface-card__subtitle">
+              {isUi && state.entrypointSource === undefined
+                ? "Szablon aktualizuje ID kroków i asercji. Po wpisaniu własnych akcji aktualizuj też identyfikatory w kodzie."
+                : isUi
+                  ? "Przy zmianie identyfikatorów zaktualizuj też wywołania test.step i lab.check."
+                  : "Skrypt zapisuje wyniki w katalogu TESTLAB_OUTPUT_DIR."}
+            </p>
+          </div>
+          {isUi && state.entrypointSource !== undefined && (
+            <button type="button" className="fm-button fm-button--secondary"
+              onClick={() => {
+                const next = { ...state, entrypointSource: undefined };
+                if (sourceMissing) props.onChange(next);
+                else setConfirmation({
+                  title: "Zastąpić kod szablonem?",
+                  message: "Szablon wygeneruje kroki i asercje z formularza. Zastąpi wszystkie ręcznie napisane akcje.",
+                  confirmLabel: "Zastąp kod",
+                  next,
+                });
+              }}
+            >
+              {sourceMissing ? "Wygeneruj szablon" : "Przywróć kod z formularza"}
+            </button>
+          )}
+        </div>
+        <FullmagCodeEditor
+          key={`${props.editingScenarioId ?? "new"}-${entrypoint}`}
+          value={source}
+          language={isUi ? "typescript" : "python"}
+          ariaLabel={`Kod pliku ${entrypoint}`}
+          fileLabel={entrypoint}
+          readOnly={props.saving}
+          minHeight={200}
+          maxHeight={460}
+          testId="draft-entrypoint-editor"
+          onChange={entrypointSource => props.onChange({ ...state, entrypointSource })}
+        />
+        {sourceMissing && (
+          <div className="tl-alert" role="alert" id="tl-draft-source-error">
+            Uzupełnij kod w pliku <code>{entrypoint}</code>, aby zapisać wersję.
+          </div>
+        )}
+        {files.length > 0 && (
+          <details className="tl-draft-files" data-testid="draft-preserved-files">
+            <summary>Dołączone pliki ({files.length})</summary>
+            <ul>{files.map(path => <li key={path}><code>{path}</code></li>)}</ul>
+          </details>
+        )}
+      </section>
+
+      {props.errorMessage ? (
+        <div className="tl-alert" role="alert">
+          <strong>{props.errorMessage}</strong>
+          {props.validationIssues.length > 0 ? (
+            <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
+              {props.validationIssues.map((issue, idx) => (
+                <li key={`${issue.field}-${idx}`}>
+                  <code>{issue.field}</code> · {issue.message}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div className="tl-draft-actions">
         <button
           type="button"
           className="fm-button fm-button--secondary"
           style={{ paddingInline: 14 }}
+          disabled={props.saving}
           onClick={props.onCancel}
         >
           Anuluj
@@ -719,7 +853,8 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
           type="submit"
           className="fm-button fm-button--primary"
           style={{ paddingInline: 16 }}
-          disabled={props.saving}
+          disabled={readOnly || props.saving || sourceMissing}
+          aria-describedby={sourceMissing ? "tl-draft-source-error" : undefined}
           data-testid="draft-save-button"
         >
           <Save size={14} aria-hidden="true" />
@@ -728,7 +863,7 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
               ? "Zapisywanie…"
               : props.editingScenarioId
                 ? "Zapisz nową wersję"
-                : "Zapisz szkic (v1)"}
+                : "Zapisz szkic"}
           </span>
         </button>
       </div>

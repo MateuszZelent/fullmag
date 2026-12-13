@@ -548,11 +548,13 @@ $backupAction = New-ScheduledTaskAction `
 $wslFirewallAction = New-ScheduledTaskAction `
     -Execute "powershell.exe" `
     -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$refreshWslFirewallPs1`""
-$updaterSettings = New-ScheduledTaskSettingsSet `
-    -AllowStartIfOnBatteries `
-    -DontStopIfGoingOnBatteries `
-    -ExecutionTimeLimit (New-TimeSpan -Minutes 30) `
-    -MultipleInstances IgnoreNew
+$maintenanceOptions = @{
+    AllowStartIfOnBatteries = $true
+    DontStopIfGoingOnBatteries = $true
+    MultipleInstances = "IgnoreNew"
+}
+$updaterSettings = New-ScheduledTaskSettingsSet @maintenanceOptions -ExecutionTimeLimit (New-TimeSpan -Minutes 60)
+$maintenanceSettings = New-ScheduledTaskSettingsSet @maintenanceOptions -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
 
 $bootTrigger = New-ScheduledTaskTrigger -AtStartup
 $dailyBackupTrigger = New-ScheduledTaskTrigger -Daily -At 3:15am
@@ -561,8 +563,8 @@ $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType
 Register-ScheduledTask -TaskName "FullMagValid-Server" -TaskPath "\" -Action $serverAction -Trigger $bootTrigger -Principal $principal -Settings $taskSettings -Force | Out-Null
 Register-ScheduledTask -TaskName "FullMagValid-Caddy" -TaskPath "\" -Action $caddyAction -Trigger $bootTrigger -Principal $principal -Settings $taskSettings -Force | Out-Null
 Register-ScheduledTask -TaskName "FullMagValid-Updater" -TaskPath "\" -Action $updaterAction -Principal $principal -Settings $updaterSettings -Force | Out-Null
-Register-ScheduledTask -TaskName "FullMagValid-Backup" -TaskPath "\" -Action $backupAction -Trigger $dailyBackupTrigger -Principal $principal -Settings $updaterSettings -Force | Out-Null
-Register-ScheduledTask -TaskName "FullMagValid-WSL-Firewall" -TaskPath "\" -Action $wslFirewallAction -Trigger $bootTrigger -Principal $principal -Settings $updaterSettings -Force | Out-Null
+Register-ScheduledTask -TaskName "FullMagValid-Backup" -TaskPath "\" -Action $backupAction -Trigger $dailyBackupTrigger -Principal $principal -Settings $maintenanceSettings -Force | Out-Null
+Register-ScheduledTask -TaskName "FullMagValid-WSL-Firewall" -TaskPath "\" -Action $wslFirewallAction -Trigger $bootTrigger -Principal $principal -Settings $maintenanceSettings -Force | Out-Null
 
 Start-ScheduledTask -TaskName "FullMagValid-Server" -TaskPath "\"
 Start-ScheduledTask -TaskName "FullMagValid-Caddy" -TaskPath "\"

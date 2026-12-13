@@ -6,7 +6,11 @@ import type {
   ScenarioAssertion,
 } from "@testlab/contracts";
 
+let nextRowId = 0;
+
 export interface EditableAssertionRow {
+  /** React identity is independent of every editable cell, including the assertion ID. */
+  readonly rowKey: string;
   readonly assertion_id: string;
   readonly step_id: string;
   readonly kind: ScenarioAssertion["kind"];
@@ -21,6 +25,8 @@ export interface EditableAssertionRow {
   readonly oracleArtifactSha256?: string;
   readonly expectedValue: string;
   readonly atol: string;
+  /** Existing manifests can contain overrides without the original source tolerance. */
+  readonly sourceAtol?: string;
   readonly rtol: string;
   readonly unit: string;
   readonly sourceLine: string;
@@ -39,8 +45,10 @@ export function isMx3DmiActive(mx3Source?: string | null): boolean {
 
 export function toEditableRows(assertions: readonly ScenarioAssertion[]): EditableAssertionRow[] {
   return assertions.map((a) => {
+    const rowKey = String(++nextRowId);
     if (a.kind === "numeric.close") {
       return {
+        rowKey,
         assertion_id: a.assertion_id,
         step_id: a.step_id,
         kind: a.kind,
@@ -66,6 +74,7 @@ export function toEditableRows(assertions: readonly ScenarioAssertion[]): Editab
     }
     if (a.kind === "parity.close") {
       return {
+        rowKey,
         assertion_id: a.assertion_id,
         step_id: a.step_id,
         kind: a.kind,
@@ -84,6 +93,7 @@ export function toEditableRows(assertions: readonly ScenarioAssertion[]): Editab
       };
     }
     return {
+      rowKey,
       assertion_id: a.assertion_id,
       step_id: a.step_id,
       kind: a.kind,
@@ -110,6 +120,8 @@ export interface StudyLiveScriptDraft {
   readonly dirty: boolean;
   readonly dirtyFiles?: Readonly<Record<string, boolean>>;
   readonly assertionsDirty: boolean;
+  readonly sourceCriteriaStale?: boolean;
+  readonly criteriaSource?: string | null;
   readonly assertionRows: readonly EditableAssertionRow[];
   readonly translation: Mx3TranslateResponse | null;
 }
@@ -172,7 +184,7 @@ export function updateEditableAssertion(
   row: EditableAssertionRow,
   patch: Partial<EditableAssertionRow>,
 ): EditableAssertionRow {
-  const updated = { ...row, ...patch };
+  const updated = { ...row, ...patch, rowKey: row.rowKey };
   if ("field" in patch && row.kind === "parity.close" && row.referenceField === row.field) {
     return { ...updated, referenceField: updated.field };
   }
@@ -199,6 +211,61 @@ export function retainedDefinitionRows(rows: readonly EditableAssertionRow[], st
         row.description.startsWith(`Wykryto z reference.mx3:${row.sourceLine} `)
       ),
   );
+}
+
+/** Only reattach edits to unambiguous expressions. Line numbers can shift after any source edit. */
+export function refreshDefinitionCriteria(
+  rows: readonly EditableAssertionRow[],
+  stepId: string,
+  incoming: readonly NumericCloseAssertion[],
+): EditableAssertionRow[] {
+  const retained = retainedDefinitionRows(rows, stepId);
+  const manual = new Set(retained);
+  const fresh = toEditableRows(incoming).map(row => ({ ...row, sourceAtol: row.atol }));
+  const keyOf = (row: EditableAssertionRow) => JSON.stringify([
+    row.raw.kind === "numeric.close" ? row.raw.actual.field : row.field,
+    row.raw.kind === "numeric.close" ? row.raw.unit : row.unit,
+    row.description.replace(/^Wykryto z reference\.mx3:\d+\s+/, ""),
+  ]);
+  const previous = new Map<string, EditableAssertionRow | null>();
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    if (manual.has(row)) continue;
+    const key = keyOf(row);
+    previous.set(key, previous.has(key) ? null : row);
+  }
+  for (const row of fresh) {
+    const key = keyOf(row);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const used = new Set(retained.map(row => row.assertion_id.trim()));
+  const reused = new Set<string>();
+  const refreshed = fresh.map(row => {
+    const key = keyOf(row);
+    const old = previous.get(key);
+    if (!old || counts.get(key) !== 1 || old.raw.kind !== "numeric.close") return row;
+    used.add(old.assertion_id.trim());
+    reused.add(old.rowKey);
+    const editedExpected = old.expectedValue !== String(old.raw.expected_value ?? "");
+    return {
+      ...row,
+      rowKey: old.rowKey,
+      assertion_id: old.assertion_id,
+      expectedValue: editedExpected ? old.expectedValue : row.expectedValue,
+      field: old.field,
+      artifact: old.artifact,
+      unit: old.unit !== old.raw.unit ? old.unit : row.unit,
+      atol: old.atol === old.sourceAtol ? row.atol : old.atol,
+      rtol: old.rtol,
+    };
+  });
+  // User IDs take precedence over a newly generated ID with the same spelling.
+  return [...retained, ...refreshed.map(row => {
+    if (reused.has(row.rowKey)) return row;
+    const assertion_id = used.has(row.assertion_id) ? allocateRowId(row.assertion_id, used) : row.assertion_id;
+    used.add(assertion_id);
+    return { ...row, assertion_id };
+  })];
 }
 
 function allocateRowId(base: string, existingIds: ReadonlySet<string>): string {
@@ -234,6 +301,7 @@ export function createOracleParityRow(params: {
     description: desc,
   };
   return {
+    rowKey: String(++nextRowId),
     assertion_id: assertionId,
     step_id: params.stepId,
     kind: "parity.close",
@@ -582,21 +650,42 @@ export function buildAssertionsFromEditable(rows: readonly EditableAssertionRow[
   });
 }
 
+export function definitionAssertionCounts(
+  versionId: string,
+  saved: readonly ScenarioAssertion[],
+  draft?: Pick<StudyLiveScriptDraft, "versionId" | "assertionsDirty" | "assertionRows"> | null,
+) {
+  // A draft may have a partially typed tolerance. Summaries must not parse it.
+  const rows = draft?.versionId === versionId && draft.assertionsDirty ? draft.assertionRows : saved;
+  const counts = { total: rows.length, completion: 0, numeric: 0, parity: 0, oracle: 0 };
+  for (const row of rows) {
+    if (row.kind === "solver.completed") counts.completion++;
+    if (row.kind === "numeric.close") counts.numeric++;
+    if (row.kind === "parity.close") {
+      counts.parity++;
+      const source = "raw" in row ? editableParitySource(row) : row.baseline.source;
+      if (source === "oracle_mumax3") counts.oracle++;
+    }
+  }
+  return counts;
+}
+
 export function definitionRequiresOracle(
   versionId: string,
   saved: readonly ScenarioAssertion[],
   draft?: Pick<StudyLiveScriptDraft, "versionId" | "assertionsDirty" | "assertionRows"> | null,
 ): boolean {
-  return draft?.versionId === versionId && draft.assertionsDirty
-    ? draft.assertionRows.some(row => editableParitySource(row) === "oracle_mumax3")
-    : saved.some(assertion => assertion.kind === "parity.close" && assertion.baseline.source === "oracle_mumax3");
+  return definitionAssertionCounts(versionId, saved, draft).oracle > 0;
 }
 
 export function definitionAssertionsForVersion(
   versionId: string,
   saved: readonly ScenarioAssertion[],
-  draft?: Pick<StudyLiveScriptDraft, "versionId" | "assertionsDirty" | "assertionRows"> | null,
+  draft?: Pick<StudyLiveScriptDraft, "versionId" | "assertionsDirty" | "assertionRows" | "sourceCriteriaStale"> | null,
 ): readonly ScenarioAssertion[] {
+  if (draft?.versionId === versionId && draft.sourceCriteriaStale) {
+    throw new Error("Po zmianie reference.mx3 odśwież kryteria w definicji badania.");
+  }
   return draft?.versionId === versionId && draft.assertionsDirty
     ? buildAssertionsFromEditable(draft.assertionRows)
     : saved;
