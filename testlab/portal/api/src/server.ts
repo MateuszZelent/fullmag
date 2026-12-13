@@ -34,6 +34,13 @@ import {
   type TargetRefKind,
   type TestPipelineInput,
   type TestSuiteInput,
+  type UiGuardianPolicy,
+  type UiRecorderBackgroundTracking,
+  type UiRecorderSealModifier,
+  type UiRecorderSessionMode,
+  type UiSeedSpec,
+  type UiStageSpec,
+  type WebGlProfile,
   type WorkerArtifactUploadRequest,
   type WorkerClaimRequest,
   type WorkerCompleteAttemptRequest,
@@ -48,6 +55,7 @@ import {
 import {
   analyzeMx3Source,
   bridgeOutputToTranslateResponse,
+  ConflictError,
   evaluateReleaseQualification,
   ForbiddenError,
   getPlannerCapabilityMatrix,
@@ -97,6 +105,15 @@ import {
   isFetchMetadataAllowed,
   isRequestHttps,
 } from "./security.js";
+import {
+  compileUiStagesToPlaywrightSpec,
+  extractCustomSpecBlocks,
+} from "@testlab/playwright/compiler";
+import {
+  acceptWebSocketUpgrade,
+  rejectWebSocketUpgrade,
+  UiRecorderRelayHub,
+} from "./ui-recorder-relay.js";
 
 export interface PortalServerOptions {
   readonly store: TestLabStore;
@@ -1032,6 +1049,55 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     credentialByToken.set(token, cred);
   }
 
+  const uiRecorderRelayHub = new UiRecorderRelayHub({
+    onIdleExpire: (expiredSessionId) => {
+      try {
+        store.closeUiRecorderSession(expiredSessionId, "closed", {
+          actor_kind: "system",
+          actor_id: "idle_timeout_reaper",
+        });
+      } catch {
+        // Ignore already-closed or deleted recorder sessions
+      }
+    },
+  });
+
+  const requireUiRecorderPrincipal = (
+    req: IncomingMessage,
+  ): { readonly principal: AuthenticatedPrincipal; readonly ownerUserId: string } => {
+    const principal = auth.resolveOptionalPrincipal(req);
+    if (!principal) {
+      throw new TestLabError(
+        401,
+        "AUTH_REQUIRED",
+        "Wymagane zalogowanie przez GitHub lub token z zakresem 'ui:recorder'.",
+      );
+    }
+    if (principal.kind === "user") {
+      if (principal.rbacRole === "viewer") {
+        throw new ForbiddenError("Rola 'viewer' nie posiada uprawnień do nagrywania testów UI.");
+      }
+      const userId = principal.user?.user_id ?? principal.actorLogin;
+      return { principal, ownerUserId: userId };
+    }
+    if (principal.kind === "api_token" && principal.apiToken) {
+      const hasRecorderScope =
+        principal.apiToken.scopes.includes("ui:recorder") ||
+        principal.apiToken.scopes.includes("operator");
+      if (!hasRecorderScope) {
+        throw new ForbiddenError(
+          "Token API wymaga zakresu 'ui:recorder' lub 'operator' do obsługi sesji rejestratora.",
+        );
+      }
+      const ownerUser = store.getUser(principal.apiToken.owner_user_id);
+      if (ownerUser?.rbac_role === "viewer") {
+        throw new ForbiddenError("Właściciel tokenu posiada wyłącznie rolę 'viewer'.");
+      }
+      return { principal, ownerUserId: principal.apiToken.owner_user_id };
+    }
+    return { principal, ownerUserId: "local-operator" };
+  };
+
   const authenticateWorker = (req: IncomingMessage): WorkerCredentialBinding => {
     const authHeader = readHeaderString(req, "authorization");
     if (!authHeader || !authHeader.startsWith("Bearer ")) {
@@ -1275,6 +1341,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             }
           })();
           const isCiIngestRoute = method === "POST" && pathname === "/api/ingest/runs";
+          const isUiRecorderRoute = pathname.startsWith("/api/ui-recorder/");
           const isViewerReadRoute =
             method === "GET" ||
             (method === "POST" &&
@@ -1283,7 +1350,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 pathname === "/api/ci/release-qualification/verify"));
 
           const operatorPrincipal =
-            isWorkerMachineRoute || isProvisionerMachineRoute || hasValidWorkerToken
+            isWorkerMachineRoute ||
+            isProvisionerMachineRoute ||
+            hasValidWorkerToken ||
+            isUiRecorderRoute
               ? null
               : isCiIngestRoute
                 ? auth.requireCiIngestPrincipal(req)
@@ -3680,6 +3750,432 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             return;
           }
 
+          // ── Mode A / Mode B Interactive UI Stage Recorder HTTP Routes ──
+          if (method === "POST" && pathname === "/api/ui-recorder/sessions") {
+            const { principal, ownerUserId } = requireUiRecorderPrincipal(req);
+            const body = await readJsonBody<{
+              scenario_id: string;
+              base_version_id?: string | null;
+              mode?: UiRecorderSessionMode;
+              node_id?: string | null;
+              slot_id?: string | null;
+              environment_id?: string | null;
+              gpu_uuid?: string | null;
+              target_commit_sha?: string;
+              webgl_profile?: WebGlProfile;
+              viewport_spec?: string;
+              seal_modifier?: UiRecorderSealModifier;
+              background_tracking?: UiRecorderBackgroundTracking;
+              idle_timeout_s?: number;
+            }>(req);
+
+            const scenarioId = typeof body.scenario_id === "string" ? body.scenario_id.trim() : "";
+            const existingScenario = store.getScenario(scenarioId);
+            if (!existingScenario) {
+              throw new NotFoundError(`Nie znaleziono scenariusza '${scenarioId}'.`);
+            }
+            const baseVersion = body.base_version_id
+              ? (existingScenario.versions.find((v) => v.version_id === body.base_version_id) ?? null)
+              : existingScenario.latest_version;
+            let initialCustomBlocks: Record<string, string> = {};
+            if (baseVersion) {
+              try {
+                const specFile = store.readVersionPackageFile(
+                  baseVersion.version_id,
+                  "scenario.spec.ts",
+                );
+                if (specFile?.content) {
+                  initialCustomBlocks = Object.fromEntries(
+                    extractCustomSpecBlocks(specFile.content).entries(),
+                  );
+                }
+              } catch {
+                // Keep empty custom blocks if base spec has none or is non-compiled
+              }
+            }
+
+            const masterCommit =
+              store.listRemoteRefs().find((r) => r.ref_name === "master")?.commit_sha ?? null;
+            const resolvedCommit =
+              (typeof body.target_commit_sha === "string" && body.target_commit_sha.trim()) ||
+              baseVersion?.source_commit ||
+              masterCommit ||
+              "HEAD";
+
+            const session = store.createUiRecorderSession(
+              {
+                scenario_id: scenarioId,
+                base_version_id: baseVersion?.version_id ?? null,
+                mode: body.mode,
+                node_id: body.node_id,
+                slot_id: body.slot_id,
+                environment_id: body.environment_id,
+                gpu_uuid: body.gpu_uuid,
+                target_commit_sha: resolvedCommit,
+                webgl_profile: body.webgl_profile,
+                viewport_spec: body.viewport_spec,
+                seal_modifier: body.seal_modifier,
+                background_tracking: body.background_tracking,
+                custom_blocks: initialCustomBlocks,
+                owner_user_id: ownerUserId,
+                idle_timeout_s: body.idle_timeout_s,
+              },
+              toSecurityAuditContext(principal, req, trustProxy),
+            );
+            uiRecorderRelayHub.registerSession({
+              recorderSessionId: session.recorder_session_id,
+              ownerUserId: session.owner_user_id,
+              ...(body.idle_timeout_s
+                ? { idleTimeoutMs: Math.max(10, body.idle_timeout_s) * 1000 }
+                : {}),
+            });
+            sendJson(res, 201, {
+              session,
+              ws_client_path: `/api/ui-recorder/sessions/${encodeURIComponent(session.recorder_session_id)}/client`,
+            });
+            return;
+          }
+
+          const uiRecSessionMatch = pathname.match(/^\/api\/ui-recorder\/sessions\/([^/]+)$/);
+          if (uiRecSessionMatch) {
+            const recId = uiRecSessionMatch[1]!;
+            if (method === "GET") {
+              const viewer = auth.requireViewerPrincipal(req);
+              const session = store.getUiRecorderSession(recId);
+              if (!session) {
+                throw new NotFoundError(`Nie znaleziono sesji rejestratora '${recId}'.`);
+              }
+              const viewerOwnerId =
+                viewer.kind === "user"
+                  ? (viewer.user?.user_id ?? viewer.actorLogin)
+                  : viewer.kind === "api_token"
+                    ? (viewer.apiToken?.owner_user_id ?? "")
+                    : "local-operator";
+              if (!viewer.isAdmin && viewerOwnerId !== session.owner_user_id) {
+                throw new ForbiddenError(
+                  "FORBIDDEN_RECORDER_OWNER: Dostęp do szkicu sesji rejestratora ma wyłącznie jej właściciel.",
+                );
+              }
+              sendJson(res, 200, { session });
+              return;
+            }
+
+            if (method === "PATCH") {
+              const { ownerUserId } = requireUiRecorderPrincipal(req);
+              const existing = store.getUiRecorderSession(recId);
+              if (!existing) {
+                throw new NotFoundError(`Nie znaleziono sesji rejestratora '${recId}'.`);
+              }
+              if (ownerUserId !== existing.owner_user_id) {
+                throw new ForbiddenError(
+                  "FORBIDDEN_RECORDER_OWNER: Tylko właściciel sesji rejestratora może modyfikować jej szkic.",
+                );
+              }
+              const patch = await readJsonBody<{
+                status?: "dirty_prep" | "recording" | "saving" | "closed" | "failed";
+                seal_modifier?: UiRecorderSealModifier;
+                background_tracking?: UiRecorderBackgroundTracking;
+                auto_seed_captured?: boolean;
+                draft_ui_seed?: UiSeedSpec | null;
+                draft_ui_stages?: readonly UiStageSpec[];
+                custom_blocks?: Readonly<Record<string, string>>;
+                draft_fixtures?: Readonly<Record<string, string>>;
+              }>(req);
+              const session = store.updateUiRecorderSessionDraft(recId, patch);
+              if (session.status === "closed" || session.status === "failed") {
+                uiRecorderRelayHub.closeSession(recId);
+              }
+              sendJson(res, 200, { session });
+              return;
+            }
+
+            if (method === "DELETE") {
+              const { principal, ownerUserId } = requireUiRecorderPrincipal(req);
+              const existing = store.getUiRecorderSession(recId);
+              if (!existing) {
+                throw new NotFoundError(`Nie znaleziono sesji rejestratora '${recId}'.`);
+              }
+              if (!principal.isAdmin && ownerUserId !== existing.owner_user_id) {
+                throw new ForbiddenError(
+                  "FORBIDDEN_RECORDER_OWNER: Tylko właściciel może zamknąć sesję rejestratora.",
+                );
+              }
+              const session = store.closeUiRecorderSession(
+                recId,
+                "closed",
+                toSecurityAuditContext(principal, req, trustProxy),
+              );
+              uiRecorderRelayHub.closeSession(recId);
+              sendJson(res, 200, { session });
+              return;
+            }
+          }
+
+          const uiRecSaveMatch = pathname.match(
+            /^\/api\/ui-recorder\/sessions\/([^/]+)\/save-version$/,
+          );
+          if (method === "POST" && uiRecSaveMatch) {
+            const recId = uiRecSaveMatch[1]!;
+            const { principal, ownerUserId } = requireUiRecorderPrincipal(req);
+            const session = store.getUiRecorderSession(recId);
+            if (!session) {
+              throw new NotFoundError(`Nie znaleziono sesji rejestratora '${recId}'.`);
+            }
+            if (ownerUserId !== session.owner_user_id) {
+              throw new ForbiddenError(
+                "FORBIDDEN_RECORDER_OWNER: Tylko właściciel sesji rejestratora może zapisać z niej nową wersję.",
+              );
+            }
+            const scenario = store.getScenario(session.scenario_id);
+            if (!scenario) {
+              throw new NotFoundError(`Nie znaleziono scenariusza '${session.scenario_id}'.`);
+            }
+            const baseVersion = session.base_version_id
+              ? (scenario.versions.find((v) => v.version_id === session.base_version_id) ??
+                  scenario.latest_version)
+              : scenario.latest_version;
+
+            const body = await readJsonBody<{
+              title?: string;
+              goal?: string;
+              ui_seed?: UiSeedSpec | null;
+              ui_stages?: readonly UiStageSpec[];
+              ui_guardian_policy?: UiGuardianPolicy | null;
+              webgl_profile?: WebGlProfile;
+              package_files?: Readonly<Record<string, string>>;
+              existing_spec_source?: string;
+              allow_drop_custom_blocks?: boolean;
+              publish_candidate?: boolean;
+              close_session?: boolean;
+            }>(req);
+
+            const effectiveStages = body.ui_stages ?? session.draft_ui_stages;
+            if (!Array.isArray(effectiveStages) || effectiveStages.length === 0) {
+              throw new ValidationError(
+                "Sesja rejestratora nie zawiera żadnych nagranych etapów (ui_stages[]).",
+              );
+            }
+            const effectiveSeed =
+              body.ui_seed !== undefined ? body.ui_seed : session.draft_ui_seed;
+            const effectiveGuardianPolicy =
+              body.ui_guardian_policy !== undefined
+                ? body.ui_guardian_policy
+                : (baseVersion.ui_guardian_policy ?? {
+                    quick_on_every_stage: true,
+                    check_reduced_transparency: true,
+                    fail_on_warning: false,
+                  });
+            const effectiveWebglProfile: WebGlProfile =
+              body.webgl_profile ?? session.webgl_profile ?? baseVersion.webgl_profile ?? "swiftshader";
+            const nextTitle =
+              typeof body.title === "string" && body.title.trim().length >= 2
+                ? body.title.trim()
+                : baseVersion.manifest.title;
+            const nextGoal =
+              typeof body.goal === "string" && body.goal.trim().length >= 3
+                ? body.goal.trim()
+                : baseVersion.goal;
+
+            let existingSpecSource = body.existing_spec_source;
+            if (existingSpecSource === undefined) {
+              try {
+                existingSpecSource =
+                  store.readVersionPackageFile(baseVersion.version_id, "scenario.spec.ts")
+                    ?.content ?? undefined;
+              } catch {
+                existingSpecSource = undefined;
+              }
+            }
+
+            let compiled: { readonly specSource: string; readonly preservedBlockIds: string[] };
+            try {
+              compiled = compileUiStagesToPlaywrightSpec(
+                {
+                  scenario_id: scenario.scenario_id,
+                  title: nextTitle,
+                  ...(effectiveSeed ? { ui_seed: effectiveSeed } : {}),
+                  ui_stages: effectiveStages,
+                  ...(effectiveGuardianPolicy
+                    ? { ui_guardian_policy: effectiveGuardianPolicy }
+                    : {}),
+                },
+                existingSpecSource,
+                { allowDropCustomBlocks: body.allow_drop_custom_blocks === true },
+              );
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (msg.startsWith("CUSTOM_BLOCK_ORPHANED:")) {
+                throw new ConflictError(msg, "CUSTOM_BLOCK_ORPHANED");
+              }
+              throw new ValidationError(msg);
+            }
+
+            // Inherit non-entrypoint files from baseVersion, then overlay recorder draft fixtures & explicit package_files
+            const mergedPackageFiles: Record<string, string> = {};
+            for (const rel of baseVersion.package_files) {
+              if (rel === "scenario.yaml" || rel === "scenario.spec.ts") continue;
+              const prevFile = store.readVersionPackageFile(baseVersion.version_id, rel);
+              if (prevFile) {
+                mergedPackageFiles[rel] = prevFile.content;
+              }
+            }
+            for (const [rel, content] of Object.entries(
+              store.readRecorderSessionDraftFixtures(recId),
+            )) {
+              mergedPackageFiles[rel] = content;
+            }
+            if (body.package_files) {
+              for (const [rel, content] of Object.entries(body.package_files)) {
+                if (typeof content === "string") {
+                  mergedPackageFiles[rel] = content;
+                }
+              }
+            }
+
+            // Ruling P3-R5: normalize and guard any .fms archive fixture to "base64:<payload>" <= 64 MiB
+            const MAX_FMS_BYTES = 64 * 1024 * 1024;
+            for (const [rel, rawContent] of Object.entries(mergedPackageFiles)) {
+              if (rel.toLowerCase().endsWith(".fms")) {
+                const trimmed = rawContent.trim();
+                const cleanB64 = trimmed.startsWith("base64:")
+                  ? trimmed.slice("base64:".length).trim()
+                  : trimmed;
+                const decodedLen = Buffer.from(cleanB64, "base64").byteLength;
+                if (decodedLen > MAX_FMS_BYTES) {
+                  throw new TestLabError(
+                    413,
+                    "AUTO_SEED_FMS_TOO_LARGE",
+                    `Archiwum sesji '${rel}' (${decodedLen} B) przekracza limit 64 MiB.`,
+                  );
+                }
+                mergedPackageFiles[rel] = `base64:${cleanB64}`;
+              }
+            }
+            if (
+              effectiveSeed?.kind === "fms_archive" &&
+              !mergedPackageFiles[effectiveSeed.archive_path]
+            ) {
+              throw new ValidationError(
+                `Brak wymaganego pliku archiwum '${effectiveSeed.archive_path}' dla ui_seed.kind='fms_archive'.`,
+              );
+            }
+
+            const auditCtx = toSecurityAuditContext(principal, req, trustProxy);
+            const boundAuthor = resolveAuthenticatedAuthorId(principal);
+            const idemKey = readHeaderString(req, "idempotency-key");
+            const stageIdSet = new Set(effectiveStages.map((st) => st.stage_id));
+            const fallbackStageId = effectiveStages[effectiveStages.length - 1]!.stage_id;
+            const hasSolverStageBarrier = effectiveStages.some((st) =>
+              st.barriers.some(
+                (b: { readonly kind?: string }) => b.kind === "simulation_run_completed",
+              ),
+            );
+            const baseScope = baseVersion.ui_scope ?? scenario.ui_scope ?? "interface_only";
+            const effectiveUiScope = hasSolverStageBarrier ? "interface_and_solver" : baseScope;
+            const remappedAssertions = baseVersion.manifest.assertions.map((assertion) =>
+              stageIdSet.has(assertion.step_id)
+                ? assertion
+                : { ...assertion, step_id: fallbackStageId },
+            );
+
+            const saved = store.createScenarioVersion(
+              scenario.scenario_id,
+              {
+                base_version_id: baseVersion.version_id,
+                title: nextTitle,
+                goal: nextGoal,
+                ...(boundAuthor ? { author: boundAuthor } : {}),
+                mode: "ui",
+                ui_scope: effectiveUiScope,
+                target: baseVersion.target,
+                profile: baseVersion.profile,
+                timeout_s: baseVersion.timeout_s,
+                webgl_profile: effectiveWebglProfile,
+                ui_seed: effectiveSeed,
+                ui_stages: effectiveStages,
+                ui_guardian_policy: effectiveGuardianPolicy,
+                steps: effectiveStages.map((st) => ({
+                  step_id: st.stage_id,
+                  action: st.title,
+                })),
+                assertions: remappedAssertions,
+                entrypoint_source: compiled.specSource,
+                package_files: mergedPackageFiles,
+                source_commit: session.target_commit_sha !== "HEAD" ? session.target_commit_sha : baseVersion.source_commit,
+                publish_candidate: body.publish_candidate === true,
+              },
+              idemKey,
+              {
+                actor_rbac_role: principal.rbacRole,
+                audit: auditCtx,
+              },
+            );
+
+            const closedOrUpdatedSession =
+              body.close_session === false
+                ? store.updateUiRecorderSessionDraft(recId, {
+                    draft_ui_seed: effectiveSeed,
+                    draft_ui_stages: effectiveStages,
+                  })
+                : (() => {
+                    const closed = store.closeUiRecorderSession(recId, "closed", auditCtx);
+                    uiRecorderRelayHub.closeSession(recId);
+                    return closed;
+                  })();
+
+            sendJson(res, saved.reused ? 200 : 201, {
+              scenario: saved.scenario,
+              version: saved.version,
+              reused: saved.reused,
+              compiled_spec: compiled.specSource,
+              preserved_block_ids: compiled.preservedBlockIds,
+              session: closedOrUpdatedSession,
+            });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/workers/ui-recorder/claim") {
+            const binding = authenticateWorker(req);
+            if (binding.worker_type !== "runner-ui") {
+              throw new ForbiddenError(
+                "Tylko wykonawca typu 'runner-ui' (zakres 'worker:ui') może pobierać sesje rejestratora UI.",
+              );
+            }
+            const body = await readJsonBody<{
+              worker_id?: string;
+              node_id?: string | null;
+              environment_ids?: readonly string[];
+            }>(req);
+            if (body.worker_id !== undefined) {
+              assertBoundWorkerIdentity(
+                binding,
+                body.worker_id,
+                "runner-ui",
+                body.environment_ids,
+              );
+            }
+            const claimed = store.claimNextUiRecorderSession({
+              worker_id: binding.worker_id,
+              node_id: body.node_id ?? null,
+              allowed_environment_ids: binding.allowed_environment_ids,
+            });
+            if (!claimed) {
+              sendJson(res, 200, { claimed: false, session: null, tunnel_ws_path: null });
+              return;
+            }
+            uiRecorderRelayHub.registerSession({
+              recorderSessionId: claimed.session.recorder_session_id,
+              ownerUserId: claimed.session.owner_user_id,
+            });
+            sendJson(res, 200, {
+              claimed: true,
+              session: claimed.session,
+              target_url: claimed.target_url,
+              tunnel_ws_path: `/api/workers/ui-recorder/sessions/${encodeURIComponent(claimed.session.recorder_session_id)}/tunnel`,
+            });
+            return;
+          }
+
           // Shared worker dispatch protocol
           if (method === "GET" && pathname === "/api/workers") {
             sendJson(res, 200, { workers: store.listWorkers() });
@@ -4340,5 +4836,272 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
   server.keepAliveTimeout = 130_000;
   server.headersTimeout = 135_000;
   server.requestTimeout = 300_000;
+
+  // Mode B Outbound Worker Tunnel <-> Portal Owner Client RFC 6455 WebSocket Relay (Ruling P3-R6)
+  const activeUpgradedSockets = new Set<import("node:stream").Duplex>();
+  server.on("upgrade", (req, socket, head) => {
+    activeUpgradedSockets.add(socket);
+    socket.once("close", () => {
+      activeUpgradedSockets.delete(socket);
+    });
+    try {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      const pathname = decodeURIComponent(url.pathname);
+
+      const workerTunnelMatch = pathname.match(
+        /^\/api\/workers\/ui-recorder\/sessions\/([^/]+)\/tunnel$/,
+      );
+      if (workerTunnelMatch) {
+        const recId = workerTunnelMatch[1]!;
+        let binding: WorkerCredentialBinding;
+        try {
+          binding = authenticateWorker(req);
+        } catch (err) {
+          const status = err instanceof TestLabError ? err.statusCode : 401;
+          rejectWebSocketUpgrade(
+            socket,
+            status,
+            status === 403 ? "Forbidden" : "Unauthorized",
+            err instanceof Error ? err.message : "Unauthorized worker",
+          );
+          return;
+        }
+        if (binding.worker_type !== "runner-ui") {
+          rejectWebSocketUpgrade(
+            socket,
+            403,
+            "Forbidden",
+            "Worker tunnel requires runner-ui (worker:ui) credential.",
+          );
+          return;
+        }
+
+        const session = store.getUiRecorderSession(recId);
+        if (!session || session.status === "closed" || session.status === "failed") {
+          rejectWebSocketUpgrade(
+            socket,
+            404,
+            "Not Found",
+            `Active UI recorder session '${recId}' not found.`,
+          );
+          return;
+        }
+
+        const wsConn = acceptWebSocketUpgrade(req, socket, head);
+        if (!wsConn) return;
+
+        uiRecorderRelayHub.registerSession({
+          recorderSessionId: recId,
+          ownerUserId: session.owner_user_id,
+        });
+
+        const detachWorker = uiRecorderRelayHub.attachWorkerTunnel(
+          recId,
+          (payload) => wsConn.sendPayload(payload),
+          () => wsConn.close(1000, "session_closed"),
+        );
+
+        wsConn.onMessage((msg, isBinary) => {
+          if (isBinary) {
+            uiRecorderRelayHub.forwardWorkerFrame(recId, msg);
+            return;
+          }
+          const text = typeof msg === "string" ? msg : msg.toString("utf8");
+          try {
+            const parsed = JSON.parse(text) as Record<string, unknown>;
+            if (parsed.type === "screencast_frame") {
+              uiRecorderRelayHub.forwardWorkerFrame(recId, text);
+              return;
+            }
+            if (
+              parsed.type === "draft_fixtures_sync" &&
+              parsed.fixtures &&
+              typeof parsed.fixtures === "object"
+            ) {
+              store.updateUiRecorderSessionDraft(recId, {
+                draft_fixtures: parsed.fixtures as Record<string, string>,
+              });
+              return;
+            }
+            const snap =
+              parsed.type === "session_snapshot" ||
+              parsed.type === "stage_sealed" ||
+              parsed.type === "drift_detected"
+                ? (parsed.snapshot as Record<string, unknown> | undefined)
+                : undefined;
+            if (snap && typeof snap === "object") {
+              const autoSeed = Boolean(snap.autoSeedCaptured);
+              const nextStatus =
+                snap.status === "recording" || autoSeed ? "recording" : "dirty_prep";
+              store.updateUiRecorderSessionDraft(recId, {
+                status: nextStatus,
+                ...(snap.sealModifier === "ctrl" || snap.sealModifier === "alt"
+                  ? { seal_modifier: snap.sealModifier }
+                  : {}),
+                ...(snap.backgroundTracking === "track" ||
+                snap.backgroundTracking === "ignore_explore"
+                  ? { background_tracking: snap.backgroundTracking }
+                  : {}),
+                auto_seed_captured: autoSeed,
+                ...(snap.uiSeed !== undefined
+                  ? { draft_ui_seed: (snap.uiSeed as UiSeedSpec | null) ?? null }
+                  : {}),
+                ...(Array.isArray(snap.stages)
+                  ? { draft_ui_stages: snap.stages as UiStageSpec[] }
+                  : {}),
+                ...(parsed.fixtures && typeof parsed.fixtures === "object"
+                  ? { draft_fixtures: parsed.fixtures as Record<string, string> }
+                  : {}),
+              });
+            }
+          } catch {
+            // Forward non-JSON text frame unchanged
+          }
+          uiRecorderRelayHub.forwardWorkerEvent(recId, text);
+        });
+
+        wsConn.onClose(() => {
+          detachWorker();
+        });
+        return;
+      }
+
+      const clientMatch = pathname.match(/^\/api\/ui-recorder\/sessions\/([^/]+)\/client$/);
+      if (clientMatch) {
+        const recId = clientMatch[1]!;
+        const secFetchSiteRaw = req.headers["sec-fetch-site"];
+        const secFetchSite =
+          typeof secFetchSiteRaw === "string" ? secFetchSiteRaw.trim().toLowerCase() : "";
+        if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+          rejectWebSocketUpgrade(
+            socket,
+            403,
+            "Forbidden",
+            "Cross-site Sec-Fetch-Site rejected on recorder WebSocket.",
+          );
+          return;
+        }
+        if (!isAllowedStreamOrigin(req, publicOrigin, trustProxy)) {
+          rejectWebSocketUpgrade(
+            socket,
+            403,
+            "Forbidden",
+            "Disallowed Origin on recorder WebSocket.",
+          );
+          return;
+        }
+
+        let ownerUserId: string;
+        try {
+          const authRes = requireUiRecorderPrincipal(req);
+          ownerUserId = authRes.ownerUserId;
+        } catch (err) {
+          const status = err instanceof TestLabError ? err.statusCode : 401;
+          rejectWebSocketUpgrade(
+            socket,
+            status,
+            status === 403 ? "Forbidden" : "Unauthorized",
+            err instanceof Error ? err.message : "Authentication required",
+          );
+          return;
+        }
+
+        const session = store.getUiRecorderSession(recId);
+        if (!session || session.status === "closed" || session.status === "failed") {
+          rejectWebSocketUpgrade(
+            socket,
+            404,
+            "Not Found",
+            `Active UI recorder session '${recId}' not found.`,
+          );
+          return;
+        }
+
+        uiRecorderRelayHub.registerSession({
+          recorderSessionId: recId,
+          ownerUserId: session.owner_user_id,
+        });
+
+        if (ownerUserId !== session.owner_user_id) {
+          rejectWebSocketUpgrade(
+            socket,
+            403,
+            "Forbidden",
+            "FORBIDDEN_RECORDER_OWNER: user is not the owner of this recorder session.",
+          );
+          return;
+        }
+
+        const wsConn = acceptWebSocketUpgrade(req, socket, head);
+        if (!wsConn) return;
+
+        let detachClient: () => void;
+        try {
+          detachClient = uiRecorderRelayHub.attachClient(
+            recId,
+            ownerUserId,
+            (payload) => wsConn.sendPayload(payload),
+            () => wsConn.close(1000, "session_closed"),
+          );
+        } catch (err) {
+          wsConn.close(1008, err instanceof Error ? err.message : "FORBIDDEN_RECORDER_OWNER");
+          return;
+        }
+
+        wsConn.onMessage((msg) => {
+          const text = typeof msg === "string" ? msg : msg.toString("utf8");
+          try {
+            uiRecorderRelayHub.forwardClientCommand(recId, ownerUserId, text);
+          } catch (err) {
+            wsConn.sendText(
+              JSON.stringify({
+                type: "recorder_error",
+                code: "CLIENT_COMMAND_ERROR",
+                message: err instanceof Error ? err.message : String(err),
+              }),
+            );
+          }
+        });
+
+        wsConn.onClose(() => {
+          detachClient();
+        });
+        return;
+      }
+
+      rejectWebSocketUpgrade(socket, 404, "Not Found", `Unknown WebSocket endpoint '${pathname}'.`);
+    } catch {
+      rejectWebSocketUpgrade(socket, 400, "Bad Request", "Malformed WebSocket upgrade request.");
+    }
+  });
+
+  const closeUpgradedWebSockets = () => {
+    uiRecorderRelayHub.closeAll();
+    for (const sock of [...activeUpgradedSockets]) {
+      activeUpgradedSockets.delete(sock);
+      if (!sock.destroyed) {
+        sock.destroy();
+      }
+    }
+  };
+
+  if (typeof server.closeAllConnections === "function") {
+    const origCloseAllConnections = server.closeAllConnections.bind(server);
+    server.closeAllConnections = () => {
+      closeUpgradedWebSockets();
+      origCloseAllConnections();
+    };
+  }
+
+  const origServerClose = server.close.bind(server);
+  server.close = ((cb?: (err?: Error) => void) => {
+    closeUpgradedWebSockets();
+    return origServerClose(cb);
+  }) as typeof server.close;
+
+  server.on("close", () => {
+    closeUpgradedWebSockets();
+  });
+
   return server;
 }

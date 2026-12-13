@@ -2716,3 +2716,74 @@ export interface ReleaseQualificationReceiptV1 {
   readonly key_id?: string | null;
   readonly signature: string;
 }
+
+export type UiRecorderSessionMode = "local_headed" | "remote_stream";
+
+export type UiRecorderSealModifier = "ctrl" | "alt";
+
+export type UiRecorderBackgroundTracking = "track" | "ignore_explore";
+
+export type UiRecorderSessionStatus =
+  | "provisioning"
+  | "dirty_prep"
+  | "recording"
+  | "saving"
+  | "closed"
+  | "failed";
+
+export interface UiRecorderSessionRecord {
+  readonly recorder_session_id: string;
+  readonly scenario_id: string;
+  readonly base_version_id: string | null;
+  readonly mode: UiRecorderSessionMode;
+  readonly node_id: string;
+  readonly slot_id: string | null;
+  readonly environment_id?: string | null;
+  readonly allocated_gpu_uuid?: string | null;
+  readonly target_commit_sha: string;
+  readonly webgl_profile: WebGlProfile;
+  readonly viewport_spec: string;
+  readonly seal_modifier: UiRecorderSealModifier;
+  readonly background_tracking: UiRecorderBackgroundTracking;
+  readonly status: UiRecorderSessionStatus;
+  readonly auto_seed_captured: boolean;
+  readonly draft_ui_seed: UiSeedSpec | null;
+  readonly draft_ui_stages: readonly UiStageSpec[];
+  readonly custom_blocks: Readonly<Record<string, string>>;
+  readonly draft_fixture_paths?: readonly string[];
+  readonly owner_user_id: string;
+  readonly lease_expires_at: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface CreateUiRecorderSessionInput {
+  readonly scenario_id: string;
+  readonly base_version_id?: string | null;
+  readonly mode?: UiRecorderSessionMode;
+  readonly node_id?: string | null;
+  readonly slot_id?: string | null;
+  readonly environment_id?: string | null;
+  readonly gpu_uuid?: string | null;
+  readonly target_commit_sha: string;
+  readonly webgl_profile?: WebGlProfile;
+  readonly viewport_spec?: string;
+  readonly seal_modifier?: UiRecorderSealModifier;
+  readonly background_tracking?: UiRecorderBackgroundTracking;
+  readonly custom_blocks?: Readonly<Record<string, string>>;
+  readonly owner_user_id: string;
+  readonly idle_timeout_s?: number;
+}
+
+export interface UpdateUiRecorderSessionDraftInput {
+  readonly status?: UiRecorderSessionStatus;
+  readonly slot_id?: string | null;
+  readonly seal_modifier?: UiRecorderSealModifier;
+  readonly background_tracking?: UiRecorderBackgroundTracking;
+  readonly auto_seed_captured?: boolean;
+  readonly draft_ui_seed?: UiSeedSpec | null;
+  readonly draft_ui_stages?: readonly UiStageSpec[];
+  readonly custom_blocks?: Readonly<Record<string, string>>;
+  readonly draft_fixtures?: Readonly<Record<string, string>>;
+  readonly idle_timeout_s?: number;
+}

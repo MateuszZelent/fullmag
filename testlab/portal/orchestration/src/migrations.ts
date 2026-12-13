@@ -1303,6 +1303,64 @@ const MIGRATIONS: readonly Migration[] = [
         ON oracle_result_cache(script_sha256, oracle_version, epilogue_version, created_at DESC);
     `,
   },
+  {
+    id: "015_ui_recorder_resource_reservations",
+    disableForeignKeys: true,
+    sql: `
+      CREATE TABLE resource_reservations_v15 (
+        reservation_id TEXT PRIMARY KEY,
+        attempt_id TEXT REFERENCES run_attempts(attempt_id) ON DELETE CASCADE,
+        recorder_session_id TEXT REFERENCES ui_recorder_sessions(recorder_session_id) ON DELETE CASCADE,
+        environment_id TEXT NOT NULL REFERENCES environments(environment_id),
+        resource_kind TEXT NOT NULL CHECK (resource_kind IN ('browser_session', 'solver_compute')),
+        node_id TEXT,
+        gpu_uuid TEXT,
+        gpu_model TEXT,
+        lease_generation INTEGER NOT NULL,
+        holder_worker_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'released', 'held_reconciling')),
+        acquired_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        released_at TEXT,
+        CHECK (attempt_id IS NOT NULL OR recorder_session_id IS NOT NULL)
+      );
+
+      INSERT INTO resource_reservations_v15 (
+        reservation_id, attempt_id, recorder_session_id, environment_id, resource_kind,
+        node_id, gpu_uuid, gpu_model, lease_generation, holder_worker_id,
+        status, acquired_at, expires_at, released_at
+      )
+      SELECT
+        reservation_id, attempt_id, NULL, environment_id, resource_kind,
+        node_id, gpu_uuid, gpu_model, lease_generation, holder_worker_id,
+        status, acquired_at, expires_at, released_at
+      FROM resource_reservations;
+
+      DROP TABLE resource_reservations;
+      ALTER TABLE resource_reservations_v15 RENAME TO resource_reservations;
+
+      CREATE INDEX IF NOT EXISTS idx_reservations_active
+        ON resource_reservations(environment_id, resource_kind, status);
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_reservations_exclusive_gpu_active
+        ON resource_reservations(gpu_uuid COLLATE NOCASE)
+        WHERE status IN ('active', 'held_reconciling') AND gpu_uuid IS NOT NULL;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_reservations_exclusive_env_active
+        ON resource_reservations(environment_id, resource_kind)
+        WHERE status IN ('active', 'held_reconciling') AND gpu_uuid IS NULL;
+
+      CREATE INDEX IF NOT EXISTS idx_reservations_node_gpu
+        ON resource_reservations(node_id, gpu_uuid, status);
+
+      CREATE INDEX IF NOT EXISTS idx_reservations_attempt
+        ON resource_reservations(attempt_id, acquired_at ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_reservations_recorder_session
+        ON resource_reservations(recorder_session_id, status)
+        WHERE recorder_session_id IS NOT NULL;
+    `,
+  },
 ];
 
 export function applyMigrations(

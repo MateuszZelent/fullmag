@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./compiler": {
+      "types": "./dist/stages/compiler.d.ts",
+      "default": "./dist/stages/compiler.js"
     }
   },
   "dependencies": {

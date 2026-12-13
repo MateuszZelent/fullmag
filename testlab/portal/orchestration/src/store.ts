@@ -70,6 +70,7 @@ import {
   type ConvergenceOrderSeries,
   type CreateApiTokenInput,
   type CreateCampaignInput,
+  type CreateUiRecorderSessionInput,
   type DeclarativeCatalogEntry,
   type DraftCriteriaEvalRequest,
   type DraftCriteriaEvalResponse,
@@ -172,7 +173,16 @@ import {
   type TestPipelineRecord,
   type TestSuiteInput,
   type TestSuiteRecord,
+  type UiGuardianPolicy,
+  type UiRecorderBackgroundTracking,
+  type UiRecorderSealModifier,
+  type UiRecorderSessionMode,
+  type UiRecorderSessionRecord,
+  type UiRecorderSessionStatus,
   type UiScope,
+  type UiSeedSpec,
+  type UiStageSpec,
+  type UpdateUiRecorderSessionDraftInput,
   type UserRecord,
   type UserSessionRecord,
   type ValidationCacheLookupResult,
@@ -180,6 +190,7 @@ import {
   type VersionActivationRecord,
   type VersionQualificationRecord,
   type VisualHygieneVerdict,
+  type WebGlProfile,
   type WorkerArtifactUploadRequest,
   type WorkerClaimAssignment,
   type WorkerClaimRequest,
@@ -1491,6 +1502,7 @@ export class TestLabStore {
     mkdirSync(path.join(options.artifactsDir, "attempts"), { recursive: true });
     mkdirSync(path.join(options.artifactsDir, "references"), { recursive: true });
     mkdirSync(path.join(options.artifactsDir, "oracle-cache"), { recursive: true });
+    mkdirSync(path.join(options.artifactsDir, "recorder-sessions"), { recursive: true });
 
     this.db = new DatabaseSync(options.dbPath);
     applyMigrations(this.db);
@@ -2196,6 +2208,23 @@ export class TestLabStore {
       typeof row.watch_paths_json === "string" && row.watch_paths_json.trim()
         ? (JSON.parse(row.watch_paths_json) as string[])
         : [];
+    const manifest = JSON.parse(String(row.manifest_json)) as ScenarioManifestV1;
+    const parsedUiSeed =
+      typeof row.ui_seed_json === "string" && row.ui_seed_json.trim()
+        ? (JSON.parse(row.ui_seed_json) as UiSeedSpec)
+        : (manifest.ui_seed ?? null);
+    const parsedUiStages =
+      typeof row.ui_stages_json === "string" && row.ui_stages_json.trim()
+        ? (JSON.parse(row.ui_stages_json) as UiStageSpec[])
+        : (manifest.ui_stages ?? null);
+    const parsedUiGuardianPolicy =
+      typeof row.ui_guardian_policy_json === "string" && row.ui_guardian_policy_json.trim()
+        ? (JSON.parse(row.ui_guardian_policy_json) as UiGuardianPolicy)
+        : (manifest.ui_guardian_policy ?? null);
+    const resolvedWebglProfile: WebGlProfile | null =
+      row.webgl_profile === "swiftshader" || row.webgl_profile === "nvidia_egl"
+        ? row.webgl_profile
+        : (manifest.webgl_profile ?? null);
     return {
       version_id: String(row.version_id),
       scenario_id: scenarioId,
@@ -2208,7 +2237,7 @@ export class TestLabStore {
       profile: String(row.profile_key),
       timeout_s: Number(row.timeout_s),
       goal: String(row.goal),
-      manifest: JSON.parse(String(row.manifest_json)) as ScenarioManifestV1,
+      manifest,
       manifest_yaml: String(row.manifest_yaml),
       layout: resolveTestRepositoryLayout(scenarioId, mode),
       source_commit: row.source_commit === null ? null : String(row.source_commit),
@@ -2249,6 +2278,10 @@ export class TestLabStore {
         typeof row.fidelity_diagnostics_json === "string" && row.fidelity_diagnostics_json.trim()
           ? (JSON.parse(row.fidelity_diagnostics_json) as ImporterDiagnosticItem[])
           : [],
+      webgl_profile: resolvedWebglProfile,
+      ui_seed: parsedUiSeed,
+      ui_stages: parsedUiStages,
+      ui_guardian_policy: parsedUiGuardianPolicy,
       created_by: String(row.created_by),
       created_at: String(row.created_at),
     };
@@ -2845,9 +2878,10 @@ export class TestLabStore {
             qualification_status, test_level, purposes_json, product_area,
             evidence_tier, execution_adapter, requested_lane, repo_suite_key,
             watch_paths_json, source_kind, study_family, default_variants_json,
-            fidelity_diagnostics_json, idempotency_key, request_payload_hash,
-            created_by, created_at
-          ) VALUES (?, ?, 1, 'testlab/v1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            fidelity_diagnostics_json, ui_seed_json, ui_stages_json,
+            ui_guardian_policy_json, webgl_profile, idempotency_key,
+            request_payload_hash, created_by, created_at
+          ) VALUES (?, ?, 1, 'testlab/v1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           versionId,
@@ -2880,6 +2914,10 @@ export class TestLabStore {
           studyFamily,
           JSON.stringify(defaultVariants),
           JSON.stringify(fidelityDiagnostics),
+          manifest.ui_seed ? JSON.stringify(manifest.ui_seed) : null,
+          manifest.ui_stages ? JSON.stringify(manifest.ui_stages) : null,
+          manifest.ui_guardian_policy ? JSON.stringify(manifest.ui_guardian_policy) : null,
+          manifest.webgl_profile ?? null,
           key,
           payloadHash,
           author,
@@ -3141,9 +3179,10 @@ export class TestLabStore {
             qualification_status, test_level, purposes_json, product_area,
             evidence_tier, execution_adapter, requested_lane, repo_suite_key,
             watch_paths_json, source_kind, study_family, default_variants_json,
-            fidelity_diagnostics_json, idempotency_key, request_payload_hash,
-            created_by, created_at
-          ) VALUES (?, ?, ?, 'testlab/v1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            fidelity_diagnostics_json, ui_seed_json, ui_stages_json,
+            ui_guardian_policy_json, webgl_profile, idempotency_key,
+            request_payload_hash, created_by, created_at
+          ) VALUES (?, ?, ?, 'testlab/v1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           versionId,
@@ -3177,6 +3216,10 @@ export class TestLabStore {
           studyFamily,
           JSON.stringify(defaultVariants),
           JSON.stringify(fidelityDiagnostics),
+          manifest.ui_seed ? JSON.stringify(manifest.ui_seed) : null,
+          manifest.ui_stages ? JSON.stringify(manifest.ui_stages) : null,
+          manifest.ui_guardian_policy ? JSON.stringify(manifest.ui_guardian_policy) : null,
+          manifest.webgl_profile ?? null,
           key,
           payloadHash,
           author,
@@ -6236,7 +6279,7 @@ export class TestLabStore {
 
             const busyGpuRows = this.db
               .prepare(
-                `SELECT gpu_uuid, attempt_id, status
+                `SELECT gpu_uuid, COALESCE(attempt_id, recorder_session_id, reservation_id) AS attempt_id, status
                    FROM resource_reservations
                   WHERE resource_kind = 'solver_compute' AND gpu_uuid IS NOT NULL
                     AND status IN ('active', 'held_reconciling')`,
@@ -6283,7 +6326,7 @@ export class TestLabStore {
           } else {
             const busy = this.db
               .prepare(
-                `SELECT reservation_id, attempt_id, status
+                `SELECT reservation_id, COALESCE(attempt_id, recorder_session_id, reservation_id) AS attempt_id, status
                    FROM resource_reservations
                   WHERE environment_id = ?
                     AND resource_kind = ?
@@ -10517,7 +10560,7 @@ export class TestLabStore {
       for (const resKind of reqResources) {
         const busyRun = this.db
           .prepare(
-            `SELECT attempt_id FROM resource_reservations
+            `SELECT COALESCE(attempt_id, recorder_session_id, reservation_id) AS attempt_id FROM resource_reservations
               WHERE environment_id = ? AND resource_kind = ? AND status IN ('active', 'held_reconciling')
               LIMIT 1`,
           )
@@ -21959,6 +22002,656 @@ export class TestLabStore {
       }
     }
     return out.reverse();
+  }
+
+  // ── FullMagValid v4: Mode A / Mode B Interactive UI Stage Recorder Sessions & Reservations ──
+
+  private recorderSessionDraftDir(recorderSessionId: string): string {
+    const safeId = recorderSessionId.replace(/[^A-Za-z0-9_-]/g, "_");
+    return path.join(this.artifactsDir, "recorder-sessions", safeId);
+  }
+
+  private writeRecorderSessionDraftFixtures(
+    recorderSessionId: string,
+    fixtures: Readonly<Record<string, string>>,
+  ): void {
+    const root = path.resolve(this.recorderSessionDraftDir(recorderSessionId));
+    mkdirSync(root, { recursive: true });
+    for (const [relPath, content] of Object.entries(fixtures)) {
+      if (!isSafeRelativePath(relPath)) {
+        throw new ValidationError(`Nieprawidłowa ścieżka pliku roboczego rejestratora: '${relPath}'.`);
+      }
+      const safeRel = sanitizeRelativePath(relPath, "draft_fixture");
+      const target = path.resolve(root, safeRel);
+      if (!target.startsWith(`${root}${path.sep}`)) {
+        throw new ValidationError(`Ścieżka pliku roboczego '${relPath}' wychodzi poza katalog sesji.`);
+      }
+      mkdirSync(path.dirname(target), { recursive: true });
+      writeFileSync(target, content, "utf8");
+    }
+  }
+
+  readRecorderSessionDraftFixtures(recorderSessionId: string): Record<string, string> {
+    const root = path.resolve(this.recorderSessionDraftDir(recorderSessionId));
+    if (!existsSync(root)) return {};
+    const relPaths = this.walkFilesRelative(root);
+    const out: Record<string, string> = {};
+    for (const rel of relPaths) {
+      if (!isSafeRelativePath(rel)) continue;
+      const full = path.resolve(root, rel);
+      if (!full.startsWith(`${root}${path.sep}`)) continue;
+      try {
+        out[rel] = readFileSync(full, "utf8");
+      } catch {
+        // Ignore unreadable draft files
+      }
+    }
+    return out;
+  }
+
+  private expireIdleUiRecorderSessionsInternal(now: string): number {
+    const expired = this.db
+      .prepare(
+        `SELECT recorder_session_id
+           FROM ui_recorder_sessions
+          WHERE status IN ('provisioning', 'dirty_prep', 'recording')
+            AND lease_expires_at <= ?`,
+      )
+      .all(now) as Array<{ recorder_session_id: string }>;
+    for (const row of expired) {
+      this.db
+        .prepare(
+          `UPDATE ui_recorder_sessions
+              SET status = 'closed', updated_at = ?
+            WHERE recorder_session_id = ?`,
+        )
+        .run(now, row.recorder_session_id);
+      this.db
+        .prepare(
+          `UPDATE resource_reservations
+              SET status = 'released', released_at = ?
+            WHERE recorder_session_id = ? AND status IN ('active', 'held_reconciling')`,
+        )
+        .run(now, row.recorder_session_id);
+    }
+    return expired.length;
+  }
+
+  expireIdleUiRecorderSessions(referenceNowIso?: string): number {
+    const now = referenceNowIso ?? nowIso();
+    return this.runInTransaction(() => this.expireIdleUiRecorderSessionsInternal(now));
+  }
+
+  private mapUiRecorderSessionRow(row: Record<string, unknown>): UiRecorderSessionRecord {
+    const recId = String(row.recorder_session_id);
+    const activeReservations = this.db
+      .prepare(
+        `SELECT environment_id, resource_kind, gpu_uuid
+           FROM resource_reservations
+          WHERE recorder_session_id = ?
+          ORDER BY acquired_at ASC`,
+      )
+      .all(recId) as Array<{
+      environment_id: string;
+      resource_kind: string;
+      gpu_uuid: string | null;
+    }>;
+    const browserRes = activeReservations.find((r) => r.resource_kind === "browser_session");
+    const gpuRes = activeReservations.find((r) => r.gpu_uuid !== null);
+    const draftDir = path.resolve(this.recorderSessionDraftDir(recId));
+    const draftFixturePaths = existsSync(draftDir) ? this.walkFilesRelative(draftDir) : [];
+
+    return {
+      recorder_session_id: recId,
+      scenario_id: String(row.scenario_id),
+      base_version_id:
+        row.base_version_id === null || row.base_version_id === undefined
+          ? null
+          : String(row.base_version_id),
+      mode: String(row.mode) as UiRecorderSessionMode,
+      node_id: String(row.node_id),
+      slot_id: row.slot_id === null || row.slot_id === undefined ? null : String(row.slot_id),
+      environment_id: browserRes?.environment_id ?? null,
+      allocated_gpu_uuid: gpuRes?.gpu_uuid ?? null,
+      target_commit_sha: String(row.target_commit_sha),
+      webgl_profile: (row.webgl_profile === "nvidia_egl" ? "nvidia_egl" : "swiftshader") as WebGlProfile,
+      viewport_spec: String(row.viewport_spec),
+      seal_modifier: (row.seal_modifier === "alt" ? "alt" : "ctrl") as UiRecorderSealModifier,
+      background_tracking: (
+        row.background_tracking === "ignore_explore" ? "ignore_explore" : "track"
+      ) as UiRecorderBackgroundTracking,
+      status: String(row.status) as UiRecorderSessionStatus,
+      auto_seed_captured: Boolean(Number(row.auto_seed_captured ?? 0)),
+      draft_ui_seed:
+        typeof row.draft_ui_seed_json === "string" && row.draft_ui_seed_json.trim()
+          ? (JSON.parse(row.draft_ui_seed_json) as UiSeedSpec)
+          : null,
+      draft_ui_stages:
+        typeof row.draft_ui_stages_json === "string" && row.draft_ui_stages_json.trim()
+          ? (JSON.parse(row.draft_ui_stages_json) as UiStageSpec[])
+          : [],
+      custom_blocks:
+        typeof row.custom_blocks_json === "string" && row.custom_blocks_json.trim()
+          ? (JSON.parse(row.custom_blocks_json) as Record<string, string>)
+          : {},
+      draft_fixture_paths: draftFixturePaths,
+      owner_user_id: String(row.owner_user_id),
+      lease_expires_at: String(row.lease_expires_at),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  getUiRecorderSession(recorderSessionId: string): UiRecorderSessionRecord | null {
+    const trimmed = typeof recorderSessionId === "string" ? recorderSessionId.trim() : "";
+    if (!trimmed) return null;
+    const row = this.db
+      .prepare("SELECT * FROM ui_recorder_sessions WHERE recorder_session_id = ?")
+      .get(trimmed) as Record<string, unknown> | undefined;
+    return row ? this.mapUiRecorderSessionRow(row) : null;
+  }
+
+  createUiRecorderSession(
+    input: CreateUiRecorderSessionInput,
+    audit?: SecurityAuditContext,
+  ): UiRecorderSessionRecord {
+    const scenarioId = typeof input.scenario_id === "string" ? input.scenario_id.trim() : "";
+    const scenario = this.getScenario(scenarioId);
+    if (!scenario) {
+      throw new NotFoundError(`Nie znaleziono scenariusza '${scenarioId}'.`);
+    }
+    if (scenario.mode !== "ui") {
+      throw new ValidationError(
+        `Sesje rejestratora etapów UI są dostępne wyłącznie dla scenariuszy w trybie 'ui' (bieżący tryb: '${scenario.mode}').`,
+      );
+    }
+
+    const ownerUserId =
+      typeof input.owner_user_id === "string" && input.owner_user_id.trim().length > 0
+        ? input.owner_user_id.trim()
+        : "";
+    if (!ownerUserId) {
+      throw new ValidationError("Pole owner_user_id jest wymagane przy uruchamianiu sesji rejestratora.");
+    }
+
+    const targetCommitSha =
+      typeof input.target_commit_sha === "string" && input.target_commit_sha.trim().length > 0
+        ? input.target_commit_sha.trim()
+        : "HEAD";
+    const mode: UiRecorderSessionMode =
+      input.mode === "local_headed" ? "local_headed" : "remote_stream";
+    const baseVersion = input.base_version_id
+      ? (scenario.versions.find((v) => v.version_id === input.base_version_id) ?? null)
+      : scenario.latest_version;
+    if (input.base_version_id && !baseVersion) {
+      throw new ValidationError(
+        `Nie znaleziono wersji bazowej '${input.base_version_id}' w scenariuszu '${scenarioId}'.`,
+      );
+    }
+
+    const webglProfile: WebGlProfile =
+      input.webgl_profile === "nvidia_egl" || input.webgl_profile === "swiftshader"
+        ? input.webgl_profile
+        : (baseVersion?.webgl_profile ?? "swiftshader");
+    const viewportSpec =
+      typeof input.viewport_spec === "string" && /^\d{3,5}x\d{3,5}$/.test(input.viewport_spec.trim())
+        ? input.viewport_spec.trim()
+        : "1440x900";
+    const sealModifier: UiRecorderSealModifier = input.seal_modifier === "alt" ? "alt" : "ctrl";
+    const backgroundTracking: UiRecorderBackgroundTracking =
+      input.background_tracking === "ignore_explore" ? "ignore_explore" : "track";
+    const nodeId =
+      typeof input.node_id === "string" && input.node_id.trim().length > 0
+        ? input.node_id.trim()
+        : mode === "local_headed"
+          ? "local_workstation"
+          : "default";
+    const slotId =
+      typeof input.slot_id === "string" && input.slot_id.trim().length > 0
+        ? input.slot_id.trim()
+        : null;
+    const idleTimeoutS =
+      typeof input.idle_timeout_s === "number" &&
+      Number.isFinite(input.idle_timeout_s) &&
+      input.idle_timeout_s >= 10
+        ? Math.min(3600, Math.trunc(input.idle_timeout_s))
+        : 900; // 15 minutes default per Spec §3.1
+
+    const envs = this.listEnvironments();
+    const resolvedEnv = input.environment_id
+      ? envs.find((e) => e.environment_id === input.environment_id)
+      : (envs.find((e) => e.environment_id === "env-fullmag-ui") ??
+          envs.find((e) => e.supported_modes.includes("ui")));
+    if (mode === "remote_stream" && (!resolvedEnv || !resolvedEnv.supported_modes.includes("ui"))) {
+      throw new ValidationError("Wybrane środowisko nie obsługuje sesji UI Mode B.");
+    }
+
+    const recId = `uirec_${Date.now().toString(36)}_${randomBytes(6).toString("hex")}`;
+    const initialStatus: UiRecorderSessionStatus =
+      mode === "local_headed" ? "dirty_prep" : "provisioning";
+    const initialSeed = baseVersion?.ui_seed ?? null;
+    const initialStages = baseVersion?.ui_stages ?? [];
+    const customBlocks = input.custom_blocks ?? {};
+
+    return this.runInTransaction(() => {
+      const now = nowIso();
+      const leaseExpiresAt = new Date(Date.parse(now) + idleTimeoutS * 1000).toISOString();
+      this.transitionExpiredLeasesToReconciling(now);
+      this.expireAuthoringSessionsInternal(now);
+      this.expireIdleUiRecorderSessionsInternal(now);
+
+      let allocatedGpu: { readonly uuid: string; readonly model: string | null } | null = null;
+      if (mode === "remote_stream" && resolvedEnv) {
+        const busyBrowser = this.db
+          .prepare(
+            `SELECT COALESCE(attempt_id, recorder_session_id, reservation_id) AS holder_id
+               FROM resource_reservations
+              WHERE environment_id = ?
+                AND resource_kind = 'browser_session'
+                AND gpu_uuid IS NULL
+                AND status IN ('active', 'held_reconciling')
+              LIMIT 1`,
+          )
+          .get(resolvedEnv.environment_id) as { holder_id: string } | undefined;
+        if (busyBrowser) {
+          throw new ConflictError(
+            `Zasób browser_session w środowisku '${resolvedEnv.environment_id}' jest już zajęty przez '${busyBrowser.holder_id}'.`,
+            "RESOURCE_BUSY",
+          );
+        }
+
+        if (webglProfile === "nvidia_egl") {
+          const busyGpuRows = this.db
+            .prepare(
+              `SELECT gpu_uuid, COALESCE(attempt_id, recorder_session_id, reservation_id) AS holder_id
+                 FROM resource_reservations
+                WHERE gpu_uuid IS NOT NULL
+                  AND status IN ('active', 'held_reconciling')`,
+            )
+            .all() as Array<{ gpu_uuid: string; holder_id: string }>;
+          const busyByUuid = new Map(busyGpuRows.map((r) => [r.gpu_uuid.toLowerCase(), r.holder_id]));
+
+          // Collect candidate GPUs from explicit input, runner_nodes, or workers on this node
+          const candidateGpus: Array<{ uuid: string; model: string | null }> = [];
+          if (typeof input.gpu_uuid === "string" && input.gpu_uuid.trim().length > 0) {
+            candidateGpus.push({ uuid: input.gpu_uuid.trim(), model: null });
+          } else {
+            const nodeRow = this.db
+              .prepare("SELECT gpu_devices_json FROM runner_nodes WHERE node_id = ?")
+              .get(nodeId) as { gpu_devices_json?: string | null } | undefined;
+            for (const g of parseGpuDevicesJson(nodeRow?.gpu_devices_json) ?? []) {
+              candidateGpus.push({ uuid: g.uuid, model: g.model });
+            }
+            const workerRows = this.db
+              .prepare(
+                "SELECT gpu_devices_json FROM workers WHERE (node_id = ? OR ? = 'default') AND gpu_devices_json IS NOT NULL",
+              )
+              .all(nodeId, nodeId) as Array<{ gpu_devices_json: string | null }>;
+            for (const wr of workerRows) {
+              for (const g of parseGpuDevicesJson(wr.gpu_devices_json) ?? []) {
+                if (!candidateGpus.some((c) => c.uuid.toLowerCase() === g.uuid.toLowerCase())) {
+                  candidateGpus.push({ uuid: g.uuid, model: g.model });
+                }
+              }
+            }
+          }
+
+          if (candidateGpus.length > 0) {
+            const eligible = candidateGpus.filter(
+              (g) => !this.quarantinedGpus.has(g.uuid.toLowerCase()),
+            );
+            if (eligible.length === 0) {
+              throw new ConflictError(
+                `Wszystkie karty GPU na węźle '${nodeId}' znajdują się w kwarantannie sprzętowej.`,
+                "GPU_QUARANTINED",
+              );
+            }
+            const free = eligible.find((g) => !busyByUuid.has(g.uuid.toLowerCase()));
+            if (!free) {
+              throw new ConflictError(
+                `Wszystkie karty GPU na węźle '${nodeId}' są aktualnie zajęte (profil webgl_profile='nvidia_egl').`,
+                "RESOURCE_BUSY",
+              );
+            }
+            allocatedGpu = free;
+          } else {
+            const syntheticUuid = `gpu-egl-${nodeId}`;
+            if (busyByUuid.has(syntheticUuid.toLowerCase())) {
+              throw new ConflictError(
+                `Zasób GPU EGL na węźle '${nodeId}' jest już zajęty przez '${busyByUuid.get(syntheticUuid.toLowerCase())}'.`,
+                "RESOURCE_BUSY",
+              );
+            }
+            allocatedGpu = { uuid: syntheticUuid, model: "NVIDIA EGL Exclusive Slot" };
+          }
+        }
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO ui_recorder_sessions (
+            recorder_session_id, scenario_id, base_version_id, mode, node_id, slot_id,
+            target_commit_sha, webgl_profile, viewport_spec, seal_modifier, background_tracking,
+            status, auto_seed_captured, draft_ui_seed_json, draft_ui_stages_json,
+            custom_blocks_json, owner_user_id, lease_expires_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          recId,
+          scenarioId,
+          baseVersion?.version_id ?? null,
+          mode,
+          nodeId,
+          slotId,
+          targetCommitSha,
+          webglProfile,
+          viewportSpec,
+          sealModifier,
+          backgroundTracking,
+          initialStatus,
+          initialSeed ? 1 : 0,
+          initialSeed ? JSON.stringify(initialSeed) : null,
+          JSON.stringify(initialStages),
+          JSON.stringify(customBlocks),
+          ownerUserId,
+          leaseExpiresAt,
+          now,
+          now,
+        );
+
+      if (mode === "remote_stream" && resolvedEnv) {
+        this.db
+          .prepare(
+            `INSERT INTO resource_reservations (
+              reservation_id, attempt_id, recorder_session_id, environment_id, resource_kind,
+              node_id, gpu_uuid, gpu_model, lease_generation, holder_worker_id,
+              status, acquired_at, expires_at, released_at
+            ) VALUES (?, NULL, ?, ?, 'browser_session', ?, NULL, NULL, 1, ?, 'active', ?, ?, NULL)`,
+          )
+          .run(
+            `res_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+            recId,
+            resolvedEnv.environment_id,
+            nodeId,
+            `recorder:${ownerUserId}`,
+            now,
+            leaseExpiresAt,
+          );
+
+        if (allocatedGpu) {
+          this.db
+            .prepare(
+              `INSERT INTO resource_reservations (
+                reservation_id, attempt_id, recorder_session_id, environment_id, resource_kind,
+                node_id, gpu_uuid, gpu_model, lease_generation, holder_worker_id,
+                status, acquired_at, expires_at, released_at
+              ) VALUES (?, NULL, ?, ?, 'solver_compute', ?, ?, ?, 1, ?, 'active', ?, ?, NULL)`,
+            )
+            .run(
+              `res_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+              recId,
+              resolvedEnv.environment_id,
+              nodeId,
+              allocatedGpu.uuid,
+              allocatedGpu.model,
+              `recorder:${ownerUserId}`,
+              now,
+              leaseExpiresAt,
+            );
+        }
+
+        this.enqueueProvisionJob({
+          node_id: nodeId,
+          lane: "build_up",
+          slot_id: slotId,
+          requested_commit_sha: targetCommitSha,
+          payload: {
+            kind: "ui_recorder_session",
+            recorder_session_id: recId,
+            scenario_id: scenarioId,
+            target_commit: targetCommitSha,
+            needs_frontend: true,
+            mode: "ui",
+            webgl_profile: webglProfile,
+            gpu_access: webglProfile === "nvidia_egl",
+          },
+        });
+      }
+
+      this.appendSecurityAuditLog({
+        actor_kind: audit?.actor_kind ?? "user",
+        actor_id: audit?.actor_id ?? ownerUserId,
+        action: "ui_recorder.session_started",
+        target_type: "ui_recorder_session",
+        target_id: recId,
+        ip_address: audit?.ip_address ?? null,
+        metadata: {
+          scenario_id: scenarioId,
+          mode,
+          node_id: nodeId,
+          webgl_profile: webglProfile,
+          allocated_gpu_uuid: allocatedGpu?.uuid ?? null,
+          target_commit_sha: targetCommitSha,
+        },
+      });
+
+      const created = this.getUiRecorderSession(recId);
+      if (!created) {
+        throw new Error("Failed to read newly created UI recorder session.");
+      }
+      return created;
+    });
+  }
+
+  updateUiRecorderSessionDraft(
+    recorderSessionId: string,
+    patch: UpdateUiRecorderSessionDraftInput,
+  ): UiRecorderSessionRecord {
+    const existing = this.getUiRecorderSession(recorderSessionId);
+    if (!existing) {
+      throw new NotFoundError(`Nie znaleziono sesji rejestratora '${recorderSessionId}'.`);
+    }
+
+    if (patch.draft_fixtures && Object.keys(patch.draft_fixtures).length > 0) {
+      this.writeRecorderSessionDraftFixtures(recorderSessionId, patch.draft_fixtures);
+    }
+
+    const idleTimeoutS =
+      typeof patch.idle_timeout_s === "number" &&
+      Number.isFinite(patch.idle_timeout_s) &&
+      patch.idle_timeout_s >= 10
+        ? Math.min(3600, Math.trunc(patch.idle_timeout_s))
+        : 900;
+
+    return this.runInTransaction(() => {
+      const now = nowIso();
+      const nextStatus: UiRecorderSessionStatus = patch.status ?? existing.status;
+      const nextSlotId = patch.slot_id !== undefined ? patch.slot_id : existing.slot_id;
+      const nextSealMod: UiRecorderSealModifier = patch.seal_modifier ?? existing.seal_modifier;
+      const nextBg: UiRecorderBackgroundTracking =
+        patch.background_tracking ?? existing.background_tracking;
+      const nextAutoSeed =
+        patch.auto_seed_captured !== undefined
+          ? patch.auto_seed_captured
+          : patch.draft_ui_seed !== undefined
+            ? patch.draft_ui_seed !== null
+            : existing.auto_seed_captured;
+      const nextSeed =
+        patch.draft_ui_seed !== undefined ? patch.draft_ui_seed : existing.draft_ui_seed;
+      const nextStages =
+        patch.draft_ui_stages !== undefined ? patch.draft_ui_stages : existing.draft_ui_stages;
+      const nextCustomBlocks =
+        patch.custom_blocks !== undefined ? patch.custom_blocks : existing.custom_blocks;
+      const nextLeaseExpiresAt = new Date(Date.parse(now) + idleTimeoutS * 1000).toISOString();
+
+      this.db
+        .prepare(
+          `UPDATE ui_recorder_sessions
+              SET status = ?,
+                  slot_id = ?,
+                  seal_modifier = ?,
+                  background_tracking = ?,
+                  auto_seed_captured = ?,
+                  draft_ui_seed_json = ?,
+                  draft_ui_stages_json = ?,
+                  custom_blocks_json = ?,
+                  lease_expires_at = ?,
+                  updated_at = ?
+            WHERE recorder_session_id = ?`,
+        )
+        .run(
+          nextStatus,
+          nextSlotId,
+          nextSealMod,
+          nextBg,
+          nextAutoSeed ? 1 : 0,
+          nextSeed ? JSON.stringify(nextSeed) : null,
+          JSON.stringify(nextStages),
+          JSON.stringify(nextCustomBlocks),
+          nextLeaseExpiresAt,
+          now,
+          recorderSessionId,
+        );
+
+      if (nextStatus === "closed" || nextStatus === "failed") {
+        this.db
+          .prepare(
+            `UPDATE resource_reservations
+                SET status = 'released', released_at = ?
+              WHERE recorder_session_id = ? AND status IN ('active', 'held_reconciling')`,
+          )
+          .run(now, recorderSessionId);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE resource_reservations
+                SET expires_at = ?
+              WHERE recorder_session_id = ? AND status = 'active'`,
+          )
+          .run(nextLeaseExpiresAt, recorderSessionId);
+      }
+
+      const updated = this.getUiRecorderSession(recorderSessionId);
+      if (!updated) {
+        throw new NotFoundError(`Nie znaleziono sesji rejestratora '${recorderSessionId}'.`);
+      }
+      return updated;
+    });
+  }
+
+  claimNextUiRecorderSession(input: {
+    readonly worker_id: string;
+    readonly node_id?: string | null;
+    readonly allowed_environment_ids?: readonly string[];
+  }): { readonly session: UiRecorderSessionRecord; readonly target_url: string | null } | null {
+    const workerId = typeof input.worker_id === "string" ? input.worker_id.trim() : "";
+    if (!workerId) {
+      throw new ValidationError("Pole worker_id jest wymagane przy pobieraniu sesji rejestratora UI.");
+    }
+    const requestedNodeId =
+      typeof input.node_id === "string" && input.node_id.trim().length > 0
+        ? input.node_id.trim()
+        : null;
+
+    return this.runInTransaction(() => {
+      const now = nowIso();
+      this.expireIdleUiRecorderSessionsInternal(now);
+
+      const candidates = this.db
+        .prepare(
+          `SELECT *
+             FROM ui_recorder_sessions
+            WHERE mode = 'remote_stream'
+              AND status = 'provisioning'
+            ORDER BY created_at ASC, rowid ASC`,
+        )
+        .all() as Array<Record<string, unknown>>;
+
+      for (const candidate of candidates) {
+        const sessNodeId = String(candidate.node_id);
+        if (
+          requestedNodeId &&
+          sessNodeId !== "default" &&
+          sessNodeId !== requestedNodeId
+        ) {
+          continue;
+        }
+        const recId = String(candidate.recorder_session_id);
+        const browserRes = this.db
+          .prepare(
+            `SELECT environment_id FROM resource_reservations
+              WHERE recorder_session_id = ? AND resource_kind = 'browser_session'
+              LIMIT 1`,
+          )
+          .get(recId) as { environment_id: string } | undefined;
+
+        if (
+          browserRes &&
+          Array.isArray(input.allowed_environment_ids) &&
+          input.allowed_environment_ids.length > 0 &&
+          !input.allowed_environment_ids.includes(browserRes.environment_id)
+        ) {
+          continue;
+        }
+
+        const nextLeaseExpiresAt = new Date(Date.parse(now) + 900 * 1000).toISOString();
+        this.db
+          .prepare(
+            `UPDATE ui_recorder_sessions
+                SET status = 'dirty_prep',
+                    node_id = ?,
+                    lease_expires_at = ?,
+                    updated_at = ?
+              WHERE recorder_session_id = ? AND status = 'provisioning'`,
+          )
+          .run(requestedNodeId ?? sessNodeId, nextLeaseExpiresAt, now, recId);
+
+        this.db
+          .prepare(
+            `UPDATE resource_reservations
+                SET holder_worker_id = ?,
+                    expires_at = ?
+              WHERE recorder_session_id = ? AND status = 'active'`,
+          )
+          .run(workerId, nextLeaseExpiresAt, recId);
+
+        const envRow = browserRes
+          ? (this.db
+              .prepare("SELECT target_url FROM environments WHERE environment_id = ?")
+              .get(browserRes.environment_id) as { target_url: string | null } | undefined)
+          : undefined;
+
+        const session = this.getUiRecorderSession(recId);
+        if (!session) continue;
+        return {
+          session,
+          target_url: envRow?.target_url ?? null,
+        };
+      }
+      return null;
+    });
+  }
+
+  closeUiRecorderSession(
+    recorderSessionId: string,
+    terminalStatus: "closed" | "failed" = "closed",
+    audit?: SecurityAuditContext,
+  ): UiRecorderSessionRecord {
+    const session = this.updateUiRecorderSessionDraft(recorderSessionId, {
+      status: terminalStatus,
+    });
+    if (audit) {
+      this.appendSecurityAuditLog({
+        actor_kind: audit.actor_kind ?? "user",
+        actor_id: audit.actor_id ?? session.owner_user_id,
+        action: "ui_recorder.session_closed",
+        target_type: "ui_recorder_session",
+        target_id: recorderSessionId,
+        ip_address: audit.ip_address ?? null,
+        metadata: { terminal_status: terminalStatus },
+      });
+    }
+    return session;
   }
 }
 

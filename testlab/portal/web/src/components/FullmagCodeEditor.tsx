@@ -22,6 +22,7 @@ import { createCellsFoldExtension } from "../editor/cmCellsFold";
 import { createFullmagDslExtension } from "../editor/cmFullmagDsl";
 import {
   createLanguageExtension,
+  shouldEnableFullmagPythonDsl,
   type FullmagEditorLanguage,
 } from "../editor/cmLanguages";
 import { createFullmagEditorTheme, createLineWrapController } from "../editor/cmTheme";
@@ -207,12 +208,19 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
     return () => { active = false; };
   }, [language, languageCompartment]);
 
+  const enablePythonDsl = useMemo(
+    () =>
+      shouldEnableFullmagPythonDsl(language) &&
+      (!fileLabel || shouldEnableFullmagPythonDsl(fileLabel)),
+    [fileLabel, language],
+  );
+
   useEffect(() => {
     viewRef.current?.dispatch({
-      effects: dslCompartment.reconfigure(language === "python"
+      effects: dslCompartment.reconfigure(enablePythonDsl
         ? [createCellsFoldExtension(), readOnly ? [] : createFullmagDslExtension()] : []),
     });
-  }, [language, readOnly, dslCompartment]);
+  }, [enablePythonDsl, readOnly, dslCompartment]);
 
   // Sync readOnly & Tab indentation compartments (keeps Tab free in readOnly mode)
   useEffect(() => {

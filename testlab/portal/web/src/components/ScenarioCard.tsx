@@ -64,6 +64,7 @@ const CheckoutHistoryTab = lazy(() => import("./CheckoutHistoryTab").then(m => (
 const ScenarioHistoryTab = lazy(() => import("./ScenarioHistoryTab").then(m => ({ default: m.ScenarioHistoryTab })));
 const ConvergenceChartsView = lazy(() => import("./ConvergenceChartsView").then(m => ({ default: m.ConvergenceChartsView })));
 const StudyDefinitionTab = lazy(() => import("./StudyDefinitionTab").then(m => ({ default: m.StudyDefinitionTab })));
+const UiStageStudioTab = lazy(() => import("./UiStageStudioTab").then(m => ({ default: m.UiStageStudioTab })));
 const StudyVariantsCampaignTab = lazy(() => import("./StudyVariantsCampaignTab").then(m => ({ default: m.StudyVariantsCampaignTab })));
 const SweepDagGraph = lazy(() => import("./SweepDagGraph").then(m => ({ default: m.SweepDagGraph })));
 const FullmagCodeEditor = lazy(() => import("./FullmagCodeEditor").then(m => ({ default: m.FullmagCodeEditor })));
@@ -291,7 +292,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
     { key: "yaml", label: "YAML", icon: FileCode2 },
   ] : [
     { key: "overview", label: "Przegląd", icon: FolderGit2 },
-    { key: "definition", label: scenario.mode === "ui" ? "Skrypt testu" : "Skrypty", icon: FileCode2 },
+    { key: "definition", label: scenario.mode === "ui" ? "Studio etapów UI" : "Skrypty", icon: FileCode2 },
     { key: "assertions", label: "Kroki i asercje", icon: ListChecks },
     { key: "history", label: "Historia", icon: History },
     { key: "yaml", label: "YAML", icon: FileCode2 },
@@ -541,30 +542,52 @@ export function ScenarioCard(props: ScenarioCardProps) {
           )}
           {(contentTab === "definition" || props.definitionBusy) && (
             <div hidden={contentTab !== "definition"}>
-              <StudyDefinitionTab
-                key={version.version_id}
-                onDirtyChange={props.onDirtyChange}
-                onBusyChange={props.onBusyChange}
-                planDirty={props.planDirty}
-                oracleRefresh={oracleRefresh?.versionId === version.version_id ? oracleRefresh.sequence : 0}
-                onOracleCalibrationStarted={versionId =>
-                  setOracleRefresh(previous => ({ versionId, sequence: (previous?.sequence ?? 0) + 1 }))
-                }
-                scenario={scenario}
-                version={version}
-                studyRuns={props.studyRuns}
-                liveDraft={liveScriptDraft}
-                studyFocus={activeFocus}
-                sectionMode={definitionSectionMode}
-                onSelectStudyFocus={handleSelectFocus}
-                onOracleStatusChange={props.onOracleStatusChange}
-                onDraftScriptsChange={handleDraftChange}
-                onProceedToVariants={isPhysical ? () => handleSelectFocus({ kind: "variants" }) : undefined}
-                onVersionCreated={(updated, newVersionId) => {
-                  handleDraftChange(null);
-                  props.onScenarioUpdated?.(updated, newVersionId);
-                }}
-              />
+              {scenario.mode === "ui" ? (
+                <UiStageStudioTab
+                  key={version.version_id}
+                  scenario={scenario}
+                  version={version}
+                  studyRuns={props.studyRuns}
+                  targetCommitSha={
+                    props.targetRevision.commitSha.trim() ||
+                    props.remoteStatus?.master?.commit_sha ||
+                    null
+                  }
+                  selectedNodeId={props.targetRevision.nodeId ?? props.nodes[0]?.node_id ?? null}
+                  selectedEnvironmentId={props.selectedEnvironmentId ?? null}
+                  onDirtyChange={props.onDirtyChange}
+                  onBusyChange={props.onBusyChange}
+                  onVersionCreated={(updated, newVersionId) => {
+                    handleDraftChange(null);
+                    props.onScenarioUpdated?.(updated, newVersionId);
+                  }}
+                />
+              ) : (
+                <StudyDefinitionTab
+                  key={version.version_id}
+                  onDirtyChange={props.onDirtyChange}
+                  onBusyChange={props.onBusyChange}
+                  planDirty={props.planDirty}
+                  oracleRefresh={oracleRefresh?.versionId === version.version_id ? oracleRefresh.sequence : 0}
+                  onOracleCalibrationStarted={versionId =>
+                    setOracleRefresh(previous => ({ versionId, sequence: (previous?.sequence ?? 0) + 1 }))
+                  }
+                  scenario={scenario}
+                  version={version}
+                  studyRuns={props.studyRuns}
+                  liveDraft={liveScriptDraft}
+                  studyFocus={activeFocus}
+                  sectionMode={definitionSectionMode}
+                  onSelectStudyFocus={handleSelectFocus}
+                  onOracleStatusChange={props.onOracleStatusChange}
+                  onDraftScriptsChange={handleDraftChange}
+                  onProceedToVariants={isPhysical ? () => handleSelectFocus({ kind: "variants" }) : undefined}
+                  onVersionCreated={(updated, newVersionId) => {
+                    handleDraftChange(null);
+                    props.onScenarioUpdated?.(updated, newVersionId);
+                  }}
+                />
+              )}
             </div>
           )}
           {contentTab === "definition" || effectiveSubTab === "variants" ? null
