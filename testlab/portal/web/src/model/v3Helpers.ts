@@ -1092,6 +1092,24 @@ export function mx3ComparisonIssue(ex: Mx3ExpectExpression): string | null {
   return null;
 }
 
+/** Importability describes the source, independently of saved or edited assertions and run verdicts. */
+export function mx3ImportSummary(translation: Pick<Mx3TranslateResponse,
+  "extracted_expects" | "stages_detected" | "static_probes_detected" | "diagnostics" | "fidelity_status"
+>) {
+  const total = translation.extracted_expects.length;
+  const skipped = translation.extracted_expects.filter(ex => mx3ComparisonIssue(ex) !== null).length;
+  const staticProbes = translation.static_probes_detected ?? 0;
+  return {
+    total, eligible: total - skipped, skipped, staticProbes,
+    otherStages: translation.stages_detected - staticProbes,
+    needsReview: skipped > 0 || translation.diagnostics.length > 0 || translation.fidelity_status !== "verified",
+  };
+}
+
+export function mx3ScriptConflict(current: string, generated: string): boolean {
+  return current.trim().length > 0 && current !== generated;
+}
+
 export function mx3ExpectsToWizardCriteria(
   expects: readonly Mx3ExpectExpression[],
 ): WizardCriterionDraft[] {

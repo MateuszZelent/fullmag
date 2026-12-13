@@ -1866,6 +1866,8 @@ export interface Mx3TranslateResponse {
   readonly detected_grid: readonly [number, number, number] | null;
   readonly detected_cell_m: readonly [number, number, number] | null;
   readonly stages_detected: number;
+  /** Subset of stages_detected that sample a prescribed state without time integration. */
+  readonly static_probes_detected?: number;
 }
 
 export interface PlannerCapabilityCell {

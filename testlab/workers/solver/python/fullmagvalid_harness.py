@@ -565,6 +565,7 @@ def _energy_mesh(metadata: dict[str, Any], plan: dict[str, Any]) -> dict[str, An
 
 def _read_native_stage_provenance(
     result: Any, stage_dir: Path | None = None, *, energy_steps: list[Any] | None = None,
+    probe_request: dict[str, str] | None = None, probe_origin_s: float = 0.0,
 ) -> dict[str, Any]:
     """Use the final native metadata from the one directory selected by Simulation.run."""
     observed = dict.fromkeys(("backend", "device", "precision", "mode", "execution_engine", "integrator",
@@ -584,6 +585,25 @@ def _read_native_stage_provenance(
     metadata = _read_json_dict(metadata_path) or {}
     run_id, metadata_bound = _native_storage_identity(root, metadata, metadata_path=metadata_path)
     observed["run_id"] = run_id
+    probe_evidence = {}
+    if probe_request is not None:
+        # Keep the sample from the exact metadata selected by the receipt or attestation.
+        # A second directory search could otherwise pick up a different execution.
+        runtime = metadata.get("problem_meta", {}).get("runtime_metadata", {})
+        accepted = metadata.get("accepted_solver_steps")
+        origin = runtime.get("stage_start_time_s", 0.0)
+        rows = metadata.get("scalar_rows", 1)
+        if (not metadata_bound or not run_id or metadata.get("status") != "completed"
+                or runtime.get("static_field_probe") != probe_request
+                or type(origin) not in (int, float) or origin != probe_origin_s
+                or type(accepted) is not int or accepted != 0
+                or type(rows) is not int or rows != 1
+                or not isinstance(metadata.get("static_field_probe"), dict)):
+            raise RuntimeError(f"Missing or inconsistent bound native static field probe in {root}")
+        probe_evidence = {
+            "static_field_probe": metadata["static_field_probe"],
+            "accepted_solver_steps": accepted,
+        }
     if metadata.get("status") not in (None, "completed"):
         raise RuntimeError(f"Native execution did not complete in {root}")
     native = metadata.get("execution_provenance")
@@ -648,6 +668,7 @@ def _read_native_stage_provenance(
             and (_extract_attr_float(energy_steps[0], "time", "t") or 0.) > 0):
         initial_sample = _read_fem_initial_sample(metadata_path.parent, metadata, energy_steps)
     return {
+        **probe_evidence,
         "initial_sample": initial_sample,
         "energy_mesh": _energy_mesh(metadata, backend_plan)
         if energy_steps is not None and isinstance(backend_plan, dict) else None,
@@ -1165,6 +1186,65 @@ def _invoke_observables_hook(
     return hook(stage_results)
 
 
+def _static_probe_request(problem: Any) -> dict[str, str] | None:
+    metadata = getattr(problem, "runtime_metadata", None)
+    if not isinstance(metadata, Mapping) or "static_field_probe" not in metadata:
+        return None
+    request = metadata["static_field_probe"]
+    if (not isinstance(request, dict) or set(request) != {"quantity"}
+            or not isinstance(request["quantity"], str)):
+        raise RuntimeError("Invalid static field probe request")
+    return request
+
+
+def _static_probe_averages(
+    stage_id: str, problem: Any, request: dict[str, str], origin_s: float, steps: list[Any],
+    provenance: dict[str, Any], prior: list[dict[str, Any]], checks: list[dict[str, Any]],
+) -> dict[str, tuple[float, float, float]]:
+    """Expose measured fields only after checking the native zero-step observation."""
+    from fullmag.runtime.static_field_probe import parse_static_field_averages
+
+    sample = provenance.get("static_field_probe")
+    run_id = provenance.get("run_id")
+    if (not sample or not run_id or len(steps) != 1
+            or any(s["stage_id"] == stage_id or s["provenance"]["run_id"] == run_id for s in prior)):
+        raise RuntimeError(f"Missing or reused static field probe evidence in stage '{stage_id}'")
+    try:
+        averages = parse_static_field_averages(sample, request["quantity"], expected_time_s=origin_s)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid static field probe for stage '{stage_id}': {exc}") from exc
+
+    row = steps[0]
+    def scalar(name: str) -> Any:
+        return row.get(name) if isinstance(row, Mapping) else getattr(row, name, None)
+
+    measured = _finite_vector([scalar(key) for key in ("mx", "my", "mz")])
+    authored = _extract_problem_m0_vec(problem) if len(problem.magnets) == 1 else None
+    expected_m = None
+    if authored is not None:
+        norm = math.hypot(*authored)
+        if not math.isfinite(norm) or norm <= 0:
+            raise RuntimeError(f"Invalid initial magnetization in stage '{stage_id}'")
+        expected_m = [component / norm for component in authored]
+    passed = (
+        type(scalar("step")) is int and scalar("step") == 0
+        and type(scalar("time")) in (float, int) and scalar("time") == origin_s
+        and type(scalar("dt")) in (float, int) and scalar("dt") == 0
+        and measured is not None and (expected_m is None or math.dist(measured, expected_m) <= 1e-6)
+    )
+    record_fidelity_check(
+        checks, check_id=f"static_field_probe_{stage_id}", label="Native initial-state field measurement",
+        expected={"accepted_solver_steps": 0, "time_s": origin_s, "step": 0, "dt_s": 0,
+                  **({"m": expected_m} if expected_m is not None else {})},
+        observed={"run_id": run_id, "accepted_solver_steps": provenance["accepted_solver_steps"],
+                  "time_s": scalar("time"), "step": scalar("step"), "dt_s": scalar("dt"), "m": measured},
+        passed=passed,
+    )
+    if not passed:
+        raise RuntimeError(f"Static field probe '{stage_id}' does not match the initial state")
+    return averages
+
+
 def _stage_boundary(stage: dict[str, Any]) -> dict[str, Any]:
     """Keep both measurements at a reset, even though their global time is identical."""
     def sample(step: Any) -> dict[str, float | None]:
@@ -1175,7 +1255,9 @@ def _stage_boundary(stage: dict[str, Any]) -> dict[str, Any]:
         }
 
     steps = stage["steps"]
+    probe = stage["provenance"].get("static_field_probe")
     return {
+        **({"static_field_probe": {**probe, "average": list(probe["average"])}} if probe else {}),
         "stage_id": stage["stage_id"],
         "run_id": stage["provenance"]["run_id"],
         "start_source": "stage_autosave" if stage["provenance"].get("initial_sample") else "steps",
@@ -1386,7 +1468,9 @@ def _resolve_fullmag_bin() -> str | None:
     return None
 
 
-def _load_steps_from_scalars_csv(scalars_path: Path) -> list[SimpleNamespace]:
+def _load_steps_from_scalars_csv(
+    scalars_path: Path, *, probe_origin_s: float | None = None,
+) -> list[SimpleNamespace]:
     """Read fullmag-bin artifacts/scalars.csv rows into Simulation.run-compatible step objects."""
     if not scalars_path.is_file():
         return []
@@ -1416,6 +1500,13 @@ def _load_steps_from_scalars_csv(scalars_path: Path) -> list[SimpleNamespace]:
                     alias = _SCALARS_CSV_ALIASES.get(col)
                     if alias:
                         attrs[alias] = num
+            if probe_origin_s is not None:
+                # The native writer prints time with 15 places after the decimal.
+                # Match that exact projection before restoring the bound stage clock.
+                printed_time = float(f"{probe_origin_s:.15e}")
+                if row.get("step") != "0" or attrs.get("time") not in (probe_origin_s, printed_time):
+                    raise RuntimeError("Static field probe CSV has an invalid initial step or time")
+                attrs["time"] = probe_origin_s
             if "time" in attrs or "step" in attrs:
                 steps.append(SimpleNamespace(**attrs))
     return steps
@@ -1484,7 +1575,11 @@ def _run_stage_via_fullmag_bin(
             f"with Path({str(problem_pkl)!r}).open('rb') as _fh:",
             "    problem = pickle.load(_fh)",
         ]
-        if until_s is not None and math.isfinite(until_s) and until_s > 0.0:
+        probe_origin_s = None
+        if _static_probe_request(problem) is not None:
+            probe_origin_s = problem.runtime_metadata.get("stage_start_time_s", 0.0)
+            runner_lines.append("DEFAULT_UNTIL = 0.0")
+        elif until_s is not None and math.isfinite(until_s) and until_s > 0.0:
             runner_lines.append(f"DEFAULT_UNTIL = {float(until_s)!r}")
         runner_py = tmp_path / "run_stage.py"
         runner_py.write_text("\n".join(runner_lines) + "\n", encoding="utf-8")
@@ -1527,7 +1622,7 @@ def _run_stage_via_fullmag_bin(
         if isinstance(summary, dict)
         else "completed"
     )
-    steps = _load_steps_from_scalars_csv(artifact_dir / "scalars.csv")
+    steps = _load_steps_from_scalars_csv(artifact_dir / "scalars.csv", probe_origin_s=probe_origin_s)
     final_m = _load_final_magnetization_from_json(artifact_dir / "m_final.json")
     return SimpleNamespace(
         status=status_str,
@@ -1572,6 +1667,16 @@ def execute_captured_study(
         until_s = getattr(st, "default_until_seconds", None)
         mag_assigns = getattr(st, "magnetization_assignments", None)
         has_explicit_m_reset = bool(mag_assigns)
+        if _static_probe_request(problem) is not None:
+            if type(until_s) not in (float, int) or until_s != 0.0:
+                raise RuntimeError(f"Static field probe '{stage_id}' requires an explicit zero horizon")
+            if runnable_stages and has_explicit_m_reset:
+                # A captured model can replace the prior state only after a whole-object reset of every magnet.
+                reset_ids = {a.object_id for a in mag_assigns if a.region_id is None}
+                if not problem.magnets or not all(
+                    (getattr(m, "object_id", None) or m.name) in reset_ids for m in problem.magnets
+                ):
+                    raise RuntimeError(f"Stage '{stage_id}' cannot apply a partial probe magnetization reset")
         if require_ratio and has_explicit_m_reset:
             magnets = getattr(problem, "magnets", ()) or ()
             magnet = magnets[0] if len(magnets) == 1 else None
@@ -1623,6 +1728,15 @@ def execute_captured_study(
 
     for idx, (stage_id, raw_problem, raw_until_s, has_explicit_m_reset) in enumerate(runnable_stages, start=1):
         problem = _narrow_auto_runtime_if_explicit(raw_problem, req_device, req_disc)
+        probe_request = _static_probe_request(problem)
+        if probe_request is not None:
+            from dataclasses import replace
+
+            metadata = problem.runtime_metadata
+            if metadata.get("stage_start_time_s", t_offset_s) != t_offset_s:
+                raise RuntimeError(f"Static field probe '{stage_id}' has a conflicting start time")
+            if t_offset_s and "stage_start_time_s" not in metadata:
+                problem = replace(problem, runtime_metadata={**metadata, "stage_start_time_s": t_offset_s})
         if idx > 1 and prev_final_m is not None and not has_explicit_m_reset:
             # Continue from Stage (idx - 1)'s final magnetization unless Stage idx explicitly reset m.
             prev_m0 = _extract_problem_m0_vec(stage_results[-1]["problem"])
@@ -1676,7 +1790,10 @@ def execute_captured_study(
                 "Silent fallback or synthetic results are strictly forbidden."
             )
 
-        native_prov = _read_native_stage_provenance(res, stage_out_dir, energy_steps=steps if require_ratio else None)
+        native_prov = _read_native_stage_provenance(
+            res, stage_out_dir, energy_steps=steps if require_ratio else None,
+            probe_request=probe_request, probe_origin_s=t_offset_s,
+        )
         if native_prov.get("initial_sample") is not None:
             steps.insert(0, SimpleNamespace(**native_prov["initial_sample"]))
         if native_prov["fallback_occurred"]:
@@ -1718,8 +1835,15 @@ def execute_captured_study(
                     f"allocated={allocated_gpu!r}, confirmed={native_prov['gpu_uuid']!r}."
                 )
 
+        field_averages = (
+            _static_probe_averages(
+                stage_id, problem, probe_request, t_offset_s, steps, native_prov, stage_results, fidelity_checks,
+            )
+            if probe_request is not None else {}
+        )
         stage_results.append(
             {
+                "field_averages": field_averages,
                 "stage_id": stage_id,
                 "problem": problem,
                 "result": res,
@@ -1739,7 +1863,7 @@ def execute_captured_study(
             t_local = _extract_attr_float(st, "time", "t")
             if t_local is None:
                 continue
-            t_val = t_offset_s + t_local
+            t_val = t_local if probe_request is not None else t_offset_s + t_local
             if x_t and t_val <= x_t[-1]:
                 continue
             x_t.append(t_val)
@@ -1766,7 +1890,7 @@ def execute_captured_study(
 
         if until_s is not None and math.isfinite(until_s) and until_s > 0.0:
             t_offset_s += until_s
-        elif steps:
+        elif steps and probe_request is None:
             t_end = _extract_attr_float(steps[-1], "time", "t")
             if t_end is not None:
                 t_offset_s += t_end

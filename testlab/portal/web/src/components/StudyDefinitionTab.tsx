@@ -37,7 +37,8 @@ import {
   createMx3TranslationScope,
   DEFAULT_STUDY_AIRBOX,
   isPhysicalSolverStudy,
-  mx3ComparisonIssue,
+  mx3ImportSummary,
+  mx3ScriptConflict,
   formatScientific,
   presentFemPreview,
   resolveComparePairSelection,
@@ -59,6 +60,7 @@ import {
   oracleReferenceForSource,
   savedOracleScriptSha,
   refreshDefinitionCriteria,
+  replacedMx3Criteria,
   retainedDefinitionRows,
   switchEditableRowKind,
   toEditableRows,
@@ -68,13 +70,13 @@ import {
   type EditableAssertionRow,
   type StudyLiveScriptDraft,
 } from "../model/studyDefinitionDraft";
-import { Mx3ExpectReview } from "./Mx3ExpectReview";
+import { Mx3ExpectReview, Mx3ImportSummary } from "./Mx3ExpectReview";
 import type {
   StudyDefinitionSectionMode,
   StudyNodeFocus,
 } from "../model/studyStudioModel";
 
-const DEFAULT_ATTACHED_MX3_TEMPLATE = `// Wklej skrypt MuMax3 (.mx3), aby porównać go z Fullmagiem lub kliknąć „Parsuj .mx3 → Fullmag”
+const DEFAULT_ATTACHED_MX3_TEMPLATE = `// Wklej skrypt MuMax3 (.mx3), a następnie wybierz „Analizuj .mx3”
 SetGridsize(32, 32, 1)
 SetCellsize(4e-9, 4e-9, 4e-9)
 
@@ -165,6 +167,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const [rightCompareFile, setRightCompareFile] = useState<string>("");
   const [translating, setTranslating] = useState(false);
   const [translationScope] = useState(createMx3TranslationScope);
+  const [analysis, setAnalysis] = useState<Mx3TranslateResponse | null>(null);
   const [liveTranslation, setLiveTranslation] = useState<Mx3TranslateResponse | null>(null);
   const [femPreviewResult, setFemPreviewResult] = useState<FemPreviewResult | null>(null);
   const [previousEntrypointBeforeTranslate, setPreviousEntrypointBeforeTranslate] = useState<{
@@ -326,6 +329,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setDryResult(null);
     setStatusMessage(null);
     setErrorMessage(null);
+    setAnalysis(null);
     setLiveTranslation(draftForVersion?.translation ?? null);
     setPreviousEntrypointBeforeTranslate(null);
     setOracleRef(null);
@@ -505,6 +509,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       setAssertionRows(kept);
       setAssertionsDirty(true);
     }
+    setAnalysis(null);
     setLiveTranslation(null);
   };
 
@@ -520,7 +525,10 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       return;
     }
     if (relPath === "reference.mx3" || relPath === version.entrypoint) invalidateTranslation();
-    if (isSolver && relPath === "reference.mx3") setLiveTranslation(null);
+    if (isSolver && relPath === "reference.mx3") {
+      setAnalysis(null);
+      setLiveTranslation(null);
+    }
     setStatusMessage(null);
     setFileContents((prev) => ({ ...prev, [relPath]: nextText }));
     setDirtyFiles((prev) => ({ ...prev, [relPath]: originalFilesRef.current.get(relPath) !== nextText }));
@@ -571,11 +579,19 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     const independent = retainedDefinitionRows(assertionRows, stepId);
     const imported = buildNumericAssertionsFromMx3Expects(result.extracted_expects, stepId, independent.map(row => row.assertion_id));
     const next = refreshDefinitionCriteria(assertionRows, stepId, imported);
-    const keptKeys = new Set(next.map(row => row.rowKey));
-    const removed = assertionRows.filter(row => !keptKeys.has(row.rowKey));
+    const priorPy = fileContents[version.entrypoint];
+    if (priorPy === undefined) return;
+    if (updateScript && !result.study_py.trim()) {
+      setErrorMessage("Translator nie zwrócił kodu Fullmaga. Sprawdź skrypt .mx3.");
+      return;
+    }
+    const replaceScript = updateScript && mx3ScriptConflict(priorPy, result.study_py);
+    const scriptChanged = updateScript && priorPy !== result.study_py;
+    const replaced = replacedMx3Criteria(assertionRows, next);
+    const criteriaChanged = replaced.length > 0 || next.length !== assertionRows.length
+      || next.some((row, i) => row.sourceLine !== assertionRows[i]?.sourceLine);
     const apply = () => {
-      const priorPy = fileContents[version.entrypoint];
-      if (priorPy !== undefined) {
+      if (scriptChanged || criteriaChanged) {
         setPreviousEntrypointBeforeTranslate({
           content: priorPy,
           wasDirty: Boolean(dirtyFiles[version.entrypoint]),
@@ -585,30 +601,34 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           translation: liveTranslation,
         });
       }
+      setAnalysis(null);
       setLiveTranslation(result);
       setCriteriaSource(mx3Source ?? null);
-      if (independent.length !== assertionRows.length || imported.length > 0) {
+      if (criteriaChanged) {
         setAssertionRows(next);
         setAssertionsDirty(true);
       }
-      if (updateScript) {
+      if (scriptChanged) {
         setFileContents(prev => ({ ...prev, [version.entrypoint]: result.study_py }));
-        setDirtyFiles(prev => ({ ...prev, [version.entrypoint]: true }));
+        setDirtyFiles(prev => ({ ...prev, [version.entrypoint]: originalFilesRef.current.get(version.entrypoint) !== result.study_py }));
         setLeftCompareFile("reference.mx3");
         setRightCompareFile(version.entrypoint);
         setEditorLayout("split");
       }
-      setStatusMessage(
-        updateScript
-          ? `Zaktualizowano ${version.entrypoint}. Liczba kryteriów z pliku .mx3 wynosi ${imported.length}.`
-          : `Odświeżono kryteria z reference.mx3. Kod ${version.entrypoint} pozostał bez zmian.`,
-      );
+      setStatusMessage(scriptChanged
+        ? `Zaktualizowano ${version.entrypoint} w szkicu.`
+        : criteriaChanged ? `Odświeżono kryteria. Kod ${version.entrypoint} pozostał bez zmian.`
+          : "Skrypt i kryteria pozostały bez zmian.");
     };
-    if (removed.length > 0) {
+    if (replaceScript || replaced.length > 0) {
       setConfirmation({
-        title: "Zastąpić niedopasowane kryteria?",
-        message: `Po zmianie źródła poniższe kryteria stracą ręczne ustawienia lub znikną z tabeli. ${removed.map(row => row.assertion_id).join(", ")}`,
-        confirmLabel: "Zastosuj zmiany",
+        title: replaceScript ? `Zastąpić kod w ${version.entrypoint}?` : "Zastąpić kryteria z .mx3?",
+        message: [
+          replaceScript && "Nowa translacja zastąpi cały skrypt, w tym ręcznie dodane funkcje.",
+          replaced.length > 0 && `Te kryteria zmienią wartości lub znikną z tabeli: ${replaced.join(", ")}.`,
+          "Po anulowaniu możesz przejrzeć analizę bez zmian w szkicu.",
+        ].filter(Boolean).join(" "),
+        confirmLabel: replaceScript ? "Zastąp skrypt i odśwież kryteria" : "Zastąp kryteria",
         apply,
       });
     } else {
@@ -616,7 +636,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     }
   };
 
-  const handleTranslateMx3 = async (updateScript = true) => {
+  const handleTranslateMx3 = async (mode: "analysis" | "criteria" | "translate" = "translate") => {
     if (!mx3Source?.trim()) {
       setErrorMessage("Uzupełnij kod w pliku reference.mx3.");
       return;
@@ -627,7 +647,9 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setStatusMessage(null);
     try {
       const result = await testlabApi.translateMx3(mx3Source);
-      if (current()) applyTranslation(result, updateScript);
+      if (!current()) return;
+      setAnalysis(result);
+      if (mode !== "analysis") applyTranslation(result, mode === "translate");
     } catch (err) {
       if (current()) setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -653,17 +675,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setAssertionRows([...previousEntrypointBeforeTranslate.assertionRows]);
     setAssertionsDirty(previousEntrypointBeforeTranslate.assertionsWereDirty);
     setCriteriaSource(previousEntrypointBeforeTranslate.criteriaSource);
+    setAnalysis(null);
     setLiveTranslation(previousEntrypointBeforeTranslate.translation);
     setPreviousEntrypointBeforeTranslate(null);
     setStatusMessage(
       `Przywrócono poprzednią zawartość ${version.entrypoint} oraz tabelę kryteriów (reference.mx3 pozostaje bez zmian).`,
     );
-  };
-
-  const handleApplyExtractedExpects = () => {
-    if (!liveTranslation || liveTranslation.extracted_expects.length === 0) return;
-    invalidateTranslation();
-    applyTranslation(liveTranslation, false);
   };
 
   const handleUpdateAssertion = (idx: number, patch: Partial<EditableAssertionRow>) => {
@@ -917,7 +934,9 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     }
   };
 
-  const comparableCount = liveTranslation?.extracted_expects.filter(ex => !mx3ComparisonIssue(ex)).length ?? 0;
+  const review = analysis ?? liveTranslation;
+  const comparableCount = review ? mx3ImportSummary(review).eligible : 0;
+  const isComparison = ({ kind }: { kind: string }) => kind === "numeric.close" || kind === "parity.close";
   const hasAnyUnsaved = assertionsDirty || Object.values(dirtyFiles).some(Boolean);
   const changedVariants = supportsFemPreview && Object.entries(dirtyFiles)
     .some(([path, dirty]) => dirty && path.startsWith("variants/"));
@@ -1025,7 +1044,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           <button type="button" className="fm-button fm-button--secondary"
             disabled={translating || savingVersion}
             data-testid="definition-refresh-criteria"
-            onClick={() => void handleTranslateMx3(false)}>
+            onClick={() => void handleTranslateMx3("criteria")}>
             <RefreshCw size={13} aria-hidden="true" />
             {translating ? "Odświeżanie…" : "Odśwież kryteria"}
           </button>
@@ -1042,7 +1061,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         </div>
       ) : null}
       {statusMessage ? (
-        <div className="tl-alert tl-alert--ok" role="status">
+        <div className={review ? "tl-alert tl-alert--info" : "tl-alert tl-alert--ok"} role="status">
           {statusMessage}
         </div>
       ) : null}
@@ -1076,18 +1095,23 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               {readOnly ? <>Podgląd plików na podstawie wersji v{version.version_number}.</> : !isSolver
                 ? <>Sprawdź, czy <code>test.step</code> i <code>lab.check</code> używają identyfikatorów z zakładki „Kroki i asercje”.</>
                 : hasMx3File
-                  ? <>Translacja z <code>reference.mx3</code> zastąpi kod <code>{version.entrypoint}</code> i odświeży kryteria.</>
+                  ? <>Analiza pozostawia szkic bez zmian. Translacja zastępuje <code>{version.entrypoint}</code> i odświeża kryteria.</>
                   : <>Edytuj <code>{version.entrypoint}</code> i pozostałe pliki scenariusza.</>}
             </p>
           </div>
           {!readOnly && <div className="tl-definition-actions">
             {hasMx3File ? (
               <>
+                <button type="button" className="fm-button fm-button--secondary"
+                  disabled={translating || loadingFile || savingVersion}
+                  onClick={() => void handleTranslateMx3("analysis")} data-testid="def-analyze-mx3-btn">
+                  Analizuj .mx3
+                </button>
                 <button
                   type="button"
                   className="fm-button fm-button--primary"
                   style={{ fontSize: 12, paddingInline: 12 }}
-                  disabled={translating || loadingFile}
+                  disabled={translating || loadingFile || savingVersion}
                   onClick={() => void handleTranslateMx3()}
                   data-testid="def-translate-mx3-btn"
                 >
@@ -1096,7 +1120,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   ) : (
                     <Wand2 size={13} aria-hidden="true" />
                   )}
-                  <span>{translating ? "Parsowanie…" : "Parsuj .mx3 → Fullmag"}</span>
+                  <span>{translating ? "Analiza…" : "Przetłumacz .mx3"}</span>
                 </button>
                 {isDraftAttachedMx3 ? (
                   <button
@@ -1135,79 +1159,39 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           </div>}
         </div>
 
-        {/* Translation summary & fidelity diagnostics right above editors */}
-        {!readOnly && isSolver && liveTranslation ? (
-          <div
-            className={`tl-fidelity-banner ${
-              liveTranslation.diagnostics.length > 0 ? "tl-fidelity-banner--warn" : ""
-            }`}
-            style={{ marginBottom: 10 }}
-            data-testid="def-translation-diagnostics"
-          >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <strong>Analiza pliku .mx3</strong>
-                <span className="tl-pill tl-pill--solver">Etapy · {liveTranslation.stages_detected}</span>
-                {liveTranslation.detected_grid ? (
-                  <span className="tl-pill tl-pill--mono">
-                    Siatka · {liveTranslation.detected_grid.join("×")}
-                  </span>
-                ) : null}
-                <span
-                  className={`tl-pill ${
-                    liveTranslation.diagnostics.length > 0 ? "tl-pill--warn" : "tl-pill--ok"
-                  }`}
-                >
-                  {liveTranslation.diagnostics.length > 0
-                    ? `Uwagi · ${liveTranslation.diagnostics.length}`
-                    : "Bez uwag importera"}
-                </span>
-                {liveTranslation.extracted_expects.length > 0 ? (
-                  <span className="tl-pill" data-testid="def-extracted-expects-pill">
-                    Porównywalne kryteria · {comparableCount} z {liveTranslation.extracted_expects.length}
-                  </span>
-                ) : null}
-              </div>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                {previousEntrypointBeforeTranslate !== null ? (
-                  <button
-                    type="button"
-                    className="fm-button fm-button--ghost"
-                    style={{ fontSize: 11, minHeight: 24, paddingInline: 8 }}
-                    onClick={handleUndoTranslation}
-                    data-testid="def-undo-translation-btn"
-                  >
-                    <RotateCcw size={11} aria-hidden="true" />
-                    <span>Cofnij ostatnią aktualizację</span>
+        {!readOnly && isSolver && review && (
+          <div style={{ marginBottom: 10 }} data-testid="def-translation-diagnostics">
+            <Mx3ImportSummary translation={review} draftCount={assertionRows.filter(isComparison).length}
+              savedCount={version.manifest.assertions.filter(isComparison).length}>
+              <div className="tl-plan-line">
+                {comparableCount > 0 && (
+                  <button type="button" className="fm-button fm-button--secondary" disabled={translating || savingVersion}
+                    onClick={() => applyTranslation(review, false)} data-testid="def-reapply-expects-btn">
+                    Zastosuj tylko kryteria ({comparableCount})
                   </button>
-                ) : null}
-                {comparableCount > 0 ? (
-                  <button
-                    type="button"
-                    className="fm-button fm-button--secondary"
-                    style={{ fontSize: 11, minHeight: 24, paddingInline: 8 }}
-                    onClick={handleApplyExtractedExpects}
-                    data-testid="def-reapply-expects-btn"
-                  >
-                    Zastosuj kryteria ({comparableCount})
+                )}
+                {previousEntrypointBeforeTranslate && (
+                  <button type="button" className="fm-button fm-button--ghost" disabled={translating || savingVersion}
+                    onClick={handleUndoTranslation} data-testid="def-undo-translation-btn">
+                    <RotateCcw size={12} aria-hidden="true" />
+                    Cofnij ostatnią aktualizację
                   </button>
-                ) : null}
+                )}
               </div>
-            </div>
-            {liveTranslation.extracted_expects.length > 0 ? (
-              <Mx3ExpectReview expects={liveTranslation.extracted_expects} />
-            ) : null}
-            {liveTranslation.diagnostics.length > 0 ? (
+            </Mx3ImportSummary>
+            {review.extracted_expects.length > 0 && <Mx3ExpectReview expects={review.extracted_expects} />}
+            {review.diagnostics.length > 0 && (
               <ul className="tl-fidelity-list">
-                {liveTranslation.diagnostics.map((d, i) => (
+                {review.diagnostics.map((d, i) => (
                   <li key={`${d.line}-${d.symbol}-${i}`}>
-                    <strong>Linia {d.line}</strong> (<code>{d.symbol}</code> · {d.severity}): {d.message}
+                    <strong>Linia {d.line} · {d.severity === "unsupported" ? "brak obsługi" : "częściowa obsługa"}</strong>
+                    {" "}<code>{d.symbol}</code> {d.message}
                   </li>
                 ))}
               </ul>
-            ) : null}
+            )}
           </div>
-        ) : null}
+        )}
 
         {canSplitCompare && (
           <div className="tl-segmented tl-definition-layout" role="group" aria-label="Tryb widoku plików">

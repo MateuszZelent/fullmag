@@ -4,10 +4,9 @@ import type { FemAirboxConfig, Mx3TranslateResponse, StudySourceKind } from "@te
 
 import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { testlabApi } from "../api/client";
-import { formatPolishCount } from "../model/studyStudioModel";
-import { createFemPreviewRequest, presentFemPreview, watchFemPreview, type FemPreviewResult } from "../model/v3Helpers";
+import { createFemPreviewRequest, mx3ImportSummary, presentFemPreview, watchFemPreview, type FemPreviewResult } from "../model/v3Helpers";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
-import { Mx3ExpectReview } from "./Mx3ExpectReview";
+import { Mx3ExpectReview, Mx3ImportSummary } from "./Mx3ExpectReview";
 
 interface ScriptPair {
   readonly mx3: string;
@@ -89,7 +88,9 @@ interface TranslationProps extends ScriptPair {
   readonly translating: boolean;
   readonly airbox: FemAirboxConfig;
   readonly error: string | null;
-  readonly onTranslate: () => void;
+  readonly draftCount: number;
+  readonly editedPython: boolean;
+  readonly onTranslate: (replaceScript: boolean) => void;
   readonly onRestore: () => void;
 }
 
@@ -104,25 +105,33 @@ export function WizardTranslationEditors(props: TranslationProps) {
     [fem, python, mx3, airbox, translation]);
   useEffect(() => watchFemPreview(request, testlabApi.renderStudyVariants, setResult), [request]);
   const preview = presentFemPreview(request, result);
-  return (
-    <>
-      <div className="tl-plan-line tl-plan-line--spread">
-        <span className="tl-plan-help">
-          {translation ? (
-            <>
-              {translation.translator_source === "fullmag_importer" ? "Importer Fullmaga" : "Analizator statyczny"}
-              {` · ${formatPolishCount(translation.stages_detected, ["etap", "etapy", "etapów"])}`}
-              {translation.detected_grid && ` · siatka ${translation.detected_grid.join(" × ")}`}
-              {translation.diagnostics.length === 0 && " · bez zgłoszonych uwag"}
-            </>
-          ) : stale ? "Kod pochodzi z poprzedniej translacji." : "Oczekiwanie na translację skryptu."}
-        </span>
+  const actions = (
+    <div className="tl-plan-line tl-plan-line--spread">
+      {props.editedPython ? (
+        <span className="tl-plan-help">Ręcznie zmieniono <code>scenario.py</code>. Sprawdź, czy skrypt zwraca wymagane pola.</span>
+      ) : !translation && (
+        <span className="tl-plan-help">{stale ? "Kod pochodzi z poprzedniej translacji." : "Oczekiwanie na translację skryptu."}</span>
+      )}
+      <div className="tl-plan-line">
+        {props.editedPython && !translation && (
+          <button type="button" className="fm-button fm-button--secondary" disabled={readOnly || translating}
+            onClick={() => props.onTranslate(false)} data-testid="wizard-refresh-criteria">
+            Odśwież tylko kryteria
+          </button>
+        )}
         <button type="button" className="fm-button fm-button--secondary" disabled={readOnly || translating}
-          onClick={props.onTranslate} data-testid="wizard-retranslate-btn">
+          onClick={() => props.onTranslate(true)} data-testid="wizard-retranslate-btn">
           <RefreshCw size={14} className={translating ? "tl-spin" : undefined} aria-hidden="true" />
           {translating ? "Tłumaczenie…" : "Odśwież translację"}
         </button>
       </div>
+    </div>
+  );
+  return (
+    <>
+      {translation ? (
+        <Mx3ImportSummary translation={translation} draftCount={props.draftCount}>{actions}</Mx3ImportSummary>
+      ) : actions}
       {props.error && <div className="tl-alert tl-alert--danger" role="alert">{props.error}</div>}
       {translation && translation.diagnostics.length > 0 && (
         <div className="tl-fidelity-banner tl-fidelity-banner--warn" data-testid="wizard-fidelity-diagnostics">
@@ -168,9 +177,11 @@ export function WizardTranslationEditors(props: TranslationProps) {
             <strong className="tl-plan-label">
               Oczekiwania z <code>reference.mx3</code> ({translation.extracted_expects.length})
             </strong>
-            <button type="button" className="fm-button fm-button--secondary" onClick={props.onRestore}>
-              <RotateCcw size={14} aria-hidden="true" /> Przywróć kryteria z .mx3
-            </button>
+            {mx3ImportSummary(translation).eligible > 0 && (
+              <button type="button" className="fm-button fm-button--secondary" onClick={props.onRestore} disabled={readOnly || translating}>
+                <RotateCcw size={14} aria-hidden="true" /> Przywróć kryteria z .mx3
+              </button>
+            )}
           </div>
           <Mx3ExpectReview expects={translation.extracted_expects} />
         </div>

@@ -16,7 +16,8 @@ import { testlabApi } from "../api/client";
 import { buildTargetRevisionPayload, targetRevisionIssue, type TargetRevisionSelection } from "../model/v2Helpers";
 import {
   appendWizardOraclePreset, buildAssertionsFromWizardCriteria, createDefaultStudyVariants, createMx3TranslationScope,
-  getWizardSteps, mx3ExpectsToWizardCriteria, readWizardPreset, replaceWizardMx3Criteria, resolveWizardSourceSwitch,
+  getWizardSteps, mx3ExpectsToWizardCriteria, mx3ImportSummary, mx3ScriptConflict,
+  readWizardPreset, replaceWizardMx3Criteria, resolveWizardSourceSwitch,
   wizardCriterionIssue, type WizardCriterionDraft,
 } from "../model/v3Helpers";
 import { campaignSettings, pythonWizardCriteria, reconcileWizardCriteria, studyId } from "../model/studyPlan";
@@ -215,7 +216,8 @@ export function StudyWizard(props: StudyWizardProps) {
     });
   }
 
-  async function translate(target: number) {
+  async function translate(target: number, replaceScript = false) {
+    if (readOnly) return;
     const current = scope.begin();
     setTranslating(true);
     setTranslationError(null);
@@ -226,10 +228,22 @@ export function StudyWizard(props: StudyWizardProps) {
       if (!result.study_py.trim()) throw new Error("Translator nie zwrócił kodu Fullmaga. Sprawdź skrypt .mx3.");
       const previous = mx3ExpectsToWizardCriteria(translated?.result.extracted_expects ?? []);
       const rebased = reconcileWizardCriteria(draft.mx3Rows, previous, mx3ExpectsToWizardCriteria(result.extracted_expects));
-      setTranslated({ source: draft.mx3, result });
-      setDetached(rebased.detached);
-      setDraft({ ...draft, python: result.study_py, editedPython: false, mx3Rows: rebased.rows });
-      showStep(target);
+      const conflict = draft.editedPython && mx3ScriptConflict(python, result.study_py);
+      const apply = (keepScript: boolean) => {
+        setTranslated({ source: draft.mx3, result });
+        setDetached(rebased.detached);
+        setDraft({ ...draft, python: keepScript ? python : result.study_py, editedPython: keepScript, mx3Rows: rebased.rows });
+        showStep(target);
+      };
+      if (replaceScript && conflict) {
+        setConfirmation({
+          title: "Zastąpić kod w scenario.py?",
+          message: "Nowa translacja usunie ręczne zmiany w skrypcie. Zachowamy ustawienia dopasowanych kryteriów.",
+          confirmLabel: "Zastąp skrypt", apply: () => apply(false),
+        });
+      } else {
+        apply(conflict);
+      }
     } catch (reason) {
       if (!current()) return;
       setTranslationError(reason instanceof Error ? reason.message : String(reason));
@@ -238,19 +252,10 @@ export function StudyWizard(props: StudyWizardProps) {
       if (current()) setTranslating(false);
     }
   }
-  function requestTranslation(target: number) {
-    if (readOnly) return;
-    if (!draft.editedPython) return void translate(target);
-    setConfirmation({
-      title: "Zastąpić edytowany skrypt Pythona?",
-      message: "Nowa translacja zastąpi kod w scenario.py. Zmienione tolerancje pasujących kryteriów zostaną zachowane.",
-      confirmLabel: "Przetłumacz ponownie", apply: () => void translate(target),
-    });
-  }
   function selectStep(index: number) {
     const target = steps[index];
     if (!target || busy || index === stepIndex) return;
-    if (target.id !== "source" && mx3 && !translation) return requestTranslation(index);
+    if (target.id !== "source" && mx3 && !translation) return void translate(index);
     showStep(index);
   }
 
@@ -415,7 +420,8 @@ export function StudyWizard(props: StudyWizardProps) {
           )}
           {step.id === "translate" && (
             <WizardTranslationEditors {...scripts} translation={translation} stale={stale} translating={translating}
-              airbox={planner.settings.airbox} error={translationError} onTranslate={() => requestTranslation(stepIndex)}
+              airbox={planner.settings.airbox} error={translationError} draftCount={rows.length}
+              editedPython={draft.editedPython} onTranslate={replaceScript => void translate(stepIndex, replaceScript)}
               onRestore={() => {
                 if (!translation) return;
                 setConfirmation({
@@ -457,9 +463,9 @@ export function StudyWizard(props: StudyWizardProps) {
               </div>
               {sourceIssue && <p className="tl-plan-issue" role="alert">{sourceIssue}</p>}
               {targetIssue && <p className="tl-plan-issue">{targetIssue}</p>}
-              {translation && translation.diagnostics.length > 0 && (
+              {translation && mx3ImportSummary(translation).needsReview && (
                 <button type="button" className="fm-button fm-button--secondary" onClick={() => showStep(1)}>
-                  Sprawdź uwagi do translacji ({translation.diagnostics.length})
+                  Sprawdź analizę .mx3
                 </button>
               )}
               <details className="tl-wizard-target">

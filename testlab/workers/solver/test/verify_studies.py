@@ -22,6 +22,30 @@ const evidence = JSON.parse(readFileSync(0, "utf8"));
 console.log(JSON.stringify(verifyEnergyRatio(evidence)));
 """
 
+RENDER_CUBE = """
+import {readFileSync} from "node:fs";
+import {analyzeMx3Source, generateVariantScript} from "./portal/orchestration/src/study-codegen.ts";
+const translation = analyzeMx3Source(readFileSync(0, "utf8"));
+const spec = {engine:"fullmag", discretization:"fdm", device:"cpu", precision:"double", execution_mode:"strict"};
+const code = generateVariantScript(translation.study_py, spec);
+console.log(JSON.stringify({spec, script_filename:"cube.py", effective_script:code}));
+"""
+
+
+def _cube_job():
+    # Rotate the probe order. Neither the stage index nor a single final
+    # magnetization is a valid substitute for the state at each expect().
+    source = ["SetGridSize(2, 2, 2)", "SetCellSize(1e-9, 1e-9, 1e-9)", "Msat = 1 / mu0"]
+    for direction in "yzx":
+        components = ", ".join(str(int(axis == direction)) for axis in "xyz")
+        source.append(f"m = uniform({components})")
+        for i, axis in enumerate("xyz"):
+            expected = "-1./3." if axis == direction else "0"
+            source.append(f'expect("k{direction}{axis}", B_demag.Average()[{i}], {expected}, 5e-4)')
+    return json.loads(subprocess.check_output(
+        ["node", "--input-type=module", "-e", RENDER_CUBE], cwd=ROOT, input="\n".join(source), text=True,
+    ))
+
 
 class NativeStudyTests(unittest.TestCase):
     @classmethod
@@ -72,10 +96,11 @@ class NativeStudyTests(unittest.TestCase):
         path = self.root / job["script_filename"]
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(job["effective_script"])
-        output = self.root / ("output-" + str(spec["sweep_param_numeric"]))
+        output = self.root / ("output-" + str(spec.get("sweep_param_numeric", scenario)))
         output.mkdir()
         env = {
-            "TESTLAB_PACKAGE_DIR": str(ROOT / "adapters/fullmag-scenarios" / scenario),
+            "TESTLAB_PACKAGE_DIR": str(self.root if scenario == "static-demag-cube" else
+                                      ROOT / "adapters/fullmag-scenarios" / scenario),
             "TESTLAB_OUTPUT_DIR": str(output),
             "FULLMAG_ARTIFACT_FIELD_STORAGE": "json",
             "FULLMAGVALID_SOLVER_SPEC_JSON": json.dumps(spec),
@@ -93,6 +118,25 @@ class NativeStudyTests(unittest.TestCase):
         failed = [check for check in execution["fidelity_checks"] if not check["passed"]]
         self.assertEqual(execution["fidelity_status"], "verified", failed)
         return execution, values, series
+
+    def test_static_demag_cube(self):
+        job = _cube_job()
+        self.assertEqual(job["effective_script"].count(".add_static_probe("), 3)
+        self.assertNotIn(".add_run(", job["effective_script"])
+        _, values, series = self._solve("static-demag-cube", job)
+        self.assertEqual(values["stages_executed"], 3)
+        boundaries = series["stage_boundaries"]
+        self.assertEqual(len(boundaries), 3)
+        self.assertEqual(len({s["run_id"] for s in boundaries}), 3)
+        for stage, direction in zip(boundaries, "yzx"):
+            self.assertEqual(stage["start"], stage["end"])
+            self.assertEqual(stage["start"]["time"], 0.)
+            self.assertEqual(stage["static_field_probe"]["step"], 0)
+            self.assertAlmostEqual(stage["static_field_probe"]["magnetic_volume_m3"], 8e-27, delta=1e-38)
+            for axis in "xyz":
+                self.assertAlmostEqual(stage["start"]["m" + axis], float(direction == axis))
+                expected = -1 / 3 if direction == axis else 0
+                self.assertAlmostEqual(values["k" + direction + axis], expected, delta=5e-4)
 
     def test_regional_native_exchange_fields(self):
         results = {}
