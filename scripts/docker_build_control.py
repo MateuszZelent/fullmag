@@ -1132,11 +1132,11 @@ def build_volume_toolchain(repo):
                 or not installed.get("actual", {}).get("source_commits")):
             raise BuildControlError("Built dependency manifest is incomplete")
         declared = installed.get("declared", {})
-        capability = cuda_target.removesuffix("-real")
-        if (declared.get("cuda", {}).get("architectures") != cuda_target
-                or declared.get("hypre", {}).get("gpu_architectures") != capability
-                or declared.get("petsc", {}).get("cuda_architectures") != capability
-                or declared.get("libceed", {}).get("cuda_architecture") != capability):
+        expected_cuda = _dev_cuda_build_args(cuda_target)
+        if (declared.get("cuda", {}).get("architectures") != expected_cuda["FULLMAG_CUDA_ARCHITECTURES"]
+                or declared.get("hypre", {}).get("gpu_architectures") != expected_cuda["FULLMAG_HYPRE_GPU_ARCHITECTURES"]
+                or declared.get("petsc", {}).get("cuda_architectures") != expected_cuda["FULLMAG_PETSC_CUDA_ARCHITECTURES"]
+                or declared.get("libceed", {}).get("cuda_architecture") != expected_cuda["FULLMAG_LIBCEED_CUDA_ARCHITECTURE"]):
             raise BuildControlError("Built dependency manifest does not attest the selected DEV CUDA target")
         control.write("toolchain/dependency-versions.json", installed)
         operation["receipt"].update(state="succeeded", image=service["image"], image_id=image[0]["Id"],
