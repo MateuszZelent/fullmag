@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -356,6 +357,28 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
                 run.side_effect = mutate_source
                 with self.assertRaisesRegex(ValueError, "script changed"):
                     module.run_mpi_script(**{**case, "output_group": "mutated"})
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("setfacl"),
+                         "requires Linux POSIX ACLs")
+    def test_persistent_session_keeps_inherited_backend_acl_mask(self) -> None:
+        import docker_dev_mpi as module
+
+        with tempfile.TemporaryDirectory(prefix="fullmag-mpi-acl-") as tmp:
+            root = Path(tmp).resolve()
+            data = root / "user-data"
+            data.mkdir(mode=0o700)
+            source = root / "case.py"
+            source.write_bytes(b"pass\n")
+            # A named ACL entry can only grant the bits in the mask.
+            subprocess.run(
+                ["setfacl", "-m", f"d:u:{os.getuid()}:rwx,d:g::---,d:o::---", str(data)],
+                check=True,
+            )
+            with mock.patch.object(module, "_session_root", return_value=data):
+                case, _, _ = module._save_session_input(
+                    root, "/opt/fullmag/source/case.py", "own-case"
+                )
+            self.assertEqual(case.stat().st_mode & 0o777, 0o770)
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable shell fixture")
     def test_just_storage_shell_dispatches_docker_dev_mpi_script_directly_and_fails_closed(self) -> None:

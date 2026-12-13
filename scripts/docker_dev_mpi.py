@@ -350,7 +350,10 @@ def _save_session_input(source_root: Path, container_script: str, group: str) ->
     root = _session_root(source_root)
     session = validate_path(root / group, root, "CLI result group")
     # Reserve one new directory per attempt. Never target a prior or redirected session.
-    session.mkdir(mode=0o700, exist_ok=False)
+    # On Linux the group bits mask inherited ACL entries too. Keep the
+    # validated user-data grant for the backend UID without granting others
+    # access. An owner-only mode would mask the backend entry to ---.
+    session.mkdir(mode=0o770 if sys.platform.startswith("linux") else 0o700, exist_ok=False)
     session = validate_path(session, root, "CLI result group")
     with (session / source.name).open("xb") as handle:
         handle.write(snapshot)
