@@ -3030,6 +3030,23 @@ function surfaceColorSourceLabel(source: SurfaceColorSource): string {
   );
 }
 
+function isStaticReadOnlyMaterialField(
+  quantity: FieldCatalogResource["quantities"][number],
+): boolean {
+  const id = quantity.quantity_id.trim().toLowerCase();
+  if (id.startsWith("mat_")) return true;
+  const record = quantity as {
+    delivery?: { reason_code?: string | null } | null;
+    reason_code?: string | null;
+  };
+  const reasonCode = (
+    record.reason_code ??
+    record.delivery?.reason_code ??
+    ""
+  ).toLowerCase();
+  return reasonCode === "prepared_damping_read_only";
+}
+
 export function surfaceFieldStatus(
   source: SurfaceColorSource,
   status: RibbonSessionStatus | null | undefined,
@@ -3053,6 +3070,7 @@ export function surfaceFieldStatus(
     const hasSpatialField = fieldCatalog.quantities.some(
       (q) =>
         Boolean(q.available) &&
+        !isStaticReadOnlyMaterialField(q) &&
         (q.quantity_id === "m" ||
           q.quantity_id === "magnetization" ||
           fieldCatalogQuantitySupportsSpatialVisualization(q)),

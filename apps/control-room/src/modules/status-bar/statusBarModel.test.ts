@@ -199,6 +199,19 @@ describe("statusBarModel", () => {
       }),
     ).toMatchObject({
       label: "Mesh revision unavailable",
+      shortLabel: "Mesh unavailable",
+      state: "unknown",
+    });
+
+    expect(
+      buildStatusBarMeshModel({
+        meshBuildRevision: 2,
+        meshRevision: 4,
+        sceneRevision: 9,
+      }),
+    ).toMatchObject({
+      label: "Mesh rev 4 | provenance unavailable",
+      shortLabel: "Mesh rev 4",
       state: "unknown",
     });
 

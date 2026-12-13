@@ -185,7 +185,7 @@ export function buildStatusBarMeshModel(
   if (meshRevision === null) {
     return {
       label: "Mesh revision unavailable",
-      shortLabel: "Mesh unknown",
+      shortLabel: "Mesh unavailable",
       state: "unknown",
       title,
     };
@@ -193,7 +193,7 @@ export function buildStatusBarMeshModel(
 
   if (sceneRevision && sourceSceneRevision && sceneRevision === sourceSceneRevision) {
     return {
-      label: `Mesh rev ${meshRevision} | build rev ${meshBuildRevision ?? "unknown"} | current`,
+      label: `Mesh rev ${meshRevision} | build rev ${meshBuildRevision ?? "—"} | current`,
       shortLabel: "Mesh ready",
       state: "current",
       title,
@@ -210,7 +210,7 @@ export function buildStatusBarMeshModel(
   }
 
   return {
-    label: `Mesh rev ${meshRevision} | provenance unknown`,
+    label: `Mesh rev ${meshRevision} | provenance unavailable`,
     shortLabel: `Mesh rev ${meshRevision}`,
     state: "unknown",
     title,

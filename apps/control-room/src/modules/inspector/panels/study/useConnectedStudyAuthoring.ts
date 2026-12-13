@@ -319,6 +319,7 @@ export function useKernelStudyAuthoring(selection: Selection) {
       kernel.resources.invalidate(MODEL_SCENE_PATH, revision);
       kernel.resources.invalidate(MODEL_READINESS_PATH, revision);
       kernel.resources.invalidate(MODEL_STUDY_PATH, revision);
+      kernel.resources.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, revision);
       kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, revision);
       kernel.resources.invalidate(SIMULATION_STAGES_EXECUTION_PATH, revision);
       kernel.resources.invalidate(SIMULATION_COMMANDS_PATH, revision);

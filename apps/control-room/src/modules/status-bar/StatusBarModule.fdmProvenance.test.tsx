@@ -8,6 +8,10 @@ import {
 } from "@/kernel/layout/simulationPreparationTestDom.test-support";
 
 const mocks = vi.hoisted(() => ({
+  manifestData: null as {
+    source_scene_revision?: number | null;
+    validated_for_scene_revision?: number | null;
+  } | null,
   statusData: {
     capabilities: {
       active_lane: {
@@ -101,7 +105,10 @@ vi.mock("@/kernel/resources/useSessionStatus", () => ({
 
 vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
   useMeshBuildCurrent: () => ({ data: null, status: "idle" }),
-  useMeshSharedDomainManifestResource: () => ({ data: null, status: "idle" }),
+  useMeshSharedDomainManifestResource: () => ({
+    data: mocks.manifestData,
+    status: mocks.manifestData ? "ready" : "idle",
+  }),
 }));
 
 vi.mock("@/kernel/resources/studyRuntimeResources", () => ({
@@ -134,6 +141,13 @@ describe("StatusBarModule FDM domain provenance", () => {
     container = dom.document.createElement("div");
     dom.document.body.appendChild(container);
     root = createRoot(container as unknown as Element);
+    mocks.manifestData = null;
+    mocks.statusData.capabilities.active_lane = {
+      authored: { backend: "fdm", discretization: "fdm" },
+      requested: { backend: "fdm", discretization: "fdm" },
+      resolved: { discretization: "fdm" },
+    };
+    mocks.statusData.domain.discretization = "fdm";
     mocks.statusData.domain.source_scene_revision = 6;
     mocks.statusData.resources.scene_revision = 6;
     mocks.statusData.resources.mesh_revision = 2;
@@ -166,5 +180,30 @@ describe("StatusBarModule FDM domain provenance", () => {
 
     expect(container.textContent).toContain("Mesh rev 2 | scene rev 7 | stale");
     expect(container.textContent).not.toContain("provenance unknown");
+  });
+
+  it("uses manifest.validated_for_scene_revision on FEM sessions so GPU->CPU device switch keeps StatusBar Mesh ready (H5)", async () => {
+    mocks.statusData.capabilities.active_lane = {
+      authored: { backend: "fem", discretization: "fem" },
+      requested: { backend: "fem", discretization: "fem" },
+      resolved: { discretization: "fem" },
+    };
+    mocks.statusData.domain.discretization = "fem";
+    mocks.statusData.domain.source_scene_revision = 28;
+    mocks.statusData.resources.scene_revision = 29;
+    mocks.statusData.resources.mesh_revision = 12;
+    mocks.statusData.resources.mesh_build_revision = 15;
+    mocks.manifestData = {
+      source_scene_revision: 28,
+      validated_for_scene_revision: 29,
+    };
+
+    await act(async () => {
+      root.render(createElement(StatusBarModule));
+    });
+
+    expect(container.textContent).toContain("Mesh rev 12 | build rev 15 | current");
+    expect(container.textContent).not.toContain("Mesh stale");
+    expect(container.textContent?.toLowerCase()).not.toContain("unknown");
   });
 });

@@ -389,7 +389,9 @@ export default function StatusBarModule() {
     domainGenerationId: mounted ? domainGenerationId : null,
     manifestSourceSceneRevision: mounted
       ? (femMeshActive
-          ? (meshManifest.data?.source_scene_revision ?? domainSourceSceneRevision)
+          ? (meshManifest.data?.validated_for_scene_revision ??
+              meshManifest.data?.source_scene_revision ??
+              domainSourceSceneRevision)
           : domainSourceSceneRevision)
       : null,
     meshBuildRevision: mounted ? meshBuildRevision : null,

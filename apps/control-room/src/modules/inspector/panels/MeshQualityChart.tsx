@@ -271,8 +271,8 @@ export function MetricHistogramChart({ metric }: MetricHistogramChartProps) {
             />
           ) : null}
           <Bar dataKey="count" radius={[4, 4, 0, 0]} maxBarSize={32}>
-            {data.map((entry) => (
-              <Cell key={entry.name} fill={entry.fill} fillOpacity={0.85} />
+            {data.map((entry, index) => (
+              <Cell key={`${entry.name}-${index}`} fill={entry.fill} fillOpacity={0.85} />
             ))}
           </Bar>
         </BarChart>
