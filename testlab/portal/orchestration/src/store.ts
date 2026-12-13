@@ -20030,6 +20030,28 @@ export class TestLabStore {
     readonly updated: number;
     readonly unchanged: number;
   } {
+    // A Git export can promote an imported study, but a reused identifier
+    // alone must not qualify a different reference. Check the entire catalog
+    // before registering reference files or publishing even the first gate.
+    const imported = this.db.prepare(
+      "SELECT latest_version_id FROM scenarios WHERE scenario_id = ? AND catalog_managed = 0 AND source_kind = 'mx3'",
+    );
+    for (const entry of entries) {
+      const row = imported.get(entry.scenario_id);
+      if (!row) continue;
+      const latest = this.getVersion(String(row.latest_version_id));
+      const original = latest && this.verifiedSnapshotFiles(latest)?.["reference.mx3"];
+      const incoming = entry.package_files?.["reference.mx3"];
+      if (entry.source_kind !== "mx3" || !original?.trim() ||
+          original.replaceAll("\r\n", "\n") !== incoming?.replaceAll("\r\n", "\n")) {
+        throw new CatalogIntegrityError(
+          "CATALOG_IMPORT_CONFLICT",
+          entry.scenario_id,
+          "Ten identyfikator należy do zaimportowanego badania. Użyj osobnego identyfikatora lub wyeksportuj jego aktualny plik reference.mx3.",
+        );
+      }
+    }
+
     let created = 0;
     let updated = 0;
     let unchanged = 0;

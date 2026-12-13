@@ -36,6 +36,16 @@ Portal dostępny jest pod jednym wewnętrznym adresem:
 - Przed startem wybierz cel rewizji. Lokalne źródła identyfikuje para złożona ze stacji oraz kopii roboczej. W widoku wariantów sprawdź plan i przyczyny zablokowania kombinacji. W macierzy regresji potwierdzenie dotyczy widocznych scenariuszy.
 - Kolejka pobiera po 50 podsumowań. Wyszukiwanie obejmuje całą historię. Szczegóły etapów i dowody są pobierane po wybraniu uruchomienia. Szczegóły uruchomienia można otworzyć też z dziennika w dolnym panelu. Inspektor pokazuje przypiętą wersję i rozróżnia rewizję docelową od potwierdzonej. Przed ponowieniem sprawdź parametry osobnej próby w oknie potwierdzenia.
 
+### Statyczne pomiary z pliku MuMax3
+
+1. W Studio otwórz `reference.mx3` i wybierz **Analizuj .mx3**. Analiza zachowuje kod i kryteria szkicu. W teście `demagcube.mx3` dla siatki 2×2×2 trzy ustawienia namagnesowania dają trzy odczyty i dziewięć porównań. Rozwiń **Wyrażenia i tolerancje**, aby sprawdzić linie źródłowe.
+2. Jeśli dotychczasowy skrypt wykonywał krótki krok czasowy, wybierz **Przetłumacz .mx3**. Zatwierdź wymianę po przejrzeniu zmian. Nowy skrypt mierzy pole bez kroku integratora. **Zastosuj tylko kryteria** pozostawia skrypt bez zmian i wymaga, aby już zwracał odpowiednie wielkości.
+3. Zapisz nową wersję i uruchom wybrane warianty. Licznik „9 z 9” opisuje rozpoznane porównania. Dopiero w wynikach sprawdzisz zmierzone wartości, tolerancje i urządzenie, które wykonało obliczenia.
+
+Automatyczna translacja tego przypadku wymaga jednorodnego materiału w prostopadłościanie bez warunków okresowych, stałej siatki i jawnie ustawianych jednorodnych stanów magnetyzacji. Używaj różnych etykiet `expect` dla składowych `B_demag.Average()[0]`, `[1]` i `[2]`.
+
+Katalog Git ma osobny test relaksacji sześcianu 20³ o identyfikatorze `mx3-demagcube-flower-state`. Przy pierwszym przejęciu importowanego badania przez katalog Hub sprawdza pakiet i porównuje źródło MuMax3 z ostatnią zapisaną wersją. Przy błędzie `CATALOG_IMPORT_CONFLICT` nadaj innemu badaniu odrębny identyfikator albo wyeksportuj do Git aktualną wersję właściwego badania.
+
 ## Weryfikacja i testy
 
 ```bash
