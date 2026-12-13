@@ -1,8 +1,8 @@
 {
   "document": {
     "path": "public_docs/site/numerical-methods/eigensolvers/nonlinear-orbits.md",
-    "reviewed_revision": "eba164348cbbba34bd65b6484a5f83444b19bffc",
-    "source_of_truth": "docs/physics/0842-conservative-nonlinear-spin-wave-eigenmodes.md"
+    "reviewed_revision": "3797046b465f490a5e6ccfcfce18373c0d13b3f3",
+    "source_of_truth": "docs/physics/0842-conservative-nonlinear-spin-wave-eigenmodes.md, docs/physics/0853-fem-gpu-nonlinear-orbits-and-floquet.md"
   },
   "backend_matrix": [
     {
@@ -13,8 +13,8 @@
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "unsupported",
-      "reason": "The planner requires native FEM CPU."
+      "status": "implemented",
+      "reason": "Finite P1, FP64, zero damping, static field, exchange and local anisotropy. No demagnetizing field."
     },
     {
       "solver": "FDM",
@@ -46,13 +46,31 @@
       "id": "planner",
       "path": "crates/fullmag-plan/src/lib.rs",
       "symbol": "plan",
-      "responsibility": "Rejects unsupported nonlinear-orbit execution lanes and records the resolved FEM CPU plan."
+      "responsibility": "Checks the orbit method and records the selected FEM device."
     },
     {
       "id": "solver",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp",
       "symbol": "solve_conservative_orbit",
       "responsibility": "Solves the conservative 3D orbit and checks the LLG residual."
+    },
+    {
+      "id": "gpu-nonlinear-stage",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "nonlinear_fem_gpu_stage",
+      "responsibility": "Classifies the HBM and Floquet stages eligible for CUDA before mesh and source checks."
+    },
+    {
+      "id": "cuda_hbm",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_conservative.cuh",
+      "symbol": "void conservative_residual",
+      "responsibility": "Projects the three-component dynamics onto the moving tangent frame and imposes the phase and action constraints."
+    },
+    {
+      "id": "cuda_cert",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_conservative.cuh",
+      "symbol": "void conservative_certificate",
+      "responsibility": "Checks the conservative orbit on a separate phase grid."
     }
   ],
   "symbols": [
@@ -100,7 +118,9 @@
       "sources": [
         "model",
         "planner",
-        "solver"
+        "solver",
+        "cuda_hbm",
+        "cuda_cert"
       ]
     }
   ],
@@ -113,7 +133,7 @@
         "si_unit": "$\\mathrm{rad}$",
         "validation": "Finite and $0<\\theta<\\pi$",
         "meaning": "Initial cone angle around the reference magnetization",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.seed_angle_rad`"
       },
       {
@@ -123,7 +143,7 @@
         "si_unit": "$\\mathrm{J\\,s}$",
         "validation": "Finite and positive. use the per-length target in `waveguide` instead",
         "meaning": "Optional total spin-action target for the orbit",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.action_target_j_s`"
       },
       {
@@ -133,7 +153,7 @@
         "si_unit": "$1$",
         "validation": "Integer $\\ge1$",
         "meaning": "Fourier harmonics retained for the orbit",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.harmonics`"
       },
       {
@@ -143,7 +163,7 @@
         "si_unit": "$1$",
         "validation": "If set, integer $\\ge4K+1$",
         "meaning": "Phase samples used to project the orbit",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.phase_samples`"
       },
       {
@@ -153,7 +173,7 @@
         "si_unit": "$1$",
         "validation": "If set, at least twice the projection count plus one",
         "meaning": "Independent phase samples used for residual validation",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.validation_samples`"
       },
       {
@@ -163,7 +183,7 @@
         "si_unit": "$1$",
         "validation": "Finite and $0<r<1$",
         "meaning": "Relative tolerance for the full LLG residual",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.llg_residual_rtol`"
       }
     ]

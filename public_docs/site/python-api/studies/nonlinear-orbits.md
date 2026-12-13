@@ -4,7 +4,7 @@ status: implemented
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
-source_of_truth: packages/fullmag-py/src/fullmag/world.py, packages/fullmag-py/src/fullmag/model/study.py, crates/fullmag-plan/src/lib.rs
+source_of_truth: packages/fullmag-py/src/fullmag/world.py, packages/fullmag-py/src/fullmag/model/study.py, crates/fullmag-plan/src/lib.rs, docs/physics/0853-fem-gpu-nonlinear-orbits-and-floquet.md
 ---
 
 (public-docs-python-api-studies-nonlinear-orbits)=
@@ -156,7 +156,7 @@ number are separate inputs.
 | Solver | Device | Status | Scope |
 | --- | --- | --- | --- |
 | FEM | CPU | Implemented | P1 finite elements, FP64. Conservative orbits also accept the documented transverse waveguide request. Floquet stability reads an earlier orbit stage. |
-| FEM | GPU | Unsupported | Planner rejects the stage; it does not fall back from GPU to CPU. |
+| FEM | GPU | Implemented | Strict, single-GPU FP64. Finite HBM orbits, driven periodic cells and Floquet analysis of accepted points. |
 | FDM | CPU | Unsupported | No native FDM periodic-orbit solver is registered. |
 | FDM | GPU | Unsupported | No native FDM periodic-orbit solver is registered. |
 
@@ -164,7 +164,7 @@ The planner also checks the physical model before execution:
 
 - **Conservative orbits** require zero Gilbert damping, no current or torque drive, and static conservative fields. The
   full-geometry carrier must not contain periodic node constraints. Use `waveguide=...` for the
-  supported travelling-wave cross-section formulation.
+  CPU travelling-wave cross-section formulation.
 - **Driven responses** require finite, nonnegative damping with at least one positive value. The RF vectors must
   each have three finite components, and at least one of the cosine or quadrature vectors must be
   nonzero. Current-driven, torque-driven, and other time-dependent field drives are not supported.
@@ -181,8 +181,28 @@ The planner also checks the physical model before execution:
   orbit or DC oscillator accepts exactly one zero modulation vector. A
   travelling wave requires a nonzero carrier and axial modulation. For an
   RF-driven orbit, nonzero modulation requires a compatible periodic mesh.
-- All four stages use FEM P1 in double precision. `auto` can select FEM.
-  An explicit unsupported device request fails during planning.
+- All four stages use FEM P1 in double precision. For these stages the
+  `auto` device selects the CPU. The planner rejects unsupported stage and
+  device combinations.
+
+### Running on one GPU
+
+Choose `study.engine("fem")`, `study.mode("strict")` and
+`study.device("gpu", precision="double")` before adding the orbit and
+stability stages. The method is `hbm_s2`. Start with a complete script
+that matches the type of drive.
+
+| Model | GPU example | Scope |
+| --- | --- | --- |
+| Free precession | [Larmor orbit and all 28 multipliers](https://github.com/MateuszZelent/fullmag/blob/3797046b465f490a5e6ccfcfce18373c0d13b3f3/examples/validation/fem_floquet_larmor_full_gpu.py) | Finite sample, exchange, static field and optional local anisotropy. Disable damping and demagnetization. |
+| RF drive | [Finite branch](https://github.com/MateuszZelent/fullmag/blob/3797046b465f490a5e6ccfcfce18373c0d13b3f3/examples/fem_floquet_frc_stability_gpu.py) or [periodic cell with a P2 potential](https://github.com/MateuszZelent/fullmag/blob/3797046b465f490a5e6ccfcfce18373c0d13b3f3/examples/validation/fem_forced_2b_bloch_demag_gpu.py) | Specify the cosine and sine fields. The pump fixes the phase. Only the perturbation carries the signed Bloch vector. |
+| DC drive | [CPP turning point](https://github.com/MateuszZelent/fullmag/blob/3797046b465f490a5e6ccfcfce18373c0d13b3f3/examples/validation/fem_autonomous_2c_cpp_fold_gpu.py), [CPP with demagnetization](https://github.com/MateuszZelent/fullmag/blob/3797046b465f490a5e6ccfcfce18373c0d13b3f3/examples/validation/fem_autonomous_2c_cpp_demag_gpu.py) or [SOT](https://github.com/MateuszZelent/fullmag/blob/3797046b465f490a5e6ccfcfce18373c0d13b3f3/examples/validation/fem_autonomous_2c_sot_gpu.py) | Finite sample, lumped mass, one torque and zero modulation. Follow the signed current in branch order. |
+
+Check the resolved device, precision, executor and source point in the
+result. The GPU solver batches the field evaluations and tangent actions.
+Host code prepares the FEM operators, controls continuation and checks the
+selected eigenspaces. The dense cuSOLVER eigensolve uses both host and
+device workspaces. An explicit GPU request cannot fall back to a CPU solve.
 
 (python-api-studies-nonlinear-orbits-python-api)=
 ## Python API
@@ -408,60 +428,60 @@ Fullmag assigns `stage_id` when you omit it. Units are SI.
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
-| `add_nonlinear_dispersion.stage_id` | `str \| None` | `None` | $1$ | Non-empty when supplied; otherwise Fullmag assigns a stage ID | Optional identifier for the conservative orbit stage | FEM CPU FP64; no GPU or FDM implementation | `pipeline.stages[*].stage_id` |
-| `add_nonlinear_frequency_response.stage_id` | `str \| None` | `None` | $1$ | Non-empty when supplied; otherwise Fullmag assigns a stage ID | Optional identifier for the driven-response stage | FEM CPU FP64; no GPU or FDM implementation | `pipeline.stages[*].stage_id` |
-| `add_nonlinear_dispersion.seed_angle_rad` | `float` | required | $\mathrm{rad}$ | Finite and $0<\theta<\pi$ | Initial cone angle around the reference magnetization | FEM CPU FP64; no GPU or FDM implementation | `study.seed_angle_rad` |
-| `add_nonlinear_dispersion.frequency_seed_rad_s` | `float` | required | $\mathrm{rad\,s^{-1}}$ | Finite and positive | Initial angular-frequency guess for the conservative orbit | FEM CPU FP64; no GPU or FDM implementation | `study.frequency_seed_rad_s` |
-| `add_nonlinear_dispersion.action_target_j_s` | `float \| None` | `None` | $\mathrm{J\,s}$ | Finite and positive; use the per-length target in `waveguide` instead | Optional total spin-action target for the orbit | FEM CPU FP64; no GPU or FDM implementation | `study.action_target_j_s` |
-| `add_nonlinear_dispersion.harmonics` | `int` | `8` | $1$ | Integer $\ge1$ | Fourier harmonics retained for the orbit | FEM CPU FP64; no GPU or FDM implementation | `study.harmonics` |
-| `add_nonlinear_dispersion.phase_samples` | `int \| None` | `None` | $1$ | If set, integer $\ge4K+1$ | Phase samples used to project the orbit | FEM CPU FP64; no GPU or FDM implementation | `study.phase_samples` |
-| `add_nonlinear_dispersion.validation_samples` | `int \| None` | `None` | $1$ | If set, at least twice the projection count plus one | Independent phase samples used for residual validation | FEM CPU FP64; no GPU or FDM implementation | `study.validation_samples` |
-| `add_nonlinear_dispersion.output_phase_count` | `int` | `64` | $1$ | Integer $\ge2K+1$ | Number of phase samples written to the result | FEM CPU FP64; no GPU or FDM implementation | `study.output_phase_count` |
-| `add_nonlinear_dispersion.llg_residual_rtol` | `float` | `1\times10^{-8}` | $1$ | Finite and $0<r<1$ | Relative tolerance for the full LLG residual | FEM CPU FP64; no GPU or FDM implementation | `study.llg_residual_rtol` |
+| `add_nonlinear_dispersion.stage_id` | `str \| None` | `None` | $1$ | Non-empty when supplied; otherwise Fullmag assigns a stage ID | Optional identifier for the conservative orbit stage | FEM CPU and supported GPU cases in FP64 | `pipeline.stages[*].stage_id` |
+| `add_nonlinear_frequency_response.stage_id` | `str \| None` | `None` | $1$ | Non-empty when supplied; otherwise Fullmag assigns a stage ID | Optional identifier for the driven-response stage | FEM CPU and supported GPU cases in FP64 | `pipeline.stages[*].stage_id` |
+| `add_nonlinear_dispersion.seed_angle_rad` | `float` | required | $\mathrm{rad}$ | Finite and $0<\theta<\pi$ | Initial cone angle around the reference magnetization | FEM CPU and supported GPU cases in FP64 | `study.seed_angle_rad` |
+| `add_nonlinear_dispersion.frequency_seed_rad_s` | `float` | required | $\mathrm{rad\,s^{-1}}$ | Finite and positive | Initial angular-frequency guess for the conservative orbit | FEM CPU and supported GPU cases in FP64 | `study.frequency_seed_rad_s` |
+| `add_nonlinear_dispersion.action_target_j_s` | `float \| None` | `None` | $\mathrm{J\,s}$ | Finite and positive; use the per-length target in `waveguide` instead | Optional total spin-action target for the orbit | FEM CPU and supported GPU cases in FP64 | `study.action_target_j_s` |
+| `add_nonlinear_dispersion.harmonics` | `int` | `8` | $1$ | Integer $\ge1$ | Fourier harmonics retained for the orbit | FEM CPU and supported GPU cases in FP64 | `study.harmonics` |
+| `add_nonlinear_dispersion.phase_samples` | `int \| None` | `None` | $1$ | If set, integer $\ge4K+1$ | Phase samples used to project the orbit | FEM CPU and supported GPU cases in FP64 | `study.phase_samples` |
+| `add_nonlinear_dispersion.validation_samples` | `int \| None` | `None` | $1$ | If set, at least twice the projection count plus one | Independent phase samples used for residual validation | FEM CPU and supported GPU cases in FP64 | `study.validation_samples` |
+| `add_nonlinear_dispersion.output_phase_count` | `int` | `64` | $1$ | Integer $\ge2K+1$ | Number of phase samples written to the result | FEM CPU and supported GPU cases in FP64 | `study.output_phase_count` |
+| `add_nonlinear_dispersion.llg_residual_rtol` | `float` | `1\times10^{-8}` | $1$ | Finite and $0<r<1$ | Relative tolerance for the full LLG residual | FEM CPU and supported GPU cases in FP64 | `study.llg_residual_rtol` |
 | `add_nonlinear_dispersion.waveguide` | `WaveguideOrbit \| Mapping \| None` | `None` | $1$ | Strict v1 cross-section, frame, wave vector, and reference magnetization schema | Optional cross-section model for a travelling-wave orbit | FEM CPU FP64; no GPU or FDM implementation | `study.waveguide` |
-| `add_nonlinear_frequency_response.method` | `Literal["hbm_s2"]` | `"hbm_s2"` | $1$ | Any other method raises `ValueError` | Harmonic-balance method used for the driven branch | FEM CPU FP64; no GPU or FDM implementation | `study.method` |
-| `add_nonlinear_frequency_response.frequency_start_hz` | `float` | required | $\mathrm{Hz}$ | Finite and positive; endpoints must differ after conversion to angular frequency | First frequency endpoint for continuation | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.frequency_start_hz` |
-| `add_nonlinear_frequency_response.frequency_stop_hz` | `float` | required | $\mathrm{Hz}$ | Finite and positive; endpoints may descend | Last frequency endpoint for continuation | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.frequency_stop_hz` |
-| `add_nonlinear_frequency_response.excitation_field_a_per_m` | `tuple[float, float, float]` | required | $\mathrm{A\,m^{-1}}$ | Three finite values | Cosine RF-field amplitude | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.excitation_field_a_per_m` |
-| `add_nonlinear_frequency_response.excitation_quadrature_field_a_per_m` | `tuple[float, float, float] \| None` | `None` (normalized to zero) | $\mathrm{A\,m^{-1}}$ | If set, three finite values; cosine and sine fields cannot both be zero | Sine-quadrature RF-field amplitude | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.excitation_quadrature_field_a_per_m` |
-| `add_nonlinear_frequency_response.excitation_phase_rad` | `float` | `0` | $\mathrm{rad}$ | Finite | Shared phase offset of the RF field | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.excitation_phase_rad` |
-| `add_nonlinear_frequency_response.continuation` | `PalcContinuationPolicy \| Mapping \| None` | `None` (default policy) | $1$ | Allowed fields only; see next table | Pseudo-arclength continuation controls | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.continuation` |
-| `add_nonlinear_frequency_response.harmonics` | `int` | `5` | $1$ | Integer $\ge1$ | Fourier harmonics retained for the driven response | FEM CPU FP64; no GPU or FDM implementation | `study.harmonics` |
-| `add_nonlinear_frequency_response.phase_samples` | `int \| None` | `None` | $1$ | If set, integer $\ge4K+1$ | Phase samples used to project the driven response | FEM CPU FP64; no GPU or FDM implementation | `study.phase_samples` |
-| `add_nonlinear_frequency_response.validation_samples` | `int \| None` | `None` | $1$ | If set, at least twice the projection count plus one | Independent phase samples for residual validation | FEM CPU FP64; no GPU or FDM implementation | `study.validation_samples` |
-| `add_nonlinear_frequency_response.output_phase_count` | `int` | `64` | $1$ | Integer $\ge2K+1$ | Number of phase samples written to the result | FEM CPU FP64; no GPU or FDM implementation | `study.output_phase_count` |
-| `add_nonlinear_frequency_response.llg_residual_rtol` | `float` | `1\times10^{-8}` | $1$ | Finite and $0<r<1$ | Relative tolerance for the full LLG residual | FEM CPU FP64; no GPU or FDM implementation | `study.llg_residual_rtol` |
+| `add_nonlinear_frequency_response.method` | `Literal["hbm_s2"]` | `"hbm_s2"` | $1$ | Any other method raises `ValueError` | Harmonic-balance method used for the driven branch | FEM CPU and supported GPU cases in FP64 | `study.method` |
+| `add_nonlinear_frequency_response.frequency_start_hz` | `float` | required | $\mathrm{Hz}$ | Finite and positive; endpoints must differ after conversion to angular frequency | First frequency endpoint for continuation | FEM CPU and supported GPU cases in FP64 | `study.driven_response.frequency_start_hz` |
+| `add_nonlinear_frequency_response.frequency_stop_hz` | `float` | required | $\mathrm{Hz}$ | Finite and positive; endpoints may descend | Last frequency endpoint for continuation | FEM CPU and supported GPU cases in FP64 | `study.driven_response.frequency_stop_hz` |
+| `add_nonlinear_frequency_response.excitation_field_a_per_m` | `tuple[float, float, float]` | required | $\mathrm{A\,m^{-1}}$ | Three finite values | Cosine RF-field amplitude | FEM CPU and supported GPU cases in FP64 | `study.driven_response.excitation_field_a_per_m` |
+| `add_nonlinear_frequency_response.excitation_quadrature_field_a_per_m` | `tuple[float, float, float] \| None` | `None` (normalized to zero) | $\mathrm{A\,m^{-1}}$ | If set, three finite values; cosine and sine fields cannot both be zero | Sine-quadrature RF-field amplitude | FEM CPU and supported GPU cases in FP64 | `study.driven_response.excitation_quadrature_field_a_per_m` |
+| `add_nonlinear_frequency_response.excitation_phase_rad` | `float` | `0` | $\mathrm{rad}$ | Finite | Shared phase offset of the RF field | FEM CPU and supported GPU cases in FP64 | `study.driven_response.excitation_phase_rad` |
+| `add_nonlinear_frequency_response.continuation` | `PalcContinuationPolicy \| Mapping \| None` | `None` (default policy) | $1$ | Allowed fields only; see next table | Pseudo-arclength continuation controls | FEM CPU and supported GPU cases in FP64 | `study.driven_response.continuation` |
+| `add_nonlinear_frequency_response.harmonics` | `int` | `5` | $1$ | Integer $\ge1$ | Fourier harmonics retained for the driven response | FEM CPU and supported GPU cases in FP64 | `study.harmonics` |
+| `add_nonlinear_frequency_response.phase_samples` | `int \| None` | `None` | $1$ | If set, integer $\ge4K+1$ | Phase samples used to project the driven response | FEM CPU and supported GPU cases in FP64 | `study.phase_samples` |
+| `add_nonlinear_frequency_response.validation_samples` | `int \| None` | `None` | $1$ | If set, at least twice the projection count plus one | Independent phase samples for residual validation | FEM CPU and supported GPU cases in FP64 | `study.validation_samples` |
+| `add_nonlinear_frequency_response.output_phase_count` | `int` | `64` | $1$ | Integer $\ge2K+1$ | Number of phase samples written to the result | FEM CPU and supported GPU cases in FP64 | `study.output_phase_count` |
+| `add_nonlinear_frequency_response.llg_residual_rtol` | `float` | `1\times10^{-8}` | $1$ | Finite and $0<r<1$ | Relative tolerance for the full LLG residual | FEM CPU and supported GPU cases in FP64 | `study.llg_residual_rtol` |
 
 #### Autonomous current-driven orbit
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
-| `add_nonlinear_auto_oscillator.stage_id` | `str \| None` | `None` | $1$ | Non-empty when supplied | Identifier for the DC orbit stage | FEM CPU FP64 | `pipeline.stages[*].stage_id` |
-| `add_nonlinear_auto_oscillator.current_density_a_per_m2` | `float` | required | $\mathrm{A\,m^{-2}}$ | Finite, nonzero and consistent with the DC torque | Signed current density of the first orbit | FEM CPU FP64 | `study.auto_oscillator.current_density_a_per_m2` |
-| `add_nonlinear_auto_oscillator.seed_angle_rad` | `float` | required | $\mathrm{rad}$ | Finite and strictly between zero and $\pi$ | Initial cone angle of the first orbit | FEM CPU FP64 | `study.seed_angle_rad` |
-| `add_nonlinear_auto_oscillator.frequency_seed_rad_s` | `float` | required | $\mathrm{rad\,s^{-1}}$ | Finite and positive | First angular-frequency guess | FEM CPU FP64 | `study.frequency_seed_rad_s` |
-| `add_nonlinear_auto_oscillator.second_current_density_a_per_m2` | `float \| None` | `None` | $\mathrm{A\,m^{-2}}$ | Finite, nonzero and distinct from the first value with the same sign | Current density at the second anchor | FEM CPU FP64 | `study.auto_oscillator.second_current_density_a_per_m2` |
-| `add_nonlinear_auto_oscillator.second_seed_angle_rad` | `float \| None` | `None` | $\mathrm{rad}$ | Finite and strictly between zero and $\pi$ | Initial cone angle for the second anchor | FEM CPU FP64 | `study.auto_oscillator.second_seed_angle_rad` |
-| `add_nonlinear_auto_oscillator.second_frequency_seed_rad_s` | `float \| None` | `None` | $\mathrm{rad\,s^{-1}}$ | Finite and positive | Second angular-frequency guess | FEM CPU FP64 | `study.auto_oscillator.second_frequency_seed_rad_s` |
-| `add_nonlinear_auto_oscillator.continuation` | `PalcContinuationPolicy \| Mapping \| None` | `None` | $1$ | Supply with all three second-anchor inputs or omit all four | Policy for continuation after the two anchors | FEM CPU FP64 | `study.auto_oscillator.continuation` |
-| `add_nonlinear_auto_oscillator.harmonics` | `int` | `8` | $1$ | Positive integer within the grid limits | Orbit Fourier order $K$ | FEM CPU FP64 | `study.harmonics` |
-| `add_nonlinear_auto_oscillator.phase_samples` | `int \| None` | `None` | $1$ | Integer at least $4K+1$ when supplied | Projection grid size | FEM CPU FP64 | `study.phase_samples` |
-| `add_nonlinear_auto_oscillator.validation_samples` | `int \| None` | `None` | $1$ | Integer at least twice the projection count plus one | Independent grid size for the LLGS and power checks | FEM CPU FP64 | `study.validation_samples` |
-| `add_nonlinear_auto_oscillator.output_phase_count` | `int` | `64` | $1$ | Integer at least $2K+1$ | Number of saved magnetization samples per period | FEM CPU FP64 | `study.output_phase_count` |
-| `add_nonlinear_auto_oscillator.llg_residual_rtol` | `float` | `1e-8` | $1$ | Finite and strictly between zero and one | Relative tolerance on the full LLGS residual | FEM CPU FP64 | `study.llg_residual_rtol` |
-| `add_nonlinear_auto_oscillator.power_balance_rtol` | `float` | `1e-6` | $1$ | Finite and strictly between zero and one | Relative tolerance on the period-averaged power imbalance | FEM CPU FP64 | `study.auto_oscillator.power_balance_rtol` |
+| `add_nonlinear_auto_oscillator.stage_id` | `str \| None` | `None` | $1$ | Non-empty when supplied | Identifier for the DC orbit stage | FEM CPU and supported GPU cases in FP64 | `pipeline.stages[*].stage_id` |
+| `add_nonlinear_auto_oscillator.current_density_a_per_m2` | `float` | required | $\mathrm{A\,m^{-2}}$ | Finite, nonzero and consistent with the DC torque | Signed current density of the first orbit | FEM CPU and supported GPU cases in FP64 | `study.auto_oscillator.current_density_a_per_m2` |
+| `add_nonlinear_auto_oscillator.seed_angle_rad` | `float` | required | $\mathrm{rad}$ | Finite and strictly between zero and $\pi$ | Initial cone angle of the first orbit | FEM CPU and supported GPU cases in FP64 | `study.seed_angle_rad` |
+| `add_nonlinear_auto_oscillator.frequency_seed_rad_s` | `float` | required | $\mathrm{rad\,s^{-1}}$ | Finite and positive | First angular-frequency guess | FEM CPU and supported GPU cases in FP64 | `study.frequency_seed_rad_s` |
+| `add_nonlinear_auto_oscillator.second_current_density_a_per_m2` | `float \| None` | `None` | $\mathrm{A\,m^{-2}}$ | Finite, nonzero and distinct from the first value with the same sign | Current density at the second anchor | FEM CPU and supported GPU cases in FP64 | `study.auto_oscillator.second_current_density_a_per_m2` |
+| `add_nonlinear_auto_oscillator.second_seed_angle_rad` | `float \| None` | `None` | $\mathrm{rad}$ | Finite and strictly between zero and $\pi$ | Initial cone angle for the second anchor | FEM CPU and supported GPU cases in FP64 | `study.auto_oscillator.second_seed_angle_rad` |
+| `add_nonlinear_auto_oscillator.second_frequency_seed_rad_s` | `float \| None` | `None` | $\mathrm{rad\,s^{-1}}$ | Finite and positive | Second angular-frequency guess | FEM CPU and supported GPU cases in FP64 | `study.auto_oscillator.second_frequency_seed_rad_s` |
+| `add_nonlinear_auto_oscillator.continuation` | `PalcContinuationPolicy \| Mapping \| None` | `None` | $1$ | Supply with all three second-anchor inputs or omit all four | Policy for continuation after the two anchors | FEM CPU and supported GPU cases in FP64 | `study.auto_oscillator.continuation` |
+| `add_nonlinear_auto_oscillator.harmonics` | `int` | `8` | $1$ | Positive integer within the grid limits | Orbit Fourier order $K$ | FEM CPU and supported GPU cases in FP64 | `study.harmonics` |
+| `add_nonlinear_auto_oscillator.phase_samples` | `int \| None` | `None` | $1$ | Integer at least $4K+1$ when supplied | Projection grid size | FEM CPU and supported GPU cases in FP64 | `study.phase_samples` |
+| `add_nonlinear_auto_oscillator.validation_samples` | `int \| None` | `None` | $1$ | Integer at least twice the projection count plus one | Independent grid size for the LLGS and power checks | FEM CPU and supported GPU cases in FP64 | `study.validation_samples` |
+| `add_nonlinear_auto_oscillator.output_phase_count` | `int` | `64` | $1$ | Integer at least $2K+1$ | Number of saved magnetization samples per period | FEM CPU and supported GPU cases in FP64 | `study.output_phase_count` |
+| `add_nonlinear_auto_oscillator.llg_residual_rtol` | `float` | `1e-8` | $1$ | Finite and strictly between zero and one | Relative tolerance on the full LLGS residual | FEM CPU and supported GPU cases in FP64 | `study.llg_residual_rtol` |
+| `add_nonlinear_auto_oscillator.power_balance_rtol` | `float` | `1e-6` | $1$ | Finite and strictly between zero and one | Relative tolerance on the period-averaged power imbalance | FEM CPU and supported GPU cases in FP64 | `study.auto_oscillator.power_balance_rtol` |
 
 #### Floquet stability
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
-| `add_floquet_stability.stage_id` | `str \| None` | `None` | $1$ | Non-empty when supplied; otherwise Fullmag assigns a stage ID | Optional identifier for the Floquet stage | FEM CPU FP64; no GPU or FDM implementation | `pipeline.stages[*].stage_id` |
-| `add_floquet_stability.orbit_stage_id` | `str` | required | $1$ | ID of an earlier conservative, RF-driven or autonomous current-driven orbit | Source of the accepted orbit samples | FEM CPU FP64 | `study.orbit_stage_id` |
-| `add_floquet_stability.arc_step_selector` | `"last" \| "all" \| Sequence[int]` | `"last"` | $1$ | Use a named selection or a non-empty, strictly increasing list of valid zero-based u64 indices | Accepted points to analyze in branch order | FEM CPU FP64 | `study.arc_step_selector` |
-| `add_floquet_stability.modulation_q_grid` | `Sequence[Sequence[float]]` | `((0.0, 0.0, 0.0),)` | $\mathrm{rad\,m^{-1}}$ | Distinct finite three-vectors, at least one. For a DC oscillator use only the zero vector | Spatial Bloch sectors | FEM CPU FP64 | `study.modulation_q_grid` |
-| `add_floquet_stability.hill_harmonics` | `int \| None` | `None` | $1$ | Resolved order in $[1,31]$ covering the source harmonics and supported by its saved phases | Fourier order of the perturbation | FEM CPU FP64 | `study.hill_harmonics` |
-| `add_floquet_stability.num_exponents` | `int` | `12` | $1$ | Integer in $[1,256]$, at most the active tangent dimension for the solve | Number of leading exponents to return | FEM CPU FP64 | `study.num_exponents` |
-| `add_floquet_stability.goldstone_multiplier_tol` | `float` | `1e-6` | $1$ | Finite and $0<r\le10^{-2}$ | Tolerance for the autonomous phase multiplier at zero modulation | FEM CPU FP64 | `study.goldstone_multiplier_tol` |
+| `add_floquet_stability.stage_id` | `str \| None` | `None` | $1$ | Non-empty when supplied; otherwise Fullmag assigns a stage ID | Optional identifier for the Floquet stage | FEM CPU and supported GPU cases in FP64 | `pipeline.stages[*].stage_id` |
+| `add_floquet_stability.orbit_stage_id` | `str` | required | $1$ | ID of an earlier conservative, RF-driven or autonomous current-driven orbit | Source of the accepted orbit samples | FEM CPU and supported GPU cases in FP64 | `study.orbit_stage_id` |
+| `add_floquet_stability.arc_step_selector` | `"last" \| "all" \| Sequence[int]` | `"last"` | $1$ | Use a named selection or a non-empty, strictly increasing list of valid zero-based u64 indices | Accepted points to analyze in branch order | FEM CPU and supported GPU cases in FP64 | `study.arc_step_selector` |
+| `add_floquet_stability.modulation_q_grid` | `Sequence[Sequence[float]]` | `((0.0, 0.0, 0.0),)` | $\mathrm{rad\,m^{-1}}$ | Distinct finite three-vectors, at least one. For a DC oscillator use only the zero vector | Spatial Bloch sectors | FEM CPU and supported GPU cases in FP64 | `study.modulation_q_grid` |
+| `add_floquet_stability.hill_harmonics` | `int \| None` | `None` | $1$ | Resolved order in $[1,31]$ covering the source harmonics and supported by its saved phases | Fourier order of the perturbation | FEM CPU and supported GPU cases in FP64 | `study.hill_harmonics` |
+| `add_floquet_stability.num_exponents` | `int` | `12` | $1$ | Integer in $[1,256]$, at most the active tangent dimension for the solve | Number of leading exponents to return | FEM CPU and supported GPU cases in FP64 | `study.num_exponents` |
+| `add_floquet_stability.goldstone_multiplier_tol` | `float` | `1e-6` | $1$ | Finite and $0<r\le10^{-2}$ | Tolerance for the autonomous phase multiplier at zero modulation | FEM CPU and supported GPU cases in FP64 | `study.goldstone_multiplier_tol` |
 
 **Choosing the phase grids.** All sampling counts must fit in unsigned 32-bit
 integers. With `phase_samples=None` the projection count is the larger of
@@ -488,12 +508,12 @@ accepted corrections beyond the two anchors.
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
-| `PalcContinuationPolicy.initial_arc_step` | `float` | `0.01` | $1$ | $0<\text{min}\le\text{initial}\le\text{max}\le2$ | First pseudo-arclength step along the response branch | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.continuation.initial_arc_step` |
-| `PalcContinuationPolicy.min_arc_step` | `float` | `1\times10^{-5}` | $1$ | Same ordering constraint | Smallest allowed pseudo-arclength step | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.continuation.min_arc_step` |
-| `PalcContinuationPolicy.max_arc_step` | `float` | `0.05` | $1$ | Same ordering constraint | Largest allowed pseudo-arclength step | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.continuation.max_arc_step` |
-| `PalcContinuationPolicy.max_steps` | `int` | `160` | $1$ | Integer in `[1,10000]` | Maximum RF steps or required DC corrections | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.continuation.max_steps` |
-| `PalcContinuationPolicy.newton_rtol` | `float` | `1\times10^{-10}` | $1$ | Finite and in $(0,1)$ | Newton corrector relative tolerance | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.continuation.newton_rtol` |
-| `PalcContinuationPolicy.max_newton_iterations` | `int` | `20` | $1$ | Integer in `[1,200]` | Maximum Newton corrector iterations per step | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.continuation.max_newton_iterations` |
+| `PalcContinuationPolicy.initial_arc_step` | `float` | `0.01` | $1$ | $0<\text{min}\le\text{initial}\le\text{max}\le2$ | First pseudo-arclength step along the response branch | FEM CPU and supported GPU cases in FP64 | `study.driven_response.continuation.initial_arc_step` |
+| `PalcContinuationPolicy.min_arc_step` | `float` | `1\times10^{-5}` | $1$ | Same ordering constraint | Smallest allowed pseudo-arclength step | FEM CPU and supported GPU cases in FP64 | `study.driven_response.continuation.min_arc_step` |
+| `PalcContinuationPolicy.max_arc_step` | `float` | `0.05` | $1$ | Same ordering constraint | Largest allowed pseudo-arclength step | FEM CPU and supported GPU cases in FP64 | `study.driven_response.continuation.max_arc_step` |
+| `PalcContinuationPolicy.max_steps` | `int` | `160` | $1$ | Integer in `[1,10000]` | Maximum RF steps or required DC corrections | FEM CPU and supported GPU cases in FP64 | `study.driven_response.continuation.max_steps` |
+| `PalcContinuationPolicy.newton_rtol` | `float` | `1\times10^{-10}` | $1$ | Finite and in $(0,1)$ | Tolerance for the normalized Newton residual | FEM CPU and supported GPU cases in FP64 | `study.driven_response.continuation.newton_rtol` |
+| `PalcContinuationPolicy.max_newton_iterations` | `int` | `20` | $1$ | Integer in `[1,200]` | Maximum Newton corrector iterations per step | FEM CPU and supported GPU cases in FP64 | `study.driven_response.continuation.max_newton_iterations` |
 
 (python-api-studies-nonlinear-orbits-problem-ir)=
 ## ProblemIR
@@ -556,7 +576,7 @@ exponents.
 
 Script loading, `SceneDocument` export, and script rendering preserve the study kind, stage ID,
 parameters, and orbit reference. Requested intent remains in the study payload; resolved execution
-records the selected FEM CPU FP64 plan separately. Validation errors identify invalid values, and
+records the selected FEM device and FP64 precision separately. Validation errors identify invalid values, and
 unsupported combinations fail during planning. The solver never moves a request to another backend.
 
 The builder rejects an incomplete second anchor, a change of current sign
@@ -566,7 +586,7 @@ DC power balance fails, the orbit stage cannot complete. A Floquet stage
 can analyze only accepted source points.
 
 (python-api-studies-nonlinear-orbits-discrete-realization)=
-## FEM CPU realization
+## FEM realization
 
 The native solver uses a P1 magnetization field in FP64. The conservative HBM solver reconstructs
 magnetization on the unit sphere, enforces an action constraint, and independently checks the full
@@ -576,6 +596,11 @@ current-driven solver uses a phase condition, evaluates the torque at
 the current of each point, and tests the power balance away from the
 projection grid. Floquet analysis assembles a truncated Fourier–Hill
 problem around the stored orbit samples.
+
+For a GPU correction, `newton_rtol` bounds the largest absolute component
+of the normalized, projected residual. The CPU solver also uses a relative
+SNES tolerance. Check `llg_residual_rtol` on the independent phase grid
+even after Newton convergence.
 
 The supported full-geometry conservative stage is $k=0$ without periodic-node constraints. The separate
 travelling-wave method works on a cross-section FEM mesh. For Floquet stability, nonzero-$q$ sectors
@@ -589,7 +614,7 @@ other operators.
 | --- | --- | --- |
 | Public stage arguments and validation | `packages/fullmag-py/src/fullmag/world.py` + `StudyStagesBuilder.add_nonlinear_dispersion`, `add_nonlinear_frequency_response`, `add_nonlinear_auto_oscillator`, `add_floquet_stability` | Python stage contract tests |
 | Typed models and IR serialization | `packages/fullmag-py/src/fullmag/model/study.py` + `class NonlinearDispersion`, `NonlinearFrequencyResponse`, `NonlinearAutoOscillator`, `FloquetStability`, `PalcContinuationPolicy` | Python lowering and round-trip tests |
-| FEM CPU-only lane and rejection rules | `crates/fullmag-plan/src/lib.rs` + `plan` | Planner contract checks |
+| FEM device selection and rejection rules | `crates/fullmag-plan/src/lib.rs` + `plan` | Planner contract checks |
 | Orbit artifact publication | `crates/fullmag-runner/src/nonlinear_orbit.rs` + `publish_orbit` | Native orbit output tests |
 | DC plan and torque checks | `crates/fullmag-plan/src/spin_torque.rs` + `validate_auto_oscillator_torque_source` | Signed-current and source validation |
 | DC stability | `crates/fullmag-plan/src/lib.rs` + `plan_floquet_stability_from_auto_oscillator_source` | Reuse of the accepted finite FEM plan |
@@ -628,8 +653,9 @@ and {doc}`../outputs/modes-and-spectra` for result access.
 (python-api-studies-nonlinear-orbits-limitations)=
 ## Limitations
 
-The native nonlinear orbit and Floquet solvers are FEM CPU FP64 only. Their supported material,
-mesh, and boundary combinations are checked by the planner. The built-in public nonlinear reference
+Native nonlinear orbit and Floquet stages require FP64 on FEM. The planner checks the material,
+mesh and boundary conditions. GPU memory and dense solver workspace can also limit a run.
+The built-in public nonlinear reference
 helpers under `fullmag.analysis.nonlinear_eigenmodes` and
 `fullmag.analysis.nonlinear_spin_wave_film` are CPU-oriented small-problem tools; they are not native
 study stages and are not re-exported by `fullmag.analysis`.
@@ -673,3 +699,16 @@ Floquet data; they are not exposed as direct attributes on the `Result` object.
 | SOT example | `examples/validation/fem_autonomous_2c_sot.py` + `study` | Sets the signed current and a detuned initial frequency | FEM CPU example |
 | Independent spectrum | `examples/validation/check_fem_autonomous_2c_floquet.py` + `check_2c_floquet` | Compares the multipliers against an independent period calculation | CPP and SOT examples |
 | DC stage selection | `packages/fullmag-py/tests/test_nonlinear_dispersion_stage.py` + `test_auto_oscillator_can_be_a_single_q_zero_floquet_source` | Checks the Floquet source method and zero modulation for a DC oscillator | Python API test |
+| GPU stage selection | `crates/fullmag-ir/src/study.rs` + `nonlinear_fem_gpu_stage` | Classifies the HBM and Floquet stages eligible for CUDA before mesh and source checks. | Planning tests |
+| Conservative GPU orbit | `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_conservative.cuh` + `void conservative_residual` | Projects the three-component dynamics onto the moving tangent frame and imposes the phase and action constraints. | Native GPU tests |
+| Full LLG check | `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_conservative.cuh` + `void conservative_certificate` | Checks the conservative orbit on a separate phase grid. | Native GPU tests |
+| RF on GPU | `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_driven_kernels.cuh` + `driven_residual` | Evaluates the driven residual with both RF quadratures at the current frequency. | Native GPU tests |
+| RF continuation | `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_driven.cuh` + `DrivenSystem` | Corrects the driven orbit at fixed frequency or with a pseudo-arclength constraint. | Native GPU tests |
+| Periodic perturbations | `backends/fem/gpu/frequency_domain/nonlinear/orbit_field_linear.cpp` + `OrbitFieldLinearOps::prepare_periodic_bloch` | Prepares the mass, exchange and optional P2 potential operators at the signed Bloch vector. | Native GPU tests |
+| DC on GPU | `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_kernels.cuh` + `void autonomous_residual` | Projects the full current-driven LLGS velocity onto the sphere chart. | Native GPU tests |
+| DC acceptance | `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_certificate.cuh` + `void autonomous_certificate` | Checks the LLGS residual and power balance on an independent grid. | Native GPU tests |
+| DC continuation | `backends/fem/gpu/cuda/frequency_domain/nonlinear/autonomous_orbit.cu` + `continue_autonomous_current_branch` | Follows a branch in signed current and frequency using two accepted anchors. | Native GPU tests |
+| Finite GPU spectrum | `backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu` + `__global__ void build_hill_matrix_kernel` | Assembles the dense Fourier–Hill matrix for a finite sample. | Native GPU tests |
+| Bloch GPU spectrum | `backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill_operator.cu` + `__global__ void build_periodic_cell_hill_matrix_kernel` | Assembles the Fourier–Hill matrix with one Bloch vector shared by all temporal harmonics. | Native GPU tests |
+| GPU eigenpairs | `backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill_eigensolver.cu` + `solve_fp64_hill_xgeev` | Computes complex right eigenpairs with cuSOLVER and bounds the host workspace. | Native GPU tests |
+| Neutral direction | `backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu` + `bool resolve_physical_phase` | Resolves the physical phase direction in the neutral eigenspace before transverse classification. | Native GPU tests |

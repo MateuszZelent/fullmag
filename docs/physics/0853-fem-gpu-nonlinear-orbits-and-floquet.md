@@ -1611,6 +1611,62 @@ OPENBLAS_NUM_THREADS=1 python3 -B examples/validation/analyze_fem_2c_preconditio
 OPENBLAS_NUM_THREADS=1 python3 -B examples/validation/analyze_fem_2c_preconditioner.py "$result_gpu" --expected-device gpu
 ```
 
+(gpu-orbit-clean-qualification)=
+### Wspólny pomiar po połączeniu 2A, 2B i 2C
+
+Skrypty z tabeli źródeł wykonano przez CLI dwukrotnie na jednej karcie
+RTX 4080 SUPER (FP64, cel `89-real`). Każda para obejmuje przebieg
+z CUPTI oraz przebieg bez profilowania. Wszystkie użyły tej samej wersji
+źródeł `3797046b465f490a5e6ccfcfce18373c0d13b3f3`, bez zmian w indeksie
+i katalogu roboczym. W każdej sesji sprawdzono przed i po wykonaniu
+tożsamość bieżącego pakietu. Identyfikator aktywacji kontenera różni się
+od identyfikatora iteracji, w której opublikowano ten pakiet.
+
+| Składnik | Identyfikator lub SHA-256 |
+| --- | --- |
+| Iteracja | `0f39e67deb844690b28b2d9b24604a89` |
+| Migawka źródeł | `52bcf9874f72810e77f91ada686422bad9f899f5c263b4249af23f09ef4d02cc` |
+| Program CLI | `2d28acfcefa384d3c67c73c443a36eded63dce781fd63e26b91bb9cdae43916c` |
+| Załadowana biblioteka FEM | `2ed4f4de3b6182e177142b9d010883b516057a9734e92ee8a4d82bbb20bab0ee` |
+| Dziennik testów natywnych | `4256219b1f81aa885679057f8c20c8df76976de9441e40651a8896e58d63e919` |
+
+W jednej serii dziesięciu przypadków przyjęto 1 013 orbit i obliczono
+51 widm zawierających 368 mnożników. Pomiędzy seriami porównano bajty
+24 528 klatek magnetyzacji oraz części rzeczywiste i urojone wszystkich
+wykładników i mnożników w podwójnej precyzji. Były identyczne.
+W porównaniu z wcześniejszymi pomiarami opisanymi wyżej wszystkie
+klatki magnetyzacji pozostały identyczne. W 2B i 2C zgadzały się
+również wykładniki i mnożniki. W obu testach 2A różnica względem
+wcześniejszych mnożników GPU po dopasowaniu wyniosła najwięcej
+$1{,}85\cdot10^{-11}$. Dla aktualnego pełnego widma Larmora
+największa odległość 28 opublikowanych mnożników od wartości
+odtworzonych z pasm P1 była mniejsza od $4{,}20\cdot10^{-11}$.
+
+Zliczono 801 478 rekordów CUPTI, w tym 726 603 uruchomień
+jąder, z czego 41 856 należało do nieliniowego solvera Fullmag.
+Ten pomiar potwierdza wykonanie dla wymienionych danych. Nie jest
+gwarancją powtarzalności bitowej między sterownikami lub urządzeniami.
+
+Wartości w sekundach poniżej pochodzą z przebiegów bez profilowania.
+Publikacja obejmuje synchroniczne wywołania hosta po przyjęciu kolejnych
+punktów. Zawiera się w czasie HBM. Czas rozwiązywania układów zawiera
+się w czasie iteracji. Kolumn nie sumuje się. Dla każdej gałęzi liczba
+zakończonych wywołań publikacji była równa liczbie przyjętych punktów.
+
+| Przykład | Punkty | HBM łącznie | Publikacja | Iteracje | Układy liniowe | Hill łącznie |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2b-finite | 492 | 74,185 | 70,438 | 2,601 | 1,662 | 3,521 |
+| 2b-periodic | 492 | 77,856 | 71,752 | 4,671 | 3,592 | 23,823 |
+| 2b-demag | 5 | 2,920 | 0,792 | 1,713 | 1,512 | 11,718 |
+| 2c-cpp-fold | 18 | 3,818 | 3,476 | 0,045 | 0,021 | 5,499 |
+
+Na obu gałęziach RF po 492 punkty dominuje publikacja wyników.
+Przy ocenie następnej optymalizacji trzeba oddzielnie mierzyć koszt
+zapisu, koszt iteracji i czas całego przebiegu. Gęsty solver Hilla
+korzysta z hybrydowego `cusolverDnXgeev`. Łączna liczba transferów
+CUPTI obejmuje pracę bibliotek i może przekraczać liczbę jawnych kopii
+w kodzie Fullmag. Wyniki dotyczą zarządzanego środowiska DEV.
+
 (gpu-orbit-limitations)=
 ## Ograniczenia i kryteria odbioru
 

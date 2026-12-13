@@ -1,8 +1,8 @@
 {
   "document": {
     "path": "public_docs/site/numerical-methods/eigensolvers/floquet-stability.md",
-    "reviewed_revision": "ad3e3d7fbde6f33ed185eed70c5cbbc584c4990e",
-    "source_of_truth": "docs/physics/0844-fem-periodic-orbit-floquet-stability.md"
+    "reviewed_revision": "3797046b465f490a5e6ccfcfce18373c0d13b3f3",
+    "source_of_truth": "docs/physics/0844-fem-periodic-orbit-floquet-stability.md, docs/physics/0853-fem-gpu-nonlinear-orbits-and-floquet.md"
   },
   "backend_matrix": [
     {
@@ -13,8 +13,8 @@
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "unsupported",
-      "reason": "No native GPU Floquet-Hill implementation."
+      "status": "implemented",
+      "reason": "P1, FP64. Finite HBM orbits at zero modulation and driven periodic cells at fixed signed modulation."
     },
     {
       "solver": "FDM",
@@ -40,7 +40,7 @@
       "id": "planner",
       "path": "crates/fullmag-plan/src/lib.rs",
       "symbol": "plan",
-      "responsibility": "Checks FEM CPU P1 execution requirements and periodic modulation axes."
+      "responsibility": "Checks FEM P1 execution requirements and periodic modulation axes."
     },
     {
       "id": "solver",
@@ -95,6 +95,36 @@
       "path": "examples/validation/check_fem_forced_2b_bloch_demag.py",
       "symbol": "check_bloch_demag",
       "responsibility": "Compares the four Bloch sectors with direct integration over one period."
+    },
+    {
+      "id": "gpu-nonlinear-stage",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "nonlinear_fem_gpu_stage",
+      "responsibility": "Classifies the HBM and Floquet stages eligible for CUDA before mesh and source checks."
+    },
+    {
+      "id": "cuda_hill",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu",
+      "symbol": "__global__ void build_hill_matrix_kernel",
+      "responsibility": "Assembles the dense Fourier–Hill matrix for a finite sample."
+    },
+    {
+      "id": "gpu-bloch-hill-matrix",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill_operator.cu",
+      "symbol": "__global__ void build_periodic_cell_hill_matrix_kernel",
+      "responsibility": "Assembles the Fourier–Hill matrix with one Bloch vector shared by all temporal harmonics."
+    },
+    {
+      "id": "gpu-hill-xgeev",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill_eigensolver.cu",
+      "symbol": "solve_fp64_hill_xgeev",
+      "responsibility": "Computes complex right eigenpairs with cuSOLVER and bounds the host workspace."
+    },
+    {
+      "id": "dc-hill-project",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu",
+      "symbol": "bool resolve_physical_phase",
+      "responsibility": "Resolves the physical phase direction in the neutral eigenspace before transverse classification."
     }
   ],
   "symbols": [
@@ -191,7 +221,11 @@
         "stage",
         "solver",
         "dc_test",
-        "slow_test"
+        "slow_test",
+        "cuda_hill",
+        "gpu-bloch-hill-matrix",
+        "gpu-hill-xgeev",
+        "dc-hill-project"
       ]
     }
   ],
@@ -204,7 +238,7 @@
         "si_unit": "$1$",
         "validation": "Non-empty when supplied",
         "meaning": "Identifier for this analysis stage",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`pipeline.stages[*].stage_id`"
       },
       {
@@ -214,7 +248,7 @@
         "si_unit": "$1$",
         "validation": "ID of an earlier conservative, RF-driven or autonomous current-driven orbit",
         "meaning": "Source of the accepted orbit samples",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.orbit_stage_id`"
       },
       {
@@ -224,7 +258,7 @@
         "si_unit": "$1$",
         "validation": "Use a named selection or a non-empty, strictly increasing list of valid zero-based u64 indices",
         "meaning": "Accepted points to analyze in branch order",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.arc_step_selector`"
       },
       {
@@ -234,7 +268,7 @@
         "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
         "validation": "Distinct finite three-vectors, at least one. For a DC oscillator use only the zero vector",
         "meaning": "Spatial Bloch sectors",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.modulation_q_grid`"
       },
       {
@@ -244,7 +278,7 @@
         "si_unit": "$1$",
         "validation": "Resolved order in $[1,31]$ covering the source harmonics and supported by its saved phases",
         "meaning": "Fourier order of the perturbation",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.hill_harmonics`"
       },
       {
@@ -254,7 +288,7 @@
         "si_unit": "$1$",
         "validation": "Integer in $[1,256]$, at most the active tangent dimension for the solve",
         "meaning": "Number of leading exponents to return",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.num_exponents`"
       },
       {
@@ -264,7 +298,7 @@
         "si_unit": "$1$",
         "validation": "Finite and $0<r\\le10^{-2}$",
         "meaning": "Tolerance for the autonomous phase multiplier at zero modulation",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.goldstone_multiplier_tol`"
       }
     ]

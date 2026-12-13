@@ -4,7 +4,7 @@ status: partial
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
-source_of_truth: docs/physics/0844-fem-periodic-orbit-floquet-stability.md
+source_of_truth: docs/physics/0844-fem-periodic-orbit-floquet-stability.md, docs/physics/0853-fem-gpu-nonlinear-orbits-and-floquet.md
 ---
 
 (public-docs-numerical-methods-eigensolvers-floquet-stability)=
@@ -80,13 +80,13 @@ driven branch and a DC oscillator with spin-orbit torque.
 
 | Parameter | Type | Default | SI unit | Allowed values | Purpose | Backend | ProblemIR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `stage_id` | `str \| None` | `None` | $1$ | Non-empty when supplied | Identifier for this analysis stage | FEM CPU FP64 | `pipeline.stages[*].stage_id` |
-| `orbit_stage_id` | `str` | required | $1$ | ID of an earlier conservative, RF-driven or autonomous current-driven orbit | Source of the accepted orbit samples | FEM CPU FP64 | `study.orbit_stage_id` |
-| `arc_step_selector` | `"last" \| "all" \| Sequence[int]` | `"last"` | $1$ | Use a named selection or a non-empty, strictly increasing list of valid zero-based u64 indices | Accepted points to analyze in branch order | FEM CPU FP64 | `study.arc_step_selector` |
-| `modulation_q_grid` | `Sequence[Sequence[float]]` | `((0.0, 0.0, 0.0),)` | $\mathrm{rad\,m^{-1}}$ | Distinct finite three-vectors, at least one. For a DC oscillator use only the zero vector | Spatial Bloch sectors | FEM CPU FP64 | `study.modulation_q_grid` |
-| `hill_harmonics` | `int \| None` | `None` | $1$ | Resolved order in $[1,31]$ covering the source harmonics and supported by its saved phases | Fourier order of the perturbation | FEM CPU FP64 | `study.hill_harmonics` |
-| `num_exponents` | `int` | `12` | $1$ | Integer in $[1,256]$, at most the active tangent dimension for the solve | Number of leading exponents to return | FEM CPU FP64 | `study.num_exponents` |
-| `goldstone_multiplier_tol` | `float` | `1e-6` | $1$ | Finite and $0<r\le10^{-2}$ | Tolerance for the autonomous phase multiplier at zero modulation | FEM CPU FP64 | `study.goldstone_multiplier_tol` |
+| `stage_id` | `str \| None` | `None` | $1$ | Non-empty when supplied | Identifier for this analysis stage | FEM CPU and supported GPU cases in FP64 | `pipeline.stages[*].stage_id` |
+| `orbit_stage_id` | `str` | required | $1$ | ID of an earlier conservative, RF-driven or autonomous current-driven orbit | Source of the accepted orbit samples | FEM CPU and supported GPU cases in FP64 | `study.orbit_stage_id` |
+| `arc_step_selector` | `"last" \| "all" \| Sequence[int]` | `"last"` | $1$ | Use a named selection or a non-empty, strictly increasing list of valid zero-based u64 indices | Accepted points to analyze in branch order | FEM CPU and supported GPU cases in FP64 | `study.arc_step_selector` |
+| `modulation_q_grid` | `Sequence[Sequence[float]]` | `((0.0, 0.0, 0.0),)` | $\mathrm{rad\,m^{-1}}$ | Distinct finite three-vectors, at least one. For a DC oscillator use only the zero vector | Spatial Bloch sectors | FEM CPU and supported GPU cases in FP64 | `study.modulation_q_grid` |
+| `hill_harmonics` | `int \| None` | `None` | $1$ | Resolved order in $[1,31]$ covering the source harmonics and supported by its saved phases | Fourier order of the perturbation | FEM CPU and supported GPU cases in FP64 | `study.hill_harmonics` |
+| `num_exponents` | `int` | `12` | $1$ | Integer in $[1,256]$, at most the active tangent dimension for the solve | Number of leading exponents to return | FEM CPU and supported GPU cases in FP64 | `study.num_exponents` |
+| `goldstone_multiplier_tol` | `float` | `1e-6` | $1$ | Finite and $0<r\le10^{-2}$ | Tolerance for the autonomous phase multiplier at zero modulation | FEM CPU and supported GPU cases in FP64 | `study.goldstone_multiplier_tol` |
 
 The source must save at least `2 * hill_harmonics + 1` phases and at most
 128. When you omit `hill_harmonics`, the builder takes the larger of five
@@ -193,9 +193,23 @@ pairs each exponent with the multiplier over one period.
 | Solver | Device | Status | Scope |
 | --- | --- | --- | --- |
 | FEM | CPU | implemented | P1 elements, FP64. Fourier–Hill analysis of an accepted orbit. |
-| FEM | GPU | unsupported | This stage requires the FEM CPU solver. |
+| FEM | GPU | implemented | P1, FP64. Finite HBM orbits at zero modulation and driven periodic cells at fixed signed modulation. |
 | FDM | CPU | unsupported | This stage requires a finite-element mesh. |
 | FDM | GPU | unsupported | This stage requires a finite-element mesh. |
+
+Use `study.engine("fem")`, `study.mode("strict")` and
+`study.device("gpu", precision="double")` for the orbit and its stability
+stage. Selecting `auto` keeps the solve on the CPU. The GPU accepts
+finite conservative and DC orbits at zero modulation. For a driven periodic
+cell the [four-sector example](https://github.com/MateuszZelent/fullmag/blob/3797046b465f490a5e6ccfcfce18373c0d13b3f3/examples/validation/fem_forced_2b_bloch_demag_gpu.py) keeps the orbit at $\Gamma$
+and uses the same signed $Q$ for every temporal harmonic of a perturbation.
+The travelling-wave cross-section method requires the CPU.
+
+For $P$ operator phases and $N$ independent spins, the GPU evaluates the
+field and its two tangent actions per spin in batches, giving $P(1+2N)$
+field evaluations. The CPU's centered differences give $P(1+4N)$ in the
+corresponding finite HBM case. These counts describe the operator work,
+not the number of kernels.
 
 (floquet-stability-validation)=
 ## Checking the result
@@ -218,7 +232,7 @@ multiplier magnitudes at points 32, 320 and 460 were approximately 0.9004,
 Increase the orbit order and the Hill order independently. At a repeated
 exponent, a change of basis within a degenerate subspace can change
 individual eigenvectors. Compare multiplicities and the subspaces they span.
-The CPU solver compares polarizations between successive truncations in
+Both solvers compare polarizations between successive truncations in
 a finite sample and in each Bloch sector. If the requested list cuts through
 a multiplet, the comparison includes the entire eigenspace. Two modes with
 the same multiplier can have distinct Fourier support and count as
@@ -233,7 +247,15 @@ remain inside the unit circle. A finite list of decaying modes leaves other
 modes and wave vectors untested.
 The dense CPU solver limits the refined Hill matrix to 512 complex degrees
 of freedom. It also checks the cost of the field evaluations before solving.
-A request can satisfy the Python argument ranges and still exceed these limits.
+The GPU path instead checks memory before allocation. The
+[full Larmor example](https://github.com/MateuszZelent/fullmag/blob/3797046b465f490a5e6ccfcfce18373c0d13b3f3/examples/validation/fem_floquet_larmor_full_gpu.py)
+uses 14 independent spins and a refined order of 10, giving
+$2\times14\times21=588$ complex degrees of freedom. The largest feasible
+order depends on available memory. cuSOLVER's dense `Xgeev` uses both
+the GPU and the host.
+Its host workspace, the selected eigenvectors for each band and the
+temporary data for comparing subspaces each have a separate 256 MiB budget.
+These limits do not bound total process memory.
 
 (floquet-stability-scientific-bibliography)=
 ## Scientific bibliography
@@ -246,7 +268,7 @@ A request can satisfy the Python argument ranges and still exceed these limits.
 | Repository path | Stable symbol | Responsibility |
 | --- | --- | --- |
 | `packages/fullmag-py/src/fullmag/world.py` | `add_floquet_stability` | Validates an earlier orbit stage and authors the public Floquet stage. |
-| `crates/fullmag-plan/src/lib.rs` | `plan` | Checks FEM CPU P1 execution requirements and periodic modulation axes. |
+| `crates/fullmag-plan/src/lib.rs` | `plan` | Checks FEM P1 execution requirements and periodic modulation axes. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `solve_floquet_hill` | Assembles and solves the Floquet-Hill variational problem. |
 | `packages/fullmag-py/src/fullmag/model/study.py` | `class FloquetStability` | Lowers the selected source, points and modulation vectors to ProblemIR. |
 | `crates/fullmag-plan/src/lib.rs` | `plan_floquet_stability_from_auto_oscillator_source` | Checks the accepted finite DC plan and single zero sector. |
@@ -256,6 +278,11 @@ A request can satisfy the Python argument ranges and still exceed these limits.
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool refinement_preserves_polarization_under_time_rescaling` | Tests polarization matching for slow and fast driven orbits. |
 | `examples/fem_floquet_frc_stability.py` | `study` | Selects the three points in the rotating-field example. |
 | `examples/validation/check_fem_forced_2b_bloch_demag.py` | `check_bloch_demag` | Compares the four Bloch sectors with direct integration over one period. |
+| `crates/fullmag-ir/src/study.rs` | `nonlinear_fem_gpu_stage` | Classifies the HBM and Floquet stages eligible for CUDA before mesh and source checks. |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu` | `__global__ void build_hill_matrix_kernel` | Assembles the dense Fourier–Hill matrix for a finite sample. |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill_operator.cu` | `__global__ void build_periodic_cell_hill_matrix_kernel` | Assembles the Fourier–Hill matrix with one Bloch vector shared by all temporal harmonics. |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill_eigensolver.cu` | `solve_fp64_hill_xgeev` | Computes complex right eigenpairs with cuSOLVER and bounds the host workspace. |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu` | `bool resolve_physical_phase` | Resolves the physical phase direction in the neutral eigenspace before transverse classification. |
 
 ## Related pages
 

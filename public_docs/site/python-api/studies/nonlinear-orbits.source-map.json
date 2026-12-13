@@ -1,21 +1,21 @@
 {
   "document": {
     "path": "public_docs/site/python-api/studies/nonlinear-orbits.md",
-    "reviewed_revision": "71853432fd0d06aba2434a23b32d43184d7597f8",
-    "source_of_truth": "docs/physics/0842-conservative-nonlinear-spin-wave-eigenmodes.md, docs/physics/0843-driven-nonlinear-frequency-response-frc.md, docs/physics/0844-fem-periodic-orbit-floquet-stability.md, docs/physics/0849-autonomous-stno-shno-current-branch.md"
+    "reviewed_revision": "3797046b465f490a5e6ccfcfce18373c0d13b3f3",
+    "source_of_truth": "docs/physics/0842-conservative-nonlinear-spin-wave-eigenmodes.md, docs/physics/0843-driven-nonlinear-frequency-response-frc.md, docs/physics/0844-fem-periodic-orbit-floquet-stability.md, docs/physics/0849-autonomous-stno-shno-current-branch.md, docs/physics/0853-fem-gpu-nonlinear-orbits-and-floquet.md"
   },
   "backend_matrix": [
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "implemented",
-      "reason": "Native nonlinear orbit and Floquet stages use FEM CPU FP64."
+      "reason": "Native P1 FP64 orbit and stability stages, including the travelling-wave cross-section method."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "unsupported",
-      "reason": "The planner requires FEM CPU and does not fall back from GPU."
+      "status": "implemented",
+      "reason": "Strict, single-GPU FP64. Finite HBM orbits, driven periodic cells and Floquet analysis of accepted points."
     },
     {
       "solver": "FDM",
@@ -41,7 +41,9 @@
         "H_fields"
       ],
       "sources": [
-        "conservative"
+        "conservative",
+        "cuda_hbm",
+        "cuda_cert"
       ]
     },
     {
@@ -53,7 +55,8 @@
         "E_average"
       ],
       "sources": [
-        "conservative"
+        "conservative",
+        "cuda_hbm"
       ]
     },
     {
@@ -69,7 +72,10 @@
         "freq_phase"
       ],
       "sources": [
-        "driven"
+        "driven",
+        "gpu-rf-residual",
+        "gpu-rf",
+        "gpu-field-q"
       ]
     },
     {
@@ -87,7 +93,10 @@
       "sources": [
         "dc_solve",
         "dc_check",
-        "dc_torque"
+        "dc_torque",
+        "gpu-2c-equation",
+        "gpu-2c-accept",
+        "gpu-2c-dispatch"
       ]
     },
     {
@@ -104,7 +113,11 @@
       "sources": [
         "floquet",
         "dc_spectrum",
-        "dc_verify"
+        "dc_verify",
+        "cuda_hill",
+        "gpu-bloch-hill-matrix",
+        "gpu-hill-xgeev",
+        "dc-hill-project"
       ]
     }
   ],
@@ -356,6 +369,84 @@
       "path": "packages/fullmag-py/tests/test_nonlinear_dispersion_stage.py",
       "symbol": "test_auto_oscillator_can_be_a_single_q_zero_floquet_source",
       "responsibility": "Checks the Floquet source method and zero modulation for a DC oscillator."
+    },
+    {
+      "id": "gpu-nonlinear-stage",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "nonlinear_fem_gpu_stage",
+      "responsibility": "Classifies the HBM and Floquet stages eligible for CUDA before mesh and source checks."
+    },
+    {
+      "id": "cuda_hbm",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_conservative.cuh",
+      "symbol": "void conservative_residual",
+      "responsibility": "Projects the three-component dynamics onto the moving tangent frame and imposes the phase and action constraints."
+    },
+    {
+      "id": "cuda_cert",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_conservative.cuh",
+      "symbol": "void conservative_certificate",
+      "responsibility": "Checks the conservative orbit on a separate phase grid."
+    },
+    {
+      "id": "gpu-rf-residual",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_driven_kernels.cuh",
+      "symbol": "driven_residual",
+      "responsibility": "Evaluates the driven residual with both RF quadratures at the current frequency."
+    },
+    {
+      "id": "gpu-rf",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_driven.cuh",
+      "symbol": "DrivenSystem",
+      "responsibility": "Corrects the driven orbit at fixed frequency or with a pseudo-arclength constraint."
+    },
+    {
+      "id": "gpu-field-q",
+      "path": "backends/fem/gpu/frequency_domain/nonlinear/orbit_field_linear.cpp",
+      "symbol": "OrbitFieldLinearOps::prepare_periodic_bloch",
+      "responsibility": "Prepares the mass, exchange and optional P2 potential operators at the signed Bloch vector."
+    },
+    {
+      "id": "gpu-2c-equation",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_kernels.cuh",
+      "symbol": "void autonomous_residual",
+      "responsibility": "Projects the full current-driven LLGS velocity onto the sphere chart."
+    },
+    {
+      "id": "gpu-2c-accept",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_certificate.cuh",
+      "symbol": "void autonomous_certificate",
+      "responsibility": "Checks the LLGS residual and power balance on an independent grid."
+    },
+    {
+      "id": "gpu-2c-dispatch",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/autonomous_orbit.cu",
+      "symbol": "continue_autonomous_current_branch",
+      "responsibility": "Follows a branch in signed current and frequency using two accepted anchors."
+    },
+    {
+      "id": "cuda_hill",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu",
+      "symbol": "__global__ void build_hill_matrix_kernel",
+      "responsibility": "Assembles the dense Fourier–Hill matrix for a finite sample."
+    },
+    {
+      "id": "gpu-bloch-hill-matrix",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill_operator.cu",
+      "symbol": "__global__ void build_periodic_cell_hill_matrix_kernel",
+      "responsibility": "Assembles the Fourier–Hill matrix with one Bloch vector shared by all temporal harmonics."
+    },
+    {
+      "id": "gpu-hill-xgeev",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill_eigensolver.cu",
+      "symbol": "solve_fp64_hill_xgeev",
+      "responsibility": "Computes complex right eigenpairs with cuSOLVER and bounds the host workspace."
+    },
+    {
+      "id": "dc-hill-project",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu",
+      "symbol": "bool resolve_physical_phase",
+      "responsibility": "Resolves the physical phase direction in the neutral eigenspace before transverse classification."
     }
   ],
   "public_api": {
@@ -367,7 +458,7 @@
         "si_unit": "$1$",
         "validation": "Non-empty when supplied; otherwise Fullmag assigns a stage ID",
         "meaning": "Optional identifier for the conservative orbit stage",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`pipeline.stages[*].stage_id`"
       },
       {
@@ -377,7 +468,7 @@
         "si_unit": "$1$",
         "validation": "Non-empty when supplied; otherwise Fullmag assigns a stage ID",
         "meaning": "Optional identifier for the driven-response stage",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`pipeline.stages[*].stage_id`"
       },
       {
@@ -387,7 +478,7 @@
         "si_unit": "$1$",
         "validation": "Non-empty when supplied; otherwise Fullmag assigns a stage ID",
         "meaning": "Optional identifier for the Floquet stage",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`pipeline.stages[*].stage_id`"
       },
       {
@@ -397,7 +488,7 @@
         "si_unit": "$\\mathrm{rad}$",
         "validation": "Finite and $0<\\theta<\\pi$",
         "meaning": "Initial cone angle around the reference magnetization",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.seed_angle_rad`"
       },
       {
@@ -407,7 +498,7 @@
         "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
         "validation": "Finite and positive",
         "meaning": "Initial angular-frequency guess for the conservative orbit",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.frequency_seed_rad_s`"
       },
       {
@@ -417,7 +508,7 @@
         "si_unit": "$\\mathrm{J\\,s}$",
         "validation": "Finite and positive; use the per-length target in `waveguide` instead",
         "meaning": "Optional total spin-action target for the orbit",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.action_target_j_s`"
       },
       {
@@ -427,7 +518,7 @@
         "si_unit": "$1$",
         "validation": "Integer $\\ge1$",
         "meaning": "Fourier harmonics retained for the orbit",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.harmonics`"
       },
       {
@@ -437,7 +528,7 @@
         "si_unit": "$1$",
         "validation": "If set, integer $\\ge4K+1$",
         "meaning": "Phase samples used to project the orbit",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.phase_samples`"
       },
       {
@@ -447,7 +538,7 @@
         "si_unit": "$1$",
         "validation": "If set, at least twice the projection count plus one",
         "meaning": "Independent phase samples used for residual validation",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.validation_samples`"
       },
       {
@@ -457,7 +548,7 @@
         "si_unit": "$1$",
         "validation": "Integer $\\ge2K+1$",
         "meaning": "Number of phase samples written to the result",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.output_phase_count`"
       },
       {
@@ -467,7 +558,7 @@
         "si_unit": "$1$",
         "validation": "Finite and $0<r<1$",
         "meaning": "Relative tolerance for the full LLG residual",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.llg_residual_rtol`"
       },
       {
@@ -487,7 +578,7 @@
         "si_unit": "$1$",
         "validation": "Any other method raises `ValueError`",
         "meaning": "Harmonic-balance method used for the driven branch",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.method`"
       },
       {
@@ -497,7 +588,7 @@
         "si_unit": "$\\mathrm{Hz}$",
         "validation": "Finite and positive; endpoints must differ after conversion to angular frequency",
         "meaning": "First frequency endpoint for continuation",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.driven_response.frequency_start_hz`"
       },
       {
@@ -507,7 +598,7 @@
         "si_unit": "$\\mathrm{Hz}$",
         "validation": "Finite and positive; endpoints may descend",
         "meaning": "Last frequency endpoint for continuation",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.driven_response.frequency_stop_hz`"
       },
       {
@@ -517,7 +608,7 @@
         "si_unit": "$\\mathrm{A\\,m^{-1}}$",
         "validation": "Three finite values",
         "meaning": "Cosine RF-field amplitude",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.driven_response.excitation_field_a_per_m`"
       },
       {
@@ -527,7 +618,7 @@
         "si_unit": "$\\mathrm{A\\,m^{-1}}$",
         "validation": "If set, three finite values; cosine and sine fields cannot both be zero",
         "meaning": "Sine-quadrature RF-field amplitude",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.driven_response.excitation_quadrature_field_a_per_m`"
       },
       {
@@ -537,7 +628,7 @@
         "si_unit": "$\\mathrm{rad}$",
         "validation": "Finite",
         "meaning": "Shared phase offset of the RF field",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.driven_response.excitation_phase_rad`"
       },
       {
@@ -547,7 +638,7 @@
         "si_unit": "$1$",
         "validation": "Allowed fields only; see next table",
         "meaning": "Pseudo-arclength continuation controls",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.driven_response.continuation`"
       },
       {
@@ -557,7 +648,7 @@
         "si_unit": "$1$",
         "validation": "Integer $\\ge1$",
         "meaning": "Fourier harmonics retained for the driven response",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.harmonics`"
       },
       {
@@ -567,7 +658,7 @@
         "si_unit": "$1$",
         "validation": "If set, integer $\\ge4K+1$",
         "meaning": "Phase samples used to project the driven response",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.phase_samples`"
       },
       {
@@ -577,7 +668,7 @@
         "si_unit": "$1$",
         "validation": "If set, at least twice the projection count plus one",
         "meaning": "Independent phase samples for residual validation",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.validation_samples`"
       },
       {
@@ -587,7 +678,7 @@
         "si_unit": "$1$",
         "validation": "Integer $\\ge2K+1$",
         "meaning": "Number of phase samples written to the result",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.output_phase_count`"
       },
       {
@@ -597,7 +688,7 @@
         "si_unit": "$1$",
         "validation": "Finite and $0<r<1$",
         "meaning": "Relative tolerance for the full LLG residual",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.llg_residual_rtol`"
       },
       {
@@ -607,7 +698,7 @@
         "si_unit": "$1$",
         "validation": "Non-empty when supplied",
         "meaning": "Identifier for the DC orbit stage",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`pipeline.stages[*].stage_id`"
       },
       {
@@ -617,7 +708,7 @@
         "si_unit": "$\\mathrm{A\\,m^{-2}}$",
         "validation": "Finite, nonzero and consistent with the DC torque",
         "meaning": "Signed current density of the first orbit",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.auto_oscillator.current_density_a_per_m2`"
       },
       {
@@ -627,7 +718,7 @@
         "si_unit": "$\\mathrm{rad}$",
         "validation": "Finite and strictly between zero and $\\pi$",
         "meaning": "Initial cone angle of the first orbit",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.seed_angle_rad`"
       },
       {
@@ -637,7 +728,7 @@
         "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
         "validation": "Finite and positive",
         "meaning": "First angular-frequency guess",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.frequency_seed_rad_s`"
       },
       {
@@ -647,7 +738,7 @@
         "si_unit": "$\\mathrm{A\\,m^{-2}}$",
         "validation": "Finite, nonzero and distinct from the first value with the same sign",
         "meaning": "Current density at the second anchor",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.auto_oscillator.second_current_density_a_per_m2`"
       },
       {
@@ -657,7 +748,7 @@
         "si_unit": "$\\mathrm{rad}$",
         "validation": "Finite and strictly between zero and $\\pi$",
         "meaning": "Initial cone angle for the second anchor",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.auto_oscillator.second_seed_angle_rad`"
       },
       {
@@ -667,7 +758,7 @@
         "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
         "validation": "Finite and positive",
         "meaning": "Second angular-frequency guess",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.auto_oscillator.second_frequency_seed_rad_s`"
       },
       {
@@ -677,7 +768,7 @@
         "si_unit": "$1$",
         "validation": "Supply with all three second-anchor inputs or omit all four",
         "meaning": "Policy for continuation after the two anchors",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.auto_oscillator.continuation`"
       },
       {
@@ -687,7 +778,7 @@
         "si_unit": "$1$",
         "validation": "Positive integer within the grid limits",
         "meaning": "Orbit Fourier order $K$",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.harmonics`"
       },
       {
@@ -697,7 +788,7 @@
         "si_unit": "$1$",
         "validation": "Integer at least $4K+1$ when supplied",
         "meaning": "Projection grid size",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.phase_samples`"
       },
       {
@@ -707,7 +798,7 @@
         "si_unit": "$1$",
         "validation": "Integer at least twice the projection count plus one",
         "meaning": "Independent grid size for the LLGS and power checks",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.validation_samples`"
       },
       {
@@ -717,7 +808,7 @@
         "si_unit": "$1$",
         "validation": "Integer at least $2K+1$",
         "meaning": "Number of saved magnetization samples per period",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.output_phase_count`"
       },
       {
@@ -727,7 +818,7 @@
         "si_unit": "$1$",
         "validation": "Finite and strictly between zero and one",
         "meaning": "Relative tolerance on the full LLGS residual",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.llg_residual_rtol`"
       },
       {
@@ -737,7 +828,7 @@
         "si_unit": "$1$",
         "validation": "Finite and strictly between zero and one",
         "meaning": "Relative tolerance on the period-averaged power imbalance",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.auto_oscillator.power_balance_rtol`"
       },
       {
@@ -747,7 +838,7 @@
         "si_unit": "$1$",
         "validation": "ID of an earlier conservative, RF-driven or autonomous current-driven orbit",
         "meaning": "Source of the accepted orbit samples",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.orbit_stage_id`"
       },
       {
@@ -757,7 +848,7 @@
         "si_unit": "$1$",
         "validation": "Use a named selection or a non-empty, strictly increasing list of valid zero-based u64 indices",
         "meaning": "Accepted points to analyze in branch order",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.arc_step_selector`"
       },
       {
@@ -767,7 +858,7 @@
         "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
         "validation": "Distinct finite three-vectors, at least one. For a DC oscillator use only the zero vector",
         "meaning": "Spatial Bloch sectors",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.modulation_q_grid`"
       },
       {
@@ -777,7 +868,7 @@
         "si_unit": "$1$",
         "validation": "Resolved order in $[1,31]$ covering the source harmonics and supported by its saved phases",
         "meaning": "Fourier order of the perturbation",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.hill_harmonics`"
       },
       {
@@ -787,7 +878,7 @@
         "si_unit": "$1$",
         "validation": "Integer in $[1,256]$, at most the active tangent dimension for the solve",
         "meaning": "Number of leading exponents to return",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.num_exponents`"
       },
       {
@@ -797,7 +888,7 @@
         "si_unit": "$1$",
         "validation": "Finite and $0<r\\le10^{-2}$",
         "meaning": "Tolerance for the autonomous phase multiplier at zero modulation",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.goldstone_multiplier_tol`"
       },
       {
@@ -807,7 +898,7 @@
         "si_unit": "$1$",
         "validation": "$0<\\text{min}\\le\\text{initial}\\le\\text{max}\\le2$",
         "meaning": "First pseudo-arclength step along the response branch",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.driven_response.continuation.initial_arc_step`"
       },
       {
@@ -817,7 +908,7 @@
         "si_unit": "$1$",
         "validation": "Same ordering constraint",
         "meaning": "Smallest allowed pseudo-arclength step",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.driven_response.continuation.min_arc_step`"
       },
       {
@@ -827,7 +918,7 @@
         "si_unit": "$1$",
         "validation": "Same ordering constraint",
         "meaning": "Largest allowed pseudo-arclength step",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.driven_response.continuation.max_arc_step`"
       },
       {
@@ -837,7 +928,7 @@
         "si_unit": "$1$",
         "validation": "Integer in `[1,10000]`",
         "meaning": "Maximum RF steps or required DC corrections",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.driven_response.continuation.max_steps`"
       },
       {
@@ -846,8 +937,8 @@
         "default": "`1\\times10^{-10}`",
         "si_unit": "$1$",
         "validation": "Finite and in $(0,1)$",
-        "meaning": "Newton corrector relative tolerance",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "meaning": "Tolerance for the normalized Newton residual",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.driven_response.continuation.newton_rtol`"
       },
       {
@@ -857,7 +948,7 @@
         "si_unit": "$1$",
         "validation": "Integer in `[1,200]`",
         "meaning": "Maximum Newton corrector iterations per step",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.driven_response.continuation.max_newton_iterations`"
       }
     ]
