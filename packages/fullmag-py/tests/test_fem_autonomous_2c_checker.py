@@ -12,6 +12,7 @@ from examples.validation.check_fem_autonomous_2c import (
     check_palc_metric,
     check_torque_support,
     check_turns,
+    check_autonomous_2c,
     compare_point,
     current_cpp,
     gilbert,
@@ -23,6 +24,41 @@ from examples.validation.check_fem_autonomous_2c import (
     sot_solution,
     tilted_cone,
 )
+
+
+def test_cpu_autonomous_orbit_cannot_satisfy_an_explicit_gpu_expectation(tmp_path):
+    import json
+
+    folder = tmp_path / "run.zarr"
+    store = folder / "artifacts/nonlinear_auto_oscillator.zarr"
+    store.mkdir(parents=True)
+    (folder / "fullmag-run.json").write_text(
+        json.dumps({
+            "status": "completed",
+            "outputs": [{"path": "artifacts/nonlinear_auto_oscillator.zarr", "kind": "zarr_store"}],
+        }),
+        encoding="utf-8",
+    )
+    (store / "auto_oscillator_manifest.json").write_text(
+        json.dumps({
+            "schema_version": "fullmag.autonomous_orbit.v1",
+            "state": "completed",
+            "reason": None,
+            "points": "points.jsonl",
+            "provenance": {
+                "regime": "auto_oscillator",
+                "method": "hbm_s2",
+                "resolved_backend": "fem",
+                "resolved_device": "cpu",
+                "resolved_precision": "double",
+                "resolved_plan_descriptor": "resolved_fem_orbit_plan.json",
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="expected the certified FEM GPU"):
+        check_autonomous_2c(folder, expected_device="gpu")
 
 
 def _small_film():

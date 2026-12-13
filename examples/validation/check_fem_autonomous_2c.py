@@ -15,6 +15,11 @@ import numpy as np
 from scipy.integrate import solve_ivp
 from scipy.optimize import brentq, root
 
+if __package__:
+    from ._fem_execution_attestation import require_fem_execution
+else:
+    from _fem_execution_attestation import require_fem_execution
+
 MU0 = 4.0e-7 * math.pi
 HBAR = 1.054571817e-34
 CHARGE = 1.602176634e-19
@@ -631,7 +636,7 @@ def autonomous_store(folder, run):
     return stores[0]
 
 
-def check_autonomous_2c(folder):
+def check_autonomous_2c(folder, *, expected_backend="fem", expected_device="cpu"):
     run = json.loads((folder / "fullmag-run.json").read_bytes())
     require(
         run["status"] == "completed" and not (folder / ".fullmag-active.lock").exists(),
@@ -647,11 +652,22 @@ def check_autonomous_2c(folder):
         and manifest["points"] == "points.jsonl"
         and info["regime"] == "auto_oscillator"
         and info["method"] == "hbm_s2"
-        and info["resolved_backend"] == "fem"
-        and info["resolved_device"] == "cpu"
+        and info["resolved_backend"] == expected_backend
+        and info["resolved_device"] == expected_device
         and info["resolved_precision"] == "double"
         and info["resolved_plan_descriptor"] == "resolved_fem_orbit_plan.json",
-        "expected the certified FEM CPU FP64 auto-oscillator",
+        f"expected the certified FEM {expected_device.upper()} FP64 auto-oscillator",
+    )
+    require_fem_execution(
+        info,
+        expected_backend=expected_backend,
+        expected_device=expected_device,
+        expected_executor="mfem_cuda_autonomous_orbit_hbm_v1" if expected_device == "gpu" else None,
+        expected_linear_solver="cusolverDnDgetrf_getrs",
+        expected_linear_solver_execution="cuda",
+        expected_host_solver_fallback=False,
+        # A converged analytic fixed point can require no Newton correction.
+        minimum_linear_solve_count=0,
     )
     phase = info["orbital_phase_rad"]
     require(
@@ -751,6 +767,7 @@ def check_autonomous_2c(folder):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("folder", type=Path, help="completed FEM CPU .zarr result directory")
+    parser.add_argument("folder", type=Path, help="completed FEM .zarr result directory")
+    parser.add_argument("--expected-device", choices=("cpu", "gpu"), default="cpu")
     args = parser.parse_args()
-    print(json.dumps(check_autonomous_2c(args.folder), indent=2, allow_nan=False))
+    print(json.dumps(check_autonomous_2c(args.folder, expected_device=args.expected_device), indent=2, allow_nan=False))
