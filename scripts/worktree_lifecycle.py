@@ -15,7 +15,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 from typing import Any
@@ -24,7 +23,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from docker_compose_identity import compose_project_identity
+from docker_compose_identity import compose_network_name, compose_project_identity
 import fullmag_storage as storage
 
 WORKTREE_PROJECT_PREFIX = "fullmag-worktree-"
@@ -86,20 +85,22 @@ def _stop_and_remove_group_containers(compose_project: str, *, stop_timeout: int
             stopped.append(item["name"])
         _docker("rm", item["id"])
         removed.append(item["name"])
+    # Long Compose project names use a hashed bridge alias. Retain the
+    # historical default network but never match another project by prefix.
+    owned_names = {compose_network_name(compose_project), f"{compose_project}_default"}
     removed_networks: list[str] = []
     net_res = _docker(
-        "network", "ls",
+        "network", "ls", "--no-trunc",
         "--filter", f"label=com.docker.compose.project={compose_project}",
-        "--format", "{{.Name}}",
-        allow_failure=True,
+        "--format", "{{.ID}}\t{{.Name}}",
     )
-    if net_res.returncode == 0:
-        for line in net_res.stdout.splitlines():
-            net_name = line.strip()
-            if net_name and net_name.startswith(compose_project):
-                rm_net = _docker("network", "rm", net_name, allow_failure=True)
-                if rm_net.returncode == 0:
-                    removed_networks.append(net_name)
+    for line in net_res.stdout.splitlines():
+        net_id, _, net_name = line.partition("\t")
+        if not re.fullmatch(r"[a-f0-9]{64}", net_id) or not net_name:
+            raise LifecycleError("Missing or invalid network ID or name during worktree close")
+        if net_name in owned_names:
+            _docker("network", "rm", net_id)
+            removed_networks.append(net_name)
     return {
         "compose_project": compose_project,
         "stopped_containers": stopped,
