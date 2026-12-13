@@ -2627,6 +2627,67 @@ class TestScratchDirIsolationAndFemMeshIrExport(unittest.TestCase):
                 )
         self.assertFalse((scratch_dir / "stage_0000" / "fem_mesh_ir.json").exists())
 
+    def test_relaxation_stage_resolves_stop_time_bounds_or_positive_infinity_never_zero(self):
+        from fullmagvalid_harness import _resolve_stage_until_seconds
+
+        runtime = SimpleNamespace(
+            backend_target="fdm",
+            device_target="cpu",
+            execution_precision="double",
+            execution_mode="strict",
+        )
+        prob_phys = SimpleNamespace(
+            runtime=runtime,
+            study=Relaxation(max_physical_time_s=1.0e-12, max_pseudotime_s=4.0e-12),
+        )
+        prob_pseudo = SimpleNamespace(
+            runtime=runtime,
+            study=Relaxation(stop=SimpleNamespace(max_pseudotime_s=2.5e-12)),
+        )
+        prob_unbounded = SimpleNamespace(
+            runtime=runtime,
+            study=Relaxation(stop=SimpleNamespace(max_steps=100)),
+        )
+
+        self.assertEqual(_resolve_stage_until_seconds(prob_phys, None), 1.0e-12)
+        self.assertEqual(_resolve_stage_until_seconds(prob_pseudo, None), 2.5e-12)
+        unbounded_until = _resolve_stage_until_seconds(prob_unbounded, None)
+        self.assertTrue(math.isinf(unbounded_until) and unbounded_until > 0.0)
+
+        observed_untils = []
+
+        class RecordingRelaxSim:
+            def __init__(self, _):
+                pass
+
+            def run(self, *, until, output_dir):
+                observed_untils.append(until)
+                out = Path(output_dir).resolve()
+                write_records(out, *native_records(out, gpu=None))
+                t_step = until if math.isfinite(until) else 1.0e-12
+                return SimpleNamespace(
+                    status="completed",
+                    output_dir=str(out),
+                    steps=[{"step": 1, "time": t_step, "e_total": -1.0e-18}],
+                )
+
+        stages = [
+            SimpleNamespace(stage_id="relax_phys", problem=prob_phys, default_until_seconds=None),
+            SimpleNamespace(stage_id="relax_unbounded", problem=prob_unbounded, default_until_seconds=None),
+        ]
+        with patch.dict(os.environ, {}, clear=True):
+            execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=RecordingRelaxSim),
+                captured_stages=stages,
+                workspace_problem=None,
+                script_globals={},
+                out_dir=self.root / "relax_until_check",
+                spec={"discretization": "fdm", "device": "cpu", "precision": "double"},
+            )
+        self.assertEqual(len(observed_untils), 2)
+        self.assertEqual(observed_untils[0], 1.0e-12)
+        self.assertTrue(math.isinf(observed_untils[1]) and observed_untils[1] > 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

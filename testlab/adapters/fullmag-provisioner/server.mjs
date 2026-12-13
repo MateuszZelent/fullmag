@@ -1073,9 +1073,19 @@ export async function executeFastRpcJob(job, ctx) {
           : "mx3_import";
       const importersPath = path.join(ctx.repoDir, "packages", "fullmag-py", "src", "fullmag", "importers");
       const srcPath = path.join(ctx.repoDir, "packages", "fullmag-py", "src");
+      const standaloneCandidates = [
+        path.join(ctx.repoDir, "testlab", "workers", "solver", "python"),
+        path.join(ctx.repoDir, "workers", "solver", "python"),
+        fileURLToPath(new URL("../../workers/solver/python", import.meta.url)),
+      ];
       const pyPaths = [];
       if (existsSync(importersPath)) pyPaths.push(importersPath);
       if (existsSync(srcPath)) pyPaths.push(srcPath);
+      for (const cand of standaloneCandidates) {
+        if (existsSync(path.join(cand, "mx3", "valid_bridge.py")) && !pyPaths.includes(cand)) {
+          pyPaths.push(cand);
+        }
+      }
       if (process.env.PYTHONPATH) pyPaths.push(process.env.PYTHONPATH);
       const pythonPathEnv = pyPaths.join(path.delimiter);
 

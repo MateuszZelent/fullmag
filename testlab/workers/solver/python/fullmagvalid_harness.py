@@ -1833,7 +1833,7 @@ _CANONICAL_STUDY_KIND_MAP: dict[str, str] = {
 }
 
 _NON_TIME_STUDY_KINDS: frozenset[str] = frozenset(
-    k for k in _CANONICAL_STUDY_KIND_MAP.values() if k != "time_evolution"
+    k for k in _CANONICAL_STUDY_KIND_MAP.values() if k not in ("time_evolution", "relaxation")
 )
 
 
@@ -1881,8 +1881,36 @@ def _extract_canonical_study_kind(problem: Any, native_prov: Mapping[str, Any] |
 
 
 def _resolve_stage_until_seconds(problem: Any, default_until: float | None = None) -> float:
-    """Resolve `until` seconds for all 13 StudyIR families (`T > 0` for TimeEvolution, `0.0` for the other 12)."""
+    """Resolve `until` seconds for all 13 StudyIR families (`T > 0` for TimeEvolution, stop bound or `+inf` for Relaxation, `0.0` for the other 11)."""
     study_kind = _extract_canonical_study_kind(problem)
+    if study_kind == "relaxation":
+        if default_until is not None:
+            if isinstance(default_until, bool):
+                raise ValueError(f"Invalid non-finite or negative stage stop time: {default_until!r}")
+            try:
+                raw_default = float(default_until)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid non-finite or negative stage stop time: {default_until!r}") from exc
+            if math.isnan(raw_default) or raw_default < 0.0:
+                raise ValueError(f"Invalid non-finite or negative stage stop time: {default_until!r}")
+            if raw_default > 0.0:
+                return float(raw_default)
+        study_obj = problem.get("study") if isinstance(problem, Mapping) else getattr(problem, "study", None)
+        stop_obj = (
+            (study_obj.get("stop") if isinstance(study_obj, Mapping) else getattr(study_obj, "stop", None))
+            if study_obj is not None
+            else None
+        )
+        for key in ("max_physical_time_s", "max_pseudotime_s", "max_relaxation_time_s"):
+            for container in (study_obj, stop_obj):
+                if container is None:
+                    continue
+                raw_bound = container.get(key) if isinstance(container, Mapping) else getattr(container, key, None)
+                pos_bound = _positive_finite_float(raw_bound)
+                if pos_bound is not None:
+                    return float(pos_bound)
+        return float("inf")
+
     if default_until is not None:
         parsed = _finite_float(default_until)
         if parsed is None or parsed < 0.0:

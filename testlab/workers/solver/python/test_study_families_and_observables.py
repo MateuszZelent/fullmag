@@ -40,7 +40,6 @@ class PicklableNativeProblem:
 
 
 NON_TIME_STUDY_KINDS: tuple[str, ...] = (
-    "relaxation",
     "hysteresis",
     "field_only",
     "eigenmodes",
@@ -55,7 +54,6 @@ NON_TIME_STUDY_KINDS: tuple[str, ...] = (
 )
 
 NON_TIME_DSL_CLASS_NAMES: tuple[str, ...] = (
-    "Relaxation",
     "Hysteresis",
     "FieldOnly",
     "Eigenmodes",
@@ -170,8 +168,11 @@ class StudyFamiliesAndObservablesTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_all_12_non_time_study_families_resolve_to_zero_until_not_none(self) -> None:
+    def test_all_11_non_time_study_families_resolve_to_zero_until_and_relaxation_resolves_stop_bounds_or_inf(self) -> None:
         resolve_fn = harness._resolve_stage_until_seconds
+        self.assertEqual(len(NON_TIME_STUDY_KINDS), 11)
+        self.assertNotIn("relaxation", harness._NON_TIME_STUDY_KINDS)
+        self.assertEqual(len(harness._NON_TIME_STUDY_KINDS), 11)
         for study_kind in NON_TIME_STUDY_KINDS:
             with self.subTest(ir_study_kind=study_kind):
                 until = resolve_fn(make_dummy_problem_ir(study_kind=study_kind))
@@ -186,6 +187,51 @@ class StudyFamiliesAndObservablesTests(unittest.TestCase):
                 self.assertIsNotNone(until)
                 self.assertIsInstance(until, float)
                 self.assertEqual(until, 0.0)
+
+        # Relaxation resolves max_physical_time_s -> max_pseudotime_s -> float("inf"), never 0.0
+        self.assertEqual(
+            resolve_fn(make_dummy_dsl_problem("Relaxation", max_physical_time_s=1.0e-12, max_pseudotime_s=5.0e-12)),
+            1.0e-12,
+        )
+        self.assertEqual(
+            resolve_fn(make_dummy_dsl_problem("Relaxation", max_pseudotime_s=5.0e-12)),
+            5.0e-12,
+        )
+        self.assertEqual(
+            resolve_fn(
+                make_dummy_dsl_problem(
+                    "Relaxation",
+                    stop=SimpleNamespace(max_physical_time_s=2.5e-12, max_pseudotime_s=8.0e-12),
+                )
+            ),
+            2.5e-12,
+        )
+        self.assertEqual(
+            resolve_fn({"study": {"kind": "relaxation", "stop": {"max_pseudotime_s": 3.5e-12}}}),
+            3.5e-12,
+        )
+        self.assertEqual(
+            resolve_fn({"study": {"kind": "relaxation", "stop": {"max_relaxation_time_s": 1.0e-12}}}),
+            1.0e-12,
+        )
+        unbounded_dsl = resolve_fn(make_dummy_dsl_problem("Relaxation"))
+        self.assertTrue(math.isinf(unbounded_dsl) and unbounded_dsl > 0.0)
+        unbounded_ir = resolve_fn(make_dummy_problem_ir(study_kind="relaxation"))
+        self.assertTrue(math.isinf(unbounded_ir) and unbounded_ir > 0.0)
+
+        # default_until handling on Relaxation
+        self.assertEqual(resolve_fn(make_dummy_dsl_problem("Relaxation"), 4.0e-12), 4.0e-12)
+        explicit_inf = resolve_fn(make_dummy_dsl_problem("Relaxation"), float("inf"))
+        self.assertTrue(math.isinf(explicit_inf) and explicit_inf > 0.0)
+        self.assertEqual(
+            resolve_fn(make_dummy_dsl_problem("Relaxation", max_physical_time_s=1.0e-12), 0.0),
+            1.0e-12,
+        )
+        zero_fallthrough_inf = resolve_fn(make_dummy_dsl_problem("Relaxation"), 0.0)
+        self.assertTrue(math.isinf(zero_fallthrough_inf) and zero_fallthrough_inf > 0.0)
+        for bad_until in (-1.0e-12, float("-inf"), float("nan"), True):
+            with self.assertRaises(ValueError):
+                resolve_fn(make_dummy_dsl_problem("Relaxation"), bad_until)
 
     def test_time_evolution_resolves_positive_until_and_rejects_missing_or_zero(self) -> None:
         resolve_fn = harness._resolve_stage_until_seconds
@@ -1011,7 +1057,7 @@ class StudyFamiliesAndObservablesTests(unittest.TestCase):
         self.assertEqual(obs["spectrum_mode_count"], 2)
 
     def test_fem_prism6_region_materials_with_stepless_relaxation_zarr_and_missing_field_fail_closed(self) -> None:
-        # Part 1: FEM Relaxation (steps=[], until=0.0) with 2 Prism6 elements + region_materials + Zarr m.zarr
+        # Part 1: FEM Relaxation (steps=[], until=+inf) with 2 Prism6 elements + region_materials + Zarr m.zarr
         relax_prob = make_dummy_dsl_problem("Relaxation")
 
         class Prism6RelaxZarrSim:
@@ -1019,7 +1065,7 @@ class StudyFamiliesAndObservablesTests(unittest.TestCase):
                 pass
 
             def run(self, *, until: float, output_dir: str) -> SimpleNamespace:
-                assert until == 0.0
+                assert math.isinf(until) and until > 0.0
                 out = Path(output_dir).resolve()
                 # Prism0: base triangle area 0.5*(1e-9)^2, height 1e-9 -> V0 = 0.5e-27, marker=1 (Ms=400e3), m=(+1,0,0)
                 # Prism1: base triangle area 0.5*(1e-9)^2, height 3e-9 -> V1 = 1.5e-27, marker=2 (Ms=1200e3), m=(-1,0,0)
