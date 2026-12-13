@@ -385,10 +385,12 @@ describe("Streaming binary artifacts-stream (<4 MiB buffer), package_sha256 immu
             "X-Lease-Generation": String(claim.lease_generation),
             "X-Content-Sha256": "b".repeat(64),
           },
-          body: oversizeJsonStream as unknown as BodyInit,
+          // Bound the rejected request's queue so it cannot inflate the next memory baseline on Node 24.
+          body: Readable.toWeb(oversizeJsonStream, { strategy: { highWaterMark: 1 } }) as unknown as BodyInit,
         },
       );
       assert.equal(overRes.status, 413);
+      assert.equal(((await overRes.json()) as { code: string }).code, "PAYLOAD_TOO_LARGE");
       assert.deepEqual(listAllFilesRecursive(path.join(artifactsDir, "attempts", claim.attempt_id)), []);
       assert.equal(
         listAllFilesRecursive(artifactsDir).filter((f) => f.endsWith(".tmp")).length,
@@ -410,11 +412,13 @@ describe("Streaming binary artifacts-stream (<4 MiB buffer), package_sha256 immu
       const binHash = createHash("sha256");
       for (let offset = 0; offset < size; offset += zeros.length) binHash.update(zeros);
 
-      // V8 may keep unreachable buffers until the next collection. Sample live memory
-      // at fixed byte intervals, allowing native backing stores to be released.
+      // Node 24 can still count native backing stores after the first GC turn.
+      // Use the same two turns at baseline and every 8 MiB, without pausing the transfer.
       const liveBytes = async () => {
-        global.gc?.();
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        for (let turn = 0; turn < 2; turn++) {
+          global.gc?.();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
         return process.memoryUsage().arrayBuffers;
       };
       const baselineArrayBuffers = await liveBytes();
@@ -443,6 +447,7 @@ describe("Streaming binary artifacts-stream (<4 MiB buffer), package_sha256 immu
       assert.equal(binary.size_bytes, size);
       assert.equal(binary.sha256, binHash.digest("hex"));
       const peakArrayBuffersDelta = Math.max(...await Promise.all(samples)) - baselineArrayBuffers;
+      console.log(`[artifacts] 128 MiB transfer, ${samples.length} samples, peak live buffer increase: ${peakArrayBuffersDelta} B`);
       assert.ok(
         peakArrayBuffersDelta < 16 * 1024 * 1024,
         `expected bounded streaming ArrayBuffer delta (< 16 MiB for 128 MiB upload), got ${peakArrayBuffersDelta} B`,
