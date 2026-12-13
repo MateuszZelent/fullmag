@@ -144,14 +144,51 @@ test("every mode='ui' entry in repo-suites.json has real scenario.yaml, byte-syn
     "Expected object selection action in control-room-workspace-e2e",
   );
   assert.ok(
-    allSetupActions.some((a) => a.kind === "numeric_commit"),
-    "Expected staged Inspector numeric_commit in control-room-workspace-e2e",
+    allSetupActions.some(
+      (a) =>
+        a.kind === "click" &&
+        a.target.strategy === "aria_role" &&
+        a.target.scope === "#fm-inspector" &&
+        a.target.role === "button" &&
+        a.target.name === "Open Material" &&
+        a.target.exact === true,
+    ),
+    "Expected InspectorShortcutCards 'Open Material' button click in control-room-workspace-e2e",
+  );
+  assert.ok(
+    allSetupActions.some(
+      (a) =>
+        a.kind === "numeric_commit" &&
+        a.target.strategy === "form_label" &&
+        a.target.scope === "#fm-inspector" &&
+        a.target.label === "Saturation magnetization" &&
+        a.target.exact === true,
+    ),
+    "Expected exact form_label 'Saturation magnetization' numeric_commit in control-room-workspace-e2e",
   );
   assert.ok(
     allSealActions.some(
-      (a) => a.kind === "inspector_apply" && a.assert_dom_root_preserved === true,
+      (a) =>
+        a.kind === "inspector_apply" &&
+        a.assert_dom_root_preserved === true &&
+        a.target.strategy === "aria_role" &&
+        a.target.scope === "#fm-inspector" &&
+        a.target.role === "button" &&
+        a.target.name === "Apply" &&
+        a.target.exact === undefined,
     ),
-    "Expected inspector_apply with assert_dom_root_preserved: true in control-room-workspace-e2e",
+    "Expected non-exact Apply button inspector_apply (CommitBar kbd suffix compatible) with assert_dom_root_preserved: true",
+  );
+  assert.ok(
+    allSealActions.some(
+      (a) =>
+        a.kind === "click" &&
+        a.target.strategy === "aria_role" &&
+        a.target.role === "tab" &&
+        a.target.name === "Live Charts" &&
+        a.target.exact === true,
+    ),
+    "Expected ViewportTabHost 'Live Charts' tab click in control-room-workspace-e2e",
   );
   assert.ok(allBarrierKinds.has("scene_revision_advance"), "Expected scene_revision_advance barrier");
   assert.ok(allBarrierKinds.has("mesh_build_completed"), "Expected mesh_build_completed barrier");

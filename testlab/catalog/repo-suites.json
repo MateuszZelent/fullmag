@@ -265,7 +265,7 @@
         },
         {
           "step_id": "stage_4",
-          "action": "Przełączenie na zakładkę Charts i weryfikacja wykresu ECharts oraz pełnej macierzy GuardianSuite"
+          "action": "Przełączenie na zakładkę Live Charts i weryfikacja wykresu ECharts oraz pełnej macierzy GuardianSuite"
         }
       ],
       "assertions": [

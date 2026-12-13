@@ -38,7 +38,7 @@ steps:
   - step_id: stage_3
     action: "Uruchomienie relaksacji FEM CPU w zakładce Study i weryfikacja pola 3D WebGL2"
   - step_id: stage_4
-    action: "Przełączenie na zakładkę Charts i weryfikacja wykresu ECharts oraz pełnej macierzy GuardianSuite"
+    action: "Przełączenie na zakładkę Live Charts i weryfikacja wykresu ECharts oraz pełnej macierzy GuardianSuite"
 assertions:
   - assertion_id: solver_ok
     step_id: stage_3
@@ -57,13 +57,15 @@ ui_stages:
         target:
           strategy: aria_role
           scope: "#fm-inspector"
-          role: tab
-          name: Material
+          role: button
+          name: Open Material
+          exact: true
       - kind: numeric_commit
         target:
           strategy: form_label
           scope: "#fm-inspector"
           label: Saturation magnetization
+          exact: true
         value: "860"
         commit_via: Enter
     seal_action:
@@ -73,7 +75,6 @@ ui_stages:
         scope: "#fm-inspector"
         role: button
         name: Apply
-        exact: true
       assert_dom_root_preserved: true
     barriers:
       - kind: scene_revision_advance
@@ -127,14 +128,14 @@ ui_stages:
         min_pixel_entropy_bits: 0.35
     guardian_checkpoint: full_matrix
   - stage_id: stage_4
-    title: "Przełączenie na zakładkę Charts i weryfikacja wykresu ECharts oraz pełnej macierzy GuardianSuite"
+    title: "Przełączenie na zakładkę Live Charts i weryfikacja wykresu ECharts oraz pełnej macierzy GuardianSuite"
     setup_actions: []
     seal_action:
       kind: click
       target:
         strategy: aria_role
         role: tab
-        name: Charts
+        name: Live Charts
         exact: true
     barriers:
       - kind: workspace_state_settled

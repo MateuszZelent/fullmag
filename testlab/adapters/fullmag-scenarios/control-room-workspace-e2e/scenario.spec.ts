@@ -60,7 +60,6 @@ const UI_STAGES = {
       "assert_dom_root_preserved": true,
       "kind": "inspector_apply",
       "target": {
-        "exact": true,
         "name": "Apply",
         "role": "button",
         "scope": "#fm-inspector",
@@ -79,8 +78,9 @@ const UI_STAGES = {
       {
         "kind": "click",
         "target": {
-          "name": "Material",
-          "role": "tab",
+          "exact": true,
+          "name": "Open Material",
+          "role": "button",
           "scope": "#fm-inspector",
           "strategy": "aria_role"
         }
@@ -89,6 +89,7 @@ const UI_STAGES = {
         "commit_via": "Enter",
         "kind": "numeric_commit",
         "target": {
+          "exact": true,
           "label": "Saturation magnetization",
           "scope": "#fm-inspector",
           "strategy": "form_label"
@@ -195,14 +196,14 @@ const UI_STAGES = {
       "kind": "click",
       "target": {
         "exact": true,
-        "name": "Charts",
+        "name": "Live Charts",
         "role": "tab",
         "strategy": "aria_role"
       }
     },
     "setup_actions": [],
     "stage_id": "stage_4",
-    "title": "Przełączenie na zakładkę Charts i weryfikacja wykresu ECharts oraz pełnej macierzy GuardianSuite"
+    "title": "Przełączenie na zakładkę Live Charts i weryfikacja wykresu ECharts oraz pełnej macierzy GuardianSuite"
   },
 } as const satisfies Record<string, UiStageSpec>;
 
@@ -316,7 +317,7 @@ test(`${SCENARIO_ID}: ${SCENARIO_TITLE}`, async ({ page }, testInfo) => {
     // @testlab-custom-end:stage_3
   });
 
-  await test.step("stage_4: Przełączenie na zakładkę Charts i weryfikacja wykresu ECharts oraz pełnej macierzy GuardianSuite", async () => {
+  await test.step("stage_4: Przełączenie na zakładkę Live Charts i weryfikacja wykresu ECharts oraz pełnej macierzy GuardianSuite", async () => {
     await executeUiStage(page, UI_STAGES["stage_4"], stageCtx);
     const guardianReport = await GuardianSuite.run(page, {
       artifactDir: guardianArtifactDir,
