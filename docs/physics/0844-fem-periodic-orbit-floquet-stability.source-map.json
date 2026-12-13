@@ -985,7 +985,7 @@
       "id": "gamma-jordan-tw",
       "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
       "symbol": "bool fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma",
-      "responsibility": "Sprawdza niezależne wektory w punkcie Γ przy neutralnym bloku Jordana oraz surowe wykładniki dla niezerowego Q."
+      "responsibility": "Sprawdza blok Jordana w Γ, odrzuca błędną pochodną wymiany w kierunku fazy i zachowuje surowe wykładniki dla niezerowego Q."
     },
     {
       "id": "dc-full-llgs",

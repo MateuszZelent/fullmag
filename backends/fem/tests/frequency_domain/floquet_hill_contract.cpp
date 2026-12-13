@@ -719,6 +719,20 @@ bool fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma()
                     std::abs(std::abs(finite_q_result.exponents_s_inv[1].imag()) -
                              expected_imaginary) < 1.0e-8,
                     "fixed-Q spectrum must retain the raw sideband-zero exponents at nonzero Q");
+    // The carrier still solves the base equation. At Gamma the perturbed
+    // exchange must differentiate that same field along a phase shift.
+    // Doubling only the Bloch stiffness leaves a defect gamma*A*k0^2/omega.
+    exchange.stiffness_a_m = 2.0 * stiffness;
+    FloquetHillResult inconsistent{};
+    std::array<char, 512> mismatch_error{};
+    const auto mismatch = solve_at_q(0.0, inconsistent, mismatch_error);
+    if (!check(mismatch == FloquetHillStatus::residual_rejected &&
+               inconsistent.orbit_residual_valid && !inconsistent.certified &&
+               inconsistent.multipliers.empty(),
+               "Gamma TW cannot certify an exchange derivative inconsistent with its carrier")) {
+        report_diagnostics("Gamma TW exchange mismatch", mismatch, inconsistent, mismatch_error.data());
+        passed = false;
+    }
     if (!passed) {
         report_diagnostics("Gamma TW-Bloch", gamma_status, gamma_result, gamma_error.data());
         report_diagnostics("fixed-Q TW-Bloch", finite_q_status,
