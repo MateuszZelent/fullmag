@@ -1863,5 +1863,181 @@ class FourLaneReceiptAndMultistageProvenanceTests(unittest.TestCase):
         self.assertNotIn("fdm_gpu_receipt", fdm_manifest)
 
 
+class FdmMultilayerAndExchangeLengthFidelityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_preserves_fdm_multilayer_discretization_in_resolved_spec_and_stages_provenance(self) -> None:
+        prob = SimpleNamespace(
+            runtime=SimpleNamespace(
+                backend_target="fdm",
+                device_target="gpu",
+                execution_precision="single",
+                execution_mode="strict",
+            ),
+            study=TimeEvolution(dynamics=LLG(integrator="rk45")),
+        )
+        stages = [SimpleNamespace(stage_id="stage_1", problem=prob, default_until_seconds=1e-12)]
+
+        class MultilayerFdmGpuSim:
+            def __init__(self, _: object) -> None:
+                pass
+
+            def run(self, *, until: float, output_dir: str) -> SimpleNamespace:
+                out = Path(output_dir).resolve()
+                storage = {"run_id": "run-ml-1", "output_dir": str(out), "data_format": "zarr"}
+                meta = make_fdm_gpu_metadata(
+                    precision="single",
+                    realization_id="fullmag.fdm.cuda.precision.single_storage_fp64_reduction.v1",
+                )
+                meta["problem_meta"] = {"runtime_metadata": {"resolved_output_storage": storage}}
+                meta["execution_plan"] = {
+                    "backend_plan": {
+                        "kind": "fdm",
+                        "multilayer_layout": {
+                            "mode": "two_d_stack",
+                            "layers": [
+                                {"layer_id": "free", "native_cell_size": [2.0e-9, 2.0e-9, 1.0e-9]},
+                                {"layer_id": "ref", "native_cell_size": [2.0e-9, 2.0e-9, 1.0e-9]},
+                            ],
+                        },
+                        "material": {
+                            "saturation_magnetisation": 800.0e3,
+                            "exchange_stiffness": 13.0e-12,
+                        },
+                        "enable_exchange": True,
+                    }
+                }
+                receipt = {
+                    "schema": "fullmag.output_storage.resolved.v1",
+                    "state": "succeeded",
+                    "resolved": storage,
+                }
+                write_records(out, meta, receipt)
+                return SimpleNamespace(
+                    status="completed",
+                    output_dir=str(out),
+                    steps=[{"time": until or 1e-12, "mx": 1.0, "my": 0.0, "mz": 0.0}],
+                )
+
+        with patch.dict(os.environ, {}, clear=True):
+            exec_path = execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=MultilayerFdmGpuSim),
+                captured_stages=stages,
+                workspace_problem=None,
+                script_globals={},
+                out_dir=self.root / "fdm_multilayer_out",
+                spec={"discretization": "fdm_multilayer", "device": "gpu", "precision": "single"},
+            )
+        manifest = json.loads(exec_path.read_text(encoding="utf-8"))
+        self.assertTrue(manifest["provenance_verified"])
+        self.assertEqual(manifest["resolved_lane"], "fdm_gpu")
+        self.assertEqual(manifest["resolved_solver_spec"]["discretization"], "fdm_multilayer")
+        self.assertEqual(
+            manifest["resolved_solver_spec"]["fdm_precision_policy"],
+            "fullmag.fdm.cuda.precision.single_storage_fp64_reduction.v1",
+        )
+        self.assertEqual(len(manifest["stages_provenance"]), 1)
+        self.assertEqual(manifest["stages_provenance"][0]["discretization"], "fdm_multilayer")
+        self.assertNotIn(
+            "DISCRETIZATION_MISMATCH",
+            [c["check_id"] for c in manifest["fidelity_checks"] if not c["passed"]],
+        )
+
+    def test_emits_under_resolved_exchange_length_warning_when_h_max_body_exceeds_min_l_ex_delta_w(self) -> None:
+        # Ms = 800 kA/m, Aex = 13 pJ/m -> l_ex ≈ 5.686 nm; Ku1 = 1.3 MJ/m^3 -> delta_w ≈ 3.162 nm.
+        # With cell_size = [4 nm, 4 nm, 2 nm], h_max_body = 4.0 nm > min(5.686, 3.162) = 3.162 nm!
+        prob = SimpleNamespace(
+            runtime=SimpleNamespace(
+                backend_target="fdm",
+                device_target="cpu",
+                execution_precision="double",
+                execution_mode="strict",
+            ),
+            study=TimeEvolution(dynamics=LLG(integrator="rk4")),
+        )
+        stages = [SimpleNamespace(stage_id="stage_1", problem=prob, default_until_seconds=1e-12)]
+
+        def run_with_cell(cell_m: list[float], ku1: float = 1.3e6, enable_exchange: bool = True) -> dict:
+            class CoarseSim:
+                def __init__(self, _: object) -> None:
+                    pass
+
+                def run(self, *, until: float, output_dir: str) -> SimpleNamespace:
+                    out = Path(output_dir).resolve()
+                    meta, receipt = native_records(out, run_id="run-lex-1", gpu=None)
+                    meta["execution_provenance"]["resolved_integrator"] = "rk4"
+                    meta["execution_plan"] = {
+                        "backend_plan": {
+                            "kind": "fdm",
+                            "grid": {"cells": [16, 16, 1]},
+                            "cell_size": cell_m,
+                            "enable_exchange": enable_exchange,
+                            "material": {
+                                "saturation_magnetisation": 800.0e3,
+                                "exchange_stiffness": 13.0e-12,
+                                "uniaxial_anisotropy_ku1": ku1,
+                            },
+                        }
+                    }
+                    write_records(out, meta, receipt)
+                    return SimpleNamespace(
+                        status="completed",
+                        output_dir=str(out),
+                        steps=[{"time": until or 1e-12, "mx": 1.0, "my": 0.0, "mz": 0.0}],
+                    )
+
+            sub_dir = self.root / f"lex_{cell_m[0]}_{ku1}_{enable_exchange}"
+            with patch.dict(os.environ, {}, clear=True):
+                exec_path = execute_captured_study(
+                    fm_module=SimpleNamespace(Simulation=CoarseSim),
+                    captured_stages=stages,
+                    workspace_problem=None,
+                    script_globals={},
+                    out_dir=sub_dir,
+                    spec={"discretization": "fdm", "device": "cpu", "precision": "double"},
+                )
+            return json.loads(exec_path.read_text(encoding="utf-8"))
+
+        # 1. h_max_body = 4.0 nm > delta_w (3.162 nm) -> warning UNDER_RESOLVED_EXCHANGE_LENGTH
+        warn_wall = run_with_cell([4.0e-9, 4.0e-9, 2.0e-9], ku1=1.3e6)
+        self.assertTrue(warn_wall["provenance_verified"])
+        self.assertEqual(warn_wall["fidelity_status"], "warning")
+        under_checks = [
+            c for c in warn_wall["fidelity_checks"] if c["check_id"] == "UNDER_RESOLVED_EXCHANGE_LENGTH"
+        ]
+        self.assertEqual(len(under_checks), 1)
+        self.assertFalse(under_checks[0]["passed"])
+        self.assertEqual(under_checks[0]["severity"], "warning")
+
+        # 2. Isotropic (Ku1 = 0): l_ex ≈ 5.686 nm; h_max_body = 8.0 nm > l_ex -> warning
+        warn_lex = run_with_cell([8.0e-9, 8.0e-9, 2.0e-9], ku1=0.0)
+        self.assertEqual(warn_lex["fidelity_status"], "warning")
+        self.assertIn(
+            "UNDER_RESOLVED_EXCHANGE_LENGTH",
+            [c["check_id"] for c in warn_lex["fidelity_checks"]],
+        )
+
+        # 3. Resolved mesh: h_max_body = 2.5 nm <= min(5.686, 3.162) -> no warning
+        clean_manifest = run_with_cell([2.5e-9, 2.5e-9, 2.0e-9], ku1=1.3e6)
+        self.assertNotEqual(clean_manifest["fidelity_status"], "warning")
+        self.assertNotEqual(clean_manifest["fidelity_status"], "diverged")
+        self.assertNotIn(
+            "UNDER_RESOLVED_EXCHANGE_LENGTH",
+            [c["check_id"] for c in clean_manifest["fidelity_checks"]],
+        )
+
+        # 4. Exchange disabled (enable_exchange=False): coarse cell must not trigger exchange-length warning
+        no_ex_manifest = run_with_cell([50.0e-9, 50.0e-9, 50.0e-9], ku1=0.0, enable_exchange=False)
+        self.assertNotIn(
+            "UNDER_RESOLVED_EXCHANGE_LENGTH",
+            [c["check_id"] for c in no_ex_manifest["fidelity_checks"]],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

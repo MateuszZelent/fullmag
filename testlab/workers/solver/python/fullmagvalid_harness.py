@@ -117,6 +117,8 @@ def _infer_profile_requirements(profile_raw: str | None) -> dict[str, str]:
         out["device"] = "cpu"
     if "fem" in profile:
         out["discretization"] = "fem"
+    elif "fdm_multilayer" in profile or "fdm-multilayer" in profile:
+        out["discretization"] = "fdm_multilayer"
     elif "fdm" in profile:
         out["discretization"] = "fdm"
     return out
@@ -152,14 +154,14 @@ def _load_explicit_solver_requirements() -> dict[str, Any]:
         if val:
             explicit[spec_key] = val
 
+    for k, v in _infer_profile_requirements(os.environ.get("TESTLAB_REQUESTED_PROFILE")).items():
+        explicit.setdefault(k, v)
+
     lane = os.environ.get("TESTLAB_REQUESTED_LANE", "").strip().lower()
     if lane in ("fdm_cpu", "fdm_gpu", "fem_cpu", "fem_gpu"):
         disc_part, dev_part = lane.split("_", 1)
         explicit.setdefault("discretization", disc_part)
         explicit.setdefault("device", dev_part)
-
-    for k, v in _infer_profile_requirements(os.environ.get("TESTLAB_REQUESTED_PROFILE")).items():
-        explicit.setdefault(k, v)
 
     return explicit
 
@@ -401,9 +403,388 @@ def _normalize_backend_token(raw: str | None) -> str | None:
         return None
     if "fem" in token:
         return "fem"
+    if "fdm_multilayer" in token or "fdm-multilayer" in token or "multilayer" in token:
+        return "fdm_multilayer"
     if "fdm" in token or "cpu_reference" in token or "cuda_" in token:
         return "fdm"
     return None
+
+
+_MU0_SI = 4.0 * math.pi * 1.0e-7
+
+
+def _is_active_multilayer_payload(payload: Any) -> bool:
+    if payload is None or payload is False:
+        return False
+    if payload is True:
+        return True
+    if isinstance(payload, Mapping):
+        if len(payload) == 0:
+            return False
+        if payload.get("enabled") is False or payload.get("active") is False:
+            return False
+        layers = payload.get("layers")
+        if isinstance(layers, (list, tuple)) and len(layers) == 0:
+            return False
+        return True
+    if isinstance(payload, (list, tuple)):
+        return len(payload) > 0
+    return False
+
+
+def _has_active_multilayer_layout(
+    metadata: Mapping[str, Any] | None,
+    backend_plan: Mapping[str, Any] | None,
+) -> bool:
+    if isinstance(backend_plan, Mapping):
+        if _enum_lower(backend_plan.get("kind")) == "fdm_multilayer":
+            return True
+        if _is_active_multilayer_payload(backend_plan.get("multilayer_layout")):
+            return True
+        layers = backend_plan.get("layers")
+        if isinstance(layers, (list, tuple)) and len(layers) > 0:
+            return True
+        planner_summary = backend_plan.get("planner_summary")
+        if (
+            isinstance(planner_summary, Mapping)
+            and _enum_lower(planner_summary.get("selected_strategy")) == "multilayer_convolution"
+        ):
+            return True
+    if isinstance(metadata, Mapping):
+        if _is_active_multilayer_payload(metadata.get("multilayer_layout")):
+            return True
+        artifact_layout = metadata.get("artifact_layout")
+        if isinstance(artifact_layout, Mapping):
+            if _enum_lower(artifact_layout.get("backend")) == "fdm_multilayer":
+                return True
+            if _is_active_multilayer_payload(artifact_layout.get("multilayer_layout")):
+                return True
+    return False
+
+
+def _positive_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) and num > 0.0 else None
+
+
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _max_positive_triple(seq: Any) -> float | None:
+    if not isinstance(seq, (list, tuple)) or len(seq) != 3:
+        return None
+    vals = [_positive_finite_float(x) for x in seq]
+    if any(v is None for v in vals):
+        return None
+    return max(v for v in vals if v is not None)
+
+
+def _is_exchange_enabled(
+    backend_plan: Mapping[str, Any] | None,
+    problem: Any = None,
+) -> bool:
+    if isinstance(backend_plan, Mapping) and backend_plan.get("enable_exchange") is False:
+        return False
+    if problem is not None:
+        energy = getattr(problem, "energy", None)
+        if isinstance(energy, (list, tuple)) and len(energy) > 0:
+            has_ex = any(
+                "exchange" in type(term).__name__.lower()
+                or _enum_lower(getattr(term, "kind", None)) == "exchange"
+                for term in energy
+            )
+            if not has_ex:
+                return False
+    return True
+
+
+def _extract_characteristic_lengths_nm(
+    metadata: Mapping[str, Any] | None,
+    backend_plan: Mapping[str, Any] | None,
+    *,
+    problem: Any = None,
+    spec: Mapping[str, Any] | None = None,
+) -> tuple[float | None, float | None]:
+    for container in (spec, metadata):
+        if isinstance(container, Mapping):
+            char_map = container.get("characteristic_lengths_nm")
+            if isinstance(char_map, Mapping):
+                lex_ov = _positive_finite_float(char_map.get("l_ex_nm"))
+                dw_ov = _positive_finite_float(char_map.get("delta_w_nm"))
+                if lex_ov is not None or dw_ov is not None:
+                    return lex_ov, dw_ov
+            lex_top = _positive_finite_float(container.get("l_ex_nm"))
+            dw_top = _positive_finite_float(container.get("delta_w_nm"))
+            if lex_top is not None or dw_top is not None:
+                return lex_top, dw_top
+
+    if not _is_exchange_enabled(backend_plan, problem):
+        return None, None
+
+    material_tuples: list[tuple[float, float, float]] = []
+
+    def _collect_from_mat_mapping(mat: Any) -> None:
+        if not isinstance(mat, Mapping):
+            return
+        ms = _positive_finite_float(
+            mat.get("saturation_magnetisation", mat.get("Ms", mat.get("msat")))
+        )
+        aex = _positive_finite_float(
+            mat.get("exchange_stiffness", mat.get("A", mat.get("Aex", mat.get("aex"))))
+        )
+        ku1_raw = _finite_float(
+            mat.get(
+                "uniaxial_anisotropy_ku1",
+                mat.get("uniaxial_anisotropy", mat.get("Ku1", mat.get("ku1"))),
+            )
+        )
+        if ms is not None and aex is not None:
+            material_tuples.append((ms, aex, ku1_raw if ku1_raw is not None else 0.0))
+
+    if isinstance(backend_plan, Mapping):
+        _collect_from_mat_mapping(backend_plan.get("material"))
+        for layer_list_key in ("layers", "region_materials"):
+            entries = backend_plan.get(layer_list_key)
+            if isinstance(entries, (list, tuple)):
+                for item in entries:
+                    if isinstance(item, Mapping):
+                        _collect_from_mat_mapping(item.get("material", item))
+        ml = backend_plan.get("multilayer_layout")
+        if isinstance(ml, Mapping) and isinstance(ml.get("layers"), (list, tuple)):
+            for item in ml["layers"]:
+                if isinstance(item, Mapping):
+                    _collect_from_mat_mapping(item.get("material", item))
+
+    if not material_tuples and problem is not None:
+        for mag in getattr(problem, "magnets", ()) or ():
+            mat_obj = getattr(mag, "material", None)
+            if mat_obj is None:
+                continue
+            ms = _positive_finite_float(getattr(mat_obj, "Ms", None))
+            aex = _positive_finite_float(
+                getattr(mat_obj, "A", None) or getattr(mat_obj, "Aex", None)
+            )
+            ku1_raw = _finite_float(getattr(mat_obj, "Ku1", None))
+            if ms is not None and aex is not None:
+                material_tuples.append((ms, aex, ku1_raw if ku1_raw is not None else 0.0))
+
+    if not material_tuples:
+        return None, None
+
+    lex_candidates = [
+        math.sqrt((2.0 * aex) / (_MU0_SI * ms * ms)) * 1.0e9
+        for (ms, aex, _ku1) in material_tuples
+        if ms > 0.0 and aex > 0.0
+    ]
+    dw_candidates = [
+        math.sqrt(aex / abs(ku1)) * 1.0e9
+        for (_ms, aex, ku1) in material_tuples
+        if abs(ku1) > 0.0 and aex > 0.0
+    ]
+    l_ex_nm = min(lex_candidates) if lex_candidates else None
+    delta_w_nm = min(dw_candidates) if dw_candidates else None
+    return l_ex_nm, delta_w_nm
+
+
+def _extract_fem_mesh_max_body_edge_m(mesh: Mapping[str, Any]) -> float | None:
+    nodes = mesh.get("nodes")
+    markers = mesh.get("element_markers")
+    cells = mesh.get("cells")
+    if not isinstance(nodes, list) or not nodes or not isinstance(markers, list) or not markers:
+        return None
+    elem_lists: list[Sequence[Any]] = []
+    if isinstance(cells, list) and len(cells) == len(markers):
+        for idx, elem in enumerate(cells):
+            marker = markers[idx]
+            if isinstance(marker, int) and not isinstance(marker, bool) and marker > 0 and isinstance(elem, (list, tuple)):
+                elem_lists.append(elem)
+    elif isinstance(cells, Mapping):
+        offsets = cells.get("offsets")
+        conn = cells.get("nodes")
+        if isinstance(offsets, list) and isinstance(conn, list) and len(offsets) == len(markers) + 1:
+            for idx, marker in enumerate(markers):
+                if not (isinstance(marker, int) and not isinstance(marker, bool) and marker > 0):
+                    continue
+                start = offsets[idx]
+                end = offsets[idx + 1]
+                if isinstance(start, int) and isinstance(end, int) and 0 <= start < end <= len(conn):
+                    elem_lists.append(conn[start:end])
+    if not elem_lists:
+        return None
+
+    max_edge_sq = 0.0
+    for elem in elem_lists:
+        coords: list[tuple[float, float, float]] = []
+        for v_idx in elem:
+            if isinstance(v_idx, bool) or not isinstance(v_idx, int) or v_idx < 0 or v_idx >= len(nodes):
+                return None
+            vec = _finite_vector(nodes[v_idx])
+            if vec is None:
+                return None
+            coords.append(vec)
+        n_v = len(coords)
+        for i in range(n_v):
+            xi, yi, zi = coords[i]
+            for j in range(i + 1, n_v):
+                xj, yj, zj = coords[j]
+                dx, dy, dz = xi - xj, yi - yj, zi - zj
+                dist_sq = dx * dx + dy * dy + dz * dz
+                if dist_sq > max_edge_sq:
+                    max_edge_sq = dist_sq
+    return math.sqrt(max_edge_sq) if max_edge_sq > 0.0 else None
+
+
+def _extract_body_hmax_nm(
+    metadata: Mapping[str, Any] | None,
+    backend_plan: Mapping[str, Any] | None,
+    *,
+    problem: Any = None,
+    discretization: str | None = None,
+) -> float | None:
+    for container in (backend_plan, metadata):
+        if isinstance(container, Mapping):
+            direct_nm = _positive_finite_float(container.get("h_max_body_nm"))
+            if direct_nm is not None:
+                return direct_nm
+            direct_m = _positive_finite_float(container.get("h_max_body_m"))
+            if direct_m is not None:
+                return direct_m * 1.0e9
+
+    disc = _enum_lower(discretization)
+    if not disc and isinstance(backend_plan, Mapping):
+        disc = _enum_lower(backend_plan.get("kind"))
+
+    if disc in ("fdm", "fdm_multilayer", ""):
+        layer_h_m: list[float] = []
+        if isinstance(backend_plan, Mapping):
+            for list_owner in (backend_plan, backend_plan.get("multilayer_layout")):
+                if isinstance(list_owner, Mapping) and isinstance(list_owner.get("layers"), (list, tuple)):
+                    for layer in list_owner["layers"]:
+                        if isinstance(layer, Mapping):
+                            c_max = _max_positive_triple(
+                                layer.get("native_cell_size") or layer.get("cell_size")
+                            )
+                            if c_max is not None:
+                                layer_h_m.append(c_max)
+            if layer_h_m:
+                return max(layer_h_m) * 1.0e9
+            plan_cell = _max_positive_triple(
+                backend_plan.get("cell_size") or backend_plan.get("requested_common_cell_size")
+            )
+            if plan_cell is not None:
+                return plan_cell * 1.0e9
+        if isinstance(metadata, Mapping):
+            ml_top = metadata.get("multilayer_layout")
+            if isinstance(ml_top, Mapping) and isinstance(ml_top.get("layers"), (list, tuple)):
+                for layer in ml_top["layers"]:
+                    if isinstance(layer, Mapping):
+                        c_max = _max_positive_triple(
+                            layer.get("native_cell_size") or layer.get("cell_size")
+                        )
+                        if c_max is not None:
+                            layer_h_m.append(c_max)
+                if layer_h_m:
+                    return max(layer_h_m) * 1.0e9
+            layout = metadata.get("artifact_layout")
+            if isinstance(layout, Mapping):
+                layout_cell = _max_positive_triple(layout.get("cell_size"))
+                if layout_cell is not None:
+                    return layout_cell * 1.0e9
+
+    if disc in ("fem", ""):
+        if isinstance(backend_plan, Mapping):
+            mesh = backend_plan.get("mesh")
+            if isinstance(mesh, Mapping):
+                edge_m = _extract_fem_mesh_max_body_edge_m(mesh)
+                if edge_m is not None:
+                    return edge_m * 1.0e9
+            build_rep = backend_plan.get("mesh_build_report")
+            if isinstance(build_rep, Mapping):
+                per_obj = build_rep.get("per_object_mesh_configs")
+                if isinstance(per_obj, Mapping):
+                    obj_sizes = [
+                        _positive_finite_float(
+                            cfg.get("maximum_element_size", cfg.get("hmax"))
+                        )
+                        for cfg in per_obj.values()
+                        if isinstance(cfg, Mapping)
+                    ]
+                    valid_obj_sizes = [s for s in obj_sizes if s is not None]
+                    if valid_obj_sizes:
+                        return max(valid_obj_sizes) * 1.0e9
+            body_hmax = _positive_finite_float(backend_plan.get("body_hmax"))
+            if body_hmax is not None:
+                return body_hmax * 1.0e9
+
+    if problem is not None:
+        disc_hints = getattr(problem, "discretization", None)
+        if disc in ("fdm", "fdm_multilayer", "") and disc_hints is not None:
+            fdm_hint = getattr(disc_hints, "fdm", None)
+            if fdm_hint is not None:
+                c_max = _max_positive_triple(
+                    getattr(fdm_hint, "default_cell", None) or getattr(fdm_hint, "cell", None)
+                )
+                if c_max is not None:
+                    return c_max * 1.0e9
+        if disc in ("fem", "") and disc_hints is not None:
+            fem_hint = getattr(disc_hints, "fem", None)
+            if fem_hint is not None:
+                f_hmax = _positive_finite_float(
+                    getattr(fem_hint, "maximum_element_size", None)
+                    or getattr(fem_hint, "hmax", None)
+                )
+                if f_hmax is not None:
+                    return f_hmax * 1.0e9
+
+    return None
+
+
+def _maybe_record_exchange_length_warning(
+    checks: list[dict[str, Any]],
+    *,
+    stage_id: str,
+    h_max_body_nm: float | None,
+    l_ex_nm: float | None,
+    delta_w_nm: float | None,
+) -> None:
+    if h_max_body_nm is None or h_max_body_nm <= 0.0:
+        return
+    char_candidates = [v for v in (l_ex_nm, delta_w_nm) if v is not None and v > 0.0]
+    if not char_candidates:
+        return
+    limit_nm = min(char_candidates)
+    if h_max_body_nm > limit_nm * (1.0 + 1.0e-12):
+        record_fidelity_check(
+            checks,
+            check_id="UNDER_RESOLVED_EXCHANGE_LENGTH",
+            label=f"Stage {stage_id} magnetic body resolution vs min(l_ex, delta_w)",
+            expected=f"h_max_body_nm <= {limit_nm:.6g}",
+            observed={
+                "stage_id": stage_id,
+                "h_max_body_nm": h_max_body_nm,
+                "l_ex_nm": l_ex_nm,
+                "delta_w_nm": delta_w_nm,
+                "min_characteristic_length_nm": limit_nm,
+            },
+            passed=False,
+            severity="warning",
+            detail=(
+                f"Stage {stage_id} body resolution h_max_body={h_max_body_nm:.4g} nm exceeds "
+                f"min(l_ex, delta_w)={limit_nm:.4g} nm."
+            ),
+        )
 
 
 def _read_json_dict(path: Path) -> dict[str, Any] | None:
@@ -1086,6 +1467,8 @@ def _coerce_stage_provenance_record(
 
     plan = entry.get("execution_plan") if isinstance(entry.get("execution_plan"), Mapping) else None
     backend_plan = plan.get("backend_plan") if isinstance(plan, Mapping) and isinstance(plan.get("backend_plan"), Mapping) else None
+    if backend == "fdm" and _has_active_multilayer_layout(entry, backend_plan):
+        backend = "fdm_multilayer"
     relaxation, study_kind = _extract_native_relaxation_and_study_kind(entry, native, backend_plan)
     raw_integrator = _enum_lower(native.get("resolved_integrator"))
     integrator = None if raw_integrator in ("", "not_used", "none") else raw_integrator
@@ -1252,6 +1635,27 @@ def verify_multistage_provenance(
                 severity="error",
             )
 
+        if "execution_plan" in entry or "characteristic_lengths_nm" in entry or "h_max_body_nm" in entry:
+            raw_plan = entry.get("execution_plan")
+            raw_bplan = (
+                raw_plan.get("backend_plan")
+                if isinstance(raw_plan, Mapping) and isinstance(raw_plan.get("backend_plan"), Mapping)
+                else None
+            )
+            lex_nm, dw_nm = _extract_characteristic_lengths_nm(
+                entry, raw_bplan, spec=req
+            )
+            h_body_nm = _extract_body_hmax_nm(
+                entry, raw_bplan, discretization=rec["discretization"]
+            )
+            _maybe_record_exchange_length_warning(
+                checks,
+                stage_id=stage_label,
+                h_max_body_nm=h_body_nm,
+                l_ex_nm=lex_nm,
+                delta_w_nm=dw_nm,
+            )
+
     return checks
 
 
@@ -1309,8 +1713,9 @@ def _read_native_stage_provenance(
         backend, device = actual.get("backend"), actual.get("device")
         if not backend or not device or not actual.get("precision"):
             return observed
-        if (not engine or backend not in {"fdm", "fem"} or device not in {"cpu", "gpu"}
-                or (engine_lane and engine_lane != (backend, device)) or actual.get("precision") != precision):
+        lane_backend = "fem" if backend == "fem" else ("fdm" if backend in {"fdm", "fdm_multilayer"} else "")
+        if (not engine or backend not in {"fdm", "fdm_multilayer", "fem"} or device not in {"cpu", "gpu"}
+                or (engine_lane and engine_lane != (lane_backend, device)) or actual.get("precision") != precision):
             raise RuntimeError(f"Native execution resolution disagrees with engine or precision in {root}")
         mode = actual.get("mode")
         fallback_occurred = resolution["fallback_occurred"]
@@ -1338,10 +1743,20 @@ def _read_native_stage_provenance(
             fem_demag = "poisson_" + demag["boundary_variant"]
     plan = metadata.get("execution_plan")
     backend_plan = plan.get("backend_plan") if isinstance(plan, dict) else None
+    raw_backend = "fem" if backend == "fem" else "fdm"
+    resolved_discretization = (
+        "fdm_multilayer"
+        if raw_backend == "fdm"
+        and (
+            backend == "fdm_multilayer"
+            or _has_active_multilayer_layout(metadata, backend_plan)
+        )
+        else raw_backend
+    )
     material = backend_plan.get("material") if isinstance(backend_plan, dict) else None
     damping = material.get("damping") if isinstance(material, dict) else None
     initial_sample = None
-    if (backend == "fem" and run_id and energy_steps
+    if (raw_backend == "fem" and run_id and energy_steps
             and (_extract_attr_float(energy_steps[0], "time", "t") or 0.) > 0):
         initial_sample = _read_fem_initial_sample(metadata_path.parent, metadata, energy_steps)
     relaxation, study_kind = _extract_native_relaxation_and_study_kind(
@@ -1351,10 +1766,21 @@ def _read_native_stage_provenance(
     resolved_integrator = None if raw_integrator in ("", "not_used", "none") else raw_integrator
     fem_gpu_receipt, fdm_gpu_receipt, _ = _validate_stage_gpu_receipts(
         metadata,
-        backend=backend,
+        backend=resolved_discretization,
         device=device,
         precision=precision,
         requested_mode=requested_mode,
+    )
+    obs_lex_nm, obs_dw_nm = _extract_characteristic_lengths_nm(
+        metadata, backend_plan if isinstance(backend_plan, Mapping) else None
+    )
+    obs_h_body_nm = _extract_body_hmax_nm(
+        metadata,
+        backend_plan if isinstance(backend_plan, Mapping) else None,
+        discretization=resolved_discretization,
+    )
+    obs_exchange_enabled = _is_exchange_enabled(
+        backend_plan if isinstance(backend_plan, Mapping) else None
     )
     return {
         "initial_sample": initial_sample,
@@ -1367,15 +1793,19 @@ def _read_native_stage_provenance(
         "precessional": isinstance(backend_plan, dict) and backend_plan.get("relaxation") is None
         and native.get("llg_mode") in (None, "precessional"),
         "model": _native_energy_model(backend_plan) if isinstance(backend_plan, dict)
-        and backend_plan.get("kind") == backend else None,
+        and backend_plan.get("kind") == raw_backend else None,
         "damping": damping if type(damping) in (float, int) and math.isfinite(damping) else None,
-        "backend": backend, "device": device, "precision": precision, "mode": mode, "execution_engine": engine,
+        "backend": resolved_discretization, "device": device, "precision": precision, "mode": mode, "execution_engine": engine,
         "integrator": resolved_integrator, "relaxation": relaxation, "study_kind": study_kind,
         "fem_demag": fem_demag, "gpu_uuid": gpu_uuid,
         "gpu_model": gpu_model, "run_id": run_id, "fallback_occurred": fallback_occurred, "fallback_reason": fallback_reason,
         "build_identity": _native_build_identity(metadata),
         "fem_gpu_receipt": fem_gpu_receipt,
         "fdm_gpu_receipt": fdm_gpu_receipt,
+        "h_max_body_nm": obs_h_body_nm,
+        "l_ex_nm": obs_lex_nm,
+        "delta_w_nm": obs_dw_nm,
+        "exchange_enabled": obs_exchange_enabled,
     }
 
 
@@ -1781,9 +2211,10 @@ def _narrow_auto_runtime_if_explicit(
         elif req_device == "cpu" and callable(getattr(next_rt, "cpu", None)):
             next_rt = next_rt.cpu()
             changed = True
-    if bck_target == "auto" and req_disc in ("fdm", "fem"):
+    if bck_target == "auto" and req_disc in ("fdm", "fdm_multilayer", "fem"):
+        engine_target = "fem" if req_disc == "fem" else "fdm"
         if callable(getattr(next_rt, "engine", None)):
-            next_rt = next_rt.engine(req_disc)
+            next_rt = next_rt.engine(engine_target)
             changed = True
     return dc_replace(problem, runtime=next_rt) if changed else problem
 
@@ -2347,6 +2778,14 @@ def execute_captured_study(
         authored_rt = getattr(problem, "runtime", None)
         authored_dev = _normalize_device_token(_enum_lower(getattr(authored_rt, "device_target", None)))
         authored_disc = _normalize_backend_token(_enum_lower(getattr(authored_rt, "backend_target", None)))
+        authored_fdm_strategy = ""
+        if authored_disc == "fdm":
+            disc_hints = getattr(problem, "discretization", None)
+            fdm_hint = getattr(disc_hints, "fdm", None) if disc_hints is not None else None
+            fdm_demag_hint = getattr(fdm_hint, "demag", None) if fdm_hint is not None else None
+            authored_fdm_strategy = _enum_lower(getattr(fdm_demag_hint, "strategy", None))
+            if authored_fdm_strategy == "multilayer_convolution":
+                authored_disc = "fdm_multilayer"
         authored_prec = _enum_lower(getattr(authored_rt, "execution_precision", None))
         authored_mode = _enum_lower(getattr(authored_rt, "execution_mode", None)) or None
         req_mode_for_stage = _enum_lower(explicit_req.get("execution_mode")) or authored_mode
@@ -2424,7 +2863,16 @@ def execute_captured_study(
             )
 
         expected_disc = req_disc or (authored_disc or "")
-        if expected_disc and resolved_disc is not None and resolved_disc != expected_disc:
+        disc_compatible = (
+            resolved_disc == expected_disc
+            or (
+                not req_disc
+                and expected_disc == "fdm"
+                and authored_fdm_strategy != "single_grid"
+                and resolved_disc == "fdm_multilayer"
+            )
+        )
+        if expected_disc and resolved_disc is not None and not disc_compatible:
             raise RuntimeError(
                 f"Backend discretization mismatch detected in stage '{stage_id}': "
                 f"requested={expected_disc!r}, resolved={resolved_disc!r}."
@@ -2676,6 +3124,35 @@ def execute_captured_study(
             stage_requested_modes=observed_stage_req_modes,
         )
         fidelity_checks.extend(multistage_checks)
+
+    for stage_rec in stage_results:
+        prov = stage_rec["provenance"]
+        if prov.get("exchange_enabled") is False:
+            continue
+        stage_lex_nm = prov.get("l_ex_nm")
+        stage_dw_nm = prov.get("delta_w_nm")
+        if stage_lex_nm is None and stage_dw_nm is None:
+            stage_lex_nm, stage_dw_nm = _extract_characteristic_lengths_nm(
+                None,
+                None,
+                problem=stage_rec["problem"],
+                spec=explicit_req,
+            )
+        stage_h_body_nm = prov.get("h_max_body_nm")
+        if stage_h_body_nm is None:
+            stage_h_body_nm = _extract_body_hmax_nm(
+                None,
+                None,
+                problem=stage_rec["problem"],
+                discretization=prov.get("backend"),
+            )
+        _maybe_record_exchange_length_warning(
+            fidelity_checks,
+            stage_id=stage_rec["stage_id"],
+            h_max_body_nm=stage_h_body_nm,
+            l_ex_nm=stage_lex_nm,
+            delta_w_nm=stage_dw_nm,
+        )
 
     all_discs = {stage["provenance"]["backend"] for stage in stage_results}
     all_devs = {stage["provenance"]["device"] for stage in stage_results}

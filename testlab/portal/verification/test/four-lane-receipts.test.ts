@@ -400,5 +400,55 @@ describe("FullMagValid v4 4-lane GPU execution receipts & multi-stage provenance
     assert.equal(mumaxOracle.executionStatus, "completed");
     assert.equal(mumaxOracle.physicsVerdict, "passed");
     assert.equal(mumaxOracle.overallVerdict, "passed");
+
+    // fdm_multilayer matches cleanly and UNDER_RESOLVED_EXCHANGE_LENGTH sets fidelityStatus="warning" without failing executionStatus
+    const multilayerWithLexWarning = evaluateThreePartVerdict({
+      baseExecutionStatus: "completed",
+      basePhysicsVerdict: "passed",
+      requestedSpec: {
+        engine: "fullmag",
+        discretization: "fdm_multilayer",
+        device: "gpu",
+        precision: "single",
+        execution_mode: "strict",
+      },
+      resolvedSpec: {
+        engine: "fullmag",
+        discretization: "fdm_multilayer",
+        device: "gpu",
+        precision: "single",
+        fdm_precision_policy: "fullmag.fdm.cuda.precision.single_storage_fp64_reduction.v1",
+        execution_mode: "strict",
+      },
+      fidelityChecks: [
+        {
+          check_id: "UNDER_RESOLVED_EXCHANGE_LENGTH",
+          label: "Stage stage_1 magnetic body resolution vs min(l_ex, delta_w)",
+          expected: "h_max_body_nm <= 3.16228",
+          observed: { h_max_body_nm: 4.0, l_ex_nm: 5.686, delta_w_nm: 3.162 },
+          passed: false,
+          severity: "warning",
+        },
+      ],
+      stagesProvenance: [
+        {
+          stage_index: 1,
+          stage_id: "stage_1",
+          study_kind: "TimeEvolution",
+          discretization: "fdm_multilayer",
+          device: "gpu",
+          precision: "single",
+          execution_mode: "strict",
+          fallback_occurred: false,
+          fdm_gpu_receipt: makeFdmReceipt({
+            precision_contract: "single_storage_fp64_reduction.v1",
+          }),
+        },
+      ],
+    });
+    assert.equal(multilayerWithLexWarning.executionStatus, "completed");
+    assert.equal(multilayerWithLexWarning.fidelityStatus, "warning");
+    assert.equal(multilayerWithLexWarning.physicsVerdict, "passed");
+    assert.equal(multilayerWithLexWarning.overallVerdict, "passed");
   });
 });
