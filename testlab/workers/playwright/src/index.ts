@@ -660,3 +660,36 @@ export {
   type CommitInspectorStagedEditOptions,
   type PickViewport3DInput,
 } from "./stages/actions.js";
+export {
+  RECORDER_WIRE_PROTOCOL_VERSION,
+  type BackgroundTrackingMode,
+  type CapturedSealPointerDownPayload,
+  type CapturedViewportPickSnapshot,
+  type InjectedRecorderAgentConfig,
+  type ModelDriftAlertSnapshot,
+  type ObservedRecorderHttpActivity,
+  type RecorderLifecycleStatus,
+  type RecorderSessionSnapshot,
+  type RecorderWireCommand,
+  type RecorderWireEvent,
+  type RecorderWorkspaceStateBundle,
+  type SealActionKindHint,
+  type SealModifier,
+} from "./recorder/protocol.js";
+export {
+  buildInjectedRecorderAgentScript,
+  installRecorderAgentOnWindow,
+  type InstalledRecorderAgentHandle,
+} from "./recorder/injectedAgent.js";
+export {
+  coalesceSetupActions,
+  createOpenApiV2RecorderClient,
+  createPlaywrightTrustedClickBridge,
+  encodeFmsFixtureWithBase64Prefix,
+  FullmagRecorderSessionHost,
+  inferStageBarriers,
+  MAX_AUTO_SEED_FMS_BYTES,
+  type CreateOpenApiV2RecorderClientOptions,
+  type FullmagRecorderSessionHostOptions,
+  type RecorderOpenApiV2Client,
+} from "./recorder/sessionHost.js";
