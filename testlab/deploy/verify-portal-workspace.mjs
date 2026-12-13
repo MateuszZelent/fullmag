@@ -278,6 +278,7 @@ export async function verifyWorkspace(page, origin, show) {
 async function verifyManagementDialogs(page, show) {
   const width = page.viewportSize().width;
   const account = page.getByTestId("header-compact-menu-trigger");
+  let pendingComparison = false;
   const mutations = [];
   const fixture = async route => {
     const req = route.request();
@@ -297,9 +298,12 @@ async function verifyManagementDialogs(page, show) {
       installed_commit_sha: "1".repeat(40), remote_commit_sha: "2".repeat(40), installed_branch: "master",
       installed_built_at: "2026-10-10T00:00:00Z", remote_commit_title: "Update test portal",
       testlab_files_changed: ["testlab/portal/web/src/components/StudyVariantsCampaignTab.tsx"],
-      testlab_files_changed_total: 1, commits_behind: 1, update_reason: "Zmieniono kod portalu.",
+      testlab_files_changed_total: 1, commits_behind: 1,
+      update_reason: pendingComparison ? "Hub czeka na pełną listę zmian." : "Zmieniono kod portalu.",
       auto_update_enabled: true, auto_update_only_when_idle: true, queue_pending: 0, queue_running: 0,
-      updater_state: "rolled_back", last_error: "Nowa wersja nie przeszła testu startowego.",
+      updater_state: pendingComparison ? "idle" : "rolled_back",
+      diff_status: pendingComparison ? "unknown" : "ahead",
+      last_error: pendingComparison ? null : "Nowa wersja nie przeszła testu startowego.",
       log_tail: "Previous version restored",
     } } });
   };
@@ -340,6 +344,10 @@ async function verifyManagementDialogs(page, show) {
   await expect(page.getByRole("dialog", { name: "Zaktualizować Hub?" })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(update.getByTestId("hub-update-trigger-btn")).toBeFocused();
+  pendingComparison = true;
+  await update.getByRole("button", { name: "Odśwież", exact: true }).click();
+  await expect(update.getByRole("status")).toHaveText("Oczekiwanie na porównanie Git");
+  await expect(update.locator(".tl-update-files summary")).toContainText("Niepełna lista");
   await close(update);
   await page.unroute(endpoints, fixture);
   assert.deepEqual(mutations, []);

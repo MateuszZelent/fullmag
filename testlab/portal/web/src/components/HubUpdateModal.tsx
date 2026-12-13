@@ -85,11 +85,14 @@ function versionSummary(status: HubUpdateStatusSnapshot | null) {
     return { label: stateLabel(status.updater_state), tone: "danger" };
   }
   if (!status.supported) return { label: "Aktualizacja niedostępna", tone: "warn" };
+  if (status.diff_status === "unknown" && status.update_available) {
+    return { label: "Oczekiwanie na porównanie Git", tone: "warn" };
+  }
   if (status.update_available) return { label: "Dostępna aktualizacja", tone: "solver" };
   if (!status.installed_commit_sha || !status.remote_commit_sha || !status.diff_status || status.diff_status === "unknown") {
     return { label: "Brak porównania wersji", tone: "muted" };
   }
-  if (status.diff_status === "diverged" || status.diff_status === "ahead") {
+  if (status.diff_status !== "identical") {
     return { label: "Lokalna wersja różni się od zdalnej", tone: "warn" };
   }
   return { label: "Hub aktualny", tone: "ok" };
@@ -335,7 +338,10 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
 
                 {snapshot.testlab_files_changed.length > 0 ? (
                   <details className="tl-update-files">
-                    <summary>Zmienione pliki Hubu ({snapshot.testlab_files_changed_total})</summary>
+                    <summary>
+                      {snapshot.diff_status === "unknown" ? "Niepełna lista zmienionych plików Hubu" : "Zmienione pliki Hubu"}{" "}
+                      ({snapshot.testlab_files_changed_total})
+                    </summary>
                     <ul>
                       {snapshot.testlab_files_changed.map(f => <li key={f}><code>{f}</code></li>)}
                     </ul>

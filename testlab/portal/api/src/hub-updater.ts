@@ -185,6 +185,20 @@ export class HubUpdaterController {
     );
   }
 
+  // A partial GitHub comparison remains eligible for a full local comparison. This also
+  // works with older provisioners that publish snapshots but cannot handle fast RPC.
+  getPendingGitComparisons(): Array<{ base_sha: string; head_sha: string }> {
+    const head = this.store.getRemoteRef(this.config.targetBranch)?.commit_sha.toLowerCase();
+    if (!head) return [];
+    return [...new Set(this.getUpdateDiffBaseShas())]
+      .filter(base => {
+        if (base === head) return false;
+        const diff = this.store.getCommitDiff(base, head);
+        return !diff || diff.status === "unknown";
+      })
+      .map(base => ({ base_sha: base, head_sha: head }));
+  }
+
   readSettings(): HubUpdateSettings {
     const parsed = readJsonFileSafe<Partial<HubUpdateSettings>>(this.config.settingsFilePath);
     return {
@@ -283,7 +297,7 @@ export class HubUpdaterController {
         updateAvailable = onTargetBranch;
         autoUpdateEligible = false;
         updateReason = onTargetBranch
-          ? `Remote origin/${this.config.targetBranch} (${remoteSha.slice(0, 8)}) różni się od zainstalowanego (${installedSha.slice(0, 8)}), ale diff plików jest jeszcze pobierany.`
+          ? `Hub pobiera listę zmian między ${installedSha.slice(0, 8)} a origin/${this.config.targetBranch} (${remoteSha.slice(0, 8)}).`
           : `Hub działa z gałęzi roboczej '${build.branch}' (${installedSha.slice(0, 8)}). Auto-aktualizacja aktywuje się po scaleniu do '${this.config.targetBranch}'.`;
       } else {
         diffStatus = diff.status;
@@ -302,17 +316,17 @@ export class HubUpdaterController {
           if (impacted.length > 0) {
             updateAvailable = true;
             autoUpdateEligible = true;
-            updateReason = `Dostępna aktualizacja Hubu: ${diff.ahead_by} commit(ów) na origin/${this.config.targetBranch} zmieniło ${impacted.length} plik(ów) w testlab/.`;
+            updateReason = `Zmiany na origin/${this.config.targetBranch} obejmują pliki Hubu w katalogu testlab/.`;
           } else {
             updateAvailable = false;
             autoUpdateEligible = false;
             updateReason = `Nowe commity na origin/${this.config.targetBranch} (${diff.ahead_by}) nie dotyczą katalogu testlab/ — aktualizacja Hubu nie jest potrzebna.`;
           }
         } else {
-          // diff.status === "unknown" (e.g. >300 files truncated by GitHub compare)
+          // A partial list cannot establish whether the Hub should update.
           updateAvailable = true;
           autoUpdateEligible = false;
-          updateReason = `Wykryto dużą różnicę (${diff.ahead_by} commitów) na origin/${this.config.targetBranch} — kliknij ręczną aktualizację Hubu, aby pobrać najnowszą wersję.`;
+          updateReason = `Automatyczna aktualizacja czeka na pełną listę zmian na origin/${this.config.targetBranch}. Jeśli ten stan się utrzymuje, sprawdź połączenie stacji roboczej z Hubem i dostęp do repozytorium.`;
         }
       }
     }

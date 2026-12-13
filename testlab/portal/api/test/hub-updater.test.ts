@@ -343,6 +343,85 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
     }
   });
 
+  it("recovers both incomplete Hub comparisons through the provisioner before allowing an idle update", async () => {
+    const targetBranch = "release/hub";
+    const fx = createTestHubFixture({ targetBranch });
+    const server = createPortalServer({ store: fx.store, hubUpdater: fx.controller, provisionerToken: "fixture" });
+    try {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+      const snapshot = async (diffs: object[] = []) => {
+        const res = await fetch(origin + "/api/provisioner/remote-snapshot", {
+          method: "POST",
+          headers: { Authorization: "Bearer fixture", "Content-Type": "application/json" },
+          body: JSON.stringify({ diffs }),
+        });
+        assert.equal(res.status, 200);
+        return (await res.json() as { missing_diffs: { base_sha: string; head_sha: string }[] }).missing_diffs;
+      };
+      const installed = "a".repeat(40);
+      const rejected = "b".repeat(40);
+      const head = "c".repeat(40);
+      const master = "d".repeat(40);
+      writeFileSync(fx.buildFilePath, JSON.stringify({ commit_sha: installed, branch: targetBranch }));
+      writeFileSync(fx.statusFilePath, JSON.stringify({ state: "rolled_back", failed_target_sha: rejected }));
+      fx.controller.updateSettings({ auto_update_enabled: true });
+      for (const [ref_name, commit_sha] of [[targetBranch, head], ["master", master]]) {
+        fx.store.upsertRemoteRef({ ref_name, ref_kind: "branch", commit_sha, source: "github_api" });
+      }
+      const history = Array.from({ length: 15 }, (_, i) => ({
+        base_sha: i.toString(16).padStart(40, "0"), head_sha: master,
+      }));
+      fx.store.getMissingDiffPairs = () => history;
+      const pairs = [installed, rejected].map(base_sha => ({ base_sha, head_sha: head }));
+      assert.deepEqual(await snapshot(), [...pairs, ...history]);
+      const partial = Array.from({ length: 300 }, (_, i) => "docs/" + i + ".md");
+      for (const pair of pairs) {
+        fx.store.upsertCommitDiff({
+          ...pair, status: "unknown", ahead_by: 3, behind_by: 0, changed_files: partial, source: "github_api",
+        });
+      }
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
+      assert.deepEqual(await snapshot(), [...pairs, ...history]);
+      const complete = pairs.map(pair => ({
+        ...pair, status: "ahead", ahead_by: 3, behind_by: 0, changed_files: [...partial, "testlab/package.json"],
+      }));
+      assert.deepEqual(await snapshot([complete[0]]), [pairs[1], ...history]);
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
+      assert.deepEqual(await snapshot([complete[1]]), history);
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, true);
+      assert.deepEqual(fx.triggeredTasks, ["FullMagValid-Updater"]);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      fx.cleanup();
+    }
+  });
+
+  it("keeps a full Git comparison received during a truncated GitHub request", async () => {
+    const fx = createTestHubFixture();
+    try {
+      const base = "1".repeat(40);
+      const head = "2".repeat(40);
+      const sync = new GitHubRemoteSync({
+        store: fx.store,
+        config: { repo: "MateuszZelent/fullmag", token: "fixture", syncIntervalS: 60 },
+        fetchImpl: async () => {
+          fx.store.upsertCommitDiff({
+            base_sha: base, head_sha: head, status: "ahead", ahead_by: 3, behind_by: 0,
+            changed_files: ["testlab/package.json"], source: "provisioner_git",
+          });
+          return Response.json({ status: "ahead", ahead_by: 3,
+            files: Array.from({ length: 300 }, (_, i) => ({ filename: "docs/" + i + ".md" })) });
+        },
+      });
+      const result = await sync.compareCommits(base, head);
+      assert.equal(result?.status, "ahead");
+      assert.equal(fx.store.getCommitDiff(base, head)?.source, "provisioner_git");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   it("does not automatically redeploy a rolled-back Hub after unrelated commits", async () => {
     const targetBranch = "release/hub";
     const fx = createTestHubFixture({ targetBranch });

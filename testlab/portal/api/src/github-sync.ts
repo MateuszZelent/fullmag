@@ -409,6 +409,11 @@ export class GitHubRemoteSync {
             data.status === "identical"
           ? data.status
           : "unknown";
+      // A provisioner may have supplied the complete result while the request was in flight.
+      if (status === "unknown") {
+        const current = this.store.getCommitDiff(base, head);
+        if (current && current.status !== "unknown") return current;
+      }
       return this.store.upsertCommitDiff({
         base_sha: base,
         head_sha: head,

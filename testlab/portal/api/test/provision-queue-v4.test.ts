@@ -346,6 +346,31 @@ describe("SQLite-persisted 4-lane provision_jobs queue, Hub restart survival & l
     }
   });
 
+  it("routes automatic Git comparisons only to a provisioner that supports fast RPC", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-rpc-selection-"));
+    const store = new TestLabStore({ dbPath: ":memory:", artifactsDir: dir });
+    try {
+      const compare = () => portalApi.dispatchFastRpcToProvisioner(store, {
+        rpcKind: "git_diff_files", payload: { base_sha: "a".repeat(40), head_sha: "b".repeat(40) }, timeoutMs: 200,
+      });
+      store.upsertRunnerNode({ node_id: "legacy", capabilities: ["fullmag-checkout-provision"] });
+      await assert.rejects(compare, (err: unknown) => (err as { code?: string }).code === "PROVISIONER_OFFLINE");
+      store.upsertRunnerNode({ node_id: "v4", capabilities: ["fast-rpc"] });
+      store.upsertRunnerNode({ node_id: "legacy", capabilities: ["fullmag-checkout-provision"] });
+      const result = compare();
+      const job = store.claimNextProvisionJob({ node_id: "v4", lanes: ["fast_rpc"], claimed_by: "v4" });
+      if (job) {
+        store.completeProvisionJob({
+          job_id: job.job_id, claimed_by: "v4", status: "completed", result: { changed_files: ["testlab/package.json"] },
+        });
+      }
+      assert.deepEqual((await result).changed_files, ["testlab/package.json"]);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("dispatches fast_rpc (translate_mx3 & git_diff_files) via dispatchFastRpcToProvisioner and enforces timeout", async () => {
     assert.equal(typeof portalApi.dispatchFastRpcToProvisioner, "function");
     const dispatchFastRpcToProvisioner = portalApi.dispatchFastRpcToProvisioner;

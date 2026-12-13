@@ -12250,26 +12250,28 @@ export class TestLabStore {
     const remoteRef = this.getRemoteRef(refName);
     if (!remoteRef) return [];
     const headSha = remoteRef.commit_sha.toLowerCase();
+    // Only the primary key is needed here. A cached comparison may hold thousands of file paths.
     const rows = this.db
       .prepare(
-        `SELECT DISTINCT executed_commit_sha
-           FROM lab_runs
-          WHERE status = 'completed'
-            AND verdict IN ('passed', 'failed')
-            AND target_dirty = 0
-            AND commit_mismatch = 0
-            AND executed_commit_sha IS NOT NULL`,
+        `WITH bases AS (
+           SELECT DISTINCT lower(trim(executed_commit_sha)) AS base_sha
+             FROM lab_runs
+            WHERE status = 'completed'
+              AND verdict IN ('passed', 'failed')
+              AND target_dirty = 0
+              AND commit_mismatch = 0
+              AND executed_commit_sha IS NOT NULL
+         )
+         SELECT base_sha FROM bases
+          WHERE base_sha <> ?
+            AND NOT EXISTS (
+              SELECT 1 FROM commit_diffs d WHERE d.base_sha = bases.base_sha AND d.head_sha = ?
+            )`,
       )
-      .all() as Array<{ executed_commit_sha: string }>;
-    const missing: Array<{ base_sha: string; head_sha: string }> = [];
-    for (const r of rows) {
-      const base = r.executed_commit_sha.trim().toLowerCase();
-      if (!COMMIT_SHA_RE.test(base) || base === headSha) continue;
-      if (!this.getCommitDiff(base, headSha)) {
-        missing.push({ base_sha: base, head_sha: headSha });
-      }
-    }
-    return missing;
+      .all(headSha, headSha) as Array<{ base_sha: string }>;
+    return rows
+      .filter(row => COMMIT_SHA_RE.test(row.base_sha))
+      .map(row => ({ base_sha: row.base_sha, head_sha: headSha }));
   }
 
   private computeScenarioFreshness(

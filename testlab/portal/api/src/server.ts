@@ -224,12 +224,14 @@ export async function dispatchFastRpcToProvisioner(
   const explicitNodeId =
     typeof options.nodeId === "string" && options.nodeId.trim().length > 0 ? options.nodeId.trim() : null;
   const targetNodeId =
-    explicitNodeId ?? store.listRunnerNodes().find((n) => n.status === "online")?.node_id ?? null;
+    explicitNodeId ??
+    store.listRunnerNodes().find((n) => n.status === "online" && n.capabilities.includes("fast-rpc"))?.node_id ??
+    null;
   if (!targetNodeId) {
     throw new TestLabError(
       503,
       "PROVISIONER_OFFLINE",
-      "Brak aktywnego węzła provisionera do obsługi wywołania fast_rpc.",
+      "Żadna z połączonych stacji nie zgłasza obsługi fast RPC.",
     );
   }
 
@@ -1527,31 +1529,18 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 source: "provisioner_git",
               });
             }
-            const missingDiffs = [...store.getMissingDiffPairs("master")];
-            const installedHubSha = hubUpdater.getInstalledCommitSha();
-            const masterRef = store.getRemoteRef("master");
-            if (
-              installedHubSha &&
-              masterRef &&
-              installedHubSha !== masterRef.commit_sha.toLowerCase() &&
-              !store.getCommitDiff(installedHubSha, masterRef.commit_sha) &&
-              !missingDiffs.some(
-                (p) =>
-                  p.base_sha === installedHubSha &&
-                  p.head_sha === masterRef.commit_sha.toLowerCase(),
-              )
-            ) {
-              missingDiffs.unshift({
-                base_sha: installedHubSha,
-                head_sha: masterRef.commit_sha.toLowerCase(),
-              });
-            }
+            // The agent takes only the first ten pairs. Keep both Hub comparisons ahead
+            // of scenario history, including when a partial GitHub response is cached.
+            const hubDiffs = hubUpdater.getPendingGitComparisons();
+            const history = store.getMissingDiffPairs("master").filter(pair =>
+              !hubDiffs.some(hub => hub.base_sha === pair.base_sha && hub.head_sha === pair.head_sha),
+            );
             sendJson(res, 200, {
               ok: true,
               refs_upserted: refsUpserted,
               refs_changed: batchRes.changed,
               diffs_upserted: diffsUpserted,
-              missing_diffs: missingDiffs,
+              missing_diffs: [...hubDiffs, ...history],
             });
             return;
           }
