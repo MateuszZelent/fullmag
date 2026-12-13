@@ -14,6 +14,7 @@ import type {
   RenderedVariantJobPreview,
   RenderVariantsRequest,
   ScenarioRecord,
+  SolverDevice,
   SolverEngineKind,
   StudyCheckoutTrendsResponse,
   StudyResultsComparisonResponse,
@@ -1261,4 +1262,93 @@ export function createMx3TranslationScope() {
     },
     invalidate() { revision += 1; },
   };
+}
+
+export interface RunDeviceSnapshot {
+  readonly device?: SolverDevice | null;
+  readonly confirmed_gpu_model?: string | null;
+  readonly confirmed_gpu_uuid?: string | null;
+  readonly allocated_gpu_uuid?: string | null;
+  readonly gpu_model?: string | null;
+  readonly vram_peak_bytes?: number | null;
+  readonly requested_solver_spec?: { readonly device?: SolverDevice | null } | null;
+  readonly resolved_solver_spec?: {
+    readonly device?: SolverDevice | null;
+    readonly gpu_model?: string | null;
+    readonly gpu_name?: string | null;
+  } | null;
+}
+
+export interface AttemptDeviceSnapshot {
+  readonly device?: SolverDevice | null;
+  readonly confirmed_gpu_model?: string | null;
+  readonly confirmed_gpu_uuid?: string | null;
+  readonly allocated_gpu_uuid?: string | null;
+  readonly requested_solver_spec?: { readonly device?: SolverDevice | null } | null;
+  readonly resolved_solver_spec?: {
+    readonly device?: SolverDevice | null;
+    readonly gpu_model?: string | null;
+    readonly gpu_name?: string | null;
+  } | null;
+  readonly telemetry?: {
+    readonly vram_peak_bytes?: number | null;
+  } | null;
+}
+
+export function resolveEffectiveRunDevice(
+  run: RunDeviceSnapshot | null | undefined,
+  attempt?: AttemptDeviceSnapshot | null,
+): { device: "cpu" | "gpu"; gpuLabel: string | null } {
+  const resolvedSpec = attempt?.resolved_solver_spec ?? run?.resolved_solver_spec ?? null;
+  const requestedSpec = attempt?.requested_solver_spec ?? run?.requested_solver_spec ?? null;
+  const explicitDevice =
+    resolvedSpec?.device ??
+    attempt?.device ??
+    run?.device ??
+    requestedSpec?.device ??
+    null;
+  const vramPeakBytes = attempt?.telemetry?.vram_peak_bytes ?? run?.vram_peak_bytes ?? 0;
+  const hasGpuEvidence = Boolean(
+    attempt?.confirmed_gpu_model ||
+      run?.confirmed_gpu_model ||
+      attempt?.confirmed_gpu_uuid ||
+      attempt?.allocated_gpu_uuid ||
+      run?.confirmed_gpu_uuid ||
+      run?.allocated_gpu_uuid,
+  );
+  const device: "cpu" | "gpu" =
+    explicitDevice === "cpu" || explicitDevice === "gpu"
+      ? explicitDevice
+      : (vramPeakBytes ?? 0) > 0 || hasGpuEvidence
+        ? "gpu"
+        : "cpu";
+
+  if (device === "cpu") {
+    return { device: "cpu", gpuLabel: null };
+  }
+
+  for (const candidate of [
+    attempt?.confirmed_gpu_model,
+    run?.confirmed_gpu_model,
+    resolvedSpec?.gpu_model,
+    resolvedSpec?.gpu_name,
+    run?.gpu_model,
+  ]) {
+    const trimmed = typeof candidate === "string" ? candidate.trim() : "";
+    if (trimmed && !/^(?:GPU-|MIG-)/i.test(trimmed)) {
+      return { device: "gpu", gpuLabel: trimmed };
+    }
+  }
+  return { device: "gpu", gpuLabel: null };
+}
+
+export function formatCheckoutGroupBadge(groupKey: string | null | undefined): string {
+  const clean = (groupKey ?? "").trim().replace(/\.+$/, "");
+  if (!clean) return "—";
+  if (/^run:/i.test(clean)) {
+    const runId = clean.replace(/^(?:run:)+/i, "").trim();
+    if (!runId) return "—";
+    return runId.length > 14 ? `${runId.slice(0, 14)}…` : runId;
+  }
+  return clean.slice(0, 8);
 }

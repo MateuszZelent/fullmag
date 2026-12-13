@@ -2,11 +2,12 @@ import { AlertTriangle, CheckCircle2, CircleAlert, Info, X } from "lucide-react"
 import { useCallback, useEffect, useState } from "react";
 
 export type NoticeTone = "ok" | "warn" | "info" | "danger";
-interface Message {
+export interface BannerNoticeMessage {
   readonly tone: NoticeTone;
   readonly text: string;
   readonly retry?: () => void;
 }
+type Message = BannerNoticeMessage;
 
 export function usePortalNotice() {
   const [notice, setNotice] = useState<Message | null>(null);

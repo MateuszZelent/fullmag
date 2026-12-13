@@ -536,7 +536,12 @@ export function App() {
       const seq = ++detailRequestSeqRef.current;
       setDetailPending(true);
       try {
-        const draft = await loadDraftFromVersion(selectedVersionObj, selectedScenario.author, testlabApi.readVersionFile);
+        const draft = await loadDraftFromVersion(
+          selectedVersionObj,
+          selectedScenario.author,
+          testlabApi.readVersionFile,
+          testlabApi.listVersionFiles,
+        );
         if (seq !== detailRequestSeqRef.current) return;
         resetEditor();
         setEditingScenarioId(selectedScenario.scenario_id);
@@ -1585,6 +1590,7 @@ export function App() {
         }
         targetRevision={targetRevision}
         checkouts={checkouts}
+        environments={environments}
         onCancel={cancelDraft}
         onDirtyChange={setPlanDirty}
         onBusyChange={setPlanBusy}
@@ -1606,7 +1612,9 @@ export function App() {
       />
     ) : centerTab === "matrix" ? (
       <RegressionMatrixView
+        freshnessSummary={initialPortalLoaded ? freshnessSummary : null}
         catalogCounts={initialPortalLoaded ? freshnessSummary : null}
+        scenarios={initialPortalLoaded ? scenarios : undefined}
         remoteStatus={remoteStatus}
         syncingRemote={syncingRemote}
         rerunningImpacted={rerunningImpacted}

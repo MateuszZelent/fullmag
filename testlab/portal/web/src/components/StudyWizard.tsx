@@ -3,7 +3,7 @@ import {
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
-  ComparisonCampaignRecord, Mx3TranslateResponse, ProvisionerCheckoutInfo, ScenarioDetailRecord,
+  ComparisonCampaignRecord, EnvironmentRecord, Mx3TranslateResponse, ProvisionerCheckoutInfo, ScenarioDetailRecord,
   ScenarioDraftInput, StudySourceKind,
 } from "@testlab/contracts";
 
@@ -35,6 +35,7 @@ export interface StudyWizardProps extends StudyChangeEvents {
   readonly targetRevision: TargetRevisionSelection;
   readonly revisionControls: React.ReactNode;
   readonly checkouts: readonly ProvisionerCheckoutInfo[];
+  readonly environments?: readonly EnvironmentRecord[];
   readonly onCancel: () => void;
   readonly onCreated: (scenario: ScenarioDetailRecord, campaign: ComparisonCampaignRecord | null, versionId: string) => void;
 }
@@ -466,7 +467,7 @@ export function StudyWizard(props: StudyWizardProps) {
                 <summary>Wybierz rewizję do uruchomienia</summary>
                 {props.revisionControls}
               </details>
-              <StudyPlanQueue prefix="wizard" planner={planner} revision={revision} />
+              <StudyPlanQueue prefix="wizard" planner={planner} revision={revision} environments={props.environments} />
             </>
           )}
         </div>

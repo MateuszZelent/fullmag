@@ -3001,6 +3001,19 @@ export class TestLabStore {
       input.package_files,
     );
     const isCandidatePublish = input.publish_candidate === true;
+    const requestedBaseVersionId =
+      typeof input.base_version_id === "string" && input.base_version_id.trim().length > 0
+        ? input.base_version_id.trim()
+        : null;
+    const resolvedBaseVersion = requestedBaseVersionId
+      ? (existingScenario.versions.find((v) => v.version_id === requestedBaseVersionId) ?? null)
+      : existingScenario.latest_version;
+    if (requestedBaseVersionId && !resolvedBaseVersion) {
+      throw new ValidationError(
+        `Nie znaleziono wersji bazowej '${requestedBaseVersionId}' w scenariuszu '${scenarioId}'.`,
+      );
+    }
+    const baseForDefaults = resolvedBaseVersion ?? existingScenario.latest_version;
     // Editing metadata may omit the package. Explicit bundles (including {}),
     // candidate publications and catalog snapshots remain complete replacements.
     const inheritFiles = input.package_files == null && !isCandidatePublish && !input.catalog_managed;
@@ -3018,10 +3031,10 @@ export class TestLabStore {
         : (existingScenario.study_family ?? null);
     const defaultVariants = Array.isArray(input.default_variants)
       ? input.default_variants
-      : (existingScenario.latest_version.default_variants ?? []);
+      : (baseForDefaults.default_variants ?? []);
     const fidelityDiagnostics = Array.isArray(input.fidelity_diagnostics)
       ? input.fidelity_diagnostics
-      : (existingScenario.latest_version.fidelity_diagnostics ?? []);
+      : (baseForDefaults.fidelity_diagnostics ?? []);
     const key = idempotencyKey && idempotencyKey.trim().length > 0 ? idempotencyKey.trim() : null;
     const sourceCommit =
       typeof input.source_commit === "string" && input.source_commit.trim().length > 0
@@ -3038,6 +3051,7 @@ export class TestLabStore {
       author,
       extraFiles: suppliedFiles,
       ...(inheritFiles ? { inheritFiles } : {}),
+      ...(requestedBaseVersionId ? { base_version_id: requestedBaseVersionId } : {}),
       isCandidatePublish,
       source_commit: sourceCommit,
       authoring_session_id: authoringSessionId,
@@ -3073,7 +3087,7 @@ export class TestLabStore {
 
     let extraFiles = suppliedFiles;
     if (inheritFiles) {
-      const files = this.verifiedSnapshotFiles(existingScenario.latest_version);
+      const files = this.verifiedSnapshotFiles(baseForDefaults);
       if (!files) {
         throw new ValidationError("Nie można odtworzyć pełnego pakietu poprzedniej wersji. Prześlij komplet plików.");
       }
@@ -14018,7 +14032,7 @@ export class TestLabStore {
     scenario: Pick<
       ScenarioRecord,
       "scenario_id" | "product_area" | "watch_paths" | "active_version_id" | "latest_version_id"
-    >,
+    > & { readonly execution_adapter?: ExecutionAdapter },
     refName: string,
     remoteRef: RemoteRefRecord | null,
     diffCache?: Map<string, CommitDiffRecord | null>,
@@ -14032,6 +14046,7 @@ export class TestLabStore {
           WHERE scenario_id = ?
             AND status = 'completed'
             AND verdict IN ('passed', 'failed')
+            AND (solver_engine IS NOT 'mumax3' OR ? = 'mumax3_oracle')
             AND target_dirty = 0
             AND commit_mismatch = 0
             AND executed_commit_sha IS NOT NULL
@@ -14043,7 +14058,12 @@ export class TestLabStore {
             created_at DESC
           LIMIT 1`,
       )
-      .get(scenario.scenario_id, refName, refName) as
+      .get(
+        scenario.scenario_id,
+        scenario.execution_adapter ?? "fullmag_solver",
+        refName,
+        refName,
+      ) as
       | {
           lab_run_id: string;
           verdict: Verdict;
@@ -14172,6 +14192,7 @@ export class TestLabStore {
       (row.resolved_solver_spec_json && !resolved);
     return JSON.stringify([
       COMMIT_SHA_RE.test(ref) ? null : ref, row.environment_id, row.requested_profile,
+      request?.variant_id ?? null,
       row.resolved_lane ?? row.requested_lane, row.solver_engine, row.discretization, row.device, row.precision,
       canonicalSolverSpecHash(request), canonicalSolverSpecHash(resolved, resolved?.script_sha256),
       resolved?.fdm_precision_policy, isolated ? row.lab_run_id : null,
@@ -14456,31 +14477,58 @@ export class TestLabStore {
       params.push(lane, lane);
     }
 
-    // Read newest first, keeping the latest result per commit of one series.
-    // Other campaigns must not exhaust a fixed page before its last pass.
+    // Read newest first, grouping by (variant_id, resolved_lane, ...) series and keeping
+    // the latest result per commit in each series so sibling passing lanes never mask a regression.
     const rows = this.db.prepare(
       `SELECT * FROM lab_runs WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC, rowid DESC`,
     ).iterate(...params);
-    const seen = new Set<string>();
-    let seriesKey: string | null = null;
-    let newest: Record<string, unknown> | undefined;
-    let earliestFailure: Record<string, unknown> | undefined;
-    let previousPass: Record<string, unknown> | undefined;
+    interface SeriesRegressionTrack {
+      readonly seen: Set<string>;
+      readonly newest: Record<string, unknown>;
+      earliestFailure?: Record<string, unknown>;
+      previousPass?: Record<string, unknown>;
+      closed: boolean;
+    }
+    const bySeries = new Map<string, SeriesRegressionTrack>();
     for (const row of rows) {
       const key = this.regressionSeriesKey(row);
-      if (!key || (seriesKey !== null && key !== seriesKey)) continue;
+      if (!key) continue;
       const commit = String(row.executed_commit_sha || row.target_commit || "").toLowerCase();
-      if (newest && (!COMMIT_SHA_RE.test(commit) || seen.has(commit))) continue;
-      seen.add(commit);
-      seriesKey = key;
-      newest ??= row;
-      if (row.verdict === "passed") {
-        previousPass = row;
-        break;
+      let track = bySeries.get(key);
+      if (!track) {
+        const seen = new Set<string>([commit]);
+        if (row.verdict === "passed") {
+          track = { seen, newest: row, previousPass: row, closed: true };
+        } else {
+          track = {
+            seen,
+            newest: row,
+            earliestFailure: row,
+            closed: !COMMIT_SHA_RE.test(commit),
+          };
+        }
+        bySeries.set(key, track);
+        continue;
       }
-      earliestFailure = row;
-      if (!COMMIT_SHA_RE.test(commit)) break;
+      if (track.closed) continue;
+      if (!COMMIT_SHA_RE.test(commit) || track.seen.has(commit)) continue;
+      track.seen.add(commit);
+      if (row.verdict === "passed") {
+        track.previousPass = row;
+        track.closed = true;
+      } else {
+        track.earliestFailure = row;
+      }
     }
+
+    const tracks = [...bySeries.values()];
+    const chosen =
+      tracks.find((t) => t.newest.verdict !== "passed" && t.previousPass !== undefined) ??
+      tracks.find((t) => t.newest.verdict !== "passed") ??
+      tracks[0];
+    const newest = chosen?.newest;
+    const earliestFailure = chosen?.earliestFailure;
+    const previousPass = chosen?.previousPass;
     if (!newest) {
       return {
         scenario_id: scenarioId,
@@ -14647,11 +14695,29 @@ export class TestLabStore {
     }
 
     const scenarioSet = new Set(scenarios.map((s) => s.scenario_id));
+    const oracleOnlyScenarios = new Set(
+      scenarios
+        .filter((s) => s.execution_adapter === "mumax3_oracle")
+        .map((s) => s.scenario_id),
+    );
     const cellLookup = new Map<string, Map<string, RegressionMatrixCell>>();
+    const seenVariantLanesByCell = new Map<string, Set<string>>();
+    const isFailingMatrixVerdict = (v: Verdict | null) =>
+      v === "failed" || v === "infra_error" || v === "timed_out";
 
     for (const r of rawRuns) {
       const sid = String(r.scenario_id);
       if (!scenarioSet.has(sid)) continue;
+      const reqSpec = parseJsonObjectSafe<SolverExecutionSpec>(r.requested_solver_spec_json);
+      const resSpec = parseJsonObjectSafe<ResolvedSolverSpec>(r.resolved_solver_spec_json);
+      if (!oracleOnlyScenarios.has(sid)) {
+        const isMumaxOracle =
+          r.solver_engine === "mumax3" ||
+          reqSpec?.engine === "mumax3" ||
+          resSpec?.engine === "mumax3" ||
+          /mumax3/i.test(String(r.requested_profile ?? ""));
+        if (isMumaxOracle) continue;
+      }
       const sha = String(r.executed_commit_sha ?? r.target_commit ?? "").trim().toLowerCase();
       if (!sha) continue;
 
@@ -14683,26 +14749,46 @@ export class TestLabStore {
         scCells = new Map();
         cellLookup.set(sid, scCells);
       }
-      // Keep newest run per (scenario, commit)
-      if (!scCells.has(sha)) {
-        scCells.set(sha, {
-          lab_run_id: String(r.lab_run_id),
-          verdict: r.verdict === null ? null : (r.verdict as Verdict),
-          status: r.status as RegressionMatrixCell["status"],
-          version_id: String(r.version_id),
-          provenance_completeness:
-            r.provenance_completeness === "verified" ||
-            r.provenance_completeness === "incomplete_snapshot"
-              ? r.provenance_completeness
-              : "legacy",
-          target_dirty: Boolean(Number(r.target_dirty ?? 0)),
-          resolved_lane: isExecutionLane(r.resolved_lane) ? r.resolved_lane : null,
-          external_job_url:
-            r.external_job_url === null || r.external_job_url === undefined
-              ? null
-              : String(r.external_job_url),
-          created_at: String(r.created_at),
-        });
+      const cellId = `${sid}::${sha}`;
+      let seenLanes = seenVariantLanesByCell.get(cellId);
+      if (!seenLanes) {
+        seenLanes = new Set();
+        seenVariantLanesByCell.set(cellId, seenLanes);
+      }
+      const variantLaneKey = JSON.stringify([
+        reqSpec?.variant_id ?? null,
+        r.resolved_lane ?? r.requested_lane ?? null,
+      ]);
+      if (seenLanes.has(variantLaneKey)) continue;
+      seenLanes.add(variantLaneKey);
+
+      const candidateCell: RegressionMatrixCell = {
+        lab_run_id: String(r.lab_run_id),
+        verdict: r.verdict === null ? null : (r.verdict as Verdict),
+        status: r.status as RegressionMatrixCell["status"],
+        version_id: String(r.version_id),
+        provenance_completeness:
+          r.provenance_completeness === "verified" ||
+          r.provenance_completeness === "incomplete_snapshot"
+            ? r.provenance_completeness
+            : "legacy",
+        target_dirty: Boolean(Number(r.target_dirty ?? 0)),
+        resolved_lane: isExecutionLane(r.resolved_lane) ? r.resolved_lane : null,
+        external_job_url:
+          r.external_job_url === null || r.external_job_url === undefined
+            ? null
+            : String(r.external_job_url),
+        created_at: String(r.created_at),
+      };
+
+      const existingCell = scCells.get(sha);
+      if (!existingCell) {
+        scCells.set(sha, candidateCell);
+      } else if (
+        !isFailingMatrixVerdict(existingCell.verdict) &&
+        isFailingMatrixVerdict(candidateCell.verdict)
+      ) {
+        scCells.set(sha, candidateCell);
       }
     }
 
@@ -15179,7 +15265,11 @@ export class TestLabStore {
     const discretization: SolverDiscretization | null =
       params.resolvedSpec?.discretization ?? params.requestedSpec?.discretization ?? null;
     const device: SolverDevice =
-      params.resolvedSpec?.device ?? params.requestedSpec?.device ?? "cpu";
+      params.resolvedSpec?.device ??
+      params.requestedSpec?.device ??
+      ((params.vramPeakBytes ?? 0) > 0 || Boolean(params.gpuUuid || params.gpuModel || params.gpuLabel)
+        ? "gpu"
+        : "cpu");
     const precision: SolverPrecision =
       params.resolvedSpec?.precision ?? params.requestedSpec?.precision ?? "double";
     const variantLabel =
@@ -18994,9 +19084,18 @@ export class TestLabStore {
     const legacy = run.attempts.length <= 1 ? run : null;
     const resolved = attempt?.resolved_solver_spec ?? legacy?.resolved_solver_spec ?? null;
     const request = attempt?.requested_solver_spec ?? run.requested_solver_spec;
-    const gpuUuid = attempt?.confirmed_gpu_uuid ?? legacy?.confirmed_gpu_uuid ?? null;
+    const gpuUuid =
+      attempt?.confirmed_gpu_uuid ??
+      legacy?.confirmed_gpu_uuid ??
+      attempt?.allocated_gpu_uuid ??
+      legacy?.allocated_gpu_uuid ??
+      null;
     const gpuModel = reportedGpuModel(resolved, attempt?.confirmed_gpu_model ?? legacy?.confirmed_gpu_model);
-    const device = resolved?.device ?? (isRealGpuUuid(gpuUuid) ? "gpu" : null);
+    const device =
+      resolved?.device ??
+      attempt?.device ??
+      legacy?.device ??
+      (isRealGpuUuid(gpuUuid) || gpuModel ? "gpu" : null);
     return {
       request, resolved, device,
       precision: resolved?.precision ?? null,

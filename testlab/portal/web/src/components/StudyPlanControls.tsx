@@ -267,12 +267,17 @@ export function StudyPlanControls({ prefix, planner }: PlannerProps) {
           </select>
           <p className="tl-plan-help" id={`${prefix}-integrator-hint`}>Zmiana obejmuje wszystkie generowane skrypty Fullmaga.</p>
         </div>
+        {counts && (
+          <p className="tl-plan-help" data-testid={`${prefix}-planner-block-summary`}>
+            Wybrane i zablokowane · {counts.blocked} · Niedostępne w katalogu · {counts.disabled.length}
+          </p>
+        )}
         {counts && counts.blocked > 0 && (
           <p className="tl-plan-issue">Wybrane i zablokowane · {counts.blocked}. Przyczyny znajdziesz w planie kampanii.</p>
         )}
         {counts && counts.disabled.length > 0 && (
           <details className="tl-plan-details" data-testid={`${prefix}-locked-capabilities`}>
-            <summary>Niedostępne w całym katalogu · {counts.disabled.length}</summary>
+            <summary>Niedostępne w katalogu · {counts.disabled.length}</summary>
             <ul>{counts.disabled.map(cell => <li key={cell.cell_id}><strong>{cell.label}</strong> {cell.reason}</li>)}</ul>
           </details>
         )}

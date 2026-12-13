@@ -18,11 +18,13 @@ import {
   drawSeriesLine,
   fidelityStatusLabel,
   formatBytes,
+  formatCheckoutGroupBadge,
   formatDurationMs,
   formatScientific,
   isInverseSweepParam,
   matchesCampaignResult,
   physicsVerdictLabel,
+  resolveEffectiveRunDevice,
   sampleTrajectoryAtX,
 } from "../model/v3Helpers";
 
@@ -702,7 +704,38 @@ function CampaignResults(props: ConvergenceChartsViewProps) {
                       {comparison.channels.map((ch, idx) => {
                         const fid = fidelityStatusLabel(ch.fidelity_status);
                         const phys = physicsVerdictLabel(ch.physics_verdict);
-                        const device = describeDevice(ch.device, ch.requested_device, ch.gpu_model);
+                        const hasGpuHint =
+                          ch.requested_device != null ||
+                          (ch.vram_peak_bytes ?? 0) > 0 ||
+                          Boolean(ch.gpu_model || ch.gpu_uuid);
+                        const resolvedRunDevice =
+                          ch.device != null
+                            ? { device: ch.device, gpuLabel: ch.gpu_model ?? null }
+                            : hasGpuHint
+                              ? resolveEffectiveRunDevice(
+                                  {
+                                    device: ch.device,
+                                    requested_solver_spec: ch.requested_device
+                                      ? { device: ch.requested_device }
+                                      : null,
+                                    resolved_solver_spec: ch.gpu_model
+                                      ? { gpu_model: ch.gpu_model }
+                                      : null,
+                                    confirmed_gpu_model: ch.gpu_model,
+                                    confirmed_gpu_uuid: ch.gpu_uuid,
+                                  },
+                                  {
+                                    telemetry: { vram_peak_bytes: ch.vram_peak_bytes },
+                                    confirmed_gpu_model: ch.gpu_model,
+                                    confirmed_gpu_uuid: ch.gpu_uuid,
+                                  },
+                                )
+                              : { device: null, gpuLabel: ch.gpu_model ?? null };
+                        const device = describeDevice(
+                          resolvedRunDevice.device,
+                          ch.requested_device,
+                          resolvedRunDevice.gpuLabel,
+                        );
                         const noMetrics = ch.delta_values.length === 0;
                         const isScalar = ch.y_values.length === 1;
                         const precision = ch.precision === "single" ? "FP32" : ch.precision === "double" ? "FP64" : null;
@@ -741,9 +774,9 @@ function CampaignResults(props: ConvergenceChartsViewProps) {
                               ) : null}
                               <div className="tl-result-detail">
                                 {ch.host_node_id ?? "Nieznany węzeł"}{" "}
-                                <code title={ch.commit_sha ?? undefined}>{formatCommitOrRunKey(ch.commit_sha)}</code>
+                                <code title={ch.commit_sha ?? undefined}>{formatCheckoutGroupBadge(ch.commit_sha) !== "—" ? formatCheckoutGroupBadge(ch.commit_sha) : formatCommitOrRunKey(ch.commit_sha)}</code>
                               </div>
-                              {ch.gpu_uuid && ch.device !== "cpu" ? (
+                              {ch.gpu_uuid && resolvedRunDevice.device !== "cpu" ? (
                                 <code className="tl-result-detail">{ch.gpu_uuid}</code>
                               ) : null}
                             </td>

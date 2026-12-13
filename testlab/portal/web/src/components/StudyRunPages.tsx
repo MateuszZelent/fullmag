@@ -20,7 +20,7 @@ export function StudyRunPages({ page }: { page: StudyRuns }) {
             <ChevronLeft size={16} aria-hidden="true" />
           </button>
           <span aria-live="polite">Strona {page.number}</span>
-          <button type="button" className="tl-icon-btn" title="Starsze próby" aria-label="Starsze próby"
+          <button type="button" className="tl-icon-btn" title="Załaduj starsze" aria-label="Załaduj starsze"
             disabled={page.pending || !page.hasNext} onClick={page.next}>
             <ChevronRight size={16} aria-hidden="true" />
           </button>
