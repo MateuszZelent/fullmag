@@ -47,7 +47,10 @@
       "sources": [
         "2A",
         "2B",
-        "2C"
+        "2C",
+        "cuda_cert",
+        "cuda_field",
+        "gpu_2a_oracle"
       ]
     },
     {
@@ -63,7 +66,9 @@
       "sources": [
         "2A",
         "2B",
-        "2C"
+        "2C",
+        "cuda_chart",
+        "matrix-free-uniform-regression"
       ]
     },
     {
@@ -89,7 +94,16 @@
       "sources": [
         "2A",
         "2B",
-        "2C"
+        "2C",
+        "cuda_hbm",
+        "cuda_newton",
+        "gpu_2a_test",
+        "gpu_2a_direction",
+        "gpu_cli_session",
+        "cuda_allocations",
+        "gpu_trace_check",
+        "matrix-free-uniform-probe",
+        "matrix-free-uniform-regression"
       ]
     },
     {
@@ -110,7 +124,13 @@
       ],
       "sources": [
         "2A",
-        "2C"
+        "2C",
+        "cuda_hbm",
+        "cuda_cert",
+        "gpu_2a_direction",
+        "gpu_2a_oracle",
+        "matrix-free-uniform-probe",
+        "gpu-full-larmor"
       ]
     },
     {
@@ -196,7 +216,13 @@
       ],
       "sources": [
         "hill",
-        "2C"
+        "2C",
+        "cuda_field",
+        "cuda_hill",
+        "gpu_cli_session",
+        "cuda_allocations",
+        "gpu_trace_check",
+        "gpu-full-larmor"
       ]
     }
   ],
@@ -676,6 +702,120 @@
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
       "symbol": "solve_floquet_hill",
       "responsibility": "Wzorzec obcięć i widma"
+    },
+    {
+      "id": "cuda_chart",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_chart.cuh",
+      "symbol": "void synthesize",
+      "responsibility": "Ruch na sferze i pochodne mapy Lamberta"
+    },
+    {
+      "id": "cuda_hbm",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_conservative.cuh",
+      "symbol": "void conservative_residual",
+      "responsibility": "Pełne równania zachowawcze i warunki fazy oraz działania"
+    },
+    {
+      "id": "cuda_cert",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_conservative.cuh",
+      "symbol": "void conservative_certificate",
+      "responsibility": "Działanie i niezależny defekt trójskładowy na przesuniętej siatce"
+    },
+    {
+      "id": "cuda_newton",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_newton.cuh",
+      "symbol": "void project_jacobian",
+      "responsibility": "Rzut kolumn jakobianu i faktoryzacja LU na CUDA"
+    },
+    {
+      "id": "cuda_field",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/orbit_field.cu",
+      "symbol": "evaluate_orbit_field_jvp_spin",
+      "responsibility": "Pochodna pola po wszystkich aktywnych węzłach"
+    },
+    {
+      "id": "cuda_hill",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu",
+      "symbol": "__global__ void build_hill_matrix_kernel",
+      "responsibility": "Zespolony operator Hilla w ruchomej bazie"
+    },
+    {
+      "id": "cuda_proof",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/workspace.cuh",
+      "symbol": "void mark_kernel",
+      "responsibility": "Licznik sprzętowy i jawne transfery CUDA"
+    },
+    {
+      "id": "gpu_abi",
+      "path": "native/include/fullmag_fem_nonlinear_gpu.h",
+      "symbol": "fullmag_fem_backend_solve_conservative_orbit_gpu_v1",
+      "responsibility": "Wersjonowane potwierdzenie wykonania w FP64"
+    },
+    {
+      "id": "cuda_artifacts",
+      "path": "crates/fullmag-runner/src/native_fem/nonlinear_gpu_execution.rs",
+      "symbol": "execution_json",
+      "responsibility": "Kontrola i serializacja potwierdzenia"
+    },
+    {
+      "id": "cuda_trace",
+      "path": "crates/fullmag-cli/src/stage_cuda_trace.rs",
+      "symbol": "StageCudaTrace",
+      "responsibility": "Opcjonalny zapis zdarzeń CUPTI dla etapu CLI"
+    },
+    {
+      "id": "gpu_2a_test",
+      "path": "backends/fem/tests/frequency_domain/gpu_harmonic_balance_contract.cpp",
+      "symbol": "void solve",
+      "responsibility": "Testy stożka, równika, zmiany działania i słabego pola"
+    },
+    {
+      "id": "gpu_2a_direction",
+      "path": "backends/fem/tests/frequency_domain/gpu_hbm_linearization.cu",
+      "symbol": "verify_gpu_hbm_linearization",
+      "responsibility": "Różnica centralna i wszystkie wiersze pochodnej w 2A"
+    },
+    {
+      "id": "gpu_2a_oracle",
+      "path": "examples/validation/check_fem_2a_larmor.py",
+      "symbol": "_physical_orbit_check",
+      "responsibility": "Niezależna kontrola z próbek i mas elementów P1"
+    },
+    {
+      "id": "gpu_cli_session",
+      "path": "scripts/docker_dev_mpi.py",
+      "symbol": "_save_session_input",
+      "responsibility": "Skrypt wejściowy i identyfikacja pojedynczej próby CLI"
+    },
+    {
+      "id": "cuda_allocations",
+      "path": "backends/fem/gpu/cuda/runtime/cuda_activity_trace.cpp",
+      "symbol": "const char *memory_space_field",
+      "responsibility": "Rozróżnienie alokacji CUDA na urządzeniu, hoście i w pamięci zarządzanej"
+    },
+    {
+      "id": "gpu_trace_check",
+      "path": "examples/validation/check_fem_nonlinear_cuda_trace.py",
+      "symbol": "check_stage",
+      "responsibility": "Porównanie sprzętowego śladu kerneli i transferów z licznikami solwera"
+    },
+    {
+      "id": "matrix-free-uniform-probe",
+      "path": "examples/validation/analyze_fem_2a_preconditioner.py",
+      "symbol": "class UniformTangent",
+      "responsibility": "Niezależna pochodna kierunkowa i porównanie preconditionerów GMRES dla przyjętej orbity jednorodnej."
+    },
+    {
+      "id": "matrix-free-uniform-regression",
+      "path": "packages/fullmag-py/tests/test_fem_2a_preconditioner.py",
+      "symbol": "test_exact_matrix_free_tangent_and_frozen_metric",
+      "responsibility": "Wpływ początku fazy i nierównych mas na kierunkową pochodną oraz residuum po rozwiązaniu."
+    },
+    {
+      "id": "gpu-full-larmor",
+      "path": "examples/validation/fem_floquet_larmor_full_gpu.py",
+      "symbol": "study",
+      "responsibility": "Pełne widmo 28 mnożników przy 14 aktywnych węzłach oraz próba obcięcia K=9 i K+1=10."
     }
   ],
   "public_api": {

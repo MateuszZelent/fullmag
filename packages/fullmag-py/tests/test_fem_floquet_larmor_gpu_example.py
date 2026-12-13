@@ -71,3 +71,30 @@ def test_gpu_larmor_example_requests_strict_fp64_and_explicit_exchange() -> None
     assert ast.dump(_normalized_for_comparison(cpu), include_attributes=False) == ast.dump(
         _normalized_for_comparison(gpu), include_attributes=False
     )
+
+
+def test_full_spectrum_only_changes_the_hill_band_and_requested_count() -> None:
+    import fullmag as fm
+
+    def stages(path: Path) -> list[dict]:
+        loaded = fm.load_problem_from_script(path, lightweight_assets=True)
+        studies = []
+        for stage in loaded.stages:
+            ir = stage.to_ir(
+                requested_backend="fem",
+                execution_mode="strict",
+                execution_precision="double",
+                include_geometry_assets=False,
+                script_source=loaded.script_source,
+            )
+            request = ir["problem_meta"]["runtime_metadata"]["runtime_selection"]
+            assert (request["backend"], request["device"]) == ("fem", "gpu")
+            assert (request["execution_precision"], request["execution_mode"]) == ("double", "strict")
+            studies.append(ir["study"])
+        return studies
+
+    orbit, hill = stages(EXAMPLES / "fem_floquet_larmor_stability_gpu.py")
+    full_orbit, full_hill = stages(EXAMPLES / "validation" / "fem_floquet_larmor_full_gpu.py")
+    assert orbit == full_orbit
+    assert (hill["hill_harmonics"], hill["num_exponents"]) == (3, 2)
+    assert full_hill == dict(hill, hill_harmonics=9, num_exponents=28)

@@ -87,6 +87,13 @@ pub(crate) fn resolve_fdm_engine_with_registry(
     })
 }
 
+pub(crate) fn is_nonlinear_fem_stage(plan: &FemPlanIR) -> bool {
+    matches!(
+        plan.time_stage.study_kind,
+        fullmag_ir::StudyKindIR::NonlinearDispersion | fullmag_ir::StudyKindIR::FloquetStability
+    )
+}
+
 pub(crate) fn resolve_fem_nonlinear_orbit_runtime(
     problem: &ProblemIR,
     registry: Option<&RuntimeRegistry>,
@@ -96,31 +103,74 @@ pub(crate) fn resolve_fem_nonlinear_orbit_runtime(
         fullmag_ir::StudyIR::FloquetStability { .. } => "Floquet stability",
         _ => "nonlinear orbit",
     };
-    let requested = effective_fem_device_request(problem);
-    if !matches!(requested.as_str(), "auto" | "cpu") {
+    let requested = crate::solver_runtime::selection::nonlinear_fem_device_request(problem)?;
+    let nonlinear_gpu_2a = matches!(&problem.study,
+        fullmag_ir::StudyIR::NonlinearDispersion { orbit, .. }
+            if orbit.method == fullmag_ir::NonlinearOrbitMethodIR::HbmS2
+                && orbit.regime == fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
+                && orbit.waveguide.is_none()
+                && orbit.driven_response.is_none()
+                && orbit.auto_oscillator.is_none());
+    let floquet_gpu_2a = matches!(&problem.study,
+        fullmag_ir::StudyIR::FloquetStability { stability, .. }
+            if stability.modulation_q_grid.as_slice() == &[[0.0; 3]]
+                && stability.orbit_method.is_none_or(|method|
+                    method == fullmag_ir::NonlinearOrbitMethodIR::HbmS2));
+    let gpu_requested = matches!(requested.as_str(), "gpu" | "cuda");
+    let gpu_supported = nonlinear_gpu_2a || floquet_gpu_2a;
+    if gpu_requested && !gpu_supported {
+        return Err(RunError {
+            message: if study == "dispersive NEP" {
+                "dispersive NEP is CPU-only; forced FEM GPU is unsupported; fallback=none".into()
+            } else {
+                format!(
+                    "FEM {study} forced GPU currently supports only finite conservative 2A HBM_S2 at Q=0; fallback=none"
+                )
+            },
+        });
+    }
+    if !gpu_requested && !matches!(requested.as_str(), "auto" | "cpu") {
         return Err(RunError {
             message: format!("FEM {study} does not support requested device '{requested}'"),
         });
     }
+    if gpu_requested
+        && (runtime_precision(problem) != "double"
+            || !crate::solver_runtime::selection::runtime_execution_mode_is_strict(problem))
+    {
+        return Err(RunError {
+            message: format!("FEM {study} forced GPU requires strict FP64 execution; fallback=none"),
+        });
+    }
+    let device = if gpu_requested { "gpu" } else { "cpu" };
     let entry = if let Some(registry) = registry {
-        Some(registry.resolve("fem", "cpu", "double").ok_or_else(|| RunError {
-            message: format!("no registered native FEM CPU FP64 runtime for the {study}"),
+        Some(registry.resolve("fem", device, "double").ok_or_else(|| RunError {
+            message: format!("no registered native FEM {device} FP64 runtime for the {study}"),
         })?)
     } else {
-        if !crate::native_fem::is_cpu_available() {
+        let available = if gpu_requested {
+            crate::native_fem::is_gpu_available()
+        } else {
+            crate::native_fem::is_cpu_available()
+        };
+        if !available {
             return Err(RunError {
-                message: format!("FEM {study} requires the native FEM CPU/PETSc runtime"),
+                message: format!("FEM {study} requires the native FEM {device}/PETSc runtime"),
             });
         }
         None
     };
     Ok(DispatchEngineResolution {
-        engine: DispatchEngine::Fem(FemEngine::CpuNative),
+        engine: DispatchEngine::Fem(if gpu_requested {
+            FemEngine::NativeGpu
+        } else {
+            FemEngine::CpuNative
+        }),
         fallback: None,
         runtime_family: entry.as_ref().map(|value| value.runtime_family.clone()),
         worker: entry.map(|value| value.worker),
         resolved_backend: "fem".into(),
-        resolved_device: "cpu".into(),
+        resolved_device: device.into(),
         resolved_precision: "double".into(),
         fem_crossover_decision: None,
     })
@@ -413,9 +463,7 @@ pub(crate) fn resolve_with_registry(
             BackendPlanIR::FdmMultilayer(_) => {
                 resolve_fdm_engine_with_registry(problem, registry, explicit_selection, None)
             }
-            BackendPlanIR::Fem(fem)
-                if fem.time_stage.study_kind == fullmag_ir::StudyKindIR::NonlinearDispersion =>
-            {
+            BackendPlanIR::Fem(fem) if crate::solver_runtime::registry::is_nonlinear_fem_stage(fem) => {
                 resolve_fem_nonlinear_orbit_runtime(problem, Some(registry))
             }
             BackendPlanIR::Fem(fem) => resolve_fem_engine_with_registry(
@@ -502,6 +550,9 @@ pub(crate) fn resolve_with_registry(
                     resolved_precision: runtime_precision(problem).to_string(),
                     fem_crossover_decision: None,
                 })
+            }
+            BackendPlanIR::Fem(fem) if crate::solver_runtime::registry::is_nonlinear_fem_stage(fem) => {
+                resolve_fem_nonlinear_orbit_runtime(problem, None)
             }
             BackendPlanIR::Fem(fem) => {
                 let resolution =

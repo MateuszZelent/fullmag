@@ -4231,6 +4231,18 @@ extern "C" {
         certificate: *mut fullmag_fem_conservative_orbit_certificate_v1,
     ) -> i32;
 
+    /// Strict FP64 CUDA path for a finite conservative periodic orbit. This
+    /// separate symbol prevents callers from accidentally treating the CPU
+    /// implementation behind the legacy v1 entry point as GPU execution.
+    pub fn fullmag_fem_backend_solve_conservative_orbit_gpu_v1(
+        handle: *mut fullmag_fem_backend,
+        request: *const fullmag_fem_conservative_orbit_request_v1,
+        out_m_xyz: *mut f64,
+        out_m_len: u64,
+        certificate: *mut fullmag_fem_conservative_orbit_certificate_v1,
+        receipt: *mut fullmag_fem_nonlinear_gpu_receipt_v1,
+    ) -> i32;
+
     pub fn fullmag_fem_backend_trace_autonomous_orbit_v1(
         handle: *mut fullmag_fem_backend,
         request: *const fullmag_fem_autonomous_orbit_request_v1,
@@ -4239,12 +4251,30 @@ extern "C" {
         summary: *mut fullmag_fem_autonomous_orbit_summary_v1,
     ) -> i32;
 
+    pub fn fullmag_fem_backend_trace_autonomous_orbit_gpu_v1(
+        handle: *mut fullmag_fem_backend,
+        request: *const fullmag_fem_autonomous_orbit_request_v1,
+        on_accepted_point: fullmag_fem_autonomous_orbit_accepted_point_fn_v1,
+        callback_user_data: *mut c_void,
+        summary: *mut fullmag_fem_autonomous_orbit_summary_v1,
+        receipt: *mut fullmag_fem_nonlinear_gpu_receipt_v1,
+    ) -> i32;
+
     pub fn fullmag_fem_backend_trace_driven_orbit_v1(
         handle: *mut fullmag_fem_backend,
         request: *const fullmag_fem_driven_orbit_request_v1,
         on_accepted_point: fullmag_fem_driven_orbit_accepted_point_fn_v1,
         callback_user_data: *mut c_void,
         summary: *mut fullmag_fem_driven_orbit_summary_v1,
+    ) -> i32;
+
+    pub fn fullmag_fem_backend_trace_driven_orbit_gpu_v1(
+        handle: *mut fullmag_fem_backend,
+        request: *const fullmag_fem_driven_orbit_request_v1,
+        on_accepted_point: fullmag_fem_driven_orbit_accepted_point_fn_v1,
+        callback_user_data: *mut c_void,
+        summary: *mut fullmag_fem_driven_orbit_summary_v1,
+        receipt: *mut fullmag_fem_nonlinear_gpu_receipt_v1,
     ) -> i32;
 
     pub fn fullmag_fem_backend_upload_magnetization_f64(
@@ -8321,6 +8351,92 @@ mod tests {
 
     #[test]
     #[rustfmt::skip]
+    fn nonlinear_gpu_receipt_and_six_gpu_entrypoints_have_stable_abi() {
+        use std::mem::{align_of, offset_of, size_of};
+        type Receipt = fullmag_fem_nonlinear_gpu_receipt_v1;
+
+        assert_eq!(FULLMAG_FEM_NONLINEAR_GPU_RECEIPT_ABI_V1, 1);
+        assert_eq!(size_of::<Receipt>(), 128);
+        assert_eq!(align_of::<Receipt>(), 8);
+        assert_eq!(offset_of!(Receipt, abi_version), 0);
+        assert_eq!(offset_of!(Receipt, struct_size), 4);
+        assert_eq!(offset_of!(Receipt, precision), 8);
+        assert_eq!(offset_of!(Receipt, compute_major), 12);
+        assert_eq!(offset_of!(Receipt, compute_minor), 16);
+        assert_eq!(offset_of!(Receipt, device_ordinal), 20);
+        assert_eq!(offset_of!(Receipt, device_uuid), 24);
+        assert_eq!(offset_of!(Receipt, kernel_count), 40);
+        assert_eq!(offset_of!(Receipt, linear_solve_count), 48);
+        assert_eq!(offset_of!(Receipt, h2d_bytes), 56);
+        assert_eq!(offset_of!(Receipt, d2h_bytes), 64);
+        assert_eq!(offset_of!(Receipt, peak_workspace_bytes), 72);
+        assert_eq!(offset_of!(Receipt, fallback_count), 80);
+        assert_eq!(offset_of!(Receipt, preparation_seconds), 88);
+        assert_eq!(offset_of!(Receipt, assembly_seconds), 96);
+        assert_eq!(offset_of!(Receipt, iteration_seconds), 104);
+        assert_eq!(offset_of!(Receipt, linear_solve_seconds), 112);
+        assert_eq!(offset_of!(Receipt, total_seconds), 120);
+
+        let _conservative: unsafe extern "C" fn(
+            *mut fullmag_fem_backend,
+            *const fullmag_fem_conservative_orbit_request_v1,
+            *mut f64,
+            u64,
+            *mut fullmag_fem_conservative_orbit_certificate_v1,
+            *mut Receipt,
+        ) -> i32 = fullmag_fem_backend_solve_conservative_orbit_gpu_v1;
+        let _driven: unsafe extern "C" fn(
+            *mut fullmag_fem_backend,
+            *const fullmag_fem_driven_orbit_request_v1,
+            fullmag_fem_driven_orbit_accepted_point_fn_v1,
+            *mut c_void,
+            *mut fullmag_fem_driven_orbit_summary_v1,
+            *mut Receipt,
+        ) -> i32 = fullmag_fem_backend_trace_driven_orbit_gpu_v1;
+        let _autonomous: unsafe extern "C" fn(
+            *mut fullmag_fem_backend,
+            *const fullmag_fem_autonomous_orbit_request_v1,
+            fullmag_fem_autonomous_orbit_accepted_point_fn_v1,
+            *mut c_void,
+            *mut fullmag_fem_autonomous_orbit_summary_v1,
+            *mut Receipt,
+        ) -> i32 = fullmag_fem_backend_trace_autonomous_orbit_gpu_v1;
+        let _hill: unsafe extern "C" fn(
+            *mut fullmag_fem_backend,
+            *const fullmag_fem_floquet_hill_request_v1,
+            *mut f64,
+            u64,
+            *mut f64,
+            u64,
+            *mut fullmag_fem_floquet_hill_certificate_v1,
+            *mut Receipt,
+        ) -> i32 = fullmag_fem_backend_solve_floquet_hill_gpu_v1;
+        let _dc_hill: unsafe extern "C" fn(
+            *mut fullmag_fem_backend,
+            *const fullmag_fem_floquet_hill_request_v1,
+            f64,
+            *mut f64,
+            u64,
+            *mut f64,
+            u64,
+            *mut fullmag_fem_floquet_hill_certificate_v1,
+            *mut Receipt,
+        ) -> i32 = fullmag_fem_backend_solve_dc_floquet_hill_gpu_v1;
+        let _periodic_hill: unsafe extern "C" fn(
+            *mut fullmag_fem_backend,
+            *const fullmag_fem_floquet_hill_request_v1,
+            *const f64,
+            *mut f64,
+            u64,
+            *mut f64,
+            u64,
+            *mut fullmag_fem_floquet_hill_certificate_v1,
+            *mut Receipt,
+        ) -> i32 = fullmag_fem_backend_solve_periodic_floquet_hill_gpu_v1;
+    }
+
+    #[test]
+    #[rustfmt::skip]
     fn demag_fem_bem_provenance_v1_has_stable_layout_and_symbol() {
         use std::mem::{align_of, offset_of, size_of};
 
@@ -9706,6 +9822,34 @@ pub const FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_CELL_BLOCH: u32 = 1 << 7;
 pub const FULLMAG_FEM_FLOQUET_HILL_CERT_PERIODIC_BLOCH_DEMAG: u32 = 1 << 8;
 pub const FULLMAG_FEM_FLOQUET_HILL_CERT_DC_TORQUE: u32 = 1 << 9;
 
+/// Device execution and cost receipt for the native nonlinear CUDA solvers.
+/// The counters attest kernels and linear solves from one solver call, while
+/// timings and transfer counts describe the corresponding stage.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct fullmag_fem_nonlinear_gpu_receipt_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub precision: u32,
+    pub compute_major: u32,
+    pub compute_minor: u32,
+    pub device_ordinal: i32,
+    pub device_uuid: [u8; 16],
+    pub kernel_count: u64,
+    pub linear_solve_count: u64,
+    pub h2d_bytes: u64,
+    pub d2h_bytes: u64,
+    pub peak_workspace_bytes: u64,
+    pub fallback_count: u64,
+    pub preparation_seconds: f64,
+    pub assembly_seconds: f64,
+    pub iteration_seconds: f64,
+    pub linear_solve_seconds: f64,
+    pub total_seconds: f64,
+}
+
+pub const FULLMAG_FEM_NONLINEAR_GPU_RECEIPT_ABI_V1: u32 = 1;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct fullmag_fem_floquet_hill_request_v1 {
@@ -9767,6 +9911,17 @@ extern "C" {
         certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
     ) -> i32;
 
+    pub fn fullmag_fem_backend_solve_floquet_hill_gpu_v1(
+        handle: *mut fullmag_fem_backend,
+        request: *const fullmag_fem_floquet_hill_request_v1,
+        out_mu_s_inv_ri: *mut f64,
+        out_mu_len: u64,
+        out_multiplier_ri: *mut f64,
+        out_multiplier_len: u64,
+        certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
+        receipt: *mut fullmag_fem_nonlinear_gpu_receipt_v1,
+    ) -> i32;
+
     pub fn fullmag_fem_backend_solve_dc_floquet_hill_v1(
         handle: *mut fullmag_fem_backend,
         request: *const fullmag_fem_floquet_hill_request_v1,
@@ -9777,6 +9932,18 @@ extern "C" {
         out_multiplier_len: u64,
         certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
     ) -> i32;
+
+    pub fn fullmag_fem_backend_solve_dc_floquet_hill_gpu_v1(
+        handle: *mut fullmag_fem_backend,
+        request: *const fullmag_fem_floquet_hill_request_v1,
+        current_density_a_per_m2: f64,
+        out_mu_s_inv_ri: *mut f64,
+        out_mu_len: u64,
+        out_multiplier_ri: *mut f64,
+        out_multiplier_len: u64,
+        certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
+        receipt: *mut fullmag_fem_nonlinear_gpu_receipt_v1,
+    ) -> i32;
     pub fn fullmag_fem_backend_solve_periodic_floquet_hill_v1(
         handle: *mut fullmag_fem_backend,
         request: *const fullmag_fem_floquet_hill_request_v1,
@@ -9786,6 +9953,18 @@ extern "C" {
         out_multiplier_ri: *mut f64,
         out_multiplier_len: u64,
         certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
+    ) -> i32;
+
+    pub fn fullmag_fem_backend_solve_periodic_floquet_hill_gpu_v1(
+        handle: *mut fullmag_fem_backend,
+        request: *const fullmag_fem_floquet_hill_request_v1,
+        q_xyz_rad_per_m: *const f64,
+        out_mu_s_inv_ri: *mut f64,
+        out_mu_len: u64,
+        out_multiplier_ri: *mut f64,
+        out_multiplier_len: u64,
+        certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
+        receipt: *mut fullmag_fem_nonlinear_gpu_receipt_v1,
     ) -> i32;
 
     pub fn fullmag_fem_solve_waveguide_floquet_hill_v1(

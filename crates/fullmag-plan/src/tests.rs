@@ -14968,14 +14968,59 @@ fn driven_frc_plans_damped_fem_p1_and_rejects_gpu_and_zero_damping() {
     assert!(planned.provenance.notes.iter().any(|note| note.contains("regime=driven_frc")));
 
     ir.problem_meta.runtime_metadata.insert(
-        "runtime_selection".into(), serde_json::json!({"device": "gpu"}),
+        "runtime_selection".into(), serde_json::json!({
+            "device": "gpu", "execution_precision": "double", "execution_mode": "strict"
+        }),
     );
-    assert!(plan(&ir).unwrap_err().reasons.iter().any(|message| message.contains("FEM CPU")));
+    assert!(plan(&ir).unwrap_err().reasons.iter().any(|message| {
+        message.contains("only finite conservative 2A")
+    }));
     ir.problem_meta.runtime_metadata.remove("runtime_selection");
     for material in &mut ir.materials {
         material.damping = 0.0;
     }
     assert!(plan(&ir).unwrap_err().reasons.iter().any(|message| message.contains("positive value")));
+}
+
+#[test]
+fn nonlinear_gpu_planning_preserves_strict_finite_conservative_2a() {
+    let mut ir = fem_frequency_response_mesh_asset_problem();
+    ir.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Double;
+    for material in &mut ir.materials {
+        material.damping = 0.0;
+        material.alpha_field = None;
+    }
+    ir.study = fullmag_ir::StudyIR::NonlinearDispersion {
+        dynamics: ir.study.dynamics().clone(),
+        orbit: serde_json::from_value(serde_json::json!({
+            "method": "hbm_s2", "regime": "conservative_nnm", "harmonics": 1,
+            "output_phase_count": 8, "llg_residual_rtol": 1e-8,
+            "seed_angle_rad": 0.65, "frequency_seed_rad_s": 1.0e9,
+            "action_target_j_s": 1.0e-26
+        })).unwrap(),
+        sampling: fullmag_ir::SamplingIR {
+            outputs: Vec::new(), table_autosave: None, stage_autosave: None,
+        },
+    };
+    ir.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Strict;
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({
+            "device": "gpu", "execution_precision": "double", "execution_mode": "strict"
+        }),
+    );
+    let planned = plan(&ir).expect("forced GPU 2A should retain a native FEM plan");
+    assert!(planned.provenance.notes.iter().any(|note| {
+        note.contains("requested_device=gpu") && note.contains("resolved_device=gpu")
+    }));
+
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({
+            "device": "gpu", "execution_precision": "double", "execution_mode": "extended"
+        }),
+    );
+    ir.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Extended;
+    let error = plan(&ir).expect_err("forced GPU requires strict validation mode");
+    assert!(error.reasons.iter().any(|message| message.contains("strict")));
 }
 
 fn auto_oscillator_problem(torque: fullmag_ir::SpinTorqueModuleIR) -> ProblemIR {

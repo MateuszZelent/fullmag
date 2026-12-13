@@ -32,6 +32,11 @@ struct OrbitProvenance {
     orbital_phase_rad: Option<PhaseGrid>,
     angular_frequency_rad_s: Option<f64>,
     relative_llg_residual: Option<f64>,
+    requested_device: Option<String>,
+    resolved_device: Option<String>,
+    resolved_backend: Option<String>,
+    resolved_precision: Option<String>,
+    execution: Option<Value>,
     laboratory_rf_cos_a_per_m: Option<[f64; 3]>,
     laboratory_rf_sin_a_per_m: Option<[f64; 3]>,
     parameters: fullmag_ir::NonlinearOrbitParametersIR,
@@ -101,6 +106,8 @@ pub(super) struct StoredOrbitSource {
     pub harmonics: u32,
     pub tolerance: f64,
     pub physics_digest: String,
+    pub manifest_sha256: String,
+    pub execution: Option<Value>,
     pub rf_cos: [f64; 3],
     pub rf_sin: [f64; 3],
     pub points: Vec<StoredOrbitPoint>,
@@ -120,6 +127,86 @@ fn invalid(message: impl std::fmt::Display) -> RunError {
     RunError {
         message: format!("floquet_stability source: {message}"),
     }
+}
+
+fn validate_gpu_execution(value: &Value, expected_executor: &str) -> Result<(), RunError> {
+    let bad = || invalid("GPU orbit source has a malformed or incomplete execution receipt");
+    let (expected_solver, expected_solver_execution, minimum_linear_solve_count) =
+        match expected_executor {
+            "mfem_cuda_conservative_orbit_hbm_v1" => {
+                ("cusolverDnDgetrf_getrs", "cuda", 0)
+            }
+            "mfem_cuda_fourier_hill_v1" => {
+                ("cusolverDnXgeev", "cuda_with_host_workspace", 2)
+            }
+            _ => return Err(bad()),
+        };
+    let requested = value.get("requested_execution").ok_or_else(bad)?;
+    let resolved = value.get("resolved_execution").ok_or_else(bad)?;
+    let receipt = value.get("receipt").ok_or_else(bad)?;
+    if requested.get("device").and_then(Value::as_str) != Some("gpu")
+        || requested.get("precision").and_then(Value::as_str) != Some("double")
+        || requested.get("mode").and_then(Value::as_str) != Some("strict")
+        || resolved.get("backend").and_then(Value::as_str) != Some("fem")
+        || resolved.get("device").and_then(Value::as_str) != Some("gpu")
+        || resolved.get("precision").and_then(Value::as_str) != Some("double")
+        || resolved.get("executor").and_then(Value::as_str) != Some(expected_executor)
+        || resolved.get("linear_solver").and_then(Value::as_str) != Some(expected_solver)
+        || resolved.get("linear_solver_execution").and_then(Value::as_str)
+            != Some(expected_solver_execution)
+        || resolved.get("host_solver_fallback").and_then(Value::as_bool) != Some(false)
+        || !resolved.get("fallback").is_none_or(Value::is_null)
+    {
+        return Err(bad());
+    }
+    let ordinal = resolved.get("device_ordinal").and_then(Value::as_i64).ok_or_else(bad)?;
+    let capability = resolved.get("compute_capability").and_then(Value::as_array).ok_or_else(bad)?;
+    let uuid = resolved.get("device_uuid").and_then(Value::as_str).ok_or_else(bad)?;
+    if ordinal < 0
+        || capability.len() != 2
+        || capability.iter().any(|value| value.as_u64().is_none())
+        || uuid.len() != 32
+        || !uuid.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        || receipt.get("abi_version").and_then(Value::as_u64) != Some(1)
+        || receipt.get("struct_size").and_then(Value::as_u64) != Some(128)
+        || receipt.get("precision").and_then(Value::as_str) != Some("double")
+        || receipt.get("device_ordinal").and_then(Value::as_i64) != Some(ordinal)
+        || receipt.get("device_uuid").and_then(Value::as_str) != Some(uuid)
+        || receipt.get("compute_major").and_then(Value::as_u64)
+            != capability.first().and_then(Value::as_u64)
+        || receipt.get("compute_minor").and_then(Value::as_u64)
+            != capability.get(1).and_then(Value::as_u64)
+        || receipt.get("fallback_count").and_then(Value::as_u64) != Some(0)
+        || receipt.get("kernel_count").and_then(Value::as_u64).unwrap_or_default() == 0
+        || receipt
+            .get("linear_solve_count")
+            .and_then(Value::as_u64)
+            .is_none_or(|count| count < minimum_linear_solve_count)
+        || ["h2d_bytes", "d2h_bytes", "peak_workspace_bytes"]
+            .iter()
+            .any(|key| receipt.get(key).and_then(Value::as_u64).is_none())
+        || [
+            "preparation_seconds",
+            "assembly_seconds",
+            "iteration_seconds",
+            "linear_solve_seconds",
+            "total_seconds",
+        ]
+        .iter()
+        .any(|key| {
+            receipt
+                .get(key)
+                .and_then(Value::as_f64)
+                .is_none_or(|value| !value.is_finite() || value < 0.0)
+        })
+        || receipt
+            .get("total_seconds")
+            .and_then(Value::as_f64)
+            .is_none_or(|value| value <= 0.0)
+    {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 fn read_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, RunError> {
@@ -552,13 +639,49 @@ impl StoredOrbitSource {
             || fem.mesh.nodes.len() != provenance.node_count
             || fem.fe_order != 1
             || fem.precision != fullmag_ir::ExecutionPrecision::Double
-            || fem.mfem_device_string.as_deref() != Some("cpu")
-            || fem.gpu_device_index.is_some()
         {
             return Err(invalid(
-                "the resolved descriptor is not the expected native FEM CPU P1 FP64 orbit",
+                "the resolved descriptor is not the expected native FEM P1 FP64 orbit",
             ));
         }
+        let execution = provenance.execution.clone();
+        if let Some(execution) = execution.as_ref() {
+            if regime != ConservativeNnm
+                || provenance.requested_device.as_deref() != Some("gpu")
+                || provenance.resolved_device.as_deref() != Some("gpu")
+                || provenance.resolved_backend.as_deref() != Some("fem")
+                || provenance.resolved_precision.as_deref() != Some("double")
+                || !fem.mfem_device_string.as_deref().is_some_and(|value| value.starts_with("cuda"))
+            {
+                return Err(invalid("GPU orbit provenance and resolved FEM device disagree"));
+            }
+            validate_gpu_execution(execution, "mfem_cuda_conservative_orbit_hbm_v1")?;
+            if fem.gpu_device_index.is_some_and(|index| {
+                execution
+                    .get("resolved_execution")
+                    .and_then(|resolved| resolved.get("device_ordinal"))
+                    .and_then(Value::as_i64)
+                    != Some(i64::from(index))
+            }) {
+                return Err(invalid("GPU orbit receipt ordinal disagrees with its FEM plan"));
+            }
+        } else if fem.mfem_device_string.as_deref() != Some("cpu")
+            || fem.gpu_device_index.is_some()
+            || provenance.resolved_device.as_deref().is_some_and(|device| device != "cpu")
+        {
+            return Err(invalid("the resolved descriptor is not the expected native FEM CPU P1 FP64 orbit"));
+        }
+        let manifest_path = if regime == ConservativeNnm {
+            points
+                .first()
+                .map(|point| point.stage_dir.join("manifest.json"))
+                .ok_or_else(|| invalid("orbit source has no selected point"))?
+        } else if regime == AutoOscillator {
+            store.join(crate::autonomous_orbit::MANIFEST_FILE)
+        } else {
+            store.join("frc_manifest.json")
+        };
+        let manifest_sha256 = format!("{:x}", Sha256::digest(read_bytes(&manifest_path, MAX_JSON_BYTES)?));
         let parameters = provenance.parameters;
         Ok(Self {
             fem,
@@ -567,6 +690,8 @@ impl StoredOrbitSource {
             parameters,
             phase_count,
             physics_digest: physics_hash,
+            manifest_sha256,
+            execution,
             rf_cos,
             rf_sin,
             points,
@@ -850,7 +975,51 @@ fn check_indices(selector: &FloquetArcStepSelectorIR, point_count: usize) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::{is_uniform_phase_grid, PhaseGrid};
+    use super::{is_uniform_phase_grid, validate_gpu_execution, PhaseGrid};
+    use serde_json::{json, Value};
+
+    fn hill_execution() -> Value {
+        json!({
+            "requested_execution": {"device": "gpu", "precision": "double", "mode": "strict"},
+            "resolved_execution": {
+                "backend": "fem", "device": "gpu", "precision": "double",
+                "executor": "mfem_cuda_fourier_hill_v1",
+                "linear_solver": "cusolverDnXgeev",
+                "linear_solver_execution": "cuda_with_host_workspace",
+                "host_solver_fallback": false, "device_ordinal": 0,
+                "compute_capability": [8, 6],
+                "device_uuid": "01010101010101010101010101010101", "fallback": null
+            },
+            "receipt": {
+                "abi_version": 1, "struct_size": 128, "precision": "double",
+                "compute_major": 8, "compute_minor": 6, "device_ordinal": 0,
+                "device_uuid": "01010101010101010101010101010101",
+                "kernel_count": 1, "linear_solve_count": 2,
+                "h2d_bytes": 0, "d2h_bytes": 0, "peak_workspace_bytes": 0,
+                "fallback_count": 0, "preparation_seconds": 0.0,
+                "assembly_seconds": 0.0, "iteration_seconds": 0.001,
+                "linear_solve_seconds": 0.001, "total_seconds": 0.001
+            }
+        })
+    }
+
+    #[test]
+    fn gpu_hill_source_requires_abi_valid_cuda_execution_without_cpu_fallback() {
+        let valid = hill_execution();
+        assert!(validate_gpu_execution(&valid, "mfem_cuda_fourier_hill_v1").is_ok());
+
+        let mut too_few_solves = valid.clone();
+        too_few_solves["receipt"]["linear_solve_count"] = json!(1);
+        assert!(validate_gpu_execution(&too_few_solves, "mfem_cuda_fourier_hill_v1").is_err());
+
+        let mut host_fallback = valid.clone();
+        host_fallback["resolved_execution"]["host_solver_fallback"] = json!(true);
+        assert!(validate_gpu_execution(&host_fallback, "mfem_cuda_fourier_hill_v1").is_err());
+
+        let mut wrong_abi = valid;
+        wrong_abi["receipt"]["abi_version"] = json!(2);
+        assert!(validate_gpu_execution(&wrong_abi, "mfem_cuda_fourier_hill_v1").is_err());
+    }
 
     #[test]
     fn phase_grid_rejects_nonfinite_and_zero_count_metadata() {

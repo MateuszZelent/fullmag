@@ -180,6 +180,10 @@ class BackendNativeContractsTests(unittest.TestCase):
         self._assert_performance_contract_binding(
             "fem-cpu-nonlinear", "fem_cpu_nonlinear_contract")
 
+    def test_gpu_nonlinear_binds_its_own_executable_and_receipt(self):
+        self._assert_performance_contract_binding(
+            "fem-gpu-nonlinear", "fem_gpu_nonlinear_contract")
+
     def test_gpu_bb_exchange_mass_binds_its_own_executable_and_receipt(self):
         self._assert_performance_contract_binding(
             "fem-cuda-bb-exchange-mass", "fem_cuda_bb_exchange_mass_contract")

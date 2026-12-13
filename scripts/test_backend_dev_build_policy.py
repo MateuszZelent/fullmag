@@ -73,7 +73,8 @@ def test_direct_compose_keeps_native_fem_release_for_backend_dev():
                     reason="The extracted Makefile recipe is a Linux-container regression")
 @pytest.mark.parametrize("contract_id", ["fem-demag-poisson", "fem-cuda-activity-trace",
                                         "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
-                                        "fem-cpu-pgbb-reuse", "fem-cpu-nonlinear", "fem-cuda-bb-exchange-mass",
+                                        "fem-cpu-pgbb-reuse", "fem-cpu-nonlinear", "fem-gpu-nonlinear",
+                                        "fem-cuda-bb-exchange-mass",
                                         "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential"])
 def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(tmp_path, contract_id):
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
@@ -232,7 +233,7 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
     )
 
     cargo_log = changed_root / "cargo.log"
-    if contract_id == "fem-cpu-nonlinear":
+    if contract_id in {"fem-cpu-nonlinear", "fem-gpu-nonlinear"}:
         cargo_command = cargo_log.read_text(encoding="utf-8")
         assert "+nightly test --locked --profile backend-dev" in cargo_command
         assert "--features fullmag-runner/cuda fullmag-runner/fem-gpu" in cargo_command
@@ -240,6 +241,7 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
         assert "-p fullmag-cli" in cargo_command and "--bin fullmag " in cargo_command
         assert "--test conservative_nonlinear_dispersion" in cargo_command
         assert "--no-fail-fast" in cargo_command
+        assert "-p fullmag-fem-sys" in cargo_command and "nonlinear_gpu" in cargo_command
         assert "nonlinear_orbit" in cargo_command and "floquet_orbit_source" in cargo_command
         assert "autonomous_orbit" in cargo_command and "auto_oscillator" in cargo_command
         assert "spin_torque_target_tests" in cargo_command

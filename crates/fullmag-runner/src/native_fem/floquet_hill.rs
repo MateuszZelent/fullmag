@@ -73,6 +73,8 @@ pub(crate) struct FloquetSpectrum {
     active_node_count: u64,
     complex_matrix_dimension: u64,
     field_evaluations: u64,
+    #[serde(skip_serializing)]
+    pub gpu_receipt: Option<ffi::fullmag_fem_nonlinear_gpu_receipt_v1>,
 }
 
 fn classify_growth_sign(
@@ -181,6 +183,29 @@ fn decode_floquet_spectrum(
     mu: &[f64],
     rho: &[f64],
 ) -> Result<FloquetSpectrum, RunError> {
+    decode_floquet_spectrum_with_gpu_execution(
+        options, sector, active_nodes, cert, mu, rho, None,
+    )
+}
+
+fn decode_floquet_spectrum_with_gpu_execution(
+    options: &FloquetOrbitOptions,
+    sector: FloquetSector,
+    active_nodes: u64,
+    cert: &ffi::fullmag_fem_floquet_hill_certificate_v1,
+    mu: &[f64],
+    rho: &[f64],
+    gpu_execution: Option<&super::nonlinear_gpu_execution::ValidatedGpuExecution>,
+) -> Result<FloquetSpectrum, RunError> {
+    let gpu_attested = gpu_execution.is_some();
+    if gpu_attested
+        && (sector != FloquetSector::Volume
+            || !matches!(options.kind, FloquetOrbitKind::Conservative))
+    {
+        return Err(floquet_error(
+            "validated GPU Hill receipts are admitted only for finite conservative 2A at Q=0",
+        ));
+    }
     let phases = options.operator_phases()?;
     let refined = options.hill_harmonics + 1;
     let temporal_replicas = !matches!(sector, FloquetSector::TravelingWave { .. });
@@ -229,6 +254,9 @@ fn decode_floquet_spectrum(
         } => independent_nodes,
         _ => active_nodes,
     };
+    let expected_dimension = independent_nodes
+        .checked_mul(2)
+        .and_then(|tangent| tangent.checked_mul(bands));
     if cert.abi_version != ffi::FULLMAG_FEM_FLOQUET_HILL_ABI_V1
         || cert.struct_size as usize != size_of::<ffi::fullmag_fem_floquet_hill_certificate_v1>()
         || cert.reserved != 0
@@ -238,7 +266,12 @@ fn decode_floquet_spectrum(
         || cert.hill_harmonics != options.hill_harmonics
         || cert.refinement_hill_harmonics != refined
         || cert.operator_phase_count != phases
-        || dimension > 512
+        || expected_dimension != Some(dimension)
+        || (if gpu_attested {
+            dimension > i32::MAX as u64
+        } else {
+            dimension > 512
+        })
         || dimension % bands != 0
         || tangent_dof % 2 != 0
         || u64::from(cert.exponent_count) > tangent_dof
@@ -250,23 +283,41 @@ fn decode_floquet_spectrum(
         ));
     }
     let columns = if temporal_replicas {
-        2 * tangent_dof
+        tangent_dof.checked_mul(2)
     } else {
-        dimension
+        Some(dimension)
     };
-    let expected_work = u64::from(phases) * (1 + columns);
+    let phase_count = u64::from(phases);
+    let expected_work = columns
+        .and_then(|columns| columns.checked_add(1))
+        .and_then(|per_phase| phase_count.checked_mul(per_phase));
+    let gpu_expected_work = tangent_dof
+        .checked_add(1)
+        .and_then(|per_phase| phase_count.checked_mul(per_phase));
     // ABI v1 also permits the original separate K and K+1 assemblies
     // for a traveling wave. Preserve its measured work when decoding it.
     let work = cert.field_sample_count;
-    let valid_work = work == expected_work
-        || (!temporal_replicas
-            && work == expected_work + u64::from(phases) * (dimension - 2 * tangent_dof));
+    let legacy_work = tangent_dof
+        .checked_mul(2)
+        .and_then(|columns| dimension.checked_sub(columns))
+        .and_then(|extra_columns| phase_count.checked_mul(extra_columns))
+        .and_then(|extra_work| expected_work.and_then(|base| base.checked_add(extra_work)));
+    let valid_work = if gpu_attested {
+        gpu_expected_work == Some(work)
+    } else {
+        expected_work == Some(work) || (!temporal_replicas && legacy_work == Some(work))
+    };
+    let cpu_volume_columns_exceed_limit = columns
+        .and_then(|columns| phase_count.checked_mul(columns))
+        .is_none_or(|samples| samples > 2048);
     let bounded = |value: f64, upper: f64| (0.0..=upper).contains(&value);
     let replica = temporal_replicas.then_some(cert.replica_shift_relative_error);
     let distance = goldstone.then_some(cert.goldstone_multiplier_distance);
     if !valid_work
-        || work > 4096
-        || (sector == FloquetSector::Volume && u64::from(phases) * columns > 2048)
+        || (!gpu_attested && work > 4096)
+        || (!gpu_attested
+            && sector == FloquetSector::Volume
+            && cpu_volume_columns_exceed_limit)
         || !bounded(cert.maximum_unit_norm_error, 1.0e-5)
         || !bounded(
             cert.relative_gilbert_residual,
@@ -368,6 +419,7 @@ fn decode_floquet_spectrum(
         active_node_count: active_nodes,
         complex_matrix_dimension: dimension,
         field_evaluations: work,
+        gpu_receipt: None,
     })
 }
 
@@ -375,6 +427,110 @@ fn decode_floquet_spectrum(
 mod tests {
     use super::*;
     use ffi::fullmag_fem_floquet_hill_certificate_v1 as Certificate;
+
+    #[test]
+    fn validated_gpu_receipt_selects_gpu_work_formula_without_weakening_cpu_limits() {
+        let options = FloquetOrbitOptions {
+            phase_count: 24,
+            angular_frequency_rad_s: std::f64::consts::TAU,
+            kind: FloquetOrbitKind::Conservative,
+            source_residual_tolerance: 1.0e-8,
+            rf_cos_a_per_m: [0.0; 3],
+            rf_sin_a_per_m: [0.0; 3],
+            hill_harmonics: 9,
+            num_exponents: 2,
+            goldstone_multiplier_tol: 1.0e-6,
+        };
+        let certificate = Certificate {
+            abi_version: ffi::FULLMAG_FEM_FLOQUET_HILL_ABI_V1,
+            struct_size: size_of::<Certificate>() as u32,
+            flags: 0x3f,
+            exponent_count: 2,
+            operator_phase_count: 41,
+            hill_harmonics: 9,
+            refinement_hill_harmonics: 10,
+            active_node_count: 14,
+            complex_matrix_dimension: 588,
+            field_sample_count: 1189,
+            goldstone_multiplier_distance: 0.0,
+            ..Default::default()
+        };
+        let mu = [0.0, 0.0, std::f64::consts::LN_2, std::f64::consts::FRAC_PI_2];
+        let rho = [1.0, 0.0, 0.0, 2.0];
+        let receipt = ffi::fullmag_fem_nonlinear_gpu_receipt_v1 {
+            abi_version: ffi::FULLMAG_FEM_NONLINEAR_GPU_RECEIPT_ABI_V1,
+            struct_size: size_of::<ffi::fullmag_fem_nonlinear_gpu_receipt_v1>() as u32,
+            precision: ffi::fullmag_fem_precision::FULLMAG_FEM_PRECISION_DOUBLE as u32,
+            compute_major: 8,
+            compute_minor: 6,
+            device_ordinal: 0,
+            device_uuid: [1; 16],
+            kernel_count: 1,
+            linear_solve_count: 2,
+            iteration_seconds: 0.001,
+            linear_solve_seconds: 0.001,
+            total_seconds: 0.001,
+            ..Default::default()
+        };
+        let execution = super::super::nonlinear_gpu_execution::validate_execution(
+            &receipt,
+            "gpu",
+            "double",
+            "strict",
+            "mfem_cuda_fourier_hill_v1",
+            2,
+        )
+        .unwrap();
+        let gpu = decode_floquet_spectrum_with_gpu_execution(
+            &options,
+            FloquetSector::Volume,
+            14,
+            &certificate,
+            &mu,
+            &rho,
+            Some(&execution),
+        )
+        .expect("a receipt-attested GPU K=9, N=14 Hill result is not bound by CPU caps");
+        assert_eq!(gpu.complex_matrix_dimension, 588);
+        assert_eq!(gpu.field_evaluations, 1189);
+
+        let mut false_gpu_counter = certificate;
+        false_gpu_counter.field_sample_count = 1188;
+        assert!(decode_floquet_spectrum_with_gpu_execution(
+            &options,
+            FloquetSector::Volume,
+            14,
+            &false_gpu_counter,
+            &mu,
+            &rho,
+            Some(&execution),
+        )
+        .is_err());
+        false_gpu_counter.field_sample_count = 2337;
+        assert!(decode_floquet_spectrum_with_gpu_execution(
+            &options,
+            FloquetSector::Volume,
+            14,
+            &false_gpu_counter,
+            &mu,
+            &rho,
+            Some(&execution),
+        )
+        .is_err());
+        assert!(decode_floquet_spectrum(&options, FloquetSector::Volume, 14, &certificate, &mu, &rho).is_err());
+
+        let mut invalid_receipt = receipt;
+        invalid_receipt.kernel_count = 0;
+        assert!(super::super::nonlinear_gpu_execution::validate_execution(
+            &invalid_receipt,
+            "gpu",
+            "double",
+            "strict",
+            "mfem_cuda_fourier_hill_v1",
+            2,
+        )
+        .is_err());
+    }
 
     #[test]
     fn growth_sign_resolves_near_tied_cutoff() {
@@ -743,18 +899,26 @@ impl NativeFemBackend {
             .iter()
             .filter(|&&active| active)
             .count();
-        if self.is_gpu_device
-            || active_node_count == 0
+        if active_node_count == 0
             || options.phase_count.checked_mul(node_count) != Some(orbit.len())
         {
             return Err(floquet_error(
-                "Floquet input must match the dense orbit mesh and native CPU context",
+                "Floquet input must match the dense orbit mesh and native context",
+            ));
+        }
+        if self.is_gpu_device
+            && (!matches!(options.kind, FloquetOrbitKind::Conservative)
+                || periodic_cell.is_some())
+        {
+            return Err(floquet_error(
+                "the strict FEM GPU Hill lane currently supports finite conservative 2A at Q=0 only",
             ));
         }
         let size = 2 * options.num_exponents as usize;
         let mut mu = vec![f64::NAN; size];
         let mut rho = vec![f64::NAN; size];
         let mut cert = ffi::fullmag_fem_floquet_hill_certificate_v1::default();
+        let mut gpu_receipt = ffi::fullmag_fem_nonlinear_gpu_receipt_v1::default();
         let (interrupt_poll, interrupt_user_data) =
             interrupt.map_or((None, std::ptr::null_mut()), |flag| {
                 (
@@ -827,6 +991,20 @@ impl NativeFemBackend {
                 )
             };
             (status, FloquetSector::Volume)
+        } else if self.is_gpu_device {
+            let status = unsafe {
+                ffi::fullmag_fem_backend_solve_floquet_hill_gpu_v1(
+                    self.handle,
+                    &request,
+                    mu.as_mut_ptr(),
+                    mu.len() as u64,
+                    rho.as_mut_ptr(),
+                    rho.len() as u64,
+                    &mut cert,
+                    &mut gpu_receipt,
+                )
+            };
+            (status, FloquetSector::Volume)
         } else {
             let status = unsafe {
                 ffi::fullmag_fem_backend_solve_floquet_hill_v1(
@@ -844,7 +1022,31 @@ impl NativeFemBackend {
         if status != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("Native FEM Fourier–Hill stability solve failed"));
         }
-        decode_floquet_spectrum(options, sector, request.active_node_count, &cert, &mu, &rho)
+        let gpu_execution = if self.is_gpu_device {
+            Some(super::nonlinear_gpu_execution::validate_execution(
+                &gpu_receipt,
+                "gpu",
+                "double",
+                "strict",
+                "mfem_cuda_fourier_hill_v1",
+                2,
+            )?)
+        } else {
+            None
+        };
+        let mut spectrum = decode_floquet_spectrum_with_gpu_execution(
+            options,
+            sector,
+            request.active_node_count,
+            &cert,
+            &mu,
+            &rho,
+            gpu_execution.as_ref(),
+        )?;
+        if gpu_execution.is_some() {
+            spectrum.gpu_receipt = Some(gpu_receipt);
+        }
+        Ok(spectrum)
     }
 
     pub(crate) fn solve_waveguide_floquet_hill(

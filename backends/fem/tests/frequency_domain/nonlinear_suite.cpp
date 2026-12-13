@@ -1,4 +1,4 @@
-// One managed executable, with a fresh process for each existing CPU contract.
+// One managed executable, with a fresh process for each selected native contract.
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -6,6 +6,22 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#if defined(FULLMAG_GPU_NONLINEAR_SUITE)
+int fem_gpu_orbit_field_main();
+int fem_gpu_harmonic_balance_main();
+int fem_gpu_floquet_hill_main();
+
+namespace {
+constexpr const char *suite = "fem-gpu-nonlinear";
+constexpr struct Case {
+    const char *name;
+    int (*run)();
+} cases[]{
+    {"orbit-field", fem_gpu_orbit_field_main},
+    {"harmonic-balance", fem_gpu_harmonic_balance_main},
+    {"floquet-hill", fem_gpu_floquet_hill_main},
+};
+#else
 int fem_conservative_orbit_contract_main();
 int fem_conservative_orbit_branch_contract_main();
 int fem_conservative_orbit_abi_contract_main();
@@ -20,6 +36,7 @@ int fem_floquet_hill_contract_main(int, char **);
 int fem_dispersive_nep_contract_main();
 
 namespace {
+constexpr const char *suite = "fem-cpu-nonlinear";
 int floquet()
 {
     char name[] = "fem_floquet_hill_contract";
@@ -44,6 +61,7 @@ constexpr struct Case {
     {"floquet-hill", floquet},
     {"dispersive-nep", fem_dispersive_nep_contract_main},
 };
+#endif
 
 bool run_isolated(char *executable, const char *name)
 {
@@ -77,7 +95,7 @@ int main(int argc, char **argv)
     bool passed = true;
     for (const auto &test : cases) {
         const bool ok = run_isolated(argv[0], test.name);
-        std::fprintf(stderr, "fem-cpu-nonlinear %s %s\n", test.name, ok ? "PASS" : "FAIL");
+        std::fprintf(stderr, "%s %s %s\n", suite, test.name, ok ? "PASS" : "FAIL");
         passed &= ok;
     }
     return passed ? 0 : 1;

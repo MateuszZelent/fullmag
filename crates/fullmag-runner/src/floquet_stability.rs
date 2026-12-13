@@ -5,6 +5,27 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn require_same_gpu_identity(
+    source: &serde_json::Value,
+    current: &serde_json::Value,
+) -> Result<(), RunError> {
+    let source_resolved = source.get("resolved_execution");
+    let current_resolved = current.get("resolved_execution");
+    if source_resolved.is_none()
+        || current_resolved.is_none()
+        || ["device_ordinal", "compute_capability", "device_uuid"]
+            .iter()
+            .any(|key| source_resolved.and_then(|value| value.get(key))
+                != current_resolved.and_then(|value| value.get(key)))
+    {
+        return Err(RunError {
+            message: "Floquet GPU receipt resolved a different device from the source orbit".into(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub fn run_planned_floquet_stability(
     problem: &ProblemIR,
     plan: &ExecutionPlanIR,
@@ -43,17 +64,29 @@ pub fn run_planned_floquet_stability(
     }
     let BackendPlanIR::Fem(carrier) = &plan.backend_plan else {
         return Err(error(
-            "finite-orbit Floquet stability requires a native FEM CPU plan".into(),
+            "finite-orbit Floquet stability requires a native FEM plan".into(),
         ));
     };
     if carrier.time_stage.study_kind != StudyKindIR::FloquetStability {
         return Err(error("Floquet study and resolved stage disagree".into()));
     }
-    let requested = crate::solver_runtime::selection::effective_fem_device_request(problem);
-    if !matches!(requested.as_str(), "auto" | "cpu") {
+    let requested = crate::solver_runtime::selection::nonlinear_fem_device_request(problem)?;
+    let gpu_requested = matches!(requested.as_str(), "gpu" | "cuda");
+    if !gpu_requested && !matches!(requested.as_str(), "auto" | "cpu") {
         return Err(error(format!(
-            "Floquet stability requires FEM CPU, requested '{requested}'; fallback=none"
+            "Floquet stability does not support requested FEM device '{requested}'; fallback=none"
         )));
+    }
+    if gpu_requested
+        && (crate::solver_runtime::selection::runtime_precision(problem) != "double"
+            || !crate::solver_runtime::selection::runtime_execution_mode_is_strict(problem)
+            || problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double
+            || stability.modulation_q_grid.as_slice() != &[[0.0; 3]])
+    {
+        return Err(error(
+            "forced FEM GPU Floquet requires strict FP64 conservative 2A at exactly Q=0; fallback=none"
+                .into(),
+        ));
     }
     let cancelled = || RunResult {
         status: RunStatus::Cancelled,
@@ -70,6 +103,35 @@ pub fn run_planned_floquet_stability(
         &stability.orbit_stage_id,
         &stability.arc_step_selector,
     )?;
+    if gpu_requested != source.execution.is_some()
+        || (gpu_requested
+            && (source.parameters.method != fullmag_ir::NonlinearOrbitMethodIR::HbmS2
+                || source.parameters.regime != fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
+                || !source.fem.mesh.periodic_node_pairs.is_empty()
+                || !source.fem.mesh.periodic_boundary_pairs.is_empty()))
+    {
+        return Err(error(
+            "forced FEM GPU Hill requires an attested finite 2A HBM_S2 orbit produced on the same GPU lane; fallback=none"
+                .into(),
+        ));
+    }
+    let gpu_device_ordinal = if gpu_requested {
+        Some(
+            source
+                .execution
+                .as_ref()
+                .and_then(|execution| execution.pointer("/resolved_execution/device_ordinal"))
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|ordinal| i32::try_from(ordinal).ok())
+                .ok_or_else(|| error("GPU source orbit has no usable device ordinal".into()))?,
+        )
+    } else {
+        None
+    };
+    let mut resolved_source_fem = source.fem.clone();
+    if let Some(ordinal) = gpu_device_ordinal {
+        resolved_source_fem.gpu_device_index = Some(ordinal);
+    }
     let dc = source.parameters.regime == fullmag_ir::NonlinearOrbitRegimeIR::AutoOscillator;
     {
         let mut expected = crate::dispatch::normalized_fem_plan_for_runtime(carrier)?;
@@ -78,21 +140,38 @@ pub fn run_planned_floquet_stability(
                 "Floquet source orbit and current stage must use the same FEM mesh".into(),
             ));
         }
-        if dc {
+        if dc || gpu_requested {
             // The plan belongs to this analysis stage. The stored trajectory
             // was produced by its earlier, independently authenticated orbit
             // stage, on CPU, from that stage's own initial magnetization.
             // Every term in the LLGS vector field must still match, including
             // the signed current anchor and both resolved torque masks.
+            if gpu_requested {
+                expected = crate::native_fem::fem_plan_for_engine_session(
+                    crate::dispatch::FemEngine::NativeGpu,
+                    &expected,
+                )?;
+                if expected
+                    .gpu_device_index
+                    .is_some_and(|index| Some(index) != gpu_device_ordinal)
+                {
+                    return Err(error(
+                        "Floquet GPU request selected a different ordinal from its source orbit"
+                            .into(),
+                    ));
+                }
+                expected.gpu_device_index = gpu_device_ordinal;
+            } else {
+                expected.mfem_device_string = Some("cpu".into());
+                expected.gpu_device_index = None;
+            }
             expected.time_stage = source.fem.time_stage.clone();
-            expected.mfem_device_string = Some("cpu".into());
-            expected.gpu_device_index = None;
             expected
                 .initial_magnetization
                 .clone_from(&source.fem.initial_magnetization);
-            if source.fem != expected {
+            if resolved_source_fem != expected {
                 return Err(error(
-                    "Floquet stage and stored 2C orbit have different resolved FEM physics".into(),
+                    "Floquet stage and stored orbit have different resolved FEM physics".into(),
                 ));
             }
         }
@@ -163,7 +242,7 @@ pub fn run_planned_floquet_stability(
             "Floquet Hill truncation must cover the harmonic order of the stored orbit".into(),
         ));
     }
-    let mut backend = NativeFemBackend::create_for_coupled_spectral(&source.fem)?;
+    let mut backend = NativeFemBackend::create_for_coupled_spectral(&resolved_source_fem)?;
     let periodic_nodes = periodic_driven_2b
         .then(|| backend.periodic_floquet_node_count(&source.fem.mesh))
         .transpose()?;
@@ -204,11 +283,14 @@ pub fn run_planned_floquet_stability(
         .driven_response
         .as_deref()
         .map(|drive| drive.excitation_phase_rad);
+    let requested_device = if gpu_requested { "gpu" } else { requested.as_str() };
+    let resolved_device = if gpu_requested { "gpu" } else { "cpu" };
     let manifest = |status: &str, count: usize, failure: Option<&str>| {
         json!({
             "schema_version": "fullmag.floquet_stability.v1",
             "state": status, "failure": failure, "sample_count": count,
             "spectra": "spectra.jsonl", "source_orbit_stage_id": stability.orbit_stage_id,
+            "source_orbit_manifest_sha256": source.manifest_sha256,
             "source_physics_sha256": source.physics_digest,
             "source_orbit_kind": if periodic_driven_2b { "periodic_driven_frc_2b" } else if driven { "driven_frc" } else if dc { "auto_oscillator" } else { "conservative_nnm" },
             "source_orbit_parameters": source.parameters,
@@ -218,12 +300,12 @@ pub fn run_planned_floquet_stability(
             "source_mesh_topology_fingerprint_v6": source_mesh_fingerprint,
             "periodic_pairs": periodic_pairs,
             "periodic_mesh_certificate": periodic_mesh_certificate,
-            "parameters": stability, "requested_device": requested, "resolved_device": "cpu",
+            "parameters": stability, "requested_device": requested_device, "resolved_device": resolved_device,
             "resolved_backend": "fem", "resolved_precision": "double",
             "run_id": problem.problem_meta.runtime_metadata.get("producer_run_id"),
             "stage_id": problem.problem_meta.runtime_metadata.get("producer_stage_id"),
             "authored_stage_id": problem.problem_meta.runtime_metadata.get("active_stage_id"),
-            "engine": if periodic_driven_2b { "fem_cpu_periodic_cell_driven_2b_fourier_hill" } else if dc { "fem_cpu_llgs_fourier_hill" } else { "fem_cpu_fourier_hill" },
+            "engine": if gpu_requested { "mfem_cuda_fourier_hill_v1" } else if periodic_driven_2b { "fem_cpu_periodic_cell_driven_2b_fourier_hill" } else if dc { "fem_cpu_llgs_fourier_hill" } else { "fem_cpu_fourier_hill" },
             "fourier_convention": if periodic_driven_2b { "exp(mu*t) exp(-i*Q dot (r-r_rep)) sum_h eta_h exp(+i*h*omega_p*t)" } else { "exp(mu*t) sum_h eta_h exp(+i*h*omega_p*t)" },
             "bloch_phase_convention": periodic_driven_2b.then_some("exp_minus_i_q_dot_delta_r"),
             "goldstone_policy": if periodic_driven_2b { "not_applicable_for_driven_2b" } else { "autonomous_source_only" }
@@ -281,6 +363,28 @@ pub fn run_planned_floquet_stability(
                     break;
                 }
                 max_backward_error = max_backward_error.max(result.max_backward_error);
+                let execution = result
+                    .gpu_receipt
+                    .as_ref()
+                    .map(|receipt| {
+                        crate::native_fem::nonlinear_gpu_execution::execution_json(
+                            receipt,
+                            requested_device,
+                            "double",
+                            "strict",
+                            "mfem_cuda_fourier_hill_v1",
+                            2,
+                        )
+                    })
+                    .transpose()?;
+                if gpu_requested && execution.is_none() {
+                    return Err(error("GPU Hill solve returned no device receipt".into()));
+                }
+                if let (Some(source_execution), Some(execution)) =
+                    (source.execution.as_ref(), execution.as_ref())
+                {
+                    require_same_gpu_identity(source_execution, execution)?;
+                }
                 let mut record = json!({
                     "source_point_index": point.index,
                     "source_point_certificate_sha256": point.digest,
@@ -295,6 +399,9 @@ pub fn run_planned_floquet_stability(
                     "source_mesh_topology_fingerprint_v6": source_mesh_fingerprint,
                     "analysis": result,
                 });
+                if let Some(execution) = execution {
+                    record["execution"] = execution;
+                }
                 if dc {
                     record["source_current_density_a_per_m2"] =
                         json!(point.current_density_a_per_m2);
@@ -392,7 +499,7 @@ fn run_planned_tw_bloch_floquet_stability(
                 .into(),
         ));
     }
-    let requested = crate::solver_runtime::selection::effective_fem_device_request(problem);
+    let requested = crate::solver_runtime::selection::nonlinear_fem_device_request(problem)?;
     if !matches!(requested.as_str(), "auto" | "cpu") {
         return Err(error(format!(
             "TW Bloch Floquet stability requires FEM CPU, requested '{requested}'; fallback=none"
@@ -555,6 +662,6 @@ pub fn run_planned_floquet_stability(
     _: Option<&AtomicBool>,
 ) -> Result<RunResult, RunError> {
     Err(RunError {
-        message: "floquet_stability requires a native FEM CPU build with SLEPc".into(),
+        message: "floquet_stability requires a native FEM build with SLEPc".into(),
     })
 }

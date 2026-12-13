@@ -155,6 +155,19 @@ fazową $U^\mathsf T\mathbf m'$ w pierwotnym układzie. Nierozdzielona faza
 i amplituda wykluczają certyfikację kierunku poprzecznego. Nie wolno usuwać
 drugiej niezależnej fazy. W 2B test Goldstone’a nie ma zastosowania.
 
+Na stożku Larmora w okresowej bazie dwa kierunki kołowe w paśmie
+zerowym mogą mieć wykładniki $+\mathrm i\omega$ i $-\mathrm i\omega$.
+Rzeczywista styczna fazowa z wykładnikiem zerowym zawiera wówczas ich
+kombinację w pasmach $+1$ i $-1$. Surowe wektory w rozszerzonej przestrzeni
+mają rząd trzy. Po sprowadzeniu do wspólnej repliki pozostają dwa kierunki.
+Przesunięcie stycznej do wykładnika $+\mathrm i\omega$ przenosi jej
+składowe do pasm 0 i $-2$. Filtr po środku ciężkości harmonicznych jest
+odpowiedni przy wyborze reprezentanta, lecz może usunąć potrzebny kierunek
+z przestrzeni replik. W tej próbie projekcja na samą składową w paśmie
+zerowym pozostawia błąd względny $1/\sqrt{2}$. Podczas testu rzędu
+rozszerzamy przesunięte współczynniki zerami i dwukrotnie stosujemy
+zmodyfikowaną ortogonalizację Grama i Schmidta.
+
 (gpu-orbit-symbols-and-si-units)=
 ## Symbole i jednostki SI
 
@@ -480,6 +493,38 @@ W pobliżu rezonansu lub punktu zwrotnego wymaga porównania prawdziwych
 residuów i iteracji z korektorem bez przybliżenia. Samo działanie pola
 na wielu kierunkach nie kwalifikuje solvera Kryłowa.
 
+Próba CPU na zapisanym stożku 2A porównuje GMRES(32) dla tego samego
+niejednorodnego wektora prawej strony (ziarno 785, pięć cykli, tolerancja
+względna $10^{-9}$). Iloczyn jakobianu i wektora korzysta z rzadkiej
+sztywności P1 oraz różniczkowania w fazie. W przybliżeniu blokowym
+zastępujemy $D^\mathsf{T}D$ średnią po pełnym obrocie. Dwa więzy
+i odpowiadające im kolumny zachowujemy dokładnie w pierwszej harmonicznej.
+Wariant diagonalny pozostawia tylko przekątną przestrzennego operatora
+wymiany. Wariant pełny zachowuje sprzężenia przestrzenne. Każdy blok
+rozwiązujemy gęstą faktoryzacją LU. Sprawdzamy pochodną względem centralnej
+różnicy pełnego residuum oraz liczymy normę rzeczywistego błędu równania
+liniowego po odwróceniu preconditionera. Jednorodność precesji jest
+założeniem tej próby. Wynik nie określa zbieżności dla orbit 2B lub 2C.
+
+Wariant `fem_floquet_larmor_full_gpu.py` zachowuje tę samą
+geometrię, równania i siatkę. Przy 14 aktywnych węzłach żąda wszystkich
+28 mnożników dla obcięć 9 i 10. Ich rozmiary zespolone wynoszą 532 i 588.
+Na każdej z 41 faz GPU oblicza jedno pole i 28 analitycznych pochodnych
+kierunkowych. CPU dla tej samej liczby kierunków wymagałby 56 próbek
+różnicy centralnej i jednej próbki bazowej na fazę. Limit 512 współrzędnych
+zespolonych pozostaje po stronie CPU. Dla GPU obowiązują rozmiar tablic,
+zakres indeksowania i preflight pamięci urządzenia oraz hosta.
+
+W obracającym się układzie odniesienia pole statyczne kompensuje pochodną
+obrotu. Każda wartość własna uogólnionego problemu sztywności wymiany
+i diagonalnej masy P1 daje dwie przeciwne polaryzacje. Mnożniki są
+eksponentami zespolonymi z fazą równą częstości wymiany pomnożonej przez
+okres, z obydwoma znakami. Dopasowanie minimalizuje największą odległość
+przy pojedynczym użyciu każdej linii odniesienia. Dla dwóch żądanych modów
+sprawdzamy dwie różne pozycje w całym widmie, a dla 28 porównujemy cały
+multizbiór. Próba wymaga `--full-spectrum` w `check_fem_2a_larmor.py`
+oraz wskazania `--reference-run` na zachowany przypadek CPU.
+
 (gpu-orbit-implementation-mapping)=
 ## Granice wykonania i pomiary
 
@@ -494,6 +539,47 @@ i szczyt buforów roboczych. Ten ostatni nie obejmuje wewnętrznych alokacji
 bibliotek ani stałego stanu CUDA. Dlatego osobno mierzymy szczyt VRAM.
 Konieczne są zgodne źródła, biblioteka, urządzenie, licznik zakończonych
 kerneli i zerowa liczba przejść na CPU.
+
+Korektor rozwiązujemy w FP64 funkcjami `cusolverDnDgetrf` i `cusolverDnDgetrs`.
+Dwóm kierunkom w każdym węźle odpowiadają dwie kolumny pochodnej na każdej
+fazie. Mnożenie przez wartości funkcji bazy i ich pochodnych daje pozostałe
+kolumny w dziedzinie Fouriera. Przyjęcie kroku wymaga spadku normy maksimum
+residuum lub osiągnięcia zadanej tolerancji. W 2A składowe gradientu działania
+obliczamy w bazie ortonormalnej za pomocą tożsamości Parsevala. Działanie
+sprawdzamy niezależnie w dziedzinie czasu z przesunięciem o 0,37 kroku walidacji.
+
+Dla niesymetrycznej macierzy Hilla wywołujemy `cusolverDnXgeev` w zespolonej
+podwójnej precyzji. [Dokumentacja NVIDIA](https://docs.nvidia.com/cuda/cusolver/index.html#cusolverdnxgeev)
+opisuje algorytm hybrydowy z przestrzenią roboczą na hoście i urządzeniu.
+Ta część wykorzystuje CPU także przy poprawnej realizacji GPU. Przydział
+pamięci oraz transfery wewnętrzne biblioteki nie wchodzą do licznika
+jawnych kopii. W celu ich pomiaru opcjonalny ślad CUPTI w CLI zapisuje
+aktywność całego etapu, w tym inicjalizację kontekstu. Weryfikacja obejmuje
+skrót pliku, identyfikatory sesji i etapu oraz statystyki brakujących rekordów.
+Ślad przycięty limitem rozmiaru lub czasu pozwala opisać wyłącznie próbkę.
+Czasy bez profilera i z włączonym zbieraniem zdarzeń rozpatrujemy oddzielnie.
+
+Ślad każdej próby powstaje w katalogu właściwego etapu. Porównujemy liczbę
+wywołań kerneli przestrzeni `fullmag::fem::nonlinear::gpu` ze sprzętowym
+licznikiem zapisanym w wyniku. Kopie obejmują cały etap oraz operacje bibliotek,
+w tym zwracane wyniki. Szczyt nowych alokacji urządzenia wyznaczamy z ich
+czasów utworzenia i zwolnienia, rozróżniając kontekst oraz adres. Wykluczamy
+pamięć hosta i zarządzaną. Wynik nie obejmuje rezerwacji sprzed początku
+śladu. Próbki zajętości zewnętrznej całej karty zawierają także pozostałe
+procesy, a pomiędzy próbkami mogą wystąpić krótsze maksima.
+
+Po uruchomieniu grupy DEV sesję profilowaną 2A można odtworzyć w jej
+worktree. Zmienna `port` wskazuje port grupy, a `group` nową nazwę próby
+w jej katalogu danych użytkownika. Polecenie kończy się błędem przy kolizji.
+W próbie czasowej wybieramy inną nazwę i ostatni argument `false`.
+Zmienna `result` oznacza ścieżkę do Zarr próby profilowanej obok zapisanego
+skryptu i rekordu CLI.
+
+```sh
+just docker-dev-mpi-script 1 examples/fem_floquet_larmor_stability_gpu.py "$PWD" "$port" "$group" true
+python3 -B examples/validation/check_fem_nonlinear_cuda_trace.py "$result"
+OPENBLAS_NUM_THREADS=1 python3 -B examples/validation/analyze_fem_2a_preconditioner.py "$result"
+```
 
 (gpu-orbit-validation)=
 ## Próby rozstrzygające
@@ -558,3 +644,22 @@ bifurkacji i generalizacja na falowody.
 | `backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp` | `continue_autonomous_current_branch` | Wzorzec PALC po prądzie |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `bool prepare_periodic_bloch_demag` | Wzorzec redukcji P2 |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `solve_floquet_hill` | Wzorzec obcięć i widma |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_chart.cuh` | `void synthesize` | Ruch na sferze i pochodne mapy Lamberta |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_conservative.cuh` | `void conservative_residual` | Pełne równania zachowawcze i warunki fazy oraz działania |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_conservative.cuh` | `void conservative_certificate` | Działanie i niezależny defekt trójskładowy na przesuniętej siatce |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_newton.cuh` | `void project_jacobian` | Rzut kolumn jakobianu i faktoryzacja LU na CUDA |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/orbit_field.cu` | `evaluate_orbit_field_jvp_spin` | Pochodna pola po wszystkich aktywnych węzłach |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu` | `__global__ void build_hill_matrix_kernel` | Zespolony operator Hilla w ruchomej bazie |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/workspace.cuh` | `void mark_kernel` | Licznik sprzętowy i jawne transfery CUDA |
+| `native/include/fullmag_fem_nonlinear_gpu.h` | `fullmag_fem_backend_solve_conservative_orbit_gpu_v1` | Wersjonowane potwierdzenie wykonania w FP64 |
+| `crates/fullmag-runner/src/native_fem/nonlinear_gpu_execution.rs` | `execution_json` | Kontrola i serializacja potwierdzenia |
+| `crates/fullmag-cli/src/stage_cuda_trace.rs` | `StageCudaTrace` | Opcjonalny zapis zdarzeń CUPTI dla etapu CLI |
+| `backends/fem/tests/frequency_domain/gpu_harmonic_balance_contract.cpp` | `void solve` | Testy stożka, równika, zmiany działania i słabego pola |
+| `backends/fem/tests/frequency_domain/gpu_hbm_linearization.cu` | `verify_gpu_hbm_linearization` | Różnica centralna i wszystkie wiersze pochodnej w 2A |
+| `examples/validation/check_fem_2a_larmor.py` | `_physical_orbit_check` | Niezależna kontrola z próbek i mas elementów P1 |
+| `scripts/docker_dev_mpi.py` | `_save_session_input` | Skrypt wejściowy i identyfikacja pojedynczej próby CLI |
+| `backends/fem/gpu/cuda/runtime/cuda_activity_trace.cpp` | `const char *memory_space_field` | Rozróżnienie alokacji CUDA na urządzeniu, hoście i w pamięci zarządzanej |
+| `examples/validation/check_fem_nonlinear_cuda_trace.py` | `check_stage` | Porównanie sprzętowego śladu kerneli i transferów z licznikami solwera |
+| `examples/validation/analyze_fem_2a_preconditioner.py` | `class UniformTangent` | Niezależna pochodna kierunkowa i porównanie preconditionerów GMRES dla przyjętej orbity jednorodnej. |
+| `packages/fullmag-py/tests/test_fem_2a_preconditioner.py` | `test_exact_matrix_free_tangent_and_frozen_metric` | Wpływ początku fazy i nierównych mas na kierunkową pochodną oraz residuum po rozwiązaniu. |
+| `examples/validation/fem_floquet_larmor_full_gpu.py` | `study` | Pełne widmo 28 mnożników przy 14 aktywnych węzłach oraz próba obcięcia K=9 i K+1=10. |

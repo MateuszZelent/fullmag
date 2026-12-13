@@ -83,6 +83,11 @@ jobs:
           packages/fullmag-py/tests/test_kerr_bloch.py
           packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py
           packages/fullmag-py/tests/test_nonlinear_dispersion_stage.py
+          packages/fullmag-py/tests/test_fem_floquet_larmor_gpu_example.py
+          packages/fullmag-py/tests/test_fem_2a_larmor_checker.py
+          packages/fullmag-py/tests/test_fem_2a_preconditioner.py
+          packages/fullmag-py/tests/test_fem_gpu_execution_attestation.py
+          packages/fullmag-py/tests/test_fem_nonlinear_cuda_trace.py
           packages/fullmag-py/tests/test_fem_autonomous_2c_checker.py
           packages/fullmag-py/tests/test_fem_autonomous_2c_floquet_checker.py
           packages/fullmag-py/tests/test_fem_p1_p2_reference.py

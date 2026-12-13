@@ -7,6 +7,7 @@ pub(crate) struct NativeConservativeOrbit {
     /// Dense mesh states in increasing phase, with no repeated end frame.
     pub samples: Vec<[f64; 3]>,
     pub certificate: ffi::fullmag_fem_conservative_orbit_certificate_v1,
+    pub gpu_receipt: Option<ffi::fullmag_fem_nonlinear_gpu_receipt_v1>,
 }
 
 /// Physical quantities here are in SI. The action and its target must both
@@ -95,12 +96,6 @@ impl NativeFemBackend {
         options: &NonlinearOrbitParametersIR,
     ) -> Result<NativeConservativeOrbit, RunError> {
         let node_count = self.magnetic_node_mask.len();
-        if self.is_gpu_device {
-            return Err(RunError {
-                message: "Conservative nonlinear orbit is currently admitted on native FEM CPU"
-                    .into(),
-            });
-        }
         if node_count == 0 || reference.len() != node_count || seed.len() % node_count != 0 {
             return Err(RunError {
                 message: "Conservative FEM orbit seed and reference must match the dense mesh"
@@ -140,16 +135,28 @@ impl NativeFemBackend {
             llg_residual_rtol: options.llg_residual_rtol,
         };
         let mut certificate = ffi::fullmag_fem_conservative_orbit_certificate_v1::default();
+        let mut gpu_receipt = ffi::fullmag_fem_nonlinear_gpu_receipt_v1::default();
         // Both dense buffers live for the complete synchronous call and the
         // mutable backend borrow excludes concurrent native operations.
         let status = unsafe {
-            ffi::fullmag_fem_backend_solve_conservative_orbit_v1(
-                self.handle,
-                &request,
-                samples.as_mut_ptr().cast(),
-                seed_len,
-                &mut certificate,
-            )
+            if self.is_gpu_device {
+                ffi::fullmag_fem_backend_solve_conservative_orbit_gpu_v1(
+                    self.handle,
+                    &request,
+                    samples.as_mut_ptr().cast(),
+                    seed_len,
+                    &mut certificate,
+                    &mut gpu_receipt,
+                )
+            } else {
+                ffi::fullmag_fem_backend_solve_conservative_orbit_v1(
+                    self.handle,
+                    &request,
+                    samples.as_mut_ptr().cast(),
+                    seed_len,
+                    &mut certificate,
+                )
+            }
         };
         if status != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("Native FEM conservative orbit solve failed"));
@@ -167,6 +174,7 @@ impl NativeFemBackend {
         Ok(NativeConservativeOrbit {
             samples,
             certificate,
+            gpu_receipt: self.is_gpu_device.then_some(gpu_receipt),
         })
     }
 }

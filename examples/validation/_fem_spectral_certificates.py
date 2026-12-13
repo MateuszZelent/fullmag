@@ -15,6 +15,11 @@ import re
 import struct
 from typing import Any
 
+if __package__:
+    from ._fem_execution_attestation import require_fem_execution
+else:
+    from _fem_execution_attestation import require_fem_execution
+
 
 def bounded(value: Any, label: str, high: float, *, low: float = 0.0) -> float:
     """Check a JSON number without treating a boolean as a zero residual."""
@@ -184,7 +189,38 @@ def check_hill_certificates(
     num_exponents: int,
     saved_phases: int,
     reduced_nodes: int | None = None,
+    expected_device: str = "cpu",
+    execution_row: dict[str, Any] | None = None,
 ) -> None:
+    if expected_device not in {"cpu", "gpu"}:
+        raise AssertionError("expected Hill device must be cpu or gpu")
+    if expected_device == "gpu":
+        if not temporal_replicas or not goldstone or reduced_nodes is not None:
+            raise AssertionError("GPU Hill execution validation is currently limited to 2A")
+        if not isinstance(execution_row, dict) or execution_row.get("analysis") != analysis:
+            raise AssertionError("GPU Hill validation requires an execution row with the same analysis")
+        try:
+            require_fem_execution(
+                execution_row,
+                expected_backend="fem",
+                expected_device="gpu",
+                expected_executor="mfem_cuda_fourier_hill_v1",
+                expected_linear_solver="cusolverDnXgeev",
+                expected_linear_solver_execution="cuda_with_host_workspace",
+                expected_host_solver_fallback=False,
+                minimum_linear_solve_count=2,
+            )
+        except ValueError as error:
+            raise AssertionError(f"GPU Hill execution attestation failed: {error}") from error
+        receipt = execution_row["execution"]["receipt"]
+        if (
+            type(receipt.get("abi_version")) is not int
+            or receipt["abi_version"] != 1
+            or type(receipt.get("struct_size")) is not int
+            or receipt["struct_size"] != 128
+        ):
+            raise AssertionError("GPU Hill receipt has an unsupported native ABI")
+
     bounded(analysis["max_backward_error"], "Hill residual", 1.0e-8)
     bounded(analysis["orbit_relative_gilbert_residual"], "Gilbert residual", 1.0e-8)
     bounded(analysis["spectrum_refinement_relative_error"], "K/K+1 error", 1.0e-5)
@@ -213,9 +249,15 @@ def check_hill_certificates(
     tangent = 2 * independent
     if not (1 <= independent <= active and 1 <= num_exponents <= tangent):
         raise AssertionError("invalid independent node or exponent count")
-    if dimension != tangent * (2 * refined + 1) or dimension > 512:
+    if dimension != tangent * (2 * refined + 1):
         raise AssertionError("Hill K+1 dimension differs from the tangent space")
-    if temporal_replicas:
+    if expected_device == "cpu" and dimension > 512:
+        raise AssertionError("CPU Hill K+1 dimension exceeds the volume limit")
+    if expected_device == "gpu":
+        # The strict 2A CUDA executor evaluates one analytic field JVP per
+        # tangent direction; its receipt was validated before relaxing CPU caps.
+        expected = {phases * (1 + tangent)}
+    elif temporal_replicas:
         expected = {phases * (1 + 2 * tangent)}
         if reduced_nodes is None and 2 * tangent * phases > 2048:
             raise AssertionError("centered field work exceeds the volume limit")
@@ -225,7 +267,7 @@ def check_hill_certificates(
             phases * (1 + dimension),
             phases * (1 + dimension + tangent * (2 * k + 1)),
         }
-    if samples not in expected or samples > 4096:
+    if samples not in expected or (expected_device == "cpu" and samples > 4096):
         raise AssertionError("Hill field work is inconsistent with its sector and band")
 
     def pairs(name: str) -> list[complex]:

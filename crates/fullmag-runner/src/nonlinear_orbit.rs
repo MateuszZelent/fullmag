@@ -30,7 +30,7 @@ pub(crate) fn run_nonlinear_dispersion(
     }
     let BackendPlanIR::Fem(fem) = &plan.backend_plan else {
         return Err(err(
-            "nonlinear_dispersion requires the FEM CPU orbit plan".into()
+            "nonlinear_dispersion requires the native FEM orbit plan".into()
         ));
     };
     if fem.time_stage.study_kind != StudyKindIR::NonlinearDispersion {
@@ -38,15 +38,41 @@ pub(crate) fn run_nonlinear_dispersion(
             "nonlinear_dispersion problem and resolved plan disagree".into(),
         ));
     }
-    let requested = crate::solver_runtime::selection::effective_fem_device_request(problem);
-    if !matches!(requested.as_str(), "auto" | "cpu") {
-        return Err(err(format!(
-            "nonlinear_dispersion requires FEM CPU, requested '{requested}'; fallback=none"
-        )));
+    let requested = crate::solver_runtime::selection::nonlinear_fem_device_request(problem)?;
+    let gpu_requested = matches!(requested.as_str(), "gpu" | "cuda");
+    if gpu_requested
+        && (orbit.method != fullmag_ir::NonlinearOrbitMethodIR::HbmS2
+            || orbit.regime != fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
+            || orbit.waveguide.is_some()
+            || orbit.driven_response.is_some()
+            || orbit.auto_oscillator.is_some()
+            || crate::solver_runtime::selection::runtime_precision(problem) != "double"
+            || !crate::solver_runtime::selection::runtime_execution_mode_is_strict(problem)
+            || problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double
+            )
+    {
+        return Err(err(
+            "forced FEM GPU currently supports strict FP64 finite conservative 2A HBM_S2 only; fallback=none"
+                .into(),
+        ));
     }
+    if !gpu_requested && !matches!(requested.as_str(), "auto" | "cpu") {
+        return Err(err(format!("unsupported FEM nonlinear orbit device '{requested}'")));
+    }
+    let requested_device = if gpu_requested { "gpu" } else { requested.as_str() };
+    let resolved_device = if gpu_requested { "gpu" } else { "cpu" };
     let mut fem = crate::dispatch::normalized_fem_plan_for_runtime(fem)?;
-    fem.mfem_device_string = Some("cpu".into());
-    fem.gpu_device_index = None;
+    if gpu_requested {
+        fem = crate::native_fem::fem_plan_for_engine_session(
+            crate::dispatch::FemEngine::NativeGpu,
+            &fem,
+        )?;
+    } else {
+        // Preserve the established CPU plan shape, including excluding any
+        // launcher GPU ordinal from the resolved CPU artifact provenance.
+        fem.mfem_device_string = Some("cpu".into());
+        fem.gpu_device_index = None;
+    }
     let mut backend = NativeFemBackend::create_for_coupled_spectral(&fem)?;
     let reference = backend.copy_field(
         fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_M,
@@ -96,6 +122,20 @@ pub(crate) fn run_nonlinear_dispersion(
     }
     let solved = solved?;
     drop(seed);
+    let execution = solved
+        .gpu_receipt
+        .as_ref()
+        .map(|receipt| {
+            crate::native_fem::nonlinear_gpu_execution::execution_json(
+                receipt,
+                requested_device,
+                "double",
+                "strict",
+                "mfem_cuda_conservative_orbit_hbm_v1",
+                0,
+            )
+        })
+        .transpose()?;
     let certificate = solved.certificate;
     let period_s = std::f64::consts::TAU / certificate.angular_frequency_rad_s;
     let mesh_sha256 = fullmag_ir::canonical_ir_json_sha256(
@@ -106,7 +146,7 @@ pub(crate) fn run_nonlinear_dispersion(
     let physics_sha256 = fullmag_ir::canonical_ir_json_sha256(&resolved_plan)
         .map_err(|error| err(error.to_string()))?;
     let plan_descriptor = "resolved_fem_orbit_plan.json";
-    let provenance = json!({
+    let mut provenance = json!({
         "schema_version": "fullmag.nonlinear_spin_wave_orbit.v1",
         "method": "hbm_s2",
         "parameters": orbit,
@@ -117,9 +157,10 @@ pub(crate) fn run_nonlinear_dispersion(
         "resolved_plan_descriptor": plan_descriptor,
         "active_stage_id": fem.time_stage.active_stage_id,
         "node_count": reference.len(),
-        "requested_device": requested,
-        "resolved_device": "cpu",
+        "requested_device": requested_device,
+        "resolved_device": resolved_device,
         "resolved_backend": "fem",
+        "resolved_precision": "double",
         "angular_frequency_rad_s": certificate.angular_frequency_rad_s,
         "period_s": period_s,
         "action_j_s": certificate.action_j_s,
@@ -132,6 +173,9 @@ pub(crate) fn run_nonlinear_dispersion(
         "coordinate_mapping": "phase_rad = angular_frequency_rad_s * time_s",
         "magnetization_layout": "node-major, interleaved xyz"
     });
+    if let Some(execution) = execution {
+        provenance["execution"] = execution;
+    }
     publish_orbit(
         output_dir,
         reference,
@@ -162,7 +206,7 @@ fn run_waveguide_dispersion(
         .waveguide
         .as_deref()
         .ok_or_else(|| err("tw_bloch_s2 has no authored waveguide".into()))?;
-    let requested = crate::solver_runtime::selection::effective_fem_device_request(problem);
+    let requested = crate::solver_runtime::selection::nonlinear_fem_device_request(problem)?;
     if !matches!(requested.as_str(), "auto" | "cpu") {
         return Err(err(format!(
             "tw_bloch_s2 requires FEM CPU, requested '{requested}'; fallback=none"
@@ -411,7 +455,7 @@ pub(crate) fn run_nonlinear_dispersion(
     _: Option<&AtomicBool>,
 ) -> Result<RunResult, RunError> {
     Err(RunError {
-        message: "nonlinear_dispersion requires a native FEM CPU build with PETSc".into(),
+        message: "nonlinear_dispersion requires a native FEM build with PETSc".into(),
     })
 }
 

@@ -112,6 +112,26 @@ i CAS również podlegają limitom lease. Nie ustanawia to exact restartu.
 Zakres accepted przyjęcia pozostaje double/strict; nie dodaje się tu nowej
 legalności extended/hybrid, publicznego Python/IR słownika ani schematu OpenAPI.
 
+### Nieliniowe orbity HBM-S2 i dobór urządzenia
+
+W skryptach Pythona rozróżniamy żądany silnik i urządzenie.
+Silnik `auto` wybiera FEM dla etapu nieliniowego. Urządzenie `auto`
+zachowuje dotychczasowe wykonanie CPU. Jawne `gpu` wymaga `strict`,
+`double` i obsługi wszystkich składników danego etapu. Brak urządzenia,
+nieobsługiwana metoda, `extended`, `hybrid`, obniżona precyzja lub
+niezgodność z orbitą źródłową powodują odmowę. Runner nie uruchamia
+zastępczego zadania CPU. Zmiana dotyczy skryptów i CLI. Słownik
+`ProblemIR` i schematy zasobów Control Room pozostają bez zmian.
+
+| Reżim | FEM CPU | FEM GPU | FDM CPU i GPU |
+| --- | --- | --- | --- |
+| `conservative_nnm`, 2A | HBM-S2 lub TW-Bloch-S2 w odpowiedniej geometrii | HBM-S2 w skończonym P1. Pole stałe, wymiana, anizotropia lokalna i zerowe tłumienie, bez demagnetyzacji. | Niedostępne. |
+
+[Nota 0853](../physics/0853-fem-gpu-nonlinear-orbits-and-floquet.md)
+określa granice wykonania, udział hosta i niezależne próby numeryczne.
+Przejście próby dla konkretnego modelu nie kwalifikuje pozostałych geometrii
+ani wydania.
+
 ### Nieliniowa odpowiedź wymuszona `driven_frc`
 
 `study.stages.add_nonlinear_frequency_response` jest etapem skryptów w
@@ -131,10 +151,10 @@ siatki kończą planowanie błędem.
 
 ### Stabilność okresowa i dyspersyjne zagadnienie własne
 
-| Etap | FEM CPU | FEM GPU, FDM CPU, FDM GPU |
-| --- | --- | --- |
-| `floquet_stability` | Natywny P1 FP64, skończona domena HBM przy $Q=0$, osiowe sektory Blocha dla ukończonego falowodu TW-Bloch-S2 2A oraz sektory Blocha na osiach okresowych wymuszonej komórki HBM-S2 2B. W periodycznym sektorze $Q\ne0$ dla 2B obowiązuje zakres pól podany w nocie 0844. Rozmiar macierzy Hilla jest ograniczony. | Niedostępne. |
-| `dispersive_nep` | Natywny P1 FP64, skończona pasywna domena sprężysta oraz komórka okresowa z wektorem $\mathbf k$ na zgodnych osiach magnetycznych i sprężystych. Periodyczna demagnetyzacja korzysta z rozwiązania Poissona Blocha z warunkiem Dirichleta na nieperiodycznej granicy airboxu. Rozszerzenie wymierne SLEPc EPS i certyfikat operatora Schura. | Niedostępne. |
+| Etap | FEM CPU | FEM GPU | FDM CPU i GPU |
+| --- | --- | --- | --- |
+| `floquet_stability` | Natywny P1 FP64, skończona domena HBM przy $Q=0$, osiowe sektory Blocha dla ukończonego falowodu TW-Bloch-S2 2A oraz sektory Blocha na osiach okresowych wymuszonej komórki HBM-S2 2B. W periodycznym sektorze $Q\ne0$ dla 2B obowiązuje zakres pól podany w nocie 0844. Rozmiar macierzy Hilla jest ograniczony. | Skończone źródło HBM-S2 2A w sektorze $Q=0$. Gęsta macierz Hilla w zespolonej podwójnej precyzji. | Niedostępne. |
+| `dispersive_nep` | Natywny P1 FP64, skończona pasywna domena sprężysta oraz komórka okresowa z wektorem $\mathbf k$ na zgodnych osiach magnetycznych i sprężystych. Periodyczna demagnetyzacja korzysta z rozwiązania Poissona Blocha z warunkiem Dirichleta na nieperiodycznej granicy airboxu. Rozszerzenie wymierne SLEPc EPS i certyfikat operatora Schura. | Niedostępne. | Niedostępne. |
 
 Jawna intencja urządzenia i silnika pozostaje w planie i wynikach obu etapów.
 Wzory, warunki i przypadki weryfikacyjne zawierają

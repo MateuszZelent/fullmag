@@ -695,10 +695,31 @@ może zawracać. Certyfikat porównuje pełne LLG na niezależnej, gęstszej
 siatce fazowej. Równania i zakres podaje
 [nota 0843](../physics/0843-driven-nonlinear-frequency-response-frc.md).
 
+### Orbity nieliniowe FEM GPU w FP64
+
+Publiczne HBM-S2 i stabilność Floqueta pozostają etapami tego samego
+`ProblemIR`. Planer i rejestr dopuszczają wymuszone GPU według metody,
+reżimu, geometrii oraz jawnej precyzji. Wersjonowane punkty ABI rozróżniają
+wykonawców CPU i GPU. Każdy zachowuje kontrole wejść i opis orbity źródłowej.
+Ścieżka GPU odrzuca uchwyt CPU, niedozwolone pole i brak dowodu wykonania.
+Dla `auto` pozostaje dotychczasowy wybór urządzenia.
+
+Przygotowanie operatora FEM i map aktywnych węzłów należy do
+`backends/fem/gpu/frequency_domain/nonlinear/`. Moduły pod
+`backends/fem/gpu/cuda/frequency_domain/nonlinear/` utrzymują na wybranym
+urządzeniu partie faz i prawych stron, rozwinięcia Fouriera, wariacje LLG,
+residua oraz macierze korektora i Hilla. Gęsty korektor korzysta z LU
+cuSOLVER. Niesymetryczny solver `cusolverDnXgeev` korzysta z urządzenia
+i pamięci roboczej hosta. Host steruje zbieżnością, weryfikuje powiązania
+i publikuje wyniki. Zakres włączenia dla 2A obejmuje skończoną orbitę
+z warunkami fazy i działania oraz widmo przy $Q=0$.
+[Nota 0853](../physics/0853-fem-gpu-nonlinear-orbits-and-floquet.md)
+wiąże warunki odmowy, równania, pomiary i mapę źródeł.
+
 ### Natywne etapy widmowe orbit i modeli dyspersyjnych
 
 `backends/fem/cpu/frequency_domain/nonlinear/` jest właścicielem
-wariacyjnego operatora Floqueta wokół okresowego rozwiązania pełnego LLG.
+wariacyjnego operatora Floqueta na CPU wokół okresowego rozwiązania pełnego LLG.
 Używa operatora pola źródłowego FEM, bazy stycznej i pochodnej bazy po
 fazie. Runner weryfikuje powiązanie ze źródłowym etapem i publikuje wykładniki
 oraz mnożniki w kolejności punktów źródłowych i żądanych sektorów.
