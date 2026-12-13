@@ -2002,7 +2002,12 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       detected_grid: grid,
       detected_cell_m: cell,
       stages_detected: staticPlan?.probes.size ?? stages.length,
-      ...(staticPlan && { static_probes_detected: staticPlan.probes.size }),
+      ...(staticPlan && {
+        static_probes_detected: staticPlan.probes.size,
+        static_demag_bindings: Array.from(staticPlan.bindings, ([key, { m, axis }]) => ({
+          key, stage_id: staticPlan.probes.get(m)!, axis, m,
+        })),
+      }),
     };
   };
   if (!stages.length && !staticPlan?.probes.size) {
@@ -2720,7 +2725,7 @@ function safePositiveNumber(val: unknown, fallback: number): number {
   return Number.isFinite(num) && num > 0 ? num : fallback;
 }
 
-function hasOnlyStaticProbes(source: string): boolean {
+export function hasOnlyStaticProbes(source: string): boolean {
   return /^\s*[A-Za-z_]\w*\s*\.\s*(?:stages\s*\.\s*add_)?static_probe\s*\(/m.test(source) &&
     !/^\s*[A-Za-z_]\w*\s*\.\s*(?:stages\s*\.\s*add_)?(?:run|relax|minimize)\s*\(/m.test(source);
 }

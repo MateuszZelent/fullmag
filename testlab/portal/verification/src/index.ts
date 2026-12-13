@@ -375,4 +375,5 @@ export function extractNumericPayloadField(
 
 export * from "./convergence.js";
 export * from "./anisenergy.js";
+export * from "./static-demag.js";
 

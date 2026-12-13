@@ -1868,6 +1868,13 @@ export interface Mx3TranslateResponse {
   readonly stages_detected: number;
   /** Subset of stages_detected that sample a prescribed state without time integration. */
   readonly static_probes_detected?: number;
+  /** Source-derived bindings for checking worker observations independently of the Python hook. */
+  readonly static_demag_bindings?: readonly {
+    readonly key: string;
+    readonly stage_id: string;
+    readonly axis: number;
+    readonly m: readonly [number, number, number];
+  }[];
 }
 
 export interface PlannerCapabilityCell {

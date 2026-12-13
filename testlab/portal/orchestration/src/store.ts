@@ -191,6 +191,8 @@ import {
   evaluateThreePartVerdict,
   ENERGY_RATIO_CERTIFICATE,
   verifyEnergyRatio,
+  STATIC_DEMAG_CERTIFICATE,
+  verifyStaticDemag,
   extractNumericPayloadField,
   parseSeriesArtifact,
   profileRequiresGpu,
@@ -213,6 +215,7 @@ import {
   analyzeMx3Source,
   canonicalSolverSpecHash,
   checkSolverSpecLegality,
+  hasOnlyStaticProbes,
   renderVariantPlan,
   requestedStudyTimestepSeconds,
   solverSpecToEnvironmentId,
@@ -6654,6 +6657,18 @@ export class TestLabStore {
     return this.liveFrames.get(attemptId) ?? null;
   }
 
+  private staticDemagBindings(version: ScenarioVersionRecord) {
+    if (version.source_kind !== "mx3" || !version.package_files.includes("reference.mx3")) return null;
+    // The version, not a worker-supplied check, selects the protocol. Preserve
+    // existing dynamic studies that use the same reference for manual scripts.
+    const entry = this.readVersionPackageFile(version.version_id, version.entrypoint);
+    if (!entry || !hasOnlyStaticProbes(entry.content)) return null;
+    const source = this.verifiedSnapshotFiles(version)?.["reference.mx3"];
+    if (!source) return [];
+    const bindings = analyzeMx3Source(source).static_demag_bindings;
+    return bindings?.length ? bindings : null;
+  }
+
   completeAttempt(
     attemptId: string,
     req: WorkerCompleteAttemptRequest,
@@ -7915,10 +7930,9 @@ export class TestLabStore {
                 ? "failed"
                 : "completed";
       const fidelityChecks: FidelityCheckRecord[] = Array.isArray(req.fidelity_checks)
-        ? req.fidelity_checks.filter(c => c && c.check_id !== ENERGY_RATIO_CERTIFICATE)
+        ? req.fidelity_checks.filter(c => c && c.check_id !== ENERGY_RATIO_CERTIFICATE && c.check_id !== STATIC_DEMAG_CERTIFICATE)
         : [];
-      if (version && requiresSolver && req.status === "completed" && attempt.solver_engine !== "mumax3" &&
-          hasEnergyRatioAssertion(version.manifest.assertions)) {
+      if (version && requiresSolver && req.status === "completed" && attempt.solver_engine !== "mumax3") {
         const readProof = (name: string) => {
           const record = findAttemptArtifact(name);
           if (!record || record.producer !== "worker") return null;
@@ -7926,10 +7940,15 @@ export class TestLabStore {
           if (!file || sha256Buffer(file.content) !== record.sha256) return null;
           return parseJsonObjectSafe<Record<string, unknown>>(file.content.toString("utf8"));
         };
-        fidelityChecks.push(verifyEnergyRatio({
+        if (hasEnergyRatioAssertion(version.manifest.assertions)) fidelityChecks.push(verifyEnergyRatio({
           checks: fidelityChecks, target: targetExecutionId, resolved: req.resolved_solver_spec ?? null,
           requestedIntegrator: requestedSpecObj?.integrator ?? null,
           requestedStepSeconds: requestedStudyTimestepSeconds(requestedSpecObj),
+          observables: readProof("observables.json"), series: readProof("series.json"),
+        }));
+        const bindings = this.staticDemagBindings(version);
+        if (bindings) fidelityChecks.push(verifyStaticDemag({
+          bindings, checks: fidelityChecks, target: targetExecutionId,
           observables: readProof("observables.json"), series: readProof("series.json"),
         }));
       }

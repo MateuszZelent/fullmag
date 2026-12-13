@@ -28,7 +28,12 @@ import {analyzeMx3Source, generateVariantScript} from "./portal/orchestration/sr
 const translation = analyzeMx3Source(readFileSync(0, "utf8"));
 const spec = {engine:"fullmag", discretization:"fdm", device:"cpu", precision:"double", execution_mode:"strict"};
 const code = generateVariantScript(translation.study_py, spec);
-console.log(JSON.stringify({spec, script_filename:"cube.py", effective_script:code}));
+console.log(JSON.stringify({spec, script_filename:"cube.py", effective_script:code, bindings:translation.static_demag_bindings}));
+"""
+CHECK_CUBE = """
+import {readFileSync} from "node:fs";
+import {verifyStaticDemag} from "./portal/verification/src/static-demag.ts";
+console.log(JSON.stringify(verifyStaticDemag(JSON.parse(readFileSync(0, "utf8")))));
 """
 
 
@@ -123,7 +128,13 @@ class NativeStudyTests(unittest.TestCase):
         job = _cube_job()
         self.assertEqual(job["effective_script"].count(".add_static_probe("), 3)
         self.assertNotIn(".add_run(", job["effective_script"])
-        _, values, series = self._solve("static-demag-cube", job)
+        execution, values, series = self._solve("static-demag-cube", job)
+        evidence = {"bindings": job["bindings"], "checks": execution["fidelity_checks"],
+                    "target": execution["run_id"], "observables": values, "series": series}
+        certificate = json.loads(subprocess.check_output(
+            ["node", "--input-type=module", "-e", CHECK_CUBE], cwd=ROOT, input=json.dumps(evidence), text=True,
+        ))
+        self.assertTrue(certificate["passed"], certificate)
         self.assertEqual(values["stages_executed"], 3)
         boundaries = series["stage_boundaries"]
         self.assertEqual(len(boundaries), 3)
