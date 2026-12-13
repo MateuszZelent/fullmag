@@ -76,6 +76,7 @@ import {
   type ExecutionAdapter,
   type ExecutionLane,
   type ExecutionStatusKind,
+  type FemGpuExecutionReceiptV1,
   type FidelityCheckRecord,
   type FidelityStatusKind,
   type FrozenScenarioPin,
@@ -146,6 +147,7 @@ import {
   type SolverEngineKind,
   type SolverExecutionSpec,
   type SolverPrecision,
+  type StageProvenanceRecord,
   type StudyCheckoutTrendsResponse,
   type StudyConvergenceResponse,
   type StudyResultsComparisonResponse,
@@ -771,7 +773,7 @@ function sharedNumber(values: readonly (number | null)[]): number | null {
 const eligibleOracleAttemptSql = `
   a.solver_engine = 'mumax3' AND a.status = 'completed'
   AND (a.execution_status = 'completed' OR (a.execution_status IS NULL AND a.verdict = 'passed'))
-  AND (a.fidelity_status IS NULL OR a.fidelity_status != 'diverged')
+  AND (a.fidelity_status IS NULL OR a.fidelity_status NOT IN ('diverged', 'blocked_by_fidelity'))
   AND ${oracleGpuEvidenceSql}
   AND NOT EXISTS (
     SELECT 1 FROM attempt_evidence failed
@@ -809,12 +811,36 @@ function scalarOracleObservations(payload: Record<string, unknown>): Record<stri
   return observations;
 }
 
+export interface LookupOracleCacheParams {
+  readonly scriptSha256: string;
+  readonly oracleVersion?: string | null;
+  readonly gpuArch?: string | null;
+  readonly epilogueVersion?: string | null;
+  readonly requiredFields?: readonly string[];
+  readonly excludeRunId?: string | null;
+}
+
+export interface CompleteWorkerAttemptOutcome {
+  readonly run: LabRunRecord;
+  readonly attempt: RunAttemptRecord | null;
+  readonly result: CertifiedAttemptResult | null;
+}
+
 interface OracleCacheRow {
+  oracle_cache_key: string;
   lab_run_id: string;
   attempt_id: string;
   oracle_version: string;
   gpu_arch: string;
+  epilogue_version: string | null;
   observables_json: string;
+  series_json: string | null;
+  observables_path: string | null;
+  observables_sha256: string | null;
+  series_path: string | null;
+  series_sha256: string | null;
+  ovf_path: string | null;
+  ovf_sha256: string | null;
   created_at: string;
   status: string;
   verdict: string | null;
@@ -3863,6 +3889,14 @@ export class TestLabStore {
           typeof row.guardian_summary_json === "string" && row.guardian_summary_json.trim()
             ? (JSON.parse(row.guardian_summary_json) as Record<string, unknown>)
             : null,
+        stages_provenance:
+          typeof row.stages_provenance_json === "string" && row.stages_provenance_json.trim()
+            ? (JSON.parse(row.stages_provenance_json) as StageProvenanceRecord[])
+            : null,
+        fem_gpu_receipt:
+          typeof row.fem_gpu_receipt_json === "string" && row.fem_gpu_receipt_json.trim()
+            ? (JSON.parse(row.fem_gpu_receipt_json) as FemGpuExecutionReceiptV1)
+            : null,
         result: parsedResult,
       };
 
@@ -6464,6 +6498,84 @@ export class TestLabStore {
     return this.liveFrames.get(attemptId) ?? null;
   }
 
+  private hasExploratoryFidelityWaiverReview(version: ScenarioVersionRecord): boolean {
+    const authorUserId = this.resolveAuthorUserId(version.created_by);
+    const reviewRow = this.db
+      .prepare(
+        `SELECT r.review_id, r.reviewer_user_id, u.rbac_role, u.github_login
+           FROM scientific_reviews r
+           JOIN users u ON u.user_id = r.reviewer_user_id
+          WHERE r.scenario_id = ?
+            AND r.version_id = ?
+            AND r.review_kind = 'exploratory_fidelity_waiver'
+            AND r.reviewer_user_id <> r.author_user_id
+            AND r.reviewer_user_id <> ?
+            AND u.rbac_role IN ('scientific_reviewer', 'admin')
+          ORDER BY r.created_at DESC
+          LIMIT 1`,
+      )
+      .get(version.scenario_id, version.version_id, authorUserId) as
+      | { review_id: string; reviewer_user_id: string; rbac_role: string; github_login: string }
+      | undefined;
+    return Boolean(
+      reviewRow &&
+        reviewRow.github_login.trim().toLowerCase() !== version.created_by.trim().toLowerCase(),
+    );
+  }
+
+  private evaluateVersionFidelityDiagnosticsGate(
+    version: ScenarioVersionRecord | null,
+    isMumaxOracleAttempt: boolean,
+  ): {
+    readonly state: "clear" | "waived_exploratory" | "blocked";
+    readonly codes: readonly string[];
+  } {
+    if (!version || isMumaxOracleAttempt) {
+      return { state: "clear", codes: [] };
+    }
+    const diagnostics = Array.isArray(version.fidelity_diagnostics)
+      ? version.fidelity_diagnostics
+      : [];
+    const blocking = diagnostics.filter(
+      (d) => d && (d.severity === "unsupported" || d.severity === "diverged"),
+    );
+    if (blocking.length === 0) {
+      return { state: "clear", codes: [] };
+    }
+    const seen = new Set<string>();
+    const codes: string[] = [];
+    for (const d of blocking) {
+      const raw =
+        d.code?.trim() || d.symbol?.trim() || d.construct?.trim() || "UNSPECIFIED_DIAGNOSTIC";
+      if (!seen.has(raw)) {
+        seen.add(raw);
+        codes.push(raw);
+      }
+    }
+    const scenarioRow = this.db
+      .prepare("SELECT catalog_tier FROM scenarios WHERE scenario_id = ?")
+      .get(version.scenario_id) as { catalog_tier?: string | null } | undefined;
+    const catalogTier = (scenarioRow?.catalog_tier ?? "exploratory") as CatalogTier;
+    if (catalogTier === "exploratory" && this.hasExploratoryFidelityWaiverReview(version)) {
+      return { state: "waived_exploratory", codes };
+    }
+    return { state: "blocked", codes };
+  }
+
+  completeWorkerAttempt(
+    attemptId: string,
+    req: WorkerCompleteAttemptRequest,
+    serverTrust?: {
+      readonly trustedEquivalentBinaryCommitSha?: string | null;
+      readonly trustedEquivalentCheckoutCommitSha?: string | null;
+    },
+  ): CompleteWorkerAttemptOutcome {
+    const run = this.completeAttempt(attemptId, req, serverTrust);
+    const attempt = run.attempts.find((a) => a.attempt_id === attemptId) ?? null;
+    const result = attempt?.result ?? this.getAttemptResult(attemptId);
+    return { run, attempt, result };
+  }
+
   completeAttempt(
     attemptId: string,
     req: WorkerCompleteAttemptRequest,
@@ -7736,33 +7848,102 @@ export class TestLabStore {
           if (!file || sha256Buffer(file.content) !== record.sha256) return null;
           return parseJsonObjectSafe<Record<string, unknown>>(file.content.toString("utf8"));
         };
-        fidelityChecks.push(verifyEnergyRatio({
-          checks: fidelityChecks, target: targetExecutionId, resolved: req.resolved_solver_spec ?? null,
-          requestedIntegrator: requestedSpecObj?.integrator ?? null,
-          requestedStepSeconds: requestedStudyTimestepSeconds(requestedSpecObj),
-          observables: readProof("observables.json"), series: readProof("series.json"),
-        }));
-      }
-      const threePart = evaluateThreePartVerdict({
-        baseExecutionStatus: baseExecStatus,
-        basePhysicsVerdict: finalVerdict,
-        requestedSpec: requestedSpecObj,
-        resolvedSpec: req.resolved_solver_spec ?? null,
-        fidelityChecks,
-        explicitFidelityStatus: req.fidelity_status ?? null,
-        unsupportedReason: req.unsupported_reason ?? null,
-        commitMismatch: hasCommitMismatch,
-      });
-
-      // Enforce 3-part orthogonal gate (fidelity divergence / precision or device fallback blocks 'passed').
-      if (threePart.overallVerdict !== finalVerdict) {
-        finalVerdict = threePart.overallVerdict;
-      }
-      for (const reason of threePart.reasons) {
-        if (!evaluationReasons.includes(reason)) {
-          evaluationReasons.push(reason);
+          fidelityChecks.push(verifyEnergyRatio({
+            checks: fidelityChecks, target: targetExecutionId, resolved: req.resolved_solver_spec ?? null,
+            requestedIntegrator: requestedSpecObj?.integrator ?? null,
+            requestedStepSeconds: requestedStudyTimestepSeconds(requestedSpecObj),
+            observables: readProof("observables.json"), series: readProof("series.json"),
+          }));
         }
-      }
+
+        let executionManifest: {
+          stages_provenance?: readonly StageProvenanceRecord[] | null;
+          fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
+        } | null = null;
+        if (req.stages_provenance === undefined || req.fem_gpu_receipt === undefined) {
+          const manifestArt =
+            findAttemptArtifact("fullmag_execution.json") ??
+            findAttemptArtifact("execution_manifest.json");
+          if (manifestArt && manifestArt.producer === "worker") {
+            const manifestFile = this.readAttemptArtifactFile(attemptId, manifestArt.relative_path);
+            if (manifestFile && sha256Buffer(manifestFile.content) === manifestArt.sha256) {
+              executionManifest = parseJsonObjectSafe<{
+                stages_provenance?: readonly StageProvenanceRecord[] | null;
+                fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
+              }>(manifestFile.content.toString("utf8"));
+            }
+          }
+        }
+        const stagesProvenance: readonly StageProvenanceRecord[] | null = Array.isArray(
+          req.stages_provenance,
+        )
+          ? req.stages_provenance
+          : Array.isArray(executionManifest?.stages_provenance)
+            ? executionManifest.stages_provenance
+            : null;
+        const femGpuReceipt: FemGpuExecutionReceiptV1 | null =
+          req.fem_gpu_receipt !== undefined
+            ? (req.fem_gpu_receipt ?? null)
+            : executionManifest?.fem_gpu_receipt &&
+                typeof executionManifest.fem_gpu_receipt === "object" &&
+                !Array.isArray(executionManifest.fem_gpu_receipt)
+              ? executionManifest.fem_gpu_receipt
+              : null;
+        const stagesProvenanceJson = stagesProvenance ? JSON.stringify(stagesProvenance) : null;
+        const femGpuReceiptJson = femGpuReceipt ? JSON.stringify(femGpuReceipt) : null;
+
+        const isMumaxOracleAttempt =
+          attempt.solver_engine === "mumax3" ||
+          requestedSpecObj?.engine === "mumax3" ||
+          req.resolved_solver_spec?.engine === "mumax3";
+        const fidelityDiagGate = this.evaluateVersionFidelityDiagnosticsGate(
+          version,
+          isMumaxOracleAttempt,
+        );
+        let effectiveExplicitFidelityStatus: FidelityStatusKind | null =
+          req.fidelity_status ?? null;
+        if (fidelityDiagGate.state === "blocked") {
+          effectiveExplicitFidelityStatus = "blocked_by_fidelity";
+        } else if (fidelityDiagGate.state === "waived_exploratory") {
+          if (
+            effectiveExplicitFidelityStatus !== "diverged" &&
+            effectiveExplicitFidelityStatus !== "blocked_by_fidelity"
+          ) {
+            effectiveExplicitFidelityStatus = "warning";
+          }
+        }
+
+        const threePart = evaluateThreePartVerdict({
+          baseExecutionStatus: baseExecStatus,
+          basePhysicsVerdict: finalVerdict,
+          requestedSpec: requestedSpecObj,
+          resolvedSpec: req.resolved_solver_spec ?? null,
+          fidelityChecks,
+          stagesProvenance,
+          explicitFidelityStatus: effectiveExplicitFidelityStatus,
+          unsupportedReason: req.unsupported_reason ?? null,
+          commitMismatch: hasCommitMismatch,
+        });
+
+        // Enforce 3-part orthogonal gate (fidelity divergence / precision or device fallback blocks 'passed').
+        if (threePart.overallVerdict !== finalVerdict) {
+          finalVerdict = threePart.overallVerdict;
+        }
+        for (const reason of threePart.reasons) {
+          if (!evaluationReasons.includes(reason)) {
+            evaluationReasons.push(reason);
+          }
+        }
+        if (fidelityDiagGate.state === "blocked") {
+          const diagReason = `BLOCKED_BY_FIDELITY_DIAGNOSTIC:${fidelityDiagGate.codes.join(",")}`;
+          if (!evaluationReasons.includes(diagReason)) {
+            evaluationReasons.push(diagReason);
+          }
+        } else if (fidelityDiagGate.state === "waived_exploratory") {
+          if (!evaluationReasons.includes("WAIVED_EXPLORATORY")) {
+            evaluationReasons.push("WAIVED_EXPLORATORY");
+          }
+        }
       const resolvedSolverSpecJson = req.resolved_solver_spec
         ? JSON.stringify(req.resolved_solver_spec)
         : null;
@@ -7806,7 +7987,11 @@ export class TestLabStore {
         status: req.status,
         verdict: finalVerdict,
         verification_reasons: evaluationReasons,
-        physical_verification_passed: threePart.fidelityStatus === "diverged" ? false : physicalVerificationPassed,
+        physical_verification_passed:
+          threePart.fidelityStatus === "diverged" ||
+          threePart.fidelityStatus === "blocked_by_fidelity"
+            ? false
+            : physicalVerificationPassed,
         telemetry_complete: telemetryComplete,
         solver_duration_ms:
           req.solver_duration_ms ??
@@ -7892,6 +8077,8 @@ export class TestLabStore {
                   fidelity_status = ?,
                   fidelity_checks_json = ?,
                   physics_verdict = ?,
+                  stages_provenance_json = COALESCE(?, stages_provenance_json),
+                  fem_gpu_receipt_json = COALESCE(?, fem_gpu_receipt_json),
                   progress_pct = 100,
                   provenance_completeness = ?,
                   missing_provenance_fields_json = ?,
@@ -7926,6 +8113,8 @@ export class TestLabStore {
           threePart.fidelityStatus,
           fidelityChecksJson,
           threePart.physicsVerdict,
+          stagesProvenanceJson,
+          femGpuReceiptJson,
           provenanceCompleteness,
           JSON.stringify(missingProvenanceFields),
           hasCommitMismatch ? 1 : 0,
@@ -13370,25 +13559,196 @@ export class TestLabStore {
     }
   }
 
-  private lookupOracleCache(scriptSha: string, requiredFields: readonly string[] = [], excludeRunId: string | null = null) {
-    const rows = this.db.prepare(
-      `SELECT c.lab_run_id, c.attempt_id, c.oracle_version, c.gpu_arch, c.observables_json, c.created_at, a.status, a.verdict
-         FROM oracle_result_cache c
-         JOIN run_attempts a ON a.attempt_id = c.attempt_id AND a.lab_run_id = c.lab_run_id
-        WHERE c.script_sha256 = ? AND (? IS NULL OR c.lab_run_id != ?)
-          AND TRIM(c.observables_json) NOT IN ('{}', '')
-          AND ${eligibleOracleAttemptSql}
-        ORDER BY c.created_at DESC, c.attempt_id DESC`,
-    ).iterate(scriptSha, excludeRunId, excludeRunId);
-    for (const raw of rows) {
-      const row = raw as unknown as OracleCacheRow;
+  lookupOracleCache(params: LookupOracleCacheParams):
+    | (OracleCacheRow & {
+        readonly payload: Record<string, unknown>;
+        readonly observables: Record<string, number>;
+        readonly artifact: { readonly path: string; readonly sha256: string };
+      })
+    | null;
+  lookupOracleCache(
+    scriptSha: string,
+    requiredFields?: readonly string[],
+    excludeRunId?: string | null,
+  ):
+    | (OracleCacheRow & {
+        readonly payload: Record<string, unknown>;
+        readonly observables: Record<string, number>;
+        readonly artifact: { readonly path: string; readonly sha256: string };
+      })
+    | null;
+  lookupOracleCache(
+    scriptShaOrParams: string | LookupOracleCacheParams,
+    requiredFieldsArg: readonly string[] = [],
+    excludeRunIdArg: string | null = null,
+  ) {
+    const isObjectArg =
+      typeof scriptShaOrParams === "object" && scriptShaOrParams !== null;
+    const scriptSha = isObjectArg ? scriptShaOrParams.scriptSha256 : scriptShaOrParams;
+    const oracleVersion =
+      isObjectArg && scriptShaOrParams.oracleVersion !== undefined
+        ? scriptShaOrParams.oracleVersion
+        : null;
+    const gpuArch =
+      isObjectArg && scriptShaOrParams.gpuArch !== undefined
+        ? scriptShaOrParams.gpuArch
+        : null;
+    const epilogueVersion =
+      isObjectArg && scriptShaOrParams.epilogueVersion !== undefined
+        ? scriptShaOrParams.epilogueVersion
+        : null;
+    const requiredFields = isObjectArg
+      ? (scriptShaOrParams.requiredFields ?? [])
+      : requiredFieldsArg;
+    const excludeRunId = isObjectArg
+      ? (scriptShaOrParams.excludeRunId ?? null)
+      : excludeRunIdArg;
+
+    if (typeof scriptSha !== "string" || !scriptSha.trim()) {
+      return null;
+    }
+    if (oracleVersion !== null && !oracleVersion.trim()) {
+      return null;
+    }
+    if (epilogueVersion !== null && !epilogueVersion.trim()) {
+      return null;
+    }
+    const normalizedGpuArch =
+      typeof gpuArch === "string" && gpuArch.trim().length > 0 ? gpuArch.trim() : null;
+
+    const rows = this.db
+      .prepare(
+        `SELECT c.oracle_cache_key, c.lab_run_id, c.attempt_id, c.oracle_version, c.gpu_arch,
+                c.epilogue_version, c.observables_json, c.series_json,
+                c.observables_path, c.observables_sha256,
+                c.series_path, c.series_sha256,
+                c.ovf_path, c.ovf_sha256,
+                c.created_at, a.status, a.verdict
+           FROM oracle_result_cache c
+           JOIN run_attempts a ON a.attempt_id = c.attempt_id AND a.lab_run_id = c.lab_run_id
+          WHERE c.script_sha256 = ?
+            AND (? IS NULL OR c.oracle_version = ?)
+            AND (? IS NULL OR c.epilogue_version = ?)
+            AND (? IS NULL OR c.gpu_arch = ?)
+            AND (? IS NULL OR c.lab_run_id != ?)
+            AND TRIM(c.observables_json) NOT IN ('{}', '')
+            AND ${eligibleOracleAttemptSql}
+          ORDER BY c.created_at DESC, c.attempt_id DESC`,
+      )
+      .all(
+        scriptSha.trim(),
+        oracleVersion,
+        oracleVersion,
+        epilogueVersion,
+        epilogueVersion,
+        normalizedGpuArch,
+        normalizedGpuArch,
+        excludeRunId,
+        excludeRunId,
+      ) as unknown as OracleCacheRow[];
+
+    const artifactsRoot = path.resolve(this.artifactsDir);
+    const verifyTrackedDiskFile = (
+      relPath: string | null | undefined,
+      expectedSha: string | null | undefined,
+    ): boolean => {
+      if (
+        (relPath === null || relPath === undefined) &&
+        (expectedSha === null || expectedSha === undefined)
+      ) {
+        return true;
+      }
+      if (!relPath || !expectedSha) {
+        return false;
+      }
+      try {
+        const safeRel = sanitizeRelativePath(relPath, "relative_path");
+        const fullPath = path.resolve(artifactsRoot, safeRel);
+        if (!fullPath.startsWith(`${artifactsRoot}${path.sep}`) || !existsSync(fullPath)) {
+          return false;
+        }
+        const st = lstatSync(fullPath);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          return false;
+        }
+        return sha256Buffer(readFileSync(fullPath)) === expectedSha;
+      } catch {
+        return false;
+      }
+    };
+
+    const deleteStaleRow = (cacheKey: string) => {
+      if (!cacheKey) return;
+      this.db
+        .prepare("DELETE FROM oracle_result_cache WHERE oracle_cache_key = ?")
+        .run(cacheKey);
+    };
+
+    for (const row of rows) {
       const file = this.readOracleObservables(row.attempt_id, row.observables_json);
-      if (!file) continue;
+      const obsOk =
+        file !== null &&
+        verifyTrackedDiskFile(row.observables_path, row.observables_sha256);
+
+      let seriesOk = verifyTrackedDiskFile(row.series_path, row.series_sha256);
+      if (
+        seriesOk &&
+        typeof row.series_json === "string" &&
+        row.series_json.trim().startsWith('{"__disk_ref_v1":')
+      ) {
+        seriesOk = this.resolveOracleSeriesColumn(row.series_json) !== null;
+      }
+
+      let ovfOk = verifyTrackedDiskFile(row.ovf_path, row.ovf_sha256);
+
+      if (obsOk && (seriesOk || ovfOk)) {
+        const trackedAttemptArts = this.db
+          .prepare(
+            `SELECT relative_path, sha256
+               FROM attempt_artifacts
+              WHERE attempt_id = ?
+                AND producer = 'worker'
+                AND LOWER(relative_path) IN ('series.json', 'output/series.json', 'final_m.ovf', 'output/final_m.ovf')`,
+          )
+          .all(row.attempt_id) as Array<{ relative_path: string; sha256: string }>;
+        for (const art of trackedAttemptArts) {
+          const lower = art.relative_path.toLowerCase();
+          const diskArt = this.readAttemptArtifactFile(row.attempt_id, art.relative_path);
+          const intact =
+            diskArt !== null && sha256Buffer(diskArt.content) === art.sha256;
+          if (lower.endsWith("series.json") && !intact) {
+            seriesOk = false;
+          }
+          if (lower.endsWith("final_m.ovf") && !intact) {
+            ovfOk = false;
+          }
+        }
+      }
+
+      if (!obsOk || !seriesOk || !ovfOk || !file) {
+        deleteStaleRow(row.oracle_cache_key);
+        continue;
+      }
+
       const payload = parseOraclePayload(row.observables_json);
-      if (!payload) continue;
+      if (!payload) {
+        deleteStaleRow(row.oracle_cache_key);
+        continue;
+      }
       const observables = scalarOracleObservations(payload);
-      if (!Object.keys(observables).length || !requiredFields.every(key => Object.hasOwn(observables, key))) continue;
-      return { ...row, payload, observables, artifact: { path: file.record.relative_path, sha256: file.record.sha256 } };
+      if (!Object.keys(observables).length) {
+        deleteStaleRow(row.oracle_cache_key);
+        continue;
+      }
+      if (!requiredFields.every((key) => Object.hasOwn(observables, key))) {
+        continue;
+      }
+      return {
+        ...row,
+        payload,
+        observables,
+        artifact: { path: file.record.relative_path, sha256: file.record.sha256 },
+      };
     }
     return null;
   }
@@ -13426,31 +13786,70 @@ export class TestLabStore {
     }
     if (!scriptSha) return;
 
-    const oracleVersion = params.resolvedSpec?.oracle_version ?? "mumax3-unknown";
-    const gpuArch = params.resolvedSpec?.gpu_name ?? "cuda-unknown";
-
     const observablesFile = this.readOracleObservables(params.attemptId);
     if (!observablesFile) return;
     const observablesJson = observablesFile.content.toString("utf8");
+    const observablesRelPath = path.posix.join(
+      "attempts",
+      params.attemptId,
+      observablesFile.record.relative_path.replace(/\\/g, "/"),
+    );
+    const observablesSha256 = sha256Buffer(observablesFile.content);
+
     let seriesBuffer: Buffer | null = null;
-    let captureVersion = "v1";
+    let ovfRelPath: string | null = null;
+    let ovfSha256: string | null = null;
+    let parsedExec: {
+      oracle_capture_version?: string;
+      epilogue_version?: string;
+      gpu_arch?: string;
+      oracle_version?: string;
+    } | null = null;
+
     for (const art of params.uploadedArtifacts) {
       const lower = art.relative_path.toLowerCase();
       if (lower === "series.json" || lower === "output/series.json") {
         const file = this.readAttemptArtifactFile(params.attemptId, art.relative_path);
-        if (file) seriesBuffer = file.content;
+        if (file && file.record.producer === "worker" && sha256Buffer(file.content) === file.record.sha256) {
+          seriesBuffer = file.content;
+        }
+      } else if (lower === "final_m.ovf" || lower === "output/final_m.ovf") {
+        const file = this.readAttemptArtifactFile(params.attemptId, art.relative_path);
+        if (file && file.record.producer === "worker" && sha256Buffer(file.content) === file.record.sha256) {
+          ovfRelPath = path.posix.join(
+            "attempts",
+            params.attemptId,
+            file.record.relative_path.replace(/\\/g, "/"),
+          );
+          ovfSha256 = sha256Buffer(file.content);
+        }
       } else if (lower === "oracle_execution.json" || lower === "output/oracle_execution.json") {
         const file = this.readAttemptArtifactFile(params.attemptId, art.relative_path);
         if (file) {
-          const parsedExec = parseJsonObjectSafe<{ oracle_capture_version?: string }>(
-            file.content.toString("utf8"),
-          );
-          if (parsedExec?.oracle_capture_version) {
-            captureVersion = parsedExec.oracle_capture_version;
-          }
+          parsedExec = parseJsonObjectSafe<{
+            oracle_capture_version?: string;
+            epilogue_version?: string;
+            gpu_arch?: string;
+            oracle_version?: string;
+          }>(file.content.toString("utf8"));
         }
       }
     }
+
+    const oracleVersion =
+      params.resolvedSpec?.oracle_version?.trim() ||
+      parsedExec?.oracle_version?.trim() ||
+      "mumax3-unknown";
+    const gpuArch =
+      params.resolvedSpec?.gpu_arch?.trim() ||
+      parsedExec?.gpu_arch?.trim() ||
+      params.resolvedSpec?.gpu_name?.trim() ||
+      "cuda-unknown";
+    const epilogueVersion =
+      params.resolvedSpec?.epilogue_version?.trim() ||
+      parsedExec?.epilogue_version?.trim() ||
+      parsedExec?.oracle_capture_version?.trim() ||
+      "fmv-epilogue-v2";
 
     // Never poison oracle_result_cache with an empty observables payload.
     const parsedObs = parseOraclePayload(observablesJson);
@@ -13462,10 +13861,12 @@ export class TestLabStore {
       script_sha256: scriptSha,
       oracle_version: oracleVersion,
       gpu_arch: gpuArch,
-      capture_version: captureVersion,
+      epilogue_version: epilogueVersion,
     });
 
     let seriesColumnValue: string | null = null;
+    let seriesRelPath: string | null = null;
+    let seriesSha256: string | null = null;
     if (seriesBuffer !== null) {
       const oracleCacheRoot = path.resolve(this.artifactsDir, "oracle-cache");
       const relSeriesPath = `oracle-cache/${cacheKey}/series.json`;
@@ -13477,10 +13878,12 @@ export class TestLabStore {
       const tmpSeriesPath = `${targetSeriesPath}.tmp-${randomBytes(4).toString("hex")}`;
       writeFileSync(tmpSeriesPath, seriesBuffer);
       renameSync(tmpSeriesPath, targetSeriesPath);
+      seriesRelPath = relSeriesPath;
+      seriesSha256 = sha256Buffer(seriesBuffer);
       seriesColumnValue = JSON.stringify({
         __disk_ref_v1: true,
         relative_path: relSeriesPath,
-        sha256: sha256Buffer(seriesBuffer),
+        sha256: seriesSha256,
         size_bytes: seriesBuffer.length,
       });
     }
@@ -13488,19 +13891,28 @@ export class TestLabStore {
     this.db
       .prepare(
         `INSERT OR REPLACE INTO oracle_result_cache (
-          oracle_cache_key, script_sha256, oracle_version, gpu_arch,
-          lab_run_id, attempt_id, observables_json, series_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          oracle_cache_key, script_sha256, oracle_version, gpu_arch, epilogue_version,
+          lab_run_id, attempt_id, observables_json, series_json,
+          observables_path, observables_sha256, series_path, series_sha256,
+          ovf_path, ovf_sha256, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         cacheKey,
         scriptSha,
         oracleVersion,
         gpuArch,
+        epilogueVersion,
         params.labRunId,
         params.attemptId,
         observablesJson,
         seriesColumnValue,
+        observablesRelPath,
+        observablesSha256,
+        seriesRelPath,
+        seriesSha256,
+        ovfRelPath,
+        ovfSha256,
         params.now,
       );
   }
@@ -13808,6 +14220,8 @@ export class TestLabStore {
       "FEM_DEMAG_MISMATCH",
       "MISSING_RESOLVED_SOLVER_SPEC",
       "EXPERIMENT_FIDELITY_DIVERGED",
+      "EXPERIMENT_BLOCKED_BY_FIDELITY",
+      "WAIVED_EXPLORATORY",
       "COMMIT_MISMATCH",
       "UNSUPPORTED_COMBINATION",
     ]);
@@ -14018,7 +14432,10 @@ export class TestLabStore {
 
         const prevResult = parseJsonObjectSafe<CertifiedAttemptResult>(attempt.result_json);
         const preservedReasons = (prevResult?.verification_reasons ?? []).filter(
-          (r) => !r.startsWith("BASELINE_PENDING:") && !recomputedReasonSet.has(r),
+          (r) =>
+            !r.startsWith("BASELINE_PENDING:") &&
+            !r.startsWith("BLOCKED_BY_FIDELITY_DIAGNOSTIC:") &&
+            !recomputedReasonSet.has(r),
         );
 
         const evaluation = evaluateAttemptVerdict({
@@ -14053,13 +14470,35 @@ export class TestLabStore {
           typeof attempt.fidelity_checks_json === "string" && attempt.fidelity_checks_json.trim()
             ? (JSON.parse(attempt.fidelity_checks_json) as FidelityCheckRecord[])
             : [];
-        const explicitFid: FidelityStatusKind | null =
+        const sibStagesProvenance: readonly StageProvenanceRecord[] | null =
+          typeof attempt.stages_provenance_json === "string" &&
+          attempt.stages_provenance_json.trim()
+            ? (JSON.parse(attempt.stages_provenance_json) as StageProvenanceRecord[])
+            : null;
+        const storedFid: FidelityStatusKind | null =
           attempt.fidelity_status === "verified" ||
           attempt.fidelity_status === "warning" ||
           attempt.fidelity_status === "diverged" ||
+          attempt.fidelity_status === "blocked_by_fidelity" ||
           attempt.fidelity_status === "not_applicable"
             ? (attempt.fidelity_status as FidelityStatusKind)
             : null;
+        const isSibMumax =
+          attempt.solver_engine === "mumax3" ||
+          sibReqSpec?.engine === "mumax3" ||
+          sibResolvedSpec?.engine === "mumax3";
+        const fidelityDiagGate = this.evaluateVersionFidelityDiagnosticsGate(version, isSibMumax);
+        let explicitFid: FidelityStatusKind | null = storedFid;
+        const extraDiagReasons: string[] = [];
+        if (fidelityDiagGate.state === "blocked") {
+          explicitFid = "blocked_by_fidelity";
+          extraDiagReasons.push(
+            `BLOCKED_BY_FIDELITY_DIAGNOSTIC:${fidelityDiagGate.codes.join(",")}`,
+          );
+        } else if (fidelityDiagGate.state === "waived_exploratory") {
+          explicitFid = storedFid === "diverged" ? "diverged" : "warning";
+          extraDiagReasons.push("WAIVED_EXPLORATORY");
+        }
         const baseExecStatus: ExecutionStatusKind =
           baseVerdict === "timed_out"
             ? "timed_out"
@@ -14073,6 +14512,7 @@ export class TestLabStore {
           requestedSpec: sibReqSpec,
           resolvedSpec: sibResolvedSpec,
           fidelityChecks,
+          stagesProvenance: sibStagesProvenance,
           explicitFidelityStatus: explicitFid,
           commitMismatch: hasCommitMismatch,
         });
@@ -14084,6 +14524,7 @@ export class TestLabStore {
             ...stillPendingReasons,
             ...evaluation.reasons,
             ...threePart.reasons,
+            ...extraDiagReasons,
           ]),
         );
 
@@ -14100,7 +14541,11 @@ export class TestLabStore {
             ...prevResult,
             verdict: finalVerdict,
             verification_reasons: evaluationReasons,
-            physical_verification_passed: threePart.fidelityStatus === "diverged" ? false : physicalVerificationPassed,
+            physical_verification_passed:
+              threePart.fidelityStatus === "diverged" ||
+              threePart.fidelityStatus === "blocked_by_fidelity"
+                ? false
+                : physicalVerificationPassed,
             assertions: persistedEvidence,
             certified_at: now,
           };

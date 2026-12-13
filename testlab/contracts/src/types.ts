@@ -1977,6 +1977,8 @@ export interface ResolvedSolverSpec {
   readonly integrator?: LlgIntegratorChoice | null;
   readonly relaxation?: RelaxationAlgorithmChoice | null;
   readonly oracle_version?: string | null;
+  readonly gpu_arch?: string | null;
+  readonly epilogue_version?: string | null;
   readonly gpu_name?: string | null;
   readonly gpu_model?: string | null;
   readonly gpu_uuid?: string | null;

@@ -1186,10 +1186,14 @@ export function createSolverRunnerLoop(options: {
 
 export {
   buildSafeFinalStateEpilogue,
+  FMV_MUMAX3_EPILOGUE_VERSION,
   Mumax3OracleAdapter,
+  normalizeCudaComputeCapability,
   parseExpectOutputs,
   parseFmvScalarOutputs,
   parseMumax3TableTxt,
+  type Mumax3OracleAdapterOptions,
+  type OracleCommandRunner,
 } from "./mumax3-oracle.js";
 export {
   findFinalMagnetizationOvf,
