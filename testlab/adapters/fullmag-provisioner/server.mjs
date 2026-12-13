@@ -1037,6 +1037,9 @@ async function executeFastRpcJob(job, ctx) {
           `[GIT_DIFF_FAILED] git diff --name-only ${baseSha.slice(0, 10)}..${headSha.slice(0, 10)} zakończył się błędem: ${(diffRes.stderr || diffRes.stdout).trim()}`,
         );
       }
+      if (diffRes.stdoutTruncated) {
+        throw new Error("[GIT_DIFF_TRUNCATED] Lista zmian przekracza limit odczytu fast RPC.");
+      }
       const changedFiles = diffRes.stdout
         .split(/\r?\n/)
         .map((line) => line.trim())

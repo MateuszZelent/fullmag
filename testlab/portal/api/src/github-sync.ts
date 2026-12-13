@@ -15,6 +15,10 @@ const MAX_ZIP_ENTRIES = 64;
 const MAX_ZIP_ENTRY_BYTES = 2 * 1024 * 1024; // 2 MiB per JSON report entry
 const MAX_ZIP_TOTAL_BYTES = 8 * 1024 * 1024; // 8 MiB cumulative uncompressed output
 
+// Older provisioners silently truncated git diff --name-only at this many characters.
+// At the boundary, wait for a full remote snapshot instead of trusting a partial list.
+const LEGACY_GIT_DIFF_CAPTURE_CHARS = 256 * 1024;
+
 export interface GitHubRemoteSyncConfig {
   readonly repo: string;
   readonly token: string | null;
@@ -393,9 +397,13 @@ export class GitHubRemoteSync {
         try {
           const rpcFiles = await this.resolveTruncatedDiffViaFastRpc(base, head);
           if (Array.isArray(rpcFiles)) {
-            changedFiles = rpcFiles.map((f) => String(f ?? "").trim()).filter(Boolean);
-            filesTruncated = false;
-            diffSource = "provisioner_git";
+            const paths = rpcFiles.map((f) => String(f ?? "").trim()).filter(Boolean);
+            const capturedChars = paths.reduce((total, file) => total + file.length + 1, 0);
+            if (paths.length >= changedFiles.length && capturedChars < LEGACY_GIT_DIFF_CAPTURE_CHARS) {
+              changedFiles = paths;
+              filesTruncated = false;
+              diffSource = "provisioner_git";
+            }
           }
         } catch {
           // Fail closed to "unknown" when no provisioner is online or fast_rpc errors

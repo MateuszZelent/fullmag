@@ -18,6 +18,7 @@ import {
 import {
   SlotPoolManager,
   defaultDiskProbe,
+  defaultExecCommand,
   parseDfPkOutput,
 } from "../../../adapters/fullmag-provisioner/slot-pool.mjs";
 
@@ -633,6 +634,7 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
     mkdirSync(path.join(mainRepo, "scripts"), { recursive: true });
     writeFileSync(path.join(mainRepo, "scripts", "docker_dev.py"), "# stub\n");
 
+    let simulateLongDiff = false;
     // Initialize real temporary git repo with two commits to test real git_diff_files fast_rpc
     execFileSync("git", ["init", "-b", "master"], { cwd: mainRepo, stdio: "ignore" });
     execFileSync("git", ["config", "user.email", "test@fullmag.local"], { cwd: mainRepo, stdio: "ignore" });
@@ -757,6 +759,11 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
         pollIdleMs: 20,
         execCommand: async (bin: string, args: string[], opts?: { cwd?: string }) => {
           if (bin === "git") {
+            if (simulateLongDiff && args.includes("diff")) {
+              return defaultExecCommand(process.execPath, ["-e",
+                'process.stdout.write("docs/abc.md\\n".repeat(25000) + "testlab/package.json\\n")',
+              ]);
+            }
             const stdout = execFileSync(bin, args, { cwd: opts?.cwd ?? mainRepo, encoding: "utf8" });
             return { exitCode: 0, stdout, stderr: "" };
           }
@@ -834,6 +841,15 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
       );
       assert.equal(dockerNetCalls.filter((c) => c[1] === "disconnect").length, 0);
       assert.equal(execCalls.some((c) => c.includes("--force")), false);
+
+      // A subprocess can exit successfully with more paths than the runner captured.
+      simulateLongDiff = true;
+      await assert.rejects(() => dispatchFastRpcToProvisioner(store, {
+        nodeId: "eos",
+        rpcKind: "git_diff_files",
+        payload: { base_sha: baseSha, head_sha: headSha },
+        timeoutMs: 5000,
+      }), (err: unknown) => (err as { code?: string }).code === "GIT_DIFF_TRUNCATED");
 
       // Release slow build and wait for completion
       releaseSlowBuild();

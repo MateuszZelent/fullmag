@@ -397,6 +397,28 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
     }
   });
 
+  it("does not mistake the legacy provisioner output limit for a complete Git diff", async () => {
+    const fx = createTestHubFixture();
+    try {
+      // The next omitted path could be the first file under testlab/.
+      const paths = Array.from({ length: 2048 }, (_, i) => ("docs/" + i + "-").padEnd(124, "a") + ".md");
+      assert.equal(paths.join("\n").length + 1, 256 * 1024);
+      const sync = new GitHubRemoteSync({
+        store: fx.store,
+        config: { repo: "MateuszZelent/fullmag", token: "fixture", syncIntervalS: 60 },
+        fetchImpl: async () => Response.json({
+          status: "ahead", ahead_by: 1, files: paths.slice(0, 300).map(filename => ({ filename })),
+        }),
+        resolveTruncatedDiffViaFastRpc: async () => paths,
+      });
+      const result = await sync.compareCommits("a".repeat(40), "b".repeat(40));
+      assert.equal(result?.status, "unknown");
+      assert.equal(result?.source, "github_api");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   it("keeps a full Git comparison received during a truncated GitHub request", async () => {
     const fx = createTestHubFixture();
     try {
