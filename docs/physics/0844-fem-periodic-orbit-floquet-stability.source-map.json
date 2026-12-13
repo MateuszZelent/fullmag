@@ -282,7 +282,9 @@
       "sources": [
         "dc-hill-contract",
         "hill-core",
-        "dc-growth"
+        "dc-growth",
+        "signed-q-realification",
+        "gamma-rank"
       ]
     },
     {
@@ -1214,7 +1216,7 @@
       "id": "signed-q-realification",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
       "symbol": "FloquetHillStatus solve_dense_spectrum",
-      "responsibility": "Rozdziela widmo niezerowego Q od sprzężonej kopii w rzeczywistej macierzy i sprawdza każdą parę na pierwotnym operatorze."
+      "responsibility": "Rozdziela sprzężone kopie dla niezerowego Q, weryfikuje pary na pierwotnym operatorze i sprawdza krotność wokół fazy 2C."
     },
     {
       "id": "test-signed-q-realification",

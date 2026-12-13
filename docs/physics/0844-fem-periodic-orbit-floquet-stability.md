@@ -687,6 +687,25 @@ wtedy, gdy niestabilny mnożnik wpada w tolerancję akceptacji fazy.
 Rozstrzygnięcie o zaniku poprzecznym wymaga pojedynczego rozpoznanego
 modu fazowego.
 
+Dla 2C w obu obcięciach solver liczy surowe wartości własne spełniające
+$|\mu|\leq 10^{-8}\omega_p$. Uwzględnia tylko wartości, których wszystkie
+przyjęte rzuty są wycentrowane w paśmie harmonicznych. Jeden indeks
+rzeczywistego problemu własnego liczymy raz, nawet jeśli oba rzuty są
+niezerowe. Przed sprowadzeniem do pasma głównego obszar wokół zera
+nie zawiera przesuniętych o $\pm\mathrm i\omega_p$ kopii modu fazowego.
+W rzeczywistej reprezentacji macierzy zespolonej każdej wartości
+odpowiada także sprzężona kopia. Liczba indeksów w tym dysku powinna
+więc wynosić najwyżej dwukrotność liczby zachowanych w nim niezależnych
+modów fizycznych.
+
+Przekroczenie tej granicy oznacza nierozdzieloną krotność. Jeżeli do
+zapełnienia żądanej listy trzeba byłoby włączyć mod o
+$\operatorname{Re}\mu<-10^{-8}\omega_p$, solver odrzuca certyfikację.
+Krótsza lista może kończyć się w grupie neutralnej. Test dwóch niezależnych
+oscylatorów z $m_z=1/4$ bez wymiany wymaga zachowania obu kierunków
+fazowych i obu wykładników amplitudowych. Kontrola dotyczy rozdzielczości
+numerycznej. Nie wyznacza długości łańcucha Jordana.
+
 Dla niestacjonarnej orbity autonomicznej wektor przesunięcia fazy w reperze stycznym to $\mathbf v_{\rm phase}=W^\mathsf T\dot{\mathbf m}_\star$. Różniczkując go w poruszającym się reperze dostajemy
 
 ```{math}
@@ -1019,7 +1038,7 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py` | `test_checker_rejects_the_three_audited_demag_operator_scale_mutations` | Odrzuca niezależnie obliczone mutacje skali operatora 0, -1 i 2 oraz weryfikuje częstość punktu źródłowego. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `larmor_phase_vector_requires_connection_subtraction` | Sprawdza transport wektora fazowego z poprawnym i odwróconym znakiem koneksji oraz mnożniki przy dwóch kątach. |
 | `backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp` | `void test_periodic_demag_weak_form` | Sprawdza przyrost pola P1 i P2 z dokładnych całek elementowych dla Γ, małego Q i obu znaków Q. |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `FloquetHillStatus solve_dense_spectrum` | Rozdziela widmo niezerowego Q od sprzężonej kopii w rzeczywistej macierzy i sprawdza każdą parę na pierwotnym operatorze. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `FloquetHillStatus solve_dense_spectrum` | Rozdziela sprzężone kopie dla niezerowego Q, weryfikuje pary na pierwotnym operatorze i sprawdza krotność wokół fazy 2C. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `near_gamma_preserves_signed_complex_bloch_exponents` | Sprawdza oba wykładniki dla analitycznego zespolonego pola przy małych dodatnich i ujemnych Q. |
 | `crates/fullmag-runner/src/orbit_branch.rs` | `phase_samples_sha256` | Wiąże punkt kontynuacji z próbkami namagnesowania za pomocą SHA-256. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma` | Sprawdza blok Jordana w Γ, odrzuca błędną pochodną wymiany w kierunku fazy i zachowuje surowe wykładniki dla niezerowego Q. |

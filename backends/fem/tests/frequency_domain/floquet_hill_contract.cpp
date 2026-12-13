@@ -1127,7 +1127,7 @@ bool auto_oscillator_checks_full_llgs_before_linearizing()
                          const double *m, double *h, double *torque,
                          char *, std::size_t) noexcept {
         const auto &par = *static_cast<Model *>(user);
-        if (spins != (par.exchange > 0.0 ? 4u : 1u)) {
+        if (par.exchange > 0.0 ? spins != 4u : (spins != 1u && spins != 2u)) {
             return false;
         }
         for (std::size_t i = 0u; i < 3u * count * spins; i += 3u) {
@@ -1163,15 +1163,16 @@ bool auto_oscillator_checks_full_llgs_before_linearizing()
     for (std::size_t i = 0u; i < kPhaseCount; ++i) {
         phases[i] = kTwoPi * static_cast<double>(i) / static_cast<double>(kPhaseCount);
     }
-    struct Case { double u; double exchange; };
-    for (const Case sample : {Case{0.25, 0.0}, Case{0.02, 0.0},
-                              Case{0.0965, 60.0}, Case{0.0755, 60.0},
-                              Case{1.0 / 12.0, 60.0}, Case{1.0 / 12.0 + 1.0e-7, 60.0},
-                              Case{1.0 / 12.0 - 1.0e-7, 60.0}}) {
+    struct Case { double u; double exchange; std::size_t spins; };
+    for (const Case sample : {Case{0.25, 0.0, 1u}, Case{0.02, 0.0, 1u},
+                              Case{0.25, 0.0, 2u},
+                              Case{0.0965, 60.0, 4u}, Case{0.0755, 60.0, 4u},
+                              Case{1.0 / 12.0, 60.0, 4u}, Case{1.0 / 12.0 + 1.0e-7, 60.0, 4u},
+                              Case{1.0 / 12.0 - 1.0e-7, 60.0, 4u}}) {
         const double u = sample.u;
         model.reference = u;
         model.exchange = sample.exchange;
-        const std::size_t spins = model.exchange > 0.0 ? 4u : 1u;
+        const std::size_t spins = sample.spins;
         const double omega = model.base + model.anisotropy * u;
         const auto cone = circular_orbit(std::acos(u));
         std::vector<double> orbit(3u * kPhaseCount * spins);
@@ -1183,7 +1184,7 @@ bool auto_oscillator_checks_full_llgs_before_linearizing()
         problem.spin_count = spins;
         problem.phase_count = kPhaseCount;
         problem.hill_harmonics = 3u;
-        problem.num_exponents = 2u;
+        problem.num_exponents = spins == 2u ? 4u : 2u;
         problem.phase_rad = phases.data();
         problem.orbit_m_aos = orbit.data();
         problem.alpha_by_spin = damping.data();
@@ -1199,12 +1200,25 @@ bool auto_oscillator_checks_full_llgs_before_linearizing()
             return solve_floquet_hill(problem, &result, error.data(), error.size());
         };
         const double factor = model.alpha * (1.0 - u * u) / (1.0 + model.alpha * model.alpha);
-        const auto has = [&](double mu) {
-            return std::any_of(result.exponents_s_inv.begin(), result.exponents_s_inv.end(),
+        const auto count = [&](double mu) {
+            return std::count_if(result.exponents_s_inv.begin(), result.exponents_s_inv.end(),
                 [mu](std::complex<double> value) { return std::abs(value - mu) < 1.0e-8; });
         };
+        const auto has = [&](double mu) { return count(mu) != 0; };
         const double predicted = factor * (model.anisotropy - 3.0 * omega / (5.0 - 3.0 * u));
         const auto status = solve();
+        if (spins == 2u) {
+            // Two disconnected cycles have independent phase directions at
+            // the same exponent. Their repeated amplitude rate is also real.
+            if (!check(status == FloquetHillStatus::success && result.certified &&
+                       result.goldstone_valid && result.exponents_s_inv.size() == 4u &&
+                       count(0.0) == 2 && count(predicted) == 2,
+                       "2C must keep two independent phases and both amplitude modes")) {
+                report_diagnostics("2C independent CPP phases", status, result, error.data());
+                return false;
+            }
+            continue;
+        }
         if (std::abs(predicted) <= 1.0e-8 * omega) {
             // At the fold, the common phase and amplitude span a Jordan
             // block. Requesting two leading exponents must not replace its
@@ -1226,6 +1240,12 @@ bool auto_oscillator_checks_full_llgs_before_linearizing()
             if (!check(neutral_pair || unresolved,
                        "2C must not certify exchange decay for a coalescing CPP phase pair")) {
                 report_diagnostics("2C CPP fold", status, result, error.data());
+                return false;
+            }
+            problem.num_exponents = 1u;
+            if (!check(solve() == FloquetHillStatus::success && result.certified &&
+                       result.exponents_s_inv.size() == 1u && has(0.0),
+                       "a leading phase alone never substitutes a decaying exchange mode")) {
                 return false;
             }
             continue;

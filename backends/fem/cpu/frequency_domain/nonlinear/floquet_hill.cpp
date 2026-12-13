@@ -2367,6 +2367,11 @@ FloquetHillStatus solve_dense_spectrum(
     out.harmonics = harmonics;
     out.raw_candidates.reserve(split_channels ? complex_dimension :
                                static_cast<std::size_t>(converged));
+    const auto centered = [](const EigenCandidate &candidate) {
+        return std::abs(candidate.harmonic_centroid) <= 0.5 + 1.0e-8;
+    };
+    const double phase_band = 1.0e-8 * omega;
+    std::size_t realified_phase_count = 0u;
     for (PetscInt index = 0; index < converged; ++index) {
         if (interrupted(problem)) {
             error = "Floquet-Hill solve interrupted while extracting dense EPS eigenpairs";
@@ -2537,6 +2542,7 @@ FloquetHillStatus solve_dense_spectrum(
             error = diagnostic;
             return FloquetHillStatus::residual_rejected;
         }
+        const std::size_t first_projection = out.raw_candidates.size();
         if (plus_valid) {
             append_projected_candidate(
                 std::move(mode_plus), plus_norm, plus_residual);
@@ -2544,6 +2550,16 @@ FloquetHillStatus solve_dense_spectrum(
         if (minus_valid) {
             append_projected_candidate(
                 std::move(mode_minus), minus_norm, minus_residual);
+        }
+        // Count an EPS eigenvalue once, even if both projections survived.
+        // Use the raw frequency so temporal copies at +/-i*omega cannot
+        // inflate the algebraic count around the autonomous phase.
+        if (problem.orbit_kind == FloquetHillOrbitKind::auto_oscillator_2c &&
+            std::abs(eigenvalue) <= phase_band &&
+            std::all_of(out.raw_candidates.begin() +
+                            static_cast<std::ptrdiff_t>(first_projection),
+                        out.raw_candidates.end(), centered)) {
+            ++realified_phase_count;
         }
     }
     if (!resources.close()) {
@@ -2637,13 +2653,11 @@ FloquetHillStatus solve_dense_spectrum(
         return FloquetHillStatus::success;
     }
     const double grouping_tolerance = 1.0e-8 * grouping_scale;
-    constexpr double kCenteringTolerance = 1.0e-8;
     for (const EigenCandidate &candidate : out.raw_candidates) {
         // Integer Floquet shifts move the energy centroid by an integer. Rank
         // only representatives in the centered cell |<h>| <= 1/2; retain all
         // raw candidates above for the separate +/- replica certification.
-        if (!std::isfinite(candidate.harmonic_centroid) ||
-            std::abs(candidate.harmonic_centroid) > 0.5 + kCenteringTolerance) {
+        if (!centered(candidate)) {
             continue;
         }
         auto found = std::find_if(out.unique_candidates.begin(), out.unique_candidates.end(),
@@ -2667,6 +2681,32 @@ FloquetHillStatus solve_dense_spectrum(
     }
     if (!split_channels) {
         retain_independent_gamma_modes(out.unique_candidates, dof, harmonics, omega, true);
+    }
+    if (realified_phase_count > 2u) {
+        // A second multiplier can coalesce with the neutral phase at a
+        // fold of cycles. Realification contributes two copies per root.
+        // If the rank test lost a direction, never substitute a faster
+        // decaying mode and thereby certify transverse stability.
+        std::size_t phase_modes = 0u;
+        std::size_t at_or_above_phase = 0u;
+        for (const auto &candidate : out.unique_candidates) {
+            if (std::abs(candidate.principal_mu) <= phase_band) {
+                ++phase_modes;
+            }
+            if (candidate.principal_mu.real() >= -phase_band) {
+                ++at_or_above_phase;
+            }
+        }
+        if (realified_phase_count > 2u * phase_modes &&
+            at_or_above_phase < problem.num_exponents) {
+            char diagnostic[256]{};
+            std::snprintf(diagnostic, sizeof(diagnostic),
+                "2C phase multiplicity unresolved at K=%zu: %zu realified roots, "
+                "%zu independent modes within %.6e s^-1 of zero",
+                harmonics, realified_phase_count, phase_modes, phase_band);
+            error = diagnostic;
+            return FloquetHillStatus::convergence_rejected;
+        }
     }
     if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a && !reflector.empty()) {
         recover_isolated_phase_line(
@@ -3355,7 +3395,8 @@ FloquetHillStatus solve_floquet_hill(
         }
         if (status != FloquetHillStatus::success) {
             write_error(error_message, error_capacity, error);
-            if (status == FloquetHillStatus::residual_rejected) {
+            if (status == FloquetHillStatus::residual_rejected ||
+                status == FloquetHillStatus::convergence_rejected) {
                 *out_result = result;
             }
             return status;
