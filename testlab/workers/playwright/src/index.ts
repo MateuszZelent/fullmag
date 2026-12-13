@@ -661,6 +661,26 @@ export {
   type PickViewport3DInput,
 } from "./stages/actions.js";
 export {
+  compileUiStagesToPlaywrightSpec,
+  extractCustomSpecBlocks,
+  type CompileUiStagesOptions,
+  type CompileUiStagesResult,
+  type UiStagesCompileManifestInput,
+} from "./stages/compiler.js";
+export type {
+  GuardianCheckpointKind,
+  GuardianFinding,
+  GuardianReport,
+  ScenarioManifestV1,
+  SemanticTargetLocator,
+  StageBarrierSpec,
+  UiActionSpec,
+  UiGuardianPolicy,
+  UiSeedSpec,
+  UiStageAssertionSpec,
+  UiStageSpec,
+} from "@testlab/contracts";
+export {
   RECORDER_WIRE_PROTOCOL_VERSION,
   type BackgroundTrackingMode,
   type CapturedSealPointerDownPayload,
