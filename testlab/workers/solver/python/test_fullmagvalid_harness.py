@@ -14,6 +14,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from fullmagvalid_harness import (
+    _extract_characteristic_lengths_nm,
+    _is_demag_enabled,
+    _is_exchange_enabled,
     _read_native_stage_provenance,
     _read_zarr_final_magnetization,
     _validate_stage_gpu_receipts,
@@ -2056,6 +2059,281 @@ class FdmMultilayerAndExchangeLengthFidelityTests(unittest.TestCase):
             [c["check_id"] for c in no_ex_manifest["fidelity_checks"]],
         )
 
+    def test_disable_demag_regional_exchange_omits_l_ex_and_preserves_verified_status(self) -> None:
+        # Simulates regional-exchange-spatial-convergence (nx=8, L=64 nm -> h=8 nm, W=4 nm,
+        # Ms1=8e5 A/m, Aex1=1.3e-11 J/m, Ku1=0) with study.exchange() + study.disable_demag().
+        exchange_cls = type("Exchange", (), {"to_ir": lambda self: {"kind": "exchange"}})
+        demag_cls = type("Demag", (), {"to_ir": lambda self: {"kind": "demag", "realization": "auto"}})
+
+        rod_mat = SimpleNamespace(name="rod_mat", Ms=8.0e5, A=1.3e-11, alpha=0.5, Ku1=None)
+        rod_mag = SimpleNamespace(name="rod", material=rod_mat)
+
+        def make_problem_and_ir(*, enable_exchange: bool = True, enable_demag: bool = False):
+            energy_terms_objs = []
+            if enable_exchange:
+                energy_terms_objs.append(exchange_cls())
+            if enable_demag:
+                energy_terms_objs.append(demag_cls())
+            energy_tuple = tuple(energy_terms_objs)
+            ir_dict = {
+                "ir_version": "1.0.0",
+                "materials": [
+                    {
+                        "name": "rod_mat",
+                        "saturation_magnetisation": 8.0e5,
+                        "exchange_stiffness": 1.3e-11,
+                        "damping": 0.5,
+                        "uniaxial_anisotropy": None,
+                    }
+                ],
+                "magnets": [{"name": "rod", "material": "rod_mat"}],
+                "energy_terms": [t.to_ir() for t in energy_tuple],
+                "backend_policy": {
+                    "requested_backend": "fdm",
+                    "execution_precision": "double",
+                    "discretization_hints": {
+                        "fdm": {"default_cell": [8.0e-9, 4.0e-9, 4.0e-9]},
+                        "fem": None,
+                    },
+                },
+            }
+
+            class AuthoredProblem:
+                def __init__(self) -> None:
+                    self.name = "regional_exchange_spatial_convergence"
+                    self.magnets = (rod_mag,)
+                    self.energy = energy_tuple
+                    self.runtime = SimpleNamespace(
+                        backend_target="fdm",
+                        device_target="cpu",
+                        execution_precision="double",
+                        execution_mode="strict",
+                    )
+                    self.discretization = SimpleNamespace(
+                        fdm=SimpleNamespace(default_cell=(8.0e-9, 4.0e-9, 4.0e-9)),
+                        fem=None,
+                    )
+                    self.study = Relaxation(algorithm="llg_overdamped")
+
+                def to_ir(self, **_kwargs: object) -> dict:
+                    return ir_dict
+
+            return AuthoredProblem(), ir_dict
+
+        prob_no_demag, ir_no_demag = make_problem_and_ir(enable_exchange=True, enable_demag=False)
+        prob_with_demag, ir_with_demag = make_problem_and_ir(enable_exchange=True, enable_demag=True)
+        prob_no_ex_no_demag, ir_no_ex_no_demag = make_problem_and_ir(
+            enable_exchange=False, enable_demag=False
+        )
+
+        # 1. Direct _is_demag_enabled / _is_exchange_enabled / _extract_characteristic_lengths_nm checks
+        # across Problem, ProblemIR, explicit boolean/interactions mocks, and minimal synthetic mocks.
+        self.assertFalse(_is_demag_enabled(prob_no_demag))
+        self.assertFalse(_is_demag_enabled(ir_no_demag))
+        self.assertTrue(_is_exchange_enabled(None, prob_no_demag))
+        self.assertTrue(_is_exchange_enabled(None, ir_no_demag))
+        self.assertEqual(_extract_characteristic_lengths_nm(None, None, problem=prob_no_demag), (None, None))
+        self.assertEqual(_extract_characteristic_lengths_nm(None, None, problem=ir_no_demag), (None, None))
+
+        # Explicit disable flags / interactions variants also return False, while minimal mock stays True.
+        self.assertFalse(_is_demag_enabled(SimpleNamespace(demag_enabled=False)))
+        self.assertFalse(_is_demag_enabled(SimpleNamespace(disable_demag=True)))
+        self.assertFalse(_is_demag_enabled({"interactions": {"demag": {"enabled": False}}}))
+        self.assertTrue(_is_demag_enabled(SimpleNamespace(magnets=[rod_mag])))
+
+        # When both exchange and demag are disabled on Problem (energy=()) or ProblemIR (energy_terms=[]),
+        # _is_exchange_enabled is False and characteristic_lengths_nm overrides do NOT fabricate lengths.
+        self.assertFalse(_is_exchange_enabled(None, prob_no_ex_no_demag))
+        self.assertFalse(_is_exchange_enabled(None, ir_no_ex_no_demag))
+        self.assertEqual(
+            _extract_characteristic_lengths_nm(
+                {"characteristic_lengths_nm": {"l_ex_nm": 5.0}},
+                None,
+                problem=prob_no_ex_no_demag,
+                spec={"characteristic_lengths_nm": {"l_ex_nm": 5.0}},
+            ),
+            (None, None),
+        )
+        self.assertEqual(
+            _extract_characteristic_lengths_nm(
+                {"exchange_enabled": False, "characteristic_lengths_nm": {"l_ex_nm": 5.0}},
+                None,
+            ),
+            (None, None),
+        )
+
+        # When exchange IS enabled and demag is disabled, an explicit spec/metadata l_ex_nm override
+        # is still honored for test harnesses, while delta_w_nm remains active if Ku1 != 0.
+        self.assertEqual(
+            _extract_characteristic_lengths_nm(
+                None,
+                None,
+                problem=prob_no_demag,
+                spec={"characteristic_lengths_nm": {"l_ex_nm": 6.25}},
+            ),
+            (6.25, None),
+        )
+        lex_anis, dw_anis = _extract_characteristic_lengths_nm(
+            None,
+            {
+                "enable_exchange": True,
+                "enable_demag": False,
+                "material": {
+                    "saturation_magnetisation": 8.0e5,
+                    "exchange_stiffness": 1.3e-11,
+                    "uniaxial_anisotropy_ku1": 1.3e6,
+                },
+            },
+            problem=prob_no_demag,
+        )
+        self.assertIsNone(lex_anis)
+        self.assertIsNotNone(dw_anis)
+        assert dw_anis is not None
+        self.assertAlmostEqual(dw_anis, math.sqrt(1.3e-11 / 1.3e6) * 1.0e9, places=6)
+
+        # When demag IS enabled, l_ex ≈ 5.6858 nm is extracted from both Problem and ProblemIR.
+        expected_lex_nm = math.sqrt((2.0 * 1.3e-11) / (4.0e-7 * math.pi * (8.0e5 ** 2))) * 1.0e9
+        self.assertTrue(_is_demag_enabled(prob_with_demag))
+        self.assertTrue(_is_demag_enabled(ir_with_demag))
+        lex_prob, dw_prob = _extract_characteristic_lengths_nm(None, None, problem=prob_with_demag)
+        lex_ir, dw_ir = _extract_characteristic_lengths_nm(None, None, problem=ir_with_demag)
+        self.assertIsNone(dw_prob)
+        self.assertIsNone(dw_ir)
+        assert lex_prob is not None and lex_ir is not None
+        self.assertAlmostEqual(lex_prob, expected_lex_nm, places=6)
+        self.assertAlmostEqual(lex_ir, expected_lex_nm, places=6)
+
+        # 2. End-to-end execute_captured_study simulation for regional-exchange-spatial-convergence:
+        def run_regional_study(
+            *,
+            stage_problem: object,
+            dx_m: float,
+            plan_enable_demag: bool | None,
+            tag: str,
+        ) -> tuple[dict, dict]:
+            captured_prov: list[dict] = []
+
+            def regional_hook(results: list[dict]) -> dict:
+                captured_prov.append(dict(results[0]["provenance"]))
+                return {
+                    "observables": {"nx": int(round(64.0e-9 / dx_m)), "h_nm": dx_m * 1.0e9},
+                    "fidelity_checks": [
+                        {
+                            "check_id": "energy_monotonic_decay",
+                            "label": "Pure-damping exchange energy monotonically non-increasing",
+                            "expected": True,
+                            "observed": True,
+                            "passed": True,
+                            "severity": "error",
+                        },
+                        {
+                            "check_id": "magnetization_norm",
+                            "label": "Unit magnetization norm constraint",
+                            "expected": 1.0e-10,
+                            "observed": 0.0,
+                            "passed": True,
+                            "severity": "error",
+                        },
+                    ],
+                }
+
+            class RegionalSim:
+                def __init__(self, _: object) -> None:
+                    pass
+
+                def run(self, *, until: float, output_dir: str) -> SimpleNamespace:
+                    out = Path(output_dir).resolve()
+                    meta, receipt = native_records(out, run_id=f"run-reg-{tag}", gpu=None)
+                    meta["execution_provenance"]["resolved_integrator"] = "rk4"
+                    bplan: dict[str, object] = {
+                        "kind": "fdm",
+                        "grid": {"cells": [int(round(64.0e-9 / dx_m)), 1, 1]},
+                        "cell_size": [dx_m, 4.0e-9, 4.0e-9],
+                        "integrator": "rk4",
+                        "relaxation": {"algorithm": "llg_overdamped"},
+                        "enable_exchange": True,
+                        "material": {
+                            "damping": 0.5,
+                            "saturation_magnetisation": 8.0e5,
+                            "exchange_stiffness": 1.3e-11,
+                            "uniaxial_anisotropy_ku1": 0.0,
+                        },
+                    }
+                    if plan_enable_demag is not None:
+                        bplan["enable_demag"] = plan_enable_demag
+                    meta["execution_plan"] = {"backend_plan": bplan}
+                    write_records(out, meta, receipt)
+                    return SimpleNamespace(
+                        status="completed",
+                        output_dir=str(out),
+                        steps=[{"time": until or 1.0e-12, "mx": 1.0, "my": 0.0, "mz": 0.0}],
+                    )
+
+            stages = [
+                SimpleNamespace(
+                    stage_id="exchange_decay",
+                    problem=stage_problem,
+                    default_until_seconds=1.0e-12,
+                )
+            ]
+            out_dir = self.root / f"regional_{tag}"
+            with patch.dict(os.environ, {}, clear=True):
+                exec_path = execute_captured_study(
+                    fm_module=SimpleNamespace(Simulation=RegionalSim),
+                    captured_stages=stages,
+                    workspace_problem=None,
+                    script_globals={"compute_observables": regional_hook},
+                    out_dir=out_dir,
+                    spec={
+                        "discretization": "fdm",
+                        "device": "cpu",
+                        "precision": "double",
+                        "sweep_param_name": "nx",
+                        "sweep_param_numeric": int(round(64.0e-9 / dx_m)),
+                    },
+                )
+            return json.loads(exec_path.read_text(encoding="utf-8")), captured_prov[0]
+
+        # (a) study.disable_demag() at nx=8 (h = 8.0 nm > 5.6858 nm): l_ex_nm is None,
+        # zero UNDER_RESOLVED_EXCHANGE_LENGTH check failure, fidelity_status == "verified".
+        for tag, stage_prob, plan_demag in (
+            ("problem_nodemag_plan_false", prob_no_demag, False),
+            ("problem_nodemag_plan_omitted", prob_no_demag, None),
+            ("ir_nodemag_plan_omitted", ir_no_demag, None),
+        ):
+            with self.subTest(case=tag):
+                manifest, prov = run_regional_study(
+                    stage_problem=stage_prob,
+                    dx_m=8.0e-9,
+                    plan_enable_demag=plan_demag,
+                    tag=tag,
+                )
+                self.assertIsNone(prov["l_ex_nm"])
+                self.assertEqual(
+                    [c for c in manifest["fidelity_checks"] if c["check_id"] == "UNDER_RESOLVED_EXCHANGE_LENGTH"],
+                    [],
+                )
+                self.assertEqual(manifest["fidelity_status"], "verified")
+
+        # (b) Demag ENABLED control case (h = 12.0 nm > l_ex ≈ 5.6858 nm):
+        # UNDER_RESOLVED_EXCHANGE_LENGTH MUST still fire and set fidelity_status == "warning".
+        warn_manifest, warn_prov = run_regional_study(
+            stage_problem=prob_with_demag,
+            dx_m=12.0e-9,
+            plan_enable_demag=True,
+            tag="demag_enabled_h12nm",
+        )
+        self.assertIsNotNone(warn_prov["l_ex_nm"])
+        assert warn_prov["l_ex_nm"] is not None
+        self.assertAlmostEqual(warn_prov["l_ex_nm"], expected_lex_nm, places=6)
+        under_checks = [
+            c for c in warn_manifest["fidelity_checks"] if c["check_id"] == "UNDER_RESOLVED_EXCHANGE_LENGTH"
+        ]
+        self.assertEqual(len(under_checks), 1)
+        self.assertFalse(under_checks[0]["passed"])
+        self.assertEqual(under_checks[0]["severity"], "warning")
+        self.assertEqual(warn_manifest["fidelity_status"], "warning")
+
 
 def _rust_ryu_v2_topology_fingerprint(mesh: dict) -> str:
     import re as _re
@@ -2626,6 +2904,67 @@ class TestScratchDirIsolationAndFemMeshIrExport(unittest.TestCase):
                     spec={"discretization": "fem", "device": "cpu", "precision": "double"},
                 )
         self.assertFalse((scratch_dir / "stage_0000" / "fem_mesh_ir.json").exists())
+
+    def test_relaxation_stage_resolves_stop_time_bounds_or_positive_infinity_never_zero(self):
+        from fullmagvalid_harness import _resolve_stage_until_seconds
+
+        runtime = SimpleNamespace(
+            backend_target="fdm",
+            device_target="cpu",
+            execution_precision="double",
+            execution_mode="strict",
+        )
+        prob_phys = SimpleNamespace(
+            runtime=runtime,
+            study=Relaxation(max_physical_time_s=1.0e-12, max_pseudotime_s=4.0e-12),
+        )
+        prob_pseudo = SimpleNamespace(
+            runtime=runtime,
+            study=Relaxation(stop=SimpleNamespace(max_pseudotime_s=2.5e-12)),
+        )
+        prob_unbounded = SimpleNamespace(
+            runtime=runtime,
+            study=Relaxation(stop=SimpleNamespace(max_steps=100)),
+        )
+
+        self.assertEqual(_resolve_stage_until_seconds(prob_phys, None), 1.0e-12)
+        self.assertEqual(_resolve_stage_until_seconds(prob_pseudo, None), 2.5e-12)
+        unbounded_until = _resolve_stage_until_seconds(prob_unbounded, None)
+        self.assertTrue(math.isinf(unbounded_until) and unbounded_until > 0.0)
+
+        observed_untils = []
+
+        class RecordingRelaxSim:
+            def __init__(self, _):
+                pass
+
+            def run(self, *, until, output_dir):
+                observed_untils.append(until)
+                out = Path(output_dir).resolve()
+                write_records(out, *native_records(out, gpu=None))
+                t_step = until if math.isfinite(until) else 1.0e-12
+                return SimpleNamespace(
+                    status="completed",
+                    output_dir=str(out),
+                    steps=[{"step": 1, "time": t_step, "e_total": -1.0e-18}],
+                )
+
+        stages = [
+            SimpleNamespace(stage_id="relax_phys", problem=prob_phys, default_until_seconds=None),
+            SimpleNamespace(stage_id="relax_unbounded", problem=prob_unbounded, default_until_seconds=None),
+        ]
+        with patch.dict(os.environ, {}, clear=True):
+            execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=RecordingRelaxSim),
+                captured_stages=stages,
+                workspace_problem=None,
+                script_globals={},
+                out_dir=self.root / "relax_until_check",
+                spec={"discretization": "fdm", "device": "cpu", "precision": "double"},
+            )
+        self.assertEqual(len(observed_untils), 2)
+        self.assertEqual(observed_untils[0], 1.0e-12)
+        self.assertTrue(math.isinf(observed_untils[1]) and observed_untils[1] > 0.0)
 
 
 if __name__ == "__main__":

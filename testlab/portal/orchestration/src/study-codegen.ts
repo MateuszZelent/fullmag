@@ -2272,10 +2272,15 @@ function normalizeMx3BridgeOutput(raw: Mx3ValidBridgeOutput): Mx3ValidBridgeOutp
 }
 
 function resolveFullmagRepoRootForBridge(explicitRoot?: string | null): string | null {
-  const candidates: string[] = [];
   if (explicitRoot && explicitRoot.trim()) {
-    candidates.push(path.resolve(explicitRoot.trim()));
+    const resolvedExplicit = path.resolve(explicitRoot.trim());
+    return existsSync(
+      path.join(resolvedExplicit, "packages", "fullmag-py", "src", "fullmag", "importers", "mx3", "valid_bridge.py"),
+    )
+      ? resolvedExplicit
+      : null;
   }
+  const candidates: string[] = [];
   if (process.env.FULLMAG_MAIN_REPO && process.env.FULLMAG_MAIN_REPO.trim()) {
     candidates.push(path.resolve(process.env.FULLMAG_MAIN_REPO.trim()));
   }
@@ -2286,12 +2291,44 @@ function resolveFullmagRepoRootForBridge(explicitRoot?: string | null): string |
     if (parent === cursor) break;
     cursor = parent;
   }
+  candidates.push(process.cwd());
   for (const cand of candidates) {
     if (
       existsSync(
         path.join(cand, "packages", "fullmag-py", "src", "fullmag", "importers", "mx3", "valid_bridge.py"),
       )
     ) {
+      return cand;
+    }
+  }
+  return null;
+}
+
+function resolveStandaloneBridgePythonRoot(explicitRoot?: string | null): string | null {
+  const candidates: string[] = [];
+  if (explicitRoot && explicitRoot.trim()) {
+    const resolvedExplicit = path.resolve(explicitRoot.trim());
+    candidates.push(
+      path.join(resolvedExplicit, "workers", "solver", "python"),
+      path.join(resolvedExplicit, "testlab", "workers", "solver", "python"),
+    );
+  }
+  candidates.push(
+    fileURLToPath(new URL("../../../workers/solver/python", import.meta.url)),
+    fileURLToPath(new URL("../../../../workers/solver/python", import.meta.url)),
+  );
+  let cursor = path.dirname(fileURLToPath(import.meta.url));
+  for (let depth = 0; depth < 7; depth += 1) {
+    candidates.push(
+      path.join(cursor, "workers", "solver", "python"),
+      path.join(cursor, "testlab", "workers", "solver", "python"),
+    );
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  for (const cand of candidates) {
+    if (existsSync(path.join(cand, "mx3", "valid_bridge.py"))) {
       return cand;
     }
   }
@@ -2360,8 +2397,14 @@ export async function translateMx3WithAstBridge(
 
   // 1. Local Python AST bridge (`mx3.valid_bridge` for stdlib-only hosts, falling back to installed `fullmag.importers.mx3.valid_bridge`)
   if (opts.pythonExecutable !== null) {
-    const pythonBin = opts.pythonExecutable?.trim() || "python3";
+    const explicitBin = opts.pythonExecutable?.trim() || process.env.TESTLAB_PYTHON_BIN?.trim() || "";
+    const pythonBins = explicitBin
+      ? [explicitBin]
+      : process.platform === "win32"
+        ? ["python3", "python"]
+        : ["python3"];
     const repoRoot = resolveFullmagRepoRootForBridge(opts.repoRoot);
+    const standalonePyRoot = resolveStandaloneBridgePythonRoot(opts.repoRoot);
     const pyPaths: string[] = [];
     if (repoRoot) {
       const importersDir = path.join(repoRoot, "packages", "fullmag-py", "src", "fullmag", "importers");
@@ -2369,38 +2412,51 @@ export async function translateMx3WithAstBridge(
       if (existsSync(importersDir)) pyPaths.push(importersDir);
       if (existsSync(srcDir)) pyPaths.push(srcDir);
     }
+    if (standalonePyRoot && !pyPaths.includes(standalonePyRoot)) {
+      pyPaths.push(standalonePyRoot);
+    }
     if (process.env.PYTHONPATH) {
       pyPaths.push(process.env.PYTHONPATH);
     }
     const pythonPath = pyPaths.join(path.delimiter);
-    const cwd = repoRoot ?? process.cwd();
+    const standaloneTestlabRoot = standalonePyRoot ? path.resolve(standalonePyRoot, "../../..") : null;
+    const explicitDir =
+      opts.repoRoot?.trim() && existsSync(path.resolve(opts.repoRoot.trim()))
+        ? path.resolve(opts.repoRoot.trim())
+        : null;
+    const cwd =
+      repoRoot ??
+      explicitDir ??
+      (standaloneTestlabRoot && existsSync(standaloneTestlabRoot) ? standaloneTestlabRoot : process.cwd());
 
-    let localRes = await execLocalPythonBridgeModule({
-      pythonBin,
-      moduleName: "mx3.valid_bridge",
-      studyName,
-      mx3Source,
-      cwd,
-      pythonPath,
-    });
-    if (localRes.exitCode !== 0 && /No module named/i.test(localRes.stderr)) {
-      localRes = await execLocalPythonBridgeModule({
+    for (const pythonBin of pythonBins) {
+      let localRes = await execLocalPythonBridgeModule({
         pythonBin,
-        moduleName: "fullmag.importers.mx3.valid_bridge",
+        moduleName: "mx3.valid_bridge",
         studyName,
         mx3Source,
         cwd,
         pythonPath,
       });
-    }
-    if (localRes.exitCode === 0 && localRes.stdout.trim()) {
-      try {
-        const parsed = JSON.parse(localRes.stdout) as Mx3ValidBridgeOutput;
-        if (parsed && typeof parsed.canonical_python_script === "string") {
-          return normalizeMx3BridgeOutput(parsed);
+      if (localRes.exitCode !== 0 && /No module named/i.test(localRes.stderr)) {
+        localRes = await execLocalPythonBridgeModule({
+          pythonBin,
+          moduleName: "fullmag.importers.mx3.valid_bridge",
+          studyName,
+          mx3Source,
+          cwd,
+          pythonPath,
+        });
+      }
+      if (localRes.exitCode === 0 && localRes.stdout.trim()) {
+        try {
+          const parsed = JSON.parse(localRes.stdout) as Mx3ValidBridgeOutput;
+          if (parsed && typeof parsed.canonical_python_script === "string") {
+            return normalizeMx3BridgeOutput(parsed);
+          }
+        } catch {
+          // Fall through to fast_rpc / static fallback
         }
-      } catch {
-        // Fall through to fast_rpc / static fallback
       }
     }
   }

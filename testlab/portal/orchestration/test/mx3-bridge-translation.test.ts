@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -7,8 +8,19 @@ import { fileURLToPath } from "node:url";
 import type { Mx3ValidBridgeOutput } from "@testlab/contracts";
 import * as codegen from "../dist/index.js";
 
-const __testDirname = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(__testDirname, "../../../..");
+const ORCHESTRATION_DIR = fileURLToPath(new URL("..", import.meta.url));
+const TESTLAB_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
+const STANDALONE_SOLVER_PYTHON_DIR = fileURLToPath(
+  new URL("../../../workers/solver/python", import.meta.url),
+);
+const MONOREPO_ROOT_CANDIDATE = path.resolve(TESTLAB_ROOT, "..");
+const HAS_MONOREPO_MX3_BRIDGE = existsSync(
+  path.join(
+    MONOREPO_ROOT_CANDIDATE,
+    "packages/fullmag-py/src/fullmag/importers/mx3/valid_bridge.py",
+  ),
+);
+const EFFECTIVE_REPO_DIR = HAS_MONOREPO_MX3_BRIDGE ? MONOREPO_ROOT_CANDIDATE : TESTLAB_ROOT;
 
 test("translateMx3WithAstBridge invokes local pure-stdlib AST valid_bridge without fabricating Permalloy or alpha=0.02", async () => {
   const translateMx3WithAstBridge = (codegen as Record<string, unknown>)
@@ -260,7 +272,7 @@ test("provisioner executeFastRpcJob handles rpc_kind=translate_mx3 on stdlib-onl
       },
     },
     {
-      repoDir: REPO_ROOT,
+      repoDir: EFFECTIVE_REPO_DIR,
       claimedBy: "prov-eos",
       portalRequest: async (route: string, body: Record<string, unknown>) => {
         completedCalls.push({ route, body });
@@ -280,7 +292,10 @@ test("provisioner executeFastRpcJob handles rpc_kind=translate_mx3 on stdlib-onl
 
 test("translateMx3WithAstBridge maps canonical anisenergy reference.mx3 to clean energy_ratio_R assertion and handles dash-prefixed study_name safely", async () => {
   const anisMx3 = readFileSync(
-    path.join(REPO_ROOT, "testlab/adapters/fullmag-scenarios/anisenergy-parity-convergence/reference.mx3"),
+    new URL(
+      "../../../adapters/fullmag-scenarios/anisenergy-parity-convergence/reference.mx3",
+      import.meta.url,
+    ),
     "utf8",
   );
   const res = await codegen.translateMx3WithAstBridge(anisMx3, { studyName: "--anis-slug" });
@@ -298,4 +313,74 @@ test("translateMx3WithAstBridge maps canonical anisenergy reference.mx3 to clean
   });
   assert.equal(assertions.length, 1);
   assert.equal(assertions[0]!.actual.field, "energy_ratio_R");
+});
+
+test("standalone Hub mx3/valid_bridge.py matches monorepo importer byte-for-byte and translates when cwd is portal/orchestration without packages/fullmag-py", async () => {
+  const standaloneMx3Dir = path.join(STANDALONE_SOLVER_PYTHON_DIR, "mx3");
+  const standaloneBridgePath = path.join(standaloneMx3Dir, "valid_bridge.py");
+  assert.ok(existsSync(standaloneBridgePath), `Expected standalone bridge at ${standaloneBridgePath}`);
+
+  if (HAS_MONOREPO_MX3_BRIDGE) {
+    const monorepoMx3Dir = path.join(
+      MONOREPO_ROOT_CANDIDATE,
+      "packages/fullmag-py/src/fullmag/importers/mx3",
+    );
+    const monorepoPyFiles = readdirSync(monorepoMx3Dir)
+      .filter((name) => name.endsWith(".py"))
+      .sort();
+    const standalonePyFiles = readdirSync(standaloneMx3Dir)
+      .filter((name) => name.endsWith(".py"))
+      .sort();
+    assert.deepEqual(standalonePyFiles, monorepoPyFiles);
+    for (const pyFile of monorepoPyFiles) {
+      assert.equal(
+        Buffer.compare(
+          readFileSync(path.join(standaloneMx3Dir, pyFile)),
+          readFileSync(path.join(monorepoMx3Dir, pyFile)),
+        ),
+        0,
+        `Standalone testlab/workers/solver/python/mx3/${pyFile} drifted from packages/fullmag-py/src/fullmag/importers/mx3/${pyFile}`,
+      );
+    }
+  }
+
+  const mx3 = [
+    "SetGridsize(16, 16, 2)",
+    "SetCellsize(2e-9, 2e-9, 2e-9)",
+    "Msat = 800e3",
+    "Aex = 13e-12",
+    "m = Uniform(1, 0, 0)",
+    "Run(1e-11)",
+  ].join("\n");
+
+  const prevCwd = process.cwd();
+  const prevMainRepo = process.env.FULLMAG_MAIN_REPO;
+  const isolatedNonMonorepoDir = mkdtempSync(path.join(os.tmpdir(), "fmv-standalone-hub-"));
+  try {
+    process.chdir(ORCHESTRATION_DIR);
+    delete process.env.FULLMAG_MAIN_REPO;
+
+    // 1. Default resolution with cwd = testlab/portal/orchestration (/app/portal/orchestration)
+    const fromOrchestrationCwd = await codegen.translateMx3WithAstBridge(mx3, {
+      studyName: "cwd_orchestration_check",
+    });
+    assert.equal(fromOrchestrationCwd.translator_source, "fullmag_importer");
+    assert.match(fromOrchestrationCwd.canonical_python_script, /cwd_orchestration_check/);
+
+    // 2. Explicit non-monorepo repoRoot (no packages/fullmag-py) forces standalone workers/solver/python fallback
+    const fromStandaloneFallback = await codegen.translateMx3WithAstBridge(mx3, {
+      studyName: "standalone_hub_fallback_check",
+      repoRoot: isolatedNonMonorepoDir,
+    });
+    assert.equal(fromStandaloneFallback.translator_source, "fullmag_importer");
+    assert.match(fromStandaloneFallback.canonical_python_script, /standalone_hub_fallback_check/);
+  } finally {
+    process.chdir(prevCwd);
+    if (prevMainRepo === undefined) {
+      delete process.env.FULLMAG_MAIN_REPO;
+    } else {
+      process.env.FULLMAG_MAIN_REPO = prevMainRepo;
+    }
+    rmSync(isolatedNonMonorepoDir, { recursive: true, force: true });
+  }
 });

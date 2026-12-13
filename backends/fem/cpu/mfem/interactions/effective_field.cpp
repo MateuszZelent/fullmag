@@ -36,11 +36,11 @@
 
 namespace fullmag::fem {
 
-bool has_any_field_or_direct_torque_term(const Context &ctx)
+namespace {
+
+bool has_terms_beyond_exchange_and_static_bias(const Context &ctx)
 {
-    return ctx.exchange.enabled
-        || ctx.demag.enabled
-        || ctx.zeeman.has_external_field
+    return ctx.demag.enabled
         || !ctx.zeeman.regional_drives.empty()
         || ctx.anisotropy.uniaxial_enabled
         || ctx.dmi.interfacial_enabled || ctx.dmi.rotated_interfacial_enabled
@@ -65,6 +65,20 @@ bool has_any_field_or_direct_torque_term(const Context &ctx)
         || ctx.stt.slonczewski_enabled
         || ctx.sot.enabled
         || (ctx.thermal_brown.temperature > 0.0);
+}
+
+} // namespace
+
+bool has_any_field_or_direct_torque_term(const Context &ctx)
+{
+    return ctx.exchange.enabled || ctx.zeeman.has_external_field ||
+        has_terms_beyond_exchange_and_static_bias(ctx);
+}
+
+bool has_only_lumped_exchange_and_static_bias(const Context &ctx)
+{
+    return ctx.exchange.enabled && !ctx.exchange.mfem.use_consistent_mass &&
+        !has_terms_beyond_exchange_and_static_bias(ctx);
 }
 
 #if FULLMAG_HAS_MFEM_STACK

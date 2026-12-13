@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   parseScenarioManifestYaml,
@@ -441,7 +442,10 @@ test("mumag-sp4 pins UTF-8-safe OVF 2.0 Stage 1 S-state reference and normalizes
     const stagedSha = createHash("sha256").update(readFileSync(stagedOvfPath)).digest("hex");
     assert.equal(stagedSha, ovfInput.sha256);
 
-    const repoRoot = path.resolve(catalog.catalog_file, "../../..");
+    const testlabRoot = fileURLToPath(new URL("../../..", import.meta.url));
+    const solverPythonDir = fileURLToPath(
+      new URL("../../../workers/solver/python", import.meta.url),
+    );
     const pyOut = execFileSync(
       "python3",
       [
@@ -473,10 +477,10 @@ test("mumag-sp4 pins UTF-8-safe OVF 2.0 Stage 1 S-state reference and normalizes
         path.join(catalog.scenarios_dir!, "mumag-sp4", "observables.py"),
       ],
       {
-        cwd: repoRoot,
+        cwd: testlabRoot,
         env: {
           ...process.env,
-          PYTHONPATH: path.join(repoRoot, "testlab/workers/solver/python"),
+          PYTHONPATH: solverPythonDir,
         },
         encoding: "utf8",
       },
@@ -666,7 +670,7 @@ test("demag-sphere-analytic scales body-only fem-cpu-fk across s_k and excises F
 
   // Verify observables.py excises O(1) FDM staircase boundary anomalies on r in [0.85 R, R]
   // while preserving p >= 1.95 second-order interior convergence across h = 5 nm, 3.33 nm, 2.5 nm
-  const repoRoot = path.resolve(catalog.catalog_file, "../../..");
+  const testlabRoot = fileURLToPath(new URL("../../..", import.meta.url));
   const tmpSphereRoot = mkdtempSync(path.join(os.tmpdir(), "fmv-t10-sphere-obs-"));
   try {
     const pyOut = execFileSync(
@@ -729,7 +733,7 @@ test("demag-sphere-analytic scales body-only fem-cpu-fk across s_k and excises F
         path.join(catalog.scenarios_dir!, "demag-sphere-analytic", "observables.py"),
         tmpSphereRoot,
       ],
-      { cwd: repoRoot, encoding: "utf8" },
+      { cwd: testlabRoot, encoding: "utf8" },
     );
     const parsed = JSON.parse(pyOut.trim()) as { errs: number[]; p_tail: number };
     assert.ok(
