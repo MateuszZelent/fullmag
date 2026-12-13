@@ -303,6 +303,21 @@
         "field-derivative",
         "larmor-exchange-abi"
       ]
+    },
+    {
+      "id": "floquet-polarization-crossing",
+      "symbols": [
+        "match-block",
+        "omega",
+        "match-bias",
+        "match-amplitude"
+      ],
+      "sources": [
+        "hill-core",
+        "polarization-test",
+        "mode-matching",
+        "mode-overlap"
+      ]
     }
   ],
   "symbols": [
@@ -809,6 +824,24 @@
       "latex": "$m_z$",
       "meaning": "Składowa jednostkowego namagnesowania wzdłuż osi precesji.",
       "si_unit": "$1$"
+    },
+    {
+      "id": "match-bias",
+      "latex": "$u_0$",
+      "meaning": "Stosunek częstości precesji w polu osiowym do częstości podstawowej w teście polaryzacji.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "match-amplitude",
+      "latex": "$u_3$",
+      "meaning": "Bezwymiarowa amplituda trzeciej harmonicznej pochodnej pola w teście polaryzacji.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "match-block",
+      "latex": "$\\mathsf L_{\\rm pol}$",
+      "meaning": "Blok Hilla dla pary przeciwnych polaryzacji kołowych w teście dopasowania.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
     }
   ],
   "sources": [
@@ -1213,6 +1246,24 @@
       "path": "backends/fem/cpu/mfem/interactions/anisotropy_uniaxial.cpp",
       "symbol": "void compute_uniaxial_anisotropy_field",
       "responsibility": "Oblicza pole anizotropii czwartego rzędu użyte w teście równikowym."
+    },
+    {
+      "id": "polarization-test",
+      "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
+      "symbol": "bool periodic_cell_refinement_preserves_polarization_under_time_rescaling",
+      "responsibility": "Sprawdza przypisanie obu polaryzacji między obcięciami 2 i 3 przy dwóch skalach czasu."
+    },
+    {
+      "id": "mode-matching",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "minimum_cost_spectrum_matching",
+      "responsibility": "Dopasowuje mody między kolejnymi obcięciami Hilla z zachowaniem przypisania jeden do jednego."
+    },
+    {
+      "id": "mode-overlap",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "double fixed_q_vector_mismatch",
+      "responsibility": "Mierzy różnicę kierunków po wyrównaniu indeksów harmonicznych na wspólnym paśmie."
     }
   ],
   "public_api": {

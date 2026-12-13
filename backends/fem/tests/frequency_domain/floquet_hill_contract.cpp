@@ -915,6 +915,85 @@ bool periodic_cell_driven_orbit_keeps_signed_q_and_never_claims_goldstone()
     return passed;
 }
 
+bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
+{
+    using namespace fullmag::fem::nonlinear;
+    using C = std::complex<double>;
+    // Manufactured periodic Hessian at one nonzero Q. The base m=z is
+    // stationary. In circular coordinates the h=0 (+) component couples
+    // only to h=3 (-). Its block divided by i*omega is
+    // [[bias, -pump], [pump, -3-bias]], with pump^2 = 6*bias.
+    // The central frequency changes from +bias at K=2 to -bias at K=3;
+    // the opposite polarization crosses in the other direction.
+    constexpr double bias = 1.5e-6;
+    constexpr double pump = 3.0e-3;
+    constexpr double alpha = 0.0;
+    const auto orbit = circular_orbit(0.0);
+    std::array<double, kPhaseCount> phases{};
+    for (std::size_t i = 0u; i < phases.size(); ++i) {
+        phases[i] = kTwoPi * static_cast<double>(i) / phases.size();
+    }
+    StaticField field{{0.0, 0.0, bias}};
+    FloquetHillProblem problem{};
+    problem.spin_count = 1u;
+    problem.phase_count = phases.size();
+    problem.hill_harmonics = 2u;
+    problem.num_exponents = 2u;
+    problem.phase_rad = phases.data();
+    problem.orbit_m_aos = orbit.data();
+    problem.alpha_by_spin = &alpha;
+    problem.orbit_kind = FloquetHillOrbitKind::driven_2b;
+    problem.field = {&field, evaluate_static_field};
+    problem.fixed_q_bloch = true;
+    problem.periodic_cell_bloch = true;
+    problem.periodic_cell_modulation_q_xyz_rad_per_m = {1.0, 0.0, 0.0};
+    problem.replica_convergence_rtol = 1.e-4;
+    problem.replica_shift_rtol = 1.e-4;
+    problem.periodic_cell_bloch_field = {
+        nullptr, [](void *, const double *, std::size_t count, std::size_t spins,
+                    const double *theta, const double *, const C *dm, C *dh,
+                    char *, std::size_t) noexcept {
+            if (spins != 1u) {
+                return false;
+            }
+            for (std::size_t p = 0u; p < count; ++p) {
+                const double c = pump * std::cos(3.0 * theta[p]);
+                const double s = pump * std::sin(3.0 * theta[p]);
+                const auto i = 3u * p;
+                dh[i] = c * dm[i] - s * dm[i + 1u];
+                dh[i + 1u] = -s * dm[i] - c * dm[i + 1u];
+                dh[i + 2u] = 0.0;
+            }
+            return true;
+        }};
+    for (double omega : {1.0, 1.0e9}) {
+        problem.angular_frequency_rad_s = omega;
+        problem.gamma0_m_per_a_s = omega;
+        FloquetHillResult result{};
+        std::array<char, 512> error{};
+        const auto status = solve_floquet_hill(problem, &result, error.data(), error.size());
+        std::printf("Polarization crossing omega=%.2e refinement=%.12e shift=%.12e\n",
+                    omega, result.spectrum_refinement_relative_error,
+                    result.replica_shift_relative_error);
+        if (!check(status == FloquetHillStatus::success && result.certified &&
+                   !result.goldstone_checked && result.exponents_s_inv.size() == 2u &&
+                   std::abs(result.spectrum_refinement_relative_error - 2.0 * bias) < 1.e-11,
+                   "time rescaling must preserve the periodic-cell polarization match")) {
+            report_diagnostics("2B polarization crossing", status, result, error.data());
+            return false;
+        }
+        for (const double sign : {-1.0, 1.0}) {
+            const C expected(0.0, sign * bias);
+            if (!check(std::any_of(result.exponents_s_inv.begin(), result.exponents_s_inv.end(),
+                           [=](C mu) { return std::abs(mu / omega - expected) < 1.e-11; }),
+                       "the rotating field must reproduce both opposite circular eigenvalues")) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool near_gamma_preserves_signed_complex_bloch_exponents()
 {
     using namespace fullmag::fem::nonlinear;
@@ -1170,10 +1249,12 @@ int main(int argc, char **argv)
     const bool local_passed = reject_local_orbit_error_before_linearization();
     const bool auto_passed = auto_oscillator_checks_full_llgs_before_linearizing();
     const bool near_gamma_passed = near_gamma_preserves_signed_complex_bloch_exponents();
+    const bool crossing_passed =
+        periodic_cell_refinement_preserves_polarization_under_time_rescaling();
     const bool passed = subspace_passed && autonomous_passed && shear_passed &&
         phase_vector_passed && driven_passed && stationary_passed &&
         fixed_q_passed && periodic_cell_passed && near_gamma_passed &&
-        local_passed && auto_passed;
+        crossing_passed && local_passed && auto_passed;
     if (passed) {
         std::fprintf(stdout, "PASS: fem_floquet_hill_phase_vector_and_multipliers\n");
     }

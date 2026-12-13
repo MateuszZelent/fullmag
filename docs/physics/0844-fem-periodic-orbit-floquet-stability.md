@@ -343,6 +343,9 @@ implementacja przyjmuje stałe odstrojenie.
 | $\rho_{s_{\rm tet},\pm}$ | Para mnożników dla przestrzennego modu wymiany w teście P1. | $1$ |
 | $K_{u2}$ | Stała anizotropii jednoosiowej czwartego rzędu w teście równikowym. | $\mathrm{J\,m^{-3}}$ |
 | $m_z$ | Składowa jednostkowego namagnesowania wzdłuż osi precesji. | $1$ |
+| $u_0$ | Stosunek częstości precesji w polu osiowym do częstości podstawowej w teście polaryzacji. | $1$ |
+| $u_3$ | Bezwymiarowa amplituda trzeciej harmonicznej pochodnej pola w teście polaryzacji. | $1$ |
+| $\mathsf L_{\rm pol}$ | Blok Hilla dla pary przeciwnych polaryzacji kołowych w teście dopasowania. | $\mathrm{s^{-1}}$ |
 
 (assumptions-and-validity)=
 
@@ -687,6 +690,36 @@ maleje o czynnik $\exp(-2\pi\,80/2000)\simeq 0{,}777768$.
 Składowa osiowa jest zachowana i daje niezależny mnożnik równy
 jedności. Solver ma odrzucić taką linearyzację orbity 2A.
 
+W teście `periodic_cell_refinement_preserves_polarization_under_time_rescaling`
+wymuszenie okresowe działa w pochodnej pola przy ustalonym niezerowym
+$\mathbf Q$. Jest to zadany operator testowy. Pełne LLG bez tłumienia ma
+stacjonarne rozwiązanie $\mathbf m_\star=(0,0,1)$ w polu osiowym
+$H_0=u_0\omega_p/\gamma_0$. W płaszczyźnie poprzecznej pochodna pola
+działa na zaburzenie przez macierz o wierszach
+$(\cos 3\theta,-\sin 3\theta)$ i $(-\sin 3\theta,-\cos 3\theta)$
+pomnożoną przez $u_3\omega_p/\gamma_0$.
+
+W bazie kołowej składowa o indeksie $h=0$ sprzęga się tylko z przeciwną
+polaryzacją przy $h=3$. Dla $u_0=1{,}5\cdot 10^{-6}$ i
+$u_3=3\cdot 10^{-3}$ zachodzi $u_3^2=6u_0$. Odpowiedni blok ma postać
+
+```{math}
+:label: floquet-polarization-crossing
+\mathsf L_{\rm pol}=\mathrm i\omega_p
+\begin{pmatrix}
+u_0 & -u_3\\
+u_3 & -3-u_0
+\end{pmatrix}.
+```
+
+Przy $K_F=2$ pozostaje tylko element diagonalny $\mathrm i\omega_p u_0$.
+Przy $K_F=3$ bliski zeru wykładnik tego bloku wynosi
+$-\mathrm i\omega_p u_0$. Druga polaryzacja zmienia znak w przeciwnym
+kierunku. Zbiór częstości pozostaje taki sam, a względna różnica dla
+każdej zachowanej polaryzacji wynosi $2u_0=3\cdot10^{-6}$.
+Test wymaga tego wyniku dla $\omega_p=1$ i $10^9\,\mathrm{s^{-1}}$
+przy tym samym stosunku $\omega_p/\gamma_0=1\,\mathrm{A\,m^{-1}}$.
+
 Kontrole obejmują autonomiczną precesję w polu jednorodnym oraz stabilne i niestabilne rozwiązania na zagiętej krzywej RF. Dla [periodycznej komórki 2B](../../examples/validation/fem_forced_2b_periodic_q.py) o okresie 40 nm badamy cztery punkty PALC (32, 140, 320, 460). W każdym z nich źródłem jest ta sama orbita przy $\Gamma$. Dla zaburzeń uwzględniamy sektor $\Gamma$ oraz oba znaki $Q$ dla długości fali 480 nm i 160 nm. Odpowiada to pierwszej i trzeciej harmonicznej przestrzennej pierścienia złożonego z 12 komórek. Znak w warunku na granicy komórki jest zgodny z fazą $\exp(-\mathrm i\mathbf Q\cdot\mathbf R_a)$.
 
 [Skrypt kontrolny](../../examples/validation/check_fem_forced_2b_oracle.py) odtwarza z zapisanego planu pełne widmo uogólnionego problemu wymiany P1. Jednorodne kołowe wymuszenie i anizotropia osiowa pozwalają rozdzielić równanie wariacyjne w bazie przestrzennych modów wymiany. W układzie obracającym się każdy z 25 modów daje dwa mnożniki pełnego LLG. Skrypt porównuje wszystkie sześć opublikowanych mnożników z 50 wartościami odniesienia, przyporządkowując każdą wartość co najwyżej raz. Sprawdza też, czy moduły odpowiadają sześciu największym wartościom, przy tolerancji względnej $10^{-7}$. Degeneracja zachowuje swoją krotność. Podstawienie słabszej pary lub kopii innej pary musi zostać wykryte.
@@ -859,6 +892,9 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `backends/fem/src/frequency_domain/floquet_hill_abi.cpp` | `static int solve_floquet_hill_impl` | Włącza dokładną różnicę pola afinicznego wyłącznie dla skończonego HBM 2A. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `bool assemble_tangent_generators` | Oblicza pochodną pola oraz momentu Gilberta w bazie stycznej do orbity. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `void retain_independent_gamma_modes` | Sprawdza niezależność rzutów wektorów własnych po wyrównaniu replik w punkcie Γ. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool periodic_cell_refinement_preserves_polarization_under_time_rescaling` | Sprawdza przypisanie obu polaryzacji między obcięciami 2 i 3 przy dwóch skalach czasu. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `minimum_cost_spectrum_matching` | Dopasowuje mody między kolejnymi obcięciami Hilla z zachowaniem przypisania jeden do jednego. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double fixed_q_vector_mismatch` | Mierzy różnicę kierunków po wyrównaniu indeksów harmonicznych na wspólnym paśmie. |
 | `backends/fem/cpu/mfem/interactions/anisotropy_uniaxial.cpp` | `void compute_uniaxial_anisotropy_field` | Oblicza pole anizotropii czwartego rzędu użyte w teście równikowym. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `refine_autonomous_phase_jvp` | Sprawdza pochodną w kierunku fazy względem niezależnej różnicy centralnej z uwzględnieniem znoszenia składowych wymiany. |
 | `crates/fullmag-runner/src/native_fem/floquet_hill.rs` | `decode_floquet_spectrum` | Sprawdza rozmiar widma, siatkę, pracę operatora, residua, pary wykładników i mnożników oraz zgodność fazy w zapisanym podzbiorze widma. |
