@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -661,6 +665,623 @@ test("ProcessSolverTargetAdapter invokes fullmagvalid_field3d when field3d.close
     };
     assert.ok(pkgReport.volume_overlap_ratio > 0.999);
     assert.ok(pkgReport.rel_l2_global < 0.02);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+function buildFemVortexScenarioScriptWithSpans(
+  lx = 40.0e-9,
+  ly = 20.0e-9,
+  lz = 5.0e-9,
+  polarity = 1.0,
+  chirality = 1.0,
+): string {
+  return buildFemVortexScenarioScript(polarity, chirality).replace(
+    "lx, ly, lz = 40.0e-9, 20.0e-9, 5.0e-9",
+    `lx, ly, lz = ${lx}, ${ly}, ${lz}`,
+  );
+}
+
+function collectContainerOutputFiles(
+  outDir: string,
+  curDir = outDir,
+): Array<{ path: string; content_base64: string }> {
+  if (!existsSync(curDir)) return [];
+  const entries: Array<{ path: string; content_base64: string }> = [];
+  for (const name of readdirSync(curDir).sort()) {
+    const full = path.join(curDir, name);
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) {
+      if (name.toLowerCase().endsWith(".zarr")) continue;
+      entries.push(...collectContainerOutputFiles(outDir, full));
+      continue;
+    }
+    if (!st.isFile()) continue;
+    const rel = path.relative(outDir, full).replace(/\\/g, "/");
+    const parts = rel.split("/");
+    if (parts.some((p) => p.toLowerCase().endsWith(".zarr"))) continue;
+    if (
+      parts.length > 1 &&
+      ![".json", ".csv", ".txt", ".log", ".png", ".svg"].includes(path.extname(name).toLowerCase())
+    ) {
+      continue;
+    }
+    if (st.size > 2 * 1024 * 1024) continue;
+    entries.push({ path: rel, content_base64: readFileSync(full).toString("base64") });
+  }
+  return entries;
+}
+
+test("ProcessSolverTargetAdapter container exec_solver path enforces 10 MiB exec_payload cap via zlib staging, resolves per-assertion OVF + baseline scratch directories, and isolates FIELD3D_COMPARATOR_FAILED from solver exitCode", async () => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "fmv-container-field3d-"));
+  const cacheDir = path.join(tmpRoot, "oracle-ovf-cache");
+  const baselineScratchDir = path.join(tmpRoot, "baseline-fem-scratch");
+  const baselineOutDir = path.join(tmpRoot, "baseline-fem-out");
+  const containerSimRoot = path.join(tmpRoot, "sim-container-fs");
+  mkdirSync(cacheDir, { recursive: true });
+  mkdirSync(baselineScratchDir, { recursive: true });
+  mkdirSync(baselineOutDir, { recursive: true });
+  mkdirSync(containerSimRoot, { recursive: true });
+
+  // Populate baselineScratchDir with a real FEM Zarr stage (polarity=-1, chirality=-1)
+  const genBaselinePy = path.join(tmpRoot, "_gen_baseline.py");
+  writeFileSync(genBaselinePy, buildFemVortexScenarioScript(-1.0, -1.0), "utf8");
+  execFileSync("python3", ["-B", genBaselinePy], {
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      TESTLAB_OUTPUT_DIR: baselineOutDir,
+      TESTLAB_SCRATCH_DIR: baselineScratchDir,
+    },
+  });
+
+  // 1. >10 MiB raw Binary 8 OVF (160 x 80 x 36 = 460,800 cells * 24 B = 11,059,200 B > 10 MiB!)
+  // Smooth vortex values compress with zlib well below 10 MiB.
+  const mx3LargeCompressible = "SetGridsize(160, 80, 36)\n// >10 MiB raw Binary 8 OVF\n";
+  const mx3LargeCompressibleSha = createHash("sha256")
+    .update(mx3LargeCompressible, "utf8")
+    .digest("hex");
+  const largeOvfBuf = makeVortexOvf2Binary8({
+    nx: 160,
+    ny: 80,
+    nz: 36,
+    lx: 40.0e-9,
+    ly: 20.0e-9,
+    lz: 5.0e-9,
+    origin: [0.0, 0.0, 0.0],
+  });
+  assert.ok(
+    largeOvfBuf.byteLength > 10 * 1024 * 1024,
+    `Expected >10 MiB raw OVF, got ${largeOvfBuf.byteLength}`,
+  );
+  const largeCachedOvf = path.join(cacheDir, mx3LargeCompressibleSha, "final_m.ovf");
+  mkdirSync(path.dirname(largeCachedOvf), { recursive: true });
+  writeFileSync(largeCachedOvf, largeOvfBuf);
+
+  // 2. Small OVF for fail-closed bbox mismatch test inside container
+  const mx3Small = "SetGridsize(40, 20, 5)\n// small ref\n";
+  const mx3SmallSha = createHash("sha256").update(mx3Small, "utf8").digest("hex");
+  const smallOvfBuf = makeVortexOvf2Binary8({
+    nx: 40,
+    ny: 20,
+    nz: 5,
+    lx: 40.0e-9,
+    ly: 20.0e-9,
+    lz: 5.0e-9,
+    origin: [0.0, 0.0, 0.0],
+  });
+  const smallCachedOvf = path.join(cacheDir, mx3SmallSha, "final_m.ovf");
+  mkdirSync(path.dirname(smallCachedOvf), { recursive: true });
+  writeFileSync(smallCachedOvf, smallOvfBuf);
+
+  // 3. >10 MiB incompressible pseudo-random bytes so even compressed .zz > 10 MiB
+  const mx3Incompressible = "SetGridsize(512, 512, 4)\n// incompressible >10 MiB\n";
+  const mx3IncompressibleSha = createHash("sha256")
+    .update(mx3Incompressible, "utf8")
+    .digest("hex");
+  const incompressibleCachedOvf = path.join(cacheDir, mx3IncompressibleSha, "final_m.ovf");
+  mkdirSync(path.dirname(incompressibleCachedOvf), { recursive: true });
+  writeFileSync(incompressibleCachedOvf, randomBytes(10_600_000));
+
+  const uploadedByAttempt = new Map<string, Map<string, Buffer>>();
+  const completions = new Map<string, WorkerCompleteAttemptRequest>();
+  const provisionJobs = new Map<
+    string,
+    { status: "ready" | "failed"; result: Record<string, unknown> | null; error: string | null }
+  >();
+  let jobCounter = 0;
+  let execSolver400Count = 0;
+
+  type ContainerAttemptCase = {
+    attemptId: string;
+    scenarioId: string;
+    pkgSha: string;
+    assertions: unknown[];
+  };
+  const queue: ContainerAttemptCase[] = [
+    {
+      attemptId: "att_container_multi",
+      scenarioId: "sc-container-multi-ref",
+      pkgSha: "a".repeat(64),
+      assertions: [
+        {
+          assertion_id: "f3d_large_ovf",
+          kind: "field3d.close",
+          quantity: "m",
+          baseline_source: "oracle_mumax3",
+          invariance: "none",
+          interior_margin_cells: 2.0,
+        },
+        {
+          assertion_id: "f3d_baseline_dir",
+          kind: "field3d.close",
+          quantity: "m",
+          baseline_source: "baseline_variant",
+          invariance: "discrete_group",
+          interior_margin_cells: 2.0,
+        },
+      ],
+    },
+    {
+      attemptId: "att_container_fail_closed",
+      scenarioId: "sc-container-bbox-mismatch",
+      pkgSha: "b".repeat(64),
+      assertions: [
+        {
+          assertion_id: "f3d_bbox_fail",
+          kind: "field3d.close",
+          quantity: "m",
+          baseline_source: "oracle_mumax3",
+          invariance: "none",
+          interior_margin_cells: 2.0,
+        },
+      ],
+    },
+    {
+      attemptId: "att_container_incompressible",
+      scenarioId: "sc-container-incompressible",
+      pkgSha: "c".repeat(64),
+      assertions: [
+        {
+          assertion_id: "f3d_incompressible",
+          kind: "field3d.close",
+          quantity: "m",
+          baseline_source: "oracle_mumax3",
+          invariance: "none",
+          interior_margin_cells: 2.0,
+        },
+      ],
+    },
+  ];
+
+  const EXEC_SOLVER_SAFE_ENV_RE =
+    /^(?:FULLMAGVALID_[A-Z0-9_]+|TESTLAB_[A-Z0-9_]+|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|PYTHONUNBUFFERED)$/;
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    const rawBody = Buffer.concat(chunks);
+
+    if (req.method === "POST" && url.pathname === "/api/workers/register") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ worker: { worker_id: "w-container-field3d" } }));
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/workers/claim") {
+      const next = queue.shift();
+      if (!next) {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          assignment: {
+            attempt_id: next.attemptId,
+            lab_run_id: `run_${next.attemptId}`,
+            scenario_id: next.scenarioId,
+            version_id: "v1",
+            mode: "solver_headless",
+            ui_scope: null,
+            target_checkout: "master",
+            evidence_tier: "runtime_solver",
+            environment: {
+              environment_id: "env-docker-fullmag",
+              label: "Fullmag Docker",
+              worker_type: "runner-solver",
+              capabilities: ["python3", "cpu", "fullmag-checkout-provision"],
+            },
+            requested_profile: "fullmag-fem-cpu",
+            requested_solver_spec: {
+              engine: "fullmag",
+              discretization: "fem",
+              device: "cpu",
+              precision: "double",
+            },
+            timeout_s: 30,
+            manifest: {
+              schema_version: "testlab/v1",
+              scenario_id: next.scenarioId,
+              title: "Container Field3D Test",
+              mode: "solver_headless",
+              entrypoint: "scenario.py",
+              target: "local",
+              profile: "fullmag-fem-cpu",
+              timeout_s: 30,
+              inputs: [],
+              steps: [{ step_id: "s1", action: "Run" }],
+              assertions: next.assertions,
+            },
+            manifest_yaml: "",
+            package_sha256: next.pkgSha,
+            layout: "flat",
+            required_resources: ["solver_compute"],
+            lease_token: "lease_tok",
+            lease_generation: 1,
+            lease_expires_at: new Date(Date.now() + 120_000).toISOString(),
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && url.pathname.startsWith("/api/workers/packages/")) {
+      if (url.pathname.endsWith("a".repeat(64))) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            package: {
+              package_sha256: "a".repeat(64),
+              files: {
+                "scenario.py": buildFemVortexScenarioScript(1.0, 1.0),
+                "reference.mx3": mx3LargeCompressible,
+              },
+            },
+          }),
+        );
+        return;
+      }
+      if (url.pathname.endsWith("b".repeat(64))) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            package: {
+              package_sha256: "b".repeat(64),
+              // Intentional 48 nm span vs 40 nm reference OVF -> fail-closed ValueError inside container!
+              files: {
+                "scenario.py": buildFemVortexScenarioScriptWithSpans(48.0e-9, 20.0e-9, 5.0e-9),
+                "reference.mx3": mx3Small,
+              },
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          package: {
+            package_sha256: "c".repeat(64),
+            files: {
+              "scenario.py": buildFemVortexScenarioScript(1.0, 1.0),
+              "reference.mx3": mx3Incompressible,
+            },
+          },
+        }),
+      );
+      return;
+    }
+
+    const provPostMatch = url.pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/provision$/);
+    if (req.method === "POST" && provPostMatch) {
+      const attemptId = decodeURIComponent(provPostMatch[1]!);
+      const body = JSON.parse(rawBody.toString("utf8")) as {
+        mode?: string;
+        checkout_id?: string;
+        exec_payload?: {
+          script_rel_path?: string;
+          files?: Array<{ path: string; content_base64: string }>;
+          env?: Record<string, string>;
+          timeout_s?: number;
+        };
+      };
+      jobCounter += 1;
+      const jobId = `pjob_${jobCounter}`;
+      const ephDir = path.join(containerSimRoot, attemptId);
+
+      if (body.mode === "reuse_or_build" || body.mode === "rebuild") {
+        mkdirSync(ephDir, { recursive: true });
+        provisionJobs.set(jobId, {
+          status: "ready",
+          error: null,
+          result: {
+            checkout_id: body.checkout_id ?? "master",
+            branch: "master",
+            commit_sha: "224567c6d85b4cde4b8cb84ebfcd385019dbde6d",
+            compose_project: "fullmag-master",
+            reused_running_group: true,
+            target_url: "http://127.0.0.1:18080",
+            backend_api_url: "http://127.0.0.1:18080",
+            backend_container: "fullmag-master-backend-1",
+            ephemeral_dir: ephDir,
+            results_dir: path.join(ephDir, "results"),
+            temp_dir: path.join(ephDir, "temp"),
+          },
+        });
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ job: { job_id: jobId, status: "ready" } }));
+        return;
+      }
+
+      if (body.mode === "cleanup") {
+        rmSync(ephDir, { recursive: true, force: true });
+        provisionJobs.set(jobId, {
+          status: "ready",
+          error: null,
+          result: { cleaned: true, detached_network: false },
+        });
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ job: { job_id: jobId, status: "ready" } }));
+        return;
+      }
+
+      if (body.mode === "exec_solver") {
+        // Mirror exact Hub server.ts:3848-3873 validation!
+        const rawFiles = Array.isArray(body.exec_payload?.files) ? body.exec_payload!.files! : [];
+        if (rawFiles.length === 0 || rawFiles.length > 256) {
+          execSolver400Count += 1;
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: "VALIDATION_ERROR",
+                message: `exec_payload.files musi zawierać 1..256 plików (otrzymano ${rawFiles.length}).`,
+              },
+            }),
+          );
+          return;
+        }
+        let totalDecoded = 0;
+        for (const f of rawFiles) {
+          const buf = Buffer.from(f.content_base64, "base64");
+          totalDecoded += buf.byteLength;
+          if (totalDecoded > 10 * 1024 * 1024) {
+            execSolver400Count += 1;
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                error: {
+                  code: "VALIDATION_ERROR",
+                  message: "Łączny rozmiar plików w exec_payload przekracza 10 MiB.",
+                },
+              }),
+            );
+            return;
+          }
+        }
+
+        // Stage files into isolated container ephemeral root
+        for (const f of rawFiles) {
+          const dest = path.join(ephDir, f.path);
+          mkdirSync(path.dirname(dest), { recursive: true });
+          writeFileSync(dest, Buffer.from(f.content_base64, "base64"));
+        }
+        const outDir = path.join(ephDir, "output");
+        const tempDir = path.join(ephDir, "temp");
+        mkdirSync(outDir, { recursive: true });
+        mkdirSync(tempDir, { recursive: true });
+
+        const cleanEnv: Record<string, string> = {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+        };
+        for (const [k, v] of Object.entries(body.exec_payload?.env ?? {})) {
+          if (!EXEC_SOLVER_SAFE_ENV_RE.test(k)) continue;
+          if (typeof v !== "string" || v.length > 8192 || v.includes("\0")) continue;
+          if (k === "TESTLAB_OUTPUT_DIR" || k === "TESTLAB_PACKAGE_DIR" || k === "TESTLAB_FIXTURES_DIR") {
+            continue;
+          }
+          cleanEnv[k] = v;
+        }
+        cleanEnv.HOME = ephDir;
+        cleanEnv.TMPDIR = tempDir;
+        cleanEnv.TESTLAB_OUTPUT_DIR = outDir;
+        cleanEnv.TESTLAB_PACKAGE_DIR = path.join(ephDir, "package");
+        cleanEnv.TESTLAB_FIXTURES_DIR = path.join(ephDir, "package", "fixtures");
+        cleanEnv.PYTHONUNBUFFERED = "1";
+
+        let simExitCode = 0;
+        let simStdout = "";
+        let simStderr = "";
+        try {
+          simStdout = execFileSync(
+            "python3",
+            [
+              "-B",
+              path.join(ephDir, "_testlab_supervisor.py"),
+              path.join(ephDir, "package", body.exec_payload?.script_rel_path ?? "scenario.py"),
+              path.join(ephDir, "_rusage.json"),
+            ],
+            { cwd: outDir, env: cleanEnv, encoding: "utf8", timeout: 30_000 },
+          );
+        } catch (err: unknown) {
+          const e = err as { status?: number; stdout?: string; stderr?: string; message?: string };
+          simExitCode = typeof e.status === "number" ? e.status : 1;
+          simStdout = e.stdout ?? "";
+          simStderr = e.stderr ?? e.message ?? "";
+        }
+
+        const rusagePath = path.join(ephDir, "_rusage.json");
+        const rusage = existsSync(rusagePath)
+          ? (JSON.parse(readFileSync(rusagePath, "utf8")) as Record<string, unknown>)
+          : null;
+        const outputFiles = collectContainerOutputFiles(outDir);
+
+        provisionJobs.set(jobId, {
+          status: "ready",
+          error: null,
+          result: {
+            exit_code: simExitCode,
+            duration_ms: 25,
+            target_confirmed_stopped: true,
+            stdout: simStdout,
+            stderr: simStderr,
+            rusage,
+            output_files: outputFiles,
+          },
+        });
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ job: { job_id: jobId, status: "ready" } }));
+        return;
+      }
+    }
+
+    const provGetMatch = url.pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/provision\/([^/]+)$/);
+    if (req.method === "GET" && provGetMatch) {
+      const jobId = decodeURIComponent(provGetMatch[2]!);
+      const job = provisionJobs.get(jobId);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          job: {
+            job_id: jobId,
+            status: job?.status ?? "failed",
+            result: job?.result ?? null,
+            error: job?.error ?? null,
+          },
+        }),
+      );
+      return;
+    }
+
+    const streamMatch = url.pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/artifacts-stream$/);
+    if (req.method === "PUT" && streamMatch) {
+      const attemptId = decodeURIComponent(streamMatch[1]!);
+      const relPath = url.searchParams.get("path") ?? "";
+      if (!uploadedByAttempt.has(attemptId)) uploadedByAttempt.set(attemptId, new Map());
+      uploadedByAttempt.get(attemptId)!.set(relPath, rawBody);
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          artifact: {
+            artifact_id: `art_${relPath}`,
+            attempt_id: attemptId,
+            relative_path: relPath,
+            size_bytes: rawBody.length,
+            sha256: createHash("sha256").update(rawBody).digest("hex"),
+          },
+        }),
+      );
+      return;
+    }
+    const artMatch = url.pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/artifacts$/);
+    if (req.method === "POST" && artMatch) {
+      const attemptId = decodeURIComponent(artMatch[1]!);
+      const parsed = JSON.parse(rawBody.toString("utf8")) as {
+        relative_path: string;
+        content_base64: string;
+      };
+      if (!uploadedByAttempt.has(attemptId)) uploadedByAttempt.set(attemptId, new Map());
+      uploadedByAttempt
+        .get(attemptId)!
+        .set(parsed.relative_path, Buffer.from(parsed.content_base64, "base64"));
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ artifact: { relative_path: parsed.relative_path } }));
+      return;
+    }
+    const completeMatch = url.pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/complete$/);
+    if (req.method === "POST" && completeMatch) {
+      const attemptId = decodeURIComponent(completeMatch[1]!);
+      completions.set(attemptId, JSON.parse(rawBody.toString("utf8")) as WorkerCompleteAttemptRequest);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ run: { lab_run_id: `run_${attemptId}` } }));
+      return;
+    }
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ attempt: { cancel_requested: false }, events: [], logs: [], stage: {} }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const port = (server.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const adapter = new ProcessSolverTargetAdapter({
+      samplePeriodMs: 50,
+      baselineScratchDir,
+      mumax3: { oracleOvfCacheDir: cacheDir },
+    });
+    const loop = createSolverRunnerLoop({
+      baseUrl,
+      workerId: "w-container-field3d",
+      gpuDevices: [],
+      adapter,
+    });
+
+    while (await loop.runOnce()) {
+      // drain all 3 container attempts
+    }
+
+    assert.equal(execSolver400Count, 0, "exec_solver must never violate Hub's 10 MiB / 256-file cap");
+
+    // 1. Multi-assertion (>10 MiB raw compressible OVF + baseline Zarr scratch directory)
+    const multiComp = completions.get("att_container_multi");
+    assert.ok(multiComp, "Expected completion for att_container_multi");
+    assert.equal(multiComp.status, "completed");
+    assert.equal(multiComp.solver_completed, true);
+    const multiFiles = uploadedByAttempt.get("att_container_multi")!;
+    assert.ok(multiFiles?.has("field3d_comparison.json"), "Missing field3d_comparison.json in container multi");
+    for (const slice of ["field3d_slice_xy.png", "field3d_slice_xz.png", "field3d_slice_yz.png"]) {
+      assert.equal(multiFiles.has(slice), true, `Missing ${slice} in container multi`);
+    }
+    for (const rel of multiFiles.keys()) {
+      assert.equal(rel.includes(".zarr"), false, `Raw Zarr leaked: ${rel}`);
+      assert.equal(rel.startsWith("_field3d_"), false, `Internal file leaked: ${rel}`);
+    }
+    const multiDoc = JSON.parse(multiFiles.get("field3d_comparison.json")!.toString("utf8")) as {
+      by_assertion: Record<
+        string,
+        { rel_l2_global: number; reference_kind: string; volume_overlap_ratio: number }
+      >;
+    };
+    assert.equal(multiDoc.by_assertion.f3d_large_ovf?.reference_kind, "ovf2");
+    assert.ok((multiDoc.by_assertion.f3d_large_ovf?.rel_l2_global ?? 1) < 0.02);
+    assert.equal(multiDoc.by_assertion.f3d_baseline_dir?.reference_kind, "fem");
+    assert.ok((multiDoc.by_assertion.f3d_baseline_dir?.rel_l2_global ?? 1) < 1e-10);
+
+    // 2. Fail-closed comparator error inside container preserves solverCompleted=true and records FIELD3D_COMPARATOR_FAILED
+    const failComp = completions.get("att_container_fail_closed");
+    assert.ok(failComp, "Expected completion for att_container_fail_closed");
+    assert.equal(failComp.solver_completed, true, "Comparator error must not corrupt solver exitCode");
+    assert.equal(failComp.fidelity_status, "diverged");
+    assert.equal(
+      (failComp.fidelity_checks ?? []).some((c) => c.check_id === "FIELD3D_COMPARATOR_FAILED" && c.passed === false),
+      true,
+      "Expected FIELD3D_COMPARATOR_FAILED fidelity check on container comparator failure",
+    );
+    const failFiles = uploadedByAttempt.get("att_container_fail_closed")!;
+    assert.equal(failFiles.has("_field3d_error.json"), false);
+
+    // 3. Incompressible >10 MiB invalid reference does not trigger HTTP 400 on exec_solver; records FIELD3D_COMPARATOR_FAILED cleanly
+    const incComp = completions.get("att_container_incompressible");
+    assert.ok(incComp, "Expected completion for att_container_incompressible");
+    assert.equal(incComp.solver_completed, true);
+    assert.equal(incComp.fidelity_status, "diverged");
+    assert.equal(
+      (incComp.fidelity_checks ?? []).some((c) => c.check_id === "FIELD3D_COMPARATOR_FAILED" && c.passed === false),
+      true,
+      "Expected FIELD3D_COMPARATOR_FAILED when incompressible reference cannot be compared",
+    );
+    const incFiles = uploadedByAttempt.get("att_container_incompressible")!;
+    for (const rel of incFiles.keys()) {
+      assert.equal(rel.includes(".zarr"), false);
+      assert.equal(rel.startsWith("_field3d_"), false);
+    }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(tmpRoot, { recursive: true, force: true });

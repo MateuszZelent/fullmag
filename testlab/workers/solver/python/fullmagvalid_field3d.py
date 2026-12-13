@@ -550,6 +550,7 @@ class Field3dComparisonResult:
     discrete_group_op: str | None = None
     phase_angle_rad: float = 0.0
     gauge_offset: float = 0.0
+    gauge_shifts: tuple[Any, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         doc: dict[str, Any] = {
@@ -581,6 +582,11 @@ class Field3dComparisonResult:
             doc["phase_angle_rad"] = self.phase_angle_rad
         if self.invariance == "zero_mean_gauge":
             doc["gauge_offset"] = self.gauge_offset
+            if self.gauge_shifts:
+                doc["gauge_shifts"] = [
+                    [float(v.real), float(v.imag)] if isinstance(v, complex) else float(v)
+                    for v in self.gauge_shifts
+                ]
         return doc
 
 
@@ -991,11 +997,8 @@ def load_ovf2_dataset(path: str | Path, *, quantity: str = "m") -> Field3dDatase
 
 
 def _compute_fem_mesh_topology_fingerprints(mesh_ir: Mapping[str, Any]) -> set[str]:
-    """Compute canonical Fullmag v2 / ryu-v2 / binary-v3 topology fingerprints for MeshIR."""
+    """Compute canonical Fullmag v2 / ryu-v2 / binary-v3 topology fingerprints from MeshIR geometry."""
     candidates: set[str] = set()
-    explicit_fp = mesh_ir.get("topology_fingerprint")
-    if isinstance(explicit_fp, str) and explicit_fp.strip():
-        candidates.add(explicit_fp.strip())
 
     raw_nodes = mesh_ir.get("nodes")
     cells = mesh_ir.get("cells")
@@ -1103,10 +1106,61 @@ def _compute_fem_mesh_topology_fingerprints(mesh_ir: Mapping[str, Any]) -> set[s
         buf.extend(struct.pack("<Q", len(b_markers)))
         for v in b_markers:
             buf.extend(struct.pack("<I", v))
-        buf.extend(struct.pack("<Q", 0))  # empty periodic_boundary_pairs fast path
-        buf.extend(struct.pack("<Q", 0))  # empty periodic_node_pairs fast path
-        if not payload["periodic_boundary_pairs"] and not payload["periodic_node_pairs"]:
-            candidates.add(f"sha256:{hashlib.sha256(buf).hexdigest()}")
+
+        def _pack_v3_str(s: str) -> None:
+            raw_b = s.encode("utf-8")
+            buf.extend(struct.pack("<Q", len(raw_b)))
+            buf.extend(raw_b)
+
+        pb_pairs = payload["periodic_boundary_pairs"]
+        buf.extend(struct.pack("<Q", len(pb_pairs)))
+        for pair in pb_pairs:
+            if not isinstance(pair, Mapping):
+                raise TypeError("periodic_boundary_pair must be a mapping")
+            _pack_v3_str(str(pair["pair_id"]))
+            for opt_s_key in ("source_marker", "destination_marker"):
+                sv = pair.get(opt_s_key)
+                if sv is None:
+                    buf.extend(b"\x00")
+                else:
+                    buf.extend(b"\x01")
+                    _pack_v3_str(str(sv))
+            buf.extend(struct.pack("<II", int(pair.get("marker_a", 0)), int(pair.get("marker_b", 0))))
+            tr = pair.get("translation")
+            if tr is None:
+                buf.extend(b"\x00")
+            else:
+                tv = _finite_vec3(tr)
+                if tv is None:
+                    raise ValueError("non-finite periodic translation")
+                buf.extend(b"\x01")
+                buf.extend(struct.pack("<3d", tv[0], tv[1], tv[2]))
+            tol = pair.get("tolerance", pair.get("tolerance_m"))
+            if tol is None:
+                buf.extend(b"\x00")
+            else:
+                tf = _finite_float(tol)
+                if tf is None:
+                    raise ValueError("non-finite periodic tolerance")
+                buf.extend(b"\x01")
+                buf.extend(struct.pack("<d", tf))
+            for opt_s_key in ("axis_hint", "orientation", "pairing_policy"):
+                sv = pair.get(opt_s_key)
+                if sv is None:
+                    buf.extend(b"\x00")
+                else:
+                    buf.extend(b"\x01")
+                    _pack_v3_str(str(sv))
+
+        pn_pairs = payload["periodic_node_pairs"]
+        buf.extend(struct.pack("<Q", len(pn_pairs)))
+        for pair in pn_pairs:
+            if not isinstance(pair, Mapping):
+                raise TypeError("periodic_node_pair must be a mapping")
+            _pack_v3_str(str(pair["pair_id"]))
+            buf.extend(struct.pack("<II", int(pair["node_a"]), int(pair["node_b"])))
+
+        candidates.add(f"sha256:{hashlib.sha256(buf).hexdigest()}")
     except (KeyError, struct.error, TypeError, ValueError):
         pass
 
@@ -1490,24 +1544,44 @@ def load_fem_zarr_dataset(
         raise RuntimeError(f"Conflicting topology_fingerprint in metadata.json: {expected_fps!r}")
 
     computed_fps = _compute_fem_mesh_topology_fingerprints(mesh_doc)
-    verified_fp: str | None = (
+    norm_cands = {
+        fp if fp.startswith("sha256:") else f"sha256:{fp}" for fp in computed_fps
+    }
+    explicit_mesh_fp: str | None = (
         str(mesh_doc["topology_fingerprint"]).strip()
         if isinstance(mesh_doc.get("topology_fingerprint"), str)
         and str(mesh_doc["topology_fingerprint"]).strip()
         else None
     )
+    norm_explicit = (
+        (
+            explicit_mesh_fp
+            if explicit_mesh_fp.startswith("sha256:")
+            else f"sha256:{explicit_mesh_fp}"
+        )
+        if explicit_mesh_fp is not None
+        else None
+    )
+    verified_fp: str | None = explicit_mesh_fp
     if expected_fps:
         target_fp = expected_fps[0]
         norm_target = target_fp if target_fp.startswith("sha256:") else f"sha256:{target_fp}"
-        norm_cands = {
-            fp if fp.startswith("sha256:") else f"sha256:{fp}" for fp in computed_fps
-        }
-        if norm_target not in norm_cands:
+        if norm_explicit is not None and norm_explicit != norm_target:
+            raise RuntimeError(
+                f"FEM MeshIR explicit topology_fingerprint mismatch in {stage_dir}: "
+                f"metadata={target_fp!r}, mesh_ir.topology_fingerprint={explicit_mesh_fp!r}"
+            )
+        if norm_cands and norm_target not in norm_cands:
             raise RuntimeError(
                 f"FEM MeshIR topology_fingerprint mismatch in {stage_dir}: "
-                f"metadata={target_fp!r}, mesh_ir={sorted(computed_fps)!r}"
+                f"metadata={target_fp!r}, recomputed={sorted(norm_cands)!r}"
             )
         verified_fp = target_fp
+    elif norm_explicit is not None and norm_cands and norm_explicit not in norm_cands:
+        raise RuntimeError(
+            f"FEM MeshIR self-inconsistent topology_fingerprint in {stage_dir}: "
+            f"mesh_ir.topology_fingerprint={explicit_mesh_fp!r}, recomputed={sorted(norm_cands)!r}"
+        )
 
     # Extract per-element regional Ms for Airbox excision and moment-weighted norms
     plan = metadata.get("execution_plan")
@@ -1690,10 +1764,14 @@ def load_fdm_zarr_dataset(
             layers=tuple(built_layers),
         )
 
-    # Single-grid FDM
+    # Single-grid FDM (including fdm_eigen where grid metadata lives under artifact_layout.grid)
+    art_grid = art_layout.get("grid") if isinstance(art_layout.get("grid"), Mapping) else {}
+    bplan_grid = bplan.get("grid") if isinstance(bplan.get("grid"), Mapping) else {}
     raw_cells = art_layout.get("grid_cells")
-    if raw_cells is None and isinstance(bplan.get("grid"), Mapping):
-        raw_cells = bplan["grid"].get("cells")
+    if raw_cells is None:
+        raw_cells = art_grid.get("cells")
+    if raw_cells is None:
+        raw_cells = bplan_grid.get("cells")
     if array_dir is not None and raw_cells is None:
         zarr_meta = _read_json_dict(array_dir / ".zarray") or {}
         shp = zarr_meta.get("shape")
@@ -1706,11 +1784,21 @@ def load_fdm_zarr_dataset(
         raise ValueError(f"Missing FDM grid_cells in metadata.json ({stage_dir})")
     nx, ny, nz = int(raw_cells[0]), int(raw_cells[1]), int(raw_cells[2])
 
-    csize = _finite_vec3(art_layout.get("cell_size") or bplan.get("cell_size"))
+    csize = _finite_vec3(
+        art_layout.get("cell_size")
+        or art_grid.get("cell_size")
+        or bplan.get("cell_size")
+        or bplan_grid.get("cell_size")
+    )
     if csize is None:
         raise ValueError(f"Missing FDM cell_size in metadata.json ({stage_dir})")
 
-    origin = _finite_vec3(art_layout.get("origin_m") or bplan.get("origin_m"))
+    origin = _finite_vec3(
+        art_layout.get("origin_m")
+        or art_grid.get("origin_m")
+        or bplan.get("origin_m")
+        or bplan_grid.get("origin_m")
+    )
     if origin is None:
         # Default Fullmag centered grid [-Lx/2..+Lx/2]
         origin = (-0.5 * nx * csize[0], -0.5 * ny * csize[1], -0.5 * nz * csize[2])
@@ -1752,7 +1840,7 @@ def load_zarr_dataset(
         return load_fem_zarr_dataset(stage_dir, quantity=quantity)
     meta = _load_stage_metadata(stage_dir)
     art = meta.get("artifact_layout") if isinstance(meta.get("artifact_layout"), Mapping) else {}
-    if str(art.get("backend") or "").strip().lower() == "fem":
+    if str(art.get("backend") or "").strip().lower().startswith("fem"):
         return load_fem_zarr_dataset(stage_dir, quantity=quantity)
     return load_fdm_zarr_dataset(stage_dir, quantity=quantity)
 
@@ -3272,6 +3360,7 @@ def compare_field3d(
     discrete_op: str | None = None
     phase_angle_rad = 0.0
     gauge_offset = 0.0
+    gauge_shifts: tuple[Any, ...] = ()
     eff_q_cand = q_cand
 
     # 5. Apply remaining invariance transforms
@@ -3375,7 +3464,11 @@ def compare_field3d(
                 mean_ref[c] = mean_ref[c] + mu * p.ref_val[c]
         mean_cand = [mc / w_tot for mc in mean_cand]
         mean_ref = [mr / w_tot for mr in mean_ref]
-        gauge_offset = float(abs(mean_cand[0] - mean_ref[0]))
+        gauge_shifts = tuple(mean_cand[c] - mean_ref[c] for c in range(vdim))
+        first_shift = gauge_shifts[0]
+        gauge_offset = (
+            float(first_shift.real) if isinstance(first_shift, complex) else float(first_shift)
+        )
 
         gauged_pairs = [
             PairedSample(
@@ -3451,6 +3544,7 @@ def compare_field3d(
         discrete_group_op=discrete_op,
         phase_angle_rad=phase_angle_rad,
         gauge_offset=gauge_offset,
+        gauge_shifts=gauge_shifts,
     )
 
 
@@ -3545,6 +3639,14 @@ def _make_dataset_point_sampler(ds: Field3dDataset):
     return lambda _x, _y, _z: None
 
 
+_DISCRETE_MIRROR_OPS: dict[str, tuple[int, tuple[int, int, int]]] = {
+    "mirror_y": (1, (1, -1, 1)),
+    "mirror_y_negz": (1, (1, -1, -1)),
+    "mirror_x": (0, (-1, 1, 1)),
+    "mirror_x_negz": (0, (-1, 1, -1)),
+}
+
+
 def render_midplane_error_slices(
     candidate: Field3dDataset,
     reference: Field3dDataset,
@@ -3567,15 +3669,24 @@ def render_midplane_error_slices(
     dc = result.affine_center_shift_m
     sh = result.applied_shift_m
     signs: tuple[int, ...] | None = None
-    if result.discrete_group_op and result.discrete_group_op.startswith("signs("):
-        inner = result.discrete_group_op[6:-1]
-        signs = tuple(-1 if tok.strip() == "-1" else 1 for tok in inner.split(","))
+    mirror_axis: int | None = None
+    if result.discrete_group_op:
+        if result.discrete_group_op.startswith("signs("):
+            inner = result.discrete_group_op[6:-1]
+            signs = tuple(-1 if tok.strip() == "-1" else 1 for tok in inner.split(","))
+        elif result.discrete_group_op in _DISCRETE_MIRROR_OPS:
+            mirror_axis, signs = _DISCRETE_MIRROR_OPS[result.discrete_group_op]
     rot = (
         complex(math.cos(result.phase_angle_rad), math.sin(result.phase_angle_rad))
         if result.invariance == "u1_complex_phase"
         else None
     )
-    err_scale = max(result.linf_global, 1.0e-12)
+    gauge_shifts = (
+        result.gauge_shifts
+        if result.gauge_shifts
+        else (result.gauge_offset,) * max(1, candidate.valuedim)
+    )
+    err_scale = max(result.linf_global, 1.0e-9)
     bg_rgb = bytes((18, 22, 31))
 
     plane_specs = {
@@ -3611,10 +3722,13 @@ def render_midplane_error_slices(
                 xr, yr, zr = pt_ref[0], pt_ref[1], pt_ref[2]
 
                 # Candidate point corresponding to reference point (xr, yr, zr):
-                # x_ref = x_cand + dc - sh  =>  x_cand = x_ref - dc + sh
-                xc = xr - dc[0] + sh[0]
-                yc = yr - dc[1] + sh[1]
-                zc = zr - dc[2] + sh[2]
+                # Under spatial mirror across mids[mirror_axis], reflect the reference query coordinate first.
+                pt_mapped = [xr, yr, zr]
+                if mirror_axis is not None:
+                    pt_mapped[mirror_axis] = 2.0 * mids[mirror_axis] - pt_mapped[mirror_axis]
+                xc = pt_mapped[0] - dc[0] + sh[0]
+                yc = pt_mapped[1] - dc[1] + sh[1]
+                zc = pt_mapped[2] - dc[2] + sh[2]
 
                 u_r = ref_sampler(xr, yr, zr)
                 u_c = cand_sampler(xc, yc, zc)
@@ -3626,6 +3740,21 @@ def render_midplane_error_slices(
                 if candidate.is_complex:
                     if rot is not None:
                         d2 = sum(abs(rot * complex(a) - complex(b)) ** 2 for a, b in zip(u_c, u_r))
+                    elif signs is not None and len(signs) == len(u_c):
+                        d2 = sum(
+                            abs(signs[k] * complex(u_c[k]) - complex(u_r[k])) ** 2
+                            for k in range(len(u_c))
+                        )
+                    elif result.invariance == "zero_mean_gauge":
+                        d2 = sum(
+                            abs(
+                                complex(u_c[k])
+                                - complex(u_r[k])
+                                - complex(gauge_shifts[k] if k < len(gauge_shifts) else result.gauge_offset)
+                            )
+                            ** 2
+                            for k in range(len(u_c))
+                        )
                     else:
                         d2 = sum(abs(complex(a) - complex(b)) ** 2 for a, b in zip(u_c, u_r))
                 else:
@@ -3636,7 +3765,12 @@ def render_midplane_error_slices(
                         )
                     elif result.invariance == "zero_mean_gauge":
                         d2 = sum(
-                            (float(u_c[k]) - float(u_r[k]) - result.gauge_offset) ** 2
+                            (
+                                float(u_c[k])
+                                - float(u_r[k])
+                                - float(gauge_shifts[k] if k < len(gauge_shifts) else result.gauge_offset)
+                            )
+                            ** 2
                             for k in range(len(u_c))
                         )
                     else:

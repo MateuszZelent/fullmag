@@ -27,6 +27,8 @@ from fullmagvalid_field3d import (
     load_fem_zarr_dataset,
     load_field3d_dataset,
     load_ovf2_dataset,
+    load_zarr_dataset,
+    render_midplane_error_slices,
 )
 
 
@@ -1204,6 +1206,212 @@ class TestFullmagvalidField3d(unittest.TestCase):
         # Also verify generic auto-dispatch loader handles both OVF and FEM scratch
         self.assertEqual(load_field3d_dataset(ovf_path).kind, "ovf2")
         self.assertEqual(load_field3d_dataset(fem_scratch).kind, "fem")
+
+    def test_zero_mean_gauge_negative_offset_and_spatial_mirror_png_slices(self) -> None:
+        def decode_png_rgb_pixels(png_bytes: bytes) -> list[tuple[int, int, int]]:
+            self.assertEqual(png_bytes[:8], b"\x89PNG\r\n\x1a\n")
+            pos = 8
+            width = height = 0
+            idat = bytearray()
+            while pos < len(png_bytes):
+                length = struct.unpack(">I", png_bytes[pos : pos + 4])[0]
+                ctype = png_bytes[pos + 4 : pos + 8]
+                cdata = png_bytes[pos + 8 : pos + 8 + length]
+                if ctype == b"IHDR":
+                    width, height, _bd, _ct, _cp, _fl, _il = struct.unpack(">IIBBBBB", cdata)
+                elif ctype == b"IDAT":
+                    idat.extend(cdata)
+                pos += 12 + length
+            raw = zlib.decompress(bytes(idat))
+            stride = 1 + width * 3
+            self.assertEqual(len(raw), height * stride)
+            pixels: list[tuple[int, int, int]] = []
+            for y in range(height):
+                row = raw[y * stride : (y + 1) * stride]
+                self.assertEqual(row[0], 0)
+                for x in range(width):
+                    off = 1 + x * 3
+                    pixels.append((row[off], row[off + 1], row[off + 2]))
+            return pixels
+
+        # 1. Negative zero_mean_gauge shift (mean_cand < mean_ref) + multi-component shifts
+        nx, ny, nz = 16, 12, 4
+        dx = dy = dz = 2.0e-9
+        ref_vals: list[tuple[float, float]] = []
+        cand_vals: list[tuple[float, float]] = []
+        for iz in range(nz):
+            for iy in range(ny):
+                for ix in range(nx):
+                    v0 = 0.8 * math.sin(0.3 * ix) + 0.4 * math.cos(0.4 * iy) - 0.2 * iz
+                    v1 = -0.5 * math.cos(0.25 * ix) + 0.3 * math.sin(0.35 * iy)
+                    ref_vals.append((v0, v1))
+                    # Negative shift on component 0 (-37.25) and distinct shift on component 1 (+14.5)
+                    cand_vals.append((v0 - 37.25, v1 + 14.50))
+
+        ds_ref_gauge = Field3dDataset.from_regular_grid(
+            grid_nodes=(nx, ny, nz),
+            cell_size_m=(dx, dy, dz),
+            origin_m=(0.0, 0.0, 0.0),
+            values=ref_vals,
+            quantity="phi_pair",
+            kind="fdm",
+        )
+        ds_cand_gauge = Field3dDataset.from_regular_grid(
+            grid_nodes=(nx, ny, nz),
+            cell_size_m=(dx, dy, dz),
+            origin_m=(0.0, 0.0, 0.0),
+            values=cand_vals,
+            quantity="phi_pair",
+            kind="fdm",
+        )
+        res_gauge = compare_field3d(ds_cand_gauge, ds_ref_gauge, invariance="zero_mean_gauge")
+        self.assertLess(res_gauge.rel_l2_global, 1.0e-12)
+        self.assertLess(res_gauge.linf_global, 1.0e-12)
+        gauge_slices = render_midplane_error_slices(
+            ds_cand_gauge, ds_ref_gauge, res_gauge, max_dim=32, min_dim=16
+        )
+        for plane, png_bytes in gauge_slices.items():
+            pxs = decode_png_rgb_pixels(png_bytes)
+            crimson_count = sum(1 for rgb in pxs if rgb[0] > 180 and rgb[1] < 80)
+            self.assertEqual(
+                crimson_count,
+                0,
+                f"zero_mean_gauge negative offset saturated {plane} PNG slice to crimson ({crimson_count}/{len(pxs)} pixels)",
+            )
+            # Zero-error navy stop (15, 32, 75) or background (18, 22, 31)
+            for rgb in pxs:
+                self.assertIn(rgb, ((15, 32, 75), (18, 22, 31)), f"Unexpected pixel {rgb} on {plane}")
+
+        # 2. Spatial+spin mirror discrete_group ("mirror_y" C-state arch reflection)
+        lx, ly, lz = 32.0e-9, 16.0e-9, 4.0e-9
+        mx_n, my_n, mz_n = 16, 8, 2
+        hx, hy, hz = lx / mx_n, ly / my_n, lz / mz_n
+
+        def c_state_vec(x: float, y: float, z: float) -> tuple[float, float, float]:
+            u = (x - 0.5 * lx) / (0.5 * lx)
+            v = (y - 0.5 * ly) / (0.5 * ly)
+            # Asymmetric in y (C-state arch opening toward +y), so pure sign flip cannot match mirror_y
+            theta = 0.65 * u * (0.45 + 0.55 * v)
+            mz_c = 0.08 * (z - 0.5 * lz) / (0.5 * lz)
+            in_p = math.sqrt(max(0.0, 1.0 - mz_c * mz_c))
+            return (in_p * math.cos(theta), in_p * math.sin(theta), mz_c)
+
+        c_ref_vals: list[tuple[float, float, float]] = []
+        c_cand_vals: list[tuple[float, float, float]] = []
+        for iz in range(mz_n):
+            z = (iz + 0.5) * hz
+            for iy in range(my_n):
+                y = (iy + 0.5) * hy
+                y_mir = ly - y
+                for ix in range(mx_n):
+                    x = (ix + 0.5) * hx
+                    c_ref_vals.append(c_state_vec(x, y, z))
+                    rx, ry, rz = c_state_vec(x, y_mir, z)
+                    c_cand_vals.append((rx, -ry, rz))
+
+        ds_c_ref = Field3dDataset.from_regular_grid(
+            grid_nodes=(mx_n, my_n, mz_n),
+            cell_size_m=(hx, hy, hz),
+            origin_m=(0.0, 0.0, 0.0),
+            values=c_ref_vals,
+            quantity="m",
+            kind="ovf2",
+        )
+        ds_c_cand = Field3dDataset.from_regular_grid(
+            grid_nodes=(mx_n, my_n, mz_n),
+            cell_size_m=(hx, hy, hz),
+            origin_m=(0.0, 0.0, 0.0),
+            values=c_cand_vals,
+            quantity="m",
+            kind="fdm",
+        )
+        res_mirror = compare_field3d(ds_c_cand, ds_c_ref, invariance="discrete_group")
+        self.assertEqual(res_mirror.discrete_group_op, "mirror_y")
+        self.assertLess(res_mirror.rel_l2_global, 1.0e-12)
+        self.assertLess(res_mirror.linf_global, 1.0e-12)
+
+        mirror_slices = render_midplane_error_slices(
+            ds_c_cand, ds_c_ref, res_mirror, max_dim=32, min_dim=16
+        )
+        for plane, png_bytes in mirror_slices.items():
+            pxs = decode_png_rgb_pixels(png_bytes)
+            crimson_count = sum(1 for rgb in pxs if rgb[0] > 180 and rgb[1] < 80)
+            self.assertEqual(
+                crimson_count,
+                0,
+                f"discrete_group mirror_y saturated {plane} PNG slice to crimson ({crimson_count}/{len(pxs)} pixels)",
+            )
+            for rgb in pxs:
+                self.assertIn(rgb, ((15, 32, 75), (18, 22, 31)), f"Unexpected mirror pixel {rgb} on {plane}")
+
+    def test_explicit_mesh_ir_topology_fingerprint_conflict_and_eigen_layouts(self) -> None:
+        # 1. Explicit fem_mesh_ir.json["topology_fingerprint"] conflicting with metadata.json must fail closed
+        # even when raw nodes/cells hash matches metadata.json!
+        fem_scratch = write_synthetic_fem_with_airbox(
+            self.tmp_path / "fp_conflict_fem",
+            center=(0.0, 0.0, 0.0),
+            spans=(20.0e-9, 10.0e-9, 4.0e-9),
+            subdivisions=(4, 2, 1),
+        )
+        mesh_ir_file = fem_scratch / "stage_0000" / "fem_mesh_ir.json"
+        mesh_doc = json.loads(mesh_ir_file.read_text(encoding="utf-8"))
+        mesh_doc["topology_fingerprint"] = "sha256:" + ("f" * 64)
+        mesh_ir_file.write_text(json.dumps(mesh_doc), encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            load_fem_zarr_dataset(fem_scratch)
+
+        # 2. Native fdm_eigen (artifact_layout.grid.cells) and fem_eigen backends load cleanly via load_zarr_dataset
+        fdm_eig_dir = self.tmp_path / "fdm_eigen_scratch" / "stage_0000"
+        eig_art = fdm_eig_dir / "artifacts"
+        psi_zarr = eig_art / "fields" / "eigenmode_0.zarr"
+        psi_zarr.mkdir(parents=True, exist_ok=True)
+        nx, ny, nz = 6, 4, 2
+        n_cells = nx * ny * nz
+        (eig_art / "metadata.json").write_text(
+            json.dumps(
+                {
+                    "status": "completed",
+                    "artifact_layout": {
+                        "backend": "fdm_eigen",
+                        "grid": {
+                            "cells": [nx, ny, nz],
+                            "cell_size": [2.0e-9, 2.0e-9, 2.0e-9],
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (psi_zarr / ".zattrs").write_text(
+            json.dumps({"observable": "eigenmode_0", "storage_layout": "soa_component_major"}),
+            encoding="utf-8",
+        )
+        (psi_zarr / ".zarray").write_text(
+            json.dumps(
+                {
+                    "zarr_format": 2,
+                    "shape": [1, 3, n_cells],
+                    "chunks": [1, 3, n_cells],
+                    "dtype": "<c16",
+                    "compressor": None,
+                    "filters": None,
+                    "order": "C",
+                    "dimension_separator": ".",
+                }
+            ),
+            encoding="utf-8",
+        )
+        buf = bytearray()
+        for comp in range(3):
+            for idx in range(n_cells):
+                cval = complex(math.cos(0.2 * idx + comp), math.sin(0.2 * idx + comp))
+                buf.extend(struct.pack("<2d", cval.real, cval.imag))
+        (psi_zarr / "0.0.0").write_bytes(bytes(buf))
+
+        ds_fdm_eig = load_zarr_dataset(fdm_eig_dir, quantity="eigenmode_0")
+        self.assertEqual(ds_fdm_eig.kind, "fdm")
+        self.assertTrue(ds_fdm_eig.is_complex)
+        self.assertEqual(ds_fdm_eig.grid_nodes, (nx, ny, nz))
 
 
 if __name__ == "__main__":

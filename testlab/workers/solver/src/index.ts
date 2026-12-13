@@ -17,7 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
-import { createZstdCompress } from "node:zlib";
+import { createZstdCompress, deflateSync, inflateSync } from "node:zlib";
 
 import { fileURLToPath } from "node:url";
 
@@ -85,40 +85,90 @@ export interface ProcessSolverAdapterOptions {
   readonly mumax3?: Mumax3OracleAdapterOptions;
 }
 
+const MAX_EXEC_PAYLOAD_DECODED_BYTES = 10 * 1024 * 1024 - 64 * 1024;
+const MAX_EXEC_PAYLOAD_FILE_COUNT = 250;
+
 const PYTHON_SUPERVISOR_WRAPPER = `
-import json, os, resource, runpy, sys, traceback
+import json, os, resource, runpy, struct, sys, traceback, zlib
 
 _harness_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness")
 if os.path.isdir(_harness_dir) and _harness_dir not in sys.path:
     sys.path.insert(0, _harness_dir)
 
+def _unpack_fmvb1_zz(zz_bytes, dest_dir):
+    raw = zlib.decompress(zz_bytes)
+    if len(raw) < 10 or raw[:6] != b"FMVB1\\x00":
+        raise ValueError("Invalid FMVB1 bundle header")
+    (count,) = struct.unpack_from(">I", raw, 6)
+    pos = 10
+    os.makedirs(dest_dir, exist_ok=True)
+    root = os.path.realpath(dest_dir)
+    root_prefix = root if root.endswith(os.sep) else root + os.sep
+    for _ in range(count):
+        if pos + 8 > len(raw):
+            raise ValueError("Truncated FMVB1 entry header")
+        plen, dlen = struct.unpack_from(">II", raw, pos)
+        pos += 8
+        if pos + plen + dlen > len(raw):
+            raise ValueError("Truncated FMVB1 entry payload")
+        rel = raw[pos : pos + plen].decode("utf-8")
+        pos += plen
+        data = raw[pos : pos + dlen]
+        pos += dlen
+        parts = rel.split("/")
+        if not rel or rel.startswith("/") or "\\\\" in rel or "\\x00" in rel or any(p in ("", ".", "..") for p in parts):
+            raise ValueError(f"Unsafe FMVB1 path: {rel!r}")
+        parent_abs = os.path.join(root, *parts[:-1]) if len(parts) > 1 else root
+        os.makedirs(parent_abs, exist_ok=True)
+        target = os.path.realpath(os.path.join(parent_abs, parts[-1]))
+        if not target.startswith(root_prefix):
+            raise ValueError(f"FMVB1 path escapes root: {rel!r}")
+        with open(target, "wb") as fh:
+            fh.write(data)
+
+def _pack_fmvb1_zz(src_dir, max_compressed_bytes):
+    root = os.path.realpath(src_dir)
+    root_prefix = root if root.endswith(os.sep) else root + os.sep
+    entries = []
+    for cur_dir, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(cur_dir, d)))
+        for fn in sorted(filenames):
+            full = os.path.join(cur_dir, fn)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            real_full = os.path.realpath(full)
+            if not real_full.startswith(root_prefix):
+                continue
+            rel = os.path.relpath(real_full, root).replace("\\\\", "/")
+            pbytes = rel.encode("utf-8")
+            with open(real_full, "rb") as fh:
+                dbytes = fh.read()
+            entries.append((pbytes, dbytes))
+    if not entries:
+        return None
+    buf = bytearray(b"FMVB1\\x00")
+    buf.extend(struct.pack(">I", len(entries)))
+    for pbytes, dbytes in entries:
+        buf.extend(struct.pack(">II", len(pbytes), len(dbytes)))
+        buf.extend(pbytes)
+        buf.extend(dbytes)
+    comp = zlib.compress(bytes(buf), 6)
+    return comp if len(comp) <= max_compressed_bytes else None
+
 script_path = sys.argv[1]
 rusage_path = sys.argv[2]
 exit_code = 0
+out_dir = os.environ.get("TESTLAB_OUTPUT_DIR") or os.getcwd()
 try:
     sys.argv = [script_path]
     try:
         from fullmagvalid_harness import run_script_under_supervisor
     except ImportError:
         run_script_under_supervisor = None
-    out_dir = os.environ.get("TESTLAB_OUTPUT_DIR") or os.getcwd()
     if run_script_under_supervisor is not None:
         run_script_under_supervisor(script_path, out_dir)
     else:
         runpy.run_path(script_path, run_name="__main__")
-    _f3d_ref_rel = os.environ.get("FULLMAGVALID_FIELD3D_REF_REL_PATH", "").strip()
-    _f3d_spec_raw = os.environ.get("FULLMAGVALID_FIELD3D_SPEC_JSON", "").strip()
-    _f3d_scratch = os.environ.get("TESTLAB_SCRATCH_DIR", "").strip()
-    if _f3d_ref_rel and _f3d_spec_raw and _f3d_scratch:
-        _f3d_ref_abs = os.path.join(os.path.dirname(os.path.abspath(__file__)), _f3d_ref_rel)
-        if os.path.exists(_f3d_ref_abs):
-            from fullmagvalid_field3d import run_field3d_comparison_to_dir
-            run_field3d_comparison_to_dir(
-                candidate_scratch=_f3d_scratch,
-                reference_path=_f3d_ref_abs,
-                spec=json.loads(_f3d_spec_raw),
-                out_dir=out_dir,
-            )
 except SystemExit as exc:
     code = exc.code
     if code is None:
@@ -131,19 +181,156 @@ except SystemExit as exc:
 except BaseException:
     traceback.print_exc()
     exit_code = 1
-finally:
-    u_self = resource.getrusage(resource.RUSAGE_SELF)
-    u_child = resource.getrusage(resource.RUSAGE_CHILDREN)
-    cpu_time_s = (u_self.ru_utime + u_self.ru_stime) + (u_child.ru_utime + u_child.ru_stime)
-    # On Linux ru_maxrss is in KiB.
-    ram_peak_bytes = max(u_self.ru_maxrss, u_child.ru_maxrss) * 1024
-    try:
-        with open(rusage_path, "w", encoding="utf-8") as fh:
-            json.dump({"cpu_time_s": cpu_time_s, "ram_peak_bytes": ram_peak_bytes}, fh)
-    except Exception:
-        pass
+
+if exit_code == 0:
+    _f3d_root = os.path.dirname(os.path.abspath(__file__))
+    _f3d_spec_rel = os.environ.get("FULLMAGVALID_FIELD3D_SPEC_REL_PATH", "").strip()
+    _f3d_export_bundle = os.environ.get("FULLMAGVALID_FIELD3D_EXPORT_STAGE_BUNDLE", "").strip() == "1"
+    _f3d_scratch = os.environ.get("TESTLAB_SCRATCH_DIR", "").strip()
+    if _f3d_spec_rel and _f3d_scratch:
+        try:
+            _spec_abs = os.path.join(_f3d_root, _f3d_spec_rel)
+            with open(_spec_abs, "r", encoding="utf-8") as _sfh:
+                _spec_doc = json.load(_sfh)
+            for _sref in _spec_doc.get("staged_refs", []):
+                _kind = _sref.get("kind")
+                _src = os.path.join(_f3d_root, _sref["compressed_rel"])
+                _dst = os.path.join(_f3d_root, _sref["target_rel"])
+                with open(_src, "rb") as _zfh:
+                    _zbytes = _zfh.read()
+                if _kind == "file_zz":
+                    os.makedirs(os.path.dirname(_dst), exist_ok=True)
+                    with open(_dst, "wb") as _dfh:
+                        _dfh.write(zlib.decompress(_zbytes))
+                elif _kind == "dir_fmvb1_zz":
+                    _unpack_fmvb1_zz(_zbytes, _dst)
+            _assertions = []
+            for _a in _spec_doc.get("assertions", []):
+                _ac = dict(_a)
+                if isinstance(_ac.get("container_ref_rel"), str) and _ac["container_ref_rel"]:
+                    _ac["reference_path"] = os.path.join(_f3d_root, _ac["container_ref_rel"])
+                _assertions.append(_ac)
+            if _assertions:
+                _primary_ref = _assertions[0]["reference_path"]
+                from fullmagvalid_field3d import run_field3d_comparison_to_dir
+                run_field3d_comparison_to_dir(
+                    candidate_scratch=_f3d_scratch,
+                    reference_path=_primary_ref,
+                    spec={"assertions": _assertions},
+                    out_dir=out_dir,
+                )
+        except Exception as _f3d_exc:
+            _tb = traceback.format_exc()
+            sys.stderr.write(f"[FIELD3D] BŁĄD komparatora 3D w kontenerze: {_f3d_exc}\\n{_tb}\\n")
+            try:
+                with open(os.path.join(out_dir, "_field3d_error.json"), "w", encoding="utf-8") as _efh:
+                    json.dump({"error": str(_f3d_exc), "traceback": _tb}, _efh)
+            except Exception:
+                pass
+    elif _f3d_export_bundle and _f3d_scratch and os.path.isdir(_f3d_scratch):
+        try:
+            _bbytes = _pack_fmvb1_zz(_f3d_scratch, max_compressed_bytes=1800 * 1024)
+            if _bbytes is not None:
+                with open(os.path.join(out_dir, "_field3d_candidate_stage.zz"), "wb") as _bfh:
+                    _bfh.write(_bbytes)
+            else:
+                with open(os.path.join(out_dir, "_field3d_error.json"), "w", encoding="utf-8") as _efh:
+                    json.dump(
+                        {
+                            "error": "Referencja field3d przekracza limit 10 MiB exec_payload, a skompresowany etap Zarr kandydata przekracza limit transferu 1.8 MiB."
+                        },
+                        _efh,
+                    )
+        except Exception as _exp_exc:
+            try:
+                with open(os.path.join(out_dir, "_field3d_error.json"), "w", encoding="utf-8") as _efh:
+                    json.dump({"error": f"Nie udało się wyeksportować etapu kandydata field3d: {_exp_exc}"}, _efh)
+            except Exception:
+                pass
+
+u_self = resource.getrusage(resource.RUSAGE_SELF)
+u_child = resource.getrusage(resource.RUSAGE_CHILDREN)
+cpu_time_s = (u_self.ru_utime + u_self.ru_stime) + (u_child.ru_utime + u_child.ru_stime)
+# On Linux ru_maxrss is in KiB.
+ram_peak_bytes = max(u_self.ru_maxrss, u_child.ru_maxrss) * 1024
+try:
+    with open(rusage_path, "w", encoding="utf-8") as fh:
+        json.dump({"cpu_time_s": cpu_time_s, "ram_peak_bytes": ram_peak_bytes}, fh)
+except Exception:
+    pass
 sys.exit(exit_code)
 `.trimStart();
+
+function packDirectoryBundleZz(dirPath: string, maxRawBytes = 48 * 1024 * 1024): Buffer | null {
+  const relFiles = walkRelativeFiles(dirPath);
+  if (relFiles.length === 0) return null;
+  const entries: Array<{ pathBuf: Buffer; dataBuf: Buffer }> = [];
+  let totalRaw = 0;
+  for (const rel of relFiles) {
+    const normRel = rel.replace(/\\/g, "/");
+    if (!isSafeRelativePath(normRel)) continue;
+    const full = path.join(dirPath, rel);
+    let st: Stats;
+    try {
+      st = lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) continue;
+    const dataBuf = readFileSync(full);
+    totalRaw += dataBuf.byteLength;
+    if (totalRaw > maxRawBytes) return null;
+    entries.push({ pathBuf: Buffer.from(normRel, "utf8"), dataBuf });
+  }
+  if (entries.length === 0) return null;
+  const header = Buffer.alloc(10);
+  header.write("FMVB1\0", 0, "ascii");
+  header.writeUInt32BE(entries.length, 6);
+  const chunks: Buffer[] = [header];
+  for (const { pathBuf, dataBuf } of entries) {
+    const entryHdr = Buffer.alloc(8);
+    entryHdr.writeUInt32BE(pathBuf.byteLength, 0);
+    entryHdr.writeUInt32BE(dataBuf.byteLength, 4);
+    chunks.push(entryHdr, pathBuf, dataBuf);
+  }
+  return deflateSync(Buffer.concat(chunks), { level: 6 });
+}
+
+function unpackDirectoryBundleZz(zzBuf: Buffer, destDir: string): void {
+  const raw = inflateSync(zzBuf);
+  if (raw.byteLength < 10 || raw.subarray(0, 6).toString("ascii") !== "FMVB1\0") {
+    throw new Error("Nieprawidłowy nagłówek paczki etapu FMVB1.");
+  }
+  const count = raw.readUInt32BE(6);
+  let pos = 10;
+  mkdirSync(destDir, { recursive: true });
+  const rootReal = realpathSync(destDir);
+  const rootPrefix = rootReal.endsWith(path.sep) ? rootReal : `${rootReal}${path.sep}`;
+  for (let i = 0; i < count; i += 1) {
+    if (pos + 8 > raw.byteLength) {
+      throw new Error("Uszkodzony nagłówek wpisu FMVB1.");
+    }
+    const plen = raw.readUInt32BE(pos);
+    const dlen = raw.readUInt32BE(pos + 4);
+    pos += 8;
+    if (pos + plen + dlen > raw.byteLength) {
+      throw new Error("Uszkodzona zawartość wpisu FMVB1.");
+    }
+    const rel = raw.subarray(pos, pos + plen).toString("utf8");
+    pos += plen;
+    const data = raw.subarray(pos, pos + dlen);
+    pos += dlen;
+    if (!isSafeRelativePath(rel)) {
+      throw new Error(`Niebezpieczna ścieżka w paczce FMVB1: ${rel}`);
+    }
+    const destPath = path.resolve(rootReal, rel);
+    if (!destPath.startsWith(rootPrefix)) {
+      throw new Error(`Ścieżka FMVB1 wychodzi poza katalog docelowy: ${rel}`);
+    }
+    mkdirSync(path.dirname(destPath), { recursive: true });
+    writeFileSync(destPath, data);
+  }
+}
 
 function walkRelativeFiles(rootDir: string, currentDir = rootDir, rootReal?: string): string[] {
   if (!existsSync(currentDir)) return [];
@@ -542,55 +729,69 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       }
     }
 
-    // 2. Explicit baseline scratch directory (for baseline_variant / local multi-lane comparisons)
-    if (this.baselineScratchDir && existsSync(this.baselineScratchDir)) {
-      try {
-        const st = lstatSync(this.baselineScratchDir);
-        if (!st.isSymbolicLink() && (st.isDirectory() || st.isFile())) {
-          return this.baselineScratchDir;
+    const findExplicitBaselineDir = (): string | null => {
+      if (this.baselineScratchDir && existsSync(this.baselineScratchDir)) {
+        try {
+          const st = lstatSync(this.baselineScratchDir);
+          if (!st.isSymbolicLink() && (st.isDirectory() || st.isFile())) {
+            return this.baselineScratchDir;
+          }
+        } catch {
+          // Ignore invalid baselineScratchDir.
         }
-      } catch {
-        // Fall through to package inspection.
       }
-    }
+      return null;
+    };
 
-    // 3. Scenario manifest inputs & package reference OVF / baseline scratch directories
-    for (const inp of assignment.manifest?.inputs ?? []) {
-      if (typeof inp?.path === "string" && inp.path.toLowerCase().endsWith(".ovf")) {
-        const found = isSafePkgFile(inp.path);
+    const findPackageOvfFile = (): string | null => {
+      for (const inp of assignment.manifest?.inputs ?? []) {
+        if (typeof inp?.path === "string" && inp.path.toLowerCase().endsWith(".ovf")) {
+          const found = isSafePkgFile(inp.path);
+          if (found) return found;
+        }
+      }
+      for (const stdRel of [
+        "references/final_m.ovf",
+        "references/reference.ovf",
+        "fixtures/final_m.ovf",
+        "fixtures/reference.ovf",
+        "final_m.ovf",
+      ]) {
+        const found = isSafePkgFile(stdRel);
         if (found) return found;
       }
-    }
-    for (const stdRel of [
-      "references/final_m.ovf",
-      "references/reference.ovf",
-      "fixtures/final_m.ovf",
-      "fixtures/reference.ovf",
-      "final_m.ovf",
-    ]) {
-      const found = isSafePkgFile(stdRel);
-      if (found) return found;
-    }
-    for (const rel of walkRelativeFiles(ctx.packageDir)) {
-      if (
-        rel.toLowerCase().endsWith(".ovf") &&
-        (rel.startsWith("references/") || rel.startsWith("fixtures/"))
-      ) {
-        const found = isSafePkgFile(rel);
-        if (found) return found;
+      for (const rel of walkRelativeFiles(ctx.packageDir)) {
+        if (
+          rel.toLowerCase().endsWith(".ovf") &&
+          (rel.startsWith("references/") || rel.startsWith("fixtures/"))
+        ) {
+          const found = isSafePkgFile(rel);
+          if (found) return found;
+        }
       }
-    }
-    for (const dirRel of [
-      "references/baseline_scratch",
-      "references/baseline_field3d",
-      "fixtures/baseline_scratch",
-      "fixtures/baseline_field3d",
-    ]) {
-      const foundDir = isSafePkgDir(dirRel);
-      if (foundDir) return foundDir;
-    }
+      return null;
+    };
 
-    return null;
+    const findPackageBaselineDir = (): string | null => {
+      for (const dirRel of [
+        "references/baseline_scratch",
+        "references/baseline_field3d",
+        "fixtures/baseline_scratch",
+        "fixtures/baseline_field3d",
+      ]) {
+        const foundDir = isSafePkgDir(dirRel);
+        if (foundDir) return foundDir;
+      }
+      return null;
+    };
+
+    if (assertion.baseline_source === "baseline_variant") {
+      return findExplicitBaselineDir() ?? findPackageBaselineDir() ?? findPackageOvfFile();
+    }
+    if (assertion.baseline_source === "oracle_mumax3") {
+      return findPackageOvfFile() ?? findExplicitBaselineDir() ?? findPackageBaselineDir();
+    }
+    return findPackageOvfFile() ?? findExplicitBaselineDir() ?? findPackageBaselineDir();
   }
 
   async checkReady(): Promise<{ ready: boolean; detail: string }> {
@@ -1096,61 +1297,160 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     const useContainerBackendExec = Boolean(
       ephemeralBackendContainer && ephemeralDir && ctx.executeFullmagBackendPython,
     );
+    let containerPreparedField3dSpecs: Array<Field3dCloseAssertion & { readonly reference_path: string }> | null = null;
+    let containerField3dErrorDetail: string | null = null;
+    let unpackedContainerCandidateStage = false;
     try {
       if (useContainerBackendExec && ctx.executeFullmagBackendPython) {
         const scriptRelPath = path.relative(ctx.packageDir, scriptPath).replace(/\\/g, "/");
         if (!isSafeRelativePath(scriptRelPath)) {
           throw new Error(`Nieprawidłowa ścieżka skryptu względem pakietu: ${scriptRelPath}`);
         }
-        const stagedFiles: Array<{ path: string; contentBase64: string }> = [
-          {
-            path: "_testlab_supervisor.py",
-            contentBase64: Buffer.from(PYTHON_SUPERVISOR_WRAPPER, "utf8").toString("base64"),
-          },
-        ];
+        containerPreparedField3dSpecs = [];
+        const excludedPkgRelSet = new Set<string>();
+        const excludedPkgDirPrefixes: string[] = [];
+        for (const assertion of field3dAssertions) {
+          const resolvedRef = await this.resolveField3dReferencePath(ctx, assertion, packagePrefix);
+          if (resolvedRef) {
+            containerPreparedField3dSpecs.push({ ...assertion, reference_path: resolvedRef });
+            if (resolvedRef.startsWith(packagePrefix)) {
+              const relInPkg = path.relative(resolvedPackageDir, resolvedRef).replace(/\\/g, "/");
+              if (relInPkg.startsWith("references/")) {
+                try {
+                  const st = lstatSync(resolvedRef);
+                  if (st.isDirectory()) {
+                    excludedPkgDirPrefixes.push(relInPkg.endsWith("/") ? relInPkg : `${relInPkg}/`);
+                  } else if (st.isFile()) {
+                    excludedPkgRelSet.add(relInPkg);
+                  }
+                } catch {
+                  // Ignore stat error.
+                }
+              }
+            }
+          }
+        }
+
+        const stagedFiles: Array<{ path: string; contentBase64: string }> = [];
+        let stagedDecodedBytes = 0;
+        const pushStaged = (relPath: string, rawBuf: Buffer): void => {
+          stagedFiles.push({
+            path: relPath,
+            contentBase64: rawBuf.toString("base64"),
+          });
+          stagedDecodedBytes += rawBuf.byteLength;
+        };
+
+        pushStaged("_testlab_supervisor.py", Buffer.from(PYTHON_SUPERVISOR_WRAPPER, "utf8"));
         const harnessFile = path.join(HARNESS_PYTHON_DIR, "fullmagvalid_harness.py");
         if (existsSync(harnessFile)) {
-          stagedFiles.push({
-            path: "harness/fullmagvalid_harness.py",
-            contentBase64: readFileSync(harnessFile).toString("base64"),
-          });
+          pushStaged("harness/fullmagvalid_harness.py", readFileSync(harnessFile));
         }
         const field3dFile = path.join(HARNESS_PYTHON_DIR, "fullmagvalid_field3d.py");
         if (existsSync(field3dFile)) {
-          stagedFiles.push({
-            path: "harness/fullmagvalid_field3d.py",
-            contentBase64: readFileSync(field3dFile).toString("base64"),
-          });
-        }
-        let stagedContainerField3dRefRel: string | null = null;
-        if (field3dAssertions.length > 0) {
-          const resolvedContainerRef = await this.resolveField3dReferencePath(
-            ctx,
-            field3dAssertions[0]!,
-            packagePrefix,
-          );
-          if (resolvedContainerRef) {
-            try {
-              const refSt = lstatSync(resolvedContainerRef);
-              if (!refSt.isSymbolicLink() && refSt.isFile()) {
-                stagedContainerField3dRefRel = "_field3d_ref/reference.ovf";
-                stagedFiles.push({
-                  path: stagedContainerField3dRefRel,
-                  contentBase64: readFileSync(resolvedContainerRef).toString("base64"),
-                });
-              }
-            } catch {
-              stagedContainerField3dRefRel = null;
-            }
-          }
+          pushStaged("harness/fullmagvalid_field3d.py", readFileSync(field3dFile));
         }
         for (const rel of walkRelativeFiles(ctx.packageDir)) {
           const normRel = rel.replace(/\\/g, "/");
           if (!isSafeRelativePath(normRel)) continue;
-          stagedFiles.push({
-            path: `package/${normRel}`,
-            contentBase64: readFileSync(path.join(ctx.packageDir, rel)).toString("base64"),
-          });
+          if (
+            excludedPkgRelSet.has(normRel) ||
+            excludedPkgDirPrefixes.some((pref) => normRel.startsWith(pref))
+          ) {
+            continue;
+          }
+          pushStaged(`package/${normRel}`, readFileSync(path.join(ctx.packageDir, rel)));
+        }
+
+        let stagedContainerField3dSpecRel: string | null = null;
+        let exportContainerCandidateStage = false;
+        if (containerPreparedField3dSpecs.length > 0) {
+          const pendingRefFiles: Array<{ path: string; buf: Buffer }> = [];
+          const stagedRefsMeta: Array<{
+            kind: "file_zz" | "dir_fmvb1_zz";
+            compressed_rel: string;
+            target_rel: string;
+          }> = [];
+          const refTargetByHostPath = new Map<string, string>();
+          let canFitAllRefsInContainer = true;
+          let pendingBytes = 0;
+
+          for (const specItem of containerPreparedField3dSpecs) {
+            const hostRef = specItem.reference_path;
+            if (refTargetByHostPath.has(hostRef)) continue;
+            const refIdx = refTargetByHostPath.size;
+            try {
+              const refSt = lstatSync(hostRef);
+              if (refSt.isSymbolicLink()) {
+                canFitAllRefsInContainer = false;
+                break;
+              }
+              if (refSt.isFile()) {
+                const compressedBuf = deflateSync(readFileSync(hostRef), { level: 6 });
+                const compRel = `_field3d_ref/ref_${refIdx}.ovf.zz`;
+                const targetRel = `_field3d_ref/ref_${refIdx}.ovf`;
+                pendingBytes += compressedBuf.byteLength;
+                pendingRefFiles.push({ path: compRel, buf: compressedBuf });
+                stagedRefsMeta.push({
+                  kind: "file_zz",
+                  compressed_rel: compRel,
+                  target_rel: targetRel,
+                });
+                refTargetByHostPath.set(hostRef, targetRel);
+              } else if (refSt.isDirectory()) {
+                const bundleBuf = packDirectoryBundleZz(hostRef);
+                if (!bundleBuf) {
+                  canFitAllRefsInContainer = false;
+                  break;
+                }
+                const compRel = `_field3d_ref/ref_${refIdx}.dir.zz`;
+                const targetRel = `_field3d_ref/ref_${refIdx}_dir`;
+                pendingBytes += bundleBuf.byteLength;
+                pendingRefFiles.push({ path: compRel, buf: bundleBuf });
+                stagedRefsMeta.push({
+                  kind: "dir_fmvb1_zz",
+                  compressed_rel: compRel,
+                  target_rel: targetRel,
+                });
+                refTargetByHostPath.set(hostRef, targetRel);
+              } else {
+                canFitAllRefsInContainer = false;
+                break;
+              }
+            } catch {
+              canFitAllRefsInContainer = false;
+              break;
+            }
+            if (stagedDecodedBytes + pendingBytes > MAX_EXEC_PAYLOAD_DECODED_BYTES) {
+              canFitAllRefsInContainer = false;
+              break;
+            }
+          }
+
+          if (canFitAllRefsInContainer) {
+            const containerSpecDoc = {
+              staged_refs: stagedRefsMeta,
+              assertions: containerPreparedField3dSpecs.map((item) => ({
+                ...item,
+                container_ref_rel: refTargetByHostPath.get(item.reference_path) ?? "",
+              })),
+            };
+            const specBuf = Buffer.from(JSON.stringify(containerSpecDoc), "utf8");
+            if (
+              stagedDecodedBytes + pendingBytes + specBuf.byteLength <= MAX_EXEC_PAYLOAD_DECODED_BYTES &&
+              stagedFiles.length + pendingRefFiles.length + 1 <= MAX_EXEC_PAYLOAD_FILE_COUNT
+            ) {
+              for (const rf of pendingRefFiles) {
+                pushStaged(rf.path, rf.buf);
+              }
+              stagedContainerField3dSpecRel = "_field3d_ref/spec.json";
+              pushStaged(stagedContainerField3dSpecRel, specBuf);
+            } else {
+              exportContainerCandidateStage = true;
+            }
+          } else {
+            exportContainerCandidateStage = true;
+          }
         }
 
         const safeContainerEnv: Record<string, string> = {};
@@ -1169,11 +1469,10 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         if (ephemeralDir) {
           safeContainerEnv.TESTLAB_SCRATCH_DIR = `${ephemeralDir}/scratch_stages`;
         }
-        if (stagedContainerField3dRefRel && field3dAssertions.length > 0) {
-          safeContainerEnv.FULLMAGVALID_FIELD3D_REF_REL_PATH = stagedContainerField3dRefRel;
-          safeContainerEnv.FULLMAGVALID_FIELD3D_SPEC_JSON = JSON.stringify({
-            assertions: field3dAssertions,
-          });
+        if (stagedContainerField3dSpecRel) {
+          safeContainerEnv.FULLMAGVALID_FIELD3D_SPEC_REL_PATH = stagedContainerField3dSpecRel;
+        } else if (exportContainerCandidateStage) {
+          safeContainerEnv.FULLMAGVALID_FIELD3D_EXPORT_STAGE_BUNDLE = "1";
         }
         if (isExplicitCpuRun) {
           safeContainerEnv.CUDA_VISIBLE_DEVICES = "";
@@ -1214,6 +1513,30 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         for (const outFile of execRes.outputFiles) {
           const normPath = outFile.path.replace(/\\/g, "/");
           if (!isSafeRelativePath(normPath) || isRawZarrArtifactPath(normPath)) continue;
+          if (normPath === "_field3d_error.json") {
+            try {
+              const errDoc = JSON.parse(
+                Buffer.from(outFile.contentBase64, "base64").toString("utf8"),
+              ) as { error?: unknown };
+              containerField3dErrorDetail =
+                typeof errDoc.error === "string" && errDoc.error.trim().length > 0
+                  ? errDoc.error.trim()
+                  : "Błąd komparatora przestrzennego 3D w kontenerze.";
+            } catch {
+              containerField3dErrorDetail = "Błąd komparatora przestrzennego 3D w kontenerze.";
+            }
+            continue;
+          }
+          if (normPath === "_field3d_candidate_stage.zz") {
+            try {
+              unpackDirectoryBundleZz(Buffer.from(outFile.contentBase64, "base64"), scratchDir);
+              unpackedContainerCandidateStage = true;
+            } catch (unpackErr) {
+              containerField3dErrorDetail =
+                unpackErr instanceof Error ? unpackErr.message : String(unpackErr);
+            }
+            continue;
+          }
           const destPath = path.resolve(ctx.outputDir, normPath);
           if (!destPath.startsWith(outPrefix)) continue;
           mkdirSync(path.dirname(destPath), { recursive: true });
@@ -1452,19 +1775,34 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     }
 
     let field3dFailureCheck: FidelityCheckRecord | null = null;
-    if (
-      !useContainerBackendExec &&
+    if (containerField3dErrorDetail) {
+      ctx.appendLog("execution", `[FIELD3D] BŁĄD komparatora 3D: ${containerField3dErrorDetail}`, "stderr");
+      field3dFailureCheck = {
+        check_id: "FIELD3D_COMPARATOR_FAILED",
+        label: "Komparator przestrzenny 3D (OVF 2.0 <-> Zarr)",
+        expected: "field3d_comparison.json + 3 przekroje PNG (< 500 KiB)",
+        observed: containerField3dErrorDetail.slice(0, 400),
+        passed: false,
+        severity: "error",
+        detail: containerField3dErrorDetail,
+      };
+      await ctx.flushLogs();
+    } else if (
+      (!useContainerBackendExec || unpackedContainerCandidateStage) &&
       field3dAssertions.length > 0 &&
       exitCode === 0 &&
       !ctx.isCancelled() &&
       !ctx.isTimedOut() &&
       !existsSync(path.join(ctx.outputDir, "field3d_comparison.json"))
     ) {
-      const preparedSpecs: Array<Field3dCloseAssertion & { readonly reference_path: string }> = [];
-      for (const assertion of field3dAssertions) {
-        const refPath = await this.resolveField3dReferencePath(ctx, assertion, packagePrefix);
-        if (refPath) {
-          preparedSpecs.push({ ...assertion, reference_path: refPath });
+      let preparedSpecs = containerPreparedField3dSpecs;
+      if (!preparedSpecs) {
+        preparedSpecs = [];
+        for (const assertion of field3dAssertions) {
+          const refPath = await this.resolveField3dReferencePath(ctx, assertion, packagePrefix);
+          if (refPath) {
+            preparedSpecs.push({ ...assertion, reference_path: refPath });
+          }
         }
       }
 
@@ -1532,6 +1870,28 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
           "stderr",
         );
       }
+      await ctx.flushLogs();
+    } else if (
+      useContainerBackendExec &&
+      containerPreparedField3dSpecs &&
+      containerPreparedField3dSpecs.length > 0 &&
+      exitCode === 0 &&
+      !ctx.isCancelled() &&
+      !ctx.isTimedOut() &&
+      !existsSync(path.join(ctx.outputDir, "field3d_comparison.json"))
+    ) {
+      const detail =
+        "Kontener backendu nie zwrócił field3d_comparison.json dla rozwiązanej referencji field3d.close.";
+      ctx.appendLog("execution", `[FIELD3D] BŁĄD komparatora 3D: ${detail}`, "stderr");
+      field3dFailureCheck = {
+        check_id: "FIELD3D_COMPARATOR_FAILED",
+        label: "Komparator przestrzenny 3D (OVF 2.0 <-> Zarr)",
+        expected: "field3d_comparison.json + 3 przekroje PNG (< 500 KiB)",
+        observed: detail,
+        passed: false,
+        severity: "error",
+        detail,
+      };
       await ctx.flushLogs();
     }
     if (field3dFailureCheck) {
