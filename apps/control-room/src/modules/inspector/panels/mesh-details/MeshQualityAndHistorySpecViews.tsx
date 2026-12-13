@@ -221,12 +221,37 @@ function buildSizeDistributionOption(distribution: MeshSizeDistribution) {
   });
 }
 
+export interface QualityCellFamilyCounts {
+  hex8?: number;
+  prism6?: number;
+  pyramid5?: number;
+  tet4?: number;
+  tet10?: number;
+}
+
+function formatCellFamilyBreakdown(
+  counts: QualityCellFamilyCounts | undefined,
+): string | null {
+  if (!counts) return null;
+  const parts: string[] = [];
+  if ((counts.hex8 ?? 0) > 0) parts.push(`${counts.hex8!.toLocaleString("en-US")} hex8`);
+  if ((counts.prism6 ?? 0) > 0) parts.push(`${counts.prism6!.toLocaleString("en-US")} prism6`);
+  if ((counts.pyramid5 ?? 0) > 0) {
+    parts.push(`${counts.pyramid5!.toLocaleString("en-US")} pyramid5`);
+  }
+  if ((counts.tet10 ?? 0) > 0) parts.push(`${counts.tet10!.toLocaleString("en-US")} tet10`);
+  if ((counts.tet4 ?? 0) > 0) parts.push(`${counts.tet4!.toLocaleString("en-US")} tet4`);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 export function QualityGatesSpecView({
+  cellFamilyCounts,
   checks,
   gates,
   isMixedTopology = true,
   mixedCertificate,
 }: {
+  cellFamilyCounts?: QualityCellFamilyCounts;
   checks: readonly { id: string; status: "pass" | "warn" | "failed"; value: string }[];
   gates: readonly MixedCertificateFamilyGate[];
   isMixedTopology?: boolean;
@@ -234,6 +259,9 @@ export function QualityGatesSpecView({
 }): ReactNode {
   const pureTetMixedCertificateNotApplicable =
     !isMixedTopology && mixedCertificate.status === "unavailable";
+  const sweptMixedGlobalGatesGovern =
+    isMixedTopology && mixedCertificate.status === "unavailable";
+  const cellFamilyBreakdown = formatCellFamilyBreakdown(cellFamilyCounts);
   return (
     <div className="fm-inspector-stack">
       {checks.length > 0 ? (
@@ -273,21 +301,31 @@ export function QualityGatesSpecView({
             variant={
               pureTetMixedCertificateNotApplicable
                 ? "default"
-                : mixedCertificate.status === "valid"
-                  ? "success"
-                  : mixedCertificate.status === "rejected"
-                    ? "danger"
-                    : "warning"
+                : sweptMixedGlobalGatesGovern
+                  ? "accent"
+                  : mixedCertificate.status === "valid"
+                    ? "success"
+                    : mixedCertificate.status === "rejected"
+                      ? "danger"
+                      : "warning"
             }
           >
             {pureTetMixedCertificateNotApplicable
               ? "Not applicable"
-              : sanitizeMeshDisplayText(mixedCertificate.status, "pending")}
+              : sweptMixedGlobalGatesGovern
+                ? "Global gates"
+                : sanitizeMeshDisplayText(mixedCertificate.status, "pending")}
           </Badge>
         </div>
         {pureTetMixedCertificateNotApplicable ? (
           <p className="fm-mesh-empty" role="note">
             Not applicable (pure tetrahedral mesh). Global tetrahedral quality gates govern this build.
+          </p>
+        ) : sweptMixedGlobalGatesGovern ? (
+          <p className="fm-mesh-empty" role="note">
+            {cellFamilyBreakdown
+              ? `Realized cells: ${cellFamilyBreakdown}. Global quality gates govern this swept/mixed build.`
+              : "Global quality gates govern this swept/mixed build."}
           </p>
         ) : mixedCertificate.status !== "valid" ? (
           <p className="fm-mesh-empty" role="note">

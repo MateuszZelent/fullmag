@@ -15,6 +15,7 @@ import { ObjectRegionMeshInspectorPanel } from "./RegionMeshSpec";
 
 const mocks = vi.hoisted(() => ({
   executeCommand: vi.fn(),
+  patchObjectRegion: vi.fn(),
   sceneData: {
     revision: 12,
     study: { discretization: "fem" },
@@ -99,6 +100,33 @@ vi.mock("@radix-ui/react-select", () => ({
   ScrollDownButton: () => null,
   Separator: () => <hr />,
 }));
+vi.mock("@radix-ui/react-toggle-group", () => ({
+  Root: ({
+    children,
+    onValueChange,
+    value,
+  }: {
+    children?: ReactNode;
+    onValueChange?: (val: string) => void;
+    value?: string;
+  }) => (
+    <div
+      data-toggle-value={value}
+      onClick={(event) => {
+        const target = event.target as { getAttribute?: (k: string) => string | null } | null;
+        const val = target?.getAttribute?.("data-toggle-item-value");
+        if (val) onValueChange?.(val);
+      }}
+    >
+      {children}
+    </div>
+  ),
+  Item: ({ children, value }: { children?: ReactNode; value?: string }) => (
+    <button data-toggle-item-value={value} type="button">
+      {children}
+    </button>
+  ),
+}));
 vi.mock("../../../panels/MeshQualityStatisticsView", () => ({
   MeshQualityStatisticsView: () => <div data-slot="mock-mesh-quality-statistics" />,
 }));
@@ -111,7 +139,9 @@ vi.mock("@/kernel/KernelContext", async (importOriginal) => {
       api: {
         sessions: { current: { status: vi.fn() } },
         meshing: { capabilities: vi.fn() },
-        model: { patchObjectRegion: vi.fn() },
+        model: {
+          patchObjectRegion: mocks.patchObjectRegion,
+        },
       },
       commands: {
         execute: mocks.executeCommand,
@@ -175,6 +205,7 @@ describe("ObjectRegionMeshInspectorPanel", () => {
     unmount?.();
     unmount = null;
     mocks.executeCommand.mockReset();
+    mocks.patchObjectRegion.mockReset();
   });
 
   it("passes session status, scene, and capabilities resourceData on Build Mesh, truncates topologyFingerprint, and displays realized counts", async () => {
@@ -204,9 +235,10 @@ describe("ObjectRegionMeshInspectorPanel", () => {
 
     const fingerprintEl = findElement(
       lifecycleCard!,
-      (el) => el.getAttribute("title") === mocks.membershipData.topology_fingerprint,
+      (el) => el.getAttribute("data-slot") === "region-topology-fingerprint",
     );
     expect(fingerprintEl).not.toBeNull();
+    expect(fingerprintEl?.textContent).toBe(mocks.membershipData.topology_fingerprint);
     expect(fingerprintEl?.className).toContain("min-w-0");
     expect(fingerprintEl?.className).toContain("truncate");
 
@@ -226,5 +258,62 @@ describe("ObjectRegionMeshInspectorPanel", () => {
     expect(ctx.resourceData?.[SESSION_STATUS_RESOURCE_KEY]).toEqual(mocks.sessionStatusData);
     expect(ctx.resourceData?.[SCENE_RESOURCE_KEY]).toEqual(mocks.sceneData);
     expect(ctx.resourceData?.[MESH_CAPABILITIES_RESOURCE_KEY]).toEqual(mocks.capabilitiesData);
+  });
+
+  it("commits dirty region mesh draft, clears dirty state, and passes committed_scene on Apply & Build Mesh (H7)", async () => {
+    const committedScene = {
+      ...mocks.sceneData,
+      revision: 13,
+    };
+    mocks.patchObjectRegion.mockResolvedValue({
+      committed_scene: committedScene,
+      new_revision: 13,
+      revision: 13,
+    });
+    mocks.executeCommand.mockResolvedValue({ status: "completed" });
+
+    const mounted = mountWave4TestElement(
+      <ObjectRegionMeshInspectorPanel
+        selection={{
+          kind: "object.region.mesh",
+          label: "Inner Core Mesh",
+          nodeId: "model:object:slab:region:inner_core:mesh",
+          objectId: "slab",
+          ref: { type: "scene-object", objectId: "slab", regionId: "inner_core" },
+        }}
+      />,
+    );
+    unmount = mounted.unmount;
+
+    // Click the "P1 Linear (1)" segmented option to dirty the staged draft (baseline order is 2)
+    const p1Btn = findElement(
+      mounted.host,
+      (el) =>
+        el.tagName === "BUTTON" &&
+        (el.textContent ?? "").includes("P1 Linear (1)"),
+    );
+    expect(p1Btn).not.toBeNull();
+
+    await act(async () => {
+      p1Btn!.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+
+    const applyAndBuildBtn = findElement(
+      mounted.host,
+      (el) =>
+        el.tagName === "BUTTON" &&
+        (el.textContent ?? "").includes("Apply & Build Mesh"),
+    );
+    expect(applyAndBuildBtn).not.toBeNull();
+
+    await act(async () => {
+      applyAndBuildBtn!.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+
+    expect(mocks.patchObjectRegion).toHaveBeenCalledTimes(1);
+    expect(mocks.executeCommand).toHaveBeenCalledTimes(1);
+    const [cmdId, ctx] = mocks.executeCommand.mock.calls[0]!;
+    expect(cmdId).toBe("mesh.build-shared-domain");
+    expect(ctx.resourceData?.[SCENE_RESOURCE_KEY]).toEqual(committedScene);
   });
 });

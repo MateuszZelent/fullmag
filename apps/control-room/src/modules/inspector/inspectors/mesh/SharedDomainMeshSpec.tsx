@@ -47,7 +47,6 @@ import {
   type SharedDomainPolicyDraft,
 } from "../../panels/mesh-details/sharedDomainMeshPolicyDraft";
 import { recordField } from "../../panels/MeshResourceView";
-import { MeshRebuildConfirmDialog } from "./MeshRebuildConfirmDialog";
 import {
   asNumber,
   asRecord,
@@ -86,7 +85,6 @@ export function MeshSharedDomainInspectorSpecPanel({
   const activeBuild = geometryLifecycleResources.useMeshBuildCurrent();
   const sharedReport = geometryLifecycleResources.useMeshSharedDomainReportResource();
   const capabilities = useSafeMeshCapabilitiesResource();
-  const [confirmRebuildOpen, setConfirmRebuildOpen] = useState(false);
   const [restoredOverrides, setRestoredOverrides] = useState<
     Partial<SharedDomainSpecDraft> | undefined
   >(undefined);
@@ -378,10 +376,6 @@ export function MeshSharedDomainInspectorSpecPanel({
                 type="button"
                 variant="primary"
                 onClick={() => {
-                  if (manifestRec) {
-                    setConfirmRebuildOpen(true);
-                    return;
-                  }
                   executeBuildSharedDomain();
                 }}
               >
@@ -813,26 +807,12 @@ export function MeshSharedDomainInspectorSpecPanel({
   ]);
 
   return (
-    <>
-      <SpecInspectorHost
-        baseline={baseline}
-        seedStagedOverrides={restoredOverrides}
-        selection={selection}
-        spec={spec}
-        onAfterFieldChange={handleAfterFieldChange}
-      />
-      <MeshRebuildConfirmDialog
-        actionLabel="Rebuild Shared-Domain Mesh"
-        lane="fem"
-        open={confirmRebuildOpen}
-        summary={
-          counts?.element_count != null
-            ? `${counts.element_count.toLocaleString("en-US")} elements`
-            : null
-        }
-        onConfirm={executeBuildSharedDomain}
-        onOpenChange={setConfirmRebuildOpen}
-      />
-    </>
+    <SpecInspectorHost
+      baseline={baseline}
+      seedStagedOverrides={restoredOverrides}
+      selection={selection}
+      spec={spec}
+      onAfterFieldChange={handleAfterFieldChange}
+    />
   );
 }

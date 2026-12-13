@@ -2211,4 +2211,104 @@ describe("FooterTelemetry", () => {
     expect(byId["active-solver"]?.value).toBe("BB");
     expect(byId["active-solver"]?.detail).toContain("Barzilai–Borwein");
   });
+
+  it("uses stageExecution runtime_state=completed fallback solver label instead of a dash when solver algorithm is absent (H8)", () => {
+    const completedStatus = selectFooterTelemetryStatus({
+      data: {
+        ...status,
+        run: {
+          ...status.run!,
+          resolved_device: "gpu",
+          run_id: "run-stage-completed-1",
+          solver_steps: 25,
+        },
+        solver: {
+          ...status.solver,
+          relaxation_algorithm: undefined,
+          state: "idle",
+        },
+      },
+      error: null,
+      refetch: () => {},
+      revision: 1,
+      status: "ready",
+    });
+    const stageExecution = {
+      active_stage_index: null,
+      request_scope_epoch: completedStatus!.requestScopeEpoch,
+      run_id: "run-stage-completed-1",
+      runtime_state: "completed",
+      session_epoch: completedStatus!.sessionEpoch,
+      session_id: completedStatus!.sessionId,
+      stages: [
+        {
+          index: 0,
+          kind: "relax",
+          stage_id: "stage-0",
+          status: "completed",
+        },
+      ],
+    } as unknown as StageExecutionResource;
+
+    const model = buildFooterTelemetryModel(
+      completedStatus,
+      null,
+      null,
+      null,
+      stageExecution,
+    );
+    const byId = Object.fromEntries(model.metrics.map((metric) => [metric.id, metric]));
+    expect(byId["active-solver"]?.value).toBe("Relax · GPU");
+    expect(byId["active-solver"]?.value).not.toBe("—");
+  });
+
+  it("displays completed relax solver when both status.solver.state and stageExecution.runtime_state return to awaiting_command (H8)", () => {
+    const awaitingStatus = selectFooterTelemetryStatus({
+      data: {
+        ...status,
+        run: {
+          ...status.run!,
+          resolved_device: "gpu",
+          run_id: "run-awaiting-1",
+          solver_steps: 42,
+        },
+        solver: {
+          ...status.solver,
+          relaxation_algorithm: undefined,
+          state: "awaiting_command",
+        },
+      },
+      error: null,
+      refetch: () => {},
+      revision: 1,
+      status: "ready",
+    });
+    const stageExecution = {
+      active_stage_index: null,
+      request_scope_epoch: awaitingStatus!.requestScopeEpoch,
+      run_id: "run-awaiting-1",
+      runtime_state: "awaiting_command",
+      session_epoch: awaitingStatus!.sessionEpoch,
+      session_id: awaitingStatus!.sessionId,
+      stages: [
+        {
+          index: 0,
+          kind: "relax",
+          stage_id: "stage-0",
+          status: "completed",
+        },
+      ],
+    } as unknown as StageExecutionResource;
+
+    const model = buildFooterTelemetryModel(
+      awaitingStatus,
+      null,
+      null,
+      null,
+      stageExecution,
+    );
+    const byId = Object.fromEntries(model.metrics.map((metric) => [metric.id, metric]));
+    expect(byId["active-solver"]?.value).toBe("Relax · GPU");
+    expect(byId["active-solver"]?.value).not.toBe("—");
+  });
 });

@@ -138,4 +138,49 @@ describe("MeshQualityInspectorSpecPanel", () => {
     expect(skewnessSection).not.toContain("SICN");
     expect(skewnessSection).not.toContain("Gamma");
   });
+
+  it("renders Global gates and realized cell-family breakdown on swept_hex mixed meshes instead of pure-tet text (H7)", () => {
+    const prevManifest = mocks.manifestData;
+    try {
+      mocks.manifestData = {
+        generation_id: "gen-hex-1",
+        mesh_id: "study_domain",
+        element_counts_by_type: {
+          hex8: 108,
+          pyramid5: 168,
+          tet4: 1773,
+        },
+        topology_counts: {
+          element_count: 2049,
+          hex8_count: 108,
+          pyramid5_count: 168,
+          tet4_count: 1773,
+        },
+      };
+
+      const html = renderToStaticMarkup(
+        <MeshQualityInspectorSpecPanel
+          selection={{
+            kind: "mesh.quality",
+            label: "Quality Gates",
+            nodeId: "model:mesh:quality",
+            objectId: null,
+            ref: null,
+          }}
+        />,
+      );
+
+      expect(mocks.capturedSpec?.identity.statePill({ metric: "all" })).toEqual({
+        label: "Passed",
+        tone: "ok",
+      });
+      expect(html).toContain("Global gates");
+      expect(html).toContain("108 hex8");
+      expect(html).toContain("168 pyramid5");
+      expect(html).toContain("1,773 tet4");
+      expect(html).not.toContain("pure tetrahedral mesh");
+    } finally {
+      mocks.manifestData = prevManifest;
+    }
+  });
 });

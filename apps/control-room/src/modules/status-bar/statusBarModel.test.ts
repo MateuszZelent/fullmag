@@ -448,4 +448,45 @@ describe("streamlined status bar presentation models", () => {
       tone: "warning",
     });
   });
+
+  it("displays authored CPU execution target instead of stale GPU badge when idle after a GPU run (H8)", () => {
+    const femMethod = buildStatusBarMethodModel({
+      capabilities: {
+        active_lane: {
+          authored: { backend: "fem", discretization: "fem" },
+          resolved: { discretization: "fem" },
+        },
+      },
+    });
+    const switchedToCpu = buildStatusBarEngineModel(
+      {
+        requested_backend: "fem",
+        requested_device: "gpu",
+        resolved_backend: "fem",
+        resolved_device: "gpu",
+        resolved_precision: "double",
+        resolved_engine_id: "fem_native_gpu",
+        resolved_runtime_family: "fem-native-gpu",
+        resolved_gpu_name: "NVIDIA GeForce RTX 3080",
+        resolved_gpu_ordinal: 0,
+      },
+      "completed",
+      null,
+      null,
+      {
+        backend: "fem",
+        device: "cpu",
+        precision: "double",
+      },
+    );
+
+    expect(switchedToCpu.label).toBe("FEM CPU double");
+    expect(switchedToCpu.label).not.toContain("GPU");
+    expect(switchedToCpu.detail).toContain("previous run used GPU");
+    expect(buildStatusBarCompactExecutionModel(switchedToCpu, femMethod)).toMatchObject({
+      label: "FEM CPU f64",
+      state: "resolved",
+      tone: "neutral",
+    });
+  });
 });

@@ -534,7 +534,7 @@ describe("MeshRootSpec W5 regressions", () => {
     expect(mocks.sessionStatusRefetch).toHaveBeenCalled();
   });
 
-  it("requires explicit AlertDialog confirmation before rebuilding an already-materialized FEM mesh", async () => {
+  it("uses single-modal MeshBuildDialog flow directly when rebuilding an already-materialized FEM mesh (no redundant AlertDialog)", async () => {
     mocks.discretization = "fem";
     mocks.manifest = {
       mesh_id: "mesh-1",
@@ -572,28 +572,11 @@ describe("MeshRootSpec W5 regressions", () => {
       rebuildBtn!.click();
     });
 
-    // Must NOT have executed yet — confirmation dialog must be open
-    expect(mocks.executeCommand).not.toHaveBeenCalled();
-    const dialog = findElement(
-      document.body as never,
-      (el) => el.getAttribute("role") === "alertdialog",
-      "alertdialog",
-    );
-    expect(dialog).not.toBeNull();
+    // Must NOT open a redundant AlertDialog before MeshBuildDialog
+    const redundantDialog = harness.container.querySelector('[role="alertdialog"]');
+    expect(redundantDialog).toBeNull();
 
-    // Confirm rebuild inside AlertDialog
-    const confirmBtn = findElement(
-      dialog,
-      (el) =>
-        el.tagName === "BUTTON" &&
-        Boolean(el.textContent?.includes("Rebuild Shared-Domain Mesh")),
-      "confirm-rebuild-button",
-    );
-    expect(confirmBtn).not.toBeNull();
-    await act(async () => {
-      confirmBtn.click();
-    });
-
+    // Must immediately invoke mesh.build-shared-domain so MeshBuildDialog serves as the single modal
     expect(mocks.executeCommand).toHaveBeenCalledWith(
       "mesh.build-shared-domain",
       expect.objectContaining({ sourceDetail: "mesh.root.footer" }),

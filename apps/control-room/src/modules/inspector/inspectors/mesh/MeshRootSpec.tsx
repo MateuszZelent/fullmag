@@ -246,19 +246,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
         );
       }
     };
-    const requestBuildFemMesh = (sourceDetail: string, actionLabel: string) => {
-      if (manifest.data) {
-        setPendingRebuild({
-          actionLabel,
-          lane: "fem",
-          onConfirm: () => runBuildFemMesh(sourceDetail),
-          summary:
-            femElements !== null && femElements !== undefined
-              ? `${femElements.toLocaleString("en-US")} elements`
-              : null,
-        });
-        return;
-      }
+    const requestBuildFemMesh = (sourceDetail: string) => {
       void runBuildFemMesh(sourceDetail);
     };
     return {
@@ -423,7 +411,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
             quickFix: {
               label: "Rebuild Mesh",
               onApply: () => {
-                requestBuildFemMesh("mesh.root.notice", "Rebuild Mesh");
+                requestBuildFemMesh("mesh.root.notice");
               },
             },
             text: `Geometry or mesh policy changed since scene revision ${manifestSourceRev} (current revision ${sceneRev}). Rebuild mesh before running solvers.`,
@@ -680,12 +668,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
                 type="button"
                 variant="secondary"
                 onClick={() => {
-                  requestBuildFemMesh(
-                    "mesh.root.footer",
-                    manifest.data
-                      ? "Rebuild Shared-Domain Mesh"
-                      : "Build Shared-Domain Mesh",
-                  );
+                  requestBuildFemMesh("mesh.root.footer");
                 }}
               >
                 {manifest.data

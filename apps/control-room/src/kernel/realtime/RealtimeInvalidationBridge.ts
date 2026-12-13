@@ -32,6 +32,8 @@ import {
   DATA_FDM_REGION_MEMBERSHIP_BINARY_PATH,
   DATA_FDM_REGION_MEMBERSHIP_SCOPED_PATH,
   DATA_FDM_REGION_MEMBERSHIPS_PATH,
+  DATA_MESH_REGION_MEMBERSHIP_PATH,
+  DATA_MESH_REGION_MEMBERSHIPS_PATH,
   DATA_FIELDS_PATH,
   DATA_FIELD_META_PATH,
   DATA_QUANTITIES_PATH,
@@ -82,6 +84,7 @@ import {
   SIMULATION_COMMANDS_PATH,
   SIMULATION_OBJECT_METRICS_PATH,
   SIMULATION_PREPARATION_PATH,
+  SIMULATION_RUN_CURRENT_PATH,
   SIMULATION_STAGE_RECOVERY_PATH,
   SIMULATION_SOLVER_ENERGIES_CURRENT_PATH,
   SIMULATION_SOLVER_ENERGIES_HISTORY_PATH,
@@ -949,6 +952,7 @@ export class RealtimeInvalidationBridge {
       this.invalidateMeshBuildCompletionDependents(resourceKey, revision);
       this.invalidateModelReadinessDependent(resourceKey, revision);
       this.invalidateFdmMembershipDependents(resourceKey, revision);
+      this.invalidateFemMembershipDependents(resourceKey, revision);
       this.invalidateHysteresisAnalysisDependents(resourceKey, revision);
       const dependentStatusRevision =
         this.invalidateRuntimeLifecycleDependents(resourceKey, revision);
@@ -1046,6 +1050,10 @@ export class RealtimeInvalidationBridge {
       FDM_REGION_MEMBERSHIP_SCOPED_PREFIX,
       revision,
     );
+    this.resources.invalidatePrefix(
+      `${DATA_MESH_REGION_MEMBERSHIP_PATH}:`,
+      revision,
+    );
     this.resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_PATH, revision);
     this.resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_DATA_PATH, revision);
     this.resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH, revision);
@@ -1090,6 +1098,23 @@ export class RealtimeInvalidationBridge {
     );
     this.resources.invalidatePrefix(
       FDM_REGION_MEMBERSHIP_SCOPED_PREFIX,
+      revision,
+    );
+  }
+
+  private invalidateFemMembershipDependents(
+    recommendedFetch: string,
+    revision: ResourceRevision,
+  ): void {
+    if (
+      recommendedFetch !== DATA_MESH_REGION_MEMBERSHIPS_PATH &&
+      recommendedFetch !== DATA_DOMAIN_TOPOLOGY_PATH &&
+      recommendedFetch !== MESHING_SHARED_DOMAIN_MANIFEST_PATH
+    ) {
+      return;
+    }
+    this.resources.invalidatePrefix(
+      `${DATA_MESH_REGION_MEMBERSHIP_PATH}:`,
       revision,
     );
   }
@@ -1174,12 +1199,14 @@ export class RealtimeInvalidationBridge {
     if (recommendedFetch === SIMULATION_COMMANDS_PATH) {
       this.resources.invalidate(SIMULATION_SOLVER_STATUS_PATH, dependentRevision);
       this.resources.invalidate(SIMULATION_STAGES_EXECUTION_PATH, dependentRevision);
+      this.resources.invalidate(SIMULATION_RUN_CURRENT_PATH, dependentRevision);
       return dependentRevision;
     }
 
     if (recommendedFetch === SIMULATION_STAGES_EXECUTION_PATH) {
       this.resources.invalidate(SIMULATION_SOLVER_STATUS_PATH, dependentRevision);
       this.resources.invalidate(SIMULATION_COMMANDS_PATH, dependentRevision);
+      this.resources.invalidate(SIMULATION_RUN_CURRENT_PATH, dependentRevision);
       // Catalog, inspection metadata and payloads share the canonical stage prefix.
       this.resources.invalidatePrefix(ANTENNA_STAGE_OUTPUT_CATALOG_PREFIX, dependentRevision);
       this.resources.invalidateMatching(

@@ -3,6 +3,8 @@ import {
   DATA_DOMAIN_META_PATH,
   DATA_DOMAIN_TOPOLOGY_PATH,
   DATA_FIELDS_PATH,
+  DATA_MESH_REGION_MEMBERSHIP_PATH,
+  DATA_MESH_REGION_MEMBERSHIPS_PATH,
   DATA_QUANTITIES_PATH,
   MESHING_BUILDS_PATH,
   MESHING_BUILDS_CURRENT_PATH,
@@ -723,6 +725,11 @@ function invalidateAllMeshRebuildResources(
   context.resources?.invalidate(SIMULATION_PREPARATION_PATH, `mesh:${revision}`);
   context.resources?.invalidate(DATA_DOMAIN_META_PATH, revision);
   context.resources?.invalidate(DATA_DOMAIN_TOPOLOGY_PATH, revision);
+  context.resources?.invalidate(DATA_MESH_REGION_MEMBERSHIPS_PATH, completionToken);
+  context.resources?.invalidatePrefix?.(
+    `${DATA_MESH_REGION_MEMBERSHIP_PATH}:`,
+    completionToken,
+  );
   context.resources?.invalidate(DATA_FIELDS_PATH, completionToken);
   context.resources?.invalidate(DATA_QUANTITIES_PATH, completionToken);
   context.resources?.invalidate(VISUALIZATION_STATE_PATH, completionToken);

@@ -283,4 +283,37 @@ describe("evaluateFemMeshReadinessGuide", () => {
     );
     expect(guide.headline).not.toContain("Ready to build");
   });
+
+  it("treats validated_for_scene_revision matching current scene revision as current authored mesh provenance (H8)", () => {
+    const guide = evaluateFemMeshReadinessGuide({
+      geometryValidation: { valid: true },
+      manifest: {
+        generation_id: "gen_validated",
+        mesh_id: "mesh_validated",
+        source_scene_revision: 120,
+        validated_for_scene_revision: 127,
+      },
+      meshSummary: { revision: 9 },
+      scene: {
+        objects: [
+          {
+            geometry: { kind: "box" },
+            id: "wg_1",
+            material_ref: "permalloy",
+            name: "Py Layer",
+          },
+        ],
+        revision: 127,
+        study: { demag_enabled: false },
+      },
+    });
+
+    const buildStep = guide.steps.find((s) => s.id === "shared-domain-build");
+    expect(buildStep?.status).toBe("ready");
+    const revChip = buildStep?.parameterChips.find((c) => c.label === "mesh_source_rev");
+    expect(revChip).toMatchObject({
+      source: "authored",
+      value: "127",
+    });
+  });
 });

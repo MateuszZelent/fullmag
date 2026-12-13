@@ -904,47 +904,28 @@ export function computeDraftSummaryMetrics(draft: ObjectGeometrySpecDraft): {
         spanText: formatSpanAuto([2 * draft.radius, 2 * draft.radius, 2 * draft.radius]),
         volumeText: formatVolumeAuto((4 / 3) * Math.PI * Math.pow(draft.radius, 3)),
       };
-    case "Tube":
-      return {
-        spanText: formatSpanAuto([2 * draft.outerRadius, 2 * draft.outerRadius, draft.height]),
-        volumeText:
-          draft.outerRadius > draft.innerRadius
-            ? formatVolumeAuto(
-                Math.PI *
-                  (draft.outerRadius * draft.outerRadius -
-                    draft.innerRadius * draft.innerRadius) *
-                  draft.height,
-              )
-            : null,
-      };
-    case "Cone":
-      return {
-        spanText: formatSpanAuto([
-          2 * Math.max(draft.bottomRadius, draft.topRadius),
-          2 * Math.max(draft.bottomRadius, draft.topRadius),
-          draft.height,
-        ]),
-        volumeText: formatVolumeAuto(
-          ((Math.PI * draft.height) / 3) *
-            (draft.bottomRadius * draft.bottomRadius +
-              draft.bottomRadius * draft.topRadius +
-              draft.topRadius * draft.topRadius),
-        ),
-      };
+    case "Tube": {
+      const vol = draft.outerRadius > draft.innerRadius
+        ? formatVolumeAuto(Math.PI * (draft.outerRadius ** 2 - draft.innerRadius ** 2) * draft.height)
+        : null;
+      return { spanText: formatSpanAuto([2 * draft.outerRadius, 2 * draft.outerRadius, draft.height]), volumeText: vol };
+    }
+    case "Cone": {
+      const maxD = 2 * Math.max(draft.bottomRadius, draft.topRadius);
+      const vol = ((Math.PI * draft.height) / 3) * (draft.bottomRadius ** 2 + draft.bottomRadius * draft.topRadius + draft.topRadius ** 2);
+      return { spanText: formatSpanAuto([maxD, maxD, draft.height]), volumeText: formatVolumeAuto(vol) };
+    }
     case "Torus": {
       const outerD = 2 * (draft.majorRadius + draft.minorRadius);
       return {
         spanText: formatSpanAuto([outerD, outerD, 2 * draft.minorRadius]),
-        volumeText: formatVolumeAuto(
-          2 * Math.PI * Math.PI * draft.majorRadius * draft.minorRadius * draft.minorRadius,
-        ),
+        volumeText: formatVolumeAuto(2 * Math.PI * Math.PI * draft.majorRadius * draft.minorRadius ** 2),
       };
     }
     case "ArchWaveguide": {
-      const rise =
-        draft.archProfile === "circular_arc"
-          ? draft.archRadius * (1 - Math.cos(Math.abs(draft.archAngleRad) / 2))
-          : draft.archHeight;
+      const rise = draft.archProfile === "circular_arc"
+        ? draft.archRadius * (1 - Math.cos(Math.abs(draft.archAngleRad) / 2))
+        : draft.archHeight;
       return {
         spanText: formatSpanAuto([draft.length, draft.width, draft.height + rise]),
         volumeText: formatVolumeAuto(draft.length * draft.width * draft.height),

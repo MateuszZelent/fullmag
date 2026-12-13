@@ -11,7 +11,7 @@ describe("MeshBuildParameterDiff", () => {
       {
         currentValue: "unset",
         draftValue: "1",
-        impact: "geometry",
+        impact: "topology",
         label: "through_thickness_elements",
         path: "through_thickness_elements",
         realizedValue: "unset",
@@ -21,7 +21,7 @@ describe("MeshBuildParameterDiff", () => {
       {
         currentValue: "tetrahedral",
         draftValue: "prismatic",
-        impact: "geometry",
+        impact: "topology",
         label: "topology",
         path: "topology",
         realizedValue: "tetrahedral",
@@ -35,9 +35,11 @@ describe("MeshBuildParameterDiff", () => {
     expect(html).toContain("Element layers / node planes");
     expect(html).toContain("1 layer / 2 node planes");
     expect(html).toContain("Requested topology");
+    expect(html).toContain("Tetrahedral");
+    expect(html).toContain("Prismatic");
   });
 
-  it("renders current new realized and impact columns", () => {
+  it("renders a 4-column diff table (Parameter, Change, Scope, Impact) without dead Last realized column", () => {
     const rows: MeshPolicyDiffRow[] = [
       {
         currentValue: "2e-8",
@@ -49,21 +51,37 @@ describe("MeshBuildParameterDiff", () => {
         scope: "airbox",
         state: "changed",
       },
+      {
+        currentValue: "unset",
+        draftValue: "micromagnetics_relaxation",
+        impact: "optimizer",
+        label: "calibrate_for",
+        path: "calibrate_for",
+        realizedValue: "unset",
+        scope: "object",
+        scopeLabel: "mini_buckyball_csg",
+        state: "added",
+      },
     ];
 
     const html = renderToStaticMarkup(<MeshBuildParameterDiff rows={rows} />);
 
-    expect(html).toContain("Scope");
-    expect(html).toContain("Parameter");
-    expect(html).toContain("Current");
-    expect(html).toContain("New");
-    expect(html).toContain("Last realized");
-    expect(html).toContain("Impact");
-    expect(html).toContain("Max element size (Hmax)");
-    expect(html).toContain("resolution");
+    expect(html).toContain(">Parameter</th>");
+    expect(html).toContain(">Change</th>");
+    expect(html).toContain(">Scope</th>");
+    expect(html).toContain(">Impact</th>");
+    expect(html).not.toContain("Last realized");
+    expect(html).toContain("Airbox max element size (Hmax)");
+    expect(html).toContain("20 nm");
+    expect(html).toContain("10 nm");
+    expect(html).toContain("Resolution");
+    expect(html).toContain("Micromagnetics relaxation");
+    expect(html).toContain("mini_buckyball_csg");
+    expect(html).toContain("Optimizer");
+    expect(html.toLowerCase()).not.toContain("unknown");
   });
 
-  it("labels nested shared-domain keys without exposing their raw path", () => {
+  it("labels nested shared-domain keys cleanly and renders compact empty state", () => {
     const row: MeshPolicyDiffRow = {
       currentValue: "unset",
       draftValue: "5e-9",
@@ -77,7 +95,32 @@ describe("MeshBuildParameterDiff", () => {
     const html = renderToStaticMarkup(<MeshBuildParameterDiff rows={[row]} />);
     expect(html).toContain("Shared domain");
     expect(html).toContain("Max element size (h_max)");
-    expect(html).toContain("5.000 nm");
+    expect(html).toContain("5 nm");
     expect(html).not.toContain(">shared_domain.hmax<");
+
+    const emptyHtml = renderToStaticMarkup(<MeshBuildParameterDiff rows={[]} />);
+    expect(emptyHtml).toContain(
+      "No policy changes — rebuilding with the current configuration.",
+    );
+
+    // Gmsh 4.x / Fullmag HXT 3D algorithm is code 10
+    const hxtHtml = renderToStaticMarkup(
+      <MeshBuildParameterDiff
+        rows={[
+          {
+            currentValue: "1",
+            draftValue: "10",
+            impact: "optimizer",
+            label: "algorithm_3d",
+            path: "algorithm_3d",
+            realizedValue: "1",
+            scope: "object",
+            state: "changed",
+          },
+        ]}
+      />,
+    );
+    expect(hxtHtml).toContain("Delaunay (1)");
+    expect(hxtHtml).toContain("HXT (10)");
   });
 });

@@ -166,14 +166,58 @@
   display: inline-flex;
   flex: 0 2 auto;
   align-items: center;
-  min-width: 1.5rem;
+  min-width: 0;
   font-size: var(--fm-text-xs);
   color: var(--fm-text-secondary);
 }
 
 .fm-inspector__breadcrumb-item:last-child {
   flex: 0 1 auto;
-  min-width: min(5.5rem, 100%);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.fm-inspector__breadcrumb-ellipsis-item {
+  display: none;
+  flex: none;
+}
+
+.fm-inspector__breadcrumb-ellipsis {
+  min-inline-size: 20px;
+  padding-inline: 4px;
+  text-align: center;
+}
+
+@container inspector (max-width: 24rem) {
+  .fm-inspector__breadcrumb-item[data-breadcrumb-middle="true"] {
+    display: none;
+  }
+
+  .fm-inspector__breadcrumb-ellipsis-item {
+    display: inline-flex;
+  }
+
+  .fm-inspector__path-actions {
+    gap: 2px;
+  }
+
+  .fm-inspector__path-bar > .fm-button,
+  .fm-inspector__path-actions .fm-button--icon,
+  .fm-inspector-header-btn {
+    inline-size: 24px;
+    min-inline-size: 24px;
+    min-block-size: 24px;
+  }
+}
+
+@container inspector (max-width: 20rem) {
+  .fm-inspector__breadcrumb-item[data-breadcrumb-root="true"] {
+    display: none;
+  }
+
+  .fm-inspector__breadcrumb-ellipsis-leading-sep {
+    display: none;
+  }
 }
 
 .fm-inspector__breadcrumb-separator {
@@ -289,11 +333,23 @@ button.fm-inspector__breadcrumb:hover {
   font-weight: var(--fm-font-weight-semibold);
   letter-spacing: -0.011em;
   line-height: 1.25;
-  text-wrap: balance;
   overflow-wrap: break-word;
   word-break: normal;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
+}
+
+@container inspector (max-width: 23rem) {
+  .fm-inspector__identity {
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: var(--fm-space-1);
+  }
+
+  .fm-inspector__identity > .fm-inspector-state-pill {
+    grid-column: 2;
+    justify-self: start;
+    margin-block-start: 2px;
+  }
 }
 
 /* Doubled class beats the generic `.fm-inspector-input` field skin declared
@@ -596,11 +652,24 @@ button.fm-inspector__breadcrumb:hover {
   background: var(--fm-field-bg);
 }
 
-@container (max-width: 24rem) {
-  .fm-inspector__mode-tabs:has(> :nth-child(4):last-child) {
+@container inspector (max-width: 26rem) {
+  .fm-inspector__mode-tabs:has(> :nth-child(3)) {
     grid-auto-flow: row;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 3px;
     height: auto;
+    padding: 3px;
+    border-radius: var(--fm-radius-section);
+  }
+
+  .fm-inspector__mode-tabs:has(> :nth-child(3)) .fm-inspector__mode-tab {
+    min-block-size: 26px;
+    padding: 0 var(--fm-space-1-5, 6px);
+    border-radius: calc(var(--fm-radius-section) - 3px);
+  }
+
+  .fm-inspector__mode-tabs:has(> :nth-child(3):last-child) > :nth-child(3) {
+    grid-column: 1 / -1;
   }
 }
 
@@ -1748,6 +1817,47 @@ button.fm-inspector__commit-status--error {
   animation: fm-inspector-spin 900ms linear infinite;
 }
 
+/* ── Narrow Inspector rail density & CommitBar wrapping ── */
+@container inspector (max-width: 22rem) {
+  .fm-inspector__header {
+    padding-inline: var(--fm-space-2);
+  }
+
+  .fm-inspector__scroll {
+    padding: 8px var(--fm-space-2) 10px;
+    scrollbar-gutter: auto;
+  }
+
+  .fm-inspector-section__trigger {
+    padding-inline: var(--fm-space-2);
+  }
+
+  .fm-inspector-section__rows {
+    padding: var(--fm-space-1) var(--fm-space-2) var(--fm-space-2);
+  }
+
+  .fm-inspector-row {
+    padding-inline-start: var(--fm-space-1-5, 6px);
+  }
+
+  .fm-inspector__commit-bar {
+    padding-inline: var(--fm-space-2);
+  }
+
+  .fm-inspector__commit-bar:has(.fm-inspector__commit-actions[data-visible="true"]) {
+    flex-wrap: wrap;
+    row-gap: var(--fm-space-1);
+    padding-block: var(--fm-space-1-5, 6px);
+  }
+
+  .fm-inspector__commit-bar:has(.fm-inspector__commit-actions[data-visible="true"])
+    .fm-inspector__commit-actions {
+    width: 100%;
+    max-inline-size: 100%;
+    justify-content: flex-end;
+  }
+}
+
 /* ── Named @container inspector responsive breakpoints ── */
 @container inspector (min-width: 22rem) {
   .fm-inspector-row:not(.fm-inspector-row--wide):not(.fm-inspector-row--vector3):not(.fm-inspector-row--switch) {
@@ -2434,9 +2544,22 @@ button.fm-inspector__commit-status--error {
   --fm-inspector-tab-count: 2;
 }
 
-@container (max-width: 24rem) {
+@container inspector (max-width: 26rem) {
   .fm-inspector__tab-list:has(> :nth-child(3)) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+    border-radius: var(--fm-radius-section);
+  }
+
+  .fm-inspector__tab-list:has(> :nth-child(3)) .fm-tabs-trigger {
+    min-height: 26px;
+    padding: 0 var(--fm-space-1-5, 6px);
+    border-radius: calc(var(--fm-radius-section) - 3px);
+  }
+
+  .fm-inspector__tab-list:has(> :nth-child(3):last-child) > :nth-child(3) {
+    grid-column: 1 / -1;
   }
 }
 

@@ -346,11 +346,18 @@ function compactPrecisionTokens(label: string): string {
     .replace(/\bsingle\b/gi, "f32");
 }
 
+export interface StatusBarAuthoredLaneReadback {
+  backend?: string | null;
+  device?: string | null;
+  precision?: string | null;
+}
+
 export function buildStatusBarEngineModel(
   run: StatusBarRunReadback | null | undefined,
   solverState?: string | null,
   userSolvePhase?: RuntimeUserSolvePhase | null,
   gpuReservation?: StatusBarGpuReservationReadback | null,
+  authoredLane?: StatusBarAuthoredLaneReadback | null,
 ): StatusBarEngineModel {
   const phase = userSolvePhase ?? null;
   const awaitingCompute = phase === "awaiting_user_solve";
@@ -416,30 +423,60 @@ export function buildStatusBarEngineModel(
   const fallback = normalizeFallback(run.resolved_fallback);
   const hasResolvedRuntime =
     Boolean(engineId) || Boolean(family) || Boolean(resolvedBackend) || Boolean(resolvedDevice);
-  const tokens: ExecutionIntentTokens = {
-    requestedBackend,
-    requestedDevice,
-    requestedPrecision,
-    resolvedBackend,
-    resolvedDevice,
-    resolvedPrecision,
-  };
-  const mismatch = describeExecutionMismatch(tokens);
+  const isActivelyRunning = solverState?.trim().toLowerCase() === "running";
+  const authoredDevice = normalizeToken(authoredLane?.device);
+  const authoredBackend = normalizeToken(authoredLane?.backend);
+  const authoredPrecision = normalizeToken(authoredLane?.precision);
+  const authoredDeviceDiffers =
+    !isActivelyRunning &&
+    authoredDevice !== null &&
+    !isAutoToken(authoredDevice) &&
+    resolvedDevice !== null &&
+    !sameToken(authoredDevice, resolvedDevice);
+  const effectiveBackend = authoredDeviceDiffers
+    ? (authoredBackend && !isAutoToken(authoredBackend) ? authoredBackend : resolvedBackend)
+    : resolvedBackend;
+  const effectiveDevice = authoredDeviceDiffers ? authoredDevice : resolvedDevice;
+  const effectivePrecision = authoredDeviceDiffers
+    ? (authoredPrecision ?? resolvedPrecision)
+    : resolvedPrecision;
+  const tokens: ExecutionIntentTokens = authoredDeviceDiffers
+    ? {
+        requestedBackend: effectiveBackend,
+        requestedDevice: effectiveDevice,
+        requestedPrecision: effectivePrecision,
+        resolvedBackend: effectiveBackend,
+        resolvedDevice: effectiveDevice,
+        resolvedPrecision: effectivePrecision,
+      }
+    : {
+        requestedBackend,
+        requestedDevice,
+        requestedPrecision,
+        resolvedBackend,
+        resolvedDevice,
+        resolvedPrecision,
+      };
+  const mismatch = authoredDeviceDiffers ? null : describeExecutionMismatch(tokens);
   const label = formatRequestedResolvedLabel(tokens, hasResolvedRuntime);
-  const baseExecutionDetail =
-    fallback?.detail ??
-    mismatch?.detail ??
-    engine?.detail ??
-    (family
-      ? humanizeToken(family)
-      : hasResolvedRuntime
-        ? "runtime resolved"
-        : pendingRuntimeDetail(requestedBackend, requestedDevice));
-  const gpuTag = resolvedGpuName
-    ? `${resolvedGpuName}${run.resolved_gpu_ordinal != null ? ` (#${run.resolved_gpu_ordinal})` : ""}`
-    : reservedGpuShort
-      ? `${reservedGpuShort} reserved`
-      : null;
+  const baseExecutionDetail = authoredDeviceDiffers
+    ? `Next run target (${resolvedDevice ? `previous run used ${resolvedDevice.toUpperCase()}` : "authored lane updated"})`
+    : (fallback?.detail ??
+      mismatch?.detail ??
+      engine?.detail ??
+      (family
+        ? humanizeToken(family)
+        : hasResolvedRuntime
+          ? "runtime resolved"
+          : pendingRuntimeDetail(requestedBackend, requestedDevice)));
+  const gpuTag =
+    effectiveDevice && sameToken(effectiveDevice, "cpu")
+      ? null
+      : resolvedGpuName
+        ? `${resolvedGpuName}${run.resolved_gpu_ordinal != null ? ` (#${run.resolved_gpu_ordinal})` : ""}`
+        : reservedGpuShort
+          ? `${reservedGpuShort} reserved`
+          : null;
   const executionDetail = gpuTag ? `${baseExecutionDetail} · ${gpuTag}` : baseExecutionDetail;
   const detail = phase
     ? `${formatRuntimeUserSolvePhaseLabel(phase)} · ${executionDetail}`

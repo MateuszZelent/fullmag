@@ -233,6 +233,7 @@ function selectExplorerModelRuntimeStatus(status: {
       domain_generation_id: status.data.resources.domain_generation_id,
       mesh_build_revision: status.data.resources.mesh_build_revision,
       mesh_revision: status.data.resources.mesh_revision,
+      region_membership_revision: status.data.resources.region_membership_revision,
       stages_revision: status.data.resources.stages_revision,
       topology_revision: status.data.resources.topology_revision,
     },

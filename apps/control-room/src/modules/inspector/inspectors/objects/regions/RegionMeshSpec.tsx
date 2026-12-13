@@ -11,6 +11,7 @@ import {
   useMemo,
   useState,
 } from "react";
+import type { SceneResource } from "@/kernel/api/apiTypes";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
 import {
@@ -28,6 +29,7 @@ import { resolveRegionMeshLifecycle } from "@/shared/domain/mesh/regionMeshLifec
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { DisabledReason } from "@/shared/ui/DisabledReason";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/shared/ui/Tooltip";
 import type { InspectorPanelProps } from "../../../inspectorTypes";
 import type { InspectorFact, InspectorNotice, InspectorSpec } from "../../../template";
 import {
@@ -77,6 +79,22 @@ interface RegionMeshPolicyDraft {
   order: "1" | "2";
 }
 
+function createRegionControllerSlot(): {
+  acknowledgeCommitted: () => void;
+  set: (ctrl: { acknowledgeCommitted: () => void; requestApply: () => Promise<boolean> }) => void;
+} {
+  let current: { acknowledgeCommitted: () => void; requestApply: () => Promise<boolean> } | null =
+    null;
+  return {
+    acknowledgeCommitted: () => {
+      current?.acknowledgeCommitted();
+    },
+    set: (ctrl) => {
+      current = ctrl;
+    },
+  };
+}
+
 export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProps) {
   const kernel = useKernel();
   const scene = useSceneResource();
@@ -84,6 +102,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
   const sessionScopeKey = useRegionSessionScopeKey(kernel);
   const [buildPending, setBuildPending] = useState(false);
   const [buildFeedbackError, setBuildFeedbackError] = useState<string | null>(null);
+  const [controllerSlot] = useState(createRegionControllerSlot);
   const sessionStatusData = useSessionStatusSelector((s) => s.data, {
     enabled: Boolean(kernel.api?.sessions?.current?.status),
   });
@@ -223,8 +242,8 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
     };
   }, [objectId, regionId, regionRec, sceneObj?.name]);
 
-  const applyMeshDraft = useCallback(
-    async (draft: RegionMeshPolicyDraft): Promise<boolean> => {
+  const commitMeshDraft = useCallback(
+    async (draft: RegionMeshPolicyDraft): Promise<SceneResource | null> => {
       const regionPatch: SceneObjectRegionPatch = {
         realization_policy: draft.realizationMode,
         mesh_policy: draft.enableMeshPolicy
@@ -252,9 +271,17 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
         sceneRevision: tx.scene_revision,
         sessionScopeKey,
       });
-      return true;
+      return tx.committed_scene ?? null;
     },
     [kernel, objectId, regionId, scene.data, sessionScopeKey],
+  );
+
+  const applyMeshDraft = useCallback(
+    async (draft: RegionMeshPolicyDraft): Promise<boolean> => {
+      await commitMeshDraft(draft);
+      return true;
+    },
+    [commitMeshDraft],
   );
 
   const handleBuildRegionMesh = useCallback(
@@ -263,15 +290,20 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
       setBuildPending(true);
       setBuildFeedbackError(null);
       try {
+        let effectiveScene = scene.data;
         if (JSON.stringify(draft) !== JSON.stringify(baseline)) {
-          await applyMeshDraft(draft);
+          const committedScene = await commitMeshDraft(draft);
+          controllerSlot.acknowledgeCommitted();
+          if (committedScene) {
+            effectiveScene = committedScene;
+          }
         }
         const resourceData: Record<string, unknown> = {};
         if (sessionStatusData) {
           resourceData[SESSION_STATUS_RESOURCE_KEY] = sessionStatusData;
         }
-        if (scene.data) {
-          resourceData[SCENE_RESOURCE_KEY] = scene.data;
+        if (effectiveScene) {
+          resourceData[SCENE_RESOURCE_KEY] = effectiveScene;
         }
         if (femCapabilities.data) {
           resourceData[MESH_CAPABILITIES_RESOURCE_KEY] = femCapabilities.data;
@@ -308,9 +340,10 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
       }
     },
     [
-      applyMeshDraft,
       baseline,
       buildPending,
+      commitMeshDraft,
+      controllerSlot,
       femCapabilities.data,
       kernel,
       objectId,
@@ -673,7 +706,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
                             {lifecycle.reason}
                           </p>
                           {femMembership.data ? (
-                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--fm-text-muted)]">
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--fm-text-muted)]">
                               <span>
                                 {(femMembership.data.element_indices?.length ?? 0).toLocaleString("en-US")}{" "}
                                 elements
@@ -705,7 +738,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
                                 )
                               : [];
                             return warnings.length > 0 ? (
-                              <ul className="list-disc pl-4 text-[11px] text-[var(--fm-warn)]">
+                              <ul className="list-disc pl-4 text-xs text-[var(--fm-warn)]">
                                 {warnings.map((warning, idx) => (
                                   <li key={`${idx}-${warning}`}>{warning}</li>
                                 ))}
@@ -717,12 +750,19 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
                               <span className="shrink-0 text-[var(--fm-text-muted)]">
                                 Mesh generation
                               </span>
-                              <span
-                                className="min-w-0 truncate font-mono text-[var(--fm-text)]"
-                                title={lifecycle.generationId}
-                              >
-                                {lifecycle.generationId}
-                              </span>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span
+                                    className="min-w-0 truncate font-mono text-[var(--fm-text)]"
+                                    data-slot="region-mesh-generation-id"
+                                  >
+                                    {lifecycle.generationId}
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipContent align="end" side="top">
+                                  {lifecycle.generationId}
+                                </TooltipContent>
+                              </Tooltip>
                             </div>
                           ) : null}
                           {lifecycle.topologyFingerprint ? (
@@ -730,12 +770,19 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
                               <span className="shrink-0 text-[var(--fm-text-muted)]">
                                 Topology fingerprint
                               </span>
-                              <span
-                                className="min-w-0 truncate font-mono text-[var(--fm-text)]"
-                                title={lifecycle.topologyFingerprint}
-                              >
-                                {lifecycle.topologyFingerprint}
-                              </span>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span
+                                    className="min-w-0 truncate font-mono text-[var(--fm-text)]"
+                                    data-slot="region-topology-fingerprint"
+                                  >
+                                    {lifecycle.topologyFingerprint}
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipContent align="end" side="top">
+                                  {lifecycle.topologyFingerprint}
+                                </TooltipContent>
+                              </Tooltip>
                             </div>
                           ) : null}
                           {buildFeedbackError ? (
@@ -844,5 +891,19 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
     ],
   );
 
-  return <SpecInspectorHost baseline={baseline} selection={selection} spec={spec} />;
+  const handleControllerReady = useCallback(
+    (ctrl: { acknowledgeCommitted: () => void; requestApply: () => Promise<boolean> }) => {
+      controllerSlot.set(ctrl);
+    },
+    [controllerSlot],
+  );
+
+  return (
+    <SpecInspectorHost
+      baseline={baseline}
+      onControllerReady={handleControllerReady}
+      selection={selection}
+      spec={spec}
+    />
+  );
 }

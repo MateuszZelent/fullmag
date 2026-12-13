@@ -39,6 +39,7 @@ import {
   DATA_QUANTITIES_PATH,
   DATA_FIELD_META_PATH,
   DATA_FIELD_VECTOR_PATH,
+  DATA_MESH_REGION_MEMBERSHIP_PATH,
   DATA_MESH_REGION_MEMBERSHIPS_PATH,
   DATA_PLANAR_FIELD_META_PATH,
   DATA_SCALARS_PATH,
@@ -1783,7 +1784,8 @@ describe("RealtimeInvalidationBridge", () => {
       revisionScopedFdmMembershipKey,
       MESHING_UNIVERSE_QUALITY_PATH,
       MESHING_UNIVERSE_REPORT_PATH,
-      DATA_MESH_REGION_MEMBERSHIPS_PATH,
+      DATA_MESH_REGION_MEMBERSHIP_PATH,
+  DATA_MESH_REGION_MEMBERSHIPS_PATH,
     ]) {
       resources.subscribe(resourceKey, () => {});
     }
@@ -2139,5 +2141,50 @@ describe("RealtimeInvalidationBridge", () => {
       dependentRevision(pointsKey, 51),
     );
     expect(resources.getRevision(otherStagePointKey)).toBeNull();
+  });
+
+  it("invalidates scoped FEM region membership keys on mesh build completion and current run on stage execution updates (H7/H8)", () => {
+    const bus = new EventBus<KernelEventMap>();
+    const resources = new ResourceInvalidationController(bus);
+    const bridge = new RealtimeInvalidationBridge(resources);
+    const scopedRegionKey = `${DATA_MESH_REGION_MEMBERSHIP_PATH}:batch:inner_core`;
+    const singleRegionKey = `${DATA_MESH_REGION_MEMBERSHIP_PATH}:inner_core`;
+
+    resources.subscribe(scopedRegionKey, () => {});
+    resources.subscribe(singleRegionKey, () => {});
+    resources.subscribe(SIMULATION_RUN_CURRENT_PATH, () => {});
+
+    bridge.handleEvent({
+      payload: {
+        changes: [
+          {
+            recommended_fetch: MESHING_BUILDS_LATEST_SUCCESSFUL_PATH,
+            resource: "mesh.builds.latest",
+            revision: 71,
+          },
+        ],
+      },
+      type: "resource.batch_changed",
+    });
+
+    expect(resources.getRevision(scopedRegionKey)).toBe(71);
+    expect(resources.getRevision(singleRegionKey)).toBe(71);
+
+    bridge.handleEvent({
+      payload: {
+        changes: [
+          {
+            recommended_fetch: SIMULATION_STAGES_EXECUTION_PATH,
+            resource: "stages",
+            revision: 88,
+          },
+        ],
+      },
+      type: "resource.batch_changed",
+    });
+
+    expect(resources.getRevision(SIMULATION_RUN_CURRENT_PATH)).toBe(
+      dependentRevision(SIMULATION_STAGES_EXECUTION_PATH, 88),
+    );
   });
 });

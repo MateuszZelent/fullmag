@@ -25,7 +25,7 @@ describe("mesh policy diff", () => {
     ]);
   });
 
-  it("classifies changed, added, removed, and realized-drift rows", () => {
+  it("classifies changed, added, removed, and realized-drift rows with domain impacts", () => {
     const rows = diffMeshPolicies({
       current: {
         algorithm_3d: 1,
@@ -52,8 +52,49 @@ describe("mesh policy diff", () => {
     expect(rows.map((row) => [row.path, row.state, row.impact])).toEqual([
       ["added_knob", "added", "backend"],
       ["airbox_hmax", "changed", "resolution"],
-      ["algorithm_3d", "realized-drift", "backend"],
+      ["algorithm_3d", "realized-drift", "optimizer"],
       ["removed_knob", "removed", "quality"],
     ]);
+  });
+
+  it("filters out internal plumbing keys and ignores empty-value null/unset transitions", () => {
+    const rows = diffMeshPolicies({
+      current: {
+        build_requested: false,
+        config_synchronized: true,
+        hmax: null,
+        present: false,
+        resolved_hmax: 22e-9,
+        schema_version: 1,
+        source: "none",
+      },
+      draft: {
+        build_requested: true,
+        calibrate_for: "micromagnetics_relaxation",
+        config_synchronized: false,
+        hmax: "",
+        mesh_strategy: "free_tetrahedral",
+        order: 2,
+        padding: [1e-7, 1e-7, 1e-7],
+        present: true,
+        resolved_hmax: 22e-9,
+        schema_version: 2,
+        source: "authored",
+      },
+      scope: "object",
+      scopeLabel: "mini_buckyball_csg",
+    });
+
+    const changed = rows.filter((row) => row.state !== "unchanged");
+    expect(changed.map((row) => [row.path, row.impact, row.scopeLabel])).toEqual([
+      ["calibrate_for", "optimizer", "mini_buckyball_csg"],
+      ["mesh_strategy", "topology", "mini_buckyball_csg"],
+      ["order", "order", "mini_buckyball_csg"],
+      ["padding", "airbox", "mini_buckyball_csg"],
+    ]);
+    // Must NEVER emit "unknown" impact or leak plumbing keys
+    expect(rows.some((row) => row.path.includes("build_requested"))).toBe(false);
+    expect(rows.some((row) => row.path.includes("resolved_"))).toBe(false);
+    expect(rows.every((row) => (row.impact as string) !== "unknown")).toBe(true);
   });
 });

@@ -1720,4 +1720,99 @@ describe("InspectorTemplate", () => {
       root.unmount();
     });
   });
+
+  it("renders narrow-rail breadcrumb ellipsis dropdown with active crumb last and single check icon on appliedFlash (USER-RESPONSIVE-1)", () => {
+    const env = installSimulationPreparationTestDom();
+    restoreDom = env.restore;
+    const container = env.document.createElement("div");
+    env.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const onSelectNode = vi.fn();
+
+    act(() => {
+      root.render(
+        <InspectorTemplate
+          appliedFlash
+          appliedMessage="Applied"
+          baseline={BASE_DRAFT}
+          dirtyFields={new Set()}
+          draft={BASE_DRAFT}
+          invalidFields={new Map()}
+          selection={BASE_SELECTION}
+          spec={createSampleSpec({
+            header: {
+              breadcrumbs: [
+                {
+                  id: "study",
+                  label: "Study",
+                  selection: { kind: "model.root", label: "Study", nodeId: "model:session", objectId: null, ref: null },
+                },
+                {
+                  id: "objects",
+                  label: "Objects",
+                  selection: { kind: "objects.root", label: "Objects", nodeId: "model:objects", objectId: null, ref: null },
+                },
+                {
+                  id: "bucky",
+                  label: "mini_buckyball_csg",
+                  selection: { kind: "object.geometry", label: "mini_buckyball_csg", nodeId: "model:object:bucky", objectId: "bucky", ref: null },
+                },
+                { id: "mesh", label: "Mesh" },
+              ],
+            },
+          })}
+          touchedFields={new Set()}
+          onFieldChange={() => undefined}
+          onFieldTouch={() => undefined}
+          onRevertField={() => undefined}
+          onSelectNode={onSelectNode}
+        />,
+      );
+    });
+
+    // R-UI-1: middle crumbs marked for narrow collapse, ellipsis dropdown rendered before current :last-child crumb
+    const crumbItems = findElements(container, (el) =>
+      el.className.includes("fm-inspector__breadcrumb-item"),
+    );
+    expect(crumbItems.at(-1)?.getAttribute("data-breadcrumb-current")).toBe("true");
+    expect(crumbItems.at(-1)?.textContent.trim()).toBe("Mesh");
+    const middleCrumbs = crumbItems.filter(
+      (el) => el.getAttribute("data-breadcrumb-middle") === "true",
+    );
+    expect(middleCrumbs).toHaveLength(2);
+    const ellipsisBtn = findElement(
+      container,
+      (el) => el.getAttribute("aria-label") === "Show full breadcrumb path",
+      "breadcrumb ellipsis trigger",
+    );
+    expect(ellipsisBtn.className).toContain("fm-inspector__breadcrumb-ellipsis");
+
+    // Clicking an ancestor inside the collapsed ellipsis menu navigates cleanly
+    const objectsMenuItem = findElement(
+      container,
+      (el) => el.getAttribute("role") === "menuitem" && el.textContent.trim() === "Objects",
+      "collapsed Objects breadcrumb item",
+    );
+    act(() => {
+      objectsMenuItem.click();
+    });
+    expect(onSelectNode).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "objects.root", nodeId: "model:objects" }),
+    );
+
+    // R-UI-5: appliedFlash renders single check icon without duplicate commit dot
+    const appliedStatus = findElement(
+      container,
+      (el) => el.className.includes("fm-inspector__commit-status--applied"),
+      "applied commit status",
+    );
+    expect(
+      findElements(appliedStatus, (el) => el.className.includes("fm-inspector__commit-dot")),
+    ).toHaveLength(0);
+    expect(appliedStatus.textContent).toContain("Applied");
+
+    act(() => {
+      root.unmount();
+    });
+  });
 });

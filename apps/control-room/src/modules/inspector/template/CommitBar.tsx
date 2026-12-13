@@ -4,6 +4,7 @@ import { Check, Loader2, RotateCcw } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
 import { Button, type ButtonProps } from "@/shared/ui/Button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/shared/ui/Tooltip";
 
 import type { CommitBarSpec, InspectorActionContext } from "./types";
 
@@ -260,19 +261,36 @@ export function CommitBar<TDraft>({
       </div>
     );
   } else if (appliedFlash) {
+    const appliedText = appliedMessage ?? "Applied";
     statusContent = (
-      <div className="fm-inspector__commit-status fm-inspector__commit-status--applied" role="status">
-        <span aria-hidden="true" className="fm-inspector__commit-dot" data-tone="applied" />
-        <Check aria-hidden="true" size={14} />
-        <span className="fm-inspector__commit-text">{appliedMessage ?? "Applied"}</span>
-      </div>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <div
+            className="fm-inspector__commit-status fm-inspector__commit-status--applied"
+            role="status"
+          >
+            <Check aria-hidden="true" className="shrink-0" size={13} />
+            <span className="fm-inspector__commit-text">{appliedText}</span>
+          </div>
+        </TooltipTrigger>
+        <TooltipContent align="start" aria-hidden="true" side="top">
+          {appliedText}
+        </TooltipContent>
+      </Tooltip>
     );
   } else {
     statusContent = (
-      <div className="fm-inspector__commit-status">
-        <span aria-hidden="true" className="fm-inspector__commit-dot" data-tone="neutral" />
-        <span className="fm-inspector__commit-text">{cleanText}</span>
-      </div>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <div className="fm-inspector__commit-status">
+            <span aria-hidden="true" className="fm-inspector__commit-dot" data-tone="neutral" />
+            <span className="fm-inspector__commit-text">{cleanText}</span>
+          </div>
+        </TooltipTrigger>
+        <TooltipContent align="start" aria-hidden="true" side="top">
+          {cleanText}
+        </TooltipContent>
+      </Tooltip>
     );
   }
 

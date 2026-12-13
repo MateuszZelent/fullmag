@@ -79,6 +79,7 @@ import type {
   VisualizationStateResource,
 } from "@/kernel/api/apiTypes";
 import {
+  fieldCatalogQuantitySupportsSpatialVisualization,
   isScalarSpatialQuantityId,
   normalizeQuantityIdOrDefault,
   sameQuantityId,
@@ -3029,9 +3030,10 @@ function surfaceColorSourceLabel(source: SurfaceColorSource): string {
   );
 }
 
-function surfaceFieldStatus(
+export function surfaceFieldStatus(
   source: SurfaceColorSource,
   status: RibbonSessionStatus | null | undefined,
+  fieldCatalog?: FieldCatalogResource | null,
 ): {
   tone: "success" | "warning" | "danger" | "neutral";
   value: string;
@@ -3047,12 +3049,28 @@ function surfaceFieldStatus(
       ? status.resources.fields_revision
       : 0,
   );
+  if (fieldCatalog) {
+    const hasSpatialField = fieldCatalog.quantities.some(
+      (q) =>
+        Boolean(q.available) &&
+        (q.quantity_id === "m" ||
+          q.quantity_id === "magnetization" ||
+          fieldCatalogQuantitySupportsSpatialVisualization(q)),
+    );
+    if (!hasSpatialField) {
+      return { tone: "warning", value: "none" };
+    }
+    return {
+      tone: "success",
+      value: revision > 0 ? `available r${revision}` : "available",
+    };
+  }
   if (revision > 0) {
     return { tone: "success", value: `available r${revision}` };
   }
   return status
     ? { tone: "warning", value: "none" }
-    : { tone: "neutral", value: "unknown" };
+    : { tone: "neutral", value: "loading" };
 }
 
 function resolveActiveRibbonTargetAndSettings(context: RibbonBuildContext) {
@@ -3270,6 +3288,7 @@ function buildTextureAction(
   const fieldStatus = surfaceFieldStatus(
     settings.surfaceColorSource,
     context.sessionStatus,
+    context.fieldCatalog,
   );
   const patchCommandId = target
     ? RIBBON_VISUALIZATION_PATCH_TARGET_COMMAND
@@ -4602,6 +4621,7 @@ function buildSelectedVisualizationGroup(
   const selectedFieldStatus = surfaceFieldStatus(
     settings?.surfaceColorSource ?? targetDefaults.surfaceColorSource,
     context.sessionStatus,
+    context.fieldCatalog,
   );
   const selectedQuantityId = normalizeQuantityIdOrDefault(
     settings?.activeQuantityId ??

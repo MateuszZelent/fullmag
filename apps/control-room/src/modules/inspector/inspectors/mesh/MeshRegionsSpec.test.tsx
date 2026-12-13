@@ -20,24 +20,27 @@ const mockSceneData = {
   ],
 };
 
-const mockManifestData = {
-  mesh_parts: [
-    {
-      part_id: "part-slab",
-      label: "slab",
-      owner_object_id: "slab",
-      element_count: 944,
-    },
-    {
-      part_id: "part-core",
-      label: "inner_core",
-      owner_object_id: "slab",
-      region_id: "inner_core",
-      element_count: 320,
-    },
-  ],
-  regions: [],
-};
+const mocks = vi.hoisted(() => ({
+  manifestData: {
+    mesh_parts: [
+      {
+        part_id: "part-slab",
+        label: "slab",
+        owner_object_id: "slab",
+        element_count: 944,
+      },
+      {
+        part_id: "part-core",
+        label: "inner_core",
+        owner_object_id: "slab",
+        region_id: "inner_core",
+        element_count: 320,
+      },
+    ],
+    regions: [],
+  } as Record<string, unknown>,
+  regionMembershipsData: null as Record<string, unknown> | null,
+}));
 
 vi.mock("@/kernel/KernelContext", () => ({
   useKernel: () => ({
@@ -49,8 +52,13 @@ vi.mock("@/kernel/KernelContext", () => ({
 vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
   useSceneResource: () => ({ data: mockSceneData, status: "ready", error: null }),
   useMeshSharedDomainManifestResource: () => ({
-    data: mockManifestData,
+    data: mocks.manifestData,
     status: "ready",
+    error: null,
+  }),
+  useMeshRegionMembershipsResource: () => ({
+    data: mocks.regionMembershipsData,
+    status: mocks.regionMembershipsData ? "ready" : "idle",
     error: null,
   }),
   useMeshSemanticsResource: () => ({ data: null, status: "idle", error: null }),
@@ -110,5 +118,51 @@ describe("MeshRegionsInspectorSpecPanel", () => {
     expect(html).toContain("Mini Slab|Object|1,264");
     expect(html).toContain("Inner Core|Region|320");
     expect(html).toContain("model:object:slab:region:inner_core:mesh");
+  });
+
+  it("matches authored region element counts via object_id and region memberships fallback (H7)", () => {
+    const prevManifest = mocks.manifestData;
+    const prevMemberships = mocks.regionMembershipsData;
+    try {
+      mocks.manifestData = {
+        mesh_parts: [
+          {
+            part_id: "part-slab-only",
+            label: "slab",
+            object_id: "slab",
+            element_count: 2049,
+          },
+        ],
+        regions: [],
+      };
+      mocks.regionMembershipsData = {
+        regions: [
+          {
+            region_id: "inner_core",
+            owner_object_id: "slab",
+            element_count: 1143,
+            mesh_part_ids: ["part-core-x"],
+          },
+        ],
+      };
+
+      const html = renderToStaticMarkup(
+        <MeshRegionsInspectorSpecPanel
+          selection={{
+            kind: "mesh.regions",
+            label: "Regions & Parts",
+            nodeId: "model:mesh:regions",
+            objectId: null,
+            ref: null,
+          }}
+        />,
+      );
+
+      expect(html).toContain("Mini Slab|Object|2,049");
+      expect(html).toContain("Inner Core|Region|1,143");
+    } finally {
+      mocks.manifestData = prevManifest;
+      mocks.regionMembershipsData = prevMemberships;
+    }
   });
 });

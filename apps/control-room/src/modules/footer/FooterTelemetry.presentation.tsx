@@ -109,9 +109,23 @@ export function buildFooterTelemetryModel(
   }
 
   const stageHandoff = runtimePhase?.stageHandoff === true;
+  const stageExecutionMatchesRun = Boolean(
+    stageExecution &&
+      status.run?.run_id &&
+      (!stageExecution.run_id || stageExecution.run_id === status.run.run_id),
+  );
+  const hasCompletedStageWithoutActiveStage =
+    stageExecutionMatchesRun &&
+    !isRuntimeStateActive(status.solver.state) &&
+    !isRuntimeStateActive(stageExecution?.runtime_state) &&
+    Array.isArray(stageExecution?.stages) &&
+    stageExecution.stages.some((stage) => isTerminalFooterSolverState(stage.status)) &&
+    !stageExecution.stages.some((stage) => isRuntimeStateActive(stage.status));
   const completedRun = !stageHandoff && (
     isTerminalFooterSolverState(status.solver.state) ||
-    isTerminalFooterSolverState(runtimePhase?.currentRunStatus)
+    isTerminalFooterSolverState(runtimePhase?.currentRunStatus) ||
+    isTerminalFooterSolverState(stageExecution?.runtime_state) ||
+    hasCompletedStageWithoutActiveStage
   );
   const liveSampleForStatus = stageHandoff
     ? null
@@ -364,6 +378,24 @@ export function buildFooterTelemetryModel(
     completedRun && !activeSolverExecution
       ? resolveFooterLastCompletedStageMethod(status, stageExecution)
       : null;
+  const lastCompletedStageKind = (() => {
+    if (!completedRun || activeSolverExecution || !stageExecution?.stages?.length) {
+      return null;
+    }
+    const matchingStage = [...stageExecution.stages]
+      .reverse()
+      .find((stage) => isTerminalFooterSolverState(stage.status));
+    const kind = matchingStage?.kind?.trim().toLowerCase() ?? "";
+    const stageId = matchingStage?.stage_id?.trim().toLowerCase() ?? "";
+    if (kind === "relax" || stageId.startsWith("relax")) return "Relax";
+    if (kind === "run" || stageId.startsWith("run")) return "LLG";
+    if (kind === "eigenmodes") return "Eigenmodes";
+    if (kind === "frequency_response") return "Frequency Response";
+    return kind ? kind.replace(/_/g, " ") : null;
+  })();
+  const completedDeviceBadge = status.run?.resolved_device?.trim()
+    ? status.run.resolved_device.trim().toUpperCase()
+    : null;
   const completedSolverDescription =
     completedRun && !activeSolverExecution && Boolean(status.run?.run_id)
       ? runtimeSolverDescription ??
@@ -372,12 +404,21 @@ export function buildFooterTelemetryModel(
           runSolverStatus?.integrator?.trim() || runtimePhase?.runtimeIntegrator,
           completedStageMethod,
         ) ??
-        (status.run?.resolved_device?.trim()
+        (lastCompletedStageKind
           ? {
-              detail: `Completed on ${status.run.resolved_device.trim()}`,
-              value: status.run.resolved_device.trim().toUpperCase(),
+              detail: completedDeviceBadge
+                ? `Completed ${lastCompletedStageKind} on ${completedDeviceBadge}`
+                : `Completed ${lastCompletedStageKind}`,
+              value: completedDeviceBadge
+                ? `${lastCompletedStageKind} · ${completedDeviceBadge}`
+                : lastCompletedStageKind,
             }
-          : null)
+          : completedDeviceBadge
+            ? {
+                detail: `Completed on ${completedDeviceBadge}`,
+                value: completedDeviceBadge,
+              }
+            : null)
       : null;
   const solverMetric: FooterTelemetryMetric = {
     detail: activeSolverExecution

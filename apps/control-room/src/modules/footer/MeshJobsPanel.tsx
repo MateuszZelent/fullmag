@@ -123,7 +123,9 @@ export function MeshJobsPanel({
   const effectiveActiveStatus =
     activeMeshCommand && activeBuild.status === "ready"
       ? activeMeshCommand.status
-      : activeBuild.status;
+      : model.lastBuildError && !model.isActiveBuild && activeBuild.status === "ready"
+        ? "failed"
+        : activeBuild.status;
 
   const handleCancelBuild =
     model.isActiveBuild || activeMeshCommand !== null
@@ -248,7 +250,12 @@ export function MeshJobsPanelView({
               </span>
               <span className="fm-footer-badge" data-tone={summaryTone}>
                 <StatusToneIcon tone={summaryTone} />
-                <span>{activeStatus}</span>
+                <span>
+                  {summaryTone === "danger" &&
+                  (activeStatus === "ready" || activeStatus === "idle")
+                    ? "failed"
+                    : activeStatus}
+                </span>
               </span>
               <div className="fm-mesh-jobs__card-actions">
                 {onCancelBuild ? (

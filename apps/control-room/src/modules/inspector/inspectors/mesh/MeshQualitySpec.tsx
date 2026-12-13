@@ -310,22 +310,66 @@ export function MeshQualityInspectorSpecPanel({
     checks.some((c) => c.status === "failed");
   const hasWarning = checks.some((c) => c.status === "warn");
 
-  const topologyCounts = asRecord(manifestRes.data?.topology_counts);
+  const cellFamilyCounts = useMemo(() => {
+    const manifestRecord = asRecord(manifestRes.data);
+    const reportRecord =
+      asRecord(asRecord(sharedReportRes.data)?.report) ??
+      asRecord(sharedReportRes.data);
+    const topology = asRecord(manifestRecord?.topology_counts);
+    const reportCounts = asRecord(reportRecord?.element_counts_by_type);
+    const manifestCounts = asRecord(manifestRecord?.element_counts_by_type);
+    const totals = { hex8: 0, prism6: 0, pyramid5: 0, tet4: 0, tet10: 0 };
+    const meshParts = Array.isArray(manifestRecord?.mesh_parts)
+      ? manifestRecord.mesh_parts
+      : [];
+    for (const part of meshParts) {
+      const partRec = asRecord(part);
+      const counts = asRecord(partRec?.element_counts_by_type);
+      if (!counts) continue;
+      totals.hex8 += asNumber(counts.hex8) ?? asNumber(counts.hex) ?? 0;
+      totals.prism6 += asNumber(counts.prism6) ?? asNumber(counts.prism) ?? 0;
+      totals.pyramid5 += asNumber(counts.pyramid5) ?? asNumber(counts.pyramid) ?? 0;
+      totals.tet4 += asNumber(counts.tet4) ?? asNumber(counts.tet) ?? 0;
+      totals.tet10 += asNumber(counts.tet10) ?? 0;
+    }
+    const resolveCount = (keys: readonly string[], partTotal: number): number => {
+      for (const source of [reportCounts, manifestCounts, topology]) {
+        if (!source) continue;
+        for (const key of keys) {
+          const value = asNumber(source[key]);
+          if (value !== null) return value;
+        }
+      }
+      return partTotal;
+    };
+    return {
+      hex8: resolveCount(["hex8", "hex8_count", "hex_count", "hex"], totals.hex8),
+      prism6: resolveCount(["prism6", "prism6_count", "prism_count", "prism"], totals.prism6),
+      pyramid5: resolveCount(
+        ["pyramid5", "pyramid5_count", "pyramid_count", "pyramid"],
+        totals.pyramid5,
+      ),
+      tet10: resolveCount(["tet10", "tet10_count"], totals.tet10),
+      tet4: resolveCount(["tet4", "tet4_count", "tet_count", "tet"], totals.tet4),
+    };
+  }, [manifestRes.data, sharedReportRes.data]);
   const nonTetCount =
-    (asNumber(topologyCounts?.prism6_count) ??
-      asNumber(topologyCounts?.prism6) ??
-      asNumber(topologyCounts?.prism_count) ??
-      0) +
-    (asNumber(topologyCounts?.pyramid5_count) ??
-      asNumber(topologyCounts?.pyramid5) ??
-      asNumber(topologyCounts?.pyramid_count) ??
-      0) +
-    (asNumber(topologyCounts?.hex8_count) ??
-      asNumber(topologyCounts?.hex8) ??
-      asNumber(topologyCounts?.hex_count) ??
-      0);
+    cellFamilyCounts.prism6 + cellFamilyCounts.pyramid5 + cellFamilyCounts.hex8;
+  const reportRec =
+    asRecord(asRecord(sharedReportRes.data)?.report) ??
+    asRecord(sharedReportRes.data);
+  const reportBuildMode =
+    typeof reportRec?.build_mode === "string"
+      ? reportRec.build_mode
+      : typeof reportRec?.actual_method === "string"
+        ? reportRec.actual_method
+        : "";
+  const mixedBuildMode = /swept_hex|swept_prism|pure_prism|mixed/i.test(
+    reportBuildMode,
+  );
   const hasMixedTopology =
     nonTetCount > 0 ||
+    mixedBuildMode ||
     mixedCertificate.status === "valid" ||
     mixedCertificate.status === "rejected" ||
     mixedCertificate.familyGates.length > 0;
@@ -369,10 +413,8 @@ export function MeshQualityInspectorSpecPanel({
         kindLabel: "FEM quality certificate & distributions",
         statePill: () => {
           if (hasFailure) return { label: "Rejected", tone: "err" };
-          if (hasMixedTopology) {
-            return mixedCertificate.status === "valid"
-              ? { label: "Qualified", tone: "ok" }
-              : { label: "Pending", tone: "neutral" };
+          if (hasMixedTopology && mixedCertificate.status === "valid") {
+            return { label: "Qualified", tone: "ok" };
           }
           if (hasWarning) return { label: "Warning", tone: "warn" };
           if (
@@ -430,6 +472,7 @@ export function MeshQualityInspectorSpecPanel({
             {
               render: () => (
                 <QualityGatesSpecView
+                  cellFamilyCounts={cellFamilyCounts}
                   checks={checks}
                   gates={mixedCertificate.familyGates}
                   isMixedTopology={hasMixedTopology}
@@ -511,6 +554,7 @@ export function MeshQualityInspectorSpecPanel({
       },
     }),
     [
+      cellFamilyCounts,
       checks,
       elementCount,
       handleHoverSizeBin,
