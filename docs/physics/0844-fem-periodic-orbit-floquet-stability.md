@@ -304,6 +304,10 @@ implementacja przyjmuje stałe odstrojenie.
 | $\eta$ | Współrzędne zaburzenia. | $1$ |
 | $A$ | Generator wariacyjny. | $\mathrm{s^{-1}}$ |
 | $\mu$ | Wykładnik Floqueta. | $\mathrm{s^{-1}}$ |
+| $L_Q$ | Macierz Hilla przed przesunięciem widma dla danego wektora Blocha. | $\mathrm{s^{-1}}$ |
+| $\mathbf v$ | Zespolony wektor własny w pierwotnych współrzędnych harmonicznych. | $1$ |
+| $\widetilde\mu$ | Wykładnik po odjęciu przesunięcia rozdzielającego sprzężone widma. | $\mathrm{s^{-1}}$ |
+| $\mu_{\rm R}$ | Wykładnik obliczony ilorazem Rayleigha na pierwotnej macierzy. | $\mathrm{s^{-1}}$ |
 | $\rho$ | Mnożnik Floqueta. | $1$ |
 | $\omega_p$ | Częstość podstawowa. | $\mathrm{s^{-1}}$ |
 | $h$ | Indeks harmonicznej wyjściowej. | $1$ |
@@ -520,6 +524,54 @@ Dla wymiany w komórce okresowej solver przygotowuje raz dla danego $\mathbf Q$ 
 Pochodną lokalnego pola anizotropii jednoosiowej i kubicznej solver oblicza analitycznie w każdym reprezentancie. Rzeczywista macierz pochodnych mnoży zespolone zaburzenie. Węzły połączone warunkiem okresowym muszą mieć zgodne osie łatwe, z dokładnością do znaku. Stałe pole zewnętrzne i zadane pole RF mają zerową pochodną po namagnesowaniu, lecz wchodzą do wariacji momentu siły przez zmianę kierunku namagnesowania. Przy $\mathbf Q=0$ solver stosuje opisany wyżej operator pola Dirichleta przy braku dodatkowych sprzężeń nielokalnych. Gdy występuje DMI, IPMA, wymiana międzywarstwowa, exchange bias albo inna realizacja demagnetyzacji, oblicza pochodną pełnego pola komórki przez różnice centralne. Normalizuje osobno część rzeczywistą i urojoną kierunku, stosuje bezwymiarowy krok $10^{-5}$ i przywraca skalę zaburzenia.
 
 Przy ustalonym $Q\ne 0$ zespolona macierz Hilla $L_Q$ i jej sprzężenie mogą mieć prawie pokrywające się widma. Rzeczywista reprezentacja zawiera obie kopie. Blisko punktu $\Gamma$ nawet mała domieszka drugiej kopii po normalizacji może spełnić test residuum i zmienić listę dominujących modów. Przed przejściem do reprezentacji rzeczywistej solver dodaje do przekątnej $i s$, gdzie $s=2\max(\|L_Q\|_\infty,\omega)$ ma jednostkę $\mathrm{s^{-1}}$. Normę oblicza po ewentualnym wydzieleniu kierunku fazowego. Ponieważ $|\operatorname{Im}\mu|\leq\|L_Q\|_\infty$, wartości $\mu+i s$ leżą w górnej półpłaszczyźnie, a $\overline{\mu}-i s$ w dolnej. Solver odzyskuje dokładnie tyle par z górnej półpłaszczyzny, ile wynosi wymiar zespolony. Odejmuje $i s$ przed obliczeniem residuum na pierwotnej macierzy, sprowadzeniem wykładników do pasma podstawowego i porównaniem obcięć. Oba znaki $Q$ wymagają osobnych obliczeń.
+
+Przesunięcie służy wyłącznie do rozdzielenia kopii widma.
+Gdy częstość szybkiego modu jest bardzo duża, odjęcie $i s$
+może zatrzeć część częstości wolnego modu. W torze FEM CPU dla
+$Q\ne 0$ solver najpierw sprawdza otrzymaną parę na macierzy bez
+przesunięcia. Dla pary spełniającej ten warunek oblicza poprawkę
+z iloczynu skalarnego wektora z jego residuum.
+
+```{math}
+:label: floquet-shift-recovery
+\mu_{\rm R}=\widetilde\mu+
+\frac{\mathbf v^{\mathsf H}(L_Q\mathbf v-\widetilde\mu\,\mathbf v)}
+     {\mathbf v^{\mathsf H}\mathbf v}
+=\frac{\mathbf v^{\mathsf H} L_Q\mathbf v}{\mathbf v^{\mathsf H}\mathbf v}.
+```
+
+Wektor $\mathbf v$ ma niezerową normę, a wykładnik $\widetilde\mu$
+jest wartością po odjęciu przesunięcia. Po poprawce residuum jest
+w dokładnej arytmetyce prostopadłe do $\mathbf v$. Dlatego iloraz
+Rayleigha minimalizuje normę residuum dla tego samego wektora.
+Dla macierzy nienormalnej małe residuum samo w sobie nie wyznacza
+błędu wartości własnej. Solver zachowuje poprawkę tylko wtedy,
+gdy wynik jest skończony i względne residuum na $L_Q$ nie wzrosło.
+Oba testy używają tego samego iloczynu $L_Q\mathbf v$.
+Nie zmienia się koszt złożenia operatora ani liczba wywołań pola.
+Weryfikacja obcięć i replik korzysta już z wybranej pary.
+Przy $Q=0$ solver nie stosuje tej korekty.
+
+Test dwóch niezależnych spinów sprawdza utratę cyfr przy odejmowaniu
+przesunięcia. Oba spiny pozostają wzdłuż osi $z$. Wzdłużna pompa
+o zerowej średniej komutuje z generatorem kołowych polaryzacji,
+więc po całym okresie nie zmienia wykładników. Pole pierwszego spinu
+po przemnożeniu przez $\gamma_0/\omega_p$ wynosi $0{,}37$, a drugiego
+$0{,}37+2^{18}$. Dla każdej polaryzacji dodatek do pola przywracającego
+jest równy $+10^{-9}$ albo $-10^{-9}$ w tej samej skali. Zmiana znaku
+$Q$ zamienia te dwa dodatki. Przy $\alpha=0{,}024$ wykładniki pierwszego
+spinu podzielone przez $\omega_p$ są równe
+$(-\alpha\pm\mathrm i)(0{,}37\pm 10^{-9})/(1+\alpha^2)$
+dla dodatniego $Q$. Dla ujemnego $Q$ odwracamy znak wyłącznie
+w drugim nawiasie. Oba wyniki muszą zachować dokładność $10^{-11}$
+również po dołączeniu drugiego spinu.
+
+W tym teście odstęp liczb FP64 w pobliżu przesuniętej częstości
+wynosi $2^{-33}\omega_p$. Dla obu wolnych linii odległość ich
+częstości od najbliższej wielokrotności tego odstępu przekracza
+$4\cdot10^{-11}\omega_p$. Samo odjęcie przesunięcia nie może więc
+spełnić tego kryterium, nawet gdyby wartość przesunięta została
+zaokrąglona prawidłowo.
 
 Dokładnie w punkcie $\Gamma$ zachodzi $P\overline{L_0}P=L_0$, gdzie $P$ odwraca kolejność harmonicznych. Solver zachowuje macierz bez przesunięcia, odwraca harmoniczne drugiej kopii i sprawdza oba rzuty na macierzy $L_0$. Pozwala to uniknąć sztucznego rozszczepienia neutralnego bloku Jordana przez błędy zaokrągleń. W teście równikowej fali biegnącej blok $h=0$ ma dwie zerowe wartości własne i jeden niezależny wektor. Kolejny niezależny mod pochodzi z $|h|=1$ i przed redukcją do pasma podstawowego ma $|\operatorname{Im}\mu|=\omega$.
 
@@ -914,9 +966,30 @@ W tym przebiegu różnica między promieniami FEM CPU i bezpośrednio całkowane
 monodromii wyniosła najwyżej $2{,}33\cdot10^{-13}$.
 Podwojenie operatora demagnetyzacji zmienia promień o $0{,}009762$,
 czyli około 19 razy więcej niż dopuszczalny błąd.
-Osobno wymagamy zgodności sześciu zespolonych mnożników w każdym
-sektorze z błędem bezwzględnym do $10^{-6}$. Dopasowanie jeden do jednego
-uwzględnia krotności. Testy obejmują zmianę argumentu bez zmiany modułu,
+Dla tej siatki i tego punktu PALC porównujemy po sześć zespolonych
+mnożników w każdym z czterech sektorów. Przyporządkowanie jeden do
+jednego uwzględnia krotności. Zbiór wektorów modulacji w wynikach musi
+odpowiadać żądanej siatce $Q$ w manifeście, niezależnie od kolejności
+wierszy. Dopuszczalny błąd bezwzględny pojedynczego mnożnika wynosi
+$2{,}5\cdot10^{-10}$. Ta granica dotyczy porównania z niezależnym
+odniesieniem dla konkretnego przykładu. Tolerancje korektora LLG
+i rozwiązywania problemu Hilla pozostają bez zmian.
+
+Rozróżnienie $\Gamma$ i $Q=100\,\mathrm{rad/m}$ wymaga kontroli fazy.
+Przy $L=40\,\mathrm{nm}$ przesunięcie $QL$ wynosi zaledwie
+$4\cdot10^{-6}\,\mathrm{rad}$. Najmniejsza odległość między odpowiadającymi
+sobie mnożnikami obu widm wynosi $6{,}79\cdot10^{-10}$, a największa
+$4{,}64\cdot10^{-7}$. Poprzedni próg $10^{-6}$ dopuszczał podstawienie
+całego widma $\Gamma$ oraz odwrócenie znaku małego $Q$. Nowy próg jest
+mniejszy od połowy najmniejszej odległości i ponad siedmiokrotnie większy
+od największego zaobserwowanego błędu poprawnego wyniku FEM CPU.
+
+W dodatkowej kontroli zachowaliśmy orbitę przy $\Gamma$ i wymianę dla
+$Q=100\,\mathrm{rad/m}$. W równaniu wariacyjnym podstawiliśmy wyłącznie
+przyrost demagnetyzacji z sektora $\Gamma$. Po scałkowaniu przez okres
+promień zmienił się o $2{,}78\cdot10^{-11}$, a największa odległość
+mnożników wyniosła $1{,}83\cdot10^{-9}$. Porównanie zespolone wykrywa
+tę podmianę. Testy obejmują też zmianę argumentu bez zmiany modułu,
 powtórzenie pierwiastka, opuszczenie ściany powietrza, niespójny wzrost,
 błąd próbki orbity i skale 0, $-1$ oraz 2 operatora demagnetyzacji.
 
@@ -929,6 +1002,27 @@ każdego $Q$ metoda DOP853 propaguje 50 niezależnych perturbacji
 stycznych po całym okresie. Linearyzacja w tym kroku dotyczy
 perturbacji wokół znalezionej orbity. Wynik referencyjny jest niezależny
 od macierzy Hilla i od przyjętej w solverze bazy Fouriera.
+
+Profil `floquet-modal-slepc` obejmuje też natywny test
+`fem_driven_orbit_abi_contract`. Zaczyna on od jednorodnego
+namagnesowania wzdłuż osi $z$ i rozwiązuje pełne LLG z obiema
+kwadraturami pompy aż do przekroczenia 14 GHz na gałęzi PALC.
+Z punktu 0 przy 13,9 GHz pobiera 32 fazy, sprawdza długość
+namagnesowania, ciągłość na szwie i zerowe próbki w powietrzu.
+Dopiero wtedy wywołuje rozwiązanie Hilla w czterech sektorach.
+Porównanie obejmuje wszystkie 24 mnożniki z powyższą tolerancją
+oraz ich związek z wykładnikami. Wymuszona orbita 2B nie może
+otrzymać certyfikatu Goldstone’a.
+
+Dane do testu można odtworzyć poleceniem
+`OPENBLAS_NUM_THREADS=1 python3 examples/validation/export_fem_forced_2b_fixture.py <plan> --check`,
+gdzie `<plan>` wskazuje `resolved_fem_orbit_plan.json` w grupie
+`nonlinear_frc.zarr` tego przykładu. Eksporter odczytuje geometrię
+i topologię siatki. Zanim zapisze stałe z referencji Pythona,
+niezależnie oblicza orbitę i monodromię. Nagłówek
+`backends/fem/tests/frequency_domain/forced_bloch_demag_fixture.hpp`
+zawiera siatkę i tabelę mnożników. Test natywny nie wczytuje
+próbek orbity ani widm z przebiegu CLI.
 
 Pierwszy pełny przebieg przeszedł na wersji `1fc06969ca11395bd1e37497c06e4275801651e2`.
 Wyniki w tabeli pochodzą z powtórzenia na wersji `a2cf038d17d40eca28c101799b9665cb36918f5d`
@@ -1054,11 +1148,16 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `examples/validation/fem_forced_2b_bloch_demag.py` | `study` | Ustawia początek PALC na 13,9 GHz i wybiera punkt zero do fixture Floqueta. |
 | `examples/validation/check_fem_forced_2b_bloch_demag.py` | `check_bloch_demag` | Porównuje 24 mnożniki w czterech sektorach i wiąże je z punktem zero źródła. |
 | `examples/validation/_fem_forced_2b_monodromy.py` | `recompute` | Wyznacza nieliniową orbitę z kolokacji kartezjańskiej i całkuje monodromię po jednym okresie pompy. |
+| `packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py` | `test_checker_distinguishes_near_gamma_bloch_sectors` | Odrzuca podmianę widma między Γ a małym Q, odwrócenie znaku Q oraz użycie samego Poissona z Γ. |
 | `packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py` | `test_checker_rejects_the_three_audited_demag_operator_scale_mutations` | Odrzuca niezależnie obliczone mutacje skali operatora 0, -1 i 2 oraz weryfikuje częstość punktu źródłowego. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `larmor_phase_vector_requires_connection_subtraction` | Sprawdza transport wektora fazowego z poprawnym i odwróconym znakiem koneksji oraz mnożniki przy dwóch kątach. |
+| `backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp` | `void test_periodic_demag_branch_spectra` | Wyznacza gałąź PALC z pełnego LLG i porównuje widma czterech sektorów z monodromią. |
+| `examples/validation/export_fem_forced_2b_fixture.py` | `render_fixture` | Sprawdza siatkę, domknięcie orbity i monodromię przed zapisaniem danych testu ABI. |
+| `scripts/ci/run_fem_positive_mass_contract.py` | `CONTRACT_PROFILES` | Dołącza test ABI wymuszonej orbity do profilu MFEM/SLEPc i wymaga potwierdzenia po sprawdzeniu wszystkich sektorów. |
 | `backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp` | `void test_periodic_demag_weak_form` | Sprawdza przyrost pola P1 i P2 z dokładnych całek elementowych dla Γ, małego Q i obu znaków Q. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `void refine_separated_exponent` | Koryguje wykładnik na nieprzesuniętej macierzy Hilla i ponownie sprawdza względne residuum. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `FloquetHillStatus solve_dense_spectrum` | Rozdziela sprzężone kopie dla niezerowego Q, weryfikuje pary na pierwotnym operatorze i sprawdza krotność wokół fazy 2C. |
-| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `near_gamma_preserves_signed_complex_bloch_exponents` | Sprawdza oba wykładniki dla analitycznego zespolonego pola przy małych dodatnich i ujemnych Q. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `near_gamma_preserves_signed_complex_bloch_exponents` | Sprawdza obie kołowe polaryzacje przy małych dodatnich i ujemnych Q, także po dołączeniu niezależnego szybkiego spinu. |
 | `crates/fullmag-runner/src/orbit_branch.rs` | `phase_samples_sha256` | Wiąże punkt kontynuacji z próbkami namagnesowania za pomocą SHA-256. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma` | Sprawdza blok Jordana w Γ, odrzuca błędną pochodną wymiany w kierunku fazy i zachowuje surowe wykładniki dla niezerowego Q. |
 | `backends/fem/src/frequency_domain/floquet_hill_abi.cpp` | `fullmag_fem_backend_solve_dc_floquet_hill_v1` | Wiąże perturbacje z prądem wybranego punktu i jawnym momentem LLGS. |

@@ -4,13 +4,25 @@ import path from "node:path";
 
 import type { OvfSummaryRecord } from "@testlab/contracts";
 
-export interface ParsedOvf2Summary {
+export interface ParsedOvf2Grid {
+  readonly grid_nodes: readonly [number, number, number];
+  readonly cell_size_m: readonly [number, number, number];
+  readonly xmin: number;
+  readonly ymin: number;
+  readonly zmin: number;
+  readonly xmax: number;
+  readonly ymax: number;
+  readonly zmax: number;
+  readonly xbase: number;
+  readonly ybase: number;
+  readonly zbase: number;
+}
+
+export interface ParsedOvf2Summary extends ParsedOvf2Grid {
   readonly sha256: string;
   readonly format: "Binary 4" | "Binary 8" | "Text";
   readonly endianness: "little" | "big" | "text";
   readonly valuedim: number;
-  readonly grid_nodes: readonly [number, number, number];
-  readonly cell_size_m: readonly [number, number, number];
   readonly total_cells: number;
   readonly active_cells: number;
   readonly active_fraction: number;
@@ -133,6 +145,81 @@ export function parseOvf2Buffer(buf: Buffer): ParsedOvf2Summary {
   const dx = step("xstepsize");
   const dy = step("ystepsize");
   const dz = step("zstepsize");
+
+  const parseOptFiniteScaled = (key: string): number | undefined => {
+    if (!meta.has(key)) return undefined;
+    const raw = meta.get(key)!;
+    if (raw.length === 0) {
+      throw new Error(`Invalid OVF 2.0 header field '${key}': empty value`);
+    }
+    const num = Number(raw);
+    const scaled = num * scale;
+    if (!Number.isFinite(num) || !Number.isFinite(scaled)) {
+      throw new Error(`Invalid OVF 2.0 header field '${key}': ${raw}`);
+    }
+    return scaled === 0 ? 0 : scaled;
+  };
+
+  const resolveAxisBounds = (
+    axis: "x" | "y" | "z",
+    nodes: number,
+    stepM: number,
+  ): { min: number; max: number; base: number } => {
+    const minKey = `${axis}min`;
+    const maxKey = `${axis}max`;
+    const baseKey = `${axis}base`;
+    const rawMin = parseOptFiniteScaled(minKey);
+    const rawMax = parseOptFiniteScaled(maxKey);
+    const rawBase = parseOptFiniteScaled(baseKey);
+    const span = nodes * stepM;
+
+    let min: number;
+    let max: number;
+    if (rawMin !== undefined && rawMax !== undefined) {
+      min = rawMin;
+      max = rawMax;
+    } else if (rawMin !== undefined) {
+      min = rawMin;
+      max = rawMin + span;
+    } else if (rawMax !== undefined) {
+      max = rawMax;
+      min = rawMax - span;
+    } else if (rawBase !== undefined) {
+      min = rawBase - 0.5 * stepM;
+      max = min + span;
+    } else {
+      min = 0;
+      max = span;
+    }
+
+    if (!Number.isFinite(min) || !Number.isFinite(max) || !(max > min)) {
+      throw new Error(
+        `Invalid OVF 2.0 world bounds on ${axis}-axis: ${minKey}=${min}, ${maxKey}=${max}.`,
+      );
+    }
+    if (Math.abs(max - min - span) > 1e-3 * span) {
+      throw new Error(
+        `Inconsistent OVF 2.0 ${axis}-axis span: ${maxKey}-${minKey}=${max - min} vs ${axis}nodes*${axis}stepsize=${span}.`,
+      );
+    }
+
+    const derivedBase = min + 0.5 * stepM;
+    const base = rawBase !== undefined ? rawBase : derivedBase;
+    if (!Number.isFinite(base) || Math.abs(base - derivedBase) > 1e-3 * stepM) {
+      throw new Error(
+        `Inconsistent OVF 2.0 ${baseKey}: got ${base}, expected ${derivedBase} (${minKey} + 0.5 * ${axis}stepsize).`,
+      );
+    }
+    return {
+      min: min === 0 ? 0 : min,
+      max: max === 0 ? 0 : max,
+      base: base === 0 ? 0 : base,
+    };
+  };
+
+  const xBounds = resolveAxisBounds("x", nx, dx);
+  const yBounds = resolveAxisBounds("y", ny, dy);
+  const zBounds = resolveAxisBounds("z", nz, dz);
 
   const fmtMatch = dataBegin.text.match(/^#\s*Begin:\s*Data\s+(Binary\s+4|Binary\s+8|Text)\s*$/i);
   if (!fmtMatch) {
@@ -274,6 +361,15 @@ export function parseOvf2Buffer(buf: Buffer): ParsedOvf2Summary {
     valuedim,
     grid_nodes: [nx, ny, nz],
     cell_size_m: [dx, dy, dz],
+    xmin: xBounds.min,
+    ymin: yBounds.min,
+    zmin: zBounds.min,
+    xmax: xBounds.max,
+    ymax: yBounds.max,
+    zmax: zBounds.max,
+    xbase: xBounds.base,
+    ybase: yBounds.base,
+    zbase: zBounds.base,
     total_cells: totalCells,
     active_cells: activeCells,
     active_fraction: totalCells > 0 ? activeCells / totalCells : 0,

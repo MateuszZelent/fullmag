@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -9,8 +10,11 @@ import {
   readFileSync,
   readSync,
   realpathSync,
+  renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -40,6 +44,12 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+export type OracleCommandRunner = (
+  bin: string,
+  args: readonly string[],
+  options?: { readonly timeoutMs?: number; readonly env?: NodeJS.ProcessEnv },
+) => Promise<{ readonly stdout: string; readonly stderr: string }>;
+
 export interface Mumax3OracleAdapterOptions {
   readonly dockerImage?: string | null;
   readonly mumax3Bin?: string | null;
@@ -48,6 +58,9 @@ export interface Mumax3OracleAdapterOptions {
   readonly pythonBin?: string;
   readonly samplePeriodMs?: number;
   readonly gpuProbe?: GpuProbeFn;
+  readonly epilogueVersion?: string;
+  readonly oracleOvfCacheDir?: string | null;
+  readonly commandRunner?: OracleCommandRunner;
 }
 
 export interface ParsedMumaxTable {
@@ -180,7 +193,78 @@ const EXPECT_VERBOSE = new RegExp(
 const PHYSICAL_CHANNEL = /^(?:m[xyz]|m_norm|time_s|e_(?:total|anis?|ex(?:ch)?|demag|dmi|zeeman|ext))$/i;
 
 const MUMAX_ORACLE_CAPTURE_VERSION = "ovf_epilogue_v2";
-const MAX_OVF_UPLOAD_BYTES = 16 * 1024 * 1024;
+export const FMV_MUMAX3_EPILOGUE_VERSION = "fmv-epilogue-v2";
+export const OVF_STREAM_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024;
+
+export function resolveOracleOvfCachePath(
+  scriptSha256: string,
+  cacheRootDir?: string | null,
+): string {
+  const cleanSha = scriptSha256.trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(cleanSha)) {
+    throw new Error(`Invalid script_sha256 for oracle OVF cache: '${scriptSha256}'`);
+  }
+  const root =
+    cacheRootDir?.trim() ||
+    process.env.FULLMAGVALID_ORACLE_OVF_CACHE_DIR?.trim() ||
+    process.env.TESTLAB_ORACLE_OVF_CACHE_DIR?.trim() ||
+    path.join(os.tmpdir(), "oracle-ovf-cache");
+  return path.join(root, cleanSha, "final_m.ovf");
+}
+
+export function normalizeCudaComputeCapability(
+  raw: string | null | undefined,
+): string | null {
+  if (typeof raw !== "string") return null;
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const token = rawLine.split(",")[0]?.trim() ?? "";
+    if (!token) continue;
+    const smMatch = /^sm_(\d{2,3}[a-z]?)$/i.exec(token);
+    if (smMatch) {
+      return `sm_${smMatch[1]!.toLowerCase()}`;
+    }
+    const dotMatch = /^(\d+)\.(\d+[a-z]?)$/i.exec(token);
+    if (dotMatch) {
+      return `sm_${dotMatch[1]!}${dotMatch[2]!.toLowerCase()}`;
+    }
+    const plainMatch = /^(\d{2,3})$/.exec(token);
+    if (plainMatch) {
+      return `sm_${plainMatch[1]!}`;
+    }
+  }
+  return null;
+}
+
+function extractMumaxVersionBanner(stdout: string, stderr: string): string | null {
+  const combined = `${stdout}\n${stderr}`;
+  const lines = combined
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(
+      (l) =>
+        l.length > 0 &&
+        !/^\(c\)\s/i.test(l) &&
+        !/^this is free software\b/i.test(l) &&
+        !/^see license\b/i.test(l) &&
+        !/^\/\/\s*(?:GPU info:|Using CUDA)/i.test(l),
+    );
+  if (lines.length === 0) return null;
+  const mumaxLine = lines.find((l) => /mumax/i.test(l));
+  const chosen = mumaxLine ? lines.slice(lines.indexOf(mumaxLine), lines.indexOf(mumaxLine) + 2).join(" ") : lines[0]!;
+  return chosen.slice(0, 200);
+}
+
+function extractDockerRepoDigest(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  for (const line of raw.split(/\r?\n/)) {
+    const cleaned = line.trim().replace(/^['"]|['"]$/g, "");
+    if (!cleaned || cleaned === "<no value>" || cleaned === "[]") continue;
+    if (/^(?:[a-z0-9._:/-]+@)?sha256:[0-9a-f]{12,64}$/i.test(cleaned)) {
+      return cleaned;
+    }
+  }
+  return null;
+}
 
 // SaveAs can use structured storage on extended MuMax3 builds. Recognize
 // only the exact dataset written by our final capture, without loading its field.
@@ -388,6 +472,9 @@ export class Mumax3OracleAdapter {
   private readonly pythonBin: string;
   private readonly samplePeriodMs: number;
   private readonly gpuProbe?: GpuProbeFn;
+  private readonly epilogueVersion: string;
+  private readonly oracleOvfCacheDir: string | null;
+  private readonly commandRunner?: OracleCommandRunner;
 
   constructor(options: Mumax3OracleAdapterOptions = {}) {
     this.dockerImage =
@@ -403,6 +490,44 @@ export class Mumax3OracleAdapter {
     this.pythonBin = options.pythonBin ?? process.env.TESTLAB_PYTHON_BIN ?? "python3";
     this.samplePeriodMs = options.samplePeriodMs ?? 200;
     this.gpuProbe = options.gpuProbe;
+    this.epilogueVersion =
+      options.epilogueVersion?.trim() ||
+      process.env.FMV_MUMAX3_EPILOGUE_VERSION?.trim() ||
+      FMV_MUMAX3_EPILOGUE_VERSION;
+    this.oracleOvfCacheDir =
+      options.oracleOvfCacheDir !== undefined
+        ? options.oracleOvfCacheDir?.trim() || null
+        : process.env.FULLMAGVALID_ORACLE_OVF_CACHE_DIR?.trim() ||
+          process.env.TESTLAB_ORACLE_OVF_CACHE_DIR?.trim() ||
+          path.join(os.tmpdir(), "oracle-ovf-cache");
+    this.commandRunner = options.commandRunner;
+  }
+
+  private isMultiplexedTestStub(): boolean {
+    return (
+      !this.commandRunner &&
+      this.gpuProbe !== undefined &&
+      (this.nvidiaSmiBin === this.dockerBin ||
+        this.nvidiaSmiBin === this.mumax3Bin ||
+        this.nvidiaSmiBin === this.pythonBin)
+    );
+  }
+
+  private async runProbeCommand(
+    bin: string,
+    args: readonly string[],
+    timeoutMs = 5000,
+    env?: NodeJS.ProcessEnv,
+  ): Promise<{ readonly stdout: string; readonly stderr: string }> {
+    if (this.commandRunner) {
+      return this.commandRunner(bin, args, { timeoutMs, env });
+    }
+    const { stdout, stderr } = await execFileAsync(bin, [...args], {
+      timeout: timeoutMs,
+      ...(env ? { env } : {}),
+      encoding: "utf8",
+    });
+    return { stdout, stderr };
   }
 
   private async observeContainerGpuUuids(
@@ -469,18 +594,89 @@ export class Mumax3OracleAdapter {
   }
 
   isAvailable(): boolean {
-    return Boolean(this.dockerImage || (this.mumax3Bin && existsSync(this.mumax3Bin)));
+    return Boolean(
+      this.dockerImage ||
+        (this.mumax3Bin && (Boolean(this.commandRunner) || existsSync(this.mumax3Bin))),
+    );
+  }
+
+  async detectGpuArch(
+    targetGpuUuid?: string | null,
+    env?: NodeJS.ProcessEnv,
+  ): Promise<string | null> {
+    if (this.isMultiplexedTestStub()) {
+      return null;
+    }
+    const candidateArgs: string[][] = [];
+    if (isRealGpuUuid(targetGpuUuid)) {
+      candidateArgs.push([
+        "--query-gpu=compute_cap",
+        "--format=csv,noheader,nounits",
+        "-i",
+        targetGpuUuid!.trim(),
+      ]);
+    }
+    candidateArgs.push(["--query-gpu=compute_cap", "--format=csv,noheader,nounits"]);
+
+    for (const args of candidateArgs) {
+      try {
+        const { stdout } = await this.runProbeCommand(this.nvidiaSmiBin, args, 3000, env);
+        const parsed = normalizeCudaComputeCapability(stdout);
+        if (parsed) return parsed;
+      } catch {
+        // Fall through to next probe shape or banner fallback.
+      }
+    }
+    return null;
   }
 
   async detectVersion(): Promise<string> {
     if (this.dockerImage) {
+      if (this.isMultiplexedTestStub()) {
+        return `docker:${this.dockerImage}`;
+      }
+      let repoDigest: string | null = extractDockerRepoDigest(this.dockerImage);
+      try {
+        const { stdout } = await this.runProbeCommand(
+          this.dockerBin,
+          ["image", "inspect", "--format", "{{index .RepoDigests 0}}", this.dockerImage],
+          4000,
+        );
+        repoDigest = extractDockerRepoDigest(stdout) ?? repoDigest;
+      } catch {
+        // Docker inspect may be unavailable offline; fall back cleanly.
+      }
+
+      let banner: string | null = null;
+      try {
+        const { stdout, stderr } = await this.runProbeCommand(
+          this.dockerBin,
+          ["run", "--rm", "--network", "none", this.dockerImage, "-v"],
+          5000,
+        );
+        banner = extractMumaxVersionBanner(stdout, stderr);
+      } catch {
+        banner = null;
+      }
+
+      if (banner && repoDigest) {
+        return repoDigest.includes("@sha256:")
+          ? `${banner}+${repoDigest}`
+          : `${banner}@${repoDigest}`;
+      }
+      if (repoDigest) {
+        return `docker:${repoDigest}`;
+      }
+      if (banner) {
+        return `${banner}+docker:${this.dockerImage}`;
+      }
       return `docker:${this.dockerImage}`;
     }
-    if (this.mumax3Bin && existsSync(this.mumax3Bin)) {
+    if (this.mumax3Bin && (this.commandRunner || existsSync(this.mumax3Bin))) {
       try {
-        const { stdout, stderr } = await execFileAsync(this.mumax3Bin, ["-v"], { timeout: 5000 });
-        const line = (stdout || stderr).split(/\r?\n/).find((l) => l.trim().length > 0);
-        if (line) return line.trim().slice(0, 120);
+        const { stdout, stderr } = await this.runProbeCommand(this.mumax3Bin, ["-v"], 5000);
+        const banner = extractMumaxVersionBanner(stdout, stderr);
+        if (banner) return banner;
       } catch {
         // Fallback to binary basename if -v is unsupported.
       }
@@ -827,23 +1023,38 @@ export class Mumax3OracleAdapter {
     const fidelityChecks: FidelityCheckRecord[] = [];
     let ovfSummaryRecord: OvfSummaryRecord | null = null;
     let ovfFileToUpload: string | null = null;
+    let cachedOvfPath: string | null = null;
     const ovfPath = epilogue.ovfFilename && findFinalMagnetizationOvf(mumaxOutDir, epilogue.ovfFilename);
     if (ovfPath && existsSync(ovfPath)) {
       try {
         const ovfBuf = readFileSync(ovfPath);
         const parsedOvf = parseOvf2Buffer(ovfBuf);
-        const canUploadOvf = ovfBuf.length <= MAX_OVF_UPLOAD_BYTES;
-        ovfSummaryRecord = toOvfSummaryRecord(parsedOvf, {
-          file: canUploadOvf ? "final_m.ovf" : path.basename(ovfPath),
-          sourcePath: path.relative(ctx.outputDir, ovfPath).replace(/\\/g, "/"),
-          ovfUploaded: canUploadOvf,
-          ovfUploadSkippedReason: canUploadOvf
-            ? null
-            : `OVF size ${ovfBuf.length} bytes exceeds ${MAX_OVF_UPLOAD_BYTES} byte upload cap`,
-        });
-        if (canUploadOvf) {
-          ovfFileToUpload = ovfPath;
+        if (ok && this.oracleOvfCacheDir) {
+          const targetCachePath = resolveOracleOvfCachePath(scriptSha256, this.oracleOvfCacheDir);
+          const cacheParent = path.dirname(targetCachePath);
+          mkdirSync(cacheParent, { recursive: true });
+          const tmpCachePath = `${targetCachePath}.tmp.${process.pid}.${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+          try {
+            copyFileSync(ovfPath, tmpCachePath);
+            renameSync(tmpCachePath, targetCachePath);
+            cachedOvfPath = targetCachePath;
+          } catch (cacheErr) {
+            rmSync(tmpCachePath, { force: true });
+            const cacheMsg = cacheErr instanceof Error ? cacheErr.message : String(cacheErr);
+            ctx.appendLog(
+              "execution",
+              `OSTRZEŻENIE cache OVF (${targetCachePath}): ${cacheMsg}`,
+              "stderr",
+            );
+          }
         }
+        ovfSummaryRecord = toOvfSummaryRecord(parsedOvf, {
+          file: "final_m.ovf",
+          sourcePath: path.relative(ctx.outputDir, ovfPath).replace(/\\/g, "/"),
+          ovfUploaded: true,
+          ovfUploadSkippedReason: null,
+        });
+        ovfFileToUpload = cachedOvfPath ?? ovfPath;
         observables.ovf_mx_final = parsedOvf.ovf_mx_final;
         observables.ovf_my_final = parsedOvf.ovf_my_final;
         observables.ovf_mz_final = parsedOvf.ovf_mz_final;
@@ -951,6 +1162,14 @@ export class Mumax3OracleAdapter {
       });
     }
 
+    let detectedGpuArch = await this.detectGpuArch(confirmedGpuUuid ?? realGpuUuid, childEnv);
+    if (!detectedGpuArch) {
+      const ccBannerMatch = /\bcc\s*=\s*(\d+\.\d+[a-z]?)\b/i.exec(combinedOutput);
+      if (ccBannerMatch) {
+        detectedGpuArch = normalizeCudaComputeCapability(ccBannerMatch[1]);
+      }
+    }
+
     const resolvedSpec: ResolvedSolverSpec = {
       engine: "mumax3",
       discretization: "fdm",
@@ -958,6 +1177,8 @@ export class Mumax3OracleAdapter {
       precision: "single",
       fdm_precision_policy: "mumax3_native_fp32",
       oracle_version: oracleVersion,
+      gpu_arch: detectedGpuArch,
+      epilogue_version: this.epilogueVersion,
       gpu_name: confirmedGpuModel ?? confirmedGpuUuid ?? null,
       gpu_model: confirmedGpuModel,
       gpu_uuid: confirmedGpuUuid,
@@ -995,6 +1216,9 @@ export class Mumax3OracleAdapter {
       fidelity_checks: fidelityChecks,
       script_sha256: scriptSha256,
       executed_script_sha256: executedScriptSha256,
+      oracle_version: oracleVersion,
+      gpu_arch: detectedGpuArch,
+      epilogue_version: this.epilogueVersion,
       oracle_capture_version: MUMAX_ORACLE_CAPTURE_VERSION,
       auto_capture_epilogue: epilogue.appendedLines,
       final_m_capture: {

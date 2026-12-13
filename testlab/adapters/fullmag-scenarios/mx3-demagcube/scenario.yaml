@@ -1,0 +1,72 @@
+schema_version: testlab/v1
+scenario_id: mx3-demagcube
+title: "3D Ferromagnetic Cube Flower-State Demagnetization & 4-Lane Parity (mx3-demagcube)"
+goal: "Validate 3D flower-state magnetostatic + exchange equilibrium of a 100 x 100 x 100 nm Permalloy cube (Ms = 800 kA/m, Aex = 13 pJ/m) across 6 Fullmag variants (FDM CPU FP64, FDM GPU FP64/FP32, FEM CPU Poisson-Robin & Fredkin-Koehler, FEM GPU Poisson-Robin) against MuMax3 Oracle via scalar parity and interior 3D vector-field comparison."
+mode: solver_headless
+entrypoint: scenario.py
+target: fullmag-solver
+profile: fullmag-solver-gpu
+timeout_s: 900
+inputs: []
+steps:
+  - step_id: solve
+    action: "Relax 100 x 100 x 100 nm Permalloy cube from uniform +z into the 3D flower state across FDM/FEM CPU/GPU lanes and compare energies, <mz>, and 3D magnetization texture against MuMax3 Oracle."
+assertions:
+  - assertion_id: solver_ok
+    step_id: solve
+    kind: solver.completed
+    description: "Solver variant completes without silent GPU, discretization, or precision fallback."
+  - assertion_id: e_demag_parity
+    step_id: solve
+    kind: parity.close
+    actual:
+      artifact: observables.json
+      field: e_demag_final
+    baseline:
+      source: oracle_mumax3
+      field: e_demag_final
+    norm: rel
+    tolerance_profile: fdm_vs_fem_converged
+    unit: J
+    atol: 0
+    rtol: 0.02
+    description: "Final flower-state demagnetizing energy agrees with MuMax3 Oracle within 2%."
+  - assertion_id: e_total_parity
+    step_id: solve
+    kind: parity.close
+    actual:
+      artifact: observables.json
+      field: e_total_final
+    baseline:
+      source: oracle_mumax3
+      field: e_total_final
+    norm: rel
+    tolerance_profile: fdm_vs_fem_converged
+    unit: J
+    atol: 0
+    rtol: 0.02
+    description: "Final flower-state total micromagnetic energy agrees with MuMax3 Oracle within 2%."
+  - assertion_id: mz_flower_parity
+    step_id: solve
+    kind: parity.close
+    actual:
+      artifact: observables.json
+      field: mz_final
+    baseline:
+      source: oracle_mumax3
+      field: mz_final
+    norm: linf
+    unit: "1"
+    atol: 0.005
+    rtol: 0.005
+    description: "Average axial flower-state magnetization <mz> agrees with MuMax3 Oracle."
+  - assertion_id: flower_field3d_interior
+    step_id: solve
+    kind: field3d.close
+    quantity: m
+    baseline_source: oracle_mumax3
+    invariance: none
+    max_rel_l2_interior: 0.01
+    interior_margin_cells: 1
+    retain_raw_field_archive: on_failure
+    description: "Interior 3D flower-state magnetization vector field matches MuMax3 OVF 2.0 within 1% relative L2."

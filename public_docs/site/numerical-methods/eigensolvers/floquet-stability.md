@@ -14,12 +14,19 @@ source_of_truth: docs/physics/0844-fem-periodic-orbit-floquet-stability.md
 (floquet-stability-problem-statement)=
 ## Problem statement
 
-A periodic solution can satisfy the LLG equation and still be unstable. Floquet analysis tests how small perturbations change over one orbit period. In Fullmag, `study.stages.add_floquet_stability` consumes an earlier conservative orbit or driven periodic-response stage. It does not find that orbit itself.
+An orbit can satisfy the full nonlinear equation of motion and still be unstable.
+`study.stages.add_floquet_stability` measures how a small perturbation changes over
+one period of an orbit that Fullmag has already computed. Choose a conservative
+orbit, an RF-driven response or a self-sustained oscillation at fixed DC current.
 
 (floquet-stability-governing-equations)=
 ## Governing equations and model
 
-Linearizing the dynamics around a periodic magnetization gives a linear equation with periodic coefficients. Fullmag approximates its spectrum using a truncated Fourier, or Hill, expansion.
+For a conservative or RF-driven orbit, the solver linearizes the full LLG dynamics
+along the stored trajectory. For a DC oscillator, it also differentiates the
+spin torque with respect to magnetization while holding the selected current
+fixed. The generator includes the time derivative of the moving tangent basis.
+Its Fourier coefficients enter the truncated Hill equation.
 
 ```{math}
 :label: nonlinear-floquet-hill
@@ -28,7 +35,7 @@ Linearizing the dynamics around a periodic magnetization gives a linear equation
 \rho=\exp\!\left(\frac{2\pi\mu}{\omega_p}\right).
 ```
 
-Here $\omega_p$ is the orbit's angular frequency, $\mu$ is a Floquet exponent, and $\rho$ is its multiplier over one period. A multiplier with magnitude above one indicates linear growth. Fullmag uses the orbit's tangent-plane dynamics and certifies the spectrum with an increased harmonic truncation. For a travelling wave, the modulation wave vector labels the spatial sector being tested.
+Here $\omega_p$ is the orbit's angular frequency, $\mu$ is a Floquet exponent, and $\rho$ is its multiplier over one period. A multiplier whose magnitude exceeds one by more than the numerical uncertainty signals linear growth. Fullmag compares two successive harmonic truncations. The modulation wave vector labels the spatial sector being tested.
 
 (floquet-stability-symbols-and-si-units)=
 ## Symbols and SI units
@@ -41,7 +48,9 @@ Here $\omega_p$ is the orbit's angular frequency, $\mu$ is a Floquet exponent, a
 | $h'$ | Summation index in the Hill operator | $1$ |
 | $h-h'$ | Index difference for the Fourier coupling block | $1$ |
 | $A_{h-h'}$ | Fourier coefficient of the linearized tangent operator | $\mathrm{s^{-1}}$ |
-| $\eta_h$ | Tangent perturbation at Fourier index h | $1$ |
+| $\eta_h$, $\eta_{h'}$ | Tangent perturbation at the indicated Fourier index | $1$ |
+| $\mathrm{i}$ | Imaginary unit | $1$ |
+| $\pi$ | Half a revolution in radians | $1$ |
 | $\mu$ | Floquet exponent | $\mathrm{s^{-1}}$ |
 | $\rho$ | Multiplier over one orbit period | $1$ |
 | $\mathbf Q$ | Spatial modulation wave vector | $\mathrm{rad\,m^{-1}}$ |
@@ -49,25 +58,42 @@ Here $\omega_p$ is the orbit's angular frequency, $\mu$ is a Floquet exponent, a
 (floquet-stability-assumptions-and-validity)=
 ## Assumptions and validity
 
-Floquet analysis needs an earlier accepted periodic orbit and covers only the computed part of its spectrum. Nonzero modulation vectors must follow periodic directions in the mesh or the axial waveguide direction. Increasing the Hill truncation is a convergence check, not a proof by itself.
+| Source orbit | Allowed modulation vectors | Phase reference |
+| --- | --- | --- |
+| Finite conservative orbit (2A) | One zero vector | Time translation of the orbit |
+| Travelling wave (2A) | Axial vectors along the waveguide with a nonzero carrier wave number | Time translation at zero modulation |
+| RF-driven response (2B) | Zero or supported periodic directions in a periodic cell | External RF phase |
+| DC oscillator (2C) | One zero vector for a finite sample | Time translation at fixed current |
+
+For a periodic RF-driven cell the same Bloch vector applies to every temporal
+harmonic. With the supported periodic demagnetizing field, each sector uses
+its own Poisson solve in the magnetic region and surrounding air, with a
+Dirichlet condition on the outer boundary. For a travelling wave the
+Cartesian sidebands include the carrier wave number.
 
 (floquet-stability-python-api)=
 ## Numerical controls in Python
 
-Set `orbit_stage_id` to an earlier conservative or driven orbit in the same study.
-For a driven curve, `arc_step_selector` chooses the accepted points to test.
-
-The table lists the main numerical controls for `study.stages.add_floquet_stability`.
-See the {doc}`Python reference </python-api/studies/nonlinear-orbits>` for all
-arguments, defaults and their mapping to `ProblemIR`.
+Use `orbit_stage_id` to select a source in the same study. The
+{doc}`Python reference </python-api/studies/nonlinear-orbits>` includes a
+driven branch and a DC oscillator with spin-orbit torque.
 
 | Parameter | Type | Default | SI unit | Allowed values | Purpose | Backend | ProblemIR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `arc_step_selector` | `"last" \| "all" \| Sequence[int]` | `"last"` | $1$ | Non-empty, distinct, ascending non-negative integer indices | Continuation point or points to analyze | FEM CPU FP64 | `study.arc_step_selector` |
-| `modulation_q_grid` | `Sequence[Sequence[float]]` | `[(0, 0, 0)]` | $\mathrm{rad\,m^{-1}}$ | Non-empty list of finite three-vectors, in rad/m | Bloch modulation vectors for stability analysis | FEM CPU FP64 | `study.modulation_q_grid` |
-| `hill_harmonics` | `int` | `5` | $1$ | Integer in $[1,31]$ | Fourier-Hill truncation order | FEM CPU FP64 | `study.hill_harmonics` |
-| `num_exponents` | `int` | `12` | $1$ | Integer in $[1,256]$ | Number of Floquet exponents requested | FEM CPU FP64 | `study.num_exponents` |
-| `goldstone_multiplier_tol` | `float` | `1e-6` | $1$ | Finite and $0<r\le10^{-2}$ | Tolerance for identifying neutral multipliers | FEM CPU FP64 | `study.goldstone_multiplier_tol` |
+| `stage_id` | `str \| None` | `None` | $1$ | Non-empty when supplied | Identifier for this analysis stage | FEM CPU FP64 | `pipeline.stages[*].stage_id` |
+| `orbit_stage_id` | `str` | required | $1$ | ID of an earlier conservative, RF-driven or autonomous current-driven orbit | Source of the accepted orbit samples | FEM CPU FP64 | `study.orbit_stage_id` |
+| `arc_step_selector` | `"last" \| "all" \| Sequence[int]` | `"last"` | $1$ | Use a named selection or a non-empty, strictly increasing list of valid zero-based u64 indices | Accepted points to analyze in branch order | FEM CPU FP64 | `study.arc_step_selector` |
+| `modulation_q_grid` | `Sequence[Sequence[float]]` | `((0.0, 0.0, 0.0),)` | $\mathrm{rad\,m^{-1}}$ | Distinct finite three-vectors, at least one. For a DC oscillator use only the zero vector | Spatial Bloch sectors | FEM CPU FP64 | `study.modulation_q_grid` |
+| `hill_harmonics` | `int \| None` | `None` | $1$ | Resolved order in $[1,31]$ covering the source harmonics and supported by its saved phases | Fourier order of the perturbation | FEM CPU FP64 | `study.hill_harmonics` |
+| `num_exponents` | `int` | `12` | $1$ | Integer in $[1,256]$, at most the active tangent dimension for the solve | Number of leading exponents to return | FEM CPU FP64 | `study.num_exponents` |
+| `goldstone_multiplier_tol` | `float` | `1e-6` | $1$ | Finite and $0<r\le10^{-2}$ | Tolerance for the autonomous phase multiplier at zero modulation | FEM CPU FP64 | `study.goldstone_multiplier_tol` |
+
+The source must save at least `2 * hill_harmonics + 1` phases and at most
+128. When you omit `hill_harmonics`, the builder takes the larger of five
+and the orbit order, then caps that value at `(output_phase_count - 1) // 2`.
+For example, order five needs at least eleven samples. Setting
+`phase_samples` only changes the orbit projection grid. Increase
+`output_phase_count` to give the Floquet stage more samples.
 
 ### Example
 
@@ -79,7 +105,7 @@ The second stage tests the growth of perturbations over one period.
 import math
 import fullmag as fm
 
-study = fm.study("larmor_stability")
+study = fm.study("fem_floquet_larmor_stability")
 study.engine("fem")
 study.device("cpu", precision="double")
 study.mode("strict")
@@ -90,7 +116,7 @@ study.universe(
     padding=(0.0, 0.0, 0.0),
 )
 study.universe.mesh(maximum_element_size=20e-9)
-body = study.geometry(fm.Box(8e-9, 8e-9, 8e-9), name="sample")
+body = study.geometry(fm.Box(8e-9, 8e-9, 8e-9), name="macrospin_cube")
 body.Ms = 8.0e5
 body.Aex = 1.3e-11
 body.alpha = 0.0
@@ -103,15 +129,15 @@ study.build_domain_mesh()
 # %% Add the orbit and its Floquet stability analysis.
 frequency = fm.LLG().gamma * 0.018 / (4.0e-7 * math.pi)
 study.stages.add_nonlinear_dispersion(
-    stage_id="orbit",
+    stage_id="larmor_orbit",
     seed_angle_rad=0.65,
     frequency_seed_rad_s=0.98 * frequency,
     harmonics=1,
     output_phase_count=24,
 )
 study.stages.add_floquet_stability(
-    stage_id="stability",
-    orbit_stage_id="orbit",
+    stage_id="larmor_stability",
+    orbit_stage_id="larmor_orbit",
     hill_harmonics=3,
     num_exponents=2,
 )
@@ -123,15 +149,24 @@ Keep the stages in the order shown.
 (floquet-stability-problem-ir)=
 ## ProblemIR
 
-The stage lowers to `StudyIR::FloquetStability`. It stores the source stage ID, selected orbit method, arc-point selection, modulation vectors, and spectral controls.
+The Larmor example above produces this `study` payload for the second
+stage. The pipeline stores `stage_id` separately. For a finite harmonic-balance
+source at zero modulation, the serializer omits `orbit_method`. A travelling
+wave or a request with nonzero modulation records it explicitly.
 
-| Python value | ProblemIR destination |
-| --- | --- |
-| `orbit_stage_id` | `study.orbit_stage_id` |
-| `arc_step_selector` | `study.arc_step_selector` |
-| `modulation_q_grid` | `study.modulation_q_grid` |
-| `hill_harmonics`, `num_exponents` | Floquet truncation and output count |
-| `goldstone_multiplier_tol` | Neutral-mode check for autonomous zero-$Q$ cases |
+```json
+{
+  "kind": "floquet_stability",
+  "dynamics": {"kind": "llg", "gyromagnetic_ratio": 221100.0, "integrator": "auto", "fixed_timestep": null},
+  "orbit_stage_id": "larmor_orbit",
+  "arc_step_selector": "last",
+  "modulation_q_grid": [[0.0, 0.0, 0.0]],
+  "hill_harmonics": 3,
+  "num_exponents": 2,
+  "goldstone_multiplier_tol": 1e-6,
+  "sampling": {"outputs": []}
+}
+```
 
 (floquet-stability-round-trip-and-failure-semantics)=
 ## Request and error handling
@@ -139,7 +174,11 @@ The stage lowers to `StudyIR::FloquetStability`. It stores the source stage ID, 
 The requested intent names the source orbit, continuation points and modulation
 vectors. The resolved execution uses the accepted orbit from that stage. A missing
 or later source stage causes validation errors. Unsupported combinations include
-modulation along a nonperiodic axis of a 3D sample.
+modulation along a nonperiodic axis of a 3D sample. For a 2C source the
+planner reuses the accepted FEM plan. The runner binds the spectrum to
+the selected point's signed current, frequency and saved magnetization
+samples. Check `source_point_index`, `source_current_density_a_per_m2` and
+`source_phase_samples_sha256` in `artifacts/floquet_stability/spectra.jsonl`.
 
 (floquet-stability-implementation-mapping)=
 ## How the solver computes the result
@@ -161,16 +200,37 @@ pairs each exponent with the multiplier over one period.
 (floquet-stability-validation)=
 ## Checking the result
 
-For an autonomous orbit at zero modulation, shifting the time origin gives a
-neutral perturbation. Look for its multiplier near one. A driven orbit has a fixed
-RF phase, so the same check does not apply. Increase `hill_harmonics` and refine
-the orbit independently before interpreting a multiplier close to the unit circle.
+**Autonomous orbit at zero modulation.** Shifting the time origin gives
+a neutral perturbation. The solver checks the phase tangent against the
+variational equation. A multiplier close to one can belong to a different
+mode, and a short output list can omit the phase mode. Identify the phase
+direction before interpreting transverse growth. Near a turning point of
+a DC branch, the phase and amplitude directions can coalesce. The solver
+rejects an unresolved pair if the requested list would otherwise substitute
+a more strongly damped mode.
+
+**RF-driven orbit.** The pump fixes the phase. The solver makes no
+Goldstone check for this source. In the rotating-field example in the
+{doc}`Python reference </python-api/studies/nonlinear-orbits>`, the largest
+multiplier magnitudes at points 32, 320 and 460 were approximately 0.9004,
+1.0809 and 0.8897. The middle point has a growing perturbation.
+
+Increase the orbit order and the Hill order independently. At a repeated
+exponent, a change of basis within a degenerate subspace can change
+individual eigenvectors. Compare multiplicities and the subspaces they span.
+For a fixed Bloch sector the solver compares polarizations between
+successive truncations, even when the requested list cuts through a multiplet.
 
 (floquet-stability-limitations)=
 ## Limitations
 
-A growing multiplier establishes instability in that sector. A finite list of
-decaying multipliers leaves uncomputed modes and wave vectors untested.
+A multiplier reliably outside the unit circle establishes linear instability
+in its sector. A perturbation can also grow transiently while all multipliers
+remain inside the unit circle. A finite list of decaying modes leaves other
+modes and wave vectors untested.
+The dense CPU solver limits the refined Hill matrix to 512 complex degrees
+of freedom. It also checks the cost of the field evaluations before solving.
+A request can satisfy the Python argument ranges and still exceed these limits.
 
 (floquet-stability-scientific-bibliography)=
 ## Scientific bibliography
@@ -185,8 +245,17 @@ decaying multipliers leaves uncomputed modes and wave vectors untested.
 | `packages/fullmag-py/src/fullmag/world.py` | `add_floquet_stability` | Validates an earlier orbit stage and authors the public Floquet stage. |
 | `crates/fullmag-plan/src/lib.rs` | `plan` | Checks FEM CPU P1 execution requirements and periodic modulation axes. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `solve_floquet_hill` | Assembles and solves the Floquet-Hill variational problem. |
+| `packages/fullmag-py/src/fullmag/model/study.py` | `class FloquetStability` | Lowers the selected source, points and modulation vectors to ProblemIR. |
+| `crates/fullmag-plan/src/lib.rs` | `plan_floquet_stability_from_auto_oscillator_source` | Checks the accepted finite DC plan and single zero sector. |
+| `crates/fullmag-runner/src/floquet_orbit_source.rs` | `open_branch` | Validates the accepted points and loads the signed current and sample hash. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `minimum_cost_spectrum_matching` | Matches leading modes and compares degenerate Bloch subspaces. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `auto_oscillator_checks_full_llgs_before_linearizing` | Checks the DC torque derivative and the coalescence of phase and amplitude. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool periodic_cell_refinement_preserves_polarization_under_time_rescaling` | Tests polarization matching for slow and fast driven orbits. |
+| `examples/fem_floquet_frc_stability.py` | `study` | Selects the three points in the rotating-field example. |
+| `examples/validation/check_fem_forced_2b_bloch_demag.py` | `check_bloch_demag` | Compares the four Bloch sectors with direct integration over one period. |
 
 ## Related pages
 
 - {doc}`nonlinear-orbits` describes the conservative orbit stage.
 - {doc}`/numerical-methods/frequency-domain/nonlinear-frequency-response` describes the driven orbit stage.
+- {doc}`/python-api/studies/nonlinear-orbits` shows how to set up a DC oscillator and inspect its output.

@@ -74,6 +74,7 @@ const fidelityHelp = {
   verified: "Wykonawca potwierdził zgodność warunków eksperymentu.",
   warning: "W raporcie są ostrzeżenia. Sprawdź warunki wykonania prób.",
   diverged: "Warunki eksperymentu różnią się. Porównanie jest zablokowane.",
+  blocked_by_fidelity: "Porównanie fizyki zablokowane przez brak zgodności warunków eksperymentu.",
   not_applicable: "Dla tej kampanii nie oceniono zgodności warunków.",
 };
 

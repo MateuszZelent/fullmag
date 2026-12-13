@@ -48,6 +48,13 @@ const ASSERTION_LABELS: Record<AssertionKind, string> = {
   "solver.completed": "Zakończenie obliczeń · solver.completed",
   "numeric.close": "Porównanie ze wzorcem · numeric.close",
   "parity.close": "Parytet wyników · parity.close",
+  "series.close": "Zgodność trajektorii czasowej · series.close",
+  "field3d.close": "Porównanie przestrzenne pól 3D (OVF 2.0 ↔ Zarr) · field3d.close",
+  "convergence.order": "Obserwowany rząd zbieżności · convergence.order",
+  "spectrum.peaks": "Położenie i szerokość pików widmowych FMR · spectrum.peaks",
+  "hysteresis.metrics": "Koercja i remanencja pętli histerezy · hysteresis.metrics",
+  "stochastic.ensemble": "Zgodność statystyczna zespołu termicznego · stochastic.ensemble",
+  "perf.regression": "Budżet wydajności kroku i pamięci VRAM · perf.regression",
 };
 
 function nextFreeIndex(prefix: string, ids: string[]): number {

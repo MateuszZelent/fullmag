@@ -85,6 +85,20 @@
       ]
     },
     {
+      "id": "floquet-shift-recovery",
+      "symbols": [
+        "hill-bloch-matrix",
+        "hill-separated-vector",
+        "hill-unshifted-mu",
+        "hill-rayleigh-mu"
+      ],
+      "sources": [
+        "signed-q-realification",
+        "hill-shift-recovery",
+        "test-signed-q-realification"
+      ]
+    },
+    {
       "id": "floquet-tw-sidebands",
       "symbols": [
         "delta",
@@ -210,6 +224,7 @@
         "periodic-orbit-demag",
         "fem-orbit-field",
         "test-periodic-p2-demag",
+        "test-forced-bloch-demag-abi",
         "periodic-gamma-demag",
         "gamma-fresh-solve"
       ]
@@ -465,6 +480,30 @@
       "id": "mu",
       "latex": "$\\mu$",
       "meaning": "Wykładnik Floqueta.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hill-bloch-matrix",
+      "latex": "$L_Q$",
+      "meaning": "Macierz Hilla przed przesunięciem widma dla danego wektora Blocha.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hill-separated-vector",
+      "latex": "$\\mathbf v$",
+      "meaning": "Zespolony wektor własny w pierwotnych współrzędnych harmonicznych.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "hill-unshifted-mu",
+      "latex": "$\\widetilde\\mu$",
+      "meaning": "Wykładnik po odjęciu przesunięcia rozdzielającego sprzężone widma.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hill-rayleigh-mu",
+      "latex": "$\\mu_{\\rm R}$",
+      "meaning": "Wykładnik obliczony ilorazem Rayleigha na pierwotnej macierzy.",
       "si_unit": "$\\mathrm{s^{-1}}$"
     },
     {
@@ -1202,16 +1241,46 @@
       "responsibility": "Buduje model referencyjny 2B, zaczyna PALC przy 13,9 GHz i wybiera indeks punktu zero dla Floqueta."
     },
     {
+      "id": "forced-2b-small-q-regression",
+      "path": "packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py",
+      "symbol": "test_checker_distinguishes_near_gamma_bloch_sectors",
+      "responsibility": "Odrzuca podmianę widma między Γ a małym Q, odwrócenie znaku Q oraz użycie samego Poissona z Γ."
+    },
+    {
       "id": "forced-2b-demag-checker-regression",
       "path": "packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py",
       "symbol": "test_checker_rejects_the_three_audited_demag_operator_scale_mutations",
       "responsibility": "Odrzuca skale demagnetyzacji 0, -1 i 2 oraz odchylenie częstotliwości przypiętego punktu źródłowego."
     },
     {
+      "id": "test-forced-bloch-demag-abi",
+      "path": "backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp",
+      "symbol": "void test_periodic_demag_branch_spectra",
+      "responsibility": "Wyznacza gałąź PALC z pełnego LLG i porównuje widma czterech sektorów z monodromią."
+    },
+    {
+      "id": "export-forced-bloch-demag",
+      "path": "examples/validation/export_fem_forced_2b_fixture.py",
+      "symbol": "render_fixture",
+      "responsibility": "Sprawdza siatkę, domknięcie orbity i monodromię przed zapisaniem danych testu ABI."
+    },
+    {
+      "id": "test-forced-bloch-demag-ci",
+      "path": "scripts/ci/run_fem_positive_mass_contract.py",
+      "symbol": "CONTRACT_PROFILES",
+      "responsibility": "Dołącza test ABI wymuszonej orbity do profilu MFEM/SLEPc i wymaga potwierdzenia po sprawdzeniu wszystkich sektorów."
+    },
+    {
       "id": "test-periodic-p2-demag",
       "path": "backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp",
       "symbol": "void test_periodic_demag_weak_form",
       "responsibility": "Sprawdza przyrost pola P1 i P2 z dokładnych całek elementowych dla Γ, małego Q i obu znaków Q."
+    },
+    {
+      "id": "hill-shift-recovery",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "void refine_separated_exponent",
+      "responsibility": "Koryguje wykładnik na nieprzesuniętej macierzy Hilla i ponownie sprawdza względne residuum."
     },
     {
       "id": "signed-q-realification",
@@ -1223,7 +1292,7 @@
       "id": "test-signed-q-realification",
       "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
       "symbol": "near_gamma_preserves_signed_complex_bloch_exponents",
-      "responsibility": "Sprawdza oba wykładniki dla analitycznego zespolonego pola przy małych dodatnich i ujemnych Q."
+      "responsibility": "Sprawdza obie kołowe polaryzacje przy małych dodatnich i ujemnych Q, także po dołączeniu niezależnego szybkiego spinu."
     },
     {
       "id": "orbit-point-sample-digest",

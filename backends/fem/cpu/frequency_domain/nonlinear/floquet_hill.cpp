@@ -1749,10 +1749,14 @@ double hill_residual_norm(
     const std::vector<Complex> &matrix,
     std::size_t dimension,
     const std::vector<Complex> &vector,
-    Complex eigenvalue)
+    Complex eigenvalue,
+    std::vector<Complex> *unshifted_action = nullptr)
 {
     if (matrix.size() != dimension * dimension || vector.size() != dimension) {
         return std::numeric_limits<double>::infinity();
+    }
+    if (unshifted_action != nullptr) {
+        unshifted_action->resize(dimension);
     }
     long double residual_squared = 0.0L;
     for (std::size_t row = 0u; row < dimension; ++row) {
@@ -1760,10 +1764,26 @@ double hill_residual_norm(
         for (std::size_t column = 0u; column < dimension; ++column) {
             action += matrix[row * dimension + column] * vector[column];
         }
+        if (unshifted_action != nullptr) {
+            (*unshifted_action)[row] = action;
+        }
         const Complex residual = action - eigenvalue * vector[row];
         residual_squared += static_cast<long double>(std::norm(residual));
     }
     return std::sqrt(static_cast<double>(residual_squared));
+}
+
+double normalized_hill_residual(
+    double residual_norm,
+    double matrix_norm,
+    double length,
+    Complex eigenvalue) noexcept
+{
+    const double scale = matrix_norm * length + std::abs(eigenvalue) * length;
+    if (!std::isfinite(scale)) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return residual_norm / std::max(scale, std::numeric_limits<double>::min());
 }
 
 double hill_relative_residual(
@@ -1771,12 +1791,12 @@ double hill_relative_residual(
     double matrix_norm,
     std::size_t dimension,
     const std::vector<Complex> &vector,
-    Complex eigenvalue)
+    Complex eigenvalue,
+    std::vector<Complex> *unshifted_action = nullptr)
 {
-    const double residual_norm = hill_residual_norm(matrix, dimension, vector, eigenvalue);
-    const double length = vector_norm(vector);
-    const double denominator = matrix_norm * length + std::abs(eigenvalue) * length;
-    return residual_norm / std::max(denominator, std::numeric_limits<double>::min());
+    const double residual_norm = hill_residual_norm(
+        matrix, dimension, vector, eigenvalue, unshifted_action);
+    return normalized_hill_residual(residual_norm, matrix_norm, vector_norm(vector), eigenvalue);
 }
 
 double outer_harmonic_fraction(
@@ -2186,6 +2206,40 @@ void recover_isolated_phase_line(
     *match = std::move(phase);
 }
 
+// Separate the two realification channels with a large imaginary shift,
+// then recover the slow frequency on the unshifted operator. The original
+// EPS pair must already have passed the residual and projection checks.
+void refine_separated_exponent(
+    const std::vector<Complex> &action,
+    const std::vector<Complex> &vector,
+    double length,
+    double matrix_norm,
+    Complex &eigenvalue,
+    double &relative_residual) noexcept
+{
+    Complex correction{};
+    for (std::size_t i = 0u; i < vector.size(); ++i) {
+        correction += std::conj(vector[i]) * (action[i] - eigenvalue * vector[i]);
+    }
+    const Complex proposed = eigenvalue + correction / (length * length);
+    if (!std::isfinite(proposed.real()) || !std::isfinite(proposed.imag())) {
+        return;
+    }
+
+    // Reuse L*v. A smaller absolute residual in exact arithmetic does not
+    // guarantee a smaller measured relative residual for a non-normal L.
+    long double squared = 0.0L;
+    for (std::size_t i = 0u; i < vector.size(); ++i) {
+        squared += std::norm(action[i] - proposed * vector[i]);
+    }
+    const double refined = normalized_hill_residual(
+        std::sqrt(static_cast<double>(squared)), matrix_norm, length, proposed);
+    if (std::isfinite(refined) && refined <= relative_residual) {
+        eigenvalue = proposed;
+        relative_residual = refined;
+    }
+}
+
 FloquetHillStatus solve_dense_spectrum(
     const std::vector<Complex> &hill_matrix,
     std::size_t complex_dimension,
@@ -2373,6 +2427,7 @@ FloquetHillStatus solve_dense_spectrum(
     };
     const double spectral_tolerance = kRelativeSpectralTolerance * omega;
     std::size_t realified_phase_count = 0u;
+    std::vector<Complex> unshifted_action;
     for (PetscInt index = 0; index < converged; ++index) {
         if (interrupted(problem)) {
             error = "Floquet-Hill solve interrupted while extracting dense EPS eigenpairs";
@@ -2396,8 +2451,7 @@ FloquetHillStatus solve_dense_spectrum(
                 continue;
             }
         }
-        const Complex eigenvalue(
-            static_cast<double>(PetscRealPart(kr)), eigen_imag - separation);
+        Complex eigenvalue(static_cast<double>(PetscRealPart(kr)), eigen_imag - separation);
         const PetscScalar *real_values = nullptr;
         const PetscScalar *imag_values = nullptr;
         if (VecGetArrayRead(resources.eigenvector_real, &real_values) != PETSC_SUCCESS ||
@@ -2478,7 +2532,8 @@ FloquetHillStatus solve_dense_spectrum(
         double minus_residual = std::numeric_limits<double>::infinity();
         if (plus_norm > projection_floor) {
             plus_residual = hill_relative_residual(
-                hill_matrix, matrix_norm, complex_dimension, mode_plus, eigenvalue);
+                hill_matrix, matrix_norm, complex_dimension, mode_plus, eigenvalue,
+                split_channels ? &unshifted_action : nullptr);
         }
         if (!split_channels && minus_norm > projection_floor) {
             minus_residual = hill_relative_residual(
@@ -2527,6 +2582,8 @@ FloquetHillStatus solve_dense_spectrum(
                 error = diagnostic;
                 return FloquetHillStatus::residual_rejected;
             }
+            refine_separated_exponent(unshifted_action, mode_plus, plus_norm, matrix_norm,
+                                      eigenvalue, plus_residual);
             append_projected_candidate(std::move(mode_plus), plus_norm, plus_residual);
             continue;
         }

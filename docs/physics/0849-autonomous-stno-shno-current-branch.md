@@ -698,6 +698,26 @@ przez cały okres. W każdym przypadku utrzymuje stały prąd danego punktu.
 mnożnika fazowego od jedności nie przekroczyła $4{,}99\cdot10^{-12}$
 przy wymaganej tolerancji $10^{-6}$.
 
+Przed porównaniem z niezależnym widmem sprawdzamy, czy każde
+widmo dotyczy zamówionego etapu, siatki, liczby wykładników
+i obcięcia harmonicznego. Pasmo Hilla musi obejmować harmoniczne
+orbity, a liczba zapisanych faz musi odpowiadać żądaniu. W manifeście
+autonomicznej orbity obie kwadratury RF są zerowe i nie ma zadanej
+fazy pompy. Wspólna [kontrola Hilla](0844-fem-periodic-orbit-floquet-stability.md)
+wyznacza liczbę faz operatora z liczby zapisanych próbek i z wyższego
+obcięcia. Odrzuca ujemne błędy oraz niespójne liczniki wywołań pola.
+Odległość mnożnika fazowego od jedności musi spełniać również
+tolerancję podaną w żądaniu.
+
+Znak w polu `leading_exponent_sign` opisuje największą część
+rzeczywistą wśród zapisanych wykładników, łącznie z kierunkiem
+przesunięcia czasu. Skrypt odtwarza rozdzielczość tego znaku z częstości
+orbity oraz błędów rozwiązania. Na stabilnym cyklu wiodący wykładnik
+może być oznaczony jako `near_neutral`, podczas gdy zaburzenia
+poprzeczne zanikają. Do sprawdzenia wzrostu poprzecznego usuwamy
+tylko jeden mnożnik fazowy. Zmiana samego znaku w zapisie przy
+niezmienionych wykładnikach powoduje odrzucenie wyniku.
+
 Na gałęzi CPP po odjęciu jednego izolowanego kierunku fazy promień
 poprzeczny rośnie od 0,985849720 do 1,020067120.
 Między punktami 6 i 7 przechodzi z 0,998822402 do 1,000704097.
@@ -832,3 +852,5 @@ po pełnej korekcie natywnej.
 | torque-direction | backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp + relative_radial_torque | Wyznacza względną składową radialną po przeskalowaniu momentu prądowego. | FEM CPU | §2.2 i §2.5 |
 | tiny-radial-test | packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py + test_stationary_spin_cannot_hide_a_tiny_radial_torque | Sprawdza odrzucenie małego momentu radialnego na nieruchomym spinie. | Python CPU | §2.2 i §2.5 |
 | native-2c-floquet-check | examples/validation/check_fem_autonomous_2c_floquet.py + check_2c_floquet | Wiąże widma z zatwierdzonymi punktami LLGS, porównuje zespolone mnożniki i wykrywa zmianę znaku wzrostu poprzecznego. | FEM CPU | kwalifikacja §8.8 |
+| native-2c-certificate | examples/validation/check_fem_autonomous_2c_floquet.py + check_2c_hill_certificate | Porównuje certyfikat Hilla z żądaniem i sprawdza znak wiodącego wykładnika przed porównaniem z niezależnym widmem. | FEM CPU | kwalifikacja §8.8 |
+| native-2c-certificate-test | packages/fullmag-py/tests/test_fem_autonomous_2c_floquet_checker.py + test_rejects_inconsistent_2c_hill_certificate | Wykrywa zmianę znaku, rozdzielczości, residuów, siatki faz i parametrów żądania przy niezmienionym widmie. | FEM CPU | kwalifikacja §8.8 |

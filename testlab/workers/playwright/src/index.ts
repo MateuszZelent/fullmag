@@ -321,11 +321,12 @@ export const test = base.extend<{ lab: LabFixture }>({
           );
         }
 
-        currentStepLabel = assertion.step_id;
+        const stepLabel = assertion.step_id ?? "solve";
+        currentStepLabel = stepLabel;
         currentActionLabel = `Sprawdzanie asercji ${assertion.assertion_id} (${assertion.kind})`;
         appendLiveAction({
-          step: assertion.step_id,
-          action: `[${assertion.step_id}] Sprawdzanie asercji ${assertion.assertion_id} (${assertion.kind})...`,
+          step: stepLabel,
+          action: `[${stepLabel}] Sprawdzanie asercji ${assertion.assertion_id} (${assertion.kind})...`,
           stream: "step",
         });
 

@@ -1,8 +1,8 @@
 {
   "document": {
     "path": "public_docs/site/python-api/studies/nonlinear-orbits.md",
-    "reviewed_revision": "eba164348cbbba34bd65b6484a5f83444b19bffc",
-    "source_of_truth": "docs/physics/0842-conservative-nonlinear-spin-wave-eigenmodes.md, docs/physics/0843-driven-nonlinear-frequency-response-frc.md, docs/physics/0844-fem-periodic-orbit-floquet-stability.md"
+    "reviewed_revision": "71853432fd0d06aba2434a23b32d43184d7597f8",
+    "source_of_truth": "docs/physics/0842-conservative-nonlinear-spin-wave-eigenmodes.md, docs/physics/0843-driven-nonlinear-frequency-response-frc.md, docs/physics/0844-fem-periodic-orbit-floquet-stability.md, docs/physics/0849-autonomous-stno-shno-current-branch.md"
   },
   "backend_matrix": [
     {
@@ -73,6 +73,24 @@
       ]
     },
     {
+      "id": "eq-nonlinear-dc-llgs",
+      "symbols": [
+        "omega_drive",
+        "tau_phase",
+        "m",
+        "gamma0",
+        "alpha",
+        "H_fields",
+        "current_dc",
+        "torque_dc"
+      ],
+      "sources": [
+        "dc_solve",
+        "dc_check",
+        "dc_torque"
+      ]
+    },
+    {
       "id": "eq-nonlinear-floquet",
       "symbols": [
         "eta",
@@ -84,7 +102,9 @@
         "rho"
       ],
       "sources": [
-        "floquet"
+        "floquet",
+        "dc_spectrum",
+        "dc_verify"
       ]
     }
   ],
@@ -136,6 +156,18 @@
       "latex": "$f$, $f_{\\mathrm{start}}$, $f_{\\mathrm{stop}}$",
       "meaning": "Drive frequency and continuation endpoints",
       "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "current_dc",
+      "latex": "$J_{\\mathrm{dc}}$",
+      "meaning": "Signed DC current density",
+      "si_unit": "$\\mathrm{A\\,m^{-2}}$"
+    },
+    {
+      "id": "torque_dc",
+      "latex": "$\\boldsymbol\\tau_J$",
+      "meaning": "Contribution of the spin torque to the magnetization rate after Gilbert conversion",
+      "si_unit": "$\\mathrm{s^{-1}}$"
     },
     {
       "id": "omega_drive",
@@ -252,6 +284,78 @@
       "path": "crates/fullmag-runner/src/autosave_zarr.rs",
       "symbol": "write_json_atomic",
       "responsibility": "Writes result metadata atomically."
+    },
+    {
+      "id": "dc_builder",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_nonlinear_auto_oscillator",
+      "responsibility": "Authors a single current or a two-anchor branch."
+    },
+    {
+      "id": "dc_model",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class NonlinearAutoOscillator",
+      "responsibility": "Validates signed anchors and serializes the DC regime."
+    },
+    {
+      "id": "dc_source",
+      "path": "crates/fullmag-plan/src/spin_torque.rs",
+      "symbol": "validate_auto_oscillator_torque_source",
+      "responsibility": "Binds the first signed current to one CPP or SOT module."
+    },
+    {
+      "id": "dc_solve",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp",
+      "symbol": "solve_autonomous_orbit_at_current",
+      "responsibility": "Solves for the periodic orbit and frequency at fixed current."
+    },
+    {
+      "id": "dc_check",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp",
+      "symbol": "materialize_and_certify",
+      "responsibility": "Checks the full LLGS residual, tangency, fundamental period and power balance."
+    },
+    {
+      "id": "dc_torque",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
+      "symbol": "evaluate_current_torque_batch",
+      "responsibility": "Evaluates the signed CPP or SOT contribution for each phase."
+    },
+    {
+      "id": "dc_files",
+      "path": "crates/fullmag-runner/src/autonomous_orbit.rs",
+      "symbol": "publish_point",
+      "responsibility": "Writes accepted points and phase-sample hashes."
+    },
+    {
+      "id": "dc_plan",
+      "path": "crates/fullmag-plan/src/lib.rs",
+      "symbol": "plan_floquet_stability_from_auto_oscillator_source",
+      "responsibility": "Reuses the source plan for one zero modulation vector."
+    },
+    {
+      "id": "dc_spectrum",
+      "path": "crates/fullmag-runner/src/floquet_orbit_source.rs",
+      "symbol": "open_branch",
+      "responsibility": "Loads each selected orbit with its signed current and sample hash."
+    },
+    {
+      "id": "sot_run",
+      "path": "examples/validation/fem_autonomous_2c_sot.py",
+      "symbol": "study",
+      "responsibility": "Sets the signed current and a detuned initial frequency."
+    },
+    {
+      "id": "dc_verify",
+      "path": "examples/validation/check_fem_autonomous_2c_floquet.py",
+      "symbol": "check_2c_floquet",
+      "responsibility": "Compares the multipliers against an independent period calculation."
+    },
+    {
+      "id": "dc_source_test",
+      "path": "packages/fullmag-py/tests/test_nonlinear_dispersion_stage.py",
+      "symbol": "test_auto_oscillator_can_be_a_single_q_zero_floquet_source",
+      "responsibility": "Checks the Floquet source method and zero modulation for a DC oscillator."
     }
   ],
   "public_api": {
@@ -497,13 +601,153 @@
         "problem_ir": "`study.llg_residual_rtol`"
       },
       {
+        "python": "`add_nonlinear_auto_oscillator.stage_id`",
+        "type": "`str | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Non-empty when supplied",
+        "meaning": "Identifier for the DC orbit stage",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`pipeline.stages[*].stage_id`"
+      },
+      {
+        "python": "`add_nonlinear_auto_oscillator.current_density_a_per_m2`",
+        "type": "`float`",
+        "default": "required",
+        "si_unit": "$\\mathrm{A\\,m^{-2}}$",
+        "validation": "Finite, nonzero and consistent with the DC torque",
+        "meaning": "Signed current density of the first orbit",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.auto_oscillator.current_density_a_per_m2`"
+      },
+      {
+        "python": "`add_nonlinear_auto_oscillator.seed_angle_rad`",
+        "type": "`float`",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad}$",
+        "validation": "Finite and strictly between zero and $\\pi$",
+        "meaning": "Initial cone angle of the first orbit",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.seed_angle_rad`"
+      },
+      {
+        "python": "`add_nonlinear_auto_oscillator.frequency_seed_rad_s`",
+        "type": "`float`",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
+        "validation": "Finite and positive",
+        "meaning": "First angular-frequency guess",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.frequency_seed_rad_s`"
+      },
+      {
+        "python": "`add_nonlinear_auto_oscillator.second_current_density_a_per_m2`",
+        "type": "`float | None`",
+        "default": "`None`",
+        "si_unit": "$\\mathrm{A\\,m^{-2}}$",
+        "validation": "Finite, nonzero and distinct from the first value with the same sign",
+        "meaning": "Current density at the second anchor",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.auto_oscillator.second_current_density_a_per_m2`"
+      },
+      {
+        "python": "`add_nonlinear_auto_oscillator.second_seed_angle_rad`",
+        "type": "`float | None`",
+        "default": "`None`",
+        "si_unit": "$\\mathrm{rad}$",
+        "validation": "Finite and strictly between zero and $\\pi$",
+        "meaning": "Initial cone angle for the second anchor",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.auto_oscillator.second_seed_angle_rad`"
+      },
+      {
+        "python": "`add_nonlinear_auto_oscillator.second_frequency_seed_rad_s`",
+        "type": "`float | None`",
+        "default": "`None`",
+        "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
+        "validation": "Finite and positive",
+        "meaning": "Second angular-frequency guess",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.auto_oscillator.second_frequency_seed_rad_s`"
+      },
+      {
+        "python": "`add_nonlinear_auto_oscillator.continuation`",
+        "type": "`PalcContinuationPolicy | Mapping | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Supply with all three second-anchor inputs or omit all four",
+        "meaning": "Policy for continuation after the two anchors",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.auto_oscillator.continuation`"
+      },
+      {
+        "python": "`add_nonlinear_auto_oscillator.harmonics`",
+        "type": "`int`",
+        "default": "`8`",
+        "si_unit": "$1$",
+        "validation": "Positive integer within the grid limits",
+        "meaning": "Orbit Fourier order $K$",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.harmonics`"
+      },
+      {
+        "python": "`add_nonlinear_auto_oscillator.phase_samples`",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Integer at least $4K+1$ when supplied",
+        "meaning": "Projection grid size",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.phase_samples`"
+      },
+      {
+        "python": "`add_nonlinear_auto_oscillator.validation_samples`",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Integer at least twice the projection count plus one",
+        "meaning": "Independent grid size for the LLGS and power checks",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.validation_samples`"
+      },
+      {
+        "python": "`add_nonlinear_auto_oscillator.output_phase_count`",
+        "type": "`int`",
+        "default": "`64`",
+        "si_unit": "$1$",
+        "validation": "Integer at least $2K+1$",
+        "meaning": "Number of saved magnetization samples per period",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.output_phase_count`"
+      },
+      {
+        "python": "`add_nonlinear_auto_oscillator.llg_residual_rtol`",
+        "type": "`float`",
+        "default": "`1e-8`",
+        "si_unit": "$1$",
+        "validation": "Finite and strictly between zero and one",
+        "meaning": "Relative tolerance on the full LLGS residual",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.llg_residual_rtol`"
+      },
+      {
+        "python": "`add_nonlinear_auto_oscillator.power_balance_rtol`",
+        "type": "`float`",
+        "default": "`1e-6`",
+        "si_unit": "$1$",
+        "validation": "Finite and strictly between zero and one",
+        "meaning": "Relative tolerance on the period-averaged power imbalance",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.auto_oscillator.power_balance_rtol`"
+      },
+      {
         "python": "`add_floquet_stability.orbit_stage_id`",
         "type": "`str`",
         "default": "required",
         "si_unit": "$1$",
-        "validation": "Non-empty ID of an earlier conservative or driven orbit stage",
-        "meaning": "Earlier conservative or driven orbit to analyze",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "validation": "ID of an earlier conservative, RF-driven or autonomous current-driven orbit",
+        "meaning": "Source of the accepted orbit samples",
+        "backend_support": "FEM CPU FP64",
         "problem_ir": "`study.orbit_stage_id`"
       },
       {
@@ -511,29 +755,29 @@
         "type": "`\"last\" | \"all\" | Sequence[int]`",
         "default": "`\"last\"`",
         "si_unit": "$1$",
-        "validation": "Non-empty, distinct, ascending non-negative integer indices",
-        "meaning": "Continuation point or points to analyze",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "validation": "Use a named selection or a non-empty, strictly increasing list of valid zero-based u64 indices",
+        "meaning": "Accepted points to analyze in branch order",
+        "backend_support": "FEM CPU FP64",
         "problem_ir": "`study.arc_step_selector`"
       },
       {
         "python": "`add_floquet_stability.modulation_q_grid`",
         "type": "`Sequence[Sequence[float]]`",
-        "default": "`[(0, 0, 0)]`",
+        "default": "`((0.0, 0.0, 0.0),)`",
         "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
-        "validation": "Non-empty list of finite three-vectors, in rad/m",
-        "meaning": "Bloch modulation vectors for stability analysis",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "validation": "Distinct finite three-vectors, at least one. For a DC oscillator use only the zero vector",
+        "meaning": "Spatial Bloch sectors",
+        "backend_support": "FEM CPU FP64",
         "problem_ir": "`study.modulation_q_grid`"
       },
       {
         "python": "`add_floquet_stability.hill_harmonics`",
-        "type": "`int`",
-        "default": "`5`",
+        "type": "`int | None`",
+        "default": "`None`",
         "si_unit": "$1$",
-        "validation": "Integer in $[1,31]$",
-        "meaning": "Fourier-Hill truncation order",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "validation": "Resolved order in $[1,31]$ covering the source harmonics and supported by its saved phases",
+        "meaning": "Fourier order of the perturbation",
+        "backend_support": "FEM CPU FP64",
         "problem_ir": "`study.hill_harmonics`"
       },
       {
@@ -541,19 +785,19 @@
         "type": "`int`",
         "default": "`12`",
         "si_unit": "$1$",
-        "validation": "Integer in $[1,256]$",
-        "meaning": "Number of Floquet exponents requested",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "validation": "Integer in $[1,256]$, at most the active tangent dimension for the solve",
+        "meaning": "Number of leading exponents to return",
+        "backend_support": "FEM CPU FP64",
         "problem_ir": "`study.num_exponents`"
       },
       {
         "python": "`add_floquet_stability.goldstone_multiplier_tol`",
         "type": "`float`",
-        "default": "`1\\times10^{-6}`",
+        "default": "`1e-6`",
         "si_unit": "$1$",
         "validation": "Finite and $0<r\\le10^{-2}$",
-        "meaning": "Tolerance for identifying neutral multipliers",
-        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "meaning": "Tolerance for the autonomous phase multiplier at zero modulation",
+        "backend_support": "FEM CPU FP64",
         "problem_ir": "`study.goldstone_multiplier_tol`"
       },
       {
@@ -592,7 +836,7 @@
         "default": "`160`",
         "si_unit": "$1$",
         "validation": "Integer in `[1,10000]`",
-        "meaning": "Maximum continuation steps",
+        "meaning": "Maximum RF steps or required DC corrections",
         "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
         "problem_ir": "`study.driven_response.continuation.max_steps`"
       },

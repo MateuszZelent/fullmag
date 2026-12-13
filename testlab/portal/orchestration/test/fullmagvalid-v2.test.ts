@@ -606,6 +606,7 @@ describe("FullMagValid v2: Graduated Evidence Tiers, Regression Summary & CI Ing
           evidence_tier: "runtime_solver",
           execution_adapter: "fullmag_solver",
           requested_lane: "fdm_cpu",
+          entrypoint_source: "import fullmag as fm\nstudy = fm.study('strict_fdm_solver')\n",
           steps: [{ step_id: "s1", action: "Run FDM" }],
           assertions: [
             { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
@@ -615,6 +616,7 @@ describe("FullMagValid v2: Graduated Evidence Tiers, Regression Summary & CI Ing
               kind: "numeric.close",
               actual: { artifact: "out.json", field: "mx" },
               reference: { field: "mx", source: "sp4" },
+              expected_value: 1,
               unit: "1",
               atol: 1e-3,
               rtol: 1e-3,
@@ -742,6 +744,7 @@ describe("FullMagValid v2: Graduated Evidence Tiers, Regression Summary & CI Ing
           evidence_tier: "runtime_solver",
           execution_adapter: "fullmag_solver",
           requested_lane: "fdm_cpu",
+          entrypoint_source: "import fullmag as fm\nstudy = fm.study('equiv_fdm_solver')\n",
           steps: [{ step_id: "s1", action: "Run FDM" }],
           assertions: [
             { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
