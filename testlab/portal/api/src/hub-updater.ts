@@ -28,10 +28,9 @@ const ACTIVE_STATES = new Set<HubUpdaterState>([
   "swapping",
   "verifying",
 ]);
-// If an updater state file stays stuck in an active state longer than 35 minutes
-// (aligned above the 30-minute Windows Scheduled Task ExecutionTimeLimit), treat it as
-// timed out so the operator is never locked out and auto-update never enters a retry loop.
-const STALE_ACTIVE_STATE_MS = 35 * 60 * 1000;
+// Allow the 60-minute Windows update task plus five minutes of grace.
+// Keep the queued-state check in Open-HubInstallLock on the same deadline.
+const STALE_ACTIVE_STATE_MS = 65 * 60 * 1000;
 
 interface PersistedUpdateStatusFile {
   state?: HubUpdaterState;

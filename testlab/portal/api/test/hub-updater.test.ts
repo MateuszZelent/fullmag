@@ -149,7 +149,7 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       fx.controller.updateSettings({ auto_update_enabled: true, auto_update_only_when_idle: true });
 
       // The portal is already running while install-hub.ps1 still checks HTTPS.
-      // Queuing an update then could leave a phantom request for the next 35 minutes.
+      // Queuing an update then could leave a phantom request until the stale-state timeout.
       const lockFile = path.join(fx.dir, "data", "update.lock");
       mkdirSync(path.dirname(lockFile), { recursive: true });
       writeFileSync(lockFile, JSON.stringify({ operation: "install", pid: process.pid }));
@@ -543,7 +543,9 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
   });
 
   it("prevents infinite retry loops when an active updater run goes stale/timed-out while still allowing manual retry or newer commits", async () => {
-    let clockMs = Date.parse("2026-12-11T10:00:00.000Z");
+    const startedAt = "2026-12-11T09:00:00.000Z";
+    const staleAfterMs = 65 * 60 * 1000;
+    let clockMs = Date.parse(startedAt) + staleAfterMs - 1;
     const fx = createTestHubFixture({ nowMs: () => clockMs });
     try {
       const shaInstalled = "1".repeat(40);
@@ -584,7 +586,7 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
         JSON.stringify({
           state: "backing_up",
           triggered_by: "auto-updater",
-          started_at: "2026-12-11T09:24:00.000Z",
+          started_at: startedAt,
           updated_at: "2026-12-11T09:47:00.000Z",
           finished_at: null,
           target_sha: shaStuck,
@@ -594,7 +596,12 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
         "utf8",
       );
 
-      // 36 minutes since launch, only 13 minutes since the last status update.
+      // Keep the entire 60-minute task window plus its grace period free of duplicate starts.
+      assert.equal(fx.controller.getStatus().updater_state, "backing_up");
+      assert.deepEqual(await fx.controller.maybeAutoUpdate(), { triggered: false, reason: "in_progress" });
+      await assert.rejects(fx.controller.triggerUpdate("admin"), { code: "HUB_UPDATE_IN_PROGRESS" });
+
+      clockMs += 1; // Exactly 65 minutes from launch, even with a more recent phase change.
       const staleSnap = fx.controller.getStatus();
       assert.equal(staleSnap.in_progress, false);
       assert.equal(staleSnap.updater_state, "failed");
@@ -618,7 +625,7 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       assert.equal(fx.triggeredTasks.length, 1);
 
       // Advance clock past stale window again, then land a NEW commit -> auto-update triggers
-      clockMs += 40 * 60 * 1000;
+      clockMs += staleAfterMs;
       fx.store.upsertRemoteRef({
         ref_name: "master",
         ref_kind: "branch",
@@ -640,7 +647,7 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       assert.equal(fx.triggeredTasks.length, 2);
 
       // The app stamp can be written before either readiness probe. It is not a success receipt.
-      clockMs += 40 * 60 * 1000;
+      clockMs += staleAfterMs;
       writeFileSync(
         fx.buildFilePath,
         JSON.stringify({
@@ -719,6 +726,18 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("gives only the Windows updater an hour and keeps backup and firewall tasks at 30 minutes", () => {
+    const installer = readFileSync(new URL("../../../deploy/windows/install-hub.ps1", import.meta.url), "utf8");
+    const lines = installer.replace(/`\r?\n\s*/g, " ").split(/\r?\n/);
+    for (const [name, minutes] of [["Updater", 60], ["Backup", 30], ["WSL-Firewall", 30]] as const) {
+      const registration = lines.find(line => line.startsWith(`Register-ScheduledTask -TaskName "FullMagValid-${name}"`));
+      const settings = registration?.match(/-Settings (\$\w+)/)?.[1];
+      assert.ok(settings, `missing settings for ${name}`);
+      const declaration = lines.find(line => line.startsWith(`${settings} = New-ScheduledTaskSettingsSet `));
+      assert.ok(declaration?.includes(`-ExecutionTimeLimit (New-TimeSpan -Minutes ${minutes})`), name);
     }
   });
 

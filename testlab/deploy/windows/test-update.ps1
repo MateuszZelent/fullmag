@@ -78,7 +78,7 @@ function Save-UpdateStatus([string]$State) { }
 function Write-UpdaterLog([string]$Message) { Write-Host $Message }
 function Get-ScheduledTask([string]$TaskName, [string]$TaskPath) {
     if ($TaskName -eq "FullMagValid-Updater") {
-        return [PSCustomObject]@{ Settings = @{ ExecutionTimeLimit = "PT30M" } }
+        return [PSCustomObject]@{ Settings = @{ ExecutionTimeLimit = $script:updaterLimit } }
     }
     Assert-True ($TaskName -eq "FullMagValid-Server" -and $TaskPath -eq "\") "Unexpected task lookup"
     return [PSCustomObject]@{ Actions = @([PSCustomObject]@{ Arguments = '-File "' + $script:wrapper + '"' }) }
@@ -151,12 +151,24 @@ try {
             if ($_.Exception.Message -notmatch "did not publish") { throw }
         }
     }
-    Confirm-SwapDeadline ([TimeSpan]::FromMinutes(10))
+    # The same 25m18s staging run must stop under the old cap and pass under the new one.
+    $stagingElapsed = [TimeSpan]::Parse("00:25:18")
+    $script:updaterLimit = "PT30M"
+    Confirm-SwapDeadline ([TimeSpan]::FromMinutes(25))
     try {
-        Confirm-SwapDeadline ([TimeSpan]::FromMinutes(29))
-        throw "Started a swap too close to the task deadline"
+        Confirm-SwapDeadline $stagingElapsed
+        throw "Ignored the old task deadline"
     } catch {
-        if ($_.Exception.Message -notmatch "insufficient time") { throw }
+        if ($_.Exception.Message -notmatch "FullMagValid-Updater.*00:30:00.*282 s.*5 min.*60 min") { throw }
+    }
+    $script:updaterLimit = "PT1H"
+    Confirm-SwapDeadline $stagingElapsed
+    Confirm-SwapDeadline ([TimeSpan]::FromMinutes(55))
+    try {
+        Confirm-SwapDeadline ([TimeSpan]::Parse("00:55:01"))
+        throw "Started a swap too close to the new task deadline"
+    } catch {
+        if ($_.Exception.Message -notmatch "FullMagValid-Updater.*01:00:00.*299 s.*5 min") { throw }
     }
 
     $script:wrapper = Join-Path $DataRoot "bin\run-server.ps1"
@@ -247,7 +259,7 @@ try {
             Assert-True ($LASTEXITCODE -eq 0) "The running portal cannot identify the installer"
         } finally { $installLock.Dispose() }
         $statusPath = Join-Path $dataDir "update-status.json"
-        $pending = @{ state="queued"; started_at=[DateTime]::UtcNow.ToString("o") } | ConvertTo-Json
+        $pending = @{ state="queued"; started_at=[DateTime]::UtcNow.AddMinutes(-64).ToString("o") } | ConvertTo-Json
         [IO.File]::WriteAllText($statusPath, $pending)
         try {
             Open-HubInstallLock $DataRoot
@@ -256,6 +268,10 @@ try {
             if ($_.Exception.Message -notmatch "already queued") { throw }
         }
         Assert-True ([IO.File]::ReadAllText($statusPath) -ceq $pending) "Installer changed the queued request"
+        $expired = @{ state="queued"; started_at=[DateTime]::UtcNow.AddMinutes(-66).ToString("o") } | ConvertTo-Json
+        [IO.File]::WriteAllText($statusPath, $expired)
+        $installLock = Open-HubInstallLock $DataRoot
+        $installLock.Dispose()
         [IO.File]::Delete($statusPath)
         function Get-ScheduledTask {
             return [PSCustomObject]@{
