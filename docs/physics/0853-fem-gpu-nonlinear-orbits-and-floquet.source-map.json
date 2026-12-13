@@ -79,7 +79,10 @@
         "gpu-example-cpp-tilted",
         "gpu-example-cpp-demag",
         "gpu-example-sot",
-        "dc-gilbert-kernel"
+        "dc-gilbert-kernel",
+        "dc-palc-input",
+        "dc-palc-probe",
+        "dc-palc-probe-test"
       ]
     },
     {
@@ -1716,6 +1719,24 @@
       "path": "packages/fullmag-py/tests/test_fem_2a_larmor_checker.py",
       "symbol": "test_larmor_replicas_require_both_raw_rates_and_the_opposite_fourier_shift",
       "responsibility": "Kontrola znaków przesunięcia wykładnika i harmonicznej"
+    },
+    {
+      "id": "dc-palc-input",
+      "path": "examples/validation/check_fem_autonomous_2c_fold.py",
+      "symbol": "axial_samples",
+      "responsibility": "Odczyt wszystkich składowych P1 z zaakceptowanych prób CPP"
+    },
+    {
+      "id": "dc-palc-probe",
+      "path": "examples/validation/analyze_fem_2c_preconditioner.py",
+      "symbol": "class RotatingProduct",
+      "responsibility": "Działanie jakobianu bez tworzenia pełnej macierzy i pomiar skuteczności bloków LU przy minimum prądu CPP"
+    },
+    {
+      "id": "dc-palc-probe-test",
+      "path": "packages/fullmag-py/tests/test_fem_2c_preconditioner.py",
+      "symbol": "test_phase_and_current_border_removes_a_simple_fold_kernel",
+      "responsibility": "Kontrola rzędu przy stałym prądzie i po dodaniu warunku siecznej"
     }
   ],
   "public_api": {

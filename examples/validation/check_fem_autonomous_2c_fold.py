@@ -9,6 +9,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 from scipy.linalg import expm
@@ -234,8 +235,16 @@ def check_phase_sections(samples, volume):
     return error
 
 
-def solve_fold(folder, *, expected_device="cpu"):
-    """Read only validated source data. Keep the two sampled observations separate."""
+class AxialSamples(NamedTuple):
+    cell: RotatingCell
+    states: list
+    bracket: dict
+    hill: dict
+    phase_error: float
+
+
+def axial_samples(folder, *, expected_device="cpu"):
+    """Return validated nodal seeds shared by the fold and conditioning probes."""
     source = llgs.check_autonomous_2c(folder, expected_device=expected_device)
     require(source["stage"] == "cpp_branch", "expected the axial CPP branch")
     hill = check_2c_floquet(folder, check_source=False, expected_device=expected_device)
@@ -271,15 +280,24 @@ def solve_fold(folder, *, expected_device="cpu"):
         require(max(abs(cell.residual(y, j))) < 1e-8, "branch seed is not a rotation")
         return y, j
 
+    states = [read(i) for i in range(len(records))]
+    return AxialSamples(cell, states, bracket, hill, phase_error)
+
+
+def solve_fold(folder, *, expected_device="cpu"):
+    """Read only validated source data. Keep the two sampled observations separate."""
+    cell, states, bracket, hill, phase_error = axial_samples(folder, expected_device=expected_device)
+    lo, hi = hill["crossings"][0]
+    _, turn, right = bracket["point_indices"]
     solutions, trials = [], []
     for i, k in ((lo, hi), (lo - 1, right), (turn, right)):
-        value, report = cell.correct(read(i), read(k))
+        value, report = cell.correct(states[i], states[k])
         solutions.append(value)
         trials.append({"seeds": [i, k], **report})
     spread = float(np.max(np.ptp(solutions, axis=0)))
     require(spread < 1e-8, "independent CPP fold corrections disagree")
     corrected = cell.certify(solutions[0])
-    offset = records[turn]["current_density_a_per_m2"] - corrected["current_a_per_m2"]
+    offset = states[turn][1] * J0 - corrected["current_a_per_m2"]
     require(offset > 0, "the corrected minimum must be below the sampled one")
     radii = [hill["points"][i]["transverse_radius"] for i in (lo, hi)]
     require(radii[0] < 1 < radii[1], "the measured transverse growth sign must change")

@@ -858,6 +858,40 @@ z centralną różnicą pełnego residuum. Ten eksperyment dotyczy korektora
 przy ustalonej częstości. Wpływ dodatkowego wiersza PALC przy zagięciu
 gałęzi wymaga osobnego badania.
 
+### Układ liniowy w sąsiedztwie minimum prądu CPP
+
+Dla osiowego CPP można odróżnić złe uwarunkowanie przy ustalonym
+prądzie od problemu rozwiązania układu PALC. Ten eksperyment używa
+współrzędnych $x=(m_z,\varphi)$ wszystkich węzłów w układzie obracającym
+się z częstością $\omega$. Ogranicza się do gałęzi zgodnej z tym
+obrotem. Zaburzenia mogą zależeć od fazy i od węzła. Jednostki i skale
+$\Omega=\omega/\omega_0$ oraz $j=J/J_0$ są takie jak w niezależnej
+korekcie minimum. Dla $f$ oznaczającego dwa pierwsze bloki równań
+w układzie obracającym się, różniczkujemy
+
+$$
+ \mathcal R = f(x,\Omega,j) - \Omega\,\partial_\theta x .
+$$
+
+Na badanej orbicie $x$ jest stałe względem fazy.
+Iloczyn z jakobianem powstaje przez krok zespolony bez tworzenia
+macierzy dla wszystkich harmonicznych. Sekcja $\varphi_1=0$ i
+hiperpłaszczyzna prostopadła do znormalizowanej siecznej z próbek
+5 i 6 działają na blok stały. Sieczna używa tu normy euklidesowej
+w bezwymiarowych współrzędnych diagnostyki. Metryka robocza PALC
+w karcie Lamberta pozostaje opisana powyżej.
+
+W bloku stałym porównujemy najmniejsze wartości osobliwe
+przy stałym prądzie oraz po dodaniu kolumny prądu i wiersza siecznej.
+Przybliżenie odwrotności korzysta z rozkładów LU z próbki 5. Zawiera
+pełny blok stały z obydwoma warunkami oraz po jednej macierzy zespolonej
+$D_xf-i k\Omega I$ dla $1\le k\le K$. Znak odpowiada reprezentacji
+$c_k-i s_k$ rzeczywistych współczynników kosinusa i sinusa.
+Testujemy je w próbkach 6, 7 i w niezależnie rozwiązanym minimum.
+Dla tych samych prawych stron porównujemy prawdziwe residuum po
+GMRES(32) z limitem pięciu cykli. Próbę na CPU należy odróżniać od
+korektora CUDA działającego na gęstym jakobianie.
+
 ### Pełne widmo 2A dla przykładu Larmora
 
 Wariant `fem_floquet_larmor_full_gpu.py` zachowuje tę samą
@@ -1454,6 +1488,43 @@ Transfery zawierają też kopie hybrydowego solvera widma.
 | SOT HBM | 98 / 172 | 21 700 | 8 924 | 47 119 171 | 288 344 |
 | SOT Hill | 35 / 5 478 | 3 106 396 | 4 806 596 | 51 302 549 | 4 467 088 |
 
+### Uwarunkowanie układu osiowego CPP
+
+Dla dziesięciu węzłów P1 w sesji referencyjnej CPU na drzewie
+`695383ba8ed6d9fa14241ac883ab62de183eb9c0`
+widać utratę rzędu przy minimum prądu w bloku o stałym prądzie.
+Prawidłowo dobrany warunek siecznej pozwala przechodzić przez minimum.
+Przy obu obcięciach działanie jakobianu różniło się od różnicy centralnej
+w fazach przesuniętych o $0{,}37$ kroku o mniej niż $5{,}78\cdot10^{-12}$
+w normie względnej.
+
+| Stan | $\sigma_{\min}$ przy stałym $j$ | $\sigma_{\min}$ z sieczną | Residuum po 5 iteracjach, $K=3$ | Residuum po 5 iteracjach, $K=7$ |
+| --- | ---: | ---: | ---: | ---: |
+| 6 | $1{,}09\cdot10^{-4}$ | 0,03182 | $2{,}97\cdot10^{-11}$ | $3{,}41\cdot10^{-11}$ |
+| 7 | $6{,}40\cdot10^{-5}$ | 0,03151 | $3{,}32\cdot10^{-10}$ | $4{,}46\cdot10^{-10}$ |
+| Minimum | $6{,}41\cdot10^{-15}$ | 0,03163 | $1{,}15\cdot10^{-10}$ | $1{,}57\cdot10^{-10}$ |
+
+Wszystkie sześć układów z przybliżoną odwrotnością z punktu 5
+osiągnęło próg $10^{-9}$ w pięciu iteracjach. Bez niej po 160
+iteracjach względne residua mieściły się między 0,263 a 0,293.
+Dla $K=7$ i 302 niewiadomych wartości bloków zajmują 48 672 B wobec
+729 632 B gęstego jakobianu. Pomijamy permutacje, bufory i bazę Kryłowa.
+Wynik zależy od symetrii osiowej przykładu. Dla pola poprzecznego
+lub demagnetyzacji trzeba oddzielnie zbadać sprzężenia harmonicznych.
+
+Ta sama próba na CPU, po odczytaniu orbity wyznaczonej na GPU,
+dała w minimum $\sigma_{\min}=1{,}42\cdot10^{-14}$ przy stałym prądzie
+i $0{,}03163$ z sieczną. We wszystkich sześciu układach liczby iteracji
+były takie same jak dla danych CPU. Maksymalna różnica najmniejszej
+wartości osobliwej bloku PALC między obydwoma zestawami wyniosła
+$2{,}60\cdot10^{-15}$. Wyniki dotyczą działania preconditionera
+na odtworzonym układzie. Czasu GMRES na urządzeniu tu nie mierzono.
+
+```bash
+OPENBLAS_NUM_THREADS=1 python3 -B examples/validation/analyze_fem_2c_preconditioner.py "$result" --expected-device cpu
+OPENBLAS_NUM_THREADS=1 python3 -B examples/validation/analyze_fem_2c_preconditioner.py "$result_gpu" --expected-device gpu
+```
+
 (gpu-orbit-limitations)=
 ## Ograniczenia i kryteria odbioru
 
@@ -1633,3 +1704,6 @@ bifurkacji i generalizacja na falowody.
 | `examples/validation/check_fem_2a_larmor.py` | `_larmor_subspaces` | Dwie polaryzacje każdego modu wymiany P1 i neutralny dublet Larmora |
 | `examples/validation/_fem_hill_subspaces.py` | `_replicas` | Surowe częstości oraz obie przesunięte kopie czasowe |
 | `packages/fullmag-py/tests/test_fem_2a_larmor_checker.py` | `test_larmor_replicas_require_both_raw_rates_and_the_opposite_fourier_shift` | Kontrola znaków przesunięcia wykładnika i harmonicznej |
+| `examples/validation/check_fem_autonomous_2c_fold.py` | `axial_samples` | Odczyt wszystkich składowych P1 z zaakceptowanych prób CPP |
+| `examples/validation/analyze_fem_2c_preconditioner.py` | `class RotatingProduct` | Działanie jakobianu bez tworzenia pełnej macierzy i pomiar skuteczności bloków LU przy minimum prądu CPP |
+| `packages/fullmag-py/tests/test_fem_2c_preconditioner.py` | `test_phase_and_current_border_removes_a_simple_fold_kernel` | Kontrola rzędu przy stałym prądzie i po dodaniu warunku siecznej |
