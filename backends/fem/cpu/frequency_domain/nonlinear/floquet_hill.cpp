@@ -1645,9 +1645,8 @@ double matrix_frobenius_norm(const std::vector<Complex> &matrix) noexcept
     return vector_norm(matrix);
 }
 
-double hill_relative_residual(
+double hill_residual_norm(
     const std::vector<Complex> &matrix,
-    double matrix_norm,
     std::size_t dimension,
     const std::vector<Complex> &vector,
     Complex eigenvalue)
@@ -1664,9 +1663,19 @@ double hill_relative_residual(
         const Complex residual = action - eigenvalue * vector[row];
         residual_squared += static_cast<long double>(std::norm(residual));
     }
-    const double residual_norm = std::sqrt(static_cast<double>(residual_squared));
-    const double denominator = matrix_norm * vector_norm(vector) +
-        std::abs(eigenvalue) * vector_norm(vector);
+    return std::sqrt(static_cast<double>(residual_squared));
+}
+
+double hill_relative_residual(
+    const std::vector<Complex> &matrix,
+    double matrix_norm,
+    std::size_t dimension,
+    const std::vector<Complex> &vector,
+    Complex eigenvalue)
+{
+    const double residual_norm = hill_residual_norm(matrix, dimension, vector, eigenvalue);
+    const double length = vector_norm(vector);
+    const double denominator = matrix_norm * length + std::abs(eigenvalue) * length;
     return residual_norm / std::max(denominator, std::numeric_limits<double>::min());
 }
 
@@ -1937,6 +1946,7 @@ std::vector<Complex> phase_reflector(
     const TangentFrame &frame,
     const std::vector<Complex> &matrix,
     double matrix_norm,
+    double omega,
     std::size_t harmonics,
     double &band_loss,
     double &phase_residual)
@@ -1968,8 +1978,12 @@ std::vector<Complex> phase_reflector(
         return {};
     }
     band_loss = std::abs(length * length / (total_energy * orbit.phase_count) - 1.0);
-    phase_residual = hill_relative_residual(matrix, matrix_norm, dimension, phase_mode, {});
-    if (!(band_loss <= roundoff) || !(phase_residual <= roundoff)) {
+    // The -i*h*omega diagonal grows with K even for an h=0 tangent.
+    // Certify its physical rate on the orbit scale. Only the roundoff
+    // test for isolating the block uses the matrix backward error.
+    const double defect_rate = hill_residual_norm(matrix, dimension, phase_mode, {}) / length;
+    phase_residual = defect_rate / omega;
+    if (!(band_loss <= roundoff) || !(defect_rate <= roundoff * matrix_norm)) {
         return {};
     }
     const double first = std::abs(phase_mode.front());
@@ -2149,7 +2163,7 @@ FloquetHillStatus solve_dense_spectrum(
         double band_loss = std::numeric_limits<double>::infinity();
         double phase_residual = std::numeric_limits<double>::infinity();
         reflector = phase_reflector(
-            orbit, frame, hill_matrix, matrix_norm, harmonics, band_loss, phase_residual);
+            orbit, frame, hill_matrix, matrix_norm, omega, harmonics, band_loss, phase_residual);
         // An unrelated neutral direction can hide a nonzero phase defect.
         // Check the physical tangent in both bands, even without deflation.
         if (!(band_loss <= problem.max_outer_harmonic_fraction) ||

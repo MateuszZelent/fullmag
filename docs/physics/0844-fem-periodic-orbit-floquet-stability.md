@@ -491,15 +491,28 @@ oszacowaniach zachowujemy pełny wynik różnic centralnych.
 Reguła dotyczy autonomicznego HBM. Wymuszona orbita 2B i przestrzenne
 wstęgi TW mają odrębne operatory.
 
-Dla autonomicznych orbit HBM i TW przy $Q=0$ kierunek zmiany fazy może należeć do bloku Jordana. Błędy zaokrągleń potrafią wtedy rozszczepić neutralną wartość własną i zmienić kolejność modów. Solver rzutuje pochodną orbity na okresowy reper i sprawdza energię zachowaną w paśmie według tożsamości Parsevala. Jeżeli względny ubytek energii i względne residuum kierunku dla zerowego wykładnika nie przekraczają 64-krotności epsilonu maszynowego FP64, solver wydziela ten kierunek odbiciem Householdera. Zachowuje obliczony element diagonalny i zeruje tylko część pierwszej kolumny poniżej przekątnej. Po odwróceniu transformacji sprawdza wektory własne na pierwotnej macierzy Hilla.
+Dla autonomicznych orbit HBM i TW przy $Q=0$ kierunek zmiany fazy może należeć do bloku Jordana. Błędy zaokrągleń potrafią wtedy rozszczepić neutralną wartość własną i zmienić kolejność modów. Solver rzutuje pochodną orbity na okresowy reper i sprawdza energię zachowaną w paśmie według tożsamości Parsevala. Jeżeli względny ubytek energii i błąd wsteczny $\|L_0 v\|_2/(\|L_0\|_F\|v\|_2)$ kierunku fazowego $v$ dla zerowego wykładnika nie przekraczają 64-krotności epsilonu maszynowego FP64, solver wydziela ten kierunek odbiciem Householdera. Zachowuje obliczony element diagonalny i zeruje tylko część pierwszej kolumny poniżej przekątnej. Po odwróceniu transformacji sprawdza wektory własne na pierwotnej macierzy Hilla.
 
 Sprawdzenie kierunku przesunięcia czasu jest obowiązkowe dla 2A i 2C
 przy $Q=0$, również gdy dokładność nie wystarcza do wydzielenia bloku.
 Dla obu obcięć solver sprawdza ubytek energii rzutu względem
 `max_outer_harmonic_fraction` i względne residuum wektora fazowego
-dla zerowego wykładnika względem `hill_residual_rtol`. Zbyt duży błąd
-wyklucza certyfikację. Mnożnik równy jedności dla innego kierunku
-nie wystarcza do potwierdzenia neutralności fazy.
+$\|L_0 v\|_2/(\omega_p\|v\|_2)$ względem `hill_residual_rtol`.
+Częstość orbity $\omega_p$ wyznacza stałą skalę w $\mathrm{s}^{-1}$.
+Norma Frobeniusa macierzy rośnie z liczbą harmonicznych przez składniki
+$-\mathrm i h\omega_p$ także wtedy, gdy $v$ ma tylko składową $h=0$.
+Dlatego mały błąd wsteczny wystarcza do oceny dokładności operacji
+macierzowej, ale sam nie potwierdza neutralności fazy.
+
+Przykładem kontrolnym jest precesja równikowa w polu
+$H_z=H_0+a\sin(\theta-\varphi)$, gdzie $\theta$ to faza narzucona z zewnątrz,
+a $\varphi$ to azymut namagnesowania. Na zapisanej orbicie $\varphi=\theta$.
+Małe przesunięcie azymutu zanika z mnożnikiem $\exp(-2\pi a/H_0)$,
+podczas gdy zaburzenie szerokości ma mnożnik równy jedności.
+Przy $H_0=2000\,\mathrm{A/m}$ i $a=0{,}004\,\mathrm{A/m}$ defekt fazy
+wynosi $2\cdot10^{-6}$ dla obu obcięć $K=31,32$. Błąd wsteczny spada
+w obu przypadkach poniżej $10^{-8}$. Taka orbita nie może otrzymać
+certyfikatu autonomicznego 2A.
 
 Dla zachowawczego HBM 2A wydzielony blok skalarny daje parę własną
 $(B_{00}, H e_0)$ w pierwotnej bazie, gdzie $H$ jest odbiciem,
@@ -734,9 +747,9 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | Plik | Symbol | Odpowiedzialność |
 | --- | --- | --- |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `solve_floquet_hill` | Składa i certyfikuje operator wariacyjny i widmo Hilla; rozdziela raw Q+h k0 dla 2A TW od principal-strip i temporalnych replik przy tym samym Q dla 2B. |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `phase_reflector` | Mierzy ubytek energii i residuum fazy dla 2A i 2C przy Q=0 oraz wydziela kierunek dokładny do błędu zaokrągleń. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `phase_reflector` | Sprawdza ubytek energii i defekt fazy w skali częstości orbity. Wydzielenie bloku wymaga dodatkowo małego błędu wstecznego. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `void recover_isolated_phase_line` | Odtwarza parę własną z wydzielonego bloku fazowego 2A po zgodnym dopasowaniu kierunku i wykładnika. |
-| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool phase_band_endpoints_and_autonomous_shear` | Sprawdza blok Jordana przy różnych początkach czasu i odrzuca fałszywą neutralność pochodzącą z innego kierunku. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool phase_band_endpoints_and_autonomous_shear` | Sprawdza blok Jordana przy różnych początkach czasu i odrzuca zanik fazy maskowany przez inny neutralny kierunek przy K = 1 i K = 31. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `refine_autonomous_phase_jvp` | Sprawdza pochodną w kierunku fazy względem niezależnej różnicy centralnej z uwzględnieniem znoszenia składowych wymiany. |
 | `crates/fullmag-runner/src/native_fem/floquet_hill.rs` | `decode_floquet_spectrum` | Sprawdza rozmiar widma, siatkę, pracę operatora, residua, pary wykładników i mnożników oraz zgodność fazy w zapisanym podzbiorze widma. |
 | `crates/fullmag-runner/src/native_fem/floquet_hill.rs` | `native_spectrum_must_bind_the_requested_grid_band_and_multipliers` | Odrzuca brak fazy w pełnym widmie HBM i sprzeczne odległości od jedności. W TW odróżnia wstęgę centralną od pozostałych. |

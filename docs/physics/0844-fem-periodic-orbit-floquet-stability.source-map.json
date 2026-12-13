@@ -733,7 +733,7 @@
       "id": "tw-phase-reflector",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
       "symbol": "phase_reflector",
-      "responsibility": "Mierzy ubytek energii i residuum fazy dla 2A i 2C przy Q=0 oraz wydziela kierunek dokładny do błędu zaokrągleń."
+      "responsibility": "Sprawdza ubytek energii i defekt fazy w skali częstości orbity. Wydzielenie bloku wymaga dodatkowo małego błędu wstecznego."
     },
     {
       "id": "hbm-phase-block",
@@ -745,7 +745,7 @@
       "id": "hbm-equatorial-shear",
       "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
       "symbol": "bool phase_band_endpoints_and_autonomous_shear",
-      "responsibility": "Sprawdza blok Jordana przy różnych początkach czasu i odrzuca fałszywą neutralność pochodzącą z innego kierunku."
+      "responsibility": "Sprawdza blok Jordana przy różnych początkach czasu i odrzuca zanik fazy maskowany przez inny neutralny kierunek przy K = 1 i K = 31."
     },
     {
       "id": "phase-field-jvp",

@@ -558,12 +558,16 @@ bool phase_band_endpoints_and_autonomous_shear()
             passed &= check(invalid != FloquetHillStatus::success && !result.certified,
                             "phase-dependent perturbation cannot acquire a Goldstone mode");
             field.phase_dependent_field = 0.0;
-
+        }
+        if (n == 24u || (n == 128u && origin == 0.0)) {
             // H_z = bias + a sin(theta - phi) preserves the saved orbit.
             // Its latitude multiplier is exactly one, but an azimuthal
             // perturbation decays by exp(-2*pi*a/bias) per revolution.
             StaticField locked{{0.0, 0.0, bias}};
-            locked.phase_lock_a_per_m = 80.0;
+            // At K=31 and 32 the Frobenius-scaled residual for a=0.004
+            // falls below 1e-8, yet the phase multiplier misses 1 by 1.26e-5.
+            locked.phase_lock_a_per_m = n == 128u ? 0.004 : 80.0;
+            problem.goldstone_multiplier_tol = 1.0e-6;
             problem.field = {&locked, evaluate_static_field};
             const auto wrong_line = solve_floquet_hill(
                 problem, &result, error.data(), error.size());
