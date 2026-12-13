@@ -20265,7 +20265,80 @@ export class TestLabStore {
       updated += 1;
     }
 
+    if (entries.some(e => e.scenario_id === "mx3-demagcube-flower-state") &&
+        !entries.some(e => e.scenario_id === "mx3-demagcube")) {
+      this.runInTransaction(() => this.restoreImportedDemagCube());
+    }
     return { created, updated, unchanged };
+  }
+
+  // A published release gate once used the identifier of an imported 2³
+  // draft. Only undo that specific catalog assignment after its replacement
+  // has been published. Both digests identify public, immutable Git packages.
+  private restoreImportedDemagCube(): void {
+    const id = "mx3-demagcube";
+    const original = this.getScenario(id);
+    if (!original?.catalog_managed || original.versions.length < 2) return;
+    const replacement = this.getScenario("mx3-demagcube-flower-state");
+    if (!replacement) return;
+    const isFlowerGate = (s: ScenarioDetailRecord, digest: string) => {
+      const v = s.latest_version;
+      return s.catalog_managed && s.catalog_tier === "release_gate" && s.status === "active" &&
+        !s.archived_at && s.active_version_id === v.version_id && s.latest_version_id === v.version_id &&
+        v.created_by === "catalog" && v.qualification_status === "qualified" &&
+        v.source_kind === "mx3" && v.study_family === "magnetostatics_flower" &&
+        v.package_sha256 === digest;
+    };
+    if (!isFlowerGate(original, "c5724cc588cb1e2a8692e1d614efd8e2a56306d0d34e08f729fce4435703b85b") ||
+        !isFlowerGate(replacement, "831d9423beb205e2df5d4d124af4d2ba1b791b751fa44d0353717e8f0c190238")) return;
+
+    const [gate, imported] = original.versions;
+    if (!gate || !imported || imported.source_kind !== "mx3" ||
+        original.versions.slice(1).some(v => v.created_by === "catalog" || v.qualification_status !== "draft")) return;
+    // Never override a human decision or detach a scheduled or used gate.
+    const inUse = this.db.prepare(`
+      SELECT 1 FROM version_activations WHERE scenario_id = ?
+      UNION ALL SELECT 1 FROM version_qualifications WHERE scenario_id = ?
+      UNION ALL SELECT 1 FROM schedules WHERE target_kind = 'scenario' AND target_id = ?
+      UNION ALL SELECT 1 FROM security_audit_log WHERE target_type = 'scenario' AND target_id = ?
+      UNION ALL SELECT 1 FROM lab_runs WHERE version_id = ?
+      LIMIT 1
+    `).get(id, id, id, id, gate.version_id);
+    if (inUse) return;
+    const source = this.verifiedSnapshotFiles(imported)?.["reference.mx3"];
+    if (!source) return;
+    const analysis = analyzeMx3Source(source);
+    if (analysis.detected_grid?.join() !== "2,2,2" || analysis.static_probes_detected !== 3 ||
+        analysis.static_demag_bindings?.map(b => b.key).join() !== "kxx,kxy,kxz,kyx,kyy,kyz,kzx,kzy,kzz") return;
+    const next = replacement.latest_version;
+    const files = this.verifiedSnapshotFiles(next);
+    if (!files || !this.verifiedSnapshotFiles(gate) ||
+        JSON.stringify(gate.default_variants) !== JSON.stringify(next.default_variants)) return;
+    const plan = renderVariantPlan({
+      study_py: files[next.entrypoint] ?? "",
+      reference_mx3: files["reference.mx3"],
+      variants: next.default_variants ?? [],
+      include_mumax3_oracle: true,
+    });
+    if (plan.blocked_simulations || plan.runnable_simulations !== 7) return;
+
+    // Retain every version and its qualification. The next save appends a
+    // new draft after the historical catalog snapshot.
+    this.db.prepare(`
+      UPDATE scenarios SET status = 'draft', active_version_id = NULL,
+        catalog_managed = 0, catalog_tier = 'exploratory', updated_at = ?
+      WHERE scenario_id = ? AND active_version_id = ? AND latest_version_id = ?
+    `).run(nowIso(), id, gate.version_id, gate.version_id);
+    this.appendSecurityAuditLog({
+      actor_kind: "system", actor_id: "catalog", action: "scenario.catalog_import_restored",
+      target_type: "scenario", target_id: id, ip_address: null,
+      metadata: {
+        imported_version_id: imported.version_id, imported_package_sha256: imported.package_sha256,
+        previous_active_version_id: gate.version_id, previous_package_sha256: gate.package_sha256,
+        replacement_version_id: next.version_id, replacement_package_sha256: next.package_sha256,
+        previous_catalog_tier: original.catalog_tier, catalog_tier: "exploratory",
+      },
+    });
   }
 
   // ── FullMagValid v4: SQLite-persisted 4-lane provision_jobs queue & provision_slots registry ──

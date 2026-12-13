@@ -46,6 +46,8 @@ Automatyczna translacja tego przypadku wymaga jednorodnego materiału w prostopa
 
 Katalog Git ma osobny test relaksacji sześcianu 20³ o identyfikatorze `mx3-demagcube-flower-state`. Przy pierwszym przejęciu importowanego badania przez katalog Hub sprawdza pakiet i porównuje źródło MuMax3 z ostatnią zapisaną wersją. Przy błędzie `CATALOG_IMPORT_CONFLICT` nadaj innemu badaniu odrębny identyfikator albo wyeksportuj do Git aktualną wersję właściwego badania.
 
+Jeśli wcześniejszy katalog przypisał test 20³ do szkicu `mx3-demagcube` 2³, synchronizacja przywraca szkic po sprawdzeniu obu opublikowanych pakietów, źródła importu i planu siedmiu wariantów testu 20³. Zachowuje wszystkie wersje i zapisuje zdarzenie `scenario.catalog_import_restored` w tej samej transakcji. W razie wcześniejszej decyzji operatora, harmonogramu lub wykonania przypisanej wersji katalogowej Hub pozostawia przypisanie bez zmian. Aby wrócić do własnego skryptu, otwórz wersję sprzed wpisu katalogowego i zapisz jej tłumaczenie jako nową wersję.
+
 ## Weryfikacja i testy
 
 ```bash
