@@ -245,6 +245,11 @@ bool validate_problem(
         error = "only autonomous 2C at Q=0 can use a DC torque provider and a nonzero signed current";
         return false;
     }
+    if (problem.affine_2a_field &&
+        (problem.orbit_kind != FloquetHillOrbitKind::conservative_2a || problem.fixed_q_bloch)) {
+        error = "An affine field probe requires a finite conservative 2A orbit";
+        return false;
+    }
     if (problem.fixed_q_bloch && !problem.periodic_cell_bloch &&
         (problem.bloch_field.evaluate_batch == nullptr ||
          !std::isfinite(problem.modulation_q_rad_per_m) ||
@@ -272,7 +277,7 @@ bool validate_problem(
         !finite_positive(problem.replica_convergence_rtol) ||
         ((!problem.fixed_q_bloch || problem.periodic_cell_bloch) &&
          (!finite_positive(problem.replica_shift_rtol) ||
-          !finite_positive(problem.field_difference_step))) ||
+          !finite_positive(problem.field_probe_step()))) ||
         ((is_autonomous(problem) &&
           (!problem.fixed_q_bloch || problem.modulation_q_rad_per_m == 0.0)) &&
          !finite_positive(problem.goldstone_multiplier_tol)) ||
@@ -923,11 +928,12 @@ bool refine_autonomous_phase_jvp(
     const std::size_t n = orbit.phase_count;
     const std::size_t dof = 2u * orbit.spin_count;
     const auto weights = odd_phase_derivative_weights(n);
-    const double h = problem.field_difference_step;
+    const double h = problem.field_probe_step();
     const double probe_roundoff = std::min(problem.hill_residual_rtol,
         8.0 * std::numeric_limits<double>::epsilon() / h);
+    const double truncation = problem.affine_2a_field ? 0.0 : 8.0 * h * h;
     const double tolerance = std::min(problem.hill_residual_rtol,
-        8.0 * h * h + probe_roundoff);
+        truncation + probe_roundoff);
     std::vector<double> direction(dof);
     std::vector<double> correction(dof);
     for (std::size_t phase = 0u; phase < n; ++phase) {
@@ -1038,6 +1044,9 @@ bool assemble_tangent_generators(
     std::vector<double> torque_plus;
     std::vector<double> torque_minus;
     std::vector<double> delta_field(orbit_value_count, 0.0);
+    // For affine H, [H(m+v)-H(m-v)]/2 is exactly DH v. Avoid
+    // amplifying exchange roundoff by a small difference denominator.
+    const double step = problem.field_probe_step();
     for (std::size_t column = 0u; column < dof; ++column) {
         if (interrupted(problem)) {
             error = "Floquet-Hill tangent assembly interrupted";
@@ -1055,12 +1064,12 @@ bool assemble_tangent_generators(
                 3u * (phase * spin_count + column_spin);
             double *minus_spin = minus.data() +
                 3u * (phase * spin_count + column_spin);
-            plus_spin[0] += problem.field_difference_step * basis.x;
-            plus_spin[1] += problem.field_difference_step * basis.y;
-            plus_spin[2] += problem.field_difference_step * basis.z;
-            minus_spin[0] -= problem.field_difference_step * basis.x;
-            minus_spin[1] -= problem.field_difference_step * basis.y;
-            minus_spin[2] -= problem.field_difference_step * basis.z;
+            plus_spin[0] += step * basis.x;
+            plus_spin[1] += step * basis.y;
+            plus_spin[2] += step * basis.z;
+            minus_spin[0] -= step * basis.x;
+            minus_spin[1] -= step * basis.y;
+            minus_spin[2] -= step * basis.z;
             if (!base_torque.empty()) {
                 // Both probes evaluate the same current and unit-spin model.
                 write_vec3(plus_spin, normalized(read_vec3(plus_spin)));
@@ -1073,7 +1082,7 @@ bool assemble_tangent_generators(
         }
         for (std::size_t index = 0u; index < orbit_value_count; ++index) {
             delta_field[index] = (field_plus[index] - field_minus[index]) /
-                (2.0 * problem.field_difference_step);
+                (2.0 * step);
             if (!std::isfinite(delta_field[index])) {
                 error = "Floquet-Hill centered effective-field JVP is non-finite";
                 return false;
@@ -1095,7 +1104,7 @@ bool assemble_tangent_generators(
                     m, h, delta_m, delta_h, problem.alpha_by_spin[row_spin],
                     problem.gamma0_m_per_a_s);
                 if (!base_torque.empty()) {
-                    const Vec3 delta_tau = (0.5 / problem.field_difference_step) *
+                    const Vec3 delta_tau = (0.5 / step) *
                         (read_vec3(torque_plus.data() + index) -
                          read_vec3(torque_minus.data() + index));
                     if (!finite(delta_tau)) {
@@ -1481,6 +1490,53 @@ bool shifted_hill_vector_overlap(
         correlation_squared >= 1.0L - correlation_tolerance;
 }
 
+// Two passes of modified Gram-Schmidt. A squared residual below the
+// zero-shift overlap tolerance carries no resolved independent direction.
+bool append_independent_column(
+    std::vector<std::vector<Complex>> &basis,
+    std::vector<Complex> column)
+{
+    constexpr long double minimum_fraction_squared = 1.0e-12L;
+    long double norm_squared = 0.0L;
+    for (const Complex &value : column) {
+        norm_squared += std::norm(value);
+    }
+    if (!std::isfinite(norm_squared) || !(norm_squared > 0.0L)) {
+        return false;
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const auto &direction : basis) {
+            Complex coefficient{};
+            for (std::size_t i = 0u; i < column.size(); ++i) {
+                coefficient += std::conj(direction[i]) * column[i];
+            }
+            for (std::size_t i = 0u; i < column.size(); ++i) {
+                column[i] -= coefficient * direction[i];
+            }
+        }
+    }
+    long double residual_squared = 0.0L;
+    for (const Complex &value : column) {
+        residual_squared += std::norm(value);
+    }
+    if (!std::isfinite(residual_squared) ||
+        residual_squared <= minimum_fraction_squared * norm_squared) {
+        return false;
+    }
+    const double scale = 1.0 / std::sqrt(static_cast<double>(residual_squared));
+    if (!finite_positive(scale)) {
+        return false;
+    }
+    for (Complex &value : column) {
+        value *= scale;
+        if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
+            return false;
+        }
+    }
+    basis.push_back(std::move(column));
+    return true;
+}
+
 bool shifted_hill_vector_in_subspace(
     const EigenCandidate &reference,
     const std::vector<const EigenCandidate *> &candidates,
@@ -1537,7 +1593,6 @@ bool shifted_hill_vector_in_subspace(
     // lie almost entirely in their shared-harmonic span.
     std::vector<std::vector<Complex>> orthonormal_basis;
     orthonormal_basis.reserve(candidates.size());
-    constexpr long double kMinimumIndependentFractionSquared = 1.0e-12L;
     for (const EigenCandidate *candidate : candidates) {
         if (candidate == nullptr || candidate->vector.size() != dof * mode_count) {
             continue;
@@ -1557,31 +1612,7 @@ bool shifted_hill_vector_in_subspace(
             overlap_norm_squared / full_norm_squared < 0.5L) {
             continue;
         }
-        const long double column_norm_squared = overlap_norm_squared;
-        for (int pass = 0; pass < 2; ++pass) {
-            for (const std::vector<Complex> &basis_vector : orthonormal_basis) {
-                Complex coefficient{};
-                for (std::size_t index = 0u; index < column.size(); ++index) {
-                    coefficient += std::conj(basis_vector[index]) * column[index];
-                }
-                for (std::size_t index = 0u; index < column.size(); ++index) {
-                    column[index] -= coefficient * basis_vector[index];
-                }
-            }
-        }
-        long double residual_norm_squared = 0.0L;
-        for (const Complex &value : column) {
-            residual_norm_squared += std::norm(value);
-        }
-        if (residual_norm_squared <=
-            kMinimumIndependentFractionSquared * column_norm_squared) {
-            continue;
-        }
-        const double inverse_norm = 1.0 / std::sqrt(static_cast<double>(residual_norm_squared));
-        for (Complex &value : column) {
-            value *= inverse_norm;
-        }
-        orthonormal_basis.push_back(std::move(column));
+        append_independent_column(orthonormal_basis, std::move(column));
         if (orthonormal_basis.size() >= target.size()) {
             break;
         }
@@ -1629,6 +1660,74 @@ bool same_shifted_hill_vector(
         return false;
     }
     return shifted_hill_vector_overlap(reference, candidate, dof, harmonics, shift);
+}
+
+// Realification at Gamma may give several rotated bases of the same
+// eigenspace. Pairwise overlap misses a linear combination of two or more
+// independent vectors. Count their rank after aligning temporal replicas;
+// never replace a certified eigenvector by an orthogonalized combination.
+void retain_independent_gamma_modes(
+    std::vector<EigenCandidate> &modes,
+    std::size_t dof,
+    std::size_t harmonics,
+    double omega,
+    bool temporal_replicas)
+{
+    if (modes.size() < 3u) {
+        return;
+    }
+    const auto max_shift = static_cast<long long>(temporal_replicas ? 2u * harmonics : 0u);
+    const double tolerance = 1.0e-8 * omega;
+    std::vector<bool> assigned(modes.size(), false);
+    std::vector<bool> redundant(modes.size(), false);
+    std::vector<std::pair<std::size_t, long long>> cluster;
+    for (std::size_t first = 0u; first < modes.size(); ++first) {
+        if (assigned[first]) {
+            continue;
+        }
+        cluster.clear();
+        for (std::size_t j = first; j < modes.size(); ++j) {
+            if (assigned[j]) {
+                continue;
+            }
+            const Complex delta = modes[j].raw_mu - modes[first].raw_mu;
+            const double offset = delta.imag() / omega;
+            if (!(std::abs(offset) <= static_cast<double>(max_shift) + 0.25)) {
+                continue;
+            }
+            const long long shift = std::llround(offset);
+            if (std::abs(delta - Complex(0.0, static_cast<double>(shift) * omega)) <= tolerance) {
+                assigned[j] = true;
+                cluster.emplace_back(j, shift);
+            }
+        }
+        if (cluster.size() < 3u) {
+            continue; // Collinear pairs were already compared directly.
+        }
+        // Zero-extend both ends. Truncating a shifted vector to the original
+        // band can hide its only independent component at the edge.
+        const std::size_t dimension = dof * (2u * harmonics + 1u +
+            2u * static_cast<std::size_t>(max_shift));
+        std::vector<std::vector<Complex>> basis;
+        basis.reserve(cluster.size());
+        for (const auto &[index, shift] : cluster) {
+            std::vector<Complex> column(dimension);
+            const auto offset = static_cast<std::size_t>(max_shift + shift) * dof;
+            const auto &v = modes[index].vector;
+            std::copy(v.begin(), v.end(), column.begin() + static_cast<std::ptrdiff_t>(offset));
+            redundant[index] = !append_independent_column(basis, std::move(column));
+        }
+    }
+    std::size_t kept = 0u;
+    for (std::size_t i = 0u; i < modes.size(); ++i) {
+        if (!redundant[i]) {
+            if (kept != i) {
+                modes[kept] = std::move(modes[i]);
+            }
+            ++kept;
+        }
+    }
+    modes.resize(kept);
 }
 
 double vector_norm(const std::vector<Complex> &values) noexcept
@@ -2487,6 +2586,9 @@ FloquetHillStatus solve_dense_spectrum(
                 out.unique_candidates.push_back(candidate);
             }
         }
+        if (!split_channels) {
+            retain_independent_gamma_modes(out.unique_candidates, dof, harmonics, omega, false);
+        }
         std::sort(out.unique_candidates.begin(), out.unique_candidates.end(),
             [](const EigenCandidate &left, const EigenCandidate &right) {
                 if (left.raw_mu.real() != right.raw_mu.real()) {
@@ -2562,6 +2664,9 @@ FloquetHillStatus solve_dense_spectrum(
                       candidate.relative_residual < found->relative_residual)))) {
             *found = candidate;
         }
+    }
+    if (!split_channels) {
+        retain_independent_gamma_modes(out.unique_candidates, dof, harmonics, omega, true);
     }
     if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a && !reflector.empty()) {
         recover_isolated_phase_line(
@@ -2733,61 +2838,13 @@ double basis_invariant_subspace_mismatch(
         const std::vector<std::vector<Complex>> &basis) {
         std::vector<std::vector<Complex>> orthonormal;
         orthonormal.reserve(basis.size());
-        constexpr long double kMinimumIndependentFractionSquared = 1.0e-12L;
-        for (const std::vector<Complex> &input : basis) {
-            if (input.size() != dimension) {
+        for (const auto &input : basis) {
+            // Every previously selected direction must remain independent
+            // after restriction to the common K and K+1 Fourier band.
+            if (input.size() != dimension ||
+                !append_independent_column(orthonormal, input)) {
                 return std::vector<std::vector<Complex>>{};
             }
-            std::vector<Complex> column = input;
-            long double original_norm_squared = 0.0L;
-            for (const Complex &value : column) {
-                if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
-                    return std::vector<std::vector<Complex>>{};
-                }
-                original_norm_squared += std::norm(value);
-            }
-            if (!std::isfinite(original_norm_squared) ||
-                !(original_norm_squared > 0.0L)) {
-                return std::vector<std::vector<Complex>>{};
-            }
-            for (int pass = 0; pass < 2; ++pass) {
-                for (const std::vector<Complex> &basis_vector : orthonormal) {
-                    Complex coefficient{};
-                    for (std::size_t index = 0u; index < dimension; ++index) {
-                        coefficient += std::conj(basis_vector[index]) * column[index];
-                    }
-                    for (std::size_t index = 0u; index < dimension; ++index) {
-                        column[index] -= coefficient * basis_vector[index];
-                    }
-                }
-            }
-            long double residual_norm_squared = 0.0L;
-            for (const Complex &value : column) {
-                if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
-                    return std::vector<std::vector<Complex>>{};
-                }
-                residual_norm_squared += std::norm(value);
-            }
-            if (!std::isfinite(residual_norm_squared) ||
-                residual_norm_squared <=
-                    kMinimumIndependentFractionSquared * original_norm_squared) {
-                // Every raw cluster candidate must remain independent after
-                // common-harmonic restriction; do not certify a projected
-                // subspace after truncation has collapsed one of its modes.
-                return std::vector<std::vector<Complex>>{};
-            }
-            const double inverse_norm =
-                1.0 / std::sqrt(static_cast<double>(residual_norm_squared));
-            if (!std::isfinite(inverse_norm) || !(inverse_norm > 0.0)) {
-                return std::vector<std::vector<Complex>>{};
-            }
-            for (Complex &value : column) {
-                value *= inverse_norm;
-                if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
-                    return std::vector<std::vector<Complex>>{};
-                }
-            }
-            orthonormal.push_back(std::move(column));
         }
         return orthonormal;
     };

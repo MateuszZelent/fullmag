@@ -254,21 +254,18 @@ int accept_point(
     return FULLMAG_FEM_AUTONOMOUS_ORBIT_CALLBACK_CONTINUE;
 }
 
-void make_seed(
-    std::vector<double> &seed,
-    const std::array<double, kFieldLength> &reference) {
+void make_seed(std::vector<double> &seed, double cone = kCone) {
     seed.resize(kSeedPhases * kFieldLength);
     for (std::size_t phase = 0; phase < kSeedPhases; ++phase) {
         const double angle = 2.0 * kPi * static_cast<double>(phase) /
             static_cast<double>(kSeedPhases);
         for (std::size_t node = 0; node < kActiveSpinCount; ++node) {
             double *m = seed.data() + phase * kFieldLength + 3u * node;
-            m[0] = std::sin(kCone) * std::cos(angle);
-            m[1] = std::sin(kCone) * std::sin(angle);
-            m[2] = std::cos(kCone);
+            m[0] = std::sin(cone) * std::cos(angle);
+            m[1] = std::sin(cone) * std::sin(angle);
+            m[2] = std::cos(cone);
         }
     }
-    (void)reference;
 }
 
 int interrupt_now(void *user_data) {
@@ -300,7 +297,7 @@ fullmag_fem_floquet_hill_request_v1 hill_request(
     return request;
 }
 
-void verify_larmor_exchange_spectrum(double ratio) {
+void verify_larmor_exchange_spectrum(double ratio, bool equatorial_ku2 = false) {
     std::array<double, kFieldLength> reference{};
     for (std::size_t node = 0; node < kActiveSpinCount; ++node) {
         reference[3u * node + 2u] = 1.0;
@@ -311,13 +308,20 @@ void verify_larmor_exchange_spectrum(double ratio) {
     // (4 / a^2) * {0, 1, 1, 4}. The adjacent air cell contributes no mass.
     plan.external_field_am[2] = 8.0 * plan.material.exchange_stiffness /
         (kMu0 * kMs * kEdge * kEdge * ratio);
+    if (equatorial_ku2) {
+        // Both the cubic field and its derivative vanish at m_z = 0.
+        // An order-one secant would give a spurious 0.2 H0 derivative.
+        plan.has_uniaxial_anisotropy = 1;
+        plan.uniaxial_anisotropy_k2 = 0.05 * kMu0 * kMs * plan.external_field_am[2];
+        plan.anisotropy_axis[2] = 1.0;
+    }
     const double omega = kGamma * plan.external_field_am[2];
     std::unique_ptr<fullmag_fem_backend, decltype(&fullmag_fem_backend_destroy)> backend(
         fullmag_fem_backend_create(&plan), fullmag_fem_backend_destroy);
     check(backend != nullptr, fullmag_fem_backend_last_error(nullptr));
 
     std::vector<double> orbit;
-    make_seed(orbit, reference);
+    make_seed(orbit, equatorial_ku2 ? 0.5 * kPi : kCone);
     auto request = hill_request(FULLMAG_FEM_FLOQUET_HILL_ORBIT_CONSERVATIVE_2A,
                                 orbit.data(), kSeedPhases, omega);
     constexpr std::size_t count = 2u * kActiveSpinCount;
@@ -347,19 +351,25 @@ void verify_larmor_exchange_spectrum(double ratio) {
     const double r = std::remainder(ratio, 1.0);
     const std::array<double, count> frequencies{-4*r, -r, -r, 0.0, 0.0, r, r, 4*r};
     double max_rate = 0.0;
+    double max_frequency_error = 0.0;
     double max_error = 0.0;
     for (std::size_t i = 0; i < count; ++i) {
         const auto j = order[i];
         const double angle = 2.0 * kPi * frequencies[i];
         max_rate = std::max(max_rate, std::abs(exponents[2*j]) / omega);
+        max_frequency_error = std::max(max_frequency_error,
+            std::abs(exponents[2*j+1] / omega - frequencies[i]));
         max_error = std::max(max_error, std::hypot(multipliers[2*j] - std::cos(angle),
                                                   multipliers[2*j+1] - std::sin(angle)));
     }
     std::printf("Larmor P1 r=%.1f max_abs_re_over_omega=%.12e max_multiplier_error=%.12e "
-                "refinement=%.12e shift=%.12e\n",
-                ratio, max_rate, max_error, result.spectrum_refinement_relative_error,
+                "max_frequency_error=%.12e refinement=%.12e shift=%.12e\n",
+                ratio, max_rate, max_error, max_frequency_error,
+                result.spectrum_refinement_relative_error,
                 result.replica_shift_relative_error);
     check(max_rate < 1.e-8, "undamped exchange acquired a resolved Floquet growth or decay");
+    check(max_frequency_error < 1.e-8,
+          "incorrect principal frequencies or multiplicities in the P1 exchange spectrum");
     check(max_error < 2.0 * kPi * 1.e-8,
           "the P1 exchange multipliers disagree with the rotating-frame solution");
 }
@@ -422,7 +432,7 @@ void run_signed_torque_case(TorqueKind kind, double current_density) {
     check(backend != nullptr, fullmag_fem_backend_last_error(nullptr));
 
     std::vector<double> seed;
-    make_seed(seed, reference);
+    make_seed(seed);
     fullmag_fem_autonomous_orbit_request_v1 request{};
     request.abi_version = FULLMAG_FEM_AUTONOMOUS_ORBIT_ABI_V1;
     request.struct_size = sizeof(request);
@@ -631,6 +641,7 @@ int main() {
     exercise_cpp_target_mask_contract();
     verify_larmor_exchange_spectrum(1000.1);
     verify_larmor_exchange_spectrum(50000.1);
+    verify_larmor_exchange_spectrum(1.1, true);
     std::puts("PASS: fem_autonomous_llgs_orbit_abi");
     return 0;
 }
