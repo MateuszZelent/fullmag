@@ -759,7 +759,10 @@ def build_valid_bridge_payload(
         # Static stages are materialized at the end of interpretation. Use the
         # exact bindings used by the emitter, including aliases of prior samples.
         extracted_expects = []
-        for item, rec in zip(state.static_expects, interp.captured_expects, strict=True):
+        # The standalone Windows Hub can use Python 3.9, before zip(strict=...).
+        if len(state.static_expects) != len(interp.captured_expects):
+            raise ValueError("Static field bindings and captured expectations must correspond one-to-one")
+        for item, rec in zip(state.static_expects, interp.captured_expects):
             extracted_expects.append({
                 "line": item.line, "label": item.label, "actual_expr": rec.actual_expr_text,
                 "kind": "scalar", "component": "xyz"[item.component],
@@ -832,6 +835,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    # Node writes UTF-8 bytes to the pipe regardless of the Windows ANSI code page.
+    if not sys.stdin.isatty() and hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8-sig")
     raw_input = sys.stdin.read()
     mx3_source = raw_input
     study_name = args.study_name or "mx3_import"
