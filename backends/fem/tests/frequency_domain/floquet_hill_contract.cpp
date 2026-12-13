@@ -987,7 +987,9 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
                     omega, single.spectrum_refinement_relative_error,
                     static_cast<int>(single.certified));
         if (!check(single_status == FloquetHillStatus::convergence_rejected &&
-                   !single.certified && single.spectrum_refinement_relative_error > 0.99999,
+                   !single.certified && single.hill_residual_valid &&
+                   single.replica_shift_valid && !single.replica_convergence_valid &&
+                   std::abs(single.spectrum_refinement_relative_error - 1.0) < 1.e-5,
                    "a growth tie cannot admit the other circular polarization below the cutoff")) {
             report_diagnostics("2B polarization cutoff", single_status, single, single_error.data());
             passed = false;

@@ -35,6 +35,7 @@ constexpr std::size_t kMaximumOperatorPhases = kMaximumSavedPhases + 1u;
 constexpr std::size_t kMaximumCenteredFieldSamples = 2048u;
 constexpr std::size_t kMaximumFieldSamples = 4096u;
 constexpr double kRealifiedEigenTolerance = 1.0e-12;
+constexpr double kRelativeSpectralTolerance = 1.0e-8;
 
 struct Vec3 {
     double x = 0.0;
@@ -1656,7 +1657,7 @@ bool same_shifted_hill_vector(
     const long long shift = std::llround(shift_value);
     const Complex aligned_exponent = candidate.raw_mu -
         Complex(0.0, static_cast<double>(shift) * omega);
-    if (relative_complex_distance(aligned_exponent, reference.raw_mu, omega) > 1.0e-8) {
+    if (std::abs(aligned_exponent - reference.raw_mu) > kRelativeSpectralTolerance * omega) {
         return false;
     }
     return shifted_hill_vector_overlap(reference, candidate, dof, harmonics, shift);
@@ -1677,7 +1678,7 @@ void retain_independent_gamma_modes(
         return;
     }
     const auto max_shift = static_cast<long long>(temporal_replicas ? 2u * harmonics : 0u);
-    const double tolerance = 1.0e-8 * omega;
+    const double tolerance = kRelativeSpectralTolerance * omega;
     std::vector<bool> assigned(modes.size(), false);
     std::vector<bool> redundant(modes.size(), false);
     std::vector<std::pair<std::size_t, long long>> cluster;
@@ -2370,7 +2371,7 @@ FloquetHillStatus solve_dense_spectrum(
     const auto centered = [](const EigenCandidate &candidate) {
         return std::abs(candidate.harmonic_centroid) <= 0.5 + 1.0e-8;
     };
-    const double phase_band = 1.0e-8 * omega;
+    const double spectral_tolerance = kRelativeSpectralTolerance * omega;
     std::size_t realified_phase_count = 0u;
     for (PetscInt index = 0; index < converged; ++index) {
         if (interrupted(problem)) {
@@ -2555,7 +2556,7 @@ FloquetHillStatus solve_dense_spectrum(
         // Use the raw frequency so temporal copies at +/-i*omega cannot
         // inflate the algebraic count around the autonomous phase.
         if (problem.orbit_kind == FloquetHillOrbitKind::auto_oscillator_2c &&
-            std::abs(eigenvalue) <= phase_band &&
+            std::abs(eigenvalue) <= spectral_tolerance &&
             std::all_of(out.raw_candidates.begin() +
                             static_cast<std::ptrdiff_t>(first_projection),
                         out.raw_candidates.end(), centered)) {
@@ -2586,15 +2587,14 @@ FloquetHillStatus solve_dense_spectrum(
             }
             return left.principal_mu.imag() < right.principal_mu.imag();
         });
-    const double grouping_scale = std::max(omega, 1.0);
+    // Only growth ordering uses the runner's 1/s floor. Equal decay
+    // rates need not imply equal frequencies or a common eigenspace.
+    const double growth_tolerance = 1.0e-8 * std::max(omega, 1.0);
     if (problem.fixed_q_bloch && !problem.periodic_cell_bloch) {
-        const double raw_grouping_tolerance = 1.0e-8 * grouping_scale;
         for (const EigenCandidate &candidate : out.raw_candidates) {
             const auto found = std::find_if(out.unique_candidates.begin(),
                 out.unique_candidates.end(), [&](const EigenCandidate &current) {
-                    return relative_complex_distance(
-                               current.raw_mu, candidate.raw_mu, grouping_scale) <=
-                               raw_grouping_tolerance / grouping_scale &&
+                    return std::abs(current.raw_mu - candidate.raw_mu) <= spectral_tolerance &&
                         shifted_hill_vector_overlap(
                             current, candidate, dof, harmonics, 0);
                 });
@@ -2612,7 +2612,6 @@ FloquetHillStatus solve_dense_spectrum(
                 }
                 return left.raw_mu.imag() < right.raw_mu.imag();
             });
-        const double fixed_q_growth_tolerance = 1.0e-8 * grouping_scale;
         for (std::size_t cluster_begin = 0u;
              cluster_begin < out.unique_candidates.size();) {
             const double cluster_max_growth =
@@ -2621,25 +2620,26 @@ FloquetHillStatus solve_dense_spectrum(
             while (cluster_end < out.unique_candidates.size() &&
                    cluster_max_growth -
                        out.unique_candidates[cluster_end].raw_mu.real() <=
-                       fixed_q_growth_tolerance) {
+                       growth_tolerance) {
                 ++cluster_end;
             }
             std::sort(out.unique_candidates.begin() +
                           static_cast<std::ptrdiff_t>(cluster_begin),
                       out.unique_candidates.begin() +
                           static_cast<std::ptrdiff_t>(cluster_end),
-                [fixed_q_growth_tolerance](
+                [omega](
                     const EigenCandidate &left, const EigenCandidate &right) {
                     // Ignore roundoff in the harmonic moments when comparing
                     // growth ties at K and K+1.
-                    const auto rank = [fixed_q_growth_tolerance](
+                    const auto rank = [omega](
                         const EigenCandidate &candidate) {
                         constexpr double harmonic_resolution = 1.0e-8;
                         return std::array<double, 6>{
                             std::round(candidate.harmonic_second_moment / harmonic_resolution),
                             std::round(candidate.outer_fraction / harmonic_resolution),
                             std::round(std::abs(candidate.harmonic_centroid) / harmonic_resolution),
-                            std::round(std::abs(candidate.raw_mu.imag()) / fixed_q_growth_tolerance),
+                            std::round(std::abs(candidate.raw_mu.imag()) / omega /
+                                       kRelativeSpectralTolerance),
                             candidate.raw_mu.imag(), -candidate.raw_mu.real()};
                     };
                     return rank(left) < rank(right);
@@ -2652,7 +2652,6 @@ FloquetHillStatus solve_dense_spectrum(
         }
         return FloquetHillStatus::success;
     }
-    const double grouping_tolerance = 1.0e-8 * grouping_scale;
     for (const EigenCandidate &candidate : out.raw_candidates) {
         // Integer Floquet shifts move the energy centroid by an integer. Rank
         // only representatives in the centered cell |<h>| <= 1/2; retain all
@@ -2663,7 +2662,7 @@ FloquetHillStatus solve_dense_spectrum(
         auto found = std::find_if(out.unique_candidates.begin(), out.unique_candidates.end(),
             [&](const EigenCandidate &current) {
                 return floquet_distance(current.principal_mu, candidate.principal_mu, omega) <=
-                           grouping_tolerance &&
+                           spectral_tolerance &&
                     same_shifted_hill_vector(current, candidate, dof, harmonics, omega);
             });
         if (found == out.unique_candidates.end()) {
@@ -2690,10 +2689,10 @@ FloquetHillStatus solve_dense_spectrum(
         std::size_t phase_modes = 0u;
         std::size_t at_or_above_phase = 0u;
         for (const auto &candidate : out.unique_candidates) {
-            if (std::abs(candidate.principal_mu) <= phase_band) {
+            if (std::abs(candidate.principal_mu) <= spectral_tolerance) {
                 ++phase_modes;
             }
-            if (candidate.principal_mu.real() >= -phase_band) {
+            if (candidate.principal_mu.real() >= -spectral_tolerance) {
                 ++at_or_above_phase;
             }
         }
@@ -2703,7 +2702,7 @@ FloquetHillStatus solve_dense_spectrum(
             std::snprintf(diagnostic, sizeof(diagnostic),
                 "2C phase multiplicity unresolved at K=%zu: %zu realified roots, "
                 "%zu independent modes within %.6e s^-1 of zero",
-                harmonics, realified_phase_count, phase_modes, phase_band);
+                harmonics, realified_phase_count, phase_modes, spectral_tolerance);
             error = diagnostic;
             return FloquetHillStatus::convergence_rejected;
         }
@@ -2711,7 +2710,7 @@ FloquetHillStatus solve_dense_spectrum(
     if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a && !reflector.empty()) {
         recover_isolated_phase_line(
             hill_matrix, matrix_norm, reflector, isolated.front(), omega,
-            grouping_tolerance, problem.hill_residual_rtol, dof, harmonics,
+            spectral_tolerance, problem.hill_residual_rtol, dof, harmonics,
             out.unique_candidates);
     }
     std::sort(out.unique_candidates.begin(), out.unique_candidates.end(),
@@ -2721,7 +2720,6 @@ FloquetHillStatus solve_dense_spectrum(
             }
             return left.principal_mu.imag() < right.principal_mu.imag();
         });
-    const double growth_tolerance = 1.0e-8 * std::max(omega, 1.0);
     for (std::size_t cluster_begin = 0u;
          cluster_begin < out.unique_candidates.size();) {
         const double cluster_max_growth =
@@ -2928,7 +2926,7 @@ std::vector<std::size_t> fixed_q_spectral_cluster_indices(
     double omega,
     bool periodic_cell_bloch)
 {
-    const double spectral_tolerance = 1.0e-8 * std::max(omega, 1.0);
+    const double spectral_tolerance = kRelativeSpectralTolerance * omega;
     std::vector<std::size_t> indices;
     for (std::size_t index = 0u; index < spectrum.unique_candidates.size(); ++index) {
         const EigenCandidate &candidate = spectrum.unique_candidates[index];
@@ -3082,7 +3080,7 @@ std::vector<FixedQCluster> leading_fixed_q_clusters(
 
 struct SpectrumMatch {
     std::size_t refined_index;
-    double vector_mismatch;
+    double refinement_error;
 };
 
 std::vector<SpectrumMatch> minimum_cost_spectrum_matching(
@@ -3094,13 +3092,26 @@ std::vector<SpectrumMatch> minimum_cost_spectrum_matching(
     bool periodic_cell_bloch = false)
 {
     // Each augmenting path can revisit many pairs. Evaluate the physical
-    // costs once, then reuse the same subspace error in the certificate.
+    // costs once. The assignment uses a sum, the certificate a maximum.
     // The refined dense limit (2*K+3)*dof <= 512 bounds count by 102.
     struct Cost {
-        double total = 0.0;
-        double vector_mismatch = 0.0;
+        double total;
+        double refinement_error;
     };
     std::vector<Cost> costs(count * count);
+    for (std::size_t i = 0u; i < count; ++i) {
+        const auto &a = coarse.unique_candidates[i];
+        for (std::size_t j = 0u; j < count; ++j) {
+            const auto &b = refined.unique_candidates[j];
+            const double distance = fixed_q_bloch && !periodic_cell_bloch
+                ? std::abs(a.raw_mu - b.raw_mu)
+                : floquet_distance(a.principal_mu, b.principal_mu, omega);
+            // Normalize by the actual rate, even for slow orbits. Without
+            // Bloch directions the assignment is purely spectral.
+            const double relative = distance / omega;
+            costs[i * count + j] = {fixed_q_bloch ? relative : distance, relative};
+        }
+    }
     if (fixed_q_bloch) {
         const auto left = leading_fixed_q_clusters(coarse, count, omega, periodic_cell_bloch);
         const auto right = leading_fixed_q_clusters(refined, count, omega, periodic_cell_bloch);
@@ -3111,24 +3122,12 @@ std::vector<SpectrumMatch> minimum_cost_spectrum_matching(
                     coarse, a.members, refined, b.members, dof, omega, periodic_cell_bloch);
                 for (std::size_t i : a.leading) {
                     for (std::size_t j : b.leading) {
-                        costs[i * count + j].vector_mismatch = mismatch;
+                        auto &cost = costs[i * count + j];
+                        cost.total += mismatch;
+                        cost.refinement_error = std::max(cost.refinement_error, mismatch);
                     }
                 }
             }
-        }
-    }
-    for (std::size_t i = 0u; i < count; ++i) {
-        const auto &a = coarse.unique_candidates[i];
-        for (std::size_t j = 0u; j < count; ++j) {
-            const auto &b = refined.unique_candidates[j];
-            auto &cost = costs[i * count + j];
-            const double distance = fixed_q_bloch && !periodic_cell_bloch
-                ? std::abs(a.raw_mu - b.raw_mu)
-                : floquet_distance(a.principal_mu, b.principal_mu, omega);
-            // Never add a rate in s^-1 to a dimensionless direction error.
-            // Without a Bloch vector the cost is purely spectral.
-            cost.total = fixed_q_bloch
-                ? distance / omega + cost.vector_mismatch : distance;
         }
     }
 
@@ -3194,7 +3193,7 @@ std::vector<SpectrumMatch> minimum_cost_spectrum_matching(
             return {};
         }
         const auto &cost = costs[(row - 1u) * count + column - 1u];
-        matching[row - 1u] = {column - 1u, cost.vector_mismatch};
+        matching[row - 1u] = {column - 1u, cost.refinement_error};
     }
     return matching;
 }
@@ -3414,7 +3413,6 @@ FloquetHillStatus solve_floquet_hill(
             *out_result = result;
             return FloquetHillStatus::convergence_rejected;
         }
-        const double spectral_scale = std::max(problem.angular_frequency_rad_s, 1.0);
         // Both spectra group near-equal growth rates using the same numeric
         // tolerance and order each whole cluster by principal Im(mu), then Re
         // for exact ties. One-to-one K+1 assignment uses only these leading-N
@@ -3435,7 +3433,6 @@ FloquetHillStatus solve_floquet_hill(
         }
         std::vector<bool> refined_candidate_used(problem.num_exponents, false);
         for (std::size_t index = 0u; index < problem.num_exponents; ++index) {
-            const EigenCandidate &coarse = requested_spectrum.unique_candidates[index];
             const std::size_t refined_index = refined_matching[index].refined_index;
             if (refined_index >= problem.num_exponents ||
                 refined_candidate_used[refined_index]) {
@@ -3446,14 +3443,9 @@ FloquetHillStatus solve_floquet_hill(
             refined_candidate_used[refined_index] = true;
             const EigenCandidate &refined =
                 refined_spectrum.unique_candidates[refined_index];
-            const double eigenvalue_refinement = raw_q_bloch
-                ? std::abs(refined.raw_mu - coarse.raw_mu) / spectral_scale
-                : floquet_distance(refined.principal_mu, coarse.principal_mu,
-                    problem.angular_frequency_rad_s) / spectral_scale;
-            const double vector_refinement = refined_matching[index].vector_mismatch;
             result.spectrum_refinement_relative_error = std::max(
                 result.spectrum_refinement_relative_error,
-                std::max(eigenvalue_refinement, vector_refinement));
+                refined_matching[index].refinement_error);
             result.maximum_hill_relative_residual = std::max(
                 result.maximum_hill_relative_residual, refined.relative_residual);
             result.maximum_outer_harmonic_fraction = std::max(
