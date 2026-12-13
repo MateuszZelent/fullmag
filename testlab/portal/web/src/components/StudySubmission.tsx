@@ -2,6 +2,7 @@ import { AlertTriangle, ArrowRight, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { ComparisonCampaignRecord, CreateCampaignInput } from "@testlab/contracts";
 
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { testlabApi, type SavedScenario } from "../api/client";
 import { createSubmissionKey } from "../model/draftFormModel";
 
@@ -19,6 +20,7 @@ interface PreparedSubmission {
 type Completion = (saved: SavedScenario | null, campaign: ComparisonCampaignRecord | null) => void;
 
 export function useStudySubmission(events: StudyChangeEvents, dirty: boolean, onComplete: Completion) {
+  const readOnly = usePortalReadOnly();
   const [action, setAction] = useState<"save" | "launch" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [partial, setPartial] = useState<PreparedSubmission | null>(null);
@@ -44,7 +46,7 @@ export function useStudySubmission(events: StudyChangeEvents, dirty: boolean, on
     kind: "save" | "launch",
     prepare: (key: typeof versionKey) => Promise<PreparedSubmission>,
   ) {
-    if (locked.current) return;
+    if (readOnly || locked.current) return;
     locked.current = true;
     setError(null);
     setAction(kind);
@@ -76,14 +78,14 @@ export function useStudySubmission(events: StudyChangeEvents, dirty: boolean, on
     <section className="tl-surface-card tl-plan-section" aria-label="Zapisano badanie" aria-busy={Boolean(action)}>
       <h3 className="tl-plan-title"><AlertTriangle size={16} aria-hidden="true" /> Zapisano wersję {partial.saved.version.version_id}</h3>
       <p className="tl-plan-help">Hub nie potwierdził uruchomienia kampanii „{partial.campaign?.title}”.
-        Możesz ponowić start dla tej samej wersji i tych samych ustawień.</p>
+        {!readOnly && "Możesz ponowić start dla tej samej wersji i tych samych ustawień."}</p>
       {feedback}
       <div className="tl-plan-line">
         <button type="button" className="fm-button fm-button--secondary" disabled={Boolean(action)}
           onClick={() => finish(partial.saved, null)}>
           Otwórz zapisaną wersję <ArrowRight size={14} aria-hidden="true" />
         </button>
-        <button type="button" className="fm-button fm-button--primary" disabled={Boolean(action)}
+        <button type="button" className="fm-button fm-button--primary" disabled={readOnly || Boolean(action)}
           onClick={() => void submit("launch", async () => partial)}>
           <RefreshCw size={14} aria-hidden="true" /> {action ? "Uruchamianie…" : "Ponów start kampanii"}
         </button>

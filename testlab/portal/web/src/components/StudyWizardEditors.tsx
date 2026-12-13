@@ -2,6 +2,7 @@ import { Columns2, RefreshCw, RotateCcw, Wand2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import type { FemAirboxConfig, Mx3TranslateResponse, StudySourceKind } from "@testlab/contracts";
 
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { testlabApi } from "../api/client";
 import { formatPolishCount } from "../model/studyStudioModel";
 import { createFemPreviewRequest, presentFemPreview, watchFemPreview, type FemPreviewResult } from "../model/v3Helpers";
@@ -94,7 +95,9 @@ interface TranslationProps extends ScriptPair {
 
 export function WizardTranslationEditors(props: TranslationProps) {
   const { translation, stale, translating, python, mx3, airbox } = props;
-  const [fem, setFem] = useState(false);
+  const readOnly = usePortalReadOnly();
+  const [showFem, setFem] = useState(false);
+  const fem = showFem && !readOnly;
   const [result, setResult] = useState<FemPreviewResult | null>(null);
   const request = useMemo(() => fem && translation
     ? createFemPreviewRequest(python, mx3, airbox, translation) : null,
@@ -114,7 +117,7 @@ export function WizardTranslationEditors(props: TranslationProps) {
             </>
           ) : stale ? "Kod pochodzi z poprzedniej translacji." : "Oczekiwanie na translację skryptu."}
         </span>
-        <button type="button" className="fm-button fm-button--secondary" disabled={translating}
+        <button type="button" className="fm-button fm-button--secondary" disabled={readOnly || translating}
           onClick={props.onTranslate} data-testid="wizard-retranslate-btn">
           <RefreshCw size={14} className={translating ? "tl-spin" : undefined} aria-hidden="true" />
           {translating ? "Tłumaczenie…" : "Odśwież translację"}
@@ -146,7 +149,7 @@ export function WizardTranslationEditors(props: TranslationProps) {
             <div className="tl-segmented" role="group" aria-label="Przełącz wariant FDM i FEM">
               <button type="button" className="tl-segmented__btn" aria-pressed={!fem}
                 onClick={() => setFem(false)} data-testid="wizard-tr-fdm-btn">FDM</button>
-              <button type="button" className="tl-segmented__btn" aria-pressed={fem} disabled={!translation}
+              <button type="button" className="tl-segmented__btn" aria-pressed={fem} disabled={readOnly || !translation}
                 onClick={() => setFem(true)} data-testid="wizard-tr-fem-btn">FEM</button>
             </div>
           </div>

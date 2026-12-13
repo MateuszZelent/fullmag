@@ -201,7 +201,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const sourceCriteriaStale = filesReady && hasMx3File && mx3Source !== (criteriaSource ?? savedMx3?.content)
     && retainedDefinitionRows(assertionRows, stepId).length !== assertionRows.length;
   const entrypointMissing = filesReady && !fileContents[version.entrypoint]?.trim();
-  const saveBlocked = props.planDirty || !filesReady || entrypointMissing || sourceCriteriaStale || savingVersion || translating;
+  const saveBlocked = readOnly || props.planDirty || !filesReady || entrypointMissing || sourceCriteriaStale || savingVersion || translating;
   const oracleScriptSha = savedOracleScriptSha(version.version_id, mx3Source, savedMx3);
   const oracleRef = oracleReferenceForSource(receivedOracleRef, {
     scenarioId: scenario.scenario_id, versionId: version.version_id, scriptSha256: oracleScriptSha,

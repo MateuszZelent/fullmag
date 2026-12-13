@@ -179,6 +179,7 @@ export function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [authInitFailed, setAuthInitFailed] = useState(false);
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const accessRequest = useRef(0);
   const [authError, setAuthError] = useState<string | null>(null);
   const [tokensModalOpen, setTokensModalOpen] = useState(false);
   const [hubUpdateModalOpen, setHubUpdateModalOpen] = useState(false);
@@ -652,6 +653,7 @@ export function App() {
   }, [centerTab, isAuthReady, managementRevision]);
 
   const markSessionExpired = useCallback(() => {
+    accessRequest.current++;
     setRetryId(null);
     setCancelRequest(null);
     setTokensModalOpen(false);
@@ -709,6 +711,38 @@ export function App() {
     return () => { portalSequence.current++; };
   }, [isAuthReady, refreshPortal]);
 
+  // Roles can change without replacing the session cookie. Keep the editor mounted during revalidation.
+  const refreshAccess = useCallback(async (manual = false) => {
+    const request = ++accessRequest.current;
+    try {
+      const session = await testlabApi.getAuthStatus();
+      if (request !== accessRequest.current) return;
+      if ((session.auth_mode === "github_oauth" && !session.authenticated) ||
+        session.user?.user_id !== authStatus?.user?.user_id || session.actor !== authStatus?.actor) {
+        markSessionExpired();
+        return;
+      }
+      if (!session.is_admin) {
+        setHubUpdateModalOpen(false);
+        setHubUpdateStatus(null);
+      }
+      if (portalReadOnly(session)) {
+        setRetryId(null);
+        setCancelRequest(null);
+      }
+      setAuthStatus(session);
+    } catch {
+      if (manual && request === accessRequest.current) {
+        reportProblem("Nie udało się potwierdzić uprawnień. Odśwież dane ponownie.");
+      }
+    }
+  }, [authStatus?.actor, authStatus?.user?.user_id, markSessionExpired, reportProblem]);
+
+  const refreshWorkspace = useCallback(() => {
+    void refreshAccess(true);
+    void refreshPortal();
+  }, [refreshAccess, refreshPortal]);
+
   // Global live SSE subscription so queue, status bar, runs, events, and pipeline runs update automatically.
   useEffect(() => {
     if (!isAuthReady || typeof EventSource === "undefined") return;
@@ -718,22 +752,15 @@ export function App() {
     let opened = false;
     es.onopen = () => {
       setConnected(true);
-      if (opened) void refreshPortal();
+      if (opened) {
+        void refreshAccess();
+        void refreshPortal();
+      }
       opened = true;
     };
     es.onerror = () => {
       setConnected(false);
-      if (authStatus?.auth_mode === "github_oauth") {
-        void testlabApi
-          .getAuthStatus()
-          .then((st) => {
-            if (!st.authenticated) {
-              es.close();
-              markSessionExpired();
-            }
-          })
-          .catch(() => {});
-      }
+      if (authStatus?.auth_mode === "github_oauth") void refreshAccess();
     };
 
     let statusTimer: number | undefined;
@@ -865,7 +892,7 @@ export function App() {
       es.close();
       setStream(null);
     };
-  }, [authStatus?.auth_mode, isAuthReady, markSessionExpired, patchRun, patchStudyRun, refreshPortal]);
+  }, [authStatus?.auth_mode, isAuthReady, patchRun, patchStudyRun, refreshAccess, refreshPortal]);
 
   // One revision-scoped list feeds the tree, DAG and both results views.
   useEffect(() => {
@@ -896,6 +923,7 @@ export function App() {
   }, []);
 
   const handleLogout = useCallback(async () => {
+    accessRequest.current++;
     try {
       await testlabApi.logout();
     } catch {
@@ -1539,7 +1567,7 @@ export function App() {
     </ViewBoundary>
   );
   const content = (
-    readOnly && (centerTab === "wizard" || centerTab === "draft") ? (
+    readOnly && !editing && !writing && (centerTab === "wizard" || centerTab === "draft") ? (
       <section className="tl-empty-state" aria-labelledby="read-only-heading">
         <h2 id="read-only-heading">Tylko do odczytu</h2>
         <p>Możesz przeglądać scenariusze i wyniki. Tworzenie scenariuszy wymaga uprawnień do zapisu.</p>
@@ -1669,7 +1697,7 @@ export function App() {
           setTargetRevision(prev => ({ ...prev, kind: "worktree", checkoutId, nodeId }));
         }}
         onSelectEnvironment={setSelectedEnvId}
-        onRefresh={() => void refreshPortal()}
+        onRefresh={refreshWorkspace}
       />
     ) : studioOpen && selectedScenario ? (
       <ScenarioCard
@@ -1793,7 +1821,7 @@ export function App() {
           if (floatingInspector) setSheet(inspectorOpen ? null : "right");
           else setLayout(prev => ({ ...prev, rightOpen: !prev.rightOpen }));
         }}
-        onRefresh={() => void refreshPortal()}
+        onRefresh={refreshWorkspace}
         onSelectSection={handleSelectLeftSection}
         authStatus={authStatus}
         onOpenTokensModal={() => setTokensModalOpen(true)}
@@ -1815,6 +1843,9 @@ export function App() {
         )}
 
         <main className="tl-center-shell" id="fm-main-content" tabIndex={-1} aria-label="Obszar pracy FullMagValid">
+          {readOnly && editing && <PortalNotice notice={{
+            tone: "warn", text: "Masz teraz dostęp tylko do odczytu. Szkic pozostał w tej karcie. Skopiuj zmiany przed wyjściem.",
+          }} />}
           {detailPending && <div role="status" className="tl-load-line">Wczytywanie wersji…</div>}
           {portalError && <PortalNotice notice={{
             tone: "danger", text: portalError, retry: () => void refreshPortal(),

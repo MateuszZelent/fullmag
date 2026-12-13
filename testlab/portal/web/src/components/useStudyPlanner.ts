@@ -3,6 +3,7 @@ import type {
   FemAirboxConfig, LlgIntegratorChoice, RenderVariantsRequest, RenderVariantsResponse, StudyVariantConfigRecord,
 } from "@testlab/contracts";
 
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { testlabApi } from "../api/client";
 import {
   airboxNumber, matchesStudyPreview, oracleOptions, sweepIssue, type AirboxField, type CustomSweep, type OracleSettings,
@@ -106,7 +107,8 @@ export function useStudyPlanner({ initial, active, studyPy, reference, requiresO
   );
 
   // Invalidate immediately on input change, including the debounce interval. Never authorize a stale queue.
-  const enabled = active && !issue && !pendingEdit;
+  const readOnly = usePortalReadOnly();
+  const enabled = !readOnly && active && !issue && !pendingEdit;
   const current = enabled && result?.request === request && result.generation === generation ? result : null;
   const plan = current?.plan ?? null;
   const pending = enabled && !current;

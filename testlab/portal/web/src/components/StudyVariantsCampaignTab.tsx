@@ -22,6 +22,7 @@ import { useStudySubmission, type StudyChangeEvents } from "./StudySubmission";
 import { planSettings, useStudyPlanner } from "./useStudyPlanner";
 
 export interface StudyVariantsCampaignTabProps extends StudyChangeEvents {
+  readonly keepEditor: boolean;
   readonly scenario: ScenarioDetailRecord;
   readonly version: ScenarioVersionRecord;
   readonly liveDraft?: StudyLiveScriptDraft | null;
@@ -35,7 +36,7 @@ export interface StudyVariantsCampaignTabProps extends StudyChangeEvents {
 
 export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
   const readOnly = usePortalReadOnly();
-  if (readOnly) {
+  if (readOnly && !props.keepEditor) {
     const variants = props.version.default_variants ?? [];
     return (
       <section className="tl-surface-card tl-plan-section" data-testid="saved-study-variants">

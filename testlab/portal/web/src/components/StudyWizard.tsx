@@ -28,6 +28,7 @@ import { StudyPlanScripts } from "./StudyPlanScripts";
 import { useStudySubmission, type StudyChangeEvents } from "./StudySubmission";
 import { StudyWizardCriteria } from "./StudyWizardCriteria";
 import { WizardSourceEditors, WizardTranslationEditors } from "./StudyWizardEditors";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { planSettings, useStudyPlanner } from "./useStudyPlanner";
 
 export interface StudyWizardProps extends StudyChangeEvents {
@@ -115,6 +116,7 @@ interface Confirmation {
 }
 
 export function StudyWizard(props: StudyWizardProps) {
+  const readOnly = usePortalReadOnly();
   const [draft, setDraft] = useState(() => sourceDraft("clean"));
   const [template, setTemplate] = useState<Preset>("clean");
   const [initialPlan, setInitialPlan] = useState(() => presetSettings("clean"));
@@ -237,6 +239,7 @@ export function StudyWizard(props: StudyWizardProps) {
     }
   }
   function requestTranslation(target: number) {
+    if (readOnly) return;
     if (!draft.editedPython) return void translate(target);
     setConfirmation({
       title: "Zastąpić edytowany skrypt Pythona?",
@@ -327,7 +330,7 @@ export function StudyWizard(props: StudyWizardProps) {
             {steps.map((item, index) => (
               <li className="tl-wizard-stepper__item" key={item.id}>
                 <button type="button" className={`tl-wizard-step-btn ${index === stepIndex ? "tl-wizard-step-btn--active" : ""}`}
-                  id={`wizard-step-${item.id}`} data-testid={`wizard-step-${item.id}`} disabled={busy}
+                  id={`wizard-step-${item.id}`} data-testid={`wizard-step-${item.id}`} disabled={busy || (readOnly && mx3 && !translation && item.id !== "source")}
                   aria-current={index === stepIndex ? "step" : undefined} onClick={() => selectStep(index)}>
                   <span className="tl-wizard-step-num">{item.number}</span>{stepLabels[item.id]}
                 </button>
@@ -480,7 +483,7 @@ export function StudyWizard(props: StudyWizardProps) {
           </div>
           {step.id !== "queue" ? (
             <button type="button" className="fm-button fm-button--primary" data-testid="wizard-next-btn"
-              disabled={busy || (step.id === "variants" && !planner.plan)} onClick={() => selectStep(stepIndex + 1)}>
+              disabled={busy || (step.id === "variants" && !planner.plan) || (readOnly && mx3 && !translation)} onClick={() => selectStep(stepIndex + 1)}>
               {translating ? "Tłumaczenie…" : `Dalej · ${stepLabels[steps[stepIndex + 1]!.id]}`}
               <ArrowRight size={14} aria-hidden="true" />
             </button>
@@ -499,7 +502,7 @@ export function StudyWizard(props: StudyWizardProps) {
           )}
         </div>
       </div>
-      {confirmation && (
+      {!readOnly && confirmation && (
         <ConfirmDialog open destructive title={confirmation.title} message={confirmation.message} confirmLabel={confirmation.confirmLabel}
           onCancel={() => setConfirmation(null)} onConfirm={() => { setConfirmation(null); confirmation.apply(); }} />
       )}

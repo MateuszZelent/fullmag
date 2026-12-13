@@ -489,6 +489,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
             <div hidden={effectiveSubTab !== "variants"}>
               <StudyVariantsCampaignTab
                 key={version.version_id}
+                keepEditor={props.planDirty || props.planBusy}
                 onDirtyChange={props.onPlanDirtyChange}
                 onBusyChange={props.onPlanBusyChange}
                 scenario={scenario}

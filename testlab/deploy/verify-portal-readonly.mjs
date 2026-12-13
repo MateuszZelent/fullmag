@@ -57,6 +57,33 @@ export async function verifyReadOnly(page, origin, store, oldest, show) {
   await show(page, "viewer-" + width);
   await verifyReadOnlyStudio(page, origin);
   await verifyReadOnlyExecution(page, origin, oldest);
+  // A role can change while the cookie and the tab stay open.
+  const changeRole = async role => {
+    store.setUserRbacRole(user.user_id, role);
+    await page.getByTestId("header-compact-menu-trigger").click();
+    await page.getByRole("button", { name: "Odśwież dane" }).click();
+  };
+  await page.goto(origin + "/?view=ui");
+  const create = catalog.getByTestId("catalog-hub-new-study-btn");
+  await expect(catalog.getByText("Tylko do odczytu")).toBeVisible();
+  await changeRole("member");
+  await expect(create).toBeVisible();
+  await changeRole("viewer");
+  await expect(catalog.getByText("Tylko do odczytu")).toBeVisible();
+  await expect(create).toHaveCount(0);
+  await changeRole("member");
+  await create.click();
+  const title = page.getByTestId("draft-title");
+  await title.fill("Lokalny szkic");
+  await changeRole("viewer");
+  await expect(page.getByTestId("portal-notice")).toContainText("tylko do odczytu");
+  await expect(title).toHaveValue("Lokalny szkic");
+  await expect(page.getByTestId("draft-save-button")).toBeDisabled();
+  await page.keyboard.press("Control+s");
+  await page.getByTestId("scenario-draft-form").getByRole("button", { name: "Anuluj", exact: true }).click();
+  await page.getByRole("button", { name: "Porzuć zmiany" }).click();
+  await expect(catalog.getByText("Tylko do odczytu")).toBeVisible();
+  await expect(create).toHaveCount(0);
   assert.deepEqual(errors, [], "Viewer navigation must work without writes, permission errors or page exceptions");
   console.log("Viewer", width, "browsed scripts, results, jobs and schedules without writes or forbidden requests");
 }

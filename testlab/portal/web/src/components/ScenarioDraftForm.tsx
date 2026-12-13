@@ -25,6 +25,7 @@ import {
   type DraftAssertionFormRow,
   type DraftFormState,
 } from "../model/draftFormModel";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
 
@@ -57,6 +58,7 @@ function nextFreeIndex(prefix: string, ids: string[]): number {
 }
 
 export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
+  const readOnly = usePortalReadOnly();
   const { state } = props;
   const allowedKinds = allowedAssertionKindsForMode(state.mode, state.ui_scope);
   const isUi = state.mode === "ui";
@@ -188,7 +190,7 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
-    if (props.saving || sourceMissing) return;
+    if (readOnly || props.saving || sourceMissing) return;
     props.onSubmit();
   };
 
@@ -851,7 +853,7 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
           type="submit"
           className="fm-button fm-button--primary"
           style={{ paddingInline: 16 }}
-          disabled={props.saving || sourceMissing}
+          disabled={readOnly || props.saving || sourceMissing}
           aria-describedby={sourceMissing ? "tl-draft-source-error" : undefined}
           data-testid="draft-save-button"
         >
