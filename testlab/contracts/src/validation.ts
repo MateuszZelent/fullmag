@@ -2362,7 +2362,12 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
   if ((input.steps === undefined || input.steps === null) && mode === "solver_headless") {
     normalizedSteps.push({ step_id: "solve", action: "Execute solver scenario" });
     stepIds.add("solve");
-  } else if ((input.steps === undefined || input.steps === null) && hasNonEmptyUiStages) {
+  } else if (
+    (input.steps === undefined ||
+      input.steps === null ||
+      (Array.isArray(input.steps) && input.steps.length === 0)) &&
+    hasNonEmptyUiStages
+  ) {
     for (const stage of uiStagesValidation!.ui_stages!) {
       if (IDENTIFIER_RE.test(stage.stage_id) && !stepIds.has(stage.stage_id)) {
         stepIds.add(stage.stage_id);

@@ -502,3 +502,33 @@ test("exposes GuardianReport contract and declares v4 UI properties in scenario-
     assert.ok(defName in schema.$defs, `Missing '${defName}' in scenario-v1.schema.json $defs`);
   }
 });
+
+test("validateScenarioManifest synthesizes steps from non-empty ui_stages even when explicit steps: [] is provided", () => {
+  const res = validateScenarioManifest({
+    schema_version: "testlab/v1",
+    scenario_id: "ui-empty-steps-array",
+    title: "UI Empty Steps Array Synthesis",
+    mode: "ui",
+    ui_scope: "interface_only",
+    steps: [],
+    assertions: [],
+    ui_stages: [
+      {
+        stage_id: "stage_1",
+        title: "Open command search",
+        setup_actions: [],
+        seal_action: {
+          kind: "click",
+          target: { strategy: "aria_role", role: "button", name: "Command search" },
+        },
+        barriers: [],
+        assertions: [],
+        guardian_checkpoint: "quick",
+      },
+    ],
+  });
+  assert.equal(res.ok, true, JSON.stringify(res.errors));
+  assert.deepEqual(res.manifest?.steps, [
+    { step_id: "stage_1", action: "Open command search" },
+  ]);
+});
