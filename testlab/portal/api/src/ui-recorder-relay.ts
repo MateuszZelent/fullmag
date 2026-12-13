@@ -6,7 +6,9 @@ import type { Duplex } from "node:stream";
 
 export const RFC6455_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 export const DEFAULT_RECORDER_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
-export const DEFAULT_MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024; // 16 MiB per frame/message
+export const DEFAULT_LEASE_RENEWAL_THROTTLE_MS = 30 * 1000;
+export const DEFAULT_MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024; // 16 MiB per browser client frame/message
+export const DEFAULT_WORKER_TUNNEL_MAX_WS_PAYLOAD_BYTES = 96 * 1024 * 1024; // 96 MiB for <= 64 MiB binary (.fms Base64) worker tunnel sync
 
 const WS_OPCODE_CONTINUATION = 0x0;
 const WS_OPCODE_TEXT = 0x1;
@@ -559,8 +561,10 @@ export interface RegisterRelaySessionInput {
 export interface UiRecorderRelayHubOptions {
   readonly defaultIdleTimeoutMs?: number;
   readonly sweepIntervalMs?: number;
+  readonly leaseRenewalThrottleMs?: number;
   readonly nowFn?: () => number;
   readonly onIdleExpire?: (recorderSessionId: string) => void;
+  readonly onClientActivity?: (recorderSessionId: string) => void;
 }
 
 interface RelaySessionState {
@@ -568,6 +572,7 @@ interface RelaySessionState {
   readonly ownerUserId: string;
   readonly idleTimeoutMs: number;
   lastActivityAtMs: number;
+  lastLeaseRenewedAtMs: number;
   clientSend: RelaySendFn | null;
   clientClose: (() => void) | null;
   workerSend: RelaySendFn | null;
@@ -581,14 +586,19 @@ interface RelaySessionState {
 export class UiRecorderRelayHub {
   private readonly sessions = new Map<string, RelaySessionState>();
   private readonly defaultIdleTimeoutMs: number;
+  private readonly leaseRenewalThrottleMs: number;
   private readonly nowFn: () => number;
   private readonly onIdleExpire?: (recorderSessionId: string) => void;
+  private readonly onClientActivity?: (recorderSessionId: string) => void;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: UiRecorderRelayHubOptions = {}) {
     this.defaultIdleTimeoutMs = options.defaultIdleTimeoutMs ?? DEFAULT_RECORDER_IDLE_TIMEOUT_MS;
+    this.leaseRenewalThrottleMs =
+      options.leaseRenewalThrottleMs ?? DEFAULT_LEASE_RENEWAL_THROTTLE_MS;
     this.nowFn = options.nowFn ?? (() => Date.now());
     this.onIdleExpire = options.onIdleExpire;
+    this.onClientActivity = options.onClientActivity;
 
     const sweepMs = options.sweepIntervalMs ?? 30_000;
     if (sweepMs > 0 && !options.nowFn) {
@@ -609,16 +619,18 @@ export class UiRecorderRelayHub {
     if (!id || !owner) {
       throw new Error("INVALID_RECORDER_SESSION: recorderSessionId and ownerUserId are required.");
     }
+    const now = this.nowFn();
     const existing = this.sessions.get(id);
     if (existing) {
-      existing.lastActivityAtMs = this.nowFn();
+      existing.lastActivityAtMs = now;
       return;
     }
     this.sessions.set(id, {
       recorderSessionId: id,
       ownerUserId: owner,
       idleTimeoutMs: input.idleTimeoutMs ?? this.defaultIdleTimeoutMs,
-      lastActivityAtMs: this.nowFn(),
+      lastActivityAtMs: now,
+      lastLeaseRenewedAtMs: now,
       clientSend: null,
       clientClose: null,
       workerSend: null,
@@ -728,10 +740,11 @@ export class UiRecorderRelayHub {
    * - If 0 frames are un-ACKed and client is connected, delivers immediately and marks 1 in-flight.
    * - While 1 frame is un-ACKed (or before client attaches), overwrites a single `latestQueuedFrame`
    *   slot, dropping stale intermediate frames without unbounded memory buildup.
+   * Note: Passive screencast frames intentionally do NOT reset `lastActivityAtMs` so an
+   * animated/repainting page never defeats the 15-minute idle session reaper.
    */
   forwardWorkerFrame(recorderSessionId: string, framePayload: RelayPayload): void {
     const session = this.requireSession(recorderSessionId);
-    session.lastActivityAtMs = this.nowFn();
 
     if (session.clientSend && !session.frameInFlight) {
       session.frameInFlight = true;
@@ -744,11 +757,11 @@ export class UiRecorderRelayHub {
   /**
    * Called when browser client acknowledges rendering the current in-flight screencast frame.
    * Flushes `latestQueuedFrame` if one arrived while busy; otherwise clears `frameInFlight`.
+   * Passive `frame_ack` intentionally does NOT reset `lastActivityAtMs`.
    */
   ackClientFrame(recorderSessionId: string): void {
     const session = this.sessions.get(recorderSessionId);
     if (!session) return;
-    session.lastActivityAtMs = this.nowFn();
 
     if (session.clientSend && session.latestQueuedFrame !== null) {
       const nextFrame = session.latestQueuedFrame;
@@ -761,33 +774,39 @@ export class UiRecorderRelayHub {
   }
 
   /**
-   * Forwards non-frame JSON control / stage / drift events reliably without dropping them.
+   * Forwards non-frame JSON control / stage / drift events reliably without dropping them,
+   * stripping any multi-megabyte `fixtures` map so raw `.fms` archives never leak to `/client`.
    */
   forwardWorkerEvent(recorderSessionId: string, eventJson: string): void {
     const session = this.requireSession(recorderSessionId);
-    session.lastActivityAtMs = this.nowFn();
+    let sanitizedJson = eventJson;
 
     try {
-      const parsed = JSON.parse(eventJson) as { type?: unknown };
+      const parsed = JSON.parse(eventJson) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && "fixtures" in parsed) {
+        const { fixtures: _omitFixtures, ...withoutFixtures } = parsed;
+        sanitizedJson = JSON.stringify(withoutFixtures);
+      }
       if (parsed.type === "session_snapshot" || parsed.type === "stage_sealed") {
-        session.latestSnapshotJson = eventJson;
+        session.latestSnapshotJson = sanitizedJson;
       }
     } catch {
       // Non-JSON text payload; forward as-is
     }
 
     if (session.clientSend) {
-      session.clientSend(eventJson);
+      session.clientSend(sanitizedJson);
     }
   }
 
   /**
    * Forwards authenticated owner input / recorder commands reliably to the worker tunnel.
+   * Passive `frame_ack` messages do not count as user activity; genuine user input & control
+   * commands reset `lastActivityAtMs` and trigger throttled SQLite lease renewals.
    */
   forwardClientCommand(recorderSessionId: string, userId: string, commandJson: string): void {
     const session = this.requireSession(recorderSessionId);
     this.assertOwner(session, userId);
-    session.lastActivityAtMs = this.nowFn();
 
     try {
       const parsed = JSON.parse(commandJson) as { type?: unknown };
@@ -797,6 +816,17 @@ export class UiRecorderRelayHub {
       }
     } catch {
       // Forward raw message if not JSON
+    }
+
+    const now = this.nowFn();
+    session.lastActivityAtMs = now;
+    if (now - session.lastLeaseRenewedAtMs >= this.leaseRenewalThrottleMs) {
+      session.lastLeaseRenewedAtMs = now;
+      try {
+        this.onClientActivity?.(recorderSessionId);
+      } catch {
+        // Ignore non-fatal lease touch errors
+      }
     }
 
     if (session.workerSend) {

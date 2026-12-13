@@ -60,13 +60,20 @@ import {
 } from "./session-seeder.js";
 import {
   claimNextUiRecorderSessionFromHub,
+  createUiRecorderWorkerLoop,
   dispatchRemoteInputToCdp,
   encodeCdpInputModifiers,
+  resolveCdpVirtualKeyCode,
+  UiRecorderWorkerLoop,
   UiRecorderWorkerSessionRunner,
+  UiWorkerBrowserMutex,
+  WORKER_TUNNEL_MAX_WS_PAYLOAD_BYTES,
   type CdpModifierFlags,
   type CdpSessionLike,
   type ClaimedRecorderWorkerAssignment,
+  type OpenedRecorderBrowserTarget,
   type RemoteCdpInputEvent,
+  type UiRecorderWorkerLoopOptions,
   type UiRecorderWorkerSessionRunnerOptions,
 } from "./recorder-worker.js";
 
@@ -77,15 +84,20 @@ export {
   buildWebGlChromiumArgs,
   claimNextUiRecorderSessionFromHub,
   createPlaywrightDomReadinessProbe,
+  createUiRecorderWorkerLoop,
   decodeFmsFixtureToBase64,
   dispatchRemoteInputToCdp,
   encodeCdpInputModifiers,
   formatSessionScopeHeader,
   FullmagV2UiTargetObserverAdapter,
+  resolveCdpVirtualKeyCode,
   resolveSafePackageFile,
   seedControlRoomSession,
   SessionScopeTracker,
+  UiRecorderWorkerLoop,
   UiRecorderWorkerSessionRunner,
+  UiWorkerBrowserMutex,
+  WORKER_TUNNEL_MAX_WS_PAYLOAD_BYTES,
   type ActiveWorktreeGuardOptions,
   type AwaitFiveGateReadinessOptions,
   type CdpModifierFlags,
@@ -94,10 +106,12 @@ export {
   type FiveGateDomReadinessProbe,
   type FiveGateReadinessResult,
   type FullmagV2UiTargetObserverOptions,
+  type OpenedRecorderBrowserTarget,
   type PlaywrightPageReadinessTarget,
   type RemoteCdpInputEvent,
   type SeedControlRoomSessionOptions,
   type SessionScopePin,
+  type UiRecorderWorkerLoopOptions,
   type UiRecorderWorkerSessionRunnerOptions,
   type WebGlContextHealthSnapshot,
 };
@@ -1300,12 +1314,14 @@ export function createUiRunnerLoop(options: {
   readonly pollIntervalMs?: number;
   readonly overrideTargetUrl?: string;
   readonly observer?: UiTargetObserverAdapter;
+  readonly browserMutex?: UiWorkerBrowserMutex;
 }): WorkerRunnerLoop {
   const client = createUiWorkerClient(options.baseUrl, options.workerToken);
   const executor = new PlaywrightUiExecutor({
     observer: options.observer,
     overrideTargetUrl: options.overrideTargetUrl,
   });
+  const mutex = options.browserMutex;
   return new WorkerRunnerLoop({
     client,
     workerId: options.workerId,
@@ -1314,7 +1330,15 @@ export function createUiRunnerLoop(options: {
     capabilities: ["chromium", "playwright", "trace-zip", "solver-evidence-read", "contract-v1"],
     environmentIds: options.environmentIds,
     pollIntervalMs: options.pollIntervalMs,
-    executor: (ctx) => executor.executeAttempt(ctx),
+    canClaim: mutex ? () => !mutex.isBusy : undefined,
+    executor: async (ctx) => {
+      const release = mutex ? await mutex.acquire() : null;
+      try {
+        return await executor.executeAttempt(ctx);
+      } finally {
+        release?.();
+      }
+    },
   });
 }
 

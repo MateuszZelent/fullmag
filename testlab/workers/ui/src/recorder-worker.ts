@@ -15,8 +15,10 @@ import {
   type RecorderWireCommand,
   type RecorderWireEvent,
 } from "@testlab/playwright";
+import { buildWebGlChromiumArgs } from "./readiness.js";
 
 const RFC6455_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+export const WORKER_TUNNEL_MAX_WS_PAYLOAD_BYTES = 96 * 1024 * 1024; // 96 MiB for <= 64 MiB binary .fms Base64 sync
 const WS_OPCODE_CONTINUATION = 0x0;
 const WS_OPCODE_TEXT = 0x1;
 const WS_OPCODE_BINARY = 0x2;
@@ -108,6 +110,71 @@ function mapMouseButton(button?: number): "left" | "middle" | "right" | "back" |
   }
 }
 
+const SPECIAL_VIRTUAL_KEY_CODES: Readonly<Record<string, number>> = {
+  Backspace: 8,
+  Tab: 9,
+  Enter: 13,
+  Shift: 16,
+  ShiftLeft: 16,
+  ShiftRight: 16,
+  Control: 17,
+  ControlLeft: 17,
+  ControlRight: 17,
+  Alt: 18,
+  AltLeft: 18,
+  AltRight: 18,
+  Escape: 27,
+  " ": 32,
+  Space: 32,
+  PageUp: 33,
+  PageDown: 34,
+  End: 35,
+  Home: 36,
+  ArrowLeft: 37,
+  ArrowUp: 38,
+  ArrowRight: 39,
+  ArrowDown: 40,
+  Insert: 45,
+  Delete: 46,
+  Meta: 91,
+  MetaLeft: 91,
+  MetaRight: 92,
+};
+
+export function resolveCdpVirtualKeyCode(event: {
+  readonly key: string;
+  readonly code?: string;
+  readonly windowsVirtualKeyCode?: number;
+}): number | undefined {
+  if (typeof event.windowsVirtualKeyCode === "number" && event.windowsVirtualKeyCode > 0) {
+    return event.windowsVirtualKeyCode;
+  }
+  const byKey = SPECIAL_VIRTUAL_KEY_CODES[event.key];
+  if (typeof byKey === "number") return byKey;
+  if (event.code) {
+    const byCode = SPECIAL_VIRTUAL_KEY_CODES[event.code];
+    if (typeof byCode === "number") return byCode;
+    if (/^Key[A-Z]$/.test(event.code)) {
+      return event.code.charCodeAt(3);
+    }
+    if (/^Digit[0-9]$/.test(event.code)) {
+      return event.code.charCodeAt(5);
+    }
+    const fnMatch = event.code.match(/^F([1-9]|1[0-2])$/);
+    if (fnMatch) {
+      return 111 + Number(fnMatch[1]);
+    }
+  }
+  if (event.key.length === 1) {
+    const upper = event.key.toUpperCase();
+    const ch = upper.charCodeAt(0);
+    if ((ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57)) {
+      return ch;
+    }
+  }
+  return undefined;
+}
+
 export async function dispatchRemoteInputToCdp(
   cdp: CdpSessionLike,
   event: RemoteCdpInputEvent,
@@ -133,16 +200,17 @@ export async function dispatchRemoteInputToCdp(
         typeof candidateChar === "string" &&
         candidateChar.length === 1;
       const text = hasPrintableText ? candidateChar : undefined;
+      const vk = resolveCdpVirtualKeyCode(event);
       await cdp.send("Input.dispatchKeyEvent", {
         type: event.kind === "keyup" ? "keyUp" : text ? "keyDown" : "rawKeyDown",
         modifiers,
         key: event.key,
         ...(event.code ? { code: event.code } : {}),
         ...(text ? { text, unmodifiedText: text } : {}),
-        ...(typeof event.windowsVirtualKeyCode === "number"
+        ...(typeof vk === "number"
           ? {
-              windowsVirtualKeyCode: event.windowsVirtualKeyCode,
-              nativeVirtualKeyCode: event.windowsVirtualKeyCode,
+              windowsVirtualKeyCode: vk,
+              nativeVirtualKeyCode: vk,
             }
           : {}),
       });
@@ -210,7 +278,7 @@ class OutboundTunnelSocket {
   private readonly onTextListeners = new Set<(text: string) => void>();
   private readonly onCloseListeners = new Set<() => void>();
 
-  constructor(socket: Duplex, head?: Buffer, maxPayloadBytes = 16 * 1024 * 1024) {
+  constructor(socket: Duplex, head?: Buffer, maxPayloadBytes = WORKER_TUNNEL_MAX_WS_PAYLOAD_BYTES) {
     this.socket = socket;
     this.maxPayloadBytes = maxPayloadBytes;
     const netSock = socket as Socket;
@@ -489,6 +557,8 @@ export class UiRecorderWorkerSessionRunner {
   private detachPlaywright: (() => void) | null = null;
   private screencastListener: ((payload: any) => void) | null = null;
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly syncedFixtureDigests = new Map<string, string>();
+  private readonly closedWaiters = new Set<() => void>();
   private stopped = false;
 
   constructor(options: UiRecorderWorkerSessionRunnerOptions) {
@@ -561,16 +631,44 @@ export class UiRecorderWorkerSessionRunner {
     return this.recorderHost;
   }
 
+  private syncChangedFixturesToHub(): void {
+    if (!this.tunnel?.isOpen) return;
+    const allFixtures = this.recorderHost.getGeneratedFixtures();
+    const changed: Record<string, string> = {};
+    let changedCount = 0;
+    for (const [relPath, content] of Object.entries(allFixtures)) {
+      const digest = `${content.length}:${createHash("sha256").update(content, "utf8").digest("hex")}`;
+      if (this.syncedFixtureDigests.get(relPath) !== digest) {
+        this.syncedFixtureDigests.set(relPath, digest);
+        changed[relPath] = content;
+        changedCount += 1;
+      }
+    }
+    if (changedCount > 0 && this.tunnel.isOpen) {
+      this.tunnel.sendText(JSON.stringify({ type: "draft_fixtures_sync", fixtures: changed }));
+    }
+  }
+
   private forwardHostWireEvent(event: RecorderWireEvent): void {
     if (!this.tunnel?.isOpen) return;
-    const fixtures = this.recorderHost.getGeneratedFixtures();
-    const hasFixtures = Object.keys(fixtures).length > 0;
-    this.tunnel.sendText(
-      JSON.stringify({
-        ...event,
-        ...(hasFixtures ? { fixtures } : {}),
-      }),
-    );
+    this.syncChangedFixturesToHub();
+    this.tunnel.sendText(JSON.stringify(event));
+  }
+
+  waitUntilClosed(): Promise<void> {
+    if (this.stopped || !this.tunnel?.isOpen) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this.closedWaiters.add(resolve);
+    });
+  }
+
+  private notifyClosedWaiters(): void {
+    for (const resolve of [...this.closedWaiters]) {
+      this.closedWaiters.delete(resolve);
+      resolve();
+    }
   }
 
   async start(): Promise<void> {
@@ -579,6 +677,9 @@ export class UiRecorderWorkerSessionRunner {
       this.options.tunnelWsUrl,
       this.options.workerBearerToken,
     );
+    this.tunnel.onClose(() => {
+      this.notifyClosedWaiters();
+    });
 
     if (this.options.page) {
       const handle = await this.recorderHost.attachPlaywrightTarget(this.options.page);
@@ -656,10 +757,7 @@ export class UiRecorderWorkerSessionRunner {
         typeof parsed.command === "object"
       ) {
         await this.recorderHost.handleWireCommand(parsed.command as RecorderWireCommand);
-        const fixtures = this.recorderHost.getGeneratedFixtures();
-        if (Object.keys(fixtures).length > 0 && this.tunnel?.isOpen) {
-          this.tunnel.sendText(JSON.stringify({ type: "draft_fixtures_sync", fixtures }));
-        }
+        this.syncChangedFixturesToHub();
         return;
       }
     } catch (err) {
@@ -691,7 +789,295 @@ export class UiRecorderWorkerSessionRunner {
     this.detachPlaywright = null;
     this.tunnel?.close(1000);
     this.tunnel = null;
+    this.notifyClosedWaiters();
   }
+}
+
+/**
+ * Shared single-browser mutex coordinating batch `WorkerRunnerLoop` UI runs and
+ * interactive Mode B `UiRecorderWorkerLoop` sessions on the same `runner-ui` process.
+ */
+export class UiWorkerBrowserMutex {
+  private locked = false;
+  private readonly queue: Array<() => void> = [];
+
+  get isBusy(): boolean {
+    return this.locked;
+  }
+
+  tryAcquire(): (() => void) | null {
+    if (this.locked) return null;
+    this.locked = true;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.releaseNext();
+    };
+  }
+
+  async acquire(): Promise<() => void> {
+    const immediate = this.tryAcquire();
+    if (immediate) return immediate;
+    await new Promise<void>((resolve) => {
+      this.queue.push(resolve);
+    });
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.releaseNext();
+    };
+  }
+
+  private releaseNext(): void {
+    const next = this.queue.shift();
+    if (next) {
+      next();
+    } else {
+      this.locked = false;
+    }
+  }
+}
+
+export interface OpenedRecorderBrowserTarget {
+  readonly page?: Page;
+  readonly cdpSession: CdpSessionLike;
+  readonly viewport: { readonly width: number; readonly height: number };
+  readonly recorderHostOptions?: Partial<FullmagRecorderSessionHostOptions>;
+  close(): Promise<void>;
+}
+
+export interface UiRecorderWorkerLoopOptions {
+  readonly baseUrl: string;
+  readonly workerId: string;
+  readonly workerToken?: string;
+  readonly nodeId?: string | null;
+  readonly pollIntervalMs?: number;
+  readonly overrideTargetUrl?: string;
+  readonly browserMutex?: UiWorkerBrowserMutex;
+  readonly fetchImpl?: typeof fetch;
+  readonly browserSessionFactory?: (
+    session: UiRecorderSessionRecord,
+    targetUrl: string,
+  ) => Promise<OpenedRecorderBrowserTarget>;
+  readonly logger?: (entry: Record<string, unknown>) => void;
+}
+
+function parseViewportSpec(spec?: string | null): { readonly width: number; readonly height: number } {
+  if (typeof spec === "string") {
+    const match = spec.trim().match(/^(\d{3,5})x(\d{3,5})(?:@\d+)?$/i);
+    if (match) {
+      return { width: Number(match[1]), height: Number(match[2]) };
+    }
+  }
+  return { width: 1440, height: 900 };
+}
+
+function toHubWebSocketBaseUrl(httpBaseUrl: string): string {
+  const clean = httpBaseUrl.replace(/\/+$/, "");
+  if (clean.startsWith("https://")) {
+    return `wss://${clean.slice("https://".length)}`;
+  }
+  if (clean.startsWith("http://")) {
+    return `ws://${clean.slice("http://".length)}`;
+  }
+  return clean;
+}
+
+async function defaultOpenPlaywrightRecorderBrowserTarget(
+  session: UiRecorderSessionRecord,
+  targetUrl: string,
+): Promise<OpenedRecorderBrowserTarget> {
+  const { chromium } = await import("@playwright/test");
+  const viewport = parseViewportSpec(session.viewport_spec);
+  const args = buildWebGlChromiumArgs(session.webgl_profile ?? "swiftshader");
+  const browser = await chromium.launch({
+    headless: true,
+    args,
+  });
+  try {
+    const context = await browser.newContext({ viewport });
+    const page = await context.newPage();
+    await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 }).catch(() => {});
+    const cdpSession = (await context.newCDPSession(page)) as unknown as CdpSessionLike;
+    return {
+      page,
+      cdpSession,
+      viewport,
+      recorderHostOptions: { apiBaseUrl: targetUrl },
+      async close() {
+        await cdpSession.detach?.().catch(() => {});
+        await context.close().catch(() => {});
+        await browser.close().catch(() => {});
+      },
+    };
+  } catch (err) {
+    await browser.close().catch(() => {});
+    throw err;
+  }
+}
+
+export class UiRecorderWorkerLoop {
+  private readonly options: UiRecorderWorkerLoopOptions;
+  private readonly log: (entry: Record<string, unknown>) => void;
+  private stopRequested = false;
+  private wakeWaiter: (() => void) | null = null;
+  private activeRunner: UiRecorderWorkerSessionRunner | null = null;
+
+  constructor(options: UiRecorderWorkerLoopOptions) {
+    this.options = options;
+    this.log = options.logger ?? ((entry) => console.log(JSON.stringify(entry)));
+  }
+
+  private get effectiveNodeId(): string {
+    return (
+      this.options.nodeId?.trim() ||
+      process.env.FULLMAGVALID_NODE_ID?.trim() ||
+      os.hostname()
+    );
+  }
+
+  private waitForNextPoll(pollMs: number): Promise<void> {
+    return new Promise((resolve) => {
+      if (this.stopRequested) {
+        resolve();
+        return;
+      }
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (this.wakeWaiter === done) {
+          this.wakeWaiter = null;
+        }
+        resolve();
+      };
+      const timer = setTimeout(done, pollMs);
+      this.wakeWaiter = done;
+    });
+  }
+
+  async start(): Promise<void> {
+    this.stopRequested = false;
+    const pollMs = Math.max(40, this.options.pollIntervalMs ?? 1200);
+    const token = this.options.workerToken?.trim() ?? "";
+
+    if (!token) {
+      this.log({
+        event: "testlab.ui_recorder_worker.disabled_no_token",
+        workerId: this.options.workerId,
+      });
+      while (!this.stopRequested) {
+        await this.waitForNextPoll(Math.max(1000, pollMs));
+      }
+      return;
+    }
+
+    const factory =
+      this.options.browserSessionFactory ?? defaultOpenPlaywrightRecorderBrowserTarget;
+    const wsBase = toHubWebSocketBaseUrl(this.options.baseUrl);
+
+    while (!this.stopRequested) {
+      if (this.options.browserMutex?.isBusy) {
+        await this.waitForNextPoll(pollMs);
+        continue;
+      }
+
+      let releaseMutex: (() => void) | null = null;
+      let claimedSession: UiRecorderSessionRecord | null = null;
+      let openedTarget: OpenedRecorderBrowserTarget | null = null;
+      let runner: UiRecorderWorkerSessionRunner | null = null;
+
+      try {
+        const claimed = await claimNextUiRecorderSessionFromHub({
+          hubBaseUrl: this.options.baseUrl,
+          workerBearerToken: token,
+          workerId: this.options.workerId,
+          nodeId: this.effectiveNodeId,
+          fetchImpl: this.options.fetchImpl,
+        });
+
+        if (!claimed.claimed || !claimed.session || !claimed.tunnel_ws_path) {
+          await this.waitForNextPoll(pollMs);
+          continue;
+        }
+
+        claimedSession = claimed.session;
+        releaseMutex = this.options.browserMutex
+          ? await this.options.browserMutex.acquire()
+          : () => {};
+
+        const targetUrl = (
+          this.options.overrideTargetUrl ??
+          process.env.TESTLAB_UI_TARGET_URL ??
+          claimed.target_url ??
+          "http://target-app.internal:8080"
+        ).replace(/\/+$/, "");
+
+        this.log({
+          event: "testlab.ui_recorder_worker.session_claimed",
+          workerId: this.options.workerId,
+          recorderSessionId: claimedSession.recorder_session_id,
+          webglProfile: claimedSession.webgl_profile,
+          targetUrl,
+        });
+
+        openedTarget = await factory(claimedSession, targetUrl);
+        runner = new UiRecorderWorkerSessionRunner({
+          tunnelWsUrl: `${wsBase}${claimed.tunnel_ws_path}`,
+          workerBearerToken: token,
+          cdpSession: openedTarget.cdpSession,
+          page: openedTarget.page,
+          viewport: openedTarget.viewport,
+          recorderHostOptions: openedTarget.recorderHostOptions,
+        });
+        this.activeRunner = runner;
+
+        await runner.start();
+        if (!this.stopRequested) {
+          await runner.waitUntilClosed();
+        }
+      } catch (err) {
+        this.log({
+          event: "testlab.ui_recorder_worker.error",
+          workerId: this.options.workerId,
+          recorderSessionId: claimedSession?.recorder_session_id ?? null,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        if (!claimedSession) {
+          await this.waitForNextPoll(pollMs);
+          continue;
+        }
+      } finally {
+        if (this.activeRunner === runner) {
+          this.activeRunner = null;
+        }
+        if (runner) {
+          await runner.stop().catch(() => {});
+        }
+        if (openedTarget) {
+          await openedTarget.close().catch(() => {});
+        }
+        releaseMutex?.();
+      }
+    }
+  }
+
+  stop(): void {
+    this.stopRequested = true;
+    if (this.activeRunner) {
+      void this.activeRunner.stop().catch(() => {});
+    }
+    this.wakeWaiter?.();
+  }
+}
+
+export function createUiRecorderWorkerLoop(
+  options: UiRecorderWorkerLoopOptions,
+): UiRecorderWorkerLoop {
+  return new UiRecorderWorkerLoop(options);
 }
 
 export interface ClaimedRecorderWorkerAssignment {

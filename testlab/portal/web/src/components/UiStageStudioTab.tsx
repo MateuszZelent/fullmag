@@ -36,6 +36,21 @@ import {
 } from "./StageRecorderRail";
 import type { StudyRuns } from "./StudyRunPages";
 
+export interface ScreencastFrameEnvelope {
+  readonly seq: number;
+  readonly data: string;
+}
+
+export function nextScreencastFrameEnvelope(
+  prev: ScreencastFrameEnvelope | null,
+  data: string,
+): ScreencastFrameEnvelope {
+  return {
+    seq: (prev?.seq ?? 0) + 1,
+    data,
+  };
+}
+
 export function buildModeACliRecordCommand(scenarioId: string, hubOrigin: string): string {
   const cleanOrigin = hubOrigin.trim().replace(/\/+$/, "") || "http://127.0.0.1:4180";
   return `npx testlab ui record ${scenarioId} --hub ${cleanOrigin}`;
@@ -123,7 +138,7 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
   const [activeSession, setActiveSession] = useState<UiRecorderSessionRecord | null>(null);
   const [startingModeB, setStartingModeB] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
-  const [frameBase64Jpeg, setFrameBase64Jpeg] = useState<string | null>(null);
+  const [screencastFrame, setScreencastFrame] = useState<ScreencastFrameEnvelope | null>(null);
   const [railSnapshot, setRailSnapshot] = useState<RailRecorderSessionSnapshot>(() =>
     createInitialRailSnapshot(version),
   );
@@ -268,7 +283,7 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
         webgl_profile: selectedWebglProfile,
       });
       setActiveSession(session);
-      setFrameBase64Jpeg(null);
+      setScreencastFrame(null);
 
       if (typeof window !== "undefined" && typeof WebSocket !== "undefined") {
         wsRef.current?.close();
@@ -289,7 +304,7 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
           try {
             const msg = JSON.parse(ev.data) as Record<string, unknown>;
             if (msg.type === "screencast_frame" && typeof msg.data === "string") {
-              setFrameBase64Jpeg(msg.data);
+              setScreencastFrame((prev) => nextScreencastFrameEnvelope(prev, msg.data as string));
               return;
             }
             if (
@@ -620,7 +635,8 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
 
           <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-start" }}>
             <RemoteRecorderCanvas
-              frameBase64Jpeg={frameBase64Jpeg}
+              frameBase64Jpeg={screencastFrame?.data ?? null}
+              frameSeq={screencastFrame?.seq}
               connected={wsConnected}
               remoteWidth={1440}
               remoteHeight={900}

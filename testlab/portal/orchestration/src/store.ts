@@ -5729,6 +5729,20 @@ export class TestLabStore {
 
   private reconcileExpiredLeases(): void {
     const now = nowIso();
+    const hasExpiredRecorder = this.db
+      .prepare(
+        `SELECT 1 FROM ui_recorder_sessions
+          WHERE status NOT IN ('closed', 'failed')
+            AND lease_expires_at IS NOT NULL
+            AND lease_expires_at <= ?
+          LIMIT 1`,
+      )
+      .get(now);
+    if (hasExpiredRecorder) {
+      this.runInTransaction(() => {
+        this.expireIdleUiRecorderSessionsInternal(now);
+      });
+    }
     const hasExpired = this.db
       .prepare(
         `SELECT 1 FROM run_attempts
@@ -5824,6 +5838,7 @@ export class TestLabStore {
     const assignment = this.runInTransaction(() => {
       const now = nowIso();
       this.transitionExpiredLeasesToReconciling(now);
+      this.expireIdleUiRecorderSessionsInternal(now);
 
       // Preserve previously registered worker type & environment restrictions instead of silently overwriting them.
       const existingWorker = this.db
@@ -10555,6 +10570,7 @@ export class TestLabStore {
       const now = nowIso();
       this.transitionExpiredLeasesToReconciling(now);
       this.expireAuthoringSessionsInternal(now);
+      this.expireIdleUiRecorderSessionsInternal(now);
 
       const reqResources = requiredResourcesForExecution(scenario.mode, scenario.ui_scope);
       for (const resKind of reqResources) {
@@ -22536,6 +22552,37 @@ export class TestLabStore {
         throw new NotFoundError(`Nie znaleziono sesji rejestratora '${recorderSessionId}'.`);
       }
       return updated;
+    });
+  }
+
+  touchUiRecorderSessionLease(recorderSessionId: string, idleTimeoutS = 900): boolean {
+    const safeTtl =
+      typeof idleTimeoutS === "number" && Number.isFinite(idleTimeoutS) && idleTimeoutS >= 10
+        ? Math.min(3600, Math.trunc(idleTimeoutS))
+        : 900;
+    return this.runInTransaction(() => {
+      const now = nowIso();
+      const nextLeaseExpiresAt = new Date(Date.parse(now) + safeTtl * 1000).toISOString();
+      const updated = this.db
+        .prepare(
+          `UPDATE ui_recorder_sessions
+              SET lease_expires_at = ?, updated_at = ?
+            WHERE recorder_session_id = ?
+              AND status NOT IN ('closed', 'failed')`,
+        )
+        .run(nextLeaseExpiresAt, now, recorderSessionId);
+      if (updated.changes === 0) {
+        return false;
+      }
+      this.db
+        .prepare(
+          `UPDATE resource_reservations
+              SET expires_at = ?
+            WHERE recorder_session_id = ?
+              AND status = 'active'`,
+        )
+        .run(nextLeaseExpiresAt, recorderSessionId);
+      return true;
     });
   }
 

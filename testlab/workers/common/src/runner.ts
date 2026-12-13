@@ -215,6 +215,7 @@ export interface WorkerRunnerLoopOptions {
   readonly leaseTtlS?: number;
   readonly pollIntervalMs?: number;
   readonly heartbeatIntervalMs?: number;
+  readonly canClaim?: () => boolean;
   readonly executor: AttemptExecutor;
   readonly logger?: (entry: Record<string, unknown>) => void;
 }
@@ -340,6 +341,9 @@ export class WorkerRunnerLoop {
    * Returns `true` if an attempt was claimed and processed, `false` if queue had no matching work.
    */
   async runOnce(): Promise<boolean> {
+    if (this.options.canClaim && !this.options.canClaim()) {
+      return false;
+    }
     const gpuDevices = await this.resolveVisibleGpuDevices();
     const assignment = await this.options.client.claimNext({
       worker_id: this.options.workerId,
@@ -417,7 +421,11 @@ export class WorkerRunnerLoop {
 
         const maxConcurrency = this.getEffectiveMaxConcurrency(this.cachedGpuDevices);
         let claimedAny = false;
-        while (!this.stopRequested && this.activeAssignments.size < maxConcurrency) {
+        while (
+          !this.stopRequested &&
+          this.activeAssignments.size < maxConcurrency &&
+          (!this.options.canClaim || this.options.canClaim())
+        ) {
           const assignment = await this.options.client.claimNext({
             worker_id: this.options.workerId,
             worker_type: this.options.workerType,

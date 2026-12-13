@@ -52,12 +52,14 @@ const {
   computeRemoteCanvasViewportPoint,
   encodeRemoteModifierMask,
   RemoteRecorderCanvas,
+  resolveVirtualKeyCode,
   shouldInterceptModifierPointerEvent,
 } = await import("../src/components/RemoteRecorderCanvas.tsx");
 const { StageRecorderRail } = await import("../src/components/StageRecorderRail.tsx");
 const {
   buildModeACliRecordCommand,
   extractGuardianHeatmapArtifacts,
+  nextScreencastFrameEnvelope,
   UiStageStudioTab,
 } = await import("../src/components/UiStageStudioTab.tsx");
 const {
@@ -494,4 +496,29 @@ test("UiStageStudioTab mounts for mode==='ui' without .mx3/numeric.close physics
     scenarioCardSrc.includes("UiStageStudioTab") && scenarioCardSrc.includes('scenario.mode === "ui"'),
     "ScenarioCard.tsx must mount UiStageStudioTab whenever scenario.mode === 'ui'",
   );
+});
+
+test("Fix Round 1: nextScreencastFrameEnvelope assigns strictly monotonic seq on identical JPEG frames and resolveVirtualKeyCode maps editing keys", () => {
+  const f1 = nextScreencastFrameEnvelope(null, "IDENTICAL_JPEG_BASE64");
+  const f2 = nextScreencastFrameEnvelope(f1, "IDENTICAL_JPEG_BASE64");
+  const f3 = nextScreencastFrameEnvelope(f2, "NEXT_JPEG_BASE64");
+  assert.notEqual(f1, f2);
+  assert.equal(f1.seq, 1);
+  assert.equal(f2.seq, 2);
+  assert.equal(f3.seq, 3);
+  assert.equal(f1.data, f2.data);
+
+  assert.equal(resolveVirtualKeyCode({ key: "Backspace", code: "Backspace" }), 8);
+  assert.equal(resolveVirtualKeyCode({ key: "Tab", code: "Tab" }), 9);
+  assert.equal(resolveVirtualKeyCode({ key: "Enter", code: "Enter" }), 13);
+  assert.equal(resolveVirtualKeyCode({ key: "Escape", code: "Escape" }), 27);
+  assert.equal(resolveVirtualKeyCode({ key: " ", code: "Space" }), 32);
+  assert.equal(resolveVirtualKeyCode({ key: "ArrowLeft", code: "ArrowLeft" }), 37);
+  assert.equal(resolveVirtualKeyCode({ key: "ArrowUp", code: "ArrowUp" }), 38);
+  assert.equal(resolveVirtualKeyCode({ key: "ArrowRight", code: "ArrowRight" }), 39);
+  assert.equal(resolveVirtualKeyCode({ key: "ArrowDown", code: "ArrowDown" }), 40);
+  assert.equal(resolveVirtualKeyCode({ key: "Delete", code: "Delete" }), 46);
+  assert.equal(resolveVirtualKeyCode({ key: "z", code: "KeyZ" }), 90);
+  assert.equal(resolveVirtualKeyCode({ key: "7", code: "Digit7" }), 55);
+  assert.equal(resolveVirtualKeyCode({ key: "Unidentified", code: "", keyCode: 190 }), 190);
 });

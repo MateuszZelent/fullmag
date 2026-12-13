@@ -111,6 +111,7 @@ import {
 } from "@testlab/playwright/compiler";
 import {
   acceptWebSocketUpgrade,
+  DEFAULT_WORKER_TUNNEL_MAX_WS_PAYLOAD_BYTES,
   rejectWebSocketUpgrade,
   UiRecorderRelayHub,
 } from "./ui-recorder-relay.js";
@@ -1056,6 +1057,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           actor_kind: "system",
           actor_id: "idle_timeout_reaper",
         });
+      } catch {
+        // Ignore already-closed or deleted recorder sessions
+      }
+    },
+    onClientActivity: (activeSessionId) => {
+      try {
+        store.touchUiRecorderSessionLease(activeSessionId);
       } catch {
         // Ignore already-closed or deleted recorder sessions
       }
@@ -4887,7 +4895,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           return;
         }
 
-        const wsConn = acceptWebSocketUpgrade(req, socket, head);
+        const wsConn = acceptWebSocketUpgrade(req, socket, head, {
+          maxPayloadBytes: DEFAULT_WORKER_TUNNEL_MAX_WS_PAYLOAD_BYTES,
+        });
         if (!wsConn) return;
 
         uiRecorderRelayHub.registerSession({
@@ -4907,6 +4917,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             return;
           }
           const text = typeof msg === "string" ? msg : msg.toString("utf8");
+          let clientSafeText = text;
           try {
             const parsed = JSON.parse(text) as Record<string, unknown>;
             if (parsed.type === "screencast_frame") {
@@ -4954,10 +4965,14 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                   : {}),
               });
             }
+            if ("fixtures" in parsed) {
+              const { fixtures: _omitFixtures, ...withoutFixtures } = parsed;
+              clientSafeText = JSON.stringify(withoutFixtures);
+            }
           } catch {
             // Forward non-JSON text frame unchanged
           }
-          uiRecorderRelayHub.forwardWorkerEvent(recId, text);
+          uiRecorderRelayHub.forwardWorkerEvent(recId, clientSafeText);
         });
 
         wsConn.onClose(() => {
@@ -5032,7 +5047,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           return;
         }
 
-        const wsConn = acceptWebSocketUpgrade(req, socket, head);
+        const wsConn = acceptWebSocketUpgrade(req, socket, head, {
+          maxPayloadBytes: DEFAULT_WORKER_TUNNEL_MAX_WS_PAYLOAD_BYTES,
+        });
         if (!wsConn) return;
 
         let detachClient: () => void;

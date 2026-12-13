@@ -42,6 +42,7 @@ export type RemoteCanvasInputEvent =
       readonly kind: "keydown" | "keyup";
       readonly key: string;
       readonly code: string;
+      readonly windowsVirtualKeyCode?: number;
       readonly altKey: boolean;
       readonly ctrlKey: boolean;
       readonly metaKey: boolean;
@@ -97,8 +98,79 @@ export function shouldInterceptModifierPointerEvent(flags: {
   return Boolean(flags.ctrlKey || flags.metaKey || flags.altKey);
 }
 
+const VIRTUAL_KEY_CODE_MAP: Readonly<Record<string, number>> = {
+  Backspace: 8,
+  Tab: 9,
+  Enter: 13,
+  Shift: 16,
+  ShiftLeft: 16,
+  ShiftRight: 16,
+  Control: 17,
+  ControlLeft: 17,
+  ControlRight: 17,
+  Alt: 18,
+  AltLeft: 18,
+  AltRight: 18,
+  Escape: 27,
+  " ": 32,
+  Space: 32,
+  PageUp: 33,
+  PageDown: 34,
+  End: 35,
+  Home: 36,
+  ArrowLeft: 37,
+  ArrowUp: 38,
+  ArrowRight: 39,
+  ArrowDown: 40,
+  Insert: 45,
+  Delete: 46,
+  Meta: 91,
+  MetaLeft: 91,
+  MetaRight: 92,
+};
+
+/**
+ * Resolves Windows/Blink virtual key codes (`Backspace=8, Tab=9, Enter=13, Escape=27,
+ * Space=32, Arrow*=37..40, Delete=46`, A–Z, 0–9) so Chromium CDP `Input.dispatchKeyEvent`
+ * triggers default `<input>` editing actions under `rawKeyDown`.
+ */
+export function resolveVirtualKeyCode(event: {
+  readonly key: string;
+  readonly code?: string;
+  readonly keyCode?: number;
+}): number | undefined {
+  if (typeof event.keyCode === "number" && event.keyCode > 0) {
+    return event.keyCode;
+  }
+  const byKey = VIRTUAL_KEY_CODE_MAP[event.key];
+  if (typeof byKey === "number") return byKey;
+  if (event.code) {
+    const byCode = VIRTUAL_KEY_CODE_MAP[event.code];
+    if (typeof byCode === "number") return byCode;
+    if (/^Key[A-Z]$/.test(event.code)) {
+      return event.code.charCodeAt(3);
+    }
+    if (/^Digit[0-9]$/.test(event.code)) {
+      return event.code.charCodeAt(5);
+    }
+    const fnMatch = event.code.match(/^F([1-9]|1[0-2])$/);
+    if (fnMatch) {
+      return 111 + Number(fnMatch[1]);
+    }
+  }
+  if (event.key.length === 1) {
+    const upper = event.key.toUpperCase();
+    const ch = upper.charCodeAt(0);
+    if ((ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57)) {
+      return ch;
+    }
+  }
+  return undefined;
+}
+
 export interface RemoteRecorderCanvasProps {
   readonly frameBase64Jpeg: string | null;
+  readonly frameSeq?: number;
   readonly connected: boolean;
   readonly remoteWidth?: number;
   readonly remoteHeight?: number;
@@ -109,6 +181,7 @@ export interface RemoteRecorderCanvasProps {
 export function RemoteRecorderCanvas(props: RemoteRecorderCanvasProps) {
   const {
     frameBase64Jpeg,
+    frameSeq,
     connected,
     remoteWidth = 1440,
     remoteHeight = 900,
@@ -117,13 +190,26 @@ export function RemoteRecorderCanvas(props: RemoteRecorderCanvasProps) {
   } = props;
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastRenderedJpegRef = useRef<string | null>(null);
   const onAckFrameRef = useRef(onAckFrame);
   onAckFrameRef.current = onAckFrame;
 
   useEffect(() => {
-    if (!frameBase64Jpeg) return;
+    if (!frameBase64Jpeg) {
+      lastRenderedJpegRef.current = null;
+      return;
+    }
+    // If CDP sent two consecutive byte-identical JPEG frames, skip redundant Image decode
+    // and immediately ACK so 1-in-flight relay backpressure never deadlocks!
+    if (frameBase64Jpeg === lastRenderedJpegRef.current) {
+      onAckFrameRef.current();
+      return;
+    }
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas) {
+      onAckFrameRef.current();
+      return;
+    }
 
     let cancelled = false;
     const img = new Image();
@@ -133,6 +219,7 @@ export function RemoteRecorderCanvas(props: RemoteRecorderCanvasProps) {
       if (ctx) {
         ctx.drawImage(img, 0, 0, remoteWidth, remoteHeight);
       }
+      lastRenderedJpegRef.current = frameBase64Jpeg;
       onAckFrameRef.current();
     };
     img.onerror = () => {
@@ -144,7 +231,7 @@ export function RemoteRecorderCanvas(props: RemoteRecorderCanvasProps) {
     return () => {
       cancelled = true;
     };
-  }, [frameBase64Jpeg, remoteWidth, remoteHeight]);
+  }, [frameBase64Jpeg, frameSeq, remoteWidth, remoteHeight]);
 
   const forwardPointer = (
     kind: "pointerdown" | "pointermove" | "pointerup",
@@ -279,10 +366,12 @@ export function RemoteRecorderCanvas(props: RemoteRecorderCanvasProps) {
           onKeyDown={(e) => {
             e.preventDefault();
             e.stopPropagation();
+            const vk = resolveVirtualKeyCode(e);
             onSendInput({
               kind: "keydown",
               key: e.key,
               code: e.code,
+              ...(typeof vk === "number" ? { windowsVirtualKeyCode: vk } : {}),
               altKey: e.altKey,
               ctrlKey: e.ctrlKey,
               metaKey: e.metaKey,
@@ -292,10 +381,12 @@ export function RemoteRecorderCanvas(props: RemoteRecorderCanvasProps) {
           onKeyUp={(e) => {
             e.preventDefault();
             e.stopPropagation();
+            const vk = resolveVirtualKeyCode(e);
             onSendInput({
               kind: "keyup",
               key: e.key,
               code: e.code,
+              ...(typeof vk === "number" ? { windowsVirtualKeyCode: vk } : {}),
               altKey: e.altKey,
               ctrlKey: e.ctrlKey,
               metaKey: e.metaKey,

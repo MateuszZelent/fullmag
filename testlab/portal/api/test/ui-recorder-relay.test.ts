@@ -17,6 +17,7 @@ import {
   computeWebSocketAcceptKey,
   connectOutboundWebSocket,
   DEFAULT_RECORDER_IDLE_TIMEOUT_MS,
+  DEFAULT_WORKER_TUNNEL_MAX_WS_PAYLOAD_BYTES,
   UiRecorderRelayHub,
 } from "../dist/ui-recorder-relay.js";
 
@@ -743,6 +744,263 @@ test("Mode B end-to-end HTTP+WS integration: session reservation (browser_sessio
       },
     );
     assert.equal(orphanConfirmedRes.status, 201);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    store.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Fix Round 1: passive screencast frames + frame_ack never reset 15-min idle reaper, active client input throttle-renews SQLite lease, fixtures are stripped from /client WS, and >12 MiB .fms syncs over 96 MiB /tunnel", async () => {
+  assert.equal(DEFAULT_WORKER_TUNNEL_MAX_WS_PAYLOAD_BYTES, 96 * 1024 * 1024);
+
+  // 1. Unit check: continuous passive frames + frame_ack do NOT defeat 15-min idle reaper,
+  //    while real cdp_input throttle-calls onClientActivity every 30s and extends idle deadline.
+  let fakeNow = 2_000_000;
+  const expired: string[] = [];
+  const activityRenewals: string[] = [];
+  const relay = new UiRecorderRelayHub({
+    nowFn: () => fakeNow,
+    leaseRenewalThrottleMs: 30_000,
+    onIdleExpire: (id) => expired.push(id),
+    onClientActivity: (id) => activityRenewals.push(`${id}@${fakeNow}`),
+  });
+
+  const clientPayloads: string[] = [];
+  relay.registerSession({ recorderSessionId: "rec_idle", ownerUserId: "usr_alice" });
+  relay.attachClient("rec_idle", "usr_alice", (p) => clientPayloads.push(String(p)));
+  relay.attachWorkerTunnel("rec_idle", () => {});
+
+  // Event carrying multi-MB `fixtures` field must have `fixtures` stripped before forwarding/caching to client!
+  relay.forwardWorkerEvent(
+    "rec_idle",
+    JSON.stringify({
+      type: "session_snapshot",
+      snapshot: { status: "recording" },
+      fixtures: { "fixtures/auto_seed.fms": "base64:SHOULD_NEVER_REACH_BROWSER_CLIENT" },
+    }),
+  );
+  assert.equal(clientPayloads.length, 1);
+  assert.ok(!clientPayloads[0]!.includes("SHOULD_NEVER_REACH_BROWSER_CLIENT"));
+
+  // Emit passive screencast frames + frame_ack every minute for 16 minutes WITHOUT user cdp_input:
+  for (let minute = 1; minute <= 16; minute += 1) {
+    fakeNow += 60 * 1000;
+    relay.forwardWorkerFrame("rec_idle", `passive_frame_${minute}`);
+    relay.forwardClientCommand("rec_idle", "usr_alice", JSON.stringify({ type: "frame_ack" }));
+  }
+  assert.deepEqual(activityRenewals, []);
+  assert.deepEqual(relay.sweepIdleSessions(), ["rec_idle"]);
+  assert.deepEqual(expired, ["rec_idle"]);
+
+  // Now verify active user cdp_input extends idle timer AND throttles onClientActivity to >= 30s intervals
+  relay.registerSession({ recorderSessionId: "rec_active", ownerUserId: "usr_alice" });
+  relay.attachClient("rec_active", "usr_alice", () => {});
+  relay.attachWorkerTunnel("rec_active", () => {});
+  fakeNow += 10_000;
+  relay.forwardClientCommand(
+    "rec_active",
+    "usr_alice",
+    JSON.stringify({ type: "cdp_input", event: { kind: "pointermove", x: 10, y: 10 } }),
+  );
+  assert.equal(activityRenewals.length, 0); // < 30s since registration -> throttled
+  fakeNow += 25_000;
+  relay.forwardClientCommand(
+    "rec_active",
+    "usr_alice",
+    JSON.stringify({ type: "cdp_input", event: { kind: "pointerdown", x: 10, y: 10 } }),
+  );
+  assert.equal(activityRenewals.length, 1); // >= 30s -> SQLite lease renewal callback fired!
+  relay.closeAll();
+
+  // 2. Integration check: >12 MiB binary .fms (~17.4 MiB Base64 > 16 MiB default WS limit) syncs over 96 MiB /tunnel
+  //    without WS 1009 abort, client WS never receives `fixtures`, and touchUiRecorderSessionLease + claimNextAttempt expiry work!
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "fmv-ui-rec-r1-"));
+  const store = new TestLabStore({
+    dbPath: path.join(tmpDir, "hub.sqlite"),
+    artifactsDir: path.join(tmpDir, "artifacts"),
+  });
+  const server = createPortalServer({ store, authMode: "none" });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const wsBaseUrl = `ws://127.0.0.1:${port}`;
+
+  try {
+    const alice = store.upsertGitHubUser({ github_id: 501, github_login: "alice" });
+    const aliceRecorderToken = store.createApiToken({
+      owner_user_id: alice.user_id,
+      label: "alice-recorder-token",
+      scopes: ["ui:recorder"],
+    });
+    const workerToken = store.createApiToken({
+      owner_user_id: alice.user_id,
+      label: "runner-ui-large-fms",
+      scopes: ["worker:ui"],
+      worker_id: "worker-ui-large",
+      worker_type: "runner-ui",
+    });
+
+    const draft = store.createScenarioDraft({
+      scenario_id: "ui-large-fms-r1",
+      title: "Large 13 MiB FMS Tunnel Test",
+      goal: "Verify >12 MiB .fms over 96 MiB /tunnel without leaking fixtures to /client",
+      mode: "ui",
+      ui_scope: "interface_only",
+      target: "fullmag-control-room",
+      profile: "fullmag-chromium",
+      entrypoint_source: 'import { test } from "@playwright/test";\ntest("x", async () => {});\n',
+      steps: [{ step_id: "stage_1", action: "Step" }],
+      assertions: [
+        {
+          assertion_id: "a1",
+          step_id: "stage_1",
+          kind: "ui.visible",
+          locator: { test_id: "root" },
+          expected: true,
+        },
+      ],
+    });
+
+    // Verify expired idle recorder session is reaped automatically when claimNextAttempt or startAuthoringSession runs
+    const shortSess = store.createUiRecorderSession({
+      scenario_id: draft.scenario_id,
+      mode: "remote_stream",
+      environment_id: "env-fullmag-ui",
+      owner_user_id: "local-operator",
+      idle_timeout_s: 10,
+    });
+    // Force-expire lease_expires_at in the past and verify startAuthoringSession reaps it instead of throwing 409 RESOURCE_BUSY
+    (store as any).db
+      .prepare("UPDATE ui_recorder_sessions SET lease_expires_at = '2020-01-01T00:00:00.000Z' WHERE recorder_session_id = ?")
+      .run(shortSess.recorder_session_id);
+    const authSess = store.startAuthoringSession({
+      scenario_id: draft.scenario_id,
+      environment_id: "env-fullmag-ui",
+      client_id: "cli-test",
+    });
+    assert.equal(store.getUiRecorderSession(shortSess.recorder_session_id)?.status, "closed");
+    store.finishAuthoringSession(authSess.session_id);
+
+    // Also verify claimNextAttempt reaps an expired idle recorder session before checking reservations
+    const shortSess2 = store.createUiRecorderSession({
+      scenario_id: draft.scenario_id,
+      mode: "remote_stream",
+      environment_id: "env-fullmag-ui",
+      owner_user_id: "local-operator",
+      idle_timeout_s: 10,
+    });
+    (store as any).db
+      .prepare("UPDATE ui_recorder_sessions SET lease_expires_at = '2020-01-01T00:00:00.000Z' WHERE recorder_session_id = ?")
+      .run(shortSess2.recorder_session_id);
+    store.claimNextAttempt({
+      worker_id: "worker-ui-large",
+      worker_type: "runner-ui",
+      supported_modes: ["ui"],
+      capabilities: ["chromium"],
+    });
+    assert.equal(store.getUiRecorderSession(shortSess2.recorder_session_id)?.status, "closed");
+
+    // Create live Mode B session and verify touchUiRecorderSessionLease extends SQLite lease
+    const liveSess = store.createUiRecorderSession({
+      scenario_id: draft.scenario_id,
+      base_version_id: draft.latest_version.version_id,
+      mode: "remote_stream",
+      environment_id: "env-fullmag-ui",
+      owner_user_id: alice.user_id,
+      idle_timeout_s: 60,
+    });
+    const beforeLease = liveSess.lease_expires_at;
+    assert.equal(store.touchUiRecorderSessionLease(liveSess.recorder_session_id, 900), true);
+    const afterLease = store.getUiRecorderSession(liveSess.recorder_session_id)!.lease_expires_at;
+    assert.ok(Date.parse(afterLease) > Date.parse(beforeLease));
+
+    const clientWs = await connectOutboundWebSocket(
+      `${wsBaseUrl}/api/ui-recorder/sessions/${liveSess.recorder_session_id}/client`,
+      {
+        headers: {
+          Authorization: `Bearer ${aliceRecorderToken.rawToken}`,
+          Origin: baseUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+      },
+    );
+    const rawClientTexts: string[] = [];
+    clientWs.onMessage((msg) => {
+      if (typeof msg === "string") rawClientTexts.push(msg);
+    });
+
+    // 13 MiB binary .fms -> ~17.33 MiB Base64 (> 16 MiB old WS limit, <= 64 MiB P3-R5 limit)
+    const largeFmsBase64 = Buffer.alloc(13 * 1024 * 1024, 0x5a).toString("base64");
+    const runner = new UiRecorderWorkerSessionRunner({
+      tunnelWsUrl: `${wsBaseUrl}/api/workers/ui-recorder/sessions/${liveSess.recorder_session_id}/tunnel`,
+      workerBearerToken: workerToken.rawToken,
+      cdpSession: {
+        async send() {
+          return {};
+        },
+        on() {},
+        off() {},
+      },
+      recorderHostOptions: {
+        apiClient: {
+          async getCurrentSession() {
+            return { session_id: "sess_large" };
+          },
+          async getLatestSuccessfulMeshBuild() {
+            return null;
+          },
+          async getCurrentRun() {
+            return null;
+          },
+          async exportSessionFmsBase64() {
+            return largeFmsBase64;
+          },
+          async getWorkspaceBundle() {
+            return { layout: {} };
+          },
+        },
+        armOneShotTrustedPointerPassthrough: async () => {},
+        dispatchTrustedClick: async () => {},
+      },
+    });
+    await runner.start();
+
+    clientWs.sendText(
+      JSON.stringify({
+        type: "recorder_command",
+        command: { type: "seal_pending_stage_now", title: "Etap z dużym archiwum 13 MiB .fms" },
+      }),
+    );
+
+    await waitForCondition(() => {
+      const s = store.getUiRecorderSession(liveSess.recorder_session_id);
+      return Boolean(
+        s?.auto_seed_captured &&
+          s.draft_ui_stages.length === 1 &&
+          rawClientTexts.some((t) => t.includes('"stage_sealed"')),
+      );
+    }, 15_000);
+
+    // Browser client WS must have received stage_sealed without any multi-MB `fixtures` payload!
+    assert.ok(rawClientTexts.some((t) => t.includes('"stage_sealed"')));
+    assert.ok(rawClientTexts.every((t) => !t.includes('"fixtures/auto_seed.fms":')));
+
+    const saveRes = await fetch(
+      `${baseUrl}/api/ui-recorder/sessions/${liveSess.recorder_session_id}/save-version`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${aliceRecorderToken.rawToken}`,
+        },
+        body: JSON.stringify({}),
+      },
+    );
+    assert.equal(saveRes.status, 201);
+    await runner.stop();
+    clientWs.close();
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
