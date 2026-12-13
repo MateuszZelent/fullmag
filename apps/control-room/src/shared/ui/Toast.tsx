@@ -56,6 +56,8 @@ const MODAL_ARIA_SELECTOR =
 const RADIX_OPEN_DIALOG_SELECTOR = '[role="dialog"][data-state="open"]';
 const RADIX_MODAL_OVERLAY_SELECTOR =
   '[data-slot="dialog-overlay"][data-state="open"], [data-slot="sheet-overlay"][data-state="open"], [data-slot="alert-dialog-overlay"][data-state="open"], .fm-command-palette__overlay[data-state="open"]';
+const RADIX_SCROLL_LOCKED_POPUP_SELECTOR =
+  '[role="listbox"][data-state="open"], [role="menu"][data-state="open"], [role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], [data-radix-popper-content-wrapper]';
 
 type DocumentWithAriaNotify = Document & {
   ariaNotify?: (text: string) => void;
@@ -142,15 +144,57 @@ function isVisibleModalElement(element: Element): boolean {
   return true;
 }
 
-function hasBodyRadixModalMarkers(doc: Document): boolean {
-  const body = doc.body;
-  if (!body) return false;
+function isElementMarkedInertOrHidden(
+  element: Element | null | undefined,
+): boolean {
+  if (!element) return false;
   if (
-    typeof body.hasAttribute === "function" &&
-    body.hasAttribute("data-scroll-locked")
+    typeof element.hasAttribute === "function" &&
+    element.hasAttribute("inert")
   ) {
     return true;
   }
+  if (
+    typeof element.getAttribute === "function" &&
+    (element.getAttribute("data-aria-hidden") === "true" ||
+      element.getAttribute("aria-hidden") === "true")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isVisibleRadixPopup(element: Element): boolean {
+  if (!isVisibleModalElement(element)) {
+    return false;
+  }
+  if (
+    typeof element.hasAttribute === "function" &&
+    element.hasAttribute("data-radix-popper-content-wrapper")
+  ) {
+    const firstChild = element.firstElementChild;
+    if (firstChild && !isVisibleModalElement(firstChild)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasBodyScrollLock(doc: Document): boolean {
+  const body = doc.body;
+  return Boolean(
+    body &&
+      typeof body.hasAttribute === "function" &&
+      body.hasAttribute("data-scroll-locked"),
+  );
+}
+
+function hasBodyRadixModalMarkers(doc: Document): boolean {
+  if (hasBodyScrollLock(doc)) {
+    return true;
+  }
+  const body = doc.body;
+  if (!body) return false;
   const children = body.children;
   if (children && typeof children.length === "number") {
     for (let index = 0; index < children.length; index += 1) {
@@ -168,19 +212,42 @@ function hasBodyRadixModalMarkers(doc: Document): boolean {
 }
 
 /**
- * Detects whether an active modal dialog is currently open:
+ * Detects whether an active modal layer or modal popup is currently open:
+ * - `.fm-toast-viewport` itself has been marked inert/hidden by an active modal
+ *   layer (e.g. Radix `hideOthers()` / `inertOthers()` stamping
+ *   `aria-hidden="true"`, `data-aria-hidden="true"`, or `inert`)
  * - Native `<dialog>` opened via `showModal()` (`dialog:modal`)
  * - Explicit ARIA modal dialog / alertdialog (`aria-modal="true"` / `role="alertdialog"`)
+ * - Modal Radix popups (`Select`, `DropdownMenu`, `ContextMenu`, `Dialog`,
+ *   `Sheet`, modal `Popover`) when `body[data-scroll-locked]` is active
+ *   alongside an open listbox/menu/dialog/alertdialog/popper wrapper
  * - Radix `<Dialog>` / `<Sheet>` / Command Palette (`[role="dialog"][data-state="open"]`
  *   paired with an open modal overlay or Radix's `body[data-scroll-locked]` /
- *   `body > [data-aria-hidden="true"]` inert markers — excluding non-modal popovers).
+ *   `body > [data-aria-hidden="true"]` inert markers — excluding non-modal
+ *   Popovers, Tooltips, and HoverCards).
  */
 export function detectActiveModalDialog(
   doc: Document | undefined = typeof document !== "undefined"
     ? document
     : undefined,
+  viewportEl?: Element | null,
 ): boolean {
   if (!doc) return false;
+
+  let resolvedViewport: Element | null | undefined = viewportEl;
+  if (
+    resolvedViewport === undefined &&
+    typeof doc.querySelector === "function"
+  ) {
+    try {
+      resolvedViewport = doc.querySelector(".fm-toast-viewport");
+    } catch {
+      resolvedViewport = null;
+    }
+  }
+  if (isElementMarkedInertOrHidden(resolvedViewport)) {
+    return true;
+  }
 
   if (typeof doc.querySelector === "function") {
     try {
@@ -203,6 +270,21 @@ export function detectActiveModalDialog(
       }
     } catch {
       // Minimal test DOMs may not parse attribute `:not(...)` selectors.
+    }
+
+    if (hasBodyScrollLock(doc)) {
+      try {
+        const modalPopups = doc.querySelectorAll(
+          RADIX_SCROLL_LOCKED_POPUP_SELECTOR,
+        );
+        for (const popup of modalPopups) {
+          if (isVisibleRadixPopup(popup)) {
+            return true;
+          }
+        }
+      } catch {
+        // Ignore selector syntax issues on minimal test DOMs.
+      }
     }
 
     try {
@@ -515,13 +597,16 @@ export function ToastHost({
     }
   }, [mounted, nativePopover, shouldBeOpen]);
 
-  // Observe modal dialogs on `document.body` to suppress toasts while modals
-  // make background DOM inert (including Radix Dialog/Sheet/Command Palette).
+  // Observe modal layers on `document.body` to suppress top-layer toasts while
+  // dialogs or modal popups make background DOM inert (including Radix Dialog,
+  // Sheet, Command Palette, Select, DropdownMenu, and ContextMenu).
   useEffect(() => {
     if (!mounted || typeof document === "undefined" || !document.body) return;
 
     const syncModalState = () => {
-      store.setModalSuppressed(detectActiveModalDialog(document));
+      store.setModalSuppressed(
+        detectActiveModalDialog(document, viewportRef.current),
+      );
     };
 
     syncModalState();
@@ -545,6 +630,7 @@ export function ToastHost({
         "hidden",
         "aria-hidden",
         "data-aria-hidden",
+        "inert",
         "data-scroll-locked",
       ],
     });

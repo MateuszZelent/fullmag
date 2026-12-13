@@ -9,6 +9,7 @@ import {
   EMPTY_TOAST_SNAPSHOT,
   ToastHost,
   createToastStore,
+  detectActiveModalDialog,
   type ToastStore,
 } from "./Toast";
 import {
@@ -61,6 +62,60 @@ function installMatchMediaMock(initialMatches: Record<string, boolean> = {}) {
       for (const listener of listeners.get(query) ?? []) {
         listener();
       }
+    },
+  };
+}
+
+function installNativePopoverMock() {
+  const originalPopoverDescriptor = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "popover",
+  );
+  const showPopover = vi.fn(function (this: HTMLElement) {
+    this.setAttribute("data-mock-popover-open", "true");
+  });
+  const hidePopover = vi.fn(function (this: HTMLElement) {
+    this.removeAttribute("data-mock-popover-open");
+  });
+  const originalMatches = HTMLElement.prototype.matches;
+
+  Object.defineProperty(HTMLElement.prototype, "popover", {
+    configurable: true,
+    get() {
+      return this.getAttribute("popover");
+    },
+    set(val: string | null) {
+      if (val === null) this.removeAttribute("popover");
+      else this.setAttribute("popover", val);
+    },
+  });
+  (HTMLElement.prototype as unknown as Record<string, unknown>).showPopover =
+    showPopover;
+  (HTMLElement.prototype as unknown as Record<string, unknown>).hidePopover =
+    hidePopover;
+  HTMLElement.prototype.matches = function (selector: string) {
+    if (selector === ":popover-open") {
+      return this.hasAttribute("data-mock-popover-open");
+    }
+    return originalMatches.call(this, selector);
+  };
+
+  return {
+    showPopover,
+    hidePopover,
+    restore() {
+      if (originalPopoverDescriptor) {
+        Object.defineProperty(
+          HTMLElement.prototype,
+          "popover",
+          originalPopoverDescriptor,
+        );
+      } else {
+        Reflect.deleteProperty(HTMLElement.prototype, "popover");
+      }
+      Reflect.deleteProperty(HTMLElement.prototype, "showPopover");
+      Reflect.deleteProperty(HTMLElement.prototype, "hidePopover");
+      HTMLElement.prototype.matches = originalMatches;
     },
   };
 }
@@ -1330,6 +1385,251 @@ describe("ToastHost & ToastCard", () => {
     } finally {
       window.requestAnimationFrame = originalRaf;
       window.cancelAnimationFrame = originalCancelRaf;
+    }
+  });
+
+  it("hides native top-layer popover when Radix Select marks viewport aria-hidden / scroll-locks body, and restores on close with zero duplicate speech", async () => {
+    const popoverMock = installNativePopoverMock();
+    const ariaNotify = vi.fn();
+    Object.defineProperty(document, "ariaNotify", {
+      configurable: true,
+      writable: true,
+      value: ariaNotify,
+    });
+
+    try {
+      await act(async () => {
+        root.render(<ToastHost store={store} />);
+      });
+
+      const viewport = document.body.querySelector<HTMLElement>(
+        ".fm-toast-viewport",
+      );
+      expect(viewport).not.toBeNull();
+      // ToastHost must never stamp aria-hidden/data-aria-hidden/inert on the viewport itself.
+      expect(viewport?.hasAttribute("aria-hidden")).toBe(false);
+      expect(viewport?.hasAttribute("data-aria-hidden")).toBe(false);
+      expect(viewport?.hasAttribute("inert")).toBe(false);
+
+      await act(async () => {
+        store.error(
+          "Resource load failed",
+          "Runtime resource request failed.",
+          { source: "resource" },
+        );
+      });
+
+      expect(popoverMock.showPopover).toHaveBeenCalledTimes(1);
+      expect(viewport?.matches(":popover-open")).toBe(true);
+      expect(ariaNotify).toHaveBeenCalledTimes(1);
+      const seqBeforeSelect = store.getSnapshot().announcement?.seq;
+
+      // Simulate Radix <Select> opening: hideOthers() stamps aria-hidden + data-aria-hidden
+      // on .fm-toast-viewport, RemoveScroll locks body scroll, and listbox portal mounts.
+      const selectWrapper = document.createElement("div");
+      selectWrapper.setAttribute("data-radix-popper-content-wrapper", "");
+      const selectListbox = document.createElement("div");
+      selectListbox.setAttribute("role", "listbox");
+      selectListbox.setAttribute("data-state", "open");
+      selectListbox.setAttribute("data-slot", "select-content");
+      selectWrapper.appendChild(selectListbox);
+
+      await act(async () => {
+        viewport?.setAttribute("aria-hidden", "true");
+        viewport?.setAttribute("data-aria-hidden", "true");
+        document.body.setAttribute("data-scroll-locked", "1");
+        document.body.appendChild(selectWrapper);
+        await Promise.resolve();
+      });
+
+      expect(store.getSnapshot().modalSuppressed).toBe(true);
+      expect(popoverMock.hidePopover).toHaveBeenCalledTimes(1);
+      expect(viewport?.matches(":popover-open")).toBe(false);
+      expect(document.body.querySelectorAll(".fm-toast")).toHaveLength(0);
+
+      // Closing Radix <Select> removes hideOthers/scroll-lock and restores top-layer toast
+      // without re-announcing existing toasts.
+      await act(async () => {
+        selectWrapper.remove();
+        document.body.removeAttribute("data-scroll-locked");
+        viewport?.removeAttribute("aria-hidden");
+        viewport?.removeAttribute("data-aria-hidden");
+        await Promise.resolve();
+      });
+
+      expect(store.getSnapshot().modalSuppressed).toBe(false);
+      expect(popoverMock.showPopover).toHaveBeenCalledTimes(2);
+      expect(viewport?.matches(":popover-open")).toBe(true);
+      expect(document.body.querySelectorAll(".fm-toast")).toHaveLength(1);
+      expect(ariaNotify).toHaveBeenCalledTimes(1);
+      expect(store.getSnapshot().announcement?.seq).toBe(seqBeforeSelect);
+    } finally {
+      Reflect.deleteProperty(document, "ariaNotify");
+      popoverMock.restore();
+    }
+  });
+
+  it("suppresses top-layer toasts for Radix DropdownMenu / ContextMenu hideOthers, inert viewports, and scroll-locked popups, without replaying fallback live regions", async () => {
+    const popoverMock = installNativePopoverMock();
+
+    try {
+      await act(async () => {
+        root.render(<ToastHost store={store} />);
+      });
+
+      const viewport = document.body.querySelector<HTMLElement>(
+        ".fm-toast-viewport",
+      );
+      expect(viewport).not.toBeNull();
+
+      await act(async () => {
+        store.error("Solver failed", "Diverged", { source: "command" });
+      });
+      const assertive = document.body.querySelector(
+        '[data-toast-announcer] [role="alert"]',
+      );
+      expect(assertive?.textContent).toBe("Solver failed. Diverged");
+      const seqBefore = store.getSnapshot().announcement?.seq;
+
+      // 1. Radix DropdownMenu / ContextMenu with hideOthers() + body[data-scroll-locked] + [role="menu"][data-state="open"].
+      const menuWrapper = document.createElement("div");
+      menuWrapper.setAttribute("data-radix-popper-content-wrapper", "");
+      const menu = document.createElement("div");
+      menu.setAttribute("role", "menu");
+      menu.setAttribute("data-state", "open");
+      menu.setAttribute("data-slot", "dropdown-menu-content");
+      menuWrapper.appendChild(menu);
+
+      await act(async () => {
+        viewport?.setAttribute("aria-hidden", "true");
+        viewport?.setAttribute("data-aria-hidden", "true");
+        document.body.setAttribute("data-scroll-locked", "1");
+        document.body.appendChild(menuWrapper);
+        await Promise.resolve();
+      });
+      expect(store.getSnapshot().modalSuppressed).toBe(true);
+      expect(viewport?.matches(":popover-open")).toBe(false);
+
+      await act(async () => {
+        menuWrapper.remove();
+        document.body.removeAttribute("data-scroll-locked");
+        viewport?.removeAttribute("aria-hidden");
+        viewport?.removeAttribute("data-aria-hidden");
+        await Promise.resolve();
+      });
+      expect(store.getSnapshot().modalSuppressed).toBe(false);
+      expect(viewport?.matches(":popover-open")).toBe(true);
+      expect(store.getSnapshot().announcement?.seq).toBe(seqBefore);
+      expect(assertive?.textContent).toBe("Solver failed. Diverged");
+
+      // 2. ContextMenu / modal layer setting `inert` on .fm-toast-viewport directly (e.g. inertOthers()).
+      await act(async () => {
+        viewport?.setAttribute("inert", "");
+        await Promise.resolve();
+      });
+      expect(store.getSnapshot().modalSuppressed).toBe(true);
+      expect(viewport?.matches(":popover-open")).toBe(false);
+
+      await act(async () => {
+        viewport?.removeAttribute("inert");
+        await Promise.resolve();
+      });
+      expect(store.getSnapshot().modalSuppressed).toBe(false);
+      expect(viewport?.matches(":popover-open")).toBe(true);
+
+      // 3. Defense-in-depth: body[data-scroll-locked] + open [role="menu"][data-state="open"]
+      // suppresses even if aria-hidden has not been stamped onto the viewport yet.
+      const contextMenu = document.createElement("div");
+      contextMenu.setAttribute("role", "menu");
+      contextMenu.setAttribute("data-state", "open");
+      contextMenu.setAttribute("data-slot", "context-menu-content");
+
+      await act(async () => {
+        document.body.setAttribute("data-scroll-locked", "1");
+        document.body.appendChild(contextMenu);
+        await Promise.resolve();
+      });
+      expect(store.getSnapshot().modalSuppressed).toBe(true);
+      expect(viewport?.matches(":popover-open")).toBe(false);
+
+      await act(async () => {
+        contextMenu.remove();
+        document.body.removeAttribute("data-scroll-locked");
+        await Promise.resolve();
+      });
+      expect(store.getSnapshot().modalSuppressed).toBe(false);
+      expect(viewport?.matches(":popover-open")).toBe(true);
+      expect(store.getSnapshot().announcement?.seq).toBe(seqBefore);
+    } finally {
+      popoverMock.restore();
+    }
+  });
+
+  it("keeps top-layer toasts unsuppressed for non-modal Popovers, HoverCards, and Tooltips", async () => {
+    const popoverMock = installNativePopoverMock();
+
+    try {
+      await act(async () => {
+        root.render(<ToastHost store={store} />);
+      });
+
+      const viewport = document.body.querySelector<HTMLElement>(
+        ".fm-toast-viewport",
+      );
+      await act(async () => {
+        store.info("Background info", undefined, { durationMs: null });
+      });
+      expect(viewport?.matches(":popover-open")).toBe(true);
+
+      // 1. Non-modal Radix Popover inside [data-radix-popper-content-wrapper] (no scroll lock, no aria-hidden).
+      const popoverWrapper = document.createElement("div");
+      popoverWrapper.setAttribute("data-radix-popper-content-wrapper", "");
+      const popoverContent = document.createElement("div");
+      popoverContent.setAttribute("role", "dialog");
+      popoverContent.setAttribute("data-state", "open");
+      popoverContent.setAttribute("data-slot", "popover-content");
+      popoverWrapper.appendChild(popoverContent);
+
+      // 2. Non-modal Radix Tooltip inside [data-radix-popper-content-wrapper].
+      const tooltipWrapper = document.createElement("div");
+      tooltipWrapper.setAttribute("data-radix-popper-content-wrapper", "");
+      const tooltipContent = document.createElement("div");
+      tooltipContent.setAttribute("data-state", "delayed-open");
+      tooltipContent.setAttribute("data-slot", "tooltip-content");
+      const tooltipRole = document.createElement("span");
+      tooltipRole.setAttribute("role", "tooltip");
+      tooltipRole.textContent = "Hint";
+      tooltipContent.appendChild(tooltipRole);
+      tooltipWrapper.appendChild(tooltipContent);
+
+      // 3. Non-modal HoverCard inside [data-radix-popper-content-wrapper].
+      const hoverWrapper = document.createElement("div");
+      hoverWrapper.setAttribute("data-radix-popper-content-wrapper", "");
+      const hoverContent = document.createElement("div");
+      hoverContent.setAttribute("role", "dialog");
+      hoverContent.setAttribute("data-state", "open");
+      hoverContent.setAttribute("data-slot", "hover-card-content");
+      hoverWrapper.appendChild(hoverContent);
+
+      await act(async () => {
+        document.body.appendChild(popoverWrapper);
+        document.body.appendChild(tooltipWrapper);
+        document.body.appendChild(hoverWrapper);
+        await Promise.resolve();
+      });
+
+      expect(detectActiveModalDialog(document, viewport)).toBe(false);
+      expect(detectActiveModalDialog(document)).toBe(false);
+      expect(store.getSnapshot().modalSuppressed).toBe(false);
+      expect(viewport?.matches(":popover-open")).toBe(true);
+      expect(document.body.querySelectorAll(".fm-toast")).toHaveLength(1);
+      expect(popoverMock.hidePopover).not.toHaveBeenCalled();
+
+      popoverWrapper.remove();
+      tooltipWrapper.remove();
+      hoverWrapper.remove();
+    } finally {
+      popoverMock.restore();
     }
   });
 });
