@@ -128,9 +128,13 @@ export function TopologyMeshLayer({
       const topologySettings = topologyCurrent
         ? settings
         : resolveUnavailableTopologyVisualizationSettings(settings);
+      const qualityHeatmapActive =
+        meshQualityOverlayVisible && Boolean(meshQualityColors);
       // The authored texture fills the object's surface. Drawing the FEM
       // solid over it makes the two tessellations intersect at the sidewall.
+      // Never suppress the FEM surface when a quality heatmap is active.
       const partSettings = authoredTextureOwnsSurface &&
+        !qualityHeatmapActive &&
         topologySettings.shaderVisible &&
         topologySettings.surfaceColorSource !== "solid" &&
         resolveCanonicalQuantityId(topologySettings.activeQuantityId) === "m"
@@ -172,6 +176,8 @@ export function TopologyMeshLayer({
     authoredTextureSurfaceObjectIds,
     getPartSettings,
     magneticParts,
+    meshQualityColors,
+    meshQualityOverlayVisible,
     modeCompositionFieldLayers,
     modeCompositionPhaseUniformByLayerId,
     primitiveObjects,

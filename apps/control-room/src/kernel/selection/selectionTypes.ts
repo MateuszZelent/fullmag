@@ -246,7 +246,7 @@ export function visualizationObjectIdForMeshPartLike(part: {
   return objectId ? canonicalVisualizationSceneObjectId(objectId) : null;
 }
 
-export type MeshElementFamily = "hex8" | "prism6" | "pyramid5" | "tet4";
+export type MeshElementFamily = "hex8" | "prism6" | "pyramid5" | "tet4" | "tet10";
 export type FdmCellMaskState = "inactive" | "active-unassigned" | "region";
 export type FdmDomainSelectionKind =
   | "mesh.grid"

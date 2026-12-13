@@ -545,6 +545,7 @@ export function buildStudyGlobalMergePatch(
   if (!context.executionProfileBound) {
     const requestedCpuThreads = optionalPositiveInteger(draft.requestedCpuThreads);
     study.requested_cpu_threads = requestedCpuThreads;
+    const requestedDevice = requiredText(draft.requestedDevice, "auto");
     const baselineGpu = context.baselineDraft?.gpuSelection;
     const nextGpu = draft.gpuSelection;
     const gpuChanged =
@@ -552,7 +553,21 @@ export function buildStudyGlobalMergePatch(
       (baselineGpu === undefined
         ? !gpuSelectionDraftsEqual(nextGpu, DEFAULT_GPU_SELECTION_DRAFT)
         : !gpuSelectionDraftsEqual(nextGpu, baselineGpu));
-    if (gpuChanged && nextGpu) {
+    if (requestedDevice === "cpu") {
+      // Clear any persisted compute_resources.gpu block when targeting CPU so
+      // the planner never fails with HTTP 422 execution_intent_conflict (B5-1).
+      study.compute_resources =
+        requestedCpuThreads !== null
+          ? {
+              schema_version: "compute_resources.v1",
+              cpu: { threads: requestedCpuThreads },
+              gpu: null,
+            }
+          : {
+              schema_version: "compute_resources.v1",
+              gpu: null,
+            };
+    } else if (gpuChanged && nextGpu) {
       const wire = gpuSelectionDraftToWire(nextGpu);
       const gpuPayload: JsonObject = {
         devices_per_task: 1,

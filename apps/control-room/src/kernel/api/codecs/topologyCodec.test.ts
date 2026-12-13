@@ -340,4 +340,81 @@ describe("decodeTopology", () => {
       expect(() => decodeTopology(buffer)).toThrow(message);
     }
   });
+
+  it("decodes FMMT v2 P2 Tet10 (code 5, arity 10) and Tri6 (code 3, arity 6) payloads", () => {
+    const nodeCount = 10;
+    const positions = [
+      0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1,
+      0.5, 0, 0, 0.5, 0.5, 0, 0, 0.5, 0,
+      0, 0, 0.5, 0.5, 0, 0.5, 0, 0.5, 0.5,
+    ];
+    const cellTypes = [5];
+    const cellOffsets = [0, 10];
+    const cellNodes = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    const facetTypes = [3];
+    const facetRoles = [1];
+    const facetOffsets = [0, 6];
+    const facetNodes = [0, 1, 2, 4, 5, 6];
+    const cellMarkers = [1];
+    const facetMarkers = [10];
+
+    let offset = FMMT_V2_HEADER_LEN;
+    const positionsOffset = offset;
+    offset = alignToEight(offset + positions.length * 8);
+    const cellTypesOffset = offset;
+    offset = alignToEight(offset + cellTypes.length * 4);
+    const cellOffsetsOffset = offset;
+    offset = alignToEight(offset + cellOffsets.length * 4);
+    const cellNodesOffset = offset;
+    offset = alignToEight(offset + cellNodes.length * 4);
+    const facetTypesOffset = offset;
+    offset = alignToEight(offset + facetTypes.length * 4);
+    const facetRolesOffset = offset;
+    offset = alignToEight(offset + facetRoles.length * 4);
+    const facetOffsetsOffset = offset;
+    offset = alignToEight(offset + facetOffsets.length * 4);
+    const facetNodesOffset = offset;
+    offset = alignToEight(offset + facetNodes.length * 4);
+    const cellMarkersOffset = offset;
+    offset = alignToEight(offset + cellMarkers.length * 4);
+    const facetMarkersOffset = offset;
+    const byteLength = alignToEight(facetMarkersOffset + facetMarkers.length * 4);
+
+    const buffer = new ArrayBuffer(byteLength);
+    const view = new DataView(buffer);
+    for (const [index, code] of [..."FMMT"].entries()) {
+      view.setUint8(index, code.charCodeAt(0));
+    }
+    view.setUint8(4, 2);
+    view.setUint8(5, 1);
+    view.setUint32(8, nodeCount, true);
+    view.setUint32(12, cellTypes.length, true);
+    view.setUint32(16, facetTypes.length, true);
+    view.setUint32(20, cellNodes.length, true);
+    view.setUint32(24, facetNodes.length, true);
+    view.setUint32(28, cellMarkers.length, true);
+    view.setUint32(32, facetMarkers.length, true);
+    view.setUint32(36, FMMT_V2_HEADER_LEN, true);
+    view.setUint32(40, 0, true);
+    view.setUint32(44, 0, true);
+
+    new Float64Array(buffer, positionsOffset, positions.length).set(positions);
+    new Uint32Array(buffer, cellTypesOffset, cellTypes.length).set(cellTypes);
+    new Uint32Array(buffer, cellOffsetsOffset, cellOffsets.length).set(cellOffsets);
+    new Uint32Array(buffer, cellNodesOffset, cellNodes.length).set(cellNodes);
+    new Uint32Array(buffer, facetTypesOffset, facetTypes.length).set(facetTypes);
+    new Uint32Array(buffer, facetRolesOffset, facetRoles.length).set(facetRoles);
+    new Uint32Array(buffer, facetOffsetsOffset, facetOffsets.length).set(facetOffsets);
+    new Uint32Array(buffer, facetNodesOffset, facetNodes.length).set(facetNodes);
+    new Uint32Array(buffer, cellMarkersOffset, cellMarkers.length).set(cellMarkers);
+    new Uint32Array(buffer, facetMarkersOffset, facetMarkers.length).set(facetMarkers);
+
+    const decoded = decodeTopology(buffer);
+    expect(decoded.formatVersion).toBe(2);
+    expect(decoded.cellCount).toBe(1);
+    expect(Array.from(decoded.cellTypes ?? [])).toEqual([5]);
+    expect(Array.from(decoded.cellNodes ?? [])).toEqual(cellNodes);
+    expect(Array.from(decoded.facetTypes ?? [])).toEqual([3]);
+    expect(Array.from(decoded.facetNodes ?? [])).toEqual(facetNodes);
+  });
 });

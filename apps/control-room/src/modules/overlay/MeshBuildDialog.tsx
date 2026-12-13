@@ -7,6 +7,7 @@ import { createCommandContext } from "@/kernel/commands/commandContext";
 import { resumeMeshBuildObservation } from "@/kernel/authoring/geometryLifecycleCommandContributions";
 import { initialMeshBuildDialogState, meshBuildDialogReducer } from "./mesh-build/meshBuildDialogState";
 import { FDM_MESH_COMMAND_NOT_APPLICABLE_REASON, UNKNOWN_MESH_COMMAND_LANE_REASON } from "@/kernel/authoring/geometryLifecycleCommandContributions";
+import * as geometryLifecycleResources from "@/kernel/resources/geometryLifecycleResources";
 import {
   useSceneResource,
   useDomainMetaResource,
@@ -103,6 +104,12 @@ const tuple3 = (values: unknown): [number, number, number] | null => {
     : null;
 };
 
+const IDLE_GEOMETRY_DIAGNOSTICS = { data: null, status: "idle" as const };
+const useSafeGeometryDiagnosticsResource =
+  typeof geometryLifecycleResources.useGeometryDiagnosticsResource === "function"
+    ? geometryLifecycleResources.useGeometryDiagnosticsResource
+    : () => IDLE_GEOMETRY_DIAGNOSTICS;
+
 export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
   const [state, dispatch] = useReducer(meshBuildDialogReducer, initialMeshBuildDialogState);
   const stateRef = useRef(state);
@@ -161,6 +168,9 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
     enabled: explicitFemLane && state.open,
   });
   const regionDiagnostics = useModelRegionDiagnosticsResource({
+    enabled: explicitFemLane && state.open,
+  });
+  const geometryDiagnostics = useSafeGeometryDiagnosticsResource({
     enabled: explicitFemLane && state.open,
   });
 
@@ -424,7 +434,11 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
   const airboxPreflightReady = !explicitFemLane ||
     (scene.status === "ready" && universePolicy.status === "ready");
   const airboxBlockReason = explicitFemLane && airboxPreflightReady
-    ? femMeshAirboxBlockReason(scene.data, universePolicy.data)
+    ? femMeshAirboxBlockReason(
+        scene.data,
+        universePolicy.data,
+        geometryDiagnostics.data,
+      )
     : null;
   const sceneRevisionMismatch = explicitFemLane &&
     resourceSceneRevision !== null &&

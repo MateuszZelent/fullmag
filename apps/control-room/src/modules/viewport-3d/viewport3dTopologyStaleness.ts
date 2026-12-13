@@ -74,7 +74,7 @@ export function resolveViewport3DTopologyFreshnessLabel(
 ): string | null {
   if (freshness === "current") return null;
   if (freshness === "stale") return "topology stale";
-  return "topology freshness unknown";
+  return "Mesh syncing";
 }
 
 export function resolveUnknownTopologyProvenanceRefreshKey(

@@ -105,14 +105,21 @@ export function MeshRegionsInspectorSpecPanel({
         ? obj.regions.map(asRecord).filter(Boolean)
         : [];
       for (const reg of authoredRegions) {
-        const regId = asString(reg?.id);
+        const regId = asString(reg?.region_id) ?? asString(reg?.id);
         if (!regId) continue;
         const regName = asString(reg?.name) ?? regId;
         const regParts = objParts.filter((p) => p.regionId === regId);
         const regElems = regParts.reduce((acc, p) => acc + p.elementCount, 0);
+        const matchedManifestReg = manifestRegions.find(
+          (mReg) =>
+            asString(mReg?.owner_object_id) === objId &&
+            (asString(mReg?.region_id) ?? asString(mReg?.id)) === regId,
+        );
+        const displayElems =
+          regElems > 0 ? regElems : (asNumber(matchedManifestReg?.element_count) ?? 0);
         rows.push({
           depth: 1,
-          elementsText: regElems > 0 ? regElems.toLocaleString("en-US") : "—",
+          elementsText: displayElems > 0 ? displayElems.toLocaleString("en-US") : "—",
           id: `reg:${objId}:${regId}`,
           jumpSelection: {
             kind: "object.region.mesh",

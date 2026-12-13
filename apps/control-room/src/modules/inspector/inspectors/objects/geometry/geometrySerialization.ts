@@ -174,16 +174,32 @@ export function serializeGeometryPayload(draft: ObjectGeometrySpecDraft): JsonOb
       };
       break;
     }
-    case "ImportedMesh":
+    case "ImportedMesh": {
+      const preservedKind =
+        typeof draft.preservedRawGeometry?.geometry_kind === "string" &&
+        normalizePrimitiveKind(draft.preservedRawGeometry.geometry_kind) === "ImportedMesh"
+          ? draft.preservedRawGeometry.geometry_kind
+          : "ImportedMesh";
+      const trimmedPath = draft.meshAssetPath.trim();
+      const isCanonicalImportedGeometry = preservedKind === "ImportedGeometry";
       primitiveDescriptor = {
-        geometry_kind: "ImportedMesh",
-        geometry_params: {
-          ...baseParams,
-          asset_path: draft.meshAssetPath.trim(),
-          unit_scale: draft.meshUnitScale,
-        },
+        geometry_kind: preservedKind,
+        geometry_params: isCanonicalImportedGeometry
+          ? {
+              ...baseParams,
+              ...(trimmedPath ? { source: trimmedPath } : {}),
+              ...(!Array.isArray(baseParams.scale)
+                ? { scale: draft.meshUnitScale }
+                : {}),
+            }
+          : {
+              ...baseParams,
+              asset_path: trimmedPath,
+              unit_scale: draft.meshUnitScale,
+            },
       };
       break;
+    }
   }
 
   if (draft.csgOperation !== "none" && draft.csgToolObjectId.trim()) {
@@ -777,8 +793,27 @@ export function buildBaselineFromScene(
     archRadius: typeof params.arc_radius === "number" ? params.arc_radius : 150e-9,
     archAngleRad: typeof params.arc_angle_rad === "number" ? params.arc_angle_rad : Math.PI / 3,
     polygonVertices: parsedVerts,
-    meshAssetPath: typeof params.asset_path === "string" ? params.asset_path : "",
-    meshUnitScale: parseImportedMeshUnitScale(params.unit_scale),
+    meshAssetPath:
+      typeof params.source === "string"
+        ? params.source
+        : typeof params.asset_path === "string"
+          ? params.asset_path
+          : typeof params.file_path === "string"
+            ? params.file_path
+            : typeof params.path === "string"
+              ? params.path
+              : typeof params.surface_asset_id === "string"
+                ? params.surface_asset_id
+                : typeof params.asset_ref === "string"
+                  ? params.asset_ref
+                  : "",
+    meshUnitScale: parseImportedMeshUnitScale(
+      typeof params.scale === "number"
+        ? params.scale
+        : Array.isArray(params.scale) && typeof params.scale[0] === "number"
+          ? params.scale[0]
+          : (params.unit_scale ?? params.unit),
+    ),
     translation,
     eulerDeg,
     pivotMode,

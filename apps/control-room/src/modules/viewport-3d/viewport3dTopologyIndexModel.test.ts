@@ -598,4 +598,58 @@ describe("viewport3dTopologyIndexModel", () => {
     }
     expect(bottomFaceCount).toBe(2);
   });
+
+  it("sub-triangulates Tri6 facets into 4 curved sub-triangles and extracts 12 curved Tet10 volume edges", () => {
+    const positions = new Float64Array([
+      0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1,
+      0.5, 0, 0, 0.5, 0.5, 0, 0, 0.5, 0,
+      0, 0, 0.5, 0.5, 0, 0.5, 0, 0.5, 0.5,
+    ]);
+    const topology: DecodedTopology = {
+      boundaryFaceCount: 1,
+      boundaryFaces: new Uint32Array(),
+      boundaryMarkers: new Uint32Array([10]),
+      cellCount: 1,
+      cellMarkers: new Uint32Array([1]),
+      cellNodes: new Uint32Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+      cellOffsets: new Uint32Array([0, 10]),
+      cellTypes: new Uint32Array([5]),
+      elementCount: 1,
+      elementMarkers: new Uint32Array([1]),
+      facetCount: 1,
+      facetMarkers: new Uint32Array([10]),
+      facetNodes: new Uint32Array([0, 1, 2, 4, 5, 6]),
+      facetOffsets: new Uint32Array([0, 6]),
+      facetRoles: new Uint32Array([1]),
+      facetTypes: new Uint32Array([3]),
+      formatVersion: 2,
+      indices: new Uint32Array(),
+      nodeCount: 10,
+      positions,
+    };
+
+    const bundle = buildViewport3DTopologyIndexBundle({
+      airboxParts: [],
+      magneticParts: [
+        {
+          id: "part-p2",
+          boundary_face_count: 1,
+          boundary_face_start: 0,
+          element_count: 1,
+          element_start: 0,
+          node_count: 10,
+          node_start: 0,
+        },
+      ],
+      topology,
+    });
+    const part = bundle.magneticPartsById.get("part-p2");
+    expect(Array.from(part?.surfaceIndices ?? [])).toEqual([
+      0, 4, 6,
+      4, 1, 5,
+      6, 5, 2,
+      4, 5, 6,
+    ]);
+    expect((part?.volumeEdgeIndices?.length ?? 0) / 2).toBe(12);
+  });
 });

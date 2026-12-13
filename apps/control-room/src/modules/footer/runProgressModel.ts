@@ -492,9 +492,12 @@ function buildActivity(input: RunProgressInput): RunActivityRow[] {
     const error = text(command.error);
     const startedAt = finite(command.dispatched_at_unix_ms) ?? finite(command.created_at_unix_ms);
     const completedAt = finite(command.completed_at_unix_ms);
+    const rawReason = text(command.reason);
+    const cleanReason =
+      rawReason && rawReason.toLowerCase() !== "unspecified" ? rawReason : null;
     rows.push({
       atMs: finite(command.created_at_unix_ms),
-      detail: error ?? text(command.reason) ?? text(command.completion_status),
+      detail: error ?? cleanReason ?? text(command.completion_status),
       durationMs: startedAt !== null && completedAt !== null ? Math.max(0, completedAt - startedAt) : null,
       id: `command:${command.command_id}`,
       operationId: `command:${command.command_id}`,

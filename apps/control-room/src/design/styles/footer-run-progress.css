@@ -1170,8 +1170,9 @@
   flex: 1 1 auto;
   flex-direction: column;
   min-inline-size: 0;
-  min-block-size: 0;
-  overflow: hidden;
+  min-block-size: 96px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 /* ── Mesh build log console (4-column semantic log table) ── */
@@ -1182,8 +1183,7 @@
   flex-direction: column;
   gap: var(--fm-space-1);
   min-inline-size: 0;
-  min-block-size: 0;
-  overflow: hidden;
+  min-block-size: 88px;
 }
 
 .fm-mesh-log__toolbar {
@@ -1251,7 +1251,7 @@
 .fm-mesh-log__scroll {
   flex: 1 1 auto;
   min-inline-size: 0;
-  min-block-size: 0;
+  min-block-size: 64px;
   overflow: auto;
   overscroll-behavior: contain;
   border: 1px solid var(--fm-border-muted);

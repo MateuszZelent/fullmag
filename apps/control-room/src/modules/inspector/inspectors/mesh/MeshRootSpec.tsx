@@ -772,6 +772,16 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
               type: "number",
             },
             {
+              hint: "P2 generates quadratic Tet10/Tri6 elements for meshing & quality inspection (P1-only FEM solvers will report incompatibility).",
+              key: "order",
+              label: "FEM polynomial order",
+              options: [
+                { label: "P1 Linear (1)", value: "1" },
+                { label: "P2 Quadratic (2)", value: "2" },
+              ],
+              type: "select",
+            },
+            {
               key: "optimizeQuality",
               label: "Optimize tetrahedral quality",
               structural: true,
@@ -782,11 +792,15 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
               label: "Gmsh optimizer",
               options: [
                 { label: "Netgen", value: "Netgen" },
-                { label: "HighOrder", value: "HighOrder" },
+                { label: "HighOrder (P2 only)", value: "HighOrder" },
                 { label: "Relocate3D", value: "Relocate3D" },
               ],
               showWhen: (d) => d.optimizeQuality,
               type: "select",
+              validate: (val, d) =>
+                d.optimizeQuality && val === "HighOrder" && d.order !== "2"
+                  ? "HighOrder optimizer requires FEM polynomial order P2 (order = 2)."
+                  : null,
             },
           ],
           showWhen: (d) => d.lane === "fem",

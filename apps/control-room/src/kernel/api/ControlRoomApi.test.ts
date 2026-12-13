@@ -5809,6 +5809,35 @@ describe("ControlRoomApi", () => {
     );
   });
 
+  it("does not log 'binary decode failed' when a binary decode is aborted (B3-10)", async () => {
+    const diagnostics = new RequestDiagnosticsController();
+    const valid = makeFieldVectorBuffer();
+    const controller = new AbortController();
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      diagnostics,
+      binaryDecodeScheduler: async () => {
+        controller.abort();
+        const err = new Error("The operation was aborted");
+        err.name = "AbortError";
+        throw err;
+      },
+      fetchImpl: async () =>
+        binaryResponse(valid, {
+          headers: { etag: '"ok-field"', ...contractHeaders },
+        }),
+      requestIdFactory: () => "req-decode-abort",
+    });
+
+    await expect(
+      api.data.fields.vector("m", { signal: controller.signal }),
+    ).rejects.toThrow(/aborted/i);
+
+    expect(
+      diagnostics.list().some((entry) => entry.detail === "binary decode failed"),
+    ).toBe(false);
+  });
+
   it("patches visualization state through the typed v2 facade", async () => {
     let observedInit: RequestInit | undefined;
     let observedUrl = "";

@@ -55,9 +55,43 @@ describe("mesh history restore navigation", () => {
     expect(receive).not.toHaveBeenCalled();
   });
 
-  it("does not reinterpret shared-domain solver settings as Airbox policy", () => {
-    const { entry } = setup("study_domain");
+  it("routes shared-domain-only snapshots to model:mesh:shared-domain instead of airbox", () => {
+    const { kernel, entry } = setup("study_domain");
     entry.canonicalPolicySnapshot = { shared_domain: { hmax: 1e-8 } };
-    expect(meshHistoryRestoreTarget(entry)).toBeNull();
+    expect(meshHistoryRestoreTarget(entry)).toBe("shared_domain");
+    restoreMeshHistoryToDraft(kernel, entry);
+    expect(kernel.selection.get().nodeId).toBe("model:mesh:shared-domain");
+    const receive = vi.fn();
+    kernel.bus.on("mesh:build-history-restore-requested", receive);
+    kernel.bus.emit("mesh:build-history-editor-ready", { target: "shared_domain" });
+    expect(receive).toHaveBeenCalledWith(
+      expect.objectContaining({
+        entryId: "build-a",
+        snapshot: { shared_domain: { hmax: 1e-8 } },
+      }),
+    );
+  });
+
+  it("restores both shared_domain and universe policies for study_domain entries", async () => {
+    const { kernel, entry } = setup("study_domain");
+    const replacePolicy = vi.fn().mockResolvedValue({ revision: 9, config: { hmax: "1e-8" } });
+    const invalidate = vi.fn();
+    entry.canonicalPolicySnapshot = {
+      shared_domain: { hmax: "1e-8", optimize: "Relocate3D" },
+      universe: { mode: "auto", padding: [8e-8, 8e-8, 8e-8] },
+    };
+    restoreMeshHistoryToDraft(
+      {
+        ...kernel,
+        api: { meshing: { sharedDomain: { replacePolicy } } } as never,
+        resources: { invalidate } as never,
+      },
+      entry,
+    );
+    expect(kernel.selection.get().nodeId).toBe("model:airbox:mesh:parameters");
+    await Promise.resolve();
+    expect(replacePolicy).toHaveBeenCalledWith({
+      config: { hmax: "1e-8", optimize: "Relocate3D" },
+    });
   });
 });

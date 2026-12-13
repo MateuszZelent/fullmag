@@ -51,11 +51,15 @@ import {
   MESHING_SHARED_DOMAIN_POLICY_PATH,
   MESHING_SHARED_DOMAIN_QUALITY_PATH,
   MESHING_SHARED_DOMAIN_QUALITY_DATA_PATH,
+  MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH,
   MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH,
+  MESHING_SHARED_DOMAIN_REPORT_PATH,
   MESHING_UNIVERSE_POLICY_PATH,
   MESHING_UNIVERSE_QUALITY_PATH,
   MESHING_UNIVERSE_REPORT_PATH,
   MESHING_SUMMARY_PATH,
+  MODEL_GEOMETRY_DIAGNOSTICS_PATH,
+  MODEL_GEOMETRY_VALIDATION_PATH,
   MODEL_MATERIAL_FIELDS_PATH,
   MODEL_MAGNETIZATION_ASSET_PATH,
   MODEL_MATERIAL_PATH,
@@ -1016,16 +1020,23 @@ export class RealtimeInvalidationBridge {
   ): void {
     if (recommendedFetch !== MESHING_BUILDS_LATEST_SUCCESSFUL_PATH) return;
 
+    this.resources.invalidate(SIMULATION_COMMANDS_PATH, revision);
+    this.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, revision);
     this.resources.invalidate(MODEL_SCENE_PATH, revision);
     this.resources.invalidate(MODEL_READINESS_PATH, revision);
+    this.resources.invalidate(MODEL_GEOMETRY_VALIDATION_PATH, revision);
+    this.resources.invalidate(MODEL_GEOMETRY_DIAGNOSTICS_PATH, revision);
     this.resources.invalidate(MESHING_BUILDS_CURRENT_PATH, revision);
     this.resources.invalidate(MESHING_SUMMARY_PATH, revision);
     this.resources.invalidate(MESHING_SEMANTICS_PATH, revision);
     this.resources.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, revision);
+    this.resources.invalidate(MESHING_SHARED_DOMAIN_REPORT_PATH, revision);
     this.resources.invalidate(MESHING_PERIODIC_PAIRS_PATH, revision);
     this.resources.invalidate(VISUALIZATION_STATE_PATH, revision);
     this.resources.invalidate(DATA_DOMAIN_META_PATH, revision);
     this.resources.invalidate(DATA_DOMAIN_TOPOLOGY_PATH, revision);
+    this.resources.invalidate(DATA_FIELDS_PATH, revision);
+    this.resources.invalidate(DATA_QUANTITIES_PATH, revision);
     this.resources.invalidate(DATA_FDM_REGION_MEMBERSHIPS_PATH, revision);
     this.resources.invalidate(
       DATA_FDM_REGION_MEMBERSHIP_BINARY_PATH,
@@ -1037,6 +1048,8 @@ export class RealtimeInvalidationBridge {
     );
     this.resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_PATH, revision);
     this.resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_DATA_PATH, revision);
+    this.resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH, revision);
+    this.resources.invalidate(MESHING_UNIVERSE_POLICY_PATH, revision);
     this.resources.invalidate(MESHING_UNIVERSE_QUALITY_PATH, revision);
     this.resources.invalidate(MESHING_UNIVERSE_REPORT_PATH, revision);
     this.resources.invalidate(

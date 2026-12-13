@@ -2564,4 +2564,41 @@ describe("geometry lifecycle command contributions", () => {
     expect(typeof resources.getRevision(MESHING_BUILDS_PATH)).toBe("string");
   });
 
+  it("completes and releases currentMeshOperation on same-revision deterministic FEM mesh builds and invalidates queue + quality + fields (B3-3, B5-4, B5-5)", async () => {
+    const registry = registryWithLifecycleCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const resources = new ResourceInvalidationController(bus);
+    const submit = vi
+      .fn()
+      .mockResolvedValueOnce({ accepted: true, command_id: "cmd-same-1" })
+      .mockResolvedValueOnce({ accepted: true, command_id: "cmd-same-2" });
+    const detail = vi.fn(async (id: string) => ({
+      command_id: id,
+      status: "completed",
+      seq: 12,
+      // Same mesh revision as sessionStatus("fem") (mesh_revision: 8)
+      resource_invalidations: [{ resource_key: "data/domain/topology", revision: 8 }],
+    }));
+
+    const context: CommandContext = {
+      api: { commands: { submit, detail } } as never,
+      bus,
+      resources,
+      resourceData: sessionStatus("fem"),
+      source: "test",
+    };
+
+    const first = await registry.execute("mesh.build-shared-domain", context);
+    expect(first).toEqual({ commandId: "cmd-same-1", status: "completed" });
+    expect(typeof resources.getRevision(SIMULATION_COMMANDS_PATH)).toBe("string");
+    expect(typeof resources.getRevision(SESSION_STATUS_RESOURCE_KEY)).toBe("string");
+    expect(typeof resources.getRevision(MODEL_GEOMETRY_DIAGNOSTICS_PATH)).toBe("string");
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_PATH)).toBe(8);
+
+    // Must not deadlock currentMeshOperation on the next build.
+    const second = await registry.execute("mesh.build-shared-domain", context);
+    expect(second).toEqual({ commandId: "cmd-same-2", status: "completed" });
+    expect(submit).toHaveBeenCalledTimes(2);
+  });
+
 });

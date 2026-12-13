@@ -16,6 +16,7 @@ import {
 import { resolveMeshQualityRefinementState } from "@/shared/domain/mesh/meshQualityRefinement";
 import {
   normalizeMeshQualityStatistics,
+  type MeshQualityHeatmapMetricId,
   type MeshQualityMetric,
   type MeshQualityStatistics,
   type MeshWorstElement,
@@ -209,7 +210,7 @@ export function MeshQualityInspectorSpecPanel({
   }, [kernel.selection, manifestRes.data?.generation_id]);
 
   const handleSelectMetric = useCallback(
-    (metric: MeshQualityMetric["id"]) => {
+    (metric: MeshQualityHeatmapMetricId) => {
       const nodeId = `model:mesh:quality:${metric}`;
       kernel.selection?.set?.(
         {
@@ -307,6 +308,30 @@ export function MeshQualityInspectorSpecPanel({
     mixedCertificate.status === "rejected" ||
     mixedCertificate.familyGates.some((g) => g.status === "failed") ||
     checks.some((c) => c.status === "failed");
+  const hasWarning = checks.some((c) => c.status === "warn");
+
+  const topologyCounts = asRecord(manifestRes.data?.topology_counts);
+  const nonTetCount =
+    (asNumber(topologyCounts?.prism6_count) ??
+      asNumber(topologyCounts?.prism6) ??
+      asNumber(topologyCounts?.prism_count) ??
+      0) +
+    (asNumber(topologyCounts?.pyramid5_count) ??
+      asNumber(topologyCounts?.pyramid5) ??
+      asNumber(topologyCounts?.pyramid_count) ??
+      0) +
+    (asNumber(topologyCounts?.hex8_count) ??
+      asNumber(topologyCounts?.hex8) ??
+      asNumber(topologyCounts?.hex_count) ??
+      0);
+  const hasMixedTopology =
+    nonTetCount > 0 ||
+    mixedCertificate.status === "valid" ||
+    mixedCertificate.status === "rejected" ||
+    mixedCertificate.familyGates.length > 0;
+  const isMixedFailure =
+    mixedCertificate.status === "rejected" ||
+    mixedCertificate.familyGates.some((g) => g.status === "failed");
 
   const spec = useMemo<InspectorSpec<MeshQualityDraft>>(
     () => ({
@@ -342,12 +367,22 @@ export function MeshQualityInspectorSpecPanel({
         entityId: "model:mesh:quality",
         icon: Gauge,
         kindLabel: "FEM quality certificate & distributions",
-        statePill: () =>
-          hasFailure
-            ? { label: "Rejected", tone: "err" }
-            : mixedCertificate.status === "valid"
+        statePill: () => {
+          if (hasFailure) return { label: "Rejected", tone: "err" };
+          if (hasMixedTopology) {
+            return mixedCertificate.status === "valid"
               ? { label: "Qualified", tone: "ok" }
-              : { label: "Pending", tone: "neutral" },
+              : { label: "Pending", tone: "neutral" };
+          }
+          if (hasWarning) return { label: "Warning", tone: "warn" };
+          if (
+            checks.length > 0 ||
+            (qualityStatistics !== null && qualityStatistics.metrics.length > 0)
+          ) {
+            return { label: "Passed", tone: "ok" };
+          }
+          return { label: "Pending", tone: "neutral" };
+        },
         title: () => "Mesh Quality & Qualification",
       },
       facts: () => [
@@ -378,8 +413,10 @@ export function MeshQualityInspectorSpecPanel({
           ? [
               {
                 id: "mixed-cert-rejected",
-                text: `Mixed-topology quality gate failed: ${sanitizeMeshDisplayText(mixedCertificate.reason)}`,
-                title: "Certificate rejected",
+                text: isMixedFailure
+                  ? `Mixed-topology quality gate failed: ${sanitizeMeshDisplayText(mixedCertificate.reason)}`
+                  : "One or more global mesh quality gates failed.",
+                title: isMixedFailure ? "Certificate rejected" : "Quality gate failed",
                 tone: "err",
               },
             ]
@@ -395,6 +432,7 @@ export function MeshQualityInspectorSpecPanel({
                 <QualityGatesSpecView
                   checks={checks}
                   gates={mixedCertificate.familyGates}
+                  isMixedTopology={hasMixedTopology}
                   mixedCertificate={mixedCertificate}
                 />
               ),
@@ -404,9 +442,14 @@ export function MeshQualityInspectorSpecPanel({
           ],
           summary: () =>
             hasFailure
-              ? `${mixedCertificate.familyGates.filter((g) => g.status === "failed").length} failed`
+              ? `${
+                  mixedCertificate.familyGates.filter((g) => g.status === "failed").length +
+                  checks.filter((c) => c.status === "failed").length
+                } failed`
               : "All gates passed",
-          title: "Quality gates & Mixed-P1 certificate",
+          title: hasMixedTopology
+            ? "Quality gates & Mixed-P1 certificate"
+            : "Quality gates",
         },
         {
           defaultOpen: true,
@@ -475,6 +518,9 @@ export function MeshQualityInspectorSpecPanel({
       handleSelectMetric,
       handleSelectWorstElement,
       hasFailure,
+      hasMixedTopology,
+      hasWarning,
+      isMixedFailure,
       meanEdgeM,
       minQuality,
       mixedCertificate,

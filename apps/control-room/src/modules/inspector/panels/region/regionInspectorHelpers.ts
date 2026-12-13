@@ -270,6 +270,15 @@ export function useMeshBuildCurrentSafe(
     : idleResourceResult<MeshActiveBuildResource>();
 }
 
+export function useMeshCapabilitiesResourceSafe(
+  options: { enabled?: boolean } = {},
+): ResourceResult<unknown> {
+  const hook = readOptionalLifecycleExport<
+    (opts?: { enabled?: boolean }) => ResourceResult<unknown>
+  >("useMeshCapabilitiesResource");
+  return typeof hook === "function" ? hook(options) : idleResourceResult<unknown>();
+}
+
 export function useMeshRegionQualityResourceSafe(
   regionId: string | null | undefined,
   options: { enabled?: boolean } = {},

@@ -136,14 +136,19 @@ export function AirboxMeshParametersInspectorSpecPanel({
         restoredCfg,
         asRecord(policyRes.data?.effective_config),
       );
+      const restoredBoth =
+        Object.prototype.hasOwnProperty.call(event.snapshot, "shared_domain") &&
+        asRecord(event.snapshot.shared_domain) !== null;
       setSeedOverrides(nextDraft);
       setSeedGeneration((g) => g + 1);
       setRestoredBanner(
-        `Build ${event.buildId ?? event.entryId} restored into Airbox mesh draft. Click Apply to commit before rebuilding.`,
+        restoredBoth
+          ? `Build ${event.buildId ?? event.entryId} restored (Shared-Domain policy applied; Airbox draft staged). Click ${effectiveLane === "fdm" ? "Apply & Refresh Grid" : "Apply Policy"} to commit before rebuilding.`
+          : `Build ${event.buildId ?? event.entryId} restored into Airbox mesh draft. Click ${effectiveLane === "fdm" ? "Apply & Refresh Grid" : "Apply Policy"} to commit before rebuilding.`,
       );
     });
     return () => unsubscribe();
-  }, [kernel.bus, policyRes.data?.effective_config]);
+  }, [effectiveLane, kernel.bus, policyRes.data?.effective_config]);
 
   useEffect(() => {
     if (policyRes.status === "ready") {
@@ -202,7 +207,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
         paddingM: nextPaddingM,
       });
       setRestoredBanner(
-        "Backend-effective defaults loaded into draft. Click Apply to save.",
+        `Backend-effective defaults loaded into draft. Click ${effectiveLane === "fdm" ? "Apply & Refresh Grid" : "Apply Policy"} to save.`,
       );
     },
     [domainMeta.data?.bounds, effectiveLane, policyRes.data, scene.data?.objects],
@@ -569,18 +574,15 @@ export function AirboxMeshParametersInspectorSpecPanel({
           loadEffectiveDefaultsIntoDraft,
           onResetDraftToSaved: () => setRestoredBanner(null),
           outsideUniverseDiagnostics,
+          sceneData: scene.data,
         }),
       ],
       commitBar: {
         allowCleanApply: () =>
           !automaticSizingActive && (restoredBanner !== null ||
           (!authoredPresent && Boolean(policyRes.data?.effective_config))),
-        applyLabel: (_, dirty) =>
-          dirty
-            ? effectiveLane === "fdm"
-              ? "Apply & Refresh Grid"
-              : "Apply Policy"
-            : "Commit Policy",
+        applyLabel: () =>
+          effectiveLane === "fdm" ? "Apply & Refresh Grid" : "Apply Policy",
         cleanMessage: () =>
           effectiveLane === "fdm"
             ? "FDM universe policy matches committed scene"

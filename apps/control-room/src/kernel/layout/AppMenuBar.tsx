@@ -737,6 +737,11 @@ function SessionAppMenuBar() {
     () => kernel.visualizationSync.getSnapshot(),
     () => kernel.visualizationSync.getSnapshot(),
   );
+  useSyncExternalStore(
+    (onStoreChange) => kernel.commands.subscribe(onStoreChange),
+    () => kernel.commands.getVersion(),
+    () => kernel.commands.getVersion(),
+  );
   const commandContext = createCommandContext("menu", kernel, {
     resourceData: runtimeResourceData,
     sessionScopeKey,

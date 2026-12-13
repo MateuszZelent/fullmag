@@ -52,6 +52,51 @@ describe("resolveRegionMeshLifecycle", () => {
     });
   });
 
+  it("recognizes realized and projected current memberships and keeps analytic_preview non-current", () => {
+    expect(
+      resolveRegionMeshLifecycle({
+        build: null,
+        draftDirty: false,
+        membership: { ...membership, realization: "realized" },
+        policyEnabled: true,
+        supported: true,
+      }),
+    ).toMatchObject({
+      status: "current",
+      reason: expect.stringContaining("conformal"),
+    });
+
+    expect(
+      resolveRegionMeshLifecycle({
+        build: null,
+        draftDirty: false,
+        membership: { ...membership, realization: "projected" },
+        policyEnabled: true,
+        supported: true,
+      }),
+    ).toMatchObject({
+      status: "current",
+      reason: expect.stringContaining("projected"),
+    });
+
+    expect(
+      resolveRegionMeshLifecycle({
+        build: null,
+        draftDirty: false,
+        membership: {
+          ...membership,
+          freshness: "preview",
+          realization: "analytic_preview",
+        },
+        policyEnabled: true,
+        supported: true,
+      }),
+    ).toMatchObject({
+      status: "stale",
+      reason: expect.stringMatching(/preview/i),
+    });
+  });
+
   it("fails closed for unsupported local region policies", () => {
     expect(
       resolveRegionMeshLifecycle({

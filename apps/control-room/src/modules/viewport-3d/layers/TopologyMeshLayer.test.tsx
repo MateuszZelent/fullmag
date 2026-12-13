@@ -114,6 +114,40 @@ describe("TopologyMeshLayer", () => {
         'data-part-id="part:other" data-render-visible="true" data-wireframe-visible="true" data-shader-visible="true"',
       );
     }
+
+    const heatmapMarkup = renderToStaticMarkup(
+      <TopologyMeshLayer
+        authoredTextureSurfaceObjectIds={new Set(["disk"])}
+        colors={{} as never}
+        fieldModel={null}
+        getPartSettings={() => ({
+          ...DEFAULT_OBJECT_VISUALIZATION,
+          visible: true,
+          shaderVisible: true,
+          wireframeVisible: false,
+          surfaceColorSource: "orientation",
+          activeQuantityId: "m",
+        })}
+        materialProfile={{} as never}
+        magnetizationTexturePreviews={new Map()}
+        meshQualityColors={{
+          colors: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]),
+          range: { min: 0, max: 1 },
+        }}
+        meshQualityOverlayVisible
+        onSelectPart={() => undefined}
+        primitiveModel={primitiveModel}
+        topologyFreshness="current"
+        topologyModel={topologyModel}
+        tracker={new Viewport3DResourceTracker()}
+        vectorColorMode="orientation"
+        vectorScale={1}
+        vectorStyle={{}}
+      />,
+    );
+    expect(heatmapMarkup).toContain(
+      'data-part-id="part:disk" data-render-visible="true" data-wireframe-visible="false" data-shader-visible="true"',
+    );
   });
 
   it("fails closed instead of rendering global FEM topology without magnetic carriers", () => {

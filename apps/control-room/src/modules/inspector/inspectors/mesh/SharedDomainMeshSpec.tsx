@@ -8,8 +8,13 @@ import {
   Settings2,
   ShieldCheck,
 } from "lucide-react";
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 
+import {
+  MODEL_GEOMETRY_DIAGNOSTICS_PATH,
+  MODEL_GEOMETRY_VALIDATION_PATH,
+  MODEL_READINESS_PATH,
+} from "@/kernel/api/apiPaths";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
 import * as geometryLifecycleResources from "@/kernel/resources/geometryLifecycleResources";
@@ -21,6 +26,7 @@ import {
   type InspectorPanelProps,
   type InspectorSpec,
 } from "@/modules/inspector/shared";
+import { resolveMeshBuildFreshness } from "@/shared/domain/mesh/meshBuildFreshness";
 import { resolveMeshEditorCapabilities } from "@/shared/domain/mesh/meshEditorCapabilityModel";
 import { normalizeMeshQualityStatistics } from "@/shared/domain/mesh/qualityStatistics";
 import { Button } from "@/shared/ui/Button";
@@ -55,9 +61,12 @@ export interface SharedDomainSpecDraft {
   hMin: string;
   growthRate: string;
   curvatureFactor: string;
+  enableNarrowRegionRefinement: boolean;
+  elementsAcrossThickness: string;
   narrowRegionResolution: string;
   optimize: boolean;
   optimizeMethod: string;
+  order: string;
   configText: string;
 }
 
@@ -78,6 +87,10 @@ export function MeshSharedDomainInspectorSpecPanel({
   const sharedReport = geometryLifecycleResources.useMeshSharedDomainReportResource();
   const capabilities = useSafeMeshCapabilitiesResource();
   const [confirmRebuildOpen, setConfirmRebuildOpen] = useState(false);
+  const [restoredOverrides, setRestoredOverrides] = useState<
+    Partial<SharedDomainSpecDraft> | undefined
+  >(undefined);
+  const [restoredBanner, setRestoredBanner] = useState<string | null>(null);
 
   const executeBuildSharedDomain = useCallback(() => {
     void kernel.commands.execute(
@@ -106,14 +119,61 @@ export function MeshSharedDomainInspectorSpecPanel({
     return {
       configText: parsed.configText,
       curvatureFactor: parsed.curvatureFactor,
+      elementsAcrossThickness: parsed.elementsAcrossThickness || "2",
+      enableNarrowRegionRefinement: Boolean(parsed.enableNarrowRegionRefinement),
       growthRate: parsed.growthRate,
       hMax: parsed.hMax,
       hMin: parsed.hMin,
       narrowRegionResolution: parsed.narrowRegionResolution,
       optimize: parsed.optimize,
       optimizeMethod: parsed.optimizeMethod || "Netgen",
+      order: parsed.order || "1",
     };
   }, [policy.data]);
+
+  useEffect(() => {
+    if (!kernel?.bus?.on) return undefined;
+    const offRestore = kernel.bus.on("mesh:build-history-restore-requested", (event) => {
+      const target = String(event.meshTarget ?? "");
+      if (
+        !/^(study_domain|shared_domain)$/.test(target) ||
+        !event.snapshot ||
+        !Object.prototype.hasOwnProperty.call(event.snapshot, "shared_domain")
+      ) {
+        return;
+      }
+      const restoredCfg = asRecord(event.snapshot.shared_domain);
+      const parsed = draftFromSharedDomainResource({
+        config: restoredCfg,
+        effective_config: asRecord(asRecord(policy.data)?.effective_config),
+        revision: policy.data?.revision,
+      });
+      setRestoredOverrides({
+        configText: parsed.configText,
+        curvatureFactor: parsed.curvatureFactor,
+        elementsAcrossThickness: parsed.elementsAcrossThickness || "2",
+        enableNarrowRegionRefinement: Boolean(parsed.enableNarrowRegionRefinement),
+        growthRate: parsed.growthRate,
+        hMax: parsed.hMax,
+        hMin: parsed.hMin,
+        narrowRegionResolution: parsed.narrowRegionResolution,
+        optimize: parsed.optimize,
+        optimizeMethod: parsed.optimizeMethod || "Netgen",
+        order: parsed.order || "1",
+      });
+      setRestoredBanner(
+        `Build ${event.buildId ?? event.entryId} restored into Shared-Domain mesh draft. Click Apply to commit before rebuilding.`,
+      );
+    });
+    if (policy.status === "ready") {
+      kernel.bus.emit?.("mesh:build-history-editor-ready", {
+        target: "shared_domain",
+      });
+    }
+    return () => {
+      offRestore();
+    };
+  }, [kernel?.bus, policy.data, policy.status]);
 
   const counts = useMemo(
     () => resolveMeshTopologyCounts(manifest.data?.topology_counts),
@@ -161,12 +221,15 @@ export function MeshSharedDomainInspectorSpecPanel({
         authoredPresent: true,
         configText: helpers.draft.configText,
         curvatureFactor: helpers.draft.curvatureFactor,
+        elementsAcrossThickness: helpers.draft.elementsAcrossThickness,
+        enableNarrowRegionRefinement: helpers.draft.enableNarrowRegionRefinement,
         growthRate: helpers.draft.growthRate,
         hMax: helpers.draft.hMax,
         hMin: helpers.draft.hMin,
         narrowRegionResolution: helpers.draft.narrowRegionResolution,
         optimize: helpers.draft.optimize,
         optimizeMethod: helpers.draft.optimizeMethod,
+        order: helpers.draft.order,
         [key]: value,
       };
       const built = buildSharedDomainPolicyConfig(merged);
@@ -179,6 +242,13 @@ export function MeshSharedDomainInspectorSpecPanel({
 
   const spec = useMemo<InspectorSpec<SharedDomainSpecDraft>>(() => {
     const manifestRec = manifest.data;
+    const freshness = resolveMeshBuildFreshness({
+      activeBuild: asRecord(activeBuild.data?.active_build),
+      manifest: asRecord(manifestRec),
+      sceneRevision: scene.data?.revision ?? null,
+      statusMeshRevision: sessionStatusData?.resources?.mesh_revision ?? null,
+    });
+    const isStale = freshness.state === "stale";
     return {
       id: "mesh.shared-domain",
       header: {
@@ -204,10 +274,34 @@ export function MeshSharedDomainInspectorSpecPanel({
         icon: Layers,
         kindLabel: "Shared-domain FEM assembly",
         statePill: () =>
-          manifestRec
-            ? { label: "Realized", tone: "ok" }
-            : { label: "Not built", tone: "neutral" },
+          isStale
+            ? { label: "Stale — rebuild required", tone: "warn" }
+            : freshness.state === "building"
+              ? { label: "Building…", tone: "info" }
+              : manifestRec
+                ? { label: "Realized", tone: "ok" }
+                : { label: "Not built", tone: "neutral" },
         title: () => "Shared-Domain Mesh",
+      },
+      notices: () => {
+        const list = [];
+        if (restoredBanner) {
+          list.push({
+            id: "restored-shared-domain",
+            text: restoredBanner,
+            title: "Staged policy draft updated",
+            tone: "info" as const,
+          });
+        }
+        if (isStale) {
+          list.push({
+            id: "shared-domain-stale",
+            text: `Mesh is stale relative to scene revision ${scene.data?.revision ?? "current"}; rebuild required.`,
+            title: "Rebuild required",
+            tone: "warn" as const,
+          });
+        }
+        return list;
       },
       facts: (d) => [
         {
@@ -265,12 +359,15 @@ export function MeshSharedDomainInspectorSpecPanel({
                   ctx.patchDraft({
                     configText: eff.configText,
                     curvatureFactor: eff.curvatureFactor,
+                    elementsAcrossThickness: eff.elementsAcrossThickness || "2",
+                    enableNarrowRegionRefinement: Boolean(eff.enableNarrowRegionRefinement),
                     growthRate: eff.growthRate,
                     hMax: eff.hMax,
                     hMin: eff.hMin,
                     narrowRegionResolution: eff.narrowRegionResolution,
                     optimize: eff.optimize,
                     optimizeMethod: eff.optimizeMethod || "Netgen",
+                    order: eff.order || "1",
                   });
                 }}
               >
@@ -307,6 +404,19 @@ export function MeshSharedDomainInspectorSpecPanel({
                 </>
               ),
               type: "text",
+              validate: (val, d) => {
+                const trimmed = val.trim();
+                if (!trimmed || trimmed.toLowerCase() === "auto") return null;
+                const parsedMax = Number(trimmed);
+                if (!Number.isFinite(parsedMax) || parsedMax <= 0) {
+                  return "h_max must be greater than 0 or 'auto'.";
+                }
+                const parsedMin = Number(d.hMin.trim());
+                if (d.hMin.trim() && Number.isFinite(parsedMin) && parsedMax < parsedMin) {
+                  return "h_max must be greater than or equal to h_min.";
+                }
+                return null;
+              },
             },
             {
               key: "hMin",
@@ -319,6 +429,22 @@ export function MeshSharedDomainInspectorSpecPanel({
                 </>
               ),
               type: "text",
+              validate: (val, d) => {
+                const trimmed = val.trim();
+                if (!trimmed) return null;
+                const parsedMin = Number(trimmed);
+                if (!Number.isFinite(parsedMin) || parsedMin <= 0) {
+                  return "h_min must be greater than 0.";
+                }
+                const maxTrimmed = d.hMax.trim();
+                if (maxTrimmed && maxTrimmed.toLowerCase() !== "auto") {
+                  const parsedMax = Number(maxTrimmed);
+                  if (Number.isFinite(parsedMax) && parsedMax < parsedMin) {
+                    return "h_min cannot exceed h_max.";
+                  }
+                }
+                return null;
+              },
             },
             {
               key: "growthRate",
@@ -337,11 +463,43 @@ export function MeshSharedDomainInspectorSpecPanel({
               type: "text",
             },
             {
+              key: "enableNarrowRegionRefinement",
+              label: "Enable narrow-region refinement",
+              structural: true,
+              type: "switch",
+            },
+            {
+              key: "elementsAcrossThickness",
+              label: "Elements across thickness",
+              mono: true,
+              placeholder: "2",
+              showWhen: (d) => d.enableNarrowRegionRefinement,
+              type: "text",
+              validate: (val, d) => {
+                if (!d.enableNarrowRegionRefinement) return null;
+                const n = Number(val.trim());
+                return !val.trim() || !Number.isInteger(n) || n < 1
+                  ? "Elements across thickness must be an integer >= 1."
+                  : null;
+              },
+            },
+            {
               key: "narrowRegionResolution",
               label: "Narrow region resolution",
               mono: true,
               placeholder: "e.g. 2",
+              showWhen: (d) => d.enableNarrowRegionRefinement || Boolean(d.narrowRegionResolution.trim()),
               type: "text",
+            },
+            {
+              hint: "P2 generates quadratic Tet10/Tri6 elements for meshing & quality inspection (P1-only FEM solvers will report incompatibility).",
+              key: "order",
+              label: "FEM polynomial order",
+              options: [
+                { label: "P1 Linear (1)", value: "1" },
+                { label: "P2 Quadratic (2)", value: "2" },
+              ],
+              type: "select",
             },
             {
               key: "optimize",
@@ -354,11 +512,15 @@ export function MeshSharedDomainInspectorSpecPanel({
               label: "Gmsh optimizer",
               options: [
                 { label: "Netgen", value: "Netgen" },
-                { label: "HighOrder", value: "HighOrder" },
+                { label: "HighOrder (P2 only)", value: "HighOrder" },
                 { label: "Relocate3D", value: "Relocate3D" },
               ],
               showWhen: (d) => d.optimize,
               type: "select",
+              validate: (val, d) =>
+                d.optimize && val === "HighOrder" && d.order !== "2"
+                  ? "HighOrder optimizer requires FEM polynomial order P2 (order = 2)."
+                  : null,
             },
           ],
           title: "Shared-domain mesh policy",
@@ -553,19 +715,27 @@ export function MeshSharedDomainInspectorSpecPanel({
         },
       ],
       commitBar: {
-        cleanMessage: () => "Shared-domain mesh policy is synchronized",
+        cleanMessage: () =>
+          isStale
+            ? `Mesh is stale relative to scene revision ${scene.data?.revision ?? "current"}; rebuild required.`
+            : "Shared-domain mesh policy is synchronized",
         mode: "staged",
         onApply: async (draft) => {
           const built = buildSharedDomainPolicyConfig({
             authoredPresent: true,
             configText: draft.configText,
             curvatureFactor: draft.curvatureFactor,
+            elementsAcrossThickness: draft.elementsAcrossThickness,
+            enableNarrowRegionRefinement: draft.enableNarrowRegionRefinement,
             growthRate: draft.growthRate,
             hMax: draft.hMax,
             hMin: draft.hMin,
-            narrowRegionResolution: draft.narrowRegionResolution,
+            narrowRegionResolution: draft.enableNarrowRegionRefinement
+              ? draft.narrowRegionResolution
+              : "",
             optimize: draft.optimize,
             optimizeMethod: draft.optimizeMethod || "Netgen",
+            order: draft.order,
           });
           if (!built.ok) {
             throw new Error(built.error);
@@ -590,8 +760,24 @@ export function MeshSharedDomainInspectorSpecPanel({
             nextRev,
           );
           kernel.resources.invalidate(
+            geometryLifecycleResources.MESH_UNIVERSE_POLICY_RESOURCE_KEY,
+            nextRev,
+          );
+          kernel.resources.invalidate(
             geometryLifecycleResources.MESH_SEMANTICS_RESOURCE_KEY,
             nextRev,
+          );
+          kernel.resources.invalidate(
+            MODEL_GEOMETRY_VALIDATION_PATH,
+            `mesh-policy:shared-domain:${String(nextRev)}`,
+          );
+          kernel.resources.invalidate(
+            MODEL_GEOMETRY_DIAGNOSTICS_PATH,
+            `mesh-policy:shared-domain:${String(nextRev)}`,
+          );
+          kernel.resources.invalidate(
+            MODEL_READINESS_PATH,
+            `mesh-policy:shared-domain:${String(nextRev)}`,
           );
           kernel.resources.invalidate(
             geometryLifecycleResources.SCENE_RESOURCE_KEY,
@@ -601,11 +787,14 @@ export function MeshSharedDomainInspectorSpecPanel({
             SESSION_STATUS_KEY,
             `mesh-policy:shared-domain:${String(nextRev)}`,
           );
+          setRestoredBanner(null);
+          setRestoredOverrides(undefined);
           return true;
         },
       },
     };
   }, [
+    activeBuild.data?.active_build,
     counts,
     editorCapabilities,
     executeBuildSharedDomain,
@@ -616,7 +805,10 @@ export function MeshSharedDomainInspectorSpecPanel({
     mixedTopology,
     policy.data,
     qualityStats,
+    restoredBanner,
+    scene.data?.revision,
     sessionScopeKey,
+    sessionStatusData?.resources?.mesh_revision,
     summary.data,
   ]);
 
@@ -624,6 +816,7 @@ export function MeshSharedDomainInspectorSpecPanel({
     <>
       <SpecInspectorHost
         baseline={baseline}
+        seedStagedOverrides={restoredOverrides}
         selection={selection}
         spec={spec}
         onAfterFieldChange={handleAfterFieldChange}

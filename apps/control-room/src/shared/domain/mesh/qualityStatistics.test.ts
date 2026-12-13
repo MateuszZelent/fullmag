@@ -161,4 +161,56 @@ describe("mesh quality statistics model", () => {
       label: "1.00e-9 to 2.00e-9",
     });
   });
+
+  it("normalizes skewness and aspect_ratio metrics alongside sicn and gamma", () => {
+    const statistics = normalizeMeshQualityStatistics({
+      global: {
+        element_count: 100,
+        sicn: { min: 0.2, mean: 0.7, max: 1.0, p05: 0.35, threshold: 0.1, histogram: [] },
+        gamma: { min: 0.15, mean: 0.65, max: 0.99, p05: 0.3, threshold: 0.08, histogram: [] },
+        skewness: {
+          min: 0.28,
+          mean: 0.72,
+          max: 0.98,
+          p05: 0.42,
+          threshold: 0.25,
+          below_threshold_count: 0,
+          below_threshold_fraction: 0,
+          histogram: [{ lo: 0.2, hi: 0.4, count: 10 }, { lo: 0.4, hi: 1.0, count: 90 }],
+        },
+        aspect_ratio: {
+          min: 1.05,
+          mean: 1.85,
+          max: 6.4,
+          p05: 1.12,
+          threshold: 10.0,
+          above_threshold_count: 0,
+          above_threshold_fraction: 0,
+          histogram: [{ lo: 1.0, hi: 2.0, count: 80 }, { lo: 2.0, hi: 7.0, count: 20 }],
+        },
+      },
+    });
+
+    expect(statistics?.metrics.map((m) => m.id)).toEqual([
+      "sicn",
+      "gamma",
+      "skewness",
+      "aspect_ratio",
+    ]);
+    expect(statistics?.metrics.find((m) => m.id === "skewness")).toMatchObject({
+      label: "Skewness",
+      min: 0.28,
+      mean: 0.72,
+      max: 0.98,
+      p05: 0.42,
+      threshold: 0.25,
+    });
+    expect(statistics?.metrics.find((m) => m.id === "aspect_ratio")).toMatchObject({
+      label: "Aspect Ratio",
+      min: 1.05,
+      mean: 1.85,
+      max: 6.4,
+      threshold: 10.0,
+    });
+  });
 });

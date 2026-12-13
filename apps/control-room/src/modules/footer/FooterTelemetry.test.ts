@@ -643,7 +643,7 @@ describe("FooterTelemetry", () => {
       );
       const byId = Object.fromEntries(model.metrics.map((metric) => [metric.id, metric]));
 
-      expect(byId["active-solver"]?.value).toBe("Unknown");
+      expect(byId["active-solver"]?.value).toBe("Resolving");
       expect(byId["active-solver"]?.detail).toContain("Runtime solver provenance unavailable");
       expect(byId.time?.value).toBe(expectedTime);
       expect(byId.time?.unit).toBe(expectedUnit);
@@ -2183,5 +2183,32 @@ describe("FooterTelemetry", () => {
     expect(byId["avg-my"]?.value).toBe("0.990781");
     expect(byId["avg-mz"]?.value).toBe("0.047242");
     expect(byId["avg-mx"]?.subdetail).toBe("Last accepted stage observation");
+  });
+
+  it("displays realized solver name on a completed run instead of a dash (B5-5d)", () => {
+    const completedStatus = selectFooterTelemetryStatus({
+      data: {
+        ...status,
+        run: {
+          ...status.run!,
+          resolved_device: "gpu",
+          run_id: "run-completed-1",
+          solver_steps: 42,
+        },
+        solver: {
+          ...status.solver,
+          relaxation_algorithm: "projected_gradient_bb",
+          state: "completed",
+        },
+      },
+      error: null,
+      refetch: () => {},
+      revision: 1,
+      status: "ready",
+    });
+    const model = buildFooterTelemetryModel(completedStatus, null);
+    const byId = Object.fromEntries(model.metrics.map((metric) => [metric.id, metric]));
+    expect(byId["active-solver"]?.value).toBe("BB");
+    expect(byId["active-solver"]?.detail).toContain("Barzilai–Borwein");
   });
 });

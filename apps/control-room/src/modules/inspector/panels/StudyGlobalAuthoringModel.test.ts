@@ -1437,4 +1437,39 @@ describe("StudyGlobalAuthoringModel", () => {
       }).map((issue) => issue.message),
     ).toContain("Adaptive execution is qualified only for double precision.");
   });
+
+  it("clears study.compute_resources.gpu when switching requested_device to cpu (B5-1)", () => {
+    const baseline = createStudyGlobalDraft({
+      study: {
+        requested_backend: "fem",
+        requested_device: "gpu",
+        compute_resources: {
+          schema_version: "compute_resources.v1",
+          gpu: {
+            selector: "any_compatible",
+            devices_per_task: 1,
+            device_uuids: [],
+            selection_policy: "balanced",
+            allocation_mode: "shared",
+          },
+        },
+      },
+    });
+    const switchedToCpu = {
+      ...baseline,
+      requestedDevice: "cpu",
+    };
+
+    const request = buildStudyGlobalMergePatch(switchedToCpu, {
+      baselineDraft: baseline,
+    });
+    expect(request.kind).toBe("merge_patch");
+    if (request.kind !== "merge_patch") throw new Error("expected merge_patch");
+    const study = request.merge_patch.study as Record<string, unknown>;
+    expect(study.requested_device).toBe("cpu");
+    expect(study.compute_resources).toEqual({
+      schema_version: "compute_resources.v1",
+      gpu: null,
+    });
+  });
 });

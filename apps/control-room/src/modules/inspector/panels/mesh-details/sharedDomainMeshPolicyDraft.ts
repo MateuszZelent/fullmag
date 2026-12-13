@@ -4,6 +4,8 @@ export interface SharedDomainPolicyDraft {
   authoredPresent: boolean;
   configText: string;
   curvatureFactor: string;
+  elementsAcrossThickness?: string;
+  enableNarrowRegionRefinement?: boolean;
   growthRate: string;
   hMax: string;
   hMin: string;
@@ -11,6 +13,7 @@ export interface SharedDomainPolicyDraft {
   optimize: boolean;
   /** Authored Gmsh optimizer kept when the checkbox stays enabled. */
   optimizeMethod: string;
+  order?: string;
 }
 
 // The policy wire format is ScriptBuilderMeshState: sizes are authored text,
@@ -103,18 +106,31 @@ export function draftFromSharedDomainResource(
   const config = resource?.config ?? {};
   const optimizeMethod =
     typeof config.optimize === "string" ? config.optimize.trim() : "";
+  const rawOrder = readPositiveNumberString(config.order);
+  const rawNarrowRegions = readPositiveNumberString(config.narrow_regions);
+  const parsedNarrowRegions = Number(rawNarrowRegions);
+  const rawNarrowRes = readPositiveNumberString(config.narrow_region_resolution);
+  const parsedNarrowRes = Number(rawNarrowRes);
   const draft: SharedDomainPolicyDraft = {
     authoredPresent: Boolean(
       resource?.config && Object.keys(resource.config).length > 0,
     ),
     configText: formatPolicyJson(resource?.config),
     curvatureFactor: "",
+    elementsAcrossThickness:
+      Number.isFinite(parsedNarrowRegions) && parsedNarrowRegions > 0
+        ? String(Math.round(parsedNarrowRegions))
+        : "",
+    enableNarrowRegionRefinement:
+      (Number.isFinite(parsedNarrowRegions) && parsedNarrowRegions > 0) ||
+      (Number.isFinite(parsedNarrowRes) && parsedNarrowRes > 0),
     growthRate: "",
     hMax: "",
     hMin: "",
     narrowRegionResolution: "",
     optimize: optimizeMethod !== "",
     optimizeMethod,
+    order: rawOrder === "2" ? "2" : rawOrder === "1" ? "1" : "",
   };
   for (const field of SHARED_DOMAIN_TEXT_FIELDS) {
     draft[field.draftKey] = readAuthoredText(config, field.key, field.alias);
@@ -146,7 +162,13 @@ export function isSharedDomainDraftDirty(
     left.growthRate !== right.growthRate ||
     left.curvatureFactor !== right.curvatureFactor ||
     left.narrowRegionResolution !== right.narrowRegionResolution ||
+    Boolean(left.enableNarrowRegionRefinement) !==
+      Boolean(right.enableNarrowRegionRefinement) ||
+    (left.elementsAcrossThickness ?? "") !==
+      (right.elementsAcrossThickness ?? "") ||
     left.optimize !== right.optimize ||
+    left.optimizeMethod !== right.optimizeMethod ||
+    (left.order ?? "") !== (right.order ?? "") ||
     left.configText !== right.configText
   );
 }
@@ -193,6 +215,56 @@ export function buildSharedDomainPolicyConfig(
       }
     }
     base[target] = trimmed;
+  }
+
+  const hMaxTrimmed = draft.hMax.trim();
+  const hMinTrimmed = draft.hMin.trim();
+  if (
+    hMaxTrimmed &&
+    hMaxTrimmed.toLowerCase() !== "auto" &&
+    hMinTrimmed
+  ) {
+    const parsedMax = Number(hMaxTrimmed);
+    const parsedMin = Number(hMinTrimmed);
+    if (Number.isFinite(parsedMax) && Number.isFinite(parsedMin) && parsedMax < parsedMin) {
+      return {
+        error:
+          "Global maximum element size (h_max) must be greater than or equal to minimum element size (h_min).",
+        ok: false,
+      };
+    }
+  }
+
+  if (draft.enableNarrowRegionRefinement !== undefined) {
+    if (draft.enableNarrowRegionRefinement) {
+      const rawLayers = (draft.elementsAcrossThickness ?? "").trim();
+      if (rawLayers) {
+        const parsedLayers = Number(rawLayers);
+        if (!Number.isInteger(parsedLayers) || parsedLayers < 1) {
+          return {
+            error: "Elements across thickness must be an integer >= 1.",
+            ok: false,
+          };
+        }
+        base.narrow_regions = parsedLayers;
+      }
+    } else if (draft.elementsAcrossThickness !== undefined) {
+      base.narrow_regions = 0;
+    }
+  }
+
+  const orderTrimmed = (draft.order ?? "").trim();
+  if (orderTrimmed) {
+    const parsedOrder = Number(orderTrimmed);
+    if (parsedOrder !== 1 && parsedOrder !== 2) {
+      return {
+        error: "FEM polynomial order must be 1 (P1) or 2 (P2).",
+        ok: false,
+      };
+    }
+    base.order = parsedOrder;
+  } else {
+    delete base.order;
   }
 
   base.optimize = draft.optimize

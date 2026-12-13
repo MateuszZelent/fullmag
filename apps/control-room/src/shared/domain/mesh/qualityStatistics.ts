@@ -6,11 +6,14 @@ export interface MeshQualityHistogramBin {
   hi: number | null;
 }
 
+export type MeshQualityMetricId = "gamma" | "sicn" | "skewness" | "aspect_ratio";
+export type MeshQualityHeatmapMetricId = "gamma" | "sicn";
+
 export interface MeshQualityMetric {
   belowThresholdCount: number | null;
   belowThresholdFraction: number | null;
   histogram: MeshQualityHistogramBin[];
-  id: "gamma" | "sicn";
+  id: MeshQualityMetricId;
   label: string;
   max: number | null;
   mean: number | null;
@@ -82,8 +85,17 @@ function asVector3(value: unknown): [number, number, number] | null {
   return x === null || y === null || z === null ? null : [x, y, z];
 }
 
-function metricLabel(id: "gamma" | "sicn"): string {
-  return id === "sicn" ? "SICN" : "Gamma";
+function metricLabel(id: MeshQualityMetricId): string {
+  switch (id) {
+    case "sicn":
+      return "SICN";
+    case "gamma":
+      return "Gamma (γ)";
+    case "skewness":
+      return "Skewness";
+    case "aspect_ratio":
+      return "Aspect Ratio";
+  }
 }
 
 function formatBinNumber(value: number): string {
@@ -143,30 +155,33 @@ function normalizeHistogram(
 }
 
 function normalizeMetric(
-  id: "gamma" | "sicn",
+  id: MeshQualityMetricId,
   value: unknown,
 ): MeshQualityMetric | null {
   const record = asRecord(value);
   if (!record) return null;
-  const histogram = normalizeHistogram(
-    record.histogram,
-    id === "sicn" ? -1 : 0,
-    1,
-  );
+  const maxVal = asNumber(record.max);
+  const fallbackLo = id === "sicn" ? -1 : id === "aspect_ratio" ? 1 : 0;
+  const fallbackHi = id === "aspect_ratio" ? Math.max(maxVal ?? 10, 1.01) : 1;
+  const histogram = normalizeHistogram(record.histogram, fallbackLo, fallbackHi);
   const hasMetric =
     histogram.length > 0 ||
     asNumber(record.min) !== null ||
     asNumber(record.mean) !== null ||
-    asNumber(record.max) !== null ||
+    maxVal !== null ||
     asNumber(record.p05) !== null;
   if (!hasMetric) return null;
   return {
-    belowThresholdCount: asNumber(record.below_threshold_count),
-    belowThresholdFraction: asNumber(record.below_threshold_fraction),
+    belowThresholdCount:
+      asNumber(record.below_threshold_count) ??
+      asNumber(record.above_threshold_count),
+    belowThresholdFraction:
+      asNumber(record.below_threshold_fraction) ??
+      asNumber(record.above_threshold_fraction),
     histogram,
     id,
     label: metricLabel(id),
-    max: asNumber(record.max),
+    max: maxVal,
     mean: asNumber(record.mean),
     min: asNumber(record.min),
     p05: asNumber(record.p05),
@@ -218,7 +233,7 @@ function normalizeWorstElements(value: unknown): MeshWorstElement[] {
         centroid: asVector3(record.centroid),
         elementIndex,
         gamma: asNumber(record.gamma),
-        scopeLabel: asString(record.scope_label) ?? "unknown scope",
+        scopeLabel: asString(record.scope_label) ?? "Shared domain",
         sicn: asNumber(record.sicn),
         volume: asNumber(record.volume),
       },
@@ -237,6 +252,8 @@ export function normalizeMeshQualityStatistics(
   const metrics = [
     normalizeMetric("sicn", global.sicn),
     normalizeMetric("gamma", global.gamma),
+    normalizeMetric("skewness", global.skewness),
+    normalizeMetric("aspect_ratio", global.aspect_ratio),
   ].filter((metric): metric is MeshQualityMetric => metric !== null);
   const edgeLengthDistribution = normalizeSizeDistribution(
     "edge_length",

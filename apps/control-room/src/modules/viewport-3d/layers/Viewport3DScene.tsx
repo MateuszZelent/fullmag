@@ -1746,18 +1746,54 @@ function Viewport3DModelLayerStack({
     () => getTextureDraftBridgeSnapshot().activeBinding,
     () => null,
   );
+  const stagedMeshQualityOverlayVisible =
+    stageVisibility.fieldDrivenLayers && meshQualityOverlayVisible;
+  const activeQualityHeatmapVisible =
+    stagedMeshQualityOverlayVisible && Boolean(meshQualityColors);
   const showFdmSurfaces = fdmCuboidLayerEnabled && stageVisibility.baseGeometry && !savedViewportActive;
   const fdmSurfaceObjectIds = useMemo(() => showFdmSurfaces
     ? resolveViewport3DFdmSurfaceObjectIds(fdmNativeLayerViews, fdmTargetViews)
     : undefined,
   [showFdmSurfaces, fdmNativeLayerViews, fdmTargetViews]);
+  const femSurfaceObjectIds = useMemo(() => {
+    if (
+      !topologyLayerEnabled ||
+      topologyFreshness !== "current" ||
+      !topologyModel?.magneticParts?.length ||
+      !primitiveModel?.objects.length
+    ) {
+      return undefined;
+    }
+    const ids = new Set<string>();
+    for (const object of primitiveModel.objects) {
+      const candidateIds = [
+        object.objectId,
+        object.objectId.endsWith("_geom")
+          ? object.objectId.slice(0, -5)
+          : `${object.objectId}_geom`,
+      ];
+      const hasRealizedFemSurface = topologyModel.magneticParts.some(
+        (partModel) =>
+          (partModel.surfaceIndices?.length ?? 0) >= 3 &&
+          candidateIds.some(
+            (id) => id === partModel.part.object_id || id === partModel.part.geometry_id,
+          ),
+      );
+      if (hasRealizedFemSurface) {
+        ids.add(object.objectId);
+      }
+    }
+    return ids.size > 0 ? ids : undefined;
+  }, [primitiveModel, topologyFreshness, topologyLayerEnabled, topologyModel]);
   const authoredTextureSurfaceObjectIds = useMemo(
     () =>
       resolveActiveAuthoredTextureSurfaceObjectIds({
         activeLiveSurfaceKey: activeLiveTextureSurfaceKey,
         fdmSurfaceObjectIds,
+        femSurfaceObjectIds,
         getObjectSettings,
         liveFieldCoveredObjectIds,
+        meshQualityOverlayVisible: activeQualityHeatmapVisible,
         primitiveModel,
         savedViewportActive,
         selectedObjectId,
@@ -1765,7 +1801,9 @@ function Viewport3DModelLayerStack({
       }),
     [
       activeLiveTextureSurfaceKey,
+      activeQualityHeatmapVisible,
       fdmSurfaceObjectIds,
+      femSurfaceObjectIds,
       getObjectSettings,
       liveFieldCoveredObjectIds,
       primitiveModel,
@@ -1841,8 +1879,6 @@ function Viewport3DModelLayerStack({
         shaderVisible: false,
       }
     : null;
-  const stagedMeshQualityOverlayVisible =
-    stageVisibility.fieldDrivenLayers && meshQualityOverlayVisible;
 
   return (
     <>
@@ -2107,6 +2143,8 @@ function Viewport3DModelLayerStack({
         getObjectSettings={getObjectSettings}
         liveFieldCoveredObjectIds={liveFieldCoveredObjectIds}
         fdmSurfaceObjectIds={fdmSurfaceObjectIds}
+        femSurfaceObjectIds={femSurfaceObjectIds}
+        meshQualityOverlayVisible={activeQualityHeatmapVisible}
       />
       <TrimCutawayLayer
         authoredTextureSurfaceObjectIds={authoredTextureSurfaceObjectIds}

@@ -1,7 +1,32 @@
+import { computeSceneGeometryBoundsMeters } from "@/shared/domain/geometry/sceneGeometryBounds";
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+function asVec3(value: unknown): [number, number, number] | null {
+  if (!Array.isArray(value) || value.length < 3) return null;
+  const x = value[0];
+  const y = value[1];
+  const z = value[2];
+  if (
+    typeof x === "number" &&
+    Number.isFinite(x) &&
+    typeof y === "number" &&
+    Number.isFinite(y) &&
+    typeof z === "number" &&
+    Number.isFinite(z)
+  ) {
+    return [x, y, z];
+  }
+  return null;
+}
+
+function formatNmCompact(meters: number): string {
+  const nm = meters * 1e9;
+  return String(Number(nm.toPrecision(4)));
 }
 
 function hasFinitePositiveVector(
@@ -22,12 +47,82 @@ function hasFinitePositiveVector(
     : values.some((component) => (component as number) > 0);
 }
 
+export function manualAirboxContainmentBlockReason(
+  scene: unknown,
+  size: readonly [number, number, number],
+  center: readonly [number, number, number] = [0, 0, 0],
+): string | null {
+  const sceneRec = asRecord(scene);
+  const objects = Array.isArray(sceneRec?.objects) ? sceneRec.objects : [];
+  const boxMin: [number, number, number] = [
+    center[0] - size[0] * 0.5,
+    center[1] - size[1] * 0.5,
+    center[2] - size[2] * 0.5,
+  ];
+  const boxMax: [number, number, number] = [
+    center[0] + size[0] * 0.5,
+    center[1] + size[1] * 0.5,
+    center[2] + size[2] * 0.5,
+  ];
+  const eps = 1e-12;
+  for (const rawObj of objects) {
+    const obj = asRecord(rawObj);
+    if (!obj || obj.visible === false) continue;
+    const role = typeof obj.role === "string" ? obj.role.trim().toLowerCase() : "";
+    if (role !== "" && role !== "magnet") continue;
+    const bounds = computeSceneGeometryBoundsMeters(obj.geometry, obj.transform);
+    if (!bounds) continue;
+    const outside =
+      bounds.min[0] < boxMin[0] - eps ||
+      bounds.max[0] > boxMax[0] + eps ||
+      bounds.min[1] < boxMin[1] - eps ||
+      bounds.max[1] > boxMax[1] + eps ||
+      bounds.min[2] < boxMin[2] - eps ||
+      bounds.max[2] > boxMax[2] + eps;
+    if (outside) {
+      const label =
+        (typeof obj.name === "string" && obj.name.trim()) ||
+        (typeof obj.id === "string" && obj.id.trim()) ||
+        "object";
+      const boxDesc = `${formatNmCompact(size[0])}×${formatNmCompact(size[1])}×${formatNmCompact(size[2])} nm`;
+      const objDesc = `${formatNmCompact(bounds.size[0])}×${formatNmCompact(bounds.size[1])}×${formatNmCompact(bounds.size[2])} nm`;
+      return `Manual Airbox [${boxDesc}] does not enclose object '${label}' (${objDesc}). Increase Manual Box size or switch to Auto padding.`;
+    }
+  }
+  return null;
+}
+
 export function femMeshAirboxBlockReason(
   scene: unknown,
   universePolicy: unknown,
+  geometryDiagnostics?: unknown,
 ): string | null {
   const study = asRecord(asRecord(scene)?.study);
   if (study?.demag_enabled !== true) return null;
+
+  // Check explicit server-side outside-universe diagnostics first.
+  const diagRec = asRecord(geometryDiagnostics);
+  const diagnostics = Array.isArray(diagRec?.diagnostics) ? diagRec.diagnostics : [];
+  for (const rawDiag of diagnostics) {
+    const diag = asRecord(rawDiag);
+    if (
+      diag?.code === "GEOMETRY_OBJECT_OUTSIDE_UNIVERSE" &&
+      (diag.severity === "error" || diag.severity === undefined)
+    ) {
+      const msg =
+        typeof diag.message === "string" && diag.message.trim()
+          ? diag.message.trim()
+          : "Geometry extends outside the declared Airbox / Universe bounds.";
+      return `${msg} Increase Manual Box size or switch to Auto padding.`;
+    }
+  }
+
+  // Automatic mesh preparation computes the airbox bounds automatically.
+  const automaticMesh = asRecord(study?.automatic_mesh);
+  if (automaticMesh && asRecord(automaticMesh.airbox) !== null) {
+    return null;
+  }
+
   const policy = asRecord(universePolicy);
   const config = asRecord(policy?.config) ?? {};
   const effective = asRecord(policy?.effective_config) ?? {};
@@ -39,7 +134,11 @@ export function femMeshAirboxBlockReason(
         : "auto";
   const padding = config.padding ?? effective.padding;
   const size = config.size ?? effective.size;
-  if (mode === "manual" && hasFinitePositiveVector(size, true)) return null;
+  if (mode === "manual" && hasFinitePositiveVector(size, true)) {
+    const manualSize = asVec3(size)!;
+    const manualCenter = asVec3(config.center ?? effective.center) ?? [0, 0, 0];
+    return manualAirboxContainmentBlockReason(scene, manualSize, manualCenter);
+  }
   if (mode === "auto" && hasFinitePositiveVector(padding, false)) return null;
   return "Demagnetization needs a surrounding Airbox. Set positive Auto padding or define a positive Manual box in Airbox → Mesh Parameters.";
 }

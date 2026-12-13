@@ -1,4 +1,4 @@
-import { type FooterTelemetryStatus, type FooterScalarAttemptReference, resolveFooterSolverStatus, resolveFooterAntennaStage, resolveFooterEigensolveStage, resolveFooterMeanTimestep, resolveFooterScalarResourceSample, resolveFooterAcceptedMagnetizationFallback, resolveFooterActiveStageMethod, resolveFooterRuntimeRelaxationAlgorithm, scalarSampleNumber, isFooterLlgRuntimeStageMethod, scalarSampleMagnetization, type FooterAntennaStage, type FooterEigensolveStage, validStageTimestamp, type FooterRelaxationAlgorithm } from "./FooterTelemetry.model";
+import { type FooterTelemetryStatus, type FooterScalarAttemptReference, normalizeFooterStageMethod, resolveFooterSolverStatus, resolveFooterAntennaStage, resolveFooterEigensolveStage, resolveFooterLastCompletedStageMethod, resolveFooterMeanTimestep, resolveFooterScalarResourceSample, resolveFooterAcceptedMagnetizationFallback, resolveFooterActiveStageMethod, resolveFooterRuntimeRelaxationAlgorithm, scalarSampleNumber, isFooterLlgRuntimeStageMethod, scalarSampleMagnetization, type FooterAntennaStage, type FooterEigensolveStage, validStageTimestamp, type FooterRelaxationAlgorithm } from "./FooterTelemetry.model";
 import type { FrequencyDomainSweepProgressResource, ObjectMetricsResource, RunPerformanceResource, ScalarWindowResource, SolverStatusResource, StageExecutionResource } from "@/kernel/api/apiTypes";
 import type { ResourceResult } from "@/kernel/resources/resourceTypes";
 import { formatRuntimeStateLabel, formatRuntimeUserSolvePhaseLabel, isRuntimeStateActive, isRuntimeStateWaitingForCompute, resolveEffectiveRuntimeState, type RuntimeUserSolvePhase } from "@/kernel/runtime/runtimeStateDisplay";
@@ -360,10 +360,31 @@ export function buildFooterTelemetryModel(
         ? pseudoTimeSeconds
         : performanceClock?.timeSeconds ?? objectMetrics?.time_seconds ?? simTimeSeconds;
   const displayedStepTime = formatFooterSimulationTime(displayedStepTimeSeconds);
+  const completedStageMethod =
+    completedRun && !activeSolverExecution
+      ? resolveFooterLastCompletedStageMethod(status, stageExecution)
+      : null;
+  const completedSolverDescription =
+    completedRun && !activeSolverExecution && Boolean(status.run?.run_id)
+      ? runtimeSolverDescription ??
+        describeFooterSolverAlgorithm(
+          normalizeFooterStageMethod(completedStageMethod),
+          runSolverStatus?.integrator?.trim() || runtimePhase?.runtimeIntegrator,
+          completedStageMethod,
+        ) ??
+        (status.run?.resolved_device?.trim()
+          ? {
+              detail: `Completed on ${status.run.resolved_device.trim()}`,
+              value: status.run.resolved_device.trim().toUpperCase(),
+            }
+          : null)
+      : null;
   const solverMetric: FooterTelemetryMetric = {
     detail: activeSolverExecution
       ? runtimeSolverDescription?.detail ?? "Runtime solver provenance unavailable"
-      : "No active solver execution",
+      : completedSolverDescription
+        ? completedSolverDescription.detail
+        : "No active solver execution",
     icon: <Gauge size={14} aria-hidden="true" />,
     id: "active-solver",
     label: "Solver",
@@ -371,8 +392,10 @@ export function buildFooterTelemetryModel(
       ? `Runtime state: ${runtimeStateLabel}`
       : `State: ${runtimeStateLabel}`,
     value: activeSolverExecution
-      ? runtimeSolverDescription?.value ?? "Unknown"
-      : "—",
+      ? runtimeSolverDescription?.value ?? "Resolving"
+      : completedSolverDescription
+        ? completedSolverDescription.value
+        : "—",
   };
   const frequencyDomainProgress = buildFrequencyDomainProgress({
     responseProgress,

@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { visualizationTargetIdForSceneObject } from "@/kernel/selection/selectionTypes";
 import type { useKernel } from "@/kernel/KernelContext";
+import { manualAirboxContainmentBlockReason } from "@/shared/domain/mesh/meshPreflightChecks";
 import { Button } from "@/shared/ui/Button";
 import type { InspectorSectionSpec } from "../../template";
 import type { AirboxMeshPolicyLane } from "../../panels/airbox/airboxMeshPolicyDraft";
@@ -42,6 +43,7 @@ export interface BuildAirboxMeshSizingSectionsArgs {
   ) => void;
   onResetDraftToSaved: () => void;
   outsideUniverseDiagnostics: OutsideUniverseDiagnostic[];
+  sceneData?: unknown;
 }
 
 export function buildAirboxMeshSizingSections({
@@ -54,6 +56,7 @@ export function buildAirboxMeshSizingSections({
   loadEffectiveDefaultsIntoDraft,
   onResetDraftToSaved,
   outsideUniverseDiagnostics,
+  sceneData,
 }: BuildAirboxMeshSizingSectionsArgs): InspectorSectionSpec<AirboxMeshParamsDraft>[] {
   const automaticFieldHint = "Set by FEM";
   return [
@@ -284,11 +287,20 @@ export function buildAirboxMeshSizingSections({
           symbol: <>L</>,
           type: "vector3",
           units: LENGTH_UNITS,
-          validate: (vec, d) =>
-            d.extentMode === "manual" &&
-            vec.some((v) => !Number.isFinite(v) || v <= 0)
-              ? "Manual size components must be greater than 0."
-              : null,
+          validate: (vec, d) => {
+            if (d.extentMode !== "manual") return null;
+            if (vec.some((v) => !Number.isFinite(v) || v <= 0)) {
+              return "Manual size components must be greater than 0.";
+            }
+            const center: [number, number, number] = d.hasManualCenter
+              ? [d.manualCenterM[0], d.manualCenterM[1], d.manualCenterM[2]]
+              : [0, 0, 0];
+            return manualAirboxContainmentBlockReason(
+              sceneData,
+              [vec[0], vec[1], vec[2]],
+              center,
+            );
+          },
         },
         {
           disabledReason: automaticActive
@@ -315,6 +327,15 @@ export function buildAirboxMeshSizingSections({
           ),
           type: "vector3",
           units: LENGTH_UNITS,
+          validate: (vec, d) => {
+            if (d.extentMode !== "manual" || !d.hasManualCenter) return null;
+            if (d.manualSizeM.some((v) => !Number.isFinite(v) || v <= 0)) return null;
+            return manualAirboxContainmentBlockReason(
+              sceneData,
+              [d.manualSizeM[0], d.manualSizeM[1], d.manualSizeM[2]],
+              [vec[0], vec[1], vec[2]],
+            );
+          },
         },
       ],
       title:
