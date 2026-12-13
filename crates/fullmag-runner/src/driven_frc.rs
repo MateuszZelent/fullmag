@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     native_fem::NativeFemBackend,
-    orbit_branch::{OrbitBranch, INDEX_FILE, PLAN_FILE},
+    orbit_branch::{OrbitBranch, OrbitPublicationTime, INDEX_FILE, PLAN_FILE},
     types::{RunError, RunResult, RunStatus},
 };
 
@@ -218,17 +218,18 @@ pub(crate) fn run_driven_frc(
     )?;
 
     backend.set_interrupt_signal(interrupt)?;
+    let mut publication = OrbitPublicationTime::default();
     let native = backend.trace_driven_frc(
         orbit,
         drive,
         reference.len(),
         [cosine, sine],
         physics_digest.into(),
-        &mut |point, frames| branch.publish_point(point, frames),
+        &mut |point, frames| publication.measure(|| branch.publish_point(point, frames)),
     );
     backend.set_interrupt_signal(None)?;
 
-    let (status, detail, execution) = match native {
+    let (status, detail, mut execution) = match native {
         Ok(trace) if trace.completed && branch.files.count() >= 2 => {
             let policy = fem
                 .enable_demag
@@ -262,6 +263,7 @@ pub(crate) fn run_driven_frc(
         RunStatus::Cancelled => ("cancelled", Some(StageStopReason::UserCancelled)),
         _ => ("failed", Some(StageStopReason::BackendError)),
     };
+    publication.attach(&mut execution);
     branch.seal(status_name, detail.as_deref(), execution.as_ref())?;
     let completion = StageCompletionIR {
         status: status_name.into(),

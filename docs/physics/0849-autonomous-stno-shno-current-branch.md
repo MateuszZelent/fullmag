@@ -12,7 +12,7 @@ Reżim 2C szuka autonomicznej, okresowej orbity magnetyzacji podtrzymywanej prze
 
 Nowy moduł <code>packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py</code> dostarcza gęsty, niezależny wzorzec NumPy/SciPy dla małych układów. Przyjmuje callback pola statycznego i callback bezpośredniego momentu, mapuje orbitę dokładnie na $(S^2)^N$, rozwiązuje harmonic balance, a następnie certyfikuje pełną jawną LLGS poza węzłami projekcji i bilans mocy. Dwa kotwiczące cykle obliczane są osobnymi rozwiązaniami przy dwóch wartościach $J_{\rm dc}$; ich fazy są wyrównywane przed kontynuacją pseudołukową (PALC). Wzorzec działa niezależnie od natywnego etapu FEM CPU.
 
-Natywny etap działa w odrębnym torze FEM CPU. Przyjmuje siatkę, materiał, warunki brzegowe i źródło momentu z rozwiązanego planu. Pole i moment są wyznaczane ponownie dla każdej próbnej magnetyzacji.
+Opisany tu natywny tor odniesienia działa na FEM CPU. Przyjmuje siatkę, materiał, warunki brzegowe i źródło momentu z rozwiązanego planu. Pole i moment są wyznaczane ponownie dla każdej próbnej magnetyzacji. Wyniki pięciu przykładów obliczonych na GPU i porównanie 22 orbit oraz 176 mnożników zawiera [nota 0853](0853-fem-gpu-nonlinear-orbits-and-floquet.md).
 
 ## 2. Równania i interpretacja numeryczna
 
@@ -424,20 +424,20 @@ W symulacji FEM etap dodaje metoda <code>StudyStagesBuilder.add_nonlinear_auto_o
 
 | Python parameter | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR destination |
 |---|---|---|---|---|---|---|---|
-| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.stage_id</code> | str or None | None | 1 | Jeśli podano, niepusty i unikalny w studium. | Identyfikator etapu i jego artefaktów. | FEM CPU P1 FP64 | Metadane etapu |
-| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.seed_angle_rad</code> | float | required | $\mathrm{rad}$ | Kąt skończony w $(0,\pi)$. | Kąt stożka startowego pierwszej kotwicy. | FEM CPU P1 FP64 | study.seed_angle_rad |
-| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.frequency_seed_rad_s</code> | float | required | $\mathrm{rad\,s^{-1}}$ | Wartość skończona i dodatnia. | Przybliżona częstość kątowa pierwszej kotwicy. Solver dobiera częstość orbity. | FEM CPU P1 FP64 | study.frequency_seed_rad_s |
-| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.current_density_a_per_m2</code> | float | required | $\mathrm{A\,m^{-2}}$ | Skończona, niezerowa i zgodna z wybranym źródłem momentu. | Gęstość prądu stałego ze znakiem w pierwszej kotwicy. | FEM CPU P1 FP64 | study.auto_oscillator.current_density_a_per_m2 |
-| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.power_balance_rtol</code> | float | 1e-6 | 1 | Wartość skończona w $(0,1)$. | Górna granica względnego niezbilansowania mocy. | FEM CPU P1 FP64 | study.auto_oscillator.power_balance_rtol |
-| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.second_current_density_a_per_m2</code> | float or None | None | $\mathrm{A\,m^{-2}}$ | Skończona, niezerowa, inna niż pierwsza, o tym samym znaku. | Gęstość prądu w drugiej, niezależnej kotwicy. | FEM CPU P1 FP64 | study.auto_oscillator.second_current_density_a_per_m2 |
-| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.second_seed_angle_rad</code> | float or None | None | $\mathrm{rad}$ | Kąt skończony w $(0,\pi)$. | Kąt startowy drugiej kotwicy. | FEM CPU P1 FP64 | study.auto_oscillator.second_seed_angle_rad |
-| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.second_frequency_seed_rad_s</code> | float or None | None | $\mathrm{rad\,s^{-1}}$ | Wartość skończona i dodatnia. | Przybliżona częstość kątowa drugiej kotwicy. | FEM CPU P1 FP64 | study.auto_oscillator.second_frequency_seed_rad_s |
-| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.continuation</code> | PalcContinuationPolicy or Mapping or None | None | 1 | Wymaga kompletu parametrów drugiej kotwicy i poprawnych granic kroków. | Korektor pseudołukowy i sterowanie krokiem. | FEM CPU P1 FP64 | study.auto_oscillator.continuation |
-| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.harmonics</code> | int | 8 | 1 | Liczba całkowita $K\geq 1$. | Liczba zachowanych harmonicznych dodatnich współrzędnych na sferze. | FEM CPU P1 FP64 | study.harmonics |
-| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.phase_samples</code> | int or None | None | 1 | $M\geq 4K+1$. Domyślnie $\max(8K+1,64)$. | Liczba faz projekcji harmonicznej. | FEM CPU P1 FP64 | study.phase_samples |
-| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.validation_samples</code> | int or None | None | 1 | Co najmniej $2M+1$, domyślnie $2M+1$. | Liczba niezależnych próbek do sprawdzenia pełnego LLGS. | FEM CPU P1 FP64 | study.validation_samples |
-| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.output_phase_count</code> | int | 64 | 1 | Co najmniej $2K+1$. | Liczba zapisanych równomiernych faz bez powtórzenia początku okresu. | FEM CPU P1 FP64 | study.output_phase_count |
-| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.llg_residual_rtol</code> | float | 1e-8 | 1 | Wartość skończona w $(0,1)$. | Próg względnego residuum pełnego trójskładowego LLGS. | FEM CPU P1 FP64 | study.llg_residual_rtol |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.stage_id</code> | str or None | None | 1 | Jeśli podano, niepusty i unikalny w studium. | Identyfikator etapu i jego artefaktów. | FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853 | Metadane etapu |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.seed_angle_rad</code> | float | required | $\mathrm{rad}$ | Kąt skończony w $(0,\pi)$. | Kąt stożka startowego pierwszej kotwicy. | FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853 | study.seed_angle_rad |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.frequency_seed_rad_s</code> | float | required | $\mathrm{rad\,s^{-1}}$ | Wartość skończona i dodatnia. | Przybliżona częstość kątowa pierwszej kotwicy. Solver dobiera częstość orbity. | FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853 | study.frequency_seed_rad_s |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.current_density_a_per_m2</code> | float | required | $\mathrm{A\,m^{-2}}$ | Skończona, niezerowa i zgodna z wybranym źródłem momentu. | Gęstość prądu stałego ze znakiem w pierwszej kotwicy. | FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853 | study.auto_oscillator.current_density_a_per_m2 |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.power_balance_rtol</code> | float | 1e-6 | 1 | Wartość skończona w $(0,1)$. | Górna granica względnego niezbilansowania mocy. | FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853 | study.auto_oscillator.power_balance_rtol |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.second_current_density_a_per_m2</code> | float or None | None | $\mathrm{A\,m^{-2}}$ | Skończona, niezerowa, inna niż pierwsza, o tym samym znaku. | Gęstość prądu w drugiej, niezależnej kotwicy. | FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853 | study.auto_oscillator.second_current_density_a_per_m2 |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.second_seed_angle_rad</code> | float or None | None | $\mathrm{rad}$ | Kąt skończony w $(0,\pi)$. | Kąt startowy drugiej kotwicy. | FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853 | study.auto_oscillator.second_seed_angle_rad |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.second_frequency_seed_rad_s</code> | float or None | None | $\mathrm{rad\,s^{-1}}$ | Wartość skończona i dodatnia. | Przybliżona częstość kątowa drugiej kotwicy. | FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853 | study.auto_oscillator.second_frequency_seed_rad_s |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.continuation</code> | PalcContinuationPolicy or Mapping or None | None | 1 | Wymaga kompletu parametrów drugiej kotwicy i poprawnych granic kroków. | Korektor pseudołukowy i sterowanie krokiem. | FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853 | study.auto_oscillator.continuation |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.harmonics</code> | int | 8 | 1 | Liczba całkowita $K\geq 1$. | Liczba zachowanych harmonicznych dodatnich współrzędnych na sferze. | FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853 | study.harmonics |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.phase_samples</code> | int or None | None | 1 | $M\geq 4K+1$. Domyślnie $\max(8K+1,64)$. | Liczba faz projekcji harmonicznej. | FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853 | study.phase_samples |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.validation_samples</code> | int or None | None | 1 | Co najmniej $2M+1$, domyślnie $2M+1$. | Liczba niezależnych próbek do sprawdzenia pełnego LLGS. | FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853 | study.validation_samples |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.output_phase_count</code> | int | 64 | 1 | Co najmniej $2K+1$. | Liczba zapisanych równomiernych faz bez powtórzenia początku okresu. | FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853 | study.output_phase_count |
+| <code>StudyStagesBuilder.add_nonlinear_auto_oscillator.llg_residual_rtol</code> | float | 1e-8 | 1 | Wartość skończona w $(0,1)$. | Próg względnego residuum pełnego trójskładowego LLGS. | FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853 | study.llg_residual_rtol |
 
 W <code>PalcContinuationPolicy</code> kroki są bezwymiarowe i spełniają $0 < \mathrm{min\_arc\_step} \le \mathrm{initial\_arc\_step} \le \mathrm{max\_arc\_step} \le 2$. Domyślne wartości to odpowiednio $10^{-5}$, $0{,}01$ i $0{,}05$. Liczba kroków <code>max_steps</code> mieści się w przedziale od 1 do 10 000 i domyślnie wynosi 160. Tolerancja <code>newton_rtol</code> należy do $(0,1)$, domyślnie $10^{-10}$. Limit <code>max_newton_iterations</code> wynosi od 1 do 200, domyślnie 20.
 
@@ -543,7 +543,7 @@ Nowe punkty gałęzi 2C w pliku `points.jsonl` zawierają `phase_samples_sha256`
 | Tor | Status | Granica dowodu |
 |---|---|---|
 | FEM CPU | Natywny etap P1 FP64 | Model ze skupioną masą węzłową, stały prąd CPP v2 albo SOT v1 i pełne LLGS. Stan weryfikacji podano w §8.6. |
-| FEM GPU | Nieobsługiwany | Brak implementacji solvera 2C i dowodu runtime GPU. |
+| FEM GPU | Natywny etap P1 FP64 | Jawne żądanie GPU w trybie ścisłym. Oddzielne wyniki CLI, próby CPP i SOT oraz granice wykonania opisuje [nota 0853](0853-fem-gpu-nonlinear-orbits-and-floquet.md). |
 | FDM CPU | Nieobsługiwany | Brak solvera harmonic balance 2C w runtime FDM. |
 | FDM GPU | Nieobsługiwany | Brak solvera 2C i kwalifikacji urządzeniowej. |
 
@@ -718,6 +718,19 @@ poprzeczne zanikają. Do sprawdzenia wzrostu poprzecznego usuwamy
 tylko jeden mnożnik fazowy. Zmiana samego znaku w zapisie przy
 niezmienionych wykładnikach powoduje odrzucenie wyniku.
 
+Publiczna funkcja `floquet_stability_crossings` zachowuje rozróżnienie
+między akceptacją fazy a rozdzielczością poprzecznego wzrostu. Dla
+zmierzonej odległości $d$ mnożnika fazowego od jedności granice tempa fazy
+wynoszą $\omega\log(1-d)/(2\pi)$ i $\omega\log(1+d)/(2\pi)$.
+Obliczamy je przez `log1p(-d)` i `log1p(d)`, a następnie rozszerzamy
+przedział w obu kierunkach o rozdzielczość zapisaną w widmie.
+Mod poniżej dolnej granicy pozostaje rozpoznawalny jako zanikający
+także wewnątrz dysku akceptacji. Przy kilku nierozdzielonych fazach
+odczyt nie przypisuje stabilności na podstawie dalszego tłumionego modu.
+W zachowanej sesji CPU CPP sprawdzono siedem tolerancji od $10^{-8}$
+do $10^{-2}$ zarówno dla całej gałęzi, jak i dla pary próbek 6 i 7.
+W każdym z 14 odczytów uzyskano ten sam przedział 6–7.
+
 Na gałęzi CPP po odjęciu jednego izolowanego kierunku fazy promień
 poprzeczny rośnie od 0,985849720 do 1,020067120.
 Między punktami 6 i 7 przechodzi z 0,998822402 do 1,000704097.
@@ -768,7 +781,7 @@ po pełnej korekcie natywnej.
 - W referencji odpowiedzialność za statyczne, zachowawcze pole i konwencję momentu po przeliczeniu Gilberta pozostaje po stronie użytkownika.
 - Użycie osiowego callbacku bez demagnetyzacji pozwala dokładnie sprawdzić znaki i skalowanie, ale nie odtwarza kontaktowej geometrii SHNO, lokalizacji momentu, krawędzi ani sprzężenia niejednorodnych modów.
 - Certyfikat orbity i mocy opisuje rozwiązanie Tier 2C. Osobny etap Floqueta w Tier 3 określa wzrost małych zaburzeń przy stałym prądzie i $Q=0$. Klasyfikacja bifurkacji, analiza szumu oraz obszar przyciągania pozostają poza tym zakresem.
-- Zakres etapu FEM CPU nie obejmuje okresowych warunków brzegowych, wielu źródeł momentów, samouzgodnionego transportu, mechaniki, sprzężenia magnetosprężystego, FDM ani GPU.
+- Zakres etapu FEM CPU nie obejmuje okresowych warunków brzegowych, wielu źródeł momentów, samouzgodnionego transportu, mechaniki, sprzężenia magnetosprężystego, FDM ani wykonania na urządzeniu CUDA. Dla FEM GPU obowiązują osobne warunki dopuszczenia z noty 0853.
 
 ## 10. Bibliografia naukowa
 
@@ -854,3 +867,12 @@ po pełnej korekcie natywnej.
 | native-2c-floquet-check | examples/validation/check_fem_autonomous_2c_floquet.py + check_2c_floquet | Wiąże widma z zatwierdzonymi punktami LLGS, porównuje zespolone mnożniki i wykrywa zmianę znaku wzrostu poprzecznego. | FEM CPU | kwalifikacja §8.8 |
 | native-2c-certificate | examples/validation/check_fem_autonomous_2c_floquet.py + check_2c_hill_certificate | Porównuje certyfikat Hilla z żądaniem i sprawdza znak wiodącego wykładnika przed porównaniem z niezależnym widmem. | FEM CPU | kwalifikacja §8.8 |
 | native-2c-certificate-test | packages/fullmag-py/tests/test_fem_autonomous_2c_floquet_checker.py + test_rejects_inconsistent_2c_hill_certificate | Wykrywa zmianę znaku, rozdzielczości, residuów, siatki faz i parametrów żądania przy niezmienionym widmie. | FEM CPU | kwalifikacja §8.8 |
+| native-2c-publication | backends/fem/src/frequency_domain/autonomous_branch.hpp + bool accept | Zapisuje na obu urządzeniach tylko odebrane punkty i przedziały wykryte wzdłuż łuku. | FEM | nota 0853 |
+| native-2c-shift | backends/fem/shared/frequency_domain/nonlinear/orbit_phase_shift.hpp + find_orbit_phase_shift | Wyznacza wspólne przesunięcie fazowe dla kotwic. | FEM | nota 0853 |
+| native-2c-gpu | backends/fem/gpu/cuda/frequency_domain/nonlinear/autonomous_orbit.cu + continue_autonomous_current_branch | Rozwiązuje obie kotwice i kontynuuje gałąź po podpisanym prądzie. | FEM | nota 0853 |
+| native-2c-gpu-check | backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_certificate.cuh + void autonomous_certificate | Liczy pełny defekt LLGS i moc na niezależnej siatce faz. | FEM | nota 0853 |
+| native-2c-gpu-derivative | backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_kernels.cuh + void autonomous_jacobian | Różniczkuje LLGS, geometrię sfery, częstość i podpisany prąd. | FEM | nota 0853 |
+| native-2c-arclength | backends/fem/tests/frequency_domain/gpu_autonomous_orbit_contract.cpp + void verify_cpp_step | Porównuje równanie siecznej i narastający łuk ze ścisłym wzorem dla stożka. | FEM | nota 0853 |
+| native-2c-fold | examples/validation/check_fem_autonomous_2c_fold.py + solve_fold | Oddziela minimum prądu z równań osobliwości od dwóch sąsiednich obserwacji na gałęzi. | FEM | nota 0853 |
+| native-2c-phase-reader | packages/fullmag-py/src/fullmag/analysis/parametric_stability.py + _dc_sample | Rozpoznaje rozdzielony mod wzrostu albo zaniku w obecności neutralnej fazy. | FEM | nota 0853 |
+| native-2c-phase-reader-test | packages/fullmag-py/tests/test_parametric_stability.py + test_dc_resolved_decay_survives_phase_tolerance_and_a_repeated_neutral_pair | Weryfikuje zachowanie przedziału przy zmianie tolerancji fazy oraz przy nierozdzielonej parze. | FEM | nota 0853 |

@@ -16,8 +16,10 @@ from scipy.integrate import solve_ivp
 from scipy.optimize import brentq, root
 
 if __package__:
+    from ._fem_autonomous_2c_gpu import require_2c_gpu_autonomous_execution
     from ._fem_execution_attestation import require_fem_execution
 else:
+    from _fem_autonomous_2c_gpu import require_2c_gpu_autonomous_execution
     from _fem_execution_attestation import require_fem_execution
 
 MU0 = 4.0e-7 * math.pi
@@ -462,13 +464,27 @@ def read_frames(store, info, index, record, mask):
     array = folder / "fields" / "m"
     require(record["field_array"] == array.relative_to(store).as_posix(), "wrong field path")
     meta = json.loads((folder / "manifest.json").read_bytes())
+    # The GPU receipt covers the complete native call. Individual points
+    # are committed while that call is still running.
+    expected = info
+    if info.get("resolved_device") == "gpu":
+        expected = {key: value for key, value in info.items() if key != "execution"}
+    attrs = json.loads((store / ".zattrs").read_bytes())
     require(
-        meta["stage_index"] == index
+        attrs.get("schema_version") == "fullmag.stage_autosave.v1"
+        and attrs.get("target") == "nonlinear_auto_oscillator"
+        and "execution" not in attrs
+        and attrs.get("provenance") == expected,
+        "branch attributes disagree with point provenance",
+    )
+    require(
+        "execution" not in meta
+        and meta["stage_index"] == index
         and meta["complete"] is True
         and meta["stage_id"] == "orbit"
         and meta["target"] == "nonlinear_auto_oscillator"
         and meta["field_sample_count"] == 32
-        and meta["provenance"] == info,
+        and meta["provenance"] == expected,
         "point has no complete stage with matching provenance",
     )
     desc = json.loads((array / ".zarray").read_bytes())
@@ -669,6 +685,10 @@ def check_autonomous_2c(folder, *, expected_backend="fem", expected_device="cpu"
         # A converged analytic fixed point can require no Newton correction.
         minimum_linear_solve_count=0,
     )
+    if expected_device == "gpu":
+        require_2c_gpu_autonomous_execution(
+            info, demag=info["active_stage_id"] == "cpp_demag"
+        )
     phase = info["orbital_phase_rad"]
     require(
         phase["count"] == 32
@@ -689,6 +709,11 @@ def check_autonomous_2c(folder, *, expected_backend="fem", expected_device="cpu"
         "incomplete branch",
     )
     records = [json.loads(line) for line in lines]
+    if expected_device == "gpu":
+        require(
+            all("execution" not in record for record in records),
+            "2C GPU execution belongs to the completed branch manifest, not point certificates",
+        )
     check_history(records, branch, tilted=bool(hx), demag=info["active_stage_id"] == "cpp_demag")
     require(abs(records[0]["current_density_a_per_m2"] / j0 - 1) < 1e-12, "wrong first current")
     for metric, field_name in (

@@ -16,7 +16,7 @@ use std::{
 use crate::{
     native_fem::NativeFemBackend,
     nonlinear_orbit::cone_seed,
-    orbit_branch::{OrbitBranch, INDEX_FILE, PLAN_FILE},
+    orbit_branch::{OrbitBranch, OrbitPublicationTime, INDEX_FILE, PLAN_FILE},
     types::{RunError, RunResult, RunStatus},
 };
 
@@ -266,7 +266,7 @@ impl AutonomousPublication {
             files,
             statistics: BranchStatistics::default(),
         };
-        branch.seal("running", None)?;
+        branch.seal("running", None, None)?;
         Ok(branch)
     }
 
@@ -281,11 +281,23 @@ impl AutonomousPublication {
         };
         self.files.append(checked, &record)?;
         self.statistics.record(point);
-        self.seal("running", None)
+        self.seal("running", None, None)
     }
 
-    fn seal(&self, state: &str, reason: Option<&str>) -> Result<(), RunError> {
+    fn seal(
+        &self,
+        state: &str,
+        reason: Option<&str>,
+        execution: Option<&serde_json::Value>,
+    ) -> Result<(), RunError> {
         let valid = self.files.count() > 0;
+        let mut provenance = self.files.provenance().clone();
+        if let Some(execution) = execution {
+            provenance
+                .as_object_mut()
+                .ok_or_else(|| error("Autonomous orbit provenance must be a JSON object"))?
+                .insert("execution".into(), execution.clone());
+        }
         self.files.seal(MANIFEST_FILE,&json!({
             "schema_version":"fullmag.autonomous_orbit.v1",
             "state":state,
@@ -297,7 +309,7 @@ impl AutonomousPublication {
             "max_relative_llgs_residual":valid.then_some(self.statistics.maximum_residual),
             "max_relative_power_imbalance":valid.then_some(self.statistics.maximum_imbalance),
             "max_relative_tangency_tau":valid.then_some(self.statistics.maximum_tangency),
-            "provenance":self.files.provenance(),
+            "provenance":provenance,
         }))
     }
 }
@@ -415,7 +427,15 @@ pub(crate) fn run_autonomous_orbit(
             .map_err(error)?;
     let plan_sha = format!("{:x}", Sha256::digest(&plan_bytes));
     let physics = normalized_physics_sha256(&mut fem, auto.current_density_a_per_m2)?;
+    let demag_policy = fem
+        .enable_demag
+        .then(|| fem.demag_solver_policy.clone().unwrap_or_default());
     let mask = backend.orbit_magnetic_node_mask();
+    let uses_cuda = crate::native_fem::native_fem_plan_requests_gpu_mfem_device(&fem);
+    if uses_cuda != (requested_device == "gpu") {
+        return Err(error("autonomous orbit request and prepared FEM device disagree"));
+    }
+    let resolved_device = if uses_cuda { "gpu" } else { "cpu" };
     let attributes = json!({
         "schema_version":"fullmag.nonlinear_spin_wave_orbit.v1",
         "method":"hbm_s2",
@@ -423,7 +443,7 @@ pub(crate) fn run_autonomous_orbit(
         "parameters":orbit,
         "active_stage_id":fem.time_stage.active_stage_id,
         "requested_device":requested_device,
-        "resolved_backend":"fem","resolved_device":"cpu","resolved_precision":"double",
+        "resolved_backend":"fem","resolved_device":resolved_device,"resolved_precision":"double",
         "resolved_plan_descriptor":PLAN_FILE,
         "resolved_plan_sha256":plan_sha,
         "resolved_physics_sha256":format!("{physics:x}"),
@@ -439,6 +459,7 @@ pub(crate) fn run_autonomous_orbit(
     drop(plan_bytes);
     drop(fem);
     let mut branch = AutonomousPublication::new(files)?;
+    let mut publication = OrbitPublicationTime::default();
     let native = backend.set_interrupt_signal(interrupt).and_then(|()| {
         let result = backend.trace_autonomous_orbit(
             orbit,
@@ -446,21 +467,38 @@ pub(crate) fn run_autonomous_orbit(
             &first,
             second.as_deref(),
             physics.into(),
-            &mut |point, samples| branch.publish_point(point, samples),
+            &mut |point, samples| publication.measure(|| branch.publish_point(point, samples)),
         );
         backend.set_interrupt_signal(None)?;
         result
     });
     let expected = expected_points(auto);
-    let (status, state, reason, detail) = match native {
-        Ok(true) if branch.files.count() == expected => {
-            (RunStatus::Completed, "completed", None, None)
+    let (status, state, reason, detail, mut execution) = match native {
+        Ok(trace) if trace.completed && branch.files.count() == expected => {
+            match crate::native_fem::nonlinear_gpu_execution::execution_with_poisson(
+                requested_device,
+                "mfem_cuda_autonomous_orbit_hbm_v1",
+                trace.gpu_receipt.as_ref(),
+                trace.gpu_poisson_receipt.as_ref(),
+                demag_policy.as_ref(),
+                false,
+            ) {
+                Ok(execution) => (RunStatus::Completed, "completed", None, None, execution),
+                Err(failure) => (
+                    RunStatus::Failed,
+                    "failed",
+                    Some(StageStopReason::BackendError),
+                    Some(failure.message),
+                    None,
+                ),
+            }
         }
-        Ok(false) => (
+        Ok(trace) if !trace.completed => (
             RunStatus::Cancelled,
             "cancelled",
             Some(StageStopReason::UserCancelled),
             Some("user_cancelled".to_string()),
+            None,
         ),
         other => (
             RunStatus::Failed,
@@ -470,9 +508,11 @@ pub(crate) fn run_autonomous_orbit(
                 || "The solver returned an incomplete autonomous LLGS branch".to_owned(),
                 |failure| failure.message,
             )),
+            None,
         ),
     };
-    branch.seal(state, detail.as_deref())?;
+    publication.attach(&mut execution);
+    branch.seal(state, detail.as_deref(), execution.as_ref())?;
     let has_point = branch.files.count() > 0;
     let completion = StageCompletionIR {
         status: state.into(),
@@ -554,7 +594,9 @@ mod tests {
         branch.publish_point(point(1, -1.1e10, -1), data).unwrap();
         assert!(branch.statistics.folds.is_empty());
         branch.publish_point(point(2, -1.09e10, 1), data).unwrap();
-        branch.seal("cancelled", Some("user_cancelled")).unwrap();
+        branch
+            .seal("cancelled", Some("user_cancelled"), None)
+            .unwrap();
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(store.join(MANIFEST_FILE)).unwrap()).unwrap();
         assert_eq!(manifest["point_count"], 3);
@@ -594,6 +636,38 @@ mod tests {
             OrbitBranch::new(root.path(), TARGET, &[true, false], 12, json!({}), b"{}").is_err()
         );
         assert_eq!(fs::read_to_string(store.join(INDEX_FILE)).unwrap(), points);
+    }
+
+    #[test]
+    fn final_gpu_execution_receipt_is_sealed_only_in_source_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("nonlinear_auto_oscillator.zarr");
+        let files = OrbitBranch::new(
+            root.path(),
+            TARGET,
+            &[true, false],
+            12,
+            json!({"regime":"auto_oscillator","requested_device":"gpu","resolved_device":"gpu"}),
+            b"{}",
+        )
+        .unwrap();
+        let mut branch = AutonomousPublication::new(files).unwrap();
+        let frames = crate::nonlinear_orbit::cone_seed(&[[0., 0., 1.], [0.; 3]], 0.6, 12).unwrap();
+        branch
+            .publish_point(point(0, -1e10, 0), frames.as_flattened())
+            .unwrap();
+        let stage_path = store.join("stages/stage_0000_orbit/manifest.json");
+        let stage: serde_json::Value =
+            serde_json::from_slice(&fs::read(&stage_path).unwrap()).unwrap();
+        assert!(stage["provenance"]["execution"].is_null());
+        let execution = json!({"requested_execution":{"device":"gpu"},"resolved_execution":{"executor":"mfem_cuda_autonomous_orbit_hbm_v1"},"receipt":{"kernel_count":1}});
+        branch.seal("completed", None, Some(&execution)).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(store.join(MANIFEST_FILE)).unwrap()).unwrap();
+        assert_eq!(manifest["provenance"]["execution"], execution);
+        let stage_after: serde_json::Value =
+            serde_json::from_slice(&fs::read(stage_path).unwrap()).unwrap();
+        assert!(stage_after["provenance"]["execution"].is_null());
     }
 
     #[test]

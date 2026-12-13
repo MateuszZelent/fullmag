@@ -4260,6 +4260,16 @@ extern "C" {
         receipt: *mut fullmag_fem_nonlinear_gpu_receipt_v1,
     ) -> i32;
 
+    pub fn fullmag_fem_backend_trace_autonomous_orbit_gpu_v2(
+        handle: *mut fullmag_fem_backend,
+        request: *const fullmag_fem_autonomous_orbit_request_v1,
+        on_accepted_point: fullmag_fem_autonomous_orbit_accepted_point_fn_v1,
+        callback_user_data: *mut c_void,
+        summary: *mut fullmag_fem_autonomous_orbit_summary_v1,
+        receipt: *mut fullmag_fem_nonlinear_gpu_receipt_v1,
+        poisson: *mut fullmag_fem_nonlinear_gpu_poisson_v1,
+    ) -> i32;
+
     pub fn fullmag_fem_backend_trace_driven_orbit_v1(
         handle: *mut fullmag_fem_backend,
         request: *const fullmag_fem_driven_orbit_request_v1,
@@ -8423,7 +8433,7 @@ mod tests {
             *mut Receipt,
             *mut Poisson,
         ) -> i32 = fullmag_fem_backend_trace_driven_orbit_gpu_v2;
-        let _autonomous: unsafe extern "C" fn(
+        let _autonomous_v1: unsafe extern "C" fn(
             *mut fullmag_fem_backend,
             *const fullmag_fem_autonomous_orbit_request_v1,
             fullmag_fem_autonomous_orbit_accepted_point_fn_v1,
@@ -8431,6 +8441,15 @@ mod tests {
             *mut fullmag_fem_autonomous_orbit_summary_v1,
             *mut Receipt,
         ) -> i32 = fullmag_fem_backend_trace_autonomous_orbit_gpu_v1;
+        let _autonomous_v2: unsafe extern "C" fn(
+            *mut fullmag_fem_backend,
+            *const fullmag_fem_autonomous_orbit_request_v1,
+            fullmag_fem_autonomous_orbit_accepted_point_fn_v1,
+            *mut c_void,
+            *mut fullmag_fem_autonomous_orbit_summary_v1,
+            *mut Receipt,
+            *mut Poisson,
+        ) -> i32 = fullmag_fem_backend_trace_autonomous_orbit_gpu_v2;
         let _hill: unsafe extern "C" fn(
             *mut fullmag_fem_backend,
             *const fullmag_fem_floquet_hill_request_v1,

@@ -723,6 +723,22 @@ operatory FEM przygotowuje host. Faktoryzacja Poissona, partie prawych
 stron i kontrola residuum działają na GPU. Osobny rekord ABI v2 zachowuje
 użyte faktoryzacje i maksymalny błąd, także gdy różnią się od statycznej
 polityki solvera w planie.
+
+Dla 2C na skończonej siatce HBM-S2 rozwiązuje LLGS przy stałym prądzie
+albo kontynuuje gałąź PALC. Dwa rozwiązania przy zadanych prądach muszą
+przejść wspólną kontrolę fazy i skal przed publikacją. Osobna siatka
+kwadratury służy do sprawdzania pełnego wektorowego LLGS, styczności
+momentu i bilansu mocy. Wariacja przy $Q=0$ zachowuje prąd punktu
+i różniczkuje przestrzenną zależność pola oraz kątową zależność momentu
+CPP albo SOT. Kierunek neutralny związany z fazą musi pozostać oddzielony
+od kierunku poprzecznego przy ocenie stabilności.
+
+Szablony wspólne w `backends/fem/shared/frequency_domain/nonlinear/`
+obejmują korelację fazy, kontrolę liniowej niezależności replik
+i porównywanie podprzestrzeni. Przy kontynuacji wymuszonej i autonomicznej
+host zachowuje trwały prefiks zaakceptowanych punktów. Czas publikacji
+po stronie Rust ma własny licznik, zawarty w czasie całkowitym HBM.
+
 [Nota 0853](../physics/0853-fem-gpu-nonlinear-orbits-and-floquet.md)
 wiąże warunki odmowy, równania, pomiary i mapę źródeł.
 
@@ -737,7 +753,7 @@ W falowodzie TW 2A przyrost pola przekroju uwzględnia liczby falowe
 $Q+h k_0$ harmonicznych kartezjańskich. W okresowej komórce 2B źródłowy HBM
 rozwiązuje pełne wymuszone LLG w sektorze Gamma. Wariacyjny operator stosuje
 przestrzenną więź Blocha $C(Q)$ do każdej harmonicznej czasowej przy tym
-samym $Q$. Skończone orbity HBM 2A/2B korzystają z sektora $Q=0$.
+samym $Q$. Skończone orbity HBM 2A/2B/2C korzystają z sektora $Q=0$.
 
 `backends/fem/cpu/frequency_domain/dispersive_nep/` korzysta z istniejących
 bloków magnonu-polaronu FEM i weryfikuje pary własne na zespolonym operatorze

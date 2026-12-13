@@ -126,6 +126,7 @@ zastępczego zadania CPU. Zmiana dotyczy skryptów i CLI. Słownik
 | Reżim | FEM CPU | FEM GPU | FDM CPU i GPU |
 | --- | --- | --- | --- |
 | `conservative_nnm`, 2A | HBM-S2 lub TW-Bloch-S2 w odpowiedniej geometrii | HBM-S2 w skończonym P1. Pole stałe, wymiana, anizotropia lokalna i zerowe tłumienie, bez demagnetyzacji. | Niedostępne. |
+| `auto_oscillator`, 2C | HBM-S2 i PALC na skończonym P1 z momentem CPP lub SOT. | Jawne `gpu`, `strict`, `double`. Skończone P1 z dodatnim tłumieniem, pojedynczy prąd stały CPP Slonczewskiego lub zadany SOT. Jedna orbita lub kontynuacja po podpisanej gęstości prądu. Analiza Hilla przy $Q=0$. | Niedostępne. |
 
 [Nota 0853](../physics/0853-fem-gpu-nonlinear-orbits-and-floquet.md)
 określa granice wykonania, udział hosta i niezależne próby numeryczne.
@@ -153,7 +154,7 @@ siatki kończą planowanie błędem.
 
 | Etap | FEM CPU | FEM GPU | FDM CPU i GPU |
 | --- | --- | --- | --- |
-| `floquet_stability` | Natywny P1 FP64, skończona domena HBM przy $Q=0$, osiowe sektory Blocha dla ukończonego falowodu TW-Bloch-S2 2A oraz sektory Blocha na osiach okresowych wymuszonej komórki HBM-S2 2B. W periodycznym sektorze $Q\ne0$ dla 2B obowiązuje zakres pól podany w nocie 0844. Rozmiar macierzy Hilla jest ograniczony. | Skończone źródło HBM-S2 2A lub 2B przy $Q=0$. Dla okresowego 2B także sektory Blocha ze stałym $Q$ na każdym rzędzie czasowym. Gęsta macierz Hilla w zespolonej podwójnej precyzji. | Niedostępne. |
+| `floquet_stability` | Natywny P1 FP64, skończona domena HBM przy $Q=0$, osiowe sektory Blocha dla ukończonego falowodu TW-Bloch-S2 2A oraz sektory Blocha na osiach okresowych wymuszonej komórki HBM-S2 2B. W periodycznym sektorze $Q\ne0$ dla 2B obowiązuje zakres pól podany w nocie 0844. Rozmiar macierzy Hilla jest ograniczony. | Skończone źródło HBM-S2 2A, 2B lub 2C przy $Q=0$. Dla 2C wariacja LLGS zachowuje prąd orbity i różniczkuje moment. Dla okresowego 2B także sektory Blocha ze stałym $Q$ na każdym rzędzie czasowym. Gęsta macierz Hilla w zespolonej podwójnej precyzji. | Niedostępne. |
 | `dispersive_nep` | Natywny P1 FP64, skończona pasywna domena sprężysta oraz komórka okresowa z wektorem $\mathbf k$ na zgodnych osiach magnetycznych i sprężystych. Periodyczna demagnetyzacja korzysta z rozwiązania Poissona Blocha z warunkiem Dirichleta na nieperiodycznej granicy airboxu. Rozszerzenie wymierne SLEPc EPS i certyfikat operatora Schura. | Niedostępne. | Niedostępne. |
 
 Jawna intencja urządzenia i silnika pozostaje w planie i wynikach obu etapów.

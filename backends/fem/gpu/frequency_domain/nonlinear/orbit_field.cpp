@@ -56,10 +56,209 @@ bool checked_mesh_extent(std::size_t nodes, std::size_t &values)
     return true;
 }
 
+bool validate_cpp_active_masks(const Context &ctx, std::string &error)
+{
+    const auto &active_nodes = ctx.stt.active_node_mask;
+    const auto &active_elements = ctx.stt.active_element_mask;
+    if (active_nodes.empty() != active_elements.empty()) {
+        error = "Autonomous FEM CPP active-node and active-element masks must be both explicit or both implicit";
+        return false;
+    }
+    if (active_nodes.empty()) return true;
+
+    const auto nodes = static_cast<std::size_t>(ctx.mesh.n_nodes);
+    const auto elements = static_cast<std::size_t>(ctx.mesh.n_elements);
+    if (active_nodes.size() != nodes || active_elements.size() != elements ||
+        ctx.mesh.magnetic_node_mask.size() != nodes ||
+        ctx.mesh.magnetic_element_mask.size() != elements ||
+        ctx.mesh.cell_offsets.size() != elements + 1u) {
+        error = "Autonomous FEM CPP active masks or mesh topology have inconsistent dimensions";
+        return false;
+    }
+    std::vector<std::uint8_t> selected_vertex(nodes, 0u);
+    bool has_selected_element = false;
+    for (const auto value : active_nodes) {
+        if (value > 1u) {
+            error = "Autonomous FEM CPP active-node mask must contain only zero or one";
+            return false;
+        }
+    }
+    for (std::size_t element = 0u; element < elements; ++element) {
+        if (active_elements[element] > 1u) {
+            error = "Autonomous FEM CPP active-element mask must contain only zero or one";
+            return false;
+        }
+        if (active_elements[element] == 0u) continue;
+        if (ctx.mesh.magnetic_element_mask[element] == 0u) {
+            error = "Autonomous FEM CPP active-element mask selects a non-magnetic element";
+            return false;
+        }
+        has_selected_element = true;
+        const auto begin = static_cast<std::size_t>(ctx.mesh.cell_offsets[element]);
+        const auto end = static_cast<std::size_t>(ctx.mesh.cell_offsets[element + 1u]);
+        if (end < begin || end > ctx.mesh.cell_nodes.size()) {
+            error = "Autonomous FEM CPP active-element topology has invalid node offsets";
+            return false;
+        }
+        for (std::size_t offset = begin; offset < end; ++offset) {
+            const auto node = static_cast<std::size_t>(ctx.mesh.cell_nodes[offset]);
+            if (node >= nodes || ctx.mesh.magnetic_node_mask[node] == 0u) {
+                error = "Autonomous FEM CPP active magnetic element has an invalid or non-magnetic vertex";
+                return false;
+            }
+            selected_vertex[node] = 1u;
+        }
+    }
+    if (!has_selected_element) {
+        error = "Autonomous FEM CPP active-element mask must select at least one magnetic element";
+        return false;
+    }
+    if (selected_vertex != active_nodes) {
+        error = "Autonomous FEM CPP active-node mask must exactly equal the selected-element vertex union";
+        return false;
+    }
+    return true;
+}
+
+bool validate_sot_active_mask(const Context &ctx, std::string &error)
+{
+    const auto &active_nodes = ctx.sot.active_node_mask;
+    if (active_nodes.empty()) return true;
+    const auto nodes = static_cast<std::size_t>(ctx.mesh.n_nodes);
+    if (active_nodes.size() != nodes || ctx.mesh.magnetic_node_mask.size() != nodes) {
+        error = "Autonomous FEM SOT active-node mask must match the FEM node count";
+        return false;
+    }
+    bool selected = false;
+    for (std::size_t node = 0u; node < nodes; ++node) {
+        const auto value = active_nodes[node];
+        if (value > 1u || (value != 0u && ctx.mesh.magnetic_node_mask[node] == 0u)) {
+            error = "Autonomous FEM SOT active-node mask must be binary and magnetic-only";
+            return false;
+        }
+        selected = selected || value != 0u;
+    }
+    if (!selected) {
+        error = "Autonomous FEM SOT active-node mask must select at least one magnetic node";
+        return false;
+    }
+    return true;
+}
+
+bool validate_autonomous_torque(Context &ctx, double &reference_current, std::string &error)
+{
+    const bool has_cpp = ctx.stt.slonczewski_enabled;
+    const bool has_sot = ctx.sot.enabled;
+    if (has_cpp == has_sot || ctx.stt.zhang_li_enabled) {
+        error = "Autonomous FEM orbit requires exactly one CPP-v2 or prescribed-SOT-v1 source";
+        return false;
+    }
+    if (!ctx.mesh.periodic_node_pairs.empty()) {
+        error = "Autonomous FEM GPU orbit supports only finite Q=0 meshes";
+        return false;
+    }
+    if (!ctx.material_fields.Ms_element_field.empty()) {
+        error = "Autonomous FEM GPU orbit requires nodal or scalar Ms for current torque";
+        return false;
+    }
+    if (ctx.exchange.mfem.use_consistent_mass) {
+        error = "Autonomous FEM GPU orbit requires lumped P1 exchange mass";
+        return false;
+    }
+
+    if (has_cpp) {
+        if (ctx.stt.formula_version != FULLMAG_FEM_STT_FORMULA_SLONCZEWSKI_V2 ||
+            ctx.stt.realization_version != FULLMAG_FEM_STT_REALIZATION_SLONCZEWSKI_THIN_LAYER_V1) {
+            error = "Autonomous FEM GPU supports only canonical CPP-v2 thin-layer torque";
+            return false;
+        }
+        if (!std::isfinite(ctx.stt.free_layer_thickness) || !(ctx.stt.free_layer_thickness > 0.0) ||
+            !std::isfinite(ctx.stt.lambda) || ctx.stt.lambda < 1.0 ||
+            !std::isfinite(ctx.stt.degree) || ctx.stt.degree <= 0.0 || ctx.stt.degree > 1.0 ||
+            !std::isfinite(ctx.stt.epsilon_prime)) {
+            error = "Autonomous FEM CPP torque parameters are outside the canonical finite range";
+            return false;
+        }
+        double polarization_norm = 0.0;
+        for (const double value : ctx.stt.spin_polarization) {
+            if (!std::isfinite(value)) {
+                error = "Autonomous FEM CPP polarization must be finite";
+                return false;
+            }
+            polarization_norm = std::hypot(polarization_norm, value);
+        }
+        if (!std::isfinite(polarization_norm) ||
+            std::abs(polarization_norm - 1.0) > 256.0 * std::numeric_limits<double>::epsilon()) {
+            error = "Autonomous FEM CPP polarization must be normalized";
+            return false;
+        }
+        if (!validate_cpp_active_masks(ctx, error)) return false;
+
+        const auto &current = ctx.stt.current_density_am2;
+        const auto &normal = ctx.stt.stack_normal;
+        double normal_norm = 0.0;
+        double current_norm = 0.0;
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            if (!std::isfinite(normal[axis]) || !std::isfinite(current[axis])) {
+                error = "Autonomous FEM CPP current and stack normal must be finite";
+                return false;
+            }
+            normal_norm = std::hypot(normal_norm, normal[axis]);
+            current_norm = std::hypot(current_norm, current[axis]);
+        }
+        if (!std::isfinite(normal_norm) || normal_norm <= 1.0e-30 ||
+            !std::isfinite(current_norm) || current_norm == 0.0) {
+            error = "Autonomous FEM CPP current and stack normal must be nonzero";
+            return false;
+        }
+        double projection = 0.0;
+        std::array<double, 3> axis{};
+        for (std::size_t component = 0u; component < axis.size(); ++component) {
+            axis[component] = normal[component] / normal_norm;
+            projection += current[component] * axis[component];
+        }
+        const double transverse = std::hypot(
+            current[0] - projection * axis[0], current[1] - projection * axis[1],
+            current[2] - projection * axis[2]);
+        if (!std::isfinite(projection) || projection == 0.0 || !std::isfinite(transverse) ||
+            transverse > 64.0 * std::numeric_limits<double>::epsilon() * current_norm) {
+            error = "Autonomous FEM CPP current must equal signed J0 times the normalized stack normal";
+            return false;
+        }
+        reference_current = projection;
+        return true;
+    }
+
+    if (ctx.sot.formula_version != FULLMAG_FEM_SOT_FORMULA_PRESCRIBED_V1 ||
+        ctx.sot.envelope_kind != FULLMAG_FEM_TIME_CONSTANT || ctx.sot.envelope_value != 1.0 ||
+        !std::isfinite(ctx.sot.current_density_am2) || ctx.sot.current_density_am2 == 0.0 ||
+        !std::isfinite(ctx.sot.xi_dl) || !std::isfinite(ctx.sot.xi_fl) ||
+        !std::isfinite(ctx.sot.thickness) || !(ctx.sot.thickness > 0.0)) {
+        error = "Autonomous FEM GPU supports only signed prescribed-SOT-v1 with unit constant envelope";
+        return false;
+    }
+    double sigma_norm = 0.0;
+    for (const double value : ctx.sot.sigma) {
+        if (!std::isfinite(value)) {
+            error = "Autonomous FEM SOT polarization must be finite";
+            return false;
+        }
+        sigma_norm = std::hypot(sigma_norm, value);
+    }
+    if (!std::isfinite(sigma_norm) ||
+        std::abs(sigma_norm - 1.0) > 256.0 * std::numeric_limits<double>::epsilon()) {
+        error = "Autonomous FEM SOT polarization must be normalized";
+        return false;
+    }
+    if (!validate_sot_active_mask(ctx, error)) return false;
+    reference_current = ctx.sot.current_density_am2;
+    return true;
+}
+
 } // namespace
 
 struct OrbitField::Impl {
-    enum class Mode { conservative, driven };
+    enum class Mode { conservative, driven, autonomous };
 
     Context *context = nullptr;
     Workspace *workspace = nullptr;
@@ -126,6 +325,11 @@ struct OrbitField::Impl {
         auto &gpu = ctx.gpu_state.device;
         const bool has_periodic_mesh = !ctx.mesh.periodic_node_pairs.empty();
         const bool periodic = mode == Mode::driven && has_periodic_mesh;
+        double prepared_reference_current = 0.0;
+        if (mode == Mode::autonomous &&
+            !validate_autonomous_torque(ctx, prepared_reference_current, error)) {
+            return false;
+        }
         std::size_t full_values = 0u;
         if (!ctx.mfem_context.ready || !mfem_device_requests_gpu(ctx) ||
             ctx.mfem_context.selected_device_index < 0 ||
@@ -187,9 +391,11 @@ struct OrbitField::Impl {
         const bool materialized_drive_is_nonzero = ctx.zeeman.h_drive_materialized &&
             std::any_of(ctx.zeeman.h_drive_xyz.begin(), ctx.zeeman.h_drive_xyz.end(),
                         [](double x) { return x != 0.0; });
+        const bool current_torque_is_not_allowed = mode != Mode::autonomous &&
+            (ctx.stt.slonczewski_enabled || ctx.sot.enabled);
         if (!ctx.zeeman.regional_drives.empty() || materialized_drive_is_invalid ||
-            materialized_drive_is_nonzero || ctx.stt.zhang_li_enabled ||
-            ctx.stt.slonczewski_enabled || ctx.sot.enabled || ctx.thermal_brown.temperature != 0.0 ||
+            materialized_drive_is_nonzero || (mode == Mode::autonomous && ctx.zeeman.h_drive_materialized) ||
+            ctx.stt.zhang_li_enabled || current_torque_is_not_allowed || ctx.thermal_brown.temperature != 0.0 ||
             ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field ||
             ctx.oersted.has_scaled_basis_field || ctx.oersted.has_stage_callback ||
             ctx.stage_transport.has_stage_callback || ctx.tunnel_transport.enabled ||
@@ -201,13 +407,14 @@ struct OrbitField::Impl {
             error = "FEM GPU orbit supports static Zeeman, exchange, local uniaxial/cubic anisotropy, and P2 airbox demag only";
             return false;
         }
-        if (ctx.demag.enabled && (mode != Mode::driven ||
+        if (ctx.demag.enabled && (mode == Mode::conservative ||
             ctx.demag.realization != FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET)) {
-            error = "FEM GPU conservative orbit has no demag; driven orbit requires Dirichlet airbox P2 demag";
+            error = "FEM GPU autonomous or driven orbit requires Dirichlet airbox P2 demag";
             return false;
         }
-        if (ctx.frozen_spins.enabled() || (mode == Mode::conservative && has_periodic_mesh)) {
-            error = "FEM GPU orbit constraints for frozen or periodic nodes are unavailable in the finite 2A operator";
+        if (ctx.frozen_spins.enabled() ||
+            ((mode == Mode::conservative || mode == Mode::autonomous) && has_periodic_mesh)) {
+            error = "FEM GPU orbit constraints for frozen or periodic nodes are unavailable in this finite operator";
             return false;
         }
         if (!ctx.material_fields.Ms_element_field.empty() &&
@@ -306,8 +513,12 @@ struct OrbitField::Impl {
                 const double alpha = ctx.material_fields.alpha_field.empty()
                     ? material.damping : ctx.material_fields.alpha_field[node];
                 const double weight = kMu0 * nodal_ms_mass[node] / material.gyromagnetic_ratio;
-                if (!std::isfinite(alpha) || alpha < 0.0 || !std::isfinite(weight) || weight <= 0.0) {
-                    error = "Driven FEM orbit requires finite damping and positive Ms-weighted mass at each active node";
+                if (!std::isfinite(alpha) || alpha < 0.0 ||
+                    (mode == Mode::autonomous && alpha <= 0.0) ||
+                    !std::isfinite(weight) || weight <= 0.0) {
+                    error = mode == Mode::autonomous
+                        ? "Autonomous FEM GPU orbit requires positive alpha and Ms-weighted mass at every active node"
+                        : "Driven FEM orbit requires finite damping and positive Ms-weighted mass at each active node";
                     return false;
                 }
                 if (check_easy_axes && node != representative[cls] &&
@@ -387,6 +598,10 @@ struct OrbitField::Impl {
             error = "Driven FEM GPU orbit requires positive Gilbert damping on an active spin";
             return false;
         }
+        if (mode == Mode::autonomous && !has_damped_spin) {
+            error = "Autonomous FEM GPU orbit requires positive Gilbert damping on every active spin";
+            return false;
+        }
         if (spin_to_node.size() >= UINT32_MAX) {
             error = "FEM GPU orbit spin count exceeds the supported 32-bit device map";
             return false;
@@ -395,6 +610,19 @@ struct OrbitField::Impl {
         if (gpu.mesh_regions.node_count != ctx.mesh.n_nodes || gpu.mesh_regions.magnetic_node_mask == nullptr) {
             error = "FEM GPU orbit requires an uploaded device magnetic-node mask";
             return false;
+        }
+        if (mode == Mode::autonomous) {
+            const bool cpp = ctx.stt.slonczewski_enabled;
+            const auto *device_mask = cpp ? gpu.mesh_regions.stt_active_node_mask
+                                          : gpu.mesh_regions.sot_active_node_mask;
+            const auto device_count = cpp ? gpu.mesh_regions.stt_active_node_count
+                                          : gpu.mesh_regions.sot_active_node_count;
+            const auto &host_mask = cpp ? ctx.stt.active_node_mask : ctx.sot.active_node_mask;
+            if ((host_mask.empty() && (device_mask != nullptr || device_count != 0u)) ||
+                (!host_mask.empty() && (device_mask == nullptr || device_count != ctx.mesh.n_nodes))) {
+                error = "Autonomous FEM GPU current-torque device mask does not match the validated host mask";
+                return false;
+            }
         }
         if (ctx.exchange.enabled && !periodic &&
             (ctx.exchange.mfem.use_consistent_mass ||
@@ -469,6 +697,10 @@ struct OrbitField::Impl {
         view = {};
         view.full_node_count = nodes;
         view.spin_count = orbit_nodes.size();
+        if (mode == Mode::autonomous) {
+            view.current_active_node_mask = ctx.stt.slonczewski_enabled
+                ? gpu.mesh_regions.stt_active_node_mask : gpu.mesh_regions.sot_active_node_mask;
+        }
         view.spin_to_node = spin_to_node_buffer.data();
         view.node_to_spin = node_to_spin_buffer.data();
         view.magnetic_node_mask = gpu.mesh_regions.magnetic_node_mask;
@@ -507,14 +739,34 @@ struct OrbitField::Impl {
         std::copy(ctx.anisotropy.uniaxial_axis.begin(), ctx.anisotropy.uniaxial_axis.end(), view.uniaxial_axis);
         std::copy(ctx.anisotropy.cubic_axis1.begin(), ctx.anisotropy.cubic_axis1.end(), view.cubic_axis1);
         std::copy(ctx.anisotropy.cubic_axis2.begin(), ctx.anisotropy.cubic_axis2.end(), view.cubic_axis2);
+        if (mode == Mode::autonomous) {
+            view.flags |= orbit_field_dc_torque;
+            if (ctx.stt.slonczewski_enabled) {
+                view.flags |= orbit_field_cpp_torque;
+                std::copy(ctx.stt.spin_polarization.begin(), ctx.stt.spin_polarization.end(),
+                          view.torque_axis_xyz);
+                view.cpp_lambda = ctx.stt.lambda;
+                view.cpp_degree = ctx.stt.degree;
+                view.cpp_epsilon_prime = ctx.stt.epsilon_prime;
+                view.cpp_thickness_m = ctx.stt.free_layer_thickness;
+            } else {
+                view.flags |= orbit_field_sot_torque;
+                std::copy(ctx.sot.sigma.begin(), ctx.sot.sigma.end(), view.torque_axis_xyz);
+                view.sot_xi_dl = ctx.sot.xi_dl;
+                view.sot_xi_fl = ctx.sot.xi_fl;
+                view.sot_thickness_m = ctx.sot.thickness;
+            }
+        }
         if (ctx.exchange.enabled && !periodic) view.flags |= orbit_field_exchange;
         if (ctx.anisotropy.uniaxial_enabled) view.flags |= orbit_field_uniaxial;
         if (ctx.anisotropy.cubic_enabled) view.flags |= orbit_field_cubic;
         if (ctx.demag.enabled) view.flags |= orbit_field_demag;
         if (periodic) view.flags |= orbit_field_periodic_cell;
         prepared = true;
+        autonomous_prepared = mode == Mode::autonomous;
+        autonomous_reference_current = mode == Mode::autonomous ? prepared_reference_current : 0.0;
         periodic_cell = periodic;
-        if (mode == Mode::driven) {
+        if (mode != Mode::conservative) {
             linear_ops = std::make_unique<OrbitFieldLinearOps>(ws, orbit_nodes.size());
             if (!linear_ops->prepare_base(ctx, periodic_cell, nodal_ms_mass, magnetic_nodes, orbit_nodes,
                                           orbit_spin_index_by_node, error)) {
@@ -553,10 +805,19 @@ bool OrbitField::prepare_driven(std::string &error)
 }
 bool OrbitField::prepare_autonomous(std::string &error)
 {
+    error.clear();
     if (impl_ == nullptr) { error = "FEM GPU orbit field is moved from"; return false; }
-    impl_->reset();
-    error = "FEM GPU autonomous CPP/SOT torque binding is not available";
-    return false;
+    try {
+        if (!impl_->validate_and_bind(Impl::Mode::autonomous, error)) {
+            impl_->reset();
+            return false;
+        }
+        return true;
+    } catch (const std::exception &e) {
+        impl_->reset();
+        error = e.what();
+        return false;
+    }
 }
 bool OrbitField::prepare_periodic_cell_bloch(const double q[3], std::string &error)
 {
@@ -726,7 +987,8 @@ void OrbitField::evaluate_batch(
     const double *m, std::size_t phases, double *h, double *tau, double current)
 {
     if (impl_ == nullptr || !impl_->prepared || m == nullptr || h == nullptr || phases == 0u ||
-        !std::isfinite(current)) {
+        !std::isfinite(current) ||
+        ((impl_->view.flags & orbit_field_dc_torque) != 0u && tau == nullptr)) {
         throw std::runtime_error("FEM GPU orbit field batch received invalid or unprepared inputs");
     }
     try {
@@ -744,7 +1006,8 @@ void OrbitField::evaluate_jvp_batch(
     double *dh, double *dtau, double current)
 {
     if (impl_ == nullptr || !impl_->prepared || m == nullptr || dm == nullptr || dh == nullptr ||
-        phases == 0u || directions == 0u || !std::isfinite(current)) {
+        phases == 0u || directions == 0u || !std::isfinite(current) ||
+        ((impl_->view.flags & orbit_field_dc_torque) != 0u && dtau == nullptr)) {
         throw std::runtime_error("FEM GPU orbit field JVP received invalid or unprepared inputs");
     }
     try {

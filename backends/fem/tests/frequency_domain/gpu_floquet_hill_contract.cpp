@@ -6,6 +6,7 @@
 #include "gpu/cuda/frequency_domain/nonlinear/floquet_hill_internal.cuh"
 #include "gpu/frequency_domain/nonlinear/floquet_hill.hpp"
 #include "gpu/frequency_domain/nonlinear/orbit_field.hpp"
+#include "nonlinear_dc_fixture.hpp"
 #include "shared/frequency_domain/nonlinear/floquet_hill_spectral.hpp"
 
 #include <algorithm>
@@ -675,10 +676,214 @@ bool periodic_gpu_operator_preserves_polarization_under_time_rescaling()
         static_cast<unsigned long long>(receipt.linear_solve_count));
     return true;
 }
+
+// Isospectral K/K+1 truncations can still disagree on the physical span.
+// Exercise the same matcher that consumes the device eigenvectors.
+void finite_refinement_preserves_complete_eigenspaces()
+{
+    using namespace fullmag::fem::nonlinear::gpu;
+    for (double omega : {1.e-3, 0.5, 1.0, 1.e9}) {
+        const auto make = [omega](std::size_t k, std::size_t gauge) {
+            HillSpectrum result;
+            result.dof = 4;
+            result.harmonics = k;
+            result.dimension = (2 * k + 1) * result.dof;
+            for (std::size_t j = 0; j < 3; ++j) {
+                HillHostCandidate candidate;
+                // The third mode folds onto the doublet from a distant
+                // exchange frequency. Its physical offset must survive.
+                candidate.principal_mu = {0.0, 0.125 * omega};
+                candidate.raw_mu = {0.0, (0.125 + static_cast<double>(gauge) + (j == 2 ? 50000.0 : 0.0)) * omega};
+                candidate.vector.resize(result.dimension);
+                candidate.vector[(k - gauge)*result.dof + j] = 1.0;
+                result.unique_candidates.push_back(std::move(candidate));
+            }
+            return result;
+        };
+        const auto coarse = make(2, 0);
+        auto rotated = make(3, 1);
+        auto &a = rotated.unique_candidates[0].vector;
+        auto &b = rotated.unique_candidates[1].vector;
+        const double scale = std::sqrt(0.5);
+        a[8] = a[9] = scale;
+        b[8] = HillHostComplex(0.0, scale);
+        b[9] = -b[8];
+        const auto error = [&](const HillSpectrum &trial, std::size_t count) {
+            double maximum = 0.0;
+            const auto pairing = match_gpu_hill_spectra(coarse, trial, count, omega, maximum);
+            check(pairing.size() == count, "finite eigenspace matching lost a leading index");
+            return maximum;
+        };
+        for (const std::size_t count : {1u, 3u}) {
+            check(error(rotated, count) < 1.e-12,
+                  "finite refinement must accept a rotated basis and an equivalent temporal gauge");
+            auto changed = rotated;
+            auto &v = changed.unique_candidates[2].vector;
+            v[10] = 0.0;
+            v[11] = 1.0;
+            check(std::abs(error(changed, count) - 1.0/3.0) < 1.e-12,
+                  "unchanged eigenvalues cannot certify a substituted direction beyond the requested cut");
+            changed.unique_candidates[2].vector = a;
+            changed.unique_candidates[2].raw_mu = changed.unique_candidates[0].raw_mu;
+            check(error(changed, count) == 1.0, "a dependent triple must fail the numerical rank test");
+        }
+        rotated.unique_candidates.pop_back();
+        check(error(rotated, 1) == 1.0, "a single request must not hide a change of multiplicity");
+    }
+}
+
+void verify_gpu_2c_hill(
+    fullmag::fem::test::dc::Current current_kind, double u, double phase_origin,
+    std::size_t requested, std::size_t oscillator_count, bool expect_fold_rejection,
+    double transverse_field = 0.0)
+{
+    using namespace fullmag::fem::nonlinear::gpu;
+    namespace dc = fullmag::fem::test::dc;
+    const double current = dc::density(current_kind, u);
+    const double initial_current = 0.97 * current;
+    auto descriptor = dc::plan(current_kind, initial_current);
+    descriptor.external_field_am[0] = transverse_field;
+    if (oscillator_count == kSpins) descriptor.enable_exchange = 0;
+    if (oscillator_count == 2u) dc::attach_cpp_pair(descriptor);
+    const std::size_t spins = oscillator_count == 2u ? 2u * kSpins : kSpins;
+    std::unique_ptr<fullmag_fem_backend, decltype(&fullmag_fem_backend_destroy)> backend(
+        fullmag_fem_backend_create(&descriptor), fullmag_fem_backend_destroy);
+    check(backend != nullptr, fullmag_fem_backend_last_error(nullptr));
+
+    Workspace workspace(backend->context.mfem_context.selected_device_index);
+    OrbitField field(backend->context, workspace);
+    std::string prepare_error;
+    check(field.prepare_autonomous(prepare_error), prepare_error.c_str());
+    check(field.spin_count() == spins, "2C fixture must bind all active GPU spins");
+    check(std::abs(field.autonomous_reference_current_a_per_m2() - initial_current) <=
+              64.0 * std::numeric_limits<double>::epsilon() * std::abs(current),
+          "2C field must retain the signed current from its prepared plan");
+
+    std::array<double, kPhases> phase{};
+    std::vector<double> orbit(kPhases * 3u * spins);
+    const double radius = std::sqrt(1.0 - u * u);
+    for (std::size_t p = 0; p < kPhases; ++p) {
+        phase[p] = phase_origin + 2.0 * kPi * static_cast<double>(p) /
+            static_cast<double>(kPhases);
+        for (std::size_t spin = 0; spin < spins; ++spin) {
+            const std::size_t island = spin / (spins / oscillator_count);
+            const double local_origin = phase_origin + 1.17 * static_cast<double>(island);
+            const double theta = 2.0 * kPi * static_cast<double>(p) /
+                static_cast<double>(kPhases) + local_origin;
+            double *m = orbit.data() + 3u * (p * spins + spin);
+            m[0] = radius * std::cos(theta);
+            m[1] = radius * std::sin(theta);
+            m[2] = u;
+        }
+    }
+    const std::vector<double> alpha = field.alpha_by_spin();
+    FloquetHillProblem problem{};
+    problem.spin_count = spins;
+    problem.phase_count = kPhases;
+    problem.hill_harmonics = 2u;
+    problem.num_exponents = requested;
+    problem.phase_rad = phase.data();
+    problem.orbit_m_aos = orbit.data();
+    problem.alpha_by_spin = alpha.data();
+    problem.gamma0_m_per_a_s = dc::gamma0;
+    problem.angular_frequency_rad_s = dc::frequency(current_kind, u);
+    problem.orbit_kind = fullmag::fem::nonlinear::FloquetHillOrbitKind::auto_oscillator_2c;
+    problem.current_density_a_per_m2 = current;
+
+    FloquetHillResult result{};
+    std::array<char, 2048> error{};
+    auto reversed = problem;
+    reversed.current_density_a_per_m2 = -current;
+    check(solve_floquet_hill(reversed, field, &result, error.data(), error.size()) ==
+              FloquetHillStatus::invalid_input && !result.certified,
+          "2C current with the sign opposite to the anchor must fail before eigensolving");
+    const FloquetHillStatus status = solve_floquet_hill(
+        problem, field, &result, error.data(), error.size());
+    const auto receipt = workspace.finish();
+    if (expect_fold_rejection) {
+        if (status != FloquetHillStatus::convergence_rejected ||
+            std::string(error.data()).find("2C phase multiplicity unresolved") == std::string::npos) {
+            char diagnostic[2304]{};
+            std::snprintf(diagnostic, sizeof(diagnostic),
+                "2C fold must reject unresolved phase/Jordan multiplicity: kind=%d u=%.12g "
+                "J=%+.12e requested=%zu status=%d diagnostic=%s",
+                static_cast<int>(current_kind), u, current, requested,
+                static_cast<int>(status), error.data());
+            check(false, diagnostic);
+        }
+        check(receipt.linear_solve_count == 2u,
+              "2C fold check must run both GPU K and K+1 eigensolves");
+        std::printf("GPU 2C fold rejected kind=%d u=%.12g J=%+.12e requested=%zu: %s\n",
+            static_cast<int>(current_kind), u, current, requested, error.data());
+        return;
+    }
+    if (status != FloquetHillStatus::success) {
+        char diagnostic[2304]{};
+        std::snprintf(diagnostic, sizeof(diagnostic),
+            "GPU 2C kind=%d u=%.12g phase0=%.12g J=%+.12e requested=%zu status=%d: %s",
+            static_cast<int>(current_kind), u, phase_origin, current, requested,
+            static_cast<int>(status), error.data());
+        check(false, diagnostic);
+    }
+    check(result.certified && result.orbit_residual_valid && result.hill_residual_valid &&
+              result.replica_convergence_valid && result.replica_shift_valid,
+          "GPU 2C must certify full LLGS residual, K/K+1 spectrum and both temporal replicas");
+    check(result.goldstone_checked && result.goldstone_valid,
+          "finite-Q=0 GPU 2C must isolate and certify the autonomous phase multiplier");
+    check(result.exponent_count == requested && receipt.linear_solve_count == 2u,
+          "GPU 2C must return the requested Hill modes after both device eigensolves");
+    check(result.field_sample_count == result.operator_phase_count * (1u + 2u * spins),
+          "GPU 2C must evaluate base field and all tangent directions exactly once per phase");
+    if (transverse_field != 0.0) {
+        check(result.relative_gilbert_residual > 1.e-11,
+              "CPP phase projection control must have a measurable orbit defect");
+    }
+    if (oscillator_count > 1u) {
+        const double omega = problem.angular_frequency_rad_s;
+        const double predicted = dc::alpha * (1.0 - u*u) / (1.0 + dc::alpha*dc::alpha) *
+            (dc::gamma0 * dc::hk - 3.0 * omega / (5.0 - 3.0*u));
+        const auto count = [&](double mu) {
+            return static_cast<std::size_t>(std::count_if(
+                result.exponents_s_inv.begin(), result.exponents_s_inv.end(),
+                [=](std::complex<double> value) { return std::abs(value - mu) <= 1.e-8 * omega; }));
+        };
+        std::printf("GPU 2C independent phases=%zu amplitudes=%zu expected=%zu rate=%.12g\n",
+                    count(0.0), count(predicted), oscillator_count, predicted);
+        check(count(0.0) == oscillator_count && count(predicted) == oscillator_count,
+              "independent CPP oscillators must preserve every phase and amplitude direction");
+    }
+    std::printf("PASS: GPU 2C Hill kind=%d u=%.12g phase0=%.6g J=%+.9e "
+                "modes=%zu field_samples=%zu\n",
+        static_cast<int>(current_kind), u, phase_origin, current, requested,
+        result.field_sample_count);
+}
+
+void finite_gpu_2c_llgs_phase_and_fold_contract()
+{
+    using fullmag::fem::test::dc::Current;
+    verify_gpu_2c_hill(Current::cpp, 0.25, 0.37, 2u * kSpins, 1u, false);
+    // The tiny transverse bias leaves a measurable tangent defect below
+    // the orbit tolerance. Only the original matrix may identify its phase.
+    verify_gpu_2c_hill(Current::cpp, 0.25, -0.81, 2u * kSpins, 1u, false, 7.e-5);
+    verify_gpu_2c_hill(Current::reversed_cpp, 0.25, -0.29, 2u * kSpins, 1u, false);
+    verify_gpu_2c_hill(Current::sot, 0.7, 0.19, 2u * kSpins, 1u, false);
+    // At the exact CPP current fold the phase is still a valid one-mode
+    // eigenspace, but the amplitude direction joins its Jordan chain. A
+    // complete transverse request must be refused instead of filled by an
+    // unrelated damped exchange mode.
+    constexpr double fold_u = 1.0 / 12.0;
+    verify_gpu_2c_hill(Current::cpp, fold_u, 0.41, 1u, 1u, false);
+    verify_gpu_2c_hill(Current::cpp, fold_u, 0.41, 2u * kSpins, 1u, true);
+    for (double offset : {-1.e-7, 1.e-7})
+        verify_gpu_2c_hill(Current::cpp, fold_u + offset, -0.38, 2u, 1u, true);
+    verify_gpu_2c_hill(Current::cpp, 0.25, -0.63, 4u, 2u, false);
+    verify_gpu_2c_hill(Current::cpp, 0.25, 0.13, 2u * kSpins, kSpins, false);
+}
 } // namespace
 
 int main()
 {
+    finite_refinement_preserves_complete_eigenspaces();
     compare_2a_device_spectrum_to_cpu_reference(1000.1, false);
     // Weak-bias regression: preserve the eight Larmor lines and their
     // multiplicities when the Zeeman scale is small relative to exchange.
@@ -686,5 +891,6 @@ int main()
     compare_2a_device_spectrum_to_cpu_reference(1.1, true);
     check(periodic_gpu_operator_preserves_polarization_under_time_rescaling(),
           "GPU periodic-cell polarization time-rescaling regression failed");
+    finite_gpu_2c_llgs_phase_and_fold_contract();
     return 0;
 }

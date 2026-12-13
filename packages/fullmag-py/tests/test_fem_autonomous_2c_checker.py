@@ -222,7 +222,43 @@ def test_phase_digest_rejects_a_unit_length_replacement(tmp_path):
         "phase_samples_sha256": hashlib.sha256(frames.tobytes()).hexdigest(),
     }
     mask = np.array([True])
+    attrs_path = tmp_path / ".zattrs"
+    attrs = {
+        "schema_version": "fullmag.stage_autosave.v1",
+        "target": "nonlinear_auto_oscillator",
+        "provenance": info,
+    }
+    attrs_path.write_text(json.dumps(attrs))
     np.testing.assert_array_equal(read_frames(tmp_path, info, 0, record, mask), frames)
+    # Each stage predates the final GPU receipt, even for a single point.
+    point = dict(info, resolved_device="gpu", requested_device="gpu", active_stage_id="cpp_branch")
+    branch = dict(point, execution={"receipt": {"kernel_count": 17}})
+    path = stage / "manifest.json"
+    meta = json.loads(path.read_bytes())
+    initial = dict(attrs, provenance=point)
+    attrs_path.write_text(json.dumps(initial))
+    for bad in (branch, dict(point, active_stage_id="other"), dict(point, resolved_device="cpu")):
+        path.write_text(json.dumps({**meta, "provenance": bad}))
+        with pytest.raises(ValueError, match="matching provenance"):
+            read_frames(tmp_path, branch, 0, record, mask)
+    path.write_text(json.dumps({**meta, "provenance": point}))
+    np.testing.assert_array_equal(read_frames(tmp_path, branch, 0, record, mask), frames)
+    assert "execution" in branch
+    path.write_text(json.dumps({**meta, "provenance": point, "execution": {}}))
+    with pytest.raises(ValueError, match="matching provenance"):
+        read_frames(tmp_path, branch, 0, record, mask)
+    path.write_text(json.dumps({**meta, "provenance": point}))
+    for changed in (
+        dict(initial, provenance=branch),
+        dict(initial, provenance=dict(point, active_stage_id="other")),
+        dict(initial, execution=branch["execution"]),
+        dict(initial, target="nonlinear_driven_response"),
+    ):
+        attrs_path.write_text(json.dumps(changed))
+        with pytest.raises(ValueError, match="branch attributes"):
+            read_frames(tmp_path, branch, 0, record, mask)
+    attrs_path.write_text(json.dumps(attrs))
+    path.write_text(json.dumps(meta))
     frames[16].tofile(array / "0.0")
     with pytest.raises(ValueError, match="SHA-256"):
         read_frames(tmp_path, info, 0, record, mask)

@@ -11,8 +11,8 @@ Wspólne modele opisują [działanie w 2A](0842-conservative-nonlinear-spin-wave
 [odpowiedź 2B](0843-driven-nonlinear-frequency-response-frc.md),
 [LLGS w 2C](0849-autonomous-stno-shno-current-branch.md)
 i [wariacje Tier 3](0844-fem-periodic-orbit-floquet-stability.md).
-Sesje CLI i ślady CUDA potwierdzają poniżej opisane przypadki 2A i 2B.
-Dla 2C i dla kwalifikacji wydania status pozostaje **NOT VERIFIED**.
+Sesje CLI i ślady CUDA potwierdzają opisane niżej przypadki 2A, 2B i 2C.
+Kwalifikacja wydania pozostaje **NOT VERIFIED**.
 Samo wskazanie urządzenia w skrypcie nie potwierdza wykonania.
 
 (gpu-orbit-governing-equations)=
@@ -189,6 +189,80 @@ największy wspólny dzielnik indeksów harmonicznych o mocy powyżej
 $10^{-20}$ maksimum niezerowego widma współczynników ma wynosić jeden.
 Sprawdzamy ponadto zachowanie znaku $J$, skończoność częstości i dodatnią
 orientację każdego zaakceptowanego kroku względem siecznej.
+
+Operator Hilla związany z zaakceptowanym punktem $i$ korzysta z jego
+prądu $J_i$ zarówno w $\mathbf T$, jak i w $D_{\mathbf m}\mathbf T$.
+Porównanie z $J_0$ z planu dotyczy znaku. Wartość $|J_i|$ może się
+zmienić podczas kontynuacji. W teście kontrolnym celowo przygotowujemy
+plan z prądem $0{,}97 J_i$ i zadajemy orbitę przy $J_i$. Zamiana tych
+wartości w którymkolwiek wywołaniu zmienia równanie LLGS lub pochodną
+kierunku fazowego. Osobna próba z przeciwnym znakiem prądu ma zakończyć
+się odmową przed obliczaniem widma.
+
+W granicy wyłączonej wymiany równania czterech jednakowych spinów są
+niezależne. Dowolny obrót początku czasu każdego oscylatora zachowuje
+rozwiązanie. Przy różnych początkach czasu kontrolujemy zatem cztery
+niezależne kierunki neutralne i cztery poprzeczne. Dla dwóch oddzielnych
+obszarów z wymianą wewnętrzną oczekujemy dwóch niezależnych faz.
+Przy minimum $J$ pojedynczego oscylatora krotność algebraiczna dwa
+z jednym wektorem własnym oznacza kierunek uogólniony. Nie uprawnia do
+wystawienia certyfikatu rozdzielonego modu poprzecznego.
+
+### Identyfikacja kierunku fazy w dwóch pasmach
+
+Dla fazy autonomicznej wyznaczamy $u$ jako nienormowaną DFT współrzędnych
+$\mathbf m'$ w okresowej bazie stycznej. Niech $B$ oznacza macierz Hilla
+w jednostkach $\mathrm{s^{-1}}$, a $P$ liczbę faz operatora. Kontrolujemy
+zarówno stratę energii
+$|\|u\|^2/(P\sum_p\|\mathbf m'_p\|^2)-1|$ w tej bazie,
+jak i $r_\varphi=\|Bu\|/(\omega\|u\|)$. Wartość $r_\varphi$ ogranicza
+zadana tolerancja residuum Hilla. Test wykonujemy przed kwalifikacją
+poprzeczną osobno dla $K$ i $K+1$.
+
+Jeśli strata energii jest co najwyżej $64\epsilon_{64}$ i
+$\|Bu\|/\|u\|\leq64\epsilon_{64}\|B\|_F$, można odseparować blok fazowy
+odbiciem Householdera. Podzielenie przez $\|u\|$ usuwa zależność od
+normalizacji transformaty, liczby próbek i amplitudy kierunku. Weryfikacja
+pary własnej używa pierwotnej macierzy. Blok skalarny zachowuje wartość
+Rayleigha. Liczenie pierwiastków przed wyborem harmonicznych i sprawdzenie
+rzędu po wyrównaniu replik chronią przed zastąpieniem zlanego kierunku
+amplitudy silniej tłumionym modem.
+
+Jeżeli styczna spełnia tolerancję fizyczną, ale nie warunek arytmetyczny,
+w 2C rozwiązujemy pierwotny problem własny. Wymagamy pojedynczego
+pierwiastka w otoczeniu $|\mu|\leq10^{-8}\omega$ w surowym paśmie
+centralnym, certyfikowanej pary własnej $(\mu,v)$ i niezależnej kontroli
+
+$$
+ \frac{\|u-v(v^\dagger u)/(v^\dagger v)\|}{\|u\|}
+ \leq\min(10^{-8},\mathrm{hill\_residual\_rtol}).
+$$
+
+Obliczenie różnicy wektorów na urządzeniu omija utratę cyfr przy
+odejmowaniu kwadratu korelacji od jedności. W tym przypadku rzeczywisty
+wykładnik fazy pochodzi z pełnego widma bez modyfikacji macierzy.
+Niejednoznaczny wybór, błędna polaryzacja lub brak wiarygodnej pary powodują
+odmowę. Odbicie i kontrola projekcji pozostawiają różne ślady w CUPTI.
+Łącznie muszą rozliczyć oba pasma każdego wywołania 2C.
+
+W niezależnej rekonstrukcji skryptu CPP z poprzecznym polem z sesji CPU
+na drzewie `695383ba8ed6d9fa14241ac883ab62de183eb9c0` otrzymano
+$r_\varphi=3{,}79\cdot10^{-9}$ w obu pasmach $8,9$. Residuum kierunku
+wyniosło $7{,}51\cdot10^{-10}$. Najbliższa kolejna linia jest oddalona
+od zera o $0{,}00341\,\omega$. Wymuszenie bloku dokładnego w takiej
+sytuacji naruszałoby kryterium błędu zaokrągleń. To pomiar odniesienia
+na zapisanej orbicie CPU.
+
+Dodatkową kontrolę dla każdego z pięciu skryptów można uruchomić przez
+`python3 -B examples/validation/check_fem_autonomous_2c_floquet.py <zarr> --expected-device gpu --check-phase-direction`.
+Dla sesji CPU należy podać `--expected-device cpu` lub pominąć opcję
+urządzenia. Z kartezjańskich ramek Zarr kontrola odtwarza prędkość,
+bazę okresową, człon od ruchomej bazy i działanie pochodnej LLGS metodą
+kroku zespolonego. Osobno diagonalizuje obie macierze Hilla bez deflacji
+i mierzy odległość stycznej od prostej własnej. W pięciu sesjach CPU
+referencja przeszła dla 44 pasm z 22 orbit. Największa odległość wyniosła
+$7{,}52\cdot10^{-10}$ po zaokrągleniu w górę. Sprawdzenie odrzuca m.in.
+bliską zeru linię o błędnym kierunku i nierozdzieloną parę Jordana.
 
 ### Niezależny punkt zwrotny osiowego CPP
 
@@ -668,6 +742,15 @@ materiału na szwie, niespójny prąd, nieskończone dane lub niezbieżny wynik.
 niewłaściwy operator pola i brak CUDA. Odmowa musi poprzedzić uruchomienie
 nieobsługiwanego etapu. Wynik CPU nie jest dopuszczalny w jego miejsce.
 
+W 2C pierwszy zapis do `.zattrs` oraz manifesty punktów pochodzą z okresu
+przed zakończeniem obliczeń gałęzi. Zachowują pełną tożsamość modelu,
+planu, etapu i urządzenia z tego okresu. Dopiero zamknięta gałąź GPU ma
+obowiązkowe potwierdzenie `provenance.execution` w
+`auto_oscillator_manifest.json`. Walidator porównuje wcześniejsze rekordy
+z tym samym opisem po wyłączeniu wyłącznie tego końcowego pola z wzorca.
+Kopia potwierdzenia w punkcie, modyfikacja metadanych i podmiana
+pojedynczej próbki magnetyzacji powodują odmowę.
+
 (gpu-orbit-discrete-realization)=
 ## Realizacja dyskretna
 
@@ -1086,6 +1169,61 @@ całą kartę, łącznie z innymi procesami, i mogą pomijać krótkie maksima.
 | Periodyczny RF | 135,595 | 100,247 | 6783 | 332 |
 | RF z polem Poissona | 63,408 | 14,270 | 6797 | 397 |
 
+### Polaryzacja i krotność przy zmianie obcięcia
+
+Dla $K$ i $K+1$ sprawdzamy pełny zbiór niezależnych kierunków
+z odległością zespolonych wykładników po zawinięciu co najwyżej
+$10^{-8}\omega$ od badanej linii. Do tego zbioru wchodzą także
+kierunki poza granicą żądanej liczby wyników. Nierówne krotności
+oznaczają błąd 1. Próbka skończona i komórka periodyczna wymagają tej
+samej kontroli zarówno dla jednej polaryzacji, jak i dla degeneracji.
+
+Wyznaczamy przesunięcie pomiędzy reprezentantami grup w strefie głównej
+przez resztę symetryczną z dzielenia różnicy częstości przez $\omega$.
+Po odjęciu tej różnicy od częstości grupy porównawczej przesuwamy
+środki kolejnych okien Fouriera o zaokrąglone różnice częstości
+surowych w jednostkach $\omega$. Jeżeli środek przesuwa się o $s_j$,
+współczynnik $p_{j,k}$ trafia do bloku $k+s_j$. Zmiana cechowania
+$\mu_j\to\mu_j+i n\omega$, $p_j(\theta)\to e^{-i n\theta}p_j(\theta)$
+daje ten sam blok. Pomijamy odcinki indeksów puste w obu bazach.
+Duże przesunięcie częstości wymiany względem pompy nie powoduje
+obcięcia wektora ani alokacji tylu bloków, ile wynosi przesunięcie.
+
+Porównujemy część wspólną sum okien obu grup. Dla każdej kolumny
+wymagamy zachowania co najmniej połowy kwadratu normy. Dla jednego
+kierunku miarą jest $\eta=1-|u^\dagger v|/(\lVert u\rVert\lVert v\rVert)$
+na tym przecięciu. Przy wielokrotnej wartości własnej po dwukrotnej
+ortogonalizacji Grama–Schmidta odrzucamy utratę rzędu. Dla dwóch baz
+ortonormalnych $U,V$ o $r$ kolumnach mierzymy
+
+$$
+ \eta=1-\frac{\lVert U^\dagger V\rVert_F^2}{r}
+      =\frac{\lVert UU^\dagger - VV^\dagger\rVert_F^2}{2r}.
+$$
+
+W dopasowaniu jeden do jednego kosztem jest suma $\eta$ i odległości
+wykładników podzielonej przez $\omega$. W certyfikacie używamy
+większej z tych miar. Dla testu trzech zgodnych mnożników, w tym
+jednego odsuniętego w częstości o $50000\omega$, unitarny obrót
+dubletu pozostawia $\eta=0$ z dokładnością zaokrąglenia.
+Podmiana trzeciego kierunku na ortogonalny daje $\eta=1/3$ dla
+jednego i trzech żądanych modów. Zastąpienie go kopią pierwszego
+kierunku daje błąd 1. Wykonujemy test przy
+$\omega=0{,}001,\ 0{,}5,\ 1,\ 10^9\ \mathrm{s^{-1}}$.
+
+### Czas publikacji w kontynuacji PALC
+
+Dodatkowy rekord `execution.host_point_publication` opisuje część czasu
+wywołania GPU spędzoną w synchronicznych funkcjach zwrotnych 2B i 2C.
+`point_count` liczy poprawnie opublikowane punkty. `wall_seconds`
+sumuje przedziały z monotonicznego zegara hosta od przekazania
+próbek do kodu publikacji w Rust do powrotu po aktualizacji manifestu
+punktu. Obejmuje kontrolę danych, obliczenie charakterystyk oraz trwały
+zapis. Nie obejmuje poprzedzającego pobrania wektorów z karty,
+rozpakowania periodycznych klas po stronie C++ ani końcowego zamknięcia
+całej gałęzi. Czas publikacji zawiera się w całkowitym czasie wywołania.
+Brak tego opcjonalnego rekordu w starszym pliku oznacza brak pomiaru.
+
 ### Uwarunkowanie przy 13,9 GHz
 
 Wyniki poniżej uzyskano na CPU z próbek sesji GPU bez profilera.
@@ -1116,6 +1254,130 @@ wskazać katalog główny zakończonej sesji.
 ```bash
 OPENBLAS_NUM_THREADS=1 python3 -B examples/validation/analyze_fem_2b_preconditioner.py "$result" --expected-device gpu
 ```
+
+### Stabilność cykli podtrzymywanych prądem na GPU
+
+Pięć przykładów CPP i SOT z 13 grudnia 2026 r. uruchomiono po dwa razy
+na tej samej karcie (`89-real`) z włączonym i wyłączonym CUPTI.
+Skrót SHA-256 źródeł to
+`7ee0646d900fe7ed75c2da45a589cc6aa162f6a181016af2ba2c2fb7111d05c4`,
+programu CLI `de10010d4c832a8b8967254b7e8b90462c3fb0e9e2c3dd7858ef3c8e7397f83c`,
+a załadowanej biblioteki FEM
+`1369029b2cccee991313d7697674b476026e6f9fbf55c438e127cd95569a9e3d`.
+Każda para dała identyczne rekordy punktów, w tym skróty 32 próbek
+magnetyzacji, oraz identyczne liczbowe wyniki analizy Hilla.
+
+Zestawienie obejmuje 22 orbity i 176 zespolonych mnożników. Dla każdej
+orbity na tym samym planie co CPU (`695383ba8ed6d9fa14241ac883ab62de183eb9c0`)
+porównujemy cały okres po jednym wspólnym przesunięciu czasu dla wszystkich
+spinów. Tabela podaje maksimum normy różnicy wektorów w węźle po tym
+przesunięciu. Przypisanie mnożników jest wzajemnie jednoznaczne w obrębie
+danego punktu.
+
+| Przypadek | Orbity | Widma | Mnożniki | Różnica względna częstości | Różnica wektora m | Odległość mnożników |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CPP osiowy | 18 | 18 | 144 | 3,31e−13 | 5,98e−13 | 1,00e−9 |
+| CPP w polu poprzecznym | 1 | 1 | 8 | 3,08e−14 | 1,49e−13 | 4,53e−10 |
+| CPP z gradientem | 1 | 1 | 8 | 1,82e−16 | 3,54e−15 | 4,49e−10 |
+| CPP z demagnetyzacją | 1 | 1 | 8 | 1,02e−14 | 5,09e−14 | 4,73e−10 |
+| SOT | 1 | 1 | 8 | 1,10e−13 | 1,46e−13 | 4,68e−10 |
+
+Na gałęzi osiowego CPP promień poprzeczny rośnie od $0{,}998822402328$
+w punkcie 6 do $1{,}000704096675$ w punkcie 7. Odpowiadające mu tempo
+wzrostu zmienia się z $-2{,}647864\cdot10^6$ na
+$1{,}560856\cdot10^6\,\mathrm{s}^{-1}$. Jest to przedział wzdłuż
+łuku. Wartości prądu w punktach 6, 7 i 8 wynoszą kolejno
+$-10{,}337426608$, $-10{,}337889559$ i $-10{,}334684449\,\mathrm{GA/m^2}$.
+Najniższy zapisany prąd przypada w punkcie 7.
+
+Niezależne rozwiązanie 43 równań z warunkiem osobliwości, z parami
+startowymi (6, 7), (5, 8) i (7, 8), daje
+$-10{,}338143542\,\mathrm{GA/m^2}$ przy
+$2{,}228646668\,\mathrm{GHz}$ i $\langle m_z\rangle=1/12$.
+Minimum leży o $253\,983\,\mathrm{A/m^2}$ poniżej próbki 7.
+Obliczenie macierzy powrotu daje jeden kierunek fazy i jeden kierunek
+uogólniony, z błędem relacji Jordana poniżej $1{,}34\cdot10^{-12}$.
+Promień pozostałych 18 mnożników wynosi $0{,}01421538$ po zaokrągleniu
+w górę. Rozróżnienie między pierwiastkiem podwójnym a dwiema niezależnymi
+fazami sprawdzono również w teście natywnym GPU. W minimum oraz dla
+$m_z=1/12\pm10^{-7}$ obie szerokości pasma zwracają dwa pierwiastki
+i tylko jeden niezależny kierunek neutralny. Solver odmówił certyfikacji
+we wszystkich trzech próbach. Dla dwóch i czterech niezależnych
+oscylatorów zachował odpowiednio dwie i cztery fazy.
+
+Odczyt wszystkich 22 orbit i ponowne całkowanie pełnego LLGS dla
+każdego punktu dały maksymalny błąd domknięcia $1{,}57\cdot10^{-11}$
+oraz odchylenie długości zapisanego spinu od jedności do
+$2{,}23\cdot10^{-16}$. Względny defekt LLGS z rekonstrukcji przebiegu
+nie przekroczył $6{,}67\cdot10^{-10}$, a względna różnica między zyskiem
+i stratą mocy $7{,}81\cdot10^{-14}$. Największa różnica w wektorze
+magnetyzacji względem niezależnie rozwiązanej trajektorii wyniosła
+$1{,}17\cdot10^{-10}$. W teście z poprzecznym polem kształt odbiega
+od koła, a w próbach z gradientem i z demagnetyzacją wykryto zmienność
+przestrzenną. W tej ostatniej próbie solver wykonał na GPU 3257 podstawień
+dla prawych stron Poissona na etapie orbity i 861 na etapie Hilla.
+Maksymalne względne residuum wyniosło $2{,}84\cdot10^{-15}$.
+
+W niezależnej kontroli kierunków Newtona poza rozwiązaniem względny błąd
+nie przekroczył $1{,}21\cdot10^{-9}$ dla stałego prądu oraz
+$8{,}88\cdot10^{-10}$ w korektorze PALC. W trzech testach momentów
+prądowych błąd kierunkowy względem różnic centralnych pozostał poniżej
+$1{,}51\cdot10^{-9}$. Dla gałęzi CPP przesunięcie wspólnej fazy
+o $0{,}31$, $-1{,}21$ i $\pi-10^{-7}$ rad zmieniło znormalizowane
+rzuty kroków na sieczne o najwyżej $5{,}0\cdot10^{-15}$.
+Przesunięcie wyłącznie próbki 7 o $0{,}017$ rad zwiększyło błąd
+warunku fazowego z poziomu $7\cdot10^{-17}$ do $0{,}0172$.
+
+Poniżej podano czasy natywne w milisekundach, bez profilera.
+Wiersz Hilla obejmuje wszystkie zlecone widma, każde w obu pasmach.
+Czas rozwiązań może zawierać się w czasie iteracji. Dla 18 punktów CPP
+sam synchroniczny zapis i kontrola publikowanych punktów zajęły
+$2{,}371$ z $2{,}456$ s etapu HBM. Pozostałe $0{,}085$ s
+obejmują też transfery i obsługę hosta.
+
+| Etap | Przygotowanie | Składanie | Iteracje | Układy liniowe | Łącznie |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CPP osiowy HBM | 25,25 | 6,18 | 40,17 | 19,70 | 2455,50 |
+| CPP osiowy Hill | 1563,58 | 48,13 | 4201,74 | 2404,31 | 5822,72 |
+| CPP w polu poprzecznym HBM | 25,82 | 0,94 | 14,52 | 12,17 | 172,63 |
+| CPP w polu poprzecznym Hill | 4,31 | 6,82 | 520,73 | 425,63 | 533,49 |
+| CPP z gradientem HBM | 450,15 | 0,82 | 10,97 | 9,24 | 597,17 |
+| CPP z gradientem Hill | 4,86 | 4,13 | 241,42 | 162,51 | 251,12 |
+| CPP z demagnetyzacją HBM | 68,79 | 31,26 | 43,98 | 41,23 | 299,98 |
+| CPP z demagnetyzacją Hill | 31,76 | 17,30 | 778,35 | 682,30 | 828,99 |
+| SOT HBM | 93,91 | 1,04 | 13,98 | 11,18 | 237,89 |
+| SOT Hill | 3,61 | 4,07 | 249,51 | 167,77 | 257,68 |
+
+W całych sesjach uwzględniono również przygotowanie modelu oraz wyników.
+Pojedyncze pomiary z różnych sesji nie wyznaczają stałego współczynnika
+przyspieszenia. Zajętość karty to próbki dla całego urządzenia.
+
+| Przypadek | Sesja CPU [s] | Sesja GPU [s] | Szczyt zajętości karty [MiB] | Przyrost od pierwszej próbki [MiB] |
+| --- | ---: | ---: | ---: | ---: |
+| CPP osiowy | 10,248 | 11,277 | 6747 | 426 |
+| CPP w polu poprzecznym | 4,889 | 5,783 | 6742 | 359 |
+| CPP z gradientem | 4,179 | 5,426 | 6694 | 298 |
+| CPP z demagnetyzacją | 12,099 | 6,004 | 6713 | 238 |
+| SOT | 4,868 | 5,456 | 6730 | 336 |
+
+W pięciu profilowanych sesjach sprawdzono 162 064 rekordy CUPTI,
+w tym 142 810 uruchomień kerneli, z których 2051 pochodziło bezpośrednio
+z modułu nieliniowego Fullmag. Rozmiary transferów, szczyt nowych
+alokacji w śladzie i szczyt jawnych buforów solvera podano w bajtach.
+Transfery zawierają też kopie hybrydowego solvera widma.
+
+| Etap | Kernele Fullmag / wszystkie | H2D | D2H | Szczyt CUPTI | Bufory solvera |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CPP osiowy HBM | 849 / 1 343 | 29 504 | 143 480 | 47 119 247 | 288 344 |
+| CPP osiowy Hill | 630 / 95 805 | 55 088 440 | 86 900 584 | 51 302 625 | 4 467 088 |
+| CPP w polu poprzecznym HBM | 72 / 134 | 21 776 | 8 848 | 47 892 783 | 1 061 880 |
+| CPP w polu poprzecznym Hill | 25 / 14 636 | 11 627 592 | 20 525 324 | 60 760 001 | 13 924 464 |
+| CPP z gradientem HBM | 60 / 110 | 21 776 | 8 764 | 47 119 209 | 288 344 |
+| CPP z gradientem Hill | 35 / 5 513 | 3 054 840 | 4 822 324 | 51 302 625 | 4 467 088 |
+| CPP z demagnetyzacją HBM | 183 / 1 481 | 320 052 | 163 528 | 67 009 193 | 2 376 288 |
+| CPP z demagnetyzacją Hill | 64 / 18 138 | 14 260 732 | 24 970 276 | 75 842 145 | 19 725 464 |
+| SOT HBM | 98 / 172 | 21 700 | 8 924 | 47 119 171 | 288 344 |
+| SOT Hill | 35 / 5 478 | 3 106 396 | 4 806 596 | 51 302 549 | 4 467 088 |
 
 (gpu-orbit-limitations)=
 ## Ograniczenia i kryteria odbioru
@@ -1237,6 +1499,56 @@ bifurkacji i generalizacja na falowody.
 | `backends/fem/core/fem_material_runtime.cpp` | `bool compute_ms_weighted_nodal_mass` | Skupione masy magnetyczne przed zsumowaniem klas, wspólne dla orbit i sektorów |
 | `backends/fem/gpu/frequency_domain/nonlinear/orbit_field_linear.cpp` | `void build_real_poisson` | Synchronizacja źródła MFEM i odzysk pola przez sprzężenie z masą lub kwadraturę materiałową |
 | `backends/fem/gpu/frequency_domain/nonlinear/orbit_field_linear.cpp` | `void build_complex_poisson` | Ważenie fazą źródła P2 przy niezerowym Q i kontrola jednorodności aktywnego materiału |
+| `backends/fem/shared/frequency_domain/nonlinear/orbit_phase_shift.hpp` | `find_orbit_phase_shift` | Wspólny wybór jednego obrotu z korelacji harmonicznych obu kotwic |
+| `backends/fem/src/frequency_domain/autonomous_branch.hpp` | `bool accept` | Zapis przyjętego prefiksu, znaku prądu i trójki punktów otaczających zawrócenie |
+| `backends/fem/src/frequency_domain/autonomous_orbit_abi.cpp` | `trace_autonomous_orbit_impl` | Przygotowanie źródła i rozdzielenie dostawców LLGS dla CPU i GPU |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/autonomous_orbit.cu` | `continue_autonomous_current_branch` | Akceptacja ustalonych kotwic i ponowienia korektora przy zachowaniu znaku prądu |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous.cuh` | `double initialize_pair` | Wspólne skale, faza i ponowna certyfikacja obu kotwic |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous.cuh` | `Result fixed` | Wyznaczenie częstości i orbity przy zadanym prądzie |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_kernels.cuh` | `void autonomous_residual` | Rzut pełnej prędkości LLGS do współrzędnych Lamberta |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_kernels.cuh` | `void autonomous_jacobian` | Pochodna metryki, momentów, częstości i prądu w kroku Newtona |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_kernels.cuh` | `void autonomous_phase` | Wiersz warunku fazowego ze styczną bieżącej kotwicy |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_certificate.cuh` | `void autonomous_certificate` | Kontrola trzech składowych LLGS, styczności momentu i bilansu mocy |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_certificate.cuh` | `void anchor_correlations` | Ważone korelacje i jeden kąt dla wszystkich aktywnych węzłów |
+| `backends/fem/tests/frequency_domain/gpu_autonomous_linearization.cu` | `verify_gpu_autonomous_linearization` | Sprawdzenie pochodnych dla stałego prądu i korektora PALC poza rozwiązaniem |
+| `backends/fem/tests/frequency_domain/gpu_autonomous_orbit_contract.cpp` | `void solve` | Niezależna rotacja, dwie fazy początkowe, prąd obu znaków i kontrola odrzuconych prób |
+| `backends/fem/tests/frequency_domain/nonlinear_dc_fixture.hpp` | `inline double density` | Analityczne zależności wyłącznie do porównania w testach CPP i SOT |
+| `examples/validation/check_fem_autonomous_2c_fold.py` | `solve_fold` | Ekstremum prądu na rzeczywistej siatce z warunkiem osobliwości układu i kontrolą łańcucha Jordana |
+| `packages/fullmag-py/tests/test_fem_autonomous_2c_fold.py` | `test_minimum_separates_phase_eigenvector_from_generalized_direction` | Kontrola niezależnego punktu zwrotnego i rzędu kierunków neutralnych |
+| `examples/validation/check_fem_autonomous_2c_fold.py` | `check_phase_sections` | Odtwarza przesunięcie wzdłuż stycznej fazy z pełnych próbek każdej zaakceptowanej orbity |
+| `packages/fullmag-py/tests/test_fem_autonomous_2c_fold.py` | `test_axial_phase_section_allows_global_time_translation_only` | Weryfikuje wspólne przesunięcie początku czasu, dryf pojedynczego punktu i odwrócenie zwrotu |
+| `backends/fem/tests/frequency_domain/gpu_autonomous_orbit_contract.cpp` | `void verify_cpp_step` | Niezależna kontrola metryki, płaszczyzny siecznej i orientacji na całej osiowej gałęzi CPP |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu` | `double finite_eigenspace_mismatch` | Wyrównanie harmonicznych kierunków zdegenerowanych i porównanie pełnych podprzestrzeni w geometrii skończonej |
+| `backends/fem/tests/frequency_domain/gpu_floquet_hill_contract.cpp` | `void finite_refinement_preserves_complete_eigenspaces` | Obrót dubletu, odległa linia wymiany o tym samym mnożniku, utrata rzędu i podmiana poza żądanym zakresem |
+| `crates/fullmag-runner/src/orbit_branch.rs` | `OrbitPublicationTime` | Czas weryfikacji i trwałego zapisu zaakceptowanych punktów obu kontynuacji w funkcji zwrotnej hosta |
 | `examples/validation/analyze_fem_2b_preconditioner.py` | `class DrivenProduct` | Macierzowo swobodna pochodna LLG z polem P1/P2 oraz zamrożone bloki harmoniczne w 2B |
 | `packages/fullmag-py/tests/test_fem_2b_preconditioner.py` | `test_frozen_operator_inverts_all_real_harmonic_pairs` | Dokładność rozwiązania obu kwadratur w granicy nieruchomej i kontrola wkładu pola Poissona |
 | `examples/validation/_fem_newton_probe.py` | `solve_probe` | Wspólny budżet iteracji i pomiar rzeczywistego residuum GMRES dla 2A i 2B |
+| `backends/fem/gpu/frequency_domain/nonlinear/orbit_field.cpp` | `validate_autonomous_torque` | Maski elementów i węzłów, wersje CPP i SOT oraz podpisany prąd odniesienia |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/orbit_field.cu` | `void evaluate_orbit_torque_spin` | Moment CPP albo SOT po rozwiązaniu równania Gilberta w danym węźle |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/orbit_field.cu` | `void evaluate_orbit_torque_jvp_spin` | Pochodna momentu przy ustalonym prądzie, w tym zależność kątowa CPP |
+| `backends/fem/tests/frequency_domain/gpu_orbit_field_contract.cpp` | `run_current_torque_contract` | Kontrola obu znaków prądu, masek materiałowych, momentu i jego pochodnej |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu` | `FloquetHillStatus solve_floquet_hill` | Rozróżnienie krotności algebraicznej i niezależnych kierunków neutralnych dla obu pasm |
+| `backends/fem/tests/frequency_domain/nonlinear_dc_fixture.hpp` | `void attach_cpp_pair` | Dwa oddzielne obszary CPP z wymianą wewnętrzną |
+| `backends/fem/tests/frequency_domain/gpu_floquet_hill_contract.cpp` | `void verify_gpu_2c_hill` | Prąd punktu PALC, zachowanie faz i amplitud oraz odmowa przy wadliwej krotności |
+| `crates/fullmag-plan/src/lib.rs` | `plan_floquet_stability_from_auto_oscillator_source` | Zgodność wybranego urządzenia i planu źródłowego LLGS z analizą stabilności |
+| `crates/fullmag-plan/src/tests.rs` | `auto_oscillator_floquet_reuses_and_authenticates_the_accepted_fem_plan` | Próba niezgodności urządzenia analizy i źródła |
+| `crates/fullmag-runner/src/native_fem/autonomous_orbit.rs` | `trace_autonomous_orbit` | Zgodność jawnej ścieżki ABI z przygotowanym urządzeniem i podpisanymi kotwicami |
+| `crates/fullmag-runner/src/autonomous_orbit.rs` | `run_autonomous_orbit` | Pełne dane o urządzeniu i wykonaniu po zakończeniu gałęzi |
+| `crates/fullmag-runner/src/floquet_stability.rs` | `require_same_gpu_identity` | Tożsamość urządzenia w analizie Hilla i gałęzi źródłowej prądu stałego |
+| `examples/validation/_fem_autonomous_2c_gpu.py` | `require_2c_gpu_autonomous_execution` | Walidacja dowodów wykonania dla całej gałęzi prądowej |
+| `examples/validation/_fem_autonomous_2c_gpu.py` | `require_2c_gpu_hill_execution` | Sprawdzenie wykonawcy DC, źródła, licznika Poissona i dwóch obliczeń widma |
+| `packages/fullmag-py/tests/test_fem_autonomous_2c_gpu.py` | `test_2c_gpu_examples_are_self_contained_and_match_cpu_problem_ir` | Tożsamość modelu fizycznego z wariantem CPU dla pięciu zamkniętych skryptów |
+| `examples/validation/fem_autonomous_2c_cpp_fold_gpu.py` | `study` | Gałąź CPP po obu stronach minimum prądu |
+| `examples/validation/fem_autonomous_2c_cpp_gradient_gpu.py` | `study` | Niejednorodna orbita CPP przy liniowym gradiencie energii anizotropii |
+| `examples/validation/fem_autonomous_2c_cpp_tilted_gpu.py` | `study` | Niekołowa orbita CPP ze stałym polem poprzecznym |
+| `examples/validation/fem_autonomous_2c_cpp_demag_gpu.py` | `study` | CPP ze sprzężeniem magnetostatycznym |
+| `examples/validation/fem_autonomous_2c_sot_gpu.py` | `study` | Autonomiczny oscylator z momentem SOT |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/orbit_field.cu` | `void evaluate_current_torque` | Wspólny lokalny operator momentu i jego pochodnej dla CPP i SOT |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu` | `bool resolve_physical_phase` | Sprawdzenie prostego, centralnego kierunku fazy na niezmienionej macierzy Hilla |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu` | `void phase_projection_residual_kernel` | Wektor różnicy między fizyczną styczną a jej rzutem na mod neutralny |
+| `packages/fullmag-py/tests/test_fem_nonlinear_cuda_trace.py` | `test_dc_hill_rejects_lost_or_spurious_phase_projection` | Wymagany komplet sprawdzeń fazy dla K i K+1 w śladzie wykonania |
+| `crates/fullmag-runner/src/native_fem/floquet_hill.rs` | `gpu_executor` | Wspólny wybór silnika i weryfikacja wykonawcy DC w dekoderze |
+| `crates/fullmag-runner/src/native_fem/floquet_hill.rs` | `require_dc_poisson_work` | Kontrola liczby prawych stron Poissona na podstawie zweryfikowanej liczby wywołań pola |
+| `examples/validation/_fem_autonomous_2c_phase.py` | `phase_directions` | Niezależna rekonstrukcja wektora fazowego z ramek Zarr w obu pasmach |
+| `packages/fullmag-py/tests/test_fem_autonomous_2c_phase.py` | `test_close_to_neutral_but_wrong_direction_fails_projection` | Odrzucenie linii bliskiej zeru o niezgodnym kierunku |

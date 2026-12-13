@@ -27,6 +27,7 @@ struct HillSpectrum {
     std::size_t dimension = 0u;
     std::size_t dof = 0u;
     std::size_t harmonics = 0u;
+    std::size_t phase_root_count = 0u;
     bool periodic_cell_bloch = false;
     std::vector<HillHostCandidate> raw_candidates;
     std::vector<HillHostCandidate> unique_candidates;

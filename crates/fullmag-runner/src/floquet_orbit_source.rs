@@ -133,9 +133,9 @@ fn validate_gpu_execution(value: &Value, expected_executor: &str) -> Result<(), 
     let bad = || invalid("GPU orbit source has a malformed or incomplete execution receipt");
     let (expected_solver, expected_solver_execution, minimum_linear_solve_count) =
         match expected_executor {
-            "mfem_cuda_conservative_orbit_hbm_v1" | "mfem_cuda_driven_orbit_hbm_v1" => {
-                ("cusolverDnDgetrf_getrs", "cuda", 0)
-            }
+            "mfem_cuda_conservative_orbit_hbm_v1"
+            | "mfem_cuda_driven_orbit_hbm_v1"
+            | "mfem_cuda_autonomous_orbit_hbm_v1" => ("cusolverDnDgetrf_getrs", "cuda", 0),
             "mfem_cuda_fourier_hill_v1" => ("cusolverDnXgeev", "cuda_with_host_workspace", 2),
             _ => return Err(bad()),
         };
@@ -729,22 +729,27 @@ impl StoredOrbitSource {
         }
         let execution = provenance.execution.clone();
         if let Some(execution) = execution.as_ref() {
-            if !matches!(regime, ConservativeNnm | DrivenFrc)
+            if !matches!(regime, ConservativeNnm | DrivenFrc | AutoOscillator)
                 || provenance.requested_device.as_deref() != Some("gpu")
                 || provenance.resolved_device.as_deref() != Some("gpu")
                 || provenance.resolved_backend.as_deref() != Some("fem")
                 || provenance.resolved_precision.as_deref() != Some("double")
-                || !fem.mfem_device_string.as_deref().is_some_and(|value| value.starts_with("cuda"))
+                || !fem
+                    .mfem_device_string
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("cuda"))
             {
-                return Err(invalid("GPU orbit provenance and resolved FEM device disagree"));
+                return Err(invalid(
+                    "GPU orbit provenance and resolved FEM device disagree",
+                ));
             }
-            let expected_executor = if regime == DrivenFrc {
-                "mfem_cuda_driven_orbit_hbm_v1"
-            } else {
-                "mfem_cuda_conservative_orbit_hbm_v1"
+            let expected_executor = match regime {
+                DrivenFrc => "mfem_cuda_driven_orbit_hbm_v1",
+                AutoOscillator => "mfem_cuda_autonomous_orbit_hbm_v1",
+                _ => "mfem_cuda_conservative_orbit_hbm_v1",
             };
             validate_gpu_execution(execution, expected_executor)?;
-            if regime == DrivenFrc {
+            if matches!(regime, DrivenFrc | AutoOscillator) {
                 validate_gpu_poisson_execution(execution, &fem)?;
             }
             if fem.gpu_device_index.is_some_and(|index| {

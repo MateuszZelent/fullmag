@@ -106,7 +106,8 @@ def _open(run: Path, device: str) -> _Branch:
         prov, expected_device=device, expected_executor=orbit_engine,
         expected_linear_solver="cusolverDnDgetrf_getrs",
         expected_linear_solver_execution="cuda", expected_host_solver_fallback=False,
-        minimum_linear_solve_count=1,
+        # A nonstationary 2C seed can already solve the phase and LLGS equations.
+        minimum_linear_solve_count=0 if autonomous else 1,
     )
     _check(branch["state"] == "completed" and branch["points"] == "points.jsonl"
            and prov["resolved_plan_descriptor"] == "resolved_fem_orbit_plan.json", "unsealed branch")

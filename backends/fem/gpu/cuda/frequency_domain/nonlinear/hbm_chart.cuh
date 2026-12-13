@@ -61,6 +61,15 @@ __device__ inline Vec cross(Vec u, Vec v) {
 }
 __device__ inline double length(Vec a) { return norm3d(a.x, a.y, a.z); }
 
+__device__ inline double pointwise_defect(double defect, double rate, double rms, double floor) {
+    if (!isfinite(defect) || !isfinite(rate) || !isfinite(rms) || !isfinite(floor)) return CUDART_INF;
+    if (defect <= floor) return 0.0;
+    const double scale = fmax(rate, rms);
+    return scale > 0.0 ? defect / scale : CUDART_INF;
+}
+
+__device__ inline Vec abs_vec(Vec v) { return {fabs(v.x), fabs(v.y), fabs(v.z)}; }
+
 struct Frame {
     Vec m0, e[2];
     double weight;

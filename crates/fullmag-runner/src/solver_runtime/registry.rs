@@ -113,7 +113,7 @@ pub(crate) fn resolve_fem_nonlinear_orbit_runtime(
                 "dispersive NEP is CPU-only; forced FEM GPU is unsupported; fallback=none".into()
             } else {
                 format!(
-                    "FEM {study} forced GPU supports strict FP64 2A/2B HBM_S2 and HBM Hill for Γ or pinned periodic 2B Q; fallback=none"
+                    "FEM {study} forced GPU supports strict FP64 finite 2A/2B/2C HBM_S2 and HBM Hill for Γ (including 2C) or pinned periodic 2B Q; fallback=none"
                 )
             },
         });

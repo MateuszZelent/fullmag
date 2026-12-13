@@ -58,8 +58,28 @@
         "gpu-frc-oracle",
         "analysis-2c-dimensions",
         "analysis-2c-regression",
+        "gpu-2c-abi",
+        "gpu-2c-fixed",
+        "gpu-2c-equation",
+        "gpu-2c-jacobian",
+        "gpu-2c-accept",
+        "gpu-2c-derivative",
+        "gpu-2c-rotating",
         "prec-2b",
-        "prec-2b-test"
+        "prec-2b-test",
+        "dc-torque-preflight",
+        "dc-torque-value",
+        "dc-torque-action",
+        "dc-torque-test",
+        "dc-phase-hill-test",
+        "dc-rust-branch",
+        "dc-admission-tests",
+        "gpu-example-cpp-fold",
+        "gpu-example-cpp-gradient",
+        "gpu-example-cpp-tilted",
+        "gpu-example-cpp-demag",
+        "gpu-example-sot",
+        "dc-gilbert-kernel"
       ]
     },
     {
@@ -79,7 +99,9 @@
         "cuda_chart",
         "matrix-free-uniform-regression",
         "gpu-rf-jacobian",
-        "gpu-rf-derivative-test"
+        "gpu-rf-derivative-test",
+        "gpu-2c-equation",
+        "gpu-2c-jacobian"
       ]
     },
     {
@@ -125,9 +147,14 @@
         "gpu-field-gamma",
         "gpu-nonlinear-stage",
         "gpu-frc-example",
+        "gpu-2c-fixed",
+        "gpu-2c-equation",
+        "gpu-2c-jacobian",
+        "gpu-2c-derivative",
         "prec-2b",
         "prec-2b-test",
-        "prec-gmres"
+        "prec-gmres",
+        "dc-torque-action"
       ]
     },
     {
@@ -154,7 +181,16 @@
         "gpu_2a_direction",
         "gpu_2a_oracle",
         "matrix-free-uniform-probe",
-        "gpu-full-larmor"
+        "gpu-full-larmor",
+        "align-shift",
+        "gpu-2c-dispatch",
+        "gpu-2c-anchor",
+        "gpu-2c-phase",
+        "gpu-2c-angle",
+        "gpu-2c-native",
+        "cpu-independent-fold",
+        "cpp-section-check",
+        "cpp-section-test"
       ]
     },
     {
@@ -186,7 +222,24 @@
         "gpu-cpu-orbits",
         "cell-harness",
         "cell-seed",
-        "cell-static-reference"
+        "cell-static-reference",
+        "align-shift",
+        "palc-dc-sharing",
+        "gpu-2c-abi",
+        "gpu-2c-dispatch",
+        "gpu-2c-anchor",
+        "gpu-2c-angle",
+        "gpu-2c-derivative",
+        "gpu-2c-native",
+        "cpu-independent-fold",
+        "cpu-fold-test",
+        "cpp-section-check",
+        "cpp-section-test",
+        "analytic-palc-plane",
+        "gpu-host-point-time",
+        "dc-rust-branch",
+        "dc-rust-seal",
+        "dc-validator-branch"
       ]
     },
     {
@@ -204,7 +257,11 @@
         "avg"
       ],
       "sources": [
-        "2C"
+        "2C",
+        "gpu-2c-accept",
+        "gpu-2c-native",
+        "gpu-2c-rotating",
+        "dc-torque-value"
       ]
     },
     {
@@ -319,7 +376,33 @@
         "pump-rotation-reference",
         "cell-harness",
         "cell-gpu",
-        "operator-mutations"
+        "operator-mutations",
+        "cpu-independent-fold",
+        "cpu-fold-test",
+        "finite-eigenspaces",
+        "finite-eigenspace-test",
+        "dc-torque-action",
+        "dc-phase-nullity",
+        "dc-phase-pair",
+        "dc-phase-hill-test",
+        "dc-hill-plan",
+        "dc-hill-plan-test",
+        "dc-hill-engine",
+        "dc-validator-hill",
+        "dc-admission-tests",
+        "gpu-example-cpp-fold",
+        "gpu-example-cpp-gradient",
+        "gpu-example-cpp-tilted",
+        "gpu-example-cpp-demag",
+        "gpu-example-sot",
+        "dc-gilbert-kernel",
+        "dc-hill-project",
+        "dc-hill-distance",
+        "dc-hill-attestation",
+        "dc-native-engine",
+        "dc-native-poisson",
+        "dc-physical-check",
+        "dc-physical-check-test"
       ]
     }
   ],
@@ -1275,6 +1358,138 @@
       "responsibility": "Ważenie fazą źródła P2 przy niezerowym Q i kontrola jednorodności aktywnego materiału"
     },
     {
+      "id": "align-shift",
+      "path": "backends/fem/shared/frequency_domain/nonlinear/orbit_phase_shift.hpp",
+      "symbol": "find_orbit_phase_shift",
+      "responsibility": "Wspólny wybór jednego obrotu z korelacji harmonicznych obu kotwic"
+    },
+    {
+      "id": "palc-dc-sharing",
+      "path": "backends/fem/src/frequency_domain/autonomous_branch.hpp",
+      "symbol": "bool accept",
+      "responsibility": "Zapis przyjętego prefiksu, znaku prądu i trójki punktów otaczających zawrócenie"
+    },
+    {
+      "id": "gpu-2c-abi",
+      "path": "backends/fem/src/frequency_domain/autonomous_orbit_abi.cpp",
+      "symbol": "trace_autonomous_orbit_impl",
+      "responsibility": "Przygotowanie źródła i rozdzielenie dostawców LLGS dla CPU i GPU"
+    },
+    {
+      "id": "gpu-2c-dispatch",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/autonomous_orbit.cu",
+      "symbol": "continue_autonomous_current_branch",
+      "responsibility": "Akceptacja ustalonych kotwic i ponowienia korektora przy zachowaniu znaku prądu"
+    },
+    {
+      "id": "gpu-2c-anchor",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous.cuh",
+      "symbol": "double initialize_pair",
+      "responsibility": "Wspólne skale, faza i ponowna certyfikacja obu kotwic"
+    },
+    {
+      "id": "gpu-2c-fixed",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous.cuh",
+      "symbol": "Result fixed",
+      "responsibility": "Wyznaczenie częstości i orbity przy zadanym prądzie"
+    },
+    {
+      "id": "gpu-2c-equation",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_kernels.cuh",
+      "symbol": "void autonomous_residual",
+      "responsibility": "Rzut pełnej prędkości LLGS do współrzędnych Lamberta"
+    },
+    {
+      "id": "gpu-2c-jacobian",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_kernels.cuh",
+      "symbol": "void autonomous_jacobian",
+      "responsibility": "Pochodna metryki, momentów, częstości i prądu w kroku Newtona"
+    },
+    {
+      "id": "gpu-2c-phase",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_kernels.cuh",
+      "symbol": "void autonomous_phase",
+      "responsibility": "Wiersz warunku fazowego ze styczną bieżącej kotwicy"
+    },
+    {
+      "id": "gpu-2c-accept",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_certificate.cuh",
+      "symbol": "void autonomous_certificate",
+      "responsibility": "Kontrola trzech składowych LLGS, styczności momentu i bilansu mocy"
+    },
+    {
+      "id": "gpu-2c-angle",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_certificate.cuh",
+      "symbol": "void anchor_correlations",
+      "responsibility": "Ważone korelacje i jeden kąt dla wszystkich aktywnych węzłów"
+    },
+    {
+      "id": "gpu-2c-derivative",
+      "path": "backends/fem/tests/frequency_domain/gpu_autonomous_linearization.cu",
+      "symbol": "verify_gpu_autonomous_linearization",
+      "responsibility": "Sprawdzenie pochodnych dla stałego prądu i korektora PALC poza rozwiązaniem"
+    },
+    {
+      "id": "gpu-2c-native",
+      "path": "backends/fem/tests/frequency_domain/gpu_autonomous_orbit_contract.cpp",
+      "symbol": "void solve",
+      "responsibility": "Niezależna rotacja, dwie fazy początkowe, prąd obu znaków i kontrola odrzuconych prób"
+    },
+    {
+      "id": "gpu-2c-rotating",
+      "path": "backends/fem/tests/frequency_domain/nonlinear_dc_fixture.hpp",
+      "symbol": "inline double density",
+      "responsibility": "Analityczne zależności wyłącznie do porównania w testach CPP i SOT"
+    },
+    {
+      "id": "cpu-independent-fold",
+      "path": "examples/validation/check_fem_autonomous_2c_fold.py",
+      "symbol": "solve_fold",
+      "responsibility": "Ekstremum prądu na rzeczywistej siatce z warunkiem osobliwości układu i kontrolą łańcucha Jordana"
+    },
+    {
+      "id": "cpu-fold-test",
+      "path": "packages/fullmag-py/tests/test_fem_autonomous_2c_fold.py",
+      "symbol": "test_minimum_separates_phase_eigenvector_from_generalized_direction",
+      "responsibility": "Kontrola niezależnego punktu zwrotnego i rzędu kierunków neutralnych"
+    },
+    {
+      "id": "cpp-section-check",
+      "path": "examples/validation/check_fem_autonomous_2c_fold.py",
+      "symbol": "check_phase_sections",
+      "responsibility": "Odtwarza przesunięcie wzdłuż stycznej fazy z pełnych próbek każdej zaakceptowanej orbity"
+    },
+    {
+      "id": "cpp-section-test",
+      "path": "packages/fullmag-py/tests/test_fem_autonomous_2c_fold.py",
+      "symbol": "test_axial_phase_section_allows_global_time_translation_only",
+      "responsibility": "Weryfikuje wspólne przesunięcie początku czasu, dryf pojedynczego punktu i odwrócenie zwrotu"
+    },
+    {
+      "id": "analytic-palc-plane",
+      "path": "backends/fem/tests/frequency_domain/gpu_autonomous_orbit_contract.cpp",
+      "symbol": "void verify_cpp_step",
+      "responsibility": "Niezależna kontrola metryki, płaszczyzny siecznej i orientacji na całej osiowej gałęzi CPP"
+    },
+    {
+      "id": "finite-eigenspaces",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu",
+      "symbol": "double finite_eigenspace_mismatch",
+      "responsibility": "Wyrównanie harmonicznych kierunków zdegenerowanych i porównanie pełnych podprzestrzeni w geometrii skończonej"
+    },
+    {
+      "id": "finite-eigenspace-test",
+      "path": "backends/fem/tests/frequency_domain/gpu_floquet_hill_contract.cpp",
+      "symbol": "void finite_refinement_preserves_complete_eigenspaces",
+      "responsibility": "Obrót dubletu, odległa linia wymiany o tym samym mnożniku, utrata rzędu i podmiana poza żądanym zakresem"
+    },
+    {
+      "id": "gpu-host-point-time",
+      "path": "crates/fullmag-runner/src/orbit_branch.rs",
+      "symbol": "OrbitPublicationTime",
+      "responsibility": "Czas weryfikacji i trwałego zapisu zaakceptowanych punktów obu kontynuacji w funkcji zwrotnej hosta"
+    },
+    {
       "id": "prec-2b",
       "path": "examples/validation/analyze_fem_2b_preconditioner.py",
       "symbol": "class DrivenProduct",
@@ -1291,6 +1506,174 @@
       "path": "examples/validation/_fem_newton_probe.py",
       "symbol": "solve_probe",
       "responsibility": "Wspólny budżet iteracji i pomiar rzeczywistego residuum GMRES dla 2A i 2B"
+    },
+    {
+      "id": "dc-torque-preflight",
+      "path": "backends/fem/gpu/frequency_domain/nonlinear/orbit_field.cpp",
+      "symbol": "validate_autonomous_torque",
+      "responsibility": "Maski elementów i węzłów, wersje CPP i SOT oraz podpisany prąd odniesienia"
+    },
+    {
+      "id": "dc-torque-value",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/orbit_field.cu",
+      "symbol": "void evaluate_orbit_torque_spin",
+      "responsibility": "Moment CPP albo SOT po rozwiązaniu równania Gilberta w danym węźle"
+    },
+    {
+      "id": "dc-torque-action",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/orbit_field.cu",
+      "symbol": "void evaluate_orbit_torque_jvp_spin",
+      "responsibility": "Pochodna momentu przy ustalonym prądzie, w tym zależność kątowa CPP"
+    },
+    {
+      "id": "dc-torque-test",
+      "path": "backends/fem/tests/frequency_domain/gpu_orbit_field_contract.cpp",
+      "symbol": "run_current_torque_contract",
+      "responsibility": "Kontrola obu znaków prądu, masek materiałowych, momentu i jego pochodnej"
+    },
+    {
+      "id": "dc-phase-nullity",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu",
+      "symbol": "FloquetHillStatus solve_floquet_hill",
+      "responsibility": "Rozróżnienie krotności algebraicznej i niezależnych kierunków neutralnych dla obu pasm"
+    },
+    {
+      "id": "dc-phase-pair",
+      "path": "backends/fem/tests/frequency_domain/nonlinear_dc_fixture.hpp",
+      "symbol": "void attach_cpp_pair",
+      "responsibility": "Dwa oddzielne obszary CPP z wymianą wewnętrzną"
+    },
+    {
+      "id": "dc-phase-hill-test",
+      "path": "backends/fem/tests/frequency_domain/gpu_floquet_hill_contract.cpp",
+      "symbol": "void verify_gpu_2c_hill",
+      "responsibility": "Prąd punktu PALC, zachowanie faz i amplitud oraz odmowa przy wadliwej krotności"
+    },
+    {
+      "id": "dc-hill-plan",
+      "path": "crates/fullmag-plan/src/lib.rs",
+      "symbol": "plan_floquet_stability_from_auto_oscillator_source",
+      "responsibility": "Zgodność wybranego urządzenia i planu źródłowego LLGS z analizą stabilności"
+    },
+    {
+      "id": "dc-hill-plan-test",
+      "path": "crates/fullmag-plan/src/tests.rs",
+      "symbol": "auto_oscillator_floquet_reuses_and_authenticates_the_accepted_fem_plan",
+      "responsibility": "Próba niezgodności urządzenia analizy i źródła"
+    },
+    {
+      "id": "dc-rust-branch",
+      "path": "crates/fullmag-runner/src/native_fem/autonomous_orbit.rs",
+      "symbol": "trace_autonomous_orbit",
+      "responsibility": "Zgodność jawnej ścieżki ABI z przygotowanym urządzeniem i podpisanymi kotwicami"
+    },
+    {
+      "id": "dc-rust-seal",
+      "path": "crates/fullmag-runner/src/autonomous_orbit.rs",
+      "symbol": "run_autonomous_orbit",
+      "responsibility": "Pełne dane o urządzeniu i wykonaniu po zakończeniu gałęzi"
+    },
+    {
+      "id": "dc-hill-engine",
+      "path": "crates/fullmag-runner/src/floquet_stability.rs",
+      "symbol": "require_same_gpu_identity",
+      "responsibility": "Tożsamość urządzenia w analizie Hilla i gałęzi źródłowej prądu stałego"
+    },
+    {
+      "id": "dc-validator-branch",
+      "path": "examples/validation/_fem_autonomous_2c_gpu.py",
+      "symbol": "require_2c_gpu_autonomous_execution",
+      "responsibility": "Walidacja dowodów wykonania dla całej gałęzi prądowej"
+    },
+    {
+      "id": "dc-validator-hill",
+      "path": "examples/validation/_fem_autonomous_2c_gpu.py",
+      "symbol": "require_2c_gpu_hill_execution",
+      "responsibility": "Sprawdzenie wykonawcy DC, źródła, licznika Poissona i dwóch obliczeń widma"
+    },
+    {
+      "id": "dc-admission-tests",
+      "path": "packages/fullmag-py/tests/test_fem_autonomous_2c_gpu.py",
+      "symbol": "test_2c_gpu_examples_are_self_contained_and_match_cpu_problem_ir",
+      "responsibility": "Tożsamość modelu fizycznego z wariantem CPU dla pięciu zamkniętych skryptów"
+    },
+    {
+      "id": "gpu-example-cpp-fold",
+      "path": "examples/validation/fem_autonomous_2c_cpp_fold_gpu.py",
+      "symbol": "study",
+      "responsibility": "Gałąź CPP po obu stronach minimum prądu"
+    },
+    {
+      "id": "gpu-example-cpp-gradient",
+      "path": "examples/validation/fem_autonomous_2c_cpp_gradient_gpu.py",
+      "symbol": "study",
+      "responsibility": "Niejednorodna orbita CPP przy liniowym gradiencie energii anizotropii"
+    },
+    {
+      "id": "gpu-example-cpp-tilted",
+      "path": "examples/validation/fem_autonomous_2c_cpp_tilted_gpu.py",
+      "symbol": "study",
+      "responsibility": "Niekołowa orbita CPP ze stałym polem poprzecznym"
+    },
+    {
+      "id": "gpu-example-cpp-demag",
+      "path": "examples/validation/fem_autonomous_2c_cpp_demag_gpu.py",
+      "symbol": "study",
+      "responsibility": "CPP ze sprzężeniem magnetostatycznym"
+    },
+    {
+      "id": "gpu-example-sot",
+      "path": "examples/validation/fem_autonomous_2c_sot_gpu.py",
+      "symbol": "study",
+      "responsibility": "Autonomiczny oscylator z momentem SOT"
+    },
+    {
+      "id": "dc-gilbert-kernel",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/orbit_field.cu",
+      "symbol": "void evaluate_current_torque",
+      "responsibility": "Wspólny lokalny operator momentu i jego pochodnej dla CPP i SOT"
+    },
+    {
+      "id": "dc-hill-project",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu",
+      "symbol": "bool resolve_physical_phase",
+      "responsibility": "Sprawdzenie prostego, centralnego kierunku fazy na niezmienionej macierzy Hilla"
+    },
+    {
+      "id": "dc-hill-distance",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu",
+      "symbol": "void phase_projection_residual_kernel",
+      "responsibility": "Wektor różnicy między fizyczną styczną a jej rzutem na mod neutralny"
+    },
+    {
+      "id": "dc-hill-attestation",
+      "path": "packages/fullmag-py/tests/test_fem_nonlinear_cuda_trace.py",
+      "symbol": "test_dc_hill_rejects_lost_or_spurious_phase_projection",
+      "responsibility": "Wymagany komplet sprawdzeń fazy dla K i K+1 w śladzie wykonania"
+    },
+    {
+      "id": "dc-native-engine",
+      "path": "crates/fullmag-runner/src/native_fem/floquet_hill.rs",
+      "symbol": "gpu_executor",
+      "responsibility": "Wspólny wybór silnika i weryfikacja wykonawcy DC w dekoderze"
+    },
+    {
+      "id": "dc-native-poisson",
+      "path": "crates/fullmag-runner/src/native_fem/floquet_hill.rs",
+      "symbol": "require_dc_poisson_work",
+      "responsibility": "Kontrola liczby prawych stron Poissona na podstawie zweryfikowanej liczby wywołań pola"
+    },
+    {
+      "id": "dc-physical-check",
+      "path": "examples/validation/_fem_autonomous_2c_phase.py",
+      "symbol": "phase_directions",
+      "responsibility": "Niezależna rekonstrukcja wektora fazowego z ramek Zarr w obu pasmach"
+    },
+    {
+      "id": "dc-physical-check-test",
+      "path": "packages/fullmag-py/tests/test_fem_autonomous_2c_phase.py",
+      "symbol": "test_close_to_neutral_but_wrong_direction_fails_projection",
+      "responsibility": "Odrzucenie linii bliskiej zeru o niezgodnym kierunku"
     }
   ],
   "public_api": {

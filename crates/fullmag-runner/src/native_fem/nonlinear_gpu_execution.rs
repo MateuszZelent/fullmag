@@ -76,12 +76,12 @@ pub(crate) fn validate_execution(
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let (linear_solver, linear_solver_execution) = match executor {
-        "mfem_cuda_conservative_orbit_hbm_v1" | "mfem_cuda_driven_orbit_hbm_v1" => {
-            ("cusolverDnDgetrf_getrs", "cuda")
-        }
-        "mfem_cuda_fourier_hill_v1" | "mfem_cuda_periodic_fourier_hill_v1" => {
-            ("cusolverDnXgeev", "cuda_with_host_workspace")
-        }
+        "mfem_cuda_conservative_orbit_hbm_v1"
+        | "mfem_cuda_driven_orbit_hbm_v1"
+        | "mfem_cuda_autonomous_orbit_hbm_v1" => ("cusolverDnDgetrf_getrs", "cuda"),
+        "mfem_cuda_fourier_hill_v1"
+        | "mfem_cuda_periodic_fourier_hill_v1"
+        | "mfem_cuda_dc_fourier_hill_v1" => ("cusolverDnXgeev", "cuda_with_host_workspace"),
         _ => return Err(invalid(format!("unsupported GPU executor ID {executor:?}"))),
     };
     let receipt_json = json!({
@@ -251,8 +251,10 @@ pub(crate) fn execution_with_poisson(
     let receipt = receipt.ok_or_else(|| invalid("missing GPU device receipt"))?;
     let poisson = poisson.ok_or_else(|| invalid("missing Poisson diagnostics"))?;
     let eigensolves: u64 = match executor {
-        "mfem_cuda_driven_orbit_hbm_v1" => 0,
-        "mfem_cuda_fourier_hill_v1" | "mfem_cuda_periodic_fourier_hill_v1" => 2,
+        "mfem_cuda_driven_orbit_hbm_v1" | "mfem_cuda_autonomous_orbit_hbm_v1" => 0,
+        "mfem_cuda_fourier_hill_v1"
+        | "mfem_cuda_periodic_fourier_hill_v1"
+        | "mfem_cuda_dc_fourier_hill_v1" => 2,
         _ => return Err(invalid("unsupported GPU v2 executor")),
     };
     let minimum = eigensolves
@@ -412,6 +414,98 @@ mod tests {
         poisson.rhs_count = u64::MAX;
         main.linear_solve_count = u64::MAX;
         assert!(report("gpu", Some(&main), Some(&poisson)).is_err());
+    }
+
+    #[test]
+    fn autonomous_source_and_dc_hill_receipts_require_their_gpu_work_and_poisson_counts() {
+        let none = ffi::fullmag_fem_nonlinear_gpu_poisson_v1 {
+            abi_version: ffi::FULLMAG_FEM_NONLINEAR_GPU_POISSON_ABI_V1,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_nonlinear_gpu_poisson_v1>() as u32,
+            solver: ffi::FULLMAG_FEM_GPU_POISSON_NONE,
+            ..Default::default()
+        };
+        let mut source = receipt();
+        let source_report = super::execution_with_poisson(
+            "gpu",
+            "mfem_cuda_autonomous_orbit_hbm_v1",
+            Some(&source),
+            Some(&none),
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            source_report["resolved_execution"]["linear_solver"],
+            "cusolverDnDgetrf_getrs"
+        );
+        assert_eq!(
+            source_report["resolved_execution"]["poisson_solver"],
+            serde_json::Value::Null
+        );
+        assert_eq!(source_report["resolved_execution"]["poisson_rhs_count"], 0);
+
+        let policy = fullmag_ir::FemLinearSolverPolicy::default();
+        let poisson = ffi::fullmag_fem_nonlinear_gpu_poisson_v1 {
+            solver: ffi::FULLMAG_FEM_GPU_POISSON_DGETRF_GETRS,
+            rhs_count: 7,
+            max_relative_residual: 5.0e-9,
+            residual_tolerance: 1.0e-8,
+            ..none
+        };
+        source.linear_solve_count = 6;
+        assert!(super::execution_with_poisson(
+            "gpu",
+            "mfem_cuda_autonomous_orbit_hbm_v1",
+            Some(&source),
+            Some(&poisson),
+            Some(&policy),
+            false,
+        )
+        .is_err());
+        source.linear_solve_count = 7;
+        let source_report = super::execution_with_poisson(
+            "gpu",
+            "mfem_cuda_autonomous_orbit_hbm_v1",
+            Some(&source),
+            Some(&poisson),
+            Some(&policy),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(source_report["resolved_execution"]["poisson_rhs_count"], 7);
+
+        let mut hill = receipt();
+        let decode = |call: &ffi::fullmag_fem_nonlinear_gpu_receipt_v1, demag: bool| {
+            super::execution_with_poisson(
+                "gpu",
+                "mfem_cuda_dc_fourier_hill_v1",
+                Some(call),
+                Some(if demag { &poisson } else { &none }),
+                demag.then_some(&policy),
+                false,
+            )
+        };
+        // One eigensolve per band, plus one solve per Poisson right-hand side.
+        hill.linear_solve_count = 1;
+        assert!(decode(&hill, false).is_err());
+        hill.linear_solve_count = 2;
+        let plain = decode(&hill, false).unwrap().unwrap();
+        assert_eq!(plain["resolved_execution"]["poisson_rhs_count"], 0);
+        hill.linear_solve_count = 8;
+        assert!(decode(&hill, true).is_err());
+        hill.linear_solve_count = 9;
+        let hill_report = decode(&hill, true).unwrap().unwrap();
+        assert_eq!(
+            hill_report["resolved_execution"]["executor"],
+            "mfem_cuda_dc_fourier_hill_v1"
+        );
+        assert_eq!(
+            hill_report["resolved_execution"]["linear_solver"],
+            "cusolverDnXgeev"
+        );
+        assert_eq!(hill_report["resolved_execution"]["poisson_rhs_count"], 7);
     }
 
     #[test]

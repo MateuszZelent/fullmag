@@ -86,7 +86,7 @@ pub fn run_planned_floquet_stability(
             || problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double)
     {
         return Err(error(
-            "forced FEM GPU Floquet requires strict FP64 HBM_S2; nonzero Q requires a pinned periodic 2B source; fallback=none"
+            "forced FEM GPU Floquet requires strict FP64 HBM_S2; nonzero Q requires a pinned periodic 2B source; autonomous 2C supports finite Q=0; fallback=none"
                 .into(),
         ));
     }
@@ -112,10 +112,11 @@ pub fn run_planned_floquet_stability(
                     source.parameters.regime,
                     fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
                         | fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc
+                        | fullmag_ir::NonlinearOrbitRegimeIR::AutoOscillator
                 )))
     {
         return Err(error(
-            "forced FEM GPU Hill requires an attested 2A or driven 2B HBM_S2 orbit produced on the same GPU lane; fallback=none"
+            "forced FEM GPU Hill requires an attested 2A, driven 2B, or autonomous 2C HBM_S2 orbit produced on the same GPU lane; fallback=none"
                 .into(),
         ));
     }
@@ -307,7 +308,7 @@ pub fn run_planned_floquet_stability(
             "run_id": problem.problem_meta.runtime_metadata.get("producer_run_id"),
             "stage_id": problem.problem_meta.runtime_metadata.get("producer_stage_id"),
             "authored_stage_id": problem.problem_meta.runtime_metadata.get("active_stage_id"),
-            "engine": if gpu_requested && periodic_driven_2b { "mfem_cuda_periodic_fourier_hill_v1" } else if gpu_requested { "mfem_cuda_fourier_hill_v1" } else if periodic_driven_2b { "fem_cpu_periodic_cell_driven_2b_fourier_hill" } else if dc { "fem_cpu_llgs_fourier_hill" } else { "fem_cpu_fourier_hill" },
+            "engine": if gpu_requested && dc { "mfem_cuda_dc_fourier_hill_v1" } else if gpu_requested && periodic_driven_2b { "mfem_cuda_periodic_fourier_hill_v1" } else if gpu_requested { "mfem_cuda_fourier_hill_v1" } else if periodic_driven_2b { "fem_cpu_periodic_cell_driven_2b_fourier_hill" } else if dc { "fem_cpu_llgs_fourier_hill" } else { "fem_cpu_fourier_hill" },
             "fourier_convention": if periodic_driven_2b { "exp(mu*t) exp(-i*Q dot (r-r_rep)) sum_h eta_h exp(+i*h*omega_p*t)" } else { "exp(mu*t) sum_h eta_h exp(+i*h*omega_p*t)" },
             "bloch_phase_convention": periodic_driven_2b.then_some("exp_minus_i_q_dot_delta_r"),
             "goldstone_policy": if periodic_driven_2b { "not_applicable_for_driven_2b" } else { "autonomous_source_only" }
@@ -365,7 +366,9 @@ pub fn run_planned_floquet_stability(
                     break;
                 }
                 max_backward_error = max_backward_error.max(result.max_backward_error);
-                let hill_executor = if periodic_nodes.is_some() {
+                let hill_executor = if dc {
+                    "mfem_cuda_dc_fourier_hill_v1"
+                } else if periodic_nodes.is_some() {
                     "mfem_cuda_periodic_fourier_hill_v1"
                 } else {
                     "mfem_cuda_fourier_hill_v1"
@@ -374,6 +377,9 @@ pub fn run_planned_floquet_stability(
                     .fem
                     .enable_demag
                     .then(|| source.fem.demag_solver_policy.clone().unwrap_or_default());
+                if dc && gpu_requested && source.fem.enable_demag {
+                    result.require_dc_poisson_work()?;
+                }
                 let execution = crate::native_fem::nonlinear_gpu_execution::execution_with_poisson(
                     requested_device,
                     hill_executor,

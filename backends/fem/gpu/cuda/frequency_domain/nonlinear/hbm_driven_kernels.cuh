@@ -77,15 +77,6 @@ static __global__ void driven_jacobian(Grid g, Pump pump, const double *x, const
     }
 }
 
-__device__ inline double pointwise_defect(double defect, double rate, double rms, double floor) {
-    if (!isfinite(defect) || !isfinite(rate) || !isfinite(rms) || !isfinite(floor)) return CUDART_INF;
-    if (defect <= floor) return 0.0;
-    const double scale = fmax(rate, rms);
-    return scale > 0.0 ? defect / scale : CUDART_INF;
-}
-
-__device__ inline Vec abs_vec(Vec v) { return {fabs(v.x), fabs(v.y), fabs(v.z)}; }
-
 __device__ inline Vec absolute_cross_terms(Vec a, Vec b) {
     return {fabs(a.y*b.z) + fabs(a.z*b.y), fabs(a.z*b.x) + fabs(a.x*b.z),
             fabs(a.x*b.y) + fabs(a.y*b.x)};

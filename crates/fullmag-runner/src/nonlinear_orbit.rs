@@ -30,7 +30,7 @@ pub(crate) fn run_nonlinear_dispersion(
     }
     let BackendPlanIR::Fem(fem) = &plan.backend_plan else {
         return Err(err(
-            "nonlinear_dispersion requires the native FEM orbit plan".into()
+            "nonlinear_dispersion requires the native FEM orbit plan".into(),
         ));
     };
     if fem.time_stage.study_kind != StudyKindIR::NonlinearDispersion {
@@ -46,21 +46,27 @@ pub(crate) fn run_nonlinear_dispersion(
             Some(
                 fullmag_ir::NonlinearFemGpuStage::ConservativeOrbit2A
                     | fullmag_ir::NonlinearFemGpuStage::DrivenOrbit2B
+                    | fullmag_ir::NonlinearFemGpuStage::AutoOscillator2C
             )
         ) || crate::solver_runtime::selection::runtime_precision(problem) != "double"
             || !crate::solver_runtime::selection::runtime_execution_mode_is_strict(problem)
-            || problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double
-            )
+            || problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double)
     {
         return Err(err(
-            "forced FEM GPU supports strict FP64 finite conservative 2A or driven 2B HBM_S2 only; fallback=none"
+            "forced FEM GPU supports strict FP64 finite conservative 2A, driven 2B, or autonomous 2C HBM_S2 only; fallback=none"
                 .into(),
         ));
     }
     if !gpu_requested && !matches!(requested.as_str(), "auto" | "cpu") {
-        return Err(err(format!("unsupported FEM nonlinear orbit device '{requested}'")));
+        return Err(err(format!(
+            "unsupported FEM nonlinear orbit device '{requested}'"
+        )));
     }
-    let requested_device = if gpu_requested { "gpu" } else { requested.as_str() };
+    let requested_device = if gpu_requested {
+        "gpu"
+    } else {
+        requested.as_str()
+    };
     let resolved_device = if gpu_requested { "gpu" } else { "cpu" };
     let mut fem = crate::dispatch::normalized_fem_plan_for_runtime(fem)?;
     if gpu_requested {
@@ -84,7 +90,7 @@ pub(crate) fn run_nonlinear_dispersion(
             fem,
             orbit,
             auto,
-            &requested,
+            requested_device,
             &mut backend,
             reference,
             output_dir,
@@ -96,7 +102,7 @@ pub(crate) fn run_nonlinear_dispersion(
             &fem,
             orbit,
             drive,
-            &requested,
+            requested_device,
             &mut backend,
             reference,
             output_dir,

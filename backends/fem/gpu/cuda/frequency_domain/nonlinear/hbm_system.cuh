@@ -43,6 +43,11 @@ struct Layout {
             storage.add<double>(checked_product(3, n));  // accepted endpoints and PALC normal
             storage.add<double>(spins); // Gilbert alpha
         }
+        if (continuation == 2) {
+            storage.add<double>(checked_product(3, nodes));  // direct current torque
+            storage.add<double>(checked_product(checked_product(rows, spins), 3));  // torque JVPs
+            storage.add<double2>(k);  // correlations for aligning fixed-current anchors
+        }
         storage.add<double>(8 + k);
         storage.add<int>(n + 2);
         storage.add<Frame>(spins);
@@ -105,7 +110,8 @@ static __global__ void harmonic_power(Shape shape, const Frame *frame, const dou
     double total = 0;
     for (int j = threadIdx.x; j < 2*shape.width(); j += threads) {
         const double a = x[first+j];
-        total += frame[(j % shape.width()) / 2].weight * a * a;
+        const double weight = frame ? frame[(j % shape.width()) / 2].weight : 1.0;
+        total += weight * a * a;
     }
     const double sum = reduce(total);
     if (!threadIdx.x) power[blockIdx.x] = sum;
@@ -213,9 +219,9 @@ struct Balance : Corrector {
         ws.launched("HBM Jacobian projection");
     }
 
-    void verify_period() {
+    void verify_period(bool weighted = true) {
         harmonic_power<<<static_cast<unsigned>(power.size()), threads, 0, ws.stream()>>>(
-            shape, frames.data(), x.data(), power.data(), ws.counter());
+            shape, weighted ? frames.data() : nullptr, x.data(), power.data(), ws.counter());
         ws.launched("HBM fundamental period");
         std::vector<double> powers(power.size());
         power.download(powers.data(), powers.size());

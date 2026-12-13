@@ -6,7 +6,7 @@ import json
 import pytest
 
 from examples.validation.check_fem_nonlinear_cuda_trace import (
-    DRIVEN, EXPECTED, FILE, HILL, MAX_BYTES, MAX_MS, ORBIT, PERIODIC, STATS,
+    AUTONOMOUS, DC_HILL, DRIVEN, EXPECTED, FILE, HILL, MAX_BYTES, MAX_MS, ORBIT, PERIODIC, STATS,
     _live_device_bytes, check_run,
 )
 
@@ -18,6 +18,9 @@ def _write(path, value):
 
 def _stage(directory, index, executor, *, symbols=None):
     names = list(EXPECTED[executor]) if symbols is None else symbols
+    if executor == DC_HILL:
+        names = [name for name in names for _ in
+                 range(2 if name in {"phase_vector_kernel", "phase_residual_kernel"} else 1)]
     header = dict(type="header", schema="worker_cuda_trace.v1", cupti_api_version=28,
                   max_bytes=MAX_BYTES, max_duration_ms=MAX_MS,
                   activity_kinds=["kernel", "memory", "memcpy", "memset"], timestamp_domain="cupti_activity_ns")
@@ -50,7 +53,7 @@ def _stage(directory, index, executor, *, symbols=None):
     (directory / f"{FILE}.ndjson").write_bytes(raw)
     lane = dict(device="gpu", precision="double", mode="strict")
     identity = dict(device_ordinal=0, device_uuid="10" * 16)
-    hill = executor in {HILL, PERIODIC}
+    hill = executor in {HILL, PERIODIC, DC_HILL}
     return dict(execution=dict(
         requested_execution=lane,
         resolved_execution=dict(**lane, **identity, backend="fem", compute_capability=[7, 5],
@@ -64,7 +67,7 @@ def _stage(directory, index, executor, *, symbols=None):
     ))
 
 
-def _case(tmp_path, *, hill_symbols=None, driven=False, omit=None):
+def _case(tmp_path, *, hill_symbols=None, driven=False, autonomous=False, omit=None):
     root = tmp_path / "example.zarr"
     source = b"# input\n"
     root.with_suffix(".py").write_bytes(source)
@@ -76,22 +79,29 @@ def _case(tmp_path, *, hill_symbols=None, driven=False, omit=None):
                 mode="exec", exit_code=0, np=1, nonlinear_cuda_trace=True))
     lane = dict(backend="fem", device="gpu", mode="strict", precision="double")
     kind = "flat_nonlinear_frequency_response" if driven else "flat_nonlinear_dispersion"
+    if autonomous:
+        kind = "flat_nonlinear_auto_oscillator"
     _write(root / "fullmag-run.json",
            dict(status="completed", exit_code=0, run_id="run1", source=dict(path=path, sha256=digest),
                 resolved=dict(**lane, requested_effective=lane, fallback=None),
                 stages=[dict(id="stage_00", kind=kind), dict(id="final", kind=None)]))
     first = root / "stages" / "stage_00"
-    if driven:
-        source_manifest = first / "nonlinear_frc.zarr" / "frc_manifest.json"
-        symbols = [*EXPECTED[DRIVEN], "driven_jacobian", "project_jacobian",
-                   "secant_predictor", "arclength_plane"]
+    if driven or autonomous:
+        if autonomous:
+            source_manifest = first / "nonlinear_auto_oscillator.zarr" / "auto_oscillator_manifest.json"
+            symbols = [*EXPECTED[AUTONOMOUS], "autonomous_jacobian", "evaluate_jvp_batch_kernel",
+                       "anchor_correlations", "rotate_anchor", "anchor_distance"]
+        else:
+            source_manifest = first / "nonlinear_frc.zarr" / "frc_manifest.json"
+            symbols = [*EXPECTED[DRIVEN], "driven_jacobian"]
+        symbols.extend(("project_jacobian", "secant_predictor", "arclength_plane"))
         if omit:
             symbols.remove(omit)
         source_manifest.parent.mkdir(parents=True, exist_ok=True)
         source_manifest.with_name("points.jsonl").write_text(
             "".join(json.dumps({"index": i}) + "\n" for i in range(3)))
         result = dict(state="completed", point_count=3, points="points.jsonl",
-                      provenance=_stage(first, 0, DRIVEN, symbols=symbols))
+                      provenance=_stage(first, 0, AUTONOMOUS if autonomous else DRIVEN, symbols=symbols))
     else:
         source_manifest = first / "nonlinear_orbit.zarr" / "stages" / "stage_0000_orbit" / "manifest.json"
         result = dict(provenance=_stage(first, 0, ORBIT))
@@ -102,8 +112,10 @@ def _case(tmp_path, *, hill_symbols=None, driven=False, omit=None):
            dict(state="completed", stage_id="stage-001", source_orbit_stage_id="orbit",
                 source_orbit_manifest_sha256=hashlib.sha256(source_manifest.read_bytes()).hexdigest(),
                 source_physics_sha256="b" * 64))
+    if autonomous and hill_symbols is None:
+        hill_symbols = [*EXPECTED[DC_HILL], "phase_projection_residual_kernel", "phase_projection_residual_kernel"]
     _write(final / "floquet_stability" / "spectra.jsonl",
-           _stage(final, 1, PERIODIC if driven else HILL, symbols=hill_symbols))
+           _stage(final, 1, DC_HILL if autonomous else PERIODIC if driven else HILL, symbols=hill_symbols))
     return root
 
 
@@ -201,7 +213,7 @@ def test_periodic_hill_requires_the_complex_generator(tmp_path):
 
 @pytest.mark.parametrize("symbol", [
     "phase_vector_kernel", "phase_residual_kernel", "phase_eigenvector_kernel",
-    "isolate_phase_block_kernel",
+    "isolate_phase_block_kernel", "phase_projection_residual_kernel",
 ])
 def test_driven_pump_must_not_isolate_a_phase_mode(tmp_path, symbol):
     with pytest.raises(ValueError, match="phase isolation"):
@@ -231,5 +243,61 @@ def test_branch_rejects_repeated_index_before_counting_kernel_evidence(tmp_path)
     root = _case(tmp_path, driven=True)
     path = root / "stages" / "stage_00" / "nonlinear_frc.zarr" / "points.jsonl"
     path.write_text('{"index":0}\n{"index":1}\n{"index":1}\n')
-    with pytest.raises(ValueError, match="incomplete driven branch"):
+    with pytest.raises(ValueError, match="incomplete orbit branch"):
         check_run(root)
+
+
+def test_autonomous_anchor_alignment_and_hill_phase_isolation_are_visible(tmp_path):
+    result = check_run(_case(tmp_path, autonomous=True))
+    assert [r["resolved_execution"]["executor"] for r in result["stages"]] == [AUTONOMOUS, DC_HILL]
+
+
+@pytest.mark.parametrize("symbol", [
+    "autonomous_residual", "autonomous_jacobian", "autonomous_certificate",
+    "anchor_correlations", "rotate_anchor", "autonomous_phase", "harmonic_power",
+])
+def test_autonomous_branch_needs_device_equations_and_phase_alignment(tmp_path, symbol):
+    with pytest.raises(ValueError, match=symbol):
+        check_run(_case(tmp_path, autonomous=True, omit=symbol))
+
+
+@pytest.mark.parametrize("symbol", ["phase_vector_kernel", "phase_residual_kernel"])
+def test_dc_hill_must_isolate_the_actual_phase_direction(tmp_path, symbol):
+    with pytest.raises(ValueError, match=symbol):
+        check_run(_case(tmp_path, autonomous=True, hill_symbols=[k for k in EXPECTED[DC_HILL] if k != symbol]))
+
+
+def test_dc_hill_requires_the_original_matrix_residual_when_isolated(tmp_path):
+    with pytest.raises(ValueError, match="incomplete phase isolation"):
+        check_run(_case(tmp_path, autonomous=True, hill_symbols=[
+            *EXPECTED[DC_HILL], "isolate_phase_block_kernel", "phase_eigenvector_kernel",
+        ]))
+
+
+@pytest.mark.parametrize("isolations", [0, 1, 2])
+def test_dc_hill_accounts_for_both_bands_with_a_distinct_phase_check(tmp_path, isolations):
+    exact = ["isolate_phase_block_kernel", "phase_eigenvector_kernel", "form_isolated_phase_residual_kernel"]
+    projected = ["phase_projection_residual_kernel"]
+    assert check_run(_case(tmp_path, autonomous=True, hill_symbols=[
+        *EXPECTED[DC_HILL], *(exact * isolations), *(projected * (2 - isolations)),
+    ]))
+
+
+@pytest.mark.parametrize("count", [0, 1, 3])
+def test_dc_hill_rejects_lost_or_spurious_phase_projection(tmp_path, count):
+    with pytest.raises(ValueError, match="phase projection"):
+        check_run(_case(tmp_path, autonomous=True, hill_symbols=[
+            *EXPECTED[DC_HILL], *(["phase_projection_residual_kernel"] * count),
+        ]))
+
+
+def test_a_substring_in_a_different_kernel_cannot_attest_for_the_generator(tmp_path):
+    wrong = ["apply_tangent_connection_kernel" if name == "tangent_connection_kernel" else name
+             for name in EXPECTED[HILL]]
+    with pytest.raises(ValueError, match="missing native kernel tangent_connection_kernel"):
+        check_run(_case(tmp_path, hill_symbols=wrong))
+
+
+def test_dc_hill_forbids_an_rf_pump(tmp_path):
+    with pytest.raises(ValueError, match="unexpected RF"):
+        check_run(_case(tmp_path, autonomous=True, hill_symbols=[*EXPECTED[DC_HILL], "add_rf_kernel"]))

@@ -245,7 +245,6 @@ set(FEM_SOURCES
     cpu/frequency_domain/slepc_modal_eigen.cpp
     cpu/frequency_domain/spectral_transform.cpp
     src/frequency_domain/conservative_orbit_abi.cpp
-    src/frequency_domain/gpu_continuation_abi.cpp
     src/frequency_domain/driven_orbit_abi.cpp
     src/frequency_domain/autonomous_orbit_abi.cpp
     src/frequency_domain/waveguide_orbit_abi.cpp
@@ -545,6 +544,7 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC AND
         gpu/cuda/frequency_domain/nonlinear/orbit_field_linear.cu
         gpu/cuda/frequency_domain/nonlinear/harmonic_balance.cu
         gpu/cuda/frequency_domain/nonlinear/driven_orbit.cu
+        gpu/cuda/frequency_domain/nonlinear/autonomous_orbit.cu
         gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu
         gpu/cuda/frequency_domain/nonlinear/floquet_hill_operator.cu
         gpu/cuda/frequency_domain/nonlinear/floquet_hill_eigensolver.cu
@@ -1787,7 +1787,8 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
                 tests/frequency_domain/nonlinear_suite.cpp)
             target_compile_definitions(fem_gpu_nonlinear_contract PRIVATE
                 FULLMAG_GPU_NONLINEAR_SUITE=1)
-            foreach(case IN ITEMS gpu_orbit_field gpu_harmonic_balance gpu_driven_orbit gpu_floquet_hill)
+            foreach(case IN ITEMS gpu_orbit_field gpu_harmonic_balance gpu_driven_orbit
+                    gpu_autonomous_orbit gpu_floquet_hill)
                 add_library(fem_${case}_entry OBJECT EXCLUDE_FROM_ALL
                     tests/frequency_domain/${case}_contract.cpp)
                 target_compile_definitions(fem_${case}_entry PRIVATE main=fem_${case}_main)
@@ -1810,6 +1811,8 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
                 tests/frequency_domain/gpu_hbm_linearization.cu)
             target_sources(fem_gpu_driven_orbit_entry PRIVATE
                 tests/frequency_domain/gpu_driven_linearization.cu)
+            target_sources(fem_gpu_autonomous_orbit_entry PRIVATE
+                tests/frequency_domain/gpu_autonomous_linearization.cu)
             target_link_libraries(fem_gpu_nonlinear_contract PRIVATE fullmag_fem
                 CUDA::cudart CUDA::cublas CUDA::cusolver MPI::MPI_CXX
                 PETSC::petsc SLEPC::slepc ${FULLMAG_CUDA_DRIVER_LIBRARY})
@@ -1845,6 +1848,7 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
         if(TARGET fem_gpu_nonlinear_contract)
             target_link_libraries(fem_gpu_nonlinear_contract PRIVATE
                 fem_driven_orbit_contract_entry fem_driven_orbit_abi_contract_entry
+                fem_autonomous_orbit_contract_entry fem_autonomous_orbit_abi_contract_entry
                 fem_floquet_hill_contract_entry)
         endif()
     endif()

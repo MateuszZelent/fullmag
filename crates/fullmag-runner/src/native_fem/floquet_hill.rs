@@ -109,6 +109,38 @@ enum FloquetSector {
     },
 }
 
+impl FloquetSector {
+    fn gpu_executor(self, kind: FloquetOrbitKind) -> Result<&'static str, RunError> {
+        match (self, kind) {
+            (Self::Volume, FloquetOrbitKind::Conservative | FloquetOrbitKind::Driven) => {
+                Ok("mfem_cuda_fourier_hill_v1")
+            }
+            (Self::Volume, FloquetOrbitKind::AutoOscillator { .. }) => {
+                Ok("mfem_cuda_dc_fourier_hill_v1")
+            }
+            (Self::PeriodicCell { .. }, FloquetOrbitKind::Driven) => {
+                Ok("mfem_cuda_periodic_fourier_hill_v1")
+            }
+            _ => Err(floquet_error("unsupported orbit or sector in GPU Hill receipt")),
+        }
+    }
+}
+
+impl FloquetSpectrum {
+    pub(crate) fn require_dc_poisson_work(&self) -> Result<(), RunError> {
+        // The decoder already requires P*(1+2N) field samples on this lane.
+        // Every one must also have a Poisson solve on a DC demag plan.
+        if self.gpu_poisson_receipt.as_ref().map(|record| record.rhs_count)
+            != Some(self.field_evaluations)
+        {
+            return Err(floquet_error(
+                "2C DC Hill Poisson count must equal P*(1+2N) field evaluations",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl FloquetOrbitOptions {
     fn operator_phases(&self) -> Result<u32, RunError> {
         if !(1..=31).contains(&self.hill_harmonics)
@@ -201,19 +233,7 @@ fn decode_floquet_spectrum_with_gpu_execution(
 ) -> Result<FloquetSpectrum, RunError> {
     let gpu_attested = gpu_execution.is_some();
     if let Some(execution) = gpu_execution {
-        let executor = match (sector, options.kind) {
-            (FloquetSector::Volume, FloquetOrbitKind::Conservative | FloquetOrbitKind::Driven) => {
-                "mfem_cuda_fourier_hill_v1"
-            }
-            (FloquetSector::PeriodicCell { .. }, FloquetOrbitKind::Driven) => {
-                "mfem_cuda_periodic_fourier_hill_v1"
-            }
-            _ => {
-                return Err(floquet_error(
-                    "unsupported orbit or sector in GPU Hill receipt",
-                ))
-            }
-        };
+        let executor = sector.gpu_executor(options.kind)?;
         if !execution.attests_executor(executor) {
             return Err(floquet_error(
                 "GPU Hill executor does not match the orbit and sector",
@@ -508,6 +528,39 @@ mod tests {
         .expect("a receipt-attested GPU K=9, N=14 Hill result is not bound by CPU caps");
         assert_eq!(gpu.complex_matrix_dimension, 588);
         assert_eq!(gpu.field_evaluations, 1189);
+
+        let dc = FloquetOrbitOptions {
+            kind: FloquetOrbitKind::AutoOscillator {
+                current_density_a_per_m2: -1.0e10,
+            },
+            ..options
+        };
+        let mut dc_cert = certificate;
+        dc_cert.flags |= ffi::FULLMAG_FEM_FLOQUET_HILL_CERT_DC_TORQUE;
+        let decode_dc = |proof: &super::super::nonlinear_gpu_execution::ValidatedGpuExecution| {
+            decode_floquet_spectrum_with_gpu_execution(
+                &dc, FloquetSector::Volume, 14, &dc_cert, &mu, &rho, Some(proof),
+            )
+        };
+        assert!(decode_dc(&execution).is_err());
+        let executor = FloquetSector::Volume.gpu_executor(dc.kind).unwrap();
+        assert_eq!(executor, "mfem_cuda_dc_fourier_hill_v1");
+        assert!(FloquetSector::TravelingWave { gamma: true }
+            .gpu_executor(dc.kind)
+            .is_err());
+        let dc_execution = super::super::nonlinear_gpu_execution::validate_execution(
+            &receipt, "gpu", "double", "strict", executor, 2,
+        )
+        .unwrap();
+        let mut dc_result = decode_dc(&dc_execution).expect("a finite DC GPU orbit and spectrum");
+        assert!(dc_result.require_dc_poisson_work().is_err());
+        dc_result.gpu_poisson_receipt = Some(ffi::fullmag_fem_nonlinear_gpu_poisson_v1 {
+            rhs_count: 1189,
+            ..Default::default()
+        });
+        dc_result.require_dc_poisson_work().unwrap();
+        dc_result.gpu_poisson_receipt.as_mut().unwrap().rhs_count -= 1;
+        assert!(dc_result.require_dc_poisson_work().is_err());
 
         let mut false_gpu_counter = certificate;
         false_gpu_counter.field_sample_count = 1188;
@@ -982,11 +1035,13 @@ impl NativeFemBackend {
         if self.is_gpu_device
             && !matches!(
                 options.kind,
-                FloquetOrbitKind::Conservative | FloquetOrbitKind::Driven
+                FloquetOrbitKind::Conservative
+                    | FloquetOrbitKind::Driven
+                    | FloquetOrbitKind::AutoOscillator { .. }
             )
         {
             return Err(floquet_error(
-                "the strict FEM GPU Hill lane supports conservative 2A and driven 2B HBM only",
+                "the strict FEM GPU Hill lane supports conservative 2A, driven 2B, and finite Q=0 autonomous 2C HBM",
             ));
         }
         let size = 2 * options.num_exponents as usize;
@@ -1135,11 +1190,7 @@ impl NativeFemBackend {
                 "gpu",
                 "double",
                 "strict",
-                if periodic_cell.is_some() {
-                    "mfem_cuda_periodic_fourier_hill_v1"
-                } else {
-                    "mfem_cuda_fourier_hill_v1"
-                },
+                sector.gpu_executor(options.kind)?,
                 2,
             )?)
         } else {

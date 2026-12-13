@@ -30,7 +30,14 @@ ORBIT = "mfem_cuda_conservative_orbit_hbm_v1"
 HILL = "mfem_cuda_fourier_hill_v1"
 DRIVEN = "mfem_cuda_driven_orbit_hbm_v1"
 PERIODIC = "mfem_cuda_periodic_fourier_hill_v1"
+AUTONOMOUS = "mfem_cuda_autonomous_orbit_hbm_v1"
+DC_HILL = "mfem_cuda_dc_fourier_hill_v1"
 EXPECTED = {
+    AUTONOMOUS: ("evaluate_batch_kernel", "autonomous_residual", "autonomous_phase",
+                 "autonomous_measure", "autonomous_certificate", "harmonic_power"),
+    DC_HILL: ("evaluate_jvp_batch_kernel", "tangent_connection_kernel", "assemble_generator_chunk_kernel",
+              "build_hill_matrix_kernel", "eigen_metrics_kernel", "phase_vector_kernel",
+              "phase_residual_kernel"),
     DRIVEN: ("evaluate_batch_kernel", "driven_residual", "driven_certificate"),
     PERIODIC: ("periodic_cell_tangent_directions_kernel", "assemble_periodic_cell_generator_chunk_kernel",
                "apply_periodic_cell_tangent_connection_kernel", "add_rf_kernel",
@@ -169,6 +176,17 @@ def _scan(path: Path, receipt: dict, device: int) -> dict:
     }
 
 
+def _kernel_count(names: dict[str, int], symbol: str) -> int:
+    """Match the whole CUDA function name, including in an Itanium ABI symbol."""
+    # A namespace hash can end with digits immediately before the length.
+    # A search for a bare substring would also count form_isolated_phase_residual_kernel
+    # as a launch of the independent phase_residual_kernel.
+    encoded = re.compile(rf"{len(symbol)}{re.escape(symbol)}[EI]")
+    plain = re.compile(rf"::{re.escape(symbol)}(?=$|[<(])")
+    return sum(count for key, count in names.items()
+               if (encoded.search(key) if key.startswith("_Z") else plain.search(key)))
+
+
 def check_stage(directory: Path, run_id: str, stage_index: int, payloads: list[dict],
                 *, palc: bool = False, driven_hill: bool = False) -> dict:
     """Compare one CUPTI stage with the ABI receipts for its individual solves."""
@@ -191,7 +209,7 @@ def check_stage(directory: Path, run_id: str, stage_index: int, payloads: list[d
                for call in calls]
     executor = resolved["executor"]
     _check(executor in EXPECTED, "unknown nonlinear CUDA executor")
-    is_hill = executor in {HILL, PERIODIC}
+    is_hill = executor in {HILL, PERIODIC, DC_HILL}
     for payload in payloads:
         require_fem_execution(
             payload, expected_device="gpu", expected_host_solver_fallback=False,
@@ -212,13 +230,36 @@ def check_stage(directory: Path, run_id: str, stage_index: int, payloads: list[d
     if executor == DRIVEN:
         _check(totals["linear_solve_count"] > 0, "driven branch has no Newton solves")
         required.extend(("driven_jacobian", "project_jacobian"))
+    if executor == AUTONOMOUS:
+        poisson_solves = sum(row.get("poisson_rhs_count", 0) for row in poisson)
+        _check(totals["linear_solve_count"] >= poisson_solves, "missing Poisson solves")
+        if totals["linear_solve_count"] > poisson_solves:
+            required.extend(("autonomous_jacobian", "evaluate_jvp_batch_kernel", "project_jacobian"))
+        if palc:
+            required.extend(("anchor_correlations", "rotate_anchor", "anchor_distance"))
+    if executor == DC_HILL:
+        _check(not _kernel_count(names, "add_rf_kernel"), "unexpected RF pump in DC Hill")
+        # A non-roundoff neutral vector requires an unmodified eigenproblem.
+        # Both routes must evaluate the physical tangent at K and K+1.
+        for symbol in ("phase_vector_kernel", "phase_residual_kernel"):
+            _check(_kernel_count(names, symbol) == 2 * len(calls),
+                   f"missing K or K+1 neutral direction kernel {symbol}")
+        isolated = _kernel_count(names, "isolate_phase_block_kernel")
+        _check(isolated <= 2 * len(calls)
+               and isolated == _kernel_count(names, "phase_eigenvector_kernel")
+               == _kernel_count(names, "form_isolated_phase_residual_kernel"),
+               "incomplete phase isolation or missing original-matrix residual")
+        projected = _kernel_count(names, "phase_projection_residual_kernel")
+        _check(isolated + projected == 2 * len(calls),
+               "missing or extra physical phase projection in K or K+1")
     if palc:
         required.extend(("secant_predictor", "arclength_plane"))
     if driven_hill:
         required.append("add_rf_kernel")
-        _check(not any(s in k for k in names for s in (
+        _check(not any(_kernel_count(names, s) for s in (
             "phase_vector_kernel", "phase_residual_kernel", "isolate_phase_block_kernel",
-            "phase_eigenvector_kernel",
+            "phase_eigenvector_kernel", "phase_projection_residual_kernel",
+            "form_isolated_phase_residual_kernel",
         )), "driven Hill execution attempted phase isolation")
     real, complex_ = "cusolverDnDgetrf_getrs", "cusolverDnZgetrf_getrs"
     for row in poisson:
@@ -226,11 +267,11 @@ def check_stage(directory: Path, run_id: str, stage_index: int, payloads: list[d
                "invalid Poisson solver mask for this orbit")
     for solver, symbol in ((real, "residual_real_kernel"), (complex_, "residual_complex_kernel")):
         claimed = sum(row.get("poisson_solver") in (solver, [real, complex_]) for row in poisson)
-        seen = sum(count for key, count in names.items() if symbol in key)
+        seen = _kernel_count(names, symbol)
         _check(seen >= claimed and bool(seen) == bool(claimed),
                f"Poisson solver activity mismatch for {symbol}")
     for symbol in required:
-        _check(sum(count for key, count in names.items() if symbol in key) >= len(calls),
+        _check(_kernel_count(names, symbol) >= len(calls),
                f"missing native kernel {symbol}")
     for short, name in (("h2d_bytes", "host_to_device"), ("d2h_bytes", "device_to_host")):
         _check(report["transfers_bytes"].get(name, 0) >= totals[short] > 0,
@@ -264,6 +305,9 @@ def check_run(root: Path) -> dict:
     reports = []
     source = None
     manifests = {
+        "flat_nonlinear_auto_oscillator": (
+            AUTONOMOUS, "nonlinear_auto_oscillator.zarr/auto_oscillator_manifest.json"
+        ),
         "flat_nonlinear_dispersion": (ORBIT, "nonlinear_orbit.zarr/stages/stage_0000_orbit/manifest.json"),
         "flat_nonlinear_frequency_response": (DRIVEN, "nonlinear_frc.zarr/frc_manifest.json"),
     }
@@ -283,21 +327,22 @@ def check_run(root: Path) -> dict:
                    hill["source_orbit_stage_id"] == source["id"], "wrong Hill source identity")
             with spectra.open("rb") as stream:
                 payloads = [json.loads(row) for row in stream]
-            allowed = {HILL, PERIODIC} if source["executor"] == DRIVEN else {HILL}
+            allowed = {DRIVEN: {HILL, PERIODIC}, AUTONOMOUS: {DC_HILL}, ORBIT: {HILL}}[source["executor"]]
         elif stage["kind"] in manifests:
             _check(source is None, "ambiguous orbit stage")
             executor, suffix = manifests[stage["kind"]]
             manifest = directory / suffix
             document = _document(manifest)
             provenance = document["provenance"]
-            if executor == DRIVEN:
+            if executor in {DRIVEN, AUTONOMOUS}:
                 points = manifest.with_name("points.jsonl")
                 _check(document["state"] == "completed" and document["points"] == points.name and
-                       points.is_file() and not points.is_symlink(), "invalid driven branch layout")
+                       points.is_file() and not points.is_symlink(), "invalid orbit branch layout")
                 with points.open("rb") as stream:
                     indices = [json.loads(row)["index"] for row in stream]
-                _check(_uint(document["point_count"], "FRC point count") == len(indices) >= 2
-                       and indices == list(range(len(indices))), "incomplete driven branch")
+                valid_count = len(indices) >= 2 if executor == DRIVEN else len(indices) == 1 or len(indices) > 2
+                _check(_uint(document["point_count"], "orbit point count") == len(indices)
+                       and valid_count and indices == list(range(len(indices))), "incomplete orbit branch")
                 has_palc = document["point_count"] > 2
             source = {"executor": executor, "hash": hashlib.sha256(manifest.read_bytes()).hexdigest(),
                       "physics": provenance["resolved_physics_sha256"], "id": provenance["active_stage_id"]}

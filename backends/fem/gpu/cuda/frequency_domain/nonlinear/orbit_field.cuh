@@ -33,6 +33,7 @@ struct OrbitFieldView {
     const double *spin_weights_j_s;
     const double *reference_m_xyz;
     const double *reference_full_m_xyz;
+    const std::uint8_t *current_active_node_mask;
 
     const double *uniaxial_ku;
     const double *uniaxial_ku2;
@@ -48,6 +49,15 @@ struct OrbitFieldView {
     double uniaxial_axis[3];
     double cubic_axis1[3];
     double cubic_axis2[3];
+    // Shared spin axis: CPP spin polarization or SOT sigma.
+    double torque_axis_xyz[3];
+    double cpp_lambda;
+    double cpp_degree;
+    double cpp_epsilon_prime;
+    double cpp_thickness_m;
+    double sot_xi_dl;
+    double sot_xi_fl;
+    double sot_thickness_m;
 
     double gamma0_m_per_a_s;
     double uniform_ms_a_per_m;
@@ -96,6 +106,8 @@ enum OrbitFieldFlags : std::uint32_t {
     orbit_field_dc_torque = 1u << 5,
     orbit_field_periodic_cell = 1u << 6,
     orbit_field_periodic_demag = 1u << 7,
+    orbit_field_cpp_torque = 1u << 8,
+    orbit_field_sot_torque = 1u << 9,
 };
 
 static_assert(std::is_standard_layout_v<Complex64> && std::is_trivially_copyable_v<Complex64>);

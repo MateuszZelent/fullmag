@@ -1,7 +1,10 @@
 #include "fullmag_fem_autonomous_orbit.h"
 #include "orbit_phase_grid.hpp"
 
-#include "backend_handle.hpp"
+#include "nonlinear_execution.hpp"
+#if FULLMAG_FEM_NONLINEAR_CUDA
+#include "gpu/frequency_domain/nonlinear/harmonic_balance.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -9,6 +12,7 @@
 #include <cstdio>
 #include <exception>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -193,7 +197,7 @@ struct AcceptedPointWorkspace {
     const fullmag_fem_autonomous_orbit_request_v1 &request;
     fullmag_fem_autonomous_orbit_accepted_point_fn_v1 callback;
     void *callback_user_data;
-    const FemOrbitField &field;
+    const std::vector<std::size_t> &orbit_nodes;
     Context &context;
     bool single_point = false;
     std::vector<double> full_samples;
@@ -213,7 +217,7 @@ AutonomousOrbitBranchDecision stream_accepted_point(
     std::size_t error_capacity) noexcept {
     auto &workspace = *static_cast<AcceptedPointWorkspace *>(user_context);
     try {
-        const auto &orbit_nodes = workspace.field.orbit_nodes();
+        const auto &orbit_nodes = workspace.orbit_nodes;
         const auto node_count = static_cast<std::size_t>(workspace.request.node_count);
         const auto output_phases = static_cast<std::size_t>(workspace.request.output_phase_count);
         const auto size_limit = std::numeric_limits<std::size_t>::max();
@@ -348,12 +352,15 @@ fullmag_fem_autonomous_orbit_summary_v1 summarize(
 
 } // namespace
 
-int fullmag_fem_backend_trace_autonomous_orbit_v1(
+template <bool Device>
+static int trace_autonomous_orbit_impl(
     fullmag_fem_backend *handle,
     const fullmag_fem_autonomous_orbit_request_v1 *request,
     fullmag_fem_autonomous_orbit_accepted_point_fn_v1 on_accepted_point,
     void *callback_user_data,
-    fullmag_fem_autonomous_orbit_summary_v1 *summary) {
+    fullmag_fem_autonomous_orbit_summary_v1 *summary,
+    fullmag_fem_nonlinear_gpu_receipt_v1 *receipt,
+    fullmag_fem_nonlinear_gpu_poisson_v1 *poisson = nullptr) {
     if (handle == nullptr) {
         fullmag_fem_set_global_error("Autonomous FEM orbit requires a backend handle");
         return FULLMAG_FEM_ERR_INVALID;
@@ -404,7 +411,8 @@ int fullmag_fem_backend_trace_autonomous_orbit_v1(
             return FULLMAG_FEM_ERR_INTERRUPTED;
         }
 
-        FemOrbitField field(ctx);
+        nonlinear::abi::Execution<Device> execution(ctx);
+        auto &field = execution.field;
         std::string field_error;
         if (!field.prepare_autonomous(field_error)) {
             fullmag_fem_set_handle_error(handle, field_error);
@@ -468,8 +476,6 @@ int fullmag_fem_backend_trace_autonomous_orbit_v1(
             }
         }
 
-        OrbitFieldWorkspace field_workspace{field, {}, {}, {}};
-        TorqueWorkspace torque_workspace{field, {}};
         AutonomousOrbitProblem problem{};
         problem.spin_count = orbit_nodes.size();
         problem.seed_phase_count = request->seed_phase_count;
@@ -488,28 +494,44 @@ int fullmag_fem_backend_trace_autonomous_orbit_v1(
         std::copy_n(request->physics_fingerprint_sha256,
                     problem.physics_fingerprint.size(),
                     problem.physics_fingerprint.begin());
-        problem.field = {&field_workspace, evaluate_orbit_fields};
-        problem.torque = {&torque_workspace, evaluate_autonomous_torque};
+        std::optional<OrbitFieldWorkspace> field_workspace;
+        std::optional<TorqueWorkspace> torque_workspace;
+        if constexpr (!Device) {
+            field_workspace.emplace(OrbitFieldWorkspace{field, {}, {}, {}});
+            torque_workspace.emplace(TorqueWorkspace{field, {}});
+            problem.field = {&*field_workspace, evaluate_orbit_fields};
+            problem.torque = {&*torque_workspace, evaluate_autonomous_torque};
+        }
         // Fresh static FEM fields and DC torque have no inter-phase memory.
         problem.field_and_torque_are_phase_local = true;
         problem.interrupt_user_context = &ctx;
         problem.should_interrupt = interrupted;
 
         AcceptedPointWorkspace accepted_workspace{
-            *request, on_accepted_point, callback_user_data, field, ctx, false, {}, {}};
+            *request, on_accepted_point, callback_user_data, orbit_nodes, ctx, false, {}, {}};
         AutonomousOrbitBranchCallbacks callbacks{};
         callbacks.user_context = &accepted_workspace;
         callbacks.cancel_requested = cancel_branch;
         callbacks.on_certified_point = stream_accepted_point;
 
+        execution.prepared();
         if (request->max_branch_steps == 0u) {
             AutonomousOrbitResult orbit{};
             std::array<char, 1024> error{};
-            const auto status = solve_autonomous_orbit_at_current(
-                problem, first_seed_active.data(),
-                request->first_current_density_a_per_m2,
-                request->first_frequency_seed_rad_s,
-                &orbit, error.data(), error.size());
+            const auto status = [&] {
+#if FULLMAG_FEM_NONLINEAR_CUDA
+                if constexpr (Device) {
+                    return nonlinear::gpu::solve_autonomous_orbit_at_current(
+                        problem, first_seed_active.data(), request->first_current_density_a_per_m2,
+                        request->first_frequency_seed_rad_s, field, &orbit, error.data(), error.size());
+                } else
+#endif
+                {
+                    return fd::solve_autonomous_orbit_at_current(
+                        problem, first_seed_active.data(), request->first_current_density_a_per_m2,
+                        request->first_frequency_seed_rad_s, &orbit, error.data(), error.size());
+                }
+            }();
             if (ctx.interrupt.step_interrupted || poll_interrupt(ctx) ||
                 status == AutonomousOrbitStatus::cancelled) {
                 summary->branch_status = FULLMAG_FEM_AUTONOMOUS_ORBIT_BRANCH_CANCELLED;
@@ -561,6 +583,7 @@ int fullmag_fem_backend_trace_autonomous_orbit_v1(
             summary->last_accepted_arc_step = 0.0;
             summary->next_arc_step = 0.0;
             summary->cumulative_arclength = 0.0;
+            execution.finish(receipt, poisson);
             return FULLMAG_FEM_OK;
         }
 
@@ -569,16 +592,24 @@ int fullmag_fem_backend_trace_autonomous_orbit_v1(
         policy.min_arc_step = request->min_arc_step;
         policy.max_arc_step = request->max_arc_step;
         policy.max_steps = request->max_branch_steps;
-        const auto branch = continue_autonomous_current_branch(
-            problem,
-            first_seed_active.data(),
-            request->first_current_density_a_per_m2,
-            request->first_frequency_seed_rad_s,
-            second_seed_active.data(),
-            request->second_current_density_a_per_m2,
-            request->second_frequency_seed_rad_s,
-            policy,
-            callbacks);
+        const auto branch = [&] {
+#if FULLMAG_FEM_NONLINEAR_CUDA
+            if constexpr (Device) {
+                return nonlinear::gpu::continue_autonomous_current_branch(
+                    problem, first_seed_active.data(), request->first_current_density_a_per_m2,
+                    request->first_frequency_seed_rad_s, second_seed_active.data(),
+                    request->second_current_density_a_per_m2, request->second_frequency_seed_rad_s,
+                    policy, callbacks, field);
+            } else
+#endif
+            {
+                return fd::continue_autonomous_current_branch(
+                    problem, first_seed_active.data(), request->first_current_density_a_per_m2,
+                    request->first_frequency_seed_rad_s, second_seed_active.data(),
+                    request->second_current_density_a_per_m2, request->second_frequency_seed_rad_s,
+                    policy, callbacks);
+            }
+        }();
         *summary = summarize(branch);
         if (ctx.interrupt.step_interrupted || poll_interrupt(ctx) ||
             branch.status == AutonomousOrbitBranchStatus::cancelled) {
@@ -588,6 +619,7 @@ int fullmag_fem_backend_trace_autonomous_orbit_v1(
             return FULLMAG_FEM_ERR_INTERRUPTED;
         }
         if (branch.status == AutonomousOrbitBranchStatus::completed) {
+            execution.finish(receipt, poisson);
             return FULLMAG_FEM_OK;
         }
         const char *message = branch.message[0] == '\0'
@@ -606,8 +638,46 @@ int fullmag_fem_backend_trace_autonomous_orbit_v1(
         return FULLMAG_FEM_ERR_INTERNAL;
     }
 #else
+    (void)receipt;
+    (void)poisson;
     fullmag_fem_set_handle_error(handle,
         "Autonomous FEM orbit requires native MFEM and real PETSc/SLEPc");
     return FULLMAG_FEM_ERR_UNAVAILABLE;
 #endif
+}
+
+int fullmag_fem_backend_trace_autonomous_orbit_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_autonomous_orbit_request_v1 *request,
+    fullmag_fem_autonomous_orbit_accepted_point_fn_v1 on_accepted_point,
+    void *callback_user_data,
+    fullmag_fem_autonomous_orbit_summary_v1 *summary) {
+    return trace_autonomous_orbit_impl<false>(
+        handle, request, on_accepted_point, callback_user_data, summary, nullptr);
+}
+
+int fullmag_fem_backend_trace_autonomous_orbit_gpu_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_autonomous_orbit_request_v1 *request,
+    fullmag_fem_autonomous_orbit_accepted_point_fn_v1 on_accepted_point,
+    void *callback_user_data,
+    fullmag_fem_autonomous_orbit_summary_v1 *summary,
+    fullmag_fem_nonlinear_gpu_receipt_v1 *receipt) {
+    fullmag_fem_nonlinear_gpu_poisson_v1 poisson{};
+    return fullmag_fem_backend_trace_autonomous_orbit_gpu_v2(
+        handle, request, on_accepted_point, callback_user_data, summary, receipt, &poisson);
+}
+
+int fullmag_fem_backend_trace_autonomous_orbit_gpu_v2(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_autonomous_orbit_request_v1 *request,
+    fullmag_fem_autonomous_orbit_accepted_point_fn_v1 on_accepted_point,
+    void *callback_user_data,
+    fullmag_fem_autonomous_orbit_summary_v1 *summary,
+    fullmag_fem_nonlinear_gpu_receipt_v1 *receipt,
+    fullmag_fem_nonlinear_gpu_poisson_v1 *poisson) {
+    return fullmag::fem::nonlinear::abi::invoke_gpu(handle, receipt, poisson, [&](auto device) {
+        return trace_autonomous_orbit_impl<decltype(device)::value>(
+            handle, request, on_accepted_point, callback_user_data, summary, receipt, poisson);
+    });
 }

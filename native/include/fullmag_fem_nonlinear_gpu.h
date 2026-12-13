@@ -125,6 +125,15 @@ FULLMAG_FEM_API int fullmag_fem_backend_trace_driven_orbit_gpu_v2(
     fullmag_fem_nonlinear_gpu_receipt_v1 *receipt,
     fullmag_fem_nonlinear_gpu_poisson_v1 *poisson);
 
+FULLMAG_FEM_API int fullmag_fem_backend_trace_autonomous_orbit_gpu_v2(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_autonomous_orbit_request_v1 *request,
+    fullmag_fem_autonomous_orbit_accepted_point_fn_v1 on_accepted_point,
+    void *callback_user_data,
+    fullmag_fem_autonomous_orbit_summary_v1 *summary,
+    fullmag_fem_nonlinear_gpu_receipt_v1 *receipt,
+    fullmag_fem_nonlinear_gpu_poisson_v1 *poisson);
+
 FULLMAG_FEM_API int fullmag_fem_backend_solve_floquet_hill_gpu_v2(
     fullmag_fem_backend *handle,
     const fullmag_fem_floquet_hill_request_v1 *request,

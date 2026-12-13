@@ -303,13 +303,9 @@ __global__ void evaluate_batch_kernel(
         const std::uint64_t spin = linear % view.spin_count;
         evaluate_spin_field(view, m, phase, phases, spin, h + 3u * linear);
         if (tau != nullptr) {
-            const std::uint64_t out = 3u * linear;
-            tau[out] = 0.0;
-            tau[out + 1u] = 0.0;
-            tau[out + 2u] = 0.0;
+            evaluate_orbit_torque_spin(view, m, phase, phases, spin, current, tau + 3u * linear);
         }
     }
-    (void)current;
 }
 
 __global__ void evaluate_jvp_batch_kernel(
@@ -333,13 +329,82 @@ __global__ void evaluate_jvp_batch_kernel(
         const std::uint64_t phase = linear / (view.spin_count * directions);
         evaluate_spin_jvp(view, m, dm, phase, phases, direction, directions, spin, dh + 3u * linear);
         if (dtau != nullptr) {
-            const std::uint64_t out = 3u * linear;
-            dtau[out] = 0.0;
-            dtau[out + 1u] = 0.0;
-            dtau[out + 2u] = 0.0;
+            evaluate_orbit_torque_jvp_spin(
+                view, m, dm, phase, phases, direction, directions, spin, current, dtau + 3u * linear);
         }
     }
-    (void)current;
+}
+
+__device__ __forceinline__ void torque_cross(const double *a, const double *b, double *out)
+{
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+// Gilbert-converted torque in the same basis for the value and its JVP.
+// Only the CPP efficiency depends on m. The current is fixed in the JVP.
+template <bool Derivative>
+__device__ __forceinline__ void evaluate_current_torque(
+    const OrbitFieldView &view, std::uint64_t spin, const double *m, const double *dm,
+    double current, double *out)
+{
+    out[0] = out[1] = out[2] = 0.0;
+    if ((view.flags & orbit_field_dc_torque) == 0u) return;
+    const auto node = view.spin_to_node[spin];
+    if ((view.magnetic_node_mask && !view.magnetic_node_mask[node]) ||
+        (view.current_active_node_mask && !view.current_active_node_mask[node])) return;
+
+    const double ms = nodal_or_uniform(view.saturation_magnetisation, node, view.uniform_ms_a_per_m);
+    const double alpha = nodal_or_uniform(view.gilbert_damping, node, view.uniform_alpha);
+    if (!(ms > 0.0)) return;
+    const double *axis = view.torque_axis_xyz;
+    double single[3], twice[3];
+    torque_cross(m, axis, single);
+    torque_cross(m, single, twice);
+
+    constexpr double hbar = 1.054571817e-34;
+    constexpr double electron_charge = 1.602176634e-19;
+    const double inv_gilbert = 1.0 / (1.0 + alpha * alpha);
+    double dl, fl;
+    double d_dl = 0.0, d_fl = 0.0;
+    if ((view.flags & orbit_field_cpp_torque) != 0u) {
+        const double lambda_sq = view.cpp_lambda * view.cpp_lambda;
+        const double projection = m[0] * axis[0] + m[1] * axis[1] + m[2] * axis[2];
+        const double denominator = lambda_sq + 1.0 + (lambda_sq - 1.0) * projection;
+        const double efficiency = view.cpp_degree * lambda_sq / denominator;
+        const double prefactor = current * hbar * view.gamma0_m_per_a_s /
+            (electron_charge * kMu0 * ms * view.cpp_thickness_m);
+        dl = prefactor * (efficiency + alpha * view.cpp_epsilon_prime) * inv_gilbert;
+        fl = prefactor * (view.cpp_epsilon_prime - alpha * efficiency) * inv_gilbert;
+        if constexpr (Derivative) {
+            const double dprojection = dm[0] * axis[0] + dm[1] * axis[1] + dm[2] * axis[2];
+            const double d_efficiency = -efficiency * (lambda_sq - 1.0) * dprojection / denominator;
+            d_dl = prefactor * d_efficiency * inv_gilbert;
+            d_fl = -alpha * d_dl;
+        }
+    } else if ((view.flags & orbit_field_sot_torque) != 0u) {
+        const double omega_base = (view.gamma0_m_per_a_s / kMu0) * hbar * current /
+            (2.0 * electron_charge * ms * view.sot_thickness_m);
+        const double omega_dl = omega_base * view.sot_xi_dl;
+        const double omega_fl = omega_base * view.sot_xi_fl;
+        dl = -(omega_dl - alpha * omega_fl) * inv_gilbert;
+        fl = (omega_fl + alpha * omega_dl) * inv_gilbert;
+    } else {
+        return;
+    }
+    if constexpr (Derivative) {
+        double d_single[3], left[3], right[3];
+        torque_cross(dm, axis, d_single);
+        torque_cross(dm, single, left);
+        torque_cross(m, d_single, right);
+        for (unsigned c = 0; c < 3u; ++c) {
+            out[c] = d_dl * twice[c] + dl * (left[c] + right[c]) +
+                     d_fl * single[c] + fl * d_single[c];
+        }
+    } else {
+        for (unsigned c = 0; c < 3u; ++c) out[c] = dl * twice[c] + fl * single[c];
+    }
 }
 
 } // namespace
@@ -356,12 +421,16 @@ __device__ void evaluate_orbit_field_spin(
 }
 
 __device__ void evaluate_orbit_torque_spin(
-    const OrbitFieldView &, const double *, std::uint64_t, std::uint64_t,
-    std::uint64_t, double, double *tau_xyz)
+    const OrbitFieldView &view,
+    const double *m_aos,
+    std::uint64_t phase,
+    std::uint64_t,
+    std::uint64_t spin,
+    double current_density_a_per_m2,
+    double *tau_xyz)
 {
-    tau_xyz[0] = 0.0;
-    tau_xyz[1] = 0.0;
-    tau_xyz[2] = 0.0;
+    const double *m = m_aos + 3u * (phase * view.spin_count + spin);
+    evaluate_current_torque<false>(view, spin, m, nullptr, current_density_a_per_m2, tau_xyz);
 }
 
 __device__ void evaluate_orbit_field_jvp_spin(
@@ -380,13 +449,20 @@ __device__ void evaluate_orbit_field_jvp_spin(
 }
 
 __device__ void evaluate_orbit_torque_jvp_spin(
-    const OrbitFieldView &, const double *, const double *, std::uint64_t,
-    std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, double,
+    const OrbitFieldView &view,
+    const double *m_aos,
+    const double *dm_aos,
+    std::uint64_t phase,
+    std::uint64_t,
+    std::uint64_t direction,
+    std::uint64_t directions,
+    std::uint64_t spin,
+    double current_density_a_per_m2,
     double *dtau_xyz)
 {
-    dtau_xyz[0] = 0.0;
-    dtau_xyz[1] = 0.0;
-    dtau_xyz[2] = 0.0;
+    const double *m = m_aos + 3u * (phase * view.spin_count + spin);
+    const double *dm = dm_aos + 3u * ((phase * directions + direction) * view.spin_count + spin);
+    evaluate_current_torque<true>(view, spin, m, dm, current_density_a_per_m2, dtau_xyz);
 }
 
 void orbit_field_launch_batch(

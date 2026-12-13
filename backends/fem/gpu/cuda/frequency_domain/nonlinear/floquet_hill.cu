@@ -102,41 +102,45 @@ bool validate_problem(const FloquetHillProblem &problem, const OrbitField &field
         error = "GPU Floquet-Hill cannot ignore a nonzero periodic-cell Q request";
         return false;
     }
-    if (problem.orbit_kind != FloquetHillOrbitKind::conservative_2a &&
-        problem.orbit_kind != FloquetHillOrbitKind::driven_2b) {
-        error = "GPU Floquet-Hill orbit kind must be conservative 2A or phase-locked 2B";
+    const bool conservative = problem.orbit_kind == FloquetHillOrbitKind::conservative_2a;
+    const bool driven = problem.orbit_kind == FloquetHillOrbitKind::driven_2b;
+    const bool autonomous = problem.orbit_kind == FloquetHillOrbitKind::auto_oscillator_2c;
+    if (!conservative && !driven && !autonomous) {
+        error = "GPU Floquet-Hill orbit kind must be conservative 2A, phase-locked 2B, or autonomous 2C";
         return false;
     }
     if (problem.periodic_cell_bloch &&
-        (problem.orbit_kind != FloquetHillOrbitKind::driven_2b ||
+        (!driven ||
          !field.has_periodic_cell() ||
          !field.periodic_cell_q_matches(problem.periodic_cell_modulation_q_xyz_rad_per_m.data()))) {
         error = "GPU periodic-cell 2B requires an OrbitField prepared for the same signed Q vector";
         return false;
     }
-    const bool conservative = problem.orbit_kind == FloquetHillOrbitKind::conservative_2a;
     if (problem.affine_2a_field && (!conservative || problem.periodic_cell_bloch)) {
         error = "the affine-field declaration applies only to finite conservative 2A";
         return false;
     }
-    if ((problem.orbit_kind == FloquetHillOrbitKind::conservative_2a &&
-         (problem.current_density_a_per_m2 != 0.0 ||
-          std::any_of(problem.alpha_by_spin, problem.alpha_by_spin + problem.spin_count,
-                      [](double alpha) { return alpha != 0.0; }))) ||
-        (problem.orbit_kind == FloquetHillOrbitKind::driven_2b &&
-         (!std::isfinite(problem.current_density_a_per_m2) ||
-          problem.current_density_a_per_m2 != 0.0 ||
-          std::none_of(problem.alpha_by_spin, problem.alpha_by_spin + problem.spin_count,
-                       [](double alpha) { return alpha > 0.0; })))) {
+    // The prepared current identifies the branch sign. Each accepted PALC
+    // point supplies its own magnitude for both LLGS and its fixed-J JVP.
+    const double current = problem.current_density_a_per_m2;
+    const double anchor_current = field.autonomous_reference_current_a_per_m2();
+    if ((!autonomous && current != 0.0) ||
+        (conservative && std::any_of(problem.alpha_by_spin, problem.alpha_by_spin + problem.spin_count,
+                                     [](double alpha) { return alpha != 0.0; })) ||
+        (driven && std::none_of(problem.alpha_by_spin, problem.alpha_by_spin + problem.spin_count,
+                                [](double alpha) { return alpha > 0.0; })) ||
+        (autonomous && (!std::isfinite(current) || current == 0.0 || field.has_periodic_cell() ||
+                        !std::isfinite(anchor_current) || anchor_current == 0.0 ||
+                        std::signbit(current) != std::signbit(anchor_current)))) {
         error = "GPU Floquet-Hill lane has incompatible damping or current parameters";
         return false;
     }
-    if (conservative &&
+    if (!driven &&
         (std::any_of(problem.drive_cos_a_per_m_xyz.begin(),
                      problem.drive_cos_a_per_m_xyz.end(), [](double value) { return value != 0.0; }) ||
          std::any_of(problem.drive_sin_a_per_m_xyz.begin(),
                      problem.drive_sin_a_per_m_xyz.end(), [](double value) { return value != 0.0; }))) {
-        error = "conservative GPU Floquet-Hill requires exactly zero RF quadratures";
+        error = "autonomous GPU Floquet-Hill requires exactly zero RF quadratures";
         return false;
     }
     if (!std::all_of(problem.drive_cos_a_per_m_xyz.begin(),
@@ -174,6 +178,7 @@ bool validate_problem(const FloquetHillProblem &problem, const OrbitField &field
         }
     }
     bool has_positive_damping = false;
+    bool has_zero_damping = false;
     for (std::size_t spin = 0u; spin < problem.spin_count; ++spin) {
         const double alpha = problem.alpha_by_spin[spin];
         if (!std::isfinite(alpha) || alpha < 0.0) {
@@ -181,10 +186,27 @@ bool validate_problem(const FloquetHillProblem &problem, const OrbitField &field
             return false;
         }
         has_positive_damping = has_positive_damping || alpha > 0.0;
+        has_zero_damping = has_zero_damping || alpha == 0.0;
     }
-    if (problem.orbit_kind == FloquetHillOrbitKind::driven_2b && !has_positive_damping) {
+    if (driven && !has_positive_damping) {
         error = "phase-locked GPU 2B Floquet-Hill requires positive damping on an active spin";
         return false;
+    }
+    if (autonomous) {
+        const auto &bound_alpha = field.alpha_by_spin();
+        if (has_zero_damping || bound_alpha.size() != problem.spin_count) {
+            error = "autonomous GPU 2C Floquet-Hill requires positive damping on every prepared spin";
+            return false;
+        }
+        for (std::size_t spin = 0u; spin < problem.spin_count; ++spin) {
+            const double scale = std::max({1.0, std::abs(bound_alpha[spin]),
+                                           std::abs(problem.alpha_by_spin[spin])});
+            if (std::abs(bound_alpha[spin] - problem.alpha_by_spin[spin]) >
+                64.0 * std::numeric_limits<double>::epsilon() * scale) {
+                error = "autonomous GPU 2C damping differs from the prepared OrbitField";
+                return false;
+            }
+        }
     }
 
     if (problem.hill_harmonics > (std::numeric_limits<std::size_t>::max() - 3u) / 2u) {
@@ -706,7 +728,7 @@ __global__ void phase_residual_kernel(
     diagnostics[0] = band_loss;
     diagnostics[1] = vector_norm > 0.0 ? action_norm / vector_norm / omega : INFINITY;
     diagnostics[2] = vector_norm;
-    diagnostics[3] = action_norm;
+    diagnostics[3] = vector_norm > 0.0 ? action_norm / vector_norm : INFINITY;
 }
 
 __global__ void form_reflector_kernel(
@@ -864,6 +886,84 @@ __global__ void form_isolated_phase_residual_kernel(
     residual[row] = c_sub(action[row], c_mul(eigenvalue, phase_vector[row]));
 }
 
+// Form the vector difference directly. 1 - |<u,v>|^2 loses the angle
+// between almost parallel directions at the scale of sqrt(epsilon).
+__global__ void phase_projection_residual_kernel(
+    unsigned long long *counter, Complex64 *phase, const Complex64 *mode,
+    std::size_t dimension, Complex64 coefficient)
+{
+    mark_kernel(counter);
+    const auto row = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row < dimension) phase[row] = c_sub(phase[row], c_mul(coefficient, mode[row]));
+}
+
+// An approximate tangent must not be imposed as an invariant block. When
+// the truncation defect is visible, identify the simple phase eigenline in
+// the unmodified matrix before ranking any transverse modes.
+bool resolve_physical_phase(
+    Workspace &workspace, const FloquetHillProblem &problem,
+    const std::vector<Complex64> &roots, const std::vector<std::size_t> &centered,
+    Buffer<Complex64> &tangent, double tangent_norm, const Complex64 *vectors,
+    std::complex<double> &phase_mu, std::string &error)
+{
+    const std::size_t dimension = roots.size();
+    std::size_t chosen = dimension;
+    const double radius = kSpectralTolerance * problem.angular_frequency_rad_s;
+    for (std::size_t i = 0u; i < dimension; ++i) {
+        const double magnitude = std::hypot(roots[i].real, roots[i].imag);
+        if (!std::isfinite(magnitude)) {
+            error = "GPU 2C spectrum contains a nonfinite root";
+            return false;
+        }
+        if (magnitude > radius) continue;
+        if (chosen != dimension) {
+            error = "GPU 2C phase multiplicity unresolved for a non-exact tangent";
+            return false;
+        }
+        chosen = i;
+    }
+    if (chosen == dimension || !finite_positive(tangent_norm) ||
+        std::find(centered.begin(), centered.end(), chosen) == centered.end()) {
+        error = "GPU 2C has no resolved central phase eigenpair in the original matrix";
+        return false;
+    }
+    const int n = static_cast<int>(dimension);
+    const Complex64 *mode = vectors + chosen * dimension;
+    const auto *v = reinterpret_cast<const cuDoubleComplex *>(mode);
+    double norm = 0.0;
+    cuDoubleComplex product{};
+    check_blas(cublasDznrm2(workspace.blas(), n, v, 1, &norm),
+               "measure non-deflated phase eigenvector");
+    check_blas(cublasZdotc(workspace.blas(), n, v, 1,
+        reinterpret_cast<const cuDoubleComplex *>(tangent.data()), 1, &product),
+        "project the physical tangent onto the resolved phase direction");
+    const double energy = norm * norm;
+    if (!finite_positive(energy)) {
+        error = "GPU 2C phase eigenvector has zero or invalid norm";
+        return false;
+    }
+    phase_projection_residual_kernel<<<static_cast<unsigned>((dimension + 255u) / 256u),
+        256u, 0u, workspace.stream()>>>(
+            workspace.counter(), tangent.data(), mode, dimension,
+            {cuCreal(product) / energy, cuCimag(product) / energy});
+    workspace.launched("GPU 2C phase projection residual");
+    double defect = 0.0;
+    check_blas(cublasDznrm2(workspace.blas(), n,
+        reinterpret_cast<const cuDoubleComplex *>(tangent.data()), 1, &defect),
+        "measure phase direction outside the neutral eigenspace");
+    const double tolerance = std::min(kSpectralTolerance, problem.hill_residual_rtol);
+    if (!(defect / tangent_norm <= tolerance)) {
+        char diagnostic[192]{};
+        std::snprintf(diagnostic, sizeof(diagnostic),
+            "GPU 2C neutral eigenvector disagrees with the physical tangent: %.6e > %.6e",
+            defect / tangent_norm, tolerance);
+        error = diagnostic;
+        return false;
+    }
+    phase_mu = {roots[chosen].real, roots[chosen].imag};
+    return true;
+}
+
 using HostComplex = std::complex<double>;
 using HostCandidate = HillHostCandidate;
 using GpuSpectrum = HillSpectrum;
@@ -980,7 +1080,7 @@ double replica_shift_error(const GpuSpectrum &spectrum,
     return std::max(plus, minus);
 }
 
-std::vector<std::size_t> periodic_cluster_indices(
+std::vector<std::size_t> spectral_cluster_indices(
     const GpuSpectrum &spectrum, const HostCandidate &center, double omega)
 {
     std::vector<std::size_t> indices;
@@ -1050,6 +1150,84 @@ double periodic_degenerate_cluster_mismatch(
     return spectral::basis_invariant_subspace_mismatch(left, right);
 }
 
+// Compare finite-sample multiplicities in a common temporal gauge. Two
+// different high exchange frequencies can fold to the same exponent. Their
+// Fourier supports may be thousands of periods apart; preserve this distance
+// algebraically without allocating rows for all intervening zero coefficients.
+double finite_eigenspace_mismatch(
+    const GpuSpectrum &coarse, const std::vector<std::size_t> &left,
+    const GpuSpectrum &refined, const std::vector<std::size_t> &right,
+    double omega)
+{
+    if (left.empty() || left.size() != right.size() || coarse.dof != refined.dof ||
+        !coarse.dof || !(omega > 0) || !std::isfinite(omega)) return 1.0;
+    if (left.size() == 1) return 0.0;
+    struct Band {
+        long long start;
+        const std::vector<HostComplex> *vector;
+        bool refined;
+        std::size_t offset = 0;
+    };
+    std::vector<Band> bands;
+    const auto reference = coarse.unique_candidates.at(left.front()).raw_mu.imag();
+    const auto collect = [&](const GpuSpectrum &spectrum,
+                             const std::vector<std::size_t> &indices, bool is_refined) {
+        const auto size = checked_product(spectrum.dof, 2 * spectrum.harmonics + 1);
+        for (const auto i : indices) {
+            const auto &candidate = spectrum.unique_candidates.at(i);
+            const double shift = std::round((candidate.raw_mu.imag() - reference) / omega);
+            // Reject unresolved integer shifts before converting to an index.
+            if (!(std::abs(shift) < 0x1p52) || candidate.vector.size() != size) return false;
+            bands.push_back({static_cast<long long>(shift) - static_cast<long long>(spectrum.harmonics),
+                             &candidate.vector, is_refined});
+        }
+        return true;
+    };
+    if (!collect(coarse, left, false) || !collect(refined, right, true)) return 1.0;
+    std::sort(bands.begin(), bands.end(), [](const Band &a, const Band &b) { return a.start < b.start; });
+    long long end = bands.front().start;
+    std::size_t blocks = 0;
+    for (auto &band : bands) {
+        const auto overlap = static_cast<std::size_t>(std::max(0LL, end - band.start));
+        band.offset = blocks - overlap;
+        const auto width = band.vector->size() / coarse.dof;
+        blocks = std::max(blocks, band.offset + width);
+        end = std::max(end, band.start + static_cast<long long>(width));
+    }
+    const auto dimension = checked_product(blocks, coarse.dof);
+    const auto bytes = checked_product(checked_product(dimension, left.size()), sizeof(HostComplex));
+    // Include both bases and their two orthonormal copies.
+    if (bytes > kHostCertificateByteLimit / 4)
+        throw std::length_error("aligned finite Hill cluster exceeds the 256 MiB host certification bound");
+    std::vector<std::vector<HostComplex>> a, b;
+    for (const auto &band : bands) {
+        auto &basis = band.refined ? b : a;
+        auto &column = basis.emplace_back(dimension);
+        std::copy(band.vector->begin(), band.vector->end(), column.data() + band.offset * coarse.dof);
+    }
+    return spectral::basis_invariant_subspace_mismatch(a, b);
+}
+
+// A request can end inside a multiplet. Keep all centered members for
+// certification and reuse the projection cost for the selected rows.
+struct LeadingCluster {
+    std::vector<std::size_t> members;
+    std::vector<std::size_t> rows;
+};
+
+std::vector<LeadingCluster> leading_clusters(const GpuSpectrum &spectrum, std::size_t count, double omega)
+{
+    std::vector<LeadingCluster> groups;
+    for (std::size_t i = 0; i < count; ++i) {
+        auto members = spectral_cluster_indices(spectrum, spectrum.unique_candidates[i], omega);
+        auto it = std::find_if(groups.begin(), groups.end(),
+            [&](const LeadingCluster &g) { return g.members == members; });
+        if (it == groups.end()) groups.push_back({std::move(members), {i}});
+        else it->rows.push_back(i);
+    }
+    return groups;
+}
+
 std::vector<std::size_t> minimum_cost_matching(
     const GpuSpectrum &coarse, const GpuSpectrum &refined,
     std::size_t count, double omega, double &maximum_error)
@@ -1057,26 +1235,24 @@ std::vector<std::size_t> minimum_cost_matching(
     maximum_error = 0.0;
     if (coarse.unique_candidates.size() < count ||
         refined.unique_candidates.size() < count || count == 0u) return {};
-    std::vector<double> cost(count * count);
-    for (std::size_t i = 0u; i < count; ++i) {
-        for (std::size_t j = 0u; j < count; ++j) {
-            cost[i * count + j] = floquet_distance(
-                coarse.unique_candidates[i].principal_mu,
-                refined.unique_candidates[j].principal_mu, omega) / omega;
-        }
-    }
-    std::vector<double> subspace_cost(count * count, 0.0);
-    if (coarse.periodic_cell_bloch && refined.periodic_cell_bloch) {
-        std::vector<std::vector<std::size_t>> left_groups(count), right_groups(count);
-        for (std::size_t i = 0u; i < count; ++i) {
-            left_groups[i] = periodic_cluster_indices(coarse, coarse.unique_candidates[i], omega);
-            right_groups[i] = periodic_cluster_indices(refined, refined.unique_candidates[i], omega);
-        }
-        for (std::size_t i = 0u; i < count; ++i) {
-            for (std::size_t j = 0u; j < count; ++j) {
-                subspace_cost[i * count + j] = periodic_degenerate_cluster_mismatch(
-                    coarse, left_groups[i], refined, right_groups[j], omega);
-                cost[i * count + j] += subspace_cost[i * count + j];
+    if (!(omega > 0) || !std::isfinite(omega) ||
+        coarse.periodic_cell_bloch != refined.periodic_cell_bloch) return {};
+    std::vector<double> cost(checked_product(count, count));
+    std::vector<double> refinement(cost.size());
+    const auto left = leading_clusters(coarse, count, omega);
+    const auto right = leading_clusters(refined, count, omega);
+    for (const auto &a : left) {
+        for (const auto &b : right) {
+            const double mismatch = coarse.periodic_cell_bloch
+                ? periodic_degenerate_cluster_mismatch(coarse, a.members, refined, b.members, omega)
+                : finite_eigenspace_mismatch(coarse, a.members, refined, b.members, omega);
+            for (const std::size_t i : a.rows) {
+                for (const std::size_t j : b.rows) {
+                    const double distance = floquet_distance(coarse.unique_candidates[i].principal_mu,
+                        refined.unique_candidates[j].principal_mu, omega) / omega;
+                    cost[i * count + j] = distance + mismatch;
+                    refinement[i * count + j] = std::max(distance, mismatch);
+                }
             }
         }
     }
@@ -1129,25 +1305,7 @@ std::vector<std::size_t> minimum_cost_matching(
         const std::size_t row = row_at_column[column];
         if (row == 0u || row > count || matching[row - 1u] != count) return {};
         matching[row - 1u] = column - 1u;
-        maximum_error = std::max(maximum_error,
-            cost[(row - 1u) * count + column - 1u] -
-            subspace_cost[(row - 1u) * count + column - 1u]);
-    }
-    if (coarse.periodic_cell_bloch && refined.periodic_cell_bloch) {
-        std::vector<std::pair<std::vector<std::size_t>, std::vector<std::size_t>>> compared;
-        for (std::size_t i = 0u; i < count; ++i) {
-            const auto left = periodic_cluster_indices(
-                coarse, coarse.unique_candidates[i], omega);
-            const auto right = periodic_cluster_indices(
-                refined, refined.unique_candidates[matching[i]], omega);
-            const auto already = std::find_if(compared.begin(), compared.end(), [&](const auto &entry) {
-                return entry.first == left && entry.second == right;
-            });
-            if (already != compared.end()) continue;
-            compared.emplace_back(left, right);
-            maximum_error = std::max(maximum_error,
-                periodic_degenerate_cluster_mismatch(coarse, left, refined, right, omega));
-        }
+        maximum_error = std::max(maximum_error, refinement[(row - 1u) * count + column - 1u]);
     }
     return matching;
 }
@@ -1190,7 +1348,8 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
     Buffer<Complex64> reflector;
     Buffer<Complex64> isolated_matrix;
     bool isolated = false;
-    HostComplex isolated_eigenvalue{};
+    Buffer<Complex64> unresolved_phase;
+    HostComplex phase_eigenvalue{};
     std::vector<HostComplex> isolated_phase_vector;
     double isolated_phase_relative_residual = INFINITY;
     double phase_diag[4] = {INFINITY, INFINITY, 0.0, INFINITY};
@@ -1284,7 +1443,7 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
             workspace.launched("GPU Floquet phase block isolation");
             Complex64 diagonal{};
             isolated_matrix.download(&diagonal, 1u);
-            isolated_eigenvalue = {diagonal.real, diagonal.imag};
+            phase_eigenvalue = {diagonal.real, diagonal.imag};
             Buffer<Complex64> phase_mode_device(workspace, dimension);
             phase_eigenvector_kernel<<<blocks, 256u, 0u, workspace.stream()>>>(
                 workspace.counter(), reflector.data(), dimension, phase_mode_device.data());
@@ -1298,7 +1457,7 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
                 "apply original GPU Hill matrix to isolated phase eigenvector");
             form_isolated_phase_residual_kernel<<<blocks, 256u, 0u, workspace.stream()>>>(
                 workspace.counter(), phase_mode_action.data(), phase_mode_device.data(),
-                dimension, {isolated_eigenvalue.real(), isolated_eigenvalue.imag()},
+                dimension, {phase_eigenvalue.real(), phase_eigenvalue.imag()},
                 phase_eigen_residual.data());
             workspace.launched("form_isolated_phase_residual_kernel");
             double exact_phase_residual = 0.0;
@@ -1310,7 +1469,7 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
                 reinterpret_cast<const cuDoubleComplex *>(phase_mode_device.data()), 1,
                 &isolated_vector_norm), "measure isolated phase vector norm");
             exact_phase_residual /= fmax(matrix_norm * isolated_vector_norm +
-                hypot(isolated_eigenvalue.real(), isolated_eigenvalue.imag()) * isolated_vector_norm,
+                hypot(phase_eigenvalue.real(), phase_eigenvalue.imag()) * isolated_vector_norm,
                 DBL_MIN);
             isolated_phase_relative_residual = exact_phase_residual;
             if (std::isfinite(exact_phase_residual) &&
@@ -1325,9 +1484,16 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
                 isolated = false;
                 isolated_matrix = Buffer<Complex64>();
                 reflector = Buffer<Complex64>();
+                if (problem.orbit_kind == FloquetHillOrbitKind::auto_oscillator_2c) {
+                    error = "GPU 2C failed to recover the phase line in the original matrix";
+                    status = FloquetHillStatus::residual_rejected;
+                    return false;
+                }
                 isolated_phase_vector.clear();
             }
         }
+        if (!isolated && problem.orbit_kind == FloquetHillOrbitKind::auto_oscillator_2c)
+            unresolved_phase = std::move(phase_vector);
     }
 
     Buffer<Complex64> *matrix_to_solve = isolated ? &isolated_matrix : &original_matrix;
@@ -1387,6 +1553,13 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
             }
         }
     }
+    if (!isolated && problem.orbit_kind == FloquetHillOrbitKind::auto_oscillator_2c &&
+        !resolve_physical_phase(workspace, problem, host_eigenvalues, centered_indices,
+                                unresolved_phase, phase_diag[2], eigenvectors.data(),
+                                phase_eigenvalue, error)) {
+        status = FloquetHillStatus::convergence_rejected;
+        return false;
+    }
     std::sort(valid_indices.begin(), valid_indices.end(), [&](std::size_t a, std::size_t b) {
         return host_eigenvalues[a].imag < host_eigenvalues[b].imag;
     });
@@ -1427,10 +1600,25 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
     spectrum.dof = dof;
     spectrum.harmonics = harmonics;
     spectrum.periodic_cell_bloch = problem.periodic_cell_bloch;
+    const double phase_root_tolerance =
+        kSpectralTolerance * problem.angular_frequency_rad_s;
+    for (const std::size_t index : valid_indices) {
+        const Complex64 value = host_eigenvalues[index];
+        if (std::hypot(value.real, value.imag) <= phase_root_tolerance)
+            ++spectrum.phase_root_count;
+    }
     spectrum.phase_band_loss = phase_diag[0];
     spectrum.phase_residual = phase_diag[1];
     spectrum.phase_isolated = isolated;
-    spectrum.phase_eigenvalue = isolated_eigenvalue;
+    spectrum.phase_eigenvalue = phase_eigenvalue;
+    if (problem.orbit_kind == FloquetHillOrbitKind::auto_oscillator_2c) {
+        const auto rho = std::exp(kTwoPi * spectrum.phase_eigenvalue / problem.angular_frequency_rad_s);
+        if (!(std::abs(rho - HostComplex{1.0, 0.0}) <= problem.goldstone_multiplier_tol)) {
+            error = "GPU 2C physical phase eigenpair is outside the Goldstone tolerance";
+            status = FloquetHillStatus::convergence_rejected;
+            return false;
+        }
+    }
     for (std::size_t candidate_index = 0u; candidate_index < selected_indices.size();
          ++candidate_index) {
         const std::size_t eig_index = static_cast<std::size_t>(selected_indices[candidate_index]);
@@ -1453,7 +1641,7 @@ bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
     }
     if (isolated && !isolated_phase_vector.empty()) {
         HostCandidate phase;
-        phase.raw_mu = isolated_eigenvalue;
+        phase.raw_mu = phase_eigenvalue;
         phase.principal_mu = canonical_exponent(phase.raw_mu,
                                                  problem.angular_frequency_rad_s);
         phase.relative_residual = isolated_phase_relative_residual;
@@ -1587,6 +1775,10 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
     *out_result = {};
     if (error_message != nullptr && error_capacity != 0u) error_message[0] = '\0';
     Workspace &workspace = field.workspace();
+    const bool conservative_2a = problem.orbit_kind == FloquetHillOrbitKind::conservative_2a;
+    const bool driven_2b = problem.orbit_kind == FloquetHillOrbitKind::driven_2b;
+    const bool autonomous_2c = problem.orbit_kind == FloquetHillOrbitKind::auto_oscillator_2c;
+    const bool autonomous = conservative_2a || autonomous_2c;
     auto interrupted = [&]() noexcept {
         return problem.should_interrupt != nullptr &&
             problem.should_interrupt(problem.interrupt_user_context);
@@ -1626,6 +1818,7 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
         base_estimate.add<double>(dimensions.phases);
         base_estimate.add<Complex64>(coefficient_values);
         base_estimate.add<double>(checked_product(frame_values, 5u));
+        if (autonomous_2c) base_estimate.add<double>(frame_values);
         base_estimate.add<double>(checked_product(dimensions.phases, problem.spin_count));
         if (problem.periodic_cell_bloch) {
             base_estimate.add<Complex64>(dimensions.generator_values);
@@ -1636,10 +1829,11 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
         base_estimate.add<int>(1u);
         StorageEstimate jvp_estimate;
         jvp_estimate.bytes = base_estimate.bytes;
+        const std::size_t jvp_buffers = autonomous_2c ? 3u : 2u;
         if (problem.periodic_cell_bloch) {
             jvp_estimate.add<Complex64>(checked_product(jvp_values, 2u));
         } else {
-            jvp_estimate.add<double>(checked_product(jvp_values, 2u));
+            jvp_estimate.add<double>(checked_product(jvp_values, jvp_buffers));
         }
         StorageEstimate dense_estimate;
         dense_estimate.bytes = base_estimate.bytes;
@@ -1666,6 +1860,8 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
         Buffer<double> magnetization(workspace, dimensions.orbit_values);
         Buffer<double> phase_derivative(workspace, dimensions.orbit_values);
         Buffer<double> effective_field(workspace, dimensions.orbit_values);
+        Buffer<double> base_torque;
+        if (autonomous_2c) base_torque = Buffer<double>(workspace, dimensions.orbit_values);
         Buffer<double> e1(workspace, frame_values);
         Buffer<double> e2(workspace, frame_values);
         Buffer<double> connection(workspace, checked_product(dimensions.phases, problem.spin_count));
@@ -1716,20 +1912,25 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
         workspace.launched("GPU Floquet tangent-frame connection");
 
         field.evaluate_batch(magnetization.data(), dimensions.phases,
-                             effective_field.data(), nullptr, 0.0);
-        add_rf_kernel<<<sample_blocks, 256u, 0u, workspace.stream()>>>(
-            workspace.counter(), phase_rad.data(), dimensions.phases,
-            problem.spin_count,
-            problem.drive_cos_a_per_m_xyz[0], problem.drive_cos_a_per_m_xyz[1],
-            problem.drive_cos_a_per_m_xyz[2], problem.drive_sin_a_per_m_xyz[0],
-            problem.drive_sin_a_per_m_xyz[1], problem.drive_sin_a_per_m_xyz[2],
-            effective_field.data());
-        workspace.launched("GPU Floquet RF quadrature assembly");
+                             effective_field.data(),
+                             autonomous_2c ? base_torque.data() : nullptr,
+                             autonomous_2c ? problem.current_density_a_per_m2 : 0.0);
+        if (driven_2b) {
+            add_rf_kernel<<<sample_blocks, 256u, 0u, workspace.stream()>>>(
+                workspace.counter(), phase_rad.data(), dimensions.phases,
+                problem.spin_count,
+                problem.drive_cos_a_per_m_xyz[0], problem.drive_cos_a_per_m_xyz[1],
+                problem.drive_cos_a_per_m_xyz[2], problem.drive_sin_a_per_m_xyz[0],
+                problem.drive_sin_a_per_m_xyz[1], problem.drive_sin_a_per_m_xyz[2],
+                effective_field.data());
+            workspace.launched("GPU Floquet RF quadrature assembly");
+        }
         orbit_diagnostics_kernel<<<1u, 1u, 0u, workspace.stream()>>>(
             workspace.counter(), magnetization.data(), phase_derivative.data(),
-            effective_field.data(), nullptr, alpha.data(), dimensions.phases,
+            effective_field.data(), autonomous_2c ? base_torque.data() : nullptr,
+            alpha.data(), dimensions.phases,
             problem.spin_count, problem.gamma0_m_per_a_s,
-            problem.angular_frequency_rad_s, false, orbit_diagnostics.data());
+            problem.angular_frequency_rad_s, autonomous_2c, orbit_diagnostics.data());
         workspace.launched("GPU Floquet full-orbit residual");
         OrbitDiagnostics diagnostics{};
         orbit_diagnostics.download(&diagnostics, 1u);
@@ -1781,6 +1982,8 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
             } else {
                 Buffer<double> delta_m(workspace, jvp_values);
                 Buffer<double> delta_h(workspace, jvp_values);
+                Buffer<double> delta_tau;
+                if (autonomous_2c) delta_tau = Buffer<double>(workspace, jvp_values);
                 build_tangent_directions_kernel<<<
                     static_cast<unsigned>((jvp_values + 255u) / 256u), 256u, 0u,
                     workspace.stream()>>>(
@@ -1788,16 +1991,21 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
                         problem.spin_count, first_direction, directions, delta_m.data());
                 workspace.launched("GPU Floquet tangent right-hand sides");
                 field.evaluate_jvp_batch(magnetization.data(), delta_m.data(),
-                    dimensions.phases, directions, delta_h.data(), nullptr, 0.0);
+                    dimensions.phases, directions, delta_h.data(),
+                    autonomous_2c ? delta_tau.data() : nullptr,
+                    autonomous_2c ? problem.current_density_a_per_m2 : 0.0);
                 assemble_generator_chunk_kernel<<<
                     static_cast<unsigned>((generator_values + 255u) / 256u),
                     256u, 0u, workspace.stream()>>>(
                         workspace.counter(), magnetization.data(), effective_field.data(),
-                        nullptr, delta_m.data(), delta_h.data(), nullptr, e1.data(), e2.data(),
+                    nullptr, delta_m.data(), delta_h.data(),
+                    autonomous_2c ? delta_tau.data() : nullptr, e1.data(), e2.data(),
                         alpha.data(), dimensions.phases, problem.spin_count, dimensions.dof,
                         first_direction, directions, problem.gamma0_m_per_a_s,
-                        false, generators.data());
-                workspace.launched("GPU Floquet full LLG JVP assembly");
+                    autonomous_2c, generators.data());
+                workspace.launched(autonomous_2c
+                    ? "GPU Floquet full LLGS JVP assembly"
+                    : "GPU Floquet full LLG JVP assembly");
             }
         }
         if (problem.periodic_cell_bloch) {
@@ -1854,6 +2062,40 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
             return spectrum_status;
         }
         workspace.stats().iteration_seconds += Workspace::elapsed(iteration_start);
+        if (autonomous_2c) {
+            const auto phase_counts = [&](const GpuSpectrum &spectrum) {
+                std::array<std::size_t, 3u> counts{};
+                const double tolerance = kSpectralTolerance *
+                    problem.angular_frequency_rad_s;
+                counts[0] = spectrum.phase_root_count;
+                for (const HostCandidate &candidate : spectrum.unique_candidates) {
+                    if (std::abs(candidate.principal_mu) <= tolerance) ++counts[1];
+                    if (candidate.principal_mu.real() >= -tolerance) ++counts[2];
+                }
+                return counts;
+            };
+            const auto coarse_phase = phase_counts(coarse_spectrum);
+            const auto refined_phase = phase_counts(refined_spectrum);
+            const double tolerance = kSpectralTolerance *
+                problem.angular_frequency_rad_s;
+            const bool coarse_jordan = coarse_phase[0] > coarse_phase[1] &&
+                coarse_phase[2] < problem.num_exponents;
+            const bool refined_jordan = refined_phase[0] > refined_phase[1] &&
+                refined_phase[2] < problem.num_exponents;
+            if (coarse_jordan || refined_jordan) {
+                char diagnostic[384]{};
+                std::snprintf(diagnostic, sizeof(diagnostic),
+                    "GPU 2C phase multiplicity unresolved at fold: K=%zu roots=%zu "
+                    "independent_neutral=%zu at_or_above=%zu; K+1=%zu roots=%zu "
+                    "independent_neutral=%zu at_or_above=%zu; requested=%zu tol=%.6e s^-1",
+                    coarse_spectrum.harmonics, coarse_phase[0], coarse_phase[1], coarse_phase[2],
+                    refined_spectrum.harmonics, refined_phase[0], refined_phase[1],
+                    refined_phase[2], problem.num_exponents, tolerance);
+                *out_result = result;
+                write_error(error_message, error_capacity, diagnostic);
+                return FloquetHillStatus::convergence_rejected;
+            }
+        }
         if (coarse_spectrum.unique_candidates.size() < problem.num_exponents ||
             refined_spectrum.unique_candidates.size() < problem.num_exponents) {
             char diagnostic[240]{};
@@ -1913,8 +2155,7 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
             result.maximum_outer_harmonic_fraction <= problem.max_outer_harmonic_fraction;
         result.replica_shift_valid = std::isfinite(result.replica_shift_relative_error) &&
             result.replica_shift_relative_error <= problem.replica_shift_rtol;
-        const bool conservative = problem.orbit_kind == FloquetHillOrbitKind::conservative_2a;
-        if (conservative) {
+        if (autonomous) {
             result.goldstone_checked = true;
             result.goldstone_multiplier_distance = INFINITY;
             for (const HostCandidate &candidate : refined_spectrum.unique_candidates) {
@@ -1926,6 +2167,19 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
                     result.goldstone_multiplier_distance,
                     std::abs(multiplier - HostComplex(1.0, 0.0)));
             }
+            if (autonomous_2c) {
+                const auto phase = std::exp(kTwoPi * refined_spectrum.phase_eigenvalue /
+                                            problem.angular_frequency_rad_s);
+                const double distance = std::abs(phase - HostComplex{1.0, 0.0});
+                if (result.goldstone_multiplier_distance + 128.0 * std::numeric_limits<double>::epsilon() <
+                        distance) {
+                    *out_result = result;
+                    write_error(error_message, error_capacity,
+                                "a different GPU multiplier is closer to one than the verified phase line");
+                    return FloquetHillStatus::convergence_rejected;
+                }
+                result.goldstone_multiplier_distance = distance;
+            }
             result.goldstone_valid = std::isfinite(result.goldstone_multiplier_distance) &&
                 result.goldstone_multiplier_distance <= problem.goldstone_multiplier_tol;
         }
@@ -1936,7 +2190,7 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
             return FloquetHillStatus::residual_rejected;
         }
         if (!result.replica_convergence_valid || !result.replica_shift_valid ||
-            (conservative && !result.goldstone_valid)) {
+            (autonomous && !result.goldstone_valid)) {
             char diagnostic[1024]{};
             const HostComplex phase_mu = refined_spectrum.phase_eigenvalue;
             *out_result = result;

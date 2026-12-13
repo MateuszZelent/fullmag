@@ -16,6 +16,12 @@ from scipy.integrate import solve_ivp
 from scipy.optimize import linear_sum_assignment
 
 if __package__:
+    from ._fem_autonomous_2c_phase import phase_directions
+    from ._fem_autonomous_2c_gpu import (
+        require_2c_floquet_engine,
+        require_2c_gpu_autonomous_execution,
+        require_2c_gpu_hill_execution,
+    )
     from ._fem_spectral_certificates import bounded, check_hill_certificates
     from . import check_fem_autonomous_2c as llgs
     from ._fem_execution_attestation import (
@@ -24,6 +30,12 @@ if __package__:
         require_source_manifest_pin,
     )
 else:
+    from _fem_autonomous_2c_phase import phase_directions
+    from _fem_autonomous_2c_gpu import (
+        require_2c_floquet_engine,
+        require_2c_gpu_autonomous_execution,
+        require_2c_gpu_hill_execution,
+    )
     from _fem_spectral_certificates import bounded, check_hill_certificates
     import check_fem_autonomous_2c as llgs
     from _fem_execution_attestation import (
@@ -236,6 +248,10 @@ def check_2c_hill_certificate(spec, manifest, info, active_nodes, *, expected_de
             execution_row=spec,
             expected_executor="mfem_cuda_dc_fourier_hill_v1",
         )
+        if expected_device == "gpu":
+            require_2c_gpu_hill_execution(
+                spec, demag=info["active_stage_id"] == "cpp_demag"
+            )
         tolerance = bounded(params["goldstone_multiplier_tol"], "phase tolerance", 1.0e-2)
         require(
             tolerance > 0.0 and analysis["goldstone_multiplier_distance"] <= tolerance,
@@ -294,6 +310,7 @@ def check_2c_floquet(
     folder,
     *,
     check_source=True,
+    check_phase_direction=False,
     expected_backend="fem",
     expected_device="cpu",
 ):
@@ -306,11 +323,16 @@ def check_2c_floquet(
     source_manifest_bytes = (store / "auto_oscillator_manifest.json").read_bytes()
     source_manifest = json.loads(source_manifest_bytes)
     info = source_manifest["provenance"]
+    if expected_device == "gpu":
+        require_2c_gpu_autonomous_execution(
+            info, demag=info["active_stage_id"] == "cpp_demag"
+        )
     plan = json.loads((store / "resolved_fem_orbit_plan.json").read_bytes())
     mask, _, ex, hk, sot, _, _, hx = llgs.check_plan(plan, info)
     lines = (store / "points.jsonl").read_bytes().splitlines(keepends=True)
     artifact = folder / "artifacts/floquet_stability"
     manifest = json.loads((artifact / "manifest.json").read_bytes())
+    require_2c_floquet_engine(manifest, expected_device=expected_device)
     require(
         manifest["state"] == "completed"
         and manifest["failure"] is None
@@ -380,6 +402,10 @@ def check_2c_floquet(
             "independent period differs from the accepted current",
         )
         compared = compare_spectrum(spec, exact, omega)
+        if check_phase_direction:
+            compared["phase_bands"] = phase_directions(
+                frames, omega, j, sot, hk, ex, hx, spec["analysis"]
+            )
         results.append(
             {
                 "index": i,
@@ -415,10 +441,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--expected-device", choices=("cpu", "gpu"), default="cpu")
+    parser.add_argument(
+        "--check-phase-direction", action="store_true",
+        help="Reconstruct both unmodified Hill matrices and verify the tangent eigenline",
+    )
     args = parser.parse_args()
     print(
         json.dumps(
-            check_2c_floquet(args.folder, expected_device=args.expected_device),
+            check_2c_floquet(
+                args.folder, expected_device=args.expected_device,
+                check_phase_direction=args.check_phase_direction,
+            ),
             allow_nan=False,
             indent=2,
         )

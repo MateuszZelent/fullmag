@@ -4,6 +4,13 @@
 
 namespace fullmag::fem::nonlinear::gpu::hbm {
 
+// 2C measures chart displacements per Fourier mode. Both scalar
+// coordinates have unit weight. The RF metric omits this mode factor.
+__device__ inline double continuation_weight(Shape shape, const Frame *frames, int n, int i) {
+    const double weight = shape.weight(frames, i);
+    return n == shape.coefficients()+2 && i < shape.coefficients() ? weight / shape.modes : weight;
+}
+
 // x stores unscaled chart coefficients and dimensionless scalar coordinates.
 // Preserve the two accepted points across Newton iterations, retries and
 // changes of arclength. The parameter follows the oriented secant through a fold.
@@ -15,25 +22,25 @@ static __global__ void secant_predictor(Shape shape, const Frame *frames, int n,
     double norm2 = 0.0;
     for (int i = threadIdx.x; i < n; i += threads) {
         const double delta = current[i] - previous[i];
-        norm2 += shape.weight(frames, i) * delta * delta;
+        norm2 += continuation_weight(shape, frames, n, i) * delta * delta;
     }
     const double length = sqrt(reduce(norm2));
     const double inverse = length > 0.0 && isfinite(length) ? 1.0 / length : CUDART_NAN;
     for (int i = threadIdx.x; i < n; i += threads) {
         const double velocity = (current[i] - previous[i]) * inverse;
-        normal[i] = shape.weight(frames, i) * velocity;
+        normal[i] = continuation_weight(shape, frames, n, i) * velocity;
         state[i] = current[i] + distance * velocity;
     }
     if (!threadIdx.x && n == shape.coefficients() + 1) state[n] = 0.0;
 }
 
 static __global__ void arclength_plane(int n, const double *normal, const double *current,
-                                        double distance, const double *state, double *residual,
+                                        double distance, double scale, const double *state,
+                                        double *residual,
                                         double *jacobian, int scalar_offset, double2 delta,
                                         unsigned long long *counter) {
     mark_kernel(counter);
     double sum = 0.0;
-    const double scale = fmin(1.0, distance);
     for (int i = threadIdx.x; i < n; i += threads) {
         if (jacobian) jacobian[static_cast<std::size_t>(n)*i + n-1] = normal[i] / scale;
         if (residual) {
@@ -77,9 +84,13 @@ struct Continuation : Balance {
         ws.launched("HBM PALC secant predictor");
     }
 
+    double plane_scale() const {
+        return dimension == shape.coefficients()+2 ? arc_step : std::min(1.0, arc_step);
+    }
+
     void plane(const Buffer<double> &point, bool derivative) {
         arclength_plane<<<1, threads, 0, ws.stream()>>>(
-            dimension, normal.data(), current.data(), arc_step, point.data(),
+            dimension, normal.data(), current.data(), arc_step, plane_scale(), point.data(),
             derivative ? nullptr : residual.data(), derivative ? jacobian.data() : nullptr,
             dimension, make_double2(0, 0), ws.counter());
         ws.launched("HBM PALC orthogonality");
@@ -89,7 +100,8 @@ struct Continuation : Balance {
     // Tiny steps can otherwise accept a duplicate after rounding to SI.
     double published_plane(double first_delta, double second_delta = 0.0) {
         arclength_plane<<<1, threads, 0, ws.stream()>>>(
-            dimension, normal.data(), current.data(), arc_step, x.data(), residual.data(),
+            dimension, normal.data(), current.data(), arc_step, plane_scale(), x.data(),
+            residual.data(),
             nullptr, shape.coefficients(), make_double2(first_delta, second_delta), ws.counter());
         ws.launched("HBM PALC published displacement");
         double defect = 0.0;

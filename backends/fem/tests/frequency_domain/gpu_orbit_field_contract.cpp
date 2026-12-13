@@ -3,6 +3,7 @@
 #include "cpu/frequency_domain/nonlinear/fem_orbit_field.hpp"
 #include "gpu/cuda/frequency_domain/nonlinear/workspace.cuh"
 #include "gpu/frequency_domain/nonlinear/orbit_field.hpp"
+#include "nonlinear_dc_fixture.hpp"
 #include "nonlinear_tetrahedron.hpp"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <initializer_list>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <mfem.hpp>
 #include <stdexcept>
@@ -261,6 +263,252 @@ bool run_contract(MsMode ms_mode, AnisotropyMode anisotropy)
     check(receipt.h2d_bytes >= (m.size() + dm.size()) * sizeof(double),
           "field probe uploads were not counted as setup/explicit transfers");
     return true;
+}
+
+using DcVec3 = std::array<double, 3>;
+
+DcVec3 dc_cross(const DcVec3 &a, const DcVec3 &b)
+{
+    return {a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0]};
+}
+
+double dc_dot(const DcVec3 &a, const DcVec3 &b)
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+DcVec3 dc_torque_oracle(
+    const fullmag::fem::Context &context,
+    fullmag::fem::test::dc::Current kind,
+    const DcVec3 &m,
+    std::size_t node,
+    double current)
+{
+    using namespace fullmag::fem::test::dc;
+    const auto &material = context.material_fields.material;
+    const double ms_value = context.material_fields.Ms_field.empty()
+        ? material.saturation_magnetisation : context.material_fields.Ms_field[node];
+    const double alpha_value = context.material_fields.alpha_field.empty()
+        ? material.damping : context.material_fields.alpha_field[node];
+    const DcVec3 axis = kind == Current::sot
+        ? context.sot.sigma : context.stt.spin_polarization;
+    const auto mxp = dc_cross(m, axis);
+    const auto mxmxp = dc_cross(m, mxp);
+    const double inv_gilbert = 1.0 / (1.0 + alpha_value * alpha_value);
+    double damping_like = 0.0;
+    double field_like = 0.0;
+    if (kind == Current::sot) {
+        constexpr double hbar = 1.054571817e-34;
+        constexpr double electron_charge = 1.602176634e-19;
+        const double omega_base = (material.gyromagnetic_ratio / mu0) * hbar * current /
+            (2.0 * electron_charge * ms_value * context.sot.thickness);
+        const double omega_dl = omega_base * context.sot.xi_dl;
+        const double omega_fl = omega_base * context.sot.xi_fl;
+        damping_like = (omega_dl - alpha_value * omega_fl) * inv_gilbert;
+        field_like = (omega_fl + alpha_value * omega_dl) * inv_gilbert;
+        return {-damping_like * mxmxp[0] + field_like * mxp[0],
+                -damping_like * mxmxp[1] + field_like * mxp[1],
+                -damping_like * mxmxp[2] + field_like * mxp[2]};
+    }
+
+    constexpr double hbar = 1.054571817e-34;
+    constexpr double electron_charge = 1.602176634e-19;
+    const double lambda_sq = context.stt.lambda * context.stt.lambda;
+    const double projection = dc_dot(m, axis);
+    const double efficiency = context.stt.degree * lambda_sq /
+        (lambda_sq + 1.0 + (lambda_sq - 1.0) * projection);
+    const double prefactor = current * hbar * material.gyromagnetic_ratio /
+        (electron_charge * mu0 * ms_value * context.stt.free_layer_thickness);
+    damping_like = prefactor * (efficiency + alpha_value * context.stt.epsilon_prime) * inv_gilbert;
+    field_like = prefactor * (context.stt.epsilon_prime - alpha_value * efficiency) * inv_gilbert;
+    return {damping_like * mxmxp[0] + field_like * mxp[0],
+            damping_like * mxmxp[1] + field_like * mxp[1],
+            damping_like * mxmxp[2] + field_like * mxp[2]};
+}
+
+bool run_current_torque_contract(fullmag::fem::test::dc::Current kind)
+{
+    using Backend = std::unique_ptr<fullmag_fem_backend, decltype(&fullmag_fem_backend_destroy)>;
+    using fullmag::fem::nonlinear::gpu::Buffer;
+    using fullmag::fem::test::dc::Current;
+    constexpr double u_seed = 1.0 / 12.0;
+    const double initial_current = fullmag::fem::test::dc::density(kind, u_seed);
+    auto cpu_plan = fullmag::fem::test::dc::plan(kind, initial_current);
+    cpu_plan.gpu_device_index = -1;
+    cpu_plan.mfem_device_string = "cpu";
+    auto gpu_plan = fullmag::fem::test::dc::plan(kind, initial_current);
+    Backend cpu_backend(fullmag_fem_backend_create(&cpu_plan), fullmag_fem_backend_destroy);
+    Backend gpu_backend(fullmag_fem_backend_create(&gpu_plan), fullmag_fem_backend_destroy);
+    check(cpu_backend != nullptr, fullmag_fem_backend_last_error(nullptr));
+    check(gpu_backend != nullptr, fullmag_fem_backend_last_error(nullptr));
+
+    fullmag::fem::nonlinear::FemOrbitField cpu_field(cpu_backend->context);
+    std::string error;
+    if (!cpu_field.prepare_autonomous(error)) check(false, error.c_str());
+    auto &gpu_context = gpu_backend->context;
+    fullmag::fem::nonlinear::gpu::Workspace workspace(gpu_context.mfem_context.selected_device_index);
+    fullmag::fem::nonlinear::gpu::OrbitField gpu_field(gpu_context, workspace);
+    if (!gpu_field.prepare_autonomous(error)) check(false, error.c_str());
+    check(gpu_field.spin_count() == kSpins && gpu_field.orbit_nodes().size() == kSpins,
+          "autonomous finite CPP/SOT binding changed the P1 spin map");
+    check(std::abs(gpu_field.autonomous_reference_current_a_per_m2() - initial_current) <=
+              64.0 * std::numeric_limits<double>::epsilon() * std::abs(initial_current),
+          "autonomous current getter lost the signed input density");
+
+    std::vector<double> m(kStride), dm(kStride);
+    constexpr std::array<double, kSpins> z_component{0.31, -0.22, 0.67, 0.89};
+    for (std::size_t spin = 0u; spin < kSpins; ++spin) {
+        const double radius = std::sqrt(1.0 - z_component[spin] * z_component[spin]);
+        const double phi = 0.27 + 0.41 * static_cast<double>(spin);
+        double *base = m.data() + 3u * spin;
+        base[0] = radius * std::cos(phi);
+        base[1] = radius * std::sin(phi);
+        base[2] = z_component[spin];
+        const DcVec3 trial{0.17 - 0.025 * spin, -0.11 + 0.019 * spin, 0.08 + 0.013 * spin};
+        const double normal = base[0] * trial[0] + base[1] * trial[1] + base[2] * trial[2];
+        dm[3u * spin] = trial[0] - normal * base[0];
+        dm[3u * spin + 1u] = trial[1] - normal * base[1];
+        dm[3u * spin + 2u] = trial[2] - normal * base[2];
+    }
+
+    Buffer<double> d_m(workspace, m.size()), d_dm(workspace, dm.size());
+    Buffer<double> d_h(workspace, m.size()), d_tau(workspace, m.size());
+    Buffer<double> d_dh(workspace, dm.size()), d_dtau(workspace, dm.size());
+    d_m.upload(m.data(), m.size());
+    d_dm.upload(dm.data(), dm.size());
+    bool missing_tau_rejected = false;
+    try {
+        gpu_field.evaluate_batch(d_m.data(), 1u, d_h.data(), nullptr, initial_current);
+    } catch (const std::runtime_error &) {
+        missing_tau_rejected = true;
+    }
+    check(missing_tau_rejected, "autonomous field evaluation must require its direct-torque output");
+    bool missing_dtau_rejected = false;
+    try {
+        gpu_field.evaluate_jvp_batch(d_m.data(), d_dm.data(), 1u, 1u, d_dh.data(), nullptr, initial_current);
+    } catch (const std::runtime_error &) {
+        missing_dtau_rejected = true;
+    }
+    check(missing_dtau_rejected, "autonomous field JVP must require its direct-torque derivative output");
+
+    const double currents[2] = {initial_current, -initial_current};
+    constexpr double phase_rad = 0.37;
+    constexpr double epsilon = 1.0e-6;
+    double max_h_error = 0.0, max_h_scale = 0.0;
+    double max_tau_cpu_error = 0.0, max_tau_oracle_error = 0.0, max_tau_scale = 0.0;
+    double max_jvp_error = 0.0, max_jvp_scale = 0.0;
+    double max_jvp_h_error = 0.0, max_jvp_h_scale = 0.0;
+    std::vector<double> h_cpu, tau_cpu(kStride), plus(kStride), minus(kStride);
+    std::vector<double> tau_plus(kStride), tau_minus(kStride), h_plus, h_minus;
+    const std::vector<double> m_vector(m.begin(), m.end());
+    for (const double current : currents) {
+        gpu_field.evaluate_batch(d_m.data(), 1u, d_h.data(), d_tau.data(), current);
+        gpu_field.evaluate_jvp_batch(d_m.data(), d_dm.data(), 1u, 1u,
+                                     d_dh.data(), d_dtau.data(), current);
+        std::vector<double> h_gpu(m.size()), tau_gpu(m.size()), dh_gpu(dm.size()), dtau_gpu(dm.size());
+        d_h.download(h_gpu.data(), h_gpu.size());
+        d_tau.download(tau_gpu.data(), tau_gpu.size());
+        d_dh.download(dh_gpu.data(), dh_gpu.size());
+        d_dtau.download(dtau_gpu.data(), dtau_gpu.size());
+        if (!cpu_field.evaluate(m_vector, h_cpu, error)) check(false, error.c_str());
+        if (!cpu_field.evaluate_current_torque_batch(1u, kSpins, &phase_rad, m.data(),
+                  current, tau_cpu.data(), error)) check(false, error.c_str());
+
+        for (std::size_t spin = 0u; spin < kSpins; ++spin) {
+            const auto node = gpu_field.orbit_nodes()[spin];
+            const DcVec3 m_spin{m[3u * spin], m[3u * spin + 1u], m[3u * spin + 2u]};
+            const DcVec3 expected = dc_torque_oracle(gpu_context, kind, m_spin, node, current);
+            const double tangent_defect = std::abs(dc_dot(m_spin, expected));
+            double torque_norm = 0.0;
+            for (std::size_t c = 0u; c < 3u; ++c) {
+                const std::size_t index = 3u * spin + c;
+                max_h_error = std::max(max_h_error, std::abs(h_gpu[index] - h_cpu[index]));
+                max_h_scale = std::max(max_h_scale, std::abs(h_cpu[index]));
+                max_tau_cpu_error = std::max(max_tau_cpu_error, std::abs(tau_gpu[index] - tau_cpu[index]));
+                max_tau_oracle_error = std::max(max_tau_oracle_error, std::abs(tau_gpu[index] - expected[c]));
+                max_tau_scale = std::max(max_tau_scale, std::abs(expected[c]));
+                torque_norm += expected[c] * expected[c];
+            }
+            check(tangent_defect <= 2.0e-11 * std::max(1.0, std::sqrt(torque_norm)),
+                  "analytic CPP/SOT torque oracle must remain tangent to the unit magnetization");
+        }
+
+        for (std::size_t i = 0u; i < kStride; ++i) {
+            plus[i] = m[i] + epsilon * dm[i];
+            minus[i] = m[i] - epsilon * dm[i];
+        }
+        if (!cpu_field.evaluate(plus, h_plus, error)) check(false, error.c_str());
+        if (!cpu_field.evaluate(minus, h_minus, error)) check(false, error.c_str());
+        if (!cpu_field.evaluate_current_torque_batch(1u, kSpins, &phase_rad, plus.data(),
+                  current, tau_plus.data(), error)) check(false, error.c_str());
+        if (!cpu_field.evaluate_current_torque_batch(1u, kSpins, &phase_rad, minus.data(),
+                  current, tau_minus.data(), error)) check(false, error.c_str());
+        for (std::size_t i = 0u; i < kStride; ++i) {
+            const double expected_h = (h_plus[i] - h_minus[i]) / (2.0 * epsilon);
+            const double expected_tau = (tau_plus[i] - tau_minus[i]) / (2.0 * epsilon);
+            const double actual_h = dh_gpu[i];
+            const double actual_tau = dtau_gpu[i];
+            max_jvp_h_error = std::max(max_jvp_h_error, std::abs(actual_h - expected_h));
+            max_jvp_h_scale = std::max(max_jvp_h_scale, std::abs(expected_h));
+            max_jvp_error = std::max(max_jvp_error, std::abs(actual_tau - expected_tau));
+            max_jvp_scale = std::max(max_jvp_scale, std::abs(expected_tau));
+        }
+    }
+    check(max_h_error <= 4.0e-10 * std::max(1.0, max_h_scale),
+          "autonomous device static field differs from the CPU FEM field");
+    check(max_tau_cpu_error <= 2.0e-11 * std::max(1.0, max_tau_scale) &&
+              max_tau_oracle_error <= 2.0e-11 * std::max(1.0, max_tau_scale),
+          "signed CPP/SOT torque differs from CPU and independent Gilbert-converted vector oracle");
+    check(max_jvp_h_error <= 2.0e-6 * std::max(1.0, max_jvp_h_scale),
+          "autonomous static field JVP differs from centered CPU differences");
+    check(max_jvp_error <= 2.0e-6 * std::max(1.0, max_jvp_scale),
+          "full angular CPP/SOT torque JVP differs from centered CPU torque differences");
+
+    const auto receipt = workspace.finish();
+    check(receipt.kernel_count >= 4u, "autonomous torque batches were not counted as device kernels");
+    std::printf("2C torque kind=%d h=%.12g cpu=%.12g oracle=%.12g jvp=%.12g kernels=%llu\n",
+                static_cast<int>(kind), max_h_error / std::max(1.0, max_h_scale),
+                max_tau_cpu_error / std::max(1.0, max_tau_scale),
+                max_tau_oracle_error / std::max(1.0, max_tau_scale),
+                max_jvp_error / std::max(1.0, max_jvp_scale),
+                static_cast<unsigned long long>(receipt.kernel_count));
+    return true;
+}
+
+void run_autonomous_torque_preflight_rejection(fullmag::fem::test::dc::Current kind)
+{
+    using Backend = std::unique_ptr<fullmag_fem_backend, decltype(&fullmag_fem_backend_destroy)>;
+    const double current = fullmag::fem::test::dc::density(kind, 1.0 / 12.0);
+    const auto plan = fullmag::fem::test::dc::plan(kind, current);
+    Backend backend(fullmag_fem_backend_create(&plan), fullmag_fem_backend_destroy);
+    check(backend != nullptr, fullmag_fem_backend_last_error(nullptr));
+    auto &context = backend->context;
+    if (kind == fullmag::fem::test::dc::Current::sot) {
+        context.sot.active_node_mask[0] = 2u;
+    } else {
+        context.stt.active_node_mask[0] = 2u;
+    }
+    fullmag::fem::nonlinear::gpu::Workspace workspace(context.mfem_context.selected_device_index);
+    fullmag::fem::nonlinear::gpu::OrbitField field(context, workspace);
+    std::string error;
+    check(!field.prepare_autonomous(error) && error.find("mask") != std::string::npos,
+          "autonomous CPP/SOT preparation must reject a non-binary current-torque mask");
+    // A refused preflight must leave the device counter at zero. Such a
+    // workspace cannot issue a successful execution receipt.
+    const auto before = workspace.stats().d2h_bytes;
+    bool refused = false;
+    try {
+        (void)workspace.finish();
+    } catch (const std::runtime_error &failure) {
+        refused = std::string(failure.what()) == "nonlinear GPU kernel execution could not be verified";
+    }
+    const auto &stats = workspace.stats();
+    check(refused && stats.kernel_count == 0u && stats.fallback_count == 0u &&
+              stats.d2h_bytes == before + sizeof(*workspace.counter()),
+          "invalid autonomous mask must launch no kernels and yield no receipt");
+    std::printf("2C mask rejected kind=%d kernels=0 receipt=refused\n", static_cast<int>(kind));
 }
 
 struct PeriodicPoissonPlan {
@@ -631,6 +879,11 @@ int main()
         if (!run_contract(MsMode::uniform, AnisotropyMode::uniform_uniaxial)) return 1;
         if (!run_contract(MsMode::uniform, AnisotropyMode::nodal_uniform_uniaxial)) return 1;
         if (!run_contract(MsMode::uniform, AnisotropyMode::uniform_cubic)) return 1;
+        if (!run_current_torque_contract(fullmag::fem::test::dc::Current::cpp)) return 1;
+        if (!run_current_torque_contract(fullmag::fem::test::dc::Current::reversed_cpp)) return 1;
+        if (!run_current_torque_contract(fullmag::fem::test::dc::Current::sot)) return 1;
+        run_autonomous_torque_preflight_rejection(fullmag::fem::test::dc::Current::cpp);
+        run_autonomous_torque_preflight_rejection(fullmag::fem::test::dc::Current::sot);
         run_periodic_poisson_contract(false);
         run_periodic_poisson_contract(true);
         run_periodic_consistent_mass_without_demag_contract();

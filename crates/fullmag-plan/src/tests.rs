@@ -15342,6 +15342,81 @@ fn auto_oscillator_floquet_reuses_and_authenticates_the_accepted_fem_plan() {
             && note.contains("goldstone=autonomous_source")
     }));
 
+    let gpu_selection = serde_json::json!({
+        "device": "gpu",
+        "device_index": 0,
+        "execution_precision": "double",
+        "execution_mode": "strict",
+    });
+    let mut source_gpu = source.clone();
+    source_gpu
+        .problem_meta
+        .runtime_metadata
+        .insert("runtime_selection".into(), gpu_selection.clone());
+    source_gpu.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Strict;
+    let source_gpu_plan = plan(&source_gpu).expect("strict FP64 2C GPU source plan");
+    let mut analysis_gpu = analysis.clone();
+    analysis_gpu
+        .problem_meta
+        .runtime_metadata
+        .insert("runtime_selection".into(), gpu_selection);
+    analysis_gpu.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Strict;
+    let gpu_plan = plan_floquet_stability_from_auto_oscillator_source(
+        &analysis_gpu,
+        &source_gpu,
+        "orbit-2c",
+        &source_gpu_plan,
+        None,
+    )
+    .expect("2C GPU Floquet must admit the same strict source lane");
+    let fullmag_ir::BackendPlanIR::Fem(gpu_fem) = &gpu_plan.backend_plan else {
+        panic!("GPU Floquet must retain the FEM source carrier");
+    };
+    assert_eq!(gpu_fem.mfem_device_string, None);
+    assert_eq!(gpu_fem.gpu_device_index, Some(0));
+    assert_eq!(
+        gpu_plan.provenance.gpu_selection,
+        source_gpu_plan.provenance.gpu_selection
+    );
+    let mut other_gpu = analysis_gpu.clone();
+    other_gpu
+        .problem_meta
+        .runtime_metadata
+        .get_mut("runtime_selection")
+        .unwrap()["device_index"] = serde_json::json!(1);
+    let mismatch = plan_floquet_stability_from_auto_oscillator_source(
+        &other_gpu,
+        &source_gpu,
+        "orbit-2c",
+        &source_gpu_plan,
+        None,
+    )
+    .expect_err("a changed device request must be rejected before analysis");
+    assert!(mismatch.reasons.iter().any(|r| r.contains("same strict GPU selection")));
+    let mut wrong_device = source_gpu_plan.clone();
+    if let fullmag_ir::BackendPlanIR::Fem(fem) = &mut wrong_device.backend_plan {
+        fem.mfem_device_string = Some("cpu".into());
+    }
+    assert!(plan_floquet_stability_from_auto_oscillator_source(
+        &analysis_gpu,
+        &source_gpu,
+        "orbit-2c",
+        &wrong_device,
+        None,
+    )
+    .is_err());
+    assert!(
+        plan_floquet_stability_from_auto_oscillator_source(
+            &analysis,
+            &source_gpu,
+            "orbit-2c",
+            &source_gpu_plan,
+            None,
+        )
+        .is_err(),
+        "CPU analysis must not consume a GPU source"
+    );
+
     let mut mismatched = analysis.clone();
     mismatched
         .energy_terms

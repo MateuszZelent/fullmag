@@ -2,6 +2,7 @@
 #include "cpu/frequency_domain/nonlinear/orbit_chart.hpp"
 #include "cpu/frequency_domain/nonlinear/orbit_phase_alignment.hpp"
 #include "cpu/frequency_domain/nonlinear/orbit_residual.hpp"
+#include "src/frequency_domain/autonomous_branch.hpp"
 
 #include "core/petsc_slepc_runtime.hpp"
 
@@ -2019,40 +2020,9 @@ AutonomousOrbitStatus solve_fixed_resolved(
 #endif
 }
 
-std::int32_t direction_of(double delta) noexcept
-{
-    return delta > 0.0 ? 1 : (delta < 0.0 ? -1 : 0);
-}
-
-void set_branch_message(
-    AutonomousOrbitBranchResult &result, const char *message) noexcept
-{
-    std::snprintf(result.message.data(), result.message.size(), "%s",
-        message != nullptr ? message : "");
-}
-
-void set_branch_solver_message(
-    AutonomousOrbitBranchResult &result,
-    AutonomousOrbitStatus status,
-    const char *message) noexcept
-{
-    result.last_solver_status = status;
-    if (message != nullptr && message[0] != '\0') {
-        set_branch_message(result, message);
-    } else {
-        set_branch_message(result, "autonomous PALC point failed without a diagnostic message");
-    }
-}
-
-bool branch_interrupted(
-    const AutonomousOrbitProblem &problem,
-    const AutonomousOrbitBranchCallbacks &callbacks) noexcept
-{
-    return (problem.should_interrupt != nullptr &&
-            problem.should_interrupt(problem.interrupt_user_context)) ||
-        (callbacks.cancel_requested != nullptr &&
-            callbacks.cancel_requested(callbacks.user_context));
-}
+using autonomous_branch::branch_interrupted;
+using autonomous_branch::set_branch_message;
+using autonomous_branch::set_branch_solver_message;
 
 AutonomousOrbitStatus refresh_anchor(
     const AutonomousOrbitProblem &problem,
@@ -2169,14 +2139,7 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
                 "both 2C anchor frequency seeds must be positive and finite");
             return result;
         }
-        if (!std::isfinite(policy.min_arc_step) ||
-            !std::isfinite(policy.initial_arc_step) ||
-            !std::isfinite(policy.max_arc_step) ||
-            policy.min_arc_step <= 0.0 ||
-            policy.initial_arc_step < policy.min_arc_step ||
-            policy.max_arc_step < policy.initial_arc_step ||
-            policy.max_arc_step > 2.0 ||
-            policy.max_steps == 0u || policy.max_steps > 10000u) {
+        if (!autonomous_branch::valid_policy(policy)) {
             set_branch_message(result,
                 "2C PALC requires 0 < min_step <= initial_step <= max_step <= 2 and 1..10000 steps");
             return result;
@@ -2362,67 +2325,9 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
         result.last_accepted_arc_step = 0.0;
         result.next_arc_step = policy.initial_arc_step;
 
-        struct PointHistory {
-            double current = 0.0;
-            double arclength = 0.0;
-            std::size_t index = 0u;
-        };
-        std::vector<PointHistory> history;
-        history.reserve(policy.max_steps + 2u);
-
-        auto publish = [&](const AutonomousOrbitResult &orbit,
-                           const AutonomousOrbitBranchPoint &point) -> bool {
-            if (branch_interrupted(resolved, callbacks)) {
-                result.status = AutonomousOrbitBranchStatus::cancelled;
-                result.last_solver_status = AutonomousOrbitStatus::cancelled;
-                set_branch_message(result,
-                    "2C continuation was cancelled before publishing a certified point");
-                return false;
-            }
-            std::array<char, 512> callback_error{};
-            const AutonomousOrbitBranchDecision decision =
-                callbacks.on_certified_point(
-                    callbacks.user_context, point, orbit,
-                    callback_error.data(), callback_error.size());
-            if (decision != AutonomousOrbitBranchDecision::continue_branch) {
-                result.status = AutonomousOrbitBranchStatus::callback_failed;
-                result.last_solver_status = AutonomousOrbitStatus::callback_failed;
-                set_branch_message(result, callback_error[0] != '\0'
-                    ? callback_error.data()
-                    : "2C certified-point callback reported an error");
-                return false;
-            }
-            result.has_certified_point = true;
-            ++result.accepted_point_count;
-            result.last_angular_frequency_rad_s = orbit.angular_frequency_rad_s;
-            result.last_current_density_a_per_m2 = orbit.current_density_a_per_m2;
-            result.cumulative_arclength = point.cumulative_arclength;
-            result.last_accepted_arc_step = point.accepted_arc_step;
-            history.push_back(PointHistory{
-                orbit.current_density_a_per_m2,
-                point.cumulative_arclength,
-                point.point_index});
-            return true;
-        };
-
-        AutonomousOrbitBranchPoint first_point{};
-        first_point.point_index = 0u;
-        first_point.kind = AutonomousOrbitPointKind::first_fixed_current_anchor;
-        first_point.accepted_arc_step = 0.0;
-        first_point.cumulative_arclength = 0.0;
-        first_point.current_direction = 0;
-        first_point.attempt_count = 1u;
-        if (!publish(first, first_point)) return result;
-
-        AutonomousOrbitBranchPoint second_point{};
-        second_point.point_index = 1u;
-        second_point.kind = AutonomousOrbitPointKind::second_fixed_current_anchor;
-        second_point.accepted_arc_step = anchor_distance;
-        second_point.cumulative_arclength = anchor_distance;
-        second_point.current_direction = direction_of(
-            second.current_density_a_per_m2 - first.current_density_a_per_m2);
-        second_point.attempt_count = 1u;
-        if (!publish(second, second_point)) return result;
+        autonomous_branch::Publication publication{resolved, callbacks, result};
+        if (!publication.accept(first, 0.0, 0u) ||
+            !publication.accept(second, anchor_distance, 0u)) return result;
 
         double next_step = policy.initial_arc_step;
         for (std::size_t palc_step = 1u; palc_step <= policy.max_steps; ++palc_step) {
@@ -2591,54 +2496,7 @@ AutonomousOrbitBranchResult continue_autonomous_current_branch(
                     "2C PALC lost the positive orientation of its weighted secant");
                 return result;
             }
-            const double cumulative = result.cumulative_arclength + trial_step;
-            if (!(cumulative > result.cumulative_arclength) || !std::isfinite(cumulative)) {
-                result.status = AutonomousOrbitBranchStatus::incomplete;
-                set_branch_message(result,
-                    "2C PALC step cannot advance cumulative arclength in FP64");
-                return result;
-            }
-            const double previous_current = history.back().current;
-            AutonomousOrbitBranchPoint point{};
-            point.point_index = result.accepted_point_count;
-            point.accepted_palc_step = palc_step;
-            point.kind = AutonomousOrbitPointKind::palc_corrector;
-            point.accepted_arc_step = trial_step;
-            point.cumulative_arclength = cumulative;
-            point.current_direction = direction_of(
-                candidate.current_density_a_per_m2 - previous_current);
-            point.attempt_count = 1u + retries_for_point;
-            point.retry_count = retries_for_point;
-
-            if (history.size() >= 2u) {
-                const PointHistory &left = history[history.size() - 2u];
-                const PointHistory &middle = history.back();
-                const std::int32_t left_direction = direction_of(middle.current - left.current);
-                if (left_direction * point.current_direction < 0) {
-                    AutonomousOrbitCurrentFoldBracket fold{};
-                    fold.kind = left_direction > 0
-                        ? AutonomousOrbitCurrentFoldKind::local_maximum
-                        : AutonomousOrbitCurrentFoldKind::local_minimum;
-                    fold.left_point_index = left.index;
-                    fold.turning_point_index = middle.index;
-                    fold.right_point_index = point.point_index;
-                    fold.arclength_lower = left.arclength;
-                    fold.arclength_upper = cumulative;
-                    fold.current_lower_a_per_m2 = std::min({
-                        left.current, middle.current, candidate.current_density_a_per_m2});
-                    fold.current_upper_a_per_m2 = std::max({
-                        left.current, middle.current, candidate.current_density_a_per_m2});
-                    point.has_current_fold_bracket = true;
-                    point.current_fold_bracket = fold;
-                }
-            }
-
-            result.last_solver_status = AutonomousOrbitStatus::success;
-            if (!publish(candidate, point)) return result;
-            ++result.accepted_palc_step_count;
-            if (point.has_current_fold_bracket) {
-                result.current_fold_brackets.push_back(point.current_fold_bracket);
-            }
+            if (!publication.accept(candidate, trial_step, retries_for_point)) return result;
 
             for (std::size_t i = 0u; i < branch_state_count; ++i) {
                 tangent[i] = (accepted_state[i] - current_state[i]) / accepted_distance;

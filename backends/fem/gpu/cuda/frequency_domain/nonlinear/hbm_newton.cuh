@@ -111,18 +111,22 @@ struct Corrector {
         ++ws.stats().linear_solve_count;
     }
 
+    double measure(const Buffer<double> &, int n) {
+        measure_residual<<<1, threads, 0, ws.stream()>>>(
+            n, residual.data(), scratch.data(), ws.counter());
+        ws.launched("HBM projected defect");
+        double norm = 0;
+        scratch.download(&norm, 1);
+        return norm;
+    }
+
     template <class Equations>
     double newton(Equations &equations, int n, double tolerance, int limit) {
         ScopedTimer timer(ws, ws.stats().iteration_seconds);
         const auto evaluate = [&](const Buffer<double> &point) -> double {
             ws.check_interrupt();
             if (!equations.evaluate(point)) return std::numeric_limits<double>::infinity();
-            measure_residual<<<1, threads, 0, ws.stream()>>>(
-                n, residual.data(), scratch.data(), ws.counter());
-            ws.launched("HBM projected defect");
-            double norm = 0;
-            scratch.download(&norm, 1);
-            return norm;
+            return equations.measure(point, n);
         };
         double norm = evaluate(x);
         if (!std::isfinite(norm)) throw Nonconvergence("nonfinite HBM seed or Lambert antipode");
