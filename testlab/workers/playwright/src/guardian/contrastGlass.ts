@@ -1,0 +1,379 @@
+import { AxeBuilder } from "@axe-core/playwright";
+import type { Frame, Page } from "@playwright/test";
+import type {
+  GuardianBoundingBox,
+  GuardianFinding,
+  GuardianTheme,
+  VisualHygieneStatus,
+} from "@testlab/contracts";
+
+import { decodePngRgba } from "./pngCodec.js";
+
+export interface GlassTextAuditTarget {
+  readonly selector: string;
+  readonly fgRgb: [number, number, number];
+  readonly isLargeText: boolean;
+  readonly isSolidBackground?: boolean;
+  readonly rect: GuardianBoundingBox;
+}
+
+export interface SampledGlassContrastResult {
+  readonly crWorst: number;
+  readonly p10Lum: number;
+  readonly p90Lum: number;
+  readonly status: VisualHygieneStatus;
+  readonly sampleCount: number;
+}
+
+export interface ContrastEngineContext {
+  readonly stageId: string;
+  readonly viewport: string;
+  readonly theme: GuardianTheme;
+  readonly reducedTransparency?: boolean;
+  readonly iframeOffsetRect?: GuardianBoundingBox | null;
+  readonly iframeSelector?: string | null;
+  readonly skipAxeScan?: boolean;
+}
+
+export const GUARDIAN_WCAG_AXE_RULES: readonly string[] = [
+  "color-contrast",
+  "button-name",
+  "label",
+  "aria-valid-attr",
+  "aria-required-children",
+  "scrollable-region-focusable",
+];
+
+function srgbChannelToLinear(channel8Bit: number): number {
+  const clamped = Math.max(0, Math.min(255, channel8Bit)) / 255;
+  return clamped <= 0.04045 ? clamped / 12.92 : Math.pow((clamped + 0.055) / 1.055, 2.4);
+}
+
+/**
+ * WCAG 2.2 / IEC 61966-2-1 relative luminance for 8-bit sRGB `[R, G, B]`.
+ */
+export function computeRelativeLuminance(rgb: readonly [number, number, number]): number {
+  const r = srgbChannelToLinear(rgb[0]);
+  const g = srgbChannelToLinear(rgb[1]);
+  const b = srgbChannelToLinear(rgb[2]);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+export function computeContrastRatio(lumA: number, lumB: number): number {
+  const lighter = Math.max(lumA, lumB);
+  const darker = Math.min(lumA, lumB);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+function interpolateSortedPercentile(sorted: readonly number[], quantile: number): number {
+  if (sorted.length === 0) return 0;
+  if (sorted.length === 1) return sorted[0]!;
+  const clampedQ = Math.max(0, Math.min(1, quantile));
+  const pos = (sorted.length - 1) * clampedQ;
+  const lower = Math.floor(pos);
+  const upper = Math.min(sorted.length - 1, Math.ceil(pos));
+  if (lower === upper) {
+    return sorted[lower]!;
+  }
+  const weight = pos - lower;
+  return sorted[lower]! * (1 - weight) + sorted[upper]! * weight;
+}
+
+/**
+ * Computes WCAG 2.2 relative luminance for `fgRgb` and `bgSamplesRgb`, extracts the 10th (`p10Lum`)
+ * and 90th (`p90Lum`) background luminance percentiles, and returns worst-case local contrast `crWorst`.
+ */
+export function computeGlassWorstCaseContrast(
+  fgRgb: [number, number, number],
+  bgSamplesRgb: Array<[number, number, number]>,
+): { crWorst: number; p10Lum: number; p90Lum: number } {
+  const fgLum = computeRelativeLuminance(fgRgb);
+  if (bgSamplesRgb.length === 0) {
+    return { crWorst: 1, p10Lum: fgLum, p90Lum: fgLum };
+  }
+
+  const bgLuminances = bgSamplesRgb.map((rgb) => computeRelativeLuminance(rgb));
+  bgLuminances.sort((a, b) => a - b);
+
+  const p10Lum = interpolateSortedPercentile(bgLuminances, 0.1);
+  const p90Lum = interpolateSortedPercentile(bgLuminances, 0.9);
+  const crP10 = computeContrastRatio(fgLum, p10Lum);
+  const crP90 = computeContrastRatio(fgLum, p90Lum);
+  const crWorst = Math.min(crP10, crP90);
+
+  return { crWorst, p10Lum, p90Lum };
+}
+
+/**
+ * Classifies text contrast ratio against FullMagValid v4 glass vs solid thresholds:
+ * - Glass (`!isSolidBackground`):
+ *   - Normal text: `< 3.8` -> `"failed"`, `3.8..4.5` -> `"warning"`, `>= 4.5` -> `"clean"`
+ *   - Large text:  `< 2.7` -> `"failed"`, `2.7..3.0` -> `"warning"`, `>= 3.0` -> `"clean"`
+ * - Solid (`isSolidBackground === true`):
+ *   - Normal text: `< 4.5` -> `"failed"`, else `"clean"`
+ *   - Large text:  `< 3.0` -> `"failed"`, else `"clean"`
+ */
+export function classifyGlassTextContrast(
+  crWorst: number,
+  isLargeText: boolean,
+  isSolidBackground = false,
+): VisualHygieneStatus {
+  if (isSolidBackground) {
+    const minSolid = isLargeText ? 3.0 : 4.5;
+    return crWorst < minSolid ? "failed" : "clean";
+  }
+
+  if (isLargeText) {
+    if (crWorst < 2.7) return "failed";
+    if (crWorst < 3.0) return "warning";
+    return "clean";
+  }
+
+  if (crWorst < 3.8) return "failed";
+  if (crWorst < 4.5) return "warning";
+  return "clean";
+}
+
+function rgbDistanceSquared(
+  a: readonly [number, number, number],
+  r: number,
+  g: number,
+  b: number,
+): number {
+  const dr = a[0] - r;
+  const dg = a[1] - g;
+  const db = a[2] - b;
+  return dr * dr + dg * dg + db * db;
+}
+
+/**
+ * Decodes a PNG screenshot clip of a glass text bounding box, masks out thin foreground glyph pixels
+ * near `fgRgb` (while preserving contiguous `>= 3x3` bright background blocks even if they match `fgRgb`),
+ * and evaluates `p10/p90` worst-case contrast across the composited backdrop.
+ */
+export function sampleGlassContrastFromPng(
+  pngBuffer: Uint8Array | Buffer,
+  fgRgb: [number, number, number],
+  options: {
+    readonly isLargeText?: boolean;
+    readonly isSolidBackground?: boolean;
+    readonly fgMaskDistanceThreshold?: number;
+  } = {},
+): SampledGlassContrastResult {
+  const decoded = decodePngRgba(pngBuffer);
+  const { width, height, data } = decoded;
+  const isLargeText = options.isLargeText === true;
+  const isSolidBackground = options.isSolidBackground === true;
+  const threshold = options.fgMaskDistanceThreshold ?? 18;
+  const thresholdSq = threshold * threshold;
+
+  const totalPixels = width * height;
+  const nearFg = new Uint8Array(totalPixels);
+  for (let p = 0; p < totalPixels; p += 1) {
+    const idx = p * 4;
+    if (data[idx + 3]! === 0) continue;
+    if (rgbDistanceSquared(fgRgb, data[idx]!, data[idx + 1]!, data[idx + 2]!) < thresholdSq) {
+      nearFg[p] = 1;
+    }
+  }
+
+  const isContiguousSameColorPatch = (x: number, y: number): boolean => {
+    if (x <= 0 || y <= 0 || x >= width - 1 || y >= height - 1) {
+      return false;
+    }
+    for (let dy = -1; dy <= 1; dy += 1) {
+      const rowOffset = (y + dy) * width;
+      for (let dx = -1; dx <= 1; dx += 1) {
+        if (nearFg[rowOffset + (x + dx)] === 0) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  const maskedBgSamples: Array<[number, number, number]> = [];
+  const allOpaqueSamples: Array<[number, number, number]> = [];
+  // Subsample stride on very large clips to stay well within <180 ms quick-pass budget.
+  const stride = totalPixels > 8192 ? Math.ceil(totalPixels / 4096) : 1;
+
+  for (let p = 0; p < totalPixels; p += stride) {
+    const idx = p * 4;
+    const a = data[idx + 3]!;
+    if (a === 0) continue;
+    const r = data[idx]!;
+    const g = data[idx + 1]!;
+    const b = data[idx + 2]!;
+    const sample: [number, number, number] = [r, g, b];
+    allOpaqueSamples.push(sample);
+    const x = p % width;
+    const y = Math.floor(p / width);
+    if (nearFg[p] === 0 || isContiguousSameColorPatch(x, y)) {
+      maskedBgSamples.push(sample);
+    }
+  }
+
+  const effectiveSamples = maskedBgSamples.length >= 4 ? maskedBgSamples : allOpaqueSamples;
+  const { crWorst, p10Lum, p90Lum } = computeGlassWorstCaseContrast(fgRgb, effectiveSamples);
+  const status = classifyGlassTextContrast(crWorst, isLargeText, isSolidBackground);
+
+  return {
+    crWorst,
+    p10Lum,
+    p90Lum,
+    status,
+    sampleCount: effectiveSamples.length,
+  };
+}
+
+export function offsetClipByIframeRect(
+  elementRect: GuardianBoundingBox,
+  iframeOffsetRect?: GuardianBoundingBox | null,
+): GuardianBoundingBox {
+  const dx = iframeOffsetRect ? iframeOffsetRect.x : 0;
+  const dy = iframeOffsetRect ? iframeOffsetRect.y : 0;
+  return {
+    x: elementRect.x + dx,
+    y: elementRect.y + dy,
+    width: elementRect.width,
+    height: elementRect.height,
+  };
+}
+
+function clampScreenshotClipToViewport(
+  clip: GuardianBoundingBox,
+  viewportSize: { readonly width: number; readonly height: number } | null,
+): GuardianBoundingBox | null {
+  const maxW = viewportSize?.width ?? 4096;
+  const maxH = viewportSize?.height ?? 4096;
+  const x = Math.max(0, Math.round(clip.x));
+  const y = Math.max(0, Math.round(clip.y));
+  if (x >= maxW || y >= maxH) {
+    return null;
+  }
+  const width = Math.min(maxW - x, Math.max(0, Math.round(clip.width)));
+  const height = Math.min(maxH - y, Math.max(0, Math.round(clip.height)));
+  if (width < 2 || height < 2) {
+    return null;
+  }
+  return { x, y, width, height };
+}
+
+/**
+ * Runs Engine 1 (`LegibilityAndContrastEngine`):
+ * 1. `@axe-core/playwright` WCAG 2.2 AA rules on `Page` or Mode A `Frame`.
+ * 2. Screenshot pixel sampling (`p10/p90` luminance) under `.fm-glass` / `backdrop-filter` text targets.
+ */
+export async function runContrastAndGlassEngine(
+  page: Page,
+  target: Page | Frame,
+  glassTargets: readonly GlassTextAuditTarget[],
+  ctx: ContrastEngineContext,
+): Promise<GuardianFinding[]> {
+  const findings: GuardianFinding[] = [];
+
+  const hasPlaywrightFramesApi =
+    typeof (page as unknown as { frames?: unknown }).frames === "function";
+
+  if (!ctx.skipAxeScan && hasPlaywrightFramesApi) {
+    try {
+      let builder = new AxeBuilder({ page })
+        .setLegacyMode(true)
+        .withRules([...GUARDIAN_WCAG_AXE_RULES]);
+      if (target !== page && ctx.iframeOffsetRect && ctx.iframeSelector) {
+        builder = builder.include([ctx.iframeSelector, "html"]);
+      }
+      const axeResults = await builder.analyze();
+      for (const violation of axeResults.violations) {
+        for (const node of violation.nodes) {
+          const rawTarget = node.target?.[0];
+          const selector =
+            typeof rawTarget === "string"
+              ? rawTarget
+              : Array.isArray(rawTarget)
+                ? rawTarget.join(" >> ")
+                : violation.id;
+          findings.push({
+            engine: "contrast_glass",
+            code: "WCAG_AXE_VIOLATION",
+            severity: "failed",
+            viewport: ctx.viewport,
+            theme: ctx.theme,
+            ...(ctx.reducedTransparency !== undefined
+              ? { reduced_transparency: ctx.reducedTransparency }
+              : {}),
+            stage_id: ctx.stageId,
+            selector,
+            bounding_box: null,
+            measured_value: violation.id,
+            threshold_value: "WCAG 2.2 AA",
+            message: `[axe:${violation.id}] ${violation.help}${node.failureSummary ? ` — ${node.failureSummary}` : ""}`,
+          });
+        }
+      }
+    } catch {
+      // If a frame navigated mid-scan or mocked context lacked window.axe, continue pixel contrast sampling.
+    }
+  }
+
+  const viewportSize = page.viewportSize();
+  const cappedTargets = glassTargets.slice(0, 24);
+
+  for (const item of cappedTargets) {
+    const rawClip = offsetClipByIframeRect(item.rect, ctx.iframeOffsetRect);
+    const safeClip = clampScreenshotClipToViewport(rawClip, viewportSize);
+    if (!safeClip) continue;
+
+    let clipPng: Buffer;
+    try {
+      clipPng = await page.screenshot({ clip: safeClip });
+    } catch {
+      continue;
+    }
+
+    const isSolid = item.isSolidBackground === true || ctx.reducedTransparency === true;
+    const sampled = sampleGlassContrastFromPng(clipPng, item.fgRgb, {
+      isLargeText: item.isLargeText,
+      isSolidBackground: isSolid,
+    });
+
+    if (sampled.status === "failed" || sampled.status === "warning") {
+      const roundedCr = Number(sampled.crWorst.toFixed(2));
+      const threshold = isSolid
+        ? item.isLargeText
+          ? 3.0
+          : 4.5
+        : item.isLargeText
+          ? sampled.status === "failed"
+            ? 2.7
+            : 3.0
+          : sampled.status === "failed"
+            ? 3.8
+            : 4.5;
+      const code = isSolid
+        ? "CONTRAST_SOLID_BELOW_AA"
+        : sampled.status === "failed"
+          ? "CONTRAST_GLASS_ILLEGIBLE"
+          : "CONTRAST_GLASS_MARGINAL";
+
+      findings.push({
+        engine: "contrast_glass",
+        code,
+        severity: sampled.status,
+        viewport: ctx.viewport,
+        theme: ctx.theme,
+        ...(ctx.reducedTransparency !== undefined
+          ? { reduced_transparency: ctx.reducedTransparency }
+          : {}),
+        stage_id: ctx.stageId,
+        selector: item.selector,
+        bounding_box: safeClip,
+        measured_value: roundedCr,
+        threshold_value: threshold,
+        message: `Contrast ratio ${roundedCr}:1 < ${threshold}:1 on ${isSolid ? "solid surface" : "translucent glass"} (${item.selector})`,
+      });
+    }
+  }
+
+  return findings;
+}

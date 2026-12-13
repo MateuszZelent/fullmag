@@ -551,3 +551,71 @@ export const test = base.extend<{ lab: LabFixture }>({
 });
 
 export { expect };
+
+export {
+  computePngCrc32,
+  cropPngRgba,
+  decodePngRgba,
+  encodePngRgba,
+  type DecodedPngImage,
+} from "./guardian/pngCodec.js";
+export {
+  classifyGlassTextContrast,
+  computeContrastRatio,
+  computeGlassWorstCaseContrast,
+  computeRelativeLuminance,
+  GUARDIAN_WCAG_AXE_RULES,
+  runContrastAndGlassEngine,
+  sampleGlassContrastFromPng,
+  type ContrastEngineContext,
+  type GlassTextAuditTarget,
+  type SampledGlassContrastResult,
+} from "./guardian/contrastGlass.js";
+export {
+  detectCorruptedTextValue,
+  detectSiblingAabbCollisions,
+  evaluateOverflowElement,
+  evaluateTextCollisionSnapshot,
+  type CorruptedTextCandidate,
+  type OverflowElementCandidate,
+  type OverflowElementEvaluationInput,
+  type SiblingAabbCollision,
+  type SiblingControlBox,
+  type TextCollisionAuditSnapshot,
+  type TextCollisionEngineContext,
+} from "./guardian/textCollision.js";
+export {
+  evaluateLayoutOcclusionSnapshot,
+  type InteractiveControlLayoutEntry,
+  type LandmarkGeometryEntry,
+  type LayoutOcclusionAuditSnapshot,
+  type LayoutOcclusionEngineContext,
+} from "./guardian/layoutOcclusion.js";
+export {
+  computeCanvasLuminanceEntropyBits,
+  evaluateFrameTimeBudget,
+  evaluateViewportHealthSnapshot,
+  type FrameTimeBudgetEvaluation,
+  type ScientificChartHealthEntry,
+  type ViewportHealthAuditSnapshot,
+  type ViewportHealthEngineContext,
+  type WebGlHealthProbeSnapshot,
+} from "./guardian/viewportHealth.js";
+export {
+  filterUnexpectedHttpErrors,
+  RuntimeHygieneCollector,
+  type FilterUnexpectedHttpErrorsOptions,
+  type ObservedHttpErrorEvent,
+  type RuntimeHygieneAttachOptions,
+  type RuntimeHygieneEngineContext,
+} from "./guardian/runtimeHygiene.js";
+export { renderGuardianHeatmapPng } from "./guardian/heatmapOverlay.js";
+export {
+  DEFAULT_GUARDIAN_MATRIX_THEMES,
+  DEFAULT_GUARDIAN_MATRIX_VIEWPORTS,
+  GuardianSuite,
+  isFrameTarget,
+  parseViewportSpec,
+  resolveTargetScreenshotClip,
+  type GuardianSuiteRunOptions,
+} from "./guardian/GuardianSuite.js";

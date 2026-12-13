@@ -12,12 +12,13 @@
     }
   },
   "dependencies": {
+    "@axe-core/playwright": "4.10.1",
     "@playwright/test": "1.65.2",
     "@testlab/contracts": "0.1.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && (set -- test/*.test.ts; [ ! -f \"$1\" ] || node --test \"$@\")"
+    "test": "npm run build && node --test test/*.test.ts"
   }
 }

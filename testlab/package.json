@@ -36,5 +36,8 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "^5.8.3"
+  },
+  "overrides": {
+    "axe-core": "4.10.1"
   }
 }
