@@ -242,7 +242,8 @@
         "gpu-host-point-time",
         "dc-rust-branch",
         "dc-rust-seal",
-        "dc-validator-branch"
+        "dc-validator-branch",
+        "gpu-point-count"
       ]
     },
     {
@@ -411,7 +412,9 @@
         "hill-svd-test",
         "larmor-eigenspaces",
         "larmor-copies",
-        "larmor-copies-test"
+        "larmor-copies-test",
+        "gpu-point-snapshot",
+        "gpu-point-integrity-test"
       ]
     }
   ],
@@ -1737,6 +1740,24 @@
       "path": "packages/fullmag-py/tests/test_fem_2c_preconditioner.py",
       "symbol": "test_phase_and_current_border_removes_a_simple_fold_kernel",
       "responsibility": "Kontrola rzędu przy stałym prądzie i po dodaniu warunku siecznej"
+    },
+    {
+      "id": "gpu-point-snapshot",
+      "path": "examples/validation/_fem_execution_attestation.py",
+      "symbol": "require_orbit_point_identity",
+      "responsibility": "Kontrola parametrów gałęzi w atrybutach Zarr i w każdym odczytanym manifeście punktu przed wydaniem końcowego potwierdzenia"
+    },
+    {
+      "id": "gpu-point-count",
+      "path": "examples/validation/_fem_execution_attestation.py",
+      "symbol": "_require_point_publication",
+      "responsibility": "Zgodność liczby publikacji z historią PALC i przedziału ich trwania z pomiarem wywołania GPU"
+    },
+    {
+      "id": "gpu-point-integrity-test",
+      "path": "packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py",
+      "symbol": "test_checker_rejects_resealed_spectra_from_an_inconsistent_frc_point",
+      "responsibility": "Podmiana skrótu próbek lub tożsamości w źródle mimo ponownego przeliczenia skrótu punktu w widmach"
     }
   ],
   "public_api": {

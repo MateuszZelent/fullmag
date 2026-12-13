@@ -132,3 +132,21 @@ def test_gpu_rejects_mislabeled_or_incomplete_execution_receipts(mutate, match):
             expected_host_solver_fallback=False,
             minimum_linear_solve_count=2,
         )
+
+
+@pytest.mark.parametrize("fault", ["no_uuid", "zero_major", "bad_minor", "bad_ordinal"])
+def test_gpu_device_identity_must_be_representable_in_the_native_receipt(fault):
+    payload = _gpu_payload()
+    execution = payload["execution"]
+    resolved = execution["resolved_execution"]
+    receipt = execution["receipt"]
+    if fault == "no_uuid":
+        receipt["device_uuid"] = resolved["device_uuid"] = "0" * 32
+    elif fault == "zero_major":
+        receipt["compute_major"] = resolved["compute_capability"][0] = 0
+    elif fault == "bad_minor":
+        receipt["compute_minor"] = resolved["compute_capability"][1] = 1 << 32
+    else:
+        receipt["device_ordinal"] = resolved["device_ordinal"] = 1 << 31
+    with pytest.raises(ValueError, match="UUID|capability|ordinal"):
+        require_fem_execution(payload, expected_device="gpu")

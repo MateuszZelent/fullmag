@@ -26,6 +26,7 @@ if __package__:
     from ._fem_execution_attestation import (
         require_fem_execution,
         require_hill_device,
+        require_orbit_point_identity,
         require_source_manifest_pin,
     )
     from ._fem_spectral_certificates import bounded, check_hill_certificates
@@ -33,6 +34,7 @@ else:
     from _fem_execution_attestation import (
         require_fem_execution,
         require_hill_device,
+        require_orbit_point_identity,
         require_source_manifest_pin,
     )
     from _fem_spectral_certificates import bounded, check_hill_certificates
@@ -98,7 +100,7 @@ def rotate_z(vector: list[float], angle: float) -> list[float]:
 
 def check_branch_history(manifest: dict[str, Any], rows: list[dict[str, Any]]) -> None:
     """Check the complete branch, including points not selected for Hill analysis."""
-    require(manifest.get("point_count") == len(rows) >= 2, "wrong FRC branch length")
+    require(type(manifest.get("point_count")) is int and manifest["point_count"] == len(rows) >= 2, "wrong FRC branch length")
     parameters = manifest["provenance"]["parameters"]
     drive = parameters["driven_response"]
     policy = drive["continuation"]
@@ -107,6 +109,7 @@ def check_branch_history(manifest: dict[str, Any], rows: list[dict[str, Any]]) -
     turns = []
     peak = 0.0
     for i, row in enumerate(rows):
+        require("execution" not in row, "unexpected execution record in an FRC point")
         require(type(row["index"]) is int and row["index"] == i, "unexpected FRC row index")
         require(row["field_array"] == f"stages/stage_{i:04d}_orbit/fields/m", f"wrong FRC stage at {i}")
         omega = bounded(row["angular_frequency_rad_s"], f"FRC frequency at {i}", math.inf)
@@ -171,6 +174,7 @@ def read_frc_frames(
         expected_backend=expected_backend,
         expected_device=expected_device,
         expected_executor="mfem_cuda_driven_orbit_hbm_v1" if expected_device == "gpu" else None,
+        expected_point_count=manifest["point_count"],
         expected_linear_solver="cusolverDnDgetrf_getrs" if expected_device == "gpu" else None,
         expected_linear_solver_execution="cuda" if expected_device == "gpu" else None,
         expected_host_solver_fallback=False if expected_device == "gpu" else None,
@@ -192,9 +196,9 @@ def read_frc_frames(
 
     require(provenance.get("nonmagnetic_node_magnetization") == "zero", "unexpected FRC air convention")
     stage_dir = frc_dir / "stages" / f"stage_{point_index:04d}_orbit"
-    stage_manifest = read_json(stage_dir / "manifest.json")
-    require(stage_manifest.get("complete") is True, f"FRC point {point_index} phase samples are incomplete")
-    require(stage_manifest.get("field_sample_count") == phase_count, f"FRC point {point_index} phase count changed")
+    require_orbit_point_identity(
+        frc_dir, provenance, point_index, target="nonlinear_frc", phase_count=phase_count
+    )
     array_dir = stage_dir / "fields" / "m"
     array_meta = read_json(array_dir / ".zarray")
     width = 3 * expected_nodes
@@ -618,6 +622,7 @@ def check(
             expected_device=expected_device,
         )
         point = rows[point_index]
+        require(point.get("phase_samples_sha256") == phase_digest, "wrong FRC point phase digest")
         point_hash = hashlib.sha256(raw_rows[point_index]).hexdigest()
         omega = float(point["angular_frequency_rad_s"])
         require(omega > 0.0 and math.isfinite(omega), f"source point {point_index} has invalid pump frequency")

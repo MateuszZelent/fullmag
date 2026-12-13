@@ -17,10 +17,10 @@ from scipy.optimize import brentq, root
 
 if __package__:
     from ._fem_autonomous_2c_gpu import require_2c_gpu_autonomous_execution
-    from ._fem_execution_attestation import require_fem_execution
+    from ._fem_execution_attestation import require_fem_execution, require_orbit_point_identity
 else:
     from _fem_autonomous_2c_gpu import require_2c_gpu_autonomous_execution
-    from _fem_execution_attestation import require_fem_execution
+    from _fem_execution_attestation import require_fem_execution, require_orbit_point_identity
 
 MU0 = 4.0e-7 * math.pi
 HBAR = 1.054571817e-34
@@ -463,29 +463,8 @@ def read_frames(store, info, index, record, mask):
     folder = store / "stages" / f"stage_{index:04d}_orbit"
     array = folder / "fields" / "m"
     require(record["field_array"] == array.relative_to(store).as_posix(), "wrong field path")
-    meta = json.loads((folder / "manifest.json").read_bytes())
-    # The GPU receipt covers the complete native call. Individual points
-    # are committed while that call is still running.
-    expected = info
-    if info.get("resolved_device") == "gpu":
-        expected = {key: value for key, value in info.items() if key != "execution"}
-    attrs = json.loads((store / ".zattrs").read_bytes())
-    require(
-        attrs.get("schema_version") == "fullmag.stage_autosave.v1"
-        and attrs.get("target") == "nonlinear_auto_oscillator"
-        and "execution" not in attrs
-        and attrs.get("provenance") == expected,
-        "branch attributes disagree with point provenance",
-    )
-    require(
-        "execution" not in meta
-        and meta["stage_index"] == index
-        and meta["complete"] is True
-        and meta["stage_id"] == "orbit"
-        and meta["target"] == "nonlinear_auto_oscillator"
-        and meta["field_sample_count"] == 32
-        and meta["provenance"] == expected,
-        "point has no complete stage with matching provenance",
+    require_orbit_point_identity(
+        store, info, index, target="nonlinear_auto_oscillator", phase_count=32
     )
     desc = json.loads((array / ".zarray").read_bytes())
     width = 3 * len(mask)
@@ -674,21 +653,12 @@ def check_autonomous_2c(folder, *, expected_backend="fem", expected_device="cpu"
         and info["resolved_plan_descriptor"] == "resolved_fem_orbit_plan.json",
         f"expected the certified FEM {expected_device.upper()} FP64 auto-oscillator",
     )
-    require_fem_execution(
-        info,
-        expected_backend=expected_backend,
-        expected_device=expected_device,
-        expected_executor="mfem_cuda_autonomous_orbit_hbm_v1" if expected_device == "gpu" else None,
-        expected_linear_solver="cusolverDnDgetrf_getrs",
-        expected_linear_solver_execution="cuda",
-        expected_host_solver_fallback=False,
-        # A converged analytic fixed point can require no Newton correction.
-        minimum_linear_solve_count=0,
-    )
     if expected_device == "gpu":
         require_2c_gpu_autonomous_execution(
-            info, demag=info["active_stage_id"] == "cpp_demag"
+            info, demag=info["active_stage_id"] == "cpp_demag", point_count=manifest["point_count"]
         )
+    else:
+        require_fem_execution(info, expected_backend=expected_backend, expected_device=expected_device)
     phase = info["orbital_phase_rad"]
     require(
         phase["count"] == 32

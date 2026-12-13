@@ -66,7 +66,7 @@ def _execution(executor: str, *, demag: bool, linear_solve_count: int) -> dict:
             poisson_max_relative_residual=0.0,
             poisson_residual_tolerance=0.0,
         )
-    return {
+    result = {
         "requested_execution": requested,
         "resolved_execution": resolved,
         "receipt": {
@@ -90,6 +90,9 @@ def _execution(executor: str, *, demag: bool, linear_solve_count: int) -> dict:
             "total_seconds": 1.0,
         },
     }
+    if executor == "mfem_cuda_autonomous_orbit_hbm_v1":
+        result["host_point_publication"] = {"point_count": 1, "wall_seconds": 0.3}
+    return result
 
 
 def test_2c_gpu_examples_are_self_contained_and_match_cpu_problem_ir():
@@ -175,6 +178,41 @@ def test_2c_gpu_floquet_manifest_keeps_the_strict_cpu_default():
         require_2c_floquet_engine(manifest, expected_device="cpu")
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},
+        {"host_point_publication": None},
+        {"host_point_publication": []},
+        {"host_point_publication": {"point_count": 1}},
+        {"host_point_publication": {"wall_seconds": 0.1}},
+        *[
+            {"host_point_publication": {"point_count": count, "wall_seconds": 0.1}}
+            for count in (True, 1.0, 0, 23)
+        ],
+        *[
+            {"host_point_publication": {"point_count": 1, "wall_seconds": elapsed}}
+            for elapsed in (False, None, "0.5", -1.0, 1.01, float("nan"), float("inf"))
+        ],
+    ],
+)
+def test_completed_autonomous_execution_requires_bound_publication_time(change):
+    execution = _execution("mfem_cuda_autonomous_orbit_hbm_v1", demag=False, linear_solve_count=0)
+    execution.pop("host_point_publication")
+    execution.update(change)
+    with pytest.raises(ValueError, match="publication"):
+        require_2c_gpu_autonomous_execution({"execution": execution}, demag=False, point_count=1)
+
+
+@pytest.mark.parametrize("elapsed", [0.0, 0.4, 1.0])
+def test_publication_is_timed_within_the_single_native_call(elapsed):
+    execution = _execution("mfem_cuda_autonomous_orbit_hbm_v1", demag=False, linear_solve_count=1)
+    execution["host_point_publication"] = {"point_count": 18, "wall_seconds": elapsed}
+    require_2c_gpu_autonomous_execution({"execution": execution}, demag=False, point_count=18)
+    with pytest.raises(ValueError, match="publication"):
+        require_2c_gpu_autonomous_execution({"execution": execution}, demag=False, point_count=1)
+
+
 def test_2c_gpu_demag_poisson_is_linked_to_real_dense_double_solve():
     execution = _execution("mfem_cuda_autonomous_orbit_hbm_v1", demag=True, linear_solve_count=10)
     payload = {
@@ -184,10 +222,10 @@ def test_2c_gpu_demag_poisson_is_linked_to_real_dense_double_solve():
         "resolved_precision": "double",
         "execution": execution,
     }
-    require_2c_gpu_autonomous_execution(payload, demag=True)
+    require_2c_gpu_autonomous_execution(payload, demag=True, point_count=1)
     execution["resolved_execution"]["poisson_solver"] = "CG"
     with pytest.raises(ValueError, match="Poisson solver"):
-        require_2c_gpu_autonomous_execution(payload, demag=True)
+        require_2c_gpu_autonomous_execution(payload, demag=True, point_count=1)
 
 
 def test_2c_gpu_demag_branch_requires_solver_count_to_cover_poisson_rhs():
@@ -195,7 +233,7 @@ def test_2c_gpu_demag_branch_requires_solver_count_to_cover_poisson_rhs():
         "execution": _execution("mfem_cuda_autonomous_orbit_hbm_v1", demag=True, linear_solve_count=5)
     }
     with pytest.raises(ValueError, match="linear solve count"):
-        require_2c_gpu_autonomous_execution(payload, demag=True)
+        require_2c_gpu_autonomous_execution(payload, demag=True, point_count=1)
 
 
 def test_2c_gpu_autonomous_execution_rejects_a_cpu_resolved_lane():
@@ -210,17 +248,17 @@ def test_2c_gpu_autonomous_execution_rejects_a_cpu_resolved_lane():
     }
     payload["execution"]["resolved_execution"]["device"] = "cpu"
     with pytest.raises(ValueError, match="different backend, device, or precision"):
-        require_2c_gpu_autonomous_execution(payload, demag=False)
+        require_2c_gpu_autonomous_execution(payload, demag=False, point_count=1)
 
 
 def test_2c_gpu_no_demag_never_claims_a_poisson_solver():
     payload = {
         "execution": _execution("mfem_cuda_autonomous_orbit_hbm_v1", demag=False, linear_solve_count=0)
     }
-    require_2c_gpu_autonomous_execution(payload, demag=False)
+    require_2c_gpu_autonomous_execution(payload, demag=False, point_count=1)
     payload["execution"]["resolved_execution"]["poisson_solver"] = "cusolverDnDgetrf_getrs"
     with pytest.raises(ValueError, match="unexpected GPU Poisson execution"):
-        require_2c_gpu_autonomous_execution(payload, demag=False)
+        require_2c_gpu_autonomous_execution(payload, demag=False, point_count=1)
 
 
 def test_2c_gpu_demag_hill_requires_exact_p1_rhs_count_and_two_xgeev_solves():
@@ -283,7 +321,7 @@ def test_2c_gpu_demag_mutations_fail_closed(mutation):
     else:
         execution["receipt"]["struct_size"] = 120
     with pytest.raises(ValueError):
-        require_2c_gpu_autonomous_execution(payload, demag=True)
+        require_2c_gpu_autonomous_execution(payload, demag=True, point_count=1)
 
 
 def _floquet_run(tmp_path, monkeypatch):
@@ -309,7 +347,7 @@ def _floquet_run(tmp_path, monkeypatch):
         ),
     }
     source_manifest_bytes = json.dumps(
-        {"schema_version": "fullmag.autonomous_orbit.v1", "provenance": source_info},
+        {"schema_version": "fullmag.autonomous_orbit.v1", "point_count": 1, "provenance": source_info},
         separators=(",", ":"),
     ).encode()
     (store / "auto_oscillator_manifest.json").write_bytes(source_manifest_bytes)

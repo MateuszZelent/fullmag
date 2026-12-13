@@ -188,7 +188,8 @@ def _kernel_count(names: dict[str, int], symbol: str) -> int:
 
 
 def check_stage(directory: Path, run_id: str, stage_index: int, payloads: list[dict],
-                *, palc: bool = False, driven_hill: bool = False) -> dict:
+                *, palc: bool = False, driven_hill: bool = False,
+                point_count: int | None = None) -> dict:
     """Compare one CUPTI stage with the ABI receipts for its individual solves."""
     trace = _document(directory / f"{FILE}.json")
     _check(trace["schema"] == "fullmag.headless.nonlinear_cuda_activity.v1"
@@ -215,7 +216,7 @@ def check_stage(directory: Path, run_id: str, stage_index: int, payloads: list[d
             payload, expected_device="gpu", expected_host_solver_fallback=False,
             expected_linear_solver="cusolverDnXgeev" if is_hill else "cusolverDnDgetrf_getrs",
             expected_linear_solver_execution="cuda_with_host_workspace" if is_hill else "cuda",
-            minimum_linear_solve_count=2 if is_hill else 0,
+            minimum_linear_solve_count=2 if is_hill else 0, expected_point_count=point_count,
         )
     report = _scan(directory / f"{FILE}.ndjson", trace, resolved["device_ordinal"])
     names = report.pop("native_names")
@@ -317,6 +318,7 @@ def check_run(root: Path) -> dict:
         directory = root / "artifacts" if name == "final" else root / "stages" / name
         spectra = directory / "floquet_stability" / "spectra.jsonl"
         has_palc = False
+        point_count = None
         if spectra.exists():
             _check(source is not None and spectra.is_file() and not spectra.is_symlink(),
                    "Hill stage lacks a prior source orbit")
@@ -343,7 +345,8 @@ def check_run(root: Path) -> dict:
                 valid_count = len(indices) >= 2 if executor == DRIVEN else len(indices) == 1 or len(indices) > 2
                 _check(_uint(document["point_count"], "orbit point count") == len(indices)
                        and valid_count and indices == list(range(len(indices))), "incomplete orbit branch")
-                has_palc = document["point_count"] > 2
+                point_count = len(indices)
+                has_palc = point_count > 2
             source = {"executor": executor, "hash": hashlib.sha256(manifest.read_bytes()).hexdigest(),
                       "physics": provenance["resolved_physics_sha256"], "id": provenance["active_stage_id"]}
             _check(re.fullmatch(r"[0-9a-f]{64}", source["physics"]) is not None and source["id"],
@@ -353,7 +356,7 @@ def check_run(root: Path) -> dict:
         else:
             _check(not (directory / f"{FILE}.json").exists(), "unexpected CUDA activity stage")
             continue
-        report = check_stage(directory, metadata["run_id"], index, payloads, palc=has_palc,
+        report = check_stage(directory, metadata["run_id"], index, payloads, palc=has_palc, point_count=point_count,
                              driven_hill=spectra.exists() and source["executor"] == DRIVEN)
         _check(report["resolved_execution"]["executor"] in allowed, "wrong executor for nonlinear stage")
         reports.append(report)

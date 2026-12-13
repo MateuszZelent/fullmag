@@ -190,6 +190,7 @@ def test_phase_digest_rejects_a_unit_length_replacement(tmp_path):
     (stage / "manifest.json").write_text(
         json.dumps(
             {
+                "schema_version": "fullmag.stage_autosave.v1",
                 "stage_index": 0,
                 "complete": True,
                 "stage_id": "orbit",

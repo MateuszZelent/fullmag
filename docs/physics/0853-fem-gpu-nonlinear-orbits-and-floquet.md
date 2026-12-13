@@ -764,11 +764,12 @@ materiału na szwie, niespójny prąd, nieskończone dane lub niezbieżny wynik.
 niewłaściwy operator pola i brak CUDA. Odmowa musi poprzedzić uruchomienie
 nieobsługiwanego etapu. Wynik CPU nie jest dopuszczalny w jego miejsce.
 
-W 2C pierwszy zapis do `.zattrs` oraz manifesty punktów pochodzą z okresu
+W 2B i 2C atrybuty `.zattrs` oraz manifesty punktów pochodzą z okresu
 przed zakończeniem obliczeń gałęzi. Zachowują pełną tożsamość modelu,
 planu, etapu i urządzenia z tego okresu. Dopiero zamknięta gałąź GPU ma
 obowiązkowe potwierdzenie `provenance.execution` w
-`auto_oscillator_manifest.json`. Walidator porównuje wcześniejsze rekordy
+`frc_manifest.json` lub `auto_oscillator_manifest.json`.
+Walidator porównuje wcześniejsze rekordy
 z tym samym opisem po wyłączeniu wyłącznie tego końcowego pola z wzorca.
 Kopia potwierdzenia w punkcie, modyfikacja metadanych i podmiana
 pojedynczej próbki magnetyzacji powodują odmowę.
@@ -1394,7 +1395,15 @@ punktu. Obejmuje kontrolę danych, obliczenie charakterystyk oraz trwały
 zapis. Nie obejmuje poprzedzającego pobrania wektorów z karty,
 rozpakowania periodycznych klas po stronie C++ ani końcowego zamknięcia
 całej gałęzi. Czas publikacji zawiera się w całkowitym czasie wywołania.
-Brak tego opcjonalnego rekordu w starszym pliku oznacza brak pomiaru.
+Dla 2C rekord publikacji na GPU jest obowiązkowy. Wcześniejsze wyniki
+2B na GPU mogą go nie zawierać. W takim przypadku czas publikacji
+pozostaje nieznany. Jeżeli rekord istnieje, liczba punktów musi być
+dodatnią liczbą całkowitą równą długości zakończonej gałęzi. Czas
+publikacji w sekundach musi należeć do domkniętego przedziału od zera
+do `receipt.total_seconds`. Odrzucamy wartości logiczne w polach
+liczbowych, potwierdzenie publikacji gałęzi w analizie Hilla oraz
+rozbieżny skrót SHA-256 próbek punktu, nawet po ponownym obliczeniu
+skrótu całego wiersza w manifeście widm.
 
 ### Uwarunkowanie przy 13,9 GHz
 
@@ -1770,3 +1779,6 @@ bifurkacji i generalizacja na falowody.
 | `examples/validation/check_fem_autonomous_2c_fold.py` | `axial_samples` | Odczyt wszystkich składowych P1 z zaakceptowanych prób CPP |
 | `examples/validation/analyze_fem_2c_preconditioner.py` | `class RotatingProduct` | Działanie jakobianu bez tworzenia pełnej macierzy i pomiar skuteczności bloków LU przy minimum prądu CPP |
 | `packages/fullmag-py/tests/test_fem_2c_preconditioner.py` | `test_phase_and_current_border_removes_a_simple_fold_kernel` | Kontrola rzędu przy stałym prądzie i po dodaniu warunku siecznej |
+| `examples/validation/_fem_execution_attestation.py` | `require_orbit_point_identity` | Kontrola parametrów gałęzi w atrybutach Zarr i w każdym odczytanym manifeście punktu przed wydaniem końcowego potwierdzenia |
+| `examples/validation/_fem_execution_attestation.py` | `_require_point_publication` | Zgodność liczby publikacji z historią PALC i przedziału ich trwania z pomiarem wywołania GPU |
+| `packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py` | `test_checker_rejects_resealed_spectra_from_an_inconsistent_frc_point` | Podmiana skrótu próbek lub tożsamości w źródle mimo ponownego przeliczenia skrótu punktu w widmach |

@@ -102,6 +102,10 @@ def _case(tmp_path, *, hill_symbols=None, driven=False, autonomous=False, omit=N
             "".join(json.dumps({"index": i}) + "\n" for i in range(3)))
         result = dict(state="completed", point_count=3, points="points.jsonl",
                       provenance=_stage(first, 0, AUTONOMOUS if autonomous else DRIVEN, symbols=symbols))
+        if autonomous:
+            result["provenance"]["execution"]["host_point_publication"] = {
+                "point_count": 3, "wall_seconds": 0.2,
+            }
     else:
         source_manifest = first / "nonlinear_orbit.zarr" / "stages" / "stage_0000_orbit" / "manifest.json"
         result = dict(provenance=_stage(first, 0, ORBIT))
@@ -244,6 +248,35 @@ def test_branch_rejects_repeated_index_before_counting_kernel_evidence(tmp_path)
     path = root / "stages" / "stage_00" / "nonlinear_frc.zarr" / "points.jsonl"
     path.write_text('{"index":0}\n{"index":1}\n{"index":1}\n')
     with pytest.raises(ValueError, match="incomplete orbit branch"):
+        check_run(root)
+
+
+@pytest.mark.parametrize("autonomous", [False, True])
+def test_publication_count_tracks_the_completed_branch_not_the_spectral_rows(tmp_path, autonomous):
+    root = _case(tmp_path, driven=not autonomous, autonomous=autonomous)
+    first = root / "stages" / "stage_00"
+    name = ("nonlinear_auto_oscillator.zarr/auto_oscillator_manifest.json"
+            if autonomous else "nonlinear_frc.zarr/frc_manifest.json")
+    path = first / name
+    branch = json.loads(path.read_bytes())
+    # Historical 2B results had no publication timer, but a present timer is binding.
+    execution = branch["provenance"]["execution"]
+    if not autonomous:
+        assert "host_point_publication" not in execution
+        check_run(root)
+    execution["host_point_publication"] = {"point_count": 1, "wall_seconds": 0.1}
+    _write(path, branch)
+    with pytest.raises(ValueError, match="publication"):
+        check_run(root)
+
+
+def test_hill_call_cannot_report_publication_of_source_points(tmp_path):
+    root = _case(tmp_path, autonomous=True)
+    path = root / "artifacts" / "floquet_stability" / "spectra.jsonl"
+    row = json.loads(path.read_bytes())
+    row["execution"]["host_point_publication"] = {"point_count": 3, "wall_seconds": 0.1}
+    _write(path, row)
+    with pytest.raises(ValueError, match="publication"):
         check_run(root)
 
 

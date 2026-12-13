@@ -20,7 +20,7 @@ if __package__:
     )
     from ._fem_spectral_certificates import check_hill_certificates
     from .check_fem_forced_2b_oracle import (
-        ALPHA, AEX, GAMMA0, HB, HD, HK, MS, MU0, _tet_gradients,
+        GAMMA0, HB, HK, _tet_gradients,
         check_branch_history, check_leading_multipliers, exact_tangent,
         finite_difference_tangent, norm, read_frc_frames, rotating_rhs,
         tangent_multipliers,
@@ -33,7 +33,7 @@ else:
     )
     from _fem_spectral_certificates import check_hill_certificates
     from check_fem_forced_2b_oracle import (
-        ALPHA, AEX, GAMMA0, HB, HD, HK, MS, MU0, _tet_gradients,
+        GAMMA0, HB, HK, _tet_gradients,
         check_branch_history, check_leading_multipliers, exact_tangent,
         finite_difference_tangent, norm, read_frc_frames, rotating_rhs,
         tangent_multipliers,
@@ -131,6 +131,7 @@ def check_finite_frc_stability(
         raise ValueError("finite FRC manifest does not describe the selected source stage")
     require_fem_execution(provenance, expected_backend="fem", expected_device=expected_device,
         expected_executor="mfem_cuda_driven_orbit_hbm_v1" if expected_device == "gpu" else None,
+        expected_point_count=source["point_count"],
         expected_linear_solver="cusolverDnDgetrf_getrs" if expected_device == "gpu" else None,
         expected_linear_solver_execution="cuda" if expected_device == "gpu" else None,
         expected_host_solver_fallback=False if expected_device == "gpu" else None,
@@ -182,6 +183,8 @@ def check_finite_frc_stability(
             frc_dir, source, point_index, len(plan["mesh"]["nodes"]), set(active),
             expected_device=expected_device,
         )
+        if row.get("phase_samples_sha256") != phase_digest:
+            raise ValueError("wrong FRC point phase digest")
         record = by_point[point_index]
         point_digest = hashlib.sha256(point_lines[point_index]).hexdigest()
         if record.get("source_point_certificate_sha256") != point_digest or record.get("source_phase_samples_sha256") != phase_digest:

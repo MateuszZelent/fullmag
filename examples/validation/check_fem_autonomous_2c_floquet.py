@@ -323,13 +323,18 @@ def check_2c_floquet(
     source_manifest_bytes = (store / "auto_oscillator_manifest.json").read_bytes()
     source_manifest = json.loads(source_manifest_bytes)
     info = source_manifest["provenance"]
+    lines = (store / "points.jsonl").read_bytes().splitlines(keepends=True)
     if expected_device == "gpu":
+        require(
+            type(source_manifest.get("point_count")) is int
+            and source_manifest["point_count"] == len(lines),
+            "2C GPU source count differs from the point history",
+        )
         require_2c_gpu_autonomous_execution(
-            info, demag=info["active_stage_id"] == "cpp_demag"
+            info, demag=info["active_stage_id"] == "cpp_demag", point_count=len(lines)
         )
     plan = json.loads((store / "resolved_fem_orbit_plan.json").read_bytes())
     mask, _, ex, hk, sot, _, _, hx = llgs.check_plan(plan, info)
-    lines = (store / "points.jsonl").read_bytes().splitlines(keepends=True)
     artifact = folder / "artifacts/floquet_stability"
     manifest = json.loads((artifact / "manifest.json").read_bytes())
     require_2c_floquet_engine(manifest, expected_device=expected_device)

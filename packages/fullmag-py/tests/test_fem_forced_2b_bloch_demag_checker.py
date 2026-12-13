@@ -180,8 +180,6 @@ def _write_fixture(
         "relative_llg_residual": 1.0e-10,
         "field_array": "stages/stage_0000_orbit/fields/m",
     }
-    point_line = json.dumps(point, separators=(",", ":")).encode() + b"\n"
-    (store / "points.jsonl").write_bytes(point_line)
     provenance = {
         "schema_version": "fullmag.nonlinear_spin_wave_orbit.v1",
         "method": "hbm_s2",
@@ -226,6 +224,16 @@ def _write_fixture(
         }
     ).encode()
     (store / "frc_manifest.json").write_bytes(source_manifest_bytes)
+    attributes = {
+        "schema_version": "fullmag.stage_autosave.v1",
+        "target": "nonlinear_frc",
+        "provenance": {key: value for key, value in provenance.items() if key != "execution"},
+    }
+    (store / ".zattrs").write_text(json.dumps(attributes))
+    (source_field.parents[1] / "manifest.json").write_text(json.dumps({
+        **attributes, "stage_index": 0, "stage_id": "orbit",
+        "field_sample_count": 32, "complete": True,
+    }))
     array_meta = {
         "zarr_format": 2,
         "shape": [32, 3 * len(nodes)],
@@ -242,6 +250,9 @@ def _write_fixture(
     for phase in range(32):
         (source_field / f"{phase}.0").write_bytes(phase_sample)
     phase_digest = hashlib.sha256(phase_sample * 32).hexdigest()
+    point["phase_samples_sha256"] = phase_digest
+    point_line = json.dumps(point, separators=(",", ":")).encode() + b"\n"
+    (store / "points.jsonl").write_bytes(point_line)
     point_digest = hashlib.sha256(point_line).hexdigest()
 
     q_radius = {
@@ -605,3 +616,47 @@ def test_checker_binds_published_sectors_to_requested_grid(tmp_path, wrong_q):
     path.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="modulation"):
         check_bloch_demag(artifact, source)
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("name", [".zattrs", "stages/stage_0000_orbit/manifest.json"])
+@pytest.mark.parametrize("fault", ["plan", "receipt", "extra_execution", "target", "schema"])
+def test_checker_authenticates_the_frc_point_as_published(tmp_path, device, name, fault):
+    artifact, source = _write_fixture(tmp_path, device=device)
+    path = source / "nonlinear_frc.zarr" / name
+    meta = json.loads(path.read_bytes())
+    if fault == "plan":
+        meta["provenance"]["parameters"]["harmonics"] = 4
+    elif fault == "receipt":
+        meta["provenance"]["execution"] = {"receipt": {"kernel_count": 1}}
+    elif fault == "extra_execution":
+        meta["execution"] = None
+    elif fault == "target":
+        meta["target"] = "nonlinear_auto_oscillator"
+    else:
+        meta["schema_version"] = "unrelated"
+    path.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="matching provenance|branch attributes"):
+        check_bloch_demag(artifact, source, expected_device=device)
+
+
+@pytest.mark.parametrize("fault", ["digest", "execution", "index"])
+def test_checker_rejects_resealed_spectra_from_an_inconsistent_frc_point(tmp_path, fault):
+    artifact, source = _write_fixture(tmp_path, device="gpu")
+    path = source / "nonlinear_frc.zarr/points.jsonl"
+    row = json.loads(path.read_bytes())
+    if fault == "digest":
+        row["phase_samples_sha256"] = "0" * 64
+    elif fault == "execution":
+        row["execution"] = {}
+    else:
+        row["index"] = False
+    line = json.dumps(row).encode() + b"\n"
+    path.write_bytes(line)
+    spectra = artifact / "spectra.jsonl"
+    records = [json.loads(entry) for entry in spectra.read_bytes().splitlines()]
+    for record in records:
+        record["source_point_certificate_sha256"] = hashlib.sha256(line).hexdigest()
+    spectra.write_text("".join(json.dumps(record) + "\n" for record in records))
+    with pytest.raises(ValueError, match="point-zero index|point phase digest"):
+        check_bloch_demag(artifact, source, expected_device="gpu")

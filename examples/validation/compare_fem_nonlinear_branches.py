@@ -17,10 +17,14 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 if __package__:
-    from ._fem_execution_attestation import require_fem_execution, require_hill_device
+    from ._fem_execution_attestation import (
+        require_fem_execution, require_hill_device, require_orbit_point_identity,
+    )
     from .check_fem_2a_larmor import _read_phase_fields
 else:
-    from _fem_execution_attestation import require_fem_execution, require_hill_device
+    from _fem_execution_attestation import (
+        require_fem_execution, require_hill_device, require_orbit_point_identity,
+    )
     from check_fem_2a_larmor import _read_phase_fields
 
 
@@ -73,11 +77,11 @@ class _Branch:
         row = self.points[index]
         folder = self.store / "stages" / f"stage_{index:04d}_orbit"
         array = folder / "fields" / "m"
-        manifest = json.loads((folder / "manifest.json").read_bytes())
         phases = self.provenance["parameters"]["output_phase_count"]
-        _check(manifest["stage_index"] == index and manifest["complete"] is True
-               and manifest["field_sample_count"] == phases
-               and row["field_array"] == array.relative_to(self.store).as_posix(),
+        require_orbit_point_identity(
+            self.store, self.provenance, index, target=self.store.stem, phase_count=phases
+        )
+        _check(row["field_array"] == array.relative_to(self.store).as_posix(),
                f"wrong orbit layout at point {index}")
         data, raw = _read_phase_fields(array, phases, self.provenance["node_count"])
         _check(_sha(raw) == row["phase_samples_sha256"], f"changed phase samples at point {index}")
@@ -104,6 +108,7 @@ def _open(run: Path, device: str) -> _Branch:
                     else "mfem_cuda_driven_orbit_hbm_v1")
     require_fem_execution(
         prov, expected_device=device, expected_executor=orbit_engine,
+        expected_point_count=branch["point_count"],
         expected_linear_solver="cusolverDnDgetrf_getrs",
         expected_linear_solver_execution="cuda", expected_host_solver_fallback=False,
         # A nonstationary 2C seed can already solve the phase and LLGS equations.
@@ -118,7 +123,9 @@ def _open(run: Path, device: str) -> _Branch:
            "descriptor requests a different MFEM device")
     raw = (store / "points.jsonl").read_bytes().splitlines(keepends=True)
     records = [json.loads(row) for row in raw]
-    _check(len(records) == branch["point_count"] > 0 and all(r.endswith(b"\n") for r in raw)
+    _check(type(branch["point_count"]) is int and len(records) == branch["point_count"] > 0
+           and all(type(row.get("index")) is int and "execution" not in row for row in records)
+           and all(r.endswith(b"\n") for r in raw)
            and [r["index"] for r in records] == list(range(len(records))), "incomplete point history")
     directory = run / "artifacts" / "floquet_stability"
     hill = json.loads((directory / "manifest.json").read_bytes())

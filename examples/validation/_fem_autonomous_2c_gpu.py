@@ -130,7 +130,7 @@ def _check_gpu_poisson_execution(
 
 
 def require_2c_gpu_autonomous_execution(
-    provenance: dict[str, Any], *, demag: bool
+    provenance: dict[str, Any], *, demag: bool, point_count: int
 ) -> None:
     """Check the final receipt for a completed autonomous source branch."""
     require_fem_execution(
@@ -138,6 +138,7 @@ def require_2c_gpu_autonomous_execution(
         expected_backend="fem",
         expected_device="gpu",
         expected_executor=GPU_ORBIT_EXECUTOR,
+        expected_point_count=point_count,
         expected_linear_solver=GPU_POISSON_SOLVER,
         expected_linear_solver_execution="cuda",
         expected_host_solver_fallback=False,

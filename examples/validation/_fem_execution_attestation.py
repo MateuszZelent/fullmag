@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
+from pathlib import Path
 from typing import Any
 
 
@@ -16,6 +18,69 @@ def _require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def require_orbit_point_identity(
+    store: Path, provenance: dict[str, Any], index: int, *, target: str, phase_count: int
+) -> None:
+    """Bind the saved array to the stage and branch as seen by the point callback."""
+    # The complete GPU execution receipt is published after all point callbacks.
+    expected = provenance
+    if provenance.get("resolved_device") == "gpu":
+        expected = {key: value for key, value in provenance.items() if key != "execution"}
+    # Plain Python equality conflates booleans, integers, and loose float equivalents.
+    canonical = json.dumps(expected, sort_keys=True, allow_nan=False)
+
+    def matches(meta: dict[str, Any]) -> bool:
+        return (
+            meta.get("schema_version") == "fullmag.stage_autosave.v1"
+            and meta.get("target") == target
+            and "execution" not in meta
+            and json.dumps(meta.get("provenance"), sort_keys=True, allow_nan=False) == canonical
+        )
+
+    attrs = json.loads((store / ".zattrs").read_bytes())
+    _require(matches(attrs), "branch attributes disagree with point provenance")
+    stage = store / "stages" / f"stage_{index:04d}_orbit"
+    meta = json.loads((stage / "manifest.json").read_bytes())
+    _require(
+        matches(meta)
+        and type(meta.get("stage_index")) is int
+        and meta["stage_index"] == index
+        and meta.get("complete") is True
+        and meta.get("stage_id") == "orbit"
+        and type(meta.get("field_sample_count")) is int
+        and meta["field_sample_count"] == phase_count,
+        "point has no complete stage with matching provenance",
+    )
+
+
+def _require_point_publication(
+    execution: dict[str, Any], executor: str, expected_point_count: int | None
+) -> None:
+    """Time one completed branch, never one Hill spectrum or the sum of its rows."""
+    autonomous = executor == "mfem_cuda_autonomous_orbit_hbm_v1"
+    if not autonomous and "host_point_publication" not in execution:
+        # Driven GPU branches predate the optional callback timer.
+        return
+    record = execution.get("host_point_publication")
+    _require(
+        (autonomous or executor == "mfem_cuda_driven_orbit_hbm_v1")
+        and isinstance(record, dict),
+        "missing or unexpected GPU branch publication record",
+    )
+    count = record.get("point_count")
+    elapsed = record.get("wall_seconds")
+    _require(
+        type(count) is int and type(expected_point_count) is int
+        and count == expected_point_count > 0,
+        "GPU publication count differs from the completed branch",
+    )
+    _require(
+        type(elapsed) in (int, float)
+        and 0.0 <= elapsed <= execution["receipt"]["total_seconds"],
+        "GPU publication time is outside the native call",
+    )
+
+
 def require_fem_execution(
     payload: dict[str, Any],
     *,
@@ -26,6 +91,7 @@ def require_fem_execution(
     expected_linear_solver_execution: str | None = None,
     expected_host_solver_fallback: bool | None = None,
     minimum_linear_solve_count: int = 0,
+    expected_point_count: int | None = None,
 ) -> None:
     """Check legacy CPU fields or a complete, per-call strict GPU receipt.
 
@@ -46,6 +112,7 @@ def require_fem_execution(
         _require(payload.get("resolved_precision") == "double", "result is not FP64")
         if execution is not None:
             _require(isinstance(execution, dict), "CPU execution attestation is malformed")
+            _require("host_point_publication" not in execution, "unexpected CPU publication record")
             requested = execution.get("requested_execution")
             resolved = execution.get("resolved_execution")
             _require(
@@ -129,14 +196,18 @@ def require_fem_execution(
     ordinal = resolved.get("device_ordinal")
     capability = resolved.get("compute_capability")
     uuid = resolved.get("device_uuid")
-    _require(type(ordinal) is int and ordinal >= 0, "GPU artifact has no valid device ordinal")
+    _require(type(ordinal) is int and 0 <= ordinal < 1 << 31, "GPU artifact has no valid device ordinal")
     _require(
         isinstance(capability, list)
         and len(capability) == 2
-        and all(type(value) is int and value >= 0 for value in capability),
+        and all(type(value) is int and 0 <= value < 1 << 32 for value in capability)
+        and capability[0] > 0,
         "GPU artifact has no valid compute capability",
     )
-    _require(isinstance(uuid, str) and _DEVICE_UUID_RE.fullmatch(uuid) is not None, "GPU artifact has no valid device UUID")
+    _require(
+        isinstance(uuid, str) and _DEVICE_UUID_RE.fullmatch(uuid) is not None and uuid != "0" * 32,
+        "GPU artifact has no valid device UUID",
+    )
 
     _require(receipt.get("precision") == "double", "native GPU receipt is not FP64")
     _require(
@@ -175,6 +246,7 @@ def require_fem_execution(
             f"native GPU receipt has invalid {key}",
         )
     _require(receipt["total_seconds"] > 0.0, "native GPU receipt has no elapsed execution time")
+    _require_point_publication(execution, executor, expected_point_count)
 
 
 def require_hill_device(

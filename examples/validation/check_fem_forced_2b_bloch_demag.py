@@ -20,6 +20,7 @@ from scipy.optimize import linear_sum_assignment
 if __package__:
     from ._fem_execution_attestation import (
         require_fem_execution,
+        require_orbit_point_identity,
         require_hill_device,
         require_source_manifest_pin,
     )
@@ -28,6 +29,7 @@ if __package__:
 else:
     from _fem_execution_attestation import (
         require_fem_execution,
+        require_orbit_point_identity,
         require_hill_device,
         require_source_manifest_pin,
     )
@@ -312,6 +314,7 @@ def _source_orbit_identity(
         expected_backend=expected_backend,
         expected_device=expected_device,
         expected_executor="mfem_cuda_driven_orbit_hbm_v1" if expected_device == "gpu" else None,
+        expected_point_count=frc_manifest["point_count"],
         expected_linear_solver="cusolverDnDgetrf_getrs" if expected_device == "gpu" else None,
         expected_linear_solver_execution="cuda" if expected_device == "gpu" else None,
         expected_host_solver_fallback=False if expected_device == "gpu" else None,
@@ -378,7 +381,12 @@ def _source_orbit_identity(
     point_line = point_lines[point_index]
     point = json.loads(point_line)
     expected_field_array = f"stages/stage_{point_index:04d}_orbit/fields/m"
-    if point.get("index") != point_index or point.get("field_array") != expected_field_array:
+    if (
+        "execution" in point
+        or type(point.get("index")) is not int
+        or point["index"] != point_index
+        or point.get("field_array") != expected_field_array
+    ):
         raise ValueError("source FRC point-zero index is malformed")
     source_point_digest = hashlib.sha256(point_line).hexdigest()
     omega = float(point.get("angular_frequency_rad_s", math.nan))
@@ -416,6 +424,11 @@ def _source_orbit_identity(
         stored[phase] = spins
         phase_digest.update(chunk)
     expected_phase_digest = phase_digest.hexdigest()
+    if point.get("phase_samples_sha256") != expected_phase_digest:
+        raise ValueError("wrong FRC point phase digest")
+    require_orbit_point_identity(
+        store, provenance, point_index, target="nonlinear_frc", phase_count=32
+    )
 
     for record in records:
         if (
