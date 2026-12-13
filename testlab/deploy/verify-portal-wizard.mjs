@@ -39,9 +39,28 @@ async function verifyMx3Draft(page, origin, show) {
     ]),
   ].join("\n");
   const script = id("definition-code-editor").locator(".cm-content");
+  const isTranslation = request => request.method() === "POST"
+    && new URL(request.url()).pathname === "/api/studies/translate-mx3";
+  const sources = [];
+  const track = request => {
+    if (isTranslation(request)) sources.push(request.postDataJSON().mx3_source);
+  };
+  page.on("request", track);
+  async function requestTranslation(button, source) {
+    // The local AST process may cold-start. Wait for this source's HTTP result
+    // before applying the UI assertion timeout to rendering.
+    const [response] = await Promise.all([
+      page.waitForResponse(res => isTranslation(res.request()) && res.request().postDataJSON().mx3_source === source),
+      id(button).click(),
+    ]);
+    assert.equal(response.status(), 200);
+    const { translation } = await response.json();
+    assert.equal(translation.translator_source, "fullmag_importer");
+  }
   await editCode(page, "definition-code-editor", manual, true);
-  await editCode(page, "def-mx3-textarea", mx3 + '\nexpect("bad", B_demag.Average()[4], 0, 1e-4)', true);
-  await id("def-translate-mx3-btn").click();
+  const bad = mx3 + '\nexpect("bad", B_demag.Average()[4], 0, 1e-4)';
+  await editCode(page, "def-mx3-textarea", bad, true);
+  await requestTranslation("def-translate-mx3-btn", bad);
   await expect(id("mx3-import-error")).toContainText("Linia 16 · Indeks 4 jest poza zakresem");
   await expect(id("mx3-import-error")).toContainText("0, 1 lub 2");
   await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -51,7 +70,7 @@ async function verifyMx3Draft(page, origin, show) {
   await expect(id("mx3-import-error")).toHaveCount(0);
   const summary = id("mx3-import-summary");
   await expect(summary).toHaveCount(0);
-  await id("def-analyze-mx3-btn").click();
+  await requestTranslation("def-analyze-mx3-btn", mx3);
   await expect(summary).toContainText("Odczyty statyczne · 3");
   await expect(summary).toContainText("Porównywalne kryteria · 9 z 9");
   await expect(summary).toContainText("Kryteria w szkicu · 1");
@@ -80,6 +99,8 @@ async function verifyMx3Draft(page, origin, show) {
   await expect(script).toContainText("add_static_probe");
   await expect(script).not.toContainText("manual_metric");
   await expect(summary).toContainText("Kryteria w szkicu · 10");
+  page.off("request", track);
+  assert.deepEqual(sources, [bad, mx3], "Apply the reviewed script without repeated translation after cancellation");
   await expect(summary).toContainText("W zapisanej wersji · 1");
   await id("def-undo-translation-btn").click();
   await expect(script).toContainText("manual_metric");

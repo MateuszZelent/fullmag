@@ -166,9 +166,10 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const [editorLayout, setEditorLayout] = useState<"split" | "files">("files");
   const [leftCompareFile, setLeftCompareFile] = useState<string>("");
   const [rightCompareFile, setRightCompareFile] = useState<string>("");
-  const [translating, setTranslating] = useState(false);
+  const [translationMode, setTranslationMode] = useState<"analysis" | "translate" | "criteria" | null>(null);
+  const translating = translationMode !== null;
   const [translationScope] = useState(createMx3TranslationScope);
-  const [analysis, setAnalysis] = useState<Mx3TranslateResponse | null>(null);
+  const [analysis, setAnalysis] = useState<{ source: string; result: Mx3TranslateResponse } | null>(null);
   const [liveTranslation, setLiveTranslation] = useState<Mx3TranslateResponse | null>(null);
   const [femPreviewResult, setFemPreviewResult] = useState<FemPreviewResult | null>(null);
   const [previousEntrypointBeforeTranslate, setPreviousEntrypointBeforeTranslate] = useState<{
@@ -201,6 +202,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const isDraftAttachedMx3 =
     isSolver && fileContents["reference.mx3"] !== undefined && !files.includes("reference.mx3");
   const mx3Source = isSolver ? fileContents["reference.mx3"] : undefined;
+  const reviewedSource = analysis && analysis.source === mx3Source ? analysis.result : null;
   const stepId = version.manifest.steps[0]?.step_id ?? "run_study";
   const sourceCriteriaStale = filesReady && hasMx3File && mx3Source !== (criteriaSource ?? savedMx3?.content)
     && retainedDefinitionRows(assertionRows, stepId).length !== assertionRows.length;
@@ -326,7 +328,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setCriteriaSource(draftForVersion?.criteriaSource ?? null);
     setAssertionRows(draftForVersion ? [...draftForVersion.assertionRows] : toEditableRows(version.manifest.assertions));
     setAssertionsDirty(draftForVersion?.assertionsDirty ?? false);
-    setTranslating(false);
+    setTranslationMode(null);
     setDryResult(null);
     setStatusMessage(null);
     setErrorMessage(null);
@@ -501,7 +503,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
 
   const invalidateTranslation = () => {
     translationScope.invalidate();
-    setTranslating(false);
+    setTranslationMode(null);
     setPreviousEntrypointBeforeTranslate(null);
   };
   const discardSourceCriteria = () => {
@@ -638,19 +640,28 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       setErrorMessage("Uzupełnij kod w pliku reference.mx3.");
       return;
     }
-    const current = translationScope.begin();
-    setTranslating(true);
     setErrorMessage(null);
     setStatusMessage(null);
+    // Apply the exact translation the user reviewed. Explicit analysis always
+    // retries the importer, as do edits, diagnostics and offline translations.
+    if (mode !== "analysis" && reviewedSource?.translator_source === "fullmag_importer"
+        && reviewedSource.fidelity_status === "verified" && !reviewedSource.diagnostics.length
+        && !mx3ImportFailure(reviewedSource)) {
+      applyTranslation(reviewedSource, mode === "translate");
+      return;
+    }
+    const current = translationScope.begin();
+    setTranslationMode(mode);
+    setAnalysis(null);
     try {
       const result = await testlabApi.translateMx3(mx3Source);
       if (!current()) return;
-      setAnalysis(result);
+      setAnalysis({ source: mx3Source, result });
       if (mode !== "analysis" && !mx3ImportFailure(result)) applyTranslation(result, mode === "translate");
     } catch (err) {
       if (current()) setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
-      if (current()) setTranslating(false);
+      if (current()) setTranslationMode(null);
     }
   };
 
@@ -931,7 +942,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     }
   };
 
-  const review = analysis ?? liveTranslation;
+  const review = reviewedSource ?? liveTranslation;
   const importFailure = review && mx3ImportFailure(review);
   const comparableCount = review ? mx3ImportSummary(review).eligible : 0;
   const isComparison = ({ kind }: { kind: string }) => kind === "numeric.close" || kind === "parity.close";
@@ -1044,7 +1055,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
             data-testid="definition-refresh-criteria"
             onClick={() => void handleTranslateMx3("criteria")}>
             <RefreshCw size={13} aria-hidden="true" />
-            {translating ? "Odświeżanie…" : "Odśwież kryteria"}
+            {translationMode === "criteria" ? "Odświeżanie…" : "Odśwież kryteria"}
           </button>
         </div>
       )}
@@ -1103,7 +1114,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 <button type="button" className="fm-button fm-button--secondary"
                   disabled={translating || loadingFile || savingVersion}
                   onClick={() => void handleTranslateMx3("analysis")} data-testid="def-analyze-mx3-btn">
-                  Analizuj .mx3
+                  {translationMode === "analysis" ? "Analiza…" : "Analizuj .mx3"}
                 </button>
                 <button
                   type="button"
@@ -1113,12 +1124,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   onClick={() => void handleTranslateMx3()}
                   data-testid="def-translate-mx3-btn"
                 >
-                  {translating ? (
+                  {translationMode === "translate" ? (
                     <RefreshCw size={13} className="tl-spin" aria-hidden="true" />
                   ) : (
                     <Wand2 size={13} aria-hidden="true" />
                   )}
-                  <span>{translating ? "Analiza…" : "Przetłumacz .mx3"}</span>
+                  <span>{translationMode === "translate" ? "Tłumaczenie…" : "Przetłumacz .mx3"}</span>
                 </button>
                 {isDraftAttachedMx3 ? (
                   <button
