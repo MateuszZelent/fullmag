@@ -101,6 +101,9 @@ public:
 
     bool prepare(std::string &error);
 
+    // Number of distinct finite-air operators assembled since prepare().
+    std::size_t poisson_assembly_count() const noexcept;
+
     // Global cross-section node indices in the stable AoS spin order.
     const std::vector<std::uint32_t> &magnetic_nodes() const noexcept;
 

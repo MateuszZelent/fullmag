@@ -1,5 +1,6 @@
 //! Native full-vector FEM waveguide solve on a triangular P1 cross section.
 
+use super::nonlinear_orbit::{valid_conservative_samples, ConservativeCertificate};
 use super::{ffi, RunError};
 use fullmag_ir::{FemWaveguideOrbitPlanIR, NonlinearOrbitParametersIR};
 use std::ffi::{c_void, CStr};
@@ -9,6 +10,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) struct NativeWaveguideOrbit {
     pub samples: Vec<[f64; 3]>,
     pub certificate: ffi::fullmag_fem_waveguide_orbit_certificate_v1,
+}
+
+fn certificate_matches_request(
+    certificate: &ffi::fullmag_fem_waveguide_orbit_certificate_v1,
+    orbit: &NonlinearOrbitParametersIR,
+    target_j_s_per_m: Option<f64>,
+) -> bool {
+    ConservativeCertificate {
+        harmonics: certificate.harmonics,
+        phase_samples: certificate.phase_samples,
+        validation_samples: certificate.validation_samples,
+        output_phase_count: certificate.output_phase_count,
+        angular_frequency_rad_s: certificate.angular_frequency_rad_s,
+        action: certificate.action_j_s_per_m,
+        relative_llg_residual: certificate.relative_llg_residual,
+        projected_residual: certificate.projected_residual,
+        unfolding_parameter: certificate.unfolding_parameter,
+    }
+    .matches(orbit, target_j_s_per_m)
 }
 
 pub(crate) fn solve_waveguide_orbit(
@@ -118,15 +138,10 @@ pub(crate) fn solve_waveguide_orbit(
     if certificate.abi_version != ffi::FULLMAG_FEM_WAVEGUIDE_ORBIT_ABI_V1
         || certificate.struct_size as usize
             != size_of::<ffi::fullmag_fem_waveguide_orbit_certificate_v1>()
-        || certificate.output_phase_count != orbit.output_phase_count
-        || !certificate.angular_frequency_rad_s.is_finite()
-        || certificate.angular_frequency_rad_s <= 0.0
-        || !certificate.action_j_s_per_m.is_finite()
-        || certificate.action_j_s_per_m <= 0.0
-        || !certificate.relative_llg_residual.is_finite()
-        || certificate.relative_llg_residual < 0.0
-        || certificate.relative_llg_residual > orbit.llg_residual_rtol
-        || samples.iter().flatten().any(|value| !value.is_finite())
+        || !certificate_matches_request(&certificate, orbit, waveguide.action_target_j_s_per_m)
+        || !valid_conservative_samples(&plan.reference_m_xyz, &samples, |i| {
+            plan.reference_m_xyz[i] != [0.0; 3]
+        })
     {
         return Err(err(
             "Native FEM returned an invalid waveguide orbit certificate".into(),
@@ -143,4 +158,45 @@ unsafe extern "C" fn poll_interrupt(context: *mut c_void) -> i32 {
     // Received only while solve_waveguide_orbit borrows the flag.
     let flag = unsafe { &*context.cast::<AtomicBool>() };
     i32::from(flag.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::nonlinear_orbit::test_orbit_parameters;
+    use super::{certificate_matches_request, ffi};
+
+    fn valid_certificate() -> ffi::fullmag_fem_waveguide_orbit_certificate_v1 {
+        ffi::fullmag_fem_waveguide_orbit_certificate_v1 {
+            abi_version: ffi::FULLMAG_FEM_WAVEGUIDE_ORBIT_ABI_V1,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_waveguide_orbit_certificate_v1>()
+                as u32,
+            harmonics: 2,
+            phase_samples: 64,
+            validation_samples: 129,
+            output_phase_count: 16,
+            angular_frequency_rad_s: 4.0e8,
+            action_j_s_per_m: 1.0e-26,
+            relative_llg_residual: 1.0e-10,
+            projected_residual: 1.0e-12,
+            unfolding_parameter: 0.0,
+        }
+    }
+
+    #[test]
+    fn waveguide_certificate_compares_action_to_the_per_length_target() {
+        let mut orbit = test_orbit_parameters();
+        orbit.action_target_j_s = None;
+        let mut cert = valid_certificate();
+        assert!(certificate_matches_request(&cert, &orbit, Some(1.0e-26)));
+        assert!(!certificate_matches_request(&cert, &orbit, Some(1.0e-24)));
+        cert.phase_samples = 9;
+        cert.validation_samples = 19;
+        assert!(!certificate_matches_request(&cert, &orbit, None));
+        cert = valid_certificate();
+        cert.unfolding_parameter = f64::NAN;
+        assert!(!certificate_matches_request(&cert, &orbit, None));
+        cert = valid_certificate();
+        cert.action_j_s_per_m = -1.0;
+        assert!(!certificate_matches_request(&cert, &orbit, None));
+    }
 }

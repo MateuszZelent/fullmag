@@ -34,13 +34,7 @@ mod origin_tests {
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),
             },
-            provenance: ProvenancePlanIR {
-                notes: Vec::new(),
-                integrator_resolution: None,
-                fem_eigen_execution_resolution: None,
-                physics_graph: None,
-                gpu_selection: None,
-            },
+            provenance: ProvenancePlanIR::default(),
         };
 
         let layout = current_artifact_layout(&ProblemIR::bootstrap_example(), &plan);
@@ -361,6 +355,26 @@ pub(crate) fn execution_plan_log_lines(
                         "Driven LLG FRC: {:.8e} Hz → {:.8e} Hz with PALC, {} phases per orbit",
                         drive.frequency_start_hz, drive.frequency_stop_hz, orbit.output_phase_count,
                     ));
+                }
+                if let Some(auto) = orbit.auto_oscillator.as_deref() {
+                    if let (Some(second_j), Some(continuation)) = (
+                        auto.second_current_density_a_per_m2,
+                        auto.continuation.as_ref(),
+                    ) {
+                        lines.push(format!(
+                            "Auto-oscillator LLGS current anchors J0={:.8e} J1={:.8e} A/m², {} requested PALC steps, {} phases per point",
+                            auto.current_density_a_per_m2,
+                            second_j,
+                            continuation.max_steps,
+                            orbit.output_phase_count,
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "Auto-oscillator LLGS: J={:.8e} A/m², single HBM S2 point, {} phases per orbit",
+                            auto.current_density_a_per_m2,
+                            orbit.output_phase_count,
+                        ));
+                    }
                 }
             }
         }

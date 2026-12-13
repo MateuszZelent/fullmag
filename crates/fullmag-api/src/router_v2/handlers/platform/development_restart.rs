@@ -1395,13 +1395,7 @@ mod tests {
             },
             backend_plan: fullmag_ir::BackendPlanIR::Fdm(fullmag_ir::FdmPlanIR::default()),
             output_plan: fullmag_ir::OutputPlanIR { outputs: Vec::new() },
-            provenance: fullmag_ir::ProvenancePlanIR {
-                notes: Vec::new(),
-                integrator_resolution: None,
-                fem_eigen_execution_resolution: None,
-                physics_graph: None,
-                gpu_selection: None,
-            },
+            provenance: fullmag_ir::ProvenancePlanIR::default(),
         };
         serde_json::json!({
             "schema_version": crate::live_scene_preparation::LIVE_SCENE_PREPARATION_READ_MODEL_SCHEMA,

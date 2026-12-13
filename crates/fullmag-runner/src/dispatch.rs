@@ -11,7 +11,7 @@
 //! - `gpu`: force native FEM GPU, fail if unavailable
 
 use fullmag_ir::{
-    BackendPlanIR, ExecutionMode, ExecutionPlanIR, FdmFftPlanIR, FdmPlanIR, FemEigenPlanIR,
+    BackendPlanIR, ExecutionMode, ExecutionPlanIR, FdmFftPlanIR, FdmPlanIR, FdmEigenPlanIR, FemEigenPlanIR,
     FemMeshPartSelector, FemPlanIR, OutputIR, ProblemIR, RelaxationAlgorithmIR,
 };
 use serde_json::Value;
@@ -1670,6 +1670,11 @@ pub(crate) fn resolve_with_registry_for_plan(
     explicit_selection: bool,
     preview_enabled: bool,
 ) -> Result<DispatchEngineResolution, RunError> {
+    if matches!(problem.study, fullmag_ir::StudyIR::DispersiveNep { .. }) {
+        crate::dispersive_nep::checked_plan(problem, plan)?;
+        crate::validate_execution_plan_mechanics_support_for_device(problem, plan)?;
+        return resolve_fem_nonlinear_orbit_runtime(problem, registry);
+    }
     crate::validate_execution_plan_mechanics_support_for_device(problem, plan)?;
     let resolved = match registry {
         Some(registry) => match &plan.backend_plan {
@@ -1883,6 +1888,11 @@ pub(crate) fn resolve_with_registry_for_plan(
             }
         },
     }?;
+    if let (BackendPlanIR::FdmEigen(eigen), DispatchEngine::Fdm(engine)) =
+        (&plan.backend_plan, resolved.engine)
+    {
+        crate::fdm::spectral::validate_fdm_eigen_engine(eigen, engine)?;
+    }
     let mechanics_permitted = match resolved.engine {
         DispatchEngine::Fdm(FdmEngine::CpuReference) => true,
         DispatchEngine::Fdm(FdmEngine::CpuNativeHpc | FdmEngine::CudaFdm) => !preview_enabled,
@@ -1914,10 +1924,26 @@ fn resolve_fem_nonlinear_orbit_runtime(
     })
 }
 
+pub(crate) fn resolve_fdm_eigen_engine(
+    problem: &ProblemIR,
+    plan: &FdmEigenPlanIR,
+) -> Result<FdmEngine, RunError> {
+    let engine = resolve_fdm_spectral_engine(problem, plan.fdm_base.precision)?;
+    crate::fdm::spectral::validate_fdm_eigen_engine(plan, engine)?;
+    Ok(engine)
+}
+
 pub(crate) fn resolve_fdm_spectral_use_gpu(
     problem: &ProblemIR,
     precision: fullmag_ir::ExecutionPrecision,
 ) -> Result<bool, RunError> {
+    Ok(resolve_fdm_spectral_engine(problem, precision)? == FdmEngine::CudaFdm)
+}
+
+fn resolve_fdm_spectral_engine(
+    problem: &ProblemIR,
+    precision: fullmag_ir::ExecutionPrecision,
+) -> Result<FdmEngine, RunError> {
     if precision != fullmag_ir::ExecutionPrecision::Double {
         return Err(RunError {
             message: "UnsupportedPrecision(\"fdm_coupled_spectral_requires_double\"): coupled FDM \
@@ -1925,8 +1951,7 @@ pub(crate) fn resolve_fdm_spectral_use_gpu(
                 .to_string(),
         });
     }
-    let resolution = resolve_fdm_engine_with_trail(problem)?;
-    Ok(matches!(resolution.engine, FdmEngine::CudaFdm))
+    Ok(resolve_fdm_engine_with_trail(problem)?.engine)
 }
 
 pub(crate) fn resolve_fem_engine_for_plan_with_trail(
@@ -5920,6 +5945,307 @@ mod tests {
             equilibrium_mechanics: None,
             mechanical_damping_policy: None,
         }
+    }
+
+    fn tiny_fem_nep_problem(temp: &TempDirGuard) -> ProblemIR {
+        use fullmag_ir::{DispersiveNepParametersIR, StudyIR};
+
+        let u0 = temp.path.join("u0.json");
+        fs::write(&u0, "[0,0,0,0,0,0,0,0,0,0,0,0]").unwrap();
+
+        // Plan the coupled problem from its actual mesh and material modules.
+        let mut problem = fem_policy_problem();
+        problem.backend_policy.execution_precision = ExecutionPrecision::Double;
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".into(),
+            serde_json::json!({"backend":"fem","device":"cpu","precision":"double"}),
+        );
+        let nep: DispersiveNepParametersIR = serde_json::from_value(serde_json::json!({
+            "frequency_min_hz": 1.0e9, "frequency_max_hz": 2.0e9,
+            "equilibrium_source": "provided", "max_candidates": 4
+        }))
+        .unwrap();
+        problem.magnets[0].initial_magnetization =
+            Some(fullmag_ir::InitialMagnetizationIR::Uniform {
+                value: [1.0, 0.0, 0.0],
+            });
+        let mut mesh = tiny_fem_plan().mesh;
+        for node in &mut mesh.nodes {
+            for coordinate in node {
+                *coordinate *= 2.0e-9;
+            }
+        }
+        problem.geometry_assets = Some(fullmag_ir::GeometryAssetsIR {
+            fdm_grid_assets: vec![],
+            fem_mesh_assets: vec![],
+            fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
+                mesh_source: None,
+                mesh: Some(mesh),
+                region_markers: vec![fullmag_ir::FemDomainRegionMarkerIR {
+                    geometry_name: "strip".into(),
+                    marker: 1,
+                }],
+                object_region_markers: vec![],
+                build_report: None,
+            }),
+        });
+        problem
+            .elasticity_modules
+            .push(fullmag_ir::ObjectElasticityModuleIR {
+                id: "strip:elastic".into(),
+                object_id: "strip".into(),
+                density_kg_m3: 5170.0,
+                stiffness: fullmag_ir::StiffnessTensorIR::Cubic {
+                    c11_pa: 269e9,
+                    c12_pa: 107.7e9,
+                    c44_pa: 76.4e9,
+                },
+                damping: fullmag_ir::MechanicalDampingIR::None,
+                crystal_rotation_so3: None,
+                absorbing_boundary: None,
+                thermal_bath_enabled: false,
+                kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+                constitutive_model:
+                    fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
+            });
+        problem
+            .magnetoelastic_modules
+            .push(fullmag_ir::ObjectMagnetoelasticModuleIR {
+                id: "strip:mel".into(),
+                object_id: "strip".into(),
+                law: fullmag_ir::MagnetostrictionLawIR::Cubic {
+                    name: "me".into(),
+                    b1: 3e5,
+                    b2: 5e5,
+                },
+                include_lattice_rotation: false,
+                include_shape_rotation: false,
+                include_barnett_gyromagnetic: false,
+                anisotropy_reference: fullmag_ir::AnisotropyReferenceIR::Clamped,
+                shape_normal: [0.0, 0.0, 1.0],
+            });
+        problem.equilibrium_mechanical_state = Some(fullmag_ir::EquilibriumMechanicalStateIR {
+            u0_tensor_id: u0.to_string_lossy().into_owned(),
+            u0_sha256: Some(
+                "901ec97c904834add800efc99ed2a576546678983d5217690d6f1a3c759ac91f".into(),
+            ),
+            eps0_tensor_id: None,
+            elastic_residual_norm: 0.0,
+            producer: None,
+        });
+        problem.study = StudyIR::DispersiveNep {
+            dynamics: problem.study.dynamics().clone(),
+            sampling: fullmag_ir::SamplingIR {
+                outputs: vec![],
+                table_autosave: None,
+                stage_autosave: None,
+            },
+            nep,
+        };
+        problem
+    }
+
+    #[test]
+    fn dispersive_nep_rejects_a_valid_plan_from_another_problem() {
+        use fullmag_ir::StudyIR;
+
+        let _guard = env_lock().lock().expect("env mutex");
+        let temp = TempDirGuard::new();
+        let problem = tiny_fem_nep_problem(&temp);
+        let plan = fullmag_plan::plan(&problem).expect("coupled NEP plan");
+
+        let encoded = serde_json::to_vec(&plan).unwrap();
+        let recovered = serde_json::from_slice::<fullmag_ir::ExecutionPlanIR>(&encoded).unwrap();
+        assert_eq!(plan, recovered);
+        let mut labeled = problem.clone();
+        for key in [
+            "producer_run_id",
+            "producer_stage_id",
+            "producer_stage_kind",
+        ] {
+            labeled
+                .problem_meta
+                .runtime_metadata
+                .insert(key.into(), serde_json::json!("session"));
+        }
+        crate::dispersive_nep::checked_plan(&labeled, &recovered).unwrap();
+        let mut unbound = recovered;
+        unbound.provenance.dispersive_nep_binding_sha256 = None;
+        assert!(crate::dispersive_nep::checked_plan(&problem, &unbound).is_err());
+        assert!(crate::resolve_planned_runtime_capabilities(&problem, &unbound).is_err());
+
+        // Both independently planned problems are valid, with the same k,
+        // frequency window and solver. Their physical operators differ.
+        let other_plan = |change: fn(&mut ProblemIR)| {
+            let mut other = problem.clone();
+            change(&mut other);
+            let other_plan = fullmag_plan::plan(&other).expect("second valid NEP plan");
+            crate::dispersive_nep::checked_plan(&other, &other_plan).unwrap();
+            let error = crate::dispersive_nep::checked_plan(&problem, &other_plan)
+                .expect_err("foreign NEP plan");
+            assert!(error
+                .message
+                .contains("matching native FEM CPU P1 FP64 plan"));
+            assert!(crate::resolve_planned_runtime_capabilities(&problem, &other_plan).is_err());
+            assert!(crate::resolve_planned_runtime_engine(&problem, &other_plan).is_err());
+            assert!(crate::dispersive_nep::checked_plan(&other, &plan).is_err());
+
+            // Swapping the backend while retaining the original receipt must
+            // also fail. An already cancelled run still checks this contract
+            // without loading the solver or opening a displacement file.
+            let mut swapped = plan.clone();
+            swapped.backend_plan = other_plan.backend_plan;
+            assert!(crate::dispersive_nep::checked_plan(&problem, &swapped).is_err());
+            #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+            {
+                let cancelled = std::sync::atomic::AtomicBool::new(true);
+                let result = crate::dispersive_nep::run_dispersive_nep(
+                    &problem,
+                    &swapped,
+                    &temp.path,
+                    Some(&cancelled),
+                );
+                assert!(result
+                    .err()
+                    .expect("mismatched operator is checked before cancellation")
+                    .message
+                    .contains("matching native FEM CPU P1 FP64 plan"));
+            }
+        };
+        other_plan(|p| {
+            let asset = p
+                .geometry_assets
+                .as_mut()
+                .unwrap()
+                .fem_domain_mesh_asset
+                .as_mut()
+                .unwrap();
+            asset.mesh.as_mut().unwrap().nodes[1][0] *= 1.1;
+        });
+        other_plan(|p| p.materials[0].saturation_magnetisation *= 1.25);
+        other_plan(|p| p.elasticity_modules[0].density_kg_m3 *= 1.1);
+        other_plan(|p| {
+            p.equilibrium_mechanical_state
+                .as_mut()
+                .unwrap()
+                .elastic_residual_norm = 1e-12;
+        });
+        other_plan(|p| {
+            let StudyIR::DispersiveNep { dynamics, .. } = &mut p.study else {
+                unreachable!()
+            };
+            let fullmag_ir::DynamicsIR::Llg {
+                gyromagnetic_ratio, ..
+            } = dynamics;
+            *gyromagnetic_ratio *= 1.01;
+        });
+        other_plan(|p| {
+            p.magnets[0].initial_magnetization =
+                Some(fullmag_ir::InitialMagnetizationIR::Uniform {
+                    value: [0.0, 1.0, 0.0],
+                });
+        });
+    }
+
+    #[test]
+    fn dispersive_nep_session_uses_native_cpu_instead_of_the_modal_carrier() {
+        use fullmag_ir::{EigenTargetIR, KSamplingIR};
+
+        let _guard = env_lock().lock().expect("env mutex");
+        let temp = TempDirGuard::new();
+        let runtimes = temp.path.join("runtimes");
+        let pack = runtimes.join("fem-cpu");
+        fs::create_dir_all(&pack).unwrap();
+        fs::write(pack.join("worker"), b"stub").unwrap();
+        fs::write(
+            pack.join("manifest.json"),
+            r#"{
+                "family": "fem-cpu", "version": "0.1.0", "worker": "worker",
+                "engines": [{"backend":"fem","device":"cpu","precision":"double"}]
+            }"#,
+        )
+        .unwrap();
+        let registry = RuntimeRegistry::discover(&runtimes);
+        let empty = RuntimeRegistry::discover(&temp.path.join("empty"));
+        let problem = tiny_fem_nep_problem(&temp);
+        let plan = fullmag_plan::plan(&problem).expect("coupled NEP plan");
+
+        let resolve = |plan: &fullmag_ir::ExecutionPlanIR, registry: &RuntimeRegistry| {
+            crate::resolve_planned_session_runtime_with_registry_and_preview(
+                &problem,
+                plan,
+                Some(registry),
+                true,
+            )
+        };
+        let session = resolve(&plan, &registry).expect("native CPU session");
+        assert_eq!(
+            session.resolved_engine_id.as_deref(),
+            Some("fem_cpu_native")
+        );
+        assert_eq!(session.resolved_runtime_family.as_deref(), Some("fem-cpu"));
+        assert_eq!(session.resolved_worker.as_deref(), Some("worker"));
+        assert_eq!(session.resolved_device, "cpu");
+        assert_eq!(session.resolved_precision, "double");
+        assert!(session.resolved_fallback.is_none());
+        assert!(resolve(&plan, &empty).is_err());
+        let registry_result = crate::solver_runtime::registry::resolve_with_registry(
+            &problem,
+            &plan,
+            Some(&registry),
+            true,
+            false,
+        )
+        .expect("registry must accept the same carrier");
+        assert_eq!(registry_result.resolved_device, "cpu");
+        assert!(registry_result.fallback.is_none());
+        let capabilities = crate::resolve_planned_runtime_capabilities(&problem, &plan).unwrap();
+        assert_eq!(
+            capabilities.engine_id,
+            crate::capabilities::RuntimeEngineId::FemCpuNative
+        );
+        assert!(capabilities.preview_quantities.is_empty());
+        assert!(!capabilities.supports_lossy_fallback_override);
+
+        // A preview marker is not a real equilibrium. It remains ineligible
+        // until execution binds the previous relaxation's displacement.
+        let mut preview = plan.clone();
+        let BackendPlanIR::FemEigen(fem) = &mut preview.backend_plan else {
+            unreachable!()
+        };
+        fem.equilibrium_mechanics.as_mut().unwrap().u0_tensor_id =
+            "stage_handoff:previous_relax".into();
+        assert!(resolve(&preview, &registry).is_err());
+
+        let rejects = |change: fn(&mut FemEigenPlanIR)| {
+            let mut inconsistent = plan.clone();
+            let BackendPlanIR::FemEigen(fem) = &mut inconsistent.backend_plan else {
+                unreachable!()
+            };
+            change(fem);
+            let error = resolve(&inconsistent, &registry).expect_err("inconsistent NEP plan");
+            assert!(error
+                .message
+                .contains("matching native FEM CPU P1 FP64 plan"));
+        };
+        rejects(|fem| fem.damping_policy = fullmag_ir::EigenDampingPolicyIR::Ignore);
+        rejects(|fem| fem.count += 1);
+        rejects(|fem| fem.mesh.nodes[1][0] *= 1.1);
+        rejects(|fem| fem.equilibrium_magnetization[0] = [0.0, 0.0, 1.0]);
+        rejects(|fem| {
+            fem.equilibrium_mechanics
+                .as_mut()
+                .unwrap()
+                .elastic_residual_norm = 1e-12
+        });
+        rejects(|fem| fem.target = EigenTargetIR::Lowest);
+        rejects(|fem| fem.operator.kind = fullmag_ir::EigenOperatorIR::LinearizedLlg);
+        rejects(|fem| fem.operator.include_demag = !fem.enable_demag);
+        rejects(|fem| {
+            fem.k_sampling = Some(KSamplingIR::Single {
+                k_vector: [1.0, 0.0, 0.0],
+            });
+        });
     }
 
     #[test]

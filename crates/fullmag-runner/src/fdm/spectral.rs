@@ -19,12 +19,13 @@ use std::path::Path;
 
 use fullmag_ir::{
     AcousticDriveIR, EigenDampingPolicyIR, EigenTargetIR, ElectricBoundaryConditionIR,
-    EquilibriumMechanicalStateIR, ExchangeBoundaryCondition, ExecutionPrecision, FdmEigenPlanIR,
-    FdmElastodynamicsPlanIR, FdmFrequencyResponsePlanIR, FdmMechanicalLayoutIR, FdmPlanIR,
-    KSamplingIR, MagnetostrictionLawIR, MechanicalBoundaryConditionIR, MechanicalDampingIR,
-    PhaseConventionIR, SpinWaveBoundaryKindIR,
+    EquilibriumMechanicalStateIR, ExchangeBoundaryCondition, ExecutionPrecision,
+    FdmDemagPeriodicityIR, FdmEigenPlanIR, FdmElastodynamicsPlanIR, FdmFrequencyResponsePlanIR,
+    FdmMechanicalLayoutIR, FdmPlanIR, KSamplingIR, MagnetostrictionLawIR,
+    MechanicalBoundaryConditionIR, MechanicalDampingIR, PhaseConventionIR, SpinWaveBoundaryKindIR,
 };
 
+use crate::solver_runtime::engine::{fdm_engine_id, FdmEngine};
 use crate::types::{
     AuxiliaryArtifact, ExecutedRun, ExecutionProvenance, RunError, RunResult, RunStatus, StepStats,
 };
@@ -180,6 +181,9 @@ fn load_and_validate_fdm_equilibrium_u0(
 pub(crate) fn validate_fdm_eigen_execution_support(
     plan: &FdmEigenPlanIR,
 ) -> Result<(), RunError> {
+    let Some(elasto) = plan.elastodynamics.as_ref() else {
+        return validate_fdm_bloch_slab_eigen(plan);
+    };
     if plan.fdm_base.precision != ExecutionPrecision::Double {
         return Err(RunError {
             message: "UnsupportedPrecision(\"fdm_coupled_spectral_requires_double\"): coupled FDM \
@@ -187,11 +191,6 @@ pub(crate) fn validate_fdm_eigen_execution_support(
                 .to_string(),
         });
     }
-    let Some(elasto) = plan.elastodynamics.as_ref() else {
-        return Err(RunError {
-            message: "Coupled FDM eigenmodes requires resolved elastodynamics plan".to_string(),
-        });
-    };
     validate_common_fdm_spectral_features("eigenmodes", &plan.fdm_base, elasto)?;
     if !plan.is_elastic_only() || plan.equilibrium_mechanics.is_some() {
         validate_fdm_equilibrium_mechanics_metadata(plan.equilibrium_mechanics.as_ref(), "eigenmodes")?;
@@ -570,9 +569,321 @@ fn c_error_buf_to_string(buf: &[u8]) -> String {
     String::from_utf8_lossy(&buf[..end]).trim().to_string()
 }
 
+const FDM_BLOCH_SLAB_SOLVER_MODEL: &str = "fdm_bloch_slab_hermitian";
+
+fn validate_fdm_bloch_slab_eigen(plan: &FdmEigenPlanIR) -> Result<(), RunError> {
+    use super::bloch_slab_eigen::MAX_BLOCH_SLAB_EIGEN_LAYERS;
+    let base = &plan.fdm_base;
+    let [nx, ny, nz] = base.grid.cells;
+    if plan.spin_wave_bc.kind() != SpinWaveBoundaryKindIR::Floquet
+        || !matches!(plan.equilibrium, fullmag_ir::EquilibriumSourceIR::Provided)
+        || plan.damping_policy != EigenDampingPolicyIR::Ignore
+        || !plan.spin_wave_bc.boundary_pair_ids().is_empty()
+        || base.precision != ExecutionPrecision::Double
+        || plan.operator.kind != fullmag_ir::EigenOperatorIR::Full2x2
+        || base.enable_demag != plan.operator.include_demag
+        || base.temperature.unwrap_or(0.0) > 0.0
+        || nx != 1
+        || ny != 1
+        || !(1..=MAX_BLOCH_SLAB_EIGEN_LAYERS).contains(&(nz as usize))
+        || !(1..=nz).contains(&plan.count)
+        || !base.periodicity.as_ref().is_some_and(|pbc| {
+            pbc.is_periodic(0)
+                && pbc.is_periodic(1)
+                && !pbc.is_periodic(2)
+                && pbc.demag == FdmDemagPeriodicityIR::Open
+        })
+        || base
+            .active_mask
+            .as_ref()
+            .is_some_and(|mask| mask.len() != nz as usize || mask.iter().any(|active| !active))
+        || base.frozen_spins.is_some()
+        || base.boundary_geometry.is_some()
+        || !base.spin_transport_plans.is_empty()
+        || !base.antenna_zeeman_masks.is_empty()
+        || base.current_density.is_some()
+        || base.sot_current_density.is_some()
+        || base.slonczewski_formula_version.is_some()
+        || base.has_anisotropy_or_dmi()
+        || plan.equilibrium_mechanics.is_some()
+        || plan.mechanical_damping_policy.is_some()
+        || !base.inter_region_exchange.is_empty()
+        || !base.field_drives.is_empty()
+        || base.initial_magnetization.len() != nz as usize
+        || base
+            .material
+            .ms_field
+            .as_ref()
+            .is_some_and(|v| v.len() != nz as usize)
+        || base
+            .material
+            .a_field
+            .as_ref()
+            .is_some_and(|v| v.len() != nz as usize)
+    {
+        return Err(RunError {
+            message: "FDM Bloch slab execution requires the validated single-grid CPU FP64 plan"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_fdm_eigen_engine(
+    plan: &FdmEigenPlanIR,
+    engine: FdmEngine,
+) -> Result<(), RunError> {
+    if plan.elastodynamics.is_none() && engine != FdmEngine::CpuReference {
+        return Err(RunError {
+            message: format!(
+                "FDM Bloch slab eigenmodes require fdm_cpu_reference, resolved {}; fallback=none",
+                fdm_engine_id(engine),
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn execute_fdm_eigen(
+    plan: &FdmEigenPlanIR,
+    engine: FdmEngine,
+    outputs: &[fullmag_ir::OutputIR],
+) -> Result<ExecutedRun, RunError> {
+    validate_fdm_eigen_engine(plan, engine)?;
+    if plan.elastodynamics.is_some() {
+        return execute_fdm_coupled_eigen(plan, engine == FdmEngine::CudaFdm, outputs);
+    }
+    execute_fdm_bloch_slab_eigen(plan, outputs)
+}
+
+fn execute_fdm_bloch_slab_eigen(
+    plan: &FdmEigenPlanIR,
+    outputs: &[fullmag_ir::OutputIR],
+) -> Result<ExecutedRun, RunError> {
+    use super::bloch_slab_eigen::{
+        solve_fdm_bloch_slab, BlochSlabEigenLayer, BlochSlabEigenRequest,
+    };
+    use serde_json::{json, Value};
+
+    validate_fdm_bloch_slab_eigen(plan)?;
+    if outputs.iter().any(|output| {
+        !matches!(
+            output,
+            fullmag_ir::OutputIR::EigenSpectrum {
+                fourier_projection: None,
+                ..
+            }
+        )
+    }) {
+        return Err(RunError {
+            message: "FDM Bloch slab supports spectrum output without Fourier projection".into(),
+        });
+    }
+    let base = &plan.fdm_base;
+    let [dx, dy, dz] = base.cell_size;
+    let material = &base.material;
+    let layers: Vec<_> = base
+        .initial_magnetization
+        .iter()
+        .enumerate()
+        .map(|(index, &m0)| BlochSlabEigenLayer {
+            // A regular slab's operator depends on layer separation, not the world origin.
+            center_z_m: (index as f64 + 0.5) * dz,
+            thickness_z_m: dz,
+            saturation_magnetization_a_per_m: material
+                .ms_field
+                .as_ref()
+                .map_or(material.saturation_magnetisation, |values| values[index]),
+            exchange_stiffness_j_per_m: if base.enable_exchange {
+                material
+                    .a_field
+                    .as_ref()
+                    .map_or(material.exchange_stiffness, |values| values[index])
+            } else {
+                0.0
+            },
+            equilibrium_magnetization: m0,
+        })
+        .collect();
+    let mut request = BlochSlabEigenRequest {
+        layers,
+        cell_size_xy_m: [dx, dy],
+        wavevector_rad_per_m: [0.0, 0.0],
+        bias_field_a_per_m: base.external_field.unwrap_or([0.0; 3]),
+        gamma0_m_per_a_s: base.gyromagnetic_ratio,
+        include_demag: base.enable_demag,
+        equilibrium_tolerance_a_per_m: 1.0e-3,
+    };
+    if plan
+        .k_sampling
+        .as_ref()
+        .is_some_and(|sampling| sampling.sample_count_hint() > 128)
+    {
+        return Err(RunError {
+            message: "FDM Bloch slab wavevector path exceeds the supported sample count".into(),
+        });
+    }
+    let samples = crate::eigen::path::expand_k_sampling(plan.k_sampling.as_ref())
+        .map_err(|message| RunError { message })?;
+    let mut sample_payloads = Vec::with_capacity(samples.len());
+    let mut first_modes = Vec::new();
+    let mut csv = String::from("sample_index,kx_rad_per_m,ky_rad_per_m,kz_rad_per_m,raw_mode_index,frequency_hz,omega_re_rad_s,omega_im_rad_s,pencil_residual_l2_per_s,frequency_error_bound_rad_per_s\n");
+    let mut total_modes = 0usize;
+    for sample in samples {
+        let [kx, ky, kz] = sample.k_vector;
+        if kz != 0.0
+            || (kx * dx).abs() > std::f64::consts::PI
+            || (ky * dy).abs() > std::f64::consts::PI
+        {
+            return Err(RunError {
+                message: format!(
+                    "FDM Bloch slab sample {} lies outside the in-plane first Brillouin zone",
+                    sample.sample_index,
+                ),
+            });
+        }
+        request.wavevector_rad_per_m = [kx, ky];
+        let spectrum = solve_fdm_bloch_slab(&request).map_err(|reason| RunError {
+            message: format!("FDM Bloch slab sample {}: {reason}", sample.sample_index),
+        })?;
+        let mut indexed: Vec<_> = spectrum.modes.into_iter().enumerate().collect();
+        match plan.target {
+            EigenTargetIR::Lowest => {}
+            EigenTargetIR::Nearest { frequency_hz } => {
+                indexed.sort_by(|(_, a), (_, b)| {
+                    (a.frequency_rad_per_s / std::f64::consts::TAU - frequency_hz)
+                        .abs()
+                        .total_cmp(
+                            &(b.frequency_rad_per_s / std::f64::consts::TAU - frequency_hz).abs(),
+                        )
+                });
+            }
+            EigenTargetIR::FrequencyWindow {
+                frequency_min_hz,
+                frequency_max_hz,
+            } => {
+                indexed.retain(|(_, mode)| {
+                    let hz = mode.frequency_rad_per_s / std::f64::consts::TAU;
+                    (frequency_min_hz..=frequency_max_hz).contains(&hz)
+                });
+            }
+        }
+        indexed.truncate(plan.count as usize);
+        let mut modes: Vec<Value> = Vec::with_capacity(indexed.len());
+        for (index, (raw_index, mode)) in indexed.into_iter().enumerate() {
+            let omega = mode.frequency_rad_per_s;
+            let frequency = omega / std::f64::consts::TAU;
+            let residual = mode.pencil_residual_l2_per_s;
+            let error_bound = mode.frequency_error_bound_rad_per_s;
+            modes.push(json!({
+                "sample_index": sample.sample_index,
+                "sample_label": sample.label,
+                "raw_mode_index": raw_index,
+                "mode_index": index,
+                "k_rad_per_m": sample.k_vector,
+                "frequency_hz": frequency,
+                "omega_re_rad_s": omega,
+                "omega_im_rad_s": 0.0,
+                "pencil_residual_l2_per_s": residual,
+                "frequency_error_bound_rad_per_s": error_bound,
+            }));
+            csv.push_str(&format!(
+                "{},{kx:.15e},{ky:.15e},{kz:.15e},{raw_index},{frequency:.15e},{omega:.15e},0,{residual:.12e},{error_bound:.12e}\n",
+                sample.sample_index,
+            ));
+        }
+        total_modes += modes.len();
+        if sample.sample_index == 0 {
+            first_modes = modes.clone();
+        }
+        sample_payloads.push(json!({
+            "sample_index": sample.sample_index,
+            "sample_label": sample.label,
+            "path_s": sample.path_s,
+            "k_rad_per_m": sample.k_vector,
+            "equilibrium_torque_max_a_per_m": spectrum.equilibrium_torque_max_a_per_m,
+            "stiffness_min_eigenvalue_lower_bound_a_per_m": spectrum.stiffness_min_eigenvalue_lower_bound_a_per_m,
+            "weighted_hermiticity_defect_a_per_m": spectrum.weighted_hermiticity_defect_a_per_m,
+            "modes": modes,
+        }));
+    }
+
+    let engine_id = crate::capabilities::RuntimeEngineId::FdmCpuReference.as_str();
+    let spectrum = json!({
+        "schema_version": "eigen_spectrum.v2",
+        "backend_engine_id": engine_id,
+        "solver_model": FDM_BLOCH_SLAB_SOLVER_MODEL,
+        "used_gpu": false,
+        "coupled_mechanics": false,
+        "mode_count": first_modes.len(),
+        "modes": first_modes,
+        "samples": sample_payloads,
+    });
+    let manifest = json!({
+        "schema_version": "frequency_domain_manifest.v1",
+        "solve_kind": "fdm_magnetic_bloch_slab_eigen",
+        "backend_engine_id": engine_id,
+        "solver_model": FDM_BLOCH_SLAB_SOLVER_MODEL,
+        "artifacts": {
+            "spectrum_v2_path": "eigen/spectrum.v2.json",
+            "dispersion_csv_path": "eigen/dispersion.csv",
+        },
+    });
+    let to_bytes = |value: &Value| {
+        serde_json::to_vec_pretty(value).map_err(|reason| RunError {
+            message: format!("Could not serialize the FDM Bloch slab spectrum: {reason}"),
+        })
+    };
+    let spectrum_bytes = to_bytes(&spectrum)?;
+    let auxiliary_artifacts = vec![
+        AuxiliaryArtifact {
+            relative_path: "eigen/spectrum.v2.json".into(),
+            bytes: spectrum_bytes.clone(),
+        },
+        AuxiliaryArtifact {
+            relative_path: "eigen/spectrum.json".into(),
+            bytes: spectrum_bytes,
+        },
+        AuxiliaryArtifact {
+            relative_path: "eigen/dispersion.csv".into(),
+            bytes: csv.into_bytes(),
+        },
+        AuxiliaryArtifact {
+            relative_path: "frequency_domain/manifest.v1.json".into(),
+            bytes: to_bytes(&manifest)?,
+        },
+    ];
+    Ok(ExecutedRun {
+        result: RunResult {
+            status: RunStatus::Completed,
+            steps: vec![StepStats {
+                step: total_modes as u64,
+                ..StepStats::default()
+            }],
+            final_magnetization: base.initial_magnetization.clone(),
+            completion: Some(crate::relaxation::resolve_stage_completion(
+                RunStatus::Completed,
+                None,
+                crate::relaxation::RelaxationCompletionMetrics::default(),
+            )),
+        },
+        initial_magnetization: base.initial_magnetization.clone(),
+        field_snapshots: Vec::new(),
+        field_snapshot_count: 0,
+        auxiliary_artifacts,
+        provenance: ExecutionProvenance {
+            execution_engine: engine_id.into(),
+            precision: "double".into(),
+            resolved_linear_solver: Some("hermitian_cholesky".into()),
+            demag_operator_kind: request.include_demag.then(|| "fdm_bloch_slab_exact".into()),
+            ..ExecutionProvenance::default()
+        },
+    })
+}
+
 /// Execute coupled FDM 1D-in-z Virieux Floquet-Bloch `Eigenmodes` on FDM CPU (`oneMKL LAPACK zgeev`)
 /// or FDM GPU (`cusolverDnXgeev`, NO silent CPU fallback!).
-pub(crate) fn execute_fdm_coupled_eigen(
+fn execute_fdm_coupled_eigen(
     plan: &FdmEigenPlanIR,
     use_gpu: bool,
     outputs: &[fullmag_ir::OutputIR],

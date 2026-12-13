@@ -884,22 +884,30 @@ def _render_spin_torques(
                     f"object_id={_py_repr(module.target.object_id)}, "
                     f"region_id={'None' if module.target.region_id is None else _py_repr(module.target.region_id)})"
                 )
-                kwargs.append(f"stack_normal={_py_tuple3(module.stack_normal)}")
+                kwargs.append(
+                    f"stack_normal={_roundtrip_literal(module.stack_normal, context='slonczewski.stack_normal')}"
+                )
                 if module.interface_id is not None:
                     kwargs.append(f"interface_id={_py_repr(module.interface_id)}")
             if module.current_density is not None:
-                kwargs.append(f"current_density={_py_tuple3(module.current_density)}")
+                # The DC stage uses J = j · n as its first continuation anchor.
+                # Preserve both vectors at the same precision as that anchor.
+                kwargs.append(
+                    f"current_density={_roundtrip_literal(module.current_density, context='slonczewski.current_density')}"
+                )
             if module.current_source is not None:
                 kwargs.append(f"current_source={_py_repr(module.current_source)}")
-            kwargs.append(f"spin_polarization={_py_tuple3(module.spin_polarization)}")
+            kwargs.append(
+                f"spin_polarization={_roundtrip_literal(module.spin_polarization, context='slonczewski.spin_polarization')}"
+            )
             if module.degree != 0.4:
-                kwargs.append(f"degree={_py_number(module.degree)}")
+                kwargs.append(f"degree={format_number(module.degree)}")
             if module.lambda_asymmetry != 1.0:
-                kwargs.append(f"lambda_asymmetry={_py_number(module.lambda_asymmetry)}")
+                kwargs.append(f"lambda_asymmetry={format_number(module.lambda_asymmetry)}")
             if module.epsilon_prime != 0.0:
-                kwargs.append(f"epsilon_prime={_py_number(module.epsilon_prime)}")
+                kwargs.append(f"epsilon_prime={format_number(module.epsilon_prime)}")
             if module.free_layer_thickness_m is not None:
-                kwargs.append(f"free_layer_thickness_m={_py_number(module.free_layer_thickness_m)}")
+                kwargs.append(f"free_layer_thickness_m={format_number(module.free_layer_thickness_m)}")
             if module.formula_version == "slonczewski.legacy_fullmag.v0" and module.fixed_layer_position is not None:
                 kwargs.append(f"fixed_layer_position={_py_repr(module.fixed_layer_position)}")
             if module.time_expression is not None:

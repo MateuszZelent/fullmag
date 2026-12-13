@@ -587,13 +587,7 @@ mod tests {
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),
             },
-            provenance: ProvenancePlanIR {
-                notes: Vec::new(),
-                integrator_resolution: None,
-                fem_eigen_execution_resolution: None,
-                physics_graph: None,
-                gpu_selection: None,
-            },
+            provenance: ProvenancePlanIR::default(),
         };
 
         assert!(scalar_metric_is_active(Some(&plan), "e_ex"));
@@ -631,13 +625,7 @@ mod tests {
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),
             },
-            provenance: ProvenancePlanIR {
-                notes: Vec::new(),
-                integrator_resolution: None,
-                fem_eigen_execution_resolution: None,
-                physics_graph: None,
-                gpu_selection: None,
-            },
+            provenance: ProvenancePlanIR::default(),
         }
     }
 

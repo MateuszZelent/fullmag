@@ -9877,13 +9877,7 @@ async fn completed_rotated_dmi_scalar_preview_uses_plan_gated_manifest_fallback(
         output_plan: OutputPlanIR {
             outputs: Vec::new(),
         },
-        provenance: ProvenancePlanIR {
-            notes: Vec::new(),
-            integrator_resolution: None,
-            fem_eigen_execution_resolution: None,
-            physics_graph: None,
-            gpu_selection: None,
-        },
+        provenance: ProvenancePlanIR::default(),
     };
     snapshot.metadata = Some(serde_json::json!({ "execution_plan": plan }).into());
     assert_eq!(

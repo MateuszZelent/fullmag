@@ -15,6 +15,7 @@ const ZARR_FIELD_METADATA_BATCH_SAMPLES: usize = 8;
 pub struct ZarrAutosaveWriter {
     root: PathBuf,
     current: Option<ZarrStage>,
+    claimed_orbit: Option<String>,
     latest_provenance: Option<serde_json::Value>,
 }
 
@@ -66,12 +67,40 @@ impl ZarrAutosaveWriter {
         Self {
             root: root.into(),
             current: None,
+            claimed_orbit: None,
             latest_provenance: None,
         }
     }
 
     pub fn store_path(&self, target: &str) -> PathBuf {
         self.root.join(format!("{target}.zarr"))
+    }
+
+    /// Reserve a fresh, single-run target. A stage claim alone does not
+    /// protect root attributes, descriptors, or another stage's manifest.
+    #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
+    pub(crate) fn claim_new_store(&mut self, target: &str) -> Result<PathBuf, String> {
+        if self.claimed_orbit.is_some() || self.current.is_some() {
+            return Err("An orbit writer may claim only one fresh store".into());
+        }
+        for path in [
+            self.root.join(format!("{target}.autosave.json")),
+            self.root.join(format!(".{target}.autosave.json.tmp")),
+            self.root.join(".autosave-staging").join(target),
+        ] {
+            if path_entry_exists(&path)? {
+                return Err(format!(
+                    "Refusing to overwrite existing orbit metadata '{}'",
+                    path.display()
+                ));
+            }
+        }
+        let store = self.store_path(target);
+        fs::create_dir_all(&self.root).map_err(|error| error.to_string())?;
+        fs::create_dir(&store)
+            .map_err(|error| format!("Cannot claim orbit store '{}': {error}", store.display()))?;
+        self.claimed_orbit = Some(target.to_owned());
+        Ok(store)
     }
 
     pub fn update_provenance(&mut self, provenance: &serde_json::Value) -> Result<(), String> {
@@ -151,6 +180,21 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
     fn begin_stage(&mut self, manifest: &StageManifest) -> Result<(), String> {
         if self.current.is_some() {
             return Err("Zarr autosave already has an active stage".into());
+        }
+        if let Some(target) = &self.claimed_orbit {
+            if &manifest.target != target
+                || manifest.complete
+                || manifest.field_sample_count != 0
+                || manifest.table_sample_count != 0
+                || !manifest.table_quantities.is_empty()
+                || manifest.field_quantities.len() != 1
+                || manifest.field_quantities[0] != "m"
+            {
+                return Err(
+                    "A claimed orbit store requires a new magnetization stage for its target"
+                        .into(),
+                );
+            }
         }
         let mut effective_manifest = manifest.clone();
         if effective_manifest.provenance.is_none() {
@@ -291,22 +335,7 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
             }
         }
         if sample == 0 {
-            if let Err(error) = initialize_array(&field, 0, values.len()) {
-                return Err(record_append_failure(current, error));
-            }
-            let mut attrs = json!({
-                "quantity": quantity,
-                "dimension_order": ["sample", "value"],
-            });
-            if let Some(provenance) = current.manifest.provenance.clone() {
-                attrs["provenance"] = provenance;
-            }
-            enrich_mechanical_zarr_attrs(
-                &mut attrs,
-                quantity,
-                current.manifest.provenance.as_ref(),
-            );
-            if let Err(error) = write_json(&field.join(".zattrs"), &attrs) {
+            if let Err(error) = initialize_field_array(current, &field, quantity, values.len()) {
                 return Err(record_append_failure(current, error));
             }
         }
@@ -365,18 +394,129 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
             effective_manifest.provenance =
                 current.manifest.provenance.clone().or(latest_provenance);
         }
+        if self.claimed_orbit.is_some() {
+            let count = current.field_samples.get("m").copied().unwrap_or_default();
+            let mut expected = current.manifest.clone();
+            expected.complete = true;
+            expected.completion = effective_manifest.completion.clone();
+            expected.field_sample_count = count as u64;
+            if count == 0 || effective_manifest != expected {
+                return Err("Orbit completion differs from the claimed stage or its frames".into());
+            }
+        }
         flush_field_metadata_at(current, Instant::now())?;
+        if self.claimed_orbit.is_some() {
+            // The first field sync commits the chunks. The final .zarray
+            // rename happens later and must precede the complete manifest.
+            let fields = current.path.join("fields");
+            sync_directory(&fields.join("m"))?;
+            sync_directory(&fields)?;
+        }
         publish_table(&root, current, &effective_manifest)?;
         publish_continuous_index(&root, current, &effective_manifest)?;
         remove_empty_staging_dirs(&root, &current.table_pending_path);
-        write_json(&current.path.join("manifest.json"), &effective_manifest)?;
-        update_artifact_manifest(&root, &effective_manifest)?;
+        let stage_path = current.path.join("manifest.json");
+        if let Some(target) = &self.claimed_orbit {
+            let store = root.join(format!("{target}.zarr"));
+            sync_directory(&current.path)?;
+            sync_directory(&store.join("stages"))?;
+            sync_directory(&store)?;
+
+            // Only a sealed per-stage manifest can become a Floquet source.
+            // Publish the artifact index first so an unreadable index or a
+            // failed sync cannot leave a seemingly certified orbit behind.
+            update_artifact_manifest(&root, &effective_manifest)?;
+            let artifact = root.join(format!("{target}.autosave.json"));
+            let seal = || -> Result<(), String> {
+                OpenOptions::new()
+                    .write(true)
+                    .open(&artifact)
+                    .and_then(|file| file.sync_all())
+                    .map_err(|error| format!("failed to sync '{}': {error}", artifact.display()))?;
+                sync_directory(&root)?;
+                write_json(&stage_path, &effective_manifest)?;
+                sync_directory(&current.path)
+            };
+            if let Err(failure) = seal() {
+                let unseal = write_json(&stage_path, &current.manifest)
+                    .and_then(|()| sync_directory(&current.path));
+                let restore = update_artifact_manifest(&root, &current.manifest)
+                    .and_then(|()| sync_directory(&root));
+                if unseal.is_err() || restore.is_err() {
+                    return Err(format!(
+                        "{failure}; orbit rollback failed: stage={unseal:?}, index={restore:?}"
+                    ));
+                }
+                return Err(failure);
+            }
+        } else {
+            write_json(&stage_path, &effective_manifest)?;
+            update_artifact_manifest(&root, &effective_manifest)?;
+        }
         self.current = None;
         Ok(())
     }
 }
 
 impl ZarrAutosaveWriter {
+    /// A certified orbit supplies an entire separate, single-field stage at
+    /// once. Keep its shape at zero until all payloads and names are durable.
+    #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
+    pub(crate) fn write_separate_field_frames(
+        &mut self,
+        quantity: &str,
+        width: usize,
+        frames: &[f64],
+    ) -> Result<(), String> {
+        use rayon::prelude::*;
+
+        let current = self.current_mut()?;
+        ensure_append_healthy(current)?;
+        if current.manifest.layout != AutosaveLayoutIR::Separate
+            || !current.manifest.table_quantities.is_empty()
+            || current.manifest.field_quantities.len() != 1
+            || current.manifest.field_quantities[0] != quantity
+            || !current.field_samples.is_empty()
+            || width == 0
+            || frames.is_empty()
+            || frames.len() % width != 0
+        {
+            return Err("Expected complete frames for a fresh separate single-field stage".into());
+        }
+
+        let field = current.path.join("fields").join(quantity);
+        let samples = frames.len() / width;
+        let result = (|| {
+            initialize_field_array(current, &field, quantity, width)?;
+            // Each worker owns disjoint, create-new files. Bound parallelism
+            // and join every write before releasing the borrowed ABI buffer.
+            frames
+                .par_chunks_exact(width)
+                .with_min_len(samples.div_ceil(4))
+                .enumerate()
+                .try_for_each(|(i, frame)| {
+                    let path = field.join(format!("{i}.0"));
+                    write_f64_chunk(&path, frame)?.sync_all().map_err(|error| {
+                        format!(
+                            "failed to sync Zarr field chunk '{}': {error}",
+                            path.display()
+                        )
+                    })
+                })?;
+            sync_directory(&field)
+        })();
+        if let Err(error) = result {
+            return Err(record_append_failure(current, error));
+        }
+        current.field_widths.insert(quantity.to_owned(), width);
+        current.field_samples.insert(quantity.to_owned(), samples);
+        current
+            .field_chunks_synced
+            .insert(quantity.to_owned(), samples);
+        current.field_metadata_pending_samples = samples;
+        flush_field_metadata_at(current, Instant::now())
+    }
+
     fn current_mut(&mut self) -> Result<&mut ZarrStage, String> {
         self.current
             .as_mut()
@@ -401,6 +541,24 @@ impl ZarrAutosaveWriter {
 fn initialize_group(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path).map_err(|error| error.to_string())?;
     write_json(&path.join(".zgroup"), &json!({"zarr_format": 2}))
+}
+
+fn initialize_field_array(
+    current: &ZarrStage,
+    field: &Path,
+    quantity: &str,
+    width: usize,
+) -> Result<(), String> {
+    initialize_array(field, 0, width)?;
+    let mut attrs = json!({
+        "quantity": quantity,
+        "dimension_order": ["sample", "value"],
+    });
+    if let Some(provenance) = current.manifest.provenance.clone() {
+        attrs["provenance"] = provenance;
+    }
+    enrich_mechanical_zarr_attrs(&mut attrs, quantity, current.manifest.provenance.as_ref());
+    write_json(&field.join(".zattrs"), &attrs)
 }
 
 fn initialize_array(path: &Path, sample_count: usize, width: usize) -> Result<(), String> {
@@ -556,7 +714,7 @@ fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> 
     write_json_atomic(path, value)
 }
 
-fn write_f64_chunk(path: &Path, values: &[f64]) -> Result<(), String> {
+fn write_f64_chunk(path: &Path, values: &[f64]) -> Result<fs::File, String> {
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -567,7 +725,10 @@ fn write_f64_chunk(path: &Path, values: &[f64]) -> Result<(), String> {
                 path.display()
             )
         })?;
-    let mut writer = BufWriter::with_capacity(ZARR_STAGE_BUFFER_CAPACITY_BYTES, file);
+    let mut writer = BufWriter::with_capacity(
+        ZARR_STAGE_BUFFER_CAPACITY_BYTES.min(std::mem::size_of_val(values)),
+        file,
+    );
     for value in values {
         writer.write_all(&value.to_le_bytes()).map_err(|error| {
             format!(
@@ -576,7 +737,7 @@ fn write_f64_chunk(path: &Path, values: &[f64]) -> Result<(), String> {
             )
         })?;
     }
-    writer.flush().map_err(|error| {
+    writer.into_inner().map_err(|error| {
         format!(
             "failed to flush Zarr field chunk '{}': {error}",
             path.display()
@@ -906,14 +1067,14 @@ fn remove_empty_staging_dirs(root: &Path, staging_file: &Path) {
 }
 
 #[cfg(unix)]
-fn sync_directory(path: &Path) -> Result<(), String> {
+pub(crate) fn sync_directory(path: &Path) -> Result<(), String> {
     fs::File::open(path)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| format!("failed to sync directory '{}': {error}", path.display()))
 }
 
 #[cfg(not(unix))]
-fn sync_directory(_: &Path) -> Result<(), String> {
+pub(crate) fn sync_directory(_: &Path) -> Result<(), String> {
     Ok(())
 }
 
@@ -1195,6 +1356,212 @@ mod tests {
             [0, 1, 2, 3, 4]
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn begin_orbit_stage(
+        writer: &mut ZarrAutosaveWriter,
+        layout: AutosaveLayoutIR,
+    ) -> StageManifest {
+        let manifest = StageManifest {
+            schema_version: "fullmag.stage_autosave.v1".into(),
+            target: "test".into(),
+            stage_id: "orbit".into(),
+            stage_index: 0,
+            layout,
+            format: AutosaveFormatIR::Zarr,
+            table_quantities: vec![],
+            field_quantities: vec!["m".into()],
+            complete: false,
+            table_sample_count: 0,
+            field_sample_count: 0,
+            provenance: Some(json!({"phase_count": 17, "unit": "1"})),
+            completion: None,
+        };
+        writer.begin_stage(&manifest).unwrap();
+        manifest
+    }
+
+    #[test]
+    fn separate_orbit_and_streaming_writes_have_the_same_bytes_and_phase_order() {
+        let sequential = tempfile::tempdir().unwrap();
+        let batch = tempfile::tempdir().unwrap();
+        let frames: Vec<_> = (0..51).map(|i| (i as f64 - 17.0) / 31.0).collect();
+        for (root, use_batch) in [(sequential.path(), false), (batch.path(), true)] {
+            let mut writer = ZarrAutosaveWriter::new(root);
+            writer.claim_new_store("test").unwrap();
+            assert!(writer.claim_new_store("test").is_err());
+            let mut manifest = begin_orbit_stage(&mut writer, AutosaveLayoutIR::Separate);
+            if use_batch {
+                assert!(writer.write_separate_field_frames("m", 0, &frames).is_err());
+                assert!(writer
+                    .write_separate_field_frames("m", 3, &frames[1..])
+                    .is_err());
+                assert!(writer.write_separate_field_frames("h", 3, &frames).is_err());
+                writer.write_separate_field_frames("m", 3, &frames).unwrap();
+                assert!(writer.write_separate_field_frames("m", 3, &frames).is_err());
+            } else {
+                for (i, frame) in frames.chunks_exact(3).enumerate() {
+                    let entry = ContinuousIndexEntry {
+                        target_sample_index: i as u64,
+                        stage_id: manifest.stage_id.clone(),
+                        stage_index: 0,
+                        stage_sample_index: i as u64,
+                        sample_kind: AutosaveSampleKind::Field,
+                        coordinate: StageSampleCoordinate::OrbitalPhase {
+                            phase_rad: std::f64::consts::TAU * i as f64 / 17.0,
+                        },
+                        payload_ref: format!("stages/stage_0000_orbit/fields/m/{i}"),
+                    };
+                    writer.append_field_sample(&entry, "m", frame).unwrap();
+                }
+            }
+            manifest.field_sample_count = 17;
+            manifest.complete = true;
+            writer.finish_stage(&manifest).unwrap();
+            assert!(!root.join("test.zarr/continuous").exists());
+        }
+        let compare = |relative: &str| {
+            assert_eq!(
+                fs::read(sequential.path().join(relative)).unwrap(),
+                fs::read(batch.path().join(relative)).unwrap(),
+                "{relative}"
+            );
+        };
+        compare("test.autosave.json");
+        compare("test.zarr/stages/stage_0000_orbit/manifest.json");
+        let field = "test.zarr/stages/stage_0000_orbit/fields/m";
+        compare(&format!("{field}/.zattrs"));
+        compare(&format!("{field}/.zarray"));
+        for i in 0..17 {
+            compare(&format!("{field}/{i}.0"));
+        }
+    }
+
+    #[test]
+    fn claimed_orbit_cannot_publish_a_different_target_or_sample_count() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = ZarrAutosaveWriter::new(root.path());
+        writer.claim_new_store("test").unwrap();
+        let mut manifest = begin_orbit_stage(&mut writer, AutosaveLayoutIR::Separate);
+        writer
+            .write_separate_field_frames("m", 3, &[0.0, 0.0, 1.0, 1.0, 0.0, 0.0])
+            .unwrap();
+        manifest.complete = true;
+        manifest.field_sample_count = 3;
+        assert!(writer.finish_stage(&manifest).is_err());
+        manifest.field_sample_count = 2;
+        manifest.target = "other".into();
+        assert!(writer.finish_stage(&manifest).is_err());
+        assert!(!root.path().join("other.autosave.json").exists());
+        manifest.target = "test".into();
+        writer.finish_stage(&manifest).unwrap();
+    }
+
+    #[test]
+    fn claimed_orbit_keeps_stage_incomplete_when_artifact_publication_fails() {
+        for layout in [AutosaveLayoutIR::Continuous, AutosaveLayoutIR::Separate] {
+            let root = tempfile::tempdir().unwrap();
+            let mut writer = ZarrAutosaveWriter::new(root.path());
+            let store = writer.claim_new_store("test").unwrap();
+            let mut manifest = begin_orbit_stage(&mut writer, layout);
+            let entry = ContinuousIndexEntry {
+                target_sample_index: 0,
+                stage_id: manifest.stage_id.clone(),
+                stage_index: 0,
+                stage_sample_index: 0,
+                sample_kind: AutosaveSampleKind::Field,
+                coordinate: StageSampleCoordinate::OrbitalPhase { phase_rad: 0.0 },
+                payload_ref: "stages/stage_0000_orbit/fields/m/0".into(),
+            };
+            writer
+                .append_field_sample(&entry, "m", &[0.0, 0.0, 1.0])
+                .unwrap();
+            manifest.field_sample_count = 1;
+            manifest.complete = true;
+            let artifact = root.path().join("test.autosave.json");
+            let incomplete = fs::read(&artifact).unwrap();
+            fs::write(&artifact, b"{").unwrap();
+            assert!(writer.finish_stage(&manifest).is_err());
+            let stage = store.join("stages/stage_0000_orbit/manifest.json");
+            let read_stage =
+                || serde_json::from_slice::<StageManifest>(&fs::read(&stage).unwrap()).unwrap();
+            assert!(!read_stage().complete, "{layout:?}");
+            assert_eq!(fs::read(&artifact).unwrap(), b"{");
+            fs::write(artifact, incomplete).unwrap();
+            writer.finish_stage(&manifest).unwrap();
+            assert_eq!(read_stage(), manifest);
+            if layout == AutosaveLayoutIR::Continuous {
+                assert_eq!(read_logical_index(&store).unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claimed_orbit_cannot_complete_if_the_field_directory_sync_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = ZarrAutosaveWriter::new(root.path());
+        let store = writer.claim_new_store("test").unwrap();
+        let mut manifest = begin_orbit_stage(&mut writer, AutosaveLayoutIR::Separate);
+        writer
+            .write_separate_field_frames("m", 3, &[0.0, 0.0, 1.0])
+            .unwrap();
+        let stage = store.join("stages/stage_0000_orbit");
+        fs::rename(stage.join("fields/m"), stage.join("fields/held")).unwrap();
+        manifest.complete = true;
+        manifest.field_sample_count = 1;
+        let error = writer.finish_stage(&manifest).unwrap_err();
+        assert!(error.contains("fields/m"), "{error}");
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(stage.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(metadata["complete"], false);
+        let artifact: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.path().join("test.autosave.json")).unwrap())
+                .unwrap();
+        assert_eq!(artifact["stages"][0]["complete"], false);
+    }
+
+    #[test]
+    fn failed_separate_orbit_keeps_shape_zero_and_cannot_be_sealed() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = ZarrAutosaveWriter::new(root.path());
+        let mut manifest = begin_orbit_stage(&mut writer, AutosaveLayoutIR::Separate);
+        let stage = root.path().join("test.zarr/stages/stage_0000_orbit");
+        let field = stage.join("fields/m");
+        fs::create_dir_all(&field).unwrap();
+        fs::write(field.join("2.0"), b"foreign").unwrap();
+        let frames = [0.0, 0.0, 1.0].repeat(17);
+        let error = writer
+            .write_separate_field_frames("m", 3, &frames)
+            .unwrap_err();
+        assert!(error.contains("2.0"), "{error}");
+        assert_eq!(fs::read(field.join("2.0")).unwrap(), b"foreign");
+        let array: serde_json::Value =
+            serde_json::from_slice(&fs::read(field.join(".zarray")).unwrap()).unwrap();
+        assert_eq!(array["shape"], json!([0, 3]));
+        manifest.field_sample_count = 17;
+        manifest.complete = true;
+        assert!(writer
+            .finish_stage(&manifest)
+            .unwrap_err()
+            .contains("poisoned"));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(stage.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(saved["complete"], false);
+    }
+
+    #[test]
+    fn bulk_orbit_write_never_skips_a_continuous_index() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = ZarrAutosaveWriter::new(root.path());
+        begin_orbit_stage(&mut writer, AutosaveLayoutIR::Continuous);
+        assert!(writer
+            .write_separate_field_frames("m", 3, &[0.0; 6])
+            .is_err());
+        assert!(!root
+            .path()
+            .join("test.zarr/stages/stage_0000_orbit/fields/m")
+            .exists());
     }
 
     #[test]

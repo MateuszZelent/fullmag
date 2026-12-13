@@ -1,6 +1,6 @@
 use fullmag_ir::{
-    PrescribedSotFormulaIR, PrescribedSotV1DriveIR, ProblemIR, RegionRefIR, SpinTorqueModuleIR,
-    TimeEnvelopeIR,
+    EnergyTermIR, PrescribedSotFormulaIR, PrescribedSotV1DriveIR, ProblemIR, RegionRefIR,
+    SpinTorqueModuleIR, TimeEnvelopeIR,
 };
 
 use crate::current_transport::ResolvedCurrentTransport;
@@ -18,6 +18,182 @@ fn normalized_axis(axis: [f64; 3]) -> Option<[f64; 3]> {
         return None;
     }
     Some([scaled[0] / norm, scaled[1] / norm, scaled[2] / norm])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoOscillatorTorqueKind {
+    Slonczewski,
+    PrescribedSot,
+}
+
+fn reject_auto_oscillator_source(reason: &str) -> PlanError {
+    PlanError {
+        reasons: vec![reason.to_string()],
+    }
+}
+
+pub(crate) fn current_matches_fp64(actual: f64, expected: f64) -> bool {
+    actual.is_finite()
+        && expected.is_finite()
+        && (actual - expected).abs()
+            <= 8.0 * f64::EPSILON * actual.abs().max(expected.abs())
+}
+
+/// Require one canonical stationary spin-torque current source for 2C.
+/// The generic SOT resolver intentionally admits constant envelopes for other
+/// studies; autonomous HBM has the stricter no-envelope contract here.
+pub(crate) fn validate_auto_oscillator_torque_source(
+    problem: &ProblemIR,
+    expected_j: f64,
+) -> Result<AutoOscillatorTorqueKind, PlanError> {
+    if !expected_j.is_finite() || expected_j == 0.0 {
+        return Err(reject_auto_oscillator_source(
+            "auto_oscillator requires finite nonzero signed current density",
+        ));
+    }
+
+    let has_forbidden_ir_source =
+        !problem.current_modules.is_empty()
+            || !problem.field_drives.is_empty()
+            || !problem.mask_field_drives.is_empty()
+            || !problem.antenna_port_modes.is_empty()
+            || !problem.antenna_field_solve_stages.is_empty()
+            || !problem.antenna_target_projections.is_empty()
+            || !problem.solved_antenna_drives.is_empty()
+            || !problem.antenna_spectrum_requests.is_empty()
+            || problem.excitation_analysis.is_some()
+            || !problem.spin_transport_modules.is_empty()
+            || problem.current_density.is_some()
+            || problem.stt_degree.is_some()
+            || problem.stt_beta.is_some()
+            || problem.stt_spin_polarization.is_some()
+            || problem.stt_lambda.is_some()
+            || problem.stt_epsilon_prime.is_some()
+            || problem.stt_thickness.is_some()
+            || problem.stt_fixed_layer_position.is_some()
+            || problem.energy_terms.iter().any(|term| {
+                matches!(
+                    term,
+                    EnergyTermIR::ThermalNoise { .. }
+                        | EnergyTermIR::OerstedCylinder { .. }
+                        | EnergyTermIR::OerstedField { .. }
+                )
+            });
+    if has_forbidden_ir_source {
+        return Err(reject_auto_oscillator_source(
+            "auto_oscillator permits no other current, field/RF, thermal, Oersted or transport source",
+        ));
+    }
+    if problem.spin_torque_modules.len() != 1 {
+        return Err(reject_auto_oscillator_source(
+            "auto_oscillator requires exactly one CPP Slonczewski v2 or Prescribed SOT v1 module",
+        ));
+    }
+    let modules = executable_spin_torque_modules(problem)?;
+    if modules.len() != 1 {
+        return Err(reject_auto_oscillator_source(
+            "auto_oscillator requires exactly one executable spin torque module",
+        ));
+    }
+
+    match modules[0] {
+        SpinTorqueModuleIR::Slonczewski {
+            schema_version,
+            id,
+            target,
+            formula_version,
+            current_density,
+            current_source,
+            stack_normal,
+            free_layer_thickness_m,
+            realization,
+            time_expression,
+            ..
+        } => {
+            let canonical_realization = matches!(
+                realization,
+                Some(fullmag_ir::SlonczewskiRealizationIR::ThinLayerHomogenized {
+                    realization_version
+                }) if realization_version == "slonczewski_thin_layer_homogenized.v1"
+            );
+            if schema_version.as_deref() != Some("slonczewski_torque.v1")
+                || id.as_deref().is_none_or(|value| value.trim().is_empty())
+                || target.is_none()
+                || formula_version != "slonczewski.fullmag.v2"
+                || current_source.is_some()
+                || time_expression.is_some()
+                || !canonical_realization
+                || !free_layer_thickness_m.is_some_and(|value| value.is_finite() && value > 0.0)
+            {
+                return Err(reject_auto_oscillator_source(
+                    "auto_oscillator CPP requires targeted slonczewski.fullmag.v2 thin-layer v1 with constant direct current",
+                ));
+            }
+            let current = (*current_density).ok_or_else(|| {
+                reject_auto_oscillator_source(
+                    "auto_oscillator CPP requires direct current_density",
+                )
+            })?;
+            if current.iter().any(|value| !value.is_finite()) {
+                return Err(reject_auto_oscillator_source(
+                    "auto_oscillator CPP current_density must be finite",
+                ));
+            }
+            let raw_normal = (*stack_normal).ok_or_else(|| {
+                reject_auto_oscillator_source("auto_oscillator CPP requires stack_normal")
+            })?;
+            let normal = normalized_axis(raw_normal).ok_or_else(|| {
+                reject_auto_oscillator_source(
+                    "auto_oscillator CPP stack_normal must be finite and nonzero",
+                )
+            })?;
+            let j0 = current[0] * normal[0]
+                + current[1] * normal[1]
+                + current[2] * normal[2];
+            if !current_matches_fp64(j0, expected_j) {
+                return Err(reject_auto_oscillator_source(
+                    "auto_oscillator CPP signed current dot(current_density, stack_normal) must match auto_oscillator.current_density_a_per_m2",
+                ));
+            }
+            if current
+                .iter()
+                .zip(normal.map(|component| component * j0))
+                .any(|(actual, expected)| !current_matches_fp64(*actual, expected))
+            {
+                return Err(reject_auto_oscillator_source(
+                    "auto_oscillator CPP current_density must be the full signed vector J0 * normalized stack_normal",
+                ));
+            }
+            Ok(AutoOscillatorTorqueKind::Slonczewski)
+        }
+        SpinTorqueModuleIR::PrescribedSot {
+            schema_version,
+            id,
+            target: Some(_),
+            formula: PrescribedSotFormulaIR::FullmagV1 {
+                drive:
+                    PrescribedSotV1DriveIR::SignedScalar {
+                        current_density_apm2,
+                        envelope: None,
+                        ..
+                    },
+                ..
+            },
+        } => {
+            if schema_version != "prescribed_sot.v1"
+                || id.trim().is_empty()
+                || !current_matches_fp64(*current_density_apm2, expected_j)
+            {
+                return Err(reject_auto_oscillator_source(
+                    "auto_oscillator SOT requires targeted prescribed_sot.fullmag.v1 SignedScalar with no envelope and signed current matching the authored first J",
+                ));
+            }
+            Ok(AutoOscillatorTorqueKind::PrescribedSot)
+        }
+        _ => Err(reject_auto_oscillator_source(
+            "auto_oscillator supports only CPP Slonczewski v2 thin-layer or Prescribed SOT v1 signed scalar without envelope",
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

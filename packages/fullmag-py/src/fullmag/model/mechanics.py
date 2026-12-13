@@ -2146,12 +2146,18 @@ class EquilibriumMechanicalState:
     u0_sha256: str | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.u0_tensor_id, str):
+            raise TypeError("u0_tensor_id must be a string")
         object.__setattr__(self, "u0_tensor_id", require_non_empty(self.u0_tensor_id, "u0_tensor_id"))
         if self.eps0_tensor_id is not None:
+            if not isinstance(self.eps0_tensor_id, str):
+                raise TypeError("eps0_tensor_id must be a string")
             object.__setattr__(
                 self, "eps0_tensor_id", require_non_empty(self.eps0_tensor_id, "eps0_tensor_id")
             )
         residual = self.elastic_residual_norm
+        if isinstance(residual, (str, bytes)):
+            raise TypeError("elastic_residual_norm must be a number")
         if residual is None:
             if self.u0_tensor_id.casefold() != "stage_handoff:previous_relax":
                 raise ValueError("elastic_residual_norm is required for an independent displacement file")
@@ -2179,12 +2185,15 @@ class EquilibriumMechanicalState:
     def from_ir(cls, raw: Mapping[str, object]) -> EquilibriumMechanicalState:
         if not isinstance(raw, Mapping):
             raise ValueError("equilibrium_mechanical_state payload must be a mapping")
-        return cls(
-            u0_tensor_id=str(raw["u0_tensor_id"]),
-            eps0_tensor_id=str(raw["eps0_tensor_id"]) if raw.get("eps0_tensor_id") is not None else None,
-            elastic_residual_norm=float(raw["elastic_residual_norm"]) if raw.get("elastic_residual_norm") is not None else None,  # type: ignore[arg-type]
-            u0_sha256=str(raw["u0_sha256"]) if raw.get("u0_sha256") is not None else None,
-        )
+        allowed = {"u0_tensor_id", "eps0_tensor_id", "elastic_residual_norm", "u0_sha256"}
+        for key in raw:
+            if key not in allowed:
+                raise ValueError(f"unsupported equilibrium_mechanical_state field {key!r}")
+        if "u0_tensor_id" not in raw:
+            raise ValueError("equilibrium_mechanical_state requires u0_tensor_id")
+        # Pass JSON values through the constructor without coercion. In
+        # particular, float(False) would certify a missing residual as zero.
+        return cls(**raw)  # type: ignore[arg-type]
 
 
 # ── Catalog property conversion helpers ───────────────────

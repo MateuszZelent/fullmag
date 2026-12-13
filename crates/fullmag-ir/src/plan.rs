@@ -1508,6 +1508,23 @@ impl FdmPlanIR {
             && !self.enable_demag
     }
 
+    /// Whether this resolved magnetic plan has anisotropy or Dzyaloshinskii–Moriya terms.
+    pub fn has_anisotropy_or_dmi(&self) -> bool {
+        let material = &self.material;
+        material.uniaxial_anisotropy_ku1.is_some()
+            || material.uniaxial_anisotropy_ku2.is_some()
+            || material.ku1_field.is_some()
+            || material.ku2_field.is_some()
+            || material.cubic_anisotropy_kc1.is_some()
+            || material.cubic_anisotropy_kc2.is_some()
+            || material.cubic_anisotropy_kc3.is_some()
+            || self.interfacial_dmi.is_some()
+            || self.rotated_interfacial_dmi.is_some()
+            || self.bulk_dmi.is_some()
+            || self.dind_field.is_some()
+            || self.dbulk_field.is_some()
+    }
+
     /// Reason the native CUDA lane cannot yet realize this plan's
     /// heterogeneous material (note 0104, `material-regions-fdm-lane-realization`).
     ///
@@ -2973,6 +2990,10 @@ pub struct ProvenancePlanIR {
     /// Present only for the bounded K0 periodic-airbox FEM eigen planner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_eigen_execution_resolution: Option<FemEigenExecutionResolutionIR>,
+    /// SHA-256 of the prepared NEP stage and its coupled FEM operator.
+    /// Absent for other studies and for legacy, unbound plans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispersive_nep_binding_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physics_graph: Option<PhysicsGraphRuntimeProvenanceIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

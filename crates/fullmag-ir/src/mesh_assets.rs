@@ -28,6 +28,28 @@ fn vec3_from_value(value: &Value) -> Option<[f64; 3]> {
 mod mesh_asset_validation_tests {
     use super::*;
 
+    #[test]
+    fn dispersive_nep_static_source_orders_mesh_targets_by_object() {
+        let names = (0..16).map(|i| format!("layer-{i:02}")).collect::<Vec<_>>();
+        let mut report: FemSharedDomainBuildReportIR =
+            serde_json::from_str(r#"{"build_mode":"shared_domain"}"#).unwrap();
+        for (marker, name) in names.iter().enumerate().rev() {
+            let target = serde_json::from_value(serde_json::json!({"marker": marker + 1})).unwrap();
+            report
+                .effective_per_object_targets
+                .insert(name.clone(), target);
+        }
+        let bytes = serde_json::to_string(&report).unwrap();
+        let positions = names
+            .iter()
+            .map(|name| bytes.find(name).unwrap())
+            .collect::<Vec<_>>();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        let copy: FemSharedDomainBuildReportIR = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(copy, report);
+        assert_eq!(serde_json::to_string(&copy).unwrap(), bytes);
+    }
+
     fn qualified_mixed_mesh() -> MeshIR {
         let nodes = vec![
             [-1.0, -1.0, -1.0],
@@ -2927,6 +2949,18 @@ fn mesh_has_mixed_topology(mesh: &MeshIR) -> bool {
             .any(|facet_type| *facet_type != crate::FemFacetTypeIR::Tri3)
 }
 
+// The quasistatic source fingerprint includes this report. Random HashMap
+// iteration order must not change its digest between identical solves.
+fn serialize_ordered_mesh_targets<S>(
+    values: &HashMap<String, FemPerObjectTargetIR>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    values.iter().collect::<BTreeMap<_, _>>().serialize(serializer)
+}
+
 /// Build report for a shared-domain FEM mesh, propagated from the Python
 /// meshing pipeline so the planner / runner can inspect how the mesh was built.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2943,7 +2977,11 @@ pub struct FemSharedDomainBuildReportIR {
         skip_serializing_if = "Option::is_none"
     )]
     pub effective_airbox_hmax: Option<f64>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        serialize_with = "serialize_ordered_mesh_targets"
+    )]
     pub effective_per_object_targets: HashMap<String, FemPerObjectTargetIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub region_markers: Vec<FemDomainRegionMarkerIR>,

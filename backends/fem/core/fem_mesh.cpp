@@ -1802,8 +1802,11 @@ bool validate_periodic_scalar_field_classes(
             ctx.mesh.periodic_representative_nodes[static_cast<size_t>(reduced)];
         const double value = field[static_cast<size_t>(node)];
         const double expected = field[static_cast<size_t>(representative)];
-        const double tolerance = 1e-12 * std::max(1.0, std::abs(expected));
-        if (std::abs(value - expected) > tolerance) {
+        // Material values have different SI units. A unit-valued absolute
+        // floor would hide percent-scale changes of exchange stiffness in J/m.
+        const double tolerance = 1e-12 * std::max(std::abs(value), std::abs(expected));
+        if (!std::isfinite(value) || !std::isfinite(expected) ||
+            std::abs(value - expected) > tolerance) {
             error = std::string("native FEM periodic_node_pairs require per-node field '") +
                     field_name + "' to be equal within each periodic node class";
             return false;

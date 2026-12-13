@@ -230,6 +230,135 @@ pub(crate) fn plan_fem_dispersive_nep(
     Ok(plan)
 }
 
+/// Fingerprint the prepared stage and the lowered operator in a single pass.
+/// This is a consistency check on a saved plan, not an authorization token.
+pub(crate) fn binding_sha256(
+    problem: &ProblemIR,
+    plan: &ExecutionPlanIR,
+) -> Result<String, PlanError> {
+    use sha2::{Digest, Sha256};
+    use std::io::{BufWriter, Write};
+
+    let mut digest = Sha256::new();
+    {
+        let mut writer = BufWriter::new(&mut digest);
+        write_binding(&mut writer, problem, plan).map_err(|err| PlanError {
+            reasons: vec![format!("cannot encode dispersive NEP binding: {err}")],
+        })?;
+        writer.flush().map_err(|err| PlanError {
+            reasons: vec![format!("cannot finish dispersive NEP binding: {err}")],
+        })?;
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn write_binding(
+    output: impl std::io::Write,
+    problem: &ProblemIR,
+    plan: &ExecutionPlanIR,
+) -> Result<(), serde_json::Error> {
+    use serde::{ser::SerializeSeq, Serializer};
+
+    let mut json = serde_json::Serializer::new(output);
+    let mut fields = json.serialize_seq(None)?;
+    fields.serialize_element("fullmag.dispersive_nep_binding.v1")?;
+    // The CLI attaches only these run labels after materializing the plan.
+    // In particular, keep the previous relaxation's *input* producer intact.
+    let mut meta = problem.problem_meta.clone();
+    for key in [
+        "producer_run_id",
+        "producer_stage_id",
+        "producer_stage_kind",
+    ] {
+        meta.runtime_metadata.remove(key);
+    }
+    fields.serialize_element(&meta)?;
+    // Exhaustive destructuring makes new input fields a compile-time decision.
+    // Borrow the mesh and nodal arrays instead of cloning or replanning them.
+    macro_rules! inputs {
+        ($($field:ident),+ $(,)?) => {
+            let ProblemIR { problem_meta: _, $($field),+ } = problem;
+            $(fields.serialize_element(&(stringify!($field), $field))?;)+
+        };
+    }
+    inputs!(
+        ir_version,
+        geometry,
+        geometry_assets,
+        regions,
+        object_regions,
+        materials,
+        material_parameter_fields,
+        magnets,
+        selections,
+        magnetization_constraints,
+        couplings,
+        planar_monitors,
+        energy_terms,
+        study,
+        backend_policy,
+        validation_profile,
+        current_modules,
+        field_drives,
+        mask_field_drives,
+        antenna_port_modes,
+        antenna_field_solve_stages,
+        antenna_target_projections,
+        solved_antenna_drives,
+        antenna_spectrum_requests,
+        excitation_analysis,
+        spin_torque_modules,
+        spin_transport_modules,
+        current_density,
+        stt_degree,
+        stt_beta,
+        stt_spin_polarization,
+        stt_lambda,
+        stt_epsilon_prime,
+        stt_thickness,
+        stt_fixed_layer_position,
+        temperature,
+        elastic_materials,
+        elastic_bodies,
+        magnetostriction_laws,
+        mechanical_bcs,
+        mechanical_interfaces,
+        mechanical_loads,
+        elasticity_modules,
+        magnetoelastic_modules,
+        piezoelectric_modules,
+        electric_bcs,
+        acoustic_drives,
+        equilibrium_mechanical_state,
+        air_box_policy,
+        pbc,
+        mesh_semantics,
+        physics_graph,
+        physics_objects,
+        mtj_schema_version,
+        exchange_bias_interfaces,
+        interfacial_anisotropies,
+        tunnel_barriers,
+        external_circuits,
+        voronoi_fields,
+        material_field_assets,
+    );
+    fields.serialize_element(&plan.common)?;
+    fields.serialize_element(&plan.backend_plan)?;
+    fields.end()
+}
+
+/// Reject stale or exchanged FEM assemblies at selection and execution.
+pub fn dispersive_nep_binding_matches(
+    problem: &ProblemIR,
+    plan: &ExecutionPlanIR,
+) -> Result<bool, PlanError> {
+    let Some(stored) = plan.provenance.dispersive_nep_binding_sha256.as_deref() else {
+        return Ok(false);
+    };
+    Ok(stored == binding_sha256(problem, plan)?)
+}
+
 fn periodic_nep_boundary(
     periodic_demag: bool,
     k: [f64; 3],
