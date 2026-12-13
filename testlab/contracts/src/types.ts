@@ -1,3 +1,15 @@
+import type {
+  FunctionalVerdict,
+  GuardianReport,
+  UiGuardianPolicy,
+  UiSeedSpec,
+  UiStageSpec,
+  VisualHygieneVerdict,
+  WebGlProfile,
+} from "./ui-stages.js";
+
+export * from "./ui-stages.js";
+
 export type ScenarioMode = "solver_headless" | "ui";
 export type UiScope = "interface_only" | "interface_and_solver";
 export type ScenarioEntrypoint = "scenario.py" | "scenario.spec.ts";
@@ -104,6 +116,8 @@ export type Verdict =
   | "infra_error"
   | "timed_out"
   | "cancelled";
+
+export type RunVerdict = Verdict;
 
 export type UiLocator =
   | { readonly test_id: string }
@@ -377,6 +391,12 @@ export interface ScenarioManifestV1 {
   readonly target: string;
   readonly profile: string;
   readonly timeout_s: number;
+  readonly webgl_profile?: WebGlProfile;
+  readonly ui_seed?: UiSeedSpec;
+  readonly ui_stages?: readonly UiStageSpec[];
+  readonly ui_guardian_policy?: UiGuardianPolicy;
+  readonly functional_verdict?: FunctionalVerdict;
+  readonly visual_hygiene?: VisualHygieneVerdict;
   readonly inputs: readonly ScenarioInputRef[];
   readonly steps: readonly ScenarioStep[];
   readonly assertions: readonly ScenarioAssertion[];
@@ -400,15 +420,24 @@ export interface ValidationIssue {
 export interface ScenarioDraftInput {
   readonly schema_version?: ScenarioSchemaVersion;
   readonly scenario_id: string;
+  readonly id?: string;
   readonly title: string;
+  readonly name?: string;
   readonly goal?: string;
   readonly author?: string;
+  readonly base_version_id?: string | null;
   readonly mode: unknown;
   readonly ui_scope?: unknown;
   readonly entrypoint?: unknown;
   readonly target?: string;
   readonly profile?: string;
   readonly timeout_s?: number;
+  readonly webgl_profile?: WebGlProfile | null;
+  readonly ui_seed?: UiSeedSpec | null;
+  readonly ui_stages?: readonly UiStageSpec[] | null;
+  readonly ui_guardian_policy?: UiGuardianPolicy | null;
+  readonly functional_verdict?: FunctionalVerdict | null;
+  readonly visual_hygiene?: VisualHygieneVerdict | null;
   readonly inputs?: readonly ScenarioInputRef[];
   readonly steps?: readonly ScenarioStep[];
   readonly assertions: readonly ScenarioAssertion[];
@@ -470,6 +499,10 @@ export interface ScenarioVersionRecord {
   readonly study_family?: string | null;
   readonly default_variants?: readonly StudyVariantConfigRecord[];
   readonly fidelity_diagnostics?: readonly ImporterDiagnosticItem[];
+  readonly webgl_profile?: WebGlProfile | null;
+  readonly ui_seed?: UiSeedSpec | null;
+  readonly ui_stages?: readonly UiStageSpec[] | null;
+  readonly ui_guardian_policy?: UiGuardianPolicy | null;
   readonly created_by: string;
   readonly created_at: string;
 }
@@ -1123,6 +1156,9 @@ export interface WorkerCompleteAttemptRequest {
   readonly stages_provenance?: readonly StageProvenanceRecord[] | null;
   readonly fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
   readonly fdm_gpu_receipt?: FdmGpuExecutionReceiptV2 | null;
+  readonly functional_verdict?: FunctionalVerdict | (string & {}) | null;
+  readonly visual_hygiene?: VisualHygieneVerdict | null;
+  readonly guardian_summary?: GuardianReport | Record<string, unknown> | null;
   readonly message?: string;
 }
 
@@ -1488,7 +1524,6 @@ export interface PortalStreamMessage {
 export type HubUserRole = "admin" | "member";
 export type RbacRole = "viewer" | "member" | "scientific_reviewer" | "admin";
 export type CatalogTier = "exploratory" | "pr_gate" | "release_gate";
-export type VisualHygieneVerdict = "clean" | "warning" | "failed" | "not_applicable";
 export type ProvisionJobLane = "build_up" | "cleanup" | "reconcile" | "fast_rpc";
 export type ProvisionJobStatus = "queued" | "claimed" | "completed" | "failed" | "cancelled";
 export type ProvisionSlotState =
@@ -1818,6 +1853,10 @@ export interface DeclarativeCatalogEntry {
   readonly package_files?: Record<string, string>;
   readonly default_variants?: readonly StudyVariantConfigRecord[];
   readonly inline_references?: readonly ReferenceArtifactInput[];
+  readonly webgl_profile?: WebGlProfile | null;
+  readonly ui_seed?: UiSeedSpec | null;
+  readonly ui_stages?: readonly UiStageSpec[];
+  readonly ui_guardian_policy?: UiGuardianPolicy | null;
 }
 
 export interface SuiteSelector {
@@ -1916,6 +1955,8 @@ export type ExecutionStatusKind =
   | "infra_error"
   | "unsupported_combination"
   | "cancelled";
+
+export type ExecutionStatus = ExecutionStatusKind | "crashed" | "canceled";
 
 export type FidelityStatusKind =
   | "verified"
