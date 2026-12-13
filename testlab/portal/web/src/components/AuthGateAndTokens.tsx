@@ -9,6 +9,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type {
@@ -193,6 +194,7 @@ export interface ApiTokensModalProps {
 }
 
 export function ApiTokensModal(props: ApiTokensModalProps) {
+  const readOnly = usePortalReadOnly();
   const availablePresets = props.isAdmin
     ? TOKEN_PRESETS
     : TOKEN_PRESETS.filter((p) => p.id === "reporter");
@@ -289,7 +291,7 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
 
   const handleCreate = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (submitting || mintedResult || revokePending) return;
+    if (readOnly || submitting || mintedResult || revokePending) return;
     const trimmedLabel = label.trim();
     if (!trimmedLabel) {
       setError("Podaj czytelną etykietę stacji lub klienta (np. stacja-gpu-anna).");
@@ -468,95 +470,99 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
             </div>
           ) : null}
 
-          <form className="tl-tokens-form" hidden={Boolean(mintedResult)} inert={submitting || revokePending} onSubmit={(e) => void handleCreate(e)}>
-            <div className="tl-tokens-form__grid">
-              <label className="tl-field">
-                <span className="tl-label">Typ klienta / rola</span>
-                <select
-                  className="tl-select"
-                  value={presetId}
-                  onChange={(e) => handleSelectPreset(e.target.value as TokenPresetId)}
-                >
-                  {availablePresets.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="tl-field">
-                <span className="tl-label">Etykieta stacji / tokenu</span>
-                <input
-                  type="text"
-                  className="tl-input"
-                  placeholder="np. stacja-gpu-anna"
-                  value={label}
-                  onChange={(e) => {
-                    const nextLabel = e.target.value;
-                    setLabel(nextLabel);
-                    if (activePreset.defaultWorkerPrefix) {
-                      setWorkerId(`${activePreset.defaultWorkerPrefix}${slugifyMachine(nextLabel)}`);
-                    }
-                  }}
-                />
-              </label>
-
-              {activePreset.workerType ? (
+          {readOnly ? (
+            <p>Masz dostęp tylko do odczytu. Możesz sprawdzić i unieważnić swoje dotychczasowe tokeny.</p>
+          ) : (
+            <form className="tl-tokens-form" hidden={Boolean(mintedResult)} inert={submitting || revokePending} onSubmit={(e) => void handleCreate(e)}>
+              <div className="tl-tokens-form__grid">
                 <label className="tl-field">
-                  <span className="tl-label">Identyfikator workera (worker_id)</span>
+                  <span className="tl-label">Typ klienta / rola</span>
+                  <select
+                    className="tl-select"
+                    value={presetId}
+                    onChange={(e) => handleSelectPreset(e.target.value as TokenPresetId)}
+                  >
+                    {availablePresets.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="tl-field">
+                  <span className="tl-label">Etykieta stacji / tokenu</span>
                   <input
                     type="text"
                     className="tl-input"
-                    placeholder="runner-solver-stacja-1"
-                    value={workerId}
-                    onChange={(e) => setWorkerId(e.target.value)}
+                    placeholder="np. stacja-gpu-anna"
+                    value={label}
+                    onChange={(e) => {
+                      const nextLabel = e.target.value;
+                      setLabel(nextLabel);
+                      if (activePreset.defaultWorkerPrefix) {
+                        setWorkerId(`${activePreset.defaultWorkerPrefix}${slugifyMachine(nextLabel)}`);
+                      }
+                    }}
                   />
                 </label>
-              ) : null}
-            </div>
 
-            <p style={{ margin: "6px 0 0", fontSize: 12, color: "var(--fm-text-muted)" }}>
-              {activePreset.description}
-            </p>
-
-            {activePreset.workerType && props.environments.length > 0 ? (
-              <div style={{ marginTop: 10 }}>
-                <span className="tl-label" style={{ display: "block", marginBottom: 6 }}>
-                  Dozwolone środowiska dla tej stacji:
-                </span>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                  {props.environments.map((env) => {
-                    const checked = selectedEnvs.includes(env.environment_id);
-                    return (
-                      <button
-                        key={env.environment_id}
-                        type="button"
-                        className={`tl-pill ${checked ? "tl-pill--ok" : ""}`}
-                        aria-pressed={checked}
-                        onClick={() => toggleEnv(env.environment_id)}
-                      >
-                        {checked ? "✓ " : ""}
-                        {env.environment_id}
-                      </button>
-                    );
-                  })}
-                </div>
+                {activePreset.workerType ? (
+                  <label className="tl-field">
+                    <span className="tl-label">Identyfikator workera (worker_id)</span>
+                    <input
+                      type="text"
+                      className="tl-input"
+                      placeholder="runner-solver-stacja-1"
+                      value={workerId}
+                      onChange={(e) => setWorkerId(e.target.value)}
+                    />
+                  </label>
+                ) : null}
               </div>
-            ) : null}
 
-            <div style={{ marginTop: 12, display: "flex", justifyContent: "flex-end" }}>
-              <button
-                type="submit"
-                className="fm-button fm-button--primary"
-                disabled={submitting}
-                data-testid="mint-token-submit"
-              >
-                <Plus size={14} aria-hidden="true" />
-                <span>{submitting ? "Generowanie…" : "Wygeneruj token"}</span>
-              </button>
-            </div>
-          </form>
+              <p style={{ margin: "6px 0 0", fontSize: 12, color: "var(--fm-text-muted)" }}>
+                {activePreset.description}
+              </p>
+
+              {activePreset.workerType && props.environments.length > 0 ? (
+                <div style={{ marginTop: 10 }}>
+                  <span className="tl-label" style={{ display: "block", marginBottom: 6 }}>
+                    Dozwolone środowiska dla tej stacji:
+                  </span>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {props.environments.map((env) => {
+                      const checked = selectedEnvs.includes(env.environment_id);
+                      return (
+                        <button
+                          key={env.environment_id}
+                          type="button"
+                          className={`tl-pill ${checked ? "tl-pill--ok" : ""}`}
+                          aria-pressed={checked}
+                          onClick={() => toggleEnv(env.environment_id)}
+                        >
+                          {checked ? "✓ " : ""}
+                          {env.environment_id}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+
+              <div style={{ marginTop: 12, display: "flex", justifyContent: "flex-end" }}>
+                <button
+                  type="submit"
+                  className="fm-button fm-button--primary"
+                  disabled={submitting}
+                  data-testid="mint-token-submit"
+                >
+                  <Plus size={14} aria-hidden="true" />
+                  <span>{submitting ? "Generowanie…" : "Wygeneruj token"}</span>
+                </button>
+              </div>
+            </form>
+          )}
 
           <div style={{ marginTop: 14 }}>
             <h3 className="tl-section-kicker">
@@ -566,7 +572,7 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
               <p style={{ fontSize: 12, color: "var(--fm-text-muted)" }}>Wczytywanie tokenów…</p>
             ) : tokens.length === 0 ? (
               <p style={{ fontSize: 12, color: "var(--fm-text-muted)" }}>
-                Brak wygenerowanych tokenów. Utwórz pierwszy token dla zdalnej stacji powyżej.
+                Brak wygenerowanych tokenów.{!readOnly && " Utwórz pierwszy token dla zdalnej stacji powyżej."}
               </p>
             ) : (
               <div className="tl-table-region" tabIndex={0} role="region" aria-label="Zarejestrowane tokeny">

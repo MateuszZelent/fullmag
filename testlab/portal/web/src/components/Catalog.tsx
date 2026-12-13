@@ -4,6 +4,7 @@ import {
 } from "lucide-react";
 import { memo, useMemo } from "react";
 import type { ProductArea, ScenarioFreshnessStatus, ScenarioMode, ScenarioRecord, TestLevel } from "@testlab/contracts";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { filterScenariosV2, productAreaLabel, testLevelLabel } from "../model/v2Helpers";
 import { groupScenariosByFamily } from "../model/v3Helpers";
 import { routeSearch } from "../model/portalRoutes";
@@ -64,6 +65,7 @@ const CatalogRow = memo(function CatalogRow({ item, onOpen }: {
 });
 
 export function Catalog({ mode, scenarios, loading, filters, onFilter, onOpen, onNew }: CatalogProps) {
+  const readOnly = usePortalReadOnly();
   const solver = mode === "solver_headless";
   const { q = "", productArea = "", testLevel = "", status = "" } = filters;
   const page = useMemo(() => scenarios.filter(item => item.mode === mode), [scenarios, mode]);
@@ -85,10 +87,14 @@ export function Catalog({ mode, scenarios, loading, filters, onFilter, onOpen, o
     <section className="tl-catalog" data-testid="catalog-hub-dashboard" aria-labelledby="catalog-title">
       <div className="tl-catalog-heading">
         <h1 id="catalog-title">{solver ? "Badania i testy" : "Testy interfejsu"}</h1>
-        <button type="button" className="fm-button fm-button--primary"
-          data-testid="catalog-hub-new-study-btn" onClick={() => onNew(mode)}>
-          <Plus size={17} aria-hidden="true" />{solver ? "Nowe badanie" : "Nowy test UI"}
-        </button>
+        {readOnly ? (
+          <span className="tl-pill">Tylko do odczytu</span>
+        ) : (
+          <button type="button" className="fm-button fm-button--primary"
+            data-testid="catalog-hub-new-study-btn" onClick={() => onNew(mode)}>
+            <Plus size={17} aria-hidden="true" />{solver ? "Nowe badanie" : "Nowy test UI"}
+          </button>
+        )}
       </div>
       {page.length > 0 ? (
         <div className="tl-catalog-filter" role="search" aria-label="Filtry katalogu">

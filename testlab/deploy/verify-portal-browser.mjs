@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { verifyDock, verifyLogin, verifyStartup, verifyViews, verifyWorkspace } from "./verify-portal-workspace.mjs";
+import { verifyReadOnly } from "./verify-portal-readonly.mjs";
 import { verifyResults } from "./verify-portal-results.mjs";
 import { verifyWizard } from "./verify-portal-wizard.mjs";
 import { seedQueue, verifyQueue } from "./verify-portal-queue.mjs";
@@ -69,8 +70,9 @@ try {
   browser = await chromium.launch({ args: ["--disable-dev-shm-usage"] });
   for (const [width, height, theme] of [[320, 680, "light"], [768, 1024, "light"], [1280, 800, "dark"], [390, 844, "dark"], [1440, 900, "light"]]) {
     const touch = width < 960;
-    const page = await browser.newPage({ viewport: { width, height }, reducedMotion: "reduce",
-      isMobile: touch, hasTouch: touch, locale: "pl-PL" });
+    const options = { viewport: { width, height }, reducedMotion: "reduce",
+      isMobile: touch, hasTouch: touch, locale: "pl-PL" };
+    const page = await browser.newPage(options);
     const requests = [];
     const observe = request => requests.push(new URL(request.url()));
     page.on("request", observe);
@@ -100,6 +102,15 @@ try {
     }
     assert.deepEqual(errors, []);
     await page.close();
+    if (width === 390 || width === 1440) {
+      const viewer = await browser.newPage(options);
+      try {
+        await viewer.addInitScript(value => localStorage.setItem("testlab.theme.v1", value), theme);
+        await verifyReadOnly(viewer, origin, store, oldest, show);
+      } finally {
+        await viewer.close();
+      }
+    }
   }
 } finally {
   await browser?.close();

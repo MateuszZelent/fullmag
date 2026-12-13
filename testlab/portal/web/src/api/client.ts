@@ -26,6 +26,7 @@ import type {
   ProductArea,
   ProvisionerCheckoutInfo,
   ReconcileAttemptInput,
+  RbacRole,
   ReferenceArtifactInput,
   ReferenceArtifactRecord,
   RegressionMatrixResponse,
@@ -121,6 +122,7 @@ export interface AuthStatusResponse {
   readonly authenticated: boolean;
   readonly user: AuthUserRecord | null;
   readonly actor: string | null;
+  readonly rbac_role?: RbacRole | null;
   readonly is_admin: boolean;
   readonly github_repo: string | null;
   readonly public_origin: string | null;

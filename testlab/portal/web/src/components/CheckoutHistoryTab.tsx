@@ -12,6 +12,7 @@ import type {
   CheckoutTrendPoint,
   StudyCheckoutTrendsResponse,
 } from "@testlab/contracts";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { testlabApi } from "../api/client";
 import {
   formatBytes,
@@ -35,6 +36,7 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
 }
 
 function RevisionTrends(props: CheckoutHistoryTabProps) {
+  const readOnly = usePortalReadOnly();
   const [previous, setTrends] = useState<StudyCheckoutTrendsResponse | null>(null);
   const [filters, setFilters] = useState({ metric: "", gpuUuid: "" });
   const [error, setError] = useState<string | null>(null);
@@ -415,7 +417,7 @@ function RevisionTrends(props: CheckoutHistoryTabProps) {
                   </select>
                 </label>
 
-                {/^[a-f0-9]{40}$/i.test(commitB) ? (
+                {!readOnly && /^[a-f0-9]{40}$/i.test(commitB) ? (
                   <button
                     type="button"
                     className="fm-button fm-button--primary"

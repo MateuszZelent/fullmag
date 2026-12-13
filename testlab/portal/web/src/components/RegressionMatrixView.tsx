@@ -18,6 +18,7 @@ import type {
   TestLevel,
 } from "@testlab/contracts";
 import { testlabApi, type RemoteStatusResponse } from "../api/client";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import {
   formatUtcDateTime,
   laneLabel,
@@ -82,6 +83,7 @@ function cellToneClass(cell: RegressionMatrixCell): string {
 }
 
 export function RegressionMatrixView(props: RegressionMatrixViewProps) {
+  const readOnly = usePortalReadOnly();
   const [branch, setBranch] = useState("master");
   const [testLevel, setTestLevel] = useState<TestLevel | "">("");
   const [productArea, setProductArea] = useState<ProductArea | "">("");
@@ -133,19 +135,19 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
     availableBranches.find(ref => ref.ref_name === branch);
   const unfilteredMaster = branch === "master" && !testLevel && !productArea && !purpose && !lane;
   const summary = matrix?.summary ?? (unfilteredMaster ? matrixSummaryFromCatalog(props.catalogCounts) : null);
-  const rerunIds = selectMatrixReruns(visibleRows, includeNeverRun);
+  const rerunIds = readOnly ? [] : selectMatrixReruns(visibleRows, includeNeverRun);
   const rerunActionCount = rerunIds.length;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }} data-testid="regression-matrix-view">
-      <ConfirmDialog
+      {!readOnly && <ConfirmDialog
         open={!!selection}
         title="Dodać wybrane testy do kolejki?"
         message={`Wybrano ${selection?.ids.length} z widocznych testów dla gałęzi ${selection?.refName} ${selection?.head ? "(" + shortSha(selection.head) + ")" : ""}. Hub sprawdzi ponownie aktualność testów przed zleceniem.`}
         confirmLabel="Dodaj do kolejki"
         onCancel={() => setSelection(null)}
         onConfirm={() => { if (selection) props.onRerunImpacted(selection); setSelection(null); }}
-      />
+      />}
       {error && <div className="tl-alert tl-alert--danger" role="alert">
         Nie udało się pobrać macierzy. {error}{" "}
         <button type="button" className="fm-button fm-button--secondary" onClick={() => retry(n => n + 1)}>
@@ -176,6 +178,7 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
                   {headRef.commit_title ? ` — ${headRef.commit_title}` : ""}
                 </>
               ) : (
+                readOnly ? "Brak danych o bieżącej rewizji gałęzi." :
                 "Nie znamy bieżącej rewizji gałęzi. Zsynchronizuj repozytorium, aby ją pobrać."
               )}
             </p>
@@ -190,7 +193,7 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
             ) : null}
           </div>
 
-          <div className="tl-card-actions-row">
+          {!readOnly && <div className="tl-card-actions-row">
             <button
               type="button"
               className="fm-button fm-button--secondary"
@@ -224,7 +227,7 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
                   : matrix ? `Uruchom widoczne testy (${rerunActionCount})` : "Uruchom widoczne testy"}
               </span>
             </button>
-          </div>
+          </div>}
         </div>
 
         {/* Freshness KPI Summary Cards (also act as quick status filters) */}
@@ -300,15 +303,15 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
           </button>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
-          <label className="tl-inline-checkbox">
+        {(!readOnly || freshnessFilter) && <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
+          {!readOnly && <label className="tl-inline-checkbox">
             <input
               type="checkbox"
               checked={includeNeverRun}
               onChange={(e) => setIncludeNeverRun(e.target.checked)}
             />
             <span>Uwzględnij też testy bez wyniku</span>
-          </label>
+          </label>}
           {freshnessFilter ? (
             <button
               type="button"
@@ -319,7 +322,7 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
               Pokaż wszystkie statusy ({summary?.total_scenarios ?? "—"})
             </button>
           ) : null}
-        </div>
+        </div>}
       </div>
 
       {/* Taxonomy filters & Matrix Grid */}

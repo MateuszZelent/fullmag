@@ -5,6 +5,7 @@ import {
 import { lazy, Suspense } from "react";
 
 import type { LabRunRecord, ScenarioMode } from "@testlab/contracts";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import type { RunQueue } from "../hooks/useRunQueue";
 import { queueStatus } from "../model/runQueue";
 import { shortSha } from "../model/v2Helpers";
@@ -33,6 +34,7 @@ export function RunStatusBadge({ run }: { run: LabRunRecord }) {
 }
 
 export function QueueView(props: QueueViewProps) {
+  const readOnly = usePortalReadOnly();
   const { queue, selectedRunId, onSelectRun, onSearch } = props;
   const { selected, pending, data, error, number } = queue;
   const filtered = Boolean(queue.mode || props.search);
@@ -110,7 +112,8 @@ export function QueueView(props: QueueViewProps) {
             <button type="button" className="fm-button fm-button--secondary" onClick={() => { onSearch(""); queue.setMode(); }}>
               Pokaż wszystkie uruchomienia
             </button> :
-            <p>Wybierz scenariusz w katalogu i uruchom test. Tutaj pojawią się jego przebieg i wyniki.</p>}
+            <p>{readOnly ? "Tutaj pojawią się przebiegi i wyniki testów." :
+              "Wybierz scenariusz w katalogu i uruchom test. Tutaj pojawią się jego przebieg i wyniki."}</p>}
         </div>
       ) : null}
       {data.runs.length > 0 && (
@@ -119,7 +122,8 @@ export function QueueView(props: QueueViewProps) {
             const attempt = run.attempts.at(-1);
             const cancelable = run.status === "queued" || run.status === "running";
             const sha = run.executed_commit_sha ?? run.target_commit;
-            const issue = run.github_issue_url;
+            const issue = run.github_issue_number && run.github_issue_url?.startsWith("https://github.com/")
+              ? run.github_issue_url : null;
             return (
               <li key={run.lab_run_id} className="tl-run-row" data-testid="queue-row">
                 <button type="button" className="tl-run-row__open" onClick={() => onSelectRun(run.lab_run_id)}>
@@ -141,13 +145,13 @@ export function QueueView(props: QueueViewProps) {
                   </span>
                   {attempt?.wait_reason && <span className="tl-run-row__wait">{attempt.wait_reason}</span>}
                 </button>
-                <span className="tl-run-row__actions">
-                  {run.github_issue_number && issue?.startsWith("https://github.com/") && (
+                {(!readOnly || issue) && <span className="tl-run-row__actions">
+                  {issue && (
                     <a href={issue} target="_blank" rel="noreferrer" aria-label={`Zgłoszenie GitHub ${run.github_issue_number}`}>
                       #{run.github_issue_number} <ExternalLink size={12} aria-hidden="true" />
                     </a>
                   )}
-                  {cancelable ? (
+                  {!readOnly && (cancelable ? (
                     <button type="button" className="fm-button fm-button--ghost" disabled={!!run.cancel_requested_at}
                       aria-label={`Anuluj uruchomienie ${run.lab_run_id}`} onClick={() => props.onCancelRun(run.lab_run_id)}>
                       <Ban size={15} aria-hidden="true" /> {run.cancel_requested_at ? "Anulowanie…" : "Anuluj"}
@@ -157,8 +161,8 @@ export function QueueView(props: QueueViewProps) {
                       aria-label={`Ponów uruchomienie ${run.lab_run_id}`} onClick={() => props.onRerunRun(run.lab_run_id)}>
                       <RotateCcw size={15} aria-hidden="true" /> Ponów
                     </button>
-                  )}
-                </span>
+                  ))}
+                </span>}
               </li>
             );
           })}

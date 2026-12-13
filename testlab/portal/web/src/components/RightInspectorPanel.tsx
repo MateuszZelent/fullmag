@@ -30,6 +30,7 @@ import type {
   ScenarioVersionRecord,
   WorkerRegistrationRecord,
 } from "@testlab/contracts";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { testlabApi, type RemoteStatusResponse } from "../api/client";
 import { definitionAssertionCounts, type StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
 import { queueStatus } from "../model/runQueue";
@@ -111,6 +112,7 @@ function useRunVersion(versionId?: string) {
 }
 
 export function RightInspectorPanel(props: RightInspectorPanelProps) {
+  const readOnly = usePortalReadOnly();
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   useEffect(() => {
     if (copyState === "idle") return;
@@ -314,7 +316,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                 </span>
               </summary>
               <div className="tl-inspector-section__content">
-                <TargetRevisionBar
+                {readOnly ? <code>{revision}</code> : <TargetRevisionBar
                   value={props.targetRevision}
                   onChange={props.onChangeTargetRevision}
                   remoteStatus={props.remoteStatus ?? null}
@@ -329,7 +331,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                   provisionMode={props.provisionMode}
                   onSelectProvisionMode={props.onSelectProvisionMode}
                   compact
-                />
+                />}
               </div>
             </details>
 
@@ -492,7 +494,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                     </dl>
 
                     <div className="tl-inspector-quick-actions">
-                      {props.onSelectTab ? (
+                      {!readOnly && props.onSelectTab ? (
                         <button
                           type="button"
                           className="fm-button fm-button--secondary"
@@ -508,7 +510,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                         </button>
                       ) : null}
 
-                      {props.onSelectStudyFocus && props.studyFocus?.kind !== "variants" ? (
+                      {!readOnly && props.onSelectStudyFocus && props.studyFocus?.kind !== "variants" ? (
                         <button
                           type="button"
                           className="fm-button fm-button--primary"

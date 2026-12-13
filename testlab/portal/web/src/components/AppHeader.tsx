@@ -5,6 +5,7 @@ import {
 import { useState } from "react";
 import type { EnvironmentRecord, RemoteRefRecord, ScenarioMode, UiScope } from "@testlab/contracts";
 import type { AuthStatusResponse } from "../api/client";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import type { PortalTheme } from "../hooks/useTheme";
 import { shortSha } from "../model/v2Helpers";
 import { Brand } from "./Brand";
@@ -40,7 +41,8 @@ interface AppHeaderProps {
 
 export function AppHeader(props: AppHeaderProps) {
   const [tools, setTools] = useState(false);
-  const admin = props.authStatus?.is_admin;
+  const readOnly = usePortalReadOnly();
+  const admin = props.authStatus?.is_admin && !readOnly;
   const login = props.authStatus?.user?.github_login;
   const changed = admin && (props.hubUpdateAvailable || props.hubUpdateInProgress);
   const ThemeIcon = props.theme === "dark" ? Sun : Moon;
@@ -100,10 +102,12 @@ export function AppHeader(props: AppHeaderProps) {
             <GitBranch size={16} aria-hidden="true" />master
             {revision && <code>{shortSha(revision)}</code>}
           </button>
-          <button type="button" className="tl-icon-btn" disabled={props.syncingRemote}
-            onClick={props.onSyncRemote} aria-label="Synchronizuj zdalne repozytorium" title="Synchronizuj repozytorium">
-            <RefreshCw size={15} className={props.syncingRemote ? "tl-spin" : ""} aria-hidden="true" />
-          </button>
+          {!readOnly && (
+            <button type="button" className="tl-icon-btn" disabled={props.syncingRemote}
+              onClick={props.onSyncRemote} aria-label="Synchronizuj zdalne repozytorium" title="Synchronizuj repozytorium">
+              <RefreshCw size={15} className={props.syncingRemote ? "tl-spin" : ""} aria-hidden="true" />
+            </button>
+          )}
         </div>
         <div className="tl-env-desktop">{environment}</div>
         {props.hasInspector && (
@@ -123,7 +127,7 @@ export function AppHeader(props: AppHeaderProps) {
           <ThemeIcon size={18} aria-hidden="true" />
         </button>
         <button type="button" className="tl-account" data-update={changed || undefined}
-          aria-label={"Konto i narzędzia" + (changed ? ", " + hubLabel : "")}
+          aria-label={"Konto i narzędzia" + (readOnly ? ", tylko do odczytu" : "") + (changed ? ", " + hubLabel : "")}
           title="Konto i narzędzia" aria-haspopup="dialog" aria-expanded={tools}
           onClick={() => setTools(true)} data-testid="header-compact-menu-trigger">
           {login ? <span className="tl-initials" data-testid="header-user-badge">{login.slice(0, 2).toUpperCase()}</span>
@@ -145,16 +149,20 @@ export function AppHeader(props: AppHeaderProps) {
               <h3>Środowisko uruchomienia</h3>
               {environment}
             </div>
-            <div className="tl-account-group">
-              <h3>Utwórz</h3>
-              {item(Plus, "Nowe badanie", () => props.onNewDraft("solver_headless"), "header-new-draft")}
-              {item(Plus, "Test interfejsu", () => props.onNewDraft("ui", "interface_only"))}
-              {item(Plus, "Test interfejsu z solverem", () => props.onNewDraft("ui", "interface_and_solver"))}
-            </div>
+            {readOnly ? (
+              <div className="tl-account-group">Tylko do odczytu</div>
+            ) : (
+              <div className="tl-account-group">
+                <h3>Utwórz</h3>
+                {item(Plus, "Nowe badanie", () => props.onNewDraft("solver_headless"), "header-new-draft")}
+                {item(Plus, "Test interfejsu", () => props.onNewDraft("ui", "interface_only"))}
+                {item(Plus, "Test interfejsu z solverem", () => props.onNewDraft("ui", "interface_and_solver"))}
+              </div>
+            )}
             <div className="tl-account-group">
               <h3>Portal</h3>
               {item(RefreshCw, "Odśwież dane", props.onRefresh)}
-              {item(GitBranch, "Synchronizuj repozytorium", props.onSyncRemote, undefined, props.syncingRemote)}
+              {!readOnly && item(GitBranch, "Synchronizuj repozytorium", props.onSyncRemote, undefined, props.syncingRemote)}
               {item(ThemeIcon, nextTheme, props.onToggleTheme)}
               {item(KeyRound, "Stacje i tokeny API", props.onOpenTokensModal, "header-tokens-button")}
               {admin && item(ArrowUpCircle, hubLabel, props.onOpenHubUpdateModal)}

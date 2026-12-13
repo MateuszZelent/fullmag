@@ -17,6 +17,7 @@ import type {
   TargetRefKind,
 } from "@testlab/contracts";
 import type { RemoteStatusResponse } from "../api/client";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import {
   formatUtcDateTime,
   isValidCommitSha,
@@ -56,6 +57,7 @@ const TARGET_MODES: readonly {
 ];
 
 export function TargetRevisionBar(props: TargetRevisionBarProps) {
+  const readOnly = usePortalReadOnly();
   const { value, onChange } = props;
   const masterRef = props.remoteStatus?.master ?? null;
   const branches = props.remoteStatus?.branches ?? [];
@@ -119,7 +121,7 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
           ))}
         </div>
 
-        {props.onSyncRemote ? (
+        {!readOnly && props.onSyncRemote ? (
           <button
             type="button"
             className="fm-button fm-button--ghost"
@@ -162,7 +164,9 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
               </>
             ) : (
               <span className="tl-revision-summary__muted">
-                Rozwiąże aktualny SHA zdalnego <code>origin/master</code> przy zleceniu. Wybierz „Synchronizuj”, aby odświeżyć podgląd.
+                {readOnly ? "Brak danych o bieżącej rewizji origin/master." : (
+                  <>Rozwiąże aktualny SHA zdalnego <code>origin/master</code> przy zleceniu. Wybierz „Synchronizuj”, aby odświeżyć podgląd.</>
+                )}
               </span>
             )}
           </div>
@@ -301,7 +305,7 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
       {issue && !shaInvalid && <p className="tl-field-error" role="status">{issue}</p>}
 
       {/* Execution environment, solver lane, provision mode & force_rerun */}
-      <div className="tl-revision-bar__exec-row">
+      {(!readOnly || !props.hideExecutionControls) && <div className="tl-revision-bar__exec-row">
         {!props.hideExecutionControls && props.environments && props.onSelectEnvironment ? (
           <label className="tl-inline-control">
             <span>Środowisko:</span>
@@ -345,7 +349,7 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
           </label>
         ) : null}
 
-        {!props.hideExecutionControls && usesFullmagProvision && props.onSelectProvisionMode ? (
+        {!readOnly && !props.hideExecutionControls && usesFullmagProvision && props.onSelectProvisionMode ? (
           <label className="tl-inline-control">
             <span>Kontener:</span>
             <select
@@ -365,7 +369,7 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
           </label>
         ) : null}
 
-        <label className="tl-inline-checkbox">
+        {!readOnly && <label className="tl-inline-checkbox">
           <input
             type="checkbox"
             checked={value.forceRerun}
@@ -373,8 +377,8 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
             data-testid="target-force-rerun-checkbox"
           />
           <span>Wymuś ponowne wykonanie (pomiń cache)</span>
-        </label>
-      </div>
+        </label>}
+      </div>}
     </div>
   );
 }

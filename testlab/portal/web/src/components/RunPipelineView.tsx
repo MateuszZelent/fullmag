@@ -33,6 +33,7 @@ import type {
   TelemetrySampleRow,
 } from "@testlab/contracts";
 import { testlabApi } from "../api/client";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { queueStatus } from "../model/runQueue";
 
 export interface RunPipelineViewProps {
@@ -136,6 +137,7 @@ function TelemetrySparkline({
 }
 
 export function RunPipelineView(props: RunPipelineViewProps) {
+  const readOnly = usePortalReadOnly();
   const [liveRun, setLiveRun] = useState<LabRunRecord>(props.run);
   const [logs, setLogs] = useState<AttemptLogEntry[]>([]);
   const [liveFrame, setLiveFrame] = useState<LiveFrameRecord | null>(null);
@@ -555,7 +557,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
               <Clock size={12} aria-hidden="true" />
               {formatDurationMs(elapsedMs)}
             </span>
-            {cancelable ? (
+            {!readOnly && cancelable ? (
               <button
                 type="button"
                 className="fm-button fm-button--danger"
@@ -566,7 +568,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                 <span>Anuluj</span>
               </button>
             ) : null}
-            {!isActive && props.onRerun ? (
+            {!readOnly && !isActive && props.onRerun ? (
               <button
                 type="button"
                 className="fm-button fm-button--primary"
@@ -580,7 +582,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                 <span>{props.rerunBusy ? "Kolejkowanie..." : "Uruchom ponownie"}</span>
               </button>
             ) : null}
-            {canManualReportIssue ? (
+            {!readOnly && canManualReportIssue ? (
               <button
                 type="button"
                 className="fm-button fm-button--secondary"
@@ -600,7 +602,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                 </span>
               </button>
             ) : null}
-            {liveRun.status === "reconciling" ? (
+            {!readOnly && liveRun.status === "reconciling" ? (
               <button
                 type="button"
                 className="fm-button fm-button--primary"

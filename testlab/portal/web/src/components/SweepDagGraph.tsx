@@ -25,6 +25,7 @@ import type {
   ScenarioDetailRecord,
   ScenarioVersionRecord,
 } from "@testlab/contracts";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { testlabApi } from "../api/client";
 import { formatCommitOrRunKey, isFailedNode, nearestDagNode } from "../model/resultPresentation";
 import { useResultRequest } from "../model/useResultRequest";
@@ -369,6 +370,7 @@ function CampaignMap({ layout, selectedId, title, onSelect, inspectorId }: {
 }
 
 export function SweepDagGraph(props: SweepDagGraphProps) {
+  const readOnly = usePortalReadOnly();
   const { campaigns, loading } = props;
   const [launching, setLaunching] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -474,12 +476,12 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
               Graf i postęp kampanii
             </h3>
             <p className="tl-surface-card__subtitle" style={{ marginTop: 4 }}>
-              Wersja v{props.version.version_number} nie ma jeszcze kampanii. Wybierz warianty FDM, FEM lub MuMax3
-              i sprawdź wygenerowane skrypty przed uruchomieniem.
+              Wersja v{props.version.version_number} nie ma jeszcze kampanii.
+              {!readOnly && " Wybierz warianty FDM, FEM lub MuMax3 i sprawdź wygenerowane skrypty przed uruchomieniem."}
             </p>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            {props.onConfigureCampaign ? (
+            {readOnly ? null : props.onConfigureCampaign ? (
               <button
                 type="button"
                 className="fm-button fm-button--primary"
@@ -509,7 +511,7 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
                 onClick={props.onOpenDefinition}
               >
                 <FileCode2 size={13} aria-hidden="true" />
-                <span>Edytuj skrypt i translację</span>
+                <span>{readOnly ? "Zobacz skrypty" : "Edytuj skrypt i translację"}</span>
               </button>
             ) : null}
           </div>
@@ -580,7 +582,7 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
               <RefreshCw size={14} className={loading ? "tl-spin" : undefined} aria-hidden="true" />
               <span>Odśwież</span>
             </button>
-            {props.onConfigureCampaign ? (
+            {readOnly ? null : props.onConfigureCampaign ? (
               <button
                 type="button"
                 className="fm-button fm-button--primary"

@@ -34,6 +34,7 @@ import type {
   ScenarioVersionDiffRecord,
   ScenarioVersionRecord,
 } from "@testlab/contracts";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { testlabApi, type RemoteStatusResponse } from "../api/client";
 import type { StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
 import {
@@ -145,13 +146,14 @@ function summarizeAssertion(a: ScenarioAssertion): string {
     case "solver.completed":
       return `Wymagane potwierdzenie wykonania solvera${a.expected_profile ? ` (${a.expected_profile})` : ""}`;
     case "numeric.close":
-      return `${a.actual.artifact}:${a.actual.field} vs ${a.reference.field} [${a.unit}] (atol=${a.atol}, rtol=${a.rtol})`;
+      return `${a.actual.artifact}:${a.actual.field} vs ${a.expected_value ?? a.reference.field} [${a.unit}] (atol=${a.atol}, rtol=${a.rtol})`;
     case "parity.close":
       return `${a.actual.artifact}:${a.actual.field} vs ${a.baseline.source}:${a.baseline.field} [${a.unit}] (atol=${a.atol}, rtol=${a.rtol})`;
   }
 }
 
 export function ScenarioCard(props: ScenarioCardProps) {
+  const readOnly = usePortalReadOnly();
   const { scenario } = props;
   const version: ScenarioVersionRecord =
     scenario.versions.find((v) => v.version_id === props.selectedVersionId) ??
@@ -207,6 +209,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
     );
 
   const targetIssue = targetRevisionIssue(props.targetRevision, props.checkouts ?? []);
+  const targetLabel = formatCompactRevisionLabel(props.targetRevision, props.remoteStatus?.master?.commit_sha);
 
   const showLaneSelector =
     scenario.mode === "solver_headless" &&
@@ -279,6 +282,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
   const activeKey = effectiveSubTab === "definition" && isPhysical &&
     (definitionSectionMode === "criteria" || (definitionSectionMode === "oracle" && hasMx3InStudy))
     ? definitionSectionMode : effectiveSubTab;
+  const contentTab = readOnly && activeKey === "criteria" ? "assertions" : effectiveSubTab;
   const tabId = useId();
   const tabsRef = useRef<HTMLDivElement>(null);
   const [disclosure, setDisclosure] = useState<"target" | "manage" | null>(null);
@@ -301,11 +305,11 @@ export function ScenarioCard(props: ScenarioCardProps) {
         <div className="tl-studio-top">
           <h1>{version.manifest.title}</h1>
           <div className="tl-studio-top__actions">
-            {!isPhysical && (
+            {!readOnly && !isPhysical && (
               <button type="button" className="fm-button fm-button--secondary" onClick={props.onEditAsNewVersion}
                 data-testid="card-new-version-btn"><FilePlus2 size={16} aria-hidden="true" /> Nowa wersja</button>
             )}
-            {!(isPhysical && effectiveSubTab === "variants") && (
+            {!readOnly && !(isPhysical && effectiveSubTab === "variants") && (
               <button type="button" className="fm-button fm-button--primary"
                 aria-label={isPhysical ? "Uruchom badanie – skonfiguruj warianty" : "Uruchom test"}
                 disabled={props.queueing || (!isPhysical && (Boolean(targetIssue) || changed))}
@@ -332,15 +336,17 @@ export function ScenarioCard(props: ScenarioCardProps) {
               </option>
             ))}
           </select>
-          <button type="button" className="fm-button fm-button--ghost tl-study-target"
-            aria-expanded={disclosure === "target"} aria-controls={tabId + "-target"}
-            onClick={() => setDisclosure(old => old === "target" ? null : "target")}
-            data-testid="study-header-revision-chip">
-            <GitCommitHorizontal size={16} aria-hidden="true" />
-            <span>Cel · {targetIssue ? "Sprawdź ustawienia" : formatCompactRevisionLabel(props.targetRevision, props.remoteStatus?.master?.commit_sha)}
-              {props.targetRevision.forceRerun ? " · bez pamięci podręcznej" : ""}</span>
-            <ChevronDown size={14} aria-hidden="true" />
-          </button>
+          {readOnly ? <span className="tl-pill tl-pill--mono">{targetLabel}</span> : (
+            <button type="button" className="fm-button fm-button--ghost tl-study-target"
+              aria-expanded={disclosure === "target"} aria-controls={tabId + "-target"}
+              onClick={() => setDisclosure(old => old === "target" ? null : "target")}
+              data-testid="study-header-revision-chip">
+              <GitCommitHorizontal size={16} aria-hidden="true" />
+              <span>Cel · {targetIssue ? "Sprawdź ustawienia" : targetLabel}
+                {props.targetRevision.forceRerun ? " · bez pamięci podręcznej" : ""}</span>
+              <ChevronDown size={14} aria-hidden="true" />
+            </button>
+          )}
           <span data-testid="scenario-qualification-badge" className={`tl-pill ${
             version.qualification_status === "qualified" ? "tl-pill--ok" :
               version.qualification_status === "rejected" ? "tl-pill--danger" : ""
@@ -350,7 +356,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
           {changed && <span className="tl-edited" role="status">Niezapisane zmiany</span>}
         </div>
         <div id={tabId + "-target"} hidden={disclosure !== "target"} className="tl-study-control">
-          {disclosure === "target" && (
+          {!readOnly && disclosure === "target" && (
             <TargetRevisionBar
               value={props.targetRevision} onChange={props.onChangeTargetRevision} remoteStatus={props.remoteStatus}
               syncingRemote={props.syncingRemote} onSyncRemote={props.onSyncRemote} nodes={props.nodes}
@@ -367,22 +373,22 @@ export function ScenarioCard(props: ScenarioCardProps) {
               onClick={() => setShowDiff(old => !old)} data-testid="card-toggle-diff-btn">
               <FileDiff size={15} aria-hidden="true" /> {showDiff ? "Ukryj zmiany" : "Porównaj wersje"}
             </button>
-            {!isPhysical && props.onVerifyVersion && hasExecutablePackage &&
+            {!readOnly && !isPhysical && props.onVerifyVersion && hasExecutablePackage &&
               <button type="button" className="fm-button fm-button--secondary" disabled={props.queueing || changed}
                 data-testid="card-verify-version-btn" onClick={() => setConfirmAction("verify")}>
                 <ShieldCheck size={15} aria-hidden="true" /> Kwalifikuj
               </button>}
-            {props.onActivateVersion && version.qualification_status === "qualified" && !isActiveVersion &&
+            {!readOnly && props.onActivateVersion && version.qualification_status === "qualified" && !isActiveVersion &&
               <button type="button" className="fm-button fm-button--secondary" disabled={props.queueing || changed}
                 data-testid="card-activate-version-btn" onClick={() => setConfirmAction("activate")}>
                 <CheckCircle2 size={15} aria-hidden="true" /> Aktywuj wersję
               </button>}
-            {props.onRollbackVersion && canRollback &&
+            {!readOnly && props.onRollbackVersion && canRollback &&
               <button type="button" className="fm-button fm-button--secondary" disabled={props.queueing || changed}
                 data-testid="card-rollback-version-btn" onClick={() => setConfirmAction("rollback")}>
                 <RotateCcw size={15} aria-hidden="true" /> Przywróć wersję
               </button>}
-            {props.onDeleteScenario &&
+            {!readOnly && props.onDeleteScenario &&
               <button type="button" className="fm-button fm-button--ghost tl-delete-action"
                 disabled={props.queueing || changed} data-testid="card-delete-scenario-btn"
                 onClick={() => setDeleteConfirmOpen(true)}>
@@ -395,7 +401,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
           <details className="tl-study-freshness">
             <summary>Co zmieniło się od ostatniego uruchomienia?</summary>
             <FreshnessBadge freshness={scenario.freshness} variant="banner" busy={props.queueing}
-              onRerunCurrentHead={() => isPhysical ? handleSelectFocus({ kind: "variants" }) : props.onRunCurrentBranch(version.version_id)} />
+              onRerunCurrentHead={readOnly ? undefined : () => isPhysical ? handleSelectFocus({ kind: "variants" }) : props.onRunCurrentBranch(version.version_id)} />
           </details>
         )}
         <div className="tl-study-tabs" role="tablist" aria-label="Sekcje scenariusza" ref={tabsRef}
@@ -445,7 +451,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
             )}
           </div>
 
-          {diff.criteria_changed ? (
+          {!readOnly && diff.criteria_changed ? (
             <label
               style={{
                 display: "flex",
@@ -498,14 +504,15 @@ export function ScenarioCard(props: ScenarioCardProps) {
                   handleDraftChange(null);
                   props.onScenarioUpdated?.(updated, newVersionId);
                 }}
+                onOpenResults={() => props.onSelectSubTab("results")}
                 onOpenDefinition={() =>
                   handleSelectFocus(hasMx3InStudy ? { kind: "source_mx3" } : { kind: "script_base" })
                 }
               />
             </div>
           )}
-          {(effectiveSubTab === "definition" || props.definitionBusy) && (
-            <div hidden={effectiveSubTab !== "definition"}>
+          {(contentTab === "definition" || props.definitionBusy) && (
+            <div hidden={contentTab !== "definition"}>
               <StudyDefinitionTab
                 key={version.version_id}
                 onDirtyChange={props.onDirtyChange}
@@ -532,7 +539,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
               />
             </div>
           )}
-          {effectiveSubTab === "definition" || effectiveSubTab === "variants" ? null
+          {contentTab === "definition" || effectiveSubTab === "variants" ? null
             : (effectiveSubTab === "dag" || effectiveSubTab === "results") && props.campaignsError ? (
             <div className="tl-surface-card">
               <div className="tl-alert tl-alert--danger" role="alert">{props.campaignsError}</div>
@@ -606,7 +613,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
                 onRunCurrentBranch={() => props.onRunCurrentBranch(version.version_id)}
               />
             </>
-          ) : effectiveSubTab === "assertions" ? (
+          ) : contentTab === "assertions" ? (
             <>
               <div className="tl-surface-card">
                 <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 600 }}>
@@ -767,7 +774,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
         </Suspense>
       </div>
       <ConfirmDialog
-        open={confirmAction !== null}
+        open={!readOnly && confirmAction !== null}
         title={confirmAction === "verify" ? "Uruchomić kwalifikację?" :
           confirmAction === "activate" ? "Aktywować wersję?" : "Przywrócić poprzednią wersję?"}
         message={confirmAction === "verify" ? `Hub uruchomi serię prób dla ${version.version_id}.` :
@@ -784,7 +791,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
         }}
       />
       <ConfirmDialog
-        open={deleteConfirmOpen}
+        open={!readOnly && deleteConfirmOpen}
         title={`Usunąć scenariusz „${scenario.scenario_id}”?`}
         message={`Ta operacja trwale usunie scenariusz '${scenario.scenario_id}' wraz ze wszystkimi wersjami i historią uruchomień.`}
         confirmLabel="Usuń scenariusz"

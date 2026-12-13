@@ -27,6 +27,7 @@ import type {
   ScenarioVersionRecord,
 } from "@testlab/contracts";
 import { StudyRunPages, type StudyRuns } from "./StudyRunPages";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { createSubmissionKey } from "../model/draftFormModel";
 import { testlabApi } from "../api/client";
 import { FEM_AUTOMESH_PREVIEW_KEY, inferEditorLanguageFromFilename, resolveFileFocus } from "../editor/fileSelection";
@@ -104,6 +105,7 @@ export interface StudyDefinitionTabProps {
 }
 
 export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
+  const readOnly = usePortalReadOnly();
   const { scenario, version } = props;
   const isSolver = version.mode === "solver_headless";
   const fileTabsId = useId();
@@ -205,7 +207,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     scenarioId: scenario.scenario_id, versionId: version.version_id, scriptSha256: oracleScriptSha,
   });
   const freezeArtifact = oracleObservableArtifact(oracleRef);
-  const supportsFemPreview = version.mode === "solver_headless" && isPhysicalSolverStudy(scenario)
+  const supportsFemPreview = !readOnly && version.mode === "solver_headless" && isPhysicalSolverStudy(scenario)
     && version.entrypoint.endsWith(".py");
   const isTranslatedFdm = liveTranslation != null && fileContents[version.entrypoint] === liveTranslation.study_py;
   const baseLabel = !isSolver ? "Test Playwright" : isTranslatedFdm ? "Fullmag FDM" : "Skrypt bazowy Fullmag";
@@ -980,7 +982,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   return (
     <div className="tl-definition-workspace" data-testid="study-definition-tab" aria-busy={savingVersion}>
       <ConfirmDialog
-        open={confirmation !== null}
+        open={!readOnly && confirmation !== null}
         title={confirmation?.title ?? ""}
         message={confirmation?.message ?? ""}
         confirmLabel={confirmation?.confirmLabel}
@@ -992,7 +994,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         }}
       />
       {fileWarning}
-      {entrypointMissing && (
+      {!readOnly && entrypointMissing && (
         <div className="tl-alert tl-definition-notice" role="alert">
           <span>Uzupełnij kod w pliku <code>{version.entrypoint}</code>, aby zapisać tę wersję.</span>
           <button type="button" className="fm-button fm-button--secondary" onClick={() => {
@@ -1002,7 +1004,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           }}>Otwórz plik</button>
         </div>
       )}
-      {props.planDirty && (
+      {!readOnly && props.planDirty && (
         <div className="tl-alert tl-alert--info" role="status">
           Warianty mają niezapisane zmiany. Zapisz cały plan razem ze skryptami w sekcji „Warianty”.
           <button type="button" className="fm-button fm-button--secondary" onClick={props.onProceedToVariants}>
@@ -1010,7 +1012,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           </button>
         </div>
       )}
-      {sourceCriteriaStale && (
+      {!readOnly && sourceCriteriaStale && (
         <div className="tl-fidelity-banner tl-fidelity-banner--warn tl-definition-notice"
           data-testid="definition-stale-criteria" role="status">
           <span>
@@ -1026,7 +1028,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           </button>
         </div>
       )}
-      {changedVariants && (
+      {!readOnly && changedVariants && (
         <div className="tl-fidelity-banner tl-fidelity-banner--warn" role="status">
           Generowanie wariantów zastępuje pliki w <code>variants/</code>. Zapisz tutaj nową wersję lub przenieś zmiany do edytora wariantów.
         </div>
@@ -1042,7 +1044,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         </div>
       ) : null}
 
-      {isSolver && hasAnyUnsaved && (props.sectionMode === "oracle" || props.sectionMode === "criteria") ? (
+      {!readOnly && isSolver && hasAnyUnsaved && (props.sectionMode === "oracle" || props.sectionMode === "criteria") ? (
         <div className="tl-unsaved-strip" data-testid="definition-unsaved-strip">
           <span className="tl-pill tl-pill--warn">Niezapisane zmiany</span>
           <div className="tl-definition-actions">
@@ -1068,14 +1070,14 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               ) : null}
             </div>
             <p className="tl-surface-card__subtitle" style={{ marginTop: 2 }}>
-              {!isSolver
+              {readOnly ? <>Pliki zapisane w wersji v{version.version_number}.</> : !isSolver
                 ? <>Sprawdź, czy <code>test.step</code> i <code>lab.check</code> używają identyfikatorów z zakładki „Kroki i asercje”.</>
                 : hasMx3File
                   ? <>Translacja z <code>reference.mx3</code> zastąpi kod <code>{version.entrypoint}</code> i odświeży kryteria.</>
                   : <>Edytuj <code>{version.entrypoint}</code> i pozostałe pliki scenariusza.</>}
             </p>
           </div>
-          <div className="tl-definition-actions">
+          {!readOnly && <div className="tl-definition-actions">
             {hasMx3File ? (
               <>
                 <button
@@ -1127,11 +1129,11 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
             {discardButton}
             {saveButton}
             {variantsButton}
-          </div>
+          </div>}
         </div>
 
         {/* Translation summary & fidelity diagnostics right above editors */}
-        {isSolver && liveTranslation ? (
+        {!readOnly && isSolver && liveTranslation ? (
           <div
             className={`tl-fidelity-banner ${
               liveTranslation.diagnostics.length > 0 ? "tl-fidelity-banner--warn" : ""
@@ -1272,7 +1274,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                       : null
                 }
                 readOnly={
-                  savingVersion || fileContents[comparePair.leftKey] === undefined ||
+                  readOnly || savingVersion || fileContents[comparePair.leftKey] === undefined ||
                   comparePair.leftKey === "scenario.yaml" ||
                   comparePair.leftKey === FEM_AUTOMESH_PREVIEW_KEY
                 }
@@ -1371,7 +1373,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                       : null
                 }
                 readOnly={
-                  savingVersion || fileContents[comparePair.rightKey] === undefined ||
+                  readOnly || savingVersion || fileContents[comparePair.rightKey] === undefined ||
                   comparePair.rightKey === "scenario.yaml" ||
                   comparePair.rightKey === FEM_AUTOMESH_PREVIEW_KEY
                 }
@@ -1440,7 +1442,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   language={inferEditorLanguageFromFilename(activeFile)}
                   fileLabel={activeFile}
                   statusBadge={dirtyFiles[activeFile] ? "zmieniony" : null}
-                  readOnly={savingVersion || activeFile === "scenario.yaml"}
+                  readOnly={readOnly || savingVersion || activeFile === "scenario.yaml"}
                   ariaLabel={`Zawartość pliku ${activeFile}`}
                   value={fileContents[activeFile] ?? ""}
                   onChange={handleEditActiveFile}
@@ -1475,7 +1477,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 <span>
                   {oracleRef?.found
                     ? `Gotowy (OVF ${oracleRef.ovf_summary?.grid_nodes.join("×") ?? "OK"})`
-                    : "Uruchom MuMax3, aby wyznaczyć wartości końcowe"}
+                    : readOnly ? "Sprawdź zapisany wzorzec" : "Uruchom MuMax3, aby wyznaczyć wartości końcowe"}
                 </span>
               </div>
               <ArrowRight size={13} aria-hidden="true" />
@@ -1489,7 +1491,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
             <CheckCircle2 size={15} style={{ color: "var(--fm-success, #a6e3a1)" }} aria-hidden="true" />
             <div>
               <strong>Kryteria i tolerancje ({assertionRows.length})</strong>
-              <span>Oceń wyniki zapisanej próby bez ponownego uruchamiania obliczeń</span>
+              <span>{readOnly ? "Zobacz oczekiwane wartości" : "Oceń wyniki zapisanej próby bez ponownego uruchamiania obliczeń"}</span>
             </div>
             <ArrowRight size={13} aria-hidden="true" />
           </button>
@@ -1530,7 +1532,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                       : ""}
                     {oracleRef.lab_run_id ? ` · bieg ${oracleRef.lab_run_id}` : ""}
                   </>
-                ) : (
+                ) : readOnly ? null : (
                   "Nie znasz wartości oczekiwanych? Uruchom samo MuMax3, aby automatycznie zmierzyć końcowe m.average() z pliku .ovf oraz energie, a następnie użyj ich jako wzorzec dla Fullmaga."
                 )}
               </p>
@@ -1544,7 +1546,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 </p>
               ) : null}
             </div>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {!readOnly && <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
               <button
                 type="button"
                 className="fm-button fm-button--primary"
@@ -1564,7 +1566,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                     : "Uruchom MuMax3, aby wyznaczyć wartości końcowe"}
                 </span>
               </button>
-            </div>
+            </div>}
           </div>
 
           {oracleRef?.found ? (
@@ -1575,7 +1577,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 ).map((item) => {
                   const val = oracleRef.observables[item.field]!;
                   const isZeroEnergy = item.isEnergy && Math.abs(val) <= 1e-30;
-                  const checked = selectedCalibFields.includes(item.field);
+                  const checked = !readOnly && selectedCalibFields.includes(item.field);
                   return (
                     <label
                       key={item.field}
@@ -1588,15 +1590,15 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                         border: "1px solid var(--fm-border-subtle)",
                         background: checked ? "var(--fm-bg-selected)" : "var(--fm-field-bg)",
                         fontSize: 11.5,
-                        cursor: "pointer",
+                        cursor: readOnly ? "text" : "pointer",
                       }}
                     >
-                      <input
+                      {!readOnly && <input
                         type="checkbox"
                         checked={checked}
                         onChange={() => handleToggleCalibField(item.field)}
                         data-testid={`calib-check-${item.field}`}
-                      />
+                      />}
                       <code style={{ fontWeight: 600 }}>{item.field}</code>
                       <span className="tl-mono">
                         = {formatScientific(val, 5)} {item.unit !== "1" ? item.unit : ""}
@@ -1610,7 +1612,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   );
                 })}
               </div>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              {!readOnly && <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                 <button
                   type="button"
                   className="fm-button fm-button--secondary"
@@ -1632,14 +1634,14 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   Zamroź wybrane ({selectedCalibFields.length}) jako stałe wartości (numeric.close)
                 </button>
                 {!freezeArtifact ? <span className="tl-field-help">Zamrożenie wymaga potwierdzonego pliku observables.json tej próby.</span> : null}
-              </div>
+              </div>}
             </div>
           ) : null}
         </div>
       ) : null}
 
       {/* Explicit Expected Values & Tolerances Table + Dry-run Evaluator */}
-      {isSolver && (!props.sectionMode || props.sectionMode === "all" || props.sectionMode === "criteria") ? (
+      {!readOnly && isSolver && (!props.sectionMode || props.sectionMode === "all" || props.sectionMode === "criteria") ? (
       <div className="tl-surface-card" inert={savingVersion}>
         <div className="tl-surface-card__header" style={{ marginBottom: 10 }}>
           <div>

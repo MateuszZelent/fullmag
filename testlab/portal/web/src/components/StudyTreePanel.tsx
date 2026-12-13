@@ -26,6 +26,7 @@ import type {
   ScenarioRecord,
   ScenarioVersionRecord,
 } from "@testlab/contracts";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import type { StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
 import {
   buildStudyTreeGroups,
@@ -56,6 +57,18 @@ export interface StudyTreePanelProps {
   readonly onSelectScenario: (scenarioId: string) => void;
   readonly onBackToCatalog: () => void;
   readonly onQuickLaunchVariants?: () => void;
+}
+
+function readOnlyTreeItem(item: StudyTreeItem): StudyTreeItem | null {
+  switch (item.focus.kind) {
+    case "script_fem": return null;
+    case "oracle": return {
+      ...item, sublabel: "Wartości końcowe", badge: item.statusDot === "muted" ? undefined : item.badge,
+    };
+    case "criteria": return { ...item, sublabel: "Wzorce, atol / rtol" };
+    case "variants": return { ...item, sublabel: "Zapisana konfiguracja" };
+    default: return item;
+  }
 }
 
 function renderTreeIcon(icon: StudyTreeItem["icon"]) {
@@ -95,6 +108,7 @@ function renderTreeIcon(icon: StudyTreeItem["icon"]) {
 }
 
 export function StudyTreePanel(props: StudyTreePanelProps) {
+  const readOnly = usePortalReadOnly();
   const { scenario, version, focus, activeTool } = props;
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [quickFilter, setQuickFilter] = useState("");
@@ -211,12 +225,14 @@ export function StudyTreePanel(props: StudyTreePanelProps) {
                   ) : (
                     <ChevronDown size={12} aria-hidden="true" />
                   )}
-                  <span>{group.label}</span>
+                  <span>{readOnly && group.id === "variants" ? "3. Warianty" : group.label}</span>
                 </button>
 
                 {!isCollapsed ? (
                   <div className="tl-tree-group__items">
-                    {group.items.map((item) => {
+                    {group.items.map((entry) => {
+                      const item = readOnly ? readOnlyTreeItem(entry) : entry;
+                      if (!item) return null;
                       const active = isSameStudyFocus(focus, item.focus);
                       return (
                         <button
@@ -264,7 +280,7 @@ export function StudyTreePanel(props: StudyTreePanelProps) {
             );
           })}
         </nav>
-        {isPhysical && props.onQuickLaunchVariants ? (
+        {!readOnly && isPhysical && props.onQuickLaunchVariants ? (
           <div className="tl-studio-tree__footer-cta">
             <button
               type="button"
@@ -330,7 +346,7 @@ export function StudyTreePanel(props: StudyTreePanelProps) {
               );
             })}
 
-            {isPhysical && version.entrypoint.endsWith(".py") ? (
+            {!readOnly && isPhysical && version.entrypoint.endsWith(".py") ? (
               <button
                 type="button"
                 className="tl-tree-item"

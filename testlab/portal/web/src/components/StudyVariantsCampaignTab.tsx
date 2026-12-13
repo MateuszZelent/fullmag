@@ -5,6 +5,7 @@ import type {
   ScenarioDraftInput, ScenarioVersionRecord,
 } from "@testlab/contracts";
 
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { testlabApi } from "../api/client";
 import { buildTargetRevisionPayload, targetRevisionIssue, type TargetRevisionSelection } from "../model/v2Helpers";
 import { mergeStudyVariantsWithDefaults } from "../model/v3Helpers";
@@ -29,9 +30,37 @@ export interface StudyVariantsCampaignTabProps extends StudyChangeEvents {
   readonly onCampaignLaunched: (campaign: ComparisonCampaignRecord) => void;
   readonly onVersionCreated: (updated: ScenarioDetailRecord, newVersionId: string) => void;
   readonly onOpenDefinition: () => void;
+  readonly onOpenResults: () => void;
 }
 
 export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
+  const readOnly = usePortalReadOnly();
+  if (readOnly) {
+    const variants = props.version.default_variants ?? [];
+    return (
+      <section className="tl-surface-card tl-plan-section" data-testid="saved-study-variants">
+        <div className="tl-surface-card__header">
+          <h3 className="tl-plan-title">Zapisane warianty wersji v{props.version.version_number}</h3>
+          <button type="button" className="fm-button fm-button--secondary" onClick={props.onOpenResults}>
+            Wyniki
+          </button>
+        </div>
+        {!variants.length && <p className="tl-surface-card__subtitle">W tej wersji nie zapisano wariantów.</p>}
+        {variants.map(({ variant_id, label, enabled, spec, override_script, auto_generated_script }) => (
+          <details key={variant_id} className="tl-plan-details">
+            <summary>{label || variant_id} · {enabled ? "włączony" : "wyłączony"}</summary>
+            <pre className="tl-code-block" tabIndex={0}>{JSON.stringify(spec, null, 2)}</pre>
+            {(override_script || auto_generated_script) && (
+              <>
+                <p className="tl-plan-label">{override_script ? "Skrypt użytkownika" : "Wygenerowany skrypt"}</p>
+                <pre className="tl-code-block" tabIndex={0}>{override_script || auto_generated_script}</pre>
+              </>
+            )}
+          </details>
+        ))}
+      </section>
+    );
+  }
   return <VersionCampaign key={props.version.version_id} {...props} />;
 }
 

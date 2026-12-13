@@ -16,6 +16,7 @@ import {
 import { Fragment, useCallback, useEffect, useId, useState } from "react";
 
 import type { ExecutionLane, ScenarioHistoryItem } from "@testlab/contracts";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { testlabApi } from "../api/client";
 import { formatCommitOrRunKey } from "../model/resultPresentation";
 import { useResultRequest } from "../model/useResultRequest";
@@ -155,6 +156,7 @@ export function ScenarioHistoryTab(props: ScenarioHistoryTabProps) {
 }
 
 function ScenarioHistory(props: ScenarioHistoryTabProps) {
+  const readOnly = usePortalReadOnly();
   const [offset, setOffset] = useState(0);
   const [manualRefresh, setManualRefresh] = useState(0);
   const revision = `${props.refreshNonce ?? 0}/${manualRefresh}`;
@@ -251,7 +253,7 @@ function ScenarioHistory(props: ScenarioHistoryTabProps) {
               ) : null}
             </div>
 
-            <div className="tl-card-actions-row">
+            {!readOnly && <div className="tl-card-actions-row">
               {repeatTarget && repeatTargetSha ? (
                 <button
                   type="button"
@@ -280,7 +282,7 @@ function ScenarioHistory(props: ScenarioHistoryTabProps) {
                   {props.activeBranchLabel ? ` (${props.activeBranchLabel})` : ""}
                 </span>
               </button>
-            </div>
+            </div>}
           </div>
 
           {summary.last_comparable_pass || summary.first_failure ? (
@@ -671,7 +673,7 @@ function ScenarioHistory(props: ScenarioHistoryTabProps) {
                             >
                               Otwórz
                             </button>
-                            {commitSha ? (
+                            {!readOnly && commitSha ? (
                               <button
                                 type="button"
                                 className="fm-button fm-button--ghost"

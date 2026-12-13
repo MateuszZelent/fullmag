@@ -30,6 +30,8 @@ import {
   setApiUnauthorizedHandler,
   testlabApi,
 } from "./api/client";
+import { PortalReadOnly } from "./hooks/usePortalReadOnly";
+import { canDeleteScenario, portalReadOnly } from "./model/portalAccess";
 import { useRunQueue, useStudyRuns } from "./hooks/useRunQueue";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { PortalNotice, usePortalNotice } from "./components/PortalNotice";
@@ -247,6 +249,7 @@ export function App() {
   const isAuthLocked = Boolean(
     authStatus && authStatus.auth_mode === "github_oauth" && !authStatus.authenticated,
   );
+  const readOnly = portalReadOnly(authStatus);
   const isAuthReady = !authLoading && !authInitFailed && Boolean(authStatus) && !isAuthLocked;
   const queue = useRunQueue({
     enabled: isAuthReady, active: centerTab === "queue", docked: layout.bottomExpanded && bottomTab === "queue",
@@ -1290,7 +1293,7 @@ export function App() {
     if (!isAuthReady) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s" && centerTab === "draft") {
+      if (!readOnly && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s" && centerTab === "draft") {
         event.preventDefault();
         void saveDraftRef.current();
         return;
@@ -1317,7 +1320,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [centerTab, handleSelectLeftSection, isAuthReady, toggleNavigation]);
+  }, [centerTab, handleSelectLeftSection, isAuthReady, readOnly, toggleNavigation]);
 
   const paletteActions: readonly CommandPaletteAction[] = useMemo(
     () => [
@@ -1339,18 +1342,21 @@ export function App() {
       },
       {
         id: "new-solver",
+        requiresWrite: true,
         label: "Nowe badanie",
         detail: "scenario.py",
         onRun: () => handleStartNewDraft("solver_headless"),
       },
       {
         id: "new-ui-only",
+        requiresWrite: true,
         label: "Nowy test interfejsu",
         detail: "scenario.spec.ts",
         onRun: () => handleStartNewDraft("ui", "interface_only"),
       },
       {
         id: "new-ui-solver",
+        requiresWrite: true,
         label: "Nowy test interfejsu z solverem",
         detail: "scenario.spec.ts",
         onRun: () => handleStartNewDraft("ui", "interface_and_solver"),
@@ -1365,6 +1371,7 @@ export function App() {
       },
       {
         id: "sync-remote",
+        requiresWrite: true,
         label: "Synchronizuj zdalne repozytorium (origin/master, PR, CI)",
         detail: "GitHub",
         onRun: () => void handleSyncRemote(),
@@ -1398,8 +1405,8 @@ export function App() {
         detail: theme === "dark" ? "Na jasny" : "Na ciemny",
         onRun: toggleTheme,
       },
-    ],
-    [handleStartNewDraft, handleSyncRemote, handleSelectLeftSection, handleOpenRunInQueue, theme, toggleTheme],
+    ].filter(action => !readOnly || !action.requiresWrite),
+    [readOnly, handleStartNewDraft, handleSyncRemote, handleSelectLeftSection, handleOpenRunInQueue, theme, toggleTheme],
   );
 
   const freshnessSummary = useMemo(
@@ -1532,7 +1539,15 @@ export function App() {
     </ViewBoundary>
   );
   const content = (
-    centerTab === "wizard" ? (
+    readOnly && (centerTab === "wizard" || centerTab === "draft") ? (
+      <section className="tl-empty-state" aria-labelledby="read-only-heading">
+        <h2 id="read-only-heading">Tylko do odczytu</h2>
+        <p>Możesz przeglądać scenariusze i wyniki. Tworzenie scenariuszy wymaga uprawnień do zapisu.</p>
+        <button type="button" className="fm-button fm-button--secondary" onClick={handleBackToCatalog}>
+          Przejdź do katalogu
+        </button>
+      </section>
+    ) : centerTab === "wizard" ? (
       <StudyWizard
         key={draftSession}
         revisionControls={
@@ -1683,7 +1698,7 @@ export function App() {
           void handleActivateVersion(verId, approved)
         }
         onRollbackVersion={() => void handleRollbackVersion()}
-        onDeleteScenario={(sid) => void handleDeleteScenario(sid)}
+        onDeleteScenario={canDeleteScenario(authStatus, selectedScenario) ? handleDeleteScenario : undefined}
         onOpenYamlTab={() => handleSelectStudyFocus({ kind: "yaml" })}
         onLiveDraftChange={setStudyLiveDraft}
         onOracleStatusChange={setStudyOracleStatus}
@@ -1755,7 +1770,7 @@ export function App() {
       {isStudyStudioMode && !showSections ? tree : globalNavigation}
     </PanelDrawer>
   );
-  return (
+  const workspace = (
     <div className="tl-workspace">
       <a className="fm-skip-link" href="#fm-main-content">Przejdź do treści</a>
       <AppHeader
@@ -1917,4 +1932,5 @@ export function App() {
       )}
     </div>
   );
+  return <PortalReadOnly.Provider value={readOnly}>{workspace}</PortalReadOnly.Provider>;
 }
