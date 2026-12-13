@@ -19,8 +19,10 @@ from scipy.optimize import linear_sum_assignment
 
 if __package__:
     from ._fem_spectral_certificates import check_hill_certificates
+    from ._fem_forced_2b_monodromy import REFERENCE_MULTIPLIER_ABS_TOL, recompute as integrate
 else:
     from _fem_spectral_certificates import check_hill_certificates
+    from _fem_forced_2b_monodromy import REFERENCE_MULTIPLIER_ABS_TOL, recompute as integrate
 
 CELL_LENGTH_M = 40.0e-9
 MAGNETIC_WIDTH_M = 8.0e-9
@@ -81,7 +83,17 @@ REFERENCE_MULTIPLIERS = {
     ],
 }
 REFERENCE_MULTIPLIERS[-QX_RAD_PER_M] = [[x, -y] for x, y in REFERENCE_MULTIPLIERS[QX_RAD_PER_M]]
-REFERENCE_MULTIPLIER_ABS_TOL = 1.0e-6
+
+
+def _axial_q(vector: object) -> float:
+    if (
+        not isinstance(vector, list)
+        or len(vector) != 3
+        or any(type(value) not in (int, float) or not math.isfinite(value) for value in vector)
+        or vector[1:] != [0.0, 0.0]
+    ):
+        raise ValueError("expected a finite axial modulation vector")
+    return float(vector[0])
 
 
 def _multiset_error(left: list[list[float]], right: list[list[float]]) -> float:
@@ -429,10 +441,8 @@ def check_bloch_demag(
     by_q: dict[float, list[list[float]]] = {}
     for record in records:
         q_value = record.get("modulation_q_rad_per_m")
-        if not isinstance(q_value, list) or len(q_value) != 3:
-            raise ValueError("Floquet spectrum has an invalid modulation vector")
-        q, qy, qz = map(float, q_value)
-        if qy != 0.0 or qz != 0.0 or not math.isfinite(q) or q in by_q:
+        q = _axial_q(q_value)
+        if q in by_q:
             raise ValueError("expected distinct signed x sectors")
         expected_operator = None if q == 0.0 else "source_dirichlet_poisson"
         if record.get("spatial_bloch_demag") != expected_operator:
@@ -452,6 +462,9 @@ def check_bloch_demag(
             raise ValueError("the Hill truncation or active mesh differs from the reference problem")
         by_q[q] = analysis["multipliers"]
 
+    requested = manifest["parameters"].get("modulation_q_grid")
+    if not isinstance(requested, list) or sorted(map(_axial_q, requested)) != sorted(by_q):
+        raise ValueError("published sectors differ from the requested modulation grid")
     if len(by_q) != len(REFERENCE_SPECTRAL_RADIUS) or any(
         not any(math.isclose(q, expected, rel_tol=1e-12, abs_tol=1e-7) for q in by_q)
         for expected in REFERENCE_SPECTRAL_RADIUS
@@ -484,12 +497,17 @@ def check_bloch_demag(
             f"absolute demag reference mismatch: max spectral-radius error={absolute_reference_error:.6e} "
             f"exceeds {REFERENCE_RADIUS_ABS_TOL:.1e}"
         )
-    maximum_multiplier_error = max(
-        _multiset_error(by_q[q_by_expected[q]], expected)
+    multiplier_errors = {
+        q: _multiset_error(by_q[q_by_expected[q]], expected)
         for q, expected in REFERENCE_MULTIPLIERS.items()
-    )
+    }
+    worst_q = max(multiplier_errors, key=multiplier_errors.get)
+    maximum_multiplier_error = multiplier_errors[worst_q]
     if maximum_multiplier_error > REFERENCE_MULTIPLIER_ABS_TOL:
-        raise ValueError(f"independent monodromy mismatch: {maximum_multiplier_error:.6e}")
+        raise ValueError(
+            f"independent monodromy mismatch at Q={worst_q:g} rad/m: "
+            f"{maximum_multiplier_error:.6e} exceeds {REFERENCE_MULTIPLIER_ABS_TOL:.1e}"
+        )
     result = {
         "maximum_multiplier_error": maximum_multiplier_error,
         "conjugacy_error": conjugacy_error,
@@ -497,10 +515,6 @@ def check_bloch_demag(
         "absolute_reference_error": absolute_reference_error,
     }
     if recompute:
-        if __package__:
-            from ._fem_forced_2b_monodromy import recompute as integrate
-        else:
-            from _fem_forced_2b_monodromy import recompute as integrate
         result.update(integrate(mesh, samples, by_q))
     return result
 

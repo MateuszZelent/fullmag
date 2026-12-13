@@ -26,6 +26,10 @@ GAMMA = 2.211e5
 OMEGA = math.tau * 13.9e9
 L = 40e-9
 
+# Specific to the 66-node, 13.9 GHz reference. The closest Gamma and
+# Q=100 rad/m lines are only 6.79e-10 apart (observed CPU error <3.42e-11).
+REFERENCE_MULTIPLIER_ABS_TOL = 2.5e-10
+
 
 def build(mesh):
     """Assemble full real element matrices before identifying a signed seam."""
@@ -190,7 +194,7 @@ def recompute(mesh, stored, spectra):
         error = max(error, float(cost[rows, cols].max()))
         leakage = max(leakage, report["leak"])
         weak = max(weak, *proof.values())
-    if leakage > 1e-9 or error > 1e-6:
+    if leakage > 1e-9 or error > REFERENCE_MULTIPLIER_ABS_TOL:
         raise ValueError(f"direct monodromy disagrees with Hill: {error=}, {leakage=}")
     return {
         "maximum_weak_form_error": weak,
