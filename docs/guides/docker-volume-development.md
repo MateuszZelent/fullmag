@@ -1191,6 +1191,14 @@ commita i zgodnego pakietu. Polecenie
 `just docker-dev-control-checks <source> fdm-cuda-single-layer`
 zapisuje tożsamość pakietu, urządzenia i wyniki w wolumenie grupy.
 
+Zakres `just docker-dev-control-checks <source> static-field-probes` sprawdza
+odczyty w zadanym stanie bez kroku integratora. Weryfikuje tożsamość bibliotek
+FDM i FEM oraz wykonuje wskazane testy Rust, w tym dziewięć składowych pola
+sześcianu FDM i porównanie pól FEM na siatce z dwóch czworościanów. Wymaga
+czystego commita, zgodnego pakietu, CUDA i natywnego rozwiązywania problemu
+Poissona na GPU. Porównanie FEM na małej siatce nie dowodzi zbieżności dla
+sześcianu z otwartą granicą.
+
 Zakres `fem-live-control-contracts` sprawdza przekazanie żądania Stop przez
 obserwatora do wykonawcy FEM na granicy zaakceptowanego kroku. Obejmuje sygnał
 ustawiony przed callbackiem lub przez sam callback, publikację kroku przed Stop

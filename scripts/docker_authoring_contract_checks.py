@@ -52,7 +52,7 @@ def _source_hashes(selected: Path) -> dict[str, str]:
             for path in sorted(paths)}
 
 
-def _fdm_cuda_build(backend: str, selected: Path) -> dict[str, str]:
+def _fdm_cuda_build(backend: str, selected: Path, *, include_fem: bool = False) -> dict[str, str]:
     receipt, provenance, receipt_sha, binary = codegen._backend_documents(backend)
     package, _, _ = codegen._validate_backend(receipt, provenance, receipt_sha, binary)
     probe, _ = codegen._probe_source(backend, uuid4().hex)
@@ -60,20 +60,61 @@ def _fdm_cuda_build(backend: str, selected: Path) -> dict[str, str]:
             or package['worktree_state'] != 'clean' or not codegen._source_matches(probe, package)):
         raise BuildControlError('FDM CUDA verification requires the clean selected commit and matching package')
     # The linker opens .so and the ELF loader resolves its .so.0 SONAME.
-    names = ('lib/libfullmag_fdm.so', 'lib/libfullmag_fdm.so.0')
+    libraries = ('fdm', 'fem') if include_fem else ('fdm',)
+    names = tuple(f'lib/libfullmag_{lib}.so{suffix}' for lib in libraries for suffix in ('', '.0'))
     artifacts = {item['path']: item['sha256'] for item in receipt['artifacts'] if item.get('path') in names}
     package_root = '/opt/fullmag/package/'
     hashes = docker_capture('exec', backend, 'sha256sum', '--', *(package_root + name for name in names))
     actual = {name.replace(package_root, '', 1): digest
               for digest, name in (line.split() for line in hashes.stdout.decode().splitlines())}
-    if set(artifacts) != set(names) or actual != artifacts or len(set(actual.values())) != 1:
-        raise BuildControlError('Installed FDM linker library and SONAME must match the package receipt')
+    if (set(artifacts) != set(names) or actual != artifacts
+            or any(actual[name] != actual[name + '.0'] for name in names[::2])):
+        raise BuildControlError('Installed solver linker library and SONAME must match the package receipt')
     return {'commit': package['commit'], 'snapshot': package['snapshot'],
-            'fdm_library_sha256': actual[names[0]], 'package_receipt_sha256': receipt_sha}
+            **{f'{lib}_library_sha256': actual[f'lib/libfullmag_{lib}.so'] for lib in libraries},
+            'package_receipt_sha256': receipt_sha}
+
+
+def _static_probe_tests():
+    tests = (
+        (('fullmag-ir', '--lib'), (
+            'project_output_policy::tests::static_field_probe_requires_explicit_zero_horizon_and_no_periodic_writer',)),
+        (('fullmag-authoring', '--lib'), (
+            'study_contract::tests::static_probe_preserves_a_zero_duration_only_with_an_explicit_field',)),
+        (('fullmag-plan', '--lib'), (
+            'study_lowering::tests::static_field_probe_requires_a_run_without_an_integration_horizon',)),
+        (('fullmag-application', '--lib'), (
+            'script_stage_materialization::static_field_probe_is_local_to_one_zero_duration_stage',)),
+        (('fullmag-runner', '--features', 'cuda,fem-gpu', '--lib'), (
+            'static_field_probe::tests::volume_average_excludes_air_and_keeps_magnetic_zeros',
+            'static_field_probe::tests::volume_average_rejects_bad_support_and_nonfinite_components',
+            'tests::accepted_static_probe_publishes_the_initial_state_without_step_recovery',
+            'fdm::cpu::reference::tests::static_demag_cube_observes_each_prescribed_orientation_without_a_step',
+            'fdm::gpu::cuda::native::tests::static_demag_cube_proves_device_fields_at_stage_origin_without_stepping',
+            'fdm::gpu::cuda::native::tests::static_cuda_fields_use_solver_values_and_active_cell_volumes',
+            'fem::execution_receipt::tests::static_probe_receipt_is_disjoint_from_a_step_and_requires_full_field_accounting',
+            'native_fem::tests::static_field_probe_does_not_require_a_fem_timestep_policy',
+            'native_fem::runtime_info::tests::static_field_probe_requires_device_operators_and_no_time_advance',
+            'native_fem::tests::static_field_probe_native_fem_agrees_on_both_devices_without_certifying_equilibrium',
+        )),
+        (('fullmag-cli', '--features', 'cuda,fem-gpu', '--bin', 'fullmag'), (
+            'orchestrator::tests::static_probe_preserves_worker_origin_and_explicit_stage_resets',)),
+        (('fullmag-api', '--bin', 'fullmag-api-accepted-worker'), (
+            'accepted_fem_gpu_state::tests::static_fem_state_requires_a_matching_plan_sample_clock_and_native_proofs',)),
+    )
+    return (('nvidia-smi', '--query-gpu=index,name,uuid,compute_cap', '--format=csv,noheader'),) + tuple(
+        ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+         'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0', 'FULLMAG_REQUIRE_CUDA_TESTS=1',
+         'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'FULLMAG_FEM_LIB_DIR=/opt/fullmag/package/lib',
+         '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev', '-p',
+         *package, '--', '--test-threads=1', '--exact', '--nocapture', *cases)
+        for package, cases in tests
+    )
 
 
 def run(control, selected: Path, identity, *, scope="authoring-contracts") -> int:
     commands = {
+        "static-field-probes": _static_probe_tests(),
         "authoring-contracts": (
             COMMAND,
             ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
@@ -265,11 +306,16 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
               'image_id': document['Image'], 'source_hashes': before,
               'commands': [list(command) for command in commands],
               'diagnostic_source_admission': diagnostic, 'runtime_qualification': 'NOT VERIFIED'}
-    if scope == 'fdm-cuda-single-layer':
-        inputs['fdm_cuda_package'] = _fdm_cuda_build(backend, selected)
+    probes = scope == 'static-field-probes'
+    native_checks = probes or scope == 'fdm-cuda-single-layer'
+    if native_checks:
+        inputs['fdm_cuda_package'] = _fdm_cuda_build(backend, selected, include_fem=probes)
     with control.operation('verification', inputs) as operation:
         root = operation['root']
-        qualification = 'single-layer FDM CUDA device regressions' if scope == 'fdm-cuda-single-layer' else 'source tests only'
+        qualification = {
+            'fdm-cuda-single-layer': 'single-layer FDM CUDA device regressions',
+            'static-field-probes': 'static field observations on native FDM and FEM',
+        }.get(scope, 'source tests only')
         operation['receipt'].update(inputs, state='running', qualification=qualification)
         control.write(root + '/receipt.json', operation['receipt'])
         outputs = []
@@ -289,11 +335,11 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     and ('test result: ok.' not in output or 'running 0 tests' in output)):
                 harness_error = 'Selected Rust test harness did not execute tests'
                 break
-            if scope == 'fdm-cuda-single-layer' and '/root/.cargo/bin/cargo' in command:
+            if native_checks and '/root/.cargo/bin/cargo' in command:
                 cases = command[command.index('--nocapture') + 1:]
                 if (f'test result: ok. {len(cases)} passed; 0 failed; 0 ignored;' not in output
                         or any(f'test {case} ... ok' not in output for case in cases)):
-                    harness_error = 'Both exact native FDM CUDA cases must pass on the selected GPU'
+                    harness_error = 'All named native regressions must execute and pass'
                     break
             if 'unittest' in command:
                 test_diagnostic = result.stderr.decode('utf-8', 'replace')
@@ -307,8 +353,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             raise BuildControlError('Backend identity changed during authoring tests')
         if diagnostic is not None and admit_diagnostic_source_checks(backend, after, control.volume) != diagnostic:
             raise BuildControlError('Diagnostic source-check authority changed during tests')
-        if scope == 'fdm-cuda-single-layer' and _fdm_cuda_build(backend, selected) != inputs['fdm_cuda_package']:
-            raise BuildControlError('FDM CUDA package changed during the device regressions')
+        if native_checks and _fdm_cuda_build(backend, selected, include_fem=probes) != inputs['fdm_cuda_package']:
+            raise BuildControlError('Native solver package changed during the device regressions')
         if _source_hashes(selected) != before:
             raise BuildControlError('Authoring inputs changed during tests')
         for stdout, stderr in outputs:
@@ -320,6 +366,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             operation['receipt']['error'] = harness_error
         if scope == 'fdm-cuda-single-layer' and exit_code == 0:
             operation['receipt']['runtime_qualification'] = 'single-layer FDM CUDA field, energy and preview residency'
+        if probes and exit_code == 0:
+            operation['receipt']['runtime_qualification'] = 'FDM cube field and FEM two-tetrahedron observation on CPU and GPU'
         operation['receipt'].update(state='succeeded' if exit_code == 0 else 'failed-confirmed',
                                     exit_code=exit_code)
         control.write(root + '/receipt.json', operation['receipt'])

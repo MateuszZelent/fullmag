@@ -8,6 +8,33 @@ import docker_volume_checks as checks
 
 
 class FdmCudaPackageBindingTests(unittest.TestCase):
+    def test_static_probes_bind_both_solver_libraries_and_reject_a_stale_fem_soname(self):
+        from unittest.mock import patch
+        import docker_authoring_contract_checks as authoring
+
+        digests = {f'lib/libfullmag_{backend}.so{suffix}': char * 64
+                   for backend, char in [('fdm', 'a'), ('fem', 'b')] for suffix in ('', '.0')}
+        receipt = {'artifacts': [{'path': name, 'sha256': sha} for name, sha in digests.items()]}
+        package = {'commit': 'b' * 40, 'snapshot': 'c' * 64, 'worktree_state': 'clean'}
+        with patch.object(authoring.codegen, '_backend_documents', return_value=(receipt, {}, 'd'*64, '')), \
+                patch.object(authoring.codegen, '_validate_backend', return_value=(package, '', '')), \
+                patch.object(authoring.codegen, '_probe_source', return_value=({}, '')), \
+                patch.object(authoring.codegen, '_source_matches', return_value=True), \
+                patch.object(authoring, 'git', return_value=package['commit']), \
+                patch.object(authoring, 'docker_capture') as capture:
+            for stale in (False, True):
+                if stale:
+                    digests['lib/libfullmag_fem.so.0'] = 'f' * 64
+                capture.return_value.stdout = ''.join(
+                    f'{sha}  /opt/fullmag/package/{name}\n' for name, sha in digests.items()
+                ).encode()
+                if stale:
+                    with self.assertRaisesRegex(authoring.BuildControlError, 'SONAME'):
+                        authoring._fdm_cuda_build('backend', Path('src'), include_fem=True)
+                else:
+                    binding = authoring._fdm_cuda_build('backend', Path('src'), include_fem=True)
+                    self.assertEqual(binding['fem_library_sha256'], 'b' * 64)
+
     def test_requires_matching_link_and_runtime_libraries(self):
         from unittest.mock import patch
         import docker_authoring_contract_checks as authoring
@@ -700,7 +727,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                          ['--source-root', '/selected', '--scope', 'frontend-field-map'])
 
     def test_dispatches_closed_material_and_authoring_scopes(self):
-        for scope in ('fdm-cuda-single-layer', 'authoring-contracts', 'material-library-contracts',
+        for scope in ('fdm-cuda-single-layer', 'static-field-probes', 'authoring-contracts', 'material-library-contracts',
                       'material-library-python-contracts', 'frontend-materials', 'frontend-materials-full'):
             with self.subTest(scope=scope):
                 recipe = ('python "/ignored/scripts/docker_volume_checks.py" '
