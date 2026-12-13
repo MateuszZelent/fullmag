@@ -1,7 +1,86 @@
 import type { FidelityCheckRecord, ResolvedSolverSpec } from "@testlab/contracts";
 
 export const ENERGY_RATIO_CERTIFICATE = "portal_energy_ratio_v1";
+export const PARAMETRIC_ENERGY_CONSERVATION_CERTIFICATE =
+  "portal_parametric_energy_conservation_v1";
+
 const REFERENCE_GAMMA = 1.7595e11 * 4e-7 * Math.PI;
+const MU0_SI = 4e-7 * Math.PI;
+
+export type ConservativeEnergyTermKind =
+  | "exchange"
+  | "uniaxial_anisotropy"
+  | "cubic_anisotropy"
+  | "demag"
+  | "dmi"
+  | "rotated_dmi"
+  | "static_zeeman";
+
+const ALL_CONSERVATIVE_TERMS: ReadonlySet<ConservativeEnergyTermKind> = new Set([
+  "exchange",
+  "uniaxial_anisotropy",
+  "cubic_anisotropy",
+  "demag",
+  "dmi",
+  "rotated_dmi",
+  "static_zeeman",
+]);
+
+export interface EnergyConservationSpec {
+  readonly max_relative_drift?: number | null;
+  readonly max_abs_drift_j?: number | null;
+  readonly max_energy_ratio_R?: number | null;
+  readonly require_damped_reference_stage?: boolean;
+  readonly ms_max_a_per_m?: number | null;
+  readonly v_mag_m3?: number | null;
+  readonly precision?: "single" | "double" | null;
+  readonly discretization?: "fdm" | "fdm_multilayer" | "fem" | null;
+  readonly device?: "cpu" | "gpu" | null;
+  readonly allowed_terms?: readonly ConservativeEnergyTermKind[] | null;
+}
+
+export interface StageEnergySamplePoint {
+  readonly time: number;
+  readonly e_total: number;
+  readonly mx?: number | null;
+  readonly my?: number | null;
+  readonly mz?: number | null;
+}
+
+export interface StageEnergyModelDescriptor {
+  readonly alpha: number;
+  readonly temperature_K?: number | null;
+  readonly time_dependent_drive?: boolean | null;
+  readonly spin_driven?: boolean | null;
+  readonly precessional?: boolean | null;
+  readonly ms_max_a_per_m?: number | null;
+  readonly v_mag_m3?: number | null;
+  readonly terms?: readonly ConservativeEnergyTermKind[] | null;
+}
+
+export interface StageEnergyBoundary {
+  readonly stage_id: string;
+  readonly run_id?: string | null;
+  readonly discretization?: "fdm" | "fdm_multilayer" | "fem" | null;
+  readonly device?: "cpu" | "gpu" | null;
+  readonly precision?: "single" | "double" | null;
+  readonly sample_count?: number | null;
+  readonly start: StageEnergySamplePoint;
+  readonly end: StageEnergySamplePoint;
+  readonly e_total_samples?: readonly number[] | null;
+  readonly model?: StageEnergyModelDescriptor | null;
+}
+
+export interface ParametricEnergyConservationResult {
+  readonly passed: boolean;
+  readonly reason: string | null;
+  readonly check: FidelityCheckRecord;
+  readonly energy_drift_abs: number | null;
+  readonly energy_drift_rel: number | null;
+  readonly energy_scale_j: number | null;
+  readonly energy_ratio_R: number | null;
+  readonly evaluated_stage_ids: readonly string[];
+}
 
 type JsonRecord = Record<string, unknown>;
 
@@ -11,7 +90,344 @@ function object(value: unknown): JsonRecord {
 
 function vector(value: unknown, expected: number[], tolerance = 0): value is number[] {
   return Array.isArray(value) && value.length === expected.length && value.every(Number.isFinite)
-    && Math.hypot(...expected.map((x, i) => value[i] - x)) <= tolerance;
+    && Math.hypot(...expected.map((x, i) => (value[i] ?? 0) - x)) <= tolerance;
+}
+
+function computeCharacteristicEnergyScaleJ(
+  eStart: number,
+  eEnd: number,
+  msMax: number,
+  vMag: number,
+): number {
+  const magScale = msMax > 0 && vMag > 0 ? 0.5 * MU0_SI * msMax * msMax * vMag : 0;
+  return Math.max(Math.abs(eStart), Math.abs(eEnd), magScale);
+}
+
+/**
+ * Evaluates parametric energy conservation across arbitrary geometry, all conservative
+ * micromagnetic Hamiltonian terms (exchange, uniaxial/cubic anisotropy, demag, DMI,
+ * static Zeeman), and all 4 solver lanes (fdm_cpu, fdm_gpu, fem_cpu, fem_gpu, plus
+ * fdm_multilayer), while preserving two-stage damped-vs-undamped `energy_ratio_R` support.
+ */
+export function evaluateParametricEnergyConservation(
+  spec: EnergyConservationSpec,
+  stages: readonly StageEnergyBoundary[],
+): ParametricEnergyConservationResult {
+  const fail = (
+    reason: string,
+    partial?: {
+      driftAbs?: number | null;
+      driftRel?: number | null;
+      scaleJ?: number | null;
+      ratioR?: number | null;
+      stageIds?: readonly string[];
+    },
+  ): ParametricEnergyConservationResult => ({
+    passed: false,
+    reason,
+    check: {
+      check_id: PARAMETRIC_ENERGY_CONSERVATION_CERTIFICATE,
+      label: "Parametryczna kontrola zachowania energii autonomicznego LLG",
+      expected: "energy_conservation_spec/v1",
+      observed: reason,
+      passed: false,
+      severity: "error",
+    },
+    energy_drift_abs: partial?.driftAbs ?? null,
+    energy_drift_rel: partial?.driftRel ?? null,
+    energy_scale_j: partial?.scaleJ ?? null,
+    energy_ratio_R: partial?.ratioR ?? null,
+    evaluated_stage_ids: partial?.stageIds ?? [],
+  });
+
+  if (!Array.isArray(stages) || stages.length === 0) {
+    return fail("empty_stages");
+  }
+
+  if (
+    spec.max_relative_drift != null &&
+    (!Number.isFinite(spec.max_relative_drift) || spec.max_relative_drift < 0)
+  ) {
+    return fail("invalid_max_relative_drift");
+  }
+  if (
+    spec.max_abs_drift_j != null &&
+    (!Number.isFinite(spec.max_abs_drift_j) || spec.max_abs_drift_j < 0)
+  ) {
+    return fail("invalid_max_abs_drift_j");
+  }
+  if (
+    spec.max_energy_ratio_R != null &&
+    (!Number.isFinite(spec.max_energy_ratio_R) || spec.max_energy_ratio_R < 0)
+  ) {
+    return fail("invalid_max_energy_ratio_R");
+  }
+
+  const allowedTerms: ReadonlySet<ConservativeEnergyTermKind> = spec.allowed_terms
+    ? new Set(spec.allowed_terms)
+    : ALL_CONSERVATIVE_TERMS;
+
+  for (const stage of stages) {
+    if (!stage || typeof stage.stage_id !== "string" || !stage.stage_id.trim()) {
+      return fail("invalid_stage_id");
+    }
+    if (
+      spec.discretization &&
+      stage.discretization &&
+      stage.discretization !== spec.discretization
+    ) {
+      return fail("discretization_mismatch");
+    }
+    if (spec.device && stage.device && stage.device !== spec.device) {
+      return fail("device_mismatch");
+    }
+    if (spec.precision && stage.precision && stage.precision !== spec.precision) {
+      return fail("precision_mismatch");
+    }
+    if (
+      stage.sample_count != null &&
+      (!Number.isSafeInteger(stage.sample_count) || stage.sample_count < 2)
+    ) {
+      return fail("insufficient_samples");
+    }
+    const s = stage.start;
+    const e = stage.end;
+    if (
+      !s ||
+      !e ||
+      !Number.isFinite(s.time) ||
+      !Number.isFinite(e.time) ||
+      e.time <= s.time ||
+      !Number.isFinite(s.e_total) ||
+      !Number.isFinite(e.e_total)
+    ) {
+      return fail("invalid_stage_boundaries");
+    }
+    if (stage.e_total_samples != null) {
+      const traj = stage.e_total_samples;
+      if (
+        !Array.isArray(traj) ||
+        traj.length < 2 ||
+        !traj.every(Number.isFinite) ||
+        traj[0] !== s.e_total ||
+        traj[traj.length - 1] !== e.e_total
+      ) {
+        return fail("invalid_energy_trajectory");
+      }
+    }
+  }
+
+  const wantsRatio =
+    spec.require_damped_reference_stage === true || spec.max_energy_ratio_R != null;
+  let dampedStage: StageEnergyBoundary | null = null;
+  const conservativeStages: StageEnergyBoundary[] = [];
+
+  if (
+    stages.length === 2 &&
+    (stages[0]?.model?.alpha ?? (wantsRatio ? 1 : 0)) > 0 &&
+    (stages[1]?.model?.alpha ?? 0) === 0
+  ) {
+    dampedStage = stages[0]!;
+    conservativeStages.push(stages[1]!);
+  } else {
+    for (const st of stages) {
+      const alpha = st.model?.alpha ?? 0;
+      if (!Number.isFinite(alpha) || alpha < 0) {
+        return fail("invalid_damping");
+      }
+      if (alpha > 0) {
+        if (dampedStage === null && stages.length > 1) {
+          dampedStage = st;
+        } else {
+          return fail("non_zero_damping");
+        }
+      } else {
+        conservativeStages.push(st);
+      }
+    }
+  }
+
+  if (conservativeStages.length === 0) {
+    return fail("non_zero_damping");
+  }
+  if (wantsRatio && dampedStage === null) {
+    return fail("missing_damped_reference_stage");
+  }
+
+  let ratioR: number | null = null;
+  if (dampedStage !== null) {
+    const firstCons = conservativeStages[0]!;
+    if (dampedStage.stage_id === firstCons.stage_id) {
+      return fail("duplicate_stage_ids");
+    }
+    if (
+      dampedStage.run_id &&
+      firstCons.run_id &&
+      dampedStage.run_id === firstCons.run_id
+    ) {
+      return fail("duplicate_run_ids");
+    }
+    const dm = dampedStage.model;
+    if ((dm?.temperature_K ?? 0) !== 0 || !Number.isFinite(dm?.temperature_K ?? 0)) {
+      return fail("thermal_noise_active");
+    }
+    if ((dm?.time_dependent_drive ?? false) !== false) {
+      return fail("time_dependent_drive_active");
+    }
+    if ((dm?.spin_driven ?? false) !== false) {
+      return fail("spin_torque_active");
+    }
+    const msDamped = dm?.ms_max_a_per_m ?? spec.ms_max_a_per_m ?? 0;
+    const vDamped = dm?.v_mag_m3 ?? spec.v_mag_m3 ?? 0;
+    if (!Number.isFinite(msDamped) || msDamped < 0 || !Number.isFinite(vDamped) || vDamped < 0) {
+      return fail("invalid_scale_parameters");
+    }
+    const scaleDamped = computeCharacteristicEnergyScaleJ(
+      dampedStage.start.e_total,
+      dampedStage.end.e_total,
+      msDamped,
+      vDamped,
+    );
+    const effPrec = dampedStage.precision ?? spec.precision ?? "double";
+    const eps = effPrec === "single" ? 2 ** -23 : Number.EPSILON;
+    const floor = 64 * eps * scaleDamped;
+    const dampedDelta = dampedStage.end.e_total - dampedStage.start.e_total;
+    if (!Number.isFinite(dampedDelta) || dampedDelta >= -floor) {
+      return fail("damped_stage_no_dissipation");
+    }
+    if (dampedStage.e_total_samples) {
+      let runningMin = dampedStage.e_total_samples[0]!;
+      let maxRise = 0;
+      for (let i = 1; i < dampedStage.e_total_samples.length; i += 1) {
+        const val = dampedStage.e_total_samples[i]!;
+        maxRise = Math.max(maxRise, val - runningMin);
+        runningMin = Math.min(runningMin, val);
+      }
+      if (maxRise > floor) {
+        return fail("damped_stage_non_monotonic");
+      }
+    }
+    const undampedDelta = firstCons.end.e_total - firstCons.start.e_total;
+    ratioR = Math.abs(undampedDelta / dampedDelta);
+    if (!Number.isFinite(ratioR)) {
+      return fail("non_finite_energy_ratio");
+    }
+  }
+
+  let worstDriftAbs = 0;
+  let worstDriftRel = 0;
+  let worstScaleJ = 0;
+  const evaluatedStageIds: string[] = [];
+
+  for (const st of conservativeStages) {
+    const m = st.model;
+    const alpha = m?.alpha ?? 0;
+    if (alpha !== 0) {
+      return fail("non_zero_damping");
+    }
+    const tempK = m?.temperature_K ?? 0;
+    if (!Number.isFinite(tempK) || tempK !== 0) {
+      return fail("thermal_noise_active");
+    }
+    if ((m?.time_dependent_drive ?? false) !== false) {
+      return fail("time_dependent_drive_active");
+    }
+    if ((m?.spin_driven ?? false) !== false) {
+      return fail("spin_torque_active");
+    }
+    if ((m?.precessional ?? true) !== true) {
+      return fail("non_precessional_dynamics");
+    }
+    if (m?.terms) {
+      for (const term of m.terms) {
+        if (!ALL_CONSERVATIVE_TERMS.has(term) || !allowedTerms.has(term)) {
+          return fail("disallowed_energy_term");
+        }
+      }
+    }
+    const msMax = m?.ms_max_a_per_m ?? spec.ms_max_a_per_m ?? 0;
+    const vMag = m?.v_mag_m3 ?? spec.v_mag_m3 ?? 0;
+    if (!Number.isFinite(msMax) || msMax < 0 || !Number.isFinite(vMag) || vMag < 0) {
+      return fail("invalid_scale_parameters");
+    }
+    const scaleJ = computeCharacteristicEnergyScaleJ(
+      st.start.e_total,
+      st.end.e_total,
+      msMax,
+      vMag,
+    );
+    const driftAbs = Math.abs(st.end.e_total - st.start.e_total);
+    if (!Number.isFinite(driftAbs) || !Number.isFinite(scaleJ)) {
+      return fail("non_finite_energy_drift");
+    }
+    const driftRel = scaleJ > 0 ? driftAbs / scaleJ : driftAbs === 0 ? 0 : Infinity;
+    if (!Number.isFinite(driftRel)) {
+      return fail("zero_energy_scale_with_nonzero_drift");
+    }
+    evaluatedStageIds.push(st.stage_id);
+    if (evaluatedStageIds.length === 1 || driftRel > worstDriftRel) {
+      worstDriftRel = driftRel;
+      worstDriftAbs = driftAbs;
+      worstScaleJ = scaleJ;
+    }
+    if (spec.max_abs_drift_j != null && driftAbs > spec.max_abs_drift_j) {
+      return fail("abs_drift_exceeded", {
+        driftAbs,
+        driftRel,
+        scaleJ,
+        ratioR,
+        stageIds: evaluatedStageIds,
+      });
+    }
+    if (spec.max_relative_drift != null && driftRel > spec.max_relative_drift) {
+      return fail("relative_drift_exceeded", {
+        driftAbs,
+        driftRel,
+        scaleJ,
+        ratioR,
+        stageIds: evaluatedStageIds,
+      });
+    }
+  }
+
+  if (
+    spec.max_energy_ratio_R != null &&
+    (ratioR === null || ratioR > spec.max_energy_ratio_R)
+  ) {
+    return fail("energy_ratio_exceeded", {
+      driftAbs: worstDriftAbs,
+      driftRel: worstDriftRel,
+      scaleJ: worstScaleJ,
+      ratioR,
+      stageIds: evaluatedStageIds,
+    });
+  }
+
+  const observedSummary: Record<string, unknown> = {
+    energy_drift_abs: worstDriftAbs,
+    energy_drift_rel: worstDriftRel,
+    energy_scale_j: worstScaleJ,
+    ...(ratioR !== null ? { energy_ratio_R: ratioR } : {}),
+    evaluated_stage_ids: evaluatedStageIds,
+  };
+
+  return {
+    passed: true,
+    reason: null,
+    check: {
+      check_id: PARAMETRIC_ENERGY_CONSERVATION_CERTIFICATE,
+      label: "Parametryczna kontrola zachowania energii autonomicznego LLG",
+      expected: "energy_conservation_spec/v1",
+      observed: observedSummary,
+      passed: true,
+      severity: "error",
+    },
+    energy_drift_abs: worstDriftAbs,
+    energy_drift_rel: worstDriftRel,
+    energy_scale_j: worstScaleJ,
+    energy_ratio_R: ratioR,
+    evaluated_stage_ids: evaluatedStageIds,
+  };
 }
 
 function matchesModel(value: unknown) {
@@ -23,7 +439,7 @@ function matchesModel(value: unknown) {
     && m.exchange === true && m.demag === false && m.uniform === true;
 }
 
-interface EnergyEvidence {
+export interface EnergyEvidence {
   readonly target: string | null;
   readonly resolved: ResolvedSolverSpec | null;
   readonly requestedIntegrator: string | null;
@@ -31,6 +447,8 @@ interface EnergyEvidence {
   readonly checks: readonly FidelityCheckRecord[];
   readonly observables: JsonRecord | null;
   readonly series: JsonRecord | null;
+  readonly energyConservationSpec?: EnergyConservationSpec | null;
+  readonly parametricStages?: readonly StageEnergyBoundary[] | null;
 }
 
 // Neither the worker's expected values nor a green worker verdict define the protocol.
@@ -168,6 +586,35 @@ function invalidMeasurement(evidence: EnergyEvidence): string | null {
 }
 
 export function verifyEnergyRatio(evidence: EnergyEvidence): FidelityCheckRecord {
+  if (evidence.energyConservationSpec) {
+    const rawBoundaries = Array.isArray(evidence.parametricStages)
+      ? evidence.parametricStages
+      : Array.isArray(evidence.series?.stage_boundaries)
+        ? (evidence.series.stage_boundaries as StageEnergyBoundary[])
+        : [];
+    const res = evaluateParametricEnergyConservation(
+      {
+        discretization:
+          evidence.energyConservationSpec.discretization ??
+          (evidence.resolved?.discretization as "fdm" | "fdm_multilayer" | "fem" | undefined) ??
+          null,
+        device:
+          evidence.energyConservationSpec.device ??
+          (evidence.resolved?.device as "cpu" | "gpu" | undefined) ??
+          null,
+        precision:
+          evidence.energyConservationSpec.precision ??
+          (evidence.resolved?.precision as "single" | "double" | undefined) ??
+          null,
+        ...evidence.energyConservationSpec,
+      },
+      rawBoundaries,
+    );
+    return {
+      ...res.check,
+      check_id: ENERGY_RATIO_CERTIFICATE,
+    };
+  }
   const reason = invalidMeasurement(evidence);
   return {
     check_id: ENERGY_RATIO_CERTIFICATE,

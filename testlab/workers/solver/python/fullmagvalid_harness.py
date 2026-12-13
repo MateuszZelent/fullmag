@@ -1809,27 +1809,117 @@ def _read_native_stage_provenance(
         "l_ex_nm": obs_lex_nm,
         "delta_w_nm": obs_dw_nm,
         "exchange_enabled": obs_exchange_enabled,
+        "backend_plan": backend_plan if isinstance(backend_plan, dict) else None,
+        "artifact_dir": str(metadata_path.parent),
+        "raw_metadata": metadata,
     }
 
 
-def _resolve_stage_until_seconds(problem: Any, default_until: float | None) -> float | None:
+_CANONICAL_STUDY_KIND_MAP: dict[str, str] = {
+    "timeevolution": "time_evolution",
+    "relaxation": "relaxation",
+    "hysteresis": "hysteresis",
+    "fieldonly": "field_only",
+    "antennafieldsolve": "antenna_field_solve",
+    "eigenmodes": "eigenmodes",
+    "frequencyresponse": "frequency_response",
+    "nonlineardispersion": "nonlinear_dispersion",
+    "nonlinearfrequencyresponse": "nonlinear_dispersion",
+    "floquetstability": "floquet_stability",
+    "dispersivenep": "dispersive_nep",
+    "ivsweep": "iv_sweep",
+    "biascurrentsweep": "bias_current_sweep",
+    "rffrequencysweep": "rf_frequency_sweep",
+}
+
+_NON_TIME_STUDY_KINDS: frozenset[str] = frozenset(
+    k for k in _CANONICAL_STUDY_KIND_MAP.values() if k != "time_evolution"
+)
+
+
+def _extract_canonical_study_kind(problem: Any, native_prov: Mapping[str, Any] | None = None) -> str:
+    study_obj = problem.get("study") if isinstance(problem, Mapping) else getattr(problem, "study", None)
+    if study_obj is None and isinstance(problem, Mapping):
+        direct_kind = problem.get("study_kind") or problem.get("kind")
+        if isinstance(direct_kind, str) and direct_kind.strip():
+            tok = _study_kind_token(direct_kind)
+            if tok in _CANONICAL_STUDY_KIND_MAP:
+                return _CANONICAL_STUDY_KIND_MAP[tok]
+    if study_obj is not None:
+        if isinstance(study_obj, Mapping):
+            raw_kind = study_obj.get("kind") or study_obj.get("study_kind")
+            if isinstance(raw_kind, str) and raw_kind.strip():
+                tok = _study_kind_token(raw_kind)
+                return _CANONICAL_STUDY_KIND_MAP.get(tok, tok)
+        else:
+            cls_name = type(study_obj).__name__
+            if cls_name == "SimpleNamespace":
+                ns_kind = getattr(study_obj, "kind", None) or getattr(study_obj, "study_kind", None)
+                if isinstance(ns_kind, str) and ns_kind.strip():
+                    tok = _study_kind_token(ns_kind)
+                    return _CANONICAL_STUDY_KIND_MAP.get(tok, tok)
+                if getattr(study_obj, "algorithm", None) is not None:
+                    return "relaxation"
+                if getattr(study_obj, "dynamics", None) is not None:
+                    return "time_evolution"
+            else:
+                attr_kind = getattr(study_obj, "kind", None)
+                if isinstance(attr_kind, str) and attr_kind.strip():
+                    tok = _study_kind_token(attr_kind)
+                    if tok in _CANONICAL_STUDY_KIND_MAP:
+                        return _CANONICAL_STUDY_KIND_MAP[tok]
+                cls_tok = _study_kind_token(cls_name)
+                if cls_tok in _CANONICAL_STUDY_KIND_MAP:
+                    return _CANONICAL_STUDY_KIND_MAP[cls_tok]
+    if isinstance(native_prov, Mapping):
+        prov_kind = native_prov.get("study_kind")
+        if isinstance(prov_kind, str) and prov_kind.strip():
+            tok = _study_kind_token(prov_kind)
+            if tok in _CANONICAL_STUDY_KIND_MAP:
+                return _CANONICAL_STUDY_KIND_MAP[tok]
+    return "time_evolution"
+
+
+def _resolve_stage_until_seconds(problem: Any, default_until: float | None = None) -> float:
+    """Resolve `until` seconds for all 13 StudyIR families (`T > 0` for TimeEvolution, `0.0` for the other 12)."""
+    study_kind = _extract_canonical_study_kind(problem)
     if default_until is not None:
-        return float(default_until)
-    study_obj = getattr(problem, "study", None)
-    if study_obj is None:
-        return None
-    cls_name = type(study_obj).__name__
-    if cls_name == "Relaxation":
-        max_phys = getattr(study_obj, "max_physical_time_s", None)
-        if max_phys is not None:
-            return float(max_phys)
-        max_pseudo = getattr(study_obj, "max_pseudotime_s", None)
-        if max_pseudo is not None:
-            return float(max_pseudo)
-        return float("inf")
-    if cls_name in ("Eigenmodes", "FrequencyResponse"):
+        parsed = _finite_float(default_until)
+        if parsed is None or parsed < 0.0:
+            raise ValueError(f"Invalid non-finite or negative stage stop time: {default_until!r}")
+        if study_kind == "time_evolution" and parsed <= 0.0:
+            raise ValueError(
+                f"TimeEvolution study stage requires a positive stop time (until > 0.0 s), got {parsed!r}"
+            )
+        return float(parsed)
+
+    if study_kind in _NON_TIME_STUDY_KINDS:
         return 0.0
-    return None
+
+    if study_kind != "time_evolution":
+        raise ValueError(f"Unsupported StudyIR kind {study_kind!r}")
+
+    study_obj = problem.get("study") if isinstance(problem, Mapping) else getattr(problem, "study", None)
+    for owner in (study_obj, problem):
+        if owner is None:
+            continue
+        for key in (
+            "until",
+            "until_s",
+            "until_seconds",
+            "default_until_seconds",
+            "duration",
+            "duration_s",
+            "stop_time_s",
+        ):
+            raw = owner.get(key) if isinstance(owner, Mapping) else getattr(owner, key, None)
+            pos = _positive_finite_float(raw)
+            if pos is not None:
+                return float(pos)
+
+    raise ValueError(
+        "TimeEvolution study stage requires a positive stop time (until > 0.0 s); None is forbidden."
+    )
 
 
 def _summarize_magnetization_vectors(vectors: Any) -> dict[str, Any] | None:
@@ -1970,8 +2060,13 @@ def _read_fem_initial_sample(root: Path, metadata: dict[str, Any], steps: list[A
     return initial
 
 
-def _read_native_field_mean(field: Path, final_step: Any) -> dict[str, Any] | None:
-    """Decode the runner's [sample,component,cell] series and its accepted-step index."""
+def _decode_native_field_vectors(
+    field: Path,
+    final_step: Any,
+    *,
+    allow_terminal_without_step: bool = False,
+) -> tuple[list[tuple[float, float, float]], dict[str, Any]] | None:
+    """Decode the runner's [sample,component,cell] terminal chunk into 3-vectors."""
     attrs = _read_json_dict(field / ".zattrs") or {}
     meta = _read_json_dict(field / ".zarray") or {}
     shape = meta.get("shape")
@@ -2000,7 +2095,9 @@ def _read_native_field_mean(field: Path, final_step: Any) -> dict[str, Any] | No
         step = int(row["step"])
         final_time = _extract_attr_float(final_step, "time", "t")
         final_index = _extract_attr_float(final_step, "step")
-        if (not math.isfinite(stamp) or step < 0 or (final_time is None and final_index is None)
+        missing_step_binding = final_time is None and final_index is None
+        if (not math.isfinite(stamp) or step < 0
+                or (missing_step_binding and not (allow_terminal_without_step and final_step is None))
                 or (final_index is not None and step != final_index)
                 or (final_time is not None and not math.isclose(stamp, final_time, rel_tol=1e-13))):
             return None
@@ -2012,14 +2109,35 @@ def _read_native_field_mean(field: Path, final_step: Any) -> dict[str, Any] | No
     stride = count * int(dtype[-1])
     scalar = "<f" if dtype == "<f4" else "<d"
     components = [struct.iter_unpack(scalar, data[c * stride:(c + 1) * stride]) for c in range(3)]
-    stats = _summarize_magnetization_vectors((x[0], y[0], z[0]) for x, y, z in zip(*components))
+    vectors = [(float(x[0]), float(y[0]), float(z[0])) for x, y, z in zip(*components)]
+    if any(not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)) for vx, vy, vz in vectors):
+        return None
+    return vectors, {"sample": last_sample, "step": step, "time_s": stamp}
+
+
+def _read_native_field_mean(
+    field: Path,
+    final_step: Any,
+    *,
+    allow_terminal_without_step: bool = False,
+) -> dict[str, Any] | None:
+    """Decode the runner's [sample,component,cell] series and its accepted-step index."""
+    decoded = _decode_native_field_vectors(
+        field,
+        final_step,
+        allow_terminal_without_step=allow_terminal_without_step,
+    )
+    if decoded is None:
+        return None
+    vectors, index_info = decoded
+    stats = _summarize_magnetization_vectors(vectors)
     if stats is not None:
-        stats.update(sample=last_sample, step=step, time_s=stamp)
+        stats.update(index_info)
     return stats
 
 
-def _read_row_field_mean(dataset: Path) -> dict[str, Any] | None:
-    """Point-row and [z,y,x,c] diagnostics for a uniquely identified m dataset."""
+def _decode_row_field_vectors(dataset: Path) -> list[tuple[float, float, float]] | None:
+    """Decode terminal 3-vectors from point-row or [z,y,x,c] Zarr v2 magnetization datasets."""
     meta = _read_json_dict(dataset / ".zarray") or {}
     shape = meta.get("shape")
     if (not isinstance(shape, list) or len(shape) not in (2, 3, 4, 5) or shape[-1] != 3
@@ -2042,11 +2160,56 @@ def _read_row_field_mean(dataset: Path) -> dict[str, Any] | None:
             dtype = meta["dtype"]
             frame = raw[-math.prod(shape[1:]) * int(dtype[-1]):] if has_time else raw
             code = dtype[0] + ("fff" if dtype[-1] == "4" else "ddd")
-            return _summarize_magnetization_vectors(struct.iter_unpack(code, frame))
+            vectors = [(float(vx), float(vy), float(vz)) for vx, vy, vz in struct.iter_unpack(code, frame)]
+            if any(not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)) for vx, vy, vz in vectors):
+                return None
+            return vectors
     return None
 
 
-def _read_zarr_final_magnetization(stage_dir: Path, final_step: Any = None) -> tuple[dict[str, Any], str] | None:
+def _read_row_field_mean(dataset: Path) -> dict[str, Any] | None:
+    """Point-row and [z,y,x,c] diagnostics for a uniquely identified m dataset."""
+    vectors = _decode_row_field_vectors(dataset)
+    return _summarize_magnetization_vectors(vectors) if vectors is not None else None
+
+
+def _read_zarr_final_magnetization_vectors(
+    stage_dir: Path, final_step: Any = None
+) -> list[tuple[float, float, float]] | None:
+    """Read raw terminal magnetization 3-vectors from native or row-major Zarr stores."""
+    if not stage_dir.is_dir():
+        return None
+    native = [p for p in (stage_dir / "artifacts/fields/m.zarr", stage_dir / "fields/m.zarr") if p.is_dir()]
+    if native:
+        if len(native) != 1:
+            return None
+        decoded = _decode_native_field_vectors(
+            native[0],
+            final_step,
+            allow_terminal_without_step=(final_step is None),
+        )
+        return decoded[0] if decoded is not None else None
+
+    roots = [stage_dir] if stage_dir.name.endswith(".zarr") else [
+        p for p in stage_dir.glob("*.zarr") if p.is_dir() and not p.is_symlink()
+    ]
+    datasets = [
+        root / name
+        for root in roots
+        for name in ("m", "magnetization", "fields/m", "fields/magnetization")
+        if (root / name).is_dir() and not (root / name).is_symlink()
+    ]
+    if len(datasets) == 1:
+        return _decode_row_field_vectors(datasets[0])
+    return None
+
+
+def _read_zarr_final_magnetization(
+    stage_dir: Path,
+    final_step: Any = None,
+    *,
+    allow_terminal_without_step: bool = False,
+) -> tuple[dict[str, Any], str] | None:
     """Select this stage's known magnetization store; ambiguous choices have no provenance."""
     if not stage_dir.is_dir():
         return None
@@ -2054,7 +2217,11 @@ def _read_zarr_final_magnetization(stage_dir: Path, final_step: Any = None) -> t
     if native:
         if len(native) != 1:
             return None
-        stats = _read_native_field_mean(native[0], final_step)
+        stats = _read_native_field_mean(
+            native[0],
+            final_step,
+            allow_terminal_without_step=allow_terminal_without_step,
+        )
         return (stats, native[0].relative_to(stage_dir).as_posix()) if stats is not None else None
 
     roots = [stage_dir] if stage_dir.name.endswith(".zarr") else [p for p in stage_dir.glob("*.zarr") if p.is_dir() and not p.is_symlink()]
@@ -2314,6 +2481,8 @@ def _invoke_observables_hook(
 def _stage_boundary(stage: dict[str, Any]) -> dict[str, Any]:
     """Keep both measurements at a reset, even though their global time is identical."""
     def sample(step: Any) -> dict[str, float | None]:
+        if step is None:
+            return {"time": None, "e_total": None, "mx": None, "my": None, "mz": None}
         return {
             "time": _extract_attr_float(step, "time", "t"),
             "e_total": _extract_attr_float(step, "e_total", "E_total"),
@@ -2321,6 +2490,14 @@ def _stage_boundary(stage: dict[str, Any]) -> dict[str, Any]:
         }
 
     steps = stage["steps"]
+    if not steps:
+        return {
+            "stage_id": stage["stage_id"],
+            "run_id": stage["provenance"]["run_id"],
+            "start_source": "none",
+            "start": sample(None),
+            "end": sample(None),
+        }
     return {
         "stage_id": stage["stage_id"],
         "run_id": stage["provenance"]["run_id"],
@@ -2507,7 +2684,1209 @@ _SCALARS_CSV_ALIASES: dict[str, str] = {
     "E_rotated_dmi": "e_rotated_dmi",
     "E_dmi": "e_dmi",
     "E_total": "e_total",
+    "max_torque_t": "max_torque_T",
+    "max_torque_apm": "max_torque_Apm",
+    "max_dmdt": "max_dm_dt",
 }
+
+PARAMETRIC_ENERGY_CONSERVATION_CERTIFICATE = "portal_parametric_energy_conservation_v1"
+_AMBIGUOUS_MUMAX3_MAGNETIZATION_FIELDS = frozenset(("mx_final", "my_final", "mz_final"))
+
+
+def compute_magnetization_averages(
+    region_volumes: Sequence[float],
+    region_ms: Sequence[float],
+    region_mean_m: Sequence[Sequence[float]],
+    requested_fields: Sequence[str] | None = None,
+    *,
+    oracle_mumax3: bool = True,
+) -> tuple[dict[str, float], list[dict[str, Any]]]:
+    """Compute both volume-weighted (MuMax3 m.Average()) and moment-weighted (Fullmag StepStats)
+    averages over magnetic regions/elements (Ms > 0, V > 0), and emit a failing
+    `HETEROGENEOUS_MS_AVERAGING_AMBIGUITY` FidelityCheckRecord when an ambiguous `mx_final`/
+    `my_final`/`mz_final` alias is requested for MuMax3 parity under heterogeneous Ms.
+    """
+    if not (len(region_volumes) == len(region_ms) == len(region_mean_m)):
+        raise ValueError(
+            "region_volumes, region_ms, and region_mean_m must have identical lengths"
+        )
+    active_vols: list[float] = []
+    active_ms: list[float] = []
+    active_vecs: list[tuple[float, float, float]] = []
+    for vol_raw, ms_raw, vec_raw in zip(region_volumes, region_ms, region_mean_m):
+        vol = _finite_float(vol_raw)
+        ms = _finite_float(ms_raw)
+        vec = _finite_vector(list(vec_raw) if isinstance(vec_raw, Sequence) else vec_raw)
+        if vol is None or ms is None or vec is None:
+            raise ValueError("Non-finite volume, Ms, or magnetization vector in compute_magnetization_averages")
+        if vol > 0.0 and ms > 0.0:
+            active_vols.append(vol)
+            active_ms.append(ms)
+            active_vecs.append(vec)
+
+    checks: list[dict[str, Any]] = []
+    if not active_vols:
+        return {}, checks
+
+    total_vol = sum(active_vols)
+    moments = [ms * vol for ms, vol in zip(active_ms, active_vols)]
+    total_moment = sum(moments)
+    if total_vol <= 0.0 or total_moment <= 0.0:
+        return {}, checks
+
+    mx_vol = sum(v * m[0] for v, m in zip(active_vols, active_vecs)) / total_vol
+    my_vol = sum(v * m[1] for v, m in zip(active_vols, active_vecs)) / total_vol
+    mz_vol = sum(v * m[2] for v, m in zip(active_vols, active_vecs)) / total_vol
+
+    mx_mom = sum(w * m[0] for w, m in zip(moments, active_vecs)) / total_moment
+    my_mom = sum(w * m[1] for w, m in zip(moments, active_vecs)) / total_moment
+    mz_mom = sum(w * m[2] for w, m in zip(moments, active_vecs)) / total_moment
+
+    obs: dict[str, float] = {
+        "mx_volume_weighted": mx_vol,
+        "my_volume_weighted": my_vol,
+        "mz_volume_weighted": mz_vol,
+        "mx_moment_weighted": mx_mom,
+        "my_moment_weighted": my_mom,
+        "mz_moment_weighted": mz_mom,
+    }
+
+    ms_max = max(active_ms)
+    ms_min = min(active_ms)
+    is_heterogeneous = (ms_max - ms_min) > 1.0e-9 * ms_max
+
+    if is_heterogeneous and oracle_mumax3 and requested_fields:
+        ambiguous = sorted(
+            {
+                str(f).strip()
+                for f in requested_fields
+                if isinstance(f, str) and str(f).strip() in _AMBIGUOUS_MUMAX3_MAGNETIZATION_FIELDS
+            }
+        )
+        if ambiguous:
+            record_fidelity_check(
+                checks,
+                check_id="HETEROGENEOUS_MS_AVERAGING_AMBIGUITY",
+                label="Unambiguous magnetization weighting for heterogeneous Ms vs MuMax3",
+                expected=(
+                    "mx_volume_weighted/my_volume_weighted/mz_volume_weighted (MuMax3 m.Average()) "
+                    "or mx_moment_weighted/my_moment_weighted/mz_moment_weighted (Fullmag Ms dV)"
+                ),
+                observed={
+                    "ambiguous_fields": ambiguous,
+                    "ms_min_a_per_m": ms_min,
+                    "ms_max_a_per_m": ms_max,
+                },
+                passed=False,
+                severity="error",
+                detail=(
+                    f"Ambiguous magnetization observable(s) {ambiguous} requested for MuMax3 parity "
+                    f"on heterogeneous Ms model (Ms in [{ms_min:.6g}, {ms_max:.6g}] A/m)."
+                ),
+            )
+
+    return obs, checks
+
+
+def _tet4_volume(
+    a: tuple[float, float, float],
+    b: tuple[float, float, float],
+    c: tuple[float, float, float],
+    d: tuple[float, float, float],
+) -> float:
+    abx, aby, abz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+    acx, acy, acz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+    adx, ady, adz = d[0] - a[0], d[1] - a[1], d[2] - a[2]
+    det = (
+        abx * (acy * adz - acz * ady)
+        - aby * (acx * adz - acz * adx)
+        + abz * (acx * ady - acy * adx)
+    )
+    return abs(det) / 6.0
+
+
+def _fem_element_volume_and_corners(
+    coords: list[tuple[float, float, float]],
+    cell_type: str | None = None,
+) -> tuple[float, list[int]] | None:
+    ct = _enum_lower(cell_type)
+    n = len(coords)
+    if ct in ("tet4", "tet10") or (not ct and n in (4, 10)):
+        if n < 4:
+            return None
+        return _tet4_volume(coords[0], coords[1], coords[2], coords[3]), [0, 1, 2, 3]
+    if ct in ("pyramid5", "pyr5") or (not ct and n == 5):
+        if n < 5:
+            return None
+        vol = _tet4_volume(coords[0], coords[1], coords[2], coords[4]) + _tet4_volume(
+            coords[0], coords[2], coords[3], coords[4]
+        )
+        return vol, [0, 1, 2, 3, 4]
+    if ct in ("prism6", "wedge6", "prism15", "prism18") or (not ct and n in (6, 15, 18)):
+        if n < 6:
+            return None
+        vol = (
+            _tet4_volume(coords[0], coords[1], coords[2], coords[3])
+            + _tet4_volume(coords[1], coords[2], coords[3], coords[4])
+            + _tet4_volume(coords[2], coords[3], coords[4], coords[5])
+        )
+        return vol, [0, 1, 2, 3, 4, 5]
+    if ct in ("hex8", "hex20", "hex27") or (not ct and n in (8, 20, 27)):
+        if n < 8:
+            return None
+        vol = (
+            _tet4_volume(coords[0], coords[1], coords[3], coords[4])
+            + _tet4_volume(coords[1], coords[2], coords[3], coords[6])
+            + _tet4_volume(coords[1], coords[3], coords[4], coords[6])
+            + _tet4_volume(coords[1], coords[4], coords[5], coords[6])
+            + _tet4_volume(coords[3], coords[4], coords[6], coords[7])
+        )
+        return vol, [0, 1, 2, 3, 4, 5, 6, 7]
+    return None
+
+
+def _load_stage_fem_mesh_ir(stage_rec: Mapping[str, Any]) -> dict[str, Any] | None:
+    prov = stage_rec.get("provenance") if isinstance(stage_rec.get("provenance"), Mapping) else {}
+    bplan = prov.get("backend_plan") if isinstance(prov, Mapping) else None
+    if isinstance(bplan, Mapping) and isinstance(bplan.get("mesh"), Mapping):
+        return dict(bplan["mesh"])
+    out_dir = Path(stage_rec["output_dir"])
+    candidates = [
+        out_dir / "fem_mesh_ir.json",
+        out_dir / "artifacts" / "fem_mesh_ir.json",
+    ]
+    art_dir = prov.get("artifact_dir") if isinstance(prov, Mapping) else None
+    if isinstance(art_dir, str) and art_dir.strip():
+        candidates.append(Path(art_dir) / "fem_mesh_ir.json")
+    for cand in candidates:
+        if cand.is_file() and not cand.is_symlink():
+            parsed = _read_json_dict(cand)
+            if isinstance(parsed, dict) and isinstance(parsed.get("nodes"), list):
+                return parsed
+    problem = stage_rec.get("problem")
+    to_ir = getattr(problem, "to_ir", None)
+    if callable(to_ir):
+        try:
+            from fullmag._core import extract_fem_mesh_ir  # type: ignore[import-not-found]
+            ir = to_ir()
+            if isinstance(ir, dict):
+                extracted = extract_fem_mesh_ir(ir)
+                if isinstance(extracted, dict):
+                    return extracted
+        except Exception:
+            pass
+    return None
+
+
+def _reconstruct_heterogeneous_ms_regions(
+    stage_rec: Mapping[str, Any],
+    final_step: Any,
+) -> tuple[list[float], list[float], list[tuple[float, float, float]]] | None:
+    """Reconstruct (volumes, ms_values, mean_m_vectors) ONLY when the stage has >= 2 distinct Ms > 0 values."""
+    prov = stage_rec.get("provenance") if isinstance(stage_rec.get("provenance"), Mapping) else {}
+    bplan = prov.get("backend_plan") if isinstance(prov, Mapping) else None
+    disc = _enum_lower(prov.get("backend") if isinstance(prov, Mapping) else None)
+
+    raw_vecs = getattr(stage_rec.get("result"), "final_magnetization", None)
+    vectors: list[tuple[float, float, float]] | None = None
+    if isinstance(raw_vecs, (list, tuple)) and raw_vecs:
+        parsed_vecs: list[tuple[float, float, float]] = []
+        ok = True
+        for item in raw_vecs:
+            v = _finite_vector(item)
+            if v is None:
+                ok = False
+                break
+            parsed_vecs.append(v)
+        if ok:
+            vectors = parsed_vecs
+    if vectors is None:
+        vectors = _read_zarr_final_magnetization_vectors(Path(stage_rec["output_dir"]), final_step=final_step)
+    if not vectors:
+        return None
+
+    # 1. FEM path (fem_mesh_ir.json / backend_plan.mesh + ms_element_field / region_materials / nodal ms_field)
+    if disc == "fem" or (isinstance(bplan, Mapping) and _enum_lower(bplan.get("kind")) == "fem"):
+        mesh = _load_stage_fem_mesh_ir(stage_rec)
+        if not isinstance(mesh, Mapping):
+            return None
+        raw_nodes = mesh.get("nodes")
+        raw_markers = mesh.get("element_markers")
+        cells = mesh.get("cells")
+        if not isinstance(raw_nodes, list) or not raw_nodes:
+            return None
+        nodes: list[tuple[float, float, float]] = []
+        for nd in raw_nodes:
+            nv = _finite_vector(nd)
+            if nv is None:
+                return None
+            nodes.append(nv)
+
+        elem_conn: list[tuple[list[int], str | None]] = []
+        if isinstance(cells, Mapping):
+            offsets = cells.get("offsets")
+            conn = cells.get("nodes")
+            types = cells.get("types")
+            if isinstance(offsets, list) and isinstance(conn, list) and len(offsets) >= 2:
+                n_elems = len(offsets) - 1
+                for e_idx in range(n_elems):
+                    s_idx = offsets[e_idx]
+                    e_end = offsets[e_idx + 1]
+                    if not (isinstance(s_idx, int) and isinstance(e_end, int) and 0 <= s_idx < e_end <= len(conn)):
+                        return None
+                    v_ids = [int(v) for v in conn[s_idx:e_end]]
+                    ct = str(types[e_idx]) if isinstance(types, list) and e_idx < len(types) else None
+                    elem_conn.append((v_ids, ct))
+        elif isinstance(cells, list):
+            for entry in cells:
+                if not isinstance(entry, (list, tuple)):
+                    return None
+                elem_conn.append(([int(v) for v in entry], None))
+        if not elem_conn:
+            return None
+
+        n_elems = len(elem_conn)
+        markers = (
+            [int(m) if isinstance(m, int) and not isinstance(m, bool) else 1 for m in raw_markers]
+            if isinstance(raw_markers, list) and len(raw_markers) == n_elems
+            else [1] * n_elems
+        )
+
+        mat_dict = bplan.get("material") if isinstance(bplan, Mapping) and isinstance(bplan.get("material"), Mapping) else {}
+        base_ms = _finite_float(mat_dict.get("saturation_magnetisation", mat_dict.get("Ms"))) or 0.0
+        ms_elem_field = bplan.get("ms_element_field") if isinstance(bplan, Mapping) else None
+        nodal_ms_field = mat_dict.get("ms_field") if isinstance(mat_dict, Mapping) else None
+        marker_ms_map: dict[int, float] = {}
+        if isinstance(bplan, Mapping) and isinstance(bplan.get("region_materials"), list):
+            for rm in bplan["region_materials"]:
+                if not isinstance(rm, Mapping):
+                    continue
+                mk = rm.get("element_marker", rm.get("marker", rm.get("domain_marker")))
+                rm_mat = rm.get("material", rm)
+                rm_ms = (
+                    _finite_float(rm_mat.get("saturation_magnetisation", rm_mat.get("Ms")))
+                    if isinstance(rm_mat, Mapping)
+                    else None
+                )
+                if isinstance(mk, int) and not isinstance(mk, bool) and rm_ms is not None:
+                    marker_ms_map[mk] = rm_ms
+
+        vols: list[float] = []
+        ms_list: list[float] = []
+        mean_m_list: list[tuple[float, float, float]] = []
+        nodal_m_mode = len(vectors) == len(nodes)
+        elem_m_mode = len(vectors) == n_elems
+        if not (nodal_m_mode or elem_m_mode):
+            return None
+
+        for e_idx, (v_ids, ct) in enumerate(elem_conn):
+            mk = markers[e_idx]
+            if mk <= 0:
+                continue
+            if any(v < 0 or v >= len(nodes) for v in v_ids):
+                return None
+            coords = [nodes[v] for v in v_ids]
+            vc = _fem_element_volume_and_corners(coords, ct)
+            if vc is None:
+                return None
+            vol, corner_local = vc
+            if vol <= 0.0:
+                continue
+
+            if isinstance(ms_elem_field, list) and len(ms_elem_field) == n_elems:
+                e_ms = _finite_float(ms_elem_field[e_idx]) or 0.0
+            elif mk in marker_ms_map:
+                e_ms = marker_ms_map[mk]
+            elif isinstance(nodal_ms_field, list) and len(nodal_ms_field) == len(nodes):
+                c_ms = [_finite_float(nodal_ms_field[v_ids[c]]) or 0.0 for c in corner_local]
+                e_ms = sum(c_ms) / len(c_ms)
+            else:
+                e_ms = base_ms
+
+            if e_ms <= 0.0:
+                continue
+
+            if nodal_m_mode:
+                cx = sum(vectors[v_ids[c]][0] for c in corner_local) / len(corner_local)
+                cy = sum(vectors[v_ids[c]][1] for c in corner_local) / len(corner_local)
+                cz = sum(vectors[v_ids[c]][2] for c in corner_local) / len(corner_local)
+                e_m = (cx, cy, cz)
+            else:
+                e_m = vectors[e_idx]
+
+            vols.append(vol)
+            ms_list.append(e_ms)
+            mean_m_list.append(e_m)
+
+        if not ms_list or (max(ms_list) - min(ms_list)) <= 1.0e-9 * max(ms_list):
+            return None
+        return vols, ms_list, mean_m_list
+
+    # 2. FDM Multilayer path
+    if isinstance(bplan, Mapping):
+        ml_owner = (
+            bplan
+            if isinstance(bplan.get("layers"), list)
+            else (
+                bplan.get("multilayer_layout")
+                if isinstance(bplan.get("multilayer_layout"), Mapping)
+                else None
+            )
+        )
+        if isinstance(ml_owner, Mapping) and isinstance(ml_owner.get("layers"), list) and ml_owner["layers"]:
+            vols = []
+            ms_list = []
+            mean_m_list = []
+            offset = 0
+            for layer in ml_owner["layers"]:
+                if not isinstance(layer, Mapping):
+                    continue
+                c_size = layer.get("native_cell_size") or layer.get("cell_size") or [1.0, 1.0, 1.0]
+                if not (isinstance(c_size, (list, tuple)) and len(c_size) == 3):
+                    return None
+                c_vol = float(c_size[0]) * float(c_size[1]) * float(c_size[2])
+                grid_obj = layer.get("native_grid") or layer.get("grid")
+                cells_triple = grid_obj.get("cells") if isinstance(grid_obj, Mapping) else layer.get("cells")
+                layer_count = layer.get("cell_count")
+                if not isinstance(layer_count, int) and isinstance(cells_triple, (list, tuple)) and len(cells_triple) == 3:
+                    layer_count = int(cells_triple[0]) * int(cells_triple[1]) * int(cells_triple[2])
+                if not isinstance(layer_count, int) or layer_count <= 0 or offset + layer_count > len(vectors):
+                    return None
+                l_mat = layer.get("material") if isinstance(layer.get("material"), Mapping) else layer
+                l_base_ms = _finite_float(l_mat.get("saturation_magnetisation", l_mat.get("Ms"))) or 0.0
+                l_ms_field = l_mat.get("ms_field") if isinstance(l_mat, Mapping) else None
+                for local_i in range(layer_count):
+                    c_ms = (
+                        (_finite_float(l_ms_field[local_i]) or 0.0)
+                        if isinstance(l_ms_field, list) and len(l_ms_field) == layer_count
+                        else l_base_ms
+                    )
+                    if c_ms > 0.0 and c_vol > 0.0:
+                        vols.append(c_vol)
+                        ms_list.append(c_ms)
+                        mean_m_list.append(vectors[offset + local_i])
+                offset += layer_count
+            if ms_list and (max(ms_list) - min(ms_list)) > 1.0e-9 * max(ms_list):
+                return vols, ms_list, mean_m_list
+
+    # 3. Single-grid FDM path
+    if isinstance(bplan, Mapping):
+        mat = bplan.get("material") if isinstance(bplan.get("material"), Mapping) else {}
+        ms_field = mat.get("ms_field") if isinstance(mat, Mapping) else None
+        if isinstance(ms_field, list) and len(ms_field) == len(vectors):
+            c_size = bplan.get("cell_size")
+            c_vol = (
+                float(c_size[0]) * float(c_size[1]) * float(c_size[2])
+                if isinstance(c_size, (list, tuple)) and len(c_size) == 3
+                else 1.0
+            )
+            active_mask = bplan.get("active_mask")
+            vols = []
+            ms_list = []
+            mean_m_list = []
+            for idx_cell, (raw_ms, vec) in enumerate(zip(ms_field, vectors)):
+                if isinstance(active_mask, list) and idx_cell < len(active_mask) and not active_mask[idx_cell]:
+                    continue
+                c_ms = _finite_float(raw_ms) or 0.0
+                if c_ms > 0.0 and c_vol > 0.0:
+                    vols.append(c_vol)
+                    ms_list.append(c_ms)
+                    mean_m_list.append(vec)
+            if ms_list and (max(ms_list) - min(ms_list)) > 1.0e-9 * max(ms_list):
+                return vols, ms_list, mean_m_list
+
+    return None
+
+
+def _extract_mumax3_parity_requested_fields(
+    spec: Mapping[str, Any] | None,
+    script_path: str | Path | None,
+) -> list[str]:
+    """Extract observable fields referenced by MuMax3 `parity.close` assertions in spec or scenario.yaml."""
+    requested: list[str] = []
+    if isinstance(spec, Mapping):
+        for direct_key in ("requested_fields", "mumax3_parity_fields", "oracle_parity_fields"):
+            raw_list = spec.get(direct_key)
+            if isinstance(raw_list, (list, tuple)):
+                for item in raw_list:
+                    if isinstance(item, str) and item.strip():
+                        requested.append(item.strip())
+        raw_assertions = spec.get("assertions")
+        if isinstance(raw_assertions, (list, tuple)):
+            for a in raw_assertions:
+                if not isinstance(a, Mapping) or a.get("kind") != "parity.close":
+                    continue
+                baseline = a.get("baseline")
+                if isinstance(baseline, Mapping) and baseline.get("source") == "oracle_mumax3":
+                    actual = a.get("actual")
+                    fld = actual.get("field") if isinstance(actual, Mapping) else None
+                    if isinstance(fld, str) and fld.strip():
+                        requested.append(fld.strip())
+
+    candidate_dirs: list[Path] = []
+    pkg_env = os.environ.get("TESTLAB_PACKAGE_DIR", "").strip()
+    if pkg_env:
+        candidate_dirs.append(Path(pkg_env))
+    if script_path is not None:
+        candidate_dirs.append(Path(script_path).resolve().parent)
+
+    seen: set[Path] = set()
+    for d in candidate_dirs:
+        try:
+            rd = d.resolve()
+        except OSError:
+            continue
+        if rd in seen or not rd.is_dir():
+            continue
+        seen.add(rd)
+        for yaml_name in ("scenario.yaml", "scenario.yml", "manifest.yaml"):
+            yp = rd / yaml_name
+            if not yp.is_file() or yp.is_symlink():
+                continue
+            try:
+                text = yp.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            blocks = re.split(r"(?m)^\s*-\s+", text)
+            for blk in blocks[1:]:
+                if not re.search(r"\bkind\s*:\s*['\"]?parity\.close['\"]?", blk):
+                    continue
+                if not re.search(r"\boracle_mumax3\b", blk):
+                    continue
+                for m in re.finditer(r"\bfield\s*:\s*['\"]?([A-Za-z0-9_]+)['\"]?", blk):
+                    requested.append(m.group(1))
+    return requested
+
+
+def extract_parametric_energy_conservation(
+    *,
+    stage_model: Mapping[str, Any],
+    e_start: float,
+    e_end: float,
+    ms_max: float = 0.0,
+    v_mag: float = 0.0,
+    precision: str = "double",
+    damped_delta_e: float | None = None,
+    max_relative_drift: float | None = None,
+    max_energy_ratio_R: float | None = None,
+) -> dict[str, Any]:
+    """Compute parametric energy conservation drift across arbitrary geometry and conservative terms."""
+    es = _finite_float(e_start)
+    ee = _finite_float(e_end)
+    ms_val = _finite_float(ms_max) or 0.0
+    v_val = _finite_float(v_mag) or 0.0
+    if es is None or ee is None or ms_val < 0.0 or v_val < 0.0:
+        raise ValueError("e_start, e_end, ms_max, and v_mag must be finite (with ms_max >= 0, v_mag >= 0)")
+
+    alpha_val = _finite_float(stage_model.get("alpha", 0.0))
+    temp_val = _finite_float(stage_model.get("temperature_K", 0.0))
+    td_drive = bool(stage_model.get("time_dependent_drive", False))
+    spin_drv = bool(stage_model.get("spin_driven", False))
+    precessional = stage_model.get("precessional", True) is not False
+
+    applicable = (
+        alpha_val == 0.0
+        and temp_val == 0.0
+        and not td_drive
+        and not spin_drv
+        and precessional
+    )
+    mag_scale = 0.5 * _MU0_SI * (ms_val ** 2) * v_val if (ms_val > 0.0 and v_val > 0.0) else 0.0
+    e_scale = max(abs(es), abs(ee), mag_scale)
+    delta_e = ee - es
+    drift_abs = abs(delta_e)
+    drift_rel = (drift_abs / e_scale) if e_scale > 0.0 else (0.0 if drift_abs == 0.0 else math.inf)
+    eps = 2.0 ** (-23 if _enum_lower(precision) == "single" else -52)
+    floor_j = 64.0 * eps * e_scale
+
+    ratio_r: float | None = None
+    if damped_delta_e is not None and math.isfinite(damped_delta_e) and damped_delta_e < -floor_j:
+        ratio_r = abs(delta_e / damped_delta_e)
+
+    passed = applicable and math.isfinite(drift_rel)
+    if passed and max_relative_drift is not None:
+        passed = drift_rel <= float(max_relative_drift)
+    if passed and max_energy_ratio_R is not None:
+        passed = ratio_r is not None and math.isfinite(ratio_r) and ratio_r <= float(max_energy_ratio_R)
+
+    out: dict[str, Any] = {
+        "applicable": applicable,
+        "passed": passed,
+        "e_start": es,
+        "e_end": ee,
+        "delta_e": delta_e,
+        "energy_scale_j": e_scale,
+        "energy_drift_abs": drift_abs,
+        "energy_drift_rel": drift_rel,
+        "ms_max": ms_val,
+        "v_mag": v_val,
+        "roundoff_floor_j": floor_j,
+    }
+    if ratio_r is not None and math.isfinite(ratio_r):
+        out["energy_ratio_R"] = ratio_r
+    return out
+
+
+def _extract_stage_conservative_model_and_scales(
+    stage_rec: Mapping[str, Any],
+) -> tuple[dict[str, Any], float, float]:
+    """Extract (stage_model, ms_max, v_mag) for any 4-lane stage (FDM, FDM multilayer, FEM)."""
+    problem = stage_rec.get("problem")
+    prov = stage_rec.get("provenance") if isinstance(stage_rec.get("provenance"), Mapping) else {}
+    bplan = prov.get("backend_plan") if isinstance(prov, Mapping) else None
+
+    alpha_candidates: list[float] = []
+    damping_native = prov.get("damping") if isinstance(prov, Mapping) else None
+    if isinstance(damping_native, (int, float)) and not isinstance(damping_native, bool) and math.isfinite(damping_native):
+        alpha_candidates.append(float(damping_native))
+    if isinstance(bplan, Mapping) and isinstance(bplan.get("material"), Mapping):
+        mat_bp = bplan["material"]
+        d_bp = _finite_float(mat_bp.get("damping", mat_bp.get("alpha")))
+        if d_bp is not None:
+            alpha_candidates.append(d_bp)
+        alpha_fld = mat_bp.get("alpha_field")
+        if isinstance(alpha_fld, list):
+            for af in alpha_fld:
+                af_v = _finite_float(af)
+                if af_v is not None:
+                    alpha_candidates.append(af_v)
+    magnets = getattr(problem, "magnets", ()) or ()
+    for mag in magnets:
+        mat_obj = getattr(mag, "material", None)
+        if mat_obj is not None:
+            a_auth = _finite_float(getattr(mat_obj, "alpha", None))
+            if a_auth is not None:
+                alpha_candidates.append(a_auth)
+            af_auth = getattr(mat_obj, "alpha_field", None)
+            if isinstance(af_auth, (list, tuple)):
+                for af in af_auth:
+                    af_v = _finite_float(af)
+                    if af_v is not None:
+                        alpha_candidates.append(af_v)
+    alpha_eff = max((abs(a) for a in alpha_candidates), default=1.0)
+
+    temp_candidates: list[float] = []
+    if isinstance(bplan, Mapping):
+        t_bp = _finite_float(bplan.get("temperature"))
+        if t_bp is not None:
+            temp_candidates.append(t_bp)
+        if bplan.get("thermal_seed_config") is not None and (t_bp is None or t_bp > 0.0):
+            temp_candidates.append(max(t_bp or 1.0, 1.0))
+    t_prob = _finite_float(getattr(problem, "temperature", None))
+    if t_prob is not None:
+        temp_candidates.append(t_prob)
+    for term in getattr(problem, "energy", ()) or ():
+        if "thermal" in type(term).__name__.lower():
+            tt = _finite_float(getattr(term, "temperature", None))
+            temp_candidates.append(tt if tt is not None else 1.0)
+    temp_eff = max((abs(t) for t in temp_candidates), default=0.0)
+
+    td_drive = False
+    if isinstance(bplan, Mapping):
+        if any(
+            bplan.get(k)
+            for k in (
+                "field_drives",
+                "regional_field_drive_bases",
+                "antenna_zeeman_masks",
+                "mask_field_term_bases",
+                "solved_antenna_drive_bases",
+            )
+        ):
+            td_drive = True
+    if any(
+        getattr(drv, "enabled", True)
+        for attr_name in ("field_drives", "mask_field_drives", "solved_antenna_drives")
+        for drv in (getattr(problem, attr_name, ()) or ())
+    ):
+        td_drive = True
+
+    spin_driven = False
+    if isinstance(bplan, Mapping):
+        cur = bplan.get("current_density")
+        if (
+            (cur is not None and _finite_vector(cur) not in (None, (0.0, 0.0, 0.0)))
+            or any((_finite_float(bplan.get(k)) or 0.0) != 0.0 for k in ("sot_current_density", "oersted_current"))
+            or any(bplan.get(k) is not None for k in ("sot_drive", "spin_torque_contract", "stt_degree", "stt_spin_polarization"))
+            or any(bplan.get(k) for k in ("current_modules", "spin_transport_plans", "charge_transport_plans", "fdm_gpu_charge_transports"))
+        ):
+            spin_driven = True
+    if getattr(problem, "spin_torque", None) is not None or any(
+        getattr(problem, k, None) for k in ("current_modules", "spin_torques", "spin_transports")
+    ):
+        spin_driven = True
+
+    precessional = bool(prov.get("precessional", True)) if isinstance(prov, Mapping) else True
+    study_kind = _extract_canonical_study_kind(problem, prov if isinstance(prov, Mapping) else None)
+    if study_kind != "time_evolution":
+        precessional = False
+
+    ms_candidates: list[float] = []
+    if isinstance(bplan, Mapping):
+        mat_bp = bplan.get("material")
+        if isinstance(mat_bp, Mapping):
+            ms_s = _positive_finite_float(mat_bp.get("saturation_magnetisation", mat_bp.get("Ms")))
+            if ms_s is not None:
+                ms_candidates.append(ms_s)
+            if isinstance(mat_bp.get("ms_field"), list):
+                for v in mat_bp["ms_field"]:
+                    pv = _positive_finite_float(v)
+                    if pv is not None:
+                        ms_candidates.append(pv)
+        if isinstance(bplan.get("ms_element_field"), list):
+            for v in bplan["ms_element_field"]:
+                pv = _positive_finite_float(v)
+                if pv is not None:
+                    ms_candidates.append(pv)
+        for list_key in ("region_materials", "layers"):
+            if isinstance(bplan.get(list_key), list):
+                for item in bplan[list_key]:
+                    if isinstance(item, Mapping):
+                        im = item.get("material", item)
+                        if isinstance(im, Mapping):
+                            pv = _positive_finite_float(im.get("saturation_magnetisation", im.get("Ms")))
+                            if pv is not None:
+                                ms_candidates.append(pv)
+    for mag in magnets:
+        mat_obj = getattr(mag, "material", None)
+        pv = _positive_finite_float(getattr(mat_obj, "Ms", None))
+        if pv is not None:
+            ms_candidates.append(pv)
+    ms_max = max(ms_candidates, default=0.0)
+
+    v_mag = 0.0
+    if isinstance(bplan, Mapping):
+        if _enum_lower(bplan.get("kind")) == "fdm":
+            c_size = bplan.get("cell_size")
+            grid = bplan.get("grid")
+            cells = grid.get("cells") if isinstance(grid, Mapping) else None
+            if (
+                isinstance(c_size, (list, tuple))
+                and len(c_size) == 3
+                and isinstance(cells, (list, tuple))
+                and len(cells) == 3
+            ):
+                c_vol = float(c_size[0]) * float(c_size[1]) * float(c_size[2])
+                active_mask = bplan.get("active_mask")
+                n_act = (
+                    sum(1 for a in active_mask if a)
+                    if isinstance(active_mask, list)
+                    else int(cells[0]) * int(cells[1]) * int(cells[2])
+                )
+                v_mag = c_vol * max(n_act, 0)
+        elif _enum_lower(bplan.get("kind")) == "fem":
+            mesh = _load_stage_fem_mesh_ir(stage_rec)
+            if isinstance(mesh, Mapping):
+                raw_nodes = mesh.get("nodes")
+                raw_markers = mesh.get("element_markers")
+                cells_ir = mesh.get("cells")
+                if isinstance(raw_nodes, list) and raw_nodes:
+                    pts = [_finite_vector(nd) for nd in raw_nodes]
+                    if all(p is not None for p in pts):
+                        clean_pts = [p for p in pts if p is not None]
+                        if isinstance(cells_ir, Mapping) and isinstance(cells_ir.get("offsets"), list) and isinstance(cells_ir.get("nodes"), list):
+                            offs = cells_ir["offsets"]
+                            conn = cells_ir["nodes"]
+                            types = cells_ir.get("types")
+                            vol_sum = 0.0
+                            for e_i in range(len(offs) - 1):
+                                if isinstance(raw_markers, list) and e_i < len(raw_markers) and raw_markers[e_i] == 0:
+                                    continue
+                                s_i, e_end = offs[e_i], offs[e_i + 1]
+                                if isinstance(s_i, int) and isinstance(e_end, int) and 0 <= s_i < e_end <= len(conn):
+                                    c_pts = [clean_pts[int(v)] for v in conn[s_i:e_end] if 0 <= int(v) < len(clean_pts)]
+                                    ct = str(types[e_i]) if isinstance(types, list) and e_i < len(types) else None
+                                    vc = _fem_element_volume_and_corners(c_pts, ct)
+                                    if vc is not None:
+                                        vol_sum += vc[0]
+                            v_mag = vol_sum
+    if v_mag <= 0.0:
+        for mag in magnets:
+            geom = getattr(mag, "geometry", None)
+            sz = _finite_vector(getattr(geom, "size", None))
+            if sz is not None and all(s > 0.0 for s in sz):
+                v_mag += sz[0] * sz[1] * sz[2]
+
+    stage_model = {
+        "alpha": alpha_eff,
+        "temperature_K": temp_eff,
+        "time_dependent_drive": td_drive,
+        "spin_driven": spin_driven,
+        "precessional": precessional,
+    }
+    return stage_model, ms_max, v_mag
+
+
+def _resolve_energy_conservation_spec(explicit_req: Mapping[str, Any]) -> dict[str, Any] | None:
+    raw = explicit_req.get("energy_conservation_spec")
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    env_json = os.environ.get("FULLMAGVALID_ENERGY_CONSERVATION_SPEC_JSON", "").strip()
+    if env_json:
+        try:
+            parsed = json.loads(env_json)
+            if isinstance(parsed, Mapping):
+                return dict(parsed)
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
+def _resolve_stage_artifact_roots(stage_out_dir: Path, res: Any) -> list[Path]:
+    roots: list[Path] = []
+    res_out = getattr(res, "output_dir", None) if res is not None else None
+    for cand in (
+        Path(res_out) if isinstance(res_out, (str, Path)) and str(res_out).strip() else None,
+        stage_out_dir,
+    ):
+        if cand is None:
+            continue
+        for sub in (cand / "artifacts", cand):
+            if sub.is_dir() and not sub.is_symlink() and sub not in roots:
+                roots.append(sub)
+    return roots
+
+
+def _read_json_any(path: Path) -> Any:
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _write_canonical_family_artifact(
+    filename: str,
+    payload: Mapping[str, Any],
+    stage_out_dir: Path,
+    target_dir: Path | None,
+) -> None:
+    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    stage_out_dir.mkdir(parents=True, exist_ok=True)
+    stage_dest = stage_out_dir / filename
+    stage_dest.write_text(serialized, encoding="utf-8")
+    if target_dir is not None:
+        target_path = Path(target_dir)
+        target_path.mkdir(parents=True, exist_ok=True)
+        top_dest = target_path / filename
+        if top_dest.resolve() != stage_dest.resolve():
+            top_dest.write_text(serialized, encoding="utf-8")
+
+
+def _extract_study_family_artifacts(
+    study_kind: str,
+    stage_out_dir: str | Path,
+    res: Any = None,
+    *,
+    target_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Extract canonical per-family JSON artifacts (`hysteresis.json`, `spectrum.json`,
+    `field_solve.json`, `transport_sweep.json`) and return summary scalars for `observables.json`.
+    """
+    tok = _study_kind_token(study_kind)
+    canonical_kind = _CANONICAL_STUDY_KIND_MAP.get(tok, tok)
+    stage_path = Path(stage_out_dir)
+    top_path = Path(target_dir) if target_dir is not None else None
+    roots = _resolve_stage_artifact_roots(stage_path, res)
+    summary_obs: dict[str, Any] = {}
+
+    if canonical_kind in ("time_evolution", "relaxation"):
+        return summary_obs
+
+    # 1. Hysteresis -> hysteresis.json
+    if canonical_kind == "hysteresis":
+        points: list[Any] = []
+        metrics: dict[str, Any] = {}
+        existing_hyst: dict[str, Any] = {}
+        for r in roots:
+            if not points:
+                raw_pts = _read_json_any(r / "hysteresis_points.json")
+                if isinstance(raw_pts, list):
+                    points = raw_pts
+                elif isinstance(raw_pts, Mapping) and isinstance(raw_pts.get("points"), list):
+                    points = list(raw_pts["points"])
+            if not metrics:
+                raw_met = _read_json_dict(r / "hysteresis_metrics.json")
+                if raw_met is not None:
+                    metrics = raw_met
+            if not existing_hyst:
+                raw_existing = _read_json_dict(r / "hysteresis.json")
+                if raw_existing is not None:
+                    existing_hyst = raw_existing
+
+        if not points and isinstance(existing_hyst.get("points"), list):
+            points = list(existing_hyst["points"])
+        if not metrics and isinstance(existing_hyst.get("metrics"), Mapping):
+            metrics = dict(existing_hyst["metrics"])
+
+        hc_t = _finite_float(existing_hyst.get("hc_t", metrics.get("hc_t")))
+        if hc_t is None:
+            hc_mt = _finite_float(metrics.get("H_c", metrics.get("hc_mT")))
+            if hc_mt is not None:
+                hc_t = abs(hc_mt) * 1.0e-3
+        heb_t = _finite_float(existing_hyst.get("heb_t", metrics.get("heb_t")))
+        if heb_t is None:
+            heb_mt = _finite_float(metrics.get("H_eb", metrics.get("heb_mT")))
+            if heb_mt is not None:
+                heb_t = heb_mt * 1.0e-3
+
+        mr_plus = _finite_float(metrics.get("M_r_plus", existing_hyst.get("mr_plus")))
+        mr_minus = _finite_float(metrics.get("M_r_minus", existing_hyst.get("mr_minus")))
+        mr = _finite_float(existing_hyst.get("mr", metrics.get("mr")))
+        if mr is None:
+            if mr_plus is not None and mr_minus is not None:
+                mr = 0.5 * (abs(mr_plus) + abs(mr_minus))
+            elif mr_plus is not None:
+                mr = abs(mr_plus)
+            elif mr_minus is not None:
+                mr = abs(mr_minus)
+
+        ms_sat = _finite_float(existing_hyst.get("ms_sat", metrics.get("ms_sat")))
+        if ms_sat is None and points:
+            m_par_vals = [
+                abs(_finite_float(pt.get("m_parallel")) or 0.0)
+                for pt in points
+                if isinstance(pt, Mapping) and _finite_float(pt.get("m_parallel")) is not None
+            ]
+            if m_par_vals:
+                ms_sat = max(m_par_vals)
+
+        loop_area_mt = _finite_float(metrics.get("loop_area"))
+        loop_area_t = _finite_float(existing_hyst.get("loop_area_t"))
+        if loop_area_t is None and loop_area_mt is not None:
+            loop_area_t = abs(loop_area_mt) * 1.0e-3
+
+        payload: dict[str, Any] = {
+            "schema_version": "fullmagvalid.hysteresis.v1",
+            "study_kind": "hysteresis",
+            "point_count": len(points),
+            "points": points,
+            "metrics": metrics,
+        }
+        for k, v in (
+            ("hc_t", hc_t),
+            ("heb_t", heb_t),
+            ("mr", mr),
+            ("mr_plus", mr_plus),
+            ("mr_minus", mr_minus),
+            ("ms_sat", ms_sat),
+            ("loop_area_t", loop_area_t),
+        ):
+            if v is not None:
+                payload[k] = v
+                summary_obs[k] = v
+        summary_obs["hysteresis_point_count"] = len(points)
+        _write_canonical_family_artifact("hysteresis.json", payload, stage_path, top_path)
+        return summary_obs
+
+    # 2. Spectral / orbit families -> spectrum.json
+    if canonical_kind in (
+        "eigenmodes",
+        "frequency_response",
+        "nonlinear_dispersion",
+        "floquet_stability",
+        "dispersive_nep",
+    ):
+        modes: list[dict[str, Any]] = []
+        freqs_hz: list[float] = []
+        extra_meta: dict[str, Any] = {}
+
+        for r in roots:
+            # Eigenmodes & DispersiveNep spectrum files
+            for rel_spec in (
+                "eigen/spectrum.v3.json",
+                "eigen/spectrum.v2.json",
+                "eigen/spectrum.json",
+                "spectrum.json",
+            ):
+                sp_doc = _read_json_dict(r / rel_spec)
+                if sp_doc is None or sp_doc.get("schema_version") == "fullmagvalid.spectrum.v1":
+                    continue
+                raw_modes = sp_doc.get("modes")
+                if isinstance(raw_modes, list) and not modes:
+                    for m_entry in raw_modes:
+                        if not isinstance(m_entry, Mapping):
+                            continue
+                        f_hz = _finite_float(m_entry.get("frequency_hz"))
+                        f_ghz = _finite_float(m_entry.get("frequency_ghz"))
+                        if f_hz is None and f_ghz is not None:
+                            f_hz = f_ghz * 1.0e9
+                        if f_ghz is None and f_hz is not None:
+                            f_ghz = f_hz * 1.0e-9
+                        norm_m = dict(m_entry)
+                        if f_hz is not None:
+                            norm_m["frequency_hz"] = f_hz
+                            norm_m["frequency_ghz"] = f_ghz
+                            freqs_hz.append(f_hz)
+                        modes.append(norm_m)
+                k_samples = sp_doc.get("k_samples") or sp_doc.get("samples")
+                if isinstance(k_samples, list) and not modes:
+                    for ks in k_samples:
+                        if isinstance(ks, Mapping) and isinstance(ks.get("modes"), list):
+                            for m_entry in ks["modes"]:
+                                if isinstance(m_entry, Mapping):
+                                    f_hz = _finite_float(m_entry.get("frequency_hz"))
+                                    if f_hz is not None:
+                                        freqs_hz.append(f_hz)
+                                        modes.append(
+                                            {**dict(m_entry), "frequency_hz": f_hz, "frequency_ghz": f_hz * 1.0e-9}
+                                        )
+
+            # FrequencyResponse magnetic_response_sweep.v2.json / v1.json
+            if canonical_kind == "frequency_response" and not modes:
+                for rel_resp in (
+                    "response/magnetic_response_sweep.v2.json",
+                    "response/magnetic_response_sweep.v1.json",
+                ):
+                    swp = _read_json_dict(r / rel_resp)
+                    if swp is not None and isinstance(swp.get("points"), list):
+                        pts = [p for p in swp["points"] if isinstance(p, Mapping)]
+                        extra_meta["response_points"] = pts
+                        best_pt: Mapping[str, Any] | None = None
+                        best_amp = -1.0
+                        for pt in pts:
+                            fh = _finite_float(pt.get("frequency_hz"))
+                            amp = (
+                                _finite_float(pt.get("power_absorption"))
+                                or _finite_float(pt.get("max_amplitude"))
+                                or _finite_float(pt.get("amplitude"))
+                                or 0.0
+                            )
+                            if fh is not None:
+                                freqs_hz.append(fh)
+                                if amp > best_amp:
+                                    best_amp = amp
+                                    best_pt = pt
+                        if best_pt is not None:
+                            pk_hz = _finite_float(best_pt.get("frequency_hz"))
+                            if pk_hz is not None:
+                                modes.append(
+                                    {
+                                        "mode_index": 0,
+                                        "frequency_hz": pk_hz,
+                                        "frequency_ghz": pk_hz * 1.0e-9,
+                                        "peak_amplitude": best_amp,
+                                    }
+                                )
+                        break
+
+            # NonlinearDispersion orbit manifest
+            if canonical_kind == "nonlinear_dispersion" and not freqs_hz:
+                for cand_manifest in (
+                    r / "results.zarr" / "stages" / "stage_0000_orbit" / "manifest.json",
+                    *sorted(r.glob("results.zarr/stages/*/manifest.json")),
+                ):
+                    orb_man = _read_json_dict(cand_manifest)
+                    prov_orb = orb_man.get("provenance") if isinstance(orb_man, Mapping) else None
+                    if isinstance(prov_orb, Mapping):
+                        omega = _finite_float(prov_orb.get("angular_frequency_rad_s"))
+                        act = _finite_float(prov_orb.get("action_j_s"))
+                        if omega is not None:
+                            f_hz = abs(omega) / (2.0 * math.pi)
+                            freqs_hz.append(f_hz)
+                            modes.append(
+                                {
+                                    "mode_index": 0,
+                                    "frequency_hz": f_hz,
+                                    "frequency_ghz": f_hz * 1.0e-9,
+                                    "angular_frequency_rad_s": omega,
+                                    **({"action_j_s": act} if act is not None else {}),
+                                }
+                            )
+                            extra_meta["angular_frequency_rad_s"] = omega
+                            if act is not None:
+                                extra_meta["action_j_s"] = act
+                                summary_obs["orbit_action_j_s"] = act
+                            break
+
+            # FloquetStability manifest.json + spectra.jsonl
+            if canonical_kind == "floquet_stability" and "floquet_samples" not in extra_meta:
+                for sub_dir in (r, r / "floquet_stability"):
+                    fl_man = _read_json_dict(sub_dir / "manifest.json")
+                    jsonl_path = sub_dir / "spectra.jsonl"
+                    if jsonl_path.is_file() and not jsonl_path.is_symlink():
+                        fl_rows: list[dict[str, Any]] = []
+                        max_mod = 0.0
+                        for raw_line in jsonl_path.read_text(encoding="utf-8").splitlines():
+                            line = raw_line.strip()
+                            if not line:
+                                continue
+                            try:
+                                parsed_row = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if isinstance(parsed_row, dict):
+                                fl_rows.append(parsed_row)
+                                mod_v = _finite_float(parsed_row.get("max_multiplier_modulus"))
+                                if mod_v is not None and mod_v > max_mod:
+                                    max_mod = mod_v
+                                fh = _finite_float(parsed_row.get("frequency_hz"))
+                                if fh is not None:
+                                    freqs_hz.append(fh)
+                                    modes.append(
+                                        {
+                                            "mode_index": len(modes),
+                                            "frequency_hz": fh,
+                                            "frequency_ghz": fh * 1.0e-9,
+                                            **(
+                                                {"max_multiplier_modulus": mod_v}
+                                                if mod_v is not None
+                                                else {}
+                                            ),
+                                        }
+                                    )
+                        extra_meta["floquet_manifest"] = fl_man
+                        extra_meta["floquet_samples"] = fl_rows
+                        if fl_rows:
+                            extra_meta["floquet_max_multiplier_modulus"] = max_mod
+                            summary_obs["floquet_max_multiplier_modulus"] = max_mod
+                        break
+
+        freqs_ghz = [f * 1.0e-9 for f in freqs_hz]
+        spec_payload: dict[str, Any] = {
+            "schema_version": "fullmagvalid.spectrum.v1",
+            "study_kind": canonical_kind,
+            "mode_count": len(modes),
+            "modes": modes,
+            "frequencies_hz": freqs_hz,
+            "frequencies_ghz": freqs_ghz,
+            **extra_meta,
+        }
+        summary_obs["spectrum_mode_count"] = len(modes)
+        if modes and _finite_float(modes[0].get("frequency_hz")) is not None:
+            f0_hz = float(modes[0]["frequency_hz"])
+            summary_obs["fundamental_frequency_hz"] = f0_hz
+            summary_obs["fundamental_frequency_ghz"] = f0_hz * 1.0e-9
+        elif freqs_hz:
+            summary_obs["fundamental_frequency_hz"] = freqs_hz[0]
+            summary_obs["fundamental_frequency_ghz"] = freqs_hz[0] * 1.0e-9
+        _write_canonical_family_artifact("spectrum.json", spec_payload, stage_path, top_path)
+        return summary_obs
+
+    # 3. FieldOnly & AntennaFieldSolve -> field_solve.json
+    if canonical_kind in ("field_only", "antenna_field_solve"):
+        manifests: list[dict[str, Any]] = []
+        artifact_layout: dict[str, Any] | None = None
+        for r in roots:
+            meta_doc = _read_json_dict(r / "metadata.json")
+            if isinstance(meta_doc, Mapping) and isinstance(meta_doc.get("artifact_layout"), Mapping) and artifact_layout is None:
+                artifact_layout = dict(meta_doc["artifact_layout"])
+            ant_root = r / "antenna" / "field_solutions"
+            if ant_root.is_dir() and not ant_root.is_symlink():
+                for mf_path in sorted(ant_root.glob("*/manifest.v*.json")):
+                    if mf_path.is_file() and not mf_path.is_symlink():
+                        mf_doc = _read_json_dict(mf_path)
+                        if mf_doc is not None:
+                            manifests.append(mf_doc)
+            existing_fs = _read_json_dict(r / "field_solve.json")
+            if existing_fs is not None and existing_fs.get("schema_version") != "fullmagvalid.field_solve.v1":
+                manifests.append(existing_fs)
+
+        max_h_vals = [
+            v
+            for m in manifests
+            for v in (_finite_float(m.get("max_h_a_per_m")), _finite_float(m.get("max_field_a_per_m")))
+            if v is not None
+        ]
+        fs_payload: dict[str, Any] = {
+            "schema_version": "fullmagvalid.field_solve.v1",
+            "study_kind": canonical_kind,
+            "solution_count": len(manifests),
+            "solutions": manifests,
+            **({"artifact_layout": artifact_layout} if artifact_layout is not None else {}),
+        }
+        if max_h_vals:
+            fs_payload["max_h_a_per_m"] = max(max_h_vals)
+            summary_obs["max_h_a_per_m"] = max(max_h_vals)
+        summary_obs["field_solution_count"] = len(manifests)
+        _write_canonical_family_artifact("field_solve.json", fs_payload, stage_path, top_path)
+        return summary_obs
+
+    # 4. IvSweep, BiasCurrentSweep, RfFrequencySweep -> transport_sweep.json
+    if canonical_kind in ("iv_sweep", "bias_current_sweep", "rf_frequency_sweep"):
+        sweep_manifest: dict[str, Any] | None = None
+        points_list: list[dict[str, Any]] = []
+        pts_candidates = (
+            "iv_sweep_points.json",
+            "bias_current_sweep_points.json",
+            "spin_diode_sweep_points.json",
+            "rf_frequency_sweep_points.json",
+        )
+        for r in roots:
+            if sweep_manifest is None:
+                sweep_manifest = _read_json_dict(r / "mtj_sweep_manifest.v1.json")
+            if not points_list:
+                if isinstance(sweep_manifest, Mapping) and isinstance(sweep_manifest.get("points_json"), str):
+                    raw_p = _read_json_any(r / sweep_manifest["points_json"])
+                    if isinstance(raw_p, list):
+                        points_list = [p for p in raw_p if isinstance(p, Mapping)]
+                if not points_list:
+                    for cand_name in pts_candidates:
+                        raw_p = _read_json_any(r / cand_name)
+                        if isinstance(raw_p, list):
+                            points_list = [p for p in raw_p if isinstance(p, Mapping)]
+                            break
+
+        resistances = [
+            v for p in points_list for v in (_finite_float(p.get("mtj_resistance_ohm")),) if v is not None
+        ]
+        tmrs = [v for p in points_list for v in (_finite_float(p.get("mtj_tmr")),) if v is not None]
+        breakdowns = [
+            v for p in points_list for v in (_finite_float(p.get("mtj_breakdown_ratio")),) if v is not None
+        ]
+        if isinstance(sweep_manifest, Mapping):
+            mb = _finite_float(sweep_manifest.get("max_breakdown_ratio"))
+            if mb is not None:
+                breakdowns.append(mb)
+
+        ts_payload: dict[str, Any] = {
+            "schema_version": "fullmagvalid.transport_sweep.v1",
+            "study_kind": canonical_kind,
+            "point_count": len(points_list),
+            "points": points_list,
+            **({"manifest": sweep_manifest} if sweep_manifest is not None else {}),
+        }
+        summary_obs["sweep_point_count"] = len(points_list)
+        if resistances:
+            ts_payload["r_min_ohm"] = min(resistances)
+            ts_payload["r_max_ohm"] = max(resistances)
+            summary_obs["r_min_ohm"] = min(resistances)
+            summary_obs["r_max_ohm"] = max(resistances)
+        if tmrs:
+            ts_payload["tmr_max"] = max(tmrs)
+            summary_obs["tmr_max"] = max(tmrs)
+        if breakdowns:
+            ts_payload["max_breakdown_ratio"] = max(breakdowns)
+            summary_obs["max_breakdown_ratio"] = max(breakdowns)
+        if canonical_kind == "bias_current_sweep":
+            prf = [v for p in points_list for v in (_finite_float(p.get("p_rf_w")),) if v is not None]
+            fpk = [v for p in points_list for v in (_finite_float(p.get("f_peak_hz")),) if v is not None and v > 0.0]
+            if prf:
+                ts_payload["max_p_rf_w"] = max(prf)
+                summary_obs["max_p_rf_w"] = max(prf)
+            if fpk:
+                ts_payload["peak_frequency_hz"] = fpk[0]
+                summary_obs["peak_frequency_hz"] = fpk[0]
+        if canonical_kind == "rf_frequency_sweep":
+            vrect = [
+                (abs(v), v, _finite_float(p.get("frequency_hz")))
+                for p in points_list
+                for v in (_finite_float(p.get("spin_diode_rectified_voltage_v")),)
+                if v is not None
+            ]
+            if vrect:
+                best = max(vrect, key=lambda t: t[0])
+                ts_payload["peak_rectified_voltage_v"] = best[1]
+                summary_obs["peak_rectified_voltage_v"] = best[1]
+                if best[2] is not None:
+                    ts_payload["resonance_frequency_hz"] = best[2]
+                    summary_obs["resonance_frequency_hz"] = best[2]
+
+        _write_canonical_family_artifact("transport_sweep.json", ts_payload, stage_path, top_path)
+        return summary_obs
+
+    return summary_obs
 
 
 def _resolve_fullmag_bin() -> str | None:
@@ -2705,7 +4084,8 @@ def execute_captured_study(
     target_dir = Path(out_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    require_ratio = os.environ.get("FULLMAGVALID_ENERGY_RATIO") == "1"
+    energy_cons_spec = _resolve_energy_conservation_spec(explicit_req)
+    require_ratio = os.environ.get("FULLMAGVALID_ENERGY_RATIO") == "1" and energy_cons_spec is None
     runnable_stages: list[tuple[str, Any, float | None, bool]] = []
     for idx, st in enumerate(captured_stages, start=1):
         action = getattr(st, "action", None)
@@ -2737,7 +4117,8 @@ def execute_captured_study(
         )
 
     if not runnable_stages and workspace_problem is not None:
-        runnable_stages.append(("stage_1", workspace_problem, None, False))
+        fallback_until = _positive_finite_float(script_globals.get("DEFAULT_UNTIL"))
+        runnable_stages.append(("stage_1", workspace_problem, fallback_until, False))
 
     if not runnable_stages:
         raise RuntimeError(
@@ -2751,16 +4132,26 @@ def execute_captured_study(
 
     fidelity_checks: list[dict[str, Any]] = []
     stage_results: list[dict[str, Any]] = []
+    family_observables: dict[str, Any] = {}
     x_t: list[float] = []
     e_total_vals: list[float | None] = []
     e_ani_vals: list[float | None] = []
     e_ex_vals: list[float | None] = []
     e_demag_vals: list[float | None] = []
     e_ext_vals: list[float | None] = []
+    e_dmi_vals: list[float | None] = []
+    e_rotated_dmi_vals: list[float | None] = []
     mx_vals: list[float | None] = []
     my_vals: list[float | None] = []
     mz_vals: list[float | None] = []
     m_norm_vals: list[float | None] = []
+    max_dm_dt_vals: list[float | None] = []
+    max_torque_t_vals: list[float | None] = []
+    max_torque_apm_vals: list[float | None] = []
+    max_h_eff_vals: list[float | None] = []
+    max_h_demag_vals: list[float | None] = []
+    poisson_iters_vals: list[float | None] = []
+    poisson_res_vals: list[float | None] = []
     t_offset_s = 0.0
     prev_final_m: Any = None
     last_native_prov: dict[str, Any] = {}
@@ -2794,6 +4185,7 @@ def execute_captured_study(
         req_mode_for_stage = _enum_lower(explicit_req.get("execution_mode")) or authored_mode
 
         stage_out_dir = target_dir / stage_id
+        stage_canonical_kind = _extract_canonical_study_kind(problem)
         until_s = _resolve_stage_until_seconds(problem, raw_until_s)
         fullmag_bin = _resolve_fullmag_bin()
         problem_cls = getattr(fm_module, "Problem", None)
@@ -2813,9 +4205,7 @@ def execute_captured_study(
                 stage_id=stage_id,
             )
         else:
-            run_kwargs: dict[str, Any] = {"output_dir": str(stage_out_dir)}
-            if until_s is not None:
-                run_kwargs["until"] = until_s
+            run_kwargs: dict[str, Any] = {"output_dir": str(stage_out_dir), "until": until_s}
 
             sim_cls = getattr(fm_module, "Simulation", None)
             if sim_cls is None:
@@ -2824,7 +4214,7 @@ def execute_captured_study(
 
         status_str = _enum_lower(getattr(res, "status", None))
         steps = list(getattr(res, "steps", ()) or ())
-        if status_str != "completed" or not steps:
+        if status_str != "completed" or (stage_canonical_kind == "time_evolution" and not steps):
             notes = "; ".join(str(n) for n in getattr(res, "notes", ()) or ())
             raise RuntimeError(
                 f"Fullmag native solver runtime unavailable for stage '{stage_id}' "
@@ -2835,7 +4225,7 @@ def execute_captured_study(
         native_prov = _read_native_stage_provenance(
             res,
             stage_out_dir,
-            energy_steps=steps if require_ratio else None,
+            energy_steps=steps if (require_ratio or energy_cons_spec is not None) else None,
             requested_mode=req_mode_for_stage,
         )
         if native_prov.get("initial_sample") is not None:
@@ -2888,6 +4278,17 @@ def execute_captured_study(
                     f"allocated={allocated_gpu!r}, confirmed={native_prov['gpu_uuid']!r}."
                 )
 
+        effective_stage_out = Path(getattr(res, "output_dir", None) or stage_out_dir)
+        resolved_stage_kind = _extract_canonical_study_kind(problem, native_prov)
+        if resolved_stage_kind in _NON_TIME_STUDY_KINDS and resolved_stage_kind != "relaxation":
+            extracted_obs = _extract_study_family_artifacts(
+                resolved_stage_kind,
+                effective_stage_out,
+                res,
+                target_dir=target_dir,
+            )
+            family_observables.update(extracted_obs)
+
         stage_results.append(
             {
                 "stage_id": stage_id,
@@ -2899,7 +4300,7 @@ def execute_captured_study(
                 "expected_disc": expected_disc,
                 "expected_dev": expected_dev,
                 "explicit_m_reset": has_explicit_m_reset,
-                "output_dir": Path(getattr(res, "output_dir", None) or stage_out_dir),
+                "output_dir": effective_stage_out,
             }
         )
         prev_final_m = getattr(res, "final_magnetization", None)
@@ -2921,14 +4322,25 @@ def execute_captured_study(
             ex = _extract_attr_float(st, "e_ex", "E_ex", "e_exch")
             ed = _extract_attr_float(st, "e_demag", "E_demag")
             ez = _extract_attr_float(st, "e_ext", "E_ext", "e_zeeman", "E_zeeman")
+            edmi = _extract_attr_float(st, "e_dmi", "E_dmi")
+            erot_dmi = _extract_attr_float(st, "e_rotated_dmi", "E_rotated_dmi")
             mx = _extract_attr_float(st, "mx")
             my = _extract_attr_float(st, "my")
             mz = _extract_attr_float(st, "mz")
+            dmdt = _extract_attr_float(st, "max_dm_dt")
+            torq_t = _extract_attr_float(st, "max_torque_T", "max_torque_t")
+            torq_apm = _extract_attr_float(st, "max_torque_Apm", "max_torque_apm")
+            heff_max = _extract_attr_float(st, "max_h_eff")
+            hdem_max = _extract_attr_float(st, "max_h_demag")
+            p_iters = _extract_attr_float(st, "poisson_iterations")
+            p_res = _extract_attr_float(st, "poisson_final_residual")
             e_total_vals.append(et)
             e_ani_vals.append(ea)
             e_ex_vals.append(ex)
             e_demag_vals.append(ed)
             e_ext_vals.append(ez)
+            e_dmi_vals.append(edmi)
+            e_rotated_dmi_vals.append(erot_dmi)
             mx_vals.append(mx)
             my_vals.append(my)
             mz_vals.append(mz)
@@ -2936,6 +4348,13 @@ def execute_captured_study(
                 m_norm_vals.append(math.sqrt(mx * mx + my * my + mz * mz))
             else:
                 m_norm_vals.append(None)
+            max_dm_dt_vals.append(dmdt)
+            max_torque_t_vals.append(torq_t)
+            max_torque_apm_vals.append(torq_apm)
+            max_h_eff_vals.append(heff_max)
+            max_h_demag_vals.append(hdem_max)
+            poisson_iters_vals.append(p_iters)
+            poisson_res_vals.append(p_res)
 
         if until_s is not None and math.isfinite(until_s) and until_s > 0.0:
             t_offset_s += until_s
@@ -2945,23 +4364,38 @@ def execute_captured_study(
                 t_offset_s += t_end
 
     final_steps = stage_results[-1]["steps"]
-    final_step = final_steps[-1]
+    final_step = final_steps[-1] if final_steps else None
     observables: dict[str, Any] = {
         "stages_executed": len(stage_results),
+        **family_observables,
     }
-    for key, attr_names in (
-        ("mx_final", ("mx",)),
-        ("my_final", ("my",)),
-        ("mz_final", ("mz",)),
-        ("e_total_final", ("e_total", "E_total")),
-        ("e_ani_final", ("e_ani", "E_ani", "e_anis")),
-        ("e_ex_final", ("e_ex", "E_ex", "e_exch")),
-        ("e_demag_final", ("e_demag", "E_demag")),
-        ("e_ext_final", ("e_ext", "E_ext", "e_zeeman", "E_zeeman")),
-    ):
-        val = _extract_attr_float(final_step, *attr_names)
-        if val is not None:
-            observables[key] = val
+    if final_step is not None:
+        for key, attr_names in (
+            ("mx_final", ("mx",)),
+            ("my_final", ("my",)),
+            ("mz_final", ("mz",)),
+            ("e_total_final", ("e_total", "E_total")),
+            ("e_ani_final", ("e_ani", "E_ani", "e_anis")),
+            ("e_ex_final", ("e_ex", "E_ex", "e_exch")),
+            ("e_demag_final", ("e_demag", "E_demag")),
+            ("e_ext_final", ("e_ext", "E_ext", "e_zeeman", "E_zeeman")),
+            ("e_dmi_final", ("e_dmi", "E_dmi")),
+            ("e_rotated_dmi_final", ("e_rotated_dmi", "E_rotated_dmi")),
+            ("max_dm_dt_final", ("max_dm_dt",)),
+            ("max_torque_T_final", ("max_torque_T", "max_torque_t")),
+            ("max_torque_Apm_final", ("max_torque_Apm", "max_torque_apm")),
+            ("max_h_eff_final", ("max_h_eff",)),
+            ("max_h_demag_final", ("max_h_demag",)),
+            ("poisson_final_residual_final", ("poisson_final_residual",)),
+            ("poisson_final_residual", ("poisson_final_residual",)),
+        ):
+            val = _extract_attr_float(final_step, *attr_names)
+            if val is not None:
+                observables[key] = val
+        p_it_val = _extract_attr_float(final_step, "poisson_iterations")
+        if p_it_val is not None:
+            observables["poisson_iterations_final"] = int(round(p_it_val))
+            observables["poisson_iterations"] = int(round(p_it_val))
 
     # Native step components use the moment measure Ms dV (note 0910). The
     # reduced field alone cannot reconstruct material weights or FEM nodal volumes.
@@ -2971,7 +4405,11 @@ def execute_captured_study(
     source = "final_magnetization" if stats is not None else None
     zarr_path = None
     if stats is None and not has_step_m:
-        found = _read_zarr_final_magnetization(Path(final_stage_rec["output_dir"]), final_step=final_step)
+        found = _read_zarr_final_magnetization(
+            Path(final_stage_rec["output_dir"]),
+            final_step=final_step,
+            allow_terminal_without_step=(not final_steps),
+        )
         if found is not None:
             stats, zarr_path = found
             source = "zarr"
@@ -2990,6 +4428,77 @@ def execute_captured_study(
             summary["field_frame"] = "matched_terminal_step" if "step" in stats else "last_stored_frame"
         if zarr_path is not None:
             summary["zarr_path"] = zarr_path
+
+    # Heterogeneous Ms dual averaging (volume-weighted vs moment-weighted) & MuMax3 ambiguity guard
+    mumax_req_fields = _extract_mumax3_parity_requested_fields(explicit_req, script_path)
+    hetero_regions = _reconstruct_heterogeneous_ms_regions(final_stage_rec, final_step)
+    if hetero_regions is not None:
+        reg_vols, reg_ms, reg_m = hetero_regions
+        dual_obs, dual_checks = compute_magnetization_averages(
+            region_volumes=reg_vols,
+            region_ms=reg_ms,
+            region_mean_m=reg_m,
+            requested_fields=mumax_req_fields,
+            oracle_mumax3=True,
+        )
+        observables.update(dual_obs)
+        summary.update(dual_obs, heterogeneous_ms=True)
+        fidelity_checks.extend(dual_checks)
+    elif mumax_req_fields:
+        # Fail closed on ambiguous mx_final/my_final/mz_final MuMax3 parity even when no spatial field was saved
+        prov_fin = final_stage_rec.get("provenance") if isinstance(final_stage_rec.get("provenance"), Mapping) else {}
+        bplan_fin = prov_fin.get("backend_plan") if isinstance(prov_fin, Mapping) else None
+        detected_ms: list[float] = []
+        if isinstance(bplan_fin, Mapping):
+            mat_f = bplan_fin.get("material")
+            if isinstance(mat_f, Mapping):
+                if isinstance(mat_f.get("ms_field"), list):
+                    detected_ms.extend(v for x in mat_f["ms_field"] for v in (_positive_finite_float(x),) if v is not None)
+                else:
+                    s_ms = _positive_finite_float(mat_f.get("saturation_magnetisation", mat_f.get("Ms")))
+                    if s_ms is not None:
+                        detected_ms.append(s_ms)
+            if isinstance(bplan_fin.get("ms_element_field"), list):
+                detected_ms.extend(v for x in bplan_fin["ms_element_field"] for v in (_positive_finite_float(x),) if v is not None)
+            for lkey in ("region_materials", "layers"):
+                if isinstance(bplan_fin.get(lkey), list):
+                    for item in bplan_fin[lkey]:
+                        if isinstance(item, Mapping):
+                            im = item.get("material", item)
+                            if isinstance(im, Mapping):
+                                pv = _positive_finite_float(im.get("saturation_magnetisation", im.get("Ms")))
+                                if pv is not None:
+                                    detected_ms.append(pv)
+        for mag in getattr(final_stage_rec.get("problem"), "magnets", ()) or ():
+            mat_o = getattr(mag, "material", None)
+            pv = _positive_finite_float(getattr(mat_o, "Ms", None))
+            if pv is not None:
+                detected_ms.append(pv)
+            ms_fld_o = getattr(mat_o, "Ms_field", None)
+            if isinstance(ms_fld_o, (list, tuple)):
+                detected_ms.extend(v for x in ms_fld_o for v in (_positive_finite_float(x),) if v is not None)
+        if detected_ms and (max(detected_ms) - min(detected_ms)) > 1.0e-9 * max(detected_ms):
+            ambig = sorted(
+                {str(f).strip() for f in mumax_req_fields if str(f).strip() in _AMBIGUOUS_MUMAX3_MAGNETIZATION_FIELDS}
+            )
+            if ambig:
+                record_fidelity_check(
+                    fidelity_checks,
+                    check_id="HETEROGENEOUS_MS_AVERAGING_AMBIGUITY",
+                    label="Unambiguous magnetization weighting for heterogeneous Ms vs MuMax3",
+                    expected=(
+                        "mx_volume_weighted/my_volume_weighted/mz_volume_weighted (MuMax3 m.Average()) "
+                        "or mx_moment_weighted/my_moment_weighted/mz_moment_weighted (Fullmag Ms dV)"
+                    ),
+                    observed={
+                        "ambiguous_fields": ambig,
+                        "ms_min_a_per_m": min(detected_ms),
+                        "ms_max_a_per_m": max(detected_ms),
+                    },
+                    passed=False,
+                    severity="error",
+                )
+
     (target_dir / "final_m_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     channels: dict[str, dict[str, Any]] = {}
@@ -2999,10 +4508,19 @@ def execute_captured_study(
         ("e_ex", "J", e_ex_vals),
         ("e_demag", "J", e_demag_vals),
         ("e_ext", "J", e_ext_vals),
+        ("e_dmi", "J", e_dmi_vals),
+        ("e_rotated_dmi", "J", e_rotated_dmi_vals),
         ("mx", "1", mx_vals),
         ("my", "1", my_vals),
         ("mz", "1", mz_vals),
         ("m_norm", "1", m_norm_vals),
+        ("max_dm_dt", "1/s", max_dm_dt_vals),
+        ("max_torque_T", "T", max_torque_t_vals),
+        ("max_torque_Apm", "A/m", max_torque_apm_vals),
+        ("max_h_eff", "A/m", max_h_eff_vals),
+        ("max_h_demag", "A/m", max_h_demag_vals),
+        ("poisson_iterations", "1", poisson_iters_vals),
+        ("poisson_final_residual", "1", poisson_res_vals),
     ):
         if vals and all(v is not None and math.isfinite(v) for v in vals):
             channels[ch_name] = {
@@ -3024,6 +4542,86 @@ def execute_captured_study(
     if require_ratio:
         energy_evidence = _anisenergy_evidence(
             stage_results, boundaries, fidelity_checks, len(captured_stages), explicit_req,
+        )
+
+    # Parametric autonomous conservative LLG energy conservation across all 4 lanes (including FEM)
+    damped_ref_delta_e: float | None = None
+    for st_rec, bnd in zip(stage_results, boundaries):
+        e0 = _finite_float(bnd["start"]["e_total"]) if isinstance(bnd.get("start"), Mapping) else None
+        e1 = _finite_float(bnd["end"]["e_total"]) if isinstance(bnd.get("end"), Mapping) else None
+        if e0 is None or e1 is None or len(st_rec["steps"]) < 2:
+            continue
+        st_model, st_ms_max, st_v_mag = _extract_stage_conservative_model_and_scales(st_rec)
+        if energy_cons_spec is not None:
+            st_ms_max = _positive_finite_float(energy_cons_spec.get("ms_max_a_per_m")) or st_ms_max
+            st_v_mag = _positive_finite_float(energy_cons_spec.get("v_mag_m3")) or st_v_mag
+        if (
+            st_model["alpha"] > 0.0
+            and st_model["temperature_K"] == 0.0
+            and not st_model["time_dependent_drive"]
+            and not st_model["spin_driven"]
+            and (e1 - e0) < 0.0
+        ):
+            damped_ref_delta_e = e1 - e0
+            continue
+        ev_cons = extract_parametric_energy_conservation(
+            stage_model=st_model,
+            e_start=e0,
+            e_end=e1,
+            ms_max=st_ms_max,
+            v_mag=st_v_mag,
+            precision=str(st_rec["provenance"].get("precision") or "double"),
+            damped_delta_e=damped_ref_delta_e if energy_cons_spec is not None else None,
+            max_relative_drift=(
+                _finite_float(energy_cons_spec.get("max_relative_drift"))
+                if energy_cons_spec is not None
+                else None
+            ),
+            max_energy_ratio_R=(
+                _finite_float(energy_cons_spec.get("max_energy_ratio_R"))
+                if energy_cons_spec is not None
+                else None
+            ),
+        )
+        if ev_cons["applicable"]:
+            observables["energy_drift_abs"] = ev_cons["energy_drift_abs"]
+            observables["energy_drift_rel"] = ev_cons["energy_drift_rel"]
+            observables["energy_scale_j"] = ev_cons["energy_scale_j"]
+            if energy_cons_spec is not None and "energy_ratio_R" in ev_cons and ev_cons["passed"]:
+                observables["energy_ratio_R"] = ev_cons["energy_ratio_R"]
+        if energy_cons_spec is not None:
+            record_fidelity_check(
+                fidelity_checks,
+                check_id=PARAMETRIC_ENERGY_CONSERVATION_CERTIFICATE,
+                label=f"Stage {st_rec['stage_id']} parametric autonomous energy conservation",
+                expected={
+                    "applicable": True,
+                    **(
+                        {"max_relative_drift": energy_cons_spec.get("max_relative_drift")}
+                        if energy_cons_spec.get("max_relative_drift") is not None
+                        else {}
+                    ),
+                    **(
+                        {"max_energy_ratio_R": energy_cons_spec.get("max_energy_ratio_R")}
+                        if energy_cons_spec.get("max_energy_ratio_R") is not None
+                        else {}
+                    ),
+                },
+                observed=ev_cons,
+                passed=bool(ev_cons["passed"]),
+                severity="error",
+            )
+    if energy_cons_spec is not None and not any(
+        c.get("check_id") == PARAMETRIC_ENERGY_CONSERVATION_CERTIFICATE for c in fidelity_checks
+    ):
+        record_fidelity_check(
+            fidelity_checks,
+            check_id=PARAMETRIC_ENERGY_CONSERVATION_CERTIFICATE,
+            label="Parametric autonomous energy conservation stage presence",
+            expected=">= 1 autonomous conservative TimeEvolution stage (alpha=0, T=0, >= 2 samples)",
+            observed=0,
+            passed=False,
+            severity="error",
         )
 
     # Optional clean post-processing hook in scenario.py or companion observables.py:
