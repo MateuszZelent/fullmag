@@ -1,0 +1,27 @@
+{
+  "schema_version": "fullmagvalid.reference.v1",
+  "source": "NIST muMAG Standard Problem #4 Field 1 (-24.6, 4.3, 0.0) mT (Donahue & Porter OOMMF stdprob4a.odt)",
+  "dimensions_m": [5.0e-7, 1.25e-7, 3.0e-9],
+  "ms_a_per_m": 800000.0,
+  "aex_j_per_m": 1.3e-11,
+  "alpha": 0.02,
+  "field1_t": [-0.0246, 0.0043, 0.0],
+  "t_mx_zero_s": 1.3841947434177254e-10,
+  "my_at_mx_zero": 0.731498893550219,
+  "s_state_mx": 0.9665844015652221,
+  "s_state_my": 0.12599483782127918,
+  "s_state_mz": 0.0,
+  "s_state_e_total_j": 6.261341e-19,
+  "units": {
+    "ms_a_per_m": "A/m",
+    "aex_j_per_m": "J/m",
+    "alpha": "1",
+    "field1_t": "T",
+    "t_mx_zero_s": "s",
+    "my_at_mx_zero": "1",
+    "s_state_mx": "1",
+    "s_state_my": "1",
+    "s_state_mz": "1",
+    "s_state_e_total_j": "J"
+  }
+}

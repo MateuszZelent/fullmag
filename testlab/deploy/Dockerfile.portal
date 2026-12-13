@@ -49,6 +49,7 @@ RUN npm run typecheck && npm test
 # Keep the real API and dependencies cached across web-only iterations.
 FROM dependencies AS browser-server
 COPY workers/common ./workers/common
+COPY workers/solver/python/mx3 ./workers/solver/python/mx3
 COPY portal/orchestration ./portal/orchestration
 COPY portal/verification ./portal/verification
 COPY portal/api ./portal/api
@@ -82,7 +83,10 @@ ENV NODE_ENV=production \
     TESTLAB_ARTIFACTS_DIR=/var/lib/testlab/artifacts \
     TESTLAB_WEB_DIST_DIR=/app/portal/web/dist
 
-RUN mkdir -p /var/lib/testlab/db /var/lib/testlab/artifacts \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /var/lib/testlab/db /var/lib/testlab/artifacts \
     && chown -R node:node /var/lib/testlab
 
 COPY --from=builder /app/package.json ./package.json
@@ -98,6 +102,7 @@ COPY --from=builder /app/portal/orchestration/package.json ./portal/orchestratio
 COPY --from=builder /app/portal/orchestration/dist ./portal/orchestration/dist
 COPY --from=builder /app/workers/common/package.json ./workers/common/package.json
 COPY --from=builder /app/workers/common/dist ./workers/common/dist
+COPY --from=builder /app/workers/solver/python/mx3 ./workers/solver/python/mx3
 COPY --from=builder /app/portal/api/package.json ./portal/api/package.json
 COPY --from=builder /app/portal/api/dist ./portal/api/dist
 COPY --from=builder /app/authoring/cli/package.json ./authoring/cli/package.json

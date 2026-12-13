@@ -15,7 +15,7 @@
  *   `build_up` = K) so `cleanup` and `fast_rpc` (`git_diff_files`, `translate_mx3`) never block behind
  *   long `docker_dev.py up` builds.
  */
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import os from "node:os";
@@ -659,7 +659,7 @@ async function checkLocalFullmagReady(port, fetchImpl = globalThis.fetch) {
   }
 }
 
-const EXEC_SOLVER_STAGE_SCRIPT = `
+export const EXEC_SOLVER_STAGE_SCRIPT = `
 import base64, json, pathlib, sys
 root = pathlib.Path(sys.argv[1]).resolve()
 payload = json.loads(sys.stdin.read())
@@ -679,7 +679,7 @@ for item in payload.get("files", []):
 (root / "temp").mkdir(parents=True, exist_ok=True)
 `.trim();
 
-const EXEC_SOLVER_COLLECT_SCRIPT = `
+export const EXEC_SOLVER_COLLECT_SCRIPT = `
 import base64, json, pathlib, sys
 root = pathlib.Path(sys.argv[1]).resolve()
 out_dir = (root / "output").resolve()
@@ -692,8 +692,10 @@ if rusage_path.is_file():
         rusage = None
 files = []
 total_bytes = 0
-max_total = 8 * 1024 * 1024
+max_total = 9 * 1024 * 1024
 max_single = 2 * 1024 * 1024
+max_archive_single = 8 * 1024 * 1024
+deferred_archives = []
 if out_dir.is_dir():
     for p in sorted(out_dir.rglob("*")):
         if p.is_symlink() or not p.is_file():
@@ -702,6 +704,9 @@ if out_dir.is_dir():
         parts = rel.split("/")
         if any(part.endswith(".zarr") for part in parts):
             continue
+        if rel in ("_retained_final_field.tar.zst", "_retained_final_field.tar.gz", "final_field.zarr.tar.zst"):
+            deferred_archives.append((rel, p))
+            continue
         if len(parts) > 1 and p.suffix.lower() not in (".json", ".csv", ".txt", ".log", ".png", ".svg"):
             continue
         try:
@@ -709,6 +714,15 @@ if out_dir.is_dir():
         except Exception:
             continue
         if len(data) > max_single or total_bytes + len(data) > max_total:
+            continue
+        total_bytes += len(data)
+        files.append({"path": rel, "content_base64": base64.b64encode(data).decode("ascii")})
+    for rel, p in deferred_archives:
+        try:
+            data = p.read_bytes()
+        except Exception:
+            continue
+        if len(data) > max_archive_single or total_bytes + len(data) > max_total:
             continue
         total_bytes += len(data)
         files.append({"path": rel, "content_base64": base64.b64encode(data).decode("ascii")})
@@ -992,7 +1006,7 @@ function extractAttemptKey(job) {
   return null;
 }
 
-async function executeFastRpcJob(job, ctx) {
+export async function executeFastRpcJob(job, ctx) {
   const payload = job?.payload && typeof job.payload === "object" ? job.payload : job;
   const rpcKind = String(payload?.rpc_kind ?? job?.rpc_kind ?? "").trim();
   const claimedBy = typeof job?.claimed_by === "string" && job.claimed_by.trim() ? job.claimed_by.trim() : ctx.claimedBy;
@@ -1052,37 +1066,64 @@ async function executeFastRpcJob(job, ctx) {
       };
     } else if (rpcKind === "translate_mx3") {
       const mx3Source = String(payload?.mx3_source ?? "");
-      const pyPath = path.join(ctx.repoDir, "packages", "fullmag-py", "src");
-      const existingPyPath = process.env.PYTHONPATH ? `${pyPath}${path.delimiter}${process.env.PYTHONPATH}` : pyPath;
-      const bridgeRes = await new Promise((resolve) => {
-        const child = spawn("python3", ["-B", "-m", "fullmag.importers.mx3.valid_bridge"], {
-          cwd: ctx.repoDir,
-          env: { ...process.env, PYTHONPATH: existingPyPath, PYTHONUNBUFFERED: "1" },
-          stdio: ["pipe", "pipe", "pipe"],
+      const rawStudyName = payload?.study_name ?? payload?.options?.study_name;
+      const studyName =
+        typeof rawStudyName === "string" && rawStudyName.trim().length > 0
+          ? rawStudyName.trim()
+          : "mx3_import";
+      const importersPath = path.join(ctx.repoDir, "packages", "fullmag-py", "src", "fullmag", "importers");
+      const srcPath = path.join(ctx.repoDir, "packages", "fullmag-py", "src");
+      const standaloneCandidates = [
+        path.join(ctx.repoDir, "testlab", "workers", "solver", "python"),
+        path.join(ctx.repoDir, "workers", "solver", "python"),
+        fileURLToPath(new URL("../../workers/solver/python", import.meta.url)),
+      ];
+      const pyPaths = [];
+      if (existsSync(importersPath)) pyPaths.push(importersPath);
+      if (existsSync(srcPath)) pyPaths.push(srcPath);
+      for (const cand of standaloneCandidates) {
+        if (existsSync(path.join(cand, "mx3", "valid_bridge.py")) && !pyPaths.includes(cand)) {
+          pyPaths.push(cand);
+        }
+      }
+      if (process.env.PYTHONPATH) pyPaths.push(process.env.PYTHONPATH);
+      const pythonPathEnv = pyPaths.join(path.delimiter);
+
+      const runBridgeModule = (moduleName) =>
+        new Promise((resolve) => {
+          const child = execFile(
+            "python3",
+            ["-B", "-m", moduleName, `--study-name=${studyName}`],
+            {
+              cwd: ctx.repoDir,
+              env: {
+                ...process.env,
+                ...(pythonPathEnv ? { PYTHONPATH: pythonPathEnv } : {}),
+                PYTHONUNBUFFERED: "1",
+              },
+              timeout: 12_000,
+              maxBuffer: 4 * 1024 * 1024,
+            },
+            (err, stdout, stderr) => {
+              if (err) {
+                const code = typeof err.code === "number" ? err.code : 1;
+                resolve({
+                  exitCode: code,
+                  stdout: String(stdout || ""),
+                  stderr: String(stderr || err.message || ""),
+                });
+                return;
+              }
+              resolve({ exitCode: 0, stdout: String(stdout || ""), stderr: String(stderr || "") });
+            },
+          );
+          child.stdin?.end(mx3Source, "utf8");
         });
-        let stdout = "";
-        let stderr = "";
-        const timer = setTimeout(() => {
-          child.kill("SIGTERM");
-          setTimeout(() => child.kill("SIGKILL"), 1500).unref?.();
-        }, 14_000);
-        timer.unref?.();
-        child.stdout?.on("data", (c) => {
-          stdout += c.toString("utf8");
-        });
-        child.stderr?.on("data", (c) => {
-          stderr += c.toString("utf8");
-        });
-        child.on("close", (code) => {
-          clearTimeout(timer);
-          resolve({ exitCode: code ?? 1, stdout, stderr });
-        });
-        child.on("error", (err) => {
-          clearTimeout(timer);
-          resolve({ exitCode: 1, stdout, stderr: err.message });
-        });
-        child.stdin?.end(JSON.stringify({ mx3_source: mx3Source, options: payload?.options ?? {} }));
-      });
+
+      let bridgeRes = await runBridgeModule("mx3.valid_bridge");
+      if (bridgeRes.exitCode !== 0 && /No module named/i.test(bridgeRes.stderr)) {
+        bridgeRes = await runBridgeModule("fullmag.importers.mx3.valid_bridge");
+      }
       if (bridgeRes.exitCode !== 0) {
         throw new Error(
           `[FAST_RPC_TRANSLATE_MX3_FAILED] ${(bridgeRes.stderr || bridgeRes.stdout || `exitCode=${bridgeRes.exitCode}`).trim()}`,
