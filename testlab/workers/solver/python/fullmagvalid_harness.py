@@ -4326,8 +4326,12 @@ def _merge_solver_steps_csv(steps: list[SimpleNamespace], solver_steps_path: Pat
             for row in csv.DictReader(handle):
                 if not row:
                     continue
+                step_num = _finite_float((row.get("step") or "").strip())
+                step_idx = int(round(step_num)) if step_num is not None else None
                 acc_raw = str(row.get("accepted") or "").strip().lower()
-                if acc_raw == "false":
+                # write_solver_diagnostics_artifacts emits accepted=false on initial step=0
+                # (step.step > 0) and on duplicate terminal step<=previous observations.
+                if acc_raw == "false" and (step_idx != 0 or 0 in by_step):
                     continue
                 raw_it = (row.get("demag_iterations") or row.get("poisson_iterations") or "").strip()
                 raw_res = (row.get("demag_residual") or row.get("poisson_final_residual") or "").strip()
@@ -4336,16 +4340,18 @@ def _merge_solver_steps_csv(steps: list[SimpleNamespace], solver_steps_path: Pat
                 if it_val is None and res_val is None:
                     continue
                 it_int = int(round(it_val)) if it_val is not None else None
-                step_num = _finite_float((row.get("step") or "").strip())
                 t_num = _finite_float((row.get("t_s") or row.get("time") or "").strip())
-                if step_num is not None:
-                    by_step[int(round(step_num))] = (it_int, res_val)
+                if step_idx is not None:
+                    by_step[step_idx] = (it_int, res_val)
                 if t_num is not None:
                     by_time.append((t_num, it_int, res_val))
     except (OSError, csv.Error):
         return
 
-    for st in steps:
+    if not by_step and not by_time:
+        return
+
+    for idx_s, st in enumerate(steps):
         matched: tuple[int | None, float | None] | None = None
         st_idx = getattr(st, "step", None)
         if isinstance(st_idx, int) and st_idx in by_step:
@@ -4363,6 +4369,13 @@ def _merge_solver_steps_csv(steps: list[SimpleNamespace], solver_steps_path: Pat
                 setattr(st, "poisson_iterations", it_m)
             if res_m is not None and getattr(st, "poisson_final_residual", None) is None:
                 setattr(st, "poisson_final_residual", res_m)
+        elif st_idx == 0 or (idx_s == 0 and st_idx is None and (_extract_attr_float(st, "time", "t") or 0.0) == 0.0):
+            # When solver_steps.csv starts at step=1 while scalars.csv includes initial step=0,
+            # match PyO3 StepStats defaults (poisson_iterations=0, poisson_final_residual=0.0).
+            if getattr(st, "poisson_iterations", None) is None:
+                setattr(st, "poisson_iterations", 0)
+            if getattr(st, "poisson_final_residual", None) is None:
+                setattr(st, "poisson_final_residual", 0.0)
 
 
 def _load_final_magnetization_from_json(m_final_path: Path) -> list[tuple[float, float, float]] | None:

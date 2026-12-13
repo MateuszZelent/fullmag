@@ -1706,12 +1706,13 @@ class StudyFamiliesAndObservablesTests(unittest.TestCase):
 
     def test_fullmag_bin_merges_poisson_diagnostics_from_solver_steps_csv_and_enriches_stage_boundaries(self) -> None:
         this_dir = str(Path(__file__).resolve().parent)
+        repo_root = str(Path(__file__).resolve().parents[4])
         fake_bin = self.root / "fake-fullmag-bin-poisson"
         fake_bin.write_text(
             f"#!{sys.executable}\n"
-            "import hashlib, json, runpy, sys\n"
+            "import hashlib, json, os, runpy, sys\n"
             "from pathlib import Path\n"
-            f"sys.path.insert(0, {this_dir!r})\n"
+            f"sys.path[:0] = [{this_dir!r}, {repo_root!r}]\n"
             "runner_py = Path(sys.argv[1])\n"
             "out_idx = sys.argv.index('--output-dir') + 1\n"
             "out_dir = Path(sys.argv[out_idx]).resolve()\n"
@@ -1719,7 +1720,8 @@ class StudyFamiliesAndObservablesTests(unittest.TestCase):
             "until = ns['DEFAULT_UNTIL']\n"
             "art_dir = out_dir / 'artifacts'\n"
             "art_dir.mkdir(parents=True, exist_ok=True)\n"
-            "run_id = 'run-bin-poisson-1'\n"
+            "omit_step0 = os.environ.get('FAKE_OMIT_SOLVER_STEP0') == '1'\n"
+            "run_id = 'run-bin-poisson-2' if omit_step0 else 'run-bin-poisson-1'\n"
             "meta = {\n"
             "    'status': 'completed',\n"
             "    'study_kind': 'TimeEvolution',\n"
@@ -1746,18 +1748,34 @@ class StudyFamiliesAndObservablesTests(unittest.TestCase):
             "}\n"
             "meta_bytes = json.dumps(meta).encode('utf-8')\n"
             "(art_dir / 'metadata.json').write_bytes(meta_bytes)\n"
-            "(art_dir / 'scalars.csv').write_text(\n"
-            "    'step,time,mx,my,mz,E_total\\n'\n"
-            "    '0,0.0,1.0,0.0,0.0,2.400000e-18\\n'\n"
-            "    f'4,{until},0.8,0.6,0.0,2.400001e-18\\n',\n"
-            "    encoding='utf-8',\n"
-            ")\n"
-            "(art_dir / 'solver_steps.csv').write_text(\n"
-            "    'step,t_s,dt_s,demag_solves,demag_iterations,demag_residual\\n'\n"
-            "    '0,0.0,1e-13,1,12,2.5e-11\\n'\n"
-            "    f'4,{until},1e-13,1,7,4.2e-12\\n',\n"
-            "    encoding='utf-8',\n"
-            ")\n"
+            "if omit_step0:\n"
+            "    (art_dir / 'scalars.csv').write_text(\n"
+            "        'step,time,mx,my,mz,E_total\\n'\n"
+            "        '0,0.0,1.0,0.0,0.0,2.400000e-18\\n'\n"
+            "        f'1,{until * 0.5},0.9,0.43588989435,0.0,2.4000005e-18\\n'\n"
+            "        f'4,{until},0.8,0.6,0.0,2.400001e-18\\n',\n"
+            "        encoding='utf-8',\n"
+            "    )\n"
+            "    (art_dir / 'solver_steps.csv').write_text(\n"
+            "        'step,t_s,dt_s,demag_solves,demag_iterations,demag_residual,accepted\\n'\n"
+            "        f'1,{until * 0.5},1e-13,1,10,1.8e-11,true\\n'\n"
+            "        f'4,{until},1e-13,1,7,4.2e-12,true\\n',\n"
+            "        encoding='utf-8',\n"
+            "    )\n"
+            "else:\n"
+            "    (art_dir / 'scalars.csv').write_text(\n"
+            "        'step,time,mx,my,mz,E_total\\n'\n"
+            "        '0,0.0,1.0,0.0,0.0,2.400000e-18\\n'\n"
+            "        f'4,{until},0.8,0.6,0.0,2.400001e-18\\n',\n"
+            "        encoding='utf-8',\n"
+            "    )\n"
+            "    (art_dir / 'solver_steps.csv').write_text(\n"
+            "        'step,t_s,dt_s,demag_solves,demag_iterations,demag_residual,accepted\\n'\n"
+            "        '0,0.0,1e-13,1,12,2.5e-11,false\\n'\n"
+            "        f'4,{until},1e-13,1,7,4.2e-12,true\\n'\n"
+            "        f'4,{until},1e-13,0,99,9.9e-9,false\\n',\n"
+            "        encoding='utf-8',\n"
+            "    )\n"
             "att = {\n"
             "    'schema': 'fullmag.run_artifact_attestation.v1',\n"
             "    'status': 'completed',\n"
@@ -1805,6 +1823,21 @@ class StudyFamiliesAndObservablesTests(unittest.TestCase):
         self.assertAlmostEqual(obs["poisson_final_residual_final"], 4.2e-12, places=20)
         self.assertEqual(series["channels"]["poisson_iterations"]["values"], [12.0, 7.0])
         self.assertEqual(series["channels"]["poisson_final_residual"]["values"], [2.5e-11, 4.2e-12])
+
+        # Case B: solver_steps.csv starts at step=1 while scalars.csv includes initial step=0
+        bin_out_step1 = self.root / "bin_poisson_step1_out"
+        with patch.dict(os.environ, {"FULLMAG_BIN": str(fake_bin), "FAKE_OMIT_SOLVER_STEP0": "1"}, clear=True):
+            harness.execute_captured_study(
+                fm_module=SimpleNamespace(Problem=PicklableNativeProblem),
+                captured_stages=[SimpleNamespace(stage_id="te_bin", problem=prob, default_until_seconds=1.0e-11)],
+                workspace_problem=None,
+                script_globals={},
+                out_dir=bin_out_step1,
+                spec={"discretization": "fem", "device": "cpu", "precision": "double"},
+            )
+        series_step1 = json.loads((bin_out_step1 / "series.json").read_text(encoding="utf-8"))
+        self.assertEqual(series_step1["channels"]["poisson_iterations"]["values"], [0.0, 10.0, 7.0])
+        self.assertEqual(series_step1["channels"]["poisson_final_residual"]["values"], [0.0, 1.8e-11, 4.2e-12])
 
         bnd = series["stage_boundaries"][0]
         self.assertEqual(bnd["discretization"], "fem")
