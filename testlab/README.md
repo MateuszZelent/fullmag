@@ -53,6 +53,12 @@ node testlab/deploy/verify-stage2-e2e.mjs
 docker exec -i testlab-portal-1 env TESTLAB_URL=http://127.0.0.1:8080 TESTLAB_CLI_PATH=/app/authoring/cli/dist/cli.js node --input-type=module - < testlab/deploy/verify-stage3-e2e.mjs
 ```
 
+Test przesyłania artefaktów w etapie `test` portalu wysyła plik 128 MiB
+z dysku przez klienta wykonawcy. Co 8 MiB sprawdza, czy przyrost pamięci
+zajętej przez aktywne bufory klienta i API pozostaje poniżej 16 MiB. Skrypt
+`test` pakietu `@testlab/api` uruchamia Node z `--expose-gc`, aby przed
+pomiarem zwolnić nieużywane bufory. Flaga dotyczy tylko testów.
+
 W GitHub Actions zadanie `TestLab FDM CPU and FEM planning` kompiluje
 `fullmag-py-core` z badanej rewizji. [Test wykonawcy](workers/solver/test/verify_studies.py)
 generuje skrypty z katalogu, uruchamia obie fazy `anisenergy` dla kroków 40, 20 i 10 fs
