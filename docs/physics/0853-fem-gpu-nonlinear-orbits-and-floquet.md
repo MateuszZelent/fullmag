@@ -711,6 +711,50 @@ różnicy pełnego residuum oraz liczymy normę rzeczywistego błędu równania
 liniowego po odwróceniu preconditionera. Jednorodność precesji jest
 założeniem tej próby. Wynik nie określa zbieżności dla orbit 2B lub 2C.
 
+### Próba macierzowo swobodna dla 2B z demagnetyzacją
+
+Dla przyjętej orbity RF przy 13,9 GHz odtwarzamy z próbek źródłowych
+współrzędne Lamberta $q=(m_x,m_y)/\sqrt{(1+m_z)/2}$. Zaczynamy
+od rzutowania na rzeczywiste funkcje $1,\sqrt{2}\cos(k\theta)$
+i $\sqrt{2}\sin(k\theta)$ dla $1\le k\le K$. Znormalizowana reszta
+w każdej fazie ma postać $D^\mathsf{T}r$, gdzie $D=\partial m/\partial q$,
+$v=Dq'$ oraz
+
+$$
+ r=v-\alpha\,m\times v+\frac{\gamma_0}{\omega}m\times(H_{\rm RF}+H_0+A m).
+$$
+
+Iloczyn z kierunkiem $u$ wyznaczamy stosując kolejno
+$\delta m=Du$, $\delta v=(\delta D)q'+Du'$ i $\delta H=A\,\delta m$.
+Uwzględniamy także $(\delta D)^\mathsf{T}r$. W tym doświadczeniu
+na CPU operator przestrzenny $A$ otrzymujemy z niezależnego złożenia
+P1/P2 dla $\Gamma$. Przechowujemy go w postaci gęstej. Nie składamy
+pełnego jakobianu w przestrzeni harmonicznych.
+
+Dla preconditionera przyjmujemy $m=\hat z$, $v=0$ i pomijamy pole
+zmienne w czasie. Niech $S$ działa w płaszczyźnie jako $\hat z\times$,
+zaś $H_z$ zawiera lokalną składową pola stałego i pola próbki
+magnetyzowanej wzdłuż $\hat z$. Dla pary cosinus–sinus zapisanej
+jako $u_c-i u_s$ rozwiązujemy układ z macierzą
+
+$$
+ B_k=\frac{\gamma_0}{\omega}S\big(A_{xy}-\operatorname{diag}(H_z)\big)
+      +ik(I-\alpha S).
+$$
+
+Każdą wartość $H_z$ powtarzamy dla dwóch składowych. Badamy pełny $A$
+oraz wariant, w którym zarówno operator, jak i $H_z$ pomijają udział
+Poissona. Trzeci wariant pomija całe przybliżenie odwrotności.
+Właściwy iloczyn jakobianu i wektora zawiera zawsze pełne pole.
+Stosujemy GMRES(32) dla tego samego wektora losowego w obrębie każdego
+obcięcia, ziarno 793, co najwyżej pięć cykli. Sprawdzamy względne
+residuum bez preconditionera i porównujemy pochodną kierunkową
+z centralną różnicą pełnego residuum. Ten eksperyment dotyczy korektora
+przy ustalonej częstości. Wpływ dodatkowego wiersza PALC przy zagięciu
+gałęzi wymaga osobnego badania.
+
+### Pełne widmo 2A dla przykładu Larmora
+
 Wariant `fem_floquet_larmor_full_gpu.py` zachowuje tę samą
 geometrię, równania i siatkę. Przy 14 aktywnych węzłach żąda wszystkich
 28 mnożników dla obcięć 9 i 10. Ich rozmiary zespolone wynoszą 532 i 588.
@@ -1042,6 +1086,37 @@ całą kartę, łącznie z innymi procesami, i mogą pomijać krótkie maksima.
 | Periodyczny RF | 135,595 | 100,247 | 6783 | 332 |
 | RF z polem Poissona | 63,408 | 14,270 | 6797 | 397 |
 
+### Uwarunkowanie przy 13,9 GHz
+
+Wyniki poniżej uzyskano na CPU z próbek sesji GPU bez profilera.
+Każdy wpis podaje liczbę iteracji GMRES i normę względną błędu
+równania liniowego. Tolerancja wynosiła $10^{-9}$. Dla każdego
+obcięcia bez przybliżenia odwrotności solver wyczerpał limit
+160 iteracji. Pełne zamrożone bloki z polem Poissona wystarczyły
+do zbieżności w trzech iteracjach.
+
+| K | Rozmiar | Bez preconditionera | Wymiana | Wymiana i Poisson |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 150 | 160 / 1,02e−1 | 7 / 1,31e−10 | 3 / 1,08e−12 |
+| 3 | 350 | 160 / 1,53e−1 | 11 / 1,01e−10 | 3 / 1,57e−11 |
+| 7 | 750 | 160 / 9,37e−2 | 12 / 2,58e−10 | 3 / 1,53e−11 |
+
+Dla tych samych trzech obcięć na zapisanej orbicie CPU liczby iteracji
+były identyczne. Maksymalny względny błąd kontroli różnicowej dla
+obu orbit wyniósł $5{,}11\cdot10^{-12}$. Przy $K=7$ wartości gęstego
+jakobianu FP64 zajęłyby 4 500 000 B, a wartości bloków LU zajmują
+300 000 B. Rachunek pomija indeksy permutacji, macierze przestrzenne,
+przestrzeń Kryłowa i bufory robocze. Próba wspiera dalsze badanie bloków
+z polem Poissona. Nie mierzy czasu GMRES na GPU i nie zastępuje badań
+silnie niejednorodnej gałęzi w pobliżu rezonansu.
+
+Aby powtórzyć pomiar dla wyniku RF z włączoną demagnetyzacją, należy
+wskazać katalog główny zakończonej sesji.
+
+```bash
+OPENBLAS_NUM_THREADS=1 python3 -B examples/validation/analyze_fem_2b_preconditioner.py "$result" --expected-device gpu
+```
+
 (gpu-orbit-limitations)=
 ## Ograniczenia i kryteria odbioru
 
@@ -1162,3 +1237,6 @@ bifurkacji i generalizacja na falowody.
 | `backends/fem/core/fem_material_runtime.cpp` | `bool compute_ms_weighted_nodal_mass` | Skupione masy magnetyczne przed zsumowaniem klas, wspólne dla orbit i sektorów |
 | `backends/fem/gpu/frequency_domain/nonlinear/orbit_field_linear.cpp` | `void build_real_poisson` | Synchronizacja źródła MFEM i odzysk pola przez sprzężenie z masą lub kwadraturę materiałową |
 | `backends/fem/gpu/frequency_domain/nonlinear/orbit_field_linear.cpp` | `void build_complex_poisson` | Ważenie fazą źródła P2 przy niezerowym Q i kontrola jednorodności aktywnego materiału |
+| `examples/validation/analyze_fem_2b_preconditioner.py` | `class DrivenProduct` | Macierzowo swobodna pochodna LLG z polem P1/P2 oraz zamrożone bloki harmoniczne w 2B |
+| `packages/fullmag-py/tests/test_fem_2b_preconditioner.py` | `test_frozen_operator_inverts_all_real_harmonic_pairs` | Dokładność rozwiązania obu kwadratur w granicy nieruchomej i kontrola wkładu pola Poissona |
+| `examples/validation/_fem_newton_probe.py` | `solve_probe` | Wspólny budżet iteracji i pomiar rzeczywistego residuum GMRES dla 2A i 2B |

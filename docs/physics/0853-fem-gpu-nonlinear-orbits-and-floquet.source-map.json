@@ -57,7 +57,9 @@
         "gpu-rf-test",
         "gpu-frc-oracle",
         "analysis-2c-dimensions",
-        "analysis-2c-regression"
+        "analysis-2c-regression",
+        "prec-2b",
+        "prec-2b-test"
       ]
     },
     {
@@ -122,7 +124,10 @@
         "test-central-derivative",
         "gpu-field-gamma",
         "gpu-nonlinear-stage",
-        "gpu-frc-example"
+        "gpu-frc-example",
+        "prec-2b",
+        "prec-2b-test",
+        "prec-gmres"
       ]
     },
     {
@@ -1268,6 +1273,24 @@
       "path": "backends/fem/gpu/frequency_domain/nonlinear/orbit_field_linear.cpp",
       "symbol": "void build_complex_poisson",
       "responsibility": "Ważenie fazą źródła P2 przy niezerowym Q i kontrola jednorodności aktywnego materiału"
+    },
+    {
+      "id": "prec-2b",
+      "path": "examples/validation/analyze_fem_2b_preconditioner.py",
+      "symbol": "class DrivenProduct",
+      "responsibility": "Macierzowo swobodna pochodna LLG z polem P1/P2 oraz zamrożone bloki harmoniczne w 2B"
+    },
+    {
+      "id": "prec-2b-test",
+      "path": "packages/fullmag-py/tests/test_fem_2b_preconditioner.py",
+      "symbol": "test_frozen_operator_inverts_all_real_harmonic_pairs",
+      "responsibility": "Dokładność rozwiązania obu kwadratur w granicy nieruchomej i kontrola wkładu pola Poissona"
+    },
+    {
+      "id": "prec-gmres",
+      "path": "examples/validation/_fem_newton_probe.py",
+      "symbol": "solve_probe",
+      "responsibility": "Wspólny budżet iteracji i pomiar rzeczywistego residuum GMRES dla 2A i 2B"
     }
   ],
   "public_api": {

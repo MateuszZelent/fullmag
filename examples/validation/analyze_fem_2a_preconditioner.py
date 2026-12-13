@@ -8,15 +8,15 @@ from __future__ import annotations
 
 import argparse
 import json
-from inspect import signature
 from pathlib import Path
 
 import numpy as np
 from scipy.linalg import lu_factor, lu_solve
 from scipy.sparse import csr_matrix
-from scipy.sparse.linalg import LinearOperator, gmres
+from scipy.sparse.linalg import LinearOperator
 
 if __package__:
+    from ._fem_newton_probe import solve_probe
     from .check_fem_2a_larmor import (
         MU0_T_M_PER_A,
         _artifact_paths,
@@ -26,6 +26,7 @@ if __package__:
         _require,
     )
 else:
+    from _fem_newton_probe import solve_probe
     from check_fem_2a_larmor import (
         MU0_T_M_PER_A,
         _artifact_paths,
@@ -187,31 +188,15 @@ class UniformTangent:
         # A nonuniform RHS excites spatial and temporal directions which an
         # inexact but perfectly uniform Larmor seed would leave untested.
         rhs = rng.standard_normal(self.n)
-        results = {}
-        for name, pre in (
-            ("none", None),
-            ("diagonal_exchange", self.preconditioner(diagonal=True)),
-            ("frozen_metric", self.preconditioner(diagonal=False)),
-        ):
-            history = []
-            tolerance = "rtol" if "rtol" in signature(gmres).parameters else "tol"
-            solution, info = gmres(
-                operator,
-                rhs,
-                M=pre,
-                restart=32,
-                maxiter=5,
-                atol=0,
-                callback_type="pr_norm",
-                callback=history.append,
-                **{tolerance: 1.0e-9},
-            )
-            residual = float(
-                np.linalg.norm(self.apply(solution) - rhs) / np.linalg.norm(rhs)
-            )
-            results[name] = dict(
-                iterations=len(history), status=int(info), true_residual=residual
-            )
+        results = solve_probe(
+            operator,
+            rhs,
+            (
+                ("none", None),
+                ("diagonal_exchange", self.preconditioner(diagonal=True)),
+                ("frozen_metric", self.preconditioner(diagonal=False)),
+            ),
+        )
         return dict(
             harmonics=self.k, dimension=self.n, directional_error=error, gmres=results
         )
