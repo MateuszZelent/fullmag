@@ -10,24 +10,18 @@ source_of_truth: docs/specs/fullmag-application-architecture-v2.md
 (public-docs-architecture-root)=
 # FullMag architecture
 
-FullMag is one micromagnetic and spintronic platform built around a canonical backend-neutral
-physical model (`ProblemIR`) and explicit execution realizations across FDM CPU/GPU, FEM CPU/GPU,
-and multiphysics/antenna backends. This section documents:
+A study passes through three steps. Python or Control Room describes the
+physical problem, the planner selects an implementation, and the runtime
+executes the stages and saves the results.
 
-- {doc}`product` — the product surfaces, repository crates, and end-to-end simulation lifecycle;
-- {doc}`ui-architecture` — the modular Next.js 16 / React 19 Control Room, 162-route declarative
-  inspectors, Three.js viewport workers, and ECharts analysis surfaces;
-- {doc}`semantic-model` — `ProblemIR`, `ExecutionPlanIR`, and domain contracts that keep physical
-  meaning independent of solver implementation;
-- {doc}`runtime` — the Docker Compose DEV two-service runtime, OpenAPI v2 control plane, 12
-  versioned binary HTTP codecs, live Python presence, memory preflight, and Zarr attestation;
-- {doc}`planner-and-capabilities` — `strict` vs. `auto` lane resolution, opt-in material physics,
-  and fail-closed GPU capability/budget guards;
-- {doc}`provenance` — requested-versus-resolved provenance structs, solver receipts, and
-  reproducibility guarantees.
-
-For algorithmic acceleration mechanisms and verified hardware benchmarks across these architectural
-boundaries, see {ref}`numerical-methods-performance`.
+| Question | Guide |
+|---|---|
+| Which part of FullMag handles my request? | {doc}`product` |
+| How do edits and plots stay in sync? | {doc}`ui-architecture` |
+| What does the model record? | {doc}`semantic-model` |
+| Why was a solver selected or rejected? | {doc}`planner-and-capabilities` |
+| Where do fields and scalar samples go? | {doc}`runtime` |
+| Which settings do I need to reproduce a result? | {doc}`provenance` |
 
 ```{toctree}
 :maxdepth: 2

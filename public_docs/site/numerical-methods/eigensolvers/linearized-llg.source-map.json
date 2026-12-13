@@ -1,12 +1,12 @@
 {
   "document": {
     "path": "public_docs/site/numerical-methods/eigensolvers/linearized-llg.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a",
+    "reviewed_revision": "eba164348cbbba34bd65b6484a5f83444b19bffc",
     "source_of_truth": "/physics/foundations/llg-equation, /physics/interactions/demagnetization/fem-poisson-airbox"
   },
   "backend_matrix": [
     {"solver": "FEM", "device": "CPU", "status": "implemented"},
-    {"solver": "FEM", "device": "GPU", "status": "partial", "reason": "Open-airbox K0 cuDSS eigensolve is RTX 4080 SUPER verified on archived sphere checkpoints; narrow single-k GPU Floquet is source-visible and contract-tested, pending full managed end-to-end physical qualification."},
+    {"solver": "FEM", "device": "GPU", "status": "partial", "reason": "Open-airbox K0 cuDSS eigensolve is RTX 4080 SUPER verified on archived sphere checkpoints; the planner admits Floquet points and paths, with broader CPU-GPU parity tests still pending."},
     {"solver": "FDM", "device": "CPU", "status": "unsupported", "reason": "No production FDM eigen lane is claimed by this reference."},
     {"solver": "FDM", "device": "GPU", "status": "unsupported", "reason": "No public CUDA FDM modal claim is made by this reference."}
   ],
@@ -107,7 +107,7 @@
     {"id": "runner_certificate", "path": "crates/fullmag-runner/src/fem/eigen_certificate.rs", "symbol": "build_owned_modal_certificate_v6_binding", "responsibility": "Cryptographic V6 certificate binding equilibrium, mesh, and periodic seam maps."},
     {"id": "petsc_mutex", "path": "backends/fem/core/petsc_slepc_runtime.cpp", "symbol": "petsc_slepc_process_mutex", "responsibility": "Process-global mutex serializing in-process PETSc/SLEPc operations."},
     {"id": "native", "path": "backends/fem/src/frequency_domain/modal_eigen_solver.cpp", "symbol": "solve_modal_eigen_contract", "responsibility": "Native modal contract, validation and diagnostics."},
-    {"id": "gpu_floquet_dispatch", "path": "backends/fem/src/frequency_domain/modal_eigen_solver.cpp", "symbol": "solve_gpu_floquet_shared_domain", "responsibility": "Narrow single-k GPU Floquet shared-domain dispatch (augmented_floquet_cudss_cuda)."},
+    {"id": "gpu_floquet_dispatch", "path": "backends/fem/src/frequency_domain/modal_eigen_solver.cpp", "symbol": "solve_gpu_floquet_shared_domain", "responsibility": "GPU Floquet dispatch for one point of a shared-domain calculation (augmented_floquet_cudss_cuda)."},
     {"id": "tangent_frame", "path": "backends/fem/include/frequency_domain/tangent_frame.hpp", "symbol": "build_tangent_frame", "responsibility": "Constructs orthonormal nodal tangent basis (e1, e2, m0)."},
     {"id": "dynamic_pencil", "path": "backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp", "symbol": "class LinearizedDynamicPencil", "responsibility": "Canonical linearized dynamic operator pencil L q = lambda B_alpha q."},
     {"id": "rotated_pencil", "path": "backends/fem/include/frequency_domain/real_frequency_rotated_pencil.hpp", "symbol": "assemble_real_frequency_rotated_pencil", "responsibility": "Assembles real-split rotated pencil R(L) y = omega R(i B_alpha) y."},

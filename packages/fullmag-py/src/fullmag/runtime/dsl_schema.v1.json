@@ -9694,7 +9694,7 @@
           "problem_ir": "`target.frequency_min_hz`",
           "required": false,
           "unit": "Hz",
-          "validation": "Positive lower bound; required with `frequency_window`"
+          "validation": "Nonnegative lower bound, required with `frequency_window`"
         },
         {
           "annotation": "float | None",
@@ -9908,27 +9908,33 @@
           "default": false,
           "default_repr": "False",
           "kind": "positional_or_keyword",
-          "meaning": "Include mechanics parameter for Eigenmodes (bool).",
+          "meaning": "Couple magnetization to mechanical motion",
           "name": "include_mechanics",
-          "required": false
+          "problem_ir": "`include_mechanics`",
+          "required": false,
+          "validation": "Boolean"
         },
         {
           "annotation": "EquilibriumMechanicalState | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Equilibrium mechanics parameter for Eigenmodes (EquilibriumMechanicalState | None).",
+          "meaning": "Equilibrium displacement and strain for the coupled calculation",
           "name": "equilibrium_mechanics",
-          "required": false
+          "problem_ir": "`equilibrium_mechanics`",
+          "required": false,
+          "validation": "Requires `include_mechanics=True`"
         },
         {
           "annotation": "str | None",
           "control": "text",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Mechanical damping policy parameter for Eigenmodes (str | None).",
+          "meaning": "Treatment of mechanical damping",
           "name": "mechanical_damping_policy",
-          "required": false
+          "problem_ir": "`mechanical_damping_policy`",
+          "required": false,
+          "validation": "`ignore` or `include` with `include_mechanics=True`"
         },
         {
           "annotation": "LLG",
@@ -13901,27 +13907,33 @@
           "default": false,
           "default_repr": "False",
           "kind": "positional_or_keyword",
-          "meaning": "Include mechanics parameter for FrequencyResponse (bool).",
+          "meaning": "Include mechanical motion in the response",
           "name": "include_mechanics",
-          "required": false
+          "problem_ir": "`include_mechanics`",
+          "required": false,
+          "validation": "Boolean"
         },
         {
           "annotation": "EquilibriumMechanicalState | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Equilibrium mechanics parameter for FrequencyResponse (EquilibriumMechanicalState | None).",
+          "meaning": "Mechanical equilibrium for linearization",
           "name": "equilibrium_mechanics",
-          "required": false
+          "problem_ir": "`equilibrium_mechanics`",
+          "required": false,
+          "validation": "Requires `include_mechanics=True`"
         },
         {
           "annotation": "str | None",
           "control": "text",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Mechanical damping policy parameter for FrequencyResponse (str | None).",
+          "meaning": "Treatment of mechanical damping",
           "name": "mechanical_damping_policy",
-          "required": false
+          "problem_ir": "`mechanical_damping_policy`",
+          "required": false,
+          "validation": "`ignore` or `include` with `include_mechanics=True`"
         },
         {
           "annotation": "LLG",
@@ -13939,19 +13951,23 @@
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Excitation spatial profile parameter for FrequencyResponse (SpatialRfProfile | Mapping[str, object] | None).",
+          "meaning": "Spatial variation of the drive",
           "name": "excitation_spatial_profile",
-          "required": false
+          "problem_ir": "`excitation.spatial_profile`",
+          "required": false,
+          "validation": "Profile or compatible mapping"
         },
         {
           "annotation": "tuple[float, float, float] | None",
           "control": "vec3",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Excitation field t parameter for FrequencyResponse (T).",
+          "meaning": "RF flux density converted to field strength",
           "name": "excitation_field_t",
+          "problem_ir": "`excitation.field_au_per_m`",
           "required": false,
-          "unit": "T"
+          "unit": "T",
+          "validation": "Three finite components"
         }
       ],
       "summary": "Construct a Fullmag FrequencyResponse model object.",
@@ -15448,9 +15464,11 @@
           "default": false,
           "default_repr": "False",
           "kind": "positional_or_keyword",
-          "meaning": "Record electrical parameter for Hysteresis (bool).",
+          "meaning": "Record electrical observables at field points",
           "name": "record_electrical",
-          "required": false
+          "problem_ir": "`record_electrical`",
+          "required": false,
+          "validation": "Boolean"
         },
         {
           "annotation": "bool",
@@ -15458,9 +15476,11 @@
           "default": false,
           "default_repr": "False",
           "kind": "positional_or_keyword",
-          "meaning": "Per layer magnetization parameter for Hysteresis (bool).",
+          "meaning": "Record magnetization for each layer",
           "name": "per_layer_magnetization",
-          "required": false
+          "problem_ir": "`per_layer_magnetization`",
+          "required": false,
+          "validation": "Boolean"
         },
         {
           "annotation": "float",
@@ -15468,19 +15488,23 @@
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "Dc bias current parameter for Hysteresis (A).",
+          "meaning": "DC bias current during the sweep",
           "name": "dc_bias_current",
+          "problem_ir": "`dc_bias_current`",
           "required": false,
-          "unit": "A"
+          "unit": "A",
+          "validation": "Finite"
         },
         {
           "annotation": "str | None",
           "control": "text",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Circuit id parameter for Hysteresis (str | None).",
+          "meaning": "Select an external circuit",
           "name": "circuit_id",
-          "required": false
+          "problem_ir": "`circuit_id`",
+          "required": false,
+          "validation": "Nonempty when set"
         }
       ],
       "summary": "Construct a Fullmag Hysteresis model object.",
@@ -24670,19 +24694,23 @@
           "control": "select",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Coupled mechanical / elasticity physics mode for this stage.",
+          "meaning": "Mechanical coupling during relaxation",
           "name": "mechanics",
-          "required": false
+          "problem_ir": "`study.mechanics`",
+          "required": false,
+          "validation": "`none`, `prescribed_strain` or `quasistatic`"
         },
         {
           "annotation": "float",
           "control": "number",
           "default_repr": "DEFAULT_ELASTIC_RTOL",
           "kind": "positional_or_keyword",
-          "meaning": "Elastic rtol parameter for Relaxation (float).",
+          "meaning": "Relative Picard tolerance for quasistatic elasticity",
           "name": "elastic_rtol",
+          "problem_ir": "`study.mechanics.picard_tolerance`",
           "required": false,
-          "unit": "1"
+          "unit": "1",
+          "validation": "Positive"
         },
         {
           "annotation": "Literal['auto', 'direct', 'iterative']",
@@ -24696,9 +24724,11 @@
           "default": "auto",
           "default_repr": "'auto'",
           "kind": "positional_or_keyword",
-          "meaning": "Linear solver selection for mechanical elasticity system.",
+          "meaning": "Linear solver for elasticity",
           "name": "mechanical_solver",
-          "required": false
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.mechanical_solver`",
+          "required": false,
+          "validation": "`auto`, `direct` or `iterative`"
         },
         {
           "annotation": "Literal['small_strain', 'green_lagrange'] | None",
@@ -24710,49 +24740,59 @@
           "control": "select",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Kinematics parameter for Relaxation (Literal['small_strain', 'green_lagrange'] | None).",
+          "meaning": "Override the strain measure",
           "name": "kinematics",
-          "required": false
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.kinematics`",
+          "required": false,
+          "validation": "`small_strain` or `green_lagrange`"
         },
         {
           "annotation": "int | None",
           "control": "number",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Newton max iterations parameter for Relaxation (int | None).",
+          "meaning": "Newton iteration limit per load step",
           "name": "newton_max_iterations",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.newton_max_iterations`",
           "required": false,
-          "unit": "1"
+          "unit": "1",
+          "validation": "Positive integer"
         },
         {
           "annotation": "float | None",
           "control": "number",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Newton rtol parameter for Relaxation (float | None).",
+          "meaning": "Relative Newton residual tolerance",
           "name": "newton_rtol",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.newton_rtol`",
           "required": false,
-          "unit": "1"
+          "unit": "1",
+          "validation": "Positive"
         },
         {
           "annotation": "float | None",
           "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Newton atol parameter for Relaxation (N).",
+          "meaning": "Absolute Newton residual tolerance",
           "name": "newton_atol",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.newton_atol`",
           "required": false,
-          "unit": "N"
+          "unit": "N",
+          "validation": "Nonnegative"
         },
         {
           "annotation": "int | None",
           "control": "number",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Load steps parameter for Relaxation (int | None).",
+          "meaning": "Number of load increments for finite strain",
           "name": "load_steps",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.load_steps`",
           "required": false,
-          "unit": "1"
+          "unit": "1",
+          "validation": "Positive integer"
         }
       ],
       "summary": "Energy minimization study that drives the system toward a (meta)stable",
@@ -25684,7 +25724,7 @@
           "kind": "positional_or_keyword",
           "meaning": "Select samples by numeric index",
           "name": "sample_indices",
-          "problem_ir": "`eigen_mode.sample_indices`",
+          "problem_ir": "`eigen_mode.sample_selector.sample_indices`",
           "required": false,
           "unit": "1",
           "validation": "Non-negative unique sample indices"
@@ -25697,7 +25737,7 @@
           "kind": "positional_or_keyword",
           "meaning": "Select samples by label",
           "name": "sample_labels",
-          "problem_ir": "`eigen_mode.sample_labels`",
+          "problem_ir": "`eigen_mode.sample_selector.sample_labels`",
           "required": false,
           "validation": "Non-empty sample labels"
         },
@@ -25724,10 +25764,12 @@
           "default": "scientific",
           "default_repr": "'scientific'",
           "kind": "positional_or_keyword",
-          "meaning": "Profile parameter for SaveMode (ModalStorageProfile).",
+          "meaning": "Choose a mode storage profile",
           "name": "profile",
+          "problem_ir": "`eigen_mode.profile`",
           "required": false,
-          "unit": "1"
+          "unit": "1",
+          "validation": "`visualization`, `scientific` or `qualification`"
         },
         {
           "annotation": "bool",
@@ -25735,9 +25777,11 @@
           "default": false,
           "default_repr": "False",
           "kind": "positional_or_keyword",
-          "meaning": "Legacy export parameter for SaveMode (bool).",
+          "meaning": "Request legacy mode export",
           "name": "legacy_export",
-          "required": false
+          "problem_ir": "`eigen_mode.legacy_export`",
+          "required": false,
+          "validation": "Boolean"
         }
       ],
       "summary": "Construct a Fullmag SaveMode model object.",
@@ -35576,7 +35620,7 @@
           "problem_ir": "none (read)",
           "required": true,
           "unit": "table column SI units",
-          "validation": "valid table id (`scalars` default)"
+          "validation": "use `default` for the session table"
         },
         {
           "annotation": "Optional[tuple[str, ...]]",
@@ -53652,6 +53696,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "d662fbe10e99e467652a284aa9e0593548dcfb1ab7e1c097b832d27639430550",
+  "schema_sha256": "46b35ec020348069bbaae1ac8e91a05e3238bc2d5fc28ee37fc709d0e89d52f6",
   "schema_version": "dsl_schema.v1"
 }

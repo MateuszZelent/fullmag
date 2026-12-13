@@ -22,11 +22,11 @@ import { useMemo, useState } from "react";
 
 import type {
   ComparisonCampaignRecord,
-  LabRunRecord,
   ScenarioDetailRecord,
   ScenarioRecord,
   ScenarioVersionRecord,
 } from "@testlab/contracts";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import type { StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
 import {
   buildStudyTreeGroups,
@@ -37,6 +37,7 @@ import {
   type StudyTreeItem,
 } from "../model/studyStudioModel";
 import { isPhysicalSolverStudy } from "../model/v3Helpers";
+import { StudyRunPages, type StudyRuns } from "./StudyRunPages";
 import { FreshnessBadge } from "./FreshnessBadge";
 
 export interface StudyTreePanelProps {
@@ -47,7 +48,7 @@ export interface StudyTreePanelProps {
   readonly liveDraft?: StudyLiveScriptDraft | null;
   readonly campaigns: readonly ComparisonCampaignRecord[];
   readonly activeCampaignId: string | null;
-  readonly recentRuns: readonly LabRunRecord[];
+  readonly studyRuns: StudyRuns;
   readonly allScenarios: readonly ScenarioRecord[];
   readonly oracleStatus?: "ready" | "running" | "missing" | null;
   readonly onSelectFocus: (focus: StudyNodeFocus) => void;
@@ -56,6 +57,18 @@ export interface StudyTreePanelProps {
   readonly onSelectScenario: (scenarioId: string) => void;
   readonly onBackToCatalog: () => void;
   readonly onQuickLaunchVariants?: () => void;
+}
+
+function readOnlyTreeItem(item: StudyTreeItem): StudyTreeItem | null {
+  switch (item.focus.kind) {
+    case "script_fem": return null;
+    case "oracle": return {
+      ...item, sublabel: "Wartości końcowe", badge: item.statusDot === "muted" ? undefined : item.badge,
+    };
+    case "criteria": return { ...item, sublabel: "Wzorce, atol / rtol" };
+    case "variants": return { ...item, sublabel: "Zapisana konfiguracja" };
+    default: return item;
+  }
 }
 
 function renderTreeIcon(icon: StudyTreeItem["icon"]) {
@@ -95,6 +108,7 @@ function renderTreeIcon(icon: StudyTreeItem["icon"]) {
 }
 
 export function StudyTreePanel(props: StudyTreePanelProps) {
+  const readOnly = usePortalReadOnly();
   const { scenario, version, focus, activeTool } = props;
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [quickFilter, setQuickFilter] = useState("");
@@ -114,10 +128,9 @@ export function StudyTreePanel(props: StudyTreePanelProps) {
         version,
         liveDraft: props.liveDraft,
         activeCampaign,
-        recentRuns: props.recentRuns,
         oracleStatus: props.oracleStatus,
       }),
-    [scenario, version, props.liveDraft, activeCampaign, props.recentRuns, props.oracleStatus],
+    [scenario, version, props.liveDraft, activeCampaign, props.oracleStatus],
   );
 
   const isPhysical = isPhysicalSolverStudy(scenario);
@@ -212,18 +225,19 @@ export function StudyTreePanel(props: StudyTreePanelProps) {
                   ) : (
                     <ChevronDown size={12} aria-hidden="true" />
                   )}
-                  <span>{group.label}</span>
+                  <span>{readOnly && group.id === "variants" ? "3. Warianty" : group.label}</span>
                 </button>
 
                 {!isCollapsed ? (
-                  <div className="tl-tree-group__items" role="list">
-                    {group.items.map((item) => {
+                  <div className="tl-tree-group__items">
+                    {group.items.map((entry) => {
+                      const item = readOnly ? readOnlyTreeItem(entry) : entry;
+                      if (!item) return null;
                       const active = isSameStudyFocus(focus, item.focus);
                       return (
                         <button
                           key={item.id}
                           type="button"
-                          role="listitem"
                           className={`tl-tree-item ${item.indent ? "tl-tree-item--indent" : ""}`}
                           data-active={active ? "true" : "false"}
                           aria-current={active ? "page" : undefined}
@@ -266,7 +280,7 @@ export function StudyTreePanel(props: StudyTreePanelProps) {
             );
           })}
         </nav>
-        {isPhysical && props.onQuickLaunchVariants ? (
+        {!readOnly && isPhysical && props.onQuickLaunchVariants ? (
           <div className="tl-studio-tree__footer-cta">
             <button
               type="button"
@@ -290,7 +304,7 @@ export function StudyTreePanel(props: StudyTreePanelProps) {
           <div className="tl-tree-group__items">
             {packageFileList.map((relPath) => {
               const targetFocus: StudyNodeFocus =
-                relPath === "reference.mx3"
+                isPhysical && relPath === "reference.mx3"
                   ? { kind: "source_mx3" }
                   : relPath === version.entrypoint
                     ? { kind: "script_base" }
@@ -307,9 +321,9 @@ export function StudyTreePanel(props: StudyTreePanelProps) {
                   data-testid={`study-file-item-${relPath}`}
                 >
                   <span className="tl-tree-item__lead">
-                    {relPath.endsWith(".mx3") ? (
+                    {isPhysical && relPath.endsWith(".mx3") ? (
                       <FileCode2 size={14} style={{ color: "var(--fm-warning, #f9e2af)" }} aria-hidden="true" />
-                    ) : relPath.endsWith(".py") ? (
+                    ) : isPhysical && relPath.endsWith(".py") ? (
                       <Cpu size={14} style={{ color: "var(--fm-hue-physics)" }} aria-hidden="true" />
                     ) : (
                       <Files size={14} style={{ color: "var(--fm-text-secondary)" }} aria-hidden="true" />
@@ -318,10 +332,10 @@ export function StudyTreePanel(props: StudyTreePanelProps) {
                   <span className="tl-tree-item__copy">
                     <span className="tl-tree-item__label tl-mono">{relPath}</span>
                     <span className="tl-tree-item__sub">
-                      {relPath === "reference.mx3"
+                      {isPhysical && relPath === "reference.mx3"
                         ? "Wejściowy skrypt MuMax3"
                         : relPath === version.entrypoint
-                          ? "Skrypt bazowy Fullmag"
+                          ? scenario.mode === "ui" ? "Test Playwright" : "Skrypt bazowy"
                           : relPath === "scenario.yaml"
                             ? "Manifest generowany automatycznie"
                             : "Plik towarzyszący"}
@@ -332,7 +346,7 @@ export function StudyTreePanel(props: StudyTreePanelProps) {
               );
             })}
 
-            {isPhysical && version.entrypoint.endsWith(".py") ? (
+            {!readOnly && isPhysical && version.entrypoint.endsWith(".py") ? (
               <button
                 type="button"
                 className="tl-tree-item"
@@ -407,13 +421,14 @@ export function StudyTreePanel(props: StudyTreePanelProps) {
           )}
 
           <div className="tl-tree-group__label-static" style={{ marginTop: 12 }}>
-            Ostatnie uruchomienia ({props.recentRuns.length})
+            Uruchomienia wersji {version.version_number}
           </div>
-          {props.recentRuns.length === 0 ? (
+          <StudyRunPages page={props.studyRuns} />
+          {!props.studyRuns.pending && !props.studyRuns.error && !props.studyRuns.runs.length ? (
             <div className="tl-studio-empty-hint">Brak pojedynczych uruchomień.</div>
           ) : (
             <div className="tl-tree-group__items">
-              {props.recentRuns.slice(0, 15).map((run) => {
+              {props.studyRuns.runs.map((run) => {
                 const dot =
                   run.verdict === "passed"
                     ? "ok"

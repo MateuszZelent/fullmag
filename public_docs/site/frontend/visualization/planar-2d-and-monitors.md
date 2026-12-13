@@ -9,10 +9,9 @@ owner: fullmag-public-docs
 (public-docs-frontend-visualization-planar-2d-and-monitors)=
 # 2D Planar Field Map, Layers & Section Tools
 
-`FieldMapModule` (`apps/control-room/src/modules/field-map/FieldMapModule.tsx`) provides the
-Control Room's 2D planar probe, cross-section renderer, multi-layer overlay compositor, and
-hysteresis snapshot browser. Sections can render either an authored `PlanarMonitor` or interactive
-`XY` / `XZ` / `YZ` cut planes synchronized with visualization state.
+Open **Field Map** and select a planar monitor or an **XY**, **XZ** or
+**YZ** slice. Pick the quantity, component and position of the cut.
+To reuse a plane across views, {doc}`create a monitor <../inspectors/analysis-and-frequency-domain>`.
 
 ```{image} /_static/images/ui/planar-2d-field-map-overview.png
 :alt: 2D Planar Field Map showing slice plane controls, toolbar, vector field overlay, color legend, and live coordinate readout
@@ -20,23 +19,19 @@ hysteresis snapshot browser. Sections can render either an authored `PlanarMonit
 :width: 100%
 ```
 
-## Section Planes, Interactive Tools & Exports (`PlanarToolbar`)
+## Inspect a point or line
 
-The top `PlanarToolbar` (`apps/control-room/src/modules/field-map/components/PlanarToolbar.tsx`)
-exposes roving-focus toolbar controls grouped into section orientation, cursor mode, navigation,
-overlay masks, and export:
+| Tool | Use |
+|---|---|
+| **Navigate**, **Zoom to box**, **Fit view** | Move around the slice, zoom into a region or return to the whole sample. |
+| **Crop** | Limit the visible part of the slice. |
+| **Inspect node** | Read the coordinates, field value and units at a sample point. |
+| **Line profile** | Draw a cut and drag its ends to plot a quantity against distance. |
+| **Measure** | Read the distance between two points. |
 
-| Toolbar group | Exact controls | Behavior |
-|---|---|---|
-| Section plane | `XY`, `XZ`, `YZ` (`PLANAR_SECTION_PLANES`) | Selects the active orthogonal slice plane (`fieldMapPlaneCommands.ts`) |
-| Tools (`planarToolStore`) | `Navigate`, `Zoom to box`, `Crop`, `Inspect node`, `Line profile`, `Measure` | Controls pointer interaction on the planar canvas |
-| Navigation | `Zoom in` (`+`), `Zoom out` (`−`), `Fit view` | Zooms or resets camera framing |
-| Layer masks | `Vectors`, `Sample points`, `Mesh`, `Field lines`, `Contours`, `Slice panels`, `Legend` | Toggles overlaid vector glyphs, sample markers, cross-section mesh wireframe, magnetic/flux streamlines, scalar contours, multislice panel mode, and `PlanarColorLegend` |
-| Exports | `Export PNG` (`captureVisibleFieldMapPng`), `Export data (CSV)` | Saves the visible 2D canvas capture or CSV slice values (`fieldMapExport.ts`) |
-
-- **Field Lines & Contours**: Toggling **Field lines** and **Contours** renders iso-value contour lines and tangential vector streamlines derived from the sampled 2D slice (`planarFieldComposition.ts`).
-- **Line Profile & Measure**: Using **Line profile** draws a draggable cut chord across the slice and opens `PlanarProfileChart` alongside exact spatial distances via **Measure**.
-- **Hover & Click Probe**: `PlanarNodeInspector` (`PlanarNodeReadout.tsx`) reports exact physical $(x, y, z)$ coordinates, active quantity value, display unit conversion, and component vector readout.
+**Vectors** and **Field lines** show direction in the plane. **Contours**
+connect points with the same scalar value. Turn on **Sample points** or
+**Mesh** to see how densely the field was sampled.
 
 ```{image} /_static/images/ui/planar-2d-streamlines-and-contours.png
 :alt: 2D Planar Field Map with magnetic streamlines, scalar contours, and HSL direction legend enabled
@@ -50,11 +45,12 @@ overlay masks, and export:
 :width: 100%
 ```
 
-## Multi-Slice Panels, Ordered Layer Stack & Hysteresis Playback
+## Compare slices and snapshots
 
-- **Ordered Field Layer Stack (`PlanarFieldLayerList`)**: Under `inspector/visualization/PlanarFieldLayerList.tsx`, the 2D view supports up to `PLANAR_FIELD_LAYERS_MAX` stacked target layers (`all`, `airbox`, `object:<id>`), reorderable via drag-and-drop or `Alt+ArrowUp`/`Alt+ArrowDown`. Each layer independently configures quantity, derived component (`planarComponentDerivation.ts`), colormap, vector arrows, and visibility.
-- **Multi-Slice Grid (`PlanarMultisliceGrid`)**: Enabling **Slice panels** tiles multiple axial slice offsets across the thickness or domain axis (`MULTISLICE_MIN_PANELS` to `MULTISLICE_MAX_PANELS`) with shared normalized or direction legends (`PlanarColorLegend`).
-- **Hysteresis Snapshot Navigation (`PlanarSnapshotNavigator`)**: When browsing a completed or running hysteresis stage, a toolbar (`Snapshot k / N · B = ... mT`, Previous/Next, **Play**/**Pause**, **Live**) steps deterministically through saved field-sweep snapshots, waiting for each frame's `status === "ready"` before advancing playback.
+Enable **Slice panels** to compare cuts at different depths. In the
+Inspector, change the layer order to keep the features of interest
+visible. For a hysteresis run, use the snapshot controls to step through
+the saved fields and check the bias field for each frame.
 
 ```{image} /_static/images/ui/planar-2d-multislice-and-layers.png
 :alt: 2D Planar Field Map showing tiled multislice grid panels and ordered multi-layer overlay list
@@ -62,12 +58,8 @@ overlay masks, and export:
 :width: 100%
 ```
 
-## Modules and data boundaries
-
-- **Primary module**: `FieldMapModule` (`apps/control-room/src/modules/field-map/FieldMapModule.tsx`).
-- **Inspector companions**: `PlanarMonitorDraftTemplatePanel`, `PlanarMonitorTemplatePanel`, `PlanarFieldLayerList`, and `PlanarSectionPlaneSection`.
-- **Rendering boundary**: Planar slices sample backend field resources (`usePlanarScalarResource`, `usePlanarVectorResource`, `usePlanarMeshOverlayResource`, `usePlanarProfileResource`) and never compute solver residuals locally.
-- **Python alignment**: Planar monitor definitions authored in UI commit to the session planar monitor catalog matching Python monitor definitions. Line profiles and CSV slice exports represent sampled visualization buffers for interactive analysis; full volumetric outputs remain in session and Zarr artifacts.
+Choose **Export PNG** for an image or **Export data (CSV)** for the values
+on the selected slice. The CSV covers that cut through the volume.
 
 ## Source-code index
 

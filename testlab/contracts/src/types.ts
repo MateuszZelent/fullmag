@@ -273,6 +273,7 @@ export interface ScenarioDraftInput {
   readonly repo_suite_key?: string | null;
   readonly watch_paths?: readonly string[];
   readonly catalog_managed?: boolean;
+  readonly catalog_tier?: CatalogTier;
   readonly source_kind?: StudySourceKind;
   readonly study_family?: string | null;
   readonly package_files?: Record<string, string> | null;
@@ -280,6 +281,8 @@ export interface ScenarioDraftInput {
   readonly default_variants?: readonly StudyVariantConfigRecord[] | null;
   readonly fidelity_diagnostics?: readonly ImporterDiagnosticItem[] | null;
 }
+
+export type CreateScenarioDraftInput = ScenarioDraftInput;
 
 export interface ScenarioVersionRecord {
   readonly version_id: string;
@@ -359,6 +362,9 @@ export interface ScenarioRecord {
   readonly repo_suite_key: string | null;
   readonly watch_paths: readonly string[];
   readonly catalog_managed: boolean;
+  readonly catalog_tier: CatalogTier;
+  readonly archived_at: string | null;
+  readonly archived_by?: string | null;
   readonly source_kind?: StudySourceKind;
   readonly study_family?: string | null;
   readonly freshness?: ScenarioFreshnessRecord | null;
@@ -684,6 +690,11 @@ export interface RunAttemptRecord {
   readonly cases?: readonly AttemptTestCaseRecord[];
   readonly telemetry: AttemptTelemetrySummary | null;
   readonly artifacts: readonly AttemptArtifactRecord[];
+  readonly functional_verdict?: string | null;
+  readonly visual_hygiene?: VisualHygieneVerdict | null;
+  readonly guardian_summary?: Record<string, unknown> | null;
+  readonly stages_provenance?: readonly Record<string, unknown>[] | null;
+  readonly fem_gpu_receipt?: Record<string, unknown> | null;
   readonly result: CertifiedAttemptResult | null;
 }
 
@@ -751,6 +762,9 @@ export interface LabRunRecord {
   readonly idempotency_key: string | null;
   readonly requested_by: string;
   readonly cancel_requested_at: string | null;
+  readonly functional_verdict?: string | null;
+  readonly visual_hygiene?: VisualHygieneVerdict | null;
+  readonly guardian_summary?: Record<string, unknown> | null;
   readonly created_at: string;
   readonly updated_at: string;
   readonly attempts: readonly RunAttemptRecord[];
@@ -1103,7 +1117,8 @@ export interface TestSuiteRecord {
 
 export interface TestSuiteInput {
   readonly suite_id?: string;
-  readonly name: string;
+  readonly name?: string;
+  readonly title?: string;
   readonly description?: string;
   readonly scenario_ids: readonly string[];
   readonly selector?: SuiteSelector | null;
@@ -1221,7 +1236,9 @@ export interface ScheduleRecord {
 }
 
 export interface ScheduleInput {
-  readonly name: string;
+  readonly name?: string;
+  readonly title?: string;
+  readonly cron_expr?: string;
   readonly target_kind: "scenario" | "suite" | "pipeline";
   readonly target_id: string;
   readonly environment_id?: string | null;
@@ -1230,11 +1247,17 @@ export interface ScheduleInput {
   readonly target_ref?: string | null;
   readonly target_node_id?: string | null;
   readonly version_policy?: "active" | "latest";
-  readonly interval_minutes: number;
+  readonly interval_minutes?: number;
   readonly timezone?: string;
   readonly enabled?: boolean;
   readonly created_by?: string;
 }
+
+export type ScheduleTickResult = ScheduleOccurrenceRecord[] & {
+  readonly triggered: number;
+  readonly skipped_overlap: number;
+  readonly failed: number;
+};
 
 export interface ScheduleOccurrenceRecord {
   readonly occurrence_id: string;
@@ -1302,6 +1325,20 @@ export interface PortalStreamMessage {
 // ── FullMagValid Central Hub: Auth, Machine Tokens, Deduplication & GitHub Issues ──
 
 export type HubUserRole = "admin" | "member";
+export type RbacRole = "viewer" | "member" | "scientific_reviewer" | "admin";
+export type CatalogTier = "exploratory" | "pr_gate" | "release_gate";
+export type VisualHygieneVerdict = "clean" | "warning" | "failed" | "not_applicable";
+export type ProvisionJobLane = "build_up" | "cleanup" | "reconcile" | "fast_rpc";
+export type ProvisionJobStatus = "queued" | "claimed" | "completed" | "failed" | "cancelled";
+export type ProvisionSlotState =
+  | "empty"
+  | "preparing"
+  | "warm_idle"
+  | "promoting_frontend"
+  | "leased"
+  | "resetting"
+  | "evicting"
+  | "quarantined_blocked";
 
 export interface AuthUserRecord {
   readonly user_id: string;
@@ -1310,10 +1347,13 @@ export interface AuthUserRecord {
   readonly display_name: string | null;
   readonly avatar_url: string | null;
   readonly role: HubUserRole;
+  readonly rbac_role: RbacRole;
   readonly created_at: string;
   readonly updated_at: string;
   readonly last_login_at: string;
 }
+
+export type UserRecord = AuthUserRecord;
 
 export interface UserSessionRecord {
   readonly session_id: string;
@@ -1324,13 +1364,27 @@ export interface UserSessionRecord {
   readonly last_seen_at: string;
 }
 
-export type ApiTokenScope =
-  | "worker:solver"
-  | "worker:ui"
-  | "provisioner"
-  | "reporter"
-  | "operator"
-  | "ci:ingest";
+export const VALID_TOKEN_SCOPES = [
+  "worker:solver",
+  "worker:ui",
+  "provisioner",
+  "reporter",
+  "ci:ingest",
+  "ui:recorder",
+  "operator",
+] as const;
+
+export type ApiTokenScope = (typeof VALID_TOKEN_SCOPES)[number];
+
+export interface CreateApiTokenInput {
+  readonly owner_user_id: string;
+  readonly label: string;
+  readonly scopes: readonly ApiTokenScope[];
+  readonly worker_id?: string | null;
+  readonly worker_type?: WorkerType | null;
+  readonly allowed_environment_ids?: readonly string[];
+  readonly expires_at?: string | null;
+}
 
 export interface ApiTokenRecord {
   readonly token_id: string;
@@ -1342,6 +1396,7 @@ export interface ApiTokenRecord {
   readonly worker_id: string | null;
   readonly worker_type: WorkerType | null;
   readonly allowed_environment_ids: readonly string[];
+  readonly expires_at: string | null;
   readonly created_at: string;
   readonly last_used_at: string | null;
   readonly revoked_at: string | null;
@@ -1583,11 +1638,12 @@ export interface DeclarativeCatalogEntry {
   readonly target: string;
   readonly profile: string;
   readonly timeout_s?: number;
-  readonly test_level: TestLevel;
-  readonly purposes: readonly string[];
-  readonly product_area: ProductArea;
-  readonly evidence_tier: EvidenceTier;
-  readonly execution_adapter: ExecutionAdapter;
+  readonly catalog_tier?: CatalogTier;
+  readonly test_level?: TestLevel;
+  readonly purposes?: readonly string[];
+  readonly product_area?: ProductArea;
+  readonly evidence_tier?: EvidenceTier;
+  readonly execution_adapter?: ExecutionAdapter;
   readonly requested_lane?: ExecutionLane | null;
   readonly repo_suite_key?: string | null;
   readonly watch_paths?: readonly string[];
@@ -2016,9 +2072,13 @@ export interface AlignedSeriesChannel {
   readonly label: string;
   readonly solver_engine: SolverEngineKind;
   readonly discretization: SolverDiscretization | null;
-  readonly device: SolverDevice;
-  readonly precision: SolverPrecision;
+  /** Execution reported by the worker. An unconfirmed request is not a measurement. */
+  readonly device: SolverDevice | null;
+  readonly precision: SolverPrecision | null;
+  readonly requested_device?: SolverDevice | null;
+  readonly requested_precision?: SolverPrecision | null;
   readonly is_baseline: boolean;
+  readonly comparison_issue?: "sweep_mismatch" | null;
   /** Times for these trajectory and residual samples. Omitted by legacy responses. */
   readonly x_values?: readonly number[];
   readonly commit_sha?: string | null;
@@ -2251,4 +2311,102 @@ export interface OracleReferenceResponse {
     readonly attempt_id: string | null;
     readonly status: string;
   } | null;
+}
+
+// ── FullMagValid v4: 4-Lane Provisioner Queue, Slot Pool, RBAC, Four-Eyes Reviews, Audit Log & Release Gate ──
+
+export interface ProvisionJobRecord {
+  readonly job_id: string;
+  readonly attempt_id: string | null;
+  readonly node_id: string;
+  readonly lane: ProvisionJobLane;
+  readonly priority: number;
+  readonly status: ProvisionJobStatus;
+  readonly slot_id: string | null;
+  readonly requested_commit_sha: string | null;
+  readonly payload: Record<string, unknown>;
+  readonly result: Record<string, unknown> | null;
+  readonly error_code: string | null;
+  readonly error_detail: string | null;
+  readonly claimed_by: string | null;
+  readonly lease_expires_at: string | null;
+  readonly attempt_count: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly finished_at: string | null;
+}
+
+export interface ProvisionSlotRecord {
+  readonly node_id: string;
+  readonly slot_id: string;
+  readonly compose_project: string;
+  readonly state: ProvisionSlotState;
+  readonly current_commit_sha: string | null;
+  readonly frontend_ready: boolean;
+  readonly leased_attempt_id: string | null;
+  readonly leased_recorder_session_id: string | null;
+  readonly free_disk_bytes: number | null;
+  readonly block_reason: string | null;
+  readonly updated_at: string;
+}
+
+export type ScientificReviewKind = "criteria_change_approval" | "exploratory_fidelity_waiver";
+
+export interface ScientificReviewRecord {
+  readonly review_id: string;
+  readonly scenario_id: string;
+  readonly version_id: string;
+  readonly review_kind: ScientificReviewKind;
+  readonly author_user_id: string;
+  readonly reviewer_user_id: string;
+  readonly rationale: string;
+  readonly diff_hash: string;
+  readonly created_at: string;
+}
+
+export type SecurityAuditActorKind = "user" | "api_token" | "system";
+
+export interface SecurityAuditLogEntry {
+  readonly audit_id: number;
+  readonly actor_kind: SecurityAuditActorKind;
+  readonly actor_id: string;
+  readonly action: string;
+  readonly target_type: string;
+  readonly target_id?: string | null;
+  readonly ip_address?: string | null;
+  readonly metadata?: Record<string, unknown>;
+  readonly created_at: string;
+}
+
+export interface PaginatedRunsResponse {
+  readonly runs: readonly LabRunRecord[];
+  readonly next_cursor: string | null;
+  readonly limit: number;
+}
+
+export interface ReleaseQualificationGateEntry {
+  readonly scenario_id: string;
+  readonly version_id: string;
+  readonly package_sha256: string;
+  readonly lab_run_id: string;
+  readonly attempt_id: string | null;
+  readonly verdict: Verdict;
+  readonly fidelity_status: FidelityStatusKind | null;
+  readonly visual_hygiene: VisualHygieneVerdict | null;
+  readonly covered_lanes: readonly ExecutionLane[];
+  readonly executed_commit_sha: string;
+}
+
+export interface ReleaseQualificationReceiptV1 {
+  readonly schema_version: "fullmagvalid/release-qualification-receipt-v1";
+  readonly receipt_id: string;
+  readonly git_commit: string;
+  readonly source_snapshot_sha256: string | null;
+  readonly qualified_at: string;
+  readonly hub_origin: string | null;
+  readonly covered_lanes: readonly ExecutionLane[];
+  readonly scenarios: readonly ReleaseQualificationGateEntry[];
+  readonly signature_algorithm: "hmac-sha256" | "ed25519";
+  readonly key_id?: string | null;
+  readonly signature: string;
 }

@@ -11,14 +11,16 @@ owner: fullmag-public-docs
 
 (python-api-runtime-results-problem-statement)=
 ## Contract
-`Result` is the immutable executed (or planned) run outcome returned by `Simulation.plan()` and
-`Simulation.run(...)`: status, resolved backend/mode/precision, diagnostic `notes`, step
-statistics (`steps`), optional `final_magnetization`, and resolved `output_dir`.
+
+Inspect `Result.status` and `Result.notes` first. A plan describes what
+would run. An executed calculation can also provide step data, a final
+magnetization and an output directory.
 
 (python-api-runtime-results-governing-equations)=
 ## Governing equations
-No physical equation is owned here; step energy and torque quantities are defined by the
-interaction pages.
+
+The energy and torque columns depend on the enabled interactions.
+See {doc}`../../physics/foundations/observables` for definitions and units.
 
 (python-api-runtime-results-symbols-and-si-units)=
 ## Symbols and SI units
@@ -56,7 +58,7 @@ names raise immediately. `save_state(...)` requires `final_magnetization is not 
 | `Result.scalar_descriptors` | `() -> tuple[ScalarQuantityDescriptor, ...]` | Return the full tuple of known scalar quantity descriptors |
 | `Result.save_state` | `(path: str \| Path, *, format: str = "auto", dataset: str = "values") -> Path` | Persist `final_magnetization` to `json`, `zarr`, `h5`, `ovf`, `npz`, or `npy` (raises if `final_magnetization` is `None`) |
 
-### Complete stage-first context
+### Example
 
 Reading a result follows the same stage-first study that produced it; this page does not construct
 a standalone `Result`.
@@ -80,14 +82,13 @@ film.alpha = 0.02
 film.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
 study.exchange()
 study.stages.add_run(stage_id="run", until=1.0e-12)
-
-# After execution, the resolved Result exposes readers, descriptors, notes, and state export:
-# result.notes
-# result.scalar_descriptor("e_total")
-# result.scalar_descriptors()
-# result.series("e_total"), result.last("max_torque_T")
-# result.save_state("final_m.zarr", format="zarr", dataset="values")
 ```
+
+After a completed run, use `result.series("e_total")` for the energy
+trace or `result.last("max_torque_T")` for the last torque. Inspect
+`result.scalar_descriptors()` for available columns. If the result has
+a final magnetization, `result.save_state("final_m.zarr", format="zarr")`
+writes it to a new file or group.
 
 (python-api-runtime-results-problem-ir)=
 ## ProblemIR
@@ -97,10 +98,12 @@ study.stages.add_run(stage_id="run", until=1.0e-12)
 (python-api-runtime-results-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-Requested intent is the value authored by Python and preserved in `ProblemIR`; resolved execution is the planner or realization result. Validation errors identify the violated domain rule, and unsupported combinations are rejected explicitly rather than silently substituted.
-
-An unknown scalar quantity or a missing region raises immediately. `save_state(...)` on a result
-without `final_magnetization` raises an explanatory error.
+| Check | What to look for |
+|---|---|
+| Requested intent | Look up the selected outputs in the stage definition. |
+| Resolved execution | Check `status`, then compare the available columns and files with the request. |
+| Validation errors | An unknown scalar or missing region raises an error. |
+| Unsupported combinations | `save_state(...)` needs `final_magnetization`. A planned result has no final state. |
 
 (python-api-runtime-results-discrete-realization)=
 ## Discrete realization
@@ -133,7 +136,8 @@ Quantity definitions belong to the interaction and outputs pages.
 
 ## Control Room support
 
-Status: Runtime and provenance data are inspection-only; they are not standalone authoring controls.
+Open **Diagnostics** to review execution details. To change the settings for a future run,
+use **Study → Execution**.
 
 | Python/API surface | Control Room path | Status | Transaction |
 |---|---|---|---|

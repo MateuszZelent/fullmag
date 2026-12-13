@@ -1,7 +1,7 @@
 ---
 title: "FEM shared-domain assembly"
 description: "Entry point for conforming FEM assembly, build modes, fallbacks, selectors and attributes."
-summary: "Shared-domain assembly turns object and universe authoring into one revisioned solver mesh. Its manifest must prove conformity, semantic ownership, actual build mode, topology and fallback status."
+summary: "Shared-domain assembly combines object and airbox settings into one solver mesh and records its topology and build mode."
 status: implemented
 doc_kind: reference
 audience: user
@@ -14,12 +14,12 @@ source_of_truth: "Shared-domain asset pipeline, pure_prism and mixed build modes
 (public-docs-numerical-methods-meshing-fem-shared-domain-index)=
 # FEM shared-domain assembly
 
-Shared-domain assembly turns object and universe authoring into one revisioned solver mesh. Its manifest must prove conformity, semantic ownership, compact marker mapping, actual build mode, topology and fallback status.
+The shared-domain builder combines object and airbox settings into one revisioned solver mesh. Its manifest records conformity, region ownership, cell families, build mode and fallback status.
 
 ::::{admonition} Implementation status
 :class: important
 
-Conforming OCC tetrahedral assembly (`conformal_occ`), pure-prism P2 assembly (`pure_prism_extruded_shared_domain`), and mixed `prism6 + pyramid5 + tet4` assembly (`single_geometry_geo_mixed` with `layers=2` Chebyshev-center untangling) are implemented and certified via mutually exclusive topology certificates. Periodic pairing remains separately qualified and must be verified in the manifest.
+The builder supports conforming OCC tetrahedra, pure-prism P2 meshes and mixed prism, pyramid and tetrahedron meshes. Separate topology certificates identify each route. Periodic pairing has its own qualification status; check the build manifest.
 ::::
 
 ## Scope and purpose

@@ -11,12 +11,10 @@ owner: fullmag-public-docs
 
 ## 1. What it is and when to use it
 
-Object mesh policy is **owned by the object**: every magnetic object carries its
-own recipe (`PerObjectMeshRecipe`) that overrides study-level defaults. This is the
-"per-object mesh config" layer of the three-layer FEM mesh doctrine (universe →
-object → shared solver mesh).
-
-Mode selection:
+Set defaults for the study, then use `film.mesh(...)` to refine a
+particular object. Its `PerObjectMeshRecipe` overrides the defaults
+for that object. FullMag combines these settings into a single
+conforming mesh.
 
 | Need | Page |
 |---|---|
@@ -24,18 +22,14 @@ Mode selection:
 | thin film, through-thickness target | {doc}`thin-film-tetrahedral` |
 | exact prism layers (mixed P1 or `pure_prism_p2`) | {doc}`swept-prism` |
 | swept hexes (non-production) | {doc}`swept-hex` |
-| surface refinement | {doc}`boundary-layers` |
+| boundary-layer settings and their 3D limits | {doc}`boundary-layers` |
 | external prebuilt shared-domain mesh | {doc}`imported-mesh` |
 
-Impact on the simulation: the object recipe controls local gradient resolution
-(exchange, domain walls, interfaces) independently per object; the final mesh
-remains one conforming shared-domain mesh.
+## 2. Choose a size for the magnetic elements
 
-## 2. Physical and mathematical explanation
-
-An authoring layer, not a physical model. The object recipe selects the discrete
-space locally for that object; cross-object consistency is provided by the shared
-solver mesh. Size the elements with respect to the exchange length:
+A domain wall or interface may need finer elements than the bulk.
+Use the exchange length as a starting point and check convergence
+by reducing the size.
 
 $$
 l_{\mathrm{ex}} = \sqrt{\frac{2A}{\mu_0 M_s^2}},
@@ -77,10 +71,7 @@ film.Aex = 13.0e-12
 film.alpha = 0.02
 film.m = fm.texture.uniform(1.0, 0.0, 0.0)
 
-# Ordinary unstructured policy:
 film.mesh(minimum_element_size=2.5 * nm, maximum_element_size=5 * nm, order=1)
-# ...or explicit thin-film topology:
-# film.mesh.thin_film(layers=4, topology="tetrahedral", maximum_element_size=5 * nm)
 
 study.exchange()
 study.demag(model="airbox", variant="robin")
@@ -115,7 +106,9 @@ Model Explorer
         └── Mesh            → selection kind: object.mesh
 ```
 
-The **Object Mesh Policy** inspector (`apps/control-room/src/modules/inspector/panels/mesh-details/ObjectMeshSpecPanel.tsx` / `apps/control-room/src/modules/inspector/panels/ObjectMeshPolicyPanelModel.ts`, plus `apps/control-room/src/modules/inspector/inspectors/mesh/MeshRootSpec.tsx`) groups size presets, element size parameters, thin-film strategy (`swept_prism` layer counts from `mesh.exact_layer_count` with `swept_hex` disabled), interface/edge refinement, core relaxation, backend parameters, advanced JSON, and the Quality/History tabs (`MeshQualityStatisticsView`). Full description: {doc}`../../../../frontend/meshing/object-mesh`. For GPU demagnetization and thin-film discretization acceleration, see {ref}`numerical-methods-performance-fem-gpu-demag`.
+Use **Object Mesh Policy** to set sizes, refine interfaces or choose
+a thin-film mesh. Apply the changes and select **Build Mesh**.
+See {doc}`/frontend/meshing/object-mesh` for the available controls.
 
 ```{image} /_static/images/ui/inspector-fem-mesh-and-airbox.png
 :alt: Semantic Inspector Object Mesh Policy and Airbox Mesh controls for magnetic bodies
@@ -131,7 +124,7 @@ The **Object Mesh Policy** inspector (`apps/control-room/src/modules/inspector/p
 
 | Solver | Device | Status | Notes |
 |---|---|---|---|
-| FEM | CPU | implemented | all modes except `swept_hex` |
+| FEM | CPU | implemented | Tetrahedra and supported prism meshes. The Gmsh boundary-layer field is limited to 2D. |
 | FEM | GPU | capability-gated | identical content-addressed mesh |
 | FDM | CPU/GPU | not applicable | per-magnet grids: {doc}`../../fdm/per-magnet-grids` |
 

@@ -10,6 +10,7 @@ jobs:
   contracts:
     name: TestLab ${{ matrix.target }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -21,7 +22,57 @@ jobs:
       - name: Build and run the TestLab test target
         env:
           TARGET: ${{ matrix.target }}
-        run: docker build --target test --progress=plain -f "testlab/deploy/Dockerfile.$TARGET" testlab
+        run: |
+          contexts=()
+          if [[ "$TARGET" == portal ]]; then
+            contexts+=(--build-context ci-scripts=./scripts/ci)
+          fi
+          docker build "${contexts[@]}" --target test --progress=plain -f "testlab/deploy/Dockerfile.$TARGET" testlab
+      - name: Exercise the production portal in an isolated browser
+        if: matrix.target == 'portal'
+        run: docker build --target browser-test --progress=plain -f testlab/deploy/Dockerfile.portal testlab
+
+  windows-hub-readiness:
+    name: TestLab Windows Hub readiness
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Exercise Windows PowerShell updater readiness and retry
+        shell: powershell
+        run: ./testlab/deploy/windows/test-hub-readiness.ps1
+
+  windows-hub:
+    name: TestLab Windows Hub update and rollback
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+      - name: Build the same app-next tree as an already installed updater
+        shell: powershell
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "app-next"
+          Copy-Item -Recurse -LiteralPath .\testlab -Destination $stage
+          Set-Location $stage
+          npm.cmd ci --no-audit --no-fund
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm.cmd run build
+      - name: Exercise NTFS junctions, the real API and rollback under PowerShell 5.1
+        shell: powershell
+        run: |
+          node --test testlab/deploy/windows/prepare-hub.test.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\testlab\deploy\windows\test-update.ps1 -PreparedBuild (Join-Path $env:RUNNER_TEMP "app-next")
 
   native-studies:
     name: TestLab FDM CPU and FEM planning

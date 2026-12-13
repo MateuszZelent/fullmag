@@ -50,15 +50,16 @@ source_of_truth: readme.md
 </div>
 
 <div class="fm-home-intro">
-  <p class="fm-home-eyebrow">Documentation organized by layer</p>
-  <h2>Frontend, backend, and Python API are separate documentation families.</h2>
-  <p>Control Room behavior is documented under Frontend; physical equations, numerical realization, and runtime contracts under Backend; and public authoring commands and parameters under Python API. Install the pure-Python DSL from <a href="https://pypi.org/project/fullmag/">PyPI (<code>pip install fullmag</code>)</a> and run solves inside the Docker Compose DEV runtime.</p>
+  <h2>Simulate a magnetic film, follow its motion or find its resonances.</h2>
+  <p>Build a model in Python or Control Room. Choose a regular grid for finite differences (FDM) or a mesh that follows the sample boundary for finite elements (FEM). Start with a film relaxation, then inspect the magnetization or calculate a spin-wave spectrum.</p>
+
   <div class="fm-home-actions">
     <a class="fm-home-action fm-home-action--primary" href="getting-started/index.html">Getting started</a>
+    <a class="fm-home-action" href="tutorials/eigensolve.html">Eigenmodes and dispersion</a>
     <a class="fm-home-action" href="tutorials/index.html">Tutorials</a>
     <a class="fm-home-action" href="getting-started/interactive-python.html">Live Python (REPL)</a>
-    <a class="fm-home-action" href="frontend/index.html">Frontend</a>
-    <a class="fm-home-action" href="backend/index.html">Backend</a>
+    <a class="fm-home-action" href="frontend/index.html">Control Room</a>
+    <a class="fm-home-action" href="backend/index.html">Physics and solvers</a>
     <a class="fm-home-action" href="python-api/index.html">Python API</a>
     <a class="fm-home-action" href="examples/index.html">Examples</a>
     <a class="fm-home-action" href="validation/index.html">Validation</a>
@@ -73,7 +74,7 @@ source_of_truth: readme.md
 :class: fm-ui-figure
 :width: 100%
 
-The FullMag Control Room unified workspace for authoring FDM and FEM models, monitoring live Python sessions, visualizing 2D/3D vector fields, and analyzing spectral and time-domain results.
+Control Room shows the model tree, the magnetization field and the settings for the selected object.
 ```
 
 ```{toctree}
@@ -90,49 +91,22 @@ validation/index
 acknowledgements/index
 ```
 
-## How to use this documentation
+## Choose a starting point
 
-| Question | Canonical branch |
+| I want to… | Start here |
 |---|---|
-| How do I operate the browser application? | {doc}`frontend/index` |
-| What algorithm and data structure does the solver execute? | {doc}`backend/index` |
-| How are FDM/FEM CPU and CUDA solvers accelerated and preflight-checked? | {ref}`numerical-methods-performance` |
-| Which Python command or parameter should I use? | {doc}`python-api/index` |
-| Where are worked end-to-end physics examples (including isolated phonons)? | {doc}`examples/index` |
-| How was a capability validated? | {doc}`validation/index` |
-| How do I run a first study? | {doc}`getting-started/index` |
-| How do I build and run my first study in the browser? | {doc}`tutorials/index` |
-| Where are EU grant details, institutional credits, and inspired-solver citations? | {doc}`acknowledgements/index` |
+| Write a study or start the solver | {doc}`getting-started/installation` |
+| Compare the same film on a grid and a mesh | {doc}`getting-started/first-fdm-simulation` and {doc}`getting-started/first-fem-simulation` |
+| Change a field from a notebook | {doc}`getting-started/interactive-python` |
+| Compute spin-wave modes or a nonlinear response | {doc}`tutorials/eigensolve` |
+| Compare eigenfrequencies with a pulse spectrum | {doc}`tutorials/control-room-magnonic-crystal-fmr` |
+| Model a film on an elastic substrate | {doc}`examples/magnetoelastic/index` |
+| Check whether a model runs on my GPU | {doc}`getting-started/choosing-a-solver` and {doc}`validation/qualification-status` |
 
-A capability can appear in more than one branch, with each branch documenting its own layer. For example,
-**FEM meshing** is split into:
-
-- Frontend: panels, drafts, Apply/Build transactions, reports, and visualization;
-- Backend: Gmsh/MFEM realization, topology, conformity, fallbacks, and numerical validity;
-- Python API: `FEM`, `PerObjectMeshRecipe`, `study.universe.mesh(...)`, object mesh helpers,
-  parameter tables, and `ProblemIR` lowering.
-
-## Simulation data flow
-
-```text
-Python API or Control Room
-            │
-            ▼
-      canonical ProblemIR
-            │
-            ▼
- planner and capability resolution
-            │
-            ▼
- backend mesh / operators / stages
-            │
-            ▼
- artifacts, diagnostics, provenance
-```
-
-Requested intent and resolved execution are never treated as the same object. A mesh parameter
-entered in Python or the UI is a request; the generated mesh, its topology, quality, markers,
-fallbacks, and digest are backend evidence.
+The [Python package](https://pypi.org/project/fullmag/) lets you create a study
+locally. A running FullMag instance performs the calculation. Check the
+{doc}`run record <architecture/provenance>` for the mesh, solver and device
+used to produce a result.
 
 ## Funding & European Union grant acknowledgement
 
@@ -164,14 +138,10 @@ fallbacks, and digest are backend evidence.
   </div>
 </div>
 
-## Scientific heritage & ecosystem
+## Software and references
 
-FullMag's workflow, numerical abstractions, and benchmark suite draw inspiration from pioneering
-open-source micromagnetic packages — including **MuMax3**, **Amumax**, **mumax⁺**, **Boris
-Computational Spintronics**, **OOMMF**, **TetraX**, **Tetmag**, and **NeuralMag** — as well as
-core scientific libraries such as **MFEM**, **Gmsh**, **hypre**, **libCEED**, and **PETSc/SLEPc**.
-See {doc}`acknowledgements/index` for full attributions, software descriptions, and literature
-citations with DOIs.
+See {doc}`acknowledgements/index` for the micromagnetic packages, numerical
+libraries and research papers that informed FullMag.
 
 ## Citation
 

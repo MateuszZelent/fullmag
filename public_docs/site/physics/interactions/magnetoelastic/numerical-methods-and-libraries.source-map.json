@@ -1,7 +1,7 @@
 {
   "document": {
-    "reviewed_revision": "8611d4a8d2a3dc621d78972768f767e5c9398648",
-    "reviewed_at": "2026-12-04",
+    "reviewed_revision": "eba164348cbbba34bd65b6484a5f83444b19bffc",
+    "reviewed_at": "2026-12-12",
     "path": "public_docs/site/physics/interactions/magnetoelastic/numerical-methods-and-libraries.md",
     "title": "Magnetoelastic numerical methods, HPC optimization, and solver libraries",
     "interaction": "magnetoelastic"
@@ -11,25 +11,25 @@
       "solver": "FDM",
       "device": "CPU",
       "status": "validated",
-      "reason": "Virieux Velocity-Verlet, HEVI IMEX-z, SpectralZThomasPCG, oneMKL PARDISO (libgomp-only), staggered mixed u-p (G11), Barnett/EdH (G9), Nanson shape rotation (G10), 1D-z Floquet zgeev, 3D Harmonic Balance, and elastic_only verified against G1-G11 and analytical dispersion oracles."
+      "reason": "G1-G11 results include the FDM CPU lane; G12 defines piezoelectric/SAW checks, and G13.2-G13.3 define Schoenberg and Green-Lagrange checks. Piezoelectric SpectralZThomasPCG, Green-Lagrange imex_z or mixed u-p, and spectral Green-Lagrange without an equilibrium tangent fail closed."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "validated",
-      "reason": "3.5D ping-pong SMEM CUDA Virieux Verlet/IMEX-z, cuDSS/GMG quasistatics, staggered mixed u-p cuDSS (G11), Barnett/EdH (G9), Nanson shape rotation (G10), cusolverDnXgeev Floquet, complex cuDSS Harmonic Balance, and elastic_only verified on RTX 4080 SUPER against G1-G11."
+      "reason": "G1-G11 results cover the FDM GPU path on RTX 4080 SUPER; G12 defines piezoelectric/SAW checks, and G13.2-G13.3 define Schoenberg and Green-Lagrange checks. Unsupported piezoelectric or Green-Lagrange solver combinations fail closed."
     },
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "validated",
-      "reason": "Generalized-alpha, Central Difference, PGBB/NCG, Taylor-Hood P2/P1 (G11), Barnett/EdH (G9), Nanson shape rotation (G10), oneMKL PARDISO (mtype=2/-2/13), parallel MUMPS inertia, SLEPc EPS_GNHEP, coupled FrequencyResponse, 3-weight ParMETIS 4-rank MPI G8, and elastic_only verified against G1-G11."
+      "reason": "G1-G11 results include 4-rank MPI G8; G12 defines piezoelectric/SAW checks; G13.1 defines Taylor-Hood P2/P1 spectral checks; G13.2-G13.3 define Schoenberg and Green-Lagrange checks. The v2.2 spectral entrypoint is required for Taylor-Hood modes."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "validated",
-      "reason": "GpuElasticCudssSolver Frozen-Factor PCG and symmetric indefinite Taylor-Hood P2/P1 (G11), Barnett/EdH (G9), Nanson shape rotation (G10), libCEED PA + Hypre 3.1.0 GPU BoomerAMG, Generalized-alpha, Central Difference, complex cuDSS Block-Ritz and coupled FrequencyResponse, and elastic_only verified on RTX 4080 SUPER against G1-G11."
+      "reason": "G1-G11 results cover the FEM GPU path on RTX 4080 SUPER; G12 defines piezoelectric/SAW checks; G13.1 defines Taylor-Hood P2/P1 spectral checks; G13.2-G13.3 define Schoenberg and Green-Lagrange checks. Taylor-Hood with CentralDifference or SPD pcg_boomeramg_rbm fails closed."
     }
   ],
   "sources": [
@@ -140,6 +140,18 @@
       "path": "backends/fem/gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu",
       "symbol": "solve_magnon_polaron_gpu_block_ritz",
       "responsibility": "Run complex cuDSS (CUDSS_C_64F) GPU Block-Ritz eigensolver and driven response."
+    },
+    {
+      "id": "g12-piezo-saw-gate",
+      "path": "examples/validation/magnetoelastic_g12_piezo_saw.py",
+      "symbol": "run_g12",
+      "responsibility": "Define piezoelectric plate, SAW/IDT, reciprocity, energy, and coupled SAW-FMR qualification checks."
+    },
+    {
+      "id": "g13-v22-gate",
+      "path": "examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py",
+      "symbol": "run_g13",
+      "responsibility": "Define Taylor-Hood spectral, Schoenberg interface, and Green-Lagrange finite-strain qualification checks."
     }
   ],
   "symbols": [

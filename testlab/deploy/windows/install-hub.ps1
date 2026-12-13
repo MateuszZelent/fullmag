@@ -80,11 +80,35 @@ function Invoke-NativeChecked([scriptblock]$Command, [string]$FailureMessage, [i
     } finally {
         $ErrorActionPreference = $prevPref
     }
-    if ($code -gt $MaxOkExitCode) {
+    if ($code -lt 0 -or $code -gt $MaxOkExitCode) {
         $details = ($output | Out-String).Trim()
         throw "$FailureMessage (exit code $code)`n$details"
     }
     return $output
+}
+
+function Test-HubInstallProcess($Process, [string]$RootPath) {
+    if ($Process.Name -eq "caddy.exe") {
+        return $Process.ExecutablePath -eq (Join-Path $RootPath "bin\caddy.exe")
+    }
+    if ($Process.Name -ne "node.exe" -or -not $Process.CommandLine) { return $false }
+    $entry = Join-Path $RootPath "app\portal\api\dist\main.js"
+    return $Process.CommandLine -match ('^\s*(?:"[^"]+"|\S+)\s+(?:--no-warnings\s+)?"?' + [regex]::Escape($entry) + '"?\s*$')
+}
+
+function Resolve-InstallQueue([string]$Path, [DateTimeOffset]$Since) {
+    # Called only after stopping the old portal and while holding update.lock.
+    # Earlier portals could enqueue work even after the installer took the lock.
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $pending = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($pending.state -ne "queued" -or [DateTimeOffset]$pending.started_at -lt $Since) { return }
+    $pending.state = "idle"
+    $now = [DateTime]::UtcNow.ToString("o")
+    $pending | Add-Member -NotePropertyName updated_at -NotePropertyValue $now -Force
+    $pending | Add-Member -NotePropertyName finished_at -NotePropertyValue $now -Force
+    $tmp = "$Path.tmp-$PID"
+    Write-Utf8NoBom $tmp ($pending | ConvertTo-Json -Depth 4)
+    Move-Item -Force -LiteralPath $tmp -Destination $Path
 }
 
 if (-not $SourceTestlabDir) {
@@ -117,12 +141,22 @@ Write-Host "Node runtime OK: $nodeVerRaw ($($nodeCmd.Source))"
 
 Write-Step "2/8 Validating directory layout, fullmagvalid.env, and NTFS ACLs"
 $DataRoot = $DataRoot.TrimEnd("\")
+$updateHubSrc = Join-Path $PSScriptRoot "update-hub.ps1"
+if (-not (Test-Path -LiteralPath $updateHubSrc -PathType Leaf)) {
+    throw "Missing updater script next to install-hub.ps1: $updateHubSrc"
+}
+# Even creating app between the updater's two renames breaks the swap.
+$installStarted = [DateTimeOffset]::UtcNow
+$installLock = & $updateHubSrc -DataRoot $DataRoot -AcquireInstallLock
+if ($installLock -isnot [IO.FileStream]) { throw "Cannot acquire the Hub deployment lock." }
+try {
 $dirs = @(
     $DataRoot,
     (Join-Path $DataRoot "app"),
     (Join-Path $DataRoot "bin"),
     (Join-Path $DataRoot "config"),
     (Join-Path $DataRoot "data"),
+    (Join-Path $DataRoot "data\backups"),
     (Join-Path $DataRoot "artifacts"),
     (Join-Path $DataRoot "caddy-data"),
     (Join-Path $DataRoot "logs")
@@ -180,18 +214,16 @@ Write-Host "Env file verified and NTFS ACL restricted on $DataRoot (SYSTEM, Admi
 
 Write-Step "3/8 Stopping any existing FullMagValid tasks before update"
 foreach ($taskName in @("FullMagValid-Caddy", "FullMagValid-Server")) {
-    $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    $existing = Get-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction SilentlyContinue
     if ($existing) {
-        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        Stop-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction Stop
     }
 }
 Start-Sleep -Seconds 2
 # Also terminate any lingering node.exe / caddy.exe spawned from this DataRoot so files and ports are cleanly freed.
 try {
     $lingering = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-        ($_.Name -eq "node.exe" -or $_.Name -eq "caddy.exe") -and
-        $_.CommandLine -and
-        $_.CommandLine.IndexOf($DataRoot, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+        Test-HubInstallProcess $_ $DataRoot
     }
     foreach ($p in $lingering) {
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
@@ -200,6 +232,12 @@ try {
     # Ignore CIM query errors on restricted hosts.
 }
 Start-Sleep -Seconds 1
+try {
+    Resolve-InstallQueue (Join-Path $DataRoot "data\update-status.json") $installStarted
+} catch {
+    # A damaged status file must not strand the server after it has stopped.
+    Write-Warning "Could not reconcile a queued update. Check data\update-status.json after installation."
+}
 
 Write-Step "4/8 Installing Caddy with Cloudflare DNS-01 module"
 $caddyExe = Join-Path $DataRoot "bin\caddy.exe"
@@ -375,15 +413,58 @@ exit `$proc.ExitCode
 "@
 Write-Utf8WithBom -Path $runCaddyPs1 -Content $runCaddyScript
 
-$updateHubSrc = Join-Path $PSScriptRoot "update-hub.ps1"
 $updateHubPs1 = Join-Path $DataRoot "bin\update-hub.ps1"
-if (-not (Test-Path -LiteralPath $updateHubSrc)) {
-    throw "Missing updater script next to install-hub.ps1: $updateHubSrc"
-}
 Write-Utf8WithBom -Path $updateHubPs1 -Content (Get-Content -LiteralPath $updateHubSrc -Raw -Encoding UTF8)
 
+$resolvedDbPath = if ($envMap.ContainsKey("FULLMAGVALID_DB_PATH") -and $envMap["FULLMAGVALID_DB_PATH"]) {
+    $envMap["FULLMAGVALID_DB_PATH"].Trim()
+} else {
+    Join-Path $DataRoot "data\fullmagvalid.sqlite"
+}
+$resolvedArtifactsDir = if ($envMap.ContainsKey("FULLMAGVALID_ARTIFACTS_DIR") -and $envMap["FULLMAGVALID_ARTIFACTS_DIR"]) {
+    $envMap["FULLMAGVALID_ARTIFACTS_DIR"].Trim()
+} else {
+    Join-Path $DataRoot "artifacts"
+}
+$dbPathEsc = Escape-PsSingle $resolvedDbPath
+$artifactsDirEsc = Escape-PsSingle $resolvedArtifactsDir
+$backupsRootEsc = Escape-PsSingle (Join-Path $DataRoot "data\backups")
+$backupScriptEsc = Escape-PsSingle (Join-Path $appDir "deploy\backup-restore.mjs")
+$backupLogEsc = Escape-PsSingle (Join-Path $DataRoot "logs\backup.log")
+
+$runBackupPs1 = Join-Path $DataRoot "bin\run-backup.ps1"
+$runBackupScript = @"
+`$ErrorActionPreference = 'Stop'
+`$stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')
+`$outDir = Join-Path '$backupsRootEsc' "daily-`$stamp"
+`$output = & '$nodeExeEsc' --no-warnings '$backupScriptEsc' backup --db '$dbPathEsc' --artifacts '$artifactsDirEsc' --out `$outDir 2>&1
+`$exitCode = `$LASTEXITCODE
+Add-Content -LiteralPath '$backupLogEsc' -Value ("[`$(Get-Date -Format o)] exit=`$exitCode out=`$outDir`r`n" + (`$output | Out-String)) -Encoding UTF8
+if (`$exitCode -ne 0) {
+    exit `$exitCode
+}
+`$oldSnapshots = @(Get-ChildItem -LiteralPath '$backupsRootEsc' -Directory -Filter 'daily-*' -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -Skip 14)
+foreach (`$old in `$oldSnapshots) {
+    Remove-Item -Recurse -Force -LiteralPath `$old.FullName -ErrorAction SilentlyContinue
+}
+exit 0
+"@
+Write-Utf8WithBom -Path $runBackupPs1 -Content $runBackupScript
+
+$refreshWslFirewallPs1 = Join-Path $DataRoot "bin\refresh-wsl-firewall.ps1"
+$refreshWslFirewallScript = @"
+`$ErrorActionPreference = 'Stop'
+`$ruleName = 'FullMagValid-HTTPS-WSL-$HttpsPort'
+Get-NetFirewallRule -DisplayName `$ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+`$wslAdapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { `$_.Name -like 'vEthernet (WSL*' })
+foreach (`$wslNic in `$wslAdapters) {
+    New-NetFirewallRule -DisplayName `$ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $HttpsPort -InterfaceAlias `$wslNic.Name -Profile Any | Out-Null
+}
+"@
+Write-Utf8WithBom -Path $refreshWslFirewallPs1 -Content $refreshWslFirewallScript
+
 # Verify generated supervisor & updater scripts parse cleanly in Windows PowerShell 5.1 before registering tasks.
-foreach ($wrapper in @($runServerPs1, $runCaddyPs1, $updateHubPs1)) {
+foreach ($wrapper in @($runServerPs1, $runCaddyPs1, $runBackupPs1, $refreshWslFirewallPs1, $updateHubPs1)) {
     $parseErrs = $null
     $parseToks = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile($wrapper, [ref]$parseToks, [ref]$parseErrs)
@@ -461,21 +542,32 @@ $caddyAction = New-ScheduledTaskAction `
 $updaterAction = New-ScheduledTaskAction `
     -Execute "powershell.exe" `
     -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$updateHubPs1`" -DataRoot `"$DataRoot`""
-$updaterSettings = New-ScheduledTaskSettingsSet `
-    -AllowStartIfOnBatteries `
-    -DontStopIfGoingOnBatteries `
-    -ExecutionTimeLimit (New-TimeSpan -Minutes 30) `
-    -MultipleInstances IgnoreNew
+$backupAction = New-ScheduledTaskAction `
+    -Execute "powershell.exe" `
+    -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runBackupPs1`""
+$wslFirewallAction = New-ScheduledTaskAction `
+    -Execute "powershell.exe" `
+    -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$refreshWslFirewallPs1`""
+$maintenanceOptions = @{
+    AllowStartIfOnBatteries = $true
+    DontStopIfGoingOnBatteries = $true
+    MultipleInstances = "IgnoreNew"
+}
+$updaterSettings = New-ScheduledTaskSettingsSet @maintenanceOptions -ExecutionTimeLimit (New-TimeSpan -Minutes 60)
+$maintenanceSettings = New-ScheduledTaskSettingsSet @maintenanceOptions -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
 
 $bootTrigger = New-ScheduledTaskTrigger -AtStartup
+$dailyBackupTrigger = New-ScheduledTaskTrigger -Daily -At 3:15am
 $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 
-Register-ScheduledTask -TaskName "FullMagValid-Server" -Action $serverAction -Trigger $bootTrigger -Principal $principal -Settings $taskSettings -Force | Out-Null
-Register-ScheduledTask -TaskName "FullMagValid-Caddy" -Action $caddyAction -Trigger $bootTrigger -Principal $principal -Settings $taskSettings -Force | Out-Null
-Register-ScheduledTask -TaskName "FullMagValid-Updater" -Action $updaterAction -Principal $principal -Settings $updaterSettings -Force | Out-Null
+Register-ScheduledTask -TaskName "FullMagValid-Server" -TaskPath "\" -Action $serverAction -Trigger $bootTrigger -Principal $principal -Settings $taskSettings -Force | Out-Null
+Register-ScheduledTask -TaskName "FullMagValid-Caddy" -TaskPath "\" -Action $caddyAction -Trigger $bootTrigger -Principal $principal -Settings $taskSettings -Force | Out-Null
+Register-ScheduledTask -TaskName "FullMagValid-Updater" -TaskPath "\" -Action $updaterAction -Principal $principal -Settings $updaterSettings -Force | Out-Null
+Register-ScheduledTask -TaskName "FullMagValid-Backup" -TaskPath "\" -Action $backupAction -Trigger $dailyBackupTrigger -Principal $principal -Settings $maintenanceSettings -Force | Out-Null
+Register-ScheduledTask -TaskName "FullMagValid-WSL-Firewall" -TaskPath "\" -Action $wslFirewallAction -Trigger $bootTrigger -Principal $principal -Settings $maintenanceSettings -Force | Out-Null
 
-Start-ScheduledTask -TaskName "FullMagValid-Server"
-Start-ScheduledTask -TaskName "FullMagValid-Caddy"
+Start-ScheduledTask -TaskName "FullMagValid-Server" -TaskPath "\"
+Start-ScheduledTask -TaskName "FullMagValid-Caddy" -TaskPath "\"
 
 $localHealthUrl = "http://127.0.0.1:$InternalPort/api/health"
 $localOk = $false
@@ -514,4 +606,7 @@ if ($httpsOk) {
     Write-Host "Logs: $DataRoot\logs\server.log and $DataRoot\logs\caddy.log"
 } else {
     Write-Warning "Local API is running, but $publicHealthUrl did not respond within 120s (first-time DNS-01 propagation may still be finishing). Check $DataRoot\logs\caddy.log."
+}
+} finally {
+    $installLock.Dispose()
 }

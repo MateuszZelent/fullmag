@@ -15,7 +15,9 @@ source_of_truth: "LLG and AdaptiveTimestep validation, ProblemIR lowering, and e
 (numerical-methods-time-integration-explicit-runge-kutta-problem-statement)=
 ## Scope and purpose
 
-This chapter documents the explicit Runge–Kutta (`heun`, `rk4`, `rk23`, `rk45`) and fixed-step multistep (`abm3`) time integrators used by FullMag to advance the semi-discrete Landau–Lifshitz–Gilbert (LLG) equation, together with their relationship to the adaptive coupled spin-transport scheme (`coupled_imex_ark2`). It covers stage equations, embedded error estimators, First-Same-As-Last (FSAL) stage reuse, unit-sphere stage normalization, GPU kernel fusion and potential prediction, reusable workspace allocation, and cross-lane implementation mapping across FEM and FDM CPU/GPU realizations.
+This page describes `heun`, `rk4`, `rk23`, `rk45` and fixed-step `abm3` for the semi-discrete LLG
+equation. It distinguishes them from `coupled_imex_ark2`, which advances coupled spin transport.
+Later sections give the stage formulas, error estimates, FSAL reuse and CPU/GPU support.
 
 (numerical-methods-time-integration-explicit-runge-kutta-governing-equations)=
 ## Scientific and numerical model

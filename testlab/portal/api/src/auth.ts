@@ -1,10 +1,24 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import type { ApiTokenRecord, ApiTokenScope, AuthUserRecord, WorkerCredentialBinding } from "@testlab/contracts";
-import { ForbiddenError, TestLabError, TestLabStore, ValidationError } from "@testlab/orchestration";
+import {
+  VALID_TOKEN_SCOPES as CONTRACT_VALID_TOKEN_SCOPES,
+  type ApiTokenRecord,
+  type ApiTokenScope,
+  type AuthUserRecord,
+  type RbacRole,
+  type WorkerCredentialBinding,
+} from "@testlab/contracts";
+import {
+  ForbiddenError,
+  TestLabError,
+  TestLabStore,
+  ValidationError,
+  type SecurityAuditContext,
+} from "@testlab/orchestration";
 
 import type { GitHubOAuthConfig, PortalAuthMode } from "./config.js";
+import { extractClientIp, type TokenBucketRateLimiter } from "./rate-limit.js";
 import { buildSecurityHeaders, isRequestHttps } from "./security.js";
 
 export interface AuthenticatedPrincipal {
@@ -12,6 +26,7 @@ export interface AuthenticatedPrincipal {
   readonly actorLogin: string;
   readonly user: AuthUserRecord | null;
   readonly apiToken: ApiTokenRecord | null;
+  readonly rbacRole: RbacRole;
   readonly isAdmin: boolean;
 }
 
@@ -23,6 +38,42 @@ export interface AuthControllerOptions {
   readonly githubOAuth: GitHubOAuthConfig | null;
   readonly githubIssuesToken?: string | null;
   readonly fetchImpl?: typeof fetch;
+  readonly authStartRateLimiter?: TokenBucketRateLimiter;
+}
+
+const DEFAULT_HTTP_TOKEN_TTL_DAYS = 90;
+const MAX_HTTP_TOKEN_TTL_DAYS = 365;
+const DAY_MS = 86_400_000;
+const CLOCK_SKEW_GRACE_MS = 60_000;
+
+export function toSecurityAuditContext(
+  principal: AuthenticatedPrincipal | null,
+  req: IncomingMessage,
+  trustProxy: boolean,
+): SecurityAuditContext {
+  const ipAddress = extractClientIp(req, trustProxy);
+  if (!principal) {
+    return { actor_kind: "system", actor_id: "anonymous", ip_address: ipAddress };
+  }
+  if (principal.kind === "user") {
+    return {
+      actor_kind: "user",
+      actor_id: principal.user?.user_id ?? principal.actorLogin,
+      ip_address: ipAddress,
+    };
+  }
+  if (principal.kind === "api_token") {
+    return {
+      actor_kind: "api_token",
+      actor_id: principal.apiToken?.token_id ?? principal.actorLogin,
+      ip_address: ipAddress,
+    };
+  }
+  return {
+    actor_kind: "system",
+    actor_id: principal.actorLogin,
+    ip_address: ipAddress,
+  };
 }
 
 function parseCookies(req: IncomingMessage): Record<string, string> {
@@ -39,14 +90,7 @@ function parseCookies(req: IncomingMessage): Record<string, string> {
   return out;
 }
 
-const VALID_TOKEN_SCOPES = new Set<ApiTokenScope>([
-  "worker:solver",
-  "worker:ui",
-  "provisioner",
-  "reporter",
-  "operator",
-  "ci:ingest",
-]);
+const VALID_TOKEN_SCOPES = new Set<ApiTokenScope>(CONTRACT_VALID_TOKEN_SCOPES);
 
 function signState(rawNonce: string, secret: string, ttlSeconds = 600): string {
   const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
@@ -97,6 +141,7 @@ export class AuthController {
   private readonly githubOAuth: GitHubOAuthConfig | null;
   private readonly githubIssuesToken: string | null;
   private readonly fetchImpl: typeof fetch;
+  private readonly authStartRateLimiter: TokenBucketRateLimiter | null;
 
   constructor(options: AuthControllerOptions) {
     this.store = options.store;
@@ -106,6 +151,7 @@ export class AuthController {
     this.githubOAuth = options.githubOAuth;
     this.githubIssuesToken = options.githubIssuesToken ?? null;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.authStartRateLimiter = options.authStartRateLimiter ?? null;
   }
 
   get mode(): PortalAuthMode {
@@ -118,11 +164,14 @@ export class AuthController {
       const raw = authHeader.slice("Bearer ".length).trim();
       const token = this.store.resolveApiToken(raw);
       if (token) {
+        const ownerUser = this.store.getUser(token.owner_user_id);
+        const ownerIsViewer = ownerUser?.rbac_role === "viewer";
         return {
           kind: "api_token",
           actorLogin: token.owner_github_login ?? `token:${token.token_prefix}`,
           user: null,
           apiToken: token,
+          rbacRole: token.scopes.includes("operator") && !ownerIsViewer ? "member" : "viewer",
           // API tokens never inherit admin privilege for token/user administration.
           isAdmin: false,
         };
@@ -136,12 +185,14 @@ export class AuthController {
     if (rawSession) {
       const resolved = this.store.resolveUserSession(rawSession);
       if (resolved) {
+        const isAdmin = resolved.user.rbac_role === "admin" || resolved.user.role === "admin";
         return {
           kind: "user",
           actorLogin: resolved.user.github_login,
           user: resolved.user,
           apiToken: null,
-          isAdmin: resolved.user.role === "admin",
+          rbacRole: isAdmin ? "admin" : resolved.user.rbac_role,
+          isAdmin,
         };
       }
     }
@@ -152,6 +203,7 @@ export class AuthController {
         actorLogin: "operator",
         user: null,
         apiToken: null,
+        rbacRole: "admin",
         isAdmin: true,
       };
     }
@@ -160,9 +212,10 @@ export class AuthController {
   }
 
   /**
-   * Allows signed-in users, operator tokens, and reporter tokens (for read/query/enqueue/cache routes).
+   * Tier 1 RBAC guard (viewer+): allows any signed-in user (viewer, member, scientific_reviewer, admin),
+   * anonymous_dev in disabled mode, and API tokens with operator, reporter, or ui:recorder scope.
    */
-  requireAuthenticatedPrincipal(req: IncomingMessage): AuthenticatedPrincipal {
+  requireViewerPrincipal(req: IncomingMessage): AuthenticatedPrincipal {
     const principal = this.resolveOptionalPrincipal(req);
     if (!principal) {
       throw new TestLabError(
@@ -175,7 +228,8 @@ export class AuthController {
       principal.kind === "api_token" &&
       principal.apiToken &&
       !principal.apiToken.scopes.includes("operator") &&
-      !principal.apiToken.scopes.includes("reporter")
+      !principal.apiToken.scopes.includes("reporter") &&
+      !principal.apiToken.scopes.includes("ui:recorder")
     ) {
       throw new ForbiddenError("Ten token API nie posiada uprawnień odczytu/operatora.");
     }
@@ -183,11 +237,16 @@ export class AuthController {
   }
 
   /**
-   * Allows signed-in users and operator tokens, explicitly rejecting reporter-only tokens
-   * for mutating/destructive operator endpoints (scenarios, activations, references, cancel, issues, backup).
+   * Tier 2 RBAC guard (member+): blocks read-only viewer users and reporter-only API tokens.
+   * Allows member, scientific_reviewer, admin, anonymous_dev, and operator API tokens.
    */
-  requireOperatorPrincipal(req: IncomingMessage): AuthenticatedPrincipal {
-    const principal = this.requireAuthenticatedPrincipal(req);
+  requireMemberPrincipal(req: IncomingMessage): AuthenticatedPrincipal {
+    const principal = this.requireViewerPrincipal(req);
+    if (principal.rbacRole === "viewer") {
+      throw new ForbiddenError(
+        "Rola 'viewer' posiada wyłącznie uprawnienia tylko do odczytu (wymagana co najmniej rola 'member').",
+      );
+    }
     if (
       principal.kind === "api_token" &&
       principal.apiToken &&
@@ -199,10 +258,64 @@ export class AuthController {
   }
 
   /**
+   * Tier 3 RBAC guard (scientific_reviewer+): requires interactive user session with
+   * scientific_reviewer or admin role (or anonymous_dev in disabled mode).
+   */
+  requireReviewerPrincipal(req: IncomingMessage): AuthenticatedPrincipal {
+    const principal = this.requireViewerPrincipal(req);
+    if (principal.kind === "api_token") {
+      throw new ForbiddenError(
+        "Operacje recenzenta naukowego wymagają aktywnej sesji użytkownika ('scientific_reviewer' lub 'admin').",
+      );
+    }
+    if (
+      principal.kind === "user" &&
+      principal.rbacRole !== "scientific_reviewer" &&
+      principal.rbacRole !== "admin"
+    ) {
+      throw new ForbiddenError(
+        "Operacja wymaga uprawnień recenzenta naukowego ('scientific_reviewer') lub administratora ('admin').",
+      );
+    }
+    return principal;
+  }
+
+  /**
+   * Tier 4 RBAC guard (admin browser session): strictly interactive admin session (or anonymous_dev in disabled mode);
+   * never accessible via machine API tokens.
+   */
+  requireAdminSession(req: IncomingMessage): AuthenticatedPrincipal {
+    const principal = this.requireViewerPrincipal(req);
+    if (principal.kind === "api_token") {
+      throw new ForbiddenError(
+        "Operacje administracyjne wymagają aktywnej sesji przeglądarkowej administratora.",
+      );
+    }
+    if (!principal.isAdmin || principal.rbacRole !== "admin") {
+      throw new ForbiddenError("Operacja wymaga uprawnień administratora Hubu ('admin').");
+    }
+    return principal;
+  }
+
+  /**
+   * Allows signed-in users, operator tokens, and reporter tokens (for read/query/cache routes).
+   */
+  requireAuthenticatedPrincipal(req: IncomingMessage): AuthenticatedPrincipal {
+    return this.requireViewerPrincipal(req);
+  }
+
+  /**
+   * Allows member+ users and operator tokens, rejecting viewer users and reporter-only tokens.
+   */
+  requireOperatorPrincipal(req: IncomingMessage): AuthenticatedPrincipal {
+    return this.requireMemberPrincipal(req);
+  }
+
+  /**
    * Restricts token administration strictly to interactive browser user sessions (never API tokens).
    */
   requireTokenManagementPrincipal(req: IncomingMessage): AuthenticatedPrincipal {
-    const principal = this.requireAuthenticatedPrincipal(req);
+    const principal = this.requireViewerPrincipal(req);
     if (principal.kind === "api_token") {
       throw new ForbiddenError("Zarządzanie tokenami API wymaga aktywnej sesji użytkownika w przeglądarce.");
     }
@@ -234,6 +347,9 @@ export class AuthController {
         "AUTH_REQUIRED",
         "Wymagane poświadczenie CI (Bearer token z zakresem 'ci:ingest' lub sesja operatora).",
       );
+    }
+    if (principal.kind === "user" && principal.rbacRole === "viewer") {
+      throw new ForbiddenError("Rola 'viewer' nie posiada uprawnień do zapisu raportów CI.");
     }
     if (
       principal.kind === "api_token" &&
@@ -280,6 +396,7 @@ export class AuthController {
         authenticated: Boolean(principal),
         user: principal?.user ?? null,
         actor: principal?.actorLogin ?? null,
+        rbac_role: principal?.rbacRole ?? null,
         is_admin: principal?.isAdmin ?? false,
         github_repo: this.githubOAuth?.repo ?? null,
         public_origin: this.publicOrigin,
@@ -288,12 +405,13 @@ export class AuthController {
     }
 
     if (method === "GET" && pathname === "/api/auth/me") {
-      const principal = this.requireAuthenticatedPrincipal(req);
+      const principal = this.requireViewerPrincipal(req);
       sendJson(200, {
         auth_mode: this.authMode,
         authenticated: true,
         user: principal.user,
         actor: principal.actorLogin,
+        rbac_role: principal.rbacRole,
         is_admin: principal.isAdmin,
       });
       return true;
@@ -306,6 +424,23 @@ export class AuthController {
           code: "OAUTH_DISABLED",
         });
         return true;
+      }
+      if (this.authStartRateLimiter) {
+        const decision = this.authStartRateLimiter.consume(
+          `ip:${extractClientIp(req, this.trustProxy)}`,
+        );
+        if (!decision.allowed) {
+          sendJson(
+            429,
+            {
+              error: "Zbyt wiele prób rozpoczęcia logowania GitHub OAuth. Spróbuj ponownie za chwilę.",
+              code: "RATE_LIMITED",
+              retry_after_s: decision.retryAfterSeconds,
+            },
+            { "Retry-After": String(decision.retryAfterSeconds) },
+          );
+          return true;
+        }
       }
       const nonce = randomBytes(24).toString("base64url");
       const signed = signState(nonce, this.githubOAuth.sessionSecret);
@@ -390,7 +525,12 @@ export class AuthController {
       }
 
       const repoOwner = (this.githubOAuth.repo.split("/")[0] ?? "").toLowerCase();
-      const inAllowList = this.githubOAuth.allowedUsers.includes(loginLower);
+      const normalizedAllowedUsers = this.githubOAuth.allowedUsers.map((u) => u.trim().toLowerCase());
+      const normalizedAdminUsers = (this.githubOAuth.adminUsers ?? [])
+        .map((u) => u.trim().toLowerCase())
+        .filter(Boolean);
+      const inAdminList = normalizedAdminUsers.includes(loginLower);
+      const inAllowList = normalizedAllowedUsers.includes(loginLower) || inAdminList;
       let isCollaborator = inAllowList || loginLower === repoOwner;
 
       if (!isCollaborator) {
@@ -426,12 +566,13 @@ export class AuthController {
         );
       }
 
+      const isBootstrapAdmin = inAdminList || loginLower === repoOwner;
       const user = this.store.upsertGitHubUser({
         github_id: ghUser.id,
         github_login: ghUser.login,
         display_name: ghUser.name ?? null,
         avatar_url: ghUser.avatar_url ?? null,
-        role: loginLower === repoOwner ? "admin" : "member",
+        is_bootstrap_admin: isBootstrapAdmin,
       });
       const { rawToken } = this.store.createUserSession(user.user_id, this.githubOAuth.sessionTtlSeconds);
 
@@ -484,6 +625,9 @@ export class AuthController {
 
     if (method === "POST" && pathname === "/api/auth/tokens") {
       const principal = this.requireTokenManagementPrincipal(req);
+      if (principal.kind === "user" && principal.rbacRole === "viewer") {
+        throw new ForbiddenError("Rola 'viewer' nie posiada uprawnień do generowania tokenów API.");
+      }
       let ownerUserId = principal.user?.user_id ?? null;
       if (!ownerUserId && principal.kind === "anonymous_dev") {
         const localAdmin = this.store.upsertGitHubUser({
@@ -504,6 +648,8 @@ export class AuthController {
         worker_id?: unknown;
         worker_type?: unknown;
         allowed_environment_ids?: unknown;
+        expires_at?: unknown;
+        expires_in_days?: unknown;
       }>();
       if (typeof body.label !== "string" || !body.label.trim() || !Array.isArray(body.scopes) || body.scopes.length === 0) {
         throw new ValidationError("Wymagane pola: label (tekst) oraz niepusta tablica scopes.");
@@ -529,6 +675,44 @@ export class AuthController {
         );
       }
 
+      const nowMs = Date.now();
+      let resolvedExpiresAt: string;
+      if (body.expires_at === null || body.expires_in_days === null) {
+        throw new ValidationError(
+          `Tokeny API generowane przez HTTP muszą posiadać termin wygaśnięcia (maksymalnie ${MAX_HTTP_TOKEN_TTL_DAYS} dni).`,
+        );
+      }
+      if (body.expires_in_days !== undefined) {
+        if (
+          typeof body.expires_in_days !== "number" ||
+          !Number.isFinite(body.expires_in_days) ||
+          body.expires_in_days <= 0 ||
+          body.expires_in_days > MAX_HTTP_TOKEN_TTL_DAYS
+        ) {
+          throw new ValidationError(
+            `Pole expires_in_days musi być liczbą z przedziału 1..${MAX_HTTP_TOKEN_TTL_DAYS} dni.`,
+          );
+        }
+        resolvedExpiresAt = new Date(nowMs + body.expires_in_days * DAY_MS).toISOString();
+      } else if (body.expires_at !== undefined) {
+        if (typeof body.expires_at !== "string" || !body.expires_at.trim()) {
+          throw new ValidationError("Pole expires_at musi być prawidłowym znacznikiem czasu ISO-8601.");
+        }
+        const parsedExpMs = Date.parse(body.expires_at.trim());
+        if (
+          Number.isNaN(parsedExpMs) ||
+          parsedExpMs <= nowMs ||
+          parsedExpMs - nowMs > MAX_HTTP_TOKEN_TTL_DAYS * DAY_MS + CLOCK_SKEW_GRACE_MS
+        ) {
+          throw new ValidationError(
+            `Data wygaśnięcia tokenu (expires_at) musi znajdować się w przyszłości i nie przekraczać ${MAX_HTTP_TOKEN_TTL_DAYS} dni.`,
+          );
+        }
+        resolvedExpiresAt = new Date(parsedExpMs).toISOString();
+      } else {
+        resolvedExpiresAt = new Date(nowMs + DEFAULT_HTTP_TOKEN_TTL_DAYS * DAY_MS).toISOString();
+      }
+
       const workerId =
         typeof body.worker_id === "string" && body.worker_id.trim() ? body.worker_id.trim() : null;
       const workerType =
@@ -546,14 +730,18 @@ export class AuthController {
         ? body.allowed_environment_ids.filter((e): e is string => typeof e === "string" && e.trim().length > 0)
         : [];
 
-      const { rawToken, token } = this.store.createApiToken({
-        owner_user_id: ownerUserId,
-        label: body.label.trim(),
-        scopes,
-        worker_id: workerId,
-        worker_type: workerType,
-        allowed_environment_ids: allowedEnvironmentIds,
-      });
+      const { rawToken, token } = this.store.createApiToken(
+        {
+          owner_user_id: ownerUserId,
+          label: body.label.trim(),
+          scopes,
+          worker_id: workerId,
+          worker_type: workerType,
+          allowed_environment_ids: allowedEnvironmentIds,
+          expires_at: resolvedExpiresAt,
+        },
+        toSecurityAuditContext(principal, req, this.trustProxy),
+      );
       sendJson(201, { token_plaintext: rawToken, token });
       return true;
     }
@@ -562,7 +750,12 @@ export class AuthController {
     if (method === "DELETE" && tokenDeleteMatch) {
       const principal = this.requireTokenManagementPrincipal(req);
       const actorId = principal.user?.user_id ?? "local-operator";
-      const ok = this.store.revokeApiToken(tokenDeleteMatch[1]!, actorId, principal.isAdmin);
+      const ok = this.store.revokeApiToken(
+        tokenDeleteMatch[1]!,
+        actorId,
+        principal.isAdmin,
+        toSecurityAuditContext(principal, req, this.trustProxy),
+      );
       if (!ok) {
         sendJson(404, { error: "Nie znaleziono aktywnego tokenu lub brak uprawnień.", code: "NOT_FOUND" });
         return true;

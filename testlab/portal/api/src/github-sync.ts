@@ -15,6 +15,10 @@ const MAX_ZIP_ENTRIES = 64;
 const MAX_ZIP_ENTRY_BYTES = 2 * 1024 * 1024; // 2 MiB per JSON report entry
 const MAX_ZIP_TOTAL_BYTES = 8 * 1024 * 1024; // 8 MiB cumulative uncompressed output
 
+// Older provisioners silently truncated git diff --name-only at this many characters.
+// At the boundary, wait for a full remote snapshot instead of trusting a partial list.
+const LEGACY_GIT_DIFF_CAPTURE_CHARS = 256 * 1024;
+
 export interface GitHubRemoteSyncConfig {
   readonly repo: string;
   readonly token: string | null;
@@ -26,7 +30,12 @@ export interface GitHubRemoteSyncOptions {
   readonly config: GitHubRemoteSyncConfig;
   readonly fetchImpl?: typeof fetch;
   readonly onIngestedRun?: (run: LabRunRecord) => Promise<void> | void;
+  readonly extraDiffRefName?: string;
   readonly getExtraDiffBaseShas?: () => readonly string[];
+  readonly resolveTruncatedDiffViaFastRpc?: (
+    baseSha: string,
+    headSha: string,
+  ) => Promise<readonly string[] | null>;
 }
 
 export interface ResolvedTargetRevision {
@@ -173,7 +182,11 @@ export class GitHubRemoteSync {
   private readonly config: GitHubRemoteSyncConfig;
   private readonly fetchImpl: typeof fetch;
   private onIngestedRunCb: ((run: LabRunRecord) => Promise<void> | void) | null;
+  private readonly extraDiffRefName?: string;
   private readonly getExtraDiffBaseShas: (() => readonly string[]) | null;
+  private readonly resolveTruncatedDiffViaFastRpc:
+    | ((baseSha: string, headSha: string) => Promise<readonly string[] | null>)
+    | null;
   private readonly processedArtifactIds = new Set<number>();
   private readonly checkedCompletedRuns = new Set<string>();
   private lastSyncSummary: RemoteSyncSummary | null = null;
@@ -184,7 +197,9 @@ export class GitHubRemoteSync {
     this.config = options.config;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.onIngestedRunCb = options.onIngestedRun ?? null;
+    this.extraDiffRefName = options.extraDiffRefName;
     this.getExtraDiffBaseShas = options.getExtraDiffBaseShas ?? null;
+    this.resolveTruncatedDiffViaFastRpc = options.resolveTruncatedDiffViaFastRpc ?? null;
   }
 
   setOnIngestedRun(cb: ((run: LabRunRecord) => Promise<void> | void) | null): void {
@@ -249,32 +264,36 @@ export class GitHubRemoteSync {
       readonly source: "github_api";
     }> = [];
 
-    // 1. Fetch default master commit details (with commit_date & message)
-    try {
-      const masterCommit = await this.ghGetJson<{
-        sha: string;
-        commit?: {
-          message?: string;
-          committer?: { date?: string };
-          author?: { date?: string };
-        };
-      }>(`/repos/${this.config.repo}/commits/master`);
-      if (masterCommit?.sha && COMMIT_SHA_RE.test(masterCommit.sha)) {
-        const title = (masterCommit.commit?.message ?? "").split(/\r?\n/)[0] ?? null;
-        const commitDate =
-          masterCommit.commit?.committer?.date ?? masterCommit.commit?.author?.date ?? null;
-        batch.push({
-          ref_name: "master",
-          ref_kind: "branch",
-          commit_sha: masterCommit.sha,
-          commit_date: commitDate,
-          commit_title: title,
-          source: "github_api",
-        });
-        refsSynced += 1;
+    // The Hub target can be outside the first page of branches. Resolve it
+    // directly, just once for installations that track the default master.
+    const tracked = new Set(["master", this.extraDiffRefName ?? "master"]);
+    for (const branch of tracked) {
+      try {
+        const branchCommit = await this.ghGetJson<{
+          sha: string;
+          commit?: {
+            message?: string;
+            committer?: { date?: string };
+            author?: { date?: string };
+          };
+        }>(`/repos/${this.config.repo}/commits/${encodeURIComponent(branch)}`);
+        if (branchCommit?.sha && COMMIT_SHA_RE.test(branchCommit.sha)) {
+          const title = (branchCommit.commit?.message ?? "").split(/\r?\n/)[0] ?? null;
+          const commitDate =
+            branchCommit.commit?.committer?.date ?? branchCommit.commit?.author?.date ?? null;
+          batch.push({
+            ref_name: branch,
+            ref_kind: "branch",
+            commit_sha: branchCommit.sha,
+            commit_date: commitDate,
+            commit_title: title,
+            source: "github_api",
+          });
+          refsSynced += 1;
+        }
+      } catch (err) {
+        errors.push(`${branch}: ${err instanceof Error ? err.message : String(err)}`);
       }
-    } catch (err) {
-      errors.push(`master: ${err instanceof Error ? err.message : String(err)}`);
     }
 
     // 2. Fetch tracked branches
@@ -286,7 +305,7 @@ export class GitHubRemoteSync {
         for (const br of branches) {
           const sha = br.commit?.sha?.trim();
           if (!br.name || !sha || !COMMIT_SHA_RE.test(sha)) continue;
-          if (br.name === "master") continue; // already synced with commit_date/title
+          if (batch.some((ref) => ref.ref_name === br.name)) continue; // already synced with commit_date/title
           batch.push({
             ref_name: br.name,
             ref_kind: "branch",
@@ -366,12 +385,30 @@ export class GitHubRemoteSync {
         files?: Array<{ filename?: string }>;
       }>(`/repos/${this.config.repo}/compare/${base}...${head}`);
 
-      const changedFiles = Array.isArray(data.files)
+      let changedFiles = Array.isArray(data.files)
         ? data.files.map((f) => String(f.filename ?? "").trim()).filter(Boolean)
         : [];
-      // GitHub compare API truncates `files` at 300 entries; fail closed to "unknown" when truncated so
+      // GitHub compare API truncates `files` at 300 entries; delegate `git_diff_files` over `fast_rpc`
+      // when an outbound provisioner is online, and fail closed to "unknown" if unavailable so
       // impacted scenarios are never misclassified as `stale_unrelated`.
-      const filesTruncated = changedFiles.length >= 300;
+      let filesTruncated = changedFiles.length >= 300;
+      let diffSource: CommitDiffRecord["source"] = "github_api";
+      if (filesTruncated && this.resolveTruncatedDiffViaFastRpc) {
+        try {
+          const rpcFiles = await this.resolveTruncatedDiffViaFastRpc(base, head);
+          if (Array.isArray(rpcFiles)) {
+            const paths = rpcFiles.map((f) => String(f ?? "").trim()).filter(Boolean);
+            const capturedChars = paths.reduce((total, file) => total + file.length + 1, 0);
+            if (paths.length >= changedFiles.length && capturedChars < LEGACY_GIT_DIFF_CAPTURE_CHARS) {
+              changedFiles = paths;
+              filesTruncated = false;
+              diffSource = "provisioner_git";
+            }
+          }
+        } catch {
+          // Fail closed to "unknown" when no provisioner is online or fast_rpc errors
+        }
+      }
       const status: CommitDiffRecord["status"] = filesTruncated
         ? "unknown"
         : data.status === "ahead" ||
@@ -380,6 +417,11 @@ export class GitHubRemoteSync {
             data.status === "identical"
           ? data.status
           : "unknown";
+      // A provisioner may have supplied the complete result while the request was in flight.
+      if (status === "unknown") {
+        const current = this.store.getCommitDiff(base, head);
+        if (current && current.status !== "unknown") return current;
+      }
       return this.store.upsertCommitDiff({
         base_sha: base,
         head_sha: head,
@@ -387,7 +429,7 @@ export class GitHubRemoteSync {
         ahead_by: Number(data.ahead_by ?? 0),
         behind_by: Number(data.behind_by ?? 0),
         changed_files: changedFiles,
-        source: "github_api",
+        source: diffSource,
       });
     } catch {
       return null;
@@ -400,23 +442,24 @@ export class GitHubRemoteSync {
     if (!this.config.token) {
       return { diffsSynced: 0, errors };
     }
-    const pairs = [...this.store.getMissingDiffPairs(refName)];
-    const remoteRef = this.store.getRemoteRef(refName);
+    // A Hub revision can also appear far down the scenario history. Reserve its
+    // position before deduplicating so the batch limit cannot starve the updater.
+    const pairs = new Map<string, { base_sha: string; head_sha: string }>();
+    const remoteRef = this.store.getRemoteRef(this.extraDiffRefName ?? refName);
     if (remoteRef && this.getExtraDiffBaseShas) {
       const headSha = remoteRef.commit_sha.toLowerCase();
-      const existingKeys = new Set(pairs.map((p) => `${p.base_sha}..${p.head_sha}`));
       for (const rawBase of this.getExtraDiffBaseShas()) {
         const base = rawBase.trim().toLowerCase();
         if (!COMMIT_SHA_RE.test(base) || base === headSha) continue;
-        const key = `${base}..${headSha}`;
-        if (existingKeys.has(key)) continue;
         if (!this.store.getCommitDiff(base, headSha)) {
-          existingKeys.add(key);
-          pairs.unshift({ base_sha: base, head_sha: headSha });
+          pairs.set(`${base}..${headSha}`, { base_sha: base, head_sha: headSha });
         }
       }
     }
-    for (const pair of pairs.slice(0, maxPairs)) {
+    for (const pair of this.store.getMissingDiffPairs(refName)) {
+      pairs.set(`${pair.base_sha}..${pair.head_sha}`, pair);
+    }
+    for (const pair of [...pairs.values()].slice(0, maxPairs)) {
       try {
         const diff = await this.compareCommits(pair.base_sha, pair.head_sha);
         if (diff) diffsSynced += 1;

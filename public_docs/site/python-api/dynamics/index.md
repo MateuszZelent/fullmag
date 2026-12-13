@@ -9,15 +9,14 @@ owner: fullmag-public-docs
 (public-docs-python-api-dynamics-root)=
 # Dynamics
 
-Dynamics configures the time-evolution and overdamped-relaxation numerical policy: the `fm.LLG`
-contract, time-integrator selection, `fm.AdaptiveTimestep` error control, and
-`fm.FieldRefreshPolicy` demagnetization refresh cadence. Study stages consume this policy through
-`study.solver(...)`, `study.stages.add_run(...)`, and `study.stages.add_relax(...)`.
+Set the integration method with `study.solver(...)`. Use `fm.LLG` for
+magnetization dynamics, `fm.AdaptiveTimestep` for error control and
+`fm.FieldRefreshPolicy` to choose how often to update the demagnetizing
+field.
 
-For hardware-level GPU acceleration of explicit Runge–Kutta stepping, FSAL reuse, and fused
-effective-field / spin-torque kernels, see {ref}`numerical-methods-performance-fdm-core`,
-{ref}`numerical-methods-performance-fem-gpu-demag`, and
-{ref}`numerical-methods-performance-fem-gpu-kernels`.
+Add a {doc}`time interval <../studies/time-evolution>` to follow the
+motion or a {doc}`relaxation stage <../studies/relaxation>` to seek
+equilibrium. See {ref}`numerical-methods-performance` for GPU measurements.
 
 ```{toctree}
 :maxdepth: 1

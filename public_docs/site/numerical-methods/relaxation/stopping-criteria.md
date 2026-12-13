@@ -15,10 +15,10 @@ source_of_truth: /physics/foundations/effective-field, /physics/foundations/micr
 (numerical-methods-relaxation-stopping-problem-statement)=
 ## Scope and purpose
 
-This page defines the shared accepted-state completion contract for relaxation across all four
-discretization/device lanes, separating mandatory torque convergence, optional energy plateau
-confirmation, work/time budgets, strict GPU residency receipts, non-converged eigenmode handoff
-certificates (`equilibrium_acceptance="force"`), and output cadence.
+All relaxation algorithms use the same accepted-state completion test. Torque convergence is
+required; energy plateau confirmation is optional. Step and time limits are budgets, not evidence
+of equilibrium. This page also explains output cadence and the diagnostic handoff of a non-converged
+state to an eigenmode stage.
 
 (numerical-methods-relaxation-stopping-governing-equations)=
 ## Scientific and numerical model

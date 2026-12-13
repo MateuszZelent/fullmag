@@ -9,11 +9,9 @@ owner: fullmag-public-docs
 (public-docs-python-api-discretization-root)=
 # Low-Level Discretization Hints
 
-This compatibility branch contains composite `DiscretizationHints` and `Hybrid` objects.
-
-FDM and FEM mesh authoring has moved to the dedicated {doc}`../meshing/index` branch. The old
-terminal URLs remain available through redirects, but they are no longer the canonical navigation
-owners.
+Use {doc}`../meshing/index` to define an FDM grid or an FEM mesh in a
+study. These pages describe the lower-level `DiscretizationHints` and
+`Hybrid` objects you may encounter when inspecting an existing problem.
 
 ```{toctree}
 :maxdepth: 1

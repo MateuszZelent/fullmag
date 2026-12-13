@@ -29,7 +29,7 @@ function getToolbarItems(toolbar: HTMLElement, itemSelector: string): HTMLElemen
 export function useToolbarRovingFocus<T extends HTMLElement = HTMLDivElement>(
   ref: RefObject<T | null>,
   {
-    itemSelector = "button.fm-side-rail__item",
+    itemSelector = "button:not(:disabled)",
     orientation = "vertical",
     deps = [],
   }: ToolbarRovingFocusOptions = {},
@@ -41,7 +41,8 @@ export function useToolbarRovingFocus<T extends HTMLElement = HTMLDivElement>(
     if (items.length === 0) return;
 
     const focused = items.find((item) => item.contains(document.activeElement));
-    const current = focused ?? items.find((item) => item.tabIndex === 0) ?? items[0];
+    const current = focused ?? items.find(item => item.getAttribute("aria-pressed") === "true")
+      ?? items.find(item => item.tabIndex === 0) ?? items[0];
     for (const item of items) {
       item.tabIndex = item === current ? 0 : -1;
     }
@@ -64,7 +65,7 @@ export function useToolbarRovingFocus<T extends HTMLElement = HTMLDivElement>(
   return useCallback(
     (event: ReactKeyboardEvent<T>) => {
       const target = event.target;
-      if (!(target instanceof Element) || target.closest(ARROW_KEY_OWNERS)) return;
+      if (event.altKey || event.ctrlKey || event.metaKey || !(target instanceof Element) || target.closest(ARROW_KEY_OWNERS)) return;
       const items = getToolbarItems(event.currentTarget, itemSelector);
       const currentIndex = items.findIndex((item) => item === target || item.contains(target));
       if (currentIndex < 0) return;

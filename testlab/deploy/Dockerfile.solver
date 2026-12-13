@@ -38,6 +38,10 @@ RUN npm run build -w @testlab/contracts \
     && npm run build -w @testlab/worker-solver
 
 FROM builder AS test
+# The slot-pool integration test creates a real two-commit repository for git_diff_files.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
 COPY deploy/remote-runner/start-provisioner.mjs ./deploy/remote-runner/start-provisioner.mjs
 RUN python3 -B -m unittest discover -s workers/solver/python -p 'test_*.py'
 RUN npm run test:solver

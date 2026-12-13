@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM node:24-slim AS builder
+FROM node:24-slim AS dependencies
 WORKDIR /app
 
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
@@ -22,16 +22,55 @@ RUN npm ci --no-audit --no-fund
 COPY contracts ./contracts
 COPY catalog ./catalog
 COPY adapters/fullmag-scenarios ./adapters/fullmag-scenarios
+FROM dependencies AS builder
 COPY portal ./portal
 COPY workers ./workers
 COPY authoring ./authoring
+COPY deploy/windows/prepare-hub.mjs ./deploy/windows/prepare-hub.mjs
 
 RUN npm run build
 
+# The test target overrides this empty stage with --build-context ci-scripts=./scripts/ci.
+# Without that input the copy must fail locally instead of resolving a registry image.
+FROM scratch AS ci-scripts
 FROM builder AS test
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 openssl \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=ci-scripts /verify_fullmagvalid_release_gate.py /scripts/ci/verify_fullmagvalid_release_gate.py
+COPY adapters/fullmag-provisioner ./adapters/fullmag-provisioner
+COPY deploy/backup-restore.mjs ./deploy/backup-restore.mjs
 COPY deploy/windows/install-hub.ps1 ./deploy/windows/install-hub.ps1
 COPY deploy/windows/update-hub.ps1 ./deploy/windows/update-hub.ps1
+COPY deploy/windows/prepare-hub.test.mjs ./deploy/windows/prepare-hub.test.mjs
+RUN node --test deploy/windows/prepare-hub.test.mjs
 RUN npm run typecheck && npm test
+
+# Keep the real API and dependencies cached across web-only iterations.
+FROM dependencies AS browser-server
+COPY workers/common ./workers/common
+COPY portal/orchestration ./portal/orchestration
+COPY portal/verification ./portal/verification
+COPY portal/api ./portal/api
+RUN npm run build -w @testlab/contracts -w @testlab/verification -w @testlab/orchestration -w @testlab/worker-common -w @testlab/api
+
+FROM browser-server AS browser-web
+COPY portal/web ./portal/web
+RUN npm run build -w @testlab/web
+
+# Test the production bundle against a fresh local API. Nothing is published or mounted.
+FROM mcr.microsoft.com/playwright:v1.52.0-noble AS browser
+WORKDIR /app
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+COPY --from=browser-server /usr/local/bin/node /usr/local/bin/node
+COPY --from=browser-server /app /app
+COPY --from=browser-web /app/portal/web/dist /app/portal/web/dist
+COPY deploy/verify-portal-*.mjs ./deploy/
+USER pwuser
+CMD ["node", "deploy/verify-portal-browser.mjs"]
+
+FROM browser AS browser-test
+RUN --network=none node deploy/verify-portal-browser.mjs
 
 FROM node:24-slim AS runtime
 WORKDIR /app

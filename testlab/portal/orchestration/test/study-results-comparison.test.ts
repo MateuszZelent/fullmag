@@ -5,7 +5,7 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { canonicalSolverSpecHash, TestLabStore } from "../dist/index.js";
 
-function fixture(t: TestContext, vector = false) {
+function fixture(t: TestContext, { vector = false, checkControl = false } = {}) {
   const artifactsDir = mkdtempSync(path.join(tmpdir(), "testlab-comparison-"));
   const store = new TestLabStore({ dbPath: ":memory:", artifactsDir });
   t.after(() => {
@@ -30,12 +30,19 @@ function fixture(t: TestContext, vector = false) {
         reference: { field: "field", sha256: ref?.sha256 },
         expected_value: ref ? undefined : 10, atol: 1, rtol: 0.2, unit: "mT",
       },
+      ...(checkControl ? [{
+        assertion_id: "control", step_id: "s1", kind: "numeric.close" as const,
+        actual: { artifact: "observables.json", field: "control" },
+        reference: { field: "control" }, expected_value: 0, atol: 0.1, rtol: 0, unit: "mT",
+      }] : []),
     ],
   });
   const spec = { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" } as const;
   const commit = "b".repeat(40);
+  type ExpectedResult = "passed" | "failed" | "diverged";
   const finish = (value: number | number[] | ((step: number) => number), extra: object = {}, trajectory?: object,
-                  diverged = false) => {
+                  expected: ExpectedResult = "passed") => {
+    const diverged = expected === "diverged";
     const job = store.claimNextAttempt({
       worker_id: "solver", worker_type: "runner-solver",
       capabilities: ["python3", "cpu"], environment_ids: ["env-fullmag-solver"],
@@ -67,15 +74,16 @@ function fixture(t: TestContext, vector = false) {
       },
     });
     if (diverged) assert.equal(run.fidelity_status, "diverged");
-    else assert.equal(run.verdict, "passed", run.attempts[0]?.result?.verification_reasons.join(", "));
+    else assert.equal(run.verdict, expected, run.attempts[0]?.result?.verification_reasons.join(", "));
     return run.lab_run_id;
   };
-  const record = (value: number | number[], extra: object = {}, trajectory?: object, sweep?: object, diverged = false) => {
+  const record = (value: number | number[], extra: object = {}, trajectory?: object, sweep?: object,
+                  expected: ExpectedResult = "passed") => {
     store.enqueueRun({
       scenario_id: scenarioId, environment_id: "env-fullmag-solver", requested_solver_spec: { ...spec, ...sweep },
       target_commit: commit, force_rerun: true,
     });
-    return finish(value, extra, trajectory, diverged);
+    return finish(value, extra, trajectory, expected);
   };
   const compare = (runIds: string[], baselineRunId: string, metricKey = "field") =>
     store.compareStudyResults({ scenarioId, runIds, baselineRunId, metricKey });
@@ -111,6 +119,79 @@ test("parity uses the exact sweep coordinate in seconds even for femtosecond ste
     results.push(preview.results[0]!.expected!);
   }
   assert.deepEqual(results.sort((a, b) => a - b), [9, 11]);
+
+  // The plot uses one selected reference, unlike the per-point parity assertions.
+  const secondReference = campaign.run_ids.find(id => {
+    const request = store.getRun(id)!.requested_solver_spec!;
+    return request.variant_id === "reference" && request.sweep_param_numeric === 1e-14;
+  });
+  assert.ok(secondReference);
+  for (const baselineRunId of [undefined, secondReference]) {
+    const view = store.compareStudyResults({ scenarioId, campaignId: campaign.campaign_id, metricKey: "field", baselineRunId });
+    const expectedBase = baselineRunId ?? campaign.baseline_run_id;
+    assert.equal(view.baseline_run_id, expectedBase);
+    assert.deepEqual(view.channels.filter(ch => ch.is_baseline).map(ch => ch.run_id), [expectedBase]);
+    const selectedStep = baselineRunId ? 1e-14 : 2e-14;
+    for (const ch of view.channels) {
+      const step = store.getRun(ch.run_id)!.requested_solver_spec!.sweep_param_numeric!;
+      assert.deepEqual(ch.y_values, [observation(step)]);
+      assert.equal(ch.physics_verdict, "passed");
+      if (step === selectedStep) {
+        assert.deepEqual(ch.delta_values, [0]);
+        assert.equal(ch.passed, true);
+        assert.equal(ch.speedup_vs_baseline, 1);
+      } else {
+        assert.deepEqual(ch.delta_values, []);
+        assert.equal(ch.comparison_issue, "sweep_mismatch");
+        assert.equal(ch.max_abs_error, null);
+        assert.equal(ch.tolerance_budget_pct, null);
+        assert.equal(ch.passed, null);
+        assert.equal(ch.speedup_vs_baseline, null);
+      }
+    }
+  }
+});
+
+test("trajectories keep their raw samples when the reference is at another sweep point", t => {
+  const { record, compare } = fixture(t);
+  const step = { sweep_param_name: "dt", sweep_param_numeric: 10, sweep_param_unit: "fs", sweep_param_value: "10" };
+  const base = record(10, {}, {}, step);
+  const same = record(10, {}, {}, { ...step, sweep_param_value: "10 fs" });
+  const independent = record(10, {}, {});
+  const different = [
+    { ...step, sweep_param_unit: "ps" },
+    { ...step, sweep_param_name: "h" },
+    { ...step, sweep_param_numeric: 20 },
+    { ...step, sweep_param_numeric: null },
+  ].map(sweep => record(10, {}, { x: [0, 3] }, sweep));
+  const view = compare([base, same, ...different, independent], base);
+  assert.deepEqual(view.x_values, [0, 1]);
+  assert.deepEqual(view.channels[1]?.delta_values, [0, 0]);
+  for (const ch of view.channels.slice(2)) {
+    assert.deepEqual(ch.x_values, ch.run_id === independent ? [0, 1] : [0, 3]);
+    assert.deepEqual(ch.y_values, [0, 8]);
+    assert.deepEqual(ch.delta_values, []);
+    assert.equal(ch.comparison_issue, "sweep_mismatch");
+    assert.equal(ch.l2_error, null);
+    assert.equal(ch.rms_error, null);
+    assert.equal(ch.passed, null);
+    assert.equal(ch.speedup_vs_baseline, null);
+  }
+  // An explicitly unswept reference can serve all refinement points.
+  assert.deepEqual(compare([independent, base], independent).channels[1]?.delta_values, [0, 0]);
+});
+
+test("legacy sweep labels retain units when no separate unit was recorded", t => {
+  const { record, compare } = fixture(t);
+  for (const value of [10, null]) {
+    const sample = (label: string) => record(10, {}, undefined, {
+      sweep_param_name: "dt", sweep_param_numeric: value, sweep_param_value: label,
+    });
+    const base = sample("10 fs");
+    const view = compare([base, sample("10 fs"), sample("10 ps")], base);
+    assert.deepEqual(view.channels.map(ch => ch.delta_values), [[0], [0], []]);
+    assert.equal(view.channels[2]?.comparison_issue, "sweep_mismatch");
+  }
 });
 
 test("comparison pins the requested study and the frozen campaign membership", t => {
@@ -167,7 +248,7 @@ test("the queue distinguishes physical coordinates, variant identity and script 
 });
 
 test("different worst vector components cannot become scalar repeats, deltas or references", t => {
-  const { record, compare, store, scenarioId } = fixture(t, true);
+  const { record, compare, store, scenarioId } = fixture(t, { vector: true });
   const a = record([1.01, 1000]);
   const b = record([1, 1000.02]);
   const trends = store.getStudyCheckoutTrends({ scenarioId, metricKey: "field" });
@@ -178,7 +259,7 @@ test("different worst vector components cannot become scalar repeats, deltas or 
 
 test("a diverged run cannot certify another channel or supply deltas and speedups", t => {
   const { record, compare } = fixture(t);
-  const bad = record(8, {}, {}, undefined, true);
+  const bad = record(8, {}, {}, undefined, "diverged");
   const good = record(8, {}, {});
   const result = compare([bad, good], bad);
   assert.equal(result.baseline_run_id, null);
@@ -188,6 +269,25 @@ test("a diverged run cannot certify another channel or supply deltas and speedup
   const reversed = compare([good, bad], good);
   assert.equal(reversed.channels[1]?.passed, false);
   assert.deepEqual(reversed.channels[1]?.delta_values, []);
+});
+
+test("the selected field has an independent comparison even after a proven failure in another field", t => {
+  const { record, compare } = fixture(t, { checkControl: true });
+  const observations = (control: number) => ({
+    control: { value: control, unit: "mT" }, unscored: { value: 3, unit: "mT" },
+  });
+  const base = record(10, observations(0));
+  const candidate = record(10, observations(1), undefined, undefined, "failed");
+  const channel = (metric: string) => compare([base, candidate], base, metric).channels[1]!;
+  const field = channel("field");
+  assert.equal(field.physics_verdict, "failed");
+  assert.deepEqual(field.delta_values, [0]);
+  assert.equal(field.tolerance_budget_pct, 0);
+  assert.equal(field.passed, true);
+  assert.equal(channel("control").passed, false);
+  const unscored = channel("unscored");
+  assert.deepEqual(unscored.delta_values, [0]);
+  assert.equal(unscored.passed, null);
 });
 
 test("material sweeps and mislabeled axes do not produce an observed discretization order", t => {

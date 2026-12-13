@@ -18,6 +18,7 @@ const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 const SAFE_TASK_NAME_RE = /^[a-zA-Z0-9._-]+$/;
 const HUB_WATCH_PATHS = ["testlab/**"] as const;
 const MAX_LOG_TAIL_BYTES = 12 * 1024;
+const INSTALL_IN_PROGRESS = "Trwa instalacja Hubu w Windows. Poczekaj na jej zakończenie.";
 const ACTIVE_STATES = new Set<HubUpdaterState>([
   "queued",
   "checking",
@@ -27,10 +28,9 @@ const ACTIVE_STATES = new Set<HubUpdaterState>([
   "swapping",
   "verifying",
 ]);
-// If an updater state file stays stuck in an active state longer than 35 minutes
-// (aligned above the 30-minute Windows Scheduled Task ExecutionTimeLimit), treat it as
-// timed out so the operator is never locked out and auto-update never enters a retry loop.
-const STALE_ACTIVE_STATE_MS = 35 * 60 * 1000;
+// Allow the 60-minute Windows update task plus five minutes of grace.
+// Keep the queued-state check in Open-HubInstallLock on the same deadline.
+const STALE_ACTIVE_STATE_MS = 65 * 60 * 1000;
 
 interface PersistedUpdateStatusFile {
   state?: HubUpdaterState;
@@ -42,6 +42,19 @@ interface PersistedUpdateStatusFile {
   failed_target_sha?: string | null;
   error?: string | null;
   backup_path?: string | null;
+}
+
+function rolledBackCommit(status: PersistedUpdateStatusFile): string | null {
+  const sha = status.failed_target_sha ?? status.target_sha;
+  return status.state === "rolled_back" && typeof sha === "string" && COMMIT_SHA_RE.test(sha)
+    ? sha.toLowerCase()
+    : null;
+}
+
+function interruptedUpdateError(persisted: PersistedUpdateStatusFile): string {
+  // The staged build stamp can become visible before loopback or HTTPS is qualified.
+  return persisted.error?.trim() ||
+    `Poprzednia aktualizacja przerwała się na etapie '${persisted.state}' bez potwierdzenia gotowości HTTPS. Sprawdź updater.log przed ręcznym ponowieniem.`;
 }
 
 export type TriggerTaskFn = (taskName: string) => Promise<void>;
@@ -98,7 +111,7 @@ async function defaultWindowsTaskTrigger(taskName: string): Promise<void> {
       "-NoProfile",
       "-NonInteractive",
       "-Command",
-      `Start-ScheduledTask -TaskName '${taskName}'`,
+      `Start-ScheduledTask -TaskPath '\\' -TaskName '${taskName}' -ErrorAction Stop`,
     ],
     { timeout: 15_000, windowsHide: true },
   );
@@ -166,6 +179,26 @@ export class HubUpdaterController {
     return this.readInstalledBuild().commit_sha;
   }
 
+  getUpdateDiffBaseShas(): string[] {
+    return [this.getInstalledCommitSha(), rolledBackCommit(this.readPersistedStatus())].filter(
+      (sha) => sha !== null,
+    );
+  }
+
+  // A partial GitHub comparison remains eligible for a full local comparison. This also
+  // works with older provisioners that publish snapshots but cannot handle fast RPC.
+  getPendingGitComparisons(): Array<{ base_sha: string; head_sha: string }> {
+    const head = this.store.getRemoteRef(this.config.targetBranch)?.commit_sha.toLowerCase();
+    if (!head) return [];
+    return [...new Set(this.getUpdateDiffBaseShas())]
+      .filter(base => {
+        if (base === head) return false;
+        const diff = this.store.getCommitDiff(base, head);
+        return !diff || diff.status === "unknown";
+      })
+      .map(base => ({ base_sha: base, head_sha: head }));
+  }
+
   readSettings(): HubUpdateSettings {
     const parsed = readJsonFileSafe<Partial<HubUpdateSettings>>(this.config.settingsFilePath);
     return {
@@ -195,9 +228,24 @@ export class HubUpdaterController {
     return readJsonFileSafe<PersistedUpdateStatusFile>(this.config.statusFilePath) ?? {};
   }
 
+  private isInstalling(): boolean {
+    if (this.platform !== "win32" || !this.config.dataRoot) return false;
+    const lock = readJsonFileSafe<{ operation?: string; pid?: number }>(
+      path.join(this.config.dataRoot, "data", "update.lock"),
+    );
+    if (lock?.operation !== "install" || !Number.isSafeInteger(lock.pid) || !lock.pid || lock.pid < 1) return false;
+    try {
+      process.kill(lock.pid, 0); // Probe only. A stale PID file must not disable self-update.
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "EPERM";
+    }
+  }
+
   private isPersistedActive(persisted: PersistedUpdateStatusFile): boolean {
     if (!persisted.state || !ACTIVE_STATES.has(persisted.state)) return false;
-    const stampRaw = persisted.updated_at ?? persisted.started_at;
+    // A phase transition does not restart the Windows task's overall execution limit.
+    const stampRaw = persisted.started_at ?? persisted.updated_at;
     if (!stampRaw) return false;
     const stampMs = Date.parse(stampRaw);
     if (!Number.isFinite(stampMs)) return false;
@@ -214,7 +262,7 @@ export class HubUpdaterController {
     const persisted = this.readPersistedStatus();
     const statusSnap = this.store.getStatusSnapshot(this.serverStartedAt);
     const queuePending = statusSnap.counts.queue_pending;
-    const queueRunning = statusSnap.counts.queue_running;
+    const queueRunning = statusSnap.counts.queue_running + statusSnap.counts.queue_reconciling;
     const queueBusy = queuePending > 0 || queueRunning > 0;
 
     const remoteRef = this.store.getRemoteRef(this.config.targetBranch);
@@ -240,7 +288,7 @@ export class HubUpdaterController {
       commitsBehind = 0;
       updateAvailable = false;
       autoUpdateEligible = false;
-      updateReason = `Hub działa na najnowszym origin/${this.config.targetBranch} (${installedSha.slice(0, 8)}).`;
+      updateReason = `Zapisany commit Huba jest zgodny z origin/${this.config.targetBranch} (${installedSha.slice(0, 8)}).`;
     } else {
       const diff = this.store.getCommitDiff(installedSha, remoteSha);
       const onTargetBranch = !build.branch || build.branch === this.config.targetBranch;
@@ -249,7 +297,7 @@ export class HubUpdaterController {
         updateAvailable = onTargetBranch;
         autoUpdateEligible = false;
         updateReason = onTargetBranch
-          ? `Remote origin/${this.config.targetBranch} (${remoteSha.slice(0, 8)}) różni się od zainstalowanego (${installedSha.slice(0, 8)}), ale diff plików jest jeszcze pobierany.`
+          ? `Hub pobiera listę zmian między ${installedSha.slice(0, 8)} a origin/${this.config.targetBranch} (${remoteSha.slice(0, 8)}).`
           : `Hub działa z gałęzi roboczej '${build.branch}' (${installedSha.slice(0, 8)}). Auto-aktualizacja aktywuje się po scaleniu do '${this.config.targetBranch}'.`;
       } else {
         diffStatus = diff.status;
@@ -268,45 +316,50 @@ export class HubUpdaterController {
           if (impacted.length > 0) {
             updateAvailable = true;
             autoUpdateEligible = true;
-            updateReason = `Dostępna aktualizacja Hubu: ${diff.ahead_by} commit(ów) na origin/${this.config.targetBranch} zmieniło ${impacted.length} plik(ów) w testlab/.`;
+            updateReason = `Zmiany na origin/${this.config.targetBranch} obejmują pliki Hubu w katalogu testlab/.`;
           } else {
             updateAvailable = false;
             autoUpdateEligible = false;
             updateReason = `Nowe commity na origin/${this.config.targetBranch} (${diff.ahead_by}) nie dotyczą katalogu testlab/ — aktualizacja Hubu nie jest potrzebna.`;
           }
         } else {
-          // diff.status === "unknown" (e.g. >300 files truncated by GitHub compare)
+          // A partial list cannot establish whether the Hub should update.
           updateAvailable = true;
           autoUpdateEligible = false;
-          updateReason = `Wykryto dużą różnicę (${diff.ahead_by} commitów) na origin/${this.config.targetBranch} — kliknij ręczną aktualizację Hubu, aby pobrać najnowszą wersję.`;
+          updateReason = `Automatyczna aktualizacja czeka na pełną listę zmian na origin/${this.config.targetBranch}. Jeśli ten stan się utrzymuje, sprawdź połączenie stacji roboczej z Hubem i dostęp do repozytorium.`;
         }
       }
     }
 
-    const inProgress = this.isPersistedActive(persisted);
+    // The installed-to-head diff still includes the rejected build after a rollback.
+    // Require a second, complete comparison before automatically deploying again.
+    const rolledBackSha = rolledBackCommit(persisted);
+    if (autoUpdateEligible && remoteSha && rolledBackSha) {
+      const sinceRollback = this.store.getCommitDiff(rolledBackSha, remoteSha);
+      autoUpdateEligible =
+        sinceRollback?.status === "ahead" &&
+        findImpactingFiles(sinceRollback.changed_files, HUB_WATCH_PATHS).length > 0;
+      if (!autoUpdateEligible) {
+        updateReason = `Po wycofaniu wersji ${rolledBackSha.slice(0, 8)} Hub czeka na potwierdzoną zmianę w testlab/. Możesz ponowić aktualizację ręcznie.`;
+      }
+    }
+
+    const installing = this.isInstalling();
+    const inProgress = this.isPersistedActive(persisted) || installing;
+    if (installing) {
+      autoUpdateEligible = false;
+      updateReason = INSTALL_IN_PROGRESS;
+    }
     const staleActive = this.isPersistedStaleActive(persisted);
-    const staleTargetAlreadyInstalled = Boolean(
-      staleActive &&
-        installedSha &&
-        persisted.target_sha &&
-        persisted.target_sha.toLowerCase() === installedSha.toLowerCase(),
-    );
-    const updaterState: HubUpdaterState = inProgress
-      ? (persisted.state ?? "queued")
+    const updaterState: HubUpdaterState = installing
+      ? "verifying"
       : staleActive
-        ? (staleTargetAlreadyInstalled ? "succeeded" : "failed")
-        : persisted.state && !ACTIVE_STATES.has(persisted.state)
-          ? persisted.state
-          : "idle";
-    const effectiveFailedTargetSha =
-      staleActive && !staleTargetAlreadyInstalled
-        ? (persisted.target_sha?.toLowerCase() ?? persisted.failed_target_sha ?? null)
-        : (persisted.failed_target_sha ?? null);
-    const effectiveError =
-      staleActive && !staleTargetAlreadyInstalled
-        ? (persisted.error?.trim() ||
-          `Poprzednia aktualizacja przerwała się bez zakończenia na etapie '${persisted.state}' (limit czasu zadania lub nagłe zatrzymanie procesu). Sprawdź updater.log przed ręcznym ponowieniem.`)
-        : (persisted.error ?? null);
+        ? "failed"
+        : (persisted.state ?? "idle");
+    const effectiveFailedTargetSha = staleActive
+      ? (persisted.target_sha?.toLowerCase() ?? persisted.failed_target_sha ?? null)
+      : (persisted.failed_target_sha ?? null);
+    const effectiveError = staleActive ? interruptedUpdateError(persisted) : (persisted.error ?? null);
 
     return {
       supported: this.isSupported,
@@ -356,6 +409,7 @@ export class HubUpdaterController {
     }
 
     const current = this.readPersistedStatus();
+    if (this.isInstalling()) throw new TestLabError(409, "HUB_UPDATE_IN_PROGRESS", INSTALL_IN_PROGRESS);
     if (this.isPersistedActive(current)) {
       throw new TestLabError(
         409,
@@ -378,6 +432,18 @@ export class HubUpdaterController {
       backup_path: current.backup_path ?? null,
     };
     writeJsonAtomic(this.config.statusFilePath, queuedState);
+    // The installer checks for queued requests after taking the lock. Check the
+    // other side of that race before dispatching a task that could never start.
+    if (this.isInstalling()) {
+      writeJsonAtomic(this.config.statusFilePath, current.state ? current : {
+        ...queuedState,
+        state: "idle",
+        triggered_by: null,
+        started_at: null,
+        target_sha: null,
+      });
+      throw new TestLabError(409, "HUB_UPDATE_IN_PROGRESS", INSTALL_IN_PROGRESS);
+    }
 
     try {
       await this.triggerTaskImpl(this.config.taskName);
@@ -404,35 +470,25 @@ export class HubUpdaterController {
   /**
    * Called after each completed remote sync cycle. Triggers automatic Hub self-update ONLY when:
    * - updater is supported and auto_update_enabled is explicitly turned on by admin,
-   * - origin/master is strictly ahead of installed SHA with changes under testlab/**,
+   * - the target branch has testlab changes since installation and any last rollback,
    * - no update is currently running,
    * - queue is idle (when auto_update_only_when_idle=true),
    * - this exact target SHA has not already failed/rolled back (prevents retry loops).
    */
   async maybeAutoUpdate(): Promise<{ triggered: boolean; reason: string }> {
     if (!this.isSupported) return { triggered: false, reason: "unsupported" };
+    if (this.isInstalling()) return { triggered: false, reason: "in_progress" };
 
     const persisted = this.readPersistedStatus();
     if (this.isPersistedStaleActive(persisted)) {
-      const installedSha = this.getInstalledCommitSha();
-      const alreadyInstalled = Boolean(
-        installedSha &&
-          persisted.target_sha &&
-          persisted.target_sha.toLowerCase() === installedSha.toLowerCase(),
-      );
       const nowIso = new Date(this.nowMs()).toISOString();
       writeJsonAtomic(this.config.statusFilePath, {
         ...persisted,
-        state: alreadyInstalled ? "succeeded" : "failed",
+        state: "failed",
         updated_at: nowIso,
         finished_at: nowIso,
-        failed_target_sha: alreadyInstalled
-          ? null
-          : (persisted.target_sha?.toLowerCase() ?? persisted.failed_target_sha ?? null),
-        error: alreadyInstalled
-          ? null
-          : (persisted.error?.trim() ||
-            `Poprzednia aktualizacja przerwała się bez zakończenia na etapie '${persisted.state}' (limit czasu zadania lub nagłe zatrzymanie procesu). Sprawdź updater.log przed ręcznym ponowieniem.`),
+        failed_target_sha: persisted.target_sha?.toLowerCase() ?? persisted.failed_target_sha ?? null,
+        error: interruptedUpdateError(persisted),
       });
     }
 
@@ -440,19 +496,15 @@ export class HubUpdaterController {
     if (!snap.supported) return { triggered: false, reason: "unsupported" };
     if (!snap.auto_update_enabled) return { triggered: false, reason: "disabled" };
     if (snap.in_progress) return { triggered: false, reason: "in_progress" };
+    if (snap.last_failed_target_sha && snap.last_failed_target_sha.toLowerCase() === snap.remote_commit_sha) {
+      return { triggered: false, reason: "previously_failed_sha" };
+    }
     if (!snap.auto_update_eligible || !snap.remote_commit_sha) {
       return { triggered: false, reason: "not_eligible" };
     }
     if (snap.auto_update_only_when_idle && snap.queue_busy) {
       return { triggered: false, reason: "queue_busy" };
     }
-    if (
-      snap.last_failed_target_sha &&
-      snap.last_failed_target_sha.toLowerCase() === snap.remote_commit_sha.toLowerCase()
-    ) {
-      return { triggered: false, reason: "previously_failed_sha" };
-    }
-
     await this.triggerUpdate("auto-updater");
     return { triggered: true, reason: `triggered:${snap.remote_commit_sha.slice(0, 8)}` };
   }

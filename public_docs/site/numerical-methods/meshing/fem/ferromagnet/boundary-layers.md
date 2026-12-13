@@ -1,8 +1,8 @@
 ---
 title: "FEM boundary-layer mesh controls"
-description: "Targeted Gmsh boundary-layer controls for a ferromagnetic FEM mesh."
-summary: "Targeted Gmsh boundary-layer controls for a ferromagnetic FEM mesh."
-status: implemented
+description: "How a Gmsh boundary-layer request differs from a layered film mesh."
+summary: "How a Gmsh boundary-layer request differs from a layered film mesh."
+status: partial
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
@@ -17,10 +17,15 @@ source_of_truth: "current public authoring, ProblemIR lowering, mesh realization
 (boundary-layers-problem-statement)=
 ## Problem statement
 
-Targeted Gmsh boundary-layer controls for a ferromagnetic FEM mesh.
+Gmsh's `BoundaryLayer` field refines a 2D mesh along curves. On a
+closed 3D magnet such as a box, each edge belongs to two faces and Gmsh
+can stop with “Only 2D Boundary Layers are supported.” To divide a 3D
+film into an exact number of layers, use a {doc}`swept-prism` mesh.
 
 (boundary-layers-governing-equations)=
 ## Governing equations
+
+For a geometric sequence of requested spacings, the layer with index $j$ has thickness $d_j$.
 
 ```{math}
 :label: eq-boundary-layers-contract
@@ -39,22 +44,28 @@ d_j=d_0q^j,\qquad j=0,\ldots,N-1.
 (boundary-layers-assumptions-and-validity)=
 ## Assumptions and validity
 
-At least one explicit surface or curve target is required for realization. Tags are Gmsh entity identifiers and can change after geometry edits; selector mappings are resolved against current geometry. Boundary layers can create high-aspect-ratio cells and require observable-level convergence.
+Choose a surface or curve explicitly. A surface selects its boundary
+curves. Numeric Gmsh tags can change after geometry edits. A selector
+can find the intended entity again when you rebuild the geometry.
 
 (boundary-layers-python-api)=
 ## Python API
 
-The table is exhaustive for this public family entry point. Alias rows are alternatives, not extra simultaneous requirements.
+These settings describe the field stored in the mesh recipe.
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `boundary_layer_count` | `int \| None` | `None` | $1$ | coerced with int(...), then result must be >= 1; non-integral numeric values truncate toward zero | requested layer count | FEM CPU source-backed; FEM GPU capability-gated | `mesh_workflow.per_geometry[].boundary_layer_count` |
-| `boundary_layer_thickness` | `float \| None` | `None` | $\mathrm{m}$ | finite and > 0 when supplied | first-wall spacing passed as hwall_n and thickness | FEM CPU source-backed; FEM GPU capability-gated | `mesh_workflow.per_geometry[].boundary_layer_thickness` |
-| `boundary_layer_stretching` | `float \| None` | `None` | $1$ | finite and > 0 when supplied | successive-layer growth ratio | FEM CPU source-backed; FEM GPU capability-gated | `mesh_workflow.per_geometry[].boundary_layer_stretching` |
-| `boundary_layer_target_surface_tags` | `Sequence[int] \| None` | `None` | $1$ | positive integer entity tags | explicit target surfaces; their boundary curves are derived | FEM CPU source-backed; FEM GPU capability-gated | `mesh_workflow.per_geometry[].boundary_layer_target_surface_tags` |
-| `boundary_layer_target_curve_tags` | `Sequence[int] \| None` | `None` | $1$ | positive integer entity tags | explicit target curves | FEM CPU source-backed; FEM GPU capability-gated | `mesh_workflow.per_geometry[].boundary_layer_target_curve_tags` |
-| `boundary_layer_target_surface_selectors` | `Sequence[Mapping[str, object]] \| None` | `None` | $1$ | each item must be a selector mapping | semantic surface targets resolved at build time | FEM CPU source-backed; FEM GPU capability-gated | `mesh_workflow.per_geometry[].boundary_layer_target_surface_selectors` |
-| `boundary_layer_target_curve_selectors` | `Sequence[Mapping[str, object]] \| None` | `None` | $1$ | each item must be a selector mapping | semantic curve targets resolved at build time | FEM CPU source-backed; FEM GPU capability-gated | `mesh_workflow.per_geometry[].boundary_layer_target_curve_selectors` |
+| `boundary_layer_count` | `int \| None` | `None` | $1$ | coerced with int(...), then result must be >= 1; non-integral numeric values truncate toward zero | requested layer count | FEM recipe only, unsupported on closed 3D magnets | `mesh_workflow.per_geometry[].boundary_layer_count` |
+| `boundary_layer_thickness` | `float \| None` | `None` | $\mathrm{m}$ | finite and > 0 when supplied | first-wall spacing passed as hwall_n and thickness | FEM recipe only, unsupported on closed 3D magnets | `mesh_workflow.per_geometry[].boundary_layer_thickness` |
+| `boundary_layer_stretching` | `float \| None` | `None` | $1$ | finite and > 0 when supplied | successive-layer growth ratio | FEM recipe only, unsupported on closed 3D magnets | `mesh_workflow.per_geometry[].boundary_layer_stretching` |
+| `boundary_layer_target_surface_tags` | `Sequence[int] \| None` | `None` | $1$ | positive integer entity tags | explicit target surfaces; their boundary curves are derived | FEM recipe only, unsupported on closed 3D magnets | `mesh_workflow.per_geometry[].boundary_layer_target_surface_tags` |
+| `boundary_layer_target_curve_tags` | `Sequence[int] \| None` | `None` | $1$ | positive integer entity tags | explicit target curves | FEM recipe only, unsupported on closed 3D magnets | `mesh_workflow.per_geometry[].boundary_layer_target_curve_tags` |
+| `boundary_layer_target_surface_selectors` | `Sequence[Mapping[str, object]] \| None` | `None` | $1$ | each item must be a selector mapping | semantic surface targets resolved at build time | FEM recipe only, unsupported on closed 3D magnets | `mesh_workflow.per_geometry[].boundary_layer_target_surface_selectors` |
+| `boundary_layer_target_curve_selectors` | `Sequence[Mapping[str, object]] \| None` | `None` | $1$ | each item must be a selector mapping | semantic curve targets resolved at build time | FEM recipe only, unsupported on closed 3D magnets | `mesh_workflow.per_geometry[].boundary_layer_target_curve_selectors` |
+
+This snippet records the request so you can inspect its parameters. It
+stops before mesh generation. For a working 3D film, see the
+{doc}`two-layer prism example </python-api/meshing/fem/ferromagnet/boundary-layers>`.
 
 ```python
 # %% imports
@@ -89,7 +100,12 @@ study.stages.add_relax(stage_id="equilibrium", dt=5.0e-13, max_steps=1)
 (boundary-layers-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-**Requested intent** contains count, first spacing, ratio, and at least one target form. **Resolved execution** contains selector matches and a boundary-layer status: `applied`, `degraded`, or `ignored`, with a reason where applicable. **Validation errors** include a boundary-layer count whose `int(...)` conversion fails or whose converted value is below one, nonpositive thickness, invalid tags, and non-mapping selectors. Because conversion precedes range validation, for example `3.9` resolves to `3` and `0.9` resolves to `0` and is rejected. **Unsupported combinations** do not acquire a hidden fallback: no targets yields `ignored`; surface-to-curve failure yields `ignored`; unavailable `setAsBoundaryLayer` yields `degraded`.
+| Check | What to look for |
+|---|---|
+| Requested intent | Count, first spacing, ratio and targets in the recipe. |
+| Resolved execution | `applied` means Gmsh accepted the field. Missing targets or a failed surface lookup give `ignored`. If `setAsBoundaryLayer` fails, the status is `degraded`. |
+| Validation errors | Provide a positive thickness, valid tags and a count of at least one. Integer conversion precedes the range check, so `3.9` becomes `3` and `0.9` is rejected. |
+| Unsupported combinations | An accepted field can still fail when Gmsh meshes a closed 3D magnet. |
 
 (boundary-layers-discrete-realization)=
 ## Discrete realization
@@ -98,24 +114,24 @@ study.stages.add_relax(stage_id="equilibrium", dt=5.0e-13, max_steps=1)
 
 | Solver | Device | Status | Reason / Limit |
 | --- | --- | --- | --- |
-| FEM | CPU | implemented (target-gated) | Gmsh boundary-layer field applied when surface/curve tags or selectors resolve; ignored when targets are absent |
-| FEM | GPU | capability-gated | Consumes realized MeshIR subject to topology/operator support |
+| FEM | CPU | unsupported on closed 3D magnets | The field requires 2D boundary curves. |
+| FEM | GPU | unsupported on closed 3D magnets | The same mesh must be built before the GPU solve. |
 | FDM | CPU | not applicable | Structured Cartesian FDM grids do not use Gmsh boundary-layer fields |
 | FDM | GPU | not applicable | Structured Cartesian FDM grids do not use Gmsh boundary-layer fields |
 
 (boundary-layers-implementation-mapping)=
 ## Implementation mapping
 
-The source index maps public authoring, lowering, realization, reporting, and backend consumption. Source-backed FEM CPU support does not imply that every requested topology is supported; FEM GPU remains capability-gated by the realized mesh and active runtime.
-
-### FEM CPU/GPU plan and runtime consumption
-
-`plan_fem` resolves the domain or per-object mesh asset, validates typed MeshIR and region ownership, and places that mesh in `FemPlanIR`; this is the planning consumer after Python realization. The production runner enters `execute_fem_with_context_in_mode`, normalizes the FEM plan, resolves CPU/GPU behavior, and calls the configuration-selected `execute_native_fem` implementation for native execution. `apply_native_fem_runtime_contract` is not a gate: after runtime observations exist, it returns `()` and only populates `ExecutionProvenance` fields such as execution mode, qualification status, data residency, CUDA-kernel use, GPU Poisson use, and hot-loop synchronization counts. A source-backed Python mesh build is therefore not itself CPU or GPU runtime proof; actual execution and its populated provenance provide that evidence.
+The field helper runs during meshing. Only a completed mesh can reach
+`plan_fem`, which validates region ownership and the element topology
+before storing the mesh in `FemPlanIR`.
 
 (boundary-layers-validation)=
 ## Validation
 
-Confirm source identity, requested and actual methods, typed cell families, complete region/boundary markers, zero inverted or degenerate cells, and the relevant quality distributions. Then refine the controlling size or layer count while holding geometry, materials, solver tolerances, and outputs fixed, and require convergence of a physical observable.
+Check which curves matched the requested surface. If a mesh was built,
+inspect the element types and layer spacing at the target. For a film,
+count the prism layers on a cross section.
 
 (boundary-layers-limitations)=
 ## Limitations

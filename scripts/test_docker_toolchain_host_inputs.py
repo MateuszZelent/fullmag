@@ -52,18 +52,27 @@ class DevCudaTargetTests(unittest.TestCase):
                 "FULLMAG_DEV_CUDA_ARCHITECTURES": "86-real",
             }), "86-real")
 
-    def test_explicit_target_selects_a_detected_architecture_on_mixed_host(self):
+    def test_explicit_and_automatic_targets_support_heterogeneous_hosts(self):
         with patch.object(control, "_host_cuda_targets", return_value={"86-real", "75-real"}):
+            self.assertEqual(control._selected_dev_cuda_target({}), "75-real;86-real")
             self.assertEqual(control._selected_dev_cuda_target({
                 "FULLMAG_DEV_CUDA_ARCHITECTURES": "86-real",
             }), "86-real")
+            self.assertEqual(control._selected_dev_cuda_target({
+                "FULLMAG_DEV_CUDA_ARCHITECTURES": "86-real;75-real",
+            }), "75-real;86-real")
+        with patch.object(control, "_host_cuda_targets", return_value={"120-real", "75-real"}):
+            self.assertEqual(control._selected_dev_cuda_target({}), "75-real;120-real")
 
-    def test_mismatched_and_multiple_host_capabilities_are_rejected(self):
+    def test_mismatched_and_invalid_capabilities_are_rejected(self):
         selector = "FULLMAG_DEV_CUDA_ARCHITECTURES"
         for capabilities, options in (
-            ({"86-real", "89-real"}, {}), ({"86-real", "89-real"}, {selector: "75-real"}),
+            ({"86-real", "89-real"}, {selector: "75-real"}),
+            ({"86-real", "89-real"}, {selector: "75-real;86-real"}),
             ({"86-real"}, {selector: "89-real"}), ({"86-real"}, {selector: "all"}),
             ({"86-real"}, {selector: "86-virtual"}), ({"86-real"}, {selector: "86-real;89-real"}),
+            ({"86-real"}, {selector: "86-real;86-real"}), ({"86-real"}, {selector: "86-real;"}),
+            ({"86-real"}, {selector: ";86-real"}),
         ):
             with self.subTest(capabilities=capabilities, options=options), \
                     patch.object(control, "_host_cuda_targets", return_value=capabilities):
@@ -77,11 +86,29 @@ class DevCudaTargetTests(unittest.TestCase):
             "FULLMAG_PETSC_CUDA_ARCHITECTURES": "86",
             "FULLMAG_LIBCEED_CUDA_ARCHITECTURE": "86",
         }
+        multi_args = {
+            "FULLMAG_CUDA_ARCHITECTURES": "75-real;86-real",
+            "FULLMAG_HYPRE_GPU_ARCHITECTURES": "75 86",
+            "FULLMAG_PETSC_CUDA_ARCHITECTURES": "75,86",
+            "FULLMAG_LIBCEED_CUDA_ARCHITECTURE": "75;86",
+        }
         with patch.object(control, "_host_cuda_targets", side_effect=AssertionError("recovery probed GPU")):
             self.assertEqual(control.receipt_dev_cuda_target({"inputs": {"build_args": args}}), "86-real")
+            self.assertEqual(
+                control.receipt_dev_cuda_target({"inputs": {"build_args": multi_args}}),
+                "75-real;86-real",
+            )
             with self.assertRaisesRegex(control.BuildControlError, "PETSC"):
                 control.receipt_dev_cuda_target({"inputs": {"build_args": {
                     **args, "FULLMAG_PETSC_CUDA_ARCHITECTURES": "89",
+                }}})
+            with self.assertRaisesRegex(control.BuildControlError, "HYPRE"):
+                control.receipt_dev_cuda_target({"inputs": {"build_args": {
+                    **multi_args, "FULLMAG_HYPRE_GPU_ARCHITECTURES": "86",
+                }}})
+            with self.assertRaises(control.BuildControlError):
+                control.receipt_dev_cuda_target({"inputs": {"build_args": {
+                    **multi_args, "FULLMAG_CUDA_ARCHITECTURES": "86-real;75-real",
                 }}})
             self.assertIsNone(control.receipt_dev_cuda_target({"inputs": {"build_args": {
                 **args, "FULLMAG_CUDA_ARCHITECTURES": "80-real;89-real",
@@ -91,7 +118,7 @@ class DevCudaTargetTests(unittest.TestCase):
 
 class LibceedCudaTargetTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "GNU Bash dependency-stage shell")
-    def test_release_keeps_make_defaults_and_dev_passes_one_real_target(self):
+    def test_release_keeps_make_defaults_and_dev_passes_one_or_more_real_targets(self):
         dockerfile = Path(__file__).resolve().parents[1] / "docker/fem-gpu/Dockerfile"
         recipe = dockerfile.read_text(encoding="utf-8").split("RUN ceed_cuda_", 1)[1].split(
             "\n\n", 1,
@@ -100,6 +127,18 @@ class LibceedCudaTargetTests(unittest.TestCase):
         for capability, expected in (
             ("", []),
             ("86", ["CUDA_ARCH=compute_86 --gpu-code=sm_86"] * 2),
+            (
+                "75;86",
+                ["CUDA_ARCH=compute_75 --gpu-code=sm_75 -gencode arch=compute_86,code=sm_86"] * 2,
+            ),
+            (
+                "75;86;120",
+                [
+                    "CUDA_ARCH=compute_75 --gpu-code=sm_75 "
+                    "-gencode arch=compute_86,code=sm_86 "
+                    "-gencode arch=compute_120,code=sm_120"
+                ] * 2,
+            ),
         ):
             with self.subTest(capability=capability):
                 run = subprocess.run(
@@ -111,6 +150,13 @@ class LibceedCudaTargetTests(unittest.TestCase):
                     [line for line in run.stdout.splitlines() if line.startswith("CUDA_ARCH=")],
                     expected,
                 )
+        for invalid in ("86;86", "86;", ";86", "75;;86", "86-real", "86;rm -rf"):
+            with self.subTest(invalid=invalid):
+                run = subprocess.run(
+                    ["bash", "-c", command], text=True, capture_output=True, timeout=20,
+                    env={**os.environ, "FULLMAG_LIBCEED_CUDA_ARCHITECTURE": invalid},
+                )
+                self.assertNotEqual(run.returncode, 0)
 
 
 class ToolchainHostInputsTests(unittest.TestCase):
@@ -184,24 +230,41 @@ class ToolchainHostInputsTests(unittest.TestCase):
             self.assertEqual({key: args[key] for key in selected}, selected)
 
     def test_direct_compose_keeps_the_project_and_all_selected_targets(self):
-        with tempfile.TemporaryDirectory() as directory:
-            main = Path(directory)
-            shutil.copyfile(self.compose, main / "compose.toolchain.yaml")
-            values = {
-                "FULLMAG_CUDA_ARCHITECTURES": "86-real",
-                "FULLMAG_HYPRE_GPU_ARCHITECTURES": "86",
-                "FULLMAG_PETSC_CUDA_ARCHITECTURES": "86",
-                "FULLMAG_LIBCEED_CUDA_ARCHITECTURE": "86",
-            }
-            with patch.object(bootstrap.storage, "worktree_records", return_value=[
-                {"worktree": str(main)},
-            ]), patch.object(control, "_host_cuda_targets", return_value={"86-real"}):
-                document = control.toolchain_configuration(
-                    main, {"project_name": "fullmag-worktree-input-test"}, direct_dev=True,
-                )
-            self.assertEqual(document["name"], "fullmag-worktree-input-test")
-            args = document["services"]["fem-gpu-toolchain"]["build"]["args"]
-            self.assertEqual({key: args[key] for key in values}, values)
+        for host_targets, values in (
+            (
+                {"86-real"},
+                {
+                    "FULLMAG_CUDA_ARCHITECTURES": "86-real",
+                    "FULLMAG_HYPRE_GPU_ARCHITECTURES": "86",
+                    "FULLMAG_PETSC_CUDA_ARCHITECTURES": "86",
+                    "FULLMAG_LIBCEED_CUDA_ARCHITECTURE": "86",
+                },
+            ),
+            (
+                {"86-real", "75-real"},
+                {
+                    "FULLMAG_CUDA_ARCHITECTURES": "75-real;86-real",
+                    "FULLMAG_HYPRE_GPU_ARCHITECTURES": "75 86",
+                    "FULLMAG_PETSC_CUDA_ARCHITECTURES": "75,86",
+                    "FULLMAG_LIBCEED_CUDA_ARCHITECTURE": "75;86",
+                },
+            ),
+        ):
+            with self.subTest(host_targets=sorted(host_targets)), tempfile.TemporaryDirectory() as directory:
+                main = Path(directory)
+                shutil.copyfile(self.compose, main / "compose.toolchain.yaml")
+                environment = {key: value for key, value in os.environ.items() if key not in self.inputs}
+                environment.pop(control.DEV_CUDA_TARGET_ENV, None)
+                with patch.dict(os.environ, environment, clear=True), \
+                        patch.object(bootstrap.storage, "worktree_records", return_value=[
+                            {"worktree": str(main)},
+                        ]), patch.object(control, "_host_cuda_targets", return_value=host_targets):
+                    document = control.toolchain_configuration(
+                        main, {"project_name": "fullmag-worktree-input-test"}, direct_dev=True,
+                    )
+                self.assertEqual(document["name"], "fullmag-worktree-input-test")
+                args = document["services"]["fem-gpu-toolchain"]["build"]["args"]
+                self.assertEqual({key: args[key] for key in values}, values)
 
     def test_default_mfem_concurrency_and_cuda_architectures(self):
         args = self.configuration({})

@@ -24,14 +24,16 @@ invalid request into a silently different scientific model.
 
 (python-api-meshing-fdm-grid-symbols-and-si-units)=
 ## Symbols and SI units
-All geometric lengths use $\mathrm{m}$; dimensionless selectors use $1$.
+
+Give the three cell spacings in metres. Grid dimensions count cells.
 
 (python-api-meshing-fdm-grid-assumptions-and-validity)=
 ## Assumptions and validity
-Authoring validation does not prove mesh generation or solver qualification; the realized report is authoritative.
+
+The default applies to magnets without a local override.
 
 (python-api-meshing-fdm-grid-problem-statement)=
-## 1. What it is and when to use it
+## 1. When to use it
 
 The default grid defines the Cartesian cell size inherited by FDM objects
 without a per-magnet override. Use it for a common regular grid; use
@@ -40,11 +42,10 @@ per-magnet grids when objects need different native resolutions.
 (python-api-meshing-fdm-grid-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-This is an authoring policy and has no independent equation. The tuple
-$(\Delta x,\Delta y,\Delta z)$ selects the discrete FDM space; integer shape,
-origin, padding, and active-cell membership are resolved later.
+The spacings $(\Delta x,\Delta y,\Delta z)$ define the size of one cell.
+Divide the extent along each axis by its spacing to estimate the cell count.
 
-## 3. Example - complete Python script
+## 3. Python example
 
 ```python
 # %% FDM default grid
@@ -64,7 +65,7 @@ study.stages.add_relax(stage_id="relax", algorithm="llg_overdamped", dt=5e-13, m
 ```
 
 (python-api-meshing-fdm-grid-python-api)=
-## 4. Exact API
+## 4. Python API
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -78,17 +79,25 @@ acceleration details see {ref}`numerical-methods-performance-fdm-core`.
 
 (python-api-meshing-fdm-grid-problem-ir)=
 ## ProblemIR
-The request lowers to `backend_policy.discretization_hints.fdm`; requested intent remains distinct from the resolved grid descriptor and provenance report.
+
+`backend_policy.discretization_hints.fdm` stores the default cell size.
 
 (python-api-meshing-fdm-grid-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
-Requested intent is the Python policy; resolved execution is the realized mesh report. Validation errors identify the violated domain rule, and unsupported combinations fail explicitly without silent fallback.
+
+| Check | What to look for |
+|---|---|
+| Requested intent | The default spacing along each axis. |
+| Resolved execution | Check the shape and spacing for each magnet. |
+| Validation errors | Supply three positive cell sizes. |
+| Unsupported combinations | Use either `cell` or `default_cell` in `fm.FDM`. |
 
 (python-api-meshing-fdm-grid-discrete-realization)=
 ## Discrete realization
-The backend consumes the realized Cartesian grid asset, including origin, spacing, active mask, and provenance where available.
 
-## 5. How to set it in Control Room
+The grid origin and active mask determine which cells belong to the magnet. Padding can increase the allocated array size.
+
+## 5. Control Room
 
 Route: `Model Explorer -> Mesh` (`apps/control-room/src/modules/inspector/inspectors/mesh/MeshRootSpec.tsx`, `MeshRootInspectorSpecPanel`) provides interactive FDM default grid sizing: switch between cell size ($\Delta x, \Delta y, \Delta z$) and cell count ($N_x, N_y, N_z$), toggle Single 3-D vs Multilayer Z-slices, review live $l_{\mathrm{ex}}$ resolution guards and quick-fix actions, snap counts to 7-smooth FFT dimensions, and execute **Save & Build Grid**. Detailed realized grid properties and region cell masks remain inspectable via `apps/control-room/src/modules/inspector/inspectors/mesh/fdm/FdmGridSpec.tsx` (`FdmGridInspectorSpecPanel`) while `FdmCuboidLayer` renders structured cells and region masks (`FMRM` / `FMBM`) in the 3D viewport. See {doc}`/frontend/meshing/fdm-grid-view` and [Control Room capability register](/frontend/capability-register).
 
@@ -108,10 +117,11 @@ Route: `Model Explorer -> Mesh` (`apps/control-room/src/modules/inspector/inspec
 
 (python-api-meshing-fdm-grid-validation)=
 ## Validation
-Focused constructor, lowering, and mesh-report tests are the evidence boundary for this page.
+
+The 40 nm by 20 nm by 4 nm box spans 20 by 10 by 1 cells at the requested spacing. Compare the magnetic extent before counting padded cells.
 
 (python-api-meshing-fdm-grid-limitations)=
-## 7. Limitations and known pitfalls
+## 7. Limitations
 
 - Cell size is not rounded to fit object extents.
 - Prefer `default_cell` or the stage-first mesh facade over `FDM(cell=...)`.

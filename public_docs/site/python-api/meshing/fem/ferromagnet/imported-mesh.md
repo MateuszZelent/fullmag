@@ -11,14 +11,16 @@ owner: fullmag-public-docs
 
 (python-api-meshing-fem-ferromagnet-imported-mesh-symbols-and-si-units)=
 ## Symbols and SI units
-All geometric lengths use $\mathrm{m}$; dimensionless selectors use $1$.
+
+Check the coordinate unit of the source file. Fullmag uses metres. Region and boundary markers are integer identifiers.
 
 (python-api-meshing-fem-ferromagnet-imported-mesh-assumptions-and-validity)=
 ## Assumptions and validity
-Authoring validation does not prove mesh generation or solver qualification; the realized report is authoritative. Per-object imported mesh sources (`PerObjectMeshRecipe(source=...)` / `film.mesh(source=...)`) are unavailable and fail closed; only study-level shared-domain import routes are supported.
+
+Import at study level so the mesh can describe both the magnetic objects and the surrounding air.
 
 (python-api-meshing-fem-ferromagnet-imported-mesh-problem-statement)=
-## 1. What it is and when to use it
+## 1. When to use it
 
 Importing a prebuilt FEM mesh lets a study consume an externally constructed conforming
 shared-domain mesh instead of generating one from scratch with Gmsh. Supported study-level import
@@ -54,8 +56,7 @@ on imported meshes see {ref}`numerical-methods-performance-fem-gpu-demag`.
 (python-api-meshing-fem-ferromagnet-imported-mesh-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-This page introduces no equation of its own; it supplies a ready discrete space.
-Import validation checks, among others, metric consistency of element Jacobians:
+Check that each element has a positive Jacobian determinant after import.
 
 $$
 J_K = \det \frac{\partial \mathbf{x}}{\partial \boldsymbol{\xi}} > 0
@@ -72,7 +73,7 @@ disqualifies the element.
 | $\mathbf{x}$ | physical node coordinates | $\mathrm{m}$ |
 | $\boldsymbol{\xi}$ | reference coordinates | $1$ |
 
-## 3. Example — complete Python script
+## 3. Python example
 
 ```python
 # %% Study-level shared-domain FEM mesh import (with fallback build)
@@ -114,7 +115,7 @@ study.stages.add_relax(stage_id="equilibrium", algorithm="projected_gradient_bb"
 ```
 
 (python-api-meshing-fem-ferromagnet-imported-mesh-python-api)=
-## 4. Exact API
+## 4. Python API
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -138,17 +139,25 @@ ProblemIR mapping: `backend_policy.discretization_hints.fem.mesh` (study level) 
 
 (python-api-meshing-fem-ferromagnet-imported-mesh-problem-ir)=
 ## ProblemIR
-The request lowers to `backend_policy.discretization_hints.fem.mesh` or the shared-domain mesh-workflow fields; requested intent remains distinct from the resolved mesh asset and provenance report.
+
+`backend_policy.discretization_hints.fem.mesh` stores the FEM mesh reference. The shared mesh and frozen magnetic submesh use `mesh_workflow.shared_domain_mesh_source` and `mesh_workflow.frozen_magnetic_submesh`.
 
 (python-api-meshing-fem-ferromagnet-imported-mesh-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
-Requested intent is the Python policy; resolved execution is the realized mesh report. Validation errors identify the violated domain rule, and unsupported combinations (including per-object `source=...`) fail explicitly without silent fallback.
+
+| Check | What to look for |
+|---|---|
+| Requested intent | The source file, coordinate unit and marker mappings. |
+| Resolved execution | Inspect the imported bounds, element types and marker assignments. |
+| Validation errors | Check for missing, conflicting or unknown markers and invalid elements. |
+| Unsupported combinations | `film.mesh(source=...)` raises `ValueError`. Use a study-level import. |
 
 (python-api-meshing-fem-ferromagnet-imported-mesh-discrete-realization)=
 ## Discrete realization
-The backend consumes the validated shared-domain finite-element asset, including topology, markers, quality, and provenance where available.
 
-## 5. How to set it in Control Room
+The imported elements and their markers define the computational domain. A unit mismatch changes every length in the model.
+
+## 5. Control Room
 
 Study-level mesh import (`FEM(mesh=...)`, `study.mesh.import_(...)`, `study.domain_mesh(...)`) is
 authored in Python or study-level advanced configuration. In Control Room,
@@ -169,10 +178,11 @@ provide read-only quality and build-history inspection for the realized shared-d
 
 (python-api-meshing-fem-ferromagnet-imported-mesh-validation)=
 ## Validation
-Focused constructor, lowering, persistence, and mesh-report tests are the evidence boundary for this page.
+
+Compare the imported bounding box with the dimensions of the original model and inspect the regions assigned to each material.
 
 (python-api-meshing-fem-ferromagnet-imported-mesh-limitations)=
-## 7. Limitations and known pitfalls
+## 7. Limitations
 
 - Per-object `PerObjectMeshRecipe(source=...)` and `film.mesh(source=...)` are unavailable and fail closed; always use study-level `FEM(mesh=...)`, `study.mesh.import_(...)`, or `study.domain_mesh(...)`.
 - Import does not waive shared-domain rules: the mesh must cover the universe and

@@ -9,6 +9,7 @@ export interface GitHubOAuthConfig {
   readonly clientSecret: string;
   readonly repo: string;
   readonly allowedUsers: readonly string[];
+  readonly adminUsers?: readonly string[];
   readonly sessionSecret: string;
   readonly sessionTtlSeconds: number;
 }
@@ -48,6 +49,8 @@ export interface PortalRuntimeConfig {
   readonly catalogPath: string | null;
   readonly provisionerUrl: string | null;
   readonly provisionerToken: string | null;
+  readonly releaseSigningSecret: string | null;
+  readonly alertWebhookUrl: string | null;
   readonly workerCredentials: readonly WorkerCredentialBinding[];
   readonly publicOrigin: string | null;
   readonly authMode: PortalAuthMode;
@@ -184,6 +187,20 @@ export function loadPortalConfig(
     throw new Error("FULLMAGVALID_PROVISIONER_TOKEN still contains a placeholder value.");
   }
   const provisionerToken = rawProvisionerToken;
+  const rawReleaseSigningSecret = readEnv(
+    env,
+    "FULLMAGVALID_RELEASE_SIGNING_KEY",
+    "TESTLAB_RELEASE_SIGNING_KEY",
+  );
+  assertNotPlaceholder("FULLMAGVALID_RELEASE_SIGNING_KEY", rawReleaseSigningSecret);
+  const releaseSigningSecret = rawReleaseSigningSecret ?? null;
+  const rawAlertWebhookUrl = readEnv(
+    env,
+    "FULLMAGVALID_ALERT_WEBHOOK_URL",
+    "TESTLAB_ALERT_WEBHOOK_URL",
+  );
+  assertNotPlaceholder("FULLMAGVALID_ALERT_WEBHOOK_URL", rawAlertWebhookUrl);
+  const alertWebhookUrl = rawAlertWebhookUrl ?? null;
   const publicOrigin = normalizeOrigin(readEnv(env, "FULLMAGVALID_PUBLIC_ORIGIN"));
   const trustProxy =
     readEnv(env, "FULLMAGVALID_TRUST_PROXY") === "1" ||
@@ -223,6 +240,14 @@ export function loadPortalConfig(
       .split(",")
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean);
+    const adminUsers = Array.from(
+      new Set(
+        (readEnv(env, "FULLMAGVALID_ADMIN_USERS", "TESTLAB_ADMIN_USERS") ?? "")
+          .split(",")
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    );
     const ttlRaw = Number(readEnv(env, "FULLMAGVALID_SESSION_TTL_SECONDS") ?? String(7 * 24 * 3600));
     const sessionTtlSeconds = Number.isFinite(ttlRaw) && ttlRaw >= 300 ? Math.floor(ttlRaw) : 7 * 24 * 3600;
     githubOAuth = {
@@ -230,6 +255,7 @@ export function loadPortalConfig(
       clientSecret,
       repo,
       allowedUsers,
+      adminUsers,
       sessionSecret,
       sessionTtlSeconds,
     };
@@ -309,6 +335,8 @@ export function loadPortalConfig(
     catalogPath,
     provisionerUrl,
     provisionerToken,
+    releaseSigningSecret,
+    alertWebhookUrl,
     workerCredentials: loadWorkerCredentialsFromEnv(env),
     publicOrigin,
     authMode,

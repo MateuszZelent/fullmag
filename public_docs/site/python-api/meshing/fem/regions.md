@@ -9,23 +9,21 @@ owner: fullmag-public-docs
 (public-docs-python-api-meshing-fem-regions)=
 # FEM Region Mesh API
 
-Object-owned regions can carry a local mesh policy with maximum/minimum element size, transition
-distance, order, priority, and realization policy.
-
-Region policy participates in the same shared-domain mesh; it does not create an independent
-overlapping submesh. Conflicts are resolved by explicit priority/conflict policy and recorded in the
-realization report.
+Refine one part of a magnet without reducing the element size everywhere.
+The example uses a finer mesh in the centre of a film.
 
 (python-api-meshing-fem-regions-symbols-and-si-units)=
 ## Symbols and SI units
-All geometric lengths use $\mathrm{m}$; dimensionless selectors use $1$.
+
+Element sizes and transition distance use metres. The approximation order is dimensionless.
 
 (python-api-meshing-fem-regions-assumptions-and-validity)=
 ## Assumptions and validity
-Authoring validation does not prove mesh generation or solver qualification; the realized report is authoritative.
+
+A region belongs to a magnetic object. Its elements must fit the shared mesh at the region boundary.
 
 (python-api-meshing-fem-regions-problem-statement)=
-## 1. What it is and when to use it
+## 1. When to use it
 
 An object-owned region mesh policy refines a named region inside the shared
 FEM domain. Use it for local size/order/transition control; it does not create
@@ -34,11 +32,11 @@ an independent solver mesh.
 (python-api-meshing-fem-regions-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-The region policy selects a local finite-element resolution. It has no own
-physical equation; its effect is through the local discrete space and shared-
-domain conformity constraints.
+The transition distance sets the width over which the element size
+changes between the region and its surroundings. When regions overlap,
+check their priorities and the conflict policy in the build report.
 
-## 3. Example - complete Python script
+## 3. Python example
 
 ```python
 # %% Region-local FEM mesh policy
@@ -69,7 +67,7 @@ study.stages.add_relax(
 ```
 
 (python-api-meshing-fem-regions-python-api)=
-## 4. Exact API
+## 4. Python API
 
 | Parameter/function | Type | Default | SI unit | Validation | Meaning |
 |---|---|---|---|---|---|
@@ -85,17 +83,25 @@ object's region mesh specification.
 
 (python-api-meshing-fem-regions-problem-ir)=
 ## ProblemIR
-The request lowers to the mesh-workflow or discretization subtree; requested intent remains distinct from the resolved mesh asset and provenance report.
+
+`mesh_workflow` records the sizing request for the named region on its parent object.
 
 (python-api-meshing-fem-regions-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
-Requested intent is the Python policy; resolved execution is the realized mesh report. Validation errors identify the violated domain rule, and unsupported combinations fail explicitly without silent fallback.
+
+| Check | What to look for |
+|---|---|
+| Requested intent | The local size limits, transition distance and order. |
+| Resolved execution | Look for the region marker and refined elements in the mesh. |
+| Validation errors | Use positive sizes, a minimum no larger than the maximum and a nonnegative transition distance. |
+| Unsupported combinations | A region cannot create an independent, overlapping solver mesh. |
 
 (python-api-meshing-fem-regions-discrete-realization)=
 ## Discrete realization
-The backend consumes the realized Cartesian or finite-element asset, including topology, markers, quality, and provenance where available.
 
-## 5. How to set it in Control Room
+The mesher blends the local target with the surrounding object mesh. Region selection determines which elements receive the refinement.
+
+## 5. Control Room
 
 Route: `Model Explorer -> Objects -> <object> -> Regions -> <region> -> Mesh` (`apps/control-room/src/modules/inspector/inspectors/objects/regions/RegionMeshSpec.tsx`, `ObjectRegionMeshInspectorPanel`).
 When the region is committed on a FEM study, enable the region mesh override, set maximum/minimum element size,
@@ -126,10 +132,11 @@ structured-cell membership inspector). See {doc}`/frontend/meshing/region-mesh`,
 
 (python-api-meshing-fem-regions-validation)=
 ## Validation
-Focused constructor, lowering, and mesh-report tests are the evidence boundary for this page.
+
+For the example, inspect the centre of `core` and the 5 nm transition around it. Compare both with the rest of the film.
 
 (python-api-meshing-fem-regions-limitations)=
-## 7. Limitations and known pitfalls
+## 7. Limitations
 
 - A region policy cannot create an overlapping independent submesh.
 - Selector and native marker resolution must succeed before it affects elements.

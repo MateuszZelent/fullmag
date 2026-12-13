@@ -1,7 +1,7 @@
 {
   "document": {
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a",
-    "reviewed_at": "2026-11-26",
+    "reviewed_revision": "eba164348cbbba34bd65b6484a5f83444b19bffc",
+    "reviewed_at": "2026-12-12",
     "path": "public_docs/site/physics/foundations/boundary-conditions.md",
     "title": "Boundary-condition contracts",
     "scope": "exchange, DMI, periodic, Floquet, frozen-spin, absorbing boundary layer, demagnetization, and mechanical boundary laws"
@@ -10,7 +10,7 @@
     {"solver": "FDM", "device": "CPU", "status": "reference", "reason": "Canonical wrapped-neighbor, open-face, frozen-spin, and absorbing-damping reference policies."},
     {"solver": "FDM", "device": "GPU", "status": "implemented", "reason": "CUDA consumes resolved boundary, frozen-spin, and absorbing-damping policies; FP32+PBC is intentionally rejected by qualification gate."},
     {"solver": "FEM", "device": "CPU", "status": "implemented", "reason": "Weak-form natural terms, explicit periodic/Floquet reductions, frozen-spin constraints, and absorbing damping are available."},
-    {"solver": "FEM", "device": "GPU", "status": "implemented", "reason": "GPU lane preserves reduced ordering with PBC-reduced 1D/2D cuDSS, CSR periodic DMI, and single-k GPU Floquet; setup alone is not qualification."}
+    {"solver": "FEM", "device": "GPU", "status": "implemented", "reason": "FEM GPU preserves reduced ordering for PBC, periodic DMI, and bounded Poisson-airbox Floquet. The planner admits a nonzero single k or finite KPath with P1, full 2x2 operator, strict FP64, periodic pairs, an eligible Nearest/FrequencyWindow target, supported interactions and damping, and GPU selection. December 2026 report: five KPath points, 60 modes, max residual 9.31e-11; no raw archive is available."}
   ],
   "sources": [
     {"id": "boundary-python-periodic", "path": "packages/fullmag-py/src/fullmag/model/study.py", "symbol": "class PeriodicBC", "responsibility": "Python periodic-axis and demagnetization-policy validation."},
@@ -21,7 +21,8 @@
     {"id": "boundary-fdm-neighbor", "path": "crates/fullmag-engine/src/fdm/shared/types.rs", "symbol": "neighbor_index", "responsibility": "FDM periodic/open neighbor resolution."},
     {"id": "boundary-fem-periodic", "path": "backends/fem/cpu/mfem/interactions/exchange_mass_projection.cpp", "symbol": "apply_periodic_consistent_mass_component", "responsibility": "FEM periodic reduced-space mass projection."},
     {"id": "boundary-fem-dmi", "path": "backends/fem/cpu/mfem/interactions/dmi_interfacial.cpp", "symbol": "compute_interfacial_dmi_field", "responsibility": "FEM interfacial DMI weak-form field realization."},
-    {"id": "boundary-fem-demag", "path": "backends/fem/cpu/mfem/interactions/demag.hpp", "symbol": "compute_demag_field_for_magnetization", "responsibility": "FEM demagnetization field and boundary closure path."}
+    {"id": "boundary-fem-demag", "path": "backends/fem/cpu/mfem/interactions/demag.hpp", "symbol": "compute_demag_field_for_magnetization", "responsibility": "FEM demagnetization field and boundary closure path."},
+    {"id": "boundary-fem-floquet-airbox-plan", "path": "crates/fullmag-plan/src/fem.rs", "symbol": "floquet_airbox_dynamic_demag_gpu_plan_supported", "responsibility": "Admit the bounded FEM GPU Poisson-airbox Floquet single-k and KPath requests."}
   ],
   "symbols": [
     {"id": "A", "latex": "$A$", "meaning": "exchange stiffness", "si_unit": "$\\mathrm{J\\,m^{-1}}$"},

@@ -20,7 +20,7 @@
     "workers/ui"
   ],
   "scripts": {
-    "build": "npm run build -w @testlab/contracts && npm run build -w @testlab/cli && npm run build -w @testlab/verification && npm run build -w @testlab/orchestration && npm run build -w @testlab/worker-common && npm run build -w @testlab/playwright && npm run build -w @testlab/worker-solver && npm run build -w @testlab/worker-ui && npm run build -w @testlab/api && npm run build -w @testlab/web",
+    "build": "npm run build -w @testlab/contracts && npm run build -w @testlab/cli && npm run build -w @testlab/verification && npm run build -w @testlab/orchestration && npm run build -w @testlab/worker-common && npm run build -w @testlab/playwright && npm run build -w @testlab/worker-solver && npm run build -w @testlab/worker-ui && npm run build -w @testlab/api && npm run build -w @testlab/web && node deploy/windows/prepare-hub.mjs",
     "typecheck": "npm run typecheck -w @testlab/contracts && npm run typecheck -w @testlab/cli && npm run typecheck -w @testlab/verification && npm run typecheck -w @testlab/orchestration && npm run typecheck -w @testlab/worker-common && npm run typecheck -w @testlab/playwright && npm run typecheck -w @testlab/worker-solver && npm run typecheck -w @testlab/worker-ui && npm run typecheck -w @testlab/api && npm run typecheck -w @testlab/web",
     "test:contracts": "npm test -w @testlab/contracts",
     "test:cli": "npm test -w @testlab/cli",

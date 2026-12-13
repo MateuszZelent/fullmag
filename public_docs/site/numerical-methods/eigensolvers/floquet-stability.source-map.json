@@ -1,0 +1,188 @@
+{
+  "document": {
+    "path": "public_docs/site/numerical-methods/eigensolvers/floquet-stability.md",
+    "reviewed_revision": "eba164348cbbba34bd65b6484a5f83444b19bffc",
+    "source_of_truth": "docs/physics/0844-fem-periodic-orbit-floquet-stability.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "implemented"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "No native GPU Floquet-Hill implementation."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "No FDM Floquet-Hill plan."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "No FDM Floquet-Hill plan."
+    }
+  ],
+  "sources": [
+    {
+      "id": "stage",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_floquet_stability",
+      "responsibility": "Validates an earlier orbit stage and authors the public Floquet stage."
+    },
+    {
+      "id": "planner",
+      "path": "crates/fullmag-plan/src/lib.rs",
+      "symbol": "plan",
+      "responsibility": "Checks FEM CPU P1 execution requirements and periodic modulation axes."
+    },
+    {
+      "id": "solver",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "solve_floquet_hill",
+      "responsibility": "Assembles and solves the Floquet-Hill variational problem."
+    }
+  ],
+  "symbols": [
+    {
+      "id": "omega_p",
+      "latex": "$\\omega_p$",
+      "meaning": "Angular frequency of the source orbit",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "K_F",
+      "latex": "$K_F$",
+      "meaning": "Maximum absolute Fourier index in the Hill truncation",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "h",
+      "latex": "$h$",
+      "meaning": "Floquet Fourier index",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "hprime",
+      "latex": "$h'$",
+      "meaning": "Summation index in the Hill operator",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "h_minus_hprime",
+      "latex": "$h-h'$",
+      "meaning": "Index difference for the Fourier coupling block",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "A_h_minus_hprime",
+      "latex": "$A_{h-h'}$",
+      "meaning": "Fourier coefficient of the linearized tangent operator",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "eta_h",
+      "latex": "$\\eta_h$",
+      "meaning": "Tangent perturbation at Fourier index h",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "mu",
+      "latex": "$\\mu$",
+      "meaning": "Floquet exponent",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "rho",
+      "latex": "$\\rho$",
+      "meaning": "Multiplier over one orbit period",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "Q",
+      "latex": "$\\mathbf Q$",
+      "meaning": "Spatial modulation wave vector",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    }
+  ],
+  "equations": [
+    {
+      "id": "nonlinear-floquet-hill",
+      "symbols": [
+        "omega_p",
+        "K_F",
+        "h",
+        "hprime",
+        "h_minus_hprime",
+        "A_h_minus_hprime",
+        "eta_h",
+        "mu",
+        "rho"
+      ],
+      "sources": [
+        "stage",
+        "solver"
+      ]
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "`arc_step_selector`",
+        "type": "`\"last\" | \"all\" | Sequence[int]`",
+        "default": "`\"last\"`",
+        "si_unit": "$1$",
+        "validation": "Non-empty, distinct, ascending non-negative integer indices",
+        "meaning": "Continuation point or points to analyze",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.arc_step_selector`"
+      },
+      {
+        "python": "`modulation_q_grid`",
+        "type": "`Sequence[Sequence[float]]`",
+        "default": "`[(0, 0, 0)]`",
+        "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
+        "validation": "Non-empty list of finite three-vectors, in rad/m",
+        "meaning": "Bloch modulation vectors for stability analysis",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.modulation_q_grid`"
+      },
+      {
+        "python": "`hill_harmonics`",
+        "type": "`int`",
+        "default": "`5`",
+        "si_unit": "$1$",
+        "validation": "Integer in $[1,31]$",
+        "meaning": "Fourier-Hill truncation order",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.hill_harmonics`"
+      },
+      {
+        "python": "`num_exponents`",
+        "type": "`int`",
+        "default": "`12`",
+        "si_unit": "$1$",
+        "validation": "Integer in $[1,256]$",
+        "meaning": "Number of Floquet exponents requested",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.num_exponents`"
+      },
+      {
+        "python": "`goldstone_multiplier_tol`",
+        "type": "`float`",
+        "default": "`1e-6`",
+        "si_unit": "$1$",
+        "validation": "Finite and $0<r\\le10^{-2}$",
+        "meaning": "Tolerance for identifying neutral multipliers",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.goldstone_multiplier_tol`"
+      }
+    ]
+  }
+}

@@ -1,0 +1,48 @@
+{% macro entries(items) -%}
+<ul>
+  {% for entry, page, line in items %}
+  {% set text = entry|striptags %}
+  {% set label = text.split(':', 1)[0] %}
+  {% set prefix = label ~ ': ' ~ label ~ ' in version ' ~ version ~ ': ' %}
+  {% if text.startswith(prefix) %}{% set text = text[prefix|length:] %}{% endif %}
+  <li>{{ text|e }} <a href="rst/{{ page|e }}.html#L{{ line }}">Source</a></li>
+  {% endfor %}
+</ul>
+{%- endmacro %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Changes in {{ version|e }} · {{ docstitle|e }}</title>
+  <style>
+    :root { color-scheme: light dark; font: 1rem/1.6 system-ui, sans-serif; }
+    body { max-width: 70ch; margin: 2rem auto; padding: 0 1.25rem 3rem; overflow-wrap: anywhere; }
+    h1, h2 { line-height: 1.25; margin: 1.5em 0 .5em; }
+    ul { padding-inline-start: 1.25rem; }
+    li { margin-block: 1em; }
+    a { color: #044ee0; text-underline-offset: .15em; }
+    li a { font-size: .875em; }
+    @media (prefers-color-scheme: dark) { a { color: #89b4fa; } }
+  </style>
+</head>
+<body>
+  <a href="../index.html">{{ docstitle|e }}</a>
+  <main>
+    <h1>Changes in {{ version|e }}</h1>
+    <p>Automatically generated list of changes by page.</p>
+    {% for (page, title), items in otherchanges %}
+    <h2><a href="../{{ page|e }}.html">{{ title|e }}</a></h2>
+    {{ entries(items) }}
+    {% endfor %}
+    {% for module, items in libchanges %}
+    <h2>{{ module|e }}</h2>
+    {{ entries(items) }}
+    {% endfor %}
+    {% if apichanges %}
+    <h2>C API</h2>
+    {{ entries(apichanges) }}
+    {% endif %}
+  </main>
+</body>
+</html>

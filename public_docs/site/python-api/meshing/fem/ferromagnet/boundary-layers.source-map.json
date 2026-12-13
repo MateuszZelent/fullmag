@@ -7,12 +7,14 @@
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "documented"
+      "status": "unsupported",
+      "reason": "The Gmsh BoundaryLayer field is restricted to 2D and cannot mesh a closed 3D magnet."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "documented"
+      "status": "unsupported",
+      "reason": "The Gmsh BoundaryLayer field is restricted to 2D and cannot mesh a closed 3D magnet."
     },
     {
       "solver": "FDM",
@@ -64,7 +66,7 @@
         "si_unit": "$1$",
         "validation": "integer >= 1",
         "meaning": "layer count",
-        "backend_support": "FEM CPU/GPU; FDM not applicable to this mesh policy",
+        "backend_support": "FEM recipe only, unsupported on closed 3D magnets",
         "problem_ir": "`mesh_workflow`"
       },
       {
@@ -74,7 +76,7 @@
         "si_unit": "$\\mathrm{m}$",
         "validation": "positive finite float",
         "meaning": "first-layer wall thickness (`hwall_n`)",
-        "backend_support": "FEM CPU/GPU; FDM not applicable to this mesh policy",
+        "backend_support": "FEM recipe only, unsupported on closed 3D magnets",
         "problem_ir": "`mesh_workflow`"
       },
       {
@@ -84,7 +86,7 @@
         "si_unit": "$1$",
         "validation": "positive finite float (runtime fallback 1.2)",
         "meaning": "thickness growth ratio between layers",
-        "backend_support": "FEM CPU/GPU; FDM not applicable to this mesh policy",
+        "backend_support": "FEM recipe only, unsupported on closed 3D magnets",
         "problem_ir": "`mesh_workflow`"
       },
       {
@@ -94,7 +96,7 @@
         "si_unit": "$1$",
         "validation": "semantic selector dicts",
         "meaning": "target surfaces (converted to boundary curves)",
-        "backend_support": "FEM CPU/GPU; FDM not applicable to this mesh policy",
+        "backend_support": "FEM recipe only, unsupported on closed 3D magnets",
         "problem_ir": "`mesh_workflow`"
       },
       {
@@ -104,7 +106,7 @@
         "si_unit": "$1$",
         "validation": "semantic selector dicts",
         "meaning": "target edges / curves",
-        "backend_support": "FEM CPU/GPU; FDM not applicable to this mesh policy",
+        "backend_support": "FEM recipe only, unsupported on closed 3D magnets",
         "problem_ir": "`mesh_workflow`"
       },
       {
@@ -114,7 +116,7 @@
         "si_unit": "$1$",
         "validation": "Gmsh surface tags",
         "meaning": "raw numeric surface targets",
-        "backend_support": "FEM CPU/GPU; FDM not applicable to this mesh policy",
+        "backend_support": "FEM recipe only, unsupported on closed 3D magnets",
         "problem_ir": "`mesh_workflow`"
       },
       {
@@ -124,7 +126,7 @@
         "si_unit": "$1$",
         "validation": "Gmsh curve tags",
         "meaning": "raw numeric curve targets",
-        "backend_support": "FEM CPU/GPU; FDM not applicable to this mesh policy",
+        "backend_support": "FEM recipe only, unsupported on closed 3D magnets",
         "problem_ir": "`mesh_workflow`"
       }
     ]

@@ -1,9 +1,12 @@
-import { timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { createWriteStream, existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
+import { PassThrough, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 
 import {
+  isSafeRelativePath,
   isTargetRefKind,
   type ActorRole,
   type AuthoringClientId,
@@ -14,12 +17,18 @@ import {
   type ExecutionLane,
   type PortalStreamMessage,
   type ProvisionerCheckoutInfo,
+  type ProvisionJobLane,
+  type ProvisionJobRecord,
+  type ProvisionSlotRecord,
+  type ProvisionSlotState,
+  type RbacRole,
   type ReconcileAttemptInput,
   type ReferenceArtifactInput,
   type RenderVariantsRequest,
   type ScenarioAssertion,
   type ScenarioDraftInput,
   type ScheduleInput,
+  type ScientificReviewKind,
   type StudyVariantConfigRecord,
   type TargetRefKind,
   type TestPipelineInput,
@@ -37,25 +46,48 @@ import {
 } from "@testlab/contracts";
 import {
   analyzeMx3Source,
+  evaluateReleaseQualification,
   ForbiddenError,
   getPlannerCapabilityMatrix,
+  isCatalogTier,
+  NotFoundError,
   renderVariantPlan,
+  resolveStreamArtifactMaxBytes,
+  signReleaseQualificationReceipt,
   TestLabError,
   TestLabStore,
   ValidationError,
   type EnqueueRunInput,
 } from "@testlab/orchestration";
 
-import { AuthController } from "./auth.js";
+import {
+  AuthController,
+  toSecurityAuditContext,
+  type AuthenticatedPrincipal,
+} from "./auth.js";
 import type {
   GitHubIssuesConfig,
   GitHubOAuthConfig,
   GitHubRemoteConfig,
   PortalAuthMode,
 } from "./config.js";
+import {
+  buildReleaseQualificationDossierZip,
+  buildScenarioGitExportBundle,
+} from "./git-export-bundle.js";
 import { GitHubIssuesSync } from "./github-issues.js";
 import { GitHubRemoteSync } from "./github-sync.js";
 import { HubUpdaterController } from "./hub-updater.js";
+import {
+  extractClientIp,
+  SseConnectionLimiter,
+  TokenBucketRateLimiter,
+  type PortalRateLimitOptions,
+} from "./rate-limit.js";
+import {
+  buildGpuQuarantinedAlert,
+  WebhookAlertDispatcher,
+} from "./reconcile-supervisor.js";
 import {
   buildSecurityHeaders,
   isAllowedStreamOrigin,
@@ -70,9 +102,15 @@ export interface PortalServerOptions {
   readonly serverStartedAt?: string;
   readonly provisionerUrl?: string | null;
   readonly provisionerToken?: string | null;
+  readonly releaseSigningSecret?: string | null;
+  readonly alertWebhookUrl?: string | null;
+  readonly alertDispatchImpl?: (payload: unknown) => Promise<void>;
+  readonly alertDispatcher?: WebhookAlertDispatcher | null;
+  readonly catalogFilePath?: string | null;
   readonly authMode?: PortalAuthMode;
   readonly publicOrigin?: string | null;
   readonly trustProxy?: boolean;
+  readonly rateLimits?: PortalRateLimitOptions;
   readonly githubOAuth?: GitHubOAuthConfig | null;
   readonly githubIssues?: GitHubIssuesConfig | null;
   readonly githubRemote?: GitHubRemoteConfig | null;
@@ -80,6 +118,206 @@ export interface PortalServerOptions {
   readonly hubUpdater?: HubUpdaterController;
   readonly catalogEntries?: readonly DeclarativeCatalogEntry[];
   readonly fetchImpl?: typeof fetch;
+}
+
+export type FastRpcKind = "translate_mx3" | "git_diff_files";
+
+export interface DispatchFastRpcOptions {
+  readonly nodeId?: string | null;
+  readonly rpcKind: FastRpcKind;
+  readonly payload: Record<string, unknown>;
+  readonly timeoutMs?: number;
+  readonly priority?: number;
+}
+
+const ALL_PROVISION_JOB_LANES: readonly ProvisionJobLane[] = [
+  "fast_rpc",
+  "cleanup",
+  "reconcile",
+  "build_up",
+];
+const VALID_PROVISION_JOB_LANE_SET: ReadonlySet<string> = new Set(ALL_PROVISION_JOB_LANES);
+const VALID_PROVISION_SLOT_STATE_SET: ReadonlySet<string> = new Set<ProvisionSlotState>([
+  "empty",
+  "preparing",
+  "warm_idle",
+  "promoting_frontend",
+  "leased",
+  "resetting",
+  "evicting",
+  "quarantined_blocked",
+]);
+const LEGACY_PROVISION_PAYLOAD_KEYS = [
+  "worker_id",
+  "checkout_id",
+  "target_commit",
+  "needs_frontend",
+  "mode",
+  "gpu_access",
+  "repo_suite_key",
+  "repo_suite_command",
+  "repo_suite_image",
+  "exec_payload",
+  "ephemeral_dir",
+  "backend_container",
+  "attached_network",
+  "attached_container",
+] as const;
+
+function extractLegacyProvisionPayloadOverlay(payload: Record<string, unknown>): Record<string, unknown> {
+  const overlay: Record<string, unknown> = {};
+  for (const key of LEGACY_PROVISION_PAYLOAD_KEYS) {
+    if (key in payload) {
+      overlay[key] = payload[key];
+    }
+  }
+  return overlay;
+}
+
+function formatProvisionerJobResponse(record: ProvisionJobRecord): Record<string, unknown> {
+  return {
+    ...extractLegacyProvisionPayloadOverlay(record.payload),
+    ...record,
+  };
+}
+
+function formatWorkerProvisionJobResponse(record: ProvisionJobRecord): Record<string, unknown> {
+  const legacyStatus: "pending" | "running" | "ready" | "failed" =
+    record.status === "queued"
+      ? "pending"
+      : record.status === "claimed"
+        ? "running"
+        : record.status === "completed"
+          ? "ready"
+          : "failed";
+  return {
+    ...extractLegacyProvisionPayloadOverlay(record.payload),
+    job_id: record.job_id,
+    attempt_id: record.attempt_id,
+    node_id: record.node_id,
+    lane: record.lane,
+    priority: record.priority,
+    slot_id: record.slot_id,
+    requested_commit_sha: record.requested_commit_sha,
+    status: legacyStatus,
+    v4_status: record.status,
+    result: record.result,
+    error: record.error_detail ?? record.error_code ?? null,
+    error_code: record.error_code,
+    error_detail: record.error_detail,
+    created_at: record.created_at,
+    updated_at: record.updated_at,
+    finished_at: record.finished_at,
+  };
+}
+
+export async function dispatchFastRpcToProvisioner(
+  store: TestLabStore,
+  options: DispatchFastRpcOptions,
+): Promise<Record<string, unknown>> {
+  if (options.rpcKind !== "translate_mx3" && options.rpcKind !== "git_diff_files") {
+    throw new ValidationError(`Nieobsługiwany typ fast_rpc: '${String(options.rpcKind)}'.`);
+  }
+  if (!isPlainRecord(options.payload)) {
+    throw new ValidationError("Pole payload dla fast_rpc musi być obiektem JSON.");
+  }
+  const explicitNodeId =
+    typeof options.nodeId === "string" && options.nodeId.trim().length > 0 ? options.nodeId.trim() : null;
+  const targetNodeId =
+    explicitNodeId ??
+    store.listRunnerNodes().find((n) => n.status === "online" && n.capabilities.includes("fast-rpc"))?.node_id ??
+    null;
+  if (!targetNodeId) {
+    throw new TestLabError(
+      503,
+      "PROVISIONER_OFFLINE",
+      "Żadna z połączonych stacji nie zgłasza obsługi fast RPC.",
+    );
+  }
+
+  let timeoutMs = 15_000;
+  if (options.timeoutMs !== undefined) {
+    if (typeof options.timeoutMs !== "number" || !Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
+      throw new ValidationError("Pole timeoutMs dla fast_rpc musi być dodatnią liczbą milisekund.");
+    }
+    timeoutMs = Math.min(60_000, Math.max(1, Math.trunc(options.timeoutMs)));
+  }
+
+  return new Promise<Record<string, unknown>>((resolve, reject) => {
+    let settled = false;
+    let jobId: string | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      unsubscribe();
+    };
+
+    const inspectJob = (candidate?: ProvisionJobRecord | null) => {
+      if (settled) return;
+      const current = candidate ?? (jobId ? store.getProvisionJob(jobId) : null);
+      if (!current) return;
+      if (current.status === "completed") {
+        settled = true;
+        cleanup();
+        resolve(current.result ?? {});
+      } else if (current.status === "failed" || current.status === "cancelled") {
+        settled = true;
+        cleanup();
+        reject(
+          new TestLabError(
+            502,
+            current.error_code ?? "FAST_RPC_FAILED",
+            current.error_detail ?? `Zadanie fast_rpc '${options.rpcKind}' zakończyło się błędem.`,
+          ),
+        );
+      }
+    };
+
+    const unsubscribe = store.subscribe((msg: PortalStreamMessage) => {
+      if (settled || msg.type !== "worker.updated" || !isPlainRecord(msg.payload)) return;
+      if (msg.payload.kind !== "provision_job.updated") return;
+      const evtJob = msg.payload.job as ProvisionJobRecord | undefined;
+      if (jobId && evtJob && evtJob.job_id !== jobId) return;
+      inspectJob(evtJob);
+    });
+
+    try {
+      const enqueued = store.enqueueProvisionJob({
+        node_id: targetNodeId,
+        lane: "fast_rpc",
+        priority: options.priority ?? 200,
+        payload: {
+          ...options.payload,
+          rpc_kind: options.rpcKind,
+        },
+      });
+      jobId = enqueued.job_id;
+    } catch (err) {
+      settled = true;
+      unsubscribe();
+      reject(err);
+      return;
+    }
+
+    inspectJob();
+    if (settled) return;
+
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      unsubscribe();
+      const timeoutMsg = `Przekroczono limit czasu (${timeoutMs} ms) oczekiwania na fast_rpc '${options.rpcKind}' na węźle '${targetNodeId}'.`;
+      if (jobId) {
+        store.cancelProvisionJob(jobId, "FAST_RPC_TIMEOUT", timeoutMsg);
+      }
+      reject(new TestLabError(504, "FAST_RPC_TIMEOUT", timeoutMsg));
+    }, timeoutMs);
+    timer.unref?.();
+  });
 }
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -125,6 +363,34 @@ function safeSecretEquals(a: string, b: string): boolean {
 function sanitizeDownloadFilename(relativePath: string): string {
   const base = path.basename(relativePath).replace(/[^a-zA-Z0-9._-]/g, "_");
   return base || "artifact.bin";
+}
+
+function drainUnreadRequestBounded(req: IncomingMessage, forceImmediateDestroy = false): Record<string, string> | undefined {
+  if (req.complete || req.destroyed) {
+    return undefined;
+  }
+  if (forceImmediateDestroy) {
+    return { Connection: "close" };
+  }
+  const clRaw = req.headers["content-length"];
+  const declaredLen = typeof clRaw === "string" ? Number(clRaw) : 0;
+  if (Number.isFinite(declaredLen) && declaredLen <= MAX_BODY_BYTES) {
+    let drained = 0;
+    const onChunk = (chunk: Buffer | string) => {
+      drained += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+      if (drained > MAX_BODY_BYTES) {
+        req.off("data", onChunk);
+        if (!req.destroyed) {
+          req.destroy();
+        }
+      }
+    };
+    req.on("data", onChunk);
+    req.once("end", () => req.off("data", onChunk));
+    req.once("close", () => req.off("data", onChunk));
+    req.resume();
+  }
+  return { Connection: "close" };
 }
 
 function writeJsonResponse(
@@ -515,6 +781,53 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
   const provisionerToken =
     options.provisionerToken?.trim() ||
     (authMode === "disabled" ? "testlab-local-provisioner-token-v1" : null);
+  const releaseSigningSecret = options.releaseSigningSecret?.trim() || null;
+  const alertDispatcher =
+    options.alertDispatcher ??
+    new WebhookAlertDispatcher({
+      webhookUrl: options.alertWebhookUrl ?? null,
+      dispatchImpl: options.alertDispatchImpl
+        ? async (payload) => {
+            await options.alertDispatchImpl!(payload);
+          }
+        : null,
+      fetchImpl: options.fetchImpl,
+    });
+  const authStartLimiter = new TokenBucketRateLimiter({
+    burst: options.rateLimits?.authStartBurst ?? 20,
+    refillPerSec: options.rateLimits?.authStartRefillPerSec ?? 0.5,
+  });
+  const remoteSyncLimiter = new TokenBucketRateLimiter({
+    burst: options.rateLimits?.remoteSyncBurst ?? 10,
+    refillPerSec: options.rateLimits?.remoteSyncRefillPerSec ?? 0.2,
+  });
+  const campaignLimiter = new TokenBucketRateLimiter({
+    burst: options.rateLimits?.campaignBurst ?? 30,
+    refillPerSec: options.rateLimits?.campaignRefillPerSec ?? 1,
+  });
+  const sseLimiter = new SseConnectionLimiter(options.rateLimits?.maxSsePerPrincipal ?? 16);
+  const resolvePrincipalRateKey = (
+    principal: AuthenticatedPrincipal | null,
+    req: IncomingMessage,
+  ): string => {
+    if (principal?.kind === "user" && principal.user) {
+      return `user:${principal.user.user_id}`;
+    }
+    if (principal?.kind === "api_token" && principal.apiToken) {
+      return `token:${principal.apiToken.token_id}`;
+    }
+    return `ip:${extractClientIp(req, trustProxy)}`;
+  };
+  const resolveAuthenticatedAuthorId = (
+    principal: AuthenticatedPrincipal | null,
+  ): string | null => {
+    if (authMode !== "github_oauth" || !principal) return null;
+    return (
+      principal.user?.user_id ??
+      principal.apiToken?.owner_user_id ??
+      principal.actorLogin
+    );
+  };
   const auth = new AuthController({
     store,
     authMode,
@@ -523,6 +836,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     githubOAuth: options.githubOAuth ?? null,
     githubIssuesToken: options.githubIssues?.token ?? null,
     fetchImpl: options.fetchImpl,
+    authStartRateLimiter: authStartLimiter,
   });
   const githubRemoteSync =
     options.githubRemoteSync ??
@@ -534,6 +848,18 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         syncIntervalS: 60,
       },
       fetchImpl: options.fetchImpl,
+      resolveTruncatedDiffViaFastRpc: async (baseSha, headSha) => {
+        const rpcRes = await dispatchFastRpcToProvisioner(store, {
+          rpcKind: "git_diff_files",
+          payload: { base_sha: baseSha, head_sha: headSha },
+        });
+        const rawFiles = Array.isArray(rpcRes.changed_files)
+          ? rpcRes.changed_files
+          : Array.isArray(rpcRes.files)
+            ? rpcRes.files
+            : null;
+        return rawFiles ? rawFiles.map((f) => String(f ?? "").trim()).filter(Boolean) : null;
+      },
     });
   const githubIssuesSync = new GitHubIssuesSync({
     store,
@@ -560,6 +886,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         logFilePath: path.resolve(process.cwd(), "updater.log"),
       },
     });
+  // Health describes the process that started this server, even if a deployment
+  // moves a different build stamp into the same path while it is still running.
+  const runningBuild = hubUpdater.readInstalledBuild();
   githubRemoteSync.setOnIngestedRun(async (run) => {
     if (githubIssuesSync.enabled) {
       await githubIssuesSync.onRunCompleted(run, null);
@@ -572,59 +901,25 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     }
   }
 
-  // Outbound-pull host Provisioner hub (zero inbound firewall or docker.sock needed inside containers!)
-  interface ProvisionJob {
-    job_id: string;
-    attempt_id: string;
-    worker_id: string;
-    node_id: string | null;
-    checkout_id: string;
-    target_commit: string | null;
-    needs_frontend: boolean;
-    mode: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite";
-    gpu_access: "auto" | "disabled" | "required";
-    repo_suite_key: string | null;
-    repo_suite_command: readonly string[] | null;
-    repo_suite_image: string | null;
-    ephemeral_dir: string | null;
-    backend_container: string | null;
-    attached_network: string | null;
-    attached_container: string | null;
-    status: "pending" | "running" | "ready" | "failed";
-    result: Record<string, unknown> | null;
-    error: string | null;
-    created_at: string;
-    updated_at: string;
+  // Outbound-pull host Provisioner hub (SQLite-persisted 4-lane provision_jobs & provision_slots)
+  interface ProvisionExecFile {
+    readonly path: string;
+    readonly content_base64: string;
   }
-  interface AttemptProvisionRecord {
-    readonly node_id: string | null;
-    readonly backend_container: string | null;
-    readonly ephemeral_dir: string | null;
-    readonly attached_network: string | null;
-    readonly attached_container: string | null;
+  interface ProvisionExecPayload {
+    readonly script_rel_path: string;
+    readonly files: readonly ProvisionExecFile[];
+    readonly env: Readonly<Record<string, string>>;
+    readonly timeout_s: number;
   }
-  const provisionJobs = new Map<string, ProvisionJob>();
-  const attemptProvisionRecords = new Map<string, AttemptProvisionRecord>();
-  let provisionSeq = 0;
-
-  const pruneProvisionMaps = () => {
-    if (provisionJobs.size <= 400) return;
-    const cutoff = Date.now() - 60 * 60 * 1000;
-    for (const [id, job] of provisionJobs) {
-      if ((job.status === "ready" || job.status === "failed") && Date.parse(job.updated_at) < cutoff) {
-        provisionJobs.delete(id);
-      }
+  const EXEC_SOLVER_SAFE_ENV_RE =
+    /^(?:FULLMAGVALID_[A-Z0-9_]+|TESTLAB_[A-Z0-9_]+|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|PYTHONUNBUFFERED)$/;
+  const isSafeExecRelPath = (rel: string): boolean => {
+    if (!rel || rel.length > 260 || rel.includes("\0") || rel.includes("\\") || rel.startsWith("/")) {
+      return false;
     }
-    while (provisionJobs.size > 500) {
-      const oldest = provisionJobs.keys().next().value;
-      if (!oldest) break;
-      provisionJobs.delete(oldest);
-    }
-    while (attemptProvisionRecords.size > 500) {
-      const oldest = attemptProvisionRecords.keys().next().value;
-      if (!oldest) break;
-      attemptProvisionRecords.delete(oldest);
-    }
+    const parts = rel.split("/");
+    return parts.every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
   };
 
   const authenticateProvisioner = (req: IncomingMessage): void => {
@@ -650,6 +945,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     res: ServerResponse,
     filterRunId: string | null,
     isHttps: boolean,
+    onClose?: () => void,
+    includeSnapshot = true,
   ): void => {
     res.writeHead(200, {
       ...buildSecurityHeaders({ isHttps }),
@@ -676,21 +973,32 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         payload: { run, logs, live_frame: liveFrame },
         emitted_at: new Date().toISOString(),
       });
-    } else {
+    } else if (includeSnapshot) {
       writeEvent("snapshot", {
         type: "snapshot",
         payload: {
           status: store.getStatusSnapshot(serverStartedAt),
-          runs: store.listRuns({ limit: 50 }),
+          runs: store.listRunsPage({ limit: 50, view: "summary" }).runs,
           workers: store.listWorkers(),
           nodes: store.listRunnerNodes(),
           remote_master: store.getRemoteRef("master"),
         },
         emitted_at: new Date().toISOString(),
       });
+    } else {
+      // The portal fetches its own bounded views. Flush headers for EventSource
+      // without querying all the runs and their attempt histories again.
+      res.write(": connected\n\n");
     }
 
     const unsubscribe = store.subscribe((msg: PortalStreamMessage) => {
+      if (
+        msg.type === "worker.updated" &&
+        isPlainRecord(msg.payload) &&
+        (msg.payload.kind === "provision_job.updated" || msg.payload.kind === "provision_slot.updated")
+      ) {
+        return;
+      }
       if (filterRunId && msg.lab_run_id !== filterRunId) return;
       writeEvent(msg.type, msg);
     });
@@ -701,9 +1009,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     }, 15_000);
     heartbeat.unref();
 
+    let closed = false;
     const cleanup = () => {
+      if (closed) return;
+      closed = true;
       clearInterval(heartbeat);
       unsubscribe();
+      onClose?.();
     };
     req.once("close", cleanup);
     res.once("close", cleanup);
@@ -770,7 +1082,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     return { environment_ids: bodyEnvironmentIds };
   };
 
-  return http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     void (async () => {
       const isHttps = isRequestHttps(req, trustProxy, publicOrigin);
       const replyJson = (
@@ -804,7 +1116,6 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         // API routes
         if (pathname.startsWith("/api/")) {
           if (method === "GET" && pathname === "/api/health") {
-            const installedBuild = hubUpdater.readInstalledBuild();
             replyJson(200, {
               status: "ok",
               service: "fullmagvalid-portal",
@@ -812,8 +1123,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               auth_mode: authMode,
               github_issues_enabled: githubIssuesSync.enabled,
               started_at: serverStartedAt,
-              hub_commit_sha: installedBuild.commit_sha,
-              hub_built_at: installedBuild.built_at,
+              hub_commit_sha: runningBuild.commit_sha,
+              hub_built_at: runningBuild.built_at,
             });
             return;
           }
@@ -832,41 +1143,82 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             return;
           }
 
-          // Strict browser-session admin-only Hub self-update endpoints (never accessible via API tokens).
-          if (pathname.startsWith("/api/admin/hub-update")) {
-            const adminPrincipal = auth.requireTokenManagementPrincipal(req);
-            if (!adminPrincipal.isAdmin) {
-              throw new ForbiddenError(
-                "Aktualizacja i ustawienia Hubu FullMagValid wymagają uprawnień administratora.",
+          // Strict browser-session admin-only endpoints (never accessible via API tokens).
+          if (pathname.startsWith("/api/admin/")) {
+            const adminPrincipal = auth.requireAdminSession(req);
+            if (pathname.startsWith("/api/admin/hub-update")) {
+              if (method === "GET" && pathname === "/api/admin/hub-update/status") {
+                replyJson(200, { update: hubUpdater.getStatus() });
+                return;
+              }
+              if (method === "PATCH" && pathname === "/api/admin/hub-update/settings") {
+                const body = await readJsonBody<{
+                  auto_update_enabled?: unknown;
+                  auto_update_only_when_idle?: unknown;
+                }>(req);
+                const update = hubUpdater.updateSettings({
+                  auto_update_enabled:
+                    typeof body.auto_update_enabled === "boolean"
+                      ? body.auto_update_enabled
+                      : undefined,
+                  auto_update_only_when_idle:
+                    typeof body.auto_update_only_when_idle === "boolean"
+                      ? body.auto_update_only_when_idle
+                      : undefined,
+                });
+                replyJson(200, { update });
+                return;
+              }
+              if (method === "POST" && pathname === "/api/admin/hub-update") {
+                const update = await hubUpdater.triggerUpdate(adminPrincipal.actorLogin);
+                replyJson(202, { update });
+                return;
+              }
+              replyJson(404, { error: "Nieznany endpoint administracyjny Hubu.", code: "NOT_FOUND" });
+              return;
+            }
+
+            if (method === "GET" && pathname === "/api/admin/users") {
+              replyJson(200, { users: store.listUsers() });
+              return;
+            }
+
+            const adminRolePatchMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/role$/);
+            if (method === "PATCH" && adminRolePatchMatch) {
+              const targetUserId = adminRolePatchMatch[1]!;
+              const body = await readJsonBody<{ rbac_role?: unknown; role?: unknown }>(req);
+              const rawRole = body.rbac_role ?? body.role;
+              if (
+                rawRole !== "viewer" &&
+                rawRole !== "member" &&
+                rawRole !== "scientific_reviewer" &&
+                rawRole !== "admin"
+              ) {
+                throw new ValidationError(
+                  "Pole rbac_role musi mieć wartość 'viewer', 'member', 'scientific_reviewer' albo 'admin'.",
+                );
+              }
+              const user = store.setUserRbacRole(
+                targetUserId,
+                rawRole as RbacRole,
+                toSecurityAuditContext(adminPrincipal, req, trustProxy),
               );
-            }
-            if (method === "GET" && pathname === "/api/admin/hub-update/status") {
-              replyJson(200, { update: hubUpdater.getStatus() });
+              replyJson(200, { user });
               return;
             }
-            if (method === "PATCH" && pathname === "/api/admin/hub-update/settings") {
-              const body = await readJsonBody<{
-                auto_update_enabled?: unknown;
-                auto_update_only_when_idle?: unknown;
-              }>(req);
-              const update = hubUpdater.updateSettings({
-                auto_update_enabled:
-                  typeof body.auto_update_enabled === "boolean"
-                    ? body.auto_update_enabled
-                    : undefined,
-                auto_update_only_when_idle:
-                  typeof body.auto_update_only_when_idle === "boolean"
-                    ? body.auto_update_only_when_idle
-                    : undefined,
-              });
-              replyJson(200, { update });
+
+            if (method === "GET" && pathname === "/api/admin/audit-log") {
+              const limitRaw = url.searchParams.get("limit");
+              const limitParsed =
+                limitRaw !== null && limitRaw.trim() !== "" ? Number(limitRaw) : undefined;
+              if (limitParsed !== undefined && (!Number.isFinite(limitParsed) || limitParsed < 1)) {
+                throw new ValidationError("Parametr limit musi być dodatnią liczbą całkowitą.");
+              }
+              const entries = store.listSecurityAuditLog({ limit: limitParsed });
+              replyJson(200, { entries });
               return;
             }
-            if (method === "POST" && pathname === "/api/admin/hub-update") {
-              const update = await hubUpdater.triggerUpdate(adminPrincipal.actorLogin);
-              replyJson(202, { update });
-              return;
-            }
+
             replyJson(404, { error: "Nieznany endpoint administracyjny Hubu.", code: "NOT_FOUND" });
             return;
           }
@@ -876,8 +1228,21 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               replyJson(403, { error: "Niedozwolony nagłówek Origin dla strumienia SSE.", code: "ORIGIN_FORBIDDEN" });
               return;
             }
-            auth.requireAuthenticatedPrincipal(req);
-            openSseStream(req, res, null, isHttps);
+            const streamPrincipal = auth.requireViewerPrincipal(req);
+            const sseLease = sseLimiter.tryAcquire(resolvePrincipalRateKey(streamPrincipal, req));
+            if (!sseLease.allowed) {
+              replyJson(
+                429,
+                {
+                  error: "Przekroczono maksymalną liczbę równoległych połączeń SSE na użytkownika/IP.",
+                  code: "SSE_CONNECTION_LIMIT_EXCEEDED",
+                  retry_after_s: 5,
+                },
+                { "Retry-After": "5" },
+              );
+              return;
+            }
+            openSseStream(req, res, null, isHttps, sseLease.release, url.searchParams.get("snapshot") !== "0");
             return;
           }
 
@@ -886,24 +1251,27 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             pathname === "/api/provisioner/heartbeat" ||
             pathname === "/api/provisioner/claim" ||
             pathname === "/api/provisioner/remote-snapshot" ||
-            /^\/api\/provisioner\/jobs\/[^/]+\/(?:logs|complete)$/.test(pathname);
+            pathname === "/api/provisioner/slots" ||
+            pathname === "/api/provisioner/slots/sync" ||
+            /^\/api\/provisioner\/reconcile\/[^/]+\/confirm-clean$/.test(pathname) ||
+            /^\/api\/provisioner\/jobs\/[^/]+\/(?:heartbeat|logs|complete)$/.test(pathname);
           const isWorkerMachineRoute = pathname.startsWith("/api/workers/");
           const isCiIngestRoute = method === "POST" && pathname === "/api/ingest/runs";
-          const isReadOrReporterRoute =
+          const isViewerReadRoute =
             method === "GET" ||
             (method === "POST" &&
               (pathname === "/api/runs/check-cache" ||
-                pathname === "/api/runs" ||
-                pathname === "/api/remote/resolve"));
+                pathname === "/api/remote/resolve" ||
+                pathname === "/api/ci/release-qualification/verify"));
 
           const operatorPrincipal =
             isWorkerMachineRoute || isProvisionerMachineRoute
               ? null
               : isCiIngestRoute
                 ? auth.requireCiIngestPrincipal(req)
-                : isReadOrReporterRoute
-                  ? auth.requireAuthenticatedPrincipal(req)
-                  : auth.requireOperatorPrincipal(req);
+                : isViewerReadRoute
+                  ? auth.requireViewerPrincipal(req)
+                  : auth.requireMemberPrincipal(req);
 
           if (method === "GET" && pathname === "/api/status") {
             replyJson(200, store.getStatusSnapshot(serverStartedAt));
@@ -932,6 +1300,22 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           }
 
           if (method === "POST" && pathname === "/api/remote/sync") {
+            const syncDecision = remoteSyncLimiter.consume(
+              resolvePrincipalRateKey(operatorPrincipal, req),
+            );
+            if (!syncDecision.allowed) {
+              const closeHdr = drainUnreadRequestBounded(req);
+              replyJson(
+                429,
+                {
+                  error: "Przekroczono limit ręcznej synchronizacji z GitHub. Spróbuj ponownie za chwilę.",
+                  code: "RATE_LIMITED",
+                  retry_after_s: syncDecision.retryAfterSeconds,
+                },
+                { "Retry-After": String(syncDecision.retryAfterSeconds), ...(closeHdr ?? {}) },
+              );
+              return;
+            }
             const summary = await githubRemoteSync.syncAll();
             const refs = store.listRemoteRefs();
             replyJson(200, {
@@ -976,11 +1360,23 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               ref_name?: string;
               include_never_run?: boolean;
               force_rerun?: boolean;
+              scenario_ids?: string[];
+              expected_head_sha?: string | null;
             }>(req);
+            if (body.scenario_ids !== undefined && (!Array.isArray(body.scenario_ids) ||
+                !body.scenario_ids.length || body.scenario_ids.some(id => typeof id !== "string" || !id.trim()))) {
+              throw new ValidationError("Wybierz co najmniej jeden scenariusz do ponowienia.");
+            }
+            if (body.expected_head_sha != null && (typeof body.expected_head_sha !== "string" ||
+                !/^[0-9a-f]{40}$/i.test(body.expected_head_sha))) {
+              throw new ValidationError("Nieprawidłowa rewizja macierzy.");
+            }
             const statuses: Array<"needs_rerun" | "never_run"> = body.include_never_run
               ? ["needs_rerun", "never_run"]
               : ["needs_rerun"];
             const out = store.enqueueImpactedScenarios({
+              scenario_ids: body.scenario_ids,
+              expected_head_sha: body.expected_head_sha,
               ref_name: body.ref_name ?? "master",
               statuses,
               requested_by: operatorPrincipal?.actorLogin ?? "operator",
@@ -1133,58 +1529,219 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 source: "provisioner_git",
               });
             }
-            const missingDiffs = [...store.getMissingDiffPairs("master")];
-            const installedHubSha = hubUpdater.getInstalledCommitSha();
-            const masterRef = store.getRemoteRef("master");
-            if (
-              installedHubSha &&
-              masterRef &&
-              installedHubSha !== masterRef.commit_sha.toLowerCase() &&
-              !store.getCommitDiff(installedHubSha, masterRef.commit_sha) &&
-              !missingDiffs.some(
-                (p) =>
-                  p.base_sha === installedHubSha &&
-                  p.head_sha === masterRef.commit_sha.toLowerCase(),
-              )
-            ) {
-              missingDiffs.unshift({
-                base_sha: installedHubSha,
-                head_sha: masterRef.commit_sha.toLowerCase(),
-              });
-            }
+            // The agent takes only the first ten pairs. Keep both Hub comparisons ahead
+            // of scenario history, including when a partial GitHub response is cached.
+            const hubDiffs = hubUpdater.getPendingGitComparisons();
+            const history = store.getMissingDiffPairs("master").filter(pair =>
+              !hubDiffs.some(hub => hub.base_sha === pair.base_sha && hub.head_sha === pair.head_sha),
+            );
             sendJson(res, 200, {
               ok: true,
               refs_upserted: refsUpserted,
               refs_changed: batchRes.changed,
               diffs_upserted: diffsUpserted,
-              missing_diffs: missingDiffs,
+              missing_diffs: [...hubDiffs, ...history],
             });
             return;
           }
 
           if (method === "POST" && pathname === "/api/provisioner/claim") {
             authenticateProvisioner(req);
-            const body = await readJsonBody<{ node_id?: string }>(req);
-            const claimingNodeId = body.node_id?.trim() || null;
-            const pending = Array.from(provisionJobs.values()).find(
-              (j) =>
-                j.status === "pending" &&
-                (j.node_id === null || (claimingNodeId !== null && j.node_id === claimingNodeId)),
-            );
-            if (!pending) {
+            const body = await readJsonBody<{
+              node_id?: string;
+              claimed_by?: string;
+              lanes?: unknown;
+              wait_ms?: unknown;
+              lease_ttl_s?: unknown;
+            }>(req);
+            const onlineNodes = store.listRunnerNodes().filter((n) => n.status === "online");
+            const claimingNodeId =
+              body.node_id?.trim() ||
+              url.searchParams.get("node_id")?.trim() ||
+              onlineNodes[0]?.node_id ||
+              "default-node";
+            const claimedBy =
+              body.claimed_by?.trim() ||
+              url.searchParams.get("claimed_by")?.trim() ||
+              `prov-${claimingNodeId}`;
+
+            let lanes: readonly ProvisionJobLane[] = ALL_PROVISION_JOB_LANES;
+            if (body.lanes !== undefined) {
+              if (!Array.isArray(body.lanes)) {
+                throw new ValidationError("Pole lanes musi być tablicą pasów provisionera.");
+              }
+              const parsedLanes: ProvisionJobLane[] = [];
+              for (const item of body.lanes) {
+                if (typeof item !== "string" || !VALID_PROVISION_JOB_LANE_SET.has(item)) {
+                  throw new ValidationError(`Nieprawidłowy pas zadania provisionera: '${String(item)}'.`);
+                }
+                parsedLanes.push(item as ProvisionJobLane);
+              }
+              lanes = parsedLanes;
+            } else if (url.searchParams.has("lanes")) {
+              const rawQueryLanes = url.searchParams
+                .getAll("lanes")
+                .flatMap((part) => part.split(","))
+                .map((s) => s.trim())
+                .filter(Boolean);
+              const parsedLanes: ProvisionJobLane[] = [];
+              for (const item of rawQueryLanes) {
+                if (!VALID_PROVISION_JOB_LANE_SET.has(item)) {
+                  throw new ValidationError(`Nieprawidłowy pas zadania provisionera: '${item}'.`);
+                }
+                parsedLanes.push(item as ProvisionJobLane);
+              }
+              lanes = parsedLanes;
+            }
+
+            let waitMs = 0;
+            const rawWait =
+              body.wait_ms !== undefined
+                ? body.wait_ms
+                : url.searchParams.has("wait_ms")
+                  ? Number(url.searchParams.get("wait_ms"))
+                  : 0;
+            if (rawWait !== undefined && rawWait !== null) {
+              if (typeof rawWait !== "number" || !Number.isFinite(rawWait) || rawWait < 0) {
+                throw new ValidationError("Pole wait_ms musi być liczbą całkowitą z przedziału 0..15000.");
+              }
+              waitMs = Math.min(15_000, Math.trunc(rawWait));
+            }
+
+            let leaseTtlS: number | undefined;
+            const rawTtl =
+              body.lease_ttl_s !== undefined
+                ? body.lease_ttl_s
+                : url.searchParams.has("lease_ttl_s")
+                  ? Number(url.searchParams.get("lease_ttl_s"))
+                  : undefined;
+            if (rawTtl !== undefined && rawTtl !== null) {
+              if (typeof rawTtl !== "number" || !Number.isFinite(rawTtl) || rawTtl <= 0) {
+                throw new ValidationError("Pole lease_ttl_s musi być dodatnią liczbą sekund.");
+              }
+              leaseTtlS = Math.max(1, Math.trunc(rawTtl));
+            }
+
+            store.expireStaleProvisionLeases();
+            const tryClaim = (): ProvisionJobRecord | null =>
+              store.claimNextProvisionJob({
+                node_id: claimingNodeId,
+                lanes,
+                claimed_by: claimedBy,
+                lease_ttl_s: leaseTtlS,
+              });
+
+            const immediate = tryClaim();
+            if (immediate) {
+              sendJson(res, 200, { job: formatProvisionerJobResponse(immediate) });
+              return;
+            }
+            if (waitMs <= 0 || lanes.length === 0) {
               sendNoContent(res);
               return;
             }
-            pending.status = "running";
-            pending.updated_at = new Date().toISOString();
-            sendJson(res, 200, { job: pending });
+
+            const laneFilterSet = new Set<ProvisionJobLane>(lanes);
+            const awaitedJob = await new Promise<ProvisionJobRecord | null>((resolve) => {
+              let settled = false;
+              let timer: ReturnType<typeof setTimeout> | null = null;
+
+              const finish = (job: ProvisionJobRecord | null) => {
+                if (settled) return;
+                settled = true;
+                if (timer !== null) {
+                  clearTimeout(timer);
+                  timer = null;
+                }
+                req.off("close", onAbort);
+                res.off("close", onAbort);
+                unsubscribe();
+                resolve(job);
+              };
+
+              const onAbort = () => finish(null);
+
+              const unsubscribe = store.subscribe((msg: PortalStreamMessage) => {
+                if (settled || res.destroyed || res.writableEnded) return;
+                if (msg.type !== "worker.updated" || !isPlainRecord(msg.payload)) return;
+                if (msg.payload.kind !== "provision_job.updated") return;
+                const evtJob = msg.payload.job as ProvisionJobRecord | undefined;
+                if (
+                  evtJob &&
+                  (evtJob.status !== "queued" ||
+                    evtJob.node_id !== claimingNodeId ||
+                    !laneFilterSet.has(evtJob.lane))
+                ) {
+                  return;
+                }
+                const next = tryClaim();
+                if (next) {
+                  finish(next);
+                }
+              });
+
+              req.once("close", onAbort);
+              res.once("close", onAbort);
+
+              if (!res.destroyed && !res.writableEnded) {
+                const recheck = tryClaim();
+                if (recheck) {
+                  finish(recheck);
+                  return;
+                }
+              }
+
+              timer = setTimeout(() => finish(null), waitMs);
+              timer.unref?.();
+            });
+
+            if (res.destroyed || res.writableEnded) {
+              return;
+            }
+            if (!awaitedJob) {
+              sendNoContent(res);
+              return;
+            }
+            sendJson(res, 200, { job: formatProvisionerJobResponse(awaitedJob) });
+            return;
+          }
+
+          const provJobHeartbeatMatch = pathname.match(/^\/api\/provisioner\/jobs\/([^/]+)\/heartbeat$/);
+          if (method === "POST" && provJobHeartbeatMatch) {
+            authenticateProvisioner(req);
+            const jobId = provJobHeartbeatMatch[1]!;
+            const existing = store.getProvisionJob(jobId);
+            if (!existing) {
+              throw new NotFoundError("Nie znaleziono zadania provisionera.");
+            }
+            const body = await readJsonBody<{
+              claimed_by?: string;
+              lease_ttl_s?: number;
+              log_lines?: unknown;
+            }>(req);
+            if (body.log_lines !== undefined && !Array.isArray(body.log_lines)) {
+              throw new ValidationError("Pole log_lines musi być tablicą ciągów znaków.");
+            }
+            const claimedBy =
+              typeof body.claimed_by === "string" && body.claimed_by.trim().length > 0
+                ? body.claimed_by.trim()
+                : (existing.claimed_by ?? `prov-${existing.node_id}`);
+            const updated = store.heartbeatProvisionJob({
+              job_id: jobId,
+              claimed_by: claimedBy,
+              lease_ttl_s: body.lease_ttl_s,
+              log_lines: Array.isArray(body.log_lines)
+                ? body.log_lines.map((line) => String(line ?? ""))
+                : undefined,
+            });
+            sendJson(res, 200, { ok: true, job: formatProvisionerJobResponse(updated) });
             return;
           }
 
           const provJobLogsMatch = pathname.match(/^\/api\/provisioner\/jobs\/([^/]+)\/logs$/);
           if (method === "POST" && provJobLogsMatch) {
             authenticateProvisioner(req);
-            const job = provisionJobs.get(provJobLogsMatch[1]!);
+            const job = store.getProvisionJob(provJobLogsMatch[1]!);
             if (!job) {
               sendJson(res, 404, { error: "Nie znaleziono zadania provisionera.", code: "NOT_FOUND" });
               return;
@@ -1192,7 +1749,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const body = await readJsonBody<{
               lines: Array<{ stage_key?: string; stream?: "build" | "system" | "stderr" | "stdout"; line: string }>;
             }>(req);
-            const entries = store.appendProvisionerLogs(job.attempt_id, body.lines ?? []);
+            const entries = job.attempt_id ? store.appendProvisionerLogs(job.attempt_id, body.lines ?? []) : [];
             sendJson(res, 200, { count: entries.length });
             return;
           }
@@ -1200,49 +1757,206 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           const provJobCompleteMatch = pathname.match(/^\/api\/provisioner\/jobs\/([^/]+)\/complete$/);
           if (method === "POST" && provJobCompleteMatch) {
             authenticateProvisioner(req);
-            const job = provisionJobs.get(provJobCompleteMatch[1]!);
-            if (!job) {
+            const jobId = provJobCompleteMatch[1]!;
+            const existing = store.getProvisionJob(jobId);
+            if (!existing) {
               sendJson(res, 404, { error: "Nie znaleziono zadania provisionera.", code: "NOT_FOUND" });
               return;
             }
             const body = await readJsonBody<{
-              status: "ready" | "failed";
-              result?: Record<string, unknown>;
-              error?: string;
-            }>(req);
-            job.status = body.status === "ready" ? "ready" : "failed";
-            job.result = body.result ?? null;
-            job.error = body.error ?? null;
-            job.updated_at = new Date().toISOString();
-            if (
-              job.status === "ready" &&
-              (job.mode === "reuse_or_build" || job.mode === "rebuild") &&
-              job.result
-            ) {
-              const r = job.result;
-              attemptProvisionRecords.set(job.attempt_id, {
-                node_id: job.node_id,
-                backend_container:
-                  typeof r.backend_container === "string" && r.backend_container.trim()
-                    ? r.backend_container.trim()
-                    : null,
-                ephemeral_dir:
-                  typeof r.ephemeral_dir === "string" && r.ephemeral_dir.trim()
-                    ? r.ephemeral_dir.trim()
-                    : null,
-                attached_network:
-                  typeof r.attached_network === "string" && r.attached_network.trim()
-                    ? r.attached_network.trim()
-                    : null,
-                attached_container:
-                  typeof r.attached_container === "string" && r.attached_container.trim()
-                    ? r.attached_container.trim()
-                    : null,
-              });
-            } else if (job.mode === "cleanup" && job.status === "ready") {
-              attemptProvisionRecords.delete(job.attempt_id);
+              claimed_by?: string;
+              status?: "completed" | "ready" | "failed";
+              result?: Record<string, unknown> | null;
+              error_code?: string | null;
+              error_detail?: string | null;
+              error?: string | null;
+            }>(req, 16 * 1024 * 1024);
+            let normalizedStatus: "completed" | "failed";
+            if (body.status === "completed" || body.status === "ready") {
+              normalizedStatus = "completed";
+            } else if (body.status === "failed") {
+              normalizedStatus = "failed";
+            } else {
+              throw new ValidationError("Pole status musi mieć wartość 'completed' (lub 'ready') albo 'failed'.");
             }
-            sendJson(res, 200, { job });
+            const claimedBy =
+              typeof body.claimed_by === "string" && body.claimed_by.trim().length > 0
+                ? body.claimed_by.trim()
+                : (existing.claimed_by ?? `prov-${existing.node_id}`);
+            const updated = store.completeProvisionJob({
+              job_id: jobId,
+              claimed_by: claimedBy,
+              status: normalizedStatus,
+              result: body.result ?? null,
+              error_code: body.error_code ?? null,
+              error_detail: body.error_detail ?? body.error ?? null,
+            });
+            sendJson(res, 200, { ok: true, job: formatProvisionerJobResponse(updated) });
+            return;
+          }
+
+          const provReconcileConfirmMatch = pathname.match(
+            /^\/api\/provisioner\/reconcile\/([^/]+)\/confirm-clean$/,
+          );
+          if (method === "POST" && provReconcileConfirmMatch) {
+            authenticateProvisioner(req);
+            const attemptId = decodeURIComponent(provReconcileConfirmMatch[1]!);
+            const body = await readJsonBody<{
+              node_id?: string | null;
+              gpu_uuid?: string | null;
+              zero_active_compute_pids?: boolean;
+              active_compute_pids?: unknown;
+              hardware_error?: string | null;
+              target_execution_id?: string | null;
+              note?: string | null;
+            }>(req);
+
+            const activeComputePids = Array.isArray(body.active_compute_pids)
+              ? body.active_compute_pids
+                  .map((v) => Number(v))
+                  .filter((n) => Number.isInteger(n) && n > 0)
+              : undefined;
+            const zeroActiveComputePids =
+              body.zero_active_compute_pids === true &&
+              (activeComputePids === undefined || activeComputePids.length === 0);
+
+            const previouslyQuarantined = new Set(
+              store.listQuarantinedGpus().map((q) => q.gpu_uuid.toLowerCase()),
+            );
+
+            let outcome;
+            try {
+              outcome = store.confirmProvisionerReconcileClean(attemptId, {
+                node_id: body.node_id ?? null,
+                gpu_uuid: body.gpu_uuid ?? null,
+                zero_active_compute_pids: zeroActiveComputePids,
+                active_compute_pids: activeComputePids,
+                hardware_error: body.hardware_error ?? null,
+                target_execution_id: body.target_execution_id ?? null,
+                note: body.note ?? null,
+              });
+            } catch (confirmErr) {
+              for (const q of store.listQuarantinedGpus()) {
+                if (!previouslyQuarantined.has(q.gpu_uuid.toLowerCase()) && alertDispatcher.configured) {
+                  await alertDispatcher.dispatch(buildGpuQuarantinedAlert(q)).catch((alertErr) => {
+                    console.error(
+                      JSON.stringify({
+                        event: "fullmagvalid.alert_webhook.error",
+                        kind: "gpu_quarantined",
+                        message: alertErr instanceof Error ? alertErr.message : String(alertErr),
+                      }),
+                    );
+                  });
+                }
+              }
+              throw confirmErr;
+            }
+
+            if (outcome.newly_quarantined && outcome.quarantine_record && alertDispatcher.configured) {
+              await alertDispatcher
+                .dispatch(buildGpuQuarantinedAlert(outcome.quarantine_record))
+                .catch((alertErr) => {
+                  console.error(
+                    JSON.stringify({
+                      event: "fullmagvalid.alert_webhook.error",
+                      kind: "gpu_quarantined",
+                      message: alertErr instanceof Error ? alertErr.message : String(alertErr),
+                    }),
+                  );
+                });
+            }
+
+            sendJson(res, 200, { ok: true, ...outcome });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/provisioner/slots/sync") {
+            authenticateProvisioner(req);
+            const body = await readJsonBody<Record<string, unknown>>(req);
+            const defaultNodeId = typeof body.node_id === "string" ? body.node_id.trim() : "";
+            const rawSlots: unknown[] = Array.isArray(body.slots)
+              ? body.slots
+              : isPlainRecord(body.slot)
+                ? [body.slot]
+                : typeof body.slot_id === "string"
+                  ? [body]
+                  : (() => {
+                      throw new ValidationError("Wymagane pole slots (tablica) lub obiekt slot.");
+                    })();
+            const now = new Date().toISOString();
+            const upserted: ProvisionSlotRecord[] = [];
+            for (let i = 0; i < rawSlots.length; i += 1) {
+              const raw = rawSlots[i];
+              if (!isPlainRecord(raw)) {
+                throw new ValidationError(`Element slots[${i}] musi być obiektem JSON.`);
+              }
+              const slotNodeId =
+                typeof raw.node_id === "string" && raw.node_id.trim().length > 0
+                  ? raw.node_id.trim()
+                  : defaultNodeId;
+              const slotId = typeof raw.slot_id === "string" ? raw.slot_id.trim() : "";
+              const composeProject =
+                typeof raw.compose_project === "string" && raw.compose_project.trim().length > 0
+                  ? raw.compose_project.trim()
+                  : slotId
+                    ? `fullmag-worktree-${slotId}`
+                    : "";
+              const stateStr = typeof raw.state === "string" ? raw.state.trim() : "";
+              if (!VALID_PROVISION_SLOT_STATE_SET.has(stateStr)) {
+                throw new ValidationError(`Nieprawidłowy stan slotu slots[${i}].state: '${stateStr}'.`);
+              }
+              upserted.push(
+                store.upsertProvisionSlot({
+                  node_id: slotNodeId,
+                  slot_id: slotId,
+                  compose_project: composeProject,
+                  state: stateStr as ProvisionSlotState,
+                  current_commit_sha:
+                    typeof raw.current_commit_sha === "string" ? raw.current_commit_sha : null,
+                  frontend_ready: raw.frontend_ready === true || raw.frontend_ready === 1,
+                  leased_attempt_id:
+                    typeof raw.leased_attempt_id === "string" ? raw.leased_attempt_id : null,
+                  leased_recorder_session_id:
+                    typeof raw.leased_recorder_session_id === "string"
+                      ? raw.leased_recorder_session_id
+                      : null,
+                  free_disk_bytes:
+                    typeof raw.free_disk_bytes === "number" && Number.isFinite(raw.free_disk_bytes)
+                      ? raw.free_disk_bytes
+                      : null,
+                  block_reason: typeof raw.block_reason === "string" ? raw.block_reason : null,
+                  updated_at: typeof raw.updated_at === "string" && raw.updated_at.trim() ? raw.updated_at : now,
+                }),
+              );
+            }
+            sendJson(res, 200, { ok: true, slots: upserted });
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/provisioner/slots") {
+            const authHeader = readHeaderString(req, "authorization");
+            if (authHeader) {
+              let authorizedByProvisioner = false;
+              try {
+                authenticateProvisioner(req);
+                authorizedByProvisioner = true;
+              } catch (provErr) {
+                const rawBearer = authHeader.startsWith("Bearer ")
+                  ? authHeader.slice("Bearer ".length).trim()
+                  : "";
+                if (rawBearer && store.resolveApiToken(rawBearer)) {
+                  auth.requireAuthenticatedPrincipal(req);
+                  authorizedByProvisioner = true;
+                }
+                if (!authorizedByProvisioner) {
+                  throw provErr;
+                }
+              }
+            } else {
+              auth.requireAuthenticatedPrincipal(req);
+            }
+            const nodeIdParam = url.searchParams.get("node_id")?.trim() || undefined;
+            sendJson(res, 200, { slots: store.listProvisionSlots(nodeIdParam) });
             return;
           }
 
@@ -1263,6 +1977,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const includeFreshness =
               url.searchParams.get("include_freshness") === "1" ||
               url.searchParams.get("include_freshness") === "true";
+            const includeArchivedParam = url.searchParams.get("include_archived");
+            const includeArchived =
+              includeArchivedParam === "0" || includeArchivedParam === "false"
+                ? false
+                : includeArchivedParam === "1" || includeArchivedParam === "true"
+                  ? true
+                  : undefined;
             const scenarios = store.listScenarios({
               mode: url.searchParams.get("mode"),
               status: url.searchParams.get("status"),
@@ -1273,6 +1994,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               evidence_tier: url.searchParams.get("evidence_tier"),
               execution_adapter: url.searchParams.get("execution_adapter"),
               requested_lane: url.searchParams.get("requested_lane"),
+              catalog_tier: url.searchParams.get("catalog_tier"),
+              include_archived: includeArchived,
               include_freshness: includeFreshness,
               ref_name: url.searchParams.get("ref_name"),
             });
@@ -1281,11 +2004,49 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           }
 
           if (method === "POST" && pathname === "/api/scenarios") {
-            const body = await readJsonBody<ScenarioDraftInput>(req);
+            const rawBody = await readJsonBody<ScenarioDraftInput & { catalog_managed?: unknown }>(req);
+            const { catalog_managed: rawCatalogManaged, ...body } = rawBody;
+            if (body.catalog_tier !== undefined && !isCatalogTier(body.catalog_tier)) {
+              throw new ValidationError(
+                "Nieprawidłowa wartość catalog_tier (dozwolone: exploratory, pr_gate, release_gate).",
+              );
+            }
+            const auditCtx = toSecurityAuditContext(operatorPrincipal, req, trustProxy);
+            const requestsProtectedTier =
+              body.catalog_tier === "pr_gate" || body.catalog_tier === "release_gate";
+            if (
+              authMode === "github_oauth" &&
+              (requestsProtectedTier || rawCatalogManaged === true) &&
+              operatorPrincipal?.rbacRole !== "admin"
+            ) {
+              store.appendSecurityAuditLog({
+                actor_kind: auditCtx.actor_kind ?? "system",
+                actor_id: auditCtx.actor_id ?? "anonymous",
+                action: "scenario.catalog_tier_mutation_denied",
+                target_type: "scenario",
+                target_id: typeof body.scenario_id === "string" ? body.scenario_id : null,
+                ip_address: auditCtx.ip_address ?? null,
+                metadata: {
+                  operation: "create_scenario",
+                  requested_catalog_tier: body.catalog_tier ?? null,
+                  requested_catalog_managed: rawCatalogManaged === true,
+                  rbac_role: operatorPrincipal?.rbacRole ?? null,
+                },
+              });
+              throw new ForbiddenError(
+                "Tworzenie scenariusza w warstwie 'pr_gate' lub 'release_gate' (oraz modyfikacja catalog_managed) wymaga roli 'admin'.",
+              );
+            }
+            const boundAuthor = resolveAuthenticatedAuthorId(operatorPrincipal);
+            const effectiveDraft: ScenarioDraftInput = boundAuthor ? { ...body, author: boundAuthor } : body;
             const idemKey = readHeaderString(req, "idempotency-key");
-            const scenario = store.createScenarioDraft(body, idemKey);
-            const card_url = `/?scenario=${encodeURIComponent(scenario.scenario_id)}&version=${encodeURIComponent(scenario.latest_version_id)}`;
-            sendJson(res, 201, { scenario, card_url });
+            const scenario = store.createScenarioDraft(effectiveDraft, idemKey, { audit: auditCtx });
+            // A replay of this request still created v1 even when other authors
+            // have since added versions to the same scenario.
+            const version = scenario.versions.find(item => item.version_number === 1);
+            if (!version) throw new Error("Brak pierwszej wersji utworzonego scenariusza.");
+            const card_url = `/?scenario=${encodeURIComponent(scenario.scenario_id)}&version=${encodeURIComponent(version.version_id)}`;
+            sendJson(res, 201, { scenario, version, card_url });
             return;
           }
 
@@ -1295,6 +2056,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const offsetParam = Number(url.searchParams.get("offset") ?? "0");
             const includeDirtyParam = url.searchParams.get("include_dirty");
             const history = store.listScenarioHistory(scenarioHistoryMatch[1]!, {
+              sort: url.searchParams.get("sort"),
+              direction: url.searchParams.get("direction"),
               branch: url.searchParams.get("branch"),
               commit: url.searchParams.get("commit"),
               verdict: url.searchParams.get("verdict"),
@@ -1302,8 +2065,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               environment_id: url.searchParams.get("environment_id"),
               include_dirty:
                 includeDirtyParam === "0" || includeDirtyParam === "false" ? false : true,
-              limit: Number.isFinite(limitParam) ? limitParam : 50,
-              offset: Number.isFinite(offsetParam) ? offsetParam : 0,
+              limit: limitParam,
+              offset: offsetParam,
             });
             sendJson(res, 200, history);
             return;
@@ -1348,19 +2111,151 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           }
 
           if (method === "DELETE" && scenarioMatch) {
-            const deleted = store.deleteScenario(scenarioMatch[1]!);
+            const adminPrincipal = auth.requireAdminSession(req);
+            const deleted = store.deleteScenario(
+              scenarioMatch[1]!,
+              toSecurityAuditContext(adminPrincipal, req, trustProxy),
+            );
             sendJson(res, 200, deleted);
+            return;
+          }
+
+          const scenarioArchiveMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/archive$/);
+          if (method === "POST" && scenarioArchiveMatch) {
+            const adminPrincipal = auth.requireAdminSession(req);
+            const scenario = store.archiveScenario(
+              scenarioArchiveMatch[1]!,
+              adminPrincipal.user?.user_id ?? adminPrincipal.actorLogin,
+              toSecurityAuditContext(adminPrincipal, req, trustProxy),
+            );
+            replyJson(200, { scenario });
+            return;
+          }
+
+          const scenarioActivateMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/activate$/);
+          if (method === "POST" && scenarioActivateMatch) {
+            const scenarioId = scenarioActivateMatch[1]!;
+            const body = await readJsonBody<{
+              version_id?: string;
+              actor?: string;
+              actor_role?: ActorRole;
+              expected_previous_version_id?: string | null;
+              criteria_review_approved?: boolean;
+              reason?: string | null;
+            }>(req);
+            const targetVersionId =
+              typeof body.version_id === "string" ? body.version_id.trim() : "";
+            if (!targetVersionId) {
+              throw new ValidationError("Wymagane pole version_id do aktywacji wersji scenariusza.");
+            }
+            const targetVersion = store.getVersion(targetVersionId);
+            if (!targetVersion || targetVersion.scenario_id !== scenarioId) {
+              throw new NotFoundError(
+                `Wersja '${targetVersionId}' nie należy do scenariusza '${scenarioId}'.`,
+              );
+            }
+            const headerRole = readHeaderString(req, "x-testlab-role") as ActorRole | null;
+            const effectiveActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.actor;
+            const effectiveRole: ActorRole =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.isAdmin
+                  ? "admin"
+                  : "activator"
+                : (body.actor_role ?? headerRole ?? "activator");
+            const { scenario, activation } = store.activateScenarioVersion(
+              targetVersionId,
+              {
+                ...body,
+                actor: effectiveActor,
+                actor_role: effectiveRole,
+                actor_rbac_role:
+                  authMode === "github_oauth" && operatorPrincipal
+                    ? operatorPrincipal.rbacRole
+                    : undefined,
+              },
+              toSecurityAuditContext(operatorPrincipal, req, trustProxy),
+            );
+            sendJson(res, 200, { scenario, activation });
+            return;
+          }
+
+          const scenarioExportGitMatch = pathname.match(
+            /^\/api\/scenarios\/([^/]+)\/export-git-bundle$/,
+          );
+          if (method === "POST" && scenarioExportGitMatch) {
+            const body = await readJsonBody<{
+              version_id?: string | null;
+              target_tier?: "pr_gate" | "release_gate";
+            }>(req);
+            const bundle = buildScenarioGitExportBundle(store, scenarioExportGitMatch[1]!, {
+              version_id: body.version_id ?? null,
+              target_tier: body.target_tier,
+              catalogFilePath: options.catalogFilePath ?? null,
+            });
+            replyJson(200, bundle);
             return;
           }
 
           const scenarioVersionsMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/versions$/);
           if (method === "POST" && scenarioVersionsMatch) {
-            const body = await readJsonBody<Omit<ScenarioDraftInput, "scenario_id">>(req);
+            const scenarioId = scenarioVersionsMatch[1]!;
+            const rawBody = await readJsonBody<
+              Omit<ScenarioDraftInput, "scenario_id"> & { catalog_managed?: unknown }
+            >(req);
+            const { catalog_managed: rawCatalogManaged, ...body } = rawBody;
+            if (body.catalog_tier !== undefined && !isCatalogTier(body.catalog_tier)) {
+              throw new ValidationError(
+                "Nieprawidłowa wartość catalog_tier (dozwolone: exploratory, pr_gate, release_gate).",
+              );
+            }
+            const existingScenario = store.getScenario(scenarioId);
+            if (!existingScenario) {
+              throw new NotFoundError(`Nie znaleziono scenariusza '${scenarioId}'.`);
+            }
+            const auditCtx = toSecurityAuditContext(operatorPrincipal, req, trustProxy);
+            const tierChanged =
+              body.catalog_tier !== undefined && body.catalog_tier !== existingScenario.catalog_tier;
+            const managedMutationAttempted =
+              rawCatalogManaged !== undefined && rawCatalogManaged !== existingScenario.catalog_managed;
+            if (
+              authMode === "github_oauth" &&
+              (tierChanged || managedMutationAttempted) &&
+              operatorPrincipal?.rbacRole !== "admin"
+            ) {
+              store.appendSecurityAuditLog({
+                actor_kind: auditCtx.actor_kind ?? "system",
+                actor_id: auditCtx.actor_id ?? "anonymous",
+                action: "scenario.catalog_tier_mutation_denied",
+                target_type: "scenario",
+                target_id: scenarioId,
+                ip_address: auditCtx.ip_address ?? null,
+                metadata: {
+                  operation: "create_version",
+                  previous_catalog_tier: existingScenario.catalog_tier,
+                  requested_catalog_tier: body.catalog_tier ?? null,
+                  previous_catalog_managed: existingScenario.catalog_managed,
+                  requested_catalog_managed: rawCatalogManaged ?? null,
+                  rbac_role: operatorPrincipal?.rbacRole ?? null,
+                },
+              });
+              throw new ForbiddenError(
+                "Zmiana warstwy catalog_tier lub flagi catalog_managed istniejącego scenariusza wymaga roli 'admin'.",
+              );
+            }
+            const boundAuthor = resolveAuthenticatedAuthorId(operatorPrincipal);
+            const effectiveBody = boundAuthor ? { ...body, author: boundAuthor } : body;
             const idemKey = readHeaderString(req, "idempotency-key");
             const { scenario, version, reused } = store.createScenarioVersion(
-              scenarioVersionsMatch[1]!,
-              body,
+              scenarioId,
+              effectiveBody,
               idemKey,
+              {
+                actor_rbac_role: operatorPrincipal?.rbacRole,
+                audit: auditCtx,
+              },
             );
             const card_url = `/?scenario=${encodeURIComponent(scenario.scenario_id)}&version=${encodeURIComponent(version.version_id)}`;
             sendJson(res, reused ? 200 : 201, { scenario, version, reused, card_url });
@@ -1393,7 +2288,12 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 ...body,
                 actor: effectiveActor,
                 actor_role: effectiveRole,
+                actor_rbac_role:
+                  authMode === "github_oauth" && operatorPrincipal
+                    ? operatorPrincipal.rbacRole
+                    : undefined,
               },
+              toSecurityAuditContext(operatorPrincipal, req, trustProxy),
             );
             sendJson(res, 200, { scenario, activation });
             return;
@@ -1423,7 +2323,12 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               max_actions?: number;
               timeout_s?: number;
             }>(req);
-            const session = store.startAuthoringSession(body);
+            const boundAuthor = resolveAuthenticatedAuthorId(operatorPrincipal);
+            const effectiveSessionInput = boundAuthor ? { ...body, author: boundAuthor } : body;
+            const session = store.startAuthoringSession(
+              effectiveSessionInput,
+              toSecurityAuditContext(operatorPrincipal, req, trustProxy),
+            );
             sendJson(res, 201, { session });
             return;
           }
@@ -1699,6 +2604,22 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           }
 
           if (method === "POST" && studyCampaignsMatch) {
+            const campaignDecision = campaignLimiter.consume(
+              resolvePrincipalRateKey(operatorPrincipal, req),
+            );
+            if (!campaignDecision.allowed) {
+              const closeHdr = drainUnreadRequestBounded(req);
+              replyJson(
+                429,
+                {
+                  error: "Przekroczono limit uruchamiania kampanii porównawczych. Spróbuj ponownie za chwilę.",
+                  code: "RATE_LIMITED",
+                  retry_after_s: campaignDecision.retryAfterSeconds,
+                },
+                { "Retry-After": String(campaignDecision.retryAfterSeconds), ...(closeHdr ?? {}) },
+              );
+              return;
+            }
             const scenarioId = studyCampaignsMatch[1]!;
             const rawBody = await readJsonBody<Record<string, unknown>>(req);
             const validatedVariants = validateStudyVariantsPayload(rawBody.variants, {
@@ -1879,6 +2800,62 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             return;
           }
 
+          const versionReviewsMatch = pathname.match(/^\/api\/versions\/([^/]+)\/reviews$/);
+          if (method === "GET" && versionReviewsMatch) {
+            const versionId = versionReviewsMatch[1]!;
+            const version = store.getVersion(versionId);
+            if (!version) {
+              sendJson(res, 404, { error: "Nie znaleziono wersji scenariusza.", code: "NOT_FOUND" });
+              return;
+            }
+            replyJson(200, { reviews: store.listScientificReviews(versionId) });
+            return;
+          }
+
+          if (method === "POST" && versionReviewsMatch) {
+            const reviewerPrincipal = auth.requireReviewerPrincipal(req);
+            const versionId = versionReviewsMatch[1]!;
+            let reviewerUserId = reviewerPrincipal.user?.user_id ?? null;
+            if (!reviewerUserId && reviewerPrincipal.kind === "anonymous_dev") {
+              const localAdmin = store.upsertGitHubUser({
+                github_id: -1,
+                github_login: "local-operator",
+                display_name: "Local Operator",
+                is_bootstrap_admin: true,
+              });
+              reviewerUserId = localAdmin.user_id;
+            }
+            if (!reviewerUserId) {
+              throw new ForbiddenError("Recenzja naukowa wymaga aktywnej sesji recenzenta.");
+            }
+            const body = await readJsonBody<{
+              review_kind?: unknown;
+              rationale?: unknown;
+            }>(req);
+            if (
+              body.review_kind !== "criteria_change_approval" &&
+              body.review_kind !== "exploratory_fidelity_waiver"
+            ) {
+              throw new ValidationError(
+                "Pole review_kind musi mieć wartość 'criteria_change_approval' albo 'exploratory_fidelity_waiver'.",
+              );
+            }
+            if (typeof body.rationale !== "string" || !body.rationale.trim()) {
+              throw new ValidationError("Pole rationale recenzji naukowej jest wymagane.");
+            }
+            const review = store.createScientificReview(
+              {
+                version_id: versionId,
+                review_kind: body.review_kind as ScientificReviewKind,
+                reviewer_user_id: reviewerUserId,
+                rationale: body.rationale.trim(),
+              },
+              toSecurityAuditContext(reviewerPrincipal, req, trustProxy),
+            );
+            replyJson(201, { review });
+            return;
+          }
+
           const versionActivateMatch = pathname.match(/^\/api\/versions\/([^/]+)\/activate$/);
           if (method === "POST" && versionActivateMatch) {
             const body = await readJsonBody<{
@@ -1905,7 +2882,12 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 ...body,
                 actor: effectiveActor,
                 actor_role: effectiveRole,
+                actor_rbac_role:
+                  authMode === "github_oauth" && operatorPrincipal
+                    ? operatorPrincipal.rbacRole
+                    : undefined,
               },
+              toSecurityAuditContext(operatorPrincipal, req, trustProxy),
             );
             sendJson(res, 200, { scenario, activation });
             return;
@@ -1961,11 +2943,15 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                   ? "admin"
                   : "operator"
                 : (body.actor_role ?? headerRole ?? "operator");
-            const run = store.reconcileAttempt(attemptReconcileMatch[1]!, {
-              ...body,
-              actor: effectiveActor,
-              actor_role: effectiveRole,
-            });
+            const run = store.reconcileAttempt(
+              attemptReconcileMatch[1]!,
+              {
+                ...body,
+                actor: effectiveActor,
+                actor_role: effectiveRole,
+              },
+              toSecurityAuditContext(operatorPrincipal, req, trustProxy),
+            );
             sendJson(res, 200, { run });
             return;
           }
@@ -1984,6 +2970,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             sendJson(res, 200, {
               logs: store.listAttemptLogs(attemptLogsMatch[1]!, {
                 stageKey,
+                tailStderr: url.searchParams.get("tail_stderr") === "1",
                 afterLogId: Number.isFinite(afterRaw) ? afterRaw : 0,
                 limit: Number.isFinite(limitRaw) ? limitRaw : 1000,
               }),
@@ -2053,11 +3040,31 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           // Queue & runs
           if (method === "GET" && pathname === "/api/runs") {
-            const runs = store.listRuns({
-              mode: url.searchParams.get("mode"),
+            const limitRaw = url.searchParams.get("limit");
+            const limitParsed =
+              limitRaw !== null && limitRaw.trim() !== "" ? Number(limitRaw) : undefined;
+            if (
+              limitParsed !== undefined &&
+              (!Number.isFinite(limitParsed) || !Number.isInteger(limitParsed) || limitParsed < 1)
+            ) {
+              throw new ValidationError("Parametr limit musi być dodatnią liczbą całkowitą.");
+            }
+            const viewRaw = url.searchParams.get("view")?.trim();
+            if (viewRaw && viewRaw !== "summary" && viewRaw !== "full") {
+              throw new ValidationError("Parametr view musi mieć wartość 'summary' albo 'full'.");
+            }
+            const page = store.listRunsPage({
+              limit: limitParsed,
+              cursor: url.searchParams.get("cursor"),
+              query: url.searchParams.get("q"),
+              scenario_id: url.searchParams.get("scenario_id"),
+              version_id: url.searchParams.get("version_id"),
+              campaign_id: url.searchParams.get("campaign_id"),
               status: url.searchParams.get("status"),
+              mode: url.searchParams.get("mode"),
+              view: viewRaw === "full" ? "full" : "summary",
             });
-            sendJson(res, 200, { runs });
+            sendJson(res, 200, page);
             return;
           }
 
@@ -2183,12 +3190,26 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               replyJson(403, { error: "Niedozwolony nagłówek Origin dla strumienia SSE.", code: "ORIGIN_FORBIDDEN" });
               return;
             }
+            const sseLease = sseLimiter.tryAcquire(resolvePrincipalRateKey(operatorPrincipal, req));
+            if (!sseLease.allowed) {
+              replyJson(
+                429,
+                {
+                  error: "Przekroczono maksymalną liczbę równoległych połączeń SSE na użytkownika/IP.",
+                  code: "SSE_CONNECTION_LIMIT_EXCEEDED",
+                  retry_after_s: 5,
+                },
+                { "Retry-After": "5" },
+              );
+              return;
+            }
             const run = store.getRun(runStreamMatch[1]!);
             if (!run) {
+              sseLease.release();
               replyJson(404, { error: "Nie znaleziono uruchomienia.", code: "NOT_FOUND" });
               return;
             }
-            openSseStream(req, res, runStreamMatch[1]!, isHttps);
+            openSseStream(req, res, runStreamMatch[1]!, isHttps, sseLease.release);
             return;
           }
 
@@ -2405,6 +3426,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               });
               sendJson(res, out.reused ? 200 : 202, {
                 kind: "pipeline",
+                id: out.pipeline_run.pipeline_run_id,
                 ...out,
               });
               return;
@@ -2422,7 +3444,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 requested_by: effectiveCiActor,
                 idempotency_key: idemKey,
               });
-              sendJson(res, 202, { kind: "suite", ...out });
+              sendJson(res, 202, { kind: "suite", id: out.suite_run.suite_run_id, ...out });
               return;
             }
             if (body.scenario_id) {
@@ -2441,10 +3463,104 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 triggered_by_user_id: operatorPrincipal?.user?.user_id ?? null,
                 idempotency_key: idemKey,
               });
-              sendJson(res, out.reused ? 200 : 202, { kind: "scenario", ...out });
+              sendJson(res, out.reused ? 200 : 202, {
+                kind: "scenario",
+                id: out.run.lab_run_id,
+                ...out,
+              });
               return;
             }
             throw new ValidationError("Podaj scenario_id, suite_id albo pipeline_id.");
+          }
+
+          if (method === "POST" && pathname === "/api/ci/release-qualification/verify") {
+            const body = await readJsonBody<{
+              git_commit?: string;
+              source_snapshot_sha256?: string | null;
+              key_id?: string | null;
+            }>(req);
+            const evaluation = evaluateReleaseQualification(store, {
+              gitCommit: typeof body.git_commit === "string" ? body.git_commit : "",
+            });
+            if (!evaluation.ok) {
+              replyJson(409, {
+                code: "RELEASE_GATE_BLOCKED",
+                error:
+                  "Bramka wydawnicza FullMagValid zablokowana: nie wszystkie scenariusze release_gate przeszły pomyślnie na wskazanym commicie.",
+                git_commit: evaluation.git_commit,
+                blocked_gates: evaluation.blocked_gates,
+              });
+              return;
+            }
+            if (!releaseSigningSecret) {
+              throw new TestLabError(
+                503,
+                "RELEASE_SIGNING_KEY_MISSING",
+                "Brak skonfigurowanego klucza FULLMAGVALID_RELEASE_SIGNING_KEY do podpisania ReleaseQualificationReceipt.v1.",
+              );
+            }
+            const receipt = signReleaseQualificationReceipt(
+              {
+                git_commit: evaluation.git_commit,
+                source_snapshot_sha256: body.source_snapshot_sha256 ?? null,
+                hub_origin: publicOrigin,
+                covered_lanes: evaluation.covered_lanes,
+                scenarios: evaluation.scenarios,
+                key_id: body.key_id ?? null,
+              },
+              releaseSigningSecret,
+            );
+            replyJson(200, { receipt });
+            return;
+          }
+
+          const releaseDossierMatch = pathname.match(
+            /^\/api\/ci\/release-qualification\/([^/]+)\/dossier\.zip$/,
+          );
+          if (method === "GET" && releaseDossierMatch) {
+            const evaluation = evaluateReleaseQualification(store, {
+              gitCommit: releaseDossierMatch[1]!,
+            });
+            if (!evaluation.ok) {
+              replyJson(409, {
+                code: "RELEASE_GATE_BLOCKED",
+                error:
+                  "Nie można wygenerować dossier wydawniczego: bramka release_gate jest zablokowana na wskazanym commicie.",
+                git_commit: evaluation.git_commit,
+                blocked_gates: evaluation.blocked_gates,
+              });
+              return;
+            }
+            if (!releaseSigningSecret) {
+              throw new TestLabError(
+                503,
+                "RELEASE_SIGNING_KEY_MISSING",
+                "Brak skonfigurowanego klucza FULLMAGVALID_RELEASE_SIGNING_KEY.",
+              );
+            }
+            const snapshotSha = url.searchParams.get("source_snapshot_sha256");
+            const receipt = signReleaseQualificationReceipt(
+              {
+                git_commit: evaluation.git_commit,
+                source_snapshot_sha256:
+                  snapshotSha && snapshotSha.trim() ? snapshotSha.trim() : null,
+                hub_origin: publicOrigin,
+                covered_lanes: evaluation.covered_lanes,
+                scenarios: evaluation.scenarios,
+              },
+              releaseSigningSecret,
+            );
+            const zipBuffer = buildReleaseQualificationDossierZip(receipt);
+            const shortSha = evaluation.git_commit.slice(0, 12);
+            res.writeHead(200, {
+              ...buildSecurityHeaders({ isHttps }),
+              "Content-Type": "application/zip",
+              "Content-Disposition": `attachment; filename="fullmagvalid-release-dossier-${shortSha}.zip"`,
+              "Content-Length": zipBuffer.length,
+              "Cache-Control": "no-store",
+            });
+            res.end(zipBuffer);
+            return;
           }
 
           const ciRunMatch = pathname.match(/^\/api\/ci\/runs\/([^/]+)$/);
@@ -2457,10 +3573,37 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 .filter((r): r is NonNullable<typeof r> => r !== null);
               sendJson(res, 200, {
                 kind: "pipeline",
+                id: prun.pipeline_run_id,
                 status: prun.status,
                 verdict: prun.verdict,
                 exit_code: prun.status !== "completed" ? null : prun.verdict === "passed" ? 0 : 1,
                 pipeline_run: prun,
+                runs: childRuns,
+              });
+              return;
+            }
+            const suiteRun = store.getSuiteRun(id);
+            if (suiteRun) {
+              const childRuns = suiteRun.run_ids
+                .map((rid) => store.getRun(rid))
+                .filter((r): r is NonNullable<typeof r> => r !== null);
+              const visualHygieneWarnings = childRuns.filter((r) => {
+                const latestAttempt = r.attempts[r.attempts.length - 1] ?? null;
+                return (r.visual_hygiene ?? latestAttempt?.visual_hygiene) === "warning";
+              }).length;
+              sendJson(res, 200, {
+                kind: "suite",
+                id: suiteRun.suite_run_id,
+                status: suiteRun.status,
+                verdict: suiteRun.verdict,
+                exit_code:
+                  suiteRun.status !== "completed" ? null : suiteRun.verdict === "passed" ? 0 : 1,
+                total_count: suiteRun.total_count,
+                passed_count: suiteRun.passed_count,
+                failed_count: suiteRun.failed_count,
+                incomplete_count: suiteRun.incomplete_count,
+                visual_hygiene_warnings: visualHygieneWarnings,
+                suite_run: suiteRun,
                 runs: childRuns,
               });
               return;
@@ -2473,6 +3616,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const latest = run.attempts[run.attempts.length - 1] ?? null;
             sendJson(res, 200, {
               kind: "scenario",
+              id: run.lab_run_id,
               status: run.status,
               verdict: run.verdict,
               exit_code: run.status !== "completed" ? null : run.verdict === "passed" ? 0 : 1,
@@ -2624,14 +3768,20 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               checkout_id: string;
               target_commit?: string | null;
               needs_frontend?: boolean;
-              mode?: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite";
+              mode?: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite" | "exec_solver";
               repo_suite_key?: string | null;
+              exec_payload?: {
+                script_rel_path?: string;
+                files?: Array<{ path?: string; content_base64?: string }>;
+                env?: Record<string, unknown>;
+                timeout_s?: number;
+              } | null;
               gpu_access?: "auto" | "disabled" | "required";
               ephemeral_dir?: string | null;
               backend_container?: string | null;
               attached_network?: string | null;
               attached_container?: string | null;
-            }>(req);
+            }>(req, 16 * 1024 * 1024);
             assertBoundWorkerIdentity(binding, body.worker_id);
             store.assertWorkerOwnsActiveAttempt(workerProvisionCreateMatch[1]!, binding.worker_id);
             const onlineNodes = store.listRunnerNodes().filter((n) => n.status === "online");
@@ -2649,7 +3799,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               );
             }
             const provMode =
-              body.mode === "rebuild" || body.mode === "cleanup" || body.mode === "repo_suite"
+              body.mode === "rebuild" ||
+              body.mode === "cleanup" ||
+              body.mode === "repo_suite" ||
+              body.mode === "exec_solver"
                 ? body.mode
                 : "reuse_or_build";
             let repoSuiteKey: string | null = null;
@@ -2666,75 +3819,129 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               repoSuiteCommand = catalogEntry.command;
               repoSuiteImage = catalogEntry.docker_image ?? "python:3.12-slim";
             }
-            // Server-owned cleanup enforcement: never trust worker-supplied container/network/path targets.
-            // Only clean up exact resources recorded by the trusted host provisioner for this attempt.
+            // Server-owned container/workspace enforcement: never trust worker-supplied container/network/path targets.
+            // Both cleanup and exec_solver are bound strictly to exact resources recorded in SQLite for this attempt.
+            const attemptId = workerProvisionCreateMatch[1]!;
             const recordedProvision =
-              provMode === "cleanup" ? attemptProvisionRecords.get(workerProvisionCreateMatch[1]!) ?? null : null;
-            if (provMode === "cleanup" && !recordedProvision) {
-              const jobId = `prov_${Date.now().toString(36)}_${++provisionSeq}`;
-              const now = new Date().toISOString();
-              const noopJob: ProvisionJob = {
-                job_id: jobId,
-                attempt_id: workerProvisionCreateMatch[1]!,
-                worker_id: binding.worker_id,
-                node_id: requestedNodeId,
-                checkout_id: String(body.checkout_id || "master").trim(),
-                target_commit: null,
-                needs_frontend: false,
-                mode: "cleanup",
-                gpu_access: "auto",
-                repo_suite_key: null,
-                repo_suite_command: null,
-                repo_suite_image: null,
-                ephemeral_dir: null,
-                backend_container: null,
-                attached_network: null,
-                attached_container: null,
-                status: "ready",
-                result: { cleaned: false, detached_network: false, noop: true },
-                error: null,
-                created_at: now,
-                updated_at: now,
+              provMode === "cleanup" || provMode === "exec_solver"
+                ? store.getActiveAttemptProvisionTarget(attemptId)
+                : null;
+            let execPayload: ProvisionExecPayload | null = null;
+            if (provMode === "exec_solver") {
+              if (!recordedProvision?.backend_container || !recordedProvision?.ephemeral_dir) {
+                throw new ValidationError(
+                  "Próba exec_solver wymaga wcześniej utworzonego backend_container i ephemeral_dir dla tego attempt_id.",
+                );
+              }
+              const rawExec = body.exec_payload;
+              const scriptRel = typeof rawExec?.script_rel_path === "string" ? rawExec.script_rel_path.trim() : "";
+              if (!isSafeExecRelPath(scriptRel)) {
+                throw new ValidationError(`Nieprawidłowa ścieżka script_rel_path: '${scriptRel}'.`);
+              }
+              const rawFiles = Array.isArray(rawExec?.files) ? rawExec.files : [];
+              if (rawFiles.length === 0 || rawFiles.length > 256) {
+                throw new ValidationError(`exec_payload.files musi zawierać 1..256 plików (otrzymano ${rawFiles.length}).`);
+              }
+              const cleanFiles: ProvisionExecFile[] = [];
+              let totalDecodedBytes = 0;
+              for (const entry of rawFiles) {
+                const relPath = typeof entry?.path === "string" ? entry.path.trim() : "";
+                const b64 = typeof entry?.content_base64 === "string" ? entry.content_base64 : "";
+                if (!isSafeExecRelPath(relPath)) {
+                  throw new ValidationError(`Odrzucono niebezpieczną ścieżkę pliku w exec_payload: '${relPath}'.`);
+                }
+                const decoded = Buffer.from(b64, "base64");
+                totalDecodedBytes += decoded.byteLength;
+                if (totalDecodedBytes > 10 * 1024 * 1024) {
+                  throw new ValidationError("Łączny rozmiar plików w exec_payload przekracza 10 MiB.");
+                }
+                cleanFiles.push({ path: relPath, content_base64: b64 });
+              }
+              const cleanEnv: Record<string, string> = {};
+              if (rawExec?.env && typeof rawExec.env === "object" && !Array.isArray(rawExec.env)) {
+                for (const [k, v] of Object.entries(rawExec.env)) {
+                  if (!EXEC_SOLVER_SAFE_ENV_RE.test(k)) continue;
+                  if (typeof v !== "string" || v.length > 8192 || v.includes("\0")) continue;
+                  cleanEnv[k] = v;
+                }
+              }
+              const rawTimeout = Number(rawExec?.timeout_s ?? 600);
+              const timeoutS = Number.isFinite(rawTimeout) ? Math.min(7200, Math.max(10, Math.round(rawTimeout))) : 600;
+              execPayload = {
+                script_rel_path: scriptRel,
+                files: cleanFiles,
+                env: cleanEnv,
+                timeout_s: timeoutS,
               };
-              pruneProvisionMaps();
-              provisionJobs.set(jobId, noopJob);
-              sendJson(res, 202, { job: noopJob });
+            }
+            const fallbackNodeId = requestedNodeId ?? onlineNodes[0]!.node_id;
+            const checkoutId = String(body.checkout_id || "master").trim();
+            if (provMode === "cleanup" && !recordedProvision) {
+              const finalNoop = store.createCompletedNoopProvisionJob({
+                attempt_id: attemptId,
+                node_id: fallbackNodeId,
+                lane: "cleanup",
+                priority: 100,
+                payload: {
+                  worker_id: binding.worker_id,
+                  checkout_id: checkoutId,
+                  target_commit: null,
+                  needs_frontend: false,
+                  mode: "cleanup",
+                  gpu_access: "auto",
+                  repo_suite_key: null,
+                  repo_suite_command: null,
+                  repo_suite_image: null,
+                  exec_payload: null,
+                  ephemeral_dir: null,
+                  backend_container: null,
+                  attached_network: null,
+                  attached_container: null,
+                  noop: true,
+                },
+                result: { cleaned: false, detached_network: false, noop: true },
+              });
+              sendJson(res, 202, { job: formatWorkerProvisionJobResponse(finalNoop) });
               return;
             }
-            const jobId = `prov_${Date.now().toString(36)}_${++provisionSeq}`;
-            const now = new Date().toISOString();
-            const job: ProvisionJob = {
-              job_id: jobId,
-              attempt_id: workerProvisionCreateMatch[1]!,
-              worker_id: binding.worker_id,
-              node_id: provMode === "cleanup" ? (recordedProvision?.node_id ?? requestedNodeId) : requestedNodeId,
-              checkout_id: String(body.checkout_id || "master").trim(),
-              target_commit:
-                typeof body.target_commit === "string" && body.target_commit.trim()
-                  ? body.target_commit.trim().toLowerCase()
-                  : null,
-              needs_frontend: body.needs_frontend !== false,
-              mode: provMode,
-              gpu_access:
-                body.gpu_access === "disabled" || body.gpu_access === "required"
-                  ? body.gpu_access
-                  : "auto",
-              repo_suite_key: repoSuiteKey,
-              repo_suite_command: repoSuiteCommand,
-              repo_suite_image: repoSuiteImage,
-              ephemeral_dir: provMode === "cleanup" ? (recordedProvision?.ephemeral_dir ?? null) : null,
-              backend_container: provMode === "cleanup" ? (recordedProvision?.backend_container ?? null) : null,
-              attached_network: provMode === "cleanup" ? (recordedProvision?.attached_network ?? null) : null,
-              attached_container: provMode === "cleanup" ? (recordedProvision?.attached_container ?? null) : null,
-              status: "pending",
-              result: null,
-              error: null,
-              created_at: now,
-              updated_at: now,
-            };
-            pruneProvisionMaps();
-            provisionJobs.set(jobId, job);
-            sendJson(res, 202, { job });
+            const usesRecordedTarget = provMode === "cleanup" || provMode === "exec_solver";
+            const effectiveNodeId = usesRecordedTarget
+              ? (recordedProvision?.node_id ?? fallbackNodeId)
+              : fallbackNodeId;
+            const targetCommit =
+              typeof body.target_commit === "string" && body.target_commit.trim()
+                ? body.target_commit.trim().toLowerCase()
+                : null;
+            const lane: ProvisionJobLane = provMode === "cleanup" ? "cleanup" : "build_up";
+            const priority = provMode === "cleanup" ? 100 : provMode === "exec_solver" ? 80 : 50;
+            const enqueued = store.enqueueProvisionJob({
+              attempt_id: attemptId,
+              node_id: effectiveNodeId,
+              lane,
+              priority,
+              slot_id: usesRecordedTarget ? (recordedProvision?.slot_id ?? null) : null,
+              requested_commit_sha: targetCommit,
+              payload: {
+                worker_id: binding.worker_id,
+                checkout_id: checkoutId,
+                target_commit: targetCommit,
+                needs_frontend: provMode === "exec_solver" ? false : body.needs_frontend !== false,
+                mode: provMode,
+                gpu_access:
+                  body.gpu_access === "disabled" || body.gpu_access === "required"
+                    ? body.gpu_access
+                    : "auto",
+                repo_suite_key: repoSuiteKey,
+                repo_suite_command: repoSuiteCommand,
+                repo_suite_image: repoSuiteImage,
+                exec_payload: execPayload,
+                ephemeral_dir: usesRecordedTarget ? (recordedProvision?.ephemeral_dir ?? null) : null,
+                backend_container: usesRecordedTarget ? (recordedProvision?.backend_container ?? null) : null,
+                attached_network: provMode === "cleanup" ? (recordedProvision?.attached_network ?? null) : null,
+                attached_container: provMode === "cleanup" ? (recordedProvision?.attached_container ?? null) : null,
+              },
+            });
+            sendJson(res, 202, { job: formatWorkerProvisionJobResponse(enqueued) });
             return;
           }
 
@@ -2743,29 +3950,227 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           );
           if (method === "GET" && workerProvisionGetMatch) {
             const binding = authenticateWorker(req);
-            const job = provisionJobs.get(workerProvisionGetMatch[2]!);
+            const job = store.getProvisionJob(workerProvisionGetMatch[2]!);
             if (
               !job ||
               job.attempt_id !== workerProvisionGetMatch[1] ||
-              job.worker_id !== binding.worker_id
+              job.payload.worker_id !== binding.worker_id
             ) {
               sendJson(res, 404, { error: "Nie znaleziono zadania provisionera.", code: "NOT_FOUND" });
               return;
             }
-            sendJson(res, 200, { job });
+            sendJson(res, 200, { job: formatWorkerProvisionJobResponse(job) });
             return;
           }
 
           const workerPackageMatch = pathname.match(/^\/api\/workers\/packages\/([a-f0-9]{64})$/);
           if (method === "GET" && workerPackageMatch) {
-            authenticateWorker(req);
-            const pkg = store.readPackageBundle(workerPackageMatch[1]!);
+            const binding = authenticateWorker(req);
+            const attemptId = url.searchParams.get("attempt_id")?.trim() || null;
+            const pkg = attemptId
+              ? store.readAttemptPackageBundle(attemptId, workerPackageMatch[1]!, binding.worker_id)
+              : store.readPackageBundle(workerPackageMatch[1]!);
             if (!pkg) {
               sendJson(res, 404, { error: "Nie znaleziono pakietu testowego.", code: "NOT_FOUND" });
               return;
             }
             sendJson(res, 200, { package: pkg });
             return;
+          }
+
+          const workerArtifactsStreamMatch = pathname.match(
+            /^\/api\/workers\/attempts\/([^/]+)\/artifacts-stream$/,
+          );
+          if (method === "PUT" && workerArtifactsStreamMatch) {
+            const binding = authenticateWorker(req);
+            const attemptId = workerArtifactsStreamMatch[1]!;
+
+            const workerIdHeader = readHeaderString(req, "x-worker-id");
+            if (workerIdHeader !== null) {
+              assertBoundWorkerIdentity(binding, workerIdHeader);
+            }
+
+            const rawRelPath = url.searchParams.get("path") ?? "";
+            if (!rawRelPath || !isSafeRelativePath(rawRelPath)) {
+              throw new ValidationError(`Nieprawidłowa ścieżka artefaktu '${rawRelPath}'.`, [
+                {
+                  field: "path",
+                  code: "INVALID_RELATIVE_PATH",
+                  message: "Parametr path musi być bezpieczną ścieżką względną bez '..'.",
+                },
+              ]);
+            }
+
+            const rawRole = url.searchParams.get("role")?.trim() || "worker";
+            if (rawRole !== "worker" && rawRole !== "observer") {
+              throw new ValidationError(`Nieprawidłowa rola producenta artefaktu '${rawRole}'.`, [
+                {
+                  field: "role",
+                  code: "INVALID_ARTIFACT_ROLE",
+                  message: "Dozwolone wartości role to 'worker' albo 'observer'.",
+                },
+              ]);
+            }
+
+            const leaseToken = readHeaderString(req, "x-lease-token");
+            if (!leaseToken) {
+              throw new ValidationError("Wymagany nagłówek X-Lease-Token.");
+            }
+            const rawLeaseGen = readHeaderString(req, "x-lease-generation");
+            const leaseGeneration = rawLeaseGen !== null ? Number(rawLeaseGen) : Number.NaN;
+            if (!Number.isInteger(leaseGeneration) || leaseGeneration < 1) {
+              throw new ValidationError("Nagłówek X-Lease-Generation musi być dodatnią liczbą całkowitą.");
+            }
+
+            const expectedSha256 = readHeaderString(req, "x-content-sha256")?.toLowerCase() ?? "";
+            if (!/^[a-f0-9]{64}$/.test(expectedSha256)) {
+              throw new ValidationError(
+                "Nagłówek X-Content-Sha256 musi być 64-znakowym skrótem szesnastkowym SHA-256.",
+              );
+            }
+
+            const contentType = readHeaderString(req, "content-type") ?? "application/octet-stream";
+            if (/[\r\n]/.test(contentType)) {
+              throw new ValidationError("Nagłówek Content-Type nie może zawierać znaków nowej linii.");
+            }
+
+            const maxAllowedBytes = resolveStreamArtifactMaxBytes(rawRelPath, contentType);
+            const contentLengthHeader = readHeaderString(req, "content-length");
+            if (contentLengthHeader !== null) {
+              const declaredLen = Number(contentLengthHeader);
+              if (!Number.isFinite(declaredLen) || declaredLen < 0 || !Number.isInteger(declaredLen)) {
+                throw new ValidationError("Nieprawidłowy nagłówek Content-Length.");
+              }
+              if (declaredLen > maxAllowedBytes) {
+                throw new TestLabError(
+                  413,
+                  "PAYLOAD_TOO_LARGE",
+                  `Rozmiar artefaktu '${rawRelPath}' przekracza limit ${Math.round(maxAllowedBytes / (1024 * 1024))} MiB.`,
+                );
+              }
+            }
+
+            // Validate active attempt lease BEFORE creating any staging .tmp file on disk.
+            store.assertActiveAttemptLease(
+              attemptId,
+              binding.worker_id,
+              leaseToken,
+              leaseGeneration,
+            );
+
+            const STREAM_HIGH_WATER_MARK = 256 * 1024;
+            const stagingTmpPath = store.createArtifactStreamStagingPath(attemptId);
+            let renamed = false;
+            const sha256Hasher = createHash("sha256");
+            let byteLength = 0;
+
+            const sourceStream = new PassThrough({ highWaterMark: STREAM_HIGH_WATER_MARK });
+            const onData = (chunk: Buffer | string) => {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              if (!sourceStream.write(buf)) {
+                req.pause();
+              }
+            };
+            const onDrain = () => {
+              if (!sourceStream.destroyed) {
+                req.resume();
+              }
+            };
+            const onEnd = () => {
+              sourceStream.end();
+            };
+            const onAborted = () => {
+              sourceStream.destroy(
+                new ValidationError("Połączenie strumienia artefaktu zostało przerwane przed zakończeniem."),
+              );
+            };
+            const onReqError = (err: Error) => {
+              sourceStream.destroy(err);
+            };
+            const onReqClose = () => {
+              if (!req.complete && !sourceStream.writableEnded && !sourceStream.destroyed) {
+                sourceStream.destroy(
+                  new ValidationError("Gniazdo klienta zostało zamknięte przed ukończeniem strumienia."),
+                );
+              }
+            };
+
+            const reqSocket = req.socket;
+            req.on("data", onData);
+            sourceStream.on("drain", onDrain);
+            req.on("end", onEnd);
+            req.on("aborted", onAborted);
+            req.on("error", onReqError);
+            req.on("close", onReqClose);
+            res.on("close", onReqClose);
+            reqSocket?.on("close", onReqClose);
+            reqSocket?.on("error", onReqError);
+
+            const byteLimitAndSha256Transform = new Transform({
+              highWaterMark: STREAM_HIGH_WATER_MARK,
+              transform(chunk: Buffer, _encoding, callback) {
+                byteLength += chunk.length;
+                if (byteLength > maxAllowedBytes) {
+                  req.off("data", onData);
+                  req.pause();
+                  callback(
+                    new TestLabError(
+                      413,
+                      "PAYLOAD_TOO_LARGE",
+                      `Rozmiar artefaktu '${rawRelPath}' przekracza limit ${Math.round(maxAllowedBytes / (1024 * 1024))} MiB.`,
+                    ),
+                  );
+                  return;
+                }
+                sha256Hasher.update(chunk);
+                callback(null, chunk);
+              },
+            });
+
+            try {
+              await pipeline(
+                sourceStream,
+                byteLimitAndSha256Transform,
+                createWriteStream(stagingTmpPath, { highWaterMark: STREAM_HIGH_WATER_MARK }),
+              );
+              if (!req.complete) {
+                throw new ValidationError("Niekompletny strumień HTTP podczas wysyłania artefaktu.");
+              }
+              const computedSha256 = sha256Hasher.digest("hex");
+              const artifact = store.registerStreamedAttemptArtifact({
+                attempt_id: attemptId,
+                worker_id: binding.worker_id,
+                lease_token: leaseToken,
+                lease_generation: leaseGeneration,
+                relative_path: rawRelPath,
+                role: rawRole,
+                content_type: contentType,
+                staging_file_path: stagingTmpPath,
+                expected_sha256: expectedSha256,
+                computed_sha256: computedSha256,
+                byte_length: byteLength,
+              });
+              renamed = true;
+              sendJson(res, 201, { artifact });
+              return;
+            } finally {
+              req.off("data", onData);
+              sourceStream.off("drain", onDrain);
+              req.off("end", onEnd);
+              req.off("aborted", onAborted);
+              req.off("error", onReqError);
+              req.off("close", onReqClose);
+              res.off("close", onReqClose);
+              reqSocket?.off("close", onReqClose);
+              reqSocket?.off("error", onReqError);
+              if (!renamed) {
+                try {
+                  rmSync(stagingTmpPath, { force: true });
+                } catch {
+                  // Best-effort cleanup of staging .tmp file
+                }
+              }
+            }
           }
 
           const workerArtifactsMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/artifacts$/);
@@ -2789,10 +4194,20 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const binding = authenticateWorker(req);
             const body = await readJsonBody<WorkerCompleteAttemptRequest>(req);
             assertBoundWorkerIdentity(binding, body.worker_id);
-            let run = store.completeAttempt(completeMatch[1]!, {
-              ...body,
-              worker_id: binding.worker_id,
-            });
+            const verifiedBinaryTrust = store.getAttemptVerifiedBinaryTrust(completeMatch[1]!);
+            let run = store.completeAttempt(
+              completeMatch[1]!,
+              {
+                ...body,
+                worker_id: binding.worker_id,
+              },
+              verifiedBinaryTrust
+                ? {
+                    trustedEquivalentBinaryCommitSha: verifiedBinaryTrust.binary_commit_sha,
+                    trustedEquivalentCheckoutCommitSha: verifiedBinaryTrust.checkout_commit_sha,
+                  }
+                : undefined,
+            );
             if (githubIssuesSync.enabled) {
               try {
                 const result = store.getAttemptResult(completeMatch[1]!);
@@ -2833,12 +4248,33 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           code: "NOT_FOUND",
         });
       } catch (error) {
-        if (error instanceof TestLabError) {
-          replyJson(error.statusCode, {
-            error: error.message,
-            code: error.code,
-            issues: error.issues,
+        if (res.headersSent || res.writableEnded || res.destroyed) {
+          if (!req.complete && !req.destroyed) {
+            req.destroy();
+          }
+          return;
+        }
+        const isOversizedPayload = error instanceof TestLabError && error.statusCode === 413;
+        const closeOnUnreadBody = drainUnreadRequestBounded(req, isOversizedPayload);
+        if (isOversizedPayload && !req.complete) {
+          res.once("finish", () => {
+            setTimeout(() => {
+              if (!req.destroyed) {
+                req.destroy();
+              }
+            }, 25).unref?.();
           });
+        }
+        if (error instanceof TestLabError) {
+          replyJson(
+            error.statusCode,
+            {
+              error: error.message,
+              code: error.code,
+              issues: error.issues,
+            },
+            closeOnUnreadBody,
+          );
           return;
         }
 
@@ -2849,11 +4285,22 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             message: error instanceof Error ? error.message : String(error),
           }),
         );
-        replyJson(500, {
-          error: "Wewnętrzny błąd portalu FullMagValid.",
-          code: "INTERNAL_ERROR",
-        });
+        replyJson(
+          500,
+          {
+            error: "Wewnętrzny błąd portalu FullMagValid.",
+            code: "INTERNAL_ERROR",
+          },
+          closeOnUnreadBody,
+        );
       }
     })();
   });
+  // Keep upstream HTTP/1.1 keep-alive connections open strictly longer than both
+  // Undici client pools (4s–60s) and Caddy's reverse_proxy idle pool (default 2m)
+  // so pooled POST requests never race a Node.js half-close (ECONNRESET / wsarecv / HTTP 502).
+  server.keepAliveTimeout = 130_000;
+  server.headersTimeout = 135_000;
+  server.requestTimeout = 300_000;
+  return server;
 }

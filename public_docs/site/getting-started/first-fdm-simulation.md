@@ -9,23 +9,16 @@ owner: fullmag-public-docs
 (public-docs-getting-started-first-fdm-simulation)=
 # First FDM Simulation
 
-This page runs a small finite-difference relaxation: a soft ferromagnetic film with exchange and
-magnetostatic interactions relaxes from a uniform magnetization under its own effective field. The
-example follows the stage-first `fm.study(...)` workflow and never constructs a `fm.Problem(...)`
-snapshot.
+Relax an $80 \times 120 \times 8\ \mathrm{nm}$ magnetic film with no applied
+field. The magnetization starts along $x$. Exchange and demagnetization
+determine how it changes.
 
-## What the example computes
-
-A computational universe of size $160 \times 160 \times 24\ \mathrm{nm}$ is discretized on a regular FDM grid with
-$4\ \mathrm{nm}$ cells. The magnetic body is $80 \times 120 \times 8\ \mathrm{nm}$, so the resolved
-geometry sits inside the discretization universe. Exchange stiffness $A_{\mathrm{ex}}$ and the
-magnetostatic field drive the magnetization toward a local minimum; the overdamped LLG relaxation
-stage stops when the requested torque/field tolerance or step budget is reached.
+The $160 \times 160 \times 24\ \mathrm{nm}$ domain contains $40 \times 40 \times 6$ cells, each $4\ \mathrm{nm}$ across. The film is two cells thick.
 
 ## Author the study
 
 ```python
-# %% Author the study
+# %% Film and mesh
 import fullmag as fm
 
 nm = 1.0e-9
@@ -55,6 +48,7 @@ study.exchange()
 study.demag()
 study.solver(fix_dt=5.0e-13, gamma=2.211e5)
 
+# %% Relaxation
 study.stages.add_relax(
     stage_id="relax",
     algorithm="llg_overdamped",
@@ -67,60 +61,28 @@ study.stages.add_relax(
 )
 ```
 
-## What each part does
+## Check the setup
 
-- `fm.study("first_fdm_simulation")` opens the study builder.
-- `study.engine("fdm")` selects the finite-difference backend; the finite-element alternative is
-  `study.engine("fem")`.
-- `study.device("cpu", precision="double")` requests CPU execution in double precision. This is a
-  requested intent; the runtime records the resolved backend and device independently.
-- `study.mode("strict")` selects the strict execution mode, so validation rejects unsupported
-  combinations instead of silently changing them.
-- `study.universe(...)` defines the discretization domain. `mode="manual"` means FullMag does not
-  automatically grow the domain.
-- `study.objects.mesh.defaults(cell_size=(...))` sets the FDM cell size for the object grid.
-- `film.Ms`, `film.Aex` and `film.alpha` set saturation magnetization
-  $\mathrm{A\,m^{-1}}$, exchange stiffness $\mathrm{J\,m^{-1}}$ and the Gilbert damping
-  parameter ($1$, dimensionless).
-- Exchange and demagnetization are registered by default. `film.Aex` supplies the exchange
-  stiffness; it is not an enable call. Use `study.disable_exchange()` or
-  `study.disable_demag()` only for an intentional opt-out.
-- `study.solver(fix_dt=..., gamma=...)` sets the fixed solver timestep and the positive
-  gyromagnetic ratio in $\mathrm{m\,A^{-1}\,s^{-1}}$.
-- `study.stages.add_relax(...)` declares the ordered relaxation stage; its `.tableautosave(...)`
-  records per-step scalars.
+`cell_size` sets the grid spacing. `Ms` is saturation magnetization in A/m,
+`Aex` is exchange stiffness in J/m and `alpha` is dimensionless Gilbert
+damping. The solver uses `gamma` in $\mathrm{m\,A^{-1}\,s^{-1}}$.
+The overdamped stage takes 0.5 ps steps until it reaches the torque
+tolerance (`tolA` in A/m) or 2,000 steps.
 
-The relaxation uses an explicit fixed timestep. `fix_dt=5.0e-13` defines the solver-level default,
-while the stage-level `dt=5.0e-13` records the timestep requested for this relaxation stage.
+## Run the study
 
-## Run in the Docker DEV group
-
-Save the block above inside your checkout (for example as `first_fdm_simulation.py`, or run the
-tracked smoke scenario `examples/fdm_cpu_relax_smoke.py`) and execute it through your Docker
-Compose DEV group:
+Follow {doc}`installation`, save the code as `first_fdm_simulation.py` in the
+checkout and run it from that directory.
 
 ```console
-just fullmag-dev-container first_fdm_simulation.py
+just fullmag-dev-container first_fdm_simulation.py "$PWD"
 ```
-
-If your group is already running with an empty workspace (`just docker-dev "$PWD"`), activate the
-script directly without restarting containers:
-
-```console
-just docker-dev-script first_fdm_simulation.py
-```
-
-This lowers the model to `ProblemIR`, validates the CPU FDM lane, runs the relaxation stage, and
-writes per-stage scientific artifacts and scalar autosave tables to the configured host storage. To
-drive the same workflow line-by-line from a terminal or Jupyter notebook while watching the Control
-Room update live, see {doc}`interactive-python` (`fm.connect()`).
 
 ## Reading the result
 
-The `tableautosave` quantities (`mx`, `my`, `mz`, `E_total`) are scalar observables: the spatially
-averaged magnetization components and the total energy respectively. They are the first evidence
-that the relaxation is progressing; per-cell field and magnetization snapshots are separate
-artifacts selected through stage outputs.
+The table records a sample every 50 steps. Check the spatial averages
+`mx`, `my`, `mz` and total energy `E_total`. If the run reached the step
+limit, check the final torque before treating the state as relaxed.
 
 ```{figure} /_static/images/ui/viewport-3d-interactive.png
 :alt: Interactive 3D Viewport showing normalized magnetization glyphs and surface colormaps
@@ -130,18 +92,11 @@ artifacts selected through stage outputs.
 Inspecting relaxed 3D magnetization glyphs ($\mathbf{m}$ colored by $m_z$ / component colormaps) inside the Control Room 3D viewport.
 ```
 
-## Limits of this example
+## Check the resolution
 
-This is an onboarding run, not a scientific qualification benchmark. It uses a small cell grid so it is
-practical to run; exchange and demagnetization validation regimes are documented on the canonical
-{ref}`interaction pages <public-docs-physics-interactions-root>`. The FDM CPU lane shown here has
-scoped published evidence; to request CUDA acceleration (batched `D2Z`/`Z2D` or `R2C`/`C2R` cuFFT
-demagnetization with exact workspace preflight and device-resident single-layer PG-BB
-`native_cuda_pgbb`), switch to `study.device("gpu", precision="double")` inside a GPU-enabled
-Docker DEV group and inspect the recorded device identity and realization provenance. See
-{ref}`numerical-methods-performance-fdm-core` and {ref}`numerical-methods-performance` for verified
-speedup regimes, VRAM budgets, and parity bounds. Authoring and `ProblemIR` validation alone do not
-establish mesh convergence, solver execution, or GPU parity.
+Repeat with smaller cells and compare the final energy and magnetization.
+For a different treatment of the boundary, try {doc}`first-fem-simulation`.
+See {doc}`choosing-a-solver` for GPU options.
 
 ## Source-code index
 

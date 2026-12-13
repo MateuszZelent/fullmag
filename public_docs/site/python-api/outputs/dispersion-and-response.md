@@ -13,10 +13,11 @@ source_of_truth: packages/fullmag-py/src/fullmag/model/outputs.py, crates/fullma
 (python-api-outputs-dispersion-and-response-problem-statement)=
 ## 1. Contract and scope
 
-This page records the dispersion-curve (`fm.SaveDispersion`) and frequency-response (`fm.SaveResponse`)
-output descriptors attached to `fm.Eigenmodes` and `fm.FrequencyResponse` studies, together with
-time-domain spectral response descriptors (`fm.GammaResponseAnalysis`, `fm.FiniteKResponseAnalysis`,
-and `study.stages.fft_response(...)`).
+Use `fm.SaveDispersion` to follow an eigenmode along a path and
+`fm.SaveResponse` to record a driven response. With a time trace, use
+`study.stages.fft_response(...)` with `fm.GammaResponseAnalysis` or
+`fm.FiniteKResponseAnalysis`. See the {doc}`comparison <../../tutorials/eigensolve>`
+to choose a calculation.
 
 (python-api-outputs-dispersion-and-response-governing-equations)=
 ## 2. Governing equations
@@ -99,10 +100,12 @@ study.stages.add_frequency_response(
 (python-api-outputs-dispersion-and-response-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
 
-Requested intent is the value authored by Python and preserved in `ProblemIR`; resolved execution is
-the planner or realization result. Validation errors identify the violated domain rule, and
-unsupported combinations are rejected explicitly rather than silently substituted. Unknown response
-observables fail immediately; dispersion names are preserved without interpretation.
+| Check | What to look for |
+|---|---|
+| Requested intent | The curve name, response observable and selected samples. |
+| Resolved execution | Check the branch table or response fields for the samples actually returned. |
+| Validation errors | An unknown response observable raises an error. Curve names are kept as supplied. |
+| Unsupported combinations | Use a modal stage for dispersion and a driven stage for a frequency response. |
 
 (python-api-outputs-dispersion-and-response-discrete-realization)=
 ## 8. Discrete realization
@@ -140,7 +143,9 @@ Definitions belong to {doc}`../../numerical-methods/frequency-domain/index` and
 
 ## Control Room support
 
-Status: Spectral dispersion and driven response inspection are `implemented` as `inspection-only` result views, while stage output selectors (`Outputs`) are `partial` and unsupported raw output serialization formats remain Python-only.
+Use **Analyze → Dispersion** for bands and Fourier maps or
+**FMR & Resonance** for a frequency sweep. See
+{doc}`../../frontend/visualization/charts-and-playback`.
 
 | Python/API surface | Control Room path | Status | Transaction |
 | --- | --- | --- | --- |

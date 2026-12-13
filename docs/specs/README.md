@@ -45,6 +45,7 @@ When you need to understand Fullmag quickly, read in this order:
 - `docs/specs/fullmag-application-architecture-v2.md`
 - `docs/specs/resource-first-control-room-api-v2.md`
 - `docs/specs/frontend-v2/README.md`
+- [Logowanie do MicroLabu w HOME](microlab-account-v1.md)
 - `docs/specs/resource-first-control-room-api-v1.md`
 - `docs/specs/control-room-api-endpoint-reference-v1.md`
 - `docs/specs/control-room-api-tree-v1.md`

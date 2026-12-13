@@ -10,6 +10,7 @@ import {
   subscribeBridgedDesktopOrigin,
 } from "../api/apiRuntimeTarget";
 import type { SessionListResource } from "../api/apiTypes";
+import { microLabModule } from "./microLabModule";
 
 export { parseRemoteBackendUrl };
 
@@ -54,10 +55,32 @@ const SERVER_SNAPSHOT: RemoteBackendsSnapshot = {
 };
 
 let snapshot: RemoteBackendsSnapshot = SERVER_SNAPSHOT;
+let publicSnapshot: RemoteBackendsSnapshot = SERVER_SNAPSHOT;
 let hydrated = false;
 const listeners = new Set<() => void>();
 
+function isConnectionKindEnabled(kind: RemoteBackendKind): boolean {
+  return kind !== "microlab" || microLabModule.getSnapshot();
+}
+
+function firstAvailableConnection(
+  connections: readonly RemoteBackendConnection[],
+): RemoteBackendConnection | undefined {
+  return connections.find((connection) => isConnectionKindEnabled(connection.kind));
+}
+
+function refreshPublicSnapshot(): void {
+  const connections = snapshot.connections.filter((connection) =>
+    isConnectionKindEnabled(connection.kind),
+  );
+  const active = connections.some((connection) => connection.id === snapshot.activeRemoteId)
+    ? snapshot.activeRemoteId
+    : null;
+  publicSnapshot = { ...snapshot, connections, activeRemoteId: active };
+}
+
 function emit(): void {
+  refreshPublicSnapshot();
   for (const listener of listeners) {
     listener();
   }
@@ -129,6 +152,7 @@ function ensureHydrated(): void {
   const stored = readSessionStorage();
   if (stored.length > 0) {
     snapshot = { ...snapshot, connections: stored };
+    refreshPublicSnapshot();
   }
 }
 
@@ -147,7 +171,7 @@ function pruneDisallowedBridgedConnections(): void {
     remaining.some((conn) => conn.id === snapshot.activeRemoteId);
   const nextActive = activeStillPresent
     ? snapshot.activeRemoteId
-    : remaining[0]?.id ?? null;
+    : firstAvailableConnection(remaining)?.id ?? null;
   const activeChanged = nextActive !== snapshot.activeRemoteId;
   snapshot = {
     ...snapshot,
@@ -164,6 +188,9 @@ subscribeBridgedDesktopOrigin(pruneDisallowedBridgedConnections);
 
 export function deriveRemoteBackendLabel(baseUrl: string, kind: RemoteBackendKind): string {
   const normalized = normalizeControlRoomApiBase(baseUrl) ?? baseUrl.trim();
+  const fallback = kind === "microlab" && microLabModule.getSnapshot()
+    ? "MicroLab backend"
+    : "Remote backend";
   try {
     const url = new URL(normalized);
     const segments = url.pathname.split("/").filter(Boolean);
@@ -171,9 +198,9 @@ export function deriveRemoteBackendLabel(baseUrl: string, kind: RemoteBackendKin
     if (tail) {
       return tail;
     }
-    return url.host || (kind === "microlab" ? "Microlab backend" : "Remote backend");
+    return url.host || fallback;
   } catch {
-    return kind === "microlab" ? "Microlab backend" : "Remote backend";
+    return fallback;
   }
 }
 
@@ -195,7 +222,7 @@ export const remoteBackends = {
 
   getSnapshot(): RemoteBackendsSnapshot {
     ensureHydrated();
-    return snapshot;
+    return publicSnapshot;
   },
 
   getServerSnapshot(): RemoteBackendsSnapshot {
@@ -231,6 +258,9 @@ export const remoteBackends = {
     readonly useCredentials: boolean;
     readonly activeSessionId?: string | null;
   }): RemoteBackendConnection {
+    if (!isConnectionKindEnabled(input.kind)) {
+      throw new Error("This connection type is disabled in Settings.");
+    }
     ensureHydrated();
     const authToken = input.authToken?.trim() || undefined;
     const parsedUrl = parseRemoteBackendUrl(input.baseUrl, {
@@ -266,7 +296,10 @@ export const remoteBackends = {
   activate(id: string | null): void {
     ensureHydrated();
     if (snapshot.activeRemoteId === id) return;
-    if (id !== null && !snapshot.connections.some((conn) => conn.id === id)) return;
+    if (id !== null) {
+      const target = snapshot.connections.find((connection) => connection.id === id);
+      if (!target || !isConnectionKindEnabled(target.kind)) return;
+    }
     snapshot = {
       ...snapshot,
       activeRemoteId: id,
@@ -277,6 +310,8 @@ export const remoteBackends = {
 
   setActiveSessionId(remoteId: string, sessionId: string | null): void {
     ensureHydrated();
+    const target = snapshot.connections.find((connection) => connection.id === remoteId);
+    if (!target || !isConnectionKindEnabled(target.kind)) return;
     let changed = false;
     const nextConnections = snapshot.connections.map((conn) => {
       if (conn.id !== remoteId) return conn;
@@ -294,11 +329,12 @@ export const remoteBackends = {
     ensureHydrated();
     const index = snapshot.connections.findIndex((conn) => conn.id === id);
     if (index === -1) return;
+    if (!isConnectionKindEnabled(snapshot.connections[index]!.kind)) return;
     const nextConnections = snapshot.connections.filter((conn) => conn.id !== id);
     writeSessionStorage(nextConnections);
     const nextActive =
       snapshot.activeRemoteId === id
-        ? nextConnections[Math.min(index, nextConnections.length - 1)]?.id ?? null
+        ? firstAvailableConnection(nextConnections)?.id ?? null
         : snapshot.activeRemoteId;
     const activeChanged = nextActive !== snapshot.activeRemoteId;
     snapshot = {
@@ -326,6 +362,24 @@ export const remoteBackends = {
   },
 };
 
+function handleMicroLabSettingChange(): void {
+  if (!microLabModule.getSnapshot() && snapshot.activeRemoteId !== null) {
+    const active = snapshot.connections.find(
+      (connection) => connection.id === snapshot.activeRemoteId,
+    );
+    if (active?.kind === "microlab") {
+      snapshot = {
+        ...snapshot,
+        activeRemoteId: null,
+        activationGeneration: snapshot.activationGeneration + 1,
+      };
+    }
+  }
+  emit();
+}
+
+microLabModule.subscribe(handleMicroLabSettingChange);
+
 export function useRemoteBackends(): RemoteBackendsSnapshot {
   return useSyncExternalStore(
     remoteBackends.subscribe,
@@ -336,12 +390,28 @@ export function useRemoteBackends(): RemoteBackendsSnapshot {
 
 export async function testRemoteBackendConnection(config: {
   readonly baseUrl: string;
+  readonly kind?: RemoteBackendKind;
   readonly authToken?: string;
   readonly useCredentials: boolean;
 }): Promise<RemoteBackendTestResult> {
   const startedAt = performance.now();
+  const kind = config.kind ?? "direct";
+  if (!isConnectionKindEnabled(kind)) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      error: "This connection type is disabled in Settings.",
+    };
+  }
   const trimmedToken = config.authToken?.trim() || null;
   const bridgedDesktopOrigin = await awaitLocalBridgeProbe();
+  if (!isConnectionKindEnabled(kind)) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      error: "This connection type is disabled in Settings.",
+    };
+  }
   const parsedUrl = parseRemoteBackendUrl(config.baseUrl, {
     bridgedDesktopOrigin,
     hasAuthToken: Boolean(trimmedToken),
@@ -373,6 +443,13 @@ export async function testRemoteBackendConnection(config: {
         : undefined,
     });
     const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
+    if (!isConnectionKindEnabled(kind)) {
+      return {
+        ok: false,
+        latencyMs,
+        error: "This connection type is disabled in Settings.",
+      };
+    }
     const liveSessions = list.sessions.filter((entry) => entry.status !== "preview");
     return {
       ok: true,

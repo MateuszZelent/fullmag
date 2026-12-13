@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -10,10 +10,11 @@ import { fileURLToPath } from "node:url";
 
 import { TestLabStore } from "@testlab/orchestration";
 
+import { GitHubRemoteSync } from "../dist/github-sync.js";
 import { HubUpdaterController } from "../dist/hub-updater.js";
 import { createPortalServer } from "../dist/server.js";
 
-function createTestHubFixture(options?: { readonly nowMs?: () => number }) {
+function createTestHubFixture(options?: { readonly nowMs?: () => number; readonly targetBranch?: string }) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "fullmagvalid-updater-test-"));
   const store = new TestLabStore({
     dbPath: path.join(dir, "hub.sqlite"),
@@ -39,7 +40,7 @@ function createTestHubFixture(options?: { readonly nowMs?: () => number }) {
       taskName: "FullMagValid-Updater",
       dataRoot: dir,
       appDir: dir,
-      targetBranch: "master",
+      targetBranch: options?.targetBranch ?? "master",
       buildFilePath,
       statusFilePath,
       settingsFilePath,
@@ -147,6 +148,35 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       // Enable auto-update with only_when_idle=true
       fx.controller.updateSettings({ auto_update_enabled: true, auto_update_only_when_idle: true });
 
+      // The portal is already running while install-hub.ps1 still checks HTTPS.
+      // Queuing an update then could leave a phantom request until the stale-state timeout.
+      const lockFile = path.join(fx.dir, "data", "update.lock");
+      mkdirSync(path.dirname(lockFile), { recursive: true });
+      writeFileSync(lockFile, JSON.stringify({ operation: "install", pid: process.pid }));
+      assert.equal(fx.controller.getStatus().updater_state, "verifying");
+      assert.deepEqual(await fx.controller.maybeAutoUpdate(), { triggered: false, reason: "in_progress" });
+      await assert.rejects(fx.controller.triggerUpdate("admin"), { code: "HUB_UPDATE_IN_PROGRESS" });
+      assert.equal(existsSync(fx.statusFilePath), false);
+      assert.deepEqual(fx.triggeredTasks, []);
+      writeFileSync(lockFile, JSON.stringify({ operation: "install", pid: 2147483647 }));
+      assert.equal(fx.controller.getStatus().in_progress, false);
+      rmSync(lockFile);
+
+      // The installer can win between the initial check and the queued write.
+      const readRef = fx.store.getRemoteRef.bind(fx.store);
+      fx.store.getRemoteRef = (refName) => {
+        writeFileSync(lockFile, JSON.stringify({ operation: "install", pid: process.pid }));
+        return readRef(refName);
+      };
+      await assert.rejects(fx.controller.triggerUpdate("admin"), { code: "HUB_UPDATE_IN_PROGRESS" });
+      fx.store.getRemoteRef = readRef;
+      rmSync(lockFile);
+      const interrupted = fx.controller.getStatus();
+      assert.equal(interrupted.updater_state, "idle");
+      assert.equal(interrupted.last_target_sha, null);
+      assert.equal(interrupted.last_failed_target_sha, null);
+      assert.deepEqual(fx.triggeredTasks, []);
+
       // Queue a scenario run so queue_busy=true -> maybeAutoUpdate defers
       fx.store.createScenarioDraft({
         scenario_id: "updater-idle-guard-scen",
@@ -180,6 +210,20 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
         reason: "queue_busy",
       });
       assert.equal(fx.triggeredTasks.length, 0);
+
+      // Reconciliation retains the worker lease until the attempt is resolved.
+      const fixtureDb = new DatabaseSync(path.join(fx.dir, "hub.sqlite"));
+      try {
+        fixtureDb.exec("UPDATE run_attempts SET status = 'reconciling' WHERE status = 'queued'");
+        assert.deepEqual(await fx.controller.maybeAutoUpdate(), {
+          triggered: false,
+          reason: "queue_busy",
+        });
+        assert.equal(fx.controller.getStatus().queue_running, 1);
+        fixtureDb.exec("UPDATE run_attempts SET status = 'queued' WHERE status = 'reconciling'");
+      } finally {
+        fixtureDb.close();
+      }
 
       // Cancel run -> queue idle -> maybeAutoUpdate triggers FullMagValid-Updater once!
       fx.store.cancelRun(enq.run.lab_run_id, "clear queue");
@@ -218,7 +262,7 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       });
       assert.equal(fx.triggeredTasks.length, 1);
 
-      // Once a newer commit lands on master -> auto-update triggers again
+      // The first commit that changes testlab since the rollback triggers another attempt.
       fx.store.upsertRemoteRef({
         ref_name: "master",
         ref_kind: "branch",
@@ -231,6 +275,15 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
         head_sha: shaTestlabNext,
         status: "ahead",
         ahead_by: 3,
+        behind_by: 0,
+        changed_files: ["testlab/portal/api/src/main.ts"],
+        source: "github_api",
+      });
+      fx.store.upsertCommitDiff({
+        base_sha: shaTestlabFix,
+        head_sha: shaTestlabNext,
+        status: "ahead",
+        ahead_by: 1,
         behind_by: 0,
         changed_files: ["testlab/portal/api/src/main.ts"],
         source: "github_api",
@@ -253,6 +306,208 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       const devBranchSnap = fx.controller.getStatus();
       assert.equal(devBranchSnap.update_available, false);
       assert.equal(devBranchSnap.auto_update_eligible, false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("checks both Hub comparisons in the first batch even when they are also old scenario revisions", async () => {
+    const fx = createTestHubFixture();
+    try {
+      const installed = "a".repeat(40);
+      const rejected = "b".repeat(40);
+      const head = "c".repeat(40);
+      writeFileSync(fx.buildFilePath, JSON.stringify({ commit_sha: installed, branch: "master" }));
+      writeFileSync(fx.statusFilePath, JSON.stringify({ state: "rolled_back", failed_target_sha: rejected }));
+      fx.store.upsertRemoteRef({ ref_name: "master", ref_kind: "branch", commit_sha: head, source: "github_api" });
+      const history = Array.from({ length: 20 }, (_, i) => i.toString(16).padStart(40, "0"));
+      fx.store.getMissingDiffPairs = () =>
+        [...history, installed, rejected].map((base_sha) => ({ base_sha, head_sha: head }));
+      const requests: string[] = [];
+      const sync = new GitHubRemoteSync({
+        store: fx.store,
+        config: { repo: "MateuszZelent/fullmag", token: "fixture", syncIntervalS: 60 },
+        getExtraDiffBaseShas: () => fx.controller.getUpdateDiffBaseShas(),
+        fetchImpl: async (url) => {
+          requests.push(new URL(String(url)).pathname.split("/compare/")[1]);
+          return Response.json({ status: "ahead", ahead_by: 1, files: [{ filename: "testlab/package.json" }] });
+        },
+      });
+
+      const result = await sync.syncMissingDiffs("master", 3);
+      assert.equal(result.diffsSynced, 3);
+      assert.deepEqual(requests, [installed, rejected, history[0]].map((sha) => sha + "..." + head));
+      assert.equal(fx.controller.getStatus().auto_update_eligible, true);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("recovers both incomplete Hub comparisons through the provisioner before allowing an idle update", async () => {
+    const targetBranch = "release/hub";
+    const fx = createTestHubFixture({ targetBranch });
+    const server = createPortalServer({ store: fx.store, hubUpdater: fx.controller, provisionerToken: "fixture" });
+    try {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+      const snapshot = async (diffs: object[] = []) => {
+        const res = await fetch(origin + "/api/provisioner/remote-snapshot", {
+          method: "POST",
+          headers: { Authorization: "Bearer fixture", "Content-Type": "application/json" },
+          body: JSON.stringify({ diffs }),
+        });
+        assert.equal(res.status, 200);
+        return (await res.json() as { missing_diffs: { base_sha: string; head_sha: string }[] }).missing_diffs;
+      };
+      const installed = "a".repeat(40);
+      const rejected = "b".repeat(40);
+      const head = "c".repeat(40);
+      const master = "d".repeat(40);
+      writeFileSync(fx.buildFilePath, JSON.stringify({ commit_sha: installed, branch: targetBranch }));
+      writeFileSync(fx.statusFilePath, JSON.stringify({ state: "rolled_back", failed_target_sha: rejected }));
+      fx.controller.updateSettings({ auto_update_enabled: true });
+      for (const [ref_name, commit_sha] of [[targetBranch, head], ["master", master]]) {
+        fx.store.upsertRemoteRef({ ref_name, ref_kind: "branch", commit_sha, source: "github_api" });
+      }
+      const history = Array.from({ length: 15 }, (_, i) => ({
+        base_sha: i.toString(16).padStart(40, "0"), head_sha: master,
+      }));
+      fx.store.getMissingDiffPairs = () => history;
+      const pairs = [installed, rejected].map(base_sha => ({ base_sha, head_sha: head }));
+      assert.deepEqual(await snapshot(), [...pairs, ...history]);
+      const partial = Array.from({ length: 300 }, (_, i) => "docs/" + i + ".md");
+      for (const pair of pairs) {
+        fx.store.upsertCommitDiff({
+          ...pair, status: "unknown", ahead_by: 3, behind_by: 0, changed_files: partial, source: "github_api",
+        });
+      }
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
+      assert.deepEqual(await snapshot(), [...pairs, ...history]);
+      const complete = pairs.map(pair => ({
+        ...pair, status: "ahead", ahead_by: 3, behind_by: 0, changed_files: [...partial, "testlab/package.json"],
+      }));
+      assert.deepEqual(await snapshot([complete[0]]), [pairs[1], ...history]);
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
+      assert.deepEqual(await snapshot([complete[1]]), history);
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, true);
+      assert.deepEqual(fx.triggeredTasks, ["FullMagValid-Updater"]);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      fx.cleanup();
+    }
+  });
+
+  it("does not mistake the legacy provisioner output limit for a complete Git diff", async () => {
+    const fx = createTestHubFixture();
+    try {
+      // The next omitted path could be the first file under testlab/.
+      const paths = Array.from({ length: 2048 }, (_, i) => ("docs/" + i + "-").padEnd(124, "a") + ".md");
+      assert.equal(paths.join("\n").length + 1, 256 * 1024);
+      const sync = new GitHubRemoteSync({
+        store: fx.store,
+        config: { repo: "MateuszZelent/fullmag", token: "fixture", syncIntervalS: 60 },
+        fetchImpl: async () => Response.json({
+          status: "ahead", ahead_by: 1, files: paths.slice(0, 300).map(filename => ({ filename })),
+        }),
+        resolveTruncatedDiffViaFastRpc: async () => paths,
+      });
+      const result = await sync.compareCommits("a".repeat(40), "b".repeat(40));
+      assert.equal(result?.status, "unknown");
+      assert.equal(result?.source, "github_api");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("keeps a full Git comparison received during a truncated GitHub request", async () => {
+    const fx = createTestHubFixture();
+    try {
+      const base = "1".repeat(40);
+      const head = "2".repeat(40);
+      const sync = new GitHubRemoteSync({
+        store: fx.store,
+        config: { repo: "MateuszZelent/fullmag", token: "fixture", syncIntervalS: 60 },
+        fetchImpl: async () => {
+          fx.store.upsertCommitDiff({
+            base_sha: base, head_sha: head, status: "ahead", ahead_by: 3, behind_by: 0,
+            changed_files: ["testlab/package.json"], source: "provisioner_git",
+          });
+          return Response.json({ status: "ahead", ahead_by: 3,
+            files: Array.from({ length: 300 }, (_, i) => ({ filename: "docs/" + i + ".md" })) });
+        },
+      });
+      const result = await sync.compareCommits(base, head);
+      assert.equal(result?.status, "ahead");
+      assert.equal(fx.store.getCommitDiff(base, head)?.source, "provisioner_git");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("does not automatically redeploy a rolled-back Hub after unrelated commits", async () => {
+    const targetBranch = "release/hub";
+    const fx = createTestHubFixture({ targetBranch });
+    try {
+      const installed = "a".repeat(40);
+      const rolledBack = "b".repeat(40);
+      const head = "c".repeat(40);
+      writeFileSync(fx.buildFilePath, JSON.stringify({ commit_sha: installed, branch: targetBranch }));
+      writeFileSync(fx.statusFilePath, JSON.stringify({ state: "rolled_back", failed_target_sha: rolledBack }));
+      fx.controller.updateSettings({ auto_update_enabled: true });
+      fx.store.upsertCommitDiff({
+        base_sha: installed,
+        head_sha: head,
+        status: "ahead",
+        ahead_by: 2,
+        behind_by: 0,
+        changed_files: ["testlab/portal/api/src/main.ts", "src/solver.cpp"],
+        source: "github_api",
+      });
+
+      const requests: string[] = [];
+      const sync = new GitHubRemoteSync({
+        store: fx.store,
+        config: { repo: "MateuszZelent/fullmag", token: "fixture", syncIntervalS: 60 },
+        extraDiffRefName: targetBranch,
+        getExtraDiffBaseShas: () => fx.controller.getUpdateDiffBaseShas(),
+        fetchImpl: async (url) => {
+          const endpoint = new URL(String(url)).pathname;
+          if (endpoint.endsWith("/commits/master")) return Response.json({ sha: installed });
+          if (endpoint.endsWith("/commits/release%2Fhub")) return Response.json({ sha: head });
+          if (endpoint.endsWith("/pulls")) return Response.json([]);
+          if (endpoint.endsWith("/branches")) {
+            return Response.json(Array.from({ length: 25 }, (_, i) => ({ name: "dev-" + i, commit: { sha: installed } })));
+          }
+          requests.push(String(url));
+          return Response.json({ status: "ahead", ahead_by: 1, behind_by: 0, files: [{ filename: "src/solver.cpp" }] });
+        },
+      });
+      // The configured target may be absent from the first page of branches.
+      assert.deepEqual((await sync.syncRemoteRefs()).errors, []);
+      assert.equal(fx.controller.getStatus().remote_commit_sha, head);
+      // The installed-to-head comparison alone cannot establish that the package changed.
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
+      await sync.syncMissingDiffs();
+      assert.deepEqual(requests, [`https://api.github.com/repos/MateuszZelent/fullmag/compare/${rolledBack}...${head}`]);
+      const snap = fx.controller.getStatus();
+      assert.equal(snap.update_available, true);
+      assert.equal(snap.auto_update_eligible, false);
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
+
+      // A partial comparison also cannot authorize an automatic retry.
+      fx.store.upsertCommitDiff({
+        base_sha: rolledBack,
+        head_sha: head,
+        status: "unknown",
+        ahead_by: 1,
+        behind_by: 0,
+        changed_files: ["testlab/portal/api/src/main.ts"],
+        source: "github_api",
+      });
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
+      assert.deepEqual(fx.triggeredTasks, []);
+      await fx.controller.triggerUpdate("MateuszZelent");
+      assert.deepEqual(fx.triggeredTasks, ["FullMagValid-Updater"]);
     } finally {
       fx.cleanup();
     }
@@ -313,11 +568,14 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
 
       const httpsHeaders = { "X-Forwarded-Proto": "https" };
 
-      // Health exposes installed hub_commit_sha
+      // Replacing a directory must not make an old process claim the next build.
+      writeFileSync(fx.buildFilePath, JSON.stringify({ commit_sha: "f".repeat(40), branch: "master" }));
       const healthRes = await fetch(`${base}/api/health`, { headers: httpsHeaders });
       assert.equal(healthRes.status, 200);
-      const healthBody = (await healthRes.json()) as { hub_commit_sha: string | null };
+      const healthBody = (await healthRes.json()) as { hub_commit_sha: string | null; hub_built_at: string | null };
       assert.equal(healthBody.hub_commit_sha, shaInstalled);
+      assert.equal(healthBody.hub_built_at, "2026-12-08T09:30:00.000Z");
+      writeFileSync(fx.buildFilePath, JSON.stringify({ commit_sha: shaInstalled, branch: "master" }));
 
       // Unauthenticated -> 401
       const anonRes = await fetch(`${base}/api/admin/hub-update/status`, { headers: httpsHeaders });
@@ -386,7 +644,9 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
   });
 
   it("prevents infinite retry loops when an active updater run goes stale/timed-out while still allowing manual retry or newer commits", async () => {
-    let clockMs = Date.parse("2026-12-11T10:00:00.000Z");
+    const startedAt = "2026-12-11T09:00:00.000Z";
+    const staleAfterMs = 65 * 60 * 1000;
+    let clockMs = Date.parse(startedAt) + staleAfterMs - 1;
     const fx = createTestHubFixture({ nowMs: () => clockMs });
     try {
       const shaInstalled = "1".repeat(40);
@@ -421,14 +681,14 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       });
       fx.controller.updateSettings({ auto_update_enabled: true, auto_update_only_when_idle: true });
 
-      // Simulate Task Scheduler hard-killing the updater while state='building'
+      // The scheduler limits the entire job, even when it reached a new phase shortly before termination.
       writeFileSync(
         fx.statusFilePath,
         JSON.stringify({
-          state: "building",
+          state: "backing_up",
           triggered_by: "auto-updater",
-          started_at: "2026-12-11T09:10:00.000Z",
-          updated_at: "2026-12-11T09:15:00.000Z",
+          started_at: startedAt,
+          updated_at: "2026-12-11T09:47:00.000Z",
           finished_at: null,
           target_sha: shaStuck,
           failed_target_sha: null,
@@ -437,12 +697,17 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
         "utf8",
       );
 
-      // 45 minutes later (> 35 min STALE_ACTIVE_STATE_MS): must report failed, NOT idle!
+      // Keep the entire 60-minute task window plus its grace period free of duplicate starts.
+      assert.equal(fx.controller.getStatus().updater_state, "backing_up");
+      assert.deepEqual(await fx.controller.maybeAutoUpdate(), { triggered: false, reason: "in_progress" });
+      await assert.rejects(fx.controller.triggerUpdate("admin"), { code: "HUB_UPDATE_IN_PROGRESS" });
+
+      clockMs += 1; // Exactly 65 minutes from launch, even with a more recent phase change.
       const staleSnap = fx.controller.getStatus();
       assert.equal(staleSnap.in_progress, false);
       assert.equal(staleSnap.updater_state, "failed");
       assert.equal(staleSnap.last_failed_target_sha, shaStuck);
-      assert.match(staleSnap.last_error ?? "", /building/);
+      assert.match(staleSnap.last_error ?? "", /backing_up/);
 
       // Auto-updater must persist failed state and refuse to retry-loop the same SHA
       const auto1 = await fx.controller.maybeAutoUpdate();
@@ -461,7 +726,7 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       assert.equal(fx.triggeredTasks.length, 1);
 
       // Advance clock past stale window again, then land a NEW commit -> auto-update triggers
-      clockMs += 40 * 60 * 1000;
+      clockMs += staleAfterMs;
       fx.store.upsertRemoteRef({
         ref_name: "master",
         ref_kind: "branch",
@@ -482,9 +747,8 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       assert.equal(autoNext.triggered, true);
       assert.equal(fx.triggeredTasks.length, 2);
 
-      // If a stale active record matches the ALREADY-installed commit (manual install-hub.ps1 ran),
-      // report succeeded without a false failure error.
-      clockMs += 40 * 60 * 1000;
+      // The app stamp can be written before either readiness probe. It is not a success receipt.
+      clockMs += staleAfterMs;
       writeFileSync(
         fx.buildFilePath,
         JSON.stringify({
@@ -496,14 +760,21 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
         "utf8",
       );
       const recoveredSnap = fx.controller.getStatus();
-      assert.equal(recoveredSnap.updater_state, "succeeded");
-      assert.equal(recoveredSnap.last_error, null);
+      assert.equal(recoveredSnap.updater_state, "failed");
+      assert.equal(recoveredSnap.last_failed_target_sha, shaNext);
+      assert.match(recoveredSnap.last_error ?? "", /HTTPS/);
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
+      const persistedFailure = JSON.parse(readFileSync(fx.statusFilePath, "utf8"));
+      assert.equal(persistedFailure.state, "failed");
+      assert.equal(persistedFailure.failed_target_sha, shaNext);
+      assert.equal((await fx.controller.triggerUpdate("admin")).updater_state, "queued");
+      assert.equal(fx.triggeredTasks.length, 3);
     } finally {
       fx.cleanup();
     }
   });
 
-  it("extracts and executes the Windows update-hub.ps1 SQLite VACUUM INTO helper cleanly via node:sqlite", () => {
+  it("publishes a standalone Windows Hub backup with committed WAL data and rejects missing inputs", () => {
     const hereDir = path.dirname(fileURLToPath(import.meta.url));
     const ps1Path = path.resolve(hereDir, "../../../deploy/windows/update-hub.ps1");
     const ps1Source = readFileSync(ps1Path, "utf8");
@@ -526,15 +797,31 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       store.close();
 
       writeFileSync(scriptPath, hereStringMatch[1], "utf8");
-      execFileSync(process.execPath, ["--no-warnings", scriptPath, srcDbPath, dstDbPath], {
-        stdio: "pipe",
-      });
-
+      const backup = (src: string, dst: string) =>
+        execFileSync(process.execPath, ["--no-warnings", scriptPath, src, dst], { stdio: "pipe" });
+      const missing = path.join(dir, "missing.sqlite");
+      assert.throws(() => backup(missing, dstDbPath));
+      assert.equal(existsSync(missing), false);
+      assert.equal(existsSync(dstDbPath), false);
+      const writer = new DatabaseSync(srcDbPath);
+      try {
+        writer.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
+        writer.exec("CREATE TABLE probe(value TEXT); INSERT INTO probe VALUES ('committed')");
+        writer.exec("BEGIN; INSERT INTO probe VALUES ('pending')");
+        backup(srcDbPath, dstDbPath);
+        writer.exec("COMMIT");
+        assert.throws(() => backup(srcDbPath, dstDbPath));
+      } finally {
+        writer.close();
+      }
       assert.equal(existsSync(dstDbPath), true);
+      assert.equal(existsSync(dstDbPath + "-wal"), false);
+      assert.equal(existsSync(dstDbPath + "-journal"), false);
       const verifyDb = new DatabaseSync(dstDbPath);
       try {
         const integrity = verifyDb.prepare("PRAGMA integrity_check").get() as { integrity_check: string };
         assert.equal(integrity.integrity_check, "ok");
+        assert.deepEqual(verifyDb.prepare("SELECT value FROM probe").all().map(row => row.value), ["committed"]);
       } finally {
         verifyDb.close();
       }
@@ -543,7 +830,19 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
     }
   });
 
-  it("prevents Caddy from locking app/ CWD and enforces swap retry + failure restart recovery in Windows Hub scripts", () => {
+  it("gives only the Windows updater an hour and keeps backup and firewall tasks at 30 minutes", () => {
+    const installer = readFileSync(new URL("../../../deploy/windows/install-hub.ps1", import.meta.url), "utf8");
+    const lines = installer.replace(/`\r?\n\s*/g, " ").split(/\r?\n/);
+    for (const [name, minutes] of [["Updater", 60], ["Backup", 30], ["WSL-Firewall", 30]] as const) {
+      const registration = lines.find(line => line.startsWith(`Register-ScheduledTask -TaskName "FullMagValid-${name}"`));
+      const settings = registration?.match(/-Settings (\$\w+)/)?.[1];
+      assert.ok(settings, `missing settings for ${name}`);
+      const declaration = lines.find(line => line.startsWith(`${settings} = New-ScheduledTaskSettingsSet `));
+      assert.ok(declaration?.includes(`-ExecutionTimeLimit (New-TimeSpan -Minutes ${minutes})`), name);
+    }
+  });
+
+  it("keeps Caddy outside app/ and wires the Windows Hub switch into the updater", () => {
     const hereDir = path.dirname(fileURLToPath(import.meta.url));
     const installPs1 = readFileSync(path.resolve(hereDir, "../../../deploy/windows/install-hub.ps1"), "utf8");
     const updatePs1 = readFileSync(path.resolve(hereDir, "../../../deploy/windows/update-hub.ps1"), "utf8");
@@ -554,27 +853,11 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
     assert.match(caddyStartLine, /-WorkingDirectory\s+'\$dataRootEsc'/);
     assert.doesNotMatch(caddyStartLine, /-WorkingDirectory\s+'\$appDirEsc'/);
 
-    // update-hub.ps1 must self-heal legacy run-caddy.ps1 pointing at app/, wait for stopped server processes,
-    // retry transient NTFS directory-swap locks, and always restart FullMagValid-Server in catch on failure.
+    // Actual swaps and failure recovery are exercised in Windows PowerShell by test-update.ps1.
     assert.match(updatePs1, /function\s+Repair-CaddyWorkingDirectory\b/);
     assert.match(updatePs1, /function\s+Invoke-DirectorySwapOpWithRetry\b/);
     assert.match(updatePs1, /Wait-Process\b/);
     assert.match(updatePs1, /run-server\.ps1/);
-    assert.match(updatePs1, /\$script:ServerStoppedForSwap\s*=\s*\$true/);
-
-    const finallyIdx = updatePs1.lastIndexOf("\n} finally {");
-    const catchIdx = updatePs1.lastIndexOf("\n} catch {", finallyIdx);
-    assert.ok(catchIdx > 0 && finallyIdx > catchIdx, "expected top-level try/catch/finally structure in update-hub.ps1");
-    const catchBlock = updatePs1.slice(catchIdx, finallyIdx);
-    assert.match(
-      catchBlock,
-      /Start-ScheduledTask\s+-TaskName\s+"FullMagValid-Server"/,
-      "catch block must restart FullMagValid-Server if swap failed after stopping it (prevents HTTP 502 outage)",
-    );
-    assert.match(
-      catchBlock,
-      /\$script:SwappedPrevDir/,
-      "catch block must restore app-prev back to app if Move-Item app-next failed mid-swap",
-    );
+    assert.match(updatePs1, /Switch-HubBuild\s+-RootPath\s+\$DataRoot/);
   });
 });

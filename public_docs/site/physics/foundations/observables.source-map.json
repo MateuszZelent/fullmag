@@ -1,10 +1,10 @@
 {
   "document": {
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a",
-    "reviewed_at": "2026-11-26",
+    "reviewed_revision": "eba164348cbbba34bd65b6484a5f83444b19bffc",
+    "reviewed_at": "2026-12-12",
     "path": "public_docs/site/physics/foundations/observables.md",
     "title": "Observable contracts",
-    "scope": "field and scalar observables, canonical 56-entry quantity catalog, planar monitors, sampling, materialisation, and reductions"
+    "scope": "field and scalar observables, canonical 83-entry quantity catalog, planar monitors, sampling, materialisation, and reductions"
   },
   "backend_matrix": [
     {"solver": "FDM", "device": "CPU", "status": "reference", "reason": "Host cell-field, energy-density, and scalar reduction reference lane."},
@@ -18,7 +18,7 @@
     {"id": "observables-python-field", "path": "packages/fullmag-py/src/fullmag/model/study.py", "symbol": "class FieldAutosave", "responsibility": "Field output cadence and field-name validation."},
     {"id": "observables-python-planar", "path": "packages/fullmag-py/src/fullmag/model/planar_monitor.py", "symbol": "class PlanarMonitor", "responsibility": "2D planar monitor target, frame, and sampling operator contract."},
     {"id": "observables-planner", "path": "crates/fullmag-plan/src/validate.rs", "symbol": "validate_executable_outputs", "responsibility": "Fail-closed output legality and interaction prerequisites."},
-    {"id": "observables-quantity-catalog", "path": "crates/fullmag-quantities/src/catalog.rs", "symbol": "quantity_catalog", "responsibility": "Canonical 56-entry QuantityId metadata and tensor descriptor catalog."},
+    {"id": "observables-quantity-catalog", "path": "crates/fullmag-quantities/src/catalog.rs", "symbol": "quantity_catalog", "responsibility": "Canonical 83-entry QuantityId metadata and tensor descriptor catalog."},
     {"id": "observables-quantity-registry", "path": "crates/fullmag-quantities/src/registry.rs", "symbol": "evaluate_by_name", "responsibility": "Named quantity lookup and evaluation dispatch."},
     {"id": "observables-fem-state", "path": "backends/fem/cpu/mfem/runtime/state_io.cpp", "symbol": "context_copy_field_f64", "responsibility": "FEM observable field extraction and packed GPU transfer accounting."}
   ],

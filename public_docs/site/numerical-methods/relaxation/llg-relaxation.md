@@ -15,11 +15,10 @@ source_of_truth: /physics/foundations/llg-equation, /physics/foundations/microma
 (numerical-methods-relaxation-llg-problem-statement)=
 ## Scope and purpose
 
-This page documents the overdamped Landau–Lifshitz–Gilbert relaxation stage (`llg_overdamped`),
-its accepted-step integrators, its history-aware adaptive error controller, and its independent
-accepted-state equilibrium stop contract. `llg_overdamped` reuses the LLG right-hand-side and
-time-integration pipeline while disabling precession; its stage relaxation coordinate controls
-convergence and is not carried into a subsequent `run` stage.
+`llg_overdamped` finds an equilibrium by evolving the damping-only LLG equation. This page explains
+its fixed and adaptive integrators, accepted-step error control and equilibrium stopping test. The
+stage's relaxation coordinate is separate from physical time and is not carried into a later `run`
+stage.
 
 (numerical-methods-relaxation-llg-governing-equations)=
 ## Scientific and numerical model

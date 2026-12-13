@@ -1,0 +1,199 @@
+{
+  "document": {
+    "path": "public_docs/site/numerical-methods/frequency-domain/nonlinear-frequency-response.md",
+    "reviewed_revision": "eba164348cbbba34bd65b6484a5f83444b19bffc",
+    "source_of_truth": "docs/physics/0843-driven-nonlinear-frequency-response-frc.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "implemented"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "The planner requires FEM CPU."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "No FDM driven-orbit plan exists."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "No FDM driven-orbit plan exists."
+    }
+  ],
+  "sources": [
+    {
+      "id": "stage",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_nonlinear_frequency_response",
+      "responsibility": "Builds the public driven-orbit study stage."
+    },
+    {
+      "id": "model",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class NonlinearFrequencyResponse",
+      "responsibility": "Validates and serializes the driven orbit parameters."
+    },
+    {
+      "id": "solver",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp",
+      "symbol": "correct_driven_orbit_palc",
+      "responsibility": "Corrects the periodic response orbit using the native FEM field evaluator."
+    }
+  ],
+  "symbols": [
+    {
+      "id": "m",
+      "latex": "$\\mathbf m$",
+      "meaning": "Reduced magnetization",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "t",
+      "latex": "$t$",
+      "meaning": "Time",
+      "si_unit": "$\\mathrm{s}$"
+    },
+    {
+      "id": "gamma0",
+      "latex": "$\\gamma_0$",
+      "meaning": "Gyromagnetic factor for an effective field in A/m",
+      "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"
+    },
+    {
+      "id": "alpha",
+      "latex": "$\\alpha$",
+      "meaning": "Gilbert damping",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "Heff",
+      "latex": "$\\mathbf H_{\\mathrm{eff}}$",
+      "meaning": "Effective field including the applied RF field",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "Hstatic",
+      "latex": "$\\mathbf H_{\\mathrm{static}}$",
+      "meaning": "Static effective-field contribution",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "hc",
+      "latex": "$\\mathbf h_c$",
+      "meaning": "Cosine RF-field amplitude",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "hs",
+      "latex": "$\\mathbf h_s$",
+      "meaning": "Sine RF-field amplitude",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "f",
+      "latex": "$f$",
+      "meaning": "RF drive frequency",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "varphi",
+      "latex": "$\\varphi$",
+      "meaning": "RF phase",
+      "si_unit": "$\\mathrm{rad}$"
+    }
+  ],
+  "equations": [
+    {
+      "id": "nonlinear-frc-llg",
+      "symbols": [
+        "m",
+        "t",
+        "gamma0",
+        "alpha",
+        "Heff",
+        "Hstatic",
+        "hc",
+        "hs",
+        "f",
+        "varphi"
+      ],
+      "sources": [
+        "model",
+        "solver"
+      ]
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "`frequency_start_hz`",
+        "type": "`float`",
+        "default": "required",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "Finite and positive. endpoints must differ after conversion to angular frequency",
+        "meaning": "First frequency endpoint for continuation",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.driven_response.frequency_start_hz`"
+      },
+      {
+        "python": "`frequency_stop_hz`",
+        "type": "`float`",
+        "default": "required",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "Finite and positive. endpoints may descend",
+        "meaning": "Last frequency endpoint for continuation",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.driven_response.frequency_stop_hz`"
+      },
+      {
+        "python": "`harmonics`",
+        "type": "`int`",
+        "default": "`5`",
+        "si_unit": "$1$",
+        "validation": "Integer $\\ge1$",
+        "meaning": "Fourier harmonics retained for the driven response",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.harmonics`"
+      },
+      {
+        "python": "`phase_samples`",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "If set, integer $\\ge4K+1$",
+        "meaning": "Phase samples used to project the driven response",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.phase_samples`"
+      },
+      {
+        "python": "`validation_samples`",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "If set, at least twice the projection count plus one",
+        "meaning": "Independent phase samples for residual validation",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.validation_samples`"
+      },
+      {
+        "python": "`llg_residual_rtol`",
+        "type": "`float`",
+        "default": "`1e-8`",
+        "si_unit": "$1$",
+        "validation": "Finite and $0<r<1$",
+        "meaning": "Relative tolerance for the full LLG residual",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.llg_residual_rtol`"
+      }
+    ]
+  }
+}

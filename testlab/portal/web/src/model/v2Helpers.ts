@@ -2,6 +2,8 @@ import type {
   EvidenceTier,
   ExecutionLane,
   ProductArea,
+  QualificationStatus,
+  RegressionMatrixRow,
   ProvisionerCheckoutInfo,
   ScenarioFreshnessRecord,
   ScenarioFreshnessStatus,
@@ -49,6 +51,50 @@ export interface TargetRevisionApiFields {
   readonly target_dirty: boolean;
   readonly requested_lane: ExecutionLane | null;
   readonly force_rerun: boolean;
+}
+
+export function qualificationLabel(status: QualificationStatus): string {
+  switch (status) {
+    case "qualified":
+      return "Zakwalifikowana";
+    case "pending_verification":
+      return "Do weryfikacji";
+    case "rejected":
+      return "Odrzucona";
+    default:
+      return "Szkic";
+  }
+}
+
+export function formatCompactRevisionLabel(
+  rev: TargetRevisionSelection | undefined,
+  masterSha?: string | null,
+): string {
+  if (!rev || rev.kind === "latest_remote_master") {
+    const sha = masterSha?.slice(0, 8);
+    return sha ? `origin/master@${sha}` : "origin/master";
+  }
+  if (rev.kind === "branch") {
+    return rev.refName.trim() || "Brak gałęzi";
+  }
+  if (rev.kind === "commit_sha") {
+    return rev.commitSha ? `SHA ${rev.commitSha.trim().slice(0, 8)}` : "SHA (brak)";
+  }
+  return [rev.nodeId, rev.checkoutId].filter(Boolean).join(" · ") || "Kopia robocza";
+}
+
+export function targetRevisionIssue(selection: TargetRevisionSelection, checkouts: readonly ProvisionerCheckoutInfo[]) {
+  if (selection.kind === "commit_sha" && !isValidCommitSha(selection.commitSha)) {
+    return "Wskaż pełny identyfikator commita (40 znaków).";
+  }
+  if (selection.kind === "branch" && !selection.refName.trim()) {
+    return "Wpisz nazwę gałęzi albo wybierz ją z listy.";
+  }
+  if (selection.kind === "worktree" && !checkouts.some(c =>
+    c.checkout_id === selection.checkoutId && (c.node_id ?? "") === selection.nodeId)) {
+    return "Wybrana kopia robocza jest niedostępna. Sprawdź stację i źródła w ustawieniach celu.";
+  }
+  return null;
 }
 
 export function buildTargetRevisionPayload(
@@ -99,7 +145,7 @@ export function buildTargetRevisionPayload(
   const matchedCheckout = checkouts.find(
     (c) =>
       c.checkout_id === selection.checkoutId &&
-      (!selection.nodeId || c.node_id === selection.nodeId),
+      (c.node_id ?? "") === selection.nodeId,
   );
   return {
     target_ref_kind: "worktree",
@@ -220,6 +266,24 @@ export function summarizeFreshnessCounts(
   };
 }
 
+export function matrixSummaryFromCatalog(counts: FreshnessSummaryCounts | null) {
+  return counts && {
+    total_scenarios: counts.total,
+    current_count: counts.current,
+    needs_rerun_count: counts.needs_rerun,
+    stale_unrelated_count: counts.stale_unrelated,
+    never_run_count: counts.never_run,
+    unknown_count: counts.unknown,
+  };
+}
+
+export function selectMatrixReruns(rows: readonly RegressionMatrixRow[], includeNeverRun: boolean): string[] {
+  return rows
+    .filter(row => row.freshness?.status === "needs_rerun" ||
+      (includeNeverRun && row.freshness?.status === "never_run"))
+    .map(row => row.scenario_id);
+}
+
 export interface ScenarioV2Filter {
   readonly mode?: "solver_headless" | "ui" | "all";
   readonly q?: string;
@@ -229,25 +293,32 @@ export interface ScenarioV2Filter {
   readonly onlyImpacted?: boolean;
 }
 
+export function normalizeSearch(text: string) {
+  return text.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").replaceAll("ł", "l").trim();
+}
+
+export function searchTerms(query: string) {
+  const tokens = normalizeSearch(query).split(/\s+/).filter(Boolean);
+  return (fields: string) => {
+    if (!tokens.length) return true;
+    const value = normalizeSearch(fields);
+    return tokens.every(token => value.includes(token));
+  };
+}
+
 export function filterScenariosV2(
   scenarios: readonly ScenarioRecord[],
   filter: ScenarioV2Filter,
 ): ScenarioRecord[] {
-  const query = (filter.q ?? "").trim().toLowerCase();
+  const matches = searchTerms(filter.q ?? "");
   return scenarios.filter((s) => {
     if (filter.mode && filter.mode !== "all" && s.mode !== filter.mode) return false;
     if (filter.testLevel && s.test_level !== filter.testLevel) return false;
     if (filter.productArea && s.product_area !== filter.productArea) return false;
     if (filter.purpose && !(s.purposes ?? []).includes(filter.purpose)) return false;
     if (filter.onlyImpacted && s.freshness?.status !== "needs_rerun") return false;
-    if (!query) return true;
-    return (
-      s.scenario_id.toLowerCase().includes(query) ||
-      s.title.toLowerCase().includes(query) ||
-      s.goal.toLowerCase().includes(query) ||
-      (s.product_area ?? "").toLowerCase().includes(query) ||
-      (s.test_level ?? "").toLowerCase().includes(query)
-    );
+    return matches([s.scenario_id, s.title, s.goal, s.product_area, productAreaLabel(s.product_area),
+      s.test_level, testLevelLabel(s.test_level), s.study_family, s.source_kind].join(" "));
   });
 }
 

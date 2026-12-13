@@ -15,11 +15,9 @@ source_of_truth: /physics/foundations/micromagnetic-energy, /physics/foundations
 (numerical-methods-relaxation-ncg-problem-statement)=
 ## Scope and purpose
 
-This page documents the nonlinear conjugate-gradient direct minimizer (`nonlinear_cg`) for
-normalized magnetization on $(\mathbb S^2)^N$, including tangent-plane transport, Polak–Ribière+
-conjugate direction updates, normalized sphere retraction, periodic restarts, Armijo backtracking,
-and accepted-state completion semantics. `nonlinear_cg` has no damping parameter, RK solver,
-adaptive timestep, or physical-time coordinate.
+`nonlinear_cg` minimizes energy while keeping each magnetization vector on the unit sphere. It uses
+Polak–Ribière+ search directions, tangent-plane transport, sphere retraction and Armijo backtracking.
+It has no damping parameter, time integrator or physical-time coordinate.
 
 (numerical-methods-relaxation-ncg-governing-equations)=
 ## Scientific and numerical model

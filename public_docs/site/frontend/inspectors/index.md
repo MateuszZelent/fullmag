@@ -9,15 +9,9 @@ owner: fullmag-public-docs
 (public-docs-frontend-inspectors-root)=
 # Semantic Inspectors
 
-Every selection in the Explorer, 3D Viewport, 2D Field Map, or Results Navigator routes through
-`resolveInspectorPanel` (`inspectorRegistry.tsx`) and `inspectorRouteCatalog.tsx`
-(`apps/control-room/src/modules/inspector/`) to one of **175 canonical routes** composed across
-four domain registries (`MAGNETIC_TEXTURE_ROUTES`, `MODEL_PHYSICS_ROUTES` — 36 physics routes,
-`MESH_ANTENNA_ROUTES`, and `STUDY_RESULTS_START_ROUTES`, plus `FALLBACK_INSPECTOR_ROUTE`). Rather
-than building one
-generic key-value property grid, each declarative spec (`inspectors/*Spec.tsx` rendered via
-`InspectorTemplate` and `PropertyRow`) exposes typed controls, unit-aware SI inputs, lane-filtered
-validation, and explicit save transactions.
+Selecting an object, stage, mesh, or result opens its matching inspector. Inspectors use typed
+controls, SI-aware inputs, and validation for the selected resource. Some changes are drafts that
+you apply or revert. View settings can update immediately, and result inspectors are read-only.
 
 ```{image} /_static/images/ui/inspector-panel-draft.png
 :alt: Staged Geometry inspector showing STATE modified badge, SI Size X edit, active Revert and Apply buttons, and Draft ready to apply footer
@@ -25,22 +19,20 @@ validation, and explicit save transactions.
 :width: 100%
 ```
 
-## Edit Modes and Draft Isolation
+## When changes take effect
 
-Panels register with `InspectorEditSession` (`InspectorEditSession.tsx`) under one of three modes:
+- **Drafts.** Press **Apply** (`Ctrl+Shift+Enter`) to save your edits or
+  **Revert** to discard them. If Python changed the same object, check
+  the new values before applying again.
+- **View settings.** Camera and display options update the viewport as
+  you edit them.
+- **Commands.** Building a mesh or running a stage starts a separate job.
+  Follow it in **Jobs**.
 
-- **`staged`**: Edits remain local inside panel/draft stores until explicitly committed with **Apply** (`Ctrl+Shift+Enter`) or discarded with **Revert** (`session.reset`). Applying runs through `runAuthoringMutationWithHistory` with optimistic `scene_revision` concurrency guards (`reconcileObjectEditAck`, rebase-on-unchanged-object) so out-of-date drafts never silently overwrite background changes from live Python scripts.
-- **`liveViewport`**: Display and camera settings patch `visualization/state` immediately while preserving **Revert** recovery.
-- **`immediate`**: Read-only inspection and discrete button actions (such as stage commands or mesh builds) run immediately without staged Apply/Revert state.
+See {doc}`/frontend/capability-register` for the settings available in
+the browser and those that require Python.
 
-Across all three modes, `inspectorRouteCatalog.tsx` maps every `SelectionKind` (`object`, `material`,
-`region`, `physics`, `coupling`, `frozen-spins`, `antenna`, `current-transport`, `spin-transport`,
-`spin-interface`, `study`, `study-stage`, `planar-monitor`, `frequency-domain-*`, `mode-visualization`,
-`runtime-*`, `job`, `diagnostic`) to its owner panel, and `InspectorShell` queries
-`inspectorActionState` from `InspectorEditSession` to drive **Apply** and **Reset**. Parameters not
-exposed in a dedicated inspector remain `Python-only` (see {doc}`/frontend/capability-register`).
-
-## Semantic Inspector Families
+## Choose an inspector
 
 ```{toctree}
 :maxdepth: 1

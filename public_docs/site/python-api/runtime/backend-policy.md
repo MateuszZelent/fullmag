@@ -11,19 +11,18 @@ owner: fullmag-public-docs
 
 (python-api-runtime-backend-policy-problem-statement)=
 ## Contract
-Backend policy defines the typed enums and structured resource/profile models governing solver
-family, device target, execution mode, floating-point precision, FDM mixed-precision policy
-(`FdmPrecisionPolicy`), independent-work admission (`ParallelExecutionPolicy`), layered execution
-profiles (`ExecutionProfile`, `ExecutionOverrides`, `ExecutionRequestLayer`), and hardware resource
-requests (`ComputeResources`, `ComputeTarget`, `CpuResources`, `GpuResources`, `MemoryReservation`,
-`DistributedResources`, and `*ResourceOverrides`).
 
-For solver-level performance implications, mixed-precision tradeoffs, and GPU acceleration
-benchmarks, see {ref}`numerical-methods-performance`.
+Set the solver family, device, precision and execution mode for a run.
+Use `ExecutionProfile` to reuse settings and `ComputeResources` to request
+CPU, GPU and memory resources. See {ref}`numerical-methods-performance`
+for measurements on specific hardware.
 
 (python-api-runtime-backend-policy-governing-equations)=
 ## Governing equations
-No physical equation is owned here.
+
+Precision policies affect how the solver stores values and accumulates
+reductions. Compare numerical results at the same precision when testing
+the effect of a different backend.
 
 (python-api-runtime-backend-policy-symbols-and-si-units)=
 ## Symbols and SI units
@@ -83,7 +82,7 @@ reusable execution defaults from per-study, per-step, and CLI overrides:
 - `extended` — permits documented transitional or compatibility lanes as resolved by the planner.
 - `hybrid` — spans backend families and therefore requires `backend_target=hybrid`.
 
-### Complete stage-first example
+### Example
 
 ```python
 # %% Backend policy, FDM precision policy, and execution profile authoring
@@ -137,11 +136,12 @@ Policy enum values serialize as their lowercase strings inside `backend_policy`,
 (python-api-runtime-backend-policy-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-Requested intent is the value authored by Python and preserved in `ProblemIR`; resolved execution is the planner or realization result. Validation errors identify the violated domain rule, and unsupported combinations are rejected explicitly rather than silently substituted.
-
-Requested policy is preserved verbatim. Resolution is reported independently. Invalid identifiers,
-hybrid/non-hybrid mismatches, `fdm_precision_policy` / `execution_precision` conflicts, and
-`parallel_execution.mode="adaptive"` outside FEM CPU fail immediately.
+| Check | What to look for |
+|---|---|
+| Requested intent | The profile and overrides for engine, mode, resources and precision. |
+| Resolved execution | Inspect the plan for the selected device and precision. |
+| Validation errors | Check enum values and use matching hybrid mode and backend. Keep the two FDM precision settings consistent. |
+| Unsupported combinations | Adaptive parallel execution requires FEM on CPU. |
 
 (python-api-runtime-backend-policy-discrete-realization)=
 ## Discrete realization
@@ -174,11 +174,12 @@ authoritative.
 
 (python-api-runtime-backend-policy-scientific-bibliography)=
 ## Scientific bibliography
-No physical model is introduced.
+See {doc}`../../numerical-methods/index` for references on the solvers.
 
 ## Control Room support
 
-Status: Runtime and provenance data are inspection-only; they are not standalone authoring controls.
+Open **Diagnostics** to review execution details. To change the settings for a future run,
+use **Study → Execution**.
 
 | Python/API surface | Control Room path | Status | Transaction |
 |---|---|---|---|

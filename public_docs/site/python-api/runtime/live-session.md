@@ -12,17 +12,17 @@ owner: fullmag-public-docs
 (python-api-runtime-live-session-problem-statement)=
 ## Contract
 
-`fm.connect()` turns a plain Python process—an interactive interpreter, a standalone script, or a
-Jupyter notebook—into a live client of a running FullMag instance. Once connected, every DSL call
-that modifies the scene commits an incremental transaction to the active server session, and
-`fm.relax()`, `fm.run()`, and `fm.run_until(...)` execute as live runtime commands while Control Room
-visualizes the evolving geometry, scalar time series, and field maps in real time.
+Use `fm.connect()` in a Python shell, script or notebook to edit a
+study while you watch it in Control Room. Call `fm.relax()` or `fm.run()`
+to compute, then read the result with `fm.field()` or `fm.table()`.
 
-When `$FULLMAG_URL` is exported in the environment, the first live-synced DSL call automatically
-attaches once per Python context without an explicit `fm.connect()` call. Without a connection, the
-same vocabulary retains its standard `eager` batch behavior, and `fullmag script.py` captures it
-deterministically into `ProblemIR`. Calling `fm.disconnect()` closes the live session attachment and
-restores ordinary eager DSL semantics in the current Python process.
+By default, the client attaches to the current session or creates one
+if needed. **`new_session=True` replaces the current session.** Save any
+work you want to keep first. To try the examples, use an empty instance.
+
+When `FULLMAG_URL` is set, the first live operation can connect
+automatically. Use `fm.disconnect()` to detach from the session.
+See {doc}`../../getting-started/interactive-python` for a short example.
 
 ```{image} /_static/images/ui/start-screen-python-live-connect.png
 :alt: Control Room Start Screen surfacing an active Python live session created via fm.connect() under Active simulations
@@ -33,10 +33,9 @@ restores ordinary eager DSL semantics in the current Python process.
 (python-api-runtime-live-session-governing-equations)=
 ## Governing equations
 
-This page introduces no physical equation; it defines the transport, synchronization, presence, and
-command execution contract for driving a live session. Continuing magnetization from one executed
-command to the next reuses the previous command's final state when the spatial discretization is
-unchanged; it adds no PDE or energy term.
+With the same grid or mesh, each new relaxation or time interval starts
+from the preceding command's final magnetization. Changing the field
+between intervals lets you measure how the magnet responds to a step.
 
 (python-api-runtime-live-session-symbols-and-si-units)=
 ## Symbols and SI units
@@ -96,7 +95,7 @@ plotting in `fullmag.live.jupyter`.
 | `fm.run_until.chunk_time` | `float` | `required` | $\mathrm{s}$ | `chunk_time > 0`; one guard of `max_time`/`max_chunks` | Run in chunks until the predicate holds | FEM/FDM CPU/GPU | `study.stages` run stage |
 | `fm.stop` | runtime command | — | $1$ | live session required | Submit session stop command (`fm.pause`, `fm.resume`, `fm.skip` follow the same command channel) | `stop` supported across modes; `pause` and `skip` rejected in Docker accepted mode | none (command) |
 | `fm.field.quantity_id` | `str` | `required` | field SI unit | quantity id of the session catalog | Fetch FMVP binary field vector (`.to_numpy()`, `.as_grid()`, `.as_complex()`) | FEM/FDM CPU/GPU | none (read) |
-| `fm.table.table_id` | `str` | `required` | table column SI units | valid table id (`scalars` default) | Fetch FMTB binary rows (`.to_numpy()`, `.column()`, `.to_pandas()`) | FEM/FDM CPU/GPU | none (read) |
+| `fm.table.table_id` | `str` | `required` | table column SI units | use `default` for the session table | Fetch FMTB binary rows (`.to_numpy()`, `.column()`, `.to_pandas()`) | FEM/FDM CPU/GPU | none (read) |
 | `fm.on.event_type` | `str` | `required` | $1$ | live session with `events=True` | Subscribe to WebSocket `LiveEvent` stream (`scalar.sample`, `resource.batch_changed`, `*`) | FEM/FDM CPU/GPU | none (stream) |
 | `fm.export_script` | function | — | $1$ | live session required | Sync and render canonical editable Python script from the server model | FEM/FDM CPU/GPU | round-trip script |
 | `fm.sweep.groups` | `Sequence[str]` | `required` | $1$ | distinct group URLs; equal-length parameter lists | Run sweep points across several DEV groups | FEM/FDM CPU/GPU | one session per group |
@@ -104,9 +103,13 @@ plotting in `fullmag.live.jupyter`.
 
 ### Full signature notes
 
-- `fm.connect(url=None, *, new_session=False, backend=None, token=None, timeout=30.0, retry_budget_s=60.0, command_timeout=None, source_path=None, events=True) -> LiveSession`:
+- `fm.connect(url=None, *, new_session=False, backend=None, device=None, precision=None, gpu=None, gpu_policy="auto", gpu_allocation="on_compute", token=None, timeout=30.0, retry_budget_s=60.0, command_timeout=None, source_path=None, events=True) -> LiveSession`:
   - `backend`: `"fdm"` or `"fem"` when starting or replacing a session (defaults to the local world's configured backend or `"fdm"`).
-  - `token`: optional bearer token (falls back to `$FULLMAG_TOKEN`).
+  - When creating a session, `device` and `precision` set the initial device and precision.
+    Use `gpu` and `gpu_policy` to specify GPU selection. By default the session requests
+    the GPU at compute time. `gpu_allocation="session_reserved"` requests an exclusive
+    reservation immediately.
+  - `token` is an optional bearer token (falls back to `$FULLMAG_TOKEN`).
   - `timeout` / `command_timeout`: HTTP request timeout and command completion wait bound (when unset, long relax/run commands wait cleanly without timing out early).
   - `source_path`: explicit script path whose filename is published as the presence heartbeat label.
   - Session reuse vs. replacement: attaches to the active non-terminal session if present; replaces automatically if the session is in a terminal state (`stopping`, `stopped`, `cancelled`, `failed`, `completed`, `closed`) or when `new_session=True`.
@@ -151,19 +154,20 @@ study.stages.add_relax(algorithm="llg_overdamped", dt=1e-13, tolT=1e-5, max_step
 study.stages.add_run(1e-9)
 ```
 
-### Complete live workflow (interactive transcript)
+### Try it in a Python shell
 
-In a live session, the same statements commit incrementally and each `fm.relax(...)`, `fm.run(...)`,
-or `fm.run_until(...)` resumes from the final magnetization of the preceding command. Because live
-transcripts require a running FullMag instance, they use `pycon` syntax:
+Use an empty instance on port 3197 for this example. The transaction
+applies a 20 mT field and changes the damping together. The run stops
+after a chunk when the most recent $m_x$ exceeds 0.99 or the time limit
+is reached.
 
 ```pycon
 >>> import fullmag as fm
 >>> session = fm.connect("http://127.0.0.1:3197", new_session=True)
->>> fm.engine("fdm")                       # commits on each DSL call
+>>> fm.engine("fdm")
 >>> fm.device("cpu", precision="double")
 >>> fm.cell(5e-9, 5e-9, 10e-9)
->>> fm.solver(fix_dt=1e-13)                # explicit timestep required for live stages
+>>> fm.solver(fix_dt=1e-13)
 >>> layer = fm.geometry(fm.Box(400e-9, 100e-9, 10e-9), name="layer")
 >>> layer.Ms, layer.Aex, layer.alpha = 800e3, 13e-12, 0.02
 >>> layer.m = fm.texture.uniform(1, 0.1, 0)
@@ -171,12 +175,12 @@ transcripts require a running FullMag instance, they use `pycon` syntax:
 >>> m_vec = fm.field("m").to_numpy()       # shape: (N_cells, 3)
 >>> m_grid = fm.field("m").as_grid()       # shape: (nz, ny, nx, 3)
 >>> sub = fm.on("scalar.sample", lambda ev: print(ev.data))
->>> with fm.transaction():                 # atomic multi-property delta
+>>> with fm.transaction():
 ...     fm.b_ext(0.02, 0.0, 0.0)
 ...     layer.alpha = 0.01
 >>> fm.run_until(lambda s: s.mx > 0.99, chunk_time=2e-11, max_time=5e-10)
->>> rows = fm.table("scalars", columns=("time", "mx", "my", "mz"))
->>> script_text = fm.export_script()       # reproducible stage-first script
+>>> rows = fm.table("default", columns=("t", "mx", "my", "mz"))
+>>> script_text = fm.export_script()
 >>> sub.cancel()
 >>> fm.disconnect()
 ```
@@ -189,12 +193,11 @@ transcripts require a running FullMag instance, they use `pycon` syntax:
 :width: 100%
 ```
 
-When running parameter sweeps (`fm.sweep(...)`) across multiple local DEV groups, Control Room's
-multi-instance tab strip (`/home` -> **Other instances on this computer** and session tabs) lets you
-monitor each port's live session concurrently. Inside an active workspace, **File -> Save canonical
-copy as...** exports the current session state as an editable stage-first Python script matching
-`fm.export_script()` (experimental `preview: true` ribbon tabs such as **Automation** are stripped from
-the active toolbar):
+For a sweep, give `fm.sweep(...)` the distinct instance URLs in `groups`.
+The function receives the parameters of one point as keyword arguments.
+Rebuild the model inside the function because the sweep resets it between
+points. Use **Home → Other instances on this computer** to follow each
+run. Choose **File → Save canonical copy as…** to export the current model.
 
 ```{image} /_static/images/ui/ribbon-tabs-automation-python.png
 :alt: Control Room File menu showing Save canonical copy as... for canonical Python script export while experimental preview ribbon tabs remain hidden
@@ -299,7 +302,7 @@ Contract suites `packages/fullmag-py/tests/test_live_dsl_mode.py`, `test_live_ev
 `test_live_sweep.py`, `test_live_client_core.py`, and `test_live_client_data.py` verify connection
 lifecycles, presence heartbeats and leaves, transaction planning and reconciliation, WebSocket cursor
 resume, FMVP/FMTB decoding, `run_until`, `sweep`, and `jupyter.monitor` against a stateful mock API and
-real WebSocket server. Reference live scripts live under `examples/live/01..05`. Live transport checks
+real WebSocket server. See the scripts in `examples/live/`. Live transport checks
 verify Python client behavior against the server API contract; physics accuracy and device parity are
 governed by the dedicated suites under {doc}`/validation/index`.
 
@@ -314,12 +317,13 @@ governed by the dedicated suites under {doc}`/validation/index`.
 (python-api-runtime-live-session-scientific-bibliography)=
 ## Scientific bibliography
 
-No independent physical equation is introduced by the live session protocol. Transport and binary payload
-contracts reference the server API and solver documentation directly.
+See {doc}`../../architecture/ui-architecture` for how the browser
+and the Python client exchange data with the solver.
 
 ## Control Room support
 
-Status: Control Room displays every scene revision, authored stage, run telemetry trace, and field output driven by `fm.connect()` in real time.
+Open **Home → Active simulations** to find a session created in Python.
+Select the study to follow its progress and view the published fields.
 
 | Python/API surface | Control Room path | Status | Transaction |
 |---|---|---|---|

@@ -31,9 +31,10 @@ import type {
   LiveFrameRecord,
   PortalStreamMessage,
   TelemetrySampleRow,
-  Verdict,
 } from "@testlab/contracts";
 import { testlabApi } from "../api/client";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
+import { queueStatus } from "../model/runQueue";
 
 export interface RunPipelineViewProps {
   readonly run: LabRunRecord;
@@ -41,25 +42,6 @@ export interface RunPipelineViewProps {
   readonly onRerun?: (run: LabRunRecord) => void;
   readonly rerunBusy?: boolean;
   readonly onRunUpdated: (run: LabRunRecord) => void;
-}
-
-function verdictLabel(verdict: Verdict | null): string {
-  switch (verdict) {
-    case "passed":
-      return "Zaliczony";
-    case "failed":
-      return "Niezaliczony";
-    case "incomplete":
-      return "Niekompletny";
-    case "timed_out":
-      return "Przekroczono czas";
-    case "infra_error":
-      return "Błąd środowiska";
-    case "cancelled":
-      return "Anulowano";
-    default:
-      return "W toku";
-  }
 }
 
 function formatDurationMs(ms: number | null | undefined): string {
@@ -155,6 +137,7 @@ function TelemetrySparkline({
 }
 
 export function RunPipelineView(props: RunPipelineViewProps) {
+  const readOnly = usePortalReadOnly();
   const [liveRun, setLiveRun] = useState<LabRunRecord>(props.run);
   const [logs, setLogs] = useState<AttemptLogEntry[]>([]);
   const [liveFrame, setLiveFrame] = useState<LiveFrameRecord | null>(null);
@@ -164,6 +147,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
   const [logSearch, setLogSearch] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
   const [copiedLogs, setCopiedLogs] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [reconcilingBusy, setReconcilingBusy] = useState(false);
   const [ghIssueBusy, setGhIssueBusy] = useState(false);
@@ -318,11 +302,10 @@ export function RunPipelineView(props: RunPipelineViewProps) {
     };
   }, [props.run.lab_run_id]);
 
-  // Auto-scroll log console when new lines arrive
+  // Follow output inside the console without pulling the whole page down.
   useEffect(() => {
-    if (autoScroll && logEndRef.current) {
-      logEndRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    }
+    const scroller = logEndRef.current?.parentElement;
+    if (autoScroll && scroller) scroller.scrollTop = scroller.scrollHeight;
   }, [logs.length, autoScroll]);
 
   // Load telemetry.jsonl once uploaded for inline CPU/RAM/GPU sparkline charts
@@ -442,6 +425,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
   };
 
   const handleCopyLogs = async () => {
+    setCopyFailed(false);
     const raw = filteredLogs
       .map((l) => `[${formatLogTime(l.created_at)}] [${l.stage_key}/${l.stream}] ${l.line}`)
       .join("\n");
@@ -451,7 +435,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedLogs(false), 1600);
     } catch {
-      // Ignore clipboard failure.
+      setCopyFailed(true);
     }
   };
 
@@ -490,6 +474,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
     }
   };
 
+  const runState = queueStatus(liveRun);
   const cancelable = liveRun.status === "queued" || liveRun.status === "running";
   const safeIssueUrl =
     liveRun.github_issue_url && liveRun.github_issue_url.startsWith("https://github.com/")
@@ -509,13 +494,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
           <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flexWrap: "wrap" }}>
             <span
               className={`tl-run-state-badge tl-run-state-badge--${
-                liveRun.verdict === "passed"
-                  ? "ok"
-                  : liveRun.verdict === "failed" || liveRun.verdict === "infra_error" || liveRun.verdict === "timed_out"
-                    ? "fail"
-                    : liveRun.verdict === "incomplete" || liveRun.status === "reconciling"
-                      ? "warn"
-                      : "running"
+                runState.tone === "danger" ? "fail" : runState.tone === "active" ? "running" : runState.tone
               }`}
               data-testid="pipeline-verdict-badge"
             >
@@ -529,16 +508,16 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                 <XCircle size={14} aria-hidden="true" />
               )}
               <span>
-                {isActive ? `W trakcie (${liveRun.status})` : verdictLabel(liveRun.verdict)}
+                {runState.label}
               </span>
             </span>
 
             <h2 className="tl-surface-card__title" style={{ margin: 0 }}>
-              {liveRun.scenario_id} <code style={{ fontSize: 12 }}>{liveRun.version_id}</code>
+              {liveRun.scenario_id} <code style={{ fontSize: 12 }}>{liveRun.version_id.split("@")[1]}</code>
             </h2>
 
             <span className={`tl-pill ${liveRun.mode === "solver_headless" ? "tl-pill--solver" : "tl-pill--ui"}`}>
-              {liveRun.mode === "solver_headless" ? "Solvery bez UI" : `UI · ${liveRun.ui_scope}`}
+              {liveRun.mode === "solver_headless" ? "Solver" : liveRun.ui_scope === "interface_and_solver" ? "Interfejs i solver" : "Interfejs"}
             </span>
 
             {liveRun.target_dirty ? (
@@ -547,7 +526,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                 title="Uruchomienie z lokalnymi niezatwierdzonymi zmianami — wynik nie zasila wspólnego cache commitów"
                 data-testid="pipeline-dirty-badge"
               >
-                DIRTY
+                Zmiany lokalne
               </span>
             ) : null}
 
@@ -568,17 +547,17 @@ export function RunPipelineView(props: RunPipelineViewProps) {
             {streamConnected ? (
               <span className="tl-live-dot-pill" data-testid="sse-live-indicator">
                 <span className="tl-live-dot" aria-hidden="true" />
-                <span>LIVE SSE</span>
+                <span>Na żywo</span>
               </span>
             ) : null}
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div className="tl-pipeline-actions">
             <span className="tl-pill tl-pill--mono" title="Czas trwania próby">
               <Clock size={12} aria-hidden="true" />
               {formatDurationMs(elapsedMs)}
             </span>
-            {cancelable ? (
+            {!readOnly && cancelable ? (
               <button
                 type="button"
                 className="fm-button fm-button--danger"
@@ -589,7 +568,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                 <span>Anuluj</span>
               </button>
             ) : null}
-            {!isActive && props.onRerun ? (
+            {!readOnly && !isActive && props.onRerun ? (
               <button
                 type="button"
                 className="fm-button fm-button--primary"
@@ -597,13 +576,13 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                 disabled={props.rerunBusy}
                 onClick={() => props.onRerun?.(liveRun)}
                 data-testid="pipeline-rerun-button"
-                title="Uruchom ponownie tę wersję scenariusza na tym samym środowisku i checkoucie"
+                title="Sprawdź wersję i ustawienia przed ponownym uruchomieniem"
               >
                 <RotateCcw size={13} aria-hidden="true" />
                 <span>{props.rerunBusy ? "Kolejkowanie..." : "Uruchom ponownie"}</span>
               </button>
             ) : null}
-            {canManualReportIssue ? (
+            {!readOnly && canManualReportIssue ? (
               <button
                 type="button"
                 className="fm-button fm-button--secondary"
@@ -623,7 +602,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                 </span>
               </button>
             ) : null}
-            {liveRun.status === "reconciling" ? (
+            {!readOnly && liveRun.status === "reconciling" ? (
               <button
                 type="button"
                 className="fm-button fm-button--primary"
@@ -640,7 +619,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
 
         <div className="tl-pipeline-meta-strip">
           <span>
-            RUN: <code>{liveRun.lab_run_id}</code>
+            ID <code>{liveRun.lab_run_id}</code>
           </span>
           <span>
             Próba: <code>{attempt?.attempt_id ?? "—"}</code>
@@ -648,20 +627,25 @@ export function RunPipelineView(props: RunPipelineViewProps) {
           <span>
             Środowisko: <code>{liveRun.environment_id}</code>
           </span>
-          {liveRun.target_checkout || liveRun.executed_commit_sha || liveRun.target_commit ? (
+          {liveRun.target_checkout || liveRun.requested_ref ? (
             <span>
               <GitBranch size={12} style={{ verticalAlign: "-2px", marginRight: 3 }} aria-hidden="true" />
-              Checkout: <code>{liveRun.target_checkout ?? liveRun.requested_ref ?? "SHA"}</code>
-              {(liveRun.executed_commit_sha ?? liveRun.target_commit)
-                ? ` (${(liveRun.executed_commit_sha ?? liveRun.target_commit)!.slice(0, 8)})`
-                : ""}
+              Źródło <code>{liveRun.target_checkout ?? liveRun.requested_ref}</code>
             </span>
           ) : null}
+          {liveRun.target_commit || liveRun.requested_commit_sha ? (
+            <span>Docelowy SHA <code>{(liveRun.target_commit ?? liveRun.requested_commit_sha)?.slice(0, 10)}</code></span>
+          ) : null}
+          {liveRun.executed_commit_sha && (
+            <span>Wykonany SHA <code>{liveRun.executed_commit_sha.slice(0, 10)}</code>
+              {liveRun.commit_mismatch && <span className="tl-pill tl-pill--danger">Niezgodność</span>}
+            </span>
+          )}
           <span>
             Wersja celu: <code>{attempt?.target_software_version ?? "—"}</code>
           </span>
           <span>
-            Profil: <code>{attempt?.resolved_profile ?? liveRun.requested_profile}</code>
+            {attempt?.resolved_profile ? "Wybrany profil" : "Żądany profil"} <code>{attempt?.resolved_profile ?? liveRun.requested_profile}</code>
           </span>
           <span>
             Zlecił: <code>{liveRun.requested_by}</code>
@@ -680,7 +664,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
         </div>
 
         {ghIssueError ? (
-          <div className="tl-alert tl-alert--danger" style={{ marginTop: 10 }}>
+          <div role="alert" className="tl-alert tl-alert--danger" style={{ marginTop: 10 }}>
             <strong>GitHub Issue:</strong> {ghIssueError}
           </div>
         ) : null}
@@ -714,6 +698,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
               key={st.stage_id}
               type="button"
               className={`tl-stage-card tl-stage-card--${st.status}`}
+              aria-pressed={active}
               data-selected={active ? "true" : "false"}
               data-stage-key={st.stage_key}
               data-stage-status={st.status}
@@ -744,12 +729,12 @@ export function RunPipelineView(props: RunPipelineViewProps) {
               </div>
               <div className="tl-browser-url" title={liveFrame?.url ?? ""}>
                 <MonitorPlay size={12} aria-hidden="true" />
-                <span>{liveFrame?.url ?? "Playwright Chromium (oczekiwanie na klatkę...)"}</span>
+                <span>{liveFrame?.url ?? (isActive ? "Chromium · oczekiwanie…" : "Chromium")}</span>
               </div>
               {isActive && liveFrame ? (
                 <span className="tl-live-dot-pill">
                   <span className="tl-live-dot" aria-hidden="true" />
-                  <span>NA ŻYWO</span>
+                  <span>Na żywo</span>
                 </span>
               ) : (
                 <span className="tl-pill tl-pill--mono">Playwright</span>
@@ -776,7 +761,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                   <MonitorPlay size={28} aria-hidden="true" />
                   <p>
                     {isActive
-                      ? "Oczekiwanie na uruchomienie przeglądarki Chromium przez runner-ui..."
+                      ? "Oczekiwanie na pierwszy obraz z przeglądarki."
                       : "Brak zapisanego podglądu ekranu dla tej próby."}
                   </p>
                 </div>
@@ -807,7 +792,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Terminal size={14} aria-hidden="true" />
               <strong style={{ fontSize: 13 }}>
-                Logi pipeline’u ({filteredLogs.length})
+                Dziennik próby ({filteredLogs.length})
               </strong>
               {selectedStage !== "all" ? (
                 <button
@@ -824,9 +809,9 @@ export function RunPipelineView(props: RunPipelineViewProps) {
               <input
                 type="search"
                 className="tl-input"
-                style={{ width: 170, height: 26, fontSize: 11 }}
+                style={{ width: 172, maxWidth: "100%", fontSize: 12 }}
                 placeholder="Filtruj logi…"
-                aria-label="Filtruj logi pipeline"
+                aria-label="Filtruj dziennik próby"
                 value={logSearch}
                 onChange={(e) => setLogSearch(e.target.value)}
               />
@@ -836,12 +821,13 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                   checked={autoScroll}
                   onChange={(e) => setAutoScroll(e.target.checked)}
                 />
-                Auto-scroll
+                Przewijaj automatycznie
               </label>
               <button
                 type="button"
                 className="fm-button fm-button--ghost"
                 style={{ minHeight: 26, paddingInline: 8, fontSize: 11 }}
+                disabled={!filteredLogs.length}
                 onClick={() => void handleCopyLogs()}
               >
                 {copiedLogs ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
@@ -850,7 +836,8 @@ export function RunPipelineView(props: RunPipelineViewProps) {
             </div>
           </div>
 
-          <div className="tl-log-console__body" data-testid="pipeline-logs-stream">
+          {copyFailed && <p className="tl-log-copy-error" role="alert">Brak dostępu do schowka. Zaznacz i skopiuj wybrane wiersze dziennika.</p>}
+          <div className="tl-log-console__body" data-testid="pipeline-logs-stream" role="region" aria-label="Dziennik próby" tabIndex={0}>
             {stages.length === 0 && filteredLogs.length === 0 ? (
               <div className="tl-log-empty">Brak logów dla tej próby.</div>
             ) : (
@@ -863,6 +850,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                       <button
                         type="button"
                         className="tl-log-group__head"
+                        aria-expanded={!isCollapsed}
                         onClick={() =>
                           setCollapsedStages((prev) => ({
                             ...prev,
@@ -919,7 +907,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
       {attempt ? (
         <div className="tl-surface-card" data-testid="attempt-report-card">
           <h3 className="tl-surface-card__title" style={{ marginBottom: 10 }}>
-            Raport certyfikowany, telemetria i artefakty ({attempt.attempt_id})
+            Raport próby, telemetria i pliki ({attempt.attempt_id})
           </h3>
 
           <h4 className="tl-section-kicker">Dowody asercji ({attempt.evidence.length})</h4>
@@ -928,10 +916,11 @@ export function RunPipelineView(props: RunPipelineViewProps) {
               Brak zarejestrowanych dowodów asercji dla tej próby.
             </p>
           ) : (
+            <div className="tl-table-wrap" role="region" aria-label="Dowody asercji" tabIndex={0}>
             <table className="tl-table" style={{ marginBottom: 14 }}>
               <thead>
                 <tr>
-                  <th>assertion_id</th>
+                  <th>Kryterium</th>
                   <th>Typ</th>
                   <th>Producent</th>
                   <th>Oczekiwane</th>
@@ -958,6 +947,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                 ))}
               </tbody>
             </table>
+            </div>
           )}
 
           {attempt.telemetry ? (
@@ -991,9 +981,9 @@ export function RunPipelineView(props: RunPipelineViewProps) {
 
               {cpuSeries.length > 0 || ramSeries.length > 0 || gpuSeries.length > 0 ? (
                 <div className="tl-spark-grid" data-testid="telemetry-charts">
-                  <TelemetrySparkline title="Zużycie CPU" unit="%" points={cpuSeries} color="#38bdf8" />
-                  <TelemetrySparkline title="Pamięć RAM (RSS)" unit="MiB" points={ramSeries} color="#a78bfa" />
-                  <TelemetrySparkline title="Zajętość GPU" unit="%" points={gpuSeries} color="#34d399" />
+                  <TelemetrySparkline title="Zużycie CPU" unit="%" points={cpuSeries} color="var(--fm-accent-text)" />
+                  <TelemetrySparkline title="Pamięć RAM (RSS)" unit="MiB" points={ramSeries} color="var(--fm-mauve-text)" />
+                  <TelemetrySparkline title="Zajętość GPU" unit="%" points={gpuSeries} color="var(--fm-success-text)" />
                 </div>
               ) : null}
             </div>

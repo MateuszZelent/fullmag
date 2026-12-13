@@ -14,10 +14,9 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (numerical-methods-fem-to-fdm-problem-statement)=
 ## Scope and purpose
 
-This page specifies the continuation transfer from a tetrahedral FEM nodal magnetization state to
-target Cartesian FDM cell centres, including BVH element location, P1 barycentric interpolation,
-unit-vector normalization, provenance reporting, and explicit failure semantics. This is a
-geometric field transfer rather than an operator equivalence between FEM and FDM discretizations.
+This transfer resamples magnetization from FEM nodes to cell centres on a Cartesian FDM grid. It
+locates each target point in the source tetrahedral mesh, applies P1 interpolation, renormalizes the
+vector and records provenance. It transfers a field, not FEM operators or solver state.
 
 (numerical-methods-fem-to-fdm-governing-equations)=
 ## Scientific and numerical model

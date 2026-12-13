@@ -14,9 +14,14 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-boundary-conditions-floquet-boundary-conditions-problem-statement)=
 ## 1. Physical problem and solver family
 
-`fm.FloquetBC` configures Bloch/Floquet phase-twisted periodic boundary constraints across paired opposite cell boundaries for wave-vector-resolved spin-wave eigenmode (`Eigenmodes`) and steady-state frequency-response (`FrequencyResponse`) stages.
+Use `fm.FloquetBC` when a wave gains a phase as it crosses a periodic
+cell. At $k=0$ the two faces have the same phase. At finite $k$ the phase
+depends on the wave vector and the translation between the faces.
 
-Unlike strict zero-phase periodic boundaries (`fm.PeriodicBC`), `fm.FloquetBC` couples the real and imaginary parts of the dynamic magnetization $\delta\mathbf{m}(\mathbf{r})$ and dynamic magnetostatic scalar potential $\delta\phi(\mathbf{r})$ across the unit-cell translation vector $\Delta\mathbf{r}$ via a wave-vector-dependent complex phase factor $\exp(-\mathrm{i}\,\mathbf{k}\cdot\Delta\mathbf{r})$.
+In {doc}`an eigenmode calculation <../studies/eigenmodes>` this phase
+lets you follow a mode along a path in reciprocal space. For the
+stability of a periodic orbit in **time**, see
+{doc}`../studies/nonlinear-orbits`.
 
 (python-api-boundary-conditions-floquet-boundary-conditions-governing-equations)=
 ## 2. Governing equations
@@ -59,7 +64,7 @@ When the wave-vector norm satisfies the planner $\Gamma$-point threshold $\|\mat
 
 | Choice | Mathematical meaning | What it does not mean |
 |---|---|---|
-| `fm.FloquetBC(pair_ids=("x_minus_x_plus",))` | Enforces Bloch phase twist $\mathrm{e}^{-\mathrm{i}\,\mathbf{k}\cdot\Delta\mathbf{r}}$ on paired boundaries in the 3D unit-cell formulation (`PeriodicPhasePolicyIR::BlochPhase`). | Does not eliminate the propagation axis into a 2D cross-section mesh (use `waveguide_2p5d` for 2.5D translationally invariant waveguides). |
+| `fm.FloquetBC(pair_ids=("x_faces",))` | Enforces Bloch phase twist $\mathrm{e}^{-\mathrm{i}\,\mathbf{k}\cdot\Delta\mathbf{r}}$ on paired boundaries in the 3D unit-cell formulation (`PeriodicPhasePolicyIR::BlochPhase`). | Does not eliminate the propagation axis into a 2D cross-section mesh (use `waveguide_2p5d` for 2.5D translationally invariant waveguides). |
 | `phase_convention="exp_minus_i_k_dot_delta_r"` | Uses $\psi(\mathbf{r}+\Delta\mathbf{r}) = \mathrm{e}^{-\mathrm{i}\,\mathbf{k}\cdot\Delta\mathbf{r}}\psi(\mathbf{r})$ consistent with $\mathrm{e}^{\mathrm{i}(\omega t - \mathbf{k}\cdot\mathbf{r})}$. | Does not flip the sign of $\omega$ without corresponding adjustment in the real-split operator. |
 | `magnetostatic_bc="floquet_airbox"` | Applies the same Bloch phase constraint (`MagnetostaticPotentialDynamic`) on the shared magnetostatic airbox lateral faces. | Does not apply open Dirichlet or Robin truncation on the periodic lateral faces (whereas modal-only `magnetostatic_bc="open_airbox_k0"` requires `spin_wave_bc="free"`, $\mathbf{k}=\mathbf{0}$, and `damping_policy="ignore"`). |
 
@@ -75,50 +80,54 @@ fm.FloquetBC(
 )
 ```
 
-### Stage-first example: 3D unit-cell Floquet dispersion
+### Example with a periodic cell
+
+This exchange-only example uses `x_faces`, the pair created by
+`study.pbc(x=True)`. With a 50 nm period, the zone boundary is
+$\pi/(50\,\mathrm{nm})$ along $x$. To include the dynamic demagnetizing
+field, see the {doc}`periodic film example <../studies/eigenmodes>`.
 
 ```python
-# %%
+# %% Periodic cell
+import math
 import fullmag as fm
 
 study = fm.study("unit_cell_floquet_dispersion")
-study.objects.mesh.defaults(maximum_element_size=5.0e-9)
-
-cell = study.geometry(fm.Box(size=(50.0e-9, 50.0e-9, 10.0e-9)), name="magnonic_cell")
-cell.Ms = 800.0e3
-cell.Aex = 13.0e-12
+study.engine("fem")
+study.device("cpu", precision="double")
+study.mode("strict")
+study.universe(mode="auto", size=(50e-9, 50e-9, 50e-9))
+study.universe.mesh(maximum_element_size=25e-9)
+cell = study.geometry(fm.Box(50e-9, 20e-9, 10e-9), name="strip")
+cell.Ms = 800e3
+cell.Aex = 13e-12
 cell.alpha = 0.01
-cell.m = fm.texture.uniform(1.0, 0.0, 0.0)
-
+cell.m = fm.texture.uniform(1, 0, 0)
+cell.mesh(maximum_element_size=5e-9, order=1)
+study.pbc(x=True)
+study.build_domain_mesh()
 study.exchange()
-study.demag(model="airbox", variant="robin")
+study.b_ext(0.05, 0.0, 0.0)
 
-# %%
-# Configure 3D unit-cell Floquet boundary conditions along x
-floquet_bc = fm.FloquetBC(
-    pair_ids=("x_minus_x_plus",),
-    phase_convention="exp_minus_i_k_dot_delta_r",
-)
-
-study.stages.add_relax(stage_id="relax_eq", dt=5.0e-13, max_steps=100)
+# %% From the centre to the edge of the Brillouin zone
+floquet_bc = fm.FloquetBC(["x_faces"])
+study.save("spectrum")
+study.save("dispersion")
 study.stages.add_eigenmodes(
     stage_id="floquet_bands",
-    equilibrium_source="relax",
-    count=6,
-    operator="linearized_llg",
-    damping_policy="include",
+    equilibrium_source="provided",
+    count=2,
+    operator="full_2x2",
+    include_demag=False,
     k_sampling=fm.KPath(
         points=[
             fm.KPoint("Gamma", (0.0, 0.0, 0.0)),
-            fm.KPoint("X", (6.283185307e7, 0.0, 0.0)),
+            fm.KPoint("X", (math.pi / 50e-9, 0.0, 0.0)),
         ],
         samples_per_segment=[8],
     ),
     bc=floquet_bc,
-    magnetostatic_bc="floquet_airbox",
 )
-
-canonical_ir = floquet_bc.to_ir()
 ```
 
 ### Parameter reference
@@ -131,20 +140,23 @@ canonical_ir = floquet_bc.to_ir()
 (python-api-boundary-conditions-floquet-boundary-conditions-problem-ir)=
 ## 6. ProblemIR, normalization, and provenance
 
-`fm.FloquetBC.to_ir()` emits the canonical `SpinWaveBoundaryConditionIR::Config` record, which the FEM planner lowers into `PeriodicConstraintSetIR` entries for both dynamic magnetization and dynamic magnetostatic scalar potential:
+`floquet_bc.to_ir()` gives the `spin_wave_bc` block. The FEM planner
+uses it to assemble constraints for each wave vector. The excerpt below
+shows the magnetic constraint at X. With `floquet_airbox`, the dynamic
+scalar potential has a matching phase constraint.
 
 ```json
 {
   "spin_wave_bc": {
     "kind": "floquet",
-    "pair_ids": ["x_minus_x_plus"],
+    "pair_ids": ["x_faces"],
     "phase_convention": "exp_minus_i_k_dot_delta_r"
   },
   "periodic_constraint_sets": [
     {
       "unknown_family": "magnetization_dynamic",
       "domain_scope": "magnetic_domain",
-      "pair_ids": ["x_minus_x_plus"],
+      "pair_ids": ["x_faces"],
       "phase_policy": {
         "kind": "bloch_phase",
         "phase_convention": "exp_minus_i_k_dot_delta_r",
@@ -159,12 +171,16 @@ canonical_ir = floquet_bc.to_ir()
 (python-api-boundary-conditions-floquet-boundary-conditions-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
 
-The requested intent is preserved in `ProblemIR` before resolved execution, while validation errors identify invalid inputs and unsupported combinations are rejected explicitly:
+| Check | What to look for |
+|---|---|
+| Requested intent | Check `pair_ids` and the phase convention in `spin_wave_bc`. |
+| Resolved execution | The plan pairs mesh nodes and applies the phase for each wave vector. |
+| Validation errors | Provide at least one pair ID and a nonempty phase convention. |
+| Unsupported combinations | Use FEM for Bloch eigenmodes or frequency response. FDM cannot apply these complex constraints. |
 
-- Empty `pair_ids` or blank pair identifier strings raise `ValueError("FloquetBC requires at least one pair_id")`.
-- Blank `phase_convention` strings fail closed in `fm.FloquetBC.__post_init__`.
-- Closed phase loops around intersecting periodic pairs are checked by planner phase-loop diagnostics (`frequency_response_phase_loop_diagnostics`).
-- Requesting `fm.FloquetBC` on FDM CPU or FDM GPU targets fails closed during planning because FDM does not implement complex Bloch/Floquet eigenmode or frequency-response operators.
+With several periodic directions, a closed loop across face pairs must
+return to the starting phase. The frequency-response planner checks these
+loops in `frequency_response_phase_loop_diagnostics`.
 
 (python-api-boundary-conditions-floquet-boundary-conditions-discrete-realization)=
 ## 8. Discrete realization and execution sequence
@@ -177,24 +193,18 @@ For each paired master/slave node set on `pair_ids`, the backend constructs the 
 
 FEM CPU applies the real-split Bloch constraint to both the tangent-plane magnetic subspace and (when `magnetostatic_bc="floquet_airbox"`) the $H^1(\Omega_{\mathrm{ms}})$ scalar potential space for modal and frequency-response stages.
 
-### 8.3 FEM GPU
+### 8.3 Device support
 
-FEM GPU executes qualified single-$\mathbf{k}$ Floquet/Bloch operators and guarded GPU cuDSS shift-invert solves using the planner-validated `PeriodicConstraintSetIR` contract; see {ref}`numerical-methods-performance-fem-gpu-demag` and {ref}`numerical-methods-performance-fem-spectral-multiphysics`.
-
-### 8.4 FDM CPU
-
-FDM CPU does not implement complex Bloch/Floquet eigenmode or frequency-response operators; requesting `fm.FloquetBC` on FDM CPU fails closed at planning.
-
-### 8.5 FDM GPU
-
-FDM GPU does not implement complex Bloch/Floquet eigenmode or frequency-response operators; requesting `fm.FloquetBC` on FDM GPU fails closed at planning.
-
-| Backend lane | Authoring & IR | Runtime status & discretization notes |
+| Solver | Device | What you can calculate |
 |---|---|---|
-| FEM CPU | Supported | Implemented real-split Bloch/Floquet constraints for `Eigenmodes` and `FrequencyResponse` with `floquet_airbox`. |
-| FEM GPU | Supported | Qualified single-$\mathbf{k}$ GPU Floquet paths and guarded GPU cuDSS shift-invert acceleration; see {ref}`numerical-methods-performance-fem-spectral-multiphysics`. |
-| FDM CPU | Supported (IR only) | Unsupported at runtime; fails closed at planning. |
-| FDM GPU | Supported (IR only) | Unsupported at runtime; fails closed at planning. |
+| FEM | CPU | Bloch eigenmodes and frequency response with matched periodic faces. |
+| FEM | GPU | `cuDSS` eigensolves with `floquet_airbox` at one nonzero vector or on a path containing a nonzero vector. Use strict mode, P1 elements, double precision, `full_2x2` and a nearest-frequency or window target. |
+| FDM | CPU | Complex Bloch constraints are unavailable. |
+| FDM | GPU | Complex Bloch constraints are unavailable. |
+
+See the {doc}`tested GPU cases <../../validation/qualification-status>`.
+The driven {doc}`Floquet response <../../numerical-methods/frequency-domain/floquet-response>`
+has its own device limits.
 
 (python-api-boundary-conditions-floquet-boundary-conditions-implementation-mapping)=
 ## 9. Implementation mapping

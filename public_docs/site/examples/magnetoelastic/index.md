@@ -9,21 +9,20 @@ owner: fullmag-public-docs
 (public-docs-examples-magnetoelastic-root)=
 # Magnetoelastic and phonon examples
 
-This section collects worked FullMag studies for pure-phonon (`elastic_only`) and bidirectional
-magnon–polaron simulations across FDM and FEM on CPU and GPU. For continuum theory, boundary
-conditions, and numerical solvers, see
-{doc}`../../physics/interactions/magnetoelastic/index`,
-{doc}`../../physics/interactions/magnetoelastic/boundary-conditions-and-meshing`, and
-{doc}`../../physics/interactions/magnetoelastic/numerical-methods-and-libraries`.
+Start with a solid on its own to check the sound speed and boundary
+conditions. Add a magnetic layer to see how coupling changes the spectrum.
+The labels `G1` through `G13` identify the corresponding validation scripts.
 
-## Examples in this section
+| Question | Worked example |
+|---|---|
+| Which waves propagate in a bulk solid, plate or bilayer? | {doc}`isolated-phonons/index` |
+| How does the magnetic resonance split near an acoustic mode? | {doc}`coupled-magnon-polarons/index` (`G4`–`G7`) |
+| How does lattice rotation affect magnetization? What happens near incompressibility? | {doc}`v21-advanced-physics/index` (`G9`–`G11`) |
+| How do electrodes, compliant interfaces or finite strain change the response? | {doc}`v22-piezo-nonlinear/index` (`G12`–`G13`) |
 
-| Example | Physics regime | Solvers & lanes verified | Reference |
-|---|---|---|---|
-| **Isolated phonons (`elastic_only`)** | Pure-elastic bulk, Lamb, Rayleigh, Love, and Sezawa waves with zero `Ferromagnet` objects (`0` magnets) | `FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU` — `Eigenmodes`, `FrequencyResponse`, `Quasistatic`, and 4 time-domain integrators (`Verlet`, `IMEX-z`, `Generalized-α`, `Central Difference`) | {doc}`isolated-phonons/index` |
-| **Coupled magnon–polarons (`G4`–`G7`)** | YIG Turov–Shavrov gap (`stress_free` vs. `clamped`), $5\,\mathrm{GHz}$ magnon–polaron anticrossing, YIG/GGG HBAR cavity pumping (FDM & FEM `FrequencyResponse`), and Melcher rotational birefringence | `FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU` — `Quasistatic`, `Elastodynamics`, `Eigenmodes`, and `FrequencyResponse` | {doc}`coupled-magnon-polarons/index` |
-| **Advanced v2.1 magnetoelastic physics (`G9`–`G11`)** | Barnett gyromagnetic & Einstein–de Haas conservation (`G9`), Nanson surface-tilt shape rotation & Xu *et al.* chiral SAW (`G10`), and near-incompressible Taylor–Hood `P2/P1` / mixed $u$–$p$ elasticity (`G11`) | `FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU` — `Quasistatic`, `Elastodynamics`, `Eigenmodes` (1D Floquet), and `FrequencyResponse` | {doc}`v21-advanced-physics/index` |
-| **Piezoelectricity, compliant interfaces & finite-strain elasticity (`G12`–`G13`)** | Coupled 2D/3D piezoelectricity, 5-preset 8×8 Stroh SAW & `Ni / YZ-LiNbO3` SAW–FMR (`G12`), FEM Taylor–Hood `P2/P1` spectral (`G13.1`), Schoenberg linear-slip interfaces (`G13.2`), and finite-strain Green–Lagrange SVK / Neo-Hookean elasticity (`G13.3`) | `FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU` — `Quasistatic`, `Elastodynamics`, `Eigenmodes`, and `FrequencyResponse` | {doc}`v22-piezo-nonlinear/index` |
+Each example lists the methods and devices used for its comparisons. For the
+underlying equations, see {doc}`../../physics/interactions/magnetoelastic/index`
+and {doc}`../../physics/interactions/magnetoelastic/boundary-conditions-and-meshing`.
 
 ## Additional validation scripts in the repository
 

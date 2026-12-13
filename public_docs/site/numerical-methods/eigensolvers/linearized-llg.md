@@ -11,27 +11,15 @@ source_of_truth: /physics/foundations/llg-equation, /physics/interactions/demagn
 (numerical-methods-eigensolvers-linearized-llg)=
 # Linearized LLG eigenvalue problem
 
-This chapter specifies the mathematical formulation, tangent-plane discretization, magnetostatic
-Schur-complement reduction, CPU Krylov-Schur and GPU Hermitian augmented `cuDSS` eigensolver
-pipelines, and branch-tracking algebra used by FullMag to compute small-amplitude spin-wave
-eigenmodes around a static micromagnetic equilibrium.
+This page describes FEM eigenmodes for small spin-wave oscillations around a static equilibrium. It covers the tangent-plane model, dynamic demagnetization, CPU/GPU solvers and branch tracking.
 
-A modal calculation is not an isolated algebraic formula evaluated on an arbitrary magnetization
-snapshot. The computed spectrum and spatial mode profiles depend on five coupled numerical elements:
+A reliable result depends on five checks:
 
-1. a verified static micromagnetic equilibrium $\mathbf m_0(\mathbf x)$ satisfying the torque gate
-   $\lVert\mathbf m_0\times\mathbf H_{\mathrm{eff}}[\mathbf m_0]\rVert_\infty \le \varepsilon_{\mathrm{eq}}$
-   (or an explicitly marked diagnostic handoff via `equilibrium_acceptance="force"`);
-2. a nodal orthonormal tangent-plane basis $(\mathbf e_1, \mathbf e_2, \mathbf m_0)$ eliminating the
-   longitudinal norm constraint $\mathbf m_0\cdot\delta\mathbf m = 0$;
-3. the selected tangent dynamic operator family (`linearized_llg` scalar projection vs `full_2x2`
-   Herring–Kittel coupled tangent block operator);
-4. the treatment of dynamic magnetostatics on the shared magnetic-plus-airbox mesh
-   ($\Omega = \Omega_m \cup \Omega_{\mathrm{air}}$) via the coupled $(q,\phi)$ descriptor pencil
-   (`open_airbox_k0`, `periodic_airbox_k0`, or `floquet_airbox`) and its matrix-free Schur
-   complement or Hermitian augmented `cuDSS` shift operator;
-5. the spectral transformation, inner linear-solver residual gate or `cuDSS` VRAM admission, and
-   post-solve unreduced coupled residual certification.
+1. **Equilibrium:** the magnetization must pass the torque tolerance. `equilibrium_acceptance="force"` allows diagnostic analysis of a non-converged state and is not the default.
+2. **Tangent basis:** two local axes represent perturbations while enforcing $\mathbf m_0\cdot\delta\mathbf m=0$.
+3. **Dynamic operator:** choose the scalar `linearized_llg` model or the coupled `full_2x2` Herring–Kittel model.
+4. **Demagnetization:** the shared magnetic-plus-air mesh and its open, periodic or Floquet boundary closure define the dynamic field.
+5. **Solver checks:** accepted modes must pass the coupled residual test; GPU factorization also checks the available VRAM.
 
 (linearized-llg-problem-statement)=
 ## 1. Physical problem and modal operator families
@@ -240,13 +228,17 @@ r_{\phi,n} = \bigl\lVert A_{\phi q}\mathbf q_n + P\boldsymbol\phi_n \bigr\rVert_
 
 Every accepted mode on both CPU and GPU must satisfy $\varepsilon_{\mathrm{eig},n} \le \mathrm{tolerance}$.
 
-### 2.8 3D Bloch–Floquet periodicity, narrow single-$\mathbf k$ GPU Floquet, and 2.5D waveguide dispersion
+### 2.8 Bloch–Floquet periodicity and waveguide dispersion
+
+For a translation $\Delta\mathbf r$, FullMag uses the phase convention
+`exp_minus_i_k_dot_delta_r`. A mode with wave vector $\mathbf k$ acquires
+the same phase in the magnetic and scalar-potential fields.
 
 ```{math}
 :label: eq-numerical-linearized-llg-bloch-waveguide
-\mathbf q(\mathbf x + \Delta\mathbf r) = \mathrm e^{\mathrm i\mathbf k\cdot\Delta\mathbf r}\mathbf q(\mathbf x),
+\mathbf q(\mathbf x + \Delta\mathbf r) = \mathrm e^{-\mathrm i\mathbf k\cdot\Delta\mathbf r}\mathbf q(\mathbf x),
 \qquad
-\delta\phi(\mathbf x + \Delta\mathbf r) = \mathrm e^{\mathrm i\mathbf k\cdot\Delta\mathbf r}\delta\phi(\mathbf x),
+\delta\phi(\mathbf x + \Delta\mathbf r) = \mathrm e^{-\mathrm i\mathbf k\cdot\Delta\mathbf r}\delta\phi(\mathbf x),
 \qquad
 D_{\mathbf k} = \nabla_\perp - \mathrm i k\,\hat{\mathbf z}.
 ```
@@ -255,17 +247,17 @@ D_{\mathbf k} = \nabla_\perp - \mathrm i k\,\hat{\mathbf z}.
    applies unitary Bloch prolongation $C(\mathbf k)$ across certified periodic seams; wave vectors
    with $\max_d\lvert k_d\rvert \le \texttt{FEM\_EIGEN\_POLICY\_GAMMA\_K\_TOLERANCE\_RAD\_PER\_M}$
    ($10^{-9}\,\mathrm{rad\,m^{-1}}$) classify as $\Gamma$-point ($\mathbf k = \mathbf 0$).
-2. **Narrow single-$\mathbf k$ GPU Floquet (`solve_gpu_floquet_shared_domain`, `solve_floquet_airbox_augmented_ritz`, `augmented_floquet_cudss_cuda`):**
-   a source-visible and native-contract-tested slice targeting `StudyIR::Eigenmodes` with a single
-   finite nonzero `KSamplingIR::Single` (`KPoint`), `operator="full_2x2"`, FEM P1/FP64, `alpha = 0`,
-   `damping_policy="ignore"`, and `magnetostatic_bc="floquet_airbox"`. It enforces exact Hermitian
-   block identities without artificial symmetrization, applies the shared `cuDSS` VRAM admission
-   and single-solve inertia cache (`count_airbox_augmented_window`), carries C ABI kind 4 /
-   attestation `augmented_floquet_cudss_cuda`, and certifies full complex $(q,\phi)$ residuals.
-   **Qualification boundary:** unlike `open_airbox_k0` GPU (which is RTX 4080 SUPER verified on
-   accepted checkpoints), single-$\mathbf k$ GPU Floquet remains pending full managed end-to-end
-   physical qualification and `KSamplingIR::Path` remains outside this GPU slice (forced GPU never
-   falls back to CPU).
+2. **3D Bloch–Floquet on GPU.** For dynamic demagnetization the planner
+   accepts a single nonzero wave vector or a finite `KPath` that includes
+   a nonzero vector. Use strict FP64 FEM with P1 elements, matched
+   periodic faces, `operator="full_2x2"` and `magnetostatic_bc="floquet_airbox"`.
+   Choose `target="nearest"` or `target="frequency_window"`. The GPU
+   solver checks available memory before factoring the augmented system.
+   `solve_gpu_floquet_shared_domain` and `solve_floquet_airbox_augmented_ritz`
+   handle each point. Check the complex residuals of both $q$ and $\phi$.
+   See the {doc}`periodic film example </python-api/studies/eigenmodes>` and
+   the {doc}`tested cases </validation/qualification-status>`.
+
 3. **2.5D waveguide cross-section (`build_floquet_waveguide_demag_k_real_split`):** replaces
    $\nabla$ with $D_{\mathbf k} = \nabla_\perp - \mathrm i k\hat{\mathbf z}$, giving
    $P(k) = K_\perp + k^2 M_{\mathrm{air}}$.
@@ -530,7 +522,7 @@ When `magnetostatic_bc="open_airbox_k0"`, `open_airbox_k0_execution_requested` r
 by default under `auto` and selects the qualified GPU augmented `cuDSS` / PETSc-SLEPc lane under
 explicit `gpu` (failing closed with zero CPU fallback if GPU contracts are unmet). Native GPU
 operator attestation distinguishes `augmented_robin_cudss_cuda` (open-airbox K0) from
-`augmented_floquet_cudss_cuda` (single-$\mathbf k$ Floquet).
+`augmented_floquet_cudss_cuda` (Bloch–Floquet modes).
 
 (linearized-llg-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
@@ -548,11 +540,10 @@ operator attestation distinguishes `augmented_robin_cudss_cuda` (open-airbox K0)
   equilibrium handoff fails the R4 torque gate without explicit `equilibrium_acceptance="force"`,
   an uncertified `prism6` mesh violates `validate_pure_prism_topology_certificate_against_mesh`, or
   `check_device_memory_budget` rejects an over-budget `cuDSS` shift factorization.
-* **Unsupported combinations**: fail closed in `plan_fem_eigen` when FDM is requested for a FEM
-  modal study, when `open_airbox_k0` is combined with periodic `bc` or nonzero $\mathbf k$, when
-  `FloquetBC` lacks conforming seam pairs, when `KSamplingIR::Path` is requested on the narrow
-  single-$\mathbf k$ GPU Floquet slice, or when a forced GPU modal backend cannot execute on device.
-  Silent fallback from `include_demag=True` to a local approximation or from GPU to CPU is forbidden.
+* **Unsupported combinations** include FDM eigenmodes, `open_airbox_k0`
+  with periodic boundaries or nonzero $\mathbf k$, and `FloquetBC`
+  without matching face pairs. The planner also rejects an explicit GPU
+  request when the device cannot run the selected solver.
 
 (linearized-llg-discrete-realization)=
 ## 8. Discrete realization and 4-lane support matrix
@@ -560,7 +551,7 @@ operator attestation distinguishes `augmented_robin_cudss_cuda` (open-airbox K0)
 | Solver | Device | Status | Realization |
 |---|---|---|---|
 | FEM | CPU | implemented | MFEM shared-domain $(q,\phi)$ assembly, consistent P1 static $h_\parallel$, `open_airbox_k0` / `periodic_airbox_k0` / 3D Floquet / 2.5D waveguide real-split SLEPc `MATSHELL` Schur shift-invert, true-residual KSP gate, and `EigenKProcessPool` |
-| FEM | GPU | partial | Qualified for `open_airbox_k0` (`solve_poisson_airbox_modal_eigen_gpu_petsc_slepc` + `assemble_open_airbox_augmented_pencil` + guarded `cuDSS` shifts + local inertia cache, RTX 4080 SUPER verified on archived K0 sphere checkpoint); narrow single-$\mathbf k$ conservative Floquet (`solve_gpu_floquet_shared_domain`, `solve_floquet_airbox_augmented_ritz`, `augmented_floquet_cudss_cuda`) is source-visible and contract-tested, pending full managed end-to-end qualification |
+| FEM | GPU | partial | The open-airbox solver has an archived RTX 4080 SUPER sphere test. GPU Floquet calculations support individual wave vectors and paths under the conditions in section 2.8. See {doc}`modal-validation` for the limits of CPU–GPU comparisons. |
 | FDM | CPU | unsupported | No native FDM linearized LLG eigensolver is claimed by this reference |
 | FDM | GPU | unsupported | No native CUDA FDM modal eigensolver is claimed by this reference |
 
@@ -579,7 +570,7 @@ weights, `assemble_poisson_airbox_shared_domain` enforces `p1_geometry_aware_tet
    $B_{qq} = -G$ (with consistent P1 static $h_\parallel$ substitution for K0).
 3. **Eigensolve**: CPU runs `solve_poisson_airbox_modal_eigen_cpu_schur` with
    `floquet_shifted_true_convergence_test`; GPU runs `solve_poisson_airbox_modal_eigen_gpu_petsc_slepc`
-   (or `solve_gpu_floquet_shared_domain` for narrow single-$\mathbf k$ Floquet) with
+   (or `solve_gpu_floquet_shared_domain` for Floquet modes) with
    `check_device_memory_budget`, `count_airbox_augmented_window`, and `solve_airbox_augmented_window`.
 4. **Process isolation, certification, and tracking**: `petsc_slepc_process_mutex` serializes
    in-process PETSc/SLEPc calls; `EigenKProcessPool` isolates multi-$\mathbf k$ sweeps;
@@ -594,7 +585,7 @@ weights, `assemble_poisson_airbox_shared_domain` enforces `p1_geometry_aware_tet
 | Equilibrium handoff, forced diagnostic gate, and V6 certificate | `accepted_relax_handoff_for_eigen_stage`, `forced_relax_acceptance_requests`, `forced_equilibrium_criterion`, and `build_owned_modal_certificate_v6_binding` | Shared host-side certificate gate plus strict zero-step `cuda_fem_initial_equilibrium` receipt |
 | Tangent basis, rate pencil, and `pure_prism_p2` guard | `build_tangent_frame`, `LinearizedDynamicPencil`, `open_airbox_k0_execution_requested`, and `validate_pure_prism_topology_certificate_against_mesh` | Same validated tangent frame and planner guard prior to device upload |
 | Shared-domain $(q,\phi)$ descriptor assembly | `assemble_poisson_airbox_shared_domain` | `assemble_open_airbox_augmented_pencil` (Hermitian scaled complex CSR) |
-| 3D Floquet and 2.5D waveguide $\mathbf k$-operators | `FloquetReducedMagneticOperator`, `build_floquet_dynamic_demag_k_real_split`, and `build_floquet_waveguide_demag_k_real_split` | Narrow single-$\mathbf k$ conservative Floquet slice: `solve_gpu_floquet_shared_domain` and `solve_floquet_airbox_augmented_ritz` (`augmented_floquet_cudss_cuda`) |
+| 3D Floquet and 2.5D waveguide $\mathbf k$-operators | `FloquetReducedMagneticOperator`, `build_floquet_dynamic_demag_k_real_split`, and `build_floquet_waveguide_demag_k_real_split` | At each Floquet point, `solve_gpu_floquet_shared_domain` and `solve_floquet_airbox_augmented_ritz` (`augmented_floquet_cudss_cuda`) |
 | Shift-and-invert / augmented eigensolve | `solve_poisson_airbox_modal_eigen_cpu_schur` and `floquet_shifted_true_convergence_test` | `solve_poisson_airbox_modal_eigen_gpu_petsc_slepc`, `check_device_memory_budget`, `count_airbox_augmented_window`, and `solve_airbox_augmented_window` |
 | Coupled residual certification | `evaluate_poisson_airbox_modal_residuals` | Device/host unreduced residual certification via `solve_modal_eigen_contract` |
 | Multi-$\mathbf k$ pool and branch tracking | `EigenKProcessPool`, `track_branches`, `ConsistentP1TrackingMetric`, and `mass_weighted_subspace_transport` | Host runner post-processing on converged modal spectra |
@@ -618,9 +609,10 @@ weights, `assemble_poisson_airbox_shared_domain` enforces `p1_geometry_aware_tet
   instabilities, or domain-wall depinning.
 * **Legacy `modal_krylov.cu` is test-only**: `backends/fem/gpu/cuda/frequency_domain/modal_krylov.cu`
   is retained solely for unit-test coverage and is NOT an active production GPU modal solver.
-* **GPU Floquet qualification boundary**: Single-$\mathbf k$ GPU Floquet (`augmented_floquet_cudss_cuda`)
-  is source-visible and contract-tested for conservative (`alpha = 0`) single-`KPoint` problems,
-  but full managed end-to-end physical qualification and multi-point `KPath` GPU Floquet remain open.
+* **GPU Floquet validation.** The five-point dispersion run in the
+  {doc}`test summary </validation/qualification-status>` covers one
+  antidot cell. CPU–GPU parity at both signs of $\mathbf k$ and across
+  frequency windows still needs a broader set of measurements.
 * **`cuDSS` post-analysis memory admission**: `check_device_memory_budget` reads post-analysis
   estimates before factorization starts, so extreme meshes can still exhaust VRAM during symbolic
   analysis or subsequent Ritz workspace allocations.
@@ -669,7 +661,7 @@ weights, `assemble_poisson_airbox_shared_domain` enforces `p1_geometry_aware_tet
 | [`crates/fullmag-runner/src/fem/eigen_certificate.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/fem/eigen_certificate.rs#L1193) | [`build_owned_modal_certificate_v6_binding`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/fem/eigen_certificate.rs#L1193) | Cryptographic V6 certificate binding equilibrium, mesh, and periodic seam maps. |
 | [`backends/fem/core/petsc_slepc_runtime.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/core/petsc_slepc_runtime.cpp#L24) | [`petsc_slepc_process_mutex`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/core/petsc_slepc_runtime.cpp#L24) | Process-global mutex serializing in-process PETSc/SLEPc operations. |
 | [`backends/fem/src/frequency_domain/modal_eigen_solver.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/modal_eigen_solver.cpp#L2352) | [`solve_modal_eigen_contract`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/modal_eigen_solver.cpp#L2352) | Native modal contract, validation and diagnostics. |
-| [`backends/fem/src/frequency_domain/modal_eigen_solver.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/modal_eigen_solver.cpp#L2168) | [`solve_gpu_floquet_shared_domain`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/modal_eigen_solver.cpp#L2168) | Narrow single-k GPU Floquet shared-domain dispatch (`augmented_floquet_cudss_cuda`). |
+| [`backends/fem/src/frequency_domain/modal_eigen_solver.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/modal_eigen_solver.cpp#L2168) | [`solve_gpu_floquet_shared_domain`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/modal_eigen_solver.cpp#L2168) | GPU Floquet dispatch for one point of a shared-domain calculation (`augmented_floquet_cudss_cuda`). |
 | [`backends/fem/include/frequency_domain/tangent_frame.hpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/include/frequency_domain/tangent_frame.hpp#L38) | [`build_tangent_frame`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/include/frequency_domain/tangent_frame.hpp#L38) | Constructs orthonormal nodal tangent basis (e1, e2, m0). |
 | [`backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp#L38) | [`class LinearizedDynamicPencil`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp#L38) | Canonical linearized dynamic operator pencil L q = lambda B_alpha q. |
 | [`backends/fem/include/frequency_domain/real_frequency_rotated_pencil.hpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/include/frequency_domain/real_frequency_rotated_pencil.hpp#L31) | [`assemble_real_frequency_rotated_pencil`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/include/frequency_domain/real_frequency_rotated_pencil.hpp#L31) | Assembles real-split rotated pencil R(L) y = omega R(i B_alpha) y. |

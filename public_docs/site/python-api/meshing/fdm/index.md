@@ -12,15 +12,15 @@ owner: fullmag-public-docs
 (python-api-meshing-fdm-problem-statement)=
 ## Problem statement
 
-`FDM(...)` defines requested Cartesian-grid intent. The planner resolves integer dimensions,
-origins, masks, optional per-magnet grids, common convolution-grid policy, boundary correction,
-device, and precision.
+Use `FDM(...)` to define cell sizes and optional grid settings for
+individual magnets. The planner determines the grid shape, origin,
+active cells and how the layers share a grid for convolution.
 
 (python-api-meshing-fdm-governing-equations)=
 ## Governing equations
 
-This API introduces no independent physical equation. It selects the structured discrete space used
-by FDM interaction and time-integration operators.
+The FDM solver samples magnetization at cell centres. The spacing
+sets the distances between samples in the discrete field operators.
 
 (python-api-meshing-fdm-symbols-and-si-units)=
 ## Symbols and SI units
@@ -31,9 +31,10 @@ are dimensionless ($1$).
 (python-api-meshing-fdm-assumptions-and-validity)=
 ## Assumptions and validity
 
-At least one default or per-magnet cell specification is required. Cell vectors have exactly three
-finite positive components. Conflicting aliases and common-grid specifications fail immediately.
-Boundary-correction support remains interaction/device capability-gated.
+Set a default cell size or supply sizes per magnet. Each cell size
+needs three positive, finite lengths. Conflicting settings for the
+common grid cause an error. Support for boundary correction depends
+on the interaction and device.
 
 (python-api-meshing-fdm-python-api)=
 ## Python API
@@ -50,7 +51,7 @@ Boundary-correction support remains interaction/device capability-gated.
 | `FDM.boundary_delta_min` | `float \| None` | `None` | $\mathrm{m}$ | Finite and nonnegative. | Minimum geometric distance used by full correction. | Boundary-correction lanes | `backend_policy.discretization_hints.fdm.boundary_delta_min` |
 
 ```python
-# %% Complete stage-first FDM mesh scenario
+# %% FDM grid and relaxation
 import fullmag as fm
 
 nm = 1.0e-9
@@ -123,7 +124,9 @@ model, and public boundary-correction fields do not establish universal kernel s
 
 ## Control Room
 
-Control Room provides interactive default FDM structured-grid sizing and grid building in `apps/control-room/src/modules/inspector/inspectors/mesh/MeshRootSpec.tsx` (`MeshRootInspectorSpecPanel`, supporting cell size/count, single 3-D vs multilayer Z-slices, live $l_{\mathrm{ex}}$ checks, 7-smooth FFT snapping, and Save & Build Grid), plus read-only per-grid diagnostics in `apps/control-room/src/modules/inspector/inspectors/mesh/fdm/FdmGridSpec.tsx` (`FdmGridInspectorSpecPanel`). Per-magnet `FDMGrid` mappings, `FDMDemag` policies, `projection_policy`, and boundary-correction parameters remain `Python-only`.
+Open **Discretization & Mesh** to choose cell size or count, set the
+layer layout and build the grid. Inspect individual layers and cells
+after the build. Advanced grid overrides may require Python.
 
 | Python/API surface | Control Room path | Status | Interaction |
 |---|---|---|---|
@@ -131,7 +134,7 @@ Control Room provides interactive default FDM structured-grid sizing and grid bu
 | Structured grid dimensions and inspection | `Model Explorer -> Mesh -> <grid>` (`FdmGridSpec.tsx`) | `inspection-only` | Read-only grid dimensions, cell spacing, origins, and domain extents |
 | Per-magnet `FDMGrid`, `FDMDemag`, `projection_policy`, boundary correction | — | `Python-only` | Configured directly in Python |
 
-See {doc}`/frontend/meshing/fdm-grid-view` and [Control Room capability register](/frontend/capability-register) for browser support details (`apps/control-room/src/modules/inspector/inspectors/mesh/MeshRootSpec.tsx`).
+See {doc}`/frontend/meshing/fdm-grid-view` and {doc}`/frontend/capability-register`.
 
 (python-api-meshing-fdm-source-code-index)=
 ## Source-code index

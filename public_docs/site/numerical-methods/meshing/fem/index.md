@@ -1,7 +1,7 @@
 ---
 title: "Finite-element meshing"
 description: "Entry point for magnetic-object, airbox and shared-domain FEM meshing in Fullmag."
-summary: "Fullmag FEM meshing combines object-owned policies, a universe-owned airbox policy and a shared-domain build that produces typed cells, facets, markers, quality and provenance."
+summary: "FEM mesh choices cover magnetic bodies, exterior air and the shared mesh used by the solver."
 status: implemented
 doc_kind: reference
 audience: user
@@ -14,12 +14,12 @@ source_of_truth: "FEM/mesh policy schemas, Gmsh generation, pure-prism P2 and mi
 (public-docs-numerical-methods-meshing-fem-index)=
 # Finite-element meshing
 
-Fullmag FEM meshing combines object-owned policies, a universe-owned airbox policy and a shared-domain build that produces typed cells, facets, markers, quality and provenance.
+FEM meshing combines object-level mesh settings, an optional exterior airbox and a shared-domain build. The realized mesh records cells, facets, region markers, quality and provenance.
 
 ::::{admonition} Implementation status
 :class: important
 
-Free tetrahedral, thickness-aware tetrahedral, pure-prism P2 (`transition="pure_prism"`, 100% `prism6` with automatic P2 `H1_WedgeElement(2)` demagnetization potential and P1 magnetization), and mixed `prism6 + pyramid5 + tet4` (`layers=1,2,3` with deterministic Chebyshev-center untangling) shared-domain workflows are implemented. Every solver/device must advertise support for the realized cell families.
+FEM supports free tetrahedra, thickness-aware tetrahedra, pure-prism P2 meshes (100% `prism6`) and mixed prism, pyramid and tetrahedron meshes. The pure-prism route uses a P2 demagnetization potential and P1 magnetization; the mixed route untangles its cells before assembly. Check that the selected solver and device support the realized cell families.
 ::::
 
 ## Scope and purpose

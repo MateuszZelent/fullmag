@@ -1,8 +1,9 @@
-import { python } from "@codemirror/lang-python";
 import { StreamLanguage, type StreamParser } from "@codemirror/language";
 import type { Extension } from "@codemirror/state";
 
-export type FullmagEditorLanguage = "python" | "mx3" | "yaml";
+import type { FullmagEditorLanguage } from "./fileSelection";
+
+export { inferEditorLanguageFromFilename, type FullmagEditorLanguage } from "./fileSelection";
 
 const MX3_KEYWORDS = new Set([
   "for",
@@ -236,21 +237,25 @@ const yamlStreamParser: StreamParser<Record<string, never>> = {
 const mx3Language = StreamLanguage.define(mx3StreamParser);
 const yamlLanguage = StreamLanguage.define(yamlStreamParser);
 
-export function createLanguageExtension(language: FullmagEditorLanguage): Extension {
+export async function createLanguageExtension(language: FullmagEditorLanguage): Promise<Extension> {
   switch (language) {
     case "mx3":
       return mx3Language;
     case "yaml":
       return yamlLanguage;
+    case "typescript":
+    case "tsx":
+    case "javascript":
+    case "jsx": {
+      const { javascript } = await import("@codemirror/lang-javascript");
+      return javascript({
+        typescript: language === "typescript" || language === "tsx",
+        jsx: language === "jsx" || language === "tsx",
+      });
+    }
     case "python":
-    default:
-      return python();
+      return (await import("@codemirror/lang-python")).python();
+    case "text":
+      return [];
   }
-}
-
-export function inferEditorLanguageFromFilename(filename: string): FullmagEditorLanguage {
-  const lower = filename.trim().toLowerCase();
-  if (lower.endsWith(".mx3")) return "mx3";
-  if (lower.endsWith(".yaml") || lower.endsWith(".yml")) return "yaml";
-  return "python";
 }

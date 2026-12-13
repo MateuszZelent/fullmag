@@ -149,3 +149,278 @@ test("provisioner keeps sending heartbeats while a long docker_dev.py build is r
     rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test("canReuseBackendContainer enforces backend health, GPU availability, and commit match", async () => {
+  const mod = (await import(server.href)) as {
+    canReuseBackendContainer: (opts: {
+      target: { running: boolean; backend_healthy: boolean; commit_sha: string };
+      backendContainer: string | null;
+      frontendNetwork: string | null;
+      gpuAccess: string;
+      checkGpu?: (c: string) => boolean;
+      checkCommit?: (c: string, n: string | null, sha: string) => Promise<boolean>;
+    }) => Promise<{ reusable: boolean; reason: string | null }>;
+  };
+
+  const healthyTarget = {
+    running: true,
+    backend_healthy: true,
+    commit_sha: "02b0677fe8948a34e779397dd723da22021d971f",
+  };
+  const unhealthyRes = await mod.canReuseBackendContainer({
+    target: { ...healthyTarget, backend_healthy: false },
+    backendContainer: "fullmag-master-backend-1",
+    frontendNetwork: "fullmag-master_default",
+    gpuAccess: "auto",
+    checkGpu: () => true,
+    checkCommit: async () => true,
+  });
+  assert.equal(unhealthyRes.reusable, false);
+  assert.match(unhealthyRes.reason ?? "", /healthy/i);
+
+  const missingGpuRes = await mod.canReuseBackendContainer({
+    target: healthyTarget,
+    backendContainer: "fullmag-master-backend-1",
+    frontendNetwork: "fullmag-master_default",
+    gpuAccess: "required",
+    checkGpu: () => false,
+    checkCommit: async () => true,
+  });
+  assert.equal(missingGpuRes.reusable, false);
+  assert.match(missingGpuRes.reason ?? "", /GPU/i);
+
+  const staleCommitRes = await mod.canReuseBackendContainer({
+    target: healthyTarget,
+    backendContainer: "fullmag-master-backend-1",
+    frontendNetwork: "fullmag-master_default",
+    gpuAccess: "auto",
+    checkGpu: () => true,
+    checkCommit: async () => false,
+  });
+  assert.equal(staleCommitRes.reusable, false);
+  assert.match(staleCommitRes.reason ?? "", /commit/i);
+
+  const okRes = await mod.canReuseBackendContainer({
+    target: healthyTarget,
+    backendContainer: "fullmag-master-backend-1",
+    frontendNetwork: "fullmag-master_default",
+    gpuAccess: "required",
+    checkGpu: () => true,
+    checkCommit: async () => true,
+  });
+  assert.equal(okRes.reusable, true);
+  assert.equal(okRes.reason, null);
+});
+
+test("provisioner executes exec_solver jobs inside backendContainer and returns output_files + rusage", () => {
+  const temp = mkdtempSync(path.join(os.tmpdir(), "provisioner-exec-solver-"));
+  try {
+    const preload = path.join(temp, "stub-exec.mjs");
+    const hub = "https://hub.invalid";
+    const token = "test-fixture";
+    writeFileSync(preload, `
+      import childProcess from "node:child_process";
+      import { EventEmitter } from "node:events";
+      import { writeSync } from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      let claimed = false;
+      let stagedInput = null;
+      let spawnedArgs = null;
+      childProcess.execFileSync = (cmd, args, opts) => {
+        if (cmd === "docker" && Array.isArray(args) && args[0] === "exec" && args[1] === "-i") {
+          stagedInput = JSON.parse(String(opts?.input || "{}"));
+          return "";
+        }
+        if (cmd === "docker" && Array.isArray(args) && args[0] === "exec" && args.includes("-c")) {
+          return JSON.stringify({
+            rusage: { cpu_time_s: 0.42, ram_peak_bytes: 12345678 },
+            output_files: [
+              { path: "observables.json", content_base64: Buffer.from(JSON.stringify({ kxx: -0.3333 })).toString("base64") }
+            ]
+          });
+        }
+        return "";
+      };
+      childProcess.spawn = (cmd, args) => {
+        spawnedArgs = { cmd, args };
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.kill = () => {};
+        setTimeout(() => {
+          child.stdout.emit("data", Buffer.from("container-exec-ok\\n"));
+          child.emit("close", 0);
+        }, 30);
+        return child;
+      };
+      syncBuiltinESMExports();
+      globalThis.fetch = async (url, init) => {
+        if (url.endsWith("/api/provisioner/claim")) {
+          if (!claimed) {
+            claimed = true;
+            return new Response(
+              JSON.stringify({
+                job: {
+                  job_id: "prov_exec_1",
+                  attempt_id: "att_exec_1",
+                  worker_id: "runner-solver-1",
+                  checkout_id: "master",
+                  mode: "exec_solver",
+                  backend_container: "fullmag-master-backend-1",
+                  ephemeral_dir: "/tmp/testlab-ephemeral-att_exec_1",
+                  exec_payload: {
+                    script_rel_path: "variants/fem-gpu-robin.py",
+                    files: [
+                      { path: "_testlab_supervisor.py", content_base64: Buffer.from("print('ok')").toString("base64") },
+                      { path: "package/variants/fem-gpu-robin.py", content_base64: Buffer.from("import fullmag").toString("base64") }
+                    ],
+                    env: {
+                      CUDA_VISIBLE_DEVICES: "GPU-1111-2222",
+                      FULLMAGVALID_DISCRETIZATION: "fem",
+                      FORBIDDEN_SECRET: "must-not-pass"
+                    },
+                    timeout_s: 120
+                  }
+                }
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(JSON.stringify({ job: null }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (url.endsWith("/api/provisioner/jobs/prov_exec_1/complete")) {
+          const body = JSON.parse(init.body);
+          writeSync(1, JSON.stringify({ stagedCount: stagedInput?.files?.length ?? 0, spawnedArgs, completed: body }) + "\\n");
+          process.exit(0);
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+      };
+    `);
+    const stdout = execFileSync(process.execPath, ["--import", preload, fileURLToPath(server)], {
+      env: {
+        PATH: "",
+        FULLMAGVALID_HUB_URL: hub,
+        FULLMAGVALID_PROVISIONER_TOKEN: token,
+        FULLMAG_MAIN_REPO: temp,
+        FULLMAGVALID_NODE_ID: "test-node",
+        FULLMAG_PROVISIONER_HEARTBEAT_MS: "5000",
+        TESTLAB_PROVISIONER_POLL_MS: "50",
+      },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    const parsed = JSON.parse(stdout.trim().split("\n").at(-1) || "null");
+    assert.equal(parsed.stagedCount, 2);
+    assert.equal(parsed.spawnedArgs.cmd, "docker");
+    assert.ok(parsed.spawnedArgs.args.includes("CUDA_VISIBLE_DEVICES=GPU-1111-2222"));
+    assert.ok(parsed.spawnedArgs.args.includes("FULLMAGVALID_DISCRETIZATION=fem"));
+    assert.ok(!parsed.spawnedArgs.args.some((a: string) => a.includes("FORBIDDEN_SECRET")));
+    assert.ok(!parsed.spawnedArgs.args.some((a: string) => a.startsWith("PYTHONPATH=")), "must preserve container PYTHONPATH");
+    assert.equal(parsed.completed.status, "ready");
+    assert.equal(parsed.completed.result.exit_code, 0);
+    assert.equal(parsed.completed.result.rusage.cpu_time_s, 0.42);
+    assert.equal(parsed.completed.result.output_files.length, 1);
+    assert.equal(parsed.completed.result.output_files[0].path, "observables.json");
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test("commitsHaveEquivalentSolverRuntime reuses only solver-neutral diffs and fails closed otherwise", async () => {
+  const mod = (await import(server.href)) as {
+    isSolverNeutralRepoPath: (p: string) => boolean;
+    commitsHaveEquivalentSolverRuntime: (
+      live: string,
+      target: string,
+      opts?: { repoPath?: string; listChangedFiles?: (a: string, b: string) => string[] },
+    ) => { equivalent: boolean; exact: boolean; changedFiles: string[]; impactingFiles: string[] };
+    canReuseBackendContainer: (opts: {
+      target: { running: boolean; backend_healthy: boolean; commit_sha: string; path?: string };
+      backendContainer: string | null;
+      frontendNetwork: string | null;
+      gpuAccess: string;
+      checkGpu?: (c: string) => boolean;
+      checkCommit?: (
+        c: string,
+        n: string | null,
+        sha: string,
+        opts?: { repoPath?: string },
+      ) => Promise<boolean | { matches: boolean; exact?: boolean; liveCommit?: string | null; note?: string | null }>;
+    }) => Promise<{
+      reusable: boolean;
+      reason: string | null;
+      note?: string | null;
+      liveCommit?: string | null;
+      exact?: boolean;
+    }>;
+  };
+
+  assert.equal(mod.isSolverNeutralRepoPath("testlab/portal/api/src/server.ts"), true);
+  assert.equal(mod.isSolverNeutralRepoPath("docs/plans/roadmap.md"), true);
+  assert.equal(mod.isSolverNeutralRepoPath("AGENTS.md"), true);
+  assert.equal(mod.isSolverNeutralRepoPath("crates/fullmag-runner/src/lib.rs"), false);
+  assert.equal(mod.isSolverNeutralRepoPath("packages/fullmag-py/src/fullmag/study.py"), false);
+  assert.equal(mod.isSolverNeutralRepoPath("backends/fem/src/mfem_bridge.cpp"), false);
+  assert.equal(mod.isSolverNeutralRepoPath("apps/control-room/src/app/page.tsx"), false);
+  assert.equal(mod.isSolverNeutralRepoPath("Cargo.toml"), false);
+  assert.equal(mod.isSolverNeutralRepoPath("Makefile"), false);
+  assert.equal(mod.isSolverNeutralRepoPath("docker/all-in-one/entrypoint.py"), false);
+  assert.equal(mod.isSolverNeutralRepoPath("testlab/../crates/lib.rs"), false);
+
+  const shaA = "4cf8db237b7db8ff26bca10408ec57f0b981dc90";
+  const shaB = "e9ef8e07877bb368540464046b3ac9ec998882bc";
+
+  const exact = mod.commitsHaveEquivalentSolverRuntime(shaA, shaA);
+  assert.equal(exact.equivalent, true);
+  assert.equal(exact.exact, true);
+
+  const neutral = mod.commitsHaveEquivalentSolverRuntime(shaA, shaB, {
+    listChangedFiles: () => [
+      "testlab/portal/api/src/server.ts",
+      "docs/plans/2026-12-12-fullmagvalid.md",
+      "AGENTS.md",
+    ],
+  });
+  assert.equal(neutral.equivalent, true);
+  assert.equal(neutral.exact, false);
+  assert.deepEqual(neutral.impactingFiles, []);
+
+  const solverImpact = mod.commitsHaveEquivalentSolverRuntime(shaA, shaB, {
+    listChangedFiles: () => [
+      "testlab/portal/api/src/server.ts",
+      "packages/fullmag-py/src/fullmag/study.py",
+    ],
+  });
+  assert.equal(solverImpact.equivalent, false);
+  assert.deepEqual(solverImpact.impactingFiles, ["packages/fullmag-py/src/fullmag/study.py"]);
+
+  const gitFailure = mod.commitsHaveEquivalentSolverRuntime(shaA, shaB, {
+    listChangedFiles: () => {
+      throw new Error("unknown revision");
+    },
+  });
+  assert.equal(gitFailure.equivalent, false);
+
+  const invalidSha = mod.commitsHaveEquivalentSolverRuntime("not-a-sha", shaB, {
+    listChangedFiles: () => [],
+  });
+  assert.equal(invalidSha.equivalent, false);
+
+  const reuseWithNote = await mod.canReuseBackendContainer({
+    target: { running: true, backend_healthy: true, commit_sha: shaB, path: "/tmp/repo" },
+    backendContainer: "fullmag-master-backend-1",
+    frontendNetwork: "fullmag-master_default",
+    gpuAccess: "required",
+    checkGpu: () => true,
+    checkCommit: async () => ({
+      matches: true,
+      exact: false,
+      liveCommit: shaA,
+      note: "binaria z 4cf8db237b7d są równoważne e9ef8e07877b",
+    }),
+  });
+  assert.equal(reuseWithNote.reusable, true);
+  assert.equal(reuseWithNote.exact, false);
+  assert.equal(reuseWithNote.liveCommit, shaA);
+  assert.match(reuseWithNote.note ?? "", /równoważne/);
+});
