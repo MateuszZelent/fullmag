@@ -35,6 +35,7 @@ import type {
   ScenarioVersionRecord,
 } from "@testlab/contracts";
 import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
+import { useToolbarRovingFocus } from "../hooks/useToolbarRovingFocus";
 import { testlabApi, type RemoteStatusResponse } from "../api/client";
 import type { StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
 import {
@@ -314,6 +315,11 @@ export function ScenarioCard(props: ScenarioCardProps) {
     if (item.left < bounds.left) strip.scrollLeft -= bounds.left - item.left + 6;
     if (item.right > bounds.right) strip.scrollLeft += item.right - bounds.right + 6;
   }, [activeKey]);
+  const onTabsKeyDown = useToolbarRovingFocus(tabsRef, {
+    itemSelector: '[role="tab"]:not(:disabled)',
+    orientation: "horizontal",
+    deps: [tabs.length, activeKey],
+  });
 
   return (
     <div className="tl-study-stage" data-testid="scenario-card" data-scenario-id={scenario.scenario_id}>
@@ -414,25 +420,29 @@ export function ScenarioCard(props: ScenarioCardProps) {
           {changed && <p className="tl-study-explanation">Zapisz lub odrzuć zmiany, aby zarządzać zapisanymi wersjami.</p>}
         </div>
         {scenario.freshness?.status === "needs_rerun" && (
-          <details className="tl-study-freshness">
-            <summary>Co zmieniło się od ostatniego uruchomienia?</summary>
-            <FreshnessBadge freshness={scenario.freshness} variant="banner" busy={props.queueing}
-              onRerunCurrentHead={readOnly ? undefined : () => isPhysical ? handleSelectFocus({ kind: "variants" }) : props.onRunCurrentBranch(version.version_id)} />
-          </details>
+          <div className="tl-study-freshness">
+            <FreshnessBadge
+              freshness={scenario.freshness}
+              variant="banner"
+              busy={props.queueing}
+              onRerunCurrentHead={
+                readOnly
+                  ? undefined
+                  : () =>
+                      isPhysical
+                        ? handleSelectFocus({ kind: "variants" })
+                        : props.onRunCurrentBranch(version.version_id)
+              }
+            />
+          </div>
         )}
-        <div className="tl-study-tabs" role="tablist" aria-label="Sekcje scenariusza" ref={tabsRef}
-          onKeyDown={event => {
-            const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-            const at = buttons.indexOf(event.target as HTMLButtonElement);
-            if (at < 0) return;
-            const key = event.key;
-            const next = key === "ArrowRight" ? (at + 1) % buttons.length :
-              key === "ArrowLeft" ? (at + buttons.length - 1) % buttons.length :
-              key === "Home" ? 0 : key === "End" ? buttons.length - 1 : null;
-            if (next === null) return;
-            event.preventDefault();
-            buttons[next]?.focus();
-          }}>
+        <div
+          className="tl-study-tabs"
+          role="tablist"
+          aria-label="Sekcje scenariusza"
+          ref={tabsRef}
+          onKeyDown={onTabsKeyDown}
+        >
           {tabs.map(({ key, label, icon: Icon, focus }) => (
             <button key={key} type="button" role="tab" id={tabId + "-" + key}
               data-testid={"scenario-subtab-" + key} aria-controls={tabId + "-content"}
@@ -477,7 +487,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
                 marginBottom: 10,
                 padding: "8px 10px",
                 borderRadius: 8,
-                background: "var(--fm-bg-subtle)",
+                background: "var(--fm-surface-1)",
               }}
             >
               <input

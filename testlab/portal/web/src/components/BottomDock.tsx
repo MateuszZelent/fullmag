@@ -6,7 +6,7 @@ import {
   ScrollText,
 } from "lucide-react";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   AttemptEventRecord,
   PortalStreamMessage,
@@ -15,6 +15,7 @@ import type {
 } from "@testlab/contracts";
 
 import { testlabApi } from "../api/client";
+import { useToolbarRovingFocus } from "../hooks/useToolbarRovingFocus";
 import { mergePortalEvents } from "../model/portalEvents";
 import { queueStatus } from "../model/runQueue";
 
@@ -106,16 +107,27 @@ function EventLog({ stream, refreshRevision, onSelectRun }: Pick<BottomDockProps
 }
 
 export function BottomDock(props: BottomDockProps) {
+  const toolbarRef = useRef<HTMLDivElement>(null);
   const tabs = [
     { id: "events", label: "Dziennik zdarzeń", icon: ScrollText, count: null },
     { id: "queue", label: "Kolejka", icon: ListChecks, count: props.pendingCount },
     { id: "workers", label: "Wykonawcy", icon: Cpu, count: props.workersReady ? props.workers.length : null },
   ] as const;
+  const onTabsKeyDown = useToolbarRovingFocus(toolbarRef, {
+    orientation: "horizontal",
+    deps: [props.activeTab, props.expanded],
+  });
 
   return (
     <div className="fm-footer" data-testid="bottom-dock">
       <div className="fm-footer__bar">
-        <div className="fm-footer__tabs" role="group" aria-label="Aktywność Hubu">
+        <div
+          ref={toolbarRef}
+          className="fm-footer__tabs"
+          role="toolbar"
+          aria-label="Aktywność Hubu"
+          onKeyDown={onTabsKeyDown}
+        >
           {tabs.map(({ id, label, icon: Icon, count }) => {
             const current = props.activeTab === id && props.expanded;
             return (

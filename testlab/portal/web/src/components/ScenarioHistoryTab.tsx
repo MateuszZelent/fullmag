@@ -478,7 +478,7 @@ function ScenarioHistory(props: ScenarioHistoryTabProps) {
                       <th
                         key={col.key}
                         scope="col"
-                        aria-sort={isSorted ? (sortDir === "asc" ? "ascending" : "descending") : undefined}
+                        aria-sort={isSorted ? (sortDir === "asc" ? "ascending" : "descending") : "none"}
                       >
                         <button
                           type="button"

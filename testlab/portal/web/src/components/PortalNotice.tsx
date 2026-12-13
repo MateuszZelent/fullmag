@@ -2,20 +2,27 @@ import { AlertTriangle, CheckCircle2, CircleAlert, Info, X } from "lucide-react"
 import { useCallback, useEffect, useState } from "react";
 
 export type NoticeTone = "ok" | "warn" | "info" | "danger";
+export interface BannerNotice {
+  readonly tone: NoticeTone;
+  readonly message: string;
+  readonly text?: string;
+  readonly retry?: () => void;
+}
 export interface BannerNoticeMessage {
   readonly tone: NoticeTone;
   readonly text: string;
+  readonly message?: string;
   readonly retry?: () => void;
 }
-type Message = BannerNoticeMessage;
+type Message = BannerNotice | BannerNoticeMessage;
 
 export function usePortalNotice() {
-  const [notice, setNotice] = useState<Message | null>(null);
+  const [notice, setNotice] = useState<BannerNoticeMessage | null>(null);
   const notify = useCallback((text: string | null, tone: NoticeTone = "ok", retry?: () => void) => {
-    setNotice(text ? { text, tone, retry } : null);
+    setNotice(text ? { text, message: text, tone, retry } : null);
   }, []);
   const reportProblem = useCallback((text: string, retry?: () => void) => {
-    setNotice({ text, tone: "danger", retry });
+    setNotice({ text, message: text, tone: "danger", retry });
   }, []);
   useEffect(() => {
     if (!notice || notice.retry || notice.tone === "danger" || notice.tone === "warn") return;
@@ -32,11 +39,12 @@ export function PortalNotice({ notice, onDismiss }: {
   readonly onDismiss?: () => void;
 }) {
   const Icon = icons[notice.tone];
+  const copy = notice.text ?? notice.message ?? "";
   return (
     <div className={`tl-notice tl-alert tl-alert--${notice.tone}`} data-testid="portal-notice"
       role={notice.tone === "danger" ? "alert" : "status"}>
       <Icon aria-hidden="true" size={18} />
-      <span>{notice.text}</span>
+      <span>{copy}</span>
       {notice.retry && (
         <button type="button" className="fm-button fm-button--secondary" onClick={notice.retry}>
           Spróbuj ponownie

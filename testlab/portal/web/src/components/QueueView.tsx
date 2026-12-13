@@ -108,6 +108,7 @@ export function QueueView(props: QueueViewProps) {
               onRerun={run => props.onRerunRun(run.lab_run_id)}
               rerunBusy={props.rerunBusy}
               onRunUpdated={queue.onRunUpdated}
+              onBackToStudy={props.onReturn}
             />
           </Suspense>
         ) : queue.selectedError ? (

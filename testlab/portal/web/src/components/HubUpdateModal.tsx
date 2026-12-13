@@ -224,6 +224,7 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
             type="button"
             className="tl-icon-btn"
             aria-label="Zamknij okno aktualizacji Hubu"
+            data-initial-focus=""
             onClick={props.onClose}
           >
             <X size={16} aria-hidden="true" />
@@ -297,7 +298,7 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
                     fontSize: 12,
                   }}
                 >
-                  <div style={{ padding: 8, borderRadius: 6, background: "var(--fm-surface-subtle, rgba(127,127,127,0.08))" }}>
+                  <div style={{ padding: 8, borderRadius: 6, background: "var(--fm-surface-1)" }}>
                     <div className="tl-section-kicker" style={{ marginBottom: 4 }}>Zainstalowany Hub</div>
                     <div style={{ fontFamily: "var(--fm-font-mono)", fontWeight: 600 }}>
                       <GitCommitHorizontal size={13} style={{ verticalAlign: "-2px", marginRight: 4 }} aria-hidden="true" />
@@ -309,7 +310,7 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
                     </div>
                   </div>
 
-                  <div style={{ padding: 8, borderRadius: 6, background: "var(--fm-surface-subtle, rgba(127,127,127,0.08))" }}>
+                  <div style={{ padding: 8, borderRadius: 6, background: "var(--fm-surface-1)" }}>
                     <div className="tl-section-kicker" style={{ marginBottom: 4 }}>
                       Docelowy origin/{snapshot.target_branch}
                     </div>
@@ -518,7 +519,7 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
                     fontSize: 11,
                     lineHeight: 1.45,
                     fontFamily: "var(--fm-font-mono)",
-                    background: "var(--fm-surface-subtle, rgba(0,0,0,0.22))",
+                    background: "var(--fm-surface-1)",
                     whiteSpace: "pre-wrap",
                     wordBreak: "break-word",
                   }}

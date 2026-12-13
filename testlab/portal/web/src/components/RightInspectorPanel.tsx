@@ -140,8 +140,8 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
 
   if (!props.scenario && !props.selectedRun) {
     return (
-      <div className="fm-inspector fm-inspector--empty" data-domain="geometry">
-        <div className="fm-inspector__header">
+      <div className="fm-inspector fm-inspector--empty" data-slot="inspector-root" data-domain="geometry">
+        <div className="fm-inspector__header" data-slot="inspector-header">
           <div className="fm-inspector__path-bar">
             <span style={{ fontSize: 12, color: "var(--fm-text-muted)" }}>
               FullMagValid / Inspektor
@@ -207,7 +207,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
       data-testid="right-inspector-panel"
     >
       {/* Sticky Contextual Inspector Header */}
-      <div className="fm-inspector__header">
+      <div className="fm-inspector__header" data-slot="inspector-header">
         <div className="fm-inspector__path-bar">
           <nav className="fm-inspector__breadcrumbs" aria-label="Ścieżka inspektora">
             <ol className="fm-inspector__breadcrumb-list">
@@ -304,7 +304,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
         ) : <div role="status" className="tl-inspector-notice">Pobieranie wersji…</div>
       )}
       {/* Scrollable Inspector Body */}
-      <div className="tl-inspector-body">
+      <div className="tl-inspector-body" data-slot="inspector-body">
         {props.activeTab === "revision" && props.targetRevision && props.onChangeTargetRevision ? (
           /* Dedicated Revision & Execution Target Inspector */
           <>

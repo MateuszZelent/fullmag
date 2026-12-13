@@ -2,6 +2,7 @@ import { Box, RefreshCw, SlidersHorizontal } from "lucide-react";
 import type { FemAirboxConfig, LlgIntegratorChoice, StudyVariantConfigRecord } from "@testlab/contracts";
 import { airboxNumber, classifyPlan, type AirboxField } from "../model/studyPlan";
 import { formatPolishCount } from "../model/studyStudioModel";
+import { NumericDraftInput } from "./NumericDraftInput";
 import type { StudyPlanner, SweepPreset } from "./useStudyPlanner";
 
 export interface PlannerProps {
@@ -116,28 +117,33 @@ const numbers: Record<AirboxField, { suffix: string; label: string; hint?: strin
   optimize_iterations: { suffix: "iterations", label: "Iteracje optymalizacji", hint: "Domyślnie" },
 };
 
-function NumericDraftInput({ prefix, planner, field }: PlannerProps & { field: AirboxField }) {
+function AirboxNumericField({ prefix, planner, field }: PlannerProps & { field: AirboxField }) {
   const { settings: { airbox, drafts } } = planner;
   const meta = numbers[field];
   const id = `${prefix === "wizard" ? "wiz" : "st"}-ab-${meta.suffix}`;
+  const currentNum = typeof airbox[field] === "number" ? airbox[field] : null;
   const raw = drafts[field] ?? String(airbox[field] ?? "");
   const issue = drafts[field] == null ? null : airboxNumber(field, raw).issue;
   const autoSize = field === "hmax_nm" && airbox.mode === "auto";
+  const isInt = field === "max_dofs" || field === "optimize_iterations";
   return (
     <div className="tl-field">
       <label className="tl-label" htmlFor={id}>{autoSize ? "Limit pilota h_max (nm)" : meta.label}</label>
-      <input id={id} type="text" name={`airbox_${field}`} className="tl-input tl-input--mono"
-        inputMode={field === "max_dofs" || field === "optimize_iterations" ? "numeric" : field.startsWith("field_") ? "text" : "decimal"}
-        value={raw} placeholder={meta.hint} autoComplete="off" spellCheck={false}
-        aria-invalid={Boolean(issue)} aria-describedby={issue ? `${id}-issue` : `${prefix}-airbox-hint`}
-        onChange={event => planner.setNumber(field, event.target.value)}
-        onBlur={() => planner.finishNumber(field)}
-        onKeyDown={event => {
-          if (event.nativeEvent.isComposing || (event.key !== "Enter" && event.key !== "Escape")) return;
-          event.preventDefault();
-          event.stopPropagation();
-          planner.finishNumber(field, event.key === "Escape");
-        }} />
+      <NumericDraftInput
+        id={id}
+        name={`airbox_${field}`}
+        className="tl-input tl-input--mono"
+        value={currentNum}
+        rawDraft={raw}
+        integer={isInt}
+        inputMode={isInt ? "numeric" : field.startsWith("field_") ? "text" : "decimal"}
+        placeholder={meta.hint}
+        ariaInvalid={Boolean(issue)}
+        ariaDescribedBy={issue ? `${id}-issue` : `${prefix}-airbox-hint`}
+        onDraftChange={next => planner.setNumber(field, next)}
+        onFinish={revert => planner.finishNumber(field, revert)}
+        onCommit={next => planner.updateAirbox({ [field]: next } as Partial<FemAirboxConfig>)}
+      />
       {issue && <small className="tl-plan-issue" id={`${id}-issue`}>{issue}</small>}
     </div>
   );
@@ -170,7 +176,7 @@ function AirboxOptions({ prefix, planner }: PlannerProps) {
           </select>
         </div>
         {planner.fields.filter(field => field !== "optimize_iterations").map(field => (
-          <NumericDraftInput key={field} field={field} prefix={prefix} planner={planner} />
+          <AirboxNumericField key={field} field={field} prefix={prefix} planner={planner} />
         ))}
         <div className="tl-field">
           <label className="tl-label" htmlFor={`${id}-opt`}>Optymalizacja siatki</label>
@@ -182,7 +188,7 @@ function AirboxOptions({ prefix, planner }: PlannerProps) {
             <option value="None">Wyłączona</option>
           </select>
         </div>
-        {airbox.optimize !== "None" && <NumericDraftInput field="optimize_iterations" prefix={prefix} planner={planner} />}
+        {airbox.optimize !== "None" && <AirboxNumericField field="optimize_iterations" prefix={prefix} planner={planner} />}
       </div>
       {airbox.mode === "auto" && (
         <label className="tl-plan-force">

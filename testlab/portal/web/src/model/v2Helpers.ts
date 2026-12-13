@@ -16,6 +16,48 @@ import type {
 
 export const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 
+export function formatPolishCount(
+  count: number,
+  forms: readonly [singular: string, few: string, many: string],
+): string {
+  const abs = Math.abs(Math.trunc(count));
+  const mod10 = abs % 10;
+  const mod100 = abs % 100;
+  if (abs === 1) return `${count} ${forms[0]}`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) {
+    return `${count} ${forms[1]}`;
+  }
+  return `${count} ${forms[2]}`;
+}
+
+export function buildGitHubOAuthStartHref(returnToPathAndQuery: string): string {
+  const trimmed = returnToPathAndQuery.trim();
+  if (!trimmed || trimmed === "/" || !trimmed.startsWith("/") || trimmed.startsWith("//")) {
+    return "/api/auth/github/start";
+  }
+  return `/api/auth/github/start?return_to=${encodeURIComponent(trimmed)}`;
+}
+
+export interface ParseNumericDraftOptions {
+  readonly min?: number;
+  readonly max?: number;
+  readonly integer?: boolean;
+}
+
+export function parseNumericDraft(
+  raw: string,
+  options?: ParseNumericDraftOptions,
+): number | null {
+  const normalized = raw.trim().replace(",", ".");
+  if (!normalized) return null;
+  const parsed = Number(normalized);
+  if (!Number.isFinite(parsed)) return null;
+  if (options?.integer && !Number.isInteger(parsed)) return null;
+  if (options?.min !== undefined && parsed < options.min) return null;
+  if (options?.max !== undefined && parsed > options.max) return null;
+  return parsed;
+}
+
 export interface TargetRevisionSelection {
   readonly kind: TargetRefKind;
   readonly refName: string;
@@ -200,7 +242,7 @@ export function getFreshnessVisualMeta(
         status,
         label:
           count > 0
-            ? `Wymaga powtórzenia (${count} ${count === 1 ? "plik" : count < 5 ? "pliki" : "plików"})`
+            ? `Wymaga powtórzenia (${formatPolishCount(count, ["plik", "pliki", "plików"])})`
             : freshness?.scenario_version_changed
               ? "Wymaga powtórzenia (nowa wersja)"
               : "Wymaga powtórzenia",

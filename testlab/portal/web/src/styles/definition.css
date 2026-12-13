@@ -299,7 +299,7 @@
   }
 }
 
-@container criteria-table (inline-size < 920px) {
+@container criteria-table (inline-size < 680px) {
   .tl-definition-workspace .tl-criteria-table tbody td {
     padding: 0;
   }
@@ -317,7 +317,7 @@
   }
 }
 
-@container criteria-table (540px <= inline-size < 920px) {
+@container criteria-table (540px <= inline-size < 680px) {
   .tl-definition-workspace .tl-criteria-table tbody tr {
     grid-template-columns: repeat(6, minmax(0, 1fr));
   }

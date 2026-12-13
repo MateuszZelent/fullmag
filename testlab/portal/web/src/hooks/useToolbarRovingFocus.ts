@@ -12,12 +12,13 @@ const ARROW_KEY_OWNERS =
 export interface ToolbarRovingFocusOptions {
   itemSelector?: string;
   orientation?: "horizontal" | "vertical";
+  activateOnFocus?: boolean;
   deps?: DependencyList;
 }
 
 function getToolbarItems(toolbar: HTMLElement, itemSelector: string): HTMLElement[] {
   return Array.from(toolbar.querySelectorAll<HTMLElement>(itemSelector)).filter(
-    (item) => item.closest("[role='toolbar']") === toolbar,
+    (item) => item.closest("[role='toolbar'], [role='tablist']") === toolbar,
   );
 }
 
@@ -31,6 +32,7 @@ export function useToolbarRovingFocus<T extends HTMLElement = HTMLDivElement>(
   {
     itemSelector = "button:not(:disabled)",
     orientation = "vertical",
+    activateOnFocus = false,
     deps = [],
   }: ToolbarRovingFocusOptions = {},
 ): (event: ReactKeyboardEvent<T>) => void {
@@ -41,8 +43,16 @@ export function useToolbarRovingFocus<T extends HTMLElement = HTMLDivElement>(
     if (items.length === 0) return;
 
     const focused = items.find((item) => item.contains(document.activeElement));
-    const current = focused ?? items.find(item => item.getAttribute("aria-pressed") === "true")
-      ?? items.find(item => item.tabIndex === 0) ?? items[0];
+    const current =
+      focused ??
+      items.find(
+        (item) =>
+          item.getAttribute("aria-pressed") === "true" ||
+          item.getAttribute("aria-selected") === "true" ||
+          item.getAttribute("aria-expanded") === "true",
+      ) ??
+      items.find((item) => item.tabIndex === 0) ??
+      items[0];
     for (const item of items) {
       item.tabIndex = item === current ? 0 : -1;
     }
@@ -84,7 +94,8 @@ export function useToolbarRovingFocus<T extends HTMLElement = HTMLDivElement>(
         item.tabIndex = index === nextIndex ? 0 : -1;
       });
       items[nextIndex]?.focus();
+      if (activateOnFocus) items[nextIndex]?.click();
     },
-    [itemSelector, orientation],
+    [activateOnFocus, itemSelector, orientation],
   );
 }

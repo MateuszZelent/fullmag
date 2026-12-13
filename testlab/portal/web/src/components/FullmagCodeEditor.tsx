@@ -1,5 +1,5 @@
 import { completionKeymap } from "@codemirror/autocomplete";
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import {
   bracketMatching,
   foldGutter,
@@ -87,6 +87,7 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
 
   const languageCompartment = useMemo(() => new Compartment(), []);
   const readOnlyCompartment = useMemo(() => new Compartment(), []);
+  const tabKeymapCompartment = useMemo(() => new Compartment(), []);
   const dslCompartment = useMemo(() => new Compartment(), []);
   const ariaCompartment = useMemo(() => new Compartment(), []);
   const [languageError, setLanguageError] = useState(false);
@@ -138,14 +139,21 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
           EditorState.readOnly.of(readOnly),
           EditorView.editable.of(!readOnly),
         ]),
+        tabKeymapCompartment.of(readOnly ? [] : keymap.of([indentWithTab])),
         ariaCompartment.of(contentAttributes),
         keymap.of([
-          // Keep Tab and Shift+Tab available for keyboard navigation.
           ...defaultKeymap,
           ...historyKeymap,
           ...foldKeymap,
           ...completionKeymap,
           ...searchKeymap,
+          {
+            key: "Escape",
+            run: (view) => {
+              view.contentDOM.blur();
+              return true;
+            },
+          },
         ]),
         EditorView.updateListener.of((update) => {
           if (applyingExternalRef.current || !update.docChanged) return;
@@ -206,17 +214,20 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
     });
   }, [language, readOnly, dslCompartment]);
 
-  // Sync readOnly compartment
+  // Sync readOnly & Tab indentation compartments (keeps Tab free in readOnly mode)
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
-      effects: readOnlyCompartment.reconfigure([
-        EditorState.readOnly.of(readOnly),
-        EditorView.editable.of(!readOnly),
-      ]),
+      effects: [
+        readOnlyCompartment.reconfigure([
+          EditorState.readOnly.of(readOnly),
+          EditorView.editable.of(!readOnly),
+        ]),
+        tabKeymapCompartment.reconfigure(readOnly ? [] : keymap.of([indentWithTab])),
+      ],
     });
-  }, [readOnly, readOnlyCompartment]);
+  }, [readOnly, readOnlyCompartment, tabKeymapCompartment]);
 
   // Sync aria attributes
   useEffect(() => {

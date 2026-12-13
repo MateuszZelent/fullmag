@@ -28,6 +28,7 @@ import {
 import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
+import { NumericDraftInput } from "./NumericDraftInput";
 
 export interface ScenarioDraftFormProps {
   readonly state: DraftFormState;
@@ -400,15 +401,14 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
             <label className="tl-label" htmlFor="tl-draft-timeout">
               Limit czasu (s)
             </label>
-            <input
+            <NumericDraftInput
               id="tl-draft-timeout"
-              type="number"
+              className="tl-input tl-input--mono"
+              value={Number.isFinite(Number(state.timeout_s)) && state.timeout_s.trim() ? Number(state.timeout_s) : 600}
               min={1}
               max={86400}
-              className="tl-input tl-input--mono"
-              value={state.timeout_s}
-              onChange={(e) => props.onChange({ ...state, timeout_s: e.target.value })}
-              required
+              integer
+              onCommit={(next) => props.onChange({ ...state, timeout_s: String(next) })}
             />
           </div>
 
@@ -819,7 +819,7 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
           onChange={entrypointSource => props.onChange({ ...state, entrypointSource })}
         />
         {sourceMissing && (
-          <div className="tl-alert" role="alert" id="tl-draft-source-error">
+          <div className="tl-alert tl-alert--danger" role="alert" id="tl-draft-source-error">
             Uzupełnij kod w pliku <code>{entrypoint}</code>, aby zapisać wersję.
           </div>
         )}
@@ -832,7 +832,7 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
       </section>
 
       {props.errorMessage ? (
-        <div className="tl-alert" role="alert">
+        <div className="tl-alert tl-alert--danger" role="alert">
           <strong>{props.errorMessage}</strong>
           {props.validationIssues.length > 0 ? (
             <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>

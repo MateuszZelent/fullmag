@@ -1,7 +1,7 @@
 import { Activity, AlertTriangle, CheckCircle2, LineChart, RefreshCw, TrendingDown } from "lucide-react";
 import {
   useCallback, useEffect, useId, useMemo, useRef, useState,
-  type KeyboardEvent, type PointerEvent, type RefObject,
+  type PointerEvent, type RefObject,
 } from "react";
 
 import type {
@@ -9,6 +9,7 @@ import type {
   StudyResultsComparisonResponse,
 } from "@testlab/contracts";
 import { testlabApi } from "../api/client";
+import { useToolbarRovingFocus } from "../hooks/useToolbarRovingFocus";
 import {
   convergenceMetricLabel, describeDevice, distinguishSeriesLabels, formatCommitOrRunKey,
 } from "../model/resultPresentation";
@@ -210,20 +211,19 @@ function CampaignResults(props: ConvergenceChartsViewProps) {
   }, [comparisonRequest.data]);
   const convergence = convergenceRequest.data;
   const { error, loading, lastSuccess: menu } = isConvergence ? convergenceRequest : comparisonRequest;
+  const subtabsRef = useRef<HTMLDivElement>(null);
+  const onSubtabsKeyDown = useToolbarRovingFocus(subtabsRef, {
+    itemSelector: '[role="tab"]:not(:disabled)',
+    orientation: "horizontal",
+    activateOnFocus: true,
+    deps: [subView],
+  });
   const tabProps = (id: ResultsSubView) => ({
     id: `${tabId}-${id}`,
     tabIndex: subView === id ? 0 : -1,
     "aria-controls": `${tabId}-panel`,
     "aria-selected": subView === id,
     onClick: () => handleSelectSubView(id),
-    onKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => {
-      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-      event.preventDefault();
-      const next = event.key === "Home" ? "trajectories" : event.key === "End" ? "convergence" :
-        id === "convergence" ? "trajectories" : "convergence";
-      handleSelectSubView(next);
-      document.getElementById(`${tabId}-${next}`)?.focus();
-    },
   });
 
   const visibleChannels = useMemo(
@@ -509,7 +509,13 @@ function CampaignResults(props: ConvergenceChartsViewProps) {
       {/* Sub-navigation & controls */}
       <div className="tl-surface-card">
         <div className="tl-results-toolbar">
-          <div className="tl-subtabs-bar tl-subtabs-bar--inline" role="tablist" aria-label="Widoki wyników i zbieżności">
+          <div
+            ref={subtabsRef}
+            className="tl-subtabs-bar tl-subtabs-bar--inline"
+            role="tablist"
+            aria-label="Widoki wyników i zbieżności"
+            onKeyDown={onSubtabsKeyDown}
+          >
             <button
               type="button"
               role="tab"

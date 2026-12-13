@@ -22,7 +22,9 @@ import {
 import { campaignSettings, pythonWizardCriteria, reconcileWizardCriteria, studyId } from "../model/studyPlan";
 import { formatPolishCount } from "../model/studyStudioModel";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { NumericDraftInput } from "./NumericDraftInput";
 import { OracleOptions, StudyPlanControls } from "./StudyPlanControls";
+export { NumericDraftInput };
 import { StudyPlanQueue } from "./StudyPlanQueue";
 import { StudyPlanScripts } from "./StudyPlanScripts";
 import { useStudySubmission, type StudyChangeEvents } from "./StudySubmission";
