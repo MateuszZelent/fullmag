@@ -85,6 +85,20 @@
       ]
     },
     {
+      "id": "floquet-shift-recovery",
+      "symbols": [
+        "hill-bloch-matrix",
+        "hill-separated-vector",
+        "hill-unshifted-mu",
+        "hill-rayleigh-mu"
+      ],
+      "sources": [
+        "signed-q-realification",
+        "hill-shift-recovery",
+        "test-signed-q-realification"
+      ]
+    },
+    {
       "id": "floquet-tw-sidebands",
       "symbols": [
         "delta",
@@ -466,6 +480,30 @@
       "id": "mu",
       "latex": "$\\mu$",
       "meaning": "Wykładnik Floqueta.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hill-bloch-matrix",
+      "latex": "$L_Q$",
+      "meaning": "Macierz Hilla przed przesunięciem widma dla danego wektora Blocha.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hill-separated-vector",
+      "latex": "$\\mathbf v$",
+      "meaning": "Zespolony wektor własny w pierwotnych współrzędnych harmonicznych.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "hill-unshifted-mu",
+      "latex": "$\\widetilde\\mu$",
+      "meaning": "Wykładnik po odjęciu przesunięcia rozdzielającego sprzężone widma.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "hill-rayleigh-mu",
+      "latex": "$\\mu_{\\rm R}$",
+      "meaning": "Wykładnik obliczony ilorazem Rayleigha na pierwotnej macierzy.",
       "si_unit": "$\\mathrm{s^{-1}}$"
     },
     {
@@ -1237,6 +1275,12 @@
       "path": "backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp",
       "symbol": "void test_periodic_demag_weak_form",
       "responsibility": "Sprawdza przyrost pola P1 i P2 z dokładnych całek elementowych dla Γ, małego Q i obu znaków Q."
+    },
+    {
+      "id": "hill-shift-recovery",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "void refine_separated_exponent",
+      "responsibility": "Koryguje wykładnik na nieprzesuniętej macierzy Hilla i ponownie sprawdza względne residuum."
     },
     {
       "id": "signed-q-realification",

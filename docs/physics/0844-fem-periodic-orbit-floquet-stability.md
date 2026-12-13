@@ -304,6 +304,10 @@ implementacja przyjmuje stałe odstrojenie.
 | $\eta$ | Współrzędne zaburzenia. | $1$ |
 | $A$ | Generator wariacyjny. | $\mathrm{s^{-1}}$ |
 | $\mu$ | Wykładnik Floqueta. | $\mathrm{s^{-1}}$ |
+| $L_Q$ | Macierz Hilla przed przesunięciem widma dla danego wektora Blocha. | $\mathrm{s^{-1}}$ |
+| $\mathbf v$ | Zespolony wektor własny w pierwotnych współrzędnych harmonicznych. | $1$ |
+| $\widetilde\mu$ | Wykładnik po odjęciu przesunięcia rozdzielającego sprzężone widma. | $\mathrm{s^{-1}}$ |
+| $\mu_{\rm R}$ | Wykładnik obliczony ilorazem Rayleigha na pierwotnej macierzy. | $\mathrm{s^{-1}}$ |
 | $\rho$ | Mnożnik Floqueta. | $1$ |
 | $\omega_p$ | Częstość podstawowa. | $\mathrm{s^{-1}}$ |
 | $h$ | Indeks harmonicznej wyjściowej. | $1$ |
@@ -520,6 +524,33 @@ Dla wymiany w komórce okresowej solver przygotowuje raz dla danego $\mathbf Q$ 
 Pochodną lokalnego pola anizotropii jednoosiowej i kubicznej solver oblicza analitycznie w każdym reprezentancie. Rzeczywista macierz pochodnych mnoży zespolone zaburzenie. Węzły połączone warunkiem okresowym muszą mieć zgodne osie łatwe, z dokładnością do znaku. Stałe pole zewnętrzne i zadane pole RF mają zerową pochodną po namagnesowaniu, lecz wchodzą do wariacji momentu siły przez zmianę kierunku namagnesowania. Przy $\mathbf Q=0$ solver stosuje opisany wyżej operator pola Dirichleta przy braku dodatkowych sprzężeń nielokalnych. Gdy występuje DMI, IPMA, wymiana międzywarstwowa, exchange bias albo inna realizacja demagnetyzacji, oblicza pochodną pełnego pola komórki przez różnice centralne. Normalizuje osobno część rzeczywistą i urojoną kierunku, stosuje bezwymiarowy krok $10^{-5}$ i przywraca skalę zaburzenia.
 
 Przy ustalonym $Q\ne 0$ zespolona macierz Hilla $L_Q$ i jej sprzężenie mogą mieć prawie pokrywające się widma. Rzeczywista reprezentacja zawiera obie kopie. Blisko punktu $\Gamma$ nawet mała domieszka drugiej kopii po normalizacji może spełnić test residuum i zmienić listę dominujących modów. Przed przejściem do reprezentacji rzeczywistej solver dodaje do przekątnej $i s$, gdzie $s=2\max(\|L_Q\|_\infty,\omega)$ ma jednostkę $\mathrm{s^{-1}}$. Normę oblicza po ewentualnym wydzieleniu kierunku fazowego. Ponieważ $|\operatorname{Im}\mu|\leq\|L_Q\|_\infty$, wartości $\mu+i s$ leżą w górnej półpłaszczyźnie, a $\overline{\mu}-i s$ w dolnej. Solver odzyskuje dokładnie tyle par z górnej półpłaszczyzny, ile wynosi wymiar zespolony. Odejmuje $i s$ przed obliczeniem residuum na pierwotnej macierzy, sprowadzeniem wykładników do pasma podstawowego i porównaniem obcięć. Oba znaki $Q$ wymagają osobnych obliczeń.
+
+Przesunięcie służy wyłącznie do rozdzielenia kopii widma.
+Gdy częstość szybkiego modu jest bardzo duża, odjęcie $i s$
+może zatrzeć część częstości wolnego modu. W torze FEM CPU dla
+$Q\ne 0$ solver najpierw sprawdza otrzymaną parę na macierzy bez
+przesunięcia. Dla pary spełniającej ten warunek oblicza poprawkę
+z iloczynu skalarnego wektora z jego residuum.
+
+```{math}
+:label: floquet-shift-recovery
+\mu_{\rm R}=\widetilde\mu+
+\frac{\mathbf v^{\mathsf H}(L_Q\mathbf v-\widetilde\mu\,\mathbf v)}
+     {\mathbf v^{\mathsf H}\mathbf v}
+=\frac{\mathbf v^{\mathsf H} L_Q\mathbf v}{\mathbf v^{\mathsf H}\mathbf v}.
+```
+
+Wektor $\mathbf v$ ma niezerową normę, a wykładnik $\widetilde\mu$
+jest wartością po odjęciu przesunięcia. Po poprawce residuum jest
+w dokładnej arytmetyce prostopadłe do $\mathbf v$. Dlatego iloraz
+Rayleigha minimalizuje normę residuum dla tego samego wektora.
+Dla macierzy nienormalnej małe residuum samo w sobie nie wyznacza
+błędu wartości własnej. Solver zachowuje poprawkę tylko wtedy,
+gdy wynik jest skończony i względne residuum na $L_Q$ nie wzrosło.
+Oba testy używają tego samego iloczynu $L_Q\mathbf v$.
+Nie zmienia się koszt złożenia operatora ani liczba wywołań pola.
+Weryfikacja obcięć i replik korzysta już z wybranej pary.
+Przy $Q=0$ solver nie stosuje tej korekty.
 
 Test dwóch niezależnych spinów sprawdza utratę cyfr przy odejmowaniu
 przesunięcia. Oba spiny pozostają wzdłuż osi $z$. Wzdłużna pompa
@@ -1124,6 +1155,7 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `examples/validation/export_fem_forced_2b_fixture.py` | `render_fixture` | Sprawdza siatkę, domknięcie orbity i monodromię przed zapisaniem danych testu ABI. |
 | `scripts/ci/run_fem_positive_mass_contract.py` | `CONTRACT_PROFILES` | Dołącza test ABI wymuszonej orbity do profilu MFEM/SLEPc i wymaga potwierdzenia po sprawdzeniu wszystkich sektorów. |
 | `backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp` | `void test_periodic_demag_weak_form` | Sprawdza przyrost pola P1 i P2 z dokładnych całek elementowych dla Γ, małego Q i obu znaków Q. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `void refine_separated_exponent` | Koryguje wykładnik na nieprzesuniętej macierzy Hilla i ponownie sprawdza względne residuum. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `FloquetHillStatus solve_dense_spectrum` | Rozdziela sprzężone kopie dla niezerowego Q, weryfikuje pary na pierwotnym operatorze i sprawdza krotność wokół fazy 2C. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `near_gamma_preserves_signed_complex_bloch_exponents` | Sprawdza obie kołowe polaryzacje przy małych dodatnich i ujemnych Q, także po dołączeniu niezależnego szybkiego spinu. |
 | `crates/fullmag-runner/src/orbit_branch.rs` | `phase_samples_sha256` | Wiąże punkt kontynuacji z próbkami namagnesowania za pomocą SHA-256. |
