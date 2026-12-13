@@ -309,10 +309,55 @@ pub(crate) fn build_live_status(
         .as_ref()
         .and_then(solver_completion_record);
 
+    let stage_solver_method = completion
+        .filter(|stage| stage.status != crate::types::StageLifecycleState::Pending)
+        .and_then(|stage| stage.current_settle_step_method.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            snapshot.stage_execution.as_ref().and_then(|se| {
+                se.stages
+                    .iter()
+                    .rev()
+                    .filter(|stage| stage.status != crate::types::StageLifecycleState::Pending)
+                    .find_map(|stage| {
+                        stage
+                            .current_settle_step_method
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                    })
+            })
+        })
+        .map(str::to_owned);
+    let resolved_relaxation_algorithm =
+        relaxation_algorithm_from_metadata(snapshot.metadata.as_deref())
+            .or_else(|| {
+                completion
+                    .filter(|stage| stage.status != crate::types::StageLifecycleState::Pending)
+                    .and_then(|stage| stage.current_settle_step_method.as_deref())
+                    .and_then(RelaxationAlgorithm::parse)
+            })
+            .or_else(|| {
+                snapshot.stage_execution.as_ref().and_then(|se| {
+                    se.stages
+                        .iter()
+                        .rev()
+                        .filter(|stage| stage.status != crate::types::StageLifecycleState::Pending)
+                        .find_map(|stage| {
+                            stage
+                                .current_settle_step_method
+                                .as_deref()
+                                .and_then(RelaxationAlgorithm::parse)
+                        })
+                })
+            });
+
     let solver = SolverSummary {
         state: solver_lifecycle.clone(),
-        algorithm: None,
-        relaxation_algorithm: relaxation_algorithm_from_metadata(snapshot.metadata.as_deref()),
+        algorithm: stage_solver_method
+            .or_else(|| resolved_relaxation_algorithm.map(|algo| algo.as_str().to_owned())),
+        relaxation_algorithm: resolved_relaxation_algorithm,
         dt: latest.map(|s| s.dt),
         max_torque_t: max_torque_apm.and_then(torque_t_from_apm),
         max_torque_apm,
@@ -2226,5 +2271,89 @@ mod tests {
         let fem_json = build_status_json(&fem_snapshot);
         assert_eq!(fem_json["domain"]["discretization"], "fem");
         assert_eq!(fem_json["domain"]["source_scene_revision"], 19);
+    }
+
+    #[test]
+    fn status_preserves_completed_relax_algorithm_when_returning_to_awaiting_command() {
+        let request: crate::types::CurrentLiveSnapshotRequest =
+            serde_json::from_value(serde_json::json!({
+                "session_id": "h6-relax-algo-test",
+            }))
+            .unwrap();
+        let mut snapshot = crate::session::default_current_live_state(&request);
+        let mut stage = crate::session::accepted_stage_record(
+            "relax_1",
+            Some("relax".into()),
+            crate::types::StageLifecycleState::Completed,
+        );
+        stage.current_settle_step_method = Some("projected_gradient_bb".into());
+        snapshot.stage_execution = Some(crate::session::accepted_stage_execution_state(
+            vec![stage],
+            crate::types::RuntimeLifecycleState::AwaitingCommand,
+        ));
+        let status = build_live_status(
+            std::path::Path::new("/tmp/workspace"),
+            &snapshot,
+            &CurrentDisplaySelection::default(),
+            &DisplayPresentationState::default(),
+            &CurrentWorkspaceSelection::default(),
+            &CurrentWorkspaceRibbon::default(),
+            &CurrentWorkspaceLayout::default(),
+            "api:1",
+            0,
+            0,
+            SessionConnectivity::Connected,
+        );
+        let status_json = serde_json::to_value(status).expect("status should serialize");
+        assert_eq!(
+            status_json["solver"]["algorithm"],
+            serde_json::json!("projected_gradient_bb")
+        );
+        assert_eq!(
+            status_json["solver"]["relaxation_algorithm"],
+            serde_json::json!("projected_gradient_bb")
+        );
+
+        // Multi-stage regression: a trailing Pending stage ("rk45") must never
+        // shadow an earlier Completed relax stage ("projected_gradient_bb").
+        let mut completed_relax = crate::session::accepted_stage_record(
+            "relax_1",
+            Some("relax".into()),
+            crate::types::StageLifecycleState::Completed,
+        );
+        completed_relax.converged = true;
+        completed_relax.current_settle_step_method = Some("projected_gradient_bb".into());
+        let mut pending_run = crate::session::accepted_stage_record(
+            "run_2",
+            Some("run".into()),
+            crate::types::StageLifecycleState::Pending,
+        );
+        pending_run.current_settle_step_method = Some("rk45".into());
+        snapshot.stage_execution = Some(crate::session::accepted_stage_execution_state(
+            vec![completed_relax, pending_run],
+            crate::types::RuntimeLifecycleState::AwaitingCommand,
+        ));
+        let multi_status = build_live_status(
+            std::path::Path::new("/tmp/workspace"),
+            &snapshot,
+            &CurrentDisplaySelection::default(),
+            &DisplayPresentationState::default(),
+            &CurrentWorkspaceSelection::default(),
+            &CurrentWorkspaceRibbon::default(),
+            &CurrentWorkspaceLayout::default(),
+            "api:1",
+            0,
+            0,
+            SessionConnectivity::Connected,
+        );
+        let multi_json = serde_json::to_value(multi_status).expect("status should serialize");
+        assert_eq!(
+            multi_json["solver"]["algorithm"],
+            serde_json::json!("projected_gradient_bb")
+        );
+        assert_eq!(
+            multi_json["solver"]["relaxation_algorithm"],
+            serde_json::json!("projected_gradient_bb")
+        );
     }
 }

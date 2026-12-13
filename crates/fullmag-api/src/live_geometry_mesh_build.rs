@@ -492,15 +492,23 @@ pub(crate) fn bound_geometry_mesh_is_current(
     scene: &SceneDocument,
 ) -> Option<bool> {
     let workspace = snapshot.mesh_workspace.as_ref()?;
+    if workspace["schema_version"].as_str()
+        == Some(crate::live_scene_preparation::LIVE_SCENE_PREPARATION_READ_MODEL_SCHEMA)
+    {
+        return None;
+    }
     let binding = workspace.get("geometry_input_binding")?;
+    let source = workspace.get("mesh_summary");
+    if source
+        .and_then(|summary| summary.get("source_kind"))
+        .and_then(Value::as_str)
+        != Some("geometry_only_shared_domain")
+    {
+        return None;
+    }
     Some(snapshot.fem_mesh.as_ref().is_some_and(|mesh| {
-        let source = workspace.get("mesh_summary");
         let generation = mesh.generation_id.as_deref();
         binding["schema_version"].as_str() == Some(GEOMETRY_INPUT_BINDING_SCHEMA)
-            && source
-                .and_then(|summary| summary.get("source_kind"))
-                .and_then(Value::as_str)
-                == Some("geometry_only_shared_domain")
             && generation.is_some_and(|generation| !generation.is_empty())
             && binding["generation_id"].as_str() == generation
             && binding["mesh_id"].as_str() == Some(mesh.mesh_id.as_str())

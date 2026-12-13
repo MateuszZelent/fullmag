@@ -194,9 +194,11 @@ def _solve_harmonic(
     counts: NDArray[np.int64],
     boundary: str,
     beta_per_m: float | None,
+    *,
+    quadrature: int = _REFERENCE_QUADRATURE,
 ) -> tuple[NDArray[np.float64], dict[str, Any]]:
     layout, spacing = _boundary_layout(bounds, counts)
-    sample_quadrature = _REFERENCE_QUADRATURE
+    sample_quadrature = int(quadrature)
     source_budget = getattr(reference, "source_budget", None)
     if source_budget is not None:
         work = _estimated_reference_work(reference, layout.points_m, sample_quadrature)
@@ -368,6 +370,7 @@ def choose_airbox(
     field_atol: float = 1_000.0,
     field_rtol: float = 0.02,
     max_dofs: int | None = None,
+    reference_quadrature: int | None = None,
 ) -> AirboxResult:
     """Choose the smallest tested airbox whose physical correction meets ROI tolerances.
 
@@ -397,6 +400,18 @@ def choose_airbox(
         raise ValueError("max_dofs must be a positive integer when provided")
     else:
         dof_limit = int(max_dofs)
+    if reference_quadrature is None:
+        effective_quadrature = _REFERENCE_QUADRATURE
+        roi_quadrature = 12
+    elif (
+        isinstance(reference_quadrature, bool)
+        or not isinstance(reference_quadrature, (int, np.integer))
+        or int(reference_quadrature) <= 0
+    ):
+        raise ValueError("reference_quadrature must be a positive integer when provided")
+    else:
+        effective_quadrature = int(reference_quadrature)
+        roi_quadrature = min(12, max(effective_quadrature, 6))
 
     source_points = getattr(reference, "points_m", None)
     if source_points is None:
@@ -447,7 +462,7 @@ def choose_airbox(
     roi_reference: dict[str, NDArray[np.float64]] = {}
     roi_points: dict[str, NDArray[np.float64]] = {}
     for name, points in rois.items():
-        _, field = _reference_sample(reference, points, quadrature=12)
+        _, field = _reference_sample(reference, points, quadrature=roi_quadrature)
         roi_points[name] = points
         roi_reference[name] = field
 
@@ -496,7 +511,7 @@ def choose_airbox(
         if source_budget_int is not None:
             fine_layout, _ = _boundary_layout(candidate, fine_counts)
             work = _estimated_reference_work(
-                reference, fine_layout.points_m, _REFERENCE_QUADRATURE
+                reference, fine_layout.points_m, effective_quadrature
             )
             if work > source_budget_int:
                 entry["status"] = "budget_exceeded"
@@ -509,10 +524,12 @@ def choose_airbox(
 
         try:
             coarse_gradient, coarse_info = _solve_harmonic(
-                reference, candidate, coarse_counts, boundary, beta
+                reference, candidate, coarse_counts, boundary, beta,
+                quadrature=effective_quadrature,
             )
             fine_gradient, fine_info = _solve_harmonic(
-                reference, candidate, fine_counts, boundary, beta
+                reference, candidate, fine_counts, boundary, beta,
+                quadrature=effective_quadrature,
             )
         except _BudgetExceeded as exc:
             entry["status"] = "budget_exceeded"
@@ -599,7 +616,7 @@ def choose_airbox(
         "field_atol_Apm": atol,
         "field_rtol": rtol,
         "max_dofs": dof_limit,
-        "reference_quadrature": _REFERENCE_QUADRATURE,
+        "reference_quadrature": effective_quadrature,
         "source_count_faces": source_count,
         "source_budget": source_budget_int,
         "envelope_bounds_m": [envelope_lo.tolist(), envelope_hi.tolist()],

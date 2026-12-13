@@ -118,6 +118,38 @@ impl Default for ScriptBuilderSolverState {
     }
 }
 
+fn deserialize_optional_string_or_number<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(Value::Number(n)) => {
+            if n.as_f64().is_some_and(f64::is_finite) {
+                Ok(Some(n.to_string()))
+            } else {
+                Err(serde::de::Error::custom(
+                    "expected a finite numeric value or string",
+                ))
+            }
+        }
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected a string or finite number, got {other}"
+        ))),
+    }
+}
+
+fn deserialize_string_or_number<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(deserialize_optional_string_or_number(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct ScriptBuilderMeshState {
     #[serde(default, skip_serializing_if = "Option::is_none",
@@ -128,13 +160,13 @@ pub struct ScriptBuilderMeshState {
     pub algorithm_3d: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_number")]
     pub hmax: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_number")]
     pub hmin: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub maximum_element_size: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub minimum_element_size: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibrate_for: Option<String>,
@@ -144,21 +176,21 @@ pub struct ScriptBuilderMeshState {
     pub size_factor: f64,
     #[serde(default)]
     pub size_from_curvature: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub curvature_factor: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_number")]
     pub growth_rate: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub maximum_element_growth_rate: Option<String>,
     #[serde(default)]
     pub narrow_regions: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub narrow_region_resolution: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_size_from_curvature: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_narrow_regions: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub resolved_growth_rate: Option<String>,
     #[serde(default = "default_mesh_smoothing")]
     pub smoothing_steps: i64,
@@ -172,13 +204,13 @@ pub struct ScriptBuilderMeshState {
     #[serde(default, skip_serializing_if = "Option::is_none",
             deserialize_with = "deserialize_present_mesh_value")]
     pub per_element_quality: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub interface_hmax: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub interface_thickness: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub transition_distance: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub transition_growth: Option<String>,
     #[serde(default)]
     pub adaptive_enabled: bool,
@@ -192,13 +224,13 @@ pub struct ScriptBuilderMeshState {
     pub adaptive_convergence_metric: Option<String>,
     #[serde(default = "default_adaptive_mesh_theta")]
     pub adaptive_theta: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_number")]
     pub adaptive_h_min: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_number")]
     pub adaptive_h_max: String,
     #[serde(default = "default_adaptive_mesh_max_passes")]
     pub adaptive_max_passes: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_number")]
     pub adaptive_error_tolerance: String,
     /// Global FEM element order; missing means "not authored" and preserves
     /// the loaded script value during canonical rewrites.
@@ -1078,13 +1110,13 @@ pub struct ScriptBuilderPerGeometryMeshState {
     pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_number")]
     pub hmax: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_number")]
     pub hmin: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub maximum_element_size: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub minimum_element_size: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibrate_for: Option<String>,
@@ -1124,21 +1156,21 @@ pub struct ScriptBuilderPerGeometryMeshState {
     pub size_factor: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_from_curvature: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub curvature_factor: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_number")]
     pub growth_rate: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub maximum_element_growth_rate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub narrow_regions: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub narrow_region_resolution: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_size_from_curvature: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_narrow_regions: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub resolved_growth_rate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smoothing_steps: Option<i64>,
@@ -1151,41 +1183,43 @@ pub struct ScriptBuilderPerGeometryMeshState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_element_quality: Option<bool>,
     // --- Commit 3: first-class mesh semantics ---
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub bulk_hmax: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub bulk_hmin: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub interface_hmax: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub interface_thickness: Option<String>,
     #[serde(
         default,
         rename = "edge_maximum_element_size",
         alias = "edge_hmax",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_string_or_number"
     )]
     pub edge_hmax: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub edge_thickness: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub edge_transition_distance: Option<String>,
     #[serde(
         default,
         rename = "corner_maximum_element_size",
         alias = "corner_hmax",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_string_or_number"
     )]
     pub corner_hmax: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub corner_extent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub corner_transition_distance: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub transition_distance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition_growth: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_string_or_number")]
     pub boundary_layer_thickness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary_layer_count: Option<i64>,

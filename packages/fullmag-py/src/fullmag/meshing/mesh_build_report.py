@@ -346,7 +346,12 @@ def _shared_domain_swept_fallback_reason(
     if (
         geometry_count == 1
         and isinstance(geometries[0], Box)
-        and build_mode == "single_geometry_geo_mixed"
+        and build_mode in {
+            "single_geometry_geo_mixed",
+            "swept_hex_mixed_shared_domain",
+            "swept_hex_pure_shared_domain",
+            "pure_prism_extruded_shared_domain",
+        }
     ):
         return None
     if airbox is not None:
@@ -364,6 +369,10 @@ def _shared_domain_swept_actual_method(geometry: Geometry, build_mode: str, requ
         "concatenated_stl_fallback",
     }:
         return "layered_surface_tetrahedral"
+    if build_mode in {"swept_hex_mixed_shared_domain", "swept_hex_pure_shared_domain"}:
+        return "swept_hex"
+    if build_mode in {"single_geometry_geo_mixed", "pure_prism_extruded_shared_domain"}:
+        return "swept_prism"
     return requested
 
 
@@ -784,6 +793,15 @@ def _build_mesh_operation_statuses(
                     )
                 )
             else:
+                resolved_dir = (
+                    requested_sweep_direction
+                    if requested_sweep_direction in {"x", "y", "z"}
+                    else (
+                        "xyz"[sweepability.thin_axis]
+                        if sweepability.thin_axis is not None
+                        else None
+                    )
+                )
                 statuses.append(
                     MeshOperationStatus(
                         kind="swept_prism",
@@ -800,11 +818,7 @@ def _build_mesh_operation_statuses(
                             "build_mode": build_mode,
                             "through_thickness_elements": opts.through_thickness_elements,
                             "requested_sweep_direction": requested_sweep_direction,
-                            "resolved_sweep_direction": (
-                                "xyz"[sweepability.thin_axis]
-                                if sweepability.thin_axis is not None
-                                else None
-                            ),
+                            "resolved_sweep_direction": resolved_dir,
                         },
                     )
                 )
@@ -882,6 +896,11 @@ def _build_thin_film_diagnostics(
         layer_planes_are_realized = actual_method in {
             "geo_layered_tetrahedral",
             "geo_layer_partitioned_tetrahedral",
+            "swept_prism",
+            "swept_hex",
+            "swept_hex_mixed_shared_domain",
+            "swept_hex_pure_shared_domain",
+            "pure_prism_extruded_shared_domain",
         }
         if not layer_planes_are_realized and estimated_layers is not None and estimated_layers < 4:
             warnings.append("estimated layers from maximum element size across thickness is below 4")

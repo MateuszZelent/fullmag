@@ -1889,7 +1889,21 @@ pub async fn get_solver_status(
         ),
         relaxation_algorithm: crate::router_v2::handlers::sessions::status::relaxation_algorithm_from_metadata(
             snapshot.metadata.as_deref(),
-        ),
+        )
+        .or_else(|| {
+            snapshot.stage_execution.as_ref().and_then(|se| {
+                se.stages
+                    .iter()
+                    .rev()
+                    .filter(|stage| stage.status != crate::types::StageLifecycleState::Pending)
+                    .find_map(|stage| {
+                        stage
+                            .current_settle_step_method
+                            .as_deref()
+                            .and_then(crate::schemas::relaxation::RelaxationAlgorithm::parse)
+                    })
+            })
+        }),
         integrator: metadata_string(
             snapshot.metadata.as_deref(),
             &["execution_plan", "backend_plan", "integrator"],

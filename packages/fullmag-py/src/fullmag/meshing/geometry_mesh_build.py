@@ -97,6 +97,14 @@ def _validated_payload(
             else None
         )
     order = int(payload.get("order") or 1)
+    raw_opts = payload.get("mesh_options")
+    if isinstance(raw_opts, Mapping) and raw_opts.get("order") is not None:
+        order = max(order, int(raw_opts["order"]))
+    for region in payload.get("object_regions") or ():
+        if isinstance(region, Mapping) and region.get("enabled", True):
+            policy = region.get("mesh_policy")
+            if isinstance(policy, Mapping) and policy.get("order") is not None:
+                order = max(order, int(policy["order"]))
     if order not in (1, 2):
         raise GeometryMeshBuildError("FEM polynomial order must be 1 (P1) or 2 (P2).")
     geometries = [_geometry_from_ir(entry) for entry in raw_geometries]

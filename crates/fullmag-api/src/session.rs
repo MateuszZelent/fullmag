@@ -980,6 +980,9 @@ fn merge_stage_record_linkage(
     if incoming.last_progress_unix_ms.is_none() {
         incoming.last_progress_unix_ms = existing.last_progress_unix_ms;
     }
+    if incoming.current_settle_step_method.is_none() {
+        incoming.current_settle_step_method = existing.current_settle_step_method.clone();
+    }
 }
 
 fn next_revision(current: u64) -> u64 {
@@ -1580,15 +1583,27 @@ fn apply_mesh_workspace_update(current: &mut SessionStateResponse, mut mesh_work
             }
         }
         if mesh_workspace.get("authored_mesh_input_sha256").is_none() {
-            if let Some(scene) = current.scene_document.as_ref() {
-                let source_rev = mesh_workspace
-                    .get("source_scene_revision")
-                    .and_then(Value::as_u64);
-                if source_rev == Some(scene.revision) {
-                    mesh_workspace["authored_mesh_input_sha256"] = json!(
-                        fullmag_session::canonical_json_sha256(&crate::scene_mesh_signature(scene))
-                    );
-                }
+            let source_rev = mesh_workspace
+                .get("source_scene_revision")
+                .and_then(Value::as_u64);
+            let computed_sha = current.scene_document.as_ref().and_then(|scene| {
+                (source_rev.is_none() || source_rev == Some(scene.revision)).then(|| {
+                    fullmag_session::canonical_json_sha256(&crate::scene_mesh_signature(scene))
+                })
+            });
+            let inherited_sha = current.mesh_workspace.as_ref().and_then(|previous| {
+                previous
+                    .get("authored_mesh_input_sha256")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        previous
+                            .pointer("/last_build_summary/mesh_options/authored_mesh_input_sha256")
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::to_owned)
+            });
+            if let Some(sha) = computed_sha.or(inherited_sha) {
+                mesh_workspace["authored_mesh_input_sha256"] = json!(sha);
             }
         }
         if mesh_workspace.get("last_build_summary").is_none() {
