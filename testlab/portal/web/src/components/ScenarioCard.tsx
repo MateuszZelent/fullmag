@@ -513,6 +513,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
                 liveDraft={liveScriptDraft}
                 targetRevision={props.targetRevision}
                 checkouts={props.checkouts ?? []}
+                environments={props.environments}
                 onCampaignLaunched={(campaign) => {
                   props.onSelectCampaignId?.(campaign.campaign_id);
                   props.onCampaignCreated?.(campaign);

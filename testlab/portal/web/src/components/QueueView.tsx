@@ -7,7 +7,12 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import type { LabRunRecord, ScenarioMode } from "@testlab/contracts";
 import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import type { RunQueue } from "../hooks/useRunQueue";
-import { computeQueueVirtualWindow, QUEUE_ROW_HEIGHT_PX, queueStatus } from "../model/runQueue";
+import {
+  computeQueueVirtualWindow,
+  QUEUE_MAX_DOM_ROWS,
+  QUEUE_ROW_HEIGHT_PX,
+  queueStatus,
+} from "../model/runQueue";
 import { shortSha } from "../model/v2Helpers";
 
 const RunPipelineView = lazy(() => import("./RunPipelineView").then(m => ({ default: m.RunPipelineView })));
@@ -38,12 +43,21 @@ export function QueueView(props: QueueViewProps) {
   const { queue, selectedRunId, onSelectRun, onSearch } = props;
   const { selected, pending, data, error, number } = queue;
   const visibleRuns = queue.allRuns ?? data.runs;
+  const virtualized = visibleRuns.length > QUEUE_MAX_DOM_ROWS;
   const filtered = Boolean(queue.mode || props.search);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(680);
 
   useEffect(() => {
+    setScrollTop(0);
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+  }, [props.search, queue.mode, number, selectedRunId]);
+
+  useEffect(() => {
+    if (!virtualized) return;
     const el = scrollRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     const updateSize = () => {
@@ -53,15 +67,25 @@ export function QueueView(props: QueueViewProps) {
     const observer = new ResizeObserver(updateSize);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [selectedRunId]);
+  }, [selectedRunId, virtualized]);
 
-  const virtualWindow = computeQueueVirtualWindow({
-    totalCount: visibleRuns.length,
-    scrollTop,
-    viewportHeight,
-    rowHeight: QUEUE_ROW_HEIGHT_PX,
-  });
-  const windowedRuns = visibleRuns.slice(virtualWindow.startIndex, virtualWindow.endIndex);
+  const virtualWindow = virtualized
+    ? computeQueueVirtualWindow({
+        totalCount: visibleRuns.length,
+        scrollTop,
+        viewportHeight,
+        rowHeight: QUEUE_ROW_HEIGHT_PX,
+      })
+    : {
+        startIndex: 0,
+        endIndex: visibleRuns.length,
+        topSpacerPx: 0,
+        bottomSpacerPx: 0,
+        visibleCount: visibleRuns.length,
+      };
+  const windowedRuns = virtualized
+    ? visibleRuns.slice(virtualWindow.startIndex, virtualWindow.endIndex)
+    : visibleRuns;
   if (selectedRunId) {
     return (
       <section className="tl-queue" data-testid="queue-view" aria-label="Szczegóły uruchomienia">
@@ -145,8 +169,8 @@ export function QueueView(props: QueueViewProps) {
           <div
             ref={scrollRef}
             className="tl-queue__viewport"
-            style={visibleRuns.length > 40 ? { maxHeight: "72vh", overflowY: "auto" } : undefined}
-            onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+            style={virtualized ? { maxHeight: "72vh", overflowY: "auto" } : undefined}
+            onScroll={virtualized ? (event) => setScrollTop(event.currentTarget.scrollTop) : undefined}
           >
             <ol className="tl-run-list" aria-busy={pending}>
               {virtualWindow.topSpacerPx > 0 && (

@@ -24,7 +24,7 @@ import {
   isInverseSweepParam,
   matchesCampaignResult,
   physicsVerdictLabel,
-  resolveEffectiveRunDevice,
+  resolveChannelDisplayDevice,
   sampleTrajectoryAtX,
 } from "../model/v3Helpers";
 
@@ -704,33 +704,7 @@ function CampaignResults(props: ConvergenceChartsViewProps) {
                       {comparison.channels.map((ch, idx) => {
                         const fid = fidelityStatusLabel(ch.fidelity_status);
                         const phys = physicsVerdictLabel(ch.physics_verdict);
-                        const hasGpuHint =
-                          ch.requested_device != null ||
-                          (ch.vram_peak_bytes ?? 0) > 0 ||
-                          Boolean(ch.gpu_model || ch.gpu_uuid);
-                        const resolvedRunDevice =
-                          ch.device != null
-                            ? { device: ch.device, gpuLabel: ch.gpu_model ?? null }
-                            : hasGpuHint
-                              ? resolveEffectiveRunDevice(
-                                  {
-                                    device: ch.device,
-                                    requested_solver_spec: ch.requested_device
-                                      ? { device: ch.requested_device }
-                                      : null,
-                                    resolved_solver_spec: ch.gpu_model
-                                      ? { gpu_model: ch.gpu_model }
-                                      : null,
-                                    confirmed_gpu_model: ch.gpu_model,
-                                    confirmed_gpu_uuid: ch.gpu_uuid,
-                                  },
-                                  {
-                                    telemetry: { vram_peak_bytes: ch.vram_peak_bytes },
-                                    confirmed_gpu_model: ch.gpu_model,
-                                    confirmed_gpu_uuid: ch.gpu_uuid,
-                                  },
-                                )
-                              : { device: null, gpuLabel: ch.gpu_model ?? null };
+                        const resolvedRunDevice = resolveChannelDisplayDevice(ch);
                         const device = describeDevice(
                           resolvedRunDevice.device,
                           ch.requested_device,

@@ -1,7 +1,7 @@
 import { Play, RefreshCw, Save } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import type {
-  ComparisonCampaignRecord, ProvisionerCheckoutInfo, RenderVariantsResponse, ScenarioDetailRecord,
+  ComparisonCampaignRecord, EnvironmentRecord, ProvisionerCheckoutInfo, RenderVariantsResponse, ScenarioDetailRecord,
   ScenarioDraftInput, ScenarioVersionRecord,
 } from "@testlab/contracts";
 
@@ -28,6 +28,7 @@ export interface StudyVariantsCampaignTabProps extends StudyChangeEvents {
   readonly liveDraft?: StudyLiveScriptDraft | null;
   readonly targetRevision: TargetRevisionSelection;
   readonly checkouts: readonly ProvisionerCheckoutInfo[];
+  readonly environments?: readonly EnvironmentRecord[];
   readonly onCampaignLaunched: (campaign: ComparisonCampaignRecord) => void;
   readonly onVersionCreated: (updated: ScenarioDetailRecord, newVersionId: string) => void;
   readonly onOpenDefinition: () => void;
@@ -235,7 +236,7 @@ function VersionCampaign(props: StudyVariantsCampaignTabProps) {
             <StudyPlanScripts prefix="study" planner={planner} entrypoint={entrypoint} />
           </div>
           <div className="tl-surface-card tl-plan-section">
-            <StudyPlanQueue prefix="study" planner={planner} revision={revision} />
+            <StudyPlanQueue prefix="study" planner={planner} revision={revision} environments={props.environments} />
             <label className="tl-field" htmlFor="st-camp-title">
               <span className="tl-label">Nazwa kampanii (opcjonalna)</span>
               <input id="st-camp-title" className="tl-input" value={title} disabled={submission.busy}

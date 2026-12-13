@@ -34,6 +34,15 @@ export function computeQueueVirtualWindow(params: {
   }
   const overscan = Math.max(2, Math.floor(params.overscan ?? QUEUE_OVERSCAN_ROWS));
   const maxDomRows = Math.max(12, Math.floor(params.maxDomRows ?? QUEUE_MAX_DOM_ROWS));
+  if (total <= maxDomRows) {
+    return {
+      startIndex: 0,
+      endIndex: total,
+      topSpacerPx: 0,
+      bottomSpacerPx: 0,
+      visibleCount: total,
+    };
+  }
   const viewportHeight = Math.max(rowHeight, Math.floor(params.viewportHeight || 680));
   const desiredWindow = Math.min(
     total,

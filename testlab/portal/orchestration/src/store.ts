@@ -14477,8 +14477,8 @@ export class TestLabStore {
       params.push(lane, lane);
     }
 
-    // Read newest first, grouping by (variant_id, resolved_lane, ...) series and keeping
-    // the latest result per commit in each series so sibling passing lanes never mask a regression.
+    // Read newest first, opening tracks strictly for the current head scope (newest version,
+    // branch and commit) and backfilling only those head tracks across earlier commits.
     const rows = this.db.prepare(
       `SELECT * FROM lab_runs WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC, rowid DESC`,
     ).iterate(...params);
@@ -14489,13 +14489,55 @@ export class TestLabStore {
       previousPass?: Record<string, unknown>;
       closed: boolean;
     }
+    interface HeadRegressionScope {
+      readonly versionId: string;
+      readonly branchScope: string | null;
+      readonly commit: string;
+      readonly hasValidCommit: boolean;
+      readonly campaignId: string | null;
+    }
+    const rowBranchScope = (r: Record<string, unknown>): string | null => {
+      const ref = String(r.requested_ref || r.target_checkout || "");
+      return COMMIT_SHA_RE.test(ref) ? null : ref;
+    };
     const bySeries = new Map<string, SeriesRegressionTrack>();
+    let headScope: HeadRegressionScope | null = null;
     for (const row of rows) {
       const key = this.regressionSeriesKey(row);
       if (!key) continue;
       const commit = String(row.executed_commit_sha || row.target_commit || "").toLowerCase();
+      const bScope = rowBranchScope(row);
+      const isFirstHeadRow = headScope === null;
+      if (!headScope) {
+        headScope = {
+          versionId: String(row.version_id),
+          branchScope: bScope,
+          commit,
+          hasValidCommit: COMMIT_SHA_RE.test(commit),
+          campaignId: row.campaign_id ? String(row.campaign_id) : null,
+        };
+      }
       let track = bySeries.get(key);
       if (!track) {
+        const inHeadScope =
+          isFirstHeadRow ||
+          (headScope.hasValidCommit &&
+            commit === headScope.commit &&
+            String(row.version_id) === headScope.versionId &&
+            bScope === headScope.branchScope);
+        if (!inHeadScope) {
+          const leftHeadCampaign =
+            !headScope.campaignId || String(row.campaign_id ?? "") !== headScope.campaignId;
+          if (
+            bScope === headScope.branchScope &&
+            commit !== headScope.commit &&
+            leftHeadCampaign &&
+            [...bySeries.values()].every((t) => t.closed)
+          ) {
+            break;
+          }
+          continue;
+        }
         const seen = new Set<string>([commit]);
         if (row.verdict === "passed") {
           track = { seen, newest: row, previousPass: row, closed: true };
@@ -14510,12 +14552,32 @@ export class TestLabStore {
         bySeries.set(key, track);
         continue;
       }
-      if (track.closed) continue;
+      if (track.closed) {
+        const leftHeadCampaign =
+          !headScope.campaignId || String(row.campaign_id ?? "") !== headScope.campaignId;
+        if (
+          commit !== headScope.commit &&
+          leftHeadCampaign &&
+          [...bySeries.values()].every((t) => t.closed)
+        ) {
+          break;
+        }
+        continue;
+      }
       if (!COMMIT_SHA_RE.test(commit) || track.seen.has(commit)) continue;
       track.seen.add(commit);
       if (row.verdict === "passed") {
         track.previousPass = row;
         track.closed = true;
+        const leftHeadCampaign =
+          !headScope.campaignId || String(row.campaign_id ?? "") !== headScope.campaignId;
+        if (
+          commit !== headScope.commit &&
+          leftHeadCampaign &&
+          [...bySeries.values()].every((t) => t.closed)
+        ) {
+          break;
+        }
       } else {
         track.earliestFailure = row;
       }
@@ -14677,7 +14739,7 @@ export class TestLabStore {
       .prepare(
         `SELECT * FROM lab_runs
           WHERE ${runClauses.join(" AND ")}
-          ORDER BY created_at DESC
+          ORDER BY created_at DESC, rowid DESC
           LIMIT 1000`,
       )
       .all(...runParams) as Record<string, unknown>[];

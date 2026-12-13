@@ -7,10 +7,12 @@ import {
   formStateFromVersion,
   loadDraftFromVersion,
 } from "../src/model/draftFormModel.ts";
-import { computeQueueVirtualWindow } from "../src/model/runQueue.ts";
+import { computeQueueVirtualWindow, QUEUE_MAX_DOM_ROWS } from "../src/model/runQueue.ts";
+import { describeDevice } from "../src/model/resultPresentation.ts";
 import { summarizePlanWorkers } from "../src/model/studyPlan.ts";
 import {
   formatCheckoutGroupBadge,
+  resolveChannelDisplayDevice,
   resolveEffectiveRunDevice,
 } from "../src/model/v3Helpers.ts";
 
@@ -183,8 +185,53 @@ test("summarizePlanWorkers namespaces environment names and deduplicates identic
   ]);
 });
 
-test("computeQueueVirtualWindow bounds mounted DOM rows for 750+ runs while preserving scroll height (B-07)", () => {
+test("resolveChannelDisplayDevice preserves unconfirmed requested_device notice while promoting runtime VRAM/GPU evidence (B-04, P3-R2)", () => {
+  // Unconfirmed requested GPU without VRAM, gpu_model, or gpu_uuid must NOT promote actual to "gpu"
+  const unconfirmed = resolveChannelDisplayDevice({
+    device: null,
+    requested_device: "gpu",
+    gpu_model: null,
+    gpu_uuid: null,
+    vram_peak_bytes: null,
+  });
+  assert.equal(unconfirmed.device, null);
+  assert.deepEqual(
+    describeDevice(unconfirmed.device, "gpu", unconfirmed.gpuLabel),
+    { label: "Brak potwierdzenia", intent: "Żądano GPU" },
+  );
+
+  // Runtime VRAM > 0 with device == null promotes to GPU so live GPU rows are never mislabeled CPU
+  const runtimeVram = resolveChannelDisplayDevice({
+    device: null,
+    requested_device: "gpu",
+    gpu_model: "NVIDIA GeForce RTX 3080",
+    gpu_uuid: null,
+    vram_peak_bytes: 1_410_000_000,
+  });
+  assert.equal(runtimeVram.device, "gpu");
+  assert.equal(runtimeVram.gpuLabel, "NVIDIA GeForce RTX 3080");
+  assert.deepEqual(
+    describeDevice(runtimeVram.device, "gpu", runtimeVram.gpuLabel),
+    { label: "GPU · NVIDIA GeForce RTX 3080", intent: null },
+  );
+});
+
+test("computeQueueVirtualWindow renders 27..40 rows in full without spacers and bounds 750+ runs (B-07)", () => {
   const rowHeight = 68;
+  for (const smallCount of [1, 27, 32, QUEUE_MAX_DOM_ROWS]) {
+    const full = computeQueueVirtualWindow({
+      totalCount: smallCount,
+      scrollTop: 0,
+      viewportHeight: 680,
+      rowHeight,
+    });
+    assert.equal(full.startIndex, 0);
+    assert.equal(full.endIndex, smallCount);
+    assert.equal(full.visibleCount, smallCount);
+    assert.equal(full.topSpacerPx, 0);
+    assert.equal(full.bottomSpacerPx, 0);
+  }
+
   const totalCount = 750;
   for (const scrollTop of [0, 8_500, 50_000]) {
     const win = computeQueueVirtualWindow({
@@ -193,7 +240,7 @@ test("computeQueueVirtualWindow bounds mounted DOM rows for 750+ runs while pres
       viewportHeight: 680,
       rowHeight,
     });
-    assert.ok(win.visibleCount > 0 && win.visibleCount <= 40, `visibleCount=${win.visibleCount}`);
+    assert.ok(win.visibleCount > 0 && win.visibleCount <= QUEUE_MAX_DOM_ROWS, `visibleCount=${win.visibleCount}`);
     assert.equal(
       win.topSpacerPx + win.visibleCount * rowHeight + win.bottomSpacerPx,
       totalCount * rowHeight,

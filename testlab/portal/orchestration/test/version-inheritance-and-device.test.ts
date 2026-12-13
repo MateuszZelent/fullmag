@@ -342,3 +342,170 @@ test("regression summary, regression matrix and freshness exclude MuMax3 Oracle 
   assert.equal(row.cells[commitB]?.verdict, "failed");
   assert.equal(row.cells[commitB]?.lab_run_id, femFailB);
 });
+
+test("getScenarioRegressionSummary scopes opened tracks to current head version/branch/commit so old @v1 or branch failures never override passing @v2 head (Fix Round 1)", (t) => {
+  const { store, db } = createTestStore(t);
+
+  const v1Detail = store.createScenarioDraft({
+    scenario_id: "head-scope-reg",
+    title: "Head Scope Regression v1",
+    goal: "Ensure superseded @v1 or unmerged branch failures do not poison passing @v2 head",
+    mode: "solver_headless",
+    target: "fullmag-solver",
+    profile: "fullmag-solver-gpu",
+    test_level: "physics_validation",
+    product_area: "fdm",
+    evidence_tier: "runtime_solver",
+    execution_adapter: "fullmag_solver",
+    entrypoint_source: "# v1 broken script\n",
+    steps: [{ step_id: "s1", action: "Solve" }],
+    assertions: [
+      { assertion_id: "ok", step_id: "s1", kind: "solver.completed" },
+      {
+        assertion_id: "mx",
+        step_id: "s1",
+        kind: "numeric.close",
+        actual: { artifact: "observables.json", field: "mx_final" },
+        reference: { field: "mx_final" },
+        expected_value: 0.8,
+        atol: 1e-3,
+        rtol: 1e-3,
+        unit: "1",
+      },
+    ],
+  });
+  const v1Id = v1Detail.latest_version.version_id;
+
+  const v2Res = store.createScenarioVersion("head-scope-reg", {
+    title: "Head Scope Regression v2",
+    goal: "Ensure superseded @v1 or unmerged branch failures do not poison passing @v2 head",
+    mode: "solver_headless",
+    target: "fullmag-solver",
+    profile: "fullmag-solver-gpu",
+    entrypoint_source: "# v2 fixed script\n",
+    steps: [{ step_id: "s1", action: "Solve" }],
+    assertions: v1Detail.latest_version.manifest.assertions,
+  });
+  const v2Id = v2Res.version.version_id;
+
+  const commit1 = "a".repeat(40);
+  const commit2 = "b".repeat(40);
+  const commit3 = "c".repeat(40);
+
+  const insertRun = (opts: {
+    versionId: string;
+    commit: string;
+    branch: string;
+    verdict: "passed" | "failed";
+    variantId: string;
+    lane: "fdm_cpu" | "fdm_gpu";
+    scriptSha: string;
+    createdAt: string;
+  }) => {
+    const reqSpec = {
+      engine: "fullmag" as const,
+      discretization: "fdm" as const,
+      device: opts.lane === "fdm_gpu" ? ("gpu" as const) : ("cpu" as const),
+      precision: "double" as const,
+      variant_id: opts.variantId,
+      effective_script_sha256: opts.scriptSha,
+    };
+    const resSpec = {
+      ...reqSpec,
+      script_sha256: opts.scriptSha,
+    };
+    const { run } = store.enqueueRun({
+      scenario_id: "head-scope-reg",
+      version_id: opts.versionId,
+      environment_id: "env-fullmag-solver-gpu",
+      requested_profile: "fullmag-solver-gpu",
+      requested_solver_spec: reqSpec,
+      target_commit: opts.commit,
+      force_rerun: true,
+    });
+    db.prepare(
+      `UPDATE lab_runs
+          SET status = 'completed', verdict = ?, solver_engine = 'fullmag',
+              version_id = ?, requested_ref = ?, target_checkout = ?,
+              executed_commit_sha = ?, resolved_lane = ?,
+              target_dirty = 0, commit_mismatch = 0,
+              requested_solver_spec_json = ?, resolved_solver_spec_json = ?,
+              created_at = ?, updated_at = ?
+        WHERE lab_run_id = ?`,
+    ).run(
+      opts.verdict,
+      opts.versionId,
+      opts.branch,
+      opts.branch,
+      opts.commit,
+      opts.lane,
+      JSON.stringify(reqSpec),
+      JSON.stringify(resSpec),
+      opts.createdAt,
+      opts.createdAt,
+      run.lab_run_id,
+    );
+    return run.lab_run_id;
+  };
+
+  // Historical failures: @v1 failed with old scriptSha, abandoned variant failed on commit1,
+  // and unmerged feature branch failed on commit2
+  insertRun({
+    versionId: v1Id,
+    commit: commit1,
+    branch: "master",
+    verdict: "failed",
+    variantId: "fdm-cpu-fp64",
+    lane: "fdm_cpu",
+    scriptSha: "1".repeat(64),
+    createdAt: "2026-12-10T09:00:00.000Z",
+  });
+  insertRun({
+    versionId: v1Id,
+    commit: commit1,
+    branch: "master",
+    verdict: "failed",
+    variantId: "abandoned-variant",
+    lane: "fdm_gpu",
+    scriptSha: "1".repeat(64),
+    createdAt: "2026-12-10T09:05:00.000Z",
+  });
+  insertRun({
+    versionId: v2Id,
+    commit: commit2,
+    branch: "feat/unmerged-experiment",
+    verdict: "failed",
+    variantId: "fdm-cpu-fp64",
+    lane: "fdm_cpu",
+    scriptSha: "2".repeat(64),
+    createdAt: "2026-12-11T09:00:00.000Z",
+  });
+
+  // Current @v2 head on master (commit3): all active variants PASS!
+  const headPass = insertRun({
+    versionId: v2Id,
+    commit: commit3,
+    branch: "master",
+    verdict: "passed",
+    variantId: "fdm-cpu-fp64",
+    lane: "fdm_cpu",
+    scriptSha: "2".repeat(64),
+    createdAt: "2026-12-12T09:00:00.000Z",
+  });
+  const headGpuPass = insertRun({
+    versionId: v2Id,
+    commit: commit3,
+    branch: "master",
+    verdict: "passed",
+    variantId: "fdm-gpu-fp64",
+    lane: "fdm_gpu",
+    scriptSha: "2".repeat(64),
+    createdAt: "2026-12-12T09:01:00.000Z",
+  });
+
+  const summary = store.getScenarioRegressionSummary("head-scope-reg");
+  assert.equal(summary.state, "passing");
+  assert.equal(summary.latest_run?.lab_run_id, headGpuPass);
+  assert.equal(summary.first_failure, null);
+  assert.ok(headPass);
+});

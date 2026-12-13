@@ -1342,6 +1342,53 @@ export function resolveEffectiveRunDevice(
   return { device: "gpu", gpuLabel: null };
 }
 
+export function resolveChannelDisplayDevice(ch: {
+  readonly device?: SolverDevice | null;
+  readonly requested_device?: SolverDevice | null;
+  readonly gpu_model?: string | null;
+  readonly gpu_uuid?: string | null;
+  readonly vram_peak_bytes?: number | null;
+}): { device: SolverDevice | null; gpuLabel: string | null } {
+  if (ch.device === "cpu") {
+    return { device: "cpu", gpuLabel: null };
+  }
+  if (ch.device === "gpu") {
+    const resolved = resolveEffectiveRunDevice(
+      {
+        device: "gpu",
+        confirmed_gpu_model: ch.gpu_model,
+        confirmed_gpu_uuid: ch.gpu_uuid,
+      },
+      {
+        telemetry: { vram_peak_bytes: ch.vram_peak_bytes },
+        confirmed_gpu_model: ch.gpu_model,
+        confirmed_gpu_uuid: ch.gpu_uuid,
+      },
+    );
+    return { device: "gpu", gpuLabel: resolved.gpuLabel };
+  }
+  const hasRuntimeGpuEvidence =
+    (ch.vram_peak_bytes ?? 0) > 0 ||
+    Boolean(ch.gpu_model?.trim() || ch.gpu_uuid?.trim());
+  if (!hasRuntimeGpuEvidence) {
+    return { device: null, gpuLabel: null };
+  }
+  const resolved = resolveEffectiveRunDevice(
+    {
+      device: null,
+      resolved_solver_spec: ch.gpu_model ? { gpu_model: ch.gpu_model } : null,
+      confirmed_gpu_model: ch.gpu_model,
+      confirmed_gpu_uuid: ch.gpu_uuid,
+    },
+    {
+      telemetry: { vram_peak_bytes: ch.vram_peak_bytes },
+      confirmed_gpu_model: ch.gpu_model,
+      confirmed_gpu_uuid: ch.gpu_uuid,
+    },
+  );
+  return { device: resolved.device, gpuLabel: resolved.gpuLabel };
+}
+
 export function formatCheckoutGroupBadge(groupKey: string | null | undefined): string {
   const clean = (groupKey ?? "").trim().replace(/\.+$/, "");
   if (!clean) return "—";
