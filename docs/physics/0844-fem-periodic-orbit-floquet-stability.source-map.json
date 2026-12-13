@@ -352,6 +352,22 @@
       ]
     },
     {
+      "id": "floquet-driven-real-basis",
+      "symbols": [
+        "eta-h",
+        "h",
+        "drive-cos-mode",
+        "drive-sin-mode",
+        "drive-real-map"
+      ],
+      "sources": [
+        "real-harmonic-map",
+        "signed-q-realification",
+        "polarization-test",
+        "test-signed-q-realification"
+      ]
+    },
+    {
       "id": "floquet-cell-matching",
       "symbols": [
         "mode-cost",
@@ -540,6 +556,24 @@
       "id": "eta-h",
       "latex": "$\\widehat\\eta_h$",
       "meaning": "Harmoniczna współrzędnych stycznych.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "drive-cos-mode",
+      "latex": "$a_h$",
+      "meaning": "Współczynnik unormowanej funkcji kosinusowej dla dodatniego indeksu.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "drive-sin-mode",
+      "latex": "$b_h$",
+      "meaning": "Współczynnik unormowanej funkcji sinusowej dla dodatniego indeksu.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "drive-real-map",
+      "latex": "$S_h$",
+      "meaning": "Unitarny blok zmiany bazy między parą funkcji rzeczywistych i parą harmonicznych zespolonych.",
       "si_unit": "$1$"
     },
     {
@@ -1283,6 +1317,12 @@
       "responsibility": "Koryguje wykładnik na nieprzesuniętej macierzy Hilla i ponownie sprawdza względne residuum."
     },
     {
+      "id": "real-harmonic-map",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "real_harmonic_basis",
+      "responsibility": "Tworzy rzeczywistą bazę 2B w punkcie Γ do rozwiązania problemu Hilla bez podwojenia wymiaru."
+    },
+    {
       "id": "signed-q-realification",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
       "symbol": "FloquetHillStatus solve_dense_spectrum",
@@ -1399,8 +1439,8 @@
     {
       "id": "polarization-test",
       "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
-      "symbol": "bool periodic_cell_refinement_preserves_polarization_under_time_rescaling",
-      "responsibility": "Sprawdza przypisanie polaryzacji przy jednym i dwóch żądanych modach dla czterech skal czasu."
+      "symbol": "bool refinement_preserves_polarization_under_time_rescaling",
+      "responsibility": "Sprawdza polaryzacje w obu geometriach dla czterech skal czasu, dubletu i trzech kierunków o wspólnym mnożniku."
     },
     {
       "id": "mode-matching",
@@ -1411,19 +1451,19 @@
     {
       "id": "mode-overlap",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
-      "symbol": "double fixed_q_vector_mismatch",
+      "symbol": "double polarization_vector_mismatch",
       "responsibility": "Mierzy różnicę kierunków po wyrównaniu indeksów harmonicznych na wspólnym paśmie."
     },
     {
       "id": "mode-members",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
-      "symbol": "fixed_q_spectral_cluster_indices",
+      "symbol": "spectral_cluster_indices",
       "responsibility": "Grupuje zespolone wykładniki w skali częstości orbity niezależnie od progu oceny znaku wzrostu."
     },
     {
       "id": "mode-cluster",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
-      "symbol": "double fixed_q_degenerate_cluster_mismatch",
+      "symbol": "double polarization_cluster_mismatch",
       "responsibility": "Sprawdza wspólne pasmo i zachowanie wymiaru grupy zdegenerowanych modów."
     },
     {

@@ -218,8 +218,11 @@ multiplier magnitudes at points 32, 320 and 460 were approximately 0.9004,
 Increase the orbit order and the Hill order independently. At a repeated
 exponent, a change of basis within a degenerate subspace can change
 individual eigenvectors. Compare multiplicities and the subspaces they span.
-For a fixed Bloch sector the solver compares polarizations between
-successive truncations, even when the requested list cuts through a multiplet.
+The CPU solver compares polarizations between successive truncations in
+a finite sample and in each Bloch sector. If the requested list cuts through
+a multiplet, the comparison includes the entire eigenspace. Two modes with
+the same multiplier can have distinct Fourier support and count as
+independent directions.
 
 (floquet-stability-limitations)=
 ## Limitations
@@ -248,9 +251,9 @@ A request can satisfy the Python argument ranges and still exceed these limits.
 | `packages/fullmag-py/src/fullmag/model/study.py` | `class FloquetStability` | Lowers the selected source, points and modulation vectors to ProblemIR. |
 | `crates/fullmag-plan/src/lib.rs` | `plan_floquet_stability_from_auto_oscillator_source` | Checks the accepted finite DC plan and single zero sector. |
 | `crates/fullmag-runner/src/floquet_orbit_source.rs` | `open_branch` | Validates the accepted points and loads the signed current and sample hash. |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `minimum_cost_spectrum_matching` | Matches leading modes and compares degenerate Bloch subspaces. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `minimum_cost_spectrum_matching` | Matches leading modes and compares degenerate subspaces in finite samples and Bloch sectors. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `auto_oscillator_checks_full_llgs_before_linearizing` | Checks the DC torque derivative and the coalescence of phase and amplitude. |
-| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool periodic_cell_refinement_preserves_polarization_under_time_rescaling` | Tests polarization matching for slow and fast driven orbits. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool refinement_preserves_polarization_under_time_rescaling` | Tests polarization matching for slow and fast driven orbits. |
 | `examples/fem_floquet_frc_stability.py` | `study` | Selects the three points in the rotating-field example. |
 | `examples/validation/check_fem_forced_2b_bloch_demag.py` | `check_bloch_demag` | Compares the four Bloch sectors with direct integration over one period. |
 

@@ -2240,6 +2240,70 @@ void refine_separated_exponent(
     }
 }
 
+#if FULLMAG_FEM_WITH_SLEPC && !defined(PETSC_USE_COMPLEX)
+// Column j of the unitary map from the real Fourier basis to exp(i h theta)
+// has entries only at j and its opposite harmonic. Keep zero in the middle,
+// cosines in the negative slots and sines in the positive slots.
+struct RealHarmonicColumn {
+    std::size_t opposite;
+    Complex diagonal;
+    Complex reflected;
+};
+
+std::vector<RealHarmonicColumn> real_harmonic_basis(
+    std::size_t harmonics, std::size_t dof)
+{
+    const double scale = std::sqrt(0.5);
+    std::vector<RealHarmonicColumn> basis;
+    basis.reserve((2u * harmonics + 1u) * dof);
+    for (std::size_t mode = 0u; mode <= 2u * harmonics; ++mode) {
+        for (std::size_t component = 0u; component < dof; ++component) {
+            const std::size_t opposite = (2u * harmonics - mode) * dof + component;
+            if (mode < harmonics) {
+                basis.push_back({opposite, scale, scale});
+            } else if (mode > harmonics) {
+                basis.push_back({opposite, Complex(0.0, -scale), Complex(0.0, scale)});
+            } else {
+                basis.push_back({opposite, 1.0, 0.0});
+            }
+        }
+    }
+    return basis;
+}
+
+// S* L S is real at Gamma because L(-h,-k) = conj(L(h,k)). Check this
+// before passing the real part to EPS. Test each entry on its local scale
+// so an unrelated stiff spin cannot mask a complex field at Gamma.
+bool write_real_harmonic_matrix(
+    const std::vector<Complex> &matrix,
+    const std::vector<RealHarmonicColumn> &basis,
+    double omega,
+    std::vector<PetscScalar> &column_major)
+{
+    const std::size_t n = basis.size();
+    constexpr double tolerance = 64.0 * std::numeric_limits<double>::epsilon();
+    for (std::size_t j = 0u; j < n; ++j) {
+        const auto &column = basis[j];
+        const auto mapped = [&](std::size_t row) {
+            return matrix[row * n + j] * column.diagonal +
+                matrix[row * n + column.opposite] * column.reflected;
+        };
+        for (std::size_t i = 0u; i < n; ++i) {
+            const auto &row = basis[i];
+            const Complex a = std::conj(row.diagonal) * mapped(i);
+            const Complex b = std::conj(row.reflected) * mapped(row.opposite);
+            const Complex value = a + b;
+            if (!std::isfinite(value.real()) || !std::isfinite(value.imag()) ||
+                std::abs(value.imag()) > tolerance * std::max({omega, std::abs(a), std::abs(b)})) {
+                return false;
+            }
+            column_major[j * n + i] = value.real();
+        }
+    }
+    return true;
+}
+#endif
+
 FloquetHillStatus solve_dense_spectrum(
     const std::vector<Complex> &hill_matrix,
     std::size_t complex_dimension,
@@ -2290,16 +2354,6 @@ FloquetHillStatus solve_dense_spectrum(
         error = "failed to install the non-terminating PETSc error handler";
         return FloquetHillStatus::eigenproblem_failed;
     }
-    const std::size_t real_dimension_size = 2u * complex_dimension;
-    if (real_dimension_size > static_cast<std::size_t>(std::numeric_limits<PetscInt>::max())) {
-        error = "realified Hill matrix dimension exceeds PETSc integer range";
-        return FloquetHillStatus::eigenproblem_failed;
-    }
-    const PetscInt real_dimension = static_cast<PetscInt>(real_dimension_size);
-    std::vector<PetscScalar> realified(real_dimension_size * real_dimension_size, 0.0);
-    const auto set_realified = [&](std::size_t row, std::size_t column, double value) {
-        realified[row + column * real_dimension_size] = static_cast<PetscScalar>(value);
-    };
     const double matrix_norm = matrix_frobenius_norm(hill_matrix);
     // At exactly Gamma the two channels describe the same real problem:
     // reversing the Fourier blocks maps conj(L_0) back to L_0. A large
@@ -2310,6 +2364,25 @@ FloquetHillStatus solve_dense_spectrum(
         (problem.periodic_cell_bloch
             ? std::any_of(cell_q.begin(), cell_q.end(), [](double q) { return q != 0.0; })
             : problem.modulation_q_rad_per_m != 0.0);
+    // A real driven generator needs one copy of each physical mode.
+    // Autonomous problems keep their phase-isolated realification.
+    const bool real_driven = !split_channels &&
+        problem.orbit_kind == FloquetHillOrbitKind::driven_2b;
+    const std::size_t mode_count = 2u * harmonics + 1u;
+    if (complex_dimension != dof * mode_count) {
+        error = "Hill matrix has an inconsistent harmonic layout";
+        return FloquetHillStatus::eigenproblem_failed;
+    }
+    const std::size_t real_dimension_size = real_driven ? complex_dimension : 2u * complex_dimension;
+    if (real_dimension_size > static_cast<std::size_t>(std::numeric_limits<PetscInt>::max())) {
+        error = "realified Hill matrix dimension exceeds PETSc integer range";
+        return FloquetHillStatus::eigenproblem_failed;
+    }
+    const PetscInt real_dimension = static_cast<PetscInt>(real_dimension_size);
+    std::vector<PetscScalar> realified(real_dimension_size * real_dimension_size, 0.0);
+    const auto set_realified = [&](std::size_t row, std::size_t column, double value) {
+        realified[row + column * real_dimension_size] = static_cast<PetscScalar>(value);
+    };
     std::vector<Complex> reflector;
     std::vector<Complex> reversed_reflector;
     if (is_autonomous(problem) &&
@@ -2369,16 +2442,25 @@ FloquetHillStatus solve_dense_spectrum(
             return FloquetHillStatus::eigenproblem_failed;
         }
     }
-    for (std::size_t row = 0u; row < complex_dimension; ++row) {
-        for (std::size_t column = 0u; column < complex_dimension; ++column) {
-            Complex value = solve_matrix[row * complex_dimension + column];
-            if (row == column) {
-                value += Complex(0.0, separation);
+    std::vector<RealHarmonicColumn> real_basis;
+    if (real_driven) {
+        real_basis = real_harmonic_basis(harmonics, dof);
+        if (!write_real_harmonic_matrix(solve_matrix, real_basis, omega, realified)) {
+            error = "Gamma driven Hill operator is not real in the real Fourier basis";
+            return FloquetHillStatus::residual_rejected;
+        }
+    } else {
+        for (std::size_t row = 0u; row < complex_dimension; ++row) {
+            for (std::size_t column = 0u; column < complex_dimension; ++column) {
+                Complex value = solve_matrix[row * complex_dimension + column];
+                if (row == column) {
+                    value += Complex(0.0, separation);
+                }
+                set_realified(row, column, value.real());
+                set_realified(row, column + complex_dimension, -value.imag());
+                set_realified(row + complex_dimension, column, value.imag());
+                set_realified(row + complex_dimension, column + complex_dimension, value.real());
             }
-            set_realified(row, column, value.real());
-            set_realified(row, column + complex_dimension, -value.imag());
-            set_realified(row + complex_dimension, column, value.imag());
-            set_realified(row + complex_dimension, column + complex_dimension, value.real());
         }
     }
 
@@ -2478,11 +2560,6 @@ FloquetHillStatus solve_dense_spectrum(
             return FloquetHillStatus::eigenproblem_failed;
         }
 
-        const std::size_t mode_count = 2u * harmonics + 1u;
-        if (complex_dimension != dof * mode_count) {
-            error = "realified Hill eigenvector has an inconsistent harmonic layout";
-            return FloquetHillStatus::eigenproblem_failed;
-        }
         const double realified_norm = vector_norm(z);
         if (!std::isfinite(realified_norm) ||
             realified_norm <= std::numeric_limits<double>::min()) {
@@ -2501,11 +2578,19 @@ FloquetHillStatus solve_dense_spectrum(
         // allows independent vectors in a degenerate eigenspace even when one
         // valid projection has substantially smaller norm than the other.
         std::vector<Complex> mode_plus(complex_dimension);
-        std::vector<Complex> mode_minus(split_channels ? 0u : complex_dimension);
+        std::vector<Complex> mode_minus(real_driven || split_channels ? 0u : complex_dimension);
         for (std::size_t mode = 0u; mode < mode_count; ++mode) {
             const std::size_t reversed_mode = mode_count - 1u - mode;
             for (std::size_t component = 0u; component < dof; ++component) {
                 const std::size_t index = mode * dof + component;
+                if (real_driven) {
+                    // z can be complex. Apply S, without imposing conjugacy
+                    // on the eigenvector, before testing the original L.
+                    const auto &column = real_basis[index];
+                    mode_plus[index] = column.diagonal * z[index] +
+                        real_basis[column.opposite].reflected * z[column.opposite];
+                    continue;
+                }
                 const Complex upper = z[index];
                 const Complex lower = z[index + complex_dimension];
                 mode_plus[index] = 0.5 * (upper + Complex(0.0, 1.0) * lower);
@@ -2526,8 +2611,7 @@ FloquetHillStatus solve_dense_spectrum(
             apply_reflector(reversed_reflector, mode_minus.data());
         }
         const double plus_norm = vector_norm(mode_plus);
-        const double minus_norm = split_channels
-            ? 0.0 : vector_norm(mode_minus);
+        const double minus_norm = mode_minus.empty() ? 0.0 : vector_norm(mode_minus);
         double plus_residual = std::numeric_limits<double>::infinity();
         double minus_residual = std::numeric_limits<double>::infinity();
         if (plus_norm > projection_floor) {
@@ -2535,7 +2619,7 @@ FloquetHillStatus solve_dense_spectrum(
                 hill_matrix, matrix_norm, complex_dimension, mode_plus, eigenvalue,
                 split_channels ? &unshifted_action : nullptr);
         }
-        if (!split_channels && minus_norm > projection_floor) {
+        if (minus_norm > projection_floor) {
             minus_residual = hill_relative_residual(
                 hill_matrix, matrix_norm, complex_dimension, mode_minus, eigenvalue);
         }
@@ -2628,8 +2712,8 @@ FloquetHillStatus solve_dense_spectrum(
         error = "PETSc error-handler cleanup failed after Floquet-Hill eigensolve";
         return FloquetHillStatus::eigenproblem_failed;
     }
-    if (split_channels && out.raw_candidates.size() != complex_dimension) {
-        error = "fixed-Q Hill realification did not recover a complete physical spectrum";
+    if ((split_channels || real_driven) && out.raw_candidates.size() != complex_dimension) {
+        error = "Hill solver did not recover a complete physical spectrum";
         return FloquetHillStatus::eigenproblem_failed;
     }
     if (out.raw_candidates.empty()) {
@@ -2855,7 +2939,7 @@ double replica_shift_error(
     return std::max(best_plus, best_minus);
 }
 
-double fixed_q_vector_mismatch(
+double polarization_vector_mismatch(
     const EigenCandidate &coarse,
     const EigenCandidate &refined,
     std::size_t dof,
@@ -2977,17 +3061,17 @@ double basis_invariant_subspace_mismatch(
     return 1.0 - overlap_fraction;
 }
 
-std::vector<std::size_t> fixed_q_spectral_cluster_indices(
+std::vector<std::size_t> spectral_cluster_indices(
     const Spectrum &spectrum,
     const EigenCandidate &center,
     double omega,
-    bool periodic_cell_bloch)
+    bool temporal_replicas)
 {
     const double spectral_tolerance = kRelativeSpectralTolerance * omega;
     std::vector<std::size_t> indices;
     for (std::size_t index = 0u; index < spectrum.unique_candidates.size(); ++index) {
         const EigenCandidate &candidate = spectrum.unique_candidates[index];
-        const bool same_cluster = periodic_cell_bloch
+        const bool same_cluster = temporal_replicas
             ? floquet_distance(candidate.principal_mu, center.principal_mu, omega) <=
                 spectral_tolerance
             : std::abs(candidate.raw_mu - center.raw_mu) <= spectral_tolerance;
@@ -3016,14 +3100,14 @@ bool common_harmonic_shift(
     return true;
 }
 
-double fixed_q_degenerate_cluster_mismatch(
+double polarization_cluster_mismatch(
     const Spectrum &coarse,
     const std::vector<std::size_t> &coarse_indices,
     const Spectrum &refined,
     const std::vector<std::size_t> &refined_indices,
     std::size_t dof,
     double omega,
-    bool periodic_cell_bloch)
+    bool temporal_replicas)
 {
     if (coarse_indices.empty() || coarse_indices.size() != refined_indices.size() ||
         coarse_indices.front() >= coarse.unique_candidates.size() ||
@@ -3031,79 +3115,107 @@ double fixed_q_degenerate_cluster_mismatch(
         return 1.0;
     }
     const auto &first = coarse.unique_candidates[coarse_indices.front()];
+    const auto &second = refined.unique_candidates[refined_indices.front()];
     if (coarse_indices.size() == 1u) {
-        const auto &second = refined.unique_candidates[refined_indices.front()];
         long long shift = 0;
-        if (periodic_cell_bloch && !common_harmonic_shift(first.raw_mu, second.raw_mu,
+        if (temporal_replicas && !common_harmonic_shift(first.raw_mu, second.raw_mu,
                 omega, coarse.harmonics + refined.harmonics, shift)) {
             return 1.0;
         }
-        return fixed_q_vector_mismatch(
+        return polarization_vector_mismatch(
             first, second, dof, coarse.harmonics, refined.harmonics, shift);
     }
 
-    const std::size_t common_harmonics =
-        std::min(coarse.harmonics, refined.harmonics);
-    const std::size_t common_dimension = dof * (2u * common_harmonics + 1u);
-    const auto aligned_basis = [&](
-        const Spectrum &spectrum,
-        const std::vector<std::size_t> &indices) {
-        const std::size_t harmonics = spectrum.harmonics;
-        std::vector<std::vector<Complex>> basis;
-        basis.reserve(indices.size());
+    // Each raw representative is a finite Fourier window. Align the two
+    // folded centers before rounding inter-window shifts, so all members
+    // of a multiplet use the same branch even at a zone boundary.
+    struct Band {
+        const EigenCandidate *mode;
+        double frequency;
+        std::size_t harmonics;
+        bool refined;
+        std::size_t center;
+    };
+    const double offset = temporal_replicas
+        ? std::remainder(second.principal_mu.imag() - first.principal_mu.imag(), omega)
+        : 0.0;
+    std::vector<Band> bands;
+    bands.reserve(2u * coarse_indices.size());
+    const auto add_bands = [&](const Spectrum &spectrum,
+                               const std::vector<std::size_t> &indices, bool is_refined) {
         for (const std::size_t index : indices) {
             if (index >= spectrum.unique_candidates.size()) {
-                return std::vector<std::vector<Complex>>{};
+                return false;
             }
-            const auto &candidate = spectrum.unique_candidates[index];
-            long long shift = 0;
-            if (candidate.vector.size() != dof * (2u * harmonics + 1u) ||
-                (periodic_cell_bloch && !common_harmonic_shift(first.raw_mu, candidate.raw_mu,
-                    omega, common_harmonics + harmonics, shift))) {
-                return std::vector<std::vector<Complex>>{};
+            const auto &mode = spectrum.unique_candidates[index];
+            const double frequency = temporal_replicas
+                ? mode.raw_mu.imag() - (is_refined ? offset : 0.0) : 0.0;
+            if (!std::isfinite(frequency) ||
+                mode.vector.size() != dof * (2u * spectrum.harmonics + 1u)) {
+                return false;
             }
-            std::vector<Complex> aligned(common_dimension, Complex{});
-            long double full_norm_squared = 0.0L;
-            long double common_norm_squared = 0.0L;
-            for (const Complex &value : candidate.vector) {
-                full_norm_squared += std::norm(value);
-            }
-            for (int harmonic = -static_cast<int>(common_harmonics);
-                 harmonic <= static_cast<int>(common_harmonics); ++harmonic) {
-                const long long candidate_harmonic =
-                    static_cast<long long>(harmonic) - shift;
-                if (candidate_harmonic < -static_cast<long long>(harmonics) ||
-                    candidate_harmonic > static_cast<long long>(harmonics)) {
-                    continue;
-                }
-                const std::size_t target_mode = static_cast<std::size_t>(
-                    harmonic + static_cast<int>(common_harmonics));
-                const std::size_t source_mode = static_cast<std::size_t>(
-                    candidate_harmonic + static_cast<long long>(harmonics));
-                for (std::size_t component = 0u; component < dof; ++component) {
-                    const Complex value = candidate.vector[source_mode * dof + component];
-                    aligned[target_mode * dof + component] = value;
-                    common_norm_squared += std::norm(value);
-                }
-            }
-            if (!(full_norm_squared > 0.0L) || !(common_norm_squared > 0.0L) ||
-                common_norm_squared / full_norm_squared < 0.5L) {
-                return std::vector<std::vector<Complex>>{};
-            }
-            basis.push_back(std::move(aligned));
+            bands.push_back({&mode, frequency, spectrum.harmonics, is_refined, 0u});
         }
-        return basis;
+        return true;
     };
-    const auto coarse_basis = aligned_basis(coarse, coarse_indices);
-    const auto refined_basis = aligned_basis(refined, refined_indices);
-    if (coarse_basis.size() != coarse_indices.size() ||
-        refined_basis.size() != refined_indices.size()) {
+    if (!add_bands(coarse, coarse_indices, false) || !add_bands(refined, refined_indices, true)) {
         return 1.0;
+    }
+    std::sort(bands.begin(), bands.end(), [](const Band &a, const Band &b) {
+        return a.frequency < b.frequency;
+    });
+    // Clamp only empty gaps. Coordinates count occupied slots, never an
+    // unbounded Floquet zone index, even for arbitrarily slow orbits.
+    const std::size_t radius = std::max(coarse.harmonics, refined.harmonics);
+    bands.front().center = radius;
+    for (std::size_t i = 1u; i < bands.size(); ++i) {
+        const double gap = std::round((bands[i].frequency - bands[i - 1u].frequency) / omega);
+        bands[i].center = bands[i - 1u].center + static_cast<std::size_t>(
+            std::min(gap, static_cast<double>(2u * radius + 1u)));
+    }
+
+    // Intersect the two unions of windows. Overlapping bands share each
+    // physical harmonic exactly once. Disjoint carriers remain orthogonal.
+    std::vector<std::size_t> slots(bands.back().center + radius + 1u, 0u);
+    for (const auto &band : bands) {
+        for (std::size_t slot = band.center - band.harmonics;
+             slot <= band.center + band.harmonics; ++slot) {
+            slots[slot] |= band.refined ? 2u : 1u;
+        }
+    }
+    std::size_t common_modes = 0u;
+    for (auto &slot : slots) {
+        slot = slot == 3u ? ++common_modes : 0u;
+    }
+    if (common_modes == 0u) {
+        return 1.0;
+    }
+    std::vector<std::vector<Complex>> coarse_basis;
+    std::vector<std::vector<Complex>> refined_basis;
+    for (const auto &band : bands) {
+        const auto &input = band.mode->vector;
+        std::vector<Complex> aligned(common_modes * dof);
+        long double full_norm_squared = 0.0L;
+        long double common_norm_squared = 0.0L;
+        for (std::size_t i = 0u; i < input.size(); ++i) {
+            const auto slot = slots[band.center - band.harmonics + i / dof];
+            const double power = std::norm(input[i]);
+            full_norm_squared += power;
+            if (slot != 0u) {
+                aligned[(slot - 1u) * dof + i % dof] = input[i];
+                common_norm_squared += power;
+            }
+        }
+        if (!std::isfinite(full_norm_squared) || !(full_norm_squared > 0.0L) ||
+            common_norm_squared < 0.5L * full_norm_squared) {
+            return 1.0;
+        }
+        (band.refined ? refined_basis : coarse_basis).push_back(std::move(aligned));
     }
     return basis_invariant_subspace_mismatch(coarse_basis, refined_basis);
 }
 
-struct FixedQCluster {
+struct SpectralCluster {
     // All neighbors enter the subspace comparison, including the rest of
     // a multiplet cut by the leading-N boundary. Only leading modes can
     // participate in the assignment.
@@ -3111,21 +3223,21 @@ struct FixedQCluster {
     std::vector<std::size_t> leading;
 };
 
-std::vector<FixedQCluster> leading_fixed_q_clusters(
+std::vector<SpectralCluster> leading_spectral_clusters(
     const Spectrum &spectrum,
     std::size_t count,
     double omega,
-    bool periodic_cell_bloch)
+    bool temporal_replicas)
 {
-    std::vector<FixedQCluster> clusters;
+    std::vector<SpectralCluster> clusters;
     clusters.reserve(count);
     for (std::size_t i = 0u; i < count; ++i) {
-        auto members = fixed_q_spectral_cluster_indices(spectrum,
-            spectrum.unique_candidates[i], omega, periodic_cell_bloch);
+        auto members = spectral_cluster_indices(spectrum,
+            spectrum.unique_candidates[i], omega, temporal_replicas);
         // Tolerance neighborhoods can overlap without being identical.
         // Reuse a result only when both index sets agree exactly.
         auto found = std::find_if(clusters.begin(), clusters.end(),
-            [&](const FixedQCluster &cluster) { return cluster.members == members; });
+            [&](const SpectralCluster &cluster) { return cluster.members == members; });
         if (found == clusters.end()) {
             clusters.push_back({std::move(members), {i}});
         } else {
@@ -3145,8 +3257,7 @@ std::vector<SpectrumMatch> minimum_cost_spectrum_matching(
     const Spectrum &refined,
     std::size_t count,
     double omega,
-    bool fixed_q_bloch = false,
-    bool periodic_cell_bloch = false)
+    bool temporal_replicas)
 {
     // Each augmenting path can revisit many pairs. Evaluate the physical
     // costs once. The assignment uses a sum, the certificate a maximum.
@@ -3160,29 +3271,27 @@ std::vector<SpectrumMatch> minimum_cost_spectrum_matching(
         const auto &a = coarse.unique_candidates[i];
         for (std::size_t j = 0u; j < count; ++j) {
             const auto &b = refined.unique_candidates[j];
-            const double distance = fixed_q_bloch && !periodic_cell_bloch
-                ? std::abs(a.raw_mu - b.raw_mu)
-                : floquet_distance(a.principal_mu, b.principal_mu, omega);
-            // Normalize by the actual rate, even for slow orbits. Without
-            // Bloch directions the assignment is purely spectral.
+            const double distance = temporal_replicas
+                ? floquet_distance(a.principal_mu, b.principal_mu, omega)
+                : std::abs(a.raw_mu - b.raw_mu);
+            // Compare rates and polarizations on the same dimensionless
+            // scale in finite samples, periodic cells and traveling waves.
             const double relative = distance / omega;
-            costs[i * count + j] = {fixed_q_bloch ? relative : distance, relative};
+            costs[i * count + j] = {relative, relative};
         }
     }
-    if (fixed_q_bloch) {
-        const auto left = leading_fixed_q_clusters(coarse, count, omega, periodic_cell_bloch);
-        const auto right = leading_fixed_q_clusters(refined, count, omega, periodic_cell_bloch);
-        const std::size_t dof = coarse.complex_dimension / (2u * coarse.harmonics + 1u);
-        for (const auto &a : left) {
-            for (const auto &b : right) {
-                const double mismatch = fixed_q_degenerate_cluster_mismatch(
-                    coarse, a.members, refined, b.members, dof, omega, periodic_cell_bloch);
-                for (std::size_t i : a.leading) {
-                    for (std::size_t j : b.leading) {
-                        auto &cost = costs[i * count + j];
-                        cost.total += mismatch;
-                        cost.refinement_error = std::max(cost.refinement_error, mismatch);
-                    }
+    const auto left = leading_spectral_clusters(coarse, count, omega, temporal_replicas);
+    const auto right = leading_spectral_clusters(refined, count, omega, temporal_replicas);
+    const std::size_t dof = coarse.complex_dimension / (2u * coarse.harmonics + 1u);
+    for (const auto &a : left) {
+        for (const auto &b : right) {
+            const double mismatch = polarization_cluster_mismatch(
+                coarse, a.members, refined, b.members, dof, omega, temporal_replicas);
+            for (std::size_t i : a.leading) {
+                for (std::size_t j : b.leading) {
+                    auto &cost = costs[i * count + j];
+                    cost.total += mismatch;
+                    cost.refinement_error = std::max(cost.refinement_error, mismatch);
                 }
             }
         }
@@ -3481,8 +3590,7 @@ FloquetHillStatus solve_floquet_hill(
         result.replica_shift_relative_error = raw_q_bloch ? -1.0 : 0.0;
         const auto refined_matching = minimum_cost_spectrum_matching(
             requested_spectrum, refined_spectrum, problem.num_exponents,
-            problem.angular_frequency_rad_s, problem.fixed_q_bloch,
-            problem.periodic_cell_bloch);
+            omega, !raw_q_bloch);
         if (refined_matching.size() != problem.num_exponents) {
             write_error(error_message, error_capacity,
                         "Floquet-Hill K+1 leading spectrum could not be matched one-to-one");
