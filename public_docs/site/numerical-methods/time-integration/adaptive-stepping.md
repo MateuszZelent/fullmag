@@ -15,7 +15,9 @@ source_of_truth: "AdaptiveTimestep and LLG validation, ProblemIR lowering, and l
 (numerical-methods-time-integration-adaptive-stepping-problem-statement)=
 ## Scope and purpose
 
-This chapter specifies the canonical adaptive time-stepping contract (`LLG-TD-POLICY-V1` through `LLG-TD-ATOMIC-V1`) used by FullMag's embedded Runge–Kutta integrators (`rk23` with aliases `bs23`/`rk32`, and `rk45` with alias `dp54`) and notes how `coupled_imex_ark2` performs adaptive step-halving for coupled transient spin-transport. It defines the active-node maximum mixed error norm, the order-aware proportional–integral (PI) step-size controller with previous-accepted-error memory, optional spin-rotation and norm-drift guards, first-step selection, stiffness diagnostics, and atomic rollback on step rejection across FEM and FDM CPU/GPU realizations.
+This page explains adaptive step control for embedded `rk23` and `rk45`, including error scaling,
+the PI controller, guard checks and rollback after a rejected step. `coupled_imex_ark2` uses a
+separate step-halving test for coupled transient spin transport.
 
 (numerical-methods-time-integration-adaptive-stepping-governing-equations)=
 ## Scientific and numerical model

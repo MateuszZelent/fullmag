@@ -12,10 +12,9 @@ owner: fullmag-public-docs
 (perf-fem-gpu-demag-problem-statement)=
 ## Scope and purpose
 
-This page documents the core finite-element GPU (`FEM GPU`) accelerations for magnetostatic
-demagnetization, explicit Runge--Kutta time integration, and thin-film shared-domain meshing. The
-canonical physical definitions and baseline FEM demagnetization realizations live in
-{doc}`../../physics/interactions/demagnetization/index`, {doc}`../demag-solvers/fem-poisson-airbox`,
+This page describes FEM GPU work for magnetostatic demagnetization, explicit time integration and
+thin-film shared-domain meshes. The physical models and baseline solvers are defined in
+{doc}`../../physics/interactions/demagnetization/index`, {doc}`../demag-solvers/fem-poisson-airbox`
 and {doc}`../demag-solvers/fem-bem`.
 
 Four tightly coupled production mechanisms are documented here:

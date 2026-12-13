@@ -11,11 +11,15 @@ owner: fullmag-public-docs
 
 (python-api-outputs-quantities-problem-statement)=
 ## Contract
-This page records the canonical quantity identifiers, the generic quantity-driven output (`fm.SaveQuantity`), and live quantity inspection handles (`QuantityHandle` via `study.m`, `.get()`, `.average()`, `.region(...)`, `.comp(...)`).
+
+Use `fm.SaveQuantity` to sample a quantity by name. Select a component
+or request a reduction when you only need one value per sample.
 
 (python-api-outputs-quantities-governing-equations)=
 ## Governing equations
-Quantity definitions belong to the interaction and observable pages; this page owns identity and output lowering.
+
+An average of `m.x` can vanish even when each spin is fully magnetized.
+Save the vector field as well if you need to distinguish opposing domains.
 
 (python-api-outputs-quantities-symbols-and-si-units)=
 ## Symbols and SI units
@@ -23,7 +27,10 @@ Fields and energies carry the units defined in their owning pages; magnitude red
 
 (python-api-outputs-quantities-assumptions-and-validity)=
 ## Assumptions and validity
-Quantity ids and optional reductions/components are validated immediately against canonical sets (`_KNOWN_QUANTITY_IDS`, 39 registered identifiers).
+`fm.SaveQuantity` checks the name, component and reduction when you
+create the request. The Python constructor accepts a subset of the
+{doc}`full observable catalogue <../../physics/foundations/observables>`.
+The active model determines which of those quantities the solver can supply.
 
 (python-api-outputs-quantities-python-api)=
 ## Python API
@@ -35,13 +42,27 @@ Quantity ids and optional reductions/components are validated immediately agains
 | `SaveQuantity.reduction` | `str \| None` | `None` | $1$ | `average`, `sum`, `min`, `max`, or `magnitude` | Spatial reduction | FEM/FDM CPU/GPU; planner and runtime capability checks remain authoritative | `save_quantity.reduction` |
 | `SaveQuantity.component` | `str \| None` | `None` | $1$ | `x`, `y`, `z`, `magnitude`, or `3D` | Component selector | FEM/FDM CPU/GPU; planner and runtime capability checks remain authoritative | `save_quantity.component` |
 
-### Canonical quantity families and `QuantityHandle`
+### Accepted quantity names
 
-Canonical IDs include magnetization and effective-field vectors (`m`, `H_eff`, `H_ex`, `H_demag`, `H_ext`, `H_ani`, `H_ani_cubic`, `H_dmi`, `H_dmi_bulk`, `H_rotated_dmi`, `H_mel`, `H_oe`, `H_ant`, `H_drive`, `B_drive`, `H_therm`, `dm_dt`, `demag_phi`), energy densities (`eden_ex`, `eden_demag`, `eden_ext`, `eden_ani`, `eden_dmi`, `eden_drive`), energy and diagnostic scalars (`E_total`, `E_ex`, `E_demag`, `E_ext`, `E_ani`, `E_dmi`, `E_rotated_dmi`, `E_drive`, `mx`, `my`, `mz`, `max_dm_dt`, `max_h_eff`, `max_h_demag`, `solver_dt`, `step`, `time`), and transport fields (`V_electric`, `J_charge`, `spin_potential`, `spin_current_tensor`).
+| Group | Identifiers |
+|---|---|
+| Magnetization and dynamics | `m`, `dm_dt`, `torque_stt`, `torque_sot` |
+| Magnetic fields and potential | `H_eff`, `H_ex`, `H_demag`, `H_ext`, `H_ant`, `H_ani`, `H_ani_cubic`, `H_dmi`, `H_dmi_bulk`, `H_rotated_dmi`, `H_mel`, `H_oe`, `H_therm`, `demag_phi` |
+| Energy | `E_ex`, `E_demag`, `E_ext`, `E_ani`, `E_dmi`, `E_rotated_dmi`, `E_total` |
+| Energy density | `eden_ex`, `eden_demag`, `eden_ext`, `eden_ani`, `eden_dmi`, `eden_total` |
+| Transport | `V_electric`, `J_charge`, `spin_potential`, `spin_current_tensor` |
+| Mode profile | `mode_amplitude`, `mode_real`, `mode_imag`, `mode_phase` |
+| Piezoelectric fields | `phi_e`, `e_field`, `d_field` |
 
-In interactive/live workflows, `QuantityHandle` exposes `.get()`, `.average()`, `.region(name_or_index)`, and `.comp(component)` (plus MuMax3-compatible capitalized aliases `.Get()`, `.Average()`, `.Region()`, `.Comp()`), and feeds tabular columns into `study.tableadd(...)`.
+Use `fm.SaveField` for `H_drive` and `B_drive`. The two constructors
+accept different sets of names.
 
-### Complete stage-first example
+With a `QuantityHandle`, use `.get()` or `.average()` to read a value and
+`.region(...)` or `.comp(...)` to narrow the selection. The capitalized
+aliases `.Get()`, `.Average()`, `.Region()` and `.Comp()` are also available.
+Use `study.tableadd(...)` for a table column.
+
+### Example
 
 ```python
 # %% Generic quantity-driven output
@@ -76,13 +97,16 @@ assert req.to_ir()["every_seconds"] == 1.0e-13
 (python-api-outputs-quantities-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-Requested intent is the value authored by Python and preserved in `ProblemIR`; resolved execution is the planner or realization result. Validation errors identify the violated domain rule, and unsupported combinations are rejected explicitly rather than silently substituted.
-
-Unknown ids and invalid reductions/components fail immediately; legacy `M` is normalized to `m`, never silently reinterpreted.
+| Check | What to look for |
+|---|---|
+| Requested intent | The quantity name, component, reduction and interval. The legacy name `M` becomes `m`. |
+| Resolved execution | Check the normalized name and the shape of the data returned for each sample. |
+| Validation errors | Unknown names, reductions and components raise `ValueError`. |
+| Unsupported combinations | Check the active interactions and use `SaveField` for drive fields absent from `SaveQuantity`. |
 
 (python-api-outputs-quantities-discrete-realization)=
 ## Discrete realization
-Canonical ids match the `fullmag-quantities` Rust crate so transport, storage, and Control Room inspection agree.
+The output records the normalized identifier. For example, an input of `M` is stored as `m`.
 
 (python-api-outputs-quantities-implementation-mapping)=
 ## Implementation mapping
@@ -96,26 +120,25 @@ Canonical ids match the `fullmag-quantities` Rust crate so transport, storage, a
 
 (python-api-outputs-quantities-validation)=
 ## Validation
-Ownership tests compare this inventory with live ids and reduction sets.
+Check the identifier and reduction in `req.to_ir()` before running.
 
 (python-api-outputs-quantities-limitations)=
 ## Limitations
-Requesting a quantity does not guarantee the configured interactions materialize it; planner legality is authoritative.
+For example, an exchange-field request requires exchange to be active.
 
 (python-api-outputs-quantities-scientific-bibliography)=
 ## Scientific bibliography
-No physical model is introduced.
+See {doc}`../../physics/foundations/observables` for quantity definitions and units.
 
 ## Control Room support
 
-Status: Table/field autosave and result inspection are `partial`; unlisted output formats and advanced options remain Python-only.
+Open the **Autosave** settings for the stage. Use Python for options missing from the form.
 
 | Python/API surface | Control Room path | Status | Transaction |
 | --- | --- | --- | --- |
 | Parameters documented on this page | `Model Explorer -> Stages -> <stage> -> Autosave` (`FieldAutosaveStageSpec`) | `partial` | Submit autosave draft; output resources are revised after execution |
 | Parameters without a named UI field | `Model Explorer -> Stages -> <stage> -> Autosave` | `Python-only` | Authored in Python |
 
-Output parameters outside `FieldAutosaveStageSpec` remain Python-only.
 See {doc}`/frontend/capability-register` for the UI support matrix.
 Frontend source owner: `apps/control-room/src/modules/inspector/inspectors/study/stages/FieldAutosaveStageSpec.tsx`.
 

@@ -14,10 +14,8 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (numerical-methods-fdm-to-fem-problem-statement)=
 ## Scope and purpose
 
-This page specifies the continuation transfer from a Cartesian cell-centred FDM magnetization state
-to a target FEM mesh, including trilinear sampling, unit-vector renormalization, provenance
-reporting, and explicit failure semantics. The runtime samples the source grid geometrically rather
-than reinterpreting FDM cell values as FEM nodal values without coordinates, and never transfers
+This transfer resamples magnetization from cell centres on an FDM grid to nodes on a FEM mesh. It
+uses trilinear interpolation, renormalizes each vector and records provenance. It does not transfer
 solver operators or derived fields between discretizations.
 
 (numerical-methods-fdm-to-fem-governing-equations)=

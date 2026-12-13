@@ -12,12 +12,11 @@ owner: fullmag-public-docs
 (perf-fdm-transport-problem-statement)=
 ## Scope and purpose
 
-This page documents the CUDA acceleration stack for coupled finite-difference (`FDM GPU`) charge
-transport (`M1` steady ohmic Poisson), drift-diffusion spin transport (`M1` steady spin
-accumulation and spin-Hall/interfacial spin-transfer torque), and prescribed local spin torques
-(`SlonczewskiSTT` and `PrescribedSpinOrbitTorque`). Canonical transport equations live under
+This page describes CUDA acceleration for FDM charge transport, drift-diffusion spin transport and
+local spin torques. The physical models are defined in
 {doc}`../../physics/interactions/drift-diffusion-spin-torque/index` and
-{doc}`../../physics/interactions/spin-transfer-torque/index`.
+{doc}`../../physics/interactions/spin-transfer-torque/index`; this page records implementation scope
+and performance evidence.
 
 Four production optimizations are covered:
 

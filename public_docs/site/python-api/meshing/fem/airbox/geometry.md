@@ -11,30 +11,28 @@ owner: fullmag-public-docs
 
 (python-api-meshing-fem-airbox-geometry-symbols-and-si-units)=
 ## Symbols and SI units
-All geometric lengths use $\mathrm{m}$; dimensionless selectors use $1$.
+
+`size`, `center` and `padding` use metres.
 
 (python-api-meshing-fem-airbox-geometry-assumptions-and-validity)=
 ## Assumptions and validity
-Authoring validation does not prove mesh generation or solver qualification; the realized report is authoritative.
+
+The airbox must enclose all magnets, including displaced objects.
 
 (python-api-meshing-fem-airbox-geometry-problem-statement)=
-## 1. What it is and when to use it
+## 1. When to use it
 
 `study.universe(mode="manual", size=(Lx, Ly, Lz))` defines the exterior universe
 (airbox) geometry: a box enclosing all magnetic objects.
 
-When to use it: always before building the shared FEM mesh with an airbox.
-Impact on the simulation: airbox dimensions set the distance of boundary
-conditions from the bodies — a too-small airbox distorts the stray field and
-demagnetization; a too-large one adds unnecessary elements.
+A nearby outer boundary can distort the stray field. Moving it
+farther away increases the number of air elements.
 
 (python-api-meshing-fem-airbox-geometry-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-The airbox is the magnetostatics solution domain ({doc}`index`, section 2). The
-boundary-approximation error decays with distance $d$ from the body; in practice,
-clearances of several to a dozen largest object dimensions are used, and
-correctness is verified by convergence with respect to $d$:
+The scalar potential is solved across the {doc}`airbox <index>`.
+The magnetic field follows from its gradient.
 
 $$
 \mathbf{H} = -\nabla \phi,
@@ -49,7 +47,7 @@ scalar potential ($\mathrm{A}$).
 | $\phi$ | scalar potential | $\mathrm{A}$ |
 | $L_x, L_y, L_z$ | universe dimensions | $\mathrm{m}$ |
 
-## 3. Example — complete Python script
+## 3. Python example
 
 ```python
 # %% Manual universe geometry
@@ -79,7 +77,7 @@ study.stages.add_relax(stage_id="equilibrium", algorithm="projected_gradient_bb"
 ```
 
 (python-api-meshing-fem-airbox-geometry-python-api)=
-## 4. Exact API
+## 4. Python API
 
 `study.universe(**kwargs)` (`StudyBuilder.universe`, `packages/fullmag-py/src/fullmag/world.py`):
 
@@ -98,17 +96,25 @@ report/provenance.
 
 (python-api-meshing-fem-airbox-geometry-problem-ir)=
 ## ProblemIR
-The request lowers to the mesh-workflow or discretization subtree; requested intent remains distinct from the resolved mesh asset and provenance report.
+
+`mesh_workflow` records the universe settings used to define the outer boundary.
 
 (python-api-meshing-fem-airbox-geometry-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
-Requested intent is the Python policy; resolved execution is the realized mesh report. Validation errors identify the violated domain rule, and unsupported combinations fail explicitly without silent fallback.
+
+| Check | What to look for |
+|---|---|
+| Requested intent | The box mode, dimensions, centre and padding. |
+| Resolved execution | Compare the outer mesh bounds with the magnet positions. |
+| Validation errors | Manual mode requires three positive dimensions. |
+| Unsupported combinations | The FEM airbox cannot set FDM grid dimensions. |
 
 (python-api-meshing-fem-airbox-geometry-discrete-realization)=
 ## Discrete realization
-The backend consumes the realized Cartesian or finite-element asset, including topology, markers, quality, and provenance where available.
 
-## 5. How to set it in Control Room
+The outer faces of the air mesh carry the magnetostatic boundary condition. Moving those faces can change the computed field inside the magnet.
+
+## 5. Control Room
 
 ```
 Model Explorer
@@ -133,10 +139,11 @@ Exterior geometry (`mode`, `size`, `padding`, `center`) is editable in `apps/con
 
 (python-api-meshing-fem-airbox-geometry-validation)=
 ## Validation
-Focused constructor, lowering, and mesh-report tests are the evidence boundary for this page.
+
+Enlarge the airbox while keeping the magnetic mesh and near-field resolution fixed. Compare the same field component or demagnetizing energy.
 
 (python-api-meshing-fem-airbox-geometry-limitations)=
-## 7. Limitations and known pitfalls
+## 7. Limitations
 
 - Changing universe geometry invalidates a built mesh (invalidation).
 - Clearances are a physical decision: verify demag convergence with respect to

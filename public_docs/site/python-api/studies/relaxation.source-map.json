@@ -162,6 +162,86 @@
         "problem_ir": "`stop.max_physical_time_s`"
       },
       {
+        "python": "Relaxation.mechanics",
+        "type": "`str | None`",
+        "default": "`None`",
+        "si_unit": "1",
+        "validation": "`none`, `prescribed_strain` or `quasistatic`",
+        "meaning": "Mechanical coupling during relaxation",
+        "backend_support": "Depends on the mechanical solver",
+        "problem_ir": "`study.mechanics`"
+      },
+      {
+        "python": "Relaxation.elastic_rtol",
+        "type": "`float`",
+        "default": "`1e-10`",
+        "si_unit": "1",
+        "validation": "Positive",
+        "meaning": "Relative Picard tolerance for quasistatic elasticity",
+        "backend_support": "Depends on the mechanical solver",
+        "problem_ir": "`study.mechanics.picard_tolerance`"
+      },
+      {
+        "python": "Relaxation.mechanical_solver",
+        "type": "`str`",
+        "default": "`\"auto\"`",
+        "si_unit": "1",
+        "validation": "`auto`, `direct` or `iterative`",
+        "meaning": "Linear solver for elasticity",
+        "backend_support": "Depends on the mechanical solver",
+        "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.mechanical_solver`"
+      },
+      {
+        "python": "Relaxation.kinematics",
+        "type": "`str | None`",
+        "default": "`None`",
+        "si_unit": "1",
+        "validation": "`small_strain` or `green_lagrange`",
+        "meaning": "Override the strain measure",
+        "backend_support": "Depends on the mechanical solver",
+        "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.kinematics`"
+      },
+      {
+        "python": "Relaxation.newton_max_iterations",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "1",
+        "validation": "Positive integer",
+        "meaning": "Newton iteration limit per load step",
+        "backend_support": "Depends on the mechanical solver",
+        "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.newton_max_iterations`"
+      },
+      {
+        "python": "Relaxation.newton_rtol",
+        "type": "`float | None`",
+        "default": "`None`",
+        "si_unit": "1",
+        "validation": "Positive",
+        "meaning": "Relative Newton residual tolerance",
+        "backend_support": "Depends on the mechanical solver",
+        "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.newton_rtol`"
+      },
+      {
+        "python": "Relaxation.newton_atol",
+        "type": "`float | None`",
+        "default": "`None`",
+        "si_unit": "\\mathrm{N}",
+        "validation": "Nonnegative",
+        "meaning": "Absolute Newton residual tolerance",
+        "backend_support": "Depends on the mechanical solver",
+        "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.newton_atol`"
+      },
+      {
+        "python": "Relaxation.load_steps",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "1",
+        "validation": "Positive integer",
+        "meaning": "Number of load increments for finite strain",
+        "backend_support": "Depends on the mechanical solver",
+        "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.load_steps`"
+      },
+      {
         "python": "Relaxation.dynamics",
         "type": "`LLG | None`",
         "default": "`None`",

@@ -19,7 +19,15 @@ The airbox branch documents the universe-owned exterior FEM domain from geometri
 ::::{admonition} Implementation status
 :class: important
 
-Ordinary open-airbox geometry, grading (including `curvature_factor` and `narrow_region_resolution`), shared-domain assembly, and open-airbox `k=0` Robin modal closure (`magnetostatic_bc="open_airbox_k0"`) are implemented. Periodic airbox behavior includes native pure-Neumann ($\beta = 0$) outer closure with singleton gauge pinning for 2D-periodic films, PBC-reduced 1D/2D `cuDSS` static Poisson solves, and single-$k$ GPU Floquet modal solves.
+For an isolated sample at $k=0$, use `magnetostatic_bc="open_airbox_k0"`
+with a Robin boundary. Set the air mesh grading with `curvature_factor`
+and `narrow_region_resolution`.
+
+For films periodic in two directions, a pure Neumann boundary ($\beta=0$)
+uses a single gauge pin. GPU solvers support periodic static Poisson
+problems in one or two directions. For dynamic fields at a single wave
+vector or along a path, see {doc}`periodic-airbox`.
+
 ::::
 
 ## Scope and purpose

@@ -9,14 +9,24 @@ owner: fullmag-public-docs
 (public-docs-python-api-root)=
 # Python API
 
-FullMag's public authoring surface is the embedded stage-first Python DSL
-(`import fullmag as fm`), usable either in **batch stage-first scripts** (`fm.study(...)` and
-`study.stages.add_*`) or **interactive live sessions** connected to a running FullMag instance
-({doc}`runtime/live-session`, `fm.connect()`). The tree is organized by authoring owner.
+Start with `import fullmag as fm`. In a script, create a study with
+`fm.study(...)`, define the model and add stages in the order you want
+them to run. Use SI units unless the parameter name specifies another
+unit. For an interactive session, connect to a running instance with
+`fm.connect()`.
 
-Each reference page documents the public Python constructor, SI units, `ProblemIR` serialization,
-and Control Room availability. Browser coverage and Python-only parameters are tracked in
-{doc}`../frontend/capability-register`.
+| Task | Start here |
+|---|---|
+| Write your first script | {doc}`FDM film <../getting-started/first-fdm-simulation>` or {doc}`FEM film <../getting-started/first-fem-simulation>` |
+| Define a sample | {doc}`geometry/index`, {doc}`materials/index` and {doc}`magnets-and-textures/index` |
+| Set a grid, mesh or boundary | {doc}`meshing/index` and {doc}`boundary-conditions/index` |
+| Relax, evolve in time or sweep a field | {doc}`studies/index` and {doc}`dynamics/index` |
+| Find resonances or follow a nonlinear orbit | {doc}`Choose a spectral calculation <../tutorials/eigensolve>` |
+| Inspect fields or compare spectra | {doc}`outputs/index` and {doc}`runtime/results` |
+| Work in a notebook | {doc}`../getting-started/interactive-python` |
+
+See the {doc}`Control Room feature list <../frontend/capability-register>`
+to find the equivalent settings in the browser.
 
 ```{image} /_static/images/ui/control-room-workspace-overview.png
 :alt: FullMag Control Room workspace with Ribbon, Model Explorer, interactive 3D Viewport, Semantic Inspector, and status bar
@@ -24,18 +34,11 @@ and Control Room availability. Browser coverage and Python-only parameters are t
 :width: 100%
 ```
 
-Meshing is a dedicated family with separate FDM and FEM branches. Within FEM, ferromagnet and
-airbox commands are separated, and every topology mode has its own page. Low-level composite
-discretization objects remain in a small compatibility branch instead of mixing with mesh workflows.
+## Python modules
 
-## Public submodule map
-
-Beyond the top-level `fullmag` namespace (`import fullmag as fm`), FullMag organizes specialized
-helpers, post-processing utilities, and transport clients into focused public submodules:
-
-| Submodule | Role | Primary documentation |
-| --- | --- | --- |
-| `fullmag.shapes` | Ergonomic geometry factories (`box`, `cylinder`, `disk`, `cone`, `torus`, `polygon_prism`, `ellipsoid`, `ellipse`, `sphere`, `imported`, `sin_waveguide`, `arch_waveguide`, `rotate`, `scale`, `affine`, `slice_plane`, `array_3d`) | {doc}`geometry/index` |
+| Module | Use it to | Reference |
+|---|---|---|
+| `fullmag.shapes` | Build and transform shapes, waveguides and arrays. | {doc}`geometry/index` |
 | `fullmag.fields` | Spatial material parameter field factories (`constant`, `linear`, `radial`, `sampled`, `function`) | {doc}`materials/spatial-parameter-fields` |
 | `fullmag.init` | Initial magnetization value classes, preset texture evaluators, and field-state I/O (`load_magnetization`, `save_magnetization`, `load_field_state`, `save_field_state`, `FieldState`) | {doc}`magnets-and-textures/index`, {doc}`runtime/artifacts` |
 | `fullmag.couplings` | Inter-object, inter-region, and surface coupling endpoints and registries | {doc}`interactions/inter-region-couplings` |
@@ -46,23 +49,24 @@ helpers, post-processing utilities, and transport clients into focused public su
 | `fullmag.analysis` | Post-processing utilities for state comparison, vortex-core tracking, FFT spectra, Lorentzian linewidth fits, and FEM-to-Cartesian restriction | {doc}`outputs/index` |
 | `fullmag.export3d` | 3D visualization exporters (`export_glb`, `export_gltf`, `export_pvd`, `export_grid_3d`, `export_mesh_3d`, `export_mode_animation_3d`) | {doc}`outputs/index` |
 
-## Hardware acceleration and solver policy controls
+## Solver settings
 
-Recent solver and runtime controls exposed through the Python API include:
+- **FDM.** `FdmPrecisionPolicy` selects double precision or single-precision
+  storage with FP64 reductions. `FDMDemag` controls the FFT backend and the
+  common cell size for a multilayer calculation.
+- **FEM.** `study.fem_demag_solver(...)` accepts a GPU strategy of `"auto"`,
+  `"cg_amg"` or `"cudss"`. `study.fem_bb_preconditioner(...)` selects the
+  preconditioner for relaxation. For a driven response, see
+  {doc}`studies/frequency-response`.
+- **Changing device.** Use `study.stages.change_device(...)` between stages.
+  Check {doc}`../validation/qualification-status` for the combinations
+  tested on each device and {ref}`numerical-methods-performance` for timings.
 
-- **FEM GPU direct and preconditioned solvers**: `FemLinearSolverPolicy.gpu_strategy` (`"auto"`, `"cg_amg"`, `"cudss"`), `fm.fem_demag_solver(..., atol=..., print_level=..., gpu_strategy=...)`, `FEM.gpu_bb_preconditioner` / `study.fem_bb_preconditioner`, and `FrequencyResponseSolverPolicy.method="gpu_sparse_direct"` for cuDSS-accelerated driven response.
-- **FEM thin-film P2 prism discretization and open-airbox eigenmodes**: `transition_policy="pure_prism"` (enabling automatic `pure_prism_p2` quadratic wedge potential on pure-prism thin films) and `Eigenmodes.magnetostatic_bc="open_airbox_k0"`.
-- **FDM precision, FFT, and runtime execution policies**: `FdmPrecisionPolicy` (`full_double`, `single_storage_fp64_reduction`), `FDMDemag.fft_backend` and `FDMDemag.common_cell_size`, `FDM.projection_policy`, `ParallelExecutionPolicy`, `ExecutionProfile`, `ComputeResources`, and per-stage `study.stages.change_device(...)`.
+## Export a live study
 
-For algorithmic details, benchmarks, and hardware qualification across FDM and FEM CPU/GPU lanes,
-see {ref}`numerical-methods-performance`.
-
-## Live & batch round-trip
-
-Interactive REPL / notebook sessions (`fm.connect()`, `fm.transaction()`, `fm.relax()`, `fm.run()`,
-`fm.field()`, `fm.table()`, `fm.sweep()`) operate over the same underlying `SceneDocument` and
-SI-normalized `ProblemIR` schema as batch scripts, and can export a canonical stage-first Python script
-at any time via `fm.export_script()`.
+After editing a model in a notebook, use `fm.export_script()` to get a
+Python script. In Control Room, choose **File → Save canonical copy as…**.
+Review the exported stages and their initial states before rerunning it.
 
 ```{image} /_static/images/ui/ribbon-tabs-automation-python.png
 :alt: Control Room File menu showing Save canonical copy as... for canonical Python script export alongside the Workspace ribbon and Model Explorer

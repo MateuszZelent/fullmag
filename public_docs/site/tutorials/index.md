@@ -9,18 +9,23 @@ owner: fullmag-public-docs
 (public-docs-tutorials-root)=
 # Tutorials
 
-Build models and run micromagnetic studies in Control Room, from static relaxation walkthroughs to full GPU spin-wave dispersion analysis. Start with a solver walkthrough or choose a tutorial for a particular modeling task.
+Start with a small film or go straight to a particular measurement.
 
 ## First simulations
 
-- {doc}`control-room-fdm-relaxation` uses a structured finite-difference grid.
-- {doc}`control-room-fem-relaxation` uses a finite-element mesh and an airbox.
+- {doc}`control-room-fdm-relaxation` uses a regular grid.
+- {doc}`control-room-fem-relaxation` uses a mesh that follows the film boundary.
 
-## Spin-wave dynamics, spintronics, and spectral analysis
+## Spin waves and spintronics
 
-- {doc}`control-room-spin-wave-dispersion` walks step-by-step through a GPU FDM Damon–Eshbach spin-wave dispersion study in a Permalloy waveguide—including absorbing boundary layers, a broadband `sinc` antenna, continuous HDF5 streaming, GPU `cuFFT` postprocessing, interactive 2D/3D dispersion plots, and analytical Kalinikos–Slavin waveguide validation.
-- {doc}`control-room-magnonic-crystal-fmr` benchmarks ferromagnetic resonance (FMR) modes and spatial mode profiles in a 1 µm × 1 µm × 20 nm Permalloy antidot magnonic crystal across three solvers—**FDM Time-Domain FFT**, **FEM Time-Domain FFT**, and **FEM $k = 0$ Eigensolve** from the relaxed equilibrium state—with step-by-step Control Room workflows and an interactive cross-solver benchmark comparison.
-- {doc}`vortex-mtj-inl-vpw34` sets up the INL Braga `VPW34-TJ8562` multilayer vortex magnetic tunnel junction (`IrMn / CoFe / Ru / CoFeB / MgO / CoFeB / Ta / CoFeSiB`), including Voronoi granular disorder, RKKY spacers, exchange bias, interfacial PMA + VCMA, tunnel barrier transport, external circuit coupling, and five-stage electro-magnetic characterization.
+- {doc}`eigensolve` finds the lowest modes of a periodic strip in Python. It also
+  explains when to use a driven response, nonlinear orbit or stability calculation.
+- {doc}`control-room-spin-wave-dispersion` uses a pulse and an FFT to measure
+  dispersion in a Permalloy waveguide.
+- {doc}`control-room-magnonic-crystal-fmr` compares two time-domain spectra
+  with FEM eigenfrequencies at $k=0$.
+- {doc}`vortex-mtj-inl-vpw34` builds a multilayer magnetic tunnel junction
+  with granular disorder, spin transport and an external circuit.
 
 ## Geometry, textures, and meshing
 
@@ -35,6 +40,7 @@ Build models and run micromagnetic studies in Control Room, from static relaxati
 
 control-room-fdm-relaxation
 control-room-fem-relaxation
+eigensolve
 control-room-spin-wave-dispersion
 control-room-magnonic-crystal-fmr
 control-room-perforated-film

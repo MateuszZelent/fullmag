@@ -9,24 +9,12 @@ owner: fullmag-public-docs
 (public-docs-examples-magnetoelastic-v21-advanced-physics)=
 # Advanced v2.1 magnetoelastic physics (`G9`–`G11`)
 
-FullMag v2.1 lifts three high-precision magnetoelastic and continuum-mechanics capabilities across
-**all four execution lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`)** in double precision
-(`Float64`):
+These examples test three effects. In `G9`, a freely rotating cube exchanges
+angular momentum with its magnetization. In `G10`, a surface wave tilts the
+film normal and changes the anisotropy. In `G11`, a nearly incompressible
+cantilever tests whether the discretization makes the sample too stiff.
 
-1. **Barnett gyromagnetic & reciprocal Einstein–de Haas coupling (`G9`):** rotationally invariant
-   inertial-frame Gilbert dissipation, exact $\alpha = 0$ invariance, angular momentum conservation
-   $\Delta L_z / (-\Delta S_z) = 1$, native `"omega_lat_dot"` and `"sigma_edh"` exports, frequency-domain
-   cross-susceptibility $m_+(\omega)/\theta_+(\omega)$, and 1D-$z$ Floquet chiral dichroism.
-2. **Nanson surface-tilt shape-anisotropy rotation & Xu *et al.* chiral SAW (`G10`):** strictly
-   variational $\mathcal{O}(\lVert\mathbf{s}\rVert^2)$ thin-film surface-tilt coupling for arbitrary
-   unit `shape_normal`, exact flexural $A_0$ Goldstone zero-mode restoration ($23{,}328\times$ error
-   suppression), and $32.0\,\mathrm{dB}$ nonreciprocal Rayleigh SAW rectification.
-3. **Near-incompressible mixed $u$–$p$ elasticity & FEM Taylor–Hood `P2/P1` (`G11`):** automatic
-   Reuss volumetric–deviatoric split for $\nu_{\mathrm{eff}} \ge 0.499$ with locking-free 3D
-   cantilever bending, exact quadratic patch recovery, and native `"pressure"` snapshots across
-   $\nu \in \{0.499, 0.4999, 0.49999\}$.
-
-Every numerical result and figure below is taken verbatim from the native RTX 4080 SUPER (`sm_89`,
+The reported GPU results come from RTX 4080 SUPER (`sm_89`,
 `Float64`, single-OpenMP `libgomp.so.1`) qualification runs of
 `examples/validation/magnetoelastic_g9_barnett_edh.py` (`20/20` PASS),
 `examples/validation/magnetoelastic_g10_shape_rotation.py` (`24/24` PASS), and
@@ -49,7 +37,7 @@ $\sigma_{ij}^{\mathrm{EdH,diss}} = +\frac{\alpha\,\mu_0 M_s}{2\gamma_0}\epsilon_
 that transfers spin angular momentum $\Delta \mathbf{S}_{\mathrm{spin}}$ directly into mechanical
 lattice angular momentum $\Delta \mathbf{L}_{\mathrm{lat}}$.
 
-### Stage-first Python script (`G9b` free-cube Einstein–de Haas transfer & native exports)
+### Python example (`G9b` free-cube Einstein–de Haas transfer & native exports)
 
 Setting `include_barnett_gyromagnetic=True` (alias `include_barnett_field=True`) on
 `fm.MagnetoelasticCoupling` activates both the Barnett torque and reciprocal Einstein–de Haas
@@ -109,7 +97,7 @@ study.stages.add_run(
 )
 ```
 
-### Stage-first Python script (`G9c` frequency-domain Barnett cross-susceptibility)
+### Python example (`G9c` frequency-domain Barnett cross-susceptibility)
 
 Driving a clamped-free slab with a circularly polarized harmonic shear traction at $\omega = \omega_0$
 and $1.3\,\omega_0$ directly measures the analytical Barnett cross-susceptibility
@@ -225,7 +213,7 @@ in the thin-film demagnetizing energy density yields:
   quadrature surface-tilt field ($\propto M_s s_x$), producing **`31.99–32.02 dB`** nonreciprocal
   power rectification $10\log_{10}(P(-k)/P(+k))$ across all four lanes.
 
-### Stage-first Python script (`G10c` chiral SAW nonreciprocal `FrequencyResponse`)
+### Python example (`G10c` chiral SAW nonreciprocal `FrequencyResponse`)
 
 ```python
 import math
@@ -332,7 +320,7 @@ automatically activates the **Reuss volumetric–deviatoric mixed $u$–$p$ form
   $\mathcal{O}(h^{2.002})$ displacement convergence and exact cell-centered `"pressure"` exports
   across $\nu \in \{0.499, 0.4999, 0.49999\}$.
 
-### Stage-first Python script (`G11b` locking-free 3D elastomer cantilever at $\nu = 0.49999$)
+### Python example (`G11b` locking-free 3D elastomer cantilever at $\nu = 0.49999$)
 
 This `elastic_only` (`0` magnets) study triggers automatic mixed $u$–$p$ / Taylor–Hood `P2/P1`
 execution without manual solver switches and exports the native `"pressure"` field:
@@ -370,7 +358,7 @@ study.stages.add_relax(
 )
 ```
 
-### Stage-first Python script (`G11c` coupled near-incompressible magnetoelastic elastomer cube)
+### Python example (`G11c` coupled near-incompressible magnetoelastic elastomer cube)
 
 Magnetoelastic elastomers ($\nu = 0.4999$, $\lambda_s = 100\,\mathrm{ppm}$, all 6 faces traction-free
 with 6 active RBMs) relax to exact isochoric magnetostriction
@@ -447,8 +435,7 @@ errors (`G11a`): FEM `P2/P1` recovers $u$ to `1.8e-14`–`1.8e-12`, both FEM and
 
 ## 4. Reproducing the v2.1 qualification suite
 
-Run all three v2.1 qualification gates directly from the repository root against a compiled native
-FullMag build:
+Run the v2.1 checks from the repository root with the native solvers available.
 
 ```bash
 python3 examples/validation/magnetoelastic_g9_barnett_edh.py --json-out /tmp/g9_final.json

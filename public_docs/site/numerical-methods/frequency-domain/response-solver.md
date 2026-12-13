@@ -11,14 +11,10 @@ source_of_truth: /physics/foundations/llg-equation, /physics/foundations/observa
 (numerical-methods-frequency-domain-response-solver)=
 # Driven frequency-response solver
 
-This chapter specifies the harmonic driven response formulation around a static micromagnetic
-equilibrium $\mathbf m_0(\mathbf x)$. Whereas the modal eigensolver ({doc}`/numerical-methods/eigensolvers/linearized-llg`)
-solves the homogeneous generalized eigenvalue problem $(\mathsf K - \mathrm i\omega\mathsf G)\widehat{\mathbf q} = \mathbf 0$
-for discrete resonant frequencies, the driven frequency-response solver evaluates the steady-state
-forced complex amplitude $\widehat{\mathbf q}(\omega)$ across a user-prescribed grid of positive
-drive frequencies $f \in \{f_1,\dots,f_{N_\omega}\}$ ($\omega = 2\pi f$) under an external
-harmonic magnetic field $\widehat{\mathbf h}_{\mathrm{ext}}$, using either CPU/GPU Krylov solvers
-or the RTX 4080 SUPER-qualified GPU direct sparse `cuDSS` solver (`gpu_sparse_direct`).
+Driven frequency response calculates the forced, complex magnetization for each requested frequency
+around a static equilibrium. An eigensolver instead finds natural frequencies by solving the
+homogeneous problem. This page describes the driven solve and its CPU/GPU solver choices, including
+the GPU sparse-direct `cuDSS` path qualified on an RTX 4080 SUPER.
 
 (response-solver-problem-statement)=
 ## 1. Physical problem and harmonic response scope

@@ -12,14 +12,16 @@ owner: fullmag-public-docs
 (python-api-meshing-fem-problem-statement)=
 ## Problem statement
 
-`FEM(...)` supplies study-level finite-element defaults. Universe, ferromagnet, region, and build
-facades add their own policy before the backend creates one conforming shared-domain mesh.
+Use `FEM(...)` for study defaults, then adjust the mesh for individual
+magnets, regions and the surrounding air. The backend builds one
+conforming mesh from these settings.
 
 (python-api-meshing-fem-governing-equations)=
 ## Governing equations
 
-This API introduces no independent interaction equation. It selects the finite-element space and
-mesh asset used by weak-form operators, scalar-potential domains, eigenproblems, and response solves.
+Element shape, size and order set the finite-element space used to
+approximate magnetization and the scalar potential. Refine the mesh
+and check how much the result changes, especially near interfaces.
 
 (python-api-meshing-fem-symbols-and-si-units)=
 ## Symbols and SI units
@@ -51,7 +53,7 @@ subject to native validation. Element-family/device support is capability-gated.
 `FemLinearSolverPolicy.gpu_strategy` (`Literal["auto", "cg_amg", "cudss"] = "auto"`, also configurable via `study.fem_demag_solver(..., atol=None, print_level=0, gpu_strategy="auto")` or `fm.fem_demag_solver(...)`) selects how the FEM GPU Poisson demagnetization system is solved: `"auto"` selects direct `cuDSS` when available within the device memory budget and falls back to `hypre` CG+AMG with explicit provenance otherwise; `"cg_amg"` forces Krylov AMG; `"cudss"` forces direct `cuDSS` fail-closed. For GPU relaxation, `study.fem_bb_preconditioner(policy)` / `fm.fem_bb_preconditioner(policy)` sets `FEM.gpu_bb_preconditioner`, where `"auto"` resolves to the qualified device-resident `exchange_mass` preconditioner by default. See {ref}`numerical-methods-performance-fem-gpu-demag` and {ref}`numerical-methods-performance-fem-gpu-kernels` for measured RTX A/B parity and speedup evidence.
 
 ```python
-# %% Complete stage-first FEM mesh scenario
+# %% FEM mesh and relaxation
 import fullmag as fm
 
 nm = 1.0e-9
@@ -89,9 +91,10 @@ study.stages.add_relax(stage_id="equilibrium", algorithm="projected_gradient_bb"
 (python-api-meshing-fem-problem-ir)=
 ## ProblemIR
 
-The table covers constructor-owned request fields. Object/universe/region policies are separate
-canonical resources. Resolved execution adds effective targets, element/facet families, markers,
-selectors, fallbacks, quality statistics, versions, and the final mesh digest.
+The table lists the fields stored for `FEM(...)`. Objects, regions and
+the surrounding air have separate settings. Check the build report for
+element and facet types, markers, selectors, fallbacks, quality statistics,
+versions and the mesh digest.
 
 (python-api-meshing-fem-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
@@ -142,7 +145,8 @@ scenario-dependent.
 
 ## Control Room
 
-FEM object mesh policy, airbox mesh parameters, per-region mesh sizing, and mesh quality/history inspection are supported (`partial` relative to raw Python/Gmsh overrides); unlisted FEM options remain `Python-only`.
+In **Model**, select a mesh, object, region or airbox to edit its
+settings. Use Python for Gmsh options without a corresponding control.
 
 | Python/API surface | Control Room path | Status | Interaction |
 |---|---|---|---|
@@ -150,7 +154,7 @@ FEM object mesh policy, airbox mesh parameters, per-region mesh sizing, and mesh
 | `Object.mesh(...)` / `ObjectRegion.mesh(...)` | `Model Explorer -> Mesh` / `Objects -> <object> -> Mesh` / `Regions` | `supported` | Apply `MeshRootInspectorSpecPanel`, `ObjectMeshInspectorSpecPanel`, or `ObjectRegionMeshInspectorPanel` draft and mark dependent mesh stale ({doc}`/frontend/meshing/object-mesh`, {doc}`/frontend/meshing/region-mesh`) |
 | Unlisted Gmsh / sizing-field options | — | `Python-only` | Configured directly in Python |
 
-See {doc}`/frontend/meshing/index`, {doc}`/frontend/meshing/quality-and-reports`, and [Control Room capability register](/frontend/capability-register) for panel details and build-evidence inspection (`apps/control-room/src/modules/inspector/inspectors/mesh/MeshRootSpec.tsx`, `apps/control-room/src/modules/inspector/panels/mesh-details/ObjectMeshSpecPanel.tsx`, and `apps/control-room/src/modules/inspector/inspectors/objects/regions/RegionMeshSpec.tsx`).
+See {doc}`/frontend/meshing/index`, {doc}`/frontend/meshing/quality-and-reports` and {doc}`/frontend/capability-register`.
 
 ```{image} /_static/images/ui/inspector-fem-mesh-and-airbox.png
 :alt: Semantic Inspector panel configuring FEM object mesh sizing and airbox parameters

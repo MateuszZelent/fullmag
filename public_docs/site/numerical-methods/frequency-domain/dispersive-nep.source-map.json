@@ -1,0 +1,189 @@
+{
+  "document": {
+    "path": "public_docs/site/numerical-methods/frequency-domain/dispersive-nep.md",
+    "reviewed_revision": "eba164348cbbba34bd65b6484a5f83444b19bffc",
+    "source_of_truth": "docs/physics/0845-fem-dispersive-nep-omega.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "implemented"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "The planner requires FEM CPU."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "No FDM NEP plan exists."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "No FDM NEP plan exists."
+    }
+  ],
+  "sources": [
+    {
+      "id": "stage",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_dispersive_nep",
+      "responsibility": "Builds the public dispersive eigenproblem stage."
+    },
+    {
+      "id": "planner",
+      "path": "crates/fullmag-plan/src/dispersive_nep.rs",
+      "symbol": "plan_fem_dispersive_nep",
+      "responsibility": "Validates and plans FEM CPU execution."
+    },
+    {
+      "id": "solver",
+      "path": "backends/fem/cpu/frequency_domain/dispersive_nep/dispersive_nep.cpp",
+      "symbol": "certify_original_schur_operator",
+      "responsibility": "Certifies the reduced NEP and original coupled equations."
+    }
+  ],
+  "symbols": [
+    {
+      "id": "omega",
+      "latex": "$\\omega$",
+      "meaning": "Complex angular frequency",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "Zm",
+      "latex": "$Z_m$",
+      "meaning": "Magnetic dynamic operator",
+      "si_unit": "$\\mathrm{J}$"
+    },
+    {
+      "id": "Zu",
+      "latex": "$Z_u$",
+      "meaning": "Mechanical dynamic operator",
+      "si_unit": "$\\mathrm{N\\,m^{-1}}$"
+    },
+    {
+      "id": "psi",
+      "latex": "$\\psi$",
+      "meaning": "Tangent-plane magnetic perturbation",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "u",
+      "latex": "$u$",
+      "meaning": "Elastic displacement",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "Kqu",
+      "latex": "$K_{qu}$",
+      "meaning": "Elastic-to-magnetic coupling block",
+      "si_unit": "$\\mathrm{J\\,m^{-1}}$"
+    },
+    {
+      "id": "Kuq",
+      "latex": "$K_{uq}$",
+      "meaning": "Magnetic-to-elastic coupling block",
+      "si_unit": "$\\mathrm{N}$"
+    },
+    {
+      "id": "T",
+      "latex": "$T(\\omega)$",
+      "meaning": "Frequency-dependent magnetic Schur operator",
+      "si_unit": "$\\mathrm{J}$"
+    }
+  ],
+  "equations": [
+    {
+      "id": "magnetoelastic-nep-block-system",
+      "symbols": [
+        "omega",
+        "Zm",
+        "Zu",
+        "psi",
+        "u",
+        "Kqu",
+        "Kuq"
+      ],
+      "sources": [
+        "planner",
+        "solver"
+      ]
+    },
+    {
+      "id": "magnetoelastic-nep-schur",
+      "symbols": [
+        "omega",
+        "T",
+        "Zm",
+        "Zu",
+        "Kqu",
+        "Kuq",
+        "psi"
+      ],
+      "sources": [
+        "solver"
+      ]
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "`k_vector`",
+        "type": "`Sequence[float]`",
+        "default": "`(0, 0, 0)`",
+        "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
+        "validation": "Three finite values in rad/m. nonzero values require matching periodic seams",
+        "meaning": "Bloch wave vector applied to dynamic perturbations",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.k_vector`"
+      },
+      {
+        "python": "`engine`",
+        "type": "`Literal[\"auto\", \"slepc_real_eps_rational\"]`",
+        "default": "`\"auto\"`",
+        "si_unit": "$1$",
+        "validation": "Other engines raise `ValueError`",
+        "meaning": "Requested nonlinear eigensolver",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.engine`"
+      },
+      {
+        "python": "`max_candidates`",
+        "type": "`int`",
+        "default": "`24`",
+        "si_unit": "$1$",
+        "validation": "Integer in `[1,256]`",
+        "meaning": "Maximum candidate eigenpairs requested from the solver",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.max_candidates`"
+      },
+      {
+        "python": "`backward_error_tol`",
+        "type": "`float`",
+        "default": "`1e-8`",
+        "si_unit": "$1$",
+        "validation": "Finite and in `(0,1e-3]`",
+        "meaning": "Maximum accepted relative backward error",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.backward_error_tol`"
+      },
+      {
+        "python": "`min_magnetic_participation`",
+        "type": "`float`",
+        "default": "`1e-8`",
+        "si_unit": "$1$",
+        "validation": "Finite and in `(0,1]`",
+        "meaning": "Minimum magnetic fraction for a published mode",
+        "backend_support": "FEM CPU FP64",
+        "problem_ir": "`study.min_magnetic_participation`"
+      }
+    ]
+  }
+}

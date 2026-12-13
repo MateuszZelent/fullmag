@@ -10,11 +10,10 @@ source_of_truth: llg-relaxation, projected-gradient, nonlinear-cg, stopping-crit
 (public-docs-numerical-methods-relaxation-root)=
 # Relaxation
 
-Relaxation is a zero-temperature constrained minimization stage. It seeks a stationary
-magnetization on the product of unit spheres, rather than advancing a physical-time experiment.
-The same physical energy and effective-field definitions are used by FDM and FEM; the numerical
-realization, field refresh policy, precision, memory ownership, and qualification evidence are
-separate.
+Relaxation searches for a static, zero-temperature state that minimizes magnetic energy while
+keeping each magnetization vector on the unit sphere. It is not a physical-time simulation. FDM and
+FEM use the same energy and effective-field definitions; their algorithms and execution evidence
+differ.
 
 The stage API exposes three primary executable relaxation algorithms. They are not three names for
 one implementation: `llg_overdamped` advances a damping-only LLG equation, while the two direct
@@ -37,7 +36,7 @@ speedup, zero hot-loop H2D/D2H) and FEM GPU `bb_exchange_mass` preconditioning (
 steps, `2.82×–6.11×` faster), see {ref}`numerical-methods-performance-fdm-core` and
 {ref}`numerical-methods-performance-fem-gpu-kernels`.
 
-## LLG integrator vocabulary (only for `llg_overdamped`)
+## Integrators used by `llg_overdamped`
 
 The `solver` keyword selects the integrator used by the damping-only LLG stage. It does not select
 one of the three relaxation algorithms. The Python DSL canonicalizes `dp54` to `rk45` and both

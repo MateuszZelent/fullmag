@@ -9,26 +9,15 @@ owner: fullmag-public-docs
 (public-docs-python-api-materials-root)=
 # Materials
 
+Choose the material by the role of the body. For example, a magnetic
+YIG film on a nonmagnetic GGG substrate needs a magnetoelastic material
+for the film and an elastic material for the substrate.
+
 ```{versionchanged} development
-Added first-class material classes (`ferromagnet`, `magnetoelastic`, `elastic_solid`), the
-verified 10-material SI catalog (`fm.materials`), `fm.MagnetoelasticMaterial`, upgraded v1+v2
-`fm.ElasticMaterial`, `fm.NonMagneticSolid`, and role-checked `.material` assignment across
-`MagnetHandle` and `SolidHandle`.
+The material library now distinguishes `ferromagnet`, `magnetoelastic`
+and `elastic_solid` records. Python and Control Room check the material
+class when you assign it to an object.
 ```
-
-Materials assign constitutive parameters to magnetic, coupled magnetoelastic, and non-magnetic
-elastic bodies. This family separates four contracts that should not be conflated:
-
-- a **ferromagnetic material record** (`material_class="ferromagnet"`, `fm.Material`) supplies
-  object-wide scalar magnetic constants and optional mesh-aligned compatibility arrays;
-- a **spatial parameter field** (`fm.MaterialParameterField`, `fm.fields.*`) overrides one
-  parameter over an object or an object-owned region;
-- an **elastic material / module** (`material_class="elastic_solid"`, `fm.ElasticMaterial`,
-  `fm.Elasticity`) supplies linear stiffness, mass density, crystal orientation, mechanical
-  damping, thermal bath, and acoustic absorbing layers for both magnets and non-magnetic solids;
-- a **magnetoelastic material / coupling law** (`material_class="magnetoelastic"`,
-  `fm.MagnetoelasticMaterial`, `fm.MagnetoelasticCoupling`) couples magnetization, lattice strain,
-  and Melcher lattice rotation.
 
 ```{toctree}
 :maxdepth: 1
@@ -39,19 +28,16 @@ elastic-materials
 magnetostriction-laws
 ```
 
-## Which page owns my input?
+## Choose a material
 
-| Goal | Canonical page | Key boundary |
-|---|---|---|
-| Assign uniform `Ms`, `Aex`, damping, anisotropy, or DMI (`ferromagnet` class) | {doc}`material` | one base value per owned magnetic parameter before regional overrides |
-| Define a gradient, radial profile, sampled map, or region-local override | {doc}`spatial-parameter-fields` | typed serializable field plus explicit ownership and conflict policy |
-| Define a non-magnetic substrate or elastic constants (`elastic_solid` class, `fm.Elasticity`, `fm.ElasticMaterial`, `fm.NonMagneticSolid`) | {doc}`elastic-materials` | 7 crystal symmetries, Born positive-definiteness, density, damping, and crystal frame |
-| Define a coupled magnetoelastic body or coupling law (`magnetoelastic` class, `fm.MagnetoelasticMaterial`, `fm.MagnetoelasticCoupling`) | {doc}`magnetostriction-laws` | cubic, isotropic, and hexagonal coupling laws, Melcher rotation, and `stress_free` vs. `clamped` convention |
-
-## Material classes and role compatibility
-
-FullMag enforces three explicit `MaterialClass` values across Python, the shared SQLite material
-library (`MaterialLibraryStore`), OpenAPI v2, and the Control Room UI:
+- {doc}`material` sets uniform magnetic parameters such as `Ms`, `Aex` and
+  damping. Use {doc}`spatial-parameter-fields` for gradients, sampled
+  maps and local changes within a region.
+- {doc}`elastic-materials` covers density, stiffness, crystal orientation
+  and mechanical damping.
+- {doc}`magnetostriction-laws` describes how magnetization couples to
+  strain and lattice rotation, including the `stress_free` and `clamped`
+  reference states.
 
 | `MaterialClass` | Python class | Required SI domains | Forbidden fields | Valid scene targets |
 |---|---|---|---|---|
@@ -59,15 +45,10 @@ library (`MaterialLibraryStore`), OpenAPI v2, and the Control Room UI:
 | `magnetoelastic` | `fm.MagnetoelasticMaterial` | Magnetic + Born-SPD elastic stiffness + `rho` + magnetostriction law | — | `study.geometry(...)` (`MagnetHandle`), `Ferromagnet` |
 | `elastic_solid` | `fm.ElasticMaterial` | Born-SPD elastic stiffness + `rho` (optional mechanical damping) | Magnetic (`Ms`, `Aex`, `alpha`, DMI) & magnetostriction fields | `study.solid(...)` (`SolidHandle`), `NonMagneticSolid` |
 
-Role compatibility fails closed in both Python and Control Room:
-
-- Assigning an `ElasticMaterial` or an `elastic_solid` catalog entry (such as `fm.materials.ggg.v1`)
-  to a `MagnetHandle` raises `TypeError` / `ValueError`.
-- Assigning a `Material`, `MagnetoelasticMaterial`, or magnetic catalog entry (such as
-  `fm.materials.yig.v1`) to a `SolidHandle` or `NonMagneticSolid` raises `TypeError` / `ValueError`.
-- Assigning a `MagnetoelasticMaterial` or `magnetoelastic` catalog entry to `magnet.material`
-  atomically populates the magnet's magnetic parameters (`Ms`, `Aex`, `alpha`, optional anisotropy
-  and DMI), `magnet.elasticity`, and `magnet.magnetoelastic`.
+Assigning `fm.materials.yig.v1` to a magnet sets its magnetic parameters,
+elasticity and magnetoelastic coupling together. Assigning the same
+material to a nonmagnetic solid, or `fm.materials.ggg.v1` to a magnet,
+raises `TypeError` or `ValueError`.
 
 ## Built-in 10-material SI catalog (`fm.materials`)
 
@@ -103,10 +84,10 @@ All five built-in `magnetoelastic` entries use `anisotropy_reference="stress_fre
 | `aluminum` | Aluminum ($\mathrm{Al}$) | `isotropic` | $2700$ | $E = 70.0\,\mathrm{GPa}$, $\nu = 0.35$ | [10.1063/1.3253150](https://doi.org/10.1063/1.3253150) |
 | `yz_linbo3` | Lithium Niobate ($\mathrm{YZ\text{-}LiNbO}_3$) | `trigonal_3m` | $4647$ | $C_{11}=203$, $C_{12}=53$, $C_{13}=75$, $C_{14}=9$, $C_{33}=245$, $C_{44}=60\,\mathrm{GPa}$ | [10.1121/1.1910709](https://doi.org/10.1121/1.1910709) |
 
-### Built-in catalog stage-first example
+### Relax a YIG film on a GGG substrate
 
 ```python
-# %% Assign verified built-in magnetoelastic and elastic_solid materials
+# %% YIG on GGG
 import fullmag as fm
 
 study = fm.study("yig_on_ggg_builtin_catalog")
@@ -143,35 +124,22 @@ assert yig.material.material_class == "magnetoelastic"
 assert yig.elasticity is not None and yig.magnetoelastic is not None
 ```
 
-## Precedence model
+## Resolve overlapping assignments
 
-A spatial field or region override replaces the corresponding base value only on its declared
-support. It is not added to the base scalar. Overlap is resolved by explicit priority and conflict
-policy, not authoring order. The planner then materializes the requested value onto the selected
-FDM or FEM representation and records the realized array or coefficient field in provenance.
+A local field replaces the base value on its selected region. When two
+assignments overlap, set their priorities and conflict policy explicitly.
+The order of the Python statements does not break ties. To couple two
+layers, use {doc}`../interactions/inter-region-couplings`.
 
-Material authoring, numerical materialization, and scientific qualification are distinct:
+## Check the inputs
 
-1. Python validates typed values, material class boundaries, Born positive-definiteness, and
-   serializable identities.
-2. `ProblemIR` preserves units, frames, object/region references, elasticity/magnetoelastic modules,
-   and field definitions.
-3. The planner checks parameter/location/device capability.
-4. The runtime builds or uploads the mesh-aligned representation.
-5. Interaction-specific validation establishes whether the resolved field is scientifically
-   adequate for the requested observable.
-
-## Common failure modes
-
-- assigning an `elastic_solid` material to a magnetic body or a magnetic/magnetoelastic material
-  to a `SolidHandle` / `NonMagneticSolid` (rejected fail-closed with `TypeError` or `ValueError`);
-- supplying non-Born-SPD elastic stiffness constants or non-SI values to constructors;
-- supplying non-SI values to spatial fields: their constructors preserve a non-empty `unit` string
-  as metadata but do not validate parameter dimensions or convert units, so authors must provide
-  SI-valued numbers;
-- interpreting a linear gradient as having the same unit as its value rather than value per metre;
-- using a region override to model an interlayer coupling;
-- assuming a sampled cell field can be consumed as a nodal or quadrature field without an explicit
-  projection contract;
-- treating successful serialization as proof of GPU support;
-- leaving equal-priority overlapping assignments to insertion order.
+- Enter values in SI units. A field's `unit` string is metadata. It does
+  not convert numbers or check their dimensions. A linear gradient has
+  the unit of the parameter per metre.
+- Check that the elastic stiffness matrix is positive definite.
+- Check where a sampled field is defined. Cell values need a specified
+  projection before a solver can use them at nodes or quadrature points.
+- `ProblemIR` stores units, coordinate frames, object references and
+  field definitions. The planner checks support for the requested
+  parameter, sampling location and device. Check the resulting field
+  on the mesh before interpreting a run.

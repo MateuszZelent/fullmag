@@ -23,14 +23,16 @@ explicit object recipes and mesh-workflow overrides.
 
 (python-api-meshing-fem-study-defaults-symbols-and-si-units)=
 ## Symbols and SI units
-All geometric lengths use $\mathrm{m}$; dimensionless selectors use $1$.
+
+`maximum_element_size` is in metres. The polynomial order is dimensionless.
 
 (python-api-meshing-fem-study-defaults-assumptions-and-validity)=
 ## Assumptions and validity
-Authoring validation does not prove mesh generation or solver qualification; the realized report is authoritative.
+
+Object and airbox settings can override study defaults. Check them before changing the global size.
 
 (python-api-meshing-fem-study-defaults-problem-statement)=
-## 1. What it is and when to use it
+## 1. When to use it
 
 `FEM` stores study-level finite-element defaults. Use it as the lowest-
 precedence FEM policy; explicit object recipes, airbox settings, and workflow
@@ -39,11 +41,11 @@ overrides take precedence where defined.
 (python-api-meshing-fem-study-defaults-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-This is an authoring policy and introduces no new physical equation. `order`
-and `maximum_element_size` select the finite-element approximation and global
-target; `demag_solver_policy` configures the algebraic solve separately.
+`order` sets the polynomial degree and `maximum_element_size` sets
+the global size target. Use `demag_solver_policy` to choose how to
+solve the magnetostatic linear system.
 
-## 3. Example - complete Python script
+## 3. Python example
 
 ```python
 # %% FEM study defaults through the stage-first builder
@@ -72,7 +74,7 @@ study.stages.add_relax(
 ```
 
 (python-api-meshing-fem-study-defaults-python-api)=
-## 4. Exact API
+## 4. Python API
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
@@ -95,17 +97,25 @@ are serialized separately from mesh geometry.
 
 (python-api-meshing-fem-study-defaults-problem-ir)=
 ## ProblemIR
-The request lowers to `backend_policy.discretization_hints.fem.*`; requested intent remains distinct from the resolved mesh asset and provenance report.
+
+`backend_policy.discretization_hints.fem` stores the study defaults and linear solver policy.
 
 (python-api-meshing-fem-study-defaults-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
-Requested intent is the Python policy; resolved execution is the realized mesh report. Validation errors identify the violated domain rule, and unsupported combinations fail explicitly without silent fallback.
+
+| Check | What to look for |
+|---|---|
+| Requested intent | The global mesh size, order and solver settings. |
+| Resolved execution | Check the mesh report and the selected demagnetization solver. |
+| Validation errors | Use a positive maximum size. |
+| Unsupported combinations | If you pass both `hmax` and `maximum_element_size`, their values must agree. |
 
 (python-api-meshing-fem-study-defaults-discrete-realization)=
 ## Discrete realization
-The backend consumes the realized finite-element asset, including topology, markers, quality, resolved Poisson solver (`hypre_krylov` vs `cudss_direct`), and resolved BB preconditioner provenance where available.
 
-## 5. How to set it in Control Room
+The final mesh combines the defaults with local constraints. The resolved Poisson solver (`hypre_krylov` or `cudss_direct`) and BB preconditioner are separate choices.
+
+## 5. Control Room
 
 Route: `Model Explorer -> Universe / Airbox -> Mesh` (`apps/control-room/src/modules/inspector/inspectors/universe/AirboxMeshSizingSpecs.tsx`, `AirboxMeshParametersInspectorSpecPanel`) and
 `Model Explorer -> Mesh` / `Objects -> <object> -> Mesh` (`apps/control-room/src/modules/inspector/inspectors/mesh/MeshRootSpec.tsx`, `apps/control-room/src/modules/inspector/panels/mesh-details/ObjectMeshSpecPanel.tsx`) author exterior air sizing and per-object
@@ -130,10 +140,11 @@ See [Control Room capability register](/frontend/capability-register).
 
 (python-api-meshing-fem-study-defaults-validation)=
 ## Validation
-Focused constructor, lowering, and mesh-report tests are the evidence boundary for this page.
+
+Compare one object with an explicit size and another that inherits the study default. Check which mesh changes after editing the global size.
 
 (python-api-meshing-fem-study-defaults-limitations)=
-## 7. Limitations and known pitfalls
+## 7. Limitations
 
 - Study defaults have lower precedence than explicit object/workflow policies.
 - `hmax` is an alias, not a second independent value.

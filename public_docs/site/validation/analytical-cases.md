@@ -9,10 +9,10 @@ owner: fullmag-public-docs
 (public-docs-validation-analytical-cases)=
 # Analytical Cases
 
-Analytical validation compares FullMag against closed-form continuum and algebraic micromagnetic
-oracles rather than against another solver. Each section below records the governing closed-form
-expression, the measured or required acceptance criterion, and the exact boundary between executed
-runtime verification and scripted or local contract coverage across all four solver lanes.
+Start with a case where you know the expected answer. Each comparison
+gives the model assumptions, the reference value and the error or target
+tolerance. Check the coverage table before applying a result to another
+device.
 
 ## Aharoni (1998) exact rectangular prism demagnetization benchmark
 
@@ -90,7 +90,7 @@ The FEM acceptance gate is scripted in
   $A_{\mathrm{ex}} k^2 V$ within $8\%$ under mesh refinement.
 - **Status** — scripted; the representative finest-mesh stage materializes and runs on the managed
   FEM CPU path (`fem_cpu_native`), while the full Python CSV refinement sweep requires a PyO3
-  `_fullmag_core` built with MFEM/libCEED and remains runtime-open.
+  `_fullmag_core` built with MFEM/libCEED and remains unverified.
 
 ## Uniformly magnetized sphere
 
@@ -134,13 +134,14 @@ signs independently of full mesh sweeps:
   CSR DMI parity benchmark on {doc}`cpu-gpu-parity`).
 - **Brown thermal variance scaling** (`fem_thermal_brown_contract`): verifies $\sigma_{\mathrm{th}} \propto (V_i \Delta t)^{-1/2}$
   scaling, deterministic seeded replay at accepted $(t, \Delta t)$, and nonmagnetic zeroing, while
-  full long-run Boltzmann macrospin equilibrium statistics remain runtime-open.
+  full long-run Boltzmann macrospin equilibrium statistics remain unverified.
 
 ## Modal Kittel and Kalinikos–Slavin analytical validation
 
-For the FEM linearized LLG modal eigensolver, FullMag provides typed analytical validation schemas
-that pair coupled $(q, \phi)$ algebraic descriptor residual certification with closed-form FMR and
-spin-wave dispersion oracles:
+Check both the residual of the coupled magnetic and potential equations
+and the difference between the computed frequency and the analytical
+prediction. A small residual alone cannot detect an unsuitable physical
+model.
 
 - **Uniform-mode ($\mathbf{k} = \mathbf{0}$) Kittel bias-field sweeps** (`K0KittelFieldSweepValidation`):
   validates computed FMR eigenfrequencies across $\ge 3$ static bias fields against the isotropic
@@ -202,11 +203,10 @@ and
   voltage phase, spatial profile, algebraic relative residual $< 10^{-11}$, and exact power
   conservation (`power_source_w == power_surface_w` within relative tolerance $10^{-11}$).
 
-**Honest promotion boundary:** The full-wave FIT surface gap-port solver is a **research-only CPU
-FP64 reference script**. It is not yet admitted into canonical `ProblemIR`, planner lowering,
-public antenna stages, or any GPU lane; independent full-wave CPW comparison against Palace/CST and
-mesh-refinement closure remain deferred. Separate quasistatic antenna source $k$-spectrum
-postprocessing (`antenna_source_k_spectrum`) is currently `reference_executable` on FEM CPU only.
+The full-wave FIT surface gap-port solver is a CPU FP64 research script.
+It has no public study stage or GPU implementation. Comparison with Palace
+or CST and mesh refinement are still open. The separate quasistatic
+`antenna_source_k_spectrum` calculation has an FEM CPU reference implementation.
 
 ## Magnetoelastic and pure-phonon analytical benchmarks (`G1`–`G8` and `elastic_only`)
 
@@ -238,7 +238,7 @@ Worked scripts and per-mode tables are documented in
 | **Exchange sinusoidal mode** | unit/source coverage | unit/source coverage | representative stage executed; full CSV sweep runtime-open | runtime-open | `tests/fem_exchange_validation/sinusoidal_mode.py` |
 | **Uniformly magnetized sphere** | analytical Newell box geometry | analytical Newell box geometry | scripted (Poisson & FEM/BEM) | scripted (Poisson & FEM/BEM) | requires MFEM/libCEED/hypre PyO3 core for CSV sweep |
 | **Osborn ellipsoid factors** | staircase-limited | staircase-limited | scripted (`<= 10%` per axis) | scripted | `tests/fem_demag_validation/ellipsoid_validation.py` |
-| **Macrospin LLG / STT / DMI / thermal** | unit/reference oracles | CUDA FP64/FP32 precision-policy oracles | local C++ contracts PASS | local C++ contracts + CSR DMI 15-config parity (`<= 1.12e-15`) | Boltzmann macrospin statistics remain runtime-open |
+| **Macrospin LLG / STT / DMI / thermal** | unit/reference oracles | CUDA FP64/FP32 precision-policy oracles | local C++ contracts PASS | local C++ contracts + CSR DMI 15-config parity (`<= 1.12e-15`) | Boltzmann macrospin statistics remain unverified |
 | **Modal Kittel & Kalinikos–Slavin** | unsupported (`semantic_only`) | unsupported (`semantic_only`) | source-visible / bounded fixtures | bounded open-airbox `cuDSS` (PR #539) / source-visible Floquet (PR #558) | see {doc}`../numerical-methods/eigensolvers/modal-validation` |
 | **Magnetoelastic (`G1`–`G8`) & pure-phonon (`elastic_only`)** | executed PASS (FP64) | executed PASS (RTX 4080 SUPER, parity `< 1e-14`) | executed PASS (FP64 + 4-rank MPI `G8`) | executed PASS (RTX 4080 SUPER, parity `< 1e-14`) | see {doc}`../examples/magnetoelastic/index` and {doc}`qualification-status` |
 | **Full-wave FIT surface gap-port TEM** | research-only CPU script | unsupported | research-only (Palace external reference) | unsupported | not promoted to public `ProblemIR` or GPU |

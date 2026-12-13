@@ -14,7 +14,11 @@ A spin wave reaching the end of a finite magnetic strip can reflect back into th
 
 ## Create a layer in Control Room
 
-1. Click the magnetic film in the **3D Viewport** in object-selection mode, or select the magnetic object in **Model Explorer**. If clicking the film inspects a cell or node, switch off **Inspect values** in the viewport toolbar and select the film again. Open the **Physics** ribbon and choose **Add ABL**. On an object without an absorber this creates a layer and opens its **Absorbing Boundary** inspector. On an already configured object the same button opens the existing absorber. Use **Add layer** in the inspector to create another. You can also enable **Absorbing Boundary** under the object's **Magnetic Parameters** and choose **Apply**.
+1. Select the film in **Model Explorer** or click it in the 3D view.
+   If a click selects a cell or node, turn off **Inspect values** first.
+   Choose **Physics → Add ABL** to open the **Absorbing Boundary**
+   inspector. The first click creates a layer if the film has none.
+   To add another one, choose **Add layer** in the inspector.
 2. Give the layer a name. Select **Object faces** as its **Geometry** and choose a single face, for example **x+**. Set **Frame** to **Object coordinates** to follow the magnet when it moves.
 3. Set **Total width** to `4e-8` m (40 nm), **Ramp width** to `2e-8` m (20 nm), **Maximum damping** to `0.5` and **Profile** to `logarithmic`. Choose **Apply**. With material damping 0.01, the plateau reaches 0.51.
 4. For different settings at the other end, choose **Duplicate layer**, give the copy a distinct name, change its face to **x−**, choose `tanh`, and apply. Selecting two faces on the same layer gives both faces that layer's settings. **Layer enabled** lets you compare an individual layer with its contribution switched off.

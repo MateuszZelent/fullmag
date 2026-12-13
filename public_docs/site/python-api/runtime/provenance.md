@@ -11,15 +11,18 @@ owner: fullmag-public-docs
 
 (python-api-runtime-provenance-problem-statement)=
 ## Contract
-Provenance keeps requested intent separate from resolved execution. Lowering captures the full
-requested `RuntimeSelection` (backend, device, GPU count, device ordinal, CPU threads, execution
-mode, floating-point precision, FDM precision policy, and parallel-execution admission) inside
-`problem_meta.runtime_metadata.runtime_selection`, while the runtime returns the actual resolved
-`Result` (`status`, `backend`, `mode`, `precision`, `notes`, and `output_dir`).
+
+Check `problem_meta.runtime_metadata.runtime_selection` for the engine,
+device, precision and resources requested in Python. Use the run record
+to find out which settings the solver used. Keep both records when
+comparing results across machines.
 
 (python-api-runtime-provenance-governing-equations)=
 ## Governing equations
-No physical equation is owned here.
+
+For a reproducible comparison, keep the same physical parameters, units
+and boundary conditions. Record the mesh, solver and tolerances with the
+result.
 
 (python-api-runtime-provenance-symbols-and-si-units)=
 ## Symbols and SI units
@@ -48,7 +51,7 @@ result is distinct from a `completed` one and records explanatory diagnostics in
 | `Result.status` | `str` | required | $1$ | One of `completed`, `planned`, or `not-executable` | Resolved execution outcome | FEM/FDM CPU/GPU runtime record | `runtime.status` |
 | `Result.notes` | `Sequence[str]` | `()` | $1$ | Diagnostic strings emitted by planner/runner | Human-readable provenance and capability notes | FEM/FDM CPU/GPU runtime record | `runtime.notes` |
 
-### Complete stage-first context
+### Example
 
 ```python
 # %% Provenance stage-first probe and runtime metadata serialization
@@ -126,10 +129,12 @@ When `device_index` is set on a CUDA selection, `to_runtime_metadata()` addition
 (python-api-runtime-provenance-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-Requested intent is the value authored by Python and preserved in `ProblemIR`; resolved execution is the planner or realization result. Validation errors identify the violated domain rule, and unsupported combinations are rejected explicitly rather than silently substituted.
-
-A capability failure must state the unsatisfied combination; it never silently substitutes another
-backend, device, precision, or physics term.
+| Check | What to look for |
+|---|---|
+| Requested intent | Keep the original `RuntimeSelection`, including `auto` and any explicit resource limits. |
+| Resolved execution | Record the chosen backend, actual device, precision and run status together. |
+| Validation errors | Keep the diagnostic and the rejected input so another user can reproduce the failure. |
+| Unsupported combinations | Record the missing capability. A rejected request is not evidence that a different device ran. |
 
 (python-api-runtime-provenance-discrete-realization)=
 ## Discrete realization
@@ -158,11 +163,12 @@ a GPU lane executed on current hardware without dedicated runtime qualification 
 
 (python-api-runtime-provenance-scientific-bibliography)=
 ## Scientific bibliography
-No physical model is introduced.
+See {doc}`../../numerical-methods/index` for references on the solvers.
 
 ## Control Room support
 
-Status: Runtime and provenance data are inspection-only; they are not standalone authoring controls.
+Open **Diagnostics** to review execution details. To change the settings for a future run,
+use **Study → Execution**.
 
 | Python/API surface | Control Room path | Status | Transaction |
 |---|---|---|---|

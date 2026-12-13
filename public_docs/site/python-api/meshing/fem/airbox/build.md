@@ -11,34 +11,27 @@ owner: fullmag-public-docs
 
 (python-api-meshing-fem-airbox-build-symbols-and-si-units)=
 ## Symbols and SI units
-All geometric lengths use $\mathrm{m}$; dimensionless selectors use $1$.
+
+Lengths are in metres. The scaled inverse condition number (SICN) is dimensionless.
 
 (python-api-meshing-fem-airbox-build-assumptions-and-validity)=
 ## Assumptions and validity
-Authoring validation does not prove mesh generation or solver qualification; the realized report is authoritative.
+
+Build after defining the objects, airbox and regions. Changes to any of them can invalidate a saved mesh.
 
 (python-api-meshing-fem-airbox-build-problem-statement)=
-## 1. What it is and when to use it
+## 1. When to use it
 
-`study.build_domain_mesh()` explicitly materializes the shared domain mesh
-(universe + objects + regions) **before** the stage graph executes.
-
-When to use it:
-
-- you want to validate the mesh and its quality before paying for a simulation,
-- the script saves/loads a mesh artifact (`study.mesh.save/load`),
-- you control invalidation points after geometry/policy edits.
-
-Impact on the simulation: building is not a scientific certificate — success means
-a mesh was generated; qualification comes from inspecting the report and quality.
+Call `study.build_domain_mesh()` to inspect the shared mesh before the
+first stage runs. Save it with `study.mesh.save(...)` if another study
+will use the same geometry and mesh settings.
 
 (python-api-meshing-fem-airbox-build-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-No equation of its own; the operation creates the discrete space shared by all
-operators. The key invariants are mesh conformity at object/air interfaces and
-correct region markers. Element quality is assessed through statistics (e.g.
-SICN/Jacobian measures) recorded in the report.
+At each magnet–air interface the adjacent elements must agree on the
+boundary. Region markers tell the solver which elements contain magnetic
+material. The report includes element quality measures such as SICN.
 
 | Concept | Meaning | SI unit |
 |---|---|---|
@@ -46,7 +39,7 @@ SICN/Jacobian measures) recorded in the report.
 | region markers | region identifiers inside the mesh | $1$ |
 | quality statistics | element quality measure distributions | $1$ |
 
-## 3. Example — complete Python script
+## 3. Python example
 
 ```python
 # %% Explicit mesh build before stages
@@ -88,7 +81,7 @@ study.stages.add_relax(stage_id="equilibrium", algorithm="projected_gradient_bb"
 ```
 
 (python-api-meshing-fem-airbox-build-python-api)=
-## 4. Exact API
+## 4. Python API
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -118,17 +111,25 @@ intent stays separate from resolved execution.
 
 (python-api-meshing-fem-airbox-build-problem-ir)=
 ## ProblemIR
-The request lowers to the mesh-workflow or discretization subtree; requested intent remains distinct from the resolved mesh asset and provenance report.
+
+`mesh_workflow` records the mesh settings. Keep the generated mesh and its report with the study.
 
 (python-api-meshing-fem-airbox-build-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
-Requested intent is the Python policy; resolved execution is the realized mesh report. Validation errors identify the violated domain rule, and unsupported combinations fail explicitly without silent fallback.
+
+| Check | What to look for |
+|---|---|
+| Requested intent | The geometry and sizing rules used to build the mesh. |
+| Resolved execution | Check the element families and region markers in the saved mesh. |
+| Validation errors | A mismatched saved mesh raises `MeshConfigurationMismatch`. Inspect the reported differences. |
+| Unsupported combinations | Use `study.universe.mesh(...)` for air sizing. The old `study.airbox(...)` call is unavailable. |
 
 (python-api-meshing-fem-airbox-build-discrete-realization)=
 ## Discrete realization
-The backend consumes the realized Cartesian or finite-element asset, including topology, markers, quality, and provenance where available.
 
-## 5. How to set it in Control Room
+Air and magnetic elements share a conforming interface. A region marker identifies the material for each volume.
+
+## 5. Control Room
 
 ```
 Model Explorer
@@ -159,10 +160,11 @@ The **Airbox Mesh Build** inspector (`apps/control-room/src/modules/inspector/in
 
 (python-api-meshing-fem-airbox-build-validation)=
 ## Validation
-Focused constructor, lowering, and mesh-report tests are the evidence boundary for this page.
+
+Inspect the lowest element quality and the cells at the magnet–air boundary. Check that every magnet has its expected marker.
 
 (python-api-meshing-fem-airbox-build-limitations)=
-## 7. Limitations and known pitfalls
+## 7. Limitations
 
 - Build success ≠ scientific qualification: always inspect the report and quality
   distributions.

@@ -1,18 +1,11 @@
 // FullMag (GPL-3.0-or-later). See NOTICE for the section 7(b) and (c) attribution terms.
 
-/**
- * What the About page says about FullMag itself (spelled as the README spells it). Everything here is taken from
- * the repository's `readme.md` ("Overview", "Citation and authors", "License",
- * "Funding"); nothing is added. `aboutFullmag.test.ts` fails when the README and
- * this file disagree, so the two cannot drift apart unnoticed.
- */
-
-export const FULLMAG_TAGLINE =
-  "FDM and FEM micromagnetics with Python, CPU/CUDA solvers, and an interactive Control Room";
+// Keep this summary in sync with the repository README.
+export const FULLMAG_TAGLINE = "Micromagnetic simulations in Python and Control Room";
 
 export const FULLMAG_OVERVIEW = [
-  "FullMag is active research software for finite-difference (FDM) and finite-element (FEM) micromagnetics. A model can be authored through the stage-oriented Python API or the Control Room, lowered to the canonical ProblemIR, checked against backend capabilities, and executed as an ordered study. The runtime records requested and resolved execution settings together with solver diagnostics and scientific artifacts.",
-  "FullMag combines structured and conforming discretizations, CPU and CUDA implementations, time-domain dynamics, direct relaxation, hysteresis, FEM eigenmodes, driven frequency response, and interactive 2D/3D analysis in one workflow.",
+  "FullMag simulates how magnetization changes in space and time. Build a model in Python or in the browser, relax it, then follow its dynamics or find its resonant modes.",
+  "Control Room displays the mesh, fields and spectra and can export the model as an editable Python script.",
 ] as const;
 
 export interface FullmagEngine {

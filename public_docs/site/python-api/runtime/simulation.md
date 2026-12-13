@@ -11,12 +11,16 @@ owner: fullmag-public-docs
 
 (python-api-runtime-simulation-problem-statement)=
 ## Contract
-`Simulation` wraps a canonical `Problem` with an explicit backend target, execution mode, and
-floating-point precision, and exposes `to_ir(...)`, `plan()`, and `run(...)` entrypoints.
+
+Use `Simulation.to_ir(...)` to inspect the problem, `plan()` to check
+how it would run and `run(until=...)` to execute a supported case.
+Omitting `until` returns a plan.
 
 (python-api-runtime-simulation-governing-equations)=
 ## Governing equations
-This page introduces no physical equation; it owns the execution lifecycle.
+
+For a time-dependent problem, `until` is the stop time in seconds. The
+solver picks the intermediate steps according to the integration policy.
 
 (python-api-runtime-simulation-symbols-and-si-units)=
 ## Symbols and SI units
@@ -50,7 +54,7 @@ result without launching a solver.
 | `Simulation.run.cleanup` | `str \| None` | `None` | $1$ | Optional private-scratch cleanup policy (`"on_success"`, `"always"`, `"never"`) | Controls removal of private scratch after a run | FEM/FDM CPU/GPU runtime | `output_storage.cleanup` |
 | `Simulation.run.existing_output` | `str \| None` | `None` | $1$ | Optional collision policy (`"timestamp"`, `"overwrite"`, `"fail"`) | Behavior when the output directory already exists | FEM/FDM CPU/GPU runtime | `output_storage.existing_output` |
 
-### Complete stage-first example
+### Example
 
 ```python
 # %% Stage-first authoring that lowers to the canonical Problem / Simulation boundary
@@ -92,11 +96,12 @@ injecting `requested_backend=self.backend`, `execution_mode=self.mode`, and
 (python-api-runtime-simulation-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-Requested intent is the value authored by Python and preserved in `ProblemIR`; resolved execution is the planner or realization result. Validation errors identify the violated domain rule, and unsupported combinations are rejected explicitly rather than silently substituted.
-
-`run(until=None)` and `plan()` return a `Result` with `status="planned"` and do not execute. A
-missing native core (`fullmag-py-core`) returns `status="not-executable"` with an explanatory note
-rather than fabricating results.
+| Check | What to look for |
+|---|---|
+| Requested intent | The problem, solver settings and optional stop time. |
+| Resolved execution | `plan()` and `run(until=None)` return `planned`. Check `status` after supplying a time. |
+| Validation errors | An explicit stop time must be positive. |
+| Unsupported combinations | If the native core (`fullmag-py-core`) is missing, inspect the notes on the `not-executable` result. |
 
 (python-api-runtime-simulation-discrete-realization)=
 ## Discrete realization
@@ -125,11 +130,12 @@ instead of a silent fallback.
 
 (python-api-runtime-simulation-scientific-bibliography)=
 ## Scientific bibliography
-No physical model is introduced.
+See {doc}`../../numerical-methods/index` for references on the solvers.
 
 ## Control Room support
 
-Status: Runtime and provenance data are inspection-only; they are not standalone authoring controls.
+Open **Diagnostics** to review execution details. To change the settings for a future run,
+use **Study → Execution**.
 
 | Python/API surface | Control Room path | Status | Transaction |
 |---|---|---|---|

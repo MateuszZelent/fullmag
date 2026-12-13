@@ -1,0 +1,332 @@
+{
+  "document": {
+    "path": "public_docs/site/python-api/studies/dispersive-nep.md",
+    "reviewed_revision": "eba164348cbbba34bd65b6484a5f83444b19bffc",
+    "source_of_truth": "docs/physics/0845-fem-dispersive-nep-omega.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "implemented",
+      "reason": "Native SLEPc rational EPS execution is available on FEM CPU FP64 P1."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "The planner requires FEM CPU and does not fall back from GPU."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "No FDM dispersive NEP implementation exists."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "No FDM dispersive NEP implementation exists."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-dispersive-nep-coupled",
+      "symbols": [
+        "omega",
+        "psi",
+        "u",
+        "Aqq",
+        "GD",
+        "Kqu",
+        "Kuq",
+        "Kuu",
+        "Duu",
+        "Muu",
+        "ZmZu"
+      ],
+      "sources": [
+        "assembly",
+        "certificate"
+      ]
+    },
+    {
+      "id": "eq-dispersive-nep-schur",
+      "symbols": [
+        "omega",
+        "psi",
+        "Kqu",
+        "Kuq",
+        "ZmZu",
+        "Tomega"
+      ],
+      "sources": [
+        "assembly",
+        "certificate"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "omega",
+      "latex": "$\\omega$",
+      "meaning": "Complex angular eigenfrequency",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "k",
+      "latex": "$\\mathbf k$",
+      "meaning": "Dynamic Bloch wave vector",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "psi",
+      "latex": "$\\boldsymbol\\psi$",
+      "meaning": "Magnetic tangent perturbation",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "u",
+      "latex": "$\\mathbf u$",
+      "meaning": "Elastic displacement perturbation",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "Aqq",
+      "latex": "$A_{qq}$",
+      "meaning": "Static magnetic tangent stiffness block",
+      "si_unit": "$\\mathrm{J}$"
+    },
+    {
+      "id": "GD",
+      "latex": "$G_{qq}$, $D_{qq}$",
+      "meaning": "Gyrotropic and magnetic damping blocks",
+      "si_unit": "$\\mathrm{J\\,s}$"
+    },
+    {
+      "id": "Kqu",
+      "latex": "$K_{qu}$",
+      "meaning": "Elastic-to-magnetic coupling block",
+      "si_unit": "$\\mathrm{J\\,m^{-1}}$"
+    },
+    {
+      "id": "Kuq",
+      "latex": "$K_{uq}$",
+      "meaning": "Magnetic-to-elastic coupling block",
+      "si_unit": "$\\mathrm{N}$"
+    },
+    {
+      "id": "Kuu",
+      "latex": "$K_{uu}$",
+      "meaning": "Elastic stiffness block",
+      "si_unit": "$\\mathrm{N\\,m^{-1}}$"
+    },
+    {
+      "id": "Duu",
+      "latex": "$D_{uu}$",
+      "meaning": "Elastic damping block",
+      "si_unit": "$\\mathrm{N\\,s\\,m^{-1}}$"
+    },
+    {
+      "id": "Muu",
+      "latex": "$M_{uu}$",
+      "meaning": "Elastic mass block",
+      "si_unit": "$\\mathrm{kg}$"
+    },
+    {
+      "id": "ZmZu",
+      "latex": "$Z_m(\\omega)$, $T(\\omega)$",
+      "meaning": "Magnetic impedance and reduced NEP operator",
+      "si_unit": "$\\mathrm{J}$"
+    },
+    {
+      "id": "Tomega",
+      "latex": "$Z_u(\\omega)$",
+      "meaning": "Mechanical impedance",
+      "si_unit": "$\\mathrm{N\\,m^{-1}}$"
+    },
+    {
+      "id": "m0",
+      "latex": "$\\mathbf m_0$",
+      "meaning": "Static unit magnetization",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "u0",
+      "latex": "$\\mathbf u_0$",
+      "meaning": "Pinned static displacement",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "frequency_window",
+      "latex": "$f_{\\min}$, $f_{\\max}$",
+      "meaning": "Requested frequency-window bounds",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "backward_error",
+      "latex": "$\\epsilon_{\\mathrm{back}}$",
+      "meaning": "Relative backward error",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "magnetic_participation",
+      "latex": "$p_m$",
+      "meaning": "Magnetic participation fraction",
+      "si_unit": "$1$"
+    }
+  ],
+  "sources": [
+    {
+      "id": "stage",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_dispersive_nep",
+      "responsibility": "Defines the public dispersive NEP stage and its early validation."
+    },
+    {
+      "id": "model",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class DispersiveNep",
+      "responsibility": "Validates and serializes the NEP study payload."
+    },
+    {
+      "id": "planner",
+      "path": "crates/fullmag-plan/src/dispersive_nep.rs",
+      "symbol": "plan_fem_dispersive_nep",
+      "responsibility": "Checks material, FEM P1, equilibrium, boundaries, and CPU/SLEPc support."
+    },
+    {
+      "id": "assembly",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.hpp",
+      "symbol": "assemble_coupled_magnon_polaron_3d",
+      "responsibility": "Assembles magnetic, elastic, and magnetoelastic coupled blocks."
+    },
+    {
+      "id": "certificate",
+      "path": "backends/fem/cpu/frequency_domain/dispersive_nep/dispersive_nep.cpp",
+      "symbol": "certify_original_schur_operator",
+      "responsibility": "Checks the original coupled system and Schur residual."
+    },
+    {
+      "id": "json_output",
+      "path": "crates/fullmag-runner/src/autosave_zarr.rs",
+      "symbol": "write_json_atomic",
+      "responsibility": "Writes spectrum and resolved-plan JSON metadata atomically."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "`stage_id`",
+        "type": "`str | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Non-empty when supplied; otherwise Fullmag assigns a stage ID",
+        "meaning": "Optional identifier for the dispersive NEP stage",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`pipeline.stages[*].stage_id`"
+      },
+      {
+        "python": "`frequency_min_hz`",
+        "type": "`float`",
+        "default": "required",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "Finite and positive; less than `frequency_max_hz`",
+        "meaning": "Lower endpoint of the requested frequency window",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.frequency_min_hz`"
+      },
+      {
+        "python": "`frequency_max_hz`",
+        "type": "`float`",
+        "default": "required",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "Finite, positive, and greater than the minimum",
+        "meaning": "Upper endpoint of the requested frequency window",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.frequency_max_hz`"
+      },
+      {
+        "python": "`equilibrium_source`",
+        "type": "`Literal[\"provided\", \"relax\"]`",
+        "default": "`\"relax\"`",
+        "si_unit": "$1$",
+        "validation": "`\"relax\"` requires an earlier relaxation stage",
+        "meaning": "Source of the static magnetic and mechanical equilibrium",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.equilibrium_source`"
+      },
+      {
+        "python": "`k_vector`",
+        "type": "`Sequence[float]`",
+        "default": "`(0, 0, 0)`",
+        "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
+        "validation": "Three finite values in rad/m; nonzero values require matching periodic seams",
+        "meaning": "Bloch wave vector applied to dynamic perturbations",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.k_vector`"
+      },
+      {
+        "python": "`provider`",
+        "type": "`Literal[\"finite_elastic_slab\"]`",
+        "default": "`\"finite_elastic_slab\"`",
+        "si_unit": "$1$",
+        "validation": "Only this provider is supported",
+        "meaning": "Finite-slab model used for the magnetoelastic problem",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.provider`"
+      },
+      {
+        "python": "`engine`",
+        "type": "`Literal[\"auto\", \"slepc_real_eps_rational\"]`",
+        "default": "`\"auto\"`",
+        "si_unit": "$1$",
+        "validation": "Other engines raise `ValueError`",
+        "meaning": "Requested nonlinear eigensolver",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.engine`"
+      },
+      {
+        "python": "`max_candidates`",
+        "type": "`int`",
+        "default": "`24`",
+        "si_unit": "$1$",
+        "validation": "Integer in `[1,256]`",
+        "meaning": "Maximum candidate eigenpairs requested from the solver",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.max_candidates`"
+      },
+      {
+        "python": "`backward_error_tol`",
+        "type": "`float`",
+        "default": "`1e-8`",
+        "si_unit": "$1$",
+        "validation": "Finite and in `(0,1e-3]`",
+        "meaning": "Maximum accepted relative backward error",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.backward_error_tol`"
+      },
+      {
+        "python": "`min_magnetic_participation`",
+        "type": "`float`",
+        "default": "`1e-8`",
+        "si_unit": "$1$",
+        "validation": "Finite and in `(0,1]`",
+        "meaning": "Minimum magnetic fraction for a published mode",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "`study.min_magnetic_participation`"
+      },
+      {
+        "python": "`equilibrium_mechanics`",
+        "type": "`fm.EquilibriumMechanicalState | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Required SHA-256 pin for a provided displacement; independent residual must be supplied",
+        "meaning": "Pinned displacement state, residual, and optional hash",
+        "backend_support": "FEM CPU FP64; no GPU or FDM implementation",
+        "problem_ir": "top-level `equilibrium_mechanical_state`"
+      }
+    ]
+  }
+}

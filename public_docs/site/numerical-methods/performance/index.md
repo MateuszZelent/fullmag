@@ -1,5 +1,5 @@
 ---
-title: Computational Optimizations and Hardware Acceleration
+title: Performance and Hardware Acceleration
 status: implemented
 doc_kind: reference
 audience: user
@@ -7,23 +7,20 @@ owner: fullmag-public-docs
 ---
 
 (numerical-methods-performance)=
-# Computational Optimizations and Hardware Acceleration
+# Performance and hardware acceleration
 
-:::{admonition} Four-lane evidence discipline
+:::{admonition} Execution lanes and evidence
 :class: important
 
-FullMag separates physical model definitions from numerical realizations and hardware execution
-lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, and `FEM GPU`). Every optimization documented in this
-section is anchored to concrete source declarations, explicit algebraic or memory-layout
-invariants, fail-closed preflight and provenance contracts, and measured A/B parity and runtime
-evidence on identified hardware. Where a mechanism is implemented in source or covered only by
-unit/contract tests without a multi-run wall-time benchmark, this documentation marks runtime
-speedup as **not verified** rather than extrapolating.
+Fullmag has four execution lanes: FDM CPU, FDM GPU, FEM CPU and FEM GPU. Each speedup is tied to a
+workload, hardware and parity check. Source code or a passing contract test shows that a path exists;
+it does not by itself establish a runtime speedup. Results without a benchmark are marked **not
+verified**.
 :::
 
 ## Acceleration architecture across the four execution lanes
 
-Micromagnetic and multiphysics workloads in FullMag span four distinct computational bottlenecks:
+Most workloads are limited by one or more of these four costs:
 
 1. **Long-range magnetostatics (demagnetization):** FFT convolution on Cartesian grids (`FDM`) and
    elliptic scalar-potential solves (`FEM` open/periodic Poisson airbox and hybrid `FEM/BEM`
@@ -42,14 +39,14 @@ Micromagnetic and multiphysics workloads in FullMag span four distinct computati
 FullMag accelerates each bottleneck through lane-specific algorithms that preserve SI definitions,
 discrete variational identities, and requested-versus-resolved provenance:
 
-| Execution lane | Primary computational bottlenecks addressed | Key production optimizations |
-|---|---|---|
-| `FDM CPU` | Cache/indexing overhead in regular-grid loops, FFT cost | Rayon-parallel persistent SoA hot loops with serial deterministic energy reductions, row-wise exchange indexing, 3D real-to-complex FFT (`R2c3dPlan`), and analytical Newell kernel deduplication (`KernelReuseCatalog`). |
-| `FDM GPU` | Single-layer FFT memory/bandwidth, host-round-trip `PG-BB`, M1 charge/spin solves | Batched single-layer `D2Z`/`Z2D` and `R2C`/`C2R` cuFFT, exact cuFFT workspace preflight, device-resident `native_cuda_pgbb`, unbounded precomputed face-exchange weights and uniform fast path, FSAL RK23/DP45, 6--7 level cooperative geometric AMG-PCG and opt-in cuDSS charge solver, $O(\log N)$ binary-search M1 spin lookup and multi-block CUB closure diagnostics, deferred accepted-endpoint spin observation materialization, and fused FP64 RK45 STT/SOT kernels. |
-| `FEM CPU` | Nested Schur eigenmode solves, dense Oersted/multiphysics solves, multi-`k` dispersion throughput | Exact augmented $(q,\phi)$ sparse MUMPS/METIS shift-invert with right-preconditioned FGMRES, SLEPc `ncv` sizing, 3-tier sparse multiphysics solver (`MUMPS`/`HYPRE`/`MFEM`) with nanometer saddle-point equilibration, 0-ULP parallel `OE-F1` quadrature with fused `ProjectField`, factor-once multi-RHS charge transport, compact $O(1)$ canonical marker maps, and adaptive multi-process dispersion pool. |
-| `FEM GPU` | Iterative HYPRE launch latency on Poisson/FEM-BEM, thin-film `tet P2` DOF explosion, unpreconditioned `PG-BB`, short-range kernel launch overhead, Krylov driven-response stalls | Three-state `auto`/`cg_amg`/`cudss` direct Cholesky demag (open Poisson, 1D/2D PBC Poisson, atomic FEM/BEM pair) with VRAM preflight, multi-block CUB residual certification, BoomerAMG coarse relax type 18, explicit RK FSAL `k0` reuse and two-step linear potential predictor, `pure_prism_p2` shared-domain wedge discretization, unified preassembled CSR GPU DMI, qualified cooperative PCG `bb_exchange_mass` preconditioning with host-sync reduction, dual-path FMA/double-double CSR exchange, single-launch fused $H_{\mathrm{eff}}$, contiguous device AoS--SoA packing, guarded GPU cuDSS modal shifts (open-airbox `K0` and single-`k` Floquet), factor-once Ruiz-equilibrated cuDSS driven response, and opt-in 106-bit `DoubleDouble` CUDA `OE-F1` far-field. |
+| Execution lane | Main optimizations |
+|---|---|
+| `FDM CPU` | Parallel grid loops, real-to-complex FFTs and reuse of Newell demagnetization kernels. |
+| `FDM GPU` | Half-spectrum cuFFT, device-resident relaxation, fused time-step and transport kernels, and workspace checks before allocation. |
+| `FEM CPU` | Sparse eigenmode solves, multi-`k` processing, and improved multiphysics and Oersted solves. |
+| `FEM GPU` | Direct Poisson and driven-response solvers, faster relaxation kernels and thin-film meshes. See the {doc}`test summary </validation/qualification-status>` for open-airbox resonances and Floquet dispersion. |
 
-## Master summary of verified A/B speedups
+## Measured speedups
 
 All speedup ratios below are sourced from controlled A/B campaigns on identified hardware with
 verified numerical parity against the unmodified baseline or CPU reference. They are workload- and

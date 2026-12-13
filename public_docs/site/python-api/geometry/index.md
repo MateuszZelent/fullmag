@@ -9,17 +9,14 @@ owner: fullmag-public-docs
 (public-docs-python-api-geometry-root)=
 # Geometry
 
-Geometry objects define the physical domain. Create primitives (`Box`, `Cylinder`, `Ellipsoid`,
-`Sphere`, `Ellipse`, `Cone`, `Torus`, `PolygonPrism`, and `fm.shapes.*`), apply translations and
-affine/rigid transforms (`Translate`, `Transform`, `RigidTransform`), compose Boolean CSG trees and
-modifiers (`Union`, `Difference`, `Intersection`, `Xor`, `SlicePlane`, `Array3D`), import CAD or
-mesh assets (`ImportedGeometry`), author waveguides and 3D conductor antenna layouts
-(`SinWaveguide`, `ArchWaveguide`, `MicrostripAntennaLayout`, `CPWAntennaLayout`,
-`MeanderAntennaLayout`, `InductiveLoopLayout`, `PiecewisePath3DLayout`), attach owner-scoped regions
-and selections (`ObjectRegion`, `RegionMaterialOverride`, `RegionTextureOverride`, `Selection`), and
-declare the simulation universe and periodic boundary policy (`StudyUniverseConfig`,
-`StudyUniverseHandle.mesh`, `FdmPbc`). Geometry is a physics input: the same object lowers to FDM
-cells or FEM elements without changing its physical meaning.
+Start with a {doc}`primitive <primitives>` or {doc}`import a surface <imported-geometry>`.
+Position it with a {doc}`transform <transforms>`. To cut a hole, subtract
+one shape from another using {doc}`boolean-operations`.
+
+Use {doc}`regions` to give part of an object a different material, mesh
+or initial magnetization. Set the surrounding domain separately in
+{doc}`universe-and-domain`. The same geometry can be sampled on an FDM
+grid or meshed for FEM.
 
 ```{toctree}
 :maxdepth: 1

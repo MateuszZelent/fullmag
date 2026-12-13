@@ -11,9 +11,15 @@ reviewed_revision: ba7168104e292d17d91440e9896fcb6349f6f4d9
 (public-docs-tutorials-vortex-mtj-inl-vpw34)=
 # INL VPW34-TJ8562 Vortex MTJ Simulation Workflow
 
-Configure a complete four-layer synthetic-antiferromagnet (SAF) + vortex free-layer magnetic tunnel junction matching the INL Braga `VPW34-TJ8562` nanopillar stack (`IrMn / 2.0 CoFe30 / 0.825 Ru / 2.6 CoFe40B20 / MgO / 2.0 CoFe40B20 / 0.21 Ta / 80 CoFeSiB`) using FullMag's stage-first Python DSL (`fm.study(...)`).
+Model a 300 nm magnetic tunnel junction (MTJ) based on the INL Braga
+`VPW34-TJ8562` stack. Two magnetic layers form a synthetic antiferromagnet
+(SAF). The other two form the free layer, which starts in a vortex state.
+First relax the magnetization. Then measure how the junction responds to
+a field, a current and a radio-frequency drive.
 
-For full parameter contracts on the MTJ interface and circuit classes used below, see {doc}`../python-api/interactions/mtj-interfaces` and {doc}`../python-api/interactions/inter-region-couplings`.
+See {doc}`../python-api/interactions/mtj-interfaces` for the circuit and
+barrier parameters and {doc}`../python-api/interactions/inter-region-couplings`
+for exchange across the spacers.
 
 ## 1. Nominal Device Stack and Geometry ($d = 300\;\mathrm{nm}$)
 
@@ -25,14 +31,14 @@ For full parameter contracts on the MTJ interface and circuit classes used below
 | `MgO` tunnel barrier | $1.0$ | BDR tunneling conductance, TMR, and voltage STT | `fm.TunnelBarrierInterface` |
 | `free_cofeb` (`CoFe40B20`) | $2.0$ | Interfacial PMA + VCMA active free sublayer | `fm.InterfacialAnisotropy` |
 | `Ta` spacer | $0.21$ | Strong ferromagnetic RKKY coupling ($J_1 > 0$) | `study.couplings.rkky` ($J_1 > 0$) |
-| `free_cofesib` (`CoFeSiB`) | $80.0$ |Thick amorphous vortex oscillator / pinning disk | `fm.texture.vortex` + `fm.fields.voronoi` |
+| `free_cofesib` (`CoFeSiB`) | $80.0$ | Thick amorphous vortex oscillator / pinning disk | `fm.texture.vortex` + `fm.fields.voronoi` |
 
 The composite free layer combines a high-TMR `2.0 nm` CoFeB interface layer with an `80 nm` CoFeSiB disk ($\beta = L / R \approx 0.55$) supporting a sub-GHz gyrotropic vortex mode.
 
-## 2. Multilayer Authoring, Voronoi Disorder, and Interfaces
+## 2. Build the stack and set up the sweeps
 
 ```python
-# %% Stage-first INL VPW34-TJ8562 vortex MTJ stack, couplings, barrier, and circuit
+# %% INL VPW34-TJ8562 vortex MTJ
 import fullmag as fm
 
 study = fm.study("inl_vpw34_tj8562_d300")
@@ -41,7 +47,7 @@ study.device("cpu", precision="double")
 study.mode("strict")
 study.objects.mesh.defaults(maximum_element_size=12.0e-9, minimum_element_size=4.0e-9)
 
-# 1. Nanopillar cylinders stacked along +z (radius = 150 nm -> d = 300 nm)
+# Magnetic layers, from bottom to top
 saf_pl = study.geometry(
     fm.Translate(fm.Cylinder(radius=150e-9, height=2.0e-9), (0.0, 0.0, 1.0e-9)),
     name="saf_pl",
@@ -59,7 +65,7 @@ free_cfsb = study.geometry(
     name="free_cofesib",
 )
 
-# 2. Material assignments, uniform SAF textures, and CCW C=+1 vortex free state
+# Antiparallel SAF layers and a counterclockwise vortex
 saf_pl.Ms, saf_pl.Aex, saf_pl.alpha = 1.10e6, 1.5e-11, 0.02
 saf_pl.m = fm.texture.uniform(0.0, 1.0, 0.0)
 
@@ -84,7 +90,7 @@ free_cfsb.material_fields.add(
 )
 free_cfsb.m = fm.texture.vortex(circulation=1, core_polarity=1)
 
-# 3. Interlayer RKKY across Ru (AFM, bilinear + biquadratic) and Ta (FM) spacers
+# Antiferromagnetic coupling across Ru and ferromagnetic coupling across Ta
 study.couplings.interlayer_exchange(
     saf_pl.surface("top"),
     saf_rl.surface("bottom"),
@@ -99,7 +105,7 @@ study.couplings.rkky(
     coupling_id="rkky_free_ta",
 )
 
-# 4. Exchange bias, MgO tunnel barrier, interfacial PMA+VCMA, and 4T external circuit
+# Static exchange bias and surface anisotropy
 study.add(
     fm.ExchangeBiasInterface(
         target=saf_pl,
@@ -198,6 +204,28 @@ study.stages.add_rf_frequency_sweep(
 
 ## 3. Inspect and run the repository example
 
-From the repository root, `python3 -B examples/vortex_mtj_inl_vpw34_workflow.py` prints the requested engine and device, four magnetic bodies, two interlayer couplings and five stage kinds. Use `--engine fem|fdm`, `--device cpu|gpu` and `--diameter-nm` for parameterized capture. The first stage contains the static exchange bias and surface anisotropy. The four electrical stages also contain the MgO barrier, the voltage-dependent part of the anisotropy, and the driven circuit.
+With the Python package installed, run the script from the repository root
+to inspect the model.
 
-To submit the default FEM CPU study, open `examples/vortex_mtj_inl_vpw34_workflow.py` in a configured Fullmag workspace or use `fullmag examples/vortex_mtj_inl_vpw34_workflow.py` in its managed runtime. FEM transport needs a shared mesh with matched barrier interfaces. Inspect the mesh evidence and stage stop reasons before interpreting the sweep curves. The parameter values and stage budgets here illustrate the authoring workflow. Device-level validation uses the B1–B6 cases in {doc}`../validation/qualification-status`.
+```console
+python3 -B examples/vortex_mtj_inl_vpw34_workflow.py
+```
+
+The summary should list four magnets, two interlayer couplings and five
+stages. This command builds the study without running the solver. Use
+`--engine`, `--device` and `--diameter-nm` to inspect another configuration.
+
+The first stage uses static exchange bias and surface anisotropy. The four
+electrical sweeps also include the MgO barrier, voltage-dependent anisotropy
+and driven circuit.
+
+To run the default FEM CPU study after {doc}`setup <../getting-started/installation>`,
+use the Docker launcher.
+
+```console
+just fullmag-dev-container examples/vortex_mtj_inl_vpw34_workflow.py "$PWD"
+```
+
+Check that the shared mesh has matching barrier interfaces. Review the
+stopping reason for each stage before interpreting the curves. For the
+separate MTJ validation cases, see {doc}`../validation/cpu-gpu-parity`.

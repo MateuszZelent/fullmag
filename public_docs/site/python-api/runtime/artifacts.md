@@ -11,14 +11,16 @@ owner: fullmag-public-docs
 
 (python-api-runtime-artifacts-problem-statement)=
 ## Contract
-Artifacts are persisted run outputs and interchangeable state files: the run output storage policy
-(`OutputStorage`), saved magnetization states (`load_magnetization`, `save_magnetization`,
-`Result.save_state`), general vector/scalar field states (`FieldState`, `load_field_state`,
-`save_field_state`), and format inference (`infer_magnetization_state_format`).
+
+Use `Result.save_state` to keep the final magnetization. Use `FieldState`,
+`load_field_state` and `save_field_state` for other scalar or vector data.
+For storage settings, see {doc}`../outputs/autosave`.
 
 (python-api-runtime-artifacts-governing-equations)=
 ## Governing equations
-No physical equation is owned here.
+
+A field file needs its spatial coordinates or mesh to identify the value
+at each point. Preserve both when moving a result between tools.
 
 (python-api-runtime-artifacts-symbols-and-si-units)=
 ## Symbols and SI units
@@ -84,7 +86,7 @@ spatial/quantity metadata across all six `FIELD_STATE_FORMATS`:
 - `source_path`, `source_format`, `dataset`, `sample_index`: archive provenance
 - `grid_shape`, `grid_origin`, `grid_spacing`, `origin_explicit`: optional regular-grid geometry metadata (for OVF/structured field transfer and resampling)
 
-### Complete stage-first context
+### Example
 
 ```python
 # %% Stage-first study with OutputStorage policy and format inference check
@@ -136,11 +138,12 @@ loaded via `load_magnetization(...)` as an initial state, their provenance lower
 (python-api-runtime-artifacts-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-Requested intent is the value authored by Python and preserved in `ProblemIR`; resolved execution is the planner or realization result. Validation errors identify the violated domain rule, and unsupported combinations are rejected explicitly rather than silently substituted.
-
-Saving without `final_magnetization` raises immediately. Unsupported extensions, unknown archive
-formats, or out-of-range `sample` indices raise fail-closed errors rather than writing or loading
-best-effort data.
+| Check | What to look for |
+|---|---|
+| Requested intent | The format, dataset name and output path. |
+| Resolved execution | Read the actual path and metadata, especially if a previous run used the same name. |
+| Validation errors | Check the file extension, archive format and sample index. |
+| Unsupported combinations | Saving the final state requires `final_magnetization`. Resample an unstructured field before writing a grid-only format. |
 
 (python-api-runtime-artifacts-discrete-realization)=
 ## Discrete realization
@@ -176,11 +179,12 @@ an unstructured FEM nodal vector into a grid-only OVF reader requires explicit r
 
 (python-api-runtime-artifacts-scientific-bibliography)=
 ## Scientific bibliography
-No physical model is introduced.
+See {doc}`../../numerical-methods/index` for references on the solvers.
 
 ## Control Room support
 
-Status: Runtime and provenance data are inspection-only; they are not standalone authoring controls.
+Open **Diagnostics** to review execution details. To change the settings for a future run,
+use **Study → Execution**.
 
 | Python/API surface | Control Room path | Status | Transaction |
 |---|---|---|---|

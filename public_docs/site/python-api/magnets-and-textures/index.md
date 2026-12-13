@@ -9,15 +9,14 @@ owner: fullmag-public-docs
 (public-docs-python-api-magnets-and-textures-root)=
 # Magnets and Textures
 
-Magnets carry magnetization, and textures define their initial magnetic state. Author a
-ferromagnet (including object-scoped absorbing boundary layers), assign a uniform,
-deterministic-random, or sampled state, or initialize vortices, antivortices, Bloch and Neel
-skyrmions, antiskyrmions, skyrmionium targets, skyrmion lattices, three-dimensional hopfions and
-Bloch points, bimerons, domain walls, two-domain states, helices, conical and general spirals,
-and artificial spin-ice configurations.
-The preset reference documents the implemented equations, versioning, coordinate mapping,
-clamp/tiling and slab-thickness modes, FEM/FDM materialization, validation, and current
-limitations.
+Set the material and initial magnetization on the
+{doc}`ferromagnet`. Start with `fm.texture.uniform(1, 0, 0)` for a
+state along $+x$. To reproduce a random state, use a fixed seed.
+
+The {doc}`preset catalogue <preset-textures>` includes vortices,
+skyrmions, domain walls, spirals and three-dimensional textures.
+Check the centre, coordinate frame and thickness before comparing
+two textures on different grids.
 
 ```{toctree}
 :maxdepth: 1

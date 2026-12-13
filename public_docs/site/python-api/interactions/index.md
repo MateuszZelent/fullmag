@@ -11,7 +11,14 @@ reviewed_revision: dcf914c366f231750616d9140c1118d06aec3545
 (public-docs-python-api-interactions-root)=
 # Interactions
 
-These pages document constructor parameters, validation, stage-first authoring, `ProblemIR` lowering, and fail-closed capability behavior for public interactions.
+Choose the terms in the effective field and the torques that act on
+the magnetization. For a film in a bias field, start with {doc}`exchange`,
+{doc}`demagnetization` and {doc}`zeeman`.
+
+For coupled layers, see {doc}`inter-region-couplings`. For a tunnel
+junction with a circuit, see {doc}`mtj-interfaces`. The
+{doc}`physics reference <../../physics/interactions/index>` gives the
+equations and sign conventions for each interaction.
 
 ```{toctree}
 :maxdepth: 1
