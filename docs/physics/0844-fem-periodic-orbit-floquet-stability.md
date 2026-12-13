@@ -1125,9 +1125,9 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `void retain_independent_gamma_modes` | Sprawdza niezależność rzutów wektorów własnych po wyrównaniu replik w punkcie Γ. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool refinement_preserves_polarization_under_time_rescaling` | Sprawdza polaryzacje w obu geometriach dla czterech skal czasu, dubletu i trzech kierunków o wspólnym mnożniku. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `minimum_cost_spectrum_matching` | Dopasowuje mody między kolejnymi obcięciami Hilla z zachowaniem przypisania jeden do jednego. |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double fixed_q_vector_mismatch` | Mierzy różnicę kierunków po wyrównaniu indeksów harmonicznych na wspólnym paśmie. |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `fixed_q_spectral_cluster_indices` | Grupuje zespolone wykładniki w skali częstości orbity niezależnie od progu oceny znaku wzrostu. |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double fixed_q_degenerate_cluster_mismatch` | Sprawdza wspólne pasmo i zachowanie wymiaru grupy zdegenerowanych modów. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double polarization_vector_mismatch` | Mierzy różnicę kierunków po wyrównaniu indeksów harmonicznych na wspólnym paśmie. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `spectral_cluster_indices` | Grupuje zespolone wykładniki w skali częstości orbity niezależnie od progu oceny znaku wzrostu. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double polarization_cluster_mismatch` | Sprawdza wspólne pasmo i zachowanie wymiaru grupy zdegenerowanych modów. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double basis_invariant_subspace_mismatch` | Oblicza błąd między podprzestrzeniami na podstawie iloczynów skalarnych baz ortonormalnych. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool degenerate_eigenspace_matching_is_basis_invariant` | Sprawdza obrót bazy, utratę kierunku i różnicę między podprzestrzeniami. |
 | `backends/fem/cpu/mfem/interactions/anisotropy_uniaxial.cpp` | `void compute_uniaxial_anisotropy_field` | Oblicza pole anizotropii czwartego rzędu użyte w teście równikowym. |

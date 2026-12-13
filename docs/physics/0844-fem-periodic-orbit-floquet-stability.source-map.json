@@ -1411,19 +1411,19 @@
     {
       "id": "mode-overlap",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
-      "symbol": "double fixed_q_vector_mismatch",
+      "symbol": "double polarization_vector_mismatch",
       "responsibility": "Mierzy różnicę kierunków po wyrównaniu indeksów harmonicznych na wspólnym paśmie."
     },
     {
       "id": "mode-members",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
-      "symbol": "fixed_q_spectral_cluster_indices",
+      "symbol": "spectral_cluster_indices",
       "responsibility": "Grupuje zespolone wykładniki w skali częstości orbity niezależnie od progu oceny znaku wzrostu."
     },
     {
       "id": "mode-cluster",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
-      "symbol": "double fixed_q_degenerate_cluster_mismatch",
+      "symbol": "double polarization_cluster_mismatch",
       "responsibility": "Sprawdza wspólne pasmo i zachowanie wymiaru grupy zdegenerowanych modów."
     },
     {
