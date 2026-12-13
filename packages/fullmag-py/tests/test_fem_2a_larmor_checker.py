@@ -496,7 +496,15 @@ def test_gpu_2a_full_hill_band_requires_its_own_script_and_both_polarizations(tm
     with pytest.raises(ValueError, match="Larmor example"):
         check_larmor_2a(gpu, expected_device="gpu", reference_run=cpu)
     kwargs = dict(expected_device="gpu", reference_run=cpu, full_spectrum=True)
-    report = check_larmor_2a(gpu, **kwargs)
+    report = check_larmor_2a(gpu, check_eigenspaces=True, **kwargs)
+    first, second = report["hill_bands"]
+    assert [first["harmonics"], second["harmonics"]] == [9, 10]
+    copies = first["replicas"] + second["replicas"]
+    assert [row["shift"] for row in copies] == [-1, 1, -1, 1]
+    for metric in (first["p1"], second["p1"], second["refinement"], *copies):
+        assert sorted(metric["ranks"]) == [1] * 12 + [2] * 5 + [3, 3]
+        assert metric["max_sine"] < 1e-8
+        assert metric["min_common_power"] > 0.99999
     assert report["multiplier_count"] == 28
     assert report["refined_dimension"] == 588
     assert report["rotating_frame_spectrum_error"] < 1e-10
@@ -505,6 +513,26 @@ def test_gpu_2a_full_hill_band_requires_its_own_script_and_both_polarizations(tm
     record_file.write_text(json.dumps(row) + "\n")
     with pytest.raises(ValueError, match="multiplicity"):
         check_larmor_2a(gpu, **kwargs)
+
+
+def test_larmor_replicas_require_both_raw_rates_and_the_opposite_fourier_shift():
+    from examples.validation._fem_hill_subspaces import _replicas
+
+    rates = np.array([0.0, 0.21j])
+    coefficients = np.zeros((5, 2, 2), dtype=complex)
+    coefficients[0] = np.eye(2)
+    roots = np.concatenate((rates - 1j, rates + 1j))
+    modes = np.zeros((5, 2, 4), dtype=complex)
+    modes[3, :, :2] = modes[1, :, 2:] = np.eye(2)
+    axis = np.arange(-2, 3)
+    exact = rates, coefficients
+    copies = _replicas(exact, (roots, modes.reshape(10, -1)), axis)
+    assert all(row["max_sine"] == 0 for row in copies)
+    for sign in (-1, 1):
+        with pytest.raises(ValueError, match="unfolded"):
+            _replicas(exact, (np.tile(rates + 1j * sign, 2), modes.reshape(10, -1)), axis)
+    with pytest.raises(ValueError, match="polarization"):
+        _replicas(exact, (roots, modes[::-1].reshape(10, -1)), axis)
 
 
 def _face_centered_p1_cube():

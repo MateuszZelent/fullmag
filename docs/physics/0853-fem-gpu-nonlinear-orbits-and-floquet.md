@@ -264,6 +264,28 @@ referencja przeszła dla 44 pasm z 22 orbit. Największa odległość wyniosła
 $7{,}52\cdot10^{-10}$ po zaokrągleniu w górę. Sprawdzenie odrzuca m.in.
 bliską zeru linię o błędnym kierunku i nierozdzieloną parę Jordana.
 
+Dla tych pięciu przykładów opcja `--check-phase-direction` obejmuje też widmo poprzeczne.
+Po podzieleniu wykładników przez $\omega$ wybiera w obu pasmach po jednym
+przedstawicielu na kierunek. W tych próbach środek ciężkości energii
+harmonicznych przedstawiciela leży ściśle między $-1/2$ i $1/2$.
+Wymagamy $2N$ takich kolumn w każdej macierzy. Linia na granicy tego
+przedziału lub brak pełnej bazy oznacza, że ta kontrola nie rozstrzyga próby.
+
+Dopasowanie wzajemnie jednoznaczne minimalizuje łączną odległość
+wykładników z uwzględnieniem replik. Każdy opublikowany wykładnik oraz
+każdy mnożnik musi zgadzać się z oboma pasmami do $10^{-8}$ odpowiednio
+w jednostkach $\omega$ i w mierze bezwzględnej. Osobno dopasowujemy całe
+$2N$ linii między pasmami. Dla każdej grupy o średnicy
+najwyżej $10^{-8}\omega$ wyrównujemy indeksy harmonicznych. Wspólna
+część obu zbiorów harmonicznych musi zawierać co najmniej połowę mocy
+każdego wektora. Dwa rozkłady SVD wyznaczają rząd i bazy ortonormalne
+$U,V$. Utrata rzędu oznacza iloraz najmniejszej i największej
+wartości osobliwej nieprzekraczający $10^{-6}$. Odrzucamy utratę rzędu oraz $\|(I-UU^\dagger)V\|_2>10^{-8}$.
+Ten sinus największego kąta głównego kontroluje każdą polaryzację
+niezależnie od kolejności i obrotu bazy wewnątrz podprzestrzeni.
+Jest to dodatkowe kryterium konkretnych prób, niezależne od tolerancji
+produkcyjnego estymatora.
+
 ### Niezależny punkt zwrotny osiowego CPP
 
 W przykładzie osiowym obliczamy oddzielnie minimum podpisanego prądu.
@@ -857,6 +879,35 @@ sprawdzamy dwie różne pozycje w całym widmie, a dla 28 porównujemy cały
 multizbiór. Próba wymaga `--full-spectrum` w `check_fem_2a_larmor.py`
 oraz wskazania `--reference-run` na zachowany przypadek CPU.
 
+Dla Larmora opcjonalna kontrola `--check-eigenspaces` korzysta z ramek P1
+i odtwarza obie macierze Hilla w równolegle przenoszonej bazie okresowej.
+Niezależna baza odniesienia pochodzi z operatora dodatnio półokreślonego w iloczynie skalarnym z masą P1
+$S=2A M^{-1}K_\mathrm{P1}/(\mu_0 M_s)$ w jednostkach $\mathrm{A/m}$.
+W układzie obracającym się z polem Zeemana równanie wariacji ma postać
+$\dot{\delta\mathbf m}=\gamma_0\mathbf m\times S\delta\mathbf m$.
+Każdy wektor własny $v$ o wartości $s$ daje polaryzacje
+$v(\mathbf e_\varphi\mp i\mathbf m\times\mathbf e_\varphi)/\sqrt2$
+z wykładnikami $\pm i\gamma_0 s$, gdzie $\mathbf e_\varphi$ jest
+jednostkowym kierunkiem ruchu. Wartości $s$ i wektory obliczamy
+z symetrycznego zadania o wagach masowych. W bazie użytej w równaniu
+Hilla wyznaczamy współczynniki Fouriera obu polaryzacji.
+
+Szczególny jest jednorodny dublet przy $s=0$. Zawiera kierunek fazy
+oraz kierunek zmiany kąta stożka przy tej samej częstości. Obrót bazy
+tego dubletu zmienia środki ciężkości energii harmonicznych poszczególnych
+wektorów. Dlatego dla tej jednej grupy wybieramy obie linie z surowym
+$|\mu|/\omega\le10^{-8}$ i sprawdzamy rząd dwa. Dla pozostałych grup
+wystarcza opisane wyżej kryterium położenia środka energii. Sprawdzamy
+kąty główne w parach $K,K+1$ oraz między każdym z pasm a rozwiązaniem
+P1, włącznie z grupami dwu- i trójwymiarowymi. Nawet przy dwóch
+zamówionych liniach wykorzystujemy tu pełne widmo kontrolne. Dodatkowo dla każdego $n=\pm1$ dopasowujemy
+bez zwijania częstości $\mu+i n\omega$ do całego widma surowego.
+Przesunięcie bazy to wtedy $-n$, gdyż iloczyn
+$\exp[(\mu+i n\omega)t]\,\exp(-i n\omega t)$ zachowuje ten sam stan.
+Wykładniki i podprzestrzenie obu replik muszą przejść te same kontrole.
+Z wyników CLI odczytujemy opublikowane wartości własne. Odpowiadające
+im kierunki odtwarzamy niezależnie z próbek orbity.
+
 (gpu-orbit-implementation-mapping)=
 ## Granice wykonania i pomiary
 
@@ -1061,6 +1112,30 @@ budżetu bez osiągnięcia tolerancji.
 Bloki zachowujące pełne sprzężenia wymiany są kandydatem do badania
 zastąpienia gęstego LU. Ich koszt pamięci i wrażliwość na niejednorodną
 precesję wymagają odrębnych pomiarów.
+
+### Podprzestrzenie odtworzone z zapisanych przebiegów
+
+Dla obu powyższych sesji Larmora na GPU niezależna rekonstrukcja
+dała w każdym paśmie 12 linii pojedynczych, pięć dubletów i dwa
+tryplety, razem 28 kierunków. Maksymalny sinus kąta głównego między
+rozwiązaniem P1 a odtworzonymi kierunkami wyniósł $2{,}46\cdot10^{-12}$,
+a między kolejnymi obcięciami $2{,}78\cdot10^{-12}$. Dla obu sąsiednich
+replik surowy błąd częstości zespolonej podzielony przez $\omega$
+był mniejszy od $8{,}43\cdot10^{-12}$, a sinus kąta po przeciwnym
+przesunięciu indeksów harmonicznych od $2{,}54\cdot10^{-12}$.
+
+Dla 22 przebiegów 2C z opisanej niżej serii CPP i SOT zachowano po
+20 kierunków w każdym z dwóch obcięć. Wszystkie 176 opublikowanych
+linii na GPU miało odpowiednik w obu odtworzonych widmach.
+Maksymalna różnica wykładników po uwzględnieniu replik i podzieleniu
+przez $\omega$ wyniosła $3{,}57\cdot10^{-10}$. Największa różnica
+zespolonych mnożników wyniosła $2{,}24\cdot10^{-9}$, maksymalny sinus
+kąta między podprzestrzeniami $4{,}83\cdot10^{-10}$, a błąd rzutu
+stycznej fazowej $7{,}52\cdot10^{-10}$. Dla 22 przebiegów z referencyjnej
+serii CPU analogiczne granice to odpowiednio $4{,}24\cdot10^{-9}$,
+$2{,}46\cdot10^{-9}$, $5{,}58\cdot10^{-10}$ oraz $7{,}52\cdot10^{-10}$.
+Są to błędy względem niezależnie odtworzonego operatora w każdym paśmie.
+Bezpośrednie porównanie mnożników CPU i GPU podajemy osobno.
 
 ### Wyniki wymuszonej precesji na GPU
 
@@ -1552,3 +1627,9 @@ bifurkacji i generalizacja na falowody.
 | `crates/fullmag-runner/src/native_fem/floquet_hill.rs` | `require_dc_poisson_work` | Kontrola liczby prawych stron Poissona na podstawie zweryfikowanej liczby wywołań pola |
 | `examples/validation/_fem_autonomous_2c_phase.py` | `phase_directions` | Niezależna rekonstrukcja wektora fazowego z ramek Zarr w obu pasmach |
 | `packages/fullmag-py/tests/test_fem_autonomous_2c_phase.py` | `test_close_to_neutral_but_wrong_direction_fails_projection` | Odrzucenie linii bliskiej zeru o niezgodnym kierunku |
+| `examples/validation/_fem_hill_subspaces.py` | `compare_hill_bands` | Odtworzenie widm w obu pasmach po zróżniczkowaniu trójskładnikowego równania ruchu |
+| `examples/validation/_fem_hill_subspaces.py` | `_refinement` | Porównanie podprzestrzeni K i K+1 metodą SVD dla zamkniętych orbit 2A i 2C |
+| `packages/fullmag-py/tests/test_fem_autonomous_2c_phase.py` | `test_full_hill_subspace_rejects_lost_rank_and_polarization` | Utrata rzędu i polaryzacji przy zgodnych wartościach własnych |
+| `examples/validation/check_fem_2a_larmor.py` | `_larmor_subspaces` | Dwie polaryzacje każdego modu wymiany P1 i neutralny dublet Larmora |
+| `examples/validation/_fem_hill_subspaces.py` | `_replicas` | Surowe częstości oraz obie przesunięte kopie czasowe |
+| `packages/fullmag-py/tests/test_fem_2a_larmor_checker.py` | `test_larmor_replicas_require_both_raw_rates_and_the_opposite_fourier_shift` | Kontrola znaków przesunięcia wykładnika i harmonicznej |

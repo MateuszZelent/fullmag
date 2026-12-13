@@ -402,7 +402,13 @@
         "dc-native-engine",
         "dc-native-poisson",
         "dc-physical-check",
-        "dc-physical-check-test"
+        "dc-physical-check-test",
+        "independent-hill-bands",
+        "hill-svd",
+        "hill-svd-test",
+        "larmor-eigenspaces",
+        "larmor-copies",
+        "larmor-copies-test"
       ]
     }
   ],
@@ -1674,6 +1680,42 @@
       "path": "packages/fullmag-py/tests/test_fem_autonomous_2c_phase.py",
       "symbol": "test_close_to_neutral_but_wrong_direction_fails_projection",
       "responsibility": "Odrzucenie linii bliskiej zeru o niezgodnym kierunku"
+    },
+    {
+      "id": "independent-hill-bands",
+      "path": "examples/validation/_fem_hill_subspaces.py",
+      "symbol": "compare_hill_bands",
+      "responsibility": "Odtworzenie widm w obu pasmach po zróżniczkowaniu trójskładnikowego równania ruchu"
+    },
+    {
+      "id": "hill-svd",
+      "path": "examples/validation/_fem_hill_subspaces.py",
+      "symbol": "_refinement",
+      "responsibility": "Porównanie podprzestrzeni K i K+1 metodą SVD dla zamkniętych orbit 2A i 2C"
+    },
+    {
+      "id": "hill-svd-test",
+      "path": "packages/fullmag-py/tests/test_fem_autonomous_2c_phase.py",
+      "symbol": "test_full_hill_subspace_rejects_lost_rank_and_polarization",
+      "responsibility": "Utrata rzędu i polaryzacji przy zgodnych wartościach własnych"
+    },
+    {
+      "id": "larmor-eigenspaces",
+      "path": "examples/validation/check_fem_2a_larmor.py",
+      "symbol": "_larmor_subspaces",
+      "responsibility": "Dwie polaryzacje każdego modu wymiany P1 i neutralny dublet Larmora"
+    },
+    {
+      "id": "larmor-copies",
+      "path": "examples/validation/_fem_hill_subspaces.py",
+      "symbol": "_replicas",
+      "responsibility": "Surowe częstości oraz obie przesunięte kopie czasowe"
+    },
+    {
+      "id": "larmor-copies-test",
+      "path": "packages/fullmag-py/tests/test_fem_2a_larmor_checker.py",
+      "symbol": "test_larmor_replicas_require_both_raw_rates_and_the_opposite_fourier_shift",
+      "responsibility": "Kontrola znaków przesunięcia wykładnika i harmonicznej"
     }
   ],
   "public_api": {

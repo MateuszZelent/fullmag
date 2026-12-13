@@ -443,7 +443,7 @@ if __name__ == "__main__":
     parser.add_argument("--expected-device", choices=("cpu", "gpu"), default="cpu")
     parser.add_argument(
         "--check-phase-direction", action="store_true",
-        help="Reconstruct both unmodified Hill matrices and verify the tangent eigenline",
+        help="Verify the physical phase direction, reported spectrum and full Hill subspaces",
     )
     args = parser.parse_args()
     print(

@@ -823,12 +823,61 @@ def _physical_plan(plan: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _larmor_subspaces(stage, plan, omega, analysis):
+    """Compare both Hill sections with all rotating-frame P1 polarizations."""
+    if __package__:
+        from ._fem_hill_subspaces import compare_hill_bands
+    else:
+        from _fem_hill_subspaces import compare_hill_bands
+
+    active, mass, _, stiffness = _mesh_operators(plan)
+    fields, _ = _read_phase_fields(
+        stage.parent / "fields/m", EXPECTED_OUTPUT_PHASE_COUNT, len(mass)
+    )
+    mass = mass[active]
+    material = plan["material"]
+    gamma = plan["gyromagnetic_ratio"]
+    exchange = (
+        -2 * material["exchange_stiffness"]
+        / (MU0_T_M_PER_A * material["saturation_magnetisation"])
+        * stiffness
+        / mass[:, None]
+    )
+
+    def rhs(v):
+        h = np.asarray(plan["external_field"]) + exchange @ (v - v[..., :1, :])
+        return -gamma * np.cross(v, h)
+
+    def analytic_modes(m, adjoint):
+        phases, spins, _ = m.shape
+        root = np.sqrt(mass)
+        op = -exchange * root[:, None] / root[None, :]
+        lam, eig = np.linalg.eigh(op)
+        rates = 1j * gamma * lam / omega
+        vectors = eig / root[:, None]
+        vectors /= np.linalg.norm(vectors, axis=0)
+        e_phi = np.cross([0.0, 0.0, 1.0], m)
+        e_phi /= np.linalg.norm(e_phi, axis=-1, keepdims=True)
+        e_perp = np.cross(m, e_phi)
+        direction = np.stack((e_phi - 1j * e_perp, e_phi + 1j * e_perp), axis=-1)
+        spatial = np.einsum("piak,ij->piakj", direction / math.sqrt(2.0), vectors)
+        coefficients = np.fft.fft(
+            adjoint @ spatial.reshape(phases, 3 * spins, 2 * spins), axis=0
+        ) / phases
+        return np.concatenate((rates, -rates)), coefficients
+
+    return compare_hill_bands(
+        fields[:, active], omega, analysis, rhs, analytic_modes=analytic_modes
+    )
+
+
 def check_larmor_2a(
     run_dir: str | Path,
     *,
     expected_device: str = "cpu",
     reference_run: str | Path | None = None,
     full_spectrum: bool = False,
+    check_eigenspaces: bool = False,
 ) -> dict[str, Any]:
     """Check analytic Larmor physics and, for GPU, an identical-grid CPU oracle."""
     run_root = Path(run_dir)
@@ -841,7 +890,7 @@ def check_larmor_2a(
         expected_device,
         full_spectrum=full_spectrum,
     )
-    orbit_manifest_path, _, _, _ = _artifact_paths(run_root)
+    orbit_manifest_path, _, hill_dir, _ = _artifact_paths(run_root)
     report: dict[str, Any] = {
         "run_dir": str(run_root),
         "expected_device": expected_device,
@@ -900,6 +949,11 @@ def check_larmor_2a(
         report["reference_source_physics_sha256"] = reference_hill_manifest[
             "source_physics_sha256"
         ]
+    if check_eigenspaces:
+        record, = _read_spectrum(hill_dir / "spectra.jsonl")
+        report["hill_bands"] = _larmor_subspaces(
+            orbit_manifest_path, plan, physical["orbit_frequency_rad_s"], record["analysis"]
+        )
     return report
 
 
@@ -917,6 +971,10 @@ def main() -> None:
         action="store_true",
         help="K=9/10 GPU case with both polarizations of every P1 mode",
     )
+    parser.add_argument(
+        "--check-eigenspaces", action="store_true",
+        help="Reconstruct both complete Hill sections and match the P1 polarization spaces",
+    )
     args = parser.parse_args()
     print(
         json.dumps(
@@ -925,6 +983,7 @@ def main() -> None:
                 expected_device=args.expected_device,
                 reference_run=args.reference_run,
                 full_spectrum=args.full_spectrum,
+                check_eigenspaces=args.check_eigenspaces,
             ),
             indent=2,
             allow_nan=False,
