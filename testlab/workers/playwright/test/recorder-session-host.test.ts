@@ -20,7 +20,12 @@ import {
 // for testing the exact serialized script from `buildInjectedRecorderAgentScript`.
 // ---------------------------------------------------------------------------
 
+type FakeChildNode =
+  | FakeBrowserElement
+  | { readonly nodeType: 3; readonly nodeValue: string; readonly textContent: string };
+
 interface FakeBrowserElement {
+  nodeType: 1;
   tagName: string;
   id: string;
   className: string;
@@ -30,6 +35,7 @@ interface FakeBrowserElement {
   type: string;
   parentElement: FakeBrowserElement | null;
   children: FakeBrowserElement[];
+  childNodes: FakeChildNode[];
   attributes: Record<string, string>;
   rect: { left: number; top: number; width: number; height: number; right: number; bottom: number };
   listeners: Map<string, Array<{ fn: (ev: any) => void; capture: boolean }>>;
@@ -195,6 +201,7 @@ function createFakeDomEnvironment() {
       attrs?: Record<string, string>;
       rect?: { left: number; top: number; width: number; height: number };
       children?: FakeBrowserElement[];
+      childNodes?: Array<FakeBrowserElement | string>;
     },
   ): FakeBrowserElement {
     const r = opts?.rect ?? { left: 10, top: 10, width: 120, height: 32 };
@@ -204,6 +211,7 @@ function createFakeDomEnvironment() {
     if (opts?.type) attrs.type = opts.type;
 
     const el: FakeBrowserElement = {
+      nodeType: 1,
       tagName: tagName.toUpperCase(),
       id: opts?.id ?? "",
       className: opts?.className ?? "",
@@ -213,6 +221,7 @@ function createFakeDomEnvironment() {
       type: opts?.type ?? "",
       parentElement: null,
       children: [],
+      childNodes: [],
       attributes: attrs,
       rect: {
         ...r,
@@ -276,12 +285,34 @@ function createFakeDomEnvironment() {
       },
     };
 
-    for (const child of opts?.children ?? []) {
-      child.parentElement = el;
-      el.children.push(child);
-    }
-    if (!opts?.textContent && el.children.length > 0) {
-      el.textContent = el.children.map((c) => c.textContent).join("");
+    if (opts?.childNodes) {
+      for (const node of opts.childNodes) {
+        if (typeof node === "string") {
+          el.childNodes.push({ nodeType: 3, nodeValue: node, textContent: node });
+        } else {
+          node.parentElement = el;
+          el.children.push(node);
+          el.childNodes.push(node);
+        }
+      }
+      if (!opts.textContent) {
+        el.textContent = el.childNodes.map((n) => n.textContent).join("");
+      }
+    } else {
+      for (const child of opts?.children ?? []) {
+        child.parentElement = el;
+        el.children.push(child);
+        el.childNodes.push(child);
+      }
+      if (opts?.textContent && el.childNodes.length === 0) {
+        el.childNodes.push({
+          nodeType: 3,
+          nodeValue: opts.textContent,
+          textContent: opts.textContent,
+        });
+      } else if (!opts?.textContent && el.children.length > 0) {
+        el.textContent = el.children.map((c) => c.textContent).join("");
+      }
     }
     return el;
   }
@@ -1016,6 +1047,7 @@ test("injectedAgent synthesizes Ranks 1-6 SemanticTargetLocators, strips Radix m
 
 test("createOpenApiV2RecorderClient sends 3-part x-fullmag-session-scope, refreshes on 409, exports profile=resume, and sends SHA-256 verified /model/script/restore", async () => {
   let epoch = "1";
+  let mockRunStatus = "running";
   const seenRequests: Array<{
     method: string;
     url: string;
@@ -1104,11 +1136,14 @@ test("createOpenApiV2RecorderClient sends 3-part x-fullmag-session-scope, refres
 
     if (req.url === "/v2/sessions/current/simulation/runs/current" && req.method === "GET") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ run_id: "run_9", status: "running", revision: 2 }));
+      res.end(JSON.stringify({ run_id: "run_9", status: mockRunStatus, revision: 2 }));
       return;
     }
 
     if (req.url === "/v2/sessions/current/simulation/commands" && req.method === "POST") {
+      if (parsedBody?.kind === "stop") {
+        mockRunStatus = "cancelled";
+      }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ accepted: true, command_id: "cmd_stop_1" }));
       return;
@@ -1298,4 +1333,424 @@ test("injectedAgent swallows delayed physical pointerup/mouseup/click released A
       `Forbidden waitForTimeout found in src/recorder/${name}`,
     );
   }
+});
+
+// ---------------------------------------------------------------------------
+// 5. Fix Round 1 Regression Tests (Critical #1, Critical #2, Important #1..#4, Minor)
+// ---------------------------------------------------------------------------
+
+test("Fix Round 1 (Critical #1 & Important #1): omitted last_success with mesh.revision > 0 selects python_script seed, and revertSessionDriftToSnapshot updates baseline to post-restore monotonic scene_revision", async () => {
+  let fmsExportAttempted = false;
+  let liveSceneRevision = 3;
+
+  const host = new FullmagRecorderSessionHost({
+    apiClient: {
+      getCurrentSession: async () => ({ session_id: "s_unmeshed", current: true }),
+      // Real fullmag-api omits `last_success` (`#[serde(skip_serializing_if = "Option::is_none")]`)
+      // while bumping `revision` on domain-changing scene/script edits:
+      getLatestSuccessfulMeshBuild: async () => ({
+        revision: 2,
+        source_scene_revision: 2,
+      }),
+      getCurrentRun: async () => null,
+      exportSessionFmsBase64: async () => {
+        fmsExportAttempted = true;
+        return "";
+      },
+      getModelScript: async () => "import fullmag as fm\nstudy = fm.study()\n",
+      getModelScene: async () => ({ revision: liveSceneRevision, objects: [] }),
+      getWorkspaceBundle: async () => ({}),
+      stopActiveRunIfAny: async () => {},
+      restorePairedSceneAndScript: async () => {
+        // Real fullmag-api commits a NEW monotonic scene_revision (e.g. 5 > 3) on restore!
+        liveSceneRevision = 5;
+      },
+    },
+    armOneShotTrustedPointerPassthrough: async () => {},
+    dispatchTrustedClick: async () => {},
+  });
+
+  await host.handleCapturedSealPointerDown({
+    clientX: 100,
+    clientY: 100,
+    sealModifier: "ctrl",
+    inspectorDirtyDraftActions: [],
+    target: { strategy: "action_id", action_id: "view.fit" },
+  });
+
+  assert.equal(fmsExportAttempted, false, "Omitted last_success with revision=2 must NOT export .fms");
+  assert.equal(host.getAutoSeed()?.kind, "python_script");
+
+  // Important #1: revertSessionDriftToSnapshot while remaining in ignore_explore
+  await host.setBackgroundTracking("ignore_explore"); // baseline = 3
+  liveSceneRevision = 4;
+  await host.notifyObservedSceneRevision(4);
+  assert.equal(host.hasUnresolvedExplorationDrift(), true);
+
+  await host.revertSessionDriftToSnapshot(); // restores on server -> monotonic revision becomes 5
+  assert.equal(host.hasUnresolvedExplorationDrift(), false);
+
+  // Subsequent WS / HTTP observation of the restored revision 5 MUST NOT re-trip drift!
+  await host.notifyObservedSceneRevision(5);
+  assert.equal(
+    host.hasUnresolvedExplorationDrift(),
+    false,
+    "Post-restore monotonic scene_revision=5 must not re-trip UNRESOLVED_EXPLORATION_DRIFT",
+  );
+
+  // Genuine new mutation to revision 6 still trips drift
+  liveSceneRevision = 6;
+  await host.notifyObservedSceneRevision(6);
+  assert.equal(host.hasUnresolvedExplorationDrift(), true);
+});
+
+test("Fix Round 1 (Critical #2): passthrough trusted click survives async macrotask gap between pointerdown and pointerup/click without swallowing replay or polluting Stage 2", async () => {
+  const env = createFakeDomEnvironment();
+  const triggerBtn = env.makeEl("button", {
+    attrs: { "data-testid": "radix-select-trigger" },
+    textContent: "Slice Axis",
+  });
+  triggerBtn.parentElement = env.body;
+  env.body.children.push(triggerBtn);
+
+  let targetPointerDowns = 0;
+  let targetPointerUps = 0;
+  let targetClicks = 0;
+  triggerBtn.addEventListener("pointerdown", () => {
+    targetPointerDowns += 1;
+  });
+  triggerBtn.addEventListener("pointerup", () => {
+    targetPointerUps += 1;
+  });
+  triggerBtn.addEventListener("click", () => {
+    targetClicks += 1;
+  });
+
+  const script = buildInjectedRecorderAgentScript({
+    sealModifier: "ctrl",
+    backgroundTracking: "track",
+  });
+  new Function("window", "document", "globalThis", script)(
+    env.fakeWindow,
+    env.fakeDocument,
+    env.fakeWindow,
+  );
+
+  const host = new FullmagRecorderSessionHost({
+    apiClient: {
+      getCurrentSession: async () => ({ session_id: "s1", current: true }),
+      getLatestSuccessfulMeshBuild: async () => null,
+      getCurrentRun: async () => null,
+      getModelScript: async () => "study = fm.study()\n",
+      getWorkspaceBundle: async () => ({}),
+    },
+    armOneShotTrustedPointerPassthrough: async () => {
+      env.fakeWindow.__FMV_PASSTHROUGH_NEXT_TRUSTED_POINTER__ = true;
+    },
+    dispatchTrustedClick: async (x, y) => {
+      // Simulate real CDP mousePressed -> async IPC macrotask gap -> mouseReleased!
+      env.dispatchEventOnElement(triggerBtn, "pointerdown", { clientX: x, clientY: y, ctrlKey: false });
+      env.dispatchEventOnElement(triggerBtn, "mousedown", { clientX: x, clientY: y, ctrlKey: false });
+      await new Promise<void>((r) => setTimeout(r, 15));
+      env.dispatchEventOnElement(triggerBtn, "pointerup", { clientX: x, clientY: y, ctrlKey: false });
+      env.dispatchEventOnElement(triggerBtn, "mouseup", { clientX: x, clientY: y, ctrlKey: false });
+      env.dispatchEventOnElement(triggerBtn, "click", { clientX: x, clientY: y, ctrlKey: false });
+    },
+  });
+
+  env.fakeWindow.__fmvRecorderEmit = (ev: RecorderWireEvent) => {
+    env.emittedEvents.push(ev);
+    if (ev.type !== "captured_seal_pointerdown") {
+      void host.handleWireEvent(ev);
+    }
+  };
+
+  // User presses physical Ctrl+pointerdown and holds finger down across the async CDP click
+  env.dispatchEventOnElement(triggerBtn, "pointerdown", { clientX: 40, clientY: 20, ctrlKey: true });
+  const sealEv = env.emittedEvents.find((e) => e.type === "captured_seal_pointerdown")!;
+  await host.handleCapturedSealPointerDown(sealEv.payload);
+
+  // Trusted click MUST have reached target completely across the 15ms macrotask delay
+  assert.equal(targetPointerDowns, 1);
+  assert.equal(targetPointerUps, 1);
+  assert.equal(targetClicks, 1);
+  assert.equal(host.getStages().length, 1);
+  assert.equal(
+    host.getPendingSetupActions().length,
+    0,
+    "Trusted replay click across macrotask tick must not record spurious Stage 2 setup_action",
+  );
+
+  // User finally releases physical mouse button
+  const latePhysicalClick = env.dispatchEventOnElement(triggerBtn, "click", { ctrlKey: false });
+  assert.equal(latePhysicalClick.defaultPrevented, true);
+  assert.equal(targetClicks, 1);
+});
+
+test("Fix Round 1 (Important #2 & #3): stopActiveRunIfAny checks accepted_count, retries 409 preparation stop, and polls until run lock clears; attachPlaywrightTarget wires __fmvRecorderEmit per-Page WeakMap", async () => {
+  // Part A: stopActiveRunIfAny polling + 409 preparation retry + accepted_count
+  let phase: "accepted_prep" | "running" | "stopped" = "accepted_prep";
+  let stopAttempts = 0;
+
+  const srv = http.createServer(async (req, res) => {
+    if (req.url === "/v2/sessions/current/status") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session: { session_id: "s_lock", session_epoch: 1, request_scope_epoch: "local:1" },
+        }),
+      );
+      return;
+    }
+    if (req.url === "/v2/sessions/current/simulation/runs/current") {
+      if (phase === "accepted_prep") {
+        res.writeHead(404).end();
+      } else if (phase === "running") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ run_id: "run_active", status: "running" }));
+      } else {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ run_id: "run_active", status: "cancelled" }));
+      }
+      return;
+    }
+    if (req.url === "/v2/sessions/current/simulation/commands" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      if (phase === "accepted_prep") {
+        // Only accepted_count > 0 while compute prepares!
+        res.end(JSON.stringify({ accepted_count: 1, running_count: 0, pending_count: 0 }));
+      } else if (phase === "running") {
+        res.end(JSON.stringify({ accepted_count: 0, running_count: 1, pending_count: 0 }));
+      } else {
+        res.end(JSON.stringify({ accepted_count: 0, running_count: 0, pending_count: 0 }));
+      }
+      return;
+    }
+    if (req.url === "/v2/sessions/current/simulation/commands" && req.method === "POST") {
+      stopAttempts += 1;
+      if (phase === "accepted_prep") {
+        // Preparation is non-cancellable (409), then transitions to running on next poll
+        phase = "running";
+        res.writeHead(409, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: "accepted_compute_preparation_not_cancellable" }));
+        return;
+      }
+      // Second stop while running is accepted; lock clears on next poll
+      setTimeout(() => {
+        phase = "stopped";
+      }, 15);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ accepted: true, command_id: "cmd_stop_ok" }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const apiBaseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  try {
+    const client = createOpenApiV2RecorderClient({ apiBaseUrl, stopPollIntervalMs: 10 });
+    await client.stopActiveRunIfAny!();
+    assert.equal(phase, "stopped", "stopActiveRunIfAny must wait until active run/command lock clears");
+    assert.equal(stopAttempts, 2, "Must retry stop once 409 preparation transitions to running");
+  } finally {
+    srv.close();
+  }
+
+  // Part B: attachPlaywrightTarget registers __fmvRecorderEmit once per Page, filters Mode A Frame, and supports re-attach
+  let registeredBindings = 0;
+  let boundCallback: ((source: { frame?: any }, ev: unknown) => void) | null = null;
+  const targetFrame: any = {
+    frameElement: async () => ({ boundingBox: async () => ({ x: 0, y: 0, width: 1440, height: 900 }) }),
+    evaluate: async () => {},
+  };
+  const otherFrame: any = {
+    frameElement: async () => ({ boundingBox: async () => ({ x: 0, y: 0, width: 320, height: 900 }) }),
+    evaluate: async () => {},
+  };
+  const fakePage: any = {
+    addInitScript: async () => {},
+    exposeBinding: async (name: string, fn: (source: { frame?: any }, ev: unknown) => void) => {
+      assert.equal(name, "__fmvRecorderEmit");
+      registeredBindings += 1;
+      if (registeredBindings > 1) {
+        throw new Error("Function '__fmvRecorderEmit' has been already registered");
+      }
+      boundCallback = fn;
+    },
+    on: () => {},
+    off: () => {},
+  };
+
+  const makeHost = () =>
+    new FullmagRecorderSessionHost({
+      apiClient: {
+        getCurrentSession: async () => null,
+        getWorkspaceBundle: async () => ({}),
+      },
+      armOneShotTrustedPointerPassthrough: async () => {},
+      dispatchTrustedClick: async () => {},
+    });
+
+  const hostA = makeHost();
+  const subA = await hostA.attachPlaywrightTarget(fakePage, targetFrame);
+  assert.equal(registeredBindings, 1);
+  assert.ok(boundCallback);
+
+  // Event from unrelated frame in Mode A is ignored
+  boundCallback!({ frame: otherFrame }, {
+    type: "captured_seal_pointerdown",
+    payload: {
+      clientX: 10,
+      clientY: 10,
+      sealModifier: "ctrl",
+      inspectorDirtyDraftActions: [],
+      target: { strategy: "action_id", action_id: "ignored.frame" },
+    },
+  });
+  await new Promise<void>((r) => setTimeout(r, 10));
+  assert.equal(hostA.getStages().length, 0);
+
+  // Event from targetFrame is routed to hostA
+  boundCallback!({ frame: targetFrame }, {
+    type: "captured_seal_pointerdown",
+    payload: {
+      clientX: 25,
+      clientY: 25,
+      sealModifier: "ctrl",
+      inspectorDirtyDraftActions: [],
+      target: { strategy: "action_id", action_id: "accepted.frame" },
+    },
+  });
+  await new Promise<void>((r) => setTimeout(r, 10));
+  assert.equal(hostA.getStages().length, 1);
+
+  // Detach hostA and attach hostB on the same Page without duplicate exposeBinding throw
+  subA.detach();
+  const hostB = makeHost();
+  const subB = await hostB.attachPlaywrightTarget(fakePage, targetFrame);
+  assert.equal(registeredBindings, 1);
+  boundCallback!({ frame: targetFrame }, {
+    type: "captured_seal_pointerdown",
+    payload: {
+      clientX: 30,
+      clientY: 30,
+      sealModifier: "ctrl",
+      inspectorDirtyDraftActions: [],
+      target: { strategy: "action_id", action_id: "hostB.stage" },
+    },
+  });
+  await new Promise<void>((r) => setTimeout(r, 10));
+  assert.equal(hostA.getStages().length, 1, "Detached hostA must not receive new events");
+  assert.equal(hostB.getStages().length, 1, "Re-attached hostB must receive events");
+  subB.detach();
+});
+
+test("Fix Round 1 (Important #4 & Minor): extractAccessibleElementText walks mixed Text+Element childNodes (CommitBar Apply + unit labels) and scoped_testid disambiguates same-element data-slot", () => {
+  const env = createFakeDomEnvironment();
+
+  // Real CommitBar.tsx DOM: <button><svg aria-hidden="true"/>Apply<kbd class="fm-inspector__commit-kbd">Ctrl ↵</kbd></button>
+  const realApplyBtn = env.makeEl("button", {
+    className: "fm-inspector__commit-btn",
+    childNodes: [
+      env.makeEl("svg", { attrs: { "aria-hidden": "true" }, textContent: "check-icon" }),
+      "Apply",
+      env.makeEl("kbd", { className: "fm-inspector__commit-kbd", textContent: "Ctrl ↵" }),
+    ],
+  });
+
+  // Mixed Text + <span> unit label: <label for="mixed-ms">Saturation magnetization Ms <span>(A/m)</span></label>
+  const mixedLabel = env.makeEl("label", {
+    attrs: { for: "mixed-ms" },
+    childNodes: [
+      "Saturation magnetization Ms ",
+      env.makeEl("span", { textContent: "(A/m)" }),
+    ],
+  });
+  const mixedInput = env.makeEl("input", {
+    id: "mixed-ms",
+    attrs: { inputmode: "decimal" },
+    value: "800e3",
+  });
+
+  const inspector = env.makeEl("section", {
+    id: "fm-inspector",
+    className: "fm-inspector",
+    children: [
+      mixedLabel,
+      mixedInput,
+      env.makeEl("footer", {
+        className: "fm-inspector__commit-bar",
+        attrs: { "data-slot": "inspector-commit-bar", "data-mode": "staged", "data-tone": "draft" },
+        children: [realApplyBtn],
+      }),
+    ],
+  });
+
+  // Minor: two buttons sharing data-testid="slot-btn", disambiguated by data-slot on the SAME element
+  const sameElSlotPrimary = env.makeEl("button", {
+    attrs: { "data-testid": "slot-btn", "data-slot": "primary-slot" },
+    textContent: "Action A",
+  });
+  const sameElSlotSecondary = env.makeEl("button", {
+    attrs: { "data-testid": "slot-btn", "data-slot": "secondary-slot" },
+    textContent: "Action B",
+  });
+
+  // Duplicate pair sharing BOTH data-testid and data-slot on the same element (must NOT falsely pass via 0 <= 1!)
+  const dupSlot1 = env.makeEl("button", {
+    attrs: { "data-testid": "dup-slot-btn", "data-slot": "shared-slot" },
+    textContent: "Unique Alpha",
+  });
+  const dupSlot2 = env.makeEl("button", {
+    attrs: { "data-testid": "dup-slot-btn", "data-slot": "shared-slot" },
+    textContent: "Unique Beta",
+  });
+
+  for (const el of [inspector, sameElSlotPrimary, sameElSlotSecondary, dupSlot1, dupSlot2]) {
+    el.parentElement = env.body;
+    env.body.children.push(el);
+  }
+
+  const script = buildInjectedRecorderAgentScript({
+    sealModifier: "ctrl",
+    backgroundTracking: "track",
+  });
+  new Function("window", "document", "globalThis", script)(
+    env.fakeWindow,
+    env.fakeDocument,
+    env.fakeWindow,
+  );
+
+  // 1. Mixed label on input
+  assert.deepEqual(env.fakeWindow.__FMV_RECORDER_AGENT__.synthesizeLocator(mixedInput), {
+    strategy: "form_label",
+    scope: "#fm-inspector",
+    label: "Saturation magnetization Ms (A/m)",
+  });
+
+  // 2. Real CommitBar Apply button with direct Text node + <svg aria-hidden> + <kbd>Ctrl ↵</kbd>
+  env.dispatchEventOnElement(realApplyBtn, "pointerdown", { ctrlKey: true });
+  const applySeal = env.emittedEvents.find((e) => e.type === "captured_seal_pointerdown")!;
+  assert.equal(applySeal.payload.sealActionKindHint, "inspector_apply");
+  assert.deepEqual(applySeal.payload.target, {
+    strategy: "aria_role",
+    scope: "#fm-inspector",
+    role: "button",
+    name: "Apply",
+  });
+
+  // 3. Same-element data-testid + data-slot disambiguation
+  assert.deepEqual(env.fakeWindow.__FMV_RECORDER_AGENT__.synthesizeLocator(sameElSlotPrimary), {
+    strategy: "scoped_testid",
+    testid: "slot-btn",
+    slot: "primary-slot",
+  });
+
+  // 4. Duplicate data-testid + same data-slot must NOT match scoped_testid (falls through to unique aria_role)
+  assert.deepEqual(env.fakeWindow.__FMV_RECORDER_AGENT__.synthesizeLocator(dupSlot1), {
+    strategy: "aria_role",
+    role: "button",
+    name: "Unique Alpha",
+  });
 });

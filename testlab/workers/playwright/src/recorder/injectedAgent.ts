@@ -40,6 +40,12 @@ interface DomElementLike {
   readonly inputMode?: string;
   readonly parentElement?: DomElementLike | null;
   readonly children?: ArrayLike<DomElementLike>;
+  readonly childNodes?: ArrayLike<{
+    readonly nodeType?: number;
+    readonly nodeValue?: string | null;
+    readonly textContent?: string | null;
+    readonly tagName?: string;
+  }>;
   readonly options?: ArrayLike<{ readonly value?: string; readonly text?: string; readonly textContent?: string | null; readonly selected?: boolean }>;
   readonly selectedIndex?: number;
   getAttribute?(name: string): string | null;
@@ -207,9 +213,12 @@ export function installRecorderAgentOnWindow(
   }
 
   function extractAccessibleElementText(el: DomElementLike): string {
-    // Exclude <kbd> shortcut hints (e.g. CommitBar `<kbd>Ctrl ↵</kbd>` and menu shortcut badges)
+    // Exclude <kbd> shortcut hints (e.g. CommitBar `<kbd>Ctrl ↵</kbd>`), menu shortcut badges, and aria-hidden elements
     const tag = (el.tagName || "").toLowerCase();
     if (tag === "kbd") {
+      return "";
+    }
+    if (el.getAttribute?.("aria-hidden") === "true") {
       return "";
     }
     const slot = el.getAttribute?.("data-slot") || "";
@@ -220,6 +229,24 @@ export function installRecorderAgentOnWindow(
     if (cls.includes("commit-kbd") || cls.includes("menu-shortcut")) {
       return "";
     }
+
+    const childNodes = el.childNodes;
+    if (childNodes && childNodes.length > 0) {
+      const parts: string[] = [];
+      for (let i = 0; i < childNodes.length; i += 1) {
+        const node = childNodes[i];
+        if (!node) continue;
+        if (node.nodeType === 3) {
+          const textVal = collapseWhitespace(String(node.nodeValue ?? node.textContent ?? ""));
+          if (textVal) parts.push(textVal);
+        } else if (node.nodeType === 1 || isDomElement(node)) {
+          const piece = extractAccessibleElementText(node as unknown as DomElementLike);
+          if (piece) parts.push(piece);
+        }
+      }
+      return collapseWhitespace(parts.join(" "));
+    }
+
     const children = el.children;
     if (children && children.length > 0) {
       const parts: string[] = [];
@@ -230,9 +257,7 @@ export function installRecorderAgentOnWindow(
           if (piece) parts.push(piece);
         }
       }
-      if (parts.length > 0) {
-        return collapseWhitespace(parts.join(" "));
-      }
+      return collapseWhitespace(parts.join(" "));
     }
     return collapseWhitespace(String(el.textContent || ""));
   }
@@ -531,8 +556,9 @@ export function installRecorderAgentOnWindow(
           testIdEl.getAttribute?.("data-slot")?.trim() ||
           testIdEl.closest?.("[data-slot]")?.getAttribute?.("data-slot")?.trim();
         if (slot) {
-          const slotSel = `[data-slot=${cssQuoteAttr(slot)}] ${bareSel}`;
-          if (queryCount(scopeRoot, slotSel) <= 1) {
+          const quotedSlot = cssQuoteAttr(slot);
+          const slotSel = `[data-slot=${quotedSlot}] ${bareSel}, ${bareSel}[data-slot=${quotedSlot}]`;
+          if (queryCount(scopeRoot, slotSel) === 1) {
             return {
               strategy: "scoped_testid",
               testid,
@@ -807,10 +833,14 @@ export function installRecorderAgentOnWindow(
     if (passthroughClearTimer !== null) {
       clearTimeout(passthroughClearTimer);
     }
+    // Keep a generous 1000ms safety fallback so real async CDP mousePressed -> mouseReleased
+    // across macrotask ticks never prematurely clears passthroughActiveGesture mid-click;
+    // normal clicks clear synchronously in onClickCapture / onPointerCancelCapture.
     passthroughClearTimer = setTimeout(() => {
       passthroughActiveGesture = false;
       passthroughClearTimer = null;
-    }, 0);
+    }, 1_000);
+    (passthroughClearTimer as unknown as { unref?: () => void })?.unref?.();
   }
 
   function armSwallowClearFallback(): void {
@@ -821,6 +851,7 @@ export function installRecorderAgentOnWindow(
       pendingSwallowedPhysicalClicks = 0;
       swallowClearTimer = null;
     }, 800);
+    (swallowClearTimer as unknown as { unref?: () => void })?.unref?.();
   }
 
   const onPointerDownCapture = (ev: DomEventLike): void => {
@@ -924,6 +955,24 @@ export function installRecorderAgentOnWindow(
     if (passthroughActiveGesture) return;
     if (pendingSwallowedPhysicalClicks > 0 || (isPrimaryLeftButton(ev) && hasSealModifier(ev))) {
       blockEvent(ev);
+    }
+  };
+
+  const onPointerCancelCapture = (_ev: DomEventLike): void => {
+    if (passthroughActiveGesture) {
+      passthroughActiveGesture = false;
+      if (passthroughClearTimer !== null) {
+        clearTimeout(passthroughClearTimer);
+        passthroughClearTimer = null;
+      }
+      return;
+    }
+    if (pendingSwallowedPhysicalClicks > 0) {
+      pendingSwallowedPhysicalClicks -= 1;
+      if (pendingSwallowedPhysicalClicks === 0 && swallowClearTimer !== null) {
+        clearTimeout(swallowClearTimer);
+        swallowClearTimer = null;
+      }
     }
   };
 
@@ -1227,6 +1276,7 @@ export function installRecorderAgentOnWindow(
   eventTarget.addEventListener?.("mousedown", onMouseDownCapture, true);
   eventTarget.addEventListener?.("pointerup", onPointerUpCapture, true);
   eventTarget.addEventListener?.("mouseup", onMouseUpCapture, true);
+  eventTarget.addEventListener?.("pointercancel", onPointerCancelCapture, true);
   eventTarget.addEventListener?.("click", onClickCapture, true);
   eventTarget.addEventListener?.("auxclick", onAuxClickCapture, true);
   eventTarget.addEventListener?.("input", onInputCapture, true);
@@ -1251,6 +1301,7 @@ export function installRecorderAgentOnWindow(
       eventTarget.removeEventListener?.("mousedown", onMouseDownCapture, true);
       eventTarget.removeEventListener?.("pointerup", onPointerUpCapture, true);
       eventTarget.removeEventListener?.("mouseup", onMouseUpCapture, true);
+      eventTarget.removeEventListener?.("pointercancel", onPointerCancelCapture, true);
       eventTarget.removeEventListener?.("click", onClickCapture, true);
       eventTarget.removeEventListener?.("auxclick", onAuxClickCapture, true);
       eventTarget.removeEventListener?.("input", onInputCapture, true);

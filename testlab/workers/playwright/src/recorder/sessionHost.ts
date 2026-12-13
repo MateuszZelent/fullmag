@@ -58,6 +58,8 @@ export interface CreateOpenApiV2RecorderClientOptions {
   readonly fetchImpl?: typeof fetch;
   readonly readCameraSnapshot?: () => Promise<Viewport3DCameraSnapshot | null>;
   readonly readLocalStorageSnapshot?: () => Promise<Readonly<Record<string, string>>>;
+  readonly stopPollIntervalMs?: number;
+  readonly stopTimeoutMs?: number;
 }
 
 export interface FullmagRecorderSessionHostOptions {
@@ -598,47 +600,108 @@ export function createOpenApiV2RecorderClient(
     },
 
     async stopActiveRunIfAny(): Promise<void> {
-      const [runRes, cmdQueueRes] = await Promise.all([
-        requestApiV2<Record<string, unknown>>(
-          "GET",
-          "/v2/sessions/current/simulation/runs/current",
-        ).catch(() => ({ status: 404, data: null })),
-        requestApiV2<Record<string, unknown>>(
-          "GET",
-          "/v2/sessions/current/simulation/commands",
-        ).catch(() => ({ status: 404, data: null })),
-      ]);
+      const pollIntervalMs = Math.max(5, options.stopPollIntervalMs ?? 40);
+      const timeoutMs = Math.max(100, options.stopTimeoutMs ?? 15_000);
 
-      const runStatus = String(runRes.data?.status ?? "").toLowerCase();
-      const runIsActive =
-        runStatus === "running" ||
-        runStatus === "paused" ||
-        runStatus === "starting" ||
-        runStatus === "queued" ||
-        runStatus === "accepted" ||
-        runStatus === "dispatched";
+      const checkExecutionLocked = async (): Promise<boolean> => {
+        const [runRes, cmdQueueRes] = await Promise.all([
+          requestApiV2<Record<string, unknown>>(
+            "GET",
+            "/v2/sessions/current/simulation/runs/current",
+          ).catch(() => ({ status: 404, data: null })),
+          requestApiV2<Record<string, unknown>>(
+            "GET",
+            "/v2/sessions/current/simulation/commands",
+          ).catch(() => ({ status: 404, data: null })),
+        ]);
 
-      const runningQueueCount =
-        (typeof cmdQueueRes.data?.running_count === "number"
-          ? cmdQueueRes.data.running_count
-          : 0) +
-        (typeof cmdQueueRes.data?.pending_count === "number"
-          ? cmdQueueRes.data.pending_count
-          : 0) +
-        (typeof cmdQueueRes.data?.dispatched_count === "number"
-          ? cmdQueueRes.data.dispatched_count
-          : 0);
+        const runStatus = String(runRes.data?.status ?? "").toLowerCase();
+        const runIsActive =
+          runStatus === "running" ||
+          runStatus === "paused" ||
+          runStatus === "starting" ||
+          runStatus === "queued" ||
+          runStatus === "accepted" ||
+          runStatus === "dispatched";
 
-      if (!runIsActive && runningQueueCount <= 0) {
+        const numField = (key: string): number =>
+          typeof cmdQueueRes.data?.[key] === "number" &&
+          Number.isFinite(cmdQueueRes.data[key] as number)
+            ? (cmdQueueRes.data[key] as number)
+            : 0;
+
+        let activeQueueCount =
+          numField("pending_count") +
+          numField("accepted_count") +
+          numField("dispatched_count") +
+          numField("running_count");
+
+        if (activeQueueCount <= 0 && Array.isArray(cmdQueueRes.data?.commands)) {
+          for (const item of cmdQueueRes.data.commands) {
+            const rec = asRecord(item);
+            const st = String(rec?.status ?? "").toLowerCase();
+            if (
+              st === "queued" ||
+              st === "pending" ||
+              st === "accepted" ||
+              st === "dispatched" ||
+              st === "running"
+            ) {
+              activeQueueCount += 1;
+            }
+          }
+        }
+
+        return runIsActive || activeQueueCount > 0;
+      };
+
+      if (!(await checkExecutionLocked())) {
         return;
       }
 
-      await requestApiV2("POST", "/v2/sessions/current/simulation/commands", {
-        body: {
-          kind: "stop",
-          reason: "recorder_drift_guard_revert",
+      const firstStopRes = await requestApiV2(
+        "POST",
+        "/v2/sessions/current/simulation/commands",
+        {
+          body: {
+            kind: "stop",
+            reason: "recorder_drift_guard_revert",
+          },
         },
-      });
+      );
+      let stopAccepted = firstStopRes.status >= 200 && firstStopRes.status < 300;
+      const deadline = Date.now() + timeoutMs;
+
+      while (true) {
+        if (!(await checkExecutionLocked())) {
+          return;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(
+            `STOP_RUN_TIMEOUT: active simulation run/command lock did not clear within ${timeoutMs} ms.`,
+          );
+        }
+        if (!stopAccepted) {
+          const retryStop = await requestApiV2(
+            "POST",
+            "/v2/sessions/current/simulation/commands",
+            {
+              body: {
+                kind: "stop",
+                reason: "recorder_drift_guard_revert",
+              },
+            },
+          );
+          stopAccepted = retryStop.status >= 200 && retryStop.status < 300;
+          if (!(await checkExecutionLocked())) {
+            return;
+          }
+        }
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, Math.max(1, Math.min(pollIntervalMs, deadline - Date.now())));
+        });
+      }
     },
 
     async restorePairedSceneAndScript(
@@ -703,13 +766,6 @@ function hasCompletedOrPresentMeshBuild(mesh: Record<string, unknown> | null): b
   if (typeof mesh.build_id === "string" && mesh.build_id.trim().length > 0) {
     const status = String(mesh.status ?? "completed").toLowerCase();
     return status !== "failed" && status !== "rejected" && status !== "cancelled";
-  }
-  if (
-    typeof mesh.revision === "number" &&
-    mesh.revision > 0 &&
-    mesh.last_success !== null
-  ) {
-    return true;
   }
   return false;
 }
@@ -1233,6 +1289,30 @@ export class FullmagRecorderSessionHost {
     this.ignoredExplorationActions = [];
     this.unresolvedExplorationDrift = false;
     this.driftAlert = null;
+
+    if (this.backgroundTracking === "ignore_explore") {
+      const nextScene = this.apiClient.getModelScene
+        ? await this.apiClient.getModelScene()
+        : snapshot.scene;
+      const nextScript = this.apiClient.getModelScript
+        ? await this.apiClient.getModelScript()
+        : snapshot.script;
+      const nextCp = this.apiClient.createDriftCheckpoint
+        ? await this.apiClient.createDriftCheckpoint().catch(() => null)
+        : snapshot.checkpointId;
+      this.driftBaselineSnapshot = {
+        scene: nextScene,
+        sceneRevision: Math.max(
+          snapshot.sceneRevision,
+          extractSceneRevisionNumber(nextScene),
+        ),
+        script: nextScript,
+        checkpointId: nextCp,
+      };
+    } else {
+      this.driftBaselineSnapshot = null;
+    }
+
     this.publishSnapshot();
   }
 
@@ -1747,6 +1827,31 @@ export class FullmagRecorderSessionHost {
     page: Page,
     target: Page | Frame = page,
   ): Promise<{ detach: () => void }> {
+    const targetIsFrame = isFrameTarget(target);
+    const detachBinding = await registerPageRecorderEmitSubscriber(
+      page,
+      (source, rawEvent) => {
+        if (targetIsFrame) {
+          if (source?.frame && source.frame !== target) {
+            return;
+          }
+        } else if (
+          source?.frame &&
+          typeof (page as unknown as { mainFrame?: () => Frame }).mainFrame === "function" &&
+          source.frame !== page.mainFrame()
+        ) {
+          return;
+        }
+        if (
+          rawEvent &&
+          typeof rawEvent === "object" &&
+          typeof (rawEvent as { type?: unknown }).type === "string"
+        ) {
+          void this.handleWireEvent(rawEvent as RecorderWireEvent);
+        }
+      },
+    );
+
     const script = buildInjectedRecorderAgentScript({
       sealModifier: this.sealModifier,
       backgroundTracking: this.backgroundTracking,
@@ -1813,6 +1918,7 @@ export class FullmagRecorderSessionHost {
 
     return {
       detach: () => {
+        detachBinding();
         page.off("request", onRequest as any);
         page.off("requestfinished", onRequestDone as any);
         page.off("requestfailed", onRequestDone as any);
@@ -1822,6 +1928,58 @@ export class FullmagRecorderSessionHost {
       },
     };
   }
+}
+
+type RecorderPageBindingSubscriber = (
+  source: { readonly frame?: Frame; readonly page?: Page },
+  rawEvent: unknown,
+) => void;
+
+const PAGE_RECORDER_BINDING_SUBSCRIBERS = new WeakMap<
+  object,
+  Set<RecorderPageBindingSubscriber>
+>();
+
+async function registerPageRecorderEmitSubscriber(
+  page: Page,
+  subscriber: RecorderPageBindingSubscriber,
+): Promise<() => void> {
+  const pageKey = page as unknown as object;
+  let subscribers = PAGE_RECORDER_BINDING_SUBSCRIBERS.get(pageKey);
+  if (!subscribers) {
+    subscribers = new Set<RecorderPageBindingSubscriber>();
+    PAGE_RECORDER_BINDING_SUBSCRIBERS.set(pageKey, subscribers);
+    const maybeExpose = (
+      page as unknown as {
+        exposeBinding?: (
+          name: string,
+          callback: (
+            source: { readonly frame?: Frame; readonly page?: Page },
+            rawEvent: unknown,
+          ) => void,
+        ) => Promise<void>;
+      }
+    ).exposeBinding;
+    if (typeof maybeExpose === "function") {
+      const boundSet = subscribers;
+      await maybeExpose
+        .call(page, "__fmvRecorderEmit", (source, rawEvent) => {
+          for (const sub of [...boundSet]) {
+            sub(source, rawEvent);
+          }
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes("already registered")) {
+            throw err;
+          }
+        });
+    }
+  }
+  subscribers.add(subscriber);
+  return () => {
+    subscribers?.delete(subscriber);
+  };
 }
 
 /**
