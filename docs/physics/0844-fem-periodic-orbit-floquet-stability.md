@@ -493,6 +493,14 @@ wstęgi TW mają odrębne operatory.
 
 Dla autonomicznych orbit HBM i TW przy $Q=0$ kierunek zmiany fazy może należeć do bloku Jordana. Błędy zaokrągleń potrafią wtedy rozszczepić neutralną wartość własną i zmienić kolejność modów. Solver rzutuje pochodną orbity na okresowy reper i sprawdza energię zachowaną w paśmie według tożsamości Parsevala. Jeżeli względny ubytek energii i względne residuum kierunku dla zerowego wykładnika nie przekraczają 64-krotności epsilonu maszynowego FP64, solver wydziela ten kierunek odbiciem Householdera. Zachowuje obliczony element diagonalny i zeruje tylko część pierwszej kolumny poniżej przekątnej. Po odwróceniu transformacji sprawdza wektory własne na pierwotnej macierzy Hilla.
 
+Sprawdzenie kierunku przesunięcia czasu jest obowiązkowe dla 2A i 2C
+przy $Q=0$, również gdy dokładność nie wystarcza do wydzielenia bloku.
+Dla obu obcięć solver sprawdza ubytek energii rzutu względem
+`max_outer_harmonic_fraction` i względne residuum wektora fazowego
+dla zerowego wykładnika względem `hill_residual_rtol`. Zbyt duży błąd
+wyklucza certyfikację. Mnożnik równy jedności dla innego kierunku
+nie wystarcza do potwierdzenia neutralności fazy.
+
 Dla zachowawczego HBM 2A wydzielony blok skalarny daje parę własną
 $(B_{00}, H e_0)$ w pierwotnej bazie, gdzie $H$ jest odbiciem,
 a $B=H L_0 H$ po wyzerowaniu błędu zaokrąglenia w pierwszej kolumnie pod przekątną.
@@ -547,6 +555,15 @@ Natywny wariant `fullmag_fem_backend_solve_periodic_floquet_hill_v1` przyjmuje i
 (validation)=
 
 Test `fem_periodic_orbit_field_contract` porównuje pochodną z niezależnym różniczkowaniem pól węzłowych dla osi zmiennych w przestrzeni. Sprawdza liniowość zespoloną przy skalach od $10^{-15}$ do $10^4$, zgodność osi na granicy komórki oraz odrzucenie powierzchniowego operatora IPMA przy $\mathbf Q\ne0$. Test `fem_floquet_hill_contract` obejmuje obrót bazy zdegenerowanego dubletu, zmianę wymiaru podprzestrzeni, wymuszenie podłużne, odrzucenie stacjonarnej 2A i analityczne widmo równikowej precesji wymiennej. Dodatkowy test przykłada pole zależne jawnie od fazy, które znika na orbicie i zmienia pochodną poza nią. Ten przypadek musi utracić certyfikat neutralności.
+
+W drugim teście ujemnym pole osiowe otrzymuje przyrost
+$80\,\mathrm{A\,m^{-1}}(m_x\sin\theta-m_y\cos\theta)$ przy polu
+stałym $2000\,\mathrm{A\,m^{-1}}$. Na równiku przyrost znika dla
+azymutu równego $\theta$. Pochodna przyrostu po azymucie wynosi
+$-80\,\mathrm{A\,m^{-1}}$, więc zaburzenie fazy po jednym okresie
+maleje o czynnik $\exp(-2\pi\,80/2000)\simeq 0{,}777768$.
+Składowa osiowa jest zachowana i daje niezależny mnożnik równy
+jedności. Solver ma odrzucić taką linearyzację orbity 2A.
 
 Kontrole obejmują autonomiczną precesję w polu jednorodnym oraz stabilne i niestabilne rozwiązania na zagiętej krzywej RF. Dla [periodycznej komórki 2B](../../examples/validation/fem_forced_2b_periodic_q.py) o okresie 40 nm badamy cztery punkty PALC (32, 140, 320, 460). W każdym z nich źródłem jest ta sama orbita przy $\Gamma$. Dla zaburzeń uwzględniamy sektor $\Gamma$ oraz oba znaki $Q$ dla długości fali 480 nm i 160 nm. Odpowiada to pierwszej i trzeciej harmonicznej przestrzennej pierścienia złożonego z 12 komórek. Znak w warunku na granicy komórki jest zgodny z fazą $\exp(-\mathrm i\mathbf Q\cdot\mathbf R_a)$.
 
@@ -713,9 +730,9 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | Plik | Symbol | Odpowiedzialność |
 | --- | --- | --- |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `solve_floquet_hill` | Składa i certyfikuje operator wariacyjny i widmo Hilla; rozdziela raw Q+h k0 dla 2A TW od principal-strip i temporalnych replik przy tym samym Q dla 2B. |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `phase_reflector` | Wydziela potwierdzony kierunek fazowy 2A przy Q=0 i zachowuje kontrolę residuum względem oryginalnego operatora. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `phase_reflector` | Mierzy ubytek energii i residuum fazy dla 2A i 2C przy Q=0 oraz wydziela kierunek dokładny do błędu zaokrągleń. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `void recover_isolated_phase_line` | Odtwarza parę własną z wydzielonego bloku fazowego 2A po zgodnym dopasowaniu kierunku i wykładnika. |
-| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool phase_band_endpoints_and_autonomous_shear` | Sprawdza mnożnik fazowy bloku Jordana dla różnych początków czasu i odrzuca pole zależne od fazy. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool phase_band_endpoints_and_autonomous_shear` | Sprawdza blok Jordana przy różnych początkach czasu i odrzuca fałszywą neutralność pochodzącą z innego kierunku. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `refine_autonomous_phase_jvp` | Sprawdza pochodną w kierunku fazy względem niezależnej różnicy centralnej z uwzględnieniem znoszenia składowych wymiany. |
 | `crates/fullmag-runner/src/native_fem/floquet_hill.rs` | `decode_floquet_spectrum` | Sprawdza rozmiar widma, siatkę, pracę operatora, residua oraz zgodność wykładników i mnożników. |
 | `examples/validation/_fem_spectral_certificates.py` | `check_hill_certificates` | Sprawdza spójność zapisanego widma i znaku wzrostu bez użycia biblioteki solvera. |
@@ -749,7 +766,7 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py` | `test_checker_rejects_the_three_audited_demag_operator_scale_mutations` | Odrzuca niezależnie obliczone mutacje skali operatora 0, -1 i 2 oraz weryfikuje częstość punktu źródłowego. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `larmor_phase_vector_requires_connection_subtraction` | Sprawdza transport wektora fazowego z poprawnym i odwróconym znakiem koneksji oraz mnożniki przy dwóch kątach. |
 | `backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp` | `void test_periodic_demag_weak_form` | Sprawdza przyrost pola P1 i P2 z dokładnych całek elementowych dla Γ, małego Q i obu znaków Q. |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `bool solve_dense_spectrum` | Rozdziela widmo niezerowego Q od sprzężonej kopii w rzeczywistej macierzy i sprawdza każdą parę na pierwotnym operatorze. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `FloquetHillStatus solve_dense_spectrum` | Rozdziela widmo niezerowego Q od sprzężonej kopii w rzeczywistej macierzy i sprawdza każdą parę na pierwotnym operatorze. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `near_gamma_preserves_signed_complex_bloch_exponents` | Sprawdza oba wykładniki dla analitycznego zespolonego pola przy małych dodatnich i ujemnych Q. |
 | `crates/fullmag-runner/src/orbit_branch.rs` | `phase_samples_sha256` | Wiąże punkt kontynuacji z próbkami namagnesowania za pomocą SHA-256. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma` | Sprawdza niezależne wektory w punkcie Γ przy neutralnym bloku Jordana oraz surowe wykładniki dla niezerowego Q. |

@@ -28,6 +28,7 @@ struct StaticField {
     double transverse_exchange_a_per_m = 0.0;
     double phase_dependent_field = 0.0;
     bool omit_transverse = false;
+    double phase_lock_a_per_m = 0.0;
 };
 
 bool evaluate_static_field(
@@ -60,6 +61,11 @@ bool evaluate_static_field(
             for (std::size_t component = 0u; component < 2u; ++component) {
                 effective_field_aos[offset + component] -= field->transverse_exchange_a_per_m *
                     magnetization_aos[offset + component];
+            }
+            if (field->phase_lock_a_per_m != 0.0) {
+                effective_field_aos[offset + 2u] += field->phase_lock_a_per_m *
+                    (magnetization_aos[offset] * std::sin(phase_rad[phase]) -
+                     magnetization_aos[offset + 1u] * std::cos(phase_rad[phase]));
             }
             if (field->phase_dependent_field != 0.0) {
                 const double a = field->phase_dependent_field;
@@ -552,6 +558,19 @@ bool phase_band_endpoints_and_autonomous_shear()
             passed &= check(invalid != FloquetHillStatus::success && !result.certified,
                             "phase-dependent perturbation cannot acquire a Goldstone mode");
             field.phase_dependent_field = 0.0;
+
+            // H_z = bias + a sin(theta - phi) preserves the saved orbit.
+            // Its latitude multiplier is exactly one, but an azimuthal
+            // perturbation decays by exp(-2*pi*a/bias) per revolution.
+            StaticField locked{{0.0, 0.0, bias}};
+            locked.phase_lock_a_per_m = 80.0;
+            problem.field = {&locked, evaluate_static_field};
+            const auto wrong_line = solve_floquet_hill(
+                problem, &result, error.data(), error.size());
+            passed &= check(wrong_line == FloquetHillStatus::residual_rejected &&
+                            result.orbit_residual_valid && !result.certified &&
+                            !result.goldstone_valid && result.multipliers.empty(),
+                            "a neutral latitude cannot certify a decaying phase perturbation");
         }
     }
     return passed;

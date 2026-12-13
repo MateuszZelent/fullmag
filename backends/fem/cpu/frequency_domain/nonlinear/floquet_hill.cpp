@@ -2072,7 +2072,7 @@ void recover_isolated_phase_line(
     *match = std::move(phase);
 }
 
-bool solve_dense_spectrum(
+FloquetHillStatus solve_dense_spectrum(
     const std::vector<Complex> &hill_matrix,
     std::size_t complex_dimension,
     std::size_t dof,
@@ -2092,7 +2092,7 @@ bool solve_dense_spectrum(
     (void)omega;
     (void)problem;
     error = "FEM Floquet-Hill requires the managed real PETSc/SLEPc build";
-    return false;
+    return FloquetHillStatus::eigenproblem_failed;
 #elif defined(PETSC_USE_COMPLEX)
     (void)hill_matrix;
     (void)complex_dimension;
@@ -2101,31 +2101,31 @@ bool solve_dense_spectrum(
     (void)omega;
     (void)problem;
     error = "FEM Floquet-Hill reference EPS requires real PETSc/SLEPc scalars";
-    return false;
+    return FloquetHillStatus::eigenproblem_failed;
 #else
     if (complex_dimension == 0u || complex_dimension > kMaximumComplexDimension ||
         hill_matrix.size() != complex_dimension * complex_dimension) {
         error = "dense realified Hill matrix exceeds its validated dimension";
-        return false;
+        return FloquetHillStatus::eigenproblem_failed;
     }
     if (interrupted(problem)) {
         error = "Floquet-Hill solve interrupted before dense EPS initialization";
-        return false;
+        return FloquetHillStatus::cancelled;
     }
     std::unique_lock<std::mutex> process_lock(
         fullmag::fem::runtime::petsc_slepc_process_mutex());
     if (!initialize_slepc_locked(error)) {
-        return false;
+        return FloquetHillStatus::eigenproblem_failed;
     }
     PetscErrorHandlerScope error_handler{};
     if (!error_handler.push()) {
         error = "failed to install the non-terminating PETSc error handler";
-        return false;
+        return FloquetHillStatus::eigenproblem_failed;
     }
     const std::size_t real_dimension_size = 2u * complex_dimension;
     if (real_dimension_size > static_cast<std::size_t>(std::numeric_limits<PetscInt>::max())) {
         error = "realified Hill matrix dimension exceeds PETSc integer range";
-        return false;
+        return FloquetHillStatus::eigenproblem_failed;
     }
     const PetscInt real_dimension = static_cast<PetscInt>(real_dimension_size);
     std::vector<PetscScalar> realified(real_dimension_size * real_dimension_size, 0.0);
@@ -2150,17 +2150,17 @@ bool solve_dense_spectrum(
         double phase_residual = std::numeric_limits<double>::infinity();
         reflector = phase_reflector(
             orbit, frame, hill_matrix, matrix_norm, harmonics, band_loss, phase_residual);
-        // A unit multiplier from a different direction cannot certify time
-        // translation. Test the actual 2C phase vector even without deflation.
-        if (problem.orbit_kind == FloquetHillOrbitKind::auto_oscillator_2c &&
-            (!(band_loss <= problem.max_outer_harmonic_fraction) ||
-             !(phase_residual <= problem.hill_residual_rtol))) {
+        // An unrelated neutral direction can hide a nonzero phase defect.
+        // Check the physical tangent in both bands, even without deflation.
+        if (!(band_loss <= problem.max_outer_harmonic_fraction) ||
+            !(phase_residual <= problem.hill_residual_rtol)) {
             char diagnostic[256]{};
             std::snprintf(diagnostic, sizeof(diagnostic),
-                "2C phase direction failed at K=%zu: band loss=%.6e, residual=%.6e",
+                "%s phase direction failed at K=%zu: band loss=%.6e, residual=%.6e",
+                problem.orbit_kind == FloquetHillOrbitKind::conservative_2a ? "2A" : "2C",
                 harmonics, band_loss, phase_residual);
             error = diagnostic;
-            return false;
+            return FloquetHillStatus::residual_rejected;
         }
         if (!reflector.empty() && !split_channels) {
             // The second channel of the realification is already stored
@@ -2189,7 +2189,7 @@ bool solve_dense_spectrum(
             }
             if (!std::isfinite(row_sum)) {
                 error = "fixed-Q Hill matrix has a non-finite row norm";
-                return false;
+                return FloquetHillStatus::eigenproblem_failed;
             }
             bound = std::max(bound, row_sum);
         }
@@ -2198,7 +2198,7 @@ bool solve_dense_spectrum(
         separation = 2.0 * bound;
         if (!std::isfinite(separation + bound)) {
             error = "fixed-Q Hill realification exceeds the spectral range";
-            return false;
+            return FloquetHillStatus::eigenproblem_failed;
         }
     }
     for (std::size_t row = 0u; row < complex_dimension; ++row) {
@@ -2227,19 +2227,19 @@ bool solve_dense_spectrum(
         VecCreateSeq(PETSC_COMM_SELF, real_dimension, &resources.eigenvector_real) != PETSC_SUCCESS ||
         VecCreateSeq(PETSC_COMM_SELF, real_dimension, &resources.eigenvector_imag) != PETSC_SUCCESS) {
         error = "SLEPc EPSLAPACK setup failed for the realified non-Hermitian Hill matrix";
-        return false;
+        return FloquetHillStatus::eigenproblem_failed;
     }
     if (interrupted(problem)) {
         error = "Floquet-Hill solve interrupted before dense EPS solve";
-        return false;
+        return FloquetHillStatus::cancelled;
     }
     if (EPSSolve(resources.eps) != PETSC_SUCCESS) {
         error = "SLEPc EPSLAPACK failed to solve the realified non-Hermitian Hill matrix";
-        return false;
+        return FloquetHillStatus::eigenproblem_failed;
     }
     if (interrupted(problem)) {
         error = "Floquet-Hill solve interrupted after dense EPS solve";
-        return false;
+        return FloquetHillStatus::cancelled;
     }
     PetscInt converged = 0;
     EPSConvergedReason reason = EPS_CONVERGED_ITERATING;
@@ -2247,7 +2247,7 @@ bool solve_dense_spectrum(
         EPSGetConvergedReason(resources.eps, &reason) != PETSC_SUCCESS ||
         reason <= EPS_CONVERGED_ITERATING || converged != real_dimension) {
         error = "SLEPc EPSLAPACK did not converge the full bounded Hill spectrum";
-        return false;
+        return FloquetHillStatus::eigenproblem_failed;
     }
     out = {};
     out.complex_dimension = complex_dimension;
@@ -2257,7 +2257,7 @@ bool solve_dense_spectrum(
     for (PetscInt index = 0; index < converged; ++index) {
         if (interrupted(problem)) {
             error = "Floquet-Hill solve interrupted while extracting dense EPS eigenpairs";
-            return false;
+            return FloquetHillStatus::cancelled;
         }
         PetscScalar kr = 0.0;
         PetscScalar ki = 0.0;
@@ -2265,13 +2265,13 @@ bool solve_dense_spectrum(
                             resources.eigenvector_real,
                             resources.eigenvector_imag) != PETSC_SUCCESS) {
             error = "SLEPc failed to return a realified Hill eigenpair";
-            return false;
+            return FloquetHillStatus::eigenproblem_failed;
         }
         const double eigen_imag = static_cast<double>(PetscRealPart(ki));
         if (split_channels) {
             if (!std::isfinite(eigen_imag) || std::abs(eigen_imag) < 0.25 * separation) {
                 error = "fixed-Q Hill realification failed to separate the two channels";
-                return false;
+                return FloquetHillStatus::eigenproblem_failed;
             }
             if (eigen_imag < 0.0) {
                 continue;
@@ -2287,7 +2287,7 @@ bool solve_dense_spectrum(
             if (real_values != nullptr) {
                 VecRestoreArrayRead(resources.eigenvector_real, &real_values);
             }
-            return false;
+            return FloquetHillStatus::eigenproblem_failed;
         }
         std::vector<Complex> z(real_dimension_size);
         for (std::size_t component = 0u; component < real_dimension_size; ++component) {
@@ -2302,13 +2302,13 @@ bool solve_dense_spectrum(
         if (restore_imag != PETSC_SUCCESS || restore_real != PETSC_SUCCESS) {
             fullmag::fem::runtime::mark_petsc_slepc_process_unsafe_locked();
             error = "SLEPc eigenvector data could not be restored after reading";
-            return false;
+            return FloquetHillStatus::eigenproblem_failed;
         }
 
         const std::size_t mode_count = 2u * harmonics + 1u;
         if (complex_dimension != dof * mode_count) {
             error = "realified Hill eigenvector has an inconsistent harmonic layout";
-            return false;
+            return FloquetHillStatus::eigenproblem_failed;
         }
         const double realified_norm = vector_norm(z);
         if (!std::isfinite(realified_norm) ||
@@ -2319,7 +2319,7 @@ bool solve_dense_spectrum(
                 "realified eigenvector norm=%.6e is unusable",
                 eigenvalue.real(), eigenvalue.imag(), realified_norm);
             error = diagnostic;
-            return false;
+            return FloquetHillStatus::residual_rejected;
         }
         const double projection_floor = 64.0 *
             std::numeric_limits<double>::epsilon() * realified_norm;
@@ -2406,7 +2406,7 @@ bool solve_dense_spectrum(
                     eigenvalue.real(), eigenvalue.imag(), realified_norm,
                     plus_norm, plus_residual, problem.hill_residual_rtol);
                 error = diagnostic;
-                return false;
+                return FloquetHillStatus::residual_rejected;
             }
             append_projected_candidate(std::move(mode_plus), plus_norm, plus_residual);
             continue;
@@ -2422,7 +2422,7 @@ bool solve_dense_spectrum(
                 plus_norm, plus_residual, minus_norm, minus_residual,
                 projection_floor, problem.hill_residual_rtol);
             error = diagnostic;
-            return false;
+            return FloquetHillStatus::residual_rejected;
         }
         if (plus_valid) {
             append_projected_candidate(
@@ -2435,19 +2435,19 @@ bool solve_dense_spectrum(
     }
     if (!resources.close()) {
         error = "PETSc/SLEPc cleanup failed after Floquet-Hill eigensolve";
-        return false;
+        return FloquetHillStatus::eigenproblem_failed;
     }
     if (!error_handler.pop()) {
         error = "PETSc error-handler cleanup failed after Floquet-Hill eigensolve";
-        return false;
+        return FloquetHillStatus::eigenproblem_failed;
     }
     if (split_channels && out.raw_candidates.size() != complex_dimension) {
         error = "fixed-Q Hill realification did not recover a complete physical spectrum";
-        return false;
+        return FloquetHillStatus::eigenproblem_failed;
     }
     if (out.raw_candidates.empty()) {
         error = "SLEPc EPSLAPACK returned no finite Hill eigenpairs";
-        return false;
+        return FloquetHillStatus::eigenproblem_failed;
     }
 
     std::sort(out.raw_candidates.begin(), out.raw_candidates.end(),
@@ -2516,9 +2516,9 @@ bool solve_dense_spectrum(
         }
         if (out.unique_candidates.empty()) {
             error = "SLEPc EPSLAPACK returned no fixed-Q Hill eigenpairs for the requested operator";
-            return false;
+            return FloquetHillStatus::eigenproblem_failed;
         }
-        return true;
+        return FloquetHillStatus::success;
     }
     const double grouping_tolerance = 1.0e-8 * grouping_scale;
     constexpr double kCenteringTolerance = 1.0e-8;
@@ -2588,7 +2588,7 @@ bool solve_dense_spectrum(
             });
         cluster_begin = cluster_end;
     }
-    return true;
+    return FloquetHillStatus::success;
 #endif
 }
 
@@ -3203,8 +3203,13 @@ FloquetHillStatus solve_floquet_hill(
             assembled = build_hill_matrix(
                 generators, orbit.phase_rad, dof, omega, high, refined_matrix, error);
         }
-        bool spectra_ok = false;
-        if (assembled) {
+        if (!assembled) {
+            write_error(error_message, error_capacity, error);
+            return error.find("interrupted") != std::string::npos
+                ? FloquetHillStatus::cancelled : FloquetHillStatus::eigenproblem_failed;
+        }
+        FloquetHillStatus status;
+        {
             const std::size_t n = result.complex_matrix_dimension;
             const std::size_t m = n - 2u * dof;
             std::vector<Complex> coarse(m * m);
@@ -3212,20 +3217,19 @@ FloquetHillStatus solve_floquet_hill(
                 std::copy_n(refined_matrix.data() + (row + dof) * n + dof, m,
                             coarse.data() + row * m);
             }
-            spectra_ok = solve_dense_spectrum(coarse, m, dof, problem.hill_harmonics,
-                omega, problem, orbit, frame, requested_spectrum, error) &&
-                solve_dense_spectrum(refined_matrix, n, dof, high,
-                    omega, problem, orbit, frame, refined_spectrum, error);
+            status = solve_dense_spectrum(coarse, m, dof, problem.hill_harmonics,
+                omega, problem, orbit, frame, requested_spectrum, error);
         }
-        if (!spectra_ok) {
+        if (status == FloquetHillStatus::success) {
+            status = solve_dense_spectrum(refined_matrix, result.complex_matrix_dimension,
+                dof, high, omega, problem, orbit, frame, refined_spectrum, error);
+        }
+        if (status != FloquetHillStatus::success) {
             write_error(error_message, error_capacity, error);
-            if (error.find("interrupted") != std::string::npos) {
-                return FloquetHillStatus::cancelled;
+            if (status == FloquetHillStatus::residual_rejected) {
+                *out_result = result;
             }
-            if (error.find("EPS eigenpair residual rejection") != std::string::npos) {
-                return FloquetHillStatus::residual_rejected;
-            }
-            return FloquetHillStatus::eigenproblem_failed;
+            return status;
         }
         if (requested_spectrum.unique_candidates.size() < problem.num_exponents ||
             refined_spectrum.unique_candidates.size() < problem.num_exponents) {
