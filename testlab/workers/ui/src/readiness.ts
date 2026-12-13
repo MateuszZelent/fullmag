@@ -141,9 +141,9 @@ export function createPlaywrightDomReadinessProbe(
         if (hooked) {
           return hooked;
         }
-        const canvas = win.document?.querySelector?.(
-          '[data-testid="viewport-3d"] canvas, canvas',
-        );
+        const canvas =
+          win.document?.querySelector?.('[data-testid="viewport-3d"] canvas') ??
+          win.document?.querySelector?.("canvas");
         if (!canvas || typeof canvas.getContext !== "function") {
           return null;
         }
@@ -263,6 +263,13 @@ export async function awaitFiveGateReadiness(
     const text = await openApiRes.text();
     const doc = text
       ? (JSON.parse(text) as {
+          "x-fullmag-build-identity"?: {
+            built_at_utc?: string | null;
+            git_commit?: string | null;
+            worktree_state?: "clean" | "dirty" | "unknown" | null;
+            source_snapshot_sha256?: string | null;
+            product_version?: string | null;
+          };
           info?: {
             version?: string;
             "x-fullmag-build-identity"?: {
@@ -275,7 +282,8 @@ export async function awaitFiveGateReadiness(
           };
         })
       : null;
-    const rawIdent = doc?.info?.["x-fullmag-build-identity"];
+    const rawIdent =
+      doc?.["x-fullmag-build-identity"] ?? doc?.info?.["x-fullmag-build-identity"];
     if (rawIdent) {
       gitCommit =
         typeof rawIdent.git_commit === "string" && rawIdent.git_commit.trim().length > 0

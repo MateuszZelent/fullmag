@@ -37,6 +37,12 @@ interface RawStatusResponse {
   readonly run?: {
     readonly run_id?: string;
     readonly status?: string;
+    readonly resolved_gpu_uuid?: string | null;
+    readonly resolved_gpu_name?: string | null;
+  } | null;
+  readonly gpu_reservation?: {
+    readonly gpu_uuid?: string | null;
+    readonly gpu_name?: string | null;
   } | null;
 }
 
@@ -234,15 +240,37 @@ export class FullmagV2UiTargetObserverAdapter implements UiTargetObserverAdapter
     this.baselineRunIds.clear();
     this.initialSessionId = null;
     try {
-      const curRes = await fetch(`${base}/v2/sessions/current`, {
+      const statusRes = await fetch(`${base}/v2/sessions/current/status`, {
         method: "GET",
         headers: this.buildHeaders(null),
       });
-      if (curRes.ok) {
-        const text = await curRes.text();
-        const body = text ? (JSON.parse(text) as { session_id?: string }) : null;
-        this.initialSessionId =
-          typeof body?.session_id === "string" ? body.session_id : null;
+      if (statusRes.ok) {
+        const text = await statusRes.text();
+        const statusBody = text ? (JSON.parse(text) as RawStatusResponse) : null;
+        if (
+          typeof statusBody?.session?.session_id === "string" &&
+          statusBody.session.session_id.trim().length > 0
+        ) {
+          this.initialSessionId = statusBody.session.session_id.trim();
+        }
+        if (
+          typeof statusBody?.run?.run_id === "string" &&
+          statusBody.run.status === "completed"
+        ) {
+          this.baselineRunIds.add(statusBody.run.run_id.trim());
+        }
+      }
+      if (!this.initialSessionId) {
+        const curRes = await fetch(`${base}/v2/sessions/current`, {
+          method: "GET",
+          headers: this.buildHeaders(null),
+        });
+        if (curRes.ok) {
+          const text = await curRes.text();
+          const body = text ? (JSON.parse(text) as { session_id?: string }) : null;
+          this.initialSessionId =
+            typeof body?.session_id === "string" ? body.session_id.trim() : null;
+        }
       }
       const runRes = await fetch(`${base}/v2/sessions/current/simulation/runs/current`, {
         method: "GET",
@@ -252,7 +280,7 @@ export class FullmagV2UiTargetObserverAdapter implements UiTargetObserverAdapter
         const text = await runRes.text();
         const run = text ? (JSON.parse(text) as { run_id?: string; status?: string }) : null;
         if (typeof run?.run_id === "string" && run.status === "completed") {
-          this.baselineRunIds.add(run.run_id);
+          this.baselineRunIds.add(run.run_id.trim());
         }
       }
     } catch {
@@ -297,6 +325,10 @@ export class FullmagV2UiTargetObserverAdapter implements UiTargetObserverAdapter
           const openApiText = await openApiRes.text();
           const openApi = openApiText
             ? (JSON.parse(openApiText) as {
+                "x-fullmag-build-identity"?: {
+                  git_commit?: string | null;
+                  product_version?: string | null;
+                };
                 info?: {
                   version?: string;
                   "x-fullmag-build-identity"?: {
@@ -306,7 +338,9 @@ export class FullmagV2UiTargetObserverAdapter implements UiTargetObserverAdapter
                 };
               })
             : null;
-          const ident = openApi?.info?.["x-fullmag-build-identity"];
+          const ident =
+            openApi?.["x-fullmag-build-identity"] ??
+            openApi?.info?.["x-fullmag-build-identity"];
           if (ident?.product_version && ident?.git_commit) {
             return `${ident.product_version}@${ident.git_commit.slice(0, 12)}`;
           }
@@ -383,6 +417,14 @@ export class FullmagV2UiTargetObserverAdapter implements UiTargetObserverAdapter
     }
 
     if (!runId) {
+      return emptyObservedExecution();
+    }
+
+    if (
+      this.initialSessionId !== null &&
+      activeSessionId === this.initialSessionId &&
+      this.baselineRunIds.has(runId)
+    ) {
       return emptyObservedExecution();
     }
 
@@ -545,49 +587,107 @@ export class FullmagV2UiTargetObserverAdapter implements UiTargetObserverAdapter
               ? Math.round(cpu.process_rss_mb * 1024 * 1024)
               : null;
 
+    const allocatedGpuUuid =
+      typeof assignment?.allocated_gpu?.uuid === "string" &&
+      assignment.allocated_gpu.uuid.trim().length > 0
+        ? assignment.allocated_gpu.uuid.trim()
+        : null;
+    const rawDevices = gpu?.devices ?? [];
+
+    let confirmedGpuUuid: string | null = null;
+    let confirmedGpuModel: string | null = null;
     let maxDeviceVramBytes: number | null = null;
     let maxDeviceGpuUtil: number | null = null;
     const gpuDevicesSummary: GpuDeviceTelemetrySummary[] = [];
-    for (const dev of gpu?.devices ?? []) {
-      const vramBytes =
-        typeof dev.memory_used_mb === "number" && Number.isFinite(dev.memory_used_mb)
-          ? Math.round(dev.memory_used_mb * 1024 * 1024)
+
+    if (device === "gpu") {
+      const statusRunGpuUuid =
+        typeof statusFetch.data?.run?.resolved_gpu_uuid === "string" &&
+        statusFetch.data.run.resolved_gpu_uuid.trim().length > 0
+          ? statusFetch.data.run.resolved_gpu_uuid.trim()
           : null;
-      if (vramBytes !== null) {
-        maxDeviceVramBytes =
-          maxDeviceVramBytes === null ? vramBytes : Math.max(maxDeviceVramBytes, vramBytes);
-      }
-      const utilPct =
-        typeof dev.utilization_gpu_percent === "number" &&
-        Number.isFinite(dev.utilization_gpu_percent)
-          ? dev.utilization_gpu_percent
+      const statusResvGpuUuid =
+        typeof statusFetch.data?.gpu_reservation?.gpu_uuid === "string" &&
+        statusFetch.data.gpu_reservation.gpu_uuid.trim().length > 0
+          ? statusFetch.data.gpu_reservation.gpu_uuid.trim()
           : null;
-      if (utilPct !== null) {
-        maxDeviceGpuUtil =
-          maxDeviceGpuUtil === null ? utilPct : Math.max(maxDeviceGpuUtil, utilPct);
+      const provGpuUuid =
+        runResource.execution_provenance?.resolved_execution?.gpu_uuid ??
+        runResource.execution_provenance?.resolved_gpu_uuid ??
+        gpu?.resolved_gpu_uuid ??
+        null;
+      const matchedAllocatedDevice = allocatedGpuUuid
+        ? (rawDevices.find((d) => d.uuid === allocatedGpuUuid) ?? null)
+        : null;
+      const singleDeviceFallbackUuid =
+        rawDevices.length === 1 && typeof rawDevices[0]?.uuid === "string"
+          ? rawDevices[0].uuid
+          : null;
+
+      confirmedGpuUuid =
+        statusRunGpuUuid ??
+        statusResvGpuUuid ??
+        provGpuUuid ??
+        matchedAllocatedDevice?.uuid ??
+        singleDeviceFallbackUuid ??
+        null;
+
+      const scopedDevices = confirmedGpuUuid
+        ? rawDevices.filter((d) => d.uuid === confirmedGpuUuid)
+        : rawDevices.length === 1
+          ? rawDevices
+          : [];
+
+      for (const dev of scopedDevices) {
+        const vramBytes =
+          typeof dev.memory_used_mb === "number" && Number.isFinite(dev.memory_used_mb)
+            ? Math.round(dev.memory_used_mb * 1024 * 1024)
+            : null;
+        if (vramBytes !== null) {
+          maxDeviceVramBytes =
+            maxDeviceVramBytes === null ? vramBytes : Math.max(maxDeviceVramBytes, vramBytes);
+        }
+        const utilPct =
+          typeof dev.utilization_gpu_percent === "number" &&
+          Number.isFinite(dev.utilization_gpu_percent)
+            ? dev.utilization_gpu_percent
+            : null;
+        if (utilPct !== null) {
+          maxDeviceGpuUtil =
+            maxDeviceGpuUtil === null ? utilPct : Math.max(maxDeviceGpuUtil, utilPct);
+        }
+        gpuDevicesSummary.push({
+          device_id: dev.uuid ?? `gpu-${dev.index ?? 0}`,
+          model: dev.name ?? null,
+          driver_version: dev.driver_version ?? gpu?.driver_version ?? null,
+          gpu_avg_util_pct: utilPct,
+          gpu_peak_util_pct: utilPct,
+          vram_peak_bytes: vramBytes,
+        });
       }
-      gpuDevicesSummary.push({
-        device_id: dev.uuid ?? `gpu-${dev.index ?? 0}`,
-        model: dev.name ?? null,
-        driver_version: dev.driver_version ?? gpu?.driver_version ?? null,
-        gpu_avg_util_pct: utilPct,
-        gpu_peak_util_pct: utilPct,
-        vram_peak_bytes: vramBytes,
-      });
+
+      confirmedGpuModel =
+        statusFetch.data?.run?.resolved_gpu_name ??
+        statusFetch.data?.gpu_reservation?.gpu_name ??
+        scopedDevices[0]?.name ??
+        runResource.execution_provenance?.resolved_execution?.gpu_model ??
+        runResource.execution_provenance?.gpu_model ??
+        (allocatedGpuUuid && confirmedGpuUuid === allocatedGpuUuid
+          ? (assignment?.allocated_gpu?.model ?? null)
+          : null) ??
+        null;
     }
 
     const vramPeakBytes: number | null =
-      typeof gpu?.vram_peak_bytes === "number" && Number.isFinite(gpu.vram_peak_bytes)
-        ? gpu.vram_peak_bytes
-        : typeof perf?.vram_peak_bytes === "number" && Number.isFinite(perf.vram_peak_bytes)
-          ? perf.vram_peak_bytes
-          : maxPointGpuMem !== null
-            ? maxPointGpuMem
-            : maxDeviceVramBytes !== null
-              ? maxDeviceVramBytes
-              : device === "cpu"
-                ? 0
-                : null;
+      device === "cpu"
+        ? 0
+        : typeof gpu?.vram_peak_bytes === "number" && Number.isFinite(gpu.vram_peak_bytes)
+          ? gpu.vram_peak_bytes
+          : typeof perf?.vram_peak_bytes === "number" && Number.isFinite(perf.vram_peak_bytes)
+            ? perf.vram_peak_bytes
+            : maxPointGpuMem !== null
+              ? maxPointGpuMem
+              : maxDeviceVramBytes;
 
     const cpuAvgPct: number | null =
       countPointCpuPct > 0
@@ -614,33 +714,24 @@ export class FullmagV2UiTargetObserverAdapter implements UiTargetObserverAdapter
             : null;
 
     const gpuAvgUtilPct: number | null =
-      typeof gpu?.gpu_avg_util_pct === "number" && Number.isFinite(gpu.gpu_avg_util_pct)
-        ? gpu.gpu_avg_util_pct
-        : countPointGpuPct > 0
-          ? Number((sumPointGpuPct / countPointGpuPct).toFixed(2))
-          : maxDeviceGpuUtil !== null
-            ? maxDeviceGpuUtil
-            : device === "gpu" && vramPeakBytes !== null
-              ? 0
-              : null;
+      device === "cpu"
+        ? null
+        : typeof gpu?.gpu_avg_util_pct === "number" && Number.isFinite(gpu.gpu_avg_util_pct)
+          ? gpu.gpu_avg_util_pct
+          : countPointGpuPct > 0
+            ? Number((sumPointGpuPct / countPointGpuPct).toFixed(2))
+            : maxDeviceGpuUtil !== null
+              ? maxDeviceGpuUtil
+              : vramPeakBytes !== null
+                ? 0
+                : null;
 
     const gpuPeakUtilPct: number | null =
-      typeof gpu?.gpu_peak_util_pct === "number" && Number.isFinite(gpu.gpu_peak_util_pct)
-        ? gpu.gpu_peak_util_pct
-        : maxPointGpuPct ?? maxDeviceGpuUtil ?? gpuAvgUtilPct;
-
-    const confirmedGpuUuid: string | null =
-      gpu?.resolved_gpu_uuid ??
-      runResource.execution_provenance?.resolved_execution?.gpu_uuid ??
-      runResource.execution_provenance?.resolved_gpu_uuid ??
-      gpu?.devices?.[0]?.uuid ??
-      null;
-
-    const confirmedGpuModel: string | null =
-      gpu?.devices?.[0]?.name ??
-      runResource.execution_provenance?.resolved_execution?.gpu_model ??
-      runResource.execution_provenance?.gpu_model ??
-      null;
+      device === "cpu"
+        ? null
+        : typeof gpu?.gpu_peak_util_pct === "number" && Number.isFinite(gpu.gpu_peak_util_pct)
+          ? gpu.gpu_peak_util_pct
+          : maxPointGpuPct ?? maxDeviceGpuUtil ?? gpuAvgUtilPct;
 
     const resolvedSolverSpec: ResolvedSolverSpec = {
       engine: "fullmag",
@@ -736,7 +827,10 @@ export class FullmagV2UiTargetObserverAdapter implements UiTargetObserverAdapter
       cpu_peak_pct: cpuPeakPct,
       ram_peak_bytes: ramPeakBytes,
       gpu_device_id: confirmedGpuUuid,
-      gpu_driver_version: gpu?.driver_version ?? gpu?.devices?.[0]?.driver_version ?? null,
+      gpu_driver_version:
+        device === "gpu"
+          ? (gpu?.driver_version ?? gpuDevicesSummary[0]?.driver_version ?? null)
+          : null,
       gpu_avg_util_pct: gpuAvgUtilPct,
       gpu_peak_util_pct: gpuPeakUtilPct,
       vram_peak_bytes: vramPeakBytes,

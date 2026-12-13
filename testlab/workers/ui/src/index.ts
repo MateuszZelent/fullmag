@@ -547,6 +547,7 @@ export class PlaywrightUiExecutor {
     let resolvedCommitSha: string | null = null;
     let resolvedCommitDate: string | null = null;
     let detectedBuildIdentity: BuildIdentitySnapshot | null = null;
+    let provisionedBackendApiUrl: string | null = null;
     let provisionedLabel: string | null = null;
     let provisionedCheckoutId: string | null = null;
     let ephemeralBackendContainer: string | null = null;
@@ -606,6 +607,9 @@ export class PlaywrightUiExecutor {
           stageKey: "checkout_build",
         });
         targetUrl = provisioned.targetUrl.replace(/\/+$/, "");
+        provisionedBackendApiUrl = provisioned.backendApiUrl
+          ? provisioned.backendApiUrl.replace(/\/+$/, "")
+          : null;
         resolvedCommitSha = provisioned.commitSha || null;
         resolvedCommitDate = provisioned.commitDate;
         provisionedCheckoutId = provisioned.checkoutId;
@@ -660,21 +664,30 @@ export class PlaywrightUiExecutor {
     });
     ctx.appendLog("readiness", `Sprawdzanie gotowości celu HTTP pod adresem ${targetUrl}...`, "system");
     const targetKey = assignment.environment?.target_key || assignment.manifest?.target || "";
+    const apiTargetUrl = provisionedBackendApiUrl ?? targetUrl;
     let scopeTracker: SessionScopeTracker | undefined;
     let attemptObserver: UiTargetObserverAdapter =
       this.explicitObserver ??
       selectUiTargetObserverAdapter({
         targetKey,
-        apiBaseUrl: targetUrl,
+        apiBaseUrl: apiTargetUrl,
         overrideTargetUrl: this.overrideTargetUrl,
       });
 
-    let appVersion = await attemptObserver.readApplicationVersion(targetUrl);
+    let appVersion =
+      (await attemptObserver.readApplicationVersion(apiTargetUrl)) ??
+      (apiTargetUrl !== targetUrl
+        ? await attemptObserver.readApplicationVersion(targetUrl)
+        : null);
     if (!appVersion && provisionedLabel) {
       // Allow a brief warmup window when Fullmag frontend/backend just came up.
       for (let attempt = 0; attempt < 15 && !appVersion && !ctx.signal.aborted; attempt += 1) {
         await new Promise((r) => setTimeout(r, 1000));
-        appVersion = await attemptObserver.readApplicationVersion(targetUrl);
+        appVersion =
+          (await attemptObserver.readApplicationVersion(apiTargetUrl)) ??
+          (apiTargetUrl !== targetUrl
+            ? await attemptObserver.readApplicationVersion(targetUrl)
+            : null);
       }
     }
     const effectiveSoftwareVersion = provisionedLabel
@@ -704,7 +717,7 @@ export class PlaywrightUiExecutor {
     }
 
     // Fetch live runtime build identity (`x-fullmag-build-identity` from /v2/platform/openapi.json)
-    detectedBuildIdentity = await ctx.fetchFullmagBuildIdentity(targetUrl);
+    detectedBuildIdentity = await ctx.fetchFullmagBuildIdentity(apiTargetUrl);
     if (detectedBuildIdentity?.git_commit && !resolvedCommitSha) {
       resolvedCommitSha = detectedBuildIdentity.git_commit;
     }
@@ -716,7 +729,7 @@ export class PlaywrightUiExecutor {
         !checkoutLabel.startsWith("valid-slot-");
       try {
         scopeTracker = await seedControlRoomSession({
-          apiBaseUrl: targetUrl,
+          apiBaseUrl: apiTargetUrl,
           attemptId: assignment.attempt_id,
           seed: assignment.manifest.ui_seed,
           packageDir: ctx.packageDir,
@@ -726,7 +739,7 @@ export class PlaywrightUiExecutor {
         });
         attemptObserver = selectUiTargetObserverAdapter({
           targetKey,
-          apiBaseUrl: targetUrl,
+          apiBaseUrl: apiTargetUrl,
           overrideTargetUrl: this.overrideTargetUrl,
           scopeTracker,
         });
@@ -749,7 +762,7 @@ export class PlaywrightUiExecutor {
     }
 
     if (attemptObserver instanceof FullmagV2UiTargetObserverAdapter) {
-      await attemptObserver.beforeScenario(targetUrl);
+      await attemptObserver.beforeScenario(apiTargetUrl);
     }
 
     ctx.appendLog(
@@ -881,7 +894,7 @@ export default class TestLabLiveReporter {
       TESTLAB_LIVE_ACTION_LOG_PATH: liveActionLogPath,
       TESTLAB_BROWSER_SESSION_ID: sessionId,
       TESTLAB_ATTEMPT_ID: assignment.attempt_id,
-      TESTLAB_TARGET_OBSERVER_URL: targetUrl,
+      TESTLAB_TARGET_OBSERVER_URL: apiTargetUrl,
       TESTLAB_WEBGL_PROFILE: webglProfile,
       TESTLAB_ASSERTION_TIMEOUT_MS: String(Math.min(15_000, assignment.timeout_s * 500)),
       ...(assignment.allocated_gpu?.model

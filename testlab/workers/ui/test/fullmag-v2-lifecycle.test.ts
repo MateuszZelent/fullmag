@@ -18,6 +18,7 @@ import {
   attestWebGlRenderer,
   awaitFiveGateReadiness,
   buildWebGlChromiumArgs,
+  createPlaywrightDomReadinessProbe,
 } from "../dist/readiness.js";
 import { FullmagV2UiTargetObserverAdapter } from "../dist/fullmag-v2-observer.js";
 import {
@@ -880,4 +881,448 @@ test("FullmagV2UiTargetObserverAdapter synthesizes GPU telemetry from real OpenA
     srv.close();
   }
 });
+
+test("Fix Round 1: python_script reads R3 binding from GET /v2/sessions/current/model/script (when /current has script:null) and sends gpu_selection.selector='required'", async () => {
+  const pkg = mkdtempSync(path.join(tmpdir(), "fmv-r1-py-"));
+  const scriptSource = "import fullmag as fm\nscene = fm.Scene(name='R1')\n";
+  writeFileSync(path.join(pkg, "seed.py"), scriptSource, "utf8");
+
+  let capturedCreateBody: Record<string, unknown> | null = null;
+  let capturedApplyBody: {
+    source: string;
+    consent: {
+      executed_by_user: boolean;
+      script_sha256: string;
+      script_binding_id: string;
+      binding_revision: number;
+    };
+  } | null = null;
+  let modelScriptScopeHeader: string | undefined;
+
+  const srv = http.createServer(async (req, res) => {
+    const rawBody = await readRequestBody(req);
+    if (req.method === "POST" && req.url === "/v2/sessions") {
+      capturedCreateBody = JSON.parse(rawBody) as Record<string, unknown>;
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify({ session_id: "sess_r1", name: "fmv-att_r1" }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions/current/status") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session: {
+            session_id: "sess_r1",
+            session_epoch: "1",
+            request_scope_epoch: "apiR1:1",
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions/current") {
+      // Real fullmag-api returns script: null on a freshly created scratch session
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          schema_version: "2.0.0",
+          session_id: "sess_r1",
+          name: "fmv-att_r1",
+          script: null,
+          current: true,
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions/current/model/script") {
+      modelScriptScopeHeader = req.headers["x-fullmag-session-scope"] as string | undefined;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          script_path: "",
+          source: "",
+          bytes: 0,
+          origin: "none",
+          script_binding_id: "bind-0123456789abcdef01234567",
+          binding_revision: 1,
+        }),
+      );
+      return;
+    }
+    if (req.method === "POST" && req.url === "/v2/sessions/current/model/script/apply") {
+      capturedApplyBody = JSON.parse(rawBody) as typeof capturedApplyBody;
+      if (
+        capturedApplyBody?.consent.script_binding_id !== "bind-0123456789abcdef01234567" ||
+        capturedApplyBody?.consent.binding_revision !== 1
+      ) {
+        res.writeHead(409, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: "script_binding_changed" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ scene_revision: 1, script_revision: 1 }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const addr = srv.address();
+  const apiBaseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+  try {
+    await seedControlRoomSession({
+      apiBaseUrl,
+      attemptId: "att_r1",
+      seed: { kind: "python_script", script_path: "seed.py" },
+      packageDir: pkg,
+      isActiveUserWorktree: false,
+      laneSpec: {
+        engine: "fullmag",
+        discretization: "fem",
+        device: "gpu",
+        precision: "double",
+      },
+      allocatedGpuUuid: "GPU-11112222-3333-4444-5555-666677778888",
+    });
+
+    assert.equal(
+      modelScriptScopeHeader,
+      "session=sess_r1&epoch=1&request_scope_epoch=apiR1%3A1",
+    );
+    assert.deepEqual(capturedCreateBody?.gpu_selection, {
+      selector: "required",
+      device_uuids: ["GPU-11112222-3333-4444-5555-666677778888"],
+    });
+    assert.equal(
+      capturedApplyBody?.consent.script_binding_id,
+      "bind-0123456789abcdef01234567",
+    );
+    assert.equal(capturedApplyBody?.consent.binding_revision, 1);
+  } finally {
+    rmSync(pkg, { recursive: true, force: true });
+    srv.close();
+  }
+});
+
+test("Fix Round 1: root-level x-fullmag-build-identity in /v2/platform/openapi.json, empty_workspace multi-slot non-current user session guard, and 3D canvas selector priority", async () => {
+  const rootCommit = "1234567890abcdef1234567890abcdef12345678";
+  const deletedSessionIds: string[] = [];
+  const srv = http.createServer((req, res) => {
+    if (req.url === "/v2/platform/health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "ok" }));
+      return;
+    }
+    if (req.url === "/v2/platform/openapi.json") {
+      // Real fullmag-api places x-fullmag-build-identity at document root (openapi_v2.rs:1504)
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          openapi: "3.1.0",
+          info: { title: "Fullmag API", version: "2.0.0" },
+          "x-fullmag-build-identity": {
+            built_at_utc: "2026-12-13T14:00:00Z",
+            git_commit: rootCommit,
+            worktree_state: "clean",
+            source_snapshot_sha256: null,
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions/current") {
+      // Current session is disposable fmv-*, while a second background slot holds user work
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session_id: "sess_disp",
+          name: "fmv-old",
+          current: true,
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions/current/status") {
+      res.writeHead(404).end();
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          schema_version: "2.0.0",
+          sessions: [
+            { session_id: "sess_disp", name: "fmv-old", current: true },
+            { session_id: "sess_bg_user", name: "User Slot 2 Research", current: false },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.method === "DELETE" && req.url?.startsWith("/v2/sessions/")) {
+      deletedSessionIds.push(req.url.split("/").pop() ?? "");
+      res.writeHead(204).end();
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const addr = srv.address();
+  const apiBaseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+  const pkg = mkdtempSync(path.join(tmpdir(), "fmv-r1-root-"));
+  try {
+    const tracker = new SessionScopeTracker(apiBaseUrl);
+    const readiness = await awaitFiveGateReadiness({
+      apiBaseUrl,
+      scopeTracker: tracker,
+      webglProfile: "swiftshader",
+      requestedCommitSha: rootCommit,
+      expectNoSession: true,
+    });
+    assert.equal(readiness.gitCommit, rootCommit);
+
+    const observer = new FullmagV2UiTargetObserverAdapter({ apiBaseUrl });
+    const version = await observer.readApplicationVersion(apiBaseUrl);
+    assert.equal(version, `fullmag@${rootCommit.slice(0, 12)}`);
+
+    // Non-current user session in multi-slot /v2/sessions must block empty_workspace without deleting anything!
+    await assert.rejects(
+      () =>
+        seedControlRoomSession({
+          apiBaseUrl,
+          attemptId: "att_multi",
+          seed: { kind: "empty_workspace" },
+          packageDir: pkg,
+          isActiveUserWorktree: true,
+          allowDisposableReplace: false,
+        }),
+      /ACTIVE_USER_SESSION_PROTECTED/,
+    );
+    assert.deepEqual(deletedSessionIds, []);
+
+    // Playwright DOM probe prefers [data-testid="viewport-3d"] canvas over an earlier 2D ECharts canvas
+    const queriedSelectors: string[] = [];
+    const fakePage = {
+      async evaluate<R>(fn: () => R): Promise<R> {
+        const prevDoc = (globalThis as Record<string, unknown>).document;
+        (globalThis as Record<string, unknown>).document = {
+          querySelector(sel: string) {
+            queriedSelectors.push(sel);
+            if (sel === '[data-testid="viewport-3d"] canvas') {
+              return {
+                getContext(kind: string) {
+                  if (kind !== "webgl2") return null;
+                  return {
+                    RENDERER: 0x1f01,
+                    drawingBufferWidth: 1440,
+                    drawingBufferHeight: 900,
+                    isContextLost: () => false,
+                    getExtension: () => ({ UNMASKED_RENDERER_WEBGL: 0x9246 }),
+                    getParameter: () => "ANGLE (Google, SwiftShader Device)",
+                  };
+                },
+              };
+            }
+            // Earlier 2D ECharts canvas returns null for webgl2!
+            return {
+              getContext: () => null,
+            };
+          },
+        };
+        try {
+          return await fn();
+        } finally {
+          (globalThis as Record<string, unknown>).document = prevDoc;
+        }
+      },
+    };
+    const domProbe = createPlaywrightDomReadinessProbe(fakePage);
+    const glHealth = await domProbe.readWebGlHealth();
+    assert.equal(glHealth?.hasContext, true);
+    assert.equal(glHealth?.renderer, "ANGLE (Google, SwiftShader Device)");
+    assert.equal(queriedSelectors[0], '[data-testid="viewport-3d"] canvas');
+  } finally {
+    rmSync(pkg, { recursive: true, force: true });
+    srv.close();
+  }
+});
+
+test("Fix Round 1: FullmagV2UiTargetObserverAdapter ignores pre-existing Stage 0 baselineRunIds, keeps CPU runs free of GPU 0 pollution, and attributes multi-GPU runs via LiveStatus", async () => {
+  let currentRunId = "run_stage0_seeded";
+  let currentDevice: "cpu" | "gpu" = "cpu";
+
+  const srv = http.createServer((req, res) => {
+    if (req.url === "/v2/sessions/current") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ session_id: "sess_host", current: true }));
+      return;
+    }
+    if (req.url === "/v2/sessions/current/status") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session: {
+            session_id: "sess_host",
+            session_epoch: "2",
+            request_scope_epoch: "instM:2",
+          },
+          run: {
+            run_id: currentRunId,
+            status: "completed",
+            ...(currentDevice === "gpu"
+              ? {
+                  resolved_gpu_uuid: "GPU-card-1",
+                  resolved_gpu_name: "NVIDIA RTX A6000",
+                }
+              : {}),
+          },
+          ...(currentDevice === "gpu"
+            ? {
+                gpu_reservation: {
+                  allocation_mode: "exclusive",
+                  gpu_uuid: "GPU-card-1",
+                  gpu_name: "NVIDIA RTX A6000",
+                },
+              }
+            : {}),
+        }),
+      );
+      return;
+    }
+    if (
+      req.url === "/v2/sessions/current/simulation/runs/current" ||
+      req.url === `/v2/sessions/current/simulation/runs/${currentRunId}`
+    ) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session_id: "sess_host",
+          run_id: currentRunId,
+          status: "completed",
+          requested_backend: "fem",
+          requested_device: currentDevice,
+          requested_precision: "double",
+          resolved_backend: "fem",
+          resolved_device: currentDevice,
+          resolved_precision: "double",
+          solver_time_seconds: 0.5,
+        }),
+      );
+      return;
+    }
+    if (req.url === "/v2/sessions/current/diagnostics/performance") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          elapsed_monotonic_ns: 500_000_000,
+          points: [{ elapsed_monotonic_ns: 500_000_000, rss_bytes: 200_000_000 }],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/v2/sessions/current/diagnostics/gpu") {
+      // Multi-GPU host always reports 2 physical GPUs with non-zero VRAM even during CPU runs!
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          status: "ok",
+          sample_time_unix_ms: Date.now(),
+          devices: [
+            {
+              index: 0,
+              uuid: "GPU-card-0",
+              name: "NVIDIA RTX 3090",
+              memory_used_mb: 1024,
+              memory_total_mb: 24576,
+              utilization_gpu_percent: 12,
+            },
+            {
+              index: 1,
+              uuid: "GPU-card-1",
+              name: "NVIDIA RTX A6000",
+              memory_used_mb: 2048,
+              memory_total_mb: 49152,
+              utilization_gpu_percent: 91,
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/v2/sessions/current/diagnostics/cpu") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          status: "ok",
+          process_rss_mb: 200,
+          process_cpu_percent: 100,
+          utilization_cpu_percent: 25,
+        }),
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const addr = srv.address();
+  const apiBaseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+  try {
+    const tracker = new SessionScopeTracker(apiBaseUrl);
+    const observer = new FullmagV2UiTargetObserverAdapter({
+      apiBaseUrl,
+      scopeTracker: tracker,
+    });
+    await observer.beforeScenario(apiBaseUrl);
+
+    // 1. Pre-existing Stage 0 run_stage0_seeded must NOT be reported as newly executed
+    const unstartedLink = await observer.resolveSolverExecutionLink({
+      attempt_id: "att_base",
+      requested_profile: "fem_cpu",
+      timeout_s: 10,
+      ui_scope: "interface_and_solver",
+      environment: { target_url: apiBaseUrl, target_key: "fullmag-control-room" },
+    } as unknown as Parameters<FullmagV2UiTargetObserverAdapter["resolveSolverExecutionLink"]>[0]);
+    assert.equal(unstartedLink.targetExecutionId, null);
+    assert.equal(unstartedLink.status, "not_found");
+
+    // 2. New CPU run on a multi-GPU host must NOT inherit GPU-card-0 identity or VRAM
+    currentRunId = "run_cpu_new";
+    currentDevice = "cpu";
+    const cpuLink = await observer.resolveSolverExecutionLink({
+      attempt_id: "att_cpu",
+      requested_profile: "fem_cpu",
+      timeout_s: 10,
+      ui_scope: "interface_and_solver",
+      environment: { target_url: apiBaseUrl, target_key: "fullmag-control-room" },
+    } as unknown as Parameters<FullmagV2UiTargetObserverAdapter["resolveSolverExecutionLink"]>[0]);
+    assert.equal(cpuLink.targetExecutionId, "sess_host:run_cpu_new");
+    assert.equal(cpuLink.confirmedGpuUuid, null);
+    assert.equal(cpuLink.confirmedGpuModel, null);
+    assert.equal(cpuLink.resolvedSolverSpec?.gpu_uuid, null);
+    assert.equal(cpuLink.telemetrySummary?.vram_peak_bytes, 0);
+    assert.equal(cpuLink.telemetrySummary?.gpu_device_id, null);
+
+    // 3. New GPU run on multi-GPU host attributes GPU-card-1 (from LiveStatus), NOT devices[0]
+    currentRunId = "run_gpu_card1";
+    currentDevice = "gpu";
+    const gpuLink = await observer.resolveSolverExecutionLink({
+      attempt_id: "att_gpu1",
+      requested_profile: "fem_gpu",
+      timeout_s: 10,
+      ui_scope: "interface_and_solver",
+      allocated_gpu: { node_id: "node1", uuid: "GPU-card-1", model: "NVIDIA RTX A6000" },
+      environment: { target_url: apiBaseUrl, target_key: "fullmag-control-room" },
+    } as unknown as Parameters<FullmagV2UiTargetObserverAdapter["resolveSolverExecutionLink"]>[0]);
+    assert.equal(gpuLink.targetExecutionId, "sess_host:run_gpu_card1");
+    assert.equal(gpuLink.confirmedGpuUuid, "GPU-card-1");
+    assert.equal(gpuLink.confirmedGpuModel, "NVIDIA RTX A6000");
+    assert.equal(gpuLink.telemetrySummary?.vram_peak_bytes, 2048 * 1024 * 1024);
+    assert.equal(gpuLink.telemetrySummary?.gpu_avg_util_pct, 91);
+  } finally {
+    srv.close();
+  }
+});
+
 

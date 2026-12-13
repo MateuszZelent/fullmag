@@ -225,7 +225,7 @@ function resolveSessionCreatePayload(
   };
   if (device === "gpu" && allocatedGpuUuid && allocatedGpuUuid.trim().length > 0) {
     payload.gpu_selection = {
-      mode: "explicit",
+      selector: "required",
       device_uuids: [allocatedGpuUuid.trim()],
     };
   }
@@ -385,9 +385,21 @@ export async function seedControlRoomSession(
     }
     const listText = await listRes.text();
     const listBody = listText
-      ? (JSON.parse(listText) as { sessions?: ReadonlyArray<{ session_id?: unknown }> })
+      ? (JSON.parse(listText) as {
+          sessions?: ReadonlyArray<Record<string, unknown>>;
+        })
       : null;
     const sessions = Array.isArray(listBody?.sessions) ? listBody.sessions : [];
+    if (options.isActiveUserWorktree && options.allowDisposableReplace !== true) {
+      for (const sess of sessions) {
+        if (sess && typeof sess === "object" && !isDisposableFmvSession(sess)) {
+          const label = String(sess.name ?? sess.session_id ?? "unknown");
+          throw new Error(
+            `ACTIVE_USER_SESSION_PROTECTED: refusing to delete non-fmv user session '${label}' on developer worktree without allowDisposableReplace=true.`,
+          );
+        }
+      }
+    }
     for (const sess of sessions) {
       if (typeof sess?.session_id === "string" && sess.session_id.trim().length > 0) {
         const delRes = await fetch(
@@ -453,32 +465,67 @@ export async function seedControlRoomSession(
 
     let scriptBindingId = "session_script";
     let bindingRevision = 0;
-    const currentRes = await fetch(`${base}/v2/sessions/current`, {
+    const modelScriptRes = await fetch(`${base}/v2/sessions/current/model/script`, {
       method: "GET",
-      headers: baseHeaders,
+      headers: {
+        ...baseHeaders,
+        "x-fullmag-session-scope": formatSessionScopeHeader(pin),
+      },
     });
-    if (currentRes.ok) {
-      const currentText = await currentRes.text();
-      const currentBody = currentText
-        ? (JSON.parse(currentText) as {
-            script?: {
-              script_binding_id?: unknown;
-              binding_id?: unknown;
-              binding_revision?: unknown;
-            };
+    if (modelScriptRes.ok) {
+      const modelScriptText = await modelScriptRes.text();
+      const modelScriptBody = modelScriptText
+        ? (JSON.parse(modelScriptText) as {
+            script_binding_id?: unknown;
+            binding_id?: unknown;
+            binding_revision?: unknown;
           })
         : null;
       const rawBindingId =
-        currentBody?.script?.script_binding_id ?? currentBody?.script?.binding_id;
+        modelScriptBody?.script_binding_id ?? modelScriptBody?.binding_id;
       if (typeof rawBindingId === "string" && rawBindingId.trim().length > 0) {
         scriptBindingId = rawBindingId.trim();
       }
       if (
-        typeof currentBody?.script?.binding_revision === "number" &&
-        Number.isFinite(currentBody.script.binding_revision)
+        typeof modelScriptBody?.binding_revision === "number" &&
+        Number.isFinite(modelScriptBody.binding_revision)
       ) {
-        bindingRevision = currentBody.script.binding_revision;
+        bindingRevision = modelScriptBody.binding_revision;
       }
+    } else if (modelScriptRes.status === 404) {
+      // Minimal mock fallback when /v2/sessions/current/model/script is not stubbed
+      const currentRes = await fetch(`${base}/v2/sessions/current`, {
+        method: "GET",
+        headers: baseHeaders,
+      });
+      if (currentRes.ok) {
+        const currentText = await currentRes.text();
+        const currentBody = currentText
+          ? (JSON.parse(currentText) as {
+              script?: {
+                script_binding_id?: unknown;
+                binding_id?: unknown;
+                binding_revision?: unknown;
+              } | null;
+            })
+          : null;
+        const rawBindingId =
+          currentBody?.script?.script_binding_id ?? currentBody?.script?.binding_id;
+        if (typeof rawBindingId === "string" && rawBindingId.trim().length > 0) {
+          scriptBindingId = rawBindingId.trim();
+        }
+        if (
+          typeof currentBody?.script?.binding_revision === "number" &&
+          Number.isFinite(currentBody.script.binding_revision)
+        ) {
+          bindingRevision = currentBody.script.binding_revision;
+        }
+      }
+    } else {
+      const detail = await modelScriptRes.text().catch(() => "");
+      throw new Error(
+        `Failed to query /v2/sessions/current/model/script for R3 script binding identity (HTTP ${modelScriptRes.status}): ${detail.slice(0, 240)}`,
+      );
     }
 
     const applyHeaders: Record<string, string> = {
