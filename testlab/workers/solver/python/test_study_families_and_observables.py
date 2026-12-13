@@ -938,11 +938,12 @@ class StudyFamiliesAndObservablesTests(unittest.TestCase):
     def test_fullmag_bin_non_time_eigenmodes_stage_runs_without_default_until_or_scalars_csv(self) -> None:
         fake_bin = self.root / "fake-fullmag-bin-eigen"
         this_dir = str(Path(__file__).resolve().parent)
+        repo_root = str(Path(__file__).resolve().parents[4])
         fake_bin.write_text(
             f"#!{sys.executable}\n"
             "import hashlib, json, runpy, sys\n"
             "from pathlib import Path\n"
-            f"sys.path.insert(0, {this_dir!r})\n"
+            f"sys.path[:0] = [{this_dir!r}, {repo_root!r}]\n"
             "runner_py = Path(sys.argv[1])\n"
             "out_idx = sys.argv.index('--output-dir') + 1\n"
             "out_dir = Path(sys.argv[out_idx]).resolve()\n"
@@ -1266,6 +1267,577 @@ class StudyFamiliesAndObservablesTests(unittest.TestCase):
         self.assertEqual(ts_exec["fidelity_status"], "verified")
         # |1.000004e-18 - 1.0e-18| / |-3.0e-18 - 1.0e-18| = 4e-24 / 4e-18 = 1e-6
         self.assertAlmostEqual(ts_obs["energy_ratio_R"], 1.0e-6, places=12)
+
+    def test_real_runner_spectral_schemas_dispersive_nep_fmr_nonlinear_orbit_frc_and_floquet(self) -> None:
+        # 1. DispersiveNep -> dispersive_nep/spectrum.json
+        nep_prob = make_dummy_dsl_problem("DispersiveNep")
+
+        class RealNepSim:
+            def __init__(self, _: object) -> None:
+                pass
+
+            def run(self, *, until: float, output_dir: str) -> SimpleNamespace:
+                assert until == 0.0
+                out = Path(output_dir).resolve()
+                _write_native_stage_boilerplate(out, run_id="run-real-nep", study_kind="DispersiveNep")
+                (out / "dispersive_nep").mkdir(parents=True, exist_ok=True)
+                (out / "dispersive_nep" / "spectrum.json").write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "fullmag.dispersive_nep.v1",
+                            "state": "completed",
+                            "modes": [
+                                {
+                                    "mode_index": 0,
+                                    "frequency_hz": 14.2e9,
+                                    "omega_rad_s": [2.0 * math.pi * 14.2e9, 1.5e7],
+                                    "decay_rate_per_s": 1.5e7,
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return SimpleNamespace(status="completed", output_dir=str(out), steps=[])
+
+        nep_out = self.root / "real_nep_out"
+        with patch.dict(os.environ, {}, clear=True):
+            harness.execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=RealNepSim),
+                captured_stages=[SimpleNamespace(stage_id="nep_s", problem=nep_prob, default_until_seconds=None)],
+                workspace_problem=None,
+                script_globals={},
+                out_dir=nep_out,
+                spec={"discretization": "fem", "device": "cpu", "precision": "double"},
+            )
+        nep_obs = json.loads((nep_out / "observables.json").read_text(encoding="utf-8"))
+        self.assertEqual(nep_obs["spectrum_mode_count"], 1)
+        self.assertAlmostEqual(nep_obs["fundamental_frequency_ghz"], 14.2, places=12)
+
+        # 2. FrequencyResponse -> absorbed_power_density and array response_amplitude
+        for sub_name, pts_payload, expected_ghz in (
+            (
+                "absorbed_power_density",
+                [
+                    {"frequency_index": 0, "frequency_hz": 7.0e9, "absorbed_power_density": 0.05, "max_response_amplitude": 0.01},
+                    {"frequency_index": 1, "frequency_hz": 9.6e9, "absorbed_power_density": 18.4, "max_response_amplitude": 0.35},
+                    {"frequency_index": 2, "frequency_hz": 12.0e9, "absorbed_power_density": 0.08, "max_response_amplitude": 0.02},
+                ],
+                9.6,
+            ),
+            (
+                "response_amplitude_list",
+                [
+                    {"frequency_index": 0, "frequency_hz": 7.0e9, "response_amplitude": [0.01, 0.02]},
+                    {"frequency_index": 1, "frequency_hz": 10.1e9, "response_amplitude": [0.45, 0.92]},
+                ],
+                10.1,
+            ),
+        ):
+            with self.subTest(fmr_schema=sub_name):
+                fmr_prob = make_dummy_dsl_problem("FrequencyResponse")
+
+                class RealFmrSim:
+                    def __init__(self, _: object) -> None:
+                        pass
+
+                    def run(self, *, until: float, output_dir: str) -> SimpleNamespace:
+                        out = Path(output_dir).resolve()
+                        _write_native_stage_boilerplate(out, run_id=f"run-fmr-{sub_name}", study_kind="FrequencyResponse")
+                        (out / "response").mkdir(parents=True, exist_ok=True)
+                        (out / "response" / "magnetic_response_sweep.v2.json").write_text(
+                            json.dumps({"schema_version": "magnetic_response_sweep.v2", "points": pts_payload}),
+                            encoding="utf-8",
+                        )
+                        return SimpleNamespace(status="completed", output_dir=str(out), steps=[])
+
+                fmr_out = self.root / f"real_fmr_{sub_name}"
+                with patch.dict(os.environ, {}, clear=True):
+                    harness.execute_captured_study(
+                        fm_module=SimpleNamespace(Simulation=RealFmrSim),
+                        captured_stages=[SimpleNamespace(stage_id="fmr_s", problem=fmr_prob, default_until_seconds=None)],
+                        workspace_problem=None,
+                        script_globals={},
+                        out_dir=fmr_out,
+                        spec={"discretization": "fem", "device": "cpu", "precision": "double"},
+                    )
+                fmr_obs = json.loads((fmr_out / "observables.json").read_text(encoding="utf-8"))
+                self.assertAlmostEqual(fmr_obs["fundamental_frequency_ghz"], expected_ghz, places=12)
+
+        # 3a. NonlinearDispersion waveguide orbit -> nonlinear_orbit.zarr/stages/stage_0000_orbit/manifest.json
+        orb_prob = make_dummy_dsl_problem("NonlinearDispersion")
+
+        class RealWaveguideOrbitSim:
+            def __init__(self, _: object) -> None:
+                pass
+
+            def run(self, *, until: float, output_dir: str) -> SimpleNamespace:
+                out = Path(output_dir).resolve()
+                _write_native_stage_boilerplate(out, run_id="run-wg-orb", study_kind="NonlinearDispersion")
+                st_dir = out / "nonlinear_orbit.zarr" / "stages" / "stage_0000_orbit"
+                st_dir.mkdir(parents=True, exist_ok=True)
+                (st_dir / "manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "fullmag.stage_autosave.v1",
+                            "target": "nonlinear_orbit",
+                            "provenance": {
+                                "angular_frequency_rad_s": 2.0 * math.pi * 11.25e9,
+                                "action_j_s_per_m": 3.4e-25,
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return SimpleNamespace(status="completed", output_dir=str(out), steps=[])
+
+        orb_out = self.root / "real_wg_orb"
+        with patch.dict(os.environ, {}, clear=True):
+            harness.execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=RealWaveguideOrbitSim),
+                captured_stages=[SimpleNamespace(stage_id="orb_s", problem=orb_prob, default_until_seconds=None)],
+                workspace_problem=None,
+                script_globals={},
+                out_dir=orb_out,
+                spec={"discretization": "fem", "device": "cpu", "precision": "double"},
+            )
+        orb_obs = json.loads((orb_out / "observables.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(orb_obs["fundamental_frequency_ghz"], 11.25, places=12)
+        self.assertAlmostEqual(orb_obs["orbit_action_j_s_per_m"], 3.4e-25, places=32)
+
+        # 3b. NonlinearDispersion driven FRC -> nonlinear_frc.zarr/.zattrs + points.jsonl
+        frc_prob = make_dummy_dsl_problem("NonlinearDispersion")
+
+        class RealDrivenFrcSim:
+            def __init__(self, _: object) -> None:
+                pass
+
+            def run(self, *, until: float, output_dir: str) -> SimpleNamespace:
+                out = Path(output_dir).resolve()
+                _write_native_stage_boilerplate(out, run_id="run-frc-1", study_kind="NonlinearDispersion")
+                frc_dir = out / "nonlinear_frc.zarr"
+                frc_dir.mkdir(parents=True, exist_ok=True)
+                (frc_dir / ".zattrs").write_text(
+                    json.dumps(
+                        {"provenance": {"schema_version": "fullmag.nonlinear_spin_wave_orbit.v1", "regime": "driven_frc"}}
+                    ),
+                    encoding="utf-8",
+                )
+                rows = [
+                    {"index": 0, "angular_frequency_rad_s": 2.0 * math.pi * 9.8e9, "frequency_hz": 9.8e9, "fundamental_rms": 0.04},
+                    {"index": 1, "angular_frequency_rad_s": 2.0 * math.pi * 10.8e9, "frequency_hz": 10.8e9, "fundamental_rms": 0.31},
+                    {"index": 2, "angular_frequency_rad_s": 2.0 * math.pi * 11.4e9, "frequency_hz": 11.4e9, "fundamental_rms": 0.09},
+                ]
+                (frc_dir / "points.jsonl").write_text(
+                    "\n".join(json.dumps(r) for r in rows) + "\n",
+                    encoding="utf-8",
+                )
+                return SimpleNamespace(status="completed", output_dir=str(out), steps=[])
+
+        frc_out = self.root / "real_frc_out"
+        with patch.dict(os.environ, {}, clear=True):
+            harness.execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=RealDrivenFrcSim),
+                captured_stages=[SimpleNamespace(stage_id="frc_s", problem=frc_prob, default_until_seconds=None)],
+                workspace_problem=None,
+                script_globals={},
+                out_dir=frc_out,
+                spec={"discretization": "fem", "device": "cpu", "precision": "double"},
+            )
+        frc_obs = json.loads((frc_out / "observables.json").read_text(encoding="utf-8"))
+        frc_spec = json.loads((frc_out / "spectrum.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(frc_spec["frequencies_ghz"]), 3)
+        self.assertAlmostEqual(frc_obs["fundamental_frequency_ghz"], 10.8, places=12)
+
+        # 4. FloquetStability -> pump_angular_frequency_rad_s + analysis.multipliers
+        fl_prob = make_dummy_dsl_problem("FloquetStability")
+
+        class RealFloquetSim:
+            def __init__(self, _: object) -> None:
+                pass
+
+            def run(self, *, until: float, output_dir: str) -> SimpleNamespace:
+                out = Path(output_dir).resolve()
+                _write_native_stage_boilerplate(out, run_id="run-real-floquet", study_kind="FloquetStability")
+                (out / "manifest.json").write_text(
+                    json.dumps({"schema_version": "fullmag.floquet_stability.v1", "state": "completed"}),
+                    encoding="utf-8",
+                )
+                row = {
+                    "source_point_index": 0,
+                    "pump_angular_frequency_rad_s": 2.0 * math.pi * 6.5e9,
+                    "modulation_q_rad_per_m": [1.0e7, 0.0, 0.0],
+                    "analysis": {
+                        "multipliers": [[0.6, 0.8], [-1.03, 0.04]],
+                        "exponents_per_s": [[0.0, 1.0e9], [2.1e7, 2.04e10]],
+                        "max_growth_per_s": 2.1e7,
+                        "leading_exponent_sign": "positive",
+                    },
+                }
+                (out / "spectra.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+                return SimpleNamespace(status="completed", output_dir=str(out), steps=[])
+
+        fl_out = self.root / "real_floquet_out"
+        with patch.dict(os.environ, {}, clear=True):
+            harness.execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=RealFloquetSim),
+                captured_stages=[SimpleNamespace(stage_id="fl_s", problem=fl_prob, default_until_seconds=None)],
+                workspace_problem=None,
+                script_globals={},
+                out_dir=fl_out,
+                spec={"discretization": "fem", "device": "cpu", "precision": "double"},
+            )
+        fl_obs = json.loads((fl_out / "observables.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(fl_obs["fundamental_frequency_ghz"], 6.5, places=12)
+        self.assertAlmostEqual(fl_obs["floquet_max_multiplier_modulus"], math.hypot(-1.03, 0.04), places=12)
+        self.assertAlmostEqual(fl_obs["floquet_max_growth_per_s"], 2.1e7, places=6)
+
+    def test_yaml_mumax3_parity_scanner_ignores_baseline_mx_final_when_actual_uses_volume_weighted(self) -> None:
+        for style, yaml_body in (
+            (
+                "inline_flow",
+                "schema_version: testlab/v1\n"
+                "scenario_id: valid-vol-inline\n"
+                "assertions:\n"
+                "  - assertion_id: valid_mx_vol\n"
+                "    kind: parity.close\n"
+                "    actual: { artifact: observables.json, field: mx_volume_weighted }\n"
+                "    baseline: { source: oracle_mumax3, field: mx_final }\n",
+            ),
+            (
+                "block_indented",
+                "schema_version: testlab/v1\n"
+                "scenario_id: valid-vol-block\n"
+                "assertions:\n"
+                "  - assertion_id: valid_mx_vol\n"
+                "    kind: parity.close\n"
+                "    tags:\n"
+                "      - heterogeneous\n"
+                "      - mumax3\n"
+                "    actual:\n"
+                "      artifact: observables.json\n"
+                "      field: mx_volume_weighted\n"
+                "    baseline:\n"
+                "      source: oracle_mumax3\n"
+                "      field: mx_final\n",
+            ),
+        ):
+            with self.subTest(yaml_style=style):
+                pkg_dir = self.root / f"pkg_yaml_{style}"
+                pkg_dir.mkdir(parents=True)
+                (pkg_dir / "scenario.yaml").write_text(yaml_body, encoding="utf-8")
+
+                class ValidHeteroSim:
+                    def __init__(self, _: object) -> None:
+                        pass
+
+                    def run(self, *, until: float, output_dir: str) -> SimpleNamespace:
+                        out = Path(output_dir).resolve()
+                        bplan = {
+                            "kind": "fdm",
+                            "cell_size": [2e-9, 2e-9, 1e-9],
+                            "enable_exchange": False,
+                            "material": {"saturation_magnetisation": 500e3, "ms_field": [500e3, 1500e3]},
+                        }
+                        _write_native_stage_boilerplate(
+                            out, run_id=f"run-valid-yaml-{style}", backend="fdm", study_kind="TimeEvolution", backend_plan=bplan
+                        )
+                        return SimpleNamespace(
+                            status="completed",
+                            output_dir=str(out),
+                            steps=[{"step": 1, "time": until, "mx": -0.5, "my": 0.0, "mz": 0.0, "e_total": -1e-19}],
+                            final_magnetization=[(1.0, 0.0, 0.0), (-1.0, 0.0, 0.0)],
+                        )
+
+                out_dir = self.root / f"valid_yaml_out_{style}"
+                with patch.dict(os.environ, {"TESTLAB_PACKAGE_DIR": str(pkg_dir)}, clear=True):
+                    exec_path = harness.execute_captured_study(
+                        fm_module=SimpleNamespace(Simulation=ValidHeteroSim),
+                        captured_stages=[
+                            SimpleNamespace(stage_id="s1", problem=make_dummy_dsl_problem("TimeEvolution"), default_until_seconds=1e-12)
+                        ],
+                        workspace_problem=None,
+                        script_globals={},
+                        out_dir=out_dir,
+                        spec={"discretization": "fdm", "device": "cpu", "precision": "double"},
+                    )
+                exec_doc = json.loads(exec_path.read_text(encoding="utf-8"))
+                self.assertNotIn(
+                    "HETEROGENEOUS_MS_AVERAGING_AMBIGUITY",
+                    [c["check_id"] for c in exec_doc["fidelity_checks"]],
+                )
+
+    def test_fdm_multilayer_real_plan_ir_native_grid_and_active_mask_and_pyramid5_quadrature(self) -> None:
+        # Part 1: Real FdmMultilayerPlanIR with native_grid: [nx, ny, nz] and native_active_mask
+        ml_prob = make_dummy_dsl_problem("TimeEvolution")
+
+        class RealMultilayerSim:
+            def __init__(self, _: object) -> None:
+                pass
+
+            def run(self, *, until: float, output_dir: str) -> SimpleNamespace:
+                out = Path(output_dir).resolve()
+                c_vol = 2.0e-9 * 2.0e-9 * 1.0e-9  # 4e-27 m^3
+                _ = c_vol
+                bplan = {
+                    "kind": "fdm_multilayer",
+                    "enable_exchange": False,
+                    "layers": [
+                        {
+                            "layer_id": "free",
+                            "object_id": "obj_free",
+                            "native_grid": [2, 1, 1],
+                            "native_cell_size": [2.0e-9, 2.0e-9, 1.0e-9],
+                            "native_active_mask": [True, False],
+                            "material": {"saturation_magnetisation": 500e3, "damping": 0.0, "exchange_stiffness": 0.0},
+                        },
+                        {
+                            "layer_id": "pinned",
+                            "object_id": "obj_pinned",
+                            "native_grid": [2, 1, 1],
+                            "native_cell_size": [2.0e-9, 2.0e-9, 1.0e-9],
+                            "native_active_mask": [True, True],
+                            "material": {"saturation_magnetisation": 1500e3, "damping": 0.0, "exchange_stiffness": 0.0},
+                        },
+                    ],
+                }
+                _write_native_stage_boilerplate(
+                    out, run_id="run-ml-het-1", backend="fdm", study_kind="TimeEvolution", backend_plan=bplan
+                )
+                return SimpleNamespace(
+                    status="completed",
+                    output_dir=str(out),
+                    steps=[
+                        {"step": 0, "time": 0.0, "e_total": 0.0},
+                        {"step": 5, "time": until, "e_total": 0.0},
+                    ],
+                    # Layer 0: cell 0 active (+1,0,0), cell 1 inactive (0,0,0)
+                    # Layer 1: cells 0,1 active (-1,0,0), (-1,0,0)
+                    final_magnetization=[
+                        (1.0, 0.0, 0.0),
+                        (0.0, 0.0, 0.0),
+                        (-1.0, 0.0, 0.0),
+                        (-1.0, 0.0, 0.0),
+                    ],
+                )
+
+        ml_out = self.root / "ml_real_out"
+        with patch.dict(os.environ, {}, clear=True):
+            harness.execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=RealMultilayerSim),
+                captured_stages=[SimpleNamespace(stage_id="ml_s", problem=ml_prob, default_until_seconds=1e-11)],
+                workspace_problem=None,
+                script_globals={},
+                out_dir=ml_out,
+                spec={"discretization": "fdm_multilayer", "device": "cpu", "precision": "double"},
+            )
+        ml_obs = json.loads((ml_out / "observables.json").read_text(encoding="utf-8"))
+        # 1 active cell at +1 (Ms=500e3) and 2 active cells at -1 (Ms=1500e3):
+        # Volume avg = (1 - 2) / 3 = -1/3; Moment avg = (500 - 3000) / 3500 = -5/7
+        self.assertAlmostEqual(ml_obs["mx_volume_weighted"], -1.0 / 3.0, places=12)
+        self.assertAlmostEqual(ml_obs["mx_moment_weighted"], -5.0 / 7.0, places=12)
+        expected_scale = 0.5 * (4.0 * math.pi * 1.0e-7) * (1500e3 ** 2) * (3.0 * 4.0e-27)
+        self.assertAlmostEqual(ml_obs["energy_scale_j"], expected_scale, delta=1e-33)
+
+        # Part 2: Pyramid5 FEM exact nodal quadrature weights (3/16, 3/16, 3/16, 3/16, 1/4)
+        pyr_prob = make_dummy_dsl_problem("Relaxation")
+
+        class Pyramid5FemSim:
+            def __init__(self, _: object) -> None:
+                pass
+
+            def run(self, *, until: float, output_dir: str) -> SimpleNamespace:
+                out = Path(output_dir).resolve()
+                # Pyramid0: unit square base z=0, apex at (0.5, 0.5, 1) -> V = 1/3 (nm^3), Ms=500e3
+                # Nodal mz: 0 on base (nodes 0..3), 1.0 at apex (node 4) -> exact volume mean mz = 1/4 = 0.25
+                # Pyramid1: same volume V = 1/3 (nm^3), Ms=1500e3, constant mz = 0.25
+                fem_mesh = {
+                    "mesh_name": "two_pyramid5",
+                    "nodes": [
+                        [0.0, 0.0, 0.0],
+                        [1e-9, 0.0, 0.0],
+                        [1e-9, 1e-9, 0.0],
+                        [0.0, 1e-9, 0.0],
+                        [0.5e-9, 0.5e-9, 1e-9],
+                        [0.0, 0.0, 0.0],
+                        [1e-9, 0.0, 0.0],
+                        [1e-9, 1e-9, 0.0],
+                        [0.0, 1e-9, 0.0],
+                        [0.5e-9, 0.5e-9, 1e-9],
+                    ],
+                    "cells": {
+                        "types": ["pyramid5", "pyramid5"],
+                        "offsets": [0, 5, 10],
+                        "nodes": list(range(10)),
+                    },
+                    "element_markers": [1, 2],
+                }
+                bplan = {
+                    "kind": "fem",
+                    "relaxation": {"algorithm": "lbfgs"},
+                    "enable_exchange": False,
+                    "mesh": fem_mesh,
+                    "material": {"saturation_magnetisation": 500e3},
+                    "ms_element_field": [500e3, 1500e3],
+                }
+                _write_native_stage_boilerplate(
+                    out, run_id="run-pyr5-fem", backend="fem", study_kind="Relaxation", backend_plan=bplan
+                )
+                nodal_m = (
+                    [(1.0, 0.0, 0.0)] * 4
+                    + [(0.0, 0.0, 1.0)]
+                    + [(0.75, 0.0, 0.25)] * 5
+                )
+                return SimpleNamespace(status="completed", output_dir=str(out), steps=[], final_magnetization=nodal_m)
+
+        pyr_out = self.root / "pyr5_out"
+        with patch.dict(os.environ, {}, clear=True):
+            harness.execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=Pyramid5FemSim),
+                captured_stages=[SimpleNamespace(stage_id="pyr_s", problem=pyr_prob, default_until_seconds=None)],
+                workspace_problem=None,
+                script_globals={},
+                out_dir=pyr_out,
+                spec={"discretization": "fem", "device": "cpu", "precision": "double"},
+            )
+        pyr_obs = json.loads((pyr_out / "observables.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(pyr_obs["mz_volume_weighted"], 0.25, places=12)
+        self.assertAlmostEqual(pyr_obs["mz_moment_weighted"], 0.25, places=12)
+
+    def test_fullmag_bin_merges_poisson_diagnostics_from_solver_steps_csv_and_enriches_stage_boundaries(self) -> None:
+        this_dir = str(Path(__file__).resolve().parent)
+        fake_bin = self.root / "fake-fullmag-bin-poisson"
+        fake_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import hashlib, json, runpy, sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {this_dir!r})\n"
+            "runner_py = Path(sys.argv[1])\n"
+            "out_idx = sys.argv.index('--output-dir') + 1\n"
+            "out_dir = Path(sys.argv[out_idx]).resolve()\n"
+            "ns = runpy.run_path(str(runner_py))\n"
+            "until = ns['DEFAULT_UNTIL']\n"
+            "art_dir = out_dir / 'artifacts'\n"
+            "art_dir.mkdir(parents=True, exist_ok=True)\n"
+            "run_id = 'run-bin-poisson-1'\n"
+            "meta = {\n"
+            "    'status': 'completed',\n"
+            "    'study_kind': 'TimeEvolution',\n"
+            "    'demag_runtime': {'model': 'airbox', 'boundary_variant': 'robin'},\n"
+            "    'execution_plan': {\n"
+            "        'backend_plan': {\n"
+            "            'kind': 'fem',\n"
+            "            'enable_exchange': True,\n"
+            "            'enable_demag': True,\n"
+            "            'material': {'damping': 0.0, 'saturation_magnetisation': 800e3, 'exchange_stiffness': 13e-12},\n"
+            "        }\n"
+            "    },\n"
+            "    'execution_provenance': {\n"
+            "        'execution_engine': 'fem_cpu_native',\n"
+            "        'precision': 'double',\n"
+            "        'resolved_integrator': 'rk4',\n"
+            "        'execution_resolution': {\n"
+            "            'resolved_execution': {'backend': 'fem', 'device': 'cpu', 'precision': 'double', 'mode': 'strict'},\n"
+            "            'fallback_occurred': False,\n"
+            "            'fallback_reason': None,\n"
+            "        },\n"
+            "    },\n"
+            "    'problem_meta': {'runtime_metadata': {'resolved_output_storage': {'run_id': run_id, 'output_dir': str(out_dir), 'data_format': 'zarr'}}},\n"
+            "}\n"
+            "meta_bytes = json.dumps(meta).encode('utf-8')\n"
+            "(art_dir / 'metadata.json').write_bytes(meta_bytes)\n"
+            "(art_dir / 'scalars.csv').write_text(\n"
+            "    'step,time,mx,my,mz,E_total\\n'\n"
+            "    '0,0.0,1.0,0.0,0.0,2.400000e-18\\n'\n"
+            "    f'4,{until},0.8,0.6,0.0,2.400001e-18\\n',\n"
+            "    encoding='utf-8',\n"
+            ")\n"
+            "(art_dir / 'solver_steps.csv').write_text(\n"
+            "    'step,t_s,dt_s,demag_solves,demag_iterations,demag_residual\\n'\n"
+            "    '0,0.0,1e-13,1,12,2.5e-11\\n'\n"
+            "    f'4,{until},1e-13,1,7,4.2e-12\\n',\n"
+            "    encoding='utf-8',\n"
+            ")\n"
+            "att = {\n"
+            "    'schema': 'fullmag.run_artifact_attestation.v1',\n"
+            "    'status': 'completed',\n"
+            "    'exit_code': 0,\n"
+            "    'run_id': run_id,\n"
+            "    'metadata_relative_path': 'artifacts/metadata.json',\n"
+            "    'metadata_sha256': hashlib.sha256(meta_bytes).hexdigest(),\n"
+            "}\n"
+            "(out_dir / '.fullmag-run-artifacts.v1.json').write_text(json.dumps(att), encoding='utf-8')\n"
+            "print(json.dumps({'status': 'completed', 'workspace_dir': str(out_dir), 'artifact_dir': str(art_dir)}))\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+
+        te_cls = type("TimeEvolution", (), {})
+        prob = PicklableNativeProblem(study=None, backend="fem", device="cpu", precision="double")
+        # Use picklable SimpleNamespace with dynamics to identify TimeEvolution cleanly
+        prob.study = SimpleNamespace(kind="time_evolution", until=1.0e-11)
+
+        bin_out = self.root / "bin_poisson_out"
+        with patch.dict(os.environ, {"FULLMAG_BIN": str(fake_bin)}, clear=True):
+            exec_path = harness.execute_captured_study(
+                fm_module=SimpleNamespace(Problem=PicklableNativeProblem),
+                captured_stages=[SimpleNamespace(stage_id="te_bin", problem=prob, default_until_seconds=1.0e-11)],
+                workspace_problem=None,
+                script_globals={},
+                out_dir=bin_out,
+                spec={
+                    "discretization": "fem",
+                    "device": "cpu",
+                    "precision": "double",
+                    "energy_conservation_spec": {
+                        "max_abs_drift_j": 5.0e-24,
+                        "v_mag_m3": 64.0e-24,
+                    },
+                },
+            )
+        _ = te_cls
+        exec_doc = json.loads(exec_path.read_text(encoding="utf-8"))
+        obs = json.loads((bin_out / "observables.json").read_text(encoding="utf-8"))
+        series = json.loads((bin_out / "series.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(exec_doc["fidelity_status"], "verified")
+        self.assertEqual(obs["poisson_iterations_final"], 7)
+        self.assertAlmostEqual(obs["poisson_final_residual_final"], 4.2e-12, places=20)
+        self.assertEqual(series["channels"]["poisson_iterations"]["values"], [12.0, 7.0])
+        self.assertEqual(series["channels"]["poisson_final_residual"]["values"], [2.5e-11, 4.2e-12])
+
+        bnd = series["stage_boundaries"][0]
+        self.assertEqual(bnd["discretization"], "fem")
+        self.assertEqual(bnd["device"], "cpu")
+        self.assertEqual(bnd["precision"], "double")
+        self.assertEqual(bnd["sample_count"], 2)
+        self.assertEqual(bnd["e_total_samples"], [2.400000e-18, 2.400001e-18])
+        self.assertEqual(bnd["model"]["alpha"], 0.0)
+        self.assertEqual(bnd["model"]["temperature_K"], 0.0)
+        self.assertFalse(bnd["model"]["time_dependent_drive"])
+        self.assertFalse(bnd["model"]["spin_driven"])
+        self.assertTrue(bnd["model"]["precessional"])
+
+        # Worker-side max_abs_drift_j and require_damped_reference_stage enforcement
+        ev_abs_fail = harness.extract_parametric_energy_conservation(
+            stage_model={"alpha": 0.0, "time_dependent_drive": False, "spin_driven": False, "temperature_K": 0.0},
+            e_start=2.400000e-18,
+            e_end=2.400010e-18,
+            ms_max=800e3,
+            v_mag=64e-24,
+            max_abs_drift_j=2.0e-24,
+        )
+        self.assertFalse(ev_abs_fail["passed"])
+
+        ev_req_damped_fail = harness.extract_parametric_energy_conservation(
+            stage_model={"alpha": 0.0, "time_dependent_drive": False, "spin_driven": False, "temperature_K": 0.0},
+            e_start=2.400000e-18,
+            e_end=2.400001e-18,
+            ms_max=800e3,
+            v_mag=64e-24,
+            require_damped_reference_stage=True,
+        )
+        self.assertFalse(ev_req_damped_fail["passed"])
 
 
 if __name__ == "__main__":

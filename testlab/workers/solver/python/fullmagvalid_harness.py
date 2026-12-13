@@ -2489,21 +2489,48 @@ def _stage_boundary(stage: dict[str, Any]) -> dict[str, Any]:
             **{axis: _extract_attr_float(step, axis) for axis in ("mx", "my", "mz")},
         }
 
+    prov = stage.get("provenance") if isinstance(stage.get("provenance"), Mapping) else {}
+    st_model, st_ms_max, st_v_mag = _extract_stage_conservative_model_and_scales(stage)
+    model_desc: dict[str, Any] = {
+        "alpha": st_model["alpha"],
+        "temperature_K": st_model["temperature_K"],
+        "time_dependent_drive": st_model["time_dependent_drive"],
+        "spin_driven": st_model["spin_driven"],
+        "precessional": st_model["precessional"],
+        "ms_max_a_per_m": st_ms_max,
+        "v_mag_m3": st_v_mag,
+    }
     steps = stage["steps"]
+    base_meta: dict[str, Any] = {
+        "discretization": prov.get("backend"),
+        "device": prov.get("device"),
+        "precision": prov.get("precision"),
+        "sample_count": len(steps),
+        "model": model_desc,
+    }
     if not steps:
         return {
             "stage_id": stage["stage_id"],
-            "run_id": stage["provenance"]["run_id"],
+            "run_id": prov.get("run_id"),
             "start_source": "none",
             "start": sample(None),
             "end": sample(None),
+            **base_meta,
         }
+    raw_totals = [_extract_attr_float(step, "e_total", "E_total") for step in steps]
+    e_total_samples = (
+        [float(v) for v in raw_totals if v is not None]
+        if len(steps) >= 2 and all(v is not None and math.isfinite(v) for v in raw_totals)
+        else None
+    )
     return {
         "stage_id": stage["stage_id"],
-        "run_id": stage["provenance"]["run_id"],
-        "start_source": "stage_autosave" if stage["provenance"].get("initial_sample") else "steps",
+        "run_id": prov.get("run_id"),
+        "start_source": "stage_autosave" if prov.get("initial_sample") else "steps",
         "start": sample(steps[0]),
         "end": sample(steps[-1]),
+        **base_meta,
+        **({"e_total_samples": e_total_samples} if e_total_samples is not None else {}),
     }
 
 
@@ -2808,20 +2835,21 @@ def _tet4_volume(
 def _fem_element_volume_and_corners(
     coords: list[tuple[float, float, float]],
     cell_type: str | None = None,
-) -> tuple[float, list[int]] | None:
+) -> tuple[float, list[int], list[float]] | None:
     ct = _enum_lower(cell_type)
     n = len(coords)
     if ct in ("tet4", "tet10") or (not ct and n in (4, 10)):
         if n < 4:
             return None
-        return _tet4_volume(coords[0], coords[1], coords[2], coords[3]), [0, 1, 2, 3]
+        return _tet4_volume(coords[0], coords[1], coords[2], coords[3]), [0, 1, 2, 3], [0.25] * 4
     if ct in ("pyramid5", "pyr5") or (not ct and n == 5):
         if n < 5:
             return None
         vol = _tet4_volume(coords[0], coords[1], coords[2], coords[4]) + _tet4_volume(
             coords[0], coords[2], coords[3], coords[4]
         )
-        return vol, [0, 1, 2, 3, 4]
+        # Exact rational-pyramid quadrature weights: 3/16 on each base vertex, 1/4 at apex.
+        return vol, [0, 1, 2, 3, 4], [0.1875, 0.1875, 0.1875, 0.1875, 0.25]
     if ct in ("prism6", "wedge6", "prism15", "prism18") or (not ct and n in (6, 15, 18)):
         if n < 6:
             return None
@@ -2830,7 +2858,7 @@ def _fem_element_volume_and_corners(
             + _tet4_volume(coords[1], coords[2], coords[3], coords[4])
             + _tet4_volume(coords[2], coords[3], coords[4], coords[5])
         )
-        return vol, [0, 1, 2, 3, 4, 5]
+        return vol, [0, 1, 2, 3, 4, 5], [1.0 / 6.0] * 6
     if ct in ("hex8", "hex20", "hex27") or (not ct and n in (8, 20, 27)):
         if n < 8:
             return None
@@ -2841,7 +2869,7 @@ def _fem_element_volume_and_corners(
             + _tet4_volume(coords[1], coords[4], coords[5], coords[6])
             + _tet4_volume(coords[3], coords[4], coords[6], coords[7])
         )
-        return vol, [0, 1, 2, 3, 4, 5, 6, 7]
+        return vol, [0, 1, 2, 3, 4, 5, 6, 7], [0.125] * 8
     return None
 
 
@@ -2989,7 +3017,7 @@ def _reconstruct_heterogeneous_ms_regions(
             vc = _fem_element_volume_and_corners(coords, ct)
             if vc is None:
                 return None
-            vol, corner_local = vc
+            vol, corner_local, corner_weights = vc
             if vol <= 0.0:
                 continue
 
@@ -2998,8 +3026,10 @@ def _reconstruct_heterogeneous_ms_regions(
             elif mk in marker_ms_map:
                 e_ms = marker_ms_map[mk]
             elif isinstance(nodal_ms_field, list) and len(nodal_ms_field) == len(nodes):
-                c_ms = [_finite_float(nodal_ms_field[v_ids[c]]) or 0.0 for c in corner_local]
-                e_ms = sum(c_ms) / len(c_ms)
+                e_ms = sum(
+                    w * (_finite_float(nodal_ms_field[v_ids[c]]) or 0.0)
+                    for c, w in zip(corner_local, corner_weights)
+                )
             else:
                 e_ms = base_ms
 
@@ -3007,9 +3037,9 @@ def _reconstruct_heterogeneous_ms_regions(
                 continue
 
             if nodal_m_mode:
-                cx = sum(vectors[v_ids[c]][0] for c in corner_local) / len(corner_local)
-                cy = sum(vectors[v_ids[c]][1] for c in corner_local) / len(corner_local)
-                cz = sum(vectors[v_ids[c]][2] for c in corner_local) / len(corner_local)
+                cx = sum(w * vectors[v_ids[c]][0] for c, w in zip(corner_local, corner_weights))
+                cy = sum(w * vectors[v_ids[c]][1] for c, w in zip(corner_local, corner_weights))
+                cz = sum(w * vectors[v_ids[c]][2] for c, w in zip(corner_local, corner_weights))
                 e_m = (cx, cy, cz)
             else:
                 e_m = vectors[e_idx]
@@ -3045,17 +3075,28 @@ def _reconstruct_heterogeneous_ms_regions(
                 if not (isinstance(c_size, (list, tuple)) and len(c_size) == 3):
                     return None
                 c_vol = float(c_size[0]) * float(c_size[1]) * float(c_size[2])
-                grid_obj = layer.get("native_grid") or layer.get("grid")
-                cells_triple = grid_obj.get("cells") if isinstance(grid_obj, Mapping) else layer.get("cells")
+                grid_obj = layer.get("native_grid") if layer.get("native_grid") is not None else layer.get("grid")
+                cells_triple = (
+                    grid_obj
+                    if isinstance(grid_obj, (list, tuple)) and len(grid_obj) == 3
+                    else (grid_obj.get("cells") if isinstance(grid_obj, Mapping) else layer.get("cells"))
+                )
                 layer_count = layer.get("cell_count")
                 if not isinstance(layer_count, int) and isinstance(cells_triple, (list, tuple)) and len(cells_triple) == 3:
                     layer_count = int(cells_triple[0]) * int(cells_triple[1]) * int(cells_triple[2])
                 if not isinstance(layer_count, int) or layer_count <= 0 or offset + layer_count > len(vectors):
                     return None
+                layer_mask = (
+                    layer.get("native_active_mask")
+                    if isinstance(layer.get("native_active_mask"), list)
+                    else (layer.get("active_mask") if isinstance(layer.get("active_mask"), list) else None)
+                )
                 l_mat = layer.get("material") if isinstance(layer.get("material"), Mapping) else layer
                 l_base_ms = _finite_float(l_mat.get("saturation_magnetisation", l_mat.get("Ms"))) or 0.0
                 l_ms_field = l_mat.get("ms_field") if isinstance(l_mat, Mapping) else None
                 for local_i in range(layer_count):
+                    if isinstance(layer_mask, list) and local_i < len(layer_mask) and not bool(layer_mask[local_i]):
+                        continue
                     c_ms = (
                         (_finite_float(l_ms_field[local_i]) or 0.0)
                         if isinstance(l_ms_field, list) and len(l_ms_field) == layer_count
@@ -3096,6 +3137,116 @@ def _reconstruct_heterogeneous_ms_regions(
                 return vols, ms_list, mean_m_list
 
     return None
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            return line[:idx]
+    return line
+
+
+def _extract_yaml_mumax3_actual_fields(text: str) -> list[str]:
+    """Parse `actual.field` from `assertions:` items where `kind == parity.close` and `baseline.source == oracle_mumax3`."""
+    cleaned_lines = [_strip_yaml_comment(raw).rstrip() for raw in text.splitlines()]
+    assertions_indent: int | None = None
+    start_idx = 0
+    for idx, line in enumerate(cleaned_lines):
+        m_hdr = re.match(r"^(\s*)assertions\s*:\s*$", line)
+        if m_hdr:
+            assertions_indent = len(m_hdr.group(1))
+            start_idx = idx + 1
+            break
+    if assertions_indent is None:
+        return []
+
+    item_indent: int | None = None
+    items: list[list[tuple[int, str]]] = []
+    current_item: list[tuple[int, str]] | None = None
+
+    for line in cleaned_lines[start_idx:]:
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent <= assertions_indent and not line.lstrip(" ").startswith("-"):
+            break
+        m_item = re.match(r"^(\s*)-\s*(.*)$", line)
+        if m_item:
+            dash_indent = len(m_item.group(1))
+            if dash_indent < assertions_indent:
+                break
+            if item_indent is None:
+                item_indent = dash_indent
+            if dash_indent == item_indent:
+                if current_item is not None:
+                    items.append(current_item)
+                rest = m_item.group(2).strip()
+                current_item = [(dash_indent + 2, rest)] if rest else []
+                continue
+        if current_item is not None:
+            current_item.append((indent, line.strip()))
+
+    if current_item is not None:
+        items.append(current_item)
+
+    fields_out: list[str] = []
+    for item_lines in items:
+        is_parity_close = False
+        is_mumax3_baseline = False
+        actual_field: str | None = None
+
+        i = 0
+        while i < len(item_lines):
+            ind, content = item_lines[i]
+            if re.match(r"^kind\s*:\s*['\"]?parity\.close['\"]?\s*$", content):
+                is_parity_close = True
+                i += 1
+                continue
+
+            m_base_inline = re.match(r"^baseline\s*:\s*\{([^}]*)\}\s*$", content)
+            if m_base_inline:
+                if re.search(r"\bsource\s*:\s*['\"]?oracle_mumax3['\"]?\b", m_base_inline.group(1)):
+                    is_mumax3_baseline = True
+                i += 1
+                continue
+            if re.match(r"^baseline\s*:\s*$", content):
+                j = i + 1
+                while j < len(item_lines) and item_lines[j][0] > ind:
+                    if re.match(r"^source\s*:\s*['\"]?oracle_mumax3['\"]?\s*$", item_lines[j][1]):
+                        is_mumax3_baseline = True
+                    j += 1
+                i = j
+                continue
+
+            m_act_inline = re.match(r"^actual\s*:\s*\{([^}]*)\}\s*$", content)
+            if m_act_inline:
+                m_fld = re.search(r"\bfield\s*:\s*['\"]?([A-Za-z0-9_]+)['\"]?", m_act_inline.group(1))
+                if m_fld:
+                    actual_field = m_fld.group(1)
+                i += 1
+                continue
+            if re.match(r"^actual\s*:\s*$", content):
+                j = i + 1
+                while j < len(item_lines) and item_lines[j][0] > ind:
+                    m_fld_blk = re.match(r"^field\s*:\s*['\"]?([A-Za-z0-9_]+)['\"]?\s*$", item_lines[j][1])
+                    if m_fld_blk:
+                        actual_field = m_fld_blk.group(1)
+                    j += 1
+                i = j
+                continue
+
+            i += 1
+
+        if is_parity_close and is_mumax3_baseline and actual_field:
+            fields_out.append(actual_field)
+
+    return fields_out
 
 
 def _extract_mumax3_parity_requested_fields(
@@ -3147,14 +3298,7 @@ def _extract_mumax3_parity_requested_fields(
                 text = yp.read_text(encoding="utf-8")
             except OSError:
                 continue
-            blocks = re.split(r"(?m)^\s*-\s+", text)
-            for blk in blocks[1:]:
-                if not re.search(r"\bkind\s*:\s*['\"]?parity\.close['\"]?", blk):
-                    continue
-                if not re.search(r"\boracle_mumax3\b", blk):
-                    continue
-                for m in re.finditer(r"\bfield\s*:\s*['\"]?([A-Za-z0-9_]+)['\"]?", blk):
-                    requested.append(m.group(1))
+            requested.extend(_extract_yaml_mumax3_actual_fields(text))
     return requested
 
 
@@ -3168,7 +3312,9 @@ def extract_parametric_energy_conservation(
     precision: str = "double",
     damped_delta_e: float | None = None,
     max_relative_drift: float | None = None,
+    max_abs_drift_j: float | None = None,
     max_energy_ratio_R: float | None = None,
+    require_damped_reference_stage: bool = False,
 ) -> dict[str, Any]:
     """Compute parametric energy conservation drift across arbitrary geometry and conservative terms."""
     es = _finite_float(e_start)
@@ -3204,10 +3350,16 @@ def extract_parametric_energy_conservation(
         ratio_r = abs(delta_e / damped_delta_e)
 
     passed = applicable and math.isfinite(drift_rel)
+    if passed and max_abs_drift_j is not None:
+        passed = drift_abs <= float(max_abs_drift_j)
     if passed and max_relative_drift is not None:
         passed = drift_rel <= float(max_relative_drift)
-    if passed and max_energy_ratio_R is not None:
-        passed = ratio_r is not None and math.isfinite(ratio_r) and ratio_r <= float(max_energy_ratio_R)
+    if passed and (require_damped_reference_stage or max_energy_ratio_R is not None):
+        passed = (
+            ratio_r is not None
+            and math.isfinite(ratio_r)
+            and (max_energy_ratio_R is None or ratio_r <= float(max_energy_ratio_R))
+        )
 
     out: dict[str, Any] = {
         "applicable": applicable,
@@ -3250,6 +3402,29 @@ def _extract_stage_conservative_model_and_scales(
                 af_v = _finite_float(af)
                 if af_v is not None:
                     alpha_candidates.append(af_v)
+    if isinstance(bplan, Mapping):
+        ml_src = (
+            bplan
+            if isinstance(bplan.get("layers"), list)
+            else (
+                bplan.get("multilayer_layout")
+                if isinstance(bplan.get("multilayer_layout"), Mapping)
+                else None
+            )
+        )
+        if isinstance(ml_src, Mapping) and isinstance(ml_src.get("layers"), list):
+            for layer in ml_src["layers"]:
+                if isinstance(layer, Mapping):
+                    lm = layer.get("material", layer)
+                    if isinstance(lm, Mapping):
+                        ld = _finite_float(lm.get("damping", lm.get("alpha")))
+                        if ld is not None:
+                            alpha_candidates.append(ld)
+                        if isinstance(lm.get("alpha_field"), list):
+                            for af in lm["alpha_field"]:
+                                af_v = _finite_float(af)
+                                if af_v is not None:
+                                    alpha_candidates.append(af_v)
     magnets = getattr(problem, "magnets", ()) or ()
     for mag in magnets:
         mat_obj = getattr(mag, "material", None)
@@ -3338,15 +3513,29 @@ def _extract_stage_conservative_model_and_scales(
                 pv = _positive_finite_float(v)
                 if pv is not None:
                     ms_candidates.append(pv)
-        for list_key in ("region_materials", "layers"):
-            if isinstance(bplan.get(list_key), list):
-                for item in bplan[list_key]:
-                    if isinstance(item, Mapping):
-                        im = item.get("material", item)
-                        if isinstance(im, Mapping):
-                            pv = _positive_finite_float(im.get("saturation_magnetisation", im.get("Ms")))
-                            if pv is not None:
-                                ms_candidates.append(pv)
+        for list_owner in (
+            bplan,
+            bplan.get("multilayer_layout") if isinstance(bplan.get("multilayer_layout"), Mapping) else None,
+        ):
+            if not isinstance(list_owner, Mapping):
+                continue
+            for list_key in ("region_materials", "layers"):
+                if isinstance(list_owner.get(list_key), list):
+                    for item in list_owner[list_key]:
+                        if isinstance(item, Mapping):
+                            im = item.get("material", item)
+                            if isinstance(im, Mapping):
+                                pv = _positive_finite_float(im.get("saturation_magnetisation", im.get("Ms")))
+                                if pv is not None:
+                                    ms_candidates.append(pv)
+                                if isinstance(im.get("ms_field"), list):
+                                    l_mask = item.get("native_active_mask") if isinstance(item.get("native_active_mask"), list) else None
+                                    for idx_m, v in enumerate(im["ms_field"]):
+                                        if l_mask is not None and idx_m < len(l_mask) and not bool(l_mask[idx_m]):
+                                            continue
+                                        pvm = _positive_finite_float(v)
+                                        if pvm is not None:
+                                            ms_candidates.append(pvm)
     for mag in magnets:
         mat_obj = getattr(mag, "material", None)
         pv = _positive_finite_float(getattr(mat_obj, "Ms", None))
@@ -3356,7 +3545,40 @@ def _extract_stage_conservative_model_and_scales(
 
     v_mag = 0.0
     if isinstance(bplan, Mapping):
-        if _enum_lower(bplan.get("kind")) == "fdm":
+        ml_vol_owner = (
+            bplan
+            if isinstance(bplan.get("layers"), list)
+            else (
+                bplan.get("multilayer_layout")
+                if isinstance(bplan.get("multilayer_layout"), Mapping) and isinstance(bplan["multilayer_layout"].get("layers"), list)
+                else None
+            )
+        )
+        if isinstance(ml_vol_owner, Mapping) and isinstance(ml_vol_owner.get("layers"), list) and ml_vol_owner["layers"]:
+            vol_sum_ml = 0.0
+            for layer in ml_vol_owner["layers"]:
+                if not isinstance(layer, Mapping):
+                    continue
+                c_size_l = layer.get("native_cell_size") or layer.get("cell_size")
+                grid_l = layer.get("native_grid") if layer.get("native_grid") is not None else layer.get("grid")
+                cells_l = (
+                    grid_l
+                    if isinstance(grid_l, (list, tuple)) and len(grid_l) == 3
+                    else (grid_l.get("cells") if isinstance(grid_l, Mapping) else layer.get("cells"))
+                )
+                if not (isinstance(c_size_l, (list, tuple)) and len(c_size_l) == 3 and isinstance(cells_l, (list, tuple)) and len(cells_l) == 3):
+                    continue
+                c_vol_l = float(c_size_l[0]) * float(c_size_l[1]) * float(c_size_l[2])
+                n_box = int(cells_l[0]) * int(cells_l[1]) * int(cells_l[2])
+                l_mask = (
+                    layer.get("native_active_mask")
+                    if isinstance(layer.get("native_active_mask"), list)
+                    else (layer.get("active_mask") if isinstance(layer.get("active_mask"), list) else None)
+                )
+                n_act_l = sum(1 for a in l_mask if bool(a)) if isinstance(l_mask, list) else n_box
+                vol_sum_ml += c_vol_l * max(n_act_l, 0)
+            v_mag = vol_sum_ml
+        elif _enum_lower(bplan.get("kind")) == "fdm":
             c_size = bplan.get("cell_size")
             grid = bplan.get("grid")
             cells = grid.get("cells") if isinstance(grid, Mapping) else None
@@ -3598,6 +3820,7 @@ def _extract_study_family_artifacts(
                 "eigen/spectrum.v3.json",
                 "eigen/spectrum.v2.json",
                 "eigen/spectrum.json",
+                "dispersive_nep/spectrum.json",
                 "spectrum.json",
             ):
                 sp_doc = _read_json_dict(r / rel_spec)
@@ -3643,37 +3866,91 @@ def _extract_study_family_artifacts(
                     if swp is not None and isinstance(swp.get("points"), list):
                         pts = [p for p in swp["points"] if isinstance(p, Mapping)]
                         extra_meta["response_points"] = pts
-                        best_pt: Mapping[str, Any] | None = None
-                        best_amp = -1.0
+
+                        def _pt_freq_hz(pt_obj: Mapping[str, Any]) -> float | None:
+                            f_direct = _finite_float(pt_obj.get("frequency_hz"))
+                            if f_direct is not None:
+                                return f_direct
+                            for w_key in ("angular_frequency_rad_per_s", "angular_frequency_rad_s"):
+                                w_val = _finite_float(pt_obj.get(w_key))
+                                if w_val is not None:
+                                    return abs(w_val) / (2.0 * math.pi)
+                            return None
+
+                        def _pt_power(pt_obj: Mapping[str, Any]) -> float | None:
+                            for p_key in ("absorbed_power_density", "absorbed_power", "power_absorption"):
+                                pv = _finite_float(pt_obj.get(p_key))
+                                if pv is not None:
+                                    return pv
+                            return None
+
+                        def _pt_amp(pt_obj: Mapping[str, Any]) -> float | None:
+                            for a_key in ("max_response_amplitude", "max_amplitude", "amplitude"):
+                                av = _finite_float(pt_obj.get(a_key))
+                                if av is not None:
+                                    return av
+                            ra = pt_obj.get("response_amplitude")
+                            ra_s = _finite_float(ra)
+                            if ra_s is not None:
+                                return ra_s
+                            if isinstance(ra, (list, tuple)) and ra:
+                                ra_vals = [abs(v) for x in ra for v in (_finite_float(x),) if v is not None]
+                                if ra_vals:
+                                    return max(ra_vals)
+                            mc = pt_obj.get("m_complex")
+                            if isinstance(mc, (list, tuple)) and mc:
+                                mc_norms = [
+                                    math.hypot(float(pair[0]), float(pair[1]))
+                                    for pair in mc
+                                    if isinstance(pair, (list, tuple))
+                                    and len(pair) == 2
+                                    and _finite_float(pair[0]) is not None
+                                    and _finite_float(pair[1]) is not None
+                                ]
+                                if mc_norms:
+                                    return max(mc_norms)
+                            return None
+
+                        scored_pts: list[tuple[float, float | None, float | None, Mapping[str, Any]]] = []
                         for pt in pts:
-                            fh = _finite_float(pt.get("frequency_hz"))
-                            amp = (
-                                _finite_float(pt.get("power_absorption"))
-                                or _finite_float(pt.get("max_amplitude"))
-                                or _finite_float(pt.get("amplitude"))
-                                or 0.0
-                            )
+                            fh = _pt_freq_hz(pt)
                             if fh is not None:
                                 freqs_hz.append(fh)
-                                if amp > best_amp:
-                                    best_amp = amp
-                                    best_pt = pt
-                        if best_pt is not None:
-                            pk_hz = _finite_float(best_pt.get("frequency_hz"))
-                            if pk_hz is not None:
-                                modes.append(
-                                    {
-                                        "mode_index": 0,
-                                        "frequency_hz": pk_hz,
-                                        "frequency_ghz": pk_hz * 1.0e-9,
-                                        "peak_amplitude": best_amp,
-                                    }
-                                )
+                                scored_pts.append((fh, _pt_power(pt), _pt_amp(pt), pt))
+
+                        has_power = any(pw is not None for _, pw, _, _ in scored_pts)
+                        best_entry: tuple[float, float | None, float | None, Mapping[str, Any]] | None = None
+                        best_score = -math.inf
+                        for entry in scored_pts:
+                            _, pw, am, _ = entry
+                            score = (
+                                pw
+                                if (has_power and pw is not None)
+                                else (am if am is not None else 0.0)
+                            )
+                            if score > best_score:
+                                best_score = score
+                                best_entry = entry
+
+                        if best_entry is not None:
+                            pk_hz, pk_pw, pk_am, _ = best_entry
+                            mode_doc: dict[str, Any] = {
+                                "mode_index": 0,
+                                "frequency_hz": pk_hz,
+                                "frequency_ghz": pk_hz * 1.0e-9,
+                                "peak_amplitude": pk_am if pk_am is not None else (pk_pw if pk_pw is not None else 0.0),
+                            }
+                            if pk_pw is not None:
+                                mode_doc["peak_absorbed_power_density"] = pk_pw
+                            modes.append(mode_doc)
                         break
 
-            # NonlinearDispersion orbit manifest
+            # NonlinearDispersion orbit manifest & driven FRC branch
             if canonical_kind == "nonlinear_dispersion" and not freqs_hz:
                 for cand_manifest in (
+                    r / "nonlinear_orbit.zarr" / "stages" / "stage_0000_orbit" / "manifest.json",
+                    *sorted(r.glob("nonlinear_orbit.zarr/stages/*/manifest.json")),
+                    r / "nonlinear_orbit.zarr" / "stages" / "stage_0000_orbit" / ".zattrs",
                     r / "results.zarr" / "stages" / "stage_0000_orbit" / "manifest.json",
                     *sorted(r.glob("results.zarr/stages/*/manifest.json")),
                 ):
@@ -3682,6 +3959,7 @@ def _extract_study_family_artifacts(
                     if isinstance(prov_orb, Mapping):
                         omega = _finite_float(prov_orb.get("angular_frequency_rad_s"))
                         act = _finite_float(prov_orb.get("action_j_s"))
+                        act_per_m = _finite_float(prov_orb.get("action_j_s_per_m"))
                         if omega is not None:
                             f_hz = abs(omega) / (2.0 * math.pi)
                             freqs_hz.append(f_hz)
@@ -3692,13 +3970,66 @@ def _extract_study_family_artifacts(
                                     "frequency_ghz": f_hz * 1.0e-9,
                                     "angular_frequency_rad_s": omega,
                                     **({"action_j_s": act} if act is not None else {}),
+                                    **({"action_j_s_per_m": act_per_m} if act_per_m is not None else {}),
                                 }
                             )
                             extra_meta["angular_frequency_rad_s"] = omega
                             if act is not None:
                                 extra_meta["action_j_s"] = act
                                 summary_obs["orbit_action_j_s"] = act
+                            if act_per_m is not None:
+                                extra_meta["action_j_s_per_m"] = act_per_m
+                                summary_obs["orbit_action_j_s_per_m"] = act_per_m
                             break
+
+                if not freqs_hz:
+                    frc_store = r / "nonlinear_frc.zarr"
+                    frc_points_path = frc_store / "points.jsonl"
+                    if frc_points_path.is_file() and not frc_points_path.is_symlink():
+                        frc_attrs = _read_json_dict(frc_store / ".zattrs")
+                        frc_rows: list[dict[str, Any]] = []
+                        best_frc_hz: float | None = None
+                        best_frc_rms = -math.inf
+                        for raw_line in frc_points_path.read_text(encoding="utf-8").splitlines():
+                            line = raw_line.strip()
+                            if not line:
+                                continue
+                            try:
+                                pt_row = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(pt_row, dict):
+                                continue
+                            frc_rows.append(pt_row)
+                            f_hz = _finite_float(pt_row.get("frequency_hz"))
+                            if f_hz is None:
+                                w_rad = _finite_float(pt_row.get("angular_frequency_rad_s"))
+                                if w_rad is not None:
+                                    f_hz = abs(w_rad) / (2.0 * math.pi)
+                            if f_hz is not None:
+                                freqs_hz.append(f_hz)
+                                rms = _finite_float(pt_row.get("fundamental_rms"))
+                                score = rms if rms is not None else 0.0
+                                if score > best_frc_rms:
+                                    best_frc_rms = score
+                                    best_frc_hz = f_hz
+                        if frc_attrs is not None:
+                            extra_meta["frc_provenance"] = frc_attrs.get("provenance", frc_attrs)
+                        extra_meta["frc_points"] = frc_rows
+                        summary_obs["frc_point_count"] = len(frc_rows)
+                        if best_frc_hz is not None:
+                            modes.append(
+                                {
+                                    "mode_index": 0,
+                                    "frequency_hz": best_frc_hz,
+                                    "frequency_ghz": best_frc_hz * 1.0e-9,
+                                    **(
+                                        {"fundamental_rms": best_frc_rms}
+                                        if math.isfinite(best_frc_rms)
+                                        else {}
+                                    ),
+                                }
+                            )
 
             # FloquetStability manifest.json + spectra.jsonl
             if canonical_kind == "floquet_stability" and "floquet_samples" not in extra_meta:
@@ -3708,6 +4039,7 @@ def _extract_study_family_artifacts(
                     if jsonl_path.is_file() and not jsonl_path.is_symlink():
                         fl_rows: list[dict[str, Any]] = []
                         max_mod = 0.0
+                        max_growth: float | None = None
                         for raw_line in jsonl_path.read_text(encoding="utf-8").splitlines():
                             line = raw_line.strip()
                             if not line:
@@ -3718,10 +4050,39 @@ def _extract_study_family_artifacts(
                                 continue
                             if isinstance(parsed_row, dict):
                                 fl_rows.append(parsed_row)
+                                analysis = (
+                                    parsed_row.get("analysis")
+                                    if isinstance(parsed_row.get("analysis"), Mapping)
+                                    else None
+                                )
                                 mod_v = _finite_float(parsed_row.get("max_multiplier_modulus"))
+                                if mod_v is None and isinstance(analysis, Mapping):
+                                    mults = analysis.get("multipliers")
+                                    if isinstance(mults, list) and mults:
+                                        mod_cands = [
+                                            math.hypot(re_v, im_v)
+                                            for pair in mults
+                                            if isinstance(pair, (list, tuple)) and len(pair) == 2
+                                            for re_v in (_finite_float(pair[0]),)
+                                            for im_v in (_finite_float(pair[1]),)
+                                            if re_v is not None and im_v is not None
+                                        ]
+                                        if mod_cands:
+                                            mod_v = max(mod_cands)
                                 if mod_v is not None and mod_v > max_mod:
                                     max_mod = mod_v
+
+                                growth_v = _finite_float(parsed_row.get("max_growth_per_s"))
+                                if growth_v is None and isinstance(analysis, Mapping):
+                                    growth_v = _finite_float(analysis.get("max_growth_per_s"))
+                                if growth_v is not None and (max_growth is None or growth_v > max_growth):
+                                    max_growth = growth_v
+
                                 fh = _finite_float(parsed_row.get("frequency_hz"))
+                                if fh is None:
+                                    pump_w = _finite_float(parsed_row.get("pump_angular_frequency_rad_s"))
+                                    if pump_w is not None:
+                                        fh = abs(pump_w) / (2.0 * math.pi)
                                 if fh is not None:
                                     freqs_hz.append(fh)
                                     modes.append(
@@ -3734,6 +4095,11 @@ def _extract_study_family_artifacts(
                                                 if mod_v is not None
                                                 else {}
                                             ),
+                                            **(
+                                                {"max_growth_per_s": growth_v}
+                                                if growth_v is not None
+                                                else {}
+                                            ),
                                         }
                                     )
                         extra_meta["floquet_manifest"] = fl_man
@@ -3741,6 +4107,9 @@ def _extract_study_family_artifacts(
                         if fl_rows:
                             extra_meta["floquet_max_multiplier_modulus"] = max_mod
                             summary_obs["floquet_max_multiplier_modulus"] = max_mod
+                            if max_growth is not None:
+                                extra_meta["floquet_max_growth_per_s"] = max_growth
+                                summary_obs["floquet_max_growth_per_s"] = max_growth
                         break
 
         freqs_ghz = [f * 1.0e-9 for f in freqs_hz]
@@ -3946,6 +4315,56 @@ def _load_steps_from_scalars_csv(scalars_path: Path) -> list[SimpleNamespace]:
     return steps
 
 
+def _merge_solver_steps_csv(steps: list[SimpleNamespace], solver_steps_path: Path) -> None:
+    """Enrich scalars.csv steps with `poisson_iterations` and `poisson_final_residual` from solver_steps.csv."""
+    if not steps or not solver_steps_path.is_file() or solver_steps_path.is_symlink():
+        return
+    by_step: dict[int, tuple[int | None, float | None]] = {}
+    by_time: list[tuple[float, int | None, float | None]] = []
+    try:
+        with solver_steps_path.open("r", encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                if not row:
+                    continue
+                acc_raw = str(row.get("accepted") or "").strip().lower()
+                if acc_raw == "false":
+                    continue
+                raw_it = (row.get("demag_iterations") or row.get("poisson_iterations") or "").strip()
+                raw_res = (row.get("demag_residual") or row.get("poisson_final_residual") or "").strip()
+                it_val = _finite_float(raw_it) if raw_it else None
+                res_val = _finite_float(raw_res) if raw_res else None
+                if it_val is None and res_val is None:
+                    continue
+                it_int = int(round(it_val)) if it_val is not None else None
+                step_num = _finite_float((row.get("step") or "").strip())
+                t_num = _finite_float((row.get("t_s") or row.get("time") or "").strip())
+                if step_num is not None:
+                    by_step[int(round(step_num))] = (it_int, res_val)
+                if t_num is not None:
+                    by_time.append((t_num, it_int, res_val))
+    except (OSError, csv.Error):
+        return
+
+    for st in steps:
+        matched: tuple[int | None, float | None] | None = None
+        st_idx = getattr(st, "step", None)
+        if isinstance(st_idx, int) and st_idx in by_step:
+            matched = by_step[st_idx]
+        else:
+            st_t = _extract_attr_float(st, "time", "t")
+            if st_t is not None:
+                for cand_t, c_it, c_res in by_time:
+                    if math.isclose(st_t, cand_t, rel_tol=1.0e-13, abs_tol=1.0e-21):
+                        matched = (c_it, c_res)
+                        break
+        if matched is not None:
+            it_m, res_m = matched
+            if it_m is not None and getattr(st, "poisson_iterations", None) is None:
+                setattr(st, "poisson_iterations", it_m)
+            if res_m is not None and getattr(st, "poisson_final_residual", None) is None:
+                setattr(st, "poisson_final_residual", res_m)
+
+
 def _load_final_magnetization_from_json(m_final_path: Path) -> list[tuple[float, float, float]] | None:
     """Read fullmag-bin artifacts/m_final.json vector values for stage chaining and summaries."""
     parsed = _read_json_dict(m_final_path)
@@ -4053,6 +4472,7 @@ def _run_stage_via_fullmag_bin(
         else "completed"
     )
     steps = _load_steps_from_scalars_csv(artifact_dir / "scalars.csv")
+    _merge_solver_steps_csv(steps, artifact_dir / "solver_steps.csv")
     final_m = _load_final_magnetization_from_json(artifact_dir / "m_final.json")
     return SimpleNamespace(
         status=status_str,
@@ -4460,15 +4880,30 @@ def execute_captured_study(
                         detected_ms.append(s_ms)
             if isinstance(bplan_fin.get("ms_element_field"), list):
                 detected_ms.extend(v for x in bplan_fin["ms_element_field"] for v in (_positive_finite_float(x),) if v is not None)
-            for lkey in ("region_materials", "layers"):
-                if isinstance(bplan_fin.get(lkey), list):
-                    for item in bplan_fin[lkey]:
-                        if isinstance(item, Mapping):
-                            im = item.get("material", item)
-                            if isinstance(im, Mapping):
-                                pv = _positive_finite_float(im.get("saturation_magnetisation", im.get("Ms")))
-                                if pv is not None:
-                                    detected_ms.append(pv)
+            for l_owner in (
+                bplan_fin,
+                bplan_fin.get("multilayer_layout") if isinstance(bplan_fin.get("multilayer_layout"), Mapping) else None,
+            ):
+                if not isinstance(l_owner, Mapping):
+                    continue
+                for lkey in ("region_materials", "layers"):
+                    if isinstance(l_owner.get(lkey), list):
+                        for item in l_owner[lkey]:
+                            if isinstance(item, Mapping):
+                                im = item.get("material", item)
+                                if isinstance(im, Mapping):
+                                    if isinstance(im.get("ms_field"), list):
+                                        l_mask = item.get("native_active_mask") if isinstance(item.get("native_active_mask"), list) else None
+                                        for i_m, x in enumerate(im["ms_field"]):
+                                            if l_mask is not None and i_m < len(l_mask) and not bool(l_mask[i_m]):
+                                                continue
+                                            pv_m = _positive_finite_float(x)
+                                            if pv_m is not None:
+                                                detected_ms.append(pv_m)
+                                    else:
+                                        pv = _positive_finite_float(im.get("saturation_magnetisation", im.get("Ms")))
+                                        if pv is not None:
+                                            detected_ms.append(pv)
         for mag in getattr(final_stage_rec.get("problem"), "magnets", ()) or ():
             mat_o = getattr(mag, "material", None)
             pv = _positive_finite_float(getattr(mat_o, "Ms", None))
@@ -4577,11 +5012,21 @@ def execute_captured_study(
                 if energy_cons_spec is not None
                 else None
             ),
+            max_abs_drift_j=(
+                _finite_float(energy_cons_spec.get("max_abs_drift_j"))
+                if energy_cons_spec is not None
+                else None
+            ),
             max_energy_ratio_R=(
                 _finite_float(energy_cons_spec.get("max_energy_ratio_R"))
                 if energy_cons_spec is not None
                 else None
             ),
+            require_damped_reference_stage=bool(
+                energy_cons_spec.get("require_damped_reference_stage", False)
+            )
+            if energy_cons_spec is not None
+            else False,
         )
         if ev_cons["applicable"]:
             observables["energy_drift_abs"] = ev_cons["energy_drift_abs"]
@@ -4602,8 +5047,18 @@ def execute_captured_study(
                         else {}
                     ),
                     **(
+                        {"max_abs_drift_j": energy_cons_spec.get("max_abs_drift_j")}
+                        if energy_cons_spec.get("max_abs_drift_j") is not None
+                        else {}
+                    ),
+                    **(
                         {"max_energy_ratio_R": energy_cons_spec.get("max_energy_ratio_R")}
                         if energy_cons_spec.get("max_energy_ratio_R") is not None
+                        else {}
+                    ),
+                    **(
+                        {"require_damped_reference_stage": True}
+                        if energy_cons_spec.get("require_damped_reference_stage") is True
                         else {}
                     ),
                 },

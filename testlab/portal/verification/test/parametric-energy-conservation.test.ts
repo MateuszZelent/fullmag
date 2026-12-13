@@ -206,4 +206,104 @@ describe("evaluateParametricEnergyConservation", () => {
     assert.equal(nonDissipative.passed, false);
     assert.equal(nonDissipative.reason, "damped_stage_no_dissipation");
   });
+
+  it("fails closed with missing_stage_model when stage.model is omitted and verifies series.stage_boundaries end-to-end via verifyEnergyRatio", () => {
+    const missingModel = evaluateParametricEnergyConservation(
+      { max_relative_drift: 1e-5, ms_max_a_per_m: 800e3, v_mag_m3: 64e-24 },
+      [
+        {
+          stage_id: "unmodeled_stage",
+          start: { time: 0, e_total: 2.4e-18 },
+          end: { time: 1e-9, e_total: 2.4e-18 },
+        },
+      ],
+    );
+    assert.equal(missingModel.passed, false);
+    assert.equal(missingModel.reason, "missing_stage_model");
+
+    const missingModelViaVerify = verifyEnergyRatio({
+      target: "run-unmodeled",
+      resolved: { engine: "fullmag", discretization: "fem", device: "cpu", precision: "double" },
+      requestedIntegrator: "rk4",
+      requestedStepSeconds: null,
+      checks: [],
+      observables: {},
+      series: {
+        x_label: "t",
+        x_unit: "s",
+        x: [0, 1e-9],
+        stage_boundaries: [
+          {
+            stage_id: "unmodeled_stage",
+            run_id: "run-unmodeled",
+            start: { time: 0, e_total: 2.4e-18 },
+            end: { time: 1e-9, e_total: 2.4e-18 },
+          },
+        ],
+      },
+      energyConservationSpec: { max_relative_drift: 1e-5 },
+    });
+    assert.equal(missingModelViaVerify.passed, false);
+    assert.equal(missingModelViaVerify.observed, "missing_stage_model");
+
+    // End-to-end series.stage_boundaries consumption (without parametricStages) for [damped_prep, undamped] with max_relative_drift only
+    const seriesOnlyCert = verifyEnergyRatio({
+      target: "run-fem-2",
+      resolved: { engine: "fullmag", discretization: "fem", device: "gpu", precision: "double" },
+      requestedIntegrator: "rk4",
+      requestedStepSeconds: null,
+      checks: [],
+      observables: { energy_drift_rel: 4.166666e-7 },
+      series: {
+        x_label: "t",
+        x_unit: "s",
+        x: [0, 1e-9, 2e-9],
+        stage_boundaries: [
+          {
+            stage_id: "damped_prep",
+            run_id: "run-fem-1",
+            discretization: "fem",
+            device: "gpu",
+            precision: "double",
+            sample_count: 20,
+            start: { time: 0, e_total: 3.0e-18 },
+            end: { time: 1e-9, e_total: 2.4e-18 },
+            e_total_samples: [3.0e-18, 2.6e-18, 2.4e-18],
+            model: {
+              alpha: 0.5,
+              temperature_K: 0,
+              time_dependent_drive: false,
+              spin_driven: false,
+              precessional: true,
+              ms_max_a_per_m: 800e3,
+              v_mag_m3: 64e-24,
+            },
+          },
+          {
+            stage_id: "undamped_main",
+            run_id: "run-fem-2",
+            discretization: "fem",
+            device: "gpu",
+            precision: "double",
+            sample_count: 20,
+            start: { time: 0, e_total: 2.400000e-18 },
+            end: { time: 1e-9, e_total: 2.400001e-18 },
+            e_total_samples: [2.400000e-18, 2.4000005e-18, 2.400001e-18],
+            model: {
+              alpha: 0,
+              temperature_K: 0,
+              time_dependent_drive: false,
+              spin_driven: false,
+              precessional: true,
+              ms_max_a_per_m: 800e3,
+              v_mag_m3: 64e-24,
+            },
+          },
+        ],
+      },
+      energyConservationSpec: { max_relative_drift: 1e-5 },
+    });
+    assert.equal(seriesOnlyCert.check_id, ENERGY_RATIO_CERTIFICATE);
+    assert.equal(seriesOnlyCert.passed, true);
+  });
 });

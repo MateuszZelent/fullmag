@@ -215,6 +215,23 @@ export function evaluateParametricEnergyConservation(
         return fail("invalid_energy_trajectory");
       }
     }
+    const mdl = stage.model;
+    if (
+      !mdl ||
+      typeof mdl !== "object" ||
+      Array.isArray(mdl) ||
+      typeof mdl.alpha !== "number" ||
+      !Number.isFinite(mdl.alpha) ||
+      typeof mdl.temperature_K !== "number" ||
+      !Number.isFinite(mdl.temperature_K) ||
+      typeof mdl.time_dependent_drive !== "boolean" ||
+      typeof mdl.spin_driven !== "boolean"
+    ) {
+      return fail("missing_stage_model");
+    }
+    if (mdl.alpha < 0) {
+      return fail("invalid_damping");
+    }
   }
 
   const wantsRatio =
@@ -222,28 +239,16 @@ export function evaluateParametricEnergyConservation(
   let dampedStage: StageEnergyBoundary | null = null;
   const conservativeStages: StageEnergyBoundary[] = [];
 
-  if (
-    stages.length === 2 &&
-    (stages[0]?.model?.alpha ?? (wantsRatio ? 1 : 0)) > 0 &&
-    (stages[1]?.model?.alpha ?? 0) === 0
-  ) {
-    dampedStage = stages[0]!;
-    conservativeStages.push(stages[1]!);
-  } else {
-    for (const st of stages) {
-      const alpha = st.model?.alpha ?? 0;
-      if (!Number.isFinite(alpha) || alpha < 0) {
-        return fail("invalid_damping");
-      }
-      if (alpha > 0) {
-        if (dampedStage === null && stages.length > 1) {
-          dampedStage = st;
-        } else {
-          return fail("non_zero_damping");
-        }
+  for (const st of stages) {
+    const alpha = st.model!.alpha;
+    if (alpha > 0) {
+      if (dampedStage === null && stages.length > 1 && conservativeStages.length === 0) {
+        dampedStage = st;
       } else {
-        conservativeStages.push(st);
+        return fail("non_zero_damping");
       }
+    } else {
+      conservativeStages.push(st);
     }
   }
 
@@ -267,14 +272,14 @@ export function evaluateParametricEnergyConservation(
     ) {
       return fail("duplicate_run_ids");
     }
-    const dm = dampedStage.model;
-    if ((dm?.temperature_K ?? 0) !== 0 || !Number.isFinite(dm?.temperature_K ?? 0)) {
+    const dm = dampedStage.model!;
+    if (dm.temperature_K !== 0) {
       return fail("thermal_noise_active");
     }
-    if ((dm?.time_dependent_drive ?? false) !== false) {
+    if (dm.time_dependent_drive !== false) {
       return fail("time_dependent_drive_active");
     }
-    if ((dm?.spin_driven ?? false) !== false) {
+    if (dm.spin_driven !== false) {
       return fail("spin_torque_active");
     }
     const msDamped = dm?.ms_max_a_per_m ?? spec.ms_max_a_per_m ?? 0;
@@ -320,22 +325,20 @@ export function evaluateParametricEnergyConservation(
   const evaluatedStageIds: string[] = [];
 
   for (const st of conservativeStages) {
-    const m = st.model;
-    const alpha = m?.alpha ?? 0;
-    if (alpha !== 0) {
+    const m = st.model!;
+    if (m.alpha !== 0) {
       return fail("non_zero_damping");
     }
-    const tempK = m?.temperature_K ?? 0;
-    if (!Number.isFinite(tempK) || tempK !== 0) {
+    if (m.temperature_K !== 0) {
       return fail("thermal_noise_active");
     }
-    if ((m?.time_dependent_drive ?? false) !== false) {
+    if (m.time_dependent_drive !== false) {
       return fail("time_dependent_drive_active");
     }
-    if ((m?.spin_driven ?? false) !== false) {
+    if (m.spin_driven !== false) {
       return fail("spin_torque_active");
     }
-    if ((m?.precessional ?? true) !== true) {
+    if ((m.precessional ?? true) !== true) {
       return fail("non_precessional_dynamics");
     }
     if (m?.terms) {
