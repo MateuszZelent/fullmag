@@ -1,17 +1,21 @@
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
+  createWriteStream,
   existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   writeFileSync,
   type Stats,
 } from "node:fs";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
+import { createZstdCompress } from "node:zlib";
 
 import { fileURLToPath } from "node:url";
 
@@ -20,10 +24,13 @@ import {
   isSafeRelativePath,
   type BuildIdentitySnapshot,
   type ExecutionLane,
+  type FdmGpuExecutionReceiptV2,
+  type FemGpuExecutionReceiptV1,
   type FidelityCheckRecord,
   type FidelityStatusKind,
   type GpuDeviceDescriptor,
   type ResolvedSolverSpec,
+  type StageProvenanceRecord,
   type WorkerClaimAssignment,
 } from "@testlab/contracts";
 import {
@@ -149,6 +156,164 @@ function walkRelativeFiles(rootDir: string, currentDir = rootDir, rootReal?: str
     }
   }
   return files.sort();
+}
+
+export function isRawZarrArtifactPath(relativePath: string): boolean {
+  const normalized = relativePath.replace(/\\/g, "/");
+  const segments = normalized.split("/").filter((seg) => seg.length > 0);
+  return segments.some((seg) => seg.toLowerCase().endsWith(".zarr"));
+}
+
+export function filterUploadableOutputFiles(files: readonly string[]): string[] {
+  return files.filter((rel) => !isRawZarrArtifactPath(rel));
+}
+
+function resolveRetainRawFieldArchivePolicy(
+  assignment: WorkerClaimAssignment,
+): "on_failure" | "always" | "never" {
+  let resolved: "on_failure" | "always" | "never" = "never";
+  const assertions = assignment.manifest?.assertions ?? [];
+  for (const assertion of assertions) {
+    if (!assertion || typeof assertion !== "object") continue;
+    const rawPolicy = (assertion as { retain_raw_field_archive?: unknown }).retain_raw_field_archive;
+    if (rawPolicy === "always") {
+      return "always";
+    }
+    if (rawPolicy === "on_failure") {
+      resolved = "on_failure";
+    }
+  }
+  return resolved;
+}
+
+function findZarrDirectoriesUnder(
+  rootDir: string,
+  allowedPrefix: string,
+  maxDepth = 4,
+): string[] {
+  const found: string[] = [];
+  const visit = (dir: string, depth: number): void => {
+    if (depth > maxDepth || !existsSync(dir)) return;
+    let entries: string[];
+    try {
+      entries = readdirSync(dir).sort();
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry);
+      let st: Stats;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      let realFull: string;
+      try {
+        realFull = realpathSync(full);
+      } catch {
+        continue;
+      }
+      if (!realFull.startsWith(allowedPrefix)) continue;
+      if (entry.toLowerCase().endsWith(".zarr")) {
+        found.push(full);
+      } else {
+        visit(full, depth + 1);
+      }
+    }
+  };
+  visit(rootDir, 0);
+  return found;
+}
+
+function findFinalFieldArchiveTarget(
+  workDir: string,
+  scratchDir: string,
+  outputDir: string,
+): { readonly parentDir: string; readonly entries: readonly string[] } | null {
+  let workReal: string;
+  try {
+    workReal = realpathSync(workDir);
+  } catch {
+    return null;
+  }
+  const workPrefix = workReal.endsWith(path.sep) ? workReal : `${workReal}${path.sep}`;
+
+  // 1. Check scratchDir stages from newest stage_NNNN backwards.
+  if (existsSync(scratchDir)) {
+    let stageEntries: string[] = [];
+    try {
+      stageEntries = readdirSync(scratchDir).sort().reverse();
+    } catch {
+      stageEntries = [];
+    }
+    for (const stageName of stageEntries) {
+      const stageDir = path.join(scratchDir, stageName);
+      try {
+        const st = lstatSync(stageDir);
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+        if (!realpathSync(stageDir).startsWith(workPrefix)) continue;
+      } catch {
+        continue;
+      }
+      const zarrDirs = findZarrDirectoriesUnder(stageDir, workPrefix, 4);
+      if (zarrDirs.length > 0) {
+        const relEntries = zarrDirs.map((z) => path.relative(stageDir, z));
+        const meshIrPath = path.join(stageDir, "fem_mesh_ir.json");
+        try {
+          if (existsSync(meshIrPath) && !lstatSync(meshIrPath).isSymbolicLink() && lstatSync(meshIrPath).isFile()) {
+            relEntries.push("fem_mesh_ir.json");
+          }
+        } catch {
+          // Ignore unreadable companion fem_mesh_ir.json.
+        }
+        return { parentDir: stageDir, entries: relEntries };
+      }
+    }
+  }
+
+  // 2. Fallback: check outputDir for any stray *.zarr directory excluded from per-file upload.
+  const outZarrDirs = findZarrDirectoriesUnder(outputDir, workPrefix, 4);
+  if (outZarrDirs.length > 0) {
+    const chosen = outZarrDirs[outZarrDirs.length - 1]!;
+    return { parentDir: path.dirname(chosen), entries: [path.basename(chosen)] };
+  }
+  return null;
+}
+
+async function createStreamingTarZstArchive(
+  parentDir: string,
+  entries: readonly string[],
+  destArchivePath: string,
+): Promise<void> {
+  const tarProc = spawn("tar", ["-cf", "-", "-C", parentDir, ...entries], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const stderrChunks: Buffer[] = [];
+  tarProc.stderr?.on("data", (chunk: Buffer) => {
+    stderrChunks.push(chunk);
+  });
+  const exitPromise = new Promise<void>((resolve, reject) => {
+    tarProc.on("error", reject);
+    tarProc.on("close", (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        const errText = Buffer.concat(stderrChunks).toString("utf8").trim();
+        reject(new Error(`tar exited with code ${String(code)}${errText ? `: ${errText}` : ""}`));
+      }
+    });
+  });
+
+  if (!tarProc.stdout) {
+    tarProc.kill("SIGKILL");
+    throw new Error("Failed to open stdout stream from tar.");
+  }
+  await Promise.all([
+    pipeline(tarProc.stdout, createZstdCompress(), createWriteStream(destArchivePath)),
+    exitPromise,
+  ]);
 }
 
 function readNativeBuildIdentity(value: unknown): BuildIdentitySnapshot | null {
@@ -584,6 +749,8 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     const wrapperPath = path.join(ctx.workDir, "_testlab_supervisor.py");
     const rusagePath = path.join(ctx.workDir, "_rusage.json");
     const telemetryPath = path.join(ctx.workDir, "telemetry.jsonl");
+    const scratchDir = path.join(ctx.workDir, "scratch_stages");
+    mkdirSync(scratchDir, { recursive: true });
     writeFileSync(wrapperPath, PYTHON_SUPERVISOR_WRAPPER, "utf8");
 
     // Strip all worker/portal credentials from the script environment.
@@ -630,6 +797,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
           : {}),
       ...(executionNodeId ? { TESTLAB_ALLOCATED_NODE_ID: executionNodeId } : {}),
       TESTLAB_OUTPUT_DIR: ctx.outputDir,
+      TESTLAB_SCRATCH_DIR: scratchDir,
       TESTLAB_PACKAGE_DIR: ctx.packageDir,
       TESTLAB_FIXTURES_DIR: path.join(ctx.packageDir, "fixtures"),
       TESTLAB_SCENARIO_ID: assignment.scenario_id,
@@ -727,6 +895,9 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
             safeContainerEnv[k] = v;
           }
         }
+        if (ephemeralDir) {
+          safeContainerEnv.TESTLAB_SCRATCH_DIR = `${ephemeralDir}/scratch_stages`;
+        }
         if (isExplicitCpuRun) {
           safeContainerEnv.CUDA_VISIBLE_DEVICES = "";
           safeContainerEnv.NVIDIA_VISIBLE_DEVICES = "";
@@ -765,7 +936,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         const outPrefix = outReal.endsWith(path.sep) ? outReal : `${outReal}${path.sep}`;
         for (const outFile of execRes.outputFiles) {
           const normPath = outFile.path.replace(/\\/g, "/");
-          if (!isSafeRelativePath(normPath)) continue;
+          if (!isSafeRelativePath(normPath) || isRawZarrArtifactPath(normPath)) continue;
           const destPath = path.resolve(ctx.outputDir, normPath);
           if (!destPath.startsWith(outPrefix)) continue;
           mkdirSync(path.dirname(destPath), { recursive: true });
@@ -875,6 +1046,9 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     let confirmedGpuUuid: string | null = null;
     let confirmedGpuModel: string | null = null;
     let resolvedHostNodeId: string | null = executionNodeId;
+    let stagesProvenance: readonly StageProvenanceRecord[] | undefined;
+    let femGpuReceipt: FemGpuExecutionReceiptV1 | null | undefined;
+    let fdmGpuReceipt: FdmGpuExecutionReceiptV2 | null | undefined;
     const fullmagExecPath = path.join(ctx.outputDir, "fullmag_execution.json");
     let fullmagExecSafe = false;
     if (existsSync(fullmagExecPath)) {
@@ -906,6 +1080,9 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
           fidelity_status?: FidelityStatusKind;
           fidelity_checks?: FidelityCheckRecord[];
           unsupported_reason?: string | null;
+          stages_provenance?: StageProvenanceRecord[] | null;
+          fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
+          fdm_gpu_receipt?: FdmGpuExecutionReceiptV2 | null;
         };
         nativeBuildIdentity = readNativeBuildIdentity(parsedExec.build_identity);
         const realId = parsedExec.run_id?.trim() || parsedExec.target_execution_id?.trim() || null;
@@ -977,6 +1154,21 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         if (typeof parsedExec.unsupported_reason === "string" && parsedExec.unsupported_reason.trim()) {
           unsupportedReason = parsedExec.unsupported_reason.trim();
         }
+        if (Array.isArray(parsedExec.stages_provenance)) {
+          stagesProvenance = parsedExec.stages_provenance;
+        }
+        if (parsedExec.fem_gpu_receipt !== undefined) {
+          femGpuReceipt =
+            parsedExec.fem_gpu_receipt && typeof parsedExec.fem_gpu_receipt === "object"
+              ? parsedExec.fem_gpu_receipt
+              : null;
+        }
+        if (parsedExec.fdm_gpu_receipt !== undefined) {
+          fdmGpuReceipt =
+            parsedExec.fdm_gpu_receipt && typeof parsedExec.fdm_gpu_receipt === "object"
+              ? parsedExec.fdm_gpu_receipt
+              : null;
+        }
       } catch {
         // Malformed execution manifest — strict Hub runtime_solver verifier will flag incomplete.
       }
@@ -1009,9 +1201,42 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       "worker",
     );
 
-    const outputFiles = walkRelativeFiles(ctx.outputDir);
+    const outputFiles = filterUploadableOutputFiles(walkRelativeFiles(ctx.outputDir));
     for (const rel of outputFiles) {
       await ctx.uploadFile(rel, path.join(ctx.outputDir, rel), undefined, "worker");
+    }
+
+    const retainPolicy = resolveRetainRawFieldArchivePolicy(assignment);
+    const shouldRetainRawFieldArchive =
+      retainPolicy === "always" || (retainPolicy === "on_failure" && exitCode !== 0);
+    if (shouldRetainRawFieldArchive) {
+      const archiveTarget = findFinalFieldArchiveTarget(ctx.workDir, scratchDir, ctx.outputDir);
+      if (archiveTarget) {
+        const archivePath = path.join(ctx.workDir, "final_field.zarr.tar.zst");
+        try {
+          await createStreamingTarZstArchive(
+            archiveTarget.parentDir,
+            archiveTarget.entries,
+            archivePath,
+          );
+          await ctx.uploadFile(
+            "final_field.zarr.tar.zst",
+            archivePath,
+            "application/zstd",
+            "worker",
+          );
+          outputFiles.push("final_field.zarr.tar.zst");
+        } catch (archErr) {
+          const msg = archErr instanceof Error ? archErr.message : String(archErr);
+          ctx.appendLog(
+            "execution",
+            `OSTRZEŻENIE archiwizacji final_field.zarr.tar.zst: ${msg}`,
+            "stderr",
+          );
+        } finally {
+          rmSync(archivePath, { force: true });
+        }
+      }
     }
 
     const ok = exitCode === 0 && targetConfirmedStopped && !ctx.isCancelled() && !ctx.isTimedOut();
@@ -1123,6 +1348,15 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       confirmedGpuModel,
       solverDurationMs,
       telemetry: collectedTelemetry.summary,
+      ...(stagesProvenance !== undefined
+        ? { stagesProvenance, stages_provenance: stagesProvenance }
+        : {}),
+      ...(femGpuReceipt !== undefined
+        ? { femGpuReceipt, fem_gpu_receipt: femGpuReceipt }
+        : {}),
+      ...(fdmGpuReceipt !== undefined
+        ? { fdmGpuReceipt, fdm_gpu_receipt: fdmGpuReceipt }
+        : {}),
       message: ok
         ? `Wykonano ${scriptRelPath} (${effectiveTargetExecutionId ?? "brak-run-id"}) w ${solverDurationMs} ms; werdykt poświadczony przez portal.`
         : failure,
@@ -1189,9 +1423,11 @@ export {
   FMV_MUMAX3_EPILOGUE_VERSION,
   Mumax3OracleAdapter,
   normalizeCudaComputeCapability,
+  OVF_STREAM_UPLOAD_THRESHOLD_BYTES,
   parseExpectOutputs,
   parseFmvScalarOutputs,
   parseMumax3TableTxt,
+  resolveOracleOvfCachePath,
   type Mumax3OracleAdapterOptions,
   type OracleCommandRunner,
 } from "./mumax3-oracle.js";
@@ -1199,6 +1435,7 @@ export {
   findFinalMagnetizationOvf,
   parseOvf2Buffer,
   toOvfSummaryRecord,
+  type ParsedOvf2Grid,
   type ParsedOvf2Summary,
 } from "./ovf-parser.js";
 

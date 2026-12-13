@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -9,8 +10,11 @@ import {
   readFileSync,
   readSync,
   realpathSync,
+  renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -55,6 +59,7 @@ export interface Mumax3OracleAdapterOptions {
   readonly samplePeriodMs?: number;
   readonly gpuProbe?: GpuProbeFn;
   readonly epilogueVersion?: string;
+  readonly oracleOvfCacheDir?: string | null;
   readonly commandRunner?: OracleCommandRunner;
 }
 
@@ -189,7 +194,23 @@ const PHYSICAL_CHANNEL = /^(?:m[xyz]|m_norm|time_s|e_(?:total|anis?|ex(?:ch)?|de
 
 const MUMAX_ORACLE_CAPTURE_VERSION = "ovf_epilogue_v2";
 export const FMV_MUMAX3_EPILOGUE_VERSION = "fmv-epilogue-v2";
-const MAX_OVF_UPLOAD_BYTES = 16 * 1024 * 1024;
+export const OVF_STREAM_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024;
+
+export function resolveOracleOvfCachePath(
+  scriptSha256: string,
+  cacheRootDir?: string | null,
+): string {
+  const cleanSha = scriptSha256.trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(cleanSha)) {
+    throw new Error(`Invalid script_sha256 for oracle OVF cache: '${scriptSha256}'`);
+  }
+  const root =
+    cacheRootDir?.trim() ||
+    process.env.FULLMAGVALID_ORACLE_OVF_CACHE_DIR?.trim() ||
+    process.env.TESTLAB_ORACLE_OVF_CACHE_DIR?.trim() ||
+    path.join(os.tmpdir(), "oracle-ovf-cache");
+  return path.join(root, cleanSha, "final_m.ovf");
+}
 
 export function normalizeCudaComputeCapability(
   raw: string | null | undefined,
@@ -452,6 +473,7 @@ export class Mumax3OracleAdapter {
   private readonly samplePeriodMs: number;
   private readonly gpuProbe?: GpuProbeFn;
   private readonly epilogueVersion: string;
+  private readonly oracleOvfCacheDir: string | null;
   private readonly commandRunner?: OracleCommandRunner;
 
   constructor(options: Mumax3OracleAdapterOptions = {}) {
@@ -472,6 +494,12 @@ export class Mumax3OracleAdapter {
       options.epilogueVersion?.trim() ||
       process.env.FMV_MUMAX3_EPILOGUE_VERSION?.trim() ||
       FMV_MUMAX3_EPILOGUE_VERSION;
+    this.oracleOvfCacheDir =
+      options.oracleOvfCacheDir !== undefined
+        ? options.oracleOvfCacheDir?.trim() || null
+        : process.env.FULLMAGVALID_ORACLE_OVF_CACHE_DIR?.trim() ||
+          process.env.TESTLAB_ORACLE_OVF_CACHE_DIR?.trim() ||
+          path.join(os.tmpdir(), "oracle-ovf-cache");
     this.commandRunner = options.commandRunner;
   }
 
@@ -995,23 +1023,38 @@ export class Mumax3OracleAdapter {
     const fidelityChecks: FidelityCheckRecord[] = [];
     let ovfSummaryRecord: OvfSummaryRecord | null = null;
     let ovfFileToUpload: string | null = null;
+    let cachedOvfPath: string | null = null;
     const ovfPath = epilogue.ovfFilename && findFinalMagnetizationOvf(mumaxOutDir, epilogue.ovfFilename);
     if (ovfPath && existsSync(ovfPath)) {
       try {
         const ovfBuf = readFileSync(ovfPath);
         const parsedOvf = parseOvf2Buffer(ovfBuf);
-        const canUploadOvf = ovfBuf.length <= MAX_OVF_UPLOAD_BYTES;
-        ovfSummaryRecord = toOvfSummaryRecord(parsedOvf, {
-          file: canUploadOvf ? "final_m.ovf" : path.basename(ovfPath),
-          sourcePath: path.relative(ctx.outputDir, ovfPath).replace(/\\/g, "/"),
-          ovfUploaded: canUploadOvf,
-          ovfUploadSkippedReason: canUploadOvf
-            ? null
-            : `OVF size ${ovfBuf.length} bytes exceeds ${MAX_OVF_UPLOAD_BYTES} byte upload cap`,
-        });
-        if (canUploadOvf) {
-          ovfFileToUpload = ovfPath;
+        if (ok && this.oracleOvfCacheDir) {
+          const targetCachePath = resolveOracleOvfCachePath(scriptSha256, this.oracleOvfCacheDir);
+          const cacheParent = path.dirname(targetCachePath);
+          mkdirSync(cacheParent, { recursive: true });
+          const tmpCachePath = `${targetCachePath}.tmp.${process.pid}.${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+          try {
+            copyFileSync(ovfPath, tmpCachePath);
+            renameSync(tmpCachePath, targetCachePath);
+            cachedOvfPath = targetCachePath;
+          } catch (cacheErr) {
+            rmSync(tmpCachePath, { force: true });
+            const cacheMsg = cacheErr instanceof Error ? cacheErr.message : String(cacheErr);
+            ctx.appendLog(
+              "execution",
+              `OSTRZEŻENIE cache OVF (${targetCachePath}): ${cacheMsg}`,
+              "stderr",
+            );
+          }
         }
+        ovfSummaryRecord = toOvfSummaryRecord(parsedOvf, {
+          file: "final_m.ovf",
+          sourcePath: path.relative(ctx.outputDir, ovfPath).replace(/\\/g, "/"),
+          ovfUploaded: true,
+          ovfUploadSkippedReason: null,
+        });
+        ovfFileToUpload = cachedOvfPath ?? ovfPath;
         observables.ovf_mx_final = parsedOvf.ovf_mx_final;
         observables.ovf_my_final = parsedOvf.ovf_my_final;
         observables.ovf_mz_final = parsedOvf.ovf_mz_final;

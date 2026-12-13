@@ -2873,16 +2873,631 @@ def _fem_element_volume_and_corners(
     return None
 
 
+_FEM_CELL_VERTEX_COUNTS: dict[str, int] = {
+    "tet4": 4,
+    "pyramid5": 5,
+    "prism6": 6,
+    "hex8": 8,
+}
+
+
+def _count_and_validate_fem_mesh_cells(cells: Any, *, n_nodes: int | None = None) -> int:
+    if isinstance(cells, Mapping):
+        if "offsets" in cells or "types" in cells:
+            raw_offsets = cells.get("offsets")
+            raw_types = cells.get("types")
+            raw_conn = cells.get("nodes")
+            n_from_offsets: int | None = None
+            n_from_types: int | None = None
+            if raw_offsets is not None:
+                if not isinstance(raw_offsets, list) or len(raw_offsets) < 1:
+                    raise ValueError("FEM MeshIR cells.offsets must be a non-empty list of integers")
+                offsets: list[int] = []
+                for item in raw_offsets:
+                    if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+                        raise ValueError("FEM MeshIR cells.offsets contains invalid offset")
+                    offsets.append(item)
+                if offsets[0] != 0 or any(offsets[i + 1] < offsets[i] for i in range(len(offsets) - 1)):
+                    raise ValueError("FEM MeshIR cells.offsets must start at 0 and be non-decreasing")
+                if isinstance(raw_conn, list):
+                    if offsets[-1] != len(raw_conn):
+                        raise ValueError(
+                            f"FEM MeshIR cells.offsets[-1]={offsets[-1]} != len(cells.nodes)={len(raw_conn)}"
+                        )
+                    if n_nodes is not None:
+                        for v in raw_conn:
+                            if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v >= n_nodes:
+                                raise ValueError(f"FEM MeshIR cell vertex index {v!r} out of bounds [0, {n_nodes})")
+                n_from_offsets = len(offsets) - 1
+            if raw_types is not None:
+                if not isinstance(raw_types, list):
+                    raise ValueError("FEM MeshIR cells.types must be a list")
+                norm_types: list[str] = []
+                for ct in raw_types:
+                    ct_key = str(ct).strip().lower() if isinstance(ct, str) else ""
+                    if ct_key not in _FEM_CELL_VERTEX_COUNTS:
+                        raise ValueError(f"Unsupported FEM cell topology {ct!r}")
+                    norm_types.append(ct_key)
+                n_from_types = len(norm_types)
+                if n_from_offsets is not None:
+                    if n_from_offsets != n_from_types:
+                        raise ValueError(
+                            f"FEM MeshIR CSR cell count mismatch: offsets={n_from_offsets}, types={n_from_types}"
+                        )
+                    for idx_c, ct_key in enumerate(norm_types):
+                        arity = offsets[idx_c + 1] - offsets[idx_c]
+                        if arity != _FEM_CELL_VERTEX_COUNTS[ct_key]:
+                            raise ValueError(
+                                f"FEM MeshIR cell {idx_c} ({ct_key}) has {arity} vertices, expected {_FEM_CELL_VERTEX_COUNTS[ct_key]}"
+                            )
+            if n_from_offsets is not None:
+                return n_from_offsets
+            if n_from_types is not None:
+                return n_from_types
+            raise ValueError("FEM MeshIR CSR cells missing both offsets and types")
+
+        if any(k in cells for k in _FEM_CELL_VERTEX_COUNTS):
+            total = 0
+            for fam, expected_arity in _FEM_CELL_VERTEX_COUNTS.items():
+                fam_cells = cells.get(fam)
+                if fam_cells is None:
+                    continue
+                if not isinstance(fam_cells, list):
+                    raise ValueError(f"FEM MeshIR cells.{fam} must be a list")
+                for elem in fam_cells:
+                    if not isinstance(elem, (list, tuple)) or len(elem) != expected_arity:
+                        raise ValueError(f"FEM MeshIR {fam} cell must have {expected_arity} vertices")
+                    if n_nodes is not None:
+                        for v in elem:
+                            if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v >= n_nodes:
+                                raise ValueError(f"FEM MeshIR cell vertex index {v!r} out of bounds [0, {n_nodes})")
+                total += len(fam_cells)
+            return total
+
+    if isinstance(cells, list):
+        for elem in cells:
+            if not isinstance(elem, (list, tuple)) or len(elem) not in (4, 5, 6, 8):
+                raise ValueError("FEM MeshIR flat cell list contains invalid element connectivity")
+            if n_nodes is not None:
+                for v in elem:
+                    if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v >= n_nodes:
+                        raise ValueError(f"FEM MeshIR cell vertex index {v!r} out of bounds [0, {n_nodes})")
+        return len(cells)
+
+    raise ValueError("Invalid FEM MeshIR cells connectivity representation")
+
+
+def _compute_fem_mesh_topology_fingerprints(mesh_ir: Mapping[str, Any]) -> set[str]:
+    explicit_fp = mesh_ir.get("topology_fingerprint")
+    if isinstance(explicit_fp, str) and explicit_fp.strip():
+        return {explicit_fp.strip()}
+
+    raw_nodes = mesh_ir.get("nodes")
+    cells = mesh_ir.get("cells")
+    if not isinstance(raw_nodes, list) or not isinstance(cells, Mapping):
+        return set()
+
+    nodes_f: list[list[float]] = []
+    for nd in raw_nodes:
+        nv = _finite_vector(nd)
+        if nv is None:
+            return set()
+        nodes_f.append([float(nv[0]), float(nv[1]), float(nv[2])])
+
+    facets = mesh_ir.get("facets") if isinstance(mesh_ir.get("facets"), Mapping) else {}
+    payload = {
+        "nodes": nodes_f,
+        "cells": {
+            "types": [str(t) for t in (cells.get("types") or [])],
+            "offsets": [int(x) for x in (cells.get("offsets") or [0])],
+            "nodes": [int(x) for x in (cells.get("nodes") or [])],
+            "global_ordinals": [int(x) for x in (cells.get("global_ordinals") or [])],
+            "mesh_parts": [str(p) for p in (cells.get("mesh_parts") or [])],
+        },
+        "element_markers": [int(m) for m in (mesh_ir.get("element_markers") or [])],
+        "facets": {
+            "types": [str(t) for t in (facets.get("types") or [])],
+            "roles": [str(r) for r in (facets.get("roles") or [])],
+            "offsets": [int(x) for x in (facets.get("offsets") or [0])],
+            "nodes": [int(x) for x in (facets.get("nodes") or [])],
+            "global_ordinals": [int(x) for x in (facets.get("global_ordinals") or [])],
+        },
+        "boundary_markers": [int(b) for b in (mesh_ir.get("boundary_markers") or [])],
+        "periodic_boundary_pairs": list(mesh_ir.get("periodic_boundary_pairs") or []),
+        "periodic_node_pairs": list(mesh_ir.get("periodic_node_pairs") or []),
+    }
+
+    candidates: set[str] = set()
+    try:
+        enc_py = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        fp_py = "sha256:" + hashlib.sha256(
+            b"fullmag:fem-mesh-topology-fingerprint:v2" + enc_py.encode("utf-8")
+        ).hexdigest()
+        candidates.add(fp_py)
+
+        enc_ryu = re.sub(
+            r"([0-9])e\+0*([0-9]+)",
+            r"\1e\2",
+            re.sub(r"([0-9])e-0*([0-9]+)", r"\1e-\2", enc_py),
+        )
+        fp_ryu = "sha256:" + hashlib.sha256(
+            b"fullmag:fem-mesh-topology-fingerprint:v2" + enc_ryu.encode("utf-8")
+        ).hexdigest()
+        candidates.add(fp_ryu)
+    except (TypeError, ValueError):
+        pass
+
+    try:
+        buf = bytearray(b"fullmag:fem-mesh-topology-fingerprint:v3")
+        buf.extend(struct.pack("<Q", len(nodes_f)))
+        for pt in nodes_f:
+            buf.extend(struct.pack("<3d", pt[0], pt[1], pt[2]))
+
+        cell_type_map = {"tet4": 1, "prism6": 2, "pyramid5": 3, "hex8": 4}
+        c_types = payload["cells"]["types"]
+        buf.extend(struct.pack("<Q", len(c_types)))
+        for ct in c_types:
+            buf.extend(struct.pack("<B", cell_type_map[ct]))
+
+        for u32_seq in (payload["cells"]["offsets"], payload["cells"]["nodes"]):
+            buf.extend(struct.pack("<Q", len(u32_seq)))
+            for v in u32_seq:
+                buf.extend(struct.pack("<I", v))
+
+        c_ords = payload["cells"]["global_ordinals"]
+        buf.extend(struct.pack("<Q", len(c_ords)))
+        for v in c_ords:
+            buf.extend(struct.pack("<Q", v))
+
+        part_map = {"magnetic": 1, "transition_air": 2, "far_air": 3}
+        c_parts = payload["cells"]["mesh_parts"]
+        buf.extend(struct.pack("<Q", len(c_parts)))
+        for p in c_parts:
+            buf.extend(struct.pack("<B", part_map[p]))
+
+        e_markers = payload["element_markers"]
+        buf.extend(struct.pack("<Q", len(e_markers)))
+        for v in e_markers:
+            buf.extend(struct.pack("<I", v))
+
+        facet_type_map = {"tri3": 1, "quad4": 2}
+        f_types = payload["facets"]["types"]
+        buf.extend(struct.pack("<Q", len(f_types)))
+        for ft in f_types:
+            buf.extend(struct.pack("<B", facet_type_map[ft]))
+
+        role_map = {"exterior": 1, "material_interface": 2, "periodic_seam": 3}
+        f_roles = payload["facets"]["roles"]
+        buf.extend(struct.pack("<Q", len(f_roles)))
+        for fr in f_roles:
+            buf.extend(struct.pack("<B", role_map[fr]))
+
+        for u32_seq in (payload["facets"]["offsets"], payload["facets"]["nodes"]):
+            buf.extend(struct.pack("<Q", len(u32_seq)))
+            for v in u32_seq:
+                buf.extend(struct.pack("<I", v))
+
+        f_ords = payload["facets"]["global_ordinals"]
+        buf.extend(struct.pack("<Q", len(f_ords)))
+        for v in f_ords:
+            buf.extend(struct.pack("<Q", v))
+
+        b_markers = payload["boundary_markers"]
+        buf.extend(struct.pack("<Q", len(b_markers)))
+        for v in b_markers:
+            buf.extend(struct.pack("<I", v))
+
+        def _pack_v3_str(s: str) -> None:
+            raw_b = s.encode("utf-8")
+            buf.extend(struct.pack("<Q", len(raw_b)))
+            buf.extend(raw_b)
+
+        pb_pairs = payload["periodic_boundary_pairs"]
+        buf.extend(struct.pack("<Q", len(pb_pairs)))
+        for pair in pb_pairs:
+            if not isinstance(pair, Mapping):
+                raise TypeError("periodic_boundary_pair must be a mapping")
+            _pack_v3_str(str(pair["pair_id"]))
+            for opt_s_key in ("source_marker", "destination_marker"):
+                sv = pair.get(opt_s_key)
+                if sv is None:
+                    buf.extend(b"\x00")
+                else:
+                    buf.extend(b"\x01")
+                    _pack_v3_str(str(sv))
+            buf.extend(struct.pack("<II", int(pair.get("marker_a", 0)), int(pair.get("marker_b", 0))))
+            tr = pair.get("translation")
+            if tr is None:
+                buf.extend(b"\x00")
+            else:
+                tv = _finite_vector(tr)
+                if tv is None:
+                    raise ValueError("non-finite periodic translation")
+                buf.extend(b"\x01")
+                buf.extend(struct.pack("<3d", tv[0], tv[1], tv[2]))
+            tol = pair.get("tolerance", pair.get("tolerance_m"))
+            if tol is None:
+                buf.extend(b"\x00")
+            else:
+                tf = _finite_float(tol)
+                if tf is None:
+                    raise ValueError("non-finite periodic tolerance")
+                buf.extend(b"\x01")
+                buf.extend(struct.pack("<d", tf))
+            for opt_s_key in ("axis_hint", "orientation", "pairing_policy"):
+                sv = pair.get(opt_s_key)
+                if sv is None:
+                    buf.extend(b"\x00")
+                else:
+                    buf.extend(b"\x01")
+                    _pack_v3_str(str(sv))
+
+        pn_pairs = payload["periodic_node_pairs"]
+        buf.extend(struct.pack("<Q", len(pn_pairs)))
+        for pair in pn_pairs:
+            if not isinstance(pair, Mapping):
+                raise TypeError("periodic_node_pair must be a mapping")
+            _pack_v3_str(str(pair["pair_id"]))
+            buf.extend(struct.pack("<II", int(pair["node_a"]), int(pair["node_b"])))
+
+        candidates.add(f"sha256:{hashlib.sha256(buf).hexdigest()}")
+    except (KeyError, struct.error, TypeError, ValueError):
+        pass
+
+    return candidates
+
+
+def _resolve_pyo3_fem_mesh_ir_extractor(
+    fm_module: Any = None,
+    explicit_hook: Callable[[str], Any] | None = None,
+) -> Callable[[str], Any] | None:
+    if callable(explicit_hook):
+        return explicit_hook
+    candidate_modules = [
+        sys.modules.get("fullmag._fullmag_core"),
+        sys.modules.get("_fullmag_core"),
+        getattr(fm_module, "_fullmag_core", None) if fm_module is not None else None,
+        getattr(sys.modules.get("fullmag._core"), "_native_core", None)
+        if "fullmag._core" in sys.modules
+        else None,
+    ]
+    for mod in candidate_modules:
+        fn = getattr(mod, "extract_fem_mesh_ir_json", None) if mod is not None else None
+        if callable(fn):
+            return fn
+    if "fullmag" in sys.modules or fm_module is not None:
+        import importlib
+
+        for mod_name in ("fullmag._fullmag_core", "_fullmag_core"):
+            try:
+                mod = importlib.import_module(mod_name)
+            except Exception:
+                continue
+            fn = getattr(mod, "extract_fem_mesh_ir_json", None)
+            if callable(fn):
+                return fn
+    return None
+
+
+def _extract_problem_ir_dict_for_stage(problem: Any, fm_module: Any = None) -> dict[str, Any] | None:
+    if isinstance(problem, Mapping):
+        return dict(problem)
+    to_ir = getattr(problem, "to_ir", None)
+    if callable(to_ir):
+        try:
+            ir = to_ir()
+            if isinstance(ir, Mapping):
+                return dict(ir)
+        except TypeError:
+            sim_cls = getattr(fm_module, "Simulation", None) if fm_module is not None else None
+            if callable(sim_cls):
+                try:
+                    sim_obj = sim_cls(problem)
+                    sim_to_ir = getattr(sim_obj, "to_ir", None)
+                    if callable(sim_to_ir):
+                        ir = sim_to_ir()
+                        if isinstance(ir, Mapping):
+                            return dict(ir)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    return None
+
+
+def _enrich_fem_mesh_ir_regional_ms(
+    mesh_doc: dict[str, Any],
+    *,
+    ir_dict: Mapping[str, Any] | None,
+    problem: Any,
+    bplan: Mapping[str, Any] | None,
+    n_elements: int,
+) -> None:
+    marker_ms: dict[int, float] = {}
+    if isinstance(bplan, Mapping):
+        if isinstance(bplan.get("ms_element_field"), list) and len(bplan["ms_element_field"]) == n_elements:
+            mesh_doc.setdefault("ms_element_field", list(bplan["ms_element_field"]))
+        if isinstance(bplan.get("region_materials"), list):
+            for rm in bplan["region_materials"]:
+                if not isinstance(rm, Mapping):
+                    continue
+                mk = rm.get("element_marker", rm.get("marker", rm.get("domain_marker")))
+                rm_mat = rm.get("material", rm)
+                rm_ms = (
+                    _finite_float(rm_mat.get("saturation_magnetisation", rm_mat.get("Ms")))
+                    if isinstance(rm_mat, Mapping)
+                    else None
+                )
+                if isinstance(mk, int) and not isinstance(mk, bool) and mk > 0 and rm_ms is not None:
+                    marker_ms[mk] = rm_ms
+
+    mat_by_name: dict[str, float] = {}
+    ordered_mat_ms: list[float] = []
+    if isinstance(ir_dict, Mapping) and isinstance(ir_dict.get("materials"), list):
+        for mat in ir_dict["materials"]:
+            if not isinstance(mat, Mapping):
+                continue
+            ms_val = _finite_float(mat.get("saturation_magnetisation", mat.get("Ms")))
+            if ms_val is None:
+                continue
+            ordered_mat_ms.append(ms_val)
+            for key_field in ("name", "material_id", "id"):
+                m_name = mat.get(key_field)
+                if isinstance(m_name, str) and m_name.strip():
+                    mat_by_name[m_name.strip()] = ms_val
+
+    if not marker_ms and isinstance(ir_dict, Mapping):
+        for seq_key in ("regions", "objects", "magnets"):
+            raw_seq = ir_dict.get(seq_key)
+            if not isinstance(raw_seq, list) or not raw_seq:
+                continue
+            seq_ms: list[float] = []
+            for entry in raw_seq:
+                if not isinstance(entry, Mapping):
+                    continue
+                if entry.get("is_magnetic") is False or _enum_lower(entry.get("role")) == "airbox":
+                    continue
+                e_ms = _finite_float(entry.get("saturation_magnetisation", entry.get("Ms")))
+                if e_ms is None:
+                    mat_ref = entry.get("material") or entry.get("material_id") or entry.get("material_name")
+                    if isinstance(mat_ref, Mapping):
+                        e_ms = _finite_float(mat_ref.get("saturation_magnetisation", mat_ref.get("Ms")))
+                    elif isinstance(mat_ref, str) and mat_ref.strip() in mat_by_name:
+                        e_ms = mat_by_name[mat_ref.strip()]
+                if e_ms is not None:
+                    seq_ms.append(e_ms)
+            if seq_ms:
+                for idx_r, val_ms in enumerate(seq_ms, start=1):
+                    marker_ms[idx_r] = val_ms
+                break
+
+    if not marker_ms:
+        magnets = getattr(problem, "magnets", ()) or ()
+        mag_ms: list[float] = []
+        for mag in magnets:
+            mat_obj = getattr(mag, "material", None)
+            val_ms = _finite_float(
+                getattr(mat_obj, "Ms", getattr(mat_obj, "saturation_magnetisation", None))
+            )
+            if val_ms is not None:
+                mag_ms.append(val_ms)
+        for idx_m, val_ms in enumerate(mag_ms, start=1):
+            marker_ms[idx_m] = val_ms
+
+    if not marker_ms and len(ordered_mat_ms) == 1:
+        marker_ms[1] = ordered_mat_ms[0]
+    elif not marker_ms and isinstance(bplan, Mapping) and isinstance(bplan.get("material"), Mapping):
+        base_ms = _finite_float(
+            bplan["material"].get("saturation_magnetisation", bplan["material"].get("Ms"))
+        )
+        if base_ms is not None:
+            marker_ms[1] = base_ms
+
+    if marker_ms:
+        mesh_doc.setdefault(
+            "region_ms_by_marker",
+            {"0": 0.0, **{str(mk): float(ms) for mk, ms in sorted(marker_ms.items())}},
+        )
+        mesh_doc.setdefault(
+            "region_materials",
+            [
+                {
+                    "element_marker": int(mk),
+                    "material": {"saturation_magnetisation": float(ms)},
+                }
+                for mk, ms in sorted(marker_ms.items())
+            ],
+        )
+
+
+def _export_and_verify_stage_fem_mesh_ir(
+    *,
+    stage_id: str,
+    problem: Any,
+    fm_module: Any,
+    stage_out_dir: Path,
+    effective_stage_out: Path,
+    native_prov: Mapping[str, Any],
+    fem_mesh_ir_extractor: Callable[[str], Any] | None = None,
+) -> Path | None:
+    extractor = _resolve_pyo3_fem_mesh_ir_extractor(fm_module, fem_mesh_ir_extractor)
+    ir_dict = _extract_problem_ir_dict_for_stage(problem, fm_module)
+    bplan = native_prov.get("backend_plan") if isinstance(native_prov.get("backend_plan"), Mapping) else None
+
+    extracted_from_pyo3 = False
+    mesh_doc: dict[str, Any] | None = None
+    if extractor is not None and ir_dict is not None:
+        ir_json = json.dumps(ir_dict)
+        raw_extracted = extractor(ir_json)
+        if raw_extracted is not None:
+            if isinstance(raw_extracted, str):
+                parsed_ext = json.loads(raw_extracted)
+            elif isinstance(raw_extracted, Mapping):
+                parsed_ext = dict(raw_extracted)
+            else:
+                raise RuntimeError(
+                    f"extract_fem_mesh_ir_json returned unsupported payload type {type(raw_extracted).__name__}"
+                )
+            if not isinstance(parsed_ext, dict):
+                raise RuntimeError("extract_fem_mesh_ir_json did not return a JSON object")
+            mesh_doc = dict(parsed_ext)
+            extracted_from_pyo3 = True
+
+    if mesh_doc is None:
+        art_dir_str = native_prov.get("artifact_dir")
+        disk_candidates = [
+            effective_stage_out / "fem_mesh_ir.json",
+            stage_out_dir / "fem_mesh_ir.json",
+            effective_stage_out / "artifacts" / "fem_mesh_ir.json",
+        ]
+        if isinstance(art_dir_str, str) and art_dir_str.strip():
+            disk_candidates.append(Path(art_dir_str) / "fem_mesh_ir.json")
+        for cand in disk_candidates:
+            if cand.is_file() and not cand.is_symlink():
+                loaded = _read_json_dict(cand)
+                if isinstance(loaded, dict):
+                    mesh_doc = dict(loaded)
+                    break
+
+    if mesh_doc is None:
+        return None
+
+    def _purge_unverified_stage_mesh_files() -> None:
+        for stale in (effective_stage_out / "fem_mesh_ir.json", stage_out_dir / "fem_mesh_ir.json"):
+            try:
+                if stale.is_file() and not stale.is_symlink():
+                    stale.unlink()
+            except OSError:
+                pass
+
+    try:
+        raw_nodes = mesh_doc.get("nodes")
+        if not isinstance(raw_nodes, list) or not raw_nodes or any(_finite_vector(n) is None for n in raw_nodes):
+            raise ValueError(f"FEM MeshIR for stage '{stage_id}' has missing or non-finite nodes")
+        n_nodes = len(raw_nodes)
+        n_elements = _count_and_validate_fem_mesh_cells(mesh_doc.get("cells"), n_nodes=n_nodes)
+        if n_elements <= 0:
+            raise ValueError(f"FEM MeshIR for stage '{stage_id}' has zero elements")
+
+        raw_markers = mesh_doc.get("element_markers")
+        if raw_markers is not None:
+            if not isinstance(raw_markers, list) or len(raw_markers) != n_elements:
+                raise ValueError(
+                    f"FEM MeshIR element_markers length mismatch in stage '{stage_id}': "
+                    f"got {len(raw_markers) if isinstance(raw_markers, list) else type(raw_markers).__name__}, "
+                    f"expected {n_elements}"
+                )
+
+        raw_meta = native_prov.get("raw_metadata") if isinstance(native_prov.get("raw_metadata"), Mapping) else None
+        if not raw_meta:
+            for meta_cand in (
+                effective_stage_out / "metadata.json",
+                effective_stage_out / "artifacts" / "metadata.json",
+                stage_out_dir / "metadata.json",
+                stage_out_dir / "artifacts" / "metadata.json",
+            ):
+                loaded_meta = _read_json_dict(meta_cand)
+                if isinstance(loaded_meta, dict) and loaded_meta:
+                    raw_meta = loaded_meta
+                    break
+        metadata = raw_meta if isinstance(raw_meta, Mapping) else {}
+        meta_mesh = metadata.get("mesh") if isinstance(metadata.get("mesh"), Mapping) else {}
+        art_layout = metadata.get("artifact_layout") if isinstance(metadata.get("artifact_layout"), Mapping) else {}
+
+        expected_node_counts: list[int] = []
+        for src_map, key_n in (
+            (meta_mesh, "node_count"),
+            (meta_mesh, "n_nodes"),
+            (art_layout, "n_nodes"),
+        ):
+            val_n = _strict_nonneg_int(src_map.get(key_n)) if isinstance(src_map, Mapping) else None
+            if val_n is not None:
+                expected_node_counts.append(val_n)
+        for exp_n in expected_node_counts:
+            if n_nodes != exp_n:
+                raise RuntimeError(
+                    f"FEM MeshIR node count mismatch in stage '{stage_id}': "
+                    f"len(nodes)={n_nodes}, metadata={exp_n}"
+                )
+
+        expected_elem_counts: list[int] = []
+        for src_map, key_e in (
+            (meta_mesh, "element_count"),
+            (meta_mesh, "n_elements"),
+            (art_layout, "n_elements"),
+        ):
+            val_e = _strict_nonneg_int(src_map.get(key_e)) if isinstance(src_map, Mapping) else None
+            if val_e is not None:
+                expected_elem_counts.append(val_e)
+        for exp_e in expected_elem_counts:
+            if n_elements != exp_e:
+                raise RuntimeError(
+                    f"FEM MeshIR element count mismatch in stage '{stage_id}': "
+                    f"cells={n_elements}, metadata={exp_e}"
+                )
+
+        expected_fps: list[str] = []
+        for src_map in (meta_mesh, art_layout):
+            fp_val = src_map.get("topology_fingerprint") if isinstance(src_map, Mapping) else None
+            if isinstance(fp_val, str) and fp_val.strip():
+                expected_fps.append(fp_val.strip())
+
+        if len(set(expected_fps)) > 1:
+            raise RuntimeError(
+                f"Conflicting topology_fingerprint inside metadata.json for stage '{stage_id}': {expected_fps!r}"
+            )
+
+        computed_fps = _compute_fem_mesh_topology_fingerprints(mesh_doc)
+        verified_fp: str | None = None
+        if expected_fps:
+            target_fp = expected_fps[0]
+            norm_target = target_fp if target_fp.startswith("sha256:") else f"sha256:{target_fp}"
+            norm_computed = {
+                fp if fp.startswith("sha256:") else f"sha256:{fp}"
+                for fp in computed_fps
+            }
+            if norm_target not in norm_computed:
+                raise RuntimeError(
+                    f"FEM MeshIR topology_fingerprint mismatch in stage '{stage_id}': "
+                    f"metadata={target_fp!r}, extracted={sorted(computed_fps)!r}"
+                )
+            verified_fp = target_fp
+        elif extracted_from_pyo3 and computed_fps:
+            verified_fp = sorted(computed_fps)[0]
+    except Exception:
+        _purge_unverified_stage_mesh_files()
+        raise
+
+    if verified_fp is not None:
+        mesh_doc["topology_fingerprint"] = verified_fp
+    _enrich_fem_mesh_ir_regional_ms(
+        mesh_doc,
+        ir_dict=ir_dict,
+        problem=problem,
+        bplan=bplan,
+        n_elements=n_elements,
+    )
+
+    serialized = json.dumps(mesh_doc, indent=2) + "\n"
+    effective_stage_out.mkdir(parents=True, exist_ok=True)
+    primary_dest = effective_stage_out / "fem_mesh_ir.json"
+    primary_dest.write_text(serialized, encoding="utf-8")
+    if stage_out_dir.resolve() != effective_stage_out.resolve():
+        stage_out_dir.mkdir(parents=True, exist_ok=True)
+        (stage_out_dir / "fem_mesh_ir.json").write_text(serialized, encoding="utf-8")
+    return primary_dest
+
+
 def _load_stage_fem_mesh_ir(stage_rec: Mapping[str, Any]) -> dict[str, Any] | None:
     prov = stage_rec.get("provenance") if isinstance(stage_rec.get("provenance"), Mapping) else {}
-    bplan = prov.get("backend_plan") if isinstance(prov, Mapping) else None
-    if isinstance(bplan, Mapping) and isinstance(bplan.get("mesh"), Mapping):
-        return dict(bplan["mesh"])
     out_dir = Path(stage_rec["output_dir"])
-    candidates = [
-        out_dir / "fem_mesh_ir.json",
-        out_dir / "artifacts" / "fem_mesh_ir.json",
-    ]
+    candidates = [out_dir / "fem_mesh_ir.json"]
+    raw_stage_out = stage_rec.get("stage_out_dir")
+    if isinstance(raw_stage_out, (str, Path)):
+        stage_cand = Path(raw_stage_out) / "fem_mesh_ir.json"
+        if stage_cand not in candidates:
+            candidates.append(stage_cand)
+    candidates.append(out_dir / "artifacts" / "fem_mesh_ir.json")
     art_dir = prov.get("artifact_dir") if isinstance(prov, Mapping) else None
     if isinstance(art_dir, str) and art_dir.strip():
         candidates.append(Path(art_dir) / "fem_mesh_ir.json")
@@ -2891,18 +3506,9 @@ def _load_stage_fem_mesh_ir(stage_rec: Mapping[str, Any]) -> dict[str, Any] | No
             parsed = _read_json_dict(cand)
             if isinstance(parsed, dict) and isinstance(parsed.get("nodes"), list):
                 return parsed
-    problem = stage_rec.get("problem")
-    to_ir = getattr(problem, "to_ir", None)
-    if callable(to_ir):
-        try:
-            from fullmag._core import extract_fem_mesh_ir  # type: ignore[import-not-found]
-            ir = to_ir()
-            if isinstance(ir, dict):
-                extracted = extract_fem_mesh_ir(ir)
-                if isinstance(extracted, dict):
-                    return extracted
-        except Exception:
-            pass
+    bplan = prov.get("backend_plan") if isinstance(prov, Mapping) else None
+    if isinstance(bplan, Mapping) and isinstance(bplan.get("mesh"), Mapping):
+        return dict(bplan["mesh"])
     return None
 
 
@@ -2982,22 +3588,36 @@ def _reconstruct_heterogeneous_ms_regions(
 
         mat_dict = bplan.get("material") if isinstance(bplan, Mapping) and isinstance(bplan.get("material"), Mapping) else {}
         base_ms = _finite_float(mat_dict.get("saturation_magnetisation", mat_dict.get("Ms"))) or 0.0
-        ms_elem_field = bplan.get("ms_element_field") if isinstance(bplan, Mapping) else None
+        ms_elem_field = (
+            bplan.get("ms_element_field")
+            if isinstance(bplan, Mapping) and isinstance(bplan.get("ms_element_field"), list)
+            else mesh.get("ms_element_field")
+        )
         nodal_ms_field = mat_dict.get("ms_field") if isinstance(mat_dict, Mapping) else None
         marker_ms_map: dict[int, float] = {}
-        if isinstance(bplan, Mapping) and isinstance(bplan.get("region_materials"), list):
-            for rm in bplan["region_materials"]:
-                if not isinstance(rm, Mapping):
+        for rm_owner in (bplan, mesh):
+            if isinstance(rm_owner, Mapping) and isinstance(rm_owner.get("region_materials"), list):
+                for rm in rm_owner["region_materials"]:
+                    if not isinstance(rm, Mapping):
+                        continue
+                    mk = rm.get("element_marker", rm.get("marker", rm.get("domain_marker")))
+                    rm_mat = rm.get("material", rm)
+                    rm_ms = (
+                        _finite_float(rm_mat.get("saturation_magnetisation", rm_mat.get("Ms")))
+                        if isinstance(rm_mat, Mapping)
+                        else None
+                    )
+                    if isinstance(mk, int) and not isinstance(mk, bool) and mk not in marker_ms_map and rm_ms is not None:
+                        marker_ms_map[mk] = rm_ms
+        if isinstance(mesh.get("region_ms_by_marker"), Mapping):
+            for raw_mk, raw_val in mesh["region_ms_by_marker"].items():
+                try:
+                    mk_int = int(raw_mk)
+                except (TypeError, ValueError):
                     continue
-                mk = rm.get("element_marker", rm.get("marker", rm.get("domain_marker")))
-                rm_mat = rm.get("material", rm)
-                rm_ms = (
-                    _finite_float(rm_mat.get("saturation_magnetisation", rm_mat.get("Ms")))
-                    if isinstance(rm_mat, Mapping)
-                    else None
-                )
-                if isinstance(mk, int) and not isinstance(mk, bool) and rm_ms is not None:
-                    marker_ms_map[mk] = rm_ms
+                ms_v = _finite_float(raw_val)
+                if mk_int > 0 and mk_int not in marker_ms_map and ms_v is not None:
+                    marker_ms_map[mk_int] = ms_v
 
         vols: list[float] = []
         ms_list: list[float] = []
@@ -3596,32 +4216,40 @@ def _extract_stage_conservative_model_and_scales(
                     else int(cells[0]) * int(cells[1]) * int(cells[2])
                 )
                 v_mag = c_vol * max(n_act, 0)
-        elif _enum_lower(bplan.get("kind")) == "fem":
-            mesh = _load_stage_fem_mesh_ir(stage_rec)
-            if isinstance(mesh, Mapping):
-                raw_nodes = mesh.get("nodes")
-                raw_markers = mesh.get("element_markers")
-                cells_ir = mesh.get("cells")
-                if isinstance(raw_nodes, list) and raw_nodes:
-                    pts = [_finite_vector(nd) for nd in raw_nodes]
-                    if all(p is not None for p in pts):
-                        clean_pts = [p for p in pts if p is not None]
-                        if isinstance(cells_ir, Mapping) and isinstance(cells_ir.get("offsets"), list) and isinstance(cells_ir.get("nodes"), list):
-                            offs = cells_ir["offsets"]
-                            conn = cells_ir["nodes"]
-                            types = cells_ir.get("types")
-                            vol_sum = 0.0
-                            for e_i in range(len(offs) - 1):
-                                if isinstance(raw_markers, list) and e_i < len(raw_markers) and raw_markers[e_i] == 0:
-                                    continue
-                                s_i, e_end = offs[e_i], offs[e_i + 1]
-                                if isinstance(s_i, int) and isinstance(e_end, int) and 0 <= s_i < e_end <= len(conn):
-                                    c_pts = [clean_pts[int(v)] for v in conn[s_i:e_end] if 0 <= int(v) < len(clean_pts)]
-                                    ct = str(types[e_i]) if isinstance(types, list) and e_i < len(types) else None
-                                    vc = _fem_element_volume_and_corners(c_pts, ct)
-                                    if vc is not None:
-                                        vol_sum += vc[0]
-                            v_mag = vol_sum
+    if v_mag <= 0.0 and (
+        _enum_lower(prov.get("backend")) == "fem"
+        or (isinstance(bplan, Mapping) and _enum_lower(bplan.get("kind")) == "fem")
+    ):
+        mesh = _load_stage_fem_mesh_ir(stage_rec)
+        if isinstance(mesh, Mapping):
+            if ms_max <= 0.0 and isinstance(mesh.get("region_ms_by_marker"), Mapping):
+                for raw_ms_v in mesh["region_ms_by_marker"].values():
+                    pv_ms = _positive_finite_float(raw_ms_v)
+                    if pv_ms is not None and pv_ms > ms_max:
+                        ms_max = pv_ms
+            raw_nodes = mesh.get("nodes")
+            raw_markers = mesh.get("element_markers")
+            cells_ir = mesh.get("cells")
+            if isinstance(raw_nodes, list) and raw_nodes:
+                pts = [_finite_vector(nd) for nd in raw_nodes]
+                if all(p is not None for p in pts):
+                    clean_pts = [p for p in pts if p is not None]
+                    if isinstance(cells_ir, Mapping) and isinstance(cells_ir.get("offsets"), list) and isinstance(cells_ir.get("nodes"), list):
+                        offs = cells_ir["offsets"]
+                        conn = cells_ir["nodes"]
+                        types = cells_ir.get("types")
+                        vol_sum = 0.0
+                        for e_i in range(len(offs) - 1):
+                            if isinstance(raw_markers, list) and e_i < len(raw_markers) and raw_markers[e_i] == 0:
+                                continue
+                            s_i, e_end = offs[e_i], offs[e_i + 1]
+                            if isinstance(s_i, int) and isinstance(e_end, int) and 0 <= s_i < e_end <= len(conn):
+                                c_pts = [clean_pts[int(v)] for v in conn[s_i:e_end] if 0 <= int(v) < len(clean_pts)]
+                                ct = str(types[e_i]) if isinstance(types, list) and e_i < len(types) else None
+                                vc = _fem_element_volume_and_corners(c_pts, ct)
+                                if vc is not None:
+                                    vol_sum += vc[0]
+                        v_mag = vol_sum
     if v_mag <= 0.0:
         for mag in magnets:
             geom = getattr(mag, "geometry", None)
@@ -4505,6 +5133,7 @@ def execute_captured_study(
     out_dir: str | Path,
     spec: dict[str, Any] | None = None,
     script_path: str | Path | None = None,
+    fem_mesh_ir_extractor: Callable[[str], Any] | None = None,
 ) -> Path:
     """Execute a pure declarative `study = fm.study(...)` script and persist canonical results.
 
@@ -4512,10 +5141,48 @@ def execute_captured_study(
     (`import fullmag as fm`, `study = fm.study(...)`, `study.stages.add_run(...)`)
     without any testlab/harness boilerplate inside the script itself.
     """
-    explicit_req = dict(spec) if spec is not None else _load_explicit_solver_requirements()
-    eff_spec = dict(spec) if spec is not None else load_solver_spec()
     target_dir = Path(out_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
+    raw_scratch_env = os.environ.get("TESTLAB_SCRATCH_DIR", "").strip()
+    owned_scratch_dir: Path | None = None
+    if raw_scratch_env:
+        scratch_root = Path(raw_scratch_env)
+        scratch_root.mkdir(parents=True, exist_ok=True)
+    else:
+        owned_scratch_dir = Path(tempfile.mkdtemp(prefix="fullmagvalid_scratch_"))
+        scratch_root = owned_scratch_dir
+
+    try:
+        return _execute_captured_study_with_scratch(
+            fm_module=fm_module,
+            captured_stages=captured_stages,
+            workspace_problem=workspace_problem,
+            script_globals=script_globals,
+            target_dir=target_dir,
+            scratch_root=scratch_root,
+            spec=spec,
+            script_path=script_path,
+            fem_mesh_ir_extractor=fem_mesh_ir_extractor,
+        )
+    finally:
+        if owned_scratch_dir is not None:
+            shutil.rmtree(owned_scratch_dir, ignore_errors=True)
+
+
+def _execute_captured_study_with_scratch(
+    *,
+    fm_module: Any,
+    captured_stages: list[Any],
+    workspace_problem: Any,
+    script_globals: dict[str, Any],
+    target_dir: Path,
+    scratch_root: Path,
+    spec: dict[str, Any] | None = None,
+    script_path: str | Path | None = None,
+    fem_mesh_ir_extractor: Callable[[str], Any] | None = None,
+) -> Path:
+    explicit_req = dict(spec) if spec is not None else _load_explicit_solver_requirements()
+    eff_spec = dict(spec) if spec is not None else load_solver_spec()
 
     energy_cons_spec = _resolve_energy_conservation_spec(explicit_req)
     require_ratio = os.environ.get("FULLMAGVALID_ENERGY_RATIO") == "1" and energy_cons_spec is None
@@ -4617,7 +5284,8 @@ def execute_captured_study(
         authored_mode = _enum_lower(getattr(authored_rt, "execution_mode", None)) or None
         req_mode_for_stage = _enum_lower(explicit_req.get("execution_mode")) or authored_mode
 
-        stage_out_dir = target_dir / stage_id
+        stage_zero_idx = idx - 1
+        stage_out_dir = scratch_root / f"stage_{stage_zero_idx:04d}"
         stage_canonical_kind = _extract_canonical_study_kind(problem)
         until_s = _resolve_stage_until_seconds(problem, raw_until_s)
         fullmag_bin = _resolve_fullmag_bin()
@@ -4629,7 +5297,7 @@ def execute_captured_study(
         )
         if use_fullmag_bin:
             if stage_out_dir.exists():
-                stage_out_dir = target_dir / f"{stage_id}_stage_{idx}"
+                stage_out_dir = scratch_root / f"stage_{stage_zero_idx:04d}_{stage_id}"
             res = _run_stage_via_fullmag_bin(
                 fullmag_bin=fullmag_bin,
                 problem=problem,
@@ -4712,6 +5380,16 @@ def execute_captured_study(
                 )
 
         effective_stage_out = Path(getattr(res, "output_dir", None) or stage_out_dir)
+        if resolved_disc == "fem" or (resolved_disc is None and expected_disc == "fem"):
+            _export_and_verify_stage_fem_mesh_ir(
+                stage_id=stage_id,
+                problem=problem,
+                fm_module=fm_module,
+                stage_out_dir=stage_out_dir,
+                effective_stage_out=effective_stage_out,
+                native_prov=native_prov,
+                fem_mesh_ir_extractor=fem_mesh_ir_extractor,
+            )
         resolved_stage_kind = _extract_canonical_study_kind(problem, native_prov)
         if resolved_stage_kind in _NON_TIME_STUDY_KINDS and resolved_stage_kind != "relaxation":
             extracted_obs = _extract_study_family_artifacts(
@@ -4734,6 +5412,7 @@ def execute_captured_study(
                 "expected_dev": expected_dev,
                 "explicit_m_reset": has_explicit_m_reset,
                 "output_dir": effective_stage_out,
+                "stage_out_dir": stage_out_dir,
             }
         )
         prev_final_m = getattr(res, "final_magnetization", None)

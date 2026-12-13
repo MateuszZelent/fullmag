@@ -100,7 +100,7 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
 
             def run(self, *, until, output_dir):
                 root = Path(output_dir)
-                index = int(root.name[-1])
+                index = min(int(root.name.split("_")[-1]), len(fixture.ids) - 1)
                 meta, receipt = native_records(root, run_id=fixture.ids[index], gpu=fixture.gpu)
                 meta["execution_plan"] = fixture.plans[index]
                 meta["execution_provenance"]["resolved_integrator"] = "Rk4"
@@ -1460,7 +1460,7 @@ class FourLaneReceiptAndMultistageProvenanceTests(unittest.TestCase):
 
             def run(self, *, until, output_dir):
                 out = Path(output_dir).resolve()
-                is_first = out.name == "stage_1"
+                is_first = out.name in ("stage_1", "stage_0000")
                 run_id = "run-fem-1" if is_first else "run-fem-2"
                 storage = {"run_id": run_id, "output_dir": str(out), "data_format": "zarr"}
                 if is_first:
@@ -1610,7 +1610,7 @@ class FourLaneReceiptAndMultistageProvenanceTests(unittest.TestCase):
             "runner_py = Path(sys.argv[1])\n"
             "out_dir = Path(sys.argv[sys.argv.index('--output-dir') + 1]).resolve()\n"
             "ns = runpy.run_path(str(runner_py))\n"
-            "is_relax = out_dir.name.startswith('stage_1')\n"
+            "is_relax = out_dir.name.startswith(('stage_1', 'stage_0000'))\n"
             "art_dir = out_dir / 'artifacts'\n"
             "art_dir.mkdir(parents=True, exist_ok=True)\n"
             "run_id = 'run-bin-relax-1' if is_relax else 'run-bin-dyn-2'\n"
@@ -1778,10 +1778,11 @@ class FourLaneReceiptAndMultistageProvenanceTests(unittest.TestCase):
 
             def run(self, *, until, output_dir):
                 out = Path(output_dir).resolve()
-                run_id = "run-fem-m1" if out.name == "stage_1" else "run-fem-m2"
+                is_first = out.name in ("stage_1", "stage_0000")
+                run_id = "run-fem-m1" if is_first else "run-fem-m2"
                 storage = {"run_id": run_id, "output_dir": str(out), "data_format": "zarr"}
                 receipt = {"schema": "fullmag.output_storage.resolved.v1", "state": "succeeded", "resolved": storage}
-                if out.name == "stage_1":
+                if is_first:
                     meta = {}
                 else:
                     meta = make_fem_gpu_metadata(execution_class="device_resident")
@@ -1833,10 +1834,11 @@ class FourLaneReceiptAndMultistageProvenanceTests(unittest.TestCase):
 
             def run(self, *, until, output_dir):
                 out = Path(output_dir).resolve()
-                run_id = "run-fdm-m1" if out.name == "stage_1" else "run-fdm-m2"
+                is_first = out.name in ("stage_1", "stage_0000")
+                run_id = "run-fdm-m1" if is_first else "run-fdm-m2"
                 storage = {"run_id": run_id, "output_dir": str(out), "data_format": "zarr"}
                 receipt = {"schema": "fullmag.output_storage.resolved.v1", "state": "succeeded", "resolved": storage}
-                if out.name == "stage_1":
+                if is_first:
                     meta = {}
                 else:
                     meta = make_fdm_gpu_metadata(precision="double")
@@ -2053,6 +2055,447 @@ class FdmMultilayerAndExchangeLengthFidelityTests(unittest.TestCase):
             "UNDER_RESOLVED_EXCHANGE_LENGTH",
             [c["check_id"] for c in no_ex_manifest["fidelity_checks"]],
         )
+
+
+def _rust_ryu_v2_topology_fingerprint(mesh: dict) -> str:
+    import re as _re
+
+    payload = {
+        "nodes": [[float(c) for c in n] for n in mesh["nodes"]],
+        "cells": {
+            "types": list(mesh["cells"]["types"]),
+            "offsets": [int(x) for x in mesh["cells"]["offsets"]],
+            "nodes": [int(x) for x in mesh["cells"]["nodes"]],
+            "global_ordinals": [int(x) for x in mesh["cells"].get("global_ordinals", [])],
+            "mesh_parts": list(mesh["cells"].get("mesh_parts", [])),
+        },
+        "element_markers": [int(x) for x in mesh["element_markers"]],
+        "facets": {
+            "types": list(mesh.get("facets", {}).get("types", [])),
+            "roles": list(mesh.get("facets", {}).get("roles", [])),
+            "offsets": [int(x) for x in mesh.get("facets", {}).get("offsets", [0])],
+            "nodes": [int(x) for x in mesh.get("facets", {}).get("nodes", [])],
+            "global_ordinals": [int(x) for x in mesh.get("facets", {}).get("global_ordinals", [])],
+        },
+        "boundary_markers": [int(x) for x in mesh.get("boundary_markers", [])],
+        "periodic_boundary_pairs": list(mesh.get("periodic_boundary_pairs", [])),
+        "periodic_node_pairs": list(mesh.get("periodic_node_pairs", [])),
+    }
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    ryu_json = _re.sub(
+        r"([0-9])e\+0*([0-9]+)",
+        r"\1e\2",
+        _re.sub(r"([0-9])e-0*([0-9]+)", r"\1e-\2", raw),
+    )
+    digest = hashlib.sha256(
+        b"fullmag:fem-mesh-topology-fingerprint:v2" + ryu_json.encode("utf-8")
+    ).hexdigest()
+    return f"sha256:{digest}"
+
+
+class TestScratchDirIsolationAndFemMeshIrExport(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_routes_stage_out_dir_to_testlab_scratch_dir_and_fallback_temp_outside_out_dir(self) -> None:
+        observed_dirs: list[Path] = []
+        runtime = SimpleNamespace(
+            backend_target="fdm",
+            device_target="cpu",
+            execution_precision="double",
+            execution_mode="strict",
+        )
+        prob = SimpleNamespace(runtime=runtime)
+
+        class ScratchSim:
+            def __init__(self, _: object) -> None:
+                pass
+
+            def run(self, *, until: float, output_dir: str) -> SimpleNamespace:
+                out = Path(output_dir).resolve()
+                observed_dirs.append(out)
+                (out / "results.zarr").mkdir(parents=True, exist_ok=True)
+                (out / "results.zarr" / "0.0.0").write_bytes(b"\x00" * 24)
+                write_records(out, *native_records(out, run_id=f"run-{len(observed_dirs)}", gpu=None))
+                return SimpleNamespace(
+                    status="completed",
+                    output_dir=str(out),
+                    steps=[{"time": until or 1e-12, "mx": 1.0, "my": 0.0, "mz": 0.0}],
+                )
+
+        stages = [
+            SimpleNamespace(stage_id="relax", problem=prob, default_until_seconds=1e-12),
+            SimpleNamespace(stage_id="evolve", problem=prob, default_until_seconds=2e-12),
+        ]
+        out_dir = self.root / "clean_out"
+        scratch_dir = self.root / "scratch_stages"
+        with patch.dict(os.environ, {"TESTLAB_SCRATCH_DIR": str(scratch_dir)}, clear=True):
+            execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=ScratchSim),
+                captured_stages=stages,
+                workspace_problem=None,
+                script_globals={},
+                out_dir=out_dir,
+                spec={"discretization": "fdm", "device": "cpu", "precision": "double"},
+            )
+
+        self.assertEqual(
+            observed_dirs,
+            [(scratch_dir / "stage_0000").resolve(), (scratch_dir / "stage_0001").resolve()],
+        )
+        out_entries = sorted(p.name for p in out_dir.iterdir())
+        self.assertEqual(
+            out_entries,
+            ["final_m_summary.json", "fullmag_execution.json", "observables.json", "series.json"],
+        )
+
+        # Fallback when TESTLAB_SCRATCH_DIR is unset: stage_0000 must still be outside out_dir
+        observed_dirs.clear()
+        hook_stage_dirs: list[Path] = []
+
+        def hook(results: list[dict]) -> dict:
+            for r in results:
+                p = Path(r["output_dir"]).resolve()
+                hook_stage_dirs.append(p)
+                self.assertTrue(p.is_dir())
+            return {}
+
+        out_dir_unset = self.root / "clean_out_unset"
+        with patch.dict(os.environ, {}, clear=True):
+            execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=ScratchSim),
+                captured_stages=[stages[0]],
+                workspace_problem=None,
+                script_globals={"compute_observables": hook},
+                out_dir=out_dir_unset,
+                spec={"discretization": "fdm", "device": "cpu", "precision": "double"},
+            )
+
+        self.assertEqual(len(hook_stage_dirs), 1)
+        self.assertEqual(hook_stage_dirs[0].name, "stage_0000")
+        self.assertFalse(hook_stage_dirs[0].is_relative_to(out_dir_unset.resolve()))
+        self.assertEqual(
+            sorted(p.name for p in out_dir_unset.iterdir()),
+            ["final_m_summary.json", "fullmag_execution.json", "observables.json", "series.json"],
+        )
+
+    def test_extracts_and_cross_verifies_fem_mesh_ir_json_via_pyo3_and_enriches_regional_ms_for_task6(self) -> None:
+        import re as _re
+
+        # 2 magnetic Tet4 of volume ratio 1:2 (markers 1 and 2, Ms = 500e3 and 1500e3) + 1 Airbox Pyramid5 (marker 0)
+        fem_mesh = {
+            "mesh_name": "mixed_fem_two_region",
+            "nodes": [
+                [0.0, 0.0, 0.0],
+                [1.0e-9, 0.0, 0.0],
+                [0.0, 1.0e-9, 0.0],
+                [0.0, 0.0, 1.0e-9],
+                [0.0, 0.0, 0.0],
+                [2.0e-9, 0.0, 0.0],
+                [0.0, 1.0e-9, 0.0],
+                [0.0, 0.0, 1.0e-9],
+                [0.0, 0.0, 2.0e-9],
+                [1.0e-9, 0.0, 2.0e-9],
+                [1.0e-9, 1.0e-9, 2.0e-9],
+                [0.0, 1.0e-9, 2.0e-9],
+                [0.5e-9, 0.5e-9, 3.0e-9],
+            ],
+            "cells": {
+                "types": ["tet4", "tet4", "pyramid5"],
+                "offsets": [0, 4, 8, 13],
+                "nodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+                "global_ordinals": [0, 1, 2],
+                "mesh_parts": ["magnetic", "magnetic", "transition_air"],
+            },
+            "element_markers": [1, 2, 0],
+            "facets": {
+                "types": [],
+                "roles": [],
+                "offsets": [0],
+                "nodes": [],
+                "global_ordinals": [],
+            },
+            "boundary_markers": [],
+        }
+        expected_fp = _rust_ryu_v2_topology_fingerprint(fem_mesh)
+        # Simulate Rust serde_json / ryu output (1e-9 instead of 1e-09, no topology_fingerprint field on MeshIR)
+        rust_mesh_json = _re.sub(
+            r"([0-9])e-0*([0-9]+)",
+            r"\1e-\2",
+            json.dumps(fem_mesh, separators=(",", ":")),
+        )
+
+        extracted_calls: list[dict] = []
+
+        def fake_extract_fem_mesh_ir_json(ir_json: str) -> str:
+            extracted_calls.append(json.loads(ir_json))
+            return rust_mesh_json
+
+        runtime = SimpleNamespace(
+            backend_target="fem",
+            device_target="cpu",
+            execution_precision="double",
+            execution_mode="strict",
+        )
+
+        class FemDslProblem:
+            def __init__(self) -> None:
+                self.runtime = runtime
+                self.magnets = (
+                    SimpleNamespace(name="reg1", material=SimpleNamespace(Ms=500e3)),
+                    SimpleNamespace(name="reg2", material=SimpleNamespace(Ms=1500e3)),
+                )
+
+            def to_ir(self, **_kwargs: object) -> dict:
+                return {
+                    "materials": [
+                        {"name": "mat1", "saturation_magnetisation": 500e3},
+                        {"name": "mat2", "saturation_magnetisation": 1500e3},
+                    ],
+                    "regions": [
+                        {"name": "reg1", "material": "mat1"},
+                        {"name": "reg2", "material": "mat2"},
+                    ],
+                }
+
+        nodal_m = [[1.0, 0.0, 0.0]] * 4 + [[-1.0, 0.0, 0.0]] * 4 + [[0.0, 0.0, 0.0]] * 5
+
+        class FemZarrSim:
+            def __init__(self, _: object) -> None:
+                pass
+
+            def run(self, *, until: float, output_dir: str) -> SimpleNamespace:
+                out = Path(output_dir).resolve()
+                out.mkdir(parents=True, exist_ok=True)
+                storage = {"run_id": "run-fem-pyo3-1", "output_dir": str(out), "data_format": "zarr"}
+                meta = {
+                    "status": "completed",
+                    "mesh": {
+                        "mesh_name": "mixed_fem_two_region",
+                        "topology_fingerprint": expected_fp,
+                        "node_count": 13,
+                        "element_count": 3,
+                    },
+                    "artifact_layout": {
+                        "backend": "fem",
+                        "topology_fingerprint": expected_fp,
+                        "n_nodes": 13,
+                        "n_elements": 3,
+                    },
+                    "execution_provenance": {
+                        "execution_engine": "fem_cpu_native",
+                        "precision": "double",
+                        "resolved_integrator": "rk4",
+                        "execution_resolution": {
+                            "resolved_execution": {
+                                "backend": "fem",
+                                "device": "cpu",
+                                "precision": "double",
+                                "mode": "strict",
+                            },
+                            "fallback_occurred": False,
+                            "fallback_reason": None,
+                        },
+                    },
+                    "problem_meta": {"runtime_metadata": {"resolved_output_storage": storage}},
+                }
+                receipt = {
+                    "schema": "fullmag.output_storage.resolved.v1",
+                    "state": "succeeded",
+                    "resolved": storage,
+                }
+                write_records(out, meta, receipt)
+                m_zarr = out / "fields" / "m.zarr"
+                m_zarr.mkdir(parents=True, exist_ok=True)
+                (m_zarr / ".zattrs").write_text(
+                    json.dumps(
+                        {
+                            "observable": "m",
+                            "unit": "1",
+                            "axes": ["sample", "component", "cell"],
+                            "component_order": ["x", "y", "z"],
+                            "storage_layout": "soa_component_major",
+                            "sample_index_file": "samples.csv",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (m_zarr / ".zarray").write_text(
+                    json.dumps(
+                        {
+                            "zarr_format": 2,
+                            "shape": [1, 3, 13],
+                            "chunks": [1, 3, 13],
+                            "dtype": "<f8",
+                            "compressor": None,
+                            "filters": None,
+                            "order": "C",
+                            "dimension_separator": ".",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                xs = [v[0] for v in nodal_m]
+                ys = [v[1] for v in nodal_m]
+                zs = [v[2] for v in nodal_m]
+                (m_zarr / "0.0.0").write_bytes(struct.pack("<39d", *(xs + ys + zs)))
+                (m_zarr / "samples.csv").write_text(
+                    f"sample,step,time,chunk_key,dtype,scalar_bytes,cell_count\n0,3,{until},0.0.0,<f8,8,13\n",
+                    encoding="utf-8",
+                )
+                return SimpleNamespace(
+                    status="completed",
+                    output_dir=str(out),
+                    steps=[{"step": 3, "time": until, "e_total": -2.0e-19}],
+                    final_magnetization=None,
+                )
+
+        fake_core = SimpleNamespace(extract_fem_mesh_ir_json=fake_extract_fem_mesh_ir_json)
+        scratch_dir = self.root / "fem_scratch"
+        out_dir = self.root / "fem_out"
+        with patch.dict(
+            sys.modules,
+            {"fullmag._fullmag_core": fake_core},
+        ), patch.dict(os.environ, {"TESTLAB_SCRATCH_DIR": str(scratch_dir)}, clear=True):
+            execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=FemZarrSim, _fullmag_core=fake_core),
+                captured_stages=[
+                    SimpleNamespace(stage_id="s1", problem=FemDslProblem(), default_until_seconds=1.0e-12)
+                ],
+                workspace_problem=None,
+                script_globals={},
+                out_dir=out_dir,
+                spec={"discretization": "fem", "device": "cpu", "precision": "double"},
+            )
+
+        self.assertEqual(len(extracted_calls), 1)
+        exported_path = scratch_dir / "stage_0000" / "fem_mesh_ir.json"
+        self.assertTrue(exported_path.is_file(), f"Expected fem_mesh_ir.json at {exported_path}")
+        exported_doc = json.loads(exported_path.read_text(encoding="utf-8"))
+        self.assertEqual(exported_doc["topology_fingerprint"], expected_fp)
+        self.assertEqual(len(exported_doc["nodes"]), 13)
+
+        obs = json.loads((out_dir / "observables.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(obs["mx_volume_weighted"], -1.0 / 3.0, places=12)
+        self.assertAlmostEqual(obs["mx_moment_weighted"], -5.0 / 7.0, places=12)
+
+    def test_rejects_fem_mesh_ir_on_fingerprint_node_count_or_mixed_cell_count_mismatch_before_writing(self) -> None:
+        base_mesh = {
+            "mesh_name": "single_tet",
+            "nodes": [
+                [0.0, 0.0, 0.0],
+                [1.0e-9, 0.0, 0.0],
+                [0.0, 1.0e-9, 0.0],
+                [0.0, 0.0, 1.0e-9],
+            ],
+            "cells": {
+                "types": ["tet4"],
+                "offsets": [0, 4],
+                "nodes": [0, 1, 2, 3],
+                "global_ordinals": [0],
+                "mesh_parts": ["magnetic"],
+            },
+            "element_markers": [1],
+            "facets": {"types": [], "roles": [], "offsets": [0], "nodes": [], "global_ordinals": []},
+            "boundary_markers": [],
+        }
+        good_fp = _rust_ryu_v2_topology_fingerprint(base_mesh)
+        runtime = SimpleNamespace(
+            backend_target="fem",
+            device_target="cpu",
+            execution_precision="double",
+            execution_mode="strict",
+        )
+
+        class SimpleFemProblem:
+            def __init__(self) -> None:
+                self.runtime = runtime
+
+            def to_ir(self, **_kwargs: object) -> dict:
+                return {"materials": [{"name": "m1", "saturation_magnetisation": 800e3}]}
+
+        for case_name, meta_override in (
+            ("fingerprint_mismatch", {"topology_fingerprint": "sha256:" + "f" * 64, "node_count": 4, "element_count": 1}),
+            ("node_count_mismatch", {"topology_fingerprint": good_fp, "node_count": 5, "element_count": 1}),
+            ("cell_count_mismatch", {"topology_fingerprint": good_fp, "node_count": 4, "element_count": 2}),
+        ):
+            with self.subTest(case=case_name):
+                scratch_dir = self.root / f"scratch_{case_name}"
+                out_dir = self.root / f"out_{case_name}"
+
+                class MismatchSim:
+                    def __init__(self, _: object) -> None:
+                        pass
+
+                    def run(self, *, until: float, output_dir: str) -> SimpleNamespace:
+                        out = Path(output_dir).resolve()
+                        out.mkdir(parents=True, exist_ok=True)
+                        storage = {"run_id": f"run-{case_name}", "output_dir": str(out), "data_format": "zarr"}
+                        meta = {
+                            "status": "completed",
+                            "mesh": dict(meta_override),
+                            "artifact_layout": {
+                                "backend": "fem",
+                                "topology_fingerprint": meta_override["topology_fingerprint"],
+                                "n_nodes": meta_override["node_count"],
+                                "n_elements": meta_override["element_count"],
+                            },
+                            "execution_provenance": {
+                                "execution_engine": "fem_cpu_native",
+                                "precision": "double",
+                                "resolved_integrator": "rk4",
+                                "execution_resolution": {
+                                    "resolved_execution": {
+                                        "backend": "fem",
+                                        "device": "cpu",
+                                        "precision": "double",
+                                        "mode": "strict",
+                                    },
+                                    "fallback_occurred": False,
+                                    "fallback_reason": None,
+                                },
+                            },
+                            "problem_meta": {"runtime_metadata": {"resolved_output_storage": storage}},
+                        }
+                        receipt = {
+                            "schema": "fullmag.output_storage.resolved.v1",
+                            "state": "succeeded",
+                            "resolved": storage,
+                        }
+                        write_records(out, meta, receipt)
+                        return SimpleNamespace(
+                            status="completed",
+                            output_dir=str(out),
+                            steps=[{"step": 1, "time": until, "mx": 1.0, "my": 0.0, "mz": 0.0}],
+                        )
+
+                fake_core = SimpleNamespace(
+                    extract_fem_mesh_ir_json=lambda _ir_json: json.dumps(base_mesh)
+                )
+                with patch.dict(
+                    sys.modules,
+                    {"fullmag._fullmag_core": fake_core},
+                ), patch.dict(os.environ, {"TESTLAB_SCRATCH_DIR": str(scratch_dir)}, clear=True):
+                    with self.assertRaises((RuntimeError, ValueError)):
+                        execute_captured_study(
+                            fm_module=SimpleNamespace(Simulation=MismatchSim, _fullmag_core=fake_core),
+                            captured_stages=[
+                                SimpleNamespace(
+                                    stage_id="s1",
+                                    problem=SimpleFemProblem(),
+                                    default_until_seconds=1.0e-12,
+                                )
+                            ],
+                            workspace_problem=None,
+                            script_globals={},
+                            out_dir=out_dir,
+                            spec={"discretization": "fem", "device": "cpu", "precision": "double"},
+                        )
+                self.assertFalse((scratch_dir / "stage_0000" / "fem_mesh_ir.json").exists())
 
 
 if __name__ == "__main__":
