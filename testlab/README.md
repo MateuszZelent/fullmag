@@ -87,8 +87,9 @@ bazy SQLite w pamięci oraz 751 testowych uruchomień. Obejmuje nawigację klawi
 edycję, zapis po utracie odpowiedzi, otwieranie konkretnej wersji, filtrowanie
 kolejki i obsługę błędów. Osobna sesja z rolą `viewer` przechodzi przez Studio,
 kolejkę, macierz, zestawy i harmonogramy. Test wykrywa próby zapisu i odmowy
-dostępu podczas przeglądania. Sprawdza też, czy skrypty startowe katalogu po gzip
-zajmują mniej niż 180 000 bajtów. Symulowane odpowiedzi obejmują logowanie,
+dostępu podczas przeglądania. Po zmianie roli w otwartej karcie sprawdza również
+zachowanie szkicu i niedokończonych wartości kryteriów. Skrypty startowe katalogu po gzip
+muszą zajmować mniej niż 180 000 bajtów. Symulowane odpowiedzi obejmują logowanie,
 administrację, urządzenia oraz wyniki obliczeń. Bramka nie łączy się z działającym
 Hubem i nie uruchamia solverów. Kwalifikacja wykonawców i testy aktualizacji
 Windows pozostają osobnymi zadaniami.

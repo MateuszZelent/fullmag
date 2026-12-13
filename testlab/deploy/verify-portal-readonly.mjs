@@ -84,6 +84,25 @@ export async function verifyReadOnly(page, origin, store, oldest, show) {
   await page.getByRole("button", { name: "Porzuć zmiany" }).click();
   await expect(catalog.getByText("Tylko do odczytu")).toBeVisible();
   await expect(create).toHaveCount(0);
+  await page.goto(origin + "/?scenario=anisenergy-parity-convergence&tab=criteria");
+  await expect(page.getByRole("region", { name: "Kryteria scenariusza" })).toBeVisible();
+  await changeRole("member");
+  const addCriterion = page.getByTestId("definition-add-assertion-btn");
+  await addCriterion.click();
+  const tolerance = page.locator('[data-testid^="def-atol-"]').last();
+  await tolerance.fill("1.45e-");
+  await expect(page.getByTestId("definition-unsaved-strip")).toBeVisible();
+  await changeRole("viewer");
+  await expect(page.getByTestId("portal-notice")).toContainText("tylko do odczytu");
+  await expect(tolerance).toHaveValue("1.45e-");
+  await expect(tolerance).not.toBeEditable();
+  await expect(addCriterion).toHaveCount(0);
+  await expect(page.getByTestId("definition-run-dry-eval-btn")).toHaveCount(0);
+  await expect(page.getByTestId("definition-save-new-version-btn")).toHaveCount(0);
+  await expect(page.locator(".tl-criteria-table :is(input:not([readonly]), select:enabled, button)")).toHaveCount(0);
+  await changeRole("member");
+  await expect(tolerance).toBeEditable();
+  await expect(tolerance).toHaveValue("1.45e-");
   assert.deepEqual(errors, [], "Viewer navigation must work without writes, permission errors or page exceptions");
   console.log("Viewer", width, "browsed scripts, results, jobs and schedules without writes or forbidden requests");
 }

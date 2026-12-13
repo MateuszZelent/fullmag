@@ -242,6 +242,15 @@ export async function verifyWorkspace(page, origin, show) {
   await page.goForward();
   await editor.waitFor();
   await expect(editor).not.toContainText("// unsaved");
+  await page.getByTestId("def-layout-split").click();
+  const fem = page.getByTestId("def-right-fem-btn");
+  const [preview] = await Promise.all([
+    page.waitForResponse(response => response.url() === origin + "/api/studies/render-variants" &&
+      response.request().postDataJSON().variants?.[0]?.variant_id === "fem-gpu-robin"),
+    fem.click(),
+  ]);
+  assert.ok(preview.ok(), "Selecting the FEM comparison must still render the preview");
+  await expect(fem).toHaveAttribute("aria-pressed", "true");
   await page.getByTestId("scenario-subtab-criteria").click();
   await page.getByRole("region", { name: "Tabela asercji i wartości oczekiwanych" }).waitFor();
   await show(page, "criteria-" + width);

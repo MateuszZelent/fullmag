@@ -262,7 +262,9 @@ export function ScenarioCard(props: ScenarioCardProps) {
     : "all";
 
   type Tab = { key: ScenarioCardSubTab | "criteria" | "oracle"; label: string; icon: LucideIcon; focus?: StudyNodeFocus };
-  const criterionCount = liveScriptDraft?.assertionRows.length ?? version.manifest.assertions.length;
+  const criteriaDraft = liveScriptDraft?.versionId === version.version_id && liveScriptDraft.assertionsDirty
+    ? liveScriptDraft.assertionRows : null;
+  const criterionCount = criteriaDraft?.length ?? version.manifest.assertions.length;
   const tabs: Tab[] = isPhysical ? [
     { key: "definition", label: "Skrypty", icon: FileCode2 },
     ...(hasMx3InStudy ? [{ key: "oracle", label: "Wzorzec", icon: FlaskConical, focus: { kind: "oracle" } } as const] : []),
@@ -282,7 +284,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
   const activeKey = effectiveSubTab === "definition" && isPhysical &&
     (definitionSectionMode === "criteria" || (definitionSectionMode === "oracle" && hasMx3InStudy))
     ? definitionSectionMode : effectiveSubTab;
-  const contentTab = readOnly && activeKey === "criteria" ? "assertions" : effectiveSubTab;
+  const contentTab = readOnly && activeKey === "criteria" && !criteriaDraft ? "assertions" : effectiveSubTab;
   const tabId = useId();
   const tabsRef = useRef<HTMLDivElement>(null);
   const [disclosure, setDisclosure] = useState<"target" | "manage" | null>(null);

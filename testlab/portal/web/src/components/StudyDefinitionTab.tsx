@@ -413,10 +413,13 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
 
   const studyPy = fileContents[version.entrypoint] ?? "";
   const referenceMx3 = fileContents["reference.mx3"] ?? null;
+  const showScripts = !isSolver || !props.sectionMode || props.sectionMode === "all" || props.sectionMode === "scripts";
+  const showFemPreview = supportsFemPreview && showScripts && editorLayout === "split" &&
+    (comparePair.leftKey === FEM_AUTOMESH_PREVIEW_KEY || comparePair.rightKey === FEM_AUTOMESH_PREVIEW_KEY);
   const femPreviewRequest = useMemo(() => {
-    if (!supportsFemPreview || filesState.versionId !== version.version_id) return null;
+    if (!showFemPreview || filesState.versionId !== version.version_id) return null;
     return createFemPreviewRequest(studyPy, referenceMx3, DEFAULT_STUDY_AIRBOX, liveTranslation);
-  }, [supportsFemPreview, filesState.versionId, version.version_id, studyPy, referenceMx3, liveTranslation]);
+  }, [showFemPreview, filesState.versionId, version.version_id, studyPy, referenceMx3, liveTranslation]);
   useEffect(() => watchFemPreview(femPreviewRequest, testlabApi.renderStudyVariants, setFemPreviewResult), [femPreviewRequest]);
   const femPreview = presentFemPreview(femPreviewRequest, femPreviewResult);
 
@@ -1056,7 +1059,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       ) : null}
 
       {/* Side-by-Side Translator & Multi-File Script Editor */}
-      {(!isSolver || !props.sectionMode || props.sectionMode === "all" || props.sectionMode === "scripts") ? (
+      {showScripts ? (
       <div className="tl-surface-card" inert={savingVersion}>
         <div className="tl-surface-card__header" style={{ marginBottom: 10 }}>
           <div>
@@ -1070,7 +1073,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               ) : null}
             </div>
             <p className="tl-surface-card__subtitle" style={{ marginTop: 2 }}>
-              {readOnly ? <>Pliki zapisane w wersji v{version.version_number}.</> : !isSolver
+              {readOnly ? <>Podgląd plików na podstawie wersji v{version.version_number}.</> : !isSolver
                 ? <>Sprawdź, czy <code>test.step</code> i <code>lab.check</code> używają identyfikatorów z zakładki „Kroki i asercje”.</>
                 : hasMx3File
                   ? <>Translacja z <code>reference.mx3</code> zastąpi kod <code>{version.entrypoint}</code> i odświeży kryteria.</>
@@ -1641,7 +1644,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       ) : null}
 
       {/* Explicit Expected Values & Tolerances Table + Dry-run Evaluator */}
-      {!readOnly && isSolver && (!props.sectionMode || props.sectionMode === "all" || props.sectionMode === "criteria") ? (
+      {(!readOnly || assertionsDirty) && isSolver && (!props.sectionMode || props.sectionMode === "all" || props.sectionMode === "criteria") ? (
       <div className="tl-surface-card" inert={savingVersion}>
         <div className="tl-surface-card__header" style={{ marginBottom: 10 }}>
           <div>
@@ -1649,10 +1652,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               Oczekiwane wyniki, wzorce i tolerancje ({assertionRows.length})
             </h3>
             <p className="tl-surface-card__subtitle" style={{ marginTop: 2 }}>
-              Porównaj wartości z wynikiem odniesienia. Ustaw tolerancję bezwzględną (<code>atol</code>) i względną (<code>rtol</code>).
+              {readOnly ? "Niezapisane kryteria. Możesz zaznaczyć i skopiować wartości ze szkicu." : (
+                <>Porównaj wartości z wynikiem odniesienia. Ustaw tolerancję bezwzględną (<code>atol</code>) i względną (<code>rtol</code>).</>
+              )}
             </p>
           </div>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+          {!readOnly && <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
             {hasMx3File ? (
               <>
                 <button
@@ -1697,7 +1702,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               <Plus size={12} aria-hidden="true" />
               <span>Dodaj stałe kryterium</span>
             </button>
-          </div>
+          </div>}
         </div>
 
         <div className="tl-table-scroll tl-criteria-table-wrap" tabIndex={0} role="region" aria-label="Tabela asercji i wartości oczekiwanych">
@@ -1711,7 +1716,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 <th scope="col" className="tl-crit-col-tol">atol</th>
                 <th scope="col" className="tl-crit-col-tol">rtol</th>
                 <th scope="col" className="tl-crit-col-unit">Jedn.</th>
-                <th scope="col" className="tl-crit-col-act" aria-label="Akcje" />
+                {!readOnly && <th scope="col" className="tl-crit-col-act" aria-label="Akcje" />}
               </tr>
             </thead>
             <tbody>
@@ -1724,6 +1729,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 <tr key={row.rowKey}>
                   <td data-label="ID" className="tl-crit-col-id">
                     <input
+                      readOnly={readOnly}
                       className="tl-input tl-input--mono"
                       style={{ height: 30, fontSize: 12 }}
                       id={`${fileTabsId}-criterion-${row.rowKey}`}
@@ -1736,6 +1742,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   <td data-label="Źródło" className="tl-crit-col-source">
                     {hasMx3File && (row.kind === "numeric.close" || row.kind === "parity.close") ? (
                       <select
+                        disabled={readOnly}
                         className="tl-select"
                         style={{ height: 30, fontSize: 12 }}
                         aria-label={`Źródło wartości oczekiwanej dla ${row.assertion_id}`}
@@ -1760,6 +1767,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                     {row.kind === "numeric.close" || row.kind === "parity.close" ? (
                       <div className="tl-crit-artifact-pair">
                         <input
+                          readOnly={readOnly}
                           className="tl-input tl-input--mono"
                           style={{ height: 30, fontSize: 12 }}
                           aria-label={`Plik wyniku dla kryterium ${idx + 1}`}
@@ -1767,6 +1775,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                           onChange={(e) => handleUpdateAssertion(idx, { artifact: e.target.value })}
                         />
                         <input
+                          readOnly={readOnly}
                           className="tl-input tl-input--mono"
                           style={{ height: 30, fontSize: 12 }}
                           aria-label={`Pole wyniku dla kryterium ${idx + 1}`}
@@ -1784,6 +1793,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                     {row.kind === "numeric.close" ? (
                       <div>
                         <input
+                          readOnly={readOnly}
                           className="tl-input tl-input--mono tl-input--numeric"
                           style={{ height: 30, fontSize: 12 }}
                           placeholder={row.referenceSha256 ? `sha:${row.referenceSha256.slice(0, 6)}` : "np. 0"}
@@ -1807,6 +1817,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                             : otherBaseline === "baseline_variant" ? "Z wariantu bazowego" : otherBaseline === "analytical" ? "Ze wzorca analitycznego" : "Z MuMax3 Oracle"}
                         </span>
                         <input
+                          readOnly={readOnly}
                           className="tl-input tl-input--mono"
                           style={{ height: 24, fontSize: 11 }}
                           aria-label={`Pole bazowe dla ${row.assertion_id}`}
@@ -1823,6 +1834,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   <td data-label="atol" className="tl-crit-col-tol">
                     {row.kind === "numeric.close" || row.kind === "parity.close" ? (
                       <input
+                        readOnly={readOnly}
                         className="tl-input tl-input--mono tl-input--numeric"
                         style={{ height: 30, fontSize: 12 }}
                         aria-label={`Tolerancja bezwzględna (atol) dla kryterium ${idx + 1}`}
@@ -1837,6 +1849,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   <td data-label="rtol" className="tl-crit-col-tol">
                     {row.kind === "numeric.close" || row.kind === "parity.close" ? (
                       <input
+                        readOnly={readOnly}
                         className="tl-input tl-input--mono tl-input--numeric"
                         style={{ height: 30, fontSize: 12 }}
                         aria-label={`Tolerancja względna (rtol) dla kryterium ${idx + 1}`}
@@ -1850,6 +1863,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   <td data-label="Jedn." className="tl-crit-col-unit">
                     {row.kind === "numeric.close" || row.kind === "parity.close" ? (
                       <input
+                        readOnly={readOnly}
                         className="tl-input tl-input--mono"
                         style={{ height: 30, fontSize: 12 }}
                         aria-label={`Jednostka dla kryterium ${idx + 1}`}
@@ -1860,7 +1874,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                       "—"
                     )}
                   </td>
-                  <td data-label="Akcje" className="tl-crit-col-act">
+                  {!readOnly && <td data-label="Akcje" className="tl-crit-col-act">
                     {row.kind === "numeric.close" || row.kind === "parity.close" ? (
                       <button
                         type="button"
@@ -1877,7 +1891,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                         <Trash2 size={13} aria-hidden="true" />
                       </button>
                     ) : null}
-                  </td>
+                  </td>}
                 </tr>
                 );
               })}
@@ -1886,7 +1900,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         </div>
 
         {/* Dry-run Evaluator Bar */}
-        <div className="tl-dryrun-bar" data-testid="definition-dryrun-bar">
+        {!readOnly && <div className="tl-dryrun-bar" data-testid="definition-dryrun-bar">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <FlaskConical size={14} style={{ color: "var(--fm-hue-physics)" }} aria-hidden="true" />
             <strong style={{ fontSize: 12 }}>Próba do oceny</strong>
@@ -1949,7 +1963,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               ))}
             </div>
           ) : null}
-        </div>
+        </div>}
       </div>
       ) : null}
 
