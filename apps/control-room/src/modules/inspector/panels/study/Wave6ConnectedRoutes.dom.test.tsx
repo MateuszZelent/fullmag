@@ -715,7 +715,10 @@ describe("Wave 6 connected production wiring (Study, Stages, PlanarMonitor, Viz,
       },
     });
     expect(invalidate).toHaveBeenCalledWith(MODEL_SCENE_PATH, 8);
-    expect(invalidate).toHaveBeenCalledWith(MESHING_SHARED_DOMAIN_MANIFEST_PATH, 8);
+    expect(invalidate).toHaveBeenCalledWith(
+      MESHING_SHARED_DOMAIN_MANIFEST_PATH,
+      "study-scene:8",
+    );
   });
 
   it("hydrates RelaxStageInspectorPanel and HysteresisStageInspectorPanel from scene.study and commits via commitTransaction", async () => {

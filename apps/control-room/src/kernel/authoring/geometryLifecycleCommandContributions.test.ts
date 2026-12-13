@@ -339,23 +339,24 @@ describe("geometry lifecycle command contributions", () => {
       mesh_reason: "selected-object",
       mesh_target: { kind: "object_mesh", object_id: "box" },
     });
-    expect(resources.getRevision(MESHING_BUILDS_CURRENT_PATH)).toBe(1);
+    const expectedObjectToken = "object-mesh-completion:cmd-1:box:1";
+    expect(resources.getRevision(MESHING_BUILDS_CURRENT_PATH)).toBe(expectedObjectToken);
     expect(resources.getRevision(SIMULATION_PREPARATION_PATH)).toBe("mesh:1");
     expect(
       resources.getRevision(
         MESHING_OBJECT_TOPOLOGY_PATH.replace("{object_id}", "box"),
       ),
-    ).toBe(1);
+    ).toBe(expectedObjectToken);
     expect(
       resources.getRevision(
         MESHING_OBJECT_REPORT_PATH.replace("{object_id}", "box"),
       ),
-    ).toBe(1);
+    ).toBe(expectedObjectToken);
     expect(
       resources.getRevision(
         MESHING_OBJECT_QUALITY_PATH.replace("{object_id}", "box"),
       ),
-    ).toBe(1);
+    ).toBe(expectedObjectToken);
     expect(meshEvents).toEqual([
       {
         requestId: expect.stringMatching(/^mesh-confirm-/),
@@ -412,7 +413,9 @@ describe("geometry lifecycle command contributions", () => {
       mesh_reason: "shared-domain",
       mesh_target: { kind: "study_domain" },
     });
-    expect(resources.getRevision(MESHING_BUILDS_CURRENT_PATH)).toBe(2);
+    expect(resources.getRevision(MESHING_BUILDS_CURRENT_PATH)).toBe(
+      "mesh-completion:cmd-shared:2",
+    );
     expect(meshEvents).toEqual([
       {
         requestId: expect.stringMatching(/^mesh-confirm-/),
@@ -701,19 +704,20 @@ describe("geometry lifecycle command contributions", () => {
       mesh_reason: "quality_threshold_refinement",
       mesh_target: { kind: "study_domain" },
     });
-    expect(resources.getRevision(MESHING_BUILDS_PATH)).toBe(3);
-    expect(resources.getRevision(MESHING_BUILDS_CURRENT_PATH)).toBe(3);
-    expect(resources.getRevision(MESHING_SUMMARY_PATH)).toBe(3);
-    expect(resources.getRevision(MESHING_SEMANTICS_PATH)).toBe(3);
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(3);
+    const expectedToken = "mesh-completion:cmd-refine:3";
+    expect(resources.getRevision(MESHING_BUILDS_PATH)).toBe(expectedToken);
+    expect(resources.getRevision(MESHING_BUILDS_CURRENT_PATH)).toBe(expectedToken);
+    expect(resources.getRevision(MESHING_SUMMARY_PATH)).toBe(expectedToken);
+    expect(resources.getRevision(MESHING_SEMANTICS_PATH)).toBe(expectedToken);
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(expectedToken);
     expect(resources.getRevision(SIMULATION_PREPARATION_PATH)).toBe("mesh:3");
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_REPORT_PATH)).toBe(3);
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_PATH)).toBe(3);
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_DATA_PATH)).toBe(3);
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH)).toBe(3);
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_REPORT_PATH)).toBe(expectedToken);
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_PATH)).toBe(expectedToken);
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_DATA_PATH)).toBe(expectedToken);
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH)).toBe(expectedToken);
     expect(
       resources.getRevision(MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH),
-    ).toBe(3);
+    ).toBe(expectedToken);
   });
 
   it("uses the FEM capability resource to gate quality refinement", () => {
@@ -1872,7 +1876,9 @@ describe("geometry lifecycle command contributions", () => {
     });
     expect(submit).toHaveBeenCalledOnce();
     expect(confirmations).toHaveBeenCalledOnce();
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(8);
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(
+      "mesh-completion:cmd-resume:8",
+    );
   });
 
   it("preserves mesh resource generations after an authoritative failed build", async () => {
@@ -2200,7 +2206,9 @@ describe("geometry lifecycle command contributions", () => {
       precondition: { scene_revision: 9, mesh_revision: 14 },
       reason: "test_policy_commit",
     });
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(14);
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(
+      "mesh-completion:cmd-fdm-grid:14",
+    );
   });
 
   it("builds the committed FDM grid through an explicit command", async () => {
@@ -2350,7 +2358,9 @@ describe("geometry lifecycle command contributions", () => {
     await expect(
       restoreMeshBuildObservation(context, "cmd-fdm-reload"),
     ).resolves.toEqual({ commandId: "cmd-fdm-reload", status: "completed" });
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(15);
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(
+      "mesh-completion:cmd-fdm-reload:15",
+    );
   });
 
   it("routes geometry.commit-object-draft through the active Inspector edit session for builder.primitive and object.geometry (P0-FE-01)", async () => {
@@ -2593,7 +2603,12 @@ describe("geometry lifecycle command contributions", () => {
     expect(typeof resources.getRevision(SIMULATION_COMMANDS_PATH)).toBe("string");
     expect(typeof resources.getRevision(SESSION_STATUS_RESOURCE_KEY)).toBe("string");
     expect(typeof resources.getRevision(MODEL_GEOMETRY_DIAGNOSTICS_PATH)).toBe("string");
-    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_PATH)).toBe(8);
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_PATH)).toBe(
+      "mesh-completion:cmd-same-1:8",
+    );
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH)).toBe(
+      "mesh-completion:cmd-same-1:8",
+    );
 
     // Must not deadlock currentMeshOperation on the next build.
     const second = await registry.execute("mesh.build-shared-domain", context);

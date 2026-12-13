@@ -2,7 +2,10 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { MODEL_SCENE_PATH } from "@/kernel/api/apiPaths";
+import {
+  MESHING_SHARED_DOMAIN_MANIFEST_PATH,
+  MODEL_SCENE_PATH,
+} from "@/kernel/api/apiPaths";
 import type { SceneResource } from "@/kernel/api/apiTypes";
 import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import { KernelContext } from "@/kernel/KernelContext";
@@ -192,6 +195,10 @@ describe("useConnectedStudyAuthoring revision resync & commit publication (MO-8,
         expect.any(String),
       );
       expect(invalidate).toHaveBeenCalledWith(MODEL_SCENE_PATH, 8);
+      expect(invalidate).toHaveBeenCalledWith(
+        MESHING_SHARED_DOMAIN_MANIFEST_PATH,
+        "study-scene:8",
+      );
     } finally {
       await act(async () => root.unmount());
     }

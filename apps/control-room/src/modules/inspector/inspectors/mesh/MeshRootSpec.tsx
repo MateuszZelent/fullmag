@@ -116,6 +116,8 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
     asNumber(asRecord(scene.data)?.revision) ??
     asNumber(asRecord(scene.data)?.scene_revision);
   const manifestSourceRev = asNumber(asRecord(manifest.data)?.source_scene_revision);
+  const manifestValidatedRev =
+    asNumber(asRecord(manifest.data)?.validated_for_scene_revision) ?? manifestSourceRev;
   const resolvedCounts = resolveMeshTopologyCounts(manifest.data?.topology_counts);
   const femElements =
     resolvedCounts?.element_count ??
@@ -298,7 +300,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
             return { label: "Ready", tone: "ok" };
           }
           if (!manifest.data) return { label: "Not built", tone: "neutral" };
-          if (sceneRev !== null && manifestSourceRev !== null && manifestSourceRev < sceneRev) {
+          if (sceneRev !== null && manifestValidatedRev !== null && manifestValidatedRev < sceneRev) {
             return { label: "Stale", tone: "warn" };
           }
           return { label: "Ready", tone: "ok" };
@@ -403,8 +405,8 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
           }
         } else if (
           sceneRev !== null &&
-          manifestSourceRev !== null &&
-          manifestSourceRev < sceneRev
+          manifestValidatedRev !== null &&
+          manifestValidatedRev < sceneRev
         ) {
           list.push({
             id: "fem-stale-mesh",
@@ -414,7 +416,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
                 requestBuildFemMesh("mesh.root.notice");
               },
             },
-            text: `Geometry or mesh policy changed since scene revision ${manifestSourceRev} (current revision ${sceneRev}). Rebuild mesh before running solvers.`,
+            text: `Geometry or mesh policy changed since scene revision ${manifestValidatedRev} (current revision ${sceneRev}). Rebuild mesh before running solvers.`,
             title: "Shared-domain mesh is stale",
             tone: "warn",
           });
@@ -859,7 +861,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
     hasAuthoredFdmSizing,
     kernel,
     manifest.data,
-    manifestSourceRev,
+    manifestValidatedRev,
     persistFdmDiscretizationPolicy,
     scene.data,
     sceneRev,

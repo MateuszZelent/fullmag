@@ -376,17 +376,31 @@ export function useKernelStudyAuthoring(selection: Selection) {
   const invalidateStudyResources = useCallback(
     (revision: number) => {
       if (!kernel.resources?.invalidate) return;
+      // MO-11a: use an opaque `study-scene:<rev>` token for non-scene resources
+      // so `MESHING_SHARED_DOMAIN_MANIFEST_PATH` (which may hold a higher numeric
+      // mesh/build revision) always refetches fresh `validated_for_scene_revision`
+      // after Study stage commits instead of being dropped by `isOlderNumericRevision`.
+      const studySceneToken = `study-scene:${revision}`;
       kernel.resources.invalidate(MODEL_SCENE_PATH, revision);
-      kernel.resources.invalidate(MODEL_READINESS_PATH, revision);
-      kernel.resources.invalidate(MODEL_STUDY_PATH, revision);
-      kernel.resources.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, revision);
-      kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, revision);
-      kernel.resources.invalidate(SIMULATION_STAGES_EXECUTION_PATH, revision);
-      kernel.resources.invalidate(SIMULATION_COMMANDS_PATH, revision);
-      kernel.resources.invalidate(SIMULATION_STAGES_RESULTS_PATH, revision);
+      kernel.resources.invalidate(MODEL_READINESS_PATH, studySceneToken);
+      kernel.resources.invalidate(MODEL_STUDY_PATH, studySceneToken);
+      kernel.resources.invalidate(
+        MESHING_SHARED_DOMAIN_MANIFEST_PATH,
+        studySceneToken,
+      );
+      kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, studySceneToken);
+      kernel.resources.invalidate(
+        SIMULATION_STAGES_EXECUTION_PATH,
+        studySceneToken,
+      );
+      kernel.resources.invalidate(SIMULATION_COMMANDS_PATH, studySceneToken);
+      kernel.resources.invalidate(
+        SIMULATION_STAGES_RESULTS_PATH,
+        studySceneToken,
+      );
       kernel.resources.invalidatePrefix?.(
         `${SIMULATION_STAGES_RESULTS_PATH}?`,
-        revision,
+        studySceneToken,
       );
     },
     [kernel.resources],

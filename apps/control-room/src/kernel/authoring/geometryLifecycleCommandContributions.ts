@@ -700,31 +700,35 @@ function invalidateAllMeshRebuildResources(
   revision: string | number,
   completionToken: string,
 ): void {
+  // MO-6b: pass opaque `completionToken` (not bare numeric `mesh_revision`) to
+  // all mesh-derived resources so command-completion invalidation is never
+  // dropped by `isOlderNumericRevision` when `mesh_build_revision > mesh_revision`
+  // and never collides with a cached `snapshot.revision`.
   context.resources?.invalidate(SIMULATION_COMMANDS_PATH, completionToken);
   context.resources?.invalidate(SESSION_STATUS_RESOURCE_KEY, completionToken);
-  context.resources?.invalidate(MESHING_BUILDS_PATH, revision);
-  context.resources?.invalidate(MESHING_BUILDS_CURRENT_PATH, revision);
-  context.resources?.invalidate(MESHING_BUILDS_LATEST_SUCCESSFUL_PATH, revision);
-  context.resources?.invalidate(MESHING_SUMMARY_PATH, revision);
-  context.resources?.invalidate(MESHING_SEMANTICS_PATH, revision);
-  context.resources?.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, revision);
-  context.resources?.invalidate(MESHING_SHARED_DOMAIN_REPORT_PATH, revision);
-  context.resources?.invalidate(MESHING_SHARED_DOMAIN_QUALITY_PATH, revision);
-  context.resources?.invalidate(MESHING_SHARED_DOMAIN_QUALITY_DATA_PATH, revision);
-  context.resources?.invalidate(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH, revision);
+  context.resources?.invalidate(MESHING_BUILDS_PATH, completionToken);
+  context.resources?.invalidate(MESHING_BUILDS_CURRENT_PATH, completionToken);
+  context.resources?.invalidate(MESHING_BUILDS_LATEST_SUCCESSFUL_PATH, completionToken);
+  context.resources?.invalidate(MESHING_SUMMARY_PATH, completionToken);
+  context.resources?.invalidate(MESHING_SEMANTICS_PATH, completionToken);
+  context.resources?.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, completionToken);
+  context.resources?.invalidate(MESHING_SHARED_DOMAIN_REPORT_PATH, completionToken);
+  context.resources?.invalidate(MESHING_SHARED_DOMAIN_QUALITY_PATH, completionToken);
+  context.resources?.invalidate(MESHING_SHARED_DOMAIN_QUALITY_DATA_PATH, completionToken);
+  context.resources?.invalidate(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH, completionToken);
   context.resources?.invalidate(
     MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH,
-    revision,
+    completionToken,
   );
   context.resources?.invalidate(MESHING_UNIVERSE_POLICY_PATH, completionToken);
-  context.resources?.invalidate(MESHING_UNIVERSE_QUALITY_PATH, revision);
-  context.resources?.invalidate(MESHING_UNIVERSE_REPORT_PATH, revision);
-  context.resources?.invalidate(MODEL_READINESS_PATH, revision);
+  context.resources?.invalidate(MESHING_UNIVERSE_QUALITY_PATH, completionToken);
+  context.resources?.invalidate(MESHING_UNIVERSE_REPORT_PATH, completionToken);
+  context.resources?.invalidate(MODEL_READINESS_PATH, completionToken);
   context.resources?.invalidate(MODEL_GEOMETRY_VALIDATION_PATH, completionToken);
   context.resources?.invalidate(MODEL_GEOMETRY_DIAGNOSTICS_PATH, completionToken);
   context.resources?.invalidate(SIMULATION_PREPARATION_PATH, `mesh:${revision}`);
-  context.resources?.invalidate(DATA_DOMAIN_META_PATH, revision);
-  context.resources?.invalidate(DATA_DOMAIN_TOPOLOGY_PATH, revision);
+  context.resources?.invalidate(DATA_DOMAIN_META_PATH, completionToken);
+  context.resources?.invalidate(DATA_DOMAIN_TOPOLOGY_PATH, completionToken);
   context.resources?.invalidate(DATA_MESH_REGION_MEMBERSHIPS_PATH, completionToken);
   context.resources?.invalidatePrefix?.(
     `${DATA_MESH_REGION_MEMBERSHIP_PATH}:`,
@@ -748,15 +752,15 @@ function invalidateObjectMeshResources(
   invalidateAllMeshRebuildResources(context, revision, completionToken);
   context.resources?.invalidate(
     objectResourceKey(MESHING_OBJECT_TOPOLOGY_PATH, objectId),
-    revision,
+    completionToken,
   );
   context.resources?.invalidate(
     objectResourceKey(MESHING_OBJECT_REPORT_PATH, objectId),
-    revision,
+    completionToken,
   );
   context.resources?.invalidate(
     objectResourceKey(MESHING_OBJECT_QUALITY_PATH, objectId),
-    revision,
+    completionToken,
   );
 }
 

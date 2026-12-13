@@ -1,7 +1,7 @@
 "use client";
 
 import { Gauge, ShieldCheck } from "lucide-react";
-import { useCallback, useEffect, useMemo, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, type ReactNode } from "react";
 
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
@@ -142,6 +142,32 @@ export function MeshQualityInspectorSpecPanel({
   const baseline = useMemo<MeshQualityDraft>(() => ({ metric: "all" }), []);
 
   const rawData = asRecord(qualityGatesRes.data);
+  const gatesDataRevision = asNumber(rawData?.revision);
+  const lastRefetchedGatesPairRef = useRef<string | null>(null);
+  const refetchQualityGates = qualityGatesRes.refetch;
+  useEffect(() => {
+    if (
+      currentMeshRevision === null ||
+      qualityGatesRes.status !== "ready" ||
+      gatesDataRevision === null ||
+      gatesDataRevision === currentMeshRevision ||
+      typeof refetchQualityGates !== "function"
+    ) {
+      return;
+    }
+    const pairKey = `${currentMeshRevision}:${gatesDataRevision}`;
+    if (lastRefetchedGatesPairRef.current === pairKey) {
+      return;
+    }
+    lastRefetchedGatesPairRef.current = pairKey;
+    void refetchQualityGates();
+  }, [
+    currentMeshRevision,
+    gatesDataRevision,
+    qualityGatesRes.status,
+    refetchQualityGates,
+  ]);
+
   const mixedCertificate = useMemo(() => {
     if (rawData && Object.hasOwn(rawData, "revision")) {
       return resolveCurrentMixedCertificateQualityPresentation({

@@ -72,6 +72,7 @@ import type {
   MeshCapabilitiesResource,
   MeshLastSuccessfulBuildResource,
   MeshSemanticsResource,
+  MeshSharedDomainManifestResource,
   MeshSummaryResource,
   QuantityCatalogResource,
   SceneResource,
@@ -1323,6 +1324,7 @@ export interface RibbonBuildContext {
   meshBuildCurrent?: MeshActiveBuildResource | null;
   meshBuildLatest?: MeshLastSuccessfulBuildResource | null;
   meshCapabilities?: MeshCapabilitiesResource | null;
+  meshManifest?: MeshSharedDomainManifestResource | null;
   meshSemantics?: MeshSemanticsResource | null;
   meshSummary?: MeshSummaryResource | null;
   resources?: RibbonResourceInvalidator;
@@ -2376,7 +2378,9 @@ function hasMatchingRunningCommand(
 }
 
 function lastSuccessfulMeshIsStale(context: RibbonBuildContext): boolean {
-  const builtFrom = context.meshBuildLatest?.source_scene_revision;
+  const builtFrom =
+    context.meshManifest?.validated_for_scene_revision ??
+    context.meshBuildLatest?.source_scene_revision;
   const currentScene = context.sessionStatus?.resources.scene_revision;
   return (
     builtFrom !== null &&

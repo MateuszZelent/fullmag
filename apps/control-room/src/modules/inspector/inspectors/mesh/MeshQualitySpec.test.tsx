@@ -1,6 +1,9 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
+import { installSimulationPreparationTestDom } from "@/kernel/layout/simulationPreparationTestDom.test-support";
 import { MeshQualityInspectorSpecPanel } from "./MeshQualitySpec";
 
 const mocks = vi.hoisted(() => ({
@@ -32,6 +35,7 @@ const mocks = vi.hoisted(() => ({
     },
     statistics: null,
   } as Record<string, unknown>,
+  qualityGatesRefetch: vi.fn(),
   sharedQualityData: null as Record<string, unknown> | null,
   semanticsData: {
     mesh_build_diagnostics: {
@@ -71,6 +75,7 @@ vi.mock("@/kernel/resources/geometryLifecycleResources", async (importOriginal) 
     ...actual,
     useMeshSharedDomainQualityGatesResource: () => ({
       data: mocks.qualityGatesData,
+      refetch: mocks.qualityGatesRefetch,
       status: "ready",
       error: null,
     }),
@@ -272,6 +277,50 @@ describe("MeshQualityInspectorSpecPanel", () => {
       mocks.qualityGatesData = prevGates;
       mocks.semanticsData = prevSemantics;
       mocks.sharedQualityData = prevSharedQuality;
+    }
+  });
+
+  it("triggers a bounded refetch when quality-gates data.revision lags behind currentMeshRevision (MO-6b)", async () => {
+    const prevGates = mocks.qualityGatesData;
+    const dom = installSimulationPreparationTestDom();
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    mocks.qualityGatesRefetch.mockReset();
+
+    try {
+      mocks.qualityGatesData = {
+        revision: 3, // lags behind currentMeshRevision (5)
+        gates: { checks: [{ id: "min_sicn", status: "pass", value: "0.42" }] },
+        statistics: { element_count: 16402 },
+      };
+
+      const element = (
+        <MeshQualityInspectorSpecPanel
+          selection={{
+            kind: "mesh.quality",
+            label: "Quality Gates",
+            nodeId: "model:mesh:quality",
+            objectId: null,
+            ref: null,
+          }}
+        />
+      );
+
+      await act(async () => {
+        root.render(element);
+      });
+      expect(mocks.qualityGatesRefetch).toHaveBeenCalledTimes(1);
+
+      // Re-rendering with the same mismatched pair must not loop
+      await act(async () => {
+        root.render(element);
+      });
+      expect(mocks.qualityGatesRefetch).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+      mocks.qualityGatesData = prevGates;
     }
   });
 });

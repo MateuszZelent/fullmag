@@ -2181,8 +2181,12 @@ describe("RealtimeInvalidationBridge", () => {
       type: "resource.batch_changed",
     });
 
-    expect(resources.getRevision(scopedRegionKey)).toBe(71);
-    expect(resources.getRevision(singleRegionKey)).toBe(71);
+    expect(resources.getRevision(scopedRegionKey)).toBe(
+      dependentRevision(MESHING_BUILDS_LATEST_SUCCESSFUL_PATH, 71),
+    );
+    expect(resources.getRevision(singleRegionKey)).toBe(
+      dependentRevision(MESHING_BUILDS_LATEST_SUCCESSFUL_PATH, 71),
+    );
 
     bridge.handleEvent({
       payload: {
@@ -2200,5 +2204,43 @@ describe("RealtimeInvalidationBridge", () => {
     expect(resources.getRevision(SIMULATION_RUN_CURRENT_PATH)).toBe(
       dependentRevision(SIMULATION_STAGES_EXECUTION_PATH, 88),
     );
+  });
+
+  it("isolates mesh_build_revision from mesh_revision so quality-gates never gets dropped or collides with cached data.revision (MO-6b)", () => {
+    const bus = new EventBus<KernelEventMap>();
+    const resources = new ResourceInvalidationController(bus);
+    const bridge = new RealtimeInvalidationBridge(resources);
+    const seenRevisions: Array<string | number> = [];
+
+    resources.subscribe(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH, (rev) => {
+      seenRevisions.push(rev);
+    });
+
+    // Build #4 completion delivers high numeric mesh_build_revision (42) on latest-successful
+    bridge.handleEvent({
+      payload: {
+        changes: [
+          {
+            recommended_fetch: MESHING_BUILDS_LATEST_SUCCESSFUL_PATH,
+            resource: "mesh-builds",
+            revision: 42,
+          },
+        ],
+      },
+      type: "resource.batch_changed",
+    });
+
+    const firstRev = resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH);
+    expect(firstRev).toBe(dependentRevision(MESHING_BUILDS_LATEST_SUCCESSFUL_PATH, 42));
+    // Must NOT be raw numeric 42 (prevents colliding with cached snapshot.revision === 42
+    // or dropping subsequent mesh_revision = 22 invalidations).
+    expect(typeof firstRev).toBe("string");
+
+    // Subsequent lower numeric mesh_revision (22) AND opaque completionToken must both advance cleanly
+    resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH, "mesh-completion:cmd-4:22");
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH)).toBe(
+      "mesh-completion:cmd-4:22",
+    );
+    expect(seenRevisions).toEqual([firstRev, "mesh-completion:cmd-4:22"]);
   });
 });
