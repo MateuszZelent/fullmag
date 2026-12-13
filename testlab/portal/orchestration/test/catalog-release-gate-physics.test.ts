@@ -188,6 +188,14 @@ test("rejects declarative catalog stub entries lacking scenario.py or reference 
   });
 });
 
+test("the flower-state gate does not take ownership of the imported static demagcube study", () => {
+  const { scenarios } = loadAndVerifyRepoSuitesCatalog();
+  assert.ok(!scenarios.some((entry) => entry.scenario_id === "mx3-demagcube"));
+  const flower = scenarios.find((entry) => entry.scenario_id === "mx3-demagcube-flower-state");
+  assert.equal(flower?.study_family, "magnetostatics_flower");
+  assert.equal(flower?.catalog_tier, "release_gate");
+});
+
 test("loads all Release Gate v1 4-lane physics scenarios from disk with valid sha256 references and prevents exploratory stub qualification", () => {
   assert.equal(
     typeof loadAndVerifyRepoSuitesCatalog,
@@ -199,7 +207,7 @@ test("loads all Release Gate v1 4-lane physics scenarios from disk with valid sh
   const releaseGateIds = [
     "anisenergy-parity-convergence",
     "regional-exchange-spatial-convergence",
-    "mx3-demagcube",
+    "mx3-demagcube-flower-state",
     "demag-sphere-analytic",
     "mumag-sp4",
   ] as const;
@@ -330,7 +338,7 @@ test("all Release Gate v1 numeric.close and parity.close assertions match scenar
     t_mx_zero_s: 1.3841947434177254e-10,
   };
 
-  for (const id of ["mx3-demagcube", "demag-sphere-analytic", "mumag-sp4"] as const) {
+  for (const id of ["mx3-demagcube-flower-state", "demag-sphere-analytic", "mumag-sp4"] as const) {
     const entry = catalog.scenarios.find((s) => s.scenario_id === id);
     assert.ok(entry);
     const yamlManifest = parseScenarioManifestYaml(
@@ -1121,7 +1129,7 @@ test("marks all 5 release_gate physics scenarios as needs_rerun on fullmag-mesh,
   const releaseGateIds = [
     "anisenergy-parity-convergence",
     "regional-exchange-spatial-convergence",
-    "mx3-demagcube",
+    "mx3-demagcube-flower-state",
     "demag-sphere-analytic",
     "mumag-sp4",
   ] as const;
