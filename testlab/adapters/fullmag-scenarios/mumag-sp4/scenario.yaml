@@ -1,0 +1,70 @@
+schema_version: testlab/v1
+scenario_id: mumag-sp4
+title: "NIST muMAG Standard Problem #4 — 4-Lane S-State & Switching Trajectory Validation"
+goal: "Validate full two-stage NIST muMAG Standard Problem #4 (500 x 125 x 3 nm Permalloy, Ms = 800 kA/m, Aex = 13 pJ/m, alpha = 0.02, Stage 1 S-state relaxation + Stage 2 switching under mu0 H1 = (-24.6, 4.3, 0.0) mT) across all 4 Fullmag lanes (fdm_cpu, fdm_gpu, fem_cpu, fem_gpu), MuMax3 Oracle, and NIST OOMMF reference."
+mode: solver_headless
+entrypoint: scenario.py
+target: fullmag-solver
+profile: fullmag-solver-gpu
+timeout_s: 1200
+inputs:
+  - input_id: sp4_nist_ref
+    path: references/sp4_reference.json
+    sha256: "ce345df4a4326863335b3ae4f00b7f76d2080f5639d1c58a1cae6d14cf45923c"
+    description: "NIST muMAG Standard Problem #4 Field 1 OOMMF reference zero-crossing time and equilibrium S-state averages."
+steps:
+  - step_id: solve
+    action: "Run Stage 1 zero-field relaxation to equilibrium S-state followed by Stage 2 1 ns LLG switching under mu0 H1 = (-24.6, 4.3, 0.0) mT across FDM/FEM CPU/GPU lanes and MuMax3 Oracle."
+assertions:
+  - assertion_id: solver_ok
+    step_id: solve
+    kind: solver.completed
+    description: "Solver variant completes both stages with verified all-stage provenance and zero GPU fallback."
+  - assertion_id: s_state_field3d
+    step_id: solve
+    kind: field3d.close
+    quantity: m
+    baseline_source: oracle_mumax3
+    stage_id: stage_1_s_state
+    invariance: none
+    max_rel_l2_interior: 0.015
+    max_linf_interior: 0.05
+    interior_margin_cells: 1
+    retain_raw_field_archive: on_failure
+    description: "Equilibrium Stage 1 S-state 3D magnetization texture matches MuMax3 reference within 1.5% interior L2."
+  - assertion_id: mx_switching_trajectory
+    step_id: solve
+    kind: series.close
+    metric: mx
+    unit: "1"
+    baseline_source: oracle_mumax3
+    max_rel_l2: 0.08
+    max_linf: 0.2
+    max_switch_time_err_s: 2.5e-11
+    min_domain_coverage: 0.98
+    description: "Longitudinal <mx(t)> switching trajectory and zero-crossing shift (<= 25 ps) match MuMax3 Oracle."
+  - assertion_id: my_switching_trajectory
+    step_id: solve
+    kind: series.close
+    metric: my
+    unit: "1"
+    baseline_source: oracle_mumax3
+    max_rel_l2: 0.1
+    max_linf: 0.25
+    min_domain_coverage: 0.98
+    description: "Transverse <my(t)> domain-wall chirality and ringdown trajectory match MuMax3 Oracle."
+  - assertion_id: mx_zero_crossing_nist
+    step_id: solve
+    kind: numeric.close
+    actual:
+      artifact: observables.json
+      field: t_mx_zero_s
+    reference:
+      sha256: "ce345df4a4326863335b3ae4f00b7f76d2080f5639d1c58a1cae6d14cf45923c"
+      field: t_mx_zero_s
+      source: nist-mumag-sp4-field1
+    norm: abs
+    unit: s
+    atol: 2.5e-11
+    rtol: 0
+    description: "First <mx(t)> = 0 switching time agrees with NIST OOMMF SP4 Field 1 reference within 25 ps."

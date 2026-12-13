@@ -226,6 +226,10 @@ import {
 } from "@testlab/verification";
 
 import { ActivityTouchBuffer, type ActivityTouchFlushResult } from "./activity-touch-buffer.js";
+import {
+  CatalogIntegrityError,
+  LEGACY_DECLARATIVE_STUB_HEADER,
+} from "./catalog-loader.js";
 import { buildScenarioVersionDiff, computeCriteriaDiffHash } from "./diff.js";
 import {
   ConflictError,
@@ -6914,11 +6918,47 @@ export class TestLabStore {
         const actualJson = loadedActual.value;
         const refSha = assertion.reference.sha256?.trim().toLowerCase() ?? "";
 
-        const extractedActual = extractNumericPayloadField(
+        let extractedActual = extractNumericPayloadField(
           actualJson,
           assertion.actual.field,
           assertion.unit,
         );
+        if (
+          !extractedActual &&
+          assertion.actual.artifact === "observables.json" &&
+          (assertion.actual.field === "t_mx_zero_s" ||
+            assertion.actual.field === "mx_zero_crossing_s")
+        ) {
+          const seriesForCrossing = this.readParsedAttemptSeriesInternal(attemptId, undefined, {
+            seriesCache: attemptSeriesCache,
+            uploadedArtifacts,
+          });
+          const mxCurve = seriesForCrossing?.parsed.columns.mx;
+          if (seriesForCrossing && mxCurve) {
+            const xs = seriesForCrossing.parsed.xValues;
+            const ys = mxCurve;
+            const nPts = Math.min(xs.length, ys.length);
+            for (let k = 1; k < nPts; k += 1) {
+              const t0 = xs[k - 1]!;
+              const t1 = xs[k]!;
+              const v0 = ys[k - 1]!;
+              const v1 = ys[k]!;
+              if (
+                Number.isFinite(t0) &&
+                Number.isFinite(t1) &&
+                Number.isFinite(v0) &&
+                Number.isFinite(v1) &&
+                t1 > t0 &&
+                ((v0 > 0 && v1 <= 0) || (v0 < 0 && v1 >= 0))
+              ) {
+                const denom = v0 - v1;
+                const crossingS = t0 + (denom !== 0 ? v0 / denom : 0) * (t1 - t0);
+                extractedActual = { value: crossingS, unit: "s" };
+                break;
+              }
+            }
+          }
+        }
         if (!extractedActual) {
           return {
             evidence: null,
@@ -19313,6 +19353,83 @@ export class TestLabStore {
 
   // ── Declarative Git Catalog Sync (testlab/catalog/repo-suites.json) ──
 
+  private registerRawPackageReferenceFiles(
+    scenarioId: string,
+    packageFiles?: Record<string, string> | null,
+  ): void {
+    if (!packageFiles || typeof packageFiles !== "object") return;
+    for (const [relPath, rawContent] of Object.entries(packageFiles)) {
+      const normalized = relPath.replace(/\\/g, "/");
+      if (
+        !normalized.startsWith("references/") ||
+        !normalized.endsWith(".json") ||
+        typeof rawContent !== "string"
+      ) {
+        continue;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawContent);
+      } catch (err) {
+        throw new CatalogIntegrityError(
+          "CATALOG_REFERENCE_SHA_MISMATCH",
+          scenarioId,
+          `Plik referencyjny '${normalized}' zawiera niepoprawny JSON: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new CatalogIntegrityError(
+          "CATALOG_REFERENCE_SHA_MISMATCH",
+          scenarioId,
+          `Plik referencyjny '${normalized}' musi zawierać obiekt JSON.`,
+        );
+      }
+      const rawBuf = Buffer.from(rawContent, "utf8");
+      const sha256 = sha256Buffer(rawBuf);
+      const relativeStoragePath = `references/${sha256}.json`;
+      const fullPath = path.join(this.artifactsDir, relativeStoragePath);
+      mkdirSync(path.dirname(fullPath), { recursive: true });
+      writeFileSync(fullPath, rawBuf);
+
+      const recObj = parsed as Record<string, unknown>;
+      const topUnit = typeof recObj.unit === "string" ? recObj.unit.trim() : "";
+      const sourceDesc =
+        typeof recObj.source === "string" && recObj.source.trim().length > 0
+          ? recObj.source.trim()
+          : `Git catalog reference ${scenarioId}/${normalized}`;
+
+      this.runInTransaction(() => {
+        const existingRef = this.db
+          .prepare("SELECT reference_id FROM reference_artifacts WHERE sha256 = ?")
+          .get(sha256) as { reference_id: string } | undefined;
+        if (existingRef) return;
+        const now = nowIso();
+        const referenceId = `ref_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+        this.db
+          .prepare(
+            `INSERT INTO reference_artifacts (
+              reference_id, sha256, name, unit, source_description,
+              approved_by, approved_at, storage_path, metadata_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            referenceId,
+            sha256,
+            `${scenarioId}:${path.posix.basename(normalized)}`,
+            topUnit,
+            sourceDesc,
+            "catalog",
+            now,
+            relativeStoragePath,
+            JSON.stringify({ scenario_id: scenarioId, package_path: normalized }),
+            now,
+          );
+      });
+    }
+  }
+
   syncDeclarativeCatalog(entries: readonly DeclarativeCatalogEntry[]): {
     readonly created: number;
     readonly updated: number;
@@ -19323,17 +19440,98 @@ export class TestLabStore {
     let unchanged = 0;
 
     for (const entry of entries) {
-      const expectedEntrypoint = expectedEntrypointForMode(entry.mode);
-      const resolvedEntrypointSource =
-        entry.entrypoint_source ??
-        entry.package_files?.[expectedEntrypoint] ??
-        "# Managed by declarative FullMagValid catalog\n";
       if (entry.catalog_tier !== undefined && !isCatalogTier(entry.catalog_tier)) {
         throw new ValidationError(
           `Nieprawidłowa wartość catalog_tier w katalogu deklaratywnym dla '${entry.scenario_id}'.`,
         );
       }
       const catalogTier: CatalogTier = entry.catalog_tier ?? "pr_gate";
+      const expectedEntrypoint = expectedEntrypointForMode(entry.mode);
+      const effectiveAdapter =
+        entry.execution_adapter ??
+        (entry.target === "fullmag-repo-unit"
+          ? "repo_command"
+          : entry.target === "github-actions"
+            ? "external_ci"
+            : undefined);
+      const isSourceOrExternalSuite =
+        effectiveAdapter === "repo_command" || effectiveAdapter === "external_ci";
+
+      const candidateEntrypointSource =
+        entry.entrypoint_source ?? entry.package_files?.[expectedEntrypoint];
+      const hasRealEntrypoint =
+        typeof candidateEntrypointSource === "string" &&
+        candidateEntrypointSource.trim().length > 0 &&
+        candidateEntrypointSource.trim() !== LEGACY_DECLARATIVE_STUB_HEADER;
+
+      if (!isSourceOrExternalSuite && (catalogTier === "pr_gate" || catalogTier === "release_gate")) {
+        if (!hasRealEntrypoint) {
+          throw new CatalogIntegrityError(
+            "CATALOG_MISSING_SCENARIO_PACKAGE",
+            entry.scenario_id,
+            `Scenariusz bramkujący '${entry.scenario_id}' (${catalogTier}) nie posiada rzeczywistego pliku wejściowego '${expectedEntrypoint}'.`,
+          );
+        }
+        if (
+          entry.source_kind === "mx3" &&
+          (!entry.package_files?.["reference.mx3"] ||
+            entry.package_files["reference.mx3"].trim().length === 0)
+        ) {
+          throw new CatalogIntegrityError(
+            "CATALOG_MISSING_SCENARIO_PACKAGE",
+            entry.scenario_id,
+            `Scenariusz '${entry.scenario_id}' (source_kind='mx3') wymaga niepustego pliku 'reference.mx3'.`,
+          );
+        }
+      }
+
+      this.registerRawPackageReferenceFiles(entry.scenario_id, entry.package_files);
+
+      const inlineRefNames = new Set(
+        (entry.inline_references ?? [])
+          .map((r) => (typeof r?.name === "string" ? r.name.trim() : ""))
+          .filter((n) => n.length > 0),
+      );
+
+      if (!isSourceOrExternalSuite && (catalogTier === "pr_gate" || catalogTier === "release_gate")) {
+        for (const assertion of entry.assertions ?? []) {
+          if (!assertion || assertion.kind !== "numeric.close") continue;
+          const numAssertion = assertion as NumericCloseAssertion;
+          const rawSha =
+            typeof numAssertion.reference?.sha256 === "string"
+              ? numAssertion.reference.sha256.trim()
+              : "";
+          const lowerSha = rawSha.toLowerCase();
+          if (rawSha.length > 0 && !inlineRefNames.has(rawSha)) {
+            if (!SHA256_RE.test(lowerSha) || !this.getReferenceArtifact(lowerSha)) {
+              throw new CatalogIntegrityError(
+                "CATALOG_REFERENCE_SHA_MISMATCH",
+                entry.scenario_id,
+                `Asercja '${numAssertion.assertion_id}' w '${entry.scenario_id}' odwołuje się do brakującego lub niezweryfikowanego artefaktu referencyjnego sha256='${rawSha}'.`,
+              );
+            }
+          } else if (
+            !inlineRefNames.has(rawSha) &&
+            !isValidInlineExpectedNumericValue(numAssertion.expected_value)
+          ) {
+            throw new CatalogIntegrityError(
+              "CATALOG_REFERENCE_SHA_MISMATCH",
+              entry.scenario_id,
+              `Asercja numeric.close '${numAssertion.assertion_id}' w '${entry.scenario_id}' nie posiada zweryfikowanego reference.sha256 ani inline expected_value.`,
+            );
+          }
+        }
+      }
+
+      const shouldQualify = isSourceOrExternalSuite || hasRealEntrypoint;
+      const resolvedEntrypointSource = hasRealEntrypoint
+        ? candidateEntrypointSource!
+        : isSourceOrExternalSuite
+          ? "# Command/CI suite managed by repo-suites.json\n"
+          : entry.mode === "ui"
+            ? "// Exploratory draft placeholder (unqualified)\n"
+            : "# Exploratory draft placeholder (unqualified)\n";
+
       const draft: ScenarioDraftInput = {
         scenario_id: entry.scenario_id,
         title: entry.title,
@@ -19364,21 +19562,30 @@ export class TestLabStore {
         catalog_tier: catalogTier,
       };
 
+      const targetStatus = shouldQualify ? "active" : "draft";
+      const targetQualStatus = shouldQualify ? "qualified" : "draft";
+
       const existing = this.getScenario(entry.scenario_id);
       if (!existing) {
         const createdDetail = this.createScenarioDraft(draft);
         const now = nowIso();
         this.runInTransaction(() => {
           this.db
-            .prepare("UPDATE scenario_versions SET qualification_status = 'qualified' WHERE version_id = ?")
-            .run(createdDetail.latest_version_id);
+            .prepare("UPDATE scenario_versions SET qualification_status = ? WHERE version_id = ?")
+            .run(targetQualStatus, createdDetail.latest_version_id);
           this.db
             .prepare(
               `UPDATE scenarios
-                  SET status = 'active', active_version_id = ?, catalog_managed = 1, catalog_tier = ?, updated_at = ?
+                  SET status = ?, active_version_id = ?, catalog_managed = 1, catalog_tier = ?, updated_at = ?
                 WHERE scenario_id = ?`,
             )
-            .run(createdDetail.latest_version_id, catalogTier, now, createdDetail.scenario_id);
+            .run(
+              targetStatus,
+              shouldQualify ? createdDetail.latest_version_id : null,
+              catalogTier,
+              now,
+              createdDetail.scenario_id,
+            );
         });
         created += 1;
         continue;
@@ -19396,6 +19603,7 @@ export class TestLabStore {
       const nextPkgSha = computePackageSha256(validation.manifest_yaml, extraFiles);
       const nextTaxonomy = resolveScenarioTaxonomy(resolvedDraft, validation.manifest!);
       const metadataSame =
+        existing.status === targetStatus &&
         existing.catalog_tier === catalogTier &&
         existing.test_level === nextTaxonomy.test_level &&
         existing.product_area === nextTaxonomy.product_area &&
@@ -19421,15 +19629,21 @@ export class TestLabStore {
       const now = nowIso();
       this.runInTransaction(() => {
         this.db
-          .prepare("UPDATE scenario_versions SET qualification_status = 'qualified' WHERE version_id = ?")
-          .run(res.version.version_id);
+          .prepare("UPDATE scenario_versions SET qualification_status = ? WHERE version_id = ?")
+          .run(targetQualStatus, res.version.version_id);
         this.db
           .prepare(
             `UPDATE scenarios
-                SET status = 'active', active_version_id = ?, catalog_managed = 1, catalog_tier = ?, updated_at = ?
+                SET status = ?, active_version_id = ?, catalog_managed = 1, catalog_tier = ?, updated_at = ?
               WHERE scenario_id = ?`,
           )
-          .run(res.version.version_id, catalogTier, now, entry.scenario_id);
+          .run(
+            targetStatus,
+            shouldQualify ? res.version.version_id : null,
+            catalogTier,
+            now,
+            entry.scenario_id,
+          );
       });
       updated += 1;
     }

@@ -17,12 +17,15 @@ export const DEFAULT_WATCH_PATHS_BY_AREA: Record<ProductArea, readonly string[]>
     "crates/fullmag-plan/**",
     "crates/fullmag-ir/**",
     "crates/fullmag-runner/**",
-    "crates/fullmag-session/**",
-    "crates/fullmag-build-info/**",
+    "crates/fullmag-py-core/**",
     "backends/fdm/**",
-    "packages/fullmag-py/**",
-    "Cargo.toml",
-    "Cargo.lock",
+    "packages/fullmag-py/src/fullmag/world.py",
+    "packages/fullmag-py/src/fullmag/_core.py",
+    "packages/fullmag-py/src/fullmag/world/**",
+    "packages/fullmag-py/src/fullmag/model/**",
+    "packages/fullmag-py/src/fullmag/init/**",
+    "packages/fullmag-py/src/fullmag/runtime/**",
+    "packages/fullmag-py/src/fullmag/importers/**",
   ],
   fem: [
     "crates/fullmag-fem-*/**",
@@ -30,12 +33,16 @@ export const DEFAULT_WATCH_PATHS_BY_AREA: Record<ProductArea, readonly string[]>
     "crates/fullmag-plan/**",
     "crates/fullmag-ir/**",
     "crates/fullmag-runner/**",
-    "crates/fullmag-session/**",
-    "crates/fullmag-build-info/**",
+    "crates/fullmag-py-core/**",
     "backends/fem/**",
-    "packages/fullmag-py/**",
-    "Cargo.toml",
-    "Cargo.lock",
+    "packages/fullmag-py/src/fullmag/world.py",
+    "packages/fullmag-py/src/fullmag/_core.py",
+    "packages/fullmag-py/src/fullmag/world/**",
+    "packages/fullmag-py/src/fullmag/model/**",
+    "packages/fullmag-py/src/fullmag/init/**",
+    "packages/fullmag-py/src/fullmag/runtime/**",
+    "packages/fullmag-py/src/fullmag/meshing/**",
+    "packages/fullmag-py/src/fullmag/importers/**",
   ],
   mesh: [
     "crates/fullmag-mesh*/**",
@@ -110,6 +117,16 @@ function normalizeRepoPath(raw: string): string {
 
 function matchSingleSegment(segment: string, pattern: string): boolean {
   if (pattern === "*") return true;
+  if (
+    pattern.startsWith("{") &&
+    pattern.endsWith("}") &&
+    !pattern.slice(1, -1).includes("{")
+  ) {
+    return pattern
+      .slice(1, -1)
+      .split(",")
+      .some((alt) => alt.length > 0 && matchSingleSegment(segment, alt));
+  }
   if (!pattern.includes("*") && !pattern.includes("?")) {
     return segment === pattern;
   }
@@ -156,12 +173,18 @@ function compileGlobMatcher(pattern: string): CompiledGlobMatcher {
   if (cached) return cached;
 
   let matcher: CompiledGlobMatcher;
-  const hasWildcard = patNorm.includes("*") || patNorm.includes("?");
+  const hasBraceGroup = patNorm.includes("{") && patNorm.includes("}");
+  const hasWildcard = patNorm.includes("*") || patNorm.includes("?") || hasBraceGroup;
   if (!hasWildcard) {
     matcher = (p) => p === patNorm;
   } else if (patNorm === "**") {
     matcher = (p) => p.length > 0;
-  } else if (patNorm.endsWith("/**") && !patNorm.slice(0, -3).includes("*") && !patNorm.slice(0, -3).includes("?")) {
+  } else if (
+    patNorm.endsWith("/**") &&
+    !patNorm.slice(0, -3).includes("*") &&
+    !patNorm.slice(0, -3).includes("?") &&
+    !(patNorm.slice(0, -3).includes("{") && patNorm.slice(0, -3).includes("}"))
+  ) {
     const prefix = patNorm.slice(0, -3);
     const prefixSlash = `${prefix}/`;
     matcher = (p) => p === prefix || p.startsWith(prefixSlash);
@@ -177,7 +200,9 @@ function compileGlobMatcher(pattern: string): CompiledGlobMatcher {
     if (
       m >= 2 &&
       patSegs[m - 1] === "**" &&
-      patSegs.slice(0, m - 2).every((s) => !s.includes("*") && !s.includes("?"))
+      patSegs
+        .slice(0, m - 2)
+        .every((s) => !s.includes("*") && !s.includes("?") && !(s.includes("{") && s.includes("}")))
     ) {
       const parentPrefix = m === 2 ? "" : `${patSegs.slice(0, m - 2).join("/")}/`;
       const wildcardSeg = patSegs[m - 2]!;

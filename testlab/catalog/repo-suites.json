@@ -10,6 +10,7 @@
       "target": "fullmag-repo-unit",
       "profile": "repo-unit-isolated",
       "timeout_s": 180,
+      "catalog_tier": "pr_gate",
       "test_level": "unit",
       "purposes": ["smoke", "pr_gate", "regression"],
       "product_area": "storage_build",
@@ -56,6 +57,7 @@
       "target": "fullmag-repo-unit",
       "profile": "repo-unit-isolated",
       "timeout_s": 120,
+      "catalog_tier": "pr_gate",
       "test_level": "unit",
       "purposes": ["smoke", "pr_gate"],
       "product_area": "storage_build",
@@ -96,6 +98,7 @@
       "target": "github-actions",
       "profile": "github-ubuntu-latest",
       "timeout_s": 300,
+      "catalog_tier": "pr_gate",
       "test_level": "contract",
       "purposes": ["pr_gate", "regression"],
       "product_area": "docs_contracts",
@@ -123,6 +126,7 @@
       "target": "fullmag-repo-unit",
       "profile": "repo-unit-isolated",
       "timeout_s": 180,
+      "catalog_tier": "pr_gate",
       "test_level": "unit",
       "purposes": ["smoke", "pr_gate", "regression"],
       "product_area": "python_dsl",
@@ -155,133 +159,6 @@
       ]
     },
     {
-      "scenario_id": "mumag-sp4-fdm-cpu",
-      "title": "muMAG Standard Problem #4 — FDM CPU",
-      "goal": "Validate switching trajectory and demag/exchange energy on Fullmag FDM CPU lane against muMAG SP4 reference.",
-      "mode": "solver_headless",
-      "target": "fullmag-solver",
-      "profile": "fullmag-solver-cpu",
-      "timeout_s": 600,
-      "test_level": "physics_validation",
-      "purposes": ["regression", "scientific_qualification"],
-      "product_area": "fdm",
-      "evidence_tier": "runtime_solver",
-      "execution_adapter": "fullmag_solver",
-      "requested_lane": "fdm_cpu",
-      "watch_paths": [
-        "crates/fullmag-fdm-*/**",
-        "crates/fullmag-engine/**",
-        "crates/fullmag-plan/**",
-        "crates/fullmag-ir/**",
-        "crates/fullmag-runner/**",
-        "backends/fdm/**",
-        "packages/fullmag-py/**",
-        "Cargo.toml",
-        "Cargo.lock"
-      ],
-      "steps": [
-        { "step_id": "solve", "action": "Submit SP4 FDM CPU job to Fullmag API and collect fullmag_execution.json + result_summary.json." }
-      ],
-      "assertions": [
-        { "assertion_id": "solver_ok", "step_id": "solve", "kind": "solver.completed", "expected_profile": "fullmag-solver-cpu" },
-        {
-          "assertion_id": "mx_final",
-          "step_id": "solve",
-          "kind": "numeric.close",
-          "actual": { "artifact": "result_summary.json", "field": "mx_final" },
-          "reference": { "field": "mx_final", "source": "mumag-sp4-ref" },
-          "unit": "1",
-          "atol": 0.01,
-          "rtol": 0.02
-        }
-      ]
-    },
-    {
-      "scenario_id": "mumag-sp4-fdm-gpu",
-      "title": "muMAG Standard Problem #4 — FDM GPU (CUDA)",
-      "goal": "Validate switching trajectory on Fullmag FDM GPU CUDA lane with strict no-CPU-fallback enforcement.",
-      "mode": "solver_headless",
-      "target": "fullmag-solver",
-      "profile": "fullmag-solver-gpu",
-      "timeout_s": 600,
-      "test_level": "physics_validation",
-      "purposes": ["regression", "scientific_qualification", "release_gate"],
-      "product_area": "fdm",
-      "evidence_tier": "runtime_solver",
-      "execution_adapter": "fullmag_solver",
-      "requested_lane": "fdm_gpu",
-      "watch_paths": [
-        "crates/fullmag-fdm-*/**",
-        "crates/fullmag-engine/**",
-        "crates/fullmag-plan/**",
-        "crates/fullmag-ir/**",
-        "crates/fullmag-runner/**",
-        "backends/fdm/**",
-        "packages/fullmag-py/**",
-        "Cargo.toml",
-        "Cargo.lock"
-      ],
-      "steps": [
-        { "step_id": "solve", "action": "Submit SP4 FDM GPU job to Fullmag API and confirm resolved_lane=fdm_gpu." }
-      ],
-      "assertions": [
-        { "assertion_id": "solver_ok", "step_id": "solve", "kind": "solver.completed", "expected_profile": "fullmag-solver-gpu" },
-        {
-          "assertion_id": "mx_final",
-          "step_id": "solve",
-          "kind": "numeric.close",
-          "actual": { "artifact": "result_summary.json", "field": "mx_final" },
-          "reference": { "field": "mx_final", "source": "mumag-sp4-ref" },
-          "unit": "1",
-          "atol": 0.01,
-          "rtol": 0.02
-        }
-      ]
-    },
-    {
-      "scenario_id": "mumag-sp4-fem-cpu",
-      "title": "muMAG Standard Problem #4 — FEM CPU (MFEM)",
-      "goal": "Validate finite-element micromagnetic time evolution on Fullmag FEM CPU lane.",
-      "mode": "solver_headless",
-      "target": "fullmag-solver",
-      "profile": "fullmag-solver-cpu",
-      "timeout_s": 900,
-      "test_level": "physics_validation",
-      "purposes": ["regression", "scientific_qualification"],
-      "product_area": "fem",
-      "evidence_tier": "runtime_solver",
-      "execution_adapter": "fullmag_solver",
-      "requested_lane": "fem_cpu",
-      "watch_paths": [
-        "crates/fullmag-fem-*/**",
-        "crates/fullmag-mesh*/**",
-        "crates/fullmag-engine/**",
-        "crates/fullmag-plan/**",
-        "crates/fullmag-ir/**",
-        "crates/fullmag-runner/**",
-        "backends/fem/**",
-        "packages/fullmag-py/**",
-        "Cargo.toml",
-        "Cargo.lock"
-      ],
-      "steps": [
-        { "step_id": "solve", "action": "Submit SP4 FEM CPU job to Fullmag API and confirm resolved_lane=fem_cpu." }
-      ],
-      "assertions": [
-        { "assertion_id": "solver_ok", "step_id": "solve", "kind": "solver.completed", "expected_profile": "fullmag-solver-cpu" },
-        {
-          "assertion_id": "mx_final",
-          "step_id": "solve",
-          "kind": "numeric.close",
-          "actual": { "artifact": "result_summary.json", "field": "mx_final" },
-          "reference": { "field": "mx_final", "source": "mumag-sp4-ref" },
-          "unit": "1",
-          "atol": 0.02,
-          "rtol": 0.03
-        }
-      ]
-    },
-    {
       "scenario_id": "control-room-workspace-smoke",
       "title": "Control Room Workspace & Viewport Smoke",
       "goal": "Verify Control Room UI loads cleanly, exposes healthy WebGL canvas, and confirms live x-fullmag-build-identity.",
@@ -290,8 +167,9 @@
       "target": "fullmag-control-room",
       "profile": "fullmag-chromium",
       "timeout_s": 180,
+      "catalog_tier": "exploratory",
       "test_level": "ui_e2e",
-      "purposes": ["smoke", "pr_gate", "regression"],
+      "purposes": ["smoke", "regression"],
       "product_area": "control_room",
       "evidence_tier": "runtime_api",
       "execution_adapter": "playwright_ui",
@@ -326,6 +204,7 @@
       "target": "fullmag-solver",
       "profile": "fullmag-solver-gpu",
       "timeout_s": 600,
+      "catalog_tier": "release_gate",
       "test_level": "physics_validation",
       "purposes": ["regression", "scientific_qualification", "release_gate"],
       "product_area": "fdm",
@@ -424,10 +303,13 @@
         "crates/fullmag-runner/**",
         "backends/fdm/**",
         "backends/fem/**",
-        "packages/fullmag-py/**",
-        "testlab/adapters/fullmag-scenarios/anisenergy-parity-convergence/**",
-        "Cargo.toml",
-        "Cargo.lock"
+        "packages/fullmag-py/src/fullmag/world.py",
+        "packages/fullmag-py/src/fullmag/model/**",
+        "packages/fullmag-py/src/fullmag/init/**",
+        "packages/fullmag-py/src/fullmag/runtime/**",
+        "packages/fullmag-py/src/fullmag/meshing/**",
+        "packages/fullmag-py/src/fullmag/importers/**",
+        "testlab/adapters/fullmag-scenarios/anisenergy-parity-convergence/**"
       ],
       "steps": [
         {
@@ -466,6 +348,7 @@
       "target": "fullmag-solver",
       "profile": "fullmag-solver-gpu",
       "timeout_s": 900,
+      "catalog_tier": "release_gate",
       "test_level": "physics_validation",
       "purposes": ["regression", "scientific_qualification", "release_gate"],
       "product_area": "fem",
@@ -565,11 +448,13 @@
         "crates/fullmag-runner/**",
         "backends/fdm/**",
         "backends/fem/**",
-        "packages/fullmag-py/**",
+        "packages/fullmag-py/src/fullmag/world.py",
+        "packages/fullmag-py/src/fullmag/model/**",
+        "packages/fullmag-py/src/fullmag/init/**",
+        "packages/fullmag-py/src/fullmag/runtime/**",
+        "packages/fullmag-py/src/fullmag/meshing/**",
         "scripts/benchmarks/regional_fdm_fem_convergence.py",
-        "testlab/adapters/fullmag-scenarios/regional-exchange-spatial-convergence/**",
-        "Cargo.toml",
-        "Cargo.lock"
+        "testlab/adapters/fullmag-scenarios/regional-exchange-spatial-convergence/**"
       ],
       "steps": [
         {
@@ -596,6 +481,627 @@
           "atol": 1e-10,
           "rtol": 0,
           "description": "Maximum defect of the unit magnetization norm over magnetic DOFs at the final physical time."
+        }
+      ]
+    },
+    {
+      "scenario_id": "mx3-demagcube",
+      "title": "3D Ferromagnetic Cube Flower-State Demagnetization & 4-Lane Parity (mx3-demagcube)",
+      "goal": "Validate 3D flower-state magnetostatic + exchange equilibrium of a 100 x 100 x 100 nm Permalloy cube (Ms = 800 kA/m, Aex = 13 pJ/m) across 6 Fullmag variants (FDM CPU FP64, FDM GPU FP64/FP32, FEM CPU Poisson-Robin & Fredkin-Koehler, FEM GPU Poisson-Robin) against MuMax3 Oracle via scalar parity and interior 3D vector-field comparison.",
+      "mode": "solver_headless",
+      "target": "fullmag-solver",
+      "profile": "fullmag-solver-gpu",
+      "timeout_s": 900,
+      "catalog_tier": "release_gate",
+      "test_level": "physics_validation",
+      "purposes": ["regression", "scientific_qualification", "release_gate"],
+      "product_area": "fem",
+      "evidence_tier": "runtime_solver",
+      "execution_adapter": "fullmag_solver",
+      "requested_lane": "auto",
+      "source_kind": "mx3",
+      "study_family": "magnetostatics_flower",
+      "default_variants": [
+        {
+          "variant_id": "fdm-cpu-fp64",
+          "label": "FDM CPU FP64",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fdm-cpu-fp64",
+            "label": "FDM CPU FP64",
+            "discretization": "fdm",
+            "device": "cpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "integrator": "rk45"
+          }
+        },
+        {
+          "variant_id": "fdm-gpu-fp64",
+          "label": "FDM GPU FP64",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fdm-gpu-fp64",
+            "label": "FDM GPU FP64",
+            "discretization": "fdm",
+            "device": "gpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "integrator": "rk45"
+          }
+        },
+        {
+          "variant_id": "fdm-gpu-fp32",
+          "label": "FDM GPU FP32 (mixed-red.)",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fdm-gpu-fp32",
+            "label": "FDM GPU FP32 (mixed-red.)",
+            "discretization": "fdm",
+            "device": "gpu",
+            "precision": "single",
+            "execution_mode": "strict",
+            "integrator": "rk45"
+          }
+        },
+        {
+          "variant_id": "fem-gpu-robin",
+          "label": "FEM GPU FP64 (Poisson-Robin)",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fem-gpu-robin",
+            "label": "FEM GPU FP64 (Poisson-Robin)",
+            "discretization": "fem",
+            "device": "gpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "fem_demag": "poisson_robin",
+            "fem_airbox": {
+              "mode": "auto",
+              "padding_factor": 3.0,
+              "boundary": "poisson_robin",
+              "hmax_nm": 15.0,
+              "hmin_nm": 5.0,
+              "growth_rate": 1.35,
+              "optimize": "Netgen"
+            },
+            "integrator": "rk45"
+          }
+        },
+        {
+          "variant_id": "fem-cpu-robin",
+          "label": "FEM CPU FP64 (Poisson-Robin)",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fem-cpu-robin",
+            "label": "FEM CPU FP64 (Poisson-Robin)",
+            "discretization": "fem",
+            "device": "cpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "fem_demag": "poisson_robin",
+            "fem_airbox": {
+              "mode": "auto",
+              "padding_factor": 3.0,
+              "boundary": "poisson_robin",
+              "hmax_nm": 15.0,
+              "hmin_nm": 5.0,
+              "growth_rate": 1.35,
+              "optimize": "Netgen"
+            },
+            "integrator": "rk45"
+          }
+        },
+        {
+          "variant_id": "fem-cpu-fk",
+          "label": "FEM CPU FP64 (Fredkin-Koehler, bez Airbox)",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fem-cpu-fk",
+            "label": "FEM CPU FP64 (Fredkin-Koehler, bez Airbox)",
+            "discretization": "fem",
+            "device": "cpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "fem_demag": "fredkin_koehler",
+            "fem_airbox": null,
+            "integrator": "rk45"
+          }
+        }
+      ],
+      "watch_paths": [
+        "crates/fullmag-fdm-*/**",
+        "crates/fullmag-fem-*/**",
+        "crates/fullmag-engine/**",
+        "crates/fullmag-plan/**",
+        "crates/fullmag-ir/**",
+        "crates/fullmag-runner/**",
+        "backends/fdm/**",
+        "backends/fem/**",
+        "packages/fullmag-py/src/fullmag/world.py",
+        "packages/fullmag-py/src/fullmag/model/**",
+        "packages/fullmag-py/src/fullmag/init/**",
+        "packages/fullmag-py/src/fullmag/runtime/**",
+        "packages/fullmag-py/src/fullmag/meshing/**",
+        "packages/fullmag-py/src/fullmag/importers/**",
+        "testlab/adapters/fullmag-scenarios/mx3-demagcube/**"
+      ],
+      "steps": [
+        {
+          "step_id": "solve",
+          "action": "Relax 100 x 100 x 100 nm Permalloy cube from uniform +z into the 3D flower state across FDM/FEM CPU/GPU lanes and compare energies, <mz>, and 3D magnetization texture against MuMax3 Oracle."
+        }
+      ],
+      "assertions": [
+        {
+          "assertion_id": "solver_ok",
+          "step_id": "solve",
+          "kind": "solver.completed",
+          "description": "Solver variant completes without silent GPU, discretization, or precision fallback."
+        },
+        {
+          "assertion_id": "e_demag_parity",
+          "step_id": "solve",
+          "kind": "parity.close",
+          "actual": { "artifact": "observables.json", "field": "e_demag_final" },
+          "baseline": { "source": "oracle_mumax3", "field": "e_demag_final" },
+          "norm": "abs",
+          "tolerance_profile": "fdm_vs_fem_converged",
+          "unit": "J",
+          "atol": 0,
+          "rtol": 0.02,
+          "description": "Final flower-state demagnetizing energy agrees with MuMax3 Oracle within 2%."
+        },
+        {
+          "assertion_id": "e_total_parity",
+          "step_id": "solve",
+          "kind": "parity.close",
+          "actual": { "artifact": "observables.json", "field": "e_total_final" },
+          "baseline": { "source": "oracle_mumax3", "field": "e_total_final" },
+          "norm": "abs",
+          "tolerance_profile": "fdm_vs_fem_converged",
+          "unit": "J",
+          "atol": 0,
+          "rtol": 0.02,
+          "description": "Final flower-state total micromagnetic energy agrees with MuMax3 Oracle within 2%."
+        },
+        {
+          "assertion_id": "mz_flower_parity",
+          "step_id": "solve",
+          "kind": "parity.close",
+          "actual": { "artifact": "observables.json", "field": "mz_final" },
+          "baseline": { "source": "oracle_mumax3", "field": "mz_final" },
+          "norm": "abs",
+          "unit": "1",
+          "atol": 0.005,
+          "rtol": 0.005,
+          "description": "Average axial flower-state magnetization <mz> agrees with MuMax3 Oracle."
+        },
+        {
+          "assertion_id": "flower_field3d_interior",
+          "step_id": "solve",
+          "kind": "field3d.close",
+          "quantity": "m",
+          "baseline_source": "oracle_mumax3",
+          "invariance": "none",
+          "max_rel_l2_interior": 0.01,
+          "interior_margin_cells": 1,
+          "retain_raw_field_archive": "on_failure",
+          "description": "Interior 3D flower-state magnetization vector field matches MuMax3 OVF 2.0 within 1% relative L2."
+        }
+      ]
+    },
+    {
+      "scenario_id": "demag-sphere-analytic",
+      "title": "Uniformly Magnetized Sphere Analytic Demagnetization & Coupled Airbox Convergence",
+      "goal": "Verify prescribed-state magnetostatic field H_demag = -(1/3) M and self-energy E_demag = (1/6) mu0 Ms^2 V of a uniformly magnetized ferromagnetic sphere (R = 50 nm, Ms = 800 kA/m, V = (4/3) pi R^3) across Fullmag FDM/FEM CPU/GPU lanes with coupled outer-Airbox refinement order p >= 1.8.",
+      "mode": "solver_headless",
+      "target": "fullmag-solver",
+      "profile": "fullmag-solver-gpu",
+      "timeout_s": 900,
+      "catalog_tier": "release_gate",
+      "test_level": "physics_validation",
+      "purposes": ["regression", "scientific_qualification", "release_gate"],
+      "product_area": "fem",
+      "evidence_tier": "runtime_solver",
+      "execution_adapter": "fullmag_solver",
+      "requested_lane": "auto",
+      "source_kind": "fullmag_python",
+      "study_family": "magnetostatics_analytic",
+      "default_variants": [
+        {
+          "variant_id": "fdm-cpu-fp64",
+          "label": "FDM CPU FP64",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fdm-cpu-fp64",
+            "label": "FDM CPU FP64",
+            "discretization": "fdm",
+            "device": "cpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "integrator": "rk4"
+          }
+        },
+        {
+          "variant_id": "fdm-gpu-fp64",
+          "label": "FDM GPU FP64",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fdm-gpu-fp64",
+            "label": "FDM GPU FP64",
+            "discretization": "fdm",
+            "device": "gpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "integrator": "rk4"
+          }
+        },
+        {
+          "variant_id": "fdm-gpu-fp32",
+          "label": "FDM GPU FP32 (mixed-red.)",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fdm-gpu-fp32",
+            "label": "FDM GPU FP32 (mixed-red.)",
+            "discretization": "fdm",
+            "device": "gpu",
+            "precision": "single",
+            "execution_mode": "strict",
+            "integrator": "rk4"
+          }
+        },
+        {
+          "variant_id": "fem-gpu-robin",
+          "label": "FEM GPU FP64 (Poisson-Robin + Coupled Airbox)",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fem-gpu-robin",
+            "label": "FEM GPU FP64 (Poisson-Robin + Coupled Airbox)",
+            "discretization": "fem",
+            "device": "gpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "fem_demag": "poisson_robin",
+            "fem_airbox": {
+              "mode": "manual",
+              "padding_factor": 3.0,
+              "boundary": "poisson_robin",
+              "hmax_nm": 24.0,
+              "hmin_nm": 8.0,
+              "growth_rate": 1.35,
+              "optimize": "Netgen"
+            },
+            "integrator": "rk4"
+          }
+        },
+        {
+          "variant_id": "fem-cpu-robin",
+          "label": "FEM CPU FP64 (Poisson-Robin + Coupled Airbox)",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fem-cpu-robin",
+            "label": "FEM CPU FP64 (Poisson-Robin + Coupled Airbox)",
+            "discretization": "fem",
+            "device": "cpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "fem_demag": "poisson_robin",
+            "fem_airbox": {
+              "mode": "manual",
+              "padding_factor": 3.0,
+              "boundary": "poisson_robin",
+              "hmax_nm": 24.0,
+              "hmin_nm": 8.0,
+              "growth_rate": 1.35,
+              "optimize": "Netgen"
+            },
+            "integrator": "rk4"
+          }
+        },
+        {
+          "variant_id": "fem-cpu-fk",
+          "label": "FEM CPU FP64 (Fredkin-Koehler, bez Airbox)",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fem-cpu-fk",
+            "label": "FEM CPU FP64 (Fredkin-Koehler, bez Airbox)",
+            "discretization": "fem",
+            "device": "cpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "fem_demag": "fredkin_koehler",
+            "fem_airbox": null,
+            "integrator": "rk4"
+          }
+        }
+      ],
+      "watch_paths": [
+        "crates/fullmag-fdm-*/**",
+        "crates/fullmag-fem-*/**",
+        "crates/fullmag-mesh*/**",
+        "crates/fullmag-engine/**",
+        "crates/fullmag-plan/**",
+        "crates/fullmag-ir/**",
+        "crates/fullmag-runner/**",
+        "backends/fdm/**",
+        "backends/fem/**",
+        "packages/fullmag-py/src/fullmag/world.py",
+        "packages/fullmag-py/src/fullmag/model/**",
+        "packages/fullmag-py/src/fullmag/init/**",
+        "packages/fullmag-py/src/fullmag/runtime/**",
+        "packages/fullmag-py/src/fullmag/meshing/**",
+        "testlab/adapters/fullmag-scenarios/demag-sphere-analytic/**"
+      ],
+      "steps": [
+        {
+          "step_id": "solve",
+          "action": "Evaluate static demagnetizing field H_demag and self-energy E_demag on the frozen uniformly magnetized R = 50 nm sphere across refinement levels s_k with coupled Airbox scaling."
+        }
+      ],
+      "assertions": [
+        {
+          "assertion_id": "solver_ok",
+          "step_id": "solve",
+          "kind": "solver.completed",
+          "description": "Solver variant completes without silent GPU, discretization, or precision fallback."
+        },
+        {
+          "assertion_id": "h_demag_analytic_finest",
+          "step_id": "solve",
+          "kind": "numeric.close",
+          "actual": { "artifact": "observables.json", "field": "h_demag_vec_apm" },
+          "reference": {
+            "sha256": "25b3540ac4e4eaf284e874beaea46ef4ec0c245f068fe4e53b4555f466107962",
+            "field": "h_demag_vec_apm",
+            "source": "osborn-1945-sphere"
+          },
+          "norm": "l2",
+          "apply_on_sweep": "finest_only",
+          "unit": "A/m",
+          "atol": 2000,
+          "rtol": 0.02,
+          "description": "Mean internal demagnetizing field vector matches H_demag = -(1/3) M on the finest mesh."
+        },
+        {
+          "assertion_id": "e_demag_analytic_finest",
+          "step_id": "solve",
+          "kind": "numeric.close",
+          "actual": { "artifact": "observables.json", "field": "e_demag_final" },
+          "reference": {
+            "sha256": "25b3540ac4e4eaf284e874beaea46ef4ec0c245f068fe4e53b4555f466107962",
+            "field": "e_demag_j",
+            "source": "osborn-1945-sphere"
+          },
+          "norm": "abs",
+          "apply_on_sweep": "finest_only",
+          "unit": "J",
+          "atol": 0,
+          "rtol": 0.02,
+          "description": "Magnetostatic self-energy matches E_demag = (1/6) mu0 Ms^2 V on the finest mesh."
+        },
+        {
+          "assertion_id": "h_demag_spatial_convergence",
+          "step_id": "solve",
+          "kind": "convergence.order",
+          "metric": "h_demag_rel_l2_err",
+          "min_order_p": 1.8,
+          "min_r2": 0.95,
+          "require_monotonic_tail": true,
+          "description": "Spatial mesh refinement with coupled outer Airbox scaling achieves asymptotic order p >= 1.8."
+        }
+      ]
+    },
+    {
+      "scenario_id": "mumag-sp4",
+      "title": "NIST muMAG Standard Problem #4 — 4-Lane S-State & Switching Trajectory Validation",
+      "goal": "Validate full two-stage NIST muMAG Standard Problem #4 (500 x 125 x 3 nm Permalloy, Ms = 800 kA/m, Aex = 13 pJ/m, alpha = 0.02, Stage 1 S-state relaxation + Stage 2 switching under mu0 H1 = (-24.6, 4.3, 0.0) mT) across all 4 Fullmag lanes (fdm_cpu, fdm_gpu, fem_cpu, fem_gpu), MuMax3 Oracle, and NIST OOMMF reference.",
+      "mode": "solver_headless",
+      "target": "fullmag-solver",
+      "profile": "fullmag-solver-gpu",
+      "timeout_s": 1200,
+      "catalog_tier": "release_gate",
+      "test_level": "physics_validation",
+      "purposes": ["regression", "scientific_qualification", "release_gate"],
+      "product_area": "fdm",
+      "evidence_tier": "runtime_solver",
+      "execution_adapter": "fullmag_solver",
+      "requested_lane": "auto",
+      "source_kind": "mx3",
+      "study_family": "mumag_standard_problem_4",
+      "default_variants": [
+        {
+          "variant_id": "fdm-cpu-fp64",
+          "label": "FDM CPU FP64",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fdm-cpu-fp64",
+            "label": "FDM CPU FP64",
+            "discretization": "fdm",
+            "device": "cpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "integrator": "rk45"
+          }
+        },
+        {
+          "variant_id": "fdm-gpu-fp64",
+          "label": "FDM GPU FP64",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fdm-gpu-fp64",
+            "label": "FDM GPU FP64",
+            "discretization": "fdm",
+            "device": "gpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "integrator": "rk45"
+          }
+        },
+        {
+          "variant_id": "fdm-gpu-fp32",
+          "label": "FDM GPU FP32 (mixed-red.)",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fdm-gpu-fp32",
+            "label": "FDM GPU FP32 (mixed-red.)",
+            "discretization": "fdm",
+            "device": "gpu",
+            "precision": "single",
+            "execution_mode": "strict",
+            "integrator": "rk45"
+          }
+        },
+        {
+          "variant_id": "fem-gpu-robin",
+          "label": "FEM GPU FP64 (Poisson-Robin)",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fem-gpu-robin",
+            "label": "FEM GPU FP64 (Poisson-Robin)",
+            "discretization": "fem",
+            "device": "gpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "fem_demag": "poisson_robin",
+            "fem_airbox": {
+              "mode": "auto",
+              "padding_factor": 3.0,
+              "boundary": "poisson_robin",
+              "hmax_nm": 15.0,
+              "hmin_nm": 3.0,
+              "growth_rate": 1.35,
+              "optimize": "Netgen"
+            },
+            "integrator": "rk45"
+          }
+        },
+        {
+          "variant_id": "fem-cpu-robin",
+          "label": "FEM CPU FP64 (Poisson-Robin)",
+          "enabled": true,
+          "spec": {
+            "engine": "fullmag",
+            "variant_id": "fem-cpu-robin",
+            "label": "FEM CPU FP64 (Poisson-Robin)",
+            "discretization": "fem",
+            "device": "cpu",
+            "precision": "double",
+            "execution_mode": "strict",
+            "fem_demag": "poisson_robin",
+            "fem_airbox": {
+              "mode": "auto",
+              "padding_factor": 3.0,
+              "boundary": "poisson_robin",
+              "hmax_nm": 15.0,
+              "hmin_nm": 3.0,
+              "growth_rate": 1.35,
+              "optimize": "Netgen"
+            },
+            "integrator": "rk45"
+          }
+        }
+      ],
+      "watch_paths": [
+        "crates/fullmag-fdm-*/**",
+        "crates/fullmag-fem-*/**",
+        "crates/fullmag-engine/**",
+        "crates/fullmag-plan/**",
+        "crates/fullmag-ir/**",
+        "crates/fullmag-runner/**",
+        "backends/fdm/**",
+        "backends/fem/**",
+        "packages/fullmag-py/src/fullmag/world.py",
+        "packages/fullmag-py/src/fullmag/model/**",
+        "packages/fullmag-py/src/fullmag/init/**",
+        "packages/fullmag-py/src/fullmag/runtime/**",
+        "packages/fullmag-py/src/fullmag/meshing/**",
+        "packages/fullmag-py/src/fullmag/importers/**",
+        "testlab/adapters/fullmag-scenarios/mumag-sp4/**"
+      ],
+      "steps": [
+        {
+          "step_id": "solve",
+          "action": "Run Stage 1 zero-field relaxation to equilibrium S-state followed by Stage 2 1 ns LLG switching under mu0 H1 = (-24.6, 4.3, 0.0) mT across FDM/FEM CPU/GPU lanes and MuMax3 Oracle."
+        }
+      ],
+      "assertions": [
+        {
+          "assertion_id": "solver_ok",
+          "step_id": "solve",
+          "kind": "solver.completed",
+          "description": "Solver variant completes both stages with verified all-stage provenance and zero GPU fallback."
+        },
+        {
+          "assertion_id": "s_state_field3d",
+          "step_id": "solve",
+          "kind": "field3d.close",
+          "quantity": "m",
+          "baseline_source": "oracle_mumax3",
+          "stage_id": "stage_1_s_state",
+          "invariance": "none",
+          "max_rel_l2_interior": 0.015,
+          "max_linf_interior": 0.05,
+          "interior_margin_cells": 1,
+          "retain_raw_field_archive": "on_failure",
+          "description": "Equilibrium Stage 1 S-state 3D magnetization texture matches MuMax3 reference within 1.5% interior L2."
+        },
+        {
+          "assertion_id": "mx_switching_trajectory",
+          "step_id": "solve",
+          "kind": "series.close",
+          "metric": "mx",
+          "unit": "1",
+          "baseline_source": "oracle_mumax3",
+          "max_rel_l2": 0.08,
+          "max_linf": 0.2,
+          "max_switch_time_err_s": 2.5e-11,
+          "min_domain_coverage": 0.98,
+          "description": "Longitudinal <mx(t)> switching trajectory and zero-crossing shift (<= 25 ps) match MuMax3 Oracle."
+        },
+        {
+          "assertion_id": "my_switching_trajectory",
+          "step_id": "solve",
+          "kind": "series.close",
+          "metric": "my",
+          "unit": "1",
+          "baseline_source": "oracle_mumax3",
+          "max_rel_l2": 0.1,
+          "max_linf": 0.25,
+          "min_domain_coverage": 0.98,
+          "description": "Transverse <my(t)> domain-wall chirality and ringdown trajectory match MuMax3 Oracle."
+        },
+        {
+          "assertion_id": "mx_zero_crossing_nist",
+          "step_id": "solve",
+          "kind": "numeric.close",
+          "actual": { "artifact": "observables.json", "field": "t_mx_zero_s" },
+          "reference": {
+            "sha256": "ce345df4a4326863335b3ae4f00b7f76d2080f5639d1c58a1cae6d14cf45923c",
+            "field": "t_mx_zero_s",
+            "source": "nist-mumag-sp4-field1"
+          },
+          "norm": "abs",
+          "unit": "s",
+          "atol": 2.5e-11,
+          "rtol": 0,
+          "description": "First <mx(t)> = 0 switching time agrees with NIST OOMMF SP4 Field 1 reference within 25 ps."
         }
       ]
     }

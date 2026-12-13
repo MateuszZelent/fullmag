@@ -501,6 +501,42 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
         writeFileSync(path.join(customScenarioDir, "reference.mx3"), "SetGridsize(8, 8, 1)\nRun(1e-10)\n", "utf8");
         writeFileSync(path.join(customScenarioDir, "scenario.py"), "print('arbitrary universal study')\n", "utf8");
         writeFileSync(path.join(customScenarioDir, "variants", "fem_custom.py"), "# custom fem variant\n", "utf8");
+        writeFileSync(
+          path.join(customScenarioDir, "scenario.yaml"),
+          [
+            "schema_version: testlab/v1",
+            "scenario_id: arbitrary-custom-study",
+            "title: Arbitrary Custom Study",
+            "goal: Verify universal directory loading works for any scenario_id.",
+            "mode: solver_headless",
+            "entrypoint: scenario.py",
+            "target: fullmag-solver",
+            "profile: fullmag-solver-cpu",
+            "timeout_s: 300",
+            "inputs: []",
+            "steps:",
+            "  - step_id: s1",
+            "    action: Run custom study",
+            "assertions:",
+            "  - assertion_id: ok",
+            "    step_id: s1",
+            "    kind: solver.completed",
+            "  - assertion_id: metric_check",
+            "    step_id: s1",
+            "    kind: numeric.close",
+            "    actual:",
+            "      artifact: observables.json",
+            "      field: energy_ratio_R",
+            "    reference:",
+            "      field: energy_ratio_R",
+            "    expected_value: 0",
+            '    unit: "1"',
+            "    atol: 1e-6",
+            "    rtol: 0",
+            "",
+          ].join("\n"),
+          "utf8",
+        );
         // Create an outside secret file and a symlink inside the scenario dir that must be ignored!
         const outsideFile = path.join(customRoot, "secret.txt");
         writeFileSync(outsideFile, "DO_NOT_LOAD\n", "utf8");
