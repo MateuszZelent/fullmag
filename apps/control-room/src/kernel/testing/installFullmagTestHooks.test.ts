@@ -182,6 +182,12 @@ describe("installFullmagTestHooksIfEnabled", () => {
     unregisterViewport();
     expect(readTestHookViewport3DCamera()).toBeNull();
     expect(readTestHookWebGLHealth()).toBeNull();
+    await expect(
+      setTestHookViewport3DCamera({
+        position: [0, 0, 1],
+        target: [0, 0, 0],
+      }),
+    ).rejects.toThrow(/not mounted/);
 
     expect(extractSceneRevisionFromResources(null, null)).toBeNull();
     expect(extractSceneRevisionFromResources({ revision: 9 }, { resources: { scene_revision: 8 } })).toBe(9);

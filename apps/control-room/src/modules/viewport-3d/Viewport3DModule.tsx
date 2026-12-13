@@ -2583,10 +2583,15 @@ function Viewport3DTestHooksBridge({
             rawZoom > 0
               ? rawZoom
               : 1;
-          const projection = (camera as { isOrthographicCamera?: boolean })
-            .isOrthographicCamera
+          const typedCamera = camera as {
+            isOrthographicCamera?: boolean;
+            isPerspectiveCamera?: boolean;
+          };
+          const projection = typedCamera.isOrthographicCamera
             ? "orthographic"
-            : current.cameraProjection;
+            : typedCamera.isPerspectiveCamera
+              ? "perspective"
+              : current.cameraProjection;
           return {
             position,
             target,

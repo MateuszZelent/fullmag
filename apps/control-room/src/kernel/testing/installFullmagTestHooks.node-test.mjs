@@ -246,6 +246,14 @@ describe("installFullmagTestHooksIfEnabled (node:test)", () => {
     unsubViewport();
     assert.equal(readTestHookViewport3DCamera(), null);
     assert.equal(readTestHookWebGLHealth(), null);
+    await assert.rejects(
+      () =>
+        setTestHookViewport3DCamera({
+          position: [0, 0, 1],
+          target: [0, 0, 0],
+        }),
+      /not mounted/,
+    );
 
     assert.equal(extractSceneRevisionFromResources(null, null), null);
     assert.equal(extractSceneRevisionFromResources({ revision: 9 }, { resources: { scene_revision: 8 } }), 9);
