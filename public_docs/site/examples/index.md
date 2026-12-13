@@ -9,23 +9,30 @@ owner: fullmag-public-docs
 (public-docs-examples-root)=
 # Examples
 
-Worked, reproducible FullMag studies that combine complete stage-first Python scripts with
-closed-form analytical theory, quantitative error tables, and multi-lane (`FDM CPU`, `FDM GPU`,
-`FEM CPU`, `FEM GPU`) verification.
+## Magnetic films and spin waves
 
-## Available example families
+| Calculation | Example |
+|---|---|
+| Relax a film with exchange and demagnetization | {doc}`FDM grid <../getting-started/first-fdm-simulation>` or {doc}`FEM mesh <../getting-started/first-fem-simulation>` |
+| Find frequencies and profiles along a wave-vector path | {doc}`../tutorials/eigensolve` |
+| Compare eigenmodes with time-domain spectra | {doc}`../tutorials/control-room-magnonic-crystal-fmr` |
+| Follow a driven resonance through a fold | [FEM CPU frequency sweep](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_driven_frc_foldover.py) |
+| Test whether perturbations grow on a branch | [Floquet stability of the same sweep](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_floquet_frc_stability.py) |
 
-| Family | Scope | Highlights | Entry page |
-|---|---|---|---|
-| **Magnetoelastic & phonons** | Pure-phonon (`elastic_only`, 0 magnets) and coupled magnon–phonon workflows across FDM and FEM | Bulk LA/TA (4 lanes, 4 integrators), Lamb waves ($S_0, A_0, S_1, A_1$), isotropic & trigonal $3m$ Rayleigh SAW, slow-on-fast Love ($L_0, L_1$) & Sezawa ($M_{11}, M_{21}$) modes | {doc}`magnetoelastic/index` |
+## Elastic waves and coupled systems
 
-## Roadmap for upcoming magnetoelastic examples
+- {doc}`magnetoelastic/isolated-phonons/index` starts with an elastic solid.
+- {doc}`magnetoelastic/coupled-magnon-polarons/index` adds a magnet and examines
+  how the magnetic and acoustic modes split near resonance.
+- {doc}`magnetoelastic/v21-advanced-physics/index` covers lattice rotation and
+  nearly incompressible materials.
+- {doc}`magnetoelastic/v22-piezo-nonlinear/index` covers electrodes, imperfect
+  bonding and large deformations.
 
-- **Isolated phonons (`elastic_only`, available now):** {doc}`magnetoelastic/isolated-phonons/index`
-- **Coupled YIG magnon–polaron anticrossing (`G4` / `G5`):** Turov–Shavrov gap (`stress_free` vs. `clamped`), 1D vs. 3D TA doublet anticrossing, and phonon hybridization index $\chi_{\mathrm{ph}}$.
-- **YIG/GGG HBAR overtone combs (`G6`):** thick-substrate acoustic impedance transmission and lossless parallel MUMPS Sylvester inertia windowing.
-- **Melcher rotational coupling & nonreciprocal SAW (`G7`):** $\mathrm{Ta}/\mathrm{CoFeB}/\mathrm{MgO}$ on $\mathrm{YZ\text{-}LiNbO}_3$ with $\pm k$ attenuation asymmetry and exact spin–lattice angular momentum conservation.
-- **Thermal acoustic FDT equipartition (`G8`):** finite-temperature Langevin phonon bath across all four lanes and multi-rank MPI.
+For a finite substrate with mechanical damping, see the
+[YIG/GGG dispersive eigenproblem](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_dispersive_nep_slab.py).
+Use the {doc}`installation guide <../getting-started/installation>` to run
+the scripts from the matching checkout.
 
 ```{toctree}
 :maxdepth: 2

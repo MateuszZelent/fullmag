@@ -11,14 +11,16 @@ owner: fullmag-public-docs
 
 (python-api-meshing-fem-ferromagnet-swept-prism-symbols-and-si-units)=
 ## Symbols and SI units
-All geometric lengths use $\mathrm{m}$; dimensionless selectors use $1$.
+
+Film thickness and prism height are in metres. The number of layers is dimensionless.
 
 (python-api-meshing-fem-ferromagnet-swept-prism-assumptions-and-validity)=
 ## Assumptions and validity
-Authoring validation does not prove mesh generation or solver qualification; the realized report is authoritative.
+
+The source and target faces must support a sweep across the thickness.
 
 (python-api-meshing-fem-ferromagnet-swept-prism-problem-statement)=
-## 1. What it is and when to use it
+## 1. When to use it
 
 `object.mesh.thin_film(..., topology="prismatic")` (or `object.mesh.swept(..., face_meshing="triangular")`)
 requests a strict swept-prism mesh through the object thickness: exactly `layers` element layers,
@@ -49,9 +51,8 @@ normal gradient; cost grows linearly with `layers`.
 (python-api-meshing-fem-ferromagnet-swept-prism-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-This page introduces no equation of its own; it establishes a topological
-contract. For $N_{\mathrm{layers}}$ layers and film thickness
-$t_{\mathrm{film}}$, the prism height along the normal is exactly:
+For a uniform sweep through a film of thickness $t_{\mathrm{film}}$,
+the prism height is fixed by the number of layers.
 
 $$
 h_{\perp} = \frac{t_{\mathrm{film}}}{N_{\mathrm{layers}}},
@@ -67,7 +68,7 @@ known step $\Delta z = h_\perp$.
 | $t_{\mathrm{film}}$ | object thickness | $\mathrm{m}$ |
 | $N_{\mathrm{layers}}$ | exact prism layer count | $1$ |
 
-## 3. Example — complete Python script
+## 3. Python example
 
 ```python
 # %% Exact layered prism mesh through film thickness
@@ -110,7 +111,7 @@ study.stages.add_relax(stage_id="equilibrium", algorithm="projected_gradient_bb"
 ```
 
 (python-api-meshing-fem-ferromagnet-swept-prism-python-api)=
-## 4. Exact API
+## 4. Python API
 
 Canonical path: `object.mesh.thin_film(topology="prismatic", ...)`
 (`GeometryMeshHandle.thin_film`, prismatic branch). Full parameter table:
@@ -140,17 +141,25 @@ already sees a consistent `swept_prism` recipe.
 
 (python-api-meshing-fem-ferromagnet-swept-prism-problem-ir)=
 ## ProblemIR
-The request lowers to the mesh-workflow or discretization subtree; requested intent remains distinct from the resolved mesh asset and provenance report.
+
+`mesh_workflow` records the layer count, face meshing, sweep and transition on the object recipe.
 
 (python-api-meshing-fem-ferromagnet-swept-prism-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
-Requested intent is the Python policy; resolved execution is the realized mesh report. Validation errors identify the violated domain rule, and unsupported combinations fail explicitly without silent fallback.
+
+| Check | What to look for |
+|---|---|
+| Requested intent | The number of prism layers and the transition to the surrounding mesh. |
+| Resolved execution | Count the layers in a cross section and inspect the interface elements. |
+| Validation errors | Use a positive layer count and first-order magnetization. |
+| Unsupported combinations | In strict mode keep `exact_layers=True`. |
 
 (python-api-meshing-fem-ferromagnet-swept-prism-discrete-realization)=
 ## Discrete realization
-The backend consumes the realized Cartesian or finite-element asset, including topology, markers, quality, and provenance where available.
 
-## 5. How to set it in Control Room
+The sweep extrudes triangles into prisms. With `pyramid_to_tetrahedra`, pyramids join the film to the tetrahedral air mesh.
+
+## 5. Control Room
 
 ```
 Model Explorer
@@ -181,10 +190,11 @@ Full panel description: {doc}`../../../../frontend/meshing/object-mesh`.
 
 (python-api-meshing-fem-ferromagnet-swept-prism-validation)=
 ## Validation
-Focused constructor, lowering, and mesh-report tests are the evidence boundary for this page.
+
+Check the prism height against the film thickness divided by the layer count. Inspect the quality of the transition elements separately.
 
 (python-api-meshing-fem-ferromagnet-swept-prism-limitations)=
-## 7. Limitations and known pitfalls
+## 7. Limitations
 
 - The mode requires sweepable geometry (opposite source/target faces); complex
   solids fall out — use {doc}`free-tetrahedral`.

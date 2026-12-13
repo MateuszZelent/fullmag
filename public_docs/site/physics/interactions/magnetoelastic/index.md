@@ -9,15 +9,10 @@ owner: fullmag-public-docs
 (public-docs-physics-interactions-magnetoelastic)=
 # Magnetoelastic interaction
 
-Magnetoelasticity couples magnetization dynamics $\mathbf{m}(\mathbf{r},t)$ to lattice strain
-$\boldsymbol{\varepsilon}(\mathbf{r},t)$ and local lattice rotation
-$\boldsymbol{\omega}(\mathbf{r},t)$ across magnetic films and hybrid ferromagnet–substrate
-heterostructures. This page provides the complete continuum theory, tensor and sign conventions,
-all seven anisotropic crystal-symmetry classes, Born stability criteria, Bond crystal-frame
-rotations, variational derivations of cubic, isotropic, hexagonal, and rotational couplings, the
-coupled Landau–Lifshitz–Gilbert (LLG)–elastodynamics partial differential equations, energy and
-angular-momentum balance laws, mechanical damping models, thermal acoustic fluctuations, and
-external acoustic/optical drives.
+Magnetoelasticity couples magnetization to strain and lattice rotation. This page sets the tensor
+and sign conventions, gives the governing equations, and describes the solver support for magnetic
+films and elastic substrates. It also covers piezoelectric substrates, acoustic drives, and
+nonlinear mechanics where they couple to the same elastic model.
 
 ```{toctree}
 :maxdepth: 1
@@ -27,20 +22,12 @@ numerical-methods-and-libraries
 ```
 
 :::{important}
-**Qualification status: `validated` across all four execution lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`) and pure-phonon `elastic_only` mode (`G1`–`G11`, 166/166 checks).**
-Full bidirectional magnon–phonon coupling — including one-way prescribed strain, coupled quasistatic
-equilibrium (`PGBB`/`NCG` + Fredholm RBM compatibility), time-domain elastodynamics (Virieux
-Velocity–Verlet, `HEVI IMEX-z`, Generalized-$\alpha$, Central Difference), 7-class anisotropic
-elasticity with Bond $SO(3)$ crystal rotations, hexagonal 4-constant magnetostriction, Melcher
-$\mathcal{O}(\omega^2)$ rotational coupling, v2.1 Barnett gyromagnetic / Einstein–de Haas coupling
-(`include_barnett_gyromagnetic=True`), v2.1 Nanson surface-tilt shape-anisotropy rotation
-(`include_shape_rotation=True`), v2.1 near-incompressible mixed $u$–$p$ FEM Taylor–Hood `P2/P1`
-and staggered FDM ($\nu_{\mathrm{eff}} \ge 0.499$), mechanical damping, absorbing layers (`ABL`,
-`Lysmer–Kuhlemeyer`, `ADE-CFS-PML`), thermal Langevin FDT baths, and congruently scaled
-$(k,\omega)$ coupled magnon–polaron `Eigenmodes` / `FrequencyResponse` — is implemented and
-validated across all four lanes against golden gates `G1`–`G11` (including 4-rank MPI `G8`).
-Pure-phonon simulations with zero `Ferromagnet` objects (`elastic_only`) are also validated across
-all four lanes; see {doc}`../../../examples/magnetoelastic/isolated-phonons/index`.
+**Qualification status:** Gates `G1`–`G11` cover 166 checks across the four FDM/FEM CPU/GPU lanes,
+including pure-phonon `elastic_only` studies. Gate `G12` covers piezoelectric plates, SAW modes,
+IDT drives, and coupled SAW–FMR. Gate `G13` covers Taylor–Hood spectral modes on FEM and
+Schoenberg interfaces and finite-strain mechanics across the lanes. These gates exercise defined
+combinations; the matrix below lists their scope and the combinations that still fail closed.
+See {doc}`../../../examples/magnetoelastic/isolated-phonons/index` for pure-phonon examples.
 :::
 
 (physics-magnetoelastic-problem-statement)=
@@ -330,6 +317,43 @@ films with $\hat{\mathbf{e}}_3^{\mathrm{lab}} \parallel [111]$, $\hat{\mathbf{e}
 $\hat{\mathbf{e}}_2^{\mathrm{lab}} \parallel [11\bar{2}]$, the Bond matrix produces exact trigonal-like
 off-diagonal couplings ($C_{14}^{\mathrm{lab}} \neq 0$) even though cubic YIG is nearly isotropic
 ($A_Z \approx 0.947$).
+
+### Piezoelectric constitutive law
+
+For a piezoelectric solid, the stress-charge form couples engineering strain to the electric field:
+
+```{math}
+:label: eq-mel-piezo-constitutive
+\mathbf{T}_V = \mathbf{C}^{E}_V \boldsymbol{\varepsilon}_V - \mathbf{e}_V^{\mathsf{T}}\mathbf{E},
+\qquad
+\mathbf{D} = \mathbf{e}_V\boldsymbol{\varepsilon}_V + \boldsymbol{\epsilon}^{S}\mathbf{E},
+\qquad
+\mathbf{E} = -\nabla\phi_e,
+\qquad
+\nabla\cdot\mathbf{D} = \rho_{\mathrm{free}}.
+```
+
+Here $\boldsymbol{\varepsilon}_V=(\varepsilon_{11},\varepsilon_{22},\varepsilon_{33},\gamma_{23},\gamma_{13},\gamma_{12})$
+uses engineering shear. The piezoelectric tensor $\mathbf{e}_V$ has shape $3\times6$ and units
+$\mathrm{C\,m^{-2}}$; $\boldsymbol{\epsilon}^{S}$ is the symmetric, positive-definite permittivity
+at constant strain, in $\mathrm{F\,m^{-1}}$. The electric enthalpy density is
+
+```{math}
+:label: eq-mel-piezo-enthalpy
+H(\boldsymbol{\varepsilon}_V,\mathbf{E})
+= \frac{1}{2}\boldsymbol{\varepsilon}_V^{\mathsf{T}}\mathbf{C}^{E}_V\boldsymbol{\varepsilon}_V
+- \mathbf{E}^{\mathsf{T}}\mathbf{e}_V\boldsymbol{\varepsilon}_V
+- \frac{1}{2}\mathbf{E}^{\mathsf{T}}\boldsymbol{\epsilon}^{S}\mathbf{E},
+\qquad
+\frac{\partial H}{\partial\boldsymbol{\varepsilon}_V}=\mathbf{T}_V,
+\quad
+-\frac{\partial H}{\partial\mathbf{E}}=\mathbf{D}.
+```
+
+FullMag exposes this model through `PiezoelectricMaterial` and `ElectricBoundary`; the Python API
+page lists material presets, boundary types, and stage support. The planner requires double
+precision. For FDM piezoelectricity, `spectral_z_thomas_pcg` is unsupported; use a supported solver
+for the selected lane and stage.
 
 ### Total coupled free-energy functional and magnetostriction laws
 
@@ -998,7 +1022,17 @@ with the dark $\mathrm{TA}_-$ mode at exactly $5.000\,\mathrm{GHz}$.
 | $\omega_{ij}$ | antisymmetric infinitesimal lattice rotation tensor | $1$ |
 | $\boldsymbol{\theta}$ | infinitesimal lattice rotation axial vector | $\mathrm{rad}$ |
 | $\mathbf{C}_V$ | $6\times 6$ Voigt elastic stiffness matrix | $\mathrm{Pa}$ |
+| $\mathbf{C}^{E}_V$ | stiffness at constant electric field | $\mathrm{Pa}$ |
 | $\mathbf{C}_{\mathrm{KM}}$ | $6\times 6$ orthonormal Kelvin–Mandel stiffness matrix | $\mathrm{Pa}$ |
+| $\mathbf{e}_V$ | $3\times6$ piezoelectric stress tensor in engineering-Voigt order | $\mathrm{C\,m^{-2}}$ |
+| $\boldsymbol{\epsilon}^{S}$ | clamped-strain permittivity tensor | $\mathrm{F\,m^{-1}}$ |
+| $\boldsymbol{\varepsilon}_V$ | engineering-Voigt strain vector | $1$ |
+| $\mathbf{T}_V$ | engineering-Voigt stress vector | $\mathrm{Pa}$ |
+| $\mathbf{E}$ | electric field | $\mathrm{V\,m^{-1}}$ |
+| $\mathbf{D}$ | electric displacement | $\mathrm{C\,m^{-2}}$ |
+| $\phi_e$ | electric potential | $\mathrm{V}$ |
+| $\rho_{\mathrm{free}}$ | free charge density | $\mathrm{C\,m^{-3}}$ |
+| $H$ | electric enthalpy density | $\mathrm{J\,m^{-3}}$ |
 | $\rho$ | mass density | $\mathrm{kg\,m^{-3}}$ |
 | $\mathbf{R}$ | crystal-to-laboratory proper rotation matrix in $SO(3)$ | $1$ |
 | $\mathbf{M}_\sigma$ | $6\times 6$ Bond stress transformation matrix | $1$ |
@@ -1020,15 +1054,15 @@ with the dark $\mathrm{TA}_-$ mode at exactly $5.000\,\mathrm{GHz}$.
 (physics-magnetoelastic-assumptions-and-validity)=
 ## Assumptions and validity
 
-1. **Continuum small-strain kinematics:** $\lVert\nabla\mathbf{u}\rVert_F \ll 1$ (typically
-   $10^{-7}$–$10^{-3}$ in GHz acoustic waves and magnetostrictive films). Infinitesimal
-   $\mathcal{O}(\lVert\mathbf{s}\rVert^2)$ Nanson surface-tilt shape-anisotropy rotation
-   (`include_shape_rotation=True`) is validated across all four lanes (`G10`), whereas finite-strain
-   Green–Lagrange kinematics and remeshed deformed-geometry magnetostatics remain outside current
-   scope.
+1. **Small-strain equations:** the continuum derivations in this section use
+   $\lVert\nabla\mathbf{u}\rVert_F \ll 1$. For large deformation, `G13` adds a separate
+   Green–Lagrange finite-strain implementation using Total-Lagrangian Saint-Venant–Kirchhoff or
+   isotropic Neo-Hookean elasticity. Nanson surface-tilt shape-anisotropy rotation
+   (`include_shape_rotation=True`) is covered by `G10`; remeshed deformed-geometry magnetostatics
+   remains outside scope.
 2. **Linear elasticity and positive-definiteness:** stress–strain linearity holds with strictly
    Born-stable $\mathbf{C}_V \succ 0$ on every elastic material.
-3. **Executable boundary and remaining fail-closed scope:**
+3. **Implemented modules and solver coverage:**
    - **Validated across all 4 lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`, FP64):** one-way
      prescribed strain (Mode 1), bidirectional quasistatic equilibrium (single-body and multidomain
      FM+NM), bidirectional time-domain elastodynamics, 7-class anisotropic elasticity with $SO(3)$
@@ -1039,32 +1073,35 @@ with the dark $\mathrm{TA}_-$ mode at exactly $5.000\,\mathrm{GHz}$.
      $\nu_{\mathrm{eff}} \ge 0.499$ (FEM Taylor–Hood `P2/P1` & staggered FDM mixed $u$–$p$, `G11`),
      all five mechanical damping models, absorbing boundaries (`ABL`, `Lysmer–Kuhlemeyer`,
      `ADE-CFS-PML`), thermal Langevin FDT acoustic baths, coupled magnon–polaron `Eigenmodes` and
-     `FrequencyResponse`, and zero-magnet `elastic_only` pure-phonon studies (`G1`–`G11` + Task 15b
-     verified).
-   - **Remaining fail-closed boundaries:** `Hybrid` coupling, self-consistent piezoelectric
-     Gauss-law PDE solves, compliant Schoenberg interfaces, finite-strain Green–Lagrange
-     kinematics, `Float32` coupled/spectral/FEM mechanics, `PlaneStress2D` monolayer FDM ($N_z=1$)
-     with non-in-plane `shape_normal`, FDM `GeometricMg`/`SpectralZThomasPcg` at
-     $\nu_{\mathrm{eff}} \ge 0.499$, and FEM Taylor–Hood `P2/P1` paired with explicit
-     `CentralDifference`, SPD `HypreBoomerAMG`, or coupled FEM frequency-domain spectral stages.
+     `FrequencyResponse`, and zero-magnet `elastic_only` pure-phonon studies (`G1`–`G11` + Task 15b).
+     Gate `G12` adds piezoelectric plate, SAW, and IDT cases across all four lanes. Gate `G13` adds
+     FEM Taylor–Hood `P2/P1` spectral modes and, across all four lanes, Schoenberg interfaces and
+     Green–Lagrange finite-strain mechanics.
+   - **Remaining fail-closed boundaries:** `Hybrid` coupling, FP32 mechanics, finite-strain spectral
+     solves without an equilibrium tangent, finite strain combined with prescribed strain or mixed
+     $u$–$p$, anisotropic Neo-Hookean stiffness, and Schoenberg interfaces without contact faces.
+     FDM also rejects piezoelectric `spectral_z_thomas_pcg`, lateral Schoenberg interfaces with that
+     solver, and Green–Lagrange `imex_z`. Taylor–Hood `P2/P1` rejects explicit
+     `CentralDifference` and the SPD `pcg_boomeramg_rbm` solver. FDM `PlaneStress2D` still rejects
+     non-in-plane `shape_normal` for Nanson shape rotation; FDM geometric or spectral solvers also
+     reject mixed $u$–$p$ when $\nu_{\mathrm{eff}} \ge 0.499$.
 4. **Anisotropy renormalization consistency:** combining bidirectional magnetoelasticity with
    magnetocrystalline anisotropy requires declaring `anisotropy_reference` (`"stress_free"` vs.
    `"clamped"`) so $\Delta K_{c1}^{\mathrm{ms}}$ is neither omitted nor double-counted.
-5. **Piezoelectric electro-elastic coupling:** direct coupled piezoelectric Gauss-law PDE solves
-   ($\nabla\cdot(\mathbf{e}:\boldsymbol{\varepsilon} - \boldsymbol{\epsilon}\nabla\phi)=0$) are
-   approximated through short-circuit elastic constants $C_{ijkl}^E$ plus prescribed
-   `IdtSurfaceTraction` surface loads; full self-consistent piezoelectric electrostatics remains
-   outside current scope and fails closed if requested.
+5. **Piezoelectric electro-elastic coupling:** `G12` verifies coupled Gauss-law solves, SAW
+   `Eigenmodes`, IDT excitation, floating-electrode reciprocity, and piezoelectric SAW–FMR across
+   the four lanes. Use `PiezoelectricMaterial` with an electric boundary on the same solid. FDM
+   `spectral_z_thomas_pcg` remains unsupported for piezoelectric mechanics.
 
 (physics-magnetoelastic-discrete-realization)=
 ## Backend capability matrix
 
 | Solver | Device | Authoring / IR | Executable realization | Scientific qualification | Capability scope and fail-closed boundary |
 |---|---|---|---|---|---|
-| FDM | CPU | Full `MechanicsIR` + `ObjectElasticity` + `ObjectMagnetoelastic` + `elastic_only` | `validated`: Virieux staggered grid, Velocity–Verlet, `HEVI IMEX-z`, quasistatic (`oneMKL PARDISO` / `SpectralZThomasPCG`), staggered mixed $u$–$p$ (`AL-Uzawa`/`PARDISO mtype=-2` for $\nu_{\mathrm{eff}} \ge 0.499$), Barnett/EdH, Nanson shape rotation, 1D-$z$ Floquet `zgeev`, 3D Harmonic Balance `PARDISO` | Golden gates `G1`–`G11` + pure-phonon Bulk/Lamb/Rayleigh/Love/Sezawa verified | Double precision (`Float64`); `Libgomp`-only `oneMKL`; `PlaneStress2D` + out-of-plane `shape_normal`, `GeometricMg`/`SpectralZThomasPcg` at $\nu_{\mathrm{eff}} \ge 0.499$, and `Float32`/`Lebedev4Grid` spectral fail closed |
-| FDM | GPU | Full `MechanicsIR` + `ObjectElasticity` + `ObjectMagnetoelastic` + `elastic_only` | `validated`: 3.5D ping-pong CUDA Virieux Velocity–Verlet & `IMEX-z`, `cuDSS` / `GMG` quasistatic, staggered mixed $u$–$p$ `cuDSS` ($\nu_{\mathrm{eff}} \ge 0.499$), Barnett/EdH, Nanson shape rotation, CUDA 12.6 `cusolverDnXgeev` Floquet, complex `cuDSS` Harmonic Balance | Golden gates `G1`–`G11` + pure-phonon Bulk/Rayleigh verified; CPU$\leftrightarrow$GPU parity $< 10^{-14}$ | Receipt-accounted device-resident CUDA execution with zero silent CPU fallback; unsupported combinations fail closed |
-| FEM | CPU | Full `MechanicsIR` + `ObjectElasticity` + `ObjectMagnetoelastic` + `elastic_only` | `validated`: `MFEM` `SubMesh` ($\Omega_{\mathrm{mech}} \setminus \Omega_{\mathrm{air}}$), `Tet4`/`Prism6` (`MITC6/EAS-1`)/`Tet10` ($\bar{\mathbf{B}}$)/Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$), Barnett/EdH, Nanson shape rotation, Generalized-$\alpha$, Central Difference, `PGBB`/`NCG`, `oneMKL PARDISO` (`mtype=2/-2/13`), parallel `MUMPS` inertia, `SLEPc EPS_GNHEP`, coupled `FrequencyResponse` | Golden gates `G1`–`G11` (including 4-rank MPI `G8`) + pure-phonon Bulk/Lamb verified | Double precision (`Float64`), conforming FM/NM meshes; Taylor–Hood with `CentralDifference`, `HypreBoomerAMG`, or coupled FEM spectral fails closed |
-| FEM | GPU | Full `MechanicsIR` + `ObjectElasticity` + `ObjectMagnetoelastic` + `elastic_only` | `validated`: `GpuElasticCudssSolver` Frozen-Factor PCG & symmetric indefinite Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$, 2-step IR), Barnett/EdH, Nanson shape rotation, `libCEED` PA + `Hypre 3.1.0` GPU `BoomerAMG`, Generalized-$\alpha$, Central Difference, complex `cuDSS` (`CUDSS_C_64F`) Block-Ritz & coupled `FrequencyResponse` | Golden gates `G1`–`G11` + pure-phonon Bulk verified; CPU$\leftrightarrow$GPU parity verified on RTX 4080 SUPER | Strict double-precision device residency (`NPIVOTS == 0`); unsupported options fail closed |
+| FDM | CPU | Mechanics IR with elasticity, magnetoelasticity, piezoelectricity, and Schoenberg interfaces | Virieux and `HEVI IMEX-z`; quasistatic and mixed $u$–$p$ solves; piezoelectric Gauss law and 1D-$z$ Floquet SAW; Schoenberg split-face interfaces; Green–Lagrange SVK/Neo-Hookean with supported static and time-domain schemes | `G1`–`G12`, `G13.2`–`G13.3`; pure-phonon modes | FP64; no piezoelectric `spectral_z_thomas_pcg`; Green–Lagrange rejects `imex_z`, mixed $u$–$p$, and spectral solves; `PlaneStress2D` shape-rotation guard remains |
+| FDM | GPU | Mechanics IR with elasticity, magnetoelasticity, piezoelectricity, and Schoenberg interfaces | CUDA Virieux/`IMEX-z`; `cuDSS`/`GMG` quasistatics; piezoelectric saddle-point solve; Schoenberg split-face interfaces; Green–Lagrange SVK/Neo-Hookean with Verlet | `G1`–`G12`, `G13.2`–`G13.3`; pure-phonon modes | FP64 and receipt-accounted device execution; unsupported solver/kinematics pairs fail closed |
+| FEM | CPU | Mechanics IR with elasticity, magnetoelasticity, piezoelectricity, and Schoenberg interfaces | `MFEM` `SubMesh`; `Tet4`/`Prism6`/`Tet10` and Taylor–Hood `P2/P1`; piezoelectric Gauss law and SAW; Schoenberg interfaces; Green–Lagrange SVK/Neo-Hookean; Taylor–Hood spectral modes | `G1`–`G13`, including 4-rank MPI `G8` and pure-phonon modes | FP64 and conforming meshes; Taylor–Hood rejects `CentralDifference` and SPD `pcg_boomeramg_rbm`; Green–Lagrange spectral solves remain unsupported |
+| FEM | GPU | Mechanics IR with elasticity, magnetoelasticity, piezoelectricity, and Schoenberg interfaces | `GpuElasticCudssSolver`; Taylor–Hood `P2/P1`; piezoelectric saddle-point solve and SAW; Schoenberg interfaces; Green–Lagrange SVK/Neo-Hookean; Taylor–Hood spectral modes | `G1`–`G13`; pure-phonon modes; GPU qualification on RTX 4080 SUPER | FP64 and device-resident execution; unsupported solver/kinematics pairs fail closed |
 
 (physics-magnetoelastic-python-api)=
 ## Python API and stage-first example
@@ -1163,6 +1200,21 @@ for zero-magnet `elastic_only` examples):
 | `fm.MagnetoelasticCoupling(kind=..., ...)` | Traceless bidirectional magnetoelastic coupling on a ferromagnet | `cubic` `(B1, B2)` or `(lambda_100, lambda_111)`, `isotropic` `lambda_s`, `hexagonal` `(B1..B4)`, `include_rotation=True`, `include_barnett_field`/`include_barnett_gyromagnetic`, `include_shape_rotation`, `shape_normal=(0, 0, 1)`, `anisotropy_reference="stress_free"` |
 | `fm.NoMechanicalDamping / fm.MassProportionalDamping / fm.KelvinVoigtDamping / fm.RayleighDamping / fm.CombinedMechanicalDamping` | Five disjoint mechanical damping models | `KelvinVoigtDamping.from_fQ(fQ_longitudinal=..., fQ_transverse=...)` builds congruent SPD $\boldsymbol{\eta}_V = \mathbf{D}\mathbf{C}_V\mathbf{D}$ |
 | `fm.IdtSurfaceTraction / fm.PicosecondLaserStrain / fm.HarmonicSurfaceTraction` | Typed acoustic and picosecond optical drives (`study.acoustic_drives.add_*`) | IDT surface traction, Thomsen $\Delta T(z,t)$ laser stress, frequency-domain traction phasor |
+| `fm.PiezoelectricMaterial` | Elastic and piezoelectric material assigned to a solid or magnet | Presets for YZ/128YX LiNbO$_3$, YX LiTaO$_3$, AlN, and ZnO |
+| `obj.electric_bc` | Object-scoped electric boundary conditions | Dirichlet voltage, ground, open circuit, floating electrode, or IDT drive |
+| `fm.SchoenbergInterface` | Compliant linear-slip interface between two elastic objects | Normal/tangential stiffness in $\mathrm{N\,m^{-3}}$ and damping in $\mathrm{Pa\,s\,m^{-1}}$ |
+| `fm.Elasticity(kinematics="green_lagrange", constitutive_model=...)` | Finite-strain elasticity | Saint-Venant–Kirchhoff or isotropic Neo-Hookean; FP64 static/time-domain stages |
+
+For constructor details and the full lane matrix, see {doc}`/python-api/interactions/magnetoelastic`.
+
+| Python parameter | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR mapping |
+|---|---|---|---|---|---|---|---|
+| `Piezoelectricity.e_voigt` | `Sequence[Sequence[float]]` | required | `C/m^2` | finite 3×6 tensor; engineering-Voigt order `[11,22,33,23,13,12]` | piezoelectric stress tensor | G12 piezoelectric cases across FDM/FEM CPU/GPU, FP64 | `piezoelectric_modules[].e_voigt_c_per_m2` |
+| `Piezoelectricity.epsilon_s` | `Sequence[Sequence[float]] \| Sequence[float]` | exactly one of `epsilon_s` or `epsilon_r` is required | `F/m` | symmetric and strictly positive definite | clamped-strain permittivity tensor | G12 piezoelectric cases across FDM/FEM CPU/GPU, FP64 | `piezoelectric_modules[].epsilon_s_upper_f_per_m` |
+| `ElectricBoundary.kind` | `str` | required | `1` | grounded, open_circuit, dirichlet_potential, floating_electrode, or idt_voltage_drive | electric boundary condition on a piezoelectric object | G12 piezoelectric cases across FDM/FEM CPU/GPU, FP64 | `electric_bcs[].kind` |
+| `Elasticity.kinematics` | `Literal[small_strain, green_lagrange]` | `small_strain` | `1` | finite-strain mechanics requires FP64 and supported static/time-domain stages | strain measure used by the elasticity model | G13.3 across FDM/FEM CPU/GPU for qualified static and time-domain cases | `elasticity_modules[].kinematics` |
+| `Elasticity.constitutive_model` | `Literal[saint_venant_kirchhoff, neo_hookean]` | `saint_venant_kirchhoff` | `1` | Neo-Hookean requires green_lagrange kinematics and isotropic stiffness | finite-strain stress law | G13.3 across FDM/FEM CPU/GPU for qualified static and time-domain cases | `elasticity_modules[].constitutive_model` |
+| `SchoenbergInterface.k_n`, `k_t1`, `k_t2` | `float` | required | `N/m^3` | strictly positive; interface must have shared contact faces | normal and tangential linear-slip stiffnesses | G13.2 across FDM/FEM CPU/GPU | `mechanical_interfaces[].k_n`, `k_t1`, `k_t2` |
 
 (physics-magnetoelastic-problem-ir)=
 ## ProblemIR semantics
@@ -1197,38 +1249,41 @@ records inside `MechanicsIR` (`crates/fullmag-ir/src/mechanics.rs`):
 }
 ```
 
-In FullMag v2/v2.1, `ProblemIR` adds object-scoped mechanics modules alongside legacy Mode 1 records:
+`ProblemIR` carries object-scoped mechanics modules alongside legacy Mode 1 records:
 `elasticity_modules` (`ObjectElasticityModuleIR` with 7-class `StiffnessTensorIR`,
 `crystal_rotation_so3`, disjoint `MechanicalDampingIR`, `absorbing_boundary`, and
 `thermal_bath_enabled`), `magnetoelastic_modules` (`ObjectMagnetoelasticModuleIR` with
 `MagnetostrictionLawIR`, `include_lattice_rotation`, `include_barnett_gyromagnetic`,
 `include_shape_rotation`, unit `shape_normal`, and `anisotropy_reference` set to `"stress_free"`
-or `"clamped"`), `mechanical_bcs` (`MechanicalBoundaryConditionIR`, 8 kinds), and
-`acoustic_drives` (`AcousticDriveIR`). Legacy Mode 1 `MechanicsIR` documents remain
+or `"clamped"`), `piezoelectric_modules` (`ObjectPiezoelectricModuleIR`), `electric_bcs`
+(`ElectricBoundaryConditionIR`), `mechanical_interfaces` (`SchoenbergInterfaceIR`),
+`mechanical_bcs` (`MechanicalBoundaryConditionIR`, 8 kinds), and `acoustic_drives`
+(`AcousticDriveIR`). Finite-strain model and kinematics are part of the elasticity module; stage
+settings carry nonlinear solver controls. Legacy Mode 1 `MechanicsIR` documents remain
 deserializable without semantic changes.
 
 (physics-magnetoelastic-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-- **Requested intent** preserves all authored graph names (`magnet`, `body`, `law`), stiffness
-  constants, crystal orientation matrices, magnetostriction coefficients, anisotropy convention,
-  damping variant, mechanical loads, and device/precision requests verbatim in `ProblemIR`.
+- **Requested intent** preserves graph names, elastic and piezoelectric material data, crystal
+  orientations, magnetostriction coefficients, electric and mechanical boundaries, interface
+  properties, finite-strain settings, loads, and device/precision requests in `ProblemIR`.
 - **Resolved execution** records the selected execution plan (`FemMagnetoelasticPlanIR`,
   `FemMechanicalPlanIR`, and `FdmElastodynamicsPlanIR`), the active
-  solver lane, floating-point precision, and whether strain is prescribed or solved dynamically.
+  solver lane, floating-point precision, and the selected mechanics, piezoelectric, and interface
+  realization.
 - **Validation errors** reject missing graph references (`magnet`, `body`, `law`), duplicate
   `Magnetoelastic` terms on the same magnetic body, Voigt vectors whose length differs from 6,
   non-finite coefficients, violations of Born stability ($\mathbf{C}_V \not\succ 0$), non-$SO(3)$
   rotation matrices ($\lVert\mathbf{R}^\top\mathbf{R}-\mathbf{I}\rVert_F > 10^{-12}$ or
   $\det\mathbf{R} \neq +1$), indefinite Kelvin–Voigt viscosity matrices, or $T > 0$ paired with
   `NoMechanicalDamping` (`thermal_acoustic_bath_requires_damping`).
-- **Unsupported combinations** fail closed at the planner boundary and are never silently
-  converted or dropped: requesting `Hybrid` coupling, `Float32` coupled/spectral/FEM mechanics,
-  `Lebedev4Grid` spectral execution, self-consistent piezoelectric electro-elastic Gauss solves,
-  `include_shape_rotation=True` with non-in-plane `shape_normal` on an FDM `PlaneStress2D`
-  monolayer ($N_z = 1$), FDM `GeometricMg` or `SpectralZThomasPcg` at $\nu_{\mathrm{eff}} \ge 0.499$,
-  or FEM Taylor–Hood `P2/P1` paired with `CentralDifference`, `HypreBoomerAMG`, or coupled FEM
-  frequency-domain spectral stages fails closed with explicit diagnostics.
+- **Unsupported combinations** fail closed at planning: `Hybrid` coupling, FP32 mechanics,
+  finite-strain spectral solves without an equilibrium tangent, finite strain with prescribed strain
+  or mixed $u$–$p$, anisotropic Neo-Hookean stiffness, Schoenberg interfaces without contact faces,
+  FDM piezoelectric `spectral_z_thomas_pcg`, FDM Green–Lagrange `imex_z`, and Taylor–Hood
+  `P2/P1` with explicit `CentralDifference` or the SPD `pcg_boomeramg_rbm` solver. FDM
+  `PlaneStress2D` also rejects out-of-plane `shape_normal` for Nanson shape rotation.
 
 (physics-magnetoelastic-implementation-mapping)=
 ## Implementation mapping
@@ -1236,11 +1291,17 @@ deserializable without semantic changes.
 - **Python authoring & IR lowering:** `packages/fullmag-py/src/fullmag/model/energy.py`
   (`class Magnetoelastic`) and `packages/fullmag-py/src/fullmag/model/mechanics.py`
   (`class ElasticMaterial`, `class ElasticBody`, `class MagnetostrictionLaw`,
-  `class MechanicalBoundaryCondition`, `class MechanicalLoad`).
+  `class MechanicalBoundaryCondition`, `class MechanicalLoad`, `class Piezoelectricity`,
+  `class ElectricBoundary`, `class SchoenbergInterface`).
 - **Canonical IR & planning:** `crates/fullmag-ir/src/mechanics.rs` (`MechanicsIR` and typed
   records) and `crates/fullmag-plan/src/fem.rs` (`resolve_fem_magnetoelastic_plan`) plus
-  `crates/fullmag-plan/src/mechanics.rs` enforce legality and fail-closed diagnostics across all
-  4 lanes.
+  `crates/fullmag-plan/src/mechanics.rs` (`resolve_electric_bcs_and_gauge`, interface, and
+  finite-strain planning) enforce legality across the four lanes.
+- **Piezoelectric fields:** `backends/fdm/cpu/elastodynamics/piezo_cpu.cpp` and
+  `backends/fem/cpu/mfem/mechanics/piezo_operators.cpp`; the G12 gate is
+  `examples/validation/magnetoelastic_g12_piezo_saw.py`.
+- **Schoenberg, finite strain, and Taylor–Hood spectral gates:**
+  `examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py`.
 - **Native field/energy kernels (Mode 1 prescribed-strain & bidirectional v2):**
   - Rust FDM reference routines: `crates/fullmag-engine/src/magnetoelastic.rs`
     (`h_mel_single_with_ms`, `e_mel_density_single`).
@@ -1268,10 +1329,11 @@ deserializable without semantic changes.
   between uniform and spatially varying per-node/per-cell strain arrays.
 - CPU/GPU parity at matched lumped-mass integration weights.
 
-### Bidirectional FullMag v2/v2.1 golden verification gates (`G1`–`G11`)
+### Bidirectional FullMag v2/v2.2 verification gates (`G1`–`G13`)
 
-Full bidirectional elastodynamics qualification is governed by eleven analytical and coupled
-verification gates (detailed quantitatively in {doc}`numerical-methods-and-libraries`):
+Gates `G1`–`G11` cover the bidirectional elastodynamics cases described below. The newer `G12` and
+`G13` suites add piezoelectricity, SAW/IDT, Taylor–Hood spectral modes, Schoenberg interfaces, and
+finite-strain mechanics.
 
 - **G1 (Variational FD, RBM nullspace & free cube):** central finite-difference check of
   $\mathbf{H}_{\mathrm{mel}}$ and $\boldsymbol{\sigma}$ to $< 10^{-9}$ across cubic, hexagonal
@@ -1324,13 +1386,19 @@ verification gates (detailed quantitatively in {doc}`numerical-methods-and-libra
   FEM), coupled free magnetoelastic cube at $\nu = 0.4999$ (`4`-lane parity `2.18e-14`), and
   lossless dynamics (`1.25e-15`–`8.78e-15` FEM, `3.73e-7` FDM).
 
+Gate `G12` checks piezoelectric actuators, open-circuit sensors, floating electrodes, SAW dispersion
+for five material presets, IDT response and reciprocity, energy balance, and coupled SAW–FMR across
+the four execution lanes. FDM `spectral_z_thomas_pcg` remains unsupported for piezoelectric runs.
+
+Gate `G13` covers Taylor–Hood `P2/P1` spectral modes on FEM CPU/GPU, Schoenberg linear-slip
+interfaces across all four lanes, and Green–Lagrange finite-strain static and time-domain mechanics
+across all four lanes. Negative cases confirm fail-closed behavior for unsupported combinations.
+
 (physics-magnetoelastic-limitations)=
 ## Limitations
 
-- Finite-strain Green–Lagrange kinematics, remeshed deformed-geometry magnetostatics,
-  self-consistent piezoelectric Gauss-law electrostatics, compliant Schoenberg interfaces, `Hybrid`
-  coupling, and `Float32` coupled/spectral/FEM mechanics remain outside current scope and fail
-  closed.
+- Remeshed deformed-geometry magnetostatics and `Hybrid` coupling remain outside current scope.
+  The mechanics gates require FP64; unsupported solver combinations fail closed as listed above.
 - Plasticity, viscoelastic creep beyond Kelvin–Voigt/Rayleigh models, and temperature-dependent
   elastic moduli $C_{ijkl}(T)$ are outside current scope.
 
@@ -1426,6 +1494,19 @@ verification gates (detailed quantitatively in {doc}`numerical-methods-and-libra
 | `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class KelvinVoigtDamping` | Anisotropic Kelvin–Voigt viscosity and congruent SPD `from_fQ` construction |
 | `crates/fullmag-ir/src/mechanics.rs` | `ObjectElasticityModuleIR` | Canonical v2 multi-domain elasticity IR record |
 | `crates/fullmag-ir/src/mechanics.rs` | `ObjectMagnetoelasticModuleIR` | Canonical v2 magnetoelastic and rotational coupling IR record |
+| `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class Piezoelectricity`, `class PiezoelectricMaterial` | Piezoelectric coefficients, dielectric tensor, and material presets |
+| `packages/fullmag-py/src/fullmag/model/mechanics.py` | `piezo_constitutive`, `piezo_enthalpy_density` | Stress-charge constitutive law and electric enthalpy density |
+| `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class ElectricBoundary` | Grounded, open-circuit, floating-electrode, voltage, and IDT boundary authoring |
+| `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class SchoenbergInterface` | Linear-slip interface stiffness and damping between two solids |
+| `crates/fullmag-ir/src/mechanics.rs` | `ObjectPiezoelectricModuleIR` | Object-scoped piezoelectric tensor and dielectric data |
+| `crates/fullmag-ir/src/mechanics.rs` | `ElectricBoundaryConditionIR` | Typed electric boundary records |
+| `crates/fullmag-ir/src/mechanics.rs` | `MechanicalInterfaceIR` | Linear-slip interface record |
+| `crates/fullmag-ir/src/mechanics.rs` | `ElasticKinematicsIR` | Small-strain and finite-strain kinematics selector |
+| `crates/fullmag-plan/src/mechanics.rs` | `resolve_electric_bcs_and_gauge` | Electric-boundary ownership, charge neutrality, and gauge validation |
+| `backends/fdm/cpu/elastodynamics/piezo_cpu.cpp` | `cpu_hpc_piezo_solve_for_strain` | FDM piezoelectric Gauss solve and coupled elastic response |
+| `backends/fem/cpu/mfem/mechanics/piezo_operators.cpp` | `FemPiezoOperators::solve_gauss_given_u` | FEM piezoelectric Gauss solve and field reconstruction |
+| `examples/validation/magnetoelastic_g12_piezo_saw.py` | `run_g12` | Piezoelectric and SAW validation gate |
+| `examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py` | `run_g13` | Taylor–Hood spectral, Schoenberg, and finite-strain validation gate |
 | `crates/fullmag-ir/src/mechanics.rs` | `AcousticDriveIR` | IDT surface traction, picosecond laser strain, and harmonic surface traction IR |
 | `backends/fem/core/fem_elastic_material_bond.cpp` | `compute_bond_m_sigma` | Bond $SO(3)$ rotation, traceless v2 magnetoelastic stress, and Melcher $\mathcal{O}(\omega^2)$ rotational stiffness |
 | `crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs` | `AdeCfsPmlEngine` | Displacement-form ADE-CFS-PML, sponge ABL, acoustic drives, and Langevin FDT bath |

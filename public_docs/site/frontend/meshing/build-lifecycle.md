@@ -9,37 +9,23 @@ owner: fullmag-public-docs
 (public-docs-frontend-meshing-build-lifecycle)=
 # Mesh Build Lifecycle
 
-The UI treats policy editing and mesh construction as separate transactions.
+**Apply** saves mesh settings. **Build** creates a grid or mesh from
+the saved settings. After changing geometry or mesh settings, check
+whether the previous mesh is still current.
 
-```text
-clean authored policy
-      │ edit
-      ▼
-dirty draft
-      │ Apply
-      ▼
-new policy revision ──► current mesh becomes stale
-      │ Build
-      ▼
-requested/running build
-      ├─ failure ─► failed current build; latest-successful mesh remains available
-      └─ success ─► new current and latest-successful mesh resources
-```
-
-## Commands and resource invalidation
-
-| Action | Command/resource consequence |
+| Action | What happens |
 |---|---|
-| Apply object policy | replaces object config; invalidates object report/quality, mesh build, and scene |
-| Apply airbox policy | replaces universe config; invalidates current/latest mesh build |
-| Build FDM structured grid | `grid.build-fdm` (confirms via `MeshRebuildConfirmDialog` when re-voxelizing an existing grid) |
-| Build selected object (FEM) | `mesh.build-selected` |
-| Build shared domain (FEM) | `mesh.build-shared-domain` (confirms via `MeshRebuildConfirmDialog` when rebuilding an existing manifest) |
-| Geometry edit | invalidates every mesh derived from the previous geometry digest |
-| Revert | discards only the local draft; it does not roll back a committed backend revision |
+| **Revert** | Discards the current draft. Previously saved settings stay in effect. |
+| **Apply Object Policy** | Saves local settings and marks the old object report and mesh as out of date. |
+| **Apply Airbox Policy** | Updates the exterior domain and marks the shared mesh as out of date. |
+| **Save & Build Grid** | Recomputes the FDM cells (`grid.build-fdm`). |
+| **Build Mesh** for an FEM object | Builds the selected object (`mesh.build-selected`). |
+| **Build Shared-Domain Mesh** | Builds a conforming FEM mesh across the domain (`mesh.build-shared-domain`). |
 
-A success banner means the request was accepted, not that meshing completed. Completion and
-qualification come from build/report resources.
+Follow the request in **Jobs**. If the build succeeds, open the
+{doc}`quality report <quality-and-reports>`. If it fails, check **Problems**
+and compare the revision of the last successful mesh with the current
+model before trying again.
 
 ## Source-code index
 

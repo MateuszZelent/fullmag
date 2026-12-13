@@ -9,22 +9,15 @@ owner: fullmag-public-docs
 (public-docs-getting-started-first-fem-simulation)=
 # First FEM Simulation
 
-This page runs the finite-element counterpart of the FDM onboarding example. The same film relaxes
-from a uniform magnetization, but the domain is an unstructured tetrahedral mesh and the
-magnetostatic field is solved with a Poisson airbox formulation instead of an FFT convolution.
-
-## What the example computes
-
-A universe of $160 \times 160 \times 24\ \mathrm{nm}$ surrounds a $80 \times 120 \times 8\ \mathrm{nm}$
-ferromagnetic film. The film is resolved with $4\ \mathrm{nm}$ elements while the surrounding air
-region is coarsened, so the airbox supports the magnetostatic Poisson solve without paying
-four-nanometer resolution far from the magnet. The demagnetization linear system is solved with a
-conjugate-gradient method and an algebraic multigrid preconditioner.
+Relax the {doc}`same film as in the FDM example <first-fdm-simulation>`
+on a tetrahedral mesh. The magnet is $80 \times 120 \times 8\ \mathrm{nm}$.
+The surrounding air lets the solver calculate the demagnetizing field
+with a scalar potential.
 
 ## Author the study
 
 ```python
-# %% Author the study
+# %% Film and mesh
 import fullmag as fm
 
 nm = 1.0e-9
@@ -51,6 +44,7 @@ study.demag(realization="poisson_robin")
 study.fem_demag_solver(solver="CG", preconditioner="AMG", rtol=1.0e-10, max_iterations=500)
 study.build_domain_mesh()
 
+# %% Relaxation
 study.stages.add_relax(
     stage_id="relax",
     algorithm="projected_gradient_bb",
@@ -62,55 +56,30 @@ study.stages.add_relax(
 )
 ```
 
-## What each part does
+## Check the setup
 
-- `study.engine("fem")` selects the finite-element backend.
-- `study.universe.mesh(...)` sizes the airbox elements with a growth-rate bound so the magnet is
-  resolved finely while air elements grow away from it.
-- `film.mesh(maximum_element_size=4 * nm, order=1)` overrides the local element size on the magnetic
-  body.
-- `study.demag(realization="poisson_robin")` chooses the scalar-potential Poisson demagnetization
-  formulation; the alternative public FEM strategy is the boundary-element method documented on the
-  {ref}`demagnetization pages <public-docs-physics-interactions-root>`.
-- `study.fem_demag_solver(...)` configures the linear solver for the Poisson system.
-- `study.build_domain_mesh()` realizes the domain mesh from the universe plus body before lowering.
-- `study.stages.add_relax(algorithm="projected_gradient_bb", tolT=5.0e-9, ...)` relaxes with the
-  projected Barzilai-Borwein gradient method until the torque magnitude in tesla falls to the
-  requested tolerance or the step budget is spent. This projected-gradient method does not need an
-  LLG timestep, unlike the overdamped stage used on the FDM page.
+`film.mesh` requests first-order elements up to 4 nm across in the magnet.
+`study.universe.mesh` lets elements grow towards 40 nm in the surrounding
+air. The Poisson solve uses conjugate gradients with algebraic multigrid.
 
-## Run in the Docker DEV group
+The projected Barzilai–Borwein method minimizes energy directly. It needs no
+time step. The stage stops at the requested torque tolerance (`tolT` in tesla)
+or after 2,000 steps.
 
-Save the block inside your checkout (for example as `first_fem_simulation.py`) after ensuring the
-container toolchain image is prepared (`just docker-dev-toolchain`), then run through the Docker
-Compose DEV group:
+## Run the study
+
+Follow {doc}`installation`, save the code as `first_fem_simulation.py` in the
+checkout and run it from that directory.
 
 ```console
-just fullmag-dev-container first_fem_simulation.py
+just fullmag-dev-container first_fem_simulation.py "$PWD"
 ```
-
-If your group is already running with an empty workspace (`just docker-dev "$PWD"`), activate the
-script directly with `just docker-dev-script first_fem_simulation.py`, or attach interactively with
-`fm.connect()` ({doc}`interactive-python`).
-
-The runtime records the resolved backend, device, and precision in the result provenance. To
-request the FEM GPU lane instead, change the script to `study.device("gpu", precision="double")`,
-start the DEV group with GPU access (`--gpu-access auto` or `gpu`), and verify the device identity
-and linear-solver realization in the produced provenance. On FEM GPU, `FemLinearSolverPolicy`
-defaults to `gpu_strategy="auto"` (selecting VRAM-guarded `cuDSS` direct Cholesky when the factor
-fits and falling back cleanly to `CG`/`AMG` with an explicit fallback reason otherwise), and
-projected-gradient BB relaxation defaults to exchange-mass preconditioning
-(`study.fem_bb_preconditioner(policy="auto")`) when exchange is active. For thin-film geometries,
-see `pure_prism_p2` swept-prism meshing ({ref}`numerical-methods-performance-fem-gpu-demag`) and
-FEM GPU relaxation/kernel acceleration ({ref}`numerical-methods-performance-fem-gpu-kernels`).
-Dedicated release/qualification FEM gates preserve their own managed `justfile` recipes
-(`fem-managed-headless`).
 
 ## Reading the result
 
-`max_torque_T` is the maximum torque magnitude reported in tesla and is the relaxation stop signal,
-while `e_ex`, `e_demag` and `e_total` are the exchange, demagnetization and total energies. Autosave
-tables are scalar time series; mesh and field snapshots are separate artifacts.
+The table samples every ten steps. Compare `max_torque_T` with `tolT` and
+check why the stage stopped. The columns `e_ex`, `e_demag` and `e_total`
+give the exchange, demagnetizing and total energies.
 
 ```{figure} /_static/images/ui/viewport-3d-fem-mesh-airbox.png
 :alt: Control Room 3D Viewport rendering conformal FEM mesh body and Poisson airbox boundary
@@ -120,21 +89,14 @@ tables are scalar time series; mesh and field snapshots are separate artifacts.
 Conformal tetrahedral ferromagnet mesh and surrounding Poisson airbox wireframe visualized in the Control Room 3D viewport.
 ```
 
-## Limits of this example
+## Check the resolution
 
-The finite Robin airbox approximates the exterior magnetostatic problem. This small
-onboarding domain is not an airbox-convergence study and is not numerically identical
-to open-boundary FDM convolution. Compare results only after separate mesh and
-airbox-size convergence checks.
-
-Unstructured-mesh relaxation has stricter tolerance and meshing regimes than the small onboarding
-grid shown here. μMAG Standard Problem 4 and the analytical validation pages provide the
-qualification evidence for those regimes. FEM GPU execution requires a managed CUDA runtime and is
-not claimed by this snippet. Authoring and `ProblemIR` validation alone do not establish mesh
-convergence, solver execution, or GPU parity.
+The finite airbox approximates the exterior field. Refine the magnetic mesh
+and enlarge the airbox separately to see how each affects the solution.
+For a study that starts from equilibrium, see {doc}`../tutorials/eigensolve`.
 
 ## Source-code index
 
 - `packages/fullmag-py/src/fullmag/world.py` — `StudyBuilder`, `StudyStagesBuilder`: stage-first authoring and capture.
 - `packages/fullmag-py/src/fullmag/model/problem.py` — `Problem.to_ir`: canonical serialization and validation.
-- `justfile` — `docker-dev-toolchain`, `docker-dev`, `docker-dev-script`, `fullmag-dev-container`, `fem-managed-headless`: container launch and managed FEM execution recipes.
+- `justfile` — `docker-dev-toolchain`, `docker-dev`, `docker-dev-script`, `fullmag-dev-container`: container launch and managed FEM execution recipes.

@@ -1,5 +1,6 @@
 import { AlertTriangle } from "lucide-react";
 import { useEffect, useId, useRef } from "react";
+import { wrapDialogTab } from "./PortalDialog";
 
 export interface ConfirmDialogProps {
   readonly open: boolean;
@@ -71,6 +72,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
       className="tl-native-dialog"
       aria-labelledby={titleId}
       aria-describedby={descId}
+      onKeyDown={wrapDialogTab}
       onClose={handleClose}
       onClick={handleBackdropClick}
       data-testid="confirm-dialog"

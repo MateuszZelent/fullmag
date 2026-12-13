@@ -12,7 +12,7 @@ pub(crate) fn run_nonlinear_dispersion(
     output_dir: &Path,
     interrupt: Option<&AtomicBool>,
 ) -> Result<RunResult, RunError> {
-    use crate::native_fem::{nonlinear_orbit::OrbitSolverOptions, NativeFemBackend};
+    use crate::native_fem::NativeFemBackend;
     use crate::types::RunStatus;
     use fullmag_ir::{BackendPlanIR, StudyIR, StudyKindIR};
     use serde_json::json;
@@ -52,9 +52,28 @@ pub(crate) fn run_nonlinear_dispersion(
         fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_M,
         fem.mesh.nodes.len(),
     )?;
+    if let Some(auto) = orbit.auto_oscillator.as_deref() {
+        return crate::autonomous_orbit::run_autonomous_orbit(
+            fem,
+            orbit,
+            auto,
+            &requested,
+            &mut backend,
+            reference,
+            output_dir,
+            interrupt,
+        );
+    }
     if let Some(drive) = orbit.driven_response.as_deref() {
         return crate::driven_frc::run_driven_frc(
-            &fem, orbit, drive, &requested, &mut backend, reference, output_dir, interrupt,
+            &fem,
+            orbit,
+            drive,
+            &requested,
+            &mut backend,
+            reference,
+            output_dir,
+            interrupt,
         );
     }
     let stop_requested = || interrupt.is_some_and(|flag| flag.load(Ordering::Relaxed));
@@ -70,18 +89,7 @@ pub(crate) fn run_nonlinear_dispersion(
     let phase_count = orbit.output_phase_count as usize;
     let seed = cone_seed(&reference, orbit.seed_angle_rad, phase_count)?;
     backend.set_interrupt_signal(interrupt)?;
-    let solved = backend.solve_conservative_orbit(
-        &reference,
-        &seed,
-        OrbitSolverOptions {
-            harmonics: orbit.harmonics,
-            phase_samples: orbit.phase_samples.unwrap_or_default(),
-            validation_samples: orbit.validation_samples.unwrap_or_default(),
-            frequency_seed_rad_s: orbit.frequency_seed_rad_s,
-            action_target_j_s: orbit.action_target_j_s,
-            llg_residual_rtol: orbit.llg_residual_rtol,
-        },
-    );
+    let solved = backend.solve_conservative_orbit(&reference, &seed, orbit);
     backend.set_interrupt_signal(None)?;
     if stop_requested() {
         return Ok(cancelled());
@@ -263,6 +271,14 @@ fn publish_orbit(
     use crate::types::RunStatus;
     use fullmag_ir::{AutosaveFormatIR, AutosaveLayoutIR, StageCompletionIR};
     let err = |message: String| RunError { message };
+    validate_orbit_publication(
+        &reference,
+        &samples,
+        phase_count,
+        physical_time_period_s,
+        residual,
+        tolerance,
+    )?;
     let completion = StageCompletionIR {
         status: "completed".into(),
         converged: true,
@@ -291,16 +307,17 @@ fn publish_orbit(
         completion: None,
     };
     let mut writer = ZarrAutosaveWriter::new(output_dir);
+    let store = writer.claim_new_store(target).map_err(err)?;
     writer.begin_stage(&manifest).map_err(err)?;
     for (descriptor_name, descriptor_value) in
         std::iter::once(&descriptor).chain(additional_descriptors.iter())
     {
-        let descriptor_path = writer.store_path(target).join(descriptor_name);
+        let descriptor_path = store.join(descriptor_name);
         let descriptor_bytes =
             serde_json::to_vec(descriptor_value).map_err(|error| err(error.to_string()))?;
-        std::fs::write(descriptor_path, descriptor_bytes).map_err(|error| err(error.to_string()))?;
+        crate::autosave_zarr::write_bytes_atomic(&descriptor_path, &descriptor_bytes)
+            .map_err(err)?;
     }
-    let mut flattened = Vec::with_capacity(reference.len() * 3);
     for (p, frame) in samples.chunks_exact(reference.len()).enumerate() {
         let ordinal = p as u64;
         let entry = ContinuousIndexEntry {
@@ -319,10 +336,8 @@ fn publish_orbit(
             },
             payload_ref: format!("stages/stage_0000_orbit/fields/m/{p}"),
         };
-        flattened.clear();
-        flattened.extend(frame.iter().flatten().copied());
         writer
-            .append_field_sample(&entry, "m", &flattened)
+            .append_field_sample(&entry, "m", frame.as_flattened())
             .map_err(err)?;
     }
     manifest.complete = true;
@@ -338,6 +353,56 @@ fn publish_orbit(
     })
 }
 
+/// Validate the samples as received, without normalizing away native errors.
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) fn unit_spin(m: &[f64]) -> bool {
+    let &[x, y, z] = m else { return false };
+    (x * x + y * y + z * z - 1.0).abs() <= 2.0e-8
+}
+
+#[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
+fn validate_orbit_publication(
+    reference: &[[f64; 3]],
+    samples: &[[f64; 3]],
+    phase_count: usize,
+    physical_time_period_s: Option<f64>,
+    residual: f64,
+    tolerance: f64,
+) -> Result<(), RunError> {
+    let error = |message: &str| RunError {
+        message: message.to_string(),
+    };
+    let expected_samples = reference
+        .len()
+        .checked_mul(phase_count)
+        .filter(|&count| count > 0)
+        .ok_or_else(|| error("nonlinear_dispersion orbit dimensions are empty or overflow"))?;
+    if samples.len() != expected_samples
+        || reference.iter().flatten().any(|value| !value.is_finite())
+        || samples.iter().flatten().any(|value| !value.is_finite())
+    {
+        return Err(error(
+            "nonlinear_dispersion returned a non-finite or incomplete phase-resolved orbit",
+        ));
+    }
+    if !(tolerance.is_finite()
+        && tolerance > 0.0
+        && residual.is_finite()
+        && residual >= 0.0
+        && residual <= tolerance)
+    {
+        return Err(error(
+            "nonlinear_dispersion returned an invalid full-LLG residual certificate",
+        ));
+    }
+    if physical_time_period_s.is_some_and(|period| !period.is_finite() || period <= 0.0) {
+        return Err(error(
+            "nonlinear_dispersion returned an invalid physical orbit period",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
 pub(crate) fn run_nonlinear_dispersion(
     _: &ProblemIR,
@@ -351,7 +416,7 @@ pub(crate) fn run_nonlinear_dispersion(
 }
 
 #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
-fn cone_seed(
+pub(crate) fn cone_seed(
     reference: &[[f64; 3]],
     angle: f64,
     phase_count: usize,
@@ -409,7 +474,72 @@ fn cone_seed(
 
 #[cfg(test)]
 mod tests {
-    use super::cone_seed;
+    use super::{cone_seed, validate_orbit_publication};
+
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    #[test]
+    fn conservative_publication_refuses_a_store_with_another_stage() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("nonlinear_orbit.zarr");
+        std::fs::create_dir_all(store.join("stages/stage_0001_orbit")).unwrap();
+        let plan = store.join("resolved_fem_orbit_plan.json");
+        std::fs::write(&plan, b"previous run").unwrap();
+        let result = super::publish_orbit(
+            root.path(),
+            vec![[0.0, 0.0, 1.0]],
+            vec![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]],
+            2,
+            Some(1.0),
+            1.0e-9,
+            1.0e-8,
+            serde_json::json!({}),
+            ("resolved_fem_orbit_plan.json", serde_json::json!({})),
+            &[],
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(plan).unwrap(), b"previous run");
+        assert!(!store.join("stages/stage_0000_orbit").exists());
+    }
+
+    #[test]
+    fn publication_rejects_incomplete_or_nonfinite_orbit_payloads() {
+        let reference = [[0.0, 0.0, 1.0], [0.0; 3]];
+        let valid = [[1.0, 0.0, 0.0], [0.0; 3], [0.0, 1.0, 0.0], [0.0; 3]];
+        assert!(
+            validate_orbit_publication(&reference, &valid, 2, Some(1.0), 1.0e-9, 1.0e-8,).is_ok()
+        );
+
+        assert!(
+            validate_orbit_publication(&reference, &valid[..2], 2, Some(1.0), 1.0e-9, 1.0e-8,)
+                .is_err()
+        );
+
+        let mut nonfinite = valid;
+        nonfinite[0][0] = f64::NAN;
+        assert!(
+            validate_orbit_publication(&reference, &nonfinite, 2, Some(1.0), 1.0e-9, 1.0e-8,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn publication_rejects_uncertified_residuals_and_periods() {
+        let reference = [[0.0, 0.0, 1.0]];
+        let samples = [[1.0, 0.0, 0.0]];
+        assert!(
+            validate_orbit_publication(&reference, &samples, 1, Some(1.0), 2.0e-8, 1.0e-8,)
+                .is_err()
+        );
+        assert!(validate_orbit_publication(
+            &reference,
+            &samples,
+            1,
+            Some(f64::INFINITY),
+            1.0e-9,
+            1.0e-8,
+        )
+        .is_err());
+    }
 
     #[test]
     fn seed_uses_positive_time_phase_and_preserves_inactive_nodes() {

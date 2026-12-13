@@ -4,8 +4,8 @@ status: implemented
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
-last_updated: 2026-11-26
-reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
+last_updated: 2026-12-12
+reviewed_revision: eba164348cbbba34bd65b6484a5f83444b19bffc
 source_of_truth: docs/physics/0870-active-observable-and-energy-availability.md
 ---
 
@@ -65,15 +65,14 @@ Observables legality, accepted-step sampling, and support-scoped materialisation
 | $N$ | number of active discrete locations | $1$ |
 | $t_n$ | accepted physical time | $\mathrm{s}$ |
 
-An observable in FullMag is a named physical quantity from the 56-entry canonical `QuantityId`
-catalog (`crates/fullmag-quantities/src/catalog.rs`) or an accepted-step table telemetry column.
-Spatial quantities carry explicit shape metadata (`VectorField`, `SpatialScalar`, or rank-2
-`TensorField`), component count, discretization location, and domain scope (`MagneticOnly` vs.
-`FullDomain`).
+FullMag currently registers 83 named quantities in its canonical `QuantityId` catalog, alongside
+table columns such as `step`, `t`, and `dt`. The catalog records each quantity's shape, components,
+units, mesh location, and physical domain. Availability depends on the selected solver and stage;
+the planner rejects requests that the run cannot produce.
 
-## Canonical quantity catalog (56 `QuantityId` entries)
+## Canonical quantity catalog (83 `QuantityId` entries)
 
-### Vector field observables (23 entries)
+### Vector fields (31 entries)
 
 | Canonical ID | Symbol | Comp. | SI unit | Domain / enabling contract |
 |---|---|---:|---:|---|
@@ -98,24 +97,34 @@ Spatial quantities carry explicit shape metadata (`VectorField`, `SpatialScalar`
 | `torque_sot` | $\boldsymbol{\tau}_{\mathrm{SOT}}$ | 3 | $\mathrm{s^{-1}}$ | `MagneticOnly`; `PrescribedSpinOrbitTorque` |
 | `J_charge` | $\mathbf{J}_c$ | 3 | $\mathrm{A\,m^{-2}}$ | `FullDomain`; `CurrentTransport` solve |
 | `spin_potential` | $\boldsymbol{\mu}_s$ | 3 | $\mathrm{V}$ | `FullDomain`; `SpinDriftDiffusion` solve |
-| `u`, `eps`, `sigma` | $\mathbf{u},\,\boldsymbol{\varepsilon},\,\boldsymbol{\sigma}$ | 3 / 6 / 6 | $\mathrm{m}$, $1$, $\mathrm{Pa}$ | `FullDomain`; mechanical displacement and Voigt strain/stress (planner-gated; not interactively previewed) |
+| `u` | $\mathbf{u}$ | 3 | $\mathrm{m}$ | `MechanicalDomain`; displacement field |
 | `mode_real`, `mode_imag` | $\operatorname{Re}\delta\mathbf{m},\,\operatorname{Im}\delta\mathbf{m}$ | 3 | $1$ | `MagneticOnly`; eigenmode solver outputs |
+| `u_dot`, `omega_rot`, `sigma_rot`, `omega_lat_dot`, `sigma_edh` | $\dot{\mathbf{u}},\,\boldsymbol{\omega},\,\boldsymbol{\sigma}_{\mathrm{rot}},\,\boldsymbol{\Omega}_{\mathrm{lat}},\,\boldsymbol{\sigma}_{\mathrm{EdH}}$ | 3 | $\mathrm{m\,s^{-1}},\,1,\,\mathrm{Pa},\,\mathrm{rad\,s^{-1}},\,\mathrm{Pa}$ | Mechanical velocity, lattice rotation, rotational and EdH stress; stage-dependent |
+| `e_field`, `d_field` | $\mathbf{E},\,\mathbf{D}$ | 3 | $\mathrm{V\,m^{-1}},\,\mathrm{C\,m^{-2}}$ | Piezoelectric field and electric displacement; piezoelectric mechanics required |
 
-*(Note: counting `u`, `eps`, `sigma`, `mode_real`, and `mode_imag` individually yields 26 vector/Voigt-field `QuantityId` entries in the catalog.)*
+### Tensor fields (3 entries)
 
-### Spatial scalar and rank-2 tensor field observables (19 entries)
+| Canonical ID | Symbol | Shape | SI unit | Domain / enabling contract |
+|---|---|---:|---:|---|
+| `eps` | $\boldsymbol{\varepsilon}$ | 6 | $1$ | `MechanicalDomain`; small-strain tensor in Voigt order $[xx,yy,zz,yz,xz,xy]$ |
+| `sigma` | $\boldsymbol{\sigma}$ | 6 | $\mathrm{Pa}$ | `MechanicalDomain`; symmetric stress tensor in Voigt order $[xx,yy,zz,yz,xz,xy]$ |
+| `spin_current_tensor` | $Q_{ia}$ | $3\times3$ | $\mathrm{A\,m^{-2}}$ | `FullDomain`; flow-major spin current from `SpinDriftDiffusion` |
+
+### Spatial scalar fields (23 entries)
 
 | Canonical ID | Symbol | Comp. | SI unit | Domain / enabling contract |
 |---|---|---:|---:|---|
 | `frozen_spins` | $I_{\mathrm{frozen}}$ | 1 | $1$ | `MagneticOnly`; resolved `FrozenSpins` mask ($1$ frozen, $0$ free) |
 | `demag_phi` | $\phi$ | 1 | $\mathrm{A}$ | `FullDomain`; magnetostatic scalar potential from Poisson demag |
 | `V_electric` | $V$ | 1 | $\mathrm{V}$ | `FullDomain`; electric scalar potential from `CurrentTransport` |
-| `spin_current_tensor` | $Q_{ia}$ | 9 ($3\times 3$) | $\mathrm{A\,m^{-2}}$ | `FullDomain`; `TensorField`, rank-2 flow-major (`Q_xx` … `Q_zz`) from `SpinDriftDiffusion` |
 | `eden_ex`, `eden_demag`, `eden_ext`, `eden_drive`, `eden_ani`, `eden_dmi`, `eden_rotated_dmi`, `eden_total` | $\varepsilon_k$ | 1 | $\mathrm{J\,m^{-3}}$ | `MagneticOnly`; spatial energy densities per interaction and total |
+| `eden_el`, `eden_mel`, `eden_kin_el` | $w_{\mathrm{el}},\,w_{\mathrm{mel}},\,w_{\mathrm{kin}}$ | 1 | $\mathrm{J\,m^{-3}}$ | Mechanical and magnetoelastic energy densities; stage-dependent |
 | `mat_ms`, `mat_aex`, `mat_alpha`, `mat_dind`, `mat_dbulk` | $M_s, A_{\mathrm{ex}}, \alpha, D_{\mathrm{ind}}, D_{\mathrm{bulk}}$ | 1 | $\mathrm{A\,m^{-1}}, \mathrm{J\,m^{-1}}, 1, \mathrm{J\,m^{-2}}$ | `MagneticOnly`; resolved material parameter distributions |
 | `mode_amplitude`, `mode_phase` | $\lvert\delta\mathbf{m}\rvert,\,\arg(\delta\mathbf{m})$ | 1 | $1,\,\mathrm{rad}$ | `MagneticOnly`; eigenmode amplitude and phase |
+| `pressure` | $p$ | 1 | $\mathrm{Pa}$ | `MechanicalDomain`; hydrostatic or mixed $u$–$p$ pressure |
+| `phi_e` | $\phi_e$ | 1 | $\mathrm{V}$ | Piezoelectric potential; piezoelectric mechanics required |
 
-### Global scalar observables and table telemetry (11 catalog entries + step metrics)
+### Global scalar observables and table telemetry (26 catalog entries + step metrics)
 
 | Canonical ID (table key) | Symbol | SI unit | Enabling contract |
 |---|---|---:|---|
@@ -127,10 +136,16 @@ Spatial quantities carry explicit shape metadata (`VectorField`, `SpatialScalar`
 | `E_dmi` (`e_dmi`) | $E_{\mathrm{DMI}}$ | $\mathrm{J}$ | interfacial or bulk DMI |
 | `E_rotated_dmi` (`e_rotated_dmi`) | $E_{\mathrm{DMI,rot}}$ | $\mathrm{J}$ | `RotatedInterfacialDMI()` |
 | `E_el` (`e_el`), `E_kin_el` (`e_kin_el`) | $E_{\mathrm{el}},\,E_{\mathrm{kin,el}}$ | $\mathrm{J}$ | mechanical elastic strain and kinetic energy (planner-gated) |
+| `E_mel` (`e_mel`) | $E_{\mathrm{mel}}$ | $\mathrm{J}$ | total magnetoelastic and magnetorotational coupling energy |
 | `elastic_residual_norm` | $\|r_{\mathrm{el}}\|$ | $1$ | mechanical solver residual norm (planner-gated) |
 | `E_total` (`e_total`) | $E_{\mathrm{tot}}$ | $\mathrm{J}$ | sum of active energy terms |
+| `mode_hybridization_index` | $\chi_{\mathrm{ph}}$ | $1$ | phonon participation in a coupled magnon–phonon eigenmode |
+| `mtj_resistance`, `mtj_conductance`, `mtj_voltage`, `mtj_current`, `mtj_tmr`, `mtj_joule_power`, `mtj_breakdown_ratio` | $R, G, V, I, \mathrm{TMR}, P, r_{\mathrm{bd}}$ | $\mathrm{\Omega},\,\mathrm{S},\,\mathrm{V},\,\mathrm{A},\,1,\,\mathrm{W},\,1$ | Coupled MTJ terminal and barrier quantities |
+| `spin_diode_rectified_voltage`, `spin_diode_in_phase`, `spin_diode_quadrature`, `spin_diode_sensitivity` | $V_{\mathrm{dc}}, V_I, V_Q, S_V$ | $\mathrm{V},\,\mathrm{V},\,\mathrm{V},\,\mathrm{V\,W^{-1}}$ | Spin-diode rectification and lock-in outputs |
+| `vortex_core_state` | $(x_c, y_c, P, C, r_c)$ | $\mathrm{m},\,\mathrm{m},\,1,\,1,\,\mathrm{m}$ | Tracked vortex-core position, polarity, circulation, and radius |
+| `vortex_core_local_energy` | $E_{\mathrm{core}}$ | $\mathrm{J}$ | Magnetic energy in the moving core aperture |
 
-In addition to the 11 global scalar `QuantityId` entries above, scalar table autosaves record accepted-step solver telemetry such as `step`, `t` ($\mathrm{s}$), `dt` ($\mathrm{s}$), `max_torque_T` ($\mathrm{T}$, $\max\lvert\mu_0\,\mathbf{m}\times\mathbf{H}_{\mathrm{eff}}\rvert$), `max_torque_Apm` ($\mathrm{A\,m^{-1}}$, $\max\lvert\mathbf{m}\times\mathbf{H}_{\mathrm{eff}}\rvert$), and component averages (`mx`, `my`, `mz`). Note that `E_mel` is not a separate catalog `QuantityId` (magnetoelastic field extraction uses `H_mel`, while elastic energies use `E_el` and `E_kin_el`).
+In addition to the 26 global scalar `QuantityId` entries, table autosaves can include stage telemetry such as `step`, `t` ($\mathrm{s}$), `dt` ($\mathrm{s}$), `max_torque_T` ($\mathrm{T}$), `max_torque_Apm` ($\mathrm{A\,m^{-1}}$), and magnetoelastic or piezoelectric diagnostics. These additional columns depend on the active stage and are not all part of the canonical quantity catalog.
 
 ## Planar monitors
 
@@ -273,7 +288,7 @@ conversion.
 
 Python declares sampling (`TableAutosave`, `FieldAutosave`, `PlanarMonitor`), the planner
 validates legality (`validate_executable_outputs`), the quantity catalog and registry define and
-evaluate all 56 canonical `QuantityId` entries (`quantity_catalog`, `evaluate_by_name`), and
+evaluate all 83 canonical `QuantityId` entries (`quantity_catalog`, `evaluate_by_name`), and
 backend state I/O copies resolved fields (`context_copy_field_f64`). Interactive Control Room
 equation editing is not exposed directly; use the Study and Results panels documented in
 {doc}`/frontend/capability-register`.
@@ -281,9 +296,8 @@ equation editing is not exposed directly; use the Study and Results panels docum
 (observables-validation)=
 ## Validation
 
-Validation covers quantity-name normalization across all 56 catalog entries (including rotated
-interfacial DMI, steady transport tensor/vector fields, energy densities, material distributions,
-and mechanical descriptors), enabling-interaction checks, cadence semantics, accepted-step
+Validation covers quantity-name normalization across all 83 catalog entries, enabling-interaction
+checks, cadence semantics, accepted-step
 ordering, scalar reduction units, FDM CPU/GPU parity, FEM CPU/GPU parity, field support/ordering,
 and fail-closed unavailable quantities. Qualification requires executed-device identity for GPU
 claims.
@@ -301,11 +315,11 @@ Spatial transfer between FDM and FEM supports is outside this observable contrac
 
 | Responsibility | Repository path | Stable symbol |
 |---|---|---|
-| Stage capture | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L7612) | [`study`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L7612) |
-| Scalar autosave contract | [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/study.py#L340) | [`class TableAutosave`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/study.py#L340) |
-| Field autosave contract | [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/study.py#L413) | [`class FieldAutosave`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/study.py#L413) |
-| Planar monitor contract | [`packages/fullmag-py/src/fullmag/model/planar_monitor.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/planar_monitor.py#L393) | [`class PlanarMonitor`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/planar_monitor.py#L393) |
-| Planner output legality | [`crates/fullmag-plan/src/validate.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-plan/src/validate.rs#L676) | [`validate_executable_outputs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-plan/src/validate.rs#L676) |
-| Canonical quantity catalog | [`crates/fullmag-quantities/src/catalog.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-quantities/src/catalog.rs#L1211) | [`quantity_catalog`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-quantities/src/catalog.rs#L1211) |
-| Quantity evaluation registry | [`crates/fullmag-quantities/src/registry.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-quantities/src/registry.rs#L41) | [`evaluate_by_name`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-quantities/src/registry.rs#L41) |
-| FEM field extraction | [`backends/fem/cpu/mfem/runtime/state_io.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/runtime/state_io.cpp#L346) | [`context_copy_field_f64`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/runtime/state_io.cpp#L346) |
+| Stage capture | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/packages/fullmag-py/src/fullmag/world.py#L9678) | [`study`](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/packages/fullmag-py/src/fullmag/world.py#L9678) |
+| Scalar autosave contract | [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/packages/fullmag-py/src/fullmag/model/study.py#L480) | [`class TableAutosave`](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/packages/fullmag-py/src/fullmag/model/study.py#L480) |
+| Field autosave contract | [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/packages/fullmag-py/src/fullmag/model/study.py#L553) | [`class FieldAutosave`](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/packages/fullmag-py/src/fullmag/model/study.py#L553) |
+| Planar monitor contract | [`packages/fullmag-py/src/fullmag/model/planar_monitor.py`](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/packages/fullmag-py/src/fullmag/model/planar_monitor.py#L393) | [`class PlanarMonitor`](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/packages/fullmag-py/src/fullmag/model/planar_monitor.py#L393) |
+| Planner output legality | [`crates/fullmag-plan/src/validate.rs`](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/crates/fullmag-plan/src/validate.rs#L777) | [`validate_executable_outputs`](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/crates/fullmag-plan/src/validate.rs#L777) |
+| Canonical quantity catalog | [`crates/fullmag-quantities/src/catalog.rs`](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/crates/fullmag-quantities/src/catalog.rs#L1801) | [`quantity_catalog`](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/crates/fullmag-quantities/src/catalog.rs#L1801) |
+| Quantity evaluation registry | [`crates/fullmag-quantities/src/registry.rs`](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/crates/fullmag-quantities/src/registry.rs#L41) | [`evaluate_by_name`](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/crates/fullmag-quantities/src/registry.rs#L41) |
+| FEM field extraction | [`backends/fem/cpu/mfem/runtime/state_io.cpp`](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/backends/fem/cpu/mfem/runtime/state_io.cpp#L452) | [`context_copy_field_f64`](https://github.com/MateuszZelent/fullmag/blob/eba164348cbbba34bd65b6484a5f83444b19bffc/backends/fem/cpu/mfem/runtime/state_io.cpp#L452) |

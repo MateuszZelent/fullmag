@@ -11,35 +11,19 @@ source_of_truth: /physics/foundations/llg-equation, /physics/interactions/demagn
 (numerical-methods-eigensolvers-modal-validation)=
 # Modal validation and dispersion qualification
 
-This chapter specifies the analytical reference models, algebraic residual gates, GPU `cuDSS`
-memory-budget and Hermitian-block verification contracts, COMSOL nonzero-$\mathbf k$ antidot
-benchmark harness, and branch-overlap metrics used to qualify the FEM linearized LLG eigensolver in
-FullMag. Every accepted run must simultaneously satisfy inner shifted KSP convergence or GPU
-`cuDSS` admission, unreduced coupled $(q,\phi)$ descriptor residual tolerances, cryptographic
-equilibrium certificate binding, and—for benchmark problems—quantitative agreement with analytical
-Kittel, Kalinikos–Slavin, or cross-solver reference dispersion relations.
+Use these checks to assess FEM linearized-LLG eigenmodes. They cover solver residuals, equilibrium
+certificates, mesh and airbox convergence, dispersion agreement, and CPU/GPU parity. A source-level
+or contract test alone does not qualify a physical result.
 
 (modal-validation-problem-statement)=
 ## 1. Physical problem and modal qualification scope
 
-Validation of the FEM modal solver separates four independent verification axes:
+Validation covers four areas:
 
-1. **Algebraic eigensolver and `cuDSS` admission gates**: unreduced $(q,\phi)$ descriptor residual
-   $\varepsilon_{\mathrm{eig},n}$, unpreconditioned CPU shifted KSP residuals, and GPU post-analysis
-   VRAM admission (`check_device_memory_budget`) plus Hermitian block identity verification;
-2. **Spatial and exterior-airbox discretization error**: convergence of the $\mathbf k = \mathbf 0$
-   ferromagnetic resonance (FMR) frequency against analytical macrospin Larmor, sphere
-   ($f_{\mathrm{sph}} = \gamma_0 H_0 / (2\pi)$ under `open_airbox_k0`), thin-film in-plane, and
-   ellipsoidal Kittel formulas across a static bias-field sweep (`K0KittelFieldSweepValidation`);
-3. **Bloch–Floquet and dipole-exchange dispersion error**: comparison of tracked Damon–Eshbach
-   (DE, $\mathbf k \perp \mathbf m_0$) and backward-volume (BV, $\mathbf k \parallel \mathbf m_0$)
-   branches against the lowest ($n=0$) Kalinikos–Slavin analytical thin-film slab dispersion
-   (`ThinFilmDEBVDispersionValidation`) and the COMSOL-aligned nonzero-$\mathbf k$ Permalloy antidot
-   lattice benchmark (`tests/standard_problems/mumag/comsol_nonzero_k_dispersion/`);
-4. **CPU/GPU parity and memory-safety gates**: direct frequency, phase-aligned mode-profile overlap,
-   coupled residual, and inertia-cache parity on managed GPU hardware (`open_airbox_k0` qualified on
-   RTX 4080 SUPER; single-$\mathbf k$ GPU Floquet contract-tested with $+\mathbf k$/$-\mathbf k$
-   reciprocal checks pending full managed end-to-end qualification).
+1. **Solver accuracy:** CPU shifted-solve residuals, the reconstructed $(q,\phi)$ residual, GPU VRAM admission and Hermitian-block checks.
+2. **Mesh and airbox convergence:** compare $\mathbf k=0$ frequencies with Larmor, sphere and Kittel references across a bias-field sweep.
+3. **Dispersion:** compare Damon–Eshbach and backward-volume branches with the $n=0$ Kalinikos–Slavin model and the COMSOL-aligned Permalloy antidot benchmark.
+4. **CPU/GPU comparison:** compare frequencies, phase-aligned modes, residuals and inertia-cache results. GPU `open_airbox_k0` has a managed RTX 4080 SUPER result. For the reported GPU Floquet dispersion and its limits, see {doc}`the qualification summary </validation/qualification-status>`.
 
 (modal-validation-governing-equations)=
 ## 2. Governing analytical and algebraic validation equations

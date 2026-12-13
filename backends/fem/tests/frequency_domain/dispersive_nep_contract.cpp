@@ -1,4 +1,5 @@
 #include "fullmag_fem.h"
+#include "cpu/frequency_domain/dispersive_nep/frequency_window.hpp"
 
 #include <array>
 #include <cstring>
@@ -6,6 +7,17 @@
 
 int main()
 {
+    using fullmag::fem::magnon_polaron::dispersive_nep::AngularFrequencyWindow;
+    constexpr double lo = 3000000000.000002;
+    const auto collapsed = AngularFrequencyWindow::from_hz(lo, std::nextafter(lo, 4.0e9));
+    const auto normal = AngularFrequencyWindow::from_hz(1.0e9, 2.0e9);
+    const auto large = AngularFrequencyWindow::from_hz(1.8e307, 2.0e307);
+    if (collapsed.valid() || !normal.valid() || !large.valid() ||
+        !(large.min_rad_s < large.midpoint_rad_s() && large.midpoint_rad_s() < large.max_rad_s) ||
+        AngularFrequencyWindow::from_hz(1.0e307, 3.0e307).valid()) {
+        std::cerr << "invalid NEP angular-frequency conversion or midpoint\n";
+        return 1;
+    }
     std::array<char, 4096> output{};
     const int status = fullmag_fem_magnon_polaron_probe_v1(
         "dispersive_nep_synthetic", output.data(), output.size());
@@ -17,6 +29,23 @@ int main()
     if (std::strstr(output.data(), "\"ok\":true") == nullptr ||
         std::strstr(output.data(), "\"max_schur_backward_error\":") == nullptr) {
         std::cerr << "unexpected dispersive NEP probe output: " << output.data() << '\n';
+        return 1;
+    }
+    std::cout << output.data() << '\n';
+
+    output.fill('\0');
+    const int poisson_factor_reuse_status = fullmag_fem_magnon_polaron_probe_v1(
+        "dispersive_nep_poisson_factor_reuse", output.data(), output.size());
+    if (poisson_factor_reuse_status != FULLMAG_FEM_OK) {
+        std::cerr << output.data() << '\n';
+        if (std::strstr(output.data(), "requires oneMKL PARDISO") != nullptr) return 77;
+        return 1;
+    }
+    if (std::strstr(output.data(), "\"ok\":true") == nullptr ||
+        std::strstr(output.data(), "\"candidate_count\":3") == nullptr ||
+        std::strstr(output.data(), "\"poisson_factorizations\":1") == nullptr ||
+        std::strstr(output.data(), "\"max_potential_backward_error\":") == nullptr) {
+        std::cerr << "unexpected Poisson factor reuse probe output: " << output.data() << '\n';
         return 1;
     }
     std::cout << output.data() << '\n';

@@ -9,19 +9,11 @@ owner: fullmag-public-docs
 (public-docs-frontend-visualization-charts-and-playback)=
 # Live Charts, Hysteresis, Spectral Plots & Playback
 
-Control Room v2 unifies time-series monitoring, hysteresis curves, dynamic structure factor
-heatmaps, spin-wave / FMR spectra, and saved multi-run comparison across dedicated analysis modules
-backed by **ECharts** (`EChartsSurface.tsx`), binary table streaming (`FMTB`), and durable
-`SolutionSet` artifact indices.
-
-## Live Simulation Traces (`LiveChartsModule`)
-
-`LiveChartsModule` and `LiveChartsView` (`apps/control-room/src/modules/live-charts/`) plot
-real-time and completed table columns with responsive decimation and CSV export:
-
-- **Presets (`LiveChartControls`)**: Switch cleanly between `Magnetization`, `Energy`, `Convergence`, and `Custom` series selections.
-- **Axes & Sampling Windows**: Choose the horizontal axis (`xAxisOptions`) and sample window (`Latest samples` follow mode vs. `Last 5,000 samples (decimated)`).
-- **Follow / Pause / Fit / CSV Export**: Pausing `Follow` freezes the viewport window for zoom inspection without interrupting the running backend simulation; **CSV** downloads the visible sampled signals.
+To follow a running simulation, open the live chart and select
+**Magnetization**, **Energy**, **Convergence** or **Custom**. Choose the
+horizontal axis and sample window. Pause **Follow** to zoom in while the
+simulation continues. A long trace may show fewer points than the original
+table. Check the sample window before exporting the visible values to CSV.
 
 ```{image} /_static/images/ui/charts-live-time-series.png
 :alt: Live Charts view plotting magnetization components and energy time-series with preset selector, window controls, and CSV export
@@ -29,14 +21,12 @@ real-time and completed table columns with responsive decimation and CSV export:
 :width: 100%
 ```
 
-## Hysteresis Loops and Snapshot Replay (`analysis-hysteresis`, `HysteresisChart`)
+## Replay a hysteresis loop
 
-Rendered inside `AnalysisPlotsView` (`apps/control-room/src/modules/analysis-plots/AnalysisPlotsView.tsx`),
-hysteresis curves plot macroscopic $M(B)$ branches with bidirectional cursor synchronization: clicking
-any field step along the ascending or descending branch updates global `Selection` (`stageId`,
-`snapshotId`, `field_value_mT`, `branch_id`), allowing `PlanarSnapshotNavigator` (2D) and
-`HysteresisReplayGlyphLayer` / `Viewport3DModule` (3D) to replay the spatial magnetization state at
-that exact bias field.
+Select a field step on the ascending or descending branch of $M(B)$.
+If a snapshot was saved at that step, inspect the magnetization in 2D
+or 3D. At the same applied field, the two branches can show different
+domain patterns.
 
 ```{image} /_static/images/ui/charts-hysteresis-loop-playback.png
 :alt: Hysteresis loop chart linked with snapshot selection for synchronized 2D/3D spatial replay
@@ -44,14 +34,43 @@ that exact bias field.
 :width: 100%
 ```
 
-## Spectral Dispersion, $S(k,f)$, and FMR Plots (`AnalysisPlotsView`)
+## Choose an analysis
 
-Frequency-domain and spin-wave post-processing surfaces share `AnalysisPlotsView` and specialized
-domain views:
+Open a result from **Results**, or use
+{doc}`Home → Analyze Studio <../control-room/start-screen>` for saved data.
+The available tools depend on the source and the quantities it contains.
 
-- **$\Gamma$ Spin-Wave Response (`SpinWaveGammaView`)**: Displays sampling metadata ($N$, $t_{\text{sampling}}$, duration, $\Delta f$, Nyquist limit), response trace $\Delta m(t)$, drive/antenna trace $H(t)$, FFT spectra, and interactive spectral peak tables linking clicks back to frequency features.
-- **Dynamic Structure Factor $S(k,f)$ (`DynamicStructureFactorView`)**: Interactive keyboard-navigable heatmap (`Log` / `Linear` scale; `S(k,f)` response or `H(k,f)` source spectrum) paired with selectable horizontal **f cut** and vertical **k cut** slices. When the backend serves a bounded decimated heatmap, the view displays an explicit sampling notice so decimated projections are never mistaken for raw full payloads.
-- **Eigenmode Dispersion & Driven FMR Curves**: Plots tracked magnon bands $\omega(k)$ and absorbed power / susceptibility curves side by side with `EigenDispersionInspectorPanel` and `FmrResponseSweepInspectorPanel`, enabling one-click spatial mode projection onto the 3D canvas.
+| Tool | When to use it |
+|---|---|
+| **Runs & Sweeps** | Select a run or pin a source for comparison. Check the parameter that changes between runs. |
+| **Time & Tables** | Plot a scalar such as mean magnetization or energy against time. |
+| **Hysteresis** | Compare branches and revisit a saved field step. |
+| **Eigensolve** | Inspect the frequencies of linear modes and any saved mode profiles. This requires an `eigen_spectrum` from the active study or a saved run. |
+| **Dispersion** | Follow a mode along a wave-vector path or take a cut through a Fourier map $S(k,f)$. |
+| **FMR & Resonance** | Inspect a spectrum, fit peaks or compare the response across a field sweep. |
+| **Postprocess** | Choose a time window and transform for a trajectory, or apply a recipe to a folder of runs. |
+
+## Optional analysis panels
+
+Use **+** on the analysis sidebar to show or hide optional panels.
+These previews list compatible data and link to the tools that prepare it.
+
+- **Transmission S₂₁(f)** links to **Postprocess** for spectra from two ports.
+- **Magnon Optics / Ray Tracing** opens the **2D IFC** view in **Dispersion**
+  for contours of constant frequency.
+- **Nonlinear STO** links to **Postprocess** for a spectrogram or a vortex
+  core trajectory. To solve for a periodic orbit from the model, use the
+  {doc}`Python stages </tutorials/eigensolve>`.
+
+## Read a spectrum
+
+For a time trace, check the sampling interval and duration. They set the
+Nyquist frequency and frequency spacing. Compare $S(k,f)$ with the source
+spectrum $H(k,f)$ to see which wave vectors the excitation reached.
+
+For a linear eigensolve, start with the frequencies and residuals. You need
+a saved mode vector to see the spatial profile. An external trajectory
+alone cannot supply the eigenvectors. See {doc}`/tutorials/eigensolve`.
 
 ```{image} /_static/images/ui/charts-dispersion-and-fmr-spectrum.png
 :alt: Spin-wave dispersion Modal fn(k) view in Analysis showing bv_bulk, de_surface, and pssw_1 branches plotted against path_s in Mrad/m
@@ -59,25 +78,18 @@ domain views:
 :width: 100%
 ```
 
-## Saved Results Navigator and Comparison (`ResultsNavigatorModule`, `SavedResultsBrowser`)
+## Compare saved runs
 
-`SavedResultsBrowser` (`apps/control-room/src/modules/results-navigator/SavedResultsBrowser.tsx`)
-and `SavedResultsPlaybackViewport` browse historical project runs, batches, and materialized
-`SolutionSet` revisions (`solutionSetResources.ts`). Operators inspect paged scalar tables, open
-materialized field snapshots (`SavedMaterializedArtifactRow`) offline, scrub recorded frame sequences,
-and trigger overlaid result comparisons across selected datasets.
+Open the saved results browser to inspect tables and replay recorded
+frames. Before comparing curves, check the units, stage and sampling
+interval for each run. **Postprocess** can also copy Python code for
+working with a trajectory outside Control Room.
 
 ```{image} /_static/images/ui/results-saved-navigator-comparison.png
 :alt: Results Navigator and Analysis comparison browser showing saved SolutionSet revisions and overlaid spectral/time curves
 :align: center
 :width: 100%
 ```
-
-## Modules and artifact sources
-
-- **Modules**: `LiveChartsModule`, `AnalysisPlotsModule`, `dispersionAnalysisModule`, `hysteresisAnalysisModule`, `resonanceAnalysisModule`, and `ResultsNavigatorModule`.
-- **Binary & paged data**: Time and table traces stream over binary `FMTB` (`tableRowsCodec.ts`) rather than unbounded JSON arrays; decimated projections disclose bounding in UI status chrome.
-- **Artifact sources**: Plotted traces correspond to stage `table_autosave`, `autosave`, `hysteresis`, `fft_response`, `eigenmodes`, and `frequency_response` artifacts in Python and saved `.zarr` / `SolutionSet` archives.
 
 ## Source-code index
 
@@ -89,3 +101,7 @@ and trigger overlaid result comparisons across selected datasets.
 | Gamma FFT trace & peak table view | `apps/control-room/src/modules/analysis-plots/SpinWaveGammaView.tsx` | `SpinWaveGammaView` |
 | ECharts lifecycle & SVG/PNG surface | `apps/control-room/src/modules/analysis-plots/components/EChartsSurface.tsx` | `EChartsSurface` |
 | Saved SolutionSet browser & playback | `apps/control-room/src/modules/results-navigator/SavedResultsBrowser.tsx` | `SavedResultsBrowser` |
+| Spectrum and mode fields | `apps/control-room/src/modules/analysis-eigensolve/eigensolveAnalysisPlugin.tsx` | `eigensolveAnalysisPlugin` |
+| Trajectory analysis | `apps/control-room/src/modules/analysis-postprocess/postprocessAnalysisPlugin.tsx` | `postprocessAnalysisPlugin` |
+| Saved runs and trajectories | `apps/control-room/src/modules/start/OpenSavedRunForm.tsx` | `OpenSavedRunForm` |
+| Optional panels | `apps/control-room/src/modules/analysis-postprocess/optionalPluginsCatalog.ts` | `OPTIONAL_ANALYZE_MANIFESTS` |

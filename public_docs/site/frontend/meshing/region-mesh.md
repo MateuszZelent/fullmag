@@ -9,23 +9,18 @@ owner: fullmag-public-docs
 (public-docs-frontend-meshing-region-mesh)=
 # FEM Region Mesh Panel
 
-Object-owned regions have a separate FEM mesh policy rather than silently mutating the parent
-object policy. The region panel exposes:
+To refine just part of an FEM object, save a region on that object,
+select its **Mesh** panel and enable the local override. Set the maximum
+and minimum element size, transition distance and element order.
+Choose **Apply** to save or **Revert** to discard the draft.
 
-- enable/disable of the region mesh override;
-- maximum and minimum element size;
-- transition distance;
-- finite-element order;
-- membership and quality resources;
-- Apply, Revert, Duplicate, Delete, and region-build actions.
+Build the mesh and check which elements belong to the region. The
+transition to a coarser mesh can also refine neighbouring elements.
+Check the {doc}`quality report <quality-and-reports>` to see how far the
+refinement extends.
 
-The region policy is valid only when the region is committed, belongs to the selected object, and the
-session mesh lane is FEM. Under FDM the same panel becomes a read-only membership inspector over
-structured-grid cells.
-
-Region mesh settings participate in shared-domain conformity. A fine region request can refine
-neighbouring elements through transition and conformity constraints; the UI therefore displays
-realized membership and quality rather than promising an exact local element count.
+For FDM, this panel shows which grid cells belong to the region. Set
+their spacing on the {doc}`study grid <fdm-grid-view>`.
 
 ## Source-code index
 

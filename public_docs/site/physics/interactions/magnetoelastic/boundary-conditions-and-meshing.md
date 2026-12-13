@@ -22,16 +22,18 @@ This page complements {doc}`index` (continuum physics and constitutive laws) and
 architecture).
 
 :::{important}
-**Qualification status: `validated` across all four execution lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`) and pure-phonon `elastic_only` mode (`G1`–`G11`).**
+**Qualification status:** Mechanical boundaries and near-incompressible mixed formulations are
+covered by `G1`–`G11`; Gate `G13.2` adds compliant Schoenberg interfaces across the four FDM/FEM
+CPU/GPU lanes.
 All eight typed `MechanicalBoundaryCondition` kinds (`traction_free`, `clamped`,
 `prescribed_displacement`, `prescribed_traction`, `roller_symmetry`, `periodic` with affine
 macrostrain / Bloch–Floquet phase, `lysmer_kuhlemeyer`, and `ade_cfs_pml`), volumetric acoustic
 sponge collars (`SpatialAbsorbingLayer` via `elasticity.absorbing_boundary(...)`), conforming
 FM+NM multidomain FEM `mfem::SubMesh` / FDM supergrid lowering, multi-component Fredholm RBM
 compatibility checks, locking-free `Prism6` (`MITC6/ANS + EAS-1`) / `Tet10` ($\bar{\mathbf{B}}$),
-and v2.1 near-incompressible mixed $u$–$p$ formulations (FEM Taylor–Hood `P2/P1` and staggered
+and v2.2 near-incompressible mixed $u$–$p$ formulations (FEM Taylor–Hood `P2/P1` and staggered
 FDM mixed $u$–$p$ for $\nu_{\mathrm{eff}} \ge 0.499$) are implemented and validated across all four
-execution lanes against `G1`–`G11` and the pure-phonon isolated-wave benchmarks
+execution lanes against the applicable gates and the pure-phonon isolated-wave benchmarks
 ({doc}`../../../examples/magnetoelastic/isolated-phonons/index`).
 :::
 
@@ -625,9 +627,10 @@ remains strictly SPD on the non-RBM subspace.
 (magnetoelastic-bc-assumptions-and-validity)=
 ## Assumptions and validity
 
-1. **Bonded interfaces:** internal interfaces $\Gamma_{\mathrm{FM/NM}}$ assume perfect mechanical
-   adhesion ($\llbracket\mathbf{u}\rrbracket = \mathbf{0}$). Delamination, sliding contact, and
-   interfacial spring compliance (Kapitza-like mechanical resistance) are outside v2 scope.
+1. **Bonded interfaces:** the default internal interface $\Gamma_{\mathrm{FM/NM}}$ has perfect
+   adhesion ($\llbracket\mathbf{u}\rrbracket = \mathbf{0}$). `G13.2` also validates compliant
+   Schoenberg linear-slip interfaces between elastic objects. Frictional contact and delamination
+   remain outside scope.
 2. **Anisotropic PML stability:** `"ade_cfs_pml"` is strictly valid on crystals whose acoustic
    slowness sheets satisfy the Bécache–Fauqueux–Joly condition ($s_j v_{g,j} \ge 0$) along every
    stretched axis; otherwise M-PML stabilization (`mpml_transverse_ratio`) or unconditionally
@@ -645,10 +648,10 @@ remains strictly SPD on the non-RBM subspace.
 
 | Solver | Device | Authoring / IR | Executable realization | Scientific qualification | Capability scope and fail-closed boundary |
 |---|---|---|---|---|---|
-| FDM | CPU | All 8 `MechanicalBoundaryCondition` kinds + `SpatialAbsorbingLayer` + `elastic_only` | `validated`: Virieux supergrid with Schur/BDF2 viscous free-surface closure, $\Gamma_{\mathrm{FM/NM}}$ total-traction jump, staggered mixed $u$–$p$ ($\nu_{\mathrm{eff}} \ge 0.499$), periodic/Floquet, `ABL`, `Lysmer–Kuhlemeyer`, `ADE-CFS-PML` | `G1`–`G11` + pure-phonon Lamb/Rayleigh/Love/Sezawa verified | Double precision; Bécache anisotropic PML slowness guard, `PlaneStress2D` + out-of-plane `shape_normal`, and `GeometricMg`/`SpectralZThomasPcg` at $\nu_{\mathrm{eff}} \ge 0.499$ fail closed |
-| FDM | GPU | All 8 `MechanicalBoundaryCondition` kinds + `SpatialAbsorbingLayer` + `elastic_only` | `validated`: GPU-resident Virieux staggered halo/BC/ABL/LK/PML kernels and staggered mixed $u$–$p$ `cuDSS` ($\nu_{\mathrm{eff}} \ge 0.499$) with receipt-accounted zero hot-loop host transfers | `G1`–`G11` + pure-phonon Bulk/Rayleigh verified; CPU$\leftrightarrow$GPU parity $< 10^{-14}$ | Strict CUDA residency with zero silent CPU fallback; unsupported combinations fail closed |
-| FEM | CPU | All 8 `MechanicalBoundaryCondition` kinds + FM+NM multidomain `SubMesh` + `elastic_only` | `validated`: `mfem::SubMesh` excluding $\Omega_{\mathrm{air}}$/`Pyramid5`, `FaceKey` BC tags, `Tet4`/`Prism6` (`MITC6/ANS + EAS-1`)/`Tet10` ($\bar{\mathbf{B}}$)/Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$), multi-component Fredholm RBM checks | `G1`–`G11` (including 4-rank MPI `G8`) + pure-phonon Bulk/Lamb verified | Conforming FM/NM meshes; Taylor–Hood with `CentralDifference`, `HypreBoomerAMG`, or coupled FEM spectral, and non-conforming mortar interfaces fail closed |
-| FEM | GPU | All 8 `MechanicalBoundaryCondition` kinds + FM+NM multidomain `SubMesh` + `elastic_only` | `validated`: GPU-assembled `SubMesh` operators, `GpuElasticCudssSolver` (including symmetric indefinite Taylor–Hood `P2/P1`, $\nu_{\mathrm{eff}} \ge 0.499$) & `libCEED` PA + `Hypre 3.1.0` `BoomerAMG` with essential BC elimination and absorbing boundaries | `G1`–`G11` + pure-phonon Bulk verified on RTX 4080 SUPER | Strict FP64 device execution; unsupported combinations fail closed |
+| FDM | CPU | All 8 `MechanicalBoundaryCondition` kinds + `SpatialAbsorbingLayer` + `elastic_only` | `validated`: Virieux supergrid with Schur/BDF2 viscous free-surface closure, $\Gamma_{\mathrm{FM/NM}}$ total-traction jump, staggered mixed $u$–$p$ ($\nu_{\mathrm{eff}} \ge 0.499$), periodic/Floquet, `ABL`, `Lysmer–Kuhlemeyer`, `ADE-CFS-PML`, Schoenberg linear-slip interface | `G1`–`G11`, `G13.2` + pure-phonon Lamb/Rayleigh/Love/Sezawa verified | Double precision; Bécache anisotropic PML slowness guard, `PlaneStress2D` + out-of-plane `shape_normal`, and `GeometricMg`/`SpectralZThomasPcg` at $\nu_{\mathrm{eff}} \ge 0.499$ fail closed |
+| FDM | GPU | All 8 `MechanicalBoundaryCondition` kinds + `SpatialAbsorbingLayer` + `elastic_only` | `validated`: GPU-resident Virieux staggered halo/BC/ABL/LK/PML kernels, mixed $u$–$p$ `cuDSS`, and Schoenberg linear-slip interfaces with receipt-accounted zero hot-loop host transfers | `G1`–`G11`, `G13.2` + pure-phonon Bulk/Rayleigh verified; CPU$\leftrightarrow$GPU parity $< 10^{-14}$ | Strict CUDA residency with zero silent CPU fallback; unsupported combinations fail closed |
+| FEM | CPU | All 8 `MechanicalBoundaryCondition` kinds + FM+NM multidomain `SubMesh` + `elastic_only` | `validated`: `mfem::SubMesh` excluding $\Omega_{\mathrm{air}}$/`Pyramid5`, `FaceKey` BC tags, `Tet4`/`Prism6` (`MITC6/ANS + EAS-1`)/`Tet10` ($\bar{\mathbf{B}}$)/Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$), mixed spectral `P2/P1`, multi-component Fredholm RBM checks | `G1`–`G13` (including 4-rank MPI `G8`) + pure-phonon Bulk/Lamb verified | Conforming FM/NM meshes; Taylor–Hood with `CentralDifference` or SPD `pcg_boomeramg_rbm`, and non-conforming mortar interfaces fail closed |
+| FEM | GPU | All 8 `MechanicalBoundaryCondition` kinds + FM+NM multidomain `SubMesh` + `elastic_only` | `validated`: GPU-assembled `SubMesh` operators, `GpuElasticCudssSolver` (including symmetric indefinite Taylor–Hood `P2/P1` and its v2.2 spectral path), $\nu_{\mathrm{eff}} \ge 0.499$, `libCEED` PA + `Hypre 3.1.0` `BoomerAMG` with essential BC elimination and absorbing boundaries | `G1`–`G13` + pure-phonon Bulk verified on RTX 4080 SUPER | Strict FP64 device execution; Taylor–Hood rejects `CentralDifference` and SPD `pcg_boomeramg_rbm`; non-conforming mortar interfaces fail closed |
 
 (magnetoelastic-bc-python-api)=
 ## Python API and stage-first example
@@ -749,10 +752,10 @@ and FEM element-formulation metadata (`tet10_bbar_threshold=0.45`, `tet4_locking
 - **Unsupported combinations** fail closed before execution:
   - `tet4_volumetric_locking_exceeds_limit` when `Tet4` is paired with $\nu_{\mathrm{eff}} \ge 0.48$;
   - `taylor_hood_incompatible_with_explicit_central_difference`,
-    `taylor_hood_requires_symmetric_indefinite_direct_solver`, and
-    `fem_coupled_spectral_taylor_hood_unsupported` when FEM Taylor–Hood `P2/P1` is paired with
-    explicit `CentralDifference`, SPD `HypreBoomerAMG`, or coupled FEM frequency-domain spectral
-    stages;
+    `taylor_hood_requires_symmetric_indefinite_direct_solver` when FEM Taylor–Hood `P2/P1` is
+    paired with explicit `CentralDifference` or SPD `pcg_boomeramg_rbm`. The v2.2 spectral path
+    supports Taylor–Hood modes on FEM CPU/GPU (`G13.1`); older entrypoints without that path still
+    reject Taylor–Hood frequency-domain requests;
   - `fdm_gmg_unsupported_for_incompressible_nu_ge_0_499` and
     `fdm_spectral_pcg_unsupported_for_incompressible_nu_ge_0_499` when FDM `GeometricMg` or
     `SpectralZThomasPcg` is requested at $\nu_{\mathrm{eff}} \ge 0.499$;
@@ -816,10 +819,9 @@ Verification of boundary conditions, interfaces, and spatial meshing requires:
 ## Limitations
 
 - Near-incompressible FEM Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$) requires symmetric
-  indefinite sparse direct solves (`oneMKL PARDISO mtype=-2`, `MUMPS SYM=2`, or `cuDSS`) and
-  implicit Generalized-$\alpha$ or quasistatic stages; pairing Taylor–Hood with explicit
-  `CentralDifference`, SPD `HypreBoomerAMG`, or coupled FEM frequency-domain spectral stages fails
-  closed.
+  indefinite sparse direct solves (`oneMKL PARDISO mtype=-2`, `MUMPS SYM=2`, or `cuDSS`) for static
+  and time-domain stages. It rejects explicit `CentralDifference` and SPD `pcg_boomeramg_rbm`.
+  Gate `G13.1` covers Taylor–Hood spectral modes on FEM CPU/GPU through the v2.2 spectral path.
 - Frictional contact, interfacial delamination, and non-conforming mortar/Nitsche tied interfaces
   between independently meshed bodies are outside current scope (meshes across $\Gamma_{\mathrm{FM/NM}}$
   must be topologically conforming).

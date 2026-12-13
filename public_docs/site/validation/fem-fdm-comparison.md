@@ -9,15 +9,14 @@ owner: fullmag-public-docs
 (public-docs-validation-fem-fdm-comparison)=
 # FEM/FDM comparison
 
-FEM and FDM are two discretizations of the same continuum micromagnetic model, so FullMag expects
-them to converge to the same physical observables when geometry, material parameters, boundary
-conditions, and initial conditions match. This page records the executed cross-backend comparisons
-completed in November 2026 alongside the discretization pitfalls they expose and the remaining gaps
-toward a full differential matrix.
+Compare the same geometry, material, field, boundary conditions and initial
+state. Refine each discretization separately and compare volume-weighted
+quantities. A close match in total energy can hide a larger difference in
+one of its terms.
 
 ## Shared physical contract
 
-Both backends lower the same `ProblemIR`: the same Gilbert LLG equation, the same variational
+Both backends lower a common `ProblemIR` with the same Gilbert LLG equation, the same variational
 effective-field definitions ($\mathbf{H}_{\mathrm{eff}} = -(\mu_0 M_s)^{-1} \delta E / \delta \mathbf{m}$),
 and the same SI material constants. A cross-backend comparison is physically meaningful only when
 the occupied magnetic geometry, material payload, boundary closure, and volume-weighted observables
@@ -71,14 +70,12 @@ Key physical conclusions:
    $16\;\mathrm{GiB}$ RTX 4080 SUPER, and runs at $51.88\;\mathrm{ms/step}$. See
    {ref}`numerical-methods-performance-fem-gpu-demag` for factorization details and scaling limits.
 
-## Four-lane µMAG Standard Problem 4 relaxation comparison
+## µMAG Standard Problem 4 relaxation
 
-> **Full dynamic & spatial SP4 comparison:** For the complete Field 1 & Field 2 time-domain
-> reversal, midplane 2D texture maps, and $P_1 \to P_2$ airbox/mesh convergence study comparing
-> FullMag FDM GPU and FEM GPU against NIST OOMMF and Albuquerque, see
-> {doc}`mumag-sp4-fem-fdm-study`.
+See {doc}`mumag-sp4-fem-fdm-study` for the subsequent switching trajectories
+and magnetization maps.
 
-The November 2026 four-lane audit compared zero-field SP4 ($500 \times 125 \times 3\;\mathrm{nm}$
+The November 2026 test compared zero-field SP4 ($500 \times 125 \times 3\;\mathrm{nm}$
 Permalloy) S-state relaxation across FEM GPU (`R2`, $26\,149$ nodes / $138\,199$ elements), FDM CPU
 ($128 \times 32 \times 1$), FDM GPU `nativecuda` ($128 \times 32 \times 1$), and MuMax3 3.12:
 
@@ -128,7 +125,7 @@ discretization differences.
 
 Thin-film zero-field relaxation now has executed cross-backend FEM–FDM–MuMax3 evidence achieving
 $-0.43\%$ $E_{\mathrm{total}}$ agreement with `pure_prism_p2` (`L = 2`), and SP4 relaxation has a
-four-lane comparison snapshot. However, an automated multi-problem, multi-resolution
+comparison with MuMax3. However, an automated multi-problem, multi-resolution
 FDM $\leftrightarrow$ FEM differential qualification matrix (covering dynamic SP4 reversal, SP5
 Zhang–Li transport convergence, DMI, and spectral response) is not yet closed. Do not infer broad
 FDM/FEM equivalence from state-transfer support or from single-mesh comparisons alone.

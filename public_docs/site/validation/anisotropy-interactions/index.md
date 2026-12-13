@@ -9,11 +9,10 @@ owner: fullmag-public-docs
 (public-docs-validation-anisotropy-interactions-root)=
 # Anisotropy & Interaction Tests
 
-Interaction-level verification covering magnetocrystalline anisotropy, Dzyaloshinskii–Moriya
-interaction (DMI), magnetostatics, spin-transfer/spin–orbit torques, thermal fluctuations, and
-bidirectional magnetoelastic / piezoelectric couplings.
+For each interaction, start with the expected energy, field or torque.
+Then check the measured error and the hardware used for the comparison.
 
-## Interaction test catalog
+## Interaction tests
 
 ### Magnetocrystalline anisotropy (uniaxial & cubic)
 
@@ -27,7 +26,7 @@ bidirectional magnetoelastic / piezoelectric couplings.
   $\Delta K_{c1}^{\mathrm{ms}}$ passes to **`< 1.14e-12`** across FDM and FEM lanes (static gap
   `< 2.27e-8`, time-domain FMR `1.99e-6`; see {doc}`../analytical-cases` and
   {doc}`../../examples/magnetoelastic/coupled-magnon-polarons/index`).
-- **Four-lane relaxation qualification (`FM-RELAX-017`):** Universal 16/16 relaxation matrix
+- **Four-lane relaxation qualification (`FM-RELAX-017`):** The 16-case relaxation study
   verifies anisotropy-active equilibrium convergence across `FDM CPU`, `FDM GPU`, `FEM CPU`, and
   `FEM GPU` ({doc}`../qualification-status`).
 
@@ -71,23 +70,9 @@ bidirectional magnetoelastic / piezoelectric couplings.
   $\sigma_{\mathrm{th}} \propto (V_i \Delta t)^{-1/2}$ (`fem_thermal_brown_contract`) and
   magnetoelastic Langevin equipartition (`G8`: $\langle E_{\mathrm{tot},n}\rangle = 1.0156\,k_B T$,
   `< 3%`; {doc}`../analytical-cases`).
-- **Bidirectional magnetoelasticity, pure phonons & v2.1–v2.2 mechanics (`G1`–`G13`):** Complete
-  four-lane FP64 verification spanning crystal symmetries (`G1`), Flauger bilayers (`G2`), Rayleigh
+- **Bidirectional magnetoelasticity, pure phonons & v2.1–v2.2 mechanics (`G1`–`G13`):** FP64 tests cover crystal symmetries (`G1`), Flauger bilayers (`G2`), Rayleigh
   SAW & PML (`G3`), Turov–Shavrov (`G4`), magnon–polarons (`G5`), HBAR (`G6`), Melcher (`G7`),
   4-rank MPI parity (`G8`), Barnett/Einstein–de Haas (`G9`), Nanson chiral SAW (`G10`),
   Taylor–Hood $P_2/P_1$ near-incompressibility (`G11`, `G13.1`), piezoelectric SAW-FMR (`G12`),
   Schoenberg linear-slip interfaces (`G13.2`), and finite-strain Green–Lagrange elasticity (`G13.3`)
   — see {doc}`../qualification-status` and {doc}`../../examples/magnetoelastic/index`.
-
-## Planned dedicated interaction test articles
-
-Future standalone benchmark articles will expand this category with publication-grade comparative
-figures across FDM and FEM:
-
-- **Uniaxial & Cubic Anisotropy Test Suite** — Stoner–Wohlfarth astroid & coercive-field hysteresis
-  loops, easy-axis vs. easy-plane relaxation, and spatially varying $K_u(\mathbf{r})$ grains.
-- **DMI Skyrmion, Bimeron & Domain-Wall Test Suite** — Néel/Bloch wall width & energy versus
-  analytical $\sigma_{\mathrm{DW}} = 4\sqrt{A K_{\mathrm{eff}}} - \pi\lvert D\rvert$, plus
-  skyrmion radius convergence across FDM and FEM.
-- **STT / SOT Switching & Domain-Wall Velocity Suite** — critical current density $J_c$ and
-  steady-state wall velocity $v(J)$ versus 1D collective-coordinate theory.

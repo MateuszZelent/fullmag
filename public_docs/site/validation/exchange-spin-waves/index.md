@@ -9,8 +9,10 @@ owner: fullmag-public-docs
 (public-docs-validation-exchange-spin-waves-root)=
 # Exchange & Spin-Wave Tests
 
-Verification of Heisenberg exchange operators, dipole–exchange spin-wave dispersion, linearized
-modal eigensolvers, and magnon–phonon hybridization across FullMag's FDM and FEM backends.
+Check the exchange field on a known texture first. For a spectrum, compare
+frequencies at the same bias field and wave vector. The
+{doc}`eigensolve tutorial <../../tutorials/eigensolve>` explains how to
+save the profile needed to identify each mode.
 
 ## Exchange operator and discretization benchmarks
 
@@ -29,10 +31,21 @@ modal eigensolvers, and magnon–phonon hybridization across FullMag's FDM and F
 | **COMSOL-aligned nonzero-$k$ antidot lattice harness** | Periodic magnonic crystal dispersion at nonzero Bloch wavevectors compared against external COMSOL FEM eigenfrequency benchmarks | Scripted comparative harness and lane boundaries documented in the µMAG / external-solver overview | {doc}`../mumag-standard-problems` |
 | **Magnon–polaron anticrossing (`G5`) & YIG/GGG HBAR (`G6`)** | Coupled dipole–exchange–elastic dispersion around the $5\;\mathrm{GHz}$ YIG TA crossing ($79.6312\;\mathrm{MHz}$ 1-TA / $112.6155\;\mathrm{MHz}$ 3D doublet) and Mason HBAR overtones | Executed 4-lane FP64 PASS: spectral gap error **`0.003%`** (`0.251%` TD FFT), HBAR `f_peak` **`0.000%`**, GPU Sylvester inertia `9/9` (`7.03e-15`) | {doc}`../../examples/magnetoelastic/coupled-magnon-polarons/index` |
 
-## Related physics and upcoming dedicated test pages
+## Finite amplitudes and stability
 
-- **Exchange continuum & numerical reference:** {doc}`../../physics/interactions/exchange/index` and {doc}`../../python-api/interactions/exchange`
-- **Upcoming dedicated comparative reports in this category:**
-  - *Quadratic exchange dispersion $\omega(k) = \omega_0 + D k^2$ (FDM vs. FEM)*
-  - *Interlayer RKKY & bilinear/biquadratic exchange coupling tests*
-  - *DMI-induced non-reciprocal spin-wave asymmetry $\Delta f(k) = f(+k) - f(-k)$*
+These checks use FEM CPU in double precision. They address different
+sources of error.
+
+| Calculation | What to compare |
+|---|---|
+| Free orbit | Compare the computed period with Larmor precession in a uniform field. Inspect the full LLG residual on a separate phase grid. |
+| Driven frequency response | Check the rotating-field macrospin against the rotating-frame solution. At a fold, identify the solution by continuation step as well as frequency. |
+| Floquet stability | Follow perturbations of a converged orbit. For a free orbit at zero modulation, distinguish the neutral phase shift from a growing perturbation. |
+| Dispersive slab | Check the residuals of the coupled magnetic and elastic problem and the magnetic participation of each candidate. |
+
+Find the reference scripts in {doc}`../../tutorials/eigensolve`. The Python
+checks in `packages/fullmag-py/tests/test_nonlinear_dispersion_stage.py`
+and `test_floquet_dispersive_stages.py` cover stage construction and
+validation. For numerical results, use the test cases described in
+{doc}`../../numerical-methods/eigensolvers/index` and
+{doc}`../../numerical-methods/frequency-domain/index`.

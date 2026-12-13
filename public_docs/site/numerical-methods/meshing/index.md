@@ -1,7 +1,7 @@
 ---
 title: "Meshing and spatial discretization"
-description: "Production reference for choosing, authoring, building and validating FDM and FEM meshes in Fullmag."
-summary: "This chapter defines the complete Fullmag meshing contract: physical resolution, authored intent, realized topology, Control Room workflows, Python API, quality evidence and implementation ownership."
+description: "Choose, build and check FDM grids and FEM meshes."
+summary: "Choose an FDM grid or FEM mesh, inspect the realized topology, and check convergence before solving."
 status: implemented
 doc_kind: reference
 audience: user
@@ -14,18 +14,17 @@ source_of_truth: "FDM/FEM discretization schemas, meshing builders, Control Room
 (public-docs-numerical-methods-meshing-index)=
 # Meshing and spatial discretization
 
-This chapter defines the complete Fullmag meshing contract: physical resolution, authored intent, realized topology, Control Room workflows, Python API, quality evidence and implementation ownership.
+Use this guide to choose an FDM grid or FEM mesh and check what the solver will receive.
 
 ::::{admonition} Implementation status
 :class: important
 
-FDM Cartesian grids (with interactive sizing in Control Room, half-spectrum D2Z/R2C cuFFT, and exact workspace preflight) and FEM tetrahedral/shared-domain workflows are implemented. For thin-film FEM, both pyramid-free 100% `prism6` pure-prism P2 (`transition="pure_prism"`, automatic P2 `H1_WedgeElement(2)` demagnetization potential + P1 magnetization) and mixed `prism6 + pyramid5 + tet4` (`layers=1,2,3` with deterministic Chebyshev-center untangling) are implemented and verified on CPU and GPU. The realized mesh report—not the selected UI label—remains the final statement of what the solver received.
+FDM uses Cartesian grids. FEM supports tetrahedral and shared-domain meshes. Thin films can use certified pure-prism P2 meshes or mixed prism, pyramid and tetrahedron meshes. Mesh generation alone does not show that the selected solver and device support the result; check the realized mesh report before solving.
 ::::
 
 ## Scope and purpose
 
-Use this chapter before selecting an individual mesh generator. Fullmag separates four objects
-that are often conflated in simulation software:
+Before choosing a mesh generator, check four separate things:
 
 - **geometry**: the continuous magnetic bodies and optional exterior universe;
 - **mesh intent**: requested cell sizes, topology, selectors, size fields and build mode;

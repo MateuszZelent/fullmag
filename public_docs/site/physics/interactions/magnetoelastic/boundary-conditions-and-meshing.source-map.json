@@ -1,7 +1,7 @@
 {
   "document": {
-    "reviewed_revision": "8611d4a8d2a3dc621d78972768f767e5c9398648",
-    "reviewed_at": "2026-12-04",
+    "reviewed_revision": "eba164348cbbba34bd65b6484a5f83444b19bffc",
+    "reviewed_at": "2026-12-12",
     "path": "public_docs/site/physics/interactions/magnetoelastic/boundary-conditions-and-meshing.md",
     "title": "Magnetoelastic boundary conditions and spatial meshing",
     "interaction": "magnetoelastic"
@@ -11,25 +11,25 @@
       "solver": "FDM",
       "device": "CPU",
       "status": "validated",
-      "reason": "All 8 MechanicalBoundaryCondition kinds, Schur/BDF2 viscous free-surface closure, FM/NM traction jump, staggered mixed u-p (nu_eff >= 0.499, G11), periodic/Floquet, ABL, Lysmer-Kuhlemeyer, ADE-CFS-PML, and elastic_only verified against G1-G11 and Lamb/Rayleigh/Love/Sezawa."
+      "reason": "G1-G12 cover mechanical boundary conditions and elastic modes; G13.2 adds Schoenberg linear-slip interfaces. Schur/BDF2 closure, mixed u-p, periodic/Floquet, ABL, Lysmer-Kuhlemeyer, and ADE-CFS-PML are covered in the listed lane."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "validated",
-      "reason": "GPU-resident Virieux staggered halo/BC/ABL/LK/PML kernels, staggered mixed u-p cuDSS (nu_eff >= 0.499, G11), and elastic_only verified on RTX 4080 SUPER against G1-G11 with CPU/GPU parity < 1e-14."
+      "reason": "G1-G12 cover mechanical boundary conditions and elastic modes; G13.2 adds GPU Schoenberg linear-slip interfaces. GPU-resident Virieux boundary kernels and mixed u-p use the qualified CUDA path."
     },
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "validated",
-      "reason": "MFEM SubMesh extraction excluding air/Pyramid5, FaceKey BC tagging, Tet4/Prism6 MITC6+EAS-1/Tet10 B-bar/Taylor-Hood P2/P1 (nu_eff >= 0.499, G11), multi-component Fredholm RBM checks, 4-rank MPI G8, and elastic_only verified against G1-G11."
+      "reason": "G1-G13 cover MFEM SubMesh and FaceKey boundary handling, Taylor-Hood P2/P1 mixed and spectral modes (G11, G13.1), Schoenberg interfaces (G13.2), multi-component Fredholm checks, and 4-rank MPI G8."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "validated",
-      "reason": "GPU-assembled SubMesh operators, Taylor-Hood P2/P1 cuDSS (nu_eff >= 0.499, G11), essential BC elimination, absorbing boundaries, and elastic_only verified on RTX 4080 SUPER against G1-G11."
+      "reason": "G1-G13 cover GPU SubMesh operators, Taylor-Hood P2/P1 mixed and spectral modes (G11, G13.1), Schoenberg interfaces (G13.2), essential BC elimination, and absorbing boundaries on RTX 4080 SUPER."
     }
   ],
   "sources": [

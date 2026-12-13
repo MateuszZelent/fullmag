@@ -6,7 +6,7 @@
   },
   "backend_matrix": [
     {"solver": "FEM", "device": "CPU", "status": "implemented"},
-    {"solver": "FEM", "device": "GPU", "status": "partial", "reason": "Guarded cuDSS augmented shift-invert supports open_airbox_k0 and single-k floquet_airbox"},
+    {"solver": "FEM", "device": "GPU", "status": "partial", "reason": "cuDSS supports open_airbox_k0 and eligible single-vector or KPath floquet_airbox requests."},
     {"solver": "FDM", "device": "CPU", "status": "unsupported", "reason": "Planner rejects native FDM linearized modal eigensolve"},
     {"solver": "FDM", "device": "GPU", "status": "unsupported", "reason": "Planner rejects native FDM GPU linearized modal eigensolve"}
   ],
@@ -44,7 +44,7 @@
       {"python": "Eigenmodes.count", "type": "`int`", "default": "`20`", "si_unit": "$1$", "validation": "Positive integer", "meaning": "Number of eigenvectors requested", "backend_support": "FEM CPU/GPU", "problem_ir": "`count`"},
       {"python": "Eigenmodes.target", "type": "`str`", "default": "`\"lowest\"`", "si_unit": "$1$", "validation": "`lowest`, `nearest`, or `frequency_window`", "meaning": "Eigenvalue selection policy", "backend_support": "FEM CPU/GPU", "problem_ir": "`target`"},
       {"python": "Eigenmodes.target_frequency", "type": "`float | None`", "default": "`None`", "si_unit": "$\\mathrm{Hz}$", "validation": "Positive; required for `nearest`", "meaning": "Frequency target for nearest modes", "backend_support": "FEM CPU/GPU", "problem_ir": "`target.frequency_hz`"},
-      {"python": "Eigenmodes.frequency_min", "type": "`float | None`", "default": "`None`", "si_unit": "$\\mathrm{Hz}$", "validation": "Positive lower bound; required with `frequency_window`", "meaning": "Lower frequency-window bound", "backend_support": "FEM CPU/GPU", "problem_ir": "`target.frequency_min_hz`"},
+      {"python": "Eigenmodes.frequency_min", "type": "`float | None`", "default": "`None`", "si_unit": "$\\mathrm{Hz}$", "validation": "Nonnegative lower bound, required with `frequency_window`", "meaning": "Lower frequency-window bound", "backend_support": "FEM CPU/GPU", "problem_ir": "`target.frequency_min_hz`"},
       {"python": "Eigenmodes.frequency_max", "type": "`float | None`", "default": "`None`", "si_unit": "$\\mathrm{Hz}$", "validation": "Positive upper bound; `min < max`; required with `frequency_window`", "meaning": "Upper frequency-window bound", "backend_support": "FEM CPU/GPU", "problem_ir": "`target.frequency_max_hz`"},
       {"python": "Eigenmodes.operator", "type": "`str`", "default": "`\"linearized_llg\"`", "si_unit": "$1$", "validation": "`linearized_llg` or `full_2x2`", "meaning": "Linearized operator", "backend_support": "FEM CPU/GPU", "problem_ir": "`operator.kind`"},
       {"python": "Eigenmodes.equilibrium_source", "type": "`str`", "default": "`\"provided\"`", "si_unit": "$1$", "validation": "`provided`, `relax`, or `artifact`", "meaning": "Equilibrium acquisition", "backend_support": "FEM CPU/GPU", "problem_ir": "`equilibrium`"},
@@ -60,6 +60,9 @@
       {"python": "Eigenmodes.magnetostatic_bc", "type": "`str`", "default": "`\"open\"`", "si_unit": "$1$", "validation": "`open`, `periodic_airbox_k0`, `floquet_airbox`, or `open_airbox_k0`", "meaning": "Magnetostatic closure for modal demag", "backend_support": "FEM CPU/GPU", "problem_ir": "`magnetostatic_bc`"},
       {"python": "Eigenmodes.solver_policy", "type": "`FemEigenSolverPolicy | None`", "default": "`None`", "si_unit": "$1$", "validation": "Validated `FemEigenSolverPolicy`", "meaning": "Residual and iteration limits for native eigensolver", "backend_support": "FEM modal lane", "problem_ir": "`solver_policy`"},
       {"python": "Eigenmodes.equilibrium_acceptance", "type": "`str`", "default": "`\"certified\"`", "si_unit": "$1$", "validation": "Supported equilibrium acceptance policy", "meaning": "Equilibrium certification policy before linearization", "backend_support": "FEM modal lane", "problem_ir": "`equilibrium_acceptance`"},
+      {"python": "Eigenmodes.include_mechanics", "type": "`bool`", "default": "`False`", "si_unit": "$1$", "validation": "Boolean", "meaning": "Couple magnetization to mechanical motion", "backend_support": "Coupled FEM", "problem_ir": "`include_mechanics`"},
+      {"python": "Eigenmodes.equilibrium_mechanics", "type": "`EquilibriumMechanicalState | None`", "default": "`None`", "si_unit": "$1$", "validation": "Requires `include_mechanics=True`", "meaning": "Equilibrium displacement and strain for the coupled calculation", "backend_support": "Coupled FEM", "problem_ir": "`equilibrium_mechanics`"},
+      {"python": "Eigenmodes.mechanical_damping_policy", "type": "`str | None`", "default": "`None`", "si_unit": "$1$", "validation": "`ignore` or `include` with `include_mechanics=True`", "meaning": "Treatment of mechanical damping", "backend_support": "Coupled FEM", "problem_ir": "`mechanical_damping_policy`"},
       {"python": "Eigenmodes.dynamics", "type": "`LLG`", "default": "`LLG()`", "si_unit": "mixed", "validation": "Typed `LLG` dynamics contract", "meaning": "Gyromagnetic ratio and reference dynamics contract", "backend_support": "FEM CPU/GPU", "problem_ir": "`dynamics`"}
     ]
   }

@@ -11,15 +11,19 @@ owner: fullmag-public-docs
 
 (python-api-outputs-fields-and-scalars-problem-statement)=
 ## Contract
-This page records the current public Python authoring contract and canonical lowering for `fm.SaveField` and `fm.SaveScalar`; it does not redefine solver physics.
+
+Choose `fm.SaveField` to keep values across the sample or `fm.SaveScalar`
+to record a single number at each output time.
 
 (python-api-outputs-fields-and-scalars-governing-equations)=
 ## Governing equations
-This API page introduces no independent governing equation. Physical equations belong to interaction and solver-lane pages.
+
+For example, `H_ex` is the exchange field in A/m and `E_ex` is the total
+exchange energy in joules. See {doc}`../interactions/exchange` for their definitions.
 
 (python-api-outputs-fields-and-scalars-symbols-and-si-units)=
 ## Symbols and SI units
-Every owned input has its SI unit below; $1$ denotes dimensionless data.
+Give the sampling interval in seconds. The requested field or scalar determines the output unit.
 
 (python-api-outputs-fields-and-scalars-assumptions-and-validity)=
 ## Assumptions and validity
@@ -84,7 +88,13 @@ assert scalar_req.to_ir() == {"kind": "scalar", "name": "E_ex", "every_seconds":
 
 (python-api-outputs-fields-and-scalars-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
-Requested intent is preserved in Python and `ProblemIR`. Resolved execution is selected by the planner. Validation errors reject malformed values; unsupported combinations fail capability checks without silent fallback.
+
+| Check | What to look for |
+|---|---|
+| Requested intent | The field or scalar name and its sampling interval. |
+| Resolved execution | Inspect the saved times and check whether each sample is a field or one number. |
+| Validation errors | Check spelling and case. A periodic interval must be positive. |
+| Unsupported combinations | The model must supply the requested output. For example, `H_ex` needs exchange. |
 
 (python-api-outputs-fields-and-scalars-discrete-realization)=
 ## Discrete realization
@@ -110,18 +120,17 @@ Representability does not prove every backend combination executable; planner ca
 
 (python-api-outputs-fields-and-scalars-scientific-bibliography)=
 ## Scientific bibliography
-No physical model is introduced. Primary references belong to consuming interaction pages.
+See {doc}`../../physics/foundations/observables` for quantity definitions and units.
 
 ## Control Room support
 
-Status: Table/field autosave and result inspection are `partial`; unlisted output formats and advanced parameters remain Python-only.
+Open the **Autosave** settings for the stage. Use Python for options missing from the form.
 
 | Python/API surface | Control Room path | Status | Transaction |
 | --- | --- | --- | --- |
 | Parameters documented on this page | `Model Explorer -> Stages -> <stage> -> Autosave` (`FieldAutosaveStageSpec`) | `partial` | Submit autosave draft; output resources are revised after execution |
 | Parameters without a named UI field | `Model Explorer -> Stages -> <stage> -> Autosave` | `Python-only` | Authored in Python |
 
-Output parameters outside `FieldAutosaveStageSpec` remain Python-only.
 See {doc}`/frontend/capability-register` for the UI support matrix.
 Frontend source owner: `apps/control-room/src/modules/inspector/inspectors/study/stages/FieldAutosaveStageSpec.tsx`.
 

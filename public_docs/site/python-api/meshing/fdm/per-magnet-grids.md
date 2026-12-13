@@ -27,14 +27,16 @@ configured separately by `FDMDemag`.
 
 (python-api-meshing-fdm-per-magnet-grids-symbols-and-si-units)=
 ## Symbols and SI units
-All geometric lengths use $\mathrm{m}$; dimensionless selectors use $1$.
+
+Each cell size is a triple of lengths in metres.
 
 (python-api-meshing-fdm-per-magnet-grids-assumptions-and-validity)=
 ## Assumptions and validity
-Authoring validation does not prove mesh generation or solver qualification; the realized report is authoritative.
+
+Use separate grids when different layers need different resolutions. Each override must identify a magnet in the study.
 
 (python-api-meshing-fdm-per-magnet-grids-problem-statement)=
-## 1. What it is and when to use it
+## 1. When to use it
 
 Per-magnet grids let separate magnetic objects use distinct native Cartesian
 cell triples while retaining canonical object names. Use them for multilayer
@@ -43,11 +45,10 @@ or strongly different length scales; use a default grid for a uniform model.
 (python-api-meshing-fdm-per-magnet-grids-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-This page has no own physical equation. Each `FDMGrid.cell` selects the local
-discrete support; demagnetization coupling and any common communication grid
-are separate `FDMDemag` policies.
+`FDMGrid.cell` sets the local resolution. Use `FDMDemag` to configure
+how the magnets interact through the demagnetizing field.
 
-## 3. Example - complete Python script
+## 3. Python example
 
 ```python
 # %% Per-magnet FDM grids
@@ -75,7 +76,7 @@ study.stages.add_relax(stage_id="relax", algorithm="llg_overdamped", dt=5e-13, m
 ```
 
 (python-api-meshing-fdm-per-magnet-grids-python-api)=
-## 4. Exact API
+## 4. Python API
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -91,17 +92,25 @@ details see {ref}`numerical-methods-performance-fdm-core`.
 
 (python-api-meshing-fdm-per-magnet-grids-problem-ir)=
 ## ProblemIR
-The request lowers to `backend_policy.discretization_hints.fdm.*`; requested intent remains distinct from the resolved grid plan and provenance report.
+
+Look under `backend_policy.discretization_hints.fdm` for the default spacing and per-magnet overrides.
 
 (python-api-meshing-fdm-per-magnet-grids-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
-Requested intent is the Python policy; resolved execution is the realized mesh report. Validation errors identify the violated domain rule, and unsupported combinations fail explicitly without silent fallback.
+
+| Check | What to look for |
+|---|---|
+| Requested intent | The cell size associated with each magnet name. |
+| Resolved execution | Inspect the shape, spacing and origin of each grid. |
+| Validation errors | Check the spelling of magnet names and all three cell dimensions. |
+| Unsupported combinations | A local spacing cannot specify the grid used to exchange demagnetizing fields. |
 
 (python-api-meshing-fdm-per-magnet-grids-discrete-realization)=
 ## Discrete realization
-The backend consumes the realized per-magnet Cartesian grid assets, including origins, masks, transfers, and provenance where available.
 
-## 5. How to set it in Control Room
+Each magnet has an active mask on its own grid. The demagnetization policy determines how the grids exchange fields.
+
+## 5. Control Room
 
 Route: `Model Explorer -> Mesh` (`apps/control-room/src/modules/inspector/inspectors/mesh/MeshRootSpec.tsx`, `MeshRootInspectorSpecPanel`) provides interactive default FDM grid sizing and Z-slice mode, while `apps/control-room/src/modules/inspector/inspectors/mesh/fdm/FdmGridSpec.tsx` (`FdmGridInspectorSpecPanel`) and `Model Explorer -> Objects -> <object> -> Regions -> <region> -> Mesh` (`apps/control-room/src/modules/inspector/inspectors/objects/regions/RegionMeshSpec.tsx`, `ObjectRegionMeshInspectorPanel`) inspect per-object structured grid spacing, origin, shape, fingerprint, and region cell membership as `inspection-only` resources. Authoring explicit per-magnet `FDMGrid` mappings remains Python-only. See {doc}`/frontend/meshing/fdm-grid-view`, {doc}`/frontend/meshing/region-mesh`, and [Control Room capability register](/frontend/capability-register).
 
@@ -116,10 +125,11 @@ Route: `Model Explorer -> Mesh` (`apps/control-room/src/modules/inspector/inspec
 
 (python-api-meshing-fdm-per-magnet-grids-validation)=
 ## Validation
-Focused constructor, lowering, and mesh-report tests are the evidence boundary for this page.
+
+Refine one magnet at a time and compare the same observable on both magnets. This helps identify which layer limits accuracy.
 
 (python-api-meshing-fdm-per-magnet-grids-limitations)=
-## 7. Limitations and known pitfalls
+## 7. Limitations
 
 - Mapping keys must equal authored geometry names.
 - A local grid does not define the nonlocal demagnetization communication grid.

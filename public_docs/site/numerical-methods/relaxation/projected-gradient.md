@@ -15,12 +15,10 @@ source_of_truth: /physics/foundations/micromagnetic-energy, /physics/foundations
 (numerical-methods-relaxation-pgbb-problem-statement)=
 ## Scope and purpose
 
-This page documents the projected-gradient direct minimizer with Barzilai–Borwein step selection
-(`projected_gradient_bb`) for unit-norm magnetization on $(\mathbb{S}^2)^N$. It covers the tangent
-gradient, normalized retraction, tangent-transported secant BB1/BB2 step selection, Armijo
-backtracking with representable-chord / direct-energy bounds, device-resident single-layer CUDA
-execution (`native_cuda_pgbb`), bounded FP64 `three_d` multilayer FDM support, and qualified FEM
-GPU exchange-mass preconditioning (`bb_exchange_mass`).
+`projected_gradient_bb` minimizes energy on the unit sphere using a tangent-plane gradient and
+Barzilai–Borwein step sizes. It retracts each trial state to the sphere and accepts it only when the
+Armijo test passes. The later sections describe single-layer CUDA execution, supported multilayer
+FDM cases and the qualified FEM GPU exchange-mass preconditioner.
 
 (numerical-methods-relaxation-pgbb-governing-equations)=
 ## Scientific and numerical model

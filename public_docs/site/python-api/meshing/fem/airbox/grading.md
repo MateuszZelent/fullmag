@@ -11,14 +11,16 @@ owner: fullmag-public-docs
 
 (python-api-meshing-fem-airbox-grading-symbols-and-si-units)=
 ## Symbols and SI units
-All geometric lengths use $\mathrm{m}$; dimensionless selectors use $1$.
+
+Element sizes are in metres. The growth rate is dimensionless.
 
 (python-api-meshing-fem-airbox-grading-assumptions-and-validity)=
 ## Assumptions and validity
-Authoring validation does not prove mesh generation or solver qualification; the realized report is authoritative.
+
+Grade the air mesh when you need small elements near magnets and larger ones far away.
 
 (python-api-meshing-fem-airbox-grading-problem-statement)=
-## 1. What it is and when to use it
+## 1. When to use it
 
 `study.universe.mesh(...)` controls air sizing: element size bounds and how the
 size grows with distance from magnetic bodies (grading).
@@ -56,7 +58,7 @@ $d(\mathbf{x})$ — distance to the nearest body ($\mathrm{m}$).
 | $h(\mathbf{x})$ | local element size | $\mathrm{m}$ |
 | $g$ | maximum size growth rate | $1$ |
 
-## 3. Example — complete Python script
+## 3. Python example
 
 ```python
 # %% Geometric air grading
@@ -91,7 +93,7 @@ study.stages.add_relax(stage_id="equilibrium", algorithm="projected_gradient_bb"
 ```
 
 (python-api-meshing-fem-airbox-grading-python-api)=
-## 4. Exact API
+## 4. Python API
 
 `study.universe.mesh(**kwargs)`:
 
@@ -114,17 +116,25 @@ realization in the build report.
 
 (python-api-meshing-fem-airbox-grading-problem-ir)=
 ## ProblemIR
-The request lowers to the mesh-workflow or discretization subtree; requested intent remains distinct from the resolved mesh asset and provenance report.
+
+`mesh_workflow` records the air sizing limits, growth rate and grading rule.
 
 (python-api-meshing-fem-airbox-grading-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
-Requested intent is the Python policy; resolved execution is the realized mesh report. Validation errors identify the violated domain rule, and unsupported combinations fail explicitly without silent fallback.
+
+| Check | What to look for |
+|---|---|
+| Requested intent | Minimum and maximum sizes and the way they change with distance. |
+| Resolved execution | Check the size distribution from the magnet surface to the outer boundary. |
+| Validation errors | Specify positive sizes and a positive growth rate. |
+| Unsupported combinations | Choose `linear` or `geometric` grading. |
 
 (python-api-meshing-fem-airbox-grading-discrete-realization)=
 ## Discrete realization
-The backend consumes the realized Cartesian or finite-element asset, including topology, markers, quality, and provenance where available.
 
-## 5. How to set it in Control Room
+Gmsh combines air sizing with the interface constraints. The smallest and largest elements can differ from the requested targets.
+
+## 5. Control Room
 
 ```
 Model Explorer
@@ -149,10 +159,11 @@ The **Airbox Mesh Parameters** inspector (`apps/control-room/src/modules/inspect
 
 (python-api-meshing-fem-airbox-grading-validation)=
 ## Validation
-Focused constructor, lowering, and mesh-report tests are the evidence boundary for this page.
+
+Reduce the growth rate with the same airbox and magnetic mesh. Compare field accuracy, element count and the worst element quality.
 
 (python-api-meshing-fem-airbox-grading-limitations)=
-## 7. Limitations and known pitfalls
+## 7. Limitations
 
 - Growth rates well above $1.5$ usually degrade transition element quality; check
   quality statistics after the build.

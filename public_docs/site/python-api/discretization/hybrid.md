@@ -11,11 +11,16 @@ owner: fullmag-public-docs
 
 (python-api-discretization-hybrid-problem-statement)=
 ## Contract
-Hybrid discretization pairs FDM and FEM domains in one problem via `DiscretizationHints`.
+
+`fm.Hybrid` describes a request that combines FDM and FEM domains in
+`DiscretizationHints`. Check the support table before planning a run.
 
 (python-api-discretization-hybrid-governing-equations)=
 ## Governing equations
-No physical equation is introduced; hybrid is a discretization-selection policy.
+
+The two domains use different spatial representations. A coupled solve
+also needs a way to transfer fields between them. The hybrid setting
+alone does not specify such a transfer.
 
 (python-api-discretization-hybrid-symbols-and-si-units)=
 ## Symbols and SI units
@@ -34,7 +39,7 @@ The hybrid demag selector must be non-empty; hybrid backend and mode must be sel
 | `DiscretizationHints.fem` | `FEM \| None` | `None` | $1$ | `FEM` instance or `None` | FEM-lane discretization hints | FEM CPU/GPU; FDM lanes are not applicable | `discretization_hints.fem` |
 | `DiscretizationHints.hybrid` | `Hybrid \| None` | `None` | $1$ | `Hybrid` instance or `None` | Mixed-lane discretization hints | FEM/FDM CPU/GPU; planner and runtime capability checks remain authoritative | `discretization_hints.hybrid` |
 
-### Complete stage-first context
+### Example
 
 Hybrid problems select both backend families; the planner enforces the hybrid mode coupling.
 
@@ -68,9 +73,12 @@ non-null.
 (python-api-discretization-hybrid-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-Requested intent is the value authored by Python and preserved in `ProblemIR`; resolved execution is the planner or realization result. Validation errors identify the violated domain rule, and unsupported combinations are rejected explicitly rather than silently substituted.
-
-Empty hybrid demag and hybrid/non-hybrid mismatch fail immediately.
+| Check | What to look for |
+|---|---|
+| Requested intent | The hybrid discretization hints and demagnetization selector. |
+| Resolved execution | Inspect the plan to see whether it can combine the requested domains. |
+| Validation errors | The hybrid demagnetization selector must be nonempty. |
+| Unsupported combinations | Select hybrid mode and the hybrid backend together. A valid pair still needs solver support. |
 
 (python-api-discretization-hybrid-discrete-realization)=
 ## Discrete realization
@@ -91,7 +99,7 @@ Hybrid execution support is planner-resolved; the policy does not by itself prov
 
 (python-api-discretization-hybrid-scientific-bibliography)=
 ## Scientific bibliography
-No physical model is introduced.
+See {doc}`../../numerical-methods/interpolation-and-state-transfer/index` for field transfer methods.
 
 ## Control Room support
 

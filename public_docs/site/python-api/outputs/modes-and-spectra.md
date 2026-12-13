@@ -13,9 +13,10 @@ source_of_truth: packages/fullmag-py/src/fullmag/model/outputs.py, crates/fullma
 (python-api-outputs-modes-and-spectra-problem-statement)=
 ## 1. Contract and scope
 
-This page records the eigenmode (`fm.SaveMode`), eigenvalue spectrum (`fm.SaveSpectrum`), and
-eigensolver diagnostic (`fm.SaveEigenDiagnostics`) output descriptors attached to `fm.Eigenmodes`
-studies.
+Use `fm.SaveSpectrum` for frequencies and `fm.SaveMode` for spatial
+profiles. Add `fm.SaveEigenDiagnostics` to inspect solver diagnostics.
+For example, the script below requests eight modes and saves the first
+three profiles. See {doc}`../../tutorials/eigensolve` for a dispersion run.
 
 (python-api-outputs-modes-and-spectra-governing-equations)=
 ## 2. Governing equations
@@ -48,9 +49,11 @@ $\mathbf k$-path or bias-field sweep samples persist 3D spatial mode arrays.
 | `SaveMode.field` | `str` | `"mode"` | $1$ | Non-empty | Mode field name | FEM CPU/GPU; planner checks materialization | `eigen_mode.field` |
 | `SaveMode.indices` | `Sequence[int]` | `()` | $1$ | Non-negative unique | Raw mode indices | FEM CPU/GPU; planner checks materialization | `eigen_mode.indices` |
 | `SaveMode.branches` | `Sequence[int]` | `()` | $1$ | Non-negative unique | Tracked branch indices | FEM CPU/GPU; planner checks materialization | `eigen_mode.branches` |
-| `SaveMode.sample_indices` | `Sequence[int]` | `()` | $1$ | Non-negative unique sample indices | Select samples by numeric index | FEM CPU/GPU; planner checks materialization | `eigen_mode.sample_indices` |
-| `SaveMode.sample_labels` | `Sequence[str]` | `()` | $1$ | Non-empty sample labels | Select samples by label | FEM CPU/GPU; planner checks materialization | `eigen_mode.sample_labels` |
+| `SaveMode.sample_indices` | `Sequence[int]` | `()` | $1$ | Non-negative unique sample indices | Select samples by numeric index | FEM CPU/GPU; planner checks materialization | `eigen_mode.sample_selector.sample_indices` |
+| `SaveMode.sample_labels` | `Sequence[str]` | `()` | $1$ | Non-empty sample labels | Select samples by label | FEM CPU/GPU; planner checks materialization | `eigen_mode.sample_selector.sample_labels` |
 | `SaveMode.all_modes` | `bool` | `False` | $1$ | Boolean; mutually exclusive with explicit `indices`/`branches` | Persist all computed eigenmodes | FEM CPU/GPU; planner checks materialization | `eigen_mode.all_modes` |
+| `SaveMode.profile` | `ModalStorageProfile` | `"scientific"` | $1$ | `visualization`, `scientific` or `qualification` | Choose a mode storage profile | FEM CPU/GPU | `eigen_mode.profile` |
+| `SaveMode.legacy_export` | `bool` | `False` | $1$ | Boolean | Request legacy mode export | FEM CPU/GPU | `eigen_mode.legacy_export` |
 | `SaveSpectrum.quantity` | `str` | `"eigenfrequency"` | $1$ | Non-empty | Spectrum quantity | FEM CPU/GPU; planner checks materialization | `eigen_spectrum.quantity` |
 | `SaveSpectrum.scope` | `str` | `"per_sample"` | $1$ | `global` or `per_sample` | Spectrum scope | FEM CPU/GPU; planner checks materialization | `eigen_spectrum.scope` |
 | `SaveEigenDiagnostics.include_tracking` | `bool` | `True` | $1$ | Boolean | Include branch-tracking diagnostics | FEM CPU/GPU | `eigen_diagnostics.include_tracking` |
@@ -83,7 +86,11 @@ study.demag(model="airbox", variant="robin")
 study.stages.add_relax(stage_id="relax", algorithm="nonlinear_cg", max_steps=1000, tolT=1e-6)
 study.save("spectrum")
 study.save("mode", indices=[0, 1, 2])
-study.stages.add_eigenmodes(count=8, target="lowest", equilibrium_source="relax")
+study.stages.add_eigenmodes(
+    count=8, target="lowest", equilibrium_source="relax",
+    operator="full_2x2", include_demag=True, bc="free",
+    k_vector=(0.0, 0.0, 0.0), magnetostatic_bc="open_airbox_k0",
+)
 ```
 
 (python-api-outputs-modes-and-spectra-problem-ir)=
@@ -91,15 +98,19 @@ study.stages.add_eigenmodes(count=8, target="lowest", equilibrium_source="relax"
 
 `SaveMode.to_ir()`, `SaveSpectrum.to_ir()`, and `SaveEigenDiagnostics.to_ir()` emit
 `eigen_mode`, `eigen_spectrum`, and `eigen_diagnostics` records inside `sampling.outputs`.
+`SaveMode` groups `sample_indices` and `sample_labels` under
+`sample_selector`. The default scientific profile and disabled legacy
+export are omitted from the record.
 
 (python-api-outputs-modes-and-spectra-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
 
-Requested intent is the value authored by Python and preserved in `ProblemIR`; resolved execution is
-the planner or realization result. Validation errors identify the violated domain rule, and
-unsupported combinations are rejected explicitly rather than silently substituted. Duplicate or
-negative mode/branch indices, an empty selection (without `all_modes=True`), and invalid scopes fail
-immediately.
+| Check | What to look for |
+|---|---|
+| Requested intent | The mode or branch indices and the wave-vector or bias-field samples to retain. |
+| Resolved execution | Compare the converged spectrum with the saved profiles. A mode can appear in the spectrum without a saved vector. |
+| Validation errors | Choose unique nonnegative indices. An empty selection needs `all_modes=True`. |
+| Unsupported combinations | A spatial profile requires a mode field from the solver. A frequency list alone cannot reconstruct it. |
 
 (python-api-outputs-modes-and-spectra-discrete-realization)=
 ## 8. Discrete realization
@@ -114,7 +125,7 @@ Materialization follows the native FEM modal eigensolver (`eigen/spectrum.v2.jso
 | Solver | Device | Status | Notes |
 | --- | --- | --- | --- |
 | FEM | CPU | `implemented` | Full spectrum, mode-field, branch, and diagnostic serialization. |
-| FEM | GPU | `partial` | Materializes outputs on qualified GPU modal lanes (`open_airbox_k0` and single-$k$ `floquet_airbox`). |
+| FEM | GPU | `partial` | GPU solves can save modes for `open_airbox_k0` and supported `floquet_airbox` points and paths. See {doc}`../studies/eigenmodes`. |
 | FDM | CPU | `unsupported` | Native modal eigensolve is FEM-only. |
 | FDM | GPU | `unsupported` | Native modal eigensolve is FEM-only. |
 
@@ -136,7 +147,10 @@ Mode and spectrum definitions belong to {doc}`../../numerical-methods/eigensolve
 
 ## Control Room support
 
-Status: Mode-field and spectrum inspection are `partial`; 3D modal overlays and planar monitor frequency projections are `implemented` (`inspection-only`), while unlisted stage output toggles remain Python-only.
+Open a spectrum in **Analyze → Eigensolve**. Select a wave vector and
+a mode with a saved profile to view the field. The output settings for
+a future run are in the stage editor. See
+{doc}`../../frontend/inspectors/analysis-and-frequency-domain`.
 
 | Python/API surface | Control Room path | Status | Transaction |
 | --- | --- | --- | --- |

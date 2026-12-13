@@ -117,8 +117,20 @@ RUN git clone --depth 1 --branch ${LIBCEED_REF} https://github.com/CEED/libCEED.
 ARG FULLMAG_LIBCEED_CUDA_ARCHITECTURE=""
 RUN ceed_cuda_args=(); \
     if [ -n "$FULLMAG_LIBCEED_CUDA_ARCHITECTURE" ]; then \
-      [[ "$FULLMAG_LIBCEED_CUDA_ARCHITECTURE" =~ ^[1-9][0-9]{1,2}$ ]] || exit 1; \
-      ceed_cuda_args=("CUDA_ARCH=compute_${FULLMAG_LIBCEED_CUDA_ARCHITECTURE} --gpu-code=sm_${FULLMAG_LIBCEED_CUDA_ARCHITECTURE}"); \
+      [[ "$FULLMAG_LIBCEED_CUDA_ARCHITECTURE" =~ ^[1-9][0-9]{1,2}(;[1-9][0-9]{1,2})*$ ]] || exit 1; \
+      IFS=';' read -r -a ceed_archs <<< "$FULLMAG_LIBCEED_CUDA_ARCHITECTURE"; \
+      ceed_arch_spec=""; \
+      declare -A ceed_seen=(); \
+      for arch in "${ceed_archs[@]}"; do \
+        [[ -z "${ceed_seen[$arch]+x}" ]] || exit 1; \
+        ceed_seen["$arch"]=1; \
+        if [ -z "$ceed_arch_spec" ]; then \
+          ceed_arch_spec="compute_${arch} --gpu-code=sm_${arch}"; \
+        else \
+          ceed_arch_spec="${ceed_arch_spec} -gencode arch=compute_${arch},code=sm_${arch}"; \
+        fi; \
+      done; \
+      ceed_cuda_args=("CUDA_ARCH=${ceed_arch_spec}"); \
     fi; \
     make -C /tmp/build/libCEED CUDA_DIR=${CUDA_HOME} "${ceed_cuda_args[@]}" -j"$(nproc)" && \
     make -C /tmp/build/libCEED CUDA_DIR=${CUDA_HOME} "${ceed_cuda_args[@]}" install prefix=${INSTALL_PREFIX}

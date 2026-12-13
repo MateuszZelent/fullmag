@@ -147,6 +147,12 @@ void solve_finite_cone_on_native_mesh() {
           "Failed to read the accepted magnetization after orbit computation");
     check(copied == reference, "The orbit solver altered the accepted magnetization");
 
+    auto oversized = request;
+    oversized.phase_samples = 1u << 31u;
+    check(fullmag_fem_backend_solve_conservative_orbit_v1(
+              backend.get(), &oversized, out.data(), out.size(), &result) == FULLMAG_FEM_ERR_INVALID,
+          "The derived validation grid must fit the conservative certificate");
+
     fullmag_fem_stage_transport_callback_v1 torque{};
     torque.abi_version = FULLMAG_FEM_STAGE_TRANSPORT_CALLBACK_ABI_VERSION;
     torque.struct_size = sizeof(torque);

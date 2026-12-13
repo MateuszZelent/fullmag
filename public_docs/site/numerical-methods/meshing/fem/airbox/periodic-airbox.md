@@ -8,7 +8,7 @@ audience: user
 owner: fullmag-public-docs
 last_updated: 2026-11-26
 reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
-source_of_truth: "pbc, PeriodicBoundaryPair, OCC pairing, 2D-periodic pure-Neumann gauge pin, open_airbox_k0, PBC cuDSS, single-k GPU Floquet, FEM planner"
+source_of_truth: "pbc, PeriodicBoundaryPair, OCC pairing, 2D-periodic pure-Neumann gauge pin, open_airbox_k0, PBC cuDSS, GPU Floquet sampling, FEM planner"
 ---
 
 (public-docs-numerical-methods-meshing-fem-airbox-periodic-airbox)=
@@ -54,7 +54,7 @@ or convergence evidence.
 | Solver lane | Status | Limit |
 | --- | --- | --- |
 | FEM CPU | implemented (scope-qualified) | Periodic static demag with 2D-periodic pure-Neumann ($\beta=0$) + singleton gauge pin (`film_neumann_gauge_pin_tdof`), periodic $k=0$ modal, and isolated `open_airbox_k0` Robin modal closure |
-| FEM GPU | implemented (capability-gated) | 1D/2D PBC-reduced `cuDSS` / `cg_amg` static Poisson demagnetization (`try_initialize_demag_cudss_direct`) and single-$k$ GPU Floquet modal eigensolve (`solve_floquet_airbox_augmented_ritz`, `augmented_floquet_cudss_cuda`); periodic `pure_prism_p2` stays fail-closed; see {ref}`numerical-methods-performance-fem-gpu-demag` |
+| FEM GPU | implemented (capability-gated) | 1D/2D PBC-reduced `cuDSS` / `cg_amg` static Poisson demagnetization (`try_initialize_demag_cudss_direct`) and GPU Floquet eigensolves at individual wave vectors or along a path (`solve_floquet_airbox_augmented_ritz`, `augmented_floquet_cudss_cuda`); periodic `pure_prism_p2` stays fail-closed; see {ref}`numerical-methods-performance-fem-gpu-demag` |
 | FDM CPU | authoring-only | `truncated_images` authoring/lowering is documented here; see [FDM periodic grids](../../fdm/periodic-grids.md) |
 | FDM GPU | authoring-only | `truncated_images` authoring/lowering is documented here; see [FDM periodic grids](../../fdm/periodic-grids.md) |
 
@@ -159,7 +159,13 @@ Native periodic-airbox solvers extend this paired mesh with four concrete realiz
 - **2D-periodic film pure-Neumann static closure ($\beta = 0$):** On meshes with exactly two periodic axes, native Poisson–Robin demag resolves $\Gamma_{\mathrm{out}}$ to pure Neumann ($\beta = 0$) to prevent uniform stray-field leakage ($N_{zz} = 1$) and removes the constant null vector by pinning one singleton-class open-boundary potential DOF (`film_neumann_gauge_pin_tdof`), zeroing eliminated classes in the RHS on both CPU and GPU.
 - **Open-airbox $k=0$ Robin modal closure (`magnetostatic_bc="open_airbox_k0"`):** Isolated non-periodic bodies in a Robin airbox can request `open_airbox_k0` dynamic Poisson eigenmodes (`demag_kind="open_airbox_k0"`), where the v6 mesh certificate permits zero periodic pairs strictly with a Robin outer boundary on the CPU Schur/SLEPc lane.
 - **PBC-reduced 1D/2D `cuDSS` static Poisson on GPU:** `try_initialize_demag_cudss_direct` resolves `auto | cg_amg | cudss` with VRAM preflight directly on the periodic-reduced SPD matrix $P^{\mathsf{T}} A P$.
-- **Single-$k$ GPU Floquet modal eigensolve:** For nonzero wave vectors $\mathbf{k}$, `solve_floquet_airbox_augmented_ritz` executes the guarded `cuDSS` shift-invert augmented Floquet pencil on CUDA (`operator_kind = "augmented_floquet_cudss_cuda"`). See {ref}`numerical-methods-performance-fem-gpu-demag`.
+- **GPU Floquet modes.** With `magnetostatic_bc="floquet_airbox"` the
+  planner accepts one nonzero wave vector or a `KPath` containing a
+  nonzero vector. Use strict mode, P1 elements, double precision,
+  `full_2x2` and a nearest-frequency or window target. The CUDA solver
+  `solve_floquet_airbox_augmented_ritz` uses `cuDSS` for the augmented
+  system (`augmented_floquet_cudss_cuda`). See the
+  {doc}`tested cases </validation/qualification-status>`.
 
 (airbox-periodic-airbox-implementation-mapping)=
 ## Implementation mapping
@@ -204,5 +210,5 @@ The direct generator input is axis IDs, not descriptors. This is static k=0 sema
 | frequency-response planner gate | [`crates/fullmag-plan/src/fem.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-plan/src/fem.rs#L7351) | [`fem_frequency_response_production_slice_rejection_reason`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-plan/src/fem.rs#L7351) | Frequency-response-only planner gate requiring shared-domain air, demag, `spin_wave_bc=periodic`, `k=0`, magnetic `delta_m` periodic constraints, and magnetostatic-with-air `delta_phi` periodic constraints. |
 | 2D-periodic pure-Neumann gauge pin | [`backends/fem/cpu/mfem/interactions/demag_poisson_boundary.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/interactions/demag_poisson_boundary.cpp#L88) | [`film_neumann_gauge_pin_tdof`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/interactions/demag_poisson_boundary.cpp#L88) | Resolves 2D-periodic films to $\beta=0$ Neumann and pins one singleton-class open-boundary DOF. |
 | GPU PBC-reduced `cuDSS` strategy | [`backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.hpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.hpp#L158) | [`try_initialize_demag_cudss_direct`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.hpp#L158) | Three-state `auto \| cg_amg \| cudss` resolver on 1D/2D PBC-reduced SPD Poisson systems. |
-| single-$k$ GPU Floquet modal solve | [`backends/fem/gpu/frequency_domain/modal_augmented_ritz.cu`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/frequency_domain/modal_augmented_ritz.cu#L829) | [`solve_floquet_airbox_augmented_ritz`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/frequency_domain/modal_augmented_ritz.cu#L829) | Guarded `cuDSS` shift-invert Floquet modal solve (`augmented_floquet_cudss_cuda`). |
+| GPU Floquet solve at one wave vector | [`backends/fem/gpu/frequency_domain/modal_augmented_ritz.cu`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/frequency_domain/modal_augmented_ritz.cu#L829) | [`solve_floquet_airbox_augmented_ritz`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/frequency_domain/modal_augmented_ritz.cu#L829) | Guarded `cuDSS` shift-invert Floquet modal solve (`augmented_floquet_cudss_cuda`). |
 | PBC request | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L6437) | [`class StudyBuilder`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L6437) | Public `StudyBuilder.pbc` delegates to `world.pbc`; `world.pbc` owns axis bool coercion and `FdmPbc` creation. |

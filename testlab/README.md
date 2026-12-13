@@ -28,11 +28,20 @@ Portal dostępny jest pod jednym wewnętrznym adresem:
 - usługi `runner-solver`, `runner-ui` oraz `target-app` nie wystawiają żadnych portów operatorowi
 - komunikacja wykonawców (`/api/workers/*`) wymaga oddzielnych tokenów powiązanych po stronie portalu z tożsamością, typem i dozwolonymi środowiskami (`TESTLAB_SOLVER_WORKER_TOKEN`, `TESTLAB_UI_WORKER_TOKEN` lub `TESTLAB_WORKER_CREDENTIALS_JSON`).
 
+## Praca w portalu
+
+- W katalogu wyszukaj badanie lub test. Skrót `Ctrl+K` otwiera wyszukiwarkę poleceń i scenariuszy. Wybierz pozycję strzałkami i zatwierdź klawiszem `Enter`.
+- Adres badania wskazuje scenariusz, wersję i widok. Można wrócić do nich przez historię przeglądarki lub po logowaniu. Szkic pozostaje lokalny do zapisu. Przed opuszczeniem edytowanego widoku portal pyta o odrzucenie zmian.
+- W Studio sprawdź źródła i kryteria. Przy tworzeniu wersji portal przenosi również pliki towarzyszące z pakietu. Jeśli zawartości poprzedniej wersji nie da się ustalić jednoznacznie, zapis zostaje zablokowany.
+- Przed startem wybierz cel rewizji. Lokalne źródła identyfikuje para złożona ze stacji oraz kopii roboczej. W widoku wariantów sprawdź plan i przyczyny zablokowania kombinacji. W macierzy regresji potwierdzenie dotyczy widocznych scenariuszy.
+- Kolejka pobiera po 50 podsumowań. Wyszukiwanie obejmuje całą historię. Szczegóły etapów i dowody są pobierane po wybraniu uruchomienia. Szczegóły uruchomienia można otworzyć też z dziennika w dolnym panelu. Inspektor pokazuje przypiętą wersję i rozróżnia rewizję docelową od potwierdzonej. Przed ponowieniem sprawdź parametry osobnej próby w oknie potwierdzenia.
+
 ## Weryfikacja i testy
 
 ```bash
 # Pełny powtarzalny build (npm ci), typecheck 10 pakietów i pakiet testów portalu oraz CLI
-docker build --target test --progress=plain -f testlab/deploy/Dockerfile.portal testlab
+# Test podpisu korzysta z tego samego skryptu co proces wydania.
+docker build --build-context ci-scripts=./scripts/ci --target test --progress=plain -f testlab/deploy/Dockerfile.portal testlab
 
 # Realne testy wykonawcy solvera (Python + telemetry.jsonl multi-GPU + weryfikator portalu)
 docker build --target test --progress=plain -f testlab/deploy/Dockerfile.solver testlab
@@ -44,12 +53,46 @@ node testlab/deploy/verify-stage2-e2e.mjs
 docker exec -i testlab-portal-1 env TESTLAB_URL=http://127.0.0.1:8080 TESTLAB_CLI_PATH=/app/authoring/cli/dist/cli.js node --input-type=module - < testlab/deploy/verify-stage3-e2e.mjs
 ```
 
+Test przesyłania artefaktów w etapie `test` portalu wysyła plik 128 MiB
+z dysku przez klienta wykonawcy. Co 8 MiB sprawdza, czy przyrost pamięci
+zajętej przez aktywne bufory klienta i API pozostaje poniżej 16 MiB. Skrypt
+`test` pakietu `@testlab/api` uruchamia Node z `--expose-gc`, aby przed
+pomiarem zwolnić nieużywane bufory. Flaga dotyczy tylko testów.
+
 W GitHub Actions zadanie `TestLab FDM CPU and FEM planning` kompiluje
 `fullmag-py-core` z badanej rewizji. [Test wykonawcy](workers/solver/test/verify_studies.py)
 generuje skrypty z katalogu, uruchamia obie fazy `anisenergy` dla kroków 40, 20 i 10 fs
 oraz pręt przy 8, 16 i 32 komórkach na FDM CPU FP64. Odczytuje wyniki przez
 wykonawcę i przekazuje pomiary energii do weryfikatora portalu. Dla FEM sprawdza
 siatki zwrócone przez planer Rust. Obliczenia FEM i GPU wymagają osobnej kwalifikacji.
+
+### Test przeglądarkowy portalu
+
+GitHub Actions sprawdza pakiet produkcyjny w etapie `browser-test` z
+[`Dockerfile.portal`](deploy/Dockerfile.portal). Lokalnie uruchom tę samą
+weryfikację w zarejestrowanym checkoutcie Linux/WSL przez bramkę CI TestLab.
+Polecenie wykorzystuje grupę Compose tego checkoutu.
+
+```bash
+python3 -B scripts/ci/run_testlab_browser.py --source-root "$PWD" --revision "$(git rev-parse HEAD)" --capture
+```
+
+Dla zmian lokalnych podaj `--revision snapshot`. Opcja `--capture` zapisuje
+zrzuty w katalogu wyników danego checkoutu. Ostatni wiersz JSON zawiera
+identyfikator obrazu, skrót wejść, wynik oraz ścieżkę do zrzutów, jeśli je wykonano.
+
+[Scenariusz Playwright](deploy/verify-portal-browser.mjs) otwiera Chromium na pięciu
+szerokościach od 320 do 1440 px w jasnym i ciemnym motywie. Używa lokalnego API,
+bazy SQLite w pamięci oraz 751 testowych uruchomień. Obejmuje nawigację klawiaturą,
+edycję, zapis po utracie odpowiedzi, otwieranie konkretnej wersji, filtrowanie
+kolejki i obsługę błędów. Osobna sesja z rolą `viewer` przechodzi przez Studio,
+kolejkę, macierz, zestawy i harmonogramy. Test wykrywa próby zapisu i odmowy
+dostępu podczas przeglądania. Po zmianie roli w otwartej karcie sprawdza również
+zachowanie szkicu i niedokończonych wartości kryteriów. Skrypty startowe katalogu po gzip
+muszą zajmować mniej niż 180 000 bajtów. Symulowane odpowiedzi obejmują logowanie,
+administrację, urządzenia oraz wyniki obliczeń. Bramka nie łączy się z działającym
+Hubem i nie uruchamia solverów. Kwalifikacja wykonawców i testy aktualizacji
+Windows pozostają osobnymi zadaniami.
 
 ## Odbiór przypadku anisenergy
 

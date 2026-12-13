@@ -11,16 +11,17 @@ owner: fullmag-public-docs
 
 (python-api-runtime-runtime-selection-problem-statement)=
 ## Contract
-Runtime selection declares the requested backend, device, precision, FDM precision policy,
-independent-work admission policy (`parallel_execution`), and execution mode before stages are
-authored, and also supports per-stage device transitions (`study.stages.change_device`), isolated
-authoring contexts (`ExecutionContext` / `fm.execution_context`), and session/provenance helpers
-(`fm.parallel_execution`, `fm.wait_for_solve`, `fm.runtime_metadata`, `fm.interactive`). Requested
-selection is always preserved separately from resolved execution.
+
+Choose the backend, device and precision before adding stages. Use
+`study.stages.change_device(...)` if a later stage needs a different device.
+Use `fm.execution_context` to keep settings for separate studies apart.
 
 (python-api-runtime-runtime-selection-governing-equations)=
 ## Governing equations
-This page introduces no physical equation; it owns the runtime descriptor and its lowering.
+
+The engine determines how the problem is discretized. FDM uses a grid
+and FEM uses a mesh. Device selection determines where supported
+operations run.
 
 (python-api-runtime-runtime-selection-symbols-and-si-units)=
 ## Symbols and SI units
@@ -72,7 +73,7 @@ Selection values are validated fail-closed immediately:
 | `fm.wait_for_solve` | `(enabled: bool = True) -> None` | Control whether script-driven live/runtime solve commands block until completion |
 | `fm.interactive` | `(enabled: bool = True) -> None` | Mark whether an interactive session is requested in `problem_meta.runtime_metadata.interactive_session_requested` |
 
-### Complete stage-first example
+### Example
 
 ```python
 # %% Runtime selection, adaptive FEM CPU admission, and isolated execution context
@@ -118,13 +119,12 @@ The runtime descriptor lowers into `backend_policy` (`requested_backend`, `execu
 (python-api-runtime-runtime-selection-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-Requested intent is the value authored by Python and preserved in `ProblemIR`; resolved execution is the planner or realization result. Validation errors identify the violated domain rule, and unsupported combinations are rejected explicitly rather than silently substituted.
-
-Requested intent is preserved verbatim. Resolved execution is the planner's capability result and
-must be recorded separately in provenance. Conflicting `fdm_precision_policy` vs
-`execution_precision`, `parallel_execution.mode="adaptive"` outside `fem` + `cpu`, or invalid
-device/thread values fail immediately; unsatisfiable lanes fail capability checks without silent
-fallback.
+| Check | What to look for |
+|---|---|
+| Requested intent | The backend, device, precision, thread counts and parallel policy supplied by the script. |
+| Resolved execution | Check the selected device and backend in the run record, particularly for `auto`. |
+| Validation errors | Check thread counts, device values and consistency of `fdm_precision_policy` with `execution_precision`. |
+| Unsupported combinations | `parallel_execution.mode="adaptive"` requires FEM CPU. The planner rejects a device that cannot run the requested study. |
 
 (python-api-runtime-runtime-selection-discrete-realization)=
 ## Discrete realization
@@ -156,11 +156,12 @@ not replace executed-device qualification.
 
 (python-api-runtime-runtime-selection-scientific-bibliography)=
 ## Scientific bibliography
-No physical model is introduced.
+See {doc}`../../numerical-methods/index` for references on the solvers.
 
 ## Control Room support
 
-Status: Runtime and provenance data are inspection-only; they are not standalone authoring controls.
+Open **Diagnostics** to review execution details. To change the settings for a future run,
+use **Study → Execution**.
 
 | Python/API surface | Control Room path | Status | Transaction |
 |---|---|---|---|

@@ -11,18 +11,14 @@ owner: fullmag-public-docs
 
 ## 1. What it is and when to use it
 
-The airbox (universe) is the surrounding air volume around the magnetic objects,
-required to solve magnetostatics (stray field, demagnetization). Airbox authoring
-belongs to the **universe**, not to a ferromagnet:
+An airbox surrounds the magnets when the FEM solver calculates the
+stray field in the exterior domain. Use `study.universe(...)` to set
+its extent and `study.universe.mesh(...)` to size the elements in air.
+Choose the boundary condition separately with `study.demag(...)`.
 
-- exterior geometry: `study.universe(...)`,
-- air sizing: `study.universe.mesh(...)`,
-- magnetostatic realization (Poisson/Robin/PBC): separately via `study.demag(...)`.
-
-When to use it: in every FEM scenario with an airbox demag model.
-Impact on the simulation: a too-small airbox corrupts boundary conditions of the
-stray field; a too-fine one costs unacceptably. Grading (section 2) gives
-resolution near objects and cheap elements far away.
+Start with small elements near the magnets and let them grow with
+distance. Enlarge the airbox and compare the field or energy to check
+how much the outer boundary affects the result.
 
 ## 2. Physical and mathematical explanation
 
@@ -59,10 +55,8 @@ study.engine("fem")
 study.device("cpu", precision="double")
 study.mode("strict")
 
-# Exterior geometry of the universe / airbox:
 study.universe(mode="manual", size=(800 * nm, 400 * nm, 300 * nm))
 
-# Air sizing with geometric grading away from magnetic bodies:
 study.universe.mesh(
     minimum_element_size=8 * nm,
     maximum_element_size=100 * nm,
@@ -77,7 +71,6 @@ film.alpha = 0.02
 film.m = fm.texture.uniform(1.0, 0.0, 0.0)
 film.mesh(minimum_element_size=2.5 * nm, maximum_element_size=5 * nm)
 
-# Magnetostatic realization is selected separately from mesh sizing:
 study.exchange()
 study.demag(model="airbox", variant="robin")
 study.build_domain_mesh()
@@ -115,7 +108,10 @@ Model Explorer
 └── Universe / Airbox      → selection kinds: airbox.* 
 ```
 
-The **Airbox Mesh Parameters** inspector (`apps/control-room/src/modules/inspector/inspectors/universe/AirboxMeshSizingSpecs.tsx`, `AirboxMeshParametersInspectorSpecPanel`) edits air sizing, growth rate, grading, curvature, and narrow-region resolution, and exposes **Apply Airbox Policy** and **Apply & Build Shared-Domain Mesh** (`mesh.build-shared-domain`) alongside read-only `effective_config`; exterior geometry (size/padding/center) lives in `apps/control-room/src/modules/inspector/inspectors/universe/UniverseAndAirboxSpec.tsx` (`AirboxRootInspectorSpecPanel`) and `apps/control-room/src/modules/inspector/inspectors/universe/AirboxMeshOverviewSpec.tsx`; the magnetostatic realization choice (`study.demag`) is made in the Physics/Demag panel. Full description: {doc}`../../../../frontend/meshing/airbox-mesh`.
+In **Airbox Mesh Parameters**, set the size, growth rate and grading.
+Choose **Apply Airbox Policy** to save the settings or **Apply & Build
+Shared-Domain Mesh** to also start meshing. See
+{doc}`/frontend/meshing/airbox-mesh` for the field names and units.
 
 ```{image} /_static/images/ui/inspector-fem-mesh-and-airbox.png
 :alt: Semantic Inspector panel configuring FEM airbox padding, element sizing, and grading

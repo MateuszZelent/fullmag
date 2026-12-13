@@ -13,6 +13,21 @@ import type {
   UiScope,
 } from "@testlab/contracts";
 
+/** One instance per save/launch action; a failed network round-trip may have committed on the Hub. */
+export function createSubmissionKey() {
+  let payload: string | undefined;
+  let key = "";
+  return (input: object) => {
+    const next = JSON.stringify(input);
+    if (payload !== next) {
+      payload = next;
+      const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
+      key = `study-${Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("")}`;
+    }
+    return key;
+  };
+}
+
 export interface DraftAssertionFormRow {
   assertion_id: string;
   step_id: string;
@@ -50,6 +65,13 @@ export interface DraftFormState {
   inputs: ScenarioInputRef[];
   steps: ScenarioStep[];
   assertions: DraftAssertionFormRow[];
+  /** Undefined opts a new UI scenario into the live Playwright template. */
+  entrypointSource?: string;
+  packageFiles?: Readonly<Record<string, string>>;
+  versionMetadata?: Pick<ScenarioVersionRecord,
+    "test_level" | "purposes" | "product_area" | "evidence_tier" | "execution_adapter" |
+    "requested_lane" | "repo_suite_key" | "watch_paths" | "source_kind" | "study_family" |
+    "default_variants" | "fidelity_diagnostics">;
 }
 
 export function createDefaultAssertionRow(
@@ -155,6 +177,26 @@ export function createNeutralDraftState(
   };
 }
 
+export async function loadDraftFromVersion(
+  version: ScenarioVersionRecord,
+  author: string,
+  readVersionFile: (versionId: string, path: string) => Promise<{ readonly content: string }>,
+): Promise<DraftFormState> {
+  const paths = version.package_files.filter(path => path !== "scenario.yaml");
+  const entries: [string, string][] = [];
+  // Keep the entire version atomic, but limit concurrent fixture downloads.
+  for (let i = 0; i < paths.length; i += 4) {
+    const batch = await Promise.all(paths.slice(i, i + 4).map(async (path): Promise<[string, string]> => {
+      const { content } = await readVersionFile(version.version_id, path);
+      if (typeof content !== "string") throw new Error(`Nie udało się odczytać pliku ${path}.`);
+      return [path, content];
+    }));
+    entries.push(...batch);
+  }
+  const { [version.entrypoint]: entrypointSource = "", ...packageFiles } = Object.fromEntries(entries);
+  return { ...formStateFromVersion(version, author), entrypointSource, packageFiles };
+}
+
 export function formStateFromVersion(version: ScenarioVersionRecord, author: string): DraftFormState {
   const assertions: DraftAssertionFormRow[] = version.manifest.assertions.map((a, idx) => {
     const base = createDefaultAssertionRow(a.kind, idx + 1, a.step_id ?? "solve");
@@ -232,10 +274,67 @@ export function formStateFromVersion(version: ScenarioVersionRecord, author: str
     inputs: version.manifest.inputs.map((inp) => ({ ...inp })),
     steps: version.manifest.steps.map((s) => ({ ...s })),
     assertions,
+    // A missing file in a legacy version is not a request for the demo script.
+    entrypointSource: "",
+    versionMetadata: {
+      test_level: version.test_level,
+      purposes: version.purposes,
+      product_area: version.product_area,
+      evidence_tier: version.evidence_tier,
+      execution_adapter: version.execution_adapter,
+      requested_lane: version.requested_lane,
+      repo_suite_key: version.repo_suite_key,
+      watch_paths: version.watch_paths,
+      source_kind: version.source_kind,
+      study_family: version.study_family,
+      default_variants: version.default_variants,
+      fidelity_diagnostics: version.fidelity_diagnostics,
+    },
   };
 }
 
+export function draftEntrypointSource(state: DraftFormState): string {
+  if (state.entrypointSource !== undefined) return state.entrypointSource;
+  if (state.mode === "solver_headless") {
+    // Same neutral smoke test contract as authoring/templates/solver_headless.
+    return `import json
+import os
+from pathlib import Path
+
+output = Path(os.environ.get("TESTLAB_OUTPUT_DIR", "output"))
+output.mkdir(parents=True, exist_ok=True)
+summary = {"schema": "testlab.neutral-result.v1", "scalar_value": 1.0, "unit": "1"}
+(output / "result_summary.json").write_text(json.dumps(summary) + "\\n", encoding="utf-8")
+`;
+  }
+  const action = state.ui_scope === "interface_and_solver" ? "run-solver-action" : "action-under-test";
+  const lines = [
+    'import { test } from "@testlab/playwright";',
+    "",
+    `test(${JSON.stringify(state.scenario_id.trim())}, async ({ page, lab }) => {`,
+  ];
+  state.steps.forEach((step, index) => {
+    const id = step.step_id.trim();
+    lines.push(`  await test.step(${JSON.stringify(id)}, async () => {`);
+    if (index === 0) {
+      lines.push('    await page.goto("/");');
+      if (state.target.trim() === "application-ui") {
+        lines.push(`    await page.getByTestId("${action}").click();`);
+      }
+    }
+    for (const row of state.assertions) {
+      if (row.step_id.trim() === id) {
+        lines.push(`    await lab.check(${JSON.stringify(row.assertion_id.trim())});`);
+      }
+    }
+    lines.push("  });");
+  });
+  return [...lines, "});", ""].join("\n");
+}
+
 export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftInput {
+  // Let the contract report a missing value instead of converting an empty field to zero.
+  const tolerance = (value: string) => value.trim() ? Number(value) : Number.NaN;
   const assertions: ScenarioAssertion[] = state.assertions.map((row) => {
     const desc = row.description.trim() ? { description: row.description.trim() } : {};
     const locator =
@@ -319,8 +418,8 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
             ...(row.referenceSource.trim() ? { source: row.referenceSource.trim() } : {}),
           },
           unit: row.unit.trim(),
-          atol: Number(row.atol),
-          rtol: Number(row.rtol),
+          atol: tolerance(row.atol),
+          rtol: tolerance(row.rtol),
           ...desc,
         };
       }
@@ -347,8 +446,8 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
           },
           baseline,
           unit: row.unit.trim(),
-          atol: Number(row.atol),
-          rtol: Number(row.rtol),
+          atol: tolerance(row.atol),
+          rtol: tolerance(row.rtol),
           ...desc,
         };
       }
@@ -371,7 +470,11 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
     }
   });
 
+  const entrypoint = draftEntrypointSource(state);
   return {
+    ...state.versionMetadata,
+    ...(entrypoint ? { entrypoint_source: entrypoint } : {}),
+    ...(state.packageFiles ? { package_files: { ...state.packageFiles } } : {}),
     scenario_id: state.scenario_id.trim(),
     title: state.title.trim(),
     goal: state.goal.trim(),
@@ -544,10 +647,10 @@ export function allowedAssertionKindsForMode(
   uiScope: UiScope,
 ): readonly AssertionKind[] {
   if (mode === "solver_headless") {
-    return ["solver.completed", "numeric.close"];
+    return ["solver.completed", "numeric.close", "parity.close"];
   }
   if (uiScope === "interface_and_solver") {
-    return ["ui.visible", "ui.text", "ui.value", "solver.completed", "numeric.close"];
+    return ["ui.visible", "ui.text", "ui.value", "solver.completed", "numeric.close", "parity.close"];
   }
   return ["ui.visible", "ui.text", "ui.value"];
 }

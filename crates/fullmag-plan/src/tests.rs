@@ -12621,6 +12621,101 @@ fn fem_eigen_bias_field_sweep_rejects_relax_each_previous_seed() {
     }));
 }
 
+
+fn fdm_bloch_slab_problem() -> ProblemIR {
+    let mut encoded = serde_json::to_value(ProblemIR::bootstrap_example()).unwrap();
+    encoded["backend_policy"]["discretization_hints"]["fdm"]["cell"] =
+        serde_json::json!([200e-9, 20e-9, 2e-9]);
+    encoded["backend_policy"]["discretization_hints"]["fdm"]["default_cell"] =
+        serde_json::json!([200e-9, 20e-9, 2e-9]);
+    encoded["problem_meta"]["runtime_metadata"]["runtime_selection"] =
+        serde_json::json!({"device": "cpu", "precision": "double"});
+    encoded["pbc"] = serde_json::json!({
+        "axes": ["periodic", "periodic", "open"],
+        "demag": "open"
+    });
+    encoded["energy_terms"] = serde_json::json!([
+        {"kind": "exchange"},
+        {"kind": "demag"},
+        {"kind": "zeeman", "B": [0.0, 0.0, 2.0]}
+    ]);
+    encoded["study"] = serde_json::json!({
+        "kind": "eigenmodes",
+        "dynamics": {"kind": "llg", "gyromagnetic_ratio": 221100.0, "integrator": "heun"},
+        "operator": {"kind": "full_2x2", "include_demag": true},
+        "count": 2,
+        "target": {"kind": "lowest"},
+        "equilibrium": {"kind": "provided"},
+        "k_sampling": {"kind": "single", "k_vector": [-1e7,0.0,0.0]},
+        "normalization": "unit_l2",
+        "damping_policy": "ignore",
+        "spin_wave_bc": "floquet",
+        "magnetostatic_bc": "open",
+        "sampling": {"outputs": [{"kind": "eigen_spectrum", "quantity": "eigenfrequency", "scope": "per_sample"}]}
+    });
+    serde_json::from_value(encoded).expect("FDM Bloch slab input round-trips through canonical IR")
+}
+
+#[test]
+fn fdm_bloch_slab_plans_signed_magnetic_spectrum_and_rejects_gpu_or_kz() {
+    let problem = fdm_bloch_slab_problem();
+    let planned = plan(&problem).expect("bounded signed Bloch slab must plan");
+    let BackendPlanIR::FdmEigen(eigen) = planned.backend_plan else {
+        panic!("expected an FDM magnetic spectrum");
+    };
+    assert_eq!(eigen.fdm_base.grid.cells, [1, 1, 3]);
+    assert!(eigen.elastodynamics.is_none());
+    assert!(eigen.fdm_base.enable_demag);
+    assert!(eigen.fdm_base.fft.is_none());
+    assert_eq!(
+        eigen.k_sampling,
+        Some(fullmag_ir::KSamplingIR::Single {
+            k_vector: [-1e7, 0.0, 0.0]
+        })
+    );
+
+    let mut gpu = problem.clone();
+    gpu.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(),
+        serde_json::json!({"device": "gpu", "precision": "double"}),
+    );
+    let error = plan(&gpu).expect_err("explicit GPU must not route to the CPU slab solver");
+    assert!(error
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("fallback=none")));
+
+    let mut invalid_sector = problem;
+    let StudyIR::Eigenmodes { k_sampling, .. } = &mut invalid_sector.study else {
+        unreachable!();
+    };
+    *k_sampling = Some(fullmag_ir::KSamplingIR::Single {
+        k_vector: [-1e7, 0.0, 1.0],
+    });
+    let error = plan(&invalid_sector).expect_err("open vertical axis must reject kz");
+    assert!(error
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("in-plane")));
+}
+
+#[test]
+fn fdm_bloch_slab_rejects_material_owned_dmi_and_anisotropy() {
+    let mut dmi = fdm_bloch_slab_problem();
+    dmi.materials[0].interfacial_dmi = Some(1.0e-3);
+    let error = plan(&dmi).expect_err("material-owned DMI cannot be ignored");
+    assert!(error.reasons.iter().any(|reason| {
+        reason.contains("Dzyaloshinskii–Moriya") && reason.contains("fallback=none")
+    }));
+
+    let mut anisotropy = fdm_bloch_slab_problem();
+    anisotropy.materials[0].cubic_anisotropy_kc2 = Some(1.0e4);
+    let error = plan(&anisotropy).expect_err("second-order cubic anisotropy cannot be ignored");
+    assert!(error.reasons.iter().any(|reason| {
+        reason.contains("material anisotropy") && reason.contains("fallback=none")
+    }));
+}
+
 #[test]
 fn fdm_eigenmodes_remain_explicitly_not_executable() {
     let mut encoded = serde_json::to_value(k0_periodic_airbox_fem_eigen_ir()).unwrap();
@@ -14881,6 +14976,513 @@ fn driven_frc_plans_damped_fem_p1_and_rejects_gpu_and_zero_damping() {
         material.damping = 0.0;
     }
     assert!(plan(&ir).unwrap_err().reasons.iter().any(|message| message.contains("positive value")));
+}
+
+fn auto_oscillator_problem(torque: fullmag_ir::SpinTorqueModuleIR) -> ProblemIR {
+    let mut ir = fem_frequency_response_mesh_asset_problem();
+    ir.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Double;
+    for material in &mut ir.materials {
+        material.damping = 0.02;
+        material.alpha_field = None;
+    }
+    ir.backend_policy
+        .discretization_hints
+        .as_mut()
+        .and_then(|hints| hints.fem.as_mut())
+        .expect("2C fixture has FEM discretization hints")
+        .mesh = None;
+    ir.geometry.entries = vec![
+        GeometryEntryIR::Box {
+            name: "free layer_geom".to_string(),
+            size: [2.0, 1.0, 1.0],
+        },
+        GeometryEntryIR::Translate {
+            name: "fixed layer_geom".to_string(),
+            base: std::boxed::Box::new(GeometryEntryIR::Box {
+                name: "fixed layer_base".to_string(),
+                size: [2.0, 1.0, 1.0],
+            }),
+            by: [3.0, 0.0, 0.0],
+        },
+    ];
+    ir.regions = vec![
+        fullmag_ir::RegionIR {
+            name: "free layer".to_string(),
+            geometry: "free layer_geom".to_string(),
+        },
+        fullmag_ir::RegionIR {
+            name: "fixed layer".to_string(),
+            geometry: "fixed layer_geom".to_string(),
+        },
+    ];
+    let mut free = ir.magnets[0].clone();
+    free.object_id = Some("free".to_string());
+    free.name = "free layer".to_string();
+    free.region = "free layer".to_string();
+    free.initial_magnetization = Some(InitialMagnetizationIR::Uniform {
+        value: [0.0, 0.0, 1.0],
+    });
+    let mut fixed = free.clone();
+    fixed.object_id = Some("fixed".to_string());
+    fixed.name = "fixed layer".to_string();
+    fixed.region = "fixed layer".to_string();
+    ir.magnets = vec![free, fixed];
+    let mesh_asset = |geometry_name: &str, mesh_name: &str, x_offset: f64| {
+        fullmag_ir::FemMeshAssetIR {
+            geometry_name: geometry_name.to_string(),
+            mesh_source: None,
+            mesh: Some(fullmag_ir::MeshIR {
+                mesh_name: mesh_name.to_string(),
+                nodes: vec![
+                    [x_offset, 0.0, 0.0],
+                    [x_offset + 1.0, 0.0, 0.0],
+                    [x_offset, 1.0, 0.0],
+                    [x_offset, 0.0, 1.0],
+                ],
+                cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]),
+                element_markers: vec![1],
+                facets: fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![[0, 1, 2]]),
+                boundary_markers: vec![1],
+                periodic_boundary_pairs: Vec::new(),
+                periodic_node_pairs: Vec::new(),
+                per_domain_quality: std::collections::HashMap::new(),
+            }),
+        }
+    };
+    let assets = ir.geometry_assets.as_mut().expect("fixture has geometry assets");
+    assets.fem_mesh_assets = vec![
+        mesh_asset("free layer_geom", "free layer", 0.0),
+        mesh_asset("fixed layer_geom", "fixed layer", 3.0),
+    ];
+    ir.energy_terms = vec![fullmag_ir::EnergyTermIR::Exchange];
+    ir.material_parameter_fields
+        .push(fullmag_ir::MaterialParameterAssignmentIR {
+            assignment_id: "free_ku1_gradient".to_string(),
+            owner_object: "free".to_string(),
+            region_id: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::Ku1,
+            value: fullmag_ir::MaterialParameterFieldIR::Linear {
+                base: 1.0e4,
+                gradient: [1.0e3, 0.0, 0.0],
+                frame: fullmag_ir::RegionFrameIR::Object,
+                unit: Some("J/m^3".to_string()),
+            },
+            priority: 10,
+            conflict_policy: fullmag_ir::RegionConflictPolicyIR::Error,
+        });
+    let dynamics = ir.study.dynamics().clone();
+    ir.study = fullmag_ir::StudyIR::NonlinearDispersion {
+        dynamics,
+        orbit: serde_json::from_value(serde_json::json!({
+            "method":"hbm_s2", "regime":"auto_oscillator",
+            "seed_angle_rad":0.25, "frequency_seed_rad_s":1.2e9,
+            "harmonics":1, "output_phase_count":8, "llg_residual_rtol":1e-8,
+            "auto_oscillator":{"current_density_a_per_m2":-2.0e11}
+        }))
+        .unwrap(),
+        sampling: fullmag_ir::SamplingIR {
+            outputs: Vec::new(),
+            table_autosave: None,
+            stage_autosave: None,
+        },
+    };
+    ir.spin_torque_modules = vec![torque];
+    ir
+}
+
+fn auto_oscillator_cpp(current_density: [f64; 3]) -> fullmag_ir::SpinTorqueModuleIR {
+    fullmag_ir::SpinTorqueModuleIR::Slonczewski {
+        schema_version: Some("slonczewski_torque.v1".to_string()),
+        id: Some("cpp".to_string()),
+        target: Some(fullmag_ir::RegionRefIR {
+            object_id: "free".to_string(),
+            region_id: None,
+        }),
+        formula_version: "slonczewski.fullmag.v2".to_string(),
+        current_density: Some(current_density),
+        current_source: None,
+        degree: 0.4,
+        spin_polarization: [1.0, 0.0, 0.0],
+        stack_normal: Some([0.0, 0.0, 1.0]),
+        lambda_asymmetry: 1.0,
+        epsilon_prime: 0.0,
+        free_layer_thickness_m: Some(1.0e-9),
+        fixed_layer_position: None,
+        realization: Some(fullmag_ir::SlonczewskiRealizationIR::ThinLayerHomogenized {
+            realization_version: "slonczewski_thin_layer_homogenized.v1".to_string(),
+        }),
+        time_expression: None,
+    }
+}
+
+fn auto_oscillator_sot(
+    envelope: Option<fullmag_ir::TimeEnvelopeIR>,
+) -> fullmag_ir::SpinTorqueModuleIR {
+    fullmag_ir::SpinTorqueModuleIR::PrescribedSot {
+        schema_version: "prescribed_sot.v1".to_string(),
+        id: "sot".to_string(),
+        target: Some(fullmag_ir::RegionRefIR {
+            object_id: "free".to_string(),
+            region_id: None,
+        }),
+        formula: fullmag_ir::PrescribedSotFormulaIR::FullmagV1 {
+            drive: fullmag_ir::PrescribedSotV1DriveIR::SignedScalar {
+                current_density_apm2: -2.0e11,
+                sigma_hat: [0.0, 1.0, 0.0],
+                envelope,
+            },
+            xi_dl: 0.1,
+            xi_fl: 0.0,
+            free_layer_thickness_m: 1.0e-9,
+        },
+    }
+}
+
+#[test]
+fn auto_oscillator_plans_signed_cpp_and_sot_with_lumped_exchange() {
+    for (torque, expected_formula) in [
+        (
+            auto_oscillator_cpp([0.0, 0.0, -2.0e11]),
+            "slonczewski.fullmag.v2",
+        ),
+        (
+            auto_oscillator_sot(None),
+            "prescribed_sot.fullmag.v1",
+        ),
+    ] {
+        let ir = auto_oscillator_problem(torque);
+        let planned = plan(&ir).expect("signed direct CPP/SOT auto-oscillator source");
+        let fullmag_ir::BackendPlanIR::Fem(fem) = planned.backend_plan else {
+            panic!("auto-oscillator requires the native FEM carrier");
+        };
+        assert_eq!(fem.precision, fullmag_ir::ExecutionPrecision::Double);
+        assert_eq!(fem.fe_order, 1);
+        assert_eq!(fem.use_consistent_mass, Some(false));
+        let contract = fem.spin_torque_contract.as_ref().unwrap();
+        assert_eq!(contract.formula_version, expected_formula);
+        assert_eq!(
+            contract.active_node_mask,
+            Some(vec![true, true, true, true, false, false, false, false])
+        );
+        let ku1 = fem
+            .material
+            .ku_field
+            .as_ref()
+            .expect("stable owner ID must materialize its Ku1 gradient");
+        assert_eq!(ku1.len(), 8);
+        assert_ne!(ku1[0], ku1[1], "free-layer nodes must receive the gradient");
+        let base_ku1 = fem.material.uniaxial_anisotropy.unwrap_or(0.0);
+        assert!(
+            ku1[4..].iter().all(|value| *value == base_ku1),
+            "the free-layer gradient must not leak onto the disjoint fixed layer"
+        );
+        if expected_formula == "slonczewski.fullmag.v2" {
+            assert_eq!(fem.current_density, Some([0.0, 0.0, -2.0e11]));
+            assert_eq!(contract.stack_normal, Some([0.0, 0.0, 1.0]));
+            assert_eq!(contract.active_element_mask, Some(vec![true, false]));
+        } else {
+            assert_eq!(fem.current_density, None);
+            assert_eq!(contract.sot_current_density, Some(-2.0e11));
+            assert!(matches!(
+                contract.sot_drive.as_ref(),
+                Some(fullmag_ir::PrescribedSotV1DriveIR::SignedScalar {
+                    current_density_apm2,
+                    envelope: None,
+                    ..
+                }) if *current_density_apm2 == -2.0e11
+            ));
+        }
+    }
+}
+
+#[test]
+fn auto_oscillator_floquet_reuses_and_authenticates_the_accepted_fem_plan() {
+    let mut source = auto_oscillator_problem(auto_oscillator_cpp([0.0, 0.0, -2.0e11]));
+    source
+        .problem_meta
+        .runtime_metadata
+        .insert("active_stage_id".into(), serde_json::json!("orbit-2c"));
+    let source_plan = plan(&source).expect("validated 2C source plan");
+    let (dynamics, sampling) = match &source.study {
+        fullmag_ir::StudyIR::NonlinearDispersion {
+            dynamics, sampling, ..
+        } => (dynamics.clone(), sampling.clone()),
+        _ => unreachable!(),
+    };
+
+    let mut analysis = source.clone();
+    analysis.problem_meta.runtime_metadata.insert(
+        "active_stage_id".into(),
+        serde_json::json!("orbit-2c-stability"),
+    );
+    analysis
+        .problem_meta
+        .runtime_metadata
+        .insert("stage_start_time_s".into(), serde_json::json!(4.0e-9));
+    analysis.study = fullmag_ir::StudyIR::FloquetStability {
+        dynamics,
+        stability: serde_json::from_value(serde_json::json!({
+            "orbit_stage_id": "orbit-2c",
+            "orbit_method": "hbm_s2",
+            "arc_step_selector": "last",
+            "modulation_q_grid": [[0.0, 0.0, 0.0]],
+            "hill_harmonics": 1
+        }))
+        .unwrap(),
+        sampling,
+    };
+
+    let planned = plan_floquet_stability_from_auto_oscillator_source(
+        &analysis,
+        &source,
+        "orbit-2c",
+        &source_plan,
+        None,
+    )
+    .expect("2C Floquet should use the exact accepted source carrier");
+    let fullmag_ir::BackendPlanIR::Fem(planned_fem) = &planned.backend_plan else {
+        panic!("Floquet must preserve the accepted source FEM carrier");
+    };
+    let fullmag_ir::BackendPlanIR::Fem(source_fem) = &source_plan.backend_plan else {
+        panic!("the accepted orbit must provide a FEM source carrier");
+    };
+    let mut expected_fem = source_fem.clone();
+    expected_fem.time_stage = planned_fem.time_stage.clone();
+    assert_eq!(planned_fem, &expected_fem);
+    assert_eq!(
+        planned_fem.time_stage.study_kind,
+        fullmag_ir::StudyKindIR::FloquetStability
+    );
+    assert_eq!(planned_fem.time_stage.start_time_s, 4.0e-9);
+    assert_ne!(&planned_fem.time_stage, &source_fem.time_stage);
+    assert!(planned.provenance.notes.iter().any(|note| {
+        note.contains("source_regime=auto_oscillator")
+            && note.contains("goldstone=autonomous_source")
+    }));
+
+    let mut mismatched = analysis.clone();
+    mismatched
+        .energy_terms
+        .push(fullmag_ir::EnergyTermIR::Zeeman {
+            b: [0.01, 0.0, 0.0],
+        });
+    let error = plan_floquet_stability_from_auto_oscillator_source(
+        &mismatched,
+        &source,
+        "orbit-2c",
+        &source_plan,
+        None,
+    )
+    .expect_err("a modified field model must not borrow the source orbit");
+    assert!(error
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("physical snapshot differs")));
+
+    let mut nonzero_q = analysis.clone();
+    if let fullmag_ir::StudyIR::FloquetStability { stability, .. } = &mut nonzero_q.study {
+        stability.modulation_q_grid = vec![[1.0, 0.0, 0.0]];
+    }
+    let error = plan_floquet_stability_from_auto_oscillator_source(
+        &nonzero_q,
+        &source,
+        "orbit-2c",
+        &source_plan,
+        None,
+    )
+    .expect_err("2C Floquet is restricted to Q=0");
+    assert!(error
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("exactly one Q=0")));
+}
+
+#[test]
+fn auto_oscillator_rejects_transverse_cpp_and_sot_envelopes() {
+    let transverse = auto_oscillator_problem(auto_oscillator_cpp([1.0e10, 0.0, -2.0e11]));
+    let error = plan(&transverse).expect_err("CPP source must equal signed J times unit normal");
+    assert!(error.reasons.iter().any(|reason| reason.contains("parallel") || reason.contains("full signed vector")));
+
+    let enveloped = auto_oscillator_problem(auto_oscillator_sot(Some(
+        fullmag_ir::TimeEnvelopeIR::Constant { value: 1.0 },
+    )));
+    let error = plan(&enveloped).expect_err("auto-oscillator SOT must be a stationary signed scalar");
+    assert!(error.reasons.iter().any(|reason| reason.contains("without envelope")));
+}
+
+fn mixed_marker_auto_oscillator_fem_plan(
+    torque_kind: crate::spin_torque::AutoOscillatorTorqueKind,
+) -> fullmag_ir::FemPlanIR {
+    let mut fem = fullmag_ir::FemPlanIR::default();
+    fem.mesh = fullmag_ir::MeshIR {
+        mesh_name: "magnetic-plus-air".to_string(),
+        nodes: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [3.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [3.0, 1.0, 0.0],
+            [3.0, 0.0, 1.0],
+        ],
+        cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3], [4, 5, 6, 7]]),
+        element_markers: vec![1, 0],
+        facets: fullmag_ir::FemFacetConnectivityIR::empty(),
+        boundary_markers: Vec::new(),
+        periodic_boundary_pairs: Vec::new(),
+        periodic_node_pairs: Vec::new(),
+        per_domain_quality: std::collections::HashMap::new(),
+    };
+    let part = |id: &str, role, start: u32| fullmag_ir::FemMeshPartIR {
+        id: id.to_string(),
+        label: id.to_string(),
+        role,
+        object_id: Some(id.to_string()),
+        geometry_id: None,
+        material_id: None,
+        element_selector: fullmag_ir::FemMeshPartSelector::ElementRange { start, count: 1 },
+        boundary_face_selector: fullmag_ir::FemMeshPartSelector::BoundaryFaceRange {
+            start: 0,
+            count: 0,
+        },
+        node_selector: fullmag_ir::FemMeshPartSelector::NodeRange {
+            start: start * 4,
+            count: 4,
+        },
+        boundary_face_indices: Vec::new(),
+        node_indices: Vec::new(),
+        facet_global_ordinals: Vec::new(),
+        bounds_min: None,
+        bounds_max: None,
+        parent_id: None,
+    };
+    fem.mesh_parts = vec![
+        part("strip", fullmag_ir::FemMeshPartRole::MagneticObject, 0),
+        part("air", fullmag_ir::FemMeshPartRole::Air, 1),
+    ];
+    fem.material.damping = 0.02;
+    fem.precision = fullmag_ir::ExecutionPrecision::Double;
+    fem.fe_order = 1;
+
+    let target = Some(fullmag_ir::RegionRefIR {
+        object_id: "strip".to_string(),
+        region_id: None,
+    });
+    let mut contract = fullmag_ir::FemSpinTorquePlanIR {
+        formula_version: match torque_kind {
+            crate::spin_torque::AutoOscillatorTorqueKind::Slonczewski => {
+                "slonczewski.fullmag.v2".to_string()
+            }
+            crate::spin_torque::AutoOscillatorTorqueKind::PrescribedSot => {
+                "prescribed_sot.fullmag.v1".to_string()
+            }
+        },
+        operator_version: None,
+        realization_version: None,
+        target,
+        stack_normal: None,
+        lande_g: None,
+        active_node_mask: Some(vec![true, true, true, true, false, false, false, false]),
+        active_element_mask: None,
+        sot_current_density: None,
+        sot_xi_dl: None,
+        sot_xi_fl: None,
+        sot_sigma: None,
+        sot_thickness: None,
+        sot_envelope: None,
+        sot_drive: None,
+    };
+    match torque_kind {
+        crate::spin_torque::AutoOscillatorTorqueKind::Slonczewski => {
+            contract.realization_version =
+                Some("slonczewski_thin_layer_homogenized.v1".to_string());
+            contract.stack_normal = Some([0.0, 0.0, 1.0]);
+            contract.active_element_mask = Some(vec![true, false]);
+            fem.current_density = Some([0.0, 0.0, -2.0e11]);
+        }
+        crate::spin_torque::AutoOscillatorTorqueKind::PrescribedSot => {
+            contract.sot_current_density = Some(-2.0e11);
+            contract.sot_xi_dl = Some(0.1);
+            contract.sot_xi_fl = Some(0.0);
+            contract.sot_sigma = Some([0.0, 1.0, 0.0]);
+            contract.sot_thickness = Some(1.0e-9);
+            contract.sot_drive = Some(fullmag_ir::PrescribedSotV1DriveIR::SignedScalar {
+                current_density_apm2: -2.0e11,
+                sigma_hat: [0.0, 1.0, 0.0],
+                envelope: None,
+            });
+        }
+    }
+    fem.spin_torque_contract = Some(contract);
+    fem
+}
+
+#[test]
+fn auto_oscillator_rejects_resolved_mechanics_before_native_execution() {
+    let planned = plan(&fem_shared_domain_ir_for_magnetoelastic())
+        .expect("static strain is valid for regular FEM");
+    let BackendPlanIR::Fem(strain) = planned.backend_plan else {
+        panic!("expected FEM plan with prescribed strain");
+    };
+    let kind = crate::spin_torque::AutoOscillatorTorqueKind::Slonczewski;
+    let mut cpp = mixed_marker_auto_oscillator_fem_plan(kind);
+    assert!(validate_resolved_auto_oscillator_plan(&cpp, -2.0e11, kind).is_ok());
+    cpp.mechanics = Some(strain.mechanics.expect("mechanical plan"));
+    assert!(validate_resolved_auto_oscillator_plan(&cpp, -2.0e11, kind)
+        .unwrap_err()
+        .contains("mechanics"));
+    cpp.mechanics = None;
+    cpp.magnetoelastic = Some(strain.magnetoelastic.expect("magnetoelastic plan"));
+    assert!(validate_resolved_auto_oscillator_plan(&cpp, -2.0e11, kind)
+        .unwrap_err()
+        .contains("magnetoelastic"));
+}
+
+#[test]
+fn auto_oscillator_cpp_and_sot_masks_exclude_marker_zero_air() {
+    let cpp = mixed_marker_auto_oscillator_fem_plan(
+        crate::spin_torque::AutoOscillatorTorqueKind::Slonczewski,
+    );
+    assert!(validate_resolved_auto_oscillator_plan(
+        &cpp,
+        -2.0e11,
+        crate::spin_torque::AutoOscillatorTorqueKind::Slonczewski,
+    )
+    .is_ok());
+    assert_eq!(
+        cpp.spin_torque_contract.as_ref().unwrap().active_element_mask,
+        Some(vec![true, false])
+    );
+    assert_eq!(
+        cpp.spin_torque_contract.as_ref().unwrap().active_node_mask,
+        Some(vec![true, true, true, true, false, false, false, false])
+    );
+
+    let mut invalid_cpp = cpp;
+    invalid_cpp
+        .spin_torque_contract
+        .as_mut()
+        .unwrap()
+        .active_element_mask = Some(vec![true, true]);
+    assert!(validate_resolved_auto_oscillator_plan(
+        &invalid_cpp,
+        -2.0e11,
+        crate::spin_torque::AutoOscillatorTorqueKind::Slonczewski,
+    )
+    .unwrap_err()
+    .contains("nonmagnetic element"));
+
+    let sot = mixed_marker_auto_oscillator_fem_plan(
+        crate::spin_torque::AutoOscillatorTorqueKind::PrescribedSot,
+    );
+    assert!(validate_resolved_auto_oscillator_plan(
+        &sot,
+        -2.0e11,
+        crate::spin_torque::AutoOscillatorTorqueKind::PrescribedSot,
+    )
+    .is_ok());
+    assert_eq!(sot.current_density, None);
 }
 
 #[test]

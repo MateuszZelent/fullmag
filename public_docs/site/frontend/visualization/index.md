@@ -9,18 +9,15 @@ owner: fullmag-public-docs
 (public-docs-frontend-visualization-root)=
 # Frontend Visualization
 
-Visualization consumes published geometry, mesh, field, and selection resources across unified 3D,
-2D planar, live chart, and saved-playback views. It distinguishes the authored CAD model, mesh
-preview, current solver mesh, magnetic submesh, airbox, and spatial result fields.
+Choose a view according to the question you want to answer.
 
-For meshing, the critical rule is that a rendered surface is not a topology certificate. The
-viewport may hide internal interfaces, duplicate coincident faces, inverted elements, region-marker
-loss, or unsupported mixed element families. Those facts come from backend reports and quality
-resources.
-
-FDM and FEM use separate domain adapters (`FdmCuboidLayer`, `TopologyMeshLayer` / `MeshPartLayer`)
-while sharing the same `Viewport3DModule`, `FieldMapModule`, `LiveChartsModule`,
-`AnalysisPlotsModule`, and selection model.
+- **3D View** shows the shape, mesh and field directions. A surface can hide
+  inverted elements or missing regions. Check the
+  {doc}`mesh report <../meshing/quality-and-reports>` before solving.
+- **Field Map** shows a section through the sample. Use it to compare
+  layers, read the field at a point or measure a line profile.
+- **Charts** track energy and magnetization as the calculation runs.
+  **Analyze Studio** opens saved tables, spectra and trajectories.
 
 ```{image} /_static/images/ui/viewport-3d-interactive.png
 :alt: Control Room 3D WebGL Viewport showing geometry, vector glyphs, dimension frame, and colorbars

@@ -19,12 +19,14 @@ import type {
   LabRunRecord,
   Mx3TranslateResponse,
   OracleReferenceResponse,
+  PaginatedRunsResponse,
   PipelineRunRecord,
   PlannerCapabilityCell,
   PortalStatusSnapshot,
   ProductArea,
   ProvisionerCheckoutInfo,
   ReconcileAttemptInput,
+  RbacRole,
   ReferenceArtifactInput,
   ReferenceArtifactRecord,
   RegressionMatrixResponse,
@@ -45,6 +47,7 @@ import type {
   ScheduleInput,
   ScheduleOccurrenceRecord,
   ScheduleRecord,
+  SolverExecutionSpec,
   StudyCheckoutTrendsResponse,
   StudyConvergenceResponse,
   StudyResultsComparisonResponse,
@@ -62,6 +65,13 @@ import type {
   WorkerRegistrationRecord,
   WorkerType,
 } from "@testlab/contracts";
+import type { HistorySortKey, SortDirection } from "../model/v2Helpers";
+
+/** The version created by this request can precede the latest version on an idempotent retry. */
+export interface SavedScenario {
+  readonly scenario: ScenarioDetailRecord;
+  readonly version: ScenarioVersionRecord;
+}
 
 export interface RemoteSyncSummaryDto {
   readonly synced_at: string;
@@ -112,6 +122,7 @@ export interface AuthStatusResponse {
   readonly authenticated: boolean;
   readonly user: AuthUserRecord | null;
   readonly actor: string | null;
+  readonly rbac_role?: RbacRole | null;
   readonly is_admin: boolean;
   readonly github_repo: string | null;
   readonly public_origin: string | null;
@@ -281,6 +292,8 @@ export const testlabApi = {
   },
 
   rerunImpactedScenarios(input: {
+    scenario_ids?: readonly string[];
+    expected_head_sha?: string | null;
     ref_name?: string;
     include_never_run?: boolean;
     force_rerun?: boolean;
@@ -341,6 +354,8 @@ export const testlabApi = {
   getScenarioHistory(
     scenarioId: string,
     params?: {
+      sort?: HistorySortKey;
+      direction?: SortDirection;
       branch?: string;
       commit?: string;
       verdict?: string;
@@ -352,6 +367,8 @@ export const testlabApi = {
     },
   ): Promise<ScenarioHistoryResponse> {
     const search = new URLSearchParams();
+    if (params?.sort) search.set("sort", params.sort);
+    if (params?.direction) search.set("direction", params.direction);
     if (params?.branch) search.set("branch", params.branch);
     if (params?.commit) search.set("commit", params.commit);
     if (params?.verdict) search.set("verdict", params.verdict);
@@ -404,21 +421,20 @@ export const testlabApi = {
   async createScenarioDraft(
     input: ScenarioDraftInput,
     idempotencyKey?: string,
-  ): Promise<ScenarioDetailRecord> {
-    const res = await apiRequest<{ scenario: ScenarioDetailRecord }>("/api/scenarios", {
+  ): Promise<SavedScenario> {
+    return apiRequest<SavedScenario>("/api/scenarios", {
       method: "POST",
       headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
       body: JSON.stringify(input),
     });
-    return res.scenario;
   },
 
   async createScenarioVersion(
     scenarioId: string,
     input: Omit<ScenarioDraftInput, "scenario_id">,
     idempotencyKey?: string,
-  ): Promise<ScenarioDetailRecord> {
-    const res = await apiRequest<{ scenario: ScenarioDetailRecord }>(
+  ): Promise<SavedScenario> {
+    return apiRequest<SavedScenario>(
       `/api/scenarios/${encodeURIComponent(scenarioId)}/versions`,
       {
         method: "POST",
@@ -426,15 +442,24 @@ export const testlabApi = {
         body: JSON.stringify(input),
       },
     );
-    return res.scenario;
   },
 
-  async listRuns(params?: { mode?: ScenarioMode }): Promise<LabRunRecord[]> {
-    const search = new URLSearchParams();
+  listRunPage(params: {
+    limit: number;
+    scenarioId?: string;
+    versionId?: string;
+    mode?: ScenarioMode;
+    query?: string;
+    cursor?: string | null;
+    signal?: AbortSignal;
+  }): Promise<PaginatedRunsResponse> {
+    const search = new URLSearchParams({ limit: String(params.limit), view: "summary" });
     if (params?.mode) search.set("mode", params.mode);
-    const qs = search.toString();
-    const res = await apiRequest<{ runs: LabRunRecord[] }>(`/api/runs${qs ? `?${qs}` : ""}`);
-    return res.runs;
+    if (params.query) search.set("q", params.query);
+    if (params.scenarioId) search.set("scenario_id", params.scenarioId);
+    if (params.versionId) search.set("version_id", params.versionId);
+    if (params.cursor) search.set("cursor", params.cursor);
+    return apiRequest(`/api/runs?${search}`, { signal: params.signal });
   },
 
   async enqueueRun(input: {
@@ -443,6 +468,9 @@ export const testlabApi = {
     environment_id?: string;
     requested_profile?: string;
     requested_lane?: ExecutionLane | null;
+    requested_solver_spec?: SolverExecutionSpec | null;
+    sweep_param_name?: string | null;
+    sweep_param_value?: string | null;
     target_ref_kind?: TargetRefKind | null;
     target_ref?: string | null;
     target_node_id?: string | null;
@@ -495,8 +523,8 @@ export const testlabApi = {
     });
   },
 
-  async getRun(labRunId: string): Promise<LabRunRecord> {
-    const res = await apiRequest<{ run: LabRunRecord }>(`/api/runs/${encodeURIComponent(labRunId)}`);
+  async getRun(labRunId: string, signal?: AbortSignal): Promise<LabRunRecord> {
+    const res = await apiRequest<{ run: LabRunRecord }>(`/api/runs/${encodeURIComponent(labRunId)}`, { signal });
     return res.run;
   },
 
@@ -509,10 +537,11 @@ export const testlabApi = {
 
   async listAttemptLogs(
     attemptId: string,
-    options: { stage?: string; afterId?: number; limit?: number } = {},
+    options: { stage?: string; afterId?: number; limit?: number; tailStderr?: boolean } = {},
   ): Promise<AttemptLogEntry[]> {
     const search = new URLSearchParams();
     if (options.stage) search.set("stage", options.stage);
+    if (options.tailStderr) search.set("tail_stderr", "1");
     if (options.afterId) search.set("after_id", String(options.afterId));
     if (options.limit) search.set("limit", String(options.limit));
     const qs = search.toString();

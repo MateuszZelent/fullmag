@@ -9,6 +9,7 @@ import type {
 } from "@testlab/contracts";
 import {
   buildTargetRevisionPayload,
+  targetRevisionIssue,
   createDefaultTargetRevision,
   filterScenariosV2,
   getFreshnessVisualMeta,
@@ -190,6 +191,29 @@ describe("v2Helpers", () => {
     assert.equal(wtPayload.target_commit, "c".repeat(40));
   });
 
+  it("a local worktree never borrows a different station's commit or dirty flag", () => {
+    const local = {
+      checkout_id: "master", label: "Local checkout", path: "/app/main", branch: "master",
+      commit_sha: "a".repeat(40), dirty: false, node_id: null, compose_project: "fullmag-master",
+      is_main: true, running: true, healthy: true, frontend_port: 3197,
+    };
+    const remote = { ...local, node_id: "workstation", dirty: true, commit_sha: "b".repeat(40) };
+    const selection = { ...createDefaultTargetRevision(), kind: "worktree" as const, checkoutId: "master" };
+    const selected = buildTargetRevisionPayload(selection, [remote, local]);
+    assert.equal(selected.target_node_id, null);
+    assert.equal(selected.target_commit, local.commit_sha);
+    assert.equal(selected.target_dirty, false);
+    const external = buildTargetRevisionPayload({ ...selection, nodeId: remote.node_id }, [local, remote]);
+    assert.equal(external.target_node_id, remote.node_id);
+    assert.equal(external.target_commit, remote.commit_sha);
+    assert.equal(external.target_dirty, true);
+    assert.equal(buildTargetRevisionPayload(selection, [remote]).target_commit, null);
+    assert.ok(targetRevisionIssue(selection, [remote]));
+    assert.equal(targetRevisionIssue(selection, [remote, local]), null);
+    assert.ok(targetRevisionIssue({ ...selection, nodeId: "gone" }, [remote, local]));
+    assert.ok(targetRevisionIssue({ ...selection, kind: "branch", refName: " " }, []));
+  });
+
   it("sorts scenario history cleanly by raw UTC timestamps, numeric durations, and verdict rank", () => {
     const items: ScenarioHistoryItem[] = [
       makeHistoryItem({
@@ -224,6 +248,15 @@ describe("v2Helpers", () => {
       sortScenarioHistory(items, "verdict", "asc").map((i) => i.lab_run_id),
       ["run_new", "run_old", "run_mid"],
     );
+  });
+
+  it("searches visible Polish names and metadata without accents or token order constraints", () => {
+    const sc = makeScenario("fdm-1", { title: "Prędkość ściany", goal: "Próba łączona", product_area: "mesh" });
+    const ui = makeScenario("fdm-2", { ...sc, mode: "ui" });
+    for (const q of ["predkosc siatki", "ŁĄCZONA", "jednostkowy   FDM-1", "PROBA ściany"]) {
+      assert.deepEqual(filterScenariosV2([sc, ui], { q, mode: "solver_headless" }), [sc], q);
+    }
+    assert.deepEqual(filterScenariosV2([sc], { q: "próba 2" }), []);
   });
 
   it("classifies freshness badges (urgent red needs_rerun vs amber stale_unrelated) and filters scenarios", () => {

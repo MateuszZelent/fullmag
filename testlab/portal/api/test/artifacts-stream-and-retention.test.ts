@@ -364,9 +364,11 @@ describe("Streaming binary artifacts-stream (<4 MiB buffer), package_sha256 immu
       const oneMiB = Buffer.alloc(1024 * 1024, 0x61); // 'a'
       const oversizeJsonStream = Readable.from(
         (async function* () {
-          for (let i = 0; i < 65; i += 1) {
+          for (let i = 0; i < 64; i += 1) {
             yield oneMiB;
           }
+          // Cross the limit by exactly one byte without racing the server's socket close.
+          yield Buffer.from("!");
         })(),
       );
       const overRes = await fetch(
@@ -383,10 +385,12 @@ describe("Streaming binary artifacts-stream (<4 MiB buffer), package_sha256 immu
             "X-Lease-Generation": String(claim.lease_generation),
             "X-Content-Sha256": "b".repeat(64),
           },
-          body: oversizeJsonStream as unknown as BodyInit,
+          // Bound the rejected request's queue so it cannot inflate the next memory baseline on Node 24.
+          body: Readable.toWeb(oversizeJsonStream, { strategy: { highWaterMark: 1 } }) as unknown as BodyInit,
         },
       );
       assert.equal(overRes.status, 413);
+      assert.equal(((await overRes.json()) as { code: string }).code, "PAYLOAD_TOO_LARGE");
       assert.deepEqual(listAllFilesRecursive(path.join(artifactsDir, "attempts", claim.attempt_id)), []);
       assert.equal(
         listAllFilesRecursive(artifactsDir).filter((f) => f.endsWith(".tmp")).length,
@@ -395,50 +399,72 @@ describe("Streaming binary artifacts-stream (<4 MiB buffer), package_sha256 immu
       );
       assert.equal(store.listAttemptArtifacts(claim.attempt_id).length, 0);
 
-      // 128 MiB binary archive (> 64 MiB text cap, <= 512 MiB binary cap) succeeds with bounded stream buffer RAM!
-      const chunk256k = Buffer.alloc(256 * 1024, 0x5c);
-      const total256kChunks = 512; // 128 MiB
+      // Exercise the real disk client and receiver together. A 128 MiB file is larger than the text limit.
+      const client = new WorkerProtocolClient({
+        baseUrl: base,
+        workerToken: "w-tok-1",
+      });
+      const binPath = path.join(dir, "field_128mb.tar.zst");
+      const size = 128 * 1024 * 1024;
+      writeFileSync(binPath, "");
+      truncateSync(binPath, size);
+      const zeros = Buffer.alloc(256 * 1024);
       const binHash = createHash("sha256");
-      for (let i = 0; i < total256kChunks; i += 1) binHash.update(chunk256k);
-      const binSha = binHash.digest("hex");
-      const baselineArrayBuffers = process.memoryUsage().arrayBuffers;
-      let peakArrayBuffersDelta = 0;
-      const bin128Stream = Readable.from(
-        (async function* () {
-          for (let i = 0; i < total256kChunks; i += 1) {
-            if ((i & 31) === 0) {
-              await new Promise((r) => setImmediate(r));
-              const delta = process.memoryUsage().arrayBuffers - baselineArrayBuffers;
-              if (delta > peakArrayBuffersDelta) {
-                peakArrayBuffersDelta = delta;
-              }
-            }
-            yield chunk256k;
-          }
-        })(),
-      );
-      const bin128Res = await fetch(
-        `${base}/api/workers/attempts/${claim.attempt_id}/artifacts-stream?path=diagnostics/field_128mb.tar.zst&role=worker`,
-        {
-          method: "PUT",
-          // @ts-expect-error Node fetch duplex streaming
-          duplex: "half",
-          headers: {
-            Authorization: "Bearer w-tok-1",
-            "Content-Type": "application/octet-stream",
-            "X-Worker-Id": "solver-1",
-            "X-Lease-Token": claim.lease_token,
-            "X-Lease-Generation": String(claim.lease_generation),
-            "X-Content-Sha256": binSha,
-          },
-          body: bin128Stream as unknown as BodyInit,
-        },
-      );
-      assert.equal(bin128Res.status, 201);
+      for (let offset = 0; offset < size; offset += zeros.length) binHash.update(zeros);
+
+      // Node 24 can still count native backing stores after the first GC turn.
+      // Use the same two turns at baseline and every 8 MiB, without pausing the transfer.
+      const liveBytes = async () => {
+        for (let turn = 0; turn < 2; turn++) {
+          global.gc?.();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        return process.memoryUsage().arrayBuffers;
+      };
+      const baselineArrayBuffers = await liveBytes();
+      const samples: Promise<number>[] = [];
+      const stride = 8 * 1024 * 1024;
+      let received = 0;
+      server.once("request", (req) => {
+        // The server must attach its reader after authentication before we observe data.
+        req.once("resume", () => {
+          req.on("data", (chunk: Buffer) => {
+            received += chunk.length;
+            if (received >= (samples.length + 1) * stride) samples.push(liveBytes());
+          });
+        });
+      });
+      const binary = await client.uploadArtifactStream({
+        attemptId: claim.attempt_id,
+        workerId: "solver-1",
+        leaseToken: claim.lease_token,
+        leaseGeneration: claim.lease_generation,
+        relativePath: "diagnostics/field_128mb.tar.zst",
+        filePath: binPath,
+      });
+      assert.equal(received, size);
+      assert.equal(samples.length, size / stride);
+      assert.equal(binary.size_bytes, size);
+      assert.equal(binary.sha256, binHash.digest("hex"));
+      const peakArrayBuffersDelta = Math.max(...await Promise.all(samples)) - baselineArrayBuffers;
+      console.log(`[artifacts] 128 MiB transfer, ${samples.length} samples, peak live buffer increase: ${peakArrayBuffersDelta} B`);
       assert.ok(
         peakArrayBuffersDelta < 16 * 1024 * 1024,
         `expected bounded streaming ArrayBuffer delta (< 16 MiB for 128 MiB upload), got ${peakArrayBuffersDelta} B`,
       );
+
+      // A declared oversized report is rejected before the Hub consumes the body.
+      await assert.rejects(() => client.uploadArtifactStream({
+        attemptId: claim.attempt_id,
+        workerId: "solver-1",
+        leaseToken: claim.lease_token,
+        leaseGeneration: claim.lease_generation,
+        relativePath: "diagnostics/oversized.json",
+        filePath: binPath,
+        contentType: "application/json",
+      }), (err: unknown) => err instanceof WorkerProtocolError && err.status === 413 &&
+        (err.body as { code?: string })?.code === "PAYLOAD_TOO_LARGE");
+      assert.equal(store.listAttemptArtifacts(claim.attempt_id).length, 1);
 
       // 6. WorkerProtocolClient.uploadArtifactStream uploads from disk file with SHA-256 and role=observer
       const localUploadFile = path.join(dir, "local-trace.zip");
@@ -446,10 +472,6 @@ describe("Streaming binary artifacts-stream (<4 MiB buffer), package_sha256 immu
       writeFileSync(localUploadFile, localBytes);
       const expectedLocalSha = createHash("sha256").update(localBytes).digest("hex");
 
-      const client = new WorkerProtocolClient({
-        baseUrl: base,
-        workerToken: "w-tok-1",
-      });
       const uploadedRec = await client.uploadArtifactStream({
         attemptId: claim.attempt_id,
         leaseToken: claim.lease_token,
@@ -671,6 +693,47 @@ describe("Streaming binary artifacts-stream (<4 MiB buffer), package_sha256 immu
     }
   });
 
+  it("preserves early upload errors and sends the file once when a proxy omits 100 Continue", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-stream-continue-"));
+    const filePath = path.join(dir, "field.bin");
+    const size = 2 * 1024 * 1024;
+    writeFileSync(filePath, "");
+    truncateSync(filePath, size);
+    let rejectedBytes = 0;
+    let acceptedBytes = 0;
+    const server = http.createServer((_req, res) => res.writeHead(400).end());
+    server.on("checkContinue", (req, res) => {
+      if (req.url?.includes("rejected.bin")) {
+        req.on("data", (chunk: Buffer) => { rejectedBytes += chunk.length; });
+        res.writeHead(409, { Connection: "close", "Content-Type": "application/json" });
+        res.end(JSON.stringify({ code: "STALE_LEASE", error: "Expired lease" }));
+        return;
+      }
+      // A proxy can consume the interim response without relaying it.
+      req.on("data", (chunk: Buffer) => { acceptedBytes += chunk.length; });
+      req.on("end", () => {
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ artifact: { size_bytes: acceptedBytes } }));
+      });
+    });
+    try {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const client = new WorkerProtocolClient({ baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
+      const upload = (relativePath: string) => client.uploadArtifactStream({
+        attemptId: "attempt", leaseToken: "test", leaseGeneration: 1, filePath, relativePath,
+      });
+      await assert.rejects(upload("rejected.bin"), (err: unknown) =>
+        err instanceof WorkerProtocolError && err.status === 409 && err.message === "Expired lease");
+      assert.equal(rejectedBytes, 0);
+      assert.equal((await upload("accepted.bin")).size_bytes, size);
+      assert.equal(acceptedBytes, size);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("destroys uploadArtifactStream ReadStream on early HTTP rejection/abort and restricts uploadFile 404 Base64 fallback strictly to ENDPOINT_NOT_FOUND <= 96 MiB", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-stream-fallback-guard-"));
     const smallPath = path.join(dir, "small.json");
@@ -758,7 +821,7 @@ describe("Streaming binary artifacts-stream (<4 MiB buffer), package_sha256 immu
           error: streamRouteCode === "ENDPOINT_NOT_FOUND" ? "Unknown endpoint" : "Attempt not found",
           code: streamRouteCode,
         });
-        // Drain request stream cleanly before replying 404 so client fetch receives the structured 404 JSON body
+        // Drain the request before returning the structured 404 JSON body.
         req.on("data", () => {});
         req.on("end", () => {
           res.writeHead(404, {

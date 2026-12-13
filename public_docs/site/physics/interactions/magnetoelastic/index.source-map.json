@@ -1,7 +1,7 @@
 {
   "document": {
-    "reviewed_revision": "8611d4a8d2a3dc621d78972768f767e5c9398648",
-    "reviewed_at": "2026-12-04",
+    "reviewed_revision": "eba164348cbbba34bd65b6484a5f83444b19bffc",
+    "reviewed_at": "2026-12-12",
     "path": "public_docs/site/physics/interactions/magnetoelastic/index.md",
     "title": "Magnetoelastic interaction",
     "interaction": "magnetoelastic"
@@ -11,25 +11,25 @@
       "solver": "FDM",
       "device": "CPU",
       "status": "validated",
-      "reason": "Bidirectional Virieux/IMEX-z elastodynamics, quasistatic equilibrium, staggered mixed u-p (nu_eff >= 0.499), Barnett/EdH (G9), Nanson shape rotation (G10), 1D-z Floquet/3D Harmonic Balance, and elastic_only verified against G1-G11 and analytical dispersion oracles."
+      "reason": "G1-G12 cover magnetoelasticity and piezoelectric plates/SAW; G13.2-G13.3 cover Schoenberg interfaces and Green-Lagrange static/dynamic mechanics. Piezoelectric spectral_z_thomas_pcg and Green-Lagrange imex_z fail closed."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "validated",
-      "reason": "3.5D ping-pong CUDA Virieux/IMEX-z, cuDSS/GMG quasistatics, staggered mixed u-p cuDSS (G11), Barnett/EdH (G9), Nanson shape rotation (G10), cusolverDnXgeev Floquet, complex cuDSS Harmonic Balance, and elastic_only verified on RTX 4080 SUPER against G1-G11."
+      "reason": "G1-G12 cover magnetoelasticity and piezoelectric plates/SAW; G13.2-G13.3 cover Schoenberg interfaces and Green-Lagrange static/dynamic mechanics on RTX 4080 SUPER. Unsupported solver/kinematics pairs fail closed."
     },
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "validated",
-      "reason": "MFEM SubMesh bidirectional elastodynamics (Generalized-alpha, Central Difference), Taylor-Hood P2/P1 (G11), Barnett/EdH (G9), Nanson shape rotation (G10), PGBB/NCG quasistatics, oneMKL PARDISO, parallel MUMPS inertia, SLEPc EPS_GNHEP, coupled FrequencyResponse, 4-rank MPI G8, and elastic_only verified against G1-G11."
+      "reason": "G1-G13 cover the qualified FEM CPU paths: piezoelectric Gauss/SAW (G12), Taylor-Hood P2/P1 spectral modes, Schoenberg interfaces, Green-Lagrange mechanics, coupled FrequencyResponse, and 4-rank MPI G8."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "validated",
-      "reason": "GpuElasticCudssSolver Frozen-Factor PCG and symmetric indefinite Taylor-Hood P2/P1 (G11), Barnett/EdH (G9), Nanson shape rotation (G10), libCEED PA + Hypre 3.1.0 GPU BoomerAMG, complex cuDSS Block-Ritz and coupled FrequencyResponse, and elastic_only verified on RTX 4080 SUPER against G1-G11."
+      "reason": "G1-G13 cover the qualified FEM GPU paths on RTX 4080 SUPER: piezoelectric Gauss/SAW (G12), Taylor-Hood P2/P1 spectral modes, Schoenberg interfaces, Green-Lagrange mechanics, and coupled FrequencyResponse."
     }
   ],
   "sources": [
@@ -158,6 +158,90 @@
       "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs",
       "symbol": "AdeCfsPmlEngine",
       "responsibility": "Implement displacement-form ADE-CFS-PML, sponge ABL, acoustic drives, and Langevin FDT bath."
+    },
+    {
+      "id": "py-piezo-constitutive",
+      "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
+      "symbol": "piezo_constitutive",
+      "responsibility": "Evaluate engineering-Voigt stress and electric displacement from strain and electric field."
+    },
+    {
+      "id": "py-piezo-enthalpy",
+      "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
+      "symbol": "piezo_enthalpy_density",
+      "responsibility": "Evaluate the SI electric enthalpy density and its constitutive sign convention."
+    },
+    {
+      "id": "py-piezo-material",
+      "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
+      "symbol": "class PiezoelectricMaterial",
+      "responsibility": "Compose elastic and piezoelectric coefficients into supported material presets."
+    },
+    {
+      "id": "py-electric-boundary",
+      "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
+      "symbol": "class ElectricBoundary",
+      "responsibility": "Author electric-potential, open-circuit, floating-electrode, and IDT boundary conditions."
+    },
+    {
+      "id": "py-schoenberg-interface",
+      "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
+      "symbol": "class SchoenbergInterface",
+      "responsibility": "Author linear-slip stiffness and damping between two elastic objects."
+    },
+    {
+      "id": "ir-piezo-module",
+      "path": "crates/fullmag-ir/src/mechanics.rs",
+      "symbol": "ObjectPiezoelectricModuleIR",
+      "responsibility": "Store the object-scoped piezoelectric tensor and dielectric data."
+    },
+    {
+      "id": "ir-electric-bc",
+      "path": "crates/fullmag-ir/src/mechanics.rs",
+      "symbol": "ElectricBoundaryConditionIR",
+      "responsibility": "Store typed electric boundary conditions."
+    },
+    {
+      "id": "ir-schoenberg-interface",
+      "path": "crates/fullmag-ir/src/mechanics.rs",
+      "symbol": "MechanicalInterfaceIR",
+      "responsibility": "Store linear-slip interface properties."
+    },
+    {
+      "id": "ir-elastic-kinematics",
+      "path": "crates/fullmag-ir/src/mechanics.rs",
+      "symbol": "ElasticKinematicsIR",
+      "responsibility": "Select small-strain or Green-Lagrange mechanics."
+    },
+    {
+      "id": "plan-electric-bcs",
+      "path": "crates/fullmag-plan/src/mechanics.rs",
+      "symbol": "resolve_electric_bcs_and_gauge",
+      "responsibility": "Validate electric-boundary ownership, charge neutrality, and gauge constraints."
+    },
+    {
+      "id": "fdm-cpu-piezo",
+      "path": "backends/fdm/cpu/elastodynamics/piezo_cpu.cpp",
+      "symbol": "cpu_hpc_piezo_solve_for_strain",
+      "responsibility": "Solve the FDM piezoelectric potential and couple it to elastic strain."
+    },
+    {
+      "id": "fem-cpu-piezo",
+      "path": "backends/fem/cpu/mfem/mechanics/piezo_operators.cpp",
+      "symbol": "FemPiezoOperators::solve_gauss_given_u",
+      "responsibility": "Solve the FEM piezoelectric Gauss equation and reconstruct electric fields."
+    },
+    {
+      "id": "gate-g12-piezo-saw",
+      "path": "examples/validation/magnetoelastic_g12_piezo_saw.py",
+      "symbol": "run_g12",
+      "responsibility": "Define the piezoelectric plate, SAW, IDT, reciprocity, and SAW-FMR qualification cases."
+    },
+    {
+      "id": "gate-g13-v22-mechanics",
+      "path": "examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py",
+      "symbol": "run_g13",
+      "responsibility": "Define the Taylor-Hood spectral, Schoenberg-interface, and finite-strain qualification cases."
     }
   ],
   "symbols": [
@@ -167,7 +251,17 @@
     { "id": "omega_rot", "latex": "$\\omega_{ij}$", "meaning": "antisymmetric infinitesimal lattice rotation tensor", "si_unit": "$1$" },
     { "id": "theta_rot", "latex": "$\\boldsymbol{\\theta}$", "meaning": "infinitesimal lattice rotation axial vector", "si_unit": "$\\mathrm{rad}$" },
     { "id": "C_V", "latex": "$\\mathbf{C}_V$", "meaning": "$6\\times 6$ Voigt elastic stiffness matrix", "si_unit": "$\\mathrm{Pa}$" },
+    { "id": "C_E_V", "latex": "$\\mathbf{C}^{E}_V$", "meaning": "stiffness at constant electric field", "si_unit": "$\\mathrm{Pa}$" },
     { "id": "C_KM", "latex": "$\\mathbf{C}_{\\mathrm{KM}}$", "meaning": "$6\\times 6$ orthonormal Kelvin–Mandel stiffness matrix", "si_unit": "$\\mathrm{Pa}$" },
+    { "id": "e_V", "latex": "$\\mathbf{e}_V$", "meaning": "$3\\times6$ piezoelectric stress tensor", "si_unit": "$\\mathrm{C\\,m^{-2}}$" },
+    { "id": "epsilon_S", "latex": "$\\boldsymbol{\\epsilon}^{S}$", "meaning": "clamped-strain permittivity tensor", "si_unit": "$\\mathrm{F\\,m^{-1}}$" },
+    { "id": "eps_V", "latex": "$\\boldsymbol{\\varepsilon}_V$", "meaning": "engineering-Voigt strain vector", "si_unit": "$1$" },
+    { "id": "T_V", "latex": "$\\mathbf{T}_V$", "meaning": "engineering-Voigt stress vector", "si_unit": "$\\mathrm{Pa}$" },
+    { "id": "E_piezo", "latex": "$\\mathbf{E}$", "meaning": "electric field", "si_unit": "$\\mathrm{V\\,m^{-1}}$" },
+    { "id": "D_piezo", "latex": "$\\mathbf{D}$", "meaning": "electric displacement", "si_unit": "$\\mathrm{C\\,m^{-2}}$" },
+    { "id": "phi_e", "latex": "$\\phi_e$", "meaning": "electric potential", "si_unit": "$\\mathrm{V}$" },
+    { "id": "rho_free", "latex": "$\\rho_{\\mathrm{free}}$", "meaning": "free charge density", "si_unit": "$\\mathrm{C\\,m^{-3}}$" },
+    { "id": "H_piezo", "latex": "$H$", "meaning": "electric enthalpy density", "si_unit": "$\\mathrm{J\\,m^{-3}}$" },
     { "id": "rho", "latex": "$\\rho$", "meaning": "mass density", "si_unit": "$\\mathrm{kg\\,m^{-3}}$" },
     { "id": "R_rot", "latex": "$\\mathbf{R}$", "meaning": "crystal-to-laboratory proper rotation matrix in $SO(3)$", "si_unit": "$1$" },
     { "id": "M_sigma", "latex": "$\\mathbf{M}_\\sigma$", "meaning": "$6\\times 6$ Bond stress transformation matrix", "si_unit": "$1$" },
@@ -224,7 +318,9 @@
     { "id": "eq-mel-fdt-equipartition", "symbols": ["kBT"], "sources": ["fdm-absorbers-fdt"] },
     { "id": "eq-mel-thomsen-laser-stress", "symbols": ["C_V"], "sources": ["ir-drives-v2", "fdm-absorbers-fdt"] },
     { "id": "eq-mel-kittel-dispersion", "symbols": ["B1_B2", "rho"], "sources": ["ir-coupling-v2"] },
-    { "id": "eq-mel-anticrossing-splitting", "symbols": ["B1_B2", "rho"], "sources": ["ir-coupling-v2"] }
+    { "id": "eq-mel-anticrossing-splitting", "symbols": ["B1_B2", "rho"], "sources": ["ir-coupling-v2"] },
+    { "id": "eq-mel-piezo-constitutive", "symbols": ["C_E_V", "eps_V", "e_V", "T_V", "E_piezo", "D_piezo", "phi_e", "rho_free"], "sources": ["py-piezo-constitutive", "ir-piezo-module", "ir-electric-bc"] },
+    { "id": "eq-mel-piezo-enthalpy", "symbols": ["H_piezo", "eps_V", "C_E_V", "e_V", "E_piezo", "epsilon_S", "T_V", "D_piezo"], "sources": ["py-piezo-enthalpy", "ir-piezo-module"] }
   ],
   "public_api": {
     "parameters": [
@@ -357,6 +453,66 @@
         "meaning": "constitutive magnetoelastic coupling law",
         "backend_support": "Validated across all 4 lanes (FDM/FEM CPU & GPU)",
         "problem_ir": "`energy[].law`"
+      },
+      {
+        "python": "`Piezoelectricity.e_voigt`",
+        "type": "`Sequence[Sequence[float]]`",
+        "default": "required",
+        "si_unit": "`C/m^2`",
+        "validation": "finite 3×6 tensor; engineering-Voigt order `[11,22,33,23,13,12]`",
+        "meaning": "piezoelectric stress tensor",
+        "backend_support": "G12 piezoelectric cases across FDM/FEM CPU/GPU, FP64",
+        "problem_ir": "`piezoelectric_modules[].e_voigt_c_per_m2`"
+      },
+      {
+        "python": "`Piezoelectricity.epsilon_s`",
+        "type": "`Sequence[Sequence[float]] | Sequence[float]`",
+        "default": "exactly one of `epsilon_s` or `epsilon_r` is required",
+        "si_unit": "`F/m`",
+        "validation": "symmetric and strictly positive definite",
+        "meaning": "clamped-strain permittivity tensor",
+        "backend_support": "G12 piezoelectric cases across FDM/FEM CPU/GPU, FP64",
+        "problem_ir": "`piezoelectric_modules[].epsilon_s_upper_f_per_m`"
+      },
+      {
+        "python": "`ElectricBoundary.kind`",
+        "type": "`str`",
+        "default": "required",
+        "si_unit": "`1`",
+        "validation": "grounded, open_circuit, dirichlet_potential, floating_electrode, or idt_voltage_drive",
+        "meaning": "electric boundary condition on a piezoelectric object",
+        "backend_support": "G12 piezoelectric cases across FDM/FEM CPU/GPU, FP64",
+        "problem_ir": "`electric_bcs[].kind`"
+      },
+      {
+        "python": "`Elasticity.kinematics`",
+        "type": "`Literal[small_strain, green_lagrange]`",
+        "default": "`small_strain`",
+        "si_unit": "`1`",
+        "validation": "finite-strain mechanics requires FP64 and supported static/time-domain stages",
+        "meaning": "strain measure used by the elasticity model",
+        "backend_support": "G13.3 across FDM/FEM CPU/GPU for qualified static and time-domain cases",
+        "problem_ir": "`elasticity_modules[].kinematics`"
+      },
+      {
+        "python": "`Elasticity.constitutive_model`",
+        "type": "`Literal[saint_venant_kirchhoff, neo_hookean]`",
+        "default": "`saint_venant_kirchhoff`",
+        "si_unit": "`1`",
+        "validation": "Neo-Hookean requires green_lagrange kinematics and isotropic stiffness",
+        "meaning": "finite-strain stress law",
+        "backend_support": "G13.3 across FDM/FEM CPU/GPU for qualified static and time-domain cases",
+        "problem_ir": "`elasticity_modules[].constitutive_model`"
+      },
+      {
+        "python": "`SchoenbergInterface.k_n`, `k_t1`, `k_t2`",
+        "type": "`float`",
+        "default": "required",
+        "si_unit": "`N/m^3`",
+        "validation": "strictly positive; interface must have shared contact faces",
+        "meaning": "normal and tangential linear-slip stiffnesses",
+        "backend_support": "G13.2 across FDM/FEM CPU/GPU",
+        "problem_ir": "`mechanical_interfaces[].k_n`, `k_t1`, `k_t2`"
       }
     ]
   }

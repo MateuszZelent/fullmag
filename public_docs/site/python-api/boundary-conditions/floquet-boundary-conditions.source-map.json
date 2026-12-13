@@ -14,7 +14,7 @@
       "solver": "FEM",
       "device": "GPU",
       "status": "partial",
-      "reason": "Floquet/Bloch constraint sets and single-k / guarded GPU cuDSS shift-invert paths supported on qualified FEM GPU lanes"
+      "reason": "The FEM GPU modal planner admits single-vector or KPath sampling for supported cuDSS Floquet requests."
     },
     {
       "solver": "FDM",

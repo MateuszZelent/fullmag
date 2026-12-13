@@ -12,8 +12,10 @@ import type {
   TestSuiteRecord,
 } from "@testlab/contracts";
 import { testlabApi, type RemoteStatusResponse } from "../api/client";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import {
   buildTargetRevisionPayload,
+  targetRevisionIssue,
   formatUtcDateTime,
   shortSha,
   testLevelLabel,
@@ -41,6 +43,7 @@ export interface SuitesPipelinesViewProps {
   readonly onRefresh: () => void;
   readonly onOpenRun: (labRunId: string) => void;
   readonly onNotice: (msg: string) => void;
+  readonly onError: (msg: string) => void;
 }
 
 interface DraftStageRow {
@@ -52,6 +55,7 @@ interface DraftStageRow {
 }
 
 export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
+  const readOnly = usePortalReadOnly();
   const [suiteName, setSuiteName] = useState("");
   const [suiteDesc, setSuiteDesc] = useState("");
   const [selectedScenarioIds, setSelectedScenarioIds] = useState<string[]>([]);
@@ -83,7 +87,7 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
       props.onNotice(`Utworzono zestaw '${created.name}' (${created.scenario_ids.length} scenariuszy).`);
       props.onRefresh();
     } catch (err) {
-      props.onNotice(err instanceof Error ? `Błąd tworzenia zestawu: ${err.message}` : "Błąd zestawu.");
+      props.onError(err instanceof Error ? `Błąd tworzenia zestawu: ${err.message}` : "Błąd zestawu.");
     } finally {
       setBusy(false);
     }
@@ -92,6 +96,8 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
   const handleRunSuite = async (suite: TestSuiteRecord) => {
     setBusy(true);
     try {
+      const issue = targetRevisionIssue(props.targetRevision, props.checkouts);
+      if (issue) return props.onError(issue);
       const revPayload = buildTargetRevisionPayload(props.targetRevision, props.checkouts);
       const res = await testlabApi.runSuite(suite.suite_id, {
         environment_id: props.selectedEnvId || null,
@@ -106,7 +112,7 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
       props.onRefresh();
       if (res.runs[0]) props.onOpenRun(res.runs[0].lab_run_id);
     } catch (err) {
-      props.onNotice(err instanceof Error ? `Błąd uruchomienia zestawu: ${err.message}` : "Błąd.");
+      props.onError(err instanceof Error ? `Błąd uruchomienia zestawu: ${err.message}` : "Błąd.");
     } finally {
       setBusy(false);
     }
@@ -146,7 +152,7 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
       props.onNotice(`Utworzono pipeline '${created.name}' (${created.stages.length} etapów).`);
       props.onRefresh();
     } catch (err) {
-      props.onNotice(err instanceof Error ? `Błąd pipeline'u: ${err.message}` : "Błąd.");
+      props.onError(err instanceof Error ? `Błąd pipeline'u: ${err.message}` : "Błąd.");
     } finally {
       setBusy(false);
     }
@@ -155,6 +161,8 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
   const handleRunPipeline = async (pipe: TestPipelineRecord) => {
     setBusy(true);
     try {
+      const issue = targetRevisionIssue(props.targetRevision, props.checkouts);
+      if (issue) return props.onError(issue);
       const revPayload = buildTargetRevisionPayload(props.targetRevision, props.checkouts);
       const res = await testlabApi.startPipelineRun(pipe.pipeline_id, {
         environment_id: props.selectedEnvId || null,
@@ -172,7 +180,7 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
       props.onRefresh();
       if (res.pipeline_run.run_ids[0]) props.onOpenRun(res.pipeline_run.run_ids[0]);
     } catch (err) {
-      props.onNotice(err instanceof Error ? `Błąd startu pipeline'u: ${err.message}` : "Błąd.");
+      props.onError(err instanceof Error ? `Błąd startu pipeline'u: ${err.message}` : "Błąd.");
     } finally {
       setBusy(false);
     }
@@ -210,70 +218,74 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
           <div>
             <h2 className="tl-surface-card__title">Zestawy testów (Smoke / Regresja / Brama PR)</h2>
             <p className="tl-surface-card__subtitle">
-              Łącz scenariusze z katalogu (jednostkowe, kontraktowe, fizyczne, UI) w kampanie z zamrożonym składem.
+              {readOnly ? "Zestawy grupują scenariusze w kampanie o stałym składzie." :
+                "Łącz scenariusze z katalogu (jednostkowe, kontraktowe, fizyczne, UI) w kampanie z zamrożonym składem."}
             </p>
           </div>
         </div>
 
-        <div className="tl-form-grid" style={{ marginBottom: 10 }}>
-          <div>
-            <label className="tl-label">Nazwa zestawu</label>
-            <input
-              className="tl-input"
-              placeholder="np. Smoke Fullmag (Kontrakty + UI + FDM)"
-              value={suiteName}
-              onChange={(e) => setSuiteName(e.target.value)}
-            />
+        {!readOnly && <>
+          <div className="tl-form-grid" style={{ marginBottom: 10 }}>
+            <div>
+              <label htmlFor="suite-name" className="tl-label">Nazwa zestawu</label>
+              <input id="suite-name"
+                className="tl-input"
+                placeholder="np. Smoke Fullmag (Kontrakty + UI + FDM)"
+                value={suiteName}
+                onChange={(e) => setSuiteName(e.target.value)}
+              />
+            </div>
+            <div>
+              <label htmlFor="suite-desc" className="tl-label">Opis</label>
+              <input id="suite-desc"
+                className="tl-input"
+                placeholder="Zakres zestawu"
+                value={suiteDesc}
+                onChange={(e) => setSuiteDesc(e.target.value)}
+              />
+            </div>
           </div>
-          <div>
-            <label className="tl-label">Opis</label>
-            <input
-              className="tl-input"
-              placeholder="Zakres zestawu"
-              value={suiteDesc}
-              onChange={(e) => setSuiteDesc(e.target.value)}
-            />
+
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
+            {props.scenarios.map((s) => {
+              const active = selectedScenarioIds.includes(s.scenario_id);
+              return (
+                <button
+                  key={s.scenario_id}
+                  type="button"
+                  className={`tl-pill ${active ? "tl-pill--ui" : ""}`}
+                  style={{ cursor: "pointer" }}
+                  aria-pressed={active}
+                  onClick={() => toggleScenario(s.scenario_id)}
+                >
+                  {active ? "✓ " : "+ "}
+                  {s.scenario_id} ({testLevelLabel(s.test_level)})
+                </button>
+              );
+            })}
           </div>
-        </div>
 
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
-          {props.scenarios.map((s) => {
-            const active = selectedScenarioIds.includes(s.scenario_id);
-            return (
-              <button
-                key={s.scenario_id}
-                type="button"
-                className={`tl-pill ${active ? "tl-pill--ui" : ""}`}
-                style={{ cursor: "pointer" }}
-                onClick={() => toggleScenario(s.scenario_id)}
-              >
-                {active ? "✓ " : "+ "}
-                {s.scenario_id} ({testLevelLabel(s.test_level)})
-              </button>
-            );
-          })}
-        </div>
-
-        <button
-          type="button"
-          className="fm-button fm-button--primary"
-          style={{ paddingInline: 12, marginBottom: 14 }}
-          disabled={busy || !suiteName.trim() || selectedScenarioIds.length === 0}
-          onClick={() => void handleCreateSuite()}
-        >
-          <Plus size={13} aria-hidden="true" />
-          <span>Zapisz zestaw ({selectedScenarioIds.length})</span>
-        </button>
+          <button
+            type="button"
+            className="fm-button fm-button--primary"
+            style={{ paddingInline: 12, marginBottom: 14 }}
+            disabled={busy || !suiteName.trim() || selectedScenarioIds.length === 0}
+            onClick={() => void handleCreateSuite()}
+          >
+            <Plus size={13} aria-hidden="true" />
+            <span>Zapisz zestaw ({selectedScenarioIds.length})</span>
+          </button>
+        </>}
 
         {props.suites.length > 0 ? (
-          <div className="tl-table-wrap" style={{ marginBottom: 14 }}>
+          <div className="tl-table-wrap tl-resources-table" tabIndex={0} role="region" aria-label="Zestawy testów" style={{ marginBottom: 14 }}>
             <table className="tl-table">
               <thead>
                 <tr>
                   <th scope="col">Zestaw</th>
                   <th scope="col">Wersja</th>
                   <th scope="col">Scenariusze</th>
-                  <th scope="col">Akcja</th>
+                  {!readOnly && <th scope="col">Akcja</th>}
                 </tr>
               </thead>
               <tbody>
@@ -287,7 +299,7 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
                     <td style={{ fontFamily: "var(--fm-font-mono)", fontSize: 11 }}>
                       {suite.scenario_ids.join(", ")}
                     </td>
-                    <td>
+                    {!readOnly && <td>
                       <button
                         type="button"
                         className="fm-button fm-button--secondary"
@@ -298,18 +310,18 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
                         <Play size={11} aria-hidden="true" />
                         <span>Uruchom zestaw</span>
                       </button>
-                    </td>
+                    </td>}
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-        ) : null}
+        ) : readOnly && <p className="tl-surface-card__subtitle">Brak zapisanych zestawów.</p>}
 
         {props.suiteRuns.length > 0 ? (
           <>
             <h4 className="tl-section-kicker">Wykonania zestawów ({props.suiteRuns.length})</h4>
-            <div className="tl-table-wrap">
+            <div className="tl-table-wrap tl-resources-table" tabIndex={0} role="region" aria-label="Uruchomienia zestawów">
               <table className="tl-table" data-testid="suite-runs-table">
                 <thead>
                   <tr>
@@ -373,118 +385,120 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
           </div>
         </div>
 
-        <div className="tl-field" style={{ maxWidth: 420, marginBottom: 10 }}>
-          <label className="tl-label">Nazwa pipeline’u</label>
-          <input
-            className="tl-input"
-            placeholder="np. Brama wydaniowa master (Unit → UI → Fizyka)"
-            value={pipeName}
-            onChange={(e) => setPipeName(e.target.value)}
-          />
-        </div>
+        {!readOnly && <>
+          <div className="tl-field" style={{ maxWidth: 420, marginBottom: 10 }}>
+            <label htmlFor="pipeline-name" className="tl-label">Nazwa pipeline’u</label>
+            <input id="pipeline-name"
+              className="tl-input"
+              placeholder="np. Brama wydaniowa master (Unit → UI → Fizyka)"
+              value={pipeName}
+              onChange={(e) => setPipeName(e.target.value)}
+            />
+          </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 10 }}>
-          {stageRows.map((row, idx) => (
-            <div key={row.id} className="tl-pipeline-stage-draft-row">
-              <span className="tl-pill tl-pill--mono">Etap {idx + 1}</span>
-              <input
-                className="tl-input"
-                style={{ flex: "1 1 180px" }}
-                aria-label={`Nazwa etapu ${idx + 1}`}
-                value={row.name}
-                onChange={(e) =>
-                  setStageRows((prev) =>
-                    prev.map((r, i) => (i === idx ? { ...r, name: e.target.value } : r)),
-                  )
-                }
-              />
-              <select
-                className="tl-select"
-                style={{ flex: "1 1 200px" }}
-                aria-label={`Zestaw dla etapu ${idx + 1}`}
-                value={row.suiteId}
-                onChange={(e) =>
-                  setStageRows((prev) =>
-                    prev.map((r, i) => (i === idx ? { ...r, suiteId: e.target.value } : r)),
-                  )
-                }
-              >
-                <option value="">Wybierz zestaw…</option>
-                {props.suites.map((s) => (
-                  <option key={s.suite_id} value={s.suite_id}>{s.name}</option>
-                ))}
-              </select>
-              {idx > 0 ? (
-                <label className="tl-inline-checkbox">
-                  <input
-                    type="checkbox"
-                    checked={row.dependsOnPrev}
-                    onChange={(e) =>
-                      setStageRows((prev) =>
-                        prev.map((r, i) => (i === idx ? { ...r, dependsOnPrev: e.target.checked } : r)),
-                      )
-                    }
-                  />
-                  <span>Po etapie {idx}</span>
-                </label>
-              ) : null}
-              <label className="tl-inline-checkbox">
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 10 }}>
+            {stageRows.map((row, idx) => (
+              <div key={row.id} className="tl-pipeline-stage-draft-row">
+                <span className="tl-pill tl-pill--mono">Etap {idx + 1}</span>
                 <input
-                  type="checkbox"
-                  checked={row.required}
+                  className="tl-input"
+                  style={{ flex: "1 1 180px" }}
+                  aria-label={`Nazwa etapu ${idx + 1}`}
+                  value={row.name}
                   onChange={(e) =>
                     setStageRows((prev) =>
-                      prev.map((r, i) => (i === idx ? { ...r, required: e.target.checked } : r)),
+                      prev.map((r, i) => (i === idx ? { ...r, name: e.target.value } : r)),
                     )
                   }
                 />
-                <span>Wymagany</span>
-              </label>
-              {stageRows.length > 1 ? (
-                <button
-                  type="button"
-                  className="fm-button fm-button--ghost"
-                  style={{ minHeight: 28, paddingInline: 6 }}
-                  aria-label={`Usuń etap ${idx + 1}`}
-                  onClick={() => setStageRows((prev) => prev.filter((_, i) => i !== idx))}
+                <select
+                  className="tl-select"
+                  style={{ flex: "1 1 200px" }}
+                  aria-label={`Zestaw dla etapu ${idx + 1}`}
+                  value={row.suiteId}
+                  onChange={(e) =>
+                    setStageRows((prev) =>
+                      prev.map((r, i) => (i === idx ? { ...r, suiteId: e.target.value } : r)),
+                    )
+                  }
                 >
-                  <Trash2 size={13} aria-hidden="true" />
-                </button>
-              ) : null}
-            </div>
-          ))}
-        </div>
+                  <option value="">Wybierz zestaw…</option>
+                  {props.suites.map((s) => (
+                    <option key={s.suite_id} value={s.suite_id}>{s.name}</option>
+                  ))}
+                </select>
+                {idx > 0 ? (
+                  <label className="tl-inline-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={row.dependsOnPrev}
+                      onChange={(e) =>
+                        setStageRows((prev) =>
+                          prev.map((r, i) => (i === idx ? { ...r, dependsOnPrev: e.target.checked } : r)),
+                        )
+                      }
+                    />
+                    <span>Po etapie {idx}</span>
+                  </label>
+                ) : null}
+                <label className="tl-inline-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={row.required}
+                    onChange={(e) =>
+                      setStageRows((prev) =>
+                        prev.map((r, i) => (i === idx ? { ...r, required: e.target.checked } : r)),
+                      )
+                    }
+                  />
+                  <span>Wymagany</span>
+                </label>
+                {stageRows.length > 1 ? (
+                  <button
+                    type="button"
+                    className="fm-button fm-button--ghost"
+                    style={{ minHeight: 28, paddingInline: 6 }}
+                    aria-label={`Usuń etap ${idx + 1}`}
+                    onClick={() => setStageRows((prev) => prev.filter((_, i) => i !== idx))}
+                  >
+                    <Trash2 size={13} aria-hidden="true" />
+                  </button>
+                ) : null}
+              </div>
+            ))}
+          </div>
 
-        <div className="tl-card-actions-row" style={{ marginBottom: 14 }}>
-          <button
-            type="button"
-            className="fm-button fm-button--secondary"
-            style={{ paddingInline: 10, fontSize: 12 }}
-            onClick={handleAddStageRow}
-          >
-            <Plus size={13} aria-hidden="true" />
-            <span>Dodaj kolejny etap</span>
-          </button>
-          <button
-            type="button"
-            className="fm-button fm-button--primary"
-            style={{ paddingInline: 12 }}
-            disabled={busy || !pipeName.trim() || !stageRows.some((s) => s.suiteId)}
-            onClick={() => void handleCreatePipeline()}
-          >
-            <GitMerge size={13} aria-hidden="true" />
-            <span>Zapisz pipeline</span>
-          </button>
-        </div>
+          <div className="tl-card-actions-row" style={{ marginBottom: 14 }}>
+            <button
+              type="button"
+              className="fm-button fm-button--secondary"
+              style={{ paddingInline: 10, fontSize: 12 }}
+              onClick={handleAddStageRow}
+            >
+              <Plus size={13} aria-hidden="true" />
+              <span>Dodaj kolejny etap</span>
+            </button>
+            <button
+              type="button"
+              className="fm-button fm-button--primary"
+              style={{ paddingInline: 12 }}
+              disabled={busy || !pipeName.trim() || !stageRows.some((s) => s.suiteId)}
+              onClick={() => void handleCreatePipeline()}
+            >
+              <GitMerge size={13} aria-hidden="true" />
+              <span>Zapisz pipeline</span>
+            </button>
+          </div>
+        </>}
 
         {props.pipelines.length > 0 ? (
-          <div className="tl-table-wrap" style={{ marginBottom: 14 }}>
+          <div className="tl-table-wrap tl-resources-table" tabIndex={0} role="region" aria-label="Potoki testowe" style={{ marginBottom: 14 }}>
             <table className="tl-table">
               <thead>
                 <tr>
                   <th scope="col">Pipeline</th>
                   <th scope="col">Etapy</th>
-                  <th scope="col">Akcja</th>
+                  {!readOnly && <th scope="col">Akcja</th>}
                 </tr>
               </thead>
               <tbody>
@@ -501,7 +515,7 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
                         )
                         .join(" → ")}
                     </td>
-                    <td>
+                    {!readOnly && <td>
                       <button
                         type="button"
                         className="fm-button fm-button--primary"
@@ -512,18 +526,18 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
                         <Play size={11} aria-hidden="true" />
                         <span>Uruchom</span>
                       </button>
-                    </td>
+                    </td>}
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-        ) : null}
+        ) : readOnly && <p className="tl-surface-card__subtitle">Brak zapisanych potoków.</p>}
 
         {props.pipelineRuns.length > 0 ? (
           <>
             <h4 className="tl-section-kicker">Wykonania pipeline’ów ({props.pipelineRuns.length})</h4>
-            <div className="tl-table-wrap">
+            <div className="tl-table-wrap tl-resources-table" tabIndex={0} role="region" aria-label="Uruchomienia potoków">
               <table className="tl-table">
                 <thead>
                   <tr>

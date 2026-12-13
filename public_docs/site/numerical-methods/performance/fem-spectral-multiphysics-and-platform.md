@@ -12,19 +12,16 @@ owner: fullmag-public-docs
 (perf-fem-spectral-problem-statement)=
 ## Scope and purpose
 
-This page documents FullMag's computational optimizations for frequency-domain spectral solvers
-(modal eigenmodes and driven linear susceptibility), coupled finite-element multiphysics solvers
-(Oersted fields, ohmic charge, drift-diffusion `M1`/`M2` spin transport, and conservative `OE-T0`
-saddle-point systems), and cross-cutting runtime, meshing, storage, and live-visualization
-subsystems. Canonical method definitions live in {doc}`../eigensolvers/index`,
-{doc}`../frequency-domain/index`, and {doc}`../meshing/index`.
+This page covers FEM eigenmodes, driven response, coupled transport and Oersted solvers, plus shared
+runtime and meshing work. It focuses on implementation and performance evidence. Method definitions
+are in {doc}`../eigensolvers/index`, {doc}`../frequency-domain/index` and {doc}`../meshing/index`.
 
 Five optimization groups are covered:
 
-1. **Exact augmented $(q,\phi)$ sparse shift-invert via MUMPS/METIS + right-preconditioned FGMRES**
-   and **SLEPc Krylov subspace (`ncv`) sizing** on `FEM CPU`, plus **guarded GPU cuDSS modal
-   shifts** (open-airbox `K0` and single-`k` Floquet with exact-shift inertia caching and lifted
-   GPU QR).
+1. **FEM CPU modal solves** use augmented sparse shift-invert with MUMPS/METIS, right-preconditioned
+   FGMRES and tuned SLEPc subspaces. **FEM GPU** has a qualified open-airbox `K0` path. The
+   GPU Floquet solver accepts individual wave vectors and paths for
+   the settings described below.
 2. **Factor-once 2x2 block-prescaled, Ruiz-equilibrated GPU cuDSS driven frequency response**
    (`FrequencyResponseSolverPolicy`), reusing symbolic analysis once across an entire frequency
    sweep while independently certifying unscaled $(r_q, r_\phi)$ residuals.
@@ -163,10 +160,12 @@ hand off cleanly to CPU `long double` Duffy quadrature.
 (perf-fem-spectral-assumptions-and-validity)=
 ## Assumptions and validity
 
-- **GPU Floquet eigensolve scope:** Guarded GPU cuDSS Floquet modal shifts currently admit single
-  signed Bloch vectors (`KSamplingIR::Single` with `KPoint` and `magnetostatic_bc="floquet_airbox"`,
-  `operator="full_2x2"`, `damping_policy="ignore"`); multi-point `KPath` requests are rejected by
-  this narrow GPU slice and run on CPU (or via the multi-process pool).
+- **GPU Floquet eigensolves** require strict FP64 FEM, P1 elements,
+  paired periodic faces, dynamic airbox demagnetization and
+  `operator="full_2x2"`. With `magnetostatic_bc="floquet_airbox"`,
+  pass a single nonzero vector or a `KPath` containing a nonzero vector.
+  Choose a positive target frequency or a frequency window.
+
 - **Adaptive dispersion process pool:** Multi-process k-point parallelism (`EigenKProcessPool`,
   `AdaptiveAdmission`) is implemented in source to bypass the process-global PETSc/SLEPc mutex,
   but end-to-end multi-run wall-time speedup and parity qualification are **not verified**.
@@ -291,7 +290,7 @@ visible layers, and deferring heavy hover picks until the pointer settles.
   independently certified `max_magnetic_relative_residual_l2` /
   `max_poisson_relative_residual_l2`).
 - **Validation errors:** Negative/missing `target_frequency` under `target="nearest"`, invalid
-  `solver_method` tokens, `KSamplingIR::Path` on the narrow single-`k` GPU Floquet slice, and
+  `solver_method` tokens, missing periodic face pairs for Floquet sampling and
   invalid VRAM caps raise explicit validation errors prior to solve.
 - **Unsupported combinations:** Exceeding `M_budget` under GPU modal cuDSS fails closed with
   `cudss_peak_memory_budget_exceeded` (never falling back to CPU); explicit `gpu_sparse_direct`
@@ -304,7 +303,7 @@ visible layers, and deferring heavy hover picks until the pointer settles.
 | Solver | Device | Status | Realization |
 |---|---|---|---|
 | `FEM` | `CPU` | implemented | Augmented $(q,\phi)$ MUMPS/METIS + FGMRES shift-invert, SLEPc `ncv` sizing, Wave 2 3-tier sparse multiphysics (`MUMPS`/`HYPRE`/`MFEM`) with saddle equilibration, 0-ULP parallel `OE-F1` + fused `ProjectField`, `CompactMarkerMap`, and adaptive dispersion pool. |
-| `FEM` | `GPU` | implemented | Guarded GPU cuDSS modal shifts (open-airbox `K0` & single-`k` Floquet), factor-once 2x2-prescaled Ruiz cuDSS driven response, opt-in `cuda_cudss_lu` multiphysics (`OE-F2`/charge/`M1`/`M2`), and opt-in 106-bit `DoubleDouble` CUDA `OE-F1` far-field. |
+| `FEM` | `GPU` | partial | Open-airbox resonances, Floquet modes at individual points or along a path, direct driven response and selected coupled solvers. Check each solver's boundary conditions. |
 | `FDM` | `CPU` | implemented | Shared platform runtime optimizations: batched `ZarrFieldMetadataBatch` autosave, streaming `hash_regular_file_snapshot`, `FMDS` slices, and frequency-domain cotree-tree `FIT` antenna reference. |
 | `FDM` | `GPU` | implemented | Shared platform runtime optimizations plus off-main-thread live FDM viewport color workers, topology reuse, and visible-layer scoped field fetches. |
 
@@ -379,8 +378,10 @@ marker/autosave/hashing systems in `backends/fem/core/fem_marker_map.hpp`,
 
 - **Adaptive dispersion process pool:** Implemented in source (`EigenKProcessPool`) but multi-run
   speedup and parity benchmarks are **not verified**.
-- **GPU Floquet dispersion:** Multi-`k` path sweeps (`KPath`) are not yet admitted by the single-`k`
-  GPU Floquet cuDSS path.
+- **GPU Floquet dispersion.** The {doc}`reported five-point sweep </validation/qualification-status>`
+  used a specific periodic cell on an RTX 4080 SUPER. It does not establish
+  CPU–GPU agreement across different meshes and frequency windows.
+
 - **Main magnetic `FEM CPU` parallelism:** The main magnetic `FEM CPU` time/relaxation lane
   continues to run on `MPI_COMM_SELF` with legacy sparse CSR assembly rather than distributed
   `ParMesh` MPI, OpenMP, or libCEED partial assembly.

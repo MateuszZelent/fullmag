@@ -75,7 +75,7 @@ Nowe i rozszerzone trasy API v2 (wszystkie w OpenAPI v2, bez bezpośredniego `fe
 ### 6. Zniesienie twardych barier 1-GPU w runtime (z zachowaniem uczciwego statusu toolchaina)
 
 - `docker/all-in-one/entrypoint.py`, `crates/fullmag-runtime-control/src/compute_node_probe.rs`, `crates/fullmag-api/src/runtime_service_main.rs` oraz `crates/fullmag-runner/src/types.rs` (`FemGpuMinimizerExecutionReceipt`) znoszą twarde ograniczenie `count == 1` / `device_ordinal == 0`, umożliwiając równoczesną ekspozycję i wybór wielu zgodnych kart GPU (np. 2× RTX 2080 Ti `sm_75` lub buildy wieloarchitekturowe).
-- Obraz zależności `docker/fem-gpu/Dockerfile` (libCEED single-arch) pozostaje niezmieniony w tym wdrożeniu, aby nie unieważniać 16 GiB cache toolchaina; heterogeniczne hosty zbudowane z pojedynczym `FULLMAG_DEV_CUDA_ARCHITECTURES=86-real` jawnie i uczciwie oznaczają karty innej architektury jako `incompatible_architecture` do czasu osobnej zmiany wieloarchitekturowego obrazu libCEED.
+- Obraz zależności `docker/fem-gpu/Dockerfile` (libCEED, HYPRE, MFEM, PETSc) oraz launcher DEV (`scripts/docker_build_control.py`, `docker/all-in-one/backend_dev.py`) wspierają zarówno pojedynczy cel rzeczywisty (`86-real`), jak i kanoniczną, średnikową listę celów rzeczywistych dla hostów heterogenicznych (np. `75-real;86-real` automatycznie wyznaczoną jako unia wykrytych architektur hosta). Gdy operator jawnie zawęzi build DEV do podzbioru architektur (np. `FULLMAG_DEV_CUDA_ARCHITECTURES=86-real`), karty spoza tej listy nadal pozostają jawnie i uczciwie oznaczone jako `incompatible_architecture`.
 
 ## Konsekwencje
 

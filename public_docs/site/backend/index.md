@@ -9,19 +9,18 @@ owner: fullmag-public-docs
 (public-docs-backend-root)=
 # Backend
 
-The Backend branch owns physical equations, numerical realization, data flow, runtime contracts, and
-scientific evidence. It answers **what FullMag executes**, not how a UI widget is arranged or which
-Python spelling a user types.
+Start with the quantity you want to understand.
 
-The branch is divided into:
+- {doc}`../physics/index` gives the equations, signs and SI units.
+- {doc}`../numerical-methods/meshing/index` explains how geometry becomes
+  a grid or a finite-element mesh.
+- {doc}`../numerical-methods/index` covers integration, relaxation,
+  magnetostatics and spectral calculations.
+- {doc}`../architecture/index` follows a model from Python or Control Room
+  to a solver and saved results.
 
-- architecture, capability planning, runtime transport, and provenance boundaries;
-- physics foundations and canonical interaction definitions;
-- meshing and spatial discretization (FDM grids and conforming FEM shared-domain / `pure_prism_p2` meshes);
-- numerical solvers, stage algorithms, and {ref}`computational optimizations and hardware acceleration <numerical-methods-performance>`.
-
-Python authoring is documented separately under {doc}`../python-api/index`; Control Room behavior
-under {doc}`../frontend/index`.
+For an example, follow the {doc}`FEM eigensolve tutorial <../tutorials/eigensolve>`.
+For timings and memory use, see {ref}`numerical-methods-performance`.
 
 ```{toctree}
 :maxdepth: 4

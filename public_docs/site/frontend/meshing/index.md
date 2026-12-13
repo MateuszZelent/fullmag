@@ -9,19 +9,17 @@ owner: fullmag-public-docs
 (public-docs-frontend-meshing-root)=
 # Meshing UI
 
-Meshing controls are split by selected semantic owner rather than placed in one monolithic dialog.
+Select **Mesh** for model-wide settings. For FEM, you can then refine
+an object, a region or the air around it.
 
-| Selection | Canonical panel | Writable lane |
-|---|---|---|
-| study mesh root (`Discretization & Mesh`) | `MeshRootInspectorSpecPanel` | FEM (global defaults) and FDM (grid sizing, Z-stack mode, FFT snap, build) |
-| magnetic object | `ObjectMeshInspectorSpecPanel` | FEM |
-| universe / airbox | `AirboxMeshParametersInspectorSpecPanel` | FEM; geometry-only subset for FDM |
-| object-owned region | `ObjectRegionMeshInspectorPanel` | FEM |
-| FDM grid, layer, or cell node | `FdmGridInspectorSpecPanel`, `FdmGridLayerInspectorSpecPanel`, `FdmCellInspectorSpecPanel` | read-only evidence |
-| realized mesh | `MeshQualityInspectorSpecPanel`, `MeshBuildsInspectorSpecPanel` | read-only evidence |
-
-The following pages document each panel, its exact transaction boundary, and its mapping to backend
-resources and Python.
+| Selection | What you can do |
+|---|---|
+| **Discretization & Mesh** | Set FEM defaults or define and build the FDM grid. |
+| **Object → Mesh** | Set local FEM element sizes, order and thin-film layers. |
+| **Airbox** | Set the domain size and, for FEM, the exterior mesh. |
+| **Region → Mesh** | Refine part of an object in FEM. |
+| **FDM grid**, layer or cell | Inspect the cells, masks and material regions. |
+| **Quality** and **Builds** | Check what the mesher produced and which revision it used. |
 
 ```{image} /_static/images/ui/viewport-3d-fem-mesh-airbox.png
 :alt: 3D Viewport rendering FEM object geometry framed inside the exterior airbox wireframe with orientation cube and HSL legend

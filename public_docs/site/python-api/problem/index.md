@@ -9,12 +9,13 @@ owner: fullmag-public-docs
 (public-docs-python-api-problem-root)=
 # Problem
 
-The Problem family describes problem-level authoring: the canonical `Problem` aggregate and its
-associated `PhysicsGraph`, parameter library (`ParameterDefinition`, `ParameterExpression`,
-`ParameterValue`), component/model authoring definitions (`ComponentDefinition`, `ModelDefinition`),
-fail-closed validation (`TypedValidationError`), serialized `ProblemIR`, and Python round-trip
-lowering behavior. A study lowers into this canonical model; these pages document the mapping, not a
-parallel solver API.
+A study combines geometry, materials, interactions and stages in a
+`Problem`. FullMag checks these settings and converts them to `ProblemIR`
+for the solver.
+
+See {doc}`validation` to interpret input errors. Use {doc}`problem-ir` to
+inspect the serialized model and {doc}`round-trip` to check what survives
+an export and reload.
 
 ```{toctree}
 :maxdepth: 1

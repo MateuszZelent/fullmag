@@ -205,6 +205,7 @@ describe("FullMagValid v2: Continuous Remote Freshness & Path-Impact Analysis", 
         commit_date: "2026-12-07T14:00:00Z",
         source: "github_api",
       });
+      assert.deepEqual(store.getMissingDiffPairs(), [{ base_sha: sha1, head_sha: sha2 }]);
       store.upsertCommitDiff({
         base_sha: sha1,
         head_sha: sha2,
@@ -215,6 +216,14 @@ describe("FullMagValid v2: Continuous Remote Freshness & Path-Impact Analysis", 
         source: "github_api",
       });
 
+      // Discovering missing comparisons must not load and parse any cached file lists.
+      const readFullDiff = store.getCommitDiff;
+      try {
+        store.getCommitDiff = () => { throw new Error("unnecessary diff hydration"); };
+        assert.deepEqual(store.getMissingDiffPairs(), []);
+      } finally {
+        store.getCommitDiff = readFullDiff;
+      }
       assert.equal(store.getScenarioFreshness("unit-storage-guard", "master")?.status, "needs_rerun");
       assert.equal(store.getScenarioFreshness("unit-docs-guard", "master")?.status, "stale_unrelated");
 

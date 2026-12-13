@@ -11,12 +11,21 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (public-docs-python-api-boundary-conditions-root)=
 # Boundary Conditions
 
-Boundary conditions constrain magnetic, magnetostatic, and mechanical fields at domain boundaries:
+Choose the condition for the field you are modelling.
 
-- **Periodic boundary conditions**: zero-phase translational periodicity across paired FEM boundaries (`fm.PeriodicBC`), structured FDM periodic axes and demag image policies (`fm.FdmPbc`, `study.pbc(...)`), and modal magnetostatic airbox policies (`magnetostatic_bc="periodic_airbox_k0"` vs isolated `"open_airbox_k0"`).
-- **Floquet boundary conditions**: complex Bloch phase-twisted boundary constraints (`fm.FloquetBC`) for wave-vector-resolved spin-wave eigenmodes and steady-state frequency response (`magnetostatic_bc="floquet_airbox"`).
-- **Mechanical boundary conditions and loads**: displacement, traction, clamped, and traction-free surface conditions (`fm.MechanicalBoundaryCondition`) plus volumetric body-force, prescribed-strain, and prescribed-stress loads (`fm.MechanicalLoad`) for magnetoelastic studies.
-- **Absorbing boundary layers (ABLs)**: spatially graded Gilbert damping layers (`fm.AbsorbingBoundaryLayer`, `fm.AbsorbingGeometry`, `fm.SpatialAbsorbingLayer`, and `film.alpha.absorbing_boundary(...)`) suppress spin-wave reflections at open waveguide ends; see {doc}`../magnets-and-textures/ferromagnet` for the full Python API.
+- **Repeated cells.** Use `study.pbc(...)` to select periodic axes.
+  Check {doc}`periodic-boundary-conditions` for FDM images and FEM face pairs.
+- **Travelling waves.** Use {doc}`floquet-boundary-conditions` to
+  set the phase across paired faces. When including the demagnetizing
+  field, check the magnetostatic condition separately.
+- **Mechanical motion.** Use {doc}`mechanical-boundary-conditions` for
+  clamping, displacement, traction and loads.
+- **Open waveguides.** A graded damping layer can reduce reflections.
+  See {doc}`../magnets-and-textures/ferromagnet` for the Python calls
+  and {doc}`../../frontend/inspectors/absorbing-boundaries` for a strip example.
+
+A spatial Floquet boundary sets the phase from cell to cell. To study
+the stability of an orbit over time, see {doc}`../../tutorials/eigensolve`.
 
 ```{toctree}
 :maxdepth: 1

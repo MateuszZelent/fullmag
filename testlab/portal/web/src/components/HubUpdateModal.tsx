@@ -14,9 +14,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { HubUpdaterState, HubUpdateStatusSnapshot } from "@testlab/contracts";
 import { ApiClientError, testlabApi } from "../api/client";
 import { shortSha } from "../model/v2Helpers";
+import { PortalDialog } from "./PortalDialog";
+import { ConfirmDialog } from "./ConfirmDialog";
 
 export interface HubUpdateModalProps {
-  readonly open: boolean;
+  readonly hasPendingEdits: boolean;
   readonly isAdmin: boolean;
   readonly onClose: () => void;
   readonly onStatusChange?: (status: HubUpdateStatusSnapshot) => void;
@@ -52,7 +54,7 @@ function stateLabel(state: HubUpdaterState): string {
     case "up_to_date":
       return "Aktualny";
     case "rolled_back":
-      return "Wycofano (auto-rollback)";
+      return "Przywrócono poprzednią wersję";
     case "failed":
       return "Błąd aktualizacji";
     default:
@@ -76,6 +78,26 @@ function formatIsoShort(iso: string | null): string {
   }
 }
 
+function versionSummary(status: HubUpdateStatusSnapshot | null) {
+  if (!status) return { label: "Łączenie…", tone: "muted" };
+  if (status.in_progress) return { label: stateLabel(status.updater_state), tone: "warn" };
+  if (status.updater_state === "rolled_back" || status.updater_state === "failed") {
+    return { label: stateLabel(status.updater_state), tone: "danger" };
+  }
+  if (!status.supported) return { label: "Aktualizacja niedostępna", tone: "warn" };
+  if (status.diff_status === "unknown" && status.update_available) {
+    return { label: "Oczekiwanie na porównanie Git", tone: "warn" };
+  }
+  if (status.update_available) return { label: "Dostępna aktualizacja", tone: "solver" };
+  if (!status.installed_commit_sha || !status.remote_commit_sha || !status.diff_status || status.diff_status === "unknown") {
+    return { label: "Brak porównania wersji", tone: "muted" };
+  }
+  if (status.diff_status !== "identical") {
+    return { label: "Lokalna wersja różni się od zdalnej", tone: "warn" };
+  }
+  return { label: "Hub aktualny", tone: "ok" };
+}
+
 export function HubUpdateModal(props: HubUpdateModalProps) {
   const [snapshot, setSnapshot] = useState<HubUpdateStatusSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
@@ -84,98 +106,75 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
   const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const initialStartedAtRef = useRef<string | null>(null);
-  const onCloseRef = useRef(props.onClose);
-  onCloseRef.current = props.onClose;
-  const onStatusChangeRef = useRef(props.onStatusChange);
-  onStatusChangeRef.current = props.onStatusChange;
+  const [confirmUpdate, setConfirmUpdate] = useState(false);
+  const [reloadReady, setReloadReady] = useState(false);
+  const requested = useRef(0);
+  const progress = useRef(false);
+  const installed = useRef<string | null>(null);
+  const { onStatusChange } = props;
+
+  const apply = useCallback((data: HubUpdateStatusSnapshot) => {
+    const changed = installed.current && data.installed_commit_sha &&
+      installed.current !== data.installed_commit_sha;
+    if (changed || (progress.current && !data.in_progress && data.updater_state === "succeeded")) {
+      setReloadReady(true);
+    }
+    installed.current = data.installed_commit_sha;
+    progress.current = data.in_progress;
+    setRestarting(false);
+    setSnapshot(data);
+    onStatusChange?.(data);
+  }, [onStatusChange]);
 
   const loadStatus = useCallback(async (silent = false) => {
+    const request = ++requested.current;
     if (!silent) setLoading(true);
     try {
       const data = await testlabApi.getHubUpdateStatus();
-      setSnapshot(data);
-      onStatusChangeRef.current?.(data);
+      if (request !== requested.current) return;
+      apply(data);
       setError(null);
-      if (restarting && !data.in_progress) {
-        // Server came back after swap; reload so the browser picks up the new frontend bundle.
-        window.location.reload();
-      }
-    } catch (err) {
-      if (snapshot?.in_progress || triggering || restarting) {
-        // Expected 2-3s blip while FullMagValid-Server swaps app <-> app-next.
+    } catch (reason) {
+      if (request !== requested.current) return;
+      if (progress.current && !(reason instanceof ApiClientError && reason.status < 500)) {
         setRestarting(true);
-        setError(null);
       } else {
-        setError(err instanceof ApiClientError ? err.message : "Nie udało się pobrać statusu aktualizacji Hubu.");
+        setError(reason instanceof ApiClientError ? reason.message : "Nie udało się odczytać stanu aktualizacji Hubu.");
       }
     } finally {
-      if (!silent) setLoading(false);
+      if (request === requested.current) setLoading(false);
     }
-  }, [restarting, snapshot?.in_progress, triggering]);
+  }, [apply]);
 
   useEffect(() => {
-    if (!props.open) return;
-    setError(null);
-    void loadStatus(false);
-    // Capture current server started_at to detect clean restart after swap.
-    void fetch("/api/health", { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((h: { started_at?: string } | null) => {
-        if (h?.started_at) initialStartedAtRef.current = h.started_at;
-      })
-      .catch(() => {});
+    void loadStatus();
+    return () => { requested.current++; };
+  }, [loadStatus]);
 
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onCloseRef.current();
-      }
+  // Wait for each response before polling again, also during a restart.
+  useEffect(() => {
+    if (!snapshot?.in_progress || loading || triggering || savingSettings) return;
+    let active = true;
+    const poll = async () => {
+      await loadStatus(true);
+      if (active) timer = window.setTimeout(poll, 2000);
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [props.open, loadStatus]);
-
-  // Poll status every 2s while an update is active or while waiting for the Hub restart to complete.
-  useEffect(() => {
-    if (!props.open) return;
-    const active = Boolean(snapshot?.in_progress || restarting);
-    if (!active) return;
-
-    const timer = setInterval(() => {
-      if (restarting) {
-        void fetch("/api/health", { cache: "no-store" })
-          .then(async (r) => {
-            if (!r.ok) return;
-            const health = (await r.json()) as { started_at?: string };
-            if (
-              !initialStartedAtRef.current ||
-              (health.started_at && health.started_at !== initialStartedAtRef.current)
-            ) {
-              window.location.reload();
-              return;
-            }
-            void loadStatus(true);
-          })
-          .catch(() => {
-            // Still restarting; keep waiting.
-          });
-      } else {
-        void loadStatus(true);
-      }
-    }, 2000);
-    return () => clearInterval(timer);
-  }, [props.open, snapshot?.in_progress, restarting, loadStatus]);
-
-  if (!props.open) return null;
+    let timer = window.setTimeout(poll, 2000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [snapshot?.in_progress, loading, triggering, savingSettings, loadStatus]);
 
   const handleTriggerUpdate = async () => {
+    setConfirmUpdate(false);
+    if (props.hasPendingEdits || triggering || snapshot?.in_progress) return;
+    requested.current++;
     setTriggering(true);
     setError(null);
     try {
       const updated = await testlabApi.triggerHubUpdate();
-      setSnapshot(updated);
-      onStatusChangeRef.current?.(updated);
+      apply(updated);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Nie udało się uruchomić aktualizacji Hubu.");
     } finally {
@@ -187,12 +186,12 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
     key: "auto_update_enabled" | "auto_update_only_when_idle",
     value: boolean,
   ) => {
+    requested.current++;
     setSavingSettings(true);
     setError(null);
     try {
       const updated = await testlabApi.updateHubUpdateSettings({ [key]: value });
-      setSnapshot(updated);
-      onStatusChangeRef.current?.(updated);
+      apply(updated);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Nie udało się zapisać ustawień aktualizacji.");
     } finally {
@@ -200,20 +199,14 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
     }
   };
 
+  const summary = versionSummary(snapshot);
   const activeStageIndex = snapshot
     ? PROGRESS_STAGES.findIndex((st) => st.id === snapshot.updater_state)
     : -1;
 
   return (
-    <div
-      className="tl-palette-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Ustawienia i aktualizacja Hubu FullMagValid"
-      data-testid="hub-update-modal"
-      onClick={props.onClose}
-    >
-      <div className="tl-tokens-dialog" onClick={(e) => e.stopPropagation()}>
+    <PortalDialog className="tl-management" label="Aktualizacja Hubu" testId="hub-update-modal" onDismiss={props.onClose}>
+      <div className="tl-tokens-dialog">
         <div className="tl-tokens-dialog__head">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <ArrowUpCircle size={16} aria-hidden="true" />
@@ -222,14 +215,14 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
                 Aktualizacja Hubu FullMagValid
               </h2>
               <p className="tl-surface-card__subtitle" style={{ margin: 0 }}>
-                Bezpieczny build w tle (<code>app-next</code>), kopia zapasowa SQLite i automatyczny rollback przy błędzie startu.
+                Sprawdź wersję usługi, ustawienia automatyczne i wynik ostatniej aktualizacji.
               </p>
             </div>
           </div>
 
           <button
             type="button"
-            className="fm-header__action-btn"
+            className="tl-icon-btn"
             aria-label="Zamknij okno aktualizacji Hubu"
             onClick={props.onClose}
           >
@@ -237,7 +230,7 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
           </button>
         </div>
 
-        <div className="tl-tokens-dialog__body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div className="tl-tokens-dialog__body">
           {!props.isAdmin ? (
             <div className="tl-alert tl-alert--warn" role="alert">
               Ustawienia i aktualizacja Hubu są dostępne wyłącznie dla administratora.
@@ -246,17 +239,25 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
 
           {error ? (
             <div className="tl-alert tl-alert--danger" role="alert">
-              {error}
+              <span>{error}</span>{" "}
+              <button type="button" className="fm-button fm-button--secondary" disabled={loading} onClick={() => void loadStatus()}>Ponów odczyt</button>
             </div>
           ) : null}
 
           {restarting ? (
-            <div className="tl-alert tl-alert--ok" role="status">
+            <div className="tl-alert tl-alert--info" role="status">
               <Loader2 size={14} className="tl-spin" style={{ verticalAlign: "-2px", marginRight: 6 }} aria-hidden="true" />
-              Trwa restart Hubu po atomowej podmianie katalogu <code>app</code> — strona przeładuje się automatycznie po powrocie <code>/api/health</code>.
+              Czekamy na połączenie z Hubem. Podczas restartu może to chwilę potrwać.
             </div>
           ) : null}
 
+          {reloadReady && (
+            <div className="tl-alert tl-alert--ok" role="status">
+              {props.hasPendingEdits ? "Hub zmienił wersję. Zapisz zmiany przed odświeżeniem strony." : "Hub zmienił wersję. "}
+              <button type="button" className="fm-button fm-button--secondary" disabled={props.hasPendingEdits}
+                onClick={() => window.location.reload()}>Odśwież stronę</button>
+            </div>
+          )}
           {loading && !snapshot ? (
             <p style={{ fontSize: 12, color: "var(--fm-text-muted)", margin: 0 }}>
               Odczytywanie stanu aktualizacji Hubu…
@@ -267,22 +268,8 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
               <div className="tl-surface-card" style={{ padding: 12 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <span
-                      className={`tl-pill ${
-                        snapshot.in_progress
-                          ? "tl-pill--warn"
-                          : snapshot.updater_state === "rolled_back" || snapshot.updater_state === "failed"
-                            ? "tl-pill--danger"
-                            : snapshot.update_available
-                              ? "tl-pill--solver"
-                              : "tl-pill--ok"
-                      }`}
-                    >
-                      {snapshot.in_progress
-                        ? stateLabel(snapshot.updater_state)
-                        : snapshot.update_available
-                          ? "Dostępna aktualizacja"
-                          : "Hub aktualny"}
+                    <span role="status" className={`tl-pill tl-pill--${summary.tone}`}>
+                      {summary.label}
                     </span>
                     <span style={{ fontSize: 12, color: "var(--fm-text-secondary)" }}>
                       {snapshot.update_reason}
@@ -293,8 +280,8 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
                     type="button"
                     className="fm-button fm-button--secondary"
                     style={{ minHeight: 26, paddingInline: 8, fontSize: 11 }}
-                    disabled={loading}
-                    onClick={() => void loadStatus(false)}
+                    disabled={loading || triggering || savingSettings}
+                    onClick={() => void loadStatus()}
                   >
                     <RefreshCw size={11} className={loading ? "tl-spin" : undefined} aria-hidden="true" />
                     <span>Odśwież</span>
@@ -304,7 +291,7 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
                 <div
                   style={{
                     display: "grid",
-                    gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))",
                     gap: 10,
                     marginTop: 10,
                     fontSize: 12,
@@ -350,23 +337,18 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
                 </div>
 
                 {snapshot.testlab_files_changed.length > 0 ? (
-                  <div style={{ marginTop: 10 }}>
-                    <div className="tl-section-kicker" style={{ marginBottom: 4 }}>
-                      Zmienione pliki Hubu w testlab/ ({snapshot.testlab_files_changed_total})
-                    </div>
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-                      {snapshot.testlab_files_changed.slice(0, 12).map((f) => (
-                        <span key={f} className="tl-pill tl-pill--mono" style={{ fontSize: 10 }}>
-                          {f}
-                        </span>
-                      ))}
-                      {snapshot.testlab_files_changed_total > 12 ? (
-                        <span className="tl-pill" style={{ fontSize: 10 }}>
-                          +{snapshot.testlab_files_changed_total - 12} więcej
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
+                  <details className="tl-update-files">
+                    <summary>
+                      {snapshot.diff_status === "unknown" ? "Niepełna lista zmienionych plików Hubu" : "Zmienione pliki Hubu"}{" "}
+                      ({snapshot.testlab_files_changed_total})
+                    </summary>
+                    <ul>
+                      {snapshot.testlab_files_changed.map(f => <li key={f}><code>{f}</code></li>)}
+                    </ul>
+                    {snapshot.testlab_files_changed_total > snapshot.testlab_files_changed.length && (
+                      <p>Hub zwrócił {snapshot.testlab_files_changed.length} z {snapshot.testlab_files_changed_total} ścieżek.</p>
+                    )}
+                  </details>
                 ) : null}
 
                 {/* Progress pipeline when active */}
@@ -414,9 +396,12 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
                   </div>
                 ) : null}
 
+                {props.hasPendingEdits && (
+                  <p className="tl-alert tl-alert--info">Zapisz lub odrzuć zmiany w edytorze przed aktualizacją.</p>
+                )}
                 {snapshot.queue_busy && snapshot.supported ? (
                   <div className="tl-alert tl-alert--warn" style={{ marginTop: 10, fontSize: 12 }}>
-                    W kolejce są aktywne zadania ({snapshot.queue_running} w trakcie, {snapshot.queue_pending} oczekujących). Build w tle nie przerywa pracy, ale końcowy 2–3 s restart serwera chwilowo rozłączy strumień SSE.
+                    W toku {snapshot.queue_running}, w kolejce {snapshot.queue_pending}. Restart Hubu na krótko przerwie połączenie.
                   </div>
                 ) : null}
 
@@ -430,8 +415,8 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
                     type="button"
                     className="fm-button fm-button--primary"
                     data-testid="hub-update-trigger-btn"
-                    disabled={!props.isAdmin || !snapshot.supported || snapshot.in_progress || triggering}
-                    onClick={() => void handleTriggerUpdate()}
+                    disabled={!props.isAdmin || !snapshot.supported || snapshot.in_progress || triggering || savingSettings || loading || props.hasPendingEdits}
+                    onClick={() => setConfirmUpdate(true)}
                   >
                     {snapshot.in_progress || triggering ? (
                       <Loader2 size={14} className="tl-spin" aria-hidden="true" />
@@ -469,14 +454,14 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
                     type="checkbox"
                     data-testid="hub-auto-update-toggle"
                     checked={snapshot.auto_update_enabled}
-                    disabled={!props.isAdmin || savingSettings}
+                    disabled={!props.isAdmin || savingSettings || triggering || loading}
                     onChange={(e) => void handleToggleSetting("auto_update_enabled", e.target.checked)}
                     style={{ marginTop: 2 }}
                   />
                   <span>
                     <strong>Aktualizuj automatycznie po zmianach w <code>testlab/**</code> na <code>origin/{snapshot.target_branch}</code></strong>
                     <div style={{ fontSize: 11, color: "var(--fm-text-muted)" }}>
-                      Po każdej synchronizacji remote Hub sprawdzi diff plików; jeśli zmienił się kod Hubu (i commit nie zawiódł wcześniej), uruchomi <code>FullMagValid-Updater</code>. Nigdy nie cofa gałęzi roboczych.
+                      Po synchronizacji Hub sprawdza zmiany w katalogu <code>testlab</code>. Pomija wersję, której aktualizacja wcześniej się nie powiodła.
                     </div>
                   </span>
                 </label>
@@ -488,14 +473,13 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
                     gap: 8,
                     fontSize: 12,
                     cursor: props.isAdmin && !savingSettings ? "pointer" : "default",
-                    opacity: snapshot.auto_update_enabled ? 1 : 0.6,
-                  }}
+                    }}
                 >
                   <input
                     type="checkbox"
                     data-testid="hub-auto-update-idle-toggle"
                     checked={snapshot.auto_update_only_when_idle}
-                    disabled={!props.isAdmin || savingSettings}
+                    disabled={!props.isAdmin || savingSettings || triggering || loading}
                     onChange={(e) => void handleToggleSetting("auto_update_only_when_idle", e.target.checked)}
                     style={{ marginTop: 2 }}
                   />
@@ -546,6 +530,13 @@ export function HubUpdateModal(props: HubUpdateModalProps) {
           ) : null}
         </div>
       </div>
-    </div>
+      {confirmUpdate && snapshot && (
+        <ConfirmDialog open destructive title={snapshot.update_available ? "Zaktualizować Hub?" : "Zainstalować Hub ponownie?"}
+          message={`Źródło to origin/${snapshot.target_branch}. Operacja wymaga krótkiego restartu Hubu.` +
+            (snapshot.queue_busy ? " W kolejce są aktywne zadania." : "")}
+          confirmLabel={snapshot.update_available ? "Aktualizuj i uruchom ponownie" : "Zainstaluj ponownie"}
+          onCancel={() => setConfirmUpdate(false)} onConfirm={() => void handleTriggerUpdate()} />
+      )}
+    </PortalDialog>
   );
 }

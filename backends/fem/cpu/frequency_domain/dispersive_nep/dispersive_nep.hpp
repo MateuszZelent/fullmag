@@ -3,6 +3,7 @@
 #include "cpu/frequency_domain/magnon_polaron/magnon_polaron_slepc.hpp"
 
 #include <functional>
+#include <string>
 
 namespace fullmag::fem::magnon_polaron::dispersive_nep {
 
@@ -43,6 +44,14 @@ bool solve(
     const CoupledMagnonPolaronPencil &pencil,
     const Options &options,
     Result &out,
+    std::string &error);
+
+/// Native diagnostic regression for reusing the fixed dynamic Poisson factor
+/// across multiple frequency-dependent candidate certifications.
+bool run_poisson_factor_reuse_probe(
+    uint32_t &candidate_count,
+    uint32_t &factorization_count,
+    double &max_potential_backward_error,
     std::string &error);
 
 } // namespace fullmag::fem::magnon_polaron::dispersive_nep

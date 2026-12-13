@@ -35,6 +35,8 @@ typedef struct fullmag_fem_conservative_orbit_certificate_v1 {
     double angular_frequency_rad_s;
     double action_j_s;
     double relative_llg_residual;
+    /* Max norm of the normalized projected HBM/phase/action system. This is
+     * a solver metric; relative_llg_residual is the independent full-LLG cert. */
     double projected_residual;
     double unfolding_parameter;
 } fullmag_fem_conservative_orbit_certificate_v1;

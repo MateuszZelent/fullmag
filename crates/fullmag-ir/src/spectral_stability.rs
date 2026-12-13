@@ -21,6 +21,38 @@ impl Default for FloquetArcStepSelectorIR {
     }
 }
 
+impl FloquetArcStepSelectorIR {
+    fn validate_index_shape(&self) -> Result<(), String> {
+        if let Self::Indices(indices) = self {
+            if indices.is_empty() || indices.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(
+                    "floquet_stability arc_step_selector indices must be nonempty and strictly increasing"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate explicit point indices against the number of source-orbit
+    /// points requested by its continuation contract.
+    pub fn validate_for_point_count(&self, point_count: u64) -> Result<(), String> {
+        self.validate_index_shape()?;
+        if point_count == 0 {
+            return Err("floquet_stability source orbit must contain at least one point".into());
+        }
+        let Self::Indices(indices) = self else {
+            return Ok(());
+        };
+        if let Some(index) = indices.iter().find(|&&index| index >= point_count) {
+            return Err(format!(
+                "floquet_stability arc_step_selector index {index} is outside the source point range 0..{point_count}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Stability of a previously solved nonlinear orbit within the same study.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,13 +96,8 @@ impl FloquetStabilityParametersIR {
         if self.orbit_stage_id.trim().is_empty() {
             errors.push("floquet_stability requires a nonempty orbit_stage_id".into());
         }
-        if let FloquetArcStepSelectorIR::Indices(indices) = &self.arc_step_selector {
-            if indices.is_empty() || indices.windows(2).any(|pair| pair[0] >= pair[1]) {
-                errors.push(
-                    "floquet_stability arc_step_selector indices must be nonempty and strictly increasing"
-                        .into(),
-                );
-            }
+        if let Err(error) = self.arc_step_selector.validate_index_shape() {
+            errors.push(error);
         }
         if self.modulation_q_grid.is_empty()
             || self
@@ -80,6 +107,18 @@ impl FloquetStabilityParametersIR {
                 .any(|q| !q.is_finite())
         {
             errors.push("floquet_stability requires a nonempty finite modulation_q_grid".into());
+        } else {
+            // The spectra reader keys records by exact signed Cartesian Q.
+            // Treat -0 and 0 as equal while preserving distinct, adjacent floats.
+            let mut seen = std::collections::HashSet::new();
+            if self.modulation_q_grid.iter().any(|q| {
+                !seen.insert(q.map(|value| if value == 0.0 { 0 } else { value.to_bits() }))
+            }) {
+                errors.push(
+                    "floquet_stability modulation_q_grid must contain distinct Bloch sectors"
+                        .into(),
+                );
+            }
         }
         if self.modulation_q_grid.iter().flatten().any(|q| *q != 0.0)
             && !matches!(
@@ -112,8 +151,33 @@ impl FloquetStabilityParametersIR {
 
 #[cfg(test)]
 mod tests {
-    use super::FloquetStabilityParametersIR;
+    use super::{
+        DispersiveNepParametersIR, FloquetArcSelectionIR, FloquetArcStepSelectorIR,
+        FloquetStabilityParametersIR,
+    };
     use crate::NonlinearOrbitMethodIR;
+
+    #[test]
+    fn dispersive_nep_rejects_frequency_windows_that_collapse_in_rad_per_second() {
+        let minimum = 3_000_000_000.000_002_f64;
+        let upper = f64::from_bits(minimum.to_bits() + 1);
+        assert!(minimum < upper);
+        assert_eq!(
+            std::f64::consts::TAU * minimum,
+            std::f64::consts::TAU * upper
+        );
+        let mut nep: DispersiveNepParametersIR = serde_json::from_value(serde_json::json!({
+            "frequency_min_hz": 1.0e9,
+            "frequency_max_hz": 2.0e9,
+        }))
+        .unwrap();
+        assert!(nep.validate().is_ok());
+        nep.frequency_min_hz = minimum;
+        nep.frequency_max_hz = upper;
+        assert!(nep.validate().is_err());
+        nep.frequency_max_hz = f64::MAX;
+        assert!(nep.validate().is_err());
+    }
 
     #[test]
     fn floquet_q0_keeps_legacy_ir_and_nonzero_q_requires_a_pinned_orbit_method() {
@@ -151,6 +215,58 @@ mod tests {
         .expect("HBM method is part of the typed IR");
         assert_eq!(hbm.orbit_method, Some(NonlinearOrbitMethodIR::HbmS2));
         assert!(hbm.validate().is_ok());
+    }
+
+    #[test]
+    fn floquet_grid_rejects_repeated_vectors_but_preserves_q_sign_and_adjacent_values() {
+        let q = 1.0_f64;
+        let nearby = f64::from_bits(q.to_bits() + 1);
+        for method in ["tw_bloch_s2", "hbm_s2"] {
+            let mut grid: FloquetStabilityParametersIR =
+                serde_json::from_value(serde_json::json!({
+                    "orbit_stage_id": "orbit",
+                    "orbit_method": method,
+                    "modulation_q_grid": [[q, 0, 0], [-q, 0, 0], [nearby, 0, 0]]
+                }))
+                .unwrap();
+            assert!(grid.validate().is_ok());
+            grid.modulation_q_grid.push([q, -0.0, 0.0]);
+            assert!(grid
+                .validate()
+                .unwrap_err()
+                .iter()
+                .any(|error| error.contains("distinct Bloch sectors")));
+            grid.modulation_q_grid = vec![[0.0; 3], [0.0, 0.0, -0.0]];
+            assert!(grid.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn floquet_arc_step_selection_is_bounded_by_source_point_count() {
+        let last = FloquetArcStepSelectorIR::Selection(FloquetArcSelectionIR::Last);
+        let all = FloquetArcStepSelectorIR::Selection(FloquetArcSelectionIR::All);
+        assert!(last.validate_for_point_count(1).is_ok());
+        assert!(all.validate_for_point_count(14).is_ok());
+        assert!(last.validate_for_point_count(0).is_err());
+
+        assert!(FloquetArcStepSelectorIR::Indices(vec![0])
+            .validate_for_point_count(1)
+            .is_ok());
+        assert!(FloquetArcStepSelectorIR::Indices(vec![13])
+            .validate_for_point_count(14)
+            .is_ok());
+        assert!(FloquetArcStepSelectorIR::Indices(vec![14])
+            .validate_for_point_count(14)
+            .unwrap_err()
+            .contains("outside the source point range"));
+        assert!(FloquetArcStepSelectorIR::Indices(vec![0, 0])
+            .validate_for_point_count(2)
+            .unwrap_err()
+            .contains("strictly increasing"));
+        assert!(FloquetArcStepSelectorIR::Indices(Vec::new())
+            .validate_for_point_count(1)
+            .unwrap_err()
+            .contains("nonempty"));
     }
 }
 
@@ -214,10 +330,9 @@ fn default_magnetic_participation() -> f64 {
 impl DispersiveNepParametersIR {
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
-        if !(self.frequency_min_hz > 0.0
-            && self.frequency_min_hz < self.frequency_max_hz
-            && (std::f64::consts::TAU * self.frequency_max_hz).is_finite())
-        {
+        let omega_min = std::f64::consts::TAU * self.frequency_min_hz;
+        let omega_max = std::f64::consts::TAU * self.frequency_max_hz;
+        if !(0.0 < omega_min && omega_min < omega_max && omega_max.is_finite()) {
             errors.push(
                 "dispersive_nep requires a representable frequency window 0 < min < max".into(),
             );

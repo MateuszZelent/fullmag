@@ -12,13 +12,10 @@ owner: fullmag-public-docs
 (perf-fdm-core-problem-statement)=
 ## Scope and purpose
 
-This page documents the core computational optimizations implemented for the regular-grid
-finite-difference micromagnetic (`FDM`) solver across both the `FDM GPU` (CUDA) and `FDM CPU`
-(Rust/Rayon) lanes. The canonical physical interactions and time-integration/relaxation methods are
-owned by {doc}`../demag-solvers/fdm-convolution`, {doc}`../relaxation/projected-gradient`, and
-{doc}`../time-integration/index`. Here we detail the numerical-algebraic reformulations, memory
-layouts, workspace preflight guards, and hardware-execution contracts that accelerate those
-operators without altering their discrete SI definitions.
+This page describes FDM CPU and CUDA optimizations for grids, demagnetization, exchange, relaxation
+and time integration. The physics and numerical methods are defined in {doc}`../demag-solvers/fdm-convolution`,
+{doc}`../relaxation/projected-gradient` and {doc}`../time-integration/index`; here we focus on
+implementation, memory checks and performance evidence.
 
 The page covers seven core mechanisms:
 

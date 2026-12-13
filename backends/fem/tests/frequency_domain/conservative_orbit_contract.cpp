@@ -94,15 +94,19 @@ bool close_to(double actual, double expected, double relative_tolerance)
     return std::abs(actual - expected) <= relative_tolerance * scale;
 }
 
-bool larmor_cone_is_recovered(double target_angle_rad)
+bool larmor_cone_is_recovered(double target_angle_rad, bool near_antipode = false)
 {
     using namespace fullmag::fem::fd;
     constexpr std::size_t phase_count = 48u;
-    constexpr double angle_rad = 2.443460952792061; // 140 degrees
+    const double angle_rad = near_antipode ? target_angle_rad : 2.443460952792061;
     constexpr double gamma0 = 2.21e5;
     constexpr double field_z = 2000.0;
     constexpr double spin_action = 3.0e-26;
-    const std::vector<double> seed = cone_seed(phase_count, angle_rad);
+    std::vector<double> seed = cone_seed(phase_count, angle_rad);
+    // Radial drift within the input tolerance must not change the chart radius.
+    if (near_antipode) {
+        for (auto &value : seed) value *= 1.0 + 5.0e-11;
+    }
     const double reference[3] = {0.0, 0.0, 1.0};
     const double action_weight[1] = {spin_action};
     FieldData field{};
@@ -118,8 +122,9 @@ bool larmor_cone_is_recovered(double target_angle_rad)
     problem.spin_action_j_s = action_weight;
     problem.gamma0_m_per_a_s = gamma0;
     problem.frequency_seed_rad_s = 0.96 * gamma0 * field_z;
-    problem.target_action_j_s = spin_action * (1.0 - std::cos(target_angle_rad));
-    problem.residual_rtol = 1.0e-9;
+    const double expected_action = spin_action * (1.0 - std::cos(target_angle_rad));
+    problem.target_action_j_s = near_antipode ? 0.0 : expected_action;
+    problem.residual_rtol = near_antipode ? 1.0e-8 : 1.0e-9;
     problem.field = ConservativeOrbitFieldCallback{nullptr, evaluate_field};
     problem.field.user_context = &field;
 
@@ -133,9 +138,9 @@ bool larmor_cone_is_recovered(double target_angle_rad)
     passed &= check(close_to(result.angular_frequency_rad_s, gamma0 * field_z, 1.0e-10),
                     "Larmor angular frequency must equal gamma0*H in SI");
     passed &= check(close_to(
-        result.action_j_s, problem.target_action_j_s, 1.0e-10),
+        result.action_j_s, expected_action, 1.0e-10),
         "large-angle cone must retain the exact spin action");
-    passed &= check(result.relative_llg_residual < 1.0e-10,
+    passed &= check(result.relative_llg_residual < (near_antipode ? 1.0e-8 : 1.0e-10),
                     "accepted Larmor cone must pass the independent full LLG residual");
     passed &= check(result.sampled_m_aos.size() == seed.size(),
                     "result must reconstruct magnetization on the original seed grid");
@@ -149,6 +154,125 @@ bool larmor_cone_is_recovered(double target_angle_rad)
                         "reconstructed samples must match the requested Larmor cone");
     }
     return passed;
+}
+
+bool small_larmor_cones_enforce_relative_action_and_frequency()
+{
+    using namespace fullmag::fem::fd;
+    constexpr std::size_t phase_count = 64u;
+    constexpr double angle_rad = 1.0e-11;
+    constexpr double gamma0 = 1.0;
+    constexpr double field_z = 1.0;
+    constexpr double spin_action = 3.0e-26;
+    const double reference[3] = {0.0, 0.0, 1.0};
+    const double action_weight[1] = {spin_action};
+    FieldData field{};
+    field.kind = FieldKind::larmor;
+    field.field_z_a_per_m = field_z;
+    const std::vector<double> seed = cone_seed(phase_count, angle_rad);
+
+    const auto solve_case = [&](double target_factor, double frequency_seed) {
+        ConservativeOrbitProblem problem{};
+        problem.spin_count = 1u;
+        problem.seed_phase_count = phase_count;
+        problem.harmonics = 2u;
+        problem.seed_m_aos = seed.data();
+        problem.reference_m_aos = reference;
+        problem.spin_action_j_s = action_weight;
+        problem.gamma0_m_per_a_s = gamma0;
+        problem.frequency_seed_rad_s = frequency_seed;
+        // 1-cos(theta) rounds to zero for this cone; the half-angle form
+        // retains the requested nonzero action in FP64.
+        problem.target_action_j_s = spin_action *
+            (2.0 * std::sin(0.5 * angle_rad) * std::sin(0.5 * angle_rad)) * target_factor;
+        problem.residual_rtol = 1.0e-8;
+        problem.field = ConservativeOrbitFieldCallback{nullptr, evaluate_field};
+        problem.field.user_context = &field;
+
+        ConservativeOrbitResult result{};
+        char error[512]{};
+        const ConservativeOrbitStatus status = solve_conservative_orbit(
+            problem, &result, error, sizeof(error));
+        bool passed = true;
+        passed &= check(status == ConservativeOrbitStatus::success, error);
+        passed &= check(std::isfinite(result.action_j_s) &&
+                        std::abs(result.action_j_s / problem.target_action_j_s - 1.0) < 1.0e-8,
+            "small-cone action must satisfy a relative target constraint");
+        passed &= check(close_to(result.angular_frequency_rad_s,
+                                 gamma0 * field_z, 1.0e-10),
+            "small-cone frequency must be corrected independently of its absolute residual");
+        passed &= check(result.relative_llg_residual <= problem.residual_rtol,
+            "small-cone result must retain its independent full-LLG certificate");
+        if (result.sampled_m_aos.size() != phase_count * 3u) {
+            return check(false, "small-cone result must preserve the seed phase layout");
+        }
+        const double normalized_action = problem.target_action_j_s / spin_action;
+        const double expected_transverse = std::sqrt(
+            normalized_action * (2.0 - normalized_action));
+        double transverse_rms_sq = 0.0;
+        for (std::size_t phase = 0u; phase < result.seed_phase_count; ++phase) {
+            const double x = result.sampled_m_aos[3u * phase];
+            const double y = result.sampled_m_aos[3u * phase + 1u];
+            transverse_rms_sq += x * x + y * y;
+        }
+        const double transverse_rms = std::sqrt(
+            transverse_rms_sq / static_cast<double>(result.seed_phase_count));
+        passed &= check(std::abs(transverse_rms / expected_transverse - 1.0) < 1.0e-8,
+            "small-cone output must preserve the relative target amplitude");
+        return passed;
+    };
+
+    return solve_case(4.0, 1.0) && solve_case(1.0, 0.96);
+}
+
+bool small_volume_cannot_hide_local_fourfold_error()
+{
+    using namespace fullmag::fem::fd;
+    constexpr std::size_t phases = 64u;
+    const auto cone = cone_seed(phases, std::acos(-1.0) / 4.0);
+    std::vector<double> seed(6u * phases);
+    for (std::size_t i = 0u; i < phases; ++i) {
+        for (std::size_t spin = 0u; spin < 2u; ++spin) {
+            std::copy_n(cone.data() + 3u * i, 3u, seed.data() + 6u * i + 3u * spin);
+        }
+    }
+    const double reference[] = {0., 0., 1., 0., 0., 1.};
+    const double weights[] = {3.e-26, 3.e-50};
+    FieldData field{};
+    field.field_z_a_per_m = 1.0;
+    ConservativeOrbitProblem problem{};
+    problem.spin_count = 2u;
+    problem.seed_phase_count = phases;
+    problem.harmonics = 1u;
+    problem.seed_m_aos = seed.data();
+    problem.reference_m_aos = reference;
+    problem.spin_action_j_s = weights;
+    problem.gamma0_m_per_a_s = 1.0;
+    problem.frequency_seed_rad_s = 1.0;
+    problem.field.user_context = &field;
+    problem.field.evaluate_batch = [](
+        void *ctx, std::size_t count, std::size_t n, const double *t, const double *m,
+        double *h, char *error, std::size_t capacity) noexcept {
+        if (n != 2u || !evaluate_field(ctx, count, n, t, m, h, error, capacity)) {
+            return false;
+        }
+        // Potential -Re[(m_x + i m_y)^4] / 20 on the second spin only.
+        // On this cone its in-plane field rotates at -3 omega, outside K=1.
+        for (std::size_t i = 0u; i < count; ++i) {
+            const auto o = 6u * i + 3u;
+            const double x = m[o], y = m[o + 1u];
+            h[o] = 0.2 * x * (x * x - 3.0 * y * y);
+            h[o + 1u] = 0.2 * y * (y * y - 3.0 * x * x);
+        }
+        return true;
+    };
+    ConservativeOrbitResult result{};
+    char error[512]{};
+    const auto status = solve_conservative_orbit(problem, &result, error, sizeof(error));
+    return check(status == ConservativeOrbitStatus::residual_rejected &&
+                     !result.certified && result.projected_residual < 1.e-10 &&
+                     result.relative_llg_residual > 0.09,
+                 "a tiny magnetic volume hid a local fourfold LLG defect");
 }
 
 bool truncated_cubic_orbit_is_rejected()
@@ -332,6 +456,69 @@ bool finite_angle_nonlinear_macrospin_continues_through_fold()
                         !rejected.retryable_palc_failure,
                     "PALC must reject an anchor with a different physics fingerprint");
 
+    for (bool negative_projected : {false, true}) {
+        auto bad = current;
+        if (negative_projected) bad.projected_residual = -1.0;
+        else bad.relative_llg_residual = -1.0;
+        const auto status = correct_conservative_orbit_palc(
+            problem, previous, bad, step, &rejected, error, sizeof(error));
+        passed &= check(status == ConservativeOrbitStatus::invalid_input &&
+                        !rejected.retryable_palc_failure && !rejected.certified,
+                        "PALC must reject negative anchor residual norms");
+    }
+
+    auto quarter_turn = [](ConservativeOrbitResult orbit) {
+        // Shift the same orbit by pi/2 in both the Fourier and sample bases.
+        for (std::size_t harmonic = 1u; harmonic <= orbit.harmonics; ++harmonic) {
+            for (std::size_t component = 0u; component < 2u; ++component) {
+                double &cosine = orbit.q_coefficients_aos[2u * (2u * harmonic - 1u) + component];
+                double &sine = orbit.q_coefficients_aos[2u * (2u * harmonic) + component];
+                for (std::size_t turn = 0u; turn < harmonic % 4u; ++turn) {
+                    const double old_cosine = cosine;
+                    cosine = sine;
+                    sine = -old_cosine;
+                }
+            }
+        }
+        auto &samples = orbit.sampled_m_aos;
+        std::rotate(samples.begin(), samples.begin() + samples.size() / 4u, samples.end());
+        return orbit;
+    };
+    for (const auto &same : {current, quarter_turn(current)}) {
+        const auto status = correct_conservative_orbit_palc(
+            problem, same, current, step, &rejected, error, sizeof(error));
+        passed &= check(status == ConservativeOrbitStatus::invalid_input &&
+                            !rejected.retryable_palc_failure && !rejected.certified,
+                        "PALC must reject duplicate anchors modulo the phase gauge");
+    }
+
+    // Near the same cone a spurious O(sqrt(epsilon)) phase shift can
+    // dominate the secant even though the next requested step is macroscopic.
+    ConservativeOrbitResult nearby{};
+    if (!solve_anchor(second_angle - 1.0e-8, nearby)) return false;
+    for (const auto &start : {nearby, quarter_turn(nearby)}) {
+        ConservativeOrbitResult continued{};
+        const auto status = correct_conservative_orbit_palc(
+            problem, start, current, step, &continued, error, sizeof(error));
+        if (status != ConservativeOrbitStatus::success) {
+            passed &= check(false, error);
+            continue;
+        }
+        const double defect = palc_hyperplane_error(
+            nearby, current, continued, step, problem.frequency_seed_rad_s, spin_action);
+        std::fprintf(stderr, "conservative_orbit_contract: close-anchor step defect %.12e\n",
+                     defect);
+        passed &= check(continued.certified && std::abs(defect) < 1.0e-8,
+                        "phase alignment must preserve the physical short secant");
+    }
+
+    // On this finite-angle branch such a step rounds away in the predictor.
+    // An absolute hyperplane tolerance alone would certify the current point again.
+    const auto unresolved = correct_conservative_orbit_palc(
+        problem, previous, current, 0x1p-80, &rejected, error, sizeof(error));
+    passed &= check(unresolved != ConservativeOrbitStatus::success && !rejected.certified,
+                    "an unresolved PALC step cannot certify another conservative orbit");
+
     const auto excessive_step = correct_conservative_orbit_palc(
         problem, previous, current, 1.0e4, &rejected, error, sizeof(error));
     passed &= check(excessive_step == ConservativeOrbitStatus::nonlinear_solve_failed &&
@@ -403,6 +590,29 @@ bool finite_angle_nonlinear_macrospin_continues_through_fold()
     passed &= check(beyond_fold.action_j_s > after_fold.action_j_s &&
                     beyond_fold.angular_frequency_rad_s > after_fold.angular_frequency_rad_s,
                     "continuation beyond the fold must increase action and frequency");
+
+    // The absolute angular separation can be well below 1e-12 for small cones
+    // while still spanning millions of FP64 spacings of a Fourier coefficient.
+    field.kind = FieldKind::larmor;
+    constexpr double tiny_angle = 1.0e-5;
+    constexpr double separation = 5.0e-13;
+    auto larmor = problem;
+    larmor.physics_fingerprint[1] ^= 0x80u;
+    ConservativeOrbitResult small[2];
+    for (std::size_t i = 0u; i < 2u; ++i) {
+        const auto seed = cone_seed(phase_count, tiny_angle + i * separation);
+        ConservativeOrbitProblem fixed = larmor;
+        fixed.seed_m_aos = seed.data();
+        const auto status = solve_conservative_orbit(fixed, &small[i], error, sizeof(error));
+        if (status != ConservativeOrbitStatus::success) return check(false, error);
+    }
+    ConservativeOrbitResult resolved{};
+    const auto resolved_status = correct_conservative_orbit_palc(
+        larmor, small[0], small[1], 1.0e-7, &resolved, error, sizeof(error));
+    passed &= check(resolved_status == ConservativeOrbitStatus::success, error);
+    passed &= check(resolved.certified && resolved.action_j_s > small[1].action_j_s &&
+                        close_to(resolved.angular_frequency_rad_s, gamma0 * field_z, 1.0e-10),
+                    "a small but resolved physical secant must continue along the Larmor family");
     return passed;
 }
 
@@ -411,9 +621,14 @@ bool finite_angle_nonlinear_macrospin_continues_through_fold()
 int main()
 {
     const bool frequency_fit_ok = larmor_cone_is_recovered(2.443460952792061);
+    const bool antipode_ok = larmor_cone_is_recovered(std::acos(-1.0) - 0.001, true);
     const bool shape_correction_ok = larmor_cone_is_recovered(2.356194490192345);
+    const bool small_cone_constraints_ok =
+        small_larmor_cones_enforce_relative_action_and_frequency();
     const bool cubic_rejection_ok = truncated_cubic_orbit_is_rejected();
     const bool palc_turning_point_ok = finite_angle_nonlinear_macrospin_continues_through_fold();
-    return frequency_fit_ok && shape_correction_ok && cubic_rejection_ok &&
+    return frequency_fit_ok && antipode_ok && shape_correction_ok &&
+        small_cone_constraints_ok && cubic_rejection_ok &&
+        small_volume_cannot_hide_local_fourfold_error() &&
         palc_turning_point_ok ? 0 : 1;
 }

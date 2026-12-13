@@ -16,6 +16,12 @@ import fullmagvalid_report as fmv_rep  # noqa: E402
 import verify_fullmagvalid_release_gate as fmv_gate  # noqa: E402
 
 
+def read_json_request(handler: http.server.BaseHTTPRequestHandler) -> dict[str, object]:
+    # Consume the POST before responding. Closing with unread bytes can reset the socket on Windows.
+    length = int(handler.headers["Content-Length"])
+    return json.loads(handler.rfile.read(length))
+
+
 class FullMagValidReportTests(unittest.TestCase):
     def test_parses_python_unittest_and_node_tap_cases(self) -> None:
         sample = "\n".join(
@@ -97,12 +103,13 @@ class FullMagValidReportTests(unittest.TestCase):
             self.assertEqual(payload["cases"][0]["name"], "test_ok")
 
     def test_maybe_push_report_retries_transient_503_and_enforces_require_ingest(self) -> None:
-        calls: list[tuple[str, str]] = []
+        report = {"scenario_id": "contract-guard-storage", "verdict": "passed"}
+        calls: list[tuple[str, str, dict[str, object]]] = []
 
         class MockIngestHandler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:  # noqa: N802
                 auth = self.headers.get("Authorization", "")
-                calls.append((self.path, auth))
+                calls.append((self.path, auth, read_json_request(self)))
                 if len(calls) == 1:
                     self.send_response(503)
                     self.end_headers()
@@ -122,7 +129,7 @@ class FullMagValidReportTests(unittest.TestCase):
         try:
             port = srv.server_address[1]
             ok = fmv_rep.maybe_push_report(
-                {"scenario_id": "contract-guard-storage", "verdict": "passed"},
+                report,
                 {
                     "FULLMAGVALID_HUB_URL": f"http://127.0.0.1:{port}",
                     "FULLMAGVALID_CI_INGEST_TOKEN": "fmv_ci_least_priv_token",
@@ -132,10 +139,11 @@ class FullMagValidReportTests(unittest.TestCase):
             )
             self.assertTrue(ok)
             self.assertEqual(len(calls), 2)
-            self.assertEqual(calls[1], ("/api/ingest/runs", "Bearer fmv_ci_least_priv_token"))
+            for call in calls:
+                self.assertEqual(call, ("/api/ingest/runs", "Bearer fmv_ci_least_priv_token", report))
 
             missing_ok = fmv_rep.maybe_push_report(
-                {"scenario_id": "contract-guard-storage", "verdict": "passed"},
+                report,
                 {},
                 require_ingest=True,
             )
@@ -252,9 +260,11 @@ class FullMagValidReportTests(unittest.TestCase):
                 zf.writestr("release-qualification-receipt.json", json.dumps(signed_receipt))
             dossier_bytes = zip_buf.getvalue()
             mode_state = {"block": False}
+            requests: list[dict[str, object]] = []
 
             class MockHubHandler(http.server.BaseHTTPRequestHandler):
                 def do_POST(self) -> None:  # noqa: N802
+                    requests.append(read_json_request(self))
                     if mode_state["block"]:
                         self.send_response(409)
                         self.send_header("Content-Type", "application/json")
@@ -312,6 +322,10 @@ class FullMagValidReportTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(fail_rc, 1)
+                self.assertEqual(requests, [
+                    {"git_commit": commit_sha, "source_snapshot_sha256": snapshot_sha},
+                    {"git_commit": commit_sha, "source_snapshot_sha256": None},
+                ])
             finally:
                 hub_srv.shutdown()
                 hub_srv.server_close()

@@ -9,10 +9,11 @@ owner: fullmag-public-docs
 (public-docs-tutorials-control-room-magnonic-crystal-fmr)=
 # Magnonic Crystal FMR Modes — FDM Time-Domain vs FEM Time-Domain vs FEM k=0 Eigensolve
 
-Benchmark ferromagnetic resonance (FMR) spectra, resonant eigenfrequencies, and 2D/3D spatial mode
-localization in a **2D periodic $1\,\mu\mathrm{m} \times 1\,\mu\mathrm{m} \times 20\,\mathrm{nm}$
-Permalloy ($\mathrm{Ni}_{80}\mathrm{Fe}_{20}$) antidot magnonic crystal** across all three of
-FullMag's spectral analysis engines inside the Control Room:
+This tutorial compares time-domain ferromagnetic resonance (FMR) spectra with linear eigenmodes
+in a **2D periodic $1\,\mu\mathrm{m} \times 1\,\mu\mathrm{m} \times 20\,\mathrm{nm}$ Permalloy
+($\mathrm{Ni}_{80}\mathrm{Fe}_{20}$) antidot crystal**. It uses FDM and FEM workflows in Control
+Room to compare frequencies, mode profiles, and solver costs. For a shorter introduction to
+eigensolve setup and mode inspection, see {doc}`eigensolve`.
 
 1. **Part 1 — FDM Time-Domain FMR & Mode Imaging (`GPU · CUDA · f64`):** structured
    $100 \times 100 \times 1$ grid ($\Delta z = 20\,\mathrm{nm}$, 1 cell through thickness),
@@ -24,19 +25,20 @@ FullMag's spectral analysis engines inside the Control Room:
    demagnetization, identical $\operatorname{sinc}$ RF excitation, and GPU `cuFFT` spectral
    analysis.
 3. **Part 3 — FEM $k = 0$ Eigensolve from the Relaxed State (`CPU · SLEPc/MUMPS · f64`):**
-   exact linearized Landau–Lifshitz–Gilbert (LLG) coupled $(q, \phi)$ generalized eigenvalue
-   solution at the Brillouin-zone center $\Gamma = (0, 0, 0)$ on the **exact same 1-layer FEM
-   mesh and relaxed equilibrium**, exposing both FMR-active symmetric modes and dark/antisymmetric
-   magnonic modes to $\sim 10^{-15}$ coupled residual.
-4. **Part 4 — Cross-Solver & Cross-Discretization Benchmark Comparison:** quantitative frequency,
-   $\Delta f$ (MHz and %), equilibrium energy, spatial mode profile, DOF, and wall-clock runtime
-   comparison separating **Cartesian staircasing** from **consistent vs. lumped FEM mass
-   discretization**—powered by an interactive multi-tab explorer built directly from the real
-   simulation datasets.
+   linearized Landau–Lifshitz–Gilbert (LLG) coupled $(q, \phi)$ generalized eigenvalue
+   solution at the Brillouin-zone center $\Gamma = (0, 0, 0)$ on the same 1-layer FEM
+   mesh and relaxed equilibrium. It returns both FMR-active symmetric modes and dark or
+   antisymmetric modes, with coupled residuals near $10^{-15}$.
+4. **Part 4 — Cross-Solver & Cross-Discretization Comparison:** compares frequencies, $\Delta f$
+   (MHz and %), equilibrium energy, mode profiles, DOFs, and run times. The interactive explorer
+   uses the three simulation datasets to show Cartesian staircasing and consistent vs. lumped FEM
+   mass discretization.
 
-You need a running Control Room with CUDA GPU support for Parts 1–2 (and multi-core CPU for the
-SLEPc eigensolver in Part 3); see {doc}`/getting-started/installation` and
-{doc}`/getting-started/choosing-a-solver` for setup and solver-selection background.
+Parts 1 and 2 use GPU (CUDA); Part 3 uses the CPU with SLEPc/MUMPS. **Auto (Smart)** selects an
+available CUDA device; it does not switch a GPU request to CPU. To run on CPU, choose CPU when
+creating the simulation. The reported GPU timings below come from an RTX 4080 SUPER. See
+{doc}`/getting-started/installation` and {doc}`/getting-started/choosing-a-solver` for setup and
+device selection.
 
 | Study parameter | Value | Physical / numerical role |
 | --- | --- | --- |
@@ -56,10 +58,9 @@ SLEPc eigensolver in Part 3); see {doc}`/getting-started/installation` and
 
 ## 1. Physical Model: FMR Modes in a 2D Permalloy Antidot Crystal
 
-Cutting a periodic square lattice of circular holes (antidots) into a continuous thin Permalloy film
-transforms the single uniform Kittel ferromagnetic resonance into a rich spectrum of spatially
-segregated magnonic modes. Understanding the static internal-field landscape and reflection
-symmetries clarifies every peak and discrepancy encountered across the three numerical solvers.
+Circular holes in the Permalloy film create a periodic internal-field landscape. Its FMR spectrum
+contains modes localized near the holes and modes spread through the film. The field and reflection
+symmetries help explain their frequencies and spatial profiles across the three workflows.
 
 ### 1.1 Inhomogeneous demagnetizing field and mode localization
 
@@ -93,7 +94,7 @@ film thickness** ($\Delta z = 20\ \mathrm{nm}$ in FDM; `through_thickness_elemen
 nodal $z$-planes at $z = \pm 10\ \mathrm{nm}$ in FEM). In a $20\ \mathrm{nm}$ Permalloy film
 ($l_{\mathrm{ex}} = 5.69\ \mathrm{nm}$), the first perpendicular standing spin-wave (PSSW,
 $p = 1$, $k_z = \pi/d$) mode lies near $16\text{–}18\ \mathrm{GHz}$, so restricting to one
-through-thickness layer isolates the fundamental ($p = 0$) in-plane magnonic crystal spectrum cleanly
+   through-thickness layer isolates the fundamental ($p = 0$) in-plane magnonic crystal spectrum
 while keeping both 3D FEM and GPU FDM runs fast.
 
 In **time-domain studies (Parts 1 and 2)**, the unit magnetization $\mathbf{m}(\mathbf{r}, t)$
@@ -103,8 +104,8 @@ $$\frac{\partial \mathbf{m}}{\partial t} = -\frac{\gamma_0}{1 + \alpha^2} \left(
 
 $$\mathbf{H}_{\mathrm{eff}}(\mathbf{r}, t) = \frac{2 A_{\mathrm{ex}}}{\mu_0 M_s}\nabla^2 \mathbf{m} + \mathbf{H}_{\mathrm{demag}}^{\mathrm{PBC}}[\mathbf{m}] + \frac{\mathbf{B}_0}{\mu_0} + \frac{B_0^{\mathrm{rf}}}{\mu_0}\,\operatorname{sinc}\!\left(2\pi f_c (t - t_0)\right)\hat{\mathbf{e}}_z.$$
 
-Crucially, **FDM** and **FEM** implement 2D periodic demagnetization via two distinct mathematical
-operators ({doc}`/numerical-methods/demag-solvers/periodic-demag`):
+**FDM** and **FEM** implement 2D periodic demagnetization with different operators
+({doc}`/numerical-methods/demag-solvers/periodic-demag`):
 
 - **FDM (`truncated_images`, `images = (8, 8, 0)`):** sums the exact rectangular Newell demagnetizing
   tensor over $17 \times 17 = 289$ periodic lattice replicas
@@ -142,8 +143,8 @@ spatial parity under $(x, y)$ reflections:
   dynamic moment $\int_{\Omega_m} \delta m_z\,dV \neq 0$, coupling directly to the spatially uniform
   RF pulse $\mathbf{B}_{\mathrm{rf}}(t) \parallel +\hat{\mathbf{z}}$ in Parts 1 and 2.
 - **FMR-inactive ("dark") modes** carry odd parity along $x$ or $y$ (or strong internal phase
-  cancellation, $\int \delta m_z\,dV \approx 0$). They are **strictly absent** from uniform-RF
-  time-domain FMR spectra yet are **resolved completely** by the Part 3 $k = 0$ eigensolver—including
+  cancellation, $\int \delta m_z\,dV \approx 0$). A uniform RF drive does not excite these modes,
+  but the Part 3 $k = 0$ eigensolver returns them, including
   the antisymmetric partner of the fundamental hole-edge doublet and a dense band of dark
   backward-volume standing waves between $8.49$ and $8.77\ \mathrm{GHz}$.
 
@@ -164,7 +165,7 @@ spatial parity under $(x, y)$ reflections:
 :class: fm-ui-figure
 :width: 100%
 
-Part 1, Step 2.1a: **New simulation** dialog configured for **FDM**, **Double (`f64`)**, and
+**New simulation** dialog configured for **FDM**, **Double (`f64`)**, and
 **GPU (CUDA)** (`Auto (Smart)` → `RTX 4080 SUPER`).
 ```
 
@@ -183,7 +184,7 @@ Part 1, Step 2.1a: **New simulation** dialog configured for **FDM**, **Double (`
 :class: fm-ui-figure
 :width: 100%
 
-Part 1, Step 2.1b: `Py_Antidot` unit cell constructed by **Boolean Difference** (`Box 1 × 1 × 0.02 µm`
+`Py_Antidot` unit cell constructed by **Boolean Difference** (`Box 1 × 1 × 0.02 µm`
 minus centered `Cylinder R = 200 nm, H = 20 nm`), leaving a `300 nm` inter-hole ligament width.
 ```
 
@@ -203,7 +204,7 @@ minus centered `Cylinder R = 200 nm, H = 20 nm`), leaving a `300 nm` inter-hole 
 :class: fm-ui-figure
 :width: 100%
 
-Part 1, Step 2.2a: `Permalloy (Ni80Fe20)` material constants assigned to `Py_Antidot`
+`Permalloy (Ni80Fe20)` material constants assigned to `Py_Antidot`
 ($M_s = 800\ \mathrm{kA/m}$, $A_{\mathrm{ex}} = 13\ \mathrm{pJ/m}$, $\alpha = 0.01$,
 $l_{\mathrm{ex}} = 5.69\ \mathrm{nm}$).
 ```
@@ -223,7 +224,7 @@ $l_{\mathrm{ex}} = 5.69\ \mathrm{nm}$).
 :class: fm-ui-figure
 :width: 100%
 
-Part 1, Step 2.2b: **Global Physics** with **Demagnetization**, **External magnetic field
+**Global Physics** with **Demagnetization**, **External magnetic field
 ($100\ \mathrm{mT}\ +\hat{\mathbf{x}}$)**, and **2D Periodic boundary conditions (`X`, `Y`;
 `truncated_images` `(8, 8, 0)`)** enabled.
 ```
@@ -240,7 +241,7 @@ Part 1, Step 2.2b: **Global Physics** with **Demagnetization**, **External magne
    | Time origin | **Stage local** | Active only during `Run 2` (off during `Relax 1`) |
    | Waveform / Cutoff ($f_c$) / Center ($t_0$) | **Sinc pulse** · `20 GHz` · `0.25 ns` | Flat spectral bandwidth across $0\text{–}20\ \mathrm{GHz}$ |
 
-   Inspect the live **$B(t)$** waveform preview peaking cleanly at `1 mT` at $t_0 = 0.25\ \mathrm{ns}$,
+   Inspect the **$B(t)$** waveform preview, which peaks at `1 mT` at $t_0 = 0.25\ \mathrm{ns}$,
    then click **Apply**.
 
 ```{figure} /_static/images/tutorials/control-room-magnonic-crystal-fmr/a05-fdm-rf-sinc-drive.png
@@ -248,7 +249,7 @@ Part 1, Step 2.2b: **Global Physics** with **Demagnetization**, **External magne
 :class: fm-ui-figure
 :width: 100%
 
-Part 1, Step 2.2c: **Uniform sinc pulse** (`1 mT` along $+\hat{\mathbf{z}}$, $f_c = 20\ \mathrm{GHz}$,
+**Uniform sinc pulse** (`1 mT` along $+\hat{\mathbf{z}}$, $f_c = 20\ \mathrm{GHz}$,
 $t_0 = 0.25\ \mathrm{ns}$, **Stage local**) with its live temporal waveform preview.
 ```
 
@@ -266,10 +267,10 @@ $t_0 = 0.25\ \mathrm{ns}$, **Stage local**) with its live temporal waveform prev
 **Interpreting the Exchange Length Guard ($\Delta / l_{\mathrm{ex}} = 1.76$):** Control Room
 transparently flags that $\Delta x = \Delta y = 10\ \mathrm{nm}$ exceeds Permalloy's exchange length
 $l_{\mathrm{ex}} = 5.69\ \mathrm{nm}$. For extended long-wavelength magnonic modes
-($\lambda \gtrsim 200\ \mathrm{nm}$), $10\ \mathrm{nm}$ in-plane spacing keeps the GPU benchmark
+   ($\lambda \gtrsim 200\ \mathrm{nm}$), $10\ \mathrm{nm}$ in-plane spacing keeps this GPU run
 fast and accurate to $< 1\%$; however, the staircased $10\ \mathrm{nm}$ pixel boundary around the
 curved $R = 200\ \mathrm{nm}$ antidot introduces strong artificial corner pinning on localized edge
-modes—a key discretization artifact quantified directly against smooth FEM in Part 4.
+modes. Part 4 compares this effect with smooth FEM.
 ```
 
 ```{figure} /_static/images/tutorials/control-room-magnonic-crystal-fmr/a06-fdm-grid-1layer.png
@@ -277,7 +278,7 @@ modes—a key discretization artifact quantified directly against smooth FEM in 
 :class: fm-ui-figure
 :width: 100%
 
-Part 1, Step 2.3a: Materialized **`100 × 100 × 1`** FDM structured grid (`10 × 10 × 20 nm`, 1 cell
+Materialized **`100 × 100 × 1`** FDM structured grid (`10 × 10 × 20 nm`, 1 cell
 through the `20 nm` thickness, `8,736` active magnetic cells) ready for GPU execution.
 ```
 
@@ -296,7 +297,7 @@ through the `20 nm` thickness, `8,736` active magnetic cells) ready for GPU exec
 :class: fm-ui-figure
 :width: 100%
 
-Part 1, Step 2.3b: Two-stage FDM study (`Relax 1` → `Run 2`, `6.0 ns`) with continuous HDF5
+Two-stage FDM study (`Relax 1` → `Run 2`, `6.0 ns`) with continuous HDF5
 streaming (`py_mc_fmr_fdm.h5`, field `m` every `12.5 ps`, scalar table every `5.0 ps`).
 ```
 
@@ -317,15 +318,15 @@ streaming (`py_mc_fmr_fdm.h5`, field `m` every `12.5 ps`, scalar table every `5.
 :class: fm-ui-figure
 :width: 100%
 
-Part 1, Step 2.3c: Relaxed FDM equilibrium state (`3,959` steps, `20.58 s`, $\langle m_x \rangle = 0.993920$,
+Relaxed FDM equilibrium state (`3,959` steps, `20.58 s`, $\langle m_x \rangle = 0.993920$,
 $\max|m_y| = 0.6723$) displaying the characteristic four-lobe dipolar flower texture around the
 `400 nm` antidot rim.
 ```
 
 ### 2.4 GPU `cuFFT` FMR spectrum and 2D/3D spatial mode visualization
 
-1. Open **Analyze → Postprocess** (or click **Results → Postprocess `.zarr` / `.h5`**), load
-   `py_mc_fmr_fdm.h5`, and configure the temporal FFT pipeline:
+1. Open `py_mc_fmr_fdm.h5` in **Analyze Studio → Postprocess**. From the active simulation, use
+   **Results → Postprocess `.zarr` / `.h5`** to open the same tool. Configure the temporal FFT:
    - **Component:** `m_z` · **Baseline:** `Initial (m − m₀)` · **Taper Window:** `Hann` ·
      **Zero-Pad:** `4×` ($\Delta f = 0.04158\ \mathrm{GHz}$) · **Remove 0 Hz:** `ON` · **Transform
      Operation:** `FFT` · **Compute Device:** `GPU`.
@@ -341,7 +342,7 @@ $\max|m_y| = 0.6723$) displaying the characteristic four-lobe dipolar flower tex
 :class: fm-ui-figure
 :width: 100%
 
-Part 1, Step 2.4a: **Analyze → Postprocess** GPU `cuFFT` FMR spectrum (`m_z`, `Hann`, `4×` pad,
+**Analyze Studio → Postprocess** GPU `cuFFT` FMR spectrum (`m_z`, `Hann`, `4×` pad,
 `cuda_cufft_full`) identifying all 7 magnonic crystal resonances (`3.05–13.30 GHz`).
 ```
 
@@ -357,7 +358,7 @@ Part 1, Step 2.4a: **Analyze → Postprocess** GPU `cuFFT` FMR spectrum (`m_z`, 
 
 3. Click **`#6 3.05 GHz Q=12`** (then switch to **2D** view with **Inferno** colormap) to image
    the localized hole-edge mode directly in real space: `99.9%` of its dynamic energy sits inside
-   twin razor-sharp $\pm X$ dipolar wells at the hole poles ($x = 0.3\ \mathrm{\mu m}$ and
+   twin localized $\pm X$ dipolar wells at the hole poles ($x = 0.3\ \mathrm{\mu m}$ and
    $0.7\ \mathrm{\mu m}$ in unit-cell coordinates), confirmed by the live **1D Chord Cut** below the
    map (`Zero crossings: 2`).
 
@@ -366,7 +367,7 @@ Part 1, Step 2.4a: **Analyze → Postprocess** GPU `cuFFT` FMR spectrum (`m_z`, 
 :class: fm-ui-figure
 :width: 100%
 
-Part 1, Step 2.4b: **Analyze 2D** spatial amplitude map $|\tilde{m}_z(x, y)|$ at **`3.05 GHz`**
+**Analyze 2D** spatial amplitude map $|\tilde{m}_z(x, y)|$ at **`3.05 GHz`**
 (`Peak #6`), revealing twin tightly localized dipolar wells at the $\pm X$ antidot poles (`99.9%`
 edge energy).
 ```
@@ -380,7 +381,7 @@ edge energy).
 :class: fm-ui-figure
 :width: 100%
 
-Part 1, Step 2.4c: **Analyze 2D** spatial amplitude map at **`8.88 GHz`** (`Peak #1`), showing the
+**Analyze 2D** spatial amplitude map at **`8.88 GHz`** (`Peak #1`), showing the
 dominant extended FMR mode filling the vertical bulk corridors between periodic antidot columns.
 ```
 
@@ -389,7 +390,7 @@ dominant extended FMR mode filling the vertical bulk corridors between periodic 
 :class: fm-ui-figure
 :width: 100%
 
-Part 1, Step 2.4d: **Analyze 3D** spatial mode visualization at **`8.88 GHz`** combining Inferno
+**Analyze 3D** spatial mode visualization at **`8.88 GHz`** combining Inferno
 $|\tilde{m}_z|$ shading with 3D dynamic magnetization arrows.
 ```
 
@@ -397,7 +398,7 @@ $|\tilde{m}_z|$ shading with 3D dynamic magnetization arrows.
 
 ## Part 2 — FEM Time-Domain FMR & Mode Imaging (GPU MFEM/CUDA)
 
-Now repeat the exact same physical experiment on a smooth, boundary-conforming **1-layer
+Repeat the same physical experiment on a smooth, boundary-conforming **1-layer
 finite-element mesh** using FullMag's native **MFEM/CUDA** GPU solver—eliminating Cartesian
 staircasing around the $R = 200\ \mathrm{nm}$ circular antidot.
 
@@ -414,14 +415,13 @@ staircasing around the $R = 200\ \mathrm{nm}$ circular antidot.
 :class: fm-ui-figure
 :width: 100%
 
-Part 2, Step 3.1a: **New simulation** dialog configured for **FEM**, **Double (`f64`)**, and
+**New simulation** dialog configured for **FEM**, **Double (`f64`)**, and
 **GPU (CUDA)** (`fem-gpu` native MFEM/CUDA runtime).
 ```
 
-2. Author the **exact same geometry, material, texture, bias, and 2D periodicity** as Part 1:
+2. Use the same geometry, material, texture, bias, and 2D periodicity as Part 1:
    - **Geometry:** `Box(1000, 1000, 20 nm)` minus centered `Cylinder(R = 200 nm, H = 20 nm)`.
-     *(Keeping the cylinder height equal to `20 nm` verbatim allows FullMag's thin-film mesher to
-     partition the perforated slab cleanly into **1 exact layer** through $Z$.)*
+     *(Use the same `20 nm` thickness as the film so the mesher creates one layer through $Z$.)*
    - **Material & Texture:** Permalloy ($M_s = 800\ \mathrm{kA/m}$, $A_{\mathrm{ex}} = 13\ \mathrm{pJ/m}$,
      $\alpha = 0.01$), Uniform $+\hat{\mathbf{x}}$ initial magnetization.
    - **Global Physics:** Exchange, Demagnetization (`poisson_robin`), External Zeeman
@@ -433,7 +433,7 @@ Part 2, Step 3.1a: **New simulation** dialog configured for **FEM**, **Double (`
 :class: fm-ui-figure
 :width: 100%
 
-Part 2, Step 3.1b: Identical `1000 × 1000 × 20 nm` circular antidot and `Permalloy (Ni80Fe20)`
+Identical `1000 × 1000 × 20 nm` circular antidot and `Permalloy (Ni80Fe20)`
 constitutive parameters authored in the FEM GPU workspace.
 ```
 
@@ -457,7 +457,7 @@ constitutive parameters authored in the FEM GPU workspace.
 :class: fm-ui-figure
 :width: 100%
 
-Part 2, Step 3.2a: **Py_Antidot Mesh** policy configuring **`P1 Linear (1)`** elements and
+**Py_Antidot Mesh** policy configuring **`P1 Linear (1)`** elements and
 **`1 layer (2 node planes)`** through the `20 nm` film thickness (`hmin = 12 nm`, `hmax = 40 nm`).
 ```
 
@@ -477,7 +477,7 @@ Part 2, Step 3.2a: **Py_Antidot Mesh** policy configuring **`P1 Linear (1)`** el
 :class: fm-ui-figure
 :width: 100%
 
-Part 2, Step 3.2b: Realized periodic **Shared-Domain Mesh** (`15,456` local nodes, `81,580`
+Realized periodic **Shared-Domain Mesh** (`15,456` local nodes, `81,580`
 tetrahedra, `12,828` boundary faces, `Min edge 7.98 nm`) enclosed by the exact-cell
 `1000 × 1000 × 600 nm` periodic airbox wireframe.
 ```
@@ -499,12 +499,12 @@ tetrahedra, `12,828` boundary faces, `Min edge 7.98 nm`) enclosed by the exact-c
 :class: fm-ui-figure
 :width: 100%
 
-Part 2, Step 3.3a: FEM **`Run 2`** stage (`6.0 ns`, `dt = 0.2 ps`) with continuous HDF5 streaming
+FEM **`Run 2`** stage (`6.0 ns`, `dt = 0.2 ps`) with continuous HDF5 streaming
 (`py_mc_fmr_fem.h5`, field `m` every `12.5 ps`, table every `5.0 ps`).
 ```
 
 3. Click **Compute** (**F5**) on the `RTX 4080 SUPER` (`FEM GPU double · native MFEM/CUDA`):
-   - **`Relax 1`** converges in just **`29` Projected Gradient BB steps** (`56.57 s` standalone wall
+   - **`Relax 1`** converges in **`29` Projected Gradient BB steps** (`56.57 s` standalone wall
      time) to `max_torque = 6.949e-7 T` (`0.553 A/m`), yielding $\langle m_x \rangle = 0.995092$,
      $\max|m_y| = 0.562$, $E_{\mathrm{ex}} = 7.1317 \times 10^{-19}\ \mathrm{J}$,
      $E_{\mathrm{demag}} = 3.0745 \times 10^{-17}\ \mathrm{J}$ (**`26.6%` lower than the
@@ -520,7 +520,7 @@ Part 2, Step 3.3a: FEM **`Run 2`** stage (`6.0 ns`, `dt = 0.2 ps`) with continuo
 :class: fm-ui-figure
 :width: 100%
 
-Part 2, Step 3.3b: Converged **`Relax 1`** telemetry (`ProjectedGradientBb`, `29` steps,
+Converged **`Relax 1`** telemetry (`ProjectedGradientBb`, `29` steps,
 `max_torque = 6.95e-7 T`) and smooth boundary-conforming equilibrium state on the FEM GPU mesh.
 ```
 
@@ -529,14 +529,14 @@ Part 2, Step 3.3b: Converged **`Relax 1`** telemetry (`ProjectedGradientBb`, `29
 :class: fm-ui-figure
 :width: 100%
 
-Part 2, Step 3.3c: Completed `6.0 ns` **FEM-TD GPU** dynamics stage (`30,323` RK4 steps, `513.38 s`
+Completed `6.0 ns` **FEM-TD GPU** dynamics stage (`30,323` RK4 steps, `513.38 s`
 total study wall time), ready for GPU `cuFFT` postprocessing via **Open in Analyze → Postprocess**.
 ```
 
 ### 3.4 GPU `cuFFT` FEM FMR spectrum and spatial mode note
 
-1. Click **Open in Analyze → Postprocess**, select `py_mc_fmr_fem.h5` (`171.0 MiB`,
-   `481 × 15456 × 1 × 1`), and run the exact same GPU `cuFFT` pipeline (`m_z`, `Initial (m − m₀)`,
+1. Click **Open in Analyze → Postprocess** to open `py_mc_fmr_fem.h5` in **Analyze Studio → Postprocess**
+   (`171.0 MiB`, `481 × 15456 × 1 × 1`), then run the same GPU `cuFFT` pipeline (`m_z`, `Initial (m − m₀)`,
    `Hann`, `4×` zero-pad, `GPU`: **`461.6 ms`** coherent / **`580.2 ms`** incoherent).
 2. Control Room extracts **5 incoherent peaks** (`3.73, 8.05, 8.83, 10.11, 10.83 GHz`) and **4
    coherent FMR peaks** (`8.73, 8.97, 10.11, 10.89 GHz`):
@@ -546,7 +546,7 @@ total study wall time), ready for GPU `cuFFT` postprocessing via **Open in Analy
 :class: fm-ui-figure
 :width: 100%
 
-Part 2, Step 3.4: **Analyze → Postprocess** GPU `cuFFT` FEM FMR spectrum (`py_mc_fmr_fem.h5`)
+**Analyze Studio → Postprocess** GPU `cuFFT` FEM FMR spectrum (`py_mc_fmr_fem.h5`)
 showing the smooth-rim hole-edge mode shifted up to **`3.73 GHz`** (`+679 MHz` vs. FDM), dominant
 bulk peak at **`8.83 GHz`**, and horizontal-channel peak at **`10.11 GHz`**.
 ```
@@ -562,9 +562,9 @@ bulk peak at **`8.83 GHz`**, and horizontal-channel peak at **`10.11 GHz`**.
 
 ```{note}
 **FEM-TD vs. FEM Eigensolve spatial mode visualization:** Because unstructured FEM trajectories
-store flat nodal arrays (`[Nt, 3 * N_nodes]`), Control Room's **Analyze → Postprocess** computes
+store flat nodal arrays (`[Nt, 3 * N_nodes]`), Control Room's **Analyze Studio → Postprocess** computes
 the full 1D `FMR / χ(f)` spectrum on GPU while native 2D/3D unstructured `fem-surface` modal
-rendering is provided directly in **Analyze → Eigensolve** (Part 3). In Part 4 below, the
+rendering is provided directly in **Analyze Studio → Eigensolve** (Part 3). In Part 4 below, the
 interactive **Spatial Mode Maps** tab also projects per-node FFT amplitudes from `py_mc_fmr_fem.h5`
 directly onto the $z = +10\ \mathrm{nm}$ triangulation for side-by-side comparison against both FDM
 and FEM $k = 0$ Eigensolve.
@@ -572,18 +572,17 @@ and FEM $k = 0$ Eigensolve.
 
 ---
 
-## Part 3 — FEM $k = 0$ Eigensolve from the Relaxed State (CPU SLEPc/MUMPS)
+## Part 3 — FEM $k = 0$ eigensolve from the relaxed state (CPU SLEPc/MUMPS)
 
-In Parts 1 and 2, obtaining a $0.04\ \mathrm{GHz}$-padded spectrum required integrating $24{,}000\text{–}30{,}323$
-time steps over $6.0\ \mathrm{ns}$—and still hid every dark/odd symmetry mode. Now compute the
-**exact $\Gamma$-point ($k = 0$) eigenmodes directly from the relaxed FEM equilibrium** on the
-**exact same `15,456`-node periodic mesh**.
+The time-domain runs estimate the spectrum from a finite trajectory; a uniform RF drive also
+leaves dark modes unexcited. Here, compute the $\Gamma$-point ($k = 0$) eigenmodes from the
+relaxed FEM equilibrium on the same `15,456`-node periodic mesh.
 
-### 4.1 Create the clean FEM CPU modal session and configure `Relax → Eigenmodes`
+### 4.1 Create the FEM CPU eigensolve session and configure `Relax → Eigenmodes`
 
 1. Open **Home → FEM simulation**, name it `Py Magnonic Crystal FMR (FEM Eigen)`, and select
    **FEM · Double (`f64`) · CPU** (`fem-cpu-native · native MFEM/hypre`).
-2. Author the **exact same geometry, material, texture, static bias (`100 mT +X`), 2D PBC
+2. Use the same geometry, material, texture, static bias (`100 mT +X`), 2D PBC
    (`periodic_airbox_k0`), airbox (`1000 × 1000 × 600 nm`), and 1-layer thin-film mesh policy** as
    Part 2—with **zero RF `field_drives`** (linearized eigenmode analysis solves the autonomous
    tangent-plane operator around static equilibrium without external time-dependent drives). Build
@@ -602,7 +601,7 @@ time steps over $6.0\ \mathrm{ns}$—and still hid every dark/odd symmetry mode.
 :class: fm-ui-figure
 :width: 100%
 
-Part 3, Step 4.1a: **`Eigenmodes 2`** stage (**Setup & Equilibrium** tab) configured for **`FMR k = 0`**,
+**`Eigenmodes 2`** stage (**Setup & Equilibrium** tab) configured for **`FMR k = 0`**,
 **`N = 28`**, **`Band window [2.5, 11.5] GHz`**, and certified handoff from **`Preceding Relax stage`**.
 ```
 
@@ -621,7 +620,7 @@ Part 3, Step 4.1a: **`Eigenmodes 2`** stage (**Setup & Equilibrium** tab) config
 :class: fm-ui-figure
 :width: 100%
 
-Part 3, Step 4.1b: **`Eigenmodes 2`** (**Physics & Wavevector** tab) configured with **`Full 2×2`**,
+**`Eigenmodes 2`** (**Physics & Wavevector** tab) configured with **`Full 2×2`**,
 dynamic demagnetization **ON**, **`Conservative (α = 0)`**, **`Periodic airbox (k = 0)`**, and
 periodic lateral boundary pairs `["x_faces", "y_faces"]`.
 ```
@@ -635,13 +634,13 @@ periodic lateral boundary pairs `["x_faces", "y_faces"]`.
      $E_{\mathrm{tot}} = -1.361293 \times 10^{-15}\ \mathrm{J}$).
    - **`Eigenmodes 2` (`k0_poisson_airbox_cpu_schur_slepc`)** assembles **`4,044` magnetic tangent
      DOFs ($q$) + `13,952` periodic scalar-potential DOFs ($\phi$) = `17,996` augmented DOFs** and
-     solves all **`28` certified $\Gamma$-point eigenmodes (`5.2627–8.9524 GHz`)** in just
-     **`97.99 s`** (`233.29 s` total end-to-end study wall time)—every single mode certified to
-     coupled block residual **$\varepsilon_{\mathrm{full}} \le 7.53 \times 10^{-15}$**!
+     solves all **`28` certified $\Gamma$-point eigenmodes (`5.2627–8.9524 GHz`)** in
+     **`97.99 s`** (`233.29 s` total study wall time). Each mode has a coupled block residual
+     **$\varepsilon_{\mathrm{full}} \le 7.53 \times 10^{-15}$**.
    - The built-in demag operator probe verifies global periodic thin-film demagnetizing factors
      $N_y = 0.008206$ and $N_z = 0.977243$ (reflecting the $12.5\%$ antidot aperture).
-2. Open **Analyze → Eigensolve** (click **Results → Eigenmodes** in the Model tree), set
-   `Gilbert α = 0.01`, click **Load Modes (Cap 32)**, and enable **Show dimensionless shape
+2. Open the result in **Analyze Studio → Eigensolve** from **Results → Eigenmodes**. Set
+   `Gilbert α = 0.01`, choose **Load Modes (Cap 32)**, and enable **Show dimensionless shape
    diagnostics** to inspect the complete 28-mode eigenfrequency table, mode-field thumbnails,
    Hermitian overlap orthogonality matrix, effective mode volume $V_{\mathrm{eff}}/V$, precession
    ellipticity $|m_y|/|m_z|$, and RF coupling factors ($\mathrm{coh}_y$, $\mathrm{coh}_z$).
@@ -651,7 +650,7 @@ periodic lateral boundary pairs `["x_faces", "y_faces"]`.
 :class: fm-ui-figure
 :width: 100%
 
-Part 3, Step 4.2a: **Analyze → Eigensolve** displaying all `28` certified $\Gamma = (0, 0, 0)$
+**Analyze Studio → Eigensolve** displaying all `28` certified $\Gamma = (0, 0, 0)$
 eigenmodes (`5.2627–8.9524 GHz`, $\varepsilon_{\mathrm{full}} \le 7.53 \times 10^{-15}$), loaded
 spatial thumbnails, Hermitian overlap matrix, and dimensionless modal diagnostics.
 ```
@@ -666,7 +665,7 @@ resolved across the 28-mode $\Gamma$-point spectrum:
 | `m02–m03` (#3–4) | `7.5890–7.7288` | `≤7.53e-15` | **Dark** | `0.007–0.009` | `1.38–1.44` | `≤0.046 / ≤0.012` | `mixed / odd` | 1st azimuthal-nodal hole-edge doublet (odd in $y$, `90–95%` edge) |
 | `m04–m05` (#5–6) | `7.9924–8.0092` | `≤3.16e-15` | **Bright** | `0.036–0.038` | `1.98–2.02` | `0.157 / 0.066` | `mixed / even` | **Edge–neck hybrid doublet** (`m05 = 8.009 GHz` matches FEM-TD `8.051 GHz` to `-0.52%`) |
 | `m09` (#10) | `8.4668` | `5.85e-16` | **Bright** | `0.0550` | `1.68` | `0.111 / 0.075` | `even / even` | Upper edge–neck hybrid (`47.7% / 51.9%`; matches FDM `8.427 GHz` to `+0.47%`) |
-| `m10–m19` (#11–20) | `8.4913–8.7674` | `≤9.91e-16` | **Dark** | `0.179–0.380` | `1.89–2.42` | `≤0.030 / ≤0.027` | mixed / odd | **Dense band of 10 dark backward-volume standing waves** (`83–97%` bulk; invisible to uniform FMR!) |
+| `m10–m19` (#11–20) | `8.4913–8.7674` | `≤9.91e-16` | **Dark** | `0.179–0.380` | `1.89–2.42` | `≤0.030 / ≤0.027` | mixed / odd | **Dense band of 10 dark backward-volume standing waves** (`83–97%` bulk; not excited by uniform RF) |
 | `m21` (#22) | `8.8179` | `1.66e-15` | **Super-bright** | `0.2830` | `2.04` | `0.314 / 0.182` | `even / even` | **Companion bright bulk / corridor mode** (`80.2%` bulk; matches FEM-TD `8.827 GHz` to `-0.11%`) |
 | `m23` (#24) | `8.8586` | `3.23e-15` | **Super-bright** | `0.2848` | `2.47` | **`0.582 / 0.420`** | `even / even` | **Dominant fundamental bulk FMR mode** (`88.3%` bulk; strongest RF coupling; matches FDM `8.887 GHz` to `-0.32%`) |
 | `m27` (#28) | `8.9524` | `1.02e-15` | **Bright** | `0.3293` | `1.90` | `0.164 / 0.101` | `mixed / even` | **Upper extended bulk shoulder** (`86.8%` bulk; matches FEM-TD coh `8.970 GHz` to `-0.19%`) |
@@ -682,7 +681,7 @@ resolved across the 28-mode $\Gamma$-point spectrum:
 :class: fm-ui-figure
 :width: 100%
 
-Part 3, Step 4.3a: **Analyze 2D** (`fem-surface`) profile of bright symmetric hole-edge eigenmode
+**Analyze 2D** (`fem-surface`) profile of bright symmetric hole-edge eigenmode
 **`m01` (`Mode 2`, `5.2724 GHz`)**, showing smooth circular-rim localization (`98.1%` $\pm X$ edge
 energy, $V_{\mathrm{eff}}/V = 0.0076$).
 ```
@@ -697,7 +696,7 @@ energy, $V_{\mathrm{eff}}/V = 0.0076$).
 :class: fm-ui-figure
 :width: 100%
 
-Part 3, Step 4.3b: **Analyze 2D** (`fem-surface`) profile of super-bright dominant bulk FMR
+**Analyze 2D** (`fem-surface`) profile of super-bright dominant bulk FMR
 eigenmode **`m23` (`Mode 24`, `8.8586 GHz`)** (`88.3%` outer bulk energy, $\mathrm{coh}_y = 0.582$,
 $\mathrm{coh}_z = 0.420$).
 ```
@@ -707,7 +706,7 @@ $\mathrm{coh}_z = 0.420$).
 :class: fm-ui-figure
 :width: 100%
 
-Part 3, Step 4.3c: **Analyze 3D** WebGL `fem-surface` visualization of **`m23` (`Mode 24`,
+**Analyze 3D** WebGL `fem-surface` visualization of **`m23` (`Mode 24`,
 `8.8586 GHz`)** rendered directly on the compacted boundary-conforming Permalloy antidot surface
 (`R = 200 nm` circular hole, airbox culled) with Inferno amplitude coloring and lifted dynamic
 precession vector arrows.
@@ -717,12 +716,9 @@ precession vector arrows.
 
 ## Part 4 — Cross-Solver & Cross-Discretization Benchmark Comparison
 
-Bringing Parts 1, 2, and 3 onto a single coordinate system isolates every physical and numerical
-mechanism governing micromagnetic resonance accuracy. Explore the live benchmark data directly in
-the interactive four-tab figure below—zoom and hover the overlaid FMR spectra with all 28 active
-and dark eigenmodes, toggle absolute ($\mathrm{MHz}$) vs. relative ($\%$) frequency shifts, compare
-synchronized 2D $|\tilde{m}_z(x, y)|$ mode maps across all three solvers, and inspect exact
-wall-clock timings.
+The interactive figures compare the FMR spectra and mode profiles from Parts 1–3. They show the
+28 bright and dark eigenmodes, absolute ($\mathrm{MHz}$) and relative ($\%$) frequency shifts,
+synchronized 2D $|\tilde{m}_z(x, y)|$ maps, and measured wall-clock times.
 
 <div
   class="fm-doc-fig"
@@ -745,9 +741,9 @@ effective internal-field potential:
 | Zeeman energy $E_{\mathrm{Z}}$ ($\mathrm{J}$) | — | `-1.3893e-15` | `-1.3928e-15` | `-1.3928e-15` | `-0.25%` |
 | Total energy $E_{\mathrm{tot}}$ ($\mathrm{J}$) | — | `-1.3461e-15` | `-1.3613e-15` | `-1.3613e-15` | `-1.13%` (GPU vs. CPU FEM agree to 7 digits) |
 
-Crucially, FEM GPU (`Workflow B`) and FEM CPU (`Workflow C`) converge to the **exact same relaxed
-equilibrium to 7 significant digits**, guaranteeing an apples-to-apples solver comparison between
-FEM Time-Domain and FEM $k = 0$ Eigensolve. The `-26.6%` baseline $E_{\mathrm{demag}}$ difference
+The FEM GPU (`Workflow B`) and FEM CPU (`Workflow C`) runs converge to the same relaxed equilibrium
+within 7 significant digits. This lets us compare FEM Time-Domain and FEM $k = 0$ Eigensolve from
+the same initial state. The `-26.6%` baseline $E_{\mathrm{demag}}$ difference
 and `-43.2%` baseline $E_{\mathrm{ex}}$ difference between FDM (`10 nm`, `images = (8, 8, 0)`) and
 coarse FEM (`h_edge = 30 nm`) do **not** come from a single artifact—the mesh and periodic-image
 convergence audit in Section 5.3 decomposes them quantitatively into four distinct contributions:
@@ -782,12 +778,12 @@ convergence audit in Section 5.3 decomposes them quantitatively into four distin
 | **M4:** Continuous horizontal-channel FMR | `10.424` | `10.106` | *(above `N=28` cutoff `8.95 GHz`)* | `-318.2 MHz` (`-3.05%`) | — | — |
 | **M5:** Quantized horizontal-channel mode | `10.955` | `10.887` | *(above `N=28` cutoff `8.95 GHz`)* | **`-68.7 MHz` (`-0.63%`)** | — | — |
 
-Three major scientific and numerical lessons emerge immediately from this table:
+The comparison highlights three effects:
 
-1. **Sub-percent three-way convergence on extended bulk modes (`< 0.35%`):** On the dominant
-   extended bulk / vertical-corridor FMR mode (`M3`), all three solvers converge tightly—FDM
-   (`8.887 GHz`), FEM-TD (`8.827 GHz` incoherent), and FEM $k = 0$ Eigensolve (`m23 = 8.859 GHz`,
-   `m21 = 8.818 GHz`) agree within **`-28.5 MHz` (`-0.32%`)** and **`-9.3 MHz` (`-0.11%`)**!
+1. **Extended bulk modes agree within a percent:** For the bulk / vertical-corridor mode (`M3`),
+   FDM gives `8.887 GHz`, FEM-TD gives `8.827 GHz` (incoherent), and FEM eigensolve gives
+   `8.859 GHz` (`m23`) and `8.818 GHz` (`m21`). The differences are **`-28.5 MHz` (`-0.32%`)**
+   and **`-9.3 MHz` (`-0.11%`)**.
    Likewise, on the edge–neck hybrid (`m05`, `-0.52%`) and upper bulk shoulder (`m27`, `-0.19%`),
    FEM Time-Domain and FEM $k = 0$ Eigensolve agree to better than $42\ \mathrm{MHz}$.
 2. **Staircasing and periodic-image impact on curved antidot rims (`+678.8 MHz` / `+22.26%`):** On
@@ -798,11 +794,10 @@ Three major scientific and numerical lessons emerge immediately from this table:
    while refining FEM-TD from `h_edge = 30 nm` to `10 nm` raises `M1` to `4.257 GHz` and shifts `M4`
    from `10.059` to `10.250 GHz`, leaving only the `~225 MHz` (`~2.1%`) periodic $P_1$ potential
    offset relative to converged FDM (`10.475 GHz`).
-3. **Consistent $P_1$ mass matrix vs. mass-lumped FEM-TD (Strang–Fix dispersion + static-exchange
-   consistency on sub-element wells):** Why does baseline FEM $k = 0$ Eigensolve place the
-   ultra-localized edge doublet (`M1`, $V_{\mathrm{eff}}/V = 0.0076$, spatial width
-   $\sim 25\ \mathrm{nm} \approx 1$ coarse element along the rim) at `5.263 / 5.272 GHz` while
-   FEM-TD on the exact same coarse mesh finds `3.729 GHz`? In linear $P_1$ finite elements,
+3. **Mass-matrix effects on localized modes:** The FEM eigensolver places the localized edge
+   doublet (`M1`, $V_{\mathrm{eff}}/V = 0.0076$, spatial width
+   $\sim 25\ \mathrm{nm} \approx 1$ coarse element along the rim) at `5.263 / 5.272 GHz`; FEM-TD
+   gives `3.729 GHz` on the same coarse mesh. In linear $P_1$ finite elements,
    explicit time-domain integration uses a **row-sum mass-lumped** nodal matrix (which softens
    short-wavelength modes at $k h \sim 1$), whereas the linearized eigensolver uses the **consistent
    $P_1$ mass matrix** (which stiffens $k h \sim 1$ modes by the classical Strang–Fix factor up to
@@ -815,11 +810,10 @@ Three major scientific and numerical lessons emerge immediately from this table:
 
 ### 5.3 Mesh, periodic-image, and operator convergence audit
 
-To confirm that the large baseline `M1` spread (`3.050` vs. `3.729` vs. `5.272 GHz`) is purely a
-**coarse-mesh / periodic-image discretization effect**—and **not** a solver bug—the table below
-summarizes a systematic convergence sweep on the exact same Permalloy antidot geometry across cell
-size, periodic image count, hole-rim triangulation, airbox height, through-thickness layers, and
-the R-2 consistent static-exchange operator (`RTX 4080 SUPER` + `SLEPc/MUMPS`, `f64`):
+The table below compares the baseline `M1` frequencies (`3.050`, `3.729`, and `5.272 GHz`) across
+mesh sizes and solver settings. The runs use the same Permalloy antidot geometry and vary cell size,
+periodic image count, hole-rim triangulation, airbox height, layer count, and the R-2 static-exchange
+operator (`RTX 4080 SUPER` + `SLEPc/MUMPS`, `f64`):
 
 | Run configuration | $h_{\mathrm{rim}} / l_{\mathrm{ex}}$ | $E_{\mathrm{ex}}$ ($\mathrm{J}$) | $E_{\mathrm{demag}}$ ($\mathrm{J}$) | $\langle m_x \rangle$ | M1 edge ($\mathrm{GHz}$) | M2 hybrid ($\mathrm{GHz}$) | M3 bulk ($\mathrm{GHz}$) | M4 H-ch ($\mathrm{GHz}$) | M7 $\pm Y$ ($\mathrm{GHz}$) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -833,18 +827,17 @@ the R-2 consistent static-exchange operator (`RTX 4080 SUPER` + `SLEPc/MUMPS`, `
 | FEM Eigen `h_edge = 10 nm`, `1L`, `Z = 600 nm` *(R-2)* | `1.76` | `1.059e-18` | `3.167e-17` | `0.994273` | **`4.663 / 4.695`** | `8.344 / 8.355` (`8.484`) | **`8.846–8.909`** | — | — |
 | FEM Eigen `h_edge = 6 nm`, `1L`, `Z = 600 nm` *(pre-R-2)* | `1.05` | `1.160e-18` | `3.183e-17` | `0.994071` | **`4.509 / 4.526`** | **`8.457 / 8.485`** | **`8.862 / 8.910`** | — | — |
 
-Key convergence and invariance findings from this audit:
+The sweep shows:
 
 - **Monotonic three-way convergence to the same physical spectrum:** As the rim mesh and periodic
   images are refined, FDM climbs monotonically toward `M1` (`3.050 → 3.541 → 3.961 GHz`), FEM-TD
   climbs from `3.871 → 4.257 GHz` (while eliminating the coarse-mesh spurious rim band in
   `5.5–7.5 GHz`, which drops from `-13.06 dB` inc / `-25.57 dB` coh down to `-17.75 dB` inc /
   `-35.26 dB` coh), and FEM $k = 0$ Eigensolve descends from `5.414 / 5.436` → `4.663 / 4.695` →
-  `4.509 / 4.526 GHz`—bracketing the continuum hole-edge frequency around **`4.25–4.35 GHz`**!
+  `4.509 / 4.526 GHz`—bracketing the continuum hole-edge frequency around **`4.25–4.35 GHz`**.
   Meanwhile, `M2` converges to **`8.484–8.485 GHz`** (1 MHz agreement), `M3` stays locked at
-  **`8.83–8.91 GHz`**, and the high-frequency $\pm Y$ constriction mode `M7` resolves cleanly in
-  rim-refined FEM-TD at **`13.370 GHz`**, matching `2.5 nm` FDM (**`13.372 GHz`**) to **`2 MHz`
-  (`0.015%`)**!
+  **`8.83–8.91 GHz`**. The high-frequency $\pm Y$ constriction mode `M7` appears in rim-refined
+  FEM-TD at **`13.370 GHz`**, close to `2.5 nm` FDM (**`13.372 GHz`**) by **`2 MHz` (`0.015%`)**.
 - **Consistent static exchange (R-2) A/B verification:** Enabling exact discrete static-exchange
   consistency (`FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE`) shifts the curved
   hole-edge doublet `M1` downward toward FEM-TD by **`-82.2 / -76.4 MHz` (`-1.5%`)** at
@@ -874,25 +867,24 @@ Key convergence and invariance findings from this audit:
 
 ### 5.5 Practical guidance: choosing the right solver
 
-- **Choose FDM Time-Domain GPU (Part 1)** for rapid broadband parameter sweeps ($0\text{–}40\ \mathrm{GHz}$
-  in a single run), nonlinear high-amplitude dynamics, and rectilinear geometries where $O(N \log N)$
-  `cuFFT` demagnetization delivers the fastest turnaround (`193 s` here) and immediate 2D/3D spatial
-  FFT mode slicing. Refine cell size below $l_{\mathrm{ex}}$ when curved-boundary localized edge
-  modes are quantitatively critical.
+- **Choose FDM Time-Domain GPU (Part 1)** for broadband sweeps (up to the sampling limit),
+  nonlinear dynamics, and rectilinear geometries. This example took `193 s` and supports 2D/3D
+  spatial FFT analysis. Refine the cell size below $l_{\mathrm{ex}}$ when resolving modes near curved
+  boundaries.
 - **Choose FEM Time-Domain GPU (Part 2)** when you need **curved, boundary-conforming geometries**
   (circular antidots, rings, cones, STL structures) combined with **nonlinear time-domain excitation**,
   arbitrary broadband pulses, or direct time-resolved transients without staircasing artifacts.
-- **Choose FEM $k = 0$ Eigensolve (Part 3)** whenever you need **machine-precision linear eigenfrequencies**
-  ($10^{-15}$ residual, zero FFT window broadening or finite-$T$ spectral leakage), **complete mode
-  catalogs including dark/antisymmetric states**, modal overlap/ellipticity/effective-volume
-  diagnostics, or smooth 2D/3D `fem-surface` mode rendering—often **faster than FEM Time-Domain**
-  (`233 s` on CPU vs. `513 s` on GPU here for 28 modes!) when targeting a specific frequency window.
+- **Choose FEM $k = 0$ Eigensolve (Part 3)** for linear eigenfrequencies and mode profiles in a
+  selected frequency window. It returns dark and antisymmetric modes, with residuals near
+  $10^{-15}$ and no FFT window broadening or finite-time spectral leakage. You can also inspect
+  modal overlap, ellipticity, effective volume, and smooth 2D/3D `fem-surface` profiles. For these
+  28 modes, the eigensolve took `233 s` on CPU; the FEM time-domain run took `513 s` on GPU.
 
 ---
 
 ## 6. Reproducible Stage-First Python Scripts
 
-Each Control Room workflow in Parts 1–3 maps one-to-one to FullMag's stage-first Python API.
+The scripts below reproduce the three Control Room workflows with FullMag's stage-first Python API.
 
 ### 6.1 Workflow A — FDM Time-Domain FMR (`fdm/gpu/double`)
 

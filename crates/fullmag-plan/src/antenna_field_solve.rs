@@ -617,10 +617,7 @@ pub fn plan_antenna_field_solve_execution(
             target_refs: stage.target_refs.clone(),
             provenance: ProvenancePlanIR {
                 notes: provenance_notes,
-                integrator_resolution: None,
-                physics_graph: None,
-                fem_eigen_execution_resolution: None,
-                gpu_selection: None,
+                ..Default::default()
             },
         },
     ))

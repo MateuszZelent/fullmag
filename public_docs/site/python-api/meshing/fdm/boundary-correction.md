@@ -23,14 +23,16 @@ construction alone.
 
 (python-api-meshing-fdm-boundary-correction-symbols-and-si-units)=
 ## Symbols and SI units
-All geometric lengths use $\mathrm{m}$; dimensionless selectors use $1$.
+
+The volume fraction is dimensionless. `boundary_delta_min` is in metres.
 
 (python-api-meshing-fdm-boundary-correction-assumptions-and-validity)=
 ## Assumptions and validity
-Authoring validation does not prove mesh generation or solver qualification; the realized report is authoritative.
+
+The correction affects cells cut by a surface. A box aligned with cell faces may show little change.
 
 (python-api-meshing-fdm-boundary-correction-problem-statement)=
-## 1. What it is and when to use it
+## 1. When to use it
 
 `FDM.boundary_correction` selects the embedded-boundary policy used by FDM
 operators: `none` is the binary-mask baseline, `volume` is the T0
@@ -44,7 +46,7 @@ This is a numerical correction policy, not a new physical interaction. It
 changes how partially occupied boundary cells contribute to the discrete
 operator while leaving authored geometry and cell size unchanged.
 
-## 3. Example - complete Python script
+## 3. Python example
 
 ```python
 # %% FDM boundary correction policy
@@ -68,11 +70,11 @@ body.m = fm.texture.uniform(1.0, 0.0, 0.0)
 study.stages.add_relax(stage_id="relax", algorithm="llg_overdamped", dt=5e-13, max_steps=100)
 ```
 
-`study.fdm(...)` is the source-backed route for these low-level fields;
-ordinary uniform sizing should use `study.objects.mesh.defaults(...)`.
+Set these options with `study.fdm(...)`. For uniform spacing alone, use
+`study.objects.mesh.defaults(...)`.
 
 (python-api-meshing-fdm-boundary-correction-python-api)=
-## 4. Exact API
+## 4. Python API
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -86,17 +88,25 @@ For FDM CPU and CUDA solver realization details see {ref}`numerical-methods-perf
 
 (python-api-meshing-fdm-boundary-correction-problem-ir)=
 ## ProblemIR
-The request lowers to `backend_policy.discretization_hints.fdm.boundary_correction`, `backend_policy.discretization_hints.fdm.boundary_phi_floor`, and `backend_policy.discretization_hints.fdm.boundary_delta_min`; requested intent remains distinct from the resolved mesh asset and provenance report.
+
+`backend_policy.discretization_hints.fdm` stores `boundary_correction`, `boundary_phi_floor` and `boundary_delta_min`.
 
 (python-api-meshing-fdm-boundary-correction-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
-Requested intent is the Python policy; resolved execution is the realized mesh report. Validation errors identify the violated domain rule, and unsupported combinations fail explicitly without silent fallback.
+
+| Check | What to look for |
+|---|---|
+| Requested intent | The correction mode and the limits on small fractions and distances. |
+| Resolved execution | Check which correction the chosen device and interactions support. |
+| Validation errors | Use a fraction strictly between zero and one and a nonnegative minimum distance. |
+| Unsupported combinations | If the solver rejects `full`, choose a supported mode explicitly. |
 
 (python-api-meshing-fdm-boundary-correction-discrete-realization)=
 ## Discrete realization
-The backend consumes the realized Cartesian grid asset, including sub-cell volume fractions, boundary stencils, and provenance where available.
 
-## 5. How to set it in Control Room
+The `volume` correction weights partially occupied cells. The `full` option also changes boundary stencils and demagnetization where supported.
+
+## 5. Control Room
 
 Default FDM grid sizing is interactive in `apps/control-room/src/modules/inspector/inspectors/mesh/MeshRootSpec.tsx` (`MeshRootInspectorSpecPanel`), whereas authoring `boundary_correction`, `boundary_phi_floor`, and `boundary_delta_min` remains Python-only; realized structured-grid inspection uses the FDM grid and region views described in {doc}`/frontend/meshing/fdm-grid-view`. See [Control Room capability register](/frontend/capability-register).
 
@@ -112,10 +122,11 @@ Default FDM grid sizing is interactive in `apps/control-room/src/modules/inspect
 
 (python-api-meshing-fdm-boundary-correction-validation)=
 ## Validation
-Focused constructor, lowering, and mesh-report tests are the evidence boundary for this page.
+
+Compare the sum of occupied cell volumes with the geometric volume. Repeat at a finer spacing, keeping the correction fixed.
 
 (python-api-meshing-fdm-boundary-correction-limitations)=
-## 7. Limitations and known pitfalls
+## 7. Limitations
 
 - Construction does not prove that a correction kernel executed.
 - `full` may be rejected by interaction, geometry, precision, or device capability.

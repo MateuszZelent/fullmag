@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "react";
-
+import { CornerDownLeft, FileSearch, Search, Terminal, X } from "lucide-react";
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ScenarioRecord } from "@testlab/contracts";
+import { searchTerms } from "../model/v2Helpers";
+import { PortalDialog } from "./PortalDialog";
 
 export interface CommandPaletteAction {
   readonly id: string;
@@ -18,125 +20,85 @@ export interface CommandPaletteProps {
 }
 
 export function CommandPalette(props: CommandPaletteProps) {
+  return props.open ? <PaletteContent {...props} /> : null;
+}
+
+function PaletteContent(props: CommandPaletteProps) {
+  const listId = useId();
   const [query, setQuery] = useState("");
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const [selected, setSelected] = useState(0);
+  const selectedRef = useRef<HTMLDivElement>(null);
+  const items = useMemo(() => {
+    const matches = searchTerms(query);
+    const actions = props.actions.filter(a => matches(a.label + " " + a.detail));
+    const scenarios = props.scenarios
+      .filter(s => matches(s.title + " " + s.scenario_id))
+      .map(s => ({
+        id: "scenario:" + s.scenario_id,
+        label: s.title,
+        detail: s.scenario_id,
+        onRun: () => props.onSelectScenario(s.scenario_id),
+      }));
+    return [...actions, ...scenarios];
+  }, [props.actions, props.scenarios, props.onSelectScenario, query]);
+  const active = Math.min(selected, items.length - 1);
 
-  useEffect(() => {
-    if (!props.open) return;
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setQuery("");
-    inputRef.current?.focus();
+  useLayoutEffect(() => {
+    selectedRef.current?.scrollIntoView({ block: "nearest" });
+  }, [active, query]);
 
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        props.onClose();
-        return;
-      }
-      if (event.key === "Tab" && dialogRef.current) {
-        const focusables = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>(
-            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-          ),
-        );
-        if (focusables.length === 0) return;
-        const first = focusables[0]!;
-        const last = focusables[focusables.length - 1]!;
-        const active = document.activeElement as HTMLElement | null;
-        if (event.shiftKey) {
-          if (!active || active === first || !dialogRef.current.contains(active)) {
-            event.preventDefault();
-            last.focus();
-          }
-        } else if (!active || active === last || !dialogRef.current.contains(active)) {
-          event.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      previousFocusRef.current?.focus();
-    };
-  }, [props.open, props.onClose]);
-
-  if (!props.open) return null;
-
-  const q = query.trim().toLowerCase();
-  const matchedActions = props.actions.filter(
-    (a) =>
-      !q || a.label.toLowerCase().includes(q) || a.detail.toLowerCase().includes(q),
-  );
-  const matchedScenarios = props.scenarios.filter(
-    (s) =>
-      !q ||
-      s.scenario_id.toLowerCase().includes(q) ||
-      s.title.toLowerCase().includes(q),
-  );
+  function run(item: CommandPaletteAction | undefined) {
+    if (!item) return;
+    props.onClose();
+    item.onRun();
+  }
 
   return (
-    <div
-      className="tl-palette-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Paleta poleceń FullMagValid"
-      onClick={props.onClose}
-    >
-      <div
-        ref={dialogRef}
-        className="tl-palette-dialog"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <input
-          ref={inputRef}
-          className="tl-palette-input"
-          placeholder="Wpisz nazwę scenariusza albo polecenie FullMagValid…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
-        <div className="tl-palette-list">
-          {matchedActions.map((action) => (
-            <button
-              key={action.id}
-              type="button"
-              className="tl-menu-item"
-              onClick={() => {
-                props.onClose();
-                action.onRun();
-              }}
-            >
-              <span>{action.label}</span>
-              <span className="tl-menu-shortcut">{action.detail}</span>
-            </button>
-          ))}
-          {matchedScenarios.length > 0 ? <div className="tl-menu-sep" /> : null}
-          {matchedScenarios.map((scenario) => (
-            <button
-              key={scenario.scenario_id}
-              type="button"
-              className="tl-menu-item"
-              onClick={() => {
-                props.onClose();
-                props.onSelectScenario(scenario.scenario_id);
-              }}
-            >
-              <span>{scenario.title}</span>
-              <span className="tl-menu-shortcut">
-                {scenario.scenario_id} · v{scenario.latest_version_number}
-              </span>
-            </button>
-          ))}
-          {matchedActions.length === 0 && matchedScenarios.length === 0 ? (
-            <p style={{ margin: 8, fontSize: 12, color: "var(--fm-text-muted)" }}>
-              Brak dopasowań dla „{query}”.
-            </p>
-          ) : null}
+    <PortalDialog label="Paleta poleceń FullMagValid" className="tl-command-dialog" onDismiss={props.onClose}>
+      <div className="tl-command-body">
+        <div className="tl-command-query">
+          <Search size={19} aria-hidden="true" />
+          <input type="text" role="combobox" data-initial-focus aria-label="Szukaj scenariuszy i poleceń"
+            aria-autocomplete="list" aria-expanded="true" aria-controls={listId}
+            aria-activedescendant={active < 0 ? undefined : listId + "-" + active} autoComplete="off"
+            placeholder="Szukaj scenariuszy i poleceń" value={query}
+            onChange={event => { setSelected(0); setQuery(event.target.value); }}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing || !items.length) return;
+              switch (event.key) {
+                case "ArrowDown": setSelected((active + 1) % items.length); break;
+                case "ArrowUp": setSelected((active + items.length - 1) % items.length); break;
+                case "Home": if (query && !event.ctrlKey) return; setSelected(0); break;
+                case "End": if (query && !event.ctrlKey) return; setSelected(items.length - 1); break;
+                case "Enter": run(items[active]); break;
+                default: return;
+              }
+              event.preventDefault();
+            }}
+          />
+          <button type="button" className="tl-icon-btn" onClick={props.onClose} aria-label="Zamknij wyszukiwanie">
+            <X size={18} aria-hidden="true" />
+          </button>
+        </div>
+        <div className="tl-command-list" role="listbox" aria-label="Wyniki" id={listId}>
+          {items.map((item, index) => {
+            const Icon = item.id.startsWith("scenario:") ? FileSearch : Terminal;
+            return (
+              <div role="option" key={item.id} id={listId + "-" + index} aria-selected={index === active}
+                ref={index === active ? selectedRef : null}
+                onMouseDown={event => event.preventDefault()} onClick={() => run(item)}>
+                <Icon size={16} aria-hidden="true" />
+                <span>{item.label}</span>
+                <small>{item.detail}</small>
+              </div>
+            );
+          })}
+        </div>
+        {items.length === 0 && <p className="tl-command-empty" role="status">Brak wyników. Spróbuj krótszej frazy.</p>}
+        <div className="tl-command-hints" aria-hidden="true">
+          <kbd>↑ ↓</kbd> Wybór <kbd><CornerDownLeft size={13} /></kbd> Otwórz <kbd>Esc</kbd> Zamknij
         </div>
       </div>
-    </div>
+    </PortalDialog>
   );
 }

@@ -1278,7 +1278,14 @@ const MIGRATIONS: readonly Migration[] = [
     `,
   },
   {
-    id: "013_oracle_cache_v4_attestation",
+    id: "013_queue_and_history_indexes",
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_version_cursor ON lab_runs(scenario_id, version_id, created_at DESC, lab_run_id DESC);
+      CREATE INDEX IF NOT EXISTS idx_evidence_attempt_passed ON attempt_evidence(attempt_id, passed);
+    `,
+  },
+  {
+    id: "014_oracle_cache_v4_attestation",
     sql: `
       ALTER TABLE oracle_result_cache ADD COLUMN epilogue_version TEXT NOT NULL DEFAULT 'fmv-epilogue-v2';
       ALTER TABLE oracle_result_cache ADD COLUMN observables_path TEXT;

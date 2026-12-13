@@ -55,9 +55,9 @@ RECEIPT_SCHEMA = "fullmag.direct-compose.backend-build-receipt.v1"
 LIVE_SYNC_ATTEMPTS = 3
 # Conventional SIGTERM status recorded for a Make stopped with its container.
 INTERRUPTED_MAKE_EXIT_CODE = 143
-# The launcher pins one host target in the selected group's toolchain receipt.
+# The launcher pins canonical real host target(s) in the selected group's toolchain receipt.
 DEV_CUDA_ARCHITECTURES_ENV = "FULLMAG_DEV_CUDA_ARCHITECTURES"
-DEV_CUDA_TARGET_RE = re.compile(r"[1-9][0-9]{1,2}-real")
+DEV_CUDA_TARGET_RE = re.compile(r"([1-9][0-9]{1,2})-real")
 LIVE_MANIFEST_SCHEMA = "fullmag.docker-backend-live-source.v1"
 LIVE_SOURCE_MODE = "live-shadow-v1"
 BACKEND_CARGO_PROFILE = "backend-dev"
@@ -260,7 +260,7 @@ def _log_phase(phase: str, state: str, **fields: object) -> None:
             encoded = str(value)
         elif isinstance(value, float):
             encoded = f"{value:.3f}"
-        elif isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,64}", value):
+        elif isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:/,-]{1,64}", value):
             encoded = value
         else:
             continue
@@ -2007,9 +2007,26 @@ def _dev_cuda_architectures() -> str | None:
     requested = os.environ.get(DEV_CUDA_ARCHITECTURES_ENV, "").strip()
     if not requested:
         return None
-    if DEV_CUDA_TARGET_RE.fullmatch(requested) is None:
-        _fail(f"{DEV_CUDA_ARCHITECTURES_ENV} must be one real target, such as 86-real")
-    return requested
+    capabilities: list[str] = []
+    seen: set[str] = set()
+    for part in requested.split(";"):
+        match = DEV_CUDA_TARGET_RE.fullmatch(part)
+        if match is None:
+            _fail(
+                f"{DEV_CUDA_ARCHITECTURES_ENV} must be one or more semicolon-separated "
+                "real targets, such as 86-real or 75-real;86-real"
+            )
+        capability = match.group(1)
+        if capability in seen:
+            _fail(f"{DEV_CUDA_ARCHITECTURES_ENV} contains duplicate CUDA architecture target: {part}")
+        seen.add(capability)
+        capabilities.append(capability)
+    canonical = ";".join(f"{cap}-real" for cap in sorted(capabilities, key=int))
+    if requested != canonical:
+        _fail(
+            f"{DEV_CUDA_ARCHITECTURES_ENV} must be canonically ordered ({canonical}), got {requested!r}"
+        )
+    return canonical
 
 
 def _cargo_home(build_root: Path) -> str:
@@ -2104,7 +2121,7 @@ def _build_environment(
         environment["FULLMAG_CUDA_ARCHITECTURES"] = architectures
         environment["FULLMAG_FDM_CUDA_ARCHITECTURES"] = architectures
         environment["FULLMAG_POSTPROCESS_CUDA_ARCHITECTURES"] = architectures
-        _log_phase("cuda", "architectures", target=architectures)
+        _log_phase("cuda", "architectures", target=architectures.replace(";", ","))
     for path in (build_root / "cargo", build_root / "home", build_root / "tmp"):
         _ensure_directory(path, f"build directory {path}")
     return environment

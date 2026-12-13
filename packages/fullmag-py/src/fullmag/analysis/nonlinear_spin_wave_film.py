@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import NamedTuple
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -36,6 +37,33 @@ def _diagonal_demag(kthickness: NDArray[np.float64]) -> NDArray[np.float64]:
     return result
 
 
+class _DemagFactors(NamedTuple):
+    longitudinal: NDArray[np.float64]
+    normal: NDArray[np.float64]
+    source: NDArray[np.float64]
+    from_below: NDArray[np.float64]
+    from_above: NDArray[np.float64]
+    transmission: NDArray[np.float64]
+
+
+def _propagate(
+    values: NDArray[np.complex128], transmission: NDArray[np.float64],
+) -> None:
+    """Apply y[i] = x[i] + transmission[i-1] * y[i-1] in both directions.
+
+    Eliminate every second layer, solve the remaining recurrence, then
+    reconstruct the eliminated values. This takes linear work and logarithmic
+    Python recursion depth, without ever dividing by a decaying exponential.
+    """
+    if len(values) < 2:
+        return
+    even, odd = values[::2], values[1::2]
+    odd += transmission[::2] * even[:len(odd)]
+    if len(odd) > 1:
+        _propagate(odd, transmission[2::2] * transmission[1:2 * len(odd) - 1:2])
+    even[1:] += transmission[1::2] * odd[:len(even) - 1]
+
+
 class LayeredFilmField:
     """Full effective field on the uniformly sampled phase of a travelling wave.
 
@@ -60,7 +88,7 @@ class LayeredFilmField:
         if z.ndim != 2 or z.shape[1] != 2 or len(z) == 0 or not np.isfinite(z).all():
             raise ValueError("z_intervals_m must contain finite lower and upper cell boundaries")
         self._width = z[:, 1] - z[:, 0]
-        if np.any(self._width <= 0) or np.any(z[1:, 0] < z[:-1, 1]):
+        if not np.isfinite(self._width).all() or np.any(self._width <= 0) or np.any(z[1:, 0] < z[:-1, 1]):
             raise ValueError("z_intervals_m must contain positive ordered non-overlapping cells")
         self._ms = _layer_parameter(ms_a_per_m, len(z), "ms_a_per_m", positive=True)
         self._exchange = _layer_parameter(exchange_j_per_m, len(z), "exchange_j_per_m")
@@ -68,10 +96,13 @@ class LayeredFilmField:
             raise ValueError("exchange_j_per_m cannot be negative")
         dmi = _layer_parameter(d_ind_j_per_m2, len(z), "d_ind_j_per_m2")
         self._dmi = 2 * dmi / (MU0 * self._ms)
+        self._has_dmi = bool(np.any(dmi))
         self._k = np.array(k_rad_per_m, dtype=float, copy=True)
         if self._k.shape != (2,) or not np.isfinite(self._k).all():
             raise ValueError("k_rad_per_m must contain two finite in-plane components")
         self._k_norm = float(np.hypot(*self._k))
+        if not np.isfinite(self._k_norm):
+            raise ValueError("the in-plane wave number must have finite magnitude")
         self._longitudinal = self._k / self._k_norm if self._k_norm else np.zeros(2)
         self._bias = np.array(bias_a_per_m, dtype=float, copy=True)
         if self._bias.shape == (3,):
@@ -81,18 +112,18 @@ class LayeredFilmField:
         if type(include_demag) is not bool:
             raise ValueError("include_demag must be boolean")
         self._include_demag = include_demag
-        self._exchange_factor = 2 / (MU0 * self._ms)
-        self._gap = np.maximum(0, np.maximum(
-            z[:, None, 0] - z[None, :, 1], z[None, :, 0] - z[:, None, 1],
-        ))
-        ids = np.arange(len(z))
-        self._layer_sign = np.sign(ids[:, None] - ids[None, :])
+        exchange_factor = 2 / (MU0 * self._ms)
+        self._plane_exchange = exchange_factor * self._exchange
+        self._has_exchange = bool(np.any(self._exchange))
+        self._face_scale = (exchange_factor / self._width)[:, None]
+        self._gap = z[1:, 0] - z[:-1, 1]
         connected = (z[1:, 0] == z[:-1, 1]) & (self._exchange[:-1] > 0) & (self._exchange[1:] > 0)
         self._face_exchange = np.zeros(len(z) - 1)
         self._face_exchange[connected] = 2 / (
             self._width[:-1][connected] / self._exchange[:-1][connected]
             + self._width[1:][connected] / self._exchange[1:][connected]
         )
+        self._has_connected_faces = bool(np.any(connected))
         self._demag_kernel = lru_cache(maxsize=3)(self._make_demag_kernel)
 
     def spin_action_j_s(self, cell_area_m2: float, gamma0_m_per_a_s: float) -> NDArray[np.float64]:
@@ -103,16 +134,19 @@ class LayeredFilmField:
             raise ValueError("gamma0_m_per_a_s must be positive and finite")
         return (MU0 * cell_area_m2 / gamma0_m_per_a_s) * self._ms * self._width
 
-    def _make_demag_kernel(self, half_size: int) -> NDArray[np.float64]:
+    def _make_demag_kernel(self, half_size: int) -> _DemagFactors:
+        """Factor the open-space Green function into two decaying sweeps."""
         q = self._k_norm * np.arange(half_size)
-        x = q[:, None] * self._width
+        x = self._width[:, None] * q
         cell_factor = -np.expm1(-x)
         mean_factor = np.divide(cell_factor, x, out=np.ones_like(x), where=x > 0)
-        kernel = 0.5 * mean_factor[:, :, None] * cell_factor[:, None, :]
-        kernel *= np.exp(-q[:, None, None] * self._gap)
-        i = np.arange(len(self._width))
-        kernel[:, i, i] = _diagonal_demag(x)
-        return kernel
+        gap = np.exp(-self._gap[:, None] * q)
+        through = np.exp(-x)
+        transmission = np.stack((gap * through[1:], (gap * through[:-1])[::-1]), axis=1)
+        return _DemagFactors(
+            _diagonal_demag(x), mean_factor, cell_factor,
+            0.5 * gap * mean_factor[1:], 0.5 * gap * mean_factor[:-1], transmission,
+        )
 
     def __call__(self, m: NDArray[np.float64], phase: NDArray[np.float64]) -> NDArray[np.float64]:
         """Map magnetization on one uniform phase grid to the field in A/m."""
@@ -128,42 +162,60 @@ class LayeredFilmField:
             raise ValueError("magnetization values must be finite")
 
         field = np.broadcast_to(self._bias, m.shape).copy()
-        flux = self._face_exchange[:, None] * np.diff(m, axis=1)
-        finite_volume_scale = (self._exchange_factor / self._width)[:, None]
-        field[:, :-1] += finite_volume_scale[:-1] * flux
-        field[:, 1:] -= finite_volume_scale[1:] * flux
+        if self._has_connected_faces:
+            flux = self._face_exchange[:, None] * np.diff(m, axis=1)
+            field[:, :-1] += self._face_scale[:-1] * flux
+            field[:, 1:] -= self._face_scale[1:] * flux
 
         if self._k_norm == 0:
             if self._include_demag:
                 field[..., 2] -= self._ms * m[..., 2]
             return field
 
+        if not (self._has_exchange or self._has_dmi or self._include_demag):
+            return field
         spectrum = np.fft.rfft(m, axis=0)
         h = np.arange(len(spectrum), dtype=float)
-        k_squared = (h * self._k_norm)**2
-        response = -k_squared[:, None, None] * (self._exchange_factor * self._exchange)[:, None] * spectrum
+        if self._has_exchange:
+            k_squared = (h * self._k_norm)**2
+            response = -k_squared[:, None, None] * self._plane_exchange[:, None] * spectrum
+        else:
+            response = np.zeros_like(spectrum)
 
         # The in-plane DMI derivative is odd. The Nyquist cosine on an even
         # grid has no recoverable sine partner on the same grid.
-        h_odd = h.copy()
-        if len(phase) % 2 == 0:
-            h_odd[-1] = 0
-        gradient = -1j * h_odd[:, None, None] * self._k
-        response[..., :2] += self._dmi[None, :, None] * gradient * spectrum[..., 2, None]
-        response[..., 2] -= self._dmi * np.sum(gradient * spectrum[..., :2], axis=-1)
+        if self._has_dmi:
+            if len(phase) % 2 == 0:
+                h[-1] = 0
+            gradient = -1j * h[:, None, None] * self._k
+            response[..., :2] += self._dmi[None, :, None] * gradient * spectrum[..., 2, None]
+            response[..., 2] -= self._dmi * np.sum(gradient * spectrum[..., :2], axis=-1)
 
         if self._include_demag:
-            kernel = self._demag_kernel(len(spectrum))
-            skew = kernel * self._layer_sign
-            if len(phase) % 2 == 0:
-                skew[-1] = 0
-            longitudinal = (spectrum[..., :2] @ self._longitudinal) * self._ms
-            normal = spectrum[..., 2] * self._ms
-            field_l = np.einsum("hts,hs->ht", -kernel, longitudinal)
-            field_l += 1j * np.einsum("hts,hs->ht", skew, normal)
-            field_z = np.einsum("hts,hs->ht", kernel, normal) - normal
-            field_z += 1j * np.einsum("hts,hs->ht", skew, longitudinal)
-            response[..., :2] += field_l[..., None] * self._longitudinal
-            response[..., 2] += field_z
+            factors = self._demag_kernel(len(spectrum))
+            longitudinal = ((spectrum[..., :2] @ self._longitudinal) * self._ms).T
+            normal = (spectrum[..., 2] * self._ms).T
+            field_l = -factors.longitudinal * longitudinal
+            field_z = -factors.normal * normal
+            if len(self._width) > 1:
+                # With phase omega*t - k.r, a layer below the target emits
+                # -M_l + i M_z and H_z = -i H_l. Above it both signs reverse.
+                emitted = np.empty((len(self._width), 2, len(spectrum)), dtype=complex)
+                emitted[:, 0] = factors.source * (-longitudinal + 1j * normal)
+                emitted[::-1, 1] = factors.source * (-longitudinal - 1j * normal)
+                _propagate(emitted, factors.transmission)
+                below = factors.from_below * emitted[:-1, 0]
+                above = factors.from_above * emitted[:-1, 1][::-1]
+                field_l[1:] += below
+                field_l[:-1] += above
+                field_z[1:] -= 1j * below
+                field_z[:-1] += 1j * above
+                if len(phase) % 2 == 0:
+                    # The mixed terms are odd in k and vanish at Nyquist.
+                    field_l[:, -1] = field_l[:, -1].real
+                    field_z[:, -1] = field_z[:, -1].real
+            response[..., :2] += field_l.T[..., None] * self._longitudinal
+            response[..., 2] += field_z.T
 
-        return field + np.fft.irfft(response, n=len(phase), axis=0)
+        field += np.fft.irfft(response, n=len(phase), axis=0)
+        return field

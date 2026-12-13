@@ -829,6 +829,23 @@ fn materialize_script_stages_with_stage_limit(
     Ok(annotate_stage_transitions(materialized))
 }
 
+/// Keep the declared order when present. For an omitted order, retain the
+/// standalone default whenever it covers the source and fits its saved grid.
+pub(crate) fn resolve_default_hill_band(
+    stability: &mut fullmag_ir::FloquetStabilityParametersIR,
+    payload: &BTreeMap<String, Value>,
+    source: Option<&fullmag_ir::NonlinearOrbitParametersIR>,
+) {
+    if !payload.contains_key("hill_harmonics") {
+        if let Some(orbit) = source {
+            stability.hill_harmonics = stability
+                .hill_harmonics
+                .max(orbit.harmonics)
+                .min(orbit.output_phase_count.saturating_sub(1) / 2);
+        }
+    }
+}
+
 fn validate_floquet_orbit_sources(
     stages: &[ResolvedScriptStage],
     pipeline: Option<&StudyPipelineDocument>,
@@ -935,14 +952,70 @@ fn validate_floquet_orbit_sources(
             (orbit.method, orbit.regime),
             (
                 NonlinearOrbitMethodIR::HbmS2,
-                NonlinearOrbitRegimeIR::ConservativeNnm | NonlinearOrbitRegimeIR::DrivenFrc
+                NonlinearOrbitRegimeIR::ConservativeNnm
+                    | NonlinearOrbitRegimeIR::DrivenFrc
+                    | NonlinearOrbitRegimeIR::AutoOscillator
             ) | (NonlinearOrbitMethodIR::TwBlochS2, NonlinearOrbitRegimeIR::ConservativeNnm)
         );
         if orbit.method != expected_method || !supported {
             bail!(
-                "floquet orbit source '{}' must match the declared method and be a conservative HBM S2 or TW Bloch S2 orbit, or a driven HBM S2 orbit",
+                "floquet orbit source '{}' must match the declared method and be a conservative HBM S2 or TW Bloch S2 orbit, a driven HBM S2 orbit, or an auto_oscillator HBM S2 orbit",
                 stability.orbit_stage_id
             );
+        }
+        stability.validate().map_err(|errors| anyhow::anyhow!("{}", errors.join("; ")))?;
+        if stability.hill_harmonics < orbit.harmonics {
+            bail!("Floquet hill_harmonics must cover the source orbit harmonics");
+        }
+        if !(2 * stability.hill_harmonics + 1..=128).contains(&orbit.output_phase_count) {
+            bail!("Floquet source output_phase_count must be between 2*hill_harmonics+1 and 128");
+        }
+        match orbit.method {
+            NonlinearOrbitMethodIR::HbmS2 => {
+                if orbit.regime == NonlinearOrbitRegimeIR::ConservativeNnm
+                    && stability.modulation_q_grid.as_slice() != [[0.0; 3]]
+                {
+                    bail!("conservative HBM Floquet requires a single Q=0 sector");
+                }
+                if orbit.regime == NonlinearOrbitRegimeIR::AutoOscillator
+                    && stability.modulation_q_grid.as_slice() != [[0.0; 3]]
+                {
+                    bail!("auto_oscillator Floquet requires exactly one Q=0 sector");
+                }
+            }
+            NonlinearOrbitMethodIR::TwBlochS2 => {
+                let waveguide = orbit.waveguide.as_ref()
+                    .context("TW Floquet source requires a waveguide")?;
+                let frame = fullmag_ir::validate_waveguide_frame(waveguide.frame)
+                    .map_err(|err| anyhow::anyhow!("invalid TW Floquet frame: {err}"))?;
+                let carrier = frame.project_global_k(waveguide.k_vector_rad_per_m)
+                    .map_err(|err| anyhow::anyhow!("TW Floquet carrier must be axial: {err}"))?;
+                if carrier.signed_k_rad_per_m() == 0.0 {
+                    bail!("TW Floquet requires a nonzero carrier wave number k0");
+                }
+                for (index, q) in stability.modulation_q_grid.iter().enumerate() {
+                    frame.project_global_k(*q).map_err(|err| {
+                        anyhow::anyhow!("TW Floquet modulation_q_grid[{index}] must be axial: {err}")
+                    })?;
+                }
+            }
+        }
+        if orbit.regime == NonlinearOrbitRegimeIR::AutoOscillator {
+            let auto_oscillator = orbit.auto_oscillator.as_deref().with_context(|| {
+                format!(
+                    "auto_oscillator Floquet source '{}' is missing its validated source parameters",
+                    stability.orbit_stage_id
+                )
+            })?;
+            let point_count = auto_oscillator
+                .continuation
+                .as_ref()
+                .map_or(Some(1), |policy| u64::from(policy.max_steps).checked_add(2))
+                .context("auto_oscillator Floquet source point count overflows")?;
+            stability
+                .arc_step_selector
+                .validate_for_point_count(point_count)
+                .map_err(anyhow::Error::msg)?;
         }
     }
     Ok(())
@@ -1699,6 +1772,16 @@ fn walk_study_pipeline_nodes(
                 )
                 .with_context(|| format!("failed to materialize study pipeline node '{label}'"))?
                 {
+                    if let fullmag_ir::StudyIR::FloquetStability { stability, .. } = &mut stage.ir.study {
+                        let source = out.iter().rev().find_map(|prior| {
+                            let fullmag_ir::StudyIR::NonlinearDispersion { orbit, .. } = &prior.ir.study else {
+                                return None;
+                            };
+                            (prior.provenance.as_ref()?.authored_step_id == stability.orbit_stage_id)
+                                .then_some(orbit)
+                        });
+                        resolve_default_hill_band(stability, payload, source);
+                    }
                     if let Some(assignments) = assignments {
                         for assignment in assignments.local() {
                             assignment.apply(&mut stage.ir).with_context(|| {
@@ -3104,28 +3187,7 @@ fn apply_imported_run_capture(ir: &mut ProblemIR, payload: &BTreeMap<String, Val
         }
     }
     if let Some(value) = payload.get("adaptive_timestep") {
-        if let Some(object) = value.as_object() {
-            for key in object.keys() {
-                if !matches!(
-                    key.as_str(),
-                    "tolerance_mode"
-                        | "atol"
-                        | "rtol"
-                        | "dt_initial"
-                        | "dt_min"
-                        | "dt_max"
-                        | "safety"
-                        | "growth_limit"
-                        | "shrink_limit"
-                        | "max_spin_rotation"
-                        | "norm_tolerance"
-                ) {
-                    bail!("script-imported Run adaptive_timestep has unknown field: {key}");
-                }
-            }
-        }
-        *adaptive_timestep = serde_json::from_value(value.clone())
-            .context("script-imported Run adaptive_timestep is invalid")?;
+        *adaptive_timestep = decode_adaptive_timestep_snapshot(value, "script-imported Run")?;
     } else if fixed_timestep.is_none()
         && (adaptive_timestep.is_some()
             || matches!(integrator.as_str(), "auto" | "rk23" | "rk45" | "coupled_imex_ark2"))
@@ -3465,20 +3527,89 @@ pub fn materialize_pipeline_eigenmodes(
     Ok(ResolvedScriptStage::solver(ir, 0.0, entrypoint_kind))
 }
 
+fn decode_adaptive_timestep_snapshot(
+    value: &Value,
+    context: &str,
+) -> Result<Option<fullmag_ir::AdaptiveTimeStepIR>> {
+    if let Some(object) = value.as_object() {
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "tolerance_mode"
+                    | "atol"
+                    | "rtol"
+                    | "dt_initial"
+                    | "dt_min"
+                    | "dt_max"
+                    | "safety"
+                    | "growth_limit"
+                    | "shrink_limit"
+                    | "max_spin_rotation"
+                    | "norm_tolerance"
+            ) {
+                bail!("{context} adaptive_timestep has unknown field: {key}");
+            }
+        }
+    }
+    serde_json::from_value(value.clone())
+        .with_context(|| format!("{context} adaptive_timestep is invalid"))
+}
+
+fn validate_spectral_stage_kind(payload: &BTreeMap<String, Value>, stage_kind: &str) -> Result<()> {
+    if let Some(kind) = payload.get("kind") {
+        let authored_kind = kind
+            .as_str()
+            .context("spectral study stage kind must be a string")?;
+        if authored_kind != stage_kind {
+            bail!("spectral stage payload kind '{authored_kind}' does not match '{stage_kind}'");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_spectral_dynamics_overrides(
+    dynamics: &mut fullmag_ir::DynamicsIR,
+    payload: &BTreeMap<String, Value>,
+) -> Result<()> {
+    if payload_field_is_set(payload, "integrator") && payload_string(payload, "integrator").is_none() {
+        bail!("spectral stage integrator must be a string");
+    }
+    apply_dynamics_overrides(dynamics, payload)?;
+    let fullmag_ir::DynamicsIR::Llg {
+        fixed_timestep, adaptive_timestep, ..
+    } = dynamics;
+    if let Some(value) = payload.get("adaptive_timestep") {
+        *adaptive_timestep = decode_adaptive_timestep_snapshot(value, "spectral stage")?;
+        if adaptive_timestep.is_some() {
+            if payload_field_is_set(payload, "fixed_timestep") {
+                bail!("spectral stage cannot combine fixed_timestep and adaptive_timestep");
+            }
+            *fixed_timestep = None;
+        }
+    } else if payload.contains_key("fixed_timestep") && fixed_timestep.is_some() {
+        *adaptive_timestep = None;
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_nonlinear_orbit_payload(
     payload: &BTreeMap<String, Value>,
 ) -> Result<fullmag_ir::NonlinearOrbitParametersIR> {
-    use fullmag_ir::{NonlinearOrbitMethodIR, NonlinearOrbitParametersIR, NonlinearOrbitRegimeIR};
+    use fullmag_ir::{
+        AutoOscillatorParametersIR, NonlinearOrbitMethodIR, NonlinearOrbitParametersIR,
+        NonlinearOrbitRegimeIR,
+    };
 
+    validate_spectral_stage_kind(payload, "nonlinear_dispersion")?;
     const ORBIT_FIELDS: &[&str] = &[
         "kind", "entrypoint_kind", "stage_id", "integrator", "fixed_timestep", "adaptive_timestep",
         "magnetization_assignments", "wait_for_solve", "interactive_session_requested",
         "method", "regime", "waveguide", "seed_angle_rad", "frequency_seed_rad_s", "action_target_j_s",
-        "driven_response", "harmonics", "phase_samples", "validation_samples", "output_phase_count",
+        "driven_response", "auto_oscillator", "harmonics", "phase_samples", "validation_samples", "output_phase_count",
         "llg_residual_rtol",
     ];
     for key in payload.keys() {
-        if !ORBIT_FIELDS.contains(&key.as_str()) && payload_field_is_set(payload, key) {
+        if !ORBIT_FIELDS.contains(&key.as_str()) {
             bail!("unsupported nonlinear_dispersion payload field '{key}'");
         }
     }
@@ -3497,12 +3628,25 @@ pub(crate) fn parse_nonlinear_orbit_payload(
                 .context("nonlinear_dispersion requires frequency_seed_rad_s")?,
         ),
         NonlinearOrbitRegimeIR::DrivenFrc => {
-            for field in ["seed_angle_rad", "frequency_seed_rad_s", "action_target_j_s", "waveguide"] {
+            for field in ["seed_angle_rad", "frequency_seed_rad_s", "action_target_j_s", "waveguide", "auto_oscillator"] {
                 if payload_field_is_set(payload, field) {
                     bail!("driven_frc does not accept nonlinear_dispersion field '{field}'");
                 }
             }
             (0.0, 0.0)
+        }
+        NonlinearOrbitRegimeIR::AutoOscillator => {
+            for field in ["waveguide", "action_target_j_s", "driven_response"] {
+                if payload_field_is_set(payload, field) {
+                    bail!("auto_oscillator does not accept nonlinear_dispersion field '{field}'");
+                }
+            }
+            (
+                payload_f64(payload, "seed_angle_rad")?
+                    .context("auto_oscillator requires seed_angle_rad")?,
+                payload_f64(payload, "frequency_seed_rad_s")?
+                    .context("auto_oscillator requires frequency_seed_rad_s")?,
+            )
         }
     };
     let orbit = NonlinearOrbitParametersIR {
@@ -3522,6 +3666,14 @@ pub(crate) fn parse_nonlinear_orbit_payload(
             .transpose()
             .context("invalid nonlinear_dispersion driven_response")?
             .flatten(),
+        auto_oscillator: payload
+            .get("auto_oscillator")
+            .cloned()
+            .map(serde_json::from_value::<Option<AutoOscillatorParametersIR>>)
+            .transpose()
+            .context("invalid nonlinear_dispersion auto_oscillator")?
+            .flatten()
+            .map(Box::new),
         seed_angle_rad,
         frequency_seed_rad_s,
         action_target_j_s: payload_f64(payload, "action_target_j_s")?,
@@ -3556,14 +3708,7 @@ fn parse_spectral_stage_parameters<T>(
 where
     T: serde::de::DeserializeOwned,
 {
-    if let Some(kind) = payload.get("kind") {
-        let authored_kind = kind
-            .as_str()
-            .context("spectral study stage kind must be a string")?;
-        if authored_kind != stage_kind {
-            bail!("spectral stage payload kind '{authored_kind}' does not match '{stage_kind}'");
-        }
-    }
+    validate_spectral_stage_kind(payload, stage_kind)?;
     for key in payload.keys() {
         if !SPECTRAL_STAGE_COMMON_FIELDS.contains(&key.as_str())
             && !parameter_fields.contains(&key.as_str())
@@ -3676,7 +3821,7 @@ fn materialize_pipeline_floquet_stability(
 ) -> Result<ResolvedScriptStage> {
     let mut ir = base_ir.clone();
     let mut dynamics = required_study_dynamics(&ir.study, "floquet stability pipeline stage")?;
-    apply_dynamics_overrides(&mut dynamics, payload)?;
+    apply_spectral_dynamics_overrides(&mut dynamics, payload)?;
     let stability = parse_floquet_stability_payload(payload)?;
     let entrypoint_kind = payload_string(payload, "entrypoint_kind")
         .unwrap_or_else(|| "study_pipeline_floquet_stability".to_string());
@@ -3695,7 +3840,7 @@ fn materialize_pipeline_dispersive_nep(
 ) -> Result<ResolvedScriptStage> {
     let mut ir = base_ir.clone();
     let mut dynamics = required_study_dynamics(&ir.study, "dispersive NEP pipeline stage")?;
-    apply_dynamics_overrides(&mut dynamics, payload)?;
+    apply_spectral_dynamics_overrides(&mut dynamics, payload)?;
     let nep = parse_dispersive_nep_payload(payload)?;
     if let Some(equilibrium) =
         parse_dispersive_nep_equilibrium_mechanics(payload, &nep)?
@@ -3727,18 +3872,16 @@ fn materialize_pipeline_nonlinear_dispersion(
     payload: &BTreeMap<String, Value>,
 ) -> Result<ResolvedScriptStage> {
     let mut ir = base_ir.clone();
-    let dynamics = required_study_dynamics(&ir.study, "nonlinear dispersion pipeline stage")?;
+    let mut dynamics = required_study_dynamics(&ir.study, "nonlinear dispersion pipeline stage")?;
+    apply_spectral_dynamics_overrides(&mut dynamics, payload)?;
+    let entrypoint_kind = payload_string(payload, "entrypoint_kind")
+        .unwrap_or_else(|| "study_pipeline_nonlinear_dispersion".to_string());
+    ir.problem_meta.entrypoint_kind = entrypoint_kind.clone();
     ir.study = fullmag_ir::StudyIR::NonlinearDispersion {
         dynamics,
         orbit: parse_nonlinear_orbit_payload(payload)?,
-        sampling: fullmag_ir::SamplingIR {
-            outputs: Vec::new(),
-            table_autosave: None,
-            stage_autosave: None,
-        },
+        sampling: non_sampled_study_sampling(),
     };
-    let entrypoint_kind = payload_string(payload, "entrypoint_kind")
-        .unwrap_or_else(|| "study_pipeline_nonlinear_dispersion".to_string());
     Ok(ResolvedScriptStage::solver(ir, 0.0, entrypoint_kind))
 }
 
@@ -6139,6 +6282,61 @@ mod nonlinear_orbit_payload_tests {
     use super::*;
 
     #[test]
+    fn nonlinear_orbit_payload_binds_kind_dynamics_and_the_resolved_grid() {
+        let base = ProblemIR::bootstrap_example();
+        let mut payload = BTreeMap::from([
+            ("kind".into(), serde_json::json!("nonlinear_dispersion")),
+            ("entrypoint_kind".into(), serde_json::json!("custom_orbit")),
+            ("integrator".into(), serde_json::json!("rk4")),
+            ("fixed_timestep".into(), serde_json::json!(4.0e-14)),
+            ("seed_angle_rad".into(), serde_json::json!(0.25)),
+            ("frequency_seed_rad_s".into(), serde_json::json!(1.0e9)),
+        ]);
+        let stage = materialize_pipeline_nonlinear_dispersion(&base, &payload).unwrap();
+        assert_eq!(stage.entrypoint_kind, "custom_orbit");
+        assert_eq!(stage.ir.problem_meta.entrypoint_kind, stage.entrypoint_kind);
+        let fullmag_ir::StudyIR::NonlinearDispersion { dynamics, orbit, .. } = stage.ir.study else {
+            panic!("expected an orbit stage");
+        };
+        let fullmag_ir::DynamicsIR::Llg { integrator, fixed_timestep, .. } = dynamics;
+        assert_eq!(integrator, "rk4");
+        assert_eq!(fixed_timestep, Some(4.0e-14));
+        assert_eq!(orbit.resolved_phase_counts(), (65, 131));
+        payload.insert("phase_samples".into(), serde_json::json!(1u32 << 31));
+        assert!(parse_nonlinear_orbit_payload(&payload).is_err());
+        payload.remove("phase_samples");
+        for kind in [serde_json::json!("run"), serde_json::json!(7)] {
+            payload.insert("kind".into(), kind);
+            assert!(parse_nonlinear_orbit_payload(&payload).is_err());
+        }
+    }
+
+    #[test]
+    fn nonlinear_orbit_payload_switches_timestep_policy_without_inheriting_the_old_one() {
+        let base = ProblemIR::bootstrap_example();
+        let mut dynamics = required_study_dynamics(&base.study, "test").unwrap();
+        let mut payload = BTreeMap::from([
+            ("integrator".into(), serde_json::json!("rk45")),
+            ("adaptive_timestep".into(), serde_json::json!({
+                "tolerance_mode": "advanced", "atol": 1.0e-7, "rtol": 1.0e-5,
+                "dt_min": 1.0e-17, "safety": 0.8, "growth_limit": 1.8, "shrink_limit": 0.25
+            })),
+        ]);
+        apply_spectral_dynamics_overrides(&mut dynamics, &payload).unwrap();
+        let fullmag_ir::DynamicsIR::Llg { fixed_timestep, adaptive_timestep, .. } = &dynamics;
+        assert!(fixed_timestep.is_none());
+        assert_eq!(adaptive_timestep.as_ref().unwrap().rtol, 1.0e-5);
+        payload.insert("fixed_timestep".into(), serde_json::json!(4.0e-14));
+        assert!(apply_spectral_dynamics_overrides(&mut dynamics, &payload).is_err());
+        payload.remove("adaptive_timestep");
+        payload.insert("integrator".into(), serde_json::json!("rk4"));
+        apply_spectral_dynamics_overrides(&mut dynamics, &payload).unwrap();
+        let fullmag_ir::DynamicsIR::Llg { fixed_timestep, adaptive_timestep, .. } = dynamics;
+        assert_eq!(fixed_timestep, Some(4.0e-14));
+        assert!(adaptive_timestep.is_none());
+    }
+
+    #[test]
     fn orbit_payload_preserves_authored_values_and_rejects_unsupported_wavevector() {
         let mut payload = BTreeMap::from([
             ("seed_angle_rad".into(), serde_json::json!(1.1344640137963142)),
@@ -6183,6 +6381,77 @@ mod nonlinear_orbit_payload_tests {
         payload.insert("seed_angle_rad".into(), serde_json::json!(0.0));
         let error = parse_nonlinear_orbit_payload(&payload).unwrap_err();
         assert!(error.to_string().contains("driven_frc does not accept"));
+    }
+
+    #[test]
+    fn auto_oscillator_payload_round_trips_single_point_and_palc_branch() {
+        let payload = BTreeMap::from([
+            ("regime".into(), serde_json::json!("auto_oscillator")),
+            ("method".into(), serde_json::json!("hbm_s2")),
+            ("seed_angle_rad".into(), serde_json::json!(0.25)),
+            ("frequency_seed_rad_s".into(), serde_json::json!(1.2e9)),
+            ("harmonics".into(), serde_json::json!(3)),
+            (
+                "auto_oscillator".into(),
+                serde_json::json!({"current_density_a_per_m2": -2.0e11}),
+            ),
+        ]);
+        let orbit = parse_nonlinear_orbit_payload(&payload).unwrap();
+        assert_eq!(orbit.auto_oscillator.as_ref().unwrap().power_balance_rtol, 1.0e-6);
+        assert_eq!(
+            serde_json::from_value::<fullmag_ir::NonlinearOrbitParametersIR>(
+                serde_json::to_value(&orbit).unwrap()
+            )
+            .unwrap(),
+            orbit
+        );
+
+        let mut branch = payload.clone();
+        branch.insert(
+            "auto_oscillator".into(),
+            serde_json::json!({
+                "current_density_a_per_m2": -2.0e11,
+                "second_current_density_a_per_m2": -3.0e11,
+                "second_seed_angle_rad": 0.4,
+                "second_frequency_seed_rad_s": 1.3e9,
+                "continuation": {"max_steps": 12}
+            }),
+        );
+        let orbit = parse_nonlinear_orbit_payload(&branch).unwrap();
+        assert_eq!(
+            orbit.auto_oscillator.as_ref().unwrap().continuation.as_ref().unwrap().max_steps,
+            12
+        );
+        let mut stage_payload = branch.clone();
+        stage_payload.insert("kind".into(), serde_json::json!("nonlinear_dispersion"));
+        stage_payload.insert("entrypoint_kind".into(), serde_json::json!("auto_round_trip"));
+        let stage = materialize_pipeline_nonlinear_dispersion(
+            &ProblemIR::bootstrap_example(),
+            &stage_payload,
+        )
+        .unwrap();
+        let fullmag_ir::StudyIR::NonlinearDispersion { orbit: staged_orbit, .. } = stage.ir.study
+        else {
+            panic!("expected a nonlinear orbit stage");
+        };
+        assert_eq!(staged_orbit, orbit);
+
+        let mut incomplete = branch.clone();
+        incomplete
+            .get_mut("auto_oscillator")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("second_seed_angle_rad");
+        assert!(parse_nonlinear_orbit_payload(&incomplete)
+            .unwrap_err()
+            .to_string()
+            .contains("requires all"));
+        for field in ["waveguide", "action_target_j_s", "driven_response"] {
+            let mut invalid = branch.clone();
+            invalid.insert(field.into(), serde_json::json!({}));
+            assert!(parse_nonlinear_orbit_payload(&invalid).is_err(), "accepted {field}");
+        }
     }
 }
 

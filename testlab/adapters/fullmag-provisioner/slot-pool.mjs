@@ -117,7 +117,7 @@ export function defaultDiskProbe(targetPath) {
  * @param {string} bin
  * @param {string[]} args
  * @param {{ cwd?: string; timeoutMs?: number; env?: Record<string, string> }} [opts]
- * @returns {Promise<{ exitCode: number; stdout: string; stderr: string }>}
+ * @returns {Promise<{ exitCode: number; stdout: string; stderr: string; stdoutTruncated?: boolean }>}
  */
 export function defaultExecCommand(bin, args, opts = {}) {
   const timeoutMs =
@@ -133,6 +133,7 @@ export function defaultExecCommand(bin, args, opts = {}) {
     });
 
     let stdout = "";
+    let stdoutTruncated = false;
     let stderr = "";
     let timedOut = false;
     let timer = null;
@@ -147,10 +148,11 @@ export function defaultExecCommand(bin, args, opts = {}) {
     }
 
     child.stdout?.on("data", (chunk) => {
-      if (stdout.length < MAX_CAPTURE_CHARS) {
-        const text = chunk.toString("utf8");
-        stdout += text.slice(0, MAX_CAPTURE_CHARS - stdout.length);
-      }
+      if (stdoutTruncated) return;
+      const text = chunk.toString("utf8");
+      const remaining = MAX_CAPTURE_CHARS - stdout.length;
+      stdoutTruncated = text.length > remaining;
+      stdout += text.slice(0, remaining);
     });
 
     child.stderr?.on("data", (chunk) => {
@@ -164,6 +166,7 @@ export function defaultExecCommand(bin, args, opts = {}) {
       if (timer) clearTimeout(timer);
       resolve({
         exitCode: timedOut ? 124 : (code ?? 1),
+        ...(stdoutTruncated ? { stdoutTruncated: true } : {}),
         stdout,
         stderr,
       });

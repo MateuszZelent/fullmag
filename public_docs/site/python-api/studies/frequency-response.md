@@ -14,9 +14,20 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-studies-frequency-response-problem-statement)=
 ## 1. Physical problem and solver family
 
-`fm.FrequencyResponse` and `study.stages.add_frequency_response(...)` define the public Python authoring contract for first-order harmonic steady-state response studies around an accepted equilibrium $\mathbf{m}_0(\mathbf{r})$ at prescribed drive frequencies $\{f_j\}$.
+Use `study.stages.add_frequency_response(...)` to calculate the amplitude
+and phase of the response to a small RF field. Supply the drive frequencies
+in Hz. For a strong drive that changes the resonance, see
+{doc}`nonlinear-orbits`.
 
-Solver mathematics, Schur-complement elimination, factor-once GPU `cuDSS` direct solves (`method="gpu_sparse_direct"`), and algebraic residual qualification are documented in {doc}`../../numerical-methods/frequency-domain/index`, {doc}`../../numerical-methods/frequency-domain/response-solver`, and {ref}`numerical-methods-performance-fem-spectral-multiphysics`.
+Use `excitation_field_au_per_m` for field strength in A/m, or
+`excitation_field_t` for flux density in tesla. If you give both, the
+tesla value takes precedence. Fullmag divides it by $\mu_0$ when it
+writes the field strength to `ProblemIR`. Use `excitation_spatial_profile`
+when the drive varies across the sample.
+
+See {doc}`the response solver <../../numerical-methods/frequency-domain/response-solver>`
+for the linear system and {ref}`numerical-methods-performance-fem-spectral-multiphysics`
+for CPU and GPU solver choices.
 
 (python-api-studies-frequency-response-governing-equations)=
 ## 2. Governing equations
@@ -107,6 +118,8 @@ study.stages.add_frequency_response(
 | `FrequencyResponse.outputs` | `Sequence[FrequencyOutputSpec]` | `required` | $1$ | At least one | Response observables | FEM CPU/GPU; planner checks materialization | `sampling.outputs` |
 | `FrequencyResponse.frequencies_hz` | `Sequence[float]` | `required` | $\mathrm{Hz}$ | Non-empty, finite, positive | Sweep frequencies | FEM CPU/GPU | `frequencies_hz.values_hz` |
 | `FrequencyResponse.excitation_field_au_per_m` | `tuple[float, float, float]` | `(0.0, 0.0, 1.0)` | $\mathrm{A\,m^{-1}}$ | Length-3 finite vector | Small transverse excitation field | FEM CPU/GPU | `excitation.field_au_per_m` |
+| `FrequencyResponse.excitation_field_t` | `tuple[float, float, float] \| None` | `None` | $\mathrm{T}$ | Three finite components | RF flux density converted to field strength | FEM CPU/GPU | `excitation.field_au_per_m` |
+| `FrequencyResponse.excitation_spatial_profile` | `SpatialRfProfile \| Mapping[str, object] \| None` | `None` | $1$ | Profile or compatible mapping | Spatial variation of the drive | FEM | `excitation.spatial_profile` |
 | `FrequencyResponse.excitation_phase_rad` | `float` | `0.0` | $\mathrm{rad}$ | Finite | Excitation phase | FEM CPU/GPU | `excitation.phase_rad` |
 | `FrequencyResponse.operator` | `str` | `"linearized_llg"` | $1$ | `linearized_llg` or `full_2x2` | Linearized operator | FEM CPU/GPU | `operator.kind` |
 | `FrequencyResponse.equilibrium_source` | `str` | `"provided"` | $1$ | `provided`, `relax`, or `artifact` | Equilibrium acquisition | FEM CPU/GPU | `equilibrium` |
@@ -119,6 +132,9 @@ study.stages.add_frequency_response(
 | `FrequencyResponse.spin_wave_bc` | `str \| mapping \| PeriodicBC \| FloquetBC` | `"free"` | $1$ | `free`, `pinned`, `periodic`, `floquet`, `surface_anisotropy` | Spin-wave boundary condition | FEM CPU/GPU | `spin_wave_bc` |
 | `FrequencyResponse.magnetostatic_bc` | `str` | `"open"` | $1$ | `open`, `periodic_airbox_k0`, or `floquet_airbox` | Magnetostatic boundary condition | FEM CPU/GPU | `magnetostatic_bc` |
 | `FrequencyResponse.solver_policy` | `FrequencyResponseSolverPolicy \| None` | `None` | mixed | Valid method/preconditioner/tolerance/iteration values | Solver method and preconditioner overrides | FEM CPU/GPU | `solver_policy` |
+| `FrequencyResponse.include_mechanics` | `bool` | `False` | $1$ | Boolean | Include mechanical motion in the response | Coupled FEM | `include_mechanics` |
+| `FrequencyResponse.equilibrium_mechanics` | `EquilibriumMechanicalState \| None` | `None` | $1$ | Requires `include_mechanics=True` | Mechanical equilibrium for linearization | Coupled FEM | `equilibrium_mechanics` |
+| `FrequencyResponse.mechanical_damping_policy` | `str \| None` | `None` | $1$ | `ignore` or `include` with `include_mechanics=True` | Treatment of mechanical damping | Coupled FEM | `mechanical_damping_policy` |
 | `FrequencyResponse.dynamics` | `LLG` | `LLG()` | mixed | Typed `LLG` dynamics contract | Gyromagnetic ratio and reference dynamics contract | FEM CPU/GPU | `dynamics` |
 | `FrequencyResponseSolverPolicy.method` | `str \| None` | `None` | $1$ | One of `auto`, `dense_reference`, `schur_reduced`, `cpu_sparse_direct`, `gpu_sparse_direct`, `full_coupled_field_split`, `modal_reduced`, `gpu_operator_host_krylov`, `gpu_device_krylov` | Requested linear solver lane (`gpu_sparse_direct` selects factor-once GPU `cuDSS`) | FEM CPU/GPU | `solver_policy.method` |
 | `FrequencyResponseSolverPolicy.preconditioner` | `str \| None` | `None` | $1$ | One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none` | Requested Krylov preconditioner | FEM CPU/GPU | `solver_policy.preconditioner` |
@@ -163,7 +179,12 @@ study.stages.add_frequency_response(
 (python-api-studies-frequency-response-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
 
-Requested intent is preserved in Python and `ProblemIR`; resolved execution and solver method are selected by the planner and recorded separately in runtime provenance. Validation errors reject empty sweeps, non-positive frequencies, malformed excitation vectors, invalid operator or boundary-condition values, and inconsistent solver policy (`restart_iterations > max_iterations`). Unsupported combinations and VRAM budget violations fail closed without silent fallback.
+| Check | What to look for |
+|---|---|
+| Requested intent | Check the frequencies, RF field, phase and solver settings in `ProblemIR`. |
+| Resolved execution | Look for the selected method and device in the run metadata. |
+| Validation errors | Provide a nonempty list of positive frequencies. Keep `restart_iterations` at or below `max_iterations`. |
+| Unsupported combinations | An explicit GPU request fails if the solver or memory budget cannot support it. |
 
 (python-api-studies-frequency-response-discrete-realization)=
 ## 8. Discrete realization and execution sequence

@@ -181,7 +181,7 @@ from fullmag.model import MeshOperation, MeshSizeControls, PerObjectMeshRecipe, 
 | `SharedMeshAssemblyPolicy` | interface factor, conformity, airbox factor | low-level shared-domain assembly policy |
 | `FemLinearSolverPolicy` | `solver`, `preconditioner`, `rtol`, `atol`, `max_iterations`, `print_level`, `gpu_strategy` | Poisson/demag algebraic policy, not a meshing control |
 
-### Complete stage-first scenario
+### A layered film in an airbox
 
 ```python
 # %% Shared-domain FEM with an exact layered film, graded airbox, and solver policies
@@ -202,7 +202,7 @@ study.universe.mesh(
 )
 
 film = study.geometry(
-    fm.Box(size=(500 * nm, 125 * nm, 3 * nm), name="film"),
+    fm.Box(size=(500 * nm, 125 * nm, 4 * nm), name="film"),
     name="film",
 )
 film.mesh.thin_film(
@@ -240,16 +240,13 @@ study.stages.add_relax(
 )
 ```
 
-This exact block passed an authoring-contract execution check during review with only the
-expensive mesh materialization mocked; domain, policy, and stage construction completed without
-exception. The repository integration pattern is
-`tests/standard_problems/mumag/sp4/fem/scenarios/relax_projected_gradient_bb.py`; this
-documentation snippet preserves the stage-first contract for the shared domain, film, demagnetization,
-and relaxation stage.
+`study.build_domain_mesh()` creates prisms in the film, tetrahedra in
+the air and pyramids at the transition. Rebuild the mesh whenever you
+change the geometry or the mesh settings. The example requests a GPU
+for relaxation and stops before the solve.
 
-The explicit `study.build_domain_mesh()` request materializes the authored geometry and mesh policy.
-A later geometry or mesh-policy change invalidates that mesh; the UI marks the current realization
-stale until it is rebuilt.
+For the full relaxation case, see
+`tests/standard_problems/mumag/sp4/fem/scenarios/relax_projected_gradient_bb.py`.
 
 ## Control Room mapping
 

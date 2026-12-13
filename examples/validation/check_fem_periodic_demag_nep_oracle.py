@@ -13,6 +13,11 @@ import math
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from ._fem_spectral_certificates import check_nep_certificates, check_slab_fields, read_nep_plan
+else:
+    from _fem_spectral_certificates import check_nep_certificates, check_slab_fields, read_nep_plan
+
 MU0 = 4.0e-7 * math.pi
 GAMMA0 = 2.211e5
 MS = 140.0e3
@@ -38,8 +43,17 @@ def require(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
-def rel_error(actual: complex, expected: complex) -> float:
-    return abs(actual - expected) / max(abs(expected), 1.0)
+def check_hybrid_gap(actual: list[complex], expected: tuple[complex, complex]) -> None:
+    """Resolve both branches of this slab's avoided crossing."""
+    gap = expected[1].real - expected[0].real
+    require(len(actual) == 2 and gap > 0.0, "the reference requires two resolved branches")
+    # A tolerance based on the carrier alone can exceed the entire gap.
+    # Disjoint windows prevent two copies of one branch from qualifying.
+    for root, target in zip(actual, expected):
+        require(abs(root.real - target.real) < 0.25 * gap,
+                f"hybrid branch is outside its frequency window: {root} vs {target}")
+    require(math.isclose(actual[1].real - actual[0].real, gap, rel_tol=0.05),
+            "hybrid splitting differs from the independent quartic by more than 5%")
 
 
 def read_json(path: Path) -> Any:
@@ -200,14 +214,6 @@ def omega(mode: dict[str, Any]) -> complex:
     return complex(float(pair[0]), float(pair[1]))
 
 
-def check_certificates(spectrum: dict[str, Any]) -> None:
-    for mode in modes(spectrum):
-        require(float(mode["schur_backward_error"]) <= 1.0e-8, "Schur residual exceeds 1e-8")
-        require(float(mode["acoustic_backward_error"]) <= 1.0e-8, "acoustic block residual exceeds 1e-8")
-        require(float(mode["acoustic_pole_separation"]) > 0.0, "acoustic pole is not separated")
-        require(float(mode["max_block_residual"]) <= 1.0e-8, "coupled q/phi/p/u residual exceeds 1e-8")
-
-
 def _check_dirichlet_outer_boundary(plan: dict[str, Any]) -> None:
     config = plan.get("air_box_config")
     require(isinstance(config, dict), "resolved FEM plan has no airbox config")
@@ -281,9 +287,9 @@ def check(gamma_path: Path, plus_path: Path, minus_path: Path, equilibrium_file:
         require(equilibrium.get("pin_supplied") is True, f"{name} equilibrium was not SHA-pinned")
         require(float(equilibrium["elastic_residual_norm"]) == 0.0, f"{name} provided displacement residual changed")
         equilibrium_pins.add(str(equilibrium["u0_sha256"]))
-        check_certificates(spectrum)
-        plan_path = path.parent / spectrum["resolved_plan_descriptor"]
-        plan = read_json(plan_path)
+        check_nep_certificates(spectrum, gamma_sector=(name == "gamma"))
+        plan = read_nep_plan(path.parent, spectrum)
+        check_slab_fields(path.parent, spectrum, plan, rho=RHO, eta=ETA, c11=C11, b1=B1)
         resolved_plans[name] = plan
         _check_dirichlet_outer_boundary(plan)
         require(plan.get("fe_order") == 1, f"{name} magnetic plan is not P1")
@@ -336,6 +342,7 @@ def check(gamma_path: Path, plus_path: Path, minus_path: Path, equilibrium_file:
     positive_sets: dict[str, list[complex]] = {}
     for name in ("plus", "minus"):
         available_modes = modes(spectra[name])
+        require(len(available_modes) >= 2, f"{name} spectrum is missing a hybrid branch")
         used: set[int] = set()
         picked: list[complex] = []
         for expected in hybrid_expected:
@@ -349,11 +356,16 @@ def check(gamma_path: Path, plus_path: Path, minus_path: Path, equilibrium_file:
             participation = float(mode["magnetic_participation"])
             require(0.05 < participation < 0.95, f"{name} expected a mixed magnetoelastic mode, got participation={participation}")
             picked.append(actual)
+        check_hybrid_gap(picked, hybrid_expected)
         positive_sets[name] = picked
 
     for plus, minus in zip(positive_sets["plus"], positive_sets["minus"]):
-        difference = min(rel_error(plus, minus), rel_error(plus, minus.conjugate()))
-        require(difference <= 2.0 * FREQUENCY_REL_TOL, f"signed +/-k complex spectra disagree after conjugate matching: {plus} vs {minus}")
+        # This symmetric slab has reciprocal positive-frequency branches.
+        # Both signed sectors have positive decay under exp(+i omega t).
+        gap = hybrid_expected[1].real - hybrid_expected[0].real
+        require(abs(plus.real - minus.real) <= 0.05 * gap and
+                math.isclose(plus.imag, minus.imag, rel_tol=0.05),
+                f"reciprocal +/-k branches disagree: {plus} vs {minus}")
 
     # Same-bias, no-demag analytic control: the finite-cap dynamic Poisson
     # operator must visibly move the Gamma and finite-k magnetic frequencies.

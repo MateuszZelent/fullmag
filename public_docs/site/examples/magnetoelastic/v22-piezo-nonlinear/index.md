@@ -9,9 +9,10 @@ owner: fullmag-public-docs
 (public-docs-examples-magnetoelastic-v22-piezo-nonlinear)=
 # Piezoelectricity, compliant interfaces & finite-strain elasticity (`G12`–`G13`)
 
-FullMag v2.2 lifts four advanced continuum-mechanics and electro-magneto-acoustic capabilities
-across **all four execution lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`)** in double
-precision (`Float64`):
+Choose the example that matches your sample. The piezoelectric calculation
+starts with electrodes. The other three cover nearly incompressible layers,
+an imperfect bond and a solid under large strain. The tables identify which
+FDM and FEM cases ran on CPU or GPU in double precision.
 
 1. **Coupled 2D/3D piezoelectricity, IDT electrodes & `Ni / YZ-LiNbO3` SAW–FMR (`G12`):**
    self-consistent quasi-electrostatic Gauss-law coupling
@@ -20,13 +21,13 @@ precision (`Float64`):
    $\nabla\cdot\mathbf{D} = \rho_{\mathrm{free}}$) across five verified SI crystal presets
    (`YX-LiTaO3`, `AlN`, `ZnO`, `YZ-LiNbO3`, `128YX-LiNbO3`), all five electric boundary condition
    variants (`open_circuit`, `grounded`, `dirichlet`, `floating_electrode`, `idt_voltage`),
-   exact 8×8 Stroh SAW dispersion and vacuum half-space DtN closure, TX$\leftrightarrow$RX
+   8×8 Stroh SAW dispersion and vacuum half-space DtN closure, TX$\leftrightarrow$RX
    reciprocity, purely IDT-driven `Ni / YZ-LiNbO3` SAW–FMR, and native `"phi_e"`, `"e_field"`,
    and `"d_field"` Zarr snapshots.
 2. **Near-incompressible FEM Taylor–Hood `P2/P1` coupled spectral solvers (`G13.1`):**
    locking-free `Eigenmodes` and `FrequencyResponse` for $\nu_{\mathrm{eff}} \ge 0.499$ on
    `FEM CPU` (`oneMKL PARDISO mtype=13` / `SLEPc`) and `FEM GPU` (`cuDSS CUDSS_C_64F` /
-   Block-Ritz, `NPIVOTS = 0`), recovering exact Lamb/SH elastomer dispersion (`A0 = 0.001%`,
+   Block-Ritz, `NPIVOTS = 0`), reproducing Lamb/SH elastomer dispersion (`A0 = 0.001%`,
    `SH0/S0 = 0.000%`) and coupled YIG/elastomer Kramers–Kronig power balance (`8.05e-16`–`8.28e-16`)
    while rejecting locked linear `Tet4` at $\nu_{\mathrm{eff}} \ge 0.48$.
 3. **Compliant Schoenberg linear-slip acoustic interfaces (`G13.2`):**
@@ -44,7 +45,7 @@ precision (`Float64`):
    lossless elastodynamics, native `"gl_strain"`, `"pk2_stress"`, and `"pk1_stress"` snapshots,
    and fail-closed rejection of inverted elements ($J = \det\mathbf{F} \le 0$).
 
-Every numerical result and figure below is taken verbatim from the clean-tree RTX 4080 SUPER
+The reported GPU results come from RTX 4080 SUPER
 (`sm_89`, `Float64`, single-OpenMP `libgomp.so.1`) qualification runs of
 `examples/validation/magnetoelastic_g12_piezo_saw.py` (`87/87` PASS, `95` Zarr archives) and
 `examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py` (`47/47` PASS, `107` Zarr
@@ -64,7 +65,7 @@ couples mechanical displacement $\mathbf{u}$ and electric potential $\varphi_e$ 
 symmetric saddle-point linear system (or complex coupled frequency-domain system when combined
 with a magnetostrictive ferromagnet).
 
-### Stage-first Python script (`G12.1` 1D AlN actuator & open-circuit / floating-electrode authoring)
+### Python example (`G12.1` 1D AlN actuator & open-circuit / floating-electrode authoring)
 
 Use `fm.PiezoelectricMaterial` presets (or custom `fm.Piezoelectricity.from_hexagonal_6mm(...)` /
 `fm.Piezoelectricity.from_trigonal_3m(...)`) together with `body.electric_bc.*` and native
@@ -112,7 +113,7 @@ assert len(ir["piezoelectric_modules"]) == 1
 assert len(ir["electric_bcs"]) == 6
 ```
 
-### Stage-first Python script (`G12.3d` purely IDT-driven `Ni / YZ-LiNbO3` SAW–FMR)
+### Python example (`G12.3d` purely IDT-driven `Ni / YZ-LiNbO3` SAW–FMR)
 
 Attaching `fm.PiezoelectricMaterial.yz_linbo3(...)` to the substrate and a bipolar
 `sub.electric_bc.idt_voltage(...)` drive on the exterior surface while orienting the magnetic
@@ -248,7 +249,7 @@ Taylor–Hood `P2/P1` (`use_taylor_hood_p2_p1 = True`), eliminating the severe v
 that corrupts linear `Tet4` elements (`+10.57%` $A_0$ shift at $\nu = 0.475$, fail-closed blocked
 for $\nu_{\mathrm{eff}} \ge 0.48$).
 
-### Stage-first Python scripts (`G13.1a` elastomer plate Lamb modes & `G13.1b` YIG/elastomer bilayer)
+### Python examples (`G13.1a` elastomer plate Lamb modes & `G13.1b` YIG/elastomer bilayer)
 
 Free-standing near-incompressible elastomer plate ($\nu = 0.4995$, $d = 100\,\mathrm{nm}$,
 $k_x d = 1.0$, `elastic_only` with zero ferromagnets):
@@ -404,7 +405,7 @@ FullMag implements Schoenberg linear-slip interfaces via split faces on `FDM` an
 facets on `FEM` across static equilibrium, `FrequencyResponse`, 1D-$z$ Floquet `Eigenmodes`, and
 time-domain elastodynamics, with interface energy $E_{\mathrm{if}} = \frac{1}{2}\int \llbracket\mathbf{u}\rrbracket^{\mathsf{T}}\mathbf{K}_{\mathrm{if}}\llbracket\mathbf{u}\rrbracket\,dS$.
 
-### Stage-first Python script (`G13.2` Schoenberg bilayer acoustic scattering `FrequencyResponse`)
+### Python example (`G13.2` Schoenberg bilayer acoustic scattering `FrequencyResponse`)
 
 Attach interfaces through `study.mechanical_interfaces.add_schoenberg(...)` (or
 `study.mechanical_interfaces.add(fm.SchoenbergInterface(...))`, `add_from_compliance(...)`, or
@@ -515,7 +516,7 @@ Newton–Raphson linearization, and two hyperelastic constitutive laws:
   $\mathbf{S} = \mu(\mathbf{I} - \mathbf{C}^{-1}) + \lambda(\ln J)\mathbf{C}^{-1}$ (isotropic only;
   anisotropic Neo-Hookean fails closed).
 
-### Stage-first Python script (`G13.3` uniaxial Neo-Hookean / SVK stretch & finite-strain exports)
+### Python example (`G13.3` uniaxial Neo-Hookean / SVK stretch & finite-strain exports)
 
 Set `kinematics="green_lagrange"` and `constitutive_model="neo_hookean"` (or
 `"saint_venant_kirchhoff"`) on `fm.Elasticity`, pass `kinematics="green_lagrange"` on the
@@ -599,8 +600,7 @@ CPU$\leftrightarrow$GPU parity `1.17e-15`–`2.44e-15`), and `12/12` fail-closed
 
 ## 5. Reproducing the v2.2 qualification suite
 
-Run both v2.2 qualification gates directly from the repository root against a compiled native
-FullMag build:
+Run the v2.2 checks from the repository root with the native solvers available.
 
 ```bash
 python3 examples/validation/magnetoelastic_g12_piezo_saw.py --json-out /tmp/g12_final.json

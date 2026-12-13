@@ -1,7 +1,7 @@
 ---
 title: "Finite-difference meshing"
 description: "Entry point for Fullmag FDM Cartesian-grid documentation."
-summary: "Fullmag FDM meshing is owned by the Study execution plan and produces a structured lattice plus canonical magnetic-support masks, region metadata, and grid fingerprints."
+summary: "FDM stores magnetization on Cartesian cells; grid reports record active regions and the realized grid."
 status: implemented
 doc_kind: reference
 audience: user
@@ -14,17 +14,17 @@ source_of_truth: "FDM execution plan, structured grid descriptors, mask resource
 (public-docs-numerical-methods-meshing-fdm-index)=
 # Finite-difference meshing
 
-Fullmag FDM meshing is owned by the Study execution plan and produces a structured Cartesian lattice together with canonical magnetic-support masks, region metadata, and a grid fingerprint.
+FDM stores magnetization on a structured Cartesian grid. The build records active magnetic cells, region metadata and a grid fingerprint.
 
 ::::{admonition} Implementation status
 :class: important
 
-Single-grid FDM (with D2Z/R2C half-spectrum cuFFT, exact workspace preflight, and face-coefficient exchange supporting cellwise $M_s$ and $\alpha$), centered multi-magnet `multilayer_convolution` (including XY-periodic FP64 CUDA PG-BB), and interactive Control Room FDM grid sizing (`MeshRootSpec.tsx`, `FdmMeshWorkflowCard.tsx`) are implemented.
+Current FDM paths include single-grid convolution, multi-magnet `multilayer_convolution` (including XY-periodic FP64 CUDA PG-BB), and interactive grid sizing in Control Room. The detailed performance page covers CUDA transforms and workspace checks.
 ::::
 
 ## Scope and purpose
 
-Use the pages in this branch to configure and validate Cartesian cells, cut-cell boundary correction, multi-magnet grids, and periodic grids. The detailed common formulation, `ProblemIR` contract, and exhaustive parameter table live on [FDM Cartesian grids](../fdm-grids.md); CUDA acceleration details live on {ref}`numerical-methods-performance-fdm-core`.
+Use these pages to configure Cartesian cells, boundary correction, multi-magnet grids and periodic grids. [FDM Cartesian grids](../fdm-grids.md) explains the shared `ProblemIR` contract; {ref}`numerical-methods-performance-fdm-core` covers CUDA acceleration.
 
 ## Scientific and numerical model
 

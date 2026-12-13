@@ -1,78 +1,42 @@
 import {
-  AlertTriangle,
-  ArrowLeft,
-  ArrowRight,
-  Box,
-  CheckCircle2,
-  Code2,
-  Columns2,
-  Cpu,
-  FileCode2,
-  FlaskConical,
-  Layers,
-  Lock,
-  Play,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-  Save,
-  Server,
-  Sparkles,
-  Trash2,
-  Wand2,
+  ArrowLeft, ArrowRight, Code2, FlaskConical, Play, RotateCcw, Save, Wand2,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
-  ComparisonCampaignRecord,
-  FemAirboxConfig,
-  Mx3TranslateResponse,
-  PlannerCapabilityCell,
-  ProvisionerCheckoutInfo,
-  RenderVariantsResponse,
-  ScenarioDetailRecord,
-  StudySourceKind,
-  StudyVariantConfigRecord,
+  ComparisonCampaignRecord, Mx3TranslateResponse, ProvisionerCheckoutInfo, ScenarioDetailRecord,
+  ScenarioDraftInput, StudySourceKind,
 } from "@testlab/contracts";
-import PRESET_CATALOG from "../../../../catalog/repo-suites.json?raw";
-import PRESET_ANISENERGY_MX3 from "../../../../adapters/fullmag-scenarios/anisenergy-parity-convergence/reference.mx3?raw";
-import PRESET_ANISENERGY_PY from "../../../../adapters/fullmag-scenarios/anisenergy-parity-convergence/scenario.py?raw";
-import PRESET_REGIONAL_EXCHANGE_PY from "../../../../adapters/fullmag-scenarios/regional-exchange-spatial-convergence/scenario.py?raw";
-import PRESET_REGIONAL_EXCHANGE_OBSERVABLES_PY from "../../../../adapters/fullmag-scenarios/regional-exchange-spatial-convergence/observables.py?raw";
-import { testlabApi } from "../api/client";
-import { buildTargetRevisionPayload, type TargetRevisionSelection } from "../model/v2Helpers";
-import {
-  appendWizardOraclePreset,
-  autoAirboxIssue,
-  usesFemAirbox,
-  buildAssertionsFromWizardCriteria,
-  createFemPreviewRequest,
-  createDefaultStudyVariants,
-  readWizardPreset,
-  DEFAULT_STUDY_AIRBOX,
-  getWizardSteps,
-  createMx3TranslationScope,
-  presentFemPreview,
-  replaceWizardMx3Criteria,
-  wizardCriterionIssue,
-  resolveComparePairSelection,
-  resolveWizardSourceSwitch,
-  watchFemPreview,
-  type FemPreviewResult,
-  type WizardCriterionDraft,
-} from "../model/v3Helpers";
-import { FullmagCodeEditor } from "./FullmagCodeEditor";
-import { Mx3ExpectReview } from "./Mx3ExpectReview";
-import { formatPolishCount } from "../model/studyStudioModel";
 
-export interface StudyWizardProps {
+import PRESET_CATALOG from "../../../../catalog/repo-suites.json?raw";
+import ANISENERGY_MX3 from "../../../../adapters/fullmag-scenarios/anisenergy-parity-convergence/reference.mx3?raw";
+import ANISENERGY_PY from "../../../../adapters/fullmag-scenarios/anisenergy-parity-convergence/scenario.py?raw";
+import REGIONAL_PY from "../../../../adapters/fullmag-scenarios/regional-exchange-spatial-convergence/scenario.py?raw";
+import REGIONAL_OBSERVABLES from "../../../../adapters/fullmag-scenarios/regional-exchange-spatial-convergence/observables.py?raw";
+import { testlabApi } from "../api/client";
+import { buildTargetRevisionPayload, targetRevisionIssue, type TargetRevisionSelection } from "../model/v2Helpers";
+import {
+  appendWizardOraclePreset, buildAssertionsFromWizardCriteria, createDefaultStudyVariants, createMx3TranslationScope,
+  getWizardSteps, mx3ExpectsToWizardCriteria, readWizardPreset, replaceWizardMx3Criteria, resolveWizardSourceSwitch,
+  wizardCriterionIssue, type WizardCriterionDraft,
+} from "../model/v3Helpers";
+import { campaignSettings, pythonWizardCriteria, reconcileWizardCriteria, studyId } from "../model/studyPlan";
+import { formatPolishCount } from "../model/studyStudioModel";
+import { ConfirmDialog } from "./ConfirmDialog";
+import { OracleOptions, StudyPlanControls } from "./StudyPlanControls";
+import { StudyPlanQueue } from "./StudyPlanQueue";
+import { StudyPlanScripts } from "./StudyPlanScripts";
+import { useStudySubmission, type StudyChangeEvents } from "./StudySubmission";
+import { StudyWizardCriteria } from "./StudyWizardCriteria";
+import { WizardSourceEditors, WizardTranslationEditors } from "./StudyWizardEditors";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
+import { planSettings, useStudyPlanner } from "./useStudyPlanner";
+
+export interface StudyWizardProps extends StudyChangeEvents {
   readonly targetRevision: TargetRevisionSelection;
+  readonly revisionControls: React.ReactNode;
   readonly checkouts: readonly ProvisionerCheckoutInfo[];
   readonly onCancel: () => void;
-  readonly onCreated: (
-    scenario: ScenarioDetailRecord,
-    campaign: ComparisonCampaignRecord | null,
-  ) => void;
+  readonly onCreated: (scenario: ScenarioDetailRecord, campaign: ComparisonCampaignRecord | null, versionId: string) => void;
 }
 
 const STARTER_CLEAN_MX3 = `// Wklej swój skrypt MuMax3 (.mx3) — przykład minimalnej relaksacji:
@@ -89,2089 +53,459 @@ Relax()
 Save(m)
 `;
 
-type SweepPresetId = "single" | "dt_fs" | "nx_spatial";
+const ANISENERGY = readWizardPreset(PRESET_CATALOG, "anisenergy-parity-convergence");
+const REGIONAL = readWizardPreset(PRESET_CATALOG, "regional-exchange-spatial-convergence");
+type Preset = "clean" | "anisenergy" | "regional";
+const stepLabels = { source: "Źródło", translate: "Translacja", variants: "Warianty", queue: "Kolejka i start" };
 
-const SWEEP_PRESETS: Record<
-  SweepPresetId,
-  {
-    label: string;
-    paramName: string | null;
-    unit: string | null;
-    points: readonly { label: string; value: number }[];
+interface SourceDraft {
+  readonly kind: StudySourceKind;
+  readonly id: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly family: string;
+  readonly mx3: string;
+  readonly python: string | null;
+  readonly observables: string;
+  readonly mx3Rows: readonly WizardCriterionDraft[];
+  readonly pythonRows: readonly WizardCriterionDraft[] | null;
+  readonly editedPython: boolean;
+}
+
+function sourceDraft(preset: Preset): SourceDraft {
+  const clean: SourceDraft = {
+    kind: "mx3", id: "", title: "", goal: "", family: "mumax_parity",
+    mx3: STARTER_CLEAN_MX3, python: null, observables: "", editedPython: false,
+    mx3Rows: appendWizardOraclePreset([], "m_average", STARTER_CLEAN_MX3), pythonRows: null,
+  };
+  if (preset === "anisenergy") return {
+    ...clean, id: "mx3-anisenergy-study", family: "anisotropy_energy", mx3: ANISENERGY_MX3, mx3Rows: [],
+    title: "Anisenergy — parytet MuMax3 vs Fullmag i zbieżność Δt",
+    goal: "Weryfikacja zachowania energii anizotropii (α=1 → α=0) i parytetu MuMax3 względem FDM/FEM.",
+  };
+  if (preset === "regional") return {
+    ...clean, kind: "fullmag_python", id: "regional-exchange-study", family: "exchange_convergence",
+    title: "Niejednorodna fala wymienna — zbieżność przestrzenna FDM vs FEM",
+    goal: "Porównanie rzędu zbieżności przestrzennej (nx = 8/16/32) względem rozwiązania analitycznego.",
+    python: REGIONAL_PY, observables: REGIONAL_OBSERVABLES, pythonRows: REGIONAL.criteria, editedPython: true,
+  };
+  return clean;
+}
+
+function presetSettings(preset: Preset) {
+  if (preset === "anisenergy") return planSettings(ANISENERGY.variants, true, "dt_fs");
+  if (preset === "regional") return planSettings(REGIONAL.variants, false, "nx_grid");
+  return planSettings(createDefaultStudyVariants(), true);
+}
+
+function metadataIssue(draft: SourceDraft, id: string) {
+  if (draft.title.trim().length === 1) return { field: "title", message: "Tytuł musi zawierać co najmniej dwa znaki." };
+  if (!id) return { field: "id", message: "Podaj tytuł lub identyfikator badania." };
+  if (!/^[a-z0-9][a-z0-9_-]{1,63}$/.test(id)) {
+    return { field: "id", message: "Identyfikator musi zaczynać się od litery lub cyfry i zawierać od 2 do 64 znaków." };
   }
-> = {
-  single: {
-    label: "Pojedynczy punkt (bez sweepu)",
-    paramName: null,
-    unit: null,
-    points: [],
-  },
-  dt_fs: {
-    label: "Zbieżność czasowa Δt: 40 / 20 / 10 fs",
-    paramName: "dt",
-    unit: "fs",
-    points: [
-      { label: "40fs", value: 40 },
-      { label: "20fs", value: 20 },
-      { label: "10fs", value: 10 },
-    ],
-  },
-  nx_spatial: {
-    label: "Zbieżność przestrzenna siatki nx: 8 / 16 / 32",
-    paramName: "nx",
-    unit: "cells",
-    points: [
-      { label: "nx=8", value: 8 },
-      { label: "nx=16", value: 16 },
-      { label: "nx=32", value: 32 },
-    ],
-  },
-};
+  if (draft.goal.trim() && draft.goal.trim().length < 3) return { field: "goal", message: "Cel musi zawierać co najmniej trzy znaki." };
+  return null;
+}
 
-const ANISENERGY_PRESET = readWizardPreset(PRESET_CATALOG, "anisenergy-parity-convergence");
-const REGIONAL_PRESET = readWizardPreset(PRESET_CATALOG, "regional-exchange-spatial-convergence");
+interface Confirmation {
+  readonly title: string;
+  readonly message: string;
+  readonly confirmLabel: string;
+  readonly apply: () => void;
+}
 
 export function StudyWizard(props: StudyWizardProps) {
-  const [sourceKind, setSourceKind] = useState<StudySourceKind>("mx3");
-  const [stepIdx, setStepIdx] = useState(0);
-
-  // Step 1 fields — clean starter (user can load canonical presets with 1 click)
-  const [scenarioId, setScenarioId] = useState("");
-  const [title, setTitle] = useState("");
-  const [goal, setGoal] = useState("");
-  const [studyFamily, setStudyFamily] = useState("mumax_parity");
-  const [mx3Source, setMx3Source] = useState(STARTER_CLEAN_MX3);
-  const [studyPy, setStudyPy] = useState("");
-  const [observablesPy, setObservablesPy] = useState("");
-  const [showStep1CompareMx3, setShowStep1CompareMx3] = useState(false);
-  const [includeMumax3Oracle, setIncludeMumax3Oracle] = useState(true);
-  const [mumax3IncludeSweep, setMumax3IncludeSweep] = useState(false);
-  const [mumax3ForceRerun, setMumax3ForceRerun] = useState(false);
-
-  // Expected assertion criteria (supports multiple expect() / expectv() entries and MuMax3 Oracle)
-  const [criteria, setCriteria] = useState<WizardCriterionDraft[]>(() =>
-    appendWizardOraclePreset([], "m_average", STARTER_CLEAN_MX3),
-  );
-
-  const showCriterionSource = sourceKind === "mx3" || criteria.some((row) => row.mode === "oracle_mumax3");
-
-  // Step 2: Translation state
-  const [translation, setTranslation] = useState<Mx3TranslateResponse | null>(null);
+  const readOnly = usePortalReadOnly();
+  const [draft, setDraft] = useState(() => sourceDraft("clean"));
+  const [template, setTemplate] = useState<Preset>("clean");
+  const [initialPlan, setInitialPlan] = useState(() => presetSettings("clean"));
+  const [edited, setEdited] = useState(false);
+  const [generation, setGeneration] = useState(0);
+  const [stepIndex, setStepIndex] = useState(0);
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const [translated, setTranslated] = useState<{ source: string; result: Mx3TranslateResponse } | null>(null);
   const [translating, setTranslating] = useState(false);
-  const [translationScope] = useState(createMx3TranslationScope);
-  useEffect(() => () => translationScope.invalidate(), [translationScope]);
-  const [translateError, setTranslateError] = useState<string | null>(null);
-  const [translateRightView, setTranslateRightView] = useState<"fdm" | "fem">("fdm");
-  const [femPreviewResult, setFemPreviewResult] = useState<FemPreviewResult | null>(null);
+  const [translationError, setTranslationError] = useState<string | null>(null);
+  const [detached, setDetached] = useState(0);
+  const [scope] = useState(createMx3TranslationScope);
+  useEffect(() => () => scope.invalidate(), [scope]);
 
-  // Step 3: Solver variants, Planner capabilities, Airbox & Sweep
-  const [capabilities, setCapabilities] = useState<PlannerCapabilityCell[]>([]);
-  const [variants, setVariants] = useState<StudyVariantConfigRecord[]>(createDefaultStudyVariants);
-  const [sweepPreset, setSweepPreset] = useState<SweepPresetId>("single");
-  const [airbox, setAirbox] = useState<FemAirboxConfig>(DEFAULT_STUDY_AIRBOX);
-  const [activeScriptVariantId, setActiveScriptVariantId] = useState<string>("fdm-cpu-fp64");
-  const [wizardScriptViewMode, setWizardScriptViewMode] = useState<"single" | "compare">("single");
-  const [wizardCompareLeft, setWizardCompareLeft] = useState<string>("");
-  const [wizardCompareRight, setWizardCompareRight] = useState<string>("");
-  const [renderedPlan, setRenderedPlan] = useState<RenderVariantsResponse | null>(null);
-  const [renderingPlan, setRenderingPlan] = useState(false);
-  const planReqSeqRef = useRef(0);
+  const steps = getWizardSteps(draft.kind);
+  const step = steps[stepIndex]!;
+  const mx3 = draft.kind === "mx3";
+  const python = draft.python ?? "";
+  const translation = mx3 && translated?.source === draft.mx3 ? translated.result : null;
+  const stale = mx3 && translated != null && !translation;
+  const rows = mx3 ? draft.mx3Rows : draft.pythonRows ?? [];
+  const planner = useStudyPlanner({
+    initial: () => initialPlan, active: step.id === "variants" || step.id === "queue",
+    studyPy: python, reference: mx3 ? draft.mx3 : null, requiresOracle: mx3 && rows.some(row => row.mode === "oracle_mumax3"),
+  });
+  const changed = edited || planner.settings !== initialPlan;
+  const submission = useStudySubmission(props, changed || template !== "clean", (saved, campaign) => {
+    if (saved) props.onCreated(saved.scenario, campaign, saved.version.version_id);
+  });
+  const busy = translating || submission.busy;
+  const revision = buildTargetRevisionPayload(props.targetRevision, props.checkouts);
+  const targetIssue = targetRevisionIssue(props.targetRevision, props.checkouts);
+  const id = studyId(draft.id, draft.title);
+  const identityIssue = metadataIssue(draft, id);
+  const invalidRow = rows.findIndex(row => wizardCriterionIssue(row, draft.kind));
+  const sourceIssue = identityIssue?.message ?? (!rows.length ? "Dodaj co najmniej jedno kryterium liczbowe."
+    : invalidRow !== -1 ? `Kryterium ${invalidRow + 1} wymaga poprawy. ${wizardCriterionIssue(rows[invalidRow]!, draft.kind)}`
+    : !python.trim() ? "Uzupełnij kod w pliku scenario.py." : null);
 
-  // Submission state
-  const [submitting, setSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
+  const stepHeader = useRef<HTMLElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const restoreFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (!restoreFocus.current) return;
+    restoreFocus.current = false;
+    panel.current?.focus({ preventScroll: true });
+    stepHeader.current?.scrollIntoView({ block: "start" });
+  }, [stepIndex, generation]);
 
-  const steps = useMemo(() => getWizardSteps(sourceKind), [sourceKind]);
-  const currentStep = steps[Math.min(stepIdx, steps.length - 1)]!;
+  function showStep(index: number) {
+    restoreFocus.current = index !== stepIndex;
+    setStepIndex(index);
+    submission.clearError();
+  }
+  function edit(patch: Partial<SourceDraft>) {
+    setDraft(previous => ({ ...previous, ...patch }));
+    setEdited(true);
+    submission.clearError();
+  }
+  function changeKind(kind: StudySourceKind) {
+    if (kind === draft.kind) return;
+    const next = resolveWizardSourceSwitch({
+      nextKind: kind, currentMx3Source: draft.mx3, currentStudyPy: python,
+      defaultMx3Starter: STARTER_CLEAN_MX3, defaultPythonStarter: ANISENERGY_PY,
+    });
+    // The two paths keep separate assertions. A Python-only package cannot depend on an absent .mx3 file.
+    const pythonRows = kind === "fullmag_python" && !draft.pythonRows
+      ? pythonWizardCriteria(next.preservedExistingPython ? draft.mx3Rows : ANISENERGY.criteria)
+      : draft.pythonRows;
+    setDraft({ ...draft, kind, python: draft.python ?? next.studyPy, pythonRows });
+    setTranslationError(null);
+    submission.clearError();
+  }
+  function loadPreset(preset: Preset) {
+    function apply() {
+      scope.invalidate();
+      setTranslating(false);
+      const next = presetSettings(preset);
+      setTemplate(preset);
+      setInitialPlan(next);
+      planner.reset(next);
+      setDraft(sourceDraft(preset));
+      setTranslated(null);
+      setDetached(0);
+      setEdited(false);
+      setTranslationError(null);
+      setGeneration(value => value + 1);
+      restoreFocus.current = true;
+      setStepIndex(0);
+      submission.clearError();
+    }
+    if (!changed) return apply();
+    setConfirmation({
+      title: "Zastąpić bieżący szkic?", message: "Wczytanie szablonu zastąpi edytowane pliki, kryteria i ustawienia wariantów.",
+      confirmLabel: "Zastąp szkic", apply,
+    });
+  }
 
-  // Load planner capabilities once
-  useEffect(() => {
-    void testlabApi
-      .getPlannerCapabilities()
-      .then(setCapabilities)
-      .catch(() => setCapabilities([]));
-  }, []);
-
-  const hasEnabledAirboxFem = variants.some(v => v.enabled && usesFemAirbox(v));
-  const airboxIssue = hasEnabledAirboxFem ? autoAirboxIssue(airbox) : null;
-
-  // Sync Airbox parameters into enabled FEM Airbox variants (pure state updaters)
-  const updateAirbox = useCallback(
-    (patch: Partial<FemAirboxConfig>) => {
-      const next: FemAirboxConfig = { ...airbox, ...patch };
-      setAirbox(next);
-      setVariants((prevVars) =>
-        prevVars.map((v) =>
-          usesFemAirbox(v)
-            ? {
-                ...v,
-                spec: {
-                  ...v.spec,
-                  fem_demag: next.boundary,
-                  fem_airbox: next,
-                },
-              }
-            : v,
-        ),
-      );
-    },
-    [airbox],
-  );
-
-  const runMx3Translation = useCallback(async (current = translationScope.begin()): Promise<Mx3TranslateResponse | null> => {
+  async function translate(target: number) {
+    const current = scope.begin();
     setTranslating(true);
-    setTranslateError(null);
+    setTranslationError(null);
     try {
-      const tr = await testlabApi.translateMx3(mx3Source);
-      if (!current()) return null;
-      setTranslation(tr);
-      setStudyPy(tr.study_py);
-      setCriteria(prev => replaceWizardMx3Criteria(prev, tr.extracted_expects));
-      return tr;
-    } catch (err) {
-      if (current()) setTranslateError(err instanceof Error ? err.message : String(err));
-      return null;
+      if (!draft.mx3.trim()) throw new Error("Wpisz skrypt MuMax3 w pliku reference.mx3.");
+      const result = await testlabApi.translateMx3(draft.mx3);
+      if (!current()) return;
+      if (!result.study_py.trim()) throw new Error("Translator nie zwrócił kodu Fullmaga. Sprawdź skrypt .mx3.");
+      const previous = mx3ExpectsToWizardCriteria(translated?.result.extracted_expects ?? []);
+      const rebased = reconcileWizardCriteria(draft.mx3Rows, previous, mx3ExpectsToWizardCriteria(result.extracted_expects));
+      setTranslated({ source: draft.mx3, result });
+      setDetached(rebased.detached);
+      setDraft({ ...draft, python: result.study_py, editedPython: false, mx3Rows: rebased.rows });
+      showStep(target);
+    } catch (reason) {
+      if (!current()) return;
+      setTranslationError(reason instanceof Error ? reason.message : String(reason));
+      showStep(steps.findIndex(item => item.id === "translate"));
     } finally {
       if (current()) setTranslating(false);
     }
-  }, [mx3Source, translationScope]);
-
-  const refreshVariantPlan = useCallback(async () => {
-    const reqSeq = ++planReqSeqRef.current;
-    if (airboxIssue || (sourceKind === "mx3" && !studyPy.trim())) {
-      setRenderedPlan(null);
-      setRenderingPlan(false);
-      return;
-    }
-    setRenderingPlan(true);
-    try {
-      const sw = SWEEP_PRESETS[sweepPreset];
-      const plan = await testlabApi.renderStudyVariants({
-        study_py: studyPy,
-        reference_mx3: sourceKind === "mx3" ? mx3Source : null,
-        variants,
-        include_mumax3_oracle: sourceKind === "mx3" && includeMumax3Oracle,
-        mumax3_include_sweep: sourceKind === "mx3" && includeMumax3Oracle && mumax3IncludeSweep,
-        mumax3_force_rerun: mumax3ForceRerun,
-        sweep_param_name: sw.paramName,
-        sweep_param_unit: sw.unit,
-        sweep_points: sw.points,
-      });
-      if (reqSeq === planReqSeqRef.current) {
-        setRenderedPlan(plan);
-      }
-    } catch {
-      // Keep last plan preview on transient error.
-    } finally {
-      if (reqSeq === planReqSeqRef.current) {
-        setRenderingPlan(false);
-      }
-    }
-  }, [
-    airboxIssue,
-    includeMumax3Oracle,
-    mumax3ForceRerun,
-    mumax3IncludeSweep,
-    mx3Source,
-    sourceKind,
-    studyPy,
-    sweepPreset,
-    variants,
-  ]);
-
-  const femPreviewRequest = useMemo(() => (
-    currentStep.id === "translate" && translateRightView === "fem"
-      ? createFemPreviewRequest(studyPy, sourceKind === "mx3" ? mx3Source : null, airbox, translation)
-      : null
-  ), [currentStep.id, translateRightView, studyPy, sourceKind, mx3Source, airbox, translation]);
-  useEffect(() => watchFemPreview(femPreviewRequest, testlabApi.renderStudyVariants, setFemPreviewResult), [femPreviewRequest]);
-  const femPreview = presentFemPreview(femPreviewRequest, femPreviewResult);
-
-  // Auto-refresh variant preview when entering Variants or Queue step or when parameters change
-  useEffect(() => {
-    if (currentStep.id === "variants" || currentStep.id === "queue") {
-      const timer = setTimeout(() => {
-        void refreshVariantPlan();
-      }, 180);
-      return () => clearTimeout(timer);
-    }
-    return undefined;
-  }, [currentStep.id, refreshVariantPlan]);
-
-  const invalidateTranslation = () => {
-    translationScope.invalidate();
-    setTranslating(false);
-    setTranslateError(null);
-  };
-  const handleEditMx3 = (next: string) => {
-    if (next === mx3Source) return;
-    invalidateTranslation();
-    setTranslation(null);
-    setCriteria(prev => replaceWizardMx3Criteria(prev, []));
-    setMx3Source(next);
-  };
-  const handleEditStudyPy = (next: string) => {
-    if (next === studyPy) return;
-    invalidateTranslation();
-    setStudyPy(next);
-  };
-  const handleSelectSourceKind = (kind: StudySourceKind) => {
-    invalidateTranslation();
-    const next = resolveWizardSourceSwitch({
-      nextKind: kind,
-      currentMx3Source: mx3Source,
-      currentStudyPy: studyPy,
-      defaultPythonStarter: PRESET_ANISENERGY_PY,
-      defaultMx3Starter: PRESET_ANISENERGY_MX3,
+  }
+  function requestTranslation(target: number) {
+    if (readOnly) return;
+    if (!draft.editedPython) return void translate(target);
+    setConfirmation({
+      title: "Zastąpić edytowany skrypt Pythona?",
+      message: "Nowa translacja zastąpi kod w scenario.py. Zmienione tolerancje pasujących kryteriów zostaną zachowane.",
+      confirmLabel: "Przetłumacz ponownie", apply: () => void translate(target),
     });
-    setSourceKind(next.sourceKind);
-    setMx3Source(next.mx3Source);
-    setStudyPy(next.studyPy);
-    setIncludeMumax3Oracle(next.includeMumax3Oracle);
-    setStepIdx(0);
-    setRenderedPlan(null);
-    setTranslateError(null);
-    if (next.sourceKind === "mx3") {
-      setShowStep1CompareMx3(false);
-    }
-  };
+  }
+  function selectStep(index: number) {
+    const target = steps[index];
+    if (!target || busy || index === stepIndex) return;
+    if (target.id !== "source" && mx3 && !translation) return requestTranslation(index);
+    showStep(index);
+  }
 
-  const applyPreset = (preset: "clean" | "anisenergy" | "regional_exchange") => {
-    invalidateTranslation();
-    setStepIdx(0);
-    setRenderedPlan(null);
-    setTranslateError(null);
-    setShowStep1CompareMx3(false);
-    setAirbox(DEFAULT_STUDY_AIRBOX);
-    setActiveScriptVariantId("fdm-cpu-fp64");
-    if (preset === "clean") {
-      setVariants(createDefaultStudyVariants());
-      setSourceKind("mx3");
-      setScenarioId("");
-      setTitle("");
-      setGoal("");
-      setStudyFamily("mumax_parity");
-      setMx3Source(STARTER_CLEAN_MX3);
-      setStudyPy("");
-      setObservablesPy("");
-      setIncludeMumax3Oracle(true);
-      setSweepPreset("single");
-      setCriteria(appendWizardOraclePreset([], "m_average", STARTER_CLEAN_MX3));
-      setTranslation(null);
-    } else if (preset === "anisenergy") {
-      setVariants(ANISENERGY_PRESET.variants);
-      setSourceKind("mx3");
-      setScenarioId("mx3-anisenergy-study");
-      setTitle("Anisenergy — parytet MuMax3 vs Fullmag i zbieżność Δt");
-      setGoal(
-        "Weryfikacja zachowania energii anizotropii (α=1 → α=0) i parytetu MuMax3 względem FDM/FEM.",
-      );
-      setStudyFamily("anisotropy_energy");
-      setMx3Source(PRESET_ANISENERGY_MX3);
-      setStudyPy("");
-      setObservablesPy("");
-      setIncludeMumax3Oracle(true);
-      setSweepPreset("dt_fs");
-      setCriteria([]);
-      setTranslation(null);
-    } else {
-      setSourceKind("fullmag_python");
-      setScenarioId("regional-exchange-study");
-      setTitle("Niejednorodna fala wymienna — zbieżność przestrzenna FDM vs FEM");
-      setGoal(
-        "Porównanie rzędu zbieżności przestrzennej (nx = 8/16/32) względem rozwiązania analitycznego.",
-      );
-      setStudyFamily("exchange_convergence");
-      setStudyPy(PRESET_REGIONAL_EXCHANGE_PY);
-      setObservablesPy(PRESET_REGIONAL_EXCHANGE_OBSERVABLES_PY);
-      setIncludeMumax3Oracle(false);
-      setSweepPreset("nx_spatial");
-      setCriteria(REGIONAL_PRESET.criteria);
-      setVariants(REGIONAL_PRESET.variants);
-      setTranslation(null);
-    }
-  };
-
-  const handleSelectStep = async (targetIdx: number) => {
-    if (translating || submitting) return;
-    const targetStep = steps[targetIdx];
-    if (!targetStep) return;
-    if (targetStep.id === "queue" && airboxIssue) {
-      setSubmitError(airboxIssue);
-      return;
-    }
-    if (sourceKind === "mx3" && targetStep.id !== "source" && !translation) {
-      const current = translationScope.begin();
-      const tr = await runMx3Translation(current);
-      if (!current()) return;
-      if (!tr) {
-        const translateIdx = steps.findIndex((s) => s.id === "translate");
-        if (translateIdx !== -1) {
-          setStepIdx(translateIdx);
-        }
-        return;
-      }
-    }
-    setStepIdx(targetIdx);
-  };
-
-  const handleNext = async () => {
-    const nextIdx = Math.min(steps.length - 1, stepIdx + 1);
-    await handleSelectStep(nextIdx);
-  };
-
-  const handleBack = () => {
-    setStepIdx((prev) => Math.max(0, prev - 1));
-  };
-
-  const toggleVariant = (variantId: string) => {
-    setVariants((prev) =>
-      prev.map((v) => (v.variant_id === variantId ? { ...v, enabled: !v.enabled } : v)),
-    );
-    setActiveScriptVariantId(variantId);
-  };
-
-  const setVariantOverrideScript = (variantId: string, script: string | null) => {
-    setVariants((prev) =>
-      prev.map((v) => (v.variant_id === variantId ? { ...v, override_script: script } : v)),
-    );
-  };
-
-  const updateCriterion = (index: number, patch: Partial<WizardCriterionDraft>) => {
-    setCriteria((prev) =>
-      prev.map((row, i) => (i === index ? { ...row, ...patch } : row)),
-    );
-  };
-
-  const addCriterion = () => {
-    setCriteria((prev) => [
-      ...prev,
-      {
-        id: `metric_${prev.length + 1}`,
-        metricKey: "",
-        expectedValue: "",
-        atol: "",
-        rtol: "0",
-        unit: "1",
-      },
-    ]);
-  };
-
-  const removeCriterion = (index: number) => {
-    setCriteria((prev) => prev.filter((_, i) => i !== index));
-  };
-
-  const handleFinish = async (launchCampaign: boolean) => {
-    const current = translationScope.begin();
-    setSubmitting(true);
-    setSubmitError(null);
-    try {
-      if (airboxIssue) throw new Error(airboxIssue);
-      const rawIdSource = scenarioId.trim() || title.trim();
-      const cleanId = rawIdSource
-        .normalize("NFKD")
-        .replace(/[\u0300-\u036f]/g, "")
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]+/g, "-")
-        .replace(/^-+|-+$/g, "");
-      if (!cleanId) {
-        throw new Error("Podaj identyfikator badania (scenario_id) lub jego tytuł w kroku Źródło.");
-      }
-
-      let effectiveStudyPy = studyPy;
-      let effectiveDiagnostics = translation?.diagnostics ?? [];
-      let effectiveCriteria = criteria;
-      if (sourceKind === "mx3" && !translation) {
-        const tr = await runMx3Translation(current);
-        if (!current()) return;
-        if (!tr) {
-          throw new Error(
-            "Translacja skryptu .mx3 nie powiodła się — popraw skrypt przed utworzeniem badania.",
-          );
-        }
-        effectiveStudyPy = tr.study_py;
-        effectiveDiagnostics = tr.diagnostics;
-        effectiveCriteria = replaceWizardMx3Criteria(criteria, tr.extracted_expects);
-      }
-
-      const numericAssertions = buildAssertionsFromWizardCriteria(effectiveCriteria, "run_study", ["solver_ok"], sourceKind);
-      if (numericAssertions.length === 0) {
-        throw new Error("Dodaj co najmniej jedno porównywalne kryterium liczbowe lub wzorzec MuMax3 Oracle w kroku Źródło.");
-      }
-      const needsOracleByCriteria =
-        sourceKind === "mx3" && effectiveCriteria.some((c) => c.mode === "oracle_mumax3");
-      const effectiveIncludeOracle =
-        sourceKind === "mx3" && (includeMumax3Oracle || needsOracleByCriteria);
-      const sw = SWEEP_PRESETS[sweepPreset];
-      const plan = await testlabApi.renderStudyVariants({
-        study_py: effectiveStudyPy,
-        reference_mx3: sourceKind === "mx3" ? mx3Source : null,
-        variants,
-        include_mumax3_oracle: effectiveIncludeOracle,
-        mumax3_include_sweep: effectiveIncludeOracle && mumax3IncludeSweep,
-        mumax3_force_rerun: mumax3ForceRerun,
-        sweep_param_name: sw.paramName,
-        sweep_param_unit: sw.unit,
-        sweep_points: sw.points,
-      });
-      if (!current()) return;
-      setRenderedPlan(plan);
-
-      const packageFiles: Record<string, string> = {};
-      if (sourceKind === "mx3" && mx3Source.trim()) {
-        packageFiles["reference.mx3"] = mx3Source;
-      }
-      if (observablesPy.trim()) {
-        packageFiles["observables.py"] = observablesPy;
-      }
+  function finish(launch: boolean) {
+    void submission.submit(launch ? "launch" : "save", async key => {
+      if (sourceIssue) throw new Error(sourceIssue);
+      if (mx3 && !translation) throw new Error("Odśwież translację skryptu .mx3 przed zapisem.");
+      const numeric = buildAssertionsFromWizardCriteria(rows, "run_study", ["solver_ok"], draft.kind);
+      const plan = await planner.recheck();
+      if (launch && !plan.runnable_simulations) throw new Error("Wybierz przynajmniej jeden dostępny wariant.");
+      const files: Record<string, string> = {};
+      if (mx3) files["reference.mx3"] = draft.mx3;
+      if (draft.observables.trim()) files["observables.py"] = draft.observables;
       for (const job of plan.jobs) {
-        if (!job.blocked && job.script_filename && job.script_filename !== "scenario.py") {
-          packageFiles[job.script_filename] = job.effective_script;
+        if (!job.blocked && job.script_filename && !["scenario.py", "reference.mx3"].includes(job.script_filename)) {
+          files[job.script_filename] = job.effective_script;
         }
       }
+      const variants = planner.request.variants;
+      const hasFem = variants.some(v => v.enabled && v.spec.discretization === "fem");
+      const hasGpu = variants.some(v => v.enabled && v.spec.device === "gpu");
+      const input: ScenarioDraftInput = {
+        scenario_id: id, title: draft.title.trim() || id, goal: draft.goal.trim() || "Badanie fizyczne FullMagValid v3",
+        mode: "solver_headless", target: "fullmag-solver",
+        profile: hasGpu ? "fullmag-solver-gpu" : "fullmag-solver-cpu", timeout_s: 600,
+        test_level: "physics_validation", purposes: ["parity", "convergence", "regression"],
+        product_area: hasFem ? "fem" : "fdm", evidence_tier: "runtime_solver", execution_adapter: "fullmag_solver",
+        source_kind: draft.kind, study_family: draft.family, default_variants: variants,
+        fidelity_diagnostics: translation?.diagnostics ?? [], entrypoint_source: python, package_files: files,
+        steps: [{
+          step_id: "run_study",
+          action: "Wykonaj warianty solverowe (FDM/FEM/MuMax3) i zbierz obserwable oraz serie czasowe.",
+        }],
+        assertions: [{
+          assertion_id: "solver_ok", step_id: "run_study", kind: "solver.completed",
+          description: "Wykonanie solvera zakończone zgodnie z żądaną specyfikacją bez cichego fallbacku.",
+        }, ...numeric],
+      };
+      const saved = await testlabApi.createScenarioDraft(input, key(input));
+      const count = formatPolishCount(plan.runnable_simulations, ["symulacja", "symulacje", "symulacji"]);
+      return {
+        saved, scenarioId: saved.scenario.scenario_id,
+        campaign: launch ? {
+          ...campaignSettings(planner.request, revision), version_id: saved.version.version_id, title: `${saved.version.manifest.title} (${count})`,
+        } : undefined,
+      };
+    });
+  }
 
+  if (submission.recovery) return submission.recovery;
 
-      const hasFem = variants.some((v) => v.enabled && v.spec.discretization === "fem");
-      const hasGpu = variants.some((v) => v.enabled && v.spec.device === "gpu");
-
-      const created = await testlabApi.createScenarioDraft({
-        scenario_id: cleanId,
-        title: title.trim() || cleanId,
-        goal: goal.trim() || "Badanie fizyczne FullMagValid v3",
-        mode: "solver_headless",
-        target: "fullmag-solver",
-        profile: hasGpu ? "fullmag-solver-gpu" : "fullmag-solver-cpu",
-        timeout_s: 600,
-        test_level: "physics_validation",
-        purposes: ["parity", "convergence", "regression"],
-        product_area: hasFem ? "fem" : "fdm",
-        evidence_tier: "runtime_solver",
-        execution_adapter: "fullmag_solver",
-        source_kind: sourceKind,
-        study_family: studyFamily,
-        default_variants: variants,
-        fidelity_diagnostics: effectiveDiagnostics,
-        entrypoint_source: effectiveStudyPy,
-        package_files: packageFiles,
-        steps: [
-          {
-            step_id: "run_study",
-            action: "Wykonaj warianty solverowe (FDM/FEM/MuMax3) i zbierz obserwable oraz serie czasowe.",
-          },
-        ],
-        assertions: [
-          {
-            assertion_id: "solver_ok",
-            step_id: "run_study",
-            kind: "solver.completed",
-            description: "Wykonanie solvera zakończone zgodnie z żądaną specyfikacją bez cichego fallbacku.",
-          },
-          ...numericAssertions,
-        ],
-      });
-
-      let campaign: ComparisonCampaignRecord | null = null;
-      if (launchCampaign && plan.runnable_simulations > 0) {
-        const rev = buildTargetRevisionPayload(props.targetRevision, props.checkouts);
-        campaign = await testlabApi.createStudyCampaign(created.scenario_id, {
-          version_id: created.latest_version_id,
-          title: `${created.title} (${plan.runnable_simulations} symulacji)`,
-          target_ref_kind: rev.target_ref_kind,
-          target_ref: rev.target_ref,
-          target_checkout: rev.target_checkout,
-          target_commit: rev.target_commit,
-          target_node_id: rev.target_node_id,
-          force_rerun: rev.force_rerun,
-          include_mumax3_oracle: effectiveIncludeOracle,
-          mumax3_include_sweep: effectiveIncludeOracle && mumax3IncludeSweep,
-          mumax3_force_rerun: mumax3ForceRerun,
-          baseline_mode:
-            effectiveIncludeOracle ? "oracle_mumax3" : "baseline_variant",
-          variants,
-          sweep_param_name: sw.paramName,
-          sweep_param_unit: sw.unit,
-          sweep_points: sw.points,
-        });
-      }
-
-      props.onCreated(created, campaign);
-    } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSubmitting(false);
-    }
+  const canSave = !sourceIssue && Boolean(planner.plan) && !busy;
+  const scripts = {
+    mx3: draft.mx3, python,
+    onMx3: (value: string) => {
+      if (value === draft.mx3) return;
+      scope.invalidate();
+      setTranslating(false);
+      setTranslationError(null);
+      edit({ mx3: value });
+    },
+    onPython: (value: string) => {
+      if (value !== python) edit({ python: value, editedPython: value !== translated?.result.study_py });
+    },
   };
-
-  const wizardCompareSources = useMemo(() => {
-    const items: Array<{
-      readonly key: string;
-      readonly label: string;
-      readonly kind: "mx3" | "base_py" | "variant";
-      readonly variant: StudyVariantConfigRecord | null;
-    }> = [];
-    if (sourceKind === "mx3" && mx3Source.trim().length > 0) {
-      items.push({
-        key: "__mumax3_oracle__",
-        label: includeMumax3Oracle ? "MuMax3 Oracle (.mx3)" : "Oryginał MuMax3 (.mx3)",
-        kind: "mx3",
-        variant: null,
-      });
-    }
-    for (const v of variants) {
-      if (v.enabled) {
-        items.push({
-          key: v.variant_id,
-          label: v.label,
-          kind: "variant",
-          variant: v,
-        });
-      }
-    }
-    if (studyPy.trim().length > 0) {
-      items.push({
-        key: "__base_study__",
-        label: "Bazowy Fullmag (scenario.py)",
-        kind: "base_py",
-        variant: null,
-      });
-    }
-    return items;
-  }, [sourceKind, mx3Source, includeMumax3Oracle, studyPy, variants]);
-
-  const wizardComparePair = resolveComparePairSelection(
-    wizardCompareSources,
-    wizardCompareLeft,
-    wizardCompareRight,
-    sourceKind === "mx3" && mx3Source.trim().length > 0
-      ? "__mumax3_oracle__"
-      : (variants.find((v) => v.enabled)?.variant_id ?? "__base_study__"),
-  );
-
-  const activeVariantObj =
-    variants.find((v) => v.variant_id === activeScriptVariantId) ??
-    variants.find((v) => v.enabled) ??
-    variants[0]!;
-  const activeRenderedJob = renderedPlan?.jobs.find(
-    (j) => j.variant_id === activeVariantObj.variant_id,
-  );
-  const blockedCells = capabilities.filter((c) => !c.supported);
+  const idIssue = (draft.id || draft.title) && identityIssue?.field === "id" ? identityIssue.message : null;
 
   return (
     <div className="tl-wizard" data-testid="study-wizard">
       <div className="tl-surface-card">
-        <div className="tl-surface-card__header" style={{ marginBottom: 14 }}>
-          <div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <FlaskConical size={16} style={{ color: "var(--fm-hue-physics)" }} aria-hidden="true" />
-              <h2 className="tl-surface-card__title" style={{ margin: 0 }}>
-                Kreator badania fizycznego (Solvery bez UI)
-              </h2>
-            </div>
-            <p className="tl-surface-card__subtitle" style={{ marginTop: 4 }}>
-              Dynamiczne drzewo budowy: źródło (.mx3 z MuMax3 Oracle lub Python Fullmag) → warianty
-              FDM/FEM/Airbox → kolejkowanie i agregacja wyników.
-            </p>
-          </div>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="fm-button fm-button--ghost"
-              style={{ fontSize: 11.5, paddingInline: 9 }}
-              disabled={submitting}
-              onClick={() => applyPreset("clean")}
-              data-testid="wizard-preset-clean"
-            >
-              <RotateCcw size={12} aria-hidden="true" />
-              <span>Czysty szablon</span>
-            </button>
-            <button
-              type="button"
-              className="fm-button fm-button--secondary"
-              style={{ fontSize: 11.5, paddingInline: 10 }}
-              disabled={submitting}
-              onClick={() => applyPreset("anisenergy")}
-              data-testid="wizard-preset-anisenergy"
-            >
-              <Sparkles size={12} aria-hidden="true" />
-              <span>Wzorzec: anisenergy.mx3</span>
-            </button>
-            <button
-              type="button"
-              className="fm-button fm-button--secondary"
-              style={{ fontSize: 11.5, paddingInline: 10 }}
-              disabled={submitting}
-              onClick={() => applyPreset("regional_exchange")}
-              data-testid="wizard-preset-regional"
-            >
-              <Sparkles size={12} aria-hidden="true" />
-              <span>Wzorzec: Regional Exchange (Python)</span>
-            </button>
-          </div>
+        <div className="tl-plan-line tl-plan-line--spread tl-wizard-head">
+          <h2 className="tl-plan-title"><FlaskConical size={18} aria-hidden="true" /> Nowe badanie fizyczne</h2>
+          <span className="tl-plan-help" role="status">Krok {step.number} z {steps.length} · {stepLabels[step.id]}</span>
         </div>
-
-        {/* Dynamic Accessible Stepper */}
-        <nav aria-label="Etapy kreatora badania fizycznego" className="tl-wizard-stepper">
+        <nav className="tl-wizard-stepper" aria-label="Etapy kreatora badania" ref={stepHeader}>
           <ol className="tl-wizard-stepper__list">
-            {steps.map((st, idx) => {
-              const isCurrent = idx === stepIdx;
-              const isDone = idx < stepIdx;
-              return (
-                <li key={st.id} className="tl-wizard-stepper__item">
-                  <button
-                    type="button"
-                    className={`tl-wizard-step-btn ${isCurrent ? "tl-wizard-step-btn--active" : ""} ${isDone ? "tl-wizard-step-btn--done" : ""}`}
-                    aria-current={isCurrent ? "step" : undefined}
-                    disabled={translating || submitting}
-                    onClick={() => void handleSelectStep(idx)}
-                    data-testid={`wizard-step-${st.id}`}
-                  >
-                    <span className="tl-wizard-step-num">
-                      {isDone ? <CheckCircle2 size={13} aria-hidden="true" /> : st.number}
-                    </span>
-                    <span>{st.shortLabel.replace(/^\d+\.\s*/, "")}</span>
-                  </button>
-                </li>
-              );
-            })}
+            {steps.map((item, index) => (
+              <li className="tl-wizard-stepper__item" key={item.id}>
+                <button type="button" className={`tl-wizard-step-btn ${index === stepIndex ? "tl-wizard-step-btn--active" : ""}`}
+                  id={`wizard-step-${item.id}`} data-testid={`wizard-step-${item.id}`} disabled={busy || (readOnly && mx3 && !translation && item.id !== "source")}
+                  aria-current={index === stepIndex ? "step" : undefined} onClick={() => selectStep(index)}>
+                  <span className="tl-wizard-step-num">{item.number}</span>{stepLabels[item.id]}
+                </button>
+              </li>
+            ))}
           </ol>
         </nav>
 
-        {submitError ? (
-          <div className="tl-alert tl-alert--danger" role="alert" style={{ marginTop: 12 }}>
-            {submitError}
-          </div>
-        ) : null}
+        {translating && <p className="tl-plan-wait" role="status">Trwa translacja skryptu MuMax3…</p>}
+        <div key={generation} className="tl-wizard-body" data-testid={`wizard-panel-${step.id}`}
+          ref={panel} tabIndex={-1} role="region" aria-labelledby={`wizard-step-${step.id}`} inert={busy}>
+          {step.id === "source" && (
+            <>
+              <div className="tl-plan-line tl-wizard-presets" role="group" aria-label="Szablony badania">
+                <span className="tl-plan-label">Szablon</span>
+                <button type="button" className="fm-button fm-button--ghost" onClick={() => loadPreset("clean")}
+                  data-testid="wizard-preset-clean"><RotateCcw size={14} aria-hidden="true" /> Czysty szablon</button>
+                <button type="button" className="fm-button fm-button--secondary" onClick={() => loadPreset("anisenergy")}
+                  data-testid="wizard-preset-anisenergy">Anisenergy · MuMax3</button>
+                <button type="button" className="fm-button fm-button--secondary" onClick={() => loadPreset("regional")}
+                  data-testid="wizard-preset-regional">Regional Exchange · Python</button>
+              </div>
 
-        {/* STEP 1: SOURCE & MUMAX3 ORACLE OPTIONS */}
-        {currentStep.id === "source" ? (
-          <div className="tl-wizard-body" data-testid="wizard-panel-source">
-            <fieldset className="tl-fieldset">
-              <legend className="tl-fieldset__legend">1. Wybierz źródło definicji problemu</legend>
-              <div className="tl-mode-grid">
-                <button
-                  type="button"
-                  className={`tl-mode-tile ${sourceKind === "mx3" ? "tl-mode-tile--selected" : ""}`}
-                  data-tone="physics"
-                  disabled={submitting}
-                  aria-pressed={sourceKind === "mx3"}
-                  onClick={() => handleSelectSourceKind("mx3")}
-                  data-testid="wizard-source-mx3"
-                >
-                  <span className="tl-mode-tile__icon" aria-hidden="true">
-                    <Wand2 size={18} />
-                  </span>
-                  <span>
-                    <span className="tl-mode-tile__title">Skrypt MuMax3 (.mx3) — ścieżka 4-etapowa</span>
-                    <span className="tl-mode-tile__desc">
-                      Edytor <code>.mx3</code> + opcjonalny <strong>MuMax3 Oracle GPU</strong> +
-                      auto-translacja na Fullmaga z diagnostyką wierności.
-                    </span>
-                  </span>
+              <div className="tl-wizard-identity">
+                <div className="tl-field tl-wizard-title-field">
+                  <label className="tl-label" htmlFor="wiz-title">Tytuł badania</label>
+                  <input id="wiz-title" className="tl-input" placeholder="Np. Relaksacja 16 × 16 × 1" value={draft.title}
+                    aria-invalid={identityIssue?.field === "title"} aria-describedby={identityIssue?.field === "title" ? "wiz-title-issue" : undefined}
+                    maxLength={160} onChange={event => edit({ title: event.target.value })} />
+                  {identityIssue?.field === "title" && <small className="tl-plan-issue" id="wiz-title-issue">{identityIssue.message}</small>}
+                </div>
+                <div className="tl-field">
+                  <label className="tl-label" htmlFor="wiz-id">Identyfikator</label>
+                  <input id="wiz-id" className="tl-input tl-input--mono" placeholder={id || "Automatycznie z tytułu"}
+                    value={draft.id} onChange={event => edit({ id: event.target.value })} spellCheck={false}
+                    aria-describedby="wiz-id-hint" aria-invalid={Boolean(idIssue)} />
+                  <small id="wiz-id-hint" className={idIssue ? "tl-plan-issue" : "tl-plan-help"}>
+                    {idIssue || (id ? `W katalogu · ${id}` : "Podaj tytuł lub własny identyfikator.")}
+                  </small>
+                </div>
+                <div className="tl-field">
+                  <label className="tl-label" htmlFor="wiz-family">Rodzina badania</label>
+                  <select id="wiz-family" className="tl-select" value={draft.family} onChange={event => edit({ family: event.target.value })}>
+                    <option value="anisotropy_energy">Anizotropia i zachowanie energii</option>
+                    <option value="exchange_convergence">Wymiana i zbieżność przestrzenna</option>
+                    <option value="mumax_parity">Parytet MuMax3 / Fullmag</option>
+                    <option value="demag_fem">Demagnetyzacja i FEM / Airbox</option>
+                    <option value="dynamics_llg">Dynamika LLG i relaksacja</option>
+                  </select>
+                </div>
+                <div className="tl-field tl-wizard-goal-field">
+                  <label className="tl-label" htmlFor="wiz-goal">Cel naukowy</label>
+                  <input id="wiz-goal" className="tl-input" value={draft.goal} maxLength={2000}
+                    aria-invalid={identityIssue?.field === "goal"} aria-describedby={identityIssue?.field === "goal" ? "wiz-goal-issue" : undefined}
+                    placeholder="Np. Porównanie końcowej magnetyzacji z MuMax3" onChange={event => edit({ goal: event.target.value })} />
+                  {identityIssue?.field === "goal" && <small className="tl-plan-issue" id="wiz-goal-issue">{identityIssue.message}</small>}
+                </div>
+              </div>
+              <div className="tl-wizard-source-options" role="group" aria-label="Źródło badania">
+                <button type="button" className="tl-mode-tile" data-tone="physics" aria-pressed={mx3}
+                  data-testid="wizard-source-mx3" onClick={() => changeKind("mx3")}>
+                  <span className="tl-mode-tile__icon"><Wand2 size={17} aria-hidden="true" /></span>
+                  <span><span className="tl-mode-tile__title">MuMax3 (.mx3)</span>
+                    <span className="tl-mode-tile__desc">Przetłumacz skrypt i porównaj wyniki z MuMax3.</span></span>
                 </button>
-
-                <button
-                  type="button"
-                  className={`tl-mode-tile ${sourceKind === "fullmag_python" ? "tl-mode-tile--selected" : ""}`}
-                  data-tone="ui"
-                  disabled={submitting}
-                  aria-pressed={sourceKind === "fullmag_python"}
-                  onClick={() => handleSelectSourceKind("fullmag_python")}
-                  data-testid="wizard-source-python"
-                >
-                  <span className="tl-mode-tile__icon" aria-hidden="true">
-                    <Code2 size={18} />
-                  </span>
-                  <span>
-                    <span className="tl-mode-tile__title">Skrypt Python Fullmag — ścieżka 3-etapowa</span>
-                    <span className="tl-mode-tile__desc">
-                      Natywny skrypt <code>study.py</code> w Python DSL Fullmaga — pomija translację
-                      i przechodzi prosto do macierzy FDM/FEM.
-                    </span>
-                  </span>
+                <button type="button" className="tl-mode-tile" data-tone="physics" aria-pressed={!mx3}
+                  data-testid="wizard-source-python" onClick={() => changeKind("fullmag_python")}>
+                  <span className="tl-mode-tile__icon"><Code2 size={17} aria-hidden="true" /></span>
+                  <span><span className="tl-mode-tile__title">Python Fullmaga</span>
+                    <span className="tl-mode-tile__desc">Przejdź ze skryptu bezpośrednio do wariantów.</span></span>
                 </button>
               </div>
-            </fieldset>
+              <WizardSourceEditors key={draft.kind} {...scripts} kind={draft.kind} observables={draft.observables}
+                onObservables={value => edit({ observables: value })} onReturnToMx3={() => changeKind("mx3")} />
+            </>
+          )}
 
-            {sourceKind === "mx3" ? (
-              <fieldset className="tl-fieldset tl-fieldset--oracle" data-testid="wizard-mumax3-options">
-                <legend className="tl-fieldset__legend">
-                  Symulacja referencyjna MuMax3 Oracle (CUDA GPU)
-                </legend>
-                <div className="tl-checkbox-grid">
-                  <label className="tl-check-card">
-                    <input
-                      type="checkbox"
-                      checked={includeMumax3Oracle || criteria.some((c) => c.mode === "oracle_mumax3")}
-                      disabled={criteria.some((c) => c.mode === "oracle_mumax3")}
-                      onChange={(e) => setIncludeMumax3Oracle(e.target.checked)}
-                      data-testid="wizard-opt-mumax3-oracle"
-                    />
-                    <span>
-                      <strong>
-                        Uruchom referencyjną symulację w MuMax3
-                        {criteria.some((c) => c.mode === "oracle_mumax3") ? " (wymagane przez kryteria)" : ""}
-                      </strong>
-                      <small>
-                        Uruchamia <code>reference.mx3</code> w MuMax3 (CUDA FP32), automatycznie
-                        odczytuje końcowe <code>.ovf</code>, <code>table.txt</code> i energie jako
-                        wartości oczekiwane dla Fullmaga.
-                      </small>
-                    </span>
-                  </label>
-                  <label className="tl-check-card">
-                    <input
-                      type="checkbox"
-                      checked={mumax3IncludeSweep}
-                      disabled={!includeMumax3Oracle}
-                      onChange={(e) => setMumax3IncludeSweep(e.target.checked)}
-                    />
-                    <span>
-                      <strong>Uruchom MuMax3 dla wszystkich punktów sweepu</strong>
-                      <small>
-                        Generuje referencję MuMax3 dla każdego kroku Δt / nx (zamiast tylko punktu
-                        bazowego).
-                      </small>
-                    </span>
-                  </label>
-                  <label className="tl-check-card">
-                    <input
-                      type="checkbox"
-                      checked={mumax3ForceRerun}
-                      disabled={!includeMumax3Oracle}
-                      onChange={(e) => setMumax3ForceRerun(e.target.checked)}
-                    />
-                    <span>
-                      <strong>Wymuś przeliczenie MuMax3 (pomiń cache po hashu .mx3)</strong>
-                      <small>
-                        Domyślnie wynik MuMax3 jest reużywany między commitami Fullmaga dopóki skrypt
-                        <code>.mx3</code> się nie zmieni.
-                      </small>
-                    </span>
-                  </label>
+          {stale && (
+            <p className="tl-fidelity-banner tl-fidelity-banner--warn" role="status" data-testid="wizard-stale-criteria">
+              Zmieniono reference.mx3. Odśwież translację przed zapisem. Kreator zachowa ręczne tolerancje dopasowanych kryteriów.
+            </p>
+          )}
+          {step.id === "translate" && (
+            <WizardTranslationEditors {...scripts} translation={translation} stale={stale} translating={translating}
+              airbox={planner.settings.airbox} error={translationError} onTranslate={() => requestTranslation(stepIndex)}
+              onRestore={() => {
+                if (!translation) return;
+                setConfirmation({
+                  title: "Przywrócić kryteria z .mx3?",
+                  message: "Przywrócisz wartości i tolerancje z ostatniej translacji. Osobno dodane kryteria pozostaną bez zmian.",
+                  confirmLabel: "Przywróć kryteria",
+                  apply: () => edit({ mx3Rows: replaceWizardMx3Criteria(rows, translation.extracted_expects) }),
+                });
+              }} />
+          )}
+          {mx3 && detached > 0 && (
+            <p className="tl-fidelity-banner tl-fidelity-banner--warn" role="status">
+              Sprawdź kryteria zachowane jako ręczne ({detached}). Po edycji .mx3 nie udało się ich jednoznacznie dopasować.
+            </p>
+          )}
+          {(step.id === "source" || step.id === "translate") && (
+            <>
+              <StudyWizardCriteria rows={rows} sourceKind={draft.kind} mx3={draft.mx3} translated={step.id === "translate"}
+                stale={stale} onChange={next => edit(mx3 ? { mx3Rows: next } : { pythonRows: next })} />
+              {mx3 && <OracleOptions prefix="wizard" planner={planner} />}
+            </>
+          )}
+          {step.id === "variants" && (
+            <>
+              <StudyPlanControls prefix="wizard" planner={planner} />
+              <StudyPlanScripts prefix="wizard" planner={planner} />
+            </>
+          )}
+          {step.id === "queue" && (
+            <>
+              <div className="tl-wizard-summary-strip">
+                <div>
+                  <strong>{draft.title.trim() || id || "Badanie bez tytułu"}</strong>
+                  <p className="tl-plan-help">{mx3 ? "MuMax3 → Fullmag" : "Python Fullmaga"}
+                    {" · "}{formatPolishCount(rows.length, ["kryterium", "kryteria", "kryteriów"])}
+                    {draft.observables.trim() && " · observables.py"}</p>
                 </div>
-              </fieldset>
-            ) : null}
-
-            <div className="tl-form-grid">
-              <div className="tl-field">
-                <label className="tl-label" htmlFor="wiz-id">
-                  Identyfikator badania (scenario_id)
-                </label>
-                <input
-                  id="wiz-id"
-                  className="tl-input tl-input--mono"
-                  placeholder="np. mx3-relax-parity-demo"
-                  value={scenarioId}
-                  onChange={(e) => setScenarioId(e.target.value)}
-                />
+                <button type="button" className="fm-button fm-button--secondary" onClick={() => showStep(0)}>Edytuj źródło</button>
               </div>
-              <div className="tl-field">
-                <label className="tl-label" htmlFor="wiz-family">
-                  Rodzina badania (grupowanie w katalogu)
-                </label>
-                <select
-                  id="wiz-family"
-                  className="tl-select"
-                  value={studyFamily}
-                  onChange={(e) => setStudyFamily(e.target.value)}
-                >
-                  <option value="anisotropy_energy">Anizotropia i zachowanie energii</option>
-                  <option value="exchange_convergence">Wymiana i zbieżność przestrzenna</option>
-                  <option value="mumax_parity">Parytet MuMax3 / Fullmag</option>
-                  <option value="demag_fem">Demagnetyzacja i FEM / Airbox</option>
-                  <option value="dynamics_llg">Dynamika LLG i relaksacja</option>
-                </select>
-              </div>
-              <div className="tl-field tl-field--full">
-                <label className="tl-label" htmlFor="wiz-title">
-                  Tytuł badania fizycznego
-                </label>
-                <input
-                  id="wiz-title"
-                  className="tl-input"
-                  placeholder="np. Relaksacja 16×16×1 — parytet MuMax3 vs Fullmag FDM/FEM"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                />
-              </div>
-              <div className="tl-field tl-field--full">
-                <label className="tl-label" htmlFor="wiz-goal">
-                  Cel naukowy i kryterium poprawności
-                </label>
-                <input
-                  id="wiz-goal"
-                  className="tl-input"
-                  placeholder="np. Porównanie końcowej magnetyzacji m.average() z MuMax3 Oracle dla FDM/FEM"
-                  value={goal}
-                  onChange={(e) => setGoal(e.target.value)}
-                />
-              </div>
-            </div>
-
-            <div className="tl-field" style={{ marginTop: 12 }}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  flexWrap: "wrap",
-                  gap: 8,
-                  marginBottom: 6,
-                }}
-              >
-                <label className="tl-label" htmlFor="wiz-code-source" style={{ margin: 0 }}>
-                  {sourceKind === "mx3"
-                    ? "Edytor skryptu MuMax3 (reference.mx3)"
-                    : showStep1CompareMx3 && mx3Source.trim().length > 0
-                      ? "Porównanie obok siebie: MuMax3 (reference.mx3) ↔ Python Fullmag (scenario.py)"
-                      : "Edytor skryptu Python Fullmag (scenario.py)"}
-                </label>
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                  {observablesPy.trim().length > 0 ? (
-                    <span className="tl-pill tl-pill--mono" title="Analityczna ewaluacja obserwabli jest rozdzielona do osobnego pliku observables.py">
-                      + observables.py (ewaluacja)
-                    </span>
-                  ) : null}
-                  {sourceKind === "fullmag_python" && mx3Source.trim().length > 0 ? (
-                    <>
-                      <button
-                        type="button"
-                        className="fm-button fm-button--secondary"
-                        style={{ fontSize: 11.5, minHeight: 26, paddingInline: 9 }}
-                        onClick={() => setShowStep1CompareMx3((prev) => !prev)}
-                        data-testid="wizard-step1-compare-mx3-btn"
-                      >
-                        <Columns2 size={12} aria-hidden="true" />
-                        <span>
-                          {showStep1CompareMx3
-                            ? "Ukryj podgląd .mx3"
-                            : "Porównaj z .mx3 obok siebie"}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="fm-button fm-button--ghost"
-                        style={{ fontSize: 11.5, minHeight: 26, paddingInline: 9 }}
-                        onClick={() => handleSelectSourceKind("mx3")}
-                        data-testid="wizard-return-mx3-btn"
-                      >
-                        <Wand2 size={12} aria-hidden="true" />
-                        <span>Wróć do trybu MuMax3 (.mx3)</span>
-                      </button>
-                    </>
-                  ) : null}
-                </div>
-              </div>
-
-              {sourceKind === "fullmag_python" && showStep1CompareMx3 && mx3Source.trim().length > 0 ? (
-                <div className="tl-split-editor" data-testid="wizard-step1-split-editor">
-                  <div className="tl-field">
-                    <span className="tl-label">
-                      Zachowany skrypt MuMax3 (<code>reference.mx3</code>)
-                    </span>
-                    <FullmagCodeEditor
-                      id="wiz-step1-mx3-compare"
-                      language="mx3"
-                      fileLabel="reference.mx3"
-                      ariaLabel="Zachowany skrypt MuMax3 (reference.mx3)"
-                      minHeight={290}
-                      maxHeight={500}
-                      value={mx3Source}
-                      onChange={handleEditMx3}
-                      testId="wizard-step1-mx3-editor"
-                    />
-                  </div>
-                  <div className="tl-field">
-                    <span className="tl-label">
-                      Skrypt Python Fullmag (<code>scenario.py</code>)
-                    </span>
-                    <FullmagCodeEditor
-                      id="wiz-code-source"
-                      language="python"
-                      fileLabel="scenario.py"
-                      ariaLabel="Edytor skryptu Python Fullmag (scenario.py)"
-                      minHeight={290}
-                      maxHeight={500}
-                      value={studyPy}
-                      onChange={handleEditStudyPy}
-                      testId="wizard-source-editor"
-                    />
-                  </div>
-                </div>
-              ) : (
-                <FullmagCodeEditor
-                  id="wiz-code-source"
-                  language={sourceKind === "mx3" ? "mx3" : "python"}
-                  fileLabel={sourceKind === "mx3" ? "reference.mx3" : "scenario.py"}
-                  ariaLabel={
-                    sourceKind === "mx3"
-                      ? "Edytor skryptu MuMax3 (reference.mx3)"
-                      : "Edytor skryptu Python Fullmag (scenario.py)"
-                  }
-                  minHeight={290}
-                  maxHeight={500}
-                  value={sourceKind === "mx3" ? mx3Source : studyPy}
-                  onChange={sourceKind === "mx3" ? handleEditMx3 : handleEditStudyPy}
-                  testId="wizard-source-editor"
-                />
+              {sourceIssue && <p className="tl-plan-issue" role="alert">{sourceIssue}</p>}
+              {targetIssue && <p className="tl-plan-issue">{targetIssue}</p>}
+              {translation && translation.diagnostics.length > 0 && (
+                <button type="button" className="fm-button fm-button--secondary" onClick={() => showStep(1)}>
+                  Sprawdź uwagi do translacji ({translation.diagnostics.length})
+                </button>
               )}
-            </div>
+              <details className="tl-wizard-target">
+                <summary>Wybierz rewizję do uruchomienia</summary>
+                {props.revisionControls}
+              </details>
+              <StudyPlanQueue prefix="wizard" planner={planner} revision={revision} />
+            </>
+          )}
+        </div>
 
-            <fieldset className="tl-fieldset" style={{ marginTop: 12 }} data-testid="wizard-criteria-fieldset">
-              <legend className="tl-fieldset__legend">
-                Oczekiwane kryteria liczbowe ({criteria.length})
-              </legend>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                  gap: 8,
-                  marginBottom: 8,
-                }}
-              >
-                <span style={{ fontSize: 11.5, color: "var(--fm-text-secondary)" }}>
-                  {sourceKind === "mx3"
-                    ? "Możesz wpisać stałe wartości, pobrać je z expect() w kroku 2 albo zaznaczyć, że wartości końcowe ma wyznaczyć MuMax3 Oracle (z .ovf / table.txt)."
-                    : "Wszystkie poniższe kryteria zostaną zapisane jako asercje numeric.close w pakiecie badania."}
-                </span>
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                  {sourceKind === "mx3" ? (
-                    <>
-                      <button
-                        type="button"
-                        className="fm-button fm-button--secondary"
-                        style={{ fontSize: 11.5, minHeight: 26, paddingInline: 9 }}
-                        onClick={() => {
-                          setIncludeMumax3Oracle(true);
-                          setCriteria((prev) => appendWizardOraclePreset(prev, "m_average", mx3Source));
-                        }}
-                        data-testid="wizard-preset-oracle-m-avg-btn"
-                      >
-                        <Plus size={12} aria-hidden="true" />
-                        <span>m.average() z MuMax3</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="fm-button fm-button--secondary"
-                        style={{ fontSize: 11.5, minHeight: 26, paddingInline: 9 }}
-                        onClick={() => {
-                          setIncludeMumax3Oracle(true);
-                          setCriteria((prev) => appendWizardOraclePreset(prev, "energies", mx3Source));
-                        }}
-                        data-testid="wizard-preset-oracle-energies-btn"
-                      >
-                        <Plus size={12} aria-hidden="true" />
-                        <span>Energie z MuMax3</span>
-                      </button>
-                    </>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="fm-button fm-button--secondary"
-                    style={{ fontSize: 11.5, minHeight: 26, paddingInline: 9 }}
-                    onClick={addCriterion}
-                    data-testid="wizard-add-criterion-btn"
-                  >
-                    <Plus size={12} aria-hidden="true" />
-                    <span>Dodaj kryterium</span>
-                  </button>
-                </div>
-              </div>
-              {criteria.length === 0 ? (
-                <p style={{ margin: 0, fontSize: 11.5, color: "var(--fm-text-muted)" }}>
-                  Dodaj co najmniej jedno kryterium liczbowe (np. kliknij „m.average() z MuMax3” powyżej)
-                  albo użyj <code>expect(...)</code> w skrypcie <code>.mx3</code>.
-                </p>
-              ) : (
-                <div className="tl-criteria-table-wrap" tabIndex={0} role="region" aria-label="Kryteria liczbowe badania">
-                  <table className="tl-table tl-criteria-table">
-                    <thead>
-                      <tr>
-                        {showCriterionSource ? <th scope="col">Źródło wzorca</th> : null}
-                        <th scope="col">Obserwabla (pole)</th>
-                        <th scope="col">Wartość oczekiwana</th>
-                        <th scope="col">atol</th>
-                        <th scope="col">rtol</th>
-                        <th scope="col">Jedn. SI</th>
-                        <th scope="col" aria-label="Akcje" />
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {criteria.map((row, idx) => (
-                        <tr key={`${row.id}-${idx}`} data-testid={`wizard-criterion-row-${idx}`}>
-                          {showCriterionSource ? (
-                            <td data-label="Źródło wzorca">
-                              <select
-                                aria-label={`Źródło kryterium ${idx + 1}`}
-                                className="tl-select"
-                                style={{ height: 28, fontSize: 11.5 }}
-                                value={row.mode ?? "fixed"}
-                                onChange={(e) => {
-                                  const nextMode = e.target.value as "fixed" | "oracle_mumax3";
-                                  if (nextMode === "oracle_mumax3") {
-                                    setIncludeMumax3Oracle(true);
-                                  }
-                                  updateCriterion(idx, {
-                                    mode: nextMode,
-                                    ...(nextMode === "oracle_mumax3" ? { expectedValue: "" } : {}),
-                                  });
-                                }}
-                                data-testid={`wizard-criterion-mode-${idx}`}
-                              >
-                                <option value="fixed">Stała wartość</option>
-                                <option value="oracle_mumax3" disabled={sourceKind !== "mx3"}>MuMax3 Oracle</option>
-                              </select>
-                            </td>
-                          ) : null}
-                          <td data-label="Obserwabla (pole)">
-                            <input
-                              aria-label={`Obserwabla kryterium ${idx + 1}`}
-                              className="tl-input tl-input--mono"
-                              style={{ height: 28, fontSize: 11.5 }}
-                              value={row.metricKey}
-                              onChange={(e) =>
-                                updateCriterion(idx, {
-                                  metricKey: e.target.value,
-                                })
-                              }
-                            />
-                            {wizardCriterionIssue(row, sourceKind) ? <div className="tl-field-help">{wizardCriterionIssue(row, sourceKind)}</div> : null}
-                            {row.sourceLine ? (
-                              <div style={{ fontSize: 10.5, color: "var(--fm-text-muted)", marginTop: 2 }}>
-                                <code>reference.mx3:{row.sourceLine}</code>
-                                {row.sourceLabel ? ` · ${row.sourceLabel}` : ""}
-                              </div>
-                            ) : null}
-                          </td>
-                          <td data-label="Wartość oczekiwana">
-                            {row.mode === "oracle_mumax3" ? (
-                              <span className="tl-pill tl-pill--solver" style={{ fontSize: 10.5 }}>
-                                Z MuMax3 (.ovf)
-                              </span>
-                            ) : (
-                              <input
-                                aria-label={`Wartość oczekiwana kryterium ${idx + 1}`}
-                                className="tl-input tl-input--mono tl-input--numeric"
-                                style={{ height: 28, fontSize: 11.5 }}
-                                value={row.expectedValue}
-                                onChange={(e) => updateCriterion(idx, { expectedValue: e.target.value })}
-                              />
-                            )}
-                          </td>
-                          <td data-label="atol">
-                            <input
-                              aria-label={`atol kryterium ${idx + 1}`}
-                              className="tl-input tl-input--mono tl-input--numeric"
-                              style={{ height: 28, fontSize: 11.5 }}
-                              value={row.atol}
-                              onChange={(e) => updateCriterion(idx, { atol: e.target.value })}
-                            />
-                          </td>
-                          <td data-label="rtol">
-                            <input
-                              aria-label={`rtol kryterium ${idx + 1}`}
-                              className="tl-input tl-input--mono tl-input--numeric"
-                              style={{ height: 28, fontSize: 11.5 }}
-                              value={row.rtol}
-                              onChange={(e) => updateCriterion(idx, { rtol: e.target.value })}
-                            />
-                          </td>
-                          <td data-label="Jedn. SI">
-                            <input
-                              aria-label={`Jednostka kryterium ${idx + 1}`}
-                              className="tl-input tl-input--mono"
-                              style={{ height: 28, fontSize: 11.5 }}
-                              value={row.unit}
-                              onChange={(e) => updateCriterion(idx, { unit: e.target.value })}
-                            />
-                          </td>
-                          <td data-label="Akcje" className="tl-criteria-actions-cell">
-                            <button
-                              type="button"
-                              className="fm-button fm-button--ghost"
-                              style={{ padding: 4, minHeight: 24 }}
-                              aria-label={`Usuń kryterium ${row.metricKey || idx + 1}`}
-                              onClick={() => removeCriterion(idx)}
-                            >
-                              <Trash2 size={12} aria-hidden="true" />
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </fieldset>
-          </div>
-        ) : null}
-
-        {/* STEP 2 (MuMax3 path only): TRANSLATION & FIDELITY DIAGNOSTICS */}
-        {currentStep.id === "translate" ? (
-          <div className="tl-wizard-body" data-testid="wizard-panel-translate">
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 10 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span className="tl-pill tl-pill--solver">
-                  Etapów wykrytych: {translation?.stages_detected ?? "—"}
-                </span>
-                {translation?.detected_grid ? (
-                  <span className="tl-pill tl-pill--mono">
-                    Siatka: {translation.detected_grid.join("×")}
-                  </span>
-                ) : null}
-                {translation ? (
-                  <span
-                    className={`tl-pill ${
-                      translation.diagnostics.length > 0 ? "tl-pill--warn" : "tl-pill--ok"
-                    }`}
-                  >
-                    {translation.diagnostics.length > 0
-                      ? `Wykryto ${translation.diagnostics.length} mutacje międzyetapowe (naprawione w study.py)`
-                      : "Czysta translacja 1:1"}
-                  </span>
-                ) : null}
-              </div>
-              <button
-                type="button"
-                className="fm-button fm-button--secondary"
-                disabled={translating}
-                onClick={() => void runMx3Translation()}
-              >
-                <RefreshCw size={13} className={translating ? "tl-spin" : undefined} aria-hidden="true" />
-                <span>{translating ? "Konwertowanie…" : "Przelicz translację .mx3 → Fullmag"}</span>
-              </button>
-            </div>
-
-            {translateError ? (
-              <div className="tl-alert tl-alert--danger" role="alert">
-                {translateError}
-              </div>
-            ) : null}
-
-            {translation && translation.diagnostics.length > 0 ? (
-              <div className="tl-fidelity-banner tl-fidelity-banner--warn" data-testid="wizard-fidelity-diagnostics">
-                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
-                  <AlertTriangle size={15} aria-hidden="true" />
-                  <span>
-                    Diagnostyka wierności eksperymentu (importer.py / emitter.py:722)
-                  </span>
-                </div>
-                <ul className="tl-fidelity-list">
-                  {translation.diagnostics.map((d, idx) => (
-                    <li key={`${d.line}-${d.symbol}-${idx}`}>
-                      <strong>Linia {d.line}</strong> (<code>{d.symbol}</code>): {d.message}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
-
-            {translation && translation.extracted_expects.length > 0 ? (
-              <div
-                className="tl-fidelity-banner"
-                style={{ marginBottom: 10 }}
-                data-testid="wizard-extracted-expects"
-              >
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    flexWrap: "wrap",
-                    marginBottom: 6,
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <CheckCircle2 size={14} style={{ color: "var(--fm-ok, #a6e3a1)" }} aria-hidden="true" />
-                    <strong>
-                      Wykryto {translation.extracted_expects.length} oczekiwań w{" "}
-                      <code>reference.mx3</code> (<code>expect</code> / <code>expectv</code>)
-                    </strong>
-                    <span className="tl-pill">
-                      Aktywne z .mx3: {criteria.filter(row => row.sourceLine != null && !wizardCriterionIssue(row, sourceKind)).length}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="fm-button fm-button--ghost"
-                    style={{ fontSize: 11, minHeight: 24, paddingInline: 8 }}
-                    onClick={() => setCriteria(prev => replaceWizardMx3Criteria(prev, translation.extracted_expects))}
-                  >
-                    <RotateCcw size={11} aria-hidden="true" />
-                    <span>Przywróć wszystkie z .mx3</span>
-                  </button>
-                </div>
-                <Mx3ExpectReview expects={translation.extracted_expects} />
-                <div className="tl-table-scroll" tabIndex={0} role="region" aria-label="Edytowalne kryteria liczbowe">
-                  <table className="tl-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">Linia</th>
-                        <th scope="col">Wywołanie .mx3</th>
-                        <th scope="col">Obserwabla Fullmag</th>
-                        <th scope="col">Wartość oczekiwana</th>
-                        <th scope="col">Tolerancja (atol)</th>
-                        <th scope="col">Jedn.</th>
-                        <th scope="col" aria-label="Akcje" />
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {criteria.map((row, idx) => (
-                        <tr key={`${row.id}-${idx}`}>
-                          <td className="tl-mono">
-                            {row.sourceLine ? `L${row.sourceLine}` : "—"}
-                          </td>
-                          <td className="tl-mono" style={{ fontSize: 11 }}>
-                            {row.sourceLabel ?? row.id}
-                            {wizardCriterionIssue(row, sourceKind) ? <div className="tl-field-help">{wizardCriterionIssue(row, sourceKind)}</div> : null}
-                          </td>
-                          <td data-label="Obserwabla (pole)">
-                            <input
-                              aria-label={`Obserwabla kroku translacji ${idx + 1}`}
-                              className="tl-input tl-input--mono"
-                              style={{ height: 26, fontSize: 11.5 }}
-                              value={row.metricKey}
-                              onChange={(e) => updateCriterion(idx, { metricKey: e.target.value })}
-                            />
-                          </td>
-                          <td style={{ width: 120 }}>
-                            {row.mode === "oracle_mumax3" ? <span>MuMax3 Oracle</span> : (
-                            <input
-                              aria-label={`Wartość oczekiwana kroku translacji ${idx + 1}`}
-                              className="tl-input tl-input--mono"
-                              style={{ height: 26, fontSize: 11.5 }}
-                              value={row.expectedValue}
-                              onChange={(e) => updateCriterion(idx, { expectedValue: e.target.value })}
-                            />
-                            )}
-                          </td>
-                          <td style={{ width: 96 }}>
-                            <input
-                              aria-label={`Tolerancja kroku translacji ${idx + 1}`}
-                              className="tl-input tl-input--mono"
-                              style={{ height: 26, fontSize: 11.5 }}
-                              value={row.atol}
-                              onChange={(e) => updateCriterion(idx, { atol: e.target.value })}
-                            />
-                          </td>
-                          <td className="tl-mono" style={{ width: 56 }}>
-                            {row.unit}
-                          </td>
-                          <td style={{ width: 32 }}>
-                            <button
-                              type="button"
-                              className="fm-button fm-button--ghost"
-                              style={{ padding: 3, minHeight: 22 }}
-                              aria-label={`Usuń wykryte kryterium ${row.metricKey}`}
-                              onClick={() => removeCriterion(idx)}
-                            >
-                              <Trash2 size={11} aria-hidden="true" />
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            ) : null}
-
-            <div className="tl-split-editor">
-              <div className="tl-field">
-                <label className="tl-label" htmlFor="wiz-tr-mx3">
-                  Oryginał MuMax3 (<code>reference.mx3</code>)
-                </label>
-                <FullmagCodeEditor
-                  id="wiz-tr-mx3"
-                  language="mx3"
-                  fileLabel="reference.mx3"
-                  ariaLabel="Oryginał MuMax3 (reference.mx3)"
-                  minHeight={360}
-                  maxHeight={560}
-                  value={mx3Source}
-                  onChange={handleEditMx3}
-                  testId="wizard-tr-mx3-editor"
-                />
-              </div>
-              <div className="tl-field">
-                <div
-                  className="tl-split-pane-header"
-                  style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
-                >
-                  <label className="tl-label" htmlFor="wiz-tr-py" style={{ margin: 0 }}>
-                    {translateRightView === "fem" ? (
-                      <>
-                        Wariant Fullmag FEM (podgląd na żywo)
-                      </>
-                    ) : (
-                      <>
-                        Wygenerowany skrypt Fullmag FDM (<code>scenario.py</code> — pełna edycja)
-                      </>
-                    )}
-                  </label>
-                  <div className="tl-segmented" role="group" aria-label="Przełącz wariant FDM i FEM">
-                    <button
-                      type="button"
-                      className="tl-segmented__btn"
-                      aria-pressed={translateRightView === "fdm"}
-                      onClick={() => setTranslateRightView("fdm")}
-                      data-testid="wizard-tr-fdm-btn"
-                    >
-                      FDM (scenario.py)
-                    </button>
-                    <button
-                      type="button"
-                      className="tl-segmented__btn"
-                      aria-pressed={translateRightView === "fem"}
-                      onClick={() => setTranslateRightView("fem")}
-                      data-testid="wizard-tr-fem-btn"
-                    >
-                      FEM
-                    </button>
-                  </div>
-                </div>
-                {translateRightView === "fem" ? (
-                  <FullmagCodeEditor
-                    id="wiz-tr-py"
-                    language="python"
-                    fileLabel="variants/fem.py"
-                    statusBadge={femPreview.badge}
-                    readOnly
-                    ariaLabel="Wygenerowany skrypt Fullmag FEM"
-                    minHeight={360}
-                    maxHeight={560}
-                    value={femPreview.text}
-                    testId="wizard-tr-fem-editor"
-                  />
-                ) : (
-                  <FullmagCodeEditor
-                    id="wiz-tr-py"
-                    language="python"
-                    fileLabel="scenario.py"
-                    ariaLabel="Wygenerowany skrypt Fullmag (scenario.py)"
-                    minHeight={360}
-                    maxHeight={560}
-                    value={studyPy}
-                    onChange={handleEditStudyPy}
-                    testId="wizard-tr-py-editor"
-                  />
-                )}
-              </div>
-            </div>
-          </div>
-        ) : null}
-
-        {/* STEP 3: PLANNER MATRIX, FEM AIRBOX, SWEEP & PER-VARIANT OVERRIDE SCRIPTS */}
-        {currentStep.id === "variants" ? (
-          <div className="tl-wizard-body" data-testid="wizard-panel-variants">
-            <div className="tl-wizard-summary-strip">
-              <span className="tl-pill tl-pill--solver" data-testid="wizard-sim-counter">
-                <Layers size={12} aria-hidden="true" />
-                Zaplanowano:{" "}
-                <strong>
-                  {formatPolishCount(
-                    renderingPlan
-                      ? variants.filter((v) => v.enabled).length *
-                          Math.max(1, SWEEP_PRESETS[sweepPreset].points.length) +
-                          (sourceKind === "mx3" && (includeMumax3Oracle || criteria.some((c) => c.mode === "oracle_mumax3"))
-                            ? mumax3IncludeSweep
-                              ? Math.max(1, SWEEP_PRESETS[sweepPreset].points.length)
-                              : 1
-                            : 0)
-                      : (renderedPlan?.runnable_simulations ?? variants.filter((v) => v.enabled).length),
-                    ["symulację", "symulacje", "symulacji"],
-                  )}
-                </strong>
-              </span>
-              {sourceKind === "mx3" && includeMumax3Oracle ? (
-                <span className="tl-pill tl-pill--warn">MuMax3 Oracle aktywny</span>
-              ) : null}
-              {hasEnabledAirboxFem ? (
-                <span className="tl-pill tl-pill--ui">
-                  <Box size={12} aria-hidden="true" />
-                  FEM + Airbox aktywny
-                </span>
-              ) : null}
-              {renderingPlan ? <span className="tl-pill">Przeliczanie planera…</span> : null}
-            </div>
-
-            <fieldset className="tl-fieldset">
-              <legend className="tl-fieldset__legend">
-                Macierz realizacji solverów (FDM / FEM · CPU / GPU · FP32 / FP64)
-              </legend>
-              <div className="tl-variant-grid">
-                {variants.map((v) => {
-                  const isFem = v.spec.discretization === "fem";
-                  return (
-                    <label
-                      key={v.variant_id}
-                      className={`tl-variant-card ${v.enabled ? "tl-variant-card--active" : ""}`}
-                      data-testid={`wizard-variant-${v.variant_id}`}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <input
-                          type="checkbox"
-                          checked={v.enabled}
-                          onChange={() => toggleVariant(v.variant_id)}
-                        />
-                        <strong style={{ fontSize: 12.5 }}>{v.label}</strong>
-                      </div>
-                      <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 6 }}>
-                        <span className="tl-pill tl-pill--mono">
-                          {(v.spec.discretization ?? "fdm").toUpperCase()}
-                        </span>
-                        <span className="tl-pill tl-pill--mono">{v.spec.device.toUpperCase()}</span>
-                        <span className="tl-pill tl-pill--mono">
-                          {v.spec.precision === "single" ? "FP32" : "FP64"}
-                        </span>
-                        {isFem && v.spec.fem_demag ? (
-                          <span className="tl-pill">{v.spec.fem_demag}</span>
-                        ) : null}
-                        {v.override_script ? (
-                          <span className="tl-pill tl-pill--warn">User Override</span>
-                        ) : null}
-                      </div>
-                    </label>
-                  );
-                })}
-              </div>
-
-              {blockedCells.length > 0 ? (
-                <div className="tl-locked-cells" data-testid="wizard-locked-capabilities">
-                  <span className="tl-label" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                    <Lock size={12} aria-hidden="true" />
-                    Kombinacje zablokowane przez planner (brak cichego fallbacku):
-                  </span>
-                  <div className="tl-locked-cells__grid">
-                    {blockedCells.map((cell) => (
-                      <div key={cell.cell_id} className="tl-locked-cell" title={cell.reason}>
-                        <strong>{cell.label}</strong>
-                        <span>{cell.reason}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-            </fieldset>
-
-            {/* Convergence Sweep Selector */}
-            <fieldset className="tl-fieldset" style={{ marginTop: 12 }}>
-              <legend className="tl-fieldset__legend">Sweep zbieżności (Δt lub zagęszczenie siatki h)</legend>
-              <div className="tl-sweep-row">
-                {(Object.keys(SWEEP_PRESETS) as SweepPresetId[]).map((pid) => (
-                  <label key={pid} className="tl-radio-pill">
-                    <input
-                      type="radio"
-                      name="wizard-sweep"
-                      checked={sweepPreset === pid}
-                      onChange={() => setSweepPreset(pid)}
-                      data-testid={`wizard-sweep-${pid}`}
-                    />
-                    <span>{SWEEP_PRESETS[pid].label}</span>
-                  </label>
-                ))}
-              </div>
-            </fieldset>
-
-            {/* Dynamic FEM Airbox & Gmsh panel (shown ONLY when FEM Poisson-Robin/Dirichlet is enabled) */}
-            {hasEnabledAirboxFem ? (
-              <fieldset className="tl-fieldset tl-fieldset--fem" style={{ marginTop: 12 }} data-testid="wizard-fem-airbox-panel">
-                <legend className="tl-fieldset__legend">
-                  Konfiguracja FEM Airbox i siatki Gmsh (aktualizuje skrypt FEM na żywo)
-                </legend>
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    flexWrap: "wrap",
-                    gap: 8,
-                    marginBottom: 10,
-                  }}
-                >
-                  <div className="tl-segmented" role="group" aria-label="Tryb FEM Airbox i siatki">
-                    <button
-                      type="button"
-                      className="tl-segmented__btn"
-                      aria-pressed={airbox.mode === "auto"}
-                      onClick={() => updateAirbox({ mode: "auto" })}
-                      data-testid="wizard-airbox-mode-auto"
-                    >
-                      Automatyczny (automesh — zalecany)
-                    </button>
-                    <button
-                      type="button"
-                      className="tl-segmented__btn"
-                      aria-pressed={airbox.mode === "manual"}
-                      onClick={() => updateAirbox({ mode: "manual" })}
-                      data-testid="wizard-airbox-mode-manual"
-                    >
-                      Ręczny (manual padding / Gmsh)
-                    </button>
-                  </div>
-                  <span style={{ fontSize: 11.5, color: "var(--fm-text-secondary)" }}>
-                    {airbox.mode === "auto"
-                      ? "Automatyczny dobór dotyczy izolowanych geometrii z demagnetyzacją Poissona i analitycznym stanem początkowym. Przy przemiataniach NX/NY/NZ siatkę określa wariant przestrzenny."
-                      : "Ręczne wymiary Airboxa (padding × rozmiar obiektu) oraz jawna gradacja Gmsh."}
-                  </span>
-                </div>
-                {airbox.mode === "auto" ? (
-                  <div className="tl-form-grid tl-form-grid--5">
-                    <div className="tl-field">
-                      <label className="tl-label" htmlFor="wiz-ab-bound">Warunek brzegowy</label>
-                      <select
-                        id="wiz-ab-bound"
-                        className="tl-select"
-                        value={airbox.boundary}
-                        onChange={(e) =>
-                          updateAirbox({
-                            boundary: e.target.value as FemAirboxConfig["boundary"],
-                          })
-                        }
-                      >
-                        <option value="poisson_robin">Poisson-Robin (MFEM)</option>
-                        <option value="poisson_dirichlet">Poisson-Dirichlet (MFEM)</option>
-                      </select>
-                    </div>
-                    <div className="tl-field">
-                      <label className="tl-label" htmlFor="wiz-ab-hmax">Limit pilota h_max (nm)</label>
-                      <input
-                        id="wiz-ab-hmax"
-                        type="number"
-                        step="any"
-                        min="0.5"
-                        className="tl-input tl-input--mono"
-                        value={airbox.hmax_nm}
-                        onChange={(e) => updateAirbox({ hmax_nm: Number(e.target.value) || 8 })}
-                      />
-                    </div>
-                    <div className="tl-field">
-                      <label className="tl-label" htmlFor="wiz-ab-atol">field_atol (A/m, opc.)</label>
-                      <input
-                        id="wiz-ab-atol"
-                        type="number"
-                        step="any"
-                        min={Number.MIN_VALUE}
-                        placeholder="domyślnie 1000"
-                        className="tl-input tl-input--mono"
-                        value={airbox.field_atol ?? ""}
-                        onChange={(e) => updateAirbox({ field_atol: e.target.value === "" ? null : e.target.valueAsNumber })}
-                      />
-                    </div>
-                    <div className="tl-field">
-                      <label className="tl-label" htmlFor="wiz-ab-rtol">field_rtol (opc.)</label>
-                      <input
-                        id="wiz-ab-rtol"
-                        type="number"
-                        step="any"
-                        min="0"
-                        placeholder="domyślnie 0.02"
-                        className="tl-input tl-input--mono"
-                        value={airbox.field_rtol ?? ""}
-                        onChange={(e) => updateAirbox({ field_rtol: e.target.value === "" ? null : e.target.valueAsNumber })}
-                      />
-                    </div>
-                    <div className="tl-field">
-                      <label className="tl-label" htmlFor="wiz-ab-dofs">max_dofs (opc.)</label>
-                      <input
-                        id="wiz-ab-dofs"
-                        type="number"
-                        step="1"
-                        min="1"
-                        max={Number.MAX_SAFE_INTEGER}
-                        placeholder="bez limitu P2"
-                        className="tl-input tl-input--mono"
-                        value={airbox.max_dofs ?? ""}
-                        onChange={(e) => updateAirbox({ max_dofs: e.target.value === "" ? null : e.target.valueAsNumber })}
-                      />
-                    </div>
-                  </div>
-                ) : (
-                  <div className="tl-form-grid tl-form-grid--5">
-                    <div className="tl-field">
-                      <label className="tl-label" htmlFor="wiz-ab-bound">Warunek brzegowy</label>
-                      <select
-                        id="wiz-ab-bound"
-                        className="tl-select"
-                        value={airbox.boundary}
-                        onChange={(e) =>
-                          updateAirbox({
-                            boundary: e.target.value as FemAirboxConfig["boundary"],
-                          })
-                        }
-                      >
-                        <option value="poisson_robin">Poisson-Robin (MFEM)</option>
-                        <option value="poisson_dirichlet">Poisson-Dirichlet (MFEM)</option>
-                      </select>
-                    </div>
-                    <div className="tl-field">
-                      <label className="tl-label" htmlFor="wiz-ab-pad">Airbox padding (× rozmiar)</label>
-                      <input
-                        id="wiz-ab-pad"
-                        type="number"
-                        step="any"
-                        min="1.5"
-                        max="10"
-                        className="tl-input tl-input--mono"
-                        value={airbox.padding_factor}
-                        onChange={(e) => updateAirbox({ padding_factor: Number(e.target.value) || 3 })}
-                      />
-                    </div>
-                    <div className="tl-field">
-                      <label className="tl-label" htmlFor="wiz-ab-hmax">Gmsh h_max (nm)</label>
-                      <input
-                        id="wiz-ab-hmax"
-                        type="number"
-                        step="any"
-                        min="0.5"
-                        className="tl-input tl-input--mono"
-                        value={airbox.hmax_nm}
-                        onChange={(e) => updateAirbox({ hmax_nm: Number(e.target.value) || 8 })}
-                      />
-                    </div>
-                    <div className="tl-field">
-                      <label className="tl-label" htmlFor="wiz-ab-hmin">Gmsh h_min (nm)</label>
-                      <input
-                        id="wiz-ab-hmin"
-                        type="number"
-                        step="any"
-                        min="0.2"
-                        className="tl-input tl-input--mono"
-                        value={airbox.hmin_nm ?? 2}
-                        onChange={(e) => updateAirbox({ hmin_nm: Number(e.target.value) || 2 })}
-                      />
-                    </div>
-                    <div className="tl-field">
-                      <label className="tl-label" htmlFor="wiz-ab-grow">Growth rate</label>
-                      <input
-                        id="wiz-ab-grow"
-                        type="number"
-                        step="any"
-                        min="1.05"
-                        max="2.5"
-                        className="tl-input tl-input--mono"
-                        value={airbox.growth_rate}
-                        onChange={(e) => updateAirbox({ growth_rate: Number(e.target.value) || 1.35 })}
-                      />
-                    </div>
-                  </div>
-                )}
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    flexWrap: "wrap",
-                    gap: 14,
-                    marginTop: 10,
-                    paddingTop: 10,
-                    borderTop: "1px solid var(--fm-border-subtle)",
-                  }}
-                >
-                  <div className="tl-field" style={{ minWidth: 190, margin: 0 }}>
-                    <label className="tl-label" htmlFor="wiz-ab-opt">Optymalizacja siatki Gmsh</label>
-                    <select
-                      id="wiz-ab-opt"
-                      className="tl-select"
-                      data-testid="wizard-airbox-optimize"
-                      value={airbox.optimize ?? "Netgen"}
-                      onChange={(e) =>
-                        updateAirbox({
-                          optimize: e.target.value as NonNullable<FemAirboxConfig["optimize"]>,
-                        })
-                      }
-                    >
-                      <option value="Netgen">Netgen (zalecana · HXT + Netgen)</option>
-                      <option value="Gmsh">Gmsh (lokalna optymalizacja)</option>
-                      <option value="None">Wyłączona (bez optymalizacji)</option>
-                    </select>
-                  </div>
-                  {airbox.mode === "auto" ? (
-                    <label
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 8,
-                        fontSize: 12,
-                        color: "var(--fm-text-primary)",
-                        cursor: "pointer",
-                        paddingTop: 16,
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        data-testid="wizard-airbox-force"
-                        checked={Boolean(airbox.force)}
-                        onChange={(e) => updateAirbox({ force: e.target.checked })}
-                      />
-                      <span>
-                        <strong>Wymuś auto-sizing (<code>force=True</code>)</strong> — pozwala <code>automesh</code> i <code>airbox.auto</code> nadpisać limity rozmiaru, gradacji i warstw thin-film
-                      </span>
-                    </label>
-                  ) : null}
-                </div>
-              </fieldset>
-            ) : null}
-
-            {/* Per-variant auto-generated & user-editable script editor + side-by-side compare */}
-            <fieldset className="tl-fieldset" style={{ marginTop: 12 }}>
-              <legend className="tl-fieldset__legend">
-                Podgląd, porównanie i edycja wygenerowanych skryptów (FDM / FEM / MuMax3)
-              </legend>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                  gap: 8,
-                  marginBottom: 8,
-                }}
-              >
-                {wizardCompareSources.length >= 2 ? (
-                  <div className="tl-segmented" role="group" aria-label="Tryb podglądu skryptów kreatora">
-                    <button
-                      type="button"
-                      className="tl-segmented__btn"
-                      aria-pressed={wizardScriptViewMode === "single"}
-                      onClick={() => setWizardScriptViewMode("single")}
-                      data-testid="wizard-variants-single-btn"
-                    >
-                      <FileCode2 size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} aria-hidden="true" />
-                      Pojedynczy skrypt
-                    </button>
-                    <button
-                      type="button"
-                      className="tl-segmented__btn"
-                      aria-pressed={wizardScriptViewMode === "compare"}
-                      onClick={() => setWizardScriptViewMode("compare")}
-                      data-testid="wizard-variants-compare-btn"
-                    >
-                      <Columns2 size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} aria-hidden="true" />
-                      Porównaj obok siebie
-                    </button>
-                  </div>
-                ) : (
-                  <span />
-                )}
-              </div>
-
-              {wizardScriptViewMode === "compare" && wizardCompareSources.length >= 2 ? (
-                <div className="tl-split-editor" data-testid="wizard-variants-split-editor">
-                  {(
-                    [
-                      {
-                        side: "left" as const,
-                        selectedKey: wizardComparePair.leftKey,
-                        onSelect: setWizardCompareLeft,
-                        selectTestId: "wizard-compare-left-select",
-                        editorTestId: "wizard-compare-left-editor",
-                        paneLabel: "Lewy skrypt",
-                      },
-                      {
-                        side: "right" as const,
-                        selectedKey: wizardComparePair.rightKey,
-                        onSelect: setWizardCompareRight,
-                        selectTestId: "wizard-compare-right-select",
-                        editorTestId: "wizard-compare-right-editor",
-                        paneLabel: "Prawy skrypt",
-                      },
-                    ] as const
-                  ).map((pane) => {
-                    const entry =
-                      wizardCompareSources.find((src) => src.key === pane.selectedKey) ??
-                      wizardCompareSources[0] ??
-                      null;
-                    const job =
-                      entry?.kind === "mx3"
-                        ? renderedPlan?.jobs.find((j) => j.spec.engine === "mumax3")
-                        : entry?.variant
-                          ? renderedPlan?.jobs.find((j) => j.variant_id === entry.variant!.variant_id)
-                          : null;
-                    return (
-                      <div key={pane.side} className="tl-field">
-                        <div className="tl-split-pane-header">
-                          <select
-                            className="tl-select tl-input--mono"
-                            aria-label={`Wybierz ${pane.paneLabel.toLowerCase()} do porównania`}
-                            value={entry?.key ?? ""}
-                            onChange={(e) => pane.onSelect(e.target.value)}
-                            data-testid={pane.selectTestId}
-                          >
-                            {wizardCompareSources.map((src) => (
-                              <option key={src.key} value={src.key}>
-                                {src.label}
-                              </option>
-                            ))}
-                          </select>
-                          {entry?.variant?.override_script ? (
-                            <button
-                              type="button"
-                              className="fm-button fm-button--ghost"
-                              style={{ fontSize: 11, paddingInline: 8, minHeight: 24, flex: "none", whiteSpace: "nowrap" }}
-                              onClick={() => setVariantOverrideScript(entry.variant!.variant_id, null)}
-                            >
-                              <RotateCcw size={11} aria-hidden="true" />
-                              <span>Przywróć auto</span>
-                            </button>
-                          ) : null}
-                        </div>
-                        {entry?.kind === "mx3" ? (
-                          <FullmagCodeEditor
-                            language="mx3"
-                            fileLabel={job?.script_filename ?? "reference.mx3"}
-                            readOnly
-                            ariaLabel={`${pane.paneLabel}: ${entry.label}`}
-                            minHeight={300}
-                            maxHeight={520}
-                            value={job?.effective_script ?? mx3Source}
-                            testId={pane.editorTestId}
-                          />
-                        ) : entry?.kind === "base_py" ? (
-                          <FullmagCodeEditor
-                            language="python"
-                            fileLabel="scenario.py"
-                            readOnly
-                            ariaLabel={`${pane.paneLabel}: ${entry.label}`}
-                            minHeight={300}
-                            maxHeight={520}
-                            value={studyPy}
-                            testId={pane.editorTestId}
-                          />
-                        ) : entry?.variant ? (
-                          <FullmagCodeEditor
-                            language="python"
-                            fileLabel={job?.script_filename ?? `variants/${entry.variant.variant_id}.py`}
-                            statusBadge={entry.variant.override_script ? "User Override" : null}
-                            ariaLabel={`${pane.paneLabel}: ${entry.label}`}
-                            minHeight={300}
-                            maxHeight={520}
-                            value={entry.variant.override_script ?? job?.effective_script ?? studyPy}
-                            onChange={(nextVal) => setVariantOverrideScript(entry.variant!.variant_id, nextVal)}
-                            testId={pane.editorTestId}
-                          />
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <>
-                  <div className="tl-variant-script-tabs" role="tablist" aria-label="Skrypty wariantów">
-                    {variants
-                      .filter((v) => v.enabled)
-                      .map((v) => (
-                        <button
-                          key={v.variant_id}
-                          type="button"
-                          role="tab"
-                          aria-selected={activeVariantObj.variant_id === v.variant_id}
-                          className="tl-center-tab"
-                          onClick={() => setActiveScriptVariantId(v.variant_id)}
-                        >
-                          <Cpu size={12} aria-hidden="true" />
-                          <span>{v.label}</span>
-                          {v.override_script ? (
-                            <span className="tl-pill tl-pill--warn" style={{ fontSize: 10 }}>
-                              Override
-                            </span>
-                          ) : null}
-                        </button>
-                      ))}
-                  </div>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", margin: "8px 0 6px" }}>
-                    <span style={{ fontSize: 11.5, color: "var(--fm-text-secondary)" }}>
-                      Plik: <code>{activeRenderedJob?.script_filename ?? `variants/${activeVariantObj.variant_id}.py`}</code> · Tryb:{" "}
-                      <strong>
-                        {activeVariantObj.override_script
-                          ? "User Override (edytowany ręcznie)"
-                          : "Auto-generowany (live)"}
-                      </strong>
-                    </span>
-                    {activeVariantObj.override_script ? (
-                      <button
-                        type="button"
-                        className="fm-button fm-button--ghost"
-                        style={{ fontSize: 11, paddingInline: 8, minHeight: 24 }}
-                        onClick={() => setVariantOverrideScript(activeVariantObj.variant_id, null)}
-                      >
-                        <RotateCcw size={11} aria-hidden="true" />
-                        <span>Przywróć auto-generowany</span>
-                      </button>
-                    ) : null}
-                  </div>
-                  <FullmagCodeEditor
-                    language="python"
-                    fileLabel={activeRenderedJob?.script_filename ?? `variants/${activeVariantObj.variant_id}.py`}
-                    statusBadge={activeVariantObj.override_script ? "User Override" : null}
-                    ariaLabel={`Skrypt wariantu ${activeVariantObj.label}`}
-                    minHeight={300}
-                    maxHeight={520}
-                    value={
-                      activeVariantObj.override_script ??
-                      activeRenderedJob?.effective_script ??
-                      studyPy
-                    }
-                    onChange={(nextVal) => setVariantOverrideScript(activeVariantObj.variant_id, nextVal)}
-                    testId="wizard-variant-script-editor"
-                  />
-                </>
-              )}
-            </fieldset>
-          </div>
-        ) : null}
-
-        {/* STEP 4: PLANNED QUEUE, WORKER ROUTING & LAUNCH */}
-        {currentStep.id === "queue" ? (
-          <div className="tl-wizard-body" data-testid="wizard-panel-queue">
-            <div className="tl-card-meta-grid" style={{ marginTop: 0, marginBottom: 14 }}>
-              <div className="tl-fact-tile">
-                <span className="tl-fact-tile__label">Symulacje do zakolejkowania</span>
-                <span className="tl-fact-tile__value" style={{ fontSize: 20 }}>
-                  {renderedPlan?.runnable_simulations ?? 0}
-                </span>
-              </div>
-              <div className="tl-fact-tile">
-                <span className="tl-fact-tile__label">Zablokowane przez planner</span>
-                <span className="tl-fact-tile__value" style={{ fontSize: 20 }}>
-                  {renderedPlan?.blocked_simulations ?? 0}
-                </span>
-              </div>
-              <div className="tl-fact-tile">
-                <span className="tl-fact-tile__label">Rewizja docelowa Fullmag</span>
-                <span className="tl-fact-tile__value" style={{ fontFamily: "var(--fm-font-mono)" }}>
-                  {props.targetRevision.kind === "commit_sha"
-                    ? props.targetRevision.commitSha.slice(0, 10) || "SHA"
-                    : props.targetRevision.refName || "origin/master"}
-                </span>
-              </div>
-              <div className="tl-fact-tile">
-                <span className="tl-fact-tile__label">Dystrybucja na workery</span>
-                <span className="tl-fact-tile__value">
-                  {renderedPlan?.worker_summary.length ?? 0} grup(y) · {criteria.filter((row) => !wizardCriterionIssue(row, sourceKind)).length} kryt.
-                </span>
-              </div>
-            </div>
-
-            {renderedPlan && renderedPlan.worker_summary.length > 0 ? (
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
-                {renderedPlan.worker_summary.map((ws) => (
-                  <span key={`${ws.environment_id}-${ws.worker_hint}`} className="tl-pill">
-                    <Server size={12} aria-hidden="true" />
-                    <span>
-                      {ws.worker_hint}:{" "}
-                      <strong>{formatPolishCount(ws.job_count, ["zadanie", "zadania", "zadań"])}</strong>
-                    </span>
-                  </span>
-                ))}
-              </div>
-            ) : null}
-
-            <div className="tl-table-scroll" tabIndex={0} role="region" aria-label="Lista zaplanowanych symulacji">
-              <table className="tl-table">
-                <thead>
-                  <tr>
-                    <th scope="col">#</th>
-                    <th scope="col">Wariant / Punkt</th>
-                    <th scope="col">Silnik &amp; Precyzja</th>
-                    <th scope="col">Skrypt</th>
-                    <th scope="col">Worker / Środowisko</th>
-                    <th scope="col">Polityka cache</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(renderedPlan?.jobs ?? []).map((job) => (
-                    <tr key={job.node_id} style={{ opacity: job.blocked ? 0.55 : 1 }}>
-                      <td className="tl-mono">{job.job_index}</td>
-                      <td>
-                        <strong>{job.label}</strong>
-                        {job.blocked ? (
-                          <div style={{ fontSize: 11, color: "var(--fm-danger-text, #f38ba8)" }}>
-                            Zablokowane: {job.block_reason}
-                          </div>
-                        ) : null}
-                      </td>
-                      <td>
-                        <span className="tl-pill tl-pill--mono">
-                          {job.spec.engine === "mumax3"
-                            ? "MuMax3 CUDA FP32"
-                            : `${(job.spec.discretization ?? "fdm").toUpperCase()} ${job.spec.device.toUpperCase()} ${job.spec.precision === "single" ? "FP32" : "FP64"}`}
-                        </span>
-                      </td>
-                      <td>
-                        <code style={{ fontSize: 11 }}>{job.script_filename}</code>{" "}
-                        {job.script_source === "user_override" ? (
-                          <span className="tl-pill tl-pill--warn">Override</span>
-                        ) : null}
-                      </td>
-                      <td style={{ fontSize: 11.5 }}>{job.preferred_worker_hint}</td>
-                      <td style={{ fontSize: 11, color: "var(--fm-text-secondary)" }}>
-                        {job.cache_policy}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        ) : null}
-
-        {/* Wizard Footer Navigation */}
+        {submission.feedback}
         <div className="tl-wizard-footer">
-          <button type="button" className="fm-button fm-button--ghost" onClick={props.onCancel}>
-            Anuluj
-          </button>
-          <div style={{ display: "flex", gap: 8 }}>
-            {stepIdx > 0 ? (
-              <button type="button" className="fm-button fm-button--secondary" onClick={handleBack}>
-                <ArrowLeft size={14} aria-hidden="true" />
-                <span>Wstecz</span>
+          <div className="tl-plan-line">
+            <button type="button" className="fm-button fm-button--ghost" disabled={submission.busy} onClick={props.onCancel}>Anuluj</button>
+            {stepIndex > 0 && (
+              <button type="button" className="fm-button fm-button--secondary" disabled={busy} onClick={() => showStep(stepIndex - 1)}>
+                <ArrowLeft size={14} aria-hidden="true" /> Wstecz
               </button>
-            ) : null}
-            {stepIdx < steps.length - 1 ? (
-              <button
-                type="button"
-                className="fm-button fm-button--primary"
-                disabled={translating}
-                onClick={() => void handleNext()}
-                data-testid="wizard-next-btn"
-              >
-                <span>{translating ? "Translacja…" : "Dalej"}</span>
-                <ArrowRight size={14} aria-hidden="true" />
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className="fm-button fm-button--secondary"
-                  disabled={submitting}
-                  onClick={() => void handleFinish(false)}
-                  data-testid="wizard-save-only-btn"
-                >
-                  <Save size={14} aria-hidden="true" />
-                  <span>Zapisz bez uruchamiania</span>
-                </button>
-                <button
-                  type="button"
-                  className="fm-button fm-button--primary"
-                  disabled={submitting || (renderedPlan?.runnable_simulations ?? 0) === 0}
-                  onClick={() => void handleFinish(true)}
-                  data-testid="wizard-launch-campaign-btn"
-                >
-                  <Play size={14} aria-hidden="true" />
-                  <span>
-                    {submitting
-                      ? "Tworzenie kolejki…"
-                      : `Zapisz badanie i uruchom kolejkę (${renderedPlan?.runnable_simulations ?? 0})`}
-                  </span>
-                </button>
-              </>
             )}
           </div>
+          {step.id !== "queue" ? (
+            <button type="button" className="fm-button fm-button--primary" data-testid="wizard-next-btn"
+              disabled={busy || (step.id === "variants" && !planner.plan) || (readOnly && mx3 && !translation)} onClick={() => selectStep(stepIndex + 1)}>
+              {translating ? "Tłumaczenie…" : `Dalej · ${stepLabels[steps[stepIndex + 1]!.id]}`}
+              <ArrowRight size={14} aria-hidden="true" />
+            </button>
+          ) : (
+            <div className="tl-plan-line">
+              <button type="button" className="fm-button fm-button--secondary" disabled={!canSave}
+                onClick={() => finish(false)} data-testid="wizard-save-only-btn">
+                <Save size={14} aria-hidden="true" />{submission.action === "save" ? "Zapisywanie…" : "Zapisz badanie"}
+              </button>
+              <button type="button" className="fm-button fm-button--primary"
+                disabled={!canSave || !planner.plan?.runnable_simulations || Boolean(targetIssue)}
+                onClick={() => finish(true)} data-testid="wizard-launch-campaign-btn">
+                <Play size={14} aria-hidden="true" />{submission.action === "launch" ? "Uruchamianie…" : "Zapisz i uruchom"}
+              </button>
+            </div>
+          )}
         </div>
       </div>
+      {!readOnly && confirmation && (
+        <ConfirmDialog open destructive title={confirmation.title} message={confirmation.message} confirmLabel={confirmation.confirmLabel}
+          onCancel={() => setConfirmation(null)} onConfirm={() => { setConfirmation(null); confirmation.apply(); }} />
+      )}
     </div>
   );
 }

@@ -11,11 +11,15 @@ owner: fullmag-public-docs
 
 (python-api-outputs-autosave-problem-statement)=
 ## Contract
-This page records the table, field, and stage autosave policies (`fm.TableAutosave`, `fm.FieldAutosave`, `fm.StageAutosave`) together with study-level output storage (`fm.OutputStorage` / `study.storage(...)`) that schedule persistent output during a stage.
+
+Use `fm.TableAutosave` for a scalar table and `fm.FieldAutosave` for spatial fields.
+Group the two in `fm.StageAutosave` to choose what a particular stage writes.
 
 (python-api-outputs-autosave-governing-equations)=
 ## Governing equations
-No physical equation is introduced; autosave is transport and persistence policy.
+
+A time interval gives regularly spaced output times. A step interval counts
+solver steps, so the time between samples can vary with an adaptive integrator.
 
 (python-api-outputs-autosave-symbols-and-si-units)=
 ## Symbols and SI units
@@ -49,7 +53,7 @@ Exactly one of the time or step cadence must be set; formats and layouts are val
 
 Configure study-level output storage via `study.storage(output_dir=..., temp_dir=..., data_format="zarr", cleanup="on_success", existing_output="timestamp")` or `fm.OutputStorage(...)`.
 
-### Complete stage-first example
+### Example
 
 ```python
 # %% Relax stage with table and field autosave
@@ -88,9 +92,12 @@ study.stages.add_relax(stage_id="relax", algorithm="projected_gradient_bb", max_
 (python-api-outputs-autosave-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-Requested intent is the value authored by Python and preserved in `ProblemIR`; resolved execution is the planner or realization result. Validation errors identify the violated domain rule, and unsupported combinations are rejected explicitly rather than silently substituted.
-
-Ambiguous (both/neither) cadence, unsupported formats, duplicate field quantities, and `txt` with field outputs fail immediately.
+| Check | What to look for |
+|---|---|
+| Requested intent | Output quantities, format and sampling interval. |
+| Resolved execution | Compare the time stamps and step numbers in the files with the requested interval. |
+| Validation errors | Set a time interval or a step interval. Choosing both or neither is invalid. Remove duplicate fields. |
+| Unsupported combinations | Use a field-capable format for spatial data. `txt` is limited to tables. |
 
 (python-api-outputs-autosave-discrete-realization)=
 ## Discrete realization
@@ -116,18 +123,17 @@ Autosave is authoring policy; actual artifact production requires an executed la
 
 (python-api-outputs-autosave-scientific-bibliography)=
 ## Scientific bibliography
-No physical model is introduced.
+See {doc}`../../physics/foundations/observables` for quantity definitions and units.
 
 ## Control Room support
 
-Status: Table/field autosave and result inspection are `partial`; unlisted output formats and advanced autosave fields remain Python-only.
+Open the **Autosave** settings for the stage. Use Python for options missing from the form.
 
 | Python/API surface | Control Room path | Status | Transaction |
 | --- | --- | --- | --- |
 | Parameters documented on this page | `Model Explorer -> Stages -> <stage> -> Autosave` (`FieldAutosaveStageSpec`) | `partial` | Submit autosave draft; output resources are revised after execution |
 | Parameters without a named UI field | `Model Explorer -> Stages -> <stage> -> Autosave` | `Python-only` | Authored in Python |
 
-Output parameters outside `FieldAutosaveStageSpec` remain Python-only.
 See {doc}`/frontend/capability-register` for the UI support matrix.
 Frontend source owner: `apps/control-room/src/modules/inspector/inspectors/study/stages/FieldAutosaveStageSpec.tsx`.
 

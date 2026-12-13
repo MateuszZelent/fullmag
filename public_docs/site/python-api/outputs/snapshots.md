@@ -11,11 +11,15 @@ owner: fullmag-public-docs
 
 (python-api-outputs-snapshots-problem-statement)=
 ## Contract
-This page records the periodic field-component snapshot output (`fm.Snapshot` and `study.snapshot(...)`) together with planar 2D slice and projection monitors (`fm.PlanarMonitor` and `study.monitors`).
+
+Use `study.snapshot(...)` to save a field component at regular times.
+Use `fm.PlanarMonitor` to define a slice or projection through the sample.
 
 (python-api-outputs-snapshots-governing-equations)=
 ## Governing equations
-No physical equation is introduced; snapshots persist field components at a cadence, and planar monitors define deterministic 2D cuts, slab averages, or boundary projections on the discretized domain.
+
+A plane sample evaluates the field on one cut. A slab average combines
+values through a specified thickness. The two can differ near an interface.
 
 (python-api-outputs-snapshots-symbols-and-si-units)=
 ## Symbols and SI units
@@ -47,7 +51,7 @@ In addition to periodic 3D field snapshots, Fullmag provides typed 2D slice and 
 | `PlanarExtent` | `kind` (`"explicit"` \| `"target_bounds"` \| `"magnetic_domain"` \| `"universe"`), `u=None`, `v=None`, `padding_m=0.0` | In-plane $(u, v)$ bounds |
 | `PlaneSample` / `SlabAverage` / `DepthProjection` / `SurfaceProjection` | `PlaneSample()`; `SlabAverage(thickness)`; `DepthProjection(reduction="mean_occupied", empty_policy="exclude_empty")`; `SurfaceProjection(boundary=SurfaceBoundary(...), visibility_policy="frontmost")` | Sampling or projection operator across the target volume or surface |
 
-### Complete stage-first example
+### Example
 
 ```python
 # %% Periodic full-vector magnetization snapshot
@@ -78,9 +82,12 @@ study.stages.add_run(stage_id="run", until=1.0e-12)
 (python-api-outputs-snapshots-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-Requested intent is the value authored by Python and preserved in `ProblemIR`; resolved execution is the planner or realization result. Validation errors identify the violated domain rule, and unsupported combinations are rejected explicitly rather than silently substituted.
-
-Unknown fields, invalid components, and non-positive cadences fail immediately.
+| Check | What to look for |
+|---|---|
+| Requested intent | The field, component and sampling interval, or the plane and projection of a monitor. |
+| Resolved execution | Check the frame times and the coordinates of the cut through the sample. |
+| Validation errors | Use a known field, a valid component and a positive interval. |
+| Unsupported combinations | Choose a component present in the field and a monitor target present in the model. |
 
 (python-api-outputs-snapshots-discrete-realization)=
 ## Discrete realization
@@ -106,7 +113,7 @@ A snapshot request is an output contract; availability of a given field still de
 
 (python-api-outputs-snapshots-scientific-bibliography)=
 ## Scientific bibliography
-No physical model is introduced.
+See {doc}`../../physics/foundations/observables` for quantity definitions and units.
 
 ## Control Room support
 
@@ -137,7 +144,6 @@ Status: Field snapshot scheduling (`Autosave`) and 2D/offline snapshot inspectio
 :width: 100%
 ```
 
-Output parameters outside `FieldAutosaveStageSpec` remain Python-only.
 See {doc}`/frontend/capability-register`, {doc}`/frontend/visualization/planar-2d-and-monitors`, and {doc}`/frontend/visualization/charts-and-playback`.
 Frontend source owners: `apps/control-room/src/modules/inspector/inspectors/study/stages/FieldAutosaveStageSpec.tsx`, `apps/control-room/src/modules/inspector/inspectors/definitions/PlanarMonitorSpec.tsx`, `FieldMapModule`, `PlanarMultisliceGrid`, and `SavedResultsBrowser`.
 

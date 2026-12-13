@@ -9,21 +9,20 @@ owner: fullmag-public-docs
 (public-docs-frontend-meshing-python-round-trip)=
 # UI and Python Round-Trip
 
-Control Room and Python are two authoring clients for the same canonical policy.
+Choose **File → Save canonical copy as…** to export a study. Compare
+the mesh settings in your Python script with the Inspector.
 
-## Equivalence rules
+- Lengths in the script use metres. A blank or **Inherited** value
+  leaves the parent setting in effect. An explicit zero sets a value.
+- Control Room combines **Advanced JSON** with the form fields, then
+  validates the result. For `swept_prism`, check the layer count and
+  the transition to tetrahedra.
+- `config` records what you asked for. `effective_config` includes
+  resolved settings. Compare the mesh report and digest to check which
+  mesh a run actually used.
 
-1. UI lengths are written in SI metres.
-2. Blank or `Inherited` means absence of an override, not numeric zero.
-3. Advanced JSON is merged with typed controls and then validated.
-4. `swept_prism` is canonicalized to the supported strict field bundle.
-5. Authored `config` and backend `effective_config` are displayed separately.
-6. Script export must preserve the authored policy, including explicit topology and fallback intent.
-7. A generated mesh is identified by its report/digest, not by re-reading the editor fields.
-
-The canonical Python routes are documented under
-{doc}`../../python-api/meshing/index`. Backend realization is documented under
-{doc}`../../numerical-methods/meshing/index`.
+See {doc}`../../python-api/meshing/index` for Python calls and
+{doc}`../../numerical-methods/meshing/index` for mesh generation.
 
 ## Source-code index
 

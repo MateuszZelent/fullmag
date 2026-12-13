@@ -9,9 +9,9 @@ owner: fullmag-public-docs
 (public-docs-frontend-inspectors-analysis-and-frequency-domain)=
 # Planar Monitors, Dispersion & Frequency-Domain Inspectors
 
-Analysis and frequency-domain inspectors connect authored probe geometries, modal calculations,
-response sweeps, and saved `SolutionSet` artifacts to interactive 2D and 3D visual overlays without
-blurring authored definitions and realized outputs.
+A planar monitor defines where to sample a field. Select a saved result
+to explore the data collected by a study. Changing the plot or the phase
+of a mode leaves the stored result unchanged.
 
 ```{image} /_static/images/ui/inspector-planar-monitor-and-frequency.png
 :alt: Planar Monitor inspector configuring Mid-Plane RF Monitor (planar_mon_core), 3D and 2D view toggle, nm length unit, and Domain target kind
@@ -19,19 +19,24 @@ blurring authored definitions and realized outputs.
 :width: 100%
 ```
 
-## Planar Monitor Draft and Committed Editors
+## Place a monitor
 
-- **Draft Creation (`PlanarMonitorDraftTemplatePanel`)**: Triggered from the Ribbon **View -> Monitor** action (`RIBBON_CROSS_SECTION_BEGIN_DRAFT_COMMAND`), allowing users to place a preview cut plane in 3D space (assisted by `PlanarMonitorFacePicker`, `PlanarMonitorNormalHandle`, and `PlanarMonitorRotationRings` gizmos), check `planarMonitorDefinitionAvailabilityErrors` and domain bounds, verify `scene_revision` uniqueness against existing monitors, and commit cleanly to `MODEL_PLANAR_MONITORS_PATH`.
-- **Committed Monitor Inspector (`PlanarMonitorTemplatePanel`, `CommittedPlanarMonitorTemplateEditor`)**: Edits plane center, normal, in-plane axes/extent, grid sampling resolution, and active 2D overlay layers (`PlanarVisualizationSection`, `PlanarFieldLayerList`), synchronizing camera/visualization focus via `VisualizationContextSwitch`.
-- **2D Cross-Section Inspectors (`inspectors/visualizations/`)**: `Visualizations2DRootInspectorSpecPanel`, `Visualizations2DDraftInspectorSpecPanel`, and `Visualizations2DPlotInspectorSpecPanel` inspect 2D cross-section cuts and associated quality profiles.
+1. Choose **View → Monitor**. Pick a face or move the plane in the 3D view.
+2. Set its centre, normal, extent and sampling grid. Check that the plane
+   intersects the region you want to measure.
+3. Apply the draft. Select the monitor again to change its sampling or
+   choose layers for the {doc}`2D field map <../visualization/planar-2d-and-monitors>`.
 
-## Frequency-Domain Inspectors (`panels/frequency-domain/`)
+## Inspect an eigenmode
 
-Spectral and modal analysis selections route to specialized `InspectorOverviewFrame` panels:
+In **Results**, open the eigenmode spectrum in **Analyze → Eigensolve**.
+For a path through reciprocal space, select a wave vector first. Select a
+mode to inspect the available fields in 2D or 3D. You can also compare two
+modes and inspect overlap and stiffness diagnostics when available.
 
-- **Eigenmode Dispersion (`EigenDispersionInspectorPanel`)**: Displays point count, tracked branch count, reference comparison status (`matching` vs. mismatch warnings), $f$-range, Bloch $k$-path span and symmetry labels, interactive dispersion plot (`FrequencyDomainDispersionChart`), and branch table (`FrequencyDomainBranchTable`). Selecting a point or branch updates selection focus cleanly across chart, explorer, and inspector.
-- **FMR Driven Response Sweep (`FmrResponseSweepInspectorPanel`)**: Summarizes sweep progress (`useFrequencyDomainResponseProgressResource`), response points (`FrequencyDomainResponseChart`, `FrequencyDomainResponsePointTable`), and extracted resonance peaks (`FrequencyDomainFmrPeakTable`), with one-click actions to project a driven response field into 3D (`analysis.frequency-response.plot-response-field-3d`) or launch harmonic phase animation (`analysis.frequency-domain.set-3d-animation`).
-- **FMR Peak Detail (`FmrPeakInspector`)**: Shows identity badge, frequency, physical source, canonical target, complex amplitude, absorbed power density, phase, linewidth, provenance, plot readiness diagnostics, and shared 3D display triggers.
+**Analyze → Dispersion** shows how frequency varies with wave vector. A
+modal plot follows calculated branches. A Fourier map $S(k,f)$ shows the
+response to an excitation in a time-domain run.
 
 ```{image} /_static/images/ui/charts-dispersion-and-fmr-spectrum.png
 :alt: Spin-wave dispersion Modal fn(k) plot showing bv_bulk, de_surface, and pssw_1 branches versus path_s in Mrad/m
@@ -39,15 +44,18 @@ Spectral and modal analysis selections route to specialized `InspectorOverviewFr
 :width: 100%
 ```
 
-## 3D Mode & Spatial Profile Overlay Controls (`ModeVisualizationInspectorPanel`)
+## Inspect a driven resonance
 
-When plotting either a Bloch/FEM eigenmode (`source: "eigen-mode"`) or a driven harmonic response
-field (`source: "frequency-response"`), `ModeVisualizationInspectorPanel` exposes shared overlay
-controls synchronized with the Ribbon's contextual **Analysis** (`analysis-context`) tab:
+Open the FMR sweep and select a frequency or peak. Read the amplitude,
+phase, absorbed power density and linewidth where available. To see which
+part of the magnet responds, open the field for that frequency.
 
-- View layout selector (`Chart`, `3D field`, `Chart + 3D` via `VisualizationContextSwitch`);
-- Phase slider (`0` to $2\pi$ radians, dispatching `analysis.eigen.set-mode-3d-phase` or `analysis.frequency-domain.set-3d-phase`) for visual spatial inspection;
-- Complex projection mode (`real`, `imag`, `magnitude`, `phase_rotated_real`), component selector, colormap, vectors, shader, volume clipping, and continuous phase playback rate selector (`0.1 Hz`, `0.25 Hz`, `0.5 Hz`, `1 Hz`, `2 Hz`) — explicitly noted as visual playback rates that never alter physical mode frequencies.
+## View a complex field
+
+Choose **Chart**, **3D field** or **Chart + 3D**. Magnitude shows where
+the mode is strongest. Switch to a real or imaginary component to see its
+sign. Use the phase slider or playback to follow one cycle from $0$ to
+$2\pi$. The playback speed controls the animation.
 
 ```{image} /_static/images/ui/viewport-3d-eigenmode-spatial-profile.png
 :alt: 3D spatial eigenmode profile rendered in the viewport via ModeVisualizationInspectorPanel
@@ -55,16 +63,9 @@ controls synchronized with the Ribbon's contextual **Analysis** (`analysis-conte
 :width: 100%
 ```
 
-## Additional Result & Diagnostic Inspectors
-
-- **Live & Analysis Charts (`LiveChartTemplatePanel`, `AnalysisChartTemplatePanel`, `QuickChartTemplatePanel`)**: Configure time/stage traces, horizontal axes, window decimation, and CSV exports.
-- **Materialized Datasets & Playback (`MaterializedDatasetTemplateInspectorPanel`, `FieldQuantityTemplateInspectorPanel`, `ObservationFrameTemplateInspectorPanel`)**: Browse paged scalar/table datasets and scrub saved frame timelines (`SavedResultsBrowser`) without reopening a solver backend.
-
-## Selection routes and Python interoperability
-
-- **Selection routes**: `model.planar.monitors`, `model.planar.monitor.draft`, `model.planar.monitor`, `results.dispersion.*`, `results.resonance.*`, `results.frequency_domain.comparison`, `object.mode_visualization*`, `analysis.chart`, `live.chart`, `results.materialized_dataset`, `results.field_quantity`, and `results.observation_frame`.
-- **State boundary**: Monitor definitions commit authoring revisions (`MODEL_PLANAR_MONITORS_PATH`); all frequency-domain and dataset inspectors are read-only (`inspection-only`) result views coupled to visualization state.
-- **Python alignment**: Planar monitors, eigenmode studies, Bloch $k$-paths, and driven frequency response sweeps are defined in `packages/fullmag-py` stages and problem definitions. Phase rotation and 3D playback rate controls affect UI visualization state only and do not mutate Python study objects.
+To calculate modes, follow the {doc}`/tutorials/eigensolve` tutorial.
+Use Python for finite-amplitude orbits, Floquet stability and dispersive
+eigenproblems. These stages have no dedicated Control Room editors.
 
 ## Source-code index
 

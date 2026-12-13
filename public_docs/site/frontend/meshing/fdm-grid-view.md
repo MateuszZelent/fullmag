@@ -9,30 +9,20 @@ owner: fullmag-public-docs
 (public-docs-frontend-meshing-fdm-grid-view)=
 # FDM Grid Inspector
 
-FDM meshing separates **global grid sizing and build authoring** from **realized grid/cell
-inspection**. Selecting the study **Mesh** root (`Discretization & Mesh`, implemented by
-`MeshRootInspectorSpecPanel`) provides interactive structured-grid configuration:
+In **Discretization & Mesh**, choose **Single 3D grid** or
+**Multilayer Z-slices**. Set **Cell size Δ** in metres or enter the
+number of cells along each axis under **Cell count N**.
 
-- **Z-stack mode**: switch between `Single 3D grid` (`single_3d`) and `Multilayer Z-slices` (`multilayer`);
-- **Sizing definition**: author either voxel cell spacing (`Cell size Δ`) in SI units or integer counts (`Cell count N`: $N_x, N_y, N_z$);
-- **Exchange-length guard**: automatically evaluates $l_{\mathrm{ex}}$ against the assigned magnetic material and warns when $\max \Delta > l_{\mathrm{ex}}$ (with a one-click quick fix setting $\Delta x, \Delta y \le 0.8\,l_{\mathrm{ex}}$);
-- **7-smooth FFT snap**: optional toggle (`fftSmoothSnap`) snapping $N_x, N_y$ to 7-smooth FFT sizes for fast demagnetization convolution;
-- **Save & Build Grid**: commits the updated discretization policy and runs `grid.build-fdm` (prompting via `MeshRebuildConfirmDialog` when re-voxelizing an already built grid).
+Check the magnetic exchange length $l_{\mathrm{ex}}$. If the largest
+cell dimension exceeds it, the Inspector warns you. The quick fix
+targets $\Delta x,\Delta y \le 0.8\,l_{\mathrm{ex}}$. Check the thickness
+resolution separately. The optional **7-smooth FFT snap** adjusts
+$N_x$ and $N_y$ for the demagnetizing-field FFT.
 
-Once built, the realized grid, per-layer, and single-cell inspector nodes (`FdmGridInspectorSpecPanel`,
-`FdmGridLayerInspectorSpecPanel`, `FdmCellInspectorSpecPanel`) remain read-only evidence views
-exposing:
-
-- grid origin and cell-centre convention;
-- spacing and integer shape;
-- total cells and active/inactive participation;
-- object and region membership;
-- canonical mask status;
-- grid fingerprint.
-
-FEM-only policy writes and tetrahedral mesh-build commands remain withheld in the FDM lane. In the
-unified 3D canvas, `FdmCuboidLayer` renders active structured cells and region masks (`FMRM` /
-`FMBM`) cleanly without generating tetrahedral overlays.
+Choose **Save & Build Grid**. If a grid already exists, confirm the
+rebuild. Then select the grid, a layer or a cell to inspect the origin,
+spacing, active mask, object and region membership, and grid fingerprint.
+Return to **Discretization & Mesh** to change the spacing.
 
 ```{image} /_static/images/ui/viewport-3d-interactive.png
 :alt: 3D Viewport rendering FDM structured grid cells, vector glyphs, and coordinate frame

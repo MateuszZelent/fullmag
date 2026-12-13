@@ -265,8 +265,10 @@ intra-object interaction; no inter-object coupling is created.
 
 ### Function field example: a damping ramp
 
-The main form is an equation string in Python syntax with named parameters; the `def` form is the
-alternative for mumax3 users. Both give the same `ProblemIR` apart from `FunctionIR.name`.
+Use an equation string with named parameters for a fixed field profile. `fm.fields.function` also
+can read a named function from a Python source file. In a notebook or a dynamically
+executed snippet, use the string form when Python cannot retrieve the function's source.
+Both forms produce the same `ProblemIR` apart from `FunctionIR.name`.
 
 ```python
 # %% FDM strip whose damping rises over the last 600 nm (equation string)
@@ -289,13 +291,6 @@ film.alpha = fm.fields.function(
     a0=0.01, a_max=0.5, x_edge=1.4e-6, L=600e-9,
 )
 
-# %% mumax3-style alternative: the same field as a def (replaces the one above)
-def alpha(x, y, z, a0, a_max, x_edge, L):
-    return a0 + a_max * max(0.0, (x - x_edge) / L) ** 3
-
-
-film.alpha = fm.fields.function(alpha, a0=0.01, a_max=0.5, x_edge=1.4e-6, L=600e-9)
-
 # %% Interactions and one run stage
 study.exchange()
 study.demag()
@@ -304,8 +299,7 @@ study.stages.add_run(stage_id="ringdown", until=1e-12)
 
 The strip spans $x_f\in[-2,2]\,\mu\mathrm m$ in its object frame: $\alpha=0.01$ up to
 $x_f=1.4\,\mu\mathrm m$, $\alpha=0.0725$ at $x_f=1.7\,\mu\mathrm m$ and $\alpha=0.51$ at the
-end. This example was executed through `fm.load_problem_from_script` (lowering to `ProblemIR`)
-on 2026-11-20; it was not run on a solver.
+end.
 
 (python-api-materials-spatial-parameter-fields-problem-ir)=
 ## ProblemIR

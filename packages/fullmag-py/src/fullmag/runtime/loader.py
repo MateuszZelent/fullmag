@@ -10,7 +10,10 @@ from types import ModuleType
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from fullmag.model import NonlinearDispersion, Problem, Relaxation, StageAutosave, TableAutosave, TimeEvolution
+from fullmag.model import (
+    FloquetStability, NonlinearDispersion, Problem, Relaxation, StageAutosave, TableAutosave,
+    TimeEvolution,
+)
 from fullmag.model.antenna_inventory import AntennaAuthoringInventory
 from fullmag.model.structure import MagnetizationAssignment
 from fullmag.runtime.output_storage_lowering import configure_problem_ir_autosave
@@ -361,8 +364,8 @@ class LoadedProblem:
         study_pipeline = self.study_pipeline_document()
         physical_stages = [stage for stage in self.stages if stage.action is None]
         if physical_stages and all(
-            isinstance(stage.problem.study, NonlinearDispersion)
-            and stage.problem.study.waveguide is not None
+            (isinstance(stage.problem.study, NonlinearDispersion) and stage.problem.study.waveguide is not None)
+            or (isinstance(stage.problem.study, FloquetStability) and stage.problem.study.orbit_method == "tw_bloch_s2")
             for stage in physical_stages
         ):
             # A waveguide-only pipeline carries its own 2D cross section. The

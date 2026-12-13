@@ -12,21 +12,21 @@ owner: fullmag-public-docs
 (python-api-problem-problem-problem-statement)=
 ## Contract
 
-`Problem` is the canonical aggregate of magnets, interactions, studies, transport, mechanics,
-selections, magnetization constraints, discretization, and requested runtime intent. Stage-first
-scripts normally produce this object through the loader; direct construction remains the exact
-class API and serialization contract.
+When you load a study, `Problem` collects the objects, interactions,
+constraints, mesh and solver settings for a calculation. Inspect the
+resulting `PhysicsGraph` to see which parts of the model depend on
+one another.
 
-Companion problem-level contracts—the derived multiphysics dependency graph (`PhysicsGraph`,
-`build_physics_graph`), versioned SI parameter expressions (`ParameterDefinition`,
-`ParameterExpression`, `ParameterValue`), and structured authoring records (`ComponentDefinition`,
-`ModelDefinition`)—share the same typed graph and round-trip boundaries.
+`ParameterDefinition`, `ParameterExpression` and `ParameterValue` describe
+parameters and their units. `ComponentDefinition` and `ModelDefinition`
+describe how the components fit together.
 
 (python-api-problem-problem-governing-equations)=
 ## Governing equations
 
-`Problem` introduces no independent equation. It preserves a typed multiphysics graph whose
-individual modules own their equations, signs, units, boundary conditions, and qualification.
+Each active module supplies its own equations, sign conventions, units
+and boundary conditions. See {doc}`../../physics/interactions/index`
+for the individual terms.
 
 (python-api-problem-problem-symbols-and-si-units)=
 ## Symbols and SI units
@@ -320,7 +320,7 @@ primary user surface while direct construction stays fully documented for reprod
 (python-api-problem-problem-scientific-bibliography)=
 ## Scientific bibliography
 
-No independent physical equation is introduced. For micromagnetic discretization and constraint modeling background, see:
+For background on micromagnetic discretization and constraints, see the following references.
 
 1. C. Abert, “Micromagnetics and spintronics: models and numerical methods,” *European Physical Journal B* **92**, 120 (2019), [doi:10.1140/epjb/e2019-90599-6](https://doi.org/10.1140/epjb/e2019-90599-6).
 

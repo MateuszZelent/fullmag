@@ -1,4 +1,6 @@
 #include "cpu/frequency_domain/nonlinear/driven_orbit.hpp"
+#include "cpu/frequency_domain/nonlinear/orbit_chart.hpp"
+#include "cpu/frequency_domain/nonlinear/orbit_residual.hpp"
 
 #include "core/petsc_slepc_runtime.hpp"
 
@@ -12,12 +14,15 @@
 #include <mutex>
 #include <new>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace fullmag::fem::fd {
 namespace {
+
+using orbit_residual::ScaledEuclideanNorm;
 
 constexpr double kTwoPi = 6.283185307179586476925286766559;
 constexpr double kSqrtTwo = 1.414213562373095048801688724210;
@@ -32,8 +37,9 @@ constexpr double kKspRelativeTolerance = 1.0e-3;
 constexpr std::size_t kDenseJacobianMaxUnknowns = 128u;
 // A periodic exchange quotient can exhaust unpreconditioned matrix-free GMRES
 // in the RF ramp on small cells. Give these cells the centered Jacobian up
-// to a bounded 512 KiB matrix while retaining the residual admission gates.
-constexpr std::size_t kPeriodicDenseJacobianMaxUnknowns = 256u;
+// to 1.125 MiB in FP64. A 25-spin cell at K=3 needs 350 coefficients
+// and one PALC frequency. Keep the same independent residual gates.
+constexpr std::size_t kPeriodicDenseJacobianMaxUnknowns = 384u;
 
 enum class EvaluationFailure {
     none,
@@ -145,47 +151,7 @@ void make_fourier_basis(
     }
 }
 
-bool make_tangent_frames(
-    const double *reference, std::size_t spin_count, std::vector<double> &frames)
-{
-    frames.assign(6u * spin_count, 0.0);
-    for (std::size_t spin = 0u; spin < spin_count; ++spin) {
-        const double *m0 = reference + 3u * spin;
-        std::size_t axis = 0u;
-        if (std::abs(m0[1]) < std::abs(m0[axis])) {
-            axis = 1u;
-        }
-        if (std::abs(m0[2]) < std::abs(m0[axis])) {
-            axis = 2u;
-        }
-        std::array<double, 3> e1{0.0, 0.0, 0.0};
-        e1[axis] = 1.0;
-        const double projection = m0[axis];
-        double norm_sq = 0.0;
-        for (std::size_t component = 0u; component < 3u; ++component) {
-            e1[component] -= projection * m0[component];
-            norm_sq += e1[component] * e1[component];
-        }
-        if (!std::isfinite(norm_sq) || norm_sq <= 0.0) {
-            return false;
-        }
-        const double inverse_norm = 1.0 / std::sqrt(norm_sq);
-        for (double &value : e1) {
-            value *= inverse_norm;
-        }
-        const std::array<double, 3> e2{
-            m0[1] * e1[2] - m0[2] * e1[1],
-            m0[2] * e1[0] - m0[0] * e1[2],
-            m0[0] * e1[1] - m0[1] * e1[0],
-        };
-        double *frame = frames.data() + 6u * spin;
-        for (std::size_t component = 0u; component < 3u; ++component) {
-            frame[component] = e1[component];
-            frame[3u + component] = e2[component];
-        }
-    }
-    return true;
-}
+using orbit_chart::make_tangent_frames;
 
 struct PalcPlane {
     const std::vector<double> *anchor_coefficients = nullptr;
@@ -257,6 +223,7 @@ struct ResidualWorkspace {
         coefficient_count = coefficient_count_checked;
         state_count = coefficient_count + (palc == nullptr ? 0u : 1u);
 
+        orbit_chart::normalize_reference(reference);
         make_uniform_phases(phase_rad, phase_count);
         make_fourier_basis(phase_rad, input.harmonics, basis, basis_derivative);
         if (!make_tangent_frames(reference.data(), input.spin_count, tangent_frames)) {
@@ -291,14 +258,9 @@ struct ResidualWorkspace {
                     const double *m = input.seed_m_aos + 3u *
                         (phase * input.spin_count + spin);
                     const double *m0 = reference.data() + 3u * spin;
-                    const double projection = m[0] * m0[0] + m[1] * m0[1] + m[2] * m0[2];
-                    const double inverse_scale = std::sqrt(2.0 / (1.0 + projection));
-                    const double *frame = tangent_frames.data() + 6u * spin;
-                    for (std::size_t component = 0u; component < 2u; ++component) {
-                        const double *axis = frame + 3u * component;
-                        q_seed[q_index(phase, spin, component, input.spin_count)] =
-                            inverse_scale * (m[0] * axis[0] + m[1] * axis[1] + m[2] * axis[2]);
-                    }
+                    orbit_chart::inverse_lambert(
+                        m, m0, tangent_frames.data() + 6u * spin,
+                        q_seed.data() + q_index(phase, spin, 0u, input.spin_count));
                 }
             }
             for (std::size_t mode = 0u; mode < mode_count; ++mode) {
@@ -345,7 +307,7 @@ struct ResidualWorkspace {
         std::vector<double> &q_phase_derivative_out,
         std::vector<double> &m_out,
         std::vector<double> &dm_dq_out,
-        std::vector<double> &dm_phase_out) const noexcept
+        std::vector<double> &dm_phase_out) const
     {
         const std::size_t spin_count = problem.spin_count;
         q_out.assign(sample_count * spin_count * 2u, 0.0);
@@ -408,8 +370,7 @@ struct ResidualWorkspace {
             all_finite(dm_phase_out.data(), dm_phase_out.size());
     }
 
-    bool evaluate_harmonic_balance(
-        const double *state, double *residual) noexcept
+    bool evaluate_samples(const double *state)
     {
         if (interrupted()) {
             failure = EvaluationFailure::cancelled;
@@ -431,6 +392,8 @@ struct ResidualWorkspace {
             write_message(failure_message.data(), failure_message.size(), "Darboux chart reached its antipode or produced a non-finite orbit");
             return false;
         }
+        std::fill(effective_field.begin(), effective_field.end(),
+                  std::numeric_limits<double>::quiet_NaN());
         field_error.fill('\0');
         if (problem.field.evaluate_batch == nullptr ||
             !problem.field.evaluate_batch(
@@ -452,7 +415,6 @@ struct ResidualWorkspace {
             write_message(failure_message.data(), failure_message.size(), "effective-field callback returned non-finite values");
             return false;
         }
-        std::fill(projected_samples.begin(), projected_samples.end(), 0.0);
         for (std::size_t phase = 0u; phase < phase_count; ++phase) {
             const double cosine = std::cos(phase_rad[phase]);
             const double sine = std::sin(phase_rad[phase]);
@@ -500,7 +462,12 @@ struct ResidualWorkspace {
             write_message(failure_message.data(), failure_message.size(), "projected Gilbert residual contains non-finite values");
             return false;
         }
-        std::fill(residual, residual + state_count, 0.0);
+        return true;
+    }
+
+    void project_samples(double *residual) const
+    {
+        std::fill(residual, residual + coefficient_count, 0.0);
         const double inverse_phase_count = 1.0 / static_cast<double>(phase_count);
         for (std::size_t mode = 0u; mode < mode_count; ++mode) {
             for (std::size_t phase = 0u; phase < phase_count; ++phase) {
@@ -514,27 +481,93 @@ struct ResidualWorkspace {
                 }
             }
         }
+    }
+
+    // The local rate derivative at the unperturbed orbit, in chart coordinates:
+    // J^T (I - alpha [m]x) J. It multiplies the derivative of the Fourier basis.
+    using RateBlock = std::array<double, 4>;
+    std::vector<RateBlock> phase_rate_blocks() const
+    {
+        std::vector<RateBlock> blocks(phase_count * problem.spin_count);
+        for (std::size_t node = 0u; node < blocks.size(); ++node) {
+            const double alpha = problem.alpha_by_spin[node % problem.spin_count];
+            const double *m = magnetization.data() + 3u * node;
+            const double *jac = magnetization_derivative_q.data() + 6u * node;
+            for (std::size_t c = 0u; c < 2u; ++c) {
+                const double *d = jac + 3u * c;
+                const double rate[] = {
+                    d[0] - alpha * (m[1] * d[2] - m[2] * d[1]),
+                    d[1] - alpha * (m[2] * d[0] - m[0] * d[2]),
+                    d[2] - alpha * (m[0] * d[1] - m[1] * d[0]),
+                };
+                blocks[node][c] = orbit_chart::dot(jac, rate);
+                blocks[node][2u + c] = orbit_chart::dot(jac + 3u, rate);
+            }
+        }
+        return blocks;
+    }
+
+    // d_q contains the unprojected central difference for a shift of the
+    // DC coefficient, which changes q but not q_tau. For phase-local fields
+    // the same derivative applies to every harmonic, including all spatial
+    // off-diagonal terms. Only the rate term acts on the source spin alone.
+    void phase_local_column(
+        const std::vector<double> &d_q,
+        const std::vector<RateBlock> &rates,
+        std::size_t direction, std::size_t mode)
+    {
+        const std::size_t spin = direction / 2u;
+        const std::size_t component = direction % 2u;
+        const std::size_t stride = 2u * problem.spin_count;
+        for (std::size_t phase = 0u; phase < phase_count; ++phase) {
+            const auto idx = phase * mode_count + mode;
+            const auto offset = phase * stride;
+            for (std::size_t row = 0u; row < stride; ++row) {
+                projected_samples[offset + row] = basis[idx] * d_q[offset + row];
+            }
+            const auto &rate = rates[phase * problem.spin_count + spin];
+            for (std::size_t j = 0u; j < 2u; ++j) {
+                projected_samples[offset + 2u * spin + j] +=
+                    basis_derivative[idx] * rate[2u * j + component];
+            }
+        }
+        project_samples(snes_residual.data());
+        if (palc != nullptr) {
+            const auto column = mode * stride + direction;
+            snes_residual[coefficient_count] = normalized_weights[spin] *
+                (*palc->tangent_coefficients)[column];
+        }
+    }
+
+    double palc_plane(const double *state, double frequency_delta_scaled) const noexcept
+    {
+        double plane = palc->tangent_frequency_scaled * frequency_delta_scaled - palc->step;
+        for (std::size_t mode = 0u; mode < mode_count; ++mode) {
+            for (std::size_t spin = 0u; spin < problem.spin_count; ++spin) {
+                const double spin_weight = normalized_weights[spin];
+                for (std::size_t component = 0u; component < 2u; ++component) {
+                    const std::size_t index = coefficient_index(
+                        mode, spin, component, problem.spin_count);
+                    plane += spin_weight *
+                        (*palc->tangent_coefficients)[index] *
+                        (state[index] - (*palc->anchor_coefficients)[index]);
+                }
+            }
+        }
+        return plane;
+    }
+
+    bool evaluate_harmonic_balance(const double *state, double *residual)
+    {
+        if (!evaluate_samples(state)) return false;
+        project_samples(residual);
         projected_residual = 0.0;
         for (std::size_t index = 0u; index < coefficient_count; ++index) {
             projected_residual = std::max(projected_residual, std::abs(residual[index]));
         }
         if (palc != nullptr) {
-            double plane = palc->tangent_frequency_scaled *
-                (state[coefficient_count] - palc->anchor_frequency_scaled) - palc->step;
-            for (std::size_t mode = 0u; mode < mode_count; ++mode) {
-                for (std::size_t spin = 0u; spin < problem.spin_count; ++spin) {
-                    const double spin_weight = normalized_weights[spin];
-                    for (std::size_t component = 0u; component < 2u; ++component) {
-                        const std::size_t index = coefficient_index(
-                            mode, spin, component, problem.spin_count);
-                        plane += spin_weight *
-                            (*palc->tangent_coefficients)[index] *
-                            (state[index] - (*palc->anchor_coefficients)[index]);
-                    }
-                }
-            }
-            residual[coefficient_count] = plane;
-            palc_residual = std::abs(plane);
+            residual[coefficient_count] = palc_plane(
+                state, state[coefficient_count] - palc->anchor_frequency_scaled);
         }
         if (!all_finite(residual, state_count)) {
             failure = EvaluationFailure::nonfinite;
@@ -663,11 +696,11 @@ bool validate_problem(
         !checked_product(validation_samples, mode_count, &validation_basis_values) ||
         !checked_product(output_count, mode_count, &output_basis_values) ||
         !checked_product(phase_samples, problem.spin_count, &phase_field_values) ||
-        !checked_product(phase_field_values, 3u, &phase_field_values) ||
+        !checked_product(phase_field_values, 6u, &phase_field_values) ||
         !checked_product(validation_samples, problem.spin_count, &validation_field_values) ||
-        !checked_product(validation_field_values, 3u, &validation_field_values) ||
+        !checked_product(validation_field_values, 6u, &validation_field_values) ||
         !checked_product(output_count, problem.spin_count, &output_field_values) ||
-        !checked_product(output_field_values, 3u, &output_field_values)) {
+        !checked_product(output_field_values, 6u, &output_field_values)) {
         write_message(error, error_capacity, "driven orbit dimensions overflow size_t");
         return false;
     }
@@ -727,8 +760,7 @@ bool validate_problem(
             const double *m = problem.seed_m_aos + 3u *
                 (phase * problem.spin_count + spin);
             const double *m0 = problem.reference_m_aos + 3u * spin;
-            const double dot = m[0] * m0[0] + m[1] * m0[1] + m[2] * m0[2];
-            if (dot <= -1.0 + 1.0e-12) {
+            if (orbit_chart::reaches_antipode(m, m0)) {
                 write_message(error, error_capacity,
                     "seed magnetization intersects the antipode of its Darboux chart");
                 return false;
@@ -905,15 +937,65 @@ PetscErrorCode snes_central_difference_jacobian_callback(
         std::vector<PetscScalar> column(workspace.state_count);
         std::vector<double> base_state(workspace.state_count);
         std::vector<double> positive_residual(workspace.state_count);
-        std::vector<double> negative_residual(workspace.state_count);
         for (std::size_t index = 0u; index < workspace.state_count; ++index) {
             rows[index] = static_cast<PetscInt>(index);
             base_state[index] = static_cast<double>(PetscRealPart(input_values[index]));
         }
+        // Bound each coefficient perturbation by the smallest distance
+        // to the Darboux boundary for this spin on the projection grid.
+        // This does not require another FEM field evaluation.
+        const std::size_t spins = workspace.problem.spin_count;
+        std::vector<double> step_limit(spins, std::numeric_limits<double>::infinity());
+        if (!workspace.reconstruct(
+                base_state.data(), workspace.phase_count, workspace.basis, workspace.basis_derivative,
+                workspace.q, workspace.q_derivative, workspace.magnetization,
+                workspace.magnetization_derivative_q, workspace.magnetization_phase_derivative)) {
+            workspace.failure = EvaluationFailure::chart;
+            write_message(workspace.failure_message.data(), workspace.failure_message.size(),
+                          "dense Jacobian center leaves the Darboux chart");
+            error = PETSC_ERR_ARG_WRONGSTATE;
+        } else {
+            for (std::size_t node = 0u; node < workspace.q.size() / 2u; ++node) {
+                const double x = workspace.q[2u * node];
+                const double y = workspace.q[2u * node + 1u];
+                const double radius_sq = x * x + y * y;
+                const double slack = (4.0 - radius_sq) / (2.0 + std::sqrt(radius_sq));
+                // The normalized Fourier basis is bounded by sqrt(2).
+                // Limit the relative change of the slack to 1/256.
+                double &limit = step_limit[node % spins];
+                limit = std::min(limit, slack / (256.0 * kSqrtTwo));
+            }
+        }
+        const bool local = workspace.problem.field_is_phase_local;
+        const auto rates = local && error == PETSC_SUCCESS
+            ? workspace.phase_rate_blocks() : std::vector<ResidualWorkspace::RateBlock>{};
+        const auto set_column = [&](std::size_t index, const std::vector<double> &values) -> PetscErrorCode {
+            if (!all_finite(values.data(), values.size())) {
+                workspace.failure = EvaluationFailure::nonfinite;
+                write_message(workspace.failure_message.data(), workspace.failure_message.size(),
+                              "non-finite driven orbit Jacobian column");
+                return PETSC_ERR_ARG_WRONGSTATE;
+            }
+            for (std::size_t row = 0u; row < workspace.state_count; ++row) {
+                column[row] = static_cast<PetscScalar>(values[row]);
+            }
+            const PetscInt petsc_column = static_cast<PetscInt>(index);
+            PetscErrorCode status = MatSetValues(
+                jacobian, count, rows.data(), 1, &petsc_column, column.data(), INSERT_VALUES);
+            if (status == PETSC_SUCCESS && preconditioner != jacobian) {
+                status = MatSetValues(preconditioner, count, rows.data(), 1, &petsc_column,
+                                      column.data(), INSERT_VALUES);
+            }
+            return status;
+        };
+        // A nonlocal-in-phase callback can couple all Fourier inputs. Keep the
+        // full column-wise differences in that case and for the PALC frequency.
+        const std::size_t directions = local ? 2u * spins : workspace.coefficient_count;
+        const std::size_t perturbations = directions + (workspace.palc != nullptr ? 1u : 0u);
         const double relative_step = std::cbrt(std::numeric_limits<double>::epsilon());
-        for (std::size_t column_index = 0u;
-             error == PETSC_SUCCESS && column_index < workspace.state_count;
-             ++column_index) {
+        for (std::size_t j = 0u; error == PETSC_SUCCESS && j < perturbations; ++j) {
+            const bool grouped = local && j < directions;
+            const auto column_index = j < directions ? j : workspace.coefficient_count;
             if (workspace.interrupted()) {
                 workspace.failure = EvaluationFailure::cancelled;
                 write_message(workspace.failure_message.data(),
@@ -923,37 +1005,45 @@ PetscErrorCode snes_central_difference_jacobian_callback(
                 break;
             }
             const double center = base_state[column_index];
-            const double step = relative_step * std::max(1.0, std::abs(center));
-
+            const double limit = column_index < workspace.coefficient_count
+                ? step_limit[(column_index / 2u) % spins] : 0.25 * center;
+            const double step = std::min(relative_step * std::max(1.0, std::abs(center)), limit);
+            const double upper = center + step;
+            const double lower = center - step;
+            if (!(lower < center && center < upper) || !std::isfinite(upper)) {
+                workspace.failure = EvaluationFailure::chart;
+                write_message(workspace.failure_message.data(), workspace.failure_message.size(),
+                              "no representable central difference within the driven orbit chart");
+                error = PETSC_ERR_ARG_WRONGSTATE;
+                break;
+            }
             workspace.snes_state = base_state;
-            workspace.snes_state[column_index] = center + step;
-            if (!workspace.evaluate_harmonic_balance(
-                    workspace.snes_state.data(), workspace.snes_residual.data())) {
+            const auto evaluate_at = [&](double value) {
+                workspace.snes_state[column_index] = value;
+                if (grouped) return workspace.evaluate_samples(workspace.snes_state.data());
+                return workspace.evaluate_harmonic_balance(
+                    workspace.snes_state.data(), workspace.snes_residual.data());
+            };
+            const auto &values = grouped ? workspace.projected_samples : workspace.snes_residual;
+            if (!evaluate_at(upper)) {
                 error = PETSC_ERR_ARG_WRONGSTATE;
                 break;
             }
-            positive_residual = workspace.snes_residual;
-
-            workspace.snes_state[column_index] = center - step;
-            if (!workspace.evaluate_harmonic_balance(
-                    workspace.snes_state.data(), workspace.snes_residual.data())) {
+            positive_residual = values;
+            if (!evaluate_at(lower)) {
                 error = PETSC_ERR_ARG_WRONGSTATE;
                 break;
             }
-            negative_residual = workspace.snes_residual;
-
-            for (std::size_t row = 0u; row < workspace.state_count; ++row) {
-                column[row] = static_cast<PetscScalar>(
-                    (positive_residual[row] - negative_residual[row]) / (2.0 * step));
+            for (std::size_t row = 0u; row < values.size(); ++row) {
+                positive_residual[row] = (positive_residual[row] - values[row]) / (upper - lower);
             }
-            const PetscInt petsc_column = static_cast<PetscInt>(column_index);
-            error = MatSetValues(
-                jacobian, count, rows.data(), 1, &petsc_column,
-                column.data(), INSERT_VALUES);
-            if (error == PETSC_SUCCESS && preconditioner != jacobian) {
-                error = MatSetValues(
-                    preconditioner, count, rows.data(), 1, &petsc_column,
-                    column.data(), INSERT_VALUES);
+            if (!grouped) {
+                error = set_column(column_index, positive_residual);
+                continue;
+            }
+            for (std::size_t mode = 0u; mode < workspace.mode_count && error == PETSC_SUCCESS; ++mode) {
+                workspace.phase_local_column(positive_residual, rates, j, mode);
+                error = set_column(mode * directions + j, workspace.snes_residual);
             }
         }
         if (error == PETSC_SUCCESS) {
@@ -1048,8 +1138,8 @@ bool run_snes(
     if (error == PETSC_SUCCESS) {
         error = SNESSetTolerances(
             resources.snes,
-            0.1 * workspace.problem.newton_rtol,
-            0.1 * workspace.problem.newton_rtol,
+            0.0,
+            workspace.problem.newton_rtol,
             1.0e-12,
             static_cast<PetscInt>(workspace.problem.max_iterations),
             PETSC_DEFAULT);
@@ -1160,7 +1250,7 @@ bool certify_dense_full_gilbert(
         workspace.failure = EvaluationFailure::chart;
         return false;
     }
-    std::vector<double> field(m.size(), 0.0);
+    std::vector<double> field(m.size(), std::numeric_limits<double>::quiet_NaN());
     std::array<char, 512> field_error{};
     if (poll_interruption(workspace.problem)) {
         write_message(error, error_capacity, "driven orbit validation was interrupted");
@@ -1186,8 +1276,18 @@ bool certify_dense_full_gilbert(
         workspace.failure = EvaluationFailure::nonfinite;
         return false;
     }
-    double maximum_field_norm = 0.0;
-    double maximum_residual_norm = 0.0;
+    ScaledEuclideanNorm residual_norm{};
+    ScaledEuclideanNorm damping_norm{};
+    ScaledEuclideanNorm torque_norm{};
+    ScaledEuclideanNorm roundoff_norm{};
+    const double rms_speed = orbit_residual::rms_rate(
+        dm_tau, omega, workspace.normalized_weights, workspace.validation_count);
+    const double equilibrium_scale = drive_scale == 0.0
+        ? orbit_residual::rms_rate(field, workspace.problem.gamma0_m_per_a_s,
+                                    workspace.normalized_weights, workspace.validation_count)
+        : 0.0;
+    double peak = 0.0;
+    const double epsilon = std::numeric_limits<double>::epsilon();
     for (std::size_t phase = 0u; phase < workspace.validation_count; ++phase) {
         const double cosine = std::cos(phases[phase]);
         const double sine = std::sin(phases[phase]);
@@ -1217,29 +1317,104 @@ bool certify_dense_full_gilbert(
                 mag[2] * applied[0] - mag[0] * applied[2],
                 mag[0] * applied[1] - mag[1] * applied[0],
             };
-            double residual_sq = 0.0;
-            double field_sq = 0.0;
+            double residual_component[3]{};
+            double precession_component[3]{};
+            double damping_component[3]{};
+            double torque_component[3]{};
+            double roundoff_component[3]{};
             for (std::size_t component = 0u; component < 3u; ++component) {
-                const double residual = omega * derivative[component] -
-                    workspace.problem.alpha_by_spin[spin] * omega * cross_m_derivative[component] +
+                precession_component[component] = omega * derivative[component];
+                damping_component[component] = workspace.problem.alpha_by_spin[spin] *
+                    omega * cross_m_derivative[component];
+                torque_component[component] =
                     workspace.problem.gamma0_m_per_a_s * cross_m_field[component];
-                residual_sq += residual * residual;
-                field_sq += applied[component] * applied[component];
+                residual_component[component] = precession_component[component] -
+                    damping_component[component] + torque_component[component];
+
+                const std::size_t first = (component + 1u) % 3u;
+                const std::size_t second = (component + 2u) % 3u;
+                const double cross_product_error = 4.0 * epsilon *
+                    workspace.problem.gamma0_m_per_a_s *
+                    (std::abs(mag[first] * applied[second]) +
+                     std::abs(mag[second] * applied[first]));
+                const double sum_error = 4.0 * epsilon *
+                    (std::abs(precession_component[component]) +
+                     std::abs(damping_component[component]) +
+                     std::abs(torque_component[component]));
+                roundoff_component[component] = cross_product_error + sum_error;
+                if (!std::isfinite(residual_component[component]) ||
+                    !std::isfinite(precession_component[component]) ||
+                    !std::isfinite(damping_component[component]) ||
+                    !std::isfinite(torque_component[component]) ||
+                    !std::isfinite(roundoff_component[component])) {
+                    write_message(error, error_capacity,
+                        "dense Gilbert residual or its FP64 error bound is non-finite");
+                    workspace.failure = EvaluationFailure::nonfinite;
+                    return false;
+                }
             }
-            maximum_residual_norm = std::max(maximum_residual_norm, std::sqrt(residual_sq));
-            maximum_field_norm = std::max(maximum_field_norm, std::sqrt(field_sq));
+            const double local_defect = orbit_residual::magnitude(residual_component);
+            const double local_rate = std::hypot(
+                orbit_residual::magnitude(precession_component),
+                orbit_residual::magnitude(damping_component),
+                orbit_residual::magnitude(torque_component));
+            if (drive_scale == 0.0) {
+                const double local_field = workspace.problem.gamma0_m_per_a_s *
+                    orbit_residual::magnitude(applied);
+                peak = std::max({peak, orbit_residual::magnitude(derivative),
+                    orbit_residual::local_relative_defect(
+                        std::max(local_defect, local_rate), local_field, equilibrium_scale)});
+            } else {
+                peak = std::max(peak, orbit_residual::local_relative_defect(
+                    local_defect, local_rate, rms_speed,
+                    orbit_residual::magnitude(roundoff_component)));
+            }
+            const double weight = orbit_residual::sample_weight(
+                workspace.normalized_weights[spin], workspace.validation_count);
+            for (std::size_t component = 0u; component < 3u; ++component) {
+                residual_norm.add(weight * residual_component[component]);
+                damping_norm.add(weight * damping_component[component]);
+                torque_norm.add(weight * torque_component[component]);
+                roundoff_norm.add(weight * roundoff_component[component]);
+            }
         }
     }
-    const double rate_scale = std::max(
-        omega, workspace.problem.gamma0_m_per_a_s * maximum_field_norm);
-    if (!std::isfinite(rate_scale) || rate_scale <= 0.0 ||
-        !std::isfinite(maximum_residual_norm)) {
-        write_message(error, error_capacity, "dense full-vector Gilbert residual is non-finite");
+    const double denominator = std::hypot(
+        rms_speed,
+        std::hypot(damping_norm.value(), torque_norm.value()));
+    const double numerator = residual_norm.value();
+    const double roundoff_bound = roundoff_norm.value();
+    if (!std::isfinite(denominator) || !std::isfinite(numerator) ||
+        !std::isfinite(roundoff_bound) || !std::isfinite(peak)) {
+        write_message(error, error_capacity,
+            "dense full-vector Gilbert residual norm is non-finite");
         workspace.failure = EvaluationFailure::nonfinite;
         return false;
     }
-    *out_relative_residual = maximum_residual_norm / rate_scale;
-    return std::isfinite(*out_relative_residual);
+    if (drive_scale == 0.0) {
+        // Only the unpublished, zero-RF ramp seed is an equilibrium. At
+        // rest the dynamic ratio is |m x H| / |m x H| for any nonzero
+        // roundoff in the field solve. Scale by gamma |H| here and require
+        // the rates themselves to vanish, even if they cancel in the LLG.
+        // The local phase-speed maximum also bounds its weighted RMS.
+        *out_relative_residual = std::max(peak, orbit_residual::local_relative_defect(
+            std::max(numerator, denominator), equilibrium_scale, 0.0));
+        return true;
+    }
+    if (denominator <= roundoff_bound && numerator <= roundoff_bound) {
+        // A torque-free orbit can have no natural rate scale. Treat only a
+        // residual entirely covered by the FP64 arithmetic bound as exact.
+        *out_relative_residual = peak;
+        return true;
+    }
+    if (denominator == 0.0) {
+        *out_relative_residual = std::numeric_limits<double>::max();
+        return true;
+    }
+    const double relative_residual = numerator / denominator;
+    *out_relative_residual = std::isfinite(relative_residual)
+        ? std::max(relative_residual, peak) : std::numeric_limits<double>::max();
+    return true;
 }
 
 bool materialize_result(
@@ -1250,7 +1425,8 @@ bool materialize_result(
     double frequency_scale,
     DrivenOrbitResult *out,
     char *error,
-    std::size_t error_capacity)
+    std::size_t error_capacity,
+    std::optional<double> certified_seed_residual = std::nullopt)
 {
     if (coefficients.size() != workspace.coefficient_count) {
         write_message(error, error_capacity, "solved Fourier coefficient layout is invalid");
@@ -1286,22 +1462,36 @@ bool materialize_result(
     out->sampled_m_aos = std::move(m);
     out->reference_m_aos = workspace.reference;
     out->tangent_frame_xyz = workspace.tangent_frames;
-    std::copy(coefficients.begin(), coefficients.end(), workspace.snes_state.begin());
-    if (workspace.palc != nullptr) {
-        workspace.snes_state[workspace.coefficient_count] = omega / frequency_scale;
+    if (certified_seed_residual) {
+        // Both independent checks already ran on these exact, unchanged
+        // fixed-frequency coefficients before entering the corrector.
+        out->relative_gilbert_residual = *certified_seed_residual;
+    } else {
+        std::copy(coefficients.begin(), coefficients.end(), workspace.snes_state.begin());
+        if (workspace.palc != nullptr) {
+            workspace.snes_state[workspace.coefficient_count] = omega / frequency_scale;
+        }
+        if (!workspace.evaluate_harmonic_balance(
+                workspace.snes_state.data(), workspace.snes_residual.data())) {
+            write_message(error, error_capacity, workspace.failure_message.data());
+            return false;
+        }
+        if (!certify_dense_full_gilbert(
+                workspace, coefficients.data(), omega, drive_scale,
+                &out->relative_gilbert_residual, error, error_capacity)) {
+            return false;
+        }
     }
-    if (!workspace.evaluate_harmonic_balance(
-            workspace.snes_state.data(), workspace.snes_residual.data())) {
-        write_message(error, error_capacity, workspace.failure_message.data());
-        return false;
+    if (workspace.palc != nullptr) {
+        // Use the physical frequency that will be published, not the
+        // rounded scaled predictor. A duplicate point has unit step error.
+        const double frequency_delta = (omega - workspace.fixed_frequency) / frequency_scale;
+        workspace.palc_residual = std::abs(workspace.palc_plane(
+            coefficients.data(), frequency_delta)) / std::min(1.0, workspace.palc->step);
     }
     out->projected_residual = workspace.projected_residual;
-    if (!certify_dense_full_gilbert(
-            workspace, coefficients.data(), omega, drive_scale,
-            &out->relative_gilbert_residual, error, error_capacity)) {
-        return false;
-    }
     out->certified = out->projected_residual <= workspace.problem.newton_rtol &&
+        (workspace.palc == nullptr || workspace.palc_residual <= workspace.problem.newton_rtol) &&
         out->relative_gilbert_residual <= workspace.problem.llg_residual_rtol;
     return true;
 }
@@ -1384,14 +1574,39 @@ DrivenOrbitStatus solve_fixed_frequency_impl(
                                     drive_scale, nullptr, nullptr);
         std::vector<double> state = workspace.initial_coefficients_storage;
         SnesDiagnostics diagnostics{};
-        if (!run_snes(workspace, state, diagnostics, error_message, error_capacity)) {
+        std::vector<double> initial_residual(workspace.state_count, 0.0);
+        if (!workspace.evaluate_harmonic_balance(
+                state.data(), initial_residual.data())) {
+            write_message(error_message, error_capacity,
+                          workspace.failure_message.data());
+            const DrivenOrbitStatus status = status_for_failure(workspace.failure);
+            (void)error_handler.pop();
+            return status;
+        }
+        std::optional<double> certified_seed_residual;
+        if (workspace.projected_residual <= resolved.newton_rtol) {
+            double initial_llg_residual = std::numeric_limits<double>::infinity();
+            if (!certify_dense_full_gilbert(
+                    workspace, state.data(), angular_frequency_rad_s, drive_scale,
+                    &initial_llg_residual, error_message, error_capacity)) {
+                const DrivenOrbitStatus status = status_for_failure(workspace.failure);
+                (void)error_handler.pop();
+                return status;
+            }
+            if (initial_llg_residual <= resolved.llg_residual_rtol) {
+                certified_seed_residual = initial_llg_residual;
+            }
+        }
+        if (!certified_seed_residual &&
+            !run_snes(workspace, state, diagnostics, error_message, error_capacity)) {
             const DrivenOrbitStatus status = status_for_failure(workspace.failure);
             (void)error_handler.pop();
             return status;
         }
         if (!materialize_result(
                 workspace, state, angular_frequency_rad_s, drive_scale,
-                angular_frequency_rad_s, out_result, error_message, error_capacity)) {
+                angular_frequency_rad_s, out_result, error_message, error_capacity,
+                certified_seed_residual)) {
             const DrivenOrbitStatus status = status_for_failure(workspace.failure);
             (void)error_handler.pop();
             return status;
@@ -1459,7 +1674,7 @@ bool validate_anchor_pair(
     std::size_t output_count,
     double *frequency_scale,
     char *error,
-    std::size_t error_capacity) noexcept
+    std::size_t error_capacity)
 {
     if (!previous.certified || !current.certified) {
         write_message(error, error_capacity, "PALC anchors must both be independently certified driven orbits");
@@ -1488,22 +1703,47 @@ bool validate_anchor_pair(
         write_message(error, error_capacity, "PALC anchors have incompatible Fourier, phase, or RF layouts");
         return false;
     }
-    for (std::size_t index = 0u; index < 3u * problem.spin_count; ++index) {
-        if (previous.reference_m_aos[index] != problem.reference_m_aos[index] ||
-            current.reference_m_aos[index] != problem.reference_m_aos[index]) {
-            write_message(error, error_capacity, "PALC anchors use a different reference chart");
-            return false;
+    for (std::size_t spin = 0u; spin < problem.spin_count; ++spin) {
+        const double *axis = problem.reference_m_aos + 3u * spin;
+        const double length = orbit_chart::norm(axis);
+        for (std::size_t component = 0u; component < 3u; ++component) {
+            const std::size_t index = 3u * spin + component;
+            const double normalized = axis[component] / length;
+            if (previous.reference_m_aos[index] != normalized ||
+                current.reference_m_aos[index] != normalized) {
+                write_message(error, error_capacity, "PALC anchors use a different reference chart");
+                return false;
+            }
         }
     }
-    *frequency_scale = std::max({
-        previous.angular_frequency_rad_s,
-        current.angular_frequency_rad_s,
-        previous.frequency_scale_rad_s,
-        current.frequency_scale_rad_s});
-    if (!std::isfinite(*frequency_scale) || *frequency_scale <= 0.0) {
-        write_message(error, error_capacity, "PALC anchors have no positive frequency scale");
+    std::vector<double> expected_frames;
+    if (!make_tangent_frames(previous.reference_m_aos.data(), problem.spin_count, expected_frames)) {
+        write_message(error, error_capacity, "invalid reference frame on driven PALC branch");
         return false;
     }
+    for (const auto *anchor : {&previous, &current}) {
+        if (!std::isfinite(anchor->frequency_scale_rad_s) || anchor->frequency_scale_rad_s <= 0.0 ||
+            !(anchor->projected_residual >= 0.0 && anchor->projected_residual <= problem.newton_rtol) ||
+            !(anchor->relative_gilbert_residual >= 0.0 &&
+              anchor->relative_gilbert_residual <= problem.llg_residual_rtol) ||
+            anchor->tangent_frame_xyz != expected_frames) {
+            write_message(error, error_capacity, "invalid driven PALC anchor scale, residual or tangent frame");
+            return false;
+        }
+        for (std::size_t offset = 0u; offset < anchor->sampled_m_aos.size(); offset += 3u) {
+            const double *m = anchor->sampled_m_aos.data() + offset;
+            const auto spin = (offset / 3u) % problem.spin_count;
+            if (!(std::abs(orbit_chart::norm(m) - 1.0) <= 1.0e-8) ||
+                orbit_chart::reaches_antipode(m, anchor->reference_m_aos.data() + 3u * spin)) {
+                write_message(error, error_capacity, "driven PALC anchor samples leave the unit sphere or chart");
+                return false;
+            }
+        }
+    }
+    // A standalone fixed-frequency solve records its own scale. The first
+    // pair selects max(omega0,omega1), then every corrector inherits that
+    // metric. A larger frequency later on the branch must not rescale ds.
+    *frequency_scale = std::max(previous.frequency_scale_rad_s, current.frequency_scale_rad_s);
     return true;
 }
 
@@ -1606,6 +1846,14 @@ DrivenOrbitStatus correct_driven_orbit_palc_impl(
         plane.anchor_frequency_scaled = current_anchor.angular_frequency_rad_s / frequency_scale;
         plane.tangent_frequency_scaled = tangent_frequency;
         plane.step = arclength_step;
+        const double predictor_frequency_scaled = plane.anchor_frequency_scaled +
+            arclength_step * plane.tangent_frequency_scaled;
+        const double predictor_frequency = predictor_frequency_scaled * frequency_scale;
+        if (!(predictor_frequency > 0.0) || !std::isfinite(predictor_frequency)) {
+            write_message(error_message, error_capacity,
+                "PALC predictor requires a positive finite frequency");
+            return DrivenOrbitStatus::nonlinear_solve_failed;
+        }
 
         std::unique_lock<std::mutex> process_lock(
             fullmag::fem::runtime::petsc_slepc_process_mutex());
@@ -1626,8 +1874,7 @@ DrivenOrbitStatus correct_driven_orbit_palc_impl(
         for (std::size_t index = 0u; index < coefficient_count; ++index) {
             state[index] += arclength_step * tangent_coefficients[index];
         }
-        state[coefficient_count] = plane.anchor_frequency_scaled +
-            arclength_step * plane.tangent_frequency_scaled;
+        state[coefficient_count] = predictor_frequency_scaled;
         SnesDiagnostics diagnostics{};
         if (!run_snes(workspace, state, diagnostics, error_message, error_capacity)) {
             const DrivenOrbitStatus status = status_for_failure(workspace.failure);
@@ -1653,9 +1900,9 @@ DrivenOrbitStatus correct_driven_orbit_palc_impl(
                 "PETSc error-handler cleanup failed; process is quarantined");
             return DrivenOrbitStatus::nonlinear_solve_failed;
         }
-        if (workspace.palc_residual > resolved.newton_rtol) {
+        if (!(workspace.palc_residual <= resolved.newton_rtol)) {
             write_tolerance_message(error_message, error_capacity,
-                "PALC hyperplane residual %.6e exceeds Newton tolerance %.6e",
+                "scaled PALC step error %.6e exceeds Newton tolerance %.6e",
                 workspace.palc_residual, resolved.newton_rtol);
             return DrivenOrbitStatus::residual_rejected;
         }
@@ -2005,6 +2252,12 @@ DrivenOrbitBranchResult continue_driven_orbit_branch(
                     "branch cancelled between PALC steps; the last published point remains certified");
                 return result;
             }
+            const double candidate_arclength = current_arclength + arc_step;
+            if (!(candidate_arclength > current_arclength) || !std::isfinite(candidate_arclength)) {
+                result.status = DrivenOrbitBranchStatus::incomplete;
+                set_branch_message(result, "PALC step cannot advance the cumulative arclength in FP64");
+                return result;
+            }
             DrivenOrbitResult candidate{};
             solver_error.fill('\0');
             solver_status = correct_driven_orbit_palc(
@@ -2013,7 +2266,6 @@ DrivenOrbitBranchResult continue_driven_orbit_branch(
             result.last_solver_status = solver_status;
             if (solver_status == DrivenOrbitStatus::success && candidate.certified) {
                 const std::size_t candidate_index = result.accepted_point_count;
-                const double candidate_arclength = current_arclength + arc_step;
                 const double previous_delta = current_frequency - older_frequency;
                 const double candidate_delta = candidate.angular_frequency_rad_s - current_frequency;
                 DrivenOrbitBranchPoint point{};
@@ -2023,7 +2275,7 @@ DrivenOrbitBranchResult continue_driven_orbit_branch(
                 point.cumulative_arclength = candidate_arclength;
                 point.frequency_direction = frequency_direction(candidate_delta);
                 point.caller_may_complete = true;
-                if (previous_delta * candidate_delta < 0.0) {
+                if (frequency_direction(previous_delta) * point.frequency_direction < 0) {
                     DrivenOrbitFrequencyFoldBracket fold{};
                     fold.kind = previous_delta < 0.0
                         ? DrivenOrbitFoldKind::local_minimum
@@ -2078,8 +2330,8 @@ DrivenOrbitBranchResult continue_driven_orbit_branch(
                 set_branch_solver_message(result, solver_status, solver_error.data());
                 return result;
             }
-            const double reduced_step = arc_step * 0.5;
-            if (reduced_step < policy.min_arc_step) {
+            const double reduced_step = std::max(policy.min_arc_step, arc_step * 0.5);
+            if (!(reduced_step < arc_step)) {
                 result.status = DrivenOrbitBranchStatus::incomplete;
                 set_branch_solver_message(result, solver_status, solver_error.data());
                 return result;

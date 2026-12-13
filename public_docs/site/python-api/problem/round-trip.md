@@ -11,13 +11,17 @@ owner: fullmag-public-docs
 
 (python-api-problem-round-trip-problem-statement)=
 ## Contract
-Round trip covers authoring-to-IR lowering (`Problem.to_ir(...)`) and runtime descriptor
-normalization (`RuntimeSelection.resolved(...)`, `RuntimeSelection.to_runtime_metadata()`) that keep
-the Python authoring surface, canonical `ProblemIR`, and Control Room script exports consistent.
+
+To check an exported study, compare its `Problem.to_ir(...)` output with
+the original. Check the stage order, initial state and output requests as
+well as the material and mesh settings.
 
 (python-api-problem-round-trip-governing-equations)=
 ## Governing equations
-This page introduces no governing equation.
+
+A round trip should preserve the equations, units and boundary conditions.
+For example, an applied flux density in tesla must remain a flux density
+when you reload the model.
 
 (python-api-problem-round-trip-symbols-and-si-units)=
 ## Symbols and SI units
@@ -57,7 +61,7 @@ time, and unsupported lane combinations fail closed at planning.
 | `RuntimeSelection.resolved(*, backend=None, mode=None, precision=None)` | Return a validated `RuntimeSelection` copy with explicit overrides applied |
 | `RuntimeSelection.to_runtime_metadata()` | Serialize the runtime selection (including `fdm_precision_policy` and `parallel_execution`) into provenance metadata |
 
-### Complete stage-first context
+### Example
 
 Round trip starts from the study scenario; the builder lowers it to `Problem` and then to `ProblemIR`.
 
@@ -99,11 +103,12 @@ provided.
 (python-api-problem-round-trip-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-Requested intent is the value authored by Python and preserved in `ProblemIR`; resolved execution is the planner or realization result. Validation errors identify the violated domain rule, and unsupported combinations are rejected explicitly rather than silently substituted.
-
-Requested and resolved descriptors remain distinct. An FDM selection with FEM-only policy such as
-`pbc.demag="periodic_airbox_k0"` or an inconsistent `fdm_precision_policy` vs `execution_precision`
-fails lowering immediately rather than being silently converted.
+| Check | What to look for |
+|---|---|
+| Requested intent | Compare the exported script with the original settings, including automatic choices. |
+| Resolved execution | Compare the plans separately. Automatic device selection can depend on the machine. |
+| Validation errors | A conflict between `fdm_precision_policy` and `execution_precision` stops conversion. |
+| Unsupported combinations | An FDM model cannot use the FEM setting `pbc.demag="periodic_airbox_k0"`. |
 
 (python-api-problem-round-trip-discrete-realization)=
 ## Discrete realization
@@ -133,7 +138,7 @@ script contract.
 
 (python-api-problem-round-trip-scientific-bibliography)=
 ## Scientific bibliography
-No physical model is introduced.
+See {doc}`../../physics/interactions/index` for the equations and references behind each term.
 
 ## Control Room support
 

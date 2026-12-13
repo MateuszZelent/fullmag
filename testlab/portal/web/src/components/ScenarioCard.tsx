@@ -8,7 +8,9 @@ import {
   FilePlus2,
   FlaskConical,
   FolderGit2,
-  GitBranch,
+  Ellipsis,
+  ChevronDown,
+  type LucideIcon,
   GitCommitHorizontal,
   History,
   ListChecks,
@@ -19,13 +21,12 @@ import {
   SlidersHorizontal,
   Trash2,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 
 import type {
   CampaignDagNodeRecord,
   ComparisonCampaignRecord,
   EnvironmentRecord,
-  LabRunRecord,
   ProvisionerCheckoutInfo,
   RunnerNodeRecord,
   ScenarioAssertion,
@@ -33,6 +34,7 @@ import type {
   ScenarioVersionDiffRecord,
   ScenarioVersionRecord,
 } from "@testlab/contracts";
+import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { testlabApi, type RemoteStatusResponse } from "../api/client";
 import type { StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
 import {
@@ -42,7 +44,9 @@ import {
 } from "../model/studyStudioModel";
 import {
   evidenceTierLabel,
-  isValidCommitSha,
+  formatCompactRevisionLabel,
+  qualificationLabel,
+  targetRevisionIssue,
   laneLabel,
   productAreaLabel,
   purposeLabel,
@@ -50,15 +54,18 @@ import {
   type TargetRevisionSelection,
 } from "../model/v2Helpers";
 import { isPhysicalSolverStudy } from "../model/v3Helpers";
-import { CheckoutHistoryTab } from "./CheckoutHistoryTab";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { ConvergenceChartsView } from "./ConvergenceChartsView";
+import type { StudyRuns } from "./StudyRunPages";
 import { FreshnessBadge } from "./FreshnessBadge";
-import { ScenarioHistoryTab } from "./ScenarioHistoryTab";
-import { StudyDefinitionTab } from "./StudyDefinitionTab";
-import { StudyVariantsCampaignTab } from "./StudyVariantsCampaignTab";
-import { SweepDagGraph } from "./SweepDagGraph";
 import { TargetRevisionBar } from "./TargetRevisionBar";
+
+const CheckoutHistoryTab = lazy(() => import("./CheckoutHistoryTab").then(m => ({ default: m.CheckoutHistoryTab })));
+const ScenarioHistoryTab = lazy(() => import("./ScenarioHistoryTab").then(m => ({ default: m.ScenarioHistoryTab })));
+const ConvergenceChartsView = lazy(() => import("./ConvergenceChartsView").then(m => ({ default: m.ConvergenceChartsView })));
+const StudyDefinitionTab = lazy(() => import("./StudyDefinitionTab").then(m => ({ default: m.StudyDefinitionTab })));
+const StudyVariantsCampaignTab = lazy(() => import("./StudyVariantsCampaignTab").then(m => ({ default: m.StudyVariantsCampaignTab })));
+const SweepDagGraph = lazy(() => import("./SweepDagGraph").then(m => ({ default: m.SweepDagGraph })));
+const FullmagCodeEditor = lazy(() => import("./FullmagCodeEditor").then(m => ({ default: m.FullmagCodeEditor })));
 
 export type ScenarioCardSubTab =
   | "definition"
@@ -80,8 +87,8 @@ export interface ScenarioCardProps {
   readonly onSelectVersion: (versionId: string) => void;
   readonly onEditAsNewVersion: () => void;
   readonly onEnqueueRun: (versionId: string) => void;
-  readonly onRepeatCommit: (commitSha: string, versionId?: string) => void;
-  readonly onRunCurrentBranch: (versionId?: string) => void;
+  readonly onRepeatRun: (runId: string) => void;
+  readonly onRunCurrentBranch: (versionId: string) => void;
   readonly onOpenRun: (labRunId: string) => void;
   readonly onVerifyVersion?: (versionId: string) => void;
   readonly onActivateVersion?: (versionId: string, criteriaApproved: boolean) => void;
@@ -89,6 +96,13 @@ export interface ScenarioCardProps {
   readonly onDeleteScenario?: (scenarioId: string) => void;
   readonly onOpenYamlTab: () => void;
   readonly onOpenRevisionInspector?: () => void;
+  readonly onDirtyChange: (dirty: boolean) => void;
+  readonly onBusyChange: (busy: boolean) => void;
+  readonly onPlanDirtyChange: (dirty: boolean) => void;
+  readonly onPlanBusyChange: (busy: boolean) => void;
+  readonly planDirty: boolean;
+  readonly planBusy: boolean;
+  readonly definitionBusy: boolean;
   readonly onLiveDraftChange?: (draft: StudyLiveScriptDraft | null) => void;
   readonly onOracleStatusChange?: (status: "ready" | "running" | "missing" | null) => void;
   readonly campaigns: readonly ComparisonCampaignRecord[];
@@ -99,12 +113,12 @@ export interface ScenarioCardProps {
   readonly queueing: boolean;
   readonly historyRefreshNonce?: number;
   readonly campaignRefreshNonce?: number;
-  readonly recentRuns?: readonly LabRunRecord[];
+  readonly studyRuns: StudyRuns;
   readonly selectedCampaignId?: string | null;
   readonly onSelectCampaignId?: (campaignId: string | null) => void;
   readonly onCampaignCreated?: (campaign: ComparisonCampaignRecord) => void;
   readonly onScenarioUpdated?: (updated: ScenarioDetailRecord, newVersionId: string) => void;
-  readonly onRerunCampaignOnCommit?: (commitSha: string) => void;
+  readonly onRerunCampaignOnCommit: (commitSha: string) => void;
   readonly targetRevision: TargetRevisionSelection;
   readonly onChangeTargetRevision: (next: TargetRevisionSelection) => void;
   readonly remoteStatus: RemoteStatusResponse | null;
@@ -121,36 +135,6 @@ export interface ScenarioCardProps {
 
 const NOOP_SELECT_CAMPAIGN = (_campaignId: string | null): void => {};
 
-function qualificationLabel(status: ScenarioVersionRecord["qualification_status"]): string {
-  switch (status) {
-    case "qualified":
-      return "Zakwalifikowana";
-    case "pending_verification":
-      return "Do weryfikacji";
-    case "rejected":
-      return "Odrzucona";
-    default:
-      return "Szkic";
-  }
-}
-
-function formatCompactRevisionLabel(
-  rev: TargetRevisionSelection,
-  remoteStatus: RemoteStatusResponse | null,
-): string {
-  if (rev.kind === "latest_remote_master") {
-    const sha = remoteStatus?.master?.commit_sha?.slice(0, 7);
-    return sha ? `origin/master@${sha}` : "origin/master";
-  }
-  if (rev.kind === "branch") {
-    return rev.refName || "master";
-  }
-  if (rev.kind === "commit_sha") {
-    return rev.commitSha ? `SHA ${rev.commitSha.slice(0, 8)}` : "SHA (brak)";
-  }
-  return rev.checkoutId ? `Worktree: ${rev.checkoutId}` : "Worktree";
-}
-
 function summarizeAssertion(a: ScenarioAssertion): string {
   switch (a.kind) {
     case "ui.visible":
@@ -162,7 +146,7 @@ function summarizeAssertion(a: ScenarioAssertion): string {
     case "solver.completed":
       return `Wymagane potwierdzenie wykonania solvera${a.expected_profile ? ` (${a.expected_profile})` : ""}`;
     case "numeric.close":
-      return `${a.actual.artifact}:${a.actual.field} vs ${a.reference.field} [${a.unit}] (atol=${a.atol}, rtol=${a.rtol})`;
+      return `${a.actual.artifact}:${a.actual.field} vs ${a.expected_value ?? a.reference.field} [${a.unit}] (atol=${a.atol}, rtol=${a.rtol})`;
     case "parity.close":
       return `${a.actual.artifact}:${a.actual.field} vs ${a.baseline.source}:${a.baseline.field} [${a.unit}] (atol=${a.atol}, rtol=${a.rtol})`;
     case "series.close":
@@ -183,12 +167,15 @@ function summarizeAssertion(a: ScenarioAssertion): string {
 }
 
 export function ScenarioCard(props: ScenarioCardProps) {
+  const readOnly = usePortalReadOnly();
   const { scenario } = props;
   const version: ScenarioVersionRecord =
     scenario.versions.find((v) => v.version_id === props.selectedVersionId) ??
     scenario.latest_version;
   const [copiedYaml, setCopiedYaml] = useState(false);
   const [oracleRefresh, setOracleRefresh] = useState<{ versionId: string; sequence: number } | null>(null);
+  const [diffAttempt, setDiffAttempt] = useState(0);
+  const [diffError, setDiffError] = useState<string | null>(null);
   const [showDiff, setShowDiff] = useState(false);
   const [diff, setDiff] = useState<ScenarioVersionDiffRecord | null>(null);
   const [criteriaApproved, setCriteriaApproved] = useState(false);
@@ -202,6 +189,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
 
   useEffect(() => {
     setDiff(null);
+    setDiffError(null);
     setCriteriaApproved(false);
     if (!showDiff) return;
     let cancelled = false;
@@ -210,31 +198,16 @@ export function ScenarioCard(props: ScenarioCardProps) {
       .then((res) => {
         if (!cancelled) setDiff(res);
       })
-      .catch(() => {
-        if (!cancelled) setDiff(null);
+      .catch(error => {
+        if (!cancelled) setDiffError("Nie udało się porównać wersji. " + (error instanceof Error ? error.message : ""));
       });
     return () => {
       cancelled = true;
     };
-  }, [showDiff, version.version_id]);
+  }, [showDiff, version.version_id, diffAttempt]);
 
   const isPhysical = isPhysicalSolverStudy(scenario);
-  const effectiveSubTab: ScenarioCardSubTab = isPhysical
-    ? props.activeSubTab === "definition" ||
-      props.activeSubTab === "variants" ||
-      props.activeSubTab === "dag" ||
-      props.activeSubTab === "results" ||
-      props.activeSubTab === "history"
-      ? props.activeSubTab
-      : props.activeSubTab === "assertions" || props.activeSubTab === "yaml"
-        ? "definition"
-        : "definition"
-    : props.activeSubTab === "dag" ||
-        props.activeSubTab === "results" ||
-        props.activeSubTab === "variants"
-      ? "overview"
-      : props.activeSubTab;
-
+  const effectiveSubTab = props.activeSubTab;
   const isActiveVersion = scenario.active_version_id === version.version_id;
   const hasMx3InStudy =
     version.source_kind === "mx3" ||
@@ -249,9 +222,8 @@ export function ScenarioCard(props: ScenarioCardProps) {
         v.version_id !== scenario.active_version_id && v.qualification_status === "qualified",
     );
 
-  const shaBlocked =
-    props.targetRevision.kind === "commit_sha" &&
-    !isValidCommitSha(props.targetRevision.commitSha);
+  const targetIssue = targetRevisionIssue(props.targetRevision, props.checkouts ?? []);
+  const targetLabel = formatCompactRevisionLabel(props.targetRevision, props.remoteStatus?.master?.commit_sha);
 
   const showLaneSelector =
     scenario.mode === "solver_headless" &&
@@ -291,10 +263,11 @@ export function ScenarioCard(props: ScenarioCardProps) {
   const handleCopyYaml = async () => {
     try {
       await navigator.clipboard.writeText(version.manifest_yaml);
+      setCopyError(false);
       setCopiedYaml(true);
       setTimeout(() => setCopiedYaml(false), 1800);
     } catch {
-      // Clipboard API may be unavailable in non-secure contexts.
+      setCopyError(true);
     }
   };
 
@@ -302,492 +275,182 @@ export function ScenarioCard(props: ScenarioCardProps) {
     ? studyFocusToDefinitionSection(activeFocus)
     : "all";
 
+  type Tab = { key: ScenarioCardSubTab | "criteria" | "oracle"; label: string; icon: LucideIcon; focus?: StudyNodeFocus };
+  const criteriaDraft = liveScriptDraft?.versionId === version.version_id && liveScriptDraft.assertionsDirty
+    ? liveScriptDraft.assertionRows : null;
+  const criterionCount = criteriaDraft?.length ?? version.manifest.assertions.length;
+  const tabs: Tab[] = isPhysical ? [
+    { key: "definition", label: "Skrypty", icon: FileCode2 },
+    ...(hasMx3InStudy ? [{ key: "oracle", label: "Wzorzec", icon: FlaskConical, focus: { kind: "oracle" } } as const] : []),
+    { key: "criteria", label: `Kryteria (${criterionCount})`, icon: ListChecks, focus: { kind: "criteria" } },
+    { key: "variants", label: "Warianty", icon: SlidersHorizontal },
+    { key: "dag", label: "Graf", icon: Network },
+    { key: "results", label: "Wyniki", icon: Activity },
+    { key: "history", label: "Historia", icon: History },
+    { key: "yaml", label: "YAML", icon: FileCode2 },
+  ] : [
+    { key: "overview", label: "Przegląd", icon: FolderGit2 },
+    { key: "definition", label: scenario.mode === "ui" ? "Skrypt testu" : "Skrypty", icon: FileCode2 },
+    { key: "assertions", label: "Kroki i asercje", icon: ListChecks },
+    { key: "history", label: "Historia", icon: History },
+    { key: "yaml", label: "YAML", icon: FileCode2 },
+  ];
+  const activeKey = effectiveSubTab === "definition" && isPhysical &&
+    (definitionSectionMode === "criteria" || (definitionSectionMode === "oracle" && hasMx3InStudy))
+    ? definitionSectionMode : effectiveSubTab;
+  const contentTab = readOnly && activeKey === "criteria" && !criteriaDraft ? "assertions" : effectiveSubTab;
+  const tabId = useId();
+  const tabsRef = useRef<HTMLDivElement>(null);
+  const [disclosure, setDisclosure] = useState<"target" | "manage" | null>(null);
+  const [confirmAction, setConfirmAction] = useState<"activate" | "rollback" | "verify" | null>(null);
+  const [copyError, setCopyError] = useState(false);
+  const changed = Boolean(liveScriptDraft?.dirty || props.planDirty);
+  useEffect(() => {
+    const strip = tabsRef.current;
+    const active = strip?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!active || !strip) return;
+    const bounds = strip.getBoundingClientRect();
+    const item = active.getBoundingClientRect();
+    if (item.left < bounds.left) strip.scrollLeft -= bounds.left - item.left + 6;
+    if (item.right > bounds.right) strip.scrollLeft += item.right - bounds.right + 6;
+  }, [activeKey]);
+
   return (
-    <div
-      className="tl-study-stage"
-      data-testid="scenario-card"
-      data-scenario-id={scenario.scenario_id}
-    >
-      {isPhysical ? (
-        /* Sleek Single-Band Study Studio Header (TargetRevisionBar lives in Right Inspector!) */
-        <div className="tl-studio-header" data-testid="physical-study-header">
-          <div className="tl-studio-header__row">
-            <div className="tl-studio-header__identity">
-              <span className="tl-pill tl-pill--solver tl-pill--mono">
-                {hasMx3InStudy ? "MuMax3 (.mx3)" : "Python Fullmag"}
-              </span>
-              <h2 className="tl-studio-header__title" title={version.manifest.title}>
-                {version.manifest.title}
-              </h2>
-              <select
-                className="tl-select tl-input--mono tl-studio-header__ver"
-                aria-label="Wybierz wersję badania"
-                data-testid="scenario-card-version"
-                value={version.version_id}
-                onChange={(e) => props.onSelectVersion(e.target.value)}
-              >
-                {scenario.versions.map((v) => (
-                  <option key={v.version_id} value={v.version_id}>
-                    v{v.version_number}
-                    {scenario.active_version_id === v.version_id ? " · Aktywna" : ""}
-                  </option>
-                ))}
-              </select>
-              <span
-                className={`tl-pill ${
-                  version.qualification_status === "qualified"
-                    ? "tl-pill--ok"
-                    : version.qualification_status === "rejected"
-                      ? "tl-pill--danger"
-                      : version.qualification_status === "pending_verification"
-                        ? "tl-pill--warn"
-                        : ""
-                }`}
-                data-testid="scenario-qualification-badge"
-              >
-                {qualificationLabel(version.qualification_status)}
-              </span>
-              {isActiveVersion ? (
-                <span className="tl-pill tl-pill--ok" data-testid="scenario-active-badge">
-                  Aktywna
-                </span>
-              ) : null}
-            </div>
-
-            <div className="tl-studio-header__actions">
-              <button
-                type="button"
-                className="tl-revision-chip"
-                title="Zmień cel rewizji (origin/master, gałąź, SHA lub worktree) w Prawym Inspektorze"
-                onClick={() => props.onOpenRevisionInspector?.()}
-                data-testid="study-header-revision-chip"
-              >
-                <GitCommitHorizontal size={12} aria-hidden="true" />
-                <span className="tl-mono">
-                  {formatCompactRevisionLabel(props.targetRevision, props.remoteStatus)}
-                </span>
-                {props.targetRevision.forceRerun ? (
-                  <span className="tl-pill tl-pill--warn" style={{ height: 16, fontSize: 9.5 }}>
-                    bez cache
-                  </span>
-                ) : null}
+    <div className="tl-study-stage" data-testid="scenario-card" data-scenario-id={scenario.scenario_id}>
+      <header className="tl-studio-header" data-testid={isPhysical ? "physical-study-header" : "scenario-header"}>
+        <div className="tl-studio-top">
+          <h1>{version.manifest.title}</h1>
+          <div className="tl-studio-top__actions">
+            {!readOnly && !isPhysical && (
+              <button type="button" className="fm-button fm-button--secondary" onClick={props.onEditAsNewVersion}
+                data-testid="card-new-version-btn"><FilePlus2 size={16} aria-hidden="true" /> Nowa wersja</button>
+            )}
+            {!readOnly && !(isPhysical && effectiveSubTab === "variants") && (
+              <button type="button" className="fm-button fm-button--primary"
+                aria-label={isPhysical ? "Uruchom badanie – skonfiguruj warianty" : "Uruchom test"}
+                disabled={props.queueing || (!isPhysical && (Boolean(targetIssue) || changed))}
+                onClick={() => isPhysical ? handleSelectFocus({ kind: "variants" }) : props.onEnqueueRun(version.version_id)}
+                data-testid="card-enqueue-run-btn">
+                <Play size={15} aria-hidden="true" /> {props.queueing ? "Kolejkowanie…" : "Uruchom"}
               </button>
-
-              <button
-                type="button"
-                className="fm-button fm-button--ghost"
-                style={{ minHeight: 26, paddingInline: 8, fontSize: 11.5 }}
-                onClick={() => setShowDiff((prev) => !prev)}
-                data-testid="card-toggle-diff-btn"
-              >
-                <FileDiff size={12} aria-hidden="true" />
-                <span>{showDiff ? "Ukryj Diff" : "Diff"}</span>
-              </button>
-              <button
-                type="button"
-                className="fm-button fm-button--ghost"
-                style={{ minHeight: 26, paddingInline: 8, fontSize: 11.5 }}
-                onClick={props.onOpenYamlTab}
-              >
-                <FileCode2 size={12} aria-hidden="true" />
-                <span>YAML</span>
-              </button>
-              {props.onActivateVersion &&
-              version.qualification_status === "qualified" &&
-              !isActiveVersion ? (
-                <button
-                  type="button"
-                  className="fm-button fm-button--primary"
-                  style={{ minHeight: 26, paddingInline: 10, fontSize: 11.5 }}
-                  disabled={props.queueing}
-                  onClick={() => props.onActivateVersion?.(version.version_id, criteriaApproved)}
-                  data-testid="card-activate-version-btn"
-                >
-                  <CheckCircle2 size={12} aria-hidden="true" />
-                  <span>Aktywuj</span>
-                </button>
-              ) : null}
-              {props.onRollbackVersion && canRollback ? (
-                <button
-                  type="button"
-                  className="fm-button fm-button--ghost"
-                  style={{ minHeight: 26, paddingInline: 8, fontSize: 11.5 }}
-                  disabled={props.queueing}
-                  onClick={() => props.onRollbackVersion?.()}
-                  data-testid="card-rollback-version-btn"
-                >
-                  <RotateCcw size={12} aria-hidden="true" />
-                  <span>Cofnij</span>
-                </button>
-              ) : null}
-              {props.onDeleteScenario ? (
-                <button
-                  type="button"
-                  className="fm-button fm-button--ghost"
-                  style={{ minHeight: 26, paddingInline: 8, fontSize: 11.5, color: "var(--fm-danger-text, #ef4444)" }}
-                  disabled={props.queueing}
-                  title="Usuń badanie i jego historię uruchomień"
-                  data-testid="card-delete-scenario-btn"
-                  onClick={() => setDeleteConfirmOpen(true)}
-                >
-                  <Trash2 size={12} aria-hidden="true" />
-                  <span>Usuń</span>
-                </button>
-              ) : null}
-            </div>
-          </div>
-
-          {scenario.freshness &&
-          (scenario.freshness.status === "needs_rerun" ||
-            scenario.freshness.status === "stale_unrelated") ? (
-            <div style={{ marginTop: 6 }}>
-              <FreshnessBadge
-                freshness={scenario.freshness}
-                variant="banner"
-                busy={props.queueing}
-                onRerunCurrentHead={() => handleSelectFocus({ kind: "variants" })}
-              />
-            </div>
-          ) : null}
-
-          {/* Slim Study Quick-Strip (synchronized with Left Study Tree; smooth scroll fade on narrow containers) */}
-          <div
-            className="tl-subtabs-bar tl-subtabs-bar--slim"
-            role="tablist"
-            aria-label="Sekcje robocze badania"
-          >
-            <button
-              type="button"
-              role="tab"
-              className="tl-center-tab"
-              aria-selected={
-                effectiveSubTab === "definition" && definitionSectionMode === "scripts"
-              }
-              onClick={() =>
-                handleSelectFocus(hasMx3InStudy ? { kind: "source_mx3" } : { kind: "script_base" })
-              }
-              data-testid="scenario-subtab-definition"
-            >
-              <FileCode2 size={13} aria-hidden="true" />
-              <span>Skrypty</span>
-            </button>
-            {hasMx3InStudy ? (
-              <button
-                type="button"
-                role="tab"
-                className="tl-center-tab"
-                aria-selected={
-                  effectiveSubTab === "definition" && definitionSectionMode === "oracle"
-                }
-                onClick={() => handleSelectFocus({ kind: "oracle" })}
-                data-testid="scenario-subtab-oracle"
-              >
-                <FlaskConical size={13} aria-hidden="true" />
-                <span>MuMax3</span>
-              </button>
-            ) : null}
-            <button
-              type="button"
-              role="tab"
-              className="tl-center-tab"
-              aria-selected={
-                effectiveSubTab === "definition" && definitionSectionMode === "criteria"
-              }
-              onClick={() => handleSelectFocus({ kind: "criteria" })}
-              data-testid="scenario-subtab-criteria"
-            >
-              <ListChecks size={13} aria-hidden="true" />
-              <span>
-                Kryteria (
-                {liveScriptDraft?.versionId === version.version_id
-                  ? liveScriptDraft.assertionRows.length
-                  : version.manifest.assertions.length}
-                )
-              </span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="tl-center-tab"
-              aria-selected={effectiveSubTab === "variants"}
-              onClick={() => handleSelectFocus({ kind: "variants" })}
-              data-testid="scenario-subtab-variants"
-            >
-              <SlidersHorizontal size={13} aria-hidden="true" />
-              <span>Warianty</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="tl-center-tab"
-              aria-selected={effectiveSubTab === "dag"}
-              onClick={() => handleSelectFocus({ kind: "dag", nodeId: null })}
-              data-testid="scenario-subtab-dag"
-            >
-              <Network size={13} aria-hidden="true" />
-              <span>Graf</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="tl-center-tab"
-              aria-selected={effectiveSubTab === "results"}
-              onClick={() => handleSelectFocus({ kind: "results", subView: "trajectories" })}
-              data-testid="scenario-subtab-results"
-            >
-              <Activity size={13} aria-hidden="true" />
-              <span>Wyniki</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="tl-center-tab"
-              aria-selected={effectiveSubTab === "history"}
-              onClick={() => handleSelectFocus({ kind: "history" })}
-              data-testid="scenario-subtab-history"
-            >
-              <GitBranch size={13} aria-hidden="true" />
-              <span>Historia</span>
+            )}
+            <button type="button" className="fm-button fm-button--secondary"
+              aria-expanded={disclosure === "manage"} aria-controls={tabId + "-manage"}
+              aria-label="Działania na wersji" title="Działania na wersji"
+              onClick={() => setDisclosure(old => old === "manage" ? null : "manage")}>
+              <Ellipsis size={18} aria-hidden="true" />
             </button>
           </div>
         </div>
-      ) : (
-        <div className="tl-surface-card">
-          <div className="tl-surface-card__header">
-            <div style={{ minWidth: 0 }}>
-              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                <span
-                  className={`tl-pill ${
-                    scenario.mode === "solver_headless" ? "tl-pill--solver" : "tl-pill--ui"
-                  }`}
-                >
-                  {testLevelLabel(version.test_level ?? scenario.test_level)}
-                </span>
-                <span className="tl-pill">
-                  {productAreaLabel(version.product_area ?? scenario.product_area)}
-                </span>
-                {(version.purposes ?? scenario.purposes ?? []).map((p) => (
-                  <span key={p} className="tl-pill">
-                    {purposeLabel(p)}
-                  </span>
-                ))}
-                {version.requested_lane ? (
-                  <span className="tl-pill tl-pill--solver tl-pill--mono">
-                    {laneLabel(version.requested_lane)}
-                  </span>
-                ) : null}
-                <span className="tl-pill tl-pill--mono" data-testid="scenario-card-version">
-                  {version.version_id}
-                </span>
-                <span
-                  className={`tl-pill ${
-                    version.qualification_status === "qualified"
-                      ? "tl-pill--ok"
-                      : version.qualification_status === "rejected"
-                        ? "tl-pill--danger"
-                        : version.qualification_status === "pending_verification"
-                          ? "tl-pill--warn"
-                          : ""
-                  }`}
-                  data-testid="scenario-qualification-badge"
-                >
-                  {qualificationLabel(version.qualification_status)}
-                </span>
-                {isActiveVersion ? (
-                  <span className="tl-pill tl-pill--ok" data-testid="scenario-active-badge">
-                    Aktywna
-                  </span>
-                ) : null}
-              </div>
 
-              <h2 className="tl-surface-card__title" style={{ marginTop: 8 }}>
-                {version.manifest.title}
-              </h2>
-              <p className="tl-surface-card__subtitle">{version.goal}</p>
-            </div>
-
-            <FreshnessBadge
-              freshness={scenario.freshness}
-              variant="banner"
-              busy={props.queueing}
-              onRerunCurrentHead={() => props.onRunCurrentBranch(version.version_id)}
+        <div className="tl-study-meta">
+          <select className="tl-select" aria-label="Wybierz wersję scenariusza" value={version.version_id}
+            onChange={event => props.onSelectVersion(event.target.value)} data-testid="scenario-card-version">
+            {scenario.versions.map(v => (
+              <option key={v.version_id} value={v.version_id}>
+                v{v.version_number} {scenario.active_version_id === v.version_id ? " · aktywna" : ""}
+              </option>
+            ))}
+          </select>
+          {readOnly ? <span className="tl-pill tl-pill--mono">{targetLabel}</span> : (
+            <button type="button" className="fm-button fm-button--ghost tl-study-target"
+              aria-expanded={disclosure === "target"} aria-controls={tabId + "-target"}
+              onClick={() => setDisclosure(old => old === "target" ? null : "target")}
+              data-testid="study-header-revision-chip">
+              <GitCommitHorizontal size={16} aria-hidden="true" />
+              <span>Cel · {targetIssue ? "Sprawdź ustawienia" : targetLabel}
+                {props.targetRevision.forceRerun ? " · bez pamięci podręcznej" : ""}</span>
+              <ChevronDown size={14} aria-hidden="true" />
+            </button>
+          )}
+          <span data-testid="scenario-qualification-badge" className={`tl-pill ${
+            version.qualification_status === "qualified" ? "tl-pill--ok" :
+              version.qualification_status === "rejected" ? "tl-pill--danger" : ""
+          }`}>{qualificationLabel(version.qualification_status)}</span>
+          {isActiveVersion && <span className="tl-sr-only" data-testid="scenario-active-badge">Aktywna</span>}
+          <FreshnessBadge freshness={scenario.freshness} />
+          {changed && <span className="tl-edited" role="status">Niezapisane zmiany</span>}
+        </div>
+        <div id={tabId + "-target"} hidden={disclosure !== "target"} className="tl-study-control">
+          {!readOnly && disclosure === "target" && (
+            <TargetRevisionBar
+              value={props.targetRevision} onChange={props.onChangeTargetRevision} remoteStatus={props.remoteStatus}
+              syncingRemote={props.syncingRemote} onSyncRemote={props.onSyncRemote} nodes={props.nodes}
+              checkouts={props.checkouts ?? []} environments={props.environments}
+              selectedEnvironmentId={props.selectedEnvironmentId} onSelectEnvironment={props.onSelectEnvironment}
+              filterMode={scenario.mode} showLaneSelector={showLaneSelector} provisionMode={props.provisionMode}
+              onSelectProvisionMode={props.onSelectProvisionMode} hideExecutionControls={isPhysical} compact
             />
-
-            <div className="tl-card-toolbar">
-              <TargetRevisionBar
-                value={props.targetRevision}
-                onChange={props.onChangeTargetRevision}
-                remoteStatus={props.remoteStatus}
-                syncingRemote={props.syncingRemote}
-                onSyncRemote={props.onSyncRemote}
-                nodes={props.nodes}
-                checkouts={props.checkouts ?? []}
-                environments={props.environments}
-                selectedEnvironmentId={props.selectedEnvironmentId}
-                onSelectEnvironment={props.onSelectEnvironment}
-                filterMode={scenario.mode}
-                showLaneSelector={showLaneSelector}
-                provisionMode={props.provisionMode}
-                onSelectProvisionMode={props.onSelectProvisionMode}
-              />
-
-              <div className="tl-card-actions-row">
-                <button
-                  type="button"
-                  className="fm-button fm-button--primary"
-                  style={{ paddingInline: 14 }}
-                  disabled={props.queueing || shaBlocked}
-                  onClick={() => props.onEnqueueRun(version.version_id)}
-                  data-testid="card-enqueue-run-btn"
-                >
-                  <Play size={14} aria-hidden="true" />
-                  <span>{props.queueing ? "Kolejkowanie…" : "Uruchom test (RUN)"}</span>
-                </button>
-                <button
-                  type="button"
-                  className="fm-button fm-button--secondary"
-                  style={{ paddingInline: 12 }}
-                  onClick={props.onEditAsNewVersion}
-                  data-testid="card-new-version-btn"
-                >
-                  <FilePlus2 size={14} aria-hidden="true" />
-                  <span>Nowa wersja</span>
-                </button>
-                <button
-                  type="button"
-                  className="fm-button fm-button--secondary"
-                  style={{ paddingInline: 10, fontSize: 12 }}
-                  onClick={() => setShowDiff((prev) => !prev)}
-                  data-testid="card-toggle-diff-btn"
-                >
-                  <FileDiff size={13} aria-hidden="true" />
-                  <span>{showDiff ? "Ukryj Diff" : "Diff wersji"}</span>
-                </button>
-                {props.onVerifyVersion && hasExecutablePackage ? (
-                  <button
-                    type="button"
-                    className="fm-button fm-button--secondary"
-                    style={{ paddingInline: 10, fontSize: 12 }}
-                    disabled={props.queueing}
-                    onClick={() => props.onVerifyVersion?.(version.version_id)}
-                    data-testid="card-verify-version-btn"
-                  >
-                    <ShieldCheck size={13} aria-hidden="true" />
-                    <span>Kwalifikuj (3×)</span>
-                  </button>
-                ) : null}
-                {props.onActivateVersion &&
-                version.qualification_status === "qualified" &&
-                !isActiveVersion ? (
-                  <button
-                    type="button"
-                    className="fm-button fm-button--primary"
-                    style={{ paddingInline: 12, fontSize: 12 }}
-                    disabled={props.queueing}
-                    onClick={() => props.onActivateVersion?.(version.version_id, criteriaApproved)}
-                    data-testid="card-activate-version-btn"
-                  >
-                    <CheckCircle2 size={13} aria-hidden="true" />
-                    <span>Aktywuj wersję</span>
-                  </button>
-                ) : null}
-                {props.onRollbackVersion && canRollback ? (
-                  <button
-                    type="button"
-                    className="fm-button fm-button--ghost"
-                    style={{ paddingInline: 10, fontSize: 12 }}
-                    disabled={props.queueing}
-                    onClick={() => props.onRollbackVersion?.()}
-                    data-testid="card-rollback-version-btn"
-                  >
-                    <RotateCcw size={13} aria-hidden="true" />
-                    <span>Cofnij</span>
-                  </button>
-                ) : null}
-                {props.onDeleteScenario ? (
-                  <button
-                    type="button"
-                    className="fm-button fm-button--ghost"
-                    style={{
-                      marginLeft: "auto",
-                      paddingInline: 10,
-                      color: "var(--fm-danger-text, #ef4444)",
-                    }}
-                    disabled={props.queueing}
-                    title="Usuń scenariusz i jego historię uruchomień"
-                    data-testid="card-delete-scenario-btn"
-                    onClick={() => setDeleteConfirmOpen(true)}
-                  >
-                    <Trash2 size={14} aria-hidden="true" />
-                    <span>Usuń</span>
-                  </button>
-                ) : null}
-              </div>
-            </div>
-          </div>
-
-          <div className="tl-subtabs-bar" role="tablist" aria-label="Zakładki karty scenariusza">
-            <button
-              type="button"
-              role="tab"
-              className="tl-center-tab"
-              aria-selected={effectiveSubTab === "overview"}
-              onClick={() => props.onSelectSubTab("overview")}
-              data-testid="scenario-subtab-overview"
-            >
-              <FolderGit2 size={13} aria-hidden="true" />
-              <span>Przegląd</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="tl-center-tab"
-              aria-selected={effectiveSubTab === "history"}
-              onClick={() => props.onSelectSubTab("history")}
-              data-testid="scenario-subtab-history"
-            >
-              <History size={13} aria-hidden="true" />
-              <span>Historia wyników i regresje</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="tl-center-tab"
-              aria-selected={effectiveSubTab === "definition"}
-              onClick={() => props.onSelectSubTab("definition")}
-              data-testid="scenario-subtab-definition"
-            >
-              <FileCode2 size={13} aria-hidden="true" />
-              <span>Skrypty i wzorce</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="tl-center-tab"
-              aria-selected={effectiveSubTab === "assertions"}
-              onClick={() => props.onSelectSubTab("assertions")}
-              data-testid="scenario-subtab-assertions"
-            >
-              <ListChecks size={13} aria-hidden="true" />
-              <span>
-                Kroki i asercje ({version.manifest.steps.length}/{version.manifest.assertions.length})
-              </span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="tl-center-tab"
-              aria-selected={effectiveSubTab === "yaml"}
-              onClick={() => props.onSelectSubTab("yaml")}
-              data-testid="scenario-subtab-yaml"
-            >
-              <FileCode2 size={13} aria-hidden="true" />
-              <span>Manifest YAML</span>
-            </button>
-          </div>
+          )}
         </div>
-      )}
+        <div id={tabId + "-manage"} hidden={disclosure !== "manage"} className="tl-study-control">
+          <div className="tl-study-actions">
+            <button type="button" className="fm-button fm-button--secondary" aria-expanded={showDiff}
+              onClick={() => setShowDiff(old => !old)} data-testid="card-toggle-diff-btn">
+              <FileDiff size={15} aria-hidden="true" /> {showDiff ? "Ukryj zmiany" : "Porównaj wersje"}
+            </button>
+            {!readOnly && !isPhysical && props.onVerifyVersion && hasExecutablePackage &&
+              <button type="button" className="fm-button fm-button--secondary" disabled={props.queueing || changed}
+                data-testid="card-verify-version-btn" onClick={() => setConfirmAction("verify")}>
+                <ShieldCheck size={15} aria-hidden="true" /> Kwalifikuj
+              </button>}
+            {!readOnly && props.onActivateVersion && version.qualification_status === "qualified" && !isActiveVersion &&
+              <button type="button" className="fm-button fm-button--secondary" disabled={props.queueing || changed}
+                data-testid="card-activate-version-btn" onClick={() => setConfirmAction("activate")}>
+                <CheckCircle2 size={15} aria-hidden="true" /> Aktywuj wersję
+              </button>}
+            {!readOnly && props.onRollbackVersion && canRollback &&
+              <button type="button" className="fm-button fm-button--secondary" disabled={props.queueing || changed}
+                data-testid="card-rollback-version-btn" onClick={() => setConfirmAction("rollback")}>
+                <RotateCcw size={15} aria-hidden="true" /> Przywróć wersję
+              </button>}
+            {!readOnly && props.onDeleteScenario &&
+              <button type="button" className="fm-button fm-button--ghost tl-delete-action"
+                disabled={props.queueing || changed} data-testid="card-delete-scenario-btn"
+                onClick={() => setDeleteConfirmOpen(true)}>
+                <Trash2 size={15} aria-hidden="true" /> Usuń scenariusz
+              </button>}
+          </div>
+          {changed && <p className="tl-study-explanation">Zapisz lub odrzuć zmiany, aby zarządzać zapisanymi wersjami.</p>}
+        </div>
+        {scenario.freshness?.status === "needs_rerun" && (
+          <details className="tl-study-freshness">
+            <summary>Co zmieniło się od ostatniego uruchomienia?</summary>
+            <FreshnessBadge freshness={scenario.freshness} variant="banner" busy={props.queueing}
+              onRerunCurrentHead={readOnly ? undefined : () => isPhysical ? handleSelectFocus({ kind: "variants" }) : props.onRunCurrentBranch(version.version_id)} />
+          </details>
+        )}
+        <div className="tl-study-tabs" role="tablist" aria-label="Sekcje scenariusza" ref={tabsRef}
+          onKeyDown={event => {
+            const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+            const at = buttons.indexOf(event.target as HTMLButtonElement);
+            if (at < 0) return;
+            const key = event.key;
+            const next = key === "ArrowRight" ? (at + 1) % buttons.length :
+              key === "ArrowLeft" ? (at + buttons.length - 1) % buttons.length :
+              key === "Home" ? 0 : key === "End" ? buttons.length - 1 : null;
+            if (next === null) return;
+            event.preventDefault();
+            buttons[next]?.focus();
+          }}>
+          {tabs.map(({ key, label, icon: Icon, focus }) => (
+            <button key={key} type="button" role="tab" id={tabId + "-" + key}
+              data-testid={"scenario-subtab-" + key} aria-controls={tabId + "-content"}
+              tabIndex={activeKey === key ? 0 : -1} aria-selected={activeKey === key}
+              onClick={() => {
+                if (focus) handleSelectFocus(focus);
+                else if (key !== "oracle" && key !== "criteria") props.onSelectSubTab(key);
+              }}>
+              <Icon size={15} aria-hidden="true" /> {label}
+            </button>
+          ))}
+        </div>
+      </header>
 
+      {showDiff && !diff && (diffError ? <div role="alert" className="tl-alert tl-alert--danger">
+        {diffError} <button type="button" className="fm-button fm-button--secondary"
+          onClick={() => setDiffAttempt(n => n + 1)}>Spróbuj ponownie</button>
+      </div> : <p role="status">Porównywanie wersji…</p>)}
       {showDiff && diff ? (
         <div className="tl-surface-card" data-testid="version-diff-panel">
           <div className="tl-surface-card__header" style={{ marginBottom: 8 }}>
@@ -804,7 +467,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
             )}
           </div>
 
-          {diff.criteria_changed ? (
+          {!readOnly && diff.criteria_changed ? (
             <label
               style={{
                 display: "flex",
@@ -835,305 +498,319 @@ export function ScenarioCard(props: ScenarioCardProps) {
         </div>
       ) : null}
 
-      {effectiveSubTab === "variants" && isPhysical ? (
-        <StudyVariantsCampaignTab
-          scenario={scenario}
-          version={version}
-          liveDraft={liveScriptDraft}
-          targetRevision={props.targetRevision}
-          checkouts={props.checkouts ?? []}
-          onCampaignLaunched={(campaign) => {
-            props.onSelectCampaignId?.(campaign.campaign_id);
-            props.onCampaignCreated?.(campaign);
-            handleSelectFocus({ kind: "dag", nodeId: null });
-          }}
-          onVersionCreated={(updated, newVersionId) => {
-            handleDraftChange(null);
-            props.onScenarioUpdated?.(updated, newVersionId);
-          }}
-          onOpenDefinition={() =>
-            handleSelectFocus(hasMx3InStudy ? { kind: "source_mx3" } : { kind: "script_base" })
-          }
-        />
-      ) : (effectiveSubTab === "dag" || effectiveSubTab === "results") && props.campaignsError ? (
-        <div className="tl-surface-card">
-          <div className="tl-alert tl-alert--danger" role="alert">{props.campaignsError}</div>
-          <button type="button" className="fm-button fm-button--secondary" onClick={props.onRefreshCampaigns}>
-            Ponów pobieranie kampanii
-          </button>
-        </div>
-      ) : effectiveSubTab === "dag" ? (
-        <SweepDagGraph
-          key={version.version_id}
-          scenario={scenario}
-          version={version}
-          selectedCampaignId={props.selectedCampaignId ?? null}
-          onSelectCampaignId={props.onSelectCampaignId ?? NOOP_SELECT_CAMPAIGN}
-          selectedNodeIdOverride={activeFocus.kind === "dag" ? (activeFocus.nodeId ?? null) : null}
-          onSelectNode={(node) => {
-            props.onSelectDagNode?.(node);
-            if (node && activeFocus.kind === "dag" && activeFocus.nodeId !== node.node_id) {
-              props.onSelectStudyFocus?.({ kind: "dag", nodeId: node.node_id });
-            }
-          }}
-          campaigns={props.campaigns}
-          loading={props.campaignsLoading}
-          onRefresh={props.onRefreshCampaigns}
-          targetRevision={props.targetRevision}
-          checkouts={props.checkouts ?? []}
-          onOpenRun={props.onOpenRun}
-          onConfigureCampaign={() => handleSelectFocus({ kind: "variants" })}
-          onOpenDefinition={() =>
-            handleSelectFocus(hasMx3InStudy ? { kind: "source_mx3" } : { kind: "script_base" })
-          }
-        />
-      ) : effectiveSubTab === "results" && !props.selectedCampaignId ? (
-        <div className="tl-surface-card" role="status">
-          {props.campaignsLoading ? "Ładowanie kampanii…" : (
-            <>
-              <p>Wersja v{version.version_number} nie ma kampanii. Pojedyncze próby znajdziesz w historii.</p>
-              <button type="button" className="fm-button fm-button--secondary" onClick={props.onRefreshCampaigns}>
-                Odśwież kampanie
-              </button>
-            </>
+      <div role="tabpanel" className="tl-study-content" id={tabId + "-content"}
+        aria-labelledby={tabId + "-" + activeKey} tabIndex={0}>
+        <Suspense fallback={<p role="status" className="tl-load-line">Wczytywanie sekcji…</p>}>
+          {isPhysical && (effectiveSubTab === "variants" || props.planDirty || props.planBusy) && (
+            <div hidden={effectiveSubTab !== "variants"}>
+              <StudyVariantsCampaignTab
+                key={version.version_id}
+                keepEditor={props.planDirty || props.planBusy}
+                onDirtyChange={props.onPlanDirtyChange}
+                onBusyChange={props.onPlanBusyChange}
+                scenario={scenario}
+                version={version}
+                liveDraft={liveScriptDraft}
+                targetRevision={props.targetRevision}
+                checkouts={props.checkouts ?? []}
+                onCampaignLaunched={(campaign) => {
+                  props.onSelectCampaignId?.(campaign.campaign_id);
+                  props.onCampaignCreated?.(campaign);
+                }}
+                onVersionCreated={(updated, newVersionId) => {
+                  handleDraftChange(null);
+                  props.onScenarioUpdated?.(updated, newVersionId);
+                }}
+                onOpenResults={() => props.onSelectSubTab("results")}
+                onOpenDefinition={() =>
+                  handleSelectFocus(hasMx3InStudy ? { kind: "source_mx3" } : { kind: "script_base" })
+                }
+              />
+            </div>
           )}
-        </div>
-      ) : effectiveSubTab === "results" && props.selectedCampaignId ? (
-        <ConvergenceChartsView
-          key={props.selectedCampaignId}
-          scenarioId={scenario.scenario_id}
-          campaignId={props.selectedCampaignId}
-          initialSubView={activeFocus.kind === "results" ? activeFocus.subView : undefined}
-          onSubViewChange={(next) => props.onSelectStudyFocus?.({ kind: "results", subView: next })}
-          refreshNonce={(props.campaignRefreshNonce ?? 0) + (props.historyRefreshNonce ?? 0)}
-        />
-      ) : effectiveSubTab === "definition" ? (
-        <StudyDefinitionTab
-          key={version.version_id}
-          oracleRefresh={oracleRefresh?.versionId === version.version_id ? oracleRefresh.sequence : 0}
-          onOracleCalibrationStarted={(versionId) =>
-            setOracleRefresh((previous) => ({
-              versionId,
-              sequence: (previous?.sequence ?? 0) + 1,
-            }))
-          }
-          scenario={scenario}
-          version={version}
-          recentRuns={props.recentRuns ?? []}
-          liveDraft={isPhysical ? liveScriptDraft : null}
-          studyFocus={isPhysical ? activeFocus : undefined}
-          sectionMode={definitionSectionMode}
-          onSelectStudyFocus={isPhysical ? handleSelectFocus : undefined}
-          onOracleStatusChange={props.onOracleStatusChange}
-          onDraftScriptsChange={isPhysical ? handleDraftChange : undefined}
-          onProceedToVariants={isPhysical ? () => handleSelectFocus({ kind: "variants" }) : undefined}
-          onVersionCreated={(updated, newVersionId) => {
-            handleDraftChange(null);
-            props.onScenarioUpdated?.(updated, newVersionId);
-          }}
-        />
-      ) : effectiveSubTab === "history" ? (
-        <>
-          {isPhysical ? (
-            <CheckoutHistoryTab
-              key={scenario.scenario_id}
-              scenarioId={scenario.scenario_id}
-              refreshNonce={(props.campaignRefreshNonce ?? 0) + (props.historyRefreshNonce ?? 0)}
-              onOpenRun={props.onOpenRun}
-              onRerunCampaignOnCommit={(sha) => {
-                if (props.onRerunCampaignOnCommit) {
-                  props.onRerunCampaignOnCommit(sha);
-                } else {
-                  props.onRepeatCommit(sha, version.version_id);
+          {(contentTab === "definition" || props.definitionBusy) && (
+            <div hidden={contentTab !== "definition"}>
+              <StudyDefinitionTab
+                key={version.version_id}
+                onDirtyChange={props.onDirtyChange}
+                onBusyChange={props.onBusyChange}
+                planDirty={props.planDirty}
+                oracleRefresh={oracleRefresh?.versionId === version.version_id ? oracleRefresh.sequence : 0}
+                onOracleCalibrationStarted={versionId =>
+                  setOracleRefresh(previous => ({ versionId, sequence: (previous?.sequence ?? 0) + 1 }))
+                }
+                scenario={scenario}
+                version={version}
+                studyRuns={props.studyRuns}
+                liveDraft={liveScriptDraft}
+                studyFocus={activeFocus}
+                sectionMode={definitionSectionMode}
+                onSelectStudyFocus={handleSelectFocus}
+                onOracleStatusChange={props.onOracleStatusChange}
+                onDraftScriptsChange={handleDraftChange}
+                onProceedToVariants={isPhysical ? () => handleSelectFocus({ kind: "variants" }) : undefined}
+                onVersionCreated={(updated, newVersionId) => {
+                  handleDraftChange(null);
+                  props.onScenarioUpdated?.(updated, newVersionId);
+                }}
+              />
+            </div>
+          )}
+          {contentTab === "definition" || effectiveSubTab === "variants" ? null
+            : (effectiveSubTab === "dag" || effectiveSubTab === "results") && props.campaignsError ? (
+            <div className="tl-surface-card">
+              <div className="tl-alert tl-alert--danger" role="alert">{props.campaignsError}</div>
+              <button type="button" className="fm-button fm-button--secondary" onClick={props.onRefreshCampaigns}>
+                Ponów pobieranie kampanii
+              </button>
+            </div>
+          ) : effectiveSubTab === "dag" ? (
+            <SweepDagGraph
+              key={version.version_id}
+              scenario={scenario}
+              version={version}
+              selectedCampaignId={props.selectedCampaignId ?? null}
+              onSelectCampaignId={props.onSelectCampaignId ?? NOOP_SELECT_CAMPAIGN}
+              selectedNodeIdOverride={activeFocus.kind === "dag" ? (activeFocus.nodeId ?? null) : null}
+              onSelectNode={(node) => {
+                props.onSelectDagNode?.(node);
+                if (node && activeFocus.kind === "dag" && activeFocus.nodeId !== node.node_id) {
+                  props.onSelectStudyFocus?.({ kind: "dag", nodeId: node.node_id });
                 }
               }}
+              campaigns={props.campaigns}
+              loading={props.campaignsLoading}
+              onRefresh={props.onRefreshCampaigns}
+              targetRevision={props.targetRevision}
+              checkouts={props.checkouts ?? []}
+              onOpenRun={props.onOpenRun}
+              onConfigureCampaign={() => handleSelectFocus({ kind: "variants" })}
+              onOpenDefinition={() =>
+                handleSelectFocus(hasMx3InStudy ? { kind: "source_mx3" } : { kind: "script_base" })
+              }
             />
-          ) : null}
-          <ScenarioHistoryTab
-            scenarioId={scenario.scenario_id}
-            activeBranchLabel={activeBranchLabel}
-            refreshNonce={props.historyRefreshNonce}
-            busy={props.queueing}
-            onOpenRun={props.onOpenRun}
-            onRepeatCommit={props.onRepeatCommit}
-            onRunCurrentBranch={() => props.onRunCurrentBranch(version.version_id)}
-          />
-        </>
-      ) : effectiveSubTab === "assertions" ? (
-        <>
-          <div className="tl-surface-card">
-            <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 600 }}>
-              Kroki procedury ({version.manifest.steps.length})
-            </h3>
-            <table className="tl-table">
-              <thead>
-                <tr>
-                  <th scope="col" style={{ width: 96 }}>step_id</th>
-                  <th scope="col">Działanie</th>
-                </tr>
-              </thead>
-              <tbody>
-                {version.manifest.steps.map((step) => (
-                  <tr key={step.step_id}>
-                    <td style={{ fontFamily: "var(--fm-font-mono)", fontWeight: 600 }}>
-                      {step.step_id}
-                    </td>
-                    <td>{step.action}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-
-          <div className="tl-surface-card">
-            <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 600 }}>
-              Oczekiwane wyniki / Asercje ({version.manifest.assertions.length})
-            </h3>
-            <table className="tl-table">
-              <thead>
-                <tr>
-                  <th scope="col" style={{ width: 90 }}>assertion_id</th>
-                  <th scope="col" style={{ width: 80 }}>step_id</th>
-                  <th scope="col" style={{ width: 150 }}>Rodzaj</th>
-                  <th scope="col">Kryterium</th>
-                </tr>
-              </thead>
-              <tbody>
-                {version.manifest.assertions.map((assertion) => (
-                  <tr key={assertion.assertion_id}>
-                    <td style={{ fontFamily: "var(--fm-font-mono)", fontWeight: 600 }}>
-                      {assertion.assertion_id}
-                    </td>
-                    <td style={{ fontFamily: "var(--fm-font-mono)" }}>{assertion.step_id}</td>
-                    <td>
-                      <span className="tl-pill tl-pill--mono">{assertion.kind}</span>
-                    </td>
-                    <td>{summarizeAssertion(assertion)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </>
-      ) : effectiveSubTab === "yaml" ? (
-        <div className="tl-surface-card">
-          <div className="tl-surface-card__header" style={{ marginBottom: 8 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <FileCode2 size={15} aria-hidden="true" />
-              <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
-                Manifest <code>{version.layout.manifest_path}</code>
-              </h3>
+          ) : effectiveSubTab === "results" && !props.selectedCampaignId ? (
+            <div className="tl-surface-card" role="status">
+              {props.campaignsLoading ? "Ładowanie kampanii…" : (
+                <>
+                  <p>Wersja v{version.version_number} nie ma kampanii. Pojedyncze próby znajdziesz w historii.</p>
+                  <button type="button" className="fm-button fm-button--secondary" onClick={props.onRefreshCampaigns}>
+                    Odśwież kampanie
+                  </button>
+                </>
+              )}
             </div>
-            <div style={{ display: "flex", gap: 8 }}>
-              <button
-                type="button"
-                className="fm-button fm-button--secondary"
-                style={{ paddingInline: 10 }}
-                onClick={handleCopyYaml}
-              >
-                {copiedYaml ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-                <span>{copiedYaml ? "Skopiowano" : "Kopiuj YAML"}</span>
-              </button>
-              <button
-                type="button"
-                className="fm-button fm-button--ghost"
-                style={{ paddingInline: 10 }}
-                onClick={props.onOpenYamlTab}
-              >
-                Pełny podgląd YAML
-              </button>
-            </div>
-          </div>
-          <pre className="tl-code-block">{version.manifest_yaml}</pre>
-        </div>
-      ) : (
-        <>
-          <div className="tl-surface-card">
-            <div className="tl-card-meta-grid" style={{ marginTop: 0 }}>
-              <div className="tl-fact-tile">
-                <span className="tl-fact-tile__label">Wersja scenariusza</span>
-                <select
-                  className="tl-select tl-input--mono"
-                  style={{ marginTop: 4, height: 28, fontSize: 12 }}
-                  aria-label="Wybierz wersję scenariusza"
-                  title={version.version_id}
-                  value={version.version_id}
-                  onChange={(e) => props.onSelectVersion(e.target.value)}
-                >
-                  {scenario.versions.map((v) => (
-                    <option key={v.version_id} value={v.version_id}>
-                      {v.version_id} ({v.qualification_status}
-                      {scenario.active_version_id === v.version_id ? " · AKTYWNA" : ""})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="tl-fact-tile">
-                <span className="tl-fact-tile__label">Poziom dowodu i adapter</span>
-                <span className="tl-fact-tile__value" title={evidenceTierLabel(version.evidence_tier)}>
-                  {evidenceTierLabel(version.evidence_tier)}
-                </span>
-                <span style={{ fontSize: 10, fontFamily: "var(--fm-font-mono)", color: "var(--fm-text-muted)" }}>
-                  adapter: {version.execution_adapter}
-                  {version.repo_suite_key ? ` · ${version.repo_suite_key}` : ""}
-                </span>
-              </div>
-
-              <div className="tl-fact-tile">
-                <span className="tl-fact-tile__label">
-                  <FolderGit2 size={11} style={{ verticalAlign: "-1px", marginRight: 4 }} aria-hidden="true" />
-                  Katalog testu (Git · testlab/v1)
-                </span>
-                <span
-                  className="tl-fact-tile__value"
-                  style={{ fontFamily: "var(--fm-font-mono)" }}
-                  title={`${version.layout.manifest_path} + ${version.layout.entrypoint_path}`}
-                >
-                  {version.layout.directory}
-                </span>
-              </div>
-
-              <div className="tl-fact-tile">
-                <span className="tl-fact-tile__label">Autor i skrót pakietu SHA-256</span>
-                <span className="tl-fact-tile__value" style={{ fontFamily: "var(--fm-font-mono)" }}>
-                  {version.created_by} · {version.package_sha256.slice(0, 16)}…
-                </span>
-              </div>
-            </div>
-
-            {version.watch_paths && version.watch_paths.length > 0 ? (
-              <div className="tl-watch-paths-box">
-                <span className="tl-fact-tile__label">
-                  Monitorowane ścieżki kodu (wykrywanie zmian wymagających powtórzenia):
-                </span>
-                <div className="tl-freshness-files__list" style={{ marginTop: 4 }}>
-                  {version.watch_paths.map((wp) => (
-                    <code key={wp} className="tl-pill tl-pill--mono">
-                      {wp}
-                    </code>
-                  ))}
+          ) : effectiveSubTab === "results" && props.selectedCampaignId ? (
+            <ConvergenceChartsView
+              key={props.selectedCampaignId}
+              scenarioId={scenario.scenario_id}
+              campaignId={props.selectedCampaignId}
+              initialSubView={activeFocus.kind === "results" ? activeFocus.subView : undefined}
+              onSubViewChange={(next) => props.onSelectStudyFocus?.({ kind: "results", subView: next })}
+              refreshNonce={(props.campaignRefreshNonce ?? 0) + (props.historyRefreshNonce ?? 0)}
+            />
+          ) : effectiveSubTab === "history" ? (
+            <>
+              {isPhysical ? (
+                <CheckoutHistoryTab
+                  key={scenario.scenario_id}
+                  scenarioId={scenario.scenario_id}
+                  refreshNonce={(props.campaignRefreshNonce ?? 0) + (props.historyRefreshNonce ?? 0)}
+                  onOpenRun={props.onOpenRun}
+                  onRerunCampaignOnCommit={props.onRerunCampaignOnCommit}
+                />
+              ) : null}
+              <ScenarioHistoryTab
+                scenarioId={scenario.scenario_id}
+                activeBranchLabel={activeBranchLabel}
+                refreshNonce={props.historyRefreshNonce}
+                busy={props.queueing}
+                onOpenRun={props.onOpenRun}
+                onRepeatRun={props.onRepeatRun}
+                onRunCurrentBranch={() => props.onRunCurrentBranch(version.version_id)}
+              />
+            </>
+          ) : contentTab === "assertions" ? (
+            <>
+              <div className="tl-surface-card">
+                <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 600 }}>
+                  Kroki procedury ({version.manifest.steps.length})
+                </h3>
+                <div className="tl-table-region" tabIndex={0} role="region" aria-label="Kroki scenariusza">
+                  <table className="tl-table">
+                    <thead>
+                      <tr>
+                        <th scope="col" style={{ width: 96 }}>Krok</th>
+                        <th scope="col">Działanie</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {version.manifest.steps.map((step) => (
+                        <tr key={step.step_id}>
+                          <td style={{ fontFamily: "var(--fm-font-mono)", fontWeight: 600 }}>
+                            {step.step_id}
+                          </td>
+                          <td>{step.action}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               </div>
-            ) : null}
-          </div>
 
-          <ScenarioHistoryTab
-            scenarioId={scenario.scenario_id}
-            activeBranchLabel={activeBranchLabel}
-            refreshNonce={props.historyRefreshNonce}
-            busy={props.queueing}
-            onOpenRun={props.onOpenRun}
-            onRepeatCommit={props.onRepeatCommit}
-            onRunCurrentBranch={() => props.onRunCurrentBranch(version.version_id)}
-          />
-        </>
-      )}
+              <div className="tl-surface-card">
+                <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 600 }}>
+                  Oczekiwane wyniki ({version.manifest.assertions.length})
+                </h3>
+                <div className="tl-table-region" tabIndex={0} role="region" aria-label="Kryteria scenariusza">
+                  <table className="tl-table">
+                    <thead>
+                      <tr>
+                        <th scope="col" style={{ width: 90 }}>Asercja</th>
+                        <th scope="col" style={{ width: 80 }}>Krok</th>
+                        <th scope="col" style={{ width: 150 }}>Rodzaj</th>
+                        <th scope="col">Kryterium</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {version.manifest.assertions.map((assertion) => (
+                        <tr key={assertion.assertion_id}>
+                          <td style={{ fontFamily: "var(--fm-font-mono)", fontWeight: 600 }}>
+                            {assertion.assertion_id}
+                          </td>
+                          <td style={{ fontFamily: "var(--fm-font-mono)" }}>{assertion.step_id}</td>
+                          <td>
+                            <span className="tl-pill tl-pill--mono">{assertion.kind}</span>
+                          </td>
+                          <td>{summarizeAssertion(assertion)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </>
+          ) : effectiveSubTab === "yaml" ? (
+            <div className="tl-surface-card">
+              <div className="tl-surface-card__header" style={{ marginBottom: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <FileCode2 size={15} aria-hidden="true" />
+                  <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
+                    Manifest <code>{version.layout.manifest_path}</code>
+                  </h3>
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="fm-button fm-button--secondary"
+                    style={{ paddingInline: 10 }}
+                    onClick={handleCopyYaml}
+                  >
+                    {copiedYaml ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                    <span>{copiedYaml ? "Skopiowano" : "Kopiuj YAML"}</span>
+                  </button>
+                </div>
+              </div>
+              {copyError && <p className="tl-field-error" role="alert">Nie udało się skopiować manifestu. Zaznacz tekst ręcznie.</p>}
+              <FullmagCodeEditor language="yaml" readOnly fileLabel={version.layout.manifest_path}
+                ariaLabel="Manifest YAML scenariusza" minHeight={380} maxHeight={640}
+                value={version.manifest_yaml} testId="yaml-tab-editor" />
+            </div>
+          ) : (
+            <>
+              <div className="tl-surface-card">
+                <p className="tl-study-goal">{version.goal}</p>
+                <div className="tl-study-meta">
+                  <span>{testLevelLabel(version.test_level ?? scenario.test_level)}</span>
+                  <span>{productAreaLabel(version.product_area ?? scenario.product_area)}</span>
+                  {(version.purposes ?? scenario.purposes ?? []).map(p => <span key={p}>{purposeLabel(p)}</span>)}
+                  {version.requested_lane && <span>{laneLabel(version.requested_lane)}</span>}
+                </div>
+                <div className="tl-card-meta-grid">
+                  <div className="tl-fact-tile">
+                    <span className="tl-fact-tile__label">Poziom dowodu i adapter</span>
+                    <span className="tl-fact-tile__value" title={evidenceTierLabel(version.evidence_tier)}>
+                      {evidenceTierLabel(version.evidence_tier)}
+                    </span>
+                    <span style={{ fontSize: 10, fontFamily: "var(--fm-font-mono)", color: "var(--fm-text-muted)" }}>
+                      adapter: {version.execution_adapter}
+                      {version.repo_suite_key ? ` · ${version.repo_suite_key}` : ""}
+                    </span>
+                  </div>
 
+                  <div className="tl-fact-tile">
+                    <span className="tl-fact-tile__label">
+                      <FolderGit2 size={11} style={{ verticalAlign: "-1px", marginRight: 4 }} aria-hidden="true" />
+                      Katalog testu (Git · testlab/v1)
+                    </span>
+                    <span
+                      className="tl-fact-tile__value"
+                      style={{ fontFamily: "var(--fm-font-mono)" }}
+                      title={`${version.layout.manifest_path} + ${version.layout.entrypoint_path}`}
+                    >
+                      {version.layout.directory}
+                    </span>
+                  </div>
+
+                  <div className="tl-fact-tile">
+                    <span className="tl-fact-tile__label">Autor i skrót pakietu SHA-256</span>
+                    <span className="tl-fact-tile__value" style={{ fontFamily: "var(--fm-font-mono)" }}>
+                      {version.created_by} · {version.package_sha256.slice(0, 16)}…
+                    </span>
+                  </div>
+                </div>
+
+                {version.watch_paths && version.watch_paths.length > 0 ? (
+                  <div className="tl-watch-paths-box">
+                    <span className="tl-fact-tile__label">
+                      Monitorowane ścieżki kodu (wykrywanie zmian wymagających powtórzenia):
+                    </span>
+                    <div className="tl-freshness-files__list" style={{ marginTop: 4 }}>
+                      {version.watch_paths.map((wp) => (
+                        <code key={wp} className="tl-pill tl-pill--mono">
+                          {wp}
+                        </code>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+
+              <ScenarioHistoryTab
+                scenarioId={scenario.scenario_id}
+                activeBranchLabel={activeBranchLabel}
+                refreshNonce={props.historyRefreshNonce}
+                busy={props.queueing}
+                onOpenRun={props.onOpenRun}
+                onRepeatRun={props.onRepeatRun}
+                onRunCurrentBranch={() => props.onRunCurrentBranch(version.version_id)}
+              />
+            </>
+          )}
+
+        </Suspense>
+      </div>
       <ConfirmDialog
-        open={deleteConfirmOpen}
+        open={!readOnly && confirmAction !== null}
+        title={confirmAction === "verify" ? "Uruchomić kwalifikację?" :
+          confirmAction === "activate" ? "Aktywować wersję?" : "Przywrócić poprzednią wersję?"}
+        message={confirmAction === "verify" ? `Hub uruchomi serię prób dla ${version.version_id}.` :
+          confirmAction === "activate" ? `Kolejne testy użyją wersji ${version.version_id}.` :
+            `Scenariusz ${scenario.scenario_id} wróci do poprzedniej zakwalifikowanej wersji.`}
+        confirmLabel={confirmAction === "verify" ? "Kwalifikuj" : confirmAction === "activate" ? "Aktywuj" : "Przywróć"}
+        destructive={confirmAction === "rollback"}
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={() => {
+          if (confirmAction === "verify") props.onVerifyVersion?.(version.version_id);
+          if (confirmAction === "activate") props.onActivateVersion?.(version.version_id, criteriaApproved);
+          if (confirmAction === "rollback") props.onRollbackVersion?.();
+          setConfirmAction(null);
+        }}
+      />
+      <ConfirmDialog
+        open={!readOnly && deleteConfirmOpen}
         title={`Usunąć scenariusz „${scenario.scenario_id}”?`}
-        message={`Ta operacja trwale usunie scenariusz '${scenario.scenario_id}' wraz ze wszystkimi jego wersjami i historią uruchomień z bazy SQLite.`}
+        message={`Ta operacja trwale usunie scenariusz '${scenario.scenario_id}' wraz ze wszystkimi wersjami i historią uruchomień.`}
         confirmLabel="Usuń scenariusz"
         cancelLabel="Anuluj"
         destructive

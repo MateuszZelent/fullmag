@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/runtime/live-session.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a"
+    "reviewed_revision": "eba164348cbbba34bd65b6484a5f83444b19bffc"
   },
   "backend_matrix": [
     {
@@ -202,7 +202,7 @@
         "type": "`str`",
         "default": "`required`",
         "si_unit": "table column SI units",
-        "validation": "valid table id (`scalars` default)",
+        "validation": "use `default` for the session table",
         "meaning": "Fetch FMTB binary rows (`.to_numpy()`, `.column()`, `.to_pandas()`)",
         "backend_support": "FEM/FDM CPU/GPU",
         "problem_ir": "none (read)"
