@@ -1086,7 +1086,7 @@
         "default": "1e-10",
         "si_unit": "$1$",
         "validation": "Skończone w $(0,1)$",
-        "meaning": "Względna tolerancja korektora Newtona",
+        "meaning": "Próg bezwzględny znormalizowanych residuów HBM i PALC, na CPU także względna tolerancja SNES",
         "backend_support": "FEM CPU i GPU",
         "problem_ir": "study.driven_response.continuation.newton_rtol"
       },

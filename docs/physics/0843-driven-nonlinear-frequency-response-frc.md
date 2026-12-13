@@ -134,11 +134,16 @@ oszacowaniu. Gdy norma residuum i łączna norma szybkości mieszczą się
 w granicy szumu arytmetycznego, przyjmujemy zerowy błąd globalny.
 Napęd poniżej tej granicy pozostaje nierozróżnialny.
 
-Dla obu miar obowiązuje `llg_residual_rtol`. Korektor SNES osobno
-porównuje normę układu HBM i PALC z jego normą początkową.
-Na końcu największa bezwzględna składowa bezwymiarowego residuum HBM
-i błąd płaszczyzny podzielony przez $\min(1,\Delta s)$ muszą mieścić
-się w `continuation.newton_rtol`. Jeżeli przy zadanej częstości punkt
+Dla obu miar obowiązuje `llg_residual_rtol`. Przy odbiorze punktu na CPU
+i GPU sprawdzamy największą wartość bezwzględną składowych bezwymiarowego
+residuum HBM. Przy kontynuacji sprawdzamy także odległość od płaszczyzny PALC
+podzieloną przez $\min(1,\Delta s)$. Żadna z tych wartości nie może przekroczyć
+`continuation.newton_rtol`. Na CPU ta sama liczba jest dodatkowo względną
+tolerancją SNES względem normy początkowej układu. Na GPU korektor porównuje
+normę maksimum z mniejszym z progów `continuation.newton_rtol` i
+`0.01 * llg_residual_rtol`. Gdy niezależna kontrola LLG wymaga dokładniejszej
+odpowiedzi, może obniżyć ten próg w ramach dostępnego limitu iteracji.
+Jeżeli przy zadanej częstości punkt
 początkowy przechodzi obie kontrole HBM i LLG, solver może przyjąć
 go bez ponownego obliczania tych samych pól.
 
@@ -461,7 +466,7 @@ study.stages.add_nonlinear_frequency_response(
 | `continuation` | `fm.PalcContinuationPolicy \| Mapping[str, object] \| None` | `None` (polityka domyślna) | pola zgodnie z wierszami niżej | `0 < min_arc_step <= initial_arc_step <= max_arc_step <= 2`; `max_steps` 1–10000; `newton_rtol` $(0,1)$; iteracje 1–200 | Predyktor-korektor PALC | FEM CPU i GPU | `study.driven_response.continuation` |
 | `continuation.initial_arc_step`, `min_arc_step`, `max_arc_step` | `float` | `0.01`, `1e-5`, `0.05` | $1$ | Skończone; spełniają wspólny porządek i górny limit 2 | Początkowa, minimalna i maksymalna długość łuku | FEM CPU i GPU | `study.driven_response.continuation.*` |
 | `continuation.max_steps` | `int` | `160` | $1$ | Liczba całkowita 1–10000 | Górna granica zaakceptowanych kroków kontynuacji | FEM CPU i GPU | `study.driven_response.continuation.max_steps` |
-| `continuation.newton_rtol` | `float` | `1e-10` | $1$ | Skończone w $(0,1)$ | Względna tolerancja korektora Newtona | FEM CPU i GPU | `study.driven_response.continuation.newton_rtol` |
+| `continuation.newton_rtol` | `float` | `1e-10` | $1$ | Skończone w $(0,1)$ | Próg bezwzględny znormalizowanych residuów HBM i PALC, na CPU także względna tolerancja SNES | FEM CPU i GPU | `study.driven_response.continuation.newton_rtol` |
 | `continuation.max_newton_iterations` | `int` | `20` | $1$ | Liczba całkowita 1–200 | Limit iteracji korektora | FEM CPU i GPU | `study.driven_response.continuation.max_newton_iterations` |
 | `harmonics` | `int` | `5` | $1$ | Dodatnia liczba całkowita wspierana przez solver | Najwyższy rząd współczynników harmonicznych | FEM CPU i GPU | `study.harmonics` |
 | `phase_samples` | `int \| None` | `None` (domyślnie $\max(8K+1,64)$) | $1$ | Jeśli jawne: co najmniej $4K+1$ | Siatka fazowa projekcji harmonicznej | FEM CPU i GPU | `study.phase_samples` |
