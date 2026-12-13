@@ -1230,3 +1230,559 @@ test("Fix Round 1 #2 & #4: store wires E_scale = mu0 * Ms^2 * V_mag on unit='J' 
     cleanup();
   }
 });
+
+test("preThreePart rejects final sweep convergence.order evidence on fidelity_diagnostics block or energy ratio failure, and reconcileAttempt settles sibling SWEEP_PENDING runs", () => {
+  const { store, cleanup } = createTempHubStore();
+  try {
+    store.registerWorker({
+      worker_id: "w-sw-min2",
+      worker_type: "runner-solver",
+      host: "local",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver"],
+    });
+
+    // Part A: Version with blocking fidelity_diagnostics — final sweep point's convergence.order
+    // evidence row itself must NOT remain passed=true!
+    const blockedStudy = store.createScenarioDraft({
+      scenario_id: "sweep-fidelity-diag-block-min2",
+      title: "Sweep Fidelity Diagnostics Block on Final Point",
+      goal: "Ensure preThreePart incorporates fidelity_diagnostics before writing final convergence.order evidence.",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-solver-cpu",
+      catalog_tier: "release_gate",
+      evidence_tier: "legacy_compat",
+      fidelity_diagnostics: [
+        {
+          code: "UNTRANSLATED_CUSTOM_EXTENSION",
+          severity: "diverged",
+          message: "Untranslated custom extension blocks strict parity.",
+        },
+      ],
+      steps: [{ step_id: "s1", action: "Run" }],
+      assertions: [
+        {
+          assertion_id: "conv_p2_blocked",
+          step_id: "s1",
+          kind: "convergence.order",
+          metric: "l2_err",
+          min_order_p: 1.8,
+          min_r2: 0.98,
+        },
+      ],
+      package_files: { "scenario.py": "print('ok')\n" },
+    });
+
+    const campA = store.createComparisonCampaign(blockedStudy.scenario_id, {
+      include_mumax3_oracle: false,
+      target_commit: "e".repeat(40),
+      sweep_param_name: "nx",
+      sweep_param_unit: "cells",
+      sweep_points: [
+        { label: "8", value: 8 },
+        { label: "16", value: 16 },
+        { label: "32", value: 32 },
+      ],
+      variants: [
+        {
+          variant_id: "fem-cpu",
+          label: "FEM CPU",
+          enabled: true,
+          spec: {
+            engine: "fullmag",
+            variant_id: "fem-cpu",
+            discretization: "fem",
+            device: "cpu",
+            precision: "double",
+          },
+        },
+      ],
+    });
+
+    const errByNx: Record<number, number> = { 8: 1.6e-2, 16: 4.0e-3, 32: 1.0e-3 };
+    let finestRunId = "";
+    for (let i = 0; i < 3; i += 1) {
+      const c = store.claimNextAttempt({
+        worker_id: "w-sw-min2",
+        worker_type: "runner-solver",
+        capabilities: ["python3", "cpu"],
+        environment_ids: ["env-fullmag-solver"],
+      });
+      assert.ok(c);
+      const nx = Number(c.requested_solver_spec?.sweep_param_numeric);
+      if (nx === 32) finestRunId = c.lab_run_id;
+      uploadJsonArtifact(store, c.attempt_id, "w-sw-min2", c.lease_token, c.lease_generation, "observables.json", {
+        l2_err: errByNx[nx],
+      });
+      store.completeWorkerAttempt(c.attempt_id, {
+        worker_id: "w-sw-min2",
+        lease_token: c.lease_token,
+        lease_generation: c.lease_generation,
+        status: "completed",
+        resolved_profile: c.requested_profile,
+        target_execution_id: `exec_${c.attempt_id}`,
+        solver_completed: true,
+        executed_commit_sha: "e".repeat(40),
+        solver_duration_ms: 50,
+        resolved_solver_spec: {
+          engine: "fullmag",
+          discretization: "fem",
+          device: "cpu",
+          precision: "double",
+        },
+        telemetry: makeTelemetry(c.requested_profile, `exec_${c.attempt_id}`),
+      });
+    }
+    const finestRun = store.getRun(finestRunId);
+    assert.ok(finestRun);
+    const finestConvEv = finestRun.attempts[0]?.evidence.find((e) => e.assertion_id === "conv_p2_blocked");
+    assert.ok(finestConvEv, "Expected convergence.order evidence row on final sweep point");
+    assert.equal(
+      finestConvEv.passed,
+      false,
+      `Expected final sweep point convergence.order evidence passed=false when blocked by fidelity_diagnostics, got ${JSON.stringify(finestConvEv)}`,
+    );
+    assert.ok(campA.campaign_id);
+
+    // Part B: reconcileAttempt on an expired sweep point must trigger reevaluatePendingParityForCampaignsInternal(..., false)
+    // so completed sibling sweep points settle out of SWEEP_PENDING!
+    const cleanStudy = store.createScenarioDraft({
+      scenario_id: "sweep-reconcile-settles-pending-min2",
+      title: "Sweep Reconcile Settles Pending Sibling Points",
+      goal: "Verify reconcileAttempt re-evaluates sibling SWEEP_PENDING runs.",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-solver-cpu",
+      evidence_tier: "legacy_compat",
+      steps: [{ step_id: "s1", action: "Run" }],
+      assertions: [
+        {
+          assertion_id: "conv_p2_reconcile",
+          step_id: "s1",
+          kind: "convergence.order",
+          metric: "l2_err",
+          min_order_p: 1.8,
+          min_r2: 0.98,
+        },
+      ],
+      package_files: { "scenario.py": "print('ok')\n" },
+    });
+
+    const campB = store.createComparisonCampaign(cleanStudy.scenario_id, {
+      include_mumax3_oracle: false,
+      target_commit: "f".repeat(40),
+      sweep_param_name: "nx",
+      sweep_param_unit: "cells",
+      sweep_points: [
+        { label: "8", value: 8 },
+        { label: "16", value: 16 },
+        { label: "32", value: 32 },
+      ],
+      variants: [
+        {
+          variant_id: "fem-cpu",
+          label: "FEM CPU",
+          enabled: true,
+          spec: {
+            engine: "fullmag",
+            variant_id: "fem-cpu",
+            discretization: "fem",
+            device: "cpu",
+            precision: "double",
+          },
+        },
+      ],
+    });
+
+    // Complete nx=8 and nx=16 cleanly (both enter SWEEP_PENDING)
+    const completedSiblings: string[] = [];
+    for (let i = 0; i < 2; i += 1) {
+      const c = store.claimNextAttempt({
+        worker_id: "w-sw-min2",
+        worker_type: "runner-solver",
+        capabilities: ["python3", "cpu"],
+        environment_ids: ["env-fullmag-solver"],
+      });
+      assert.ok(c);
+      completedSiblings.push(c.lab_run_id);
+      const nx = Number(c.requested_solver_spec?.sweep_param_numeric);
+      uploadJsonArtifact(store, c.attempt_id, "w-sw-min2", c.lease_token, c.lease_generation, "observables.json", {
+        l2_err: errByNx[nx],
+      });
+      const done = store.completeWorkerAttempt(c.attempt_id, {
+        worker_id: "w-sw-min2",
+        lease_token: c.lease_token,
+        lease_generation: c.lease_generation,
+        status: "completed",
+        resolved_profile: c.requested_profile,
+        target_execution_id: `exec_${c.attempt_id}`,
+        solver_completed: true,
+        executed_commit_sha: "f".repeat(40),
+        solver_duration_ms: 50,
+        resolved_solver_spec: {
+          engine: "fullmag",
+          discretization: "fem",
+          device: "cpu",
+          precision: "double",
+        },
+        telemetry: makeTelemetry(c.requested_profile, `exec_${c.attempt_id}`),
+      });
+      assert.equal(done.run.verdict, "incomplete");
+    }
+
+    // Claim nx=32 with lease_ttl_s=15, force lease expiry into reconciling, then reconcileAttempt!
+    const hungClaim = store.claimNextAttempt({
+      worker_id: "w-sw-min2",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver"],
+      lease_ttl_s: 15,
+    });
+    assert.ok(hungClaim);
+    // Advance lease_expires_at into the past so reconcileAttempt transitions it cleanly
+    (store as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => unknown } } }).db
+      .prepare("UPDATE run_attempts SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE attempt_id = ?")
+      .run(hungClaim.attempt_id);
+
+    store.reconcileAttempt(hungClaim.attempt_id, {
+      confirmed_target_state: "stopped",
+      actor: "operator",
+      actor_role: "operator",
+      note: "Worker hung during sweep point nx=32",
+    });
+
+    for (const sibId of completedSiblings) {
+      const sibRun = store.getRun(sibId);
+      assert.ok(sibRun);
+      const reasons = sibRun.attempts[0]?.result?.verification_reasons ?? [];
+      assert.equal(
+        reasons.some((r) => r.startsWith("SWEEP_PENDING:")),
+        false,
+        `Sibling run ${sibId} in campaign ${campB.campaign_id} remained stranded in SWEEP_PENDING after reconcileAttempt: ${JSON.stringify(reasons)}`,
+      );
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test("claimNextAttempt gates non-baseline campaign runs on cold-cache oracle_mumax3 and baseline_variant field3d.close until baseline_run_id is terminal, and bypasses gate on warm lookupOracleCache hit", () => {
+  const { store, cleanup } = createTempHubStore();
+  try {
+    // 1. Cold-cache oracle_mumax3 campaign with field3d.close
+    const mx3Text = "SetGridsize(8, 8, 8)\nSetCellsize(2e-9, 2e-9, 2e-9)\nRelax()\n";
+    const oracleStudy = store.createScenarioDraft({
+      scenario_id: "field3d-oracle-gate-study",
+      title: "Field3D Oracle Ordering Gate",
+      goal: "Prevent cold-cache MISSING_FIELD3D_REPORT race between CPU worker and MuMax3 Oracle.",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-solver-gpu",
+      source_kind: "mx3",
+      evidence_tier: "legacy_compat",
+      package_files: {
+        "scenario.py": "print('fullmag')\n",
+        "reference.mx3": mx3Text,
+      },
+      steps: [{ step_id: "solve", action: "Relax" }],
+      assertions: [
+        { assertion_id: "ok", step_id: "solve", kind: "solver.completed" },
+        {
+          assertion_id: "f3d_oracle",
+          step_id: "solve",
+          kind: "field3d.close",
+          quantity: "m",
+          baseline_source: "oracle_mumax3",
+          invariance: "none",
+          max_rel_l2_interior: 0.02,
+        },
+      ],
+    });
+
+    const campCold = store.createComparisonCampaign(oracleStudy.scenario_id, {
+      include_mumax3_oracle: true,
+      target_commit: "1".repeat(40),
+      force_rerun: true,
+      variants: [
+        {
+          variant_id: "fdm-cpu-fp64",
+          label: "FDM CPU FP64",
+          enabled: true,
+          spec: {
+            engine: "fullmag",
+            variant_id: "fdm-cpu-fp64",
+            discretization: "fdm",
+            device: "cpu",
+            precision: "double",
+          },
+        },
+      ],
+    });
+    assert.ok(campCold.baseline_run_id, "Expected MuMax3 Oracle baseline_run_id");
+
+    // While MuMax3 Oracle is queued (cold cache), CPU worker MUST NOT claim Fullmag variant!
+    const prematureCpuClaim = store.claimNextAttempt({
+      worker_id: "w-cpu-fast",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver", "env-fullmag-solver-gpu"],
+    });
+    assert.equal(
+      prematureCpuClaim,
+      null,
+      "Fullmag variant must wait while cold-cache MuMax3 Oracle baseline_run_id is queued",
+    );
+
+    const fmColdRunId = campCold.run_ids.find((id) => id !== campCold.baseline_run_id)!;
+    const fmQueuedRun = store.getRun(fmColdRunId);
+    assert.equal(
+      fmQueuedRun?.attempts[0]?.wait_reason,
+      "waiting_for_campaign_3d_baseline",
+      `Expected wait_reason='waiting_for_campaign_3d_baseline', got ${fmQueuedRun?.attempts[0]?.wait_reason}`,
+    );
+
+    // MuMax3 Oracle worker CAN claim the baseline attempt immediately (no deadlock!)
+    const oracleClaim = store.claimNextAttempt({
+      worker_id: "w-oracle-gpu",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "gpu", "mumax3", "nvidia-telemetry"],
+      environment_ids: ["env-mumax3-oracle"],
+    });
+    assert.ok(oracleClaim, "MuMax3 Oracle baseline must be claimable");
+    assert.equal(oracleClaim.lab_run_id, campCold.baseline_run_id);
+    assert.equal(oracleClaim.is_campaign_baseline, true);
+
+    // While MuMax3 Oracle is running, CPU worker STILL waits
+    const whileRunningClaim = store.claimNextAttempt({
+      worker_id: "w-cpu-fast",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver", "env-fullmag-solver-gpu"],
+    });
+    assert.equal(whileRunningClaim, null);
+
+    // Complete MuMax3 Oracle with observables.json + final_m.ovf (populates attested oracle_result_cache!)
+    uploadJsonArtifact(
+      store,
+      oracleClaim.attempt_id,
+      "w-oracle-gpu",
+      oracleClaim.lease_token,
+      oracleClaim.lease_generation,
+      "observables.json",
+      { mx_final: 0.0, my_final: 0.0, mz_final: 0.98 },
+    );
+    store.uploadAttemptArtifact(oracleClaim.attempt_id, {
+      worker_id: "w-oracle-gpu",
+      lease_token: oracleClaim.lease_token,
+      lease_generation: oracleClaim.lease_generation,
+      relative_path: "final_m.ovf",
+      content_type: "application/octet-stream",
+      content_base64: Buffer.from("# OOMMF OVF 2.0\n# cached oracle OVF\n", "utf8").toString("base64"),
+    });
+    const oracleCompleted = store.completeAttempt(oracleClaim.attempt_id, {
+      worker_id: "w-oracle-gpu",
+      lease_token: oracleClaim.lease_token,
+      lease_generation: oracleClaim.lease_generation,
+      status: "completed",
+      resolved_profile: "mumax3-cuda-fp32",
+      target_execution_id: "mumax3-gate-exec-1",
+      solver_completed: true,
+      solver_duration_ms: 120,
+      confirmed_gpu_uuid: "GPU-11112222-3333-4444-5555-666677778888",
+      fidelity_checks: [
+        {
+          check_id: "MUMAX3_PROCESS_GPU_ATTESTATION",
+          label: "GPU attestation",
+          expected: "GPU-11112222-3333-4444-5555-666677778888",
+          observed: "GPU-11112222-3333-4444-5555-666677778888",
+          passed: true,
+          severity: "error",
+        },
+      ],
+      resolved_solver_spec: {
+        engine: "mumax3",
+        discretization: "fdm",
+        device: "gpu",
+        precision: "single",
+        oracle_version: "mumax3.10",
+        gpu_uuid: "GPU-11112222-3333-4444-5555-666677778888",
+        gpu_name: "RTX 4090",
+        epilogue_version: "fmv-epilogue-v2",
+      },
+      telemetry: makeTelemetry("mumax3-cuda-fp32", "mumax3-gate-exec-1", { isGpu: true }),
+    });
+    assert.equal(oracleCompleted.status, "completed");
+
+    // Now that baseline_run_id is terminal, CPU worker claims Fullmag run immediately and wait_reason is cleared!
+    const unlockedCpuClaim = store.claimNextAttempt({
+      worker_id: "w-cpu-fast",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver", "env-fullmag-solver-gpu"],
+    });
+    assert.ok(unlockedCpuClaim, "Fullmag variant must unlock once baseline_run_id reaches terminal status");
+    assert.equal(unlockedCpuClaim.lab_run_id, fmColdRunId);
+    assert.equal(unlockedCpuClaim.is_campaign_baseline, false);
+    assert.equal(unlockedCpuClaim.campaign_baseline_run_id, campCold.baseline_run_id);
+    assert.equal(store.getRun(fmColdRunId)?.attempts[0]?.wait_reason, null);
+    store.completeWorkerAttempt(unlockedCpuClaim.attempt_id, {
+      worker_id: "w-cpu-fast",
+      lease_token: unlockedCpuClaim.lease_token,
+      lease_generation: unlockedCpuClaim.lease_generation,
+      status: "failed",
+      verdict: "failed",
+      target_execution_id: "fm-cold-done",
+    });
+
+    // 2. Warm Oracle cache (mumax3_force_rerun=true creates a new queued Oracle run, while lookupOracleCache ALREADY hits!)
+    const campWarm = store.createComparisonCampaign(oracleStudy.scenario_id, {
+      include_mumax3_oracle: true,
+      mumax3_force_rerun: true,
+      force_rerun: true,
+      target_commit: "2".repeat(40),
+      variants: [
+        {
+          variant_id: "fdm-cpu-fp64",
+          label: "FDM CPU FP64",
+          enabled: true,
+          spec: {
+            engine: "fullmag",
+            variant_id: "fdm-cpu-fp64",
+            discretization: "fdm",
+            device: "cpu",
+            precision: "double",
+          },
+        },
+      ],
+    });
+    const warmCpuClaim = store.claimNextAttempt({
+      worker_id: "w-cpu-fast",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver", "env-fullmag-solver-gpu"],
+    });
+    assert.ok(
+      warmCpuClaim,
+      "Expected warm lookupOracleCache hit with disk-verified final_m.ovf to allow immediate Fullmag claim",
+    );
+    assert.notEqual(warmCpuClaim.lab_run_id, campWarm.baseline_run_id);
+    store.completeWorkerAttempt(warmCpuClaim.attempt_id, {
+      worker_id: "w-cpu-fast",
+      lease_token: warmCpuClaim.lease_token,
+      lease_generation: warmCpuClaim.lease_generation,
+      status: "failed",
+      verdict: "failed",
+      target_execution_id: "fm-warm-done",
+    });
+
+    // 3. baseline_variant campaign ordering (even when baseline_variant_id is enqueued SECOND after candidate!)
+    const bvStudy = store.createScenarioDraft({
+      scenario_id: "field3d-baseline-variant-gate-study",
+      title: "Field3D Baseline Variant Ordering Gate",
+      goal: "Verify baseline_variant ordering gate and ClaimedAttempt baseline metadata.",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-solver-cpu",
+      evidence_tier: "legacy_compat",
+      package_files: { "scenario.py": "print('bv')\n" },
+      steps: [{ step_id: "solve", action: "Solve" }],
+      assertions: [
+        { assertion_id: "ok", step_id: "solve", kind: "solver.completed" },
+        {
+          assertion_id: "f3d_bv",
+          step_id: "solve",
+          kind: "field3d.close",
+          quantity: "m",
+          baseline_source: "baseline_variant",
+          baseline_variant_id: "fem-cpu-ref",
+          invariance: "none",
+          max_rel_l2_interior: 0.02,
+        },
+      ],
+    });
+    const campBv = store.createComparisonCampaign(bvStudy.scenario_id, {
+      include_mumax3_oracle: false,
+      force_rerun: true,
+      target_commit: "3".repeat(40),
+      variants: [
+        {
+          variant_id: "fdm-cpu-cand",
+          label: "FDM CPU Candidate (enqueued first)",
+          enabled: true,
+          spec: {
+            engine: "fullmag",
+            variant_id: "fdm-cpu-cand",
+            discretization: "fdm",
+            device: "cpu",
+            precision: "double",
+          },
+        },
+        {
+          variant_id: "fem-cpu-ref",
+          label: "FEM CPU Baseline (enqueued second)",
+          enabled: true,
+          spec: {
+            engine: "fullmag",
+            variant_id: "fem-cpu-ref",
+            discretization: "fem",
+            device: "cpu",
+            precision: "double",
+          },
+        },
+      ],
+    });
+
+    // First claim MUST skip fdm-cpu-cand (marking wait_reason='waiting_for_campaign_3d_baseline') and hand out fem-cpu-ref!
+    const firstBvClaim = store.claimNextAttempt({
+      worker_id: "w-cpu-fast",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver"],
+    });
+    assert.ok(firstBvClaim, "Expected baseline_variant run fem-cpu-ref to be claimed first without deadlock");
+    assert.equal(firstBvClaim.requested_solver_spec?.variant_id, "fem-cpu-ref");
+    assert.equal(firstBvClaim.is_campaign_baseline, true);
+    assert.equal(firstBvClaim.campaign_baseline_run_id, firstBvClaim.lab_run_id);
+
+    const candRunId = campBv.run_ids.find((id) => id !== firstBvClaim.lab_run_id)!;
+    assert.equal(
+      store.getRun(candRunId)?.attempts[0]?.wait_reason,
+      "waiting_for_campaign_3d_baseline",
+    );
+
+    // Complete baseline fem-cpu-ref -> second claim now unlocks fdm-cpu-cand with campaign_baseline_run_id = fem-cpu-ref's run!
+    store.completeWorkerAttempt(firstBvClaim.attempt_id, {
+      worker_id: "w-cpu-fast",
+      lease_token: firstBvClaim.lease_token,
+      lease_generation: firstBvClaim.lease_generation,
+      status: "completed",
+      resolved_profile: firstBvClaim.requested_profile,
+      target_execution_id: "bv-ref-exec",
+      solver_completed: true,
+      executed_commit_sha: "3".repeat(40),
+      solver_duration_ms: 40,
+      resolved_solver_spec: {
+        engine: "fullmag",
+        variant_id: "fem-cpu-ref",
+        discretization: "fem",
+        device: "cpu",
+        precision: "double",
+      },
+      telemetry: makeTelemetry(firstBvClaim.requested_profile, "bv-ref-exec"),
+    });
+
+    const secondBvClaim = store.claimNextAttempt({
+      worker_id: "w-cpu-fast",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver"],
+    });
+    assert.ok(secondBvClaim, "Candidate run fdm-cpu-cand must unlock after baseline fem-cpu-ref finishes");
+    assert.equal(secondBvClaim.requested_solver_spec?.variant_id, "fdm-cpu-cand");
+    assert.equal(secondBvClaim.is_campaign_baseline, false);
+    assert.equal(secondBvClaim.campaign_baseline_run_id, firstBvClaim.lab_run_id);
+  } finally {
+    cleanup();
+  }
+});

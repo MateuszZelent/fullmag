@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  createReadStream,
   createWriteStream,
   existsSync,
   lstatSync,
@@ -15,9 +16,16 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
-import { createZstdCompress, deflateSync, inflateSync } from "node:zlib";
+import {
+  createGunzip,
+  createZstdCompress,
+  createZstdDecompress,
+  deflateSync,
+  inflateSync,
+} from "node:zlib";
 
 import { fileURLToPath } from "node:url";
 
@@ -89,7 +97,7 @@ const MAX_EXEC_PAYLOAD_DECODED_BYTES = 10 * 1024 * 1024 - 64 * 1024;
 const MAX_EXEC_PAYLOAD_FILE_COUNT = 250;
 
 const PYTHON_SUPERVISOR_WRAPPER = `
-import json, os, resource, runpy, struct, sys, traceback, zlib
+import json, os, resource, runpy, shutil, struct, subprocess, sys, tarfile, traceback, zlib
 
 _harness_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness")
 if os.path.isdir(_harness_dir) and _harness_dir not in sys.path:
@@ -182,11 +190,160 @@ except BaseException:
     traceback.print_exc()
     exit_code = 1
 
+def _find_zarr_dirs_under(root_dir, allowed_prefix, max_depth=4):
+    found = []
+    def _visit(cur, depth):
+        if depth > max_depth or not os.path.isdir(cur):
+            return
+        try:
+            names = sorted(os.listdir(cur))
+        except Exception:
+            return
+        for name in names:
+            full = os.path.join(cur, name)
+            try:
+                if os.path.islink(full) or not os.path.isdir(full):
+                    continue
+                real_full = os.path.realpath(full)
+            except Exception:
+                continue
+            if not real_full.startswith(allowed_prefix):
+                continue
+            if name.lower().endswith(".zarr"):
+                found.append(full)
+            else:
+                _visit(full, depth + 1)
+    _visit(root_dir, 0)
+    return found
+
+def _find_final_stage_archive_target(scratch_dir, out_dir):
+    companion_rels = (
+        "metadata.json",
+        "artifacts/metadata.json",
+        "fem_mesh_ir.json",
+        "artifacts/fem_mesh_ir.json",
+        "run_artifact_attestation.json",
+        "artifacts/run_artifact_attestation.json",
+    )
+    if scratch_dir and os.path.isdir(scratch_dir):
+        scratch_real = os.path.realpath(scratch_dir)
+        scratch_prefix = scratch_real if scratch_real.endswith(os.sep) else scratch_real + os.sep
+        try:
+            stage_names = sorted(os.listdir(scratch_dir), reverse=True)
+        except Exception:
+            stage_names = []
+        for sname in stage_names:
+            sdir = os.path.join(scratch_dir, sname)
+            try:
+                if os.path.islink(sdir) or not os.path.isdir(sdir):
+                    continue
+                if not os.path.realpath(sdir).startswith(scratch_prefix):
+                    continue
+            except Exception:
+                continue
+            zdirs = _find_zarr_dirs_under(sdir, scratch_prefix, 4)
+            if zdirs:
+                rels = [os.path.relpath(z, sdir).replace("\\\\", "/") for z in zdirs]
+                for crel in companion_rels:
+                    cpath = os.path.join(sdir, *crel.split("/"))
+                    if os.path.isfile(cpath) and not os.path.islink(cpath) and crel not in rels:
+                        rels.append(crel)
+                return sdir, rels
+    if out_dir and os.path.isdir(out_dir):
+        out_real = os.path.realpath(out_dir)
+        out_prefix = out_real if out_real.endswith(os.sep) else out_real + os.sep
+        ozdirs = _find_zarr_dirs_under(out_dir, out_prefix, 4)
+        if ozdirs:
+            chosen = ozdirs[-1]
+            pdir = os.path.dirname(chosen)
+            rels = [os.path.basename(chosen)]
+            for crel in ("metadata.json", "fem_mesh_ir.json"):
+                cpath = os.path.join(pdir, crel)
+                if os.path.isfile(cpath) and not os.path.islink(cpath) and crel not in rels:
+                    rels.append(crel)
+            return pdir, rels
+    return None
+
+def _field3d_thresholds_exceeded(report_doc, assertions):
+    if not isinstance(report_doc, dict):
+        return True
+    by_aid = report_doc.get("by_assertion") if isinstance(report_doc.get("by_assertion"), dict) else {}
+    pairs = (
+        ("max_rel_l2_interior", "rel_l2_interior"),
+        ("max_linf_interior", "linf_interior"),
+        ("max_rel_l2_global", "rel_l2_global"),
+        ("max_linf_global", "linf_global"),
+        ("max_core_shift_nm", "core_shift_nm"),
+        ("max_skyrmion_charge_err", "skyrmion_charge_err"),
+        ("max_unit_norm_defect", "max_unit_norm_defect"),
+    )
+    for rule in assertions or []:
+        if not isinstance(rule, dict):
+            continue
+        aid = str(rule.get("assertion_id") or "")
+        obs = by_aid.get(aid) if isinstance(by_aid.get(aid), dict) else report_doc
+        for lim_key, obs_key in pairs:
+            lim = rule.get(lim_key)
+            if isinstance(lim, (int, float)) and not isinstance(lim, bool):
+                val = obs.get(obs_key)
+                if not isinstance(val, (int, float)) or isinstance(val, bool) or float(val) > float(lim):
+                    return True
+        min_ov = rule.get("min_volume_overlap_ratio")
+        if isinstance(min_ov, (int, float)) and not isinstance(min_ov, bool):
+            ov_val = obs.get("volume_overlap_ratio")
+            if not isinstance(ov_val, (int, float)) or isinstance(ov_val, bool) or float(ov_val) < float(min_ov):
+                return True
+    return False
+
+def _pack_stage_archive_to_out_dir(scratch_dir, out_dir):
+    target = _find_final_stage_archive_target(scratch_dir, out_dir)
+    if not target:
+        return
+    parent_dir, entries = target
+    tar_bin = shutil.which("tar")
+    zstd_bin = shutil.which("zstd")
+    if tar_bin and zstd_bin:
+        dest_zst = os.path.join(out_dir, "_retained_final_field.tar.zst")
+        try:
+            p_tar = subprocess.Popen(
+                [tar_bin, "-cf", "-", "-C", parent_dir, "--", *entries],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert p_tar.stdout is not None
+            p_zst = subprocess.Popen(
+                [zstd_bin, "-q", "-f", "-o", dest_zst],
+                stdin=p_tar.stdout,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            p_tar.stdout.close()
+            _, _ = p_zst.communicate(timeout=60)
+            tar_rc = p_tar.wait(timeout=60)
+            if tar_rc == 0 and p_zst.returncode == 0 and os.path.isfile(dest_zst):
+                return
+            if os.path.exists(dest_zst):
+                os.remove(dest_zst)
+        except Exception:
+            if os.path.exists(dest_zst):
+                try:
+                    os.remove(dest_zst)
+                except Exception:
+                    pass
+    dest_gz = os.path.join(out_dir, "_retained_final_field.tar.gz")
+    with tarfile.open(dest_gz, "w:gz") as tf:
+        for rel in entries:
+            full = os.path.join(parent_dir, *rel.split("/"))
+            if os.path.exists(full):
+                tf.add(full, arcname=rel, recursive=True)
+
+_f3d_scratch = os.environ.get("TESTLAB_SCRATCH_DIR", "").strip()
+_f3d_failed = False
+_exported_stage_bundle = False
 if exit_code == 0:
     _f3d_root = os.path.dirname(os.path.abspath(__file__))
     _f3d_spec_rel = os.environ.get("FULLMAGVALID_FIELD3D_SPEC_REL_PATH", "").strip()
     _f3d_export_bundle = os.environ.get("FULLMAGVALID_FIELD3D_EXPORT_STAGE_BUNDLE", "").strip() == "1"
-    _f3d_scratch = os.environ.get("TESTLAB_SCRATCH_DIR", "").strip()
     if _f3d_spec_rel and _f3d_scratch:
         try:
             _spec_abs = os.path.join(_f3d_root, _f3d_spec_rel)
@@ -213,13 +370,16 @@ if exit_code == 0:
             if _assertions:
                 _primary_ref = _assertions[0]["reference_path"]
                 from fullmagvalid_field3d import run_field3d_comparison_to_dir
-                run_field3d_comparison_to_dir(
+                _rep_doc = run_field3d_comparison_to_dir(
                     candidate_scratch=_f3d_scratch,
                     reference_path=_primary_ref,
                     spec={"assertions": _assertions},
                     out_dir=out_dir,
                 )
+                if _field3d_thresholds_exceeded(_rep_doc, _assertions):
+                    _f3d_failed = True
         except Exception as _f3d_exc:
+            _f3d_failed = True
             _tb = traceback.format_exc()
             sys.stderr.write(f"[FIELD3D] BŁĄD komparatora 3D w kontenerze: {_f3d_exc}\\n{_tb}\\n")
             try:
@@ -233,7 +393,9 @@ if exit_code == 0:
             if _bbytes is not None:
                 with open(os.path.join(out_dir, "_field3d_candidate_stage.zz"), "wb") as _bfh:
                     _bfh.write(_bbytes)
+                _exported_stage_bundle = True
             else:
+                _f3d_failed = True
                 with open(os.path.join(out_dir, "_field3d_error.json"), "w", encoding="utf-8") as _efh:
                     json.dump(
                         {
@@ -242,11 +404,25 @@ if exit_code == 0:
                         _efh,
                     )
         except Exception as _exp_exc:
+            _f3d_failed = True
             try:
                 with open(os.path.join(out_dir, "_field3d_error.json"), "w", encoding="utf-8") as _efh:
                     json.dump({"error": f"Nie udało się wyeksportować etapu kandydata field3d: {_exp_exc}"}, _efh)
             except Exception:
                 pass
+
+_retain_policy = os.environ.get("FULLMAGVALID_RETAIN_RAW_FIELD_ARCHIVE", "never").strip()
+_force_retain_baseline = os.environ.get("FULLMAGVALID_FORCE_RETAIN_BASELINE_ARCHIVE", "0").strip() == "1"
+_host_pending_f3d = os.environ.get("FULLMAGVALID_HOST_PENDING_FIELD3D", "0").strip() == "1"
+if not _exported_stage_bundle and (
+    _force_retain_baseline
+    or _retain_policy == "always"
+    or (_retain_policy == "on_failure" and (exit_code != 0 or _f3d_failed or _host_pending_f3d))
+):
+    try:
+        _pack_stage_archive_to_out_dir(_f3d_scratch, out_dir)
+    except Exception as _arch_exc:
+        sys.stderr.write(f"[FIELD3D] OSTRZEŻENIE pakowania archiwum etapu w kontenerze: {_arch_exc}\\n")
 
 u_self = resource.getrusage(resource.RUSAGE_SELF)
 u_child = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -381,6 +557,88 @@ export function filterUploadableOutputFiles(files: readonly string[]): string[] 
   return files.filter((rel) => !isRawZarrArtifactPath(rel));
 }
 
+function isCurrentAttemptBaselineForField3dAssertion(
+  assignment: WorkerClaimAssignment,
+  assertion: Field3dCloseAssertion,
+): boolean {
+  if (assertion.baseline_source !== "baseline_variant") {
+    return false;
+  }
+  const explicitBaselineVariant =
+    typeof assertion.baseline_variant_id === "string" && assertion.baseline_variant_id.trim()
+      ? assertion.baseline_variant_id.trim()
+      : null;
+  if (explicitBaselineVariant) {
+    return (assignment.requested_solver_spec?.variant_id?.trim() ?? null) === explicitBaselineVariant;
+  }
+  return Boolean(
+    assignment.is_campaign_baseline ||
+      (typeof assignment.campaign_baseline_run_id === "string" &&
+        assignment.campaign_baseline_run_id.trim().length > 0 &&
+        assignment.campaign_baseline_run_id.trim() === assignment.lab_run_id),
+  );
+}
+
+function isCampaignBaselineForField3d(assignment: WorkerClaimAssignment): boolean {
+  for (const assertion of assignment.manifest?.assertions ?? []) {
+    if (!assertion || typeof assertion !== "object" || assertion.kind !== "field3d.close") {
+      continue;
+    }
+    if (isCurrentAttemptBaselineForField3dAssertion(assignment, assertion)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function didField3dReportExceedThresholds(
+  reportPath: string,
+  assertions: readonly Field3dCloseAssertion[],
+): boolean {
+  if (assertions.length === 0 || !existsSync(reportPath)) {
+    return false;
+  }
+  try {
+    const doc = JSON.parse(readFileSync(reportPath, "utf8")) as Record<string, unknown>;
+    if (!doc || typeof doc !== "object") return true;
+    const byAid =
+      doc.by_assertion && typeof doc.by_assertion === "object"
+        ? (doc.by_assertion as Record<string, Record<string, unknown>>)
+        : {};
+    const pairs: ReadonlyArray<readonly [keyof Field3dCloseAssertion, string]> = [
+      ["max_rel_l2_interior", "rel_l2_interior"],
+      ["max_linf_interior", "linf_interior"],
+      ["max_rel_l2_global", "rel_l2_global"],
+      ["max_linf_global", "linf_global"],
+      ["max_core_shift_nm", "core_shift_nm"],
+      ["max_skyrmion_charge_err", "skyrmion_charge_err"],
+      ["max_unit_norm_defect", "max_unit_norm_defect"],
+    ];
+    for (const rule of assertions) {
+      const obs = byAid[rule.assertion_id] ?? doc;
+      for (const [limKey, obsKey] of pairs) {
+        const lim = rule[limKey];
+        if (typeof lim === "number" && Number.isFinite(lim)) {
+          const val = obs[obsKey];
+          if (typeof val !== "number" || !Number.isFinite(val) || val > lim) {
+            return true;
+          }
+        }
+      }
+      const minOv = rule.min_volume_overlap_ratio;
+      if (typeof minOv === "number" && Number.isFinite(minOv)) {
+        const ovVal = obs.volume_overlap_ratio;
+        if (typeof ovVal !== "number" || !Number.isFinite(ovVal) || ovVal < minOv) {
+          return true;
+        }
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 function resolveRetainRawFieldArchivePolicy(
   assignment: WorkerClaimAssignment,
 ): "on_failure" | "always" | "never" {
@@ -473,13 +731,28 @@ function findFinalFieldArchiveTarget(
       const zarrDirs = findZarrDirectoriesUnder(stageDir, workPrefix, 4);
       if (zarrDirs.length > 0) {
         const relEntries = zarrDirs.map((z) => path.relative(stageDir, z));
-        const meshIrPath = path.join(stageDir, "fem_mesh_ir.json");
-        try {
-          if (existsSync(meshIrPath) && !lstatSync(meshIrPath).isSymbolicLink() && lstatSync(meshIrPath).isFile()) {
-            relEntries.push("fem_mesh_ir.json");
+        for (const companionRel of [
+          "metadata.json",
+          "artifacts/metadata.json",
+          "fem_mesh_ir.json",
+          "artifacts/fem_mesh_ir.json",
+          "run_artifact_attestation.json",
+          "artifacts/run_artifact_attestation.json",
+        ]) {
+          const companionPath = path.join(stageDir, ...companionRel.split("/"));
+          try {
+            if (
+              existsSync(companionPath) &&
+              !lstatSync(companionPath).isSymbolicLink() &&
+              lstatSync(companionPath).isFile() &&
+              realpathSync(companionPath).startsWith(workPrefix) &&
+              !relEntries.includes(companionRel)
+            ) {
+              relEntries.push(companionRel);
+            }
+          } catch {
+            // Ignore unreadable companion metadata file.
           }
-        } catch {
-          // Ignore unreadable companion fem_mesh_ir.json.
         }
         return { parentDir: stageDir, entries: relEntries };
       }
@@ -490,9 +763,102 @@ function findFinalFieldArchiveTarget(
   const outZarrDirs = findZarrDirectoriesUnder(outputDir, workPrefix, 4);
   if (outZarrDirs.length > 0) {
     const chosen = outZarrDirs[outZarrDirs.length - 1]!;
-    return { parentDir: path.dirname(chosen), entries: [path.basename(chosen)] };
+    const parentDir = path.dirname(chosen);
+    const entries = [path.basename(chosen)];
+    for (const companionRel of ["metadata.json", "fem_mesh_ir.json"]) {
+      const companionPath = path.join(parentDir, companionRel);
+      try {
+        if (
+          existsSync(companionPath) &&
+          !lstatSync(companionPath).isSymbolicLink() &&
+          lstatSync(companionPath).isFile() &&
+          realpathSync(companionPath).startsWith(workPrefix)
+        ) {
+          entries.push(companionRel);
+        }
+      } catch {
+        // Ignore unreadable companion metadata file.
+      }
+    }
+    return { parentDir, entries };
   }
   return null;
+}
+
+function sanitizeExtractedDirectoryTree(rootDir: string): void {
+  const realRoot = realpathSync(rootDir);
+  const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+  const visit = (dir: string): void => {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      const full = path.join(dir, name);
+      let st: Stats;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        rmSync(full, { recursive: true, force: true });
+        continue;
+      }
+      let realFull: string;
+      try {
+        realFull = realpathSync(full);
+      } catch {
+        rmSync(full, { recursive: true, force: true });
+        continue;
+      }
+      if (!realFull.startsWith(rootPrefix)) {
+        rmSync(full, { recursive: true, force: true });
+        continue;
+      }
+      if (st.isDirectory()) {
+        visit(full);
+      }
+    }
+  };
+  visit(realRoot);
+}
+
+async function extractTarZstBufferToDir(zstBuf: Buffer, destDir: string): Promise<void> {
+  mkdirSync(destDir, { recursive: true });
+  const tarProc = spawn(
+    "tar",
+    ["-xf", "-", "--no-same-owner", "--no-same-permissions", "-C", destDir],
+    { stdio: ["pipe", "ignore", "pipe"] },
+  );
+  const stderrChunks: Buffer[] = [];
+  tarProc.stderr?.on("data", (chunk: Buffer) => {
+    stderrChunks.push(chunk);
+  });
+  const exitPromise = new Promise<void>((resolve, reject) => {
+    tarProc.on("error", reject);
+    tarProc.on("close", (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        const errText = Buffer.concat(stderrChunks).toString("utf8").trim();
+        reject(
+          new Error(`tar extraction exited with code ${String(code)}${errText ? `: ${errText}` : ""}`),
+        );
+      }
+    });
+  });
+  if (!tarProc.stdin) {
+    tarProc.kill("SIGKILL");
+    throw new Error("Failed to open stdin stream for tar extraction.");
+  }
+  await Promise.all([
+    pipeline(Readable.from(zstBuf), createZstdDecompress(), tarProc.stdin),
+    exitPromise,
+  ]);
+  sanitizeExtractedDirectoryTree(destDir);
 }
 
 async function createStreamingTarZstArchive(
@@ -500,7 +866,7 @@ async function createStreamingTarZstArchive(
   entries: readonly string[],
   destArchivePath: string,
 ): Promise<void> {
-  const tarProc = spawn("tar", ["-cf", "-", "-C", parentDir, ...entries], {
+  const tarProc = spawn("tar", ["-cf", "-", "-C", parentDir, "--", ...entries], {
     stdio: ["ignore", "pipe", "pipe"],
   });
   const stderrChunks: Buffer[] = [];
@@ -793,7 +1159,194 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     };
 
     if (assertion.baseline_source === "baseline_variant") {
-      return findExplicitBaselineDir() ?? findPackageBaselineDir() ?? findPackageOvfFile();
+      const explicitBaseline = findExplicitBaselineDir();
+      if (explicitBaseline) {
+        return explicitBaseline;
+      }
+      if (this.hubBaseUrl && (assignment.campaign_baseline_run_id || assignment.campaign_id)) {
+        try {
+          const jsonHeaders: Record<string, string> = { Accept: "application/json" };
+          const binHeaders: Record<string, string> = {};
+          if (this.workerToken) {
+            jsonHeaders.Authorization = `Bearer ${this.workerToken}`;
+            binHeaders.Authorization = `Bearer ${this.workerToken}`;
+          }
+
+          type HubArtifactMeta = { relative_path?: string; sha256?: string };
+          type HubAttemptSummary = {
+            attempt_id?: string;
+            status?: string;
+            verdict?: string | null;
+            artifacts?: readonly HubArtifactMeta[];
+            result?: { artifacts?: readonly HubArtifactMeta[] } | null;
+          };
+          type HubRunSummary = {
+            lab_run_id?: string;
+            status?: string;
+            requested_solver_spec?: {
+              variant_id?: string | null;
+              sweep_param_value?: string | null;
+              sweep_param_numeric?: number | null;
+            } | null;
+            attempts?: readonly HubAttemptSummary[];
+          };
+
+          let baselineRun: HubRunSummary | null = null;
+          const targetVariantId =
+            typeof assertion.baseline_variant_id === "string" && assertion.baseline_variant_id.trim()
+              ? assertion.baseline_variant_id.trim()
+              : null;
+          if (targetVariantId && assignment.campaign_id) {
+            const listUrl = `${this.hubBaseUrl}/api/runs?campaign_id=${encodeURIComponent(assignment.campaign_id)}&view=full&limit=100`;
+            const listRes = await fetch(listUrl, {
+              headers: jsonHeaders,
+              signal: AbortSignal.timeout(15_000),
+            });
+            if (listRes.ok) {
+              const page = (await listRes.json()) as { runs?: readonly HubRunSummary[] };
+              const candidates = (page.runs ?? []).filter(
+                (r) =>
+                  r.lab_run_id !== assignment.lab_run_id &&
+                  (r.requested_solver_spec?.variant_id?.trim() ?? null) === targetVariantId,
+              );
+              const curNum = assignment.requested_solver_spec?.sweep_param_numeric ?? null;
+              const curVal = assignment.requested_solver_spec?.sweep_param_value?.trim() || null;
+              baselineRun =
+                candidates.find((r) => {
+                  const rNum = r.requested_solver_spec?.sweep_param_numeric ?? null;
+                  if (curNum !== null || rNum !== null) return curNum !== null && rNum === curNum;
+                  const rVal = r.requested_solver_spec?.sweep_param_value?.trim() || null;
+                  return curVal === rVal;
+                }) ??
+                candidates[0] ??
+                null;
+            }
+          }
+
+          if (
+            !baselineRun &&
+            assignment.campaign_baseline_run_id &&
+            assignment.campaign_baseline_run_id !== assignment.lab_run_id
+          ) {
+            const runUrl = `${this.hubBaseUrl}/api/runs/${encodeURIComponent(assignment.campaign_baseline_run_id)}`;
+            const runRes = await fetch(runUrl, {
+              headers: jsonHeaders,
+              signal: AbortSignal.timeout(15_000),
+            });
+            if (runRes.ok) {
+              const body = (await runRes.json()) as { run?: HubRunSummary };
+              baselineRun = body.run ?? null;
+            }
+          }
+
+          const attempts = Array.isArray(baselineRun?.attempts) ? baselineRun!.attempts! : [];
+          const chosenAttempt =
+            [...attempts].reverse().find((a) => a.status === "completed") ??
+            attempts[attempts.length - 1] ??
+            null;
+          const baseAttemptId =
+            typeof chosenAttempt?.attempt_id === "string" && chosenAttempt.attempt_id.trim()
+              ? chosenAttempt.attempt_id.trim()
+              : null;
+
+          if (baseAttemptId) {
+            let artifacts: readonly HubArtifactMeta[] =
+              chosenAttempt?.artifacts ?? chosenAttempt?.result?.artifacts ?? [];
+            if (artifacts.length === 0) {
+              const artsUrl = `${this.hubBaseUrl}/api/attempts/${encodeURIComponent(baseAttemptId)}/artifacts`;
+              const artsRes = await fetch(artsUrl, {
+                headers: jsonHeaders,
+                signal: AbortSignal.timeout(15_000),
+              });
+              if (artsRes.ok) {
+                const artsBody = (await artsRes.json()) as { artifacts?: readonly HubArtifactMeta[] };
+                artifacts = artsBody.artifacts ?? [];
+              }
+            }
+
+            const findArt = (relName: string): HubArtifactMeta | null =>
+              artifacts.find(
+                (a) =>
+                  typeof a.relative_path === "string" &&
+                  a.relative_path.replace(/\\/g, "/").toLowerCase() === relName.toLowerCase(),
+              ) ?? null;
+
+            const downloadVerifiedArtifact = async (art: HubArtifactMeta, relFallback: string): Promise<Buffer | null> => {
+              const rel = (art.relative_path ?? relFallback).replace(/\\/g, "/");
+              const encodedRel = rel.split("/").map(encodeURIComponent).join("/");
+              const fileUrl = `${this.hubBaseUrl}/api/attempts/${encodeURIComponent(baseAttemptId)}/artifacts/${encodedRel}`;
+              const fileRes = await fetch(fileUrl, {
+                headers: binHeaders,
+                signal: AbortSignal.timeout(60_000),
+              });
+              if (!fileRes.ok) return null;
+              const buf = Buffer.from(await fileRes.arrayBuffer());
+              const expSha = typeof art.sha256 === "string" ? art.sha256.trim().toLowerCase() : "";
+              if (/^[a-f0-9]{64}$/.test(expSha)) {
+                const actSha = createHash("sha256").update(buf).digest("hex");
+                if (actSha !== expSha) {
+                  throw new Error(
+                    `Niezgodność SHA-256 artefaktu bazowego '${rel}' (${actSha} != ${expSha}).`,
+                  );
+                }
+              }
+              return buf;
+            };
+
+            const safeAttTag = baseAttemptId.replace(/[^a-zA-Z0-9._-]/g, "_");
+            const zarrArchiveArt = findArt("final_field.zarr.tar.zst");
+            if (zarrArchiveArt) {
+              const extractRoot = path.join(ctx.workDir, "_baseline_field3d", safeAttTag);
+              const readyMarker = path.join(ctx.workDir, "_baseline_field3d", `${safeAttTag}.ready`);
+              if (existsSync(readyMarker) && existsSync(extractRoot)) {
+                return extractRoot;
+              }
+              const archiveBuf = await downloadVerifiedArtifact(
+                zarrArchiveArt,
+                "final_field.zarr.tar.zst",
+              );
+              if (archiveBuf) {
+                rmSync(extractRoot, { recursive: true, force: true });
+                await extractTarZstBufferToDir(archiveBuf, extractRoot);
+                for (const companionRel of ["fem_mesh_ir.json", "metadata.json"]) {
+                  const destComp = path.join(extractRoot, companionRel);
+                  if (!existsSync(destComp)) {
+                    const compArt = findArt(companionRel);
+                    if (compArt) {
+                      const compBuf = await downloadVerifiedArtifact(compArt, companionRel);
+                      if (compBuf) {
+                        writeFileSync(destComp, compBuf);
+                      }
+                    }
+                  }
+                }
+                writeFileSync(readyMarker, "ok\n", "utf8");
+                return extractRoot;
+              }
+            }
+
+            const ovfArt = findArt("final_m.ovf");
+            if (ovfArt) {
+              const ovfBuf = await downloadVerifiedArtifact(ovfArt, "final_m.ovf");
+              if (ovfBuf) {
+                const ovfDestDir = path.join(ctx.workDir, "_baseline_field3d");
+                mkdirSync(ovfDestDir, { recursive: true });
+                const ovfDest = path.join(ovfDestDir, `${safeAttTag}_final_m.ovf`);
+                writeFileSync(ovfDest, ovfBuf);
+                return ovfDest;
+              }
+            }
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          ctx.appendLog(
+            "execution",
+            `[FIELD3D] Ostrzeżenie pobierania bazowego pola 3D (baseline_variant) z Huba: ${msg}`,
+            "stderr",
+          );
+        }
+      }
+      return findPackageBaselineDir() ?? findPackageOvfFile();
     }
     if (assertion.baseline_source === "oracle_mumax3") {
       return findPackageOvfFile() ?? findExplicitBaselineDir() ?? findPackageBaselineDir();
@@ -1210,12 +1763,17 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         (assignment.requested_lane === "fdm_cpu" ||
           assignment.requested_lane === "fem_cpu" ||
           assignment.requested_profile.toLowerCase().includes("cpu")));
-    const field3dAssertions = (assignment.manifest?.assertions ?? []).filter(
+    const allField3dAssertions = (assignment.manifest?.assertions ?? []).filter(
       (a): a is Field3dCloseAssertion =>
         Boolean(a && typeof a === "object" && a.kind === "field3d.close"),
     );
-    // Native FEM, CUDA, and 3D field comparator runs require Zarr spatial outputs.
-    const nativeFieldWriter = field3dAssertions.length > 0 ||
+    const field3dAssertions = allField3dAssertions.filter(
+      (a) => !isCurrentAttemptBaselineForField3dAssertion(assignment, a),
+    );
+    const retainPolicy = resolveRetainRawFieldArchivePolicy(assignment);
+    const forceRetainForBaseline = isCampaignBaselineForField3d(assignment);
+    // Native FEM, CUDA, and 3D field comparator/baseline runs require Zarr spatial outputs.
+    const nativeFieldWriter = allField3dAssertions.length > 0 ||
       reqSpec?.discretization === "fem" ||
       assignment.requested_lane === "fem_cpu" || assignment.requested_lane === "fem_gpu" ||
       reqSpec?.device === "gpu" || assignment.requested_lane === "fdm_gpu" ||
@@ -1307,6 +1865,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     let containerPreparedField3dSpecs: Array<Field3dCloseAssertion & { readonly reference_path: string }> | null = null;
     let containerField3dErrorDetail: string | null = null;
     let unpackedContainerCandidateStage = false;
+    let stagedContainerFinalArchive: { readonly path: string; readonly format: "zst" | "gz" } | null = null;
     try {
       if (useContainerBackendExec && ctx.executeFullmagBackendPython) {
         const scriptRelPath = path.relative(ctx.packageDir, scriptPath).replace(/\\/g, "/");
@@ -1476,10 +2035,19 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         if (ephemeralDir) {
           safeContainerEnv.TESTLAB_SCRATCH_DIR = `${ephemeralDir}/scratch_stages`;
         }
+        safeContainerEnv.FULLMAGVALID_RETAIN_RAW_FIELD_ARCHIVE = retainPolicy;
+        if (forceRetainForBaseline) {
+          safeContainerEnv.FULLMAGVALID_FORCE_RETAIN_BASELINE_ARCHIVE = "1";
+        }
         if (stagedContainerField3dSpecRel) {
           safeContainerEnv.FULLMAGVALID_FIELD3D_SPEC_REL_PATH = stagedContainerField3dSpecRel;
-        } else if (exportContainerCandidateStage) {
-          safeContainerEnv.FULLMAGVALID_FIELD3D_EXPORT_STAGE_BUNDLE = "1";
+        } else {
+          if (exportContainerCandidateStage) {
+            safeContainerEnv.FULLMAGVALID_FIELD3D_EXPORT_STAGE_BUNDLE = "1";
+          }
+          if (field3dAssertions.length > 0) {
+            safeContainerEnv.FULLMAGVALID_HOST_PENDING_FIELD3D = "1";
+          }
         }
         if (isExplicitCpuRun) {
           safeContainerEnv.CUDA_VISIBLE_DEVICES = "";
@@ -1541,6 +2109,27 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
             } catch (unpackErr) {
               containerField3dErrorDetail =
                 unpackErr instanceof Error ? unpackErr.message : String(unpackErr);
+            }
+            continue;
+          }
+          if (
+            normPath === "_retained_final_field.tar.zst" ||
+            normPath === "_retained_final_field.tar.gz" ||
+            normPath === "final_field.zarr.tar.zst"
+          ) {
+            const isGz = normPath.endsWith(".gz");
+            const stagedArchPath = path.join(
+              ctx.workDir,
+              isGz ? "_staged_container_final_field.tar.gz" : "_staged_container_final_field.tar.zst",
+            );
+            try {
+              writeFileSync(stagedArchPath, Buffer.from(outFile.contentBase64, "base64"));
+              stagedContainerFinalArchive = {
+                path: stagedArchPath,
+                format: isGz ? "gz" : "zst",
+              };
+            } catch {
+              // Ignore write error; logged below if archive retention fails.
             }
             continue;
           }
@@ -1938,36 +2527,77 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       await ctx.uploadFile(rel, path.join(ctx.outputDir, rel), undefined, "worker");
     }
 
-    const retainPolicy = resolveRetainRawFieldArchivePolicy(assignment);
+    const field3dThresholdFailed = didField3dReportExceedThresholds(
+      path.join(ctx.outputDir, "field3d_comparison.json"),
+      field3dAssertions,
+    );
     const shouldRetainRawFieldArchive =
-      retainPolicy === "always" || (retainPolicy === "on_failure" && exitCode !== 0);
-    if (shouldRetainRawFieldArchive) {
-      const archiveTarget = findFinalFieldArchiveTarget(ctx.workDir, scratchDir, ctx.outputDir);
-      if (archiveTarget) {
+      forceRetainForBaseline ||
+      retainPolicy === "always" ||
+      (retainPolicy === "on_failure" &&
+        (exitCode !== 0 || field3dFailureCheck !== null || field3dThresholdFailed));
+    try {
+      if (shouldRetainRawFieldArchive) {
+        const archiveTarget = findFinalFieldArchiveTarget(ctx.workDir, scratchDir, ctx.outputDir);
         const archivePath = path.join(ctx.workDir, "final_field.zarr.tar.zst");
-        try {
-          await createStreamingTarZstArchive(
-            archiveTarget.parentDir,
-            archiveTarget.entries,
-            archivePath,
-          );
-          await ctx.uploadFile(
-            "final_field.zarr.tar.zst",
-            archivePath,
-            "application/zstd",
-            "worker",
-          );
-          outputFiles.push("final_field.zarr.tar.zst");
-        } catch (archErr) {
-          const msg = archErr instanceof Error ? archErr.message : String(archErr);
-          ctx.appendLog(
-            "execution",
-            `OSTRZEŻENIE archiwizacji final_field.zarr.tar.zst: ${msg}`,
-            "stderr",
-          );
-        } finally {
-          rmSync(archivePath, { force: true });
+        if (archiveTarget) {
+          try {
+            await createStreamingTarZstArchive(
+              archiveTarget.parentDir,
+              archiveTarget.entries,
+              archivePath,
+            );
+            await ctx.uploadFile(
+              "final_field.zarr.tar.zst",
+              archivePath,
+              "application/zstd",
+              "worker",
+            );
+            outputFiles.push("final_field.zarr.tar.zst");
+          } catch (archErr) {
+            const msg = archErr instanceof Error ? archErr.message : String(archErr);
+            ctx.appendLog(
+              "execution",
+              `OSTRZEŻENIE archiwizacji final_field.zarr.tar.zst: ${msg}`,
+              "stderr",
+            );
+          } finally {
+            rmSync(archivePath, { force: true });
+          }
+        } else if (stagedContainerFinalArchive && existsSync(stagedContainerFinalArchive.path)) {
+          try {
+            let uploadSourcePath = stagedContainerFinalArchive.path;
+            if (stagedContainerFinalArchive.format === "gz") {
+              await pipeline(
+                createReadStream(stagedContainerFinalArchive.path),
+                createGunzip(),
+                createZstdCompress(),
+                createWriteStream(archivePath),
+              );
+              uploadSourcePath = archivePath;
+            }
+            await ctx.uploadFile(
+              "final_field.zarr.tar.zst",
+              uploadSourcePath,
+              "application/zstd",
+              "worker",
+            );
+            outputFiles.push("final_field.zarr.tar.zst");
+          } catch (archErr) {
+            const msg = archErr instanceof Error ? archErr.message : String(archErr);
+            ctx.appendLog(
+              "execution",
+              `OSTRZEŻENIE archiwizacji kontenerowego final_field.zarr.tar.zst: ${msg}`,
+              "stderr",
+            );
+          } finally {
+            rmSync(archivePath, { force: true });
+          }
         }
+      }
+    } finally {
+      if (stagedContainerFinalArchive) {
+        rmSync(stagedContainerFinalArchive.path, { force: true });
       }
     }
 

@@ -2968,19 +2968,32 @@ def _count_and_validate_fem_mesh_cells(cells: Any, *, n_nodes: int | None = None
 
 
 def _compute_fem_mesh_topology_fingerprints(mesh_ir: Mapping[str, Any]) -> set[str]:
-    explicit_fp = mesh_ir.get("topology_fingerprint")
-    if isinstance(explicit_fp, str) and explicit_fp.strip():
-        return {explicit_fp.strip()}
+    raw_explicit = mesh_ir.get("topology_fingerprint")
+    explicit_fp = (
+        raw_explicit.strip()
+        if isinstance(raw_explicit, str) and raw_explicit.strip()
+        else None
+    )
 
     raw_nodes = mesh_ir.get("nodes")
     cells = mesh_ir.get("cells")
+    if raw_nodes is None and cells is None:
+        return {explicit_fp} if explicit_fp is not None else set()
     if not isinstance(raw_nodes, list) or not isinstance(cells, Mapping):
+        if explicit_fp is not None:
+            raise RuntimeError(
+                "FEM MeshIR specifies topology_fingerprint alongside malformed nodes/cells geometry"
+            )
         return set()
 
     nodes_f: list[list[float]] = []
     for nd in raw_nodes:
         nv = _finite_vector(nd)
         if nv is None:
+            if explicit_fp is not None:
+                raise RuntimeError(
+                    "FEM MeshIR specifies topology_fingerprint alongside non-finite node coordinates"
+                )
             return set()
         nodes_f.append([float(nv[0]), float(nv[1]), float(nv[2])])
 
@@ -3143,6 +3156,20 @@ def _compute_fem_mesh_topology_fingerprints(mesh_ir: Mapping[str, Any]) -> set[s
         candidates.add(f"sha256:{hashlib.sha256(buf).hexdigest()}")
     except (KeyError, struct.error, TypeError, ValueError):
         pass
+
+    if explicit_fp is not None:
+        norm_explicit = (
+            explicit_fp if explicit_fp.startswith("sha256:") else f"sha256:{explicit_fp}"
+        )
+        norm_candidates = {
+            fp if fp.startswith("sha256:") else f"sha256:{fp}"
+            for fp in candidates
+        }
+        if not norm_candidates or norm_explicit not in norm_candidates:
+            raise RuntimeError(
+                f"FEM MeshIR self-inconsistent topology_fingerprint: "
+                f"explicit={explicit_fp!r}, recomputed={sorted(candidates)!r}"
+            )
 
     return candidates
 

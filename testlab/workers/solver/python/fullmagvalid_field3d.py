@@ -1172,6 +1172,25 @@ def _resolve_stage_dir(scratch_or_stage_dir: str | Path, stage_id: str | None = 
     if not root.is_dir():
         raise FileNotFoundError(f"Scratch/stage directory does not exist: {root}")
 
+    if root.name.lower().endswith(".zarr") or (root / ".zarray").is_file() or (root / ".zgroup").is_file():
+        cur = root
+        for _ in range(3):
+            parent = cur.parent
+            if parent == cur or not parent.is_dir():
+                break
+            if any(
+                (parent / rel).is_file()
+                for rel in (
+                    "metadata.json",
+                    "artifacts/metadata.json",
+                    "fem_mesh_ir.json",
+                    "artifacts/fem_mesh_ir.json",
+                )
+            ):
+                return parent
+            cur = parent
+        return root
+
     def looks_like_stage(d: Path) -> bool:
         return any(
             (d / rel).exists()
@@ -1440,12 +1459,18 @@ def load_fem_zarr_dataset(
     *,
     stage_id: str | None = None,
     quantity: str = "m",
+    fem_mesh_ir_path: str | Path | None = None,
 ) -> Field3dDataset:
     """Load Fullmag FEM Zarr v2 spatial field + `fem_mesh_ir.json`, cross-checking `metadata.json`."""
     stage_dir = _resolve_stage_dir(scratch_or_stage_dir, stage_id=stage_id)
-    mesh_candidates = (
-        stage_dir / "fem_mesh_ir.json",
-        stage_dir / "artifacts" / "fem_mesh_ir.json",
+    mesh_candidates: list[Path] = []
+    if fem_mesh_ir_path is not None and str(fem_mesh_ir_path).strip():
+        mesh_candidates.append(Path(fem_mesh_ir_path))
+    mesh_candidates.extend(
+        (
+            stage_dir / "fem_mesh_ir.json",
+            stage_dir / "artifacts" / "fem_mesh_ir.json",
+        )
     )
     mesh_doc: dict[str, Any] | None = None
     for cand in mesh_candidates:
@@ -1765,6 +1790,11 @@ def load_fdm_zarr_dataset(
         )
 
     # Single-grid FDM (including fdm_eigen where grid metadata lives under artifact_layout.grid)
+    zarr_attrs = (
+        (_read_json_dict(array_dir / ".zattrs") or {})
+        if array_dir is not None
+        else (_read_json_dict(stage_dir / ".zattrs") or {})
+    )
     art_grid = art_layout.get("grid") if isinstance(art_layout.get("grid"), Mapping) else {}
     bplan_grid = bplan.get("grid") if isinstance(bplan.get("grid"), Mapping) else {}
     raw_cells = art_layout.get("grid_cells")
@@ -1772,6 +1802,8 @@ def load_fdm_zarr_dataset(
         raw_cells = art_grid.get("cells")
     if raw_cells is None:
         raw_cells = bplan_grid.get("cells")
+    if raw_cells is None:
+        raw_cells = zarr_attrs.get("grid_cells") or zarr_attrs.get("grid_nodes")
     if array_dir is not None and raw_cells is None:
         zarr_meta = _read_json_dict(array_dir / ".zarray") or {}
         shp = zarr_meta.get("shape")
@@ -1789,6 +1821,8 @@ def load_fdm_zarr_dataset(
         or art_grid.get("cell_size")
         or bplan.get("cell_size")
         or bplan_grid.get("cell_size")
+        or zarr_attrs.get("cell_size")
+        or zarr_attrs.get("cell_size_m")
     )
     if csize is None:
         raise ValueError(f"Missing FDM cell_size in metadata.json ({stage_dir})")
@@ -1798,6 +1832,7 @@ def load_fdm_zarr_dataset(
         or art_grid.get("origin_m")
         or bplan.get("origin_m")
         or bplan_grid.get("origin_m")
+        or zarr_attrs.get("origin_m")
     )
     if origin is None:
         # Default Fullmag centered grid [-Lx/2..+Lx/2]
@@ -1832,17 +1867,30 @@ def load_zarr_dataset(
     *,
     stage_id: str | None = None,
     quantity: str = "m",
+    fem_mesh_ir_path: str | Path | None = None,
 ) -> Field3dDataset:
     stage_dir = _resolve_stage_dir(scratch_or_stage_dir, stage_id=stage_id)
-    if (stage_dir / "fem_mesh_ir.json").is_file() or (
-        stage_dir / "artifacts" / "fem_mesh_ir.json"
-    ).is_file():
-        return load_fem_zarr_dataset(stage_dir, quantity=quantity)
+    if (
+        (fem_mesh_ir_path is not None and str(fem_mesh_ir_path).strip())
+        or (stage_dir / "fem_mesh_ir.json").is_file()
+        or (stage_dir / "artifacts" / "fem_mesh_ir.json").is_file()
+    ):
+        return load_fem_zarr_dataset(
+            scratch_or_stage_dir,
+            stage_id=stage_id,
+            quantity=quantity,
+            fem_mesh_ir_path=fem_mesh_ir_path,
+        )
     meta = _load_stage_metadata(stage_dir)
     art = meta.get("artifact_layout") if isinstance(meta.get("artifact_layout"), Mapping) else {}
     if str(art.get("backend") or "").strip().lower().startswith("fem"):
-        return load_fem_zarr_dataset(stage_dir, quantity=quantity)
-    return load_fdm_zarr_dataset(stage_dir, quantity=quantity)
+        return load_fem_zarr_dataset(
+            scratch_or_stage_dir,
+            stage_id=stage_id,
+            quantity=quantity,
+            fem_mesh_ir_path=fem_mesh_ir_path,
+        )
+    return load_fdm_zarr_dataset(scratch_or_stage_dir, stage_id=stage_id, quantity=quantity)
 
 
 def load_field3d_dataset(
@@ -1850,12 +1898,18 @@ def load_field3d_dataset(
     *,
     stage_id: str | None = None,
     quantity: str = "m",
+    fem_mesh_ir_path: str | Path | None = None,
 ) -> Field3dDataset:
     p = Path(path)
     if p.is_file():
         return load_ovf2_dataset(p, quantity=quantity)
     if p.is_dir():
-        return load_zarr_dataset(p, stage_id=stage_id, quantity=quantity)
+        return load_zarr_dataset(
+            p,
+            stage_id=stage_id,
+            quantity=quantity,
+            fem_mesh_ir_path=fem_mesh_ir_path,
+        )
     raise FileNotFoundError(f"Field3D dataset path not found: {p}")
 
 
@@ -3088,6 +3142,26 @@ def _build_paired_samples(
 
         if candidate.kind == "fem":
             quad_pts, cand_vol = _build_fem_quadrature_samples(candidate)
+        elif candidate.kind == "fdm_multilayer" and candidate.layers:
+            quad_pts = []
+            cand_vol = 0.0
+            for layer in candidate.layers:
+                lnx, lny, lnz = layer.grid_nodes
+                ldx, ldy, ldz = layer.cell_size_m
+                lox, loy, loz = layer.origin_m
+                cvol = ldx * ldy * ldz
+                idx = 0
+                for iz in range(lnz):
+                    zc = loz + (iz + 0.5) * ldz
+                    for iy in range(lny):
+                        yc = loy + (iy + 0.5) * ldy
+                        for ix in range(lnx):
+                            if layer.active_mask[idx]:
+                                cand_vol += cvol
+                                xc = lox + (ix + 0.5) * ldx
+                                c_ms = layer.ms_values[idx] if layer.ms_values is not None else 1.0
+                                quad_pts.append(QuadratureSample((xc, yc, zc), cvol, c_ms, layer.values[idx]))
+                            idx += 1
         else:
             assert candidate.grid_nodes is not None and candidate.cell_size_m is not None and candidate.origin_m is not None
             cnx, cny, cnz = candidate.grid_nodes
@@ -3824,18 +3898,34 @@ def run_field3d_comparison_to_dir(
     reference_path: str | Path,
     spec: Any,
     out_dir: str | Path,
+    reference_fem_mesh_ir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Execute one or more `field3d.close` assertions and write `< 500 KiB` output artifacts."""
     assertions = _parse_assertions_from_spec(spec)
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    dataset_cache: dict[tuple[str, str | None, str], Field3dDataset] = {}
+    dataset_cache: dict[tuple[str, str | None, str, str | None], Field3dDataset] = {}
 
-    def get_ds(src: str | Path, stg: str | None, qty: str) -> Field3dDataset:
-        key = (str(Path(src).resolve()), stg, qty)
+    def get_ds(
+        src: str | Path,
+        stg: str | None,
+        qty: str,
+        mesh_ir_override: str | Path | None = None,
+    ) -> Field3dDataset:
+        resolved_mesh_ir = (
+            str(Path(mesh_ir_override).resolve())
+            if mesh_ir_override is not None and str(mesh_ir_override).strip()
+            else None
+        )
+        key = (str(Path(src).resolve()), stg, qty, resolved_mesh_ir)
         if key not in dataset_cache:
-            dataset_cache[key] = load_field3d_dataset(src, stage_id=stg, quantity=qty)
+            dataset_cache[key] = load_field3d_dataset(
+                src,
+                stage_id=stg,
+                quantity=qty,
+                fem_mesh_ir_path=resolved_mesh_ir,
+            )
         return dataset_cache[key]
 
     by_assertion: dict[str, dict[str, Any]] = {}
@@ -3859,9 +3949,24 @@ def run_field3d_comparison_to_dir(
             if isinstance(rule_ref, str) and rule_ref.strip()
             else Path(reference_path)
         )
+        rule_ref_mesh = rule.get("reference_fem_mesh_ir") or rule.get("reference_fem_mesh_ir_path")
+        eff_ref_mesh = (
+            Path(rule_ref_mesh)
+            if isinstance(rule_ref_mesh, str) and rule_ref_mesh.strip()
+            else (
+                Path(reference_fem_mesh_ir)
+                if reference_fem_mesh_ir is not None and str(reference_fem_mesh_ir).strip()
+                else None
+            )
+        )
 
         cand_ds = get_ds(candidate_scratch, stg, qty)
-        ref_ds = get_ds(eff_ref_path, stg if eff_ref_path.is_dir() else None, qty)
+        ref_ds = get_ds(
+            eff_ref_path,
+            stg if eff_ref_path.is_dir() else None,
+            qty,
+            eff_ref_mesh if eff_ref_path.is_dir() else None,
+        )
         comp_res = compare_field3d(
             cand_ds,
             ref_ds,
@@ -3926,7 +4031,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--reference",
         required=True,
-        help="Path to reference OVF 2.0 file (final_m.ovf) or baseline Zarr scratch directory",
+        help="Path to reference OVF 2.0 file (final_m.ovf) or baseline Zarr scratch/store directory",
+    )
+    parser.add_argument(
+        "--reference-fem-mesh-ir",
+        default="",
+        help="Optional explicit path to reference fem_mesh_ir.json when --reference is a FEM Zarr directory",
     )
     parser.add_argument(
         "--spec-json",
@@ -3945,6 +4055,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         reference_path=args.reference,
         spec=spec_obj,
         out_dir=args.out_dir,
+        reference_fem_mesh_ir=args.reference_fem_mesh_ir.strip() or None,
     )
     return 0
 

@@ -15,6 +15,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { zstdDecompressSync } from "node:zlib";
 
 import type { WorkerCompleteAttemptRequest } from "@testlab/contracts";
 import {
@@ -1282,6 +1283,709 @@ test("ProcessSolverTargetAdapter container exec_solver path enforces 10 MiB exec
       assert.equal(rel.includes(".zarr"), false);
       assert.equal(rel.startsWith("_field3d_"), false);
     }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("container exec_solver preserves final_field.zarr.tar.zst on exit_code != 0 with retain_raw_field_archive='on_failure' and on 'always', without leaking on clean 'on_failure' or 'never'", async () => {
+  const provisionerModUrl = new URL(
+    "../../../adapters/fullmag-provisioner/server.mjs",
+    import.meta.url,
+  ).href;
+  const { EXEC_SOLVER_STAGE_SCRIPT, EXEC_SOLVER_COLLECT_SCRIPT } = (await import(
+    provisionerModUrl
+  )) as {
+    EXEC_SOLVER_STAGE_SCRIPT: string;
+    EXEC_SOLVER_COLLECT_SCRIPT: string;
+  };
+
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "fmv-cont-retain-zarr-"));
+  const cacheDir = path.join(tmpRoot, "oracle-ovf-cache");
+  const containerSimRoot = path.join(tmpRoot, "sim-container-fs");
+  mkdirSync(cacheDir, { recursive: true });
+  mkdirSync(containerSimRoot, { recursive: true });
+
+  const mx3Small = "SetGridsize(40, 20, 5)\n// container retain test\n";
+  const mx3SmallSha = createHash("sha256").update(mx3Small, "utf8").digest("hex");
+  const smallOvfBuf = makeVortexOvf2Binary8({
+    nx: 40,
+    ny: 20,
+    nz: 5,
+    lx: 40.0e-9,
+    ly: 20.0e-9,
+    lz: 5.0e-9,
+    origin: [0.0, 0.0, 0.0],
+  });
+  const smallCachedOvf = path.join(cacheDir, mx3SmallSha, "final_m.ovf");
+  mkdirSync(path.dirname(smallCachedOvf), { recursive: true });
+  writeFileSync(smallCachedOvf, smallOvfBuf);
+
+  const uploadedByAttempt = new Map<string, Map<string, Buffer>>();
+  const completions = new Map<string, WorkerCompleteAttemptRequest>();
+  const provisionJobs = new Map<
+    string,
+    { status: "ready" | "failed"; result: Record<string, unknown> | null; error: string | null }
+  >();
+  let jobCounter = 0;
+
+  type RetainCase = {
+    attemptId: string;
+    retainPolicy: "never" | "on_failure" | "always";
+    failExit: boolean;
+  };
+  const queue: RetainCase[] = [
+    { attemptId: "att_cont_retain_never_err", retainPolicy: "never", failExit: true },
+    { attemptId: "att_cont_retain_on_fail_ok", retainPolicy: "on_failure", failExit: false },
+    { attemptId: "att_cont_retain_on_fail_err", retainPolicy: "on_failure", failExit: true },
+    { attemptId: "att_cont_retain_always_ok", retainPolicy: "always", failExit: false },
+  ];
+
+  const EXEC_SOLVER_SAFE_ENV_RE =
+    /^(?:FULLMAGVALID_[A-Z0-9_]+|TESTLAB_[A-Z0-9_]+|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|PYTHONUNBUFFERED)$/;
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    const rawBody = Buffer.concat(chunks);
+
+    if (req.method === "POST" && url.pathname === "/api/workers/register") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ worker: { worker_id: "w-cont-retain" } }));
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/workers/claim") {
+      const next = queue.shift();
+      if (!next) {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      const pkgSha = next.failExit ? "e".repeat(64) : "d".repeat(64);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          assignment: {
+            attempt_id: next.attemptId,
+            lab_run_id: `run_${next.attemptId}`,
+            scenario_id: "sc-cont-retain",
+            version_id: "v1",
+            mode: "solver_headless",
+            ui_scope: null,
+            target_checkout: "master",
+            evidence_tier: "runtime_solver",
+            environment: {
+              environment_id: "env-docker-fullmag",
+              label: "Fullmag Docker",
+              worker_type: "runner-solver",
+              capabilities: ["python3", "cpu", "fullmag-checkout-provision"],
+            },
+            requested_profile: "fullmag-fem-cpu",
+            requested_solver_spec: {
+              engine: "fullmag",
+              discretization: "fem",
+              device: "cpu",
+              precision: "double",
+            },
+            timeout_s: 30,
+            manifest: {
+              schema_version: "testlab/v1",
+              scenario_id: "sc-cont-retain",
+              title: "Container Retain Raw Field Archive",
+              mode: "solver_headless",
+              entrypoint: "scenario.py",
+              target: "local",
+              profile: "fullmag-fem-cpu",
+              timeout_s: 30,
+              inputs: [],
+              steps: [{ step_id: "s1", action: "Run" }],
+              assertions: [
+                {
+                  assertion_id: "f3d_retain",
+                  kind: "field3d.close",
+                  quantity: "m",
+                  baseline_source: "oracle_mumax3",
+                  invariance: "none",
+                  max_rel_l2_interior: 0.05,
+                  interior_margin_cells: 1.0,
+                  retain_raw_field_archive: next.retainPolicy,
+                },
+              ],
+            },
+            manifest_yaml: "",
+            package_sha256: pkgSha,
+            layout: "flat",
+            required_resources: ["solver_compute"],
+            lease_token: "lease_tok",
+            lease_generation: 1,
+            lease_expires_at: new Date(Date.now() + 120_000).toISOString(),
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && url.pathname.startsWith("/api/workers/packages/")) {
+      const isFail = url.pathname.endsWith("e".repeat(64));
+      const baseScript = buildFemVortexScenarioScript(1.0, 1.0);
+      const scenarioPy = isFail
+        ? `${baseScript}\nimport sys as _sys\n_sys.exit(2)\n`
+        : baseScript;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          package: {
+            package_sha256: isFail ? "e".repeat(64) : "d".repeat(64),
+            files: {
+              "scenario.py": scenarioPy,
+              "reference.mx3": mx3Small,
+            },
+          },
+        }),
+      );
+      return;
+    }
+    const provPostMatch = url.pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/provision$/);
+    if (req.method === "POST" && provPostMatch) {
+      const attemptId = decodeURIComponent(provPostMatch[1]!);
+      const body = JSON.parse(rawBody.toString("utf8")) as {
+        mode?: string;
+        checkout_id?: string;
+        exec_payload?: {
+          script_rel_path?: string;
+          files?: Array<{ path: string; content_base64: string }>;
+          env?: Record<string, string>;
+        };
+      };
+      jobCounter += 1;
+      const jobId = `pjob_ret_${jobCounter}`;
+      const ephDir = path.join(containerSimRoot, attemptId);
+
+      if (body.mode === "reuse_or_build" || body.mode === "rebuild") {
+        mkdirSync(ephDir, { recursive: true });
+        provisionJobs.set(jobId, {
+          status: "ready",
+          error: null,
+          result: {
+            checkout_id: body.checkout_id ?? "master",
+            branch: "master",
+            commit_sha: "224567c6d85b4cde4b8cb84ebfcd385019dbde6d",
+            compose_project: "fullmag-master",
+            reused_running_group: true,
+            target_url: "http://127.0.0.1:18080",
+            backend_api_url: "http://127.0.0.1:18080",
+            backend_container: "fullmag-master-backend-1",
+            ephemeral_dir: ephDir,
+            results_dir: path.join(ephDir, "results"),
+            temp_dir: path.join(ephDir, "temp"),
+          },
+        });
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ job: { job_id: jobId, status: "ready" } }));
+        return;
+      }
+      if (body.mode === "cleanup") {
+        rmSync(ephDir, { recursive: true, force: true });
+        provisionJobs.set(jobId, {
+          status: "ready",
+          error: null,
+          result: { cleaned: true, detached_network: false },
+        });
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ job: { job_id: jobId, status: "ready" } }));
+        return;
+      }
+      if (body.mode === "exec_solver") {
+        execFileSync("python3", ["-B", "-c", EXEC_SOLVER_STAGE_SCRIPT, ephDir], {
+          input: JSON.stringify({ files: body.exec_payload?.files ?? [] }),
+          encoding: "utf8",
+          timeout: 15_000,
+          maxBuffer: 16 * 1024 * 1024,
+        });
+        const outDir = path.join(ephDir, "output");
+        const cleanEnv: Record<string, string> = {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+        };
+        for (const [k, v] of Object.entries(body.exec_payload?.env ?? {})) {
+          if (!EXEC_SOLVER_SAFE_ENV_RE.test(k)) continue;
+          if (typeof v !== "string" || v.length > 8192 || v.includes("\0")) continue;
+          if (k === "TESTLAB_OUTPUT_DIR" || k === "TESTLAB_PACKAGE_DIR" || k === "TESTLAB_FIXTURES_DIR") {
+            continue;
+          }
+          cleanEnv[k] = v;
+        }
+        cleanEnv.HOME = ephDir;
+        cleanEnv.TMPDIR = path.join(ephDir, "temp");
+        cleanEnv.TESTLAB_OUTPUT_DIR = outDir;
+        cleanEnv.TESTLAB_PACKAGE_DIR = path.join(ephDir, "package");
+        cleanEnv.TESTLAB_FIXTURES_DIR = path.join(ephDir, "package", "fixtures");
+        cleanEnv.PYTHONUNBUFFERED = "1";
+
+        let simExitCode = 0;
+        let simStdout = "";
+        let simStderr = "";
+        try {
+          simStdout = execFileSync(
+            "python3",
+            [
+              "-B",
+              path.join(ephDir, "_testlab_supervisor.py"),
+              path.join(ephDir, "package", body.exec_payload?.script_rel_path ?? "scenario.py"),
+              path.join(ephDir, "_rusage.json"),
+            ],
+            { cwd: outDir, env: cleanEnv, encoding: "utf8", timeout: 30_000 },
+          );
+        } catch (err: unknown) {
+          const e = err as { status?: number; stdout?: string; stderr?: string; message?: string };
+          simExitCode = typeof e.status === "number" ? e.status : 1;
+          simStdout = e.stdout ?? "";
+          simStderr = e.stderr ?? e.message ?? "";
+        }
+
+        const rawCollect = execFileSync(
+          "python3",
+          ["-B", "-c", EXEC_SOLVER_COLLECT_SCRIPT, ephDir],
+          { encoding: "utf8", timeout: 15_000, maxBuffer: 16 * 1024 * 1024 },
+        );
+        const collected = JSON.parse(rawCollect) as {
+          rusage: Record<string, unknown> | null;
+          output_files: Array<{ path: string; content_base64: string }>;
+        };
+        // Immediately destroy ephemeralDir before worker processes outputFiles (mirrors container isolation!)
+        rmSync(ephDir, { recursive: true, force: true });
+
+        provisionJobs.set(jobId, {
+          status: "ready",
+          error: null,
+          result: {
+            exit_code: simExitCode,
+            duration_ms: 20,
+            target_confirmed_stopped: true,
+            stdout: simStdout,
+            stderr: simStderr,
+            rusage: collected.rusage,
+            output_files: collected.output_files,
+          },
+        });
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ job: { job_id: jobId, status: "ready" } }));
+        return;
+      }
+    }
+    const provGetMatch = url.pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/provision\/([^/]+)$/);
+    if (req.method === "GET" && provGetMatch) {
+      const jobId = decodeURIComponent(provGetMatch[2]!);
+      const job = provisionJobs.get(jobId);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          job: {
+            job_id: jobId,
+            status: job?.status ?? "failed",
+            result: job?.result ?? null,
+            error: job?.error ?? null,
+          },
+        }),
+      );
+      return;
+    }
+    const streamMatch = url.pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/artifacts-stream$/);
+    if (req.method === "PUT" && streamMatch) {
+      const attemptId = decodeURIComponent(streamMatch[1]!);
+      const relPath = url.searchParams.get("path") ?? "";
+      if (!uploadedByAttempt.has(attemptId)) uploadedByAttempt.set(attemptId, new Map());
+      uploadedByAttempt.get(attemptId)!.set(relPath, rawBody);
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          artifact: {
+            artifact_id: `art_${relPath}`,
+            attempt_id: attemptId,
+            relative_path: relPath,
+            size_bytes: rawBody.length,
+            sha256: createHash("sha256").update(rawBody).digest("hex"),
+          },
+        }),
+      );
+      return;
+    }
+    const artMatch = url.pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/artifacts$/);
+    if (req.method === "POST" && artMatch) {
+      const attemptId = decodeURIComponent(artMatch[1]!);
+      const parsed = JSON.parse(rawBody.toString("utf8")) as {
+        relative_path: string;
+        content_base64: string;
+      };
+      if (!uploadedByAttempt.has(attemptId)) uploadedByAttempt.set(attemptId, new Map());
+      uploadedByAttempt
+        .get(attemptId)!
+        .set(parsed.relative_path, Buffer.from(parsed.content_base64, "base64"));
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ artifact: { relative_path: parsed.relative_path } }));
+      return;
+    }
+    const completeMatch = url.pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/complete$/);
+    if (req.method === "POST" && completeMatch) {
+      const attemptId = decodeURIComponent(completeMatch[1]!);
+      completions.set(attemptId, JSON.parse(rawBody.toString("utf8")) as WorkerCompleteAttemptRequest);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ run: { lab_run_id: `run_${attemptId}` } }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ attempt: { cancel_requested: false }, events: [], logs: [], stage: {} }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  try {
+    const adapter = new ProcessSolverTargetAdapter({
+      samplePeriodMs: 50,
+      mumax3: { oracleOvfCacheDir: cacheDir },
+    });
+    const loop = createSolverRunnerLoop({
+      baseUrl,
+      workerId: "w-cont-retain",
+      gpuDevices: [],
+      adapter,
+    });
+    while (await loop.runOnce()) {
+      // drain all 4 container retention cases
+    }
+
+    assert.equal(
+      uploadedByAttempt.get("att_cont_retain_never_err")?.has("final_field.zarr.tar.zst"),
+      false,
+      "retain_raw_field_archive='never' must not upload final_field.zarr.tar.zst",
+    );
+    assert.equal(
+      uploadedByAttempt.get("att_cont_retain_on_fail_ok")?.has("final_field.zarr.tar.zst"),
+      false,
+      "retain_raw_field_archive='on_failure' on clean exit_code=0 must not upload final_field.zarr.tar.zst",
+    );
+    assert.equal(
+      uploadedByAttempt.get("att_cont_retain_on_fail_err")?.has("final_field.zarr.tar.zst"),
+      true,
+      "Expected final_field.zarr.tar.zst on container exit_code!=0 with retain_raw_field_archive='on_failure'",
+    );
+    assert.equal(
+      uploadedByAttempt.get("att_cont_retain_always_ok")?.has("final_field.zarr.tar.zst"),
+      true,
+      "Expected final_field.zarr.tar.zst on container exit_code=0 with retain_raw_field_archive='always'",
+    );
+
+    for (const retainedId of ["att_cont_retain_on_fail_err", "att_cont_retain_always_ok"]) {
+      const files = uploadedByAttempt.get(retainedId)!;
+      const tarZst = files.get("final_field.zarr.tar.zst")!;
+      const tarText = zstdDecompressSync(tarZst).toString("latin1");
+      assert.ok(tarText.includes(".zarray"), `Expected .zarray inside ${retainedId} archive`);
+      assert.ok(tarText.includes("fem_mesh_ir.json"), `Expected fem_mesh_ir.json inside ${retainedId} archive`);
+      assert.ok(tarText.includes("metadata.json"), `Expected metadata.json inside ${retainedId} archive`);
+      for (const rel of files.keys()) {
+        assert.equal(rel.startsWith("_retained_"), false, `Internal staging archive leaked: ${rel}`);
+      }
+    }
+    assert.equal(completions.get("att_cont_retain_on_fail_err")?.status, "failed");
+    assert.equal(completions.get("att_cont_retain_always_ok")?.status, "completed");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("ProcessSolverTargetAdapter baseline_variant campaign automatically retains final_field.zarr.tar.zst on baseline attempt and downloads/extracts it from Hub on candidate variants", async () => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "fmv-bv-hub-transport-"));
+  const uploadedByAttempt = new Map<string, Map<string, Buffer>>();
+  const completions = new Map<string, WorkerCompleteAttemptRequest>();
+
+  const queue = [
+    {
+      attemptId: "att_bv_baseline",
+      labRunId: "run_bv_baseline",
+      variantId: "fem-cpu-base",
+      isBaseline: true,
+      pkgSha: "1".repeat(64),
+    },
+    {
+      attemptId: "att_bv_candidate",
+      labRunId: "run_bv_candidate",
+      variantId: "fem-gpu-cand",
+      isBaseline: false,
+      pkgSha: "2".repeat(64),
+    },
+  ];
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    const rawBody = Buffer.concat(chunks);
+
+    if (req.method === "POST" && url.pathname === "/api/workers/register") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ worker: { worker_id: "w-bv-hub" } }));
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/workers/claim") {
+      const next = queue.shift();
+      if (!next) {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          assignment: {
+            attempt_id: next.attemptId,
+            lab_run_id: next.labRunId,
+            scenario_id: "sc-bv-hub-field3d",
+            version_id: "v1",
+            campaign_id: "camp_bv_1",
+            campaign_baseline_run_id: "run_bv_baseline",
+            is_campaign_baseline: next.isBaseline,
+            mode: "solver_headless",
+            ui_scope: null,
+            environment: {
+              environment_id: "env-local",
+              label: "Local",
+              worker_type: "runner-solver",
+              capabilities: ["python3", "cpu"],
+            },
+            requested_profile: "fullmag-fem-cpu",
+            requested_solver_spec: {
+              engine: "fullmag",
+              variant_id: next.variantId,
+              discretization: "fem",
+              device: "cpu",
+              precision: "double",
+            },
+            timeout_s: 30,
+            manifest: {
+              schema_version: "testlab/v1",
+              scenario_id: "sc-bv-hub-field3d",
+              title: "Baseline Variant Hub Field3D Transport",
+              mode: "solver_headless",
+              entrypoint: "scenario.py",
+              target: "local",
+              profile: "fullmag-fem-cpu",
+              timeout_s: 30,
+              inputs: [],
+              steps: [{ step_id: "s1", action: "Run" }],
+              assertions: [
+                {
+                  assertion_id: "f3d_bv_parity",
+                  kind: "field3d.close",
+                  quantity: "m",
+                  baseline_source: "baseline_variant",
+                  invariance: "discrete_group",
+                  max_rel_l2_interior: 0.01,
+                  interior_margin_cells: 1.0,
+                  retain_raw_field_archive: "never",
+                },
+              ],
+            },
+            manifest_yaml: "",
+            package_sha256: next.pkgSha,
+            layout: "flat",
+            required_resources: ["solver_compute"],
+            lease_token: "lease_tok",
+            lease_generation: 1,
+            lease_expires_at: new Date(Date.now() + 120_000).toISOString(),
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && url.pathname.startsWith("/api/workers/packages/")) {
+      const isBase = url.pathname.endsWith("1".repeat(64));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          package: {
+            package_sha256: isBase ? "1".repeat(64) : "2".repeat(64),
+            files: {
+              // Baseline has polarity=+1, chirality=+1; candidate has opposite polarity=-1, chirality=-1 (matched via discrete_group!)
+              "scenario.py": isBase
+                ? buildFemVortexScenarioScript(1.0, 1.0)
+                : buildFemVortexScenarioScript(-1.0, -1.0),
+            },
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/api/runs/run_bv_baseline") {
+      const baseFiles = uploadedByAttempt.get("att_bv_baseline") ?? new Map<string, Buffer>();
+      const artifacts = [...baseFiles.entries()].map(([rel, buf]) => ({
+        artifact_id: `art_${rel}`,
+        attempt_id: "att_bv_baseline",
+        relative_path: rel,
+        content_type: "application/octet-stream",
+        size_bytes: buf.length,
+        sha256: createHash("sha256").update(buf).digest("hex"),
+        producer: "worker",
+        created_at: new Date().toISOString(),
+      }));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          run: {
+            lab_run_id: "run_bv_baseline",
+            status: "completed",
+            verdict: "passed",
+            attempts: [
+              {
+                attempt_id: "att_bv_baseline",
+                lab_run_id: "run_bv_baseline",
+                attempt_number: 1,
+                status: "completed",
+                verdict: "passed",
+                artifacts,
+              },
+            ],
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/api/attempts/att_bv_baseline/artifacts") {
+      const baseFiles = uploadedByAttempt.get("att_bv_baseline") ?? new Map<string, Buffer>();
+      const artifacts = [...baseFiles.entries()].map(([rel, buf]) => ({
+        artifact_id: `art_${rel}`,
+        attempt_id: "att_bv_baseline",
+        relative_path: rel,
+        content_type: "application/octet-stream",
+        size_bytes: buf.length,
+        sha256: createHash("sha256").update(buf).digest("hex"),
+        producer: "worker",
+        created_at: new Date().toISOString(),
+      }));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ artifacts }));
+      return;
+    }
+    const getArtMatch = url.pathname.match(/^\/api\/attempts\/([^/]+)\/artifacts\/(.+)$/);
+    if (req.method === "GET" && getArtMatch) {
+      const attId = decodeURIComponent(getArtMatch[1]!);
+      const relPath = decodeURIComponent(getArtMatch[2]!);
+      const buf = uploadedByAttempt.get(attId)?.get(relPath);
+      if (!buf) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Not found" }));
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": buf.length,
+      });
+      res.end(buf);
+      return;
+    }
+    const streamMatch = url.pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/artifacts-stream$/);
+    if (req.method === "PUT" && streamMatch) {
+      const attemptId = decodeURIComponent(streamMatch[1]!);
+      const relPath = url.searchParams.get("path") ?? "";
+      if (!uploadedByAttempt.has(attemptId)) uploadedByAttempt.set(attemptId, new Map());
+      uploadedByAttempt.get(attemptId)!.set(relPath, rawBody);
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          artifact: {
+            artifact_id: `art_${relPath}`,
+            attempt_id: attemptId,
+            relative_path: relPath,
+            size_bytes: rawBody.length,
+            sha256: createHash("sha256").update(rawBody).digest("hex"),
+          },
+        }),
+      );
+      return;
+    }
+    const artMatch = url.pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/artifacts$/);
+    if (req.method === "POST" && artMatch) {
+      const attemptId = decodeURIComponent(artMatch[1]!);
+      const parsed = JSON.parse(rawBody.toString("utf8")) as {
+        relative_path: string;
+        content_base64: string;
+      };
+      if (!uploadedByAttempt.has(attemptId)) uploadedByAttempt.set(attemptId, new Map());
+      uploadedByAttempt
+        .get(attemptId)!
+        .set(parsed.relative_path, Buffer.from(parsed.content_base64, "base64"));
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ artifact: { relative_path: parsed.relative_path } }));
+      return;
+    }
+    const completeMatch = url.pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/complete$/);
+    if (req.method === "POST" && completeMatch) {
+      const attemptId = decodeURIComponent(completeMatch[1]!);
+      completions.set(attemptId, JSON.parse(rawBody.toString("utf8")) as WorkerCompleteAttemptRequest);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ run: { lab_run_id: `run_${attemptId}` } }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ attempt: { cancel_requested: false }, events: [], logs: [], stage: {} }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  try {
+    const adapter = new ProcessSolverTargetAdapter({
+      samplePeriodMs: 50,
+      hubBaseUrl: baseUrl,
+    });
+    const loop = createSolverRunnerLoop({
+      baseUrl,
+      workerId: "w-bv-hub",
+      gpuDevices: [],
+      adapter,
+    });
+    while (await loop.runOnce()) {
+      // run baseline then candidate
+    }
+
+    // 1. Baseline attempt retained & uploaded final_field.zarr.tar.zst (even though retain_raw_field_archive='never' and exitCode=0!)
+    const baseUploads = uploadedByAttempt.get("att_bv_baseline")!;
+    assert.ok(
+      baseUploads?.has("final_field.zarr.tar.zst"),
+      "Baseline variant attempt must automatically upload final_field.zarr.tar.zst for field3d.close",
+    );
+    assert.equal(baseUploads.has("field3d_comparison.json"), false);
+    assert.equal(completions.get("att_bv_baseline")?.status, "completed");
+    assert.notEqual(completions.get("att_bv_baseline")?.fidelity_status, "diverged");
+
+    // 2. Candidate attempt downloaded final_field.zarr.tar.zst from Hub, extracted .zarr + fem_mesh_ir.json + metadata.json,
+    // compared via fullmagvalid_field3d.py, and did NOT re-upload final_field.zarr.tar.zst (retain_raw_field_archive='never')!
+    const candUploads = uploadedByAttempt.get("att_bv_candidate")!;
+    assert.equal(
+      candUploads?.has("field3d_comparison.json"),
+      true,
+      "Candidate variant attempt must produce field3d_comparison.json from Hub baseline_variant Zarr archive",
+    );
+    assert.equal(candUploads.has("final_field.zarr.tar.zst"), false);
+    for (const slice of ["field3d_slice_xy.png", "field3d_slice_xz.png", "field3d_slice_yz.png"]) {
+      assert.equal(candUploads.has(slice), true, `Missing ${slice} on candidate variant`);
+    }
+    const report = JSON.parse(candUploads.get("field3d_comparison.json")!.toString("utf8")) as {
+      candidate_kind: string;
+      reference_kind: string;
+      rel_l2_global: number;
+      rel_l2_interior: number;
+      volume_overlap_ratio: number;
+    };
+    assert.equal(report.candidate_kind, "fem");
+    assert.equal(report.reference_kind, "fem");
+    assert.ok(report.rel_l2_global < 1.0e-10, `Expected near-zero FEM vs FEM Zarr error, got ${report.rel_l2_global}`);
+    assert.ok(report.volume_overlap_ratio > 0.999);
+    assert.equal(completions.get("att_bv_candidate")?.status, "completed");
+    assert.notEqual(completions.get("att_bv_candidate")?.fidelity_status, "diverged");
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(tmpRoot, { recursive: true, force: true });

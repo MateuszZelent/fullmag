@@ -659,7 +659,7 @@ async function checkLocalFullmagReady(port, fetchImpl = globalThis.fetch) {
   }
 }
 
-const EXEC_SOLVER_STAGE_SCRIPT = `
+export const EXEC_SOLVER_STAGE_SCRIPT = `
 import base64, json, pathlib, sys
 root = pathlib.Path(sys.argv[1]).resolve()
 payload = json.loads(sys.stdin.read())
@@ -679,7 +679,7 @@ for item in payload.get("files", []):
 (root / "temp").mkdir(parents=True, exist_ok=True)
 `.trim();
 
-const EXEC_SOLVER_COLLECT_SCRIPT = `
+export const EXEC_SOLVER_COLLECT_SCRIPT = `
 import base64, json, pathlib, sys
 root = pathlib.Path(sys.argv[1]).resolve()
 out_dir = (root / "output").resolve()
@@ -692,8 +692,10 @@ if rusage_path.is_file():
         rusage = None
 files = []
 total_bytes = 0
-max_total = 8 * 1024 * 1024
+max_total = 9 * 1024 * 1024
 max_single = 2 * 1024 * 1024
+max_archive_single = 8 * 1024 * 1024
+deferred_archives = []
 if out_dir.is_dir():
     for p in sorted(out_dir.rglob("*")):
         if p.is_symlink() or not p.is_file():
@@ -702,6 +704,9 @@ if out_dir.is_dir():
         parts = rel.split("/")
         if any(part.endswith(".zarr") for part in parts):
             continue
+        if rel in ("_retained_final_field.tar.zst", "_retained_final_field.tar.gz", "final_field.zarr.tar.zst"):
+            deferred_archives.append((rel, p))
+            continue
         if len(parts) > 1 and p.suffix.lower() not in (".json", ".csv", ".txt", ".log", ".png", ".svg"):
             continue
         try:
@@ -709,6 +714,15 @@ if out_dir.is_dir():
         except Exception:
             continue
         if len(data) > max_single or total_bytes + len(data) > max_total:
+            continue
+        total_bytes += len(data)
+        files.append({"path": rel, "content_base64": base64.b64encode(data).decode("ascii")})
+    for rel, p in deferred_archives:
+        try:
+            data = p.read_bytes()
+        except Exception:
+            continue
+        if len(data) > max_archive_single or total_bytes + len(data) > max_total:
             continue
         total_bytes += len(data)
         files.append({"path": rel, "content_base64": base64.b64encode(data).decode("ascii")})

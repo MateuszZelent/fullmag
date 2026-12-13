@@ -15,6 +15,7 @@ import { evaluateNumericClose, extractNumericPayloadField } from "@testlab/verif
 import {
   CatalogIntegrityError,
   DEFAULT_WATCH_PATHS_BY_AREA,
+  evaluateScenarioFreshness,
   findImpactingFiles,
   loadAndVerifyRepoSuitesCatalog,
   renderVariantPlan,
@@ -1092,4 +1093,141 @@ test("mumag-sp4 comparison campaign passes MuMax3 Oracle and Fullmag runs end-to
     elapsedMs < 20,
     `Expected bounded brace expansion (< 20 ms) on 25-brace pattern, took ${elapsedMs.toFixed(1)} ms`,
   );
+});
+
+test("marks all 5 release_gate physics scenarios as needs_rerun on fullmag-mesh, fullmag-py-core, and DSL module changes", () => {
+  const femMeshAndBridgeChanges = [
+    "crates/fullmag-mesh/src/lib.rs",
+    "crates/fullmag-py-core/src/lib.rs",
+    "packages/fullmag-py/src/fullmag/_core.py",
+    "packages/fullmag-py/src/fullmag/shapes.py",
+    "packages/fullmag-py/src/fullmag/world/builder.py",
+  ];
+  assert.deepEqual(
+    findImpactingFiles(femMeshAndBridgeChanges, DEFAULT_WATCH_PATHS_BY_AREA.fem),
+    femMeshAndBridgeChanges,
+  );
+  const fdmBridgeChanges = femMeshAndBridgeChanges.slice(1);
+  assert.deepEqual(
+    findImpactingFiles(fdmBridgeChanges, DEFAULT_WATCH_PATHS_BY_AREA.fdm),
+    fdmBridgeChanges,
+  );
+
+  const catalog = loadAndVerifyRepoSuitesCatalog();
+  const releaseGateIds = [
+    "anisenergy-parity-convergence",
+    "regional-exchange-spatial-convergence",
+    "mx3-demagcube",
+    "demag-sphere-analytic",
+    "mumag-sp4",
+  ] as const;
+
+  const baseSha = "1".repeat(40);
+  const headSha = "2".repeat(40);
+  for (const id of releaseGateIds) {
+    const entry = catalog.scenarios.find((s) => s.scenario_id === id);
+    assert.ok(entry, `Missing release_gate scenario ${id}`);
+    for (const changedFile of femMeshAndBridgeChanges) {
+      const freshness = evaluateScenarioFreshness({
+        scenario_id: id,
+        product_area: (entry.product_area ?? "fem") as Parameters<typeof evaluateScenarioFreshness>[0]["product_area"],
+        watch_paths: entry.watch_paths ?? null,
+        active_version_id: "ver_1",
+        ref_name: "master",
+        remote_head_sha: headSha,
+        remote_head_date: "2026-12-13T09:00:00Z",
+        last_verified_run: {
+          lab_run_id: "run_1",
+          verdict: "passed",
+          executed_commit_sha: baseSha,
+          version_id: "ver_1",
+          created_at: "2026-12-13T08:00:00Z",
+        },
+        commit_diff: {
+          base_sha: baseSha,
+          head_sha: headSha,
+          status: "ahead",
+          ahead_by: 1,
+          behind_by: 0,
+          changed_files: [changedFile],
+          source: "provisioner_git",
+          synced_at: "2026-12-13T09:00:00Z",
+        },
+      });
+      assert.equal(
+        freshness.status,
+        "needs_rerun",
+        `Expected ${id} to be needs_rerun when ${changedFile} changes, got ${freshness.status}`,
+      );
+      assert.deepEqual(freshness.impacting_files, [changedFile]);
+    }
+  }
+});
+
+test("verifyCatalogEntryFiles rejects assertion-list drift between catalog entry and scenario.yaml", () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "fmv-assertion-drift-"));
+  try {
+    const scDir = path.join(tmpDir, "drift-study");
+    mkdirSync(scDir, { recursive: true });
+    writeFileSync(
+      path.join(scDir, "scenario.py"),
+      "import fullmag as fm\nstudy = fm.study('drift')\n",
+      "utf8",
+    );
+    writeFileSync(
+      path.join(scDir, "scenario.yaml"),
+      [
+        "schema_version: testlab/v1",
+        "scenario_id: drift-study",
+        "title: Assertion Drift Study",
+        "goal: Detect assertion drift between repo-suites.json and scenario.yaml.",
+        "mode: solver_headless",
+        "entrypoint: scenario.py",
+        "target: fullmag-solver",
+        "profile: fullmag-solver-cpu",
+        "timeout_s: 120",
+        "steps:",
+        "  - step_id: solve",
+        "    action: Run solver",
+        "assertions:",
+        "  - assertion_id: solver_ok",
+        "    step_id: solve",
+        "    kind: solver.completed",
+        "  - assertion_id: mx_gate",
+        "    step_id: solve",
+        "    kind: numeric.close",
+        "    actual:",
+        "      artifact: observables.json",
+        "      field: mx_final",
+        "    reference:",
+        "      field: mx_final",
+        "    expected_value: 1",
+        '    unit: "1"',
+        "    atol: 0.01",
+        "    rtol: 0",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    assert.throws(
+      () =>
+        verifyCatalogEntryFiles(
+          {
+            scenario_id: "drift-study",
+            catalog_tier: "release_gate",
+            mode: "solver_headless",
+            execution_adapter: "fullmag_solver",
+            entrypoint: "scenario.py",
+            assertions: [
+              { assertion_id: "solver_ok", step_id: "solve", kind: "solver.completed" },
+            ],
+          },
+          { scenariosDir: tmpDir },
+        ),
+      CatalogIntegrityError,
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

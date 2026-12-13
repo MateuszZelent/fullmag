@@ -2497,6 +2497,136 @@ class TestScratchDirIsolationAndFemMeshIrExport(unittest.TestCase):
                         )
                 self.assertFalse((scratch_dir / "stage_0000" / "fem_mesh_ir.json").exists())
 
+    def test_rehashes_nodes_cells_and_pbc_v3_instead_of_short_circuiting_on_stale_topology_fingerprint(self) -> None:
+        from fullmagvalid_field3d import _compute_fem_mesh_topology_fingerprints as compute_f3d_fps
+        from fullmagvalid_harness import _compute_fem_mesh_topology_fingerprints as compute_harness_fps
+
+        pbc_mesh = {
+            "mesh_name": "pbc_tet",
+            "nodes": [
+                [0.0, 0.0, 0.0],
+                [1.0e-9, 0.0, 0.0],
+                [0.0, 1.0e-9, 0.0],
+                [0.0, 0.0, 1.0e-9],
+            ],
+            "cells": {
+                "types": ["tet4"],
+                "offsets": [0, 4],
+                "nodes": [0, 1, 2, 3],
+                "global_ordinals": [0],
+                "mesh_parts": ["magnetic"],
+            },
+            "element_markers": [1],
+            "facets": {
+                "types": ["tri3", "tri3"],
+                "roles": ["periodic_seam", "periodic_seam"],
+                "offsets": [0, 3, 6],
+                "nodes": [0, 2, 3, 1, 2, 3],
+                "global_ordinals": [0, 1],
+            },
+            "boundary_markers": [10, 11],
+            "periodic_boundary_pairs": [
+                {
+                    "pair_id": "x_pbc",
+                    "source_marker": "xmin",
+                    "destination_marker": "xmax",
+                    "marker_a": 10,
+                    "marker_b": 11,
+                    "translation": [1.0e-9, 0.0, 0.0],
+                    "tolerance": 1.0e-15,
+                    "axis_hint": "x",
+                    "orientation": "direct",
+                    "pairing_policy": "exact",
+                }
+            ],
+            "periodic_node_pairs": [{"pair_id": "x_pbc", "node_a": 0, "node_b": 1}],
+        }
+        expected_fps = compute_f3d_fps(pbc_mesh)
+        self.assertEqual(compute_harness_fps(pbc_mesh), expected_fps)
+        self.assertGreaterEqual(len(expected_fps), 2)  # v2 + v3 binary PBC hash
+
+        # Summary-only document (no nodes/cells) still falls back to explicit topology_fingerprint
+        summary_fp = "sha256:" + ("a" * 64)
+        self.assertEqual(compute_harness_fps({"topology_fingerprint": summary_fp}), {summary_fp})
+
+        # Full geometry with a stale/corrupted explicit topology_fingerprint MUST NOT short-circuit to {stale_fp}!
+        tampered_doc = json.loads(json.dumps(pbc_mesh))
+        tampered_doc["nodes"][1] = [2.5e-9, 0.0, 0.0]
+        stale_fp = sorted(expected_fps)[0]
+        tampered_doc["topology_fingerprint"] = stale_fp
+        with self.assertRaises((RuntimeError, ValueError)):
+            compute_harness_fps(tampered_doc)
+
+        # Also verify file fallback fem_mesh_ir.json on disk with tampered nodes + stale header is rejected
+        runtime = SimpleNamespace(
+            backend_target="fem",
+            device_target="cpu",
+            execution_precision="double",
+            execution_mode="strict",
+        )
+        prob = SimpleNamespace(runtime=runtime)
+        scratch_dir = self.root / "scratch_stale_disk_mesh"
+        out_dir = self.root / "out_stale_disk_mesh"
+
+        class CorruptedOnDiskMeshSim:
+            def __init__(self, _: object) -> None:
+                pass
+
+            def run(self, *, until: float, output_dir: str) -> SimpleNamespace:
+                out = Path(output_dir).resolve()
+                out.mkdir(parents=True, exist_ok=True)
+                storage = {"run_id": "run-stale-mesh", "output_dir": str(out), "data_format": "zarr"}
+                meta = {
+                    "status": "completed",
+                    "mesh": {"topology_fingerprint": stale_fp, "node_count": 4, "element_count": 1},
+                    "artifact_layout": {
+                        "backend": "fem",
+                        "topology_fingerprint": stale_fp,
+                        "n_nodes": 4,
+                        "n_elements": 1,
+                    },
+                    "execution_provenance": {
+                        "execution_engine": "fem_cpu_native",
+                        "precision": "double",
+                        "resolved_integrator": "rk4",
+                        "execution_resolution": {
+                            "resolved_execution": {
+                                "backend": "fem",
+                                "device": "cpu",
+                                "precision": "double",
+                                "mode": "strict",
+                            },
+                            "fallback_occurred": False,
+                            "fallback_reason": None,
+                        },
+                    },
+                    "problem_meta": {"runtime_metadata": {"resolved_output_storage": storage}},
+                }
+                receipt = {
+                    "schema": "fullmag.output_storage.resolved.v1",
+                    "state": "succeeded",
+                    "resolved": storage,
+                }
+                write_records(out, meta, receipt)
+                (out / "fem_mesh_ir.json").write_text(json.dumps(tampered_doc), encoding="utf-8")
+                return SimpleNamespace(
+                    status="completed",
+                    output_dir=str(out),
+                    steps=[{"step": 1, "time": until, "mx": 1.0, "my": 0.0, "mz": 0.0}],
+                )
+
+        with patch.dict(os.environ, {"TESTLAB_SCRATCH_DIR": str(scratch_dir)}, clear=True):
+            with self.assertRaises((RuntimeError, ValueError)):
+                execute_captured_study(
+                    fm_module=SimpleNamespace(Simulation=CorruptedOnDiskMeshSim),
+                    captured_stages=[SimpleNamespace(stage_id="s1", problem=prob, default_until_seconds=1.0e-12)],
+                    workspace_problem=None,
+                    script_globals={},
+                    out_dir=out_dir,
+                    spec={"discretization": "fem", "device": "cpu", "precision": "double"},
+                )
+        self.assertFalse((scratch_dir / "stage_0000" / "fem_mesh_ir.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

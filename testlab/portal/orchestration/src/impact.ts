@@ -30,6 +30,7 @@ export const DEFAULT_WATCH_PATHS_BY_AREA: Record<ProductArea, readonly string[]>
   ],
   fem: [
     "crates/fullmag-fem-*/**",
+    "crates/fullmag-mesh*/**",
     "crates/fullmag-engine/**",
     "crates/fullmag-plan/**",
     "crates/fullmag-ir/**",

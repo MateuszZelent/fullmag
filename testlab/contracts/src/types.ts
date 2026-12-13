@@ -991,6 +991,8 @@ export interface WorkerClaimAssignment {
   readonly requested_solver_spec?: SolverExecutionSpec | null;
   readonly campaign_id?: string | null;
   readonly campaign_node_id?: string | null;
+  readonly campaign_baseline_run_id?: string | null;
+  readonly is_campaign_baseline?: boolean;
   readonly evidence_tier?: EvidenceTier;
   readonly execution_adapter?: ExecutionAdapter;
   readonly repo_suite_key?: string | null;

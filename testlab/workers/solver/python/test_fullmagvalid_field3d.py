@@ -1413,6 +1413,73 @@ class TestFullmagvalidField3d(unittest.TestCase):
         self.assertTrue(ds_fdm_eig.is_complex)
         self.assertEqual(ds_fdm_eig.grid_nodes, (nx, ny, nz))
 
+    def test_cli_supports_direct_zarr_reference_and_reference_fem_mesh_ir_for_baseline_variant(self) -> None:
+        from fullmagvalid_field3d import main as field3d_cli_main
+
+        spans = (20.0e-9, 10.0e-9, 4.0e-9)
+        # Candidate FEM scratch centered at (0, 0, 0)
+        cand_fem = write_synthetic_fem_with_airbox(
+            self.tmp_path / "cand_fem_zarr_ref",
+            center=(0.0, 0.0, 0.0),
+            spans=spans,
+            subdivisions=(6, 3, 2),
+        )
+        # Reference FEM stage shifted by (+50 nm, -25 nm, +10 nm) to test affine world bounds alignment
+        ref_fem = write_synthetic_fem_with_airbox(
+            self.tmp_path / "ref_fem_zarr_ref",
+            center=(50.0e-9, -25.0e-9, 10.0e-9),
+            spans=spans,
+            subdivisions=(6, 3, 2),
+        )
+        ref_stage = ref_fem / "stage_0000"
+        # Move fem_mesh_ir.json outside the stage/zarr tree to test explicit --reference-fem-mesh-ir
+        external_mesh_ir = self.tmp_path / "external_baseline_fem_mesh_ir.json"
+        orig_mesh_ir = ref_stage / "fem_mesh_ir.json"
+        if not orig_mesh_ir.is_file():
+            orig_mesh_ir = ref_stage / "artifacts" / "fem_mesh_ir.json"
+        external_mesh_ir.write_bytes(orig_mesh_ir.read_bytes())
+        orig_mesh_ir.unlink()
+
+        # Pass the .zarr directory directly as --reference alongside --reference-fem-mesh-ir
+        zarr_candidates = list(ref_stage.rglob("*.zarr"))
+        self.assertTrue(zarr_candidates, f"Expected .zarr store inside {ref_stage}")
+        direct_ref_zarr = zarr_candidates[0]
+
+        out_dir = self.tmp_path / "out_direct_zarr_ref"
+        rc = field3d_cli_main(
+            [
+                "--candidate-scratch",
+                str(cand_fem),
+                "--reference",
+                str(direct_ref_zarr),
+                "--reference-fem-mesh-ir",
+                str(external_mesh_ir),
+                "--spec-json",
+                json.dumps(
+                    {
+                        "assertions": [
+                            {
+                                "assertion_id": "f3d_baseline_variant_zarr",
+                                "kind": "field3d.close",
+                                "quantity": "m",
+                                "baseline_source": "baseline_variant",
+                                "invariance": "none",
+                                "interior_margin_cells": 1.0,
+                            }
+                        ]
+                    }
+                ),
+                "--out-dir",
+                str(out_dir),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        report = json.loads((out_dir / "field3d_comparison.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["candidate_kind"], "fem")
+        self.assertEqual(report["reference_kind"], "fem")
+        self.assertLess(report["rel_l2_global"], 1.0e-12)
+        self.assertGreater(report["volume_overlap_ratio"], 0.999)
+
 
 if __name__ == "__main__":
     unittest.main()

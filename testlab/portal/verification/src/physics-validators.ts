@@ -366,15 +366,17 @@ const FFT_BITREV = new Uint16Array(LAG_MAX_FFT);
   }
 }
 
-const FFT_COS_STAGE = new Float64Array(12);
-const FFT_SIN_STAGE = new Float64Array(12);
+const FFT_TWIDDLE_COS = new Float64Array(LAG_MAX_FFT);
+const FFT_TWIDDLE_SIN = new Float64Array(LAG_MAX_FFT);
 {
-  let stage = 0;
   for (let len = 2; len <= LAG_MAX_FFT; len <<= 1) {
-    stage += 1;
-    const ang = (2 * Math.PI) / len;
-    FFT_COS_STAGE[stage] = Math.cos(ang);
-    FFT_SIN_STAGE[stage] = Math.sin(ang);
+    const half = len >> 1;
+    const step = (2 * Math.PI) / len;
+    for (let j = 0; j < half; j += 1) {
+      const ang = step * j;
+      FFT_TWIDDLE_COS[half + j] = Math.cos(ang);
+      FFT_TWIDDLE_SIN[half + j] = Math.sin(ang);
+    }
   }
 }
 
@@ -392,29 +394,24 @@ function fftInPlaceFixed(re: Float64Array, im: Float64Array, inverse: boolean): 
     }
   }
   const sign = inverse ? 1 : -1;
-  let stage = 0;
   for (let len = 2; len <= n; len <<= 1) {
-    stage += 1;
     const half = len >> 1;
-    const wLenCos = FFT_COS_STAGE[stage]!;
-    const wLenSin = sign * FFT_SIN_STAGE[stage]!;
     for (let i = 0; i < n; i += len) {
-      let wRe = 1;
-      let wIm = 0;
       for (let j = 0; j < half; j += 1) {
+        const wRe = FFT_TWIDDLE_COS[half + j]!;
+        const wIm = sign * FFT_TWIDDLE_SIN[half + j]!;
         const uIdx = i + j;
         const vIdx = uIdx + half;
-        const vr = re[vIdx]! * wRe - im[vIdx]! * wIm;
-        const vi = re[vIdx]! * wIm + im[vIdx]! * wRe;
+        const rv = re[vIdx]!;
+        const iv = im[vIdx]!;
+        const vr = rv * wRe - iv * wIm;
+        const vi = rv * wIm + iv * wRe;
         const ur = re[uIdx]!;
         const ui = im[uIdx]!;
         re[uIdx] = ur + vr;
         im[uIdx] = ui + vi;
         re[vIdx] = ur - vr;
         im[vIdx] = ui - vi;
-        const nextWRe = wRe * wLenCos - wIm * wLenSin;
-        wIm = wRe * wLenSin + wIm * wLenCos;
-        wRe = nextWRe;
       }
     }
   }
@@ -530,8 +527,8 @@ function estimateCrossCorrelationLagSeconds(
   lagPrefB2Buf[0] = 0;
   lagPrefCBuf[0] = 0;
   lagPrefC2Buf[0] = 0;
-  lagReZBuf.fill(0);
-  lagImZBuf.fill(0);
+  lagReZBuf.fill(0, sampleCount);
+  lagImZBuf.fill(0, sampleCount);
 
   for (let i = 0; i < sampleCount; i += 1) {
     const vb = lagBSamplesBuf[i]!;
@@ -767,8 +764,9 @@ export function evaluateSeriesClose(
   let linfError = 0;
   let diffSqIntegral = 0;
   let baseSqIntegral = 0;
-  let sharedGrid = baseline.x.length === candidate.x.length;
-  if (sharedGrid) {
+  let sharedGrid = baseline.x === candidate.x;
+  if (!sharedGrid && baseline.x.length === candidate.x.length) {
+    sharedGrid = true;
     for (let i = 0; i < baseline.x.length; i += 1) {
       if (baseline.x[i] !== candidate.x[i]) {
         sharedGrid = false;
@@ -781,18 +779,26 @@ export function evaluateSeriesClose(
     const xs = baseline.x;
     const bys = baseline.y;
     const cys = candidate.y;
-    for (let i = 0; i < xs.length; i += 1) {
-      const absD = Math.abs(cys[i]! - bys[i]!);
-      if (absD > linfError) linfError = absD;
-    }
-    for (let i = 0; i < xs.length - 1; i += 1) {
-      const dx = xs[i + 1]! - xs[i]!;
-      const b0 = bys[i]!;
-      const b1 = bys[i + 1]!;
-      const d0 = cys[i]! - b0;
-      const d1 = cys[i + 1]! - b1;
-      diffSqIntegral += (dx / 3) * (d0 * d0 + d0 * d1 + d1 * d1);
-      baseSqIntegral += (dx / 3) * (b0 * b0 + b0 * b1 + b1 * b1);
+    const nPts = xs.length;
+    if (nPts > 0) {
+      let b0 = bys[0]!;
+      let d0 = cys[0]! - b0;
+      const abs0 = Math.abs(d0);
+      if (abs0 > linfError) linfError = abs0;
+      let x0 = xs[0]!;
+      for (let i = 0; i < nPts - 1; i += 1) {
+        const x1 = xs[i + 1]!;
+        const dx3 = (x1 - x0) / 3;
+        const b1 = bys[i + 1]!;
+        const d1 = cys[i + 1]! - b1;
+        const absD = Math.abs(d1);
+        if (absD > linfError) linfError = absD;
+        diffSqIntegral += dx3 * (d0 * d0 + d0 * d1 + d1 * d1);
+        baseSqIntegral += dx3 * (b0 * b0 + b0 * b1 + b1 * b1);
+        x0 = x1;
+        b0 = b1;
+        d0 = d1;
+      }
     }
   } else {
     const maxMergedCap = baseline.x.length + candidate.x.length + 2;

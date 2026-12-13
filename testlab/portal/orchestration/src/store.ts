@@ -5714,11 +5714,187 @@ export class TestLabStore {
           continue;
         }
 
+        const version = this.getVersion(String(candidate.version_id));
+        if (!version) {
+          continue;
+        }
+
         const requestedProfile = String(candidate.requested_profile);
         const candidateSolverEngine =
           candidate.solver_engine === "mumax3" || candidate.solver_engine === "fullmag"
             ? String(candidate.solver_engine)
             : null;
+        const candidateLabRunId = String(candidate.lab_run_id);
+        const candidateCampId =
+          typeof candidate.campaign_id === "string" && candidate.campaign_id.trim()
+            ? candidate.campaign_id.trim()
+            : null;
+        const candidateReqSpec =
+          typeof candidate.requested_solver_spec_json === "string" &&
+          candidate.requested_solver_spec_json.trim()
+            ? parseJsonObjectSafe<SolverExecutionSpec>(candidate.requested_solver_spec_json)
+            : null;
+
+        let resolvedCampaignBaselineRunId: string | null = null;
+        let isCandidateCampaignBaseline = false;
+        if (candidateCampId) {
+          const membership = this.getCampaignMembershipInternal(candidateCampId);
+          resolvedCampaignBaselineRunId = membership.baselineRunId;
+
+          const field3dRules = version.manifest.assertions.filter(
+            (a): a is Field3dCloseAssertion => a.kind === "field3d.close",
+          );
+          if (field3dRules.length === 0) {
+            isCandidateCampaignBaseline =
+              membership.baselineRunId !== null && membership.baselineRunId === candidateLabRunId;
+          } else {
+            const isNonFinestSweep = this.isNonFinestCampaignSweepPointInternal({
+              campaignId: candidateCampId,
+              requestedSpec: candidateReqSpec,
+              solverEngine: candidateSolverEngine,
+            });
+
+            const resolveVariantBaselineRunId = (targetVariantId: string): string | null => {
+              if (membership.runIds.length === 0) return null;
+              const placeholders = membership.runIds.map(() => "?").join(",");
+              const runRows = this.db
+                .prepare(
+                  `SELECT lab_run_id, requested_solver_spec_json, sweep_param_value
+                     FROM lab_runs
+                    WHERE lab_run_id IN (${placeholders})
+                    ORDER BY created_at ASC`,
+                )
+                .all(...membership.runIds) as Array<{
+                lab_run_id: string;
+                requested_solver_spec_json: string | null;
+                sweep_param_value: string | null;
+              }>;
+              const matchingVariant = runRows.filter((row) => {
+                const sp = parseJsonObjectSafe<SolverExecutionSpec>(row.requested_solver_spec_json);
+                return (sp?.variant_id?.trim() ?? null) === targetVariantId;
+              });
+              if (matchingVariant.length === 0) return null;
+              const candSweepNum =
+                typeof candidateReqSpec?.sweep_param_numeric === "number" &&
+                Number.isFinite(candidateReqSpec.sweep_param_numeric)
+                  ? candidateReqSpec.sweep_param_numeric
+                  : null;
+              const candSweepStr =
+                (typeof candidate.sweep_param_value === "string" &&
+                  candidate.sweep_param_value.trim()) ||
+                candidateReqSpec?.sweep_param_value?.trim() ||
+                null;
+              const sameSweep = matchingVariant.find((row) => {
+                const sp = parseJsonObjectSafe<SolverExecutionSpec>(row.requested_solver_spec_json);
+                const rowNum =
+                  typeof sp?.sweep_param_numeric === "number" && Number.isFinite(sp.sweep_param_numeric)
+                    ? sp.sweep_param_numeric
+                    : null;
+                if (candSweepNum !== null || rowNum !== null) {
+                  return candSweepNum !== null && rowNum === candSweepNum;
+                }
+                const rowStr = row.sweep_param_value?.trim() || sp?.sweep_param_value?.trim() || null;
+                return candSweepStr === rowStr;
+              });
+              return (sameSweep ?? matchingVariant[0])!.lab_run_id;
+            };
+
+            const isRunNonTerminal = (runId: string): boolean => {
+              const row = this.db
+                .prepare("SELECT status FROM lab_runs WHERE lab_run_id = ?")
+                .get(runId) as { status?: string | null } | undefined;
+              if (!row || typeof row.status !== "string") return false;
+              return row.status !== "completed" && row.status !== "cancelled";
+            };
+
+            let waitingFor3dBaseline = false;
+            for (const f3d of field3dRules) {
+              const explicitVar = f3d.baseline_variant_id?.trim() || null;
+              if (f3d.baseline_source === "baseline_variant" && explicitVar) {
+                const varBaseRunId = resolveVariantBaselineRunId(explicitVar);
+                if (varBaseRunId) {
+                  resolvedCampaignBaselineRunId = varBaseRunId;
+                }
+              }
+
+              const isSelfBaseline = this.isBaselineRunForSourceInternal({
+                baselineSource: f3d.baseline_source,
+                baselineVariantId: explicitVar,
+                labRunId: candidateLabRunId,
+                solverEngine: candidateSolverEngine,
+                requestedSpec: candidateReqSpec,
+                campaignBaselineRunId: membership.baselineRunId,
+              });
+              if (isSelfBaseline) {
+                isCandidateCampaignBaseline = true;
+                resolvedCampaignBaselineRunId = candidateLabRunId;
+                continue;
+              }
+              if (f3d.apply_on_sweep === "finest_only" && isNonFinestSweep) {
+                continue;
+              }
+
+              if (f3d.baseline_source === "oracle_mumax3") {
+                const oracleBaseRunId =
+                  membership.baselineRunId ??
+                  (() => {
+                    if (membership.runIds.length === 0) return null;
+                    const ph = membership.runIds.map(() => "?").join(",");
+                    const r = this.db
+                      .prepare(
+                        `SELECT lab_run_id FROM lab_runs
+                          WHERE lab_run_id IN (${ph}) AND solver_engine = 'mumax3'
+                          ORDER BY created_at ASC LIMIT 1`,
+                      )
+                      .get(...membership.runIds) as { lab_run_id: string } | undefined;
+                    return r?.lab_run_id ?? null;
+                  })();
+                if (oracleBaseRunId && oracleBaseRunId !== candidateLabRunId) {
+                  const refMx3 = this.readVersionPackageFile(version.version_id, "reference.mx3");
+                  const cacheHit = refMx3
+                    ? this.lookupOracleCache({
+                        scriptSha256: refMx3.sha256,
+                        epilogueVersion: CANONICAL_MUMAX3_EPILOGUE_VERSION,
+                      })
+                    : null;
+                  const hasVerifiedOvf = Boolean(
+                    cacheHit &&
+                      ((cacheHit.ovf_path && cacheHit.ovf_sha256) ||
+                        this.readAttemptArtifactFile(cacheHit.attempt_id, "final_m.ovf") !== null),
+                  );
+                  if (!hasVerifiedOvf && isRunNonTerminal(oracleBaseRunId)) {
+                    waitingFor3dBaseline = true;
+                    break;
+                  }
+                }
+              } else if (f3d.baseline_source === "baseline_variant") {
+                const targetBaseRunId = explicitVar
+                  ? (resolveVariantBaselineRunId(explicitVar) ?? membership.baselineRunId)
+                  : membership.baselineRunId;
+                if (
+                  targetBaseRunId &&
+                  targetBaseRunId !== candidateLabRunId &&
+                  isRunNonTerminal(targetBaseRunId)
+                ) {
+                  waitingFor3dBaseline = true;
+                  break;
+                }
+              }
+            }
+
+            if (waitingFor3dBaseline) {
+              this.db
+                .prepare("UPDATE run_attempts SET wait_reason = ?, updated_at = ? WHERE attempt_id = ?")
+                .run("waiting_for_campaign_3d_baseline", now, attemptId);
+              continue;
+            }
+            if (candidate.wait_reason === "waiting_for_campaign_3d_baseline") {
+              this.db
+                .prepare("UPDATE run_attempts SET wait_reason = NULL, updated_at = ? WHERE attempt_id = ?")
+                .run(now, attemptId);
+            }
+          }
+        }
         if (candidateSolverEngine === "mumax3") {
           const workerHasMumax =
             effectiveCapabilities.includes("mumax3") ||
@@ -5930,11 +6106,6 @@ export class TestLabStore {
           continue;
         }
 
-        const version = this.getVersion(String(candidate.version_id));
-        if (!version) {
-          continue;
-        }
-
         const nextGeneration = Number(candidate.lease_generation) + 1;
         const leaseToken = `lease_${randomUUID().replace(/-/g, "")}`;
         const leaseExpiresAt = addSecondsIso(leaseTtlS);
@@ -6072,14 +6243,13 @@ export class TestLabStore {
             candidate.requested_solver_spec_json.trim()
               ? (JSON.parse(candidate.requested_solver_spec_json) as SolverExecutionSpec)
               : null,
-          campaign_id:
-            candidate.campaign_id === null || candidate.campaign_id === undefined
-              ? null
-              : String(candidate.campaign_id),
+          campaign_id: candidateCampId,
           campaign_node_id:
             candidate.campaign_node_id === null || candidate.campaign_node_id === undefined
               ? null
               : String(candidate.campaign_node_id),
+          campaign_baseline_run_id: resolvedCampaignBaselineRunId,
+          is_campaign_baseline: candidateCampId ? isCandidateCampaignBaseline : false,
           evidence_tier: version.evidence_tier,
           execution_adapter:
             candidate.solver_engine === "mumax3" ? "mumax3_oracle" : version.execution_adapter,
@@ -7246,6 +7416,63 @@ export class TestLabStore {
 
       const deferredPerfAssertions: PerfRegressionAssertion[] = [];
 
+      const evidenceTier: EvidenceTier = version?.evidence_tier ?? "legacy_compat";
+      const requiresSolver =
+        version !== null &&
+        evidenceTier !== "source_unit" &&
+        (version.mode === "solver_headless" ||
+          (version.mode === "ui" && version.ui_scope === "interface_and_solver"));
+
+      const fidelityChecks: FidelityCheckRecord[] = Array.isArray(req.fidelity_checks)
+        ? req.fidelity_checks.filter((c) => c && c.check_id !== ENERGY_RATIO_CERTIFICATE)
+        : [];
+      if (
+        version &&
+        requiresSolver &&
+        req.status === "completed" &&
+        attempt.solver_engine !== "mumax3" &&
+        hasEnergyRatioAssertion(version.manifest.assertions)
+      ) {
+        const readProof = (name: string) => {
+          const record = findAttemptArtifact(name);
+          if (!record || record.producer !== "worker") return null;
+          const file = this.readAttemptArtifactFile(attemptId, record.relative_path);
+          if (!file || sha256Buffer(file.content) !== record.sha256) return null;
+          return parseJsonObjectSafe<Record<string, unknown>>(file.content.toString("utf8"));
+        };
+        fidelityChecks.push(
+          verifyEnergyRatio({
+            checks: fidelityChecks,
+            target: targetExecutionId,
+            resolved: req.resolved_solver_spec ?? null,
+            requestedIntegrator: attemptReqSpecForAssertions?.integrator ?? null,
+            requestedStepSeconds: requestedStudyTimestepSeconds(attemptReqSpecForAssertions),
+            observables: readProof("observables.json"),
+            series: readProof("series.json"),
+          }),
+        );
+      }
+
+      const isMumaxOracleAttempt =
+        attempt.solver_engine === "mumax3" ||
+        attemptReqSpecForAssertions?.engine === "mumax3" ||
+        req.resolved_solver_spec?.engine === "mumax3";
+      const fidelityDiagGate = this.evaluateVersionFidelityDiagnosticsGate(
+        version,
+        isMumaxOracleAttempt,
+      );
+      let effectiveExplicitFidelityStatus: FidelityStatusKind | null = req.fidelity_status ?? null;
+      if (fidelityDiagGate.state === "blocked") {
+        effectiveExplicitFidelityStatus = "blocked_by_fidelity";
+      } else if (fidelityDiagGate.state === "waived_exploratory") {
+        if (
+          effectiveExplicitFidelityStatus !== "diverged" &&
+          effectiveExplicitFidelityStatus !== "blocked_by_fidelity"
+        ) {
+          effectiveExplicitFidelityStatus = "warning";
+        }
+      }
+
       if (version) {
         const handledIds = new Set<string>();
         for (const assertion of version.manifest.assertions) {
@@ -8184,9 +8411,9 @@ export class TestLabStore {
                 basePhysicsVerdict: "passed",
                 requestedSpec: attemptReqSpecForAssertions,
                 resolvedSpec: req.resolved_solver_spec ?? null,
-                fidelityChecks: Array.isArray(req.fidelity_checks) ? req.fidelity_checks : [],
+                fidelityChecks,
                 stagesProvenance,
-                explicitFidelityStatus: req.fidelity_status ?? null,
+                explicitFidelityStatus: effectiveExplicitFidelityStatus,
                 unsupportedReason: req.unsupported_reason ?? null,
               });
               const currentFailureKind: "failed" | "incomplete" | null =
@@ -8705,13 +8932,6 @@ export class TestLabStore {
         }
       }
 
-      const evidenceTier: EvidenceTier = version?.evidence_tier ?? "legacy_compat";
-      const requiresSolver =
-        version !== null &&
-        evidenceTier !== "source_unit" &&
-        (version.mode === "solver_headless" ||
-          (version.mode === "ui" && version.ui_scope === "interface_and_solver"));
-
       let telemetryComplete: boolean | null = null;
       let persistedTelemetry: AttemptTelemetrySummary | null = null;
 
@@ -9224,47 +9444,6 @@ export class TestLabStore {
               : req.status === "failed"
                 ? "failed"
                 : "completed";
-      const fidelityChecks: FidelityCheckRecord[] = Array.isArray(req.fidelity_checks)
-        ? req.fidelity_checks.filter(c => c && c.check_id !== ENERGY_RATIO_CERTIFICATE)
-        : [];
-      if (version && requiresSolver && req.status === "completed" && attempt.solver_engine !== "mumax3" &&
-          hasEnergyRatioAssertion(version.manifest.assertions)) {
-        const readProof = (name: string) => {
-          const record = findAttemptArtifact(name);
-          if (!record || record.producer !== "worker") return null;
-          const file = this.readAttemptArtifactFile(attemptId, record.relative_path);
-          if (!file || sha256Buffer(file.content) !== record.sha256) return null;
-          return parseJsonObjectSafe<Record<string, unknown>>(file.content.toString("utf8"));
-        };
-        fidelityChecks.push(verifyEnergyRatio({
-          checks: fidelityChecks, target: targetExecutionId, resolved: req.resolved_solver_spec ?? null,
-          requestedIntegrator: requestedSpecObj?.integrator ?? null,
-          requestedStepSeconds: requestedStudyTimestepSeconds(requestedSpecObj),
-          observables: readProof("observables.json"), series: readProof("series.json"),
-        }));
-      }
-
-      const isMumaxOracleAttempt =
-        attempt.solver_engine === "mumax3" ||
-        requestedSpecObj?.engine === "mumax3" ||
-        req.resolved_solver_spec?.engine === "mumax3";
-      const fidelityDiagGate = this.evaluateVersionFidelityDiagnosticsGate(
-        version,
-        isMumaxOracleAttempt,
-      );
-      let effectiveExplicitFidelityStatus: FidelityStatusKind | null =
-        req.fidelity_status ?? null;
-      if (fidelityDiagGate.state === "blocked") {
-        effectiveExplicitFidelityStatus = "blocked_by_fidelity";
-      } else if (fidelityDiagGate.state === "waived_exploratory") {
-        if (
-          effectiveExplicitFidelityStatus !== "diverged" &&
-          effectiveExplicitFidelityStatus !== "blocked_by_fidelity"
-        ) {
-          effectiveExplicitFidelityStatus = "warning";
-        }
-      }
-
       const threePart = evaluateThreePartVerdict({
         baseExecutionStatus: baseExecStatus,
         basePhysicsVerdict: finalVerdict,
@@ -9812,7 +9991,7 @@ export class TestLabStore {
         ? input.actor.trim()
         : "operator";
 
-    const labRunId = this.runInTransaction(() => {
+    const { labRunId, reevaluatedRunIds } = this.runInTransaction(() => {
       const now = nowIso();
       this.transitionExpiredLeasesToReconciling(now);
 
@@ -9919,6 +10098,11 @@ export class TestLabStore {
       });
 
       this.updateQualificationsForRunInternal(String(attempt.lab_run_id), finalVerdict, now);
+      const reevaluatedRunIds = this.reevaluatePendingParityForCampaignsInternal(
+        String(attempt.lab_run_id),
+        now,
+        false,
+      );
       this.appendSecurityAuditLog({
         actor_kind: audit?.actor_kind ?? "user",
         actor_id: audit?.actor_id ?? actor,
@@ -9932,9 +10116,19 @@ export class TestLabStore {
           verdict: finalVerdict,
         },
       });
-      return String(attempt.lab_run_id);
+      return { labRunId: String(attempt.lab_run_id), reevaluatedRunIds };
     });
 
+    this.advancePipelineRunsForRun(labRunId);
+    this.advanceSuiteRunsForRun(labRunId);
+    for (const siblingRunId of reevaluatedRunIds) {
+      this.advancePipelineRunsForRun(siblingRunId);
+      this.advanceSuiteRunsForRun(siblingRunId);
+      const siblingRun = this.getRun(siblingRunId);
+      if (siblingRun) {
+        this.emitStream("run.updated", { run: siblingRun }, { lab_run_id: siblingRunId });
+      }
+    }
     this.refreshCampaignForRun(labRunId);
     const run = this.getRun(labRunId);
     if (!run) throw new NotFoundError(`Nie znaleziono wykonania '${labRunId}'.`);

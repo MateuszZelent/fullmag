@@ -1252,6 +1252,21 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             /^\/api\/provisioner\/reconcile\/[^/]+\/confirm-clean$/.test(pathname) ||
             /^\/api\/provisioner\/jobs\/[^/]+\/(?:heartbeat|logs|complete)$/.test(pathname);
           const isWorkerMachineRoute = pathname.startsWith("/api/workers/");
+          const isWorkerReadOnlyReferenceRoute =
+            method === "GET" &&
+            (/^\/api\/studies\/[^/]+\/oracle-reference$/.test(pathname) ||
+              pathname === "/api/runs" ||
+              /^\/api\/runs\/[^/]+$/.test(pathname) ||
+              /^\/api\/attempts\/[^/]+\/artifacts(?:\/.+)?$/.test(pathname));
+          const hasValidWorkerToken = (() => {
+            if (!isWorkerReadOnlyReferenceRoute) return false;
+            try {
+              authenticateWorker(req);
+              return true;
+            } catch {
+              return false;
+            }
+          })();
           const isCiIngestRoute = method === "POST" && pathname === "/api/ingest/runs";
           const isViewerReadRoute =
             method === "GET" ||
@@ -1261,7 +1276,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 pathname === "/api/ci/release-qualification/verify"));
 
           const operatorPrincipal =
-            isWorkerMachineRoute || isProvisionerMachineRoute
+            isWorkerMachineRoute || isProvisionerMachineRoute || hasValidWorkerToken
               ? null
               : isCiIngestRoute
                 ? auth.requireCiIngestPrincipal(req)

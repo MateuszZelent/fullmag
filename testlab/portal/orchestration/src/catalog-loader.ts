@@ -31,7 +31,8 @@ export const LEGACY_DECLARATIVE_STUB_HEADER = "# Managed by declarative FullMagV
 
 export type CatalogIntegrityErrorCode =
   | "CATALOG_MISSING_SCENARIO_PACKAGE"
-  | "CATALOG_REFERENCE_SHA_MISMATCH";
+  | "CATALOG_REFERENCE_SHA_MISMATCH"
+  | "CATALOG_MANIFEST_ASSERTION_DRIFT";
 
 export class CatalogIntegrityError extends TestLabError {
   readonly scenarioId: string;
@@ -434,6 +435,21 @@ export function verifyCatalogEntryFiles(
       scenarioId,
       `Niezgodność scenario_id w 'scenario.yaml' ('${parsedManifest.scenario_id}' != '${scenarioId}').`,
     );
+  }
+
+  if (Array.isArray(entry.assertions) && entry.assertions.length > 0) {
+    const catalogSpec = entry.assertions.map((a) => `${a.assertion_id}:${a.kind}`);
+    const manifestSpec = parsedManifest.assertions.map((a) => `${a.assertion_id}:${a.kind}`);
+    const sameSequence =
+      catalogSpec.length === manifestSpec.length &&
+      catalogSpec.every((item, idx) => item === manifestSpec[idx]);
+    if (!sameSequence) {
+      throw new CatalogIntegrityError(
+        "CATALOG_MANIFEST_ASSERTION_DRIFT",
+        scenarioId,
+        `Niezgodność listy asercji między katalogiem ([${catalogSpec.join(", ")}]) a 'scenario.yaml' ([${manifestSpec.join(", ")}]) w pakiecie '${scenarioId}'.`,
+      );
+    }
   }
 
   const onDiskRefsBySha = collectOnDiskReferences(realScenarioDir, scenarioId);
