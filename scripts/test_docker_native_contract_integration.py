@@ -110,6 +110,9 @@ class NativeContractIntegrationTests(unittest.TestCase):
     def test_cuda_activity_contract_reaches_publication_with_its_exact_target(self):
         self._assert_native_contract_publication("fem-cuda-activity-trace")
 
+    def test_nonlinear_gpu_contract_publishes_only_the_selected_suite(self):
+        self._assert_native_contract_publication("fem-gpu-nonlinear")
+
     def _assert_native_contract_publication(self, gate):
         gates = (gate,)
         binary_path = Path("backends/fem") / native_contracts.CONTRACT_TARGETS[gate]

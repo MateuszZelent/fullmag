@@ -161,6 +161,12 @@ fn fold_certificate(
     })
 }
 
+pub(crate) struct DrivenFrcTraceResult {
+    pub completed: bool,
+    pub gpu_receipt: Option<ffi::fullmag_fem_nonlinear_gpu_receipt_v1>,
+    pub gpu_poisson_receipt: Option<ffi::fullmag_fem_nonlinear_gpu_poisson_v1>,
+}
+
 impl NativeFemBackend {
     pub(crate) fn orbit_magnetic_node_mask(&self) -> &[bool] {
         &self.magnetic_node_mask
@@ -175,10 +181,10 @@ impl NativeFemBackend {
         drive_quadratures_a_per_m: [[f64; 3]; 2],
         physics_fingerprint: [u8; 32],
         callback: &mut OnPoint<'_>,
-    ) -> Result<bool, RunError> {
-        if self.is_gpu_device || node_count == 0 || node_count != self.magnetic_node_mask.len() {
+    ) -> Result<DrivenFrcTraceResult, RunError> {
+        if node_count == 0 || node_count != self.magnetic_node_mask.len() {
             return Err(error(
-                "Driven LLG FRC requires a native FEM CPU field carrier",
+                "Driven LLG FRC requires a matching native FEM field carrier",
             ));
         }
         let frames_len = node_count
@@ -238,22 +244,39 @@ impl NativeFemBackend {
             count: 0,
         };
         let mut summary = ffi::fullmag_fem_driven_orbit_summary_v1::default();
-        // Native invokes the callback serially, never retains these pointers,
-        // and has an exclusive borrow of the backend until return.
+        let mut gpu_receipt = ffi::fullmag_fem_nonlinear_gpu_receipt_v1::default();
+        let mut gpu_poisson_receipt = ffi::fullmag_fem_nonlinear_gpu_poisson_v1::default();
+        // Native invokes the callback serially and never retains these pointers.
         let status = unsafe {
-            ffi::fullmag_fem_backend_trace_driven_orbit_v1(
-                self.handle,
-                &request,
-                Some(on_certified_frc_point),
-                (&mut state as *mut CallbackState<'_, '_>).cast(),
-                &mut summary,
-            )
+            if self.is_gpu_device {
+                ffi::fullmag_fem_backend_trace_driven_orbit_gpu_v2(
+                    self.handle,
+                    &request,
+                    Some(on_certified_frc_point),
+                    (&mut state as *mut CallbackState<'_, '_>).cast(),
+                    &mut summary,
+                    &mut gpu_receipt,
+                    &mut gpu_poisson_receipt,
+                )
+            } else {
+                ffi::fullmag_fem_backend_trace_driven_orbit_v1(
+                    self.handle,
+                    &request,
+                    Some(on_certified_frc_point),
+                    (&mut state as *mut CallbackState<'_, '_>).cast(),
+                    &mut summary,
+                )
+            }
         };
         if let Some(failure) = state.error {
             return Err(failure);
         }
         if status == ffi::FULLMAG_FEM_ERR_INTERRUPTED {
-            return Ok(false);
+            return Ok(DrivenFrcTraceResult {
+                completed: false,
+                gpu_receipt: None,
+                gpu_poisson_receipt: None,
+            });
         }
         if status != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("Native driven FRC continuation failed"));
@@ -268,6 +291,10 @@ impl NativeFemBackend {
                 "Native FRC ended without a certified stop-frequency crossing",
             ));
         }
-        Ok(true)
+        Ok(DrivenFrcTraceResult {
+            completed: true,
+            gpu_receipt: self.is_gpu_device.then_some(gpu_receipt),
+            gpu_poisson_receipt: self.is_gpu_device.then_some(gpu_poisson_receipt),
+        })
     }
 }

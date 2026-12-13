@@ -116,9 +116,10 @@ before interpreting a gap or slope. The {doc}`magnonic crystal example <control-
 | Where are the {doc}`resonances of a magnet on an elastic substrate <../numerical-methods/frequency-domain/dispersive-nep>`? | `add_dispersive_nep` | [YIG film on GGG](https://github.com/MateuszZelent/fullmag/blob/master/examples/fem_dispersive_nep_slab.py) |
 
 The last four examples use **FEM CPU in double precision**. Use the Python
-package and runtime from the same checkout. The planner rejects GPU and FDM
-requests for these stages. Support for linear FEM modes on a GPU depends on the
-boundary conditions and solver. See {doc}`../validation/qualification-status`.
+package and runtime from the same checkout. The {doc}`periodic-orbit reference <../python-api/studies/nonlinear-orbits>` also has GPU examples
+for finite orbits, driven periodic cells and their stability. The dispersive
+eigenproblem requires the CPU. These four stages do not support FDM. For
+linear FEM modes, see {doc}`../validation/qualification-status`.
 
 For the free orbit, set Gilbert damping to zero and give the frequency estimate
 in **rad/s**. For the driven curve, keep damping and enter the sweep limits in

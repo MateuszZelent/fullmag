@@ -83,13 +83,25 @@ jobs:
           packages/fullmag-py/tests/test_kerr_bloch.py
           packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py
           packages/fullmag-py/tests/test_nonlinear_dispersion_stage.py
+          packages/fullmag-py/tests/test_fem_floquet_larmor_gpu_example.py
+          packages/fullmag-py/tests/test_fem_2a_larmor_checker.py
+          packages/fullmag-py/tests/test_fem_2a_preconditioner.py
+          packages/fullmag-py/tests/test_fem_2b_preconditioner.py
+          packages/fullmag-py/tests/test_fem_2c_preconditioner.py
+          packages/fullmag-py/tests/test_fem_gpu_execution_attestation.py
+          packages/fullmag-py/tests/test_fem_nonlinear_cuda_trace.py
           packages/fullmag-py/tests/test_fem_autonomous_2c_checker.py
           packages/fullmag-py/tests/test_fem_autonomous_2c_floquet_checker.py
+          packages/fullmag-py/tests/test_fem_autonomous_2c_gpu.py
+          packages/fullmag-py/tests/test_fem_autonomous_2c_phase.py
+          packages/fullmag-py/tests/test_fem_autonomous_2c_fold.py
           packages/fullmag-py/tests/test_fem_p1_p2_reference.py
           scripts/test_fem_spectral_certificates.py
           packages/fullmag-py/tests/test_floquet_dispersive_stages.py
           packages/fullmag-py/tests/test_parametric_stability.py
           packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py
+          packages/fullmag-py/tests/test_fem_forced_2b_gpu_examples.py
+          packages/fullmag-py/tests/test_compare_fem_nonlinear_branches.py
           packages/fullmag-py/tests/test_hbar_nep.py
           packages/fullmag-py/tests/test_dispersive_self_energies.py
           packages/fullmag-py/tests/test_fdm_bloch_slab_checker.py

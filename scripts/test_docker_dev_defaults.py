@@ -437,6 +437,24 @@ class DockerDevDefaultsTests(unittest.TestCase):
             self.assertEqual(result.port, 32900)
             self.assertEqual(result.attempt, attempt)
             self.assertEqual(network.call_args.args[-1], 32900)
+            # The activation key belongs to the retained DEV group. A linked
+            # iteration can replace the package without changing either service ID.
+            live = {"phase": "iteration", "attempt": "e" * 32, "source_commit": "7" * 40,
+                    "source_snapshot_sha256": "8" * 64, "backend_build_receipt_sha256": "9" * 64}
+            with patch("docker_volume_activate._linked_runtime_terminals", return_value=[live]):
+                linked = defaults._discover_pins(self.main, defaults.ScriptDefaults(self.worktree, 3197))
+            self.assertEqual(linked.attempt, attempt)
+            self.assertEqual(linked.backend_container_id, result.backend_container_id)
+            self.assertEqual(linked.runtime.attempt, live["attempt"])
+            self.assertEqual(linked.runtime.phase, "iteration")
+            self.assertEqual(linked.runtime.source_commit, live["source_commit"])
+            self.assertEqual(linked.runtime.source_snapshot_sha256, live["source_snapshot_sha256"])
+            self.assertEqual(linked.runtime.backend_build_receipt_sha256, live["backend_build_receipt_sha256"])
+            ambiguous = [live, dict(live, attempt="6" * 32)]
+            with patch("docker_volume_activate._linked_runtime_terminals", return_value=ambiguous):
+                old = defaults._discover_pins(self.main, defaults.ScriptDefaults(self.worktree, 3197))
+            self.assertEqual(old.attempt, attempt)
+            self.assertIsNone(old.runtime)
             digest = defaults.hashlib.sha256(defaults.canonical(document)).hexdigest()
             with patch.object(defaults, "_verified_original_attempts", side_effect=AssertionError("explicit pins must not rediscover another attempt")):
                 pinned = defaults._discover_pins(

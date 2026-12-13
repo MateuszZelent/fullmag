@@ -1325,6 +1325,19 @@ zakończonego wznowienia. Pierwsza próba zachowuje status błędu.
 Oryginalny pomocnik zwalnia blokadę po odczycie terminala. Operacja nie
 uruchamia ponownie kontenerów ani obliczeń.
 
+W katalogu wybranego worktree uruchom najpierw podgląd. `attempt`
+to identyfikator przerwanej iteracji, a `receipt_sha256` to SHA-256
+jej pliku `receipt.json`. Po sprawdzeniu identyfikatorów kontenerów
+przekaż jako `plan_sha256` pełny skrót z podglądu.
+
+```sh
+just docker-dev-reconcile-interrupted-idle "$attempt" "$receipt_sha256"
+just docker-dev-reconcile-interrupted-idle "$attempt" "$receipt_sha256" true "$plan_sha256"
+```
+
+Wynik `failed-confirmed` dotyczy przerwanego nadzoru. Kwalifikacja
+nowej kompilacji wymaga osobnego, zakończonego wywołania `docker-dev`.
+
 Restart przygotowanej sesji dopuszcza zakończone polecenia Build Grid i
 Compute Fields, jeżeli solver pozostaje w czasie i kroku zero, a wszystkie
 zadania zachowały ręczne, niezwolnione bramki startu.

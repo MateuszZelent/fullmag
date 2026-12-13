@@ -18,9 +18,21 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 if __package__:
+    from ._fem_execution_attestation import (
+        require_fem_execution,
+        require_orbit_point_identity,
+        require_hill_device,
+        require_source_manifest_pin,
+    )
     from ._fem_spectral_certificates import check_hill_certificates
     from ._fem_forced_2b_monodromy import REFERENCE_MULTIPLIER_ABS_TOL, recompute as integrate
 else:
+    from _fem_execution_attestation import (
+        require_fem_execution,
+        require_orbit_point_identity,
+        require_hill_device,
+        require_source_manifest_pin,
+    )
     from _fem_spectral_certificates import check_hill_certificates
     from _fem_forced_2b_monodromy import REFERENCE_MULTIPLIER_ABS_TOL, recompute as integrate
 
@@ -266,10 +278,17 @@ def _assert_source_plan(plan: dict) -> np.ndarray:
 
 
 def _source_orbit_identity(
-    source_stage: Path, manifest: dict, records: list[dict]
+    source_stage: Path,
+    manifest: dict,
+    records: list[dict],
+    *,
+    expected_backend: str,
+    expected_device: str,
 ) -> tuple[dict, np.ndarray]:
     store = source_stage / "nonlinear_frc.zarr"
-    frc_manifest = _read_json(store / "frc_manifest.json")
+    frc_manifest_path = store / "frc_manifest.json"
+    frc_manifest_bytes = frc_manifest_path.read_bytes()
+    frc_manifest = json.loads(frc_manifest_bytes)
     if (
         frc_manifest.get("schema_version") != "fullmag.driven_frc.v1"
         or frc_manifest.get("state") != "completed"
@@ -285,11 +304,28 @@ def _source_orbit_identity(
         provenance.get("schema_version") != "fullmag.nonlinear_spin_wave_orbit.v1"
         or provenance.get("method") != "hbm_s2"
         or provenance.get("resolved_plan_descriptor") != "resolved_fem_orbit_plan.json"
-        or provenance.get("resolved_backend") != "fem"
-        or provenance.get("resolved_device") != "cpu"
+        or provenance.get("resolved_backend") != expected_backend
+        or provenance.get("resolved_device") != expected_device
         or provenance.get("resolved_precision") != "double"
     ):
-        raise ValueError("source FRC provenance differs from the reference FEM CPU FP64 orbit")
+        raise ValueError(f"source FRC provenance differs from the reference FEM {expected_device.upper()} FP64 orbit")
+    require_fem_execution(
+        provenance,
+        expected_backend=expected_backend,
+        expected_device=expected_device,
+        expected_executor="mfem_cuda_driven_orbit_hbm_v1" if expected_device == "gpu" else None,
+        expected_point_count=frc_manifest["point_count"],
+        expected_linear_solver="cusolverDnDgetrf_getrs" if expected_device == "gpu" else None,
+        expected_linear_solver_execution="cuda" if expected_device == "gpu" else None,
+        expected_host_solver_fallback=False if expected_device == "gpu" else None,
+        minimum_linear_solve_count=1 if expected_device == "gpu" else 0,
+    )
+    if expected_device == "gpu":
+        _check_gpu_demag_execution(
+            provenance, complex_operator=False, expected_poisson_rhs_count=None
+        )
+        require_source_manifest_pin(manifest, frc_manifest_bytes)
+    require_hill_device(provenance, records, expected_device=expected_device)
     parameters = provenance.get("parameters")
     if (
         not isinstance(parameters, dict)
@@ -345,7 +381,12 @@ def _source_orbit_identity(
     point_line = point_lines[point_index]
     point = json.loads(point_line)
     expected_field_array = f"stages/stage_{point_index:04d}_orbit/fields/m"
-    if point.get("index") != point_index or point.get("field_array") != expected_field_array:
+    if (
+        "execution" in point
+        or type(point.get("index")) is not int
+        or point["index"] != point_index
+        or point.get("field_array") != expected_field_array
+    ):
         raise ValueError("source FRC point-zero index is malformed")
     source_point_digest = hashlib.sha256(point_line).hexdigest()
     omega = float(point.get("angular_frequency_rad_s", math.nan))
@@ -383,6 +424,11 @@ def _source_orbit_identity(
         stored[phase] = spins
         phase_digest.update(chunk)
     expected_phase_digest = phase_digest.hexdigest()
+    if point.get("phase_samples_sha256") != expected_phase_digest:
+        raise ValueError("wrong FRC point phase digest")
+    require_orbit_point_identity(
+        store, provenance, point_index, target="nonlinear_frc", phase_count=32
+    )
 
     for record in records:
         if (
@@ -398,6 +444,59 @@ def _source_orbit_identity(
     return plan["mesh"], stored
 
 
+def _check_gpu_demag_execution(
+    payload: dict,
+    *,
+    complex_operator: bool,
+    expected_poisson_rhs_count: int | None,
+) -> None:
+    execution = payload.get("execution")
+    if not isinstance(execution, dict):
+        raise ValueError("GPU demag result is missing execution provenance")
+    requested = execution.get("requested_execution")
+    resolved = execution.get("resolved_execution")
+    if not isinstance(requested, dict) or not isinstance(resolved, dict):
+        raise ValueError("GPU demag result is missing requested/resolved execution")
+    if (
+        requested.get("demag_solver") != "CG"
+        or requested.get("demag_preconditioner") != "AMG"
+        or requested.get("demag_relative_tolerance") != 1.0e-12
+        or requested.get("demag_has_absolute_tolerance") is not False
+        or requested.get("demag_absolute_tolerance") is not None
+        or requested.get("demag_max_iterations") != 1000
+    ):
+        raise ValueError("GPU demag request differs from the source CG/AMG policy")
+    expected_solver = (
+        ["cusolverDnDgetrf_getrs", "cusolverDnZgetrf_getrs"]
+        if complex_operator else "cusolverDnDgetrf_getrs"
+    )
+    if (
+        resolved.get("poisson_solver") != expected_solver
+        or resolved.get("poisson_solver_execution") != "cuda"
+        or resolved.get("poisson_solver_kind") != "dense_direct"
+        or resolved.get("poisson_requested_policy_honored") is not False
+        or resolved.get("poisson_residual_tolerance") != 1.0e-8
+    ):
+        raise ValueError("GPU demag resolved Poisson solver or residual contract differs")
+    rhs_count = resolved.get("poisson_rhs_count")
+    residual = resolved.get("poisson_max_relative_residual")
+    if type(rhs_count) is not int or rhs_count < 1:
+        raise ValueError("GPU demag Poisson RHS count is missing or zero")
+    if expected_poisson_rhs_count is not None and rhs_count != expected_poisson_rhs_count:
+        raise ValueError("GPU demag Poisson RHS count differs from the verified field work")
+    eigensolves = 2 if expected_poisson_rhs_count is not None else 0
+    count = execution["receipt"]["linear_solve_count"]
+    if type(count) is not int or count < rhs_count + eigensolves:
+        raise ValueError("GPU demag aggregate work omits Poisson RHS or Hill eigensolves")
+    if (
+        isinstance(residual, bool)
+        or not isinstance(residual, (int, float))
+        or not math.isfinite(float(residual))
+        or not 0.0 <= float(residual) <= 1.0e-8
+    ):
+        raise ValueError("GPU demag Poisson residual is missing or exceeds tolerance")
+
+
 def _spectral_radius(multipliers: list[list[float]]) -> float:
     values = np.asarray(multipliers, dtype=float)
     if values.ndim != 2 or values.shape[1] != 2 or len(values) == 0 or not np.isfinite(values).all():
@@ -406,7 +505,12 @@ def _spectral_radius(multipliers: list[list[float]]) -> float:
 
 
 def check_bloch_demag(
-    artifact: Path, source_stage: Path, *, recompute: bool = False
+    artifact: Path,
+    source_stage: Path,
+    *,
+    recompute: bool = False,
+    expected_backend: str = "fem",
+    expected_device: str = "cpu",
 ) -> dict[str, float]:
     manifest = _read_json(artifact / "manifest.json")
     if (
@@ -414,12 +518,17 @@ def check_bloch_demag(
         manifest.get("resolved_backend"), manifest.get("resolved_device"), manifest.get("resolved_precision"),
         manifest.get("goldstone_policy"),
     ) != (
-        "fullmag.floquet_stability.v1", "completed", "periodic_driven_frc_2b", "fem", "cpu", "double",
+        "fullmag.floquet_stability.v1", "completed", "periodic_driven_frc_2b", expected_backend, expected_device, "double",
         "not_applicable_for_driven_2b",
     ):
-        raise ValueError("expected completed periodic driven FEM CPU FP64 Floquet data")
+        raise ValueError(f"expected completed periodic driven FEM {expected_device.upper()} FP64 Floquet data")
     if manifest.get("fixed_pump_phase_rad") != 0.0:
         raise ValueError("the reference 2B source has zero fixed pump phase")
+    if expected_device == "gpu" and (
+        manifest.get("requested_device") != "gpu"
+        or manifest.get("engine") != "mfem_cuda_periodic_fourier_hill_v1"
+    ):
+        raise ValueError("periodic GPU Hill manifest has an incomplete request or executor pin")
 
     records = [
         json.loads(line)
@@ -428,7 +537,13 @@ def check_bloch_demag(
     ]
     if len(records) != 4 or manifest.get("sample_count") != len(records):
         raise ValueError("expected exactly four certified signed-Q sectors")
-    mesh, samples = _source_orbit_identity(source_stage, manifest, records)
+    mesh, samples = _source_orbit_identity(
+        source_stage,
+        manifest,
+        records,
+        expected_backend=expected_backend,
+        expected_device=expected_device,
+    )
     topology = manifest.get("source_mesh_topology_fingerprint_v6")
     if not isinstance(topology, str) or not topology:
         raise ValueError("Floquet manifest is missing its source mesh topology pin")
@@ -440,6 +555,14 @@ def check_bloch_demag(
 
     by_q: dict[float, list[list[float]]] = {}
     for record in records:
+        if expected_device == "gpu":
+            require_fem_execution(
+                record,
+                expected_backend=expected_backend,
+                expected_device=expected_device,
+                expected_executor="mfem_cuda_periodic_fourier_hill_v1",
+                minimum_linear_solve_count=2,
+            )
         q_value = record.get("modulation_q_rad_per_m")
         q = _axial_q(q_value)
         if q in by_q:
@@ -447,6 +570,14 @@ def check_bloch_demag(
         expected_operator = None if q == 0.0 else "source_dirichlet_poisson"
         if record.get("spatial_bloch_demag") != expected_operator:
             raise ValueError("native Floquet data did not attest the requested Bloch demag operator")
+        if expected_device == "gpu":
+            _check_gpu_demag_execution(
+                record,
+                complex_operator=q != 0.0,
+                # One real Gamma field per phase, then 50 complex directions.
+                # At Gamma the real solver handles the two parts separately.
+                expected_poisson_rhs_count=33 * (1 + 2 * 25 * (2 if q == 0.0 else 1)),
+            )
         analysis = record.get("analysis")
         if not isinstance(analysis, dict):
             raise ValueError("Floquet record is missing its analysis")
@@ -455,6 +586,16 @@ def check_bloch_demag(
                 analysis, temporal_replicas=True, goldstone=False,
                 omega=record["pump_angular_frequency_rad_s"], num_exponents=6,
                 saved_phases=32, reduced_nodes=25,
+                expected_device=expected_device,
+                execution_row=record if expected_device == "gpu" else None,
+                expected_executor=(
+                    "mfem_cuda_periodic_fourier_hill_v1"
+                    if expected_device == "gpu"
+                    else None
+                ),
+                uses_periodic_bloch_demag=(
+                    expected_device == "gpu" and q != 0.0
+                ),
             )
         except (AssertionError, KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"invalid Hill certificate at Q={q:g}: {exc}") from exc
@@ -528,6 +669,12 @@ if __name__ == "__main__":
         help="completed source stage containing nonlinear_frc.zarr and its pinned plan/orbit data",
     )
     parser.add_argument("--recompute", action="store_true", help="solve LLG and integrate monodromy independently")
+    parser.add_argument("--expected-device", choices=("cpu", "gpu"), default="cpu")
     args = parser.parse_args()
-    result = check_bloch_demag(args.artifact, args.source_stage, recompute=args.recompute)
+    result = check_bloch_demag(
+        args.artifact,
+        args.source_stage,
+        recompute=args.recompute,
+        expected_device=args.expected_device,
+    )
     print(json.dumps(result, indent=2, allow_nan=False))

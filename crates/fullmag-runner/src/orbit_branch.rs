@@ -25,6 +25,36 @@ fn error(message: impl ToString) -> RunError {
     }
 }
 
+/// Wall time of the synchronous Rust callback, including certification, writes
+/// and the durable index/manifest update. It is part of the native wall time.
+#[derive(Default)]
+pub(crate) struct OrbitPublicationTime {
+    points: u64,
+    elapsed: std::time::Duration,
+}
+
+impl OrbitPublicationTime {
+    pub(crate) fn measure(
+        &mut self,
+        publish: impl FnOnce() -> Result<(), RunError>,
+    ) -> Result<(), RunError> {
+        let start = std::time::Instant::now();
+        publish()?;
+        self.elapsed += start.elapsed();
+        self.points += 1;
+        Ok(())
+    }
+
+    pub(crate) fn attach(&self, execution: &mut Option<Value>) {
+        if let Some(record) = execution {
+            record["host_point_publication"] = json!({
+                "point_count": self.points,
+                "wall_seconds": self.elapsed.as_secs_f64(),
+            });
+        }
+    }
+}
+
 pub(crate) struct OrbitBranch {
     writer: ZarrAutosaveWriter,
     target: &'static str,
@@ -186,5 +216,28 @@ impl OrbitFrames<'_> {
             digest.update(value.to_le_bytes());
         }
         format!("{:x}", digest.finalize())
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn driven_frc_timing_counts_only_committed_points_and_keeps_native_receipt() {
+        let mut timer = OrbitPublicationTime::default();
+        timer.measure(|| Ok(())).unwrap();
+        assert!(timer.measure(|| Err(error("write error"))).is_err());
+        let mut cpu = None;
+        timer.attach(&mut cpu);
+        assert!(cpu.is_none());
+
+        let receipt = json!({"abi_version": 1, "total_seconds": 1.0});
+        let mut gpu = Some(json!({"receipt": receipt}));
+        timer.attach(&mut gpu);
+        let value = gpu.unwrap();
+        assert_eq!(value["receipt"], receipt);
+        assert_eq!(value["host_point_publication"]["point_count"], 1);
+        assert!(value["host_point_publication"]["wall_seconds"].as_f64().unwrap() >= 0.0);
     }
 }

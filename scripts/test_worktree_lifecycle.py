@@ -67,7 +67,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
                     "",
                 )
             if args[:2] == ("network", "ls"):
-                return subprocess.CompletedProcess(["docker", *args], 0, f"{compose_project}_default\n", "")
+                return subprocess.CompletedProcess(["docker", *args], 0, f"{'f' * 64}\t{compose_project}_default\n", "")
             return subprocess.CompletedProcess(["docker", *args], 0, "", "")
 
         with patch.object(lifecycle, "_docker", side_effect=fake_docker), \
@@ -90,6 +90,42 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertTrue(result["worktree_removed"])
         self.assertEqual(result["branch_deleted"], "codex/task-close")
         self.assertFalse(wt.exists())
+
+    def test_close_removes_only_the_exact_labelled_network_by_id(self):
+        for project, expected in (
+            ("fullmag-worktree-tiny", "fullmag-worktree-tiny_fullmag"),
+            ("fullmag-worktree-" + "x" * 52, "fullmag-net-1c7bc52ddbb6a43f"),
+        ):
+            with self.subTest(project=project):
+                net_id = "a" * 64
+                lines = (
+                    f"{net_id}\t{expected}\n"
+                    f"{'b' * 64}\t{project}-other_fullmag\n"
+                    f"{'c' * 64}\tfullmag-net-0000000000000000\n"
+                )
+                empty = subprocess.CompletedProcess(["docker"], 0, "", "")
+                listing = subprocess.CompletedProcess(["docker"], 0, lines, "")
+                with patch.object(lifecycle, "_docker", side_effect=[empty, listing, empty]) as docker:
+                    result = lifecycle._stop_and_remove_group_containers(project)
+
+                _, query, removal = docker.call_args_list
+                self.assertEqual(query.args[:2], ("network", "ls"))
+                self.assertIn(f"label=com.docker.compose.project={project}", query.args)
+                self.assertIn("--no-trunc", query.args)
+                self.assertEqual(removal.args, ("network", "rm", net_id))
+                self.assertEqual(result["removed_networks"], [expected])
+
+    def test_close_does_not_confirm_a_busy_or_unidentified_network(self):
+        project = "fullmag-worktree-test"
+        empty = subprocess.CompletedProcess(["docker"], 0, "", "")
+        busy = subprocess.CompletedProcess(["docker"], 1, "", "active endpoints")
+        for net_id, reason in (("abc123", "network ID"), ("d" * 64, "active endpoints")):
+            with self.subTest(net_id=net_id):
+                listing = subprocess.CompletedProcess(["docker"], 0, f"{net_id}\t{project}_fullmag\n", "")
+                with patch.object(subprocess, "run", side_effect=[empty, listing, busy]) as run:
+                    with self.assertRaisesRegex(lifecycle.LifecycleError, reason):
+                        lifecycle._stop_and_remove_group_containers(project)
+                self.assertEqual(run.call_count, 2 if net_id == "abc123" else 3)
 
     def test_close_refuses_remove_worktree_when_unmerged_commits_exist(self):
         wt = self._add_worktree("task-unmerged")

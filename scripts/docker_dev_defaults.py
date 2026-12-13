@@ -70,6 +70,33 @@ class ScriptDefaults:
 
 
 @dataclass(frozen=True)
+class RuntimePins:
+    """The package published for a specific incarnation of the retained group."""
+
+    phase: str
+    attempt: str
+    source_commit: str
+    source_snapshot_sha256: str
+    backend_build_receipt_sha256: str
+
+
+def _runtime_pins(terminal: Mapping[str, object]) -> RuntimePins | None:
+    phase = terminal.get("phase")
+    attempt = terminal.get("attempt")
+    commit = terminal.get("source_commit")
+    snapshot = terminal.get("source_snapshot_sha256")
+    receipt = terminal.get("backend_build_receipt_sha256")
+    # Legacy activation receipts can identify a group without identifying a package.
+    if (not isinstance(phase, str) or phase not in {"development", "resume", "iteration"}
+            or not isinstance(attempt, str) or not ATTEMPT_RE.fullmatch(attempt)
+            or not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit)
+            or not isinstance(snapshot, str) or not SHA256_RE.fullmatch(snapshot)
+            or not isinstance(receipt, str) or not SHA256_RE.fullmatch(receipt)):
+        return None
+    return RuntimePins(phase, attempt, commit, snapshot, receipt)
+
+
+@dataclass(frozen=True)
 class ScriptPins:
     attempt: str
     config_sha256: str
@@ -77,6 +104,7 @@ class ScriptPins:
     port: int
     backend_container_id: str = ""
     frontend_container_id: str = ""
+    runtime: RuntimePins | None = None
 
 
 def _bounded_regular(path: Path, maximum: int, label: str) -> bytes | None:
@@ -534,7 +562,7 @@ def _discover_pins(
         if not isinstance(current, Mapping):
             raise DiscoveryError("development/current.json is missing or is not an object")
         attempts = _verified_original_attempts(control, current)
-    candidates: dict[tuple[str, str, str, str], int] = {}
+    candidates: dict[tuple[str, str, str, str], tuple[int, RuntimePins | None]] = {}
     for attempt in attempts:
         root = "development/attempts/" + attempt
         terminal = control.read(root + "/terminal.json")
@@ -580,7 +608,13 @@ def _discover_pins(
                 )
             except BuildControlError:
                 continue
-            candidates[(attempt, config_sha256, backend_id, frontend_id)] = actual_port
+            key = (attempt, config_sha256, backend_id, frontend_id)
+            runtime = _runtime_pins(runtime_terminal)
+            if key in candidates and candidates[key][1] != runtime:
+                # The same launcher pins may represent distinct legacy publications.
+                # Preserve group discovery without guessing a package for saved runs.
+                runtime = None
+            candidates[key] = (actual_port, runtime)
     if len(candidates) != 1:
         if not candidates:
             mode = "headless" if not frontend_required else "GUI"
@@ -588,11 +622,11 @@ def _discover_pins(
                 f"no exactly validated {mode} DEV group matches the selected source"
             )
         raise DiscoveryError("multiple validated running DEV groups match the selected source")
-    (attempt, config_sha256, backend_id, frontend_id), actual_port = next(iter(candidates.items()))
+    (attempt, config_sha256, backend_id, frontend_id), (actual_port, runtime) = next(iter(candidates.items()))
     return ScriptPins(attempt=attempt, config_sha256=config_sha256,
                       source_root=selected, port=actual_port,
                       backend_container_id=backend_id,
-                      frontend_container_id=frontend_id)
+                      frontend_container_id=frontend_id, runtime=runtime)
 
 
 def activate_discovered(args) -> None:

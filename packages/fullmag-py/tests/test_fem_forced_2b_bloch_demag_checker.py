@@ -24,11 +24,88 @@ from examples.validation.check_fem_forced_2b_bloch_demag import (
 )
 
 
+def _gpu_execution(
+    executor: str,
+    *,
+    linear_solve_count: int,
+    poisson_solver: str | list[str] | None = None,
+    poisson_rhs_count: int = 0,
+) -> dict:
+    device_uuid = "0123456789abcdef0123456789abcdef"
+    if executor == "mfem_cuda_driven_orbit_hbm_v1":
+        linear_solver = "cusolverDnDgetrf_getrs"
+        linear_solver_execution = "cuda"
+    else:
+        linear_solver = "cusolverDnXgeev"
+        linear_solver_execution = "cuda_with_host_workspace"
+    requested = {"device": "gpu", "precision": "double", "mode": "strict"}
+    resolved = {
+        "backend": "fem",
+        "device": "gpu",
+        "precision": "double",
+        "executor": executor,
+        "linear_solver": linear_solver,
+        "linear_solver_execution": linear_solver_execution,
+        "host_solver_fallback": False,
+        "device_ordinal": 0,
+        "compute_capability": [8, 6],
+        "device_uuid": device_uuid,
+        "fallback": None,
+    }
+    if poisson_solver is not None:
+        requested.update(
+            {
+                "demag_solver": "CG",
+                "demag_preconditioner": "AMG",
+                "demag_relative_tolerance": 1.0e-12,
+                "demag_has_absolute_tolerance": False,
+                "demag_absolute_tolerance": None,
+                "demag_max_iterations": 1000,
+            }
+        )
+        resolved.update(
+            {
+                "poisson_solver": poisson_solver,
+                "poisson_solver_execution": "cuda",
+                "poisson_solver_kind": "dense_direct",
+                "poisson_requested_policy_honored": False,
+                "poisson_residual_tolerance": 1.0e-8,
+                "poisson_rhs_count": poisson_rhs_count,
+                "poisson_max_relative_residual": 1.0e-10,
+            }
+        )
+    return {
+        "requested_execution": requested,
+        "resolved_execution": resolved,
+        "receipt": {
+            "abi_version": 1,
+            "struct_size": 128,
+            "precision": "double",
+            "compute_major": 8,
+            "compute_minor": 6,
+            "device_ordinal": 0,
+            "device_uuid": device_uuid,
+            "kernel_count": 1,
+            "linear_solve_count": linear_solve_count,
+            "h2d_bytes": 0,
+            "d2h_bytes": 0,
+            "peak_workspace_bytes": 0,
+            "fallback_count": 0,
+            "preparation_seconds": 0.0,
+            "assembly_seconds": 0.0,
+            "iteration_seconds": 0.0,
+            "linear_solve_seconds": 0.0,
+            "total_seconds": 1.0,
+        },
+    }
+
+
 def _write_fixture(
     root: Path,
     *,
     high_q_radius: float = 0.894639255042,
     saturation_magnetization: float = MS_A_PER_M,
+    device: str = "cpu",
 ) -> tuple[Path, Path]:
     artifact = root / "floquet_stability"
     artifact.mkdir()
@@ -103,8 +180,6 @@ def _write_fixture(
         "relative_llg_residual": 1.0e-10,
         "field_array": "stages/stage_0000_orbit/fields/m",
     }
-    point_line = json.dumps(point, separators=(",", ":")).encode() + b"\n"
-    (store / "points.jsonl").write_bytes(point_line)
     provenance = {
         "schema_version": "fullmag.nonlinear_spin_wave_orbit.v1",
         "method": "hbm_s2",
@@ -113,7 +188,8 @@ def _write_fixture(
         "resolved_plan_sha256": hashlib.sha256(plan_bytes).hexdigest(),
         "resolved_physics_sha256": physics_sha,
         "resolved_backend": "fem",
-        "resolved_device": "cpu",
+        "requested_device": device,
+        "resolved_device": device,
         "resolved_precision": "double",
         "laboratory_rf_cos_a_per_m": RF_COS_A_PER_M,
         "laboratory_rf_sin_a_per_m": RF_SIN_A_PER_M,
@@ -131,18 +207,33 @@ def _write_fixture(
             },
         },
     }
-    (store / "frc_manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "fullmag.driven_frc.v1",
-                "state": "completed",
-                "point_count": 1,
-                "points": "points.jsonl",
-                "provenance": provenance,
-            }
-        ),
-        encoding="utf-8",
-    )
+    if device == "gpu":
+        provenance["execution"] = _gpu_execution(
+            "mfem_cuda_driven_orbit_hbm_v1",
+            linear_solve_count=1,
+            poisson_solver="cusolverDnDgetrf_getrs",
+            poisson_rhs_count=1,
+        )
+    source_manifest_bytes = json.dumps(
+        {
+            "schema_version": "fullmag.driven_frc.v1",
+            "state": "completed",
+            "point_count": 1,
+            "points": "points.jsonl",
+            "provenance": provenance,
+        }
+    ).encode()
+    (store / "frc_manifest.json").write_bytes(source_manifest_bytes)
+    attributes = {
+        "schema_version": "fullmag.stage_autosave.v1",
+        "target": "nonlinear_frc",
+        "provenance": {key: value for key, value in provenance.items() if key != "execution"},
+    }
+    (store / ".zattrs").write_text(json.dumps(attributes))
+    (source_field.parents[1] / "manifest.json").write_text(json.dumps({
+        **attributes, "stage_index": 0, "stage_id": "orbit",
+        "field_sample_count": 32, "complete": True,
+    }))
     array_meta = {
         "zarr_format": 2,
         "shape": [32, 3 * len(nodes)],
@@ -159,6 +250,9 @@ def _write_fixture(
     for phase in range(32):
         (source_field / f"{phase}.0").write_bytes(phase_sample)
     phase_digest = hashlib.sha256(phase_sample * 32).hexdigest()
+    point["phase_samples_sha256"] = phase_digest
+    point_line = json.dumps(point, separators=(",", ":")).encode() + b"\n"
+    (store / "points.jsonl").write_bytes(point_line)
     point_digest = hashlib.sha256(point_line).hexdigest()
 
     q_radius = {
@@ -201,10 +295,21 @@ def _write_fixture(
                     "active_node_count": 30,
                     "operator_phase_count": 33,
                     "complex_matrix_dimension": 450,
-                    "field_evaluations": 3333,
+                    "field_evaluations": 33 * (1 + 4 * 25) if device == "cpu" else 33 * (1 + 2 * 25),
                 },
             }
         )
+        if device == "gpu":
+            solves = 2 + (3333 if q == 0.0 else 1683)
+            records[-1]["execution"] = _gpu_execution(
+                "mfem_cuda_periodic_fourier_hill_v1",
+                linear_solve_count=solves,
+                poisson_solver=(
+                    "cusolverDnDgetrf_getrs" if q == 0.0
+                    else ["cusolverDnDgetrf_getrs", "cusolverDnZgetrf_getrs"]
+                ),
+                poisson_rhs_count=3333 if q == 0.0 else 1683,
+            )
     manifest = {
         "schema_version": "fullmag.floquet_stability.v1",
         "state": "completed",
@@ -214,8 +319,14 @@ def _write_fixture(
         "source_physics_sha256": physics_sha,
         "source_mesh_topology_fingerprint_v6": "mesh-v1",
         "resolved_backend": "fem",
-        "resolved_device": "cpu",
+        "requested_device": device,
+        "resolved_device": device,
         "resolved_precision": "double",
+        "engine": (
+            "mfem_cuda_periodic_fourier_hill_v1"
+            if device == "gpu"
+            else "fem_cpu_periodic_cell_driven_2b_fourier_hill"
+        ),
         "fixed_pump_phase_rad": 0.0,
         "goldstone_policy": "not_applicable_for_driven_2b",
         "source_rf_cos_a_per_m": RF_COS_A_PER_M,
@@ -230,6 +341,8 @@ def _write_fixture(
             for a, b in ((102, 103), (100, 101))
         ],
     }
+    if device == "gpu":
+        manifest["source_orbit_manifest_sha256"] = hashlib.sha256(source_manifest_bytes).hexdigest()
     (artifact / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     (artifact / "spectra.jsonl").write_text(
         "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
@@ -248,17 +361,105 @@ def test_checker_accepts_the_bound_independent_spectral_radius_reference(tmp_pat
     assert result["gamma_limit_error"] < 5e-5
 
 
+def test_checker_rejects_the_cpu_oracle_when_gpu_execution_is_required(tmp_path):
+    artifact, source_stage = _write_fixture(tmp_path)
+
+    with pytest.raises(ValueError, match="expected completed periodic driven FEM GPU"):
+        check_bloch_demag(artifact, source_stage, expected_device="gpu")
+
+
+def test_checker_accepts_gpu_receipts_pinned_to_the_source_branch(tmp_path):
+    artifact, source_stage = _write_fixture(tmp_path, device="gpu")
+
+    result = check_bloch_demag(artifact, source_stage, expected_device="gpu")
+
+    assert result["absolute_reference_error"] == pytest.approx(0.0, abs=1e-12)
+    assert result["maximum_multiplier_error"] < 1e-12
+
+
+@pytest.mark.parametrize("field", ["device_uuid", "device_ordinal", "compute_capability"])
+def test_checker_rejects_an_individually_valid_spectrum_from_another_gpu(tmp_path, field):
+    artifact, source_stage = _write_fixture(tmp_path, device="gpu")
+    spectra = artifact / "spectra.jsonl"
+    rows = [json.loads(line) for line in spectra.read_text().splitlines()]
+    execution = rows[-1]["execution"]
+    resolved, receipt = execution["resolved_execution"], execution["receipt"]
+    if field == "compute_capability":
+        resolved[field] = [8, 9]
+        receipt["compute_minor"] = 9
+    else:
+        resolved[field] = receipt[field] = "f" * 32 if field == "device_uuid" else 1
+    spectra.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="Hill GPU differs from the source orbit device"):
+        check_bloch_demag(artifact, source_stage, expected_device="gpu")
+
+
+def test_checker_rejects_mutated_gpu_receipts_and_unattested_analysis(tmp_path):
+    artifact, source_stage = _write_fixture(tmp_path, device="gpu")
+    spectra_path = artifact / "spectra.jsonl"
+    rows = [json.loads(line) for line in spectra_path.read_text().splitlines()]
+
+    rows[0]["execution"]["resolved_execution"]["device"] = "cpu"
+    spectra_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="resolved to a different backend, device, or precision"):
+        check_bloch_demag(artifact, source_stage, expected_device="gpu")
+
+
 @pytest.mark.parametrize(
-    "_operator_scale,mutated_radius",
-    [(0.0, 0.904512), (-1.0, 0.914505), (2.0, 0.884877)],
+    "fault",
+    ["source_solver", "source_request", "gamma_solver", "complex_solver",
+     "missing_base_solver", "poisson_count", "poisson_residual", "gamma_work"],
+)
+def test_checker_rejects_mutated_gpu_demag_execution_provenance(tmp_path, fault):
+    artifact, source_stage = _write_fixture(tmp_path, device="gpu")
+    frc_manifest_path = source_stage / "nonlinear_frc.zarr/frc_manifest.json"
+    frc_manifest = json.loads(frc_manifest_path.read_text())
+    spectra_path = artifact / "spectra.jsonl"
+    records = [json.loads(line) for line in spectra_path.read_text().splitlines()]
+    if fault == "source_solver":
+        frc_manifest["provenance"]["execution"]["resolved_execution"]["poisson_solver"] = "cg"
+        frc_manifest_path.write_text(json.dumps(frc_manifest))
+    elif fault == "source_request":
+        frc_manifest["provenance"]["execution"]["requested_execution"]["demag_solver"] = "GMRES"
+        frc_manifest_path.write_text(json.dumps(frc_manifest))
+    elif fault == "gamma_solver":
+        records[0]["execution"]["resolved_execution"]["poisson_solver"] = "cusolverDnZgetrf_getrs"
+        spectra_path.write_text("".join(json.dumps(row) + "\n" for row in records))
+    elif fault in {"complex_solver", "missing_base_solver"}:
+        records[1]["execution"]["resolved_execution"]["poisson_solver"] = (
+            "cusolverDnDgetrf_getrs" if fault == "complex_solver" else "cusolverDnZgetrf_getrs"
+        )
+        spectra_path.write_text("".join(json.dumps(row) + "\n" for row in records))
+    elif fault == "gamma_work":
+        records[0]["execution"]["receipt"]["linear_solve_count"] -= 1
+        spectra_path.write_text("".join(json.dumps(row) + "\n" for row in records))
+    elif fault == "poisson_count":
+        records[1]["execution"]["resolved_execution"]["poisson_rhs_count"] -= 1
+        spectra_path.write_text("".join(json.dumps(row) + "\n" for row in records))
+    else:
+        records[1]["execution"]["resolved_execution"]["poisson_max_relative_residual"] = 1.1e-8
+        spectra_path.write_text("".join(json.dumps(row) + "\n" for row in records))
+    with pytest.raises(ValueError, match="GPU demag"):
+        check_bloch_demag(artifact, source_stage, expected_device="gpu")
+
+
+@pytest.mark.parametrize(
+    "device,_operator_scale,mutated_radius",
+    [
+        (device, scale, radius)
+        for device in ("cpu", "gpu")
+        for scale, radius in [(0.0, 0.904512), (-1.0, 0.914505), (2.0, 0.884877)]
+    ],
 )
 def test_checker_rejects_the_three_audited_demag_operator_scale_mutations(
-    tmp_path, _operator_scale, mutated_radius
+    tmp_path, device, _operator_scale, mutated_radius
 ):
-    artifact, source_stage = _write_fixture(tmp_path, high_q_radius=mutated_radius)
+    artifact, source_stage = _write_fixture(
+        tmp_path, high_q_radius=mutated_radius, device=device
+    )
 
     with pytest.raises(ValueError) as exc_info:
-        check_bloch_demag(artifact, source_stage)
+        check_bloch_demag(artifact, source_stage, expected_device=device)
     assert "absolute demag reference mismatch" in str(exc_info.value), (
         f"operator scale {_operator_scale:g} failed for an unexpected reason: {exc_info.value}"
     )
@@ -282,9 +483,10 @@ def test_checker_rejects_a_source_point_off_the_exact_reference_frequency(tmp_pa
         check_bloch_demag(artifact, source_stage)
 
 
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
 @pytest.mark.parametrize("fault", ["wrong_phase", "duplicate", "missing", "growth", "goldstone"])
-def test_checker_rejects_symmetric_faults_that_preserve_the_spectral_radius(tmp_path, fault):
-    artifact, source = _write_fixture(tmp_path)
+def test_checker_rejects_symmetric_faults_that_preserve_the_spectral_radius(tmp_path, device, fault):
+    artifact, source = _write_fixture(tmp_path, device=device)
     path = artifact / "spectra.jsonl"
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     for row in rows:
@@ -311,17 +513,20 @@ def test_checker_rejects_symmetric_faults_that_preserve_the_spectral_radius(tmp_
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     match = "monodromy" if fault in ("duplicate", "wrong_phase") else "Hill"
     with pytest.raises(ValueError, match=match):
-        check_bloch_demag(artifact, source)
+        check_bloch_demag(artifact, source, expected_device=device)
 
 
-def test_checker_allows_permutation_of_whole_exponent_multiplier_pairs(tmp_path):
-    artifact, source = _write_fixture(tmp_path)
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_checker_allows_permutation_of_whole_exponent_multiplier_pairs(tmp_path, device):
+    artifact, source = _write_fixture(tmp_path, device=device)
     path = artifact / "spectra.jsonl"
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     for key in ("multipliers", "exponents_per_s"):
         rows[-1]["analysis"][key].reverse()
     path.write_text("".join(json.dumps(row) + "\n" for row in reversed(rows)))
-    assert check_bloch_demag(artifact, source)["maximum_multiplier_error"] < 1e-12
+    assert check_bloch_demag(
+        artifact, source, expected_device=device
+    )["maximum_multiplier_error"] < 1e-12
 
 
 @pytest.mark.parametrize("node,value", [(1, 0.0), (3, float("nan")), (55, 1.0)])
@@ -411,3 +616,47 @@ def test_checker_binds_published_sectors_to_requested_grid(tmp_path, wrong_q):
     path.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="modulation"):
         check_bloch_demag(artifact, source)
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("name", [".zattrs", "stages/stage_0000_orbit/manifest.json"])
+@pytest.mark.parametrize("fault", ["plan", "receipt", "extra_execution", "target", "schema"])
+def test_checker_authenticates_the_frc_point_as_published(tmp_path, device, name, fault):
+    artifact, source = _write_fixture(tmp_path, device=device)
+    path = source / "nonlinear_frc.zarr" / name
+    meta = json.loads(path.read_bytes())
+    if fault == "plan":
+        meta["provenance"]["parameters"]["harmonics"] = 4
+    elif fault == "receipt":
+        meta["provenance"]["execution"] = {"receipt": {"kernel_count": 1}}
+    elif fault == "extra_execution":
+        meta["execution"] = None
+    elif fault == "target":
+        meta["target"] = "nonlinear_auto_oscillator"
+    else:
+        meta["schema_version"] = "unrelated"
+    path.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="matching provenance|branch attributes"):
+        check_bloch_demag(artifact, source, expected_device=device)
+
+
+@pytest.mark.parametrize("fault", ["digest", "execution", "index"])
+def test_checker_rejects_resealed_spectra_from_an_inconsistent_frc_point(tmp_path, fault):
+    artifact, source = _write_fixture(tmp_path, device="gpu")
+    path = source / "nonlinear_frc.zarr/points.jsonl"
+    row = json.loads(path.read_bytes())
+    if fault == "digest":
+        row["phase_samples_sha256"] = "0" * 64
+    elif fault == "execution":
+        row["execution"] = {}
+    else:
+        row["index"] = False
+    line = json.dumps(row).encode() + b"\n"
+    path.write_bytes(line)
+    spectra = artifact / "spectra.jsonl"
+    records = [json.loads(entry) for entry in spectra.read_bytes().splitlines()]
+    for record in records:
+        record["source_point_certificate_sha256"] = hashlib.sha256(line).hexdigest()
+    spectra.write_text("".join(json.dumps(record) + "\n" for record in records))
+    with pytest.raises(ValueError, match="point-zero index|point phase digest"):
+        check_bloch_demag(artifact, source, expected_device="gpu")

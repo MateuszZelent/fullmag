@@ -29,6 +29,8 @@ mod frequency_domain;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub(crate) mod nonlinear_orbit;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) mod nonlinear_gpu_execution;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub(crate) mod waveguide_orbit;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 mod mtj_interfaces;

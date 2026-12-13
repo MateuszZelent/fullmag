@@ -14939,7 +14939,7 @@ fn fem_eigen_surface_anisotropy_requires_positive_ks_and_axis() {
 }
 
 #[test]
-fn driven_frc_plans_damped_fem_p1_and_rejects_gpu_and_zero_damping() {
+fn driven_frc_plans_damped_fem_p1_on_cpu_and_strict_gpu_only() {
     let mut ir = fem_frequency_response_mesh_asset_problem();
     ir.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Double;
     for material in &mut ir.materials {
@@ -14967,15 +14967,97 @@ fn driven_frc_plans_damped_fem_p1_and_rejects_gpu_and_zero_damping() {
     assert_eq!(fem.material.damping, 0.02);
     assert!(planned.provenance.notes.iter().any(|note| note.contains("regime=driven_frc")));
 
+    ir.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Strict;
     ir.problem_meta.runtime_metadata.insert(
-        "runtime_selection".into(), serde_json::json!({"device": "gpu"}),
+        "runtime_selection".into(), serde_json::json!({
+            "device": "gpu", "execution_precision": "double", "execution_mode": "strict"
+        }),
     );
-    assert!(plan(&ir).unwrap_err().reasons.iter().any(|message| message.contains("FEM CPU")));
-    ir.problem_meta.runtime_metadata.remove("runtime_selection");
+    let planned = plan(&ir).expect("strict GPU 2B requires a native FEM P1 plan");
+    assert!(planned.provenance.notes.iter().any(|note| {
+        note.contains("requested_device=gpu")
+            && note.contains("resolved_device=gpu")
+            && note.contains("regime=driven_frc")
+    }));
+    let mut invalid = ir.clone();
+    invalid.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Extended;
+    assert!(plan(&invalid)
+        .unwrap_err()
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("strict")));
+    let mut single = ir.clone();
+    single.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Single;
+    assert!(plan(&single)
+        .unwrap_err()
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("conflicts with backend_policy.execution_precision")));
+    single.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({
+            "device": "gpu", "execution_precision": "single", "execution_mode": "strict"
+        }),
+    );
+    assert!(plan(&single)
+        .unwrap_err()
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("nonlinear_dispersion FEM GPU requires strict FP64")));
     for material in &mut ir.materials {
         material.damping = 0.0;
     }
-    assert!(plan(&ir).unwrap_err().reasons.iter().any(|message| message.contains("positive value")));
+    assert!(plan(&ir)
+        .unwrap_err()
+        .reasons
+        .iter()
+        .any(|message| message.contains("positive value")));
+    ir.problem_meta.runtime_metadata.remove("runtime_selection");
+    assert!(plan(&ir)
+        .unwrap_err()
+        .reasons
+        .iter()
+        .any(|message| message.contains("positive value")));
+}
+
+#[test]
+fn nonlinear_gpu_planning_preserves_strict_finite_conservative_2a() {
+    let mut ir = fem_frequency_response_mesh_asset_problem();
+    ir.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Double;
+    for material in &mut ir.materials {
+        material.damping = 0.0;
+        material.alpha_field = None;
+    }
+    ir.study = fullmag_ir::StudyIR::NonlinearDispersion {
+        dynamics: ir.study.dynamics().clone(),
+        orbit: serde_json::from_value(serde_json::json!({
+            "method": "hbm_s2", "regime": "conservative_nnm", "harmonics": 1,
+            "output_phase_count": 8, "llg_residual_rtol": 1e-8,
+            "seed_angle_rad": 0.65, "frequency_seed_rad_s": 1.0e9,
+            "action_target_j_s": 1.0e-26
+        })).unwrap(),
+        sampling: fullmag_ir::SamplingIR {
+            outputs: Vec::new(), table_autosave: None, stage_autosave: None,
+        },
+    };
+    ir.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Strict;
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({
+            "device": "gpu", "execution_precision": "double", "execution_mode": "strict"
+        }),
+    );
+    let planned = plan(&ir).expect("forced GPU 2A should retain a native FEM plan");
+    assert!(planned.provenance.notes.iter().any(|note| {
+        note.contains("requested_device=gpu") && note.contains("resolved_device=gpu")
+    }));
+
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({
+            "device": "gpu", "execution_precision": "double", "execution_mode": "extended"
+        }),
+    );
+    ir.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Extended;
+    let error = plan(&ir).expect_err("forced GPU requires strict validation mode");
+    assert!(error.reasons.iter().any(|message| message.contains("strict")));
 }
 
 fn auto_oscillator_problem(torque: fullmag_ir::SpinTorqueModuleIR) -> ProblemIR {
@@ -15259,6 +15341,81 @@ fn auto_oscillator_floquet_reuses_and_authenticates_the_accepted_fem_plan() {
         note.contains("source_regime=auto_oscillator")
             && note.contains("goldstone=autonomous_source")
     }));
+
+    let gpu_selection = serde_json::json!({
+        "device": "gpu",
+        "device_index": 0,
+        "execution_precision": "double",
+        "execution_mode": "strict",
+    });
+    let mut source_gpu = source.clone();
+    source_gpu
+        .problem_meta
+        .runtime_metadata
+        .insert("runtime_selection".into(), gpu_selection.clone());
+    source_gpu.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Strict;
+    let source_gpu_plan = plan(&source_gpu).expect("strict FP64 2C GPU source plan");
+    let mut analysis_gpu = analysis.clone();
+    analysis_gpu
+        .problem_meta
+        .runtime_metadata
+        .insert("runtime_selection".into(), gpu_selection);
+    analysis_gpu.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Strict;
+    let gpu_plan = plan_floquet_stability_from_auto_oscillator_source(
+        &analysis_gpu,
+        &source_gpu,
+        "orbit-2c",
+        &source_gpu_plan,
+        None,
+    )
+    .expect("2C GPU Floquet must admit the same strict source lane");
+    let fullmag_ir::BackendPlanIR::Fem(gpu_fem) = &gpu_plan.backend_plan else {
+        panic!("GPU Floquet must retain the FEM source carrier");
+    };
+    assert_eq!(gpu_fem.mfem_device_string, None);
+    assert_eq!(gpu_fem.gpu_device_index, Some(0));
+    assert_eq!(
+        gpu_plan.provenance.gpu_selection,
+        source_gpu_plan.provenance.gpu_selection
+    );
+    let mut other_gpu = analysis_gpu.clone();
+    other_gpu
+        .problem_meta
+        .runtime_metadata
+        .get_mut("runtime_selection")
+        .unwrap()["device_index"] = serde_json::json!(1);
+    let mismatch = plan_floquet_stability_from_auto_oscillator_source(
+        &other_gpu,
+        &source_gpu,
+        "orbit-2c",
+        &source_gpu_plan,
+        None,
+    )
+    .expect_err("a changed device request must be rejected before analysis");
+    assert!(mismatch.reasons.iter().any(|r| r.contains("same strict GPU selection")));
+    let mut wrong_device = source_gpu_plan.clone();
+    if let fullmag_ir::BackendPlanIR::Fem(fem) = &mut wrong_device.backend_plan {
+        fem.mfem_device_string = Some("cpu".into());
+    }
+    assert!(plan_floquet_stability_from_auto_oscillator_source(
+        &analysis_gpu,
+        &source_gpu,
+        "orbit-2c",
+        &wrong_device,
+        None,
+    )
+    .is_err());
+    assert!(
+        plan_floquet_stability_from_auto_oscillator_source(
+            &analysis,
+            &source_gpu,
+            "orbit-2c",
+            &source_gpu_plan,
+            None,
+        )
+        .is_err(),
+        "CPU analysis must not consume a GPU source"
+    );
 
     let mut mismatched = analysis.clone();
     mismatched

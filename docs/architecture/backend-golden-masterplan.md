@@ -695,10 +695,57 @@ może zawracać. Certyfikat porównuje pełne LLG na niezależnej, gęstszej
 siatce fazowej. Równania i zakres podaje
 [nota 0843](../physics/0843-driven-nonlinear-frequency-response-frc.md).
 
+### Orbity nieliniowe FEM GPU w FP64
+
+Publiczne HBM-S2 i stabilność Floqueta pozostają etapami tego samego
+`ProblemIR`. Planer i rejestr dopuszczają wymuszone GPU według metody,
+reżimu, geometrii oraz jawnej precyzji. Wersjonowane punkty ABI rozróżniają
+wykonawców CPU i GPU. Każdy zachowuje kontrole wejść i opis orbity źródłowej.
+Ścieżka GPU odrzuca uchwyt CPU, niedozwolone pole i brak dowodu wykonania.
+Dla `auto` pozostaje dotychczasowy wybór urządzenia.
+
+Przygotowanie operatora FEM i map aktywnych węzłów należy do
+`backends/fem/gpu/frequency_domain/nonlinear/`. Moduły pod
+`backends/fem/gpu/cuda/frequency_domain/nonlinear/` utrzymują na wybranym
+urządzeniu partie faz i prawych stron, rozwinięcia Fouriera, wariacje LLG,
+residua oraz macierze korektora i Hilla. Gęsty korektor korzysta z LU
+cuSOLVER. Niesymetryczny solver `cusolverDnXgeev` korzysta z urządzenia
+i pamięci roboczej hosta. Host steruje zbieżnością, weryfikuje powiązania
+i publikuje wyniki. Zakres włączenia dla 2A obejmuje skończoną orbitę
+z warunkami fazy i działania oraz widmo przy $Q=0$.
+
+Dla 2B CPU i GPU współdzielą kolejność rozruchu, reguły zmiany kroku
+PALC i wykrywanie nawrotów. Korektor CUDA wyznacza stan w obu kwadraturach
+pompy. Faza wynika z RF. W okresowej komórce pole bazowe obowiązuje
+w $\Gamma$. Pole wariacji używa tego samego wektora ze znakiem $Q$ dla
+każdej harmonicznej czasowej. Łączność siatki, klasy P1 i P2 oraz złożone
+operatory FEM przygotowuje host. Faktoryzacja Poissona, partie prawych
+stron i kontrola residuum działają na GPU. Osobny rekord ABI v2 zachowuje
+użyte faktoryzacje i maksymalny błąd, także gdy różnią się od statycznej
+polityki solvera w planie.
+
+Dla 2C na skończonej siatce HBM-S2 rozwiązuje LLGS przy stałym prądzie
+albo kontynuuje gałąź PALC. Dwa rozwiązania przy zadanych prądach muszą
+przejść wspólną kontrolę fazy i skal przed publikacją. Osobna siatka
+kwadratury służy do sprawdzania pełnego wektorowego LLGS, styczności
+momentu i bilansu mocy. Wariacja przy $Q=0$ zachowuje prąd punktu
+i różniczkuje przestrzenną zależność pola oraz kątową zależność momentu
+CPP albo SOT. Kierunek neutralny związany z fazą musi pozostać oddzielony
+od kierunku poprzecznego przy ocenie stabilności.
+
+Szablony wspólne w `backends/fem/shared/frequency_domain/nonlinear/`
+obejmują korelację fazy, kontrolę liniowej niezależności replik
+i porównywanie podprzestrzeni. Przy kontynuacji wymuszonej i autonomicznej
+host zachowuje trwały prefiks zaakceptowanych punktów. Czas publikacji
+po stronie Rust ma własny licznik, zawarty w czasie całkowitym HBM.
+
+[Nota 0853](../physics/0853-fem-gpu-nonlinear-orbits-and-floquet.md)
+wiąże warunki odmowy, równania, pomiary i mapę źródeł.
+
 ### Natywne etapy widmowe orbit i modeli dyspersyjnych
 
 `backends/fem/cpu/frequency_domain/nonlinear/` jest właścicielem
-wariacyjnego operatora Floqueta wokół okresowego rozwiązania pełnego LLG.
+wariacyjnego operatora Floqueta na CPU wokół okresowego rozwiązania pełnego LLG.
 Używa operatora pola źródłowego FEM, bazy stycznej i pochodnej bazy po
 fazie. Runner weryfikuje powiązanie ze źródłowym etapem i publikuje wykładniki
 oraz mnożniki w kolejności punktów źródłowych i żądanych sektorów.
@@ -706,7 +753,7 @@ W falowodzie TW 2A przyrost pola przekroju uwzględnia liczby falowe
 $Q+h k_0$ harmonicznych kartezjańskich. W okresowej komórce 2B źródłowy HBM
 rozwiązuje pełne wymuszone LLG w sektorze Gamma. Wariacyjny operator stosuje
 przestrzenną więź Blocha $C(Q)$ do każdej harmonicznej czasowej przy tym
-samym $Q$. Skończone orbity HBM 2A/2B korzystają z sektora $Q=0$.
+samym $Q$. Skończone orbity HBM 2A/2B/2C korzystają z sektora $Q=0$.
 
 `backends/fem/cpu/frequency_domain/dispersive_nep/` korzysta z istniejących
 bloków magnonu-polaronu FEM i weryfikuje pary własne na zespolonym operatorze

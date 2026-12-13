@@ -4,6 +4,10 @@
 
 Etap stabilności odczytuje zbieżną orbitę z wcześniejszego etapu zachowawczego 2A, wymuszonego 2B lub autonomicznego z prądem 2C. Widmo opisuje wzrost małych zaburzeń pełnej orbity. Dodatni inkrement wykładnika Floqueta sygnalizuje niestabilność liniową.
 
+Realizację HBM-S2 w trybie FEM GPU FP64 wraz z próbami wykonania opisuje
+[nota 0853](0853-fem-gpu-nonlinear-orbits-and-floquet.md).
+Ograniczenia SLEPc, różnic centralnych i TW w tej nocie dotyczą ścieżki CPU.
+
 (governing-equations)=
 
 Dla fazy $\theta=\omega_p t$ oraz jednostkowego magnetyzowania $\mathbf m_\star(\theta)$ prawą stronę LLG definiuje
@@ -350,6 +354,7 @@ implementacja przyjmuje stałe odstrojenie.
 | $h$ | Indeks harmonicznej wyjściowej. | $1$ |
 | $h'$ | Indeks harmonicznej wejściowej. | $1$ |
 | $K_F$ | Rząd obcięcia Hilla. | $1$ |
+| $N$ | Liczba aktywnych węzłów skończonej orbity 2C. | $1$ |
 | $\mathbf Q$ | Signed kartezjański wektor Blocha w rozpiętości aktywnych period-pair; w TW 2A osiowy. | $\mathrm{rad\,m^{-1}}$ |
 | $\mathbf R_a$ | Rzeczywista translacja pary period-pair komórki źródłowej. | $\mathrm m$ |
 | $C(\mathbf Q)$ | Dyskretne nodalne rozszerzenie fazy Blocha od reprezentantów do pełnych węzłów P1. | $1$ |
@@ -436,12 +441,12 @@ Wynik dotyczy małych zaburzeń zbieżnej orbity w jej własnym modelu przestrze
 
 | Parametr | Typ | Domyślnie | SI | Walidacja | Znaczenie | Realizacja | IR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| StudyStagesBuilder.add_floquet_stability.orbit_stage_id | str | required | $1$ | Niepusty identyfikator wcześniejszego etapu HBM 2A, 2B, 2C albo TW-Bloch-S2 2A. | Źródło okresowego stanu FEM. Dla 2B natywny runner ponownie wiąże pełne RF quadratures, fingerprint fizyki, dokładną MeshIR i `periodic_mesh_certificate_v6`. | FEM CPU P1 FP64 | study.orbit_stage_id |
-| StudyStagesBuilder.add_floquet_stability.arc_step_selector | str \| Sequence[int] | last | $1$ | last, all albo rosnąca lista indeksów FRC lub gałęzi prądowej 2C. | Wybór punktów z kontynuacji PALC. | FEM CPU P1 FP64 | study.arc_step_selector |
-| StudyStagesBuilder.add_floquet_stability.modulation_q_grid | Sequence[Sequence[float]] | [(0, 0, 0)] | $\mathrm{rad\,m^{-1}}$ | Wektory muszą być skończone i różne. W falowodzie 2A TW każdy wektor jest osiowy. W skończonym HBM jedynym sektorem jest Q=0. W periodycznym 2B wektor leży w przestrzeni translacji komórki P1. | Sektor zaburzenia wykorzystuje pełną transformację węzłową $C(Q)$. W 2B Q pozostaje stałe dla wszystkich harmonicznych czasowych. | FEM CPU P1 FP64 | study.modulation_q_grid |
-| StudyStagesBuilder.add_floquet_stability.hill_harmonics | int \| None | None | $1$ | 1..31, co najmniej rząd źródła, ograniczenie pamięci FEM. | Obcięcie szeregu Floqueta. | FEM CPU P1 FP64 | study.hill_harmonics |
-| StudyStagesBuilder.add_floquet_stability.num_exponents | int | 12 | $1$ | 1..256 i najwyżej rozmiar przestrzeni stycznej. | Liczba wiodących wykładników. | FEM CPU P1 FP64 | study.num_exponents |
-| StudyStagesBuilder.add_floquet_stability.goldstone_multiplier_tol | float | 1e-06 | $1$ | (0, 1e-2]. | Tolerancja neutralnego mnożnika dla autonomicznych 2A i 2C przy Q=0. Wymuszona 2B nigdy nie żąda mnożnika Goldstone’a, także w Γ. | FEM CPU P1 FP64 | study.goldstone_multiplier_tol |
+| StudyStagesBuilder.add_floquet_stability.orbit_stage_id | str | required | $1$ | Niepusty identyfikator wcześniejszego etapu HBM 2A, 2B, 2C albo TW-Bloch-S2 2A. | Źródło okresowego stanu FEM. Dla 2B natywny runner ponownie wiąże pełne RF quadratures, fingerprint fizyki, dokładną MeshIR i `periodic_mesh_certificate_v6`. | FEM CPU P1 FP64, FEM GPU FP64 dla HBM według 0853 | study.orbit_stage_id |
+| StudyStagesBuilder.add_floquet_stability.arc_step_selector | str \| Sequence[int] | last | $1$ | last, all albo rosnąca lista indeksów FRC lub gałęzi prądowej 2C. | Wybór punktów z kontynuacji PALC. | FEM CPU P1 FP64, FEM GPU FP64 dla HBM według 0853 | study.arc_step_selector |
+| StudyStagesBuilder.add_floquet_stability.modulation_q_grid | Sequence[Sequence[float]] | [(0, 0, 0)] | $\mathrm{rad\,m^{-1}}$ | Wektory muszą być skończone i różne. W falowodzie 2A TW każdy wektor jest osiowy. W skończonym HBM jedynym sektorem jest Q=0. W periodycznym 2B wektor leży w przestrzeni translacji komórki P1. | Sektor zaburzenia wykorzystuje pełną transformację węzłową $C(Q)$. W 2B Q pozostaje stałe dla wszystkich harmonicznych czasowych. | FEM CPU P1 FP64, FEM GPU FP64 dla HBM według 0853 | study.modulation_q_grid |
+| StudyStagesBuilder.add_floquet_stability.hill_harmonics | int \| None | None | $1$ | 1..31, co najmniej rząd źródła, ograniczenie pamięci FEM. | Obcięcie szeregu Floqueta. | FEM CPU P1 FP64, FEM GPU FP64 dla HBM według 0853 | study.hill_harmonics |
+| StudyStagesBuilder.add_floquet_stability.num_exponents | int | 12 | $1$ | 1..256 i najwyżej rozmiar przestrzeni stycznej. | Liczba wiodących wykładników. | FEM CPU P1 FP64, FEM GPU FP64 dla HBM według 0853 | study.num_exponents |
+| StudyStagesBuilder.add_floquet_stability.goldstone_multiplier_tol | float | 1e-06 | $1$ | (0, 1e-2]. | Tolerancja neutralnego mnożnika dla autonomicznych 2A i 2C przy Q=0. Wymuszona 2B nigdy nie żąda mnożnika Goldstone’a, także w Γ. | FEM CPU P1 FP64, FEM GPU FP64 dla HBM według 0853 | study.goldstone_multiplier_tol |
 
 Przykład [fem_floquet_frc_stability.py](../../examples/fem_floquet_frc_stability.py).
 
@@ -501,6 +506,17 @@ Przy niezerowym $Q$ czytnik odrzuca ten certyfikat. Dla `driven_frc` i
 przy $Q=0$. `goldstone_policy` jest sprawdzane, jeśli pole występuje.
 Jego brak pozostaje zgodny z zapisanymi artefaktami TW-Bloch-S2.
 
+Dla pełnego zapisu 2C porównujemy rząd źródła, żądane $K_F$,
+rzędy obu rozwiązań i wymiar $2N[2(K_F+1)+1]$. Liczba faz operatora to
+najmniejsza liczba nieparzysta nie mniejsza od liczby zapisanych faz
+ani od $4(K_F+1)+1$. Każdej fazie odpowiada jedno
+obliczenie pola orbity. Dla $N$ aktywnych węzłów różnicowanie centralne
+na CPU wymaga dodatkowo $4N$ obliczeń pola. Pochodna kierunkowa na GPU
+wymaga $2N$ działań. Skończony układ 2C wyklucza przestrzenną fazę Blocha.
+Czytnik zachowuje zgodność ze skróconymi wynikami CPU bez metadanych pasma.
+Wynik GPU musi zawierać potwierdzenie każdego wywołania, zgodne z urządzeniem
+i rodzajem orbity. Identyfikator urządzenia pozostaje stały w całej serii.
+
 Dla każdego wektora $\mathbf Q$ czytnik odtwarza rozdzielczość znaku
 wzrostu $\max(\omega_p,1\,\mathrm{s}^{-1})(10^{-8}+e)$ i porównuje ją
 z wartością zapisaną przez solver. Wielkość $e$ to największa z czterech
@@ -549,7 +565,7 @@ assert abs(threshold - 0.01) < 1.0e-12
 
 (problem-ir)=
 
-`StudyIR::FloquetStability` przechowuje wybór orbity i parametry spektralne. Plan wskazuje wykonanie na natywnym FEM CPU P1 FP64. Dla 2B plan przechowuje Q jako signed wektor kartezjański; źródłowy fingerprint i dokładny `MeshIR` wraz z `periodic_mesh_certificate_v6` muszą być zgodne z planem Floqueta. Orbitę wymuszoną przechowuje się jako pełne próbki [faza][węzeł][xyz], równe na klasach period-pair przy Q=0. Zapis wyniku przypina plan i punkt źródłowy. Dla źródła 2C zapisujemy dodatkowo podpisany prąd `source_current_density_a_per_m2`, częstość orbity `source_angular_frequency_rad_s`, certyfikowane residuum `source_relative_llgs_residual` oraz informację `dc_torque_linearized` o uwzględnieniu pochodnej momentu.
+`StudyIR::FloquetStability` przechowuje wybór orbity i parametry spektralne. Dla toru referencyjnego plan wskazuje natywny FEM CPU P1 FP64. Jawne żądanie GPU w trybie ścisłym wiąże wspierane etapy HBM z orbitą rozwiązaną na tym samym urządzeniu. Dla 2B plan przechowuje Q jako signed wektor kartezjański; źródłowy fingerprint i dokładny `MeshIR` wraz z `periodic_mesh_certificate_v6` muszą być zgodne z planem Floqueta. Orbitę wymuszoną przechowuje się jako pełne próbki [faza][węzeł][xyz], równe na klasach period-pair przy Q=0. Zapis wyniku przypina plan i punkt źródłowy. Dla źródła 2C zapisujemy dodatkowo podpisany prąd `source_current_density_a_per_m2`, częstość orbity `source_angular_frequency_rad_s`, certyfikowane residuum `source_relative_llgs_residual` oraz informację `dc_torque_linearized` o uwzględnieniu pochodnej momentu.
 
 (round-trip-and-failure-semantics)=
 
@@ -1206,12 +1222,13 @@ w tym samym sektorze. Dla wymuszonej 2B indeks harmonicznej czasowej
 nie przesuwa przestrzennego $Q$. Baza materiałowa i magnetostatyka
 dziedziczą ograniczenia właściwego operatora pola.
 
-Wnioski dotyczą certyfikowanej części widma. Gęsty solver dopuszcza
+Wnioski dotyczą certyfikowanej części widma. Gęsty solver CPU dopuszcza
 do 512 zespolonych stopni swobody w obcięciu kontrolnym, do 128
 zapisanych faz orbity i do 129 wewnętrznych faz operatora.
 Budżet pola wynosi 4096 próbek. W wariancie różnic centralnych
-na same sondy przypada limit 2048 próbek. FEM GPU, FDM CPU i FDM GPU
-wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
+na same sondy przypada limit 2048 próbek. Dla gęstego operatora FEM GPU
+obowiązują odrębne granice pamięci i wymiary interfejsu cuSOLVER podane
+w nocie 0853. Oba tory FDM wymagają własnego operatora i kwalifikacji.
 
 (scientific-bibliography)=
 
@@ -1231,13 +1248,13 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `backends/fem/cpu/mfem/interactions/effective_field.cpp` | `bool has_only_lumped_exchange_and_static_bias` | Rozpoznaje wymianę o masie skupionej z opcjonalnym statycznym polem Zeemana. |
 | `backends/fem/src/frequency_domain/floquet_hill_abi.cpp` | `static int solve_floquet_hill_impl` | Włącza dokładną różnicę pola afinicznego wyłącznie dla skończonego HBM 2A. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `bool assemble_tangent_generators` | Oblicza pochodną pola oraz momentu Gilberta w bazie stycznej do orbity. |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `void retain_independent_gamma_modes` | Sprawdza niezależność rzutów wektorów własnych po wyrównaniu replik w punkcie Γ. |
+| `backends/fem/shared/frequency_domain/nonlinear/floquet_hill_spectral.hpp` | `void retain_independent_gamma_modes` | Sprawdza niezależność rzutów wektorów własnych po wyrównaniu replik w punkcie Γ. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool refinement_preserves_polarization_under_time_rescaling` | Sprawdza polaryzacje w obu geometriach dla czterech skal czasu, dubletu i trzech kierunków o wspólnym mnożniku. |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `minimum_cost_spectrum_matching` | Dopasowuje mody między kolejnymi obcięciami Hilla z zachowaniem przypisania jeden do jednego. |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double polarization_vector_mismatch` | Mierzy różnicę kierunków po wyrównaniu indeksów harmonicznych na wspólnym paśmie. |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `spectral_cluster_indices` | Grupuje zespolone wykładniki w skali częstości orbity niezależnie od progu oceny znaku wzrostu. |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double polarization_cluster_mismatch` | Sprawdza wspólne pasmo i zachowanie wymiaru grupy zdegenerowanych modów. |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double basis_invariant_subspace_mismatch` | Oblicza błąd między podprzestrzeniami na podstawie iloczynów skalarnych baz ortonormalnych. |
+| `backends/fem/shared/frequency_domain/nonlinear/floquet_hill_refinement.hpp` | `minimum_cost_spectrum_matching` | Dopasowuje mody między kolejnymi obcięciami Hilla z zachowaniem przypisania jeden do jednego. |
+| `backends/fem/shared/frequency_domain/nonlinear/floquet_hill_refinement.hpp` | `double polarization_vector_mismatch` | Mierzy różnicę kierunków po wyrównaniu indeksów harmonicznych na wspólnym paśmie. |
+| `backends/fem/shared/frequency_domain/nonlinear/floquet_hill_refinement.hpp` | `spectral_cluster_indices` | Grupuje zespolone wykładniki w skali częstości orbity niezależnie od progu oceny znaku wzrostu. |
+| `backends/fem/shared/frequency_domain/nonlinear/floquet_hill_refinement.hpp` | `double polarization_cluster_mismatch` | Sprawdza wspólne pasmo i zachowanie wymiaru grupy zdegenerowanych modów. |
+| `backends/fem/shared/frequency_domain/nonlinear/floquet_hill_spectral.hpp` | `double basis_invariant_subspace_mismatch` | Oblicza błąd między podprzestrzeniami na podstawie iloczynów skalarnych baz ortonormalnych. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool degenerate_eigenspace_matching_is_basis_invariant` | Sprawdza obrót bazy, utratę kierunku i różnicę między podprzestrzeniami. |
 | `backends/fem/cpu/mfem/interactions/anisotropy_uniaxial.cpp` | `void compute_uniaxial_anisotropy_field` | Oblicza pole anizotropii czwartego rzędu użyte w teście równikowym. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `refine_autonomous_phase_jvp` | Sprawdza pochodną w kierunku fazy względem niezależnej różnicy centralnej z uwzględnieniem znoszenia składowych wymiany. |
@@ -1305,3 +1322,9 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp` | `relative_radial_torque` | Wyznacza względną składową radialną po przeskalowaniu momentu prądowego. |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `bool prepare_periodic_gamma_demag` | Składa rzeczywistą macierz pochodnych w punkcie Γ za pomocą operatora orbity. |
 | `backends/fem/cpu/mfem/interactions/demag.cpp` | `bool compute_fresh_demag_field_for_magnetization` | Wyznacza pole dla podanego źródła bez użycia zamrożonego pola. |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu` | `select_gpu_hill_mode_indices` | Oddziela wybór wiodących linii fizycznych od pobrania ich obu sąsiednich replik. |
+| `backends/fem/tests/frequency_domain/forced_bloch_demag_contract.hpp` | `void check_periodic_demag_branch` | Uruchamia ten sam test gałęzi i 24 mnożników przez oba ABI, z licznikami właściwymi dla urządzenia. |
+| `backends/fem/tests/frequency_domain/gpu_driven_orbit_contract.cpp` | `static void verify` | Weryfikuje tożsamość CUDA oraz liczby rzeczywistych i zespolonych prawych stron Poissona. |
+| `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `_gpu_hill_identity` | Porównuje urządzenie, funkcję wykonawczą i natywne potwierdzenie obliczeń wszystkich widm. |
+| `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `_dc_hill_dimensions` | W pełnym rekordzie wiąże liczby próbek i kierunków z pasmem Hilla przy ustalonym prądzie. |
+| `packages/fullmag-py/tests/test_parametric_stability.py` | `test_complete_dc_spectrum_binds_band_and_field_work` | Odrzuca niezgodne pasma, liczniki i przestrzenną fazę Blocha w 2C. |

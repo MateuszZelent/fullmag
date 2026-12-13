@@ -678,6 +678,7 @@ int enabled_contract() {
         !file_contains(trace.path, "\"name\":\"stream_synchronize\"") ||
         !file_contains(trace.path, "\"operation_kind\":3") ||
         !file_contains(trace.path, "\"kind\":\"memory\"") ||
+        !file_contains(trace.path, "\"memory_space\":\"device\"") ||
         !file_contains(trace.path, long_probe_kernel_name(600).c_str()) ||
         !file_contains_cuda_event_metadata(trace.path))
         return fail("trace omitted one or more required activity classes");

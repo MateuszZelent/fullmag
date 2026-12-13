@@ -278,6 +278,37 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         if orbit.regime == fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc);
     let auto_oscillator = matches!(&problem.study, StudyIR::NonlinearDispersion { orbit, .. }
         if orbit.regime == fullmag_ir::NonlinearOrbitRegimeIR::AutoOscillator);
+    let gpu_requested = util::runtime_requests_cuda(problem);
+    let runtime_precision = problem
+        .problem_meta
+        .runtime_metadata
+        .get("runtime_selection")
+        .and_then(|selection| {
+            selection
+                .get("execution_precision")
+                .or_else(|| selection.get("precision"))
+        })
+        .and_then(serde_json::Value::as_str);
+    let runtime_mode_is_strict = problem
+        .problem_meta
+        .runtime_metadata
+        .get("runtime_selection")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|selection| selection.get("execution_mode"))
+        .is_none_or(|mode| mode.as_str() == Some("strict"));
+    let gpu_stage = fullmag_ir::nonlinear_fem_gpu_stage(&problem.study);
+    let gpu_nonlinear_orbit = matches!(
+        gpu_stage,
+        Some(
+            fullmag_ir::NonlinearFemGpuStage::ConservativeOrbit2A
+                | fullmag_ir::NonlinearFemGpuStage::DrivenOrbit2B
+                | fullmag_ir::NonlinearFemGpuStage::AutoOscillator2C
+        )
+    );
+    let gpu_floquet_hill = matches!(
+        gpu_stage,
+        Some(fullmag_ir::NonlinearFemGpuStage::FloquetHill)
+    );
     let resolved_backend = match problem.backend_policy.requested_backend {
         BackendTarget::Auto if nonlinear_orbit || floquet_stability || dispersive_nep => BackendTarget::Fem,
         BackendTarget::Fdm => BackendTarget::Fdm,
@@ -315,19 +346,46 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
     );
     if floquet_stability || dispersive_nep {
         let study = if floquet_stability { "floquet_stability" } else { "dispersive_nep" };
-        if resolved_backend != BackendTarget::Fem || util::runtime_requests_cuda(problem) {
-            errors.push(format!("{study} requires native FEM CPU; fallback=none"));
+        if resolved_backend != BackendTarget::Fem
+            || (gpu_requested && (dispersive_nep || !gpu_floquet_hill))
+        {
+            errors.push(if gpu_requested && dispersive_nep {
+                "dispersive_nep is CPU-only; forced FEM GPU is unsupported; fallback=none".into()
+            } else if gpu_requested {
+                format!("{study} forced FEM GPU supports strict FP64 HBM_S2 Hill for Γ and pinned periodic 2B Q or autonomous 2C Q=0; fallback=none")
+            } else {
+                format!("{study} requires native FEM; fallback=none")
+            });
         }
         if problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double {
             errors.push(format!("{study} requires FP64"));
         }
+        if gpu_requested
+            && (problem.validation_profile.execution_mode != fullmag_ir::ExecutionMode::Strict
+                || !runtime_mode_is_strict
+                || runtime_precision.is_some_and(|precision| precision != "double"))
+        {
+            errors.push(format!("{study} FEM GPU requires strict FP64 execution; fallback=none"));
+        }
     }
     if nonlinear_orbit {
-        if resolved_backend != BackendTarget::Fem || util::runtime_requests_cuda(problem) {
-            errors.push("nonlinear_dispersion currently requires native FEM CPU; fallback=none".into());
+        if resolved_backend != BackendTarget::Fem || (gpu_requested && !gpu_nonlinear_orbit) {
+            errors.push(if gpu_requested {
+                "nonlinear_dispersion forced FEM GPU supports strict FP64 finite conservative 2A, driven 2B, or autonomous 2C HBM_S2; fallback=none".into()
+            } else {
+                "nonlinear_dispersion requires native FEM; fallback=none".into()
+            });
         }
         if problem.backend_policy.execution_precision == fullmag_ir::ExecutionPrecision::Single {
             errors.push("nonlinear_dispersion requires FP64".into());
+        }
+        if gpu_requested
+            && (problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double
+                || runtime_precision.is_some_and(|precision| precision != "double")
+                || !runtime_mode_is_strict
+                || problem.validation_profile.execution_mode != fullmag_ir::ExecutionMode::Strict)
+        {
+            errors.push("nonlinear_dispersion FEM GPU requires strict FP64 execution; fallback=none".into());
         }
         if !driven_frc && !auto_oscillator && problem.materials.iter().any(|m| {
             m.damping != 0.0 || m.alpha_field.as_ref().is_some_and(|field| field.iter().any(|&a| a != 0.0))
@@ -524,8 +582,9 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             ));
         }
         execution_plan.provenance.notes.push(format!(
-            "Floquet stability: requested_device={}, resolved_device=cpu, operator=periodic_llg_variational, periodic_axis_mask={periodic_axes:#x}",
-            util::runtime_device_request(problem).unwrap_or("auto")
+            "Floquet stability: requested_device={}, resolved_device={}, operator=periodic_llg_variational, periodic_axis_mask={periodic_axes:#x}",
+            if gpu_requested { "gpu" } else { util::runtime_device_request(problem).unwrap_or("auto") },
+            if gpu_requested { "gpu" } else { "cpu" },
         ));
     }
     if nonlinear_orbit {
@@ -536,6 +595,22 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             .unwrap_or_else(|| std::slice::from_ref(&fem.material.damping));
         let reason = if fem.fe_order != 1 || fem.precision != fullmag_ir::ExecutionPrecision::Double {
             Some("nonlinear_dispersion requires an FP64 FEM P1 carrier")
+        } else if gpu_requested
+            && gpu_stage == Some(fullmag_ir::NonlinearFemGpuStage::ConservativeOrbit2A)
+            && (!fem.mesh.periodic_node_pairs.is_empty()
+                || !fem.mesh.periodic_boundary_pairs.is_empty())
+        {
+            Some("forced FEM GPU conservative 2A requires a finite nonperiodic carrier")
+        } else if gpu_requested
+            && fem.enable_demag
+            && gpu_stage == Some(fullmag_ir::NonlinearFemGpuStage::ConservativeOrbit2A)
+        {
+            Some("forced FEM GPU conservative 2A does not support demag; fallback=none")
+        } else if gpu_requested
+            && fem.enable_demag
+            && fem.demag_realization != Some(fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet)
+        {
+            Some("forced nonlinear FEM GPU demag requires a Dirichlet airbox; fallback=none")
         } else if auto_oscillator && !fem.mesh.periodic_node_pairs.is_empty() {
             Some("nonlinear_dispersion auto_oscillator does not support periodic node constraints")
         } else if !driven_frc && !fem.mesh.periodic_node_pairs.is_empty() {
@@ -570,8 +645,9 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
                 reasons: vec![format!("nonlinear_dispersion {reason}; fallback=none")],
             })?;
         execution_plan.provenance.notes.push(format!(
-            "Nonlinear LLG orbit: requested_device={}, resolved_device=cpu, projection=hbm_s2, regime={}, periodic_axis_mask={periodic_axes:#x}",
-            util::runtime_device_request(problem).unwrap_or("auto"),
+            "Nonlinear LLG orbit: requested_device={}, resolved_device={}, projection=hbm_s2, regime={}, periodic_axis_mask={periodic_axes:#x}",
+            if gpu_requested { "gpu" } else { util::runtime_device_request(problem).unwrap_or("auto") },
+            if gpu_requested { "gpu" } else { "cpu" },
             if driven_frc {
                 "driven_frc"
             } else if auto_oscillator {
@@ -670,9 +746,38 @@ pub fn plan_floquet_stability_from_auto_oscillator_source(
     let requested_backend = backend_override.unwrap_or(problem.backend_policy.requested_backend);
     if !matches!(requested_backend, BackendTarget::Auto | BackendTarget::Fem)
         || problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double
-        || util::runtime_requests_cuda(problem)
+        || util::runtime_requests_cuda(problem) != util::runtime_requests_cuda(source_problem)
     {
-        return Err(reject("requires native FEM CPU FP64"));
+        return Err(reject(
+            "source and analysis must request the same native FEM device lane with FP64",
+        ));
+    }
+    let gpu_requested = util::runtime_requests_cuda(problem);
+    if gpu_requested {
+        let runtime_is_strict = |problem: &ProblemIR| {
+            let selection = problem
+                .problem_meta
+                .runtime_metadata
+                .get("runtime_selection");
+            selection
+                .and_then(|value| value.get("execution_mode"))
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|mode| mode == "strict")
+                && selection
+                    .and_then(|value| {
+                        value
+                            .get("execution_precision")
+                            .or_else(|| value.get("precision"))
+                    })
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|precision| precision == "double")
+                && problem.validation_profile.execution_mode == fullmag_ir::ExecutionMode::Strict
+                && problem.backend_policy.execution_precision
+                    == fullmag_ir::ExecutionPrecision::Double
+        };
+        if !runtime_is_strict(problem) || !runtime_is_strict(source_problem) {
+            return Err(reject("GPU source and analysis both require strict FP64"));
+        }
     }
     if source_plan.common.resolved_backend != BackendTarget::Fem {
         return Err(reject(
@@ -688,6 +793,7 @@ pub fn plan_floquet_stability_from_auto_oscillator_source(
         || source_fem.precision != fullmag_ir::ExecutionPrecision::Double
         || !source_fem.mesh.periodic_node_pairs.is_empty()
         || source_fem.use_consistent_mass != Some(false)
+        || (gpu_requested && !source_fem.mesh.periodic_boundary_pairs.is_empty())
     {
         return Err(reject(
             "accepted auto_oscillator source must use finite P1 FP64 FEM with lumped exchange mass",
@@ -697,6 +803,15 @@ pub fn plan_floquet_stability_from_auto_oscillator_source(
     let mut analysis_problem = problem.clone();
     analysis_problem.backend_policy.requested_backend = requested_backend;
     let mut analysis_plan = plan(&analysis_problem)?;
+    // The logical carrier has no MFEM device string yet. Compare the
+    // requested bindings here. The runner resolves the engine and checks
+    // the source receipt's ordinal and UUID against the actual Hill call.
+    if gpu_requested
+        && (source_plan.common.execution_mode != fullmag_ir::ExecutionMode::Strict
+            || analysis_plan.provenance.gpu_selection != source_plan.provenance.gpu_selection)
+    {
+        return Err(reject("requires the same strict GPU selection as the accepted source"));
+    }
     let fullmag_ir::BackendPlanIR::Fem(analysis_fem) = &mut analysis_plan.backend_plan else {
         return Err(reject("analysis did not resolve to a FEM carrier"));
     };

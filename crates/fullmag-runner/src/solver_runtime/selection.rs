@@ -44,11 +44,26 @@ fn effective_fdm_runtime_device(problem: &ProblemIR) -> Option<&str> {
 
 pub(crate) fn runtime_precision(problem: &ProblemIR) -> &str {
     runtime_selection(problem)
-        .and_then(|selection| selection.get("precision"))
+        .and_then(|selection| {
+            selection
+                .get("execution_precision")
+                .or_else(|| selection.get("precision"))
+        })
         .and_then(Value::as_str)
         .unwrap_or(match problem.backend_policy.execution_precision {
             fullmag_ir::ExecutionPrecision::Single => "single",
             fullmag_ir::ExecutionPrecision::Double => "double",
+        })
+}
+
+pub(crate) fn runtime_execution_mode(problem: &ProblemIR) -> &str {
+    runtime_selection(problem)
+        .and_then(|selection| selection.get("execution_mode"))
+        .and_then(Value::as_str)
+        .unwrap_or(match problem.validation_profile.execution_mode {
+            fullmag_ir::ExecutionMode::Strict => "strict",
+            fullmag_ir::ExecutionMode::Extended => "extended",
+            fullmag_ir::ExecutionMode::Hybrid => "hybrid",
         })
 }
 
@@ -192,6 +207,24 @@ pub(crate) fn effective_fem_device_request(problem: &ProblemIR) -> String {
         runtime_device_override(problem),
         &snapshot,
     )
+}
+
+// Nonlinear CUDA is opt-in. A launcher or process override must not turn
+// strict GPU into CPU, or promote an authored CPU/auto study to the GPU.
+pub(crate) fn nonlinear_fem_device_request(problem: &ProblemIR) -> Result<String, RunError> {
+    nonlinear_request_from_sources(runtime_device(problem), &effective_fem_device_request(problem))
+}
+
+fn nonlinear_request_from_sources(authored: Option<&str>, effective: &str) -> Result<String, RunError> {
+    match (authored.unwrap_or("auto"), effective) {
+        ("gpu" | "cuda", "gpu" | "cuda") => Ok("gpu".into()),
+        (request @ ("auto" | "cpu"), "auto" | "cpu") => Ok(request.into()),
+        (request, selected) => Err(RunError {
+            message: format!(
+                "nonlinear FEM device request '{request}' conflicts with '{selected}'; fallback=none"
+            ),
+        }),
+    }
 }
 
 pub(crate) fn effective_fem_device_request_from_metadata(problem: &ProblemIR) -> String {
@@ -358,6 +391,13 @@ pub(crate) fn require_public_fdm_gpu_charge_runtime_selection(
             fdm_engine_id(resolution.engine)
         ),
     })
+}
+
+pub(crate) fn runtime_execution_mode_is_strict(problem: &ProblemIR) -> bool {
+    problem.validation_profile.execution_mode == fullmag_ir::ExecutionMode::Strict
+        && runtime_selection(problem)
+            .and_then(|selection| selection.get("execution_mode"))
+            .is_none_or(|value| value.as_str() == Some("strict"))
 }
 
 fn has_prescribed_zeeman_mask_antenna(problem: &ProblemIR) -> bool {
@@ -1445,5 +1485,39 @@ mod tests {
             warning.as_deref(),
             Some("FULLMAG_FDM_EXECUTION=gpu overrides script runtime_selection.device=cpu"),
         );
+    }
+
+    #[test]
+    fn nonlinear_gpu_never_falls_back_or_promotes_auto_on_a_conflicting_override() {
+        for device in ["auto", "cpu"] {
+            assert!(super::nonlinear_request_from_sources(Some("gpu"), device).is_err());
+            assert!(super::nonlinear_request_from_sources(Some(device), "gpu").is_err());
+        }
+        assert!(super::nonlinear_request_from_sources(None, "gpu").is_err());
+        assert_eq!(super::nonlinear_request_from_sources(Some("cuda"), "gpu").unwrap(), "gpu");
+        assert_eq!(super::nonlinear_request_from_sources(Some("auto"), "cpu").unwrap(), "auto");
+        assert_eq!(super::nonlinear_request_from_sources(Some("cpu"), "auto").unwrap(), "cpu");
+    }
+
+    #[test]
+    fn nonlinear_gpu_precision_and_mode_read_the_canonical_selection_fields() {
+        let mut problem = ProblemIR::bootstrap_example();
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".into(),
+            serde_json::json!({
+                "device": "gpu",
+                "execution_precision": "double",
+                "execution_mode": "strict"
+            }),
+        );
+        assert_eq!(super::runtime_precision(&problem), "double");
+        assert_eq!(super::runtime_execution_mode(&problem), "strict");
+
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".into(),
+            serde_json::json!({"device": "gpu", "precision": "single", "execution_mode": "extended"}),
+        );
+        assert_eq!(super::runtime_precision(&problem), "single");
+        assert_eq!(super::runtime_execution_mode(&problem), "extended");
     }
 }

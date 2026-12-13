@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -257,6 +258,26 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
             self.assertEqual(exec_args[exec_args.index("--existing-output") + 1], "timestamp")
             self.assertIn("OMP_NUM_THREADS=2", exec_args)
 
+            self.assertNotIn("FULLMAG_FEM_NONLINEAR_CUDA_TRACE=1", exec_args)
+            single_rank = dict(backend_container_id="a" * 64, np=1, container_script=container_script)
+            traced = module.build_docker_exec_mpi_args(
+                **single_rank, output_group="gpu.2a-01", nonlinear_cuda_trace=True,
+            )
+            self.assertIn("FULLMAG_FEM_NONLINEAR_CUDA_TRACE=1", traced)
+            self.assertEqual(traced[traced.index("--output-dir") + 1], "/user-data/gpu.2a-01/demo_mpi.zarr")
+            self.assertEqual(traced[traced.index("--existing-output") + 1], "error")
+            for bad in ("..", "/outside", "group/child", ".hidden", "a" * 97):
+                with self.assertRaises(ValueError):
+                    module.build_docker_exec_mpi_args(**single_rank, output_group=bad)
+            with self.assertRaises(ValueError):
+                module.build_docker_exec_mpi_args(**single_rank, nonlinear_cuda_trace=True)
+            with self.assertRaises(ValueError):
+                module.build_docker_exec_mpi_args(
+                    **single_rank, output_group="guarded", extra_cli_args=("--output-dir=/tmp",))
+            with self.assertRaises(ValueError):
+                module.build_docker_exec_mpi_args(
+                    **{**single_rank, "np": 2}, output_group="guarded")
+
             # Respect explicit caller overrides in extra_cli_args without duplicating flags.
             custom_args = module.build_docker_exec_mpi_args(
                 backend_container_id="a" * 64,
@@ -306,7 +327,124 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
             self.assertEqual(plan["container_script"], "/opt/fullmag/source/examples/demo_mpi.py")
             self.assertTrue(plan["scratch_root"].startswith("/tmp/fullmag-mpi-"))
 
+            user_data = Path(tmp) / "user-data"
+            user_data.mkdir()
+            with (mock.patch.object(module, "discover_backend_pins", return_value=fake_pins),
+                  mock.patch.object(module, "resolve_container_cli_binary", return_value=module.CONTAINER_CLI_BINARY),
+                  mock.patch.object(module, "_session_root", return_value=user_data),
+                  mock.patch.object(module, "_verified_package", return_value={"attempt": "e" * 32}) as verify,
+                  mock.patch.object(module.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)) as run):
+                case = dict(repo_root=source_root, np=1, script=example_script, output_group="gpu.2a-01")
+                module.run_mpi_script(**case, dry_run=True)
+                self.assertFalse(any(user_data.iterdir()))
+                self.assertEqual(run.call_count, 0)
+                attempt = module.run_mpi_script(**case, nonlinear_cuda_trace=True)
+                session = user_data / "gpu.2a-01"
+                self.assertEqual((session / "demo_mpi.py").read_bytes(), example_script.read_bytes())
+                record = module.json.loads((session / "demo_mpi.cli.json").read_text())
+                self.assertEqual(record, attempt)
+                self.assertEqual(record["script_sha256"], module.hashlib.sha256(example_script.read_bytes()).hexdigest())
+                self.assertEqual(record["script_sha256_after"], record["script_sha256"])
+                self.assertEqual(record["config_sha256"], fake_pins.config_sha256)
+                self.assertEqual(record["runtime"]["attempt"], "e" * 32)
+                self.assertIs(record["runtime_verified_after"], True)
+                self.assertEqual(verify.call_count, 2)
+                self.assertTrue(record["nonlinear_cuda_trace"])
+                with self.assertRaises(FileExistsError):
+                    module.run_mpi_script(**case)
+                self.assertEqual(run.call_count, 1)
+
+                def mutate_source(*args, **kwargs):
+                    example_script.write_text("# changed during solve\n")
+                    return types.SimpleNamespace(returncode=0)
+
+                run.side_effect = mutate_source
+                with self.assertRaisesRegex(ValueError, "script changed"):
+                    module.run_mpi_script(**{**case, "output_group": "mutated"})
+                run.side_effect = None
+                verify.side_effect = [{"attempt": "e" * 32}, {"attempt": "f" * 32}]
+                with self.assertRaisesRegex(module.DiscoveryError, "package changed"):
+                    module.run_mpi_script(**{**case, "output_group": "switched"})
+                rejected = module.json.loads((user_data / "switched/demo_mpi.cli.json").read_text())
+                self.assertIs(rejected["runtime_verified_after"], False)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("setfacl"),
+                         "requires Linux POSIX ACLs")
+    def test_persistent_session_keeps_inherited_backend_acl_mask(self) -> None:
+        import docker_dev_mpi as module
+
+        with tempfile.TemporaryDirectory(prefix="fullmag-mpi-acl-") as tmp:
+            root = Path(tmp).resolve()
+            data = root / "user-data"
+            data.mkdir(mode=0o700)
+            source = root / "case.py"
+            source.write_bytes(b"pass\n")
+            # A named ACL entry can only grant the bits in the mask.
+            subprocess.run(
+                ["setfacl", "-m", f"d:u:{os.getuid()}:rwx,d:g::---,d:o::---", str(data)],
+                check=True,
+            )
+            with mock.patch.object(module, "_session_root", return_value=data):
+                case, _, _ = module._save_session_input(
+                    root, "/opt/fullmag/source/case.py", "own-case"
+                )
+            self.assertEqual(case.stat().st_mode & 0o777, 0o770)
+
     @unittest.skipUnless(os.name == "posix", "POSIX executable shell fixture")
+    def test_persistent_session_checks_the_linked_publication_and_live_package(self) -> None:
+        from dataclasses import replace
+
+        import docker_dev_mpi as module
+        from docker_dev_defaults import RuntimePins, ScriptPins
+
+        root = "/opt/fullmag/package/"
+        cli = module.CONTAINER_CLI_BINARY
+        fem = root + "lib/libfullmag_fem.so"
+        receipt = root + "backend-build-receipt.json"
+        source = {"resolved_commit": "c" * 40, "source_snapshot_sha256": "d" * 64}
+        artifacts = [{"path": p.removeprefix(root), "sha256": digest}
+                     for p, digest in [(cli, "e" * 64), (fem, "f" * 64)]]
+        raw = json.dumps(dict(state="succeeded", artifacts=artifacts, source=source)).encode()
+        digest = module.hashlib.sha256(raw).hexdigest()
+        runtime = RuntimePins("iteration", "8" * 32, "c" * 40, "d" * 64, digest)
+        pins = ScriptPins("1" * 32, "2" * 64, REPO_ROOT, 3379, "a" * 64, "b" * 64, runtime)
+        checksums = {receipt: digest, cli: "e" * 64, fem: "f" * 64}
+
+        def read_only(command, **kwargs):
+            self.assertIn(pins.backend_container_id, command)
+            tail = command[command.index(pins.backend_container_id) + 1:]
+            if tail == ["cat", receipt]:
+                return subprocess.CompletedProcess(command, 0, raw, b"")
+            self.assertEqual(tail[0], "sha256sum")
+            self.assertEqual(set(tail[1:]), set(checksums))
+            output = "".join(f"{checksums[p]}  {p}\n" for p in tail[1:])
+            return subprocess.CompletedProcess(command, 0, output.encode(), b"")
+
+        with (mock.patch.object(module, "bounded_capture", side_effect=read_only),
+              mock.patch.object(module, "docker_argv", side_effect=lambda *args: list(args))):
+            record = module._verified_package(pins, cli, require_fem=True)
+            self.assertEqual(record["attempt"], runtime.attempt)
+            self.assertNotEqual(record["attempt"], pins.attempt)
+            self.assertEqual(record["cli_sha256"], "e" * 64)
+            self.assertEqual(record["fem_sha256"], "f" * 64)
+            for path in checksums:
+                previous = checksums[path]
+                checksums[path] = "0" * 64
+                with self.subTest(path=path), self.assertRaises(module.DiscoveryError):
+                    module._verified_package(pins, cli, require_fem=True)
+                checksums[path] = previous
+            for key, value in [("source_commit", "9" * 40), ("source_snapshot_sha256", "9" * 64),
+                               ("backend_build_receipt_sha256", "9" * 64)]:
+                wrong = replace(pins, runtime=replace(runtime, **{key: value}))
+                with self.subTest(key=key), self.assertRaises(module.DiscoveryError):
+                    module._verified_package(wrong, cli, require_fem=True)
+            with self.assertRaises(module.DiscoveryError):
+                module._verified_package(replace(pins, runtime=None), cli, require_fem=True)
+            raw = b"[]"
+            bad = replace(runtime, backend_build_receipt_sha256=module.hashlib.sha256(raw).hexdigest())
+            with self.assertRaises(module.DiscoveryError):
+                module._verified_package(replace(pins, runtime=bad), cli, require_fem=True)
+
     def test_just_storage_shell_dispatches_docker_dev_mpi_script_directly_and_fails_closed(self) -> None:
         shell = REPO_ROOT / "scripts" / "just_storage_shell.sh"
         with tempfile.TemporaryDirectory(prefix="fullmag-mpi-shell-") as tmp:
@@ -358,6 +496,12 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
                     ["-B", str(REPO_ROOT / "scripts" / "docker_dev_mpi.py"), "--repo-root", str(REPO_ROOT), "--np", "4", "--script", "examples/fdm_cpu_relax_smoke.py", "--source-root", "/selected/worktree", "--port", "3371"],
                 ),
             )
+            cases += ((
+                "--np '1' --script 'examples/demo.py' --output-group 'gpu_2a' --bind-to 'none' --nonlinear-cuda-trace",
+                ["-B", str(REPO_ROOT / "scripts" / "docker_dev_mpi.py"), "--repo-root", str(REPO_ROOT),
+                 "--np", "1", "--script", "examples/demo.py", "--output-group", "gpu_2a",
+                 "--bind-to", "none", "--nonlinear-cuda-trace"],
+            ),)
             for suffix, expected in cases:
                 with self.subTest(suffix=suffix):
                     result = dispatch(prefix + suffix)
@@ -369,6 +513,8 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
 
             # Malformed or smuggled recipes must fail closed with exit code 2 without invoking the runner.
             for bad_suffix in (
+                "--np '1' --script 'examples/demo.py' --output-group '../test' --bind-to 'none'",
+                "--np '1' --script 'examples/demo.py' --nonlinear-cuda-trace",
                 "--np '2' --script 'examples/fdm_cpu_relax_smoke.py'; true",
                 "--np 'abc' --script 'examples/fdm_cpu_relax_smoke.py'",
                 "--np '2' --script 'examples/fdm_cpu_relax_smoke.py' --port 'notaport'",

@@ -33,6 +33,7 @@ set(FEM_PUBLIC_HEADERS
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_mtj_transport.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_mtj_eigen.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_nonlinear_orbit.h
+    ${CMAKE_SOURCE_DIR}/include/fullmag_fem_nonlinear_gpu.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_driven_orbit.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_autonomous_orbit.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_floquet_hill.h
@@ -532,6 +533,25 @@ function(fullmag_configure_runtime_source_snapshot target)
 endfunction()
 
 add_library(fullmag_fem SHARED ${FEM_SOURCES})
+
+if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC AND
+   FULLMAG_ENABLE_CUDA AND FULLMAG_ENABLE_FEM_GPU)
+    target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_NONLINEAR_CUDA=1)
+    target_sources(fullmag_fem PRIVATE
+        gpu/frequency_domain/nonlinear/orbit_field.cpp
+        gpu/frequency_domain/nonlinear/orbit_field_linear.cpp
+        gpu/cuda/frequency_domain/nonlinear/orbit_field.cu
+        gpu/cuda/frequency_domain/nonlinear/orbit_field_linear.cu
+        gpu/cuda/frequency_domain/nonlinear/harmonic_balance.cu
+        gpu/cuda/frequency_domain/nonlinear/driven_orbit.cu
+        gpu/cuda/frequency_domain/nonlinear/autonomous_orbit.cu
+        gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu
+        gpu/cuda/frequency_domain/nonlinear/floquet_hill_operator.cu
+        gpu/cuda/frequency_domain/nonlinear/floquet_hill_eigensolver.cu
+    )
+else()
+    target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_NONLINEAR_CUDA=0)
+endif()
 fullmag_configure_runtime_source_snapshot(fullmag_fem)
 target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_BUILD_SHARED=1)
 
@@ -1759,6 +1779,44 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
     # sources into that executable and isolate each PETSc/MPI lifetime in a
     # separate invocation. The ordinary standalone targets are unchanged.
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        if(FULLMAG_ENABLE_CUDA AND FULLMAG_ENABLE_FEM_GPU)
+            # DEV requires a real device for this explicit target. It is not
+            # part of a default CPU build on CUDA-capable build hosts.
+            fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)
+            add_executable(fem_gpu_nonlinear_contract EXCLUDE_FROM_ALL
+                tests/frequency_domain/nonlinear_suite.cpp)
+            target_compile_definitions(fem_gpu_nonlinear_contract PRIVATE
+                FULLMAG_GPU_NONLINEAR_SUITE=1)
+            foreach(case IN ITEMS gpu_orbit_field gpu_harmonic_balance gpu_driven_orbit
+                    gpu_autonomous_orbit gpu_floquet_hill)
+                add_library(fem_${case}_entry OBJECT EXCLUDE_FROM_ALL
+                    tests/frequency_domain/${case}_contract.cpp)
+                target_compile_definitions(fem_${case}_entry PRIVATE main=fem_${case}_main)
+                target_include_directories(fem_${case}_entry PRIVATE
+                    ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+                target_link_libraries(fem_${case}_entry PRIVATE fullmag_fem
+                    CUDA::cudart CUDA::cublas CUDA::cusolver MPI::MPI_CXX PETSC::petsc SLEPC::slepc)
+                target_link_libraries(fem_gpu_nonlinear_contract PRIVATE fem_${case}_entry)
+            endforeach()
+            # The negative SPD fixture edits the assembled mass form in a
+            # private test context. MFEM is a private dependency of fullmag_fem.
+            if(TARGET MFEM::mfem)
+                set(orbit_test_mfem MFEM::mfem)
+            else()
+                set(orbit_test_mfem mfem)
+            endif()
+            target_link_libraries(fem_gpu_orbit_field_entry PRIVATE ${orbit_test_mfem})
+            target_link_libraries(fem_gpu_nonlinear_contract PRIVATE ${orbit_test_mfem})
+            target_sources(fem_gpu_harmonic_balance_entry PRIVATE
+                tests/frequency_domain/gpu_hbm_linearization.cu)
+            target_sources(fem_gpu_driven_orbit_entry PRIVATE
+                tests/frequency_domain/gpu_driven_linearization.cu)
+            target_sources(fem_gpu_autonomous_orbit_entry PRIVATE
+                tests/frequency_domain/gpu_autonomous_linearization.cu)
+            target_link_libraries(fem_gpu_nonlinear_contract PRIVATE fullmag_fem
+                CUDA::cudart CUDA::cublas CUDA::cusolver MPI::MPI_CXX
+                PETSC::petsc SLEPC::slepc ${FULLMAG_CUDA_DRIVER_LIBRARY})
+        endif()
         add_executable(fem_cpu_nonlinear_contract EXCLUDE_FROM_ALL
             tests/frequency_domain/nonlinear_suite.cpp)
         foreach(case IN ITEMS
@@ -1784,6 +1842,15 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
             target_link_libraries(fem_cpu_nonlinear_contract PRIVATE
                 ${case}_entry ${case_libraries})
         endforeach()
+        # The GPU suite also gates the CPU consumers of shared continuation
+        # and spectral checks. Each runs in a separate process, never as a
+        # substitute for a CUDA test.
+        if(TARGET fem_gpu_nonlinear_contract)
+            target_link_libraries(fem_gpu_nonlinear_contract PRIVATE
+                fem_driven_orbit_contract_entry fem_driven_orbit_abi_contract_entry
+                fem_autonomous_orbit_contract_entry fem_autonomous_orbit_abi_contract_entry
+                fem_floquet_hill_contract_entry)
+        endif()
     endif()
     add_fem_source_facade_contract(
         fem_shifted_ksp_true_convergence_contract

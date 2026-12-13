@@ -12,8 +12,8 @@
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "unsupported",
-      "reason": "Brak solvera HB 2C, operatora GPU i kwalifikacji runtime."
+      "status": "implemented",
+      "reason": "Skończony P1 FP64 z CPP v2 albo SOT v1. Pełne LLGS, PALC i analiza Hilla przy ustalonym prądzie. Warunki i dowody w 0853."
     },
     {
       "solver": "FDM",
@@ -63,7 +63,9 @@
         "native-finite-check",
         "native-2c-floquet-check",
         "native-2c-certificate",
-        "native-2c-certificate-test"
+        "native-2c-certificate-test",
+        "native-2c-gpu-check",
+        "native-2c-fold"
       ]
     },
     {
@@ -92,7 +94,8 @@
         "cpp-oracle-test",
         "material-ms-test",
         "native-cpp-fold",
-        "native-dc-torque"
+        "native-dc-torque",
+        "native-2c-gpu-derivative"
       ]
     },
     {
@@ -121,7 +124,8 @@
       "sources": [
         "sphere-chart",
         "chart-jacobian",
-        "chart-step-test"
+        "chart-step-test",
+        "native-2c-gpu-derivative"
       ]
     },
     {
@@ -152,7 +156,10 @@
         "native-tilt-reference",
         "native-phase-local",
         "native-local-check",
-        "native-finite-collocation"
+        "native-finite-collocation",
+        "native-2c-shift",
+        "native-2c-gpu",
+        "native-2c-gpu-derivative"
       ]
     },
     {
@@ -176,7 +183,14 @@
         "native-palc",
         "native-core-test",
         "native-palc-metric",
-        "native-palc-frames"
+        "native-palc-frames",
+        "native-2c-publication",
+        "native-2c-shift",
+        "native-2c-gpu",
+        "native-2c-arclength",
+        "native-2c-fold",
+        "native-2c-phase-reader",
+        "native-2c-phase-reader-test"
       ]
     },
     {
@@ -201,7 +215,8 @@
         "p1-example",
         "native-autonomous-ffi",
         "independent-llgs",
-        "native-hb-check"
+        "native-hb-check",
+        "native-2c-gpu-check"
       ]
     },
     {
@@ -228,7 +243,8 @@
         "sot-fem-kernel",
         "sot-cone-test",
         "native-sot-anchor",
-        "native-dc-torque"
+        "native-dc-torque",
+        "native-2c-gpu-derivative"
       ]
     },
     {
@@ -277,7 +293,8 @@
         "native-off-grid-terms",
         "reference-off-grid-terms",
         "torque-direction",
-        "tiny-radial-test"
+        "tiny-radial-test",
+        "native-2c-gpu-check"
       ]
     }
   ],
@@ -1015,6 +1032,60 @@
       "path": "packages/fullmag-py/tests/test_fem_autonomous_2c_floquet_checker.py",
       "symbol": "test_rejects_inconsistent_2c_hill_certificate",
       "responsibility": "Wykrywa zmianę znaku, rozdzielczości, residuów, siatki faz i parametrów żądania przy niezmienionym widmie."
+    },
+    {
+      "id": "native-2c-publication",
+      "path": "backends/fem/src/frequency_domain/autonomous_branch.hpp",
+      "symbol": "bool accept",
+      "responsibility": "Zapisuje na obu urządzeniach tylko odebrane punkty i przedziały wykryte wzdłuż łuku."
+    },
+    {
+      "id": "native-2c-shift",
+      "path": "backends/fem/shared/frequency_domain/nonlinear/orbit_phase_shift.hpp",
+      "symbol": "find_orbit_phase_shift",
+      "responsibility": "Wyznacza wspólne przesunięcie fazowe dla kotwic."
+    },
+    {
+      "id": "native-2c-gpu",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/autonomous_orbit.cu",
+      "symbol": "continue_autonomous_current_branch",
+      "responsibility": "Rozwiązuje obie kotwice i kontynuuje gałąź po podpisanym prądzie."
+    },
+    {
+      "id": "native-2c-gpu-check",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_certificate.cuh",
+      "symbol": "void autonomous_certificate",
+      "responsibility": "Liczy pełny defekt LLGS i moc na niezależnej siatce faz."
+    },
+    {
+      "id": "native-2c-gpu-derivative",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_autonomous_kernels.cuh",
+      "symbol": "void autonomous_jacobian",
+      "responsibility": "Różniczkuje LLGS, geometrię sfery, częstość i podpisany prąd."
+    },
+    {
+      "id": "native-2c-arclength",
+      "path": "backends/fem/tests/frequency_domain/gpu_autonomous_orbit_contract.cpp",
+      "symbol": "void verify_cpp_step",
+      "responsibility": "Porównuje równanie siecznej i narastający łuk ze ścisłym wzorem dla stożka."
+    },
+    {
+      "id": "native-2c-fold",
+      "path": "examples/validation/check_fem_autonomous_2c_fold.py",
+      "symbol": "solve_fold",
+      "responsibility": "Oddziela minimum prądu z równań osobliwości od dwóch sąsiednich obserwacji na gałęzi."
+    },
+    {
+      "id": "native-2c-phase-reader",
+      "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
+      "symbol": "_dc_sample",
+      "responsibility": "Rozpoznaje rozdzielony mod wzrostu albo zaniku w obecności neutralnej fazy."
+    },
+    {
+      "id": "native-2c-phase-reader-test",
+      "path": "packages/fullmag-py/tests/test_parametric_stability.py",
+      "symbol": "test_dc_resolved_decay_survives_phase_tolerance_and_a_repeated_neutral_pair",
+      "responsibility": "Weryfikuje zachowanie przedziału przy zmianie tolerancji fazy oraz przy nierozdzielonej parze."
     }
   ],
   "public_api": {
@@ -1386,7 +1457,7 @@
         "si_unit": "1",
         "validation": "Jeśli podano, niepusty i unikalny w studium.",
         "meaning": "Identyfikator etapu i jego artefaktów.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853",
         "problem_ir": "Metadane etapu"
       },
       {
@@ -1396,7 +1467,7 @@
         "si_unit": "$\\mathrm{rad}$",
         "validation": "Kąt skończony w $(0,\\pi)$.",
         "meaning": "Kąt stożka startowego pierwszej kotwicy.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853",
         "problem_ir": "study.seed_angle_rad"
       },
       {
@@ -1406,7 +1477,7 @@
         "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
         "validation": "Wartość skończona i dodatnia.",
         "meaning": "Przybliżona częstość kątowa pierwszej kotwicy. Solver dobiera częstość orbity.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853",
         "problem_ir": "study.frequency_seed_rad_s"
       },
       {
@@ -1416,7 +1487,7 @@
         "si_unit": "$\\mathrm{A\\,m^{-2}}$",
         "validation": "Skończona, niezerowa i zgodna z wybranym źródłem momentu.",
         "meaning": "Gęstość prądu stałego ze znakiem w pierwszej kotwicy.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853",
         "problem_ir": "study.auto_oscillator.current_density_a_per_m2"
       },
       {
@@ -1426,7 +1497,7 @@
         "si_unit": "1",
         "validation": "Wartość skończona w $(0,1)$.",
         "meaning": "Górna granica względnego niezbilansowania mocy.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853",
         "problem_ir": "study.auto_oscillator.power_balance_rtol"
       },
       {
@@ -1436,7 +1507,7 @@
         "si_unit": "$\\mathrm{A\\,m^{-2}}$",
         "validation": "Skończona, niezerowa, inna niż pierwsza, o tym samym znaku.",
         "meaning": "Gęstość prądu w drugiej, niezależnej kotwicy.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853",
         "problem_ir": "study.auto_oscillator.second_current_density_a_per_m2"
       },
       {
@@ -1446,7 +1517,7 @@
         "si_unit": "$\\mathrm{rad}$",
         "validation": "Kąt skończony w $(0,\\pi)$.",
         "meaning": "Kąt startowy drugiej kotwicy.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853",
         "problem_ir": "study.auto_oscillator.second_seed_angle_rad"
       },
       {
@@ -1456,7 +1527,7 @@
         "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
         "validation": "Wartość skończona i dodatnia.",
         "meaning": "Przybliżona częstość kątowa drugiej kotwicy.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853",
         "problem_ir": "study.auto_oscillator.second_frequency_seed_rad_s"
       },
       {
@@ -1466,7 +1537,7 @@
         "si_unit": "1",
         "validation": "Wymaga kompletu parametrów drugiej kotwicy i poprawnych granic kroków.",
         "meaning": "Korektor pseudołukowy i sterowanie krokiem.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853",
         "problem_ir": "study.auto_oscillator.continuation"
       },
       {
@@ -1476,7 +1547,7 @@
         "si_unit": "1",
         "validation": "Liczba całkowita $K\\geq 1$.",
         "meaning": "Liczba zachowanych harmonicznych dodatnich współrzędnych na sferze.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853",
         "problem_ir": "study.harmonics"
       },
       {
@@ -1486,7 +1557,7 @@
         "si_unit": "1",
         "validation": "$M\\geq 4K+1$. Domyślnie $\\max(8K+1,64)$.",
         "meaning": "Liczba faz projekcji harmonicznej.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853",
         "problem_ir": "study.phase_samples"
       },
       {
@@ -1496,7 +1567,7 @@
         "si_unit": "1",
         "validation": "Co najmniej $2M+1$, domyślnie $2M+1$.",
         "meaning": "Liczba niezależnych próbek do sprawdzenia pełnego LLGS.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853",
         "problem_ir": "study.validation_samples"
       },
       {
@@ -1506,7 +1577,7 @@
         "si_unit": "1",
         "validation": "Co najmniej $2K+1$.",
         "meaning": "Liczba zapisanych równomiernych faz bez powtórzenia początku okresu.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853",
         "problem_ir": "study.output_phase_count"
       },
       {
@@ -1516,7 +1587,7 @@
         "si_unit": "1",
         "validation": "Wartość skończona w $(0,1)$.",
         "meaning": "Próg względnego residuum pełnego trójskładowego LLGS.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU P1 FP64 według 0853",
         "problem_ir": "study.llg_residual_rtol"
       }
     ]

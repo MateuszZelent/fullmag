@@ -1,5 +1,6 @@
 #include "fullmag_fem_nonlinear_orbit.h"
 #include "orbit_phase_grid.hpp"
+#include "nonlinear_execution.hpp"
 
 #include "backend_handle.hpp"
 
@@ -10,7 +11,7 @@ void fullmag_fem_set_handle_error(fullmag_fem_backend *handle, const std::string
 
 #if FULLMAG_HAS_MFEM_STACK && FULLMAG_FEM_WITH_SLEPC
 #include "cpu/frequency_domain/nonlinear/conservative_orbit.hpp"
-#include "cpu/frequency_domain/nonlinear/fem_orbit_field.hpp"
+#include "gpu/frequency_domain/nonlinear/harmonic_balance.hpp"
 #include "cpu/mfem/runtime/interrupt.hpp"
 
 #include <algorithm>
@@ -58,12 +59,14 @@ bool evaluate_orbit_fields(
 } // namespace
 #endif
 
-int fullmag_fem_backend_solve_conservative_orbit_v1(
+template <bool Device>
+static int solve_conservative_orbit_impl(
     fullmag_fem_backend *handle,
     const fullmag_fem_conservative_orbit_request_v1 *request,
     double *out_m_xyz,
     uint64_t out_m_len,
-    fullmag_fem_conservative_orbit_certificate_v1 *certificate) {
+    fullmag_fem_conservative_orbit_certificate_v1 *certificate,
+    fullmag_fem_nonlinear_gpu_receipt_v1 *receipt) {
     if (handle == nullptr) {
         fullmag_fem_set_global_error("Conservative FEM orbit requires a backend handle");
         return FULLMAG_FEM_ERR_INVALID;
@@ -96,7 +99,8 @@ int fullmag_fem_backend_solve_conservative_orbit_v1(
             fullmag_fem_set_handle_error(handle, "Conservative FEM orbit interrupted");
             return FULLMAG_FEM_ERR_INTERRUPTED;
         }
-        nonlinear::FemOrbitField field(ctx);
+        nonlinear::abi::Execution<Device> execution(ctx);
+        auto &field = execution.field;
         std::string field_error;
         if (!field.prepare(field_error)) {
             fullmag_fem_set_handle_error(handle, field_error);
@@ -116,7 +120,6 @@ int fullmag_fem_backend_solve_conservative_orbit_v1(
             }
         }
 
-        OrbitFieldWorkspace workspace{field, {}, {}, {}};
         fd::ConservativeOrbitProblem problem{};
         problem.spin_count = nodes.size();
         problem.seed_phase_count = request->seed_phase_count;
@@ -130,11 +133,20 @@ int fullmag_fem_backend_solve_conservative_orbit_v1(
         problem.frequency_seed_rad_s = request->frequency_seed_rad_s;
         problem.target_action_j_s = request->action_target_j_s;
         problem.residual_rtol = request->llg_residual_rtol;
-        problem.field = {&workspace, evaluate_orbit_fields};
+        execution.prepared();
 
         fd::ConservativeOrbitResult result{};
         std::array<char, 1024> error{};
-        const auto status = fd::solve_conservative_orbit(problem, &result, error.data(), error.size());
+        const auto status = [&] {
+            if constexpr (Device) {
+                return nonlinear::gpu::solve_conservative_orbit(
+                    problem, field, &result, error.data(), error.size());
+            } else {
+                OrbitFieldWorkspace workspace{field, {}, {}, {}};
+                problem.field = {&workspace, evaluate_orbit_fields};
+                return fd::solve_conservative_orbit(problem, &result, error.data(), error.size());
+            }
+        }();
         if (ctx.interrupt.step_interrupted || poll_interrupt(ctx)) {
             fullmag_fem_set_handle_error(handle, "Conservative FEM orbit interrupted");
             return FULLMAG_FEM_ERR_INTERRUPTED;
@@ -144,12 +156,13 @@ int fullmag_fem_backend_solve_conservative_orbit_v1(
             return status == fd::ConservativeOrbitStatus::invalid_input
                 ? FULLMAG_FEM_ERR_INVALID : FULLMAG_FEM_ERR_INTERNAL;
         }
-        if (result.sampled_m_aos.size() != seed_active.size() ||
+        if (!result.certified || result.sampled_m_aos.size() != seed_active.size() ||
             result.phase_samples > std::numeric_limits<uint32_t>::max() ||
             result.validation_samples > std::numeric_limits<uint32_t>::max()) {
             fullmag_fem_set_handle_error(handle, "Conservative FEM orbit returned inconsistent sample dimensions");
             return FULLMAG_FEM_ERR_INTERNAL;
         }
+        execution.finish(receipt);
         for (std::size_t p = 0; p < request->seed_phase_count; ++p) {
             std::copy_n(ctx.state.m_xyz.data(), stride, out_m_xyz + p * stride);
             for (std::size_t i = 0; i < nodes.size(); ++i) {
@@ -177,7 +190,31 @@ int fullmag_fem_backend_solve_conservative_orbit_v1(
     }
 #else
     (void)out_m_len;
+    (void)receipt;
     fullmag_fem_set_handle_error(handle, "Conservative FEM orbit requires the native MFEM/PETSc build");
     return FULLMAG_FEM_ERR_UNAVAILABLE;
 #endif
+}
+
+int fullmag_fem_backend_solve_conservative_orbit_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_conservative_orbit_request_v1 *request,
+    double *out_m_xyz,
+    uint64_t out_m_len,
+    fullmag_fem_conservative_orbit_certificate_v1 *certificate) {
+    return solve_conservative_orbit_impl<false>(
+        handle, request, out_m_xyz, out_m_len, certificate, nullptr);
+}
+
+int fullmag_fem_backend_solve_conservative_orbit_gpu_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_conservative_orbit_request_v1 *request,
+    double *out_m_xyz,
+    uint64_t out_m_len,
+    fullmag_fem_conservative_orbit_certificate_v1 *certificate,
+    fullmag_fem_nonlinear_gpu_receipt_v1 *receipt) {
+    return fullmag::fem::nonlinear::abi::invoke_gpu(handle, receipt, [&](auto device) {
+        return solve_conservative_orbit_impl<decltype(device)::value>(
+            handle, request, out_m_xyz, out_m_len, certificate, receipt);
+    });
 }

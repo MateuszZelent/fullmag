@@ -4,7 +4,7 @@ status: partial
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
-source_of_truth: docs/physics/0843-driven-nonlinear-frequency-response-frc.md
+source_of_truth: docs/physics/0843-driven-nonlinear-frequency-response-frc.md, docs/physics/0853-fem-gpu-nonlinear-orbits-and-floquet.md
 ---
 
 (public-docs-numerical-methods-frequency-domain-nonlinear-frequency-response)=
@@ -16,7 +16,7 @@ source_of_truth: docs/physics/0843-driven-nonlinear-frequency-response-frc.md
 
 `study.stages.add_nonlinear_frequency_response` computes a finite-amplitude periodic response to a sinusoidal magnetic field while following a frequency branch through foldover. It solves the full LLG equation with Gilbert damping. It is separate from the linear `add_frequency_response` stage, which solves for a small harmonic perturbation.
 
-The native implementation currently runs on FEM CPU in FP64 with a P1 mesh. It uses harmonic balance on the unit sphere and pseudo-arclength continuation.
+The native implementation runs on FEM CPU or GPU in FP64 with a P1 mesh. It uses harmonic balance on the unit sphere and pseudo-arclength continuation.
 
 (nonlinear-frequency-response-governing-equations)=
 ## Governing equations and model
@@ -68,12 +68,12 @@ arguments, defaults and their mapping to `ProblemIR`.
 
 | Parameter | Type | Default | SI unit | Allowed values | Purpose | Backend | ProblemIR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `frequency_start_hz` | `float` | required | $\mathrm{Hz}$ | Finite and positive. endpoints must differ after conversion to angular frequency | First frequency endpoint for continuation | FEM CPU FP64 | `study.driven_response.frequency_start_hz` |
-| `frequency_stop_hz` | `float` | required | $\mathrm{Hz}$ | Finite and positive. endpoints may descend | Last frequency endpoint for continuation | FEM CPU FP64 | `study.driven_response.frequency_stop_hz` |
-| `harmonics` | `int` | `5` | $1$ | Integer $\ge1$ | Fourier harmonics retained for the driven response | FEM CPU FP64 | `study.harmonics` |
-| `phase_samples` | `int \| None` | `None` | $1$ | If set, integer $\ge4K+1$ | Phase samples used to project the driven response | FEM CPU FP64 | `study.phase_samples` |
-| `validation_samples` | `int \| None` | `None` | $1$ | If set, at least twice the projection count plus one | Independent phase samples for residual validation | FEM CPU FP64 | `study.validation_samples` |
-| `llg_residual_rtol` | `float` | `1e-8` | $1$ | Finite and $0<r<1$ | Relative tolerance for the full LLG residual | FEM CPU FP64 | `study.llg_residual_rtol` |
+| `frequency_start_hz` | `float` | required | $\mathrm{Hz}$ | Finite and positive. endpoints must differ after conversion to angular frequency | First frequency endpoint for continuation | FEM CPU and supported GPU cases in FP64 | `study.driven_response.frequency_start_hz` |
+| `frequency_stop_hz` | `float` | required | $\mathrm{Hz}$ | Finite and positive. endpoints may descend | Last frequency endpoint for continuation | FEM CPU and supported GPU cases in FP64 | `study.driven_response.frequency_stop_hz` |
+| `harmonics` | `int` | `5` | $1$ | Integer $\ge1$ | Fourier harmonics retained for the driven response | FEM CPU and supported GPU cases in FP64 | `study.harmonics` |
+| `phase_samples` | `int \| None` | `None` | $1$ | If set, integer $\ge4K+1$ | Phase samples used to project the driven response | FEM CPU and supported GPU cases in FP64 | `study.phase_samples` |
+| `validation_samples` | `int \| None` | `None` | $1$ | If set, at least twice the projection count plus one | Independent phase samples for residual validation | FEM CPU and supported GPU cases in FP64 | `study.validation_samples` |
+| `llg_residual_rtol` | `float` | `1e-8` | $1$ | Finite and $0<r<1$ | Relative tolerance for the full LLG residual | FEM CPU and supported GPU cases in FP64 | `study.llg_residual_rtol` |
 
 ### Example
 
@@ -174,9 +174,25 @@ or an excessive LLG residual prevents acceptance.
 | Solver | Device | Status | Scope |
 | --- | --- | --- | --- |
 | FEM | CPU | implemented | P1 elements, FP64. Damped periodic response with pseudo-arclength continuation. |
-| FEM | GPU | unsupported | This stage requires the FEM CPU solver. |
+| FEM | GPU | implemented | P1, FP64, finite samples or periodic cells driven by a uniform RF field. Both quadratures are supported. |
 | FDM | CPU | unsupported | This stage requires a finite-element mesh. |
 | FDM | GPU | unsupported | This stage requires a finite-element mesh. |
+
+To run the [finite RF example](https://github.com/MateuszZelent/fullmag/blob/3797046b465f490a5e6ccfcfce18373c0d13b3f3/examples/fem_floquet_frc_stability_gpu.py) on a GPU, set
+`study.engine("fem")`, `study.mode("strict")` and
+`study.device("gpu", precision="double")`. The `auto` setting selects
+the CPU. The GPU follows the branch in frequency with the cosine and sine
+components of the pump. The drive fixes the time origin, so this orbit
+does not require a neutral phase multiplier.
+
+In the [periodic example with demagnetization](https://github.com/MateuszZelent/fullmag/blob/3797046b465f490a5e6ccfcfce18373c0d13b3f3/examples/validation/fem_forced_2b_bloch_demag_gpu.py), the orbit
+is periodic across the cell. The signed Bloch vector enters the stability
+calculation. The GPU uses a P2 potential in the sample and air, with an
+outer Dirichlet boundary, uniform saturation magnetization in the magnetic
+region and at most 1,024 free potential classes after periodic identification.
+The execution record distinguishes the requested CG/AMG settings from the
+dense LU factorization used for this solve. Check the reported residual
+and tolerance when comparing runs.
 
 (nonlinear-frequency-response-validation)=
 ## Checking the result
@@ -205,6 +221,10 @@ that particular drive amplitude and polarization.
 | `packages/fullmag-py/src/fullmag/world.py` | `add_nonlinear_frequency_response` | Builds the public driven-orbit study stage. |
 | `packages/fullmag-py/src/fullmag/model/study.py` | `class NonlinearFrequencyResponse` | Validates and serializes the driven orbit parameters. |
 | `backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp` | `correct_driven_orbit_palc` | Corrects the periodic response orbit using the native FEM field evaluator. |
+| `crates/fullmag-ir/src/study.rs` | `nonlinear_fem_gpu_stage` | Classifies the HBM and Floquet stages eligible for CUDA before mesh and source checks. |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_driven_kernels.cuh` | `driven_residual` | Evaluates the driven residual with both RF quadratures at the current frequency. |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_driven.cuh` | `DrivenSystem` | Corrects the driven orbit at fixed frequency or with a pseudo-arclength constraint. |
+| `backends/fem/gpu/frequency_domain/nonlinear/orbit_field_linear.cpp` | `OrbitFieldLinearOps::prepare_periodic_bloch` | Prepares the mass, exchange and optional P2 potential operators at the signed Bloch vector. |
 
 ## Related pages
 

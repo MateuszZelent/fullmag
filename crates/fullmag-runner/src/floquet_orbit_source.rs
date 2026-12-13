@@ -32,6 +32,11 @@ struct OrbitProvenance {
     orbital_phase_rad: Option<PhaseGrid>,
     angular_frequency_rad_s: Option<f64>,
     relative_llg_residual: Option<f64>,
+    requested_device: Option<String>,
+    resolved_device: Option<String>,
+    resolved_backend: Option<String>,
+    resolved_precision: Option<String>,
+    execution: Option<Value>,
     laboratory_rf_cos_a_per_m: Option<[f64; 3]>,
     laboratory_rf_sin_a_per_m: Option<[f64; 3]>,
     parameters: fullmag_ir::NonlinearOrbitParametersIR,
@@ -101,6 +106,8 @@ pub(super) struct StoredOrbitSource {
     pub harmonics: u32,
     pub tolerance: f64,
     pub physics_digest: String,
+    pub manifest_sha256: String,
+    pub execution: Option<Value>,
     pub rf_cos: [f64; 3],
     pub rf_sin: [f64; 3],
     pub points: Vec<StoredOrbitPoint>,
@@ -120,6 +127,228 @@ fn invalid(message: impl std::fmt::Display) -> RunError {
     RunError {
         message: format!("floquet_stability source: {message}"),
     }
+}
+
+fn validate_gpu_execution(value: &Value, expected_executor: &str) -> Result<(), RunError> {
+    let bad = || invalid("GPU orbit source has a malformed or incomplete execution receipt");
+    let (expected_solver, expected_solver_execution, minimum_linear_solve_count) =
+        match expected_executor {
+            "mfem_cuda_conservative_orbit_hbm_v1"
+            | "mfem_cuda_driven_orbit_hbm_v1"
+            | "mfem_cuda_autonomous_orbit_hbm_v1" => ("cusolverDnDgetrf_getrs", "cuda", 0),
+            "mfem_cuda_fourier_hill_v1" => ("cusolverDnXgeev", "cuda_with_host_workspace", 2),
+            _ => return Err(bad()),
+        };
+    let requested = value.get("requested_execution").ok_or_else(bad)?;
+    let resolved = value.get("resolved_execution").ok_or_else(bad)?;
+    let receipt = value.get("receipt").ok_or_else(bad)?;
+    let branch = matches!(
+        expected_executor,
+        "mfem_cuda_driven_orbit_hbm_v1" | "mfem_cuda_autonomous_orbit_hbm_v1"
+    );
+    if (!branch && value.get("host_point_publication").is_some())
+        || requested.get("device").and_then(Value::as_str) != Some("gpu")
+        || requested.get("precision").and_then(Value::as_str) != Some("double")
+        || requested.get("mode").and_then(Value::as_str) != Some("strict")
+        || resolved.get("backend").and_then(Value::as_str) != Some("fem")
+        || resolved.get("device").and_then(Value::as_str) != Some("gpu")
+        || resolved.get("precision").and_then(Value::as_str) != Some("double")
+        || resolved.get("executor").and_then(Value::as_str) != Some(expected_executor)
+        || resolved.get("linear_solver").and_then(Value::as_str) != Some(expected_solver)
+        || resolved.get("linear_solver_execution").and_then(Value::as_str)
+            != Some(expected_solver_execution)
+        || resolved.get("host_solver_fallback").and_then(Value::as_bool) != Some(false)
+        || resolved.get("fallback") != Some(&Value::Null)
+    {
+        return Err(bad());
+    }
+    let ordinal = resolved.get("device_ordinal").and_then(Value::as_i64).ok_or_else(bad)?;
+    let capability = resolved.get("compute_capability").and_then(Value::as_array).ok_or_else(bad)?;
+    let uuid = resolved.get("device_uuid").and_then(Value::as_str).ok_or_else(bad)?;
+    if !(0..=i64::from(i32::MAX)).contains(&ordinal)
+        || capability.len() != 2
+        || capability[0].as_u64() == Some(0)
+        || capability.iter().any(|value| {
+            value.as_u64().is_none_or(|n| n > u64::from(u32::MAX))
+        })
+        || uuid.len() != 32
+        || uuid.bytes().all(|byte| byte == b'0')
+        || !uuid.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        || receipt.get("abi_version").and_then(Value::as_u64) != Some(1)
+        || receipt.get("struct_size").and_then(Value::as_u64) != Some(128)
+        || receipt.get("precision").and_then(Value::as_str) != Some("double")
+        || receipt.get("device_ordinal").and_then(Value::as_i64) != Some(ordinal)
+        || receipt.get("device_uuid").and_then(Value::as_str) != Some(uuid)
+        || receipt.get("compute_major").and_then(Value::as_u64)
+            != capability.first().and_then(Value::as_u64)
+        || receipt.get("compute_minor").and_then(Value::as_u64)
+            != capability.get(1).and_then(Value::as_u64)
+        || receipt.get("fallback_count").and_then(Value::as_u64) != Some(0)
+        || receipt.get("kernel_count").and_then(Value::as_u64).unwrap_or_default() == 0
+        || receipt
+            .get("linear_solve_count")
+            .and_then(Value::as_u64)
+            .is_none_or(|count| count < minimum_linear_solve_count)
+        || ["h2d_bytes", "d2h_bytes", "peak_workspace_bytes"]
+            .iter()
+            .any(|key| receipt.get(key).and_then(Value::as_u64).is_none())
+        || [
+            "preparation_seconds",
+            "assembly_seconds",
+            "iteration_seconds",
+            "linear_solve_seconds",
+            "total_seconds",
+        ]
+        .iter()
+        .any(|key| {
+            receipt
+                .get(key)
+                .and_then(Value::as_f64)
+                .is_none_or(|value| !value.is_finite() || value < 0.0)
+        })
+        || receipt
+            .get("total_seconds")
+            .and_then(Value::as_f64)
+            .is_none_or(|value| value <= 0.0)
+    {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+// The synchronous callbacks finish before the native call can issue its
+// execution receipt. Only the completed branch can carry this record.
+fn validate_gpu_publication(
+    execution: &Value,
+    autonomous: bool,
+    point_count: usize,
+) -> Result<(), RunError> {
+    let bad = || invalid("GPU point publication count or duration disagrees with the branch");
+    let Some(publication) = execution.get("host_point_publication") else {
+        // Driven GPU branches predate the optional publication timer.
+        return if autonomous { Err(bad()) } else { Ok(()) };
+    };
+    let total = execution["receipt"]["total_seconds"].as_f64().ok_or_else(bad)?;
+    let elapsed = publication["wall_seconds"].as_f64().ok_or_else(bad)?;
+    if point_count == 0
+        || publication["point_count"].as_u64() != Some(point_count as u64)
+        || !total.is_finite()
+        || total <= 0.0
+        || !elapsed.is_finite()
+        || !(0.0..=total).contains(&elapsed)
+    {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+fn validate_branch_attributes(
+    attrs: &Value,
+    target: &str,
+    point_provenance: &Value,
+) -> Result<(), RunError> {
+    if attrs["schema_version"] != "fullmag.stage_autosave.v1"
+        || attrs["target"] != target
+        || attrs.get("execution").is_some()
+        || attrs.get("provenance") != Some(point_provenance)
+    {
+        return Err(invalid("orbit store attributes disagree with the published points"));
+    }
+    Ok(())
+}
+
+// Keep the ordinary typed decoder (including its duplicate-key checks).
+// A null execution is also an illegal override of a branch-level receipt.
+#[derive(Deserialize)]
+struct PublishedPoint<T> {
+    #[serde(default, rename = "execution", deserialize_with = "reject_point_execution")]
+    _execution: (),
+    #[serde(flatten)]
+    point: T,
+}
+
+fn reject_point_execution<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom("execution belongs to the completed orbit branch"))
+}
+
+fn validate_gpu_poisson_execution(value: &Value, plan: &FemPlanIR) -> Result<(), RunError> {
+    let bad = || invalid("GPU FRC Poisson execution provenance is malformed or incomplete");
+    let requested = value.get("requested_execution").ok_or_else(bad)?;
+    let resolved = value.get("resolved_execution").ok_or_else(bad)?;
+    let rhs = resolved
+        .get("poisson_rhs_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(bad)?;
+    let residual = resolved
+        .get("poisson_max_relative_residual")
+        .and_then(Value::as_f64)
+        .ok_or_else(bad)?;
+    let tolerance = resolved
+        .get("poisson_residual_tolerance")
+        .and_then(Value::as_f64)
+        .ok_or_else(bad)?;
+    let aggregate_solves = value
+        .pointer("/receipt/linear_solve_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(bad)?;
+    if !plan.enable_demag {
+        if resolved.get("poisson_solver") != Some(&Value::Null)
+            || resolved
+                .get("poisson_solver_execution")
+                .and_then(Value::as_str)
+                != Some("none")
+            || resolved.get("poisson_solver_kind").and_then(Value::as_str) != Some("none")
+            || resolved
+                .get("poisson_requested_policy_honored")
+                .and_then(Value::as_bool)
+                != Some(true)
+            || rhs != 0
+            || residual != 0.0
+            || tolerance != 0.0
+            || requested.get("demag_solver").is_some()
+        {
+            return Err(bad());
+        }
+        return Ok(());
+    }
+    let policy = plan.demag_solver_policy.clone().unwrap_or_default();
+    if requested.get("demag_solver").and_then(Value::as_str) != Some(policy.solver.as_str())
+        || requested
+            .get("demag_preconditioner")
+            .and_then(Value::as_str)
+            != Some(policy.preconditioner.as_str())
+        || requested
+            .get("demag_relative_tolerance")
+            .and_then(Value::as_f64)
+            != Some(policy.rtol)
+        || requested
+            .get("demag_has_absolute_tolerance")
+            .and_then(Value::as_bool)
+            != Some(policy.atol.is_some())
+        || requested.get("demag_absolute_tolerance") != Some(&json!(policy.atol))
+        || requested
+            .get("demag_max_iterations")
+            .and_then(Value::as_u64)
+            != Some(u64::from(policy.max_iterations))
+        || resolved.get("poisson_solver").and_then(Value::as_str) != Some("cusolverDnDgetrf_getrs")
+        || resolved
+            .get("poisson_solver_execution")
+            .and_then(Value::as_str)
+            != Some("cuda")
+        || resolved.get("poisson_solver_kind").and_then(Value::as_str) != Some("dense_direct")
+        || resolved
+            .get("poisson_requested_policy_honored")
+            .and_then(Value::as_bool)
+            != Some(false)
+        || rhs == 0
+        || aggregate_solves < rhs
+        || tolerance != 1.0e-8
+        || !residual.is_finite()
+        || !(0.0..=tolerance).contains(&residual)
+    {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 fn read_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, RunError> {
@@ -305,6 +534,16 @@ fn open_branch(
         branch.point_count,
         source.parameters.output_phase_count as usize,
     )?;
+    let mut point_provenance = branch.provenance.clone();
+    point_provenance
+        .as_object_mut()
+        .ok_or_else(|| invalid("orbit branch provenance must be an object"))?
+        .remove("execution");
+    if let Some(execution) = source.execution.as_ref() {
+        validate_gpu_publication(execution, dc, branch.point_count)?;
+        let attrs: Value = read_json(&store.join(".zattrs"), MAX_JSON_BYTES)?;
+        validate_branch_attributes(&attrs, target_for(regime).0, &point_provenance)?;
+    }
     let file = File::open(store.join(crate::orbit_branch::INDEX_FILE)).map_err(invalid)?;
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
@@ -312,7 +551,7 @@ fn open_branch(
     let mut statistics = BranchStatistics::default();
     for stage in stages {
         let index = stage.stage_index;
-        if stage.provenance.as_ref() != Some(&branch.provenance) {
+        if stage.provenance.as_ref() != Some(&point_provenance) {
             return Err(invalid(
                 "orbit point provenance disagrees with the certified branch",
             ));
@@ -329,7 +568,9 @@ fn open_branch(
         let stage_dir = format!("stages/stage_{index:04}_orbit");
         let expected_path = format!("{stage_dir}/fields/m");
         let (omega, residual, pin, current) = if dc {
-            let row: Record = serde_json::from_slice(&line).map_err(invalid)?;
+            let row = serde_json::from_slice::<PublishedPoint<Record>>(&line)
+                .map_err(invalid)?
+                .point;
             let p = row.certificate;
             p.validate(&source.parameters, statistics.last())?;
             if p.index != index
@@ -352,8 +593,16 @@ fn open_branch(
                 Some(p.current_density_a_per_m2),
             )
         } else {
-            let row: FrcRow = serde_json::from_slice(&line).map_err(invalid)?;
-            if row.index != index || row.field_array != expected_path {
+            let row = serde_json::from_slice::<PublishedPoint<FrcRow>>(&line)
+                .map_err(invalid)?
+                .point;
+            if row.index != index
+                || row.field_array != expected_path
+                || (source.execution.is_some()
+                    && row.phase_samples_sha256.as_deref().is_none_or(|pin| {
+                        pin.len() != 64 || !pin.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    }))
+            {
                 return Err(invalid(
                     "the FRC index does not match the saved orbit point",
                 ));
@@ -552,13 +801,62 @@ impl StoredOrbitSource {
             || fem.mesh.nodes.len() != provenance.node_count
             || fem.fe_order != 1
             || fem.precision != fullmag_ir::ExecutionPrecision::Double
-            || fem.mfem_device_string.as_deref() != Some("cpu")
-            || fem.gpu_device_index.is_some()
         {
             return Err(invalid(
-                "the resolved descriptor is not the expected native FEM CPU P1 FP64 orbit",
+                "the resolved descriptor is not the expected native FEM P1 FP64 orbit",
             ));
         }
+        let execution = provenance.execution.clone();
+        if let Some(execution) = execution.as_ref() {
+            if !matches!(regime, ConservativeNnm | DrivenFrc | AutoOscillator)
+                || provenance.requested_device.as_deref() != Some("gpu")
+                || provenance.resolved_device.as_deref() != Some("gpu")
+                || provenance.resolved_backend.as_deref() != Some("fem")
+                || provenance.resolved_precision.as_deref() != Some("double")
+                || !fem
+                    .mfem_device_string
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("cuda"))
+            {
+                return Err(invalid(
+                    "GPU orbit provenance and resolved FEM device disagree",
+                ));
+            }
+            let expected_executor = match regime {
+                DrivenFrc => "mfem_cuda_driven_orbit_hbm_v1",
+                AutoOscillator => "mfem_cuda_autonomous_orbit_hbm_v1",
+                _ => "mfem_cuda_conservative_orbit_hbm_v1",
+            };
+            validate_gpu_execution(execution, expected_executor)?;
+            if matches!(regime, DrivenFrc | AutoOscillator) {
+                validate_gpu_poisson_execution(execution, &fem)?;
+            }
+            if fem.gpu_device_index.is_some_and(|index| {
+                execution
+                    .get("resolved_execution")
+                    .and_then(|resolved| resolved.get("device_ordinal"))
+                    .and_then(Value::as_i64)
+                    != Some(i64::from(index))
+            }) {
+                return Err(invalid("GPU orbit receipt ordinal disagrees with its FEM plan"));
+            }
+        } else if fem.mfem_device_string.as_deref() != Some("cpu")
+            || fem.gpu_device_index.is_some()
+            || provenance.resolved_device.as_deref().is_some_and(|device| device != "cpu")
+        {
+            return Err(invalid("the resolved descriptor is not the expected native FEM CPU P1 FP64 orbit"));
+        }
+        let manifest_path = if regime == ConservativeNnm {
+            points
+                .first()
+                .map(|point| point.stage_dir.join("manifest.json"))
+                .ok_or_else(|| invalid("orbit source has no selected point"))?
+        } else if regime == AutoOscillator {
+            store.join(crate::autonomous_orbit::MANIFEST_FILE)
+        } else {
+            store.join("frc_manifest.json")
+        };
+        let manifest_sha256 = format!("{:x}", Sha256::digest(read_bytes(&manifest_path, MAX_JSON_BYTES)?));
         let parameters = provenance.parameters;
         Ok(Self {
             fem,
@@ -567,6 +865,8 @@ impl StoredOrbitSource {
             parameters,
             phase_count,
             physics_digest: physics_hash,
+            manifest_sha256,
+            execution,
             rf_cos,
             rf_sin,
             points,
@@ -768,8 +1068,11 @@ fn read_dense_orbit_samples(
     phase_count: usize,
     nodes: usize,
 ) -> Result<(Vec<[f64; 3]>, String), RunError> {
-    let manifest: StageManifest =
-        read_json(&point.stage_dir.join("manifest.json"), MAX_JSON_BYTES)?;
+    let manifest = read_json::<PublishedPoint<StageManifest>>(
+        &point.stage_dir.join("manifest.json"),
+        MAX_JSON_BYTES,
+    )?
+    .point;
     if manifest != point.stage
         || manifest.stage_id != "orbit"
         || !manifest.complete
@@ -850,7 +1153,136 @@ fn check_indices(selector: &FloquetArcStepSelectorIR, point_count: usize) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::{is_uniform_phase_grid, PhaseGrid};
+    use super::{is_uniform_phase_grid, validate_gpu_execution, PhaseGrid};
+    use serde_json::{json, Value};
+
+    fn hill_execution() -> Value {
+        json!({
+            "requested_execution": {"device": "gpu", "precision": "double", "mode": "strict"},
+            "resolved_execution": {
+                "backend": "fem", "device": "gpu", "precision": "double",
+                "executor": "mfem_cuda_fourier_hill_v1",
+                "linear_solver": "cusolverDnXgeev",
+                "linear_solver_execution": "cuda_with_host_workspace",
+                "host_solver_fallback": false, "device_ordinal": 0,
+                "compute_capability": [8, 6],
+                "device_uuid": "01010101010101010101010101010101", "fallback": null
+            },
+            "receipt": {
+                "abi_version": 1, "struct_size": 128, "precision": "double",
+                "compute_major": 8, "compute_minor": 6, "device_ordinal": 0,
+                "device_uuid": "01010101010101010101010101010101",
+                "kernel_count": 1, "linear_solve_count": 2,
+                "h2d_bytes": 0, "d2h_bytes": 0, "peak_workspace_bytes": 0,
+                "fallback_count": 0, "preparation_seconds": 0.0,
+                "assembly_seconds": 0.0, "iteration_seconds": 0.001,
+                "linear_solve_seconds": 0.001, "total_seconds": 0.001
+            }
+        })
+    }
+
+    #[test]
+    fn gpu_hill_source_requires_abi_valid_cuda_execution_without_cpu_fallback() {
+        let valid = hill_execution();
+        assert!(validate_gpu_execution(&valid, "mfem_cuda_fourier_hill_v1").is_ok());
+
+        let mut too_few_solves = valid.clone();
+        too_few_solves["receipt"]["linear_solve_count"] = json!(1);
+        assert!(validate_gpu_execution(&too_few_solves, "mfem_cuda_fourier_hill_v1").is_err());
+
+        let mut host_fallback = valid.clone();
+        host_fallback["resolved_execution"]["host_solver_fallback"] = json!(true);
+        assert!(validate_gpu_execution(&host_fallback, "mfem_cuda_fourier_hill_v1").is_err());
+
+        let mut injected = valid.clone();
+        injected["host_point_publication"] = json!({"point_count": 1, "wall_seconds": 0.0});
+        assert!(validate_gpu_execution(&injected, "mfem_cuda_fourier_hill_v1").is_err());
+
+        let mut wrong_abi = valid;
+        wrong_abi["receipt"]["abi_version"] = json!(2);
+        assert!(validate_gpu_execution(&wrong_abi, "mfem_cuda_fourier_hill_v1").is_err());
+    }
+
+    #[test]
+    fn gpu_point_publication_is_timed_within_the_call_and_covers_the_entire_branch() {
+        let mut execution = json!({"receipt": {"total_seconds": 0.5}});
+        assert!(super::validate_gpu_publication(&execution, false, 5).is_ok());
+        assert!(super::validate_gpu_publication(&execution, true, 1).is_err());
+        for autonomous in [false, true] {
+            for elapsed in [0.0, 0.1, 0.5] {
+                execution["host_point_publication"] =
+                    json!({"point_count": 1, "wall_seconds": elapsed});
+                assert!(super::validate_gpu_publication(&execution, autonomous, 1).is_ok());
+                assert!(super::validate_gpu_publication(&execution, autonomous, 2).is_err());
+            }
+            for bad in [
+                json!(null),
+                json!({}),
+                json!({"point_count": true, "wall_seconds": 0}),
+                json!({"point_count": 1.0, "wall_seconds": 0}),
+                json!({"point_count": 1, "wall_seconds": false}),
+                json!({"point_count": 1, "wall_seconds": -0.01}),
+                json!({"point_count": 1, "wall_seconds": 0.51}),
+            ] {
+                execution["host_point_publication"] = bad;
+                assert!(super::validate_gpu_publication(&execution, autonomous, 1).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn branch_points_cannot_replace_the_final_execution_or_switch_plans() {
+        let target = "nonlinear_frc";
+        let provenance = json!({"parameters":{"harmonics": 3}, "resolved_device": "gpu"});
+        let attrs = json!({
+            "schema_version": "fullmag.stage_autosave.v1",
+            "target": target,
+            "provenance": provenance,
+        });
+        assert!(super::validate_branch_attributes(&attrs, target, &provenance).is_ok());
+        let mut overridden = attrs.clone();
+        overridden["execution"] = Value::Null;
+        let mut injected = attrs.clone();
+        injected["provenance"]["execution"] = hill_execution();
+        let mut changed_plan = attrs.clone();
+        changed_plan["provenance"]["parameters"]["harmonics"] = json!(4);
+        for changed in [overridden, injected, changed_plan] {
+            assert!(super::validate_branch_attributes(&changed, target, &provenance).is_err());
+        }
+        let mut row = json!({
+            "index": 0, "angular_frequency_rad_s": 1.0, "relative_llg_residual": 0.0,
+            "field_array": "stages/stage_0000_orbit/fields/m",
+        });
+        type Point = super::PublishedPoint<super::FrcRow>;
+        assert_eq!(serde_json::from_value::<Point>(row.clone()).unwrap().point.index, 0);
+        for bad in [Value::Null, hill_execution()] {
+            row["execution"] = bad;
+            assert!(serde_json::from_value::<Point>(row.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn gpu_receipt_requires_an_explicit_fallback_status_and_physical_device_identity() {
+        let mut receipt = hill_execution();
+        receipt["resolved_execution"].as_object_mut().unwrap().remove("fallback");
+        assert!(validate_gpu_execution(&receipt, "mfem_cuda_fourier_hill_v1").is_err());
+        for (field, value) in [
+            ("device_uuid", json!("00000000000000000000000000000000")),
+            ("compute_major", json!(0)),
+            ("compute_minor", json!(1_u64 << 32)),
+            ("device_ordinal", json!(1_u64 << 31)),
+        ] {
+            let mut bad = hill_execution();
+            bad["receipt"][field] = value.clone();
+            let resolved = &mut bad["resolved_execution"];
+            match field {
+                "compute_major" => resolved["compute_capability"][0] = value,
+                "compute_minor" => resolved["compute_capability"][1] = value,
+                _ => resolved[field] = value,
+            }
+            assert!(validate_gpu_execution(&bad, "mfem_cuda_fourier_hill_v1").is_err());
+        }
+    }
 
     #[test]
     fn phase_grid_rejects_nonfinite_and_zero_count_metadata() {

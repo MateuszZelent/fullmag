@@ -497,5 +497,245 @@ class SpectralCertificateTests(unittest.TestCase):
                 verify({**base, key: bad}, False, False)
 
 
+    def test_gpu_2a_hill_work_requires_matching_strict_fp64_receipt(self) -> None:
+        omega = math.tau
+        analysis = {
+            "max_backward_error": 0.0,
+            "orbit_relative_gilbert_residual": 0.0,
+            "spectrum_refinement_relative_error": 0.0,
+            "maximum_outer_harmonic_fraction": 0.0,
+            "replica_shift_relative_error": 0.0,
+            "goldstone_multiplier_distance": 0.0,
+            "hill_harmonics": 9,
+            "refinement_hill_harmonics": 10,
+            "active_node_count": 14,
+            "complex_matrix_dimension": 588,
+            "operator_phase_count": 41,
+            "field_evaluations": 41 * (1 + 28),
+            "exponents_per_s": [[-1.0, 0.0], [0.0, 0.0]],
+            "multipliers": [[math.exp(-1.0), 0.0], [1.0, 0.0]],
+            "max_growth_per_s": 0.0,
+            "growth_sign_resolution_per_s": omega * 1.0e-8,
+            "leading_exponent_sign": "near_neutral",
+        }
+        uuid = "0123456789abcdef0123456789abcdef"
+        execution = {
+            "requested_execution": {"device": "gpu", "precision": "double", "mode": "strict"},
+            "resolved_execution": {
+                "backend": "fem",
+                "device": "gpu",
+                "precision": "double",
+                "executor": "mfem_cuda_fourier_hill_v1",
+                "linear_solver": "cusolverDnXgeev",
+                "linear_solver_execution": "cuda_with_host_workspace",
+                "host_solver_fallback": False,
+                "device_ordinal": 0,
+                "compute_capability": [8, 6],
+                "device_uuid": uuid,
+                "fallback": None,
+            },
+            "receipt": {
+                "abi_version": 1,
+                "struct_size": 128,
+                "precision": "double",
+                "compute_major": 8,
+                "compute_minor": 6,
+                "device_ordinal": 0,
+                "device_uuid": uuid,
+                "kernel_count": 1,
+                "linear_solve_count": 2,
+                "h2d_bytes": 0,
+                "d2h_bytes": 0,
+                "peak_workspace_bytes": 0,
+                "fallback_count": 0,
+                "preparation_seconds": 0.0,
+                "assembly_seconds": 0.0,
+                "iteration_seconds": 0.0,
+                "linear_solve_seconds": 0.0,
+                "total_seconds": 1.0,
+            },
+        }
+        row = {"analysis": dict(analysis), "execution": execution}
+        common = {
+            "temporal_replicas": True,
+            "goldstone": True,
+            "omega": omega,
+            "num_exponents": 2,
+            "saved_phases": 24,
+        }
+
+        check_hill_certificates(
+            analysis, **common, expected_device="gpu", execution_row=row
+        )
+        with self.assertRaisesRegex(AssertionError, "execution row"):
+            check_hill_certificates(analysis, **common, expected_device="gpu")
+
+        mutations = [
+            ("CPU route", lambda bad: bad["execution"]["resolved_execution"].update(device="cpu")),
+            ("wrong executor", lambda bad: bad["execution"]["resolved_execution"].update(executor="cpu_hill")),
+            ("wrong solver", lambda bad: bad["execution"]["resolved_execution"].update(linear_solver="lapack_zgeev")),
+            ("wrong ABI", lambda bad: bad["execution"]["receipt"].update(abi_version=2)),
+            ("wrong ABI size", lambda bad: bad["execution"]["receipt"].update(struct_size=64)),
+            ("detached analysis", lambda bad: bad["analysis"].update(field_evaluations=2337)),
+            ("CPU work formula", lambda bad: bad["analysis"].update(field_evaluations=41 * (1 + 2 * 28))),
+        ]
+        for label, mutate in mutations:
+            with self.subTest(label=label):
+                bad = json.loads(json.dumps(row))
+                mutate(bad)
+                with self.assertRaises(AssertionError):
+                    check_hill_certificates(
+                        analysis, **common, expected_device="gpu", execution_row=bad
+                    )
+
+        large_analysis = {
+            **analysis,
+            "hill_harmonics": 30,
+            "refinement_hill_harmonics": 31,
+            "active_node_count": 20,
+            "complex_matrix_dimension": 40 * 63,
+            "operator_phase_count": 125,
+            "field_evaluations": 125 * (1 + 40),
+        }
+        large_row = json.loads(json.dumps(row))
+        large_row["analysis"] = large_analysis
+        large_common = {**common, "saved_phases": 62}
+        check_hill_certificates(
+            large_analysis,
+            **large_common,
+            expected_device="gpu",
+            execution_row=large_row,
+        )
+
+        with self.assertRaisesRegex(AssertionError, "dimension"):
+            check_hill_certificates(analysis, **common)
+
+    def test_gpu_2b_hill_accepts_no_goldstone_and_periodic_demag_work(self) -> None:
+        phases = 33
+        independent_nodes = 25
+        tangent_dof = 2 * independent_nodes
+        work = phases * (1 + tangent_dof)
+        analysis = {
+            "max_backward_error": 0.0,
+            "orbit_relative_gilbert_residual": 0.0,
+            "spectrum_refinement_relative_error": 0.0,
+            "maximum_outer_harmonic_fraction": 0.0,
+            "replica_shift_relative_error": 0.0,
+            "goldstone_multiplier_distance": None,
+            "hill_harmonics": 3,
+            "refinement_hill_harmonics": 4,
+            "active_node_count": 30,
+            "complex_matrix_dimension": 450,
+            "operator_phase_count": phases,
+            "field_evaluations": work,
+            "exponents_per_s": [[-1.0, 0.0], [0.0, 0.0]],
+            "multipliers": [[math.exp(-1.0), 0.0], [1.0, 0.0]],
+            "max_growth_per_s": 0.0,
+            "growth_sign_resolution_per_s": math.tau * 1.0e-8,
+            "leading_exponent_sign": "near_neutral",
+        }
+        uuid = "0123456789abcdef0123456789abcdef"
+
+        def make_row(executor: str, solves: int) -> dict:
+            return {
+                "analysis": dict(analysis),
+                "execution": {
+                    "requested_execution": {"device": "gpu", "precision": "double", "mode": "strict"},
+                    "resolved_execution": {
+                        "backend": "fem",
+                        "device": "gpu",
+                        "precision": "double",
+                        "executor": executor,
+                        "linear_solver": "cusolverDnXgeev",
+                        "linear_solver_execution": "cuda_with_host_workspace",
+                        "host_solver_fallback": False,
+                        "device_ordinal": 0,
+                        "compute_capability": [8, 6],
+                        "device_uuid": uuid,
+                        "fallback": None,
+                    },
+                    "receipt": {
+                        "abi_version": 1,
+                        "struct_size": 128,
+                        "precision": "double",
+                        "compute_major": 8,
+                        "compute_minor": 6,
+                        "device_ordinal": 0,
+                        "device_uuid": uuid,
+                        "kernel_count": 1,
+                        "linear_solve_count": solves,
+                        "h2d_bytes": 0,
+                        "d2h_bytes": 0,
+                        "peak_workspace_bytes": 0,
+                        "fallback_count": 0,
+                        "preparation_seconds": 0.0,
+                        "assembly_seconds": 0.0,
+                        "iteration_seconds": 0.0,
+                        "linear_solve_seconds": 0.0,
+                        "total_seconds": 1.0,
+                    },
+                },
+            }
+
+        common = {
+            "temporal_replicas": True,
+            "goldstone": False,
+            "omega": math.tau,
+            "num_exponents": 2,
+            "saved_phases": 32,
+            "reduced_nodes": independent_nodes,
+            "expected_device": "gpu",
+        }
+        with self.assertRaisesRegex(AssertionError, "incorrect GPU Hill executor"):
+            check_hill_certificates(
+                analysis,
+                **common,
+                expected_executor="mfem_cuda_fourier_hill_v1",
+                execution_row=make_row("mfem_cuda_fourier_hill_v1", 2),
+            )
+        check_hill_certificates(
+            analysis,
+            **common,
+            expected_executor="mfem_cuda_periodic_fourier_hill_v1",
+            execution_row=make_row("mfem_cuda_periodic_fourier_hill_v1", 2),
+        )
+        check_hill_certificates(
+            analysis,
+            **common,
+            expected_executor="mfem_cuda_periodic_fourier_hill_v1",
+            uses_periodic_bloch_demag=True,
+            execution_row=make_row("mfem_cuda_periodic_fourier_hill_v1", 2 + work),
+        )
+
+        bad_receipt = make_row("mfem_cuda_periodic_fourier_hill_v1", 2)
+        with self.assertRaises(AssertionError):
+            check_hill_certificates(
+                analysis,
+                **common,
+                expected_executor="mfem_cuda_periodic_fourier_hill_v1",
+                uses_periodic_bloch_demag=True,
+                execution_row=bad_receipt,
+            )
+        cpu_substitution = make_row("mfem_cuda_periodic_fourier_hill_v1", 2 + work)
+        cpu_substitution["execution"]["resolved_execution"]["device"] = "cpu"
+        with self.assertRaises(AssertionError):
+            check_hill_certificates(
+                analysis,
+                **common,
+                expected_executor="mfem_cuda_periodic_fourier_hill_v1",
+                uses_periodic_bloch_demag=True,
+                execution_row=cpu_substitution,
+            )
+        wrong_phase = json.loads(json.dumps(make_row("mfem_cuda_periodic_fourier_hill_v1", 2)))
+        wrong_phase["analysis"]["multipliers"][0] = [0.0, math.exp(-1.0)]
+        with self.assertRaises(AssertionError):
+            check_hill_certificates(
+                analysis,
+                **common,
+                expected_executor="mfem_cuda_periodic_fourier_hill_v1",
+                execution_row=wrong_phase,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
