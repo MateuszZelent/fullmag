@@ -521,6 +521,27 @@ Pochodną lokalnego pola anizotropii jednoosiowej i kubicznej solver oblicza ana
 
 Przy ustalonym $Q\ne 0$ zespolona macierz Hilla $L_Q$ i jej sprzężenie mogą mieć prawie pokrywające się widma. Rzeczywista reprezentacja zawiera obie kopie. Blisko punktu $\Gamma$ nawet mała domieszka drugiej kopii po normalizacji może spełnić test residuum i zmienić listę dominujących modów. Przed przejściem do reprezentacji rzeczywistej solver dodaje do przekątnej $i s$, gdzie $s=2\max(\|L_Q\|_\infty,\omega)$ ma jednostkę $\mathrm{s^{-1}}$. Normę oblicza po ewentualnym wydzieleniu kierunku fazowego. Ponieważ $|\operatorname{Im}\mu|\leq\|L_Q\|_\infty$, wartości $\mu+i s$ leżą w górnej półpłaszczyźnie, a $\overline{\mu}-i s$ w dolnej. Solver odzyskuje dokładnie tyle par z górnej półpłaszczyzny, ile wynosi wymiar zespolony. Odejmuje $i s$ przed obliczeniem residuum na pierwotnej macierzy, sprowadzeniem wykładników do pasma podstawowego i porównaniem obcięć. Oba znaki $Q$ wymagają osobnych obliczeń.
 
+Test dwóch niezależnych spinów sprawdza utratę cyfr przy odejmowaniu
+przesunięcia. Oba spiny pozostają wzdłuż osi $z$. Wzdłużna pompa
+o zerowej średniej komutuje z generatorem kołowych polaryzacji,
+więc po całym okresie nie zmienia wykładników. Pole pierwszego spinu
+po przemnożeniu przez $\gamma_0/\omega_p$ wynosi $0{,}37$, a drugiego
+$0{,}37+2^{18}$. Dla każdej polaryzacji dodatek do pola przywracającego
+jest równy $+10^{-9}$ albo $-10^{-9}$ w tej samej skali. Zmiana znaku
+$Q$ zamienia te dwa dodatki. Przy $\alpha=0{,}024$ wykładniki pierwszego
+spinu podzielone przez $\omega_p$ są równe
+$(-\alpha\pm\mathrm i)(0{,}37\pm 10^{-9})/(1+\alpha^2)$
+dla dodatniego $Q$. Dla ujemnego $Q$ odwracamy znak wyłącznie
+w drugim nawiasie. Oba wyniki muszą zachować dokładność $10^{-11}$
+również po dołączeniu drugiego spinu.
+
+W tym teście odstęp liczb FP64 w pobliżu przesuniętej częstości
+wynosi $2^{-33}\omega_p$. Dla obu wolnych linii odległość ich
+częstości od najbliższej wielokrotności tego odstępu przekracza
+$4\cdot10^{-11}\omega_p$. Samo odjęcie przesunięcia nie może więc
+spełnić tego kryterium, nawet gdyby wartość przesunięta została
+zaokrąglona prawidłowo.
+
 Dokładnie w punkcie $\Gamma$ zachodzi $P\overline{L_0}P=L_0$, gdzie $P$ odwraca kolejność harmonicznych. Solver zachowuje macierz bez przesunięcia, odwraca harmoniczne drugiej kopii i sprawdza oba rzuty na macierzy $L_0$. Pozwala to uniknąć sztucznego rozszczepienia neutralnego bloku Jordana przez błędy zaokrągleń. W teście równikowej fali biegnącej blok $h=0$ ma dwie zerowe wartości własne i jeden niezależny wektor. Kolejny niezależny mod pochodzi z $|h|=1$ i przed redukcją do pasma podstawowego ma $|\operatorname{Im}\mu|=\omega$.
 
 W punkcie $\Gamma$ oba rzuty mogą dać różne kombinacje tych samych
@@ -1104,7 +1125,7 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `scripts/ci/run_fem_positive_mass_contract.py` | `CONTRACT_PROFILES` | Dołącza test ABI wymuszonej orbity do profilu MFEM/SLEPc i wymaga potwierdzenia po sprawdzeniu wszystkich sektorów. |
 | `backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp` | `void test_periodic_demag_weak_form` | Sprawdza przyrost pola P1 i P2 z dokładnych całek elementowych dla Γ, małego Q i obu znaków Q. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `FloquetHillStatus solve_dense_spectrum` | Rozdziela sprzężone kopie dla niezerowego Q, weryfikuje pary na pierwotnym operatorze i sprawdza krotność wokół fazy 2C. |
-| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `near_gamma_preserves_signed_complex_bloch_exponents` | Sprawdza oba wykładniki dla analitycznego zespolonego pola przy małych dodatnich i ujemnych Q. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `near_gamma_preserves_signed_complex_bloch_exponents` | Sprawdza obie kołowe polaryzacje przy małych dodatnich i ujemnych Q, także po dołączeniu niezależnego szybkiego spinu. |
 | `crates/fullmag-runner/src/orbit_branch.rs` | `phase_samples_sha256` | Wiąże punkt kontynuacji z próbkami namagnesowania za pomocą SHA-256. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma` | Sprawdza blok Jordana w Γ, odrzuca błędną pochodną wymiany w kierunku fazy i zachowuje surowe wykładniki dla niezerowego Q. |
 | `backends/fem/src/frequency_domain/floquet_hill_abi.cpp` | `fullmag_fem_backend_solve_dc_floquet_hill_v1` | Wiąże perturbacje z prądem wybranego punktu i jawnym momentem LLGS. |

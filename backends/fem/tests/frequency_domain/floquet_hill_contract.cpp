@@ -1071,7 +1071,7 @@ bool near_gamma_preserves_signed_complex_bloch_exponents()
         phases[phase] = kTwoPi * static_cast<double>(phase) /
             static_cast<double>(kPhaseCount);
     }
-    const double alpha[1]{damping};
+    const double alpha[2]{damping, damping};
     StaticField field{{0.0, 0.0, h}};
     FloquetHillProblem problem{};
     problem.spin_count = 1u;
@@ -1092,18 +1092,18 @@ bool near_gamma_preserves_signed_complex_bloch_exponents()
         nullptr, [](void *, const double q[3], std::size_t count, std::size_t spins,
                     const double *, const double *, const C *dm, C *dh,
                     char *, std::size_t) noexcept {
-            if (spins != 1u) {
+            if (spins != 1u && spins != 2u) {
                 return false;
             }
             const C iq(0.0, q[0]);
-            for (std::size_t i = 0u; i < 3u * count; i += 3u) {
+            for (std::size_t i = 0u; i < 3u * count * spins; i += 3u) {
                 dh[i] = -iq * dm[i + 1u];
                 dh[i + 1u] = iq * dm[i];
                 dh[i + 2u] = 0.0;
             }
             return true;
         }};
-    for (const double q : {0.0, 1.0e-9, -1.0e-9, 5.0e-8, -5.0e-8, 1.0e-6, -1.0e-6}) {
+    const auto check_pair = [&](double q) {
         problem.periodic_cell_modulation_q_xyz_rad_per_m = {q, 0.0, 0.0};
         FloquetHillResult result{};
         std::array<char, 512> error{};
@@ -1117,16 +1117,46 @@ bool near_gamma_preserves_signed_complex_bloch_exponents()
         for (const double sign : {-1.0, 1.0}) {
             const C expected = C(-damping, sign) * (h + sign * q) /
                 (1.0 + damping * damping);
-            if (!check(std::any_of(result.exponents_s_inv.begin(), result.exponents_s_inv.end(),
-                           [expected](C mu) { return std::abs(mu - expected) < 1.0e-11; }),
-                       "the other realification channel cannot supply a signed-Q exponent")) {
-                std::fprintf(stderr, "q=%.12g expected=(%.14g, %.14g)\n",
-                             q, expected.real(), expected.imag());
+            const double distance = std::min(std::abs(result.exponents_s_inv[0] - expected),
+                                             std::abs(result.exponents_s_inv[1] - expected));
+            if (problem.spin_count == 2u) {
+                std::printf("2B stiff Q=%.12g sign=%.0f error=%.12e residual=%.12e\n",
+                            q, sign, distance, result.maximum_hill_relative_residual);
+            }
+            if (!check(distance < 1.0e-11,
+                       "a signed-Q exponent must survive separation of the realification channels")) {
+                std::fprintf(stderr, "q=%.12g expected=(%.14g, %.14g) error=%.12e\n",
+                             q, expected.real(), expected.imag(), distance);
                 return false;
             }
         }
+        return true;
+    };
+    for (const double q : {0.0, 1.0e-9, -1.0e-9, 5.0e-8, -5.0e-8, 1.0e-6, -1.0e-6}) {
+        if (!check_pair(q)) return false;
     }
-    return true;
+
+    // An uncoupled spin in a much larger longitudinal bias cannot change the
+    // first pair. It does set the global separation shift. In FP64 its ULP
+    // now exceeds the allowed error of the slow pair by more than tenfold.
+    std::array<double, 6u * kPhaseCount> pair{};
+    for (std::size_t i = 2u; i < pair.size(); i += 3u) pair[i] = 1.0;
+    problem.spin_count = 2u;
+    problem.orbit_m_aos = pair.data();
+    problem.field = {
+        nullptr, [](void *, double, std::size_t count, std::size_t spins, const double *,
+                    const double *, double *output, char *, std::size_t) noexcept {
+            if (spins != 2u) return false;
+            std::fill_n(output, 6u * count, 0.0);
+            for (std::size_t i = 0u; i < count; ++i) {
+                output[6u * i + 2u] = h;
+                output[6u * i + 5u] = h + 262144.0;
+            }
+            return true;
+        }};
+    const bool positive = check_pair(1.0e-9);
+    const bool negative = check_pair(-1.0e-9);
+    return positive && negative;
 }
 
 bool auto_oscillator_checks_full_llgs_before_linearizing()
