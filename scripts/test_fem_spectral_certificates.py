@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import cmath
 import hashlib
 import itertools
 import json
@@ -21,7 +22,7 @@ from examples.validation._fem_spectral_certificates import (
     check_slab_fields,
     read_nep_plan,
 )
-from examples.validation.check_fem_bloch_oracles import check_nep_session
+from examples.validation.check_fem_bloch_oracles import check_floquet, check_nep_session
 from examples.validation.check_fem_forced_2b_oracle import check_branch_history, check_leading_multipliers
 from examples.validation.check_fem_periodic_demag_nep_oracle import check_hybrid_gap
 
@@ -53,6 +54,136 @@ def spectrum() -> dict:
             "magnetic_participation": 0.05,
         }],
     }
+
+
+class WaveguideExchangeTests(unittest.TestCase):
+    """Fixed-Q exponents from independent Cartesian P1 exchange blocks."""
+
+    omega = 1.3126861444687456e10
+
+    def setUp(self) -> None:
+        positive = {
+            0.0: (-518453082834.646j, 518453082834.646j),
+            1.0e7: (1969681480.317028 - 3983934892.840732j, 520759362327.6241j),
+            2.0e7: (3405112452.601872 - 7967869785.681464j, 3372546201.407454 - 1175056766.165260j),
+        }
+        grid = [[0.0, 0.0, q] for q in (0.0, 1.0e7, -1.0e7, 2.0e7, -2.0e7)]
+        self.manifest = {
+            "schema_version": "fullmag.floquet_stability.v1", "state": "completed", "failure": None,
+            "engine": "fem_cpu_waveguide_fixed_q_fourier_hill", "sample_count": len(grid),
+            "resolved_backend": "fem", "requested_device": "cpu", "resolved_device": "cpu",
+            "resolved_precision": "double", "spectra": "spectra.jsonl",
+            "source_orbit_kind": "tw_bloch_s2_conservative_nnm", "source_orbit_stage_id": "exchange_orbit",
+            "source_physics_sha256": "a" * 64, "carrier_wave_number_rad_per_m": -5.0e7,
+            "exponent_representation": "raw_fixed_q", "carrier_phase_convention": "theta=omega_p*t-k0*x",
+            "fourier_convention": "exp(mu*t-i*Q*x) W(theta) sum_h eta_h exp(+i*h*theta)",
+            "parameters": {
+                "orbit_method": "tw_bloch_s2", "orbit_stage_id": "exchange_orbit", "arc_step_selector": "last",
+                "num_exponents": 2, "hill_harmonics": 3, "goldstone_multiplier_tol": 1.0e-6,
+                "modulation_q_grid": grid,
+            },
+        }
+        self.records = []
+        for point in grid:
+            q = point[2]
+            analysis = {
+                "max_backward_error": 0.0, "orbit_relative_gilbert_residual": 0.0,
+                "spectrum_refinement_relative_error": 0.0, "maximum_outer_harmonic_fraction": 0.0,
+                "hill_harmonics": 3, "refinement_hill_harmonics": 4, "active_node_count": 3,
+                "complex_matrix_dimension": 54, "operator_phase_count": 25, "field_evaluations": 1375,
+                "growth_sign_resolution_per_s": self.omega * 1.0e-8,
+                "goldstone_multiplier_distance": None if q else 0.0,
+            }
+            self.records.append({
+                "modulation_q_rad_per_m": point.copy(), "modulation_q_axial_rad_per_m": q,
+                "pump_angular_frequency_rad_s": self.omega, "source_relative_llg_residual": 1.0e-12,
+                "source_phase_samples_sha256": "b" * 64, "source_point_certificate_sha256": "c" * 64,
+                "source_point_index": 0, "analysis": analysis,
+            })
+            self.set_lines(analysis, [z.conjugate() if q < 0 else z for z in positive[abs(q)]])
+
+    def set_lines(self, analysis: dict, roots: list[complex]) -> None:
+        def pair(z: complex) -> list[float]:
+            return [z.real, z.imag]
+
+        growth = max(z.real for z in roots)
+        analysis.update(
+            exponents_per_s=[pair(z) for z in roots],
+            multipliers=[pair(cmath.exp(math.tau * z / self.omega)) for z in roots],
+            max_growth_per_s=growth,
+            leading_exponent_sign="positive" if growth > 0 else "near_neutral",
+        )
+
+    def check(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            (path / "manifest.json").write_text(json.dumps(self.manifest), encoding="utf-8")
+            (path / "spectra.jsonl").write_text("\n".join(map(json.dumps, self.records)), encoding="utf-8")
+            check_floquet(path)
+
+    def test_equal_growth_is_unordered_and_phase_can_be_omitted(self) -> None:
+        self.check()
+        # The phase and another admissible transverse line (h=2) also tie at Gamma.
+        self.set_lines(self.records[0]["analysis"], [0j, 238606836666.89548j])
+        self.set_lines(self.records[1]["analysis"], [1969681480.317028 - 3983934892.840732j, 164416612800.2934j])
+        self.records.reverse()
+        for row in self.records:
+            a = row["analysis"]
+            a["field_evaluations"] = 2425  # Legacy v1 evaluated both bands.
+            a["exponents_per_s"].reverse()
+            a["multipliers"].reverse()
+        self.check()
+
+    def test_every_raw_line_matters_even_if_its_multiplier_is_unchanged(self) -> None:
+        for index, row in enumerate(self.records):
+            a = row["analysis"]
+            original = [complex(*v) for v in a["exponents_per_s"]]
+            for i in range(2):
+                changed = original.copy()
+                changed[i] += 1j * self.omega
+                self.set_lines(a, changed)
+                with self.subTest(index=index, line=i), self.assertRaises(AssertionError):
+                    self.check()
+                self.set_lines(a, original)
+
+    def test_leading_lines_need_distinct_modes_in_the_common_band(self) -> None:
+        for index, replacement in (
+            (0, 0j),  # A Jordan companion is not a second phase eigenvector.
+            (0, -518453082834.646j),
+            (0, 316884873479.32336j),  # h=3 needs h+1 outside the common band.
+            (1, 1969681480.317028 - 3983934892.840732j),
+            (1, 0.13j * self.omega),
+            (3, 162148554394.28784j),  # Correct neutral line, but below both growing ones.
+        ):
+            a = self.records[index]["analysis"]
+            original = [complex(*v) for v in a["exponents_per_s"]]
+            first = 0j if not replacement else original[0]
+            self.set_lines(a, [first, replacement])
+            with self.subTest(index=index, replacement=replacement), self.assertRaises(AssertionError):
+                self.check()
+            self.set_lines(a, original)
+
+    def test_grid_and_point_identity_are_bound_to_the_same_request(self) -> None:
+        params = self.manifest["parameters"]
+        record = self.records[1]
+        for target, key, wrong in (
+            (params, "modulation_q_grid", params["modulation_q_grid"][:-1] + [[0, 0, 1.0e7]]),
+            (params, "num_exponents", 1), (params, "hill_harmonics", 2),
+            (params, "orbit_stage_id", "another_orbit"),
+            (self.manifest, "sample_count", 4), (self.manifest, "source_physics_sha256", "z" * 64),
+            (self.manifest, "carrier_phase_convention", "theta=omega_p*t+k0*x"),
+            (record, "source_point_index", 1), (record, "source_point_index", False),
+            (record, "source_phase_samples_sha256", "d" * 64),
+            (record, "source_point_certificate_sha256", "e" * 64),
+            (record, "source_relative_llg_residual", 2.0e-12),
+            (record, "modulation_q_rad_per_m", [False, 0, 1.0e7]),
+            (record, "modulation_q_axial_rad_per_m", -1.0e7),
+        ):
+            original = target[key]
+            target[key] = wrong
+            with self.subTest(key=key, wrong=wrong), self.assertRaises(AssertionError):
+                self.check()
+            target[key] = original
 
 
 class SpectralCertificateTests(unittest.TestCase):

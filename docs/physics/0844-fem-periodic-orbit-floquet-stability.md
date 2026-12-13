@@ -77,6 +77,43 @@ Operator liniowego przyrostu pola $\mathcal B(\kappa_h)$ działa na każdej harm
 
 Tutaj $\delta\mathbf F$ jest pochodną pełnego momentu Gilberta względem $\delta\mathbf m$ i $\delta\mathbf H$. Pole orbity jest liczone dla $h k_0$. Przyrost pola korzysta z tej samej dyskretyzacji przekroju. W wymianie składowa osiowa drugiej pochodnej daje $-\kappa_h^2$, a równanie potencjału demagnetyzacji ma operator $-\Delta_\perp+\kappa_h^2$ z warunkami Dirichleta źródłowego modelu.
 
+### Pasma wymiany stożka 2A w falowodzie
+
+W teście fali biegnącej przekrój jest trójkątem prostokątnym równoramiennym
+o przyprostokątnej $L_\perp=20\,\mathrm{nm}$. Swobodny brzeg i spójna
+macierz masy jednego elementu P1 dają trzy wartości własne operatora
+$-\Delta_\perp$. Po pomnożeniu przez $L_\perp^2$ są to $0$, $12$ i $36$.
+Przy braku tłumienia i demagnetyzacji jednorodny na przekroju stożek
+o kącie $\beta=0{,}8\,\mathrm{rad}$ rozwiązuje pełne LLG.
+W bazie obracającej się z nośną każda wstęga i każdy mod przekroju
+dają blok styczny o wymiarze dwa. Dla $\kappa_h=Q+h k_0$ otrzymujemy
+
+```{math}
+:label: floquet-tw-exchange-bands
+\begin{aligned}
+D_\omega &= \frac{2\gamma_0 A_{\rm ex}}{\mu_0 M_s},\qquad
+\omega_p = \gamma_0 H_0+D_\omega k_0^2\cos\beta,\\
+\lambda_j L_\perp^2 &\in \{0,12,36\},\qquad
+a_{jh} = \lambda_j+\kappa_h^2,\\
+\mu_{jh,\pm} &=
+\mathrm i\left(2D_\omega k_0\kappa_h\cos\beta-h\omega_p\right)
+\pm D_\omega\sqrt{a_{jh}\left(k_0^2\sin^2\beta-a_{jh}\right)} .
+\end{aligned}
+```
+
+Ujemny argument pierwiastka daje dwie linie neutralne. Dla $a_{jh}=0$
+blok ma dwa zerowe pierwiastki charakterystyczne i tylko jeden niezależny
+wektor własny. Jest nim styczna fazowa. Drugi kierunek zmienia kąt
+stożka i z czasem przesuwa fazę, ponieważ częstość zależy od amplitudy.
+
+Indeks $h$ w tym wzorze odnosi się do bazy obracającej się z nośną.
+W tym przykładzie domknięty okresowo reper transportu równoległego
+obraca się względem niej o jeden pełny obrót na okres.
+Współrzędne wstęgi mają zatem harmoniczne $h-1$ i $h+1$.
+Do porównania obu obcięć bierzemy wstęgi spełniające $|h|+1\le K_F$.
+Dla $K_F=3$ żadna wstęga z $|h|=3$ nie spełnia limitu $10^{-3}$
+na względną normę skrajnych harmonicznych w paśmie $K_F+1$.
+
 ### Linearyzacja LLGS dla autonomicznej orbity 2C
 
 Prąd $J_{\rm dc}$ jest równy prądowi zaakceptowanego punktu kontynuacji. Przy wyznaczaniu orbity Tier 2C solver rozwiązuje pełne, nieliniowe [równanie LLGS](0849-autonomous-stno-shno-current-branch.md). W Tier 3 zaburzamy wyłącznie magnetyzację tej orbity. Dla statycznego pola zewnętrznego, zerowych kwadratur RF i $\mathbf Q=0$ otrzymujemy
@@ -329,6 +366,12 @@ implementacja przyjmuje stałe odstrojenie.
 | $\xi$ | Okresowa amplituda kartezjańskiego zaburzenia. | $1$ |
 | $\widehat{\xi}_h$ | Harmoniczna amplitudy kartezjańskiej. | $1$ |
 | $\kappa_h$ | Osiowa liczba falowa $h$-tej wstęgi. | $\mathrm{rad\,m^{-1}}$ |
+| $L_\perp$ | Długość przyprostokątnej przekroju falowodu. | $\mathrm m$ |
+| $\beta$ | Kąt między magnetyzacją stożka a osią falowodu. | $\mathrm{rad}$ |
+| $D_\omega$ | Współczynnik dyspersji wymiany w jednostkach częstości kątowej. | $\mathrm{m^2\,s^{-1}}$ |
+| $\lambda_j$ | Wartość własna ujemnego laplasjanu P1 dla modu przekroju o indeksie $j$. | $\mathrm{m^{-2}}$ |
+| $a_{jh}$ | Suma poprzecznej wartości własnej i kwadratu osiowej liczby falowej wstęgi. | $\mathrm{m^{-2}}$ |
+| $\mu_{jh,\pm}$ | Surowy wykładnik dla modu przekroju, wstęgi i jednej z dwóch gałęzi. | $\mathrm{s^{-1}}$ |
 | $\mathcal B(\kappa_h)$ | Pochodna pola FEM w sektorze wstęgi. | $\mathrm{A\,m^{-1}}$ |
 | $\widehat{\delta\mathbf H}_h$ | Harmoniczna przyrostu pola efektywnego. | $\mathrm{A\,m^{-1}}$ |
 | $\delta\mathbf F$ | Przyrost prawej strony pełnego równania Gilberta. | $\mathrm{s^{-1}}$ |
@@ -367,7 +410,7 @@ implementacja przyjmuje stałe odstrojenie.
 | $\mathbf T_J$ | Jawny moment prądowy po przeliczeniu Gilberta. | $\mathrm{s^{-1}}$ |
 | $a_{\rm tet}$ | Długość każdej z trzech prostopadłych krawędzi w teście P1. | $\mathrm{m}$ |
 | $s_{\rm tet}$ | Wartość własna laplasjanu gwiazdy czterowęzłowej. | $1$ |
-| $A_{\rm ex}$ | Sztywność wymiany w jednorodnym czworościanie. | $\mathrm{J\,m^{-1}}$ |
+| $A_{\rm ex}$ | Sztywność wymiany jednorodnego materiału magnetycznego. | $\mathrm{J\,m^{-1}}$ |
 | $H_0$ | Dodatnie pole statyczne wzdłuż osi precesji. | $\mathrm{A\,m^{-1}}$ |
 | $\mu_0$ | Przenikalność magnetyczna próżni. | $\mathrm{H\,m^{-1}}$ |
 | $r_{\rm ex}$ | Stosunek częstości pierwszego niejednorodnego modu wymiany do częstości Larmora. | $1$ |
@@ -983,7 +1026,31 @@ obracającym się dało względny błąd do $5{,}49\times10^{-11}$.
 Promienie spektralne w sektorze $\Gamma$ wyniosły 0,90037, 1,08088 i 0,88967
 odpowiednio na pierwszej, środkowej i końcowej gałęzi.
 
-Porównanie z analitycznym widmem skończonego stożka wymiany w falowodzie obejmuje sektory Γ oraz dodatni i ujemny Q. Skrypt [fem_floquet_waveguide_bloch_exchange.py](../../examples/validation/fem_floquet_waveguide_bloch_exchange.py) zapisuje widma do samodzielnej kontroli.
+[Przykład falowodu 2A](../../examples/validation/fem_floquet_waveguide_bloch_exchange.py)
+używa $M_s=800\,\mathrm{kA\,m^{-1}}$, $A_{\rm ex}=13\,\mathrm{pJ\,m^{-1}}$,
+$\mu_0 H_0=18\,\mathrm{mT}$, $\gamma_0=2{,}211\cdot10^5\,\mathrm{m\,A^{-1}\,s^{-1}}$
+oraz $k_0=-5\cdot10^7\,\mathrm{rad\,m^{-1}}$.
+[Skrypt kontrolny](../../examples/validation/check_fem_bloch_oracles.py)
+sprawdza, czy wszystkie pięć sektorów odwołuje się do tego samego
+punktu orbity, certyfikatu i zestawu 24 próbek fazowych.
+W każdym sektorze porównuje oba surowe wykładniki z pasmami wymiany.
+Dopuszczalny błąd bezwzględny wynosi $10^{-8}\omega_p$.
+W pięciu badanych sektorach odstęp między dwiema różnymi liniami
+tego samego sektora przekracza $0{,}086\,\omega_p$. Dopasowanie
+do najbliższej linii jest zatem jednoznaczne. Każdy niezależny
+mod odniesienia może wystąpić tylko raz.
+Przy równym wzroście wybór linii neutralnych jest dowolny.
+
+| Osiowe $Q$ w $\mathrm{rad\,m^{-1}}$ | Dwa największe tempa wzrostu w $\mathrm{s^{-1}}$ |
+| --- | --- |
+| $0$ | $0$ i $0$ |
+| $\pm 10^7$ | $1{,}96968\cdot10^9$ i $0$ |
+| $\pm 2\cdot10^7$ | $3{,}40511\cdot10^9$ i $3{,}37255\cdot10^9$ |
+
+Przesunięcie neutralnej linii o $\mathrm i\omega_p$ zachowuje mnożnik
+i tempo wzrostu. Przy ustalonym $Q$ taki wynik musi jednak odpowiadać
+rzeczywistej wstędze tego samego sektora. Podmiana jednej linii na
+kopię drugiej również narusza warunek zgodności widma.
 
 
 Próg pary porównano z niezależnymi wartościami własnymi macierzy $2\times2$ dla obu rzędów, nierównych tłumień i różnych odstrojeń. Weryfikacja obejmuje okno wzrostu przy zmiennym odstrojeniu oraz styczność jego granicy. Na zapisanym wyniku okresowej 2B analiza przedziałów wskazała w sektorze Γ przejścia między punktami 32–320 i 320–460. W sektorach $Q=\pm\pi/(2L)$ wszystkie trzy próbki pozostały po tej samej stronie granicy.
@@ -1195,7 +1262,9 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `crates/fullmag-ir/src/spectral_stability.rs` | `FloquetStabilityParametersIR` | Waliduje kanoniczne żądanie. |
 | `examples/fem_floquet_frc_stability.py` | `study` | Definiuje trzy punkty kwalifikacyjne na gałęziach FRC. |
 | `backends/fem/cpu/frequency_domain/nonlinear/waveguide_orbit_field.hpp` | `evaluate_bloch_linearized_batch` | Używa operatorów pola przekroju dla wstęg fali biegnącej. |
-| `examples/validation/fem_floquet_waveguide_bloch_exchange.py` | `study` | Porównuje wstęgi fali biegnącej z widmem analitycznym. |
+| `examples/validation/fem_floquet_waveguide_bloch_exchange.py` | `study` | Definiuje stożek wymiany, przekrój P1 i pięć sektorów osiowych 2A. |
+| `examples/validation/check_fem_bloch_oracles.py` | `check_floquet` | Wiąże sektory z jedną orbitą i przyporządkowuje oba wykładniki niezależnym modom wymiany. |
+| `scripts/test_fem_spectral_certificates.py` | `class WaveguideExchangeTests` | Sprawdza linie neutralne, wzrost, krotność i zgodność sektorów z żądaniem dla falowodu. |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `lighthill_sideband_growth` | Oblicza wzrost wąskopasmowych modulacji zachowawczych. |
 | `packages/fullmag-py/tests/test_parametric_stability.py` | `test_lighthill_growth_matches_envelope_eigenvalues` | Sprawdza oba znaki modulacji i niezależną macierz wstęg. |
 | `packages/fullmag-py/tests/test_parametric_stability.py` | `test_lighthill_on_in_plane_film_uses_finite_amplitude_kerr_slope` | Sprawdza znak kryterium w dwóch kierunkach z krzywizny filmu oraz porównuje Kerra z pełnym LLG. |
